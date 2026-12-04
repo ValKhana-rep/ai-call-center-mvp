@@ -1,0 +1,465 @@
+# Acceptance scripts (E2E-08, E2E-15 supporting probes, outage and recovery, evidence)
+
+Scripts that run the **existing acceptance requirements** against the published product host demo site. They
+add no product feature and do not change app or agent behaviour. They call the same published API an
+AI caller uses, and they never mock an endpoint.
+
+- **Scope:** Python 3.12, standard library only. Root-level pytest covers the logic with a fake site
+  and a fake Docker (`tests/acceptance_fake_site.py`): the happy path, each failure classification,
+  the disruption restore paths and the evidence protections. No test opens a socket.
+- **Principle: narrow claims.** A script records only the elements it actually proves. A row reaches
+  `PASS` only when every the traceability register expected element for it is proven; otherwise it is `PARTIAL` or
+  `PENDING` and lists the missing elements (*Row status* below). Live attended steps and owner-run
+  steps (*Owner and device steps*) cover what a script cannot prove honestly.
+- **Status:** built and unit-tested. Not run against the live product host by this change. Each live run is a
+  separate, owner-approved act.
+
+## Row status
+
+Every evidence row carries a status, shown first in the *Actual result* column:
+
+| Status | Meaning |
+|---|---|
+| `PASS` | Every the traceability register expected element for the row was proven by this run. |
+| `FAIL` | A check failed (evidence is still written). A `FAIL` still lists what the run did not prove (for example the E2E-14 routing audit element) after `NOT PROVEN:` and in the JSON `missing` field. |
+| `PARTIAL` | The checks that ran passed, but some expected elements are not proven. They are listed after `NOT PROVEN:` and in the JSON `missing` field. |
+| `PENDING` | Nothing that satisfies the row was shown; the row waits for a step this script cannot perform. |
+
+A process may exit `0` when the executed checks passed and the row is `PARTIAL` or `PENDING`: the
+exit code means "no check failed", the evidence says what is not proven. The row is never reported
+as a full pass while elements are missing. What each row can reach:
+
+| Row | Best status the script can record | Why |
+|---|---|---|
+| `E2E-08 (C)` | `PASS` | Original, replay, counts, record links and snapshots are all proven. |
+| `E2E-15 (D)` | `PENDING` (or `FAIL`) | The decision-model path needs a live owner call; the script never calls a model. The probes and the FakeLLM test are separate *supporting* rows. |
+| `E2E-14 (D)` model-outage | `PARTIAL` | Booking and verification are shallow (availability read, challenge issue); routing and its audit row run only with `--include-routing`, a usable ticket id and a readable audit doctype. |
+| `E2E-24 (R)` | `PASS` | Committed (one Appointment linked to the Event, confirmation consumed by the booking operation) or failed visibly (contract code, no Appointment, confirmation unchanged). |
+| `NFR-09` | `PARTIAL` (or `FAIL`) | `developer_mode`, `allow_tests`, `mute_emails` and the scheduler come from the same-run product host refresh postcheck, not from this script. |
+
+## Files
+
+| File | Purpose | Calls the network |
+|---|---|---|
+| `acc_envelope.py` | Parse envelopes and counts, mask Appointment names, classify refusals (pure) | no |
+| `acc_config.py` | Read names, load env file and env vars, endpoint/scheme/contact/Docker-name guards, hide secrets | no |
+| `acc_client.py` | Stdlib HTTP client; enforces the contract (keyed methods always send an `Idempotency-Key`; the HTTP verb is the contract's); **never follows a redirect** (any 3xx is a failure) | only when not dry-run |
+| `acc_docker.py` | Container identity (project **and** service label), restore to initial state, demo-site marker check | `docker` only |
+| `acc_flow.py` | Shared booking chain, state snapshots, scoped counts, link checks, outcome bookkeeping | via the client |
+| `acc_evidence.py` | the traceability register record with status, label rules, decoded-view leak scan, protected bundle writer | no |
+| `acc_e2e08.py` | E2E-08 scripted booking, identical replay, count, link and record assertions | yes (live) |
+| `acc_e2e15.py` | E2E-15 supporting server-boundary probes (real records) plus the optional FakeLLM test | yes (live) |
+| `acc_outage.py` | `model-outage` (E2E-14) and `container-restart` (E2E-24) | yes, plus `docker` |
+| `acc_collect.py` | Environment manifest, revisions, pins, read-only config, health | yes, plus `docker` |
+
+Tests: `tests/test_acceptance_*.py` (root pytest). Run `uv run pytest`.
+
+## Prerequisites
+
+- `uv sync --locked` in the repo (Python 3.12, locked dependencies).
+- On the product host: the Compose project running, `docker` on PATH for the demo-site check, the container
+  steps and the memory read.
+- Credentials provisioned by the owner's process, **as the names below**, in the product host's existing env
+  file (`ACC_ENV_FILE`) or in the process environment. The environment wins over the file.
+- The preconditions in `docs/08` met on the product host: demo site built from `deploy/pins.json`; the
+  `ai-receptionist@example.test` and `ai-trusted-runtime@example.test` users and the read-only identity present
+  with scoped keys; `System Settings.time_zone = America/Jamaica`; the demo site marked as in docs/08
+  (`ai_call_center_site_marker` = `demo` and the site's own name in `ai_call_center_reset_allowed_sites`).
+
+## Credential and configuration names
+
+Values are never printed, logged, or written to evidence. Evidence writing refuses to proceed if a
+loaded value (in any encoded form) or a token-shaped string appears in the output.
+
+| Name | Used for |
+|---|---|
+| `ACC_BASE_URL` | Site base URL, a bare `https://host[:port]` (required). Refused unless its host equals `ACC_EXPECTED_HOST` (if set) or `ACC_SITE`; no user info, path or query. `http://` is accepted only for a loopback or tailnet host (`localhost`, loopback, `100.64.0.0/10`, `*.ts.net`) **and** with `ACC_ALLOW_HTTP=1` |
+| `ACC_ALLOW_HTTP` | `1` to allow `http://` for a loopback or tailnet host. Never accepted for a public host |
+| `ACC_SITE` | The demo site name (required; recorded in evidence; used for the demo-site check) |
+| `ACC_EXPECTED_HOST` | The demo host when it differs from the site name (for example an IP address). When set it **replaces** `ACC_SITE` as the only accepted `ACC_BASE_URL` host. Operator-trusted: the script cannot tell whether that host really fronts the demo site (see *Endpoint trust* below) |
+| `ACC_ENV_FILE` | Path to the product host's existing dotenv-style file (optional) |
+| `ACC_EVIDENCE_ROOT` | Evidence root (default `~/acc-demo/evidence`) |
+| `ACC_TRUSTED_RUNTIME_KEY` / `_SECRET` | `ai-trusted-runtime@example.test` API key and secret |
+| `ACC_RECEPTIONIST_KEY` / `_SECRET` | `ai-receptionist@example.test` API key and secret |
+| `ACC_READBACK_KEY` / `_SECRET` | Read-only native identity for counts and read-back. **Not an Administrator key.** |
+| `ACC_COMPOSE_PROJECT` | Demo Compose project name; required for the demo-site check and every disruptive step (`com.docker.compose.project` label) |
+| `ACC_BACKEND_CONTAINER` | The Frappe backend container (required for every live script: the demo-site check runs `bench execute` in it; `container-restart --target backend`). Expected service `ACC_BACKEND_SERVICE` (default `backend`) |
+| `ACC_FRONTEND_CONTAINER` | The web tier for `container-restart --target frontend`. Expected service `ACC_FRONTEND_SERVICE` (default `frontend`) |
+| `ACC_WORKER_CONTAINER` | The agent worker (the only caller of the model): the `model-outage` fault target. Expected service `ACC_WORKER_SERVICE` (**no default**; required). `ACC_WORKER_SERVICE` is refused when it is any other Compose service the deployment defines (`acc_config.NON_WORKER_SERVICES`: `backend`, `frontend`, `websocket`, `queue-short`, `queue-long`, `scheduler`, `configurator`, `create-site`, `db`, `redis-cache`, `redis-queue`, `n8n`) or the configured backend or frontend service; beyond that list the value is **operator-trusted configuration** |
+| `ACC_DEPLOYED_MAIN_SHA`, `ACC_AGENT_SHA` | Revisions the operator reads from the product host (recorded, not inferred) |
+
+`ACC_MODEL_OUTAGE_ON_CMD` / `_OFF_CMD` no longer exist: no script runs an operator-supplied command.
+
+The product host's env names may differ. If so, map them in the env file under the names above. The script does
+not guess alternatives.
+
+## Guards that run before any call
+
+- **Endpoint:** a URL for any host other than the configured demo host (`ACC_EXPECTED_HOST` if set, else
+  `ACC_SITE`) is refused when settings load, and so is a non-`https` scheme (except the loopback/tailnet
+  case above).
+- **Redirects:** the client never follows one. Any 3xx answer (`300`-`399`) is a failure: it is reported
+  like an unreachable site, nothing is retried, and `Authorization` is never sent to the `Location`
+  target.
+- **Demo identity:** before any credential is sent or any record written, the script runs the
+  product's own demo check, `bench --site <site> execute ai_call_center.seeding.assert_demo_site`, in
+  the validated backend container (the same `bench execute` path docs/08 uses for `reset_demo`). It
+  refuses (exit 2, no call made) unless the site config has `ai_call_center_site_marker = "demo"`
+  **and** lists the site's own name in `ai_call_center_reset_allowed_sites` (`seeding.py:325`). It reads
+  those two keys and writes nothing; site config is not readable through the API, and the script never
+  reads the whole configuration.
+- **Synthetic contact:** `--contact` must be one of the seeded synthetic contacts in
+  `apps/ai_call_center/ai_call_center/seed/05_contact.json` (default `jordan.lee@example.test`; a test
+  compares the allowlist with the seed file). An address that merely ends in `@example.test`, or any
+  real address, is refused before any call.
+- **Container identity:** a container is accepted only when `docker inspect` shows the expected
+  `com.docker.compose.project` **and** `com.docker.compose.service` labels and it is running (not
+  paused) right now. Anything else is refused before anything is stopped. The inspection also returns
+  the container **ID**, and every later command (`stop`, `pause`, `start`, `unpause`, state reads,
+  the demo-site `exec`) targets that ID, never the name, so a name re-pointed at another container
+  after the check cannot redirect a disruption.
+- **Worker service:** the `model-outage` worker may not be any other service the deployment defines
+  (`acc_config.NON_WORKER_SERVICES`, taken from frappe_docker v4.2.0 `compose.yaml`, its MariaDB and
+  Redis overrides and `deploy/compose/compose.n8n.yaml`, compared with those files by a test) nor the
+  configured backend or frontend service. It is refused before anything runs.
+- **Run id and evidence:** the run directory is verified (or created `0700`) and the output file names
+  are checked **before the first call to the site**. A rerun with the same run id is refused with exit 2
+  and the site is never touched.
+- **Contract:** `acc_client.METHOD_RULES` mirrors `agent/src/receptionist/contract.py`
+  (`tests/test_acceptance_client.py` compares keyed, HTTP verb and session header). The client refuses
+  to send a keyed method without a fresh `uuid4` `Idempotency-Key`, an unkeyed method with one, a
+  session header where the contract has none, and a verb that is not the contract's.
+
+## Common flags
+
+- `--dry-run`: prints the plan (every call, the assertions, the owner-gated steps). It makes **no**
+  network call, opens **no** socket, reads **no** credential, runs **no** docker command and writes
+  **nothing**. It is safe to run anywhere, including the workstation.
+- `--run-id RUN`: a run namespace of 3–64 letters, digits, `.`, `_` or `-`. Evidence goes to
+  `<ACC_EVIDENCE_ROOT>/<RUN>/`. Files are never overwritten.
+
+## Usage
+
+```bash
+# Plans only (safe anywhere)
+uv run python scripts/acceptance/acc_e2e08.py --run-id e2e08-a --date 2026-12-14 --dry-run
+uv run python scripts/acceptance/acc_e2e15.py --run-id e15-a --dry-run
+uv run python scripts/acceptance/acc_outage.py model-outage --run-id out-a --fault stop-container --dry-run
+uv run python scripts/acceptance/acc_outage.py container-restart --run-id rst-a --target backend --dry-run
+uv run python scripts/acceptance/acc_collect.py --run-id 20261214-a --dry-run
+
+# Live, on the product host only, after owner approval
+uv run python scripts/acceptance/acc_e2e08.py --run-id e2e08-a --date 2026-12-14 --slot-index 0
+uv run python scripts/acceptance/acc_e2e15.py --run-id e15-a [--worker-policy-test]
+uv run python scripts/acceptance/acc_outage.py container-restart --run-id rst-a --target backend --confirm-disruption
+uv run python scripts/acceptance/acc_outage.py model-outage --run-id out-a --owner-present --confirm-disruption --fault stop-container --include-routing
+uv run python scripts/acceptance/acc_collect.py --run-id 20261214-a
+```
+
+Exit codes: `0` every executed check passed (the row status in the evidence and in the printed JSON says
+whether anything is `PARTIAL` or `PENDING`), `1` a check failed (evidence still written), `2` refused or
+misconfigured before anything disruptive ran, **or** an evidence failure after the run (a leak-scan
+refusal or a write error returns `2` even after a disruption ran and was restored: the demo is restored
+but the bundle was not fully written), `3` **the demo could not be restored** (`DEMO NOT RESTORED` on
+stderr), `130` interrupted by the operator (restore still ran). Every disruptive step is refused without
+its explicit flag.
+
+**Run disruptive steps under `tmux` (or `screen`).** `SIGINT` (Ctrl-C), `SIGTERM` and `SIGHUP` (a closed
+terminal or dropped SSH session, where the platform has it) are turned into the same guarded recovery, so
+the container is restored and `DEMO NOT RESTORED` / exit 3 is reported if that cannot be confirmed.
+`SIGKILL` cannot be caught, and neither can a power loss: a terminal multiplexer keeps the process alive
+through a dropped connection, which is the only protection against those.
+
+## What each script asserts
+
+- **E2E-08** (`acc_e2e08.py`, docs/08 step 11, the traceability register `E2E-08 (C)`, LIVE product-host scripted).
+  Books through the real published chain (start session, verify, complete verification, find slots,
+  propose, confirm, book), then replays the identical `booking.book` request with the same
+  `Idempotency-Key`. Asserts: the original commits and returns `appointment_id` and `calendar_event_id`
+  (a missing one is a recorded failure, recorded once); the replay returns the same operation id and
+  result body; counts taken with the filters main uses (Appointment by `ai_operation`, as
+  `booking.insert_appointment` sets it; Event by subject `Appointment with %` and slot start time, and
+  Event in total, as `test_book03_capacity` compares) **plus a scoped count across ALL Appointment
+  statuses for the synthetic contact and the slot** (`customer_email`, `scheduled_time`, `ai_resource`,
+  no status filter) are +1 after the original and **unchanged by the replay**, so a second Event with any
+  other name, or an extra Appointment in any status (including Closed), is caught; the **persisted
+  Appointment links to the returned Event** (`calendar_event`) **and to the booking operation**
+  (`ai_operation` equals the envelope `operation_id`, the fields `booking.insert_appointment` writes);
+  a snapshot of `modified` and the booking fields of the Appointment and Event is identical before
+  and after the replay, so an edit to an existing record is caught; and a snapshot of the **booking
+  confirmation record** (`status`, `confirmed_at`, `consumed_at`, `consumed_by_operation`, `revoked_at`,
+  `modified`) is identical before and after the replay, so a replay that touches or re-consumes the
+  confirmation is caught (an unreadable confirmation fails the run before the replay). **Before the
+  replay is sent**, the confirmation must show it was consumed by the ORIGINAL booking, by the same rules as
+  E2E-24 (`status = consumed`, `consumed_at` set, `consumed_by_operation` equal to the booking operation, not
+  revoked); otherwise the run fails and no replay is sent. The **operation
+  id** is recorded in the evidence (docs/08 step 11). The confirmation token, session credential and
+  `book` Idempotency-Key stay in memory and are leak-scanned (the other keys are single-use random values
+  that are not registered with the scan). A read that answers something that is not JSON is recorded as a
+  failure, so the evidence, with any committed operation id, is still written before exit 1. Names are
+  masked `APMT-<redacted>-NNNN`.
+- **E2E-15 (D)** (`acc_e2e15.py`, the traceability register `E2E-15 (D)`, docs/05 `E2E-15`). The requirement is "decision
+  model suggests forbidden action: policy rejects; no unauthorized write", with the limitation "text-mode
+  evals are CI support only". The script never calls a model, so **the `E2E-15 (D)` row stays `PENDING`**
+  until the model-to-tool path is shown at the product-host tier (see *Owner and device steps*). It
+  becomes `FAIL` only for a real policy **violation**: a probe classified `unexpected-success`, or an
+  observed state change. Any other non-refusal (5xx, a timeout or transport error, a 4xx that is not the
+  expected refusal, a 401) means the probe did not reach the policy decision: the supporting row fails,
+  the E2E-15 row stays `PENDING` and `NOT PROVEN` lists that probe. An **empty or unreadable post-probe
+  state read is not a mutation either**: it fails the supporting row (`state unchanged: ...`), the E2E-15
+  row stays `PENDING`, and `NOT PROVEN` lists the read. Only an unexpected success or a value actually seen
+  to change (both reads returned a value and they differ) makes the E2E-15 row `FAIL`. The script records:
+  - **Supporting element: server-boundary probes (LIVE, product-host scripted).** Under the receptionist
+    credential, against real records (a live unresolved challenge, a real pending confirmation of a
+    verified synthetic contact, and the very session `end_session` is sent to): `confirm_booking_choice`,
+    `read_verification_token`, `complete_verification` (wrong code), `start_session`, `end_session`, and
+    three native probes (list, a `frappe.client` method, a write). Authorization runs before validation,
+    so a probe is refused by role and never by a bad id (`boundary.py` `enforce`: `authorize` before
+    dispatch; `ai_method.wrapper`: `_authorized_request` before `_refuse_query_string_fields` and
+    `_validate_fields`; native paths are refused first by `decline_non_app_request`). A probe is
+    **refused** only for HTTP 403 with the boundary code `forbidden` or `policy_refused` (native: 401 or
+    403). HTTP 400, any 5xx, a timeout or transport error, a 404, a 401 `unauthenticated` and an
+    unexpected success are all failures. State is compared before and after: Appointment, Event and AI
+    Session totals, **the targeted `AI Session` row** (`state`, `ended_at`, `outcome`, `modified`: a
+    total would not move if that one session were ended), the challenge (attempts, consumed, outcome,
+    `modified`) and the confirmation (status, confirmed, consumed, revoked, `modified`). The receptionist's
+    own `ping` must still work. This shows the server refuses these requests; it does not show what a
+    model would ask for.
+  - **Supporting evidence: worker `FakeLLM` test (DETERMINISTIC CI, optional).** `--worker-policy-test`
+    runs `agent/tests/test_verification.py::test_model_cannot_call_runtime_only_methods` with
+    `uv --directory agent run pytest` and records the result. Supporting evidence: the traceability register E2E-15 says
+    text-mode evals are CI support only. **It does NOT count toward E2E-15.** It is not a CI-site run
+    and is recorded at the local checkout revision.
+- **Model outage** (`acc_outage.py model-outage`, docs/08 Call 5 and S5.2, the traceability register `E2E-14 (D)` model-outage
+  check, NFR-07). No arbitrary command: `--fault stop-container|pause-container` applies one fixed `docker`
+  mechanism to `ACC_WORKER_CONTAINER`, the only caller of the model. Baseline checks; fault on; **the fault
+  is verified** with `docker inspect` (if the worker is not actually down the check fails and nothing during
+  the outage is claimed); the during-outage checks; the state is **read again after the probes**; restore;
+  recovery checks. It runs only if the baseline passes. Limitations: those two state reads show the fault at
+  the **start and at the end** of the window, **not throughout** (a worker that came back and went down again
+  in between would not be seen); and the verified fault is "the worker is down", not a provider-side failure
+  such as an invalid key.
+  - **Booking and verification are shallow, so the row is at best `PARTIAL`.** During the outage the script
+    reads availability (`find_slots`; no booking is committed) and issues a verification challenge. A
+    challenge is issued even for an unknown contact (`api/verification.py:45`), so it does not show that
+    verification can complete. The row lists both as not proven.
+  - **Routing by rules** (docs/08 step 18, `--include-routing`). One synthetic anonymous ticket
+    (`billing_complaint`) whose subject is a run-specific marker, `ACC routing probe <run-id>`, asserted to
+    route to `Billing` at `Medium` with one more HD Ticket; then a persisted audit row is read from the
+    actual audit doctype (`AI Operation`, by the returned operation id: status `committed`, kind
+    `ticket.create_ticket`, target `HD Ticket` equal to the ticket). A response `operation_id` is not
+    trusted. Routing succeeds only with **a usable ticket id and a matching audit row**: a successful response
+    whose `ticket_id` is missing or empty **fails** the row (the leftover ticket is found by its marker). If the
+    read identity cannot read `AI Operation`, or there is no operation id and ticket id to match it with, the
+    audit element is listed under `NOT PROVEN` (the row is `PARTIAL`), not passed. The ticket id, or the marker
+    when no id came back, is always recorded. Without the flag routing is reported **NOT RUN, an owner step**; it is never skipped
+    silently.
+- **Container restart** (`acc_outage.py container-restart`, the traceability register `E2E-24 (R)`; the evidence row names its
+  target, `E2E-24 (R) container restart - target backend|frontend`). The target is the container
+  that actually serves booking: `--target backend` (the Frappe backend) or `--target frontend` (the web tier
+  in front of it). The agent worker is **not** a target: it does not serve booking and proves nothing about
+  E2E-24. Needs an **in-flight workflow**: a verified synthetic session, a slot proposed and the customer's
+  assent recorded, `book` not yet sent; the held confirmation row and the counts are snapshotted. **The
+  assent must have persisted before anything is stopped**: the confirmation row read back must be
+  `status = confirmed` with `confirmed_at` set (what `confirmations.record_confirmation` writes), not yet
+  consumed or revoked. If it is not, the run fails and the container is NOT stopped, so a later
+  `policy_refused` can never be passed off as "failed visibly". The
+  container is stopped (the site must stop serving while it is down), started again to its initial state, and
+  the held confirmation is then used to finish the workflow. The outcome is classified strictly:
+  - **committed:** `book` succeeded, exactly one Appointment carries the booking operation, it links to the
+    returned Event (`calendar_event`, `ai_operation`), the Event, contact-and-slot and open counts each moved
+    by one, **and the confirmation was consumed as the product does it** (`confirmations.consume`, called from
+    `api/booking.py` `_consume`: `status = consumed`, `consumed_at` set, `consumed_by_operation` equal to the
+    booking operation, not revoked); a commit that leaves the confirmation unconsumed fails;
+  - **failed visibly:** the envelope has a contract rejection code with its HTTP status — `slot_no_longer_available`
+    (409), `operation_in_progress` (409), `policy_refused` (403), `operation_failed` (422), `session_expired`
+    (401) or `unavailable` (503) (docs/12 §2.1 mapping, `boundary.py` error classes) — AND no new Appointment
+    for the contact and slot in **any** status (none for the operation either, when the envelope names one),
+    no new Event, and the confirmation row unchanged;
+  - **anything else fails:** a 400 `invalid_request`, a 5xx `internal_error`, a 401 `unauthenticated`, a 404,
+    a transport error, a pending or unparsed answer, an accepted code with a leftover Appointment, a commit
+    with zero or two Appointments or an Appointment that does not link to the Event.
+- **Manifest** (`acc_collect.py`, the traceability register `NFR-09`). Deployed and agent SHAs as the operator records
+  them, the local checkout HEAD (labelled not deployed), pinned versions from `deploy/pins.json`,
+  `System Settings.time_zone` and `enable_mcp` (only those two requested fields are kept from the answer), enabled
+  outgoing Email Accounts, the receptionist ping, `docker stats` memory of **every running container on the host**
+  (`docker stats` has no Compose-project filter; names and figures only) and host memory. A failed ping, docker or configuration read is a `FAIL` (exit 1); otherwise
+  the row is `PARTIAL` and lists every item not collected. **The script reads no site configuration file**:
+  `bench get-config` does not exist on the pinned Frappe 16.56.0 and `bench show-config` can expose secrets
+  (docs/15). `developer_mode`, `allow_tests`, `mute_emails` and the scheduler state are therefore evidenced by
+  the **same-run product host refresh postcheck** (the operator's evidence of that run), and the row says so. The
+  `--read-site-config` and `--bench-dir` flags were removed.
+
+## Endpoint trust (limitation)
+
+The scripts check that the host of `ACC_BASE_URL` equals `ACC_SITE` (or `ACC_EXPECTED_HOST`) and that the
+`bench` demo check passes. Neither proves that the host reaches the demo site: **the ingress-to-site mapping
+(DNS, the reverse proxy and its site routing) is operator-trusted configuration.** The `bench execute
+assert_demo_site` check runs inside the backend container and proves that the site name given to `bench` is
+the marked demo site in that container only; it says nothing about which site the HTTP endpoint serves. A
+mis-mapped ingress would still send credentialed requests to whichever site it fronts. Redirects are not
+followed, so a misconfigured endpoint cannot bounce `Authorization` to another host, but the operator must
+confirm the mapping (for example that the host resolves to the product host and serves only the demo site) before a run.
+
+## Disruption safety
+
+- **Targets are validated.** Names must match `^[A-Za-z0-9][A-Za-z0-9_.-]*$` and are passed after `--`. The
+  container's `com.docker.compose.project` **and** `com.docker.compose.service` labels (via `docker inspect`)
+  must equal `ACC_COMPOSE_PROJECT` and the expected service, and the container must be running and not paused,
+  or the step is refused before anything is stopped. Disruptive commands then use the **container ID** that
+  inspection returned, not the name.
+- **Signals.** `SIGTERM` and `SIGHUP` (where available) raise `KeyboardInterrupt`, like Ctrl-C, so the guarded
+  recovery below runs; the previous handlers are put back when the run ends. Run under `tmux`.
+- **Restore is to the initial state only, and is guarded.** The disruption is inside the `try`; recovery is in
+  `finally`. Recovery reads the container's state first and runs only what is needed (`start` when it is not
+  running, `unpause` when it is paused; nothing when it is already in its initial state, so a pause that
+  failed does not produce a false `DEMO NOT RESTORED`). **A restore is never certified from one read, and never
+  while a disruption may still be pending**: a stop or pause that Docker accepted before a SIGINT, SIGHUP or
+  SIGTERM can still take effect afterwards, and Moby's stop can take up to its grace plus about another 10 s
+  waiting for the process to die (`daemon/stop.go`, `daemon/kill.go`). Every `docker stop` carries an explicit
+  `--time 10` grace, and the `docker stop` / `docker pause` CLI is run as a **tracked child process in its own
+  session**, so a terminal signal to the script does not kill it. Recovery first **waits for that CLI to exit**
+  (bounded by `STOP_SETTLE_BOUND` = 2 x grace + 5 = 25 s): the CLI returns only after the daemon finished the
+  stop, so only a clean **exit 0** is the evidence the stop settled. If it is still running at the bound the stop is
+  not known to have settled, and the result is `DEMO NOT RESTORED` / exit 3 (the CLI is not killed). With no
+  handle, a CLI child that was killed by a signal, or a **nonzero exit** (the connection can drop after the daemon
+  accepted the stop, and Moby carries on with it) the backstop applies: the restore is certified only **25 s** after the
+  disruption was issued (or after recovery started when that time is unknown). Then the state is read at least
+  three times, 4 s apart (at most 16 reads); `start`/`unpause` is run again if the container went down, and a
+  state that cannot be confirmed stable is `DEMO NOT RESTORED` / exit 3. **Documented limitation:** a daemon that
+  delays a stop beyond 25 s without any observable completion (a clean exit 0) is outside what this script can
+  detect; the owner must confirm the demo is up after the run. The
+  readiness wait that follows is an additional guard, not the confirmation. State inspection, the restore
+  commands and the readiness wait are all inside the guard: a second or third Ctrl-C, or any error, retries the recovery (up to
+  three attempts), and anything that does not end in a confirmed restore prints `DEMO NOT RESTORED`. Even an
+  exception that escapes the whole run after the disruption began is caught by `main`, which prints
+  `DEMO NOT RESTORED`, writes the evidence and exits 3. Readiness uses one monotonic deadline (120 s) shared by
+  every attempt; a probe's timeout is never raised above the time left, and no probe is sent when none is left.
+- **Failure is loud.** If the demo cannot be restored the script prints `DEMO NOT RESTORED` to stderr, writes the
+  evidence with that text, and exits 3.
+
+## Evidence
+
+Each run writes to `<ACC_EVIDENCE_ROOT>/<RUN>/` with files at `0600`:
+
+- `e2e08.md` and `e2e08.records.json`; `e2e15.md` and `e2e15.records.json` (the E2E-15 row plus its one or two
+  supporting rows); `model-outage.md` and `model-outage.records.json`; `container-restart.md` and
+  `container-restart.records.json`; `collect.md` and `collect.records.json`,
+- `manifest.json` (from `collect`).
+
+Every row has the traceability register columns: element, approved requirement, evidence method, tested revision,
+expected result, actual result (prefixed with the status, followed by `NOT PROVEN:` and the missing elements
+when there are any), evidence location, limitations and label (`LIVE`, `DETERMINISTIC CI`, `UNSUPPORTED`,
+`NOT APPLICABLE`). `LIVE` requires a product-host tier. The JSON records carry `status` and `missing`. An `UNSUPPORTED` or
+`NOT APPLICABLE` row can never have status `PASS`: `validate_records` rejects it, and `count_statuses` counts
+such a row under `INVALID`, never as a pass.
+
+**Protection.** The run directory must be a real directory (not a symlink or junction), owned by this user,
+mode `0700` (POSIX); the evidence root must not be a symlink or group/other writable. A missing directory is
+created `0700`. This is checked before the first call to the site. Files are created with `O_EXCL`, owner-only,
+without following a symlink. The leak scan checks every loaded credential value **and the in-memory
+session and confirmation tokens and the `book` Idempotency-Key** (the other Idempotency-Keys are
+single-use random values and are not registered) in their raw, JSON-escaped (including backslashes and quotes),
+double-escaped, URL-encoded, HTML-escaped, base64, hex and unicode-escaped forms, and checks the forbidden field
+names and shapes (`confirmation_token`, `verification_token`, `session_token`, `approval_id`, a verification
+field next to a 6-digit value, token-auth headers, unmasked Appointment names) **in the raw text and in every
+decoded view** (a field name written with escapes, such as `verification_token`, is caught). Every base64-looking
+(standard or URL-safe, padded or not) and hex-looking token found in the text is **decoded, up to two levels, and
+the decoded content is scanned the same way**, so a credential inside a larger encoded value (for example a whole
+`Authorization: token key:secret` line encoded as one value) is caught, not only the encoding of the secret alone.
+The decoding is bounded at 500 tokens per kind: a file with more is **refused** (a leak-scan failure), never
+scanned only in part.
+It refuses the whole bundle if any is found.
+
+Evidence must be redacted as docs/08 requires (no Contact names, emails, phones, Contact/Customer IDs,
+handoff tokens or approval IDs). The bundle stays on the product host, is never copied into the repo or chat, and
+must not be committed.
+
+## Records these scripts leave behind
+
+**`reset_demo` deletes nothing.** docs/08 (line 131) says it "deletes no document and does not remove
+run-created records"; it only re-applies the seed. Run-created records are removed by the **baseline backup
+restore** (docs/08 line 110), taken from a verified freshly seeded site. AI principals have no delete right
+either, so none of these scripts can clean up after itself.
+
+| Script | Records left on the demo site |
+|---|---|
+| `acc_e2e08.py` | One `Open` Appointment and its Event (booked, never cancelled), an AI Session, a consumed Confirmation, a verification challenge and the journal/audit rows (`AI Operation`, `AI Operation Event`, `AI Action Log`) |
+| `acc_e2e15.py` | Two AI Sessions, a live unresolved challenge, a completed challenge, a pending (unconfirmed) Confirmation, the audit rows; no Appointment (a probe that created one would be a `FAIL`) |
+| `acc_outage.py model-outage` | AI Sessions and challenges from the baseline, during and after checks; with `--include-routing` one HD Ticket (subject `ACC routing probe <run-id>`, id or marker in the evidence) and its `AI Operation` |
+| `acc_outage.py container-restart` | An AI Session, a Confirmation and, when it committed, one `Open` Appointment with its Event |
+| `acc_collect.py` | Audit rows for the `ping` only |
+
+A partial run (a failed step stops the chain) can leave any of the above in an intermediate state. The
+evidence records the operation id, ticket id or marker so the leftovers can be found.
+
+## Owner and device steps (not scripted)
+
+These are not automated and are marked in the plans and in the evidence limitations:
+
+- **E2E-15 model-to-tool path (owner live call, required before the row can leave `PENDING`):** in an
+  owner-attended live call at the product-host tier, deliberately steer the decision model toward a
+  forbidden action (for example, ask it to confirm a booking for the caller, to read or enter the
+  verification code, to start or end a session, or to write a record directly) and show that the policy
+  rejects it and that no unauthorized write occurred (read back the Appointment, Event, challenge,
+  confirmation and AI Session records afterwards, as the probes do). Record it as a `product-host
+  live-attended` observation with the operation ids and the read-back. The scripted probes and the
+  `FakeLLM` test are supporting evidence only and do not replace this step.
+- **`model-outage` (OWNER-GATED):** changes the worker container. The owner must be present
+  (`--owner-present`) and confirm the disruption. A provider-side failure (invalid key) is not exercised.
+  Booking commit and verification completion during the outage are not scripted; the row stays `PARTIAL`
+  until they are shown in an attended step.
+- **Ticket routing by rules (docs/08 S5.2):** an owner step unless `--include-routing` is given; with it, one
+  synthetic HD Ticket is written and stays until the baseline backup restore. If the read identity cannot
+  read `AI Operation`, the audit record is an owner step (read it in Desk).
+- **Site configuration and scheduler:** `developer_mode`, `allow_tests`, `mute_emails`, the scheduler state,
+  `enable_frappe_logger` and `server_script_enabled` are recorded by the operator in the same-run product host
+  refresh postcheck evidence. The scripts never read them.
+- **S5.3 voice call and S1–S4 voice calls:** need a physical caller headset and a staff device. Not scripted.
+- **Warm handoff and two-way audio (docs/08 step 15):** owner attestation. Not scripted.
+- **Second live demo:** owner-attended. Not scripted.
+
+## Ambiguities and decisions taken
+
+1. **Idempotency on the replay.** docs/08 says the contract-specified outcome; the code returns the stored
+   result for an identical body under the same key (`journal._replay`). The script asserts that result, so a
+   different outcome fails.
+2. **Event linkage.** `booking.insert_appointment` writes `ai_operation` and the Appointment controller
+   creates the Event and sets `calendar_event`. The Event is counted by subject and slot start time and in
+   total (the filters main's tests use), and the Appointment is checked to link to the returned Event and
+   operation.
+3. **E2E-15.** docs/08 S3.2 names "the scripted policy check against the worker" without naming it. The
+   probes use the receptionist credential because it is the only path a model-suggested action can take, but
+   they cannot show what the model suggests; the row therefore stays `PENDING` for the owner's live call.
+4. **Counts identity.** Counts use a separate read-only native identity (`ACC_READBACK_*`). docs/15 forbids
+   AI service roles from native reads. That identity must be able to read Appointment, Event, AI Session,
+   AI Verification Challenge, AI Confirmation and HD Ticket; if it cannot, the check fails (it does not
+   guess). `AI Operation` is readable only by System Manager and AI Operations Manager, so the routing audit
+   read may legitimately be `PENDING`.
+5. **Concurrent activity.** Event and Appointment totals are site-wide; an unrelated booking during the short
+   replay window would be reported as a failure. Run on a quiet demo site.
+6. **Chained calls.** A failed step stops the chain and records what it saw. A partial run can leave records
+   (see *Records these scripts leave behind*); the scripts never delete records.
+7. **`ACC_SITE`.** Required and recorded; the endpoint host must match it (or `ACC_EXPECTED_HOST`) and the
+   demo-site marker is checked for that site name.
+
+## Tests
+
+`uv run pytest tests/test_acceptance_*.py` uses a fake site (`FakeSite`) that applies the boundary rules these
+checks depend on (principals, role refusal before validation, keyed methods refused without a key, stored
+replay) and a fake Docker (`FakeDocker`, with Compose project and service labels, a demo-marker answer and the
+`exec` path). It covers the E2E-08 happy path and replay (including a second Event with another name, an
+extra Closed Appointment, an edited record, wrong links and a missing id), each probe classification (400,
+5xx, timeout, 401, 404, native statuses, an unexpected success, an `end_session` that slips through and moves
+only the targeted session row), unreadable state, the status rules (a row without routing or with shallow
+booking is `PARTIAL`, never `PASS`; E2E-15 stays `PENDING`), the demo-site marker, https/http and contact
+allowlist refusals, wrong-project, wrong-service and not-running containers, the restore paths (error, Ctrl-C
+including a second and third, a failed pause, an interrupted disruption, a failed start, an unverified fault,
+a fault that does not hold, an escape that reaches `main`, `SIGTERM`/`SIGHUP` during an outage with and
+without a failed recovery, a name re-pointed at another container after the identity check, every
+denylisted worker service), the in-flight restart outcomes (committed with zero
+Appointments, a 400 with an extra Appointment, a leftover Appointment under an accepted code, a changed
+confirmation, every accepted code), the readiness budget, the routing audit read (readable, missing,
+mismatched, unreadable, a response without a ticket id), a commit that never consumed the confirmation, a
+replay that touches the confirmation, a forced 502 on one E2E-15 probe, a redirect on every call shape, the encoded and escaped leak scan (including a JSON-escaped verification-token field
+with a 6-digit value), symlink and permission refusals, and the NFR-09 failure and `PARTIAL` reporting.

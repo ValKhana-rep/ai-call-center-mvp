@@ -1,0 +1,251 @@
+app_name = "ai_call_center"
+app_title = "AI Call Center"
+app_publisher = "Jovaughn Bennett (ValKhana project)"
+app_description = "AI call-center policy boundary, operation journal, and audit log for Frappe"
+app_email = "ops@example.test"
+app_license = "AGPL-3.0-or-later"
+
+# Apps
+# ------------------
+
+required_apps = ["frappe/erpnext", "frappe/helpdesk"]
+
+# Synthetic seed (see ai_call_center/seeding.py)
+# ----------------------------------------------
+# The numbered files in ai_call_center/seed/ are the only seed source and are imported in order
+# by an explicit, idempotent hook. There is intentionally NO `fixtures` declaration, so
+# `bench export-fixtures` has nothing to export and cannot capture non-seed site data.
+
+# NOD-02b: nod_access.apply runs last (HD Ticket field level 9 + Custom DocPerm rows need the Helpdesk setup above).
+after_install = [
+	"ai_call_center.seeding.seed",
+	"ai_call_center.booking_setup.setup",
+	"ai_call_center.kb_tkt_setup.setup",
+	"ai_call_center.ticket_setup.setup",
+	"ai_call_center.nod_access.apply",
+]
+after_migrate = [
+	"ai_call_center.seeding.seed",
+	"ai_call_center.booking_setup.setup",
+	"ai_call_center.kb_tkt_setup.setup",
+	"ai_call_center.ticket_setup.setup",
+	"ai_call_center.nod_access.apply",
+]
+
+scheduler_events = {
+	"daily": ["ai_call_center.seeding.ensure_holiday_list"],
+	# NOD-02c (docs/12 §3 "NOD-02c"): mark lapsed management proposals expired/revoked + audit.
+	"hourly": ["ai_call_center.management.sweep_proposals"],
+	# AUTO-02 (docs/12 §4.1): lease expiry, 2-minute reconcile and due retries of outbound events.
+	"cron": {"* * * * *": ["ai_call_center.delivery.run_scheduled"]},
+}
+
+# AI boundary (FND-02, docs/12 §1.1): classify -> enforce after authentication -> envelope + audit
+# --------------------------------------------------------------------------------------------
+before_request = [
+	"ai_call_center.boundary.before_request",
+	# SEC-02d (docs/12 §1.7): a revoked staff sid re-cached in Redis resumes as an expired session.
+	"ai_call_center.staff_sessions.before_request",
+]
+# AUTO-02 (docs/12 §4.1): the `AI Automation` principal may reach only its own covered methods. `enforce`
+# (request gate) answers non-app requests first; `confine_principal` then refuses the allowlisted names.
+# Applies to requests that reach these hooks. Frappe runs its own password login first for `cmd=login` and
+# `/api/method/login` only; a successful one can create a session before a hook's 403 (the seeded user has no password).
+auth_hooks = ["ai_call_center.boundary.enforce", "ai_call_center.api.automation.confine_principal"]
+after_request = ["ai_call_center.boundary.after_request"]
+
+# Desk metadata writes on the protected AI DocTypes (FND-02, docs/12 §1.2): these native Desk methods
+# write `_liked_by` / `_user_tags` / `_assign` / `_comments` with raw frappe.db calls (no controller),
+# so each is wrapped: refused + audited on protected DocTypes, delegated unchanged otherwise.
+# Must equal ai_call_center.desk_guard.GUARDED (asserted by the test suite).
+# G3: the Desk notification counter for Event calls the native get_events in Python (not interceptable by name).
+notification_config = "ai_call_center.desk_guard.get_notification_config"
+
+override_whitelisted_methods = {
+	"frappe.desk.like.toggle_like": "ai_call_center.desk_guard.toggle_like",
+	"frappe.desk.doctype.tag.tag.add_tag": "ai_call_center.desk_guard.add_tag",
+	"frappe.desk.doctype.tag.tag.add_tags": "ai_call_center.desk_guard.add_tags",
+	"frappe.desk.doctype.tag.tag.remove_tag": "ai_call_center.desk_guard.remove_tag",
+	"frappe.desk.form.assign_to.add": "ai_call_center.desk_guard.assign_add",
+	"frappe.desk.form.assign_to.add_multiple": "ai_call_center.desk_guard.assign_add_multiple",
+	"frappe.desk.form.assign_to.remove": "ai_call_center.desk_guard.assign_remove",
+	"frappe.desk.form.assign_to.remove_multiple": "ai_call_center.desk_guard.assign_remove_multiple",
+	"frappe.desk.form.utils.add_comment": "ai_call_center.desk_guard.add_comment",
+	# SEC-02a: the RPC secret read is refused on protected DocTypes (AI Settings.pepper_secret).
+	"frappe.client.get_password": "ai_call_center.desk_guard.get_password",
+	# R1: the calendar view reads Public events with raw SQL (no permission query conditions).
+	"frappe.desk.doctype.event.event.get_events": "ai_call_center.desk_guard.get_events",
+	# Helpdesk onboarding endpoint leaks ticket existence / earliest owned ticket via raw get_all.
+	"helpdesk.api.onboarding.get_first_ticket": "ai_call_center.desk_guard.get_first_ticket",
+	# SEC-02d (docs/12 §1.7): native bulk User Permission writes without document events; the
+	# wrappers delegate unchanged, then revoke the affected user's sessions. Must equal
+	# ai_call_center.staff_sessions.WRAPPED.
+	"frappe.core.doctype.user_permission.user_permission.clear_user_permissions": (
+		"ai_call_center.staff_sessions.clear_user_permissions"
+	),
+	"frappe.core.doctype.user_permission.user_permission.add_user_permissions": (
+		"ai_call_center.staff_sessions.add_user_permissions"
+	),
+}
+
+# KB-TKT ticket tools (docs/12 §3 "KB-TKT tickets"; OC-7, OC-10, K3): HD Ticket AI fields and assignment
+# (ToDo) protection, AI principals denied native HD Ticket access, no Email Queue row during a tool write.
+# ------------------------------------------------------------------------------------------------
+has_permission = {
+	# NOD-02b (deny-only, ANDed with the KB-TKT guard below): Nod-only supervisors read only their own teams' tickets.
+	"HD Ticket": [
+		"ai_call_center.ticket_guard.ticket_has_permission",
+		"ai_call_center.nod_access.ticket_has_permission",
+	],
+	"Comment": "ai_call_center.ticket_guard.comment_has_permission",
+	"Appointment": "ai_call_center.booking_guard.appointment_has_permission",
+	# R1: the Event and ToDo a booking creates are not readable by AI principals.
+	"Event": "ai_call_center.booking_guard.ai_blind_has_permission",
+	"Event Participants": "ai_call_center.booking_guard.ai_blind_has_permission",
+	# ToDo carries both guards (KB-TKT assignment protection, BOOK-03 AI-blind); Frappe ANDs them.
+	"ToDo": [
+		"ai_call_center.ticket_guard.todo_has_permission",
+		"ai_call_center.booking_guard.ai_blind_has_permission",
+	],
+	"Communication": "ai_call_center.booking_guard.ai_blind_has_permission",
+	"Communication Link": "ai_call_center.booking_guard.ai_blind_has_permission",
+	# NOD-02c: a proposal is readable only where its target HD Ticket is (Helpdesk team restrictions).
+	"AI Management Proposal": "ai_call_center.management.proposal_has_permission",
+}
+permission_query_conditions = {
+	# NOD-02b (deny-only, ANDed with the KB-TKT condition below): Nod-only supervisors see only their own teams' tickets.
+	"HD Ticket": [
+		"ai_call_center.ticket_guard.ticket_permission_query_conditions",
+		"ai_call_center.nod_access.ticket_query_conditions",
+	],
+	"Comment": "ai_call_center.ticket_guard.comment_permission_query_conditions",
+	"Event": "ai_call_center.booking_guard.ai_blind_query_conditions",
+	"Event Participants": "ai_call_center.booking_guard.ai_blind_query_conditions",
+	"ToDo": [
+		"ai_call_center.ticket_guard.todo_permission_query_conditions",
+		"ai_call_center.booking_guard.ai_blind_query_conditions",
+	],
+	"Communication": "ai_call_center.booking_guard.ai_blind_query_conditions",
+	"Communication Link": "ai_call_center.booking_guard.ai_blind_query_conditions",
+	# NOD-02c: a proposal is readable only where its target HD Ticket is (Helpdesk team restrictions).
+	"AI Management Proposal": "ai_call_center.management.proposal_permission_query_conditions",
+}
+# SEC-02 contracts: Contact field protection (SEC-02c, docs/12 §1.6; direct child-row writes never
+# run the parent's validate, so its sensitive child DocTypes are hooked too and the handlers ignore
+# rows whose parent is not a Contact), staff session revocation (SEC-02d, OC-11, docs/12 §1.7:
+# User / Has Role / User Permission / Role / User Type changes revoke after commit) and verification
+# following the Contact (SEC-02f, docs/12 §1.9) are all implemented.
+# ---------------------------------------------------------------------------------------
+doc_events = {
+	# AUTO-02 event identity (docs/12 §4.1, OC-12): event rows in the same transaction as the change.
+	"AI Operation": {"on_update": "ai_call_center.events.on_operation_update"},
+	# HD Ticket: AUTO-02 ticket.resolved (on_update) + KB-TKT ticket_guard (OC-7, OC-10, K3). ONE key: a
+	# second "HD Ticket" key in this literal would silently replace this one. No event is on both sides.
+	"HD Ticket": {
+		"on_update": "ai_call_center.events.on_ticket_update",
+		"before_validate": "ai_call_center.ticket_guard.ticket_before_validate",
+		"validate": "ai_call_center.ticket_guard.ticket_validate",
+		"on_trash": "ai_call_center.ticket_guard.ticket_on_trash",
+		"before_rename": "ai_call_center.ticket_guard.ticket_before_rename",
+	},
+	"Contact": {
+		"validate": "ai_call_center.contact_guard.validate_contact",
+		"before_rename": "ai_call_center.contact_guard.before_contact_rename",
+		# SEC-02f: verification follows the Contact (identifying change or rename ends it).
+		"before_save": "ai_call_center.profile.on_contact_before_save",
+		"on_update": "ai_call_center.profile.on_contact_update",
+		"after_rename": "ai_call_center.profile.after_contact_rename",
+		"on_trash": "ai_call_center.profile.on_contact_trash",
+	},
+	"Contact Email": {
+		"validate": "ai_call_center.contact_guard.validate_contact_child",
+		"on_update": "ai_call_center.profile.on_contact_child_change",  # SEC-02f
+		"on_trash": [
+			"ai_call_center.contact_guard.on_contact_child_trash",
+			"ai_call_center.profile.on_contact_child_change",  # SEC-02f
+		],
+	},
+	"Contact Phone": {
+		"validate": "ai_call_center.contact_guard.validate_contact_child",
+		"on_update": "ai_call_center.profile.on_contact_child_change",  # SEC-02f
+		"on_trash": [
+			"ai_call_center.contact_guard.on_contact_child_trash",
+			"ai_call_center.profile.on_contact_child_change",  # SEC-02f
+		],
+	},
+	"Dynamic Link": {
+		"validate": "ai_call_center.contact_guard.validate_contact_child",
+		"on_update": "ai_call_center.profile.on_contact_child_change",  # SEC-02f
+		"on_trash": [
+			"ai_call_center.contact_guard.on_contact_child_trash",
+			"ai_call_center.profile.on_contact_child_change",  # SEC-02f
+		],
+	},
+	# CALL-01 (docs/12 §2.3): native Telephony TP Call Log; AI principals write it only through calls.log_call.
+	"TP Call Log": {
+		"before_validate": "ai_call_center.call_guard.guard_call_log_write",
+		"on_trash": "ai_call_center.call_guard.guard_call_log_write",
+		"before_rename": "ai_call_center.call_guard.guard_call_log_write",
+	},
+	"User": {
+		"on_update": "ai_call_center.staff_sessions.on_user_change",
+		"on_trash": "ai_call_center.staff_sessions.on_user_change",
+	},
+	"Has Role": {
+		"after_insert": "ai_call_center.staff_sessions.on_has_role_change",
+		"on_update": "ai_call_center.staff_sessions.on_has_role_change",
+		"on_trash": "ai_call_center.staff_sessions.on_has_role_change",
+	},
+	"User Permission": {
+		"after_insert": "ai_call_center.staff_sessions.on_user_permission_change",
+		"on_update": "ai_call_center.staff_sessions.on_user_permission_change",
+		"on_trash": "ai_call_center.staff_sessions.on_user_permission_change",
+	},
+	"Role": {
+		# before_validate: Role.validate raw-deletes a disabled role's Has Role rows before any
+		# `validate` doc-event hook runs (controller first, then hooks), so holders are captured here.
+		"before_validate": "ai_call_center.staff_sessions.on_role_change",
+		"on_update": "ai_call_center.staff_sessions.on_role_change",
+	},
+	"User Type": {
+		"on_update": "ai_call_center.staff_sessions.on_user_type_change",
+	},
+	# BOOK-03 (docs/12): appointment validation / cleanup / rename guards (ERPNext Appointment).
+	# The "HD Ticket" handlers from origin/main are already in the single HD Ticket key above (plus
+	# on_update); a second "HD Ticket" key here would silently replace that one, so it is not repeated.
+	"Appointment": {
+		"validate": "ai_call_center.booking_guard.appointment_validate",
+		"on_trash": "ai_call_center.booking_guard.appointment_on_trash",
+		"before_rename": "ai_call_center.booking_guard.appointment_before_rename",
+	},
+	"ToDo": {
+		"validate": "ai_call_center.ticket_guard.todo_validate",
+		"on_trash": "ai_call_center.ticket_guard.todo_on_trash",
+	},
+	"Email Queue": {
+		# Both list entries run: PR #22 outbound refusal for AI operations, then the KB-TKT write guard.
+		"before_insert": [
+			"ai_call_center.booking_guard.refuse_outbound_for_ai",
+			"ai_call_center.ticket_guard.refuse_outbound_during_ai_write",
+		],
+	},
+	"Event": {"before_insert": "ai_call_center.booking_guard.event_before_insert"},
+	# Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): the share
+	# Frappe's assign_to creates for an assignee without read is refused for Nod-only supervisors.
+	"DocShare": {
+		"validate": "ai_call_center.nod_access.refuse_assignment_share",
+	},
+}
+
+# ERPNext's Appointment controller, unchanged except that a failed native permission check is recorded
+# for the durable audit (frappe.client.bulk_update answers HTTP 200 with the refusal inside).
+# KB-TKT (docs/12 "KB article approval", OC-14): Helpdesk's HD Article controller plus the AI approval
+# policy (approve/revoke action, approval-field protection, invalidation on edit/unpublish/archive).
+override_doctype_class = {
+	"Appointment": "ai_call_center.booking_guard.GuardedAppointment",
+	"HD Article": "ai_call_center.kb_approval.AIApprovedHDArticle",
+}
+
+# Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): Nod-only supervisors are
+# never picked by HD Ticket assignment rules (mixin, composes with Helpdesk's Assignment Rule override).
+extend_doctype_class = {"Assignment Rule": ["ai_call_center.nod_access.TicketAssignmentRule"]}

@@ -1,0 +1,29 @@
+[
+ {
+  "desk_access": 0,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Role",
+  "is_custom": 1,
+  "name": "AI Receptionist",
+  "role_name": "AI Receptionist"
+ },
+ {
+  "desk_access": 0,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Role",
+  "is_custom": 1,
+  "name": "AI Trusted Runtime",
+  "role_name": "AI Trusted Runtime"
+ },
+ {
+  "desk_access": 1,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Role",
+  "is_custom": 1,
+  "name": "AI Operations Manager",
+  "role_name": "AI Operations Manager"
+ }
+]

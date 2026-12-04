@@ -1,0 +1,23 @@
+[
+ {
+  "content": "<p>Demo Clinic is open Monday through Friday from 09:00 to 17:00.</p>",
+  "doctype": "HD Article",
+  "name": "Demo Clinic: Hours and Location",
+  "status": "Published",
+  "title": "Demo Clinic: Hours and Location"
+ },
+ {
+  "content": "<p>Appointments can be booked, rescheduled, or canceled up to 24 hours in advance.</p>",
+  "doctype": "HD Article",
+  "name": "Demo Clinic: Appointment Policy",
+  "status": "Published",
+  "title": "Demo Clinic: Appointment Policy"
+ },
+ {
+  "content": "<p>Internal draft note: seasonal hours update under review.</p>",
+  "doctype": "HD Article",
+  "name": "Demo Clinic: Draft Seasonal Notice",
+  "status": "Draft",
+  "title": "Demo Clinic: Draft Seasonal Notice"
+ }
+]

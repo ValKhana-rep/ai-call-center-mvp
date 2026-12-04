@@ -1,0 +1,191 @@
+# syntax=docker/dockerfile:1.28.0@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b
+# Frappe v16 image for the AI call-center MVP, derived minimally from frappe_docker v4.2.0
+# images/custom/Containerfile (commit 61d35da827ebc04d01b64c9e78385597ccebc9d8).
+# frappe_docker is MIT-licensed (Copyright (c) 2017 Frappe Technologies Pvt. Ltd.); its copyright
+# and permission notice is in deploy/compose/LICENSE.frappe_docker and is copied into the image
+# (/usr/share/doc/frappe_docker/LICENSE) with the frappe_docker runtime resources below (from
+# this repo: frappe_docker's own .dockerignore excludes LICENSE from the `frappe_docker` context).
+#
+# Why not the upstream Containerfile: it runs `bench init --frappe-branch <tag> --apps_path`,
+# which clones frappe and every app BY TAG inside the build and strips `.git`, so the commit that
+# was actually installed can never be checked, and it installs unpinned `frappe-bench`, Node (nvm
+# `install 24`) and Yarn. Differences from upstream, all deliberate:
+#   * frappe + every app is fetched by commit SHA through deploy/lib/pins.py (`git fetch <sha>`,
+#     `rev-parse HEAD` asserted) BEFORE any of its code runs, then handed to Bench as a verified
+#     local path (`bench init --frappe-path /home/frappe/verified/frappe`,
+#     `bench get-app /home/frappe/verified/<app>`); each apps/<app> HEAD is asserted again before
+#     `.git` is removed.
+#   * frappe-bench is installed from the hash-locked deploy/requirements-bench.txt (--require-hashes)
+#     and `bench --version` is asserted; Node is the sha256-verified official tarball (no nvm);
+#     Yarn is the sha512-verified npm tarball; the wkhtmltopdf .deb is sha256-verified.
+#   * frappe_docker runtime resources come from the named build context `frappe_docker`, a
+#     `git archive` of the pinned commit made by deploy/build-image.sh.
+#   * One multi-stage build (no separate custom-base image); assets built once at the end.
+# Every pin is passed in by deploy/build-image.sh from deploy/pins.json; the ARGs have no defaults
+# so a build that bypasses the script fails. Build ONLY via `bash deploy/build-image.sh`.
+
+ARG PYTHON_BASE
+FROM ${PYTHON_BASE} AS base
+
+COPY --from=frappe_docker resources/core/nginx/nginx-template.conf /templates/nginx/frappe.conf.template
+COPY --from=frappe_docker resources/core/nginx/nginx-entrypoint.sh /usr/local/bin/nginx-entrypoint.sh
+COPY --from=frappe_docker resources/core/nginx/security_headers.conf /etc/nginx/snippets/security_headers.conf
+COPY deploy/compose/nginx-acc-logging.conf /etc/nginx/snippets/acc_logging.conf
+COPY deploy/compose/LICENSE.frappe_docker /usr/share/doc/frappe_docker/LICENSE
+COPY deploy/requirements-bench.txt /opt/pins/requirements-bench.txt
+
+ARG WKHTMLTOPDF_VERSION
+ARG WKHTMLTOPDF_DISTRO
+ARG WKHTMLTOPDF_SHA256_AMD64
+ARG WKHTMLTOPDF_SHA256_ARM64
+ARG NODE_VERSION
+ARG NODE_SHA256_LINUX_X64
+ARG NODE_SHA256_LINUX_ARM64
+ARG YARN_VERSION
+ARG YARN_SHA512_BASE64
+ARG BENCH_VERSION
+ARG INSTALL_CHROMIUM=true
+
+# Same layout as upstream (PATH=${NVM_DIR}/current/bin) without nvm itself.
+ENV NVM_DIR=/home/frappe/.nvm
+ENV PATH=${NVM_DIR}/current/bin/:${PATH}
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN set -eux; \
+    for v in WKHTMLTOPDF_VERSION WKHTMLTOPDF_DISTRO WKHTMLTOPDF_SHA256_AMD64 WKHTMLTOPDF_SHA256_ARM64 \
+             NODE_VERSION NODE_SHA256_LINUX_X64 NODE_SHA256_LINUX_ARM64 YARN_VERSION YARN_SHA512_BASE64 BENCH_VERSION; do \
+      if [ -z "${!v}" ]; then echo "build arg $v is required (use deploy/build-image.sh)" >&2; exit 1; fi; \
+    done; \
+    case "$(uname -m)" in \
+      x86_64) DEB_ARCH=amd64; NODE_ARCH=x64; WK_SHA="${WKHTMLTOPDF_SHA256_AMD64}"; NODE_SHA="${NODE_SHA256_LINUX_X64}" ;; \
+      aarch64) DEB_ARCH=arm64; NODE_ARCH=arm64; WK_SHA="${WKHTMLTOPDF_SHA256_ARM64}"; NODE_SHA="${NODE_SHA256_LINUX_ARM64}" ;; \
+      *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    useradd -u 1000 -g 0 -d /home/frappe -ms /bin/bash frappe; \
+    apt-get update; \
+    apt-get install --no-install-recommends -y \
+      ca-certificates curl git vim nginx gettext-base file xz-utils openssl \
+      libpango-1.0-0 libharfbuzz0b libpangoft2-1.0-0 libpangocairo-1.0-0 \
+      restic gpg mariadb-client less libpq-dev postgresql-client wait-for-it jq media-types; \
+    . /etc/os-release; \
+    if [ "$VERSION_CODENAME" = "trixie" ]; then apt-get install --no-install-recommends -y tzdata-legacy; fi; \
+    node_tar="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"; \
+    curl -fsSLo "/tmp/${node_tar}" "https://nodejs.org/dist/v${NODE_VERSION}/${node_tar}"; \
+    echo "${NODE_SHA}  /tmp/${node_tar}" | sha256sum -c -; \
+    mkdir -p "${NVM_DIR}/versions/node/v${NODE_VERSION}"; \
+    tar -xJf "/tmp/${node_tar}" -C "${NVM_DIR}/versions/node/v${NODE_VERSION}" --strip-components=1; \
+    ln -s "${NVM_DIR}/versions/node/v${NODE_VERSION}" "${NVM_DIR}/current"; \
+    rm "/tmp/${node_tar}"; \
+    test "$(node --version)" = "v${NODE_VERSION}"; \
+    curl -fsSLo /tmp/yarn.tgz "https://registry.npmjs.org/yarn/-/yarn-${YARN_VERSION}.tgz"; \
+    test "$(openssl dgst -sha512 -binary /tmp/yarn.tgz | openssl base64 -A)" = "${YARN_SHA512_BASE64}"; \
+    npm install -g /tmp/yarn.tgz; \
+    rm /tmp/yarn.tgz; \
+    test "$(yarn --version)" = "${YARN_VERSION}"; \
+    corepack enable pnpm; \
+    deb="wkhtmltox_${WKHTMLTOPDF_VERSION}.${WKHTMLTOPDF_DISTRO}_${DEB_ARCH}.deb"; \
+    curl -fsSLo "/tmp/${deb}" "https://github.com/wkhtmltopdf/packaging/releases/download/${WKHTMLTOPDF_VERSION}/${deb}"; \
+    echo "${WK_SHA}  /tmp/${deb}" | sha256sum -c -; \
+    apt-get install -y "/tmp/${deb}"; \
+    rm "/tmp/${deb}"; \
+    if [ "$INSTALL_CHROMIUM" != "false" ]; then \
+      DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y chromium-headless-shell; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*; \
+    rm -fr /etc/nginx/sites-enabled/default; \
+    mkdir -p /etc/nginx/snippets; \
+    pip3 install --no-cache-dir --require-hashes -r /opt/pins/requirements-bench.txt; \
+    test "$(bench --version)" = "${BENCH_VERSION}"; \
+    sed -i '/user www-data/d' /etc/nginx/nginx.conf; \
+    # Access log without query strings: replace the stock http-level access_log (default `combined`, which \
+    # records the full request line) by the acc_noquery include; fail the build unless the stock line is \
+    # found exactly once and no other access_log remains. Error log: explicit `error` level (docs/15). \
+    test "$(grep -c '^[[:space:]]*access_log /var/log/nginx/access.log;$' /etc/nginx/nginx.conf)" = 1; \
+    sed -i 's|^\([[:space:]]*\)access_log /var/log/nginx/access.log;$|\1include /etc/nginx/snippets/acc_logging.conf;|' /etc/nginx/nginx.conf; \
+    test "$(grep -c 'access_log' /etc/nginx/nginx.conf)" = 0; \
+    test "$(grep -c '^error_log /var/log/nginx/error.log;$' /etc/nginx/nginx.conf)" = 1; \
+    sed -i 's|^error_log /var/log/nginx/error.log;$|error_log /var/log/nginx/error.log error;|' /etc/nginx/nginx.conf; \
+    ln -sf /dev/stdout /var/log/nginx/access.log && ln -sf /dev/stderr /var/log/nginx/error.log; \
+    touch /run/nginx.pid; \
+    chgrp -R 0 /home/frappe /etc/nginx /var/log/nginx /var/lib/nginx /run; \
+    chmod -R g=u /home/frappe /etc/nginx /var/log/nginx /var/lib/nginx /run; \
+    chmod 755 /usr/local/bin/nginx-entrypoint.sh; \
+    chmod 644 /templates/nginx/frappe.conf.template
+
+
+FROM base AS builder
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
+    wget libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev libpq-dev \
+    libffi-dev liblcms2-dev libldap2-dev libmariadb-dev libsasl2-dev libtiff-dev libwebp-dev \
+    pkg-config redis-tools rlwrap tk8.6-dev cron gcc build-essential libbz2-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --chown=frappe:0 deploy/pins.json /opt/pins/pins.json
+COPY --chown=frappe:0 deploy/lib/pins.py /opt/pins/lib/pins.py
+
+USER frappe
+
+# 1. Fetch frappe + every app by commit SHA and verify HEAD before any of their code runs.
+RUN python3 /opt/pins/lib/pins.py --pins /opt/pins/pins.json fetch /home/frappe/verified
+
+# 2. Hand the verified local checkouts to Bench (no tag is ever resolved inside the build).
+RUN set -eux; \
+    bench init \
+      --frappe-path=/home/frappe/verified/frappe \
+      --no-procfile \
+      --no-backups \
+      --skip-redis-config-generation \
+      --skip-assets \
+      --verbose \
+      /home/frappe/frappe-bench; \
+    cd /home/frappe/frappe-bench; \
+    for app in $(python3 /opt/pins/lib/pins.py --pins /opt/pins/pins.json sources | cut -f1 | grep -vx frappe); do \
+      bench get-app --skip-assets "/home/frappe/verified/${app}"; \
+    done
+
+# 3. Local monorepo app (its commit is this repository's commit).
+COPY --chown=frappe:0 apps/ai_call_center /home/frappe/frappe-bench/apps/ai_call_center
+
+# 4. Re-assert every apps/<app> HEAD (before .git removal), add ai_call_center, build assets, clean.
+RUN set -eux; \
+    cd /home/frappe/frappe-bench; \
+    python3 /opt/pins/lib/pins.py --pins /opt/pins/pins.json verify-apps /home/frappe/frappe-bench/apps; \
+    ./env/bin/pip install --no-cache-dir --no-deps -e apps/ai_call_center; \
+    ./env/bin/python -c 'from pathlib import Path; p = Path("sites/apps.txt"); apps = [a.strip() for a in p.read_text().splitlines() if a.strip()]; "ai_call_center" not in apps and apps.append("ai_call_center"); p.write_text("\n".join(apps) + "\n")'; \
+    bench build; \
+    echo "{}" > sites/common_site_config.json; \
+    find apps -mindepth 1 -path "*/.git" | xargs rm -fr; \
+    rm -rf /home/frappe/verified; \
+    chmod -R g=u /home/frappe/frappe-bench
+
+FROM base AS backend
+
+USER frappe
+
+COPY --from=builder --chown=frappe:0 /home/frappe/frappe-bench /home/frappe/frappe-bench
+
+WORKDIR /home/frappe/frappe-bench
+
+RUN chmod g=u /home/frappe/frappe-bench && \
+  cp -r /home/frappe/frappe-bench/sites/assets /home/frappe/frappe-bench/assets && \
+  rm -rf /home/frappe/frappe-bench/sites/assets
+
+VOLUME [ \
+  "/home/frappe/frappe-bench/sites", \
+  "/home/frappe/frappe-bench/logs" \
+]
+
+USER root
+COPY --from=frappe_docker resources/core/main-entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 755 /usr/local/bin/entrypoint.sh
+
+COPY --from=frappe_docker resources/core/start.sh /usr/local/bin/start.sh
+RUN chmod 755 /usr/local/bin/start.sh
+
+USER frappe
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+
+CMD ["start.sh"]

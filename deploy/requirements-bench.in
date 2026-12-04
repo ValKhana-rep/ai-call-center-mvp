@@ -1,0 +1,2 @@
+# Input for deploy/requirements-bench.txt (hash-locked). Regenerate with the command in that file.
+frappe-bench==5.31.1

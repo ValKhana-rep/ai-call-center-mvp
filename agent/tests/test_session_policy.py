@@ -1,0 +1,196 @@
+"""How the session is started: recording policy, audio-only room input, RPC tracing off and the
+real close reason. Hermetic; no LiveKit connection (a live LiveKit Cloud project is not tested)."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+from livekit import rtc
+from livekit.agents import Agent
+from livekit.agents.telemetry import rpc as rpc_tracing
+from livekit.agents.types import recording_enabled
+from livekit.agents.voice.agent_session import _resolve_recording_options
+from livekit.agents.voice.events import CloseEvent, CloseReason
+
+from receptionist.session_policy import (
+    RECORD_POLICY,
+    CloseWatch,
+    keep_rpc_untraced,
+    room_options,
+    start_session,
+)
+from tests.rpc_support import local_participant
+
+
+class RecordingSession:
+    """Captures what ``start_session`` passes to ``AgentSession.start``."""
+
+    def __init__(self) -> None:
+        self.kwargs: dict[str, Any] = {}
+
+    async def start(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+
+
+def start_policy(room: rtc.Room) -> None:
+    from receptionist.session_policy import disable_sdk_rpc_tracing
+
+    disable_sdk_rpc_tracing()
+    keep_rpc_untraced(room)
+
+
+async def test_the_session_starts_with_no_recording_and_redaction_on() -> None:
+    session, agent, room = RecordingSession(), Agent(instructions="x"), object()
+    await start_session(session, agent, room)  # type: ignore[arg-type]
+    assert session.kwargs["agent"] is agent and session.kwargs["room"] is room
+    assert session.kwargs["record"] == {
+        "audio": False,
+        "traces": False,
+        "logs": False,
+        "transcript": False,
+        "redaction": True,
+    }
+    # The SDK accepts that shape and resolves it to "nothing recorded or exported".
+    resolved = _resolve_recording_options(session.kwargs["record"])
+    assert not recording_enabled(resolved)
+    assert resolved["redaction"] is True
+    assert dict(RECORD_POLICY) == session.kwargs["record"]
+
+
+async def test_the_room_text_input_is_off_so_chat_text_cannot_reach_the_model() -> None:
+    session = RecordingSession()
+    await start_session(session, Agent(instructions="x"), object())  # type: ignore[arg-type]
+    options = session.kwargs["room_options"]
+    assert options.text_input is False
+    assert options.get_text_input_options() is None
+    assert room_options().get_text_input_options() is None
+
+
+def room_with_participant() -> tuple[rtc.Room, rtc.LocalParticipant]:
+    participant = local_participant()
+    room = rtc.Room()  # a real emitter; nothing connects
+    room._local_participant = participant
+    return room, participant
+
+
+def sdk_reinstall(room: rtc.Room) -> Callable[..., None]:
+    """What RoomIO's ``connection_state_changed`` listener does on every state change: it looks
+    ``install`` up on the telemetry module at call time."""
+
+    def listener(*_: object) -> None:
+        rpc_tracing.install(room.local_participant)
+
+    return listener
+
+
+@pytest.mark.parametrize("sdk_first", [True, False], ids=["sdk-listener-first", "ours-first"])
+async def test_the_interceptor_is_absent_after_connection_state_changes_in_either_listener_order(
+    sdk_first: bool,
+) -> None:
+    room, participant = room_with_participant()
+    rpc_tracing.install(participant)  # JobContext.connect() did this
+    assert rpc_tracing._interceptor in participant._rpc_interceptors
+    if sdk_first:
+        room.on("connection_state_changed", sdk_reinstall(room))
+        start_policy(room)
+    else:
+        start_policy(room)
+        room.on("connection_state_changed", sdk_reinstall(room))
+    assert participant._rpc_interceptors == []
+    for _ in range(3):
+        room.emit("connection_state_changed", rtc.ConnectionState.CONN_CONNECTED)
+        assert participant._rpc_interceptors == []
+
+
+@pytest.mark.parametrize("sdk_first", [True, False], ids=["sdk-listener-first", "ours-first"])
+async def test_the_removal_alone_also_holds_if_the_sdk_installer_were_not_neutralized(
+    monkeypatch: pytest.MonkeyPatch, sdk_first: bool
+) -> None:
+    room, participant = room_with_participant()
+    real_install = rpc_tracing.install
+    installs: list[object] = []
+
+    def counting_install(local_participant: object) -> bool:
+        installs.append(local_participant)
+        return real_install(local_participant)  # the REAL installer runs
+
+    def sdk_listener(*_: object) -> None:
+        rpc_tracing.install(room.local_participant)  # as RoomIO does: looked up at call time
+
+    if sdk_first:
+        room.on("connection_state_changed", sdk_listener)
+        keep_rpc_untraced(room)
+    else:
+        keep_rpc_untraced(room)
+        room.on("connection_state_changed", sdk_listener)
+    monkeypatch.setattr(rpc_tracing, "install", counting_install)  # undo the neutralization
+    room.emit("connection_state_changed", rtc.ConnectionState.CONN_CONNECTED)
+    assert len(installs) == 1  # the real installer really ran
+    installed = rpc_tracing._interceptor in participant._rpc_interceptors
+    # sdk-first: ours ran after it and removed it at once; ours-first: it is there until the
+    # repeated removal on the next loop turn (so the case cannot pass vacuously)
+    assert installed is (not sdk_first)
+    await asyncio.sleep(0)
+    assert participant._rpc_interceptors == []
+
+
+async def test_removal_is_safe_when_the_interceptor_is_absent() -> None:
+    room, participant = room_with_participant()
+    keep_rpc_untraced(room)
+    keep_rpc_untraced(room)
+    room.emit("connection_state_changed", rtc.ConnectionState.CONN_CONNECTED)
+    assert participant._rpc_interceptors == []
+
+
+def test_the_sdk_calls_install_through_the_module_so_neutralizing_it_covers_both_sites() -> None:
+    from livekit.agents import JobContext
+    from livekit.agents.voice.room_io import RoomIO
+
+    assert "rpc_tracing.install(" in inspect.getsource(JobContext.connect)
+    assert "rpc_tracing.install(" in inspect.getsource(RoomIO._on_connection_state_changed)
+
+
+async def test_starting_the_session_neutralizes_installer_and_disables_session_host() -> None:
+    session = RecordingSession()
+    await start_session(session, Agent(instructions="x"), object())  # type: ignore[arg-type]
+    participant = local_participant()
+    assert rpc_tracing.install(participant) is False
+    assert participant._rpc_interceptors == []
+    # No remote session host: a room participant cannot drive or observe the session over
+    # the `lk.agent.session` byte stream (that would bypass the text-input switch).
+    assert session.kwargs["session_host"] is False
+
+
+def test_disconnected_comes_from_the_real_close_reason() -> None:
+    for reason, disconnected in (
+        (CloseReason.PARTICIPANT_DISCONNECTED, True),
+        (CloseReason.JOB_SHUTDOWN, False),
+        (CloseReason.USER_INITIATED, False),
+        (CloseReason.ERROR, False),
+    ):
+        watch = CloseWatch()
+        assert watch.disconnected is False  # nothing closed yet
+        watch(CloseEvent(reason=reason))
+        assert watch.disconnected is disconnected
+
+
+def test_the_worker_installs_its_caller_pin_after_the_sdk_listeners_and_before_connecting() -> None:
+    from receptionist import agent
+
+    source = inspect.getsource(agent.receptionist_session)
+    start, pin, connect, untraced, register = (
+        source.index(marker)
+        for marker in (
+            "await start_session(",
+            "pin_caller(",
+            "await ctx.connect()",
+            "keep_rpc_untraced(",
+            "channel.register(",
+        )
+    )
+    # RoomIO registers its listeners in start_session; the pin follows them and precedes connect.
+    assert start < pin < connect < untraced < register

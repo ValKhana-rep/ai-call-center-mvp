@@ -1,0 +1,68 @@
+[project]
+name = "ai-call-center-agent"
+version = "0.1.0"
+description = "LiveKit Agents voice receptionist for the synthetic-data AI call-center MVP (from agent-starter-python)."
+readme = "README.md"
+license = "MIT AND PolyForm-Noncommercial-1.0.0"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "livekit-agents==1.8.12",
+    "livekit-plugins-google==1.8.12",
+    "livekit-plugins-openai==1.8.12",
+    # Already required by livekit-agents (httpx2>=2.12,<3); declared because the Frappe client
+    # imports it directly. No new package.
+    "httpx2>=2.12,<3",
+    # Already required by livekit-agents (it serves the worker's own health endpoint); declared
+    # because the opt-in handoff endpoint (receptionist.handoff_endpoint) imports it directly.
+    "aiohttp>=3.13,<4",
+    "python-dotenv>=1.2,<2",
+    # IANA time zone database for `zoneinfo` (business-timezone date awareness); Windows has no
+    # system copy. Linux uses the system database, so the marker leaves its resolution unchanged.
+    "tzdata>=2025.2,<2027; sys_platform == 'win32'",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1,<2.5",
+    "pytest>=9.2.0,<10",
+    "pytest-asyncio>=1.5.0,<2",
+    "ruff>=0.17.5,<0.18",
+]
+
+[tool.uv]
+required-version = "==0.13.10"
+package = false
+# livekit-agents 1.8.12 needs livekit-protocol >= 1.1.31; 1.1.31 is yanked and the next release
+# (2.0.1) was published 2026-11-16, so the agent's cutoff is later than the root project's.
+exclude-newer = "2026-11-17T00:00:00Z"
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+src = ["src", "tests"]
+# Vendored upstream test double (Apache-2.0), kept byte-identical below its header.
+extend-exclude = ["tests/fake_llm.py"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "S", "C4", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]
+
+[tool.mypy]
+strict = true
+python_version = "3.14"
+files = ["src", "tests"]
+exclude = ["^tests/fake_llm\\.py$"]
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["tests.fake_llm"]
+follow_imports = "skip"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["src", "."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

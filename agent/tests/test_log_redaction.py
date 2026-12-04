@@ -1,0 +1,367 @@
+"""Credentials stay out of logs, provider failures included (the guarantee is at the log sink).
+
+The pinned Google realtime plugin logs a connection failure with the raw exception text and the
+traceback before the app's close handler runs. These tests drive the real plugin's error paths
+with no network: a synthetic marker sits in the exception the (stubbed) connection raises."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+from collections.abc import AsyncIterator, Iterator
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from livekit.agents import APIConnectionError, llm
+from livekit.agents.cli.log import ColoredFormatter, JsonFormatter
+from livekit.agents.types import APIConnectOptions
+from livekit.agents.voice.events import CloseReason
+from livekit.plugins import google
+
+from receptionist.log_redaction import install_log_redaction
+
+MARKER = "MARK" + "ER-synthetic-provider-credential-0123"
+PLUGIN_LOGGER = "livekit.plugins.google"
+
+
+class Capture(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+        self.formatted: list[str] = []
+        self.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+        self.formatted.append(self.format(record))  # default formatter: includes exc_text
+
+
+@pytest.fixture
+def sinks() -> Iterator[list[Capture]]:
+    """Handlers on the root logger, the plugin logger and a child of it."""
+    factory = logging.getLogRecordFactory()
+    install_log_redaction()
+    handlers = [Capture(), Capture(), Capture()]
+    targets = [logging.getLogger(), logging.getLogger(PLUGIN_LOGGER)]
+    targets.append(logging.getLogger(PLUGIN_LOGGER + ".child"))
+    levels = [t.level for t in targets]
+    for target, handler in zip(targets, handlers, strict=True):
+        target.addHandler(handler)
+        target.setLevel(logging.DEBUG)
+    try:
+        yield handlers
+    finally:
+        for target, handler, level in zip(targets, handlers, levels, strict=True):
+            target.removeHandler(handler)
+            target.setLevel(level)
+        logging.setLogRecordFactory(factory)
+
+
+def assert_marker_absent(handlers: list[Capture]) -> None:
+    for handler in handlers:
+        for record in handler.records:
+            parts = [record.getMessage(), str(record.msg), repr(record.args)]
+            parts += [str(record.exc_text), str(record.exc_info), str(record.stack_info)]
+            parts += [repr(v) for v in record.__dict__.values()]
+            assert not any(MARKER in part for part in parts), record.getMessage()
+        assert not any(MARKER in line for line in handler.formatted)
+
+
+class FakeLive:
+    """``client.aio.live``: the connection fails, or yields a session whose stream fails."""
+
+    def __init__(self, *, connect_error: bool) -> None:
+        self.connect_error = connect_error
+
+    def connect(self, **_: Any) -> FakeLive:
+        if self.connect_error:
+            raise RuntimeError(f"wss://provider.invalid/live?key={MARKER}")
+        return self
+
+    async def __aenter__(self) -> FakeLive:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    async def receive(self) -> AsyncIterator[Any]:
+        raise RuntimeError(f"stream failed key={MARKER}")
+        yield  # pragma: no cover - makes this an async generator
+
+    async def send_realtime_input(self, **_: Any) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def drive(live: FakeLive, *, retries: int) -> list[llm.RealtimeModelError]:
+    """Run the real plugin session until it gives up; nothing connects."""
+    model = google.realtime.RealtimeModel(
+        model="MARKER-model",
+        api_key="MARKER-synthetic-api-key",
+        vertexai=False,
+        conn_options=APIConnectOptions(max_retry=retries, retry_interval=0.0),
+    )
+    session = model.session()
+    live.live = live  # type: ignore[attr-defined]
+    session._client = SimpleNamespace(aio=live)  # type: ignore[assignment]
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        async with asyncio.timeout(10):
+            while not any(not e.recoverable for e in errors):
+                await asyncio.sleep(0.01)
+    finally:
+        await session.aclose()
+        await model.aclose()
+    return errors
+
+
+async def test_connection_error_text_never_reaches_a_record(sinks: list[Capture]) -> None:
+    errors = await drive(FakeLive(connect_error=True), retries=0)
+    assert MARKER in str(errors[0].error)  # the stub really did raise the marker
+    assert_marker_absent(sinks)
+    redacted = [r for r in sinks[0].records if r.name == PLUGIN_LOGGER and r.levelno >= 40]
+    assert redacted, "the plugin's error record is still emitted, without the provider's text"
+    assert all(r.exc_info is None and r.exc_text is None for r in redacted)
+    assert any("RuntimeError" in r.getMessage() for r in redacted)
+
+
+async def test_retry_warning_and_stream_errors_are_redacted_too(sinks: list[Capture]) -> None:
+    # a stream that fails after connecting: one retry warning, then the final error
+    await drive(FakeLive(connect_error=False), retries=1)
+    assert_marker_absent(sinks)
+    warnings = [r for r in sinks[0].records if r.levelno == logging.WARNING]
+    assert any("RuntimeError" in r.getMessage() for r in warnings)
+
+
+def test_child_logger_records_reach_every_handler_redacted(sinks: list[Capture]) -> None:
+    child = logging.getLogger(PLUGIN_LOGGER + ".child")
+    try:
+        raise RuntimeError(MARKER)
+    except RuntimeError:
+        child.error("boom %s", MARKER, exc_info=True)  # a filter on the parent would not see it
+    child.warning("detail: %s", RuntimeError(MARKER))
+    assert_marker_absent(sinks)
+    assert [len(h.records) for h in sinks] == [2, 2, 2]
+
+
+def test_records_without_exception_content_pass_unchanged(
+    sinks: list[Capture],
+) -> None:
+    log = logging.getLogger(PLUGIN_LOGGER + ".child")
+    log.info("session resumed %s", "abc")
+    log.warning("tool_choice none rejected a call")
+    try:
+        raise RuntimeError(MARKER)
+    except RuntimeError:
+        log.info("informational note inside a handler", exc_info=True)  # below WARNING, redacted
+    try:
+        raise RuntimeError("our own failure")
+    except RuntimeError:
+        logging.getLogger("agent").error("our own error", exc_info=True)  # outside the trees
+    records = sinks[0].records
+    assert [r.getMessage() for r in records[:2]] == [
+        "session resumed abc",
+        "tool_choice none rejected a call",
+    ]
+    assert records[2].exc_info is None
+    assert "RuntimeError" in records[2].getMessage()
+    assert MARKER not in sinks[0].formatted[2]
+    assert records[3].exc_info is not None and "our own failure" in sinks[0].formatted[3]
+
+
+def test_known_sites_without_exc_info_are_withheld(sinks: list[Capture]) -> None:
+    logging.getLogger(PLUGIN_LOGGER).error(f"error in task gemini-realtime-recv: {MARKER}")
+    logging.getLogger("livekit.agents").error(
+        f"AgentSession is closing due to unrecoverable error: {MARKER}"
+    )
+    assert_marker_absent(sinks)
+    assert len(sinks[0].records) == 2
+
+
+def test_install_is_idempotent() -> None:
+    factory = logging.getLogRecordFactory()
+    try:
+        install_log_redaction()
+        once = logging.getLogRecordFactory()
+        install_log_redaction()
+        assert logging.getLogRecordFactory() is once
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        logger = logging.getLogger("livekit.agents.idem")
+        logger.addHandler(handler)
+        try:
+            logger.error("x %s", RuntimeError(MARKER))
+        finally:
+            logger.removeHandler(handler)
+        assert MARKER not in stream.getvalue()
+    finally:
+        logging.setLogRecordFactory(factory)
+
+
+@pytest.mark.parametrize("use_json", [False, True])
+def test_sdk_session_close_debug_extra_redacted_with_livekit_formatters(
+    use_json: bool,
+) -> None:
+    """Real agent_session.py ~1402 DEBUG close log with RealtimeModelError and LiveKit formatter."""
+    factory = logging.getLogRecordFactory()
+    root = logging.getLogger()
+    root_level = root.level
+    sdk_logger = logging.getLogger("livekit.agents.voice.agent_session")
+    sdk_level = sdk_logger.level
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setLevel(logging.DEBUG)
+    if use_json:
+        handler.setFormatter(JsonFormatter())
+    else:
+        handler.setFormatter(
+            ColoredFormatter(
+                "%(asctime)s %(esc_levelcolor)s%(levelname)-4s%(esc_reset)s "
+                "%(name)s %(message)s %(esc_gray)s%(extra)s"
+            )
+        )
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    sdk_logger.setLevel(logging.DEBUG)
+    install_log_redaction()
+    try:
+        err = llm.RealtimeModelError(
+            timestamp=1.0,
+            label="google.realtime.RealtimeModel",
+            error=APIConnectionError(
+                message=f"wss://generativelanguage.googleapis.com/?key={MARKER}"
+            ),
+            recoverable=False,
+        )
+        sdk_logger.debug("session closed", extra={"reason": CloseReason.ERROR.value, "error": err})
+        output = stream.getvalue()
+        assert MARKER not in output
+        assert "livekit.agents.voice.agent_session" in output
+        assert "DEBUG" in output
+        assert "APIConnectionError" in output
+        assert "error" in output
+        if use_json:
+            payload = json.loads(output.strip())
+            assert payload["reason"] == CloseReason.ERROR.value
+            assert payload["error"] == "APIConnectionError"
+            assert payload["level"] == "DEBUG"
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(root_level)
+        sdk_logger.setLevel(sdk_level)
+        logging.setLogRecordFactory(factory)
+
+
+@pytest.mark.parametrize("level", [logging.WARNING, logging.DEBUG])
+def test_extra_error_str_redacted_at_warning_and_debug(sinks: list[Capture], level: int) -> None:
+    """agent_activity.py passes extra={'error': str(e)}; redacted at WARNING and DEBUG."""
+    activity_logger = logging.getLogger("livekit.agents.voice.agent_activity")
+    exc = RuntimeError(f"wss://provider.invalid/ws?key={MARKER}")
+    activity_logger.log(level, "failed to update chat context", extra={"error": str(exc)})
+    assert_marker_absent(sinks)
+    matched = [r for r in sinks[0].records if r.name == "livekit.agents.voice.agent_activity"]
+    assert len(matched) == 1
+    assert matched[0].levelno == level
+    assert "provider error logged without detail" in matched[0].getMessage()
+
+
+def test_ordinary_record_with_harmless_extras_is_unchanged() -> None:
+    """Control: ordinary informational records and non-exception extras are preserved."""
+    factory = logging.getLogRecordFactory()
+    root = logging.getLogger()
+    root_level = root.level
+    sdk_logger = logging.getLogger("livekit.agents.voice.agent_session")
+    sdk_level = sdk_logger.level
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(JsonFormatter())
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    sdk_logger.setLevel(logging.DEBUG)
+    install_log_redaction()
+    try:
+        sdk_logger.debug(
+            "session closed",
+            extra={"reason": CloseReason.USER_INITIATED.value, "error": None, "attempt": 1},
+        )
+        sdk_logger.info("state updated", extra={"room": "demo-room"})
+        lines = [json.loads(line) for line in stream.getvalue().strip().splitlines()]
+        assert lines[0]["message"] == "session closed"
+        assert lines[0]["reason"] == CloseReason.USER_INITIATED.value
+        assert lines[0]["error"] is None
+        assert lines[0]["attempt"] == 1
+        assert lines[1]["message"] == "state updated"
+        assert lines[1]["room"] == "demo-room"
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(root_level)
+        sdk_logger.setLevel(sdk_level)
+        logging.setLogRecordFactory(factory)
+
+
+@pytest.mark.parametrize(
+    ("logger_name", "level"),
+    [
+        ("google_genai._api_client", logging.INFO),
+        ("websockets.client", logging.ERROR),
+        ("websockets.client", logging.DEBUG),
+        ("httpx2", logging.INFO),
+        ("aiohttp.client", logging.DEBUG),
+    ],
+)
+def test_client_library_loggers_are_redacted_at_every_level(
+    sinks: list[Capture], logger_name: str, level: int
+) -> None:
+    lgr = logging.getLogger(logger_name)
+    try:
+        raise RuntimeError(f"https://provider.invalid/?key={MARKER}")
+    except RuntimeError as exc:
+        lgr.log(level, "client failure: %s", exc, exc_info=True)
+    assert_marker_absent(sinks)
+    matched = [r for r in sinks[0].records if r.name == logger_name]
+    assert len(matched) == 1
+    assert "RuntimeError" in matched[0].getMessage()
+
+
+@pytest.mark.parametrize("devmode", [False, True])
+@pytest.mark.parametrize("install_first", [True, False])
+def test_the_cli_handler_is_covered_in_either_install_order(
+    devmode: bool, install_first: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 3 (H4): set logging up the way ``livekit-agents`` ``run_app`` does (``setup_logging``
+    adds one stdout handler to the root logger), install the redaction before it (the worker
+    ``main()`` order) or after it (the job entrypoint order), then log through ``livekit.agents``
+    at DEBUG with an exception-bearing ``extra``: the marker never reaches the handler output."""
+    from livekit.agents.cli.log import setup_logging
+
+    root = logging.getLogger()
+    factory = logging.getLogRecordFactory()
+    before_handlers, before_level = list(root.handlers), root.level
+    try:
+        if install_first:
+            install_log_redaction()
+        setup_logging("DEBUG", devmode=devmode, console=False)
+        install_log_redaction()  # idempotent; also what the job entrypoint does
+        log = logging.getLogger("livekit.agents.voice.test")
+        error = RuntimeError(MARKER)
+        log.debug("closing", extra={"error": error})
+        log.warning("failed: %s", error, exc_info=(RuntimeError, error, None))
+        out = capsys.readouterr()
+        assert MARKER not in out.out and MARKER not in out.err
+        assert "RuntimeError" in out.out  # the class name survives, so the line is still useful
+    finally:
+        for handler in list(root.handlers):
+            if handler not in before_handlers:
+                root.removeHandler(handler)
+        root.setLevel(before_level)
+        logging.setLogRecordFactory(factory)

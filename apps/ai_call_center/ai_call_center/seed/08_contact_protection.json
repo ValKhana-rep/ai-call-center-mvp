@@ -1,0 +1,30 @@
+[
+ {
+  "doc_type": "Contact",
+  "doctype": "Property Setter",
+  "doctype_or_field": "DocType",
+  "name": "Contact-main-track_changes",
+  "property": "track_changes",
+  "property_type": "Check",
+  "value": "1"
+ },
+ {
+  "doctype": "Custom Field",
+  "dt": "Contact",
+  "fieldname": "contact_preference",
+  "fieldtype": "Select",
+  "insert_after": "unsubscribed",
+  "label": "Contact Preference",
+  "options": "\nPhone\nEmail"
+ },
+ {
+  "doctype": "Custom Field",
+  "dt": "Contact",
+  "fieldname": "ai_operation",
+  "fieldtype": "Data",
+  "insert_after": "contact_preference",
+  "label": "AI Operation",
+  "no_copy": 1,
+  "read_only": 1
+ }
+]

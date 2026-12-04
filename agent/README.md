@@ -1,0 +1,612 @@
+# agent/ — LiveKit receptionist (REC-02)
+
+LiveKit Agents voice receptionist that calls the `ai_call_center` Frappe tool API as function
+tools (architecture v1.3, [document 14](../docs/14_ARCHITECTURE_CORRECTION_v1.3.md)). This
+directory is its **own uv project** with its own Python (3.14) and lockfile; the repository root
+environment never imports LiveKit.
+
+**Status and limits.** Everything here is unit-tested with fakes: an in-process contract fake
+(`tests/contract_fake.py`) and LiveKit text mode with a scripted LLM. What has been run: hermetic tests (the contract fake, the real SDK and plugin classes, no network) and one provisional live demo call on an earlier revision (`9350092`) against the demo deployment; nothing at this head has been run live. Nothing has been run against a live Frappe site. Of the
+server methods the agent calls, `ping`, `kb.search_kb`, the test-only `journal_probe` and
+`session.start_session`/`session.end_session` (SEC-02b), the verification and profile methods
+(SEC-02e/f, merged with PR #20), the ticket methods (KB-TKT, PR #27), the booking methods (BOOK-03, PR #22)
+and the call-log method `calls.log_call` (CALL-01, PR #34) are on `main`; the `handoff.*` methods are also
+on `main` via HANDOFF-01 (PR #37, `895d2b7`)
+(see the REC-02 section of
+[document 12](../docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md)).
+
+## Provenance and licences
+
+- Derived from [livekit-examples/agent-starter-python](https://github.com/livekit-examples/agent-starter-python)
+  at `main @ 381ac11180bb18e0837d65bd50c4868a5bb84f87` (2026-11-19), MIT,
+  "Copyright (c) 2025  LiveKit, Inc." — notice kept in [LICENSE-agent-starter](LICENSE-agent-starter).
+  Kept and adapted: `src/agent.py` (now `src/receptionist/agent.py`), `.env.example`, `.gitignore`
+  (subset), the uv/pytest-asyncio layout. Removed: the starter's GitHub workflows,
+  `scenarios.yaml` (LiveKit Cloud simulations), `taskfile.yaml`, `AGENTS.md`/`CLAUDE.md`,
+  `Dockerfile`/`.dockerignore` (no image build in this chunk), the ai-coustics noise-cancellation
+  plugin, expressive mode, keyterm options and the avatar example.
+- `tests/fake_llm.py` is vendored unmodified (header added) from
+  [livekit/agents](https://github.com/livekit/agents) `tests/fake_llm.py` at tag
+  `livekit-agents@1.8.12` (`3e5156882414f4f5919437c1834a4261bdd9ce2a`), Apache-2.0 — licence and
+  NOTICE in [tests/LICENSE-livekit-agents-tests](tests/LICENSE-livekit-agents-tests).
+- Dependency pins and licences: [document 10](../docs/10_UPSTREAM_AND_LICENSE_REGISTER.md).
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `src/receptionist/agent.py` | `Receptionist` agent (instructions, `search_kb`, `create_ticket`, `escalate`, the verification, booking and profile tools, greeting) and the LiveKit worker entry point (starts and ends the session) |
+| `src/receptionist/session_runtime.py` | `SessionRuntime` (trusted-runtime principal; not a model tool): `start_session` with lost-response replay, `log_call` and `end_session` with an evidence-derived outcome |
+| `src/receptionist/verification.py` | `verify_customer`/`check_verification` tool logic and the non-LLM code entry (`VerificationEntry`: simulated delivery, `complete_verification`, rotated-credential adoption) |
+| `src/receptionist/handoff.py` | Browser human handoff, agent side (HANDOFF-01; trusted runtime, not a tool): grant validation, the staff member's room token, the live-audio room watcher, `handoff.complete` with one key per grant, and the handover cleanup |
+| `src/receptionist/handoff_endpoint.py` | The opt-in, single-route room-token listener inside the worker process (loopback by default, one origin, 1 KiB, constant refusal) |
+| `src/receptionist/caller_channel.py` | The caller's runtime-only RPC channel (R10): simulated code delivery, code entry and booking confirm/decline from the caller's browser, bypassing the LLM |
+| `src/receptionist/booking.py` | Booking tool logic (`find_slots`, `propose_booking`, `book`, `reschedule`, `cancel`) and the runtime confirmation component (`RuntimeConfirmation`, trusted-runtime principal; not a model tool) |
+| `src/receptionist/frappe_client.py` | Typed async client for the docs/12 §2.1 envelope |
+| `src/receptionist/contract.py` | Published methods, §2.1 error table, model-safe tool results |
+| `src/receptionist/tools.py` | Tool logic (`search_kb`; `create_ticket`/`escalate`; `get_my_profile`/`update_profile_field`; per-session idempotency `KeyLedger`) |
+| `src/receptionist/config.py`, `secrets.py`, `llm_provider.py` | Environment settings (voice provider, pipeline LLM), redacting secret wrapper, pipeline text-LLM selection |
+| `src/receptionist/log_redaction.py` | Log-record factory and handler filter that withhold provider exception text (including `extra=`) at all levels from the LiveKit, plugin, and client-library log trees (class name only) |
+| `src/receptionist/voice.py` | INF-01: the one factory that builds the voice stack: Gemini Live (`google.realtime.RealtimeModel`, default) or the LiveKit Inference STT + LLM + TTS pipeline |
+| `src/receptionist/usage.py` | INF-01: the one secret-free usage line per call (duration, tokens by modality, latency, error classes) |
+| `tests/contract_fake.py` | In-process fake (`httpx2.MockTransport`) of the FND-02 methods that exist on main plus the agent's reading of the server contract that was **not on main when it was written**: ticket, booking, HANDOFF-01 grant, verification, profile and call-log rows (verification and profile have since merged with PR #20), and the session rows as read from SEC-02b, all with `X-AI-Session` binding |
+| `tests/fake_llm.py` | Vendored scripted LLM for text-mode tests |
+
+## Checks (own environment)
+
+From the repository root:
+
+```console
+uv sync --locked --directory agent
+uv run --directory agent ruff check .
+uv run --directory agent ruff format --check .
+uv run --directory agent mypy
+uv run --directory agent pytest
+```
+
+The tests are hermetic: no LiveKit Cloud, no LLM provider, no Frappe site and no keys. A
+fixture fails any test that opens an IP connection or resolves a host name.
+
+## Configuration
+
+**Business time zone and the date in the instructions.** `AGENT_BUSINESS_TIMEZONE` (optional; an
+IANA zone name; default `America/Jamaica`; validated at startup, an invalid or unloadable zone is
+refused naming the zone) is the zone in which each call's instructions state the current weekday,
+calendar date and time of day. It is computed **per call session**, when that session's
+instructions are built (standard library `datetime` and `zoneinfo`), never at import or worker
+startup, so a worker that stays up overnight gives each call its own date. It must match the
+Frappe site's System Settings time zone: the server's `find_slots` times and `timezone` stay
+authoritative, and a slot reply whose zone name differs from the configured one only logs a warning
+(zone names only). Windows hosts get the IANA data from the `tzdata` package in the lock
+(`sys_platform == 'win32'` marker); Linux uses the system database. A zone that cannot be loaded is
+still refused at startup, naming it, rather than guessing the date. The date is fixed at session start; a call that crosses midnight
+relies on the dates the booking tools return.
+
+Copy [.env.example](.env.example) to `.env.local` (git-ignored) and fill in values outside the
+repository. The voice provider is configuration-only (INF-01, owner decision 2026-12-02):
+`AGENT_VOICE_PROVIDER` is `gemini-live` (default; needs `GOOGLE_API_KEY`) or `livekit-inference`
+(the STT + LLM + TTS pipeline), see [Voice providers](#voice-providers-gemini-live-default-or-the-livekit-inference-pipeline-inf-01).
+For the pipeline only, `AGENT_LLM_PROVIDER` is `livekit-inference` (default) or `openrouter`
+(OpenAI-compatible endpoint; free models only, D5). Two separate Frappe principals: `ai-receptionist` (conversational tools) and
+`ai-trusted-runtime` (starting and ending the session, completing verification and writing the call log, R3/R9, and
+recording the customer's booking confirmation, R5; never a model tool).
+
+Running the voice worker (from `agent/`: `PYTHONPATH=src uv run python -m receptionist.agent dev`) needs a
+LiveKit Cloud project; see the live demo runbook below.
+
+## Voice providers: Gemini Live (default) or the LiveKit Inference pipeline (INF-01)
+
+Owner decision 2026-12-02: **Gemini 3.8 Live** on the Google Gemini API is the primary voice
+model; LiveKit Inference (its included allowance) stays as the fallback / comparison path. One
+setting chooses, one factory ([`voice.py`](src/receptionist/voice.py)) builds, nothing else
+changes: the agent's instructions, the twelve function tools, the policy and validation code, the
+caller RPC channel, the verification entry, the booking confirmation, the handoff and the
+`calls.log_call` / `end_session` close path are the same on both.
+
+| `AGENT_VOICE_PROVIDER` | What runs | Needs |
+|---|---|---|
+| `gemini-live` (**default**) | One speech-to-speech model, `google.realtime.RealtimeModel` from the official `livekit-plugins-google` 1.8.12; the model's own turn detection | `GOOGLE_API_KEY` (free-tier project); LiveKit Cloud for media only |
+| `livekit-inference` | The previous STT + LLM + TTS pipeline on LiveKit Inference, as before | LiveKit Cloud (D4); `AGENT_LLM_PROVIDER` / `AGENT_LLM_MODEL` pick its text LLM |
+
+**Variables (names only; values go in `.env.local` or the secret store):**
+`AGENT_VOICE_PROVIDER`, `AGENT_VOICE_MODEL`, `AGENT_VOICE_NAME` (default `Puck`),
+`AGENT_VOICE_THINKING_LEVEL`, `AGENT_VOICE_API_VERSION`, `AGENT_VOICE_TOOL_BEHAVIOR`, `GOOGLE_API_KEY`. `AGENT_LLM_PROVIDER` / `AGENT_LLM_MODEL` (and
+`OPENROUTER_*`) belong to the pipeline only: with `gemini-live` they are **refused** at startup,
+and with `livekit-inference` the `AGENT_VOICE_MODEL` / `_NAME` / `_THINKING_LEVEL` / `_API_VERSION` / `_TOOL_BEHAVIOR` are refused, so
+a stale value cannot silently pick something else. Blank values count as unset. A deployment that
+had `AGENT_LLM_*` set must now also set `AGENT_VOICE_PROVIDER=livekit-inference` (the error says
+so). `GOOGLE_API_KEY` is required only for `gemini-live`; a missing one fails at startup with
+`missing required setting GOOGLE_API_KEY` (never a value). The key is passed to the plugin
+explicitly with `vertexai=False`: the Gemini API only; `GOOGLE_GENAI_USE_VERTEXAI` is not honoured.
+
+### Voice models (owner table to Gemini API identifiers)
+
+Choose a model by changing **`AGENT_VOICE_MODEL` only** (empty = `gemini-3.8-live`). Identifiers
+checked against Google's documentation on 2026-12-01 and against the plugin's own model list
+(`livekit/plugins/google/realtime/api_proto.py:14` `LiveAPIModels`, `realtime_api.py:79` `KNOWN_GEMINI_API_MODELS`). **None has been called**: "VERIFIED"
+below means documented, not "served to this key".
+
+| Owner table role | `AGENT_VOICE_MODEL` | Status | Source |
+|---|---|---|---|
+| AI voice receptionist: *Gemini 3.8 Live* (default, primary) | `gemini-3.8-live` | Identifier VERIFIED in docs (Stable); live access UNVERIFIED | [Models](https://ai.google.dev/gemini-api/docs/models), [model page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live) |
+| Alternative voice reasoning: *Gemini 3.8 Live Extended Thinking* | `gemini-3.8-live-extended-thinking` | Identifier VERIFIED in docs (Stable); live access UNVERIFIED | [model page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live-extended-thinking) |
+| Alternative voice receptionist: *Gemini 3 Flash Live* | `gemini-3.1-flash-live-preview` | Identifier VERIFIED in docs (Preview, "legacy"); **name mapping UNVERIFIED**: Google documents no "Gemini 3 Flash Live", only "Gemini 3.1 Flash Live" | [model page](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-live-preview) |
+| Voice fallback: *Gemini 2.5 Flash Native Audio Dialog* | `gemini-2.5-flash-native-audio-preview-12-2025` | Identifier VERIFIED in docs (Preview; Google's name: "Gemini 2.5 Flash Live"); live access UNVERIFIED | [model page](https://ai.google.dev/gemini-api/docs/models/gemini-2.5-flash-native-audio-preview-12-2025) |
+
+Not the same thing: the `google/gemini-3.8-live` form (with a prefix) is LiveKit Inference's
+identifier ([LiveKit Gemini Live page](https://docs.livekit.io/agents/models/realtime/plugins/gemini/));
+`AGENT_VOICE_MODEL` takes the Google form and refuses a `google/` prefix. An identifier the
+provider does not serve is **not** replaced by another: the plugin's first-connect failure is
+unrecoverable, the voice session closes with an error, the worker logs one line naming
+`provider`, `model`, the error *class* and the settings to check, and ends the job (the call log
+and `end_session` still run). It never falls back to another model or provider.
+
+### Logging and provider error text
+
+The pinned Google realtime plugin, LiveKit's session code, and their underlying HTTP / WebSocket client libraries log provider failures with raw exception text, tracebacks, or `extra=` error payloads at levels down to `DEBUG` (the `dev` command's default). `receptionist/log_redaction.py` installs a log-record factory and `RedactingFilter` at worker start (`main()` and `receptionist_session()`, so worker, console, and dev) that, at **every** level (including `DEBUG`) in the `livekit.agents`, `livekit.plugins`, `google_genai`, `google.genai`, `websockets`, `httpx`, `httpx2`, `httpcore`, `httpcore2`, and `aiohttp` logger trees, strips exception-derived text from `msg`, `args`, `exc_info`, `exc_text`, `stack_info`, and `extra=` attributes (`error` and exception-wrapping extras), keeping the logger name, level, fixed safe message, exception *class* name, and non-exception extras. Wrapping `LogRecord.getMessage` covers handlers added after `install_log_redaction()`, while `RedactingFilter` covers existing handlers (such as `setup_logging()`'s handler when `receptionist_session()` runs). Nothing is pattern-matched: exception text is dropped. **Remaining limits:** non-exception `extra=` fields such as `lk.pii.*`; non-exception wire/URL logs (for example `websockets.client` header traces if manually lowered from `NOISY_LOGGERS`'s `WARN` to `DEBUG`, or `httpx2` `INFO` request-URL logs); records outside those trees (which this agent writes itself with class name only); an exception nested inside a container in `extra=` (for example `extra={"detail": {"cause": exc}}`), which is not reduced; and any handler added after `install_log_redaction()` that formats a `dict` message without calling `record.getMessage()`. **Order:** the worker's `main()` installs before `cli.run_app` adds the CLI's stdout handler, and each job process installs again in `receptionist_session()` after the CLI's handlers exist; redaction at record creation and in `getMessage()` covers the CLI handler in either order (`test_the_cli_handler_is_covered_in_either_install_order` runs `livekit.agents.cli.log.setup_logging` in both orders, in `dev`-style coloured and `start`-style JSON formats). **Operational rule:** never lower the `websockets.client`, `httpx2` or `httpcore2` loggers below their default `WARN` level in any environment that has real keys: their `DEBUG`/`INFO` wire logs print request headers and URLs and are not exception records, so this redaction does not touch them.
+
+### Gemini API version
+
+`AGENT_VOICE_API_VERSION` (`gemini-live` only; empty = `v1beta`; refused with `livekit-inference`)
+is passed to the plugin's `api_version`. Observed fact (2026-12-02, a free-tier key with the `AQ.`
+prefix): with `google-genai` 3.4.0 the default is `v1`, and the Live WebSocket to `gemini-3.8-live`
+then fails with **HTTP 404**; with `v1beta` it connects (first audio about 0.6 s, one short turn).
+`v1alpha` was not needed. The plugin itself only switches to `v1alpha` when affective dialog or
+proactivity is enabled, which this agent does not use.
+
+### Conversation language
+
+The instructions always say "Speak English" and never to switch language on its own (the live
+acceptance call of 2026-12-02 heard a Spanish line after a staff member joined; no language was
+configured, so the model chose one). `AGENT_VOICE_LANGUAGE` (`gemini-live` only; empty = none;
+refused with `livekit-inference`) is a BCP-47 code such as `en-US` passed to the plugin's
+`RealtimeModel(language=...)`, which becomes `speech_config.language_code`
+(`livekit-plugins-google` 1.8.12 `realtime_api.py:437`, `:1506`). It is opt-in because Google's
+Live API may not accept an explicit language code for every native-audio model; enable it for one
+test call and check the worker log for a connect error before relying on it.
+
+### Tool behaviour
+
+`AGENT_VOICE_TOOL_BEHAVIOR` (`gemini-live` only; `blocking` (**default**) or `non-blocking`) is
+passed as the plugin's native `tool_behavior` (`google.genai.types.Behavior`). Owner decision:
+the initial integrated demonstration uses native BLOCKING tools, so the model waits for a tool's
+result before it speaks the outcome of a booking, cancellation, reschedule, ticket or escalation;
+no custom per-tool scheduling is built. The instructions also say to wait for the result. Evidence
+in `livekit-plugins-google` 1.8.12: `RealtimeModel(tool_behavior=...)` is honoured
+(`realtime_api.py:277`, `:444-446`) and, when omitted, `_default_tool_behavior` makes every model
+containing `3.8` **NON_BLOCKING** (`realtime_api.py:99-107`; other models send nothing = server
+default BLOCKING), so the factory always sets it explicitly. `tool_response_scheduling` is left
+unset. Limits: `gemini-3.8-live-extended-thinking` requires non-blocking tools (Google), so
+blocking is refused there until `AGENT_VOICE_TOOL_BEHAVIOR=non-blocking` is set knowingly;
+`gemini-3.1-flash-live-preview` has no async calls (it always pauses). Not exercised against the
+live API: only the setting and the plugin's declared tool configuration are tested.
+
+### Reasoning effort
+
+`AGENT_VOICE_THINKING_LEVEL` (`minimal`, `low`, `medium`, `high`) is passed as the plugin's native
+`thinking_config.thinking_level`, and **empty means the provider's default**; reasoning is never
+disabled. It is accepted only where the docs say the model supports it
+([LiveKit "Thinking"](https://docs.livekit.io/agents/models/realtime/plugins/gemini/),
+[Google](https://ai.google.dev/gemini-api/docs/live-api/thinking)): `gemini-3.8-live` is not
+configurable (the plugin itself rejects `thinking_level` there); `gemini-3.8-live-extended-thinking`
+takes `low`/`medium`/`high`; `gemini-3.1-flash-live-preview` takes `minimal` (its default) to
+`high`; the 2.5 model uses `thinking_budget`, which is not exposed. The extended-thinking model
+requires non-blocking tools (see "Tool behaviour").
+
+### What changes on a speech-to-speech model (and what does not)
+
+Evidence is the installed `livekit-agents` 1.8.12 / `livekit-plugins-google` 1.8.12 source
+(`agent/.venv/Lib/site-packages/livekit/...` after `uv sync`):
+
+- **Tools.** `Receptionist`'s `@function_tool` methods are the only tool definitions. The plugin
+  turns the agent's tool context into Gemini function declarations
+  (`plugins/google/realtime/realtime_api.py:1459`, `plugins/google/utils.py` `create_tools_config`)
+  and the framework calls the same Python callables. `tests/test_voice_provider.py` checks both
+  paths list the same twelve tools, that every declaration converts, that none takes a code, token
+  or credential parameter, and that a call runs the identical policy code. `mutable_tools` is
+  false on the Gemini API (`realtime_api.py:370`): the tool set is fixed at session start, as here.
+- **Fixed spoken lines.** `AgentSession.say()` needs a TTS or a realtime model with
+  `supports_say` (`agents/voice/agent_activity.py:1778-1788`, `agents/llm/realtime.py:91`); the
+  Google plugin sets neither (`supports_say` is false, asserted in the tests). LiveKit's docs say
+  a realtime model "can't speak a script word for word" and that with an added TTS "the model can
+  speak at the same time as the TTS" ([models/realtime](https://docs.livekit.io/agents/models/realtime.md));
+  the Gemini TEXT-modality + TTS hybrid is documented only for non-native-audio models
+  ([Gemini Live page](https://docs.livekit.io/agents/models/realtime/plugins/gemini/)).
+  **Decision:** no TTS is attached on the Gemini path, and the one fixed line that exists,
+  `HANDOVER_LINE` ("A colleague has joined the call. I will step away now."), is **omitted** there
+  (and on the pipeline provider it is inaudible: the hold leaves the output off, so no spoken line
+  follows a takeover on either provider)
+  (`handoff.finish_handover(..., fixed_line=False)`): the AI is silenced (audio input off,
+  interrupt, session closed) and the human's live audio is what tells the caller. The guarantee
+  "this line is never model-authored" still holds because the line is not spoken; the caller page
+  shows no text for it either. The pipeline path speaks it exactly as before. The other injected
+  statuses (`notify` to `generate_reply(instructions=...)`, the caller-channel and handoff status
+  texts) were always *instructions the model words itself*, on both paths (Gemini:
+  `realtime_api.py:949-957`, delivered as a wrapped user turn); that is unchanged.
+- **Turn detection and interruption.** The pipeline's `inference.TurnDetector()` and
+  `preemptive_generation` are configured only on that path. On Gemini the model's own voice
+  activity detection ends turns (`turn_detection=True`, `realtime_api.py:363`; the framework side
+  is `agent_activity.py:495-535`, and it ignores a client `TurnDetector` there, `:560-566`);
+  barge-in is the model's. `allow_interruptions=False` cannot be honoured with server-side turns
+  (`agent_activity.py:1790-1795`), another reason the handover line is not scripted there.
+- **Transcripts.** The plugin enables input and output audio transcription by default
+  (`realtime_api.py:334-336`), so user and agent text exist in the session's
+  in-memory chat history only; the worker logs no transcript, tool argument or result, and the
+  call log is built from structured evidence (`session_runtime.py`), never from transcripts. The
+  model never sees a verification code, token or credential: codes and confirmations travel only
+  on the caller RPC channel and the trusted-runtime client. As on the pipeline, if a caller
+  *speaks* digits aloud the provider hears them; the instructions forbid asking for or repeating
+  a code.
+- **Caller RPC channel, verification entry, booking confirmation, handoff, close paths:** the same
+  code. The call summary now also names the provider and model that served the call
+  (`Voice: gemini-live gemini-3.8-live.`; configuration only, no secret); `log_call` then
+  `end_session` still run once on every path.
+
+### Limits and free-tier facts found in the documentation (not measured)
+
+| Fact | Source |
+|---|---|
+| Free tier "Free of charge" for input and output of `gemini-3.8-live`, `-extended-thinking`, `gemini-3.1-flash-live-preview` and the 2.5 native-audio model; free-tier content is "used to improve our products: Yes" (**synthetic data only**); paid per-million-token prices exist | [Pricing](https://ai.google.dev/gemini-api/docs/pricing) |
+| Moving off the Free Tier means linking a billing account and prepaying (minimum $5). **Do not enable billing for this project** (D5 / AGENTS.md: paid services stay prohibited) | [Billing](https://ai.google.dev/gemini-api/docs/billing) |
+| Limits are per **project** (RPM, TPM, RPD) and "more restricted for experimental and preview models"; the numbers for each Live model are only shown in AI Studio. Google's rate-limit page lists **no** concurrent-Live-session figure (its only concurrent-session table is for another product), so **the concurrency limit is UNVERIFIED** | [Rate limits](https://ai.google.dev/gemini-api/docs/rate-limits), [AI Studio limits](https://aistudio.google.com/rate-limit) |
+| Audio-only sessions last 15 minutes without context-window compression; one connection lives about 10 minutes, announced by a GoAway message; resumption tokens are valid 2 hours; native-audio context window 128k tokens. The plugin sets no compression or resumption by default and treats GoAway as a restart (`realtime_api.py:1872-1876`: "this isn't a seamless reconnection just yet"), so **calls near 10 minutes may glitch or end** | [Session management](https://ai.google.dev/gemini-api/docs/live-api/session-management), [Live API guide](https://ai.google.dev/gemini-api/docs/live-api/capabilities) |
+| Audio is raw 16-bit PCM, 16 kHz in and 24 kHz out; the plugin resamples (`realtime_api.py:37-39`) | [Live API overview](https://ai.google.dev/gemini-api/docs/live-api) |
+| Function calling is supported; asynchronous calls are supported on `gemini-3.8-live`, required on `-extended-thinking`, not supported on `gemini-3.1-flash-live-preview` (it pauses until the result) | [Live API tools](https://ai.google.dev/gemini-api/docs/live-api/tools) |
+| `gemini-3.8-live`: 131,072 input and 65,536 output token limits | [model page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live) |
+
+### Usage measurement (one log line per call)
+
+At the end of every call the worker logs one line from logger `receptionist.usage`, for example
+`call usage: provider=gemini-live model=gemini-3.8-live duration_s=61.20 replies=2
+e2e_latency_mean_s=1.50 e2e_latency_max_s=2.00 llm_in=1200 llm_in_audio=900 llm_in_text=300
+llm_out=450 llm_out_audio=400 llm_out_text=50 llm_out_reasoning=7 errors=none cost_usd=unavailable
+allowance_remaining=unavailable first_audio_s=unavailable` (one line in the log). It is built from
+the SDK's own `AgentSession.usage` (per-model token counts by modality, fed by Gemini's usage
+metadata, `realtime_api.py:1806-1870`), the assistant messages' `e2e_latency` metric
+(`agent_activity.py:4651`) and the session's `error` events, classified into `rate_limit`,
+`auth`, `model_rejected`, `timeout`, `connection` or `other` (`(fatal)` when unrecoverable).
+Numbers and fixed labels only; never text. It stays in the worker log: `calls.log_call` accepts
+only its fixed fields, so nothing extra is sent to the server. The SDK reports no money, no
+remaining allowance and (Gemini) no time-to-first-audio (`RealtimeModelMetrics.ttft` is -1), so
+those read `unavailable`: read cost and allowance in AI Studio. This is ordinary
+integration-test telemetry, not a benchmark.
+
+### First live call: what to check (not yet run at this head)
+
+1. **API access:** the key's project is on the free tier (no billing) and the worker starts with
+   `AGENT_VOICE_PROVIDER` unset and `GOOGLE_API_KEY` set; no `voice session closed with an error`
+   line. If the model is refused, try the next identifier in the table (by changing
+   `AGENT_VOICE_MODEL` only); there is no automatic fallback.
+2. **Speech in and out:** the caller page's agent state moves to speaking, the greeting is heard,
+   barge-in works and the caller's words are understood (turn detection is the model's).
+3. **A tool call against Frappe:** ask a knowledge-base question (`search_kb`); then verify with
+   the code entered on the caller page, and book with the on-screen confirmation. Confirm the
+   model waits for a tool result before claiming success (the plugin declares tools non-blocking
+   on `3.8` models, so it may speak between the call and the result) and says nothing as fact
+   before `committed`.
+4. **Latency:** response time as heard, and the `e2e_latency_*` fields in the usage line.
+5. **Handover:** with `HANDOFF_ENDPOINT_ENABLED=true`, check that the AI goes quiet from the moment
+   the colleague's microphone is live (there is no spoken line on this path) and that `log_call` and `end_session`
+   ran once.
+6. **Quota and the end of the call:** the usage line's `errors=` field (look for `rate_limit`),
+   the AI Studio usage page, and what happens at about 10 minutes (GoAway).
+7. **Two-way audio and the hold:** after the colleague joins, the caller hears them and they hear the caller (verified in code and offline tests only, not yet heard). During the 3 second hold the AI is silent; confirm that nothing the model started during the hold becomes audible after a release (a failed or stale completion): the SDK cuts the output and interrupts the generation, but the Google plugin's server-side tool replies cannot be proven inaudible offline.
+8. **Comparison:** the same call with `AGENT_VOICE_PROVIDER=livekit-inference` (it consumes
+   LiveKit Cloud's included allowance).
+
+## Caller code entry and booking confirmation on a live call (R10)
+
+The caller's one-time code and their on-screen booking answer never go through the conversation.
+The worker registers four **room RPC methods** on the agent participant
+(`src/receptionist/caller_channel.py`); they are handled by the trusted runtime
+(`VerificationEntry`, `RuntimeConfirmation`) and never reach the LLM, a tool, a log line or the
+call log. The model hears only fixed status ("verification completed", "not accepted",
+"expired", "confirmed", "declined", "proposal expired") via `generate_reply(instructions=...)`.
+
+Only the first participant the agent session links (the caller, see limitation (v)) is served; any other identity
+gets `{"result":"forbidden"}`. Payloads are UTF-8 JSON, at most 512 bytes, with exactly the fields
+below (wrong type, extra field or oversize → `{"result":"invalid"}`, nothing sent to the server).
+Every response is a JSON object with a `result` field.
+
+| RPC method | Request payload | Response |
+|---|---|---|
+| `receptionist.state` | `""` or `{}` | `{"result":"ok","verification":null\|{"expires_at"},"confirmation":null\|{"ref","action","summary","expires_at"}}` |
+| `receptionist.verification.deliver` | `""` or `{}` | `{"result":"delivered","code":"123456"}` once per challenge, else `{"result":"none"}` |
+| `receptionist.verification.submit` | `{"code":"123456"}` | `result`: `verified`, `rejected`, `expired`, `no_challenge`, `invalid`, `session_ended`, `failed`, `unknown` |
+| `receptionist.confirmation.answer` | `{"ref":"<ref from state>","approved":true\|false}` | `result`: `confirmed`, `declined`, `superseded` (no such pending proposal), `expired`, `not_verified`, `rejected`, `failed`, `unknown`, `invalid` |
+
+- `ref` is a runtime-local handle for the proposal currently shown; the runtime sends the
+  confirmation token it holds for that proposal (trusted-runtime credential). A `ref` for an
+  older, declined, expired or superseded proposal is refused; sending the same confirmation twice
+  is answered `confirmed` without a second server call.
+- `deliver` is the pilot's **simulated** delivery (S2): the runtime reads the server-generated code
+  once with `read_verification_token` and returns it to the caller's own device. Nothing is sent by
+  SMS, email or WhatsApp. (Assumption pending owner confirmation: the docs require the simulated
+  channel to reach "the harness acting as the caller's device" but name no live transport.)
+- The browser has no push notification: it polls `receptionist.state` (for example every 1-2 s)
+  while the call is open and shows the code field or the confirm/decline buttons.
+
+A browser client (`livekit-client`, connected as the caller) calls, for example:
+
+```js
+const agent = [...room.remoteParticipants.values()].find((p) => p.kind === ParticipantKind.AGENT);
+const call = (method, payload = {}) =>
+  room.localParticipant
+    .performRpc({ destinationIdentity: agent.identity, method, payload: JSON.stringify(payload) })
+    .then(JSON.parse);
+const { code } = await call("receptionist.verification.deliver"); // simulated device
+await call("receptionist.verification.submit", { code });
+const { confirmation } = await call("receptionist.state");
+await call("receptionist.confirmation.answer", { ref: confirmation.ref, approved: true });
+```
+
+**Playground and `lk` CLI:** not verified here (nothing was run against LiveKit). As far as this
+chunk knows, the LiveKit Agents Playground has no generic "perform RPC" control, and an `lk` CLI
+participant would join with a *different* identity than the caller and is refused by design. A
+live demo therefore needs a minimal caller page (the docs' browser demo, R6) with the four calls
+above: [`demo/caller.html`](demo/caller.html), below.
+
+## Stated limitations
+
+- (i) Simulated delivery (S2, owner-approved for the MVP) delivers the code over RPC to the linked caller's own browser; the demo therefore reveals to that browser whether a code was issued, and it does not prove control of the contact address. Real out-of-band delivery, multi-caller rooms and revocation on departure are out of MVP scope.
+- (ii) The caller's microphone stays live while a code is displayed or entered; callers must enter codes only on screen and never read them aloud. Gating voice input during verification is deferred to the hardening slice.
+- (iii) Plain `http://` to Frappe is accepted because the owner-approved demo reaches Frappe over a private Tailscale address; TLS enforcement is deferred to the hardening slice.
+- (iv) Recording and trace policy: the primary control is the explicit record policy: the worker starts the `AgentSession` with `record={"audio": False, "traces": False, "logs": False, "transcript": False, "redaction": True}`, the room's default text input off (`RoomOptions(text_input=False)`) and no remote session host (`session_host=False`), and its own code sets no tracer provider or exporter. In addition, the SDK's `rpc_tracing.install` (the only installer of `TracingRpcInterceptor`, whose span attributes are `lk.pii.rpc.payload` and `lk.pii.rpc.response`) is replaced by a no-op before the session starts, and the interceptor is removed from the local participant after connect and on every `connection_state_changed`, immediately and again on the next event-loop turn, before any caller-channel handler is registered. Tested without a network (`agent/tests/test_session_policy.py`, `agent/tests/test_caller_channel.py`): the policy, room options and `session_host` passed to `AgentSession.start`; the SDK's real incoming-RPC chain on a real `rtc.LocalParticipant` with an in-memory span exporter and the real delivered code (the code appears in no exported span with this setup, and does appear, as a positive control, when the interceptor is left installed); a real `rtc.Room` emitter with an SDK-style re-installing `connection_state_changed` listener registered before and after ours (with the worker's setup the interceptor is never installed, in either order); and, with the installer deliberately left un-neutralized, the real installer running in each order (counted) with the interceptor present only until the next loop turn when ours ran first. The reconnect is a simulated `connection_state_changed` event. Not exercised: native RPC registration (`register_rpc_method` needs the LiveKit native runtime), a native reconnect, a live LiveKit Cloud project and that project's own recording, observability and redaction settings, and browser execution.
+- (v) The caller is the first participant the SDK links, captured by an observer registered after the SDK's own room listeners and before the room connects, and read again at the first request; a replacement participant is never served. The SDK keeps no record of its first link, so the capture is by observation: a participant who joins by event is read inside the same synchronous emit as the SDK's link, and one already in the room is read one loop turn after the connect event (when the SDK links it). Residual window: if the SDK linked A, cleared A and linked B within one loop turn before either read, B would be pinned. Tested with the SDK's own `RoomIO` link and disconnect callbacks on a real `rtc.Room` (A linked, cleared, B linked before any request: A is pinned); not tested against a live room.
+- (vi) Verification recovery is fail-closed: if a completion's reply is lost, the runtime keeps the saved code, request and idempotency key and replays them on the next entry; if the replay is answered with a refusal that does not settle the operation (for example a wrong code whose first reply was lost, replayed and answered `policy_refused`), the verification stays `pending_check` until a settling response or the end of the session, and `verify_customer` also returns `pending_check` meanwhile. There is no verification-specific exception. Recovery: end the call and start a new session (the existing session lifecycle), which verifies again with a fresh challenge. Tested by `test_a_non_settling_refusal_of_a_completion_retry_keeps_the_saved_request_and_key`.
+- (vii) A `session_expired` answer to any method except `session.start_session` ends the local session context, also for the headerless verification calls (`complete_verification`, `read_verification_token`) and also when an earlier lost attempt makes a keyed write's outcome `unknown` (the write stays open; the session is over). A `session_expired` or `session_ended` answer to a verification completion, or a session that ended while the completion was on the wire, drops the in-flight completion and adopts nothing: the entry returns `session_ended`, later session-bound calls are refused locally as `session_ended`, and the call log and `end_session` are not sent (the server would refuse them). Tested by `test_a_session_expired_completion_ends_the_local_session_context`, `test_a_lost_completion_reply_then_session_expired_ends_the_session_locally` and `test_a_session_ended_while_a_completion_was_on_the_wire_does_not_raise`. (Owner-accepted 2026-12-02.)
+- (viii) Overlapping identical keyed writes (for example concurrent duplicate `create_ticket`, `escalate` or `update_profile_field` calls issued before the first reply returns) are treated conservatively as a retry of an unanswered send. If they receive only definite non-settling refusals (`policy_refused`, `not_found`), the operation stays open in the evidence and the key is retained until a settling reply for it (a later identical call replays that key). The call-log outcome is then `unknown` unless a higher-precedence outcome already applies; the precedence in `SessionEvidence.outcome` is: `escalated` (a committed ticket or escalation) first, then `unknown` (an open write), then `unresolved`, then `resolved_by_ai`, then `abandoned` (caller disconnected) or `unknown`. No duplicate write and no false success. (Owner-accepted 2026-12-02.)
+- (ix) Call-log evidence is classified from the client-level response envelope before the tool layer validates method-specific fields. (1) Business writes (ticket creation, escalate, booking book/reschedule/cancel, profile update): a server reply that reports success but lacks required method-specific fields is treated as `unknown` by the tool and the key ledger (the key is kept for a replay) while the evidence counts the envelope as settled, so the call-log outcome can differ from the tool result; it arises only from a server contract violation. (2) Verification completion (its own challenge key; not in the ledger): the call-log summary never claims a verification the worker did not establish. It reads `Caller verified: yes` only when a validated completion was adopted for the session (`SessionContext.ever_verified`, kept after the verification expires); `unknown` when a completion was sent and not answered, or answered with a success the runtime could not adopt (a malformed reply: the entry returns `unknown`, nothing is adopted and no verification is granted), or refused only after an earlier attempt that may have landed; `no` when none was attempted or only definite refusals were received. The call-log payload has no structured verification field (it is direction, times, `summary`, `outcome` and an optional `ticket_id`), so no Frappe change is involved. What remains: if a completion succeeded on the server but its reply was lost, the worker does not hold the rotated credential and the call-log write itself may be refused (`unauthenticated`). Tested by `agent/tests/test_verified_summary.py`. (Owner decision 2026-12-02: the summary must not claim verification; fixed here.)
+
+**Behaviour covered by tests.** Booking, retry, call-log and caller-pin behaviour (what `agent/tests` cover): a booking execution reserves its proposal, request and idempotency key before the first call is sent. Every keyed call tells the client's send observers its method and idempotency key before its first network send, so the key ledger (ticket creation and escalation, the four booking methods, profile update) and the call-log evidence (ticket creation and escalation, booking `book`/`reschedule`/`cancel`, profile update) mark the operation open before the send and, apart from the first-send rule below, close it only by a response for which `contract.settles` is true. `calls.log_call`, `session.start_session` and the verification completion use their own single key per runtime or challenge with the same replay rule and are not part of the ledger or the evidence (the one exception: a definite `policy_refused` for an out-of-scope `ticket_id` makes `log_call` retry once without the ticket under a fresh key). A reply closes only the state of the key that produced it: a late reply for an older key leaves the current key and its operation untouched, and a stale `propose_booking` reply settles its own key without being published. Once an attempt may have reached the server (unknown, a transport failure, a malformed answer, an exception or a cancellation) the reservation is released only by a response that settles that operation (`contract.settles`: success, `operation_failed`, `slot_no_longer_available`, `version_conflict`); refusals such as `operation_in_progress`, `rate_limited`, `internal_error`, `unavailable`, `session_expired`, `policy_refused` or a local `session_ended`, and further transport failures, leave it reserved, so no replacement proposal or second call goes out beside it and a retry replays the same request and key (a conflict such as `slot_no_longer_available` drops the proposal and is never retried automatically). A definite refusal of the FIRST send (no earlier attempt that may have landed) closes the operation: a retryable one releases the booking reservation, a final one drops the proposal; an ambiguous first attempt (timeout, transport error, malformed answer, cancellation) never closes it. Within one client call, an ambiguous first attempt followed by a non-settling refusal stays `unknown`. A stale proposal or challenge reply (a newer request started, or a reservation was made, while it was on the wire) is not published. A verification completion is reserved the same way: the saved code, request and key survive until a settling response and the view stays `pending_check` (`check_verification` reports it before an earlier, still valid verification). A challenge reply that arrives after a completion started is not published; the caller's current view is returned instead. The customer's answers to one proposal are serialized and announced once, and an answer whose proposal was replaced meanwhile is `superseded`. No second attempt of any keyed call is sent once the session has ended (`start_session`, which runs before a session exists, is unaffected). The call-log evidence opens a write before its first send and keeps it open, per (method, idempotency key), until `contract.settles`; a non-settling refusal of an open operation leaves it open and adds no failure to the outcome, and any later reply of any class for a key that is already settled leaves its settlement state and the outcome unchanged (the request counters in the summary still increment; only a new send of that key reopens it). The caller pin is described in (v) above.
+
+## Live demo runbook (worker on this machine) (R6)
+
+[`demo/caller.html`](demo/caller.html) + [`demo/caller.js`](demo/caller.js) are a **synthetic-data
+demo harness** that plays the caller's device: it joins the room, publishes the microphone, plays
+the agent's audio (and, after an authorized takeover, the admitted staff member's: any remote
+audio track, never its own microphone), shows the connection and the agent's state (`lk.agent.state`), polls
+`receptionist.state` every 1.5 s, and offers the simulated code delivery and entry and the
+confirm/decline buttons over the R10 RPC methods. It is a static page with no build step, loading
+`livekit-client@2.24.1` (UMD) from jsDelivr with an SRI digest. It holds and mints no credentials:
+the human pastes the `wss://` URL and a short-lived participant token. The page clears the pasted
+short-lived participant token when Connect is pressed and keeps it in memory without using browser
+storage or the page URL. The pinned LiveKit client sends the token in the TLS-protected signaling
+URL. RPCs go only to the single participant whose kind is `AGENT`; text from the agent is
+shown with `textContent` only. `tests/test_caller_page.py` keeps the page's method names and
+payloads in step with `caller_channel.py`. **Not yet run in a browser or against LiveKit.**
+
+**Prerequisites (Windows, PowerShell):**
+
+- LiveKit CLI: `winget install LiveKit.LiveKitCLI` (commands below were written from the `lk`
+  v2.20.1 source and have not been run).
+- `agent/.env.local` with the names from [.env.example](.env.example): `LIVEKIT_URL`,
+  `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `FRAPPE_BASE_URL`, `FRAPPE_RECEPTIONIST_API_KEY`,
+  `FRAPPE_RECEPTIONIST_API_SECRET`, `FRAPPE_TRUSTED_RUNTIME_API_KEY`,
+  `FRAPPE_TRUSTED_RUNTIME_API_SECRET` and `GOOGLE_API_KEY` for the default `gemini-live` provider
+  (or `AGENT_VOICE_PROVIDER=livekit-inference` with `AGENT_LLM_PROVIDER`, `AGENT_LLM_MODEL` and, for
+  OpenRouter, `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL`). The Frappe site must be a
+  synthetic demo site with the `ai_call_center` app and seeded synthetic contacts, articles and
+  slots; without it the worker starts no AI session and the session-bound tools are disabled.
+
+**1. Start the worker** (terminal 1, from `agent/`):
+
+```powershell
+uv sync --locked
+$env:PYTHONPATH = "src"
+uv run python -m receptionist.agent dev
+```
+
+It registers with LiveKit Cloud under the agent name `ai-receptionist`. Because the worker sets an
+agent name, LiveKit does **not** dispatch it automatically: every room needs an explicit dispatch.
+
+**2. Create a participant token with the dispatch** (terminal 2, from `agent/`). `lk` reads
+`LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` from the environment; load them from
+`.env.local` into this shell only (nothing is printed or written):
+
+```powershell
+foreach ($line in Get-Content .env.local) {
+  if ($line -match '^(LIVEKIT_URL|LIVEKIT_API_KEY|LIVEKIT_API_SECRET)=(.+)$') {
+    Set-Item -Path "env:$($Matches[1])" -Value $Matches[2].Trim().Trim('"')
+  }
+}
+$room = "rec02-demo-$(Get-Random)"
+lk token create --join --room $room --identity caller-demo --valid-for 15m --agent ai-receptionist --token-only
+$env:LIVEKIT_URL   # the wss:// URL to paste into the page
+```
+
+`--agent ai-receptionist` embeds a room configuration with an agent dispatch in the token; it takes
+effect when the room is **created** by this join, so use a fresh room name for every call.
+Alternative (token without `--agent`): `lk dispatch create --room $room --agent-name ai-receptionist`.
+Use one of the two, not both: a second agent in the room disables the page's RPCs. The token
+grants `roomJoin` for that room only and expires after 15 minutes; it is shown once in the terminal
+— do not save it to a file.
+
+**3. Serve the page** (terminal 3, from the repository root):
+
+```powershell
+uv run --directory agent python -m http.server 5173 --bind 127.0.0.1 --directory demo
+```
+
+Open <http://127.0.0.1:5173/caller.html>. Microphone access needs a secure context; `http://127.0.0.1`
+and `http://localhost` count as secure, any other plain-`http` host does not.
+
+**4. Join.** Paste the `wss://` URL and the token, press *Connect and start microphone* and allow
+the microphone. The agent appears as *Agent: … (listening)* once dispatched and greets you (press
+*Enable agent audio* if the browser blocked autoplay).
+
+**5. What to say** (synthetic details only):
+
+- KB search: "What are your opening hours?" (answered from a published article; unpublished
+  drafts are never used).
+- Ticket: "My last invoice looks wrong, please open a ticket." (`create_ticket`).
+- Verification: "I'd like to book a consultation; my email is <the synthetic contact's email on
+  the demo site>." The *Verification code* panel appears: press *Receive code on this device*
+  (simulated delivery, `receptionist.verification.deliver`), type the code into the field and press
+  *Submit code* (`receptionist.verification.submit` → `verified`). Never say the code aloud.
+- Booking: "Which consultation times are free on <a weekday>?" then "Please book the 10 o'clock."
+  The agent proposes it; the *Confirm the proposed booking* panel shows action, summary and expiry:
+  press *Confirm* (`receptionist.confirmation.answer` → `confirmed`, then the agent books it) or
+  *Decline* (nothing is booked). Saying "yes, book it" is never a confirmation.
+
+The *RPC results* list shows each call's `result` only (never a code).
+
+**6. End the call.** Press *Hang up*. The agent session closes when the caller leaves; when the job
+ends (LiveKit closes the empty room after its departure timeout, or `lk room delete $room`), the
+worker's shutdown callback writes the call log (`log_call`) and then ends the AI session
+(`end_session`).
+
+**Not covered:** human handoff or warm transfer by telephone (an `escalate` reports
+`requested`/`queued`, never a live transfer; the browser handoff is the next section),
+telephony/SIP/PSTN, real code delivery (SMS, email,
+WhatsApp), more than one caller per room, and any automated browser test. Not verified here: the
+page in a real browser, the `lk` commands against a LiveKit project, the dispatch, and the shutdown
+timing — nothing in this chunk was run against LiveKit.
+
+## Human handoff (demo) (HANDOFF-01)
+
+A staff member can join a live call from a browser, with their own login and microphone, and the
+ticket's handoff status becomes `transferred` **only** after the human is really connected. It
+reuses LiveKit rooms, the worker's existing trusted-runtime session and the Frappe handoff grant
+(docs/12 §1.10, server branch `handoff-01-server`); there is no console, queue or new service.
+[`demo/staff.html`](demo/staff.html) + [`demo/staff.js`](demo/staff.js) are a static, synthetic-data
+page (same rules as the caller page: `livekit-client@2.24.1` with SRI, no build step, no storage,
+`textContent` only, no logging). **Not yet run in a browser or against LiveKit or a Frappe site.**
+
+**How it works.** (1) The model's `escalate` leaves the ticket's handoff `requested`/`queued`
+(never `transferred`). (2) The staff member calls `handoff.request_grant` for that ticket under
+their **own** Frappe credential and gets a single-use **handoff token** (5 minutes, shown once).
+(3) The staff page sends it to one route of the worker (`POST /handoff/room-token`); the worker
+validates it with the trusted-runtime credential (`handoff.validate`, non-consuming) and answers
+with a LiveKit room token for exactly that staff identity, for this call's room only, microphone
+publishing only, 5 minutes. (4) The page joins the room with the microphone. (5) When that
+identity's microphone is live (below) for 3 seconds the worker calls `handoff.complete` (trusted
+runtime, one stable idempotency key per grant). (6) Only on a `committed` answer the AI closes its
+session and leaves the room (**there is no spoken line on either provider**: the hold keeps the audio output off, so the
+fixed `HANDOVER_LINE` that `finish_handover` still queues on the pipeline provider is never audible;
+the staff member's live audio is what tells the caller), and the call-end path runs once (`calls.log_call` then
+`session.end_session`, outcome `escalated`). Caller and staff member keep talking in the room.
+
+**The AI is silent and deaf while the human is connected.** From the moment the validated staff
+member's microphone is live (the start of the 3-second hold) until `handoff.complete` is decided,
+`handoff.ConversationHold` switches the session's audio input off (`session.input`,
+`voice/io.py:597`: the room stream is detached, so its frames are dropped at
+`room_io/_input.py:204-206` and never reach `AgentActivity.push_audio`, `agent_activity.py:1758`,
+or the plugin's `push_audio`, `realtime_api.py:884-893`), its audio output off (`session.output`,
+`voice/io.py:720`: a generation that starts afterwards has no audio sink,
+`agent_activity.py:4534`), and calls `session.interrupt(force=True)` (`agent_activity.py:1967-1995`;
+the speech's tasks are cancelled and the playout buffer cleared, `generation.py:764-772`). The
+plugin's own `interrupt()` sends nothing to Gemini under automatic activity detection
+(`realtime_api.py:985-987`, `:997-1006`), so a server-side turn already started is not cancelled:
+the output switch and the interrupt are what keep it from the caller, and a partial turn may still
+be recorded in the chat context (it was in the live call, `conversation_item_added` 3 ms after the
+interrupt). If `handoff.complete` is refused or not confirmed, or the staff member leaves or
+mutes, or the caller leaves, input and output are switched back on and the AI continues with the
+caller (the fixed status is told to the model only after that); `handoff_status` is `transferred`
+only on a committed `complete`, as before. Only the one browser origin, token and 3-second hold of
+this section are involved; nothing about the grant, validate or complete protocol changed.
+
+**Language.** The instructions pin English and `AGENT_VOICE_LANGUAGE` (optional, `gemini-live`) can
+pin the Live API's `speech_config.language_code` (see "Conversation language" above). The room's
+audio input is bound to the caller for the whole call: the SDK pins the first linked participant
+(`RoomIO._init_task`, `room_io.py`), and the worker also binds it explicitly the moment it pins
+the caller (`agent.pin_caller` -> `session_policy.bind_input_to_caller` -> `RoomIO.set_participant`),
+which closes the one-loop-turn window before the SDK's own pin. If the caller's link clears,
+the model has **no** audio source (`RoomIO._on_participant_connected` rejects every other
+identity, so a staff member is never linked in the caller's place) until the caller reconnects
+with the same identity; the staff member and the caller hear each other directly in the room.
+
+Why the worker listens: the browser is not in the room, a room token can only be signed by the
+holder of the LiveKit secret (the worker) and the worker has no other channel to a browser. The
+route lives **inside the existing worker job process**, is off unless enabled, binds one address,
+allows one browser origin, reads at most 1 KiB, caps presentations per call and answers every
+refusal identically (`403 {"result":"refused"}`). It has no TLS: keep it on loopback, or on a
+private tailnet address by explicit setting. A fixed port means one call at a time: a second
+concurrent call's job cannot bind it and simply has no browser handoff.
+
+**Prerequisites.**
+
+- Everything in the live demo runbook above, plus the `handoff-01-server` contract deployed on the
+  demo site. The staff user is a real Frappe user with role `Agent`/`Agent Manager`, an enabled
+  Helpdesk agent with write permission on the ticket (never a service principal, the trusted
+  runtime or `Administrator`), with their **own** API key and secret (User → API Access).
+- Add to `agent/.env.local` (names in [.env.example](.env.example); the LiveKit key and secret are
+  the worker's existing ones) and restart the worker:
+  `HANDOFF_ENDPOINT_ENABLED=true`, `HANDOFF_ENDPOINT_PORT=8787`,
+  `HANDOFF_STAFF_ORIGIN=http://127.0.0.1:5173` (the origin that serves `staff.html`, exactly; never
+  `*`). `HANDOFF_ENDPOINT_HOST` defaults to `127.0.0.1`; a wildcard address is refused.
+
+**Staff steps** (call in progress; the caller asked for a person, e.g. "I'd like to speak to a
+person", so the model used `escalate`):
+
+1. Find the escalated ticket in Helpdesk (its AI handoff status is `requested`/`queued`) and note
+   its ID. The call must still be active: a grant for an ended session is refused.
+2. Get a handoff token under your own login (PowerShell 7; the secret is typed masked and the token
+   goes to the clipboard, nothing is printed or saved):
+
+   ```powershell
+   $site = "https://<demo-site>"
+   $key = Read-Host "Your Frappe API key"
+   $secret = Read-Host "Your Frappe API secret" -MaskInput
+   $reply = Invoke-RestMethod -Method Post -Uri "$site/api/method/ai_call_center.api.handoff.request_grant" `
+     -Headers @{ Authorization = "token ${key}:${secret}" } -ContentType "application/json" `
+     -Body '{"ticket_id":"<ticket id>"}'
+   $reply.message.data.handoff_token | Set-Clipboard
+   ```
+
+   Alternative, untested here (the server documents `request_grant` as tested with API keys only,
+   not the login-session CSRF path): in the Frappe desk browser console while logged in as yourself,
+   `frappe.call({method: "ai_call_center.api.handoff.request_grant", args: {ticket_id: "<ticket id>"}, callback: (r) => copy(r.message.data.handoff_token)})`.
+3. Open <http://127.0.0.1:5173/staff.html> (the same static server as the caller page). Enter the
+   `wss://` LiveKit URL, the worker endpoint `http://127.0.0.1:8787` and paste the token; press
+   *Join the call with my microphone* and allow the microphone. The token field is cleared at once.
+4. Talk. From the moment your microphone is live the AI is silent (it neither speaks nor listens)
+   and about three seconds later it leaves; on both providers it says nothing when it leaves (the
+   hold keeps the audio output off, so there is no spoken line after the takeover). Press
+   *Leave* when done.
+
+**What counts as a completed handoff** — all of these, nothing less:
+
+- a grant requested by an authorized staff user for this call's escalated ticket, validated by the
+  worker for this call's AI session (single use, 5 minutes);
+- a *standard* participant whose identity equals the validated staff user is in the room, publishes
+  a **microphone** track that the worker has subscribed to and that is **not muted**, held for 3
+  seconds (joining alone, joining without audio, a muted or video-only track, another identity,
+  another participant kind, or the right identity without a validated grant never completes),
+  while the caller is still in the call (a handoff into a room the caller has left is never completed);
+- the server answers `handoff.complete` as `committed` (it re-checks the grant, the session, the
+  ticket and the staff user's authorization, and it is the only writer of `transferred`).
+
+Evidence to look at: the ticket's AI handoff status is `transferred`; the call log (`TP Call Log`)
+has outcome `escalated` and a summary with `Handoff: transferred.` and `Ended by: completed human
+handoff.`; the grant is `consumed` with the staff user as participant; the audit rows. If the
+server refuses `complete`, the AI hears and speaks again and keeps handling the call (told only a
+fixed status), the human is removed from the room and nothing is claimed; if the answer stays uncertain after four tries with
+the same key, nothing is claimed and the human stays; the next room event retries the same key,
+up to three such rounds per grant. The call summary says `Handoff unconfirmed` when a completion
+was sent and its result never confirmed because the grant expired meanwhile or the three rounds
+ran out (in both cases the admission is withdrawn, the person is removed and the AI keeps the
+call). The completion is never sent while the worker's own room connection is not `CONN_CONNECTED`,
+and after a reconnect a fresh hold period comes first. (`rtc.Room.isconnected()` returns true in
+every state except disconnected, reconnecting included, so it is not used.)
+
+Closing the handoff runtime (`aclose()`) first refuses new presentations, then removes a pending,
+never-transferred admitted person with the same bounded retries, and only then detaches from the room.
+A grant with a completion send whose outcome is unknown is flagged `Handoff unconfirmed` in the summary if it is later withdrawn (expiry or the attempt cap) or if the call closes without a committed handoff; a grant is flagged once a completion send was attempted for it, even if the attempt failed before reaching the server; a grant for which no send was attempted, or that later committed, is not. The summary text describes only the completion outcome (`Handoff unconfirmed: a completion was sent but its result was not confirmed.`); it does not say whether the AI resumed. The shutdown callback marks this evidence (`finalize_evidence()`) before the call log is written and does not wait for the removal retries of `aclose()`.
+
+While a completion is pending, the AI resumes with the caller as soon as the staff member is seen to have left the room (the worker's own connection is up and the person is not listed); the request stays in flight, and a person who is live again before the reply holds the AI once more. A mute, or a reconnecting or lost connection, does not release the hold. A `committed` reply with the person absent is still recorded as a divergence.
+
+A send needs a full hold of continuous presence. When the staff member is seen to have left while a completion is pending (the same condition as above: the worker's own connection is up and the person is not listed), that completion cycle sends nothing further and ends as unconfirmed, with the grant still flagged. A request already in flight is never cancelled and its reply is handled as above (`committed` with the person present is a transfer, with the person absent a divergence); a retry sleep ends at once and no retry follows, even if the person has already rejoined. If the person is live again when the cycle ends, the AI stays held, a fresh full hold starts and leads to a new cycle with the same key, within the three cycles per grant (at the cap the admission is withdrawn and the person removed); if not, the AI resumes and is told the outcome was unconfirmed. A mute, a reconnecting or a lost connection does not mark the cycle.
+
+**Limitations (handoff):** If the staff member disconnects or mutes (or the caller leaves) while `handoff.complete` is in flight and the server commits `transferred`, the ticket stays `transferred` (the server contract has no reopen method). The worker notices on the reply, resumes the AI so the caller is not left alone, reports no transfer to the caller, and records "Handoff divergence: the server recorded a completed transfer but the staff member was no longer in the call; the AI resumed." in the call-log summary. Treat a flagged summary as a transfer that did not hold. If a staff member whose earlier admission was replaced or withdrawn is re-admitted with a fresh grant while a room-removal call for their identity is still in flight, that removal can disconnect their new session. No unauthorised access or false transfer occurs; the staff member joins again. The same stale removal can also land after the re-admitted person's handoff has committed, after the AI has already left the room. That gap can persist and leave the caller alone until they hang up: rejoining needs a still-valid room token (capped at the grant's expiry) and a client that reconnects with it, whereas the demo staff page discards the room on disconnect and starts a new grant presentation, which cannot succeed once the handoff has committed. The room-service call is made through the agents' shared HTTP session (aiohttp default, 5 minutes per attempt; on LiveKit Cloud the client fails over for up to 3 attempts), and a request already sent can still be executed by the server after the client gives up. If the worker's room connection drops and reconnects within the retry delay of an unconfirmed `handoff.complete`, the retry stops and no fresh hold starts until another room event arrives (for example the staff member toggling mute) or the grant expires. No false transfer or unauthorised access occurs. If no room event comes, the staff member is removed at expiry and the summary says `Handoff unconfirmed`. A refusal caused by an unrelated admission changing during validation counts against the per-call presentation cap; the staff member presents again. A stale validation can also use up the last allowed presentation on that call.
+
+**Limitation (worker memory):** Handoff state lives in worker memory only. After a hard worker crash or restart, a staff member who already holds a room token (short-lived, never beyond the grant) can still join the room and the new worker neither knows of the admission nor removes them; pending admissions are not reconciled. Only authorised staff can obtain a grant.
+
+**Not covered:** telephony/SIP/PSTN, any queue, ticket or supervisor UI, routing among several
+agents or staff, more than one call at a time, TLS on the endpoint, native ticket assignment
+(server open point O1), proof that the human can *hear* the caller (the worker sees only the
+human's published audio; the server trusts the runtime's attestation, open point O5), and any
+automated browser or LiveKit test. A basic voice call is not proof of a handoff: the caller
+talking to the AI, or a person merely present in the room, proves nothing. Only a committed
+`handoff.complete` after the live-audio condition above sets `transferred`. Nothing in this slice
+was run against LiveKit, a browser or a Frappe site.

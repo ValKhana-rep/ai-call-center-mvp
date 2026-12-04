@@ -1,0 +1,136 @@
+# Deployment Preparation (FND-01)
+
+> **Status:** Preparation only. Host-dependent execution on the product host (image build, container startup, site creation, `bench version` capture) is **DEFERRED until owner confirmation** of the product host. Nothing here is deployed. WF-02 CI exercises the image build path and a fresh test site (§6).
+
+## 1. Pinned Inputs — single source of truth
+
+Every upstream input is recorded once, in [`pins.json`](pins.json), and read only through the shared helper [`lib/pins.py`](lib/pins.py). The same helper is used by [`build-image.sh`](build-image.sh), inside [`compose/Containerfile.ai-call-center`](compose/Containerfile.ai-call-center), by [`create-site.sh`](create-site.sh) and by the WF-02 CI test-site setup:
+
+- `pins.py fetch DEST` — for frappe and every app: `git init` → `git fetch --depth 1 <url> <commit_sha>` → detached checkout → assert `git rev-parse HEAD == commit_sha` and a clean tree, **before any of that code is installed or executed**. Tags (`ref`) are labels only and are never used to fetch, so a moved tag cannot change what is built.
+- `pins.py verify-apps APPS_DIR` — after Bench has cloned the verified checkouts, re-assert each `apps/<app>` HEAD (in the image this runs before `.git` is removed).
+- `pins.py verify-frappe-docker DIR` — HEAD equals the pinned frappe_docker commit and `git status --porcelain --ignored --untracked-files=all` is empty.
+- `pins.py validate --containerfile …` — schema check (40-hex SHAs, digest-pinned images, checksums) and the Containerfile's `# syntax=` frontend digest must equal `pins.json`.
+
+### Pin and licence register — see `docs/10`
+
+The register of record for every pinned input (source, tag/version, commit SHA or digest, licence, scope and the CI run that verified it) is [`docs/10_UPSTREAM_AND_LICENSE_REGISTER.md`](../docs/10_UPSTREAM_AND_LICENSE_REGISTER.md). This README keeps no copy of that table, so the two cannot drift; the values themselves live only in [`pins.json`](pins.json), [`requirements-bench.txt`](requirements-bench.txt) and the digest-pinned Compose files.
+
+- **App licence:** `ai_call_center` is AGPL-3.0-or-later — approved by owner 2026-11-30.
+- **Owner-accepted design notes (2026-11-30):** the commit-pinned source verification above (`pins.json` + `lib/pins.py`) and the derived Containerfile (§2) are accepted by the owner; the current `ci` duration (about 31 minutes, cold image build) is accepted — no additional dependencies or build optimization solely to reduce it. Recorded in `docs/10`.
+- **WF-03 note (2026-12-01, measured):** the single `ci` job on `main` took 23m43s (CI run 46572884180); WF-03 runs the image build in parallel with the other checks as separate jobs behind the final `ci` gate (run 46663443341 on commit f70ca0e, before remediation round 3: 16m55s wall clock, still a cold build; job structure in `docs/10`).
+
+## 2. Building the Image
+
+```bash
+# On the product host (DEFERRED). Fetches frappe_docker by commit SHA into /opt/frappe_docker if absent.
+bash deploy/build-image.sh
+```
+
+**frappe_docker location:** `/opt/frappe_docker` is only the default. `build-image.sh` and `create-site.sh` both honour `FRAPPE_DOCKER_DIR` (e.g. `FRAPPE_DOCKER_DIR=$HOME/frappe_docker bash deploy/build-image.sh` on a host without write access to `/opt`); the checkout is verified by `pins.py verify-frappe-docker` wherever it lives, and the Compose `-f` paths in §3 then use the same directory.
+
+[`compose/Containerfile.ai-call-center`](compose/Containerfile.ai-call-center) is our own multi-stage Containerfile, **derived minimally from** frappe_docker v4.2.0 [`images/custom/Containerfile`](https://github.com/frappe/frappe_docker/blob/v4.2.0/images/custom/Containerfile). The upstream file cannot consume verified sources: it runs `bench init --frappe-branch <tag> --apps_path`, which clones frappe and every app by tag inside the build and strips `.git`, and it installs unpinned `frappe-bench`, Node (`nvm install 24`) and Yarn. Our differences:
+
+1. **Sources by commit.** The builder stage runs `pins.py fetch` (by SHA, HEAD asserted) and then hands the verified local checkouts to Bench 5.31.1: `bench init --frappe-path /home/frappe/verified/frappe` (no `--frappe-branch`, so Bench never resolves a tag) and `bench get-app /home/frappe/verified/<app>` for erpnext, crm, telephony and helpdesk. Bench clones the local path, so `apps/<app>` keeps the verified commit; `pins.py verify-apps` asserts it before `.git` is removed. `apps/ai_call_center` is copied from this repository.
+2. **Tooling pinned and verified.** `frappe-bench` from the hash-locked [`requirements-bench.txt`](requirements-bench.txt) (`pip --require-hashes`), then `bench --version` asserted; Node from the sha256-verified official tarball (placed where upstream's nvm layout puts it, so `PATH` is unchanged); Yarn from the sha512-verified npm tarball; the wkhtmltopdf `.deb` sha256-verified; the `# syntax=` frontend pinned by digest.
+3. **frappe_docker resources** (nginx template, entrypoints) come from a named build context that is a `git archive` of the verified frappe_docker commit.
+4. One build (no separate `custom-base` image); assets are built once with `bench build` after all apps are present.
+
+[`build-image.sh`](build-image.sh) steps: `pins.py validate --containerfile`; fetch frappe_docker by SHA if absent, then `pins.py verify-frappe-docker`; `git archive` it to a temp context; `docker buildx build --load` with every pin passed as a build arg from `pins.json` (the Containerfile's ARGs have no defaults, so bypassing the script fails); smoke test: `bench --version` = 5.31.1, `node --version`, `yarn --version`, and `bench version` app versions = `pins.json` versions (+ `ai_call_center 0.0.1`). Extra `docker buildx build` arguments (e.g. CI cache flags) go after `--`.
+
+## 3. Compose Stack and Overrides
+
+Upstream frappe_docker v4.2.0 Compose files are combined at runtime with local overrides, reading the **same verified** `/opt/frappe_docker` tree (`create-site.sh` re-runs `pins.py verify-frappe-docker` before every use):
+
+- Base: [`compose.yaml`](https://github.com/frappe/frappe_docker/blob/v4.2.0/compose.yaml)
+- MariaDB (required; CRM/Helpdesk/Telephony are untested on PostgreSQL): [`overrides/compose.mariadb.yaml`](https://github.com/frappe/frappe_docker/blob/v4.2.0/overrides/compose.mariadb.yaml)
+- Redis: [`overrides/compose.redis.yaml`](https://github.com/frappe/frappe_docker/blob/v4.2.0/overrides/compose.redis.yaml)
+- Digest pins for MariaDB and Redis: [`compose/compose.pins.yaml`](compose/compose.pins.yaml)
+- Loopback-only HTTP publish (`127.0.0.1:8080`, replacing upstream `overrides/compose.noproxy.yaml` which binds `0.0.0.0`): [`compose/compose.noproxy-local.yaml`](compose/compose.noproxy-local.yaml)
+
+### Environment file contract (shared by Compose and `create-site.sh`)
+
+Copy [`compose/.env.example`](compose/.env.example) to `deploy/compose/.env` and replace every `CHANGE_ME_*` value. The **same file** is passed to Compose (`--env-file`) and to `create-site.sh`, so both must read identical values. [`lib/envfile.py`](lib/envfile.py) therefore accepts only the dotenv subset on which both parsers agree and **rejects** anything else with the line number:
+
+- blank lines and full-line `#` comments;
+- `KEY=VALUE`, `KEY` = `[A-Za-z_][A-Za-z0-9_]*`, no spaces around `=`, no `export`, **no duplicate keys**;
+- `VALUE` unquoted (no whitespace, quotes, `#`, `$`, `\`, backtick), `'single-quoted'` (no `'` inside) or `"double-quoted"` (no `"`, `$`, `\`, backtick inside) — i.e. **no inline comments, no interpolation, no escapes, no multi-line values**.
+
+`create-site.sh` also refuses to run while `DB_PASSWORD`, `ADMIN_PASSWORD` or `N8N_ENCRYPTION_KEY` is empty or still a `CHANGE_ME*` placeholder.
+
+```bash
+FRAPPE_COMPOSE=(
+  docker compose -p frappe
+  --env-file deploy/compose/.env
+  -f /opt/frappe_docker/compose.yaml
+  -f /opt/frappe_docker/overrides/compose.mariadb.yaml
+  -f /opt/frappe_docker/overrides/compose.redis.yaml
+  -f deploy/compose/compose.pins.yaml
+  -f deploy/compose/compose.noproxy-local.yaml
+)
+"${FRAPPE_COMPOSE[@]}" up -d                       # DEFERRED
+docker compose -p n8n --env-file deploy/compose/.env -f deploy/compose/compose.n8n.yaml up -d   # DEFERRED
+```
+
+## 4. Site Creation, Resume and App Installation
+
+Once `db` is healthy and `configurator` has exited, run (DEFERRED):
+
+```bash
+bash deploy/create-site.sh        # optional: SITE_NAME=…, DB_USER_HOST_SCOPE=…, ENV_FILE=…
+```
+
+Preflight: the env-file contract above; frappe_docker tree verified; `sites/common_site_config.json` must **not** contain `root_password`, `mariadb_root_password` or `admin_password` (otherwise `bench new-site` would not prompt and the two stdin answers would be misread). Passwords are fed to `bench new-site` over stdin (`exec -T`; frappe v16.56.0 prompts for the MySQL root password, then the Administrator password) and never appear as CLI arguments.
+
+The script is safe to re-run and distinguishes three site states:
+
+| State | Detection | Action |
+|---|---|---|
+| (i) absent | `sites/<site>` does not exist | `bench new-site`, then install apps |
+| (ii) partial | directory exists but no `site_config.json`, or `bench --site <site> list-apps` cannot connect | **stop** with recovery instructions; never deletes anything |
+| (iii) bootstrapped | `site_config.json` present and `list-apps` succeeds | skip `new-site`; install only apps missing from `list-apps` |
+
+**Safe recovery for (ii):** inspect `sites/<site>` and the `db_name` in its `site_config.json`. If it is a failed first creation with no data to keep, drop it explicitly with `"${FRAPPE_COMPOSE[@]}" exec backend bench drop-site <site> --no-backup --force` (prompts for the MariaDB root password), or move the directory aside and drop its database by hand, then re-run the script. If the database is merely unreachable, fix connectivity and re-run.
+
+Apps are installed in dependency order — `telephony` (required by `helpdesk`), `erpnext`, `crm`, `helpdesk`, `ai_call_center` (requires `erpnext` + `helpdesk`) — followed by `bench migrate` and `bench version` on every run. `ai_call_center` seeds its synthetic data from `ai_call_center/seed/` on install and every migrate (see [`../apps/ai_call_center/README.md`](../apps/ai_call_center/README.md)).
+
+**Encryption key and the service user's API key (FND-02):** `create-site.sh` persists the site's `encryption_key` (`bench execute frappe.utils.password.get_encryption_key`, output discarded) before installing apps. Frappe v16.56.0 creates that key lazily on first use, and request-serving processes cache `site_config.json` for up to 60 s (`frappe.config._cached_get_site_config`); a worker whose cached config predates the key generates a *different* key and overwrites `site_config.json`, after which secrets encrypted under the first key fail with "Encryption key is invalid". This is what made API secrets generated about a minute after site creation unusable during FND-02's first host phase. With the key persisted at creation time no process can see a key-less config. The seeded service user `ai-receptionist@example.test` (role `AI Receptionist` only) ships **without** keys. Provision its key after `create-site.sh` has finished, as Administrator, either in Desk (User → Settings → API Access → *Generate Keys*; the secret is shown once) or from the CLI straight into a protected file — never onto a terminal or into the repository:
+
+```bash
+umask 077
+"${FRAPPE_COMPOSE[@]}" exec -T backend bench --site demo-clinic.localhost \
+  execute frappe.core.doctype.user.user.generate_keys --args '["ai-receptionist@example.test"]' \
+  > /path/to/secret-store/ai-receptionist.secret.json   # {"api_secret": ...}; the api_key is on the User
+```
+
+Store key and secret only in the receptionist runtime's secret store; rotate every 30 days and on exposure (ADR-032, docs/12 §1). If a site ever lost its key, regenerate the API keys after fixing `encryption_key` (old secrets cannot be recovered).
+
+**MariaDB user host scope:** `bench new-site --mariadb-user-host-login-scope` defaults to `DB_USER_HOST_SCOPE=172.%.%.%`, which covers Docker's default bridge address pools (`172.17.0.0/16`–`172.31.0.0/16`) used by the Compose network. If the host's Docker daemon uses different `default-address-pools` (check with `docker network inspect frappe_default`), set `DB_USER_HOST_SCOPE` to match before creating the site; the scope is fixed into the DB user's grant at creation.
+
+## 5. Resource Notes for `target demo host` (2C / 4T)
+
+The target demo host (`target demo host`, 2 cores / 4 threads) is **below the recommended 4 vCPU / 16 GB** in the architecture specification. Mitigations:
+
+- Reduce Gunicorn concurrency (`GUNICORN_WORKERS=2`, `GUNICORN_THREADS=2` in [`compose/.env.example`](compose/.env.example); drop to `GUNICORN_WORKERS=1` if RAM is tight).
+- Do not install `frappe/insights` or extra analytics apps.
+- Keep n8n on SQLite ([`compose/compose.n8n.yaml`](compose/compose.n8n.yaml)) rather than adding a second database container.
+- Keep LiveKit media on LiveKit Cloud rather than self-hosting LiveKit Server + TURN.
+- Limit Frappe background workers to one short/default queue worker if memory pressure occurs.
+
+## 6. Verification Scope and Deferred Steps
+
+- **WF-02 CI (GitHub Actions, `ubuntu-24.04`-equivalent containers):** builds a fresh test site from the same `pins.json` through the same `pins.py fetch` / `verify-apps` path (frappe + all apps verified by SHA before use, Bench version asserted), installs all apps, migrates, verifies the seed, runs `bench run-tests --app ai_call_center` **twice on the same site** (re-runnability), and builds the image by running `deploy/build-image.sh` itself (in-image SHA verification + smoke test). It does **not** exercise Docker Compose, n8n or `create-site.sh`. The n8n workflow exports and `compose.n8n.yaml` are checked offline only, by `tests/test_n8n_contract.py` in the gateway test job (§7). (Runs on GitHub-hosted runners.)
+- **Product host (DEFERRED until owner confirmation):** running `build-image.sh` and `create-site.sh` on the host, starting the Compose stack and n8n, and capturing `bench version` there.
+- **Interop checks belong to later tickets**, not FND-01: `Customer` ↔ `HD Customer` sync and `TP Call Log` visibility on `HD Ticket`/`Contact` (**KB-TKT**), `Appointment` + `Event` creation and double-booking behaviour beyond the capacity test (**BOOK-03**), and telephony call flows (**CALL-01**).
+
+## 7. n8n Activation on the product host (AUTO-02 chunk e)
+
+> **Status:** written for the product host; **not executed by this branch.** Offline proof is limited to `tests/test_n8n_contract.py` (static checks of the workflow JSON and of [`compose/compose.n8n.yaml`](compose/compose.n8n.yaml)). The live proofs E2E-13, E2E-23 and E2E-36 with a running n8n are **not** claimed. Open items: [`../n8n/README.md`](../n8n/README.md) "To verify on the product host".
+
+Secrets are provisioned on the host only (n8n's encrypted credential store, Frappe's `__Auth`), never in git, never on a command line or terminal output. Only credential **names** appear below.
+
+1. Start the Frappe stack first (§3, project `frappe`); its default network `frappe_default` must exist (`docker network inspect frappe_default`). Set `N8N_ENCRYPTION_KEY` and `N8N_WEBHOOK_URL` in `deploy/compose/.env`, then start n8n with the §3 command. [`compose/compose.n8n.yaml`](compose/compose.n8n.yaml) attaches n8n to `frappe_default` as an external network (Frappe reaches `http://n8n:5678`, n8n reaches `http://frontend:8080`), publishes `127.0.0.1:${N8N_PORT}` only, allows the Code node the built-in `crypto` module only (`NODE_FUNCTION_ALLOW_BUILTIN=crypto`), prunes executions older than 168 h, and has a `/healthz` healthcheck.
+2. In n8n (via the loopback port, e.g. an SSH tunnel), create the owner account, then the three Data Tables and two credentials listed in [`../n8n/README.md`](../n8n/README.md): `AI Call Center signing secret` (Crypto) and `AI Call Center ai-automation API key` (Header Auth).
+3. Generate the `ai-automation@example.test` API key as Administrator (as for the receptionist in §4, into a protected file) and enter it only into the `AI Call Center ai-automation API key` credential.
+4. Generate one random signing secret (≥ 32 characters) on the host; enter it into the `AI Call Center signing secret` credential and into Frappe from `bench console` with `delivery.configure(endpoint_url="http://n8n:5678/webhook/ai-call-center/events", signing_secret=<read from the protected file>, enabled=True)`. Never paste it into a shell argument.
+5. Import [`../n8n/workflows/ai-call-center-error-callback.json`](../n8n/workflows/ai-call-center-error-callback.json), then [`../n8n/workflows/ai-call-center-event-router.json`](../n8n/workflows/ai-call-center-event-router.json); bind each node's credential by name; check the router's error workflow setting; activate both.
+6. Live checks to record as evidence (not done here): a signed synthetic `ticket.resolved` reaches `delivered`; a wrong signature and a stale timestamp get 401 with no Data Table row; `followup.requested` without consent sends nothing (E2E-23); an n8n failure reaches Frappe as `retryable_failure` and the ticket is unchanged (E2E-13); a lost acceptance becomes `unknown` and a late callback delivers once (E2E-36).

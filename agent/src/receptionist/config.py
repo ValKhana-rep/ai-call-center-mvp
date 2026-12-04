@@ -1,0 +1,380 @@
+"""Agent configuration from environment variables (names only in ``.env.example``).
+
+Two independent choices, both configuration-only; nothing here contacts a provider:
+
+* ``AGENT_VOICE_PROVIDER`` (INF-01): ``gemini-live`` (default; one speech-to-speech Gemini Live
+  model through the official LiveKit Google plugin) or ``livekit-inference`` (the STT + LLM + TTS
+  pipeline, kept as the fallback / comparison path).
+* ``AGENT_LLM_PROVIDER`` / ``AGENT_LLM_MODEL`` choose the pipeline's *text* LLM (LiveKit Inference
+  or an OpenAI-compatible endpoint such as OpenRouter; docs/12 §7.4 X5). They apply only to
+  ``AGENT_VOICE_PROVIDER=livekit-inference`` and are refused with ``gemini-live``.
+"""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Final, Literal
+from urllib.parse import urlsplit
+
+from receptionist.business_time import DEFAULT_BUSINESS_TIMEZONE, load_zone
+from receptionist.secrets import Secret
+
+LlmProvider = Literal["livekit-inference", "openrouter"]
+LLM_PROVIDERS: tuple[LlmProvider, ...] = ("livekit-inference", "openrouter")
+# The starter's default LiveKit Inference model. OpenRouter has no default: the owner names a
+# free model explicitly (D5: free models only).
+DEFAULT_LIVEKIT_INFERENCE_MODEL = "google/gemma-4-31b-it"
+VoiceProvider = Literal["gemini-live", "livekit-inference"]
+VOICE_PROVIDERS: tuple[VoiceProvider, ...] = ("gemini-live", "livekit-inference")
+DEFAULT_VOICE_PROVIDER: VoiceProvider = "gemini-live"  # owner decision 2026-12-02
+# Gemini API identifiers (Google "Models" page, checked 2026-12-01; see README "Voice models").
+# The owner's table maps onto them by changing ``AGENT_VOICE_MODEL`` only.
+DEFAULT_GEMINI_LIVE_MODEL = "gemini-3.8-live"  # primary: "Gemini 3.8 Live"
+GEMINI_LIVE_EXTENDED_THINKING_MODEL = "gemini-3.8-live-extended-thinking"
+GEMINI_LIVE_FLASH_MODEL = "gemini-3.1-flash-live-preview"  # mapping of "3 Flash Live" unconfirmed
+GEMINI_LIVE_FALLBACK_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
+DEFAULT_GEMINI_VOICE = "Puck"  # the plugin's and LiveKit docs' default voice
+# google-genai 3.4.0 defaults to ``v1``; the Live socket then answers HTTP 404 for
+# gemini-3.8-live (observed 2026-12-02, ``AQ.`` key) and ``v1beta`` connects. See README
+# "Gemini API version".
+DEFAULT_GEMINI_API_VERSION = "v1beta"
+ThinkingLevel = Literal["minimal", "low", "medium", "high"]
+THINKING_LEVELS: tuple[ThinkingLevel, ...] = ("minimal", "low", "medium", "high")
+# Which ``thinking_level`` values each model accepts (LiveKit Gemini docs "Thinking" table and
+# Google "Thinking in the Live API"). An empty set means "not configurable". A model that is not
+# listed (a newer identifier) accepts any level; the provider is then the judge.
+MODEL_THINKING_LEVELS: Final[Mapping[str, frozenset[str]]] = {
+    DEFAULT_GEMINI_LIVE_MODEL: frozenset(),
+    GEMINI_LIVE_EXTENDED_THINKING_MODEL: frozenset({"low", "medium", "high"}),
+    GEMINI_LIVE_FLASH_MODEL: frozenset(THINKING_LEVELS),
+    GEMINI_LIVE_FALLBACK_MODEL: frozenset(),  # 2.5 uses thinking_budget, which is not exposed
+}
+ToolBehavior = Literal["blocking", "non-blocking"]
+TOOL_BEHAVIORS: tuple[ToolBehavior, ...] = ("blocking", "non-blocking")
+# Owner decision: the initial integrated demonstration uses the native BLOCKING tool behaviour, so
+# the model waits for a tool's result before it speaks the outcome. livekit-plugins-google 1.8.12
+# would otherwise declare every ``3.8`` model NON_BLOCKING. See README "Tool behaviour".
+DEFAULT_TOOL_BEHAVIOR: ToolBehavior = "blocking"
+_VOICE_MODEL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{2,79}")
+_VOICE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,39}")
+_LANGUAGE_RE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}")
+_API_VERSION_RE = re.compile(r"v[0-9]{1,2}(?:alpha|beta)?[0-9]{0,2}")
+_SAFE_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}")
+FRAPPE_TIMEOUT_SECONDS = 5.0  # docs/12 §5: agent → ai_call_center call timeout
+HANDOFF_DEFAULT_HOST = "127.0.0.1"  # the demo's staff page and worker share one machine
+
+
+class ConfigError(ValueError):
+    """Missing or invalid configuration. Messages name variables, never values."""
+
+
+@dataclass(frozen=True, repr=False)
+class ApiCredential:
+    """A Frappe API key/secret pair for one service principal."""
+
+    principal: str
+    api_key: Secret
+    api_secret: Secret
+
+    def authorization(self) -> str:
+        """``Authorization`` header value: ``token <api_key>:<api_secret>`` (docs/12 §1)."""
+        return f"token {self.api_key.reveal()}:{self.api_secret.reveal()}"
+
+    def __repr__(self) -> str:
+        return f"ApiCredential(principal={self.principal!r})"
+
+
+@dataclass(frozen=True)
+class LlmSettings:
+    provider: LlmProvider
+    model: str
+    openrouter_api_key: Secret | None
+    openrouter_base_url: str | None
+
+
+@dataclass(frozen=True)
+class VoiceInfo:
+    """What actually serves the voice, for the call log and the usage line. Never a secret."""
+
+    provider: VoiceProvider
+    model: str
+
+    def __post_init__(self) -> None:
+        if not _SAFE_LABEL_RE.fullmatch(self.model):
+            object.__setattr__(self, "model", "unrecorded")
+
+
+@dataclass(frozen=True, repr=False)
+class VoiceSettings:
+    """The voice provider (INF-01). ``model``, ``voice_name`` and ``thinking_level`` are set only
+    for ``gemini-live``; ``google_api_key`` (``GOOGLE_API_KEY``) is required only there."""
+
+    provider: VoiceProvider
+    model: str | None = None
+    voice_name: str | None = None
+    thinking_level: ThinkingLevel | None = None  # None: the provider's default (never disabled)
+    api_version: str | None = None  # Gemini API version of the Live socket (gemini-live only)
+    tool_behavior: ToolBehavior = DEFAULT_TOOL_BEHAVIOR  # gemini-live only
+    google_api_key: Secret | None = None
+    # BCP-47 code for the Live API's ``speech_config.language_code`` (gemini-live only); None sends
+    # nothing, so the model picks the language. The instructions always say English.
+    language: str | None = None
+
+    def __repr__(self) -> str:
+        return (
+            f"VoiceSettings(provider={self.provider!r}, model={self.model!r}, "
+            f"voice_name={self.voice_name!r}, thinking_level={self.thinking_level!r}, "
+            f"api_version={self.api_version!r}, tool_behavior={self.tool_behavior!r}, "
+            f"language={self.language!r})"
+        )
+
+
+@dataclass(frozen=True, repr=False)
+class HandoffSettings:
+    """The opt-in human-handoff endpoint (HANDOFF-01). Present only when explicitly enabled.
+
+    ``staff_origin`` is the one browser origin allowed to call it; the LiveKit key and secret are
+    the worker's own (the room token the endpoint mints is signed with them)."""
+
+    host: str
+    port: int
+    staff_origin: str
+    livekit_api_key: Secret
+    livekit_api_secret: Secret
+
+    def __repr__(self) -> str:
+        return (
+            f"HandoffSettings(host={self.host!r}, port={self.port}, origin={self.staff_origin!r})"
+        )
+
+
+@dataclass(frozen=True)
+class AgentSettings:
+    frappe_base_url: str
+    receptionist: ApiCredential
+    trusted_runtime: ApiCredential
+    llm: LlmSettings
+    voice: VoiceSettings
+    frappe_timeout_seconds: float = FRAPPE_TIMEOUT_SECONDS
+    handoff: HandoffSettings | None = None  # None: no endpoint, no browser handoff
+    business_timezone: str = DEFAULT_BUSINESS_TIMEZONE  # AGENT_BUSINESS_TIMEZONE
+
+
+def load_business_timezone(env: Mapping[str, str]) -> str:
+    """``AGENT_BUSINESS_TIMEZONE`` (default ``America/Jamaica``): an IANA zone, validated at
+    startup. It must match the Frappe site's System Settings time zone; the server stays
+    authoritative for slot times."""
+    name = (env.get("AGENT_BUSINESS_TIMEZONE") or "").strip() or DEFAULT_BUSINESS_TIMEZONE
+    try:
+        load_zone(name)
+    except ValueError as exc:
+        raise ConfigError(f"AGENT_BUSINESS_TIMEZONE: {exc}") from None
+    return name
+
+
+def _required(env: Mapping[str, str], name: str) -> str:
+    value = env.get(name, "").strip()
+    if not value:
+        raise ConfigError(f"missing required setting {name}")
+    return value
+
+
+def _credential(env: Mapping[str, str], principal: str, prefix: str) -> ApiCredential:
+    key = _required(env, f"{prefix}_API_KEY")
+    secret = _required(env, f"{prefix}_API_SECRET")
+    if ":" in key:
+        raise ConfigError(f"{prefix}_API_KEY must not contain ':'")
+    return ApiCredential(principal=principal, api_key=Secret(key), api_secret=Secret(secret))
+
+
+def load_llm_settings(env: Mapping[str, str]) -> LlmSettings:
+    # An empty value (a copied .env.example line) means the default.
+    provider = env.get("AGENT_LLM_PROVIDER", "").strip() or "livekit-inference"
+    if provider not in LLM_PROVIDERS:
+        raise ConfigError(f"AGENT_LLM_PROVIDER must be one of {', '.join(LLM_PROVIDERS)}")
+    model = env.get("AGENT_LLM_MODEL", "").strip()
+    key: Secret | None = None
+    base_url: str | None = None
+    if provider == "livekit-inference":
+        model = model or DEFAULT_LIVEKIT_INFERENCE_MODEL
+    else:
+        model = _required(env, "AGENT_LLM_MODEL")
+        key = Secret(_required(env, "OPENROUTER_API_KEY"))
+        base_url = env.get("OPENROUTER_BASE_URL", "").strip() or None
+    return LlmSettings(
+        provider=provider, model=model, openrouter_api_key=key, openrouter_base_url=base_url
+    )
+
+
+def _optional(env: Mapping[str, str], name: str) -> str:
+    """A variable's stripped value; a blank one (as in ``.env.example``) counts as unset."""
+    return env.get(name, "").strip()
+
+
+def load_voice_settings(env: Mapping[str, str]) -> VoiceSettings:
+    """``AGENT_VOICE_PROVIDER`` (default ``gemini-live``) and the settings that belong to it.
+
+    A setting that belongs to the other provider is refused rather than ignored, so a stale
+    ``AGENT_LLM_*`` or ``AGENT_VOICE_*`` value cannot silently select something else. Messages
+    name variables, never values."""
+    provider = _optional(env, "AGENT_VOICE_PROVIDER") or DEFAULT_VOICE_PROVIDER
+    if provider not in VOICE_PROVIDERS:
+        raise ConfigError(f"AGENT_VOICE_PROVIDER must be one of {', '.join(VOICE_PROVIDERS)}")
+    if provider == "livekit-inference":
+        for name in (
+            "AGENT_VOICE_MODEL",
+            "AGENT_VOICE_NAME",
+            "AGENT_VOICE_THINKING_LEVEL",
+            "AGENT_VOICE_API_VERSION",
+            "AGENT_VOICE_TOOL_BEHAVIOR",
+            "AGENT_VOICE_LANGUAGE",
+        ):
+            if _optional(env, name):
+                raise ConfigError(f"{name} applies only to AGENT_VOICE_PROVIDER=gemini-live")
+        return VoiceSettings(provider="livekit-inference")
+    for name in ("AGENT_LLM_PROVIDER", "AGENT_LLM_MODEL"):
+        if _optional(env, name):
+            raise ConfigError(
+                f"{name} applies only to AGENT_VOICE_PROVIDER=livekit-inference "
+                "(the STT + LLM + TTS pipeline); gemini-live is one speech-to-speech model"
+            )
+    model = _optional(env, "AGENT_VOICE_MODEL") or DEFAULT_GEMINI_LIVE_MODEL
+    if model.startswith("google/"):
+        raise ConfigError(
+            "AGENT_VOICE_MODEL takes a Gemini API identifier without the 'google/' prefix "
+            "(that prefix belongs to LiveKit Inference)"
+        )
+    if not _VOICE_MODEL_RE.fullmatch(model):
+        raise ConfigError("AGENT_VOICE_MODEL is not a valid Gemini model identifier")
+    voice_name = _optional(env, "AGENT_VOICE_NAME") or DEFAULT_GEMINI_VOICE
+    if not _VOICE_NAME_RE.fullmatch(voice_name):
+        raise ConfigError("AGENT_VOICE_NAME is not a valid voice name")
+    api_version = _optional(env, "AGENT_VOICE_API_VERSION") or DEFAULT_GEMINI_API_VERSION
+    if not _API_VERSION_RE.fullmatch(api_version):
+        raise ConfigError("AGENT_VOICE_API_VERSION is not a valid Gemini API version (e.g. v1beta)")
+    language = _optional(env, "AGENT_VOICE_LANGUAGE") or None
+    if language is not None and not _LANGUAGE_RE.fullmatch(language):
+        raise ConfigError("AGENT_VOICE_LANGUAGE is not a valid BCP-47 language code (e.g. en-US)")
+    behavior = _optional(env, "AGENT_VOICE_TOOL_BEHAVIOR").lower() or DEFAULT_TOOL_BEHAVIOR
+    tool_behavior = next((item for item in TOOL_BEHAVIORS if item == behavior), None)
+    if tool_behavior is None:
+        raise ConfigError(f"AGENT_VOICE_TOOL_BEHAVIOR must be one of {', '.join(TOOL_BEHAVIORS)}")
+    if tool_behavior == "blocking" and model == GEMINI_LIVE_EXTENDED_THINKING_MODEL:
+        raise ConfigError(
+            "AGENT_VOICE_MODEL gemini-3.8-live-extended-thinking requires non-blocking tools "
+            "(Google); set AGENT_VOICE_TOOL_BEHAVIOR=non-blocking to use it knowingly, or pick "
+            "another model"
+        )
+    level = _optional(env, "AGENT_VOICE_THINKING_LEVEL").lower()
+    thinking: ThinkingLevel | None = None
+    if level:
+        chosen = next((item for item in THINKING_LEVELS if item == level), None)
+        if chosen is None:
+            raise ConfigError(
+                f"AGENT_VOICE_THINKING_LEVEL must be one of {', '.join(THINKING_LEVELS)}"
+            )
+        allowed = MODEL_THINKING_LEVELS.get(model)
+        if allowed is not None and chosen not in allowed:
+            raise ConfigError(
+                "AGENT_VOICE_THINKING_LEVEL is not supported by the selected AGENT_VOICE_MODEL; "
+                "leave it empty for the provider default"
+            )
+        thinking = chosen
+    return VoiceSettings(
+        provider="gemini-live",
+        model=model,
+        voice_name=voice_name,
+        thinking_level=thinking,
+        api_version=api_version,
+        tool_behavior=tool_behavior,
+        google_api_key=Secret(_required(env, "GOOGLE_API_KEY")),
+        language=language,
+    )
+
+
+def voice_info(voice: VoiceSettings, llm: LlmSettings) -> VoiceInfo:
+    """The non-secret provider/model pair that serves this call (for the call log)."""
+    if voice.provider == "gemini-live":
+        return VoiceInfo("gemini-live", voice.model or DEFAULT_GEMINI_LIVE_MODEL)
+    return VoiceInfo("livekit-inference", f"pipeline:{llm.provider}:{llm.model}")
+
+
+def _staff_origin(value: str) -> str:
+    """An exact browser origin (``scheme://host[:port]``): no wildcard, path, query or fragment."""
+    parts = urlsplit(value)
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.path
+        or parts.query
+        or parts.fragment
+        or parts.username is not None
+        or "*" in value
+    ):
+        raise ConfigError(
+            "HANDOFF_STAFF_ORIGIN must be one exact origin such as http://127.0.0.1:5173"
+        )
+    try:
+        parts.port  # noqa: B018 - validates the port
+    except ValueError:
+        raise ConfigError("HANDOFF_STAFF_ORIGIN has an invalid port") from None
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def load_handoff_settings(env: Mapping[str, str]) -> HandoffSettings | None:
+    """``None`` unless ``HANDOFF_ENDPOINT_ENABLED=true``. When enabled everything else is required
+    or validated: a fixed port, one exact staff origin, a concrete bind address (loopback by
+    default; a wildcard address is refused) and the worker's LiveKit key and secret."""
+    flag = env.get("HANDOFF_ENDPOINT_ENABLED", "").strip().lower()
+    if flag in ("", "false", "0", "no"):
+        return None
+    if flag != "true":
+        raise ConfigError("HANDOFF_ENDPOINT_ENABLED must be true or false")
+    raw_port = _required(env, "HANDOFF_ENDPOINT_PORT")
+    if not raw_port.isdecimal() or not 1024 <= int(raw_port) <= 65535:
+        raise ConfigError("HANDOFF_ENDPOINT_PORT must be a port from 1024 to 65535")
+    host = env.get("HANDOFF_ENDPOINT_HOST", "").strip() or HANDOFF_DEFAULT_HOST
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        raise ConfigError("HANDOFF_ENDPOINT_HOST must be an IP address") from None
+    if address.is_unspecified or address.is_multicast:
+        raise ConfigError("HANDOFF_ENDPOINT_HOST must be a concrete address, never a wildcard")
+    return HandoffSettings(
+        host=host,
+        port=int(raw_port),
+        staff_origin=_staff_origin(_required(env, "HANDOFF_STAFF_ORIGIN")),
+        livekit_api_key=Secret(_required(env, "LIVEKIT_API_KEY")),
+        livekit_api_secret=Secret(_required(env, "LIVEKIT_API_SECRET")),
+    )
+
+
+def load_settings(env: Mapping[str, str] | None = None) -> AgentSettings:
+    env = os.environ if env is None else env
+    base_url = _required(env, "FRAPPE_BASE_URL").rstrip("/")
+    if not base_url.startswith(("https://", "http://")):
+        raise ConfigError("FRAPPE_BASE_URL must be an http(s) URL")
+    receptionist = _credential(env, "ai-receptionist", "FRAPPE_RECEPTIONIST")
+    trusted_runtime = _credential(env, "ai-trusted-runtime", "FRAPPE_TRUSTED_RUNTIME")
+    # The two principals must stay separate: one shared key would give the conversational client
+    # the trusted runtime's authority. Constant-time; the message names variables only.
+    if hmac.compare_digest(
+        receptionist.api_key.reveal().encode(), trusted_runtime.api_key.reveal().encode()
+    ):
+        raise ConfigError(
+            "FRAPPE_RECEPTIONIST_API_KEY and FRAPPE_TRUSTED_RUNTIME_API_KEY must be different"
+        )
+    return AgentSettings(
+        frappe_base_url=base_url,
+        receptionist=receptionist,
+        trusted_runtime=trusted_runtime,
+        llm=load_llm_settings(env),
+        voice=load_voice_settings(env),
+        handoff=load_handoff_settings(env),
+        business_timezone=load_business_timezone(env),
+    )

@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "_comment": "Single source of truth for every upstream input of the Frappe image and the WF-02 CI test site. Read only through deploy/lib/pins.py. Sources are fetched by commit_sha; ref is a human label and is never used to fetch.",
+  "sources": [
+    {
+      "name": "frappe",
+      "url": "https://github.com/frappe/frappe",
+      "ref": "v16.56.0",
+      "version": "16.56.0",
+      "commit_sha": "49789a1711d4dde2be9c6888efe35651465f4b64",
+      "license": "MIT"
+    },
+    {
+      "name": "erpnext",
+      "url": "https://github.com/frappe/erpnext",
+      "ref": "v16.55.0",
+      "version": "16.55.0",
+      "commit_sha": "8e10a348daaa93853de8c36dc55ec789a440c219",
+      "license": "GPL-3.0"
+    },
+    {
+      "name": "crm",
+      "url": "https://github.com/frappe/crm",
+      "ref": "v16.0.3",
+      "version": "16.0.3",
+      "commit_sha": "e113ab9847de4a5198f1c7e48da328227c37cfc2",
+      "license": "AGPL-3.0"
+    },
+    {
+      "name": "telephony",
+      "url": "https://github.com/frappe/telephony",
+      "ref": "develop",
+      "version": "0.0.1",
+      "commit_sha": "9447577500a25d242088398157b72c654fa34b20",
+      "license": "AGPL-3.0"
+    },
+    {
+      "name": "helpdesk",
+      "url": "https://github.com/frappe/helpdesk",
+      "ref": "v16.1.0",
+      "version": "16.1.0",
+      "commit_sha": "e326986329341c803dd4bf094322670ad0591ca5",
+      "license": "AGPL-3.0"
+    }
+  ],
+  "bench": {
+    "version": "5.31.1",
+    "requirements": "deploy/requirements-bench.txt"
+  },
+  "frappe_docker": {
+    "url": "https://github.com/frappe/frappe_docker",
+    "ref": "v4.2.0",
+    "commit_sha": "61d35da827ebc04d01b64c9e78385597ccebc9d8",
+    "license": "MIT"
+  },
+  "image": {
+    "dockerfile_frontend": "docker/dockerfile:1.28.0@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b",
+    "python_base": "python:3.14-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604",
+    "node_version": "24.22.3",
+    "node_sha256_linux_x64": "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb",
+    "node_sha256_linux_arm64": "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c",
+    "yarn_version": "1.22.22",
+    "yarn_sha512_base64": "prL3kGtyG7o9Z9Sv8IPfBNrWTDmXB4Qbes8A9rEzt6wkJV8mUvoirjU0Mp3GGAU06Y0XQyA3/2/RQFVuK7MTfg==",
+    "wkhtmltopdf_version": "0.12.6.1-3",
+    "wkhtmltopdf_distro": "bookworm",
+    "wkhtmltopdf_sha256_amd64": "98ba0d157b50d36f23bd0dedf4c0aa28c7b0c50fcdcdc54aa5b6bbba81a3941d",
+    "wkhtmltopdf_sha256_arm64": "b6606157b27c13e044d0abbe670301f88de4e1782afca4f9c06a5817f3e03a9c",
+    "tag": "ai-call-center-frappe:v16.56.0"
+  }
+}

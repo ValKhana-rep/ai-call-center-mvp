@@ -1,0 +1,80 @@
+[
+ {
+  "doctype": "User",
+  "email": "reception.staff@example.test",
+  "enabled": 1,
+  "first_name": "Demo",
+  "last_name": "Receptionist",
+  "name": "reception.staff@example.test",
+  "roles": [
+   {
+    "role": "Sales User"
+   }
+  ],
+  "send_welcome_email": 0,
+  "user_type": "System User"
+ },
+ {
+  "doctype": "User",
+  "email": "clinic.manager@example.test",
+  "enabled": 1,
+  "first_name": "Demo",
+  "last_name": "Manager",
+  "name": "clinic.manager@example.test",
+  "roles": [
+   {
+    "role": "Sales User"
+   },
+   {
+    "role": "AI Operations Manager"
+   }
+  ],
+  "send_welcome_email": 0,
+  "user_type": "System User"
+ },
+ {
+  "doctype": "User",
+  "email": "agent.one@example.test",
+  "enabled": 1,
+  "first_name": "Agent",
+  "last_name": "One",
+  "name": "agent.one@example.test",
+  "roles": [
+   {
+    "role": "Sales User"
+   }
+  ],
+  "send_welcome_email": 0,
+  "user_type": "System User"
+ },
+ {
+  "doctype": "User",
+  "email": "ai-receptionist@example.test",
+  "enabled": 1,
+  "first_name": "AI",
+  "last_name": "Receptionist",
+  "name": "ai-receptionist@example.test",
+  "roles": [
+   {
+    "role": "AI Receptionist"
+   }
+  ],
+  "send_welcome_email": 0,
+  "user_type": "Website User"
+ },
+ {
+  "doctype": "User",
+  "email": "ai-trusted-runtime@example.test",
+  "enabled": 1,
+  "first_name": "AI",
+  "last_name": "Trusted Runtime",
+  "name": "ai-trusted-runtime@example.test",
+  "roles": [
+   {
+    "role": "AI Trusted Runtime"
+   }
+  ],
+  "send_welcome_email": 0,
+  "user_type": "Website User"
+ }
+]

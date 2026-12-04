@@ -1,0 +1,144 @@
+# REUSE.toml (v4 build input; applied by make-sanitized-v4.sh rule R26)
+#
+# Per-file licence map for the mixed-licence repository. Each annotation names a SPDX licence
+# expression and a copyright line. Annotations are evaluated in file order; for the same path the
+# LAST matching annotation wins (precedence = "closest"), so specific rules follow the default.
+# Licence texts in LICENSES/ carry their own notices and are not annotated here. REUSE itself
+# ignores files named LICENSE.* (root LICENSE.md and the directory LICENSE.md pointers).
+#
+# Copyright for owner-authored code: Copyright (c) 2026 Jovaughn Bennett (ValKhana project).
+# That ownership claim does not extend to third-party software, upstream Frappe products, ERPNext
+# or independently owned third-party contributions. Upstream notices are preserved.
+
+version = 1
+
+# 1. Default for the owner-authored repository: PolyForm Noncommercial 1.0.0.
+#    Root files are listed explicitly (REUSE globs do not match root files through "**").
+[[annotations]]
+path = [
+  "agent/**",
+  "n8n/**",
+  "scripts/**",
+  "src/**",
+  "docs/**",
+  "templates/**",
+  "ci/**",
+  "nod/**",
+  "tests/**",
+  "deploy/**",
+  ".github/**",
+  "README.md",
+  "THIRD_PARTY_NOTICES.md",
+  "CHANGELOG.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "SECURITY.md",
+  "pyproject.toml",
+  "uv.lock",
+  ".python-version",
+  ".gitignore",
+  ".gitattributes",
+  ".env.example",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Jovaughn Bennett (ValKhana project)"
+SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0"
+
+# 2. AGPL-3.0-or-later: the Frappe app (subclasses ERPNext and Helpdesk code at runtime).
+[[annotations]]
+path = ["apps/ai_call_center/**"]
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Jovaughn Bennett (ValKhana project)"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+# 3. AGPL: the image recipe (builds an image containing the AGPL app). Derived MIT lines from frappe_docker.
+[[annotations]]
+path = ["deploy/compose/Containerfile.ai-call-center"]
+precedence = "closest"
+SPDX-FileCopyrightText = [
+  "Copyright (c) 2026 Jovaughn Bennett (ValKhana project)",
+  "Copyright (c) 2017 Frappe Technologies Pvt. Ltd. (frappe_docker, MIT)",
+]
+SPDX-License-Identifier = "AGPL-3.0-or-later AND MIT"
+
+# 3b. AGPL: the image build inputs (owner decision B-1, 2026-12-04).
+[[annotations]]
+path = [
+  "deploy/compose/Containerfile.ai-call-center.dockerignore",
+  "deploy/compose/nginx-acc-logging.conf",
+  "deploy/build-image.sh",
+  "deploy/lib/pins.py",
+  "deploy/pins.json",
+  "deploy/requirements-bench.txt",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Jovaughn Bennett (ValKhana project)"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+# 4. AGPL (owner amendment 2026-12-05, conservative): scripts, CI and tests that install, run or read the app.
+[[annotations]]
+path = [
+  "deploy/create-site.sh",
+  "scripts/ci_frappe_site_checks.py",
+  ".github/workflows/ci.yml",
+  "tests/test_deploy_pins.py",
+  "tests/test_kb_tkt2_routing_baseline.py",
+  "tests/test_sealed_boundary.py",
+  "tests/test_hooks_single_assignment.py",
+  "tests/test_docs12_oc13.py",
+  "tests/n8n_contract.py",
+  "tests/test_n8n_contract.py",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Jovaughn Bennett (ValKhana project)"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+# 4b. AGPL (owner amendment 2026-12-05, conservative; fix round 1): the Compose overlay and the environment template
+#     that configure the app stack and its image (frontend service of the app image; CUSTOM_IMAGE, CUSTOM_TAG, site, Gunicorn).
+[[annotations]]
+path = [
+  "deploy/compose/compose.noproxy-local.yaml",
+  "deploy/compose/.env.example",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Jovaughn Bennett (ValKhana project)"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+# 5. MIT: frappe_docker licence copy (kept with the derived Containerfile).
+[[annotations]]
+path = ["deploy/compose/LICENSE.frappe_docker"]
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (c) 2017 Frappe Technologies Pvt. Ltd."
+SPDX-License-Identifier = "MIT"
+
+# 6. MIT: LiveKit agent starter licence copy.
+[[annotations]]
+path = ["agent/LICENSE-agent-starter"]
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (c) 2025 LiveKit, Inc."
+SPDX-License-Identifier = "MIT"
+
+# 6b. Mixed files adapted from the LiveKit starter: original starter lines MIT, owner changes PolyForm.
+[[annotations]]
+path = [
+  "agent/src/receptionist/agent.py",
+  "agent/.env.example",
+  "agent/.gitignore",
+  "agent/pyproject.toml",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = [
+  "Copyright (c) 2025 LiveKit, Inc. (original starter lines, MIT)",
+  "Copyright (c) 2026 Jovaughn Bennett (ValKhana project) (owner changes, PolyForm Noncommercial)",
+]
+SPDX-License-Identifier = "MIT AND PolyForm-Noncommercial-1.0.0"
+
+# 7. Apache-2.0: vendored LiveKit test double and its licence and NOTICE.
+[[annotations]]
+path = [
+  "agent/tests/fake_llm.py",
+  "agent/tests/LICENSE-livekit-agents-tests",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright 2023 LiveKit, Inc."
+SPDX-License-Identifier = "Apache-2.0"

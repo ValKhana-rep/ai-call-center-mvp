@@ -1,0 +1,138 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-01 18:00:00.000000",
+ "description": "Single-use, short-lived grant that lets one authorized staff user join one AI session's call for one ticket (docs/12 §1.10; HANDOFF-01). Written only by ai_call_center.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "session",
+  "ticket",
+  "staff_user",
+  "escalation_operation",
+  "token_hash",
+  "state_section",
+  "status",
+  "expires_at",
+  "participant",
+  "consumed_at",
+  "consumed_by_operation",
+  "revoked_at",
+  "revoke_reason"
+ ],
+ "fields": [
+  {
+   "description": "AI Session name snapshot (not a Link): the call whose room the staff user may join.",
+   "fieldname": "session",
+   "fieldtype": "Data",
+   "label": "Session",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "HD Ticket name snapshot with the pending handoff.",
+   "fieldname": "ticket",
+   "fieldtype": "Data",
+   "label": "Ticket",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "Frappe user the grant was issued to (frappe.session.user at issue, never request input).",
+   "fieldname": "staff_user",
+   "fieldtype": "Data",
+   "label": "Staff User",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "AI Operation name snapshot of the ticket.escalate that requested the handoff in this session.",
+   "fieldname": "escalation_operation",
+   "fieldtype": "Data",
+   "label": "Escalation Operation"
+  },
+  {
+   "description": "sha256 of the handoff token; the token itself is never stored.",
+   "fieldname": "token_hash",
+   "fieldtype": "Data",
+   "label": "Token Hash",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "state_section",
+   "fieldtype": "Section Break",
+   "label": "State"
+  },
+  {
+   "default": "pending",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "pending\nconsumed\nrevoked",
+   "search_index": 1
+  },
+  {
+   "fieldname": "expires_at",
+   "fieldtype": "Datetime",
+   "label": "Expires At",
+   "reqd": 1
+  },
+  {
+   "description": "Participant identity the trusted runtime asserted when it completed the handoff.",
+   "fieldname": "participant",
+   "fieldtype": "Data",
+   "label": "Participant"
+  },
+  {
+   "fieldname": "consumed_at",
+   "fieldtype": "Datetime",
+   "label": "Consumed At"
+  },
+  {
+   "description": "AI Operation name snapshot of the handoff.complete that consumed this grant.",
+   "fieldname": "consumed_by_operation",
+   "fieldtype": "Data",
+   "label": "Consumed By Operation"
+  },
+  {
+   "fieldname": "revoked_at",
+   "fieldtype": "Datetime",
+   "label": "Revoked At"
+  },
+  {
+   "fieldname": "revoke_reason",
+   "fieldtype": "Data",
+   "label": "Revoke Reason"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-01 18:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "AI Call Center",
+ "name": "AI Handoff Grant",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 0,
+   "delete": 0,
+   "email": 0,
+   "export": 0,
+   "print": 0,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 0,
+   "write": 0
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}

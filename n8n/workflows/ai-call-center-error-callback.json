@@ -1,0 +1,201 @@
+{
+  "id": "aiccErrorCallbk1",
+  "name": "AI Call Center - error callback",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "fe9925e1-81b0-5b18-9a6d-9066f716ffe7",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ai_call_center_executions"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "execution_id",
+              "condition": "eq",
+              "keyValue": "={{ String($json.execution.id) }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "70804645-efcc-5415-abd1-c1036fb48c6b",
+      "name": "Lookup execution",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "12ee948e-371b-52dc-9d82-e902d7de2646",
+              "name": "timestamp",
+              "value": "={{ String(Math.floor(Date.now() / 1000)) }}",
+              "type": "string"
+            },
+            {
+              "id": "e3440a16-831c-5807-98cb-e495b3916ed3",
+              "name": "callbackBody",
+              "value": "={{ JSON.stringify({ event_id: $json.event_id, execution_id: $json.execution_id, attempt_id: $json.attempt_id, outcome: 'retryable_failure', error_code: 'n8n.execution_error' }) }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "5bf4ae8b-1922-5fe7-a77d-b7b256b388d3",
+      "name": "Build callback",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ 'v1.callback.' + $json.timestamp + '.' + $json.callbackBody }}",
+        "dataPropertyName": "callbackSignature",
+        "encoding": "hex"
+      },
+      "id": "c86e8b82-819a-5d72-bae9-2f2ab5d4a4f8",
+      "name": "Sign callback",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "credentials": {
+        "cryptoApi": {
+          "id": "aiccSigningSecret",
+          "name": "AI Call Center signing secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://frontend:8080/api/method/ai_call_center.api.automation.delivery_callback",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-AI-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-AI-Signature",
+              "value": "={{ 'v1=' + $json.callbackSignature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.callbackBody }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 10000
+        }
+      },
+      "id": "1f8970a3-f9df-5568-a55a-7001ce4c5cf8",
+      "name": "Send callback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        300
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "aiccAutomationKey",
+          "name": "AI Call Center ai-automation API key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "Build callback": {
+      "main": [
+        [
+          {
+            "node": "Sign callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign callback": {
+      "main": [
+        [
+          {
+            "node": "Send callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Lookup execution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lookup execution": {
+      "main": [
+        [
+          {
+            "node": "Build callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": []
+}

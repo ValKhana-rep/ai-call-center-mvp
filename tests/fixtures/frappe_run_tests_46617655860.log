@@ -1,0 +1,19 @@
+Starting test run with parameters: site=test_site.localhost, app=ai_call_center, verbose=False, tests=(), force=False, profile=False, failfast=False, skip_before_tests=False, debug=False, selected_categories=[]
+View detailed logs (using --verbose): /home/<user>/frappe-bench/logs/frappe.testing.log
+
+Running 18 old-frappe-test-class-category tests for ai_call_center
+
+ai_call_center.tests.test_api.TestAICallCenter
+   [32m ✔ [0m test_ai_action_log_is_append_only
+   [32m ✔ [0m test_ai_action_log_operation_snapshot_survives_forced_rename_attempt
+   [32m ✔ [0m test_seed_populates_booking_settings_only_when_unconfigured
+   [32m ✔ [0m test_seed_users_remain_system_users
+
+ai_call_center.tests.test_api.TestPingOverHTTP
+   [32m ✔ [0m test_ping_http_get_commits_audit_row
+
+
+----------------------------------------------------------------------
+Ran 18 tests in 5.628s
+
+OK

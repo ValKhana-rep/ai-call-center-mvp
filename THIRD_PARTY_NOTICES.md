@@ -1,0 +1,54 @@
+# Third-party notices
+
+Copyright (c) 2026 Jovaughn Bennett (ValKhana project) for owner-authored code.
+
+This ownership claim does not extend to third-party software, upstream Frappe products, ERPNext or independently owned third-party contributions. Preserve all applicable upstream copyright notices and licensing obligations.
+
+This file lists third-party code that is vendored or derived in this repository, and third-party components that the build fetches at pinned versions and includes in the image. Licence texts that must travel with the code are kept in their original files, as listed below. The licence set for this repository is in [`LICENSE.md`](LICENSE.md).
+
+## 1. Vendored or derived in this repository
+
+| Component | Version / source | Licence | Where in this repository | Notice |
+|---|---|---|---|---|
+| frappe_docker (Containerfile partly adapted from it) | v4.2.0 (`61d35da`) | MIT | `deploy/compose/Containerfile.ai-call-center` (derived); `deploy/compose/LICENSE.frappe_docker` | Copyright (c) 2017 Frappe Technologies Pvt. Ltd. Full text in `deploy/compose/LICENSE.frappe_docker`. |
+| agent-starter-python (LiveKit examples) | `main` @ `381ac11` | MIT | `agent/src/receptionist/agent.py` (derived header; original starter lines); subsets of `agent/.env.example` and `agent/.gitignore`; the uv/pytest layout of `agent/pyproject.toml`. These four files are `MIT AND PolyForm-Noncommercial-1.0.0` (see `REUSE.toml`) | Copyright (c) 2025 LiveKit, Inc. Full text in `agent/LICENSE-agent-starter`. |
+| livekit/agents `tests/fake_llm.py` (vendored; header changed only) | tag `livekit-agents@1.8.12` (`3e51568`) | Apache-2.0 | `agent/tests/fake_llm.py` | Copyright 2023 LiveKit, Inc. Licence text and the upstream NOTICE are in `agent/tests/LICENSE-livekit-agents-tests`. |
+
+## 2. Included in the image built from `deploy/compose/Containerfile.ai-call-center`
+
+The image contains the AGPL app (`apps/ai_call_center`) together with the components below. This repository provides the recipe to build the image and does not publish it. Anyone who publishes, pushes or otherwise distributes a built image distributes these components too. The build inputs copied into the image (`deploy/compose/nginx-acc-logging.conf`, `deploy/lib/pins.py`, `deploy/pins.json`, `deploy/requirements-bench.txt`) and the build driver `deploy/build-image.sh` are AGPL-3.0-or-later, so the image carries its Corresponding Source under one licence. Their licences apply to their own code. The source of each is the pinned upstream commit in `deploy/pins.json`.
+
+| Component | Version / pin | Licence | Notice and obligation |
+|---|---|---|---|
+| Frappe Framework | v16.56.0 (`49789a1`) | MIT | Notice travels with the upstream source. |
+| ERPNext | v16.55.0 (`8e10a34`) | GPL-3.0 (not "or later") | Corresponding source must be made available for distributed object code (GPL-3.0 §6). The app subclasses ERPNext code at runtime (see `apps/ai_call_center/LICENSE.md` and the component licence matrix, row A1, kept with the owner's licensing package). |
+| Frappe Helpdesk | v16.1.0 (`e326986`) | AGPL-3.0 | Corresponding source (AGPL-3.0 §6). Network users of a modified version get its source (§13). The app subclasses Helpdesk code at runtime. |
+| Frappe CRM | v16.0.3 (`e113ab9`) | AGPL-3.0 | As Helpdesk. |
+| Telephony | `develop` @ `9447577` | AGPL-3.0 | As Helpdesk. Pinned to a `develop` commit. |
+| frappe-bench (bench CLI) | 5.31.1 (PyPI, hash-locked in `deploy/requirements-bench.txt`) | GPL-3.0-only | Corresponding source for distributed object code. |
+| frappe_docker runtime resources (nginx templates, entrypoint scripts) | v4.2.0 (`61d35da`), copied from the pinned commit | MIT | Copyright (c) 2017 Frappe Technologies Pvt. Ltd. Copy of the licence in `/usr/share/doc/frappe_docker/LICENSE` inside the image. |
+| wkhtmltopdf | 0.12.6.1-3 (sha256-verified `.deb`) | LGPL-3.0 | LGPL notice and source offer for distributed object code. |
+| Node.js | 24.22.3 (sha256-verified tarball) | MIT (and bundled third-party licences) | Notice travels with the runtime. |
+| Yarn | 1.22.22 (sha512-verified npm tarball) | BSD-2-Clause | Notice travels with the runtime. |
+| Python base image (`python:3.14-slim-trixie`) | digest pinned in the Containerfile | PSF-2.0; the base image also carries GPL Debian packages | Debian package licences apply to the packages in the base image. |
+
+## 3. Pulled by compose or CI, not in the image, not distributed by this repository
+
+| Component | Version / pin | Licence | Use |
+|---|---|---|---|
+| MariaDB server | 11.8.8 (digest pinned in `deploy/compose/compose.pins.yaml`) | GPL-2.0-only | Site database. Pulled, not vendored. |
+| Redis | 7.4.12-alpine (digest pinned in `deploy/compose/compose.pins.yaml`) | RSALv2 or SSPLv1 (not OSI-approved) | Cache and queue. Pulled, not vendored. |
+| n8n | 2.48.4 (digest pinned in `deploy/compose/compose.n8n.yaml`) | Sustainable Use License (not OSI-approved; internal or non-commercial use) | Optional workflow automation. Pulled, not vendored. Commercial hosting needs separate advice. |
+| Nod (`n8n-io/nod`) | not yet pinned | Apache-2.0 with NOTICE (Copyright 2026 n8n GmbH) | If a build is pinned later, its NOTICE must be carried with it. |
+
+## 4. Build and CI tooling
+
+GitHub Actions and other CI tools referenced by commit SHA or version (`.github/workflows/ci.yml`) are not distributed by this repository. Their licences are listed in `docs/10_UPSTREAM_AND_LICENSE_REGISTER.md`.
+
+## 5. Python dependencies
+
+Python packages in `uv.lock` and `agent/uv.lock` are not distributed in this repository. Their licences (Apache-2.0, MIT, BSD-3-Clause and others) are recorded in `docs/10_UPSTREAM_AND_LICENSE_REGISTER.md`.
+
+## 6. Source obligations for the image
+
+The image is an aggregate of the AGPL app and the components in section 2. Anyone who distributes a built image must provide, or offer, the corresponding source for the AGPL and GPL components, and the LGPL source offer for wkhtmltopdf. The upstream sources are reached by the pinned SHAs in `deploy/pins.json`. The build removes `.git` from the upstream trees inside the image. The distributor must make sure the source offer stays valid. This is an obligation for counsel and the owner to confirm before any publication.

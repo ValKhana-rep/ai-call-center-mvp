@@ -1,0 +1,173 @@
+"""Native ``Appointment`` protection and the no-outbound backstop for the booking tools (BOOK-03; OC-10,
+B2, docs/12 §3 "BOOK-03 booking tools").
+
+Reuses the FND-02 mechanisms: a refusal calls :func:`ai_call_center.boundary.record_denial` (one durable
+``AI Action Log`` row from ``after_request``, whatever the HTTP status; ``Appointment`` is in
+``boundary.NATIVE_AUDITED_DOCTYPES``) and raises :class:`~ai_call_center.boundary.ProtectedRecordError`
+(403). The booking tools write inside :func:`ai_booking_write`, a per-request ``frappe.flags`` marker no
+request input can set. ``Appointment`` is not a whole-record protected DocType: staff keep every write
+ERPNext allows them natively (B2: an explicit, authorized staff booking in Desk is itself the
+confirmation). The guard adds only:
+
+* **AI role holders** (``is_ai_role_holder``: both AI roles, ``contact_guard.AI_ROLES``) get no native access to ``Appointment``: the
+  ``has_permission`` hook denies every permission type (REST v1/v2, ``frappe.client.*``, Desk
+  ``savedocs``, reports, MCP document tools) and the ``validate``/``on_trash``/``before_rename`` hooks
+  refuse writes made through ``ignore_permissions`` server paths. Their only write path is
+  ``ai_call_center.api.booking``.
+* **AI fields** (``booking_setup.AI_APPOINTMENT_FIELDS``) change only inside :func:`ai_booking_write` -
+  for every user, ``Administrator`` included; a change is refused (403 + audit), never silently reset
+  (E-10).
+* **No outbound:** an ``Email Queue`` insert while a booking write is active, or by an AI principal
+  (also inside the after-commit background job that creates the agent's assignment Notification Log,
+  which Frappe runs as the enqueuing user), raises ``OutgoingEmailError`` - the error Frappe itself
+  raises when no outgoing account exists, which ``NotificationLog.after_insert`` already handles - so
+  no AI booking can queue an e-mail, whatever site configuration exists.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import frappe
+from erpnext.crm.doctype.appointment.appointment import Appointment
+from frappe.utils import cint
+
+from ai_call_center import boundary
+from ai_call_center.booking_setup import AI_APPOINTMENT_FIELDS, APPOINTMENT
+from ai_call_center.contact_guard import AI_ROLES
+
+FLAG = "ai_booking_write"
+
+
+@contextmanager
+def ai_booking_write() -> Iterator[None]:
+	"""An ``Appointment`` insert/update by ``ai_call_center.api.booking`` (never request input)."""
+	depth = cint(frappe.flags.get(FLAG))
+	frappe.flags[FLAG] = depth + 1
+	try:
+		yield
+	finally:
+		frappe.flags[FLAG] = depth
+
+
+def booking_write_active() -> bool:
+	return cint(frappe.flags.get(FLAG)) > 0
+
+
+def _refuse(name: Any, *, result_code: str, reason: str) -> None:
+	boundary.record_denial(APPOINTMENT, name, result_code=result_code, reason=reason)
+	raise boundary.ProtectedRecordError(
+		"Appointments are booked, changed and cancelled by the AI only through the ai_call_center "
+		"booking tools; their AI fields are set only there."
+	)
+
+
+def appointment_has_permission(
+	doc: Any, ptype: str = "read", user: str | None = None, debug: bool = False
+) -> bool:
+	"""``has_permission`` hook: AI principals get no native access to any Appointment (a controller hook
+	can only deny); everyone else is left to roles and ERPNext."""
+	user = user or frappe.session.user
+	if not is_ai_role_holder(user) or booking_write_active():
+		return True
+	name = doc if isinstance(doc, str) else doc.get("name")
+	boundary.record_denial(
+		APPOINTMENT, name, result_code="permission_denied", reason="native_permission_layer"
+	)
+	return False
+
+
+class GuardedAppointment(Appointment):
+	"""ERPNext's ``Appointment`` controller (``override_doctype_class``), unchanged except that a failed
+	native document permission check is recorded for the durable audit at the point of refusal, as FND-02's
+	``ProtectedDocument`` does: ``frappe.client.bulk_update`` swallows the error into an HTTP 200, and
+	Frappe evaluates ``has_permission`` hooks only after role permissions allow
+	(``frappe/permissions.py:142-161``), so the hook above never sees a role-less AI principal."""
+
+	def check_permission(self, permtype: str = "read", permlevel: Any = None) -> None:
+		try:
+			super().check_permission(permtype, permlevel)
+		except frappe.PermissionError:
+			boundary.record_denial(
+				APPOINTMENT,
+				self.get("name"),
+				result_code="permission_denied",
+				reason="native_permission_layer",
+			)
+			raise
+
+
+def _changed_ai_fields(doc: Any) -> list[str]:
+	if doc.is_new():
+		return [f for f in AI_APPOINTMENT_FIELDS if doc.get(f)]
+	return [f for f in AI_APPOINTMENT_FIELDS if doc.has_value_changed(f)]
+
+
+def appointment_validate(doc: Any, method: str | None = None) -> None:
+	if booking_write_active():
+		return
+	operation = "insert" if doc.is_new() else "update"
+	if is_ai_role_holder(frappe.session.user):
+		_refuse(doc.name, result_code="protected_record", reason=f"ai_principal_appointment_{operation}")
+	changed = _changed_ai_fields(doc)
+	if changed:  # every user, Administrator included; field names only, never values
+		_refuse(
+			doc.name, result_code="protected_field", reason=f"protected_field_{operation}:{','.join(changed)}"
+		)
+
+
+# Records the Appointment controller creates for a booking (R1, round 4 G1/G2): the Public calendar Event and
+# its participant row (the customer's e-mail), the assignment ToDo and the Communication Event.after_insert
+# makes. docs/12 "Side records of a booking" lists every other table and how it is protected.
+AI_BLIND_DOCTYPES = ("Event", "Event Participants", "ToDo", "Communication", "Communication Link")
+
+
+def is_ai_role_holder(user: str | None = None) -> bool:
+	"""Holder of either AI role (``contact_guard.AI_ROLES``); ``Administrator`` never is one."""
+	user = user or frappe.session.user
+	return user != "Administrator" and bool(AI_ROLES & set(frappe.get_roles(user)))
+
+
+def ai_blind_has_permission(
+	doc: Any, ptype: str = "read", user: str | None = None, debug: bool = False
+) -> bool:
+	"""``has_permission`` hook of :data:`AI_BLIND_DOCTYPES`: the Appointment controller creates a Public
+	calendar ``Event`` (subject: the customer's name), a participant row, an assignment ``ToDo`` and a
+	``Communication`` for each booking, which Frappe's own rules let any logged-in user (or the owning AI
+	principal) read. AI role holders get no native access to any of them; the booking tools never read them
+	through a permission check. A hook can only deny; staff are unaffected."""
+	user = user or frappe.session.user
+	return booking_write_active() or not is_ai_role_holder(user)
+
+
+def ai_blind_query_conditions(user: str | None = None, doctype: str | None = None) -> str:
+	"""``permission_query_conditions`` (list, report view, ``get_list``, search): an AI role holder sees no
+	row; the condition is ANDed with the native one."""
+	user = user or frappe.session.user
+	return "1=0" if (not booking_write_active() and is_ai_role_holder(user)) else ""
+
+
+def event_before_insert(doc: Any, method: str | None = None) -> None:
+	"""A calendar ``Event`` created inside a booking write never sends reminders, whatever the site's
+	``Appointment Booking Settings.email_reminders`` says (ERPNext copies it onto the Event)."""
+	if booking_write_active():
+		doc.send_reminder = 0
+
+
+def appointment_on_trash(doc: Any, method: str | None = None) -> None:
+	if is_ai_role_holder(frappe.session.user):
+		_refuse(doc.name, result_code="protected_record", reason="ai_principal_appointment_delete")
+
+
+def appointment_before_rename(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
+	if is_ai_role_holder(frappe.session.user):
+		_refuse(doc.name, result_code="protected_record", reason="ai_principal_appointment_rename")
+
+
+def refuse_outbound_for_ai(doc: Any, method: str | None = None) -> None:
+	"""``Email Queue`` ``before_insert``: ``frappe.sendmail`` always inserts a queue row (muting only stops
+	sending), so the row itself is refused for booking writes and AI principals."""
+	if booking_write_active() or boundary.is_ai_principal(frappe.session.user or "Guest"):
+		raise frappe.OutgoingEmailError("Outbound e-mail is disabled for AI operations.")

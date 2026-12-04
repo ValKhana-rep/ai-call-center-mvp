@@ -1,0 +1,462 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.run_id) }}
+  # Superseded PR runs are cancelled; pushes to main get a unique group and never cancel.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Job graph (WF-03): root-checks, frappe-tests, image and agent run in parallel; the final job
+# `ci` is the ONLY required status check (repository ruleset context `ci`).
+#
+# GATE INVARIANT: the job with id and name `ci` runs with `if: always()`, `needs:` EVERY other
+# job in this workflow, and fails unless each needed job's result is exactly `success`
+# (failure, cancelled and skipped all fail the gate). When adding a job, add it to the gate's
+# `needs:` list and bump REQUIRED_JOB_COUNT. No other job may be named `ci`.
+# tests/test_ci_workflow_gate.py enforces this.
+#
+# Runner: GitHub-hosted `ubuntu-24.04` (standard runner, public repository). Every upstream job
+# starts with a hosted-runner tripwire that fails the job if a non-hosted runner picks it up.
+# This is defence in depth only (a pull_request run uses the PR head's workflow file): the
+# protection is that no runner other than a GitHub-hosted one is available to this repository or its organization.
+# Only GitHub-hosted runners are used by this public copy.
+jobs:
+  root-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+      # Also consumed by the root pytest suite (tests/test_secret_scan_range.py), which fails
+      # under CI=true if the binary is missing; that is why the scan and root checks share a job.
+      GITLEAKS_BIN: "/tmp/gitleaks"
+    steps:
+      # Hosted-runner tripwire: must stay the first step of every upstream job.
+      - name: Hosted-runner tripwire
+        env:
+          CTX_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if [ "$CTX_RUNNER_ENVIRONMENT" != "github-hosted" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "::error::Not a GitHub-hosted runner (context='$CTX_RUNNER_ENVIRONMENT', env='${RUNNER_ENVIRONMENT:-}')"
+            exit 1
+          fi
+          echo "Runner environment: github-hosted"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Secret scan (gitleaks, pinned + checksum-verified)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          GITHUB_SHA: ${{ github.sha }}
+          GIT_ATTR_NOSYSTEM: "1"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: "core.attributesFile"
+          GIT_CONFIG_VALUE_0: "/dev/null"
+        run: |
+          set -euo pipefail
+          # gitleaks v8.30.1 cmd/root.go unconditionally loads <source>/.gitleaksignore even when
+          # --gitleaks-ignore-path is set; fail closed before downloading or scanning if present.
+          if [[ -e .gitleaksignore || -L .gitleaksignore ]]; then
+            echo "Error: .gitleaksignore is not permitted in this repository" >&2
+            exit 1
+          fi
+
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o "/tmp/${tarball}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${tarball}"
+          echo "${GITLEAKS_SHA256}  /tmp/${tarball}" | sha256sum -c -
+          tar -xzf "/tmp/${tarball}" -C /tmp gitleaks
+
+          # Owner-controlled config and empty ignore file outside the PR workspace.
+          printf '[extend]\nuseDefault = true\n' > /tmp/gitleaks.toml
+          : > /tmp/.gitleaksignore
+          owner_flags=(
+            --config /tmp/gitleaks.toml
+            --ignore-gitleaks-allow
+            --gitleaks-ignore-path /tmp/.gitleaksignore
+          )
+
+          # Working tree.
+          "${GITLEAKS_BIN}" dir . "${owner_flags[@]}" --redact --no-banner --exit-code 1
+
+          # Committed history introduced by this event (fail closed on unknown/invalid inputs).
+          sha_re='^[0-9a-f]{40}$'
+          zero_sha='0000000000000000000000000000000000000000'
+          log_opts=""
+          # Override PR-controlled .gitattributes diff/binary/textconv rules in git log.
+          git_log_prefix="--no-textconv --text --no-ext-diff -m --full-history"
+          case "${EVENT_NAME}" in
+            pull_request)
+              if [[ ! "${BASE_SHA}" =~ ${sha_re} ]] || [[ ! "${HEAD_SHA}" =~ ${sha_re} ]]; then
+                echo "Error: pull_request requires valid 40-hex BASE_SHA and HEAD_SHA" >&2
+                exit 1
+              fi
+              log_opts="${git_log_prefix} ${BASE_SHA}..${HEAD_SHA}"
+              ;;
+            push)
+              if [[ ! "${GITHUB_SHA}" =~ ${sha_re} ]]; then
+                echo "Error: push requires valid 40-hex GITHUB_SHA" >&2
+                exit 1
+              fi
+              if [[ -n "${BEFORE}" ]] && [[ ! "${BEFORE}" =~ ${sha_re} ]]; then
+                echo "Error: push BEFORE must be empty or a valid 40-hex SHA" >&2
+                exit 1
+              fi
+              if [[ -n "${BEFORE}" ]] && [[ "${BEFORE}" != "${zero_sha}" ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+                log_opts="${git_log_prefix} ${BEFORE}..${GITHUB_SHA}"
+              else
+                log_opts="${git_log_prefix} ${GITHUB_SHA}"
+              fi
+              ;;
+            *)
+              echo "Error: unsupported EVENT_NAME=${EVENT_NAME}" >&2
+              exit 1
+              ;;
+          esac
+          if [[ -z "${log_opts}" ]]; then
+            echo "Error: computed log_opts is empty" >&2
+            exit 1
+          fi
+          "${GITLEAKS_BIN}" git "--log-opts=${log_opts}" "${owner_flags[@]}" --redact --no-banner --exit-code 1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.10"
+
+      - name: Install locked dependencies
+        run: |
+          set -euo pipefail
+          test -f pyproject.toml
+          uv sync --locked
+
+      - name: Markdown relative-link check
+        env:
+          UV_FROZEN: "1"
+        run: uv run python scripts/check_md_links.py
+
+      - name: Lint
+        env:
+          UV_FROZEN: "1"
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Typecheck
+        env:
+          UV_FROZEN: "1"
+        run: uv run mypy
+
+      - name: Tests (root)
+        env:
+          UV_FROZEN: "1"
+        run: |
+          set -euo pipefail
+          test -f pyproject.toml
+          uv run pytest 2>&1 | tee /tmp/pytest-root.log
+          # Skip floor: the root suite must not silently pass with skipped tests on the runner
+          # (0 skipped on main, CI run 46572884180). Fails closed without a summary line.
+          uv run python scripts/check_pytest_summary.py /tmp/pytest-root.log
+
+  frappe-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # Synthetic, test-only credentials for the disposable CI containers below.
+      MARIADB_ROOT_PASSWORD: "ci_root_password"
+      TEST_SITE: "test_site.localhost"
+    services:
+      mariadb:
+        # mariadb:11.8.8 multi-arch index digest (Docker Hub, updated 2026-08-19; >=2wk LTS).
+        image: mariadb:11.8.8@sha256:24e76fcec8c003a0362d0dd53f4806e7e79458d7fdeaf47437760e19496f5a9c
+        env:
+          MARIADB_ROOT_PASSWORD: ci_root_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mariadb-admin ping -h 127.0.0.1 -uroot -pci_root_password"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        # redis:7.4.12-alpine multi-arch index digest (Docker Hub, updated 2026-11-12; >=2wk).
+        image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      # Hosted-runner tripwire: must stay the first step of every upstream job.
+      - name: Hosted-runner tripwire
+        env:
+          CTX_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if [ "$CTX_RUNNER_ENVIRONMENT" != "github-hosted" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "::error::Not a GitHub-hosted runner (context='$CTX_RUNNER_ENVIRONMENT', env='${RUNNER_ENVIRONMENT:-}')"
+            exit 1
+          fi
+          echo "Runner environment: github-hosted"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Hosted disk: the standard runner's working volume is small (14 GB SSD per the hosted-runner
+      # reference). Remove preinstalled toolsets this job never uses, same set as the image job.
+      - name: Free disk space for the Frappe test site
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Set up Python 3.14 for Frappe v16
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.10"
+
+      - name: Set up Node.js 24 for Frappe v16
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.22.3"
+
+      - name: Install Frappe system dependencies, Yarn and hash-locked frappe-bench
+        run: |
+          set -euo pipefail
+          pins() { python3 deploy/lib/pins.py "$@"; }
+          pins validate --containerfile deploy/compose/Containerfile.ai-call-center
+          test "$(node --version)" = "v$(pins get image.node_version)"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mariadb-client libmariadb-dev libcups2-dev pkg-config build-essential libffi-dev libssl-dev
+          printf '[client]\nskip-ssl\n' > ~/.my.cnf
+          echo "127.0.0.1 ${TEST_SITE}" | sudo tee -a /etc/hosts
+          yarn_version="$(pins get image.yarn_version)"
+          curl -fsSL -o "/tmp/yarn-${yarn_version}.tgz" "https://registry.npmjs.org/yarn/-/yarn-${yarn_version}.tgz"
+          test "$(openssl dgst -sha512 -binary "/tmp/yarn-${yarn_version}.tgz" | openssl base64 -A)" = "$(pins get image.yarn_sha512_base64)"
+          npm install -g "/tmp/yarn-${yarn_version}.tgz"
+          test "$(yarn --version)" = "${yarn_version}"
+          python -m pip install --no-cache-dir --require-hashes -r "$(pins get bench.requirements)"
+          bench_version="$(bench --version)"
+          echo "bench --version -> ${bench_version}"
+          test "${bench_version}" = "$(pins get bench.version)"
+
+      - name: Initialize Frappe bench from commit-verified sources
+        run: |
+          set -euo pipefail
+          pins() { python3 "${GITHUB_WORKSPACE}/deploy/lib/pins.py" "$@"; }
+          mariadb --host 127.0.0.1 --port 3306 -u root -p"${MARIADB_ROOT_PASSWORD}" \
+            -e "SET GLOBAL character_set_server = 'utf8mb4'; SET GLOBAL collation_server = 'utf8mb4_unicode_ci';"
+
+          echo "=== Fetch frappe + every app BY COMMIT SHA and verify HEAD (before any code runs) ==="
+          pins fetch /tmp/verified-src
+
+          bench init --skip-assets --skip-redis-config-generation \
+            --frappe-path /tmp/verified-src/frappe --python "$(which python)" ~/frappe-bench
+          cd ~/frappe-bench
+
+          bench set-config -g db_host 127.0.0.1
+          bench set-config -g db_port 3306
+          bench set-config -g redis_cache "redis://127.0.0.1:6379/0"
+          bench set-config -g redis_queue "redis://127.0.0.1:6379/1"
+          bench set-config -g redis_socketio "redis://127.0.0.1:6379/2"
+
+          for app in $(pins sources | cut -f1 | grep -vx frappe); do
+            bench get-app --skip-assets "/tmp/verified-src/${app}"
+          done
+
+          echo "=== Re-verify apps/<app> HEAD on the test bench ==="
+          pins verify-apps ~/frappe-bench/apps
+
+          cp -r "${GITHUB_WORKSPACE}/apps/ai_call_center" ~/frappe-bench/apps/ai_call_center
+          ~/frappe-bench/env/bin/pip install --no-cache-dir --no-deps -e ~/frappe-bench/apps/ai_call_center
+          python3 -c 'from pathlib import Path; p = Path.home() / "frappe-bench/sites/apps.txt"; apps = [a.strip() for a in p.read_text().splitlines() if a.strip()]; "ai_call_center" not in apps and apps.append("ai_call_center"); p.write_text("\n".join(apps) + "\n")'
+
+      - name: Create test site, install apps, migrate and verify seed (FND-01 CI install evidence)
+        run: |
+          set -euo pipefail
+          cd ~/frappe-bench
+          echo "=== FND-01 CI INSTALL: NEW-SITE ==="
+          bench new-site "${TEST_SITE}" \
+            --mariadb-root-password "${MARIADB_ROOT_PASSWORD}" \
+            --admin-password "ci_admin_password" \
+            --db-host 127.0.0.1 \
+            --db-port 3306 \
+            --no-mariadb-socket
+
+          echo "=== FND-01 CI INSTALL: INSTALL-APP ==="
+          bench --site "${TEST_SITE}" install-app erpnext crm telephony helpdesk ai_call_center 2>&1 | tee /tmp/frappe-install.log
+
+          echo "=== FND-01 CI INSTALL: MIGRATE ==="
+          bench --site "${TEST_SITE}" migrate 2>&1 | tee -a /tmp/frappe-install.log
+
+          # frappe/utils/fixtures.py prints exactly this prefix when it skips a fixture file.
+          if grep -nE '^Skipping fixture syncing from the file ' /tmp/frappe-install.log; then
+            echo "Error: Frappe skipped a fixture file during install/migrate" >&2
+            exit 1
+          fi
+
+          echo "=== FND-01 CI INSTALL: VERIFY SEED ==="
+          (
+            cd ~/frappe-bench/sites
+            ~/frappe-bench/env/bin/python "${GITHUB_WORKSPACE}/scripts/ci_frappe_site_checks.py" seed
+          )
+
+          echo "=== FND-01 CI INSTALL: BENCH VERSION ==="
+          bench version
+          bench --version
+
+          bench --site "${TEST_SITE}" set-config allow_tests true
+
+      - name: Run ai_call_center tests (first run, fresh site)
+        run: |
+          set -euo pipefail
+          cd ~/frappe-bench
+          bench --site "${TEST_SITE}" run-tests --app ai_call_center 2>&1 | tee /tmp/frappe-tests-1.log
+          python3 "${GITHUB_WORKSPACE}/scripts/check_frappe_test_log.py" /tmp/frappe-tests-1.log --min-tests-file "${GITHUB_WORKSPACE}/ci/frappe_min_tests.txt"
+
+      - name: Run ai_call_center tests (second run, same site - re-runnability)
+        run: |
+          set -euo pipefail
+          cd ~/frappe-bench
+          bench --site "${TEST_SITE}" run-tests --app ai_call_center 2>&1 | tee /tmp/frappe-tests-2.log
+          python3 "${GITHUB_WORKSPACE}/scripts/check_frappe_test_log.py" /tmp/frappe-tests-2.log --min-tests-file "${GITHUB_WORKSPACE}/ci/frappe_min_tests.txt"
+          echo "=== Residue check: tests must leave nothing behind ==="
+          (
+            cd ~/frappe-bench/sites
+            ~/frappe-bench/env/bin/python "${GITHUB_WORKSPACE}/scripts/ci_frappe_site_checks.py" residue
+          )
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      # Hosted-runner tripwire: must stay the first step of every upstream job.
+      - name: Hosted-runner tripwire
+        env:
+          CTX_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if [ "$CTX_RUNNER_ENVIRONMENT" != "github-hosted" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "::error::Not a GitHub-hosted runner (context='$CTX_RUNNER_ENVIRONMENT', env='${RUNNER_ENVIRONMENT:-}')"
+            exit 1
+          fi
+          echo "Runner environment: github-hosted"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.14 (runs deploy/lib/pins.py for the image build)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.10"
+
+      - name: Free disk space for the image build
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Set up Docker Buildx (pinned buildx + BuildKit)
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.38.2
+          driver-opts: image=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+
+      - name: Build image via deploy/build-image.sh (in-image SHA verification + smoke test)
+        # No BuildKit layer cache: every run builds from the verified inputs, so a changed
+        # pins.json / Containerfile / lock file can never reuse a stale install layer.
+        env:
+          FRAPPE_DOCKER_DIR: /tmp/frappe_docker
+        run: |
+          set -euo pipefail
+          docker buildx version
+          docker buildx inspect --bootstrap | sed -n '1,20p'
+          start="$(date +%s)"
+          bash deploy/build-image.sh
+          echo "Image build + smoke test duration: $(( $(date +%s) - start ))s"
+
+  agent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # Hosted-runner tripwire: must stay the first step of every upstream job.
+      - name: Hosted-runner tripwire
+        env:
+          CTX_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if [ "$CTX_RUNNER_ENVIRONMENT" != "github-hosted" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "::error::Not a GitHub-hosted runner (context='$CTX_RUNNER_ENVIRONMENT', env='${RUNNER_ENVIRONMENT:-}')"
+            exit 1
+          fi
+          echo "Runner environment: github-hosted"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.10"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.10"
+          enable-cache: false
+
+      - name: Run agent checks (or report no agent project on this ref)
+        env:
+          UV_PYTHON_DOWNLOADS: "never"
+        run: python3 scripts/ci_agent_checks.py
+
+  ci:
+    # Final gate and the only required status check. See GATE INVARIANT above.
+    name: ci
+    if: always()
+    needs: [root-checks, frappe-tests, image, agent]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      REQUIRED_JOB_COUNT: "4"
+      NEEDS_RESULTS: ${{ join(needs.*.result, ' ') }}
+      NEEDS_JSON: ${{ toJSON(needs) }}
+    steps:
+      - name: Require success from every upstream job
+        run: |
+          set -euo pipefail
+          echo "${NEEDS_JSON}"
+          read -r -a results <<< "${NEEDS_RESULTS}"
+          if [[ "${#results[@]}" -ne "${REQUIRED_JOB_COUNT}" ]]; then
+            echo "Error: expected ${REQUIRED_JOB_COUNT} upstream results, got ${#results[@]}: '${NEEDS_RESULTS}'" >&2
+            exit 1
+          fi
+          for result in "${results[@]}"; do
+            if [[ "${result}" != "success" ]]; then
+              echo "Error: an upstream job finished with result '${result}' (only 'success' passes)" >&2
+              exit 1
+            fi
+          done
+          echo "All ${REQUIRED_JOB_COUNT} upstream jobs succeeded."

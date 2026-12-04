@@ -1,0 +1,9 @@
+# Build-context allowlist for Containerfile.ai-call-center (BuildKit <Containerfile>.dockerignore).
+*
+!apps/ai_call_center
+!deploy/pins.json
+!deploy/lib/pins.py
+!deploy/requirements-bench.txt
+!deploy/compose/LICENSE.frappe_docker
+!deploy/compose/nginx-acc-logging.conf
+apps/ai_call_center/**/__pycache__

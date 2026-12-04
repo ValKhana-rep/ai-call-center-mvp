@@ -1,0 +1,51 @@
+[project]
+name = "ai-call-center-gateway"
+version = "0.1.0"
+description = "Synthetic-data AI call-center MVP gateway (FastAPI)."
+readme = "README.md"
+license = "PolyForm-Noncommercial-1.0.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.162.7,<0.163",
+    "pydantic-settings>=2.16.3,<2.17",
+    "uvicorn>=0.54.0,<0.55",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1,<0.29",
+    "markdown-it-py>=4.3.0,<5",
+    "mypy>=2.4.1,<2.5",
+    "pytest>=9.2.0,<10",
+    "ruff>=0.17.5,<0.18",
+]
+
+[tool.uv]
+required-version = "==0.13.10"
+package = false
+exclude-newer = "2026-11-14T00:00:00Z"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests", "deploy/lib", "scripts/acceptance"]
+# agent/ is its own uv project (Python 3.14, LiveKit); its checks run in its own environment.
+extend-exclude = ["apps", "agent"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "S", "C4", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests", "deploy/lib"]
+exclude = ["^apps/", "^agent/"]
+python_version = "3.12"
+mypy_path = "src:deploy/lib:scripts/acceptance"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["src", "deploy/lib", "scripts/acceptance"]

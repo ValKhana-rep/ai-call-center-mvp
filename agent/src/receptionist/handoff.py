@@ -1,0 +1,890 @@
+"""Browser human handoff, agent side (HANDOFF-01; docs/12 §1.10). Trusted runtime only, not a tool.
+
+A staff member who takes a call holds a short-lived, single-use *handoff token* issued by the
+server (``handoff.request_grant``, under the staff member's own Frappe credential). This module
+turns it into a human in the LiveKit room and into a completed handoff:
+
+1. :meth:`HandoffRuntime.present` — the staff page hands the token to the worker's opt-in
+   endpoint (:mod:`receptionist.handoff_endpoint`). The runtime validates it with the
+   trusted-runtime credential (``handoff.validate``, non-consuming) and, only on success, mints a
+   LiveKit room token for exactly the validated ``staff_user`` identity, for this call's room, with
+   microphone-only publishing. Every refusal answers ``None``: the caller learns nothing.
+2. The runtime watches the room. Only when the participant whose identity equals the validated
+   ``staff_user`` is *successfully connected* does it call ``handoff.complete``, with a stable
+   idempotency key. "Successfully connected" is defined by :func:`audio_is_live` and held for
+   :data:`HOLD_SECONDS`: the participant is in the room, is a standard participant, and has a
+   microphone track that this worker has subscribed to and that is not muted. Joining alone, or
+   joining without publishing audio, never completes a handoff.
+3. Only a ``committed`` answer (``handoff_status`` ``transferred``, same staff user) counts. Then
+   :func:`finish_handover` silences and closes the AI session and runs the normal end-of-call path
+   (``log_call`` then ``end_session``, once). A refused ``complete`` leaves the AI handling the
+   call, removes the human from the room and tells the model only a fixed status; an answer that
+   stays uncertain after bounded retries (same key) is never claimed either way.
+
+Nothing secret reaches the model: the handoff token and the room token live only in
+:class:`~receptionist.secrets.Secret` wrappers inside this module and the endpoint; the model is
+told fixed sentences only; no log line carries a token, an identity or a payload.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Final, Protocol
+
+from livekit import api, rtc
+
+from receptionist.booking import Clock, _timestamp, utc_now
+from receptionist.config import HandoffSettings
+from receptionist.contract import UNCERTAIN_STATUSES
+from receptionist.frappe_client import FrappeClient
+from receptionist.secrets import Secret
+from receptionist.session_runtime import SessionRuntime
+
+logger = logging.getLogger("receptionist.handoff")
+
+VALIDATE_METHOD: Final = "handoff.validate"
+COMPLETE_METHOD: Final = "handoff.complete"
+TOKEN_MAX: Final = 256  # server: `handoff.TOKEN_MAX`
+ID_MAX: Final = 140
+NAME_MAX: Final = 140
+
+ROOM_TOKEN_TTL: Final = timedelta(minutes=5)  # the cap; the token never outlives its grant
+MIN_ROOM_TOKEN_TTL: Final = timedelta(seconds=2)  # below this much grant time left: no token
+EXPIRY_POLL_SECONDS: Final = 1.0  # how often a pending admission checks its own expiry
+HOLD_SECONDS: Final = 3.0  # how long the human's audio must stay live before `complete`
+MAX_PRESENTATIONS: Final = 10  # token presentations (valid or not) accepted per call
+COMPLETE_ATTEMPTS: Final = 4  # logical attempts with ONE idempotency key
+COMPLETE_RETRY_SECONDS: Final = 1.0
+REMOVE_ATTEMPTS: Final = 3  # tries to remove one person from the room (first try included)
+MAX_COMPLETION_CYCLES: Final = 3  # hold-and-complete cycles per grant (each: up to 4 sends)
+FINISH_SAY_TIMEOUT: Final = 10.0
+
+# The only text the model or the caller is given about a handoff. Fixed, non-secret, no identity.
+HANDOVER_LINE: Final = "A colleague has joined the call. I will step away now."
+STATUS_INSTRUCTIONS: Final[dict[str, str]] = {
+    "refused": (
+        "Runtime status: the transfer to a colleague could not be completed and nobody has taken "
+        "over this call. Tell the caller briefly and keep helping, or offer a callback."
+    ),
+    "unconfirmed": (
+        "Runtime status: whether a colleague has taken over this call could not be confirmed. "
+        "Do not tell the caller that anyone has joined. Keep helping."
+    ),
+    "diverged": (
+        "Runtime status: the colleague left the call before the transfer took hold, so nobody "
+        "has taken over this call. Tell the caller briefly and keep helping, or offer a callback."
+    ),
+}
+
+Notify = Callable[[str], None]
+Remover = Callable[[str], Awaitable[None]]
+# Called with True when the hold begins (the validated staff member's audio is live) and with False
+# when it ends without a transfer (see :class:`ConversationHold`).
+HoldChanged = Callable[[bool], None]
+
+
+class PublicationView(Protocol):
+    """The part of ``rtc.RemoteTrackPublication`` the watcher reads."""
+
+    @property
+    def kind(self) -> int: ...
+    @property
+    def source(self) -> int: ...
+    @property
+    def subscribed(self) -> bool: ...
+    @property
+    def muted(self) -> bool: ...
+    @property
+    def track(self) -> object | None: ...
+
+
+class ParticipantView(Protocol):
+    """The part of ``rtc.RemoteParticipant`` the watcher reads."""
+
+    @property
+    def identity(self) -> str: ...
+    @property
+    def kind(self) -> int: ...
+    @property
+    def track_publications(self) -> Mapping[str, PublicationView]: ...
+
+
+class RoomView(Protocol):
+    """The part of ``rtc.Room`` the watcher uses."""
+
+    @property
+    def remote_participants(self) -> Mapping[str, ParticipantView]: ...
+
+    def on(self, event: Any, callback: Callable[..., Any]) -> Any: ...
+
+    def off(self, event: Any, callback: Callable[..., Any]) -> Any: ...
+
+
+ROOM_EVENTS: Final = (
+    "connection_state_changed",
+    "participant_connected",
+    "participant_disconnected",
+    "track_published",
+    "track_unpublished",
+    "track_subscribed",
+    "track_unsubscribed",
+    "track_muted",
+    "track_unmuted",
+)
+
+
+def audio_is_live(participant: ParticipantView, staff_user: str) -> bool:
+    """The definition of a successful human connection (conservative; all must hold at once):
+
+    * the participant's identity equals the validated ``staff_user`` exactly;
+    * it is a *standard* participant (not an agent, SIP, ingress or egress participant);
+    * it publishes a microphone audio track;
+    * this worker is subscribed to that track and has the track object (media can flow);
+    * the track is not muted.
+
+    :class:`HandoffRuntime` additionally requires the caller to still be in the call: a handoff
+    to a room without the caller is never completed.
+    """
+    standard = rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD
+    if participant.identity != staff_user or participant.kind != standard:
+        return False
+    return any(
+        pub.kind == rtc.TrackKind.KIND_AUDIO
+        and pub.source == rtc.TrackSource.SOURCE_MICROPHONE
+        and pub.subscribed
+        and pub.track is not None
+        and not pub.muted
+        for pub in participant.track_publications.values()
+    )
+
+
+@dataclass(frozen=True)
+class Admission:
+    """A validated grant: who may be admitted and the secret needed to complete it. The token
+    never appears in a repr, log line or exception."""
+
+    grant_id: str
+    ticket_id: str
+    staff_user: str
+    display_name: str
+    expires_at: datetime
+    token: Secret = field(repr=False)
+
+
+@dataclass(frozen=True)
+class RoomGrant:
+    """What the endpoint hands the staff page: a room token for exactly one identity."""
+
+    room_token: Secret = field(repr=False)
+    identity: str
+    name: str
+
+
+class RoomTokenMinter(Protocol):
+    def mint(self, *, identity: str, name: str, room: str, ttl: timedelta) -> Secret: ...
+
+
+class LiveKitTokenMinter:
+    """Signs a LiveKit access token with the worker's own key and secret
+    (``livekit.api.AccessToken``, livekit-api 1.2.3 ``access_token.py``).
+
+    The token joins ONE room as ONE identity and may only publish a microphone track; it is not
+    hidden, not an admin, and cannot publish data (so it cannot call the caller channel's RPCs)."""
+
+    def __init__(self, api_key: Secret, api_secret: Secret) -> None:
+        self._key = api_key
+        self._secret = api_secret
+
+    def mint(self, *, identity: str, name: str, room: str, ttl: timedelta) -> Secret:
+        grants = api.VideoGrants(
+            room_join=True,
+            room=room,
+            can_publish=True,
+            can_subscribe=True,
+            can_publish_data=False,
+            can_publish_sources=["microphone"],
+        )
+        token = (
+            api.AccessToken(self._key.reveal(), self._secret.reveal())
+            .with_identity(identity)
+            .with_name(name)
+            .with_kind("standard")
+            .with_ttl(ttl)
+            .with_grants(grants)
+        )
+        return Secret(token.to_jwt())
+
+    def __repr__(self) -> str:
+        return "LiveKitTokenMinter()"
+
+
+def livekit_minter(settings: HandoffSettings) -> LiveKitTokenMinter:
+    return LiveKitTokenMinter(settings.livekit_api_key, settings.livekit_api_secret)
+
+
+def _printable(value: str) -> str:
+    return "".join(ch for ch in value if ch.isprintable())[:NAME_MAX].strip()
+
+
+def _text(value: object, limit: int) -> str | None:
+    if isinstance(value, str) and 1 <= len(value) <= limit and value == value.strip():
+        return value
+    return None
+
+
+def completion_key(grant_id: str) -> str:
+    """The stable ``Idempotency-Key`` of one grant's completion: the same grant always retries
+    with the same key (the grant ID can exceed the key's 128 characters, so it is hashed)."""
+    return "handoff-complete-" + hashlib.sha256(grant_id.encode()).hexdigest()[:32]
+
+
+class HandoffRuntime:
+    """One call's handoff state (trusted runtime). Never a model tool."""
+
+    def __init__(
+        self,
+        trusted: FrappeClient,
+        runtime: SessionRuntime,
+        *,
+        room_name: str,
+        minter: RoomTokenMinter,
+        on_transferred: Callable[[], Awaitable[None]],
+        remove_participant: Remover | None = None,
+        notify: Notify | None = None,
+        on_hold: HoldChanged | None = None,
+        caller_present: Callable[[], bool] = lambda: True,
+        warm_transfer_tickets: Callable[[], Collection[str]] = lambda: (),
+        expiry_poll_seconds: float = EXPIRY_POLL_SECONDS,
+        hold_seconds: float = HOLD_SECONDS,
+        retry_seconds: float = COMPLETE_RETRY_SECONDS,
+        max_presentations: int = MAX_PRESENTATIONS,
+        clock: Clock = utc_now,
+    ) -> None:
+        self._trusted = trusted
+        self._runtime = runtime
+        self._room_name = room_name
+        self._minter = minter
+        self._on_transferred = on_transferred
+        self._remove = remove_participant
+        self._notify = notify
+        self._on_hold = on_hold
+        self._held = False
+        self._caller_present = caller_present
+        self._warm_tickets = warm_transfer_tickets
+        self._expiry_poll = expiry_poll_seconds
+        self._expiry_task: asyncio.Task[None] | None = None
+        self._joined = False  # the admitted identity has been seen in the room
+        self._departed = False  # ... and has left again (the reconnect rule)
+        self._withdrawn: set[str] = set()  # identities of withdrawn admissions
+        self._removing: set[str] = set()
+        self._withdrawn_grants: set[str] = set()  # grants withdrawn during this call
+        self._reusable_grants: set[str] = set()  # ... whose person was seen to join and leave
+        self._generation = 0  # bumped whenever the admission changes
+        self._unconfirmed_grants: set[str] = set()  # grants with a send whose result is unknown
+        self._closed = False
+        self._conn_lost = False  # the room connection dropped since the last hold began
+        self._cycles: dict[str, int] = {}
+        self._hold = hold_seconds
+        self._retry = retry_seconds
+        self._max = max_presentations
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self._room: RoomView | None = None
+        self._admission: Admission | None = None
+        self._presentations = 0
+        self._hold_task: asyncio.Task[None] | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._completing = False
+        # Set when the staff member is seen to have left (confirmed) while a completion is pending:
+        # this cycle sends nothing further (reset when each cycle starts).
+        self._interrupted = asyncio.Event()
+        self.transferred = False
+
+    # --- 1. presentation ---------------------------------------------------------------------
+
+    async def present(self, handoff_token: str) -> RoomGrant | None:
+        """Validate a presented token and mint the staff member's room token; ``None`` for every
+        refusal (unknown, wrong session, expired, consumed, capped, session ended, ...)."""
+        async with self._lock:
+            if self._presentations >= self._max:
+                return None
+            self._presentations += 1
+            if (
+                self._closed
+                or self.transferred
+                or self._completing
+                or self._runtime.state != "active"
+                or _text(handoff_token, TOKEN_MAX) is None
+                or not handoff_token.isprintable()
+            ):
+                return None
+            generation = self._generation
+            outcome = await self._trusted.call(VALIDATE_METHOD, {"handoff_token": handoff_token})
+            if outcome.status != "ok":
+                return None
+            if (
+                self._closed
+                or self.transferred
+                or self._completing
+                or self._runtime.state != "active"
+                or self._generation != generation
+            ):
+                return None  # the reply is stale: the situation changed while it was in flight
+            data = outcome.data
+            grant_id = _text(data.get("grant_id"), ID_MAX)
+            ticket_id = _text(data.get("ticket_id"), ID_MAX)
+            staff_user = _text(data.get("staff_user"), ID_MAX)
+            expires_at = _timestamp(data.get("expires_at"))
+            display = data.get("display_name")
+            if grant_id is None or ticket_id is None or staff_user is None or expires_at is None:
+                return None
+            # Authoritative before any room token exists: only a ticket THIS session escalated
+            # as `warm_transfer` (from the trusted tool result) may admit a human, whatever the
+            # server validated (a simulated transfer, callback or message never reaches the room).
+            if ticket_id not in self._warm_tickets():
+                return None
+            remaining = expires_at - self._clock()
+            if remaining < MIN_ROOM_TOKEN_TTL:
+                return None  # too little grant time left to join: refuse, mint nothing
+            if grant_id in self._withdrawn_grants and grant_id not in self._reusable_grants:
+                return None  # withdrawn earlier in this call, and its person never left again
+            current = self._admission
+            if current is not None and current.grant_id == grant_id and not self._departed:
+                # One admission per grant from the first mint: the credential is outstanding (not
+                # yet used) or in use. The only reconnect: the admitted person joined and has left
+                # again (departure seen) before completion; the grant is then presented once more.
+                return None
+            name = _printable(display) if isinstance(display, str) else ""
+            name = name or staff_user
+            try:
+                room_token = self._minter.mint(
+                    identity=staff_user,
+                    name=name,
+                    room=self._room_name,
+                    ttl=min(remaining, ROOM_TOKEN_TTL),  # never beyond the grant expiry
+                )
+            except Exception as exc:  # the type only: the text could carry a credential
+                logger.error("room token could not be minted (%s)", type(exc).__name__)
+                return None
+            previous = self._admission
+            admission = Admission(
+                grant_id, ticket_id, staff_user, name, expires_at, Secret(handoff_token)
+            )
+            self._admit(admission)
+            if (
+                previous is not None
+                and previous.grant_id != grant_id
+                and previous.staff_user != staff_user
+                and self._staff_in_room(previous.staff_user)
+            ):
+                await self._remove_human(previous.staff_user)  # replaced: that person leaves
+                if (
+                    self._closed
+                    or self.transferred
+                    or self._runtime.state != "active"
+                    or self._admission is not admission
+                ):
+                    return None  # the call moved on while the removal ran: no usable token
+            return RoomGrant(room_token, staff_user, name)
+
+    # --- 2. watching the room ----------------------------------------------------------------
+
+    def attach(self, room: RoomView) -> None:
+        """Watch ``room`` for the admitted identity (events re-evaluate; nothing is polled)."""
+        self._room = room
+        for event in ROOM_EVENTS:
+            room.on(event, self._on_room_event)
+
+    def detach(self) -> None:
+        if self._room is not None:
+            for event in ROOM_EVENTS:
+                self._room.off(event, self._on_room_event)
+            self._room = None
+        self._cancel_hold()
+
+    def _on_room_event(self, *args: object) -> None:
+        if self._closed:
+            return
+        self._track_presence(args)
+        self._reevaluate()
+
+    def _track_presence(self, args: tuple[object, ...]) -> None:
+        if not self._room_connected():
+            self._conn_lost = True
+        admission = self._admission
+        if admission is not None:
+            if self._staff_in_room(admission.staff_user):
+                self._joined, self._departed = True, False
+                self._reusable_grants.discard(admission.grant_id)  # back: the reconnect is used
+            elif self._joined:
+                self._departed = True
+                self._reusable_grants.add(admission.grant_id)
+        for item in args:
+            identity = getattr(item, "identity", None)
+            if not isinstance(identity, str):
+                continue
+            if identity not in self._staff_ids_in_room():
+                self._removing.discard(identity)
+            elif identity in self._withdrawn and identity not in self._removing:
+                # A person whose admission was withdrawn (replaced, expired, refused) joins with
+                # the token they still hold: removed on connect.
+                self._removing.add(identity)
+                self._spawn(self._remove_human(identity))
+
+    def _staff_ids_in_room(self) -> Collection[str]:
+        room = self._room
+        return room.remote_participants.keys() if room is not None else ()
+
+    def _withdraw(self, admission: Admission) -> None:
+        if self._admission is admission:
+            self._admission = None
+            self._generation += 1
+        self._withdrawn.add(admission.staff_user)
+        self._withdrawn_grants.add(admission.grant_id)
+
+    def _admit(self, admission: Admission) -> None:
+        self._cancel_hold(release=False)  # a replaced admission keeps the hold, if any
+        previous = self._admission
+        if previous is not None and previous.staff_user != admission.staff_user:
+            self._withdrawn.add(previous.staff_user)
+        if previous is not None and previous.grant_id != admission.grant_id:
+            self._withdrawn_grants.add(previous.grant_id)
+        self._reusable_grants.discard(admission.grant_id)  # a reconnect is used up by this one
+        self._generation += 1
+        self._withdrawn.discard(admission.staff_user)
+        self._joined = self._departed = False  # a fresh credential: not yet used
+        self._admission = admission  # a newer valid presentation replaces the older one
+        if self._expiry_task is not None and self._expiry_task is not asyncio.current_task():
+            self._expiry_task.cancel()
+        self._expiry_task = self._spawn(self._watch_expiry(admission))
+        self._reevaluate()
+
+    def _staff_in_room(self, identity: str) -> bool:
+        room = self._room
+        return room is not None and identity in room.remote_participants
+
+    async def _watch_expiry(self, admission: Admission) -> None:
+        """An admission whose grant expires before the handoff completes is withdrawn: its
+        person is removed from the room and the AI is given the call back."""
+        while self._admission is admission and not self.transferred:
+            remaining = (admission.expires_at - self._clock()).total_seconds()
+            if remaining <= 0:
+                await self._expire(admission)
+                return
+            await asyncio.sleep(min(remaining, self._expiry_poll))
+
+    async def _expire(self, admission: Admission) -> None:
+        if self._admission is not admission or self.transferred:
+            return
+        if self._completing:
+            return  # the attempt in flight decides; it reconciles when it settles
+        self._withdraw(admission)
+        if admission.grant_id in self._unconfirmed_grants:
+            self._runtime.evidence.unconfirmed()  # a send happened and was never confirmed
+        self._cancel_hold()
+        await self._remove_human(admission.staff_user)
+
+    async def _after_unsettled(self, admission: Admission) -> None:
+        """An attempt settled without a decision (stale or unconfirmed). If the grant has expired
+        meanwhile the admission is withdrawn and its person removed; otherwise the expiry watcher
+        (which gave up while the attempt was in flight) is armed again."""
+        if self._admission is not admission or self.transferred:
+            return
+        if self._clock() >= admission.expires_at:
+            self._withdraw(admission)
+            if admission.grant_id in self._unconfirmed_grants:
+                self._runtime.evidence.unconfirmed()  # a send happened, its result is unknown
+            await self._remove_human(admission.staff_user)
+        elif self._expiry_task is None or self._expiry_task.done():
+            self._expiry_task = self._spawn(self._watch_expiry(admission))
+
+    def _connected(self, admission: Admission) -> bool:
+        return self._clock() < admission.expires_at and self._present_now(admission)
+
+    def _room_connected(self) -> bool:
+        """The worker's own room connection is up. ``rtc.Room.isconnected()`` is not used: it is
+        True in every state but disconnected, reconnecting included, while the participant list
+        is then only a cache."""
+        room = self._room
+        state = getattr(room, "connection_state", rtc.ConnectionState.CONN_CONNECTED)
+        return bool(state == rtc.ConnectionState.CONN_CONNECTED)
+
+    def _present_now(self, admission: Admission) -> bool:
+        """Caller in the call and the validated staff member in the room with live audio, with no
+        regard to the grant expiry (used to reconcile a completion that already committed)."""
+        room = self._room
+        if room is None or not self._caller_present() or not self._room_connected():
+            return False
+        participant = room.remote_participants.get(admission.staff_user)
+        return participant is not None and audio_is_live(participant, admission.staff_user)
+
+    def _cancel_hold(self, *, release: bool = True) -> None:
+        task = self._hold_task
+        self._hold_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+        if release and not self._completing and not self.transferred:
+            self._set_held(False)  # the human left or went silent before completion
+
+    def _set_held(self, held: bool) -> None:
+        """The AI is silent and deaf exactly while a validated human's audio is live and the
+        completion is undecided (:class:`ConversationHold`); a refusal, a human who leaves or
+        mutes, or a caller who leaves gives the conversation back."""
+        if held == self._held:
+            return
+        self._held = held
+        if self._on_hold is not None:
+            try:
+                self._on_hold(held)
+            except Exception as exc:  # the handoff sequence never depends on the AI's state
+                logger.warning("conversation hold change failed (%s)", type(exc).__name__)
+
+    def _spawn(self, work: Awaitable[None]) -> asyncio.Task[None]:
+        task = asyncio.ensure_future(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def _reevaluate(self) -> None:
+        admission = self._admission
+        if admission is None or self.transferred:
+            return
+        if self._completing:
+            # The request stays in flight. The AI is given the caller back only on a CONFIRMED
+            # departure (the worker's own connection is up and the person is not listed); a mute,
+            # a reconnecting or lost connection never releases the hold. A person who is live
+            # again before the reply holds the AI once more.
+            if self._room_connected():
+                if not self._staff_in_room(admission.staff_user):
+                    self._set_held(False)
+                    self._interrupted.set()  # the person left: this cycle sends nothing further
+                elif self._present_now(admission):
+                    self._set_held(True)
+            return
+        if not self._connected(admission):
+            self._cancel_hold()
+        elif self._hold_task is None:
+            if self._cycles.get(admission.grant_id, 0) >= MAX_COMPLETION_CYCLES:
+                # The completion of this grant was tried the fixed number of times without a
+                # decision: the admission is withdrawn, the person removed and the AI keeps the
+                # call; the summary says the handoff was never confirmed.
+                self._withdraw(admission)
+                if admission.grant_id in self._unconfirmed_grants:
+                    self._runtime.evidence.unconfirmed()
+                self._spawn(self._remove_human(admission.staff_user))
+                return
+            self._conn_lost = False  # a hold starts on a connection that is up
+            self._set_held(True)  # from here the AI neither listens nor speaks
+            self._hold_task = self._spawn(self._hold_then_complete(admission))
+
+    async def _hold_then_complete(self, admission: Admission) -> None:
+        try:
+            await asyncio.sleep(self._hold)
+            if self._admission is not admission or not self._connected(admission):
+                if self._admission is admission:
+                    self._set_held(False)  # left, went silent or expired during the hold
+                return  # replaced, left or went silent during the hold
+            self._hold_task = None
+            await self._complete(admission)
+        finally:
+            if self._hold_task is asyncio.current_task():
+                self._hold_task = None
+
+    # --- 3. completion -----------------------------------------------------------------------
+
+    async def _complete(self, admission: Admission) -> None:
+        if self._completing or self.transferred:
+            return
+        self._completing = True
+        self._interrupted.clear()
+        self._cycles[admission.grant_id] = self._cycles.get(admission.grant_id, 0) + 1
+        try:
+            verdict = await self._attempt_completion(admission)
+        finally:
+            self._completing = False
+        interrupted = self._interrupted.is_set()
+        if verdict == "committed" and not self._present_now(admission):
+            # Room events during the attempt were not acted on; they are reconciled here. The
+            # server now says `transferred`, but the staff member left or muted, or the caller
+            # left, while it was in flight: nobody is left alone silently, so the AI resumes and
+            # the worker does not report a transfer (a divergence the contract cannot reopen).
+            verdict = "diverged"
+            self._runtime.evidence.diverged()
+        # A cycle cut short by a departure, with the person live again, is picked up again by
+        # `_reevaluate` below. While a cycle is left that is a fresh hold, so the AI is not given
+        # the caller back for a moment; at the cap it withdraws the admission and removes them.
+        live_again = verdict == "unconfirmed" and interrupted and self._connected(admission)
+        rehold = live_again and self._cycles.get(admission.grant_id, 0) < MAX_COMPLETION_CYCLES
+        if verdict != "committed" and not rehold:
+            self._set_held(False)  # before any status is told to the model: it can speak again
+        if verdict == "stale":
+            # nothing was sent: the human left or the grant expired before the attempt
+            await self._after_unsettled(admission)
+            return
+        if verdict == "diverged":
+            self._withdraw(admission)
+            await self._remove_human(admission.staff_user)
+        if verdict == "committed":
+            self.transferred = True
+            self._admission = None
+            try:
+                await self._on_transferred()
+            except Exception as exc:  # the transfer is committed; cleanup errors never undo it
+                logger.error("handover cleanup failed (%s)", type(exc).__name__)
+            return
+        if verdict == "refused":
+            self._withdraw(admission)
+            await self._remove_human(admission.staff_user)
+        if verdict == "unconfirmed":
+            await self._after_unsettled(admission)
+            if live_again and self._admission is admission and self._connected(admission):
+                self._reevaluate()  # a fresh full hold, then a new cycle with the same key
+                if rehold:
+                    return  # the AI stays held: nothing is told to the model
+            elif rehold:
+                self._set_held(False)  # withdrawn or gone meanwhile: the AI resumes
+        self._tell(verdict)
+
+    async def _attempt_completion(self, admission: Admission) -> str:
+        key = completion_key(admission.grant_id)
+        body = {
+            "handoff_token": admission.token.reveal(),
+            "participant_identity": admission.staff_user,
+        }
+        for attempt in range(COMPLETE_ATTEMPTS):
+            if attempt:
+                if self._interrupted.is_set() or self._conn_lost or not self._connected(admission):
+                    return "unconfirmed"  # gone already: no sleep; the earlier outcome is unknown
+                with contextlib.suppress(TimeoutError):
+                    # The pause ends early when the person is seen to leave.
+                    await asyncio.wait_for(self._interrupted.wait(), self._retry)
+            if self._conn_lost or not self._connected(admission):
+                # Never start an attempt against stale presence. Before the first one nothing was
+                # sent; before a retry the earlier outcome is unknown and stays unconfirmed (the
+                # same key is not replayed against a room the human has left).
+                return "unconfirmed" if attempt else "stale"
+            if attempt and self._interrupted.is_set():
+                # The person left (and may be back) since an earlier send: a send needs a full
+                # hold of continuous presence, so none is made in this cycle.
+                return "unconfirmed"
+            # One send per call: the client's own transport retry would re-send without the
+            # presence and expiry check above; this loop retries, with the same key.
+            self._unconfirmed_grants.add(admission.grant_id)  # until a definite answer
+            outcome = await self._trusted.call(
+                COMPLETE_METHOD, body, idempotency_key=key, max_attempts=1
+            )
+            if outcome.status == "committed":
+                data = outcome.data
+                if (
+                    data.get("handoff_status") == "transferred"
+                    and data.get("staff_user") == admission.staff_user
+                ):
+                    self._unconfirmed_grants.discard(admission.grant_id)
+                    return "committed"
+                return "unconfirmed"  # a committed answer that is not this handoff: never claimed
+            if outcome.status in UNCERTAIN_STATUSES or outcome.retryable:
+                continue  # the same key replays or finishes the same operation
+            self._unconfirmed_grants.discard(admission.grant_id)  # a definite refusal
+            return "refused"
+        return "unconfirmed"
+
+    async def _remove_human(self, identity: str) -> None:
+        """Remove one person from the room. A failed try is repeated (a few times, with the
+        completion retry delay) while the person is still in the room and is not the currently
+        admitted staff member; if every try fails the failure is logged by its class only."""
+        if self._remove is None:
+            return
+        try:
+            for attempt in range(REMOVE_ATTEMPTS):
+                if attempt:
+                    await asyncio.sleep(self._retry)
+                    admitted = (
+                        self._admission is not None and self._admission.staff_user == identity
+                    )
+                    if identity not in self._staff_ids_in_room() or admitted:
+                        return
+                try:
+                    await self._remove(identity)
+                    return
+                except Exception as exc:  # the type only: the text could carry a credential
+                    logger.warning(
+                        "participant could not be removed (%s), attempt %d",
+                        type(exc).__name__,
+                        attempt + 1,
+                    )
+            logger.error("participant could not be removed after %d attempts", REMOVE_ATTEMPTS)
+        finally:
+            self._removing.discard(identity)
+
+    def _tell(self, verdict: str) -> None:
+        text = STATUS_INSTRUCTIONS.get(verdict)
+        if text is not None and self._notify is not None:
+            self._notify(text)
+
+    def finalize_evidence(self) -> None:
+        """Synchronous and non-blocking; called before the call log is written. A completion whose
+        outcome is unknown (sent and never confirmed, or still in flight) when the call ends flags
+        the summary; a transferred call, or a grant that never sent, does not."""
+        if not self.transferred and (self._unconfirmed_grants or self._completing):
+            self._runtime.evidence.unconfirmed()
+
+    async def aclose(self) -> None:
+        self.finalize_evidence()
+        self._closed = True  # nothing is admitted and no room event is acted on from here
+        pending = self._admission
+        self._admission = None  # so that the removal below does not see the person as admitted
+        self._generation += 1
+        self._cancel_hold()
+        if self._expiry_task is not None:
+            self._expiry_task.cancel()
+            self._expiry_task = None
+        if pending is not None and not self.transferred:
+            await self._remove_human(pending.staff_user)  # best effort, with its retries
+        self.detach()  # after the removal: presence stays readable while it is retried
+        for task in list(self._tasks):
+            if task is not asyncio.current_task():
+                task.cancel()
+
+    def __repr__(self) -> str:
+        return f"HandoffRuntime(transferred={self.transferred})"
+
+
+class SessionView(Protocol):
+    """The part of ``AgentSession`` :func:`finish_handover` uses."""
+
+    @property
+    def input(self) -> Any: ...
+
+    def interrupt(self, *, force: bool = False) -> Any: ...
+
+    def say(
+        self, text: str, *, allow_interruptions: bool = ..., add_to_chat_ctx: bool = ...
+    ) -> Any: ...
+
+    async def aclose(self) -> None: ...
+
+
+class ConversationHold:
+    """Keeps the AI silent and deaf while a validated human is being connected.
+
+    Between the moment a validated staff member's audio is live and ``handoff.complete`` (the
+    hold, :data:`HOLD_SECONDS` plus the call) the model must neither take audio nor produce any:
+    the caller's open microphone can carry the staff member's voice, and the live acceptance call
+    of 2026-12-02 shows the model starting a turn (in Spanish) in exactly that window.
+
+    :meth:`hold` does three things, in this order (livekit-agents 1.8.12, livekit-plugins-google
+    1.8.12, see the README "Handoff" section for the file:line evidence):
+
+    1. ``session.input.set_audio_enabled(False)``: the room's audio stream is detached, so frames
+       are dropped before they reach ``AgentActivity.push_audio`` and the model;
+    2. ``session.output.set_audio_enabled(False)``: a generation that starts from now on has no
+       audio sink (``agent_activity.py`` takes ``audio_output`` only while it is enabled), so
+       nothing it produces reaches the room;
+    3. ``session.interrupt(force=True)``: cancels the current speech and clears the playout
+       buffer. The Google plugin's own ``interrupt()`` sends nothing to the server under
+       automatic activity detection, so the server-side turn is not cancelled; steps 1 and 2 are
+       what keeps its audio from the caller.
+
+    :meth:`release` re-enables input and output; it is called when the completion is refused or
+    not confirmed, or the human left, so the AI conversation continues. After a committed
+    completion nothing is released: :func:`finish_handover` closes the session."""
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._on = False
+
+    @property
+    def held(self) -> bool:
+        return self._on
+
+    def __call__(self, held: bool) -> None:
+        if held:
+            self.hold()
+        else:
+            self.release()
+
+    def hold(self) -> None:
+        self._on = True
+        self._session.input.set_audio_enabled(False)
+        self._session.output.set_audio_enabled(False)
+        task = asyncio.ensure_future(self._interrupt())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def release(self) -> None:
+        self._on = False
+        for task in list(self._tasks):
+            task.cancel()
+        self._session.output.set_audio_enabled(True)
+        self._session.input.set_audio_enabled(True)
+
+    async def _interrupt(self) -> None:
+        try:
+            await asyncio.wait_for(self._session.interrupt(force=True), FINISH_SAY_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # nothing to interrupt, or the session is closing
+            logger.info("conversation hold: interrupt not delivered (%s)", type(exc).__name__)
+
+
+def guard_notify(hold: ConversationHold, notify: Notify) -> Notify:
+    """Caller-side events (a code entered, a proposal answered) tell the model a fixed status with
+    ``notify``. While the hold is on, such a note must not schedule an audible model turn (the AI
+    is meant to be silent and deaf), so it is DROPPED, not queued: the caller page shows its own
+    status and the model can read the current state with its tools after the release. The
+    handoff runtime releases the hold before it tells the model a refusal, so its own notes are
+    never dropped."""
+
+    def guarded(text: str) -> None:
+        if hold.held:
+            logger.info("status note dropped: the conversation is held for a handoff")
+            return
+        notify(text)
+
+    return guarded
+
+
+async def finish_handover(
+    session: SessionView,
+    runtime: SessionRuntime,
+    *,
+    leave: Callable[[], None],
+    fixed_line: bool = True,
+) -> None:
+    """After ``handoff.complete`` committed: silence the AI, close its session, run the normal
+    end-of-call path once (``log_call`` then ``end_session``; the outcome is ``escalated`` from
+    the committed evidence) and leave the room so caller and human talk to each other.
+
+    The AI stops listening first, so no new turn starts; it then says one fixed line (not
+    model-generated, not added to the chat context). Each step is best effort and the session
+    cleanup always runs.
+
+    ``fixed_line=False`` (a speech-to-speech model such as Gemini Live): LiveKit's ``say()`` needs
+    a TTS and the Google plugin cannot speak scripted text, and a model-spoken line would be the
+    model's own words, which this handover must never rely on. The line is then **omitted**: the
+    AI goes silent and the human's live audio is what tells the caller."""
+    try:
+        session.input.set_audio_enabled(False)
+        await asyncio.wait_for(session.interrupt(force=True), FINISH_SAY_TIMEOUT)
+        if fixed_line:
+            speech = session.say(HANDOVER_LINE, allow_interruptions=False, add_to_chat_ctx=False)
+            await asyncio.wait_for(speech.wait_for_playout(), FINISH_SAY_TIMEOUT)
+        else:
+            logger.info("handover line omitted: the voice model cannot speak fixed text")
+    except Exception as exc:
+        logger.warning("handover line not delivered (%s)", type(exc).__name__)
+    try:
+        await session.aclose()
+    except Exception as exc:
+        logger.warning("ai session close failed (%s)", type(exc).__name__)
+    try:
+        await runtime.close()
+    finally:
+        leave()

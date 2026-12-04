@@ -1,0 +1,220 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-01 12:00:00.000000",
+ "description": "Nod management proposal -> Desk approval -> single execution (docs/12 §2, §3 \"NOD-02c\"). Written only by ai_call_center.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "principal_id",
+  "action",
+  "status",
+  "target_doctype",
+  "target_name",
+  "args_json",
+  "reason",
+  "expected_version",
+  "assignment_fingerprint",
+  "action_hash",
+  "expires_at",
+  "approval_section",
+  "approved_by",
+  "approved_at",
+  "approval_expires_at",
+  "approval_token_hash",
+  "approver_session_hash",
+  "execution_section",
+  "consumed_at",
+  "request_operation",
+  "approve_operation",
+  "execute_operation",
+  "policy_version",
+  "correlation_id"
+ ],
+ "fields": [
+  {
+   "description": "The requesting human (server-derived Frappe user; snapshot, not a Link).",
+   "fieldname": "principal_id",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Requested By",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "action",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Action",
+   "options": "reassign_ticket\nrequest_callback",
+   "reqd": 1
+  },
+  {
+   "default": "proposed",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "proposed\napproved\nexecuted\nexpired\nrejected\nrevoked"
+  },
+  {
+   "fieldname": "target_doctype",
+   "fieldtype": "Data",
+   "label": "Target DocType",
+   "reqd": 1
+  },
+  {
+   "description": "Target document name (snapshot, not a Link).",
+   "fieldname": "target_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Target",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "args_json",
+   "fieldtype": "Code",
+   "label": "Arguments",
+   "options": "JSON"
+  },
+  {
+   "fieldname": "reason",
+   "fieldtype": "Small Text",
+   "label": "Reason"
+  },
+  {
+   "description": "The target's modified timestamp the proposal was made against; execution requires it unchanged.",
+   "fieldname": "expected_version",
+   "fieldtype": "Data",
+   "label": "Expected Version"
+  },
+  {
+   "description": "reassign_ticket: fingerprint of the ticket's open assignments (ToDo and _assign) the proposal was made against; Frappe's native assign does not bump the ticket's modified, so execution requires this unchanged too.",
+   "fieldname": "assignment_fingerprint",
+   "fieldtype": "Data",
+   "label": "Assignment Fingerprint"
+  },
+  {
+   "description": "Canonical hash of requester, action, target, arguments, reason, expected version and assignment fingerprint.",
+   "fieldname": "action_hash",
+   "fieldtype": "Data",
+   "label": "Action Hash"
+  },
+  {
+   "fieldname": "expires_at",
+   "fieldtype": "Datetime",
+   "label": "Proposal Expires At"
+  },
+  {
+   "fieldname": "approval_section",
+   "fieldtype": "Section Break",
+   "label": "Approval"
+  },
+  {
+   "description": "The deciding human (Desk login session only; snapshot, not a Link).",
+   "fieldname": "approved_by",
+   "fieldtype": "Data",
+   "label": "Approver"
+  },
+  {
+   "fieldname": "approved_at",
+   "fieldtype": "Datetime",
+   "label": "Decided At"
+  },
+  {
+   "fieldname": "approval_expires_at",
+   "fieldtype": "Datetime",
+   "label": "Approval Expires At"
+  },
+  {
+   "description": "Keyed hash of the approval ID (bound to the action hash); the approval ID is never stored.",
+   "fieldname": "approval_token_hash",
+   "fieldtype": "Data",
+   "label": "Approval Token Hash",
+   "permlevel": 1
+  },
+  {
+   "description": "Keyed hash of the approver's Desk session ID (OC-9); the session ID is never stored.",
+   "fieldname": "approver_session_hash",
+   "fieldtype": "Data",
+   "label": "Approver Session Hash",
+   "permlevel": 1
+  },
+  {
+   "fieldname": "execution_section",
+   "fieldtype": "Section Break",
+   "label": "Execution"
+  },
+  {
+   "fieldname": "consumed_at",
+   "fieldtype": "Datetime",
+   "label": "Consumed At"
+  },
+  {
+   "fieldname": "request_operation",
+   "fieldtype": "Data",
+   "label": "Request Operation"
+  },
+  {
+   "fieldname": "approve_operation",
+   "fieldtype": "Data",
+   "label": "Approve Operation"
+  },
+  {
+   "fieldname": "execute_operation",
+   "fieldtype": "Data",
+   "label": "Execute Operation"
+  },
+  {
+   "fieldname": "policy_version",
+   "fieldtype": "Data",
+   "label": "Policy Version"
+  },
+  {
+   "fieldname": "correlation_id",
+   "fieldtype": "Data",
+   "label": "Correlation ID"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-04 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "AI Call Center",
+ "name": "AI Management Proposal",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 0,
+   "delete": 0,
+   "email": 0,
+   "export": 0,
+   "print": 0,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 0,
+   "write": 0
+  },
+  {
+   "create": 0,
+   "delete": 0,
+   "email": 0,
+   "export": 0,
+   "print": 0,
+   "read": 1,
+   "report": 0,
+   "role": "Agent Manager",
+   "share": 0,
+   "write": 0
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}

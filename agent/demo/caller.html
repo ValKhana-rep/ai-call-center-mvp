@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Receptionist caller demo (synthetic data)</title>
+<style>
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 46rem; margin: 1.5rem auto; padding: 0 1rem; color: #1b1b1b; background: #fff; }
+  .banner { background: #fff3cd; border: 1px solid #d4a72c; padding: .6rem .8rem; border-radius: 6px; }
+  fieldset { border: 1px solid #ccc; border-radius: 6px; margin: 1rem 0; padding: .6rem .9rem .9rem; }
+  legend { font-weight: 600; padding: 0 .3rem; }
+  label { display: block; margin: .4rem 0 .15rem; }
+  input[type="text"], input[type="password"] { width: 100%; box-sizing: border-box; padding: .4rem; font: inherit; }
+  button { font: inherit; padding: .35rem .8rem; margin: .4rem .4rem 0 0; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem .8rem; margin: .4rem 0; }
+  dt { font-weight: 600; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .code { font: 600 1.6rem/1.2 ui-monospace, monospace; letter-spacing: .2rem; }
+  #rpc-log { font: 13px/1.4 ui-monospace, monospace; list-style: none; padding: 0; margin: 0; max-height: 14rem; overflow-y: auto; }
+</style>
+</head>
+<body>
+<p class="banner"><strong>Synthetic-data demo harness.</strong> This page plays the caller's device for the
+  AI receptionist (REC-02 R6). Use fictional details only. It holds no credentials: paste a short-lived
+  participant token created with the LiveKit CLI; the token stays in this tab's memory only.</p>
+
+<fieldset id="join">
+  <legend>Join the call</legend>
+  <label for="url">LiveKit server URL (<code>wss://…</code>)</label>
+  <input id="url" type="text" autocomplete="off" spellcheck="false" placeholder="wss://your-project.livekit.cloud">
+  <label for="token">Participant token (cleared from this field on connect)</label>
+  <input id="token" type="password" autocomplete="off" spellcheck="false">
+  <button id="connect" type="button">Connect and start microphone</button>
+  <button id="disconnect" type="button" disabled>Hang up</button>
+  <button id="start-audio" type="button" hidden>Enable agent audio</button>
+</fieldset>
+
+<fieldset>
+  <legend>Status</legend>
+  <dl>
+    <dt>Connection</dt><dd id="conn-state">disconnected</dd>
+    <dt>Microphone</dt><dd id="mic-state">off</dd>
+    <dt>Agent</dt><dd id="agent-state">not in the room</dd>
+    <dt>State poll</dt><dd id="state-result">not polling</dd>
+    <dt>Error</dt><dd id="error">none</dd>
+  </dl>
+</fieldset>
+
+<fieldset id="verification" hidden>
+  <legend>Verification code (simulated delivery)</legend>
+  <dl><dt>Expires at</dt><dd id="ver-expires"></dd></dl>
+  <button id="deliver" type="button">Receive code on this device</button>
+  <p>Code received: <span id="delivered-code" class="code"></span></p>
+  <label for="code">Enter the code (never say it aloud)</label>
+  <input id="code" type="text" inputmode="numeric" autocomplete="off" maxlength="64">
+  <button id="submit" type="button">Submit code</button>
+</fieldset>
+
+<fieldset id="confirmation" hidden>
+  <legend>Confirm the proposed booking</legend>
+  <dl>
+    <dt>Action</dt><dd id="conf-action"></dd>
+    <dt>Summary</dt><dd id="conf-summary"></dd>
+    <dt>Expires at</dt><dd id="conf-expires"></dd>
+  </dl>
+  <button id="confirm" type="button">Confirm</button>
+  <button id="decline" type="button">Decline</button>
+</fieldset>
+
+<fieldset>
+  <legend>RPC results (latest first)</legend>
+  <ul id="rpc-log"></ul>
+</fieldset>
+
+<div id="audio-sink" hidden></div>
+
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js"
+        integrity="sha384-GpoGEkJlx2sLomFuCCD/fOOaQojhrcwfW03ncXAYsWGWrC3G72awbt2c21WDrOvH"
+        crossorigin="anonymous"></script>
+<script src="caller.js"></script>
+</body>
+</html>

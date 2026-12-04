@@ -1,0 +1,472 @@
+"""Ticket tools: ``ticket.create_ticket``, ``ticket.escalate``, ``ticket.assign_ticket`` (KB-TKT, docs/12 §2,
+§2.1 OC-13 and §3 "KB-TKT tickets").
+
+Each is a keyed mutating method behind the FND-02 boundary (``boundary.ai_method``) and the idempotent
+journal (``journal.run_keyed``: same key + same request -> stored result, changed request -> 409). Every
+domain check runs inside the journal's ``execute`` (after the claim), so a refusal rolls the claim back
+and leaves one durable denial row (P4), and a replay never re-runs domain checks.
+
+Helpdesk 16.1.0 facts the writes are built around (pinned source, ``helpdesk@e326986``):
+
+* A non-agent insert overwrites ``raised_by`` with the session user and sets ``via_customer_portal``
+  (``helpdesk/helpdesk/doctype/hd_ticket/customer_edit_controller.py:17-29``), refuses a ``contact`` that is
+  not the session user's own (``hd_ticket.py:280-297``) and a ``customer`` not linked to that contact
+  (``hd_ticket.py:327-345``). The tools insert with ``ignore_permissions`` (so Frappe's permlevel reset,
+  ``frappe/model/document.py:1288-1300``, is skipped) inside :func:`ticket_guard.ai_ticket_write`, without
+  ``contact``/``customer``, and ``ticket_guard.ticket_before_validate`` (which runs after Helpdesk's own
+  ``before_validate``) restores the requester fields to the tool's intent.
+* A ticket inserted with a ``description`` creates a received ``Communication`` whose ``on_update`` saves
+  the ticket again with permissions (``hd_ticket.py:185-203``, ``809-839``, ``1062-1110``); a ticket saved
+  with an ``agent_group`` triggers the team's native Assignment Rule (``helpdesk/.../hd_team.py:104-107``,
+  ``frappe/hooks.py:188``), which notifies - and emails - the assignee; and a ticket inserted with
+  ``raised_by`` triggers ``after_insert`` -> ``tag_first_ticket`` -> ``add_tag`` ->
+  ``doc.check_permission("write")``, which refuses the AI principal because it has no native write
+  permission on ``HD Ticket``. The tools therefore insert unlinked (no ``raised_by``, ``contact``,
+  ``customer``, ``description``, or ``agent_group``) and write those fields with one ``db_set`` in the
+  same transaction, as Helpdesk itself writes the description of email tickets (``hd_ticket.py:1096-1103``).
+* Assignment writes the ``ToDo`` directly (no ``assign_to.add``, whose ``notify_assignment`` emails the
+  assignee, ``frappe/desk/form/assign_to.py:140-147,285-324``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
+import frappe
+from frappe.utils import escape_html, nowdate
+
+from ai_call_center import boundary, journal, profile, sessions, ticket_guard, ticket_rules, verification
+from ai_call_center.boundary import (
+	AI_RECEPTIONIST,
+	Conflict,
+	Field,
+	InternalError,
+	InvalidRequest,
+	NotFound,
+	Outcome,
+	PolicyRefused,
+	ai_method,
+	text,
+)
+
+TICKET = "HD Ticket"
+KIND_CREATE, EVENTS_CREATE = "ticket.create_ticket", ("ticket.created",)
+KIND_ESCALATE, EVENTS_ESCALATE = "ticket.escalate", ("ticket.escalated",)
+KIND_ASSIGN, EVENTS_ASSIGN = "ticket.assign_ticket", ("ticket.assigned",)
+
+REQUEST_TYPES = ("callback", "message", "transfer_simulated", "warm_transfer")
+# docs/12 §2 handoff_status, OC-8: a ticket tool never reports `transferred` (no live transfer happens here;
+# REC-02 owns the browser handoff and its evidence).
+HANDOFF_STATUS = {
+	"callback": "requested",
+	"message": "queued",
+	"transfer_simulated": "queued",
+	"warm_transfer": "requested",
+}
+CLOSED_CATEGORY = (
+	"Resolved"  # HD Ticket Status category of Resolved and Closed (helpdesk setup/install.py:406-418)
+)
+
+
+class VersionConflict(Conflict):
+	"""``expected_version`` is not the ticket's current version (HTTP 409)."""
+
+	code = "version_conflict"
+
+
+def choice(values: Iterable[str], *, required: bool = True) -> Field:
+	allowed = frozenset(values)
+
+	def parse(value: Any) -> str:
+		if not isinstance(value, str) or value.strip() not in allowed:
+			raise InvalidRequest("field_value")
+		return value.strip()
+
+	return Field(parse, required=required)
+
+
+# ===== SEC-02 session ============================================================================
+# The ONLY place the ticket tools read the customer session. Every ticket tool declares
+# ``session=sessions.REQUIRED``, so the boundary binds the ``X-AI-Session`` credential
+# (``sessions.bind_request``: resolve under the session row lock in a fresh transaction, refuse
+# ended/expired, end an idle verification, touch activity) before the body runs; an anonymous session is
+# allowed (OC-21). The caller is that bound session: ``HD Ticket.ai_session`` and the journal identity
+# record its name, and the verified contact counts only while ``verification.verification_is_current``
+# holds. The binding ends an idle verification BEFORE it touches the activity
+# (``sessions.end_idle_verification``), so the plain read in :func:`current_caller` never sees an
+# idle-expired verification as current. The session row lock taken by the binding is held for the whole
+# request: a concurrent end/verification change of the same session waits for it, and a request that
+# waited on it re-reads the committed state after waking.
+# Same-key replays: ``journal.run_keyed`` chains ``req.session_recheck`` (same principal, credential,
+# neither ended nor expired; verification checks registered in ``req.session_checks`` run on the locked
+# PRE-touch row) in front of the method's own re-check.
+
+
+@dataclass(frozen=True)
+class Caller:
+	session_id: str
+	verified_contact: str | None = None
+	verified_customer: str | None = None  # ERPNext Customer bound at verification (SEC-02e)
+	verification_current: bool = False
+
+	@property
+	def verified(self) -> bool:
+		return bool(self.verified_contact) and self.verification_current
+
+
+def current_caller() -> Caller:
+	"""The ``AI Session`` the boundary bound to this request (SEC-02b) and its verification (SEC-02e)."""
+	req = boundary.current_request()
+	if req is None or not req.session_id:
+		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
+	session = frappe.get_doc(sessions.SESSION_DOCTYPE, req.session_id)
+	return Caller(
+		session_id=str(session.name),
+		verified_contact=session.get("verified_contact") or None,
+		verified_customer=session.get("verified_customer") or None,
+		verification_current=verification.verification_is_current(session),
+	)
+
+
+# ===== end of SEC-02 session =====================================================================
+
+
+def _requester_links(caller: Caller) -> dict[str, Any]:
+	"""Requester link fields: a verified, current caller's contact (linked); otherwise empty (OC-23)."""
+	if not caller.verified:
+		return {}
+	contact = caller.verified_contact
+	email = frappe.db.get_value("Contact", contact, "email_id") or ""
+	return {
+		"raised_by": email,
+		"contact": contact,
+		"customer": _hd_customer(caller),
+	}
+
+
+def _hd_customer(caller: Caller) -> str | None:
+	"""``HD Ticket.customer`` links ``HD Customer``: the one synced from the verified ERPNext Customer
+	(``helpdesk/integrations/erpnext/customer.py:15-32``), else the contact's only HD Customer."""
+	if caller.verified_customer:
+		synced = frappe.db.get_value("HD Customer", {"erpnext_customer": caller.verified_customer})
+		if synced:
+			return str(synced)
+	from helpdesk.utils import get_customers
+
+	customers = get_customers(contact=caller.verified_contact)
+	return str(customers[0]) if len(customers) == 1 else None
+
+
+def _ticket_data(name: str) -> dict[str, Any]:
+	row = frappe.db.get_value(
+		TICKET, name, ["name", "status", "priority", "agent_group", "modified"], as_dict=True
+	)
+	return {
+		"ticket_id": str(row.name),
+		"status": row.status,
+		"priority": row.priority,
+		"team": row.agent_group or None,
+		"version": str(row.modified),
+	}
+
+
+def _insert_ticket(
+	op: Any,
+	*,
+	subject: str,
+	issue: str,
+	decision: ticket_rules.Decision,
+	caller: Caller,
+	handoff: str = "",
+	handoff_type: str = "",
+) -> str:
+	doc = frappe.get_doc(
+		{
+			"doctype": TICKET,
+			"subject": subject,
+			"priority": decision.priority,
+			"ticket_type": decision.ticket_type,
+			"ai_operation": op.name,
+			"ai_session": caller.session_id,
+			"ai_last_operation": op.name,
+			"ai_handoff_status": handoff,
+			"ai_handoff_type": handoff_type,
+		}
+	)
+	# Insert unlinked (raised_by="" clears CustomerEditController's session-user default so
+	# HDTicket.after_insert -> tag_first_ticket skips add_tag -> doc.check_permission("write")).
+	# Description, agent_group and any verified requester links are written together via db_set.
+	doc.flags.ai_ticket_intent = {
+		"raised_by": "",
+		"contact": None,
+		"customer": None,
+		"via_customer_portal": 1,
+	}
+	with ticket_guard.ai_ticket_write():
+		doc.insert(ignore_permissions=True)
+		doc.db_set(
+			{
+				"description": f"<p>{escape_html(issue)}</p>",
+				"agent_group": decision.team,
+				**_requester_links(caller),
+			},
+			update_modified=False,
+		)
+	return str(doc.name)
+
+
+def _created(
+	name: str, decision: ticket_rules.Decision, caller: Caller, data: dict[str, Any]
+) -> journal.DomainResult:
+	return journal.DomainResult(
+		data=data,
+		target_doctype=TICKET,
+		target_name=name,
+		allowed_diff={
+			"priority": [None, decision.priority],
+			"agent_group": [None, decision.team],
+			"linked": [None, caller.verified],
+			"rules": [ticket_rules.RULES_VERSION, *decision.rules],
+		},
+	)
+
+
+@ai_method(
+	roles=(AI_RECEPTIONIST,),
+	methods=("POST",),
+	fields={
+		"category": choice(ticket_rules.CATEGORIES),
+		"issue": text(1, 2000),
+		"summary": text(1, 140),
+	},
+	keyed=True,
+	session=sessions.REQUIRED,  # INTEGRATION: bound X-AI-Session (anonymous allowed), as booking.*
+)
+def create_ticket(category: str, issue: str, summary: str) -> Outcome:
+	"""Create one HD Ticket routed by the deterministic rules; linked to the caller's contact only when the
+	caller is verified and current, otherwise unlinked (docs/12 §2, OC-23)."""
+	caller = current_caller()
+
+	def execute(op: Any) -> journal.DomainResult:
+		decision = ticket_rules.route(category, f"{summary}\n{issue}")
+		name = _insert_ticket(op, subject=summary, issue=issue, decision=decision, caller=caller)
+		return _created(name, decision, caller, _ticket_data(name))
+
+	return journal.run_keyed(
+		kind=KIND_CREATE,
+		payload={"category": category, "issue": issue, "summary": summary},
+		execute=execute,
+		events=EVENTS_CREATE,
+	)
+
+
+def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any:
+	"""OC-23: an existing ticket is reachable only by a verified, current caller whose contact it belongs to.
+	Anonymous/expired callers are refused before any lookup; another contact's ticket is indistinguishable
+	from a missing one."""
+	if not caller.verified_contact:
+		raise PolicyRefused("verification_required")
+	if not caller.verification_current:
+		raise PolicyRefused("verification_expired")
+	rows = frappe.db.sql(
+		f"""SELECT name, status, status_category, priority, contact, ai_handoff_status, modified
+		FROM `tabHD Ticket` WHERE name = %s {"FOR UPDATE" if lock else ""}""",
+		(ticket_id,),
+		as_dict=True,
+	)
+	if not rows or rows[0].contact != caller.verified_contact:
+		raise NotFound("not_found")
+	return rows[0]
+
+
+@ai_method(
+	roles=(AI_RECEPTIONIST,),
+	methods=("POST",),
+	fields={
+		"request_type": choice(REQUEST_TYPES),
+		"summary": text(1, 140),
+		"existing_ticket_id": text(1, 140, required=False),
+	},
+	keyed=True,
+	session=sessions.REQUIRED,  # INTEGRATION: bound X-AI-Session (anonymous allowed), as booking.*
+)
+def escalate(request_type: str, summary: str, existing_ticket_id: str | None) -> Outcome:
+	"""Request human assistance. Without ``existing_ticket_id``: a new assistance ticket (unlinked for an
+	anonymous caller). With it: verified, current caller and own ticket only (OC-23). The handoff status is
+	``requested`` or ``queued``, never ``transferred``."""
+	caller = current_caller()
+	handoff = HANDOFF_STATUS[request_type]
+	payload = {"request_type": request_type, "summary": summary, "existing_ticket_id": existing_ticket_id}
+
+	def result(op: Any, name: str) -> dict[str, Any]:
+		data: dict[str, Any] = {"ticket_id": name, "handoff_status": handoff}
+		if request_type == "callback":
+			data["callback_ref"] = f"CB-{op.name}"
+		return data
+
+	def execute_new(op: Any) -> journal.DomainResult:
+		decision = ticket_rules.route(ticket_rules.ESCALATION, summary)
+		name = _insert_ticket(
+			op,
+			subject=summary,
+			issue=summary,
+			decision=decision,
+			caller=caller,
+			handoff=handoff,
+			handoff_type=request_type,
+		)
+		return _created(name, decision, caller, result(op, name))
+
+	def execute_existing(op: Any) -> journal.DomainResult:
+		row = _scoped_ticket(caller, str(existing_ticket_id), lock=True)
+		if row.status_category == CLOSED_CATEGORY:
+			raise PolicyRefused("ticket_not_open")
+		decision = ticket_rules.route(ticket_rules.ESCALATION, summary)
+		priority = ticket_rules.max_priority(row.priority or "Low", decision.priority)
+		with ticket_guard.ai_ticket_write():
+			frappe.db.set_value(
+				TICKET,
+				row.name,
+				{
+					"priority": priority,
+					"ai_last_operation": op.name,
+					"ai_handoff_status": handoff,
+					"ai_handoff_type": request_type,
+				},
+			)
+		return journal.DomainResult(
+			data=result(op, str(row.name)),
+			target_doctype=TICKET,
+			target_name=str(row.name),
+			allowed_diff={
+				"priority": [row.priority, priority],
+				"ai_handoff_status": [row.ai_handoff_status, handoff],
+			},
+		)
+
+	if existing_ticket_id and caller.verified_contact:
+		# A same-key replay re-checks the verification on the locked PRE-touch session row (docs/12 §1.9).
+		req = boundary.current_request()
+		if req is not None:
+			req.session_checks.append(profile.verification_check(caller.verified_contact))
+
+	def recheck_existing() -> None:
+		_scoped_ticket(current_caller(), str(existing_ticket_id))  # still the caller's own ticket (OC-23)
+
+	return journal.run_keyed(
+		kind=KIND_ESCALATE,
+		payload=payload,
+		execute=execute_existing if existing_ticket_id else execute_new,
+		target=(TICKET, existing_ticket_id) if existing_ticket_id else None,
+		events=EVENTS_ESCALATE,
+		recheck=recheck_existing if existing_ticket_id else None,
+	)
+
+
+def _routed_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any:
+	"""Policy-owned routing: only a ticket created by an AI ticket operation of this principal in this
+	session; any other ticket is indistinguishable from a missing one."""
+	rows = frappe.db.sql(
+		f"""SELECT name, agent_group, modified, ai_operation
+		FROM `tabHD Ticket` WHERE name = %s {"FOR UPDATE" if lock else ""}""",
+		(ticket_id,),
+		as_dict=True,
+	)
+	if not rows or not rows[0].ai_operation:
+		raise NotFound("not_found")
+	owner = frappe.db.get_value(
+		"AI Operation", rows[0].ai_operation, ["principal_id", "session_id"], as_dict=True
+	)
+	if not owner or owner.principal_id != frappe.session.user or owner.session_id != caller.session_id:
+		raise NotFound("not_found")
+	return rows[0]
+
+
+def _eligible_assignee(assignee: str, team: str) -> bool:
+	"""An active Helpdesk agent (``HD Agent.is_active``) who is a member of the routed team."""
+	if not frappe.db.get_value("HD Agent", assignee, "is_active"):
+		return False
+	return bool(
+		frappe.db.exists("HD Team Member", {"parenttype": "HD Team", "parent": team, "user": assignee})
+	)
+
+
+@ai_method(
+	roles=(AI_RECEPTIONIST,),
+	methods=("POST",),
+	fields={
+		"ticket_id": text(1, 140),
+		"assignee": text(3, 140),
+		"team": text(1, 140),
+		"reason": text(1, 500),
+		"expected_version": text(1, 64),
+		"approval_id": text(1, 140, required=False),
+	},
+	keyed=True,
+	session=sessions.REQUIRED,  # INTEGRATION: bound X-AI-Session (anonymous allowed), as booking.*
+)
+def assign_ticket(
+	ticket_id: str, assignee: str, team: str, reason: str, expected_version: str, approval_id: str | None
+) -> Outcome:
+	"""Policy-owned routing: assign an unassigned ticket this principal created to an active agent of its
+	routed team. Reassignment and approved management execution are NOD-02 (``approval_id`` refused)."""
+	caller = current_caller()
+	payload = {
+		"ticket_id": ticket_id,
+		"assignee": assignee,
+		"team": team,
+		"reason": reason,
+		"expected_version": expected_version,
+		"approval_id": approval_id,
+	}
+
+	def execute(op: Any) -> journal.DomainResult:
+		if approval_id:
+			raise PolicyRefused("approval_path_not_available")
+		row = _routed_ticket(caller, ticket_id, lock=True)
+		if str(row.modified) != expected_version:
+			raise VersionConflict("version_mismatch")
+		if team != row.agent_group:
+			raise PolicyRefused("team_not_routed")
+		if not _eligible_assignee(assignee, team):
+			raise PolicyRefused("assignee_not_eligible")
+		if frappe.db.exists(
+			"ToDo", {"reference_type": TICKET, "reference_name": str(row.name), "status": "Open"}
+		):
+			raise PolicyRefused("already_assigned")
+		with ticket_guard.ai_assignment_write():
+			frappe.get_doc(
+				{
+					"doctype": "ToDo",
+					"allocated_to": assignee,
+					"reference_type": TICKET,
+					"reference_name": str(row.name),
+					"description": escape_html(reason),
+					"assigned_by": frappe.session.user,
+					"status": "Open",
+					"priority": "Medium",
+					"date": nowdate(),
+				}
+			).insert(ignore_permissions=True)
+			frappe.db.set_value(TICKET, row.name, "ai_last_operation", op.name)  # bumps the version
+		version = str(frappe.db.get_value(TICKET, row.name, "modified"))
+		return journal.DomainResult(
+			data={"ticket_id": str(row.name), "assignee": assignee, "team": team, "version": version},
+			target_doctype=TICKET,
+			target_name=str(row.name),
+			allowed_diff={"_assign": [None, [assignee]]},
+		)
+
+	def recheck() -> None:
+		_routed_ticket(current_caller(), ticket_id)  # session itself: chained by the journal
+
+	return journal.run_keyed(
+		kind=KIND_ASSIGN,
+		payload=payload,
+		execute=execute,
+		target=(TICKET, ticket_id),
+		events=EVENTS_ASSIGN,
+		recheck=recheck,
+	)

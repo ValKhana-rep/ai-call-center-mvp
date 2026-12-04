@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Staff handoff join demo (synthetic data)</title>
+<style>
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 46rem; margin: 1.5rem auto; padding: 0 1rem; color: #1b1b1b; background: #fff; }
+  .banner { background: #fff3cd; border: 1px solid #d4a72c; padding: .6rem .8rem; border-radius: 6px; }
+  fieldset { border: 1px solid #ccc; border-radius: 6px; margin: 1rem 0; padding: .6rem .9rem .9rem; }
+  legend { font-weight: 600; padding: 0 .3rem; }
+  label { display: block; margin: .4rem 0 .15rem; }
+  input[type="text"], input[type="password"] { width: 100%; box-sizing: border-box; padding: .4rem; font: inherit; }
+  button { font: inherit; padding: .35rem .8rem; margin: .4rem .4rem 0 0; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem .8rem; margin: .4rem 0; }
+  dt { font-weight: 600; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<p class="banner"><strong>Synthetic-data demo harness.</strong> This page lets one staff member join a live AI
+  receptionist call (HANDOFF-01). It is not a call-center console: no queue, no tickets. It holds no
+  credentials: paste the single-use handoff token you obtained under your own Frappe login; it is sent
+  once to the worker's handoff endpoint and the field is cleared at once. Nothing is stored in the browser.</p>
+
+<fieldset id="join">
+  <legend>Join the call</legend>
+  <label for="url">LiveKit server URL (<code>wss://…</code>)</label>
+  <input id="url" type="text" autocomplete="off" spellcheck="false" placeholder="wss://your-project.livekit.cloud">
+  <label for="endpoint">Worker handoff endpoint (<code>http://127.0.0.1:8787</code> by default)</label>
+  <input id="endpoint" type="text" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8787">
+  <label for="token">Handoff token (cleared from this field when you press Join)</label>
+  <input id="token" type="password" autocomplete="off" spellcheck="false">
+  <button id="join-call" type="button">Join the call with my microphone</button>
+  <button id="leave" type="button" disabled>Leave</button>
+  <button id="start-audio" type="button" hidden>Enable call audio</button>
+</fieldset>
+
+<fieldset>
+  <legend>Status</legend>
+  <dl>
+    <dt>Token request</dt><dd id="grant-state">not requested</dd>
+    <dt>Connection</dt><dd id="conn-state">disconnected</dd>
+    <dt>Joined as</dt><dd id="identity">nobody</dd>
+    <dt>Microphone</dt><dd id="mic-state">off</dd>
+    <dt>Others in the room</dt><dd id="others">0</dd>
+    <dt>AI agent in the room</dt><dd id="agent-state">no</dd>
+    <dt>Error</dt><dd id="error">none</dd>
+  </dl>
+  <p>The handoff is complete only when the worker has seen your microphone live and the server has
+    committed it; the AI then leaves the room (it says nothing: there is no spoken line after the takeover). This page cannot see that commit: an
+    agent that has left is a sign, not proof. The ticket's handoff status in Helpdesk is the evidence.</p>
+</fieldset>
+
+<div id="audio-sink" hidden></div>
+
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js"
+        integrity="sha384-GpoGEkJlx2sLomFuCCD/fOOaQojhrcwfW03ncXAYsWGWrC3G72awbt2c21WDrOvH"
+        crossorigin="anonymous"></script>
+<script src="staff.js"></script>
+</body>
+</html>

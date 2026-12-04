@@ -1,0 +1,238 @@
+"""Synthetic HANDOFF-01 fixtures: a call with a started session, a staff principal, a fake LiveKit
+room and a fake room-token minter. Nothing here connects to LiveKit or any network service."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Any
+
+import httpx2
+from livekit import rtc
+
+from receptionist.config import ApiCredential
+from receptionist.handoff import HandoffRuntime
+from receptionist.secrets import Secret
+from tests.conftest import BASE_URL, ROOM_TOKEN_MARKER
+from tests.contract_fake import FakeSite
+from tests.session_support import Call, open_call
+
+STAFF_USER = "sam.synthetic@example.test"
+OTHER_STAFF = "robin.synthetic@example.test"
+STAFF_KEYS = {
+    STAFF_USER: ("MARKER-staff-key-sam", "MARKER-staff-secret-sam"),
+    OTHER_STAFF: ("MARKER-staff-key-robin", "MARKER-staff-secret-robin"),
+}
+ROOM_NAME = "room-synthetic-0001"
+HOLD = 0.05  # seconds: the test hold before `complete`
+
+REQUEST_GRANT = "/api/method/ai_call_center.api.handoff.request_grant"
+LIST_PENDING = "/api/method/ai_call_center.api.handoff.list_pending"
+VALIDATE = "/api/method/ai_call_center.api.handoff.validate"
+COMPLETE = "/api/method/ai_call_center.api.handoff.complete"
+ESCALATE = "/api/method/ai_call_center.api.ticket.escalate"
+END = "/api/method/ai_call_center.api.session.end_session"
+LOG = "/api/method/ai_call_center.api.calls.log_call"
+
+MICROPHONE = rtc.TrackSource.SOURCE_MICROPHONE
+AUDIO = rtc.TrackKind.KIND_AUDIO
+STANDARD = rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD
+
+
+@dataclass
+class FakePublication:
+    kind: int = AUDIO
+    source: int = MICROPHONE
+    subscribed: bool = True
+    muted: bool = False
+    track: object | None = field(default_factory=object)
+
+
+@dataclass
+class FakeRemote:
+    identity: str
+    kind: int = STANDARD
+    track_publications: dict[str, FakePublication] = field(default_factory=dict)
+
+
+class FakeRoom:
+    """The part of ``rtc.Room`` the watcher uses: participants plus synchronous event emit."""
+
+    def __init__(self) -> None:
+        self.participants: dict[str, FakeRemote] = {}
+        self.handlers: dict[str, list[Callable[..., Any]]] = {}
+
+    @property
+    def remote_participants(self) -> Mapping[str, FakeRemote]:
+        return self.participants
+
+    def on(self, event: Any, callback: Callable[..., Any]) -> Any:
+        self.handlers.setdefault(event, []).append(callback)
+        return callback
+
+    def off(self, event: Any, callback: Callable[..., Any]) -> Any:
+        self.handlers[event].remove(callback)
+
+    def emit(self, event: str, *args: Any) -> None:
+        for handler in list(self.handlers.get(event, [])):
+            handler(*args)
+
+    def join(self, identity: str, *tracks: FakePublication, kind: int = STANDARD) -> FakeRemote:
+        participant = FakeRemote(identity, kind, {f"TR_{i}": t for i, t in enumerate(tracks)})
+        self.participants[identity] = participant
+        self.emit("participant_connected", participant)
+        return participant
+
+    def leave(self, identity: str) -> None:
+        self.emit("participant_disconnected", self.participants.pop(identity))
+
+    def touch(self, event: str = "track_subscribed") -> None:
+        self.emit(event)
+
+
+class FakeMinter:
+    """Returns a marker room token and records what it was asked to sign."""
+
+    def __init__(self) -> None:
+        self.minted: list[dict[str, Any]] = []
+
+    def mint(self, *, identity: str, name: str, room: str, ttl: timedelta) -> Secret:
+        self.minted.append({"identity": identity, "name": name, "room": room, "ttl": ttl})
+        return Secret(f"{ROOM_TOKEN_MARKER}{len(self.minted):04d}")
+
+
+@dataclass
+class Harness:
+    call: Call
+    handoff: HandoffRuntime
+    room: FakeRoom
+    minter: FakeMinter
+    notes: list[str]
+    removed: list[str]
+    transfers: list[str]  # one entry per `on_transferred`
+    done: asyncio.Event
+    # `on_hold` calls (True = the AI went silent and deaf, False = given back) and, in order, every
+    # hold change, status note and transfer (`("hold", bool)`, `("note", text)`, `("transfer",)`).
+    holds: list[bool]
+    timeline: list[tuple[Any, ...]]
+    # This session's tickets escalated as warm_transfer (what the tool layer records).
+    warm: set[str]
+
+    async def escalate(self, request_type: str = "warm_transfer") -> str:
+        """The model's ``ticket.escalate`` (receptionist credential): a new pending-handoff ticket
+        in this session. Returns the ticket ID."""
+        outcome = await self.call.client.call(
+            "ticket.escalate", {"request_type": request_type, "summary": "Caller wants a person"}
+        )
+        assert outcome.succeeded and outcome.data["handoff_status"] in ("requested", "queued")
+        ticket = str(outcome.data["ticket_id"])
+        if request_type == "warm_transfer":
+            self.warm.add(ticket)
+        return ticket
+
+    async def settle(self, seconds: float = HOLD * 6) -> None:
+        await asyncio.sleep(seconds)
+
+
+def staff_headers(user: str) -> dict[str, str]:
+    key, secret = STAFF_KEYS[user]
+    return {"Authorization": f"token {key}:{secret}", "Accept": "application/json"}
+
+
+async def staff_post(site: FakeSite, user: str, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    """A staff user's own request (their own API key, no AI session). Returns the envelope."""
+    async with httpx2.AsyncClient(transport=site.transport(), base_url=BASE_URL) as http:
+        response = await http.post(path, json=body, headers=staff_headers(user))
+    envelope: dict[str, Any] = response.json()["message"]
+    return envelope
+
+
+async def request_grant(site: FakeSite, ticket_id: str, user: str = STAFF_USER) -> str:
+    """The staff member's ``handoff.request_grant``; returns the handoff token."""
+    envelope = await staff_post(site, user, REQUEST_GRANT, {"ticket_id": ticket_id})
+    assert envelope["status"] == "ok", envelope
+    return str(envelope["data"]["handoff_token"])
+
+
+def add_staff(site: FakeSite, *users: str) -> None:
+    for user in users:
+        key, secret = STAFF_KEYS[user]
+        site.add_principal(key, secret, user, "Agent")
+        site.staff_authorized.add(user)
+
+
+def live_mic() -> FakePublication:
+    return FakePublication()
+
+
+@asynccontextmanager
+async def handoff_call(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    *,
+    ref: str = ROOM_NAME,
+    close_on_transfer: bool = True,
+    max_presentations: int = 10,
+    retry_seconds: float = 0.0,
+    caller_present: Callable[[], bool] = lambda: True,
+) -> AsyncIterator[Harness]:
+    """One started call with a :class:`HandoffRuntime` watching a fake room. ``on_transferred``
+    stands for :func:`receptionist.handoff.finish_handover`'s cleanup: it closes the session
+    runtime once (``log_call`` then ``end_session``)."""
+    add_staff(site, STAFF_USER, OTHER_STAFF)
+    async with open_call(site, credential, trusted_credential, ref=ref) as call:
+        room, minter = FakeRoom(), FakeMinter()
+        notes: list[str] = []
+        removed: list[str] = []
+        transfers: list[str] = []
+        holds: list[bool] = []
+        timeline: list[tuple[Any, ...]] = []
+        done = asyncio.Event()
+        warm: set[str] = set()
+
+        async def on_transferred() -> None:
+            transfers.append("transferred")
+            timeline.append(("transfer",))
+            if close_on_transfer:
+                await call.runtime.close()
+            done.set()
+
+        async def remove(identity: str) -> None:
+            removed.append(identity)
+
+        def notify(text: str) -> None:
+            notes.append(text)
+            timeline.append(("note", text))
+
+        def on_hold(held: bool) -> None:
+            holds.append(held)
+            timeline.append(("hold", held))
+
+        handoff = HandoffRuntime(
+            call.trusted,
+            call.runtime,
+            room_name=ref,
+            minter=minter,
+            on_transferred=on_transferred,
+            remove_participant=remove,
+            notify=notify,
+            on_hold=on_hold,
+            caller_present=caller_present,
+            warm_transfer_tickets=lambda: warm,
+            expiry_poll_seconds=0.02,
+            hold_seconds=HOLD,
+            retry_seconds=retry_seconds,
+            max_presentations=max_presentations,
+            clock=lambda: site.now,
+        )
+        handoff.attach(room)
+        try:
+            yield Harness(
+                call, handoff, room, minter, notes, removed, transfers, done, holds, timeline, warm
+            )
+        finally:
+            await handoff.aclose()

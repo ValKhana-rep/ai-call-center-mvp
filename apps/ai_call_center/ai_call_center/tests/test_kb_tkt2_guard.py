@@ -1,0 +1,919 @@
+"""KB-TKT native protection of HD Ticket and its assignment path (OC-7, OC-10, E2E-35 ticket part, E-03-E-06,
+E-10), over Frappe's real WSGI application: every refused native write leaves no mutation and exactly one
+durable ``AI Action Log`` row, read back on a separate connection; Helpdesk staff keep their native
+writes. Committing tests: ``TicketResidue`` and the FND-02 ``Residue`` remove everything again.
+
+AI role holders (``AI Receptionist``, ``AI Trusted Runtime``) never reach the guards below over HTTP any
+more: the central request gate (``boundary.decline_non_app_request``, SEC request gate) answers every
+native request of theirs with 403 ``PermissionError`` before dispatch, so the classes using
+:meth:`GuardTestCase.declined_by_gate` assert that outcome and the audit row the gate path writes
+(``permission_denied`` / ``native_permission_layer`` on an audited DocType, no row on ``ToDo`` or
+``Comment``). The guard behaviour itself - ``HD Ticket`` / ``ToDo`` / ``Comment`` hooks, the
+``ticket_validate`` family, ``protected_assignment``, the ``desk_guard`` assign wrappers and
+``get_first_ticket`` - is proven by :class:`TestAIRoleGuardsInProcess`, which calls it in-process as each AI
+role (the guards stay the second layer for jobs, in-process code and any future route the gate misses).
+Everything the gate does not decline (staff, Administrator, role-less non-staff users) is still tested over
+HTTP in the classes below.
+"""
+
+import re
+from contextlib import contextmanager
+
+import frappe
+
+from ai_call_center import boundary, desk_guard, ticket_guard, ticket_rules, ticket_setup
+from ai_call_center.boundary import AI_RECEPTIONIST, ProtectedRecordError
+from ai_call_center.tests.kb_tkt2_support import TicketResidue, email_queue_count
+from ai_call_center.tests.support import error_type, http, unique
+from ai_call_center.tests.test_boundary import BoundaryTestCase
+
+TICKET = "HD Ticket"
+ASSIGN = "/api/method/frappe.desk.form.assign_to."
+
+
+def denial(doctype: str, name, result_code: str, reason: str) -> dict:
+	"""The value ``boundary.record_denial`` leaves in ``frappe.local.ai_protected_denial`` (in-process proofs)."""
+	return {"doctype": doctype, "name": name, "result_code": result_code, "reason": reason, "fields": None}
+
+
+class GuardTestCase(BoundaryTestCase):
+	def setUp(self) -> None:
+		super().setUp()
+		self.tickets = TicketResidue(self.residue)
+		self.addCleanup(self.tickets.cleanup)
+		self.emails_before = email_queue_count()
+
+	def tearDown(self) -> None:
+		self.assertEqual(email_queue_count(), self.emails_before)
+		super().tearDown()
+
+	def denied(self, headers, method, path, *, status=403, **kwargs):
+		corr = self.residue.correlation("guard")
+		response = http(method, path, headers={**headers, **corr}, **kwargs)
+		self.assertEqual(response.status, status, (method, path, response.body))
+		return corr["X-Correlation-ID"]
+
+	def declined_by_gate(self, who, method, path, *, audited: bool, **kwargs):
+		"""A native HTTP request of an AI role holder: declined by the central request gate before any handler
+		or guard runs. Always HTTP 403 with ``PermissionError`` (also where staff would get HTTP 200, e.g.
+		``frappe.client.bulk_update``) and no handler result in the body. Audit: ``audited`` targets (an audited
+		DocType named by the request) leave exactly one ``native_request`` / ``permission_denied`` /
+		``native_permission_layer`` row from ``after_request``; any other target (``ToDo``, ``Comment``,
+		non-DocType methods) leaves none. Returns ``(response, row or None)``."""
+		corr = self.residue.correlation("gate")
+		response = http(method, path, headers={**who.auth, **corr}, **kwargs)
+		where = (who.user, method, path, response.body)
+		self.assertEqual(response.status, 403, where)
+		self.assertEqual(error_type(response.body), "PermissionError", where)
+		if isinstance(response.body, dict):
+			self.assertEqual(set(response.body) & {"data", "message"}, set(), where)
+		self.assertNotIn("failed_docs", str(response.body), where)
+		if not audited:
+			self.assertEqual(self.residue.audit_by_correlation(corr["X-Correlation-ID"]), [], where)
+			return response, None
+		row = self.assertOneDenialRow(
+			corr["X-Correlation-ID"],
+			actor=who.user,
+			action="native_request",
+			outcome="denied",
+			result_code="permission_denied",
+			reason="native_permission_layer",
+			target_doctype=TICKET,
+		)
+		return response, row
+
+	def snapshot(self, ticket: str):
+		return self.tickets.ticket_row(ticket), self.tickets.open_todos(ticket)
+
+
+class TestSetup(GuardTestCase):
+	def test_custom_fields_teams_and_hooks(self) -> None:
+		meta = frappe.get_meta("HD Ticket")
+		for fieldname in ticket_setup.AI_TICKET_FIELDS:
+			field = meta.get_field(fieldname)
+			self.assertIsNotNone(field, fieldname)
+			self.assertEqual((field.fieldtype, field.read_only, field.no_copy), ("Data", 1, 1))
+		for team in ticket_rules.TEAMS:
+			self.assertTrue(frappe.db.exists("HD Team", team), team)
+		# BOOK-03 registers its AI-blind guard on ToDo as well, so the hook lists hold more than the ticket
+		# guards. Pin each ticket guard by membership in its DocType's list (never "the key exists"): losing
+		# any one of them must still fail here.
+		hooks = {
+			name: frappe.get_hooks(name, app_name="ai_call_center")
+			for name in ("has_permission", "permission_query_conditions")
+		}
+		ticket_guards = {
+			"has_permission": {
+				"HD Ticket": "ai_call_center.ticket_guard.ticket_has_permission",
+				"ToDo": "ai_call_center.ticket_guard.todo_has_permission",
+				"Comment": "ai_call_center.ticket_guard.comment_has_permission",
+			},
+			"permission_query_conditions": {
+				"HD Ticket": "ai_call_center.ticket_guard.ticket_permission_query_conditions",
+				"ToDo": "ai_call_center.ticket_guard.todo_permission_query_conditions",
+				"Comment": "ai_call_center.ticket_guard.comment_permission_query_conditions",
+			},
+		}
+		for hook, handlers in ticket_guards.items():
+			for doctype, handler in handlers.items():
+				self.assertIn(handler, hooks[hook].get(doctype, []), (hook, doctype))
+		# The AI-blind guard of the booking records shares the ToDo hooks with the ticket guard: neither
+		# may displace the other.
+		self.assertIn("ai_call_center.booking_guard.ai_blind_has_permission", hooks["has_permission"]["ToDo"])
+		self.assertIn(
+			"ai_call_center.booking_guard.ai_blind_query_conditions",
+			hooks["permission_query_conditions"]["ToDo"],
+		)
+		# Exact coverage of the merged map (Frappe's append_hook over hooks.py: every value becomes an ordered
+		# handler list): an extra handler or a dropped guard on any DocType must fail here, not pass by membership.
+		self.assertEqual(
+			hooks["has_permission"],
+			{
+				"HD Ticket": [
+					"ai_call_center.ticket_guard.ticket_has_permission",
+					"ai_call_center.nod_access.ticket_has_permission",  # NOD-02b (deny-only)
+				],
+				"Comment": ["ai_call_center.ticket_guard.comment_has_permission"],
+				"Appointment": ["ai_call_center.booking_guard.appointment_has_permission"],
+				"Event": ["ai_call_center.booking_guard.ai_blind_has_permission"],
+				"Event Participants": ["ai_call_center.booking_guard.ai_blind_has_permission"],
+				"ToDo": [
+					"ai_call_center.ticket_guard.todo_has_permission",
+					"ai_call_center.booking_guard.ai_blind_has_permission",
+				],
+				"Communication": ["ai_call_center.booking_guard.ai_blind_has_permission"],
+				"Communication Link": ["ai_call_center.booking_guard.ai_blind_has_permission"],
+				"AI Management Proposal": ["ai_call_center.management.proposal_has_permission"],
+			},
+		)
+		self.assertEqual(
+			hooks["permission_query_conditions"],
+			{
+				"HD Ticket": [
+					"ai_call_center.ticket_guard.ticket_permission_query_conditions",
+					"ai_call_center.nod_access.ticket_query_conditions",  # NOD-02b (deny-only)
+				],
+				"Comment": ["ai_call_center.ticket_guard.comment_permission_query_conditions"],
+				"Event": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
+				"Event Participants": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
+				"ToDo": [
+					"ai_call_center.ticket_guard.todo_permission_query_conditions",
+					"ai_call_center.booking_guard.ai_blind_query_conditions",
+				],
+				"Communication": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
+				"Communication Link": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
+				"AI Management Proposal": ["ai_call_center.management.proposal_permission_query_conditions"],
+			},
+		)
+		doc_events = frappe.get_hooks("doc_events", app_name="ai_call_center")
+		self.assertLessEqual({"HD Ticket", "ToDo", "Email Queue"}, set(doc_events))
+		# Registered by handler string: the backstop must be among the (possibly merged) handlers.
+		self.assertIn(
+			"ai_call_center.ticket_guard.refuse_outbound_during_ai_write",
+			doc_events["Email Queue"]["before_insert"],
+		)
+		self.assertIn("HD Ticket", boundary.AUDITED_DOCTYPES)
+		self.assertNotIn("HD Ticket", boundary.PROTECTED_DOCTYPES)  # Desk metadata stays native for staff
+
+
+class TestAIPrincipalNativePaths(GuardTestCase):
+	def test_every_native_ticket_and_assignment_path_is_denied_and_audited(self) -> None:
+		"""OC-10/OC-7/E2E-35: an AI role holder reaches HD Ticket only through the ticket tools. Over HTTP every
+		native path is declined by the central request gate (HTTP 403 ``PermissionError``, for both roles,
+		``bulk_update`` included, which answers staff 200): the gate runs before the permission layer and
+		before ``ticket_guard`` / ``desk_guard``, so these requests never reach them. An audited target
+		(``HD Ticket``) leaves exactly one ``permission_denied`` / ``native_permission_layer`` row naming the
+		ticket; ``POST /api/resource/ToDo`` names ``ToDo``, which is not audited, so the gate leaves no row (the
+		``protected_assignment`` refusal it replaced is proven in-process by
+		``TestAIRoleGuardsInProcess.test_todo_and_comment_guards_refuse_ai_role_holders``)."""
+		roles = (
+			self.residue.user("ai", [AI_RECEPTIONIST]),
+			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
+		)
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		before = self.snapshot(ticket)
+		current = frappe.get_doc("HD Ticket", ticket).as_dict()
+		path = f"/api/resource/HD Ticket/{ticket}"
+		forged = {"priority": "Urgent", "agent_group": "Billing"}
+		cases = (  # (method, url, request kwargs, whether the target is an audited DocType)
+			("GET", path, {}, True),
+			("PUT", path, {"json_body": forged}, True),
+			("PUT", f"/api/v2/document/HD Ticket/{ticket}", {"json_body": forged}, True),
+			("DELETE", path, {}, True),
+			(
+				"POST",
+				"/api/method/frappe.client.set_value",
+				{
+					"data": {
+						"doctype": "HD Ticket",
+						"name": ticket,
+						"fieldname": "priority",
+						"value": "Urgent",
+					}
+				},
+				True,
+			),
+			(
+				"POST",
+				"/api/method/frappe.client.bulk_update",
+				{"data": {"docs": frappe.as_json([{"doctype": "HD Ticket", "docname": ticket, **forged}])}},
+				True,  # HTTP 403 here; staff get 200 with the failure inside the body (E-05)
+			),
+			(
+				"POST",
+				"/api/method/frappe.desk.form.save.savedocs",
+				{"data": {"doc": frappe.as_json({**current, **forged}), "action": "Save"}},
+				True,
+			),
+			(
+				"POST",
+				f"{ASSIGN}add",
+				{"data": {"doctype": "HD Ticket", "name": ticket, "assign_to": frappe.as_json([agent.user])}},
+				True,
+			),
+			(
+				"POST",
+				"/api/resource/ToDo",
+				{
+					"json_body": {
+						"reference_type": "HD Ticket",
+						"reference_name": ticket,
+						"allocated_to": agent.user,
+						"description": "forged assignment",
+					}
+				},
+				False,  # ToDo is not an audited DocType: the gate leaves no row
+			),
+		)
+		for who in roles:
+			for method, url, kwargs, audited in cases:
+				with self.subTest((who.user, method, url)):
+					_response, row = self.declined_by_gate(who, method, url, audited=audited, **kwargs)
+					if audited:
+						self.assertEqual(row.target_name, ticket)
+		self.assertEqual(self.snapshot(ticket), before)
+
+	def test_assign_to_add_empty_and_nonempty_refused_for_both_ai_roles(self) -> None:
+		"""Both AI roles, an empty and a non-empty ``assign_to``: declined by the request gate (403, one
+		``permission_denied`` row naming the ticket, no assignee in the body); staff keep the native call.
+		``desk_guard.assign_add`` itself (the up-front refusal that closes the empty-``assign_to`` read of the
+		current assignment) is proven in-process by ``test_assign_wrappers_refuse_both_ai_roles_before_delegating``."""
+		ai = self.residue.user("ai", [AI_RECEPTIONIST])
+		trusted = self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME])
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		assigned = http(
+			"POST",
+			"/api/method/frappe.desk.form.assign_to.add",
+			headers=agent.auth,
+			data={"doctype": "HD Ticket", "name": ticket, "assign_to": frappe.as_json([agent.user])},
+		)
+		self.assertEqual(assigned.status, 200, assigned.body)
+
+		for principal in (ai, trusted):
+			for assign_to in ("[]", frappe.as_json([agent.user])):
+				resp, row = self.declined_by_gate(
+					principal,
+					"POST",
+					f"{ASSIGN}add",
+					audited=True,
+					data={"doctype": "HD Ticket", "name": ticket, "assign_to": assign_to},
+				)
+				self.assertNotIn(agent.user, str(resp.body))
+				self.assertEqual(row.target_name, ticket)
+
+		agent_empty = http(
+			"POST",
+			"/api/method/frappe.desk.form.assign_to.add",
+			headers=agent.auth,
+			data={"doctype": "HD Ticket", "name": ticket, "assign_to": "[]"},
+		)
+		self.assertEqual(agent_empty.status, 200, agent_empty.body)
+		self.assertIn(agent.user, str(agent_empty.message))
+
+	def test_assign_remove_multiple_refusal_does_not_reveal_assignment_state(self) -> None:
+		"""``remove_multiple`` skips an unassigned ticket without a permission check (200) but refuses an
+		assigned one (403); both AI roles must get the same answer for both, so no assignment oracle remains.
+		Over HTTP the request gate answers first (403, identical row for an assigned and an unassigned
+		ticket). The row names the ticket DocType but no document: the generic native-target parser reads
+		``name``/``dn``, not ``names``, so ``target_name`` is empty here (the wrapper's own first-name
+		parsing is exercised in-process by ``test_assign_wrappers_refuse_both_ai_roles_before_delegating``,
+		which also repeats the no-oracle comparison on the wrapper itself)."""
+		ai = self.residue.user("ai", [AI_RECEPTIONIST])
+		trusted = self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME])
+		agent = self.tickets.agent()
+		unassigned = self.tickets.ticket()
+		assigned = self.tickets.ticket()
+		added = http(
+			"POST",
+			"/api/method/frappe.desk.form.assign_to.add",
+			headers=agent.auth,
+			data={"doctype": "HD Ticket", "name": assigned, "assign_to": frappe.as_json([agent.user])},
+		)
+		self.assertEqual(added.status, 200, added.body)
+
+		for principal in (ai, trusted):
+			outcomes = []
+			for ticket in (unassigned, assigned):
+				resp, row = self.declined_by_gate(
+					principal,
+					"POST",
+					f"{ASSIGN}remove_multiple",
+					audited=True,
+					data={"doctype": "HD Ticket", "names": frappe.as_json([ticket])},
+				)
+				self.assertNotIn(agent.user, str(resp.body))
+				self.assertFalse(row.target_name, row)  # ``names`` is not a key the gate path parses
+				outcomes.append((resp.status, row.result_code, row.reason, row.target_name))
+			self.assertEqual(outcomes[0], outcomes[1], principal.user)
+		self.assertEqual([t.allocated_to for t in self.tickets.open_todos(assigned)], [agent.user])
+		self.assertEqual(self.tickets.open_todos(unassigned), [])
+
+	def test_every_assign_wrapper_refuses_both_ai_roles_before_delegating(self) -> None:
+		"""All four ``assign_to`` entry points, both AI roles: declined by the request gate (HTTP 403, one
+		``permission_denied`` row, nothing assigned or removed). The gate path names the ticket from the
+		request's own form keys: ``name`` for ``add`` / ``remove`` (exactly the ticket), the raw JSON ``name``
+		string for ``add_multiple`` (it contains the ticket, it is not the parsed first name) and nothing for
+		``remove_multiple`` (it sends ``names``). The wrappers' own refusal and first-name parsing are
+		proven in-process by ``test_assign_wrappers_refuse_both_ai_roles_before_delegating``."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		added = http(
+			"POST",
+			"/api/method/frappe.desk.form.assign_to.add",
+			headers=agent.auth,
+			data={"doctype": "HD Ticket", "name": ticket, "assign_to": frappe.as_json([agent.user])},
+		)
+		self.assertEqual(added.status, 200, added.body)
+		calls = {
+			"add": {"doctype": "HD Ticket", "name": ticket, "assign_to": frappe.as_json([agent.user])},
+			"add_multiple": {
+				"doctype": "HD Ticket",
+				"name": frappe.as_json([ticket]),
+				"assign_to": frappe.as_json([agent.user]),
+			},
+			"remove": {"doctype": "HD Ticket", "name": ticket, "assign_to": agent.user},
+			"remove_multiple": {"doctype": "HD Ticket", "names": frappe.as_json([ticket])},
+		}
+		for role in (AI_RECEPTIONIST, boundary.AI_TRUSTED_RUNTIME):
+			principal = self.residue.user("ai", [role])
+			for method, data in calls.items():
+				with self.subTest((principal.user, method)):
+					resp, row = self.declined_by_gate(
+						principal, "POST", f"{ASSIGN}{method}", audited=True, data=data
+					)
+					self.assertNotIn(agent.user, str(resp.body))
+					if method in ("add", "remove"):
+						self.assertEqual(row.target_name, ticket)
+					elif method == "add_multiple":
+						# The raw JSON string of the request, not the parsed first name (a parse-before-audit
+						# regression would record the bare ticket name and fail here).
+						self.assertEqual(row.target_name, data["name"])
+					else:
+						# remove_multiple sends ``names``: the gate path finds no ``name`` form key, and
+						# ``_audit_native_denial`` records ``(name or "")[:140] or None`` -> None.
+						self.assertIsNone(row.target_name, row)
+		self.assertEqual([t.allocated_to for t in self.tickets.open_todos(ticket)], [agent.user])
+
+	def test_onboarding_get_first_ticket_refused_for_both_ai_roles(self) -> None:
+		"""Both AI roles are declined by the request gate (403, no ``HD Ticket`` named, so no audit row, the
+		ticket name is not echoed); staff keep the native call. ``desk_guard.get_first_ticket`` itself (the
+		wrapper that refuses both roles) is proven in-process by ``test_get_first_ticket_wrapper_refuses_both_ai_roles``."""
+		ai = self.residue.user("ai", [AI_RECEPTIONIST])
+		trusted = self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME])
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+
+		for principal in (ai, trusted):
+			self.declined_by_gate(
+				principal, "GET", "/api/method/helpdesk.api.onboarding.get_first_ticket", audited=False
+			)
+			with_ticket, _row = self.declined_by_gate(
+				principal,
+				"GET",
+				"/api/method/helpdesk.api.onboarding.get_first_ticket",
+				audited=False,
+				query={"ticket": ticket},
+			)
+			self.assertIsNone(
+				re.search(rf"(?<![0-9A-Za-z]){re.escape(ticket)}(?![0-9A-Za-z])", str(with_ticket.body)),
+				with_ticket.body,
+			)
+
+		agent_without = http(
+			"GET", "/api/method/helpdesk.api.onboarding.get_first_ticket", headers=agent.auth
+		)
+		self.assertEqual(agent_without.status, 200, agent_without.body)
+		agent_with = http(
+			"GET",
+			"/api/method/helpdesk.api.onboarding.get_first_ticket",
+			headers=agent.auth,
+			query={"ticket": ticket},
+		)
+		self.assertEqual(agent_with.status, 200, agent_with.body)
+		self.assertEqual(agent_with.message, ticket)
+
+	def assert_ticket_list_hidden(self, response, ticket: str, subject: str, label: str) -> None:
+		"""A native list path reveals nothing to an AI role holder: HTTP 403 ``PermissionError`` from the
+		central request gate (no handler runs) with no ticket data in the body. Since the gate answers first, the
+		HTTP 200-with-empty-payload outcome of ``ticket_permission_query_conditions`` (``1=0``) is no longer
+		reachable by an AI role over HTTP and is not accepted here; the hook is proven in-process by
+		``TestAIRoleGuardsInProcess.test_ticket_permission_hooks_deny_both_ai_roles``."""
+		where = (label, response.status, response.body)
+		self.assertEqual(response.status, 403, where)
+		self.assertIsInstance(response.body, dict, where)
+		self.assertEqual(error_type(response.body), "PermissionError", where)
+		self.assertNotIn("data", response.body, where)
+		self.assertNotIn("message", response.body, where)
+		text = str(response.body)
+		# Ticket names are numeric: match a whole token so a hex request id cannot collide by chance.
+		self.assertIsNone(re.search(rf"(?<![0-9A-Za-z]){re.escape(ticket)}(?![0-9A-Za-z])", text), where)
+		self.assertNotIn(subject, text, where)
+
+	def test_hd_ticket_list_paths_return_no_rows_for_both_ai_roles(self) -> None:
+		ai = self.residue.user("ai", [AI_RECEPTIONIST])
+		trusted = self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME])
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		subject = frappe.db.get_value("HD Ticket", ticket, "subject")
+		self.assertTrue(subject)
+		frappe.db.set_value("HD Ticket", ticket, "owner", ai.user, update_modified=False)
+		frappe.db.commit()
+
+		for principal in (ai, trusted):
+			rest = http(
+				"GET",
+				"/api/resource/HD Ticket",
+				headers=principal.auth,
+				query={"fields": '["name","subject"]'},
+			)
+			self.assert_ticket_list_hidden(rest, ticket, subject, f"{principal.user} REST list")
+
+			get_list = http(
+				"GET",
+				"/api/method/frappe.client.get_list",
+				headers=principal.auth,
+				query={"doctype": "HD Ticket", "fields": '["name","subject"]'},
+			)
+			self.assert_ticket_list_hidden(get_list, ticket, subject, f"{principal.user} get_list")
+
+			get_count = http(
+				"GET",
+				"/api/method/frappe.client.get_count",
+				headers=principal.auth,
+				query={"doctype": "HD Ticket"},
+			)
+			self.assert_ticket_list_hidden(get_count, ticket, subject, f"{principal.user} get_count")
+
+			report = http(
+				"POST",
+				"/api/method/frappe.desk.reportview.get",
+				headers=principal.auth,
+				data={"doctype": "HD Ticket", "fields": '["name","subject"]'},
+			)
+			self.assert_ticket_list_hidden(report, ticket, subject, f"{principal.user} reportview")
+
+		agent_rest = http(
+			"GET",
+			"/api/resource/HD Ticket",
+			headers=agent.auth,
+			query={"fields": '["name","subject"]', "filters": frappe.as_json([["name", "=", ticket]])},
+		)
+		self.assertEqual(agent_rest.status, 200, agent_rest.body)
+		self.assertEqual([r["name"] for r in agent_rest.body["data"]], [ticket])
+
+		agent_count = http(
+			"GET",
+			"/api/method/frappe.client.get_count",
+			headers=agent.auth,
+			query={"doctype": "HD Ticket", "filters": frappe.as_json([["name", "=", ticket]])},
+		)
+		self.assertEqual(agent_count.status, 200, agent_count.body)
+		self.assertEqual(agent_count.message, 1)
+
+
+class TestAIFields(GuardTestCase):
+	def test_ai_fields_are_refused_for_staff_and_administrator_on_every_path(self) -> None:
+		"""E-06/E-10: a change to an AI field is refused (not silently reset) and audited, Administrator
+		included; REST, the bulk client API (HTTP 200) and an MCP document tool (HTTP 200, E-03)."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		before = self.snapshot(ticket)
+		admin = self.admin_auth()
+		previous = frappe.db.get_single_value("System Settings", "enable_mcp")
+
+		def restore() -> None:
+			frappe.db.rollback()
+			frappe.db.set_single_value("System Settings", "enable_mcp", previous)
+			frappe.db.commit()
+
+		self.addCleanup(restore)
+		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
+		frappe.db.commit()
+		path = f"/api/resource/HD Ticket/{ticket}"
+		bulk = frappe.as_json([{"doctype": "HD Ticket", "docname": ticket, "ai_handoff_status": "forged"}])
+		mcp = {
+			"jsonrpc": "2.0",
+			"id": 1,
+			"method": "tools/call",
+			"params": {
+				"name": "update_document",
+				"arguments": {
+					"doctype": "HD Ticket",
+					"name": ticket,
+					"data": {"ai_last_operation": "forged"},
+				},
+			},
+		}
+		cases = (
+			(agent.auth, agent.user, "PUT", path, {"json_body": {"ai_operation": "forged"}}, 403),
+			(admin, "Administrator", "PUT", path, {"json_body": {"ai_session": "forged"}}, 403),
+			(
+				agent.auth,
+				agent.user,
+				"POST",
+				"/api/method/frappe.client.bulk_update",
+				{"data": {"docs": bulk}},
+				200,
+			),
+			(
+				{**agent.auth, "Accept": "application/json"},
+				agent.user,
+				"POST",
+				"/api/v2/mcp",
+				{"json_body": mcp},
+				200,
+			),
+		)
+		for headers, actor, method, url, kwargs, status in cases:
+			correlation_id = self.denied(headers, method, url, status=status, **kwargs)
+			row = self.assertOneDenialRow(
+				correlation_id,
+				actor=actor,
+				result_code="protected_field",
+				target_doctype="HD Ticket",
+				target_name=ticket,
+			)
+			self.assertTrue(row.reason.startswith("protected_field_update:ai_"), row.reason)
+			self.assertNotIn("forged", row.reason)  # field names only, never values
+		self.assertEqual(self.snapshot(ticket), before)
+
+
+class TestStaffNativeBehaviour(GuardTestCase):
+	def test_agents_keep_their_native_priority_and_assignment_writes(self) -> None:
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		corr = self.residue.correlation("staff")
+		response = http(
+			"PUT",
+			f"/api/resource/HD Ticket/{ticket}",
+			headers={**agent.auth, **corr},
+			json_body={"priority": "High"},
+		)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(self.tickets.ticket_row(ticket).priority, "High")
+		# Self-assignment (Frappe sends no notification for it) and its removal, natively.
+		add = {"doctype": "HD Ticket", "name": ticket, "assign_to": frappe.as_json([agent.user])}
+		response = http(
+			"POST", "/api/method/frappe.desk.form.assign_to.add", headers={**agent.auth, **corr}, data=add
+		)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual([t.allocated_to for t in self.tickets.open_todos(ticket)], [agent.user])
+		remove = {"doctype": "HD Ticket", "name": ticket, "assign_to": agent.user}
+		response = http(
+			"POST",
+			"/api/method/frappe.desk.form.assign_to.remove",
+			headers={**agent.auth, **corr},
+			data=remove,
+		)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(self.tickets.open_todos(ticket), [])
+		self.assertEqual(self.residue.audit_by_correlation(corr["X-Correlation-ID"]), [])
+
+
+class TestNonStaffAssignment(GuardTestCase):
+	def test_non_staff_assignment_writes_are_refused_and_audited(self) -> None:
+		"""OC-7: ToDo is writable by the automatic All role; a non-staff ToDo on a ticket is refused."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		before = self.snapshot(ticket)
+		for roles in ([], ["Sales User"]):
+			user = self.residue.user("nonstaff", roles)
+			correlation_id = self.denied(
+				user.auth,
+				"POST",
+				"/api/resource/ToDo",
+				json_body={
+					"reference_type": "HD Ticket",
+					"reference_name": ticket,
+					"allocated_to": agent.user,
+				},
+			)
+			self.assertOneDenialRow(
+				correlation_id,
+				actor=user.user,
+				result_code="protected_assignment",
+				reason="protected_assignment_insert",
+				target_name=ticket,
+			)
+			# The native assign endpoint: refused by the permission layer (no read on the ticket), audited.
+			correlation_id = self.denied(
+				user.auth,
+				"POST",
+				"/api/method/frappe.desk.form.assign_to.add",
+				data={"doctype": "HD Ticket", "name": ticket, "assign_to": frappe.as_json([agent.user])},
+			)
+			self.assertOneDenialRow(
+				correlation_id, actor=user.user, target_doctype="HD Ticket", target_name=ticket
+			)
+		self.assertEqual(self.snapshot(ticket), before)
+
+	def test_assignment_rule_insert_is_allowed_for_non_staff_only_as_the_rule_would_make_it(self) -> None:
+		"""Native portal auto-assignment is preserved: the rule's own ToDo insert (no direct write request)."""
+		agent = self.tickets.agent()
+		team = self.tickets.team([agent.user])
+		rule = frappe.db.get_value("HD Team", team, "assignment_rule")
+		ticket = self.tickets.ticket()
+		customer = self.residue.user("portal", [])
+
+		def todo(**extra):
+			return frappe.get_doc(
+				{
+					"doctype": "ToDo",
+					"reference_type": "HD Ticket",
+					"reference_name": ticket,
+					"allocated_to": agent.user,
+					"description": unique("rule"),
+					**extra,
+				}
+			)
+
+		frappe.set_user(customer.user)
+		try:
+			todo(assignment_rule=rule).insert(ignore_permissions=True)  # what do_assignment inserts
+			with self.assertRaises(ProtectedRecordError):  # a second open assignment is not the rule's
+				todo(assignment_rule=rule).insert(ignore_permissions=True)
+			with self.assertRaises(ProtectedRecordError):  # no rule at all
+				todo().insert(ignore_permissions=True)
+		finally:
+			frappe.set_user("Administrator")
+			frappe.local.ai_protected_denial = None
+			frappe.db.rollback()
+
+
+class TestAIRoleGuardsInProcess(GuardTestCase):
+	"""The ticket / assignment guards for AI role holders, called in-process as each AI role.
+
+	Over HTTP an AI role holder is declined by the central request gate before any of this runs (see the module
+	docstring), so none of these refusals can be reached by an AI role holder through a route any more; they
+	stay the second layer for everything the gate does not see (background jobs, in-process code, a future
+	route). Each test switches the session user to a committed AI principal, calls the guard or the real
+	controller, and reads the denial the guard recorded in ``frappe.local.ai_protected_denial`` - the value
+	``boundary.after_request`` turns into the durable audit row of an HTTP request (``denial()``). Nothing is
+	committed here beyond the fixtures; every call that must refuse is also checked to have written nothing.
+	"""
+
+	def roles(self):
+		return (
+			self.residue.user("ai", [AI_RECEPTIONIST]),
+			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
+		)
+
+	@contextmanager
+	def as_user(self, user: str):
+		frappe.db.rollback()
+		frappe.set_user(user)
+		frappe.local.ai_protected_denial = None
+		try:
+			yield
+		finally:
+			frappe.set_user("Administrator")
+			frappe.local.ai_protected_denial = None
+			frappe.db.rollback()
+
+	def take_denial(self):
+		recorded = getattr(frappe.local, "ai_protected_denial", None)
+		frappe.local.ai_protected_denial = None
+		return recorded
+
+	def test_ticket_permission_hooks_deny_both_ai_roles(self) -> None:
+		"""``ticket_has_permission`` denies every permission type to both AI roles and records the denial
+		(``permission_denied`` / ``native_permission_layer`` on the ticket) - also for ``bulk_update``, whose
+		HTTP 200 swallows the error - and ``ticket_permission_query_conditions`` returns ``1=0`` (the list,
+		count and report paths that used to answer an empty 200). Inside the ticket tools' own write both
+		step aside; staff and Administrator are unaffected."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		before = self.snapshot(ticket)
+		denied = denial(TICKET, ticket, "permission_denied", "native_permission_layer")
+		bulk = frappe.as_json([{"doctype": TICKET, "docname": ticket, "priority": "Urgent"}])
+		for principal in self.roles():
+			with self.as_user(principal.user):
+				for ptype in ("read", "write", "create", "delete", "submit"):
+					self.assertFalse(ticket_guard.ticket_has_permission(ticket, ptype, principal.user), ptype)
+					self.assertEqual(self.take_denial(), denied, ptype)
+				loaded = frappe.get_doc(TICKET, ticket)  # a loaded document, as Frappe passes it
+				self.assertFalse(ticket_guard.ticket_has_permission(loaded, "read", principal.user))
+				self.assertEqual(self.take_denial(), denied)
+				self.assertEqual(
+					ticket_guard.ticket_permission_query_conditions(principal.user, TICKET), "1=0"
+				)
+				with self.assertRaises(frappe.PermissionError):
+					frappe.client.set_value(TICKET, ticket, "priority", "Urgent")
+				self.assertEqual(self.take_denial(), denied)
+				failed = frappe.client.bulk_update(bulk)["failed_docs"]  # the HTTP-200 path of E-05
+				self.assertEqual(len(failed), 1)
+				self.assertEqual(self.take_denial(), denied)
+				with ticket_guard.ai_ticket_write():  # the tools' own write: not refused, not recorded
+					self.assertTrue(ticket_guard.ticket_has_permission(ticket, "write", principal.user))
+					self.assertIsNone(ticket_guard.ticket_permission_query_conditions(principal.user, TICKET))
+				self.assertIsNone(self.take_denial())
+		for user in (agent.user, "Administrator"):
+			self.assertTrue(ticket_guard.ticket_has_permission(ticket, "read", user), user)
+			self.assertIsNone(ticket_guard.ticket_permission_query_conditions(user, TICKET), user)
+		self.assertIsNone(self.take_denial())
+		self.assertEqual(self.snapshot(ticket), before)
+
+	def test_ticket_controller_hooks_refuse_ai_role_holders(self) -> None:
+		"""``ticket_validate`` / ``ticket_on_trash`` / ``ticket_before_rename`` refuse writes by both AI roles
+		that arrive with ``ignore_permissions`` (insert, update, delete, rename: ``protected_record``,
+		``ai_principal_ticket_<operation>``), are registered as ``HD Ticket`` doc events, and step aside inside
+		the ticket tools' write (rename never does: the tools do not rename)."""
+		events = frappe.get_hooks("doc_events", app_name="ai_call_center")[TICKET]
+		for event, handler in (
+			("validate", "ai_call_center.ticket_guard.ticket_validate"),
+			("on_trash", "ai_call_center.ticket_guard.ticket_on_trash"),
+			("before_rename", "ai_call_center.ticket_guard.ticket_before_rename"),
+		):
+			self.assertIn(handler, events[event], event)
+		ticket = self.tickets.ticket()
+		before = self.snapshot(ticket)
+		for principal in self.roles():
+			with self.as_user(principal.user):
+				new = frappe.get_doc({"doctype": TICKET, "subject": unique("ticket")})
+				new.set("name", None)
+				new.set("__islocal", 1)
+				existing = frappe.get_doc(TICKET, ticket)
+				for hook, doc, reason, name in (
+					(ticket_guard.ticket_validate, new, "ai_principal_ticket_insert", None),
+					(ticket_guard.ticket_validate, existing, "ai_principal_ticket_update", ticket),
+					(ticket_guard.ticket_on_trash, existing, "ai_principal_ticket_delete", ticket),
+					(ticket_guard.ticket_before_rename, existing, "ai_principal_ticket_rename", ticket),
+				):
+					with self.subTest((principal.user, reason)):
+						with self.assertRaises(ProtectedRecordError):
+							hook(doc)
+						self.assertEqual(self.take_denial(), denial(TICKET, name, "protected_record", reason))
+				with ticket_guard.ai_ticket_write():
+					ticket_guard.ticket_validate(existing)
+					ticket_guard.ticket_on_trash(existing)
+				self.assertIsNone(self.take_denial())
+				with ticket_guard.ai_ticket_write():  # rename never steps aside: the tools do not rename
+					with self.assertRaises(ProtectedRecordError):
+						ticket_guard.ticket_before_rename(existing)
+				self.assertEqual(
+					self.take_denial(),
+					denial(TICKET, ticket, "protected_record", "ai_principal_ticket_rename"),
+				)
+		self.assertEqual(self.snapshot(ticket), before)
+
+	def test_todo_and_comment_guards_refuse_ai_role_holders(self) -> None:
+		"""OC-7 / P3, both AI roles. A ``ToDo`` insert referencing a ticket is refused by the real controller
+		(``protected_assignment_insert``, the refusal of ``POST /api/resource/ToDo`` before the request gate);
+		update and delete are refused by the same guard (``protected_assignment_update`` / ``_delete``) and
+		step aside inside ``ai_assignment_write`` (the ``assign_ticket`` tool). Read-type access to ``ToDo`` and
+		``Comment`` is denied (recorded against the referenced ticket only when one is named), write types are
+		left to the validate guards, and the list conditions are ``1=0``; staff are unaffected."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		before = self.snapshot(ticket)
+
+		def todo(is_new: bool = True):
+			doc = frappe.get_doc(
+				{
+					"doctype": "ToDo",
+					"reference_type": TICKET,
+					"reference_name": ticket,
+					"allocated_to": agent.user,
+					"description": unique("ai-assign"),
+				}
+			)
+			doc.set("__islocal", 1 if is_new else 0)
+			return doc
+
+		read_denied = denial(TICKET, ticket, "permission_denied", "native_permission_layer")
+		todo_ref = frappe._dict(reference_type=TICKET, reference_name=ticket)
+		other_todo = frappe._dict(reference_type="User", reference_name="Administrator")
+		comment_ref = frappe._dict(reference_doctype=TICKET, reference_name=ticket)
+		for principal in self.roles():
+			with self.as_user(principal.user):
+				with self.assertRaises(ProtectedRecordError):
+					todo().insert(ignore_permissions=True)  # the controller's validate hook
+				self.assertEqual(
+					self.take_denial(),
+					denial(TICKET, ticket, "protected_assignment", "protected_assignment_insert"),
+				)
+				for hook, doc, operation in (
+					(ticket_guard.todo_validate, todo(False), "update"),
+					(ticket_guard.todo_on_trash, todo(False), "delete"),
+				):
+					with self.assertRaises(ProtectedRecordError):
+						hook(doc)
+					self.assertEqual(
+						self.take_denial(),
+						denial(TICKET, ticket, "protected_assignment", f"protected_assignment_{operation}"),
+					)
+				with ticket_guard.ai_assignment_write():  # assign_ticket's own write
+					ticket_guard.todo_validate(todo())
+					ticket_guard.todo_on_trash(todo(False))
+				self.assertIsNone(self.take_denial())
+
+				self.assertFalse(ticket_guard.todo_has_permission(todo_ref, "read", principal.user))
+				self.assertEqual(self.take_denial(), read_denied)
+				self.assertFalse(ticket_guard.todo_has_permission(other_todo, "read", principal.user))
+				self.assertIsNone(self.take_denial())  # no ticket named: nothing to record
+				self.assertTrue(ticket_guard.todo_has_permission(todo_ref, "write", principal.user))
+				self.assertEqual(ticket_guard.todo_permission_query_conditions(principal.user), "1=0")
+				self.assertFalse(ticket_guard.comment_has_permission(comment_ref, "read", principal.user))
+				self.assertEqual(self.take_denial(), read_denied)
+				self.assertTrue(ticket_guard.comment_has_permission(comment_ref, "write", principal.user))
+				self.assertEqual(ticket_guard.comment_permission_query_conditions(principal.user), "1=0")
+				self.assertIsNone(self.take_denial())
+		for user in (agent.user, "Administrator"):
+			self.assertTrue(ticket_guard.todo_has_permission(todo_ref, "read", user), user)
+			self.assertIsNone(ticket_guard.todo_permission_query_conditions(user), user)
+			self.assertTrue(ticket_guard.comment_has_permission(comment_ref, "read", user), user)
+			self.assertIsNone(ticket_guard.comment_permission_query_conditions(user), user)
+		self.assertEqual(self.snapshot(ticket), before)
+
+	def test_assign_wrappers_refuse_both_ai_roles_before_delegating(self) -> None:
+		"""All four ``desk_guard`` assign wrappers refuse both AI roles before delegating (``ProtectedRecordError``,
+		one recorded ``permission_denied`` / ``native_permission_layer`` denial on the ticket), whether the ticket is
+		assigned or not and with an empty ``assign_to`` (``assign_to.add`` would return the current assignment),
+		so ``remove_multiple`` offers no assignment oracle. ``add_multiple`` and ``remove_multiple`` record the
+		FIRST name of their parsed list as the target (the wrapper's own parsing, which the gate path does not
+		use). Nothing is assigned or removed. Staff delegation is tested over HTTP in
+		``TestStaffNativeBehaviour``."""
+		agent = self.tickets.agent()
+		unassigned, assigned = self.tickets.ticket(), self.tickets.ticket()
+		added = http(
+			"POST",
+			f"{ASSIGN}add",
+			headers=agent.auth,
+			data={"doctype": TICKET, "name": assigned, "assign_to": frappe.as_json([agent.user])},
+		)
+		self.assertEqual(added.status, 200, added.body)
+		listed = frappe.as_json([agent.user])
+
+		def calls(name: str):
+			return (
+				(
+					"add",
+					lambda: desk_guard.assign_add(
+						args={"doctype": TICKET, "name": name, "assign_to": listed}
+					),
+				),
+				(
+					"add, empty assign_to",
+					lambda: desk_guard.assign_add(args={"doctype": TICKET, "name": name, "assign_to": "[]"}),
+				),
+				(
+					"add_multiple",
+					lambda: desk_guard.assign_add_multiple(
+						args={"doctype": TICKET, "name": frappe.as_json([name, "other"]), "assign_to": listed}
+					),
+				),
+				("remove", lambda: desk_guard.assign_remove(doctype=TICKET, name=name, assign_to=agent.user)),
+				(
+					"remove_multiple",
+					lambda: desk_guard.assign_remove_multiple(
+						doctype=TICKET, names=frappe.as_json([name, "other"])
+					),
+				),
+			)
+
+		for principal in self.roles():
+			for name in (unassigned, assigned):
+				for label, call in calls(name):
+					with self.subTest((principal.user, label, name)), self.as_user(principal.user):
+						with self.assertRaises(ProtectedRecordError) as raised:
+							call()
+						self.assertEqual(
+							self.take_denial(),
+							denial(TICKET, name, "permission_denied", "native_permission_layer"),
+						)
+						self.assertNotIn(agent.user, str(raised.exception))
+		self.assertEqual([t.allocated_to for t in self.tickets.open_todos(assigned)], [agent.user])
+		self.assertEqual(self.tickets.open_todos(unassigned), [])
+
+	def test_get_first_ticket_wrapper_refuses_both_ai_roles(self) -> None:
+		"""``desk_guard.get_first_ticket`` refuses both AI roles (``PermissionError``) with and without a ticket
+		argument; it records nothing (the onboarding method names no audited DocType)."""
+		ticket = self.tickets.ticket()
+		for principal in self.roles():
+			with self.as_user(principal.user):
+				for kwargs in ({}, {"ticket": ticket}):
+					with self.subTest((principal.user, kwargs)), self.assertRaises(frappe.PermissionError):
+						desk_guard.get_first_ticket(**kwargs)
+				self.assertIsNone(self.take_denial())

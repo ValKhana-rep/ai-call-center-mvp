@@ -1,0 +1,23 @@
+{
+ "chart_name": "AI Activity per Day",
+ "chart_type": "Report",
+ "creation": "2026-12-01 12:00:00.000000",
+ "docstatus": 0,
+ "doctype": "Dashboard Chart",
+ "dynamic_filters_json": "{\"from_date\": \"frappe.datetime.add_days(frappe.datetime.get_today(), -30)\", \"to_date\": \"frappe.datetime.add_days(frappe.datetime.get_today(), 1)\"}",
+ "filters_json": "{\"grouping\": \"day\"}",
+ "idx": 0,
+ "is_public": 1,
+ "is_standard": 1,
+ "modified": "2026-12-01 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "AI Call Center",
+ "name": "AI Activity per Day",
+ "owner": "Administrator",
+ "report_name": "AI Operations KPIs",
+ "roles": [],
+ "timeseries": 0,
+ "type": "Bar",
+ "use_report_chart": 1,
+ "y_axis": []
+}

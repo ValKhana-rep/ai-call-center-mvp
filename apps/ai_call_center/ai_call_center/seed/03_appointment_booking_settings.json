@@ -1,0 +1,45 @@
+[
+ {
+  "advance_booking_days": 14,
+  "agent_list": [
+   {
+    "user": "agent.one@example.test"
+   }
+  ],
+  "appointment_duration": 30,
+  "availability_of_slots": [
+   {
+    "day_of_week": "Monday",
+    "from_time": "09:00:00",
+    "to_time": "17:00:00"
+   },
+   {
+    "day_of_week": "Tuesday",
+    "from_time": "09:00:00",
+    "to_time": "17:00:00"
+   },
+   {
+    "day_of_week": "Wednesday",
+    "from_time": "09:00:00",
+    "to_time": "17:00:00"
+   },
+   {
+    "day_of_week": "Thursday",
+    "from_time": "09:00:00",
+    "to_time": "17:00:00"
+   },
+   {
+    "day_of_week": "Friday",
+    "from_time": "09:00:00",
+    "to_time": "17:00:00"
+   }
+  ],
+  "doctype": "Appointment Booking Settings",
+  "email_reminders": 0,
+  "enable_appointment_portal": 0,
+  "enable_scheduling": 1,
+  "holiday_list": "Demo Clinic Holidays",
+  "name": "Appointment Booking Settings",
+  "number_of_agents": 1
+ }
+]

@@ -1,0 +1,45 @@
+# n8n for AUTO-02 (docs/12 §4.1 "n8n workflows, chunk e"; deploy/README.md §7).
+# Attached to the EXISTING Frappe Compose network (project `frappe` -> `frappe_default`) so Frappe
+# reaches http://n8n:5678 and n8n reaches http://frontend:8080 by service name; published on
+# 127.0.0.1 only. Start the Frappe stack first (the network must exist).
+services:
+  n8n:
+    # n8nio/n8n:2.48.4 pinned by manifest digest (2026-11-13)
+    image: n8nio/n8n:2.48.4@sha256:63bdcfdea7e0d21152a7ad8f62e6622658c5eae3835e7515dbd9b610cdb76111
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${N8N_PORT:-5678}:5678"
+    networks:
+      - frappe
+    environment:
+      - DB_TYPE=sqlite
+      - DB_SQLITE_DATABASE=/home/node/.n8n/database.sqlite
+      - N8N_HOST=${N8N_HOST:-127.0.0.1}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY:?N8N_ENCRYPTION_KEY must be set}
+      - WEBHOOK_URL=${N8N_WEBHOOK_URL:-http://n8n:5678/}
+      - GENERIC_TIMEZONE=${GENERIC_TIMEZONE:-UTC}
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_PERSONALIZATION_ENABLED=false
+      # The signature Code node may require Node's built-in `crypto` (timingSafeEqual) and nothing else.
+      - NODE_FUNCTION_ALLOW_BUILTIN=crypto
+      - EXECUTIONS_DATA_PRUNE=true
+      - EXECUTIONS_DATA_MAX_AGE=168
+      - EXECUTIONS_DATA_PRUNE_MAX_COUNT=10000
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:5678/healthz', (r) => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+networks:
+  frappe:
+    name: frappe_default
+    external: true
+
+volumes:
+  n8n_data:

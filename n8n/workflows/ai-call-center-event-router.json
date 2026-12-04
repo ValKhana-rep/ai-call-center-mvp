@@ -1,0 +1,1398 @@
+{
+  "id": "aiccEventRouter1",
+  "name": "AI Call Center - event router",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ai-call-center/events",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "284bea43-5b27-5467-ba8e-239c107593d5",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "f260dec1-59ed-5dbb-aea4-617533530058"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "dd226935-044b-5f98-8655-0fbc3a111adf",
+              "leftValue": "={{ /^[0-9]{1,12}$/.test(String($json.headers['x-ai-timestamp'] ?? '')) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "849147fc-c025-5ee4-b265-e8344e9cc4c3",
+              "leftValue": "={{ Math.abs(Math.floor(Date.now() / 1000) - Number($json.headers['x-ai-timestamp'])) <= 300 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "c9bd2b46-844f-564a-a2e0-d8860064ecc3",
+              "leftValue": "={{ /^v1=[0-9a-f]{64}$/.test(String($json.headers['x-ai-signature'] ?? '')) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "7311c65b-9bf1-5211-8a2a-25ebfb37b5bf",
+              "leftValue": "={{ /^[0-9a-f]{64}$/.test(String($json.headers['x-ai-event-id'] ?? '')) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "762ec870-4610-5186-9294-12dd5369c49d",
+              "leftValue": "={{ /^[0-9a-f]{32}$/.test(String($json.headers['x-ai-attempt-id'] ?? '')) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c8bb31ee-3d67-5667-857c-98b3686c29a3",
+      "name": "Validate headers",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "text",
+        "binaryPropertyName": "data",
+        "destinationKey": "rawBody",
+        "options": {
+          "encoding": "utf8"
+        }
+      },
+      "id": "4f5515a7-49f9-5433-a5eb-60dffc3f6deb",
+      "name": "Raw body text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        440,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ 'v1.event.' + $('Webhook').item.json.headers['x-ai-timestamp'] + '.' + $json.rawBody }}",
+        "dataPropertyName": "expectedSignature",
+        "encoding": "hex"
+      },
+      "id": "224ea2bd-0374-5c6a-a11e-372dd8d51747",
+      "name": "Compute HMAC",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ],
+      "credentials": {
+        "cryptoApi": {
+          "id": "aiccSigningSecret",
+          "name": "AI Call Center signing secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const { timingSafeEqual } = require('crypto');\nconst expected = Buffer.from('v1=' + String($json.expectedSignature), 'utf8');\nconst presented = Buffer.from(String($('Webhook').item.json.headers['x-ai-signature'] ?? ''), 'utf8');\nconst signatureValid = expected.length === presented.length && timingSafeEqual(expected, presented);\nreturn { json: { rawBody: $json.rawBody, signatureValid } };\n"
+      },
+      "id": "214b568e-48cb-5a01-98b4-9d4a554cb344",
+      "name": "Compare signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "918684ba-e6a1-5854-9c5e-727c2278036a",
+              "leftValue": "={{ $json.signatureValid === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "84e1b045-a452-5963-97bd-5f476133449c",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"accepted\": false, \"error\": \"unauthenticated\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "bb0582b0-4770-54da-88c8-bcd0b64648d4",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1320,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "caeba197-cc24-5d01-b27b-aeac17234d9f",
+              "leftValue": "={{ (() => { try { const b = JSON.parse($json.rawBody); return b !== null && typeof b === 'object' && !Array.isArray(b) && typeof b.event_type === 'string' && b.event_type !== '' && b.schema_version === 1 && !('outcome' in b) && b.event_id === $('Webhook').item.json.headers['x-ai-event-id']; } catch (e) { return false; } })() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "233b2451-b4ed-5077-9256-794cc1623633",
+      "name": "Body matches headers?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1210,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"accepted\": false, \"error\": \"invalid_body\"}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "bf2efd81-3436-5415-9db1-c05742f4f30c",
+      "name": "Respond 400",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1430,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "d2a0228d-c5a6-5f90-8f16-30f107aaf2a1",
+              "name": "event",
+              "value": "={{ JSON.parse($json.rawBody) }}",
+              "type": "object"
+            },
+            {
+              "id": "2151df94-39d9-5ffa-9990-61fdf71e0dc8",
+              "name": "attempt_id",
+              "value": "={{ $('Webhook').item.json.headers['x-ai-attempt-id'] }}",
+              "type": "string"
+            },
+            {
+              "id": "c6e6ecfb-43bd-5aa0-9982-6091c58e217f",
+              "name": "execution_id",
+              "value": "={{ String($execution.id) }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "89fb8c72-cafa-5f34-9b47-125455159334",
+      "name": "Parse event",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1320,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: true, execution_id: String($execution.id) }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "c9a18c87-1239-5e66-ba46-88fd369d9433",
+      "name": "Respond 202",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ai_call_center_executions"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "execution_id": "={{ $('Parse event').item.json.execution_id }}",
+            "event_id": "={{ $('Parse event').item.json.event.event_id }}",
+            "attempt_id": "={{ $('Parse event').item.json.attempt_id }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "33fecf0b-875b-59fe-8065-d85ca0065270",
+      "name": "Record execution",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1,
+      "position": [
+        1760,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ai_call_center_processed_events"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "event_id",
+              "condition": "eq",
+              "keyValue": "={{ $('Parse event').item.json.event.event_id }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "172ae55d-44eb-5e60-9833-37039697339d",
+      "name": "Lookup processed event",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1,
+      "position": [
+        1980,
+        200
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "55c8ffe8-afe8-5701-ac55-9e64f8cf89e0",
+              "leftValue": "={{ Boolean($json.event_id) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "72a55335-748d-55e5-a9c1-bc59eab58825",
+      "name": "Already processed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "23f1bc49-80de-5349-9171-2b3d2a54c442",
+              "name": "outcome",
+              "value": "={{ $json.outcome }}",
+              "type": "string"
+            },
+            {
+              "id": "b9822487-e178-50b3-9d19-f1d346affad2",
+              "name": "error_code",
+              "value": "={{ $json.error_code || '' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "42e174f7-20ee-5454-a2a1-1c97bf41f78e",
+      "name": "Outcome from record",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2420,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "e1f16183-9a04-5749-a18b-56623077c3a6",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "ticket.created",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ticket.created"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "42ae8d46-4359-5b3c-8488-0f79ea515b28",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "ticket.updated",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ticket.updated"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "b0800cc6-28db-5fc8-96a9-14ffa0f10676",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "ticket.assigned",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ticket.assigned"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "38ded9ba-85b0-5927-a0b5-5f7038a7408f",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "ticket.escalated",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ticket.escalated"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "37343bf2-deea-5ad7-a347-68dd5875e921",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "ticket.resolved",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ticket.resolved"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "196e493e-d6ba-57eb-8b5e-2fff47c526ef",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "appointment.booked",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "appointment.booked"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "64058652-7e68-5698-abe6-345bf13028b7",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "appointment.changed",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "appointment.changed"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "dd2c4056-f8ce-55b5-bf85-6ca23cf014db",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "appointment.cancelled",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "appointment.cancelled"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "3e9e37d5-44c9-59fa-8735-1619720a0c85",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "customer.updated",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "customer.updated"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "e4b5a3fd-2886-537c-a319-519190faa1d6",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "interaction.completed",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "interaction.completed"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "934a6d6b-734e-5c83-9091-39c06d3d21df",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "callback.requested",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "callback.requested"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "7b393850-dee5-59be-8ed0-165d53fadef9",
+                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
+                    "rightValue": "followup.requested",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "followup.requested"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "unknown_event_type"
+        }
+      },
+      "id": "aac353d3-cef4-5eb4-96ba-8636e44dda09",
+      "name": "Route event type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2420,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5ee89244-1752-557e-b76f-62d017c53c7c",
+              "leftValue": "={{ $('Parse event').item.json.event.metadata?.consent === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "bad42616-b9ab-5cf5-ae84-cd0aa0ea89e8",
+      "name": "Consent recorded?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2640,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ai_call_center_simulated_notifications"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "event_id": "={{ $('Parse event').item.json.event.event_id }}",
+            "event_type": "={{ $('Parse event').item.json.event.event_type }}",
+            "entity_type": "={{ $('Parse event').item.json.event.entity_type }}",
+            "entity_id": "={{ $('Parse event').item.json.event.entity_id }}",
+            "execution_id": "={{ $('Parse event').item.json.execution_id }}",
+            "channel": "simulated"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "283d644d-4040-5302-bf9a-f0283edec9c8",
+      "name": "Simulated notification",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1,
+      "position": [
+        2860,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "7ca79e1c-1043-58cd-ae1a-4a1e509decc0",
+              "name": "outcome",
+              "value": "delivered",
+              "type": "string"
+            },
+            {
+              "id": "5674fdef-d0df-50d7-b08d-1098476cf8e5",
+              "name": "error_code",
+              "value": "",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "10666afc-446e-5a94-a01d-40db9c13d3c8",
+      "name": "Outcome delivered",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        3080,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "3b1efdea-0838-55e2-b344-c8a836b5fd89",
+              "name": "outcome",
+              "value": "permanent_failure",
+              "type": "string"
+            },
+            {
+              "id": "e6e1146f-c2ed-5dde-ab8f-cd1f4172e5f5",
+              "name": "error_code",
+              "value": "consent_missing",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a730fb40-c5f4-52b6-ad81-9b7027df11be",
+      "name": "Outcome consent_missing",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        3080,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f4843a2d-b272-5011-9ac6-a84a6fb396b3",
+              "name": "outcome",
+              "value": "permanent_failure",
+              "type": "string"
+            },
+            {
+              "id": "7711f877-96f2-5462-ab77-9ad9f965887e",
+              "name": "error_code",
+              "value": "unknown_event_type",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "3be4e397-4d8d-5506-827d-d2ba28472757",
+      "name": "Outcome unknown_event_type",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        3080,
+        900
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ai_call_center_processed_events"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "event_id": "={{ $('Parse event').item.json.event.event_id }}",
+            "event_type": "={{ $('Parse event').item.json.event.event_type }}",
+            "outcome": "={{ $json.outcome }}",
+            "error_code": "={{ $json.error_code }}",
+            "execution_id": "={{ $('Parse event').item.json.execution_id }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "fb0044c3-7ff7-5530-8a50-7dac46fc02bd",
+      "name": "Record processed event",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1,
+      "position": [
+        3300,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "17209f10-fab6-5af8-a619-f81ebe7b74fd",
+              "name": "timestamp",
+              "value": "={{ String(Math.floor(Date.now() / 1000)) }}",
+              "type": "string"
+            },
+            {
+              "id": "916d347e-800f-582a-9410-303b850cc982",
+              "name": "callbackBody",
+              "value": "={{ JSON.stringify(Object.assign({ event_id: $('Parse event').item.json.event.event_id, execution_id: $('Parse event').item.json.execution_id, attempt_id: $('Parse event').item.json.attempt_id, outcome: $json.outcome }, $json.error_code ? { error_code: $json.error_code } : {})) }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "5666906d-cfb3-5b4f-a7fb-e13da19f32c8",
+      "name": "Build callback",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        3520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ 'v1.callback.' + $json.timestamp + '.' + $json.callbackBody }}",
+        "dataPropertyName": "callbackSignature",
+        "encoding": "hex"
+      },
+      "id": "98080e0b-9885-5c84-97fc-98964623417c",
+      "name": "Sign callback",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        3740,
+        300
+      ],
+      "credentials": {
+        "cryptoApi": {
+          "id": "aiccSigningSecret",
+          "name": "AI Call Center signing secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://frontend:8080/api/method/ai_call_center.api.automation.delivery_callback",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-AI-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-AI-Signature",
+              "value": "={{ 'v1=' + $json.callbackSignature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.callbackBody }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 10000
+        }
+      },
+      "id": "6aa6aab1-17b0-5220-8140-1cebae12fe12",
+      "name": "Send callback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3960,
+        300
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "aiccAutomationKey",
+          "name": "AI Call Center ai-automation API key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "Build callback": {
+      "main": [
+        [
+          {
+            "node": "Sign callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign callback": {
+      "main": [
+        [
+          {
+            "node": "Send callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate headers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate headers": {
+      "main": [
+        [
+          {
+            "node": "Raw body text",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Raw body text": {
+      "main": [
+        [
+          {
+            "node": "Compute HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute HMAC": {
+      "main": [
+        [
+          {
+            "node": "Compare signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Body matches headers?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse event": {
+      "main": [
+        [
+          {
+            "node": "Respond 202",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 202": {
+      "main": [
+        [
+          {
+            "node": "Record execution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record execution": {
+      "main": [
+        [
+          {
+            "node": "Lookup processed event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lookup processed event": {
+      "main": [
+        [
+          {
+            "node": "Already processed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Already processed?": {
+      "main": [
+        [
+          {
+            "node": "Outcome from record",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route event type",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route event type": {
+      "main": [
+        [
+          {
+            "node": "Outcome delivered",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Outcome delivered",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Outcome delivered",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Simulated notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Outcome delivered",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Simulated notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Simulated notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Simulated notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Outcome delivered",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Outcome delivered",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Simulated notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Consent recorded?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Outcome unknown_event_type",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Consent recorded?": {
+      "main": [
+        [
+          {
+            "node": "Simulated notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Outcome consent_missing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simulated notification": {
+      "main": [
+        [
+          {
+            "node": "Outcome delivered",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outcome delivered": {
+      "main": [
+        [
+          {
+            "node": "Record processed event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outcome consent_missing": {
+      "main": [
+        [
+          {
+            "node": "Record processed event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outcome unknown_event_type": {
+      "main": [
+        [
+          {
+            "node": "Record processed event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record processed event": {
+      "main": [
+        [
+          {
+            "node": "Build callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outcome from record": {
+      "main": [
+        [
+          {
+            "node": "Build callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Body matches headers?": {
+      "main": [
+        [
+          {
+            "node": "Parse event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 400",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "aiccErrorCallbk1"
+  },
+  "pinData": {},
+  "tags": []
+}

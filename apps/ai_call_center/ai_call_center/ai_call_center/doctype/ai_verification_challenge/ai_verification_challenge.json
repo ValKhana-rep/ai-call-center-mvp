@@ -1,0 +1,105 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-01 12:00:00.000000",
+ "description": "Synthetic verification challenge (docs/12 \u00a71, \u00a73). Written only by ai_call_center.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "session",
+  "contact_ref_hash",
+  "contact",
+  "code_hash",
+  "code_salt",
+  "expires_at",
+  "failed_attempts",
+  "consumed_at",
+  "outcome"
+ ],
+ "fields": [
+  {
+   "description": "AI Session name snapshot (not a Link).",
+   "fieldname": "session",
+   "fieldtype": "Data",
+   "label": "Session",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "Peppered hash of the normalized contact reference; the reference itself is never stored.",
+   "fieldname": "contact_ref_hash",
+   "fieldtype": "Data",
+   "label": "Contact Ref Hash",
+   "search_index": 1
+  },
+  {
+   "description": "Contact name snapshot (not a Link) when the reference matched exactly one Contact; empty otherwise. Never returned to the conversational AI principal.",
+   "fieldname": "contact",
+   "fieldtype": "Data",
+   "label": "Contact"
+  },
+  {
+   "description": "Salted, peppered hash of the one-time code; the code is never stored.",
+   "fieldname": "code_hash",
+   "fieldtype": "Data",
+   "label": "Code Hash"
+  },
+  {
+   "fieldname": "code_salt",
+   "fieldtype": "Data",
+   "label": "Code Salt"
+  },
+  {
+   "fieldname": "expires_at",
+   "fieldtype": "Datetime",
+   "label": "Expires At"
+  },
+  {
+   "default": "0",
+   "fieldname": "failed_attempts",
+   "fieldtype": "Int",
+   "label": "Failed Attempts",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "consumed_at",
+   "fieldtype": "Datetime",
+   "label": "Consumed At"
+  },
+  {
+   "default": "pending",
+   "fieldname": "outcome",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Outcome",
+   "options": "pending\nverified\nfailed\nexpired"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-01 18:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "AI Call Center",
+ "name": "AI Verification Challenge",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 0,
+   "delete": 0,
+   "email": 0,
+   "export": 0,
+   "print": 0,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 0,
+   "write": 0
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}

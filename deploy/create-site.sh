@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Create (or resume) the Frappe site and install the pinned apps, idempotently.
+#
+# Credentials: deploy/compose/.env is the ONE file given to both this script and Docker Compose
+# (`--env-file`). deploy/lib/envfile.py accepts only the dotenv subset on which both parsers agree
+# and rejects anything else (inline comments, interpolation, escapes, duplicates, multi-line) and
+# any CHANGE_ME* placeholder for DB_PASSWORD, ADMIN_PASSWORD and N8N_ENCRYPTION_KEY. Passwords go
+# to `bench new-site` over stdin, never as CLI arguments.
+#
+# Site states (see deploy/README.md §4):
+#   (i)   sites/<site> absent                   -> bench new-site, then install apps
+#   (ii)  sites/<site> present, not bootstrapped -> STOP with recovery instructions (never deletes)
+#   (iii) site bootstrapped                     -> skip new-site; install only missing apps
+# Then `bench migrate` and `bench version` run every time.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ENV_FILE="${ENV_FILE:-${REPO_ROOT}/deploy/compose/.env}"
+FRAPPE_DOCKER_DIR="${FRAPPE_DOCKER_DIR:-/opt/frappe_docker}"
+SITE_NAME="${SITE_NAME:-demo-clinic.localhost}"
+# MariaDB host scope for the site's DB user. Must cover the backend containers' addresses on the
+# Compose network; the default matches Docker's default bridge pools (172.17.0.0/16-172.31.0.0/16).
+DB_USER_HOST_SCOPE="${DB_USER_HOST_SCOPE:-172.%.%.%}"
+APPS_IN_ORDER=(telephony erpnext crm helpdesk ai_call_center)
+
+ENVFILE=(python3 "${REPO_ROOT}/deploy/lib/envfile.py")
+
+echo "=== Preflight: ${ENV_FILE} (strict dotenv subset, no placeholders) ==="
+"${ENVFILE[@]}" check "${ENV_FILE}"
+
+echo "=== Preflight: frappe_docker checkout used by Compose ==="
+python3 "${REPO_ROOT}/deploy/lib/pins.py" verify-frappe-docker "${FRAPPE_DOCKER_DIR}"
+
+FRAPPE_COMPOSE=(
+  docker compose -p frappe
+  --env-file "${ENV_FILE}"
+  -f "${FRAPPE_DOCKER_DIR}/compose.yaml"
+  -f "${FRAPPE_DOCKER_DIR}/overrides/compose.mariadb.yaml"
+  -f "${FRAPPE_DOCKER_DIR}/overrides/compose.redis.yaml"
+  -f "${REPO_ROOT}/deploy/compose/compose.pins.yaml"
+  -f "${REPO_ROOT}/deploy/compose/compose.noproxy-local.yaml"
+)
+backend() { "${FRAPPE_COMPOSE[@]}" exec -T backend "$@"; }
+
+echo "=== Preflight: common_site_config.json must not pre-answer new-site prompts ==="
+backend cat sites/common_site_config.json | python3 -c '
+import json, sys
+conf = json.load(sys.stdin)
+bad = sorted(k for k in ("root_password", "mariadb_root_password", "admin_password") if k in conf)
+if bad:
+    sys.exit("Error: sites/common_site_config.json sets " + ", ".join(bad) +
+             "; remove them (bench new-site would skip its stdin prompts and misread the input)")
+'
+
+site_state() {
+  if ! backend test -d "sites/${SITE_NAME}"; then
+    echo absent
+  elif backend test -f "sites/${SITE_NAME}/site_config.json" \
+    && backend bench --site "${SITE_NAME}" list-apps >/dev/null 2>&1; then
+    echo bootstrapped
+  else
+    echo partial
+  fi
+}
+
+state="$(site_state)"
+echo "Site ${SITE_NAME}: ${state}"
+case "${state}" in
+  absent)
+    DB_PASSWORD="$("${ENVFILE[@]}" get "${ENV_FILE}" DB_PASSWORD)"
+    ADMIN_PASSWORD="$("${ENVFILE[@]}" get "${ENV_FILE}" ADMIN_PASSWORD)"
+    # frappe v16.56.0 prompts exactly twice with no TTY (`exec -T`), reading stdin in this order:
+    #   1. frappe/database/mariadb/setup_db.py  getpass("MySQL root password: ")
+    #   2. frappe/utils/install.py              getpass("Set Administrator password: ")
+    # (only when common_site_config has no root_password / admin_password, checked above).
+    printf '%s\n%s\n' "${DB_PASSWORD}" "${ADMIN_PASSWORD}" | \
+      backend bench new-site "${SITE_NAME}" --mariadb-user-host-login-scope="${DB_USER_HOST_SCOPE}"
+    unset DB_PASSWORD ADMIN_PASSWORD
+    ;;
+  bootstrapped)
+    echo "Site already bootstrapped; skipping bench new-site."
+    ;;
+  partial)
+    cat >&2 <<EOF
+Error: sites/${SITE_NAME} exists but the site is not bootstrapped (missing site_config.json or
+\`bench --site ${SITE_NAME} list-apps\` cannot connect). This script never deletes a site.
+Safe recovery (deploy/README.md §4):
+  1. Inspect: ${FRAPPE_COMPOSE[*]} exec backend ls -la sites/${SITE_NAME}
+     and the db_name in sites/${SITE_NAME}/site_config.json (if present).
+  2. If it is a failed first creation with no data to keep, drop it explicitly:
+     ${FRAPPE_COMPOSE[*]} exec backend bench drop-site ${SITE_NAME} --no-backup --force
+     (prompts for the MariaDB root password), or move sites/${SITE_NAME} aside and drop its
+     database manually.
+  3. Re-run this script.
+EOF
+    exit 1
+    ;;
+esac
+
+# Persist the site's encryption_key before anything stores a secret (deploy/README.md §4). Frappe
+# v16.56.0 generates it lazily on first use (frappe.utils.password.get_encryption_key) and request-
+# serving processes cache site_config.json for up to 60 s; a process whose cached config predates the
+# key generates a different one and overwrites site_config.json, so secrets (e.g. API secrets)
+# encrypted under the first key can no longer be decrypted. Idempotent; output discarded (never
+# print the key).
+backend bench --site "${SITE_NAME}" execute frappe.utils.password.get_encryption_key >/dev/null
+
+installed="$(backend bench --site "${SITE_NAME}" list-apps)"
+echo "Installed apps:"
+echo "${installed}"
+for app in "${APPS_IN_ORDER[@]}"; do
+  if awk '{print $1}' <<<"${installed}" | grep -qx "${app}"; then
+    echo "${app}: already installed, skipping"
+  else
+    backend bench --site "${SITE_NAME}" install-app "${app}"
+  fi
+done
+
+backend bench --site "${SITE_NAME}" migrate
+backend bench --site "${SITE_NAME}" version

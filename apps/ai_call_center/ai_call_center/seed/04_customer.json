@@ -1,0 +1,20 @@
+[
+ {
+  "customer_name": "Demo Clinic - Patient A",
+  "customer_type": "Individual",
+  "doctype": "Customer",
+  "name": "Demo Clinic - Patient A"
+ },
+ {
+  "customer_name": "Demo Clinic - Patient B",
+  "customer_type": "Individual",
+  "doctype": "Customer",
+  "name": "Demo Clinic - Patient B"
+ },
+ {
+  "customer_name": "Demo Clinic - Patient C",
+  "customer_type": "Company",
+  "doctype": "Customer",
+  "name": "Demo Clinic - Patient C"
+ }
+]

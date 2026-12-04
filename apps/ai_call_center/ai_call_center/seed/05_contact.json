@@ -1,0 +1,114 @@
+[
+ {
+  "doctype": "Contact",
+  "email_id": "alex.rivera@example.test",
+  "email_ids": [
+   {
+    "email_id": "alex.rivera@example.test",
+    "is_primary": 1
+   }
+  ],
+  "first_name": "Alex",
+  "last_name": "Rivera",
+  "links": [
+   {
+    "link_doctype": "Customer",
+    "link_name": "Demo Clinic - Patient A"
+   }
+  ],
+  "mobile_no": "+1-555-0101",
+  "name": "Alex Rivera",
+  "phone": "+1-555-0101",
+  "phone_nos": [
+   {
+    "is_primary_mobile_no": 1,
+    "is_primary_phone": 1,
+    "phone": "+1-555-0101"
+   }
+  ]
+ },
+ {
+  "doctype": "Contact",
+  "email_id": "jordan.lee@example.test",
+  "email_ids": [
+   {
+    "email_id": "jordan.lee@example.test",
+    "is_primary": 1
+   }
+  ],
+  "first_name": "Jordan",
+  "last_name": "Lee",
+  "links": [
+   {
+    "link_doctype": "Customer",
+    "link_name": "Demo Clinic - Patient B"
+   }
+  ],
+  "mobile_no": "+1-555-0102",
+  "name": "Jordan Lee",
+  "phone": "+1-555-0102",
+  "phone_nos": [
+   {
+    "is_primary_mobile_no": 1,
+    "is_primary_phone": 1,
+    "phone": "+1-555-0102"
+   }
+  ]
+ },
+ {
+  "doctype": "Contact",
+  "email_id": "sam.patel@example.test",
+  "email_ids": [
+   {
+    "email_id": "sam.patel@example.test",
+    "is_primary": 1
+   }
+  ],
+  "first_name": "Sam",
+  "last_name": "Patel",
+  "links": [
+   {
+    "link_doctype": "Customer",
+    "link_name": "Demo Clinic - Patient C"
+   }
+  ],
+  "mobile_no": "+1-555-0103",
+  "name": "Sam Patel",
+  "phone": "+1-555-0103",
+  "phone_nos": [
+   {
+    "is_primary_mobile_no": 1,
+    "is_primary_phone": 1,
+    "phone": "+1-555-0103"
+   }
+  ]
+ },
+ {
+  "doctype": "Contact",
+  "email_id": "casey.kim@example.test",
+  "email_ids": [
+   {
+    "email_id": "casey.kim@example.test",
+    "is_primary": 1
+   }
+  ],
+  "first_name": "Casey",
+  "last_name": "Kim",
+  "links": [
+   {
+    "link_doctype": "Customer",
+    "link_name": "Demo Clinic - Patient C"
+   }
+  ],
+  "mobile_no": "+1-555-0104",
+  "name": "Casey Kim",
+  "phone": "+1-555-0104",
+  "phone_nos": [
+   {
+    "is_primary_mobile_no": 1,
+    "is_primary_phone": 1,
+    "phone": "+1-555-0104"
+   }
+  ]
+ }
+]

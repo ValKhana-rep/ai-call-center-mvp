@@ -1,0 +1,104 @@
+{
+ "actions": [],
+ "creation": "2026-11-30 18:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 0,
+ "engine": "InnoDB",
+ "field_order": [
+  "event_id",
+  "event_type",
+  "schema_version",
+  "occurred_at",
+  "correlation_id",
+  "entity_type",
+  "entity_id",
+  "metadata",
+  "delivery_status"
+ ],
+ "fields": [
+  {
+   "description": "Unique, deterministic per (operation, event_type).",
+   "fieldname": "event_id",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Event ID",
+   "permlevel": 1,
+   "read_only": 1,
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "event_type",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Event Type",
+   "options": "ticket.created\nticket.updated\nticket.assigned\nticket.escalated\nticket.resolved\nappointment.booked\nappointment.changed\nappointment.cancelled\ncustomer.updated\ninteraction.completed\ncallback.requested\nfollowup.requested",
+   "permlevel": 1,
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "default": "1",
+   "fieldname": "schema_version",
+   "fieldtype": "Int",
+   "label": "Schema Version",
+   "permlevel": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "occurred_at",
+   "fieldtype": "Datetime",
+   "label": "Occurred At",
+   "permlevel": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "correlation_id",
+   "fieldtype": "Data",
+   "label": "Correlation ID",
+   "permlevel": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "entity_type",
+   "fieldtype": "Data",
+   "label": "Entity Type",
+   "permlevel": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "entity_id",
+   "fieldtype": "Data",
+   "label": "Entity ID",
+   "permlevel": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "metadata",
+   "fieldtype": "JSON",
+   "label": "Metadata",
+   "permlevel": 1,
+   "read_only": 1
+  },
+  {
+   "default": "pending",
+   "fieldname": "delivery_status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Delivery Status",
+   "options": "pending\nleased\naccepted\ndelivered\nretry_wait\nunknown\ndead_letter",
+   "permlevel": 1
+  }
+ ],
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-02 19:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "AI Call Center",
+ "name": "AI Operation Event",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

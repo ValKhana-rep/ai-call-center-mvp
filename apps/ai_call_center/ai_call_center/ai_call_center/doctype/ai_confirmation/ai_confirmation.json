@@ -1,0 +1,223 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-01 12:00:00.000000",
+ "description": "Single-use customer confirmation of an exact proposed booking action (docs/12 \u00a72, \u00a73; BOOK-03). Written only by ai_call_center.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "principal_id",
+  "session",
+  "contact",
+  "customer",
+  "action",
+  "action_section",
+  "service_code",
+  "slot_id",
+  "resource_id",
+  "slot_starts_at",
+  "slot_ends_at",
+  "target_doctype",
+  "target_name",
+  "version",
+  "canonical_hash",
+  "token_hash",
+  "proposal_operation",
+  "state_section",
+  "status",
+  "expires_at",
+  "confirmed_by",
+  "confirmed_at",
+  "consumed_at",
+  "consumed_by_operation",
+  "revoked_at",
+  "revoke_reason"
+ ],
+ "fields": [
+  {
+   "description": "Server-derived Frappe principal that proposed the action (frappe.session.user at insert, never request input).",
+   "fieldname": "principal_id",
+   "fieldtype": "Data",
+   "label": "Principal ID",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "description": "AI Session name snapshot (not a Link).",
+   "fieldname": "session",
+   "fieldtype": "Data",
+   "label": "Session",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "Verified Contact name snapshot bound to the session at proposal time.",
+   "fieldname": "contact",
+   "fieldtype": "Data",
+   "label": "Contact",
+   "reqd": 1
+  },
+  {
+   "description": "Customer name snapshot of the verified Contact (may be empty).",
+   "fieldname": "customer",
+   "fieldtype": "Data",
+   "label": "Customer"
+  },
+  {
+   "fieldname": "action",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Action",
+   "options": "book\nreschedule\ncancel",
+   "reqd": 1
+  },
+  {
+   "fieldname": "action_section",
+   "fieldtype": "Section Break",
+   "label": "Proposed Action"
+  },
+  {
+   "fieldname": "service_code",
+   "fieldtype": "Data",
+   "label": "Service Code"
+  },
+  {
+   "fieldname": "slot_id",
+   "fieldtype": "Data",
+   "label": "Slot ID"
+  },
+  {
+   "fieldname": "resource_id",
+   "fieldtype": "Data",
+   "label": "Resource ID"
+  },
+  {
+   "description": "Normalised UTC RFC3339 (YYYY-MM-DDTHH:MM:SSZ).",
+   "fieldname": "slot_starts_at",
+   "fieldtype": "Data",
+   "label": "Slot Starts At"
+  },
+  {
+   "description": "Normalised UTC RFC3339 (YYYY-MM-DDTHH:MM:SSZ).",
+   "fieldname": "slot_ends_at",
+   "fieldtype": "Data",
+   "label": "Slot Ends At"
+  },
+  {
+   "fieldname": "target_doctype",
+   "fieldtype": "Data",
+   "label": "Target DocType"
+  },
+  {
+   "fieldname": "target_name",
+   "fieldtype": "Data",
+   "label": "Target Name"
+  },
+  {
+   "description": "Normalised expected_version (modified) of the target appointment for reschedule/cancel.",
+   "fieldname": "version",
+   "fieldtype": "Data",
+   "label": "Expected Version"
+  },
+  {
+   "description": "journal.request_fingerprint of the canonical proposed action (docs/12 \u00a73 'BOOK-03 confirmation library').",
+   "fieldname": "canonical_hash",
+   "fieldtype": "Data",
+   "label": "Canonical Hash",
+   "reqd": 1
+  },
+  {
+   "description": "sha256 of the confirmation token; the token itself is never stored.",
+   "fieldname": "token_hash",
+   "fieldtype": "Data",
+   "label": "Token Hash",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "description": "AI Operation name snapshot of the proposing request (if any).",
+   "fieldname": "proposal_operation",
+   "fieldtype": "Data",
+   "label": "Proposal Operation"
+  },
+  {
+   "fieldname": "state_section",
+   "fieldtype": "Section Break",
+   "label": "State"
+  },
+  {
+   "default": "pending",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "pending\nconfirmed\nconsumed\nexpired\nrevoked",
+   "search_index": 1
+  },
+  {
+   "fieldname": "expires_at",
+   "fieldtype": "Datetime",
+   "label": "Expires At",
+   "reqd": 1
+  },
+  {
+   "description": "Trusted-runtime principal that recorded the customer's assent.",
+   "fieldname": "confirmed_by",
+   "fieldtype": "Data",
+   "label": "Confirmed By"
+  },
+  {
+   "fieldname": "confirmed_at",
+   "fieldtype": "Datetime",
+   "label": "Confirmed At"
+  },
+  {
+   "fieldname": "consumed_at",
+   "fieldtype": "Datetime",
+   "label": "Consumed At"
+  },
+  {
+   "description": "AI Operation name snapshot that consumed this confirmation.",
+   "fieldname": "consumed_by_operation",
+   "fieldtype": "Data",
+   "label": "Consumed By Operation"
+  },
+  {
+   "fieldname": "revoked_at",
+   "fieldtype": "Datetime",
+   "label": "Revoked At"
+  },
+  {
+   "fieldname": "revoke_reason",
+   "fieldtype": "Data",
+   "label": "Revoke Reason"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-01 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "AI Call Center",
+ "name": "AI Confirmation",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 0,
+   "delete": 0,
+   "email": 0,
+   "export": 0,
+   "print": 0,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 0,
+   "write": 0
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}

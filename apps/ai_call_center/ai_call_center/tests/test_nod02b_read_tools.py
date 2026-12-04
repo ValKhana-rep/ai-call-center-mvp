@@ -1,0 +1,1335 @@
+"""NOD-02b tests: the Nod read tools (document 12 §2.2 "NOD-02b closed acceptance list").
+
+Test ids R1-R23 map to that list. Every request is real HTTP through Frappe's WSGI application
+(``tests/support.http``) with API-key auth of synthetic users, exactly as Nod calls the site. Expected
+values are literals from document 12, not production constants.
+
+Isolation: users come from :class:`support.Residue` (prefix ``fnd02``, residue-checked; their audit
+rows are deleted there); the committed HD Teams, HD Agents, HD Tickets and their side rows
+(Assignment Rules, ToDos, Contacts, Communications, DocShares) carry the prefix ``nod02b`` or
+reference such a ticket and are deleted in cleanup; HD Settings changed by a test are restored, and an
+``AI Automation`` role created only for the test is removed. ``scripts/ci_frappe_site_checks.py
+residue`` asserts zero leftovers.
+
+Fixture rules that keep this module from hurting itself or the rest of the test process (the CI site
+has no built assets and no outgoing Email Account):
+
+* Fixture users get ``Notification Settings.enable_email_notifications = 0`` (:class:`QuietResidue`). The
+  team's Helpdesk assignment rule still assigns and the in-app Notification Log is still written, but no
+  assignment e-mail is rendered. ``frappe.flags.mute_emails`` is no substitute: it makes
+  ``EmailAccount.find_outgoing`` return a dummy account instead of raising ``OutgoingEmailError``, which
+  sends Frappe on to render the e-mail HTML (``email.bundle.css``; ``get_assets_json()`` is ``None``).
+* ``find_outgoing`` memoizes that dummy in ``frappe.local.outgoing_email_account``, and the test thread's
+  ``frappe.local`` lives for the whole test process, so the memo is dropped after every test (it otherwise
+  broke later in-process Appointment inserts of other modules, e.g. ``test_mis`` and ``test_api``).
+* SEC-02d revokes a user's API key and secret after a commit that changes the role set; ``make_agent``
+  changes it, so it issues the key again.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+from unittest import mock
+
+import frappe
+import frappe.share
+from frappe.core.doctype.user.user import generate_keys
+from frappe.desk.doctype.notification_settings.notification_settings import create_notification_settings
+from frappe.tests.utils import FrappeTestCase
+from frappe.utils import add_to_date, now_datetime
+
+from ai_call_center import boundary, nod_access, ticket_guard
+from ai_call_center.api import management_read
+from ai_call_center.tests.support import Principal, Residue, error_type, http
+
+PREFIX = "nod02b"
+DETAIL = "ai_call_center.api.management_read.ticket_detail"
+DETAIL_PATH = f"/api/method/{DETAIL}"
+SEARCH_PATH = "/api/method/ai_call_center.api.kb.search_kb"
+REPORT_RUN = "/api/method/frappe.desk.query_report.run"
+QUEUE = "AI Team Queue"
+KPIS = "AI Operations KPIs"
+STAFFING = "AI Staffing Suggestion"
+SUPERVISOR = "AI Team Supervisor"
+MANAGER = "AI Operations Manager"
+AUTOMATION = "AI Automation"
+OPEN = {"status_category": "Open"}
+KPI_WINDOW = {"from_date": "2001-01-08", "to_date": "2001-01-15", "grouping": "total"}
+STAFFING_FILTERS = {"to_date": "2001-01-15"}
+PROTECTED = ("raised_by", "contact", "customer")
+# document 12 §2.2: exact ticket_detail data keys and AI Team Queue columns.
+DETAIL_KEYS = {
+	"ticket_id",
+	"subject",
+	"status",
+	"status_category",
+	"priority",
+	"ticket_type",
+	"team",
+	"response_by",
+	"resolution_by",
+	"first_responded_on",
+	"resolution_date",
+	"assigned_to",
+	"created",
+	"version",
+	"as_of",
+}
+QUEUE_COLUMNS = [
+	"ticket",
+	"subject",
+	"status",
+	"status_category",
+	"priority",
+	"ticket_type",
+	"team",
+	"response_by",
+	"resolution_by",
+	"modified",
+]
+# What a Nod-only supervisor's key gets on each native read path (``native_calls`` labels). Single-document
+# reads run ``doc.check_permission("read")`` (frappe/api/v1.py, v2.py, client.get; Communication defers to
+# the ticket), which raises PermissionError = HTTP 403 (frappe/exceptions.py). List-like reads go through
+# the ``1=0`` permission_query_condition: 200 with no rows (frappe/model/db_query.py), except v2
+# ``/api/v2/document`` (frappe/database/query.py field permission check), which refuses a level-9 field in
+# the select list with PermissionError = 403. The Helpdesk methods end in a Frappe exception when the
+# ticket read check fails: PermissionError 403, DoesNotExistError 404 or ValidationError 417.
+NATIVE_DOC_READS = ("v1 get", "v2 get", "client.get", "communication")
+NATIVE_HELPDESK = ("helpdesk get_ticket_contact", "helpdesk get_one")
+PERM_KEYS = (
+	"role",
+	"permlevel",
+	"if_owner",
+	"select",
+	"read",
+	"write",
+	"create",
+	"delete",
+	"submit",
+	"cancel",
+	"amend",
+	"report",
+	"export",
+	"import",
+	"share",
+	"print",
+	"email",
+)
+
+
+def tag(label: str) -> str:
+	return f"{PREFIX}-{label}-{frappe.generate_hash(length=8)}"
+
+
+def perm_rows(doctype: str) -> list[tuple]:
+	rows = frappe.get_all(doctype, filters={"parent": "HD Ticket"}, fields=list(PERM_KEYS))
+	return sorted(tuple(r[k] if k == "role" else int(r[k] or 0) for k in PERM_KEYS) for r in rows)
+
+
+class QuietResidue(Residue):
+	"""``Residue`` whose users never get an e-mail from Frappe's notification machinery.
+
+	``User.after_insert`` creates the user's ``Notification Settings`` (e-mail on). Assigning a ticket
+	creates an Assignment ``Notification Log``, whose ``after_insert`` e-mails the assignee when
+	``enable_email_notifications`` is on. Turning only that switch off keeps assignment itself, the
+	``ToDo``, the ``DocShare`` rules and the in-app log exactly as in production."""
+
+	def user(self, label: str, roles: list[str], **kwargs: Any) -> Principal:
+		principal = super().user(label, roles, **kwargs)
+		create_notification_settings(principal.user)  # idempotent; User.after_insert already made it
+		frappe.db.set_value("Notification Settings", principal.user, "enable_email_notifications", 0)
+		frappe.db.commit()
+		return principal
+
+
+class Nod02bTestCase(FrappeTestCase):
+	def setUp(self) -> None:
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		nod_access.apply()  # what after_install / after_migrate run (idempotent)
+		self.residue = QuietResidue()
+		self.addCleanup(self.residue.cleanup)
+		self.addCleanup(self.drop_outgoing_account_cache)
+		self.tickets: list[str] = []
+		self.teams: list[str] = []
+		self.agents: list[str] = []
+		self.emails: list[str] = []
+		self.created_roles: list[str] = []
+		self.addCleanup(self.cleanup_records)
+
+	# --- fixtures (committed, removed in cleanup_records) --------------------------------------
+
+	def team(self, members: list[str], *, ignore_restrictions: int = 0) -> str:
+		if not members:  # HD Team.users is mandatory and its assignment rule needs a member
+			members = [self.residue.user("member", ["Agent"], keys=False).user]
+		doc = frappe.get_doc(
+			{
+				"doctype": "HD Team",
+				"team_name": tag("team"),
+				"ignore_restrictions": ignore_restrictions,
+				"users": [{"user": m} for m in members],
+			}
+		).insert(ignore_permissions=True)
+		self.teams.append(doc.name)
+		frappe.db.commit()
+		return doc.name
+
+	@staticmethod
+	def drop_outgoing_account_cache() -> None:
+		"""``EmailAccount.find_outgoing`` memoizes its result in ``frappe.local.outgoing_email_account``;
+		never leave one (a dummy account, if an e-mail slipped through) in the process-long test thread."""
+		frappe.local.outgoing_email_account = {}
+
+	def make_agent(self, principal: Principal, *, keep_agent_role: bool) -> None:
+		"""An active HD Agent record. Helpdesk adds the ``Agent`` role on insert (hd_agent.py
+		``set_user_roles``); a Nod-only supervisor is provisioned without it.
+
+		Both role changes are an authorization change for SEC-02d (``staff_sessions``), which clears the
+		user's API key and secret after the commit. The principal's credentials are issued again here
+		when that happened, so its requests authenticate (a revoked key answers 401, never the response
+		under test)."""
+		user = principal.user
+		frappe.get_doc({"doctype": "HD Agent", "user": user, "agent_name": user, "is_active": 1}).insert(
+			ignore_permissions=True
+		)
+		self.agents.append(user)
+		if not keep_agent_role:
+			frappe.get_doc("User", user).remove_roles("Agent")
+		self.reissue_credentials(principal)
+
+	def reissue_credentials(self, principal: Principal) -> None:
+		"""Commit the pending role change and give ``principal`` working credentials again if SEC-02d
+		(``staff_sessions._user_change`` -> ``_revoke_api_key``) cleared them. Every test step that changes a
+		principal's role set and is followed by an HTTP call from that principal goes through here: a revoked
+		key answers 401 ``unauthenticated``, never the response under test."""
+		user = principal.user
+		frappe.db.commit()  # SEC-02d revocation runs in this commit's after-commit hook
+		frappe.db.rollback()  # fresh snapshot: read what the hook committed
+		secret = {"doctype": "User", "name": user, "fieldname": "api_secret"}
+		revoked = not (frappe.db.get_value("User", user, "api_key") and frappe.db.exists("__Auth", secret))
+		if principal.api_key and revoked:
+			principal.api_secret = generate_keys(user)["api_secret"]  # a new key too: the old one was cleared
+			principal.api_key = frappe.db.get_value("User", user, "api_key")
+			frappe.db.commit()
+
+	def supervisor(self, label: str = "sup", extra_roles: tuple[str, ...] = ()) -> Principal:
+		principal = self.residue.user(label, [SUPERVISOR, *extra_roles])
+		self.make_agent(principal, keep_agent_role="Agent" in extra_roles)
+		return principal
+
+	def ensure_role(self, role: str) -> None:
+		if not frappe.db.exists("Role", role):
+			frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 0}).insert(
+				ignore_permissions=True
+			)
+			self.created_roles.append(role)
+			frappe.db.commit()
+
+	def ticket(self, team: str | None) -> dict[str, str]:
+		raised_by = f"{tag('cust')}@example.test"
+		secret = tag("secret-text")
+		self.emails.append(raised_by)
+		previous = frappe.flags.mute_emails
+		frappe.flags.mute_emails = True
+		try:
+			doc = frappe.get_doc(
+				{
+					"doctype": "HD Ticket",
+					"subject": tag("subject"),
+					"description": f"Synthetic NOD-02b fixture {secret}",
+					"raised_by": raised_by,
+					"agent_group": team,
+				}
+			).insert(ignore_permissions=True)
+			self.tickets.append(doc.name)
+			frappe.db.commit()  # queued mail is sent after commit; keep it muted until then
+		finally:
+			frappe.flags.mute_emails = previous
+		return {"name": doc.name, "raised_by": raised_by, "secret": secret, "subject": doc.subject}
+
+	def set_hd_settings(self, restrict: int, without_team: int = 0) -> None:
+		fields = ("restrict_tickets_by_agent_group", "do_not_restrict_tickets_without_an_agent_group")
+		before = {f: frappe.db.get_single_value("HD Settings", f) for f in fields}
+
+		def restore() -> None:
+			frappe.db.rollback()
+			for f, v in before.items():
+				frappe.db.set_single_value("HD Settings", f, v)
+			frappe.db.commit()
+
+		self.addCleanup(restore)
+		frappe.db.set_single_value("HD Settings", fields[0], restrict)
+		frappe.db.set_single_value("HD Settings", fields[1], without_team)
+		frappe.db.commit()
+
+	def cleanup_records(self) -> None:
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		names = tuple(self.tickets) or ("",)
+		frappe.db.delete("ToDo", {"reference_type": "HD Ticket", "reference_name": ["in", names]})
+		# assignment notifications (in-app rows; their e-mail is off): by ticket, and by fixture recipient
+		frappe.db.delete("Notification Log", {"document_type": "HD Ticket", "document_name": ["in", names]})
+		frappe.db.delete("Notification Log", {"for_user": ["in", tuple(self.residue.users) or ("",)]})
+		frappe.db.delete("Communication", {"reference_doctype": "HD Ticket", "reference_name": ["in", names]})
+		frappe.db.delete("DocShare", {"share_doctype": "HD Ticket", "share_name": ["in", names]})
+		for name in self.tickets:
+			if frappe.db.exists("HD Ticket", name):
+				frappe.delete_doc(
+					"HD Ticket", name, ignore_permissions=True, force=True, delete_permanently=True
+				)
+		for email in self.emails:
+			for contact in frappe.get_all("Contact", filters={"email_id": email}, pluck="name"):
+				frappe.delete_doc(
+					"Contact", contact, ignore_permissions=True, force=True, delete_permanently=True
+				)
+		for team in self.teams:
+			rule = frappe.db.get_value("HD Team", team, "assignment_rule")
+			frappe.delete_doc("HD Team", team, ignore_permissions=True, force=True, delete_permanently=True)
+			if rule and frappe.db.exists("Assignment Rule", rule):
+				frappe.delete_doc("Assignment Rule", rule, ignore_permissions=True, force=True)
+		for agent in self.agents:
+			if frappe.db.exists("HD Agent", agent):
+				frappe.delete_doc(
+					"HD Agent", agent, ignore_permissions=True, force=True, delete_permanently=True
+				)
+		for role in self.created_roles:
+			frappe.db.delete("Has Role", {"role": role})
+			frappe.delete_doc("Role", role, ignore_permissions=True, force=True)
+		frappe.db.commit()
+
+	# --- calls -----------------------------------------------------------------------------------
+
+	def detail(self, principal: Principal | None, ticket_id: str, label: str = "d") -> tuple[Any, str]:
+		corr = self.residue.correlation(label)
+		headers = {**(principal.auth if principal else {}), **corr}
+		response = http("GET", DETAIL_PATH, headers=headers, query={"ticket_id": ticket_id})
+		return response, corr["X-Correlation-ID"]
+
+	def report(self, principal: Principal | None, name: str, filters: dict) -> Any:
+		return http(
+			"GET",
+			REPORT_RUN,
+			headers=principal.auth if principal else {},
+			query={"report_name": name, "filters": json.dumps(filters)},
+		)
+
+	def queue_tickets(self, principal: Principal, filters: dict | None = None) -> set[str]:
+		response = self.report(principal, QUEUE, filters or OPEN)
+		self.assertEqual(response.status, 200, response.body)
+		return {row["ticket"] for row in response.message["result"]}
+
+	def native_calls(self, ticket: dict[str, str]) -> dict[str, tuple[str, dict | None]]:
+		name = ticket["name"]
+		fields = json.dumps(["name", "subject", "description", *PROTECTED])
+		filters = json.dumps([["HD Ticket", "name", "=", name]])
+		listing = {"doctype": "HD Ticket", "fields": fields, "filters": filters}
+		return {
+			"v1 get": (f"/api/resource/HD Ticket/{name}", None),
+			"v1 list": ("/api/resource/HD Ticket", {"fields": fields, "filters": filters}),
+			"v2 get": (f"/api/v2/document/HD Ticket/{name}", None),
+			"v2 list": ("/api/v2/document/HD Ticket", {"fields": fields, "filters": filters}),
+			"client.get": ("/api/method/frappe.client.get", {"doctype": "HD Ticket", "name": name}),
+			"client.get_list": ("/api/method/frappe.client.get_list", listing),
+			"client.get_value": (
+				"/api/method/frappe.client.get_value",
+				{"doctype": "HD Ticket", "fieldname": json.dumps(list(PROTECTED)), "filters": filters},
+			),
+			"reportview": ("/api/method/frappe.desk.reportview.get", listing),
+			"helpdesk get_ticket_contact": (
+				"/api/method/helpdesk.helpdesk.doctype.hd_ticket.api.get_ticket_contact",
+				{"ticket": name},
+			),
+			"helpdesk get_one": (
+				"/api/method/helpdesk.helpdesk.doctype.hd_ticket.api.get_one",
+				{"name": name},
+			),
+		}
+
+	def assertNoLeak(self, response: Any, ticket: dict[str, str], *, subject: bool = False) -> None:
+		text = json.dumps(response.body, default=str)
+		self.assertNotIn(ticket["raised_by"], text)
+		self.assertNotIn(ticket["secret"], text)
+		if subject:
+			self.assertNotIn(ticket["subject"], text)
+
+	@staticmethod
+	def native_rows(body: Any) -> Any:
+		"""The row payload of a successful native list/value response (``data``, ``message``, or the
+		``values`` of a compressed report view); falsy when no row came back."""
+		payload = body.get("data", body.get("message")) if isinstance(body, dict) else body
+		if isinstance(payload, dict) and "values" in payload:
+			payload = payload["values"]
+		return payload
+
+	def assertNativeNothing(self, response: Any, label: str) -> None:
+		"""A native read by the authenticated Nod-only supervisor ends in the documented denial or an
+		empty result - never in 401 (a key that did not authenticate proves nothing about the lock)."""
+		self.assertNotEqual(response.status, 401, response.body)
+		if label in NATIVE_DOC_READS:
+			self.assertEqual(response.status, 403, response.body)
+		elif label in NATIVE_HELPDESK:
+			self.assertIn(response.status, (403, 404, 417), response.body)
+		elif response.status == 200:
+			self.assertFalse(self.native_rows(response.body), response.body)
+		else:
+			self.assertEqual(response.status, 403, response.body)
+
+	@staticmethod
+	def response_shape(response: Any) -> tuple:
+		"""What a client can observe of a refusal or an empty result: status, Frappe error type, the
+		envelope's keys and (on 200) the row payload. Values that echo the request are not part of it."""
+		body = response.body
+		keys = tuple(sorted(body)) if isinstance(body, dict) else type(body).__name__
+		rows = json.dumps(Nod02bTestCase.native_rows(body), default=str) if response.status == 200 else None
+		return (response.status, error_type(body), keys, rows)
+
+	def assertNotFound(self, response: Any) -> None:
+		self.assertEqual(response.status, 404, response.body)
+		self.assertEqual(set(response.body), {"message"}, response.body)
+		self.assertEqual(response.message["code"], "not_found", response.body)
+
+
+class TestSetup(Nod02bTestCase):
+	def test_r1_custom_docperms_keep_standard_rows_and_mirror_level_9(self) -> None:
+		"""R1: every standard HD Ticket DocPerm row exists unchanged as a Custom DocPerm row; every
+		level-7 reader holds the same read/write at level 9; AI Team Supervisor holds exactly level 0
+		read+report and level 7 read; AI Operations Manager holds nothing; the fields are at level 9."""
+		custom = set(perm_rows("Custom DocPerm"))
+		for row in perm_rows("DocPerm"):
+			self.assertIn(row, custom, row)  # native staff/customer permissions unchanged
+		rows = frappe.get_all("Custom DocPerm", filters={"parent": "HD Ticket"}, fields=list(PERM_KEYS))
+		by_key = {(r.role, r.permlevel, r.if_owner): r for r in rows}
+		for (role, level, if_owner), row in by_key.items():
+			if level == 7 and row.read and role not in (SUPERVISOR, MANAGER):
+				mirror = by_key.get((role, 9, if_owner))
+				self.assertIsNotNone(mirror, role)
+				self.assertEqual((mirror.read, mirror.write), (1, row.write), role)
+		sup = {r.permlevel: r for r in rows if r.role == SUPERVISOR}
+		self.assertEqual(set(sup), {0, 7})
+		self.assertEqual((sup[0].read, sup[0].report, sup[7].read), (1, 1, 1))
+		for level, row in sup.items():
+			for ptype in ("write", "create", "delete", "export", "print", "email", "share", "import"):
+				self.assertEqual(row.get(ptype), 0, (level, ptype))
+		self.assertFalse([r for r in rows if r.role == MANAGER])
+		meta = frappe.get_meta("HD Ticket")
+		for fieldname in PROTECTED:
+			self.assertEqual(meta.get_field(fieldname).permlevel, 9, fieldname)
+
+	def test_r2_protection_survives_second_migrate_and_seed(self) -> None:
+		"""R2: re-importing the standard HD Ticket DocType (what migrate does) and re-running the setup
+		twice changes nothing: Custom DocPerm rows and Property Setters identical, fields at level 9."""
+
+		def setters() -> list[tuple]:
+			rows = frappe.get_all(
+				"Property Setter",
+				filters={"doc_type": "HD Ticket", "property": "permlevel"},
+				fields=["field_name", "value"],
+			)
+			return sorted((r.field_name, r.value) for r in rows)
+
+		perms_before, setters_before = perm_rows("Custom DocPerm"), setters()
+		frappe.reload_doc("helpdesk", "doctype", "hd_ticket", force=True)
+		nod_access.apply()
+		nod_access.apply()
+		frappe.clear_cache(doctype="HD Ticket")
+		self.assertEqual(perm_rows("Custom DocPerm"), perms_before)
+		self.assertEqual(setters(), setters_before)
+		self.assertEqual({f: v for f, v in setters() if f in PROTECTED}, dict.fromkeys(PROTECTED, "9"))
+		meta = frappe.get_meta("HD Ticket")
+		for fieldname in PROTECTED:
+			self.assertEqual(meta.get_field(fieldname).permlevel, 9, fieldname)
+
+	def test_r3_native_agent_still_reads_and_writes_protected_fields(self) -> None:
+		"""R3: a working Helpdesk agent keeps read and write on the moved fields (native behaviour)."""
+		team = self.team([])
+		agent = self.residue.user("agent", ["Agent"])
+		self.make_agent(agent, keep_agent_role=True)
+		ticket = self.ticket(team)
+		meta = frappe.get_meta("HD Ticket")
+		self.assertIn(9, meta.get_permlevel_access("read", user=agent.user))
+		self.assertIn(9, meta.get_permlevel_access("write", user=agent.user))
+		response = http("GET", f"/api/resource/HD Ticket/{ticket['name']}", headers=agent.auth)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(response.body["data"]["raised_by"], ticket["raised_by"])
+
+
+class TestTicketDetail(Nod02bTestCase):
+	def test_r4_own_team_ticket_sanitized_and_nothing_written(self) -> None:
+		"""R4: a Nod-only supervisor reads an own-team ticket: exact data keys, no protected field or
+		ticket text, no AI Operation and no audit row on success."""
+		sup = self.supervisor()
+		team = self.team([sup.user])
+		ticket = self.ticket(team)
+		operations = frappe.db.count("AI Operation")
+		response, corr = self.detail(sup, ticket["name"])
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(response.message["status"], "ok")
+		data = response.message["data"]
+		self.assertEqual(set(data), DETAIL_KEYS)
+		self.assertEqual(
+			(data["ticket_id"], data["team"], data["subject"]), (ticket["name"], team, ticket["subject"])
+		)
+		self.assertNoLeak(response, ticket)
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.count("AI Operation"), operations)
+		self.assertEqual(self.residue.audit_by_correlation(corr), [])
+
+	def test_r5_other_team_and_missing_ticket_are_indistinguishable(self) -> None:
+		"""R5 (E2E-16, no existence leak): another team's ticket and a non-existent id both answer
+		404 not_found with the same envelope keys; each refusal leaves one durable audit row."""
+		sup = self.supervisor()
+		self.team([sup.user])
+		other = self.ticket(self.team([]))
+		for ticket_id in (other["name"], tag("missing")):
+			response, corr = self.detail(sup, ticket_id)
+			self.assertNotFound(response)
+			self.assertNoLeak(response, other, subject=True)
+			rows = self.residue.audit_by_correlation(corr)
+			self.assertEqual(
+				[(r.result_code, r.action, r.actor) for r in rows], [("not_found", DETAIL, sup.user)]
+			)
+
+	def test_r6_helpdesk_settings_and_ignore_restrictions_do_not_widen_scope(self) -> None:
+		"""R6: with Helpdesk's team restriction off, and on but with the supervisor's team flagged
+		ignore_restrictions, another team's ticket and a team-less ticket stay out of scope for both
+		ticket_detail and the team queue."""
+		sup = self.supervisor()
+		own = self.team([sup.user], ignore_restrictions=1)
+		other = self.ticket(self.team([]))
+		teamless = self.ticket(None)
+		mine = self.ticket(own)
+		for restrict in (0, 1):
+			self.set_hd_settings(restrict, without_team=1)
+			for ticket in (other, teamless):
+				response, _ = self.detail(sup, ticket["name"], f"r6-{restrict}")
+				self.assertNotFound(response)
+			response, _ = self.detail(sup, mine["name"], f"r6-own-{restrict}")
+			self.assertEqual(response.status, 200, response.body)
+			self.assertEqual(self.queue_tickets(sup), {mine["name"]})
+
+	def test_r7_refused_principals(self) -> None:
+		"""R7: AI Receptionist, AI Trusted Runtime, AI Automation and role-less users
+		are refused by the allow-list (403 forbidden role_missing), Guest 401; each refusal is audited.
+		A supervisor who also holds a working Helpdesk role (reads the protected fields natively) is
+		refused as not a Nod record reader."""
+		ticket = self.ticket(self.team([]))
+		self.ensure_role(AUTOMATION)
+		for label, roles in (
+			("rec", ["AI Receptionist"]),
+			("trusted", ["AI Trusted Runtime"]),
+			("auto", [AUTOMATION]),
+			("none", []),
+		):
+			principal = self.residue.user(label, roles)
+			response, corr = self.detail(principal, ticket["name"], label)
+			self.assertEqual(response.status, 403, response.body)
+			self.assertEqual(response.message["code"], "forbidden")
+			self.assertNoLeak(response, ticket, subject=True)
+			rows = self.residue.audit_by_correlation(corr)
+			self.assertEqual([(r.result_code, r.reason) for r in rows], [("forbidden", "role_missing")])
+		response, corr = self.detail(None, ticket["name"], "guest")
+		self.assertEqual(response.status, 401, response.body)
+		self.assertEqual(len(self.residue.audit_by_correlation(corr)), 1)
+		dual = self.supervisor("dual", ("Agent",))
+		response, corr = self.detail(dual, ticket["name"], "dual")
+		self.assertEqual(response.status, 403, response.body)
+		self.assertNoLeak(response, ticket, subject=True)
+		rows = self.residue.audit_by_correlation(corr)
+		self.assertEqual([r.reason for r in rows], ["nod_principal_reads_protected_fields"])
+
+	def test_r8_manager_without_ticket_permission_gets_not_found(self) -> None:
+		"""R8: an AI Operations Manager without HD Ticket permission may call, but every ticket reads
+		as not_found (individual records only as explicitly authorized)."""
+		manager = self.residue.user("mgr", [MANAGER])
+		ticket = self.ticket(self.team([]))
+		response, _ = self.detail(manager, ticket["name"])
+		self.assertNotFound(response)
+		self.assertNoLeak(response, ticket, subject=True)
+
+	def test_r28_explicit_shares_do_not_widen_ticket_detail_scope(self) -> None:
+		"""R28 (OC-18, R10): a DocShare satisfies Frappe's permission check, but ``ticket_detail`` keeps its
+		own Nod scope. A supervisor shared ANOTHER team's ticket gets not_found; an AI Operations Manager
+		shared a ticket (own-team or not) gets not_found. Controls: the supervisor still reads its own-team
+		ticket (200) and the manager's key authenticates (KPI report 200); both shares are effective natively
+		(200 on REST v1), so the refusal is the tool's scope and not a missing share or a 401."""
+		sup = self.supervisor()
+		manager = self.residue.user("mgr", [MANAGER])
+		own = self.ticket(self.team([sup.user]))
+		other = self.ticket(self.team([]))
+		control, _ = self.detail(sup, own["name"], "r28-control")
+		self.assertEqual(control.status, 200, control.body)
+		self.assertEqual(control.message["data"]["ticket_id"], own["name"])
+		self.assertEqual(self.report(manager, KPIS, KPI_WINDOW).status, 200)
+		for principal, ticket in ((sup, other), (manager, other), (manager, own)):
+			frappe.share.add_docshare(
+				"HD Ticket", ticket["name"], principal.user, read=1, flags={"ignore_share_permission": True}
+			)
+		frappe.db.commit()
+		for principal, ticket in ((sup, other), (manager, other), (manager, own)):
+			native = http("GET", f"/api/resource/HD Ticket/{ticket['name']}", headers=principal.auth)
+			self.assertEqual(native.status, 200, native.body)  # the share is effective natively
+			response, corr = self.detail(principal, ticket["name"], "r28")
+			with self.subTest(user=principal.user, ticket=ticket["name"]):
+				self.assertNotFound(response)
+				self.assertNoLeak(response, ticket, subject=True)
+				rows = self.residue.audit_by_correlation(corr)
+				self.assertEqual(
+					[(r.result_code, r.action, r.actor) for r in rows],
+					[("not_found", DETAIL, principal.user)],
+				)
+		again, _ = self.detail(sup, own["name"], "r28-again")  # the other team's share changed nothing here
+		self.assertEqual(again.status, 200, again.body)
+
+
+class TestNativePaths(Nod02bTestCase):
+	def test_r9_nod_supervisor_key_reads_nothing_natively(self) -> None:
+		"""R9 (OC-18): the Nod-only supervisor's own key returns no ticket data on any native read path
+		- not even for an own-team ticket - and never the customer email, ticket text or subject,
+		including through a Communication linked to the ticket."""
+		sup = self.supervisor()
+		ticket = self.ticket(self.team([sup.user]))
+		comm = frappe.get_doc(
+			{
+				"doctype": "Communication",
+				"communication_type": "Communication",
+				"communication_medium": "Email",
+				"sent_or_received": "Received",
+				"sender": ticket["raised_by"],
+				"subject": ticket["subject"],
+				"content": ticket["secret"],
+				"reference_doctype": "HD Ticket",
+				"reference_name": ticket["name"],
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		# control: the same key authenticates and reads this very ticket through the sanctioned tool
+		control, _ = self.detail(sup, ticket["name"], "r9-control")
+		self.assertEqual(control.status, 200, control.body)
+		self.assertEqual(control.message["data"]["ticket_id"], ticket["name"])
+		calls = self.native_calls(ticket)
+		calls["communication"] = (f"/api/resource/Communication/{comm.name}", None)
+		for label, (path, query) in calls.items():
+			response = http("GET", path, headers=sup.auth, query=query)
+			with self.subTest(path=label):
+				self.assertNativeNothing(response, label)
+				self.assertNoLeak(response, ticket, subject=True)
+
+	def test_r10_shared_ticket_never_returns_protected_fields(self) -> None:
+		"""R10 (OC-18, permission level 9): an explicit DocShare is Frappe's own grant and bypasses
+		controller hooks; the protected fields are still stripped for a supervisor and a manager on
+		REST v1, REST v2 and frappe.client.get."""
+		sup = self.supervisor()
+		manager = self.residue.user("mgr", [MANAGER])
+		ticket = self.ticket(self.team([]))
+		# controls, before any share exists: each principal's key authenticates and runs a sanctioned read it is
+		# allowed (supervisor: team queue; manager: KPI report, R13), so the native responses below are not
+		# 401s in disguise.
+		self.assertEqual(self.report(sup, QUEUE, OPEN).status, 200)
+		self.assertEqual(self.report(manager, KPIS, KPI_WINDOW).status, 200)
+		for principal in (sup, manager):
+			frappe.share.add_docshare(
+				"HD Ticket", ticket["name"], principal.user, read=1, flags={"ignore_share_permission": True}
+			)
+		frappe.db.commit()
+		# MIS-02: a share is no right to aggregate HD Ticket (``mis.source_unavailable_reason`` ignores shares), so
+		# the manager's KPI report still returns: the backlog is unavailable with a reason, every other metric
+		# (AI Session aggregates included) is present, and no protected field or ticket text is in the report.
+		kpis = self.report(manager, KPIS, KPI_WINDOW)
+		self.assertEqual(kpis.status, 200, kpis.body)
+		by_key = {row["metric_key"]: row for row in kpis.message["result"] if row["period"] == "Total"}
+		self.assertIsNone(by_key["open_ticket_backlog"]["value"])
+		self.assertTrue(by_key["open_ticket_backlog"]["note"], by_key["open_ticket_backlog"])
+		self.assertEqual(by_key["sessions_total"]["value"], 0)  # present and computed (empty 2001 window)
+		self.assertEqual(by_key["sessions_total"]["source"], "AI Session")
+		self.assertFalse(by_key["sessions_total"]["note"])
+		self.assertIn("HD Ticket: current user may not read HD Ticket", kpis.message.get("message") or "")
+		leaked = json.dumps(kpis.body, default=str)
+		for needle in (ticket["raised_by"], ticket["secret"], ticket["subject"]):
+			self.assertNotIn(needle, leaked)
+		for principal in (sup, manager):
+			for path, query in (
+				(f"/api/resource/HD Ticket/{ticket['name']}", None),
+				(f"/api/v2/document/HD Ticket/{ticket['name']}", None),
+				("/api/method/frappe.client.get", {"doctype": "HD Ticket", "name": ticket["name"]}),
+			):
+				response = http("GET", path, headers=principal.auth, query=query)
+				with self.subTest(user=principal.user, path=path):
+					# the share is Frappe's own grant: the read must succeed and return this ticket
+					self.assertEqual(response.status, 200, response.body)
+					self.assertNotIn(ticket["raised_by"], json.dumps(response.body, default=str))
+					body = response.body if isinstance(response.body, dict) else {}
+					doc = body.get("data") or body.get("message") or {}
+					self.assertIsInstance(doc, dict, response.body)
+					self.assertEqual(doc.get("name"), ticket["name"], response.body)
+					for fieldname in PROTECTED:
+						self.assertFalse(doc.get(fieldname), fieldname)
+
+	def test_r11_filter_on_protected_field_is_no_oracle(self) -> None:
+		"""R11: filtering by a protected field through the supervisor's key does not tell a matching
+		ticket from a non-matching one (refused, or both empty)."""
+		sup = self.supervisor()
+		ticket = self.ticket(self.team([sup.user]))
+		# control: the same key authenticates and reads this very ticket through the sanctioned tool
+		control, _ = self.detail(sup, ticket["name"], "r11-control")
+		self.assertEqual(control.status, 200, control.body)
+		self.assertEqual(control.message["data"]["ticket_id"], ticket["name"])
+		results, shapes = [], []
+		for value in (ticket["raised_by"], f"{tag('nobody')}@example.test"):
+			response = http(
+				"GET",
+				"/api/resource/HD Ticket",
+				headers=sup.auth,
+				query={"filters": json.dumps([["HD Ticket", "raised_by", "=", value]])},
+			)
+			self.assertNativeNothing(response, "v1 list")
+			results.append((response.status, json.dumps(response.body, default=str).count(ticket["name"])))
+			shapes.append(self.response_shape(response))
+		self.assertEqual(results[0], results[1])
+		self.assertEqual(results[0][1], 0)
+		self.assertEqual(shapes[0], shapes[1])  # same status, error type, envelope keys and rows
+
+
+class TestAutomaticAssignment(Nod02bTestCase):
+	"""Owner decision 2026-12-01 (document 12 §2.2 "Automatic assignment and sharing"): a Nod-only
+	supervisor is never picked by the team's Helpdesk assignment rule and never gets the share Frappe's
+	assign_to creates for an assignee without read; users who also hold a native Helpdesk role keep
+	native assignment and read."""
+
+	ROUNDS = 6  # three full cycles of a three-member round robin
+
+	def agent(self, label: str = "agent") -> Principal:
+		principal = self.residue.user(label, ["Agent"])
+		self.make_agent(principal, keep_agent_role=True)
+		return principal
+
+	def open_todos(self, ticket: str) -> list[str]:
+		return frappe.get_all(
+			"ToDo",
+			filters={"reference_type": "HD Ticket", "reference_name": ticket, "status": "Open"},
+			pluck="allocated_to",
+		)
+
+	def shares(self, ticket: str, user: str) -> int:
+		return frappe.db.count("DocShare", {"share_doctype": "HD Ticket", "share_name": ticket, "user": user})
+
+	def test_r16_round_robin_skips_nod_only_supervisor(self) -> None:
+		"""R16: tickets of a team whose rule lists the Nod-only supervisor first are assigned, over three
+		round-robin cycles, only to the eligible agents; the supervisor gets no ToDo and no DocShare, and
+		its key still reads nothing natively; with only the supervisor in the team the ticket is created
+		unassigned."""
+		sup = self.supervisor()
+		agents = [self.agent("agent1"), self.agent("agent2")]
+		team = self.team([sup.user, *(a.user for a in agents)])
+		rule = frappe.db.get_value("HD Team", team, "assignment_rule")
+		self.assertEqual(frappe.db.get_value("Assignment Rule", rule, "rule"), "Round Robin")
+		tickets = [self.ticket(team) for _ in range(self.ROUNDS)]
+		frappe.db.rollback()
+		assigned = []
+		for ticket in tickets:
+			with self.subTest(ticket=ticket["name"]):
+				todos = self.open_todos(ticket["name"])
+				self.assertEqual(len(todos), 1, todos)
+				self.assertIn(todos[0], {a.user for a in agents})
+				self.assertEqual(self.shares(ticket["name"], sup.user), 0)
+				assigned.extend(todos)
+		self.assertEqual(set(assigned), {a.user for a in agents})
+		self.assertEqual(frappe.db.count("ToDo", {"allocated_to": sup.user}), 0)
+		self.assertEqual(frappe.db.count("DocShare", {"share_doctype": "HD Ticket", "user": sup.user}), 0)
+		for ticket in tickets:
+			for label, (path, query) in self.native_calls(ticket).items():
+				response = http("GET", path, headers=sup.auth, query=query)
+				with self.subTest(ticket=ticket["name"], path=label):
+					self.assertNativeNothing(response, label)
+					self.assertNoLeak(response, ticket, subject=True)
+
+		alone = self.ticket(self.team([sup.user]))
+		frappe.db.rollback()
+		self.assertTrue(frappe.db.exists("HD Ticket", alone["name"]))
+		self.assertEqual(self.open_todos(alone["name"]), [])
+		self.assertEqual(self.shares(alone["name"], sup.user), 0)
+
+	def test_r17_supervisor_with_agent_role_keeps_native_assignment_and_read(self) -> None:
+		"""R17: a user holding AI Team Supervisor and the native Agent role is assigned by the rule as
+		before and reads the ticket, protected fields included, through the native API."""
+		dual = self.supervisor("dual", extra_roles=("Agent",))
+		ticket = self.ticket(self.team([dual.user]))
+		frappe.db.rollback()
+		self.assertEqual(self.open_todos(ticket["name"]), [dual.user])
+		response = http("GET", f"/api/resource/HD Ticket/{ticket['name']}", headers=dual.auth)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(response.body["data"]["name"], ticket["name"])
+		self.assertEqual(response.body["data"]["raised_by"], ticket["raised_by"])
+
+	def test_r18_manual_assignment_share_refused_explicit_share_unchanged(self) -> None:
+		"""R18: an agent's manual assign of an HD Ticket to the Nod-only supervisor is refused (the share
+		assign_to would create is refused) and leaves no ToDo and no DocShare; an explicit share is
+		still Frappe's own grant (R10)."""
+		sup = self.supervisor()
+		agent = self.agent()
+		ticket = self.ticket(self.team([agent.user]))
+		response = http(
+			"POST",
+			"/api/method/frappe.desk.form.assign_to.add",
+			headers=agent.auth,
+			json_body={"args": {"assign_to": [sup.user], "doctype": "HD Ticket", "name": ticket["name"]}},
+		)
+		self.assertEqual(response.status, 403, response.body)
+		self.assertIn("Nod-only supervisors", json.dumps(response.body, default=str))
+		frappe.db.rollback()
+		self.assertNotIn(sup.user, self.open_todos(ticket["name"]))
+		self.assertEqual(frappe.db.count("ToDo", {"allocated_to": sup.user}), 0)
+		self.assertEqual(self.shares(ticket["name"], sup.user), 0)
+		frappe.share.add_docshare(
+			"HD Ticket", ticket["name"], sup.user, read=1, flags={"ignore_share_permission": True}
+		)
+		frappe.db.commit()
+		self.assertEqual(self.shares(ticket["name"], sup.user), 1)
+
+
+class TestNativeAssignmentWrites(Nod02bTestCase):
+	"""Role model C' (owner decision 2026-12-03, document 12 §2.4): a restricted Nod principal reads and
+	never writes. The principal here is the hard case: a Nod-only supervisor that still has an ACTIVE
+	``HD Agent`` record (the ``Agent`` role removed afterwards, as ``supervisor`` provisions it), which
+	``helpdesk.utils.is_agent`` counts as an agent. ``ticket_guard.is_ticket_staff`` must still not treat
+	it as ticket staff, or the native ``ToDo`` paths would assign any ticket."""
+
+	def principal(self) -> tuple[Principal, dict[str, str], Principal]:
+		"""(restricted supervisor, an own-team ticket, a Helpdesk agent to assign to). The ticket's team
+		lists only the supervisor, whom the assignment rule skips, so the ticket starts unassigned."""
+		from helpdesk.utils import is_agent
+
+		sup = self.supervisor()
+		other = self.residue.user("other", ["Agent"])
+		self.make_agent(other, keep_agent_role=True)
+		ticket = self.ticket(self.team([sup.user]))
+		frappe.db.rollback()
+		self.assertTrue(nod_access.is_restricted_nod_principal(sup.user))
+		self.assertTrue(is_agent(sup.user))  # the review panel's PLAUSIBLE scenario: restricted AND an agent
+		self.assertEqual(self.assignment_state(ticket["name"]), (None, []))
+		return sup, ticket, other
+
+	def assertProtectedAssignment(
+		self, corr: dict[str, str], actor: Principal, ticket: str, reason: str
+	) -> None:
+		"""The guard's durable audit row of a refused assignment write: ``protected_assignment`` with the
+		operation-specific ``reason``, against this ticket and actor."""
+		rows = self.residue.audit_by_correlation(corr["X-Correlation-ID"])
+		self.assertIn(
+			(actor.user, "protected_assignment", reason, "HD Ticket", ticket),
+			[(r.actor, r.result_code, r.reason, r.target_doctype, r.target_name) for r in rows],
+			rows,
+		)
+
+	def assignment_state(self, ticket: str) -> tuple[Any, list[str]]:
+		"""(``HD Ticket._assign``, open ToDo assignees) read from the database."""
+		frappe.db.rollback()
+		assign = frappe.db.get_value("HD Ticket", ticket, "_assign")
+		open_todos = frappe.get_all(
+			"ToDo",
+			filters={"reference_type": "HD Ticket", "reference_name": ticket, "status": "Open"},
+			pluck="allocated_to",
+		)
+		return (assign if assign not in ("", "[]") else None), sorted(open_todos)
+
+	def owned_todo(self, ticket: str, assignee: str, owner: str) -> str:
+		"""An existing assignment ToDo whose ``owner`` is the supervisor, so Frappe's own ToDo DocPerm
+		(owner may write) lets the request through and only the ticket guard can refuse it."""
+		todo = frappe.get_doc(
+			{
+				"doctype": "ToDo",
+				"reference_type": "HD Ticket",
+				"reference_name": ticket,
+				"allocated_to": assignee,
+				"description": tag("todo"),
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.set_value("ToDo", todo.name, {"owner": owner, "assigned_by": owner}, update_modified=False)
+		frappe.db.commit()
+		return todo.name
+
+	def test_r24_restricted_supervisor_cannot_create_or_modify_assignment_todo_via_rest(self) -> None:
+		"""R24: through ``/api/resource/ToDo`` the supervisor can neither create an assignment ToDo for an
+		HD Ticket nor update or delete one it owns; no ToDo changes and ``_assign`` stays as it was."""
+		sup, ticket, other = self.principal()
+		name = ticket["name"]
+		corr = self.residue.correlation("r24-insert")
+		created = http(
+			"POST",
+			"/api/resource/ToDo",
+			headers={**sup.auth, **corr},
+			json_body={
+				"reference_type": "HD Ticket",
+				"reference_name": name,
+				"allocated_to": other.user,
+				"description": tag("assign"),
+			},
+		)
+		self.assertEqual(created.status, 403, created.body)
+		self.assertProtectedAssignment(corr, sup, name, "protected_assignment_insert")
+		self.assertEqual(self.assignment_state(name), (None, []))
+		todo = self.owned_todo(name, other.user, sup.user)
+		before = self.assignment_state(name)
+		self.assertEqual(before[1], [other.user])
+		corr = self.residue.correlation("r24-update")
+		updated = http(
+			"PUT",
+			f"/api/resource/ToDo/{todo}",
+			headers={**sup.auth, **corr},
+			json_body={"allocated_to": sup.user, "status": "Cancelled"},
+		)
+		self.assertEqual(updated.status, 403, updated.body)
+		self.assertProtectedAssignment(corr, sup, name, "protected_assignment_update")
+		corr = self.residue.correlation("r24-delete")
+		deleted = http("DELETE", f"/api/resource/ToDo/{todo}", headers={**sup.auth, **corr})
+		self.assertEqual(deleted.status, 403, deleted.body)
+		self.assertProtectedAssignment(corr, sup, name, "protected_assignment_delete")
+		frappe.db.rollback()
+		row = frappe.db.get_value("ToDo", todo, ["allocated_to", "status"], as_dict=True)
+		self.assertEqual((row.allocated_to, row.status), (other.user, "Open"))
+		self.assertEqual(self.assignment_state(name), before)
+
+	def test_r25_restricted_supervisor_cannot_call_assign_to_add(self) -> None:
+		"""R25: ``frappe.desk.form.assign_to.add`` by the supervisor (to a Helpdesk agent and to itself) is
+		refused by the ticket guard and leaves the ticket unassigned.
+
+		Frappe's ``assign_to._add`` first runs ``frappe.get_doc(doctype, name).check_permission()`` (a read
+		check) and ``nod_access.ticket_has_permission`` already refuses a restricted principal that read, so
+		with the production read lock alone the call is a 403 whether or not ``is_ticket_staff`` excludes the
+		principal (it would pass R25 with that check removed). The test therefore runs the calls with the
+		supervisor's own-team read sanctioned, as ``ticket_detail`` does (``nod_access.in_sanctioned_read``
+		patched for the process, which the request's worker thread shares), proves by a native read that the
+		ticket read check passes during the call, and only then expects the refusal: the ``ToDo`` insert
+		reaches ``ticket_guard._guard_todo`` and is refused there (``protected_assignment_insert``). Without
+		the restricted check in ``is_ticket_staff`` the active ``HD Agent`` record makes the principal staff,
+		the insert passes and this test fails."""
+		sup, ticket, other = self.principal()
+		name = ticket["name"]
+		read_path = f"/api/resource/HD Ticket/{name}"
+		self.assertGreaterEqual(http("GET", read_path, headers=sup.auth).status, 400)  # the production lock
+		with mock.patch.object(nod_access, "in_sanctioned_read", return_value=True):
+			read = http("GET", read_path, headers=sup.auth)
+			self.assertEqual(read.status, 200, read.body)  # precondition: the read check passes in the call
+			self.assertEqual(read.body["data"]["name"], name)
+			for assignee in (other.user, sup.user):
+				corr = self.residue.correlation("assign")
+				response = http(
+					"POST",
+					"/api/method/frappe.desk.form.assign_to.add",
+					headers={**sup.auth, **corr},
+					json_body={"args": {"assign_to": [assignee], "doctype": "HD Ticket", "name": name}},
+				)
+				with self.subTest(assignee=assignee):
+					self.assertEqual(response.status, 403, response.body)
+					self.assertEqual(self.assignment_state(name), (None, []))
+					rows = self.residue.audit_by_correlation(corr["X-Correlation-ID"])
+					self.assertEqual(len(rows), 1, rows)
+					self.assertEqual(rows[0].actor, sup.user)
+					self.assertEqual(rows[0].result_code, "protected_assignment")
+					self.assertEqual(rows[0].reason, "protected_assignment_insert")
+					self.assertEqual((rows[0].target_doctype, rows[0].target_name), ("HD Ticket", name))
+		self.assertEqual(frappe.db.count("ToDo", {"allocated_to": sup.user}), 0)
+
+	def test_r26_restricted_supervisor_cannot_write_hd_ticket_natively(self) -> None:
+		"""R26: REST PUT, ``frappe.client.set_value`` and a REST DELETE of an own-team HD Ticket by the
+		supervisor are refused and no ticket field changes."""
+		sup, ticket, _ = self.principal()
+		name = ticket["name"]
+		frappe.db.rollback()
+		before = frappe.db.get_value(
+			"HD Ticket", name, ["subject", "priority", "status", "agent_group"], as_dict=True
+		)
+		changed = {"subject": tag("changed"), "priority": "Urgent"}
+		put = http("PUT", f"/api/resource/HD Ticket/{name}", headers=sup.auth, json_body=changed)
+		self.assertEqual(put.status, 403, put.body)
+		set_value = http(
+			"POST",
+			"/api/method/frappe.client.set_value",
+			headers=sup.auth,
+			json_body={"doctype": "HD Ticket", "name": name, "fieldname": changed},
+		)
+		self.assertEqual(set_value.status, 403, set_value.body)
+		deleted = http("DELETE", f"/api/resource/HD Ticket/{name}", headers=sup.auth)
+		self.assertEqual(deleted.status, 403, deleted.body)
+		frappe.db.rollback()
+		after = frappe.db.get_value(
+			"HD Ticket", name, ["subject", "priority", "status", "agent_group"], as_dict=True
+		)
+		self.assertEqual(after, before)
+		self.assertEqual(self.assignment_state(name), (None, []))
+
+	def test_r27_supervisor_with_agent_role_is_staff_and_keeps_native_assignment(self) -> None:
+		"""R27 (positive control): ``AI Team Supervisor`` plus the native ``Agent`` role is not a restricted
+		principal and is ticket staff, so it still creates an assignment ``ToDo`` for an HD Ticket natively
+		(``/api/resource/ToDo``, assigned to itself so no assignment notification is sent) and Helpdesk's
+		``_assign`` follows. The R24-R26 refusals therefore target the restricted principal only."""
+		dual = self.supervisor("dual", extra_roles=("Agent",))
+		team = self.team([])  # a team of someone else (a synthetic member): not a staff assignment target
+		# Helpdesk's own team rule (HD Team.assignment_rule, hd_team.py:63-81) would assign the open ticket to
+		# that member on insert and send a Desk notification (mute_emails does not cover it): disable it first.
+		rule = frappe.get_doc("Assignment Rule", frappe.db.get_value("HD Team", team, "assignment_rule"))
+		rule.disabled = 1
+		rule.save(ignore_permissions=True)  # clear_cache drops the cached rule map apply() reads
+		frappe.db.commit()
+		notifications = {"document_type": "HD Ticket"}
+		logs_before = frappe.db.count("Notification Log", notifications)
+		ticket = self.ticket(team)
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.get_value("Assignment Rule", rule.name, "disabled"), 1)
+		self.assertEqual(self.assignment_state(ticket["name"]), (None, []))  # the rule did not assign
+		self.assertFalse(nod_access.is_restricted_nod_principal(dual.user))
+		self.assertTrue(ticket_guard.is_ticket_staff(dual.user))
+		before = self.assignment_state(ticket["name"])
+		self.assertNotIn(dual.user, before[1])
+		response = http(
+			"POST",
+			"/api/resource/ToDo",
+			headers=dual.auth,
+			json_body={
+				"reference_type": "HD Ticket",
+				"reference_name": ticket["name"],
+				"allocated_to": dual.user,
+				"description": tag("assign"),
+			},
+		)
+		self.assertEqual(response.status, 200, response.body)
+		assign, open_todos = self.assignment_state(ticket["name"])
+		self.assertEqual(open_todos, sorted([*before[1], dual.user]))
+		self.assertIn(dual.user, json.loads(assign))
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.count("Notification Log", notifications), logs_before)  # none created
+
+	def test_r29_manager_with_agent_record_is_not_ticket_staff(self) -> None:
+		"""R29: an AI Operations Manager without the Agent role but with a leftover ACTIVE ``HD Agent``
+		record counts as an agent for ``helpdesk.utils.is_agent``, yet is not ticket staff: a native
+		assignment ``ToDo`` for an HD Ticket is refused (403, audited ``protected_assignment_insert``) and
+		``_assign`` is unchanged. Controls: the same key authenticates (KPI report 200); a manager who also
+		holds the ``Agent`` role (reads level 9) stays staff."""
+		from helpdesk.utils import is_agent
+
+		manager = self.residue.user("mgr", [MANAGER])
+		dual = self.residue.user("mgrdual", [MANAGER, "Agent"])
+		other = self.residue.user("other", ["Agent"])
+		self.make_agent(other, keep_agent_role=True)
+		self.make_agent(dual, keep_agent_role=True)
+		self.make_agent(manager, keep_agent_role=False)
+		team = self.team([])
+		rule = frappe.get_doc("Assignment Rule", frappe.db.get_value("HD Team", team, "assignment_rule"))
+		rule.disabled = 1  # no automatic assignment (and no Desk notification): the ticket stays unassigned
+		rule.save(ignore_permissions=True)
+		frappe.db.commit()
+		ticket = self.ticket(team)
+		frappe.db.rollback()
+		frappe.clear_cache(user=manager.user)
+		frappe.clear_cache(user=dual.user)
+		self.assertEqual(self.assignment_state(ticket["name"]), (None, []))
+		self.assertNotIn("Agent", frappe.get_roles(manager.user))
+		self.assertTrue(is_agent(manager.user))  # the scenario: no Agent role, active HD Agent record
+		self.assertFalse(nod_access.is_restricted_nod_principal(manager.user))  # not a supervisor
+		self.assertFalse(ticket_guard.is_ticket_staff(manager.user))
+		self.assertTrue(ticket_guard.is_ticket_staff(dual.user))  # positive control: reads level 9
+		self.assertEqual(self.report(manager, KPIS, KPI_WINDOW).status, 200)
+		corr = self.residue.correlation("r29")
+		response = http(
+			"POST",
+			"/api/resource/ToDo",
+			headers={**manager.auth, **corr},
+			json_body={
+				"reference_type": "HD Ticket",
+				"reference_name": ticket["name"],
+				"allocated_to": other.user,
+				"description": tag("assign"),
+			},
+		)
+		self.assertEqual(response.status, 403, response.body)
+		self.assertProtectedAssignment(corr, manager, ticket["name"], "protected_assignment_insert")
+		self.assertEqual(self.assignment_state(ticket["name"]), (None, []))
+
+
+class TestLegacyAssignmentShares(Nod02bTestCase):
+	"""Owner decision 2026-12-01 (document 12 §2.2 "Pre-existing assignment shares"): a DocShare an
+	earlier version created through ``assign_to`` for a Nod-only supervisor is removed on migrate
+	(``nod_access.remove_assignment_derived_shares``, run by ``apply``), with the open ToDo that caused
+	it; Frappe honours a share after the permission hooks, so the hooks cannot veto it at read time."""
+
+	def legacy(
+		self, user: str, ticket: str, *, todo_status: str = "Open", age: int = 0, gap: int = 1
+	) -> tuple[str, str]:
+		"""What the old ``assign_to._add`` left behind: a ToDo, then (``gap`` seconds later) the DocShare.
+		The share is inserted first only because the R18 hook refuses a share while an open ToDo exists."""
+		frappe.share.add_docshare("HD Ticket", ticket, user, read=1, flags={"ignore_share_permission": True})
+		share = frappe.db.get_value(
+			"DocShare", {"share_doctype": "HD Ticket", "share_name": ticket, "user": user}
+		)
+		todo = frappe.get_doc(
+			{
+				"doctype": "ToDo",
+				"allocated_to": user,
+				"reference_type": "HD Ticket",
+				"reference_name": ticket,
+				"description": "legacy assignment",
+				"status": todo_status,
+				"assigned_by": "Administrator",
+			}
+		).insert(ignore_permissions=True)
+		base = add_to_date(now_datetime(), seconds=-age)
+		frappe.db.set_value("DocShare", share, "creation", base, update_modified=False)
+		frappe.db.set_value(
+			"ToDo", todo.name, "creation", add_to_date(base, seconds=-gap), update_modified=False
+		)
+		frappe.db.commit()
+		return share, todo.name
+
+	def shares(self, ticket: str, user: str) -> int:
+		return frappe.db.count("DocShare", {"share_doctype": "HD Ticket", "share_name": ticket, "user": user})
+
+	def todo_status(self, name: str) -> str | None:
+		return frappe.db.get_value("ToDo", name, "status")
+
+	def read_v1(self, principal: Principal, ticket: dict[str, str]) -> Any:
+		return http("GET", f"/api/resource/HD Ticket/{ticket['name']}", headers=principal.auth)
+
+	def assertNothingNative(self, principal: Principal, ticket: dict[str, str]) -> None:
+		for label, (path, query) in self.native_calls(ticket).items():
+			response = http("GET", path, headers=principal.auth, query=query)
+			with self.subTest(path=label):
+				# documented denial or empty result, and never a 401 (an unauthenticated key proves nothing)
+				self.assertNativeNothing(response, label)
+				self.assertNoLeak(response, ticket, subject=True)
+				if label in ("v1 get", "v2 get", "client.get"):
+					self.assertGreaterEqual(response.status, 400, response.body)
+
+	def row_counts(self) -> dict[str, int]:
+		doctypes = ("HD Ticket", "AI Action Log", "AI Operation", "AI Operation Event", "ToDo")
+		return {doctype: frappe.db.count(doctype) for doctype in doctypes}
+
+	def test_r19_assignment_share_removed_native_paths_close(self) -> None:
+		"""R19: the old behaviour's ToDo + DocShare for a Nod-only supervisor on an own-team ticket grants
+		native read before the cleanup; after it the share is gone, the ToDo is Cancelled (kept as
+		history), all ten native read paths return nothing, and no ticket, audit, journal or ToDo row is
+		deleted."""
+		sup = self.supervisor()
+		ticket = self.ticket(self.team([sup.user]))
+		share, todo = self.legacy(sup.user, ticket["name"])
+		before = self.read_v1(sup, ticket)
+		self.assertEqual(before.status, 200, before.body)  # the legacy share does grant read
+		counts = self.row_counts()
+		nod_access.apply()
+		self.assertEqual(self.row_counts(), counts)  # nothing deleted, nothing created
+		self.assertFalse(frappe.db.exists("DocShare", share))
+		self.assertEqual(self.todo_status(todo), "Cancelled")
+		self.assertTrue(frappe.db.exists("HD Ticket", ticket["name"]))
+		self.assertNothingNative(sup, ticket)
+		# the Nod read tool is unaffected: its own-team scope comes from the hook, not from the share
+		response, _ = self.detail(sup, ticket["name"])
+		self.assertEqual(response.status, 200, response.body)
+
+	def test_r20_closed_todo_share_removed_and_untouched_cases(self) -> None:
+		"""R20: a share matched only by a Closed ToDo is removed and the ToDo stays Closed; the share of
+		a user without AI Team Supervisor (manager) and of an Agent-holding supervisor are left alone even
+		with a matching ToDo; a share created long after the ToDo (an explicit re-share) survives."""
+		sup = self.supervisor()
+		manager = self.residue.user("mgr", [MANAGER])
+		dual = self.supervisor("dual", extra_roles=("Agent",))
+		ticket = self.ticket(self.team([sup.user, dual.user]))
+		# control: the manager's key authenticates and runs a sanctioned read (KPI report, R13); ``sup`` and
+		# ``dual`` are checked by their 200 native reads below
+		self.assertEqual(self.report(manager, KPIS, KPI_WINDOW).status, 200)
+		closed_share, closed_todo = self.legacy(sup.user, ticket["name"], todo_status="Closed")
+		manager_share, manager_todo = self.legacy(manager.user, ticket["name"])
+		dual_share, dual_todo = self.legacy(dual.user, ticket["name"])
+		other = self.ticket(self.team([sup.user]))
+		late_share, late_todo = self.legacy(sup.user, other["name"], gap=3600)
+		nod_access.apply()
+		self.assertFalse(frappe.db.exists("DocShare", closed_share))
+		self.assertEqual(self.todo_status(closed_todo), "Closed")
+		for share, todo in ((manager_share, manager_todo), (dual_share, dual_todo)):
+			self.assertTrue(frappe.db.exists("DocShare", share))
+			self.assertEqual(self.todo_status(todo), "Open")
+		self.assertTrue(frappe.db.exists("DocShare", late_share))
+		self.assertEqual(self.todo_status(late_todo), "Open")
+		self.assertEqual(self.read_v1(sup, other).status, 200)
+		# the Agent-holding supervisor's key authenticates and still reads natively through its kept share
+		self.assertEqual(self.read_v1(dual, ticket).status, 200)
+
+	def test_r21_explicit_share_without_todo_keeps_documented_behaviour(self) -> None:
+		"""R21: an explicit share to a Nod-only supervisor with no ToDo is not removed by the cleanup and
+		keeps its R10 behaviour (readable natively, protected fields stripped); an explicit re-share
+		after a cleanup survives the next migrate."""
+		sup = self.supervisor()
+		ticket = self.ticket(self.team([sup.user]))
+		frappe.share.add_docshare(
+			"HD Ticket", ticket["name"], sup.user, read=1, flags={"ignore_share_permission": True}
+		)
+		frappe.db.commit()
+		nod_access.apply()
+		self.assertEqual(self.shares(ticket["name"], sup.user), 1)
+		response = self.read_v1(sup, ticket)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertNotIn(ticket["raised_by"], json.dumps(response.body, default=str))
+		for fieldname in PROTECTED:
+			self.assertFalse(response.body["data"].get(fieldname), fieldname)
+		# a legacy share is removed; an administrator's explicit re-share afterwards stays
+		legacy_ticket = self.ticket(self.team([sup.user]))
+		self.legacy(sup.user, legacy_ticket["name"], age=3600)
+		nod_access.apply()
+		self.assertEqual(self.shares(legacy_ticket["name"], sup.user), 0)
+		frappe.share.add_docshare(
+			"HD Ticket", legacy_ticket["name"], sup.user, read=1, flags={"ignore_share_permission": True}
+		)
+		frappe.db.commit()
+		nod_access.apply()
+		self.assertEqual(self.shares(legacy_ticket["name"], sup.user), 1)
+
+	def test_r22_dual_role_user_keeps_share_todo_and_native_read(self) -> None:
+		"""R22: a supervisor who also holds Agent (not a Nod-only supervisor) keeps the legacy share, the
+		open ToDo and native read, protected fields included."""
+		dual = self.supervisor("dual", extra_roles=("Agent",))
+		ticket = self.ticket(self.team([dual.user]))
+		share, todo = self.legacy(dual.user, ticket["name"])
+		nod_access.apply()
+		self.assertTrue(frappe.db.exists("DocShare", share))
+		self.assertEqual(self.todo_status(todo), "Open")
+		response = self.read_v1(dual, ticket)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(response.body["data"]["raised_by"], ticket["raised_by"])
+
+	def test_r23_cleanup_is_idempotent_and_covers_a_later_role_change(self) -> None:
+		"""R23: a second run changes nothing and reports zero; a user who held Agent when the share and
+		ToDo were made and later lost it (now Nod-only) is cleaned by the next run - the case no hook can
+		cover at read time."""
+		sup = self.supervisor()
+		ticket = self.ticket(self.team([sup.user]))
+		# control: the supervisor's key authenticates and reads this very ticket through the sanctioned tool
+		control, _ = self.detail(sup, ticket["name"], "r23-control")
+		self.assertEqual(control.status, 200, control.body)
+		self.assertEqual(control.message["data"]["ticket_id"], ticket["name"])
+		_, todo = self.legacy(sup.user, ticket["name"])
+		self.assertEqual(
+			nod_access.remove_assignment_derived_shares(), {"shares_removed": 1, "todos_cancelled": 1}
+		)
+		counts = self.row_counts()
+		self.assertEqual(
+			nod_access.remove_assignment_derived_shares(), {"shares_removed": 0, "todos_cancelled": 0}
+		)
+		self.assertEqual(self.row_counts(), counts)
+		self.assertEqual(self.todo_status(todo), "Cancelled")
+
+		later = self.supervisor("later", extra_roles=("Agent",))
+		other = self.ticket(self.team([later.user]))
+		share2, todo2 = self.legacy(later.user, other["name"])
+		self.assertEqual(
+			nod_access.remove_assignment_derived_shares(), {"shares_removed": 0, "todos_cancelled": 0}
+		)
+		frappe.get_doc("User", later.user).remove_roles("Agent")
+		# the role change revokes ``later``'s key (SEC-02d): issue it again before ``later`` makes a request
+		self.reissue_credentials(later)
+		frappe.clear_cache(user=later.user)
+		# ``later`` held Agent when ``other`` was created, so the team's round-robin rule also left its own
+		# open ToDo for ``later`` on the ticket; every open ToDo of the user on the ticket is cancelled.
+		open_todos = frappe.db.count(
+			"ToDo",
+			{
+				"reference_type": "HD Ticket",
+				"reference_name": other["name"],
+				"allocated_to": later.user,
+				"status": "Open",
+			},
+		)
+		self.assertGreaterEqual(open_todos, 1)
+		self.assertEqual(
+			nod_access.remove_assignment_derived_shares(),
+			{"shares_removed": 1, "todos_cancelled": open_todos},
+		)
+		self.assertFalse(frappe.db.exists("DocShare", share2))
+		self.assertEqual(self.todo_status(todo2), "Cancelled")
+		# control: ``later``'s key authenticates (now as a Nod-only supervisor) and reads its own-team ticket
+		later_control, _ = self.detail(later, other["name"], "r23-later-control")
+		self.assertEqual(later_control.status, 200, later_control.body)
+		self.assertEqual(later_control.message["data"]["ticket_id"], other["name"])
+
+
+class TestReports(Nod02bTestCase):
+	def test_r12_team_queue_own_teams_only_and_safe_columns(self) -> None:
+		"""R12 (E2E-16): AI Team Queue returns exactly the caller's own teams' open tickets with the
+		documented columns; a team filter narrows to that own team; a foreign team filter gives an empty
+		queue; nothing is written."""
+		sup = self.supervisor()
+		own_a, own_b, other = self.team([sup.user]), self.team([sup.user]), self.team([])
+		ticket_a, ticket_b = self.ticket(own_a), self.ticket(own_b)
+		foreign = self.ticket(other)
+		operations, logs = frappe.db.count("AI Operation"), frappe.db.count("AI Action Log")
+		response = self.report(sup, QUEUE, OPEN)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual([c["fieldname"] for c in response.message["columns"]], QUEUE_COLUMNS)
+		self.assertEqual(
+			{r["ticket"] for r in response.message["result"]}, {ticket_a["name"], ticket_b["name"]}
+		)
+		self.assertNoLeak(response, foreign, subject=True)
+		self.assertNoLeak(response, ticket_a)
+		self.assertEqual(self.queue_tickets(sup, {**OPEN, "team": own_a}), {ticket_a["name"]})
+		self.assertEqual(self.queue_tickets(sup, {**OPEN, "team": other}), set())
+		frappe.db.rollback()
+		self.assertEqual(
+			(frappe.db.count("AI Operation"), frappe.db.count("AI Action Log")), (operations, logs)
+		)
+
+	def test_r13_report_access_matrix(self) -> None:
+		"""R13 (E2E-17): the supervisor is denied the CEO/manager aggregates (KPIs, staffing); the manager
+		runs them but is denied the team queue (no HD Ticket report permission); AI Receptionist,
+		AI Automation, role-less users and Guest are denied all three; a supervisor who also holds a
+		working Helpdesk role is denied the queue."""
+		self.ensure_role(AUTOMATION)
+		sup = self.supervisor()
+		manager = self.residue.user("mgr", [MANAGER])
+		dual = self.supervisor("dual", ("Agent",))
+		cases: list[tuple[Principal | None, str, dict, int]] = [
+			(sup, QUEUE, OPEN, 200),
+			(sup, KPIS, KPI_WINDOW, 403),
+			(sup, STAFFING, STAFFING_FILTERS, 403),
+			(manager, KPIS, KPI_WINDOW, 200),
+			(manager, STAFFING, STAFFING_FILTERS, 200),
+			(manager, QUEUE, OPEN, 403),
+			(dual, QUEUE, OPEN, 403),
+		]
+		refused = [
+			self.residue.user(label, roles)
+			for label, roles in (("rec", ["AI Receptionist"]), ("auto", [AUTOMATION]), ("none", []))
+		]
+		for principal in [*refused, None]:
+			for report, filters in ((QUEUE, OPEN), (KPIS, KPI_WINDOW), (STAFFING, STAFFING_FILTERS)):
+				cases.append((principal, report, filters, 403))
+		for principal, report, filters, status in cases:
+			response = self.report(principal, report, filters)
+			who = principal.user if principal else "Guest"
+			with self.subTest(user=who, report=report):
+				if principal is None:
+					self.assertIn(response.status, (401, 403), response.body)
+				else:
+					self.assertEqual(response.status, status, response.body)
+				if status != 200:
+					message = response.message if isinstance(response.message, dict) else {}
+					self.assertNotIn("result", message)
+
+	def test_r14_kb_search_not_reachable_for_nod_roles(self) -> None:
+		"""R14 (OC-18(b)): KB search is not a Nod tool; the Nod roles are not search_kb principals
+		(403 forbidden role_missing, audited)."""
+		for principal in (self.supervisor(), self.residue.user("mgr", [MANAGER])):
+			corr = self.residue.correlation("kb")
+			response = http("GET", SEARCH_PATH, headers={**principal.auth, **corr}, query={"query": "Demo"})
+			self.assertEqual(response.status, 403, response.body)
+			self.assertEqual(response.message["code"], "forbidden")
+			rows = self.residue.audit_by_correlation(corr["X-Correlation-ID"])
+			self.assertEqual([r.reason for r in rows], ["role_missing"])
+
+	def test_r15_published_method_spec(self) -> None:
+		"""R15 (OC-13): ticket_detail is an unkeyed GET read with exactly the two Nod roles, published
+		in boundary.PUBLISHED_METHODS; POST answers 405."""
+		spec = boundary.REGISTRY[management_read.ticket_detail]
+		self.assertEqual(spec.name, DETAIL)
+		self.assertEqual(
+			(spec.keyed, spec.http_methods, set(spec.roles)), (False, ("GET",), {SUPERVISOR, MANAGER})
+		)
+		self.assertIn(DETAIL, boundary.PUBLISHED_METHODS)
+		response = http("POST", DETAIL_PATH, headers=self.supervisor().auth, json_body={"ticket_id": "x"})
+		self.assertEqual(response.status, 405, response.body)
