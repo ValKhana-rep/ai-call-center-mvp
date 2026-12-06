@@ -80,8 +80,10 @@ SPDX-License-Identifier = "AGPL-3.0-or-later"
 path = [
   "deploy/create-site.sh",
   "scripts/ci_frappe_site_checks.py",
+  "scripts/ci_frappe_shards.py",
   ".github/workflows/ci.yml",
   "tests/test_deploy_pins.py",
+  "tests/test_ci_frappe_shards.py",
   "tests/test_kb_tkt2_routing_baseline.py",
   "tests/test_sealed_boundary.py",
   "tests/test_hooks_single_assignment.py",

@@ -23,6 +23,14 @@ concurrency:
 # `needs:` list and bump REQUIRED_JOB_COUNT. No other job may be named `ci`.
 # tests/test_ci_workflow_gate.py enforces this.
 #
+# SHARDING (phase G): `frappe-tests` is a matrix of 4 legs (shard 1..4). Each leg is its own
+# hosted runner with its own MariaDB, Redis, bench and site, runs its share of the
+# `ai_call_center` test modules twice (fresh site, then the same site) and then the strict
+# zero-residual-rows check. The partition is deterministic and proven complete and disjoint by
+# scripts/ci_frappe_shards.py + ci/frappe_shards.json (tests/test_ci_frappe_shards.py). The
+# matrix job id is a single `needs:` entry whose result is `success` only when EVERY leg
+# succeeded (a failed, cancelled or skipped leg makes it non-success), so the gate stays closed.
+#
 # Runner: GitHub-hosted `ubuntu-24.04` (standard runner, public repository). Every upstream job
 # starts with a hosted-runner tripwire that fails the job if a non-hosted runner picks it up.
 # This is defence in depth only (a pull_request run uses the PR head's workflow file): the
@@ -175,11 +183,17 @@ jobs:
 
   frappe-tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 60
+    strategy:
+      # Every leg must report: one failing shard must not hide another's failure.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       # Synthetic, test-only credentials for the disposable CI containers below.
       MARIADB_ROOT_PASSWORD: "ci_root_password"
       TEST_SITE: "test_site.localhost"
+      SHARD_INDEX: ${{ matrix.shard }}
     services:
       mariadb:
         # mariadb:11.8.8 multi-arch index digest (Docker Hub, updated 2026-08-19; >=2wk LTS).
@@ -220,6 +234,11 @@ jobs:
         with:
           persist-credentials: false
 
+      # Fail in seconds, before any setup, if ci/frappe_shards.json does not name exactly the test
+      # modules on disk (a new or deleted test file) or this shard would run nothing.
+      - name: Plan this shard (manifest must cover every test module on disk)
+        run: python3 scripts/ci_frappe_shards.py plan --shard "${SHARD_INDEX}" --out /tmp/frappe-shard
+
       # Hosted disk: the standard runner's working volume is small (14 GB SSD per the hosted-runner
       # reference). Remove preinstalled toolsets this job never uses, same set as the image job.
       - name: Free disk space for the Frappe test site
@@ -233,11 +252,20 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14.10"
+          # pip download cache (bench init installs Frappe's requirements). Keyed on the runner
+          # OS, Python version and the hash of deploy/pins.json, which fixes every upstream
+          # commit that Frappe's requirements come from; any pin change is a cold cache.
+          cache: pip
+          cache-dependency-path: deploy/pins.json
 
       - name: Set up Node.js 24 for Frappe v16
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24.22.3"
+          # Yarn package cache for `bench init`, keyed the same way (pins.json fixes the sources
+          # and therefore every yarn.lock they carry).
+          cache: yarn
+          cache-dependency-path: deploy/pins.json
 
       - name: Install Frappe system dependencies, Yarn and hash-locked frappe-bench
         run: |
@@ -327,19 +355,21 @@ jobs:
 
           bench --site "${TEST_SITE}" set-config allow_tests true
 
-      - name: Run ai_call_center tests (first run, fresh site)
+      # One `bench run-tests --app ai_call_center --module M` per module of this shard; every module
+      # runs even after a failure, and each must run at least its manifest test count. The shard
+      # floor (/tmp/frappe-shard/min_tests.txt) is the sum of those counts; the shard floors sum
+      # to ci/frappe_min_tests.txt (checked by the shard unit tests).
+      - name: Run ai_call_center tests for this shard (first run, fresh site)
         run: |
           set -euo pipefail
-          cd ~/frappe-bench
-          bench --site "${TEST_SITE}" run-tests --app ai_call_center 2>&1 | tee /tmp/frappe-tests-1.log
-          python3 "${GITHUB_WORKSPACE}/scripts/check_frappe_test_log.py" /tmp/frappe-tests-1.log --min-tests-file "${GITHUB_WORKSPACE}/ci/frappe_min_tests.txt"
+          python3 "${GITHUB_WORKSPACE}/scripts/ci_frappe_shards.py" run --shard "${SHARD_INDEX}" --site "${TEST_SITE}" --bench-dir ~/frappe-bench --log /tmp/frappe-tests-1.log
+          python3 "${GITHUB_WORKSPACE}/scripts/check_frappe_test_log.py" /tmp/frappe-tests-1.log --min-tests-file /tmp/frappe-shard/min_tests.txt
 
-      - name: Run ai_call_center tests (second run, same site - re-runnability)
+      - name: Run ai_call_center tests for this shard (second run, same site - re-runnability)
         run: |
           set -euo pipefail
-          cd ~/frappe-bench
-          bench --site "${TEST_SITE}" run-tests --app ai_call_center 2>&1 | tee /tmp/frappe-tests-2.log
-          python3 "${GITHUB_WORKSPACE}/scripts/check_frappe_test_log.py" /tmp/frappe-tests-2.log --min-tests-file "${GITHUB_WORKSPACE}/ci/frappe_min_tests.txt"
+          python3 "${GITHUB_WORKSPACE}/scripts/ci_frappe_shards.py" run --shard "${SHARD_INDEX}" --site "${TEST_SITE}" --bench-dir ~/frappe-bench --log /tmp/frappe-tests-2.log
+          python3 "${GITHUB_WORKSPACE}/scripts/check_frappe_test_log.py" /tmp/frappe-tests-2.log --min-tests-file /tmp/frappe-shard/min_tests.txt
           echo "=== Residue check: tests must leave nothing behind ==="
           (
             cd ~/frappe-bench/sites
