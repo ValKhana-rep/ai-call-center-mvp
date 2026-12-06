@@ -609,17 +609,23 @@ class TestAssignTicket(TicketToolTestCase):
 		todo = self.tickets.open_todos(data["ticket_id"])[0].name
 
 		# Over HTTP the request gate declines every native request of an AI role holder: HTTP 403
-		# ``PermissionError`` for the read AND the lists (they used to answer an empty 200), and no audit
-		# row, because the request names ``ToDo`` and ``ToDo`` is not an audited DocType (the row against
-		# the ticket came from ``todo_has_permission``, which the gate now answers before; it is asserted
-		# in-process below, together with the list condition).
+		# ``PermissionError`` for the read AND the lists (they used to answer an empty 200). The read by name
+		# names the ticket the ToDo references, so its one row names the ticket (``ToDo`` itself is not audited;
+		# ``boundary._referenced_target`` reads the stored row). The lists name no record and leave no row.
 		corr = self.residue.correlation("todo-read")
 		denied = http("GET", f"/api/resource/ToDo/{todo}", headers={**self.ai.auth, **corr})
 		self.assertEqual(denied.status, 403, denied.body)
 		self.assertEqual(error_type(denied.body), "PermissionError", denied.body)
 		self.assertNotIn(assign["reason"], str(denied.body))
 		self.assertNotIn(todo, str(denied.body))
-		self.assertEqual(self.residue.audit_by_correlation(corr["X-Correlation-ID"]), [])
+		self.assertOneDenialRow(
+			corr["X-Correlation-ID"],
+			actor=self.ai.user,
+			result_code="permission_denied",
+			reason="native_permission_layer",
+			target_doctype="HD Ticket",
+			target_name=data["ticket_id"],
+		)
 		for path, query in (
 			("/api/resource/ToDo", {"fields": '["name","description","reference_name"]'}),
 			("/api/method/frappe.client.get_list", {"doctype": "ToDo", "fields": '["name","description"]'}),
@@ -689,24 +695,36 @@ class TestAssignTicket(TicketToolTestCase):
 		trusted = self.residue.user("trusted", ["AI Trusted Runtime"])
 
 		# Over HTTP both AI roles are declined by the request gate on every path below: HTTP 403
-		# ``PermissionError`` (the lists and the count no longer answer an empty 200) and no audit row, since
-		# the requests name ``Comment``, which is not an audited DocType. The ``Comment`` hooks themselves are
-		# asserted in-process at the end.
-		def declined(principal, method, path, **kwargs):
+		# ``PermissionError`` (the lists and the count no longer answer an empty 200). ``Comment`` is not an
+		# audited DocType, so a request naming no record leaves no row (the lists and the count); the two reads
+		# by name name the comment, and the audit attributes them to the ticket it references
+		# (``boundary._referenced_target`` reads the stored row), one row each. The ``Comment`` hooks themselves
+		# are asserted in-process at the end.
+		def declined(principal, method, path, *, audited=False, **kwargs):
 			corr = self.residue.correlation("comment-read")
 			response = http(method, path, headers={**principal.auth, **corr}, **kwargs)
 			self.assertEqual(response.status, 403, response.body)
 			self.assertEqual(error_type(response.body), "PermissionError", response.body)
 			self.assertNotIn(comment, str(response.body))
 			self.assertNotIn(assign["reason"], str(response.body))
-			self.assertEqual(self.residue.audit_by_correlation(corr["X-Correlation-ID"]), [])
+			if not audited:
+				self.assertEqual(self.residue.audit_by_correlation(corr["X-Correlation-ID"]), [])
+				return
+			self.assertOneDenialRow(
+				corr["X-Correlation-ID"],
+				actor=principal.user,
+				result_code="permission_denied",
+				reason="native_permission_layer",
+				target_doctype="HD Ticket",
+				target_name=data["ticket_id"],
+			)
 
 		for principal in (self.ai, trusted):
 			for method, path, kwargs in (
 				("GET", f"/api/resource/Comment/{comment}", {}),
 				("GET", "/api/method/frappe.client.get", {"query": {"doctype": "Comment", "name": comment}}),
 			):
-				declined(principal, method, path, **kwargs)
+				declined(principal, method, path, audited=True, **kwargs)
 			for method, path, kwargs in (
 				(
 					"GET",

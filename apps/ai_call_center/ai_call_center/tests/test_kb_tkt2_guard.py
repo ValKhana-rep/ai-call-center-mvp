@@ -7,17 +7,20 @@ AI role holders (``AI Receptionist``, ``AI Trusted Runtime``) never reach the gu
 more: the central request gate (``boundary.decline_non_app_request``, SEC request gate) answers every
 native request of theirs with 403 ``PermissionError`` before dispatch, so the classes using
 :meth:`GuardTestCase.declined_by_gate` assert that outcome and the audit row the gate path writes
-(``permission_denied`` / ``native_permission_layer`` on an audited DocType, no row on ``ToDo`` or
-``Comment``). The guard behaviour itself - ``HD Ticket`` / ``ToDo`` / ``Comment`` hooks, the
-``ticket_validate`` family, ``protected_assignment``, the ``desk_guard`` assign wrappers and
+(``permission_denied`` / ``native_permission_layer`` on an audited DocType, or on the audited record a ``ToDo`` /
+``Comment`` names; no row for an unreferenced one). The guard behaviour itself - ``HD Ticket`` / ``ToDo`` /
+``Comment`` hooks, the ``ticket_validate`` family, ``protected_assignment``, the ``desk_guard`` assign wrappers and
 ``get_first_ticket`` - is proven by :class:`TestAIRoleGuardsInProcess`, which calls it in-process as each AI
 role (the guards stay the second layer for jobs, in-process code and any future route the gate misses).
 Everything the gate does not decline (staff, Administrator, role-less non-staff users) is still tested over
 HTTP in the classes below.
 """
 
+import json
 import re
 from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import frappe
 
@@ -29,6 +32,9 @@ from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 TICKET = "HD Ticket"
 ASSIGN = "/api/method/frappe.desk.form.assign_to."
+# ``/?cmd=`` requests are not forced to JSON by the boundary: Frappe would render its HTML 403 page (not rendered on
+# a site built with ``--skip-assets``), so these requests ask for JSON explicitly.
+ACCEPT_JSON = {"Accept": "application/json"}
 
 
 def denial(doctype: str, name, result_code: str, reason: str) -> dict:
@@ -53,15 +59,19 @@ class GuardTestCase(BoundaryTestCase):
 		self.assertEqual(response.status, status, (method, path, response.body))
 		return corr["X-Correlation-ID"]
 
-	def declined_by_gate(self, who, method, path, *, audited: bool, **kwargs):
+	def declined_by_gate(self, who, method, path, *, audited: bool, headers=None, **kwargs):
 		"""A native HTTP request of an AI role holder: declined by the central request gate before any handler
 		or guard runs. Always HTTP 403 with ``PermissionError`` (also where staff would get HTTP 200, e.g.
 		``frappe.client.bulk_update``) and no handler result in the body. Audit: ``audited`` targets (an audited
 		DocType named by the request) leave exactly one ``native_request`` / ``permission_denied`` /
-		``native_permission_layer`` row from ``after_request``; any other target (``ToDo``, ``Comment``,
-		non-DocType methods) leaves none. Returns ``(response, row or None)``."""
+		``native_permission_layer`` row from ``after_request``; so does a ``ToDo`` / ``Comment`` request that
+		names an audited record (the row names that record, ``boundary._referenced_target``). Any other target (an
+		unreferenced ``ToDo`` / ``Comment``, ``insert_many``, non-DocType methods) leaves none. Returns
+		``(response, row or None)``. ``headers`` are merged into the request headers: a ``/?cmd=`` request needs
+		``Accept: application/json`` (the boundary forces a JSON response only for its own methods, and Frappe
+		renders its HTML 403 page otherwise, which cannot be rendered on a site built with ``--skip-assets``)."""
 		corr = self.residue.correlation("gate")
-		response = http(method, path, headers={**who.auth, **corr}, **kwargs)
+		response = http(method, path, headers={**who.auth, **corr, **(headers or {})}, **kwargs)
 		where = (who.user, method, path, response.body)
 		self.assertEqual(response.status, 403, where)
 		self.assertEqual(error_type(response.body), "PermissionError", where)
@@ -183,9 +193,10 @@ class TestAIPrincipalNativePaths(GuardTestCase):
 		``bulk_update`` included, which answers staff 200): the gate runs before the permission layer and
 		before ``ticket_guard`` / ``desk_guard``, so these requests never reach them. An audited target
 		(``HD Ticket``) leaves exactly one ``permission_denied`` / ``native_permission_layer`` row naming the
-		ticket; ``POST /api/resource/ToDo`` names ``ToDo``, which is not audited, so the gate leaves no row (the
-		``protected_assignment`` refusal it replaced is proven in-process by
-		``TestAIRoleGuardsInProcess.test_todo_and_comment_guards_refuse_ai_role_holders``)."""
+		ticket. ``POST /api/resource/ToDo`` names ``ToDo``, which is not audited, but its body names the ticket it
+		references, so the row names the ticket too (``boundary._referenced_target``; see
+		``test_todo_and_comment_denials_name_the_referenced_ticket``). The ``protected_assignment`` refusal it
+		replaced is proven in-process by ``TestAIRoleGuardsInProcess.test_todo_and_comment_guards_refuse_ai_role_holders``."""
 		roles = (
 			self.residue.user("ai", [AI_RECEPTIONIST]),
 			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
@@ -243,7 +254,7 @@ class TestAIPrincipalNativePaths(GuardTestCase):
 						"description": "forged assignment",
 					}
 				},
-				False,  # ToDo is not an audited DocType: the gate leaves no row
+				True,  # ToDo is not audited, but it names the ticket it references: the row names the ticket
 			),
 		)
 		for who in roles:
@@ -253,6 +264,507 @@ class TestAIPrincipalNativePaths(GuardTestCase):
 					if audited:
 						self.assertEqual(row.target_name, ticket)
 		self.assertEqual(self.snapshot(ticket), before)
+
+	def test_todo_and_comment_denials_name_the_referenced_ticket(self) -> None:
+		"""OC-10 / E2E-35 (ticket part), both AI roles: a ``ToDo`` or ``Comment`` request naming an audited record
+		leaves exactly one ``permission_denied`` row naming that record. A create reads the reference from the
+		request body; GET, PUT and DELETE by name read it from the stored row. A request that names no audited
+		record (a ``ToDo`` list read, a ``ToDo`` without a reference, a reference to a DocType that is not audited)
+		leaves no row (documented limitation). Every refusal leaves the ticket and its assignment unchanged."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		assigned = http(
+			"POST",
+			f"{ASSIGN}add",
+			headers=agent.auth,
+			data={"doctype": "HD Ticket", "name": ticket, "assign_to": frappe.as_json([agent.user])},
+		)
+		self.assertEqual(assigned.status, 200, assigned.body)
+		todo = self.tickets.open_todos(ticket)[0].name
+		before = self.snapshot(ticket)
+		comment = {
+			"reference_doctype": TICKET,
+			"reference_name": ticket,
+			"comment_type": "Comment",
+			"content": unique("forged"),
+		}
+		cases = (  # (method, url, request kwargs, the audited record the request names or None)
+			("GET", f"/api/resource/ToDo/{todo}", {}, ticket),
+			("PUT", f"/api/resource/ToDo/{todo}", {"json_body": {"description": "forged"}}, ticket),
+			("DELETE", f"/api/resource/ToDo/{todo}", {}, ticket),
+			("POST", "/api/resource/Comment", {"json_body": comment}, ticket),
+			("GET", "/api/resource/ToDo", {}, None),
+			(
+				"POST",
+				"/api/resource/ToDo",
+				{"json_body": {"description": "forged", "allocated_to": agent.user}},
+				None,
+			),
+			(
+				"POST",
+				"/api/resource/ToDo",
+				{
+					"json_body": {
+						"reference_type": "User",
+						"reference_name": "Administrator",
+						"allocated_to": agent.user,
+						"description": "forged",
+					}
+				},
+				None,
+			),
+			(
+				"POST",
+				"/api/resource/Comment",
+				{
+					"json_body": {
+						"reference_doctype": "ToDo",
+						"reference_name": todo,
+						"comment_type": "Comment",
+					}
+				},
+				None,
+			),
+		)
+		for who in (
+			self.residue.user("ai", [AI_RECEPTIONIST]),
+			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
+		):
+			for method, url, kwargs, target in cases:
+				with self.subTest((who.user, method, url, target)):
+					_response, row = self.declined_by_gate(
+						who, method, url, audited=target is not None, **kwargs
+					)
+					if target is not None:
+						self.assertEqual(row.target_name, target)
+		self.assertEqual(self.snapshot(ticket), before)
+
+	def test_desk_comment_box_add_comment_names_its_form_reference(self) -> None:
+		"""OC-10 / E2E-35 (ticket part), both AI roles: the Desk comment box calls
+		``frappe.desk.form.utils.add_comment`` with ``reference_doctype`` / ``reference_name`` form args, over
+		``/api/method/`` or the legacy ``/?cmd=`` field. A refusal of an audited reference leaves exactly one row naming
+		that record; an unaudited reference leaves none, and the outer ``doctype`` / ``name`` args never attribute it."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		before = self.snapshot(ticket)
+		add = "frappe.desk.form.utils.add_comment"
+		form = {
+			"reference_doctype": TICKET,
+			"reference_name": ticket,
+			"content": unique("forged"),
+			"comment_email": agent.user,
+			"comment_by": agent.user,
+		}
+		cases = (  # (path, form data, extra headers, the audited record the request names or None)
+			(f"/api/method/{add}", form, None, ticket),
+			("/?cmd=" + add, form, ACCEPT_JSON, ticket),
+			(
+				f"/api/method/{add}",
+				{
+					**form,
+					"reference_doctype": "User",
+					"reference_name": "Administrator",
+					"doctype": TICKET,
+					"name": ticket,
+				},
+				None,
+				None,
+			),
+			(
+				"/?cmd=" + add,
+				{
+					**form,
+					"reference_doctype": "User",
+					"reference_name": "Administrator",
+					"doctype": TICKET,
+					"name": ticket,
+				},
+				ACCEPT_JSON,
+				None,
+			),
+		)
+		for who in (
+			self.residue.user("ai", [AI_RECEPTIONIST]),
+			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
+		):
+			for path, data, headers, target in cases:
+				with self.subTest((who.user, path, data.get("reference_doctype"), target)):
+					_response, row = self.declined_by_gate(
+						who, "POST", path, audited=target is not None, data=data, headers=headers
+					)
+					if target is not None:
+						self.assertEqual(row.target_doctype, TICKET)
+						self.assertEqual(row.target_name, target)
+		self.assertEqual(self.snapshot(ticket), before)
+
+	def test_todo_and_comment_creates_name_the_effective_reference(self) -> None:
+		"""OC-10 / E2E-35 (ticket part), both AI roles: a create is attributed to the reference of the document
+		Frappe would actually insert (v16.56.0), whichever request shape carries it. v1 ``POST /api/resource``
+		takes ``data`` (a JSON string or a dict) before the top-level fields, so with conflicting references the
+		effective one is named and an unparseable ``data`` falls back to the top-level fields; v2
+		``POST /api/v2/document`` takes the top-level fields only (``data`` is not unwrapped);
+		``frappe.client.insert``, ``frappe.client.save`` and ``savedocs`` take ``doc`` (an unused outer
+		``doctype`` is ignored; the legacy ``cmd`` form dispatches first); a save of a new document is attributed
+		to its submitted reference (see ``test_saves_of_an_existing_row_name_the_stored_reference`` for existing
+		rows). ``insert_many`` (``docs``) is a documented limitation: declined with no row. Every refusal leaves
+		the tickets unchanged."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		other = self.tickets.ticket()
+		before = (self.snapshot(ticket), self.snapshot(other))
+
+		def todo(target: str, doctype: str = TICKET) -> dict:
+			return {
+				"reference_type": doctype,
+				"reference_name": target,
+				"allocated_to": agent.user,
+				"description": "forged",
+			}
+
+		def comment(target: str) -> dict:
+			return {
+				"reference_doctype": TICKET,
+				"reference_name": target,
+				"comment_type": "Comment",
+				"content": unique("forged"),
+			}
+
+		insert = "/api/method/frappe.client.insert"
+		savedocs = "/api/method/frappe.desk.form.save.savedocs"
+		client_save = "/api/method/frappe.client.save"
+		cases = (  # (method, url, request kwargs, the audited record the effective document names or None)
+			# v1: ``data`` as a JSON string (form field), a JSON string in a JSON body, a dict in a JSON body
+			("POST", "/api/resource/ToDo", {"data": {"data": json.dumps(todo(ticket))}}, ticket),
+			("POST", "/api/resource/ToDo", {"json_body": {"data": json.dumps(todo(ticket))}}, ticket),
+			("POST", "/api/resource/ToDo", {"json_body": {"data": todo(ticket)}}, ticket),
+			("POST", "/api/resource/Comment", {"json_body": {"data": comment(ticket)}}, ticket),
+			# v1: ``data`` wins over conflicting top-level fields; an unparseable ``data`` does not
+			("POST", "/api/resource/ToDo", {"json_body": {**todo(ticket), "data": todo(other)}}, other),
+			(
+				"POST",
+				"/api/resource/ToDo",
+				{"json_body": {**todo(ticket), "data": json.dumps(todo(other))}},
+				other,
+			),
+			("POST", "/api/resource/ToDo", {"json_body": {**todo(ticket), "data": "not json"}}, ticket),
+			(  # the effective document names a record that is not audited: no row, whatever the top level says
+				"POST",
+				"/api/resource/ToDo",
+				{"json_body": {**todo(ticket), "data": todo("Administrator", "User")}},
+				None,
+			),
+			# frappe.client.insert: ``doc`` as a dict or a JSON string
+			(
+				"POST",
+				insert,
+				{"json_body": {"doc": {"doctype": "ToDo", **todo(ticket)}}},
+				ticket,
+			),
+			("POST", insert, {"data": {"doc": json.dumps({"doctype": "ToDo", **todo(ticket)})}}, ticket),
+			(
+				"POST",
+				insert,
+				{"data": {"doc": json.dumps({"doctype": "Comment", **comment(ticket)})}},
+				ticket,
+			),
+			# savedocs: ``doc`` is a JSON string
+			(
+				"POST",
+				savedocs,
+				{
+					"data": {
+						"doc": json.dumps(
+							{"doctype": "ToDo", "name": "new-todo-1", "__islocal": 1, **todo(ticket)}
+						),
+						"action": "Save",
+					}
+				},
+				ticket,
+			),
+			# an unused outer ``doctype`` (Frappe filters it) does not hide the ``doc`` it inserts
+			(
+				"POST",
+				insert,
+				{"data": {"doctype": "User", "doc": json.dumps({"doctype": "ToDo", **todo(ticket)})}},
+				ticket,
+			),
+			(
+				"POST",
+				insert,
+				{"json_body": {"doctype": "User", "doc": {"doctype": "Comment", **comment(ticket)}}},
+				ticket,
+			),
+			# the legacy ``cmd`` dispatch (before URL routing), also over another path and with a decoy
+			(
+				"POST",
+				"/?cmd=frappe.client.insert",
+				{"data": {"doc": json.dumps({"doctype": "ToDo", **todo(ticket)})}, "headers": ACCEPT_JSON},
+				ticket,
+			),
+			(
+				"POST",
+				"/api/method/frappe.ping?cmd=frappe.client.insert",
+				{"data": {"doctype": "User", "doc": json.dumps({"doctype": "Comment", **comment(ticket)})}},
+				ticket,
+			),
+			(
+				"POST",
+				"/?cmd=frappe.client.insert_many",
+				{
+					"data": {"docs": json.dumps([{"doctype": "ToDo", **todo(ticket)}])},
+					"headers": ACCEPT_JSON,
+				},
+				None,
+			),
+			# frappe.client.save and savedocs of a NEW document (no name, a placeholder, an unknown name) insert it
+			(
+				"POST",
+				client_save,
+				{"data": {"doc": json.dumps({"doctype": "ToDo", **todo(ticket)})}},
+				ticket,
+			),
+			(
+				"POST",
+				client_save,
+				{
+					"json_body": {
+						"doc": {
+							"doctype": "Comment",
+							"name": "new-comment-1",
+							"__islocal": 1,
+							**comment(ticket),
+						}
+					}
+				},
+				ticket,
+			),
+			(
+				"POST",
+				"/?cmd=frappe.client.save",
+				{"data": {"doc": json.dumps({"doctype": "ToDo", **todo(ticket)})}, "headers": ACCEPT_JSON},
+				ticket,
+			),
+			(
+				"POST",
+				savedocs,
+				{"data": {"doc": json.dumps({"doctype": "Comment", **comment(ticket)}), "action": "Save"}},
+				ticket,
+			),
+			(  # Known limitation (heuristic): a NAMED save without ``__islocal`` whose row is missing follows
+				# Frappe's update path (and fails there); the attribution still reads the submitted reference.
+				"POST",
+				savedocs,
+				{
+					"data": {
+						"doc": json.dumps(
+							{"doctype": "ToDo", "name": unique("no-such-todo"), **todo(ticket)}
+						),
+						"action": "Save",
+					}
+				},
+				ticket,
+			),
+			# v2: the body is the document, on ``/document/<doctype>`` only (``/doctype/...`` creates nothing)
+			("POST", "/api/v2/document/ToDo", {"json_body": todo(ticket)}, ticket),
+			("POST", "/api/v2/document/Comment", {"json_body": comment(ticket)}, ticket),
+			# both create rules are ``strict_slashes=False``: one trailing slash is the same create
+			("POST", "/api/resource/ToDo/", {"json_body": todo(ticket)}, ticket),
+			("POST", "/api/v1/resource/Comment/", {"json_body": {"data": comment(ticket)}}, ticket),
+			("POST", "/api/v2/document/ToDo/", {"json_body": todo(ticket)}, ticket),
+			("POST", "/api/v2/document/Comment/", {"json_body": comment(ticket)}, ticket),
+			("POST", "/api/v2/document/ToDo", {"json_body": {"data": todo(ticket)}}, None),
+			("POST", "/api/v2/doctype/ToDo", {"json_body": todo(ticket)}, None),
+			# insert_many: a list of documents, documented limitation (no row, no error)
+			(
+				"POST",
+				"/api/method/frappe.client.insert_many",
+				{"json_body": {"docs": [{"doctype": "ToDo", **todo(ticket)}]}},
+				None,
+			),
+			(
+				"POST",
+				"/api/method/frappe.client.insert_many",
+				{"data": {"docs": json.dumps([{"doctype": "ToDo", **todo(ticket)}])}},
+				None,
+			),
+		)
+		for who in (
+			self.residue.user("ai", [AI_RECEPTIONIST]),
+			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
+		):
+			for method, url, kwargs, target in cases:
+				with self.subTest((who.user, method, url, target, str(kwargs)[:120])):
+					_response, row = self.declined_by_gate(
+						who, method, url, audited=target is not None, **kwargs
+					)
+					if target is not None:
+						self.assertEqual(row.target_name, target)
+		self.assertEqual((self.snapshot(ticket), self.snapshot(other)), before)
+
+	def test_recognized_document_requests_ignore_an_outer_decoy_target(self) -> None:
+		"""OC-10 / E2E-35, both AI roles: ``frappe.client.insert`` / ``save`` / ``savedocs`` and the REST creates read
+		only their own document and Frappe ignores every other argument. When that document is a ToDo/Comment with no
+		audited reference (none at all, or an unaudited one such as a ``User``), the request names nothing: an outer
+		``doctype=HD Ticket`` + ``name=<real ticket>`` must not attribute it (a decoy that would write a row naming a
+		ticket the request never touched). The refusal itself is unchanged (HTTP 403 ``PermissionError``)."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		before = self.snapshot(ticket)
+		decoy = {"doctype": TICKET, "name": ticket}
+		bare = {"doctype": "ToDo", "allocated_to": agent.user, "description": "forged"}
+		unaudited = {**bare, "reference_type": "User", "reference_name": "Administrator"}
+		comment = {
+			"doctype": "Comment",
+			"reference_doctype": "User",
+			"reference_name": "Administrator",
+			"comment_type": "Comment",
+			"content": unique("forged"),
+		}
+		cases = []  # (url, form fields, extra headers)
+		for doc in (bare, unaudited, comment):
+			for url, extra in (
+				("/api/method/frappe.client.insert", {}),
+				("/api/method/frappe.client.save", {}),
+				("/api/method/frappe.desk.form.save.savedocs", {"action": "Save"}),
+			):
+				cases.append((url, {**decoy, **extra, "doc": json.dumps(doc)}, None))
+			cases.append(
+				("/?cmd=frappe.client.insert", {**decoy, "doc": json.dumps(doc)}, ACCEPT_JSON),
+			)
+			cases.append(
+				(
+					"/?cmd=frappe.desk.form.save.savedocs",
+					{**decoy, "action": "Save", "doc": json.dumps(doc)},
+					ACCEPT_JSON,
+				),
+			)
+		for who in (
+			self.residue.user("ai", [AI_RECEPTIONIST]),
+			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
+		):
+			for url, data, headers in cases:
+				with self.subTest((who.user, url, data["doc"][:60])):
+					self.declined_by_gate(who, "POST", url, audited=False, data=data, headers=headers)
+			# REST creates (trailing slash included): the body is the document, whatever else it carries
+			for url in ("/api/resource/ToDo", "/api/resource/ToDo/", "/api/v2/document/ToDo/"):
+				with self.subTest((who.user, url)):
+					self.declined_by_gate(
+						who, "POST", url, audited=False, json_body={**unaudited, "name": ticket}
+					)
+			with self.subTest(
+				(who.user, "control: the same decoy with a real reference is attributed to it")
+			):
+				_response, row = self.declined_by_gate(
+					who,
+					"POST",
+					"/api/method/frappe.client.insert",
+					audited=True,
+					data={
+						**decoy,
+						"doc": json.dumps({**bare, "reference_type": TICKET, "reference_name": ticket}),
+					},
+				)
+				self.assertEqual(row.target_name, ticket)
+		self.assertEqual(self.snapshot(ticket), before)
+
+	def test_saves_of_an_existing_row_name_the_stored_reference(self) -> None:
+		"""OC-10 / E2E-35 (ticket part), both AI roles: ``frappe.client.save`` and ``savedocs`` (also by the legacy
+		``cmd`` form) of an EXISTING ToDo name the ticket STORED on that row, whatever reference the submitted
+		``doc`` claims; the refusal leaves the row and both tickets unchanged."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		other = self.tickets.ticket()
+		assigned = http(
+			"POST",
+			f"{ASSIGN}add",
+			headers=agent.auth,
+			data={"doctype": "HD Ticket", "name": ticket, "assign_to": frappe.as_json([agent.user])},
+		)
+		self.assertEqual(assigned.status, 200, assigned.body)
+		todo = self.tickets.open_todos(ticket)[0].name
+		before = (self.snapshot(ticket), self.snapshot(other))
+		stored = frappe.db.get_value("ToDo", todo, ["reference_type", "reference_name"])
+		doc = json.dumps(
+			{
+				"doctype": "ToDo",
+				"name": todo,
+				"reference_type": TICKET,
+				"reference_name": other,
+				"allocated_to": agent.user,
+				"description": "forged",
+			}
+		)
+		roles = (
+			self.residue.user("ai", [AI_RECEPTIONIST]),
+			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
+		)
+		for url, data, headers in (
+			("/api/method/frappe.client.save", {"doc": doc}, None),
+			("/api/method/frappe.desk.form.save.savedocs", {"doc": doc, "action": "Save"}, None),
+			("/?cmd=frappe.client.save", {"doc": doc}, ACCEPT_JSON),
+			("/?cmd=frappe.desk.form.save.savedocs", {"doc": doc, "action": "Save"}, ACCEPT_JSON),
+		):
+			for who in roles:
+				with self.subTest((who.user, url)):
+					_response, row = self.declined_by_gate(
+						who, "POST", url, audited=True, data=data, headers=headers
+					)
+					self.assertEqual(row.target_name, ticket)
+		self.assertEqual(frappe.db.get_value("ToDo", todo, ["reference_type", "reference_name"]), stored)
+		self.assertEqual((self.snapshot(ticket), self.snapshot(other)), before)
+
+	def test_unauthenticated_requests_add_no_reference_lookup_and_no_row(self) -> None:
+		"""A Guest request is unaudited by design (F1/E2E-35 scope: unauthenticated requests): the reference
+		attribution adds no ``ToDo`` / ``Comment`` reference lookup and no audit row for it, while the same
+		requests of an AI role holder still do the lookup and leave the ticket row (the control: the spy sees a
+		lookup there)."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		assigned = http(
+			"POST",
+			f"{ASSIGN}add",
+			headers=agent.auth,
+			data={"doctype": "HD Ticket", "name": ticket, "assign_to": frappe.as_json([agent.user])},
+		)
+		self.assertEqual(assigned.status, 200, assigned.body)
+		todo = self.tickets.open_todos(ticket)[0].name
+		lookups = [list(fields) for fields in boundary.REFERENCE_FIELDS.values()]
+		seen: list[tuple] = []
+		original = type(frappe.local.db).get_value
+
+		def spy(db, *args, **kwargs):
+			if len(args) > 2 and args[2] in lookups:
+				seen.append(args[:2])
+			return original(db, *args, **kwargs)
+
+		requests = (
+			("GET", f"/api/resource/ToDo/{todo}", {}),
+			("PUT", f"/api/resource/ToDo/{todo}", {"json_body": {"description": "forged"}}),
+			("DELETE", f"/api/resource/ToDo/{todo}", {}),
+			("GET", "/api/method/frappe.client.get", {"query": {"doctype": "ToDo", "name": todo}}),
+			(
+				"POST",
+				"/api/resource/ToDo",
+				{"json_body": {"reference_type": TICKET, "reference_name": ticket, "description": "forged"}},
+			),
+		)
+		with patch.object(type(frappe.local.db), "get_value", spy):
+			ai = self.residue.user("ai", [AI_RECEPTIONIST])
+			self.declined_by_gate(ai, "GET", f"/api/resource/ToDo/{todo}", audited=True)
+			self.assertEqual(seen, [("ToDo", todo)])
+			seen.clear()
+			for method, url, kwargs in requests:
+				corr = self.residue.correlation("guest")
+				response = http(method, url, headers=corr, **kwargs)
+				self.assertIn(response.status, (401, 403), (method, url, response.body))
+				self.assertEqual(
+					self.residue.audit_by_correlation(corr["X-Correlation-ID"]), [], (method, url)
+				)
+			self.assertEqual(seen, [])
+		self.assertEqual(
+			frappe.get_all("AI Action Log", filters={"actor": "Guest", "target_name": ticket}, pluck="name"),
+			[],
+		)
 
 	def test_assign_to_add_empty_and_nonempty_refused_for_both_ai_roles(self) -> None:
 		"""Both AI roles, an empty and a non-empty ``assign_to``: declined by the request gate (403, one
@@ -660,6 +1172,323 @@ class TestNonStaffAssignment(GuardTestCase):
 			frappe.set_user("Administrator")
 			frappe.local.ai_protected_denial = None
 			frappe.db.rollback()
+
+
+class TestReferencedTargetInProcess(GuardTestCase):
+	"""``boundary._referenced_target`` called in-process with hand-made requests: malformed or non-dict values
+	name nothing and never raise (``after_request`` would lose the refusal envelope on an exception), a Guest
+	session names nothing and does no lookup, and the reference is read only for ``ToDo`` / ``Comment`` and only
+	when the referenced DocType is audited."""
+
+	def target(self, doctype, name, path, *, form=None, raw=b"", method="POST", resolve=False):
+		request = SimpleNamespace(method=method, path=path, get_data=lambda *args, **kwargs: raw)
+		saved_form = frappe.local.form_dict
+		frappe.local.form_dict = frappe._dict(form or {})
+		try:
+			if resolve:
+				return boundary._resolve_reference(doctype, name, request)
+			return boundary._referenced_target(doctype, name, request)
+		finally:
+			frappe.local.form_dict = saved_form
+
+	def setUp(self) -> None:
+		super().setUp()
+		frappe.set_user("Administrator")
+		self.addCleanup(frappe.set_user, "Administrator")
+
+	def test_well_formed_creates_name_the_effective_reference(self) -> None:
+		ref = {"reference_type": TICKET, "reference_name": "T-1"}
+		self.assertEqual(self.target("ToDo", None, "/api/resource/ToDo", form=ref), (TICKET, "T-1"))
+		self.assertEqual(
+			self.target("ToDo", None, "/api/resource/ToDo", form={"data": json.dumps(ref)}), (TICKET, "T-1")
+		)
+		self.assertEqual(
+			self.target("ToDo", None, "/api/resource/ToDo", raw=json.dumps(ref).encode()), (TICKET, "T-1")
+		)
+		self.assertEqual(self.target("ToDo", None, "/api/v1/resource/ToDo", form=ref), (TICKET, "T-1"))
+		comment = {"reference_doctype": TICKET, "reference_name": "T-2"}
+		self.assertEqual(self.target("Comment", None, "/api/resource/Comment", form=comment), (TICKET, "T-2"))
+
+	def test_add_comment_names_its_form_reference_on_either_route(self) -> None:
+		"""``frappe.desk.form.utils.add_comment`` is recognized from its form args on ``/api/method/`` and on the
+		legacy ``cmd`` field. An unaudited reference is recognized with no record (no fallback to the outer
+		``doctype`` / ``name``), a Guest session is not resolved at all."""
+		add = "frappe.desk.form.utils.add_comment"
+		ref = {"reference_doctype": TICKET, "reference_name": "T-1", "content": "x"}
+		outer = {"doctype": TICKET, "name": "T-9"}
+		for case, path, form, expected in (
+			("api/method", f"/api/method/{add}", ref, ((TICKET, "T-1"), True)),
+			("legacy cmd", "/", {"cmd": add, **ref}, ((TICKET, "T-1"), True)),
+			(
+				"unaudited reference, outer decoy",
+				f"/api/method/{add}",
+				{**outer, "reference_doctype": "User", "reference_name": "Administrator"},
+				(None, True),
+			),
+			(
+				"unaudited reference, legacy cmd, outer decoy",
+				"/",
+				{**outer, "cmd": add, "reference_doctype": "User", "reference_name": "Administrator"},
+				(None, True),
+			),
+			("no reference", f"/api/method/{add}", {"content": "x"}, (None, True)),
+			(
+				"reference name not a string",
+				f"/api/method/{add}",
+				{**ref, "reference_name": ["T-1"]},
+				(None, True),
+			),
+		):
+			with self.subTest(case):
+				self.assertEqual(self.target("Comment", None, path, form=form, resolve=True), expected)
+		frappe.set_user("Guest")
+		self.assertEqual(
+			self.target("Comment", None, f"/api/method/{add}", form=ref, resolve=True), (None, False)
+		)
+
+	def test_malformed_or_unreferenced_input_names_nothing(self) -> None:
+		ref = {"reference_type": TICKET, "reference_name": "T-1"}
+		insert = "/api/method/frappe.client.insert"
+		for case, args, kwargs in (
+			("data is a list", ("ToDo", None, "/api/resource/ToDo"), {"form": {"data": [ref]}}),
+			("data is a number", ("ToDo", None, "/api/resource/ToDo"), {"form": {"data": 5}}),
+			("data is a JSON list", ("ToDo", None, "/api/resource/ToDo"), {"form": {"data": "[1, 2]"}}),
+			("raw body is a JSON list", ("ToDo", None, "/api/resource/ToDo"), {"raw": b"[1]"}),
+			(
+				"name is not a string",
+				("ToDo", None, "/api/resource/ToDo"),
+				{"form": {**ref, "reference_name": 7}},
+			),
+			(
+				"name is a list",
+				("ToDo", None, "/api/resource/ToDo"),
+				{"form": {**ref, "reference_name": ["T-1"]}},
+			),
+			("name is empty", ("ToDo", None, "/api/resource/ToDo"), {"form": {**ref, "reference_name": ""}}),
+			(
+				"type is a list",
+				("ToDo", None, "/api/resource/ToDo"),
+				{"form": {**ref, "reference_type": [TICKET]}},
+			),
+			(
+				"type is not audited",
+				("ToDo", None, "/api/resource/ToDo"),
+				{"form": {**ref, "reference_type": "User"}},
+			),
+			("no reference", ("ToDo", None, "/api/resource/ToDo"), {"form": {"description": "x"}}),
+			("doc is not JSON", ("ToDo", None, insert), {"form": {"doc": "not json"}}),
+			("doc is a list", ("ToDo", None, insert), {"form": {"doc": [{"doctype": "ToDo", **ref}]}}),
+			(
+				"doc is a JSON list",
+				("ToDo", None, insert),
+				{"form": {"doc": json.dumps([{"doctype": "ToDo"}])}},
+			),
+			("doc is another DocType", ("ToDo", None, insert), {"form": {"doc": {"doctype": "Note", **ref}}}),
+			("doc is missing", ("ToDo", None, insert), {"form": {}}),
+			(
+				"insert_many docs",
+				("ToDo", None, "/api/method/frappe.client.insert_many"),
+				{"form": {"docs": [ref]}},
+			),
+			("list read", ("ToDo", None, "/api/resource/ToDo"), {"form": ref, "method": "GET"}),
+			("not ToDo or Comment", ("Note", None, "/api/resource/Note"), {"form": ref}),
+			("no DocType", (None, None, "/api/resource/ToDo"), {"form": ref}),
+		):
+			with self.subTest(case):
+				self.assertIsNone(self.target(*args, **kwargs))
+
+	def test_rpc_documents_are_read_from_doc_under_the_effective_method(self) -> None:
+		"""``frappe.client.insert`` / ``frappe.client.save`` / ``savedocs`` name the reference of their own ``doc``
+		whatever other arguments ride along (Frappe filters unused ones), and the legacy ``cmd`` field decides the
+		method before the URL does (``frappe/app.py``)."""
+		ref = {"reference_type": TICKET, "reference_name": "T-1"}
+		todo = {"doctype": "ToDo", **ref}
+		insert = "/api/method/frappe.client.insert"
+		save = "/api/method/frappe.client.save"
+		savedocs = "/api/method/frappe.desk.form.save.savedocs"
+		expected = (TICKET, "T-1")
+		for case, args, form in (
+			("outer doctype decoy", ("User", None, insert), {"doctype": "User", "doc": todo}),
+			(
+				"outer doctype and name decoy",
+				("User", "x", insert),
+				{"doctype": "User", "name": "x", "doc": todo},
+			),
+			("decoy, JSON string doc", ("User", None, insert), {"doctype": "User", "doc": json.dumps(todo)}),
+			("legacy cmd on /", ("User", None, "/"), {"cmd": "frappe.client.insert", "doc": todo}),
+			(
+				"legacy cmd, decoy",
+				("User", None, "/"),
+				{"cmd": "frappe.client.insert", "doctype": "User", "doc": todo},
+			),
+			(
+				"legacy cmd over another path",
+				("ToDo", None, "/api/method/frappe.ping"),
+				{"cmd": "frappe.client.insert", "doc": todo},
+			),
+			("legacy cmd save", ("User", None, "/"), {"cmd": "frappe.client.save", "doc": todo}),
+			(
+				"legacy cmd savedocs",
+				("User", None, "/"),
+				{"cmd": "frappe.desk.form.save.savedocs", "doc": todo},
+			),
+			("client.save, no name", ("User", None, save), {"doctype": "User", "doc": todo}),
+			("client.save, placeholder name", ("User", None, save), {"doc": {**todo, "name": "new-todo-1"}}),
+			("savedocs, no name", ("User", None, savedocs), {"doc": todo, "action": "Save"}),
+			("savedocs, placeholder name", ("User", None, savedocs), {"doc": {**todo, "name": "new-todo-1"}}),
+			("v1 versioned path", ("ToDo", None, "/api/v1/method/frappe.client.insert"), {"doc": todo}),
+		):
+			with self.subTest(case):
+				self.assertEqual(self.target(*args, form=form), expected)
+		for case, args, form in (
+			("cmd wins over an insert path", ("ToDo", None, insert), {"cmd": "frappe.ping", "doc": todo}),
+			("cmd is not a string", ("ToDo", None, insert), {"cmd": ["frappe.client.insert"], "doc": todo}),
+			("insert_many by cmd", ("ToDo", None, "/"), {"cmd": "frappe.client.insert_many", "docs": [todo]}),
+			("no doc, outer target only", ("ToDo", "TODO-1", insert), {"doctype": "ToDo", "name": "TODO-1"}),
+			(
+				"doc is another DocType, outer ToDo",
+				("ToDo", None, insert),
+				{"doctype": "ToDo", "doc": {"doctype": "User", **ref}},
+			),
+		):
+			with self.subTest(case):
+				with patch.object(type(frappe.local.db), "get_value") as get_value:
+					self.assertIsNone(self.target(*args, form=form))
+				get_value.assert_not_called()
+
+	def test_recognized_requests_without_an_audited_reference_are_flagged(self) -> None:
+		"""``_resolve_reference`` flags a request whose effective ToDo/Comment document was resolved: with no audited
+		reference it names nothing AND the caller must not fall back to the outer ``doctype``/``name`` (a decoy). A
+		shape it does not handle (malformed ``doc``, another DocType, a read by name, a Guest) is not flagged, so the
+		caller's existing fallback is unchanged."""
+		ref = {"reference_type": TICKET, "reference_name": "T-1"}
+		unaudited = {"reference_type": "User", "reference_name": "Administrator"}
+		insert = "/api/method/frappe.client.insert"
+		save = "/api/method/frappe.client.save"
+		savedocs = "/api/method/frappe.desk.form.save.savedocs"
+		decoy = {"doctype": TICKET, "name": "T-DECOY"}
+		for case, args, form in (
+			("insert, no reference", (TICKET, "T-DECOY", insert), {**decoy, "doc": {"doctype": "ToDo"}}),
+			(
+				"insert, unaudited reference",
+				(TICKET, "T-DECOY", insert),
+				{**decoy, "doc": {"doctype": "ToDo", **unaudited}},
+			),
+			(
+				"save, unaudited reference",
+				(TICKET, "T-DECOY", save),
+				{**decoy, "doc": json.dumps({"doctype": "ToDo", **unaudited})},
+			),
+			(
+				"savedocs, Comment, unaudited reference",
+				(TICKET, "T-DECOY", savedocs),
+				{**decoy, "doc": {"doctype": "Comment", "reference_doctype": "User", "reference_name": "x"}},
+			),
+			(
+				"legacy cmd",
+				(TICKET, "T-DECOY", "/"),
+				{**decoy, "cmd": "frappe.client.insert", "doc": {"doctype": "ToDo", **unaudited}},
+			),
+			("v1 create, no reference", ("ToDo", None, "/api/resource/ToDo"), {"description": "x"}),
+			("v1 create, trailing slash", ("ToDo", None, "/api/resource/ToDo/"), unaudited),
+			("v2 create, trailing slash", ("ToDo", None, "/api/v2/document/ToDo/"), unaudited),
+		):
+			with self.subTest(case):
+				self.assertEqual(self.target(*args, form=form, resolve=True), (None, True))
+		for case, args, form, method in (
+			("doc is not JSON", (TICKET, "T-DECOY", insert), {**decoy, "doc": "not json"}, "POST"),
+			(
+				"doc is another DocType",
+				(TICKET, "T-DECOY", insert),
+				{**decoy, "doc": {"doctype": "Note", **unaudited}},
+				"POST",
+			),
+			("insert_many", (TICKET, "T-DECOY", "/"), {**decoy, "cmd": "frappe.client.insert_many"}, "POST"),
+			("data is a list", ("ToDo", None, "/api/resource/ToDo"), {"data": [ref]}, "POST"),
+			("list read", ("ToDo", None, "/api/resource/ToDo"), ref, "GET"),
+			("by name, no stored row", ("ToDo", "TODO-1", "/api/resource/ToDo/TODO-1"), {}, "GET"),
+			("not ToDo or Comment", ("Note", None, "/api/resource/Note"), ref, "POST"),
+		):
+			with self.subTest(case):
+				self.assertEqual(self.target(*args, form=form, method=method, resolve=True), (None, False))
+		with self.subTest("an audited reference is returned and flagged"):
+			self.assertEqual(
+				self.target(
+					TICKET, "T-DECOY", insert, form={**decoy, "doc": {"doctype": "ToDo", **ref}}, resolve=True
+				),
+				((TICKET, "T-1"), True),
+			)
+		with self.subTest("a Guest is not flagged"):
+			frappe.set_user("Guest")
+			self.assertEqual(
+				self.target("ToDo", None, "/api/resource/ToDo", form=ref, resolve=True), (None, False)
+			)
+
+	def test_saves_name_the_stored_reference_of_an_existing_row(self) -> None:
+		"""``frappe.client.save`` / ``savedocs`` naming an existing row use its STORED reference, never the
+		submitted one; a new or unknown document uses the submitted reference; ``insert`` never looks a row up."""
+		submitted = {"doctype": "ToDo", "reference_type": TICKET, "reference_name": "T-SUBMITTED"}
+		save = "/api/method/frappe.client.save"
+		savedocs = "/api/method/frappe.desk.form.save.savedocs"
+		fields = list(boundary.REFERENCE_FIELDS["ToDo"])
+		for path in (save, savedocs, "/"):
+			form = {"doc": {**submitted, "name": "TODO-1"}}
+			if path == "/":
+				form["cmd"] = "frappe.client.save"
+			with self.subTest(path, stored=True):
+				with patch.object(
+					type(frappe.local.db), "get_value", return_value=(TICKET, "T-STORED")
+				) as get_value:
+					self.assertEqual(self.target("ToDo", None, path, form=form), (TICKET, "T-STORED"))
+				get_value.assert_called_once_with("ToDo", "TODO-1", fields)
+			with self.subTest(path, stored_but_not_audited=True):
+				with patch.object(type(frappe.local.db), "get_value", return_value=("User", "Administrator")):
+					self.assertIsNone(self.target("ToDo", None, path, form=form))
+			with self.subTest(path, unknown_name=True):
+				with patch.object(type(frappe.local.db), "get_value", return_value=None):
+					self.assertEqual(self.target("ToDo", None, path, form=form), (TICKET, "T-SUBMITTED"))
+		with self.subTest("insert ignores a name"):
+			with patch.object(type(frappe.local.db), "get_value") as get_value:
+				form = {"doc": {**submitted, "name": "TODO-1"}}
+				result = self.target("ToDo", None, "/api/method/frappe.client.insert", form=form)
+			self.assertEqual(result, (TICKET, "T-SUBMITTED"))
+			get_value.assert_not_called()
+
+	def test_only_the_exact_rest_create_routes_attribute_a_create(self) -> None:
+		ref = {"reference_type": TICKET, "reference_name": "T-1"}
+		for path in (
+			"/api/resource/ToDo",
+			"/api/v1/resource/ToDo",
+			"/api/v2/document/ToDo",
+			# both create rules are registered with ``strict_slashes=False`` (v16.56.0): one trailing slash is a create
+			"/api/resource/ToDo/",
+			"/api/v1/resource/ToDo/",
+			"/api/v2/document/ToDo/",
+		):
+			with self.subTest(path):
+				self.assertEqual(self.target("ToDo", None, path, form=ref), (TICKET, "T-1"))
+		for path in (
+			"/api/v2/doctype/ToDo",  # Frappe registers no create on it
+			"/api/v2/doctype/ToDo/",
+			"/api/v2/document/ToDo/x/y",
+			"/api/resource/ToDo/x/y",
+			"/api/v3/resource/ToDo",
+		):
+			with self.subTest(path):
+				self.assertIsNone(self.target("ToDo", None, path, form=ref))
+		with self.subTest("cmd dispatches before the REST route"):
+			self.assertIsNone(
+				self.target("ToDo", None, "/api/resource/ToDo", form={**ref, "cmd": "frappe.ping"})
+			)
+
+	def test_guest_session_names_nothing_and_does_no_lookup(self) -> None:
+		ref = {"reference_type": TICKET, "reference_name": "T-1"}
+		frappe.set_user("Guest")
+		with patch.object(type(frappe.local.db), "get_value") as get_value:
+			self.assertIsNone(self.target("ToDo", None, "/api/resource/ToDo", form=ref))
+			self.assertIsNone(self.target("ToDo", "TODO-1", "/api/resource/ToDo/TODO-1", method="GET"))
+			self.assertIsNone(self.target("Comment", "abc", "/api/resource/Comment/abc", method="DELETE"))
+		get_value.assert_not_called()
 
 
 class TestAIRoleGuardsInProcess(GuardTestCase):
