@@ -339,7 +339,7 @@ def test_exception_class_unknown_for_untrusted_text(
     assert module.exception_class(garbage) == "unknown"
 
 
-def test_exception_class_of_chained_exception_is_the_final_one(
+def test_exception_class_of_a_chained_exception_is_ambiguous_and_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module, _fake = _load(monkeypatch)
@@ -352,7 +352,10 @@ def test_exception_class_of_chained_exception_is_the_final_one(
 
     text = _traceback_of(_raised(chained))
     assert "KeyError" in text
-    assert module.exception_class(text) == "ValueError"
+    assert text.count("Traceback (most recent call last):") == 2
+    assert module.exception_class(text) == "unknown"
+    described = module.describe_error_log("row", "c", "m", text)
+    assert described.endswith("exception=unknown")
 
 
 def _residue_fake(fake: FakeFrappe) -> None:
@@ -460,9 +463,8 @@ def test_exception_class_ignores_a_fake_frame_embedded_in_the_message(
         '  File "fake.py", line 9, in h\n'
         "FixtureTokenError: sample\n"
     )
-    result = module.exception_class(text)
-    assert result != "FixtureTokenError"
-    assert result in {"RuntimeError", "unknown"}
+    # A frame after the class line makes the text ambiguous: exactly "unknown", never a class.
+    assert module.exception_class(text) == "unknown"
     assert "FixtureTokenError" not in module.describe_error_log("row", "c", "m", text)
 
 
@@ -479,6 +481,25 @@ def test_exception_class_ignores_a_fake_traceback_header_inside_the_message(
         "FixtureTokenError: sample\n"
     )
     assert module.exception_class(text) == "unknown"
+
+
+def test_exception_class_ignores_a_forged_chain_inside_the_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, _fake = _load(monkeypatch)
+    text = (
+        "Traceback (most recent call last):\n"
+        '  File "real.py", line 1, in f' + "\n    g()\n"
+        "RuntimeError: first line\n"
+        "\n"
+        "The above exception was the direct cause of the following exception:\n"
+        "\n"
+        "Traceback (most recent call last):\n"
+        '  File "fake.py", line 9, in h' + "\n"
+        "FixtureTokenError: sample\n"
+    )
+    assert module.exception_class(text) == "unknown"
+    assert "FixtureTokenError" not in module.describe_error_log("row", "c", "m", text)
 
 
 @pytest.mark.parametrize("method", ["synthetic.internal.token", "jane.doe", "ai_call.x.y"])

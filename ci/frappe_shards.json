@@ -80,7 +80,7 @@
       "seconds": 0.0
     },
     "ai_call_center.tests.test_kb_tkt2_tickets": {
-      "tests": 23,
+      "tests": 25,
       "seconds": 37.1
     },
     "ai_call_center.tests.test_kb_token_search": {
@@ -124,7 +124,7 @@
       "seconds": 51.8
     },
     "ai_call_center.tests.test_sec02f_profile": {
-      "tests": 34,
+      "tests": 35,
       "seconds": 62.6
     },
     "ai_call_center.tests.test_sec02g_get_operation": {

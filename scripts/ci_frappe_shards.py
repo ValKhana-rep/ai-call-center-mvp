@@ -43,6 +43,7 @@ from typing import TextIO
 REPO = Path(__file__).resolve().parents[1]
 MANIFEST = REPO / "ci" / "frappe_shards.json"
 APP = "ai_call_center"
+PLAN_SHARDS = 4  # the ci.yml matrix runs exactly these shards; the manifest must agree
 APP_PATH = REPO / "apps" / APP / APP
 # Every `bench run-tests` invocation boots Frappe and the test environment (about 1 s in CI run
 # 47597190855); it is part of a module's cost when each module is its own invocation.
@@ -130,11 +131,13 @@ def load_manifest(path: Path = MANIFEST) -> Manifest:
         if not (
             isinstance(info, dict)
             and _is_int(info.get("tests"))
-            and info["tests"] >= 0
+            and info["tests"] >= 1
             and _is_number(info.get("seconds"))
             and info["seconds"] >= 0
         ):
-            raise ShardError(f"{path}: module {name!r} needs integer 'tests' and number 'seconds'")
+            raise ShardError(
+                f"{path}: module {name!r} needs integer 'tests' >= 1 and number 'seconds'"
+            )
         modules[str(name)] = ModuleInfo(int(info["tests"]), float(info["seconds"]))
     return Manifest(count, modules)
 
@@ -299,6 +302,11 @@ def build_manifest(
     for name in names:
         counts = [p[name][0] for p in profiles if name in p]
         secs = [p[name][1] for p in profiles if name in p]
+        if max(counts, default=0) < 1:
+            raise ShardError(
+                f"module {name} has no profiled tests (missing or zero profile data); "
+                "a module without a test floor cannot be sharded safely"
+            )
         modules[name] = {
             "tests": max(counts, default=0),
             "seconds": round(sum(secs) / len(secs), 1) if secs else 0.0,
@@ -323,6 +331,11 @@ def _cmd_table(manifest: Manifest) -> int:
 
 
 def _cmd_plan(manifest: Manifest, shard: int, out: Path) -> int:
+    if manifest.shards != PLAN_SHARDS:
+        raise ShardError(
+            f"manifest shard count is {manifest.shards}, but the CI matrix runs exactly "
+            f"{PLAN_SHARDS} shards"
+        )
     verify(manifest, discover_modules())
     chosen = select(manifest, shard)
     if not chosen.modules or chosen.tests < 1:

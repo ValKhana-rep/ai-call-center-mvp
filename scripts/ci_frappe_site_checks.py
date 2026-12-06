@@ -97,10 +97,6 @@ EXCEPTION_NAMES = ("KeyboardInterrupt", "SystemExit", "StopIteration")
 METHOD_PATH = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 METHOD_CODE_PREFIXES = ("ai_call_center.", "frappe.", "helpdesk.", "erpnext.")
 TRACEBACK_HEADER = "Traceback (most recent call last):"
-CHAIN_SEPARATORS = (
-    "The above exception was the direct cause of the following exception:",
-    "During handling of the above exception, another exception occurred:",
-)
 TRACEBACK_FRAME = re.compile(r'^\s+File ".*", line \d+')
 TRACEBACK_EXCEPTION = re.compile(r"^([A-Za-z_][\w.]*)(?::\s|:$|$)")
 Query = tuple[str, dict[str, Any], tuple[str, ...]]
@@ -254,24 +250,23 @@ class Labeler:
 def exception_class(error: object) -> str:
     """The exception CLASS of a traceback, from its structural position only; never message text.
 
-    Anchored on structure, not on any single line: find the last top-level
+    Anchored on structure, not on any single line: find the one top-level
     ``Traceback (most recent call last):`` header, walk its contiguous block of indented frame
     lines (``  File "...", line N`` plus source lines), and take the first non-indented line after
-    that block as the class line. A second header is trusted only when it follows an interpreter
-    chain separator, and anything that looks like a frame AFTER the class line (an indented
-    ``File`` line inside a multi-line exception message) makes the whole text ``unknown``. So do
-    a missing header/frame/class line, a non-dotted-identifier, and a final segment that does not
-    end in Error/Exception/Warning (or is not KeyboardInterrupt/SystemExit/StopIteration).
+    that block as the class line. MORE THAN ONE header is ambiguous (a real exception chain and a
+    message that forges one look the same), so the whole text is ``unknown``; so is anything that
+    looks like a frame AFTER the class line (an indented ``File`` line inside a multi-line
+    exception message). So do a missing header/frame/class line, a non-dotted-identifier, and a
+    final segment that does not end in Error/Exception/Warning (or is not
+    KeyboardInterrupt/SystemExit/StopIteration).
     """
     lines = str(error or "").splitlines()
     headers = [i for i, line in enumerate(lines) if line.rstrip() == TRACEBACK_HEADER]
     if not headers:
         return "unknown"
-    start = headers[-1]
     if len(headers) > 1:
-        before = next((ln.strip() for ln in reversed(lines[:start]) if ln.strip()), "")
-        if before not in CHAIN_SEPARATORS:
-            return "unknown"
+        return "unknown"
+    start = headers[0]
     cursor = start + 1
     if cursor >= len(lines) or not TRACEBACK_FRAME.match(lines[cursor]):
         return "unknown"

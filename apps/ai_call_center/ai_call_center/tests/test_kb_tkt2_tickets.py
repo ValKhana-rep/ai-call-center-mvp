@@ -103,19 +103,29 @@ class TestTicketResidueCleanup(TicketToolTestCase):
 		removed. Three rows inserted before the cleanup stay: a HISTORICAL row of the same session with the
 		same predicate fields and details, one of a different session, and one of the same session with
 		another reason."""
-		hook_rows, inserted, same_session, _paths = self.cleanup_with_bystanders(with_customer=False)
+		hook_rows, inserted, same_session, _info = self.cleanup_with_bystanders(cascade=False)
 		self.assertEqual(len(hook_rows), 1, "deleting the Contact must write exactly one hook row")
 		self.assert_only_hook_rows_removed(hook_rows, inserted, same_session)
 
 	def test_cleanup_through_the_customer_path_removes_only_the_hook_row(self) -> None:
-		"""The verified Contact is linked to an HD Customer, so ``cleanup`` reaches it through the HD
-		Customer / ERPNext Customer deletes before its own direct Contact delete. Whichever of those deletes
-		removes the Contact (the recorded path; a cascade, or the direct delete as the fallback), exactly one
-		``contact_deleted`` hook row is written for it, ``cleanup`` removes exactly that row by name, and the
-		three bystanders stay."""
-		hook_rows, inserted, same_session, paths = self.cleanup_with_bystanders(with_customer=True)
-		self.assertIn(paths.get("contact_removed_by"), {"HD Customer", "Customer", "Contact"}, paths)
-		self.assertEqual(len(hook_rows), 1, "deleting the Contact must write exactly one hook row")
+		"""Deterministic SIMULATED cascade (Helpdesk does not cascade: ``HDCustomer.on_trash`` leaves Contacts
+		alone and the ERPNext Customer mirror exists only when ``ERPNext HD Settings.enabled`` is on, so in
+		reality the direct Contact delete removes it; the spy makes the customer delete take the Contact with
+		it so the snapshot position is proven either way). The verified Contact is linked to an HD Customer and the ``delete_doc`` spy
+		makes the HD Customer delete also delete that Contact (through the real ``delete_doc``, inside the
+		customer call), which is what a cascade does. Required: the Contact is gone right after the HD Customer
+		delete, the Contact loop never deletes it (no direct Contact ``delete_doc``), exactly one
+		``contact_deleted`` hook row exists and ``cleanup`` removed exactly it by name, and the three
+		bystanders stay. It fails if the ``before`` snapshot in ``TicketResidue.cleanup`` moves below the
+		customer deletes: the cascade has then already written its hook row and removed the Contact, so the
+		row is in ``before`` and the Contact is not in ``existing``, ``remove_contact_invalidations`` skips it
+		and the hook row stays behind (``remaining`` would then differ from the three bystanders)."""
+		hook_rows, inserted, same_session, info = self.cleanup_with_bystanders(cascade=True)
+		self.assertIs(info["member_row_before_cleanup"], True, info)
+		self.assertEqual(info["contact_removed_by"], "HD Customer", info)
+		self.assertIs(info["contact_gone_after_customer_delete"], True, info)
+		self.assertEqual(info["direct_contact_deletes"], 0, "the Contact loop must not delete it")
+		self.assertEqual(len(hook_rows), 1, "the cascaded Contact delete must write exactly one hook row")
 		self.assert_only_hook_rows_removed(hook_rows, inserted, same_session)
 
 	def session_rows(self, target: str, reason: str) -> set[str]:
@@ -127,16 +137,19 @@ class TestTicketResidueCleanup(TicketToolTestCase):
 			)
 		)
 
-	def cleanup_with_bystanders(
-		self, *, with_customer: bool
-	) -> tuple[set[str], set[str], str, dict[str, str]]:
+	def cleanup_with_bystanders(self, *, cascade: bool) -> tuple[set[str], set[str], str, dict[str, object]]:
 		"""Insert three bystander rows, run ``TicketResidue.cleanup`` under a ``delete_doc`` spy and return
-		``(hook_rows, inserted, same_session, paths)``: the hook rows (exact names) written by the deletes
-		during cleanup, the bystander names, the same-session bystander and which delete doctype first made
-		the Contact disappear (``paths['contact_removed_by']``)."""
+		``(hook_rows, inserted, same_session, info)``: the hook rows (exact names) written by the deletes
+		during cleanup, the bystander names, the same-session bystander and what the spy saw (which delete
+		first made the Contact disappear, whether it was gone right after the customer delete, and how many
+		direct Contact deletes ran). With ``cascade`` the Contact is linked to an HD Customer and the spy
+		deletes it inside that customer's delete."""
 		contact, _email = self.linked_caller()
-		if with_customer:
-			self.tickets.hd_customer(contact)
+		member_row = False
+		if cascade:
+			customer = self.tickets.hd_customer(contact)
+			child = frappe.get_meta("HD Customer").get_field("contacts").options  # the member link rows
+			member_row = bool(frappe.db.exists(child, {"parent": customer, "contact_name": contact}))
 		session_id = session_name(self.session)
 		details = {"contact": contact}
 
@@ -164,14 +177,22 @@ class TestTicketResidueCleanup(TicketToolTestCase):
 
 		real_delete_doc = frappe.delete_doc
 		hook_rows: set[str] = set()
-		paths: dict[str, str] = {}
+		info: dict[str, object] = {"direct_contact_deletes": 0, "member_row_before_cleanup": member_row}
+		cascaded = False
 
 		def delete_doc(doctype, *args, **kwargs):
+			nonlocal cascaded
 			result = real_delete_doc(doctype, *args, **kwargs)
-			# the rows the Contact's on_trash hook wrote, by exact name (a cascade runs inside this call)
+			if cascade and doctype == "HD Customer" and not cascaded:
+				cascaded = True  # the cascade: the customer delete also deletes its Contact, in the same call
+				real_delete_doc("Contact", contact, ignore_permissions=True, force=True)
+				info["contact_gone_after_customer_delete"] = not frappe.db.exists("Contact", contact)
+			elif doctype == "Contact":
+				info["direct_contact_deletes"] = int(str(info["direct_contact_deletes"])) + 1
+			# the rows the Contact's on_trash hook wrote, by exact name
 			new = self.session_rows(session_id, "contact_deleted") - {same_session}
-			if new and "contact_removed_by" not in paths:
-				paths["contact_removed_by"] = str(doctype)
+			if new and "contact_removed_by" not in info:
+				info["contact_removed_by"] = str(doctype)
 			hook_rows.update(new)
 			return result
 
@@ -180,7 +201,7 @@ class TestTicketResidueCleanup(TicketToolTestCase):
 		frappe.db.rollback()
 		self.assertFalse(frappe.db.exists("Contact", contact))
 		self.hook_session = session_id
-		return hook_rows, inserted, same_session, paths
+		return hook_rows, inserted, same_session, info
 
 	def assert_only_hook_rows_removed(
 		self, hook_rows: set[str], inserted: set[str], same_session: str

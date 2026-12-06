@@ -176,6 +176,30 @@ def test_plan_fails_closed_when_the_manifest_is_stale(
     assert not (tmp_path / "o").exists()
 
 
+@pytest.mark.parametrize("tests", [0, -1, "3", 1.5, None])
+def test_manifest_rejects_a_module_floor_below_one(tmp_path: Path, tests: object) -> None:
+    data = json.loads((REPO / "ci" / "frappe_shards.json").read_text(encoding="utf-8"))
+    data["modules"]["ai_call_center.tests.test_api"]["tests"] = tests
+    path = tmp_path / "floor.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(shards.ShardError, match="test_api"):
+        shards.load_manifest(path)
+
+
+@pytest.mark.parametrize("count", [1, 3, 5, 8])
+def test_plan_fails_closed_unless_the_manifest_shard_count_is_four(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], count: int
+) -> None:
+    data = json.loads((REPO / "ci" / "frappe_shards.json").read_text(encoding="utf-8"))
+    data["shards"] = count
+    path = tmp_path / "count.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    args = ["--manifest", str(path), "plan", "--shard", "1", "--out", str(tmp_path / "o")]
+    assert shards.main(args) == 1
+    assert f"manifest shard count is {count}" in capsys.readouterr().err
+    assert not (tmp_path / "o").exists()
+
+
 def _synthetic_manifest(counts: dict[str, int]) -> object:
     return shards.Manifest(1, {m: shards.ModuleInfo(n, 1.0) for m, n in counts.items()})
 
@@ -275,7 +299,9 @@ def test_profile_attributes_wall_clock_gaps_to_the_owning_module() -> None:
         "ai_call_center.tests.test_a": (2, 3.0),
         "ai_call_center.tests.test_b": (1, 2.0),
     }
-    built = shards.build_manifest([log, log], 4, "test", ["ai_call_center.tests.test_empty"])
+    built = shards.build_manifest([log, log], 4, "test")
     modules = built["modules"]
     assert modules["ai_call_center.tests.test_a"] == {"tests": 2, "seconds": 3.0}
-    assert modules["ai_call_center.tests.test_empty"] == {"tests": 0, "seconds": 0.0}
+    # A module with no profile data (or zero tests) fails closed instead of getting floor 0.
+    with pytest.raises(shards.ShardError, match="test_empty"):
+        shards.build_manifest([log, log], 4, "test", ["ai_call_center.tests.test_empty"])
