@@ -17,6 +17,7 @@ tests/test_secret_scan_range.py, they skip when it is missing locally and fail u
 ``CI=true``, where the root-pytest skip floor also rejects any skip.
 """
 
+import json
 import os
 import re
 import shutil
@@ -584,8 +585,115 @@ def test_frappe_floor_is_in_an_ordinary_file() -> None:
     assert re.fullmatch(r"[0-9]+\n?", floor.read_text(encoding="utf-8"))
     assert int(floor.read_text(encoding="utf-8")) > 0
     assert "FRAPPE_MIN_TESTS" not in text
-    assert text.count('--min-tests-file "${GITHUB_WORKSPACE}/ci/frappe_min_tests.txt"') == 2
+    # Each shard checks its own two logs against its shard floor (the sum of its modules'
+    # manifest test counts); tests/test_ci_frappe_shards.py proves the shard floors sum to the
+    # global floor in ci/frappe_min_tests.txt, which may be raised but never lowered.
+    assert text.count("--min-tests-file /tmp/frappe-shard/min_tests.txt") == 2
+    assert all("frappe_min_tests" not in block for block in _run_blocks(CI_YML))
     assert not re.search(r"--min-tests(?:-file)?\s+['\"]?\d", text)
+
+
+def _block_lines(job: Job, key: str) -> list[str]:
+    """Stripped lines nested under a job-level ``key:`` (one level of children or deeper)."""
+    start = job.lines.index(" " * job.child_indent + f"{key}:")
+    nested: list[str] = []
+    for line in job.lines[start + 1 :]:
+        if line.strip() and len(line) - len(line.lstrip(" ")) <= job.child_indent:
+            break
+        nested.append(line.strip())
+    return [line for line in nested if line]
+
+
+def test_frappe_tests_is_exactly_four_isolated_shards() -> None:
+    jobs = _jobs(CI_YML)
+    frappe = jobs["frappe-tests"]
+    # One matrix leg per shard, every leg reports, nothing added or removed by include/exclude.
+    assert _block_lines(frappe, "strategy") == [
+        "fail-fast: false",
+        "matrix:",
+        "shard: [1, 2, 3, 4]",
+    ]
+    # The shard count the workflow runs is the shard count the partition was proven for.
+    manifest = json.loads((REPO / "ci" / "frappe_shards.json").read_text(encoding="utf-8"))
+    assert manifest["shards"] == 4
+    # Each leg is its own job on its own runner: it declares its own MariaDB and Redis services,
+    # and builds its own bench and site (no artifacts, caches or sites shared between legs).
+    assert "mariadb:" in _block_lines(frappe, "services")
+    assert "redis:" in _block_lines(frappe, "services")
+    env = _job_env(frappe)
+    assert env["SHARD_INDEX"] == "${{ matrix.shard }}"
+    assert env["TEST_SITE"] == '"test_site.localhost"'
+    text = "\n".join(frappe.lines)
+    assert text.count('--shard "${SHARD_INDEX}"') == 3  # plan + first run + second run
+    assert text.count("ci_frappe_shards.py") == 3
+    assert text.count('ci_frappe_site_checks.py" residue') == 1
+    assert text.count('ci_frappe_site_checks.py" seed') == 1
+    # No unsharded invocation may remain: every test run goes through the shard runner.
+    assert "run-tests" not in "\n".join(_run_blocks(CI_YML))
+
+
+def test_frappe_shard_steps_keep_both_passes_and_the_residue_check() -> None:
+    names = [str(step["name"]) for step in _steps(_jobs(CI_YML)["frappe-tests"])]
+    assert names[0] == "Hosted-runner tripwire"
+    first = names.index("Run ai_call_center tests for this shard (first run, fresh site)")
+    second = names.index(
+        "Run ai_call_center tests for this shard (second run, same site - re-runnability)"
+    )
+    assert first < second == len(names) - 1  # the residue check is the tail of the second pass
+    second_run = str(_steps(_jobs(CI_YML)["frappe-tests"])[second]["run"])
+    assert second_run.index("check_frappe_test_log.py") < second_run.index(" residue")
+
+
+def test_dependency_caches_are_pinned_to_deploy_pins() -> None:
+    jobs = _jobs(CI_YML)
+    cached: dict[str, list[tuple[str, object]]] = {}
+    for job_id, job in jobs.items():
+        cached[job_id] = []
+        for step in _steps(job):
+            with_map = step.get("with")
+            if isinstance(with_map, dict) and "cache" in with_map:
+                cached[job_id].append((str(step["uses"]).split("@")[0], with_map))
+    # Only the shard job opts into pip/yarn caches, both keyed on deploy/pins.json (the file that
+    # fixes every upstream commit, hence every lock file the bench install reads).
+    assert cached["frappe-tests"] == [
+        (
+            "actions/setup-python",
+            {
+                "python-version": '"3.14.10"',
+                "cache": "pip",
+                "cache-dependency-path": "deploy/pins.json",
+            },
+        ),
+        (
+            "actions/setup-node",
+            {
+                "node-version": '"24.22.3"',
+                "cache": "yarn",
+                "cache-dependency-path": "deploy/pins.json",
+            },
+        ),
+    ]
+    for job_id in ("root-checks", "image", "agent", GATE):
+        assert cached[job_id] == [], job_id
+
+
+ALLOWED_ACTIONS = {
+    # GitHub-owned, already used before phase G.
+    "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "actions/setup-python": "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+    "actions/setup-node": "949feb2413d6458794dcd2491c4babbbce0c15c1",
+    # The two third-party actions on the organization allowlist.
+    "astral-sh/setup-uv": "68559e99cc807c1eb7e9238fd43a15bba460eec2",
+    "docker/setup-buildx-action": "f87e5991a6d7451dcb8d9637bfbc97413f497069",
+}
+
+
+def test_every_action_is_on_the_organization_allowlist_at_its_pinned_sha() -> None:
+    used = re.findall(r"^\s*(?:- )?uses: (\S+)@([0-9a-f]{40}) # v", CI_YML.read_text("utf-8"), re.M)
+    assert used, "no pinned actions found"
+    for action, sha in used:
+        assert ALLOWED_ACTIONS.get(action) == sha, (action, sha)
+    assert len(used) == CI_YML.read_text("utf-8").count("uses:")
 
 
 def test_root_pytest_skip_floor_and_identity_step_removed() -> None:
@@ -863,7 +971,7 @@ def _steps(job: Job) -> list[dict[str, object]]:
 
 JOB_KEYS = {
     "root-checks": {"runs-on", "timeout-minutes", "env", "steps"},
-    "frappe-tests": {"runs-on", "timeout-minutes", "env", "services", "steps"},
+    "frappe-tests": {"runs-on", "timeout-minutes", "strategy", "env", "services", "steps"},
     "image": {"runs-on", "timeout-minutes", "steps"},
     "agent": {"runs-on", "timeout-minutes", "steps"},
     GATE: {"name", "if", "needs", "runs-on", "timeout-minutes", "env", "steps"},

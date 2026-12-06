@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "shards": 4,
+  "source": "profiled from CI run 47597190855 (frappe-tests, both passes); regenerate with scripts/ci_frappe_shards.py profile",
+  "modules": {
+    "ai_call_center.tests.test_api": {
+      "tests": 19,
+      "seconds": 3.7
+    },
+    "ai_call_center.tests.test_auto02_callback": {
+      "tests": 27,
+      "seconds": 67.1
+    },
+    "ai_call_center.tests.test_auto02_delivery": {
+      "tests": 11,
+      "seconds": 17.7
+    },
+    "ai_call_center.tests.test_auto02_event_identity": {
+      "tests": 18,
+      "seconds": 20.1
+    },
+    "ai_call_center.tests.test_book03_2_confirmation": {
+      "tests": 26,
+      "seconds": 36.6
+    },
+    "ai_call_center.tests.test_book03_3_guard": {
+      "tests": 8,
+      "seconds": 17.3
+    },
+    "ai_call_center.tests.test_book03_3_party": {
+      "tests": 7,
+      "seconds": 15.2
+    },
+    "ai_call_center.tests.test_book03_3_races": {
+      "tests": 5,
+      "seconds": 52.8
+    },
+    "ai_call_center.tests.test_book03_3_records": {
+      "tests": 7,
+      "seconds": 21.6
+    },
+    "ai_call_center.tests.test_book03_3_tools": {
+      "tests": 27,
+      "seconds": 59.5
+    },
+    "ai_call_center.tests.test_book03_capacity": {
+      "tests": 20,
+      "seconds": 60.1
+    },
+    "ai_call_center.tests.test_boundary": {
+      "tests": 29,
+      "seconds": 34.4
+    },
+    "ai_call_center.tests.test_call01_log_call": {
+      "tests": 16,
+      "seconds": 23.7
+    },
+    "ai_call_center.tests.test_demo_reset": {
+      "tests": 12,
+      "seconds": 2.8
+    },
+    "ai_call_center.tests.test_handoff01_server": {
+      "tests": 34,
+      "seconds": 71.6
+    },
+    "ai_call_center.tests.test_journal": {
+      "tests": 18,
+      "seconds": 24.1
+    },
+    "ai_call_center.tests.test_kb_tkt1_approved_kb": {
+      "tests": 18,
+      "seconds": 31.6
+    },
+    "ai_call_center.tests.test_kb_tkt2_guard": {
+      "tests": 16,
+      "seconds": 29.2
+    },
+    "ai_call_center.tests.test_kb_tkt2_rules": {
+      "tests": 2,
+      "seconds": 0.0
+    },
+    "ai_call_center.tests.test_kb_tkt2_tickets": {
+      "tests": 23,
+      "seconds": 42.5
+    },
+    "ai_call_center.tests.test_kb_token_search": {
+      "tests": 11,
+      "seconds": 0.3
+    },
+    "ai_call_center.tests.test_mis": {
+      "tests": 44,
+      "seconds": 3.9
+    },
+    "ai_call_center.tests.test_nod02b_read_tools": {
+      "tests": 29,
+      "seconds": 60.3
+    },
+    "ai_call_center.tests.test_nod02c_management": {
+      "tests": 47,
+      "seconds": 119.2
+    },
+    "ai_call_center.tests.test_sec02a_contracts": {
+      "tests": 14,
+      "seconds": 11.6
+    },
+    "ai_call_center.tests.test_sec02b_remediation": {
+      "tests": 13,
+      "seconds": 35.1
+    },
+    "ai_call_center.tests.test_sec02b_session": {
+      "tests": 21,
+      "seconds": 37.8
+    },
+    "ai_call_center.tests.test_sec02c_contact_guard": {
+      "tests": 31,
+      "seconds": 76.5
+    },
+    "ai_call_center.tests.test_sec02d_staff_sessions": {
+      "tests": 20,
+      "seconds": 37.5
+    },
+    "ai_call_center.tests.test_sec02e_verification": {
+      "tests": 30,
+      "seconds": 59.5
+    },
+    "ai_call_center.tests.test_sec02f_profile": {
+      "tests": 34,
+      "seconds": 70.9
+    },
+    "ai_call_center.tests.test_sec02g_get_operation": {
+      "tests": 13,
+      "seconds": 18.9
+    },
+    "ai_call_center.tests.test_sec02h_request_gate": {
+      "tests": 2,
+      "seconds": 5.8
+    }
+  }
+}
