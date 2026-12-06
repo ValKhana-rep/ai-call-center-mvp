@@ -86,6 +86,7 @@ path = [
   "tests/test_ci_frappe_shards.py",
   "tests/test_kb_tkt2_routing_baseline.py",
   "tests/test_sealed_boundary.py",
+  "tests/test_name_leak.py",
   "tests/test_hooks_single_assignment.py",
   "tests/test_docs12_oc13.py",
   "tests/n8n_contract.py",

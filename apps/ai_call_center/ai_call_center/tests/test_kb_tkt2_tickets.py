@@ -108,18 +108,19 @@ class TestTicketResidueCleanup(TicketToolTestCase):
 		self.assert_only_hook_rows_removed(hook_rows, inserted, same_session)
 
 	def test_cleanup_through_the_customer_path_removes_only_the_hook_row(self) -> None:
-		"""Deterministic SIMULATED cascade (Helpdesk does not cascade: ``HDCustomer.on_trash`` leaves Contacts
-		alone and the ERPNext Customer mirror exists only when ``ERPNext HD Settings.enabled`` is on, so in
-		reality the direct Contact delete removes it; the spy makes the customer delete take the Contact with
-		it so the snapshot position is proven either way). The verified Contact is linked to an HD Customer and the ``delete_doc`` spy
-		makes the HD Customer delete also delete that Contact (through the real ``delete_doc``, inside the
-		customer call), which is what a cascade does. Required: the Contact is gone right after the HD Customer
-		delete, the Contact loop never deletes it (no direct Contact ``delete_doc``), exactly one
-		``contact_deleted`` hook row exists and ``cleanup`` removed exactly it by name, and the three
-		bystanders stay. It fails if the ``before`` snapshot in ``TicketResidue.cleanup`` moves below the
-		customer deletes: the cascade has then already written its hook row and removed the Contact, so the
-		row is in ``before`` and the Contact is not in ``existing``, ``remove_contact_invalidations`` skips it
-		and the hook row stays behind (``remaining`` would then differ from the three bystanders)."""
+		"""Deterministic SIMULATION of the HD Customer -> Contact cascade. Helpdesk does not cascade in
+		reality (``HDCustomer.on_trash`` leaves Contacts alone, and the ERPNext Customer mirror exists only
+		when ``ERPNext HD Settings.enabled`` is on, so a plain Contact delete is what removes it). The patched
+		``delete_doc`` therefore makes the HD Customer delete also delete the linked Contact, through the
+		real ``delete_doc`` and inside the customer call: the Contact is removed by the HD Customer delete,
+		never directly by the cleanup's Contact loop. What the assertions prove: the member link row exists
+		before cleanup; the Contact is gone right after the HD Customer delete and that delete is what
+		removed it; the Contact loop issued no direct Contact ``delete_doc``; exactly one
+		``contact_deleted`` hook row was written and ``cleanup`` removed exactly it by name; the three
+		bystander rows stay. It fails if the ``before`` snapshot in ``TicketResidue.cleanup`` moves below
+		the customer deletes: the cascade has then already written its hook row and removed the Contact, so
+		the row is in ``before`` and the Contact is not in ``existing``, ``remove_contact_invalidations``
+		skips it and the hook row stays behind (``remaining`` would then differ from the bystanders)."""
 		hook_rows, inserted, same_session, info = self.cleanup_with_bystanders(cascade=True)
 		self.assertIs(info["member_row_before_cleanup"], True, info)
 		self.assertEqual(info["contact_removed_by"], "HD Customer", info)

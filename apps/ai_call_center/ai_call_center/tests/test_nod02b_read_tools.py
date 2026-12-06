@@ -41,6 +41,7 @@ from frappe.utils import add_to_date, now_datetime
 
 from ai_call_center import boundary, nod_access, ticket_guard
 from ai_call_center.api import management_read
+from ai_call_center.tests.name_leak import count_name_leaks
 from ai_call_center.tests.support import Principal, Residue, error_type, http
 
 PREFIX = "nod02b"
@@ -674,6 +675,8 @@ class TestNativePaths(Nod02bTestCase):
 		control, _ = self.detail(sup, ticket["name"], "r11-control")
 		self.assertEqual(control.status, 200, control.body)
 		self.assertEqual(control.message["data"]["ticket_id"], ticket["name"])
+		# leak count: the ticket name as a real occurrence (exact leaf, or bounded in text), not as digits
+		# inside a larger number or a traceback line number (name_leak.py)
 		results, shapes = [], []
 		for value in (ticket["raised_by"], f"{tag('nobody')}@example.test"):
 			response = http(
@@ -683,7 +686,7 @@ class TestNativePaths(Nod02bTestCase):
 				query={"filters": json.dumps([["HD Ticket", "raised_by", "=", value]])},
 			)
 			self.assertNativeNothing(response, "v1 list")
-			results.append((response.status, json.dumps(response.body, default=str).count(ticket["name"])))
+			results.append((response.status, count_name_leaks(response.body, ticket["name"])))
 			shapes.append(self.response_shape(response))
 		self.assertEqual(results[0], results[1])
 		self.assertEqual(results[0][1], 0)

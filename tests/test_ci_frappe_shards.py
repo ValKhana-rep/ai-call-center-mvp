@@ -112,8 +112,9 @@ def test_shard_floors_sum_to_the_global_floor() -> None:
     floor = int((REPO / "ci" / "frappe_min_tests.txt").read_text(encoding="utf-8"))
     rows = shards.shard_summary(MANIFEST)
     total = sum(r.tests for r in rows)
-    # The shards together must run at least as many tests as the single job's floor.
-    assert total >= floor, f"manifest counts {total} tests, below the global floor {floor}"
+    # The shard floors must sum to exactly the single job's floor: drift in either direction
+    # (fewer tests, or a stale global floor) is a mismatch to fix on purpose.
+    assert total == floor, f"manifest counts {total} tests, the global floor is {floor}"
     assert all(r.tests >= 1 for r in rows)
 
 
