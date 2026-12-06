@@ -60,11 +60,63 @@ def test_traceback_line_number_equal_to_the_name_does_not_count() -> None:
     assert count(body, "1378") == 0
 
 
-@pytest.mark.parametrize(
-    "text", ["code 11450", "x91145", "1145.5", "v2.1145", "11456 rows", "a_1145", "1145b"]
-)
-def test_digits_inside_larger_numbers_or_words_do_not_count(text: str) -> None:
+@pytest.mark.parametrize("text", ["code 11450", "x91145", "21145", "11456 rows", "11450"])
+def test_digits_inside_larger_numbers_do_not_count(text: str) -> None:
     assert count({"message": text}, "1145") == 0
+    assert count({text: "x"}, "1145") == 0
+
+
+@pytest.mark.parametrize("text", ["ticket1145", "1145abc", "HD-1145", "a_1145", "v2.1145"])
+def test_name_inside_identifiers_counts(text: str) -> None:
+    assert count({"message": text}, "1145") == 1
+    assert count({text: "x"}, "1145") == 1
+
+
+@pytest.mark.parametrize("key", ["HD-1145", "1145", "Ticket 1145"])
+def test_name_in_dict_keys_counts(key: str) -> None:
+    assert count({key: "x"}, "1145") == 1
+    assert count({"data": [{key: 1}]}, "1145") == 1
+
+
+def test_key_inside_nested_json_text_counts() -> None:
+    body = {"_server_messages": json.dumps([json.dumps({"ticket 1145": "x"})])}
+    assert count(body, "1145") == 1
+
+
+def test_numeric_leaves() -> None:
+    assert count({"n": 1145}, "1145") == 1
+    assert count({"n": 1145.0}, "1145") == 1
+    assert count({"n": 11450}, "1145") == 0
+    assert count({"n": 1145.5}, "1145") == 0
+    assert count({"n": True}, "1145") == 0
+    assert count({"n": True}, "1") == 0
+
+
+def test_plain_message_with_line_text_counts() -> None:
+    assert count({"message": "Denied, line 1145, in queue"}, "1145") == 1
+    nested = {
+        "_server_messages": json.dumps([json.dumps({"message": "Denied, line 1145, in queue"})])
+    }
+    assert count(nested, "1145") == 1
+
+
+def test_frame_header_only_excluded_inside_top_level_exc() -> None:
+    header = '  File "apps/x/view.py", line 1145, in handler\n'
+    assert count({"exc": json.dumps([header])}, "1145") == 0
+    assert count({"exc": header}, "1145") == 0
+    # the same text outside the top-level ``exc`` field is not excluded
+    assert count({"message": header}, "1145") == 1
+    assert count({"exception": header}, "1145") == 1
+    assert count({"data": {"exc": json.dumps([header])}}, "1145") == 1
+    assert count({"_server_messages": json.dumps([json.dumps({"message": header})])}, "1145") == 1
+
+
+def test_name_elsewhere_in_exc_counts() -> None:
+    text = (
+        '  File "apps/x/view.py", line 7, in handler\n'
+        "frappe.exceptions.DoesNotExistError: Ticket 1145 not found\n"
+    )
+    assert count({"exc": json.dumps([text])}, "1145") == 1
 
 
 @pytest.mark.parametrize("leaf", ["1145", 1145])
@@ -102,7 +154,7 @@ def test_a_name_in_a_traceback_path_or_function_is_not_hidden() -> None:
     assert count(body, "1145") == 1
     assert (
         count({"exc": json.dumps(['  File "apps/x/view.py", line 7, in ticket_1145\n'])}, "1145")
-        == 0
+        == 1
     )
     assert (
         count({"exc": json.dumps(['  File "apps/x/view.py", line 7, in handler 1145\n'])}, "1145")
