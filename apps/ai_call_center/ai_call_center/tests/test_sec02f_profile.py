@@ -20,6 +20,7 @@ from frappe.utils import add_to_date, get_datetime, now_datetime
 
 from ai_call_center import journal, profile, sessions, verification
 from ai_call_center.boundary import AIRequest, PolicyRefused
+from ai_call_center.tests.auto02_support import ERROR_LOG_QUEUE, RaceErrorLogs
 from ai_call_center.tests.support import (
 	PUBLISHED_METHODS,
 	Response,
@@ -658,20 +659,66 @@ class TestVerificationEndsBeforeTheWrites(ProfileTestCase):
 				self.assertFalse(verification.verification_is_current(self.session_doc(session_id)))
 				self.assertRefused(self.get_profile(session), 403, "policy_refused", "verification_required")
 
-	def test_a_failing_rest_save_rolls_back_and_leaves_verification_intact(self) -> None:
-		"""Regression guard (also true before the change: the request rolls everything back)."""
-		session_id, session = self.verified_session()
-		response = http(
+	def failing_rest_save(self, diagnostics: RaceErrorLogs | None = None) -> Response:
+		"""A REST save whose link name overflows ``name`` (MariaDB 1406): HTTP 500, so Frappe queues an
+		Error Log snapshot on Redis (``frappe/app.py`` -> ``log_error_snapshot`` -> deferred insert).
+		Given ``diagnostics`` the snapshot is captured by exact identity (see ``RaceErrorLogs``)."""
+		kwargs: dict[str, Any] = {"on_worker": diagnostics.adopt} if diagnostics else {}
+		return http(
 			"PUT",
 			f"/api/resource/Contact/{self.contact}",
 			headers=self.staff.auth,
 			json_body={"links": [self.new_link("x" * 300)]},
+			**kwargs,
 		)
+
+	def test_a_failing_rest_save_rolls_back_and_leaves_verification_intact(self) -> None:
+		"""Regression guard (also true before the change: the request rolls everything back)."""
+		session_id, session = self.verified_session()
+		# The 500 queues a deferred Error Log; remove exactly that entry whatever module runs next (a shard
+		# can end on this module, and nothing then flushes the queue). Never a predicate, never a flush.
+		diagnostics = RaceErrorLogs()
+		self.addCleanup(diagnostics.drop)
+		with diagnostics.capture():
+			response = self.failing_rest_save(diagnostics)
 		self.assertGreaterEqual(response.status, 400, response.body)
 		frappe.db.rollback()
 		self.assertTrue(verification.verification_is_current(self.session_doc(session_id)))
 		self.assertEqual(self.invalidations(session_id), [])
 		self.assertEqual(self.get_profile(session).status, 200)
+
+	def test_the_failing_rest_saves_error_log_is_removed_and_a_bystander_stays(self) -> None:
+		"""The 500's deferred Error Log is dropped by exact identity; an unrelated queue entry and an
+		unrelated persisted row (a bystander) are untouched, and nothing is left queued by this test."""
+		diagnostics = RaceErrorLogs()
+		bystander_raw = json.dumps({"method": "sec02f bystander queued", "error": "keep"})
+		bystander_row = frappe.get_doc(
+			{"doctype": "Error Log", "method": "sec02f bystander row", "error": "keep"}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		frappe.cache.rpush(ERROR_LOG_QUEUE, bystander_raw)
+		self.addCleanup(frappe.cache.lrem, frappe.cache.make_key(ERROR_LOG_QUEUE), 1, bystander_raw)
+		self.addCleanup(self.remove_error_log_row, bystander_row.name)
+		self.addCleanup(diagnostics.drop)  # a safety net only: the assertions below drop it first
+		with diagnostics.capture():
+			response = self.failing_rest_save(diagnostics)
+		self.assertGreaterEqual(response.status, 400, response.body)
+		(record,) = diagnostics.records  # exactly the one snapshot of this request
+		queued = [bytes(entry).decode() for entry in frappe.cache.lrange(ERROR_LOG_QUEUE, 0, -1)]
+		self.assertIn(record["raw"], queued, "the 500 queued its snapshot")
+		self.assertIn("1406", record["payload"]["method"])
+		self.assertEqual(diagnostics.drop(), (1, 0))
+		queued = [bytes(entry).decode() for entry in frappe.cache.lrange(ERROR_LOG_QUEUE, 0, -1)]
+		self.assertNotIn(record["raw"], queued)
+		self.assertIn(bystander_raw, queued, "an unrelated queue entry is untouched")
+		frappe.db.rollback()
+		self.assertTrue(frappe.db.exists("Error Log", bystander_row.name), "an unrelated row is untouched")
+
+	@staticmethod
+	def remove_error_log_row(name: str) -> None:
+		frappe.db.rollback()
+		frappe.db.delete("Error Log", {"name": name})
+		frappe.db.commit()
 
 	def test_a_successful_identifying_change_ends_verification_exactly_once(self) -> None:
 		session_id, _session = self.verified_session()
