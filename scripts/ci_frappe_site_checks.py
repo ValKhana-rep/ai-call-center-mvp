@@ -52,6 +52,24 @@ DIAGNOSTIC_MARKER = "book03-race-"
 # write) and removes its own diagnostics by the same exact-identity method (auto02_support.py).
 AUTO02_DIAGNOSTIC_MARKER = "auto02-race-"
 OFFENDER_ERROR_CHARS = 300
+# Residue diagnostics: at most this many rows per category, each value cut to this many chars.
+OFFENDER_ROW_CAP = 25
+OFFENDER_VALUE_CHARS = 80
+# Only these AI Action Log columns are ever printed. Every free-text/JSON column (reason,
+# allowed_diff, details) and every other identity column is excluded on purpose.
+ACTION_LOG_FIELDS = (
+    "name",
+    "creation",
+    "actor",
+    "action",
+    "target_doctype",
+    "target_name",
+    "correlation_id",
+    "outcome",
+)
+# Every other category is listed with ``name`` + ``creation`` only.
+NAME_ONLY_FIELDS = ("name", "creation")
+Query = tuple[str, dict[str, Any], tuple[str, ...]]
 MIS_REPORTS = ("AI Operations KPIs", "AI Staffing Suggestion")
 MIS_CARDS = ("AI Operations Committed", "AI Operations Pending or Unknown", "Open HD Tickets")
 MIS_CHARTS = ("AI Activity per Day", "AI Activity per Week")
@@ -231,6 +249,124 @@ def print_error_log_offenders() -> None:
         )
 
 
+def describe_residue_row(label: str, row: dict[str, Any], fields: tuple[str, ...]) -> str:
+    """One sanitized line: only the allow-listed ``fields``, each value cut to a fixed length."""
+    parts = [f"{field}={str(row.get(field))[:OFFENDER_VALUE_CHARS]!r}" for field in fields]
+    return f"  [{label}] " + " ".join(parts)
+
+
+def residue_offender_queries() -> dict[str, list[Query]]:
+    """Per residue label: the (doctype, filters, fields) queries selecting the counted rows.
+
+    Mirrors the filters of the counts in ``check_residue``. Error Log categories and the Redis
+    queue are covered by ``print_error_log_offenders``; the endpoint flag has no rows.
+    """
+    like = "like"
+    n = NAME_ONLY_FIELDS
+    queries: dict[str, list[Query]] = {
+        "AI Action Log (any)": [("AI Action Log", {}, ACTION_LOG_FIELDS)],
+    }
+    for doctype in (
+        "AI Operation",
+        "AI Operation Event",
+        "AI Session",
+        "AI Verification Challenge",
+        "AI Management Proposal",
+        "AI Confirmation",
+        "AI Handoff Grant",
+        "AI Event Delivery",
+        "Email Queue",
+    ):
+        queries[f"{doctype} (any)"] = [(doctype, {}, n)]
+    queries.update(
+        {
+            "AI-CALL TP Call Log (id AI-CALL-%)": [("TP Call Log", {"id": [like, "AI-CALL-%"]}, n)],
+            "AI call summary Comments": [
+                (
+                    "Comment",
+                    {"comment_type": "Info", "content": [like, "AI call summary for TP Call Log%"]},
+                    n,
+                )
+            ],
+            "test Notes": [("Note", {"title": [like, "fnd02-%"]}, n)],
+            "test Users": [
+                ("User", {"name": [like, f"{p}-%@example.test"]}, n) for p in TEST_USER_PREFIXES
+            ],
+            "test Roles": [("Role", {"name": [like, "Rename Role %"]}, n)],
+            "BOOK03 Appointments": [
+                ("Appointment", {"customer_name": [like, f"{BOOK03_TAG}%"]}, n)
+            ],
+            "BOOK03 Events": [("Event", {"subject": [like, f"Appointment with {BOOK03_TAG}%"]}, n)],
+            "BOOK03 deleted-feed Comments": [
+                (
+                    "Comment",
+                    {
+                        "comment_type": "Deleted",
+                        "subject": [like, f"Appointment APMT-{BOOK03_TAG}%"],
+                    },
+                    n,
+                )
+            ],
+            "BOOK03 naming counters (tabSeries APMT-BOOK03 %)": [
+                ("Series", {"name": [like, f"APMT-{BOOK03_TAG}%"]}, ("name",))
+            ],
+            "AI-created HD Tickets (ai_operation set)": [
+                ("HD Ticket", {"ai_operation": ["is", "set"]}, n)
+            ],
+            "test HD Tickets (subject fnd02-%)": [("HD Ticket", {"subject": [like, "fnd02-%"]}, n)],
+            "test HD Teams": [("HD Team", {"name": [like, "fnd02-%"]}, n)],
+            "test assignment ToDos on HD Tickets": [
+                ("ToDo", {"reference_type": "HD Ticket", "assigned_by": [like, "fnd02-%"]}, n)
+            ],
+            "test HD Articles (title fnd02-%)": [("HD Article", {"title": [like, "fnd02-%"]}, n)],
+            "test HD Tickets (nod02b-%)": [("HD Ticket", {"subject": [like, "nod02b-%"]}, n)],
+            "test HD Teams (nod02b-%)": [("HD Team", {"name": [like, "nod02b-%"]}, n)],
+            "test HD Agents": [("HD Agent", {"name": [like, "fnd02-%"]}, n)],
+            "test Contacts": [
+                ("Contact", {"first_name": [like, "fnd02-%"]}, n),
+                ("Contact", {"email_id": [like, "fnd02-%"]}, n),
+                ("Contact", {"email_id": [like, "nod02b-%"]}, n),
+            ],
+            "test HD Tickets (auto02-%)": [("HD Ticket", {"subject": [like, "auto02-%"]}, n)],
+            "AI-booked Appointments": [("Appointment", {"ai_operation": ["is", "set"]}, n)],
+        }
+    )
+    return queries
+
+
+def print_residue_offenders(residue: dict[str, int]) -> None:
+    """For each non-zero residue category, print up to OFFENDER_ROW_CAP sanitized rows.
+
+    Diagnostic only: it never changes the verdict. AI Action Log rows show a fixed allow-list of
+    synthetic metadata columns; every other category shows ``name`` and ``creation`` only. No
+    payload, detail, message, e-mail or phone column is ever selected.
+    """
+    queries = residue_offender_queries()
+    for label, count in residue.items():
+        if not count:
+            continue
+        if label not in queries:
+            print(f"--- residue {label}: count={count} (rows not listed here) ---")
+            continue
+        lines: list[str] = []
+        for doctype, filters, fields in queries[label]:
+            if len(lines) >= OFFENDER_ROW_CAP:
+                break
+            rows = frappe.get_all(
+                doctype,
+                filters=filters,
+                fields=list(fields),
+                order_by="creation asc" if "creation" in fields else "name asc",
+                limit_page_length=OFFENDER_ROW_CAP - len(lines),
+            )
+            lines.extend(describe_residue_row(label, row, fields) for row in rows)
+        print(
+            f"--- residue {label}: count={count}, listing {len(lines)} (cap {OFFENDER_ROW_CAP}) ---"
+        )
+        for line in lines:
+            print(line)
+
+
 def check_residue() -> None:
     endpoint = frappe.db.get_single_value("AI Automation Settings", "endpoint_url") or ""
     residue = {
@@ -328,6 +464,10 @@ def check_residue() -> None:
     print(residue)
     if any(residue.values()):
         print_error_log_offenders()  # diagnostic only: the gate below is unchanged
+        try:
+            print_residue_offenders(residue)  # diagnostic only: never alters the verdict
+        except Exception as exc:
+            print(f"residue listing failed: {type(exc).__name__}")
     ensure(not any(residue.values()), f"test residue found: {residue}")
     print("Residue check: PASSED (0 rows)")
 
