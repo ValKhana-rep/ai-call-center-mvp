@@ -1291,6 +1291,34 @@ def _parent_target(doctype: str | None, name: str | None) -> tuple[str | None, s
 	return doctype, name
 
 
+# ToDo and Comment name the record they reference in their own fields. Their own DocTypes are not audited, so a
+# denial of either is attributed to the referenced record when that record is audited (the refusal is unchanged).
+REFERENCE_FIELDS: dict[str, tuple[str, str]] = {
+	"ToDo": ("reference_type", "reference_name"),
+	"Comment": ("reference_doctype", "reference_name"),
+}
+
+
+def _referenced_target(doctype: str | None, name: str | None, method: str | None) -> tuple[str, str] | None:
+	"""The audited record a ToDo/Comment request names: a request on one record (GET/PUT/DELETE by name) reads
+	the reference from the stored row, a create (POST) reads it from the request body, and an unreferenced
+	request (a list read) names no record. Missing or malformed input names nothing."""
+	fields = REFERENCE_FIELDS.get(doctype or "")
+	if fields is None:
+		return None
+	if name:
+		row = frappe.db.get_value(doctype, name, list(fields))
+		ref = (row[0], row[1]) if row else None
+	elif method == "POST":
+		form_dict = getattr(frappe.local, "form_dict", None)
+		ref = (form_dict.get(fields[0]), form_dict.get(fields[1])) if isinstance(form_dict, dict) else None
+	else:
+		return None
+	if ref and isinstance(ref[0], str) and ref[0] in AUDITED_DOCTYPES and isinstance(ref[1], str) and ref[1]:
+		return ref[0], ref[1]
+	return None
+
+
 def _audit_native_denial(response: Any, request: Any) -> None:
 	if response is None:
 		return
@@ -1304,6 +1332,7 @@ def _audit_native_denial(response: Any, request: Any) -> None:
 		fields = refused.get("fields")
 	elif response.status_code == 403:
 		doctype, name = _parent_target(*_native_target(request))
+		doctype, name = _referenced_target(doctype, name, getattr(request, "method", None)) or (doctype, name)
 		reason, result_code = "native_permission_layer", "permission_denied"
 	else:
 		return

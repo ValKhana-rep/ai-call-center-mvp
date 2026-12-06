@@ -7,8 +7,8 @@ AI role holders (``AI Receptionist``, ``AI Trusted Runtime``) never reach the gu
 more: the central request gate (``boundary.decline_non_app_request``, SEC request gate) answers every
 native request of theirs with 403 ``PermissionError`` before dispatch, so the classes using
 :meth:`GuardTestCase.declined_by_gate` assert that outcome and the audit row the gate path writes
-(``permission_denied`` / ``native_permission_layer`` on an audited DocType, no row on ``ToDo`` or
-``Comment``). The guard behaviour itself - ``HD Ticket`` / ``ToDo`` / ``Comment`` hooks, the
+(``permission_denied`` / ``native_permission_layer`` on an audited DocType, or on the audited record a ``ToDo`` /
+``Comment`` names; no row for an unreferenced one). The guard behaviour itself - ``HD Ticket`` / ``ToDo`` / ``Comment`` hooks, the
 ``ticket_validate`` family, ``protected_assignment``, the ``desk_guard`` assign wrappers and
 ``get_first_ticket`` - is proven by :class:`TestAIRoleGuardsInProcess`, which calls it in-process as each AI
 role (the guards stay the second layer for jobs, in-process code and any future route the gate misses).
@@ -183,9 +183,10 @@ class TestAIPrincipalNativePaths(GuardTestCase):
 		``bulk_update`` included, which answers staff 200): the gate runs before the permission layer and
 		before ``ticket_guard`` / ``desk_guard``, so these requests never reach them. An audited target
 		(``HD Ticket``) leaves exactly one ``permission_denied`` / ``native_permission_layer`` row naming the
-		ticket; ``POST /api/resource/ToDo`` names ``ToDo``, which is not audited, so the gate leaves no row (the
-		``protected_assignment`` refusal it replaced is proven in-process by
-		``TestAIRoleGuardsInProcess.test_todo_and_comment_guards_refuse_ai_role_holders``)."""
+		ticket. ``POST /api/resource/ToDo`` names ``ToDo``, which is not audited, but its body names the ticket it
+		references, so the row names the ticket too (``boundary._referenced_target``; see
+		``test_todo_and_comment_denials_name_the_referenced_ticket``). The ``protected_assignment`` refusal it
+		replaced is proven in-process by ``TestAIRoleGuardsInProcess.test_todo_and_comment_guards_refuse_ai_role_holders``."""
 		roles = (
 			self.residue.user("ai", [AI_RECEPTIONIST]),
 			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
@@ -243,7 +244,7 @@ class TestAIPrincipalNativePaths(GuardTestCase):
 						"description": "forged assignment",
 					}
 				},
-				False,  # ToDo is not an audited DocType: the gate leaves no row
+				True,  # ToDo is not audited, but it names the ticket it references: the row names the ticket
 			),
 		)
 		for who in roles:
@@ -252,6 +253,80 @@ class TestAIPrincipalNativePaths(GuardTestCase):
 					_response, row = self.declined_by_gate(who, method, url, audited=audited, **kwargs)
 					if audited:
 						self.assertEqual(row.target_name, ticket)
+		self.assertEqual(self.snapshot(ticket), before)
+
+	def test_todo_and_comment_denials_name_the_referenced_ticket(self) -> None:
+		"""OC-10 / E2E-35 (ticket part), both AI roles: a ``ToDo`` or ``Comment`` request naming an audited record
+		leaves exactly one ``permission_denied`` row naming that record. A create reads the reference from the
+		request body; GET, PUT and DELETE by name read it from the stored row. A request that names no audited
+		record (a ``ToDo`` list read, a ``ToDo`` without a reference, a reference to a DocType that is not audited)
+		leaves no row (documented limitation). Every refusal leaves the ticket and its assignment unchanged."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		assigned = http(
+			"POST",
+			f"{ASSIGN}add",
+			headers=agent.auth,
+			data={"doctype": "HD Ticket", "name": ticket, "assign_to": frappe.as_json([agent.user])},
+		)
+		self.assertEqual(assigned.status, 200, assigned.body)
+		todo = self.tickets.open_todos(ticket)[0].name
+		before = self.snapshot(ticket)
+		comment = {
+			"reference_doctype": TICKET,
+			"reference_name": ticket,
+			"comment_type": "Comment",
+			"content": unique("forged"),
+		}
+		cases = (  # (method, url, request kwargs, the audited record the request names or None)
+			("GET", f"/api/resource/ToDo/{todo}", {}, ticket),
+			("PUT", f"/api/resource/ToDo/{todo}", {"json_body": {"description": "forged"}}, ticket),
+			("DELETE", f"/api/resource/ToDo/{todo}", {}, ticket),
+			("POST", "/api/resource/Comment", {"json_body": comment}, ticket),
+			("GET", "/api/resource/ToDo", {}, None),
+			(
+				"POST",
+				"/api/resource/ToDo",
+				{"json_body": {"description": "forged", "allocated_to": agent.user}},
+				None,
+			),
+			(
+				"POST",
+				"/api/resource/ToDo",
+				{
+					"json_body": {
+						"reference_type": "User",
+						"reference_name": "Administrator",
+						"allocated_to": agent.user,
+						"description": "forged",
+					}
+				},
+				None,
+			),
+			(
+				"POST",
+				"/api/resource/Comment",
+				{
+					"json_body": {
+						"reference_doctype": "ToDo",
+						"reference_name": todo,
+						"comment_type": "Comment",
+					}
+				},
+				None,
+			),
+		)
+		for who in (
+			self.residue.user("ai", [AI_RECEPTIONIST]),
+			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
+		):
+			for method, url, kwargs, target in cases:
+				with self.subTest((who.user, method, url, target)):
+					_response, row = self.declined_by_gate(
+						who, method, url, audited=target is not None, **kwargs
+					)
+					if target is not None:
+						self.assertEqual(row.target_name, target)
 		self.assertEqual(self.snapshot(ticket), before)
 
 	def test_assign_to_add_empty_and_nonempty_refused_for_both_ai_roles(self) -> None:

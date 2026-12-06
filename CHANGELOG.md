@@ -24,6 +24,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## OC-10 ToDo/Comment denial attribution and E2E-35 scope (2026-12-06)
+
+- **Fix (`boundary.py`).** A native 403 on `ToDo` or `Comment` is attributed to the audited record it names (`_referenced_target`): a create reads the reference from the request body (`reference_type`/`reference_name`, or `reference_doctype`/`reference_name` for Comment), and GET, PUT or DELETE by name reads it from the stored row. Before this, an AI role holder's `POST /api/resource/ToDo` naming an HD Ticket was refused by the request gate with no `AI Action Log` row (council finding F2). `ToDo` and `Comment` are not added to the audited DocTypes; refusals, status codes and response bodies are unchanged, and an unreferenced list read still leaves no row.
+- **Tests.** `test_kb_tkt2_guard.py` expects one row naming the ticket for the ToDo create and the new ToDo GET/PUT/DELETE and Comment cases, and no row for an unreferenced request; `test_kb_tkt2_tickets.py` expects one row for the ToDo GET by name.
+- **Docs.** docs/12 (§1 step 2, OC-7) and docs/05 (E2E-35) state the row requirement as implemented: native 403 denials on audited DocTypes and on referenced ToDo/Comment records leave a row; a native 401 from Frappe's API-key authentication leaves none (documented limitation, council finding F1).
+
 ## HANDOFF-01 browser human handoff, server side (2026-12-03)
 
 - **Source:** `origin/handoff-01-server-grant-scope` @ `96a8dbb` (commits `6668632`, `a38197a`, `dd12671`, `96a8dbb`). That branch was based on `81a81ef`, older than `main`, so the new files were copied and the edits re-applied by hand against `main` at `1d9674d`.

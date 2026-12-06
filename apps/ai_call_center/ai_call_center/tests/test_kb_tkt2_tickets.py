@@ -609,17 +609,23 @@ class TestAssignTicket(TicketToolTestCase):
 		todo = self.tickets.open_todos(data["ticket_id"])[0].name
 
 		# Over HTTP the request gate declines every native request of an AI role holder: HTTP 403
-		# ``PermissionError`` for the read AND the lists (they used to answer an empty 200), and no audit
-		# row, because the request names ``ToDo`` and ``ToDo`` is not an audited DocType (the row against
-		# the ticket came from ``todo_has_permission``, which the gate now answers before; it is asserted
-		# in-process below, together with the list condition).
+		# ``PermissionError`` for the read AND the lists (they used to answer an empty 200). The read by name
+		# names the ticket the ToDo references, so its one row names the ticket (``ToDo`` itself is not audited;
+		# ``boundary._referenced_target`` reads the stored row). The lists name no record and leave no row.
 		corr = self.residue.correlation("todo-read")
 		denied = http("GET", f"/api/resource/ToDo/{todo}", headers={**self.ai.auth, **corr})
 		self.assertEqual(denied.status, 403, denied.body)
 		self.assertEqual(error_type(denied.body), "PermissionError", denied.body)
 		self.assertNotIn(assign["reason"], str(denied.body))
 		self.assertNotIn(todo, str(denied.body))
-		self.assertEqual(self.residue.audit_by_correlation(corr["X-Correlation-ID"]), [])
+		self.assertOneDenialRow(
+			corr["X-Correlation-ID"],
+			actor=self.ai.user,
+			result_code="permission_denied",
+			reason="native_permission_layer",
+			target_doctype="HD Ticket",
+			target_name=data["ticket_id"],
+		)
 		for path, query in (
 			("/api/resource/ToDo", {"fields": '["name","description","reference_name"]'}),
 			("/api/method/frappe.client.get_list", {"doctype": "ToDo", "fields": '["name","description"]'}),
