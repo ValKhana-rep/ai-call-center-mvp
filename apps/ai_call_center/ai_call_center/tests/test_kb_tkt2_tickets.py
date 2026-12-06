@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import frappe
 
-from ai_call_center import journal, sessions, ticket_guard
+from ai_call_center import boundary, journal, profile, sessions, ticket_guard
 from ai_call_center.api import ticket  # registers the ticket tools
 from ai_call_center.boundary import AI_RECEPTIONIST, PolicyRefused
 from ai_call_center.tests.kb_tkt2_support import TicketResidue, email_queue_count
@@ -94,6 +94,35 @@ class TicketToolTestCase(BoundaryTestCase):
 		contact, email = self.tickets.contact()
 		self.set_verification(contact, current=current)
 		return contact, email
+
+
+class TestTicketResidueCleanup(TicketToolTestCase):
+	def test_cleanup_removes_the_invalidation_rows_that_deleting_its_contact_wrote(self) -> None:
+		"""Deleting a Contact with a current verification writes a ``contact_deleted`` row (Administrator, no
+		correlation ID) that ``Residue.cleanup`` cannot match; ``TicketResidue.cleanup`` removes exactly the
+		rows of the sessions bound to its own Contacts and leaves every other row alone."""
+		contact, _email = self.linked_caller()
+		session_id = session_name(self.session)
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		frappe.delete_doc("Contact", contact, ignore_permissions=True, force=True)
+		frappe.db.commit()
+		own = {"target_name": session_id, "action": profile.INVALIDATE_ACTION}
+		self.assertEqual(len(frappe.get_all("AI Action Log", filters=own)), 1)  # the cause: one stray row
+		# A bystander row of another session (removed by the FND-02 Residue through its correlation ID).
+		boundary.log_action(
+			action=profile.INVALIDATE_ACTION,
+			result_code="ok",
+			outcome="success",
+			reason="contact_deleted",
+			target_doctype=SESSION,
+			target_name=f"{session_id}-other",
+			correlation_id=self.residue.correlation("bystander")["X-Correlation-ID"],
+		)
+		frappe.db.commit()
+		self.tickets.cleanup()
+		self.assertEqual(frappe.get_all("AI Action Log", filters=own), [])
+		self.assertEqual(frappe.db.count("AI Action Log", {"target_name": f"{session_id}-other"}), 1)
 
 
 class TestCreateTicket(TicketToolTestCase):

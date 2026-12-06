@@ -181,7 +181,30 @@ class TicketResidue:
 		for contact in self.contacts:
 			if frappe.db.exists("Contact", contact):
 				frappe.delete_doc("Contact", contact, ignore_permissions=True, force=True)
+		self.remove_contact_invalidations()
 		frappe.db.commit()
+
+	def remove_contact_invalidations(self) -> None:
+		"""Remove the ``verification.invalidate`` audit rows that deleting this test's Contacts wrote.
+
+		Deleting a Contact ends every current verification bound to it (SEC-02f ``on_trash``) and writes one
+		``contact_deleted`` row per such AI Session, attributed to Administrator and with no correlation ID,
+		so ``Residue.cleanup`` (test users / correlation prefix) does not match it. Only the rows for AI
+		Sessions bound to a Contact this test created are removed: the sessions are found through
+		``verified_contact`` (still set after the invalidation) and the audit rows through ``target_name``,
+		``action`` and ``reason``. Nothing else is touched (no actor-wide or action-wide delete)."""
+		if not self.contacts:
+			return
+		bound = frappe.db.sql_list(
+			"SELECT name FROM `tabAI Session` WHERE verified_contact IN %s", (tuple(self.contacts),)
+		)
+		if not bound:
+			return
+		frappe.db.sql(
+			"DELETE FROM `tabAI Action Log` WHERE action = 'verification.invalidate' "
+			"AND reason = 'contact_deleted' AND target_doctype = 'AI Session' AND target_name IN %s",
+			(tuple(bound),),
+		)
 
 
 def tool(
