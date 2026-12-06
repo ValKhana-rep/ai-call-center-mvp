@@ -1297,54 +1297,86 @@ REFERENCE_FIELDS: dict[str, tuple[str, str]] = {
 	"ToDo": ("reference_type", "reference_name"),
 	"Comment": ("reference_doctype", "reference_name"),
 }
-# Native methods whose ``doc`` argument (a JSON string or a dict) is the document they create:
-# ``frappe.client.insert`` and ``frappe.desk.form.save.savedocs`` (``insert_many`` takes a list: not attributed).
-DOC_CREATE_METHODS = frozenset({"frappe.client.insert", "frappe.desk.form.save.savedocs"})
+# Native RPC methods whose ``doc`` argument (a JSON string or a dict) is the document they write -> whether it may
+# name an existing row (v16.56.0): ``frappe.client.insert`` always creates; ``frappe.client.save`` and
+# ``frappe.desk.form.save.savedocs`` run ``Document.save()``, which inserts a new document and updates an
+# existing one. ``insert_many`` takes a list: not attributed.
+DOC_RPC_METHODS: dict[str, bool] = {
+	"frappe.client.insert": False,
+	"frappe.client.save": True,
+	"frappe.desk.form.save.savedocs": True,
+}
+# The REST create routes (v16.56.0 ``api/v1.py`` and ``api/v2.py``: POST on the bare collection only).
+V1_CREATE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)")
+V2_CREATE_PATH_RE = re.compile(r"/api/v2/document/([^/]+)")
 
 
-def _created_document(doctype: str, name: str | None, request: Any) -> dict[str, Any] | None:
-	"""The document a native create request would insert, read the way Frappe reads it (v16.56.0): a v1
+def _rpc_method(form_dict: dict[str, Any], path: str) -> str | None:
+	"""The method an ``/api`` request really calls: the legacy ``cmd`` form field wins over the URL route
+	(``frappe/app.py`` dispatches ``form_dict.cmd`` before ``frappe.api.handle``), else the ``/api/method/`` path."""
+	cmd = form_dict.get("cmd")
+	if cmd:
+		return cmd if isinstance(cmd, str) else None
+	match = METHOD_PATH_RE.fullmatch(path)
+	return match.group(2).split("/")[0] if match else None
+
+
+def _created_document(request: Any) -> dict[str, Any] | None:
+	"""The document a native REST create would insert, read the way Frappe reads it (v16.56.0): a v1
 	``POST /api/resource/<doctype>`` takes ``data`` (a JSON string or a dict, else the raw body) before the
 	top-level fields (``api/v1.py`` ``get_request_form_data``); a v2 ``POST /api/v2/document/<doctype>`` takes the
-	top-level fields only; ``frappe.client.insert`` and ``savedocs`` take ``doc``. None for any other request or
-	a malformed one."""
+	top-level fields only. None for any other request (a v2 ``doctype`` path creates nothing) or a malformed one."""
 	form_dict = getattr(frappe.local, "form_dict", None)
-	if not isinstance(form_dict, dict):
-		return None
 	path = getattr(request, "path", "") or ""
-	if getattr(request, "method", None) == "POST" and not name:
-		if V2_DOCUMENT_PATH_RE.fullmatch(path):
-			return form_dict
-		if RESOURCE_PATH_RE.fullmatch(path):
-			try:
-				data = form_dict.get("data")
-				if data is None:
-					data = frappe.safe_decode(request.get_data())
-				parsed = frappe.parse_json(data)
-			except ValueError, TypeError:
-				parsed = form_dict
-			return parsed if isinstance(parsed, dict) else None
-	if (match := METHOD_PATH_RE.fullmatch(path)) and match.group(2).split("/")[0] in DOC_CREATE_METHODS:
-		document = _json_value(form_dict.get("doc"))
-		if isinstance(document, dict) and document.get("doctype") == doctype:
-			return document
+	if not isinstance(form_dict, dict) or getattr(request, "method", None) != "POST" or form_dict.get("cmd"):
+		return None
+	if V2_CREATE_PATH_RE.fullmatch(path):
+		return form_dict
+	if V1_CREATE_PATH_RE.fullmatch(path):
+		try:
+			data = form_dict.get("data")
+			if data is None:
+				data = frappe.safe_decode(request.get_data())
+			parsed = frappe.parse_json(data)
+		except ValueError, TypeError:
+			parsed = form_dict
+		return parsed if isinstance(parsed, dict) else None
 	return None
 
 
 def _referenced_target(doctype: str | None, name: str | None, request: Any) -> tuple[str, str] | None:
-	"""The audited record a ToDo/Comment request names: a create reads the reference from the document it would
-	insert (``_created_document``), GET/PUT/DELETE by name read it from the stored row, and a request naming no
-	audited record (a list read, ``insert_many``, a create without a reference) names nothing. Only for an
-	authenticated session: a Guest request adds no lookup and no audit row. Never raises on malformed input."""
-	fields = REFERENCE_FIELDS.get(doctype or "")
-	if fields is None or doctype is None or frappe.session.user in (None, "", "Guest"):
+	"""The audited record a ToDo/Comment request names. A REST create reads the reference from the document it
+	would insert (``_created_document``). ``frappe.client.insert``, ``frappe.client.save`` and ``savedocs`` (the
+	effective method, ``_rpc_method``) read the target from their own ``doc`` and ignore every other argument: a
+	save naming an existing row uses that row's STORED reference (the submitted one cannot redirect it); a new
+	document (no name, a ``new-...`` placeholder or an unknown name) and an insert use the submitted one. GET/PUT/
+	DELETE by name read the stored row. A request naming no audited record (a list read, ``insert_many``, a
+	create without a reference) names nothing. Only for an authenticated session: a Guest request is checked
+	first and adds no parsing, lookup or audit row. Never raises on malformed input."""
+	if frappe.session.user in (None, "", "Guest"):
 		return None
-	document = _created_document(doctype, name, request)
-	if document is not None:
-		ref: tuple[Any, Any] | None = (document.get(fields[0]), document.get(fields[1]))
-	elif name:
-		row = frappe.db.get_value(doctype, name, list(fields))
-		ref = (row[0], row[1]) if row else None
+	form_dict = getattr(frappe.local, "form_dict", None)
+	document: dict[str, Any] | None = None
+	method = (
+		_rpc_method(form_dict, getattr(request, "path", "") or "") if isinstance(form_dict, dict) else None
+	)
+	if method in DOC_RPC_METHODS and isinstance(form_dict, dict):
+		document = _json_value(form_dict.get("doc"))
+		if not isinstance(document, dict) or not isinstance(document.get("doctype"), str):
+			return None
+		doctype = document["doctype"]
+		saved = document.get("name") if DOC_RPC_METHODS[method] else None
+		name = saved if isinstance(saved, str) and not saved.startswith("new-") else None
+	fields = REFERENCE_FIELDS.get(doctype or "")
+	if fields is None or doctype is None:
+		return None
+	if document is None:
+		document = _created_document(request)
+	row = frappe.db.get_value(doctype, name, list(fields)) if name else None
+	if row:
+		ref: tuple[Any, Any] | None = (row[0], row[1])
+	elif document is not None:
+		ref = (document.get(fields[0]), document.get(fields[1]))
 	else:
 		return None
 	if ref and isinstance(ref[0], str) and ref[0] in AUDITED_DOCTYPES and isinstance(ref[1], str) and ref[1]:
