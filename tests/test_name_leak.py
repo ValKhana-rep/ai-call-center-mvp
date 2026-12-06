@@ -170,3 +170,39 @@ def test_nested_embedded_json_exact_leaf_counts() -> None:
 def test_empty_name_is_rejected() -> None:
     with pytest.raises(ValueError):
         count({}, "")
+
+
+EXC_ID = "a" * 20 + "0049" + "b" * 32  # 56 lowercase hex characters, the name inside by chance
+
+
+def server_messages(entry: dict[str, object]) -> dict[str, str]:
+    return {"_server_messages": json.dumps([json.dumps(entry)])}
+
+
+def test_a_random_frappe_exc_id_containing_the_name_does_not_count() -> None:
+    assert len(EXC_ID) == 56
+    body = server_messages({"message": DENIED, "__frappe_exc_id": EXC_ID})
+    assert count(body, "0049") == 0
+
+
+def test_a_malformed_exc_id_containing_the_name_still_counts() -> None:
+    for bad in (EXC_ID[:-1], EXC_ID + "c", EXC_ID.upper(), "g" + EXC_ID[1:], " " + EXC_ID):
+        body = server_messages({"message": DENIED, "__frappe_exc_id": bad})
+        assert count(body, "0049") == 1, bad
+
+
+def test_the_name_beside_a_valid_exc_id_still_counts_in_text_key_and_numeric_leaf() -> None:
+    entry: dict[str, object] = {"__frappe_exc_id": EXC_ID, "message": "Ticket 0049 is hidden"}
+    assert count(server_messages(entry), "0049") == 1
+    assert count(server_messages({**entry, "message": DENIED, "0049": "x"}), "0049") == 1
+    assert count(server_messages({**entry, "message": DENIED, "docname": 49}), "0049") == 1
+    everywhere = {**entry, "0049": "x", "docname": 49}
+    assert count(server_messages(everywhere), "0049") == 3
+
+
+def test_exc_id_outside_server_message_entries_still_counts() -> None:
+    assert count({"__frappe_exc_id": EXC_ID}, "0049") == 1
+    assert count({"data": {"__frappe_exc_id": EXC_ID}}, "0049") == 1
+    nested = json.dumps([json.dumps({"x": {"__frappe_exc_id": EXC_ID}})])
+    assert count({"_server_messages": nested}, "0049") == 1
+    assert count({"exc": json.dumps([f'"__frappe_exc_id": "{EXC_ID}"'])}, "0049") == 1
