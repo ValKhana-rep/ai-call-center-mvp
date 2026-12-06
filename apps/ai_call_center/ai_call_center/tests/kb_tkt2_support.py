@@ -7,6 +7,7 @@ HD Customers) is tracked by :class:`TicketResidue` and removed in cleanup, befor
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import frappe
@@ -139,6 +140,10 @@ class TicketResidue:
 	def cleanup(self) -> None:
 		frappe.db.rollback()
 		frappe.set_user("Administrator")
+		# Snapshot FIRST: the HD Customer / ERPNext Customer deletes below can cascade-delete a linked
+		# fixture Contact and fire its ``on_trash`` hook before any later snapshot would be taken.
+		before = self.contact_invalidations()
+		existing = {c for c in self.contacts if frappe.db.exists("Contact", c)}
 		users = tuple(self.residue.users) or ("",)
 		ops = frappe.get_all("AI Operation", filters={"principal_id": ["in", users]}, pluck="name")
 		if ops:
@@ -181,7 +186,49 @@ class TicketResidue:
 		for contact in self.contacts:
 			if frappe.db.exists("Contact", contact):
 				frappe.delete_doc("Contact", contact, ignore_permissions=True, force=True)
+		# Every fixture Contact present at snapshot time and gone now, however it was deleted.
+		deleted = sorted(c for c in existing if not frappe.db.exists("Contact", c))
+		self.remove_contact_invalidations(before, deleted)
 		frappe.db.commit()
+
+	def contact_invalidations(self, details: str | None = None) -> set[str]:
+		"""Names of the ``contact_deleted`` ``verification.invalidate`` rows on the AI Sessions bound to this
+		test's Contacts (``verified_contact`` stays set after the invalidation); with ``details`` only the
+		rows whose ``details`` equal it exactly."""
+		if not self.contacts:
+			return set()
+		bound = frappe.db.sql_list(
+			"SELECT name FROM `tabAI Session` WHERE verified_contact IN %s", (tuple(self.contacts),)
+		)
+		if not bound:
+			return set()
+		query = (
+			"SELECT name FROM `tabAI Action Log` WHERE action = 'verification.invalidate' "
+			"AND reason = 'contact_deleted' AND target_doctype = 'AI Session' AND target_name IN %s"
+		)
+		params: tuple[Any, ...] = (tuple(bound),)
+		if details is not None:
+			query += " AND details = %s"
+			params += (details,)
+		return set(frappe.db.sql_list(query, params))
+
+	def remove_contact_invalidations(self, before: set[str], deleted: list[str]) -> None:
+		"""Remove only the ``verification.invalidate`` audit rows that deleting this test's Contacts wrote.
+
+		Deleting a Contact ends every current verification bound to it (SEC-02f ``on_trash``) and writes one
+		``contact_deleted`` row per such AI Session, attributed to Administrator, with no correlation ID and
+		``details`` = sorted-key JSON ``{"contact": "<name>"}``, so ``Residue.cleanup`` (test users /
+		correlation prefix) does not match it. ``before`` is the snapshot of matching row names taken at the
+		very start of ``cleanup`` and ``deleted`` every fixture Contact that existed then and is gone after
+		it (also by cascade): a row is removed only if it matches the predicate, is not in ``before`` and
+		its ``details`` name one of ``deleted``. No Contact deleted means nothing is removed; no actor-wide or
+		action-wide delete."""
+		created: set[str] = set()
+		for contact in deleted:
+			created |= self.contact_invalidations(json.dumps({"contact": contact}, sort_keys=True))
+		created -= before
+		if created:
+			frappe.db.sql("DELETE FROM `tabAI Action Log` WHERE name IN %s", (tuple(created),))
 
 
 def tool(

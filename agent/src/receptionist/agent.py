@@ -1,5 +1,9 @@
-# Mixed-licence file. The upstream material is the LiveKit agent-starter-python worker (MIT, Copyright (c) 2025 LiveKit, Inc.; see ../../LICENSE-agent-starter). Permissions for the upstream material remain MIT.
-# ValKhana-owned modifications and additions are licensed under the PolyForm Noncommercial License 1.0.0 (Copyright (c) 2026 Jovaughn Bennett (ValKhana project)). Licence map: ../../REUSE.toml and ../../LICENSE.md.
+# Mixed-licence file. The upstream material is the LiveKit agent-starter-python worker (MIT,
+# Copyright (c) 2025 LiveKit, Inc.; see ../../LICENSE-agent-starter). Permissions for the upstream
+# material remain MIT.
+# ValKhana-owned modifications and additions are licensed under the PolyForm Noncommercial License
+# 1.0.0 (Copyright (c) 2026 Jovaughn Bennett (ValKhana project)). Licence map: ../../REUSE.toml
+# and ../../LICENSE.md.
 
 """Receptionist agent and LiveKit worker entry point.
 

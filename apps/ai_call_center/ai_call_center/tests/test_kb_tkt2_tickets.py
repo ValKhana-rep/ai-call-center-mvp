@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import frappe
 
-from ai_call_center import journal, sessions, ticket_guard
+from ai_call_center import boundary, journal, profile, sessions, ticket_guard
 from ai_call_center.api import ticket  # registers the ticket tools
 from ai_call_center.boundary import AI_RECEPTIONIST, PolicyRefused
 from ai_call_center.tests.kb_tkt2_support import TicketResidue, email_queue_count
@@ -94,6 +94,79 @@ class TicketToolTestCase(BoundaryTestCase):
 		contact, email = self.tickets.contact()
 		self.set_verification(contact, current=current)
 		return contact, email
+
+
+class TestTicketResidueCleanup(TicketToolTestCase):
+	def test_cleanup_removes_only_the_invalidation_rows_its_own_contact_deletion_wrote(self) -> None:
+		"""``TicketResidue.cleanup`` itself deletes the verified Contact; that writes one ``contact_deleted``
+		row (Administrator, no correlation ID) which ``Residue.cleanup`` cannot match, and only that row is
+		removed. Three rows inserted before the cleanup stay: a HISTORICAL row of the same session with the
+		same predicate fields and details, one of a different session, and one of the same session with
+		another reason."""
+		contact, _email = self.linked_caller()
+		session_id = session_name(self.session)
+		details = {"contact": contact}
+		invalidate = {"action": profile.INVALIDATE_ACTION, "target_doctype": SESSION}
+
+		def names(target: str, reason: str) -> set[str]:
+			return set(
+				frappe.db.sql_list(
+					"SELECT name FROM `tabAI Action Log` WHERE action = %s AND target_doctype = %s "
+					"AND target_name = %s AND reason = %s",
+					(invalidate["action"], SESSION, target, reason),
+				)
+			)
+
+		def bystander(target: str, reason: str) -> str:
+			row = boundary.log_action(
+				action=profile.INVALIDATE_ACTION,
+				result_code="ok",
+				outcome="success",
+				actor="Administrator",
+				reason=reason,
+				target_doctype=SESSION,
+				target_name=target,
+				details=details,
+			)
+			return str(row.name)
+
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		same_session = bystander(session_id, "contact_deleted")
+		other_session = bystander(f"{session_id}-other", "contact_deleted")
+		other_reason = bystander(session_id, "contact_identifying_change")
+		frappe.db.commit()
+		inserted = {same_session, other_session, other_reason}
+		self.addCleanup(self.remove_audit_rows, inserted)  # whatever the assertions find
+
+		real_delete_doc = frappe.delete_doc
+		hook_rows: set[str] = set()
+
+		def delete_doc(doctype, *args, **kwargs):
+			result = real_delete_doc(doctype, *args, **kwargs)
+			if doctype == "Contact":  # the rows the Contact's on_trash hook wrote, by exact name
+				hook_rows.update(names(session_id, "contact_deleted") - {same_session})
+			return result
+
+		with patch.object(frappe, "delete_doc", side_effect=delete_doc):
+			self.tickets.cleanup()
+		frappe.db.rollback()
+		self.assertFalse(frappe.db.exists("Contact", contact))
+		self.assertEqual(len(hook_rows), 1, "deleting the Contact must write exactly one hook row")
+		remaining = {
+			str(n)
+			for n in frappe.db.sql_list(
+				"SELECT name FROM `tabAI Action Log` WHERE name IN %s", (tuple(hook_rows | inserted),)
+			)
+		}
+		self.assertEqual(remaining, inserted, "the hook row goes; the three bystanders stay")
+		self.assertEqual(names(session_id, "contact_deleted"), {same_session})
+
+	def remove_audit_rows(self, rows: set[str]) -> None:
+		"""Remove the audit rows this test inserted itself (by exact name; the zero-residue gate needs them gone)."""
+		frappe.db.rollback()
+		frappe.db.sql("DELETE FROM `tabAI Action Log` WHERE name IN %s", (tuple(rows),))
+		frappe.db.commit()
 
 
 class TestCreateTicket(TicketToolTestCase):
