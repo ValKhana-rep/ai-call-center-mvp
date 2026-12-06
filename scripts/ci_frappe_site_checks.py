@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from typing import Any
 
 import frappe
@@ -69,13 +70,32 @@ ACTION_LOG_FIELDS = (
 )
 # Every other category is listed with ``name`` + ``creation`` only.
 NAME_ONLY_FIELDS = ("name", "creation")
-# These columns can carry e-mail-shaped user names or identifiers, so a public log shows an opaque
-# per-report label ``<field>#<n>`` instead (``actor`` stays literal for the two built-in users).
-OPAQUE_FIELDS = ("actor", "target_name", "correlation_id")
+# Default-deny: every residue field is shown as an opaque per-report label ``<kind>#<n>`` unless it
+# is listed here as literal (doctype names, enum-like columns, timestamps).
+LITERAL_FIELDS = ("creation", "action", "outcome", "target_doctype")
+# Columns that hold a user (usually an e-mail address); they share the ``user`` label kind, and
+# the two built-in users stay literal.
+USER_FIELDS = (
+    "actor",
+    "user",
+    "email",
+    "email_id",
+    "owner",
+    "assigned_by",
+    "raised_by",
+    "modified_by",
+    "allocated_to",
+)
+USER_DOCTYPES = ("User", "HD Agent")  # ``name`` is an e-mail address
 LITERAL_ACTORS = ("Administrator", "Guest")
-# ``name`` is an e-mail address for these doctypes, so it is labelled too.
-OPAQUE_NAME_DOCTYPES = ("User", "Contact")
-EXCEPTION_CLASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+EXCEPTION_CLASS = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+EXCEPTION_SUFFIXES = ("Error", "Exception", "Warning")
+EXCEPTION_NAMES = ("KeyboardInterrupt", "SystemExit", "StopIteration")
+# ``method`` of an Error Log row is free text (``frappe.log_error`` title); only a dotted Python
+# path is shown literally.
+METHOD_PATH = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+TRACEBACK_FRAME = re.compile(r'^\s+File ".*", line \d+')
+TRACEBACK_EXCEPTION = re.compile(r"^([A-Za-z_][\w.]*)(?::\s|:$|$)")
 Query = tuple[str, dict[str, Any], tuple[str, ...]]
 MIS_REPORTS = ("AI Operations KPIs", "AI Staffing Suggestion")
 MIS_CARDS = ("AI Operations Committed", "AI Operations Pending or Unknown", "Open HD Tickets")
@@ -209,42 +229,74 @@ def check_nod_access() -> None:
 
 
 class Labeler:
-    """Opaque labels ``<field>#<n>``, numbered per field in first-seen order within one report."""
+    """Opaque labels ``<kind>#<n>``, numbered per kind in first-seen order within one report.
+
+    One instance is shared by the whole residue report, so the same value (e.g. one AI Session
+    named by its own row and by an audit row's ``target_name``) carries the same label everywhere.
+    """
 
     def __init__(self) -> None:
         self._seen: dict[str, dict[str, int]] = {}
 
-    def label(self, field: str, value: object) -> str:
-        seen = self._seen.setdefault(field, {})
+    def label(self, kind: str, value: object) -> str:
+        seen = self._seen.setdefault(kind, {})
         number = seen.setdefault(str(value), len(seen) + 1)
-        return f"{field}#{number}"
+        return f"{kind}#{number}"
 
 
 def exception_class(error: object) -> str:
-    """The exception CLASS name from the last line of a traceback; never any message text."""
-    lines = [line.strip() for line in str(error or "").splitlines() if line.strip()]
-    if not lines:
+    """The exception CLASS of a traceback, from its trusted position only; never message text.
+
+    The class line is the first non-indented line after the last ``File "...", line N`` frame
+    (and its indented source lines). Anything else - no frame, no match, a non-dotted-identifier -
+    is ``unknown``; so is a final segment that does not end in Error/Exception/Warning (or is not
+    KeyboardInterrupt/SystemExit/StopIteration). A multi-line exception message cannot reach the
+    output.
+    """
+    lines = str(error or "").splitlines()
+    frames = [i for i, line in enumerate(lines) if TRACEBACK_FRAME.match(line)]
+    if not frames:
         return "unknown"
-    candidate = lines[-1].split(":", 1)[0].strip()
-    if not EXCEPTION_CLASS.match(candidate):
+    for line in lines[frames[-1] + 1 :]:
+        if not line.strip() or line[0] in " \t":
+            continue
+        match = TRACEBACK_EXCEPTION.match(line)
+        if not match or not EXCEPTION_CLASS.fullmatch(match.group(1)):
+            return "unknown"
+        name = match.group(1)
+        last = name.rsplit(".", 1)[-1]
+        if last.endswith(EXCEPTION_SUFFIXES) or last in EXCEPTION_NAMES:
+            return name[:OFFENDER_VALUE_CHARS]
         return "unknown"
-    return candidate[:OFFENDER_VALUE_CHARS]
+    return "unknown"
 
 
-def describe_error_log(kind: str, creation: object, method: object, error: object) -> str:
-    """One line per offender: creation, method and the exception class. No message text."""
-    shown = str(method)[:OFFENDER_VALUE_CHARS]
+def describe_error_log(
+    kind: str, creation: object, method: object, error: object, labeler: Labeler | None = None
+) -> str:
+    """One line per offender: creation, method and the exception class. No message text.
+
+    ``method`` is shown only when it is a dotted Python path; free text becomes a ``method#<n>``
+    label.
+    """
+    labeler = labeler or Labeler()
+    text = str(method)
+    shown = (
+        text[:OFFENDER_VALUE_CHARS]
+        if METHOD_PATH.fullmatch(text)
+        else labeler.label("method", text)
+    )
     exception = exception_class(error)
     return f"Error Log {kind} creation={creation} method={shown!r} exception={exception}"
 
 
-def print_error_log_offenders() -> None:
+def print_error_log_rows(labeler: Labeler | None = None) -> None:
     """Print what the Error Log residue rules matched, so a failing CI log names the source.
 
     Diagnostic only (it never changes the verdict): each persisted ``tabError Log`` row the
-    COARSE or EXACT rules count (method + exception class only, never the message), then only the
-    count and entry types of what is still queued in Redis (never the raw entries).
+    COARSE or EXACT rules count (method + exception class only, never the message).
     """
+    labeler = labeler or Labeler()
     rows = frappe.db.sql(
         "SELECT `creation`, `method`, `error` FROM `tabError Log` "
         "WHERE `error` LIKE %s OR `reference_name` LIKE %s OR `reference_name` LIKE %s "
@@ -253,7 +305,11 @@ def print_error_log_offenders() -> None:
     )
     print(f"--- Error Log residue: {len(rows)} persisted row(s) matched by the Error Log rules ---")
     for row in rows:
-        print(describe_error_log("row", *row))
+        print(describe_error_log("row", *row, labeler=labeler))
+
+
+def print_error_log_queue() -> None:
+    """Print only the count and entry types of what is still queued in Redis (never the entries)."""
     queued = frappe.cache.lrange(ERROR_LOG_QUEUE, 0, -1)
     types: dict[str, int] = {}
     for entry in queued:
@@ -269,6 +325,32 @@ def print_error_log_offenders() -> None:
     )
 
 
+def print_error_log_offenders(labeler: Labeler | None = None) -> None:
+    print_error_log_rows(labeler)
+    print_error_log_queue()
+
+
+def run_diagnostic(name: str, printer: Callable[[], None]) -> None:
+    """Run one diagnostic printer; a failure prints only the exception TYPE, never the message."""
+    try:
+        printer()
+    except Exception as exc:
+        print(f"--- {name} diagnostic failed: {type(exc).__name__} ---")
+
+
+def label_kind(field: str, doctype: str, row: dict[str, Any]) -> str:
+    """The label family for a value: the same kind (and so the same label) for the same entity."""
+    if field in USER_FIELDS:
+        kind = "user"
+    elif field == "target_name":
+        kind = str(row.get("target_doctype") or "target")
+    elif field == "name":
+        kind = doctype or "name"
+    else:
+        return field
+    return "user" if kind in USER_DOCTYPES else kind
+
+
 def describe_residue_row(
     label: str,
     row: dict[str, Any],
@@ -278,17 +360,21 @@ def describe_residue_row(
 ) -> str:
     """One sanitized line: only the allow-listed ``fields``, each value cut to a fixed length.
 
-    ``actor`` (unless Administrator/Guest), ``target_name``, ``correlation_id`` (unless None) and
-    the ``name`` of User/Contact rows are replaced by opaque per-report labels."""
+    Default-deny: every value except None, ``LITERAL_FIELDS`` and Administrator/Guest in a user
+    column is replaced by an opaque label from the shared ``labeler``."""
     labeler = labeler or Labeler()
     parts = []
     for field in fields:
         value = row.get(field)
-        opaque = field in OPAQUE_FIELDS or (field == "name" and doctype in OPAQUE_NAME_DOCTYPES)
-        if value is None or not opaque or (field == "actor" and value in LITERAL_ACTORS):
+        literal = (
+            value is None
+            or field in LITERAL_FIELDS
+            or (field in USER_FIELDS and value in LITERAL_ACTORS)
+        )
+        if literal:
             shown = str(value)[:OFFENDER_VALUE_CHARS]
         else:
-            shown = labeler.label(field, value)
+            shown = labeler.label(label_kind(field, doctype, row), value)
         parts.append(f"{field}=None" if value is None else f"{field}={shown!r}")
     return f"  [{label}] " + " ".join(parts)
 
@@ -297,7 +383,7 @@ def residue_offender_queries() -> dict[str, list[Query]]:
     """Per residue label: the (doctype, filters, fields) queries selecting the counted rows.
 
     Mirrors the filters of the counts in ``check_residue``. Error Log categories and the Redis
-    queue are covered by ``print_error_log_offenders``; the endpoint flag has no rows.
+    queue are covered by the Error Log printers; the endpoint flag has no rows.
     """
     like = "like"
     n = NAME_ONLY_FIELDS
@@ -394,18 +480,18 @@ def fetch_offender_rows(
     )
 
 
-def print_residue_offenders(residue: dict[str, int]) -> None:
+def print_residue_offenders(residue: dict[str, int], labeler: Labeler | None = None) -> None:
     """For each non-zero residue category, print up to OFFENDER_ROW_CAP sanitized rows.
 
     Diagnostic only: it never changes the verdict. AI Action Log rows show a fixed allow-list of
     synthetic metadata columns; every other category shows ``name`` and ``creation`` only. No
-    payload, detail, message, e-mail or phone column is ever selected, and ``actor``,
-    ``target_name``, ``correlation_id`` and the ``name`` of User/Contact rows appear only as
-    opaque ``<field>#<n>`` labels (``actor`` stays literal for Administrator and Guest). A category
-    that fails to list does not stop the others.
+    payload, detail, message, e-mail or phone column is ever selected, and every identifier
+    (``name``, ``actor``, ``target_name``, ``correlation_id``, ...) appears only as an opaque
+    ``<kind>#<n>`` label from ONE labeler shared by the whole report (Administrator and Guest stay
+    literal). A category that fails to list does not stop the others.
     """
     queries = residue_offender_queries()
-    labeler = Labeler()
+    labeler = labeler or Labeler()
     for label, count in residue.items():
         if not count:
             continue
@@ -529,11 +615,11 @@ def check_residue() -> None:
     )
     print(residue)
     if any(residue.values()):
-        print_error_log_offenders()  # diagnostic only: the gate below is unchanged
-        try:
-            print_residue_offenders(residue)  # diagnostic only: never alters the verdict
-        except Exception as exc:
-            print(f"residue listing failed: {type(exc).__name__}")
+        # Diagnostics only, each guarded on its own: none can mask the verdict below.
+        labeler = Labeler()  # ONE labeler for the whole report
+        run_diagnostic("Error Log rows", lambda: print_error_log_rows(labeler))
+        run_diagnostic("Error Log Redis queue", print_error_log_queue)
+        run_diagnostic("residue listing", lambda: print_residue_offenders(residue, labeler))
     ensure(not any(residue.values()), f"test residue found: {residue}")
     print("Residue check: PASSED (0 rows)")
 

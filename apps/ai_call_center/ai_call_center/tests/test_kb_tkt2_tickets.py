@@ -154,7 +154,10 @@ class TestTicketResidueCleanup(TicketToolTestCase):
 		self.assertFalse(frappe.db.exists("Contact", contact))
 		self.assertEqual(len(hook_rows), 1, "deleting the Contact must write exactly one hook row")
 		remaining = {
-			str(n) for n in frappe.db.sql_list("SELECT name FROM `tabAI Action Log` WHERE name IN %s", (tuple(hook_rows | inserted),))
+			str(n)
+			for n in frappe.db.sql_list(
+				"SELECT name FROM `tabAI Action Log` WHERE name IN %s", (tuple(hook_rows | inserted),)
+			)
 		}
 		self.assertEqual(remaining, inserted, "the hook row goes; the three bystanders stay")
 		self.assertEqual(names(session_id, "contact_deleted"), {same_session})

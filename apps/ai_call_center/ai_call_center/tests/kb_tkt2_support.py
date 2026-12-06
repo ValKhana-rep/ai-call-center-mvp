@@ -140,6 +140,10 @@ class TicketResidue:
 	def cleanup(self) -> None:
 		frappe.db.rollback()
 		frappe.set_user("Administrator")
+		# Snapshot FIRST: the HD Customer / ERPNext Customer deletes below can cascade-delete a linked
+		# fixture Contact and fire its ``on_trash`` hook before any later snapshot would be taken.
+		before = self.contact_invalidations()
+		existing = {c for c in self.contacts if frappe.db.exists("Contact", c)}
 		users = tuple(self.residue.users) or ("",)
 		ops = frappe.get_all("AI Operation", filters={"principal_id": ["in", users]}, pluck="name")
 		if ops:
@@ -179,12 +183,11 @@ class TicketResidue:
 			"Customer", {"customer_name": ["like", f"{PREFIX}-hdcust-%"]}, pluck="name"
 		):
 			frappe.delete_doc("Customer", customer, ignore_permissions=True, force=True)
-		before = self.contact_invalidations()
-		deleted: list[str] = []
 		for contact in self.contacts:
 			if frappe.db.exists("Contact", contact):
 				frappe.delete_doc("Contact", contact, ignore_permissions=True, force=True)
-				deleted.append(contact)
+		# Every fixture Contact present at snapshot time and gone now, however it was deleted.
+		deleted = sorted(c for c in existing if not frappe.db.exists("Contact", c))
 		self.remove_contact_invalidations(before, deleted)
 		frappe.db.commit()
 
@@ -215,10 +218,10 @@ class TicketResidue:
 		Deleting a Contact ends every current verification bound to it (SEC-02f ``on_trash``) and writes one
 		``contact_deleted`` row per such AI Session, attributed to Administrator, with no correlation ID and
 		``details`` = sorted-key JSON ``{"contact": "<name>"}``, so ``Residue.cleanup`` (test users /
-		correlation prefix) does not match it. ``before`` is the snapshot of matching row names taken
-		immediately before the Contact ``delete_doc`` loop and ``deleted`` the Contacts this cleanup
-		actually deleted: a row is removed only if it matches the predicate, is not in ``before`` and its
-		``details`` name one of ``deleted``. No Contact deleted means nothing is removed; no actor-wide or
+		correlation prefix) does not match it. ``before`` is the snapshot of matching row names taken at the
+		very start of ``cleanup`` and ``deleted`` every fixture Contact that existed then and is gone after
+		it (also by cascade): a row is removed only if it matches the predicate, is not in ``before`` and
+		its ``details`` name one of ``deleted``. No Contact deleted means nothing is removed; no actor-wide or
 		action-wide delete."""
 		created: set[str] = set()
 		for contact in deleted:
