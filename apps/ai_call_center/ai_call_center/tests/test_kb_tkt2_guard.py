@@ -339,6 +339,64 @@ class TestAIPrincipalNativePaths(GuardTestCase):
 						self.assertEqual(row.target_name, target)
 		self.assertEqual(self.snapshot(ticket), before)
 
+	def test_desk_comment_box_add_comment_names_its_form_reference(self) -> None:
+		"""OC-10 / E2E-35 (ticket part), both AI roles: the Desk comment box calls
+		``frappe.desk.form.utils.add_comment`` with ``reference_doctype`` / ``reference_name`` form args, over
+		``/api/method/`` or the legacy ``/?cmd=`` field. A refusal of an audited reference leaves exactly one row naming
+		that record; an unaudited reference leaves none, and the outer ``doctype`` / ``name`` args never attribute it."""
+		agent = self.tickets.agent()
+		ticket = self.tickets.ticket()
+		before = self.snapshot(ticket)
+		add = "frappe.desk.form.utils.add_comment"
+		form = {
+			"reference_doctype": TICKET,
+			"reference_name": ticket,
+			"content": unique("forged"),
+			"comment_email": agent.user,
+			"comment_by": agent.user,
+		}
+		cases = (  # (path, form data, extra headers, the audited record the request names or None)
+			(f"/api/method/{add}", form, None, ticket),
+			("/?cmd=" + add, form, ACCEPT_JSON, ticket),
+			(
+				f"/api/method/{add}",
+				{
+					**form,
+					"reference_doctype": "User",
+					"reference_name": "Administrator",
+					"doctype": TICKET,
+					"name": ticket,
+				},
+				None,
+				None,
+			),
+			(
+				"/?cmd=" + add,
+				{
+					**form,
+					"reference_doctype": "User",
+					"reference_name": "Administrator",
+					"doctype": TICKET,
+					"name": ticket,
+				},
+				ACCEPT_JSON,
+				None,
+			),
+		)
+		for who in (
+			self.residue.user("ai", [AI_RECEPTIONIST]),
+			self.residue.user("trusted", [boundary.AI_TRUSTED_RUNTIME]),
+		):
+			for path, data, headers, target in cases:
+				with self.subTest((who.user, path, data.get("reference_doctype"), target)):
+					_response, row = self.declined_by_gate(
+						who, "POST", path, audited=target is not None, data=data, headers=headers
+					)
+					if target is not None:
+						self.assertEqual(row.target_doctype, TICKET)
+						self.assertEqual(row.target_name, target)
+		self.assertEqual(self.snapshot(ticket), before)
+
 	def test_todo_and_comment_creates_name_the_effective_reference(self) -> None:
 		"""OC-10 / E2E-35 (ticket part), both AI roles: a create is attributed to the reference of the document
 		Frappe would actually insert (v16.56.0), whichever request shape carries it. v1 ``POST /api/resource``
@@ -1150,6 +1208,43 @@ class TestReferencedTargetInProcess(GuardTestCase):
 		self.assertEqual(self.target("ToDo", None, "/api/v1/resource/ToDo", form=ref), (TICKET, "T-1"))
 		comment = {"reference_doctype": TICKET, "reference_name": "T-2"}
 		self.assertEqual(self.target("Comment", None, "/api/resource/Comment", form=comment), (TICKET, "T-2"))
+
+	def test_add_comment_names_its_form_reference_on_either_route(self) -> None:
+		"""``frappe.desk.form.utils.add_comment`` is recognized from its form args on ``/api/method/`` and on the
+		legacy ``cmd`` field. An unaudited reference is recognized with no record (no fallback to the outer
+		``doctype`` / ``name``), a Guest session is not resolved at all."""
+		add = "frappe.desk.form.utils.add_comment"
+		ref = {"reference_doctype": TICKET, "reference_name": "T-1", "content": "x"}
+		outer = {"doctype": TICKET, "name": "T-9"}
+		for case, path, form, expected in (
+			("api/method", f"/api/method/{add}", ref, ((TICKET, "T-1"), True)),
+			("legacy cmd", "/", {"cmd": add, **ref}, ((TICKET, "T-1"), True)),
+			(
+				"unaudited reference, outer decoy",
+				f"/api/method/{add}",
+				{**outer, "reference_doctype": "User", "reference_name": "Administrator"},
+				(None, True),
+			),
+			(
+				"unaudited reference, legacy cmd, outer decoy",
+				"/",
+				{**outer, "cmd": add, "reference_doctype": "User", "reference_name": "Administrator"},
+				(None, True),
+			),
+			("no reference", f"/api/method/{add}", {"content": "x"}, (None, True)),
+			(
+				"reference name not a string",
+				f"/api/method/{add}",
+				{**ref, "reference_name": ["T-1"]},
+				(None, True),
+			),
+		):
+			with self.subTest(case):
+				self.assertEqual(self.target("Comment", None, path, form=form, resolve=True), expected)
+		frappe.set_user("Guest")
+		self.assertEqual(
+			self.target("Comment", None, f"/api/method/{add}", form=ref, resolve=True), (None, False)
+		)
 
 	def test_malformed_or_unreferenced_input_names_nothing(self) -> None:
 		ref = {"reference_type": TICKET, "reference_name": "T-1"}

@@ -1306,6 +1306,10 @@ DOC_RPC_METHODS: dict[str, bool] = {
 	"frappe.client.save": True,
 	"frappe.desk.form.save.savedocs": True,
 }
+# The Desk comment box (``frappe.desk.form.utils.add_comment``, v16.56.0): it creates a ``Comment`` from its own
+# ``reference_doctype`` / ``reference_name`` form args and ignores every other argument. Reachable as ``/api/method/``
+# or the legacy ``cmd`` field (``_rpc_method``).
+ADD_COMMENT_METHOD = "frappe.desk.form.utils.add_comment"
 # The REST create routes (v16.56.0 ``api/v1.py`` and ``api/v2.py``: POST on the bare collection only; both rules are
 # registered with ``strict_slashes=False``, so one optional trailing slash is the same route).
 V1_CREATE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)/?")
@@ -1350,8 +1354,9 @@ def _resolve_reference(
 ) -> tuple[tuple[str, str] | None, bool]:
 	"""``(audited record or None, recognized)``. ``recognized`` is True when the effective document was resolved
 	for a ToDo/Comment (a REST create's body, the ``doc`` of ``frappe.client.insert`` / ``save`` / ``savedocs``,
-	or the stored row of a save of an existing one): Frappe reads only that document and ignores every outer
-	argument, so a recognized request without an audited reference names nothing and the caller must NOT fall
+	the form args of ``frappe.desk.form.utils.add_comment``, or the stored row of a save of an existing one): Frappe
+	reads only that document and ignores every outer argument, so a recognized request without an audited reference
+	names nothing and the caller must NOT fall
 	back to the outer ``doctype``/``name`` (a decoy). An unhandled shape returns ``(None, False)`` and keeps the
 	caller's fallback. A REST create reads the reference from the document it
 	would insert (``_created_document``). ``frappe.client.insert``, ``frappe.client.save`` and ``savedocs`` (the
@@ -1368,7 +1373,15 @@ def _resolve_reference(
 	method = (
 		_rpc_method(form_dict, getattr(request, "path", "") or "") if isinstance(form_dict, dict) else None
 	)
-	if method in DOC_RPC_METHODS and isinstance(form_dict, dict):
+	if method == ADD_COMMENT_METHOD and isinstance(form_dict, dict):
+		# Always a new Comment, whose reference is the form args (no stored row, no outer fallback).
+		document = {
+			"doctype": "Comment",
+			"reference_doctype": form_dict.get("reference_doctype"),
+			"reference_name": form_dict.get("reference_name"),
+		}
+		doctype, name = "Comment", None
+	elif method in DOC_RPC_METHODS and isinstance(form_dict, dict):
 		document = _json_value(form_dict.get("doc"))
 		if not isinstance(document, dict) or not isinstance(document.get("doctype"), str):
 			return None, False
