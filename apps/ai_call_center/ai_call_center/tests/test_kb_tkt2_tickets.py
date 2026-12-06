@@ -103,19 +103,42 @@ class TestTicketResidueCleanup(TicketToolTestCase):
 		removed. Three rows inserted before the cleanup stay: a HISTORICAL row of the same session with the
 		same predicate fields and details, one of a different session, and one of the same session with
 		another reason."""
+		hook_rows, inserted, same_session, _paths = self.cleanup_with_bystanders(with_customer=False)
+		self.assertEqual(len(hook_rows), 1, "deleting the Contact must write exactly one hook row")
+		self.assert_only_hook_rows_removed(hook_rows, inserted, same_session)
+
+	def test_cleanup_through_the_customer_path_removes_only_the_hook_row(self) -> None:
+		"""The verified Contact is linked to an HD Customer, so ``cleanup`` reaches it through the HD
+		Customer / ERPNext Customer deletes before its own direct Contact delete. Whichever of those deletes
+		removes the Contact (the recorded path; a cascade, or the direct delete as the fallback), exactly one
+		``contact_deleted`` hook row is written for it, ``cleanup`` removes exactly that row by name, and the
+		three bystanders stay."""
+		hook_rows, inserted, same_session, paths = self.cleanup_with_bystanders(with_customer=True)
+		self.assertIn(paths.get("contact_removed_by"), {"HD Customer", "Customer", "Contact"}, paths)
+		self.assertEqual(len(hook_rows), 1, "deleting the Contact must write exactly one hook row")
+		self.assert_only_hook_rows_removed(hook_rows, inserted, same_session)
+
+	def session_rows(self, target: str, reason: str) -> set[str]:
+		return set(
+			frappe.db.sql_list(
+				"SELECT name FROM `tabAI Action Log` WHERE action = %s AND target_doctype = %s "
+				"AND target_name = %s AND reason = %s",
+				(profile.INVALIDATE_ACTION, SESSION, target, reason),
+			)
+		)
+
+	def cleanup_with_bystanders(
+		self, *, with_customer: bool
+	) -> tuple[set[str], set[str], str, dict[str, str]]:
+		"""Insert three bystander rows, run ``TicketResidue.cleanup`` under a ``delete_doc`` spy and return
+		``(hook_rows, inserted, same_session, paths)``: the hook rows (exact names) written by the deletes
+		during cleanup, the bystander names, the same-session bystander and which delete doctype first made
+		the Contact disappear (``paths['contact_removed_by']``)."""
 		contact, _email = self.linked_caller()
+		if with_customer:
+			self.tickets.hd_customer(contact)
 		session_id = session_name(self.session)
 		details = {"contact": contact}
-		invalidate = {"action": profile.INVALIDATE_ACTION, "target_doctype": SESSION}
-
-		def names(target: str, reason: str) -> set[str]:
-			return set(
-				frappe.db.sql_list(
-					"SELECT name FROM `tabAI Action Log` WHERE action = %s AND target_doctype = %s "
-					"AND target_name = %s AND reason = %s",
-					(invalidate["action"], SESSION, target, reason),
-				)
-			)
 
 		def bystander(target: str, reason: str) -> str:
 			row = boundary.log_action(
@@ -141,18 +164,27 @@ class TestTicketResidueCleanup(TicketToolTestCase):
 
 		real_delete_doc = frappe.delete_doc
 		hook_rows: set[str] = set()
+		paths: dict[str, str] = {}
 
 		def delete_doc(doctype, *args, **kwargs):
 			result = real_delete_doc(doctype, *args, **kwargs)
-			if doctype == "Contact":  # the rows the Contact's on_trash hook wrote, by exact name
-				hook_rows.update(names(session_id, "contact_deleted") - {same_session})
+			# the rows the Contact's on_trash hook wrote, by exact name (a cascade runs inside this call)
+			new = self.session_rows(session_id, "contact_deleted") - {same_session}
+			if new and "contact_removed_by" not in paths:
+				paths["contact_removed_by"] = str(doctype)
+			hook_rows.update(new)
 			return result
 
 		with patch.object(frappe, "delete_doc", side_effect=delete_doc):
 			self.tickets.cleanup()
 		frappe.db.rollback()
 		self.assertFalse(frappe.db.exists("Contact", contact))
-		self.assertEqual(len(hook_rows), 1, "deleting the Contact must write exactly one hook row")
+		self.hook_session = session_id
+		return hook_rows, inserted, same_session, paths
+
+	def assert_only_hook_rows_removed(
+		self, hook_rows: set[str], inserted: set[str], same_session: str
+	) -> None:
 		remaining = {
 			str(n)
 			for n in frappe.db.sql_list(
@@ -160,7 +192,7 @@ class TestTicketResidueCleanup(TicketToolTestCase):
 			)
 		}
 		self.assertEqual(remaining, inserted, "the hook row goes; the three bystanders stay")
-		self.assertEqual(names(session_id, "contact_deleted"), {same_session})
+		self.assertEqual(self.session_rows(self.hook_session, "contact_deleted"), {same_session})
 
 	def remove_audit_rows(self, rows: set[str]) -> None:
 		"""Remove the audit rows this test inserted itself (by exact name; the zero-residue gate needs them gone)."""

@@ -327,8 +327,9 @@ def test_exception_class_ignores_multiline_message_text(
         "free text\nmore free text: with colon",
         'Traceback (most recent call last):\n  File "x.py", line 1, in f\n    pass\n',
         'File "x.py", line 1, in f\n  weird: stuff\n',
-        'Traceback:\n  File "x.py", line 1, in f\nnot a class! text\n',
-        'Traceback:\n  File "x.py", line 1, in f\na..b: dotted\n',
+        'Traceback (most recent call last):\n  File "x.py", line 1, in f\nnot a class! text\n',
+        'Traceback (most recent call last):\n  File "x.py", line 1, in f\na..b: dotted\n',
+        'Traceback:\n  File "x.py", line 1, in f\nValueError: no real header\n',
     ],
 )
 def test_exception_class_unknown_for_untrusted_text(
@@ -446,3 +447,62 @@ def test_exception_class_requires_an_exception_like_name(
         f'Traceback (most recent call last):\n  File "x.py", line 1, in f\n    g()\n{final_line}\n'
     )
     assert module.exception_class(text) == expected
+
+
+def test_exception_class_ignores_a_fake_frame_embedded_in_the_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, _fake = _load(monkeypatch)
+    text = (
+        "Traceback (most recent call last):\n"
+        '  File "real.py", line 1, in f\n    g()\n'
+        "RuntimeError: first line\n"
+        '  File "fake.py", line 9, in h\n'
+        "FixtureTokenError: sample\n"
+    )
+    result = module.exception_class(text)
+    assert result != "FixtureTokenError"
+    assert result in {"RuntimeError", "unknown"}
+    assert "FixtureTokenError" not in module.describe_error_log("row", "c", "m", text)
+
+
+def test_exception_class_ignores_a_fake_traceback_header_inside_the_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, _fake = _load(monkeypatch)
+    text = (
+        "Traceback (most recent call last):\n"
+        '  File "real.py", line 1, in f\n    g()\n'
+        "RuntimeError: first line\n"
+        "Traceback (most recent call last):\n"
+        '  File "fake.py", line 9, in h\n'
+        "FixtureTokenError: sample\n"
+    )
+    assert module.exception_class(text) == "unknown"
+
+
+@pytest.mark.parametrize("method", ["synthetic.internal.token", "jane.doe", "ai_call.x.y"])
+def test_error_log_method_dotted_free_text_is_labelled(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], method: str
+) -> None:
+    module, fake = _load(monkeypatch)
+    fake.sql_rows = [("c1", method, ""), ("c2", "helpdesk.api.x", ""), ("c3", "erpnext.a.b", "")]
+    module.print_error_log_rows()
+    out = capsys.readouterr().out
+    assert method not in out
+    assert "method='method#1'" in out
+    assert "method='helpdesk.api.x'" in out
+    assert "method='erpnext.a.b'" in out
+
+
+def test_error_log_rows_are_capped(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module, fake = _load(monkeypatch)
+    total = module.OFFENDER_ROW_CAP + 7
+    fake.sql_rows = [(f"c{i}", "frappe.x.y", "") for i in range(total)]
+    module.print_error_log_rows()
+    out = capsys.readouterr().out
+    assert out.count("Error Log row creation=") == module.OFFENDER_ROW_CAP
+    assert f"{total} persisted row(s)" in out
+    assert f"listing {module.OFFENDER_ROW_CAP} (cap {module.OFFENDER_ROW_CAP})" in out

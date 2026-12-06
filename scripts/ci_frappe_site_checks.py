@@ -91,9 +91,16 @@ LITERAL_ACTORS = ("Administrator", "Guest")
 EXCEPTION_CLASS = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 EXCEPTION_SUFFIXES = ("Error", "Exception", "Warning")
 EXCEPTION_NAMES = ("KeyboardInterrupt", "SystemExit", "StopIteration")
-# ``method`` of an Error Log row is free text (``frappe.log_error`` title); only a dotted Python
-# path is shown literally.
+# ``method`` of an Error Log row is free text (``frappe.log_error`` title); it is shown literally
+# only when it is a dotted Python path that starts with a known code prefix (a dotted title such
+# as ``jane.doe`` is free text, not code).
 METHOD_PATH = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+METHOD_CODE_PREFIXES = ("ai_call_center.", "frappe.", "helpdesk.", "erpnext.")
+TRACEBACK_HEADER = "Traceback (most recent call last):"
+CHAIN_SEPARATORS = (
+    "The above exception was the direct cause of the following exception:",
+    "During handling of the above exception, another exception occurred:",
+)
 TRACEBACK_FRAME = re.compile(r'^\s+File ".*", line \d+')
 TRACEBACK_EXCEPTION = re.compile(r"^([A-Za-z_][\w.]*)(?::\s|:$|$)")
 Query = tuple[str, dict[str, Any], tuple[str, ...]]
@@ -245,29 +252,42 @@ class Labeler:
 
 
 def exception_class(error: object) -> str:
-    """The exception CLASS of a traceback, from its trusted position only; never message text.
+    """The exception CLASS of a traceback, from its structural position only; never message text.
 
-    The class line is the first non-indented line after the last ``File "...", line N`` frame
-    (and its indented source lines). Anything else - no frame, no match, a non-dotted-identifier -
-    is ``unknown``; so is a final segment that does not end in Error/Exception/Warning (or is not
-    KeyboardInterrupt/SystemExit/StopIteration). A multi-line exception message cannot reach the
-    output.
+    Anchored on structure, not on any single line: find the last top-level
+    ``Traceback (most recent call last):`` header, walk its contiguous block of indented frame
+    lines (``  File "...", line N`` plus source lines), and take the first non-indented line after
+    that block as the class line. A second header is trusted only when it follows an interpreter
+    chain separator, and anything that looks like a frame AFTER the class line (an indented
+    ``File`` line inside a multi-line exception message) makes the whole text ``unknown``. So do
+    a missing header/frame/class line, a non-dotted-identifier, and a final segment that does not
+    end in Error/Exception/Warning (or is not KeyboardInterrupt/SystemExit/StopIteration).
     """
     lines = str(error or "").splitlines()
-    frames = [i for i, line in enumerate(lines) if TRACEBACK_FRAME.match(line)]
-    if not frames:
+    headers = [i for i, line in enumerate(lines) if line.rstrip() == TRACEBACK_HEADER]
+    if not headers:
         return "unknown"
-    for line in lines[frames[-1] + 1 :]:
-        if not line.strip() or line[0] in " \t":
-            continue
-        match = TRACEBACK_EXCEPTION.match(line)
-        if not match or not EXCEPTION_CLASS.fullmatch(match.group(1)):
+    start = headers[-1]
+    if len(headers) > 1:
+        before = next((ln.strip() for ln in reversed(lines[:start]) if ln.strip()), "")
+        if before not in CHAIN_SEPARATORS:
             return "unknown"
-        name = match.group(1)
-        last = name.rsplit(".", 1)[-1]
-        if last.endswith(EXCEPTION_SUFFIXES) or last in EXCEPTION_NAMES:
-            return name[:OFFENDER_VALUE_CHARS]
+    cursor = start + 1
+    if cursor >= len(lines) or not TRACEBACK_FRAME.match(lines[cursor]):
         return "unknown"
+    while cursor < len(lines) and (not lines[cursor].strip() or lines[cursor][0] in " \t"):
+        cursor += 1
+    if cursor >= len(lines):
+        return "unknown"
+    if any(TRACEBACK_FRAME.match(line) for line in lines[cursor + 1 :]):
+        return "unknown"
+    match = TRACEBACK_EXCEPTION.match(lines[cursor])
+    if not match or not EXCEPTION_CLASS.fullmatch(match.group(1)):
+        return "unknown"
+    name = match.group(1)
+    last = name.rsplit(".", 1)[-1]
+    if last.endswith(EXCEPTION_SUFFIXES) or last in EXCEPTION_NAMES:
+        return name[:OFFENDER_VALUE_CHARS]
     return "unknown"
 
 
@@ -276,14 +296,14 @@ def describe_error_log(
 ) -> str:
     """One line per offender: creation, method and the exception class. No message text.
 
-    ``method`` is shown only when it is a dotted Python path; free text becomes a ``method#<n>``
-    label.
+    ``method`` is shown only when it is a dotted Python path under a known code prefix; anything
+    else becomes a ``method#<n>`` label.
     """
     labeler = labeler or Labeler()
     text = str(method)
     shown = (
         text[:OFFENDER_VALUE_CHARS]
-        if METHOD_PATH.fullmatch(text)
+        if METHOD_PATH.fullmatch(text) and text.startswith(METHOD_CODE_PREFIXES)
         else labeler.label("method", text)
     )
     exception = exception_class(error)
@@ -303,8 +323,11 @@ def print_error_log_rows(labeler: Labeler | None = None) -> None:
         "ORDER BY `creation`",
         ("%QueryDeadlockError%", f"{DIAGNOSTIC_MARKER}%", f"{AUTO02_DIAGNOSTIC_MARKER}%"),
     )
-    print(f"--- Error Log residue: {len(rows)} persisted row(s) matched by the Error Log rules ---")
-    for row in rows:
+    print(
+        f"--- Error Log residue: {len(rows)} persisted row(s) matched by the Error Log rules, "
+        f"listing {min(len(rows), OFFENDER_ROW_CAP)} (cap {OFFENDER_ROW_CAP}) ---"
+    )
+    for row in rows[:OFFENDER_ROW_CAP]:
         print(describe_error_log("row", *row, labeler=labeler))
 
 
