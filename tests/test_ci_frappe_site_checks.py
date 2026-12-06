@@ -516,6 +516,45 @@ def test_error_log_method_dotted_free_text_is_labelled(
     assert "method='erpnext.a.b'" in out
 
 
+@pytest.mark.parametrize(
+    "method",
+    [
+        "frappe.jane doe",  # free text after a known prefix
+        "helpdesk.api.x free text",
+        "erpnext.a-b",
+        "ai_call_center.api.1x",  # segment is not an identifier
+        "ai_call_center.",
+        "frappe.",
+        "frappe..x",
+        "frappe.x.",
+        "frappe.api.x\nsecond line",
+        "ai_call_center.api.x(jane)",
+        "frappe_extra.api.x",  # prefix must be a whole first segment
+    ],
+)
+def test_error_log_method_free_text_after_a_known_prefix_is_labelled(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], method: str
+) -> None:
+    module, fake = _load(monkeypatch)
+    fake.sql_rows = [("c1", method, "")]
+    module.print_error_log_rows()
+    out = capsys.readouterr().out
+    assert method not in out
+    assert "method='method#1'" in out
+
+
+@pytest.mark.parametrize(
+    "method", ["ai_call_center.api.book", "frappe.a", "helpdesk.api.x_1", "erpnext.a.B2.c_"]
+)
+def test_error_log_method_identifier_path_is_shown_literally(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], method: str
+) -> None:
+    module, fake = _load(monkeypatch)
+    fake.sql_rows = [("c1", method, "")]
+    module.print_error_log_rows()
+    assert f"method={method!r}" in capsys.readouterr().out
+
+
 def test_error_log_rows_are_capped(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

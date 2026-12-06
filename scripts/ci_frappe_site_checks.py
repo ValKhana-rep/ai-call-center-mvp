@@ -92,10 +92,9 @@ EXCEPTION_CLASS = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 EXCEPTION_SUFFIXES = ("Error", "Exception", "Warning")
 EXCEPTION_NAMES = ("KeyboardInterrupt", "SystemExit", "StopIteration")
 # ``method`` of an Error Log row is free text (``frappe.log_error`` title); it is shown literally
-# only when it is a dotted Python path that starts with a known code prefix (a dotted title such
-# as ``jane.doe`` is free text, not code).
-METHOD_PATH = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
-METHOD_CODE_PREFIXES = ("ai_call_center.", "frappe.", "helpdesk.", "erpnext.")
+# only when the WHOLE value is a dotted Python identifier path whose first segment is a known code
+# package (a dotted title such as ``jane.doe``, or free text after a known prefix, is not code).
+METHOD_PATH = re.compile(r"(?:ai_call_center|frappe|helpdesk|erpnext)(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
 TRACEBACK_HEADER = "Traceback (most recent call last):"
 TRACEBACK_FRAME = re.compile(r'^\s+File ".*", line \d+')
 TRACEBACK_EXCEPTION = re.compile(r"^([A-Za-z_][\w.]*)(?::\s|:$|$)")
@@ -291,14 +290,14 @@ def describe_error_log(
 ) -> str:
     """One line per offender: creation, method and the exception class. No message text.
 
-    ``method`` is shown only when it is a dotted Python path under a known code prefix; anything
-    else becomes a ``method#<n>`` label.
+    ``method`` is shown only when the whole value is a dotted Python path under a known code
+    package; anything else becomes a ``method#<n>`` label.
     """
     labeler = labeler or Labeler()
     text = str(method)
     shown = (
         text[:OFFENDER_VALUE_CHARS]
-        if METHOD_PATH.fullmatch(text) and text.startswith(METHOD_CODE_PREFIXES)
+        if METHOD_PATH.fullmatch(text)
         else labeler.label("method", text)
     )
     exception = exception_class(error)
