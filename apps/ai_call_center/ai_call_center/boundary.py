@@ -1306,9 +1306,10 @@ DOC_RPC_METHODS: dict[str, bool] = {
 	"frappe.client.save": True,
 	"frappe.desk.form.save.savedocs": True,
 }
-# The REST create routes (v16.56.0 ``api/v1.py`` and ``api/v2.py``: POST on the bare collection only).
-V1_CREATE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)")
-V2_CREATE_PATH_RE = re.compile(r"/api/v2/document/([^/]+)")
+# The REST create routes (v16.56.0 ``api/v1.py`` and ``api/v2.py``: POST on the bare collection only; both rules are
+# registered with ``strict_slashes=False``, so one optional trailing slash is the same route).
+V1_CREATE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)/?")
+V2_CREATE_PATH_RE = re.compile(r"/api/v2/document/([^/]+)/?")
 
 
 def _rpc_method(form_dict: dict[str, Any], path: str) -> str | None:
@@ -1344,8 +1345,15 @@ def _created_document(request: Any) -> dict[str, Any] | None:
 	return None
 
 
-def _referenced_target(doctype: str | None, name: str | None, request: Any) -> tuple[str, str] | None:
-	"""The audited record a ToDo/Comment request names. A REST create reads the reference from the document it
+def _resolve_reference(
+	doctype: str | None, name: str | None, request: Any
+) -> tuple[tuple[str, str] | None, bool]:
+	"""``(audited record or None, recognized)``. ``recognized`` is True when the effective document was resolved
+	for a ToDo/Comment (a REST create's body, the ``doc`` of ``frappe.client.insert`` / ``save`` / ``savedocs``,
+	or the stored row of a save of an existing one): Frappe reads only that document and ignores every outer
+	argument, so a recognized request without an audited reference names nothing and the caller must NOT fall
+	back to the outer ``doctype``/``name`` (a decoy). An unhandled shape returns ``(None, False)`` and keeps the
+	caller's fallback. A REST create reads the reference from the document it
 	would insert (``_created_document``). ``frappe.client.insert``, ``frappe.client.save`` and ``savedocs`` (the
 	effective method, ``_rpc_method``) read the target from their own ``doc`` and ignore every other argument: a
 	save naming an existing row uses that row's STORED reference (the submitted one cannot redirect it); a new
@@ -1354,7 +1362,7 @@ def _referenced_target(doctype: str | None, name: str | None, request: Any) -> t
 	create without a reference) names nothing. Only for an authenticated session: a Guest request is checked
 	first and adds no parsing, lookup or audit row. Never raises on malformed input."""
 	if frappe.session.user in (None, "", "Guest"):
-		return None
+		return None, False
 	form_dict = getattr(frappe.local, "form_dict", None)
 	document: dict[str, Any] | None = None
 	method = (
@@ -1363,13 +1371,13 @@ def _referenced_target(doctype: str | None, name: str | None, request: Any) -> t
 	if method in DOC_RPC_METHODS and isinstance(form_dict, dict):
 		document = _json_value(form_dict.get("doc"))
 		if not isinstance(document, dict) or not isinstance(document.get("doctype"), str):
-			return None
+			return None, False
 		doctype = document["doctype"]
 		saved = document.get("name") if DOC_RPC_METHODS[method] else None
 		name = saved if isinstance(saved, str) and not saved.startswith("new-") else None
 	fields = REFERENCE_FIELDS.get(doctype or "")
 	if fields is None or doctype is None:
-		return None
+		return None, False
 	if document is None:
 		document = _created_document(request)
 	row = frappe.db.get_value(doctype, name, list(fields)) if name else None
@@ -1378,10 +1386,16 @@ def _referenced_target(doctype: str | None, name: str | None, request: Any) -> t
 	elif document is not None:
 		ref = (document.get(fields[0]), document.get(fields[1]))
 	else:
-		return None
+		return None, False
+	recognized = document is not None
 	if ref and isinstance(ref[0], str) and ref[0] in AUDITED_DOCTYPES and isinstance(ref[1], str) and ref[1]:
-		return ref[0], ref[1]
-	return None
+		return (ref[0], ref[1]), recognized
+	return None, recognized
+
+
+def _referenced_target(doctype: str | None, name: str | None, request: Any) -> tuple[str, str] | None:
+	"""The audited record a ToDo/Comment request names (see ``_resolve_reference``), or None."""
+	return _resolve_reference(doctype, name, request)[0]
 
 
 def _audit_native_denial(response: Any, request: Any) -> None:
@@ -1397,7 +1411,13 @@ def _audit_native_denial(response: Any, request: Any) -> None:
 		fields = refused.get("fields")
 	elif response.status_code == 403:
 		doctype, name = _parent_target(*_native_target(request))
-		doctype, name = _referenced_target(doctype, name, request) or (doctype, name)
+		referenced, recognized = _resolve_reference(doctype, name, request)
+		if referenced:
+			doctype, name = referenced
+		elif recognized:
+			# A recognized ToDo/Comment document request with no audited reference names nothing: the outer
+			# ``doctype``/``name`` arguments are ignored by Frappe and must not attribute it (a decoy).
+			return
 		reason, result_code = "native_permission_layer", "permission_denied"
 	else:
 		return
