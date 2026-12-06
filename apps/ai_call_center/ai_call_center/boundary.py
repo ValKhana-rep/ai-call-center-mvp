@@ -1297,21 +1297,54 @@ REFERENCE_FIELDS: dict[str, tuple[str, str]] = {
 	"ToDo": ("reference_type", "reference_name"),
 	"Comment": ("reference_doctype", "reference_name"),
 }
+# Native methods whose ``doc`` argument (a JSON string or a dict) is the document they create:
+# ``frappe.client.insert`` and ``frappe.desk.form.save.savedocs`` (``insert_many`` takes a list: not attributed).
+DOC_CREATE_METHODS = frozenset({"frappe.client.insert", "frappe.desk.form.save.savedocs"})
 
 
-def _referenced_target(doctype: str | None, name: str | None, method: str | None) -> tuple[str, str] | None:
-	"""The audited record a ToDo/Comment request names: a request on one record (GET/PUT/DELETE by name) reads
-	the reference from the stored row, a create (POST) reads it from the request body, and an unreferenced
-	request (a list read) names no record. Missing or malformed input names nothing."""
-	fields = REFERENCE_FIELDS.get(doctype or "")
-	if fields is None:
+def _created_document(doctype: str, name: str | None, request: Any) -> dict[str, Any] | None:
+	"""The document a native create request would insert, read the way Frappe reads it (v16.56.0): a v1
+	``POST /api/resource/<doctype>`` takes ``data`` (a JSON string or a dict, else the raw body) before the
+	top-level fields (``api/v1.py`` ``get_request_form_data``); a v2 ``POST /api/v2/document/<doctype>`` takes the
+	top-level fields only; ``frappe.client.insert`` and ``savedocs`` take ``doc``. None for any other request or
+	a malformed one."""
+	form_dict = getattr(frappe.local, "form_dict", None)
+	if not isinstance(form_dict, dict):
 		return None
-	if name:
+	path = getattr(request, "path", "") or ""
+	if getattr(request, "method", None) == "POST" and not name:
+		if V2_DOCUMENT_PATH_RE.fullmatch(path):
+			return form_dict
+		if RESOURCE_PATH_RE.fullmatch(path):
+			try:
+				data = form_dict.get("data")
+				if data is None:
+					data = frappe.safe_decode(request.get_data())
+				parsed = frappe.parse_json(data)
+			except ValueError, TypeError:
+				parsed = form_dict
+			return parsed if isinstance(parsed, dict) else None
+	if (match := METHOD_PATH_RE.fullmatch(path)) and match.group(2).split("/")[0] in DOC_CREATE_METHODS:
+		document = _json_value(form_dict.get("doc"))
+		if isinstance(document, dict) and document.get("doctype") == doctype:
+			return document
+	return None
+
+
+def _referenced_target(doctype: str | None, name: str | None, request: Any) -> tuple[str, str] | None:
+	"""The audited record a ToDo/Comment request names: a create reads the reference from the document it would
+	insert (``_created_document``), GET/PUT/DELETE by name read it from the stored row, and a request naming no
+	audited record (a list read, ``insert_many``, a create without a reference) names nothing. Only for an
+	authenticated session: a Guest request adds no lookup and no audit row. Never raises on malformed input."""
+	fields = REFERENCE_FIELDS.get(doctype or "")
+	if fields is None or doctype is None or frappe.session.user in (None, "", "Guest"):
+		return None
+	document = _created_document(doctype, name, request)
+	if document is not None:
+		ref: tuple[Any, Any] | None = (document.get(fields[0]), document.get(fields[1]))
+	elif name:
 		row = frappe.db.get_value(doctype, name, list(fields))
 		ref = (row[0], row[1]) if row else None
-	elif method == "POST":
-		form_dict = getattr(frappe.local, "form_dict", None)
-		ref = (form_dict.get(fields[0]), form_dict.get(fields[1])) if isinstance(form_dict, dict) else None
 	else:
 		return None
 	if ref and isinstance(ref[0], str) and ref[0] in AUDITED_DOCTYPES and isinstance(ref[1], str) and ref[1]:
@@ -1332,7 +1365,7 @@ def _audit_native_denial(response: Any, request: Any) -> None:
 		fields = refused.get("fields")
 	elif response.status_code == 403:
 		doctype, name = _parent_target(*_native_target(request))
-		doctype, name = _referenced_target(doctype, name, getattr(request, "method", None)) or (doctype, name)
+		doctype, name = _referenced_target(doctype, name, request) or (doctype, name)
 		reason, result_code = "native_permission_layer", "permission_denied"
 	else:
 		return
