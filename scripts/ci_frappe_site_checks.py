@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from typing import Any
 
@@ -51,7 +52,6 @@ DIAGNOSTIC_MARKER = "book03-race-"
 # AUTO-02's concurrent-resolve test provokes the same kind of 500 (the loser of a concurrent
 # write) and removes its own diagnostics by the same exact-identity method (auto02_support.py).
 AUTO02_DIAGNOSTIC_MARKER = "auto02-race-"
-OFFENDER_ERROR_CHARS = 300
 # Residue diagnostics: at most this many rows per category, each value cut to this many chars.
 OFFENDER_ROW_CAP = 25
 OFFENDER_VALUE_CHARS = 80
@@ -69,6 +69,13 @@ ACTION_LOG_FIELDS = (
 )
 # Every other category is listed with ``name`` + ``creation`` only.
 NAME_ONLY_FIELDS = ("name", "creation")
+# These columns can carry e-mail-shaped user names or identifiers, so a public log shows an opaque
+# per-report label ``<field>#<n>`` instead (``actor`` stays literal for the two built-in users).
+OPAQUE_FIELDS = ("actor", "target_name", "correlation_id")
+LITERAL_ACTORS = ("Administrator", "Guest")
+# ``name`` is an e-mail address for these doctypes, so it is labelled too.
+OPAQUE_NAME_DOCTYPES = ("User", "Contact")
+EXCEPTION_CLASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 Query = tuple[str, dict[str, Any], tuple[str, ...]]
 MIS_REPORTS = ("AI Operations KPIs", "AI Staffing Suggestion")
 MIS_CARDS = ("AI Operations Committed", "AI Operations Pending or Unknown", "Open HD Tickets")
@@ -201,25 +208,45 @@ def check_nod_access() -> None:
     )
 
 
-def describe_error_log(
-    kind: str, name: object, creation: object, reference_name: object, method: object, error: object
-) -> str:
-    """One line per offender: name, creation, reference_name, method and the start of ``error``."""
-    head = str(error or "")[:OFFENDER_ERROR_CHARS]
-    return (
-        f"Error Log {kind} name={name} creation={creation} reference_name={reference_name!r} "
-        f"method={method!r} error[:{OFFENDER_ERROR_CHARS}]={head!r}"
-    )
+class Labeler:
+    """Opaque labels ``<field>#<n>``, numbered per field in first-seen order within one report."""
+
+    def __init__(self) -> None:
+        self._seen: dict[str, dict[str, int]] = {}
+
+    def label(self, field: str, value: object) -> str:
+        seen = self._seen.setdefault(field, {})
+        number = seen.setdefault(str(value), len(seen) + 1)
+        return f"{field}#{number}"
+
+
+def exception_class(error: object) -> str:
+    """The exception CLASS name from the last line of a traceback; never any message text."""
+    lines = [line.strip() for line in str(error or "").splitlines() if line.strip()]
+    if not lines:
+        return "unknown"
+    candidate = lines[-1].split(":", 1)[0].strip()
+    if not EXCEPTION_CLASS.match(candidate):
+        return "unknown"
+    return candidate[:OFFENDER_VALUE_CHARS]
+
+
+def describe_error_log(kind: str, creation: object, method: object, error: object) -> str:
+    """One line per offender: creation, method and the exception class. No message text."""
+    shown = str(method)[:OFFENDER_VALUE_CHARS]
+    exception = exception_class(error)
+    return f"Error Log {kind} creation={creation} method={shown!r} exception={exception}"
 
 
 def print_error_log_offenders() -> None:
     """Print what the Error Log residue rules matched, so a failing CI log names the source.
 
     Diagnostic only (it never changes the verdict): each persisted ``tabError Log`` row the
-    COARSE or EXACT rules count, then each entry still queued in Redis.
+    COARSE or EXACT rules count (method + exception class only, never the message), then only the
+    count and entry types of what is still queued in Redis (never the raw entries).
     """
     rows = frappe.db.sql(
-        "SELECT `name`, `creation`, `reference_name`, `method`, `error` FROM `tabError Log` "
+        "SELECT `creation`, `method`, `error` FROM `tabError Log` "
         "WHERE `error` LIKE %s OR `reference_name` LIKE %s OR `reference_name` LIKE %s "
         "ORDER BY `creation`",
         ("%QueryDeadlockError%", f"{DIAGNOSTIC_MARKER}%", f"{AUTO02_DIAGNOSTIC_MARKER}%"),
@@ -228,30 +255,41 @@ def print_error_log_offenders() -> None:
     for row in rows:
         print(describe_error_log("row", *row))
     queued = frappe.cache.lrange(ERROR_LOG_QUEUE, 0, -1)
-    print(f"--- Error Log residue: {len(queued)} entr(y/ies) still queued in Redis ---")
+    types: dict[str, int] = {}
     for entry in queued:
-        text = bytes(entry).decode(errors="replace")
         try:
-            payload = json.loads(text)
+            payload = json.loads(bytes(entry).decode(errors="replace"))
+            kind = "json-object" if isinstance(payload, dict) else "json-other"
         except ValueError:
-            payload = None
-        if not isinstance(payload, dict):
-            payload = {"error": text}
-        print(
-            describe_error_log(
-                "queued",
-                payload.get("name"),
-                payload.get("creation"),
-                payload.get("reference_name"),
-                payload.get("method"),
-                payload.get("error"),
-            )
-        )
+            kind = "non-json"
+        types[kind] = types.get(kind, 0) + 1
+    print(
+        f"--- Error Log residue: {len(queued)} entr(y/ies) still queued in Redis "
+        f"(entry types {dict(sorted(types.items()))}; content not shown) ---"
+    )
 
 
-def describe_residue_row(label: str, row: dict[str, Any], fields: tuple[str, ...]) -> str:
-    """One sanitized line: only the allow-listed ``fields``, each value cut to a fixed length."""
-    parts = [f"{field}={str(row.get(field))[:OFFENDER_VALUE_CHARS]!r}" for field in fields]
+def describe_residue_row(
+    label: str,
+    row: dict[str, Any],
+    fields: tuple[str, ...],
+    labeler: Labeler | None = None,
+    doctype: str = "",
+) -> str:
+    """One sanitized line: only the allow-listed ``fields``, each value cut to a fixed length.
+
+    ``actor`` (unless Administrator/Guest), ``target_name``, ``correlation_id`` (unless None) and
+    the ``name`` of User/Contact rows are replaced by opaque per-report labels."""
+    labeler = labeler or Labeler()
+    parts = []
+    for field in fields:
+        value = row.get(field)
+        opaque = field in OPAQUE_FIELDS or (field == "name" and doctype in OPAQUE_NAME_DOCTYPES)
+        if value is None or not opaque or (field == "actor" and value in LITERAL_ACTORS):
+            shown = str(value)[:OFFENDER_VALUE_CHARS]
+        else:
+            shown = labeler.label(field, value)
+        parts.append(f"{field}=None" if value is None else f"{field}={shown!r}")
     return f"  [{label}] " + " ".join(parts)
 
 
@@ -334,32 +372,56 @@ def residue_offender_queries() -> dict[str, list[Query]]:
     return queries
 
 
+def fetch_offender_rows(
+    doctype: str, filters: dict[str, Any], fields: tuple[str, ...], limit: int
+) -> list[dict[str, Any]]:
+    if doctype == "Series":  # not a DocType: raw SQL, like ``count_sql`` in the count
+        return list(
+            frappe.db.sql(
+                "SELECT `name` FROM `tabSeries` WHERE `name` LIKE %s ORDER BY `name` LIMIT %s",
+                (filters["name"][1], limit),
+                as_dict=True,
+            )
+        )
+    return list(
+        frappe.get_all(
+            doctype,
+            filters=filters,
+            fields=list(fields),
+            order_by="creation asc" if "creation" in fields else "name asc",
+            limit_page_length=limit,
+        )
+    )
+
+
 def print_residue_offenders(residue: dict[str, int]) -> None:
     """For each non-zero residue category, print up to OFFENDER_ROW_CAP sanitized rows.
 
     Diagnostic only: it never changes the verdict. AI Action Log rows show a fixed allow-list of
     synthetic metadata columns; every other category shows ``name`` and ``creation`` only. No
-    payload, detail, message, e-mail or phone column is ever selected.
+    payload, detail, message, e-mail or phone column is ever selected, and ``actor``,
+    ``target_name``, ``correlation_id`` and the ``name`` of User/Contact rows appear only as
+    opaque ``<field>#<n>`` labels (``actor`` stays literal for Administrator and Guest). A category
+    that fails to list does not stop the others.
     """
     queries = residue_offender_queries()
+    labeler = Labeler()
     for label, count in residue.items():
         if not count:
             continue
         if label not in queries:
             print(f"--- residue {label}: count={count} (rows not listed here) ---")
             continue
-        lines: list[str] = []
-        for doctype, filters, fields in queries[label]:
-            if len(lines) >= OFFENDER_ROW_CAP:
-                break
-            rows = frappe.get_all(
-                doctype,
-                filters=filters,
-                fields=list(fields),
-                order_by="creation asc" if "creation" in fields else "name asc",
-                limit_page_length=OFFENDER_ROW_CAP - len(lines),
-            )
-            lines.extend(describe_residue_row(label, row, fields) for row in rows)
+        try:
+            lines: list[str] = []
+            for doctype, filters, fields in queries[label]:
+                if len(lines) >= OFFENDER_ROW_CAP:
+                    break
+                rows = fetch_offender_rows(doctype, filters, fields, OFFENDER_ROW_CAP - len(lines))
+                lines.extend(describe_residue_row(label, r, fields, labeler, doctype) for r in rows)
+        except Exception as exc:
+            print(f"--- residue {label}: count={count}, listing failed: {type(exc).__name__} ---")
+            continue
         print(
             f"--- residue {label}: count={count}, listing {len(lines)} (cap {OFFENDER_ROW_CAP}) ---"
         )
@@ -460,7 +522,11 @@ def check_residue() -> None:
         "AI-booked Appointments": frappe.db.count("Appointment", {"ai_operation": ["is", "set"]}),
     }
     agents = [a.user for a in frappe.get_single("Appointment Booking Settings").agent_list]
-    ensure(agents == SEEDED_BOOKING_AGENTS, f"booking agent pool not restored: {agents}")
+    ensure(
+        agents == SEEDED_BOOKING_AGENTS,
+        f"booking agent pool not restored ({len(agents)} agent(s), expected "
+        f"{len(SEEDED_BOOKING_AGENTS)})",
+    )
     print(residue)
     if any(residue.values()):
         print_error_log_offenders()  # diagnostic only: the gate below is unchanged
