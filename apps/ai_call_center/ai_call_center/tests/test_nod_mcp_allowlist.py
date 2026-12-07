@@ -12,6 +12,7 @@ Frappe 16.56.0 is pinned by :func:`test_frappe_pins`; the ``frappe`` sources rea
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import json
 from typing import Any
@@ -62,6 +63,20 @@ def rpc(method: str, params: dict[str, Any] | None = None, *, req_id: int = 1) -
 	if params is not None:
 		body["params"] = params
 	return body
+
+
+def as_latest(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+	"""The latest-revision form of ``body`` (Frappe's ``test_transport`` shape): ``params._meta`` with the protocol
+	version and client capabilities, and the ``MCP-Protocol-Version`` and ``Mcp-Method`` headers the transport checks
+	against it (``Mcp-Name`` too for ``tools/call``). Returns the body and the headers to send with it."""
+	params = {
+		**body.get("params", {}),
+		"_meta": {protocol.META_VERSION: protocol.LATEST_VERSION, protocol.META_CAPABILITIES: {}},
+	}
+	headers = {"MCP-Protocol-Version": protocol.LATEST_VERSION, "Mcp-Method": body["method"]}
+	if body["method"] == "tools/call":
+		headers["Mcp-Name"] = params["name"]
+	return {**body, "params": params}, headers
 
 
 def call_method(target: str, args: dict[str, Any] | None = None, *, key: str | None = None) -> dict[str, Any]:
@@ -257,14 +272,21 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		self.assertEqual(response.status, 403, response.body)
 		self.refusal_row(corr, actor=desk_principal.user, reason="cookie_and_bearer")
 
-	def test_server_discover_and_the_trailing_slash_path(self) -> None:
-		"""NB-2: ``server/discover`` answers under the LATEST protocol version; ``/api/v2/mcp/`` is the same route."""
+	def test_server_discover_under_the_latest_version(self) -> None:
+		"""NB-2: ``server/discover`` answers under the LATEST protocol version, sent in the exact request shape of Frappe's
+		``test_modern_discovery`` (``_meta`` and the version and method headers). A gate refusal is not expected: no row."""
 		principal = self.manager("discover")
-		headers = {**self.bearer(principal), "MCP-Protocol-Version": protocol.LATEST_VERSION}
-		response, corr = self.mcp(headers, rpc("server/discover"))
+		body, headers = as_latest(rpc("server/discover"))
+		response, corr = self.mcp({**self.bearer(principal), **headers}, body)
 		self.assertEqual(response.status, 200, response.body)
-		self.assertIn("result", response.body)
+		self.assertEqual(response.body["id"], 1)
+		self.assertEqual(response.body["result"]["resultType"], "complete")
+		self.assertIn("supportedVersions", response.body["result"])
 		self.no_rows(corr)
+
+	def test_trailing_slash_path_is_the_same_route(self) -> None:
+		"""NB-2: ``/api/v2/mcp/`` (trailing slash) reaches the same gate and transport as ``/api/v2/mcp``."""
+		principal = self.manager("slash")
 		response, corr = self.mcp(self.bearer(principal), rpc("ping"), path=f"{MCP}/")
 		self.assertEqual(response.status, 200, response.body)
 		self.assertEqual(response.body["result"], {})
@@ -709,18 +731,66 @@ class TestReports(NodMcpCase):
 		from frappe.desk import query_report
 
 		manager = self.residue.user("s5-mgr", [MANAGER], keys=False)
+		for latest in (True, False):
+			with self.subTest(latest=latest):
+				body: dict[str, Any] = call_method(
+					QUERY_REPORT,
+					{"report_name": "AI Operations KPIs", "filters": {"from_date": "2026-12-01"}},
+				)
+				headers = self.bearer(manager)
+				if latest:
+					body, extra = as_latest(body)
+					headers = {**headers, **extra}
+				# Patch a helper *inside* the whitelisted run() (Hydrogen r3): replacing run itself would fail Frappe's
+				# is_whitelisted identity check before the body runs, so the test would pass on a PermissionError instead.
+				with patch.object(
+					query_report, "get_report_doc", side_effect=RuntimeError("secret_db_detail")
+				) as get_report_doc:
+					response, corr = self.mcp(headers, body)
+				get_report_doc.assert_called_once()  # the patched helper really ran (the refusal is the native one)
+				self.assertEqual(response.status, 200, response.body)
+				self.assertNotIn("secret_db_detail", json.dumps(response.body))
+				result = response.body["result"]
+				self.assertTrue(result["isError"], response.body)
+				self.assertEqual(response.body["jsonrpc"], "2.0")
+				self.assertEqual(response.body["id"], 1)  # the request id is kept
+				if latest:
+					# The latest revision keeps what Frappe adds to a result: resultType and the server metadata.
+					self.assertEqual(result["resultType"], "complete", response.body)
+					self.assertIn(protocol.META_SERVER, result["_meta"], response.body)
+				else:
+					self.assertNotIn("resultType", result, response.body)
+				self.assertEqual(set(result) - {"resultType", "_meta"}, {"content", "isError"}, response.body)
+				envelope = json.loads(result["content"][0]["text"])
+				self.assertEqual(envelope["reason"], "native_refused")
+				self.refusal_row(corr, actor=manager.user, reason="native_refused", result_code="forbidden")
 
-		# Patch a helper *inside* the whitelisted run() (Hydrogen r3): replacing run itself would fail Frappe's
-		# is_whitelisted identity check before the body runs, so the test would pass on a PermissionError instead.
-		with patch.object(query_report, "get_report_doc", side_effect=RuntimeError("secret_db_detail")):
-			response, corr = self.report(manager, "AI Operations KPIs", {"from_date": "2026-12-01"})
-		self.assertEqual(response.status, 200, response.body)
-		self.assertTrue(response.body["result"]["isError"], response.body)
-		self.assertNotIn("secret_db_detail", json.dumps(response.body))
-		self.assertEqual(response.body["jsonrpc"], "2.0")
-		envelope = json.loads(response.body["result"]["content"][0]["text"])
-		self.assertEqual(envelope["reason"], "native_refused")
-		self.refusal_row(corr, actor=manager.user, reason="native_refused", result_code="forbidden")
+	def test_open_proposal_count_lock_contention_is_the_in_progress_refusal(self) -> None:
+		"""S2/council 9.0 blocker 3: the locking open-proposal count maps a lock wait or deadlock to ``proposal_busy``
+		(409), as the requester lock does; the count statement raises here, the other statements run for real."""
+		user = self.residue.user("s2count", [SUPERVISOR], keys=False).user
+		real_sql = frappe.db.sql
+
+		def fail_the_count(query: Any, *args: Any, **kwargs: Any) -> Any:
+			if "LOCK IN SHARE MODE" in str(query):
+				raise frappe.QueryTimeoutError("lock wait timeout exceeded")
+			return real_sql(query, *args, **kwargs)
+
+		with patch.object(frappe.db, "sql", side_effect=fail_the_count):
+			with self.assertRaises(InProgress) as raised:
+				management._open_proposal_count(user)
+		self.assertEqual(raised.exception.reason, "proposal_busy")
+
+	def test_session_bound_method_is_refused_before_authorization(self) -> None:
+		"""Opus N2: a session-bound target spec is refused ``session_bound_not_allowed`` (before authorization) with an audit
+		row. The spec is patched to a session binding, since no allowlisted target carries one."""
+		principal = self.manager("sessbound")
+		fn = frappe.get_attr(TICKET_DETAIL)
+		bound = dataclasses.replace(boundary.REGISTRY[fn], session="required")
+		with patch.dict(boundary.REGISTRY, {fn: bound}):
+			response, corr = self.mcp(self.bearer(principal), call_method(TICKET_DETAIL, {"ticket_id": "x"}))
+		self.assertEqual(self.envelope(response)["reason"], "session_bound_not_allowed")
+		self.refusal_row(corr, actor=principal.user, reason="session_bound_not_allowed")
 
 	def test_allowlisted_report_filters_are_literal(self) -> None:
 		self.assertEqual(

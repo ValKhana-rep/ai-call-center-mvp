@@ -616,10 +616,16 @@ def _open_proposal_count(user: str) -> int:
 	snapshot from before the requester lock was taken)."""
 	statuses = list(OPEN_STATUSES)
 	placeholders = ", ".join(["%s"] * len(statuses))
-	rows = frappe.db.sql(
-		f"SELECT COUNT(*) FROM `tab{PROPOSAL}` WHERE principal_id = %s AND status IN ({placeholders}) LOCK IN SHARE MODE",
-		(user, *statuses),
-	)
+	try:
+		rows = frappe.db.sql(
+			f"SELECT COUNT(*) FROM `tab{PROPOSAL}` WHERE principal_id = %s AND status IN ({placeholders}) LOCK IN SHARE MODE",
+			(user, *statuses),
+		)
+	except Exception as exc:
+		# The locking read can wait on a gap or row lock as the lock above does: the same busy mapping -> 409.
+		if _busy(exc):
+			raise InProgress("proposal_busy") from None
+		raise
 	return int(rows[0][0]) if rows else 0
 
 
@@ -665,9 +671,8 @@ def request_action(
 		if not _same_version(expected_version, ticket.modified):
 			raise VersionConflict("version_mismatch")
 		_check_action(action, args, ticket, user)
-		_lock_requester(
-			user
-		)  # council S2: concurrent requests by one requester serialize on the cap count below
+		# council S2: concurrent requests by one requester serialize on the cap count below
+		_lock_requester(user)
 		if _open_proposal_count(user) >= OPEN_PROPOSAL_CAP:
 			raise ProposalCapReached("proposal_cap_reached")
 		fingerprint = ticket_assignment_fingerprint(action, ticket)

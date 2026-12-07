@@ -54,6 +54,7 @@ from typing import Any
 from urllib.parse import unquote
 
 import frappe
+from frappe.mcp import protocol
 from frappe.model.document import Document
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cint, get_bench_path, now_datetime
@@ -1281,20 +1282,27 @@ def _native_tool_refused(response: Any) -> bool:
 
 
 def _envelope_tool_result(response: Any, error: BoundaryError) -> None:
-	"""Replace an ``isError`` tool result's content with the compact ACC envelope (council S5/O-L1). The JSON-RPC id and
-	``jsonrpc`` members are kept; ``structuredContent`` and every other result member are dropped (they may carry the
-	raw exception). Best effort: a body that is not a JSON-RPC result is left as the transport sent it."""
+	"""Replace an ``isError`` tool result's content with the compact ACC envelope (council S5/O-L1). The result is
+	rebuilt by Frappe's own protocol helper for the negotiated version, so the latest revision keeps ``resultType`` and
+	the server metadata, and the JSON-RPC ``jsonrpc`` and ``id`` members are kept. Only ``content`` and
+	``structuredContent`` are replaced or dropped (they may carry the raw exception). Best effort: a body that is not
+	a JSON-RPC result is left as the transport sent it."""
 	try:
 		body = json.loads(response.get_data(as_text=True) or "null")
 	except ValueError, TypeError:
 		return
 	if not isinstance(body, dict) or not isinstance(body.get("result"), dict):
 		return
-	body["result"] = {
-		"content": [{"type": "text", "text": error.envelope()}],
-		"isError": True,
+	result = {
+		key: value for key, value in body["result"].items() if key not in ("content", "structuredContent")
 	}
-	response.set_data(json.dumps(body))
+	result["content"] = [{"type": "text", "text": error.envelope()}]
+	result["isError"] = True
+	# The transport's own rule: the negotiated revision is the MCP-Protocol-Version header (else the legacy revision).
+	version = frappe.get_request_header("MCP-Protocol-Version") or ""
+	if version not in protocol.SUPPORTED_VERSIONS:
+		version = protocol.LEGACY_VERSION
+	response.set_data(json.dumps(protocol.result_envelope(body.get("id"), result, version)))
 
 
 def _mcp_refusal(status: int) -> BoundaryError:

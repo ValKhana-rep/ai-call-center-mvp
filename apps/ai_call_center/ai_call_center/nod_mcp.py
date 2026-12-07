@@ -291,8 +291,10 @@ def gate() -> None:
 def _oauth_grant_holds(token: str, user: str) -> bool:
 	"""Whether ``token`` is an active OAuth bearer grant of ``user``: a row for this token, held by the session user,
 	status Active, not yet expired. The token value is never logged or recorded."""
+	if not token:
+		return False
 	row = frappe.db.get_value(
-		"OAuth Bearer Token", token, ["user", "status", "expiration_time"], as_dict=True
+		"OAuth Bearer Token", {"name": token}, ["user", "status", "expiration_time"], as_dict=True
 	)
 	if not row or row.user != user or row.status != "Active" or not row.expiration_time:
 		return False
