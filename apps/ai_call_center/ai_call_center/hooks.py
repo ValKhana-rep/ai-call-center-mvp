@@ -17,12 +17,15 @@ required_apps = ["frappe/erpnext", "frappe/helpdesk"]
 # `bench export-fixtures` has nothing to export and cannot capture non-seed site data.
 
 # NOD-02b: nod_access.apply runs last (HD Ticket field level 9 + Custom DocPerm rows need the Helpdesk setup above).
+# F-EVT (S2): the booking-blind share cleanup runs after it, so every install and migrate removes the DocShares of
+# booking records held by booking-blind principals or granted to everyone (booking_guard.apply_blind_share_cleanup).
 after_install = [
 	"ai_call_center.seeding.seed",
 	"ai_call_center.booking_setup.setup",
 	"ai_call_center.kb_tkt_setup.setup",
 	"ai_call_center.ticket_setup.setup",
 	"ai_call_center.nod_access.apply",
+	"ai_call_center.booking_guard.apply_blind_share_cleanup",
 ]
 after_migrate = [
 	"ai_call_center.seeding.seed",
@@ -30,6 +33,7 @@ after_migrate = [
 	"ai_call_center.kb_tkt_setup.setup",
 	"ai_call_center.ticket_setup.setup",
 	"ai_call_center.nod_access.apply",
+	"ai_call_center.booking_guard.apply_blind_share_cleanup",
 ]
 
 scheduler_events = {
@@ -99,7 +103,7 @@ has_permission = {
 	],
 	"Comment": "ai_call_center.ticket_guard.comment_has_permission",
 	"Appointment": "ai_call_center.booking_guard.appointment_has_permission",
-	# R1: the Event and ToDo a booking creates are not readable by AI principals.
+	# R1: the Event and ToDo a booking creates are not readable by AI principals (F-EVT: nor by Nod-only ones).
 	"Event": "ai_call_center.booking_guard.ai_blind_has_permission",
 	"Event Participants": "ai_call_center.booking_guard.ai_blind_has_permission",
 	# ToDo carries both guards (KB-TKT assignment protection, BOOK-03 AI-blind); Frappe ANDs them.
@@ -127,6 +131,9 @@ permission_query_conditions = {
 	],
 	"Communication": "ai_call_center.booking_guard.ai_blind_query_conditions",
 	"Communication Link": "ai_call_center.booking_guard.ai_blind_query_conditions",
+	# F-EVT (S1): list, report and get_list paths of the booking Appointment (customer name and e-mail) for
+	# booking-blind principals; the same short-circuit as the has_permission hook (booking_write_active).
+	"Appointment": "ai_call_center.booking_guard.ai_blind_query_conditions",
 	# NOD-02c: a proposal is readable only where its target HD Ticket is (Helpdesk team restrictions).
 	"AI Management Proposal": "ai_call_center.management.proposal_permission_query_conditions",
 }
@@ -188,13 +195,26 @@ doc_events = {
 		"before_rename": "ai_call_center.call_guard.guard_call_log_write",
 	},
 	"User": {
-		"on_update": "ai_call_center.staff_sessions.on_user_change",
+		# F-EVT (S2): a role change that makes the user booking-blind purges its booking-record shares (never raises).
+		"on_update": [
+			"ai_call_center.staff_sessions.on_user_change",
+			"ai_call_center.booking_guard.on_booking_blind_role_change",
+		],
 		"on_trash": "ai_call_center.staff_sessions.on_user_change",
 	},
 	"Has Role": {
-		"after_insert": "ai_call_center.staff_sessions.on_has_role_change",
-		"on_update": "ai_call_center.staff_sessions.on_has_role_change",
+		"after_insert": [
+			"ai_call_center.staff_sessions.on_has_role_change",
+			"ai_call_center.booking_guard.on_booking_blind_role_change",
+		],
+		"on_update": [
+			"ai_call_center.staff_sessions.on_has_role_change",
+			"ai_call_center.booking_guard.on_booking_blind_role_change",
+		],
 		"on_trash": "ai_call_center.staff_sessions.on_has_role_change",
+		# F-EVT (S2): on_trash runs BEFORE the row is deleted (frappe/model/delete_doc.py: on_trash, then
+		# delete_from_table, then after_delete), so the purge must run after the delete to see the new role set.
+		"after_delete": "ai_call_center.booking_guard.on_booking_blind_role_change",
 	},
 	"User Permission": {
 		"after_insert": "ai_call_center.staff_sessions.on_user_permission_change",
@@ -232,8 +252,12 @@ doc_events = {
 	"Event": {"before_insert": "ai_call_center.booking_guard.event_before_insert"},
 	# Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): the share
 	# Frappe's assign_to creates for an assignee without read is refused for Nod-only supervisors.
+	# F-EVT: a share of a booking record to a booking-blind principal (or to everyone) is refused at creation.
 	"DocShare": {
-		"validate": "ai_call_center.nod_access.refuse_assignment_share",
+		"validate": [
+			"ai_call_center.nod_access.refuse_assignment_share",
+			"ai_call_center.booking_guard.refuse_booking_share",
+		],
 	},
 }
 

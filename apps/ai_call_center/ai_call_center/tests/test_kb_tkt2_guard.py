@@ -164,6 +164,7 @@ class TestSetup(GuardTestCase):
 					"ai_call_center.nod_access.ticket_query_conditions",  # NOD-02b (deny-only)
 				],
 				"Comment": ["ai_call_center.ticket_guard.comment_permission_query_conditions"],
+				"Appointment": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
 				"Event": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
 				"Event Participants": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
 				"ToDo": [

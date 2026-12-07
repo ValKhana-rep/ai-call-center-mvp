@@ -59,6 +59,10 @@
       "tests": 12,
       "seconds": 3.8
     },
+    "ai_call_center.tests.test_f_evt_nod_booking_blind": {
+      "tests": 16,
+      "seconds": 84.0
+    },
     "ai_call_center.tests.test_handoff01_server": {
       "tests": 34,
       "seconds": 62.4
@@ -92,8 +96,8 @@
       "seconds": 3.5
     },
     "ai_call_center.tests.test_nod02b_read_tools": {
-      "tests": 29,
-      "seconds": 52.0
+      "tests": 30,
+      "seconds": 54.0
     },
     "ai_call_center.tests.test_nod02c_management": {
       "tests": 47,

@@ -9,7 +9,9 @@ request input can set. ``Appointment`` is not a whole-record protected DocType: 
 ERPNext allows them natively (B2: an explicit, authorized staff booking in Desk is itself the
 confirmation). The guard adds only:
 
-* **AI role holders** (``is_ai_role_holder``: both AI roles, ``contact_guard.AI_ROLES``) get no native access to ``Appointment``: the
+* **Booking-blind principals** (``is_booking_blind``: AI role holders, ``is_ai_role_holder``, and Nod-only principals,
+  ``nod_access.is_nod_only_principal``; F-EVT) get no native access to ``Appointment``, ``Event``, ``Event
+  Participants``, ``ToDo``, ``Communication`` or ``Communication Link``, and no DocShare of those records: the
   ``has_permission`` hook denies every permission type (REST v1/v2, ``frappe.client.*``, Desk
   ``savedocs``, reports, MCP document tools) and the ``validate``/``on_trash``/``before_rename`` hooks
   refuse writes made through ``ignore_permissions`` server paths. Their only write path is
@@ -67,10 +69,10 @@ def _refuse(name: Any, *, result_code: str, reason: str) -> None:
 def appointment_has_permission(
 	doc: Any, ptype: str = "read", user: str | None = None, debug: bool = False
 ) -> bool:
-	"""``has_permission`` hook: AI principals get no native access to any Appointment (a controller hook
-	can only deny); everyone else is left to roles and ERPNext."""
+	"""``has_permission`` hook: booking-blind principals (:func:`is_booking_blind`) get no native access to any
+	Appointment (a controller hook can only deny); everyone else is left to roles and ERPNext."""
 	user = user or frappe.session.user
-	if not is_ai_role_holder(user) or booking_write_active():
+	if not is_booking_blind(user) or booking_write_active():
 		return True
 	name = doc if isinstance(doc, str) else doc.get("name")
 	boundary.record_denial(
@@ -130,23 +132,161 @@ def is_ai_role_holder(user: str | None = None) -> bool:
 	return user != "Administrator" and bool(AI_ROLES & set(frappe.get_roles(user)))
 
 
+def is_booking_blind(user: str | None = None) -> bool:
+	"""The principals kept away from booking records (F-EVT): every AI role holder, and every Nod-only principal
+	(``nod_access.is_nod_only_principal``: a Nod record role and no role that reads the protected HD Ticket level).
+	A Nod-only principal is a Desk user, so Frappe's own rules would let it read the customer's calendar Event
+	and participant e-mail; it has no calendar purpose. ``Administrator`` never is one."""
+	from ai_call_center.nod_access import is_nod_only_principal  # local: keeps the Nod module out of this import graph
+
+	user = user or frappe.session.user
+	return is_ai_role_holder(user) or is_nod_only_principal(user)
+
+
 def ai_blind_has_permission(
 	doc: Any, ptype: str = "read", user: str | None = None, debug: bool = False
 ) -> bool:
 	"""``has_permission`` hook of :data:`AI_BLIND_DOCTYPES`: the Appointment controller creates a Public
 	calendar ``Event`` (subject: the customer's name), a participant row, an assignment ``ToDo`` and a
 	``Communication`` for each booking, which Frappe's own rules let any logged-in user (or the owning AI
-	principal) read. AI role holders get no native access to any of them; the booking tools never read them
-	through a permission check. A hook can only deny; staff are unaffected."""
+	principal) read. Booking-blind principals (:func:`is_booking_blind`) get no native access to any of them;
+	the booking tools never read them through a permission check. A hook can only deny; staff are unaffected."""
 	user = user or frappe.session.user
-	return booking_write_active() or not is_ai_role_holder(user)
+	if booking_write_active() or not is_booking_blind(user):
+		return True
+	if _is_ticket_todo(doc):
+		# An HD Ticket assignment ToDo is not a booking record. A write is left to ticket_guard (the ToDo
+		# validate/on_trash guards), which refuses it with its own protected_assignment_* audit row. Reads stay
+		# denied here, and todo_has_permission still denies the AI role holders' reads.
+		from ai_call_center.ticket_guard import WRITE_PTYPES
+
+		return ptype in WRITE_PTYPES
+	return False
+
+
+def _is_ticket_todo(doc: Any) -> bool:
+	"""Whether ``doc`` is a ``ToDo`` document that references an ``HD Ticket``. A bare name is treated as not
+	one (the deny stays in force): this hook is registered for several DocTypes and cannot tell which."""
+	if isinstance(doc, str) or getattr(doc, "doctype", None) != "ToDo":
+		return False
+	return doc.get("reference_type") == "HD Ticket"
 
 
 def ai_blind_query_conditions(user: str | None = None, doctype: str | None = None) -> str:
-	"""``permission_query_conditions`` (list, report view, ``get_list``, search): an AI role holder sees no
-	row; the condition is ANDed with the native one."""
+	"""``permission_query_conditions`` (list, report view, ``get_list``, search): a booking-blind principal sees
+	no row; the condition is ANDed with the native one."""
 	user = user or frappe.session.user
-	return "1=0" if (not booking_write_active() and is_ai_role_holder(user)) else ""
+	return "1=0" if (not booking_write_active() and is_booking_blind(user)) else ""
+
+
+# F-EVT: a DocShare grants read past every ``has_permission`` hook (``frappe/permissions.py``
+# ``false_if_not_shared``) and adds the shared rows to list queries (``frappe/database/query.py``), so no hook
+# can deny a share-granted read. The share is refused when it is created. ``Appointment`` is included: its
+# customer name and e-mail are the booking's, the same data as the side records.
+SHARE_BLIND_DOCTYPES = (*AI_BLIND_DOCTYPES, "Appointment")
+# The DocShare rights (``frappe/core/doctype/docshare/docshare.json``): a share that grants none of them is being revoked.
+SHARE_RIGHTS = ("read", "write", "share", "submit")
+
+
+def refuse_booking_share(doc: Any, method: str | None = None) -> None:
+	"""``DocShare`` ``validate`` (hooks.py ``doc_events``): refuses a share of a booking record to a
+	booking-blind principal, and every ``everyone`` share of one (it reaches those principals too). Frappe's
+	``add_docshare`` saves the share with ``ignore_permissions``, which still runs this hook. Only granting is
+	refused: ``frappe.share.set_permission(..., value=0)`` saves the share with its rights cleared before deleting
+	it, and that revocation must go through. Shares that already exist are not removed here."""
+	if doc.get("share_doctype") not in SHARE_BLIND_DOCTYPES:
+		return
+	if not any(cint(doc.get(right)) for right in SHARE_RIGHTS):
+		return
+	if cint(doc.get("everyone")) or (doc.get("user") and is_booking_blind(doc.user)):
+		frappe.throw(
+			f"{doc.share_doctype} {doc.share_name} cannot be shared with {doc.user or 'everyone'}: booking "
+			"records are not shared with Nod-only principals or AI principals.",
+			frappe.PermissionError,
+		)
+
+
+def _delete_share(name: str) -> None:
+	frappe.delete_doc("DocShare", name, ignore_permissions=True, flags={"ignore_share_permission": True})
+
+
+def remove_blind_booking_shares() -> dict[str, int]:
+	"""Idempotent ``after_install`` / ``after_migrate`` cleanup (F-EVT, S2), modelled on
+	``nod_access.remove_assignment_derived_shares``. A share created before :func:`refuse_booking_share` existed
+	grants read past every ``has_permission`` hook, so it is deleted here: every ``DocShare`` of a booking record
+	(``SHARE_BLIND_DOCTYPES``) that is ``everyone``-wide or granted to a booking-blind principal. A share granted
+	to any other user (staff) is kept. Returns and logs counts only."""
+	blind: dict[str, bool] = {}
+	removed = 0
+	shares = frappe.get_all(
+		"DocShare",
+		filters={"share_doctype": ["in", list(SHARE_BLIND_DOCTYPES)]},
+		fields=["name", "user", "everyone"],
+	)
+	for share in shares:
+		if cint(share.everyone):
+			drop = True
+		elif share.user:
+			if share.user not in blind:
+				blind[share.user] = is_booking_blind(share.user)
+			drop = blind[share.user]
+		else:
+			drop = False
+		if drop:
+			_delete_share(share.name)
+			removed += 1
+	logger = frappe.logger("ai_call_center.booking_guard", allow_site=True)
+	logger.info({"event": "blind_booking_shares_removed", "shares_removed": removed})
+	return {"shares_removed": removed}
+
+
+def apply_blind_share_cleanup() -> None:
+	"""The ``after_install`` / ``after_migrate`` entry (hooks.py): :func:`remove_blind_booking_shares`, committed."""
+	remove_blind_booking_shares()
+	frappe.db.commit()
+
+
+def _purge_blind_shares_of(user: str | None) -> int:
+	"""Deletes the booking-record shares of ``user`` when that user is booking-blind now (a role just granted or
+	kept). Staff are never touched. Roles are re-read: the role change may be the one this call is reacting to."""
+	if not user or user in ("Administrator", "Guest"):
+		return 0
+	frappe.clear_cache(user=user)
+	if not is_booking_blind(user):
+		return 0
+	names = frappe.get_all(
+		"DocShare",
+		filters={"user": user, "share_doctype": ["in", list(SHARE_BLIND_DOCTYPES)]},
+		pluck="name",
+	)
+	for name in names:
+		_delete_share(name)
+	return len(names)
+
+
+def on_booking_blind_role_change(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
+	"""Role transition (F-EVT, S2): ``Has Role`` after_insert / on_update / after_delete and ``User`` on_update.
+	A user who has become booking-blind (a Nod record role added, or the last non-staff role removed) loses the
+	shares of the booking records it already held. ``Has Role`` is purged on ``after_delete``, not ``on_trash``:
+	Frappe runs ``on_trash`` before the row is deleted, so the role set would still include the removed role. A
+	row moved to another ``parent`` on ``on_update`` also re-evaluates the former parent. It never raises: a failure
+	is logged (exception type only) and the role change goes through."""
+	try:
+		if doc.doctype != "Has Role":
+			_purge_blind_shares_of(doc.get("name"))
+			return
+		if doc.get("parenttype") != "User":
+			return
+		_purge_blind_shares_of(doc.get("parent"))
+		if method == "on_update":
+			before = doc.get_doc_before_save()
+			former = before.get("parent") if before else None
+			if former and former != doc.get("parent"):
+				_purge_blind_shares_of(former)
+	except Exception as exc:
+		frappe.logger("ai_call_center.booking_guard", allow_site=True).error(
+			f"booking-blind share purge failed: {type(exc).__name__}"
+		)
 
 
 def event_before_insert(doc: Any, method: str | None = None) -> None:
