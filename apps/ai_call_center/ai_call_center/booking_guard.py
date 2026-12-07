@@ -167,14 +167,19 @@ def ai_blind_query_conditions(user: str | None = None, doctype: str | None = Non
 # can deny a share-granted read. The share is refused when it is created. ``Appointment`` is included: its
 # customer name and e-mail are the booking's, the same data as the side records.
 SHARE_BLIND_DOCTYPES = (*AI_BLIND_DOCTYPES, "Appointment")
+# The DocShare rights (``frappe/core/doctype/docshare/docshare.json``): a share that grants none of them is being revoked.
+SHARE_RIGHTS = ("read", "write", "share", "submit")
 
 
 def refuse_booking_share(doc: Any, method: str | None = None) -> None:
 	"""``DocShare`` ``validate`` (hooks.py ``doc_events``): refuses a share of a booking record to a
 	booking-blind principal, and every ``everyone`` share of one (it reaches those principals too). Frappe's
-	``add_docshare`` saves the share with ``ignore_permissions``, which still runs this hook. Shares that already
-	exist are not removed here."""
+	``add_docshare`` saves the share with ``ignore_permissions``, which still runs this hook. Only granting is
+	refused: ``frappe.share.set_permission(..., value=0)`` saves the share with its rights cleared before deleting
+	it, and that revocation must go through. Shares that already exist are not removed here."""
 	if doc.get("share_doctype") not in SHARE_BLIND_DOCTYPES:
+		return
+	if not any(cint(doc.get(right)) for right in SHARE_RIGHTS):
 		return
 	if cint(doc.get("everyone")) or (doc.get("user") and is_booking_blind(doc.user)):
 		frappe.throw(

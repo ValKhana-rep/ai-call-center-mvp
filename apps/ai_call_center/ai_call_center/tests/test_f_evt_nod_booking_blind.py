@@ -324,6 +324,37 @@ class TestBookingBlindPrincipals(BookingBlindCase):
 					1,
 				)
 
+	def test_a_pre_existing_booking_share_can_be_revoked_by_staff(self) -> None:
+		b = self.booking()
+		self.addCleanup(self.drop_shares, b["event"])
+		frappe.db.rollback()
+		# A share created before the guard existed: inserted with ``db_insert``, which skips ``validate`` (the hook
+		# under test) exactly as a legacy row would, so the row exists and the revocation below starts from it.
+		share = frappe.get_doc(
+			{
+				"doctype": "DocShare",
+				"name": frappe.generate_hash(length=10),
+				"user": self.supervisor.user,
+				"share_doctype": "Event",
+				"share_name": b["event"],
+				"read": 1,
+				"notify_by_email": 0,
+			}
+		)
+		share.db_insert()
+		frappe.db.commit()
+		self.assertEqual(
+			frappe.db.count("DocShare", {"share_doctype": "Event", "share_name": b["event"], "read": 1}), 1
+		)
+		# Revocation as staff, the way the UI path does it: rights are cleared on a saved DocShare, then the share
+		# is deleted. The validate hook must let that through (only granting is refused).
+		frappe.set_user(self.staff.user)
+		try:
+			frappe.share.set_permission("Event", b["event"], self.supervisor.user, "read", 0)
+		finally:
+			frappe.set_user("Administrator")
+		self.assertEqual(frappe.db.count("DocShare", {"share_doctype": "Event", "share_name": b["event"]}), 0)
+
 	@staticmethod
 	def drop_shares(name: str) -> None:
 		frappe.db.rollback()
