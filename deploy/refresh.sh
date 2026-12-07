@@ -58,6 +58,8 @@ IMAGE_SERVICES=(configurator backend queue-short queue-long scheduler websocket 
 FRONT_HEALTH_ATTEMPTS="${FRONT_HEALTH_ATTEMPTS:-6}"
 FRONT_HEALTH_INTERVAL="${FRONT_HEALTH_INTERVAL:-2}"
 FRONT_HEALTH_MAX_TIME="${FRONT_HEALTH_MAX_TIME:-4}"
+# Each frontend address lookup (compose port) is bounded on its own; a failed lookup is retried on the next attempt.
+FRONT_DISCOVERY_MAX_TIME="${FRONT_DISCOVERY_MAX_TIME:-30}"
 HEALTH_SERVICES=(backend queue-short queue-long scheduler websocket db)
 BENCH_BACKUPS=/home/frappe/frappe-bench/sites/$SITE/private/backups
 MOUNT_TARGET=/home/frappe/frappe-bench/apps/ai_call_center
@@ -162,6 +164,13 @@ record_prev_src() {  # PREV_SRC is the rollback target: read before any change, 
   [ -n "$PREV_SRC" ] || gate "cannot determine the live backend's ACC bind-mount source; refusing before any change"
 }
 
+warn_if_prev_is_target() {  # PREV_SRC equal to NEW_SRC: the live backend already runs the target; warn, never refuse
+  if [ -n "$PREV_SRC" ] && [ "$PREV_SRC" = "$NEW_SRC" ]; then
+    warn "live backend already mounts the target release; the rollback snapshot will name the target. Use the snapshot from the run that first changed the overlay"
+  fi
+  return 0
+}
+
 mount_ok() {  # mount_ok <service>: 0 when the service's container bind-mounts the release tree
   local cid src
   cid=$(cid_of "$1")
@@ -207,7 +216,7 @@ assert_images() {  # post-refresh gate: every app-image service must run its int
 frontend_base_url() {  # ACC_FRONTEND_URL, else the host address compose publishes for the frontend's port 8080
   local hp
   if [ -n "${ACC_FRONTEND_URL:-}" ]; then printf '%s\n' "$ACC_FRONTEND_URL"; return 0; fi
-  hp=$(timeout "$FRONT_HEALTH_MAX_TIME" "$DC" port "$FRONT_SERVICE" 8080 2>/dev/null | head -n 1 | tr -d '\r') || true
+  hp=$(timeout "$FRONT_DISCOVERY_MAX_TIME" "$DC" port "$FRONT_SERVICE" 8080 2>/dev/null | head -n 1 | tr -d '\r') || true
   [ -n "$hp" ] || return 1
   printf 'http://%s\n' "${hp/0.0.0.0/127.0.0.1}"
 }
@@ -217,6 +226,7 @@ check_health_settings() {  # the frontend gate's inputs: attempts and max time a
   [[ "$FRONT_HEALTH_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || { warn "FRONT_HEALTH_ATTEMPTS must be a positive integer (is '$FRONT_HEALTH_ATTEMPTS')"; ok=1; }
   [[ "$FRONT_HEALTH_MAX_TIME" =~ ^[1-9][0-9]*$ ]] || { warn "FRONT_HEALTH_MAX_TIME must be a positive integer (is '$FRONT_HEALTH_MAX_TIME')"; ok=1; }
   [[ "$FRONT_HEALTH_INTERVAL" =~ ^(0|[1-9][0-9]*)$ ]] || { warn "FRONT_HEALTH_INTERVAL must be a non-negative integer (is '$FRONT_HEALTH_INTERVAL')"; ok=1; }
+  [[ "$FRONT_DISCOVERY_MAX_TIME" =~ ^[1-9][0-9]*$ ]] || { warn "FRONT_DISCOVERY_MAX_TIME must be a positive integer (is '$FRONT_DISCOVERY_MAX_TIME')"; ok=1; }
   return $ok
 }
 
@@ -228,16 +238,23 @@ frontend_health_gate() {  # /login and /api/method/ping must both return 200 thr
       "$FRONT_HEALTH_ATTEMPTS" "$FRONT_HEALTH_INTERVAL"
     return 0
   fi
-  base=$(frontend_base_url) || { warn "cannot find the frontend's published address; set ACC_FRONTEND_URL"; return 1; }
   for i in $(seq 1 "$FRONT_HEALTH_ATTEMPTS"); do
-    rc_login=0; code_login=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$FRONT_HEALTH_MAX_TIME" "$base/login") || rc_login=$?
-    rc_ping=0; code_ping=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$FRONT_HEALTH_MAX_TIME" "$base/api/method/ping") || rc_ping=$?
-    if [ "$rc_login" = 0 ] && [ "$code_login" = 200 ] && [ "$rc_ping" = 0 ] && [ "$code_ping" = 200 ]; then
-      say "   frontend $base: /login 200, /api/method/ping 200 (attempt $i of $FRONT_HEALTH_ATTEMPTS)"
-      return 0
+    # A failed address lookup is simply retried on the next attempt, so one slow lookup cannot fail the gate alone.
+    if [ -z "$base" ]; then base=$(frontend_base_url) || base=""; fi
+    if [ -n "$base" ]; then
+      rc_login=0; code_login=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$FRONT_HEALTH_MAX_TIME" "$base/login") || rc_login=$?
+      rc_ping=0; code_ping=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$FRONT_HEALTH_MAX_TIME" "$base/api/method/ping") || rc_ping=$?
+      if [ "$rc_login" = 0 ] && [ "$code_login" = 200 ] && [ "$rc_ping" = 0 ] && [ "$code_ping" = 200 ]; then
+        say "   frontend $base: /login 200, /api/method/ping 200 (attempt $i of $FRONT_HEALTH_ATTEMPTS)"
+        return 0
+      fi
     fi
     if [ "$i" -lt "$FRONT_HEALTH_ATTEMPTS" ]; then sleep "$FRONT_HEALTH_INTERVAL"; fi
   done
+  if [ -z "$base" ]; then
+    warn "cannot find the frontend's published address after $FRONT_HEALTH_ATTEMPTS attempts (each lookup at most $FRONT_DISCOVERY_MAX_TIME s); set ACC_FRONTEND_URL"
+    return 1
+  fi
   warn "frontend $base: /login $code_login (curl exit $rc_login), /api/method/ping $code_ping (curl exit $rc_ping) after $FRONT_HEALTH_ATTEMPTS attempts"
   return 1
 }
@@ -336,10 +353,9 @@ converge_app_services() {  # step d: recreate the app stack unless every check s
     recreate_app_services
     return 0
   fi
-  say "   all services already run the release on their intended images; skipping the recreate"
-  if frontend_health_gate; then return 0; fi
-  # nginx keeps the upstream IPs it resolved at start, so a current backend can still leave the frontend on stale ones
-  say "   frontend unhealthy although the app services are current: recreating $FRONT_SERVICE"
+  say "   all services already run the release on their intended images; skipping the app-service recreate"
+  # nginx resolves the backend and websocket upstreams once, at its start: restart the frontend on every current-stack run too,
+  # so a partial earlier run cannot leave it on stale upstream addresses
   act "$DC" up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed"
   frontend_health_gate || fail_changed "frontend health check failed after the $FRONT_SERVICE recreate: /login or /api/method/ping is not 200 through the frontend"
 }
@@ -460,17 +476,25 @@ rollback_help() {
 
 ================ ROLLBACK (not run; step 2 needs owner approval) ================
 Pre-refresh snapshot: $SNAP   (baseline: ${BASELINE_DIR:-not taken yet})
-1. Repoint the overlay to the previously live app source and recreate the same services, in this order:
-     cp -p "$SNAP/compose.acc-demo.yaml.before" "$COMPOSE_FILE"
-     "$DC" config -q
-     "$DC" up -d --no-deps --force-recreate $CONFIG_SERVICE
-     CFG=\$("$DC" ps -a -q $CONFIG_SERVICE | head -n 1)
-     [ -n "\$CFG" ] && [ "\$(timeout 300 docker wait "\$CFG")" = 0 ]   # the one-shot configurator must exit 0 within 300 s
-     "$DC" up -d --no-deps --force-recreate --wait ${APP_SERVICES[*]}
-     "$DC" up -d --no-deps --force-recreate --wait $FRONT_SERVICE
-     BASE=\$(timeout 30 "$DC" port $FRONT_SERVICE 8080 | head -n 1 | sed 's#^0.0.0.0#127.0.0.1#; s#^#http://#')
-     curl -s -o /dev/null -w '%{http_code}\n' "\$BASE/login"            # expect 200
-     curl -s -o /dev/null -w '%{http_code}\n' "\$BASE/api/method/ping"  # expect 200
+1. Repoint the overlay to the previously live app source and recreate the same services. Paste it as ONE block: the subshell stops at the first failed step, so no service starts before the configurator has exited 0.
+     (
+       set -euo pipefail
+       cp -p "$SNAP/compose.acc-demo.yaml.before" "$COMPOSE_FILE"
+       "$DC" config -q
+       "$DC" up -d --no-deps --force-recreate $CONFIG_SERVICE
+       CFG=\$("$DC" ps -a -q $CONFIG_SERVICE | head -n 1)
+       [ -n "\$CFG" ]
+       CODE=\$(timeout 300 docker wait "\$CFG")   # the one-shot configurator must exit 0 within 300 s
+       [ "\$CODE" = 0 ]
+       "$DC" up -d --no-deps --force-recreate --wait ${APP_SERVICES[*]}
+       "$DC" up -d --no-deps --force-recreate --wait $FRONT_SERVICE
+       BASE=\$(timeout 30 "$DC" port $FRONT_SERVICE 8080 | head -n 1 | tr -d '\r' | sed 's#^0\.0\.0\.0#127.0.0.1#; s#^#http://#')
+       [ -n "\$BASE" ]
+       CODE=\$(curl -s -o /dev/null -w '%{http_code}' --max-time $FRONT_HEALTH_MAX_TIME "\$BASE/login")   # expect 200
+       [ "\$CODE" = 200 ]
+       CODE=\$(curl -s -o /dev/null -w '%{http_code}' --max-time $FRONT_HEALTH_MAX_TIME "\$BASE/api/method/ping")   # expect 200
+       [ "\$CODE" = 200 ]
+     )
    The previous app source ${PREV_SRC:-(not recorded)} is never modified by this script.
 2. Only if migrate ran and the data must go back (DESTRUCTIVE: overwrites the site database and removes the fixtures):
      CID=\$("$DC" ps -q backend)
@@ -640,6 +664,7 @@ fi
 # ---- b) release tree and sha256 manifest --------------------------------------------------------------------------
 REL="$ACC/releases/$FULL"
 NEW_SRC="$REL/apps/ai_call_center"
+warn_if_prev_is_target
 say "b) release tree $REL (git archive, REVISION marker, sha256 manifest)"
 if [ "$DRY" = 1 ]; then
   printf '  [dry-run] git archive %s apps/ai_call_center | tar -x -C %s.partial; write REVISION and MANIFEST.sha256; move to %s\n' "$FULL" "$REL" "$REL"
@@ -676,7 +701,7 @@ fi
 # ---- d) repoint the overlay and recreate the app services ---------------------------------------------------------
 say "d) repoint overlay ${PREV_SRC:-(current app source of the overlay)} -> $NEW_SRC; recreate $CONFIG_SERVICE (one-shot), ${APP_SERVICES[*]}, then $FRONT_SERVICE"
 repoint_overlay
-act "$DC" config -q
+act "$DC" config -q || fail_changed "compose config validation failed after repointing $COMPOSE_FILE"
 converge_app_services
 
 # ---- e) migrate ---------------------------------------------------------------------------------------------------

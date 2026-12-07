@@ -130,6 +130,14 @@ def test_db_redis_and_n8n_are_never_recreated_or_asserted(name: str) -> None:
             assert not re.search(rf"\b{re.escape(name)}\b", line), line
 
 
+def test_frontend_address_lookup_has_its_own_bound_and_is_checked_at_preflight() -> None:
+    assert re.search(r'^FRONT_DISCOVERY_MAX_TIME="\$\{FRONT_DISCOVERY_MAX_TIME:-30\}"', TEXT, re.M)
+    assert '"$FRONT_DISCOVERY_MAX_TIME" "$DC" port' in _function("frontend_base_url")
+    assert "FRONT_DISCOVERY_MAX_TIME" in _function("check_health_settings")
+    gate = _function("frontend_health_gate")
+    assert "frontend_base_url" in gate, "the address is looked up inside the attempt loop"
+
+
 def test_frontend_health_is_bounded_and_exits_non_zero_on_failure() -> None:
     gate = _function("frontend_health_gate")
     assert 'seq 1 "$FRONT_HEALTH_ATTEMPTS"' in gate, "attempts are an explicit bounded loop"
@@ -138,7 +146,7 @@ def test_frontend_health_is_bounded_and_exits_non_zero_on_failure() -> None:
     assert "return 1" in gate
     assert '"$code_login" = 200' in gate and '"$code_ping" = 200' in gate
     assert '"$rc_login" = 0' in gate and '"$rc_ping" = 0' in gate, "curl exit status is required"
-    assert 'timeout "$FRONT_HEALTH_MAX_TIME" "$DC" port' in TEXT, "port discovery is bounded"
+    assert 'timeout "$FRONT_DISCOVERY_MAX_TIME" "$DC" port' in TEXT, "port discovery is bounded"
     recreate = _function("recreate_app_services")
     assert "frontend_health_gate ||" in recreate and "fail_changed" in recreate
     assert re.search(r"^FRONT_HEALTH_ATTEMPTS=\"\$\{FRONT_HEALTH_ATTEMPTS:-6\}\"", TEXT, re.M)
@@ -208,13 +216,18 @@ dc_stub() {
   case "$1" in
     ps)
       local svc="${*: -1}"
-      if [ -n "${NO_BACKEND:-}" ] && [ "$svc" = backend ]; then return 0; fi
+      if [ -n "${NO_CID:-}" ] && [ "$svc" = "$NO_CID" ]; then return 0; fi
       echo "cid-$svc"
       ;;
     config)
+      if [ -n "${FAKE_CONFIG_FAIL:-}" ]; then return 1; fi
       if [ "$2" = --format ]; then cat "$STATE/config.json"; fi
       ;;
     port)
+      local n=0
+      if [ -e "$STATE/port-n" ]; then n=$(cat "$STATE/port-n"); fi
+      echo $((n + 1)) > "$STATE/port-n"
+      if [ $((n + 1)) -le "${FAKE_PORT_FAILS:-0}" ]; then return 0; fi
       echo "${FAKE_PORT:-127.0.0.1:8090}"
       ;;
   esac
@@ -237,7 +250,7 @@ docker() {
       esac
       ;;
     image) echo "$ACC_IMAGE_ID" ;;
-    wait) echo "${FAKE_WAIT_RC:-0}" ;;
+    wait) echo "${FAKE_WAIT_RC:-0}"; return "${FAKE_WAIT_EXIT:-0}" ;;
   esac
   return 0
 }
@@ -255,11 +268,13 @@ curl() {
   return "$rc"
 }
 timeout() {
+  echo "timeout $*" >> "$STUB_LOG"
   if [ -n "${FAKE_TIMEOUT_124:-}" ]; then return 124; fi
   shift
   "$@"
 }
 python3() { "$PY" "$@"; }
+flock() { return 0; }  # Git Bash has no flock(1); the lock is not under test here
 DC=dc_stub
 """
 
@@ -471,7 +486,7 @@ def test_snapshot_copy_keeps_the_original_mtime(sandbox: Sandbox) -> None:
 @needs_bash
 @pytest.mark.parametrize(
     "stub_env",
-    [{"FAKE_INSPECT_FAIL": "1"}, {"NO_BACKEND": "1"}],
+    [{"FAKE_INSPECT_FAIL": "1"}, {"NO_CID": "backend"}],
     ids=["docker-inspect-fails", "no-backend-container"],
 )
 def test_unknown_live_source_refuses_before_any_change(
@@ -586,6 +601,8 @@ def test_front_health_max_time_zero_is_rejected(sandbox: Sandbox) -> None:
         ("FRONT_HEALTH_MAX_TIME", "1.5"),
         ("FRONT_HEALTH_INTERVAL", "-1"),
         ("FRONT_HEALTH_INTERVAL", "two"),
+        ("FRONT_DISCOVERY_MAX_TIME", "0"),
+        ("FRONT_DISCOVERY_MAX_TIME", "soon"),
     ],
 )
 def test_invalid_frontend_health_settings_are_rejected(
@@ -598,22 +615,22 @@ def test_invalid_frontend_health_settings_are_rejected(
 
 
 @needs_bash
-def test_frontend_502_on_a_current_stack_recreates_the_frontend_and_regates(
+def test_current_stack_restarts_only_the_frontend_before_its_health_checks(
     sandbox: Sandbox,
 ) -> None:
-    # The retry case: every service is current, but nginx still holds a stale upstream.
+    # Every service is current, yet nginx holds its start-time upstreams: restart the frontend.
     sandbox.make_current()
-    result = sandbox.run("converge_app_services\n", FAKE_LOGIN="502", FAKE_PING="502")
+    result = sandbox.run("converge_app_services\n")
     assert result.returncode == 0, result.stderr + result.stdout
-    assert "recreating frontend" in result.stdout
+    assert "skipping the app-service recreate" in result.stdout
     calls = sandbox.calls()
-    recreate_at = next(
-        i for i, line in enumerate(calls) if "--force-recreate --wait frontend" in line
-    )
-    assert not any("--force-recreate --wait backend" in line for line in calls)
-    assert len([c for c in calls[recreate_at:] if c.startswith("curl ")]) >= 2, (
-        "the frontend gate is re-run after the recreate"
-    )
+    assert not any("force-recreate configurator" in c for c in calls), calls
+    assert not any("--wait backend" in c for c in calls), calls
+    assert not any("docker wait" in c for c in calls), calls
+    frontend_at = _index(calls, "--force-recreate --wait frontend")
+    first_curl = next(i for i, c in enumerate(calls) if c.startswith("curl "))
+    assert frontend_at < first_curl, "the frontend restart comes before the health checks"
+    assert len(sandbox.curls()) == 2
 
 
 @needs_bash
@@ -631,16 +648,12 @@ def test_frontend_still_failing_after_its_recreate_refuses(sandbox: Sandbox) -> 
 
 
 @needs_bash
-def test_all_current_and_healthy_skips_the_recreate(sandbox: Sandbox) -> None:
-    # Opus N7: the skip path, with every service healthy, still runs the frontend gate.
+def test_current_stack_then_health_gate_reports_every_service(sandbox: Sandbox) -> None:
+    # Opus N7: the skip path still runs the frontend gate; the service health gate sees websocket.
     sandbox.make_current()
-    result = sandbox.run(
-        'converge_app_services\nhealth_gate "${HEALTH_SERVICES[@]}"\n',
-    )
+    result = sandbox.run('converge_app_services\nhealth_gate "${HEALTH_SERVICES[@]}"\n')
     assert result.returncode == 0, result.stderr + result.stdout
-    assert "skipping the recreate" in result.stdout
     assert "websocket" in result.stdout
-    assert not any("force-recreate" in c for c in sandbox.calls())
     assert len(sandbox.curls()) == 2
 
 
@@ -665,17 +678,108 @@ def test_a_stopped_app_service_is_not_treated_as_current(sandbox: Sandbox, svc: 
     assert any("up -d --no-deps --force-recreate configurator" in c for c in sandbox.calls())
 
 
-@needs_bash
-def test_rollback_text_waits_for_the_configurator_and_checks_the_frontend(
-    sandbox: Sandbox,
-) -> None:
+def _index(calls: list[str], fragment: str) -> int:
+    matches = [i for i, line in enumerate(calls) if fragment in line]
+    assert matches, f"no call containing {fragment!r}: {calls}"
+    return matches[0]
+
+
+def _step1_block(sandbox: Sandbox) -> str:
+    """Step 1 of the printed rollback: the ( ... ) block, taken from rollback_help's output."""
     result = sandbox.run("rollback_help\n")
     assert result.returncode == 0, result.stderr
-    out = result.stdout
-    assert "docker wait" in out and "must exit 0" in out
-    assert "--wait backend queue-short queue-long scheduler websocket" in out
-    assert "--wait frontend" in out
-    assert "/login" in out and "/api/method/ping" in out
+    lines = result.stdout.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == "(")
+    end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == ")")
+    return "\n".join(line.strip() for line in lines[start : end + 1]) + "\n"
+
+
+def _prepare_rollback(sandbox: Sandbox) -> None:
+    """The overlay snapshot that the printed rollback copies back into place."""
+    snap = _snap_dir(sandbox)
+    snap.mkdir(parents=True, exist_ok=True)
+    (snap / "compose.acc-demo.yaml.before").write_text(
+        _overlay(sandbox.release_dir(OLD_SHA)), encoding="utf-8"
+    )
+
+
+# The block runs plain, and under the strict mode the operator may have set in the shell.
+ROLLBACK_PREFIXES = {"plain": "", "prefixed": "set -euo pipefail\n"}
+PREFIX_IDS = list(ROLLBACK_PREFIXES)
+
+
+@needs_bash
+@pytest.mark.parametrize("prefix", list(ROLLBACK_PREFIXES.values()), ids=PREFIX_IDS)
+def test_rollback_step1_runs_the_configurator_then_app_then_frontend_then_probes(
+    sandbox: Sandbox, prefix: str
+) -> None:
+    sandbox.write_overlay(sandbox.release_dir(SHA))  # the failed run's overlay, to be restored
+    _prepare_rollback(sandbox)
+    block = _step1_block(sandbox)
+    sandbox.log.write_text("", encoding="utf-8")
+    result = sandbox.run(prefix + block)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert sandbox.compose.read_text(encoding="utf-8") == _overlay(sandbox.release_dir(OLD_SHA))
+    calls = sandbox.calls()
+    config_at = _index(calls, "up -d --no-deps --force-recreate configurator")
+    wait_at = _index(calls, "docker wait cid-configurator")
+    app_at = _index(calls, "--wait backend queue-short queue-long scheduler websocket")
+    front_at = _index(calls, "--force-recreate --wait frontend")
+    login_at = _index(calls, "curl http://127.0.0.1:8090/login")
+    ping_at = _index(calls, "curl http://127.0.0.1:8090/api/method/ping")
+    assert config_at < wait_at < app_at < front_at < login_at < ping_at, calls
+
+
+@needs_bash
+@pytest.mark.parametrize("prefix", list(ROLLBACK_PREFIXES.values()), ids=PREFIX_IDS)
+@pytest.mark.parametrize(
+    ("stub_env", "case"),
+    [
+        ({"FAKE_WAIT_RC": "1", "FAKE_WAIT_EXIT": "1"}, "configurator-exit-1"),
+        ({"NO_CID": "configurator"}, "empty-configurator-id"),
+        ({"FAKE_WAIT_RC": "0", "FAKE_WAIT_EXIT": "1"}, "wait-prints-0-exits-1"),
+    ],
+    ids=["configurator-exit-1", "empty-configurator-id", "wait-prints-0-exits-1"],
+)
+def test_rollback_step1_starts_no_service_when_the_configurator_did_not_exit_0(
+    sandbox: Sandbox, prefix: str, stub_env: dict[str, str], case: str
+) -> None:
+    sandbox.write_overlay(sandbox.release_dir(SHA))
+    _prepare_rollback(sandbox)
+    block = _step1_block(sandbox)
+    sandbox.log.write_text("", encoding="utf-8")
+    result = sandbox.run(prefix + block, **stub_env)
+    assert result.returncode != 0, case
+    calls = sandbox.calls()
+    assert not any("--wait backend" in c for c in calls), (case, calls)
+    assert not any("--wait frontend" in c for c in calls), (case, calls)
+    assert not any(c.startswith("curl ") for c in calls), (case, calls)
+
+
+@needs_bash
+@pytest.mark.parametrize("prefix", list(ROLLBACK_PREFIXES.values()), ids=PREFIX_IDS)
+@pytest.mark.parametrize(
+    "stub_env",
+    [
+        {"FAKE_LOGIN": "502"},
+        {"FAKE_LOGIN_RC": "28"},  # a timed-out transfer can still print 200
+        {"FAKE_PING": "502"},
+    ],
+    ids=["login-502", "login-curl-exit-28", "ping-502"],
+)
+def test_rollback_step1_fails_when_the_frontend_probes_are_not_200(
+    sandbox: Sandbox, prefix: str, stub_env: dict[str, str]
+) -> None:
+    sandbox.write_overlay(sandbox.release_dir(SHA))
+    _prepare_rollback(sandbox)
+    block = _step1_block(sandbox)
+    sandbox.log.write_text("", encoding="utf-8")
+    result = sandbox.run(prefix + block, FAKE_NO_RECOVERY="1", **stub_env)
+    assert result.returncode != 0
+    calls = sandbox.calls()
+    _index(calls, "--force-recreate --wait frontend")
+    assert any("/login" in c for c in calls)
+    assert any("/api/method/ping" in c for c in calls) == ("FAKE_PING" in stub_env)
 
 
 @needs_bash
@@ -693,6 +797,118 @@ def test_image_assertion_names_a_stale_one_shot(sandbox: Sandbox) -> None:
     assert "ASSERT_FAILED" in result.stdout
     assert "image mismatch: configurator" in result.stderr
     assert "backend" not in result.stderr
+
+
+MAIN_START = 'say "mode: '
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("FRONT_HEALTH_MAX_TIME", "0"),
+        ("FRONT_DISCOVERY_MAX_TIME", "0"),
+        ("FRONT_HEALTH_ATTEMPTS", "many"),
+        ("FRONT_HEALTH_INTERVAL", "-1"),
+    ],
+)
+def test_bad_frontend_setting_is_refused_at_preflight_before_any_change(
+    sandbox: Sandbox, name: str, value: str
+) -> None:
+    # Opus N1: the run body (from its first say) runs past the source-only hook, with the stubs.
+    sandbox.write_overlay(sandbox.release_dir(OLD_SHA))
+    before = sandbox.compose.read_text(encoding="utf-8")
+    (sandbox.acc / "refresh").mkdir()
+    body = MAIN_START + TEXT.split(MAIN_START, 1)[1]
+    main = sandbox.root / "main-body.sh"
+    main.write_text(body, encoding="utf-8")
+    result = sandbox.run(f'source "{main.as_posix()}"\n', **{name: value})
+    assert result.returncode != 0
+    assert "REFUSED: invalid FRONT_HEALTH_* setting" in result.stderr
+    assert name in result.stderr
+    changed = [c for c in sandbox.calls() if re.search(r" up | backup| migrate|config -q|cp ", c)]
+    assert changed == [], changed
+    assert sandbox.compose.read_text(encoding="utf-8") == before
+    assert not (_snap_dir(sandbox) / "compose.acc-demo.yaml.before").exists()
+
+
+@needs_bash
+def test_step_d_compose_config_failure_after_the_repoint_goes_through_fail_changed(
+    sandbox: Sandbox,
+) -> None:
+    # Sol other 2: a failing config -q after the repoint must print the rollback, not exit silently.
+    sandbox.write_overlay(sandbox.release_dir(OLD_SHA))
+    step_d = re.search(r'^act "\$DC" config -q \|\| fail_changed .*$', TEXT, re.M)
+    assert step_d, "step d validates the overlay through fail_changed"
+    result = sandbox.run("repoint_overlay\n" + step_d.group(0) + "\n", FAKE_CONFIG_FAIL="1")
+    assert result.returncode != 0
+    assert "compose config validation failed after repointing" in result.stderr
+    assert "Pre-refresh snapshot" in result.stdout, "the rollback procedure is printed"
+    assert f"source: {_new_src(sandbox)}" in sandbox.compose.read_text(encoding="utf-8")
+
+
+def _step_g_mount_loop() -> str:
+    """The step g loop that checks each app-mounting container's mount source."""
+    start = TEXT.index('  for svc in "${MOUNT_SERVICES[@]}"; do\n    CID=')
+    end = TEXT.index("\n  done\n", start) + len("\n  done\n")
+    return TEXT[start:end]
+
+
+@needs_bash
+def test_step_g_mount_check_refuses_a_service_without_a_container(sandbox: Sandbox) -> None:
+    # Opus N2: an empty container id must stop the run, not pass an empty mount comparison.
+    sandbox.make_current()
+    result = sandbox.run(_step_g_mount_loop(), NO_CID="backend")
+    assert result.returncode != 0
+    assert "backend container not found" in result.stderr
+    assert "Pre-refresh snapshot" in result.stdout, "the rollback procedure is printed"
+
+
+@needs_bash
+def test_step_g_mount_check_passes_when_every_service_mounts_the_release(sandbox: Sandbox) -> None:
+    sandbox.make_current()
+    result = sandbox.run(_step_g_mount_loop())
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+@needs_bash
+def test_a_failed_frontend_address_lookup_is_retried_on_the_next_attempt(
+    sandbox: Sandbox,
+) -> None:
+    # Opus L1: one failed lookup must not fail the gate; the next attempt looks it up again.
+    result = sandbox.run("frontend_health_gate\n", ACC_FRONTEND_URL="", FAKE_PORT_FAILS="1")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "attempt 2 of 6" in result.stdout
+    assert len(sandbox.curls()) == 2
+
+
+@needs_bash
+def test_frontend_address_lookup_is_bounded_by_its_own_setting(sandbox: Sandbox) -> None:
+    result = sandbox.run(
+        "frontend_health_gate\n", ACC_FRONTEND_URL="", FRONT_DISCOVERY_MAX_TIME="7"
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "timeout 7 dc_stub port frontend 8080" in sandbox.calls()
+
+
+@needs_bash
+def test_warns_when_the_live_backend_already_mounts_the_target(sandbox: Sandbox) -> None:
+    # Opus N5: a warning, not a refusal: a retry after a partial run is legitimate.
+    assert "\nwarn_if_prev_is_target\n" in TEXT, "step b calls the warning"
+    assert TEXT.index('NEW_SRC="$REL/apps/ai_call_center"') < TEXT.index(
+        "\nwarn_if_prev_is_target\n"
+    )
+    result = sandbox.run('PREV_SRC="$NEW_SRC"\nwarn_if_prev_is_target\n')
+    assert result.returncode == 0, result.stderr
+    assert "live backend already mounts the target release" in result.stderr
+    assert "Use the snapshot from the run that first changed the overlay" in result.stderr
+
+
+@needs_bash
+def test_no_warning_when_the_live_backend_runs_an_earlier_release(sandbox: Sandbox) -> None:
+    result = sandbox.run(f'PREV_SRC="{sandbox.release_dir(OLD_SHA)}"\nwarn_if_prev_is_target\n')
+    assert result.returncode == 0, result.stderr
+    assert "already mounts" not in result.stderr
 
 
 @pytest.mark.parametrize("name", ["postcheck.py", "fixtures.py"])

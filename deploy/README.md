@@ -163,6 +163,7 @@ Environment (all optional):
 | `ACC_REFRESH_DIR` | `$ACC_DEMO_DIR/refresh` | where `postcheck.py`, `fixtures.py`, `compose.n8n.override.yaml` and the lock file live |
 | `ACC_FRONTEND_URL` | the host address compose publishes for the frontend's port 8080 | base URL for the frontend health check |
 | `FRONT_HEALTH_ATTEMPTS`, `FRONT_HEALTH_INTERVAL`, `FRONT_HEALTH_MAX_TIME` | `6`, `2`, `4` | bounds of the frontend health check (seconds) |
+| `FRONT_DISCOVERY_MAX_TIME` | `30` | bound of each frontend address lookup (seconds); a failed lookup is retried on the next attempt |
 
 **Installing a new version on the Hub** (the script is copied, not run from the repository; keep the old files as backups):
 
@@ -177,4 +178,4 @@ cp /path/to/checkout/deploy/refresh/postcheck.py /path/to/checkout/deploy/refres
 bash -n refresh.sh
 ```
 
-Re-running a refresh whose services already run the target release on their intended images skips the recreate and still runs the frontend health check. Tests for the script are `tests/test_deploy_refresh.py` (static checks, and behavioural checks with stubbed docker, compose, curl and python; no Docker needed).
+Re-running a refresh whose services already run the target release on their intended images skips the configurator and app-service recreate, still restarts `frontend` and runs its health check. A re-run after a partial failure past step d warns that the live backend already mounts the target: its new `.before` snapshot names the target, so use the snapshot from the run that first changed the overlay. Tests for the script are `tests/test_deploy_refresh.py` (static checks, and behavioural checks with stubbed docker, compose, curl and python; no Docker needed).
