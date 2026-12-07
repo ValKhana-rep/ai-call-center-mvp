@@ -234,7 +234,9 @@ def test_f_evt_appointment_list_and_blind_share_handlers_are_registered() -> Non
         "ai_call_center.staff_sessions.on_has_role_change",
         purge,
     ]
-    assert handlers[("Has Role", "on_trash")] == ["ai_call_center.staff_sessions.on_has_role_change"]
+    assert handlers[("Has Role", "on_trash")] == [
+        "ai_call_center.staff_sessions.on_has_role_change"
+    ]
     # F-EVT (S2): the purge runs after the row is deleted (on_trash runs before the delete).
     assert handlers[("Has Role", "after_delete")] == [purge]
     assert handlers[("User", "on_trash")] == ["ai_call_center.staff_sessions.on_user_change"]
