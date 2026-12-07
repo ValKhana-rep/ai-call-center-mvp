@@ -392,6 +392,20 @@ class TestToolsAndTargets(NodMcpCase):
 		self.assertIn('"tool": "call_method"', row.details)
 		self.assertEqual(self.proposals_of(supervisor.user), 0)
 
+	def test_execute_action_over_mcp_flag_parses_strictly_and_fails_closed(self) -> None:
+		supervisor = self.manager("exec-odd")
+		for value in ("0", "false", "off", "None ", 2):
+			with self.subTest(value=value):
+				self.configure_site_flag(nod_mcp.EXECUTE_FLAG, value)
+				self.assertFalse(nod_mcp.execute_over_mcp_allowed())
+				response, _ = self.mcp(
+					self.bearer(supervisor),
+					call_method(
+						EXECUTE_ACTION, {"proposal_id": "x", "approval_id": "apv_x"}, key=unique("key")
+					),
+				)
+				self.assertEqual(self.envelope(response)["code"], nod_mcp.EXECUTE_DISABLED)
+
 	def test_execute_action_over_mcp_passes_the_gate_when_the_site_flag_is_set(self) -> None:
 		supervisor = self.manager("exec-on")
 		self.configure_site_flag(nod_mcp.EXECUTE_FLAG, 1)

@@ -86,7 +86,15 @@ EXECUTE_DISABLED = "mcp_execute_disabled"
 
 
 def execute_over_mcp_allowed() -> bool:
-	return bool(frappe.conf.get(EXECUTE_FLAG))
+	"""Strict and fail-closed: only True, 1, "1" or "true" enable it; anything else (e.g. "0", "false") does not."""
+	value = frappe.conf.get(EXECUTE_FLAG)
+	if isinstance(value, bool):
+		return value
+	if isinstance(value, int):
+		return value == 1
+	if isinstance(value, str):
+		return value.strip().lower() in ("1", "true")
+	return False
 
 
 # --- rate limit ------------------------------------------------------------------------------------
@@ -334,8 +342,6 @@ def _authorize_call(user: str, payload: dict[str, Any]) -> None:
 	if not isinstance(args, dict):
 		_refuse_call("invalid_arguments", user=user, code="invalid_request", status=400, target=target)
 	row = TARGETS[target]
-	if target == EXECUTE_ACTION and not execute_over_mcp_allowed():
-		_refuse_call(EXECUTE_DISABLED, user=user, code=EXECUTE_DISABLED, target=target)
 
 	# The effective target (Frappe's override and Server Script substitution are not allowed) and its verb.
 	if str(frappe.override_whitelisted_method(target)) != target:
@@ -377,6 +383,10 @@ def _authorize_call(user: str, payload: dict[str, Any]) -> None:
 			_refuse_call(
 				"idempotency_key_invalid", user=user, code="invalid_request", status=400, target=target
 			)
+
+	# After the role and key checks (so those refusals keep their own codes), before the method's own authorization.
+	if target == EXECUTE_ACTION and not execute_over_mcp_allowed():
+		_refuse_call(EXECUTE_DISABLED, user=user, code=EXECUTE_DISABLED, target=target)
 
 	if spec is not None:
 		try:
