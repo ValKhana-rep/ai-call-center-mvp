@@ -58,7 +58,7 @@ IMAGE_SERVICES=(configurator backend queue-short queue-long scheduler websocket 
 FRONT_HEALTH_ATTEMPTS="${FRONT_HEALTH_ATTEMPTS:-6}"
 FRONT_HEALTH_INTERVAL="${FRONT_HEALTH_INTERVAL:-2}"
 FRONT_HEALTH_MAX_TIME="${FRONT_HEALTH_MAX_TIME:-4}"
-HEALTH_SERVICES=(backend queue-short queue-long scheduler db)
+HEALTH_SERVICES=(backend queue-short queue-long scheduler websocket db)
 BENCH_BACKUPS=/home/frappe/frappe-bench/sites/$SITE/private/backups
 MOUNT_TARGET=/home/frappe/frappe-bench/apps/ai_call_center
 MEM_FLOOR_MIB_DEFAULT=1536
@@ -149,11 +149,17 @@ cid_of() {  # cid_of <service>: the service's container id (stopped one-shots in
   "$DC" ps -a -q "$1" 2>/dev/null | head -n 1 || true
 }
 
-live_app_source() {  # prints the ACC bind-mount source the running backend uses now; nothing when there is no container
-  local cid
+live_app_source() {  # prints the ACC bind-mount source the running backend uses now; fails (prints nothing) when it cannot be read
+  local cid src
   cid=$(cid_of backend)
-  [ -n "$cid" ] || return 0
-  docker inspect "$cid" --format '{{range .Mounts}}{{if eq .Destination "'"$MOUNT_TARGET"'"}}{{.Source}}{{end}}{{end}}' 2>/dev/null || true
+  [ -n "$cid" ] || return 1
+  src=$(docker inspect "$cid" --format '{{range .Mounts}}{{if eq .Destination "'"$MOUNT_TARGET"'"}}{{.Source}}{{end}}{{end}}') || return 1
+  printf '%s\n' "$src"
+}
+
+record_prev_src() {  # PREV_SRC is the rollback target: read before any change, and refuse when it cannot be verified
+  PREV_SRC=$(live_app_source) || PREV_SRC=""
+  [ -n "$PREV_SRC" ] || gate "cannot determine the live backend's ACC bind-mount source; refusing before any change"
 }
 
 mount_ok() {  # mount_ok <service>: 0 when the service's container bind-mounts the release tree
@@ -201,13 +207,22 @@ assert_images() {  # post-refresh gate: every app-image service must run its int
 frontend_base_url() {  # ACC_FRONTEND_URL, else the host address compose publishes for the frontend's port 8080
   local hp
   if [ -n "${ACC_FRONTEND_URL:-}" ]; then printf '%s\n' "$ACC_FRONTEND_URL"; return 0; fi
-  hp=$("$DC" port "$FRONT_SERVICE" 8080 2>/dev/null | head -n 1 | tr -d '\r') || true
+  hp=$(timeout "$FRONT_HEALTH_MAX_TIME" "$DC" port "$FRONT_SERVICE" 8080 2>/dev/null | head -n 1 | tr -d '\r') || true
   [ -n "$hp" ] || return 1
   printf 'http://%s\n' "${hp/0.0.0.0/127.0.0.1}"
 }
 
-frontend_health_gate() {  # /login and /api/method/ping must both return 200 through the frontend; at most about 60 s
-  local base="" code_login="" code_ping="" i
+check_health_settings() {  # the frontend gate's inputs: attempts and max time are positive integers, interval is 0 or more
+  local ok=0
+  [[ "$FRONT_HEALTH_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || { warn "FRONT_HEALTH_ATTEMPTS must be a positive integer (is '$FRONT_HEALTH_ATTEMPTS')"; ok=1; }
+  [[ "$FRONT_HEALTH_MAX_TIME" =~ ^[1-9][0-9]*$ ]] || { warn "FRONT_HEALTH_MAX_TIME must be a positive integer (is '$FRONT_HEALTH_MAX_TIME')"; ok=1; }
+  [[ "$FRONT_HEALTH_INTERVAL" =~ ^(0|[1-9][0-9]*)$ ]] || { warn "FRONT_HEALTH_INTERVAL must be a non-negative integer (is '$FRONT_HEALTH_INTERVAL')"; ok=1; }
+  return $ok
+}
+
+frontend_health_gate() {  # /login and /api/method/ping must both return 200 through the frontend, each with curl exit 0
+  local base="" code_login="" code_ping="" rc_login=0 rc_ping=0 i
+  check_health_settings || return 1
   if [ "$DRY" = 1 ]; then
     printf '  [dry-run] frontend health: /login and /api/method/ping must return 200 (at most %s attempts, %s s apart)\n' \
       "$FRONT_HEALTH_ATTEMPTS" "$FRONT_HEALTH_INTERVAL"
@@ -215,15 +230,15 @@ frontend_health_gate() {  # /login and /api/method/ping must both return 200 thr
   fi
   base=$(frontend_base_url) || { warn "cannot find the frontend's published address; set ACC_FRONTEND_URL"; return 1; }
   for i in $(seq 1 "$FRONT_HEALTH_ATTEMPTS"); do
-    code_login=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$FRONT_HEALTH_MAX_TIME" "$base/login" || true)
-    code_ping=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$FRONT_HEALTH_MAX_TIME" "$base/api/method/ping" || true)
-    if [ "$code_login" = 200 ] && [ "$code_ping" = 200 ]; then
+    rc_login=0; code_login=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$FRONT_HEALTH_MAX_TIME" "$base/login") || rc_login=$?
+    rc_ping=0; code_ping=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$FRONT_HEALTH_MAX_TIME" "$base/api/method/ping") || rc_ping=$?
+    if [ "$rc_login" = 0 ] && [ "$code_login" = 200 ] && [ "$rc_ping" = 0 ] && [ "$code_ping" = 200 ]; then
       say "   frontend $base: /login 200, /api/method/ping 200 (attempt $i of $FRONT_HEALTH_ATTEMPTS)"
       return 0
     fi
     if [ "$i" -lt "$FRONT_HEALTH_ATTEMPTS" ]; then sleep "$FRONT_HEALTH_INTERVAL"; fi
   done
-  warn "frontend $base: /login $code_login, /api/method/ping $code_ping after $FRONT_HEALTH_ATTEMPTS attempts"
+  warn "frontend $base: /login $code_login (curl exit $rc_login), /api/method/ping $code_ping (curl exit $rc_ping) after $FRONT_HEALTH_ATTEMPTS attempts"
   return 1
 }
 
@@ -249,7 +264,10 @@ if new:
 tmp = dst + ".tmp"
 with open(tmp, "w", encoding="utf-8") as fh:
     fh.write(text)
-shutil.copystat(src, tmp)  # keeps mode and mtime, as cp -p did
+if os.path.abspath(dst) == os.path.abspath(src):
+    shutil.copymode(src, tmp)  # in place: keep the mode only, so the rewritten overlay's mtime records the repoint
+else:
+    shutil.copystat(src, tmp)  # snapshot copy: keeps mode and mtime, as cp -p did
 os.replace(tmp, dst)
 PY
 }
@@ -275,20 +293,55 @@ repoint_overlay() {  # rewrites the overlay's single ACC app source line to the 
   fi
 }
 
+configurator_exited_zero() {  # the one-shot ran to completion: its last container is stopped with exit code 0
+  local cid st
+  cid=$(cid_of "$CONFIG_SERVICE")
+  [ -n "$cid" ] || return 1
+  st=$(docker inspect "$cid" --format '{{.State.Status}} {{.State.ExitCode}}') || return 1
+  [ "$st" = "exited 0" ]
+}
+
+svc_running() {  # svc_running <service>: its container is running now
+  local cid st
+  cid=$(cid_of "$1")
+  [ -n "$cid" ] || return 1
+  st=$(docker inspect "$cid" --format '{{.State.Status}}') || return 1
+  [ "$st" = running ]
+}
+
 recreate_app_services() {  # configurator (one-shot), app services, then frontend, then the frontend health gate
-  act "$DC" up -d --no-deps --force-recreate "$CONFIG_SERVICE"
+  act "$DC" up -d --no-deps --force-recreate "$CONFIG_SERVICE" || fail_changed "configurator recreate failed (docker compose up)"
   if [ "$DRY" = 0 ]; then
-    local cid rc
+    local cid rc=0 code=""
     cid=$(cid_of "$CONFIG_SERVICE")
     [ -n "$cid" ] || fail_changed "configurator container not found after its recreate"
     # One-shot: never waited on as healthy. docker wait is bounded by timeout; it must exit 0.
-    rc=$(timeout 300 docker wait "$cid") || rc=124
-    [ "$rc" = 0 ] || fail_changed "configurator exited with status ${rc:-unknown} (see docker logs $cid)"
+    code=$(timeout 300 docker wait "$cid") || rc=$?
+    if [ "$rc" = 124 ]; then fail_changed "configurator did not finish within 300 s (see docker logs $cid)"; fi
+    if [ "$rc" != 0 ] || [ "$code" != 0 ]; then fail_changed "configurator exited with status ${code:-unknown} (see docker logs $cid)"; fi
     say "   configurator ran and exited 0"
   fi
-  act "$DC" up -d --no-deps --force-recreate --wait "${APP_SERVICES[@]}"
-  act "$DC" up -d --no-deps --force-recreate --wait "$FRONT_SERVICE"
+  act "$DC" up -d --no-deps --force-recreate --wait "${APP_SERVICES[@]}" || fail_changed "app services (${APP_SERVICES[*]}) recreate failed"
+  act "$DC" up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed"
   frontend_health_gate || fail_changed "frontend health check failed: /login or /api/method/ping is not 200 through the frontend"
+}
+
+converge_app_services() {  # step d: recreate the app stack unless every check says it already runs the release; then the frontend
+  local all_current=1 svc
+  for svc in "${MOUNT_SERVICES[@]}"; do mount_ok "$svc" || all_current=0; done
+  for svc in "${IMAGE_SERVICES[@]}"; do service_image_ok "$svc" || all_current=0; done
+  configurator_exited_zero || all_current=0
+  for svc in "${APP_SERVICES[@]}"; do svc_running "$svc" || all_current=0; done
+  if [ "$DRY" = 1 ] || [ "$all_current" = 0 ]; then
+    recreate_app_services
+    return 0
+  fi
+  say "   all services already run the release on their intended images; skipping the recreate"
+  if frontend_health_gate; then return 0; fi
+  # nginx keeps the upstream IPs it resolved at start, so a current backend can still leave the frontend on stale ones
+  say "   frontend unhealthy although the app services are current: recreating $FRONT_SERVICE"
+  act "$DC" up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed"
+  frontend_health_gate || fail_changed "frontend health check failed after the $FRONT_SERVICE recreate: /login or /api/method/ping is not 200 through the frontend"
 }
 
 verdict() {  # verdict <postcheck output>: 0 when the @@JSON@@ line says ok; prints the failing checks
@@ -407,12 +460,17 @@ rollback_help() {
 
 ================ ROLLBACK (not run; step 2 needs owner approval) ================
 Pre-refresh snapshot: $SNAP   (baseline: ${BASELINE_DIR:-not taken yet})
-1. Repoint the overlay to the previously live app source and recreate the same services:
+1. Repoint the overlay to the previously live app source and recreate the same services, in this order:
      cp -p "$SNAP/compose.acc-demo.yaml.before" "$COMPOSE_FILE"
      "$DC" config -q
      "$DC" up -d --no-deps --force-recreate $CONFIG_SERVICE
+     CFG=\$("$DC" ps -a -q $CONFIG_SERVICE | head -n 1)
+     [ -n "\$CFG" ] && [ "\$(timeout 300 docker wait "\$CFG")" = 0 ]   # the one-shot configurator must exit 0 within 300 s
      "$DC" up -d --no-deps --force-recreate --wait ${APP_SERVICES[*]}
-     "$DC" up -d --no-deps --force-recreate $FRONT_SERVICE
+     "$DC" up -d --no-deps --force-recreate --wait $FRONT_SERVICE
+     BASE=\$(timeout 30 "$DC" port $FRONT_SERVICE 8080 | head -n 1 | sed 's#^0.0.0.0#127.0.0.1#; s#^#http://#')
+     curl -s -o /dev/null -w '%{http_code}\n' "\$BASE/login"            # expect 200
+     curl -s -o /dev/null -w '%{http_code}\n' "\$BASE/api/method/ping"  # expect 200
    The previous app source ${PREV_SRC:-(not recorded)} is never modified by this script.
 2. Only if migrate ran and the data must go back (DESTRUCTIVE: overwrites the site database and removes the fixtures):
      CID=\$("$DC" ps -q backend)
@@ -529,10 +587,11 @@ if [ "$DRY" = 0 ]; then
   flock -n 9 || die "another refresh holds $REFRESH_DIR/.refresh.lock"
 fi
 # Read-only: the app source the running backend mounts now. It is the rollback target, recorded before any change.
-PREV_SRC=$(live_app_source)
+record_prev_src
 LIVE_APP="${PREV_SRC:-$ACC/app/ai_call_center}"
 
 say "0) preflights (read-only; nothing changes before the gates pass)"
+check_health_settings || gate "invalid FRONT_HEALTH_* setting (see above); nothing was changed"
 MEM_AVAIL=$(mem_mib MemAvailable)
 SWAP_TOTAL=$(mem_mib SwapTotal)
 SWAP_FREE=$(mem_mib SwapFree)
@@ -618,15 +677,7 @@ fi
 say "d) repoint overlay ${PREV_SRC:-(current app source of the overlay)} -> $NEW_SRC; recreate $CONFIG_SERVICE (one-shot), ${APP_SERVICES[*]}, then $FRONT_SERVICE"
 repoint_overlay
 act "$DC" config -q
-ALL_CURRENT=1
-for svc in "${MOUNT_SERVICES[@]}"; do mount_ok "$svc" || ALL_CURRENT=0; done
-for svc in "${IMAGE_SERVICES[@]}"; do service_image_ok "$svc" || ALL_CURRENT=0; done
-if [ "$DRY" = 1 ] || [ "$ALL_CURRENT" = 0 ]; then
-  recreate_app_services
-else
-  say "   all services already run the release on their intended images; skipping the recreate"
-  frontend_health_gate || fail_changed "frontend health check failed: /login or /api/method/ping is not 200 through the frontend"
-fi
+converge_app_services
 
 # ---- e) migrate ---------------------------------------------------------------------------------------------------
 say "e) bench migrate (log: $SNAP/migrate.log)"
@@ -660,7 +711,8 @@ if [ "$DRY" = 1 ]; then
 else
   for svc in "${MOUNT_SERVICES[@]}"; do
     CID=$(cid_of "$svc")
-    SRC=$(docker inspect "$CID" --format '{{range .Mounts}}{{if eq .Destination "'"$MOUNT_TARGET"'"}}{{.Source}}{{end}}{{end}}')
+    [ -n "$CID" ] || fail_changed "$svc container not found"
+    SRC=$(docker inspect "$CID" --format '{{range .Mounts}}{{if eq .Destination "'"$MOUNT_TARGET"'"}}{{.Source}}{{end}}{{end}}') || fail_changed "docker inspect failed for $svc"
     if [ "$SRC" != "$NEW_SRC" ]; then fail_changed "$svc mounts $SRC, expected $NEW_SRC"; fi
   done
   say "   all app-mounting services mount $NEW_SRC"
