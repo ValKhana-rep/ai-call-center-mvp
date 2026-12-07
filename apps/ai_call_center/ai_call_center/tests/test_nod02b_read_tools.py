@@ -892,6 +892,54 @@ class TestNativeAssignmentWrites(Nod02bTestCase):
 		self.assertEqual((row.allocated_to, row.status), (other.user, "Open"))
 		self.assertEqual(self.assignment_state(name), before)
 
+	def test_r24b_restricted_supervisor_cannot_read_an_assignment_todo_of_a_ticket(self) -> None:
+		"""R24b (F-EVT): a Nod-only supervisor can neither read an HD Ticket assignment ToDo (by REST or in a
+		list) nor is the ToDo hook granting it a read. The booking hook (``ai_blind_has_permission``) hands
+		HD Ticket ToDo write types to ``ticket_guard`` (R24 refuses those with an audit row) and keeps reads
+		denied; a booking ToDo stays denied for every type."""
+		from ai_call_center import booking_guard
+
+		sup, ticket, other = self.principal()
+		name = ticket["name"]
+		todo = frappe.get_doc(
+			{
+				"doctype": "ToDo",
+				"reference_type": "HD Ticket",
+				"reference_name": name,
+				"allocated_to": other.user,
+				"description": tag("read"),
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		read = http(
+			"GET",
+			f"/api/resource/ToDo/{todo.name}",
+			headers={**sup.auth, **self.residue.correlation("r24b-get")},
+		)
+		self.assertEqual(read.status, 403, read.body)
+		self.assertNotIn(todo.description, str(read.body))
+		listing = http(
+			"GET",
+			"/api/resource/ToDo",
+			headers={**sup.auth, **self.residue.correlation("r24b-list")},
+			query={
+				"filters": json.dumps([["reference_type", "=", "HD Ticket"], ["reference_name", "=", name]]),
+				"fields": json.dumps(["name", "description"]),
+			},
+		)
+		self.assertEqual(listing.status, 200, listing.body)
+		self.assertNotIn(todo.description, str(listing.body))
+		ticket_todo = frappe.new_doc("ToDo")
+		ticket_todo.update({"reference_type": "HD Ticket", "reference_name": name, "allocated_to": other.user})
+		booking_todo = frappe.new_doc("ToDo")
+		booking_todo.update({"reference_type": "Appointment", "reference_name": name, "allocated_to": other.user})
+		for ptype in ("read", "select", "print", "email"):
+			self.assertFalse(booking_guard.ai_blind_has_permission(ticket_todo, ptype, user=sup.user), ptype)
+		for ptype in ("create", "write", "delete"):
+			self.assertTrue(booking_guard.ai_blind_has_permission(ticket_todo, ptype, user=sup.user), ptype)
+			self.assertFalse(booking_guard.ai_blind_has_permission(booking_todo, ptype, user=sup.user), ptype)
+		self.assertFalse(booking_guard.ai_blind_has_permission(booking_todo, "read", user=sup.user))
+
 	def test_r25_restricted_supervisor_cannot_call_assign_to_add(self) -> None:
 		"""R25: ``frappe.desk.form.assign_to.add`` by the supervisor (to a Helpdesk agent and to itself) is
 		refused by the ticket guard and leaves the ticket unassigned.

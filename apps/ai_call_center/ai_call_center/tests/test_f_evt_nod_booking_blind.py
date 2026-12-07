@@ -254,6 +254,7 @@ class BookingBlindCase(BookingToolsTestCase):
 				{
 					"query": {
 						"doctype": "Event Participants",
+						"parent": "Event",
 						"filters": j({"parent": event, "parenttype": "Event"}),
 						"fields": fields,
 					}
@@ -297,6 +298,7 @@ class BookingBlindCase(BookingToolsTestCase):
 				{
 					"query": {
 						"doctype": "Communication Link",
+						"parent": "Communication",
 						"filters": j({"parent": communication, "parenttype": "Communication"}),
 						"fields": fields,
 					}

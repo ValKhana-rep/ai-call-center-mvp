@@ -152,7 +152,24 @@ def ai_blind_has_permission(
 	principal) read. Booking-blind principals (:func:`is_booking_blind`) get no native access to any of them;
 	the booking tools never read them through a permission check. A hook can only deny; staff are unaffected."""
 	user = user or frappe.session.user
-	return booking_write_active() or not is_booking_blind(user)
+	if booking_write_active() or not is_booking_blind(user):
+		return True
+	if _is_ticket_todo(doc):
+		# An HD Ticket assignment ToDo is not a booking record. A write is left to ticket_guard (the ToDo
+		# validate/on_trash guards), which refuses it with its own protected_assignment_* audit row. Reads stay
+		# denied here, and todo_has_permission still denies the AI role holders' reads.
+		from ai_call_center.ticket_guard import WRITE_PTYPES
+
+		return ptype in WRITE_PTYPES
+	return False
+
+
+def _is_ticket_todo(doc: Any) -> bool:
+	"""Whether ``doc`` is a ``ToDo`` document that references an ``HD Ticket``. A bare name is treated as not
+	one (the deny stays in force): this hook is registered for several DocTypes and cannot tell which."""
+	if isinstance(doc, str) or getattr(doc, "doctype", None) != "ToDo":
+		return False
+	return doc.get("reference_type") == "HD Ticket"
 
 
 def ai_blind_query_conditions(user: str | None = None, doctype: str | None = None) -> str:
