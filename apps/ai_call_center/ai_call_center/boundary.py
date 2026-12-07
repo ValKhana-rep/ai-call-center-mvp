@@ -12,7 +12,8 @@ request before any method body runs:
    role authorization. Each failure raises a :class:`BoundaryError` carrying a stable code.
    An MCP ``tools/call`` of ``call_method`` naming a covered method (JSON-RPC body of
    ``/api/v2/mcp``) is classified too, but left to Frappe's MCP transport (its own checks, JSON-RPC
-   framing and status); it is never authorized, so every such request ends as one audited refusal.
+   framing and status). Only :mod:`ai_call_center.nod_mcp` (council 2026-12-07) authorizes such a call, for a holder of a
+   Nod record role and only for its allowlist; every other one ends as one audited refusal.
 3. :func:`ai_method` wraps each covered function: its body only runs if step 2 authorized exactly
    this method for this request (any other route, e.g. MCP or a server script, is refused); it
    validates fields (unknown fields rejected) and returns the success envelope. An unexpected
@@ -224,6 +225,38 @@ class InternalError(BoundaryError):
 	retryable = True
 
 
+class NodMcpRefusal(Forbidden):
+	"""A refusal by the Nod MCP allowlist (``nod_mcp.gate``, council 2026-12-07). Framed as an ``isError`` tool
+	result whose text is the compact ACC envelope (``code``, ``reason``, ``correlation_id``) for a refused
+	``tools/call``; a refused protocol method is raised as a JSON-RPC error by the gate instead. The audit row is
+	``mcp_tool_refused``. ``throttle`` marks a 429 (logged like any throttle, not as a denial row)."""
+
+	def __init__(
+		self,
+		reason: str,
+		*,
+		code: str = "policy_refused",
+		status: int = 403,
+		correlation_id: str = "",
+		throttle: bool = False,
+	):
+		super().__init__(reason)
+		self.code = code
+		self.http_status_code = status
+		self.correlation_id = correlation_id
+		self.throttle = throttle
+
+	def envelope(self) -> str:
+		return json.dumps(
+			{"code": self.code, "reason": self.reason, "correlation_id": self.correlation_id},
+			sort_keys=True,
+			separators=(",", ":"),
+		)
+
+	def __str__(self) -> str:
+		return self.envelope()
+
+
 # Framework exception class name (frappe.response exc_type / v2 errors[].type) -> boundary error.
 _FRAMEWORK_ERRORS: dict[str, type[BoundaryError]] = {
 	"AuthenticationError": Unauthenticated,
@@ -289,6 +322,10 @@ class AIRequest:
 	# Row checks the method registers (e.g. profile.verification_check): run by ``session_recheck`` on
 	# the locked, PRE-touch session row, after its own credential/expiry checks.
 	session_checks: list[Callable[[Any], None]] = field(default_factory=list)
+	# Nod MCP allowlist (nod_mcp.gate): the gate authorized this MCP call (its refusals are audited separately).
+	authorized: bool = False
+	# Nod MCP allowlist: the idempotency key validated from the ``call_method`` arguments (never logged).
+	idempotency_key: str | None = None
 
 
 REGISTRY: dict[Callable[..., Any], MethodSpec] = {}
@@ -378,17 +415,43 @@ def _doctype_method_target(doctype: str, method: str) -> str | None:
 	return f"ai_call_center.ai_call_center.doctype.{scrubbed}.{scrubbed}.{method}"
 
 
+@dataclass(frozen=True)
+class McpCall:
+	"""One parsed MCP ``tools/call`` (rpc method, tool name, the method it names, its ``args``)."""
+
+	rpc_method: str
+	tool: str
+	target: str
+	args: dict[str, Any]
+
+
+def mcp_call(form_dict: Any) -> McpCall | None:
+	"""Parse the JSON-RPC body (``form_dict``, parsed once by Frappe) into one :class:`McpCall`, or None when it
+	is not a ``tools/call``. Fails closed (None) on any type mismatch."""
+	if not isinstance(form_dict, dict) or not isinstance(form_dict.get("method"), str):
+		return None
+	if form_dict["method"] != "tools/call":
+		return None
+	params = form_dict.get("params")
+	if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+		return None
+	arguments = params.get("arguments")
+	if not isinstance(arguments, dict):
+		return None
+	target = arguments.get("method")
+	args = arguments.get("args", {})
+	if not isinstance(target, str) or len(target) > 512 or not isinstance(args, dict):
+		return None
+	return McpCall(form_dict["method"], params["name"], target, args)
+
+
 def _mcp_target(form_dict: Any) -> str | None:
 	"""The method named by an MCP ``tools/call`` of ``call_method`` (Frappe already parsed the JSON-RPC
 	body into ``form_dict``; anything not shaped like that is not a covered call and is left alone)."""
-	if not isinstance(form_dict, dict) or form_dict.get("method") != "tools/call":
+	call = mcp_call(form_dict)
+	if call is None or call.tool != MCP_CALL_TOOL:
 		return None
-	params = form_dict.get("params")
-	if not isinstance(params, dict) or params.get("name") != MCP_CALL_TOOL:
-		return None
-	arguments = params.get("arguments")
-	method = arguments.get("method") if isinstance(arguments, dict) else None
-	return method if isinstance(method, str) and len(method) <= 512 else None
+	return call.target
 
 
 def classify(path: str, form_dict: Any) -> AIRequest | None:
@@ -597,6 +660,9 @@ def enforce() -> None:
 	req = current_request()
 	if _has_request():
 		decline_non_app_request(req)  # before every early return below
+		from ai_call_center import nod_mcp
+
+		nod_mcp.gate()  # Nod MCP allowlist (council 2026-12-07): before the early return below
 	if req is None:
 		return
 	if req.route == "mcp":
@@ -828,6 +894,10 @@ def ai_method(
 		def wrapper(**kwargs: Any) -> dict[str, Any]:
 			try:
 				req = _authorized_request(spec)
+				if req.route == "mcp" and req.idempotency_key is not None:
+					# Nod MCP (nod_mcp.gate): the key travels in call_method's arguments and is consumed here,
+					# before field validation; the journal reads it from the request (journal.idempotency_key_from_request).
+					kwargs.pop("idempotency_key", None)
 				_refuse_query_string_fields(spec)
 				result = fn(**_validate_fields(kwargs, spec.fields))
 			except BoundaryError as error:
@@ -1146,10 +1216,17 @@ def _after_request(response: Any, request: Any) -> None:
 	if response is None:
 		return
 	response.headers[CORRELATION_HEADER] = req.correlation_id
-	if req.route == "mcp" and req.error is None:
-		# A covered MCP call is never authorized: refused by the transport before tool dispatch (its
-		# own status), or not dispatched at all (tool-argument error, notification) - always audited.
+	if req.route == "mcp" and req.error is None and not req.authorized:
+		# A covered MCP call the Nod allowlist did not authorize is never dispatched: refused by the transport
+		# before tool dispatch (its own status), or not dispatched at all (tool-argument error, notification) -
+		# always audited.
 		req.error = _mcp_refusal(response.status_code)
+	elif req.route == "mcp" and req.authorized and req.error is None and _native_tool_refused(response):
+		# A call the Nod allowlist authorized (a report) that Frappe's own permission layer refused inside the tool
+		# result: answered HTTP 200 by the transport, audited as a refusal (nod_mcp).
+		req.error = NodMcpRefusal(
+			"native_refused", code="forbidden", status=403, correlation_id=req.correlation_id
+		)
 	if response.status_code < 400 and req.error is None:
 		return
 	if req.error is None and response.status_code >= 500 and response.status_code != 503:
@@ -1159,7 +1236,7 @@ def _after_request(response: Any, request: Any) -> None:
 	# result, a pre-dispatch refusal a JSON-RPC error); the refusal is still audited below.
 	if req.route not in ("other", "mcp") and response.status_code >= 400:
 		_write_envelope(response, error, req.correlation_id)
-	if isinstance(error, RateLimited):
+	if isinstance(error, RateLimited) or getattr(error, "throttle", False):
 		observe_throttle(req)
 		return
 	details = {
@@ -1173,7 +1250,7 @@ def _after_request(response: Any, request: Any) -> None:
 
 	def write() -> None:
 		log_action(
-			action=method_label(req.method)[:140],
+			action="mcp_tool_refused" if isinstance(error, NodMcpRefusal) else method_label(req.method)[:140],
 			actor=req.principal or "Guest",
 			role=req.role,
 			result_code=error.code,
@@ -1188,6 +1265,16 @@ def _after_request(response: Any, request: Any) -> None:
 		# Own transaction, only once the audit row is committed: a failed Error Log insert cannot undo
 		# it, and a request whose audit row failed leaves no diagnostic either.
 		_commit_audit(lambda: _log_diagnostic(req, details))
+
+
+def _native_tool_refused(response: Any) -> bool:
+	"""Whether the MCP transport answered a tool call with an ``isError`` tool result (HTTP 200)."""
+	try:
+		body = json.loads(response.get_data(as_text=True) or "null")
+	except ValueError, TypeError:
+		return False
+	result = body.get("result") if isinstance(body, dict) else None
+	return isinstance(result, dict) and result.get("isError") is True
 
 
 def _mcp_refusal(status: int) -> BoundaryError:

@@ -104,6 +104,17 @@ class VersionConflict(Conflict):
 	code = "version_conflict"
 
 
+class ProposalCapReached(Conflict):
+	"""409: the requester already holds :data:`OPEN_PROPOSAL_CAP` open proposals (council 2026-12-07)."""
+
+	code = "proposal_cap_reached"
+
+
+# Open = not yet decided or approved-but-unexecuted (the statuses ``sweep_proposals`` also treats as open).
+OPEN_PROPOSAL_CAP = 5
+OPEN_STATUSES = ("proposed", "approved")
+
+
 def _now() -> Any:
 	"""Policy clock (proposal/approval expiry); patched by the tests only."""
 	return now_datetime()
@@ -630,6 +641,9 @@ def request_action(
 		if not _same_version(expected_version, ticket.modified):
 			raise VersionConflict("version_mismatch")
 		_check_action(action, args, ticket, user)
+		open_count = frappe.db.count(PROPOSAL, {"principal_id": user, "status": ["in", list(OPEN_STATUSES)]})
+		if open_count >= OPEN_PROPOSAL_CAP:
+			raise ProposalCapReached("proposal_cap_reached")
 		fingerprint = ticket_assignment_fingerprint(action, ticket)
 		now = _now()
 		expires_at = add_to_date(now, minutes=PROPOSAL_TTL_MINUTES)

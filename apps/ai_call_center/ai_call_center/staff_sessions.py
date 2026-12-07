@@ -90,6 +90,15 @@ def _clear_all_sessions(user: str) -> int:
 	return revoked
 
 
+def _revoke_oauth_tokens(user: str) -> int:
+	"""Delete the user's OAuth bearer tokens (council 2026-12-07): they authenticate the Nod MCP path, and
+	``clear_sessions`` does not reach them. Counted with the sessions (``sessions_revoked``)."""
+	count = frappe.db.count("OAuth Bearer Token", {"user": user})
+	if count:
+		frappe.db.delete("OAuth Bearer Token", {"user": user})
+	return count
+
+
 def _revoke_api_key(user: str) -> bool:
 	"""Clear the user's API key and delete the encrypted API secret; an administrator reissues them."""
 	has_key = bool(frappe.db.get_value("User", user, "api_key"))
@@ -117,7 +126,7 @@ def revoke_user_sessions(
 	if frappe.flags.read_only:  # delete_session is a no-op in read-only mode (sessions.py:85)
 		_logger().warning({"event": "staff_session_revocation_skipped", "reason": "read_only"})
 		return
-	sessions = _clear_all_sessions(user)
+	sessions = _clear_all_sessions(user) + _revoke_oauth_tokens(user)
 	api_key = _revoke_api_key(user)
 	# Effective roles / permissions are cached per user in Redis and a native ``Has Role`` child write
 	# never clears them: evict them whatever happened to the sessions or the key.

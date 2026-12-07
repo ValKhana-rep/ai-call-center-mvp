@@ -66,13 +66,29 @@ def identity_key(principal_id: str, session_id: str, kind: str, idempotency_key:
 	return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def idempotency_key_from_request() -> str:
-	key = frappe.get_request_header(IDEMPOTENCY_HEADER) if getattr(frappe.local, "request", None) else None
-	if not key:
-		raise InvalidRequest("idempotency_key_required")
-	if not 1 <= len(key) <= 128 or not key.isascii() or not key.isprintable():
+def validate_idempotency_key(key: Any) -> str:
+	"""The one key rule (HTTP header and the Nod MCP ``call_method`` argument): 1-128 printable ASCII."""
+	if not isinstance(key, str) or not 1 <= len(key) <= 128 or not key.isascii() or not key.isprintable():
 		raise InvalidRequest("idempotency_key_invalid")
 	return key
+
+
+def idempotency_key_from_request() -> str:
+	"""The request's idempotency key. Over HTTP: the ``Idempotency-Key`` header. On the Nod MCP route
+	(council 2026-12-07): the key the boundary's gate validated from the ``call_method`` arguments; the
+	JSON-RPC ``id`` is never used, and a conflicting header is refused."""
+	request = getattr(frappe.local, "request", None)
+	header = frappe.get_request_header(IDEMPOTENCY_HEADER) if request else None
+	req = boundary.current_request()
+	if req is not None and req.route == "mcp":
+		if not req.idempotency_key:
+			raise InvalidRequest("idempotency_key_required")
+		if header and header != req.idempotency_key:
+			raise InvalidRequest("idempotency_key_conflict")
+		return validate_idempotency_key(req.idempotency_key)
+	if not header:
+		raise InvalidRequest("idempotency_key_required")
+	return validate_idempotency_key(header)
 
 
 def _stored_result(raw: Any) -> dict[str, Any]:
