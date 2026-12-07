@@ -185,7 +185,8 @@ def test_nod02b_handlers_are_registered() -> None:
     assert isinstance(doc_events_value, ast.Dict)
     handlers = _handlers(doc_events_value)
     assert handlers[("DocShare", "validate")] == [
-        "ai_call_center.nod_access.refuse_assignment_share"
+        "ai_call_center.nod_access.refuse_assignment_share",
+        "ai_call_center.booking_guard.refuse_booking_share",
     ]
 
     has_permission = _mapping("has_permission")
