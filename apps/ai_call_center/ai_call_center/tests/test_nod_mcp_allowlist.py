@@ -690,6 +690,10 @@ class TestReports(NodMcpCase):
 	def test_supervisor_reads_the_team_queue_for_its_own_team(self) -> None:
 		"""O-N4: the own-team AI Team Queue is an authorized success for the supervisor (the control for E2E-17)."""
 		supervisor = self.manager("queue-sup")
+		# Helpdesk's permission_query treats a user without an active HD Agent record as a customer and
+		# ANDs its owner/raised_by clause with the Nod team scope, hiding the agent-group ticket (R12 gives
+		# its supervisor the HD Agent record too). Frappe joins the hook conditions with "and".
+		self.hd_agent_record(supervisor)
 		ticket = self.ticket()
 		response, corr = self.report(supervisor, "AI Team Queue", {"status_category": "Open"})
 		self.assertEqual(response.status, 200, response.body)
