@@ -27,6 +27,7 @@ from frappe.utils import add_to_date, now_datetime
 
 from ai_call_center import boundary, management, nod_access, nod_mcp, staff_sessions
 from ai_call_center.boundary import AI_RECEPTIONIST, InProgress
+from ai_call_center.tests.auto02_support import RaceErrorLogs
 from ai_call_center.tests.support import Principal, http, unique
 from ai_call_center.tests.test_nod02c_management import ManagementTestCase
 
@@ -135,13 +136,28 @@ class NodMcpCase(ManagementTestCase):
 		frappe.db.delete("OAuth Client", {"name": client})
 		frappe.db.commit()
 
-	def mcp(self, headers: dict[str, str], body: Any, *, raw: str | None = None, path: str = MCP):
+	def mcp(
+		self,
+		headers: dict[str, str],
+		body: Any,
+		*,
+		raw: str | None = None,
+		path: str = MCP,
+		on_worker: Any = None,
+	):
 		corr = self.residue.correlation("nodmcp")
 		all_headers = {**headers, **corr, **ACCEPT}
 		if raw is not None:
-			response = http("POST", path, headers=all_headers, data=raw, content_type="application/json")
+			response = http(
+				"POST",
+				path,
+				headers=all_headers,
+				data=raw,
+				content_type="application/json",
+				on_worker=on_worker,
+			)
 		else:
-			response = http("POST", path, headers=all_headers, json_body=body)
+			response = http("POST", path, headers=all_headers, json_body=body, on_worker=on_worker)
 		return response, corr["X-Correlation-ID"]
 
 	def envelope(self, response: Any) -> dict[str, Any]:
@@ -735,6 +751,11 @@ class TestReports(NodMcpCase):
 		from frappe.desk import query_report
 
 		manager = self.residue.user("s5-mgr", [MANAGER], keys=False)
+		# The injected RuntimeError has no http_status_code, so frappe.app.handle_exception treats it as a 500 and
+		# queues an Error Log snapshot (log_error_snapshot, deferred insert) although the MCP client gets HTTP 200.
+		# Remove exactly those snapshots, never by predicate or flush (same method as test_sec02f_profile).
+		diagnostics = RaceErrorLogs()
+		self.addCleanup(diagnostics.drop)
 		for latest in (True, False):
 			with self.subTest(latest=latest):
 				body: dict[str, Any] = call_method(
@@ -747,10 +768,13 @@ class TestReports(NodMcpCase):
 					headers = {**headers, **extra}
 				# Patch a helper *inside* the whitelisted run() (Hydrogen r3): replacing run itself would fail Frappe's
 				# is_whitelisted identity check before the body runs, so the test would pass on a PermissionError instead.
-				with patch.object(
-					query_report, "get_report_doc", side_effect=RuntimeError("secret_db_detail")
-				) as get_report_doc:
-					response, corr = self.mcp(headers, body)
+				with (
+					diagnostics.capture(),
+					patch.object(
+						query_report, "get_report_doc", side_effect=RuntimeError("secret_db_detail")
+					) as get_report_doc,
+				):
+					response, corr = self.mcp(headers, body, on_worker=diagnostics.adopt)
 				get_report_doc.assert_called_once()  # the patched helper really ran (the refusal is the native one)
 				self.assertEqual(response.status, 200, response.body)
 				self.assertNotIn("secret_db_detail", json.dumps(response.body))
@@ -768,6 +792,8 @@ class TestReports(NodMcpCase):
 				envelope = json.loads(result["content"][0]["text"])
 				self.assertEqual(envelope["reason"], "native_refused")
 				self.refusal_row(corr, actor=manager.user, reason="native_refused", result_code="forbidden")
+		# One snapshot per run (latest, legacy), each removed from the Redis queue by its exact JSON.
+		self.assertEqual(diagnostics.drop(), (2, 0))
 
 	def test_open_proposal_count_lock_contention_is_the_in_progress_refusal(self) -> None:
 		"""S2/council 9.0 blocker 3: the locking open-proposal count maps a lock wait or deadlock to ``proposal_busy``
