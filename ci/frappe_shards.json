@@ -104,7 +104,7 @@
       "seconds": 140.1
     },
     "ai_call_center.tests.test_nod_mcp_allowlist": {
-      "tests": 34,
+      "tests": 37,
       "seconds": 90.0
     },
     "ai_call_center.tests.test_sec02a_contracts": {

@@ -24,6 +24,7 @@ none. The AI roles stay refused by :func:`ai_call_center.boundary.decline_non_ap
 
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -77,6 +78,15 @@ TARGETS: dict[str, Target] = {
 	QUERY_REPORT: Target("POST", nod_access.NOD_RECORD_ROLES, report=True),
 }
 REPORT_ARGUMENTS = frozenset({"report_name", "filters"})
+# execute_action over MCP is OFF unless the site config flag is truthy (owner/council condition, 2026-12-07). It is
+# enabled only after the dev-test proof that the once-shown approval_id does not persist in Nod transcripts, traces
+# or logs (docs/12 §2.5). Read at request time; reads and request_action are not affected.
+EXECUTE_FLAG = "ai_call_center_nod_mcp_allow_execute"
+EXECUTE_DISABLED = "mcp_execute_disabled"
+
+
+def execute_over_mcp_allowed() -> bool:
+	return bool(frappe.conf.get(EXECUTE_FLAG))
 
 
 # --- rate limit ------------------------------------------------------------------------------------
@@ -144,14 +154,16 @@ def _refuse(
 	status: int = 403,
 	target: str | None = None,
 	throttle: bool = False,
+	tool: str | None = None,
 ) -> NoReturn:
 	"""Refuse the request. A refused ``tools/call`` is an ``isError`` tool result (HTTP 200) carrying the ACC envelope;
 	any other refusal, and a 429, is a JSON-RPC error with the given status. The audit row is written by
-	``boundary.after_request`` from the refusal recorded on the request state."""
+	``boundary.after_request`` from the refusal recorded on the request state. ``tool`` is recorded only when it is
+	the ``call_method`` tool (callers pass it after the tool name check); any other refused tool records None."""
 	ctx: RequestContext = frappe.local.mcp_request
 	req = _request_state(user or frappe.session.user or "Guest", target)
 	req.extra = {
-		"tool": TOOL,
+		"tool": tool,
 		"target": _label(target) if target else None,
 		"refusal": reason,
 	}
@@ -162,6 +174,10 @@ def _refuse(
 	if ctx.method == "tools/call" and not throttle and status < 500:
 		raise error
 	raise McpError(protocol.INVALID_REQUEST, reason, status=status)
+
+
+# A refusal of a ``call_method`` call: only reached after the tool name check, so the tool is known to be call_method.
+_refuse_call = functools.partial(_refuse, tool=TOOL)
 
 
 # --- body ----------------------------------------------------------------------------------------------
@@ -211,18 +227,18 @@ def _server_script_names() -> frozenset[str]:
 def _validate_report(args: dict[str, Any]) -> str:
 	"""Validate a report run's arguments; returns the report name. Refuses anything outside the allowlist."""
 	if set(args) - REPORT_ARGUMENTS:
-		_refuse("report_argument_not_allowed", code="invalid_request", status=400, target=QUERY_REPORT)
+		_refuse_call("report_argument_not_allowed", code="invalid_request", status=400, target=QUERY_REPORT)
 	report = args.get("report_name")
 	if not isinstance(report, str) or report not in REPORT_FILTERS:
-		_refuse("report_not_allowed", target=QUERY_REPORT)
+		_refuse_call("report_not_allowed", target=QUERY_REPORT)
 	filters = args.get("filters", {})
 	if not isinstance(filters, dict):
-		_refuse("report_filter_invalid", code="invalid_request", status=400, target=QUERY_REPORT)
+		_refuse_call("report_filter_invalid", code="invalid_request", status=400, target=QUERY_REPORT)
 	if set(filters) - REPORT_FILTERS[report]:
-		_refuse("report_filter_not_allowed", target=QUERY_REPORT)
+		_refuse_call("report_filter_not_allowed", target=QUERY_REPORT)
 	for value in filters.values():
 		if value is not None and not isinstance(value, str | int | float | bool):
-			_refuse("report_filter_value_type", code="invalid_request", status=400, target=QUERY_REPORT)
+			_refuse_call("report_filter_value_type", code="invalid_request", status=400, target=QUERY_REPORT)
 	return report
 
 
@@ -274,6 +290,12 @@ def _gate(user: str, roles: set[str]) -> None:
 	if frappe.request.method != "POST":
 		_refuse("method_not_allowed", user=user, status=405)
 
+	if "cmd" in frappe.local.form_dict:
+		# Before body parsing (defense in depth): the legacy cmd route dispatches before MCP. Framed from the form dict
+		# (Frappe's parse of the same body), so a tools/call still gets the isError envelope.
+		_set_frame(frappe.local.form_dict)
+		_refuse("cmd_key_refused", user=user)
+
 	payload = _parse_body()
 	_set_frame(payload)
 	if "cmd" in payload:
@@ -302,38 +324,40 @@ def _authorize_call(user: str, payload: dict[str, Any]) -> None:
 		_refuse("tool_not_allowed", user=user)
 	arguments = params.get("arguments")
 	if not isinstance(arguments, dict):
-		_refuse("invalid_arguments", user=user, code="invalid_request", status=400)
+		_refuse_call("invalid_arguments", user=user, code="invalid_request", status=400)
 	if set(arguments) - {"method", "args"}:
-		_refuse("unknown_argument", user=user, code="invalid_request", status=400)
+		_refuse_call("unknown_argument", user=user, code="invalid_request", status=400)
 	target = arguments.get("method")
 	if not isinstance(target, str) or target not in TARGETS:
-		_refuse("target_not_allowed", user=user)
+		_refuse_call("target_not_allowed", user=user)
 	args = arguments.get("args", {})
 	if not isinstance(args, dict):
-		_refuse("invalid_arguments", user=user, code="invalid_request", status=400, target=target)
+		_refuse_call("invalid_arguments", user=user, code="invalid_request", status=400, target=target)
 	row = TARGETS[target]
+	if target == EXECUTE_ACTION and not execute_over_mcp_allowed():
+		_refuse_call(EXECUTE_DISABLED, user=user, code=EXECUTE_DISABLED, target=target)
 
 	# The effective target (Frappe's override and Server Script substitution are not allowed) and its verb.
 	if str(frappe.override_whitelisted_method(target)) != target:
-		_refuse("override_rejected", user=user, target=target)
+		_refuse_call("override_rejected", user=user, target=target)
 	if target in _server_script_names():
-		_refuse("server_script_rejected", user=user, target=target)
+		_refuse_call("server_script_rejected", user=user, target=target)
 	try:
 		fn = frappe.get_attr(target)
 	except Exception:
-		_refuse("target_not_allowed", user=user, target=target)
+		_refuse_call("target_not_allowed", user=user, target=target)
 	verb = derived_verb(fn)
 	spec = boundary.REGISTRY.get(fn)
 	if spec is not None and verb not in spec.http_methods:
-		_refuse("verb_drift", user=user, code="method_not_allowed", status=405, target=target)
+		_refuse_call("verb_drift", user=user, code="method_not_allowed", status=405, target=target)
 	if verb != row.verb or (spec is None) != row.report:
-		_refuse("verb_drift", user=user, code="method_not_allowed", status=405, target=target)
+		_refuse_call("verb_drift", user=user, code="method_not_allowed", status=405, target=target)
 
 	enabled, held = boundary._user_state(user, False)
 	if not enabled:
-		_refuse("user_disabled", user=user, code="unauthenticated", status=401, target=target)
+		_refuse_call("user_disabled", user=user, code="unauthenticated", status=401, target=target)
 	if not held & set(row.roles):
-		_refuse("role_missing", user=user, target=target)
+		_refuse_call("role_missing", user=user, target=target)
 	role = next(r for r in row.roles if r in held)
 
 	report: str | None = None
@@ -344,17 +368,23 @@ def _authorize_call(user: str, payload: dict[str, Any]) -> None:
 	if row.keyed:
 		raw = args.get("idempotency_key")
 		if raw is None or raw == "":
-			_refuse("idempotency_key_required", user=user, code="invalid_request", status=400, target=target)
+			_refuse_call(
+				"idempotency_key_required", user=user, code="invalid_request", status=400, target=target
+			)
 		try:
 			key = journal.validate_idempotency_key(raw)
 		except BoundaryError:
-			_refuse("idempotency_key_invalid", user=user, code="invalid_request", status=400, target=target)
+			_refuse_call(
+				"idempotency_key_invalid", user=user, code="invalid_request", status=400, target=target
+			)
 
 	if spec is not None:
 		try:
 			role = boundary.authorize(user, spec)  # the AI method's own role check, session and state rules
 		except BoundaryError as error:
-			_refuse(error.reason, user=user, code=error.code, status=error.http_status_code, target=target)
+			_refuse_call(
+				error.reason, user=user, code=error.code, status=error.http_status_code, target=target
+			)
 
 	req = _request_state(user, target)
 	req.role = role

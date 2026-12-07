@@ -81,6 +81,7 @@
    "options": "JSON"
   },
   {
+   "description": "Supplied by the requester's assistant (model output): may be untrusted or inaccurate. Shown as plain text; review it before you decide.",
    "fieldname": "reason",
    "fieldtype": "Small Text",
    "label": "Reason"

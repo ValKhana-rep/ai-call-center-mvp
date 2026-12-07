@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import patch
 
 import frappe
+from frappe.installer import update_site_config
 from frappe.mcp.tools import methods as mcp_methods
 from frappe.mcp.tools import registry
 from frappe.utils import add_to_date, now_datetime
@@ -87,7 +88,12 @@ class NodMcpCase(ManagementTestCase):
 	def bearer(self, principal: Principal) -> dict[str, str]:
 		"""One OAuth bearer token for ``principal``: the only credential the Nod MCP gate accepts."""
 		client = frappe.get_doc(
-			{"doctype": "OAuth Client", "app_name": unique("nodmcp"), "scopes": "all openid"}
+			{
+				"doctype": "OAuth Client",
+				"app_name": unique("nodmcp"),
+				"scopes": "all openid",
+				"default_redirect_uri": "http://localhost/callback",  # mandatory on OAuth Client (oauth_client.json)
+			}
 		).insert(ignore_permissions=True)
 		token = unique("tok")
 		frappe.get_doc(
@@ -232,13 +238,17 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		self.assertEqual(response.status, 403, response.body)
 		self.refusal_row(corr, actor=principal.user, reason="credential_not_oauth")
 		desk_principal, desk = self.desk("cookieonly", [SUPERVISOR])
-		response, corr = self.mcp({"Cookie": desk["Cookie"]}, rpc("ping"))
+		# Full Desk headers (Cookie + CSRF token), so the request reaches the gate rather than failing CSRF first.
+		response, corr = self.mcp(desk, rpc("ping"))
 		self.assertEqual(response.status, 403, response.body)
 		self.refusal_row(corr, actor=desk_principal.user, reason="credential_not_oauth")
 
 	def test_cookie_and_bearer_together_are_refused(self) -> None:
 		desk_principal, desk = self.desk("both", [SUPERVISOR])
-		headers = {**self.bearer(desk_principal), "Cookie": desk["Cookie"]}
+		headers = {
+			**self.bearer(desk_principal),
+			**desk,
+		}  # Cookie + X-Frappe-CSRF-Token, as a Desk session sends
 		response, corr = self.mcp(headers, rpc("ping"))
 		self.assertEqual(response.status, 403, response.body)
 		self.refusal_row(corr, actor=desk_principal.user, reason="cookie_and_bearer")
@@ -285,7 +295,8 @@ class TestToolsAndTargets(NodMcpCase):
 		manager = self.residue.user("td-mgr", [MANAGER], keys=False)
 		response, corr = self.mcp(self.bearer(manager), call_method(TICKET_DETAIL, {"ticket_id": "x"}))
 		self.assertEqual(self.envelope(response)["reason"], "role_missing")
-		self.refusal_row(corr, actor=manager.user, reason="role_missing", target_name=None)
+		row = self.refusal_row(corr, actor=manager.user, reason="role_missing", target_name=None)
+		self.assertIn('"tool": "call_method"', row.details)  # a refused call_method call names its tool
 
 	def test_every_other_tool_is_refused_with_the_envelope(self) -> None:
 		principal = self.manager("othertools")
@@ -296,7 +307,10 @@ class TestToolsAndTargets(NodMcpCase):
 			body = rpc("tools/call", {"name": tool, "arguments": {"doctype": "ToDo", "name": "x"}})
 			response, corr = self.mcp(headers, body)
 			self.assertEqual(self.envelope(response)["reason"], "tool_not_allowed", tool)
-			self.refusal_row(corr, actor=principal.user, reason="tool_not_allowed")
+			row = self.refusal_row(corr, actor=principal.user, reason="tool_not_allowed")
+			self.assertIn(
+				'"tool": null', row.details, tool
+			)  # any other tool is recorded as None, never echoed
 
 	def test_approve_action_is_refused_for_every_nod_role(self) -> None:
 		for role in NOD_ROLES:
@@ -365,6 +379,44 @@ class TestToolsAndTargets(NodMcpCase):
 			response, corr = self.mcp(self.bearer(principal), call_method(TICKET_DETAIL, {"ticket_id": "x"}))
 		self.assertEqual(self.envelope(response)["reason"], "override_rejected")
 		self.refusal_row(corr, actor=principal.user, reason="override_rejected")
+
+	def test_execute_action_over_mcp_is_off_by_default(self) -> None:
+		"""Council condition (2026-12-07): execute_action over MCP needs the site flag; refused with its own code."""
+		supervisor = self.manager("exec-off")
+		response, corr = self.mcp(
+			self.bearer(supervisor),
+			call_method(EXECUTE_ACTION, {"proposal_id": "x", "approval_id": "apv_x"}, key=unique("key")),
+		)
+		self.assertEqual(self.envelope(response)["code"], nod_mcp.EXECUTE_DISABLED)
+		row = self.refusal_row(corr, actor=supervisor.user, reason="mcp_execute_disabled")
+		self.assertIn('"tool": "call_method"', row.details)
+		self.assertEqual(self.proposals_of(supervisor.user), 0)
+
+	def test_execute_action_over_mcp_passes_the_gate_when_the_site_flag_is_set(self) -> None:
+		supervisor = self.manager("exec-on")
+		self.configure_site_flag(nod_mcp.EXECUTE_FLAG, 1)
+		response, corr = self.mcp(
+			self.bearer(supervisor),
+			call_method(
+				EXECUTE_ACTION, {"proposal_id": unique("nope"), "approval_id": "apv_x"}, key=unique("key")
+			),
+		)
+		# The covered method answers for the synthetic proposal (its own error); the gate let the call through.
+		self.assertEqual(response.status, 200, response.body)
+		self.assertNotIn(nod_mcp.EXECUTE_DISABLED, json.dumps(response.body))
+		rows = self.residue.audit_by_correlation(corr)
+		self.assertFalse([r for r in rows if r.action == "mcp_tool_refused"], rows)
+
+	def configure_site_flag(self, key: str, value: Any) -> None:
+		"""Site config, as the other tests do (the WSGI request runs on a worker thread that reads site config)."""
+		update_site_config(key, value)
+		frappe.local.conf[key] = value
+
+		def restore() -> None:
+			update_site_config(key, "None")  # removes the key and clears the config cache
+			frappe.local.conf.pop(key, None)
+
+		self.addCleanup(restore)
 
 
 class TestIdempotencyAndProposals(NodMcpCase):
@@ -541,6 +593,14 @@ class TestPins(NodMcpCase):
 		self.assertEqual(nod_mcp.derived_verb(query_report.run), "POST")
 		self.assertEqual(nod_mcp.derived_verb(frappe.get_attr(TICKET_DETAIL)), "GET")
 		self.assertEqual(nod_mcp.derived_verb(frappe.get_attr(REQUEST_ACTION)), "POST")
+
+	def test_model_supplied_reason_is_labelled_untrusted(self) -> None:
+		"""Item 6 (council): the requester's free-text reason is model output shown to the approver in Desk. Small Text is
+		escaped on the read-only display (frappe base_input.set_disp_area), and the JS never renders it."""
+		field = frappe.get_meta("AI Management Proposal").get_field("reason")
+		self.assertEqual(field.fieldtype, "Small Text")
+		self.assertIn("requester's assistant", field.description or "")
+		self.assertIn("may be untrusted", field.description or "")
 
 	def test_ai_roles_and_the_targets_are_disjoint(self) -> None:
 		self.assertFalse(boundary.AI_ROLES & set(NOD_ROLES))
