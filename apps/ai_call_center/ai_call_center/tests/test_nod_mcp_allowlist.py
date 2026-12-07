@@ -12,7 +12,6 @@ Frappe 16.56.0 is pinned by :func:`test_frappe_pins`; the ``frappe`` sources rea
 
 from __future__ import annotations
 
-import functools
 import inspect
 import json
 from typing import Any
@@ -711,11 +710,9 @@ class TestReports(NodMcpCase):
 
 		manager = self.residue.user("s5-mgr", [MANAGER], keys=False)
 
-		@functools.wraps(query_report.run)
-		def failing(*args: Any, **kwargs: Any) -> Any:
-			raise RuntimeError("secret_db_detail")
-
-		with patch.object(query_report, "run", new=failing):
+		# Patch a helper *inside* the whitelisted run() (Hydrogen r3): replacing run itself would fail Frappe's
+		# is_whitelisted identity check before the body runs, so the test would pass on a PermissionError instead.
+		with patch.object(query_report, "get_report_doc", side_effect=RuntimeError("secret_db_detail")):
 			response, corr = self.report(manager, "AI Operations KPIs", {"from_date": "2026-12-01"})
 		self.assertEqual(response.status, 200, response.body)
 		self.assertTrue(response.body["result"]["isError"], response.body)
