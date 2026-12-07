@@ -30,7 +30,7 @@ from frappe.core.doctype.user.user import generate_keys
 from frappe.desk.doctype.notification_settings.notification_settings import create_notification_settings
 from frappe.utils import add_to_date, get_datetime, now_datetime
 
-from ai_call_center import booking_guard, desk_guard, seeding
+from ai_call_center import booking_guard, boundary, desk_guard, nod_access, seeding
 from ai_call_center.nod_access import MANAGER_ROLE, SUPERVISOR_ROLE
 from ai_call_center.tests.support import Principal, http
 from ai_call_center.tests.test_book03_3_tools import BookingToolsTestCase
@@ -635,15 +635,24 @@ class TestBookingCommentAccess(BookingBlindCase):
 
 	def test_comment_read_and_share_are_granted_only_to_the_core_roles(self) -> None:
 		"""Pin: the effective DocPerm of ``Comment`` (every ``Custom DocPerm`` row when one exists, else the standard
-		``DocPerm`` rows) grants read or share only to ``System Manager``, ``Website Manager`` and ``Administrator``."""
-		allowed = {"System Manager", "Website Manager", "Administrator"}
+		``DocPerm`` rows) shares only to ``System Manager``, ``Website Manager`` and ``Administrator``, and reads only to
+		those or to a role that reads the protected HD Ticket level (``nod_access.protected_level_roles``, the predicate
+		behind ``reads_protected_fields``). Such a role makes its holders ticket staff, so they are not booking-blind;
+		no Nod role and no AI role reads or shares ``Comment``."""
+		core = {"System Manager", "Website Manager", "Administrator"}
 		custom = frappe.get_all("Custom DocPerm", filters={"parent": "Comment"}, fields=["role", "read", "share"])
 		rows = custom or frappe.get_all("DocPerm", filters={"parent": "Comment"}, fields=["role", "read", "share"])
-		granting = {row.role for row in rows if row.read or row.share}
-		self.assertIn("System Manager", granting, rows)  # the query found the core rows
-		self.assertLessEqual(granting, allowed, rows)
-		extra = {row.role for row in custom if row.read or row.share} - allowed
-		self.assertFalse(extra, custom)
+		reads = {row.role for row in rows if row.read}
+		shares = {row.role for row in rows if row.share}
+		protected = nod_access.protected_level_roles()
+		self.assertIn("System Manager", reads, rows)  # the query found the core rows
+		# premise: the Helpdesk staff roles read the protected level, so their holders are not booking-blind
+		self.assertTrue({"Agent", "Agent Manager"} <= protected, protected)
+		self.assertLessEqual(shares, core, rows)  # share: Agent and Agent Manager hold share 0
+		self.assertLessEqual(reads, core | protected, rows)
+		self.assertFalse(reads & set(nod_access.NOD_RECORD_ROLES), rows)
+		self.assertFalse(reads & set(boundary.AI_ROLES), rows)
+		self.assertFalse(shares & (set(nod_access.NOD_RECORD_ROLES) | set(boundary.AI_ROLES)), rows)
 
 	def test_nod_only_principals_read_no_booking_comment(self) -> None:
 		b = self.booking()
