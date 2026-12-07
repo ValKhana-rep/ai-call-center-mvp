@@ -187,6 +187,22 @@ class BookingBlindCase(BookingToolsTestCase):
 		"""Only allowed in a refused response (a successful one with any of them is a read of the record)."""
 		return [b["event"], b["appointment"], b["todo"], *b["communications"]]
 
+	def requested_names(self, b: dict[str, Any], path: str, kwargs: dict[str, Any]) -> list[str]:
+		"""The record names the probe itself put in its request (path, query or body)."""
+		request = path + json.dumps(kwargs, default=str)
+		return [name for name in self.readable(b) if name and name in request]
+
+	@staticmethod
+	def without_echo(text: str, names: list[str]) -> str:
+		"""Caller-echo rationale: a refusal may repeat the document name the caller asked for (Frappe's
+		``_error_message`` says "... on Appointment <name> ..."), and that name is the caller's own input, not a
+		disclosure. Only those exact names are removed; the customer name anywhere else, or in any other message,
+		still fails the secret scan. A successful read of a record still fails the ``readable`` check on the full text."""
+		for name in names:
+			for form in {name, json.dumps(name)[1:-1]}:
+				text = text.replace(form, "")
+		return text
+
 	def probes(self, b: dict[str, Any]) -> list[Probe]:
 		fields = j(["*"])
 		event, appointment, communication = b["event"], b["appointment"], b["communications"][0]
@@ -351,8 +367,9 @@ class TestBookingBlindPrincipals(BookingBlindCase):
 						text = frappe.as_json(response.body)
 						# 403 is the refusal; 200 must be an empty answer. Any other status is a malformed probe.
 						self.assertIn(response.status, (200, 403), (label, response.body))
+						scan = self.without_echo(text, self.requested_names(b, path, kwargs))
 						for secret in secrets:
-							self.assertNotIn(secret, text, (label, response.status))
+							self.assertNotIn(secret, scan, (label, response.status))
 						if counts:
 							self.assertTrue(
 								response.status == 403 or response.body.get("message") == 0,
