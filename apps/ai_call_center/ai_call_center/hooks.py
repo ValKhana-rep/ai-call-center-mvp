@@ -99,7 +99,7 @@ has_permission = {
 	],
 	"Comment": "ai_call_center.ticket_guard.comment_has_permission",
 	"Appointment": "ai_call_center.booking_guard.appointment_has_permission",
-	# R1: the Event and ToDo a booking creates are not readable by AI principals.
+	# R1: the Event and ToDo a booking creates are not readable by AI principals (F-EVT: nor by Nod-only ones).
 	"Event": "ai_call_center.booking_guard.ai_blind_has_permission",
 	"Event Participants": "ai_call_center.booking_guard.ai_blind_has_permission",
 	# ToDo carries both guards (KB-TKT assignment protection, BOOK-03 AI-blind); Frappe ANDs them.
@@ -232,8 +232,12 @@ doc_events = {
 	"Event": {"before_insert": "ai_call_center.booking_guard.event_before_insert"},
 	# Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): the share
 	# Frappe's assign_to creates for an assignee without read is refused for Nod-only supervisors.
+	# F-EVT: a share of a booking record to a booking-blind principal (or to everyone) is refused at creation.
 	"DocShare": {
-		"validate": "ai_call_center.nod_access.refuse_assignment_share",
+		"validate": [
+			"ai_call_center.nod_access.refuse_assignment_share",
+			"ai_call_center.booking_guard.refuse_booking_share",
+		],
 	},
 }
 

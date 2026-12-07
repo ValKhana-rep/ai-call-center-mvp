@@ -36,6 +36,7 @@ from ai_call_center.boundary import (
 	is_ai_role_holder,
 	record_denial,
 )
+from ai_call_center.booking_guard import is_booking_blind
 
 
 def _assign_args(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -92,13 +93,16 @@ def _guard(
 	return frappe.whitelist(methods=list(methods) if methods else None)(wrapper)
 
 
-def _refuse_ai_principals(name: str, original: Callable[..., Any]):
-	"""As :func:`_guard`, but refuses (403) every AI role holder whatever the target. Used for ``get_first_ticket``
-	(helpdesk onboarding leaks ticket existence) and ``get_events`` (the calendar reads Public ``Event`` rows with
-	raw SQL, bypassing ``permission_query_conditions``)."""
+def _refuse_ai_principals(
+	name: str, original: Callable[..., Any], refused: Callable[[str], bool] = is_ai_role_holder
+):
+	"""As :func:`_guard`, but refuses (403) every principal ``refused`` names whatever the target. Used for
+	``get_first_ticket`` (helpdesk onboarding leaks ticket existence; AI role holders) and ``get_events`` (the
+	calendar reads Public ``Event`` rows with raw SQL, bypassing ``permission_query_conditions``; booking-blind
+	principals, F-EVT)."""
 
 	def wrapper(**kwargs: Any) -> Any:
-		if is_ai_role_holder(frappe.session.user):
+		if refused(frappe.session.user):
 			raise frappe.PermissionError("This endpoint is not available to AI principals.")
 		return frappe.call(original, **kwargs)
 
@@ -154,14 +158,15 @@ get_password = _guard(
 get_first_ticket = _refuse_ai_principals("get_first_ticket", onboarding.get_first_ticket)
 
 
-get_events = _refuse_ai_principals("get_events", event.get_events)
+get_events = _refuse_ai_principals("get_events", event.get_events, is_booking_blind)
 
 
 def get_todays_events(as_list: bool = False) -> Any:
 	"""The Desk notification counter of ``Event`` (``frappe.core.notifications.get_todays_events``) calls the
-	native ``get_events`` in Python, past the whitelisted-method override above; AI role holders get no count
-	and no rows (G3). Everyone else gets the native answer."""
-	if is_ai_role_holder(frappe.session.user):
+	native ``get_events`` in Python, past the whitelisted-method override above; booking-blind principals (AI
+	role holders, and Nod-only principals since F-EVT) get no count and no rows (G3). Everyone else gets the
+	native answer."""
+	if is_booking_blind(frappe.session.user):
 		return [] if as_list else 0
 	return notifications.get_todays_events(as_list=as_list)
 
