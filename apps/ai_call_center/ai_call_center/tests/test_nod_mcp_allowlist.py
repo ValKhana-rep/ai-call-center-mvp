@@ -12,6 +12,7 @@ Frappe 16.56.0 is pinned by :func:`test_frappe_pins`; the ``frappe`` sources rea
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 from typing import Any
@@ -19,12 +20,13 @@ from unittest.mock import patch
 
 import frappe
 from frappe.installer import update_site_config
+from frappe.mcp import protocol
 from frappe.mcp.tools import methods as mcp_methods
 from frappe.mcp.tools import registry
 from frappe.utils import add_to_date, now_datetime
 
-from ai_call_center import boundary, nod_access, nod_mcp, staff_sessions
-from ai_call_center.boundary import AI_RECEPTIONIST
+from ai_call_center import boundary, management, nod_access, nod_mcp, staff_sessions
+from ai_call_center.boundary import AI_RECEPTIONIST, InProgress
 from ai_call_center.tests.support import Principal, http, unique
 from ai_call_center.tests.test_nod02c_management import ManagementTestCase
 
@@ -39,9 +41,9 @@ APPROVE_ACTION = "ai_call_center.api.management.approve_action"
 QUERY_REPORT = "frappe.desk.query_report.run"
 PING = "ai_call_center.api.ping"
 MCP_TOOLS = (
-	"search_doctype",
+	"search_doctypes",
 	"get_doctype_schema",
-	"search_method",
+	"search_methods",
 	"get_method_schema",
 	"list_document_methods",
 	"list_documents",
@@ -141,7 +143,10 @@ class NodMcpCase(ManagementTestCase):
 		return response.body["result"]["content"][0]["text"]
 
 	def proposal_id(self, response: Any) -> str:
+		"""A successful ``call_method`` result: ``structuredContent`` is ``{"result": <the method's Outcome>}`` (Frappe's
+		``tools.success_result``); a tool error (``isError``) has no structuredContent, so it is asserted first."""
 		self.assertEqual(response.status, 200, response.body)
+		self.assertFalse(response.body["result"].get("isError"), response.body)
 		return response.body["result"]["structuredContent"]["result"]["data"]["proposal_id"]
 
 	def refusal_row(self, corr: str, *, actor: str, reason: str, **extra: Any) -> Any:
@@ -253,12 +258,89 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		self.assertEqual(response.status, 403, response.body)
 		self.refusal_row(corr, actor=desk_principal.user, reason="cookie_and_bearer")
 
+	def test_server_discover_and_the_trailing_slash_path(self) -> None:
+		"""NB-2: ``server/discover`` answers under the LATEST protocol version; ``/api/v2/mcp/`` is the same route."""
+		principal = self.manager("discover")
+		headers = {**self.bearer(principal), "MCP-Protocol-Version": protocol.LATEST_VERSION}
+		response, corr = self.mcp(headers, rpc("server/discover"))
+		self.assertEqual(response.status, 200, response.body)
+		self.assertIn("result", response.body)
+		self.no_rows(corr)
+		response, corr = self.mcp(self.bearer(principal), rpc("ping"), path=f"{MCP}/")
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(response.body["result"], {})
+		self.no_rows(corr)
+
+	def test_json_rpc_batch_is_refused_as_invalid_body(self) -> None:
+		"""NB-2: a JSON-RPC batch (an array body) is refused before dispatch: 400 ``invalid_body``."""
+		principal = self.manager("batch")
+		raw = json.dumps([rpc("ping"), rpc("tools/list", req_id=2)])
+		response, corr = self.mcp(self.bearer(principal), None, raw=raw)
+		self.assertEqual(response.status, 400, response.body)
+		self.refusal_row(corr, actor=principal.user, reason="invalid_body")
+
+	def test_body_session_id_with_a_junk_bearer_is_refused(self) -> None:
+		"""O-M1: a ``sid`` in the JSON body (Frappe pops it and resumes that Desk session) with a junk bearer is refused as
+		``credential_not_oauth``: the bearer must be the session user's live OAuth grant. The same body with a valid
+		bearer of that user is refused as ``cookie_and_bearer``."""
+		desk_principal, desk = self.desk("omone", [SUPERVISOR])
+		body = {
+			**rpc("ping"),
+			"sid": desk["Cookie"].split("=", 1)[1],
+			"csrf_token": desk["X-Frappe-CSRF-Token"],
+		}
+		junk = {"Authorization": f"Bearer {unique('junk')}"}
+		response, corr = self.mcp(junk, body)
+		self.assertEqual(response.status, 403, response.body)
+		self.refusal_row(corr, actor=desk_principal.user, reason="credential_not_oauth")
+		response, corr = self.mcp(self.bearer(desk_principal), body)
+		self.assertEqual(response.status, 403, response.body)
+		self.refusal_row(corr, actor=desk_principal.user, reason="cookie_and_bearer")
+
+	def test_revocation_keeps_the_token_revoked_and_invalidates_the_codes(self) -> None:
+		"""O-L4: revocation sets the bearer row to ``Revoked`` (the row remains) and the user's valid authorization code
+		to ``Invalid``; the revoked token then authenticates nothing."""
+		principal = self.manager("o-l4")
+		headers = self.bearer(principal)
+		token = headers["Authorization"].split(" ", 1)[1]
+		client = self.tokens[-1][1]
+		code = unique("code")
+		frappe.get_doc(
+			{
+				"doctype": "OAuth Authorization Code",
+				"client": client,
+				"user": principal.user,
+				"authorization_code": code,
+				"expiration_time": add_to_date(now_datetime(), minutes=5),
+				"validity": "Valid",
+				"scopes": "all openid",
+				"redirect_uri_bound_to_authorization_code": "http://localhost/callback",
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.addCleanup(self._drop_code, code)
+		staff_sessions.revoke_user_sessions(principal.user, reason="test_o_l4")
+		frappe.db.rollback()
+		bearer = frappe.db.get_value("OAuth Bearer Token", token, ["status"], as_dict=True)
+		self.assertIsNotNone(bearer)  # the row remains
+		self.assertEqual(bearer.status, "Revoked")
+		validity = frappe.db.get_value("OAuth Authorization Code", {"authorization_code": code}, "validity")
+		self.assertEqual(validity, "Invalid")
+		response, _ = self.mcp(headers, rpc("ping"))
+		self.assertEqual(response.status, 401, response.body)
+
+	@staticmethod
+	def _drop_code(code: str) -> None:
+		frappe.db.rollback()
+		frappe.db.delete("OAuth Authorization Code", {"authorization_code": code})
+		frappe.db.commit()
+
 	def test_oauth_token_is_revoked_by_revoke_user_sessions(self) -> None:
 		principal = self.manager("revoke")
 		headers = self.bearer(principal)
 		response, _ = self.mcp(headers, rpc("ping"))
 		self.assertEqual(response.status, 200, response.body)
-		self.assertEqual(response.body["result"]["structuredContent"]["result"], "pong")
+		self.assertEqual(response.body["result"], {})  # the native ping result (MCP: an empty result object)
 		staff_sessions.revoke_user_sessions(principal.user, reason="test_oauth_revocation")
 		response, _ = self.mcp(headers, rpc("ping"))
 		self.assertEqual(response.status, 401, response.body)
@@ -311,6 +393,18 @@ class TestToolsAndTargets(NodMcpCase):
 			self.assertIn(
 				'"tool": null', row.details, tool
 			)  # any other tool is recorded as None, never echoed
+
+	def test_malformed_args_on_a_covered_call_are_still_audited(self) -> None:
+		"""O-N2: a covered ``tools/call`` whose ``args`` is not an object is still classified by the boundary and audited
+		(the boundary's own row, for a principal the gate does not handle)."""
+		plain = self.residue.user("o-n2", [], keys=False)
+		body = rpc(
+			"tools/call", {"name": "call_method", "arguments": {"method": TICKET_DETAIL, "args": "bad"}}
+		)
+		_response, corr = self.mcp(self.bearer(plain), body)
+		rows = self.residue.audit_by_correlation(corr)
+		self.assertTrue(rows, "a malformed covered call must leave an audit row")
+		self.assertEqual(rows[0].action, TICKET_DETAIL)
 
 	def test_approve_action_is_refused_for_every_nod_role(self) -> None:
 		for role in NOD_ROLES:
@@ -435,9 +529,14 @@ class TestToolsAndTargets(NodMcpCase):
 
 class TestIdempotencyAndProposals(NodMcpCase):
 	def request_body(
-		self, ticket: str, *, key: str | None, reason: str = "Synthetic workload balancing"
+		self,
+		ticket: str,
+		*,
+		key: str | None,
+		reason: str = "Synthetic workload balancing",
+		assignee: str | None = None,
 	) -> dict:
-		assignee = self.agent(unique("assignee"))
+		assignee = assignee or self.agent(unique("assignee"))
 		return call_method(
 			REQUEST_ACTION,
 			{
@@ -468,12 +567,18 @@ class TestIdempotencyAndProposals(NodMcpCase):
 		ticket = self.ticket()
 		headers = self.bearer(principal)
 		key = unique("key")
-		proposal = self.proposal_id(self.mcp(headers, self.request_body(ticket, key=key))[0])
-		replay, _ = self.mcp(headers, self.request_body(ticket, key=key))
+		assignee = self.agent(unique("assignee"))
+		body = self.request_body(ticket, key=key, assignee=assignee)
+		proposal = self.proposal_id(self.mcp(headers, body)[0])
+		replay, _ = self.mcp(headers, body)  # the identical body (same assignee): a replay
 		self.assertEqual(self.proposal_id(replay), proposal)
 		self.assertEqual(self.proposals_of(principal.user), 1)  # the replay wrote nothing
+		# The conflict changes only the reason; everything else is the same body.
 		conflict, corr = self.mcp(
-			headers, self.request_body(ticket, key=key, reason="A different reason for the same key")
+			headers,
+			self.request_body(
+				ticket, key=key, reason="A different reason for the same key", assignee=assignee
+			),
 		)
 		self.assertEqual(self.tool_text(conflict), "request_mismatch")
 		self.assertEqual(self.proposals_of(principal.user), 1)
@@ -499,6 +604,34 @@ class TestIdempotencyAndProposals(NodMcpCase):
 		response, _ = self.mcp(headers, self.request_body(ticket, key=unique("key"), reason="sixth"))
 		self.assertEqual(self.tool_text(response), "proposal_cap_reached")
 		self.assertEqual(self.proposals_of(principal.user), 5)
+
+	def test_cap_count_is_read_under_the_requester_lock(self) -> None:
+		"""S2: the requester's User row is locked (``FOR UPDATE``) before the open-proposal count, and the count is a
+		locking current read (``LOCK IN SHARE MODE``). A two-thread race is not run (the WSGI worker and the test share
+		no transaction here); the lock statement and the current-read count are asserted in process instead."""
+		user = self.residue.user("s2lock", [SUPERVISOR], keys=False).user
+		issued: list[str] = []
+		real_sql = frappe.db.sql
+
+		def spy(query: Any, *args: Any, **kwargs: Any) -> Any:
+			issued.append(" ".join(str(query).split()))
+			return real_sql(query, *args, **kwargs)
+
+		with patch.object(frappe.db, "sql", side_effect=spy):
+			management._lock_requester(user)
+			self.assertEqual(management._open_proposal_count(user), 0)
+		self.assertEqual(len(issued), 2, issued)
+		self.assertIn("FROM `tabUser` WHERE name = %s FOR UPDATE", issued[0])
+		self.assertIn("COUNT(*)", issued[1])
+		self.assertIn("LOCK IN SHARE MODE", issued[1])
+
+	def test_lock_contention_is_the_in_progress_refusal(self) -> None:
+		"""S2: a lock wait or deadlock on the requester lock maps to the existing in-progress error (409)."""
+		user = self.residue.user("s2busy", [SUPERVISOR], keys=False).user
+		with patch.object(frappe.db, "sql", side_effect=frappe.QueryDeadlockError("deadlock")):
+			with self.assertRaises(InProgress) as raised:
+				management._lock_requester(user)
+		self.assertEqual(raised.exception.reason, "proposal_busy")
 
 	def test_execute_action_requires_the_key_too(self) -> None:
 		principal = self.manager("execkey")
@@ -526,10 +659,22 @@ class TestReports(NodMcpCase):
 		self.assertIn('"report": "AI Operations KPIs"', row.details)
 
 	def test_manager_report_with_allowed_filters_passes_the_gate(self) -> None:
+		"""NB-1/O-N4: an authorized report run is a success (200, no isError) and writes no refusal row."""
 		manager = self.residue.user("kpi-mgr", [MANAGER], keys=False)
-		_response, corr = self.report(manager, "AI Operations KPIs", {"from_date": "2026-12-01"})
-		rows = self.residue.audit_by_correlation(corr)
-		self.assertFalse([r for r in rows if r.action == "mcp_tool_refused" and r.reason != "native_refused"])
+		response, corr = self.report(manager, "AI Operations KPIs", {"from_date": "2026-12-01"})
+		self.assertEqual(response.status, 200, response.body)
+		self.assertFalse(response.body["result"].get("isError"), response.body)
+		self.no_rows(corr)
+
+	def test_supervisor_reads_the_team_queue_for_its_own_team(self) -> None:
+		"""O-N4: the own-team AI Team Queue is an authorized success for the supervisor (the control for E2E-17)."""
+		supervisor = self.manager("queue-sup")
+		ticket = self.ticket()
+		response, corr = self.report(supervisor, "AI Team Queue", {"status_category": "Open"})
+		self.assertEqual(response.status, 200, response.body)
+		self.assertFalse(response.body["result"].get("isError"), response.body)
+		self.assertIn(ticket, json.dumps(response.body))  # the supervisor's own-team ticket is in the queue
+		self.no_rows(corr)
 
 	def test_filter_allowlist_refuses_everything_else(self) -> None:
 		supervisor = self.manager("filters")
@@ -553,7 +698,32 @@ class TestReports(NodMcpCase):
 		for args, reason in cases:
 			response, corr = self.mcp(self.bearer(supervisor), call_method(QUERY_REPORT, args))
 			self.assertEqual(self.envelope(response)["reason"], reason, args)
-			self.refusal_row(corr, actor=supervisor.user, reason=reason)
+			row = self.refusal_row(corr, actor=supervisor.user, reason=reason)
+			if reason.startswith("report_filter_"):
+				# NB-3: a filter refusal names the (allowlisted) report, never the filter value.
+				self.assertIn('"report": "AI Team Queue"', row.details, reason)
+				self.assertNotIn("Customer Ledger", row.details, reason)
+
+	def test_native_exception_text_never_reaches_the_client(self) -> None:
+		"""S5/O-L1: an exception raised inside an authorized report run is audited as ``native_refused``, and the client
+		gets the compact ACC envelope, never the raw exception text (HTTP 200 and the JSON-RPC framing are kept)."""
+		from frappe.desk import query_report
+
+		manager = self.residue.user("s5-mgr", [MANAGER], keys=False)
+
+		@functools.wraps(query_report.run)
+		def failing(*args: Any, **kwargs: Any) -> Any:
+			raise RuntimeError("secret_db_detail")
+
+		with patch.object(query_report, "run", new=failing):
+			response, corr = self.report(manager, "AI Operations KPIs", {"from_date": "2026-12-01"})
+		self.assertEqual(response.status, 200, response.body)
+		self.assertTrue(response.body["result"]["isError"], response.body)
+		self.assertNotIn("secret_db_detail", json.dumps(response.body))
+		self.assertEqual(response.body["jsonrpc"], "2.0")
+		envelope = json.loads(response.body["result"]["content"][0]["text"])
+		self.assertEqual(envelope["reason"], "native_refused")
+		self.refusal_row(corr, actor=manager.user, reason="native_refused", result_code="forbidden")
 
 	def test_allowlisted_report_filters_are_literal(self) -> None:
 		self.assertEqual(
@@ -573,9 +743,9 @@ class TestPins(NodMcpCase):
 		self.assertEqual(
 			[tool.name for tool in registry()],
 			[
-				"search_doctype",
+				"search_doctypes",
 				"get_doctype_schema",
-				"search_method",
+				"search_methods",
 				"get_method_schema",
 				"list_document_methods",
 				"list_documents",
@@ -619,3 +789,17 @@ class TestPins(NodMcpCase):
 	def test_ai_roles_and_the_targets_are_disjoint(self) -> None:
 		self.assertFalse(boundary.AI_ROLES & set(NOD_ROLES))
 		self.assertNotIn(APPROVE_ACTION, nod_mcp.TARGETS)
+
+	def test_prepared_report_is_off_for_the_mis_reports(self) -> None:
+		"""O-L5: the three allowlisted reports run synchronously. Turning prepared reports on is a trusted admin action
+		and must change this pin on purpose (docs/12 §2.5)."""
+		for name in nod_mcp.REPORT_FILTERS:
+			self.assertEqual(frappe.db.get_value("Report", name, "prepared_report"), 0, name)
+
+	def test_non_report_targets_are_not_session_bound(self) -> None:
+		"""O-N1: the gate refuses a session-bound method before authorization; the allowlisted AI methods are not
+		session-bound, so the refusal never applies to them."""
+		for target in (TICKET_DETAIL, REQUEST_ACTION, EXECUTE_ACTION):
+			spec = boundary.REGISTRY.get(frappe.get_attr(target))
+			self.assertIsNotNone(spec, target)
+			self.assertIsNone(spec.session, target)

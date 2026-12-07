@@ -91,12 +91,21 @@ def _clear_all_sessions(user: str) -> int:
 
 
 def _revoke_oauth_tokens(user: str) -> int:
-	"""Delete the user's OAuth bearer tokens (council 2026-12-07): they authenticate the Nod MCP path, and
-	``clear_sessions`` does not reach them. Counted with the sessions (``sessions_revoked``)."""
-	count = frappe.db.count("OAuth Bearer Token", {"user": user})
-	if count:
-		frappe.db.delete("OAuth Bearer Token", {"user": user})
-	return count
+	"""Revoke the user's OAuth grants (council 2026-12-07, O-L4): active bearer tokens are set ``Revoked`` (the rows are
+	kept, so the revocation is auditable; they authenticate the Nod MCP path, which ``clear_sessions`` does not reach),
+	and the user's valid authorization codes are set ``Invalid`` so they cannot be exchanged. Returns the number of
+	bearer tokens revoked (counted with the sessions as ``sessions_revoked``)."""
+	bearer_tokens = frappe.get_all(
+		"OAuth Bearer Token", filters={"user": user, "status": "Active"}, pluck="name"
+	)
+	for name in bearer_tokens:
+		frappe.db.set_value("OAuth Bearer Token", name, "status", "Revoked")
+	codes = frappe.get_all(
+		"OAuth Authorization Code", filters={"user": user, "validity": "Valid"}, pluck="name"
+	)
+	for name in codes:
+		frappe.db.set_value("OAuth Authorization Code", name, "validity", "Invalid")
+	return len(bearer_tokens)
 
 
 def _revoke_api_key(user: str) -> bool:

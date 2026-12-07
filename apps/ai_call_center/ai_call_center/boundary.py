@@ -422,12 +422,13 @@ class McpCall:
 	rpc_method: str
 	tool: str
 	target: str
-	args: dict[str, Any]
+	args: Any  # not validated here (council O-N2): a covered call with malformed args is still classified and audited
 
 
 def mcp_call(form_dict: Any) -> McpCall | None:
 	"""Parse the JSON-RPC body (``form_dict``, parsed once by Frappe) into one :class:`McpCall`, or None when it
-	is not a ``tools/call``. Fails closed (None) on any type mismatch."""
+	is not a ``tools/call`` naming a method. Fails closed (None) on any type mismatch of the parts it reads; the
+	``args`` value is returned as sent (the method's own validation and nod_mcp's dict check decide it)."""
 	if not isinstance(form_dict, dict) or not isinstance(form_dict.get("method"), str):
 		return None
 	if form_dict["method"] != "tools/call":
@@ -439,10 +440,9 @@ def mcp_call(form_dict: Any) -> McpCall | None:
 	if not isinstance(arguments, dict):
 		return None
 	target = arguments.get("method")
-	args = arguments.get("args", {})
-	if not isinstance(target, str) or len(target) > 512 or not isinstance(args, dict):
+	if not isinstance(target, str) or len(target) > 512:
 		return None
-	return McpCall(form_dict["method"], params["name"], target, args)
+	return McpCall(form_dict["method"], params["name"], target, arguments.get("args", {}))
 
 
 def _mcp_target(form_dict: Any) -> str | None:
@@ -1227,6 +1227,9 @@ def _after_request(response: Any, request: Any) -> None:
 		req.error = NodMcpRefusal(
 			"native_refused", code="forbidden", status=403, correlation_id=req.correlation_id
 		)
+		# council S5/O-L1: the tool text may be raw framework or database exception text; the client gets only the
+		# compact ACC envelope (HTTP 200 and the JSON-RPC framing are kept).
+		_envelope_tool_result(response, req.error)
 	if response.status_code < 400 and req.error is None:
 		return
 	if req.error is None and response.status_code >= 500 and response.status_code != 503:
@@ -1275,6 +1278,23 @@ def _native_tool_refused(response: Any) -> bool:
 		return False
 	result = body.get("result") if isinstance(body, dict) else None
 	return isinstance(result, dict) and result.get("isError") is True
+
+
+def _envelope_tool_result(response: Any, error: BoundaryError) -> None:
+	"""Replace an ``isError`` tool result's content with the compact ACC envelope (council S5/O-L1). The JSON-RPC id and
+	``jsonrpc`` members are kept; ``structuredContent`` and every other result member are dropped (they may carry the
+	raw exception). Best effort: a body that is not a JSON-RPC result is left as the transport sent it."""
+	try:
+		body = json.loads(response.get_data(as_text=True) or "null")
+	except ValueError, TypeError:
+		return
+	if not isinstance(body, dict) or not isinstance(body.get("result"), dict):
+		return
+	body["result"] = {
+		"content": [{"type": "text", "text": error.envelope()}],
+		"isError": True,
+	}
+	response.set_data(json.dumps(body))
 
 
 def _mcp_refusal(status: int) -> BoundaryError:

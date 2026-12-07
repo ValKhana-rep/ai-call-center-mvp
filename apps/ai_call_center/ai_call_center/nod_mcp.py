@@ -35,6 +35,7 @@ from frappe.mcp import protocol
 from frappe.mcp.protocol import McpError
 from frappe.mcp.transport import RequestContext
 from frappe.rate_limiter import rate_limit
+from frappe.utils import now_datetime
 
 from ai_call_center import boundary, journal, nod_access
 from ai_call_center.boundary import AIRequest, BoundaryError, NodMcpRefusal
@@ -163,11 +164,13 @@ def _refuse(
 	target: str | None = None,
 	throttle: bool = False,
 	tool: str | None = None,
+	report: str | None = None,
 ) -> NoReturn:
 	"""Refuse the request. A refused ``tools/call`` is an ``isError`` tool result (HTTP 200) carrying the ACC envelope;
 	any other refusal, and a 429, is a JSON-RPC error with the given status. The audit row is written by
 	``boundary.after_request`` from the refusal recorded on the request state. ``tool`` is recorded only when it is
-	the ``call_method`` tool (callers pass it after the tool name check); any other refused tool records None."""
+	the ``call_method`` tool (callers pass it after the tool name check); any other refused tool records None.
+	``report`` is recorded only when it is an allowlisted report name (never a filter value)."""
 	ctx: RequestContext = frappe.local.mcp_request
 	req = _request_state(user or frappe.session.user or "Guest", target)
 	req.extra = {
@@ -175,6 +178,8 @@ def _refuse(
 		"target": _label(target) if target else None,
 		"refusal": reason,
 	}
+	if report in REPORT_FILTERS:
+		req.extra["report"] = report
 	error = NodMcpRefusal(
 		reason, code=code, status=status, correlation_id=req.correlation_id, throttle=throttle
 	)
@@ -241,12 +246,20 @@ def _validate_report(args: dict[str, Any]) -> str:
 		_refuse_call("report_not_allowed", target=QUERY_REPORT)
 	filters = args.get("filters", {})
 	if not isinstance(filters, dict):
-		_refuse_call("report_filter_invalid", code="invalid_request", status=400, target=QUERY_REPORT)
+		_refuse_call(
+			"report_filter_invalid", code="invalid_request", status=400, target=QUERY_REPORT, report=report
+		)
 	if set(filters) - REPORT_FILTERS[report]:
-		_refuse_call("report_filter_not_allowed", target=QUERY_REPORT)
+		_refuse_call("report_filter_not_allowed", target=QUERY_REPORT, report=report)
 	for value in filters.values():
 		if value is not None and not isinstance(value, str | int | float | bool):
-			_refuse_call("report_filter_value_type", code="invalid_request", status=400, target=QUERY_REPORT)
+			_refuse_call(
+				"report_filter_value_type",
+				code="invalid_request",
+				status=400,
+				target=QUERY_REPORT,
+				report=report,
+			)
 	return report
 
 
@@ -275,6 +288,30 @@ def gate() -> None:
 		_refuse("gate_error", user=user)
 
 
+def _oauth_grant_holds(token: str, user: str) -> bool:
+	"""Whether ``token`` is an active OAuth bearer grant of ``user``: a row for this token, held by the session user,
+	status Active, not yet expired. The token value is never logged or recorded."""
+	row = frappe.db.get_value(
+		"OAuth Bearer Token", token, ["user", "status", "expiration_time"], as_dict=True
+	)
+	if not row or row.user != user or row.status != "Active" or not row.expiration_time:
+		return False
+	return now_datetime() < row.expiration_time
+
+
+def _sid_supplied() -> bool:
+	"""Whether the request carries a session ``sid`` in the cookie, the query string, the form or the JSON body. Frappe's
+	``Session`` pops a body or form ``sid`` before the gate runs, so the raw request is inspected."""
+	request = frappe.request
+	if "sid" in request.cookies or "sid" in request.args or "sid" in request.form:
+		return True
+	try:
+		body = json.loads(request.get_data() or b"null")
+	except ValueError, UnicodeDecodeError:
+		return False
+	return isinstance(body, dict) and "sid" in body
+
+
 def _gate(user: str, roles: set[str]) -> None:
 	try:
 		_count_nod_mcp_request()  # every attempt, allowed or refused
@@ -293,7 +330,11 @@ def _gate(user: str, roles: set[str]) -> None:
 	authorization = frappe.get_request_header("Authorization", "").split(" ")
 	if not (len(authorization) == 2 and authorization[0].lower() == "bearer"):
 		_refuse("credential_not_oauth", user=user)
-	if "sid" in frappe.request.cookies:
+	# council O-M1: a session sid (body or form, not only the cookie) with a junk bearer resumed a Desk session, and
+	# the junk bearer then passed as "a bearer". The bearer must be this user's live OAuth grant.
+	if not _oauth_grant_holds(authorization[1], user):
+		_refuse("credential_not_oauth", user=user)
+	if _sid_supplied():
 		_refuse("cookie_and_bearer", user=user)
 	if frappe.request.method != "POST":
 		_refuse("method_not_allowed", user=user, status=405)
@@ -358,6 +399,10 @@ def _authorize_call(user: str, payload: dict[str, Any]) -> None:
 		_refuse_call("verb_drift", user=user, code="method_not_allowed", status=405, target=target)
 	if verb != row.verb or (spec is None) != row.report:
 		_refuse_call("verb_drift", user=user, code="method_not_allowed", status=405, target=target)
+	# A session-bound method is never reached over MCP: its session binding would run outside the boundary's own
+	# request path (council 2026-12-07, O-N1). Checked before boundary.authorize.
+	if spec is not None and spec.session is not None:
+		_refuse_call("session_bound_not_allowed", user=user, target=target)
 
 	enabled, held = boundary._user_state(user, False)
 	if not enabled:

@@ -599,6 +599,30 @@ def _lock_proposal(name: str) -> Any:
 	return rows[0] if rows else None
 
 
+def _lock_requester(user: str) -> None:
+	"""Row lock on the requester's User row (council S2): a second request by the same requester waits here until the
+	first commits, so the open-proposal count below cannot be read stale by two concurrent inserts. Lock contention or
+	a deadlock -> 409 in progress (the repo's BUSY_ERRORS mapping, as for the proposal lock)."""
+	try:
+		frappe.db.sql("SELECT name FROM `tabUser` WHERE name = %s FOR UPDATE", (user,))
+	except Exception as exc:
+		if _busy(exc):
+			raise InProgress("proposal_busy") from None
+		raise
+
+
+def _open_proposal_count(user: str) -> int:
+	"""Open proposals of ``user`` read with a locking read (``LOCK IN SHARE MODE``: the latest committed rows, not a
+	snapshot from before the requester lock was taken)."""
+	statuses = list(OPEN_STATUSES)
+	placeholders = ", ".join(["%s"] * len(statuses))
+	rows = frappe.db.sql(
+		f"SELECT COUNT(*) FROM `tab{PROPOSAL}` WHERE principal_id = %s AND status IN ({placeholders}) LOCK IN SHARE MODE",
+		(user, *statuses),
+	)
+	return int(rows[0][0]) if rows else 0
+
+
 def _update_proposal(name: str, values: dict[str, Any]) -> None:
 	doc = frappe.get_doc(PROPOSAL, name)
 	doc.update(values)
@@ -641,8 +665,10 @@ def request_action(
 		if not _same_version(expected_version, ticket.modified):
 			raise VersionConflict("version_mismatch")
 		_check_action(action, args, ticket, user)
-		open_count = frappe.db.count(PROPOSAL, {"principal_id": user, "status": ["in", list(OPEN_STATUSES)]})
-		if open_count >= OPEN_PROPOSAL_CAP:
+		_lock_requester(
+			user
+		)  # council S2: concurrent requests by one requester serialize on the cap count below
+		if _open_proposal_count(user) >= OPEN_PROPOSAL_CAP:
 			raise ProposalCapReached("proposal_cap_reached")
 		fingerprint = ticket_assignment_fingerprint(action, ticket)
 		now = _now()
