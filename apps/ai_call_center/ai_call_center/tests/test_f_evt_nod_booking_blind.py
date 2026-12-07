@@ -567,6 +567,31 @@ class TestBlindBookingShares(BookingBlindCase):
 		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": self.calendar.user}), 0)
 		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": self.staff.user}), 1)
 
+	def test_deleting_the_staff_role_row_makes_a_nod_user_blind_and_purges_its_booking_share(self) -> None:
+		"""S2 (round 2): ``Has Role`` on_trash runs before the row is deleted, so the purge is on after_delete. An
+		admin deleting the user's last staff (permlevel-9 reader) role row leaves a Nod-only user, who must lose the
+		booking shares it held while it was staff; an unaffected staff user keeps its share."""
+		b = self.booking()
+		self.addCleanup(self.drop_shares, b["event"])
+		nod_staff = self.residue.user("fevt-nodstaff", [SUPERVISOR_ROLE, "System Manager"])  # Nod role + staff role
+		self.insert_share("Event", b["event"], user=nod_staff.user)  # held while staff
+		self.insert_share("Event", b["event"], user=self.staff.user)  # unaffected staff user: must survive
+		self.assertFalse(booking_guard.is_booking_blind(nod_staff.user))
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": nod_staff.user}), 1)
+
+		row = frappe.db.get_value(
+			"Has Role",
+			{"parenttype": "User", "parent": nod_staff.user, "role": "System Manager"},
+			"name",
+		)
+		self.assertTrue(row, "the staff Has Role row exists")
+		frappe.delete_doc("Has Role", row, ignore_permissions=True)  # the admin path under test
+		frappe.db.commit()
+
+		self.assertTrue(booking_guard.is_booking_blind(nod_staff.user))
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": nod_staff.user}), 0)
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": self.staff.user}), 1)
+
 	def test_a_role_change_never_raises_even_when_the_share_purge_fails(self) -> None:
 		user = frappe.get_doc("User", self.calendar.user)
 		user.append("roles", {"role": SUPERVISOR_ROLE})

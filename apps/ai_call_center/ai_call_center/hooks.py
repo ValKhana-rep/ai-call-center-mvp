@@ -211,10 +211,10 @@ doc_events = {
 			"ai_call_center.staff_sessions.on_has_role_change",
 			"ai_call_center.booking_guard.on_booking_blind_role_change",
 		],
-		"on_trash": [
-			"ai_call_center.staff_sessions.on_has_role_change",
-			"ai_call_center.booking_guard.on_booking_blind_role_change",
-		],
+		"on_trash": "ai_call_center.staff_sessions.on_has_role_change",
+		# F-EVT (S2): on_trash runs BEFORE the row is deleted (frappe/model/delete_doc.py: on_trash, then
+		# delete_from_table, then after_delete), so the purge must run after the delete to see the new role set.
+		"after_delete": "ai_call_center.booking_guard.on_booking_blind_role_change",
 	},
 	"User Permission": {
 		"after_insert": "ai_call_center.staff_sessions.on_user_permission_change",

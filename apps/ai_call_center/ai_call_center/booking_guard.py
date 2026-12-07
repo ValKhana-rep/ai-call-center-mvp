@@ -265,15 +265,24 @@ def _purge_blind_shares_of(user: str | None) -> int:
 
 
 def on_booking_blind_role_change(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
-	"""Role transition (F-EVT, S2): ``Has Role`` after_insert / on_update / on_trash and ``User`` on_update. A user
-	who has become booking-blind (a Nod record role added, or the last non-staff role removed) loses the shares
-	of the booking records it already held. It never raises: a failure is logged (exception type only) and the
-	role change goes through."""
+	"""Role transition (F-EVT, S2): ``Has Role`` after_insert / on_update / after_delete and ``User`` on_update.
+	A user who has become booking-blind (a Nod record role added, or the last non-staff role removed) loses the
+	shares of the booking records it already held. ``Has Role`` is purged on ``after_delete``, not ``on_trash``:
+	Frappe runs ``on_trash`` before the row is deleted, so the role set would still include the removed role. A
+	row moved to another ``parent`` on ``on_update`` also re-evaluates the former parent. It never raises: a failure
+	is logged (exception type only) and the role change goes through."""
 	try:
-		user = doc.get("parent") if doc.doctype == "Has Role" else doc.get("name")
-		if doc.doctype == "Has Role" and doc.get("parenttype") != "User":
+		if doc.doctype != "Has Role":
+			_purge_blind_shares_of(doc.get("name"))
 			return
-		_purge_blind_shares_of(user)
+		if doc.get("parenttype") != "User":
+			return
+		_purge_blind_shares_of(doc.get("parent"))
+		if method == "on_update":
+			before = doc.get_doc_before_save()
+			former = before.get("parent") if before else None
+			if former and former != doc.get("parent"):
+				_purge_blind_shares_of(former)
 	except Exception as exc:
 		frappe.logger("ai_call_center.booking_guard", allow_site=True).error(
 			f"booking-blind share purge failed: {type(exc).__name__}"
