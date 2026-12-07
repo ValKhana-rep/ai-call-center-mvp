@@ -104,6 +104,17 @@ class VersionConflict(Conflict):
 	code = "version_conflict"
 
 
+class ProposalCapReached(Conflict):
+	"""409: the requester already holds :data:`OPEN_PROPOSAL_CAP` open proposals (council 2026-12-07)."""
+
+	code = "proposal_cap_reached"
+
+
+# Open = not yet decided or approved-but-unexecuted (the statuses ``sweep_proposals`` also treats as open).
+OPEN_PROPOSAL_CAP = 5
+OPEN_STATUSES = ("proposed", "approved")
+
+
 def _now() -> Any:
 	"""Policy clock (proposal/approval expiry); patched by the tests only."""
 	return now_datetime()
@@ -588,6 +599,36 @@ def _lock_proposal(name: str) -> Any:
 	return rows[0] if rows else None
 
 
+def _lock_requester(user: str) -> None:
+	"""Row lock on the requester's User row (council S2): a second request by the same requester waits here until the
+	first commits, so the open-proposal count below cannot be read stale by two concurrent inserts. Lock contention or
+	a deadlock -> 409 in progress (the repo's BUSY_ERRORS mapping, as for the proposal lock)."""
+	try:
+		frappe.db.sql("SELECT name FROM `tabUser` WHERE name = %s FOR UPDATE", (user,))
+	except Exception as exc:
+		if _busy(exc):
+			raise InProgress("proposal_busy") from None
+		raise
+
+
+def _open_proposal_count(user: str) -> int:
+	"""Open proposals of ``user`` read with a locking read (``LOCK IN SHARE MODE``: the latest committed rows, not a
+	snapshot from before the requester lock was taken)."""
+	statuses = list(OPEN_STATUSES)
+	placeholders = ", ".join(["%s"] * len(statuses))
+	try:
+		rows = frappe.db.sql(
+			f"SELECT COUNT(*) FROM `tab{PROPOSAL}` WHERE principal_id = %s AND status IN ({placeholders}) LOCK IN SHARE MODE",
+			(user, *statuses),
+		)
+	except Exception as exc:
+		# The locking read can wait on a gap or row lock as the lock above does: the same busy mapping -> 409.
+		if _busy(exc):
+			raise InProgress("proposal_busy") from None
+		raise
+	return int(rows[0][0]) if rows else 0
+
+
 def _update_proposal(name: str, values: dict[str, Any]) -> None:
 	doc = frappe.get_doc(PROPOSAL, name)
 	doc.update(values)
@@ -630,6 +671,10 @@ def request_action(
 		if not _same_version(expected_version, ticket.modified):
 			raise VersionConflict("version_mismatch")
 		_check_action(action, args, ticket, user)
+		# council S2: concurrent requests by one requester serialize on the cap count below
+		_lock_requester(user)
+		if _open_proposal_count(user) >= OPEN_PROPOSAL_CAP:
+			raise ProposalCapReached("proposal_cap_reached")
 		fingerprint = ticket_assignment_fingerprint(action, ticket)
 		now = _now()
 		expires_at = add_to_date(now, minutes=PROPOSAL_TTL_MINUTES)

@@ -1,0 +1,453 @@
+"""Nod MCP allowlist: the only MCP surface a Nod principal gets (council 2026-12-07, docs/12 §2.5).
+
+Frappe's native MCP endpoint ``/api/v2/mcp`` is open to every Desk user. For a holder of a Nod record role
+(:data:`ai_call_center.nod_access.NOD_RECORD_ROLES`) :func:`gate` replaces that with a default-deny allowlist,
+run by the boundary's ``auth_hooks`` (:func:`ai_call_center.boundary.enforce`) before any dispatch:
+
+* credentials: one OAuth bearer token per person; an API key, a session cookie, or a cookie together with a bearer
+  token is refused;
+* principals: ``Administrator``, the AI service roles, holders of a protected-field role and mixed Nod and
+  ``Agent`` / ``Agent Manager`` holders are refused;
+* rate: a per-user budget (site config ``nod_mcp_rate_limit``, default 60 per minute) counts every attempt;
+* protocol: ``initialize``, ``ping``, ``server/discover`` and ``tools/list`` are allowed, notifications never
+  dispatch; every other protocol method is refused (JSON-RPC error, 403);
+* tools: only ``call_method``, and only for the targets in :data:`TARGETS` (exact effective name, no override or
+  Server Script substitution, the HTTP verb that Frappe will use must equal the pinned one); everything else is
+  refused as an ``isError`` tool result carrying the compact ACC envelope;
+* arguments: keyed targets need a valid ``idempotency_key`` (the arguments are the only place Nod sends one); the
+  three MIS reports accept only the filter keys in :data:`REPORT_FILTERS`; Frappe's own report permission still
+  decides access.
+
+Every refusal writes one ``mcp_tool_refused`` audit row (``boundary.after_request``); an authorized success writes
+none. The AI roles stay refused by :func:`ai_call_center.boundary.decline_non_app_request`.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any, NoReturn
+
+import frappe
+from frappe.mcp import protocol
+from frappe.mcp.protocol import McpError
+from frappe.mcp.transport import RequestContext
+from frappe.rate_limiter import rate_limit
+from frappe.utils import now_datetime
+
+from ai_call_center import boundary, journal, nod_access
+from ai_call_center.boundary import AIRequest, BoundaryError, NodMcpRefusal
+
+TOOL = boundary.MCP_CALL_TOOL  # call_method: the only tool a gated principal may call
+MCP_PATHS = (boundary.MCP_PATH, f"{boundary.MCP_PATH}/")  # Frappe's url map has strict_slashes=False
+ALLOWED_PROTOCOL_METHODS = frozenset({"initialize", "ping", "server/discover", "tools/list"})
+# Holders of these roles are refused in addition to the protected-field rule (council 2026-12-07).
+MIXED_ROLES = frozenset({"Agent", "Agent Manager"})
+DEFAULT_NOD_MCP_RATE_LIMIT = 60  # calls per user per minute (site config ``nod_mcp_rate_limit``)
+RATE_LIMIT_SECONDS = 60
+
+TICKET_DETAIL = "ai_call_center.api.management_read.ticket_detail"
+REQUEST_ACTION = "ai_call_center.api.management.request_action"
+EXECUTE_ACTION = "ai_call_center.api.management.execute_action"
+QUERY_REPORT = "frappe.desk.query_report.run"
+# The MIS reports and the filter keys each accepts (the only ``filters`` keys the gate lets through). Native report
+# permission still decides who may run a report (E2E-17: supervisors stay denied the MIS reports).
+REPORT_FILTERS: dict[str, frozenset[str]] = {
+	"AI Team Queue": frozenset({"status_category", "team", "priority"}),
+	"AI Operations KPIs": frozenset({"from_date", "to_date", "grouping"}),
+	"AI Staffing Suggestion": frozenset({"to_date", "shift_minutes", "target_utilization"}),
+}
+
+
+@dataclass(frozen=True)
+class Target:
+	"""One ``call_method`` target: the HTTP verb Frappe must use for it (pinned), the roles the gate admits, whether
+	its arguments carry an idempotency key, and whether it is a report run (native permissions) or an AI method."""
+
+	verb: str
+	roles: tuple[str, ...]
+	keyed: bool = False
+	report: bool = False
+
+
+TARGETS: dict[str, Target] = {
+	TICKET_DETAIL: Target("GET", (nod_access.SUPERVISOR_ROLE,)),
+	REQUEST_ACTION: Target("POST", (nod_access.SUPERVISOR_ROLE,), keyed=True),
+	EXECUTE_ACTION: Target("POST", (nod_access.SUPERVISOR_ROLE,), keyed=True),
+	QUERY_REPORT: Target("POST", nod_access.NOD_RECORD_ROLES, report=True),
+}
+REPORT_ARGUMENTS = frozenset({"report_name", "filters"})
+# execute_action over MCP is OFF unless the site config flag is truthy (owner/council condition, 2026-12-07). It is
+# enabled only after the dev-test proof that the once-shown approval_id does not persist in Nod transcripts, traces
+# or logs (docs/12 §2.5). Read at request time; reads and request_action are not affected.
+EXECUTE_FLAG = "ai_call_center_nod_mcp_allow_execute"
+EXECUTE_DISABLED = "mcp_execute_disabled"
+
+
+def execute_over_mcp_allowed() -> bool:
+	"""Strict and fail-closed: only True, 1, "1" or "true" enable it; anything else (e.g. "0", "false") does not."""
+	value = frappe.conf.get(EXECUTE_FLAG)
+	if isinstance(value, bool):
+		return value
+	if isinstance(value, int):
+		return value == 1
+	if isinstance(value, str):
+		return value.strip().lower() in ("1", "true")
+	return False
+
+
+# --- rate limit ------------------------------------------------------------------------------------
+
+
+def nod_mcp_rate_limit() -> int:
+	return int(frappe.conf.get("nod_mcp_rate_limit") or DEFAULT_NOD_MCP_RATE_LIMIT)
+
+
+@rate_limit(
+	limit=lambda: nod_mcp_rate_limit(),
+	seconds=RATE_LIMIT_SECONDS,
+	user_based=True,
+	ip_based=False,
+	endpoint="ai_call_center.nod_mcp",
+)
+def _count_nod_mcp_request() -> None:
+	"""Native frappe.rate_limiter counter: one budget per Nod principal across every MCP attempt."""
+
+
+# --- framing -----------------------------------------------------------------------------------------
+
+
+def _label(name: str) -> str:
+	"""A request-chosen name, recorded only when it is an allowlisted name (never the request's own text)."""
+	return name if name in TARGETS or name in boundary.PUBLISHED_METHODS else boundary.UNRESOLVED_METHOD
+
+
+def _set_frame(payload: dict[str, Any] | None) -> None:
+	"""Set ``frappe.local.mcp_request`` before any refusal, so the transport frames it (``error_response``)."""
+	version = frappe.get_request_header("MCP-Protocol-Version") or ""
+	ctx = RequestContext(
+		version=version if version in protocol.SUPPORTED_VERSIONS else protocol.LEGACY_VERSION
+	)
+	if payload is not None:
+		request_id = payload.get("id")
+		if type(request_id) in (str, int):
+			ctx.id = request_id
+		if isinstance(payload.get("method"), str):
+			ctx.method = payload["method"]
+	frappe.local.mcp_request = ctx
+
+
+def _request_state(user: str, target: str | None) -> AIRequest:
+	"""The request's audit state: the boundary's own MCP classification when it exists, else a new one."""
+	req = boundary.current_request()
+	if req is None or req.route != "mcp":
+		req = AIRequest(
+			method=target or "",
+			route="mcp",
+			canonical=False,
+			correlation_id=boundary._correlation_id(),
+			principal=user,
+		)
+		frappe.local.ai_request = req
+	req.principal = user
+	return req
+
+
+def _refuse(
+	reason: str,
+	*,
+	user: str | None = None,
+	code: str = "policy_refused",
+	status: int = 403,
+	target: str | None = None,
+	throttle: bool = False,
+	tool: str | None = None,
+	report: str | None = None,
+) -> NoReturn:
+	"""Refuse the request. A refused ``tools/call`` is an ``isError`` tool result (HTTP 200) carrying the ACC envelope;
+	any other refusal, and a 429, is a JSON-RPC error with the given status. The audit row is written by
+	``boundary.after_request`` from the refusal recorded on the request state. ``tool`` is recorded only when it is
+	the ``call_method`` tool (callers pass it after the tool name check); any other refused tool records None.
+	``report`` is recorded only when it is an allowlisted report name (never a filter value)."""
+	ctx: RequestContext = frappe.local.mcp_request
+	req = _request_state(user or frappe.session.user or "Guest", target)
+	req.extra = {
+		"tool": tool,
+		"target": _label(target) if target else None,
+		"refusal": reason,
+	}
+	if report in REPORT_FILTERS:
+		req.extra["report"] = report
+	error = NodMcpRefusal(
+		reason, code=code, status=status, correlation_id=req.correlation_id, throttle=throttle
+	)
+	req.error = error
+	if ctx.method == "tools/call" and not throttle and status < 500:
+		raise error
+	raise McpError(protocol.INVALID_REQUEST, reason, status=status)
+
+
+# A refusal of a ``call_method`` call: only reached after the tool name check, so the tool is known to be call_method.
+_refuse_call = functools.partial(_refuse, tool=TOOL)
+
+
+# --- body ----------------------------------------------------------------------------------------------
+
+
+class _DuplicateKey(ValueError):
+	"""A JSON object repeats a key. Refused: the boundary and the dispatcher must read the same target."""
+
+
+def _no_duplicate_keys(pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]:
+	result: dict[str, Any] = {}
+	for key, value in pairs:
+		if key in result:
+			raise _DuplicateKey(key)
+		result[key] = value
+	return result
+
+
+def _parse_body() -> dict[str, Any]:
+	try:
+		payload = json.loads(frappe.request.get_data(), object_pairs_hook=_no_duplicate_keys)
+	except _DuplicateKey:
+		_refuse("duplicate_json_key", code="invalid_request", status=400)
+	except ValueError, UnicodeDecodeError:
+		_refuse("invalid_body", code="invalid_request", status=400)
+	if not isinstance(payload, dict):
+		_refuse("invalid_body", code="invalid_request", status=400)
+	return payload
+
+
+# --- verb, target identity ---------------------------------------------------------------------
+
+
+def derived_verb(fn: Any) -> str:
+	"""The HTTP verb Frappe's ``request_method`` (frappe/mcp/tools/methods.py) runs ``fn`` with: GET when the
+	function is whitelisted for GET and not for POST, otherwise the outer POST."""
+	allowed = tuple(frappe.allowed_http_methods_for_whitelisted_func.get(fn, ()))
+	return "GET" if "GET" in allowed and "POST" not in allowed else "POST"
+
+
+def _server_script_names() -> frozenset[str]:
+	from frappe.api import v2
+
+	return frozenset(v2.get_server_script_map().get("_api", {}))
+
+
+def _validate_report(args: dict[str, Any]) -> str:
+	"""Validate a report run's arguments; returns the report name. Refuses anything outside the allowlist."""
+	if set(args) - REPORT_ARGUMENTS:
+		_refuse_call("report_argument_not_allowed", code="invalid_request", status=400, target=QUERY_REPORT)
+	report = args.get("report_name")
+	if not isinstance(report, str) or report not in REPORT_FILTERS:
+		_refuse_call("report_not_allowed", target=QUERY_REPORT)
+	filters = args.get("filters", {})
+	if not isinstance(filters, dict):
+		_refuse_call(
+			"report_filter_invalid", code="invalid_request", status=400, target=QUERY_REPORT, report=report
+		)
+	if set(filters) - REPORT_FILTERS[report]:
+		_refuse_call("report_filter_not_allowed", target=QUERY_REPORT, report=report)
+	for value in filters.values():
+		if value is not None and not isinstance(value, str | int | float | bool):
+			_refuse_call(
+				"report_filter_value_type",
+				code="invalid_request",
+				status=400,
+				target=QUERY_REPORT,
+				report=report,
+			)
+	return report
+
+
+# --- the gate ------------------------------------------------------------------------------------
+
+
+def gate() -> None:
+	"""Run from :func:`ai_call_center.boundary.enforce` on every request. Returns for everything that is not an
+	MCP request of a Nod record role holder (native MCP then applies, unchanged), and for an authorized call.
+	Raises (framed refusal) for everything else."""
+	if not boundary._has_request() or frappe.request.path not in MCP_PATHS:
+		return
+	user = frappe.session.user
+	if not user or user == "Guest":
+		return
+	roles = set(frappe.get_roles(user))
+	if not roles & set(nod_access.NOD_RECORD_ROLES):
+		return
+	_set_frame(None)
+	try:
+		_gate(user, roles)
+	except NodMcpRefusal, McpError:
+		raise
+	except Exception as exc:  # fail closed: a gate that cannot decide refuses (type only, no message: E2E-21)
+		frappe.logger("ai_call_center.nod_mcp").error(f"nod mcp gate failed: {type(exc).__qualname__}")
+		_refuse("gate_error", user=user)
+
+
+def _oauth_grant_holds(token: str, user: str) -> bool:
+	"""Whether ``token`` is an active OAuth bearer grant of ``user``: a row for this token, held by the session user,
+	status Active, not yet expired. The token value is never logged or recorded."""
+	if not token:
+		return False
+	row = frappe.db.get_value(
+		"OAuth Bearer Token", {"name": token}, ["user", "status", "expiration_time"], as_dict=True
+	)
+	if not row or row.user != user or row.status != "Active" or not row.expiration_time:
+		return False
+	return now_datetime() < row.expiration_time
+
+
+def _sid_supplied() -> bool:
+	"""Whether the request carries a session ``sid`` in the cookie, the query string, the form or the JSON body. Frappe's
+	``Session`` pops a body or form ``sid`` before the gate runs, so the raw request is inspected."""
+	request = frappe.request
+	if "sid" in request.cookies or "sid" in request.args or "sid" in request.form:
+		return True
+	try:
+		body = json.loads(request.get_data() or b"null")
+	except ValueError, UnicodeDecodeError:
+		return False
+	return isinstance(body, dict) and "sid" in body
+
+
+def _gate(user: str, roles: set[str]) -> None:
+	try:
+		_count_nod_mcp_request()  # every attempt, allowed or refused
+	except frappe.RateLimitExceededError:
+		_refuse("rate_limited", user=user, code="rate_limited", status=429, throttle=True)
+
+	if user == "Administrator":
+		_refuse("administrator_refused", user=user)
+	if roles & boundary.AI_ROLES:
+		_refuse("ai_role_refused", user=user)
+	if roles & MIXED_ROLES:
+		_refuse("mixed_role_refused", user=user)
+	if nod_access.reads_protected_fields(user):
+		_refuse("nod_principal_reads_protected_fields", user=user)
+
+	authorization = frappe.get_request_header("Authorization", "").split(" ")
+	if not (len(authorization) == 2 and authorization[0].lower() == "bearer"):
+		_refuse("credential_not_oauth", user=user)
+	# council O-M1: a session sid (body or form, not only the cookie) with a junk bearer resumed a Desk session, and
+	# the junk bearer then passed as "a bearer". The bearer must be this user's live OAuth grant.
+	if not _oauth_grant_holds(authorization[1], user):
+		_refuse("credential_not_oauth", user=user)
+	if _sid_supplied():
+		_refuse("cookie_and_bearer", user=user)
+	if frappe.request.method != "POST":
+		_refuse("method_not_allowed", user=user, status=405)
+
+	if "cmd" in frappe.local.form_dict:
+		# Before body parsing (defense in depth): the legacy cmd route dispatches before MCP. Framed from the form dict
+		# (Frappe's parse of the same body), so a tools/call still gets the isError envelope.
+		_set_frame(frappe.local.form_dict)
+		_refuse("cmd_key_refused", user=user)
+
+	payload = _parse_body()
+	_set_frame(payload)
+	if "cmd" in payload:
+		_refuse("cmd_key_refused", user=user)  # the cmd route would dispatch before MCP (app.py)
+
+	method = payload.get("method")
+	if not isinstance(method, str):
+		_refuse("invalid_body", user=user, code="invalid_request", status=400)
+	if "id" not in payload:
+		# A notification: the transport answers 202 and never dispatches; only the protocol namespace may send one.
+		if method.startswith("notifications/"):
+			return
+		_refuse("notification_not_allowed", user=user)
+	if method in ALLOWED_PROTOCOL_METHODS:
+		return
+	if method != "tools/call":
+		_refuse("method_not_allowed", user=user)
+	_authorize_call(user, payload)
+
+
+def _authorize_call(user: str, payload: dict[str, Any]) -> None:
+	params = payload.get("params")
+	if not isinstance(params, dict):
+		_refuse("invalid_params", user=user, code="invalid_request", status=400)
+	if params.get("name") != TOOL:
+		_refuse("tool_not_allowed", user=user)
+	arguments = params.get("arguments")
+	if not isinstance(arguments, dict):
+		_refuse_call("invalid_arguments", user=user, code="invalid_request", status=400)
+	if set(arguments) - {"method", "args"}:
+		_refuse_call("unknown_argument", user=user, code="invalid_request", status=400)
+	target = arguments.get("method")
+	if not isinstance(target, str) or target not in TARGETS:
+		_refuse_call("target_not_allowed", user=user)
+	args = arguments.get("args", {})
+	if not isinstance(args, dict):
+		_refuse_call("invalid_arguments", user=user, code="invalid_request", status=400, target=target)
+	row = TARGETS[target]
+
+	# The effective target (Frappe's override and Server Script substitution are not allowed) and its verb.
+	if str(frappe.override_whitelisted_method(target)) != target:
+		_refuse_call("override_rejected", user=user, target=target)
+	if target in _server_script_names():
+		_refuse_call("server_script_rejected", user=user, target=target)
+	try:
+		fn = frappe.get_attr(target)
+	except Exception:
+		_refuse_call("target_not_allowed", user=user, target=target)
+	verb = derived_verb(fn)
+	spec = boundary.REGISTRY.get(fn)
+	if spec is not None and verb not in spec.http_methods:
+		_refuse_call("verb_drift", user=user, code="method_not_allowed", status=405, target=target)
+	if verb != row.verb or (spec is None) != row.report:
+		_refuse_call("verb_drift", user=user, code="method_not_allowed", status=405, target=target)
+	# A session-bound method is never reached over MCP: its session binding would run outside the boundary's own
+	# request path (council 2026-12-07, O-N1). Checked before boundary.authorize.
+	if spec is not None and spec.session is not None:
+		_refuse_call("session_bound_not_allowed", user=user, target=target)
+
+	enabled, held = boundary._user_state(user, False)
+	if not enabled:
+		_refuse_call("user_disabled", user=user, code="unauthenticated", status=401, target=target)
+	if not held & set(row.roles):
+		_refuse_call("role_missing", user=user, target=target)
+	role = next(r for r in row.roles if r in held)
+
+	report: str | None = None
+	if row.report:
+		report = _validate_report(args)  # refusals name the report, never its filter values
+
+	key: str | None = None
+	if row.keyed:
+		raw = args.get("idempotency_key")
+		if raw is None or raw == "":
+			_refuse_call(
+				"idempotency_key_required", user=user, code="invalid_request", status=400, target=target
+			)
+		try:
+			key = journal.validate_idempotency_key(raw)
+		except BoundaryError:
+			_refuse_call(
+				"idempotency_key_invalid", user=user, code="invalid_request", status=400, target=target
+			)
+
+	# After the role and key checks (so those refusals keep their own codes), before the method's own authorization.
+	if target == EXECUTE_ACTION and not execute_over_mcp_allowed():
+		_refuse_call(EXECUTE_DISABLED, user=user, code=EXECUTE_DISABLED, target=target)
+
+	if spec is not None:
+		try:
+			role = boundary.authorize(user, spec)  # the AI method's own role check, session and state rules
+		except BoundaryError as error:
+			_refuse_call(
+				error.reason, user=user, code=error.code, status=error.http_status_code, target=target
+			)
+
+	req = _request_state(user, target)
+	req.role = role
+	req.authorized = True
+	req.spec = spec
+	req.idempotency_key = key
+	req.extra = {"tool": TOOL, "target": _label(target)}
+	if report is not None:
+		req.extra["report"] = report

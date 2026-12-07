@@ -90,6 +90,24 @@ def _clear_all_sessions(user: str) -> int:
 	return revoked
 
 
+def _revoke_oauth_tokens(user: str) -> int:
+	"""Revoke the user's OAuth grants (council 2026-12-07, O-L4): active bearer tokens are set ``Revoked`` (the rows are
+	kept, so the revocation is auditable; they authenticate the Nod MCP path, which ``clear_sessions`` does not reach),
+	and the user's valid authorization codes are set ``Invalid`` so they cannot be exchanged. Returns the number of
+	bearer tokens revoked (counted with the sessions as ``sessions_revoked``)."""
+	bearer_tokens = frappe.get_all(
+		"OAuth Bearer Token", filters={"user": user, "status": "Active"}, pluck="name"
+	)
+	for name in bearer_tokens:
+		frappe.db.set_value("OAuth Bearer Token", name, "status", "Revoked")
+	codes = frappe.get_all(
+		"OAuth Authorization Code", filters={"user": user, "validity": "Valid"}, pluck="name"
+	)
+	for name in codes:
+		frappe.db.set_value("OAuth Authorization Code", name, "validity", "Invalid")
+	return len(bearer_tokens)
+
+
 def _revoke_api_key(user: str) -> bool:
 	"""Clear the user's API key and delete the encrypted API secret; an administrator reissues them."""
 	has_key = bool(frappe.db.get_value("User", user, "api_key"))
@@ -117,7 +135,7 @@ def revoke_user_sessions(
 	if frappe.flags.read_only:  # delete_session is a no-op in read-only mode (sessions.py:85)
 		_logger().warning({"event": "staff_session_revocation_skipped", "reason": "read_only"})
 		return
-	sessions = _clear_all_sessions(user)
+	sessions = _clear_all_sessions(user) + _revoke_oauth_tokens(user)
 	api_key = _revoke_api_key(user)
 	# Effective roles / permissions are cached per user in Redis and a native ``Has Role`` child write
 	# never clears them: evict them whatever happened to the sessions or the key.
