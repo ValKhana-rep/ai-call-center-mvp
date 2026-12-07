@@ -3,14 +3,20 @@
 A Nod-only principal holds a Nod record role (``AI Team Supervisor`` or ``AI Operations Manager``) and no role that
 reads the protected HD Ticket level (``nod_access.is_nod_only_principal``). Such a Desk user could read, change and
 create the Public calendar ``Event`` of a booking (subject: the customer's name), its participant row (the customer's
-e-mail), the assignment ``ToDo``, the ``Communication`` and their DocShares. ``booking_guard.is_booking_blind`` (AI
-role holders and Nod-only principals) now closes those records, the booking Appointment, ``get_events``, the Desk
-counters and DocShare creation for them. Staff keep their access, and so do dual-role users.
+e-mail), the assignment ``ToDo``, the ``Communication``, the ``Appointment`` and their DocShares. ``booking_guard.is_booking_blind``
+(AI role holders and Nod-only principals) now closes those records, the ``get_events`` wrapper and the Desk counters
+for them, and refuses new DocShares of them. Staff keep their access, and so do dual-role users.
+
+Review round 1 (PR #6) additions: a Nod-only principal that also holds ``Sales User`` (the seeded ``clinic.manager``
+combination) is refused the Appointment on every list path (S1); an AI Automation principal is refused the calendar
+in process (O1); shares that already exist are purged at install/migrate and when a role change makes a user
+booking-blind (S2); the seeded assignment pool holds no booking-blind user (S3).
 
 Every probe is real HTTP through Frappe's WSGI application with API-key auth, after one real booking made through the
 published booking tool (``BookingToolsTestCase.book_ok``). A response may never carry the customer's name or e-mail
 (``SEED_CUSTOMER``, the booking's contact e-mail, the Event subject); a successful response may not carry any booking
-record name either. Refused writes leave the data unchanged.
+record name either. Refused writes leave the data unchanged. The same probes, run as a calendar user (Sales User only),
+must return 200 and show the record, so a malformed probe cannot pass as a refusal.
 """
 
 from __future__ import annotations
@@ -22,9 +28,9 @@ from unittest.mock import patch
 import frappe
 from frappe.core.doctype.user.user import generate_keys
 from frappe.desk.doctype.notification_settings.notification_settings import create_notification_settings
-from frappe.utils import add_to_date, get_datetime
+from frappe.utils import add_to_date, get_datetime, now_datetime
 
-from ai_call_center import booking_guard, desk_guard
+from ai_call_center import booking_guard, desk_guard, seeding
 from ai_call_center.nod_access import MANAGER_ROLE, SUPERVISOR_ROLE
 from ai_call_center.tests.support import Principal, http
 from ai_call_center.tests.test_book03_3_tools import BookingToolsTestCase
@@ -33,6 +39,10 @@ from ai_call_center.tests.test_sec02e_verification import SEED_CUSTOMER
 ACCEPT = {"Accept": "application/json"}
 SHARE = "/api/method/frappe.share.add"
 GET_EVENTS = "/api/method/frappe.desk.doctype.event.event.get_events"
+NOTIFICATION_INFO = "/api/method/frappe.desk.notifications.get_notification_info"
+# (label, method, path, kwargs, shows, counts): ``shows`` are tokens a calendar user's response must contain;
+# ``counts`` marks a count probe (``message`` is the count, 0 for a booking-blind principal).
+Probe = tuple[str, str, str, dict[str, Any], list[str], bool]
 
 
 def j(value: Any) -> str:
@@ -44,11 +54,13 @@ class BookingBlindCase(BookingToolsTestCase):
 		super().setUp()
 		self.supervisor = self.residue.user("fevt-sup", [SUPERVISOR_ROLE])  # Nod-only
 		self.manager = self.nod_manager()  # Nod-only, with a stale HD Agent record
+		self.dual = self.residue.user("fevt-nodsales", [MANAGER_ROLE, "Sales User"])  # Nod-only (S1)
 		self.sup_agent = self.residue.user("fevt-supagent", [SUPERVISOR_ROLE, "Agent"])
 		self.mgr_sysmgr = self.residue.user("fevt-mgrsys", [MANAGER_ROLE, "System Manager"])
 		self.agent_mgr = self.residue.user("fevt-agentmgr", ["Agent Manager"])
-		self.calendar = self.residue.user("fevt-cal", ["Sales User"])  # plain Desk calendar user
+		self.calendar = self.residue.user("fevt-cal", ["Sales User"])  # plain Desk calendar user (staff control)
 		self.staff = self.residue.user("fevt-staff", ["Sales User", "System Manager"])
+		self.automation = self.residue.user("fevt-n8n", ["AI Automation"])  # O1
 
 	def nod_manager(self) -> Principal:
 		"""An ``AI Operations Manager`` without the ``Agent`` role, with a leftover active ``HD Agent`` record
@@ -120,6 +132,53 @@ class BookingBlindCase(BookingToolsTestCase):
 		frappe.delete_doc("ToDo", name, force=True, ignore_permissions=True)
 		frappe.db.commit()
 
+	def today_public_event(self) -> str:
+		"""A Public calendar Event starting now. The Desk counter counts it for a calendar user, so a zero count for a
+		booking-blind principal is a real suppression of a counted row, not an empty site (F-EVT, G3)."""
+		doc = frappe.get_doc(
+			{
+				"doctype": "Event",
+				"subject": f"fevt-today-{frappe.generate_hash(length=8)}",
+				"event_type": "Public",
+				"starts_on": now_datetime(),
+				"send_reminder": 0,
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.addCleanup(self.drop_today_event, doc.name)
+		return doc.name
+
+	@staticmethod
+	def drop_shares(name: str) -> None:
+		frappe.db.rollback()
+		frappe.db.delete("DocShare", {"share_name": name})
+		frappe.db.commit()
+
+	@staticmethod
+	def drop_today_event(name: str) -> None:
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		frappe.delete_doc("Event", name, force=True, ignore_permissions=True)
+		frappe.db.commit()
+
+	@staticmethod
+	def insert_share(doctype: str, name: str, *, user: str | None = None, everyone: int = 0) -> None:
+		"""A share as a legacy row has it: inserted with ``db_insert``, which skips ``validate`` (the refusal hook), so
+		the row exists before the cleanup or the role change under test."""
+		frappe.get_doc(
+			{
+				"doctype": "DocShare",
+				"name": frappe.generate_hash(length=10),
+				"user": user,
+				"everyone": everyone,
+				"share_doctype": doctype,
+				"share_name": name,
+				"read": 1,
+				"notify_by_email": 0,
+			}
+		).db_insert()
+		frappe.db.commit()
+
 	def secrets(self, b: dict[str, Any]) -> list[str]:
 		"""Never allowed in any response, refused or not."""
 		return sorted({s for s in (SEED_CUSTOMER, self.email, b["subject"], b["customer"]) if s})
@@ -128,62 +187,122 @@ class BookingBlindCase(BookingToolsTestCase):
 		"""Only allowed in a refused response (a successful one with any of them is a read of the record)."""
 		return [b["event"], b["appointment"], b["todo"], *b["communications"]]
 
-	def probes(self, b: dict[str, Any]) -> list[tuple[str, str, str, dict[str, Any]]]:
+	def probes(self, b: dict[str, Any]) -> list[Probe]:
 		fields = j(["*"])
+		event, appointment, communication = b["event"], b["appointment"], b["communications"][0]
+		rows = {"fields": fields, "limit_page_length": 500}
 		return [
-			("REST get Event", "GET", f"/api/resource/Event/{b['event']}", {}),
-			("REST list Event", "GET", "/api/resource/Event", {"query": {"fields": fields, "limit_page_length": 500}}),
-			("v2 get Event", "GET", f"/api/v2/document/Event/{b['event']}", {}),
-			("v2 list Event", "GET", "/api/v2/document/Event", {}),
-			("client.get Event", "GET", "/api/method/frappe.client.get", {"query": {"doctype": "Event", "name": b["event"]}}),
+			("REST get Event", "GET", f"/api/resource/Event/{event}", {}, [event], False),
+			("REST list Event", "GET", "/api/resource/Event", {"query": rows}, [event], False),
+			("v2 get Event", "GET", f"/api/v2/document/Event/{event}", {}, [event], False),
+			("v2 list Event", "GET", "/api/v2/document/Event", {}, [], False),
+			(
+				"client.get Event",
+				"GET",
+				"/api/method/frappe.client.get",
+				{"query": {"doctype": "Event", "name": event}},
+				[event],
+				False,
+			),
 			(
 				"client.get_list Event",
 				"GET",
 				"/api/method/frappe.client.get_list",
 				{"query": {"doctype": "Event", "fields": fields, "limit_page_length": 500}},
+				[event],
+				False,
 			),
-			("client.get_count Event", "GET", "/api/method/frappe.client.get_count", {"query": {"doctype": "Event"}}),
+			(
+				"client.get_count Event",
+				"GET",
+				"/api/method/frappe.client.get_count",
+				{"query": {"doctype": "Event"}},
+				[],
+				True,
+			),
 			(
 				"reportview.get Event",
 				"GET",
 				"/api/method/frappe.desk.reportview.get",
 				{"query": {"doctype": "Event", "fields": fields, "limit_page_length": 500}},
+				[event],
+				False,
 			),
 			(
 				"search_link Event",
 				"GET",
 				"/api/method/frappe.desk.search.search_link",
 				{"query": {"doctype": "Event", "txt": "Appointment"}},
+				[],
+				False,
 			),
 			(
 				"global_search",
 				"GET",
 				"/api/method/frappe.utils.global_search.search",
 				{"query": {"text": "Appointment with", "start": 0, "limit": 20}},
+				[],
+				False,
 			),
-			("get_events", "GET", GET_EVENTS, {"query": {"start": b["day"], "end": b["day"]}}),
-			("get_notifications", "GET", "/api/method/frappe.desk.notifications.get_notifications", {}),
-			("get_notification_info", "GET", "/api/method/frappe.desk.notifications.get_notification_info", {}),
+			("get_events", "GET", GET_EVENTS, {"query": {"start": b["day"], "end": b["day"]}}, [event], False),
+			("get_notifications", "GET", "/api/method/frappe.desk.notifications.get_notifications", {}, [], False),
+			("get_notification_info", "GET", NOTIFICATION_INFO, {}, [], False),
 			(
 				"child Event Participants",
 				"GET",
 				"/api/method/frappe.client.get_list",
-				{"query": {"doctype": "Event Participants", "parent": "Event", "fields": fields}},
+				{
+					"query": {
+						"doctype": "Event Participants",
+						"filters": j({"parent": event, "parenttype": "Event"}),
+						"fields": fields,
+					}
+				},
+				[event],
+				False,
 			),
-			("REST get Appointment", "GET", f"/api/resource/Appointment/{b['appointment']}", {}),
-			("REST list Appointment", "GET", "/api/resource/Appointment", {"query": {"fields": fields}}),
-			("REST list ToDo", "GET", "/api/resource/ToDo", {"query": {"fields": fields, "limit_page_length": 500}}),
+			("REST get Appointment", "GET", f"/api/resource/Appointment/{appointment}", {}, [appointment], False),
+			("REST list Appointment", "GET", "/api/resource/Appointment", {"query": rows}, [appointment], False),
+			("v2 list Appointment", "GET", "/api/v2/document/Appointment", {}, [], False),
 			(
-				"REST list Communication",
+				"client.get_list Appointment",
 				"GET",
-				"/api/resource/Communication",
-				{"query": {"fields": fields, "limit_page_length": 500}},
+				"/api/method/frappe.client.get_list",
+				{"query": {"doctype": "Appointment", "fields": fields, "limit_page_length": 500}},
+				[appointment],
+				False,
 			),
+			(
+				"client.get_count Appointment",
+				"GET",
+				"/api/method/frappe.client.get_count",
+				{"query": {"doctype": "Appointment"}},
+				[],
+				True,
+			),
+			(
+				"reportview.get Appointment",
+				"GET",
+				"/api/method/frappe.desk.reportview.get",
+				{"query": {"doctype": "Appointment", "fields": fields, "limit_page_length": 500}},
+				[appointment],
+				False,
+			),
+			("REST list ToDo", "GET", "/api/resource/ToDo", {"query": rows}, [], False),
+			("REST list Communication", "GET", "/api/resource/Communication", {"query": rows}, [], False),
 			(
 				"child Communication Link",
 				"GET",
 				"/api/method/frappe.client.get_list",
-				{"query": {"doctype": "Communication Link", "parent": "Communication", "fields": fields}},
+				{
+					"query": {
+						"doctype": "Communication Link",
+						"filters": j({"parent": communication, "parenttype": "Communication"}),
+						"fields": fields,
+					}
+				},
+				[],
+				False,
 			),
 		]
 
@@ -194,7 +313,7 @@ class BookingBlindCase(BookingToolsTestCase):
 
 class TestBookingBlindPrincipals(BookingBlindCase):
 	def test_booking_blind_is_the_ai_role_holders_and_the_nod_only_principals(self) -> None:
-		blind = (self.ai.user, self.runtime.user, self.supervisor.user, self.manager.user)
+		blind = (self.ai.user, self.runtime.user, self.supervisor.user, self.manager.user, self.dual.user)
 		open_to_booking = (
 			self.sup_agent.user,
 			self.mgr_sysmgr.user,
@@ -220,26 +339,47 @@ class TestBookingBlindPrincipals(BookingBlindCase):
 
 	def test_nod_only_principals_get_no_booking_record_on_any_read_probe(self) -> None:
 		b = self.booking()
+		self.today_public_event()
 		secrets, readable = self.secrets(b), self.readable(b)
 		with patch.object(frappe, "is_setup_complete", return_value=True):  # the Desk counters answer only then
-			for principal in (self.supervisor, self.manager):
-				for index, (label, method, path, kwargs) in enumerate(self.probes(b)):
+			for principal in (self.supervisor, self.manager, self.dual):
+				for index, (label, method, path, kwargs, _shows, counts) in enumerate(self.probes(b)):
 					with self.subTest(principal=principal.user, probe=label):
 						response = self.send(principal, method, path, f"fevt-read-{index}", **kwargs)
 						text = frappe.as_json(response.body)
-						self.assertLess(response.status, 500, (label, response.body))  # a crash proves nothing
+						# 403 is the refusal; 200 must be an empty answer. Any other status is a malformed probe.
+						self.assertIn(response.status, (200, 403), (label, response.body))
 						for secret in secrets:
 							self.assertNotIn(secret, text, (label, response.status))
-						if response.status < 400:
+						if counts:
+							self.assertTrue(
+								response.status == 403 or response.body.get("message") == 0,
+								(label, response.body),
+							)
+						elif response.status == 200:
 							for name in readable:
 								self.assertNotIn(name, text, (label, response.status))
-				counters = self.send(
-					principal,
-					"GET",
-					"/api/method/frappe.desk.notifications.get_notification_info",
-					"fevt-counter",
-				).body
-				self.assertEqual(counters.get("message", {}).get("open_count_doctype", {}).get("Event", 0), 0)
+				counters = self.send(principal, "GET", NOTIFICATION_INFO, f"fevt-counter-{principal.user}").body
+				self.assertIn("open_count_doctype", counters.get("message", {}), counters)
+				self.assertEqual(counters["message"]["open_count_doctype"].get("Event", 0), 0)
+
+	def test_the_calendar_user_sees_every_probed_record_the_same_way(self) -> None:
+		"""The positive control of the read matrix: the same probes as a calendar user (Sales User only, not
+		booking-blind) return 200 and show the booking, its counts are 1 or more, and the counter counts today's Event."""
+		b = self.booking()
+		self.today_public_event()
+		with patch.object(frappe, "is_setup_complete", return_value=True):
+			for index, (label, method, path, kwargs, shows, counts) in enumerate(self.probes(b)):
+				with self.subTest(principal=self.calendar.user, probe=label):
+					response = self.send(self.calendar, method, path, f"fevt-staff-{index}", **kwargs)
+					text = frappe.as_json(response.body)
+					self.assertEqual(response.status, 200, (label, response.body))
+					for token in shows:
+						self.assertIn(token, text, label)
+					if counts:
+						self.assertGreaterEqual(response.body.get("message", 0), 1, label)
+			counters = self.send(self.calendar, "GET", NOTIFICATION_INFO, "fevt-staff-counter").body
+			self.assertGreaterEqual(counters["message"]["open_count_doctype"].get("Event", 0), 1, counters)
 
 	def test_nod_only_principals_cannot_write_the_booking_records(self) -> None:
 		b = self.booking()
@@ -262,7 +402,7 @@ class TestBookingBlindPrincipals(BookingBlindCase):
 				{"json_body": {"status": "Closed"}},
 			),
 		)
-		for principal in (self.supervisor, self.manager):
+		for principal in (self.supervisor, self.manager, self.dual):
 			for label, method, path, kwargs in writes:
 				with self.subTest(principal=principal.user, write=label):
 					response = self.send(principal, method, path, f"fevt-write-{label}", **kwargs)
@@ -330,19 +470,7 @@ class TestBookingBlindPrincipals(BookingBlindCase):
 		frappe.db.rollback()
 		# A share created before the guard existed: inserted with ``db_insert``, which skips ``validate`` (the hook
 		# under test) exactly as a legacy row would, so the row exists and the revocation below starts from it.
-		share = frappe.get_doc(
-			{
-				"doctype": "DocShare",
-				"name": frappe.generate_hash(length=10),
-				"user": self.supervisor.user,
-				"share_doctype": "Event",
-				"share_name": b["event"],
-				"read": 1,
-				"notify_by_email": 0,
-			}
-		)
-		share.db_insert()
-		frappe.db.commit()
+		self.insert_share("Event", b["event"], user=self.supervisor.user)
 		self.assertEqual(
 			frappe.db.count("DocShare", {"share_doctype": "Event", "share_name": b["event"], "read": 1}), 1
 		)
@@ -354,12 +482,6 @@ class TestBookingBlindPrincipals(BookingBlindCase):
 		finally:
 			frappe.set_user("Administrator")
 		self.assertEqual(frappe.db.count("DocShare", {"share_doctype": "Event", "share_name": b["event"]}), 0)
-
-	@staticmethod
-	def drop_shares(name: str) -> None:
-		frappe.db.rollback()
-		frappe.db.delete("DocShare", {"share_name": name})
-		frappe.db.commit()
 
 	def test_staff_calendar_and_dual_role_principals_keep_the_booking_event(self) -> None:
 		b = self.booking()
@@ -387,3 +509,81 @@ class TestBookingBlindPrincipals(BookingBlindCase):
 				desk_guard.get_events(start=b["day"], end=b["day"])
 		finally:
 			frappe.set_user("Administrator")
+
+	def test_an_ai_automation_principal_gets_no_calendar_count_or_rows_in_process(self) -> None:
+		"""O1: ``desk_guard`` refuses every AI role holder, ``AI Automation`` included (the pre-F-EVT behaviour that the
+		booking-guard predicate, which covers two AI roles, had dropped). Over HTTP the request gate answers first; this
+		is the in-process layer, which a job or console running as the principal reaches."""
+		b = self.booking()
+		frappe.set_user(self.automation.user)
+		try:
+			self.assertEqual(desk_guard.get_todays_events(), 0)
+			self.assertEqual(desk_guard.get_todays_events(as_list=True), [])
+			with self.assertRaises(frappe.PermissionError):
+				desk_guard.get_events(start=b["day"], end=b["day"])
+		finally:
+			frappe.set_user("Administrator")
+
+
+class TestBlindBookingShares(BookingBlindCase):
+	"""S2: shares that exist before the refusal, and shares of users who become booking-blind later."""
+
+	def test_the_install_and_migrate_cleanup_removes_blind_shares_and_keeps_a_staff_share(self) -> None:
+		b = self.booking()
+		self.addCleanup(self.drop_shares, b["event"])
+		self.addCleanup(self.drop_shares, b["appointment"])
+		self.insert_share("Event", b["event"], user=self.supervisor.user)  # legacy, direct
+		self.insert_share("Event", b["event"], everyone=1)  # legacy, everyone
+		self.insert_share("Appointment", b["appointment"], user=self.manager.user)  # legacy, direct
+		self.insert_share("Event", b["event"], user=self.calendar.user)  # staff: must survive
+
+		result = booking_guard.remove_blind_booking_shares()
+
+		self.assertGreaterEqual(result["shares_removed"], 3)
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": self.supervisor.user}), 0)
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "everyone": 1}), 0)
+		self.assertEqual(
+			frappe.db.count("DocShare", {"share_name": b["appointment"], "user": self.manager.user}), 0
+		)
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": self.calendar.user}), 1)
+		# idempotent: a second run has nothing left to remove for these rows
+		again = booking_guard.remove_blind_booking_shares()
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": self.calendar.user}), 1)
+		self.assertGreaterEqual(again["shares_removed"], 0)
+
+	def test_adding_a_nod_role_to_a_user_purges_its_existing_booking_share(self) -> None:
+		b = self.booking()
+		self.addCleanup(self.drop_shares, b["event"])
+		self.insert_share("Event", b["event"], user=self.calendar.user)
+		self.insert_share("Event", b["event"], user=self.staff.user)  # staff: survives the role change
+
+		user = frappe.get_doc("User", self.calendar.user)
+		user.append("roles", {"role": SUPERVISOR_ROLE})
+		user.save(ignore_permissions=True)
+		frappe.db.commit()
+
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": self.calendar.user}), 0)
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": self.staff.user}), 1)
+
+	def test_a_role_change_never_raises_even_when_the_share_purge_fails(self) -> None:
+		user = frappe.get_doc("User", self.calendar.user)
+		user.append("roles", {"role": SUPERVISOR_ROLE})
+		with patch.object(booking_guard, "is_booking_blind", side_effect=RuntimeError("boom")):
+			user.save(ignore_permissions=True)  # must not raise: the purge is best-effort, the role change is not
+		frappe.db.commit()
+		self.assertEqual(
+			frappe.db.count("Has Role", {"parenttype": "User", "parent": self.calendar.user, "role": SUPERVISOR_ROLE}),
+			1,
+		)
+
+
+class TestSeededAssignmentPool(BookingBlindCase):
+	def test_the_seeded_agent_pool_holds_no_booking_blind_user(self) -> None:
+		"""S3: a booking-blind user in the agent pool would make native assignment write a Notification Log that names
+		the booking (readable by the assignee), and the share refusal would abort the booking. docs/12 forbids it."""
+		(record,) = json.loads((seeding.SEED_DIR / "03_appointment_booking_settings.json").read_text(encoding="utf-8"))
+		seeded = [row["user"] for row in record["agent_list"]]
+		self.assertTrue(seeded)
+		for user in seeded:
+			with self.subTest(user=user):
+				self.assertFalse(booking_guard.is_booking_blind(user))

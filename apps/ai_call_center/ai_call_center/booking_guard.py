@@ -189,6 +189,80 @@ def refuse_booking_share(doc: Any, method: str | None = None) -> None:
 		)
 
 
+def _delete_share(name: str) -> None:
+	frappe.delete_doc("DocShare", name, ignore_permissions=True, flags={"ignore_share_permission": True})
+
+
+def remove_blind_booking_shares() -> dict[str, int]:
+	"""Idempotent ``after_install`` / ``after_migrate`` cleanup (F-EVT, S2), modelled on
+	``nod_access.remove_assignment_derived_shares``. A share created before :func:`refuse_booking_share` existed
+	grants read past every ``has_permission`` hook, so it is deleted here: every ``DocShare`` of a booking record
+	(``SHARE_BLIND_DOCTYPES``) that is ``everyone``-wide or granted to a booking-blind principal. A share granted
+	to any other user (staff) is kept. Returns and logs counts only."""
+	blind: dict[str, bool] = {}
+	removed = 0
+	shares = frappe.get_all(
+		"DocShare",
+		filters={"share_doctype": ["in", list(SHARE_BLIND_DOCTYPES)]},
+		fields=["name", "user", "everyone"],
+	)
+	for share in shares:
+		if cint(share.everyone):
+			drop = True
+		elif share.user:
+			if share.user not in blind:
+				blind[share.user] = is_booking_blind(share.user)
+			drop = blind[share.user]
+		else:
+			drop = False
+		if drop:
+			_delete_share(share.name)
+			removed += 1
+	logger = frappe.logger("ai_call_center.booking_guard", allow_site=True)
+	logger.info({"event": "blind_booking_shares_removed", "shares_removed": removed})
+	return {"shares_removed": removed}
+
+
+def apply_blind_share_cleanup() -> None:
+	"""The ``after_install`` / ``after_migrate`` entry (hooks.py): :func:`remove_blind_booking_shares`, committed."""
+	remove_blind_booking_shares()
+	frappe.db.commit()
+
+
+def _purge_blind_shares_of(user: str | None) -> int:
+	"""Deletes the booking-record shares of ``user`` when that user is booking-blind now (a role just granted or
+	kept). Staff are never touched. Roles are re-read: the role change may be the one this call is reacting to."""
+	if not user or user in ("Administrator", "Guest"):
+		return 0
+	frappe.clear_cache(user=user)
+	if not is_booking_blind(user):
+		return 0
+	names = frappe.get_all(
+		"DocShare",
+		filters={"user": user, "share_doctype": ["in", list(SHARE_BLIND_DOCTYPES)]},
+		pluck="name",
+	)
+	for name in names:
+		_delete_share(name)
+	return len(names)
+
+
+def on_booking_blind_role_change(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
+	"""Role transition (F-EVT, S2): ``Has Role`` after_insert / on_update / on_trash and ``User`` on_update. A user
+	who has become booking-blind (a Nod record role added, or the last non-staff role removed) loses the shares
+	of the booking records it already held. It never raises: a failure is logged (exception type only) and the
+	role change goes through."""
+	try:
+		user = doc.get("parent") if doc.doctype == "Has Role" else doc.get("name")
+		if doc.doctype == "Has Role" and doc.get("parenttype") != "User":
+			return
+		_purge_blind_shares_of(user)
+	except Exception as exc:
+		frappe.logger("ai_call_center.booking_guard", allow_site=True).error(
+			f"booking-blind share purge failed: {type(exc).__name__}"
+		)
+
+
 def event_before_insert(doc: Any, method: str | None = None) -> None:
 	"""A calendar ``Event`` created inside a booking write never sends reminders, whatever the site's
 	``Appointment Booking Settings.email_reminders`` says (ERPNext copies it onto the Event)."""

@@ -158,15 +158,21 @@ get_password = _guard(
 get_first_ticket = _refuse_ai_principals("get_first_ticket", onboarding.get_first_ticket)
 
 
-get_events = _refuse_ai_principals("get_events", event.get_events, is_booking_blind)
+def _calendar_refused(user: str) -> bool:
+	"""Principals refused the calendar: every AI role holder (all three roles, ``AI Automation`` included: O1,
+	``boundary.is_ai_role_holder``) and every booking-blind principal (Nod-only, F-EVT)."""
+	return is_ai_role_holder(user) or is_booking_blind(user)
+
+
+get_events = _refuse_ai_principals("get_events", event.get_events, _calendar_refused)
 
 
 def get_todays_events(as_list: bool = False) -> Any:
 	"""The Desk notification counter of ``Event`` (``frappe.core.notifications.get_todays_events``) calls the
-	native ``get_events`` in Python, past the whitelisted-method override above; booking-blind principals (AI
-	role holders, and Nod-only principals since F-EVT) get no count and no rows (G3). Everyone else gets the
-	native answer."""
-	if is_booking_blind(frappe.session.user):
+	native ``get_events`` in Python, past the whitelisted-method override above; AI role holders (all three roles)
+	and booking-blind Nod-only principals (F-EVT) get no count and no rows (G3, O1). Everyone else gets the native
+	answer."""
+	if _calendar_refused(frappe.session.user):
 		return [] if as_list else 0
 	return notifications.get_todays_events(as_list=as_list)
 

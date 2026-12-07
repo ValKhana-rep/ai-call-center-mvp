@@ -17,12 +17,15 @@ required_apps = ["frappe/erpnext", "frappe/helpdesk"]
 # `bench export-fixtures` has nothing to export and cannot capture non-seed site data.
 
 # NOD-02b: nod_access.apply runs last (HD Ticket field level 9 + Custom DocPerm rows need the Helpdesk setup above).
+# F-EVT (S2): the booking-blind share cleanup runs after it, so every install and migrate removes the DocShares of
+# booking records held by booking-blind principals or granted to everyone (booking_guard.apply_blind_share_cleanup).
 after_install = [
 	"ai_call_center.seeding.seed",
 	"ai_call_center.booking_setup.setup",
 	"ai_call_center.kb_tkt_setup.setup",
 	"ai_call_center.ticket_setup.setup",
 	"ai_call_center.nod_access.apply",
+	"ai_call_center.booking_guard.apply_blind_share_cleanup",
 ]
 after_migrate = [
 	"ai_call_center.seeding.seed",
@@ -30,6 +33,7 @@ after_migrate = [
 	"ai_call_center.kb_tkt_setup.setup",
 	"ai_call_center.ticket_setup.setup",
 	"ai_call_center.nod_access.apply",
+	"ai_call_center.booking_guard.apply_blind_share_cleanup",
 ]
 
 scheduler_events = {
@@ -127,6 +131,9 @@ permission_query_conditions = {
 	],
 	"Communication": "ai_call_center.booking_guard.ai_blind_query_conditions",
 	"Communication Link": "ai_call_center.booking_guard.ai_blind_query_conditions",
+	# F-EVT (S1): list, report and get_list paths of the booking Appointment (customer name and e-mail) for
+	# booking-blind principals; the same short-circuit as the has_permission hook (booking_write_active).
+	"Appointment": "ai_call_center.booking_guard.ai_blind_query_conditions",
 	# NOD-02c: a proposal is readable only where its target HD Ticket is (Helpdesk team restrictions).
 	"AI Management Proposal": "ai_call_center.management.proposal_permission_query_conditions",
 }
@@ -188,13 +195,26 @@ doc_events = {
 		"before_rename": "ai_call_center.call_guard.guard_call_log_write",
 	},
 	"User": {
-		"on_update": "ai_call_center.staff_sessions.on_user_change",
+		# F-EVT (S2): a role change that makes the user booking-blind purges its booking-record shares (never raises).
+		"on_update": [
+			"ai_call_center.staff_sessions.on_user_change",
+			"ai_call_center.booking_guard.on_booking_blind_role_change",
+		],
 		"on_trash": "ai_call_center.staff_sessions.on_user_change",
 	},
 	"Has Role": {
-		"after_insert": "ai_call_center.staff_sessions.on_has_role_change",
-		"on_update": "ai_call_center.staff_sessions.on_has_role_change",
-		"on_trash": "ai_call_center.staff_sessions.on_has_role_change",
+		"after_insert": [
+			"ai_call_center.staff_sessions.on_has_role_change",
+			"ai_call_center.booking_guard.on_booking_blind_role_change",
+		],
+		"on_update": [
+			"ai_call_center.staff_sessions.on_has_role_change",
+			"ai_call_center.booking_guard.on_booking_blind_role_change",
+		],
+		"on_trash": [
+			"ai_call_center.staff_sessions.on_has_role_change",
+			"ai_call_center.booking_guard.on_booking_blind_role_change",
+		],
 	},
 	"User Permission": {
 		"after_insert": "ai_call_center.staff_sessions.on_user_permission_change",

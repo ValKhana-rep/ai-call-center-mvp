@@ -112,7 +112,10 @@ def test_event_hooks_are_registered_in_doc_events() -> None:
     handlers = _handlers(value)
     assert handlers[("AI Operation", "on_update")] == ["ai_call_center.events.on_operation_update"]
     assert handlers[("HD Ticket", "on_update")] == ["ai_call_center.events.on_ticket_update"]
-    assert handlers[("User", "on_update")] == ["ai_call_center.staff_sessions.on_user_change"]
+    assert handlers[("User", "on_update")] == [
+        "ai_call_center.staff_sessions.on_user_change",
+        "ai_call_center.booking_guard.on_booking_blind_role_change",
+    ]
     assert "ai_call_center.profile.on_contact_update" in handlers[("Contact", "on_update")]
 
 
@@ -209,3 +212,35 @@ def test_nod02b_handlers_are_registered() -> None:
     for hook_name in ("after_install", "after_migrate"):
         (hook_value,) = _assignments()[hook_name]
         assert "ai_call_center.nod_access.apply" in _strings(hook_value), hook_name
+
+
+def test_f_evt_appointment_list_and_blind_share_handlers_are_registered() -> None:
+    # F-EVT: the Appointment list condition (S1); the role-transition purge on Has Role and User
+    # (S2), wired alongside the staff_sessions handlers that were there before (lists, in that
+    # order); and the install/migrate cleanup of booking-record shares after nod_access.apply (S2).
+    conditions = _mapping("permission_query_conditions")
+    assert _strings(conditions["Appointment"]) == [
+        "ai_call_center.booking_guard.ai_blind_query_conditions"
+    ]
+    (doc_events_value,) = _assignments()["doc_events"]
+    assert isinstance(doc_events_value, ast.Dict)
+    handlers = _handlers(doc_events_value)
+    purge = "ai_call_center.booking_guard.on_booking_blind_role_change"
+    assert handlers[("Has Role", "after_insert")] == [
+        "ai_call_center.staff_sessions.on_has_role_change",
+        purge,
+    ]
+    assert handlers[("Has Role", "on_update")] == [
+        "ai_call_center.staff_sessions.on_has_role_change",
+        purge,
+    ]
+    assert handlers[("Has Role", "on_trash")] == [
+        "ai_call_center.staff_sessions.on_has_role_change",
+        purge,
+    ]
+    assert handlers[("User", "on_trash")] == ["ai_call_center.staff_sessions.on_user_change"]
+    for hook_name in ("after_install", "after_migrate"):
+        (hook_value,) = _assignments()[hook_name]
+        names = _strings(hook_value)
+        cleanup = "ai_call_center.booking_guard.apply_blind_share_cleanup"
+        assert names.index(cleanup) > names.index("ai_call_center.nod_access.apply"), hook_name

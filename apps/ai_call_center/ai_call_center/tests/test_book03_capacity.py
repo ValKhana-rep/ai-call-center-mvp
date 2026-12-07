@@ -73,7 +73,11 @@ from ai_call_center.tests.support import SITE, HttpTimeout, Residue, http
 TAG = "BOOK03"  # customer_name prefix of every Appointment these tests create (residue-checked)
 SETTINGS = "Appointment Booking Settings"
 PARTY = "Demo Clinic - Patient A"  # seeded synthetic Customer (no Lead is created when party is set)
-POOL = ("agent.one@example.test", "reception.staff@example.test", "clinic.manager@example.test")
+# F-EVT: clinic.manager@example.test (Sales User + AI Operations Manager) is a Nod-only, booking-blind principal now:
+# native assignment to it needs a share that refuse_booking_share refuses, so the pool's third member is a plain
+# Sales User created for these tests (ensure_pool_sales_user). agent.one and reception.staff are Sales Users only.
+POOL_SALES_USER = "pool.sales@example.test"
+POOL = ("agent.one@example.test", "reception.staff@example.test", POOL_SALES_USER)
 CAPACITY_ERROR = "Time slot is not available"  # literal from appointment.py:163
 # Error Log title Frappe writes when the agent's assignment e-mail cannot be built because no
 # outgoing Email Account exists (frappe/desk/doctype/notification_log/notification_log.py:63-67).
@@ -658,6 +662,22 @@ class RaceDiagnostics:
 		return removed, len(names)
 
 
+def ensure_pool_sales_user() -> None:
+	"""The third pool member (F-EVT): a plain Sales User, not booking-blind. Created once; idempotent."""
+	if frappe.db.exists("User", POOL_SALES_USER):
+		return
+	frappe.get_doc(
+		{
+			"doctype": "User",
+			"email": POOL_SALES_USER,
+			"first_name": "Pool",
+			"send_welcome_email": 0,
+			"roles": [{"role": "Sales User"}],
+		}
+	).insert(ignore_permissions=True)
+	frappe.db.commit()
+
+
 def set_pool(users: tuple[str, ...] | list[str]) -> None:
 	"""Configure the agent pool through the native settings controller (number_of_agents = len)."""
 	frappe.db.rollback()
@@ -675,6 +695,7 @@ class BookingCapacityTestCase(FrappeTestCase):
 		POISON.require_clean()  # fail fast: an earlier race left a live thread on this site
 		frappe.db.rollback()
 		frappe.set_user("Administrator")
+		ensure_pool_sales_user()
 		self.started = now_datetime() - datetime.timedelta(seconds=1)
 		self.original_pool = [row.user for row in frappe.get_single(SETTINGS).agent_list]
 		self.email_queue_before = email_queue_count()
