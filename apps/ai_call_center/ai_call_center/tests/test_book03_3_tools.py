@@ -41,6 +41,7 @@ from ai_call_center.tests.test_book03_capacity import (
 	POOL,
 	SETTINGS,
 	email_queue_count,
+	ensure_pool_sales_user,
 	future_slots,
 	purge_test_appointments,
 	set_pool,
@@ -179,6 +180,7 @@ class BookingToolsTestCase(VerificationTestCase):
 
 	def setUp(self) -> None:
 		super().setUp()
+		ensure_pool_sales_user()  # POOL[:3] names pool.sales@example.test (this shard does not run test_book03_capacity)
 		self.started_at = now_datetime() - datetime.timedelta(seconds=1)
 		self.original_pool = [row.user for row in frappe.get_single(SETTINGS).agent_list]
 		self.email_queue_before = email_queue_count()
