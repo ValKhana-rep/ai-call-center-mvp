@@ -621,6 +621,81 @@ class TestBlindBookingShares(BookingBlindCase):
 		)
 
 
+class TestBookingCommentAccess(BookingBlindCase):
+	"""The assignment ``ToDo`` of a booking writes a core ``Assigned`` Comment on the Appointment (``reference_name`` is
+	the Appointment name, which embeds the customer's name). Nothing guards it: Nod-only principals read it only because
+	no role they hold reads or shares ``Comment`` (docs/12, F-EVT). The pin below fails when that changes, so the
+	documented limitation is reviewed before it is weakened."""
+
+	@staticmethod
+	def drop_comments(appointment: str) -> None:
+		frappe.db.rollback()
+		frappe.db.delete("Comment", {"reference_doctype": "Appointment", "reference_name": appointment})
+		frappe.db.commit()
+
+	def test_comment_read_and_share_are_granted_only_to_the_core_roles(self) -> None:
+		"""Pin: the effective DocPerm of ``Comment`` (every ``Custom DocPerm`` row when one exists, else the standard
+		``DocPerm`` rows) grants read or share only to ``System Manager``, ``Website Manager`` and ``Administrator``."""
+		allowed = {"System Manager", "Website Manager", "Administrator"}
+		custom = frappe.get_all("Custom DocPerm", filters={"parent": "Comment"}, fields=["role", "read", "share"])
+		rows = custom or frappe.get_all("DocPerm", filters={"parent": "Comment"}, fields=["role", "read", "share"])
+		granting = {row.role for row in rows if row.read or row.share}
+		self.assertIn("System Manager", granting, rows)  # the query found the core rows
+		self.assertLessEqual(granting, allowed, rows)
+		extra = {row.role for row in custom if row.read or row.share} - allowed
+		self.assertFalse(extra, custom)
+
+	def test_nod_only_principals_read_no_booking_comment(self) -> None:
+		b = self.booking()
+		appointment = b["appointment"]
+		self.addCleanup(self.drop_comments, appointment)
+		comments = frappe.get_all(
+			"Comment",
+			filters={"reference_doctype": "Appointment", "reference_name": appointment, "comment_type": "Assigned"},
+			pluck="name",
+		)
+		self.assertTrue(comments, "the booking's assignment wrote an Assigned Comment on the Appointment")
+		comment = comments[0]
+		filters = j([["reference_name", "=", appointment]])
+		rows = {"filters": filters, "fields": j(["name", "reference_name"]), "limit_page_length": 500}
+		# (label, method, path, kwargs, key of the rows in the body; None for a single get, whose body is ``data``)
+		probes: list[tuple[str, str, str, dict[str, Any], str | None]] = [
+			("REST list Comment", "GET", "/api/resource/Comment", {"query": rows}, "data"),
+			(
+				"client.get_list Comment",
+				"GET",
+				"/api/method/frappe.client.get_list",
+				{"query": {"doctype": "Comment", **rows}},
+				"message",
+			),
+			("REST get Comment", "GET", f"/api/resource/Comment/{comment}", {}, None),
+		]
+		secrets = self.secrets(b)
+		for principal in (self.supervisor, self.manager, self.dual):
+			for index, (label, method, path, kwargs, key) in enumerate(probes):
+				with self.subTest(principal=principal.user, probe=label):
+					response = self.send(principal, method, path, f"fevt-comment-{index}", **kwargs)
+					text = self.without_echo(frappe.as_json(response.body), [appointment, comment])
+					for secret in secrets:
+						self.assertNotIn(secret, text, (label, response.status))
+					if key is None:
+						self.assertEqual(response.status, 403, (label, response.body))
+					else:
+						# 403 is the refusal; a 200 must be an empty list, never a row
+						self.assertIn(response.status, (200, 403), (label, response.body))
+						if response.status == 200:
+							self.assertEqual(response.body.get(key), [], (label, response.body))
+		# positive control: System Manager (core Comment read) sees the same rows, so the probes can fail
+		for index, (label, method, path, kwargs, key) in enumerate(probes):
+			with self.subTest(principal=self.staff.user, probe=label):
+				response = self.send(self.staff, method, path, f"fevt-comment-staff-{index}", **kwargs)
+				self.assertEqual(response.status, 200, (label, response.body))
+				if key is None:
+					self.assertEqual(response.body["data"]["name"], comment, label)
+				else:
+					self.assertIn(comment, [row["name"] for row in response.body[key]], label)
+
+
 class TestSeededAssignmentPool(BookingBlindCase):
 	def test_the_seeded_agent_pool_holds_no_booking_blind_user(self) -> None:
 		"""S3: a booking-blind user in the agent pool would make native assignment write a Notification Log that names
