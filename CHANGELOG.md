@@ -24,6 +24,16 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## acc-demo refresh procedure: frontend recreate, image IDs, overlay layouts, rollback copy (2026-12-07)
+
+- **Frontend after app recreate.** `deploy/refresh.sh` recreates `frontend` after the backend services; nginx had kept a stale upstream IP after a backend recreate (502s). A bounded health check (`/login` and `/api/method/ping` both 200 through the frontend, at most about 60 s) fails the run with the rollback procedure printed.
+- **Every app-image service on its intended image.** `websocket` joins the recreate set. `configurator` is recreated as a one-shot, must exit 0, and is never waited on as healthy. After migrate, the seven app-image services (backend, scheduler, queue-short, queue-long, websocket, frontend, configurator) must run the image ID their configured reference resolves to. `db`, `redis-*` and `n8n` are unchanged.
+- **Overlay layouts.** The overlay's ACC app source line may be the legacy `app/ai_call_center` or a release tree `releases/<sha>/apps/ai_call_center`; the script rewrites it, with no manual edit.
+- **Rollback copy before the overlay changes.** `compose.acc-demo.yaml.before` is saved before step d and names the previously live app source (read from the running backend), not the new release.
+- **Public-repo form.** The script moved to `deploy/refresh.sh` with `postcheck.py` and `fixtures.py` under `deploy/refresh/`; paths come from `ACC_DEMO_DIR` (default `$HOME/acc-demo`), `ACC_REPO_DIR`, `ACC_REFRESH_DIR` and `ACC_FRONTEND_URL`. No host names, addresses or secrets in the repository.
+- **Tests.** `tests/test_deploy_refresh.py`: static checks of the procedure and stubbed behavioural checks (overlay rewrite and refusals, snapshot ordering after a manual repoint, recreate order, one-shot exit, bounded health, image-ID gate). `pyproject.toml` excludes `deploy/refresh/` from ruff, which holds the verbatim Hub helpers.
+- **Out of scope (not changed):** the `FT.CREATE` error row, the redis and mariadb base tags in frappe_docker (the pins file governs), and the DEPLOY.md wording on the app mount.
+
 ## Nod MCP allowlist: ACC management tools over Frappe's native MCP (council 2026-12-07; follows F-EVT #6)
 
 - **What changed.** A Nod record role holder (`AI Team Supervisor`, `AI Operations Manager`) reaches `/api/v2/mcp` only through `nod_mcp.gate` (docs/12 §2.5): one OAuth bearer token per person; `initialize`, `ping`, `server/discover`, `tools/list` and notifications (never dispatched); `call_method` only, for `ticket_detail` (GET, Supervisor), `request_action` and `execute_action` (keyed, Supervisor), and `frappe.desk.query_report.run` for the three MIS reports with a per-report filter allowlist. `approve_action` and every other tool are refused. Refusals are framed (an `isError` tool result carrying the ACC envelope for `tools/call`, a JSON-RPC error otherwise) and audited as `mcp_tool_refused`; a 429 for the per-user budget (`nod_mcp_rate_limit`, default 60 per minute, every attempt).

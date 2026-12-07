@@ -134,3 +134,47 @@ Secrets are provisioned on the host only (n8n's encrypted credential store, Frap
 4. Generate one random signing secret (≥ 32 characters) on the host; enter it into the `AI Call Center signing secret` credential and into Frappe from `bench console` with `delivery.configure(endpoint_url="http://n8n:5678/webhook/ai-call-center/events", signing_secret=<read from the protected file>, enabled=True)`. Never paste it into a shell argument.
 5. Import [`../n8n/workflows/ai-call-center-error-callback.json`](../n8n/workflows/ai-call-center-error-callback.json), then [`../n8n/workflows/ai-call-center-event-router.json`](../n8n/workflows/ai-call-center-event-router.json); bind each node's credential by name; check the router's error workflow setting; activate both.
 6. Live checks to record as evidence (not done here): a signed synthetic `ticket.resolved` reaches `delivered`; a wrong signature and a stale timestamp get 401 with no Data Table row; `followup.requested` without consent sends nothing (E2E-23); an n8n failure reaches Frappe as `retryable_failure` and the ticket is unchanged (E2E-13); a lost acceptance becomes `unknown` and a late callback delivers once (E2E-36).
+
+## 8. Refreshing acc-demo
+
+`refresh.sh` deploys a commit that is on `origin/main` to the running acc-demo compose project, migrates, verifies and writes an evidence file. It is owner-attended: it takes a new backup on every run, never runs `down`, never removes volumes, and never touches n8n's data or the db and redis containers. Its gates and messages are unchanged from the reviewed procedure; `--dry-run` prints every state-changing step without changing anything.
+
+```bash
+~/acc-demo/refresh/refresh.sh <SHA> [--dry-run] [--accept-divergence] [--set-reset-keys] [--with-fixtures] [--with-n8n] [--live-sha <SHA>]
+```
+
+What the recreate step does, in order (all with `--no-deps`):
+
+1. The overlay's single ACC app source line is rewritten to `releases/<SHA>/apps/ai_call_center`. Both the legacy `app/ai_call_center` line and a previous release-tree line are accepted; anything else refuses.
+2. `configurator` is recreated as a one-shot. The script waits (bounded) for it to exit and requires exit status 0. It is never waited on as healthy.
+3. `backend`, `queue-short`, `queue-long`, `scheduler` and `websocket` are recreated together.
+4. `frontend` is recreated after them. nginx resolves `backend:8000` and `websocket:9000` once, when it starts, so a backend recreate without a frontend recreate leaves 502s.
+5. `/login` and `/api/method/ping` must both return 200 through the frontend, within at most six attempts (about 60 s). Otherwise the script exits non-zero and prints the rollback procedure.
+6. After migrate, every app-image service (the seven above) must run the image ID its configured image reference resolves to. A stale image fails the run.
+
+The rollback copy `snapshots/pre-refresh-<ts>/compose.acc-demo.yaml.before` is saved before the overlay changes and names the previously live app source, even when the overlay was repointed by hand earlier.
+
+Environment (all optional):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ACC_DEMO_DIR` | `$HOME/acc-demo` | the deployment directory (`dc.sh`, `compose.acc-demo.yaml`, `secrets/`, `snapshots/`, `evidence/`) |
+| `ACC_REPO_DIR` | `$HOME/projects/ai-call-center-mvp` | the checkout that holds `origin/main` (read with `git archive`) |
+| `ACC_REFRESH_DIR` | `$ACC_DEMO_DIR/refresh` | where `postcheck.py`, `fixtures.py`, `compose.n8n.override.yaml` and the lock file live |
+| `ACC_FRONTEND_URL` | the host address compose publishes for the frontend's port 8080 | base URL for the frontend health check |
+| `FRONT_HEALTH_ATTEMPTS`, `FRONT_HEALTH_INTERVAL`, `FRONT_HEALTH_MAX_TIME` | `6`, `2`, `4` | bounds of the frontend health check (seconds) |
+
+**Installing a new version on the Hub** (the script is copied, not run from the repository; keep the old files as backups):
+
+```bash
+cd ~/acc-demo/refresh
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+cp -p refresh.sh "refresh.sh.bak-$TS"
+cp -p postcheck.py "postcheck.py.bak-$TS"
+cp -p fixtures.py "fixtures.py.bak-$TS"
+cp /path/to/checkout/deploy/refresh.sh refresh.sh && chmod 755 refresh.sh
+cp /path/to/checkout/deploy/refresh/postcheck.py /path/to/checkout/deploy/refresh/fixtures.py .
+bash -n refresh.sh
+```
+
+Re-running a refresh whose services already run the target release on their intended images skips the recreate and still runs the frontend health check. Tests for the script are `tests/test_deploy_refresh.py` (static checks, and behavioural checks with stubbed docker, compose, curl and python; no Docker needed).
