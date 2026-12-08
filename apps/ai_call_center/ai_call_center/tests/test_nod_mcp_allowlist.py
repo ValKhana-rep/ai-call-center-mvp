@@ -286,6 +286,21 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		self.assertEqual([t["name"] for t in result["tools"]], ["call_method"])
 		self.no_rows(corr)
 
+	def test_tools_list_shaping_fails_closed_on_an_unexpected_body(self) -> None:
+		from werkzeug.wrappers import Response
+
+		response = Response("data: not-json", status=200, mimetype="text/event-stream")
+		setattr(frappe.local, nod_mcp.TOOLS_LIST_FLAG, True)
+		try:
+			nod_mcp.shape_tools_list(response)
+		finally:
+			delattr(frappe.local, nod_mcp.TOOLS_LIST_FLAG)
+		self.assertEqual(response.status_code, 500)
+		self.assertEqual(response.mimetype, "application/json")
+		body = json.loads(response.get_data(as_text=True))
+		self.assertEqual(body["error"]["code"], protocol.INTERNAL_ERROR)
+		self.assertNotIn("result", body)
+
 	def test_refused_protocol_method_is_a_jsonrpc_403_with_a_refusal_row(self) -> None:
 		principal = self.manager("proto")
 		response, corr = self.mcp(self.bearer(principal), rpc("resources/list"))

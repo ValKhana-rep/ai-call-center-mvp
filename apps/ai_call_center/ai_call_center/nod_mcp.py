@@ -179,6 +179,7 @@ def shape_tools_list(response: Any) -> None:
 		frappe.logger("ai_call_center.nod_mcp").error(f"nod mcp tools/list shaping failed: {type(exc).__qualname__}")
 		ctx = getattr(frappe.local, "mcp_request", None)
 		response.status_code = 500
+		response.mimetype = "application/json"
 		response.set_data(
 			json.dumps(
 				{
