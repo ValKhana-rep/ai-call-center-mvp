@@ -301,6 +301,13 @@ mis-mapped ingress would still send credentialed requests to whichever site it f
 followed, so a misconfigured endpoint cannot bounce `Authorization` to another host, but the operator must
 confirm the mapping (for example that the host resolves to the product host and serves only the demo site) before a run.
 
+The voice record checks (`acc_voice_records.py`) are the exception to the HTTP read-back identity above: all their
+record evidence comes from the Hub-side, read-only `hub-snapshot` command (one consistent `bench mariadb` transaction),
+because the read-back identity cannot read several of those doctypes and no permission is added. Their **site label
+match** compares the `--site` labels written into the snapshot files. It does not prove that `ACC_BASE_URL` serves that
+site. The operator's pre-call **site gate** (pre-call item 8 in
+`agent/tests/voice/harness/RECORD-CHECKS-AND-CLEANUP.md`) is the control for that.
+
 ## Disruption safety
 
 - **Targets are validated.** Names must match `^[A-Za-z0-9][A-Za-z0-9_.-]*$` and are passed after `--`. The
