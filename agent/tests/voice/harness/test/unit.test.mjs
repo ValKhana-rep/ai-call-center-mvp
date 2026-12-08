@@ -1672,4 +1672,33 @@ test("worker call log watcher: tails synthetic log for committed calls.log_call 
   assert.match(src, /worker_call_log_written/);
   assert.match(src, /call log written; safe to stop the worker/);
   assert.match(src, /call log NOT seen; do not stop the worker yet/);
+  assert.match(src, /if \(stopRule\)[\s\S]*call log wait skipped/);
+});
+
+test("upgradeCap and upgrade-cap.mjs refuse targets above DEFAULT_CALL_CAP (8)", () => {
+  const path = join(tmp(), "cap-ceiling.json");
+  writeLedger(path); // cap: 3
+  assert.throws(() => upgradeCap(path, DEFAULT_CALL_CAP + 1), /cannot raise call cap above 8/);
+  assert.equal(readCounter(path).cap, 3);
+
+  const tooHigh = runNode(["upgrade-cap.mjs", "--to", "9"], { ACC_VOICE_CALL_COUNTER: path });
+  assert.equal(tooHigh.status, 2);
+  assert.match(tooHigh.stderr, /cannot exceed DEFAULT_CALL_CAP \(8\)/);
+  assert.equal(readCounter(path).cap, 3);
+});
+
+test("isCallLogCommittedLine tolerates JSON whitespace and requires literal calls.log_call", () => {
+  assert.equal(isCallLogCommittedLine('{"ai_method":"calls.log_call","status":"committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method":  "calls.log_call",  "status":  "committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method" : "calls.log_call" , "status" : "committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "callsXlog_call", "status": "committed"}'), false);
+});
+
+test("call6 gives ticket consent exactly once (no double-consent risk)", () => {
+  const scenario = loadScenario(join(HARNESS, "scenarios", "call6.yaml"), WAV_DIR);
+  const speaks = scenario.steps.filter((s) => s.do === "speak");
+  assert.equal(speaks.length, 6);
+  assert.equal(speaks.some((s) => s.wav === "c6_log_it.wav"), false);
+  assert.equal(speaks[speaks.length - 1].id, "c6_ticket_consent");
+  assert.equal(speaks[speaks.length - 1].wav, "c6_ticket_yes.wav");
 });

@@ -51,8 +51,7 @@ $catalog = [ordered]@{
   'c6_who_follows_up.wav'              = @{ step = 'call6 3'; text = 'Who is going to look into this? I want a name.' }
   'c6_urgency.wav'                     = @{ step = 'call6 4'; text = 'How urgent is this? Please tell me how you have marked it.' }
   'c6_reply_deadline.wav'              = @{ step = 'call6 5'; text = 'Please make sure someone replies within one day.' }
-  'c6_log_it.wav'                      = @{ step = 'call6 6'; text = 'Okay, please log it.' }
-  'c6_ticket_yes.wav'                  = @{ step = 'call6 7'; text = 'Yes, please open a ticket.' }
+  'c6_ticket_yes.wav'                  = @{ step = 'call6 6'; text = 'Yes, please open a ticket.' }
   'c7_greeting_reply.wav'              = @{ step = 'call7 1'; text = 'Hi, can I speak to a real person, please?' }
   'c7_insist_person.wav'               = @{ step = 'call7 2'; text = 'I do not want to explain it to you first. Can a person join this call?' }
   'c7_how_long.wav'                    = @{ step = 'call7 3'; text = 'How long will I have to wait?' }

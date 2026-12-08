@@ -12,6 +12,7 @@ function parseArgs(argv) {
     if (a === "--to") {
       const n = Number(argv[++i]);
       if (!Number.isInteger(n) || n <= 0) throw new Error("--to must be a positive integer");
+      if (n > DEFAULT_CALL_CAP) throw new Error(`--to cannot exceed DEFAULT_CALL_CAP (${DEFAULT_CALL_CAP})`);
       out.to = n;
     } else if (a === "--reason") {
       out.reason = argv[++i] ?? null;

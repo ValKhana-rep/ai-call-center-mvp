@@ -278,19 +278,6 @@
                      "sha256":  "4571eeac6889a4a8e8b753d04960aeb831f4e5b59e41b659af70114d95bf1863"
                  },
                  {
-                     "file":  "c6_log_it.wav",
-                     "step":  "call6 6",
-                     "scripted":  true,
-                     "text":  "Okay, please log it.",
-                     "duration_s":  2.48,
-                     "sample_rate":  16000,
-                     "channels":  1,
-                     "bits":  16,
-                     "note":  "Call 6 caller line (scenarios/call6.yaml). Synthetic complaint.",
-                     "placeholder":  false,
-                     "sha256":  "42c8ab78ac276504f302e8618a5f2995a9cf6d54499c5c56bc3a0c88cf4431c3"
-                 },
-                 {
                      "file":  "c6_reply_deadline.wav",
                      "step":  "call6 5",
                      "scripted":  true,
@@ -461,7 +448,7 @@
                  },
                  {
                      "file":  "c6_ticket_yes.wav",
-                     "step":  "call6 7",
+                     "step":  "call6 6",
                      "scripted":  true,
                      "duration_s":  2.8,
                      "sample_rate":  16000,

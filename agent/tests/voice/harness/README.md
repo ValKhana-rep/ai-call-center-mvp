@@ -149,7 +149,7 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 
 ```powershell
 npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 109 hermetic unit tests
+npm test                                                   # 118 hermetic unit tests
 node ordering-dry-run.mjs scenarios\call2.yaml            # synthetic capture, no browser, no network (X-10)
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
@@ -203,7 +203,7 @@ printed.**
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs` (109 tests, including the ordering-proof tests and the calls 4-8 check): env parsing, redaction and the leak check, leak
+`npm test` runs `test/unit.test.mjs` (118 tests, including the ordering-proof tests and the calls 4-8 check): env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),

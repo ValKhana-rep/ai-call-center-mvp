@@ -455,8 +455,14 @@ async function main(args) {
       // Hang up, then tail ACC_WORKER_LOG until the worker writes its shutdown TP Call Log
       // (`calls.log_call` with `status: "committed"`, typically ~20 s after room empty timeout; wait up to 90 s).
       if (snap.conn && snap.conn !== "disconnected") await page.click("#disconnect").catch(() => {});
-      const callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: CALL_LOG_WAIT_MS });
-      const callLogMsg = callLogWritten ? "call log written; safe to stop the worker" : "call log NOT seen; do not stop the worker yet";
+      let callLogWritten = false;
+      let callLogMsg;
+      if (stopRule) {
+        callLogMsg = `call log wait skipped (stop rule fired: ${stopRule})`;
+      } else {
+        callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: CALL_LOG_WAIT_MS });
+        callLogMsg = callLogWritten ? "call log written; safe to stop the worker" : "call log NOT seen; do not stop the worker yet";
+      }
       verdict.checks.push({ name: "worker_call_log_written", ok: callLogWritten, detail: callLogMsg });
       console.log(callLogMsg);
       // End clock sample (X-10): the second offset, after the worker's shutdown write has had time to land.

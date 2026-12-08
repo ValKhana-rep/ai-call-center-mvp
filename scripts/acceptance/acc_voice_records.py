@@ -1811,7 +1811,7 @@ def evaluate_check_call(
     dry_run: bool = False,
     expect: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """The whole call 2 / call 3 Hub check: the ordering proof plus the record count and attribution
+    """The whole calls 2-8 Hub check: the ordering proof plus the record count and attribution
     rules, from the pre-run snapshot and the post-hangup timeline only. Pure."""
     if call not in ORDERING_CALLS:
         raise ValueError(f"no call 2-8 rules for {call}")
@@ -1892,7 +1892,7 @@ def evaluate_check_call(
 
 
 def cmd_check_call(args: argparse.Namespace) -> int:
-    """The call 2-3 Hub entry point. Reads the run folder (no mid-call snapshot), writes
+    """The calls 2-8 Hub entry point. Reads the run folder (no mid-call snapshot), writes
     records-ordering.json and records-check-call.json. Exit 0 PASS, 4 PASS-UNATTRIBUTED, 1 FAIL."""
     try:
         expect = parse_expect(args.expect, set(COUNTED))

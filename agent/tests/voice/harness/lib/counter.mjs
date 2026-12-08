@@ -151,6 +151,9 @@ export function upgradeCap(path, newCap = DEFAULT_CALL_CAP, { reason = null, whe
   if (!Number.isInteger(newCap) || newCap <= 0) {
     throw new Error("new cap must be a positive integer; refusing to upgrade");
   }
+  if (newCap > DEFAULT_CALL_CAP) {
+    throw new Error(`cannot raise call cap above ${DEFAULT_CALL_CAP} (got ${newCap}); refusing`);
+  }
   if (!existsSync(path)) throw new Error("call counter file does not exist; refusing to upgrade");
   if (existsSync(haltPathFor(path))) throw new Error("campaign halted (halt marker present); refusing to upgrade");
   const release = acquireLock(path);

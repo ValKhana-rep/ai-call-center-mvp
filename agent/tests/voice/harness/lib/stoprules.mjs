@@ -166,9 +166,12 @@ export function createStopWatcher(onStop) {
 
 export const CALL_LOG_WAIT_MS = 90000;
 
+const CALL_LOG_METHOD_RE = /"ai_method"\s*:\s*"calls\.log_call"/;
+const CALL_LOG_STATUS_RE = /"status"\s*:\s*"committed"/;
+
 // True when a worker log line records a committed TP Call Log write at job shutdown.
 export function isCallLogCommittedLine(line) {
-  return typeof line === "string" && line.includes('"ai_method": "calls.log_call"') && line.includes('"status": "committed"');
+  return typeof line === "string" && CALL_LOG_METHOD_RE.test(line) && CALL_LOG_STATUS_RE.test(line);
 }
 
 // Incremental watcher for the worker's shutdown call-log write (`calls.log_call` committed).
