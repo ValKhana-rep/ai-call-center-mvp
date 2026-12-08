@@ -24,6 +24,10 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: n8n Crypto node credential type
+
+- **Fix (n8n):** the Crypto node HMAC key is bound to credential type `crypto` (field `hmacSecret`), not `cryptoApi`, which n8n does not define. Verified against n8n-nodes-base 2.48.4 (`dist/credentials/Crypto.credentials.js`, `dist/nodes/Crypto/v2/CryptoV2.node.js`). Affects `n8n/workflows/ai-call-center-event-router.json`, `n8n/workflows/ai-call-center-error-callback.json`, `n8n/README.md`, `docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md`, and `tests/n8n_contract.py`. Credential display names are unchanged. A contract test now rejects any `cryptoApi` reference.
+
 ## Unreleased: review nits follow-up (PRs #18–#20)
 
 - Voice record check `resolve_session` normalises missing `target_doctype` / `target_name` on AI Operation rows with `.get(...) or None` (no crash on a row that omits them); test added in `test_acceptance_voice_records`.

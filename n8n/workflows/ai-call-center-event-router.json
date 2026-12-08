@@ -131,7 +131,7 @@
         200
       ],
       "credentials": {
-        "cryptoApi": {
+        "crypto": {
           "id": "aiccSigningSecret",
           "name": "AI Call Center signing secret"
         }
@@ -968,7 +968,7 @@
         300
       ],
       "credentials": {
-        "cryptoApi": {
+        "crypto": {
           "id": "aiccSigningSecret",
           "name": "AI Call Center signing secret"
         }
