@@ -1673,15 +1673,19 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		self.change_supervisor_docperm(7, {"read": 0})
 		# no caller filter: the default Open category is server-side, so the queue runs (Sol Low, round 3)
 		rows, context = ai_team_queue.queue_rows(sup.user, {})
-		level_seven =("agent_group", "priority", "status_category", "response_by", "resolution_by")
+		# the level-7 queue fields are read from the site's HD Ticket meta (property setters can move a field, e.g.
+		# ticket_type), not hardcoded; the ones the brief names must be among them
+		meta = frappe.get_meta(nod_access.TICKET)
+		level_seven = {f for f in QUEUE_FIELDS if meta.get_field(f) and meta.get_field(f).permlevel == 7}
+		self.assertTrue({"agent_group", "priority", "status_category", "response_by", "resolution_by"} <= level_seven)
 		self.assertEqual(context["fields"], [f for f in QUEUE_FIELDS if f not in level_seven])
 		self.assertIn("name", context["fields"])
 		self.assertEqual([r["ticket"] for r in rows], [ticket["name"]])
 		# no value of a level-7 field: their row keys are absent (``team`` is the popped agent_group, set to None)
-		self.assertFalse(set(rows[0]) & {"priority", "status_category", "response_by", "resolution_by"})
+		self.assertFalse(set(rows[0]) & (level_seven - {"agent_group"}))
 		self.assertIsNone(rows[0]["team"])
 		columns = [c["fieldname"] for c in ai_team_queue.columns(context["fields"])]
-		level_seven_columns = {"team", "priority", "status_category", "response_by", "resolution_by"}
+		level_seven_columns = {"team" if f == "agent_group" else f for f in level_seven}
 		self.assertEqual(columns, [c for c in QUEUE_COLUMNS if c not in level_seven_columns])
 
 	def test_x07_queue_refuses_a_caller_filter_on_an_unreadable_field(self) -> None:
