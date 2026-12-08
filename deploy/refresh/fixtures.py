@@ -265,9 +265,17 @@ def non_automatic_roles(user):
     return {role for role in user_roles(user) if role not in AUTOMATIC_ROLES}
 
 
+def active_hd_agent(user):
+    """True when an enabled HD Agent record exists for the user. An inactive record does not count."""
+    return bool(frappe.db.exists("HD Agent", {"user": user, "is_active": 1}))
+
+
 def sup_a_usable(user):
-    """SUP-A is usable only when it exists, is enabled and its non-automatic roles are exactly {AI Team Supervisor}."""
+    """SUP-A is usable only when it exists, is enabled, its non-automatic roles are exactly {AI Team Supervisor}
+    and no active HD Agent record is left on it (a leftover one is the operator's to deactivate, see README)."""
     if not frappe.db.exists("User", user) or not frappe.db.get_value("User", user, "enabled"):
+        return False
+    if active_hd_agent(user):
         return False
     return non_automatic_roles(user) == {SUP_ROLE}
 
@@ -304,6 +312,9 @@ def ensure_sup_a(user):
         return None
     if not frappe.db.get_value("User", user, "enabled"):
         REPORT.append("SUP-A disabled: skipped")
+        return None
+    if active_hd_agent(user):
+        REPORT.append("SUP-A active HD Agent: skipped (deactivate it by hand, see README)")
         return None
     name = TEAM_NAMES.get(TEAM_A)
     if not name:

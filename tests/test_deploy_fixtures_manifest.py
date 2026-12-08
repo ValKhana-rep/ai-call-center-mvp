@@ -106,7 +106,7 @@ class _PendingDoc:
             site.hd_agent_inserts.append(user)
             if user in site.users and "Agent" not in site.users[user]["roles"]:
                 site.users[user]["roles"].append("Agent")  # Helpdesk hd_agent.py set_user_roles
-            site.hd_agents.append({"user": user})
+            site.hd_agents.append({"user": user, "is_active": data.get("is_active", 1)})
             self.name = user
         elif kind == "HD Team":
             self.name = f"HD-TEAM-{len(site.teams) + 1}"
@@ -140,7 +140,7 @@ class _FakeDB:
         if doctype == "Role":
             return filters in site.known_roles
         if doctype == "HD Agent":
-            return any(a["user"] == filters["user"] for a in site.hd_agents)
+            return any(_match(a, filters) for a in site.hd_agents)
         return False
 
     def get_value(self, doctype: str, filters: Any, fieldname: str | None = None) -> Any:
@@ -463,6 +463,44 @@ def test_sup_a_already_a_member_is_a_no_op(fx: Any, site: FakeSite) -> None:
     fx.ensure_sup_a(fx.SUP_A)
     assert fx.REPORT == []
     assert site.teams["HD-TEAM-A"]["users"] == [fx.SUP_A]
+    assert fx.NOD_STATE["ready"] is True
+
+
+def test_sup_a_with_an_active_hd_agent_is_not_usable_and_not_ready(fx: Any, site: FakeSite) -> None:
+    site.add_user(fx.SUP_A, [SUP_ROLE])
+    # a leftover record, not made by the writer
+    site.hd_agents.append({"user": fx.SUP_A, "is_active": 1})
+    _with_team_a(site, fx)
+    assert fx.sup_a_usable(fx.SUP_A) is False
+    fx.ensure_sup_a(fx.SUP_A)
+    # no membership change while the record is active
+    assert fx.SUP_A not in site.teams["HD-TEAM-A"]["users"]
+    assert fx.REPORT == ["SUP-A active HD Agent: skipped (deactivate it by hand, see README)"]
+    assert fx.NOD_STATE["ready"] is False
+    assert site.users[fx.SUP_A]["roles"] == [SUP_ROLE]  # roles untouched
+    # record neither deleted nor changed
+    assert len(site.hd_agents) == 1 and site.hd_agents[0]["is_active"] == 1
+    assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is False
+    assert fx.FAILURES == []
+
+
+def test_sup_a_becoming_active_after_its_membership_step_makes_the_map_not_ready(
+    fx: Any, site: FakeSite
+) -> None:
+    site.add_user(fx.SUP_A, [SUP_ROLE])
+    _with_team_a(site, fx)
+    fx.ensure_sup_a(fx.SUP_A)
+    assert fx.NOD_STATE["ready"] is True
+    site.hd_agents.append({"user": fx.SUP_A, "is_active": 1})  # appears later in the run
+    assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is False
+
+
+def test_sup_a_with_an_inactive_hd_agent_is_still_usable(fx: Any, site: FakeSite) -> None:
+    site.add_user(fx.SUP_A, [SUP_ROLE])
+    site.hd_agents.append({"user": fx.SUP_A, "is_active": 0})
+    _with_team_a(site, fx)
+    assert fx.sup_a_usable(fx.SUP_A) is True
+    fx.ensure_sup_a(fx.SUP_A)
     assert fx.NOD_STATE["ready"] is True
 
 
