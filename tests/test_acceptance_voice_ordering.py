@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 from email.utils import formatdate
 from pathlib import Path
 from types import SimpleNamespace
@@ -162,8 +163,16 @@ def test_time_parsers_refuse_the_wrong_kind_of_timestamp() -> None:
 
 def _write_case(tmp_path: Path, call: str, mode: str) -> Path:
     capture, pre, post = dryrun.build(call, mode)
+    series_pre, series_post = dryrun.build_series(call, mode, pre, post)
     folder = tmp_path / f"{call}-{mode}"
-    dryrun._write(folder, copy.deepcopy(capture), copy.deepcopy(pre), copy.deepcopy(post))
+    dryrun._write(
+        folder,
+        copy.deepcopy(capture),
+        copy.deepcopy(pre),
+        copy.deepcopy(post),
+        copy.deepcopy(series_pre),
+        copy.deepcopy(series_post),
+    )
     return folder
 
 
@@ -304,7 +313,7 @@ def test_unattributed_pass_is_exit_four_and_a_wrong_name_fails(tmp_path: Path) -
         _check(
             folder,
             "call2",
-            expect=["appointments=APMT-WRONG", "events=EVT-0001", "call_logs=AI-CALL-1"],
+            expect=["appointments=APMT-WRONG", "events=EV00001", "call_logs=AI-CALL-1"],
         )
         == rec.EXIT_FAIL
     )
@@ -500,3 +509,134 @@ def test_timeline_refuses_when_a_row_appears_between_the_two_reads(
 
 
 # ---- the CLI on a run folder: read-only, no network ----------------------------------------------
+# ---- X-10 item 6: series-backed counters (a permanent delete leaves a gap) ----------------------
+TAB = chr(9)
+NL = chr(10)
+
+
+def _series_rules(folder: Path) -> list[dict[str, Any]]:
+    rules: list[dict[str, Any]] = _report(folder)["series"]["rules"]
+    return rules
+
+
+def test_a_series_gap_fails_on_the_counter_rule_and_nothing_else(tmp_path: Path) -> None:
+    folder = _write_case(tmp_path, "call2", "series-gap")
+    assert _check(folder, "call2") == rec.EXIT_FAIL
+    failing = [r["rule"] for r in _series_rules(folder) if not r["ok"]]
+    assert failing and all(name.startswith("counter ''") for name in failing)
+    assert _report(folder)["ordering_status"] == "PASS"
+
+
+def test_missing_series_files_fail_for_both_calls(tmp_path: Path) -> None:
+    for call in ("call2", "call3"):
+        folder = _write_case(tmp_path, call, "series-missing")
+        assert _check(folder, call) == rec.EXIT_FAIL
+        details = {r.get("detail") for r in _series_rules(folder)}
+        assert "file missing or unreadable" in details
+
+
+def test_series_files_for_another_run_or_taken_long_before_the_snapshots_fail(
+    tmp_path: Path,
+) -> None:
+    folder = _write_case(tmp_path, "call2", "series-run-id-mismatch")
+    assert _check(folder, "call2") == rec.EXIT_FAIL
+    assert "not bound to the expected run" in {r.get("detail") for r in _series_rules(folder)}
+    folder = _write_case(tmp_path, "call3", "series-stale")
+    assert _check(folder, "call3") == rec.EXIT_FAIL
+    stale = [r for r in _series_rules(folder) if "within 300 s" in r["rule"]]
+    assert stale and not stale[0]["ok"]
+
+
+def test_a_pass_case_carries_series_rules_that_all_hold(tmp_path: Path) -> None:
+    folder = _write_case(tmp_path, "call2", "pass")
+    assert _check(folder, "call2") == rec.EXIT_PASS
+    rules = _series_rules(folder)
+    assert rules and all(r["ok"] for r in rules)
+
+
+def test_a_created_name_outside_its_series_pattern_fails_the_series_check() -> None:
+    _capture, pre, post = dryrun.build("call2", "pass")
+    series_pre, series_post = dryrun.build_series("call2", "pass", pre, post)
+    assert post is not None and series_post is not None
+    post["names"]["appointments"] = ["APMT-NO-COUNTER"]
+    result = rec.evaluate_series(series_pre, series_post, pre, post, expect_run_id=dryrun.RUN_ID)
+    assert result["status"] == "FAIL"
+    assert any("follow the series pattern" in r["rule"] and not r["ok"] for r in result["rules"])
+
+
+def test_parse_series_rows_refuses_any_row_it_cannot_place() -> None:
+    assert rec.parse_series_rows(TAB + "5" + NL + "EV" + TAB + "12" + NL) == {"": 5, "EV": 12}
+    for bad in (
+        "APMT-x" + TAB + "3" + NL,
+        TAB + "5" + NL + TAB + "6" + NL,
+        TAB + "five" + NL,
+        "EV" + TAB + "1" + TAB + "extra" + NL,
+    ):
+        with pytest.raises(ValueError):
+            rec.parse_series_rows(bad)
+
+
+def test_series_snapshot_writes_a_bound_file_from_fixed_read_only_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen["cmd"] = cmd
+        seen["input"] = kwargs.get("input")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=TAB + "5" + NL + "EV" + TAB + "12" + NL, stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    out = tmp_path / "record-snapshots" / "series-pre-run.json"
+    argv = [
+        "series-snapshot",
+        "--label",
+        "pre-run",
+        "--run-id",
+        "run-1",
+        "--site",
+        "acc-demo",
+        "--out",
+        str(out),
+    ]
+    assert rec.main(argv) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["series"] == {"": 5, "EV": 12}
+    assert data["run_id"] == "run-1" and data["label"] == "pre-run" and "taken_at" in data
+    assert seen["cmd"][:4] == ["bench", "--site", "acc-demo", "mariadb"]
+    sql = str(seen["input"]).strip().rstrip(";").upper()
+    assert sql.startswith("SELECT ") and "TABSERIES" in sql
+    assert not any(word in sql for word in ("UPDATE", "INSERT", "DELETE", "DROP"))
+
+
+def test_series_snapshot_fails_closed_with_no_file_when_bench_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="error text")
+
+    monkeypatch.setattr(subprocess, "run", failing)
+    out = tmp_path / "series-pre-run.json"
+    argv = [
+        "series-snapshot",
+        "--label",
+        "pre-run",
+        "--run-id",
+        "run-1",
+        "--site",
+        "acc-demo",
+        "--out",
+        str(out),
+    ]
+    assert rec.main(argv) == 1
+    assert not out.exists()
+
+
+def test_an_expected_appointment_name_may_carry_the_customer_name_with_a_space() -> None:
+    assert rec.parse_expect(["appointments=APMT-Alex Rivera-0001"], set(rec.COUNTED)) == {
+        "appointments": "APMT-Alex Rivera-0001"
+    }
+    with pytest.raises(ValueError):
+        rec.parse_expect(["appointments=APMT-bad;name-0001"], set(rec.COUNTED))

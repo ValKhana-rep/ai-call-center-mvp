@@ -145,6 +145,7 @@ python3 scripts/acceptance/acc_voice_records.py check-call --run-dir "$RUN" --ca
 ```
 
 `$RUN_ID` is the `ACC_VOICE_RUN_ID` the harness was started with. Call 1 uses `check --call call1` (section 2).
+Calls 2 and 3 also need the two `series-snapshot` files (section 2.4): run each one right after its record snapshot.
 
 `$RUN` is the run folder copied to the Hub (its `record-snapshots/` holds `pre-run.json`).
 Only `pre-run.json` travels back to the operator machine before the call, as the file that
@@ -200,11 +201,11 @@ the record count and attribution rules of section 2. Full rules and limits: harn
 
 Run order for a call 2 or 3 run (`$RUN_ID` = `ACC_VOICE_RUN_ID`):
 
-1. Before the call: `snapshot --label pre-run --run-id $RUN_ID` on the Hub (step 1 above). Start the harness with
+1. Before the call: `snapshot --label pre-run --run-id $RUN_ID` on the Hub (step 1 above), then `series-snapshot --label pre-run` (section 2.4). Start the harness with
    `ACC_VOICE_RUN_ID` set. It writes `ordering-capture.json` into the bundle: the two raw clock samples (send and
    receive times and the Date header), and the step markers (run start, yes, Confirm click, step 13 or 19, hangup,
    run end).
-2. After the harness: copy the bundle to the Hub. `timeline --label post-hangup --run-id $RUN_ID` (step 2 above).
+2. After the harness: copy the bundle to the Hub. `timeline --label post-hangup --run-id $RUN_ID` (step 2 above), then `series-snapshot --label post-hangup` (section 2.4).
 3. On the Hub: `check-call --run-dir "$RUN" --call call2|call3 --run-id $RUN_ID --expect ...`. It writes
    `records-ordering.json` and `records-check-call.json`. Only status PASS counts (exit 0; exit 4 means PASS without an
    attributed name and does not count).
@@ -240,12 +241,103 @@ Still required before a live call 2 or 3 (not solved by the checker; listed so t
 
 - **L4, Hub clock.** The Hub must verify that `ACC_SITE_CLOCK_URL`'s Date header reflects the Hub clock, not an edge
   proxy's, before the live calls.
-- **Permanent delete without a tombstone (residual).** A Frappe record can be deleted without a Deleted Document row.
-  Appointment is named from an `APMT-` series, and its counter lives in `tabSeries`. No read-only, whitelisted endpoint
-  for that counter is in this repository, so the checker cannot yet compare it. Created-then-deleted records inside the
-  window are therefore caught only when a Deleted Document row exists. Owner decision needed (see the X-10 register note).
+- **Permanent delete without a tombstone (X-10 item 6).** Closed for the series-backed doctypes (Appointment, HD Ticket,
+  Event) by the counter check in section 2.4. **Residual, not closed:** hash, field and autoincrement doctypes (AI
+  Confirmation, AI Handoff Grant, AI Verification Challenge, TP Call Log) have no counter; a permanent delete of one is
+  caught only by a Deleted Document row (section 2.4, residual).
 - **Deleted Document read permission.** Reading Deleted Document needs the read-back user's read permission on that
   doctype (SEC-02d). Without it the check fails closed.
+
+## 2.4 Series-backed counters (X-10 item 6): permanent deletes leave a gap
+
+A record named from a series gets its number from a counter row in `tabSeries`. The counter moves when a number is
+taken, not when a row exists. So a record created in the call window and then deleted permanently (no Deleted Document
+row) still moves its counter. The check compares the counter movement with the names that survive in the window.
+
+**Source (pinned Frappe 16.56.0, `frappe/__init__.py`).** `frappe/model/naming.py`: `parse_naming_series` (lines
+326-407) takes the text before a `#` part as the counter key, and `getseries` (408-423) reads and increments
+`tabSeries`. `_format_autoname` (588-600) parses each `{...}` on its own. `NamingSeries.generate_next_name` (80-84)
+parses a dotted series in one pass.
+
+| Doctype (counted) | Autoname (source file) | Counter key (`tabSeries.name`) | Series-backed | Permanent delete detected by |
+|---|---|---|---|---|
+| Appointment | `format:APMT-{customer_name}-{####}` (erpnext `crm/doctype/appointment/appointment.json`) | `""` (the `{####}` part is parsed alone) | yes | series check |
+| HD Ticket | `.####` (helpdesk `hd_ticket.json`) | `""`, **shared** with Appointment | yes | series check |
+| Event | `EV.#####` (frappe `desk/doctype/event/event.json`) | `"EV"` | yes | series check |
+| TP Call Log | `field:id` (telephony `tp_call_log.json`); name `AI-CALL-<session>` | none | no | Deleted Document only (residual) |
+| AI Confirmation, AI Handoff Grant, AI Verification Challenge | `hash` (`apps/ai_call_center/.../doctype/*.json`) | none | no | Deleted Document only (residual) |
+
+**Discrepancy to confirm on the Hub.** The comment in `apps/ai_call_center/ai_call_center/tests/test_book03_capacity.py`
+(line 580) names the Appointment counters `APMT-BOOK03 ...` rows. The pinned source says the key is `""`. The check
+does not depend on either reading being right: it fails closed (see "What fails"). The first Hub `series-snapshot`
+shows which rows exist. If a created Appointment does not match its `""` row, stop and report; do not run a live call.
+
+### What the check does
+
+`series-snapshot` (Hub, read-only) runs the fixed statement
+`SELECT name, current FROM tabSeries WHERE name IN ('', 'EV');` through `bench --site <site> mariadb --batch
+--skip-column-names` on stdin. There is no user SQL, no write, and no read-back key: the bench site's own database login
+is used. Output is never printed; a failure prints the error class only and writes no file. The file carries
+`label`, `run_id` (`ACC_VOICE_RUN_ID`), `site`, `keys`, `series` (key to current value) and `taken_at` (UTC).
+
+`check-call` (calls 2 and 3) now REQUIRES `record-snapshots/series-pre-run.json` and
+`record-snapshots/series-post-hangup.json`. For each key, `post current - pre current` must equal the number of names
+the key numbers that are new between the pre-run snapshot and the post-hangup timeline. Missing, unreadable, unbound
+or malformed files FAIL. A created name that does not match its doctype's series pattern FAILS.
+
+| Rule (in `records-check-call.json`, key `series`) | Fails when |
+|---|---|
+| series pre-run and post-hangup: present, bound to `ACC_VOICE_RUN_ID`, well formed | a file is missing (`file missing or unreadable`), its run id differs, or its counters are malformed |
+| series snapshots within 300 s of the pre-run snapshot and the timeline; pre-run before post-hangup | a file was taken earlier or later than its pair allows |
+| created names follow the series pattern (Appointment `APMT-<name>-####`, HD Ticket digits, Event `EV#####`) | a name the counter could not have produced |
+| `counter ''` (Appointment, HD Ticket): delta equals the names it numbers | any gap (a number taken and not kept) or an unexplained number |
+| `counter 'EV'` (Event): delta equals the names it numbers | any gap |
+
+A gap in the window therefore FAILS the call with the counter rule, and nothing else is needed to see it.
+
+### Hub commands (read-only; run ON THE HUB from the repository root)
+
+`$RUN_ID` is `ACC_VOICE_RUN_ID`, `$RUN` the run folder on the Hub, `<site>` the bench site (`acc-demo`), and
+`<bench dir>` the bench folder. Run each series snapshot right after its record snapshot in section 2.2:
+
+```bash
+# A. Pre-run, immediately before the call (after `snapshot --label pre-run`, within 30 minutes of the call).
+python3 scripts/acceptance/acc_voice_records.py series-snapshot --label pre-run --run-id "$RUN_ID" --site <site> --bench-dir "<bench dir>" --out "$RUN/record-snapshots/series-pre-run.json"
+
+# B. Post-hangup, right after `timeline --label post-hangup` (after the harness run and its 5 s wait).
+python3 scripts/acceptance/acc_voice_records.py series-snapshot --label post-hangup --run-id "$RUN_ID" --site <site> --bench-dir "<bench dir>" --out "$RUN/record-snapshots/series-post-hangup.json"
+
+# C. Unchanged: the call 2 or 3 check now also reads both series files.
+python3 scripts/acceptance/acc_voice_records.py check-call --run-dir "$RUN" --call call2 --run-id "$RUN_ID" --expect "appointments=<APPT>" --expect "events=<EV>" --expect "call_logs=AI-CALL-<session>"
+```
+
+`--expect` names may now carry the customer name with a space (`APMT-Alex Rivera-0001`). Before this change the
+name pattern refused such names (exit 2), so a live call 2 with that persona could not be checked.
+
+Keep both series files in the bundle beside `records-check-call.json`. Only `check-call` status PASS (exit 0) counts.
+
+### Dry run (no site, no network)
+
+`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` runs 48 synthetic cases through
+`check-call --dry-run`: 31 for call 2 and 17 for call 3. The pass case of each call must PASS; every other case must
+FAIL with exit 1. The four series cases (`series-gap`, `series-missing`, `series-stale`, `series-run-id-mismatch`)
+exercise the new rules: `series-gap` adds one to the `''` counter (a number taken, no row) and FAILS on that counter
+rule alone; `series-missing` removes both series files and FAILS on `file missing or unreadable`; `series-stale`
+moves the post-hangup file 600 s away from the timeline; `series-run-id-mismatch` binds the files to another run.
+
+Tests: `tests/test_acceptance_voice_ordering.py` (run it with the repository's `uv run pytest`, or with the venv
+`python -m pytest tests/test_acceptance_voice_ordering.py`) covers the same fixtures, a created name outside its series
+pattern, the strict parser for `tabSeries` rows, the read-only SQL, and a fail-closed `series-snapshot` with no file.
+
+### Residual, stated
+
+- Hash, field and autoincrement doctypes (AI Confirmation, AI Handoff Grant, AI Verification Challenge, TP Call Log)
+  have no counter. A permanent delete of one of them is caught only by a Deleted Document row. Their creation is still
+  checked, and a missing Deleted Document read permission still fails closed (below).
+- A counter shared across doctypes (`''`: Appointment and HD Ticket) is checked as one sum. A gap in one of them
+  is visible; which of the two left it is not, and the name lists identify it.
+- If the Hub shows a different key than the source reading, the sums disagree and the check FAILS. That is the
+  intended failure mode. Fixing the key is a code change through review, not a runbook edit.
 
 ## 3. Expected checks the harness cannot make (listed so they are not assumed)
 

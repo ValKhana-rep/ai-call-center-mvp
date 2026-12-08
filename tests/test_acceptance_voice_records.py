@@ -590,7 +590,7 @@ def test_parse_expect_accepts_known_metrics_only() -> None:
     with pytest.raises(ValueError):
         parse_expect(["nope=AI-CALL-1"], set(acc_voice_records.COUNTED))
     with pytest.raises(ValueError):
-        parse_expect(["call_logs=AI CALL"], set(acc_voice_records.COUNTED))
+        parse_expect(["call_logs=AI/CALL-1"], set(acc_voice_records.COUNTED))
 
 
 # ---- client: name listings never truncate silently --------------------------------------------

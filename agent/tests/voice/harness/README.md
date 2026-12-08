@@ -254,8 +254,8 @@ evidence; the Hub checks it.
    `records-ordering.json` and `records-check-call.json`. It exits 0 only for PASS; exit 4 is PASS without an attributed
    name and does not count.
 4. `ordering --run-dir <run> --call call2|call3 --run-id <id>` runs the proof alone (pure: no site, no key).
-5. `ordering-dry-run --out <folder>` runs 40 synthetic cases through `check-call --dry-run` (call 2 and call 3, pass and
-   every fail mode). Each must give its expected status and exit code.
+5. `ordering-dry-run --out <folder>` runs 48 synthetic cases through `check-call --dry-run` (call 2: 31, call 3: 17; pass
+   and every fail mode, including the four series-counter cases). Each must give its expected status and exit code.
 
 **Clock (recomputed by the checker).** The checker rebuilds each sample's offset, round trip and uncertainty from the raw
 evidence: `t_send_ms`, `t_recv_ms` and `date_header`. It never reads the harness's own `offset_ms`. A Date header that is
@@ -295,9 +295,10 @@ are offset-corrected and must clear the band to count.
   Confirm was pressed; the audio and screenshots keep those (E2E-15, R-1 review).
 - Reading Deleted Document needs read on that doctype for the read-back user. If a role change revokes it,
   reissue the key to the Hub file (SEC-02d); a check that cannot read the Deleted Document list fails.
-- A permanent delete without a Deleted Document row is not detected. Appointment is named from an `APMT-` series
-  (counter in `tabSeries`), and no whitelisted read-only endpoint for that counter exists in this repository. Owner
-  decision required (X-10 register note).
+- A permanent delete without a Deleted Document row is detected for the series-backed doctypes (Appointment, HD Ticket,
+  Event) by the `tabSeries` counter check (RECORD-CHECKS-AND-CLEANUP.md, section 2.4), read by a Hub-side read-only
+  `series-snapshot`. It is NOT detected for hash, field and autoincrement doctypes (AI Confirmation, AI Handoff Grant,
+  AI Verification Challenge, TP Call Log): those rely on the Deleted Document row alone (residual).
 - L4: the Hub must confirm that `ACC_SITE_CLOCK_URL`'s Date header reflects the Hub clock, not an edge proxy, before
   any live call.
 - Clock samples use the site's `Date` header (whole seconds). Their uncertainty (up to about half a second

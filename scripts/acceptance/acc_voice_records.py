@@ -55,6 +55,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -139,6 +140,8 @@ POSTHOC_CALLS = ("call1",)
 
 _UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,140}$")
+# A record name as the site creates it: an Appointment carries its customer name (APMT-<name>-####).
+_RECORD_NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,140}$")
 
 
 class IdentityMismatch(ValueError):
@@ -433,7 +436,7 @@ def parse_expect(values: list[str] | None, allowed: set[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in values or []:
         metric, sep, name = item.partition("=")
-        if not sep or metric not in allowed or not _NAME_RE.match(name):
+        if not sep or metric not in allowed or not _RECORD_NAME_RE.match(name):
             raise ValueError("--expect takes METRIC=NAME with a known metric and a record name")
         if metric in out:
             raise ValueError("each metric may be expected once")
@@ -1371,6 +1374,183 @@ def cmd_ordering(args: argparse.Namespace) -> int:
     return EXIT_PASS if report["status"] == "PASS" else EXIT_FAIL
 
 
+# ---- X-10 item 6: series-backed counters (gap detection for permanent deletes) -----------------
+# A record named from a series is numbered by a counter row in tabSeries (frappe/model/naming.py:
+# parse_naming_series -> getseries, pinned frappe 16.56.0). The counter moves when a name is taken,
+# not when a row exists, so a record created in the window and then permanently deleted (no Deleted
+# Document row) leaves post - pre larger than the names that survive. The check fails on that gap.
+# Counter key per series-backed counted doctype, by its autoname rule (source reading, see
+# RECORD-CHECKS-AND-CLEANUP.md "Series-backed counters"):
+#   Appointment  format:APMT-{customer_name}-{####}  {####} is parsed alone: key ""
+#   HD Ticket    .####                                key "" (shares the Appointment counter)
+#   Event        EV.#####                             key "EV"
+# Doctypes with a hash, field or autoincrement name have no counter and stay on the Deleted Document
+# check (residual, documented in the runbook). The key is verified on the Hub by the first
+# series-snapshot; a wrong key makes the sums disagree and fails closed.
+SERIES_FILES: dict[str, str] = {
+    "pre-run": "series-pre-run.json",
+    "post-hangup": "series-post-hangup.json",
+}
+SERIES_KEYS: tuple[str, ...] = ("", "EV")
+SERIES_SQL = "SELECT name, current FROM tabSeries WHERE name IN ('', 'EV');"
+SERIES_PAIR_MAX_GAP_S = 300
+SERIES_DOCTYPES: dict[str, tuple[str, re.Pattern[str]]] = {
+    # metric: (tabSeries key, pattern of a name that key numbers)
+    "appointments": ("", re.compile(r"^APMT-.+-\d{4,}$")),
+    "hd_tickets": ("", re.compile(r"^\d{4,}$")),
+    "events": ("EV", re.compile(r"^EV\d{5,}$")),
+}
+
+
+def parse_series_rows(text: str) -> dict[str, int]:
+    """tabSeries rows from `mariadb --batch --skip-column-names` (name TAB current). Refuses any
+    other shape, an unknown key, a duplicate or a non-integer value: no partial read is written."""
+    out: dict[str, int] = {}
+    for line in text.splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) != 2 or parts[0] not in SERIES_KEYS or not parts[1].isdigit():
+            raise ValueError("unexpected tabSeries row")
+        if parts[0] in out:
+            raise ValueError("duplicate tabSeries row")
+        out[parts[0]] = int(parts[1])
+    return out
+
+
+def cmd_series_snapshot(args: argparse.Namespace) -> int:
+    """Hub-side, read-only: the counters of the series-backed keys, bound to the run id.
+
+    Runs `bench --site <site> mariadb` with the fixed SELECT on stdin. No user SQL, no write. The
+    database login is the bench site's own; nothing from the read-back env file is used. Output and
+    stderr are never printed (error class only)."""
+    if not _NAME_RE.match(args.run_id or ""):
+        print("series-snapshot: FAIL (run id: 1-140 letters, digits, dot, underscore, hyphen)")
+        return EXIT_FAIL
+    cmd = [args.bench, "--site", args.site, "mariadb", "--batch", "--skip-column-names"]
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv list, no shell, read-only SELECT
+            cmd,
+            input=SERIES_SQL + "\n",
+            capture_output=True,
+            text=True,
+            cwd=args.bench_dir or None,
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError("bench mariadb failed")
+        rows = parse_series_rows(proc.stdout)
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
+        print(f"series-snapshot {args.label}: FAIL ({type(exc).__name__})")
+        return EXIT_FAIL
+    data = {
+        "label": args.label,
+        "run_id": args.run_id,
+        "site": args.site,
+        "keys": list(SERIES_KEYS),
+        "series": rows,
+        "taken_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"series-snapshot {args.label}: written ({len(rows)} counter rows)")
+    return EXIT_PASS
+
+
+def _series_problem(series: Any, label: str, expect_run_id: str | None) -> str | None:
+    if not isinstance(series, dict) or series.get("malformed"):
+        return "file missing or unreadable"
+    if series.get("label") != label:
+        return "label does not match the file it was read as"
+    if expect_run_id is None or series.get("run_id") != expect_run_id:
+        return "not bound to the expected run"
+    counters = series.get("series")
+    if not isinstance(counters, dict) or not all(
+        k in SERIES_KEYS and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+        for k, v in counters.items()
+    ):
+        return "counter rows malformed"
+    try:
+        utc_text_to_ms(series.get("taken_at"))
+    except ValueError:
+        return "taken_at missing or malformed"
+    return None
+
+
+def _gap_ms(a: Any, b: Any) -> float | None:
+    try:
+        return abs(utc_text_to_ms(a) - utc_text_to_ms(b))
+    except ValueError:
+        return None
+
+
+def evaluate_series(
+    series_pre: Any, series_post: Any, pre: Any, post: Any, *, expect_run_id: str | None
+) -> dict[str, Any]:
+    """X-10 item 6: for each series key, post - pre must equal the in-window names that key numbers.
+    Missing, unbound or malformed series files FAIL. Pure: no I/O."""
+    rules: list[dict[str, Any]] = []
+
+    def rule(name: str, ok: object, detail: str = "") -> bool:
+        rules.append({"rule": name, "ok": bool(ok), "detail": detail})
+        return bool(ok)
+
+    problems = {
+        "pre-run": _series_problem(series_pre, "pre-run", expect_run_id),
+        "post-hangup": _series_problem(series_post, "post-hangup", expect_run_id),
+    }
+    for label, problem in problems.items():
+        rule(
+            f"series {label}: present, bound to the run and well formed",
+            problem is None,
+            problem or "",
+        )
+    snaps_ok = _snapshot_problem(pre) is None and _snapshot_problem(post) is None
+    rule("pre-run and post-hangup snapshots usable for the series check", snaps_ok)
+    if not all(r["ok"] for r in rules):
+        return {"status": "FAIL", "rules": rules}
+
+    pre_gap = _gap_ms(series_pre["taken_at"], pre["taken_at"])
+    post_gap = _gap_ms(series_post["taken_at"], post["taken_at"])
+    limit = SERIES_PAIR_MAX_GAP_S * 1000
+    rule(
+        f"series pre-run within {SERIES_PAIR_MAX_GAP_S} s of the pre-run snapshot, "
+        f"series post-hangup within {SERIES_PAIR_MAX_GAP_S} s of the timeline",
+        pre_gap is not None and post_gap is not None and pre_gap <= limit and post_gap <= limit,
+        f"{round(pre_gap or 0)} ms, {round(post_gap or 0)} ms",
+    )
+    rule(
+        "series pre-run is taken before series post-hangup",
+        utc_text_to_ms(series_pre["taken_at"]) < utc_text_to_ms(series_post["taken_at"]),
+    )
+
+    expected: dict[str, int] = dict.fromkeys(SERIES_KEYS, 0)
+    for metric, (key, pattern) in SERIES_DOCTYPES.items():
+        created = _new_names(pre, post, metric)
+        outside = [n for n in created if not pattern.match(n)]
+        rule(
+            f"created {COUNTED[metric]} names follow the series pattern",
+            not outside,
+            f"{len(outside)} outside",
+        )
+        expected[key] += len(created)
+
+    before: dict[str, int] = series_pre["series"]
+    after: dict[str, int] = series_post["series"]
+    for key in SERIES_KEYS:
+        sharing = [COUNTED[m] for m, (k, _p) in SERIES_DOCTYPES.items() if k == key]
+        delta = after.get(key, 0) - before.get(key, 0)
+        rule(
+            f"counter {key!r} ({', '.join(sharing)}): delta equals the names it numbers",
+            delta == expected[key],
+            f"delta {delta}, named in window {expected[key]}",
+        )
+    status = "PASS" if all(r["ok"] for r in rules) else "FAIL"
+    return {"status": status, "rules": rules, "expected": expected}
+
+
 def evaluate_check_call(
     call: str,
     capture: Any,
@@ -1380,6 +1560,8 @@ def evaluate_check_call(
     expect_run_id: str | None,
     dry_run: bool = False,
     expect: Mapping[str, str] | None = None,
+    series_pre: Any = None,
+    series_post: Any = None,
 ) -> dict[str, Any]:
     """The whole call 2 / call 3 Hub check: the ordering proof plus the record count and attribution
     rules, from the pre-run snapshot and the post-hangup timeline only. Pure."""
@@ -1438,12 +1620,15 @@ def evaluate_check_call(
             )
             results.append({"rule": f"{label} contact<=total appointments", "ok": consistent})
             fail = fail or not consistent
+    series = evaluate_series(series_pre, series_post, pre, post, expect_run_id=expect_run_id)
+    fail = fail or series["status"] != "PASS"
     status = "FAIL" if fail else ("PASS-UNATTRIBUTED" if unattributed else "PASS")
     return {
         "call": call,
         "status": status,
         "ordering_status": ordering["status"],
         "count_results": results,
+        "series": series,
         "ordering": ordering,
     }
 
@@ -1454,6 +1639,7 @@ def cmd_check_call(args: argparse.Namespace) -> int:
     try:
         expect = parse_expect(args.expect, set(COUNTED))
         capture, pre, post = _load_run(Path(args.run_dir))
+        snap_dir = Path(args.run_dir) / "record-snapshots"
         report = evaluate_check_call(
             args.call,
             capture,
@@ -1462,6 +1648,8 @@ def cmd_check_call(args: argparse.Namespace) -> int:
             expect_run_id=args.run_id,
             dry_run=args.dry_run,
             expect=expect,
+            series_pre=_load_json(snap_dir / SERIES_FILES["pre-run"]),
+            series_post=_load_json(snap_dir / SERIES_FILES["post-hangup"]),
         )
     except ValueError as exc:
         print(f"check-call refused: {exc}")
@@ -1486,6 +1674,12 @@ def cmd_check_call(args: argparse.Namespace) -> int:
             + r["rule"]
             + (f" delta={r['delta']}" if "delta" in r else "")
             + (f" attribution={r['attribution']}" if "attribution" in r else "")
+        )
+    for r in report["series"]["rules"]:
+        print(
+            ("ok   " if r["ok"] else "FAIL ")
+            + r["rule"]
+            + (f" ({r['detail']})" if r.get("detail") else "")
         )
     print(f"{args.call} check: {report['status']}")
     return _exit_for(report["status"])
@@ -1572,6 +1766,19 @@ def main(argv: list[str] | None = None) -> int:
         "--dry-run", action="store_true", help="accept a dry-run capture (fixtures only)"
     )
     k.set_defaults(func=cmd_check_call)
+    sn = sub.add_parser(
+        "series-snapshot",
+        help="Hub-side, read-only: tabSeries counters for calls 2-3 (X-10 item 6)",
+    )
+    sn.add_argument("--label", required=True, choices=sorted(SERIES_FILES))
+    sn.add_argument("--run-id", required=True, help="the run this counter snapshot is bound to")
+    sn.add_argument("--site", required=True, help="the Frappe site name, for example acc-demo")
+    sn.add_argument("--out", required=True, help="the record-snapshots file (see SERIES_FILES)")
+    sn.add_argument("--bench", default="bench", help="the bench command")
+    sn.add_argument(
+        "--bench-dir", default=None, help="the bench folder, the working directory for bench"
+    )
+    sn.set_defaults(func=cmd_series_snapshot)
     d = sub.add_parser("ordering-dry-run")
     d.add_argument(
         "--out", required=True, help="folder for the synthetic fixtures (no site, no network)"

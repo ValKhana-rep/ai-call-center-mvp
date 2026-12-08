@@ -29,10 +29,11 @@ RUN_START = datetime(2026, 12, 9, 14, 0, 0, tzinfo=UTC)
 SITE_TZ = ZoneInfo(rec.SITE_TIMEZONE)
 RUN_ID = "dryrun-run-0001"
 EXPECT: dict[str, list[str]] = {
-    "call2": ["appointments=APMT-0001", "events=EVT-0001", "call_logs=AI-CALL-1"],
+    "call2": ["appointments=APMT-DemoPatient-0001", "events=EV00001", "call_logs=AI-CALL-1"],
     "call3": ["call_logs=AI-CALL-1"],
 }
 
+SERIES_MODES = ("series-gap", "series-missing", "series-stale", "series-run-id-mismatch")
 CALL2_MODES = (
     "pass",
     "clock-missing",
@@ -61,6 +62,7 @@ CALL2_MODES = (
     "wrong-scenario",
     "post-before-hangup",
     "pre-after-run-start",
+    *SERIES_MODES,
 )
 CALL3_MODES = (
     "pass",
@@ -76,6 +78,7 @@ CALL3_MODES = (
     "run-id-mismatch",
     "wrong-scenario",
     "post-before-hangup",
+    *SERIES_MODES,
 )
 
 
@@ -280,7 +283,9 @@ def build(
                 else _site(RUN_START + timedelta(seconds=30)),
                 "session_id": "SESS-2" if mode == "operation-session-mismatch" else "SESS-1",
                 "target_doctype": "Appointment",
-                "target_name": "APMT-OTHER" if mode == "operation-target-mismatch" else "APMT-0001",
+                "target_name": "APMT-OTHER"
+                if mode == "operation-target-mismatch"
+                else "APMT-DemoPatient-0001",
             }
         )
         appt_time = anchor
@@ -290,14 +295,14 @@ def build(
             appt_time = click + timedelta(seconds=1)
         records["Appointment"].append(
             {
-                "name": "APMT-0001",
+                "name": "APMT-DemoPatient-0001",
                 "creation": _site(appt_time),
                 "modified": _site(appt_time),
-                "calendar_event": None if mode == "unlinked-event" else "EVT-0001",
+                "calendar_event": None if mode == "unlinked-event" else "EV00001",
             }
         )
         records["Event"].append(
-            {"name": "EVT-0001", "creation": _site(appt_time), "modified": _site(appt_time)}
+            {"name": "EV00001", "creation": _site(appt_time), "modified": _site(appt_time)}
         )
         if mode != "no-call-log":
             records["TP Call Log"].append(
@@ -310,7 +315,7 @@ def build(
         if mode == "two-appointments":
             records["Appointment"].append(
                 {
-                    "name": "APMT-0002",
+                    "name": "APMT-DemoPatient-0002",
                     "creation": _site(anchor),
                     "modified": _site(anchor),
                     "calendar_event": None,
@@ -329,7 +334,7 @@ def build(
         if mode == "appointment-before-19":
             records["Appointment"].append(
                 {
-                    "name": "APMT-0001",
+                    "name": "APMT-DemoPatient-0001",
                     "creation": _site(RUN_START + timedelta(seconds=10)),
                     "modified": _site(RUN_START + timedelta(seconds=10)),
                     "calendar_event": None,
@@ -376,7 +381,7 @@ def build(
         )
     _set_names(post)
     if mode == "names-mismatch":
-        post["names"]["appointments"] = [*post["names"]["appointments"], "APMT-9999"]
+        post["names"]["appointments"] = [*post["names"]["appointments"], "APMT-DemoPatient-9999"]
         post["counts"]["appointments"] = len(post["names"]["appointments"])
     if mode == "run-id-mismatch":
         pre["run_id"] = "some-other-run"
@@ -384,15 +389,70 @@ def build(
     return capture, pre, post_out
 
 
+def build_series(
+    call: str, mode: str, pre: dict[str, Any] | None, post: dict[str, Any] | None
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """The series counter files for a case (X-10 item 6). None: the file is absent.
+
+    The counters are what the names imply: Appointment and HD Ticket share key "", Event is "EV".
+    series-gap adds one to key "" as a created-then-deleted Appointment would (a number taken,
+    no row)."""
+    if call not in rec.ORDERING_CALLS or mode not in (*CALL2_MODES, *CALL3_MODES):
+        raise ValueError(f"no series fixture for {call} {mode}")
+    if mode == "series-missing" or pre is None:
+        return None, None
+    run_id = "some-other-run" if mode == "series-run-id-mismatch" else RUN_ID
+    created: dict[str, int] = dict.fromkeys(rec.SERIES_KEYS, 0)
+    counters_post: dict[str, int] = {}
+    if post is not None:
+        for metric, (key, _pattern) in rec.SERIES_DOCTYPES.items():
+            created[key] += len(post["names"][metric])
+        counters_post = {k: v for k, v in created.items() if v}
+    if mode == "series-gap":
+        counters_post[""] = counters_post.get("", 0) + 1
+    series_pre = {
+        "label": "pre-run",
+        "run_id": run_id,
+        "site": "dryrun",
+        "keys": list(rec.SERIES_KEYS),
+        "series": {},
+        "taken_at": pre["taken_at"],
+    }
+    if post is None:
+        return series_pre, None
+    post_taken = datetime.fromisoformat(post["taken_at"])
+    if mode == "series-stale":
+        post_taken += timedelta(seconds=600)
+    series_post = {
+        "label": "post-hangup",
+        "run_id": run_id,
+        "site": "dryrun",
+        "keys": list(rec.SERIES_KEYS),
+        "series": counters_post,
+        "taken_at": _utc_iso(post_taken),
+    }
+    return series_pre, series_post
+
+
 def _write(
     folder: Path,
     capture: dict[str, Any] | None,
     pre: dict[str, Any] | None,
     post: dict[str, Any] | None,
+    series_pre: dict[str, Any] | None = None,
+    series_post: dict[str, Any] | None = None,
 ) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     snaps = folder / "record-snapshots"
     snaps.mkdir(exist_ok=True)
+    if series_pre is not None:
+        (snaps / rec.SERIES_FILES["pre-run"]).write_text(
+            json.dumps(series_pre, indent=2) + "\n", encoding="utf-8"
+        )
+    if series_post is not None:
+        (snaps / rec.SERIES_FILES["post-hangup"]).write_text(
+            json.dumps(series_post, indent=2) + "\n", encoding="utf-8"
+        )
     if capture is not None:
         (folder / rec.ORDERING_CAPTURE_NAME).write_text(
             json.dumps(capture, indent=2) + "\n", encoding="utf-8"
@@ -412,8 +472,16 @@ def run(out: Path) -> list[dict[str, Any]]:
     for call, modes in (("call2", CALL2_MODES), ("call3", CALL3_MODES)):
         for mode in modes:
             capture, pre, post = build(call, mode)
+            series_pre, series_post = build_series(call, mode, pre, post)
             folder = out / f"{call}-{mode}"
-            _write(folder, copy.deepcopy(capture), copy.deepcopy(pre), copy.deepcopy(post))
+            _write(
+                folder,
+                copy.deepcopy(capture),
+                copy.deepcopy(pre),
+                copy.deepcopy(post),
+                copy.deepcopy(series_pre),
+                copy.deepcopy(series_post),
+            )
             argv = [
                 "check-call",
                 "--run-dir",
