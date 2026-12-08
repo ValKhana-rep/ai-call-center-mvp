@@ -24,6 +24,10 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: X-03 User.api_key masked in Version history
+
+- New `Version` `before_insert` hook (`version_guard.py`) replaces non-empty `User.api_key` values in Frappe change records with `[REDACTED]` before they are stored; Version rows already written are not rewritten by this change. `ci/frappe_min_tests.txt` 737 → 745.
+
 ## Unreleased: X-05b assignee predicate alignment
 
 - Nod-only principals (R29: `AI Operations Manager` as well as `AI Team Supervisor`, via `nod_access.is_nod_only_principal`) are refused as assignees by `management` `reassign_ticket` (`_assignee_eligible`), and `ticket.assign_ticket` (`_eligible_assignee`) now also refuses disabled users and `REFUSED_ROLES` holders; tests in `test_nod02c_management` and `test_kb_tkt2_tickets`, `ci/frappe_min_tests.txt` 735 → 737.
