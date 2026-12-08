@@ -59,6 +59,8 @@ from frappe.model.document import Document
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cint, get_bench_path, now_datetime
 
+from ai_call_center.reexports import REEXPORTS
+
 APP_PREFIX = "ai_call_center."
 AI_RECEPTIONIST = "AI Receptionist"
 AI_AUTOMATION = "AI Automation"  # the n8n principal `ai-automation` (AUTO-02, docs/12 §1, §4.1)
@@ -1457,6 +1459,8 @@ DOC_RPC_METHODS: dict[str, bool] = {
 # ``reference_doctype`` / ``reference_name`` form args and ignores every other argument. Reachable as ``/api/method/``
 # or the legacy ``cmd`` field (``_rpc_method``).
 ADD_COMMENT_METHOD = "frappe.desk.form.utils.add_comment"
+# Every dotted name that dispatches it: the canonical one and its upstream re-exports, which share its wrapper.
+ADD_COMMENT_METHODS = frozenset({ADD_COMMENT_METHOD, *REEXPORTS["ai_call_center.desk_guard.add_comment"]})
 # The REST create routes (v16.56.0 ``api/v1.py`` and ``api/v2.py``: POST on the bare collection only; both rules are
 # registered with ``strict_slashes=False``, so one optional trailing slash is the same route).
 V1_CREATE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)/?")
@@ -1520,7 +1524,7 @@ def _resolve_reference(
 	method = (
 		_rpc_method(form_dict, getattr(request, "path", "") or "") if isinstance(form_dict, dict) else None
 	)
-	if method == ADD_COMMENT_METHOD and isinstance(form_dict, dict):
+	if method in ADD_COMMENT_METHODS and isinstance(form_dict, dict):
 		# Always a new Comment, whose reference is the form args (no stored row, no outer fallback).
 		document = {
 			"doctype": "Comment",

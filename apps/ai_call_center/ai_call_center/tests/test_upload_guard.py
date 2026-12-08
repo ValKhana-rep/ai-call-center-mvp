@@ -14,6 +14,7 @@ Committing tests over Frappe's real WSGI application (tests/support.py); users c
 from __future__ import annotations
 
 import ast
+import io
 import json
 import sys
 from collections.abc import Callable
@@ -23,11 +24,21 @@ from typing import Any
 from unittest.mock import patch
 
 import frappe
+from frappe.core.doctype.data_import.data_import import DataImport
 from frappe.desk.form import assign_to
 from frappe.desk.page.setup_wizard import setup_wizard
 from telephony.twilio import api as telephony_twilio_api
 
-from ai_call_center import boundary, hooks, setup_guard, upload_guard, upstream_guard
+from ai_call_center import (
+	boundary,
+	desk_guard,
+	hooks,
+	setup_guard,
+	staff_sessions,
+	upload_guard,
+	upstream_guard,
+)
+from ai_call_center.reexports import REEXPORTS
 from ai_call_center.tests.support import error_type, http, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 from ai_call_center.tests.test_nod_mcp_allowlist import NodMcpCase, call_method
@@ -61,6 +72,9 @@ ALIAS_MODULE = "ai_call_center.tests.upload_guard_alias_probe"
 PROBE_MODULE = "frappe.upload_guard_text_probe"
 BULK_KEY = "helpdesk.extends.data_import.bulk_insert"
 BULK_INSERT_V2 = "/api/v2/method/helpdesk.extends.data_import.bulk_insert"
+# CRM's re-export of the native assign_to.add (crm_task.py), and the v2 doctype route that expands to the same name.
+CRM_ASSIGN = "crm.fcrm.doctype.crm_task.crm_task.assign"
+ASSIGN_ADD_WRAPPER = "ai_call_center.desk_guard.assign_add"
 
 
 def standin(native: str, calls: list[str], *, stop: bool = False) -> Callable[[], dict[str, str]]:
@@ -192,6 +206,83 @@ def installed_app_upload_callers() -> dict[str, list[str]]:
 	return callers
 
 
+def module_level_statements(body: list[ast.stmt]) -> Any:
+	"""Statements that bind module attributes: the module body, including ``if``/``try``/``with``/loop blocks."""
+	for node in body:
+		if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+			continue
+		nested = [getattr(node, field, None) for field in ("body", "orelse", "finalbody")]
+		nested += [handler.body for handler in getattr(node, "handlers", [])]
+		if any(nested):
+			for block in nested:
+				yield from module_level_statements(block or [])
+		else:
+			yield node
+
+
+def installed_app_aliases(natives: set[str]) -> dict[str, str]:
+	"""``{alias: native}`` for every dotted name, other than the native's own, that a module of an installed app binds to
+	one of ``natives`` at module level: imports (absolute, relative, ``*``), ``name = module.function`` assignments, and
+	re-exports of such a re-export (repeated until nothing new is found). Static, so nothing has to be imported."""
+	imports: list[tuple[str, str, str]] = []  # (module, bound name, dotted source)
+	stars: list[tuple[str, str]] = []
+	for app in frappe.get_installed_apps():
+		package = Path(frappe.get_app_path(app))
+		for path in package.rglob("*.py"):
+			module = module_name(path, package)
+			parents = module.split(".") if path.name == "__init__.py" else module.split(".")[:-1]
+			modules: dict[str, str] = {}
+			tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+			for node in module_level_statements(tree.body):
+				if isinstance(node, ast.ImportFrom):
+					base = node.module or ""
+					if node.level:
+						base = ".".join(parents[: len(parents) - node.level + 1] + ([base] if base else []))
+					for alias in node.names:
+						if alias.name == "*":
+							stars.append((module, base))
+							continue
+						bound = alias.asname or alias.name
+						modules[bound] = f"{base}.{alias.name}"
+						imports.append((module, bound, f"{base}.{alias.name}"))
+				elif isinstance(node, ast.Import):
+					for alias in node.names:
+						top = alias.name.split(".")[0]
+						modules[alias.asname or top] = alias.name if alias.asname else top
+				elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Name, ast.Attribute)):
+					head, _, rest = ast.unparse(node.value).partition(".")
+					if head in modules:
+						source = f"{modules[head]}.{rest}" if rest else modules[head]
+						imports += [(module, t.id, source) for t in node.targets if isinstance(t, ast.Name)]
+	known = {native: native for native in natives}
+	while True:
+		new = {
+			f"{module}.{bound}": known[source]
+			for module, bound, source in imports
+			if source in known and f"{module}.{bound}" not in known
+		}
+		for module, base in stars:
+			for dotted, native in list(known.items()):
+				prefix, _, name = dotted.rpartition(".")
+				if prefix == base and f"{module}.{name}" not in known:
+					new[f"{module}.{name}"] = native
+		if not new:
+			return {alias: native for alias, native in known.items() if alias != native}
+		known.update(new)
+
+
+def overridden_natives() -> dict[str, str]:
+	"""``{canonical native: wrapper}`` for every native this app overrides."""
+	return {
+		**desk_guard.GUARDED,
+		**staff_sessions.WRAPPED,
+		**setup_guard.GUARDED,
+		**upstream_guard.GUARDED_UPSTREAM,
+		"frappe.handler.upload_file": upload_guard.OVERRIDE_TARGET,
+		upload_guard.BULK_INSERT_KEY: upload_guard.BULK_INSERT_TARGET,
+	}
+
+
 def upload_routes(method_value: Any) -> tuple[tuple[str, str, dict[str, Any]], ...]:
 	"""Every route that reaches ``frappe.handler.upload_file`` with ``method`` set to ``method_value``."""
 	data = {"method": method_value}
@@ -210,30 +301,47 @@ def guarded_natives() -> tuple[tuple[str, str], ...]:
 	return (*setup, (FETCH, "system_manager"))
 
 
+def desk_target() -> str:
+	"""A committed public Note to name as the target of a Desk write, removed by ``Residue.cleanup`` (title prefix).
+	Not an audited DocType, so a refused request writes no ``AI Action Log`` row that would outlive the test."""
+	note = frappe.get_doc({"doctype": "Note", "title": unique("upload_desk"), "public": 1}).insert(
+		ignore_permissions=True
+	)
+	frappe.db.commit()  # the request threads read it on their own connections
+	return str(note.name)
+
+
+def desk_form(note: str, user: str) -> dict[str, str]:
+	"""The form ``assign_to.add`` reads from ``frappe.local.form_dict`` (no arguments are passed by the upload handler)."""
+	return {"doctype": "Note", "name": note, "assign_to": json.dumps([user]), "description": "upload route"}
+
+
+def protected_row(case: BoundaryTestCase, principal: Any) -> str:
+	"""A committed ``AI Action Log`` row: a protected record that a System Manager can read but not write, so ACC's
+	``assign_to.add`` wrapper refuses it. Seeded by a refused REST create (its denial row), removed by the residue."""
+	corr = case.residue.correlation("alias-seed")
+	http("POST", "/api/resource/AI Action Log", headers={**principal.auth, **corr}, json_body={"actor": "x"})
+	rows = case.residue.audit_by_correlation(corr["X-Correlation-ID"])
+	case.assertEqual(len(rows), 1, rows)
+	return str(rows[0].name)
+
+
+def assign_form(row: str, user: str) -> dict[str, str]:
+	return {"doctype": "AI Action Log", "name": row, "assign_to": json.dumps([user])}
+
+
+def assert_nothing_assigned(case: BoundaryTestCase, row: str) -> None:
+	frappe.db.rollback()  # fresh snapshot: read what the request connections committed
+	case.assertEqual(frappe.db.count("ToDo", {"reference_type": "AI Action Log", "reference_name": row}), 0)
+	case.assertIsNone(frappe.db.get_value("AI Action Log", row, "_assign"))
+
+
 class UploadGuardTest(BoundaryTestCase):
 	def tearDown(self) -> None:
 		sys.modules.pop(ALIAS_MODULE, None)
 		sys.modules.pop(PROBE_MODULE, None)
 		sys.modules.pop(DESK_ALIAS_MODULE, None)
 		super().tearDown()
-
-	def desk_target(self) -> str:
-		"""A committed public Note to name as the target of a Desk write, removed by ``Residue.cleanup`` (title prefix).
-		Not an audited DocType, so a refused request writes no ``AI Action Log`` row that would outlive the test."""
-		note = frappe.get_doc({"doctype": "Note", "title": unique("upload_desk"), "public": 1}).insert(
-			ignore_permissions=True
-		)
-		frappe.db.commit()  # the request threads read it on their own connections
-		return str(note.name)
-
-	def desk_form(self, note: str, user: str) -> dict[str, str]:
-		"""The form ``assign_to.add`` reads from ``frappe.local.form_dict`` (no arguments are passed by the upload handler)."""
-		return {
-			"doctype": "Note",
-			"name": note,
-			"assign_to": json.dumps([user]),
-			"description": "upload route",
-		}
 
 	def assert_refused(self, label: Any, response: Any, calls: list[str]) -> None:
 		self.assertEqual(response.status, 403, (label, response.body))
@@ -705,7 +813,7 @@ class UploadGuardTest(BoundaryTestCase):
 		would run them with that form and no override, so the upload routes refuse them outright, for a System Manager and
 		for Administrator: the native never runs and no ToDo is created on the target."""
 		system = self.residue.user("upgdesk-sys", ["System Manager"])
-		note = self.desk_target()
+		note = desk_target()
 		for label, headers in (("system manager", system.auth), ("administrator", self.admin_auth())):
 			for native in (ASSIGN_ADD, ASSIGN_MULTIPLE):
 				for path in ("/api/method/upload_file", "/api/v2/method/upload_file"):
@@ -715,9 +823,11 @@ class UploadGuardTest(BoundaryTestCase):
 							"POST",
 							path,
 							headers={**headers, **ACCEPT},
-							data={"method": native, **self.desk_form(note, system.user)},
+							data={"method": native, **desk_form(note, system.user)},
 						)
 					self.assert_refused((label, path, native), response, calls)
+			# The ToDo count is not the proof here: the natives are stand-ins, so none could be created. The proof is
+			# the guard's refusal (the override-key branch) and ``calls``; the alias test below runs the real native.
 			frappe.db.rollback()  # fresh snapshot: a ToDo would be committed by a request connection
 			todos = frappe.db.count("ToDo", {"reference_type": "Note", "reference_name": note})
 			self.assertEqual(todos, 0, label)
@@ -729,13 +839,13 @@ class UploadGuardTest(BoundaryTestCase):
 		probe = ModuleType(DESK_ALIAS_MODULE)
 		probe.assign_add = assign_to.add  # type: ignore[attr-defined]
 		sys.modules[DESK_ALIAS_MODULE] = probe
-		note = self.desk_target()
+		note = desk_target()
 		for path in ("/api/method/upload_file", "/api/v2/method/upload_file"):
 			response = http(
 				"POST",
 				path,
 				headers={**system.auth, **ACCEPT},
-				data={"method": f"{DESK_ALIAS_MODULE}.assign_add", **self.desk_form(note, system.user)},
+				data={"method": f"{DESK_ALIAS_MODULE}.assign_add", **desk_form(note, system.user)},
 			)
 			self.assert_refused((path, "alias"), response, [])
 		frappe.db.rollback()
@@ -775,6 +885,119 @@ class UploadGuardTest(BoundaryTestCase):
 				data={"cmd": "upload_file", "method": guarded},
 			)
 		self.assert_refused(("cmd upload_file", V2_STATIC), response, stand_calls)
+
+	def test_static_scan_pins_every_reexport_of_an_overridden_native(self) -> None:
+		"""Every other dotted name of an overridden native in the installed apps is an override of the same wrapper, and
+		reexports.py lists nothing that is not there. A pin bump that adds or removes a re-export fails here."""
+		natives = overridden_natives()
+		found = installed_app_aliases(set(natives))
+		self.assertIn(CRM_ASSIGN, found)
+		expected = {alias: wrapper for wrapper, aliases in REEXPORTS.items() for alias in aliases}
+		expected |= {k: upload_guard.OVERRIDE_TARGET for k in upload_guard.OVERRIDE_KEYS[2:]}
+		self.assertEqual({alias: natives[native] for alias, native in found.items()}, expected)
+		for alias, wrapper in expected.items():
+			self.assertEqual(frappe.override_whitelisted_method(alias), wrapper, alias)
+
+	def test_crm_alias_of_assign_add_is_refused_like_the_canonical_name(self) -> None:
+		"""A System Manager can read an ``AI Action Log`` row, which is all native ``assign_to.add`` asks before it inserts
+		a ToDo with ``ignore_permissions``. The CRM re-export is refused exactly as the canonical name is, on every route:
+		same status, error and denial row, and nothing is assigned."""
+		manager = self.residue.user("upgalias-crm", ["System Manager"])
+		row = protected_row(self, manager)
+		form = assign_form(row, manager.user)
+		routes = [("/api/method/" + ASSIGN_ADD, form)]
+		for prefix in ("/api/method/", "/api/v1/method/", "/api/v2/method/"):
+			routes.append((prefix + CRM_ASSIGN, form))
+		routes.append(("/api/v2/method/CRM%20Task/assign", form))
+		routes.append(("/", {"cmd": CRM_ASSIGN, **form}))
+		for path, data in routes:
+			corr = self.residue.correlation("alias")
+			response = http("POST", path, headers={**manager.auth, **ACCEPT, **corr}, data=data)
+			self.assertEqual(response.status, 403, (path, response.body))
+			denials = self.residue.audit_by_correlation(corr["X-Correlation-ID"])
+			self.assertEqual(
+				[(d.result_code, d.reason, d.target_name) for d in denials],
+				[("protected_record", "protected_record_desk_metadata", row)],
+				path,
+			)
+		assert_nothing_assigned(self, row)
+
+	def test_a_resolved_object_without_an_identity_is_refused_for_callers_other_than_administrator(
+		self,
+	) -> None:
+		"""A callable with no ``__qualname__`` cannot be matched against the guarded or overridden natives: refused."""
+		calls: list[str] = []
+
+		class Anonymous:
+			def __call__(self) -> None:
+				calls.append("ran")
+
+		probe = ModuleType(ALIAS_MODULE)
+		probe.anonymous = Anonymous()  # type: ignore[attr-defined]
+		sys.modules[ALIAS_MODULE] = probe
+		system = self.residue.user("upganon-sys", ["System Manager"])
+		response = http(
+			"POST",
+			"/api/method/upload_file",
+			headers={**system.auth, **ACCEPT},
+			data={"method": f"{ALIAS_MODULE}.anonymous"},
+		)
+		self.assert_refused((system.user, "anonymous"), response, calls)
+
+	def remove_uploads(self, marker: str) -> None:
+		"""Delete the Data Imports and Files (rows and content) whose file name carries ``marker``."""
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		for doctype, field in (("Data Import", "import_file"), ("File", "file_url")):
+			for name in frappe.get_all(doctype, filters={field: ["like", f"%{marker}%"]}, pluck="name"):
+				frappe.delete_doc(doctype, name, ignore_permissions=True, force=True, delete_permanently=True)
+				frappe.db.delete("Version", {"ref_doctype": doctype, "docname": name})
+		frappe.db.commit()
+
+	def test_an_ordinary_multipart_upload_creates_the_file(self) -> None:
+		"""Compatibility: an upload with no ``method`` runs the native handler through the wrapper and stores the File."""
+		system = self.residue.user("upgfile", ["System Manager"])
+		marker = unique("upload").replace("-", "_")
+		self.addCleanup(self.remove_uploads, marker)
+		response = http(
+			"POST",
+			"/api/method/upload_file",
+			headers={**system.auth, **ACCEPT},
+			data={"is_private": "1", "file": (io.BytesIO(marker.encode()), f"{marker}.txt")},
+		)
+		self.assertEqual(response.status, 200, response.body)
+		file_url = response.message["file_url"]
+		self.assertIn(marker, file_url)
+		frappe.db.rollback()
+		self.assertTrue(frappe.db.exists("File", {"file_url": file_url, "owner": system.user}))
+
+	def test_an_authorised_helpdesk_data_import_proceeds(self) -> None:
+		"""Compatibility: Helpdesk's ``bulk_insert`` through the wrapper uploads the CSV in-process and saves the Data
+		Import. Only ``DataImport.start_import`` is replaced: it queues a background job (or refuses while the scheduler is
+		inactive), which a test cannot clean up, so no Contact is imported."""
+		marker = unique("import").replace("-", "_")
+		self.addCleanup(self.remove_uploads, marker)
+		started: list[str] = []
+
+		def start_import(doc: Any) -> None:
+			started.append(doc.name)
+
+		with patch.object(DataImport, "start_import", start_import):
+			response = http(
+				"POST",
+				BULK_INSERT,
+				headers={**self.admin_auth(), **ACCEPT},
+				data={
+					"target_doctype": "Contact",
+					"is_private": "1",
+					"file": (io.BytesIO(f"First Name\n{marker}\n".encode()), f"{marker}.csv"),
+				},
+			)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(response.message["reference_doctype"], "Contact")
+		self.assertEqual(started, [response.message["name"]])
+		frappe.db.rollback()
+		self.assertTrue(frappe.db.exists("Data Import", response.message["name"]))
 
 
 class UploadGuardMcpTest(NodMcpCase):
@@ -850,18 +1073,25 @@ class UploadGuardMcpTest(NodMcpCase):
 		"""The same desk natives over MCP ``call_method``: the upload handler's ``method`` is refused for a System Manager,
 		the native never runs and the refusal is the guard's own."""
 		system = self.residue.user("upgmcp-desk", ["System Manager"])
+		note = desk_target()
 		for native in (ASSIGN_ADD, ASSIGN_MULTIPLE):
 			calls: list[str] = []
-			form = {
-				"doctype": "AI Action Log",
-				"name": "not-a-real-row",
-				"assign_to": '["x"]',
-				"description": "mcp",
-			}
 			with patch.object(assign_to, native.rpartition(".")[2], standin(native, calls)):
-				body = call_method("frappe.handler.upload_file", {"method": native, **form})
-				response, _ = self.mcp(self.bearer(system), body)
+				args = {"method": native, **desk_form(note, system.user)}
+				response, _ = self.mcp(self.bearer(system), call_method("frappe.handler.upload_file", args))
 			self.assertEqual(response.status, 200, response.body)
 			self.assertTrue(response.body["result"]["isError"], (native, response.body))
 			self.assertIn(upload_guard.REFUSED, json.dumps(response.body), native)
 			self.assertEqual(calls, [], native)
+
+	def test_mcp_call_method_on_the_crm_alias_is_refused_like_the_canonical_name(self) -> None:
+		system = self.residue.user("upgmcp-alias", ["System Manager"])
+		row = protected_row(self, system)
+		headers = self.bearer(system)
+		for target in (ASSIGN_ADD, CRM_ASSIGN):
+			self.assertEqual(frappe.override_whitelisted_method(target), ASSIGN_ADD_WRAPPER, target)
+			response, _ = self.mcp(headers, call_method(target, assign_form(row, system.user)))
+			self.assertEqual(response.status, 200, response.body)
+			self.assertTrue(response.body["result"]["isError"], (target, response.body))
+			self.assertIn("written only by the ai_call_center", json.dumps(response.body), target)
+		assert_nothing_assigned(self, row)

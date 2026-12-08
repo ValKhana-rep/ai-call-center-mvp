@@ -40,6 +40,11 @@ whitelisted native function is a dotted name that ``frappe.get_attr`` resolves, 
 no check. The natives are captured in closures by the factories below; the tests scan ``sys.modules`` and every installed
 app for module attributes that are the native handler or the native ``bulk_insert``.
 
+Upstream modules also re-export overridden natives under their own dotted names (CRM's ``crm_task.assign`` is
+``assign_to.add``). Frappe applies an override to the requested name, so reexports.py lists each one and hooks.py routes
+it to the canonical name's wrapper. A resolved object with no ``__module__``/``__qualname__`` is refused for everyone
+but Administrator, because it cannot be identified.
+
 The wrappers copy the native whitelist settings (guest access and HTTP methods), so who may call each route and by which
 verb is unchanged.
 
@@ -57,6 +62,8 @@ from typing import Any
 
 import frappe
 from frappe import handler as frappe_handler
+
+from ai_call_center.reexports import REEXPORTS
 
 ADMINISTRATOR = "Administrator"
 SYSTEM_MANAGER = "System Manager"
@@ -81,7 +88,10 @@ BULK_INSERT_TARGET = f"{UPLOAD_GUARD_PREFIX}bulk_insert"
 V2_UPLOAD_ROUTE = "/api/v2/method/upload_file"
 # The site setting Frappe's native upload handler reads to decide whether a Guest may upload at all.
 GUEST_UPLOADS_SETTING = "allow_guests_to_upload_files"
-# The request attribute that caches :func:`override_natives` for the duration of one request.
+# The ``frappe.local`` attribute that caches :func:`override_natives`. ``frappe.local`` is released by ``frappe.destroy``
+# at the end of each request, so a request never sees another's value. In a long-lived context that is not destroyed
+# between calls (console, a test thread) the first value stays until then; installed apps and their hooks do not change
+# within such a process, and only the upload routes read it.
 _OVERRIDE_NATIVES_CACHE = "_acc_upload_override_natives"
 
 # Setup wizard writers and signup reader (setup_guard), and Telephony's list (upstream_guard), both native and wrapper
@@ -143,12 +153,16 @@ def override_natives() -> frozenset[str]:
 	``override_whitelisted_methods``: the functions that an override replaces. The upload handler calls a ``method`` with
 	no override, so these natives are refused on the upload routes (:func:`refuse_guarded_upload`). Each key is resolved
 	with ``frappe.get_attr`` (the native, never the override) and the result is cached for the request. A key that does
-	not resolve (``upload_file`` has no module) is skipped."""
+	not resolve (``upload_file`` has no module) is skipped, and so are the re-export names of reexports.py: their natives
+	are already collected from the canonical keys, and resolving them would import upstream test modules in a request.
+	A native without ``__module__``/``__qualname__`` has no name to record; the caller refuses every resolved object
+	that lacks them, so it is not reachable either."""
 	cached = getattr(frappe.local, _OVERRIDE_NATIVES_CACHE, None)
 	if cached is not None:
 		return cached
 	natives: set[str] = set()
-	for key in _override_names():
+	reexports = {alias for aliases in REEXPORTS.values() for alias in aliases}
+	for key in _override_names() - reexports:
 		fn = _quiet_attr(key)
 		module, qualname = getattr(fn, "__module__", None), getattr(fn, "__qualname__", None)
 		if fn is not None and module and qualname:
@@ -191,6 +205,9 @@ def refuse_guarded_upload(method: Any) -> None:
 		frappe.throw(REFUSED, frappe.PermissionError)
 	module, qualname = getattr(fn, "__module__", None), getattr(fn, "__qualname__", None)
 	if not module or not qualname:
+		# Its identity cannot be checked against the guarded or overridden natives: fail closed.
+		if not _meets_guard("administrator"):
+			frappe.throw(REFUSED, frappe.PermissionError)
 		return
 	dotted = f"{module}.{qualname}"
 	kind = UPLOAD_FILE_GUARDS.get(dotted)

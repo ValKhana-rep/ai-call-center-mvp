@@ -1,3 +1,5 @@
+from ai_call_center.reexports import REEXPORTS as _REEXPORTS
+
 app_name = "ai_call_center"
 app_title = "AI Call Center"
 app_publisher = "Jovaughn Bennett (ValKhana project)"
@@ -80,6 +82,7 @@ notification_config = "ai_call_center.desk_guard.get_notification_config"
 # (setup_guard.GUARDED, upstream_guard.GUARDED_UPSTREAM, keyed by their native paths), the upload route and Helpdesk's
 # bulk_insert (upload_guard.OVERRIDE_KEYS and BULK_INSERT_KEY, §1.11), the Desk metadata guards (desk_guard.GUARDED) and
 # the SEC-02d User Permission wrappers (staff_sessions.WRAPPED). A new entry needs its guard module's table updated too.
+# The other dotted names of those natives (upstream re-exports) come from reexports.REEXPORTS (last entry).
 override_whitelisted_methods = {
 	"frappe.desk.page.setup_wizard.setup_wizard.setup_complete": (
 		"ai_call_center.setup_guard.setup_complete"
@@ -128,6 +131,9 @@ override_whitelisted_methods = {
 	"frappe.core.doctype.user_permission.user_permission.add_user_permissions": (
 		"ai_call_center.staff_sessions.add_user_permissions"
 	),
+	# Upstream re-exports of the natives above (reexports.py, docs/12 §1.11): the override applies to the requested name,
+	# so each one is routed to the same wrapper as the canonical name.
+	**{alias: wrapper for wrapper, aliases in _REEXPORTS.items() for alias in aliases},
 }
 
 # KB-TKT ticket tools (docs/12 §3 "KB-TKT tickets"; OC-7, OC-10, K3): HD Ticket AI fields and assignment

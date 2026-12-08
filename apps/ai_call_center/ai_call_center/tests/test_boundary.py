@@ -36,6 +36,7 @@ from ai_call_center.api import management as management_api  # registers the NOD
 from ai_call_center.api import session as session_api  # imported: registers the SEC-02b methods
 from ai_call_center.api import verification as verification_api  # registers the SEC-02e methods
 from ai_call_center.boundary import AI_RECEPTIONIST
+from ai_call_center.reexports import REEXPORTS
 from ai_call_center.tests.support import (
 	PUBLISHED_METHODS,
 	Residue,
@@ -723,6 +724,8 @@ class TestRouteAliases(BoundaryTestCase):
 			# which calls the upload handler in-process (upload_guard.BULK_INSERT_KEY).
 			**dict.fromkeys(upload_guard.OVERRIDE_KEYS, upload_guard.OVERRIDE_TARGET),
 			upload_guard.BULK_INSERT_KEY: upload_guard.BULK_INSERT_TARGET,
+			# Upstream re-exports of the natives above, routed to the same wrapper (reexports.py).
+			**{alias: wrapper for wrapper, aliases in REEXPORTS.items() for alias in aliases},
 		}
 		guards = set(wrapped.values()) | upstream_guard.DOCTYPE_METHOD_GUARDS
 		self.assertEqual(
