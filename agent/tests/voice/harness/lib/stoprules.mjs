@@ -7,6 +7,7 @@
 // One registry: every rule that can be emitted is named here, and lib/counter.mjs derives its markable set
 // from STOP_RULE_NAMES. A rule that is not markable cannot be emitted (the tests check both directions).
 import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 
 // The worker writes `stop_reason=<category>` in its redacted record (agent/src/receptionist/log_redaction.py),
@@ -22,11 +23,21 @@ export const STOP_REASON_RULES = Object.freeze({
 // Text patterns: for the harness's own errors and SDK wordings only. Every pattern is case-insensitive and
 // needs a failure word, so a successful line that only names a model or a quota does not stop the run.
 // The HTTP status patterns (http_429, http_403) are provider stops only on a line that names a Google / Gemini
-// host, or on a line that names no URL host at all (the SDK's own wording, e.g. "429 Too Many Requests from the
-// realtime endpoint"). A line that names any other host is the ACC backend's (Frappe) and is never a provider stop.
+// HOST, or on a line that names no URL at all (the SDK's own wording, e.g. "429 Too Many Requests from the
+// realtime endpoint"). When a line names a URL, only each URL's hostname is tested: a path or query that says
+// "gemini" on the ACC backend (http://frappe.internal/api/resource/gemini) is never a provider stop. A URL that
+// cannot be parsed counts as a provider stop (fail closed).
 export const PROVIDER_HOST_RE = /googleapis\.com|\bgenerativelanguage\b|\bgemini\b|google[._]genai/i;
-const NAMES_A_HOST_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/'"]+/i;
-const providerScope = (line) => PROVIDER_HOST_RE.test(line) || !NAMES_A_HOST_RE.test(line);
+const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s'"]+/gi;
+const providerScope = (line) => {
+  const urls = line.match(URL_RE);
+  if (!urls) return true;
+  return urls.some((url) => {
+    let host;
+    try { host = new URL(url).hostname; } catch { return true; }
+    return PROVIDER_HOST_RE.test(host);
+  });
+};
 
 export const STOP_PATTERNS = [
   {
@@ -154,11 +165,16 @@ export function createStopWatcher(onStop) {
 // the run refuses before any reservation. Tailing starts at the CURRENT end of file, so historical lines
 // never count. If the file ends mid-line, the unfinished historical line is dropped up to its newline.
 //
-// File identity: every read goes through an open handle, and the handle's (dev, ino, birthtime) is compared
-// with the identity the tail last read. A file that was replaced (a new inode, even one that is larger), or
-// truncated, is read again from its first byte: everything in it was written after the run started, so it
-// counts in full. A file that is gone (removed and not replaced) cannot be read, and the run reports that as
-// coverage NOT established; the caller must then not finalize the reservation as DONE.
+// Coverage (continuity). Every read goes through an open handle. The tail keeps the file's (dev, ino, birthtime),
+// the offset it has consumed, and a SHA-256 of the bytes it consumed since its start, together with the
+// ANCHOR_BYTES before its start. Each read re-checks them. Coverage stays established only while all of this
+// still holds. When it does not, the tail sets `continuous` to false for the rest of the run: a replaced file
+// (new identity), a truncated one (size below the offset), or a file whose consumed bytes no longer match
+// (truncated and regrown past the offset). The unread bytes of the old content can no longer be read, so the run
+// cannot prove it saw every stop line. The tail still reads the new content from byte 0 and matches it for stop
+// lines, but drain() then reports complete: false, and the caller holds the reservation (never DONE).
+// Known limit: a rewrite that reproduces the consumed bytes exactly is not distinguishable from an append, so the
+// worker log must not be rotated or truncated during a call (any rotation holds the campaign; see the README).
 //
 // poll() runs on a timer; drain() reads every byte up to EOF and flushes the last line before the verdict is
 // sealed. Bytes are decoded with StringDecoder, so a multi-byte character split across reads survives.
@@ -175,12 +191,29 @@ export function assertReadableLogFile(path) {
 }
 
 const identityOf = (st) => `${st.dev}:${st.ino}:${st.birthtimeMs}`;
+// The bytes before the tail's start that are part of its continuity proof (a rewrite there is detected too).
+const ANCHOR_BYTES = 4096;
+
+// Feeds sha256 input for bytes [start, end) of an open file into `hash`. A short read throws (fail closed).
+function hashRange(fd, start, end, hash) {
+  const buf = Buffer.alloc(Math.max(1, Math.min(65536, end - start)));
+  for (let pos = start; pos < end;) {
+    const n = readSync(fd, buf, 0, Math.min(buf.length, end - pos), pos);
+    if (n <= 0) throw new Error("short read");
+    hash.update(buf.subarray(0, n));
+    pos += n;
+  }
+  return hash;
+}
 
 export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 65536 } = {}) {
   assertReadableLogFile(path); // fail closed first: a missing or non-regular log refuses the run
 
   let identity = null;
-  let offset = 0;
+  let offset = 0; // bytes of the current file consumed (seeded to the file's end at start)
+  let anchor = 0; // first byte covered by `digest`
+  let digest = createHash("sha256"); // covers [anchor, offset): the continuity proof
+  let continuous = true; // sticky: once lost, coverage is not established for the rest of the run
   let skipPartial = false;
   let decoder = new StringDecoder("utf8");
 
@@ -191,6 +224,8 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
       const st = fstatSync(fd);
       identity = identityOf(st);
       offset = st.size;
+      anchor = Math.max(0, st.size - ANCHOR_BYTES);
+      hashRange(fd, anchor, offset, digest);
       if (st.size > 0) {
         const last = Buffer.alloc(1);
         readSync(fd, last, 0, 1, st.size - 1);
@@ -199,12 +234,14 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
     } finally { closeSync(fd); }
   }
 
-  // A new file (identity changed) or a truncated one: end the old line, then read the new file from byte 0.
+  // The file changed under the tail: end the old line, and read the new content from byte 0.
   const restart = (id) => {
     watcher.feed(decoder.end() + "\n");
     decoder = new StringDecoder("utf8");
     identity = id;
     offset = 0;
+    anchor = 0;
+    digest = createHash("sha256");
     skipPartial = false;
   };
 
@@ -215,13 +252,19 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
     try {
       const st = fstatSync(fd);
       const id = identityOf(st);
-      if (id !== identity) restart(id);
-      else if (st.size < offset) restart(id);
+      if (id !== identity || st.size < offset) {
+        continuous = false; // replaced, or truncated below what was read: the old unread bytes are gone
+        restart(id);
+      } else if (offset > anchor && hashRange(fd, anchor, offset, createHash("sha256")).digest("hex") !== digest.copy().digest("hex")) {
+        continuous = false; // same file, but bytes already consumed were rewritten (truncated and regrown)
+        restart(id);
+      }
       while (offset < st.size) {
         const buf = Buffer.alloc(Math.min(chunkBytes, st.size - offset));
         const n = readSync(fd, buf, 0, buf.length, offset);
         if (n <= 0) throw new Error("short read");
         offset += n;
+        digest.update(buf.subarray(0, n));
         let text = decoder.write(buf.subarray(0, n));
         if (skipPartial) {
           const nl = text.indexOf("\n");
@@ -244,14 +287,15 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
   return {
     // Shutdown: stop polling, read every byte up to EOF, then decide the unfinished last line.
     // Returns { complete, stopped, readFailures }. complete is false when the file could not be read to its
-    // end (removed, unreadable, or never reached): log coverage is then NOT established.
+    // end (removed, unreadable, or never reached) or its continuity was lost (replaced, truncated, rewritten):
+    // log coverage is then NOT established.
     drain() {
       clearInterval(timer);
       let complete = true;
       try { readTo(); } catch { complete = false; }
       try { watcher.feed(decoder.end()); } catch { complete = false; }
       watcher.flush();
-      return { complete, stopped: watcher.stopped, readFailures };
+      return { complete: complete && continuous, stopped: watcher.stopped, readFailures };
     },
   };
 }

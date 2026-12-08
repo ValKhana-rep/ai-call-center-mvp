@@ -27,6 +27,7 @@ import { gateBeforeMint } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
 import { createStopWatcher, createLogTail, assertReadableLogFile, scanText } from "./lib/stoprules.mjs";
+import { closeBrowserForCoverage } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
@@ -450,12 +451,16 @@ async function main(args) {
     if (err instanceof CallCapReached) verdict.failures.push({ step: "cap", reason: "call cap reached" });
   } finally {
     if (hardTimer) clearTimeout(hardTimer);
-    if (browser) await withTimeout(browser.close(), 10000).catch(() => {});
+    // A browser close that rejects or times out is not a clean finish: coverage is then not established (below).
+    const browserClosed = await closeBrowserForCoverage(browser, 10000);
+    if (!browserClosed) verdict.failures.push({ step: "browser", reason: "browser did not close cleanly at shutdown; worker log coverage is not established" });
     if (server) server.close();
     // Drain the worker log AFTER browser teardown, so every byte written up to EOF is read before the verdict is
-    // sealed. Coverage that cannot be established (file removed, replaced and unreadable, unreadable at EOF) is
-    // a failure of the run, and the reservation is never finalized as DONE (settleRun below).
+    // sealed. Coverage that cannot be established (file removed, replaced, truncated or rewritten, unreadable at
+    // EOF, or a browser that did not close) is a failure of the run, and the reservation is never finalized as
+    // DONE (settleRun below).
     if (stopWatch) logComplete = stopWatch.drain().complete;
+    if (!browserClosed) logComplete = false;
     if (!logComplete) verdict.failures.push({ step: "worker-log", reason: "worker log coverage not established: it could not be read to its end at shutdown" });
     log.event("run_end", {});
   }

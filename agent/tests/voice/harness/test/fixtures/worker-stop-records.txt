@@ -1,4 +1,5 @@
-# Worker redacted records, one per stop category, as agent/src/receptionist/log_redaction.py writes them.
+# Worker redacted records, one per stop category, as agent/src/receptionist/log_redaction.py writes them,
+# plus the real google-genai Live errors (APIError code 1011 quota, 1007 model access; ClientError 400 leaked key).
 # Format: <expected stop_reason> | <the exact message text>. tests/test_log_redaction.py regenerates each
 # record and must produce these exact lines; test/unit.test.mjs feeds them through lib/stoprules.mjs.
 # Regenerate both sides together if the redacted format changes.
@@ -8,3 +9,6 @@ permission | provider error logged without detail (logger=livekit.plugins.google
 model_access | provider error logged without detail (logger=livekit.plugins.google, error=ClientError, stop_reason=model_access)
 auth_invalid | provider error logged without detail (logger=livekit.plugins.google, error=ConnectionClosedError, stop_reason=auth_invalid)
 none | provider error logged without detail (logger=livekit.plugins.google, error=RuntimeError, stop_reason=none)
+quota | provider error logged without detail (logger=livekit.plugins.google, error=APIError, stop_reason=quota)
+model_access | provider error logged without detail (logger=livekit.plugins.google, error=APIError, stop_reason=model_access)
+auth_invalid | provider error logged without detail (logger=livekit.plugins.google, error=ClientError, stop_reason=auth_invalid)

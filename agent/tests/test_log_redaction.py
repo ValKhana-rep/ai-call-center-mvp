@@ -15,7 +15,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx2
 import pytest
+from google.genai.errors import APIError as GenAIAPIError
+from google.genai.errors import ClientError as GenAIClientError
 from livekit.agents import APIConnectionError, llm
 from livekit.agents.cli.log import ColoredFormatter, JsonFormatter
 from livekit.agents.types import APIConnectOptions
@@ -410,13 +413,21 @@ STOP_CASES: list[tuple[str, Any]] = [
 ]
 
 
-def fixture_lines() -> dict[str, str]:
-    lines: dict[str, str] = {}
+def fixture_rows() -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
     for raw in FIXTURE.read_text(encoding="utf-8").splitlines():
         if not raw.strip() or raw.startswith("#"):
             continue
         reason, text = raw.split(" | ", 1)
-        lines[reason] = text
+        rows.append((reason, text))
+    return rows
+
+
+def fixture_lines() -> dict[str, str]:
+    """The first fixture row for each category (the ClientError rows come first)."""
+    lines: dict[str, str] = {}
+    for reason, text in fixture_rows():
+        lines.setdefault(reason, text)
     return lines
 
 
@@ -461,7 +472,7 @@ def test_every_category_the_redaction_can_emit_is_allowlisted() -> None:
     assert expected == STOP_REASONS
 
 
-# ---- typed handshake rejections (websockets InvalidStatus carries the HTTP status on .response) ----
+# ---- typed handshake rejections (websockets InvalidStatus carries the HTTP status on .response) --
 
 HANDSHAKE_FIXTURE = (
     Path(__file__).resolve().parent
@@ -518,9 +529,100 @@ def test_handshake_status_codes_map_to_the_expected_categories() -> None:
     assert stop_reason_for(handshake_error(500)) == "none"
 
 
-def test_typed_fields_decide_and_the_free_text_is_not_scanned() -> None:
-    """A typed 500 is an ordinary failure even when the text says quota: the text is read only untyped."""
+def test_a_mapped_typed_status_decides_over_the_free_text() -> None:
+    """A typed status the table maps is the verdict, whatever the text says."""
     from receptionist.log_redaction import stop_reason_for
 
-    assert stop_reason_for(ClientError(500, "INTERNAL", "quota exceeded")) == "none"
+    assert stop_reason_for(ClientError(403, "PERMISSION_DENIED", "quota exceeded")) == "permission"
     assert stop_reason_for(RuntimeError("quota exceeded"), "") == "quota"
+
+
+def test_an_unmapped_typed_status_falls_through_to_the_text() -> None:
+    """A typed code or status the table does not map is not a verdict: the text is read as well,
+    so a 500 that says quota stops the run, and a 500 with benign text does not."""
+    from receptionist.log_redaction import stop_reason_for
+
+    assert stop_reason_for(ClientError(500, "INTERNAL", "quota exceeded")) == "quota"
+    assert stop_reason_for(ClientError(500, "INTERNAL", "ordinary failure")) == "none"
+
+
+# ---- real installed google-genai errors on the Live path (typed fields the table does not map) --
+
+
+def genai_error(code: int, text: str) -> BaseException:
+    """A real google-genai APIError, raised the way the SDK raises a Live failure (no response)."""
+    try:
+        GenAIAPIError.raise_error(code, text, None)
+    except GenAIAPIError as exc:
+        return exc
+    raise AssertionError("raise_error must raise")
+
+
+LIVE_SDK_CASES: list[tuple[str, Any]] = [
+    # code=1011, status=None: the quota arrives as the text.
+    ("quota", lambda: genai_error(1011, f"Quota exceeded for live API requests {MARKER}")),
+    ("quota", lambda: genai_error(1011, f"RESOURCE_EXHAUSTED {MARKER}")),
+    # code=1007: the model is not open to bidiGenerateContent for this key.
+    (
+        "model_access",
+        lambda: genai_error(
+            1007, f"models/gemini-x is not supported for bidiGenerateContent {MARKER}"
+        ),
+    ),
+    # a 400 FAILED_PRECONDITION whose message says the key was leaked.
+    (
+        "auth_invalid",
+        lambda: GenAIClientError(
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "status": "FAILED_PRECONDITION",
+                    "message": f"API key was reported as leaked {MARKER}",
+                }
+            },
+            None,
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(("reason", "make"), LIVE_SDK_CASES)
+def test_real_sdk_live_errors_stop_by_their_text_and_match_the_harness_fixture(
+    sinks: list[Capture], reason: str, make: Any
+) -> None:
+    from receptionist.log_redaction import stop_reason_for
+
+    exc = make()
+    assert stop_reason_for(exc) == reason
+    logging.getLogger(PLUGIN_LOGGER).warning("connect failed", extra={"error": exc})
+    assert_marker_absent(sinks)
+    emitted = [r.getMessage() for r in sinks[0].records if r.name == PLUGIN_LOGGER]
+    line = (
+        f"provider error logged without detail (logger={PLUGIN_LOGGER}, "
+        f"error={type(exc).__name__}, stop_reason={reason})"
+    )
+    assert emitted == [line]
+    assert (reason, line) in fixture_rows(), "the harness fixture carries this exact record"
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_a_backend_http_status_is_never_a_provider_stop(sinks: list[Capture], status: int) -> None:
+    """An ACC backend (Frappe) HTTP error carries its status on .response; only a websockets
+    handshake rejection is read as a provider status. The path naming gemini changes nothing."""
+    from receptionist.log_redaction import stop_reason_for
+
+    url = "http://frappe.internal:8000/api/resource/gemini"
+    request = httpx2.Request("GET", url)
+    exc = httpx2.HTTPStatusError(
+        f"Client error '{status}' for url '{url}'",
+        request=request,
+        response=httpx2.Response(status, request=request),
+    )
+    assert stop_reason_for(exc) == "none"
+    logging.getLogger("httpx2").warning("backend call failed", extra={"error": exc})
+    emitted = [r.getMessage() for r in sinks[0].records if r.name == "httpx2"]
+    assert emitted == [
+        "provider error logged without detail "
+        "(logger=httpx2, error=HTTPStatusError, stop_reason=none)"
+    ]

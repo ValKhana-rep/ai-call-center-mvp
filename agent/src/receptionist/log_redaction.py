@@ -20,6 +20,8 @@ import re
 import sys
 from typing import Any, Final
 
+from websockets.exceptions import InvalidStatus
+
 # Logger trees whose exception text is withheld: LiveKit's session/plugin code and the
 # Google / HTTP / WebSocket client libraries on the provider path.
 REDACTED_TREES: Final[tuple[str, ...]] = (
@@ -120,15 +122,15 @@ _AUTH_WORDS: Final = frozenset({"UNAUTHENTICATED", "API_KEY_INVALID"})
 
 
 def _status_code(exc: BaseException) -> int | None:
-    """The typed status code: google-genai ``code``, a WebSocket close code (``rcvd.code``), or the
-    HTTP status of a rejected WebSocket handshake (websockets ``InvalidStatus.response.status_code``)."""
+    """The typed status code: google-genai ``code``, or a WebSocket close code (``rcvd.code``).
+    Only a rejected WebSocket handshake (the Gemini connect, websockets ``InvalidStatus``) also
+    reads its HTTP status from ``.response``. An httpx or aiohttp response status (the ACC
+    backend) is not a provider stop."""
     rcvd = getattr(exc, "rcvd", None)
-    response = getattr(exc, "response", None)
-    for candidate in (
-        getattr(exc, "code", None),
-        getattr(rcvd, "code", None),
-        getattr(response, "status_code", None),
-    ):
+    candidates: list[object] = [getattr(exc, "code", None), getattr(rcvd, "code", None)]
+    if isinstance(exc, InvalidStatus):
+        candidates.append(exc.response.status_code)
+    for candidate in candidates:
         if isinstance(candidate, int) and not isinstance(candidate, bool):
             return candidate
     return None
@@ -155,14 +157,19 @@ def _typed_reason(code: int | None, word: str) -> str:
 
 
 def stop_reason_for(exc: BaseException | None, text: str = "") -> str:
-    """One allowlisted category (or ``none``) for a provider failure. Typed fields decide whenever the
-    exception carries one (a status code or a status word); the free text is read only when it does not.
-    Returns only the category, never any of that text."""
+    """One allowlisted category (or ``none``) for a provider failure.
+
+    A typed category decides whenever the exception carries a status code or word the table maps.
+    Otherwise (no typed field, or one the table does not map, such as a 1011 or a 400
+    FAILED_PRECONDITION) the free text is read as well, so a quota, model-access or leaked-key
+    message still stops the run. Returns only the category, never any of that text."""
     if exc is not None:
         code = _status_code(exc)
         word = _typed_status_word(exc)
         if code is not None or word:
-            return _typed_reason(code, word)
+            typed = _typed_reason(code, word)
+            if typed != "none":
+                return typed
     blob = " ".join(part for part in (text, str(exc) if exc is not None else "") if part)
     if _AUTH_TEXT.search(blob):
         return "auth_invalid"

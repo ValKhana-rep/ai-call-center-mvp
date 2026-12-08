@@ -204,6 +204,14 @@ egress is limited by Playwright for HTTP and WebSocket only. WebRTC UDP is not c
 harness and needs an OS firewall rule on the worker host. A lock left by a crashed run blocks
 further calls until the operator confirms the ledger and removes the `.lock` file by hand.
 
+Worker log coverage has its own limits. The stop watcher proves coverage only while the worker log is the same
+file it started tailing: the same device, inode and birth time, no truncation, and the bytes it already read (from
+4 KiB before the run's start onward) still match. The worker log must not be rotated during a call, and it must not be
+truncated during one either. A rotation or truncation cannot be read to its end, so coverage is not established:
+the reservation stays IN_PROGRESS behind a halt marker (never DONE). Any rotation holds the campaign. A rewrite that reproduces the already-read bytes exactly cannot be told apart from an append, so the
+no-rotation rule is the control for that case. A browser that does not close within 10 seconds also holds the
+reservation, because the worker log is drained only after the browser has closed.
+
 ## Clearing a halted or stuck campaign (operator)
 
 A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize writes `<ledger>.halt`; either one refuses every further reservation. Nothing clears them automatically.

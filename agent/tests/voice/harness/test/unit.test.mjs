@@ -25,6 +25,7 @@ import { assertLiveWavs, assertBookingWindow, DATED_WAVS } from "../lib/scenario
 import { settleRun, holdReservation } from "../lib/counter.mjs";
 import { operatorExit, ledgerFailureLines, LEDGER_NOT_FINALIZED_EXIT, LEAK_REFUSAL_EXIT } from "../lib/exit.mjs";
 import { createHash } from "node:crypto";
+import { closeBrowserForCoverage } from "../lib/teardown.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WAV_DIR = join(HERE, "..", "..", "wavs");
@@ -719,7 +720,7 @@ test("log tail: the run's stop watcher starts at the end of the file recorded be
   assert.ok(tailAt > 0 && reserveAt > tailAt, "the tail is created before the first reservation");
   assert.match(src, /if \(stopWatch\) logComplete = stopWatch\.drain\(\)\.complete;/, "the drain sets log coverage");
   assert.ok(
-    src.indexOf("stopWatch.drain()") > src.indexOf("browser.close()"),
+    src.indexOf("stopWatch.drain()") > src.indexOf("closeBrowserForCoverage(browser"),
     "the drain runs after browser teardown, and before the verdict is sealed",
   );
   assert.doesNotMatch(src, /watchLogFile/);
@@ -982,7 +983,7 @@ test("worker stop_reason is the primary signal: each allowlisted category maps t
 test("worker records from the redaction fixture feed through the matcher to the expected rule", () => {
   const fixture = readFileSync(join(HERE, "fixtures", "worker-stop-records.txt"), "utf8");
   const rows = fixture.split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
-  assert.equal(rows.length, 6, "one record per category, including none");
+  assert.equal(rows.length, 9, "one record per category (including none), plus the three real-SDK Live records");
   for (const row of rows) {
     const [reason, text] = row.split(" | ");
     const want = reason === "none" ? null : STOP_REASON_RULES[reason];
@@ -1119,20 +1120,143 @@ test("log tail: a file REPLACED by a larger one whose first line is a quota stop
   writeFileSync(staged, `${QUOTA_RECORD}\n${"filler line that makes the replacement larger\n".repeat(200)}`);
   renameSync(staged, log);
   const result = tail.drain();
-  assert.equal(result.complete, true, "the replacement was read to its end");
-  assert.equal(result.stopped, "quota");
+  assert.equal(result.complete, false, "a replaced file is never complete coverage: the old file's unread bytes are gone");
+  assert.equal(result.stopped, "quota", "the replacement is still read from byte 0 for stop lines");
   assert.deepEqual(seen, ["quota"]);
 });
 
-test("log tail: a truncated file is read again from its first byte", () => {
+test("log tail: a truncated file is read again from its first byte, and its coverage is not established", () => {
   const dir = tmp();
   const log = join(dir, "worker.log");
   writeFileSync(log, "a long historical line that makes the file bigger than its replacement\n");
   const seen = [];
   const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
   writeFileSync(log, `${QUOTA_RECORD}\n`);
-  assert.equal(tail.drain().complete, true);
+  assert.equal(tail.drain().complete, false, "a truncation loses the unread bytes: not complete");
   assert.deepEqual(seen, ["quota"]);
+});
+
+// ---- continuity: a replaced, truncated or rewritten worker log is never complete coverage ---------
+
+test("log tail: rename + new clean file with a quota in the old file's UNREAD tail is held, and the next call is refused", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "Gemini Realtime session connected\n");
+  const ledger = join(dir, "call-counter.json");
+  writeLedger(ledger);
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
+  const { reservationId } = reserveCallRecord(ledger, "call2", 3);
+  appendFileSync(log, `${QUOTA_RECORD}\n`); // written after the last read; the tail never reads it
+  renameSync(log, join(dir, "worker.log.1"));
+  writeFileSync(log, "ai-receptionist registered with LiveKit\n"); // a new, clean file at the same path
+  const result = tail.drain();
+  assert.equal(result.complete, false, "the old file's unread quota is unreachable: coverage is not established");
+  const fin = settleRun(ledger, reservationId, { stopRule: null, logComplete: result.complete });
+  assert.equal(fin.recorded, false);
+  assert.equal(fin.halted, true, "a halt marker is written");
+  assert.equal(readCounter(ledger).history.at(-1).status, IN_PROGRESS, "held IN_PROGRESS, never DONE");
+  assert.throws(() => reserveCallRecord(ledger, "call3", 3), /refusing to reserve a call/, "the next call is refused");
+  assert.equal(readCounter(ledger).calls, 2, "no further call was counted");
+});
+
+test("log tail: a file truncated and regrown PAST the old offset is held, even with no stop line in it", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "Gemini Realtime session connected, the run start\n");
+  const ledger = join(dir, "call-counter.json");
+  writeLedger(ledger);
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
+  const { reservationId } = reserveCallRecord(ledger, "call2", 3);
+  appendFileSync(log, "a line the tail never read\n");
+  // Truncated and regrown to a size past the old offset, with different bytes where the tail had read.
+  writeFileSync(log, "a replacement whose first bytes differ from the history, and which is longer than before\n".repeat(3));
+  const result = tail.drain();
+  assert.equal(result.complete, false, "the regrown file does not continue the bytes the tail had seen");
+  assert.deepEqual(seen, []);
+  const fin = settleRun(ledger, reservationId, { stopRule: null, logComplete: result.complete });
+  assert.equal(fin.recorded, false);
+  assert.equal(readCounter(ledger).history.at(-1).status, IN_PROGRESS);
+  assert.throws(() => reserveCallRecord(ledger, "call3", 3), /refusing to reserve a call/);
+});
+
+test("log tail: a truncated-and-regrown file whose first line is a quota stop is read and stops the run, and is still held", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "Gemini Realtime session connected, the run start\n");
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
+  writeFileSync(log, `${QUOTA_RECORD}\n${"filler line, longer than the old file\n".repeat(20)}`);
+  const result = tail.drain();
+  assert.equal(result.stopped, "quota");
+  assert.deepEqual(seen, ["quota"]);
+  assert.equal(result.complete, false);
+});
+
+test("log tail: append-only growth across two reads stays complete coverage, and a stop in the second read still stops", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "history\n");
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
+  appendFileSync(log, "Gemini session connected\n");
+  assert.equal(tail.drain().complete, true, "the first read verifies the consumed bytes and stays continuous");
+  appendFileSync(log, "RESOURCE_EXHAUSTED on the second read\n");
+  const second = tail.drain();
+  assert.equal(second.complete, true, "the second read still verifies continuity");
+  assert.deepEqual(seen, ["resource_exhausted"]);
+});
+
+test("worker log rotation holds the campaign: the README states the no-rotation limit", () => {
+  const readme = readFileSync(join(HARNESS, "README.md"), "utf8");
+  assert.match(readme, /worker log must not be rotated during a call/i);
+  assert.match(readme, /rotation[^\n]*holds the campaign/i);
+});
+
+test("provider scoping: a backend URL whose PATH or QUERY names gemini is never a provider stop; the host decides", () => {
+  assert.equal(stopRuleForLine('HTTP Request: GET http://frappe.internal/api/resource/gemini "HTTP/1.1 429 Too Many Requests"'), null);
+  assert.equal(stopRuleForLine('HTTP Request: GET http://frappe.internal/api/resource/gemini?x=1 "HTTP/1.1 403 Forbidden"'), null);
+  assert.equal(stopRuleForLine('HTTP Request: GET https://generativelanguage.googleapis.com/v1beta/models "HTTP/1.1 429 Too Many Requests"'), "http_429");
+  assert.equal(stopRuleForLine('HTTP Request: GET https://gemini.googleapis.com/v1 "HTTP/1.1 403 Forbidden"'), "http_403");
+  assert.equal(stopRuleForLine('429 Too Many Requests http://frappe.internal/x https://generativelanguage.googleapis.com/y'), "http_429", "any provider host among the URLs counts");
+  assert.equal(stopRuleForLine("status 429 from http://[bad/gemini"), "http_429", "an unparseable URL fails closed as a provider stop");
+  assert.equal(stopRuleForLine("error code 429, quota exceeded"), "http_429", "a line naming no URL keeps the whole-line match");
+});
+
+test("booking window: a weekend weekday_date is refused at live preflight; a weekday in the window is accepted", () => {
+  const now = new Date("2026-12-07T15:00:00Z"); // Monday 10:00 in America/Jamaica
+  assert.throws(() => assertBookingWindow("2026-12-12", now), /weekend/, "Saturday, 5 days ahead");
+  assert.throws(() => assertBookingWindow("2026-12-13", now), /weekend/, "Sunday, 6 days ahead");
+  assert.doesNotThrow(() => assertBookingWindow("2026-12-11", now), "Friday, 4 days ahead");
+});
+
+test("teardown: a browser close that rejects or never settles is not a clean finish, and coverage is then held", async () => {
+  assert.equal(await closeBrowserForCoverage(null, 10), true, "no browser, nothing to close");
+  assert.equal(await closeBrowserForCoverage({ close: () => Promise.resolve() }, 1000), true);
+  assert.equal(await closeBrowserForCoverage({ close: () => Promise.reject(new Error("target closed")) }, 1000), false, "a rejected close");
+  assert.equal(await closeBrowserForCoverage({ close: () => new Promise(() => {}) }, 20), false, "a close that never settles times out");
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "");
+  const ledger = join(dir, "call-counter.json");
+  writeLedger(ledger);
+  const tail = createLogTail(log, createStopWatcher(() => {}), { intervalMs: 1000000 });
+  const { reservationId } = reserveCallRecord(ledger, "call2", 3);
+  const clean = await closeBrowserForCoverage({ close: () => Promise.reject(new Error("target closed")) }, 1000);
+  const drained = tail.drain();
+  assert.equal(drained.complete && clean, false, "a log read to its end is still not coverage when the browser did not close");
+  settleRun(ledger, reservationId, { stopRule: null, logComplete: drained.complete && clean });
+  assert.equal(readCounter(ledger).history.at(-1).status, IN_PROGRESS, "held, never DONE");
+});
+
+test("run-call wiring: a browser close failure marks coverage not established; a stop is logged before run_end", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /const browserClosed = await closeBrowserForCoverage\(browser, 10000\);/);
+  assert.match(src, /if \(!browserClosed\) logComplete = false;/);
+  const runEnd = src.indexOf('log.event("run_end"');
+  assert.ok(runEnd > src.indexOf("stopWatch.drain()"), "run_end is written after the drain");
+  assert.ok(src.indexOf('log.event("stop_rule"') < runEnd, "the stop_rule event is written before run_end");
 });
 
 test("log tail: a removed worker log is NOT complete coverage; the reservation is held, never DONE, and the next call is refused", () => {

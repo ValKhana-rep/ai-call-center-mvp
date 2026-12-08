@@ -87,6 +87,11 @@ export function assertBookingWindow(weekdayDate, now = new Date()) {
     && /^\d{4}-\d{2}-\d{2}$/.test(weekdayDate)
     && new Date(`${weekdayDate}T00:00:00Z`).toISOString().slice(0, 10) === weekdayDate;
   if (!valid) throw new Error("live run refused: step 9 run params carry no valid weekday_date");
+  // A weekend is refused, as gen_wavs.ps1 refuses it when it writes the WAV (the calendar date's weekday).
+  const weekday = new Date(`${weekdayDate}T00:00:00Z`).getUTCDay();
+  if (weekday === 0 || weekday === 6) {
+    throw new Error("live run refused: step 9 weekday_date is a weekend day; the booking must fall on a weekday");
+  }
   const today = new Intl.DateTimeFormat("en-CA", {
     timeZone: BOOKING_WINDOW.timeZone, year: "numeric", month: "2-digit", day: "2-digit",
   }).format(now);
