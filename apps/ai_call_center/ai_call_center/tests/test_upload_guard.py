@@ -17,6 +17,7 @@ import ast
 import io
 import json
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
@@ -220,10 +221,30 @@ def module_level_statements(body: list[ast.stmt]) -> Any:
 			yield node
 
 
+def assigned_names(node: ast.Assign | ast.AnnAssign) -> list[tuple[str, ast.expr]]:
+	"""(name, value) pairs an assignment binds: every target of ``a = b = value``, an annotated assignment with a value,
+	and tuple or list unpacking of a literal of the same length."""
+	pairs: list[tuple[str, ast.expr]] = []
+
+	def pair(target: ast.expr, value: ast.expr) -> None:
+		if isinstance(target, ast.Name):
+			pairs.append((target.id, value))
+		elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+			if len(target.elts) == len(value.elts):
+				for inner, item in zip(target.elts, value.elts, strict=True):
+					pair(inner, item)
+
+	if node.value is not None:
+		for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+			pair(target, node.value)
+	return pairs
+
+
 def installed_app_aliases(natives: set[str]) -> dict[str, str]:
 	"""``{alias: native}`` for every dotted name, other than the native's own, that a module of an installed app binds to
-	one of ``natives`` at module level: imports (absolute, relative, ``*``), ``name = module.function`` assignments, and
-	re-exports of such a re-export (repeated until nothing new is found). Static, so nothing has to be imported."""
+	one of ``natives`` at module level: imports (absolute, relative, ``*``), assignments of an imported or already
+	assigned name (:func:`assigned_names`, so ``first = module.function; second = first`` binds both), and re-exports of
+	such a re-export (repeated until nothing new is found). Static, so nothing has to be imported."""
 	imports: list[tuple[str, str, str]] = []  # (module, bound name, dotted source)
 	stars: list[tuple[str, str]] = []
 	for app in frappe.get_installed_apps():
@@ -249,11 +270,15 @@ def installed_app_aliases(natives: set[str]) -> dict[str, str]:
 					for alias in node.names:
 						top = alias.name.split(".")[0]
 						modules[alias.asname or top] = alias.name if alias.asname else top
-				elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Name, ast.Attribute)):
-					head, _, rest = ast.unparse(node.value).partition(".")
-					if head in modules:
-						source = f"{modules[head]}.{rest}" if rest else modules[head]
-						imports += [(module, t.id, source) for t in node.targets if isinstance(t, ast.Name)]
+				elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+					sources: dict[str, str] = {}  # resolved before binding: unpacking assigns simultaneously
+					for bound, value in assigned_names(node):
+						if isinstance(value, (ast.Name, ast.Attribute)):
+							head, _, rest = ast.unparse(value).partition(".")
+							if head in modules:
+								sources[bound] = f"{modules[head]}.{rest}" if rest else modules[head]
+					modules.update(sources)
+					imports += [(module, bound, source) for bound, source in sources.items()]
 	known = {native: native for native in natives}
 	while True:
 		new = {
@@ -334,6 +359,42 @@ def assert_nothing_assigned(case: BoundaryTestCase, row: str) -> None:
 	frappe.db.rollback()  # fresh snapshot: read what the request connections committed
 	case.assertEqual(frappe.db.count("ToDo", {"reference_type": "AI Action Log", "reference_name": row}), 0)
 	case.assertIsNone(frappe.db.get_value("AI Action Log", row, "_assign"))
+
+
+def restricted_assignment(case: BoundaryTestCase) -> tuple[Any, str, str, str]:
+	"""``(staff, hidden, permitted, note)``: a staff user whose ``User`` permission allows only ``permitted``, so
+	``hidden`` is invisible to them, and a public Note both can read. Everything an assignment writes is removed."""
+	staff = case.residue.user("upgasg-staff", ["Agent"])
+	hidden = case.residue.user("upgasg-hidden", ["Agent"], keys=False).user
+	permitted = case.residue.user("upgasg-ok", ["Agent"], keys=False).user
+	frappe.get_doc(
+		{"doctype": "User Permission", "user": staff.user, "allow": "User", "for_value": permitted}
+	).insert(ignore_permissions=True)
+	# No assignment notification (its email would be queued).
+	frappe.db.set_value("Notification Settings", permitted, "enabled", 0)
+	note = desk_target()  # commits
+
+	def cleanup() -> None:
+		frappe.db.rollback()
+		for doctype, type_field, name_field in (
+			("ToDo", "reference_type", "reference_name"),
+			("Comment", "reference_doctype", "reference_name"),
+			("Notification Log", "document_type", "document_name"),
+			("DocShare", "share_doctype", "share_name"),
+		):
+			frappe.db.delete(doctype, {type_field: "Note", name_field: note})
+		frappe.db.delete("User Permission", {"user": staff.user})
+		frappe.db.commit()
+
+	case.addCleanup(cleanup)
+	return staff, hidden, permitted, note
+
+
+def note_assignees(note: str) -> list[str]:
+	frappe.db.rollback()  # fresh snapshot: read what the request connections committed
+	return frappe.get_all(
+		"ToDo", filters={"reference_type": "Note", "reference_name": note}, pluck="allocated_to"
+	)
 
 
 class UploadGuardTest(BoundaryTestCase):
@@ -922,6 +983,52 @@ class UploadGuardTest(BoundaryTestCase):
 			)
 		assert_nothing_assigned(self, row)
 
+	def test_an_alias_of_assign_add_validates_the_assignee_like_the_canonical_name(self) -> None:
+		"""Native ``assign_to.add`` checks that the caller may see the assignee only when the request names its canonical
+		path. The CRM re-export refuses a hidden assignee with the same error on every route, and assigns a visible one."""
+		staff, hidden, permitted, note = restricted_assignment(self)
+		form = desk_form(note, hidden)
+		routes = [("/api/method/" + ASSIGN_ADD, form)]
+		for prefix in ("/api/method/", "/api/v1/method/", "/api/v2/method/"):
+			routes.append((prefix + CRM_ASSIGN, form))
+		routes.append(("/api/v2/method/CRM%20Task/assign", form))
+		routes.append(("/", {"cmd": CRM_ASSIGN, **form}))
+		for path, data in routes:
+			response = http("POST", path, headers={**staff.auth, **ACCEPT}, data=data)
+			self.assertEqual(response.status, 417, (path, response.body))
+			self.assertEqual(error_type(response.body), "LinkValidationError", (path, response.body))
+			self.assertIn(f"Could not find Allocated To: {hidden}", json.dumps(response.body), path)
+		self.assertEqual(note_assignees(note), [])
+		response = http(
+			"POST",
+			"/api/method/" + CRM_ASSIGN,
+			headers={**staff.auth, **ACCEPT},
+			data=desk_form(note, permitted),
+		)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(note_assignees(note), [permitted])
+
+	def test_alias_scanner_follows_chained_annotated_and_unpacked_assignments(self) -> None:
+		source = (
+			"from frappe.desk.form import assign_to\n"
+			"first = assign_to.add\n"
+			"second = first\n"
+			"third: object = second\n"
+			"fourth, (fifth, other) = third, (assign_to.add, 1)\n"
+			"declared: object\n"
+		)
+		with tempfile.TemporaryDirectory() as root:
+			package = Path(root) / "probe_app"
+			package.mkdir()
+			(package / "chain.py").write_text(source, encoding="utf-8")
+			with (
+				patch.object(frappe, "get_installed_apps", return_value=["probe_app"]),
+				patch.object(frappe, "get_app_path", return_value=str(package)),
+			):
+				found = installed_app_aliases({ASSIGN_ADD})
+		names = ("first", "second", "third", "fourth", "fifth")
+		self.assertEqual(found, {f"probe_app.chain.{name}": ASSIGN_ADD for name in names})
+
 	def test_a_resolved_object_without_an_identity_is_refused_for_callers_other_than_administrator(
 		self,
 	) -> None:
@@ -973,31 +1080,33 @@ class UploadGuardTest(BoundaryTestCase):
 
 	def test_an_authorised_helpdesk_data_import_proceeds(self) -> None:
 		"""Compatibility: Helpdesk's ``bulk_insert`` through the wrapper uploads the CSV in-process and saves the Data
-		Import. Only ``DataImport.start_import`` is replaced: it queues a background job (or refuses while the scheduler is
-		inactive), which a test cannot clean up, so no Contact is imported."""
-		marker = unique("import").replace("-", "_")
-		self.addCleanup(self.remove_uploads, marker)
-		started: list[str] = []
+		Import, for Administrator and a System Manager. Only ``DataImport.start_import`` is replaced: it queues a background
+		job (or refuses while the scheduler is inactive), which a test cannot clean up, so no Contact is imported."""
+		system = self.residue.user("upgimport", ["System Manager"])
+		for auth in (self.admin_auth(), system.auth):
+			marker = unique("import").replace("-", "_")
+			self.addCleanup(self.remove_uploads, marker)
+			started: list[str] = []
 
-		def start_import(doc: Any) -> None:
-			started.append(doc.name)
+			def start_import(doc: Any, started: list[str] = started) -> None:
+				started.append(doc.name)
 
-		with patch.object(DataImport, "start_import", start_import):
-			response = http(
-				"POST",
-				BULK_INSERT,
-				headers={**self.admin_auth(), **ACCEPT},
-				data={
-					"target_doctype": "Contact",
-					"is_private": "1",
-					"file": (io.BytesIO(f"First Name\n{marker}\n".encode()), f"{marker}.csv"),
-				},
-			)
-		self.assertEqual(response.status, 200, response.body)
-		self.assertEqual(response.message["reference_doctype"], "Contact")
-		self.assertEqual(started, [response.message["name"]])
-		frappe.db.rollback()
-		self.assertTrue(frappe.db.exists("Data Import", response.message["name"]))
+			with patch.object(DataImport, "start_import", start_import):
+				response = http(
+					"POST",
+					BULK_INSERT,
+					headers={**auth, **ACCEPT},
+					data={
+						"target_doctype": "Contact",
+						"is_private": "1",
+						"file": (io.BytesIO(f"First Name\n{marker}\n".encode()), f"{marker}.csv"),
+					},
+				)
+			self.assertEqual(response.status, 200, response.body)
+			self.assertEqual(response.message["reference_doctype"], "Contact")
+			self.assertEqual(started, [response.message["name"]])
+			frappe.db.rollback()
+			self.assertTrue(frappe.db.exists("Data Import", response.message["name"]))
 
 
 class UploadGuardMcpTest(NodMcpCase):
@@ -1068,6 +1177,20 @@ class UploadGuardMcpTest(NodMcpCase):
 				or "error" in response.body
 			)
 			self.assertTrue(failed, (target, response.body))
+
+	def test_mcp_call_method_validates_the_assignee_for_assign_add_and_its_alias(self) -> None:
+		"""Over MCP the request path is the MCP endpoint, so natively even the canonical name skips the assignee check."""
+		staff, hidden, permitted, note = restricted_assignment(self)
+		headers = self.bearer(staff)
+		for target in (ASSIGN_ADD, CRM_ASSIGN):
+			response, _ = self.mcp(headers, call_method(target, desk_form(note, hidden)))
+			self.assertEqual(response.status, 200, response.body)
+			self.assertTrue(response.body["result"]["isError"], (target, response.body))
+			self.assertIn(f"Could not find Allocated To: {hidden}", json.dumps(response.body), target)
+		self.assertEqual(note_assignees(note), [])
+		response, _ = self.mcp(headers, call_method(CRM_ASSIGN, desk_form(note, permitted)))
+		self.assertFalse(response.body["result"].get("isError"), response.body)
+		self.assertEqual(note_assignees(note), [permitted])
 
 	def test_mcp_call_method_on_the_upload_route_refuses_a_desk_native(self) -> None:
 		"""The same desk natives over MCP ``call_method``: the upload handler's ``method`` is refused for a System Manager,
