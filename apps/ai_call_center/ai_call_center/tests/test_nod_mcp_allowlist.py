@@ -246,6 +246,14 @@ class TestProtocolAndPrincipals(NodMcpCase):
 						self.assertIn(target, text)
 					else:
 						self.assertNotIn(target, text)
+				reports = {
+					SUPERVISOR: (["AI Team Queue"], ["AI Operations KPIs", "AI Staffing Suggestion"]),
+					MANAGER: (["AI Team Queue", "AI Operations KPIs", "AI Staffing Suggestion"], []),
+				}[role]
+				for report in reports[0]:
+					self.assertIn(report, text)
+				for report in reports[1]:
+					self.assertNotIn(report, text)  # E2E-17: native report permission refuses it
 				if REQUEST_ACTION in expected[role]:
 					self.assertIn("reused unchanged when retrying", text)  # one key per logical operation
 				else:
