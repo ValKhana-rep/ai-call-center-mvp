@@ -596,8 +596,12 @@ class TestAssignTicket(TicketToolTestCase):
 			{"doctype": "HD Agent", "user": supervisor.user, "agent_name": "sup", "is_active": 1}
 		).insert(ignore_permissions=True)
 		self.tickets.agents.append(supervisor.user)  # removed with the other HD Agent fixtures
+		# Helpdesk adds the Agent role on HD Agent insert (hd_agent.py set_user_roles); the leftover-record
+		# case is a Nod-only supervisor without it.
+		frappe.get_doc("User", supervisor.user).remove_roles("Agent")
 		frappe.db.commit()
-		self.assertTrue(nod_access.is_restricted_nod_principal(supervisor.user))
+		self.assertTrue(nod_access.is_nod_only_principal(supervisor.user))
+		self.assertTrue(frappe.db.get_value("HD Agent", supervisor.user, "is_active"))
 		team = self.tickets.team([agent.user, supervisor.user])
 		body = {"category": "faq", "summary": unique("ticket"), "issue": "Hours?"}
 		data = self.committed(self.tool("create_ticket", body))["data"]

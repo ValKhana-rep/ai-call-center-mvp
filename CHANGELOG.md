@@ -388,7 +388,7 @@ The same PR carries the PROC-01 documentation (cherry-picked from `proc-01-revie
 
 ## Handoff assignee Nod guard (2026-12-08)
 
-- `ticket.assign_ticket` (`_eligible_assignee`) refuses a restricted Nod principal (`nod_access.is_restricted_nod_principal`, a Nod-only supervisor) as assignee, even with a leftover active `HD Agent` record and team membership; closes the gap where `assign_ticket` wrote the assignment `ToDo` directly and so bypassed `refuse_assignment_share`. Test: `test_nod_only_supervisor_with_leftover_hd_agent_is_refused_and_a_normal_agent_accepted` in `tests/test_kb_tkt2_tickets.py`. `ci/frappe_min_tests.txt` 734 → 735.
+- `ticket.assign_ticket` (`_eligible_assignee`) refuses a Nod-only principal (`nod_access.is_nod_only_principal`: a Nod record role without protected-level read, the same rule as `ticket_guard.is_ticket_staff`) as assignee, even with a leftover active `HD Agent` record and team membership; closes the gap where `assign_ticket` wrote the assignment `ToDo` directly and so bypassed `refuse_assignment_share`. Test: `test_nod_only_supervisor_with_leftover_hd_agent_is_refused_and_a_normal_agent_accepted` in `tests/test_kb_tkt2_tickets.py`. `ci/frappe_min_tests.txt` 734 → 735.
 
 ## BOOK-03 chunk 1: Native Pooled-Capacity Proof (2026-12-01)
 
