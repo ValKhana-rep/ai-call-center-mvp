@@ -233,12 +233,15 @@ def user_roles(email):
 def ensure_sup_a(email):
     """SUP-A: membership only. Never creates the user and never changes its roles, keys or tokens.
 
-    Usable when the user exists and holds AI Team Supervisor. It is then made an HD Agent (if not already) and a member
-    of Demo Support A. Otherwise the step records a skip and the Nod map is marked not ready.
+    Usable when the user exists, is enabled and holds AI Team Supervisor. It is then made an HD Agent (if not already)
+    and a member of Demo Support A. Otherwise the step records a skip and the Nod map is marked not ready.
     """
     NOD_STATE["ready"] = False
     if SUP_ROLE not in user_roles(email):
         REPORT.append("SUP-A missing or wrong role: skipped")
+        return None
+    if not frappe.db.get_value("User", email, "enabled"):
+        REPORT.append("SUP-A disabled: skipped")
         return None
     if not frappe.db.exists("HD Agent", {"user": email}):
         frappe.db.savepoint("sup_a_hd_agent")

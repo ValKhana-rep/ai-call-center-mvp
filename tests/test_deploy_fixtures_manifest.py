@@ -324,6 +324,20 @@ def test_sup_a_without_the_supervisor_role_is_skipped_and_roles_are_kept(
     assert fx.NOD_STATE["ready"] is False
 
 
+def test_sup_a_disabled_is_skipped_and_the_map_is_not_ready(fx: Any, site: FakeSite) -> None:
+    site.add_user(fx.SUP_A, [SUP_ROLE])
+    site.users[fx.SUP_A]["enabled"] = 0
+    _with_team_a(site, fx)
+    fx.ensure_sup_a(fx.SUP_A)
+    assert site.users[fx.SUP_A]["enabled"] == 0  # not re-enabled, not otherwise changed
+    assert site.users[fx.SUP_A]["roles"] == [SUP_ROLE]
+    assert {"user": fx.SUP_A} not in site.hd_agents
+    assert fx.SUP_A not in site.teams["HD-TEAM-A"]["users"]
+    assert fx.REPORT == ["SUP-A disabled: skipped"]
+    assert fx.NOD_STATE["ready"] is False
+    assert fx.FAILURES == []
+
+
 def test_sup_a_already_set_up_is_a_no_op(fx: Any, site: FakeSite) -> None:
     site.add_user(fx.SUP_A, [SUP_ROLE])
     site.hd_agents.append({"user": fx.SUP_A})
@@ -533,14 +547,31 @@ def test_writer_prints_the_manifest_marker_and_refresh_saves_it() -> None:
     assert "print(MANIFEST_MARK + json.dumps(manifest, sort_keys=True))" in fx_text
     assert "extract_fixture_manifest()" in SCRIPT_TEXT
     assert "$SNAP/fixtures-manifest.json" in SCRIPT_TEXT
-    assert "grep -v '^@@MANIFEST@@'" in SCRIPT_TEXT
+    assert "sed '/^@@MANIFEST@@/d; s/^/   /'" in SCRIPT_TEXT
+    # grep exits 1 on no match and would abort under pipefail, so it must not be in that pipeline.
+    assert "grep -v '^@@MANIFEST@@'" not in SCRIPT_TEXT
+
+
+def _posix_bash() -> str | None:
+    """A real POSIX bash (Git Bash, MSYS, Linux). WSL's bash on Windows is refused.
+
+    Same probe as tests/test_deploy_refresh.py: `uname -s` must answer; on win32 Linux means WSL.
+    """
+    found = shutil.which("bash")
+    if not found:
+        return None
+    probe = subprocess.run([found, "-c", "uname -s"], capture_output=True, text=True, check=False)  # noqa: S603
+    if probe.returncode != 0:
+        return None
+    if sys.platform == "win32" and "Linux" in probe.stdout:
+        return None
+    return found
 
 
 def test_refresh_manifest_extraction_takes_only_the_marked_line() -> None:
-    bash = shutil.which("bash")
-    # WSL's bash has different paths; Git Bash is needed.
-    if bash is None or "system32" in bash.lower():
-        pytest.skip("no Git Bash on PATH")
+    bash = _posix_bash()
+    if bash is None:
+        pytest.skip("no usable POSIX bash (Git Bash/MSYS/Linux) on PATH; WSL bash is refused")
     extract = re.search(r"sed -n '(s/\^@@MANIFEST@@//p)'", SCRIPT_TEXT)
     assert extract is not None
     sample = 'fixtures report:\n - a\n@@MANIFEST@@{"schema": 1}\n!FAILED\n'
