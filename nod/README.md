@@ -59,7 +59,7 @@ The server applies a default-deny gate to Nod roles (`apps/ai_call_center/ai_cal
 | MIS | `frappe.desk.query_report.run`, `report_name=AI Operations KPIs` | POST (read-only) | filters `from_date`, `to_date`, `grouping` |
 | MIS | `frappe.desk.query_report.run`, `report_name=AI Staffing Suggestion` | POST (read-only) | filters `to_date`, `shift_minutes`, `target_utilization` |
 
-Which instance can run which report is decided by Frappe's report roles, not by the gate. The gate admits `query_report.run` for both Nod roles, and Frappe's report permission then decides each report.
+Which instance can run which report is decided by Frappe's own report check, not by the gate: the report's roles plus `report` permission on its reference DocType. The gate admits `query_report.run` for both Nod roles. The supervisor can run `AI Team Queue` only; the MIS instance can run the KPI and staffing reports but not `AI Team Queue`, because it holds no `HD Ticket` report permission (NOD-02b grants that to the supervisor only).
 
 - **Never allowed through Nod:** `approve_action`. It is refused twice: it is not on the allowlist, and it requires an interactive Desk session.
 - **Keyed calls** (`request_action`, `execute_action`) need an `idempotency_key` in the `call_method` arguments. Nod sends no per-call headers.
