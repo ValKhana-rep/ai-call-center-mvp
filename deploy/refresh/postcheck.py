@@ -39,7 +39,11 @@ REQUIRED_REPORTS = ("AI Team Queue",)  # Nod report: int/p7b-nod-read
 VERSION_APPS = ("frappe", "erpnext", "helpdesk", "crm", "telephony", "ai_call_center")
 TEAM_A = "Demo Support A"
 TEAM_B = "Demo Support B"
-SUPERVISOR = "ai.supervisor@example.test"
+SUP_A = "nod-feasibility-sup@example.test"  # owner-created; membership only, checked only when it exists
+SUP_B = "ai.supervisor@example.test"  # own-team supervisor, Demo Support A
+SUP_OUT = "ai.supervisor.b@example.test"  # out-of-team supervisor, Demo Support B only
+SUP_ROLE = "AI Team Supervisor"
+AUTOMATIC_ROLES = frozenset({"All", "Guest", "Desk User"})  # Frappe adds these itself; fixtures.py has the same set
 MIS = "ops.manager@example.test"
 APPROVER = "manager.approver@example.test"
 NONWRITE = "manager.nonwrite@example.test"
@@ -247,20 +251,52 @@ def booking_checks():
 
 
 # ---- verify-fixtures: C' assertions ------------------------------------------------------------------------------------
-def fx_supervisor():
-    sup_roles = user_roles(SUPERVISOR)
-    check("supervisor: AI Team Supervisor role only", sup_roles == ["AI Team Supervisor"], ",".join(sup_roles))
-    check("supervisor: no Agent role", "Agent" not in sup_roles)
-    check("supervisor: no level-9 read role", not set(sup_roles) & level9_read_roles())
-    check("supervisor: HD Agent record", bool(frappe.db.exists("HD Agent", {"user": SUPERVISOR})))
-    memberships = team_memberships(SUPERVISOR)
+def active_hd_agents(user):
+    """Enabled HD Agent records for the user. Supervisors must have none: fixtures.py never makes one."""
+    return frappe.db.count("HD Agent", {"user": user, "is_active": 1})
+
+
+def fx_supervisors():
+    # SUP-B: own team (Demo Support A), AI Team Supervisor only, no active HD Agent.
+    sup_roles = user_roles(SUP_B)
+    check("supervisor SUP-B: AI Team Supervisor role only", sup_roles == [SUP_ROLE], ",".join(sup_roles))
+    check("supervisor SUP-B: no Agent role", "Agent" not in sup_roles)
+    check("supervisor SUP-B: no level-9 read role", not set(sup_roles) & level9_read_roles())
+    check("supervisor SUP-B: no active HD Agent record", active_hd_agents(SUP_B) == 0)
+    memberships = team_memberships(SUP_B)
     check(
-        "supervisor: member of exactly one team (Demo Support A)",
+        "supervisor SUP-B: member of exactly one team (Demo Support A)",
         memberships == [team_name(TEAM_A)],
         f"memberships={len(memberships)}",
     )
-    shares = frappe.db.count("DocShare", {"user": SUPERVISOR, "share_doctype": "HD Ticket"})
-    check("supervisor: no HD Ticket shares", shares == 0, f"shares={shares}")
+    shares = frappe.db.count("DocShare", {"user": SUP_B, "share_doctype": "HD Ticket"})
+    check("supervisor SUP-B: no HD Ticket shares", shares == 0, f"shares={shares}")
+
+    # SUP-OUT: out-of-team supervisor, AI Team Supervisor only, Demo Support B only, no active HD Agent.
+    check("supervisor SUP-OUT: AI Team Supervisor role only", user_roles(SUP_OUT) == [SUP_ROLE])
+    check("supervisor SUP-OUT: no active HD Agent record", active_hd_agents(SUP_OUT) == 0)
+    check(
+        "supervisor SUP-OUT: member of Demo Support B only",
+        team_memberships(SUP_OUT) == [team_name(TEAM_B)],
+        f"memberships={len(team_memberships(SUP_OUT))}",
+    )
+
+    # SUP-A: no active HD Agent always; role and membership only when the owner's identity exists.
+    check("supervisor SUP-A: no active HD Agent record", active_hd_agents(SUP_A) == 0)
+    if frappe.db.exists("User", SUP_A):
+        non_automatic = {role for role in user_roles(SUP_A) if role not in AUTOMATIC_ROLES}
+        check(
+            "supervisor SUP-A: non-automatic roles exactly AI Team Supervisor",
+            non_automatic == {SUP_ROLE},
+            ",".join(sorted(non_automatic)),
+        )
+        check(
+            "supervisor SUP-A: member of Demo Support A only",
+            team_memberships(SUP_A) == [team_name(TEAM_A)],
+            f"memberships={len(team_memberships(SUP_A))}",
+        )
+    else:
+        check("supervisor SUP-A: absent on this site (no role or membership check; Nod map not ready)", True)
 
 
 def fx_teams_and_tickets():
@@ -271,7 +307,7 @@ def fx_teams_and_tickets():
         "out-of-team ticket exists on Demo Support B",
         bool(ticket) and frappe.db.get_value("HD Ticket", ticket, "agent_group") == team_b,
     )
-    check("supervisor is outside Demo Support B", team_b not in team_memberships(SUPERVISOR))
+    check("supervisor is outside Demo Support B", team_b not in team_memberships(SUP_B))
 
 
 def fx_mis_and_approvers():
@@ -332,7 +368,7 @@ def main():
     guarded("runtime checks", runtime_checks, state)
     guarded("booking checks", booking_checks)
     if MODE == "verify-fixtures":
-        guarded("supervisor checks", fx_supervisor)
+        guarded("supervisor checks", fx_supervisors)
         guarded("team and ticket checks", fx_teams_and_tickets)
         guarded("MIS and approver checks", fx_mis_and_approvers)
         guarded("staff and customer and appointment checks", fx_staff_and_customers)
