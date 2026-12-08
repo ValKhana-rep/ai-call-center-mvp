@@ -198,6 +198,17 @@ class NodMcpCase(ManagementTestCase):
 		frappe.db.rollback()
 		return frappe.db.count("AI Management Proposal", {"principal_id": user})
 
+	def configure_site_flag(self, key: str, value: Any) -> None:
+		"""Site config, as the other tests do (the WSGI request runs on a worker thread that reads site config)."""
+		update_site_config(key, value)
+		frappe.local.conf[key] = value
+
+		def restore() -> None:
+			update_site_config(key, "None")  # removes the key and clears the config cache
+			frappe.local.conf.pop(key, None)
+
+		self.addCleanup(restore)
+
 
 class TestProtocolAndPrincipals(NodMcpCase):
 	def test_allowed_protocol_methods_for_both_roles(self) -> None:
@@ -221,12 +232,164 @@ class TestProtocolAndPrincipals(NodMcpCase):
 				self.assertIn("result", response.body)
 				self.no_rows(corr)  # an authorized success writes no refusal row
 
-	def test_tools_list_exposes_the_native_tools_but_only_call_method_is_callable(self) -> None:
-		principal = self.manager("list-sup")
+	def test_tools_list_advertises_only_call_method_to_a_gated_principal(self) -> None:
+		"""Council 2026-12-08 (TOOLSELECT): a gated principal's tools/list names call_method alone, with a method enum
+		and a description of the targets that work for the caller's roles; the native tools stay refused on tools/call
+		(the refusal tests). The manager is refused ticket_detail and request_action (role_missing), so it sees neither."""
+		expected = {
+			SUPERVISOR: [QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION],  # execute_action is off by default
+			MANAGER: [QUERY_REPORT],
+		}
+		for role in NOD_ROLES:
+			with self.subTest(role=role):
+				principal = self.residue.user(f"list-{role.split()[-1]}", [role], keys=False)
+				response, corr = self.mcp(self.bearer(principal), rpc("tools/list"))
+				self.assertEqual(response.status, 200, response.body)
+				tools = response.body["result"]["tools"]
+				self.assertEqual([t["name"] for t in tools], ["call_method"])
+				tool = tools[0]
+				self.assertEqual(tool["inputSchema"]["required"], ["method"])
+				self.assertFalse(tool["inputSchema"]["additionalProperties"])
+				self.assertEqual(tool["inputSchema"]["properties"]["method"]["enum"], expected[role])
+				text = tool["description"]
+				for target in (QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION, EXECUTE_ACTION):
+					if target in expected[role]:
+						self.assertIn(target, text)
+					else:
+						self.assertNotIn(target, text)
+				reports = {
+					SUPERVISOR: (["AI Team Queue"], ["AI Operations KPIs", "AI Staffing Suggestion"]),
+					# the manager holds no HD Ticket report permission (NOD-02b grants it to the supervisor only)
+					MANAGER: (["AI Operations KPIs", "AI Staffing Suggestion"], ["AI Team Queue"]),
+				}[role]
+				for report in reports[0]:
+					self.assertIn(report, text)
+				for report in reports[1]:
+					self.assertNotIn(report, text)  # E2E-17: native report permission refuses it
+				if REQUEST_ACTION in expected[role]:
+					self.assertIn("reused unchanged when retrying", text)  # one key per logical operation
+				else:
+					self.assertNotIn("idempotency_key", text)
+				self.assertIn("report_name", text)
+				if role == SUPERVISOR:
+					self.assertIn("overdue", text)
+				self.assertNotIn(APPROVE_ACTION, text)
+				self.assertNotIn("approve_action", text)
+				for native in MCP_TOOLS:
+					if native != nod_mcp.TOOL:
+						self.assertNotIn(native, text, native)
+				self.no_rows(corr)  # an authorized success writes no refusal row
+
+	def test_tools_list_follows_a_custom_role_override_of_a_report(self) -> None:
+		"""Frappe's effective report permission decides the listed reports: a Custom Role override that restricts
+		AI Operations KPIs to System Manager removes it from the manager's list (Report.is_permitted)."""
+		custom = frappe.get_doc(
+			{"doctype": "Custom Role", "report": "AI Operations KPIs", "roles": [{"role": "System Manager"}]}
+		).insert(ignore_permissions=True)
+
+		def drop_override() -> None:
+			frappe.delete_doc("Custom Role", custom.name, ignore_permissions=True)
+			frappe.db.commit()
+
+		self.addCleanup(drop_override)
+		frappe.db.commit()
+		principal = self.residue.user("list-override", [MANAGER], keys=False)
 		response, corr = self.mcp(self.bearer(principal), rpc("tools/list"))
+		self.assertEqual(response.status, 200, response.body)
+		text = response.body["result"]["tools"][0]["description"]
+		self.assertIn("AI Staffing Suggestion", text)
+		self.assertNotIn("AI Operations KPIs", text)
+		self.no_rows(corr)
+
+	def test_tools_list_drops_a_disabled_report_and_its_method(self) -> None:
+		"""A disabled AI Team Queue is not callable (get_report_doc), so a supervisor, who may run no other MIS report,
+		is listed neither the report nor frappe.desk.query_report.run."""
+
+		def enable() -> None:
+			frappe.db.set_value("Report", "AI Team Queue", "disabled", 0)
+			frappe.db.commit()
+
+		self.addCleanup(enable)
+		frappe.db.set_value("Report", "AI Team Queue", "disabled", 1)
+		frappe.db.commit()
+		principal = self.residue.user("list-disabled", [SUPERVISOR], keys=False)
+		response, corr = self.mcp(self.bearer(principal), rpc("tools/list"))
+		self.assertEqual(response.status, 200, response.body)
+		tool = response.body["result"]["tools"][0]
+		self.assertEqual(tool["inputSchema"]["properties"]["method"]["enum"], [TICKET_DETAIL, REQUEST_ACTION])
+		self.assertNotIn("AI Team Queue", tool["description"])
+		self.assertNotIn(QUERY_REPORT, tool["description"])
+		self.no_rows(corr)
+
+	def test_tools_list_for_a_non_gated_desk_user_keeps_the_native_list(self) -> None:
+		plain = self.residue.user("list-plain", ["Desk User"], keys=False)
+		response, corr = self.mcp(self.bearer(plain), rpc("tools/list"))
 		self.assertEqual(response.status, 200, response.body)
 		self.assertEqual(sorted(t["name"] for t in response.body["result"]["tools"]), sorted(MCP_TOOLS))
 		self.no_rows(corr)
+
+	def test_tools_list_description_omits_execute_action_while_execute_is_disabled(self) -> None:
+		manager = self.manager("list-exec-off")
+		response, _ = self.mcp(self.bearer(manager), rpc("tools/list"))
+		tool = response.body["result"]["tools"][0]
+		self.assertNotIn(EXECUTE_ACTION, tool["description"])
+		self.assertNotIn("execute_action", tool["description"])
+		self.assertNotIn(EXECUTE_ACTION, tool["inputSchema"]["properties"]["method"]["enum"])
+
+	def test_tools_list_description_lists_execute_action_only_when_the_site_flag_is_set(self) -> None:
+		manager = self.manager("list-exec-on")
+		self.configure_site_flag(nod_mcp.EXECUTE_FLAG, 1)
+		response, _ = self.mcp(self.bearer(manager), rpc("tools/list"))
+		tool = response.body["result"]["tools"][0]
+		self.assertIn(EXECUTE_ACTION, tool["description"])
+		self.assertIn(EXECUTE_ACTION, tool["inputSchema"]["properties"]["method"]["enum"])
+		self.assertNotIn(APPROVE_ACTION, tool["description"])
+
+	def test_tools_list_under_the_latest_version_keeps_the_envelope(self) -> None:
+		manager = self.manager("list-latest")
+		body, headers = as_latest(rpc("tools/list"))
+		response, corr = self.mcp({**self.bearer(manager), **headers}, body)
+		self.assertEqual(response.status, 200, response.body)
+		result = response.body["result"]
+		self.assertEqual(result["resultType"], "complete")
+		self.assertEqual(result["ttlMs"], 3600000)
+		self.assertEqual([t["name"] for t in result["tools"]], ["call_method"])
+		self.no_rows(corr)
+
+	def test_tools_list_shaping_fails_closed_on_an_unexpected_body(self) -> None:
+		from werkzeug.wrappers import Response
+
+		response = Response("data: not-json", status=200, mimetype="text/event-stream")
+		setattr(frappe.local, nod_mcp.TOOLS_LIST_FLAG, frozenset({SUPERVISOR}))
+		try:
+			nod_mcp.shape_tools_list(response)
+		finally:
+			delattr(frappe.local, nod_mcp.TOOLS_LIST_FLAG)
+		self.assertEqual(response.status_code, 500)
+		self.assertEqual(response.mimetype, "application/json")
+		body = json.loads(response.get_data(as_text=True))
+		self.assertEqual(body["error"]["code"], protocol.INTERNAL_ERROR)
+		self.assertNotIn("result", body)
+
+	def test_tools_list_shaping_fails_closed_when_the_logger_also_fails(self) -> None:
+		"""The native list must never survive a shaping failure, even when the diagnostic logger raises too."""
+		from werkzeug.wrappers import Response
+
+		native = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "list_documents"}]}})
+		response = Response(native, status=200, mimetype="application/json")
+		setattr(frappe.local, nod_mcp.TOOLS_LIST_FLAG, frozenset({SUPERVISOR}))
+		try:
+			with (
+				patch.object(nod_mcp, "call_method_definition", side_effect=RuntimeError("shape")),
+				patch.object(frappe, "logger", side_effect=OSError("log dir")),
+			):
+				nod_mcp.shape_tools_list(response)
+		finally:
+			delattr(frappe.local, nod_mcp.TOOLS_LIST_FLAG)
+		self.assertEqual(response.status_code, 500)
+		body = json.loads(response.get_data(as_text=True))
+		self.assertEqual(body["error"]["code"], protocol.INTERNAL_ERROR)
+		self.assertNotIn("list_documents", response.get_data(as_text=True))
 
 	def test_refused_protocol_method_is_a_jsonrpc_403_with_a_refusal_row(self) -> None:
 		principal = self.manager("proto")
@@ -551,17 +714,6 @@ class TestToolsAndTargets(NodMcpCase):
 		self.assertNotIn(nod_mcp.EXECUTE_DISABLED, json.dumps(response.body))
 		rows = self.residue.audit_by_correlation(corr)
 		self.assertFalse([r for r in rows if r.action == "mcp_tool_refused"], rows)
-
-	def configure_site_flag(self, key: str, value: Any) -> None:
-		"""Site config, as the other tests do (the WSGI request runs on a worker thread that reads site config)."""
-		update_site_config(key, value)
-		frappe.local.conf[key] = value
-
-		def restore() -> None:
-			update_site_config(key, "None")  # removes the key and clears the config cache
-			frappe.local.conf.pop(key, None)
-
-		self.addCleanup(restore)
 
 
 class TestIdempotencyAndProposals(NodMcpCase):
