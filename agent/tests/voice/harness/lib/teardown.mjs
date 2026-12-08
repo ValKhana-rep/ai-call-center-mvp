@@ -1,6 +1,8 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+export const REMOTE_AUDIO_SAVE_TIMEOUT_MS = 8000;
+
 // Stops each active remote-audio MediaRecorder on `page` and returns base64-encoded WebM payloads.
 export async function collectRemoteTracks(page) {
   if (!page) return [];
@@ -18,25 +20,47 @@ export async function collectRemoteTracks(page) {
       out.push({ index: t.index, error: t.error, bytes: bytes.length, webmB64: btoa(bin) });
     }
     return out;
-  }).catch(() => []);
+  });
 }
 
 // Returns an idempotent async saver that persists remote tracks to `<runDir>/audio/` once.
 // Safe to call from both an early stop handler (before browser.close()) and normal/finally teardown.
-export function createRemoteAudioSaver({ getPage, runDir, log, collect = collectRemoteTracks }) {
+export function createRemoteAudioSaver({
+  getPage,
+  runDir,
+  log,
+  collect = collectRemoteTracks,
+  timeoutMs = REMOTE_AUDIO_SAVE_TIMEOUT_MS,
+}) {
   let promise = null;
   return () => {
     if (promise) return promise;
     const page = getPage();
     if (!page) return Promise.resolve([]);
     promise = (async () => {
-      const tracks = await collect(page);
+      let timer;
+      const timedOut = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          log.event("audio_save_timed_out", { message: "audio save timed out", timeout_ms: timeoutMs });
+          resolve(null);
+        }, timeoutMs);
+      });
+      let tracks;
+      try {
+        tracks = await Promise.race([collect(page), timedOut]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (tracks === null) return [];
       for (const t of tracks) {
         if (t.bytes > 0) writeFileSync(join(runDir, "audio", `remote-track-${t.index}.webm`), Buffer.from(t.webmB64, "base64"));
         log.event("remote_track_captured", { index: t.index, bytes: t.bytes, error: t.error });
       }
       return tracks;
-    })().catch(() => []);
+    })().catch((err) => {
+      log.event("remote_track_save_failed", { error: err?.message ?? String(err) });
+      return [];
+    });
     return promise;
   };
 }

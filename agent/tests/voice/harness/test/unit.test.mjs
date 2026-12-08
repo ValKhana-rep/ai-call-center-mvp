@@ -1735,6 +1735,28 @@ test("stop rule: receptionist.usage with non-none errors still stops on stop-rul
   assert.equal(stopRuleForLine(`${base} errors=none stop_reason=model_access`), "model_access");
 });
 
+test("stop rule: receptionist.usage real classify_error labels (with/without fatal, multiple, and non-stopping)", () => {
+  const base = "2026-12-08 16:59:29,173 - INFO receptionist.usage - call usage: provider=gemini-live model=gemini-3.8-live duration_s=41.38 e2e_latency_mean_s=unavailable";
+  // Real stopping labels without and with (fatal), plus cost_usd=unavailable.
+  assert.equal(stopRuleForLine(`${base} errors=rate_limit:1 cost_usd=unavailable`), "rate_limit");
+  assert.equal(stopRuleForLine(`${base} errors=rate_limit(fatal):1 cost_usd=unavailable`), "rate_limit");
+  assert.equal(stopRuleForLine(`${base} errors=auth:1 cost_usd=unavailable`), "auth_invalid");
+  assert.equal(stopRuleForLine(`${base} errors=auth(fatal):2 cost_usd=unavailable`), "auth_invalid");
+  assert.equal(stopRuleForLine(`${base} errors=model_rejected:1 cost_usd=unavailable`), "model_access");
+  assert.equal(stopRuleForLine(`${base} errors=model_rejected(fatal):1 cost_usd=unavailable`), "model_access");
+  // Multiple comma-separated labels: non-stopping + stopping still stops.
+  assert.equal(stopRuleForLine(`${base} errors=timeout:1,rate_limit:1 cost_usd=unavailable`), "rate_limit");
+  assert.equal(stopRuleForLine(`${base} errors=other:2,auth(fatal):1 cost_usd=unavailable`), "auth_invalid");
+  assert.equal(stopRuleForLine(`${base} errors=connection:1,model_rejected:1 cost_usd=unavailable`), "model_access");
+  // Non-stopping real labels (timeout, connection, other) must stay null.
+  assert.equal(stopRuleForLine(`${base} errors=timeout:1 cost_usd=unavailable`), null);
+  assert.equal(stopRuleForLine(`${base} errors=connection:1 cost_usd=unavailable`), null);
+  assert.equal(stopRuleForLine(`${base} errors=other:1 cost_usd=unavailable`), null);
+  assert.equal(stopRuleForLine(`${base} errors=timeout(fatal):1,connection:2,other(fatal):1 cost_usd=unavailable`), null);
+  // stop_reason= takes precedence over usage errors=.
+  assert.equal(stopRuleForLine(`${base} errors=rate_limit:1 stop_reason=quota cost_usd=unavailable`), "quota");
+});
+
 test("stop rule: replaying all benign worker log lines from calls 2, 2b, and 3 produces no stop", () => {
   const fixture = readFileSync(join(HERE, "fixtures", "worker-benign-call-logs.txt"), "utf8");
   const lines = fixture.split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
@@ -1787,6 +1809,53 @@ test("remote audio saver: persists tracks before browser.close() on stop, and is
   assert.equal(tracksAgain.length, 1);
   assert.equal(readFileSync(join(dir, "audio", "remote-track-0.webm"), "utf8"), "WEBM-TEST-BYTES");
   assert.deepEqual(events, [{ kind: "remote_track_captured", data: { index: 0, bytes: 15, error: null } }]);
+});
+
+test("remote audio saver: resolves [] within timeout and emits audio save timed out when collect hangs", async () => {
+  const dir = tmp();
+  const events = [];
+  const fakeLog = { event: (kind, data) => events.push({ kind, data }) };
+  const saveRemoteAudio = createRemoteAudioSaver({
+    getPage: () => ({ id: "hung-page" }),
+    runDir: dir,
+    log: fakeLog,
+    collect: () => new Promise(() => {}),
+    timeoutMs: 25,
+  });
+  const start = Date.now();
+  const tracks = await saveRemoteAudio();
+  const elapsed = Date.now() - start;
+  assert.deepEqual(tracks, []);
+  assert.ok(elapsed < 1000, `expected fast timeout, got ${elapsed}ms`);
+  assert.deepEqual(events, [{ kind: "audio_save_timed_out", data: { message: "audio save timed out", timeout_ms: 25 } }]);
+});
+
+test("remote audio saver: logs remote_track_save_failed on collect or write failure and resolves []", async () => {
+  const dir = tmp();
+  const events = [];
+  const fakeLog = { event: (kind, data) => events.push({ kind, data }) };
+  const saveOnCollectFail = createRemoteAudioSaver({
+    getPage: () => ({ id: "page" }),
+    runDir: dir,
+    log: fakeLog,
+    collect: async () => { throw new Error("renderer crashed"); },
+  });
+  assert.deepEqual(await saveOnCollectFail(), []);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].kind, "remote_track_save_failed");
+  assert.match(events[0].data.error, /renderer crashed/);
+
+  const writeEvents = [];
+  const payloadB64 = Buffer.from("WEBM-TEST-BYTES").toString("base64");
+  const saveOnWriteFail = createRemoteAudioSaver({
+    getPage: () => ({ id: "page" }),
+    runDir: join(dir, "missing-subdir"),
+    log: { event: (kind, data) => writeEvents.push({ kind, data }) },
+    collect: async () => [{ index: 0, error: null, bytes: 15, webmB64: payloadB64 }],
+  });
+  assert.deepEqual(await saveOnWriteFail(), []);
+  assert.equal(writeEvents.length, 1);
+  assert.equal(writeEvents[0].kind, "remote_track_save_failed");
 });
 
 test("waitForCallLog exits early when shouldStop becomes true", async () => {

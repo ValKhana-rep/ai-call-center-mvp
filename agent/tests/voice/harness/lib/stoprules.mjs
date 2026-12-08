@@ -107,14 +107,35 @@ export const STOP_RULE_NAMES = Object.freeze([
 // exit status. They never stop the run through a text pattern (a worker stop_reason still counts).
 const LOCAL_EXCLUSIONS = /\bErrno\b|model not found in cache|turn detector|silero|\bVAD\b|process exited with code/i;
 // End-of-call usage telemetry from receptionist.usage when it reports errors=none.
-// If errors=<anything else>, the line is not excluded so real error names still match STOP_PATTERNS.
-const BENIGN_USAGE_TELEMETRY = /\breceptionist\.usage\b[^\n]*\bcall usage:[^\n]*\berrors=none\b/i;
+// If errors=<anything else>, the line is not excluded; worker classify_error labels are evaluated
+// explicitly via USAGE_ERROR_RULES, and any other text falls through to STOP_PATTERNS.
+const BENIGN_USAGE_TELEMETRY = / - INFO receptionist\.usage - call usage:[^\n]*\berrors=none\b/i;
+const USAGE_LINE_ERRORS = / - INFO receptionist\.usage - call usage:[^\n]*\berrors=([^\s]+)/i;
+const USAGE_ERROR_RULES = Object.freeze({
+  rate_limit: "rate_limit",
+  auth: "auth_invalid",
+  model_rejected: "model_access",
+});
 const STOP_REASON_FIELD = /\bstop_reason=([a-z_]+)\b/;
+
+function usageErrorRuleForLine(line) {
+  const m = USAGE_LINE_ERRORS.exec(line);
+  if (!m || m[1] === "none") return null;
+  for (const entry of m[1].split(",")) {
+    const labelMatch = /^([a-z_]+)(?:\(fatal\))?(?::\d+)?$/i.exec(entry);
+    if (!labelMatch) continue;
+    const label = labelMatch[1].toLowerCase();
+    if (Object.hasOwn(USAGE_ERROR_RULES, label)) return USAGE_ERROR_RULES[label];
+  }
+  return null;
+}
 
 // Returns the rule name for one line of text, or null. Never returns the line itself.
 export function stopRuleForLine(line) {
   const field = STOP_REASON_FIELD.exec(line);
   if (field && Object.hasOwn(STOP_REASON_RULES, field[1])) return STOP_REASON_RULES[field[1]];
+  const usageRule = usageErrorRuleForLine(line);
+  if (usageRule) return usageRule;
   if (LOCAL_EXCLUSIONS.test(line)) return null;
   if (BENIGN_USAGE_TELEMETRY.test(line)) return null;
   for (const p of STOP_PATTERNS) {
