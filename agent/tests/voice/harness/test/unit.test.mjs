@@ -26,7 +26,7 @@ import { settleRun, holdReservation } from "../lib/counter.mjs";
 import { operatorExit, ledgerFailureLines, LEDGER_NOT_FINALIZED_EXIT, LEAK_REFUSAL_EXIT } from "../lib/exit.mjs";
 import { createHash } from "node:crypto";
 import { closeBrowserForCoverage } from "../lib/teardown.mjs";
-import { gapRemainingMs, offsetSample, summarizeClock, startSampleProblem, buildMarkers, buildOrderingCapture, fetchClockSample, TOLERANCE_S, MIN_GAP_MS as GAP_MS, CAPTURE_SCHEMA, RTT_CAP_MS } from "../lib/timing.mjs";
+import { gapRemainingMs, offsetSample, summarizeClock, startSampleProblem, buildMarkers, buildOrderingCapture, fetchClockSample, waitNextMs, MARKER_EVENT_KINDS, TOLERANCE_S, MIN_GAP_MS as GAP_MS, CAPTURE_SCHEMA, RTT_CAP_MS } from "../lib/timing.mjs";
 import { synthesizeEvents, syntheticSample } from "../ordering-dry-run.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1614,4 +1614,23 @@ test("X-10 dry run markers cover calls 4-8 (including call 5 yes_end, confirm_cl
       assert.ok(m.confirm_click - m.yes_end >= GAP_MS, "call5 enforces 3 x T gap");
     }
   }
+});
+
+test("X-10 marker tie prevention: waitNextMs advances past the previous marker epoch_ms", async () => {
+  for (const kind of ["snapshot_taken", "hangup", "click", "speak_end", "run_start", "run_end"]) {
+    assert.ok(MARKER_EVENT_KINDS.has(kind), `${kind} is a marker event`);
+  }
+  const firstMs = Date.now();
+  const nextMs = await waitNextMs(firstMs);
+  assert.ok(nextMs > firstMs, `expected ${nextMs} > ${firstMs}`);
+
+  // Fake clock: stays on `firstMs` for 3 ticks, then advances.
+  let ticks = 0;
+  let clock = 1_700_000_000_000;
+  const waited = await waitNextMs(clock, {
+    now: () => clock,
+    sleepFn: async () => { ticks++; if (ticks >= 3) clock += 1; },
+  });
+  assert.equal(ticks, 3);
+  assert.equal(waited, 1_700_000_000_001);
 });

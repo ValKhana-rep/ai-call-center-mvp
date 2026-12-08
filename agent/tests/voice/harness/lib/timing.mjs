@@ -36,6 +36,31 @@ export const MARKER_NAMES = [
   "run_end",
 ];
 
+// Event kinds that produce ordering markers in buildMarkers (plus confirmation_panel).
+export const MARKER_EVENT_KINDS = new Set([
+  "run_start",
+  "confirmation_panel",
+  "speak_end",
+  "click",
+  "snapshot_taken",
+  "hangup",
+  "run_end",
+]);
+
+// Real-time wait so the next ordering-marker event is recorded in a strictly later millisecond.
+export async function waitNextMs(
+  afterMs,
+  { now = () => Date.now(), sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)) } = {},
+) {
+  if (!Number.isFinite(afterMs)) return now();
+  let t = now();
+  while (t <= afterMs) {
+    await sleepFn(1);
+    t = now();
+  }
+  return t;
+}
+
 // Pure: milliseconds still to wait so that `nowMs` is at least MIN_GAP_MS after the spoken yes.
 export function gapRemainingMs(yesEndMs, nowMs, requiredMs = MIN_GAP_MS) {
   if (!Number.isFinite(yesEndMs) || !Number.isFinite(nowMs)) throw new Error("gap needs both times");

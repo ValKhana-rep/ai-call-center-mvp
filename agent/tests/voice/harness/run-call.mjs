@@ -34,7 +34,7 @@ import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
 import { describeWav, peakOf16 } from "./lib/wavs.mjs";
 import { loadScenario, assertLiveWavs } from "./lib/scenario.mjs";
-import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture, startSampleProblem } from "./lib/timing.mjs";
+import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture, startSampleProblem, MARKER_EVENT_KINDS, waitNextMs } from "./lib/timing.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEMO_DIR = resolve(HERE, "../../../demo");
@@ -265,6 +265,7 @@ async function main(args) {
           const w = wavFor(step.wav);
           log.event("speak_start", { step: step.run_sheet_step ?? null, wav: w.file, duration_s: w.durationS, sha256_12: w.sha256.slice(0, 12) });
           const played = await withDeadline(page.evaluate(async (b64) => window.__accMic.play(b64), w.base64), deadline, "speak");
+          await log.waitNextMarker();
           log.event("speak_end", { wav: w.file, played_s: Number(played).toFixed(2) });
           if (!args.offline) {
             await waitFor(() => snap.agentState !== "listening", 8, "agent response start").catch(() => {});
@@ -297,6 +298,7 @@ async function main(args) {
           }
           await waitFor(async () => !(await page.isDisabled(step.selector).catch(() => true)), 15, `enabled ${step.selector}`);
           await page.click(step.selector);
+          await log.waitNextMarker();
           log.event("click", { selector: step.selector });
           break;
         case "expect_visible": {
@@ -317,6 +319,7 @@ async function main(args) {
           await shot(page, runDir, step.label, log);
           break;
         case "hangup":
+          await log.waitNextMarker();
           log.event("hangup", {});
           if (snap.conn !== "disconnected") {
             await page.click("#disconnect");
@@ -504,6 +507,7 @@ async function main(args) {
     if (stopWatch) logComplete = stopWatch.drain().complete;
     if (!browserClosed) logComplete = false;
     if (!logComplete) verdict.failures.push({ step: "worker-log", reason: "worker log coverage not established: it could not be read to its end at shutdown" });
+    await log.waitNextMarker();
     log.event("run_end", {});
   }
   // A stop rule marks the reserved call FAILED-STOP (still counted). Nothing is retried after this point.
@@ -603,6 +607,7 @@ class RunLog {
     this.redact = redact;
     this.t0 = Date.now();
     this.events = [];
+    this.lastMarkerMs = null;
     this.step = null; // the scenario step running now; every event carries it as step_id
     this.path = join(dir, "transcript.txt");
     writeFileSync(this.path, `# Harness transcript. ${id} ${mode}, run ${stamp}, limit ${maxSeconds}s. Agent speech is not transcribed; review the audio.\n`);
@@ -612,8 +617,15 @@ class RunLog {
     const t = Number(((epochMs - this.t0) / 1000).toFixed(2));
     // epoch_ms: harness wall clock (UTC ms). step_id: the scenario step, for the ordering proof (lib/timing.mjs).
     this.events.push({ t_s: t, epoch_ms: epochMs, step_id: this.step, kind, ...data });
+    if (MARKER_EVENT_KINDS.has(kind)) {
+      this.lastMarkerMs = this.lastMarkerMs === null ? epochMs : Math.max(this.lastMarkerMs, epochMs);
+    }
     const line = describe(kind, data);
     if (line) appendFileSync(this.path, `[+${t.toFixed(2)}s] ${this.redact(line)}\n`);
+  }
+  // Ensures real wall-clock time advances past the previous ordering-marker event before recording the next one.
+  async waitNextMarker() {
+    if (this.lastMarkerMs !== null) await waitNextMs(this.lastMarkerMs);
   }
   findEvent(pred) { return this.events.find(pred) ?? null; }
   eventsText() { return this.events.map((e) => JSON.stringify(e)).join("\n") + "\n"; }
@@ -658,6 +670,7 @@ function describe(kind, d) {
 async function shot(page, runDir, label, log) {
   const safe = label.replace(/[^A-Za-z0-9_-]/g, "_");
   await page.screenshot({ path: join(runDir, "shots", `${safe}.png`), mask: MASKED.map((s) => page.locator(s)) });
+  await log.waitNextMarker();
   log.event("snapshot_taken", { label: safe });
 }
 
