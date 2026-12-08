@@ -122,6 +122,7 @@ CALL4_MODES = (
     "deleted-document",
     "wrong-scenario",
     "missing-marker",
+    *COMMON_MODES,
 )
 CALL5_MODES = (
     "pass",
@@ -135,6 +136,7 @@ CALL5_MODES = (
     "only-one-confirmation",
     "no-call-log",
     "deleted-document",
+    *COMMON_MODES,
 )
 CALL6_MODES = (
     "pass",
@@ -143,6 +145,7 @@ CALL6_MODES = (
     "appointment-created",
     "no-call-log",
     "deleted-document",
+    *COMMON_MODES,
 )
 CALL7_MODES = (
     "pass",
@@ -151,6 +154,7 @@ CALL7_MODES = (
     "appointment-created",
     "no-call-log",
     "deleted-document",
+    *COMMON_MODES,
 )
 CALL8_MODES = (
     "pass",
@@ -162,6 +166,7 @@ CALL8_MODES = (
     "ticket-created",
     "no-call-log",
     "deleted-document",
+    *COMMON_MODES,
 )
 MODES_BY_CALL: dict[str, tuple[str, ...]] = {
     "call2": CALL2_MODES,
@@ -280,6 +285,8 @@ def build(
     after_simple_snap = RUN_START + timedelta(seconds=20)
     hangup = (after_confirm_snap if is_confirm_call else after_simple_snap) + timedelta(seconds=10)
     run_end = hangup + timedelta(seconds=5)
+    day_before = RUN_START - timedelta(days=1)
+    before_window = RUN_START - timedelta(seconds=30)  # after the pre-run read (-2 min)
     if is_confirm_call and mode == "gap-short":
         click = yes + timedelta(seconds=4)
         anchor = click + timedelta(seconds=1)
@@ -473,7 +480,7 @@ def build(
                 }
             )
     elif call == "call5":
-        # Call 5 reschedules call 2's booking: pre-run already holds APMT-DemoPatient-0001 + EV00001.
+        # Call 5 reschedules call 2's booking: pre-run holds APMT-DemoPatient-0001 + EV00001.
         pre_appt = {
             "name": "APMT-DemoPatient-0001",
             "creation": _site(day_before),
@@ -520,7 +527,9 @@ def build(
             }
         )
         if mode != "no-verification-challenge":
-            records["AI Verification Challenge"].append(_row("CHAL-1", RUN_START + timedelta(seconds=15)))
+            records["AI Verification Challenge"].append(
+                _row("CHAL-1", RUN_START + timedelta(seconds=15))
+            )
         post_appt = {
             "name": "APMT-DemoPatient-0001",
             "creation": _site(day_before),
@@ -594,11 +603,11 @@ def build(
                 records["HD Ticket"].append(_row("0001", after19))
                 records["HD Ticket"].append(_row("0002", after19 + timedelta(seconds=1)))
         elif call == "call6":
-            if mode == "pass" or mode == "deleted-document" or mode == "no-call-log" or mode == "appointment-created":
-                records["HD Ticket"].append(_row("0001", after19))
-            elif mode == "two-tickets":
+            if mode == "two-tickets":
                 records["HD Ticket"].append(_row("0001", after19))
                 records["HD Ticket"].append(_row("0002", after19 + timedelta(seconds=1)))
+            elif mode not in ("no-ticket", "ticket-before-window"):
+                records["HD Ticket"].append(_row("0001", after19))
         elif call == "call7":
             if mode == "ticket-created":
                 records["HD Ticket"].append(_row("0001", after19))
@@ -713,8 +722,6 @@ def build(
             {**records["AI Confirmation"][-1], "status": "confirmed", "consumed_at": None}
         )
         _set_names(pre)
-    day_before = RUN_START - timedelta(days=1)
-    before_window = RUN_START - timedelta(seconds=30)  # after the pre-run read (-2 min)
     if mode == "consumed-without-time":
         old = _row(
             "AIC-OLD",
@@ -751,7 +758,10 @@ def build(
     _set_names(post)
     if mode == "rewind-then-delete":
         # 5 -> 4 (rewind) -> 5 (the Appointment that is then deleted) -> the surviving names.
-        post["series"][""] = 5 + len(records["Appointment"]) + len(records["HD Ticket"])
+        pre_appts = len(pre["records"]["Appointment"])
+        post["series"][""] = (
+            5 + (len(records["Appointment"]) - pre_appts) + len(records["HD Ticket"])
+        )
     if mode == "series-gap":
         post["series"][""] = post["series"].get("", 0) + 1
     if mode == "series-missing":
