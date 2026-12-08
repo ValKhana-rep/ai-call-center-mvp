@@ -845,6 +845,24 @@ def test_resolve_session_leaves_calendar_event_none_when_the_appointment_is_not_
     assert found["operations"][0]["calendar_event"] is None
 
 
+def test_resolve_session_treats_an_absent_calendar_event_key_as_none_not_a_key_error() -> None:
+    # PR #18 normalisation (ValKhana-rep bd7b258): a missing key reads as None, never KeyError.
+    site = ResolveSite()
+    site.appointments = [{"name": "APPT-0001"}]
+    found = resolve_session(site, READBACK, ROOM)
+    assert found["operations"][0]["calendar_event"] is None
+
+
+def test_resolve_session_treats_absent_target_keys_as_no_target_not_a_key_error() -> None:
+    site = ResolveSite()
+    site.operations = [{"name": "OP-3"}]
+    found = resolve_session(site, READBACK, ROOM)
+    assert found["operations"] == [
+        {"name": "OP-3", "target_doctype": None, "target_name": None, "calendar_event": None}
+    ]
+    assert site.appointment_filters == []
+
+
 @pytest.mark.parametrize("appointments", ["APPT-0001", [{"name": 7}], [{"calendar_event": None}]])
 def test_resolve_session_refuses_an_unexpected_appointment_shape(appointments: Any) -> None:
     site = ResolveSite()

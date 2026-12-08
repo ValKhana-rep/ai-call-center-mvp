@@ -17,7 +17,10 @@ import { purgeLeaks, buildRefusalReport } from "../lib/leaks.mjs";
 import { decodeClaims, mintParticipantToken } from "../lib/mint.mjs";
 import { loadScenario, ALLOWED_CLICKS } from "../lib/scenario.mjs";
 import { describeWav } from "../lib/wavs.mjs";
-import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS } from "../lib/baseline.mjs";
+import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
+import { markFailedStop, FAILED_STOP } from "../lib/counter.mjs";
+import { stopRuleForLine, scanText, createStopWatcher, watchLogFile } from "../lib/stoprules.mjs";
+import { appendFileSync } from "node:fs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WAV_DIR = join(HERE, "..", "..", "wavs");
@@ -503,10 +506,150 @@ test("the committed step 9 booking WAV is regenerated from the call 2 run params
   const s9 = m.wavs.find((w) => w.file === "step09_booking_request.wav");
   assert.equal(s9.placeholder, false);
   assert.equal(s9.date_source, "run-params:run-params-call2.json");
-  assert.match(s9.text, /Wednesday, December 9, 2026/);
+  // The spoken date follows the run params (regenerated for the actual call date at run time).
+  const params = JSON.parse(readFileSync(join(WAV_DIR, "run-params-call2.json"), "utf8"));
+  assert.match(params.weekday_date, /^\d{4}-\d{2}-\d{2}$/);
+  const spoken = new Date(`${params.weekday_date}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+  assert.ok(s9.text.includes(spoken), `manifest text should say ${spoken}`);
   // The manifest hash must match the file on disk, or a live run would refuse the WAV.
   assert.equal(s9.sha256, describeWav(join(WAV_DIR, "step09_booking_request.wav")).sha256);
-  const params = JSON.parse(readFileSync(join(WAV_DIR, "run-params-call2.json"), "utf8"));
-  assert.equal(params.weekday_date, "2026-12-09");
   assert.equal(m.wavs.find((w) => w.file === "step06_identity_email.wav").placeholder, false);
+});
+
+// ---- stop rules (quota, rate limit, model access) and the Hub-only snapshot path ----------------
+
+test("stop rule: synthetic quota, rate-limit and model-access lines each stop with a fixed rule name", () => {
+  const cases = [
+    ["worker: 429 Too Many Requests from the realtime endpoint", "http_429"],
+    ["google.genai ClientError: RESOURCE_EXHAUSTED", "resource_exhausted"],
+    ["quota exceeded for metric generate_content_free_tier", "quota"],
+    ["rate limit reached, retry later", "rate_limit"],
+    ["rate_limit: per-minute budget used", "rate_limit"],
+    ["PERMISSION_DENIED: caller lacks access", "permission_denied"],
+    ["model gemini-3.8-live is not found for this key", "model_access"],
+    ["access denied for model gemini-3.8-live", "model_access"],
+  ];
+  for (const [line, rule] of cases) assert.equal(stopRuleForLine(line), rule, line);
+});
+
+test("stop rule: ordinary worker lines do not stop the run", () => {
+  for (const line of [
+    "Gemini Realtime session connected",
+    "received server content but no active generation",
+    "ai-receptionist registered with LiveKit",
+    "timer 1429ms elapsed, frames 4290",
+    "model loaded in 2 s", // 'model' without a failure word
+    "",
+  ]) assert.equal(stopRuleForLine(line), null, line);
+  assert.equal(scanText("line one\nline two\nall good"), null);
+});
+
+test("stop rule: the reason never echoes the matching line (only the fixed rule name)", () => {
+  const secretish = "429 with https://example.test/?key=SYNTHETIC-VALUE-123";
+  const rule = scanText(secretish);
+  assert.equal(rule, "http_429");
+  assert.ok(!String(rule).includes("SYNTHETIC"));
+});
+
+test("stop watcher: a 429 split across two reads is caught once the line completes, and stops once", () => {
+  const seen = [];
+  const w = createStopWatcher((rule) => seen.push(rule));
+  assert.equal(w.feed("Gemini session connected\nworker: 4"), null);
+  assert.equal(seen.length, 0, "an unfinished line is not decided yet");
+  assert.equal(w.feed("29 Too Many Requests\nlater line RESOURCE_EXHAUSTED\n"), "http_429");
+  assert.deepEqual(seen, ["http_429"], "onStop fires once, on the first matching line");
+  assert.equal(w.feed("quota exceeded\n"), "http_429", "after a stop the watcher ignores further input");
+  assert.equal(w.stopped, "http_429");
+});
+
+test("stop watcher: an unterminated final line is checked on flush", () => {
+  const seen = [];
+  const w = createStopWatcher((rule) => seen.push(rule));
+  w.feed("ok line\nRESOURCE_EXHAUSTED");
+  assert.deepEqual(seen, []);
+  w.flush();
+  assert.deepEqual(seen, ["resource_exhausted"]);
+});
+
+test("stop watcher reads a worker log file incrementally and stops on the first synthetic 429", async () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "Gemini Realtime session connected\n");
+  const seen = [];
+  const w = createStopWatcher((rule) => seen.push(rule));
+  const handle = watchLogFile(log, w, 20);
+  try {
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(seen, [], "the first lines are ordinary");
+    appendFileSync(log, "worker: 429 Too Many Requests\n");
+    await new Promise((r) => setTimeout(r, 150));
+    assert.deepEqual(seen, ["http_429"]);
+  } finally {
+    handle.stop();
+  }
+});
+
+test("FAILED-STOP: a stopped call is marked in the ledger, stays counted, and blocks further reservations", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  assert.equal(reserveCall(path, "call2", 3), 2);
+  const marked = markFailedStop(path, "call2", "http_429", "2026-12-08T12:00:00.000Z");
+  assert.equal(marked, "call2");
+  const state = readCounter(path);
+  assert.equal(state.calls, 2, "a stopped call still counts against the cap");
+  assert.equal(state.history[1].status, FAILED_STOP);
+  assert.equal(state.history[1].stop_rule, "http_429");
+  assert.equal(existsSync(`${path}.lock`), false);
+  // No retry and no further call: the reservation refuses and leaves the ledger as it was.
+  const before = readFileSync(path, "utf8");
+  assert.throws(() => reserveCall(path, "call3", 3), /FAILED-STOP entry; campaign halted/);
+  assert.equal(readFileSync(path, "utf8"), before);
+});
+
+test("FAILED-STOP: unknown rules, unreserved calls and repeat marks are refused and change nothing", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  const before = readFileSync(path, "utf8");
+  assert.throws(() => markFailedStop(path, "call1", "some_other_rule"), /unknown stop rule/);
+  assert.throws(() => markFailedStop(path, "call9", "quota"), /never reserved/);
+  assert.equal(readFileSync(path, "utf8"), before);
+  reserveCall(path, "call2", 3);
+  markFailedStop(path, "call2", "quota");
+  assert.throws(() => markFailedStop(path, "call2", "quota"), /already FAILED-STOP/);
+  assert.equal(existsSync(`${path}.lock`), false);
+});
+
+test("pre-run freshness: a snapshot taken moments ago passes; old, future, untimed or zoneless stamps fail", () => {
+  const now = Date.parse("2026-12-09T13:00:00Z");
+  const at = (t) => ({ taken_at: t });
+  assert.equal(snapshotFreshProblem(at("2026-12-09T12:50:00Z"), now), null);
+  assert.equal(snapshotFreshProblem(at("2026-12-09T12:50:00+00:00"), now), null);
+  assert.match(snapshotFreshProblem(at("2026-12-09T10:00:00Z"), now), /older than the freshness limit/);
+  assert.match(snapshotFreshProblem(at("2026-12-09T13:30:00Z"), now), /in the future/);
+  assert.match(snapshotFreshProblem({}, now), /no taken_at/);
+  assert.match(snapshotFreshProblem(at("2026-12-09T12:50:00"), now), /no timezone/);
+  assert.match(snapshotFreshProblem(at("not a time Z"), now), /not a timestamp/);
+  assert.equal(PRERUN_MAX_AGE_MS, 30 * 60 * 1000);
+});
+
+test("the harness no longer runs a record program or reads the read-back env file (Hub-only snapshots)", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.doesNotMatch(src, /ACC_RECORD_SNAPSHOT_PROGRAM/);
+  assert.doesNotMatch(src, /ACC_RECORD_ENV_FILE/);
+  assert.doesNotMatch(src, /spawnSync\(program/);
+  assert.match(src, /ACC_VOICE_PRERUN_SNAPSHOT/);
+});
+
+test("live mode refuses without ACC_WORKER_LOG before any reservation, token or browser step", () => {
+  const ledger = join(tmp(), "call-counter.json");
+  writeLedger(ledger);
+  const baseline = join(tmp(), "baseline.json");
+  writeFileSync(baseline, JSON.stringify({ counts: Object.fromEntries(REQUIRED_COUNTS.map((k) => [k, 0])), names: Object.fromEntries(LISTED_METRICS.map((k) => [k, []])) }));
+  const res = runNode(
+    ["run-call.mjs", "--scenario", "scenarios/call2.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
+    { ACC_VOICE_CALL_COUNTER: ledger, ACC_VOICE_BASELINE: baseline },
+  );
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /ACC_WORKER_LOG/);
+  assert.equal(readCounter(ledger).calls, 1, "no reservation without a worker log to watch");
 });

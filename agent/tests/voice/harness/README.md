@@ -22,7 +22,8 @@ variable), and offline output goes to `out-offline/` inside this folder (git-ign
 | Network | `run-call.mjs` | Only `127.0.0.1:5173`, the pinned SDK URL (`livekit-client@2.24.1`, SRI in `caller.html`), and the LiveKit host in live mode. Everything else is aborted and counted by host. |
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
 | Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**. On a refusal the verdict is replaced by a fresh minimal report (`status: REFUSED_LEAK`, scenario, mode, and each file name with its rule); that report is scanned too, and the in-memory verdict is never written on this path. The run exits 3. |
-| Record snapshots | `run-call.mjs` + `scripts/acceptance/acc_voice_records.py` | Read-only counts and record names at `pre-run`, each `snapshot` step, and `post-hangup`. Runs only through `ACC_RECORD_SNAPSHOT_PROGRAM`. Every record query first checks the read-back identity. A name list that disagrees with its count is re-read once, then refused. |
+| Record snapshots (HUB) | `scripts/acceptance/acc_voice_records.py` on the Hub | Taken ON THE HUB with the read-back identity there; the read-back key never leaves the Hub and this machine runs no record program. The harness only checks the finished pre-run file named by `ACC_VOICE_PRERUN_SNAPSHOT` (complete, matches baseline, `taken_at` within 30 min). Post-hangup snapshot and record checks are Hub steps (RECORD-CHECKS-AND-CLEANUP.md). |
+| Stop rule | `lib/stoprules.mjs` + `lib/counter.mjs` | A quota, rate-limit (`429`, `RESOURCE_EXHAUSTED`), `PERMISSION_DENIED` or model-access line in the worker log (`ACC_WORKER_LOG`, polled every second) or in the harness error text stops the run at once. The reserved call is marked `FAILED-STOP` in the ledger; the ledger then refuses any further reservation until the owner reviews it. No retry, no fallback or paid model. Only the rule name is reported. |
 | Session lookup | `scripts/acceptance/acc_voice_records.py resolve-session` | Read-only. Maps the room name in `events.jsonl` (`token_claims.room`) to its `AI Session` (`external_session_ref`) and that session's `AI Operation` rows (`session_id`, with target doctype and name). Exactly one session must match. Not run by the harness; see the runbook, section 2.1. |
 
 Not done, on purpose:
@@ -55,8 +56,8 @@ Each `speak` step is gated on the agent state and its WAV hash. Live runs refuse
 | `ACC_VOICE_BASELINE` | environment variable | Absolute path to the Q14 baseline: a snapshot JSON (`counts` and `names`, as `acc_voice_records.py snapshot` writes) recorded for this run. The pre-run counts must equal its counts. |
 | `--run-root` or `ACC_VOICE_RUN_ROOT` | flag or variable | Absolute folder for evidence bundles. |
 | `--keys-file` or `ACC_VOICE_ENV_FILE` | flag or variable | Absolute path to the agent env file holding the LiveKit names. |
-| `ACC_RECORD_SNAPSHOT_PROGRAM` | variable | The read-only checker to run for the baseline and each snapshot. Without it a live run aborts. |
-| `ACC_RECORD_SNAPSHOT_ARGS` / `ACC_RECORD_ENV_FILE` | variables | Optional: JSON argv prefix for the program, and the read-back env file. |
+| `ACC_VOICE_PRERUN_SNAPSHOT` | environment variable | Absolute path to the pre-run record snapshot JSON written ON THE HUB just before the call (copied to this machine; it holds counts and names, no key). Must match the baseline and carry `taken_at` within 30 minutes. |
+| `ACC_WORKER_LOG` | environment variable | Absolute path to the worker log that the stop rule watches. Live runs refuse without it. |
 | `ACC_CHROME_PATH` | variable | Optional Chromium path (defaults to the Playwright build under `%LOCALAPPDATA%`). |
 
 `--keys-file` is used instead of `--env-file` because Node 24 consumes `--env-file` itself and would
@@ -79,6 +80,16 @@ load that file into `process.env`, where the browser would inherit it.
 7. `ACC_VOICE_BASELINE` names the Q14 baseline snapshot for this run, and the pre-run snapshot matches it.
 
 ## Regenerate the step 9 WAV (from run params)
+
+**Regenerate at run time, for the actual call date (no fixed date is set; calls 2 and 3 run back to back when everything is ready).** The single offline command is below; it reads `wavs/run-params-call2.json` and needs no network or paid service:
+
+```powershell
+# 1. Set "weekday_date" in agent	estsoicewavsun-params-call2.json to the actual call date (Mon-Fri, within 14 days ahead of today).
+# 2. Regenerate step 9 and update its manifest entry (single command):
+powershell -NoProfile -ExecutionPolicy Bypass -File agent	estsoicewavsgen_wavs.ps1 -RunParams agent	estsoicewavsun-params-call2.json -Names step09_booking_request.wav -UpdateManifest
+# 3. Check: npm test (the step 9 test reads the date from the run params)
+```
+
 
 The weekday is chosen on the session day (runbook Q14) and recorded in the run manifest. Write a
 run-params file from it, then regenerate, from the repository root:

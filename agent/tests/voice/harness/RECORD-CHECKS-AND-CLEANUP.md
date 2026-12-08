@@ -104,16 +104,37 @@ $chk = ".\scripts\acceptance\acc_voice_records.py"
 & $py $chk check --run-dir "<run folder>" --call call2 --expect appointments=<APPT name> --expect events=<EV name> --expect call_logs=AI-CALL-<session>
 ```
 
-Snapshot (the harness runs this itself when `ACC_RECORD_SNAPSHOT_PROGRAM` is set):
+## 2.2 Hub run order (the read-back key never leaves the Hub)
 
-```powershell
-& $py $chk snapshot --label pre-run --out "<run folder>\record-snapshots\pre-run.json" --env-file "<readback env file>"
+The read-back identity and key exist only on the Hub (product host). Every record snapshot and record
+check runs there. This machine receives the finished JSON files and nothing else. No record program is
+run by the harness (ACC_RECORD_SNAPSHOT_PROGRAM is retired).
+
+Single documented commands, run ON THE HUB from the repository root (`<hub env>` is the Hub-only
+read-back env file; its values are never copied, printed or put in a chat):
+
+```bash
+# 1. Pre-run baseline, immediately before a call (the harness refuses it if older than 30 minutes).
+python3 scripts/acceptance/acc_voice_records.py snapshot --label pre-run --out "$RUN/record-snapshots/pre-run.json" --env-file "<hub env>"
+
+# 2. Post-hangup, after the harness run and its 5 s wait.
+python3 scripts/acceptance/acc_voice_records.py snapshot --label post-hangup --out "$RUN/record-snapshots/post-hangup.json" --env-file "<hub env>"
+
+# 3. Record checks for the call (attributed names from resolve-session).
+python3 scripts/acceptance/acc_voice_records.py check --run-dir "$RUN" --call call2 --expect appointments=<APPT> --expect events=<EV> --expect call_logs=AI-CALL-<session>
 ```
+
+`$RUN` is the run folder copied to the Hub (its `record-snapshots/` holds `pre-run.json`).
+Only `pre-run.json` travels back to the operator machine before the call, as the file that
+`ACC_VOICE_PRERUN_SNAPSHOT` names. Its counts and names are not secret; the read-back key is.
+
+The read-back env file keeps the names used by the check (`ACC_READBACK_USER`, `ACC_RECEPTIONIST_USER`) and
+the key pair; neither is printed.
 
 The `--env-file` must hold `ACC_BASE_URL`, `ACC_SITE`, `ACC_READBACK_KEY`, `ACC_READBACK_SECRET`,
 plus `ACC_READBACK_USER` and `ACC_RECEPTIONIST_USER` (names of the two Frappe users; no secret
-values). The read-back key is delivered through `request_secret` at run time, as a file that is
-removed after the run, never stored in the repository or the chat (owner decision O-3).
+values). The read-back key stays on the Hub (orchestrator decision, 2026-12-08: it does not move to the operator
+machine). Any Hub-side delivery follows owner decision O-3: never stored in the repository or the chat.
 
 ### 2a. Post-hoc check for call 1 (no pre-run snapshot)
 

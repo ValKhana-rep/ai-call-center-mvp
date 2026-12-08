@@ -16,6 +16,9 @@ export class CallCapReached extends Error {}
 export const LEDGER_ENV = "ACC_VOICE_CALL_COUNTER";
 export const CAMPAIGN_ID = "acc-voice-phase1";
 export const FIRST_CALL_ID = "call1";
+export const FAILED_STOP = "FAILED-STOP";
+// The only rules that may mark a call (lib/stoprules.mjs). Each one is a quota, rate-limit or model-access stop.
+export const STOP_RULES = new Set(["http_429", "resource_exhausted", "quota", "rate_limit", "permission_denied", "model_access"]);
 
 export function resolveLedgerPath(env = process.env) {
   const raw = env[LEDGER_ENV];
@@ -79,6 +82,10 @@ export function reserveCall(path, callId, cap = 3) {
     assertLedgerShape(state);
     if (state.cap !== cap) throw new Error(`counter cap is ${state.cap}, expected ${cap}`);
     if (state.calls >= cap) throw new CallCapReached(`call cap ${cap} reached; no further live calls`);
+    // A FAILED-STOP entry halts the campaign until the owner reviews it: no further reservation.
+    if (state.history.some((h) => h && h.status === FAILED_STOP)) {
+      throw new Error("call counter holds a FAILED-STOP entry; campaign halted for owner review; refusing to reserve a call");
+    }
     const next = {
       ...state,
       cap,
@@ -89,6 +96,37 @@ export function reserveCall(path, callId, cap = 3) {
     writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
     renameSync(tmp, path);
     return next.calls;
+  } finally {
+    closeSync(fd);
+    unlinkSync(lock);
+  }
+}
+
+// Marks a reserved call FAILED-STOP after a stop rule fired (quota, rate limit or model access). The
+// reservation stays counted: a stopped call is still a spent call. Only the fixed rule name is written.
+// Refuses a call id that was never reserved, an unknown rule, or a call already marked.
+export function markFailedStop(path, callId, rule, when = new Date().toISOString()) {
+  if (!STOP_RULES.has(rule)) throw new Error("unknown stop rule; refusing to mark the call");
+  if (!existsSync(path)) throw new Error("call counter file does not exist; refusing to mark the call");
+  const lock = `${path}.lock`;
+  let fd;
+  try {
+    fd = openSync(lock, "wx");
+  } catch (err) {
+    if (err && err.code === "EEXIST") throw new Error("call counter is locked; FAILED-STOP not recorded");
+    throw err;
+  }
+  try {
+    const state = readCounter(path);
+    assertLedgerShape(state);
+    const idx = state.history.findIndex((h) => h && h.call === callId);
+    if (idx < 0) throw new Error("call was never reserved; refusing to mark it");
+    if (state.history[idx].status === FAILED_STOP) throw new Error("call is already FAILED-STOP");
+    const history = state.history.map((h, i) => (i === idx ? { ...h, status: FAILED_STOP, stopped_at: when, stop_rule: rule } : h));
+    const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ ...state, history }, null, 2) + "\n");
+    renameSync(tmp, path);
+    return history[idx].call;
   } finally {
     closeSync(fd);
     unlinkSync(lock);
