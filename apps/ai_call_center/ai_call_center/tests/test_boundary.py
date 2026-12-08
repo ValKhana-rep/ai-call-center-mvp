@@ -703,13 +703,23 @@ class TestRouteAliases(BoundaryTestCase):
 			(ticket.KIND_ASSIGN, ticket.EVENTS_ASSIGN), ("ticket.assign_ticket", ("ticket.assigned",))
 		)
 		# The only other whitelisted app functions are the Desk metadata guards (S3), the SEC-02d
-		# bulk User Permission wrappers and the setup wizard guards (docs/12 §1.11): exactly the
-		# override_whitelisted_methods targets, never classified as AI methods on their native paths.
-		wrapped = {**desk_guard.GUARDED, **staff_sessions.WRAPPED, **setup_guard.GUARDED}
-		guards = set(wrapped.values())
+		# bulk User Permission wrappers and the setup wizard and upstream guards (docs/12 §1.11): exactly the
+		# override_whitelisted_methods targets, never classified as AI methods on their native paths, plus the
+		# two FCRM Settings controller methods (override_doctype_class), whitelisted by the subclass.
+		wrapped = {
+			**desk_guard.GUARDED,
+			**staff_sessions.WRAPPED,
+			**setup_guard.GUARDED,
+			**setup_guard.GUARDED_UPSTREAM,
+		}
+		guards = set(wrapped.values()) | setup_guard.DOCTYPE_METHOD_GUARDS
 		self.assertEqual(
 			frappe.get_hooks("override_whitelisted_methods", app_name="ai_call_center"),
 			{k: [v] for k, v in wrapped.items()},
+		)
+		self.assertEqual(
+			frappe.get_hooks("override_doctype_class", app_name="ai_call_center")["FCRM Settings"],
+			[setup_guard.DOCTYPE_CONTROLLERS["FCRM Settings"]],
 		)
 		for fn in frappe.whitelisted:
 			if getattr(fn, "__module__", "").startswith("ai_call_center"):
