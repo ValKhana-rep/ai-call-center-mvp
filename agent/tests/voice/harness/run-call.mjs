@@ -513,7 +513,7 @@ async function main(args) {
   if (ledgerFailure) {
     console.error("LEDGER NOT HALTED – operator action required");
     console.error(ledgerFailure.halted ? `campaign halted by halt marker: ${ledgerFailure.haltMarker}` : "campaign halt marker NOT written; the ledger entry stays IN_PROGRESS");
-    return 3;
+    return 4;
   }
   return exitCodeForStatus(verdict.status);
 }

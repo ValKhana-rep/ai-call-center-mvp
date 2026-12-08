@@ -1035,7 +1035,7 @@ test("ledger not finalized: the run prints the operator line and exits 3, distin
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.match(src, /console\.error\("LEDGER NOT HALTED – operator action required"\);/);
   const block = src.slice(src.indexOf("if (ledgerFailure) {"), src.indexOf("return exitCodeForStatus(verdict.status);"));
-  assert.match(block, /return 3;/);
+  assert.match(block, /return 4;/);
   assert.match(src, /const fin = finishReservation\(ledgerPath, reservation\.reservationId, outcome\);/);
   assert.match(src, /outcome = stopRule \? \{ status: FAILED_STOP, rule: stopRule \} : \{ status: DONE \}/);
 });
