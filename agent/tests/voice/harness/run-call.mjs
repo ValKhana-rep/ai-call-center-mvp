@@ -406,6 +406,7 @@ async function main(args) {
   verdict.status = verdict.failures.length === 0 && stepsOk && checksOk
     ? (args.offline ? "PREP_CHECKS_PASS" : "CALL_COMPLETE_PENDING_RECORD_CHECKS")
     : "FAIL";
+  verdict.failures = verdict.failures.map((f) => ({ ...f, reason: redact(f.reason) }));
   writeFileSync(join(runDir, "verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
   writeFileSync(join(runDir, "events.jsonl"), redact(log.eventsText()));
   writeFileSync(join(runDir, "transcript.txt"), redact(readFileSync(log.path, "utf8")));

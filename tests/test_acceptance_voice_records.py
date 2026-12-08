@@ -113,6 +113,35 @@ def test_window_timestamps_must_be_site_clock_format(value: str) -> None:
         valid_window_ts(value)
 
 
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2026-02-30 01:44:00", "2026-03-01 01:44:00"),
+        (START, "2026-02-30 01:56:00"),
+        ("2026-12-08 25:00:00", END),
+    ],
+)
+def test_impossible_calendar_timestamp_is_rejected(start: str, end: str) -> None:
+    fake = FakeCounts(created={})
+    with pytest.raises(ValueError):
+        collect_posthoc_counts(fake, READBACK, start, end)
+    assert fake.calls == []
+
+
+def test_inverted_window_is_rejected_before_any_count() -> None:
+    fake = FakeCounts(created={})
+    with pytest.raises(ValueError, match="earlier than"):
+        collect_posthoc_counts(fake, READBACK, END, START)
+    assert fake.calls == []
+
+
+def test_zero_width_window_is_rejected_before_any_count() -> None:
+    fake = FakeCounts(created={})
+    with pytest.raises(ValueError, match="earlier than"):
+        collect_posthoc_counts(fake, READBACK, START, START)
+    assert fake.calls == []
+
+
 def test_bad_window_never_reaches_the_site() -> None:
     fake = FakeCounts(created={})
     with pytest.raises(ValueError):

@@ -30,6 +30,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -121,6 +122,10 @@ def valid_window_ts(value: str) -> str:
     """Return ``value`` if it is ``YYYY-MM-DD HH:MM:SS``; raise ``ValueError`` otherwise."""
     if not _TS_RE.match(value):
         raise ValueError("window timestamps must be 'YYYY-MM-DD HH:MM:SS' in the site clock")
+    try:
+        datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+    except ValueError as exc:
+        raise ValueError("window timestamp is not a valid calendar date and time") from exc
     return value
 
 
@@ -130,6 +135,10 @@ def collect_posthoc_counts(
     """Count creations and edits inside the window. Read-only: only ``get_count`` is called."""
     start = valid_window_ts(window_start)
     end = valid_window_ts(window_end)
+    # Fixed-width 'YYYY-MM-DD HH:MM:SS' strings compare chronologically. An empty or inverted
+    # window (end <= start) would count nothing and could read as a PASS, so it fails closed.
+    if start >= end:
+        raise ValueError("window_start must be earlier than window_end")
     created: dict[str, int] = {}
     for doctype in (*POSTHOC_NO_CREATE_CALL1, "TP Call Log"):
         created[doctype] = client.get_count(

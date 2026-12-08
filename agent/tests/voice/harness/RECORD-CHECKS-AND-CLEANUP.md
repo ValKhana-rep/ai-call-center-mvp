@@ -114,7 +114,7 @@ Steps, in order:
 1. **Baseline check (read-only, before call 1).** Confirm `pre-run` equals the baseline recorded at
    A-10 in the run manifest (`manifest.md`, Q14). If not, stop and reconcile before any call.
 2. **List run-created records (read-only).** Use the read-back identity with the same filters as
-   the counts, plus a `creation` lower bound equal to the run's start time (UTC):
+   the counts, plus a `creation` lower bound equal to the run's start time in the site clock (America/Jamaica), as in section 2a:
    `Appointment` (`customer_email` = synthetic contact, `creation` ≥ run start), its linked `Event`
    (`calendar_event` of each Appointment), `HD Ticket` (creation ≥ run start, synthetic contact),
    `TP Call Log`, `AI Confirmation`, `AI Verification Challenge` (creation ≥ run start). Record the

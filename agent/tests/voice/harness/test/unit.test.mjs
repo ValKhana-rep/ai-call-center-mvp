@@ -83,6 +83,30 @@ test("counter refuses a cap other than 3", () => {
   assert.throws(() => reserveCall(path, "call2", 5), /counter cap is 3, expected 5/);
 });
 
+test("counter fails closed on a malformed calls field", () => {
+  const cases = {
+    missing: {},
+    null: { calls: null },
+    string: { calls: "1" },
+    negative: { calls: -1 },
+    fraction: { calls: 1.5 },
+  };
+  for (const [name, body] of Object.entries(cases)) {
+    const path = join(tmp(), `${name}.json`);
+    writeFileSync(path, JSON.stringify({ cap: 3, history: [], ...body }));
+    assert.throws(() => reserveCall(path, "call1", 3), /refusing to reserve/, name);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { cap: 3, history: [], ...body }, `${name} unchanged`);
+  }
+});
+
+test("counter fails closed on a non-array history", () => {
+  const path = join(tmp(), "c.json");
+  writeFileSync(path, JSON.stringify({ cap: 3, calls: 0, history: "none" }));
+  assert.throws(() => reserveCall(path, "call1", 3), /'history' must be an array/);
+  writeFileSync(path, JSON.stringify({ cap: 3, calls: 0 }));
+  assert.throws(() => reserveCall(path, "call1", 3), /'history' must be an array/);
+});
+
 test("token claims decode without the signature, and expose only non-secret fields", () => {
   const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
   const header = b64({ alg: "HS256", typ: "JWT" });
