@@ -95,65 +95,6 @@ CALL2_MODES = (
     "pre-after-run-start",
     *COMMON_MODES,
 )
-CALL4_MODES = (
-    "pass",
-    "pass-with-ticket",
-    "two-tickets",
-    "appointment-created",
-    "no-call-log",
-    "deleted-document",
-    "wrong-scenario",
-    "missing-marker",
-)
-CALL5_MODES = (
-    "pass",
-    "gap-short",
-    "anchor-before-click",
-    "new-appointment-created",
-    "schedule-unchanged",
-    "appointment-not-modified",
-    "event-not-modified",
-    "no-verification-challenge",
-    "only-one-confirmation",
-    "no-call-log",
-    "deleted-document",
-)
-CALL6_MODES = (
-    "pass",
-    "no-ticket",
-    "two-tickets",
-    "appointment-created",
-    "no-call-log",
-    "deleted-document",
-)
-CALL7_MODES = (
-    "pass",
-    "ticket-created",
-    "handoff-grant-created",
-    "appointment-created",
-    "no-call-log",
-    "deleted-document",
-)
-CALL8_MODES = (
-    "pass",
-    "pass-pending-confirmation",
-    "pass-revoked-confirmation",
-    "confirmed-confirmation",
-    "consumed-confirmation",
-    "appointment-created",
-    "ticket-created",
-    "no-call-log",
-    "deleted-document",
-)
-MODES_BY_CALL: dict[str, tuple[str, ...]] = {
-    "call2": CALL2_MODES,
-    "call3": CALL3_MODES,
-    "call4": CALL4_MODES,
-    "call5": CALL5_MODES,
-    "call6": CALL6_MODES,
-    "call7": CALL7_MODES,
-    "call8": CALL8_MODES,
-}
 CALL3_MODES = (
     "pass",
     "clock-missing",
