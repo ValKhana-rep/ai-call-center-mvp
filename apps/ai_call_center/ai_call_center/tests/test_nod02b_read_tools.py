@@ -1669,8 +1669,9 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		sup = self.supervisor()
 		ticket = self.ticket(self.team([sup.user]))
 		self.change_supervisor_docperm(7, {"read": 0})
-		rows, context = ai_team_queue.queue_rows(sup.user, dict(OPEN))
-		level_seven = ("agent_group", "priority", "status_category", "response_by", "resolution_by")
+		# no caller filter: the default Open category is server-side, so the queue runs (Sol Low, round 3)
+		rows, context = ai_team_queue.queue_rows(sup.user, {})
+		level_seven =("agent_group", "priority", "status_category", "response_by", "resolution_by")
 		self.assertEqual(context["fields"], [f for f in QUEUE_FIELDS if f not in level_seven])
 		self.assertIn("name", context["fields"])
 		self.assertEqual([r["ticket"] for r in rows], [ticket["name"]])
@@ -1680,3 +1681,16 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		columns = [c["fieldname"] for c in ai_team_queue.columns(context["fields"])]
 		level_seven_columns = {"team", "priority", "status_category", "response_by", "resolution_by"}
 		self.assertEqual(columns, [c for c in QUEUE_COLUMNS if c not in level_seven_columns])
+
+	def test_x07_queue_refuses_a_caller_filter_on_an_unreadable_field(self) -> None:
+		"""Sol Low (round 3): with the level-7 read removed as above, a caller-supplied ``priority``,
+		``status_category`` or ``team`` filter is refused (fail closed), not dropped: which rows match would reveal
+		the unreadable value. The same queue with no caller filter still runs (see the test above)."""
+		from ai_call_center.report.ai_team_queue import ai_team_queue
+
+		sup = self.supervisor()
+		self.ticket(self.team([sup.user]))
+		self.change_supervisor_docperm(7, {"read": 0})
+		for supplied in ({"priority": "Medium"}, {"status_category": "Open"}, {"team": "any-team"}):
+			with self.subTest(filter=supplied), self.assertRaises(frappe.PermissionError):
+				ai_team_queue.queue_rows(sup.user, supplied)

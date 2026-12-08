@@ -85,6 +85,15 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 	# the queue fields the caller may read (frappe.model.get_permitted_fields, the list db_query applies natively);
 	# ``name`` is always kept as the row key. A field the caller may not read gets no column and no value (fail closed).
 	permitted = set(frappe.model.get_permitted_fields(nod_access.TICKET, user=user, permission_type="read"))
+	for key, field in CALLER_FILTER_FIELDS.items():
+		# Sol Low (round 3): a caller-supplied filter on an unreadable field would leak its values through row
+		# membership (which rows match), so it is refused, not dropped (fail closed). The server's own scope and
+		# default filters are not caller-controlled and are not checked here.
+		if filters.get(key) and field not in permitted:
+			frappe.throw(
+				_("Your user may not read {0}; the team queue cannot filter on it.").format(field),
+				frappe.PermissionError,
+			)
 	fields = [f for f in QUEUE_FIELDS if f == "name" or f in permitted]
 	rows: list[dict[str, Any]] = []
 	if selected:
@@ -133,6 +142,8 @@ def execute(filters: dict[str, Any] | None = None) -> tuple[list, list, str]:
 
 # Column fieldname -> the HD Ticket field it shows (``ticket`` is ``name``, ``team`` is ``agent_group``).
 COLUMN_FIELDS = {"ticket": "name", "team": "agent_group"}
+# Caller-supplied filter -> the HD Ticket field it filters on (Sol Low, round 3: refused unless the field is readable).
+CALLER_FILTER_FIELDS = {"status_category": "status_category", "priority": "priority", "team": "agent_group"}
 
 
 def columns(fields: Iterable[str] = QUEUE_FIELDS) -> list[dict[str, Any]]:
