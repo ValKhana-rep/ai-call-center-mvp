@@ -268,6 +268,28 @@ class TestProtocolAndPrincipals(NodMcpCase):
 						self.assertNotIn(native, text, native)
 				self.no_rows(corr)  # an authorized success writes no refusal row
 
+	def test_tools_list_follows_a_custom_role_override_of_a_report(self) -> None:
+		"""Frappe's effective report permission decides the listed reports: a Custom Role override that restricts
+		AI Operations KPIs to System Manager removes it from the manager's list (Report.is_permitted)."""
+		custom = frappe.get_doc(
+			{"doctype": "Custom Role", "report": "AI Operations KPIs", "roles": [{"role": "System Manager"}]}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+
+		def drop_override() -> None:
+			frappe.delete_doc("Custom Role", custom.name, ignore_permissions=True)
+			frappe.db.commit()
+
+		self.addCleanup(drop_override)
+		principal = self.residue.user("list-override", [MANAGER], keys=False)
+		response, corr = self.mcp(self.bearer(principal), rpc("tools/list"))
+		self.assertEqual(response.status, 200, response.body)
+		text = response.body["result"]["tools"][0]["description"]
+		self.assertIn("AI Team Queue", text)
+		self.assertIn("AI Staffing Suggestion", text)
+		self.assertNotIn("AI Operations KPIs", text)
+		self.no_rows(corr)
+
 	def test_tools_list_for_a_non_gated_desk_user_keeps_the_native_list(self) -> None:
 		plain = self.residue.user("list-plain", ["Desk User"], keys=False)
 		response, corr = self.mcp(self.bearer(plain), rpc("tools/list"))

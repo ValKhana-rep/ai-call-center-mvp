@@ -113,8 +113,8 @@ def execute_over_mcp_allowed() -> bool:
 LISTED_TARGETS = (QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION, EXECUTE_ACTION)
 
 
-# One description line per MIS report, listed only when the caller holds one of the report's own roles (its native
-# ``Has Role`` rows, the same permission Frappe applies when the report runs; E2E-17).
+# One description line per MIS report, listed only when Frappe's own effective report permission admits the caller
+# (``Report.is_permitted``: a ``Custom Role`` override for the report wins over its ``Has Role`` rows; E2E-17).
 REPORT_LINES: dict[str, str] = {
 	"AI Team Queue": "AI Team Queue (filters: status_category Open, Paused or Resolved; team; priority) lists the open "
 	"tickets of your own teams, each with response_by and resolution_by dates, so it answers questions about tickets "
@@ -124,14 +124,11 @@ REPORT_LINES: dict[str, str] = {
 }
 
 
-def _listed_reports(held: frozenset[str]) -> tuple[str, ...]:
-	rows = frappe.get_all(
-		"Has Role",
-		filters={"parenttype": "Report", "parent": ["in", list(REPORT_LINES)]},
-		fields=["parent", "role"],
+def _listed_reports() -> tuple[str, ...]:
+	"""Run in the caller's request (after_request), so ``frappe.get_roles()`` inside ``is_permitted`` is the caller's."""
+	return tuple(
+		r for r in REPORT_LINES if frappe.db.exists("Report", r) and frappe.get_doc("Report", r).is_permitted()
 	)
-	allowed = {row.parent for row in rows if row.role in held}
-	return tuple(r for r in REPORT_LINES if r in allowed)
 
 
 def _listed_targets(held: frozenset[str], reports: tuple[str, ...]) -> tuple[str, ...]:
@@ -167,7 +164,7 @@ def _target_lines(listed: tuple[str, ...], reports: tuple[str, ...]) -> list[str
 def call_method_definition(held: frozenset[str]) -> dict[str, Any]:
 	"""The one tool a gated principal sees: ``call_method``, its method enum and description naming only the targets
 	that work for the caller's roles. Read at request time, so the execute line follows the site flag."""
-	reports = _listed_reports(held)
+	reports = _listed_reports()
 	listed = _listed_targets(held, reports)
 	keyed = any(TARGETS[t].keyed for t in listed)
 	description = "\n".join(
