@@ -125,8 +125,13 @@ refuses otherwise.
   of the evidence (`docs/08` requires correlation IDs). They are not cleaned up.
 - `TP Call Log` rows from the calls are kept as the call record (run sheet step 17 counts them).
   Their creation is checked, not removed.
-- Evidence folders: 14-day retention is proposed (design section 05); defect evidence is kept
-  until closed. Retention needs owner approval (O-7).
+- Evidence folders: kept under the existing evidence rules. No separate retention period is set
+  (the 14-day retention proposal was rejected by the council, 2026-12-08); defect evidence is kept
+  until closed.
+- **No-video fallback (owner-approved, 2026-12-08).** Playwright video cannot mask the
+  verification-code field, so calls record **no video**. Evidence is: per-track audio
+  (`audio/remote-track-N.webm`), masked screenshots (`shots/*.png`), transcript, event log,
+  deterministic record checks and the redacted verdict.
 
 ## 6. Owner decisions this file depends on
 
@@ -134,4 +139,4 @@ refuses otherwise.
 |---|---|
 | O-3 | Readback credentials for the record checks come from `request_secret` at run time (file delivery, removed after the run). Not stored on the OMEN. |
 | O-5 | Cleanup method: (a) owner Desk deletion from the candidates list, or (b) a new reviewed synthetic-only command. Until decided, no run creates records that cannot be removed. |
-| O-7 | Evidence retention period. |
+| O-7 | Video: omitted (no-video fallback above). Retention: no new period; existing evidence rules apply. |
