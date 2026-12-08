@@ -1,8 +1,14 @@
-"""A-10 acceptance fixtures: due dates, free slots, manifest, identities, SUP-A, Nod test-ID map.
+"""A-10 acceptance fixtures: due dates, free slots, manifest, identities, SUP-A, Nod map, reruns.
 
 Covers deploy/refresh/fixtures.py. That file runs inside the Hub's backend container, where frappe
 is importable. Here it is loaded with a stub `frappe` module. The stub is a small in-memory site, so
-the membership-only SUP-A path and the identity reads run with no database, network or live site.
+the membership-only SUP-A path, the HD Agent rule, the appointment reruns and the identity reads run
+with no database, network or live site.
+
+The stub models what matters for this file:
+  * an HD Agent insert adds the `Agent` role (Helpdesk hd_agent.py set_user_roles), which is why no
+    AI Team Supervisor may get one (SEC-02d would then clear its key);
+  * an Appointment insert into an occupied slot is refused (capacity 1, seed 03), as ERPNext does.
 """
 
 from __future__ import annotations
@@ -25,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = REPO_ROOT / "deploy" / "refresh" / "fixtures.py"
 SCRIPT = REPO_ROOT / "deploy" / "refresh.sh"
 SCRIPT_TEXT = SCRIPT.read_text(encoding="utf-8")
-NOW = datetime(2026, 12, 7, 10, 0, 0)
+NOW = datetime(2026, 12, 7, 10, 0, 0)  # a Monday
 DAYS = [date(2026, 12, 14), date(2026, 12, 15)]  # a Monday and a Tuesday
 SUP_ROLE = "AI Team Supervisor"
 
@@ -60,7 +66,7 @@ def fx(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 class _Row:
-    """Attribute-style child row, as frappe returns them (row.user, row.parent)."""
+    """Attribute-style row, as frappe returns them (row.user, row.parent, row.customer_name)."""
 
     def __init__(self, **fields: Any) -> None:
         self.__dict__.update(fields)
@@ -96,14 +102,28 @@ class _PendingDoc:
             site.users[data["email"]] = {"enabled": 1, "roles": [r["role"] for r in data["roles"]]}
             self.name = data["email"]
         elif kind == "HD Agent":
-            site.hd_agents.append({"user": data["user"]})
-            self.name = data["user"]
+            user = data["user"]
+            site.hd_agent_inserts.append(user)
+            if user in site.users and "Agent" not in site.users[user]["roles"]:
+                site.users[user]["roles"].append("Agent")  # Helpdesk hd_agent.py set_user_roles
+            site.hd_agents.append({"user": user})
+            self.name = user
         elif kind == "HD Team":
             self.name = f"HD-TEAM-{len(site.teams) + 1}"
             site.teams[self.name] = {
                 "team_name": data["team_name"],
                 "users": [r["user"] for r in data["users"]],
             }
+        elif kind == "Appointment":
+            taken = [
+                a
+                for a in site.appointments
+                if a["scheduled_time"] == data["scheduled_time"] and a["status"] == "Open"
+            ]
+            if len(taken) >= site.appointment_capacity:
+                raise RuntimeError("Appointment slot is full")  # ERPNext refuses the insert
+            site.appointments.append({**data, "status": "Open"})
+            self.name = f"APPT-{len(site.appointments)}"
         else:
             raise AssertionError(f"unexpected doctype {kind}")
         return self
@@ -133,6 +153,9 @@ class _FakeDB:
                     return name
         return None
 
+    def get_single_value(self, doctype: str, fieldname: str) -> Any:
+        return self._site.singles.get(doctype, {}).get(fieldname)
+
     def savepoint(self, _name: str) -> None:
         return None
 
@@ -142,6 +165,28 @@ class _FakeDB:
     def commit(self) -> None:
         return None
 
+    def set_value(self, doctype: str, name: str, values: dict[str, Any], **_kwargs: Any) -> None:
+        if doctype == "HD Ticket":
+            self._site.ticket_dates[name] = dict(values)
+
+
+def _match(record: dict[str, Any], filters: dict[str, Any]) -> bool:
+    for field, condition in filters.items():
+        value = record.get(field)
+        if isinstance(condition, list):
+            operator, argument = condition[0], condition[1]
+            if operator == "between":
+                ok = argument[0] <= str(value) <= argument[1]
+            elif operator == "like":
+                ok = str(value).startswith(str(argument).rstrip("%"))
+            else:
+                raise AssertionError(f"unsupported operator {operator}")
+        else:
+            ok = value == condition
+        if not ok:
+            return False
+    return True
+
 
 class FakeSite:
     """In-memory stand-in for frappe: the db, get_all and get_doc that fixtures.py uses."""
@@ -150,7 +195,12 @@ class FakeSite:
         self.known_roles: set[str] = {"Agent", SUP_ROLE, "AI Operations Manager", "Agent Manager"}
         self.users: dict[str, dict[str, Any]] = {}
         self.hd_agents: list[dict[str, Any]] = []
+        self.hd_agent_inserts: list[str] = []
         self.teams: dict[str, dict[str, Any]] = {}
+        self.appointments: list[dict[str, Any]] = []
+        self.appointment_capacity = 1  # seed 03: one booking per slot
+        self.singles: dict[str, dict[str, Any]] = {}
+        self.ticket_dates: dict[str, dict[str, Any]] = {}
         self.db = _FakeDB(self)
 
     def add_user(self, email: str, roles: list[str]) -> None:
@@ -164,16 +214,27 @@ class FakeSite:
         doctype: str,
         filters: dict[str, Any] | None = None,
         pluck: str | None = None,
+        fields: list[str] | None = None,
         **_kwargs: Any,
-    ) -> list[str]:
+    ) -> list[Any]:
         filters = filters or {}
         if doctype == "Has Role":
             user = self.users.get(str(filters.get("parent")), {"roles": []})
             return list(user["roles"]) if pluck == "role" else []
         if doctype == "HD Team Member":
+            if "parent" in filters:
+                members = self.teams.get(filters["parent"], {"users": []})["users"]
+                return list(members) if pluck == "user" else []
             return [
                 name for name, team in self.teams.items() if filters.get("user") in team["users"]
             ]
+        if doctype == "Appointment":
+            rows = [a for a in self.appointments if _match(a, filters)]
+            if pluck:
+                return [row[pluck] for row in rows]
+            if fields:
+                return [_Row(**{f: row.get(f) for f in fields}) for row in rows]
+            return rows
         return []
 
     def get_doc(self, arg: Any, name: str | None = None) -> Any:
@@ -203,6 +264,23 @@ def _with_team_a(fake_site: FakeSite, fx: Any, members: list[str] | None = None)
 def _state_of(fx: Any, subject: str) -> str:
     response_by, resolution_by = fx.due_dates(NOW, subject)
     return str(fx.due_state(NOW, response_by, resolution_by))
+
+
+def _open_appointment(
+    site: FakeSite,
+    scheduled: str,
+    customer: str = "Demo FX Patient 02",
+    email: str = "demo-fx-patient-02@example.test",
+) -> None:
+    site.appointments.append(
+        {
+            "customer_name": customer,
+            "customer_email": email,
+            "customer_phone_number": "+1-876-555-0101",
+            "scheduled_time": scheduled,
+            "status": "Open",
+        }
+    )
 
 
 def test_writer_refuses_without_the_demo_site_before_any_database_call(fx: Any) -> None:
@@ -267,6 +345,31 @@ def test_all_candidates_booked_leaves_no_free_slot_for_that_day(fx: Any) -> None
     assert len([s for s in slots if s["date"] == "2026-12-15"]) == len(fx.FREE_SLOT_TIMES)
 
 
+def test_open_1345_appointment_overlaps_the_1400_slot_on_30_minute_slots(fx: Any) -> None:
+    slots = fx.free_slots(DAYS, booked={"2026-12-14 13:45:00"}, duration=30)
+    monday = [s["start"] for s in slots if s["date"] == "2026-12-14"]
+    assert monday == ["15:00", "16:00"]  # 14:00 overlaps 13:45 (15 minutes apart, slot is 30)
+    # 13:30 ends as 14:00 starts: no overlap, so 14:00 stays free.
+    touching = fx.free_slots(DAYS, booked={"2026-12-14 13:30:00"}, duration=30)
+    assert [s["start"] for s in touching if s["date"] == "2026-12-14"] == [
+        "14:00",
+        "15:00",
+        "16:00",
+    ]
+
+
+def test_booking_duration_comes_from_settings_and_falls_back_to_30_minutes(
+    fx: Any, site: FakeSite
+) -> None:
+    assert fx.booking_duration() == 30  # no settings row readable
+    site.singles["Appointment Booking Settings"] = {"appointment_duration": 45}
+    assert fx.booking_duration() == 45
+    slots = fx.free_slots(DAYS, booked={"2026-12-14 13:30:00"}, duration=45)
+    assert [s["start"] for s in slots if s["date"] == "2026-12-14"] == ["15:00", "16:00"]
+    site.singles["Appointment Booking Settings"] = {"appointment_duration": "not a number"}
+    assert fx.booking_duration() == 30
+
+
 def test_nod_test_map_names_only_fixtures_that_exist_and_uses_sup_a(fx: Any) -> None:
     subjects = {subject for subject, _t, _a, _k in fx.TICKETS}
     seen = set()
@@ -288,15 +391,31 @@ def test_sup_a_is_never_created_or_keyed_by_the_fixtures(fx: Any) -> None:
     assert "ai.supervisor@example.test" not in {p["principal"] for p in fx.NOD_TEST_MAP}
 
 
-def test_sup_a_with_the_role_is_a_membership_only_change(fx: Any, site: FakeSite) -> None:
+def test_sup_a_with_the_role_is_a_membership_only_change_and_gets_no_hd_agent(
+    fx: Any, site: FakeSite
+) -> None:
     site.add_user(fx.SUP_A, [SUP_ROLE])
     _with_team_a(site, fx)
     fx.ensure_sup_a(fx.SUP_A)
     assert site.users[fx.SUP_A]["roles"] == [SUP_ROLE]  # roles untouched
-    assert {"user": fx.SUP_A} in site.hd_agents
+    assert site.hd_agents == [] and site.hd_agent_inserts == []  # never an HD Agent
     assert fx.SUP_A in site.teams["HD-TEAM-A"]["users"]
     assert fx.NOD_STATE["ready"] is True
     assert fx.FAILURES == []
+
+
+def test_sup_a_ignores_automatic_roles_but_not_any_other_extra_role(
+    fx: Any, site: FakeSite
+) -> None:
+    site.add_user(fx.SUP_A, [SUP_ROLE, "Desk User"])  # Frappe-added, not a fixture grant
+    _with_team_a(site, fx)
+    fx.ensure_sup_a(fx.SUP_A)
+    assert fx.NOD_STATE["ready"] is True
+    site.add_user(fx.SUP_A, [SUP_ROLE, "Agent"])
+    fx.NOD_STATE["ready"] = False
+    fx.ensure_sup_a(fx.SUP_A)
+    assert fx.REPORT[-1] == "SUP-A missing or wrong role: skipped"
+    assert fx.NOD_STATE["ready"] is False
 
 
 def test_sup_a_missing_is_skipped_not_created_and_marks_the_map_not_ready(
@@ -318,7 +437,7 @@ def test_sup_a_without_the_supervisor_role_is_skipped_and_roles_are_kept(
     _with_team_a(site, fx)
     fx.ensure_sup_a(fx.SUP_A)
     assert site.users[fx.SUP_A]["roles"] == ["Agent"]
-    assert {"user": fx.SUP_A} not in site.hd_agents
+    assert site.hd_agent_inserts == []
     assert fx.SUP_A not in site.teams["HD-TEAM-A"]["users"]
     assert fx.REPORT == ["SUP-A missing or wrong role: skipped"]
     assert fx.NOD_STATE["ready"] is False
@@ -331,16 +450,15 @@ def test_sup_a_disabled_is_skipped_and_the_map_is_not_ready(fx: Any, site: FakeS
     fx.ensure_sup_a(fx.SUP_A)
     assert site.users[fx.SUP_A]["enabled"] == 0  # not re-enabled, not otherwise changed
     assert site.users[fx.SUP_A]["roles"] == [SUP_ROLE]
-    assert {"user": fx.SUP_A} not in site.hd_agents
+    assert site.hd_agent_inserts == []
     assert fx.SUP_A not in site.teams["HD-TEAM-A"]["users"]
     assert fx.REPORT == ["SUP-A disabled: skipped"]
     assert fx.NOD_STATE["ready"] is False
     assert fx.FAILURES == []
 
 
-def test_sup_a_already_set_up_is_a_no_op(fx: Any, site: FakeSite) -> None:
+def test_sup_a_already_a_member_is_a_no_op(fx: Any, site: FakeSite) -> None:
     site.add_user(fx.SUP_A, [SUP_ROLE])
-    site.hd_agents.append({"user": fx.SUP_A})
     _with_team_a(site, fx, members=[fx.SUP_A])
     fx.ensure_sup_a(fx.SUP_A)
     assert fx.REPORT == []
@@ -348,18 +466,32 @@ def test_sup_a_already_set_up_is_a_no_op(fx: Any, site: FakeSite) -> None:
     assert fx.NOD_STATE["ready"] is True
 
 
-def test_sup_out_is_an_out_of_team_supervisor_created_with_the_role_only(
-    fx: Any, site: FakeSite
-) -> None:
-    created = [u for u in fx.USERS if u[0] == fx.SUP_OUT]
-    assert created == [(fx.SUP_OUT, "AI", "Supervisor B", [SUP_ROLE])]
-    assert fx.SUP_OUT in fx.TEAMS[fx.TEAM_B]
-    assert fx.SUP_OUT not in fx.TEAMS[fx.TEAM_A]
-    assert fx.SUP_B in fx.TEAMS[fx.TEAM_A] and fx.SUP_B not in fx.TEAMS[fx.TEAM_B]
-    fx.ensure_user(fx.SUP_OUT, "AI", "Supervisor B", [SUP_ROLE])
-    fx.ensure_hd_agent(fx.SUP_OUT)
-    assert site.users[fx.SUP_OUT]["roles"] == [SUP_ROLE]
-    assert {"user": fx.SUP_OUT} in site.hd_agents
+def test_hd_agent_insert_adds_the_agent_role_as_helpdesk_does(fx: Any, site: FakeSite) -> None:
+    site.add_user("support.one@example.test", [])
+    fx.ensure_hd_agent("support.one@example.test")
+    assert site.users["support.one@example.test"]["roles"] == ["Agent"]
+
+
+def test_ensure_hd_agent_refuses_a_supervisor_before_any_insert(fx: Any, site: FakeSite) -> None:
+    site.add_user(fx.SUP_B, [SUP_ROLE])
+    fx.attempt(f"HD Agent {fx.SUP_B}", fx.ensure_hd_agent, fx.SUP_B)
+    assert site.hd_agent_inserts == []
+    assert site.users[fx.SUP_B]["roles"] == [SUP_ROLE]  # the Agent role was never added
+    expected = [f"HD Agent {fx.SUP_B}: RuntimeError"]
+    assert sorted(fx.FAILURES) == expected
+
+
+def test_supervisors_never_get_an_hd_agent_and_keep_their_roles(fx: Any, site: FakeSite) -> None:
+    for user, first, last, roles in fx.USERS:
+        fx.ensure_user(user, first, last, roles)
+    fx.ensure_hd_agents()
+    assert site.hd_agent_inserts  # staff do get one
+    assert not set(site.hd_agent_inserts) & fx.SUPERVISORS
+    for supervisor in (fx.SUP_B, fx.SUP_OUT):
+        assert site.users[supervisor]["roles"] == [SUP_ROLE]
+    for staff in ("support.one", "support.two", "support.three", "support.four"):
+        assert f"{staff}@example.test" in site.hd_agent_inserts
+    assert fx.FAILURES == []
 
 
 def test_sup_b_keeps_its_own_team_and_the_legacy_identity_is_labelled(fx: Any) -> None:
@@ -371,6 +503,14 @@ def test_sup_b_keeps_its_own_team_and_the_legacy_identity_is_labelled(fx: Any) -
     assert fx.MIS not in [email for email, _f, _l, _r in fx.USERS]
 
 
+def test_sup_out_is_an_out_of_team_supervisor_created_with_the_role_only(fx: Any) -> None:
+    created = [u for u in fx.USERS if u[0] == fx.SUP_OUT]
+    assert created == [(fx.SUP_OUT, "AI", "Supervisor B", [SUP_ROLE])]
+    assert fx.SUP_OUT in fx.TEAMS[fx.TEAM_B]
+    assert fx.SUP_OUT not in fx.TEAMS[fx.TEAM_A]
+    assert fx.SUP_B in fx.TEAMS[fx.TEAM_A] and fx.SUP_B not in fx.TEAMS[fx.TEAM_B]
+
+
 def test_read_identity_reports_existence_roles_and_teams_without_secrets(
     fx: Any, site: FakeSite
 ) -> None:
@@ -380,14 +520,14 @@ def test_read_identity_reports_existence_roles_and_teams_without_secrets(
     titles = {"HD-TEAM-B": fx.TEAM_B}
     row = fx.read_identity(fx.SUP_OUT, titles)
     assert row == {
-        "email": fx.SUP_OUT,
+        "user": fx.SUP_OUT,
         "present": True,
         "enabled": True,
         "roles": [SUP_ROLE],
         "hd_agent": True,
         "teams": [fx.TEAM_B],
     }
-    assert fx.read_identity(fx.MIS, titles) == {"email": fx.MIS, "present": False}
+    assert fx.read_identity(fx.MIS, titles) == {"user": fx.MIS, "present": False}
 
 
 def test_manifest_identities_block_and_overdue_lists_are_separate(fx: Any) -> None:
@@ -408,24 +548,24 @@ def test_manifest_identities_block_and_overdue_lists_are_separate(fx: Any) -> No
             }
         )
     identities = {
-        "SUP-A": {"email": fx.SUP_A, "present": False},
+        "SUP-A": {"user": fx.SUP_A, "present": False},
         "SUP-B": {
-            "email": fx.SUP_B,
+            "user": fx.SUP_B,
             "present": True,
             "roles": [SUP_ROLE],
-            "hd_agent": True,
+            "hd_agent": False,
             "teams": [fx.TEAM_A],
         },
         "SUP-OUT": {
-            "email": fx.SUP_OUT,
+            "user": fx.SUP_OUT,
             "present": True,
             "roles": [SUP_ROLE],
-            "hd_agent": True,
+            "hd_agent": False,
             "teams": [fx.TEAM_B],
         },
-        "MIS": {"email": fx.MIS, "present": True, "roles": ["AI Operations Manager"]},
-        "STAFF-1": {"email": fx.STAFF_1, "present": True, "roles": ["Agent"]},
-        "READBACK": {"email": fx.READBACK, "present": True, "roles": ["ACC Readback"]},
+        "MIS": {"user": fx.MIS, "present": True, "roles": ["AI Operations Manager"]},
+        "STAFF-1": {"user": fx.STAFF_1, "present": True, "roles": ["Agent"]},
+        "READBACK": {"user": fx.READBACK, "present": True, "roles": ["ACC Readback"]},
     }
     manifest = fx.build_manifest(
         "2026-12-07T10:00:00-05:00",
@@ -465,10 +605,65 @@ def test_manifest_identities_block_and_overdue_lists_are_separate(fx: Any) -> No
         assert forbidden not in dumped, forbidden
 
 
+def test_manifest_user_rows_use_the_key_user_not_email(fx: Any) -> None:
+    manifest = fx.build_manifest(
+        "t",
+        users=[
+            {
+                "user": "support.one@example.test",
+                "present": True,
+                "enabled": True,
+                "roles": ["Agent"],
+            }
+        ],
+        teams=[],
+        tickets=[],
+        user_permissions=[],
+        appointments=[],
+        slots=[],
+        customers=[],
+        identities={"SUP-A": {"user": fx.SUP_A, "present": False}},
+    )
+    assert manifest["users"][0]["user"] == "support.one@example.test"
+    assert all("email" not in row for row in manifest["users"])
+    assert all("email" not in row for row in manifest["identities"].values())
+
+
 def test_nod_ready_flag_follows_sup_a_state(fx: Any) -> None:
     args: list[Any] = ["t", [], [], [], [], [], [], []]
     assert fx.build_manifest(*args, nod_ready=True)["nod_test_map_ready"] is True
     assert fx.build_manifest(*args)["nod_test_map_ready"] is False
+
+
+def test_collected_manifest_is_ready_only_while_sup_a_roles_are_exact(
+    fx: Any, site: FakeSite
+) -> None:
+    site.add_user(fx.SUP_A, [SUP_ROLE])
+    _with_team_a(site, fx)
+    fx.ensure_sup_a(fx.SUP_A)
+    assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is True
+    site.users[fx.SUP_A]["roles"].append("Agent")  # changed after the membership step
+    assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is False
+    assert fx.FAILURES == []
+
+
+def test_collected_manifest_is_not_ready_when_sup_a_is_absent(fx: Any, site: FakeSite) -> None:
+    _with_team_a(site, fx)
+    fx.ensure_sup_a(fx.SUP_A)
+    assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is False
+
+
+def test_manifest_appointments_carry_no_contact_fields(fx: Any, site: FakeSite) -> None:
+    _open_appointment(site, "2026-12-14 10:00:00")
+    manifest = fx.collect_manifest(NOW, DAYS)
+    assert manifest["appointments"] == [
+        {"customer_name": "Demo FX Patient 02", "scheduled_time": "2026-12-14 10:00:00"}
+    ]
+    dumped = json.dumps(manifest)
+    assert "+1-876" not in dumped
+    assert "demo-fx-patient-02" not in dumped
+    monday = [s["start"] for s in manifest["free_slots"] if s["date"] == "2026-12-14"]
+    assert monday == ["14:00", "15:00", "16:00"]
 
 
 def test_each_team_has_overdue_and_on_time_split_per_definition(fx: Any) -> None:
@@ -520,7 +715,7 @@ def test_manifest_is_json_and_carries_no_contact_details_or_secrets(fx: Any) -> 
         "2026-12-07T10:00:00-05:00",
         users=[
             {
-                "email": "support.one@example.test",
+                "user": "support.one@example.test",
                 "present": True,
                 "enabled": True,
                 "roles": ["Agent"],
@@ -541,6 +736,28 @@ def test_manifest_is_json_and_carries_no_contact_details_or_secrets(fx: Any) -> 
     assert "@example.test" in dumped  # synthetic addresses only
 
 
+def test_failure_output_carries_the_type_name_only_never_the_message(
+    fx: Any, site: FakeSite, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "SECRET-MARKER-7f3a9c"
+
+    def leaky_step() -> None:
+        raise RuntimeError(f"api_secret={marker}")
+
+    fx.attempt("synthetic step", leaky_step)
+
+    def leaky_collect(*_args: Any) -> None:
+        raise RuntimeError(f"password={marker}")
+
+    monkeypatch.setattr(fx, "collect_manifest", leaky_collect)
+    assert fx.collect_or_record(NOW, DAYS) is None
+    fx.print_report(None)
+    out = capsys.readouterr().out
+    assert fx.FAILURES == ["synthetic step: RuntimeError", "manifest: RuntimeError"]
+    assert marker not in out
+    assert marker not in " ".join(fx.FAILURES)
+
+
 def test_writer_prints_the_manifest_marker_and_refresh_saves_it() -> None:
     fx_text = FIXTURES.read_text(encoding="utf-8")
     assert 'MANIFEST_MARK = "@@MANIFEST@@"' in fx_text
@@ -550,6 +767,68 @@ def test_writer_prints_the_manifest_marker_and_refresh_saves_it() -> None:
     assert "sed '/^@@MANIFEST@@/d; s/^/   /'" in SCRIPT_TEXT
     # grep exits 1 on no match and would abort under pipefail, so it must not be in that pipeline.
     assert "grep -v '^@@MANIFEST@@'" not in SCRIPT_TEXT
+
+
+def test_customer_is_chosen_by_weekday_not_by_window_position(fx: Any) -> None:
+    assert fx.customer_for(date(2026, 12, 14)) == fx.customer_for(
+        date(2026, 12, 21)
+    )  # both Mondays
+    assert fx.customer_for(date(2026, 12, 14))[0] == fx.CUSTOMERS[0]
+
+
+def test_sunday_run_then_monday_run_does_not_collide_on_the_10am_slot(
+    fx: Any, site: FakeSite
+) -> None:
+    sunday, monday = date(2026, 12, 6), date(2026, 12, 7)
+    fx.ensure_appointments(list(fx.weekdays_after(sunday)))
+    assert fx.FAILURES == []
+    first_run = {a["scheduled_time"]: a["customer_name"] for a in site.appointments}
+    assert len(first_run) == 10  # Dec 7 to 11 and Dec 14 to 18
+
+    fx.ensure_appointments(list(fx.weekdays_after(monday)))
+    assert fx.FAILURES == []  # no ERPNext capacity refusal on the rerun
+    stamps = [a["scheduled_time"] for a in site.appointments]
+    assert len(stamps) == len(set(stamps)) == 11  # one new appointment, on Dec 21
+    assert "2026-12-21 10:00:00" in stamps
+    for stamp, customer in first_run.items():
+        assert {a["scheduled_time"]: a["customer_name"] for a in site.appointments}[
+            stamp
+        ] == customer
+
+
+def test_rerun_on_the_same_day_adds_nothing(fx: Any, site: FakeSite) -> None:
+    days = list(fx.weekdays_after(date(2026, 12, 6)))
+    fx.ensure_appointments(days)
+    count = len(site.appointments)
+    fx.ensure_appointments(days)
+    assert len(site.appointments) == count
+    assert fx.FAILURES == []
+
+
+def test_open_fixture_booking_for_another_customer_counts_as_present(
+    fx: Any, site: FakeSite
+) -> None:
+    _open_appointment(
+        site,
+        "2026-12-14 10:00:00",
+        customer="Demo FX Patient 03",
+        email="demo-fx-patient-03@example.test",
+    )
+    fx.ensure_appointments([date(2026, 12, 14)])
+    assert len(site.appointments) == 1
+    assert fx.FAILURES == []
+
+
+def test_an_open_non_fixture_booking_at_the_slot_is_not_treated_as_present(
+    fx: Any, site: FakeSite
+) -> None:
+    _open_appointment(
+        site, "2026-12-14 10:00:00", customer="Real Patient", email="someone@clinic.test"
+    )
+    fx.ensure_appointments([date(2026, 12, 14)])
+    assert fx.FAILURES == [
+        "appointment 2026-12-14: RuntimeError"
+    ]  # refused by capacity, type name only
 
 
 def _posix_bash() -> str | None:

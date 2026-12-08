@@ -6,10 +6,11 @@ Refuses unless SITE is demo-clinic.localhost AND the demo reset marker is set (r
 
 Identity labels (orchestrator ruling 2026-12-08, IDENTITY-MAPPING-DECISION-2026-12-08.md; docs/08 steps 20c, 20d):
   SUP-A     nod-feasibility-sup@example.test   owner-created Nod test identity. NEVER created, changed or keyed here.
-                                               Membership only: if it exists and holds AI Team Supervisor, it is made
-                                               an HD Agent (if not already) and a member of Demo Support A. Otherwise
-                                               "SUP-A missing or wrong role: skipped" and the Nod map is marked not ready.
-                                               Its roles are never modified. It is the principal of every Nod map row.
+                                               Membership only: if it exists, is enabled and its non-automatic roles
+                                               are exactly {AI Team Supervisor}, it is added to Demo Support A. It
+                                               is NEVER given an HD Agent record. Otherwise "SUP-A missing or wrong
+                                               role: skipped" and the Nod map is marked not ready. Its roles are never
+                                               modified. It is the principal of every Nod map row.
   SUP-B     ai.supervisor@example.test         second own-team supervisor (AI Team Supervisor only, Demo Support A).
   SUP-OUT   ai.supervisor.b@example.test       out-of-team supervisor (AI Team Supervisor only, Demo Support B only).
   MIS       mis.mgr@example.test               owner-approved seed split user. Read only here, never created.
@@ -18,8 +19,13 @@ Identity labels (orchestrator ruling 2026-12-08, IDENTITY-MAPPING-DECISION-2026-
   ops.manager@example.test is a LEGACY refresh-fixture identity kept for postcheck.py. It is NOT used for Nod or MIS
   acceptance rows.
 
+Why no HD Agent for supervisors: inserting an HD Agent runs Helpdesk's controller, which adds the `Agent` role. The
+app's SEC-02d hook then clears that user's API key and secret, and the supervisor stops being a Nod-only principal.
+Nod scope (nod_access.own_teams) and the AI Team Queue use HD Team membership only. A restricted Nod principal is
+never a valid reassign target (management._assignee_eligible), so no supervisor needs an HD Agent.
+
 Creates:
-  AI Team Supervisor   ai.supervisor (SUP-B) and ai.supervisor.b (SUP-OUT): AI Team Supervisor ONLY, an HD Agent each.
+  AI Team Supervisor   ai.supervisor (SUP-B) and ai.supervisor.b (SUP-OUT): AI Team Supervisor ONLY, no HD Agent.
                        SUP-B is a member of Demo Support A; SUP-OUT of Demo Support B only. SUP-A is membership only.
   Second team          Demo Support B (support.three, support.four, SUP-OUT), plus demo-fx-out-of-team-1 on Team B.
   Legacy MIS identity  ops.manager: AI Operations Manager ONLY (legacy, see above; clinic.manager is separate).
@@ -27,15 +33,22 @@ Creates:
   Non-write manager    manager.nonwrite: Agent Manager plus a User Permission limiting it to Demo Support B, so it has
                        no write on the Team A target. This is the basis for the docs/08 20d wrong-actor case. The
                        basis is checked by Frappe's has_permission in postcheck, not assumed.
-  Staff                support.one and support.two: Agent, HD Agent, Demo Support A.
+  Staff                support.one to support.four: Agent, HD Agent, and team membership.
   Customers            Demo FX Patient 01 to 03 (Individual).
-  Appointments         one synthetic Appointment at 10:00 on every Jamaica weekday in the next 14 days.
+  Appointments         one synthetic Appointment at 10:00 on every Jamaica weekday in the next 14 days. The customer
+                       is chosen from the weekday, not from the window position, so a later run names the same
+                       customer for the same date. An open fixture appointment at that date and time counts as
+                       present, whichever customer it names.
   Due dates (A-10)     response_by / resolution_by set on every demo-fx ticket, relative to run time (DUE_HOURS).
-  Free slots (A-10)    no fixture appointment at FREE_SLOT_TIMES (14:00, 15:00, 16:00) on any weekday.
+  Free slots (A-10)    a candidate start (14:00, 15:00, 16:00) is free only when no open appointment starts less than
+                       one booking duration away from it (Appointment Booking Settings, 30 minutes when unset).
   Manifest (A-10)      one line on stdout: MANIFEST_MARK + JSON (users, teams, tickets with due state, appointments,
                        free slots, identities block, overdue definition, Nod test-ID map and its ready flag). No
                        secrets, no keys, no password fields, no contact details. refresh.sh saves it.
 Not created: API keys, anything in AI Automation Settings, any delivery or mail setting.
+
+Failure output: a failed step is recorded as its label and the exception TYPE NAME only. Exception messages are never
+printed, because they can carry values from the database or the request.
 
 Caveat (unchanged): an existing @example.test user is overwritten to the roles above when they differ.
 
@@ -58,12 +71,14 @@ SITE = os.environ.get("SITE", "")
 ALLOWED_SITE = "demo-clinic.localhost"
 TZ = ZoneInfo("America/Jamaica")
 PREFIX = "demo-fx-"
+EMAIL_PREFIX = "demo-fx-"  # synthetic customer e-mail addresses start with this
 TEAM_A = "Demo Support A"
 TEAM_B = "Demo Support B"
 SUP_ROLE = "AI Team Supervisor"
 SUP_A = "nod-feasibility-sup@example.test"  # SUP-A: owner-created, membership only (never in USERS)
 SUP_B = "ai.supervisor@example.test"  # SUP-B: second own-team supervisor (Demo Support A)
 SUP_OUT = "ai.supervisor.b@example.test"  # SUP-OUT: out-of-team supervisor (Demo Support B only)
+SUPERVISORS = {SUP_A, SUP_B, SUP_OUT}  # never an HD Agent
 MIS = "mis.mgr@example.test"  # MIS: created by the owner-approved seed split; read only here
 STAFF_1 = "demo-agent@example.test"  # STAFF-1: staff browser identity; read only here
 READBACK = "acc.readback@example.test"  # READBACK: read-back identity; read only here
@@ -73,9 +88,15 @@ LEGACY_NOTE = {
 }
 NONWRITE = "manager.nonwrite@example.test"
 APPT_TIME = "10:00:00"
+PHONE = "+1-876-555-0101"  # written to the appointment only; never into the manifest or stdout
 CUSTOMER_PREFIX = "Demo FX Patient"
 MANIFEST_MARK = "@@MANIFEST@@"
-MANIFEST_SCHEMA = 2
+MANIFEST_SCHEMA = 3
+DEFAULT_DURATION = (
+    30  # minutes, when Appointment Booking Settings has no usable appointment_duration
+)
+# Roles Frappe adds to a user itself, never granted by the fixtures. SUP-A's check ignores them.
+AUTOMATIC_ROLES = frozenset({"All", "Guest", "Desk User"})
 
 # (email, first, last, EXACT roles). These are synthetic fixture users only. SUP_A is deliberately absent.
 USERS = [
@@ -87,11 +108,18 @@ USERS = [
     ("manager.approver@example.test", "Manager", "Approver", ["Agent Manager"]),
     (NONWRITE, "Manager", "NonWrite", ["Agent Manager"]),
     ("kb.approver@example.test", "KB", "Approver", ["Agent Manager"]),
-    ("ops.manager@example.test", "Ops", "Manager", ["AI Operations Manager"]),  # legacy, see LEGACY_NOTE
-    (SUP_B, "AI", "Supervisor", ["AI Team Supervisor"]),
-    (SUP_OUT, "AI", "Supervisor B", ["AI Team Supervisor"]),
+    (
+        "ops.manager@example.test",
+        "Ops",
+        "Manager",
+        ["AI Operations Manager"],
+    ),  # legacy, see LEGACY_NOTE
+    (SUP_B, "AI", "Supervisor", [SUP_ROLE]),
+    (SUP_OUT, "AI", "Supervisor B", [SUP_ROLE]),
 ]
-HD_AGENT_ROLES = {"Agent", "AI Team Supervisor"}
+HD_AGENT_ROLES = {
+    "Agent"
+}  # plain staff only; a supervisor is refused by ensure_hd_agent whatever its roles
 TEAMS = {
     TEAM_A: ["support.one@example.test", "support.two@example.test", SUP_B],
     TEAM_B: ["support.three@example.test", "support.four@example.test", SUP_OUT],
@@ -101,7 +129,12 @@ TICKETS = [
     ("in-team-1", TEAM_A, "support.one@example.test", "in-team"),
     ("in-team-2", TEAM_A, "support.two@example.test", "in-team"),
     ("out-of-team-1", TEAM_B, "support.three@example.test", "out-of-team"),
-    ("out-of-team-2", TEAM_A, "support.three@example.test", "out-of-team"),  # Team B agent on a Team A ticket
+    (
+        "out-of-team-2",
+        TEAM_A,
+        "support.three@example.test",
+        "out-of-team",
+    ),  # Team B agent on a Team A ticket
     ("mgmt-target-1", TEAM_A, None, "management-proposal target"),
     ("mgmt-target-2", TEAM_B, None, "management-proposal target"),
     ("complaint-1", TEAM_B, "support.four@example.test", "complaint"),
@@ -118,8 +151,8 @@ DUE_HOURS = {
     "report-1": (-2, 48),  # response overdue only, Team A
 }
 DEFAULT_DUE_HOURS = (24, 72)  # on time
-# Free bookable slots: no fixture writes an Appointment at these start times on any weekday. The 10:00 appointment
-# (APPT_TIME) stays on every weekday, so the existing postcheck is unchanged.
+# Candidate free starts. A candidate is free only when no open appointment overlaps it (see free_slots). The 10:00
+# appointment (APPT_TIME) stays on every weekday, so the existing postcheck is unchanged.
 FREE_SLOT_TIMES = ["14:00:00", "15:00:00", "16:00:00"]
 # Nod test IDs (deploy plan, NOD-DEV-TEST-PLAN-TRIMMED.md) mapped to fixture names (subjects without PREFIX).
 NOD_TEST_MAP = [
@@ -174,11 +207,16 @@ CUSTOMERS = [f"{CUSTOMER_PREFIX} 01", f"{CUSTOMER_PREFIX} 02", f"{CUSTOMER_PREFI
 REPORT = []
 FAILURES = []
 TEAM_NAMES = {}
-NOD_STATE = {"ready": False}  # set True only by ensure_sup_a when SUP-A is usable; the manifest reports it
+NOD_STATE = {
+    "ready": False
+}  # set True only by ensure_sup_a when SUP-A is usable; the manifest reports it
 
 
 def attempt(label, fn, *args):
-    """Run one step inside a savepoint: a failure rolls back that step only and is recorded."""
+    """Run one step inside a savepoint: a failure rolls back that step only and is recorded.
+
+    Only the label and the exception TYPE NAME are recorded. The message is dropped on purpose.
+    """
     frappe.db.savepoint("fx_step")
     try:
         result = fn(*args)
@@ -186,15 +224,15 @@ def attempt(label, fn, *args):
             REPORT.append(f"{label}: {result}")
     except Exception as exc:
         frappe.db.rollback(save_point="fx_step")
-        FAILURES.append(f"{label}: {type(exc).__name__}: {str(exc)[:160]}")
+        FAILURES.append(f"{label}: {type(exc).__name__}")
 
 
-def ensure_user(email, first, last, roles):
+def ensure_user(user, first, last, roles):
     missing = [r for r in roles if not frappe.db.exists("Role", r)]
     if missing:
         raise RuntimeError(f"role(s) missing on this site: {missing}")
-    if frappe.db.exists("User", email):
-        doc = frappe.get_doc("User", email)
+    if frappe.db.exists("User", user):
+        doc = frappe.get_doc("User", user)
         if sorted(r.role for r in doc.roles) == sorted(roles):
             return None
         doc.set("roles", [{"role": r} for r in roles])
@@ -203,7 +241,7 @@ def ensure_user(email, first, last, roles):
     frappe.get_doc(
         {
             "doctype": "User",
-            "email": email,
+            "email": user,
             "first_name": first,
             "last_name": last,
             "enabled": 1,
@@ -215,68 +253,83 @@ def ensure_user(email, first, last, roles):
     return f"created with roles {roles}"
 
 
-def ensure_hd_agent(email):
-    if frappe.db.exists("HD Agent", {"user": email}):
+def user_roles(user):
+    if not frappe.db.exists("User", user):
+        return []
+    return sorted(
+        frappe.get_all("Has Role", filters={"parent": user, "parenttype": "User"}, pluck="role")
+    )
+
+
+def non_automatic_roles(user):
+    return {role for role in user_roles(user) if role not in AUTOMATIC_ROLES}
+
+
+def sup_a_usable(user):
+    """SUP-A is usable only when it exists, is enabled and its non-automatic roles are exactly {AI Team Supervisor}."""
+    if not frappe.db.exists("User", user) or not frappe.db.get_value("User", user, "enabled"):
+        return False
+    return non_automatic_roles(user) == {SUP_ROLE}
+
+
+def ensure_hd_agent(user):
+    """HD Agent for plain staff only. Refuses any AI Team Supervisor identity before the insert, because the Helpdesk
+    controller adds the Agent role on insert and SEC-02d then revokes that user's API key and secret."""
+    if user in SUPERVISORS or SUP_ROLE in user_roles(user):
+        raise RuntimeError("HD Agent refused: AI Team Supervisor identity")
+    if frappe.db.exists("HD Agent", {"user": user}):
         return None
     frappe.get_doc(
-        {"doctype": "HD Agent", "user": email, "agent_name": email.split("@")[0], "is_active": 1}
+        {"doctype": "HD Agent", "user": user, "agent_name": user.split("@")[0], "is_active": 1}
     ).insert(ignore_permissions=True)
     return "created"
 
 
-def user_roles(email):
-    if not frappe.db.exists("User", email):
-        return []
-    return sorted(frappe.get_all("Has Role", filters={"parent": email, "parenttype": "User"}, pluck="role"))
+def ensure_hd_agents():
+    for user, _first, _last, roles in USERS:
+        if HD_AGENT_ROLES & set(roles) and frappe.db.exists("User", user):
+            attempt(f"HD Agent {user}", ensure_hd_agent, user)
 
 
-def ensure_sup_a(email):
-    """SUP-A: membership only. Never creates the user and never changes its roles, keys or tokens.
+def ensure_sup_a(user):
+    """SUP-A: membership only. Never creates the user, never gives it an HD Agent, never changes its roles, keys
+    or tokens.
 
-    Usable when the user exists, is enabled and holds AI Team Supervisor. It is then made an HD Agent (if not already)
-    and a member of Demo Support A. Otherwise the step records a skip and the Nod map is marked not ready.
+    Usable when sup_a_usable() holds. It is then added to Demo Support A. Otherwise the step records a skip and the
+    Nod map is marked not ready.
     """
     NOD_STATE["ready"] = False
-    if SUP_ROLE not in user_roles(email):
+    if not frappe.db.exists("User", user) or non_automatic_roles(user) != {SUP_ROLE}:
         REPORT.append("SUP-A missing or wrong role: skipped")
         return None
-    if not frappe.db.get_value("User", email, "enabled"):
+    if not frappe.db.get_value("User", user, "enabled"):
         REPORT.append("SUP-A disabled: skipped")
         return None
-    if not frappe.db.exists("HD Agent", {"user": email}):
-        frappe.db.savepoint("sup_a_hd_agent")
-        try:
-            frappe.get_doc(
-                {"doctype": "HD Agent", "user": email, "agent_name": email.split("@")[0], "is_active": 1}
-            ).insert(ignore_permissions=True)
-        except Exception as exc:
-            frappe.db.rollback(save_point="sup_a_hd_agent")
-            REPORT.append(f"SUP-A HD Agent could not be created ({type(exc).__name__}): skipped")
-            return None
-        REPORT.append("SUP-A: HD Agent created")
     name = TEAM_NAMES.get(TEAM_A)
     if not name:
         raise RuntimeError(f"{TEAM_A} does not exist")
     doc = frappe.get_doc("HD Team", name)
-    if email not in {row.user for row in doc.users}:
-        doc.append("users", {"user": email})
+    if user not in {row.user for row in doc.users}:
+        doc.append("users", {"user": user})
         doc.save(ignore_permissions=True)
         REPORT.append(f"SUP-A: membership added to {TEAM_A}")
     NOD_STATE["ready"] = True
     return None
 
 
-def read_identity(email, titles):
+def read_identity(user, titles):
     """Read-only manifest row: existence, enabled, roles, HD Agent and team titles. Never a key, token or password."""
-    if not frappe.db.exists("User", email):
-        return {"email": email, "present": False}
-    team_names = frappe.get_all("HD Team Member", filters={"user": email, "parenttype": "HD Team"}, pluck="parent")
+    if not frappe.db.exists("User", user):
+        return {"user": user, "present": False}
+    team_names = frappe.get_all(
+        "HD Team Member", filters={"user": user, "parenttype": "HD Team"}, pluck="parent"
+    )
     return {
-        "email": email,
+        "user": user,
         "present": True,
-        "enabled": bool(frappe.db.get_value("User", email, "enabled")),
-        "roles": user_roles(email),
-        "hd_agent": bool(frappe.db.exists("HD Agent", {"user": email})),
+        "enabled": bool(frappe.db.get_value("User", user, "enabled")),
+        "roles": user_roles(user),
+        "hd_agent": bool(frappe.db.exists("HD Agent", {"user": user})),
         "teams": sorted(titles.get(name, name) for name in team_names),
     }
 
@@ -322,7 +375,9 @@ def ensure_ticket(subject, team, assignee, kind):
     if assignee:
         from frappe.desk.form.assign_to import add as assign_to_add
 
-        assign_to_add({"doctype": "HD Ticket", "name": doc.name, "assign_to": [assignee], "description": kind})
+        assign_to_add(
+            {"doctype": "HD Ticket", "name": doc.name, "assign_to": [assignee], "description": kind}
+        )
     return f"created ({kind})"
 
 
@@ -375,43 +430,93 @@ def ensure_user_permission(user, allow, for_value):
 def ensure_customer(name):
     if frappe.db.exists("Customer", name):
         return None
-    frappe.get_doc({"doctype": "Customer", "customer_name": name, "customer_type": "Individual"}).insert(
-        ignore_permissions=True
-    )
+    frappe.get_doc(
+        {"doctype": "Customer", "customer_name": name, "customer_type": "Individual"}
+    ).insert(ignore_permissions=True)
     return "created"
 
 
-def ensure_appointment(day, customer_name, email, phone):
+def customer_for(day):
+    """Deterministic per weekday, not per window position: the same date names the same customer on every run."""
+    number = day.weekday() % len(CUSTOMERS)
+    return CUSTOMERS[number], f"demo-fx-patient-{number + 1:02d}@example.test"
+
+
+def _is_fixture_booking(row):
+    return str(row.customer_name or "").startswith(CUSTOMER_PREFIX) or str(
+        row.customer_email or ""
+    ).startswith(EMAIL_PREFIX)
+
+
+def fixture_booking_at(scheduled):
+    """True when an OPEN synthetic appointment already holds this start, whichever customer it names."""
+    rows = frappe.get_all(
+        "Appointment",
+        filters={"scheduled_time": scheduled, "status": "Open"},
+        fields=["customer_name", "customer_email"],
+    )
+    return any(_is_fixture_booking(row) for row in rows)
+
+
+def ensure_appointment(day, customer_name, customer_email):
     scheduled = f"{day.isoformat()} {APPT_TIME}"
-    if frappe.db.exists("Appointment", {"customer_name": customer_name, "scheduled_time": scheduled}):
+    if fixture_booking_at(scheduled):
         return None
     frappe.get_doc(
         {
             "doctype": "Appointment",
             "customer_name": customer_name,
-            "customer_email": email,
-            "customer_phone_number": phone,
+            "customer_email": customer_email,
+            "customer_phone_number": PHONE,
             "scheduled_time": scheduled,
         }
     ).insert(ignore_permissions=True)
     return f"created {day.isoformat()}"
 
 
-def weekdays_next(n=14):
-    today = datetime.now(TZ).date()
+def ensure_appointments(days):
+    for day in days:
+        name, email = customer_for(day)
+        attempt(f"appointment {day.isoformat()}", ensure_appointment, day, name, email)
+
+
+def weekdays_after(today, n=14):
     for i in range(1, n + 1):
         day = today + timedelta(days=i)
         if day.weekday() < 5:
             yield day
 
 
-def free_slots(days, booked):
-    """Free candidate slots per day. booked: 'YYYY-MM-DD HH:MM:SS' strings that already hold an Appointment."""
+def booking_duration():
+    """appointment_duration (minutes) from Appointment Booking Settings; DEFAULT_DURATION when unset or unreadable."""
+    try:
+        value = int(
+            frappe.db.get_single_value("Appointment Booking Settings", "appointment_duration") or 0
+        )
+    except Exception:
+        value = 0
+    return value if value > 0 else DEFAULT_DURATION
+
+
+def free_slots(days, booked, duration=DEFAULT_DURATION):
+    """Free candidate starts per day.
+
+    booked: 'YYYY-MM-DD HH:MM:SS' starts of OPEN appointments; each holds `duration` minutes. A candidate of the same
+    length is free only when no open appointment overlaps it, i.e. none starts less than `duration` minutes before
+    or after it. A 13:45 appointment therefore blocks the 14:00 candidate.
+    """
+    length = timedelta(minutes=duration)
+    starts = [datetime.fromisoformat(str(value)) for value in booked]
     slots = []
     for day in days:
         for start in FREE_SLOT_TIMES:
-            if f"{day.isoformat()} {start}" not in booked:
-                slots.append({"date": day.isoformat(), "start": start[:5]})
+            candidate = datetime.fromisoformat(f"{day.isoformat()} {start}")
+            if any(
+                candidate < booked_start + length and booked_start < candidate + length
+                for booked_start in starts
+            ):
+                continue
+            slots.append({"date": day.isoformat(), "start": start[:5]})
     return slots
 
 
@@ -452,7 +557,9 @@ def build_manifest(
         }
     overdue_ids = {
         "overdue_resolution": sorted(t["id"] for t in tickets if t["due_state"] == "overdue"),
-        "overdue_response": sorted(t["id"] for t in tickets if t["due_state"] == "response_overdue"),
+        "overdue_response": sorted(
+            t["id"] for t in tickets if t["due_state"] == "response_overdue"
+        ),
     }
     return {
         "schema": MANIFEST_SCHEMA,
@@ -480,22 +587,22 @@ def collect_manifest(now, days):
     """Reads back what is in the database after the writes (the manifest reports stored state, not intentions)."""
     titles = {name: title for title, name in TEAM_NAMES.items()}
     users = []
-    for email, _first, _last, _roles in USERS:
-        if not frappe.db.exists("User", email):
-            users.append({"email": email, "present": False})
+    for user, _first, _last, _roles in USERS:
+        if not frappe.db.exists("User", user):
+            users.append({"user": user, "present": False})
             continue
         row = {
-            "email": email,
+            "user": user,
             "present": True,
-            "enabled": bool(frappe.db.get_value("User", email, "enabled")),
-            "roles": user_roles(email),
+            "enabled": bool(frappe.db.get_value("User", user, "enabled")),
+            "roles": user_roles(user),
         }
-        if email in LEGACY_NOTE:
-            row["note"] = LEGACY_NOTE[email]
+        if user in LEGACY_NOTE:
+            row["note"] = LEGACY_NOTE[user]
         users.append(row)
     identities = {
-        label: read_identity(email, titles)
-        for label, email in (
+        label: read_identity(user, titles)
+        for label, user in (
             ("SUP-A", SUP_A),
             ("SUP-B", SUP_B),
             ("SUP-OUT", SUP_OUT),
@@ -506,9 +613,13 @@ def collect_manifest(now, days):
     }
     teams = []
     for title, name in sorted(TEAM_NAMES.items()):
-        members = frappe.get_all("HD Team Member", filters={"parent": name, "parenttype": "HD Team"}, pluck="user")
+        members = frappe.get_all(
+            "HD Team Member", filters={"parent": name, "parenttype": "HD Team"}, pluck="user"
+        )
         teams.append({"team": title, "members": sorted(members)})
-    known = {f"{PREFIX}{subject}": (subject, team, kind) for subject, team, _assignee, kind in TICKETS}
+    known = {
+        f"{PREFIX}{subject}": (subject, team, kind) for subject, team, _assignee, kind in TICKETS
+    }
     tickets = []
     for row in frappe.get_all(
         "HD Ticket",
@@ -537,7 +648,9 @@ def collect_manifest(now, days):
             }
         )
     permissions = frappe.get_all(
-        "User Permission", filters={"user": NONWRITE, "allow": "HD Team"}, fields=["user", "allow", "for_value"]
+        "User Permission",
+        filters={"user": NONWRITE, "allow": "HD Team"},
+        fields=["user", "allow", "for_value"],
     )
     appointments = []
     if days:
@@ -545,27 +658,37 @@ def collect_manifest(now, days):
             "Appointment",
             filters={
                 "customer_name": ["like", f"{CUSTOMER_PREFIX}%"],
-                "scheduled_time": ["between", [f"{days[0].isoformat()} 00:00:00", f"{days[-1].isoformat()} 23:59:59"]],
+                "scheduled_time": [
+                    "between",
+                    [f"{days[0].isoformat()} 00:00:00", f"{days[-1].isoformat()} 23:59:59"],
+                ],
             },
             fields=["customer_name", "scheduled_time"],
             order_by="scheduled_time asc",
         ):
-            appointments.append({"customer_name": row.customer_name, "scheduled_time": _text(row.scheduled_time)})
-    booked = set()
-    for day in days:
-        booked.update(
-            _text(value)
-            for value in frappe.get_all(
-                "Appointment",
-                filters={"scheduled_time": ["between", [f"{day.isoformat()} 00:00:00", f"{day.isoformat()} 23:59:59"]]},
-                pluck="scheduled_time",
+            appointments.append(
+                {"customer_name": row.customer_name, "scheduled_time": _text(row.scheduled_time)}
             )
+    booked = []
+    if days:
+        booked = frappe.get_all(
+            "Appointment",
+            filters={
+                "status": "Open",
+                "scheduled_time": [
+                    "between",
+                    [f"{days[0].isoformat()} 00:00:00", f"{days[-1].isoformat()} 23:59:59"],
+                ],
+            },
+            pluck="scheduled_time",
         )
-    slots = free_slots(days, booked)
+    slots = free_slots(days, [_text(value) for value in booked], booking_duration())
     customers = [name for name in CUSTOMERS if frappe.db.exists("Customer", name)]
     for day in days:
         if not any(slot["date"] == day.isoformat() for slot in slots):
-            FAILURES.append(f"free slot: no free bookable slot on {day.isoformat()} (all of {FREE_SLOT_TIMES} booked)")
+            FAILURES.append(f"free slot: no free bookable slot on {day.isoformat()}")
+    # Nod ready only when SUP-A is usable after the run, not merely when it was usable during the membership step.
+    nod_ready = NOD_STATE["ready"] and sup_a_usable(SUP_A)
     return build_manifest(
         now.replace(tzinfo=TZ).isoformat() if now.tzinfo is None else now.isoformat(),
         users,
@@ -576,8 +699,61 @@ def collect_manifest(now, days):
         slots,
         customers,
         identities=identities,
-        nod_ready=NOD_STATE["ready"],
+        nod_ready=nod_ready,
     )
+
+
+def collect_or_record(now, days):
+    """The manifest, or None with the failure recorded by type name only."""
+    try:
+        return collect_manifest(now, days)
+    except Exception as exc:
+        FAILURES.append(f"manifest: {type(exc).__name__}")
+        return None
+
+
+def print_report(manifest):
+    """Stdout: step labels and counts, the one manifest line, then failure labels. No exception message is printed."""
+    print("fixtures report (names and counts only):")
+    for line in REPORT or ["nothing to do (already present)"]:
+        print(" -", line)
+    if manifest is not None:
+        # One line, saved by refresh.sh as fixtures-manifest.json. Contains no secrets and no contact details.
+        print(MANIFEST_MARK + json.dumps(manifest, sort_keys=True))
+    if FAILURES:
+        print("FAILED steps:")
+        for line in FAILURES:
+            print(" !", line)
+
+
+def ensure_users():
+    for user, first, last, roles in USERS:
+        attempt(f"user {user}", ensure_user, user, first, last, roles)
+
+
+def ensure_teams():
+    for title, members in TEAMS.items():
+        attempt(f"team {title}", ensure_team, title, members)
+
+
+def ensure_tickets(now):
+    for subject, team, assignee, kind in TICKETS:
+        attempt(f"ticket {PREFIX}{subject}", ensure_ticket, subject, team, assignee, kind)
+    for subject, _team, _assignee, _kind in TICKETS:
+        attempt(f"due dates {PREFIX}{subject}", ensure_due_dates, subject, now)
+
+
+def ensure_nonwrite_permission():
+    if TEAM_NAMES.get(TEAM_B):
+        attempt(
+            f"user permission {NONWRITE}",
+            ensure_user_permission,
+            NONWRITE,
+            "HD Team",
+            TEAM_NAMES[TEAM_B],
+        )
+    else:
+        FAILURES.append(f"user permission {NONWRITE}: {TEAM_B} does not exist")
 
 
 def main():
@@ -589,53 +765,37 @@ def main():
     if conf.get("ai_call_center_site_marker") != "demo" or ALLOWED_SITE not in (
         conf.get("ai_call_center_reset_allowed_sites") or []
     ):
-        raise SystemExit("refusing: demo marker not set; run refresh.sh <SHA> --set-reset-keys first")
+        raise SystemExit(
+            "refusing: demo marker not set; run refresh.sh <SHA> --set-reset-keys first"
+        )
     frappe.flags.mute_emails = True
     now = datetime.now(TZ).replace(tzinfo=None)
-    days = list(weekdays_next(14))
+    days = list(weekdays_after(now.date()))
 
-    for email, first, last, roles in USERS:
-        attempt(f"user {email}", ensure_user, email, first, last, roles)
-    for email, _first, _last, roles in USERS:
-        if HD_AGENT_ROLES & set(roles) and frappe.db.exists("User", email):
-            attempt(f"HD Agent {email}", ensure_hd_agent, email)
-    for title, members in TEAMS.items():
-        attempt(f"team {title}", ensure_team, title, members)
-    attempt("SUP-A membership", ensure_sup_a, SUP_A)  # membership only; a skip is reported, not a failure
-    for subject, team, assignee, kind in TICKETS:
-        attempt(f"ticket {PREFIX}{subject}", ensure_ticket, subject, team, assignee, kind)
-    for subject, _team, _assignee, _kind in TICKETS:
-        attempt(f"due dates {PREFIX}{subject}", ensure_due_dates, subject, now)
-    if TEAM_NAMES.get(TEAM_B):
-        attempt(f"user permission {NONWRITE}", ensure_user_permission, NONWRITE, "HD Team", TEAM_NAMES[TEAM_B])
-    else:
-        FAILURES.append(f"user permission {NONWRITE}: {TEAM_B} does not exist")
+    ensure_users()
+    ensure_hd_agents()
+    ensure_teams()
+    attempt(
+        "SUP-A membership", ensure_sup_a, SUP_A
+    )  # membership only; a skip is reported, not a failure
+    ensure_tickets(now)
+    ensure_nonwrite_permission()
     for name in CUSTOMERS:
         attempt(f"customer {name}", ensure_customer, name)
-    for index, day in enumerate(days):
-        number = index % len(CUSTOMERS)
-        name = CUSTOMERS[number]
-        email = f"demo-fx-patient-{number + 1:02d}@example.test"
-        attempt(f"appointment {day.isoformat()}", ensure_appointment, day, name, email, "+1-876-555-0101")
+    ensure_appointments(days)
 
     frappe.db.commit()
-    manifest = None
-    try:
-        manifest = collect_manifest(now, days)
-    except Exception as exc:
-        FAILURES.append(f"manifest: {type(exc).__name__}: {str(exc)[:160]}")
-    print("fixtures report (names and counts only):")
-    for line in REPORT or ["nothing to do (already present)"]:
-        print(" -", line)
-    if manifest is not None:
-        # One line, saved by refresh.sh as fixtures-manifest.json. Contains no secrets and no contact details.
-        print(MANIFEST_MARK + json.dumps(manifest, sort_keys=True))
+    print_report(collect_or_record(now, days))
     if FAILURES:
-        print("FAILED steps:")
-        for line in FAILURES:
-            print(" !", line)
         raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        # An unexpected error outside a recorded step. The message is not printed; the type name is enough to find it.
+        print(f"fixtures aborted: {type(exc).__name__}")
+        raise SystemExit(1)
