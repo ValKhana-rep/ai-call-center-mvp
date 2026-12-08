@@ -1672,7 +1672,7 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 				try:
 					report = self.report(sup, QUEUE, OPEN)
 					self.assertEqual(report.status, 403, report.body)
-					self.assertNotIn(ticket["name"], json.dumps(report.body, default=str))
+					self.assertEqual(count_name_leaks(report.body, ticket["name"]), 0, report.body)
 					response, _ = self.detail(sup, ticket["name"], f"x07-up-{allow}")
 					self.assertNotFound(response)
 					self.assertNoLeak(response, ticket, subject=True)
@@ -1720,7 +1720,7 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 				self.assertEqual([(r.result_code, r.reason) for r in rows], [("forbidden", "ai_service_role_refused")])
 				report = self.report(principal, QUEUE, OPEN)
 				self.assertEqual(report.status, 403, report.body)
-				self.assertNotIn(ticket["name"], json.dumps(report.body, default=str))
+				self.assertEqual(count_name_leaks(report.body, ticket["name"]), 0, report.body)
 				# in-process: the reason of the explicit refusal, and the queue's own guard refusing the same caller
 				from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
 
@@ -1799,7 +1799,20 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		with self.assertRaises(frappe.PermissionError):
 			ai_team_queue.queue_rows(sup.user, dict(OPEN))
 		report = self.report(sup, QUEUE, OPEN)
-		self.assertNotIn(ticket["name"], json.dumps(report.body, default=str))
+		# refused, and the refusal carries no result rows
+		self.assertEqual(report.status, 403, report.body)
+		self.assertFalse(
+			isinstance(report.body, dict)
+			and isinstance(report.body.get("message"), dict)
+			and "result" in report.body["message"],
+			report.body,
+		)
+		# the ticket's unique random strings, never its name: a 4-digit name also matches inside the random
+		# hex __frappe_exc_id of the 403 body (flaky); count_name_leaks ignores that hex
+		text = json.dumps(report.body, default=str)
+		for needle in (ticket["raised_by"], ticket["secret"], ticket["subject"]):
+			self.assertNotIn(needle, text)
+		self.assertEqual(count_name_leaks(report.body, ticket["name"]), 0, report.body)
 		response, _ = self.detail(sup, ticket["name"], "x07-owner-only")
 		self.assertNotFound(response)
 		self.assertNoLeak(response, ticket, subject=True)
