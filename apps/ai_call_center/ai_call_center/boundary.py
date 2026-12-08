@@ -91,8 +91,12 @@ MCP_PATH = "/api/v2/mcp"  # Frappe v16.56.0 native MCP endpoint (frappe.api.v2 u
 MCP_CALL_TOOL = "call_method"  # frappe.mcp.tools.methods.CALL_METHOD: dispatches a whitelisted method
 # Our override_whitelisted_methods targets (hooks.py): native Desk methods, not covered AI methods.
 DESK_GUARD_PREFIX = "ai_call_center.desk_guard."
-# SEC-02d bulk User Permission wrappers (staff_sessions.WRAPPED): native methods, not AI methods.
-NATIVE_WRAPPER_PREFIXES = (DESK_GUARD_PREFIX, "ai_call_center.staff_sessions.")
+# SEC-02d bulk User Permission wrappers (staff_sessions.WRAPPED) and the setup wizard guards (setup_guard.GUARDED,
+# docs/12 §1.11): native methods, not AI methods. Without the setup guard prefix a Frappe setup wizard call
+# classified as an AI endpoint (its override target starts with the app prefix) and was answered 404
+# route_alias_rejected for every caller, Administrator included, before the wrapper could run.
+SETUP_GUARD_PREFIX = "ai_call_center.setup_guard."
+NATIVE_WRAPPER_PREFIXES = (DESK_GUARD_PREFIX, "ai_call_center.staff_sessions.", SETUP_GUARD_PREFIX)
 RESOURCE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)(?:/([^/]+))?/?.*")
 V2_DOCUMENT_PATH_RE = re.compile(r"/api/v2/(?:document|doctype)/([^/]+)(?:/([^/]+))?/?.*")
 # Native writes/reads on these DocTypes that Frappe's permission layer denies are audited (P9, OC-10).
@@ -486,8 +490,9 @@ def classify(path: str, form_dict: Any) -> AIRequest | None:
 	if not (target.startswith(APP_PREFIX) or effective.startswith(APP_PREFIX)):
 		return None
 	if effective.startswith(NATIVE_WRAPPER_PREFIXES):
-		# Our Desk metadata guards (desk_guard) and SEC-02d wrappers (staff_sessions), reached by native path, override or own name on any
-		# route (incl. MCP call_method): not AI methods; they refuse/audit protected targets themselves.
+		# Our Desk metadata guards (desk_guard), SEC-02d wrappers (staff_sessions) and setup wizard guards (setup_guard),
+		# reached by native path, override or own name on any route (incl. MCP call_method): not AI methods; they
+		# refuse/audit protected targets themselves (a setup guard checks Administrator itself).
 		return None
 	return AIRequest(
 		method=target,

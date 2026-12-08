@@ -20,8 +20,12 @@ import frappe
 from frappe.desk.page.setup_wizard import setup_wizard
 
 from ai_call_center import hooks, setup_guard
-from ai_call_center.tests.support import error_type, http, unique
+from ai_call_center.boundary import AI_AUTOMATION, AI_RECEPTIONIST, AI_TRUSTED_RUNTIME
+from ai_call_center.tests.support import Principal, error_type, http, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
+from ai_call_center.tests.test_nod_mcp_allowlist import NodMcpCase, call_method
+
+ACCEPT = {"Accept": "application/json"}  # the root POST / cmd route answers errors as JSON only with this header
 
 
 class Spy:
@@ -56,12 +60,21 @@ def payloads(email: str) -> dict[str, dict[str, Any]]:
 
 
 def routes(native: str, payload: dict[str, Any]) -> tuple[tuple[str, str, dict[str, Any]], ...]:
-	"""Every transport a request can reach a whitelisted method by."""
+	"""Every transport a request can reach a whitelisted method by (``/api/v1/method`` is ``/api/method``)."""
 	return (
 		("POST", f"/api/method/{native}", {"data": payload}),
+		("POST", f"/api/v1/method/{native}", {"data": payload}),
 		("POST", f"/api/v2/method/{native}", {"data": payload}),
 		("POST", "/", {"data": {"cmd": native, **payload}}),
 	)
+
+
+def returned(path: str, response: Any) -> Any:
+	"""The successful return value of a call: Frappe's v2 transport answers under ``data``, v1 and the ``cmd``
+	route under ``message``."""
+	if path.startswith("/api/v2/"):
+		return response.body.get("data") if isinstance(response.body, dict) else None
+	return response.message
 
 
 class SetupWizardGuardTest(BoundaryTestCase):
@@ -111,7 +124,7 @@ class SetupWizardGuardTest(BoundaryTestCase):
 					spy = Spy(name)
 					before = self.state()
 					with patch.object(setup_wizard, name, spy):
-						response = http(method, path, headers=principal.auth, **kwargs)
+						response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
 					label = (principal.user, method, path, name)
 					self.assertEqual(response.status, 403, (label, response.body))
 					self.assertEqual(error_type(response.body), "PermissionError", (label, response.body))
@@ -135,9 +148,10 @@ class SetupWizardGuardTest(BoundaryTestCase):
 					response = http(method, path, headers=admin, **kwargs)
 				label = (method, path, name)
 				self.assertEqual(response.status, 200, (label, response.body))
-				self.assertEqual(response.message, {"stub": name}, label)
+				self.assertEqual(returned(path, response), {"stub": name}, label)
 				self.assertEqual(len(spy.calls), 1, label)
-				self.assertTrue(set(self.payloads[name]) <= set(spy.calls[0]), label)
+				for key, value in self.payloads[name].items():  # the native function got the caller's values
+					self.assertEqual(spy.calls[0].get(key), value, (label, key))
 
 	def test_in_process_call_by_a_non_administrator_is_refused(self) -> None:
 		"""Server code and tests that call the guard by its own dotted name get the same refusal."""
@@ -157,4 +171,52 @@ class SetupWizardGuardTest(BoundaryTestCase):
 				frappe.call("ai_call_center.setup_guard.setup_complete", args="{}"),
 				{"stub": "setup_complete"},
 			)
+		self.assertEqual(len(spy.calls), 1)
+
+	def test_ai_service_role_holders_are_declined_before_the_guard(self) -> None:
+		"""``boundary.decline_non_app_request`` runs first on every transport, so an AI service role holder never
+		reaches the wrapper (the guard is not a covered AI method either): refused 403, nothing runs, nothing changes."""
+		for label, role in (("wizrec", AI_RECEPTIONIST), ("wizaut", AI_AUTOMATION), ("wiztrt", AI_TRUSTED_RUNTIME)):
+			principal = self.residue.user(label, [role])
+			for name in self.payloads:
+				for method, path, kwargs in routes(self.native[name], self.payloads[name]):
+					spy = Spy(name)
+					before = self.state()
+					with patch.object(setup_wizard, name, spy):
+						response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
+					who = (role, method, path, name)
+					self.assertEqual(response.status, 403, (who, response.body))
+					self.assertEqual(error_type(response.body), "PermissionError", (who, response.body))
+					self.assertEqual(spy.calls, [], who)
+					self.assertEqual(self.state(), before, who)
+
+
+class SetupWizardMcpTest(NodMcpCase):
+	"""``call_method`` over Frappe's MCP endpoint (``/api/v2/mcp``), the transport the Nod MCP tests use."""
+
+	def test_mcp_call_method_reaches_the_guard_for_a_non_administrator_only(self) -> None:
+		"""A Nod record holder never reaches the wrapper: the Nod MCP gate refuses a target outside its allowlist
+		first (``target_not_allowed``, audited). Any other logged-in user does: the wrapper refuses it as a tool error
+		and nothing runs. Administrator reaches the original function."""
+		target = f"{setup_wizard.__name__}.setup_complete"
+		email = f"{unique('wizmcp')}@example.test"
+		body = call_method(target, payloads(email)["setup_complete"])
+		spy = Spy("setup_complete")
+		with patch.object(setup_wizard, "setup_complete", spy):
+			nod = self.manager("wizmcp-nod")
+			response, corr = self.mcp(self.bearer(nod), body)
+			self.assertEqual(self.envelope(response)["reason"], "target_not_allowed")
+			self.refusal_row(corr, actor=nod.user, reason="target_not_allowed")
+			self.assertEqual(spy.calls, [])
+
+			system = self.residue.user("wizmcp-sys", ["System Manager"])
+			response, _ = self.mcp(self.bearer(system), body)
+			self.assertEqual(response.status, 200, response.body)
+			self.assertTrue(response.body["result"]["isError"], response.body)
+			self.assertEqual(spy.calls, [])
+			self.assertFalse(frappe.db.exists("User", email))
+
+			response, _ = self.mcp(self.bearer(Principal(user="Administrator")), body)
+			self.assertFalse(response.body["result"].get("isError"), response.body)
+			self.assertIn("setup_complete", json.dumps(response.body))
 		self.assertEqual(len(spy.calls), 1)

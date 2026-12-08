@@ -10,7 +10,13 @@ Each guarded method is replaced through the native ``override_whitelisted_method
 wrapper that refuses every session user except ``Administrator`` (HTTP 403, ``frappe.PermissionError``) and
 otherwise delegates unchanged (same arguments, same HTTP verbs, same result). Frappe resolves the override
 from the dotted ``cmd`` string before dispatch (``handler.execute_cmd``, and ``api.v2.handle_rpc_call``), so
-``/api/method``, ``/api/v2/method`` and ``POST /`` with a body ``cmd`` are all covered.
+``/api/method`` (and ``/api/v1/method``), ``/api/v2/method``, ``POST /`` with a body ``cmd`` and the MCP
+``call_method`` tool on ``/api/v2/mcp`` are all covered. ``boundary.classify`` treats these overrides as native
+(``NATIVE_WRAPPER_PREFIXES``), so the AI boundary does not answer them as AI endpoints.
+
+Residual (Frappe upstream): ``frappe.handler.upload_file`` resolves its ``method`` with ``get_attr`` without the
+override map and calls it with no arguments, so only the zero-argument ``load_user_details`` can run that way; its
+exposure depends on whether the signup data is still cached (the function has no setup-completion check).
 
 Guarded: the two writers (``setup_complete``, ``initialize_system_settings_and_user``), ``load_messages`` (writes
 the global default language and commits) and ``load_user_details`` (returns the cached signup name and e-mail of a

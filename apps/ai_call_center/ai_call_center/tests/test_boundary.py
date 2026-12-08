@@ -11,7 +11,7 @@ import frappe
 from frappe.core.doctype.user.user import generate_keys
 from frappe.tests.utils import FrappeTestCase
 
-from ai_call_center import boundary, desk_guard, journal, staff_sessions
+from ai_call_center import boundary, desk_guard, journal, setup_guard, staff_sessions
 from ai_call_center.api import (  # operations: registers get_operation
 	automation,
 	kb,
@@ -702,10 +702,10 @@ class TestRouteAliases(BoundaryTestCase):
 		self.assertEqual(
 			(ticket.KIND_ASSIGN, ticket.EVENTS_ASSIGN), ("ticket.assign_ticket", ("ticket.assigned",))
 		)
-		# The only other whitelisted app functions are the Desk metadata guards (S3) and the SEC-02d
-		# bulk User Permission wrappers: exactly the override_whitelisted_methods targets, never
-		# classified as AI methods on their native paths.
-		wrapped = {**desk_guard.GUARDED, **staff_sessions.WRAPPED}
+		# The only other whitelisted app functions are the Desk metadata guards (S3), the SEC-02d
+		# bulk User Permission wrappers and the setup wizard guards (docs/12 §1.11): exactly the
+		# override_whitelisted_methods targets, never classified as AI methods on their native paths.
+		wrapped = {**desk_guard.GUARDED, **staff_sessions.WRAPPED, **setup_guard.GUARDED}
 		guards = set(wrapped.values())
 		self.assertEqual(
 			frappe.get_hooks("override_whitelisted_methods", app_name="ai_call_center"),
