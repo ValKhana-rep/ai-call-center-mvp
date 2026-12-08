@@ -65,7 +65,20 @@ after_request = ["ai_call_center.boundary.after_request"]
 # G3: the Desk notification counter for Event calls the native get_events in Python (not interceptable by name).
 notification_config = "ai_call_center.desk_guard.get_notification_config"
 
+# Setup wizard guard (Frappe upstream gap, docs/12 §1.10): the setup wizard's whitelisted writers and the signup
+# reader are refused for every session user except Administrator, on every transport. Must equal
+# ai_call_center.setup_guard.GUARDED (asserted by the test suite).
 override_whitelisted_methods = {
+	"frappe.desk.page.setup_wizard.setup_wizard.setup_complete": (
+		"ai_call_center.setup_guard.setup_complete"
+	),
+	"frappe.desk.page.setup_wizard.setup_wizard.initialize_system_settings_and_user": (
+		"ai_call_center.setup_guard.initialize_system_settings_and_user"
+	),
+	"frappe.desk.page.setup_wizard.setup_wizard.load_messages": "ai_call_center.setup_guard.load_messages",
+	"frappe.desk.page.setup_wizard.setup_wizard.load_user_details": (
+		"ai_call_center.setup_guard.load_user_details"
+	),
 	"frappe.desk.like.toggle_like": "ai_call_center.desk_guard.toggle_like",
 	"frappe.desk.doctype.tag.tag.add_tag": "ai_call_center.desk_guard.add_tag",
 	"frappe.desk.doctype.tag.tag.add_tags": "ai_call_center.desk_guard.add_tags",
