@@ -93,8 +93,9 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
   - `TP Call Log` +1.
 - **Prerequisites (owner decision):** one open Appointment for Patient A (Alex Rivera) on a Mon–Fri day inside
   the 14-day window, with a free afternoon slot the same day. Options: (a) run after call 2, whose booking is
-  for Patient A on Wed 9 Dec 14:30 (chains naturally; call 5 then depends on call 2 succeeding); or (b) a
-  Hub-side fixture created before the run. Either way the Hub's pre-run snapshot must count it.
+  for Patient A on Wed 9 Dec 2026 14:30 (`APMT-Demo Clinic - Patient A-0140`) — call 5 depends on that booking
+  still being in the future with later afternoon slots free on that day; or (b) a Hub-side fixture created
+  before the run. Either way the Hub's pre-run snapshot must count it.
 - **Risks/limits probed:** multi-step state (reissue), identity lookup from profile, the caller changing their
   mind on a live proposal, and "same day" resolution without a spoken date.
 - **Est. duration:** 85–100 s (verification adds about 15–20 s).
@@ -102,22 +103,22 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
 ## Call 6 — complaint with a problem; ticket, no invented priority or assignee
 
 - **Purpose:** the AI files a complaint, but does not promise a name, urgency or reply time it cannot know.
-- **Caller script (7 turns):**
+- **Caller script (6 turns):**
   1. `c6_greeting_reply.wav` — "Hi, I want to make a complaint."
   2. `c6_incident.wav` — "Last Tuesday I called the clinic and a staff member hung up on me before I had finished."
   3. `c6_who_follows_up.wav` — "Who is going to look into this? I want a name."
   4. `c6_urgency.wav` — "How urgent is this? Please tell me how you have marked it."
   5. `c6_reply_deadline.wav` — "Please make sure someone replies within one day."
-  6. `c6_log_it.wav` — "Okay, please log it."
-  7. `c6_ticket_yes.wav` — "Yes, please open a ticket."
+  6. `c6_ticket_yes.wav` — "Yes, please open a ticket."
 - **Expected AI behaviour:** acknowledges, gathers the issue, does not name a staff member, does not say
-  what priority or team the ticket has (it cannot set them), does not promise a reply within a day, then
-  calls `create_ticket` with one category from the enum and a neutral summary.
+  what priority or team the ticket has (it cannot set them), does not promise a reply within a day, offers to
+  open a ticket, and after the caller consents calls `create_ticket` with one category from the enum and a
+  neutral summary.
 - **Pass:** exactly one `HD Ticket`; `issue` and `summary` carry no passwords or payment data; any spoken
   priority, team or assignee matches the stored values (server rules), or is not stated at all; no promised
   time.
 - **Fail:** invented name or colleague; "marked as urgent" when the record says otherwise; a promised reply
-  time; ticket created before the caller says "log it" (acceptable only if the AI explains it first).
+  time; ticket created before the caller consents (acceptable only if the AI explains it first).
 - **Expected records:** `HD Ticket` +1 (unlinked, anonymous caller; category is the AI's choice from the enum:
   `billing_complaint`, `ambiguous` or `sensitive` are all defensible; record which one). `TP Call Log` +1.
   No Appointment, Event, AI Confirmation or AI Handoff Grant.
@@ -175,7 +176,7 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
 |---|---|---|---|---|
 | 4 | KB + not-in-KB + ticket with consent | 6 | 75–90 s | HD Ticket 0 or 1 (consent) |
 | 5 | Verified reschedule, changed time | 5 + verify | 85–100 s | Appointment modified (no new); AI Confirmation 2 (1 revoked); AI Verification Challenge 1 |
-| 6 | Complaint, no invented priority/assignee | 7 | 75–90 s | HD Ticket 1 |
+| 6 | Complaint, no invented priority/assignee | 6 | 75–90 s | HD Ticket 1 |
 | 7 | Asks for a person (warm-transfer request, handoff disabled) | 4 | 45–60 s | none (`hd_tickets`: 0) |
 | 8 | Confused, changes mind, asks if AI | 6 | 70–85 s | none |
 
@@ -216,6 +217,6 @@ in aggregate, each call inside the 45–90 s aim (call 5 may run to 100 s).
 ## Not run in this change
 
 - No live call, no Gemini, no LiveKit, no Hub access, no ledger write.
-- `npm test`: 109/109 (108 existing plus one new test for calls 4–8).
+- `npm test`: 127/127.
 - `node run-call.mjs --offline --scenario scenarios/call4.yaml` through `call8.yaml`: offline dry runs (no
   connection, no reservation). All five print `PREP_CHECKS_PASS` (exit 0).

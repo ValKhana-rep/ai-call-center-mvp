@@ -24,6 +24,19 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(voice): exclude benign receptionist.usage telemetry from stop rules and persist remote audio before stop-rule browser close
+
+- `agent/tests/voice/harness/lib/stoprules.mjs`: `stopRuleForLine` now excludes `receptionist.usage` `call usage:` telemetry lines when `errors=none` (checked after `stop_reason=`, so an explicit `stop_reason` or non-`none` `errors=` still gets evaluated), and `model_access` uses `(?<!=)unavailable` so `key=unavailable` telemetry fields (such as `e2e_latency_mean_s=unavailable`, `cost_usd=unavailable`, `allowance_remaining=unavailable`) never trigger a false-positive `model_access` stop while real model-access errors still stop; `waitForCallLog` now accepts `shouldStop` to exit early if a stop rule fires during the post-hangup wait.
+- `agent/tests/voice/harness/lib/teardown.mjs` & `run-call.mjs`: extracted `collectRemoteTracks` and `createRemoteAudioSaver` so `onStop`, normal teardown, and `finally` all persist recorded remote audio (`audio/remote-track-N.webm`) idempotently before `browser.close()`.
+- `agent/tests/voice/harness/test/unit.test.mjs` & `test/fixtures/worker-benign-call-logs.txt`: added 6 tests (124 total) covering the exact call 3 `receptionist.usage` line, `errors=<non-none>` vs `errors=none`, `key=unavailable` telemetry vs real `model_access` errors, full benign log replay from calls 2/2b/3, `createRemoteAudioSaver` ordering before `browser.close()`, `waitForCallLog` early exit, and `run-call.mjs` wiring; updated `README.md` and `RECORD-CHECKS-AND-CLEANUP.md`.
+
+## Unreleased: fix(voice): PR #32 review follow-ups (call 6 single consent, cap ceiling, call-log wait & docs)
+
+- `agent/tests/voice/harness/scenarios/call6.yaml`: removed the duplicate consent turn (`c6_log_it` / `c6_log_it.wav`) so caller consent is given exactly once (`c6_ticket_consent` / `c6_ticket_yes.wav`) after the AI's ticket offer; removed unused `c6_log_it.wav` and its `wavs/manifest.json` and `wavs/gen_wavs.ps1` entries; verified `call4.yaml` already has a single consent turn (`c4_ticket_consent`).
+- `agent/tests/voice/harness/lib/counter.mjs` & `upgrade-cap.mjs`: `upgradeCap` and `--to` now refuse targets above `DEFAULT_CALL_CAP` (`8`), preventing an irreversible ledger cap raise past what `run-call.mjs` accepts.
+- `agent/tests/voice/harness/run-call.mjs` & `lib/stoprules.mjs`: `run-call.mjs` skips the 90 s `calls.log_call` wait when a stop rule has already fired (`FAILED-STOP`), and `isCallLogCommittedLine` now tolerates JSON whitespace (`"ai_method"\s*:\s*"calls\.log_call"` and `"status"\s*:\s*"committed"`).
+- `agent/tests/voice/harness/scenarios/call5.yaml`, `SCENARIOS-4-8.md`, `README.md`, and `scripts/acceptance/acc_voice_records.py`: clarified that call 5 speaks only the weekday (not the calendar date) and depends on call 2's booking (`Wed 9 Dec 2026 14:30`, `APMT-Demo Clinic - Patient A-0140`) still being in the future with later afternoon slots free; updated `SCENARIOS-4-8.md` and `README.md` unit-test counts to 127 and `acc_voice_records.py` docstrings (`evaluate_check_call`, `cmd_check_call`) to calls 2–8.
+
 ## Unreleased: fix(voice): wait for greeting completion and specify consultation service in step 9
 
 - Voice harness scenarios (`call1.yaml`, `call2.yaml`, `call3.yaml`) now wait for `wait_agent` `state: speaking` (`greeting`) followed by `wait_agent` `state: listening` (`greeting_done`) before the first caller utterance, preventing the caller from speaking before the agent starts its greeting; updated `test/unit.test.mjs` and the `tests/fixtures/voice_ordering/node-dry-run-call*-capture.json` fixtures.

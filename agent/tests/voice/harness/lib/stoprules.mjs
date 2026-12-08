@@ -67,7 +67,8 @@ export const STOP_PATTERNS = [
     rule: "model_access",
     re: new RegExp([
       // "model ... not found / not supported / access denied", and the reverse order.
-      String.raw`\bmodel\b[^\n]{0,120}\b(?:not found|not supported|not available|unavailable|access denied|permission denied|no access)\b`,
+      // Exclude key=unavailable telemetry (e.g. e2e_latency_mean_s=unavailable) via negative lookbehind.
+      String.raw`\bmodel\b[^\n]{0,120}\b(?:not found|not supported|not available|(?<!=)unavailable|access denied|permission denied|no access)\b`,
       String.raw`\b(?:not found|access denied|permission denied|no access)\b[^\n]{0,120}\bmodel\b`,
       // Google GenAI: "models/gemini-x is not found for API version ...".
       String.raw`\bmodels\/[^\s'"]+\s+is not found`,
@@ -105,13 +106,38 @@ export const STOP_RULE_NAMES = Object.freeze([
 // Local lines that look like provider failures but are not: file errors, local models and the VAD, and an
 // exit status. They never stop the run through a text pattern (a worker stop_reason still counts).
 const LOCAL_EXCLUSIONS = /\bErrno\b|model not found in cache|turn detector|silero|\bVAD\b|process exited with code/i;
+// End-of-call usage telemetry from receptionist.usage when it reports errors=none.
+// If errors=<anything else>, the line is not excluded; worker classify_error labels are evaluated
+// explicitly via USAGE_ERROR_RULES, and any other text falls through to STOP_PATTERNS.
+const BENIGN_USAGE_TELEMETRY = / - INFO receptionist\.usage - call usage:[^\n]*\berrors=none\b/i;
+const USAGE_LINE_ERRORS = / - INFO receptionist\.usage - call usage:[^\n]*\berrors=([^\s]+)/i;
+const USAGE_ERROR_RULES = Object.freeze({
+  rate_limit: "rate_limit",
+  auth: "auth_invalid",
+  model_rejected: "model_access",
+});
 const STOP_REASON_FIELD = /\bstop_reason=([a-z_]+)\b/;
+
+function usageErrorRuleForLine(line) {
+  const m = USAGE_LINE_ERRORS.exec(line);
+  if (!m || m[1] === "none") return null;
+  for (const entry of m[1].split(",")) {
+    const labelMatch = /^([a-z_]+)(?:\(fatal\))?(?::\d+)?$/i.exec(entry);
+    if (!labelMatch) continue;
+    const label = labelMatch[1].toLowerCase();
+    if (Object.hasOwn(USAGE_ERROR_RULES, label)) return USAGE_ERROR_RULES[label];
+  }
+  return null;
+}
 
 // Returns the rule name for one line of text, or null. Never returns the line itself.
 export function stopRuleForLine(line) {
   const field = STOP_REASON_FIELD.exec(line);
   if (field && Object.hasOwn(STOP_REASON_RULES, field[1])) return STOP_REASON_RULES[field[1]];
+  const usageRule = usageErrorRuleForLine(line);
+  if (usageRule) return usageRule;
   if (LOCAL_EXCLUSIONS.test(line)) return null;
+  if (BENIGN_USAGE_TELEMETRY.test(line)) return null;
   for (const p of STOP_PATTERNS) {
     if (p.providerOnly && !providerScope(line)) continue;
     if (p.re.test(line)) return p.rule;
@@ -166,9 +192,12 @@ export function createStopWatcher(onStop) {
 
 export const CALL_LOG_WAIT_MS = 90000;
 
+const CALL_LOG_METHOD_RE = /"ai_method"\s*:\s*"calls\.log_call"/;
+const CALL_LOG_STATUS_RE = /"status"\s*:\s*"committed"/;
+
 // True when a worker log line records a committed TP Call Log write at job shutdown.
 export function isCallLogCommittedLine(line) {
-  return typeof line === "string" && line.includes('"ai_method": "calls.log_call"') && line.includes('"status": "committed"');
+  return typeof line === "string" && CALL_LOG_METHOD_RE.test(line) && CALL_LOG_STATUS_RE.test(line);
 }
 
 // Incremental watcher for the worker's shutdown call-log write (`calls.log_call` committed).
@@ -232,13 +261,14 @@ export function createMultiWatcher(...watchers) {
   };
 }
 
-// Polls `logTail` after hangup until `callLogWatcher.committed` is true or `timeoutMs` elapses.
+// Polls `logTail` after hangup until `callLogWatcher.committed` is true, `shouldStop()` is true, or `timeoutMs` elapses.
 export async function waitForCallLog(
   logTail,
   callLogWatcher,
   {
     timeoutMs = CALL_LOG_WAIT_MS,
     pollMs = 250,
+    shouldStop = () => false,
     now = () => Date.now(),
     sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   } = {},
@@ -246,11 +276,13 @@ export async function waitForCallLog(
   if (!logTail || !callLogWatcher) return false;
   logTail.poll();
   if (callLogWatcher.committed) return true;
+  if (shouldStop()) return false;
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
     await sleepFn(pollMs);
     logTail.poll();
     if (callLogWatcher.committed) return true;
+    if (shouldStop()) return false;
   }
   return false;
 }
