@@ -816,6 +816,13 @@ def test_resolve_session_leaves_calendar_event_none_when_the_appointment_has_non
     assert found["operations"][0]["calendar_event"] is None
 
 
+def test_resolve_session_leaves_calendar_event_none_when_the_appointment_omits_the_field() -> None:
+    site = ResolveSite()
+    site.appointments = [{"name": "APPT-0001"}]
+    found = resolve_session(site, READBACK, ROOM)
+    assert found["operations"][0]["calendar_event"] is None
+
+
 def test_resolve_session_leaves_calendar_event_none_when_the_appointment_is_not_listed() -> None:
     site = ResolveSite()
     site.appointments = []
