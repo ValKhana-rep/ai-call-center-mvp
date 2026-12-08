@@ -149,7 +149,7 @@ run_fixtures() {  # run_fixtures: fixtures.py inside the backend container; outp
 
 manifest_is_one_json_line() {  # manifest_is_one_json_line <file>: exactly one line and valid JSON object via python3 -I (the script's JSON tool); fails closed without it
   [ "$(wc -l < "$1" | tr -d ' ')" = 1 ] || return 1
-  # Both paths require exactly one JSON value and that value to be an object: NaN, Infinity and -Infinity are refused, and a second value (concatenated objects) or an array is refused.
+  # Requires exactly one JSON value and that value to be an object: NaN, Infinity and -Infinity are refused, and a second value (concatenated objects) or an array is refused.
   if python3 -I -c 'import sys' >/dev/null 2>&1; then
     python3 -I -c '
 import json, sys

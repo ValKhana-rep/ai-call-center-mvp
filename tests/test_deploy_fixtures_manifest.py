@@ -959,7 +959,8 @@ def _run_extract(
     tmp_path: Path, fixtures_out: str, dest_name: str, *, python: bool = True
 ) -> tuple[int, Path]:
     """Runs extract_fixture_manifest. python=True puts a python3 shim first on PATH; python=False
-    leaves python3 out of PATH so the jq branch is the one exercised."""
+    puts a python3 stub that always fails first on PATH (hosts such as Ubuntu CI have
+    /usr/bin/python3), so the no-python3 path is the one exercised."""
     bash = _posix_bash()
     if bash is None:
         pytest.skip("no usable POSIX bash (Git Bash/MSYS/Linux) on PATH; WSL bash is refused")
@@ -969,7 +970,15 @@ def _run_extract(
     funcs = tmp_path / "funcs.sh"
     funcs.write_text(_manifest_shell_functions(), encoding="utf-8")
     dest = snap / dest_name
-    shim = f"{_json_tool_shim(tmp_path)}:" if python else ""
+    if python:
+        shim = f"{_json_tool_shim(tmp_path)}:"
+    else:
+        stub_dir = tmp_path / "no-python"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        stub = stub_dir / "python3"
+        stub.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8", newline="\n")
+        stub.chmod(0o755)
+        shim = f"{stub_dir.as_posix()}:"
     path = f"{shim}{Path(bash).parent.as_posix()}:/usr/bin:/bin"
     env = {"PATH": path}
     # Constant script; the paths are test-created temp files, no user input.
