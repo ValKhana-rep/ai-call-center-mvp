@@ -694,6 +694,42 @@ def test_each_team_has_overdue_and_on_time_split_per_definition(fx: Any) -> None
     assert "overdue" not in manifest["team_queues"][fx.TEAM_A]
 
 
+def test_overdue_lists_count_only_open_tickets_like_the_team_queue_report(fx: Any) -> None:
+    # Overdue by its dates but resolved (or paused): not in the AI Team Queue report
+    # (status_category = Open), so the manifest must not list it as overdue either.
+    tickets = []
+    for subject, team, _assignee, _kind in fx.TICKETS:
+        response_by, resolution_by = fx.due_dates(NOW, subject)
+        status = {"in-team-1": "Resolved", "report-1": "Paused"}.get(subject, "Open")
+        tickets.append(
+            {
+                "id": f"ID-{subject}",
+                "subject": f"demo-fx-{subject}",
+                "fixture": subject,
+                "kind": "",
+                "team": team,
+                "assignees": [],
+                "response_by": None,
+                "resolution_by": None,
+                "status_category": status,
+                "due_state": fx.due_state(NOW, response_by, resolution_by),
+            }
+        )
+    manifest = fx.build_manifest("t", [], [], tickets, [], [], [], [])
+    assert manifest["team_queues"][fx.TEAM_A]["overdue_resolution"] == ["ID-complaint-2"]
+    assert manifest["team_queues"][fx.TEAM_A]["overdue_response"] == []
+    assert manifest["overdue_ids"]["overdue_resolution"] == [
+        "ID-complaint-2",
+        "ID-out-of-team-1",
+    ]
+    assert manifest["overdue_ids"]["overdue_response"] == []
+    # The filter only drops the list entry; the resolved ticket stays in the stored ticket rows.
+    assert any(
+        t["id"] == "ID-in-team-1" and t["status_category"] == "Resolved"
+        for t in manifest["tickets"]
+    )
+
+
 def test_manifest_is_json_and_carries_no_contact_details_or_secrets(fx: Any) -> None:
     tickets = []
     for subject, team, assignee, kind in fx.TICKETS:
@@ -862,3 +898,79 @@ def test_refresh_manifest_extraction_takes_only_the_marked_line() -> None:
         check=True,
     )
     assert result.stdout == '{"schema": 1}\n'
+
+
+def _manifest_shell_functions() -> str:
+    """The two manifest functions from refresh.sh, copied verbatim (everything before cid_of)."""
+    start = SCRIPT_TEXT.index("manifest_is_one_json_line() {")
+    end = SCRIPT_TEXT.index("cid_of() {")
+    return SCRIPT_TEXT[start:end]
+
+
+def _json_tool_shim(tmp_path: Path) -> str:
+    """A `python3` on PATH running the test interpreter, so refresh.sh's python3 check runs here."""
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    shim = shim_dir / "python3"
+    shim.write_text(f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n', encoding="utf-8")
+    shim.chmod(0o755)
+    return shim_dir.as_posix()
+
+
+def _run_extract(tmp_path: Path, fixtures_out: str, dest_name: str) -> tuple[int, Path]:
+    bash = _posix_bash()
+    if bash is None:
+        pytest.skip("no usable POSIX bash (Git Bash/MSYS/Linux) on PATH; WSL bash is refused")
+    snap = tmp_path / "snap"
+    snap.mkdir(parents=True, exist_ok=True)
+    (snap / "fixtures.out").write_text(fixtures_out, encoding="utf-8")
+    funcs = tmp_path / "funcs.sh"
+    funcs.write_text(_manifest_shell_functions(), encoding="utf-8")
+    dest = snap / dest_name
+    path = f"{_json_tool_shim(tmp_path)}:{Path(bash).parent.as_posix()}:/usr/bin:/bin"
+    env = {"PATH": path}
+    # Constant script; the paths are test-created temp files, no user input.
+    script = (
+        'SNAP="$1"; . "$2"; if extract_fixture_manifest "$3"; then echo OK; else echo FAILED; fi'
+    )
+    result = subprocess.run(  # noqa: S603
+        [bash, "-c", script, "_", snap.as_posix(), funcs.as_posix(), dest.as_posix()],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    return (0 if result.stdout.strip() == "OK" else 1), dest
+
+
+def test_refresh_manifest_must_be_exactly_one_line_of_valid_json(tmp_path: Path) -> None:
+    good = 'fixtures report:\n - a\n@@MANIFEST@@{"schema": 1, "tickets": []}\n'
+    code, dest = _run_extract(tmp_path, good, "fixtures-manifest.json")
+    assert code == 0
+    assert dest.read_text(encoding="utf-8") == '{"schema": 1, "tickets": []}\n'
+
+    two = good + '@@MANIFEST@@{"schema": 1}\n'
+    code, dest = _run_extract(tmp_path / "two", two, "fixtures-manifest.json")
+    assert code == 1 and not dest.exists()
+
+    broken = 'x\n@@MANIFEST@@{"schema": 1,\n'
+    code, dest = _run_extract(tmp_path / "broken", broken, "fixtures-manifest.json")
+    assert code == 1 and not dest.exists()
+
+    pretty = 'x\n@@MANIFEST@@{\n@@MANIFEST@@  "schema": 1\n'
+    code, dest = _run_extract(tmp_path / "pretty", pretty, "fixtures-manifest.json")
+    assert code == 1 and not dest.exists()
+
+
+def test_failed_run_manifest_is_saved_under_the_failed_name_only() -> None:
+    assert 'extract_fixture_manifest "$SNAP/fixtures-manifest.FAILED.json" || true' in SCRIPT_TEXT
+    assert 'extract_fixture_manifest "$SNAP/fixtures-manifest.json" || fail_changed' in SCRIPT_TEXT
+    # The normal name is removed before a run, so a stale manifest never passes for this run.
+    assert (
+        'rm -f "$SNAP/fixtures-manifest.json" "$SNAP/fixtures-manifest.FAILED.json"' in SCRIPT_TEXT
+    )
+    # The failure branch never writes the normal name.
+    failure = SCRIPT_TEXT[SCRIPT_TEXT.index("if ! run_fixtures; then") :]
+    failure = failure[: failure.index("fi\n")]
+    assert 'fixtures-manifest.json"' not in failure.replace('FAILED.json"', "")

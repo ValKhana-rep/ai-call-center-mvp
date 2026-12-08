@@ -524,6 +524,11 @@ def _text(value):
     return str(value) if value is not None else None
 
 
+def _is_open(ticket):
+    """The AI Team Queue report's filter (status_category = Open). A ticket without the field counts as Open."""
+    return ticket.get("status_category", "Open") == "Open"
+
+
 OVERDUE_DEFINITION = {
     "overdue_resolution": "resolution_by is before as_of (due_state 'overdue'). Listed in overdue_resolution.",
     "overdue_response": "response_by is before as_of and resolution_by is not (due_state 'response_overdue'): "
@@ -548,17 +553,25 @@ def build_manifest(
 ):
     """Pure assembly of the manifest from already-read rows. Ticket rows carry team, assignees and due_state."""
     team_queues = {}
+    # Same rule as the AI Team Queue report: only Open tickets are in a queue. A fixture ticket resolved
+    # during a rehearsal is not overdue, whatever its due dates say.
     for team in sorted({t["team"] for t in tickets}):
         in_team = sorted((t for t in tickets if t["team"] == team), key=lambda t: t["id"])
         team_queues[team] = {
-            "overdue_resolution": [t["id"] for t in in_team if t["due_state"] == "overdue"],
-            "overdue_response": [t["id"] for t in in_team if t["due_state"] == "response_overdue"],
+            "overdue_resolution": [
+                t["id"] for t in in_team if _is_open(t) and t["due_state"] == "overdue"
+            ],
+            "overdue_response": [
+                t["id"] for t in in_team if _is_open(t) and t["due_state"] == "response_overdue"
+            ],
             "on_time": [t["id"] for t in in_team if t["due_state"] == "on_time"],
         }
     overdue_ids = {
-        "overdue_resolution": sorted(t["id"] for t in tickets if t["due_state"] == "overdue"),
+        "overdue_resolution": sorted(
+            t["id"] for t in tickets if _is_open(t) and t["due_state"] == "overdue"
+        ),
         "overdue_response": sorted(
-            t["id"] for t in tickets if t["due_state"] == "response_overdue"
+            t["id"] for t in tickets if _is_open(t) and t["due_state"] == "response_overdue"
         ),
     }
     return {
@@ -624,7 +637,7 @@ def collect_manifest(now, days):
     for row in frappe.get_all(
         "HD Ticket",
         filters={"subject": ["like", f"{PREFIX}%"]},
-        fields=["name", "subject", "agent_group", "response_by", "resolution_by"],
+        fields=["name", "subject", "agent_group", "response_by", "resolution_by", "status_category"],
     ):
         if row.subject not in known:
             continue
@@ -644,6 +657,7 @@ def collect_manifest(now, days):
                 "assignees": sorted(assignees),
                 "response_by": _text(row.response_by),
                 "resolution_by": _text(row.resolution_by),
+                "status_category": row.status_category,
                 "due_state": due_state(now, row.response_by, row.resolution_by),
             }
         )

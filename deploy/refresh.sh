@@ -147,9 +147,24 @@ run_fixtures() {  # run_fixtures: fixtures.py inside the backend container; outp
     < "$REFRESH_DIR/fixtures.py" > "$SNAP/fixtures.out" 2>&1
 }
 
-extract_fixture_manifest() {  # writes $SNAP/fixtures-manifest.json from fixtures.out (the one @@MANIFEST@@ line); fails when absent
-  sed -n 's/^@@MANIFEST@@//p' "$SNAP/fixtures.out" > "$SNAP/fixtures-manifest.json"
-  [ -s "$SNAP/fixtures-manifest.json" ]
+manifest_is_one_json_line() {  # manifest_is_one_json_line <file>: exactly one line and valid JSON; python3 -I (the script's JSON tool), else jq; fails closed when neither
+  [ "$(wc -l < "$1" | tr -d ' ')" = 1 ] || return 1
+  if python3 -I -c 'import sys' >/dev/null 2>&1; then
+    python3 -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$1" >/dev/null 2>&1
+  elif command -v jq >/dev/null 2>&1; then
+    jq -e . "$1" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
+extract_fixture_manifest() {  # extract_fixture_manifest <dest>: writes <dest> from fixtures.out (exactly one @@MANIFEST@@ line, valid one-line JSON); fails otherwise
+  local dest="$1" tmp="$1.tmp"
+  if ! sed -n 's/^@@MANIFEST@@//p' "$SNAP/fixtures.out" > "$tmp" || ! manifest_is_one_json_line "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$dest"
 }
 
 cid_of() {  # cid_of <service>: the service's container id (stopped one-shots included); prints nothing when absent
@@ -764,13 +779,15 @@ if [ "$WITH_FIXTURES" = 1 ]; then
   if [ "$DRY" = 1 ]; then
     printf '  [dry-run] fixtures.py via dc.sh exec (refuses unless the demo marker is set)\n'
   else
+    rm -f "$SNAP/fixtures-manifest.json" "$SNAP/fixtures-manifest.FAILED.json"
     if ! run_fixtures; then
       sed '/^@@MANIFEST@@/d; s/^/   /' "$SNAP/fixtures.out"
-      extract_fixture_manifest || true
+      # A manifest from a failed run is kept under a distinct name, never as the normal fixtures-manifest.json.
+      extract_fixture_manifest "$SNAP/fixtures-manifest.FAILED.json" || true
       fail_changed "fixtures.py failed (see $SNAP/fixtures.out)"
     fi
     sed '/^@@MANIFEST@@/d; s/^/   /' "$SNAP/fixtures.out"
-    extract_fixture_manifest || fail_changed "fixtures manifest line missing (see $SNAP/fixtures.out)"
+    extract_fixture_manifest "$SNAP/fixtures-manifest.json" || fail_changed "fixtures manifest line missing or not one line of valid JSON (see $SNAP/fixtures.out)"
     say "   manifest saved: $SNAP/fixtures-manifest.json"
   fi
 else
