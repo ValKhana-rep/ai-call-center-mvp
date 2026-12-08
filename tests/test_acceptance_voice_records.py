@@ -1,20 +1,20 @@
 """Record checks for the voice harness (Phase 1): offline, no site, no credentials.
 
-Every site call is a stub. The tests cover the read-back identity gate, the UTC to site-clock
-window conversion, post-hoc rules for call 1, snapshot rule checks, and attributed versus
+Every input is a made-up hub-snapshot. The tests cover the UTC to site-clock window conversion,
+post-hoc rules for call 1, snapshot rule checks, the session lookup, and attributed versus
 unattributed passes.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+import acc_voice_ordering_dryrun as dryrun
 import acc_voice_records
 from acc_client import AcceptanceClient
 from acc_config import Credential
@@ -25,64 +25,40 @@ from acc_voice_records import (
     POSTHOC_CALL_LOG_CREATED_CALL1,
     POSTHOC_NO_CREATE_CALL1,
     POSTHOC_NO_EDIT_CALL1,
-    IdentityMismatch,
     collect_posthoc_counts,
     evaluate_check,
     evaluate_posthoc,
-    identity_names,
     main,
     parse_expect,
     resolve_session,
     utc_to_site_clock,
-    verify_readback_identity,
 )
 
 READBACK = Credential("readback", "k-test", "s-test")
-READBACK_USER = "acc.readback@example.test"
-RECEPTIONIST_USER = "acc.receptionist@example.test"
 # Documented example (RECORD-CHECKS-AND-CLEANUP.md): 2026-12-08T01:49:41Z is 20:49:41 site clock.
 WINDOW_START_UTC = "2026-12-08T01:44:00Z"
 WINDOW_END_UTC = "2026-12-08T01:56:00Z"
 CALL_LOG = "AI-CALL-6f1c2a9e"
+INSIDE = "2026-12-07 20:50:00.000000"  # site clock, inside the window
+BEFORE = "2026-12-07 20:00:00.000000"
 
 
-class FakeSite:
-    """Stub site. Counts and names are fixed per doctype; every read is recorded."""
+def _hub(**rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """A hub-snapshot taken after the window. Keys are metric names or `sessions`/`operations`."""
+    snap = dryrun._snapshot("post-hangup", datetime(2026, 12, 8, 2, 0, tzinfo=UTC))
+    doctypes = {
+        **acc_voice_records.COUNTED,
+        "sessions": "AI Session",
+        "operations": "AI Operation",
+    }
+    for key, listed in rows.items():
+        snap["records"][doctypes[key]] = listed
+    dryrun._set_names(snap)
+    return snap
 
-    def __init__(
-        self,
-        created: dict[str, int] | None = None,
-        edited: dict[str, int] | None = None,
-        names: dict[str, list[str]] | None = None,
-        logged_user: Any = READBACK_USER,
-    ) -> None:
-        self.created = created or {}
-        self.edited = edited or {}
-        self.names = names or {}
-        self.logged_user = logged_user
-        self.count_calls: list[tuple[str, Any]] = []
-        self.name_calls: list[tuple[str, Any]] = []
-        self.message_calls: list[str] = []
 
-    def get_count(self, doctype: str, filters: Any, principal: Credential) -> int:
-        assert principal is READBACK
-        self.count_calls.append((doctype, filters))
-        if any(f[0] == "modified" for f in filters):
-            return self.edited.get(doctype, 0)
-        return self.created.get(doctype, 0)
-
-    def list_names(self, doctype: str, filters: Any, principal: Credential) -> list[str]:
-        assert principal is READBACK
-        self.name_calls.append((doctype, filters))
-        return list(self.names.get(doctype, []))
-
-    def get_message(self, method: str, params: Any, principal: Credential) -> object:
-        assert principal is READBACK
-        self.message_calls.append(method)
-        return self.logged_user
-
-    def reads(self) -> int:
-        return len(self.count_calls) + len(self.name_calls) + len(self.message_calls)
+def _row(name: str, creation: str = INSIDE, modified: str | None = None) -> dict[str, Any]:
+    return {"name": name, "creation": creation, "modified": modified or creation}
 
 
 def _clean_counts(call_log: str = CALL_LOG) -> dict[str, Any]:
@@ -161,25 +137,31 @@ def test_edit_to_pre_existing_ticket_fails() -> None:
     assert _failing(report) == ["edited existing in window: HD Ticket"]
 
 
-def test_collect_reads_creation_and_modified_windows_in_site_clock() -> None:
-    fake = FakeSite(created={"TP Call Log": 1}, names={"TP Call Log": [CALL_LOG]})
-    counts = collect_posthoc_counts(fake, READBACK, WINDOW_START_UTC, WINDOW_END_UTC)
-    assert counts["created_in_window"]["TP Call Log"] == 1
-    assert counts["created_names"] == {"TP Call Log": [CALL_LOG]}
+def test_collect_counts_creations_and_edits_inside_the_window() -> None:
+    snap = _hub(
+        call_logs=[_row(CALL_LOG), _row("AI-CALL-old", BEFORE)],
+        hd_tickets=[_row("0001", BEFORE, INSIDE), _row("0002", INSIDE)],
+    )
+    counts = collect_posthoc_counts(snap, WINDOW_START_UTC, WINDOW_END_UTC)
     assert counts["window_site_clock"] == {
         "start": "2026-12-07 20:44:00",
         "end": "2026-12-07 20:56:00",
     }
-    creations = [f for d, f in fake.count_calls if not any(x[0] == "modified" for x in f)]
-    assert len(creations) == len(POSTHOC_NO_CREATE_CALL1) + 1
-    assert creations[0] == [
-        ["creation", ">=", "2026-12-07 20:44:00"],
-        ["creation", "<", "2026-12-07 20:56:00"],
-    ]
-    edits = [f for _, f in fake.count_calls if any(x[0] == "modified" for x in f)]
-    assert len(edits) == len(POSTHOC_NO_EDIT_CALL1)
-    # Pre-existing means created before the window, so an edit is not a creation.
-    assert ["creation", "<", "2026-12-07 20:44:00"] in edits[0]
+    assert counts["created_in_window"]["TP Call Log"] == 1
+    assert counts["created_names"] == {"TP Call Log": [CALL_LOG]}
+    assert counts["created_in_window"]["HD Ticket"] == 1
+    # Pre-existing means created before the window, so a creation is not also an edit.
+    assert counts["edited_existing_in_window"]["HD Ticket"] == 1
+
+
+def test_collect_refuses_a_snapshot_taken_before_the_window_end_or_not_from_the_hub() -> None:
+    at = "2026-12-08T01:50:00+00:00"
+    early = {**_hub(), "started_at": at, "taken_at": at}
+    with pytest.raises(ValueError, match="before the window end"):
+        collect_posthoc_counts(early, WINDOW_START_UTC, WINDOW_END_UTC)
+    http_era = {k: v for k, v in _hub().items() if k != "schema"}
+    with pytest.raises(ValueError, match="not a hub-snapshot"):
+        collect_posthoc_counts(http_era, WINDOW_START_UTC, WINDOW_END_UTC)
 
 
 # ---- window conversion -------------------------------------------------------------------------
@@ -219,260 +201,64 @@ def test_naive_or_ambiguous_window_timestamps_are_refused(value: str) -> None:
         ("2026-12-08T25:00:00Z", WINDOW_END_UTC),
     ],
 )
-def test_impossible_calendar_timestamp_is_rejected_before_any_read(start: str, end: str) -> None:
-    fake = FakeSite()
+def test_impossible_calendar_timestamp_is_rejected(start: str, end: str) -> None:
     with pytest.raises(ValueError):
-        collect_posthoc_counts(fake, READBACK, start, end)
-    assert fake.reads() == 0
+        collect_posthoc_counts(_hub(), start, end)
 
 
-def test_inverted_window_is_rejected_before_any_read() -> None:
-    fake = FakeSite()
+@pytest.mark.parametrize("end", [WINDOW_START_UTC, "2026-12-08T01:00:00Z"])
+def test_zero_width_or_inverted_window_is_rejected(end: str) -> None:
     with pytest.raises(ValueError, match="earlier than"):
-        collect_posthoc_counts(fake, READBACK, WINDOW_END_UTC, WINDOW_START_UTC)
-    assert fake.reads() == 0
+        collect_posthoc_counts(_hub(), WINDOW_START_UTC, end)
 
 
-def test_zero_width_window_is_rejected_before_any_read() -> None:
-    fake = FakeSite()
-    with pytest.raises(ValueError, match="earlier than"):
-        collect_posthoc_counts(fake, READBACK, WINDOW_START_UTC, WINDOW_START_UTC)
-    assert fake.reads() == 0
+# ---- postcheck command -------------------------------------------------------------------------
 
 
-# ---- read-back identity ------------------------------------------------------------------------
-
-
-def test_identity_matching_the_readback_user_passes() -> None:
-    fake = FakeSite(logged_user=READBACK_USER)
-    verify_readback_identity(fake, READBACK, READBACK_USER, RECEPTIONIST_USER)
-    assert fake.message_calls == ["frappe.auth.get_logged_user"]
-
-
-def test_identity_of_another_user_is_refused() -> None:
-    fake = FakeSite(logged_user="administrator@example.test")
-    with pytest.raises(IdentityMismatch):
-        verify_readback_identity(fake, READBACK, READBACK_USER, RECEPTIONIST_USER)
-
-
-def test_identity_equal_to_the_receptionist_is_refused_even_if_it_is_the_readback_name() -> None:
-    fake = FakeSite(logged_user=RECEPTIONIST_USER)
-    with pytest.raises(IdentityMismatch, match="receptionist"):
-        verify_readback_identity(fake, READBACK, RECEPTIONIST_USER, RECEPTIONIST_USER)
-
-
-def test_unknown_receptionist_identity_fails_closed() -> None:
-    fake = FakeSite(logged_user=READBACK_USER)
-    with pytest.raises(ValueError, match="ACC_RECEPTIONIST_USER"):
-        verify_readback_identity(fake, READBACK, READBACK_USER, None)
-
-
-@pytest.mark.parametrize("answer", [None, "", 7, ["x"]])
-def test_non_string_identity_answer_fails_closed(answer: Any) -> None:
-    fake = FakeSite(logged_user=answer)
-    with pytest.raises(RuntimeError):
-        verify_readback_identity(fake, READBACK, READBACK_USER, RECEPTIONIST_USER)
-
-
-def test_identity_names_default_and_environment_override() -> None:
-    assert identity_names({}, None) == (READBACK_USER, None)
-    assert identity_names({"ACC_RECEPTIONIST_USER": "r@example.test"}, None) == (
-        READBACK_USER,
-        "r@example.test",
-    )
-    env_text = "ACC_READBACK_USER=file.rb@example.test\nACC_RECEPTIONIST_USER=file.r@example.test\n"
-    assert identity_names({"ACC_READBACK_USER": "env.rb@example.test"}, env_text) == (
-        "env.rb@example.test",
-        "file.r@example.test",
-    )
-
-
-def _stub_main(monkeypatch: pytest.MonkeyPatch, site: FakeSite) -> None:
-    class Stub:
-        def __init__(self, base_url: str) -> None:
-            self.base_url = base_url
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(site, name)
-
-    settings = SimpleNamespace(base_url="http://127.0.0.1:1", credential=lambda role: READBACK)
-    monkeypatch.setattr(acc_voice_records, "load_settings", lambda *a, **k: settings)
-    monkeypatch.setattr(acc_voice_records, "AcceptanceClient", Stub)
-    monkeypatch.setenv("ACC_RECEPTIONIST_USER", RECEPTIONIST_USER)
-    monkeypatch.delenv("ACC_READBACK_USER", raising=False)
-
-
-def test_postcheck_refuses_wrong_identity_before_any_record_query(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    site = FakeSite(
-        created={"TP Call Log": 1},
-        names={"TP Call Log": [CALL_LOG]},
-        logged_user="someone.else@example.test",
-    )
-    _stub_main(monkeypatch, site)
-    code = main(
-        [
-            "postcheck",
-            "--run-dir",
-            str(tmp_path),
-            "--call",
-            "call1",
-            "--window-start",
-            WINDOW_START_UTC,
-            "--window-end",
-            WINDOW_END_UTC,
-        ]
-    )
+def _postcheck(
+    tmp_path: Path, snap: dict[str, Any] | None, *extra: str, start: str = WINDOW_START_UTC
+) -> tuple[int, dict[str, Any]]:
+    path = tmp_path / "snap.json"
+    if snap is not None:
+        path.write_text(json.dumps(snap), encoding="utf-8")
+    argv = ["postcheck", "--run-dir", str(tmp_path), "--call", "call1", "--snapshot", str(path)]
+    argv += ["--window-start", start, "--window-end", WINDOW_END_UTC, *extra]
+    code = main(argv)
     report = json.loads((tmp_path / "records-postcheck.json").read_text(encoding="utf-8"))
-    assert code == EXIT_FAIL
-    assert report == {"call": "call1", "status": "FAIL", "error": "IdentityMismatch"}
-    assert site.count_calls == [] and site.name_calls == []
+    return code, report
 
 
-def test_snapshot_refuses_wrong_identity_and_writes_nothing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    site = FakeSite(logged_user=RECEPTIONIST_USER)
-    _stub_main(monkeypatch, site)
-    out = tmp_path / "pre-run.json"
-    code = main(["snapshot", "--label", "pre-run", "--out", str(out)])
-    assert code == EXIT_FAIL
-    assert not out.exists()
-    assert site.count_calls == [] and site.name_calls == []
-
-
-def test_snapshot_with_matching_identity_writes_counts_and_names(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    site = FakeSite(created={"TP Call Log": 0}, names={"TP Call Log": []})
-    _stub_main(monkeypatch, site)
-    out = tmp_path / "pre-run.json"
-    assert main(["snapshot", "--label", "pre-run", "--out", str(out)]) == EXIT_PASS
-    data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["counts"]["call_logs"] == 0
-    assert data["names"]["call_logs"] == []
-
-
-def test_snapshot_records_taken_at_as_iso_8601_utc(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # The harness freshness check reads taken_at: it must be a whole-second ISO-8601 UTC stamp.
-    site = FakeSite(created={"TP Call Log": 0}, names={"TP Call Log": []})
-    _stub_main(monkeypatch, site)
-    out = tmp_path / "pre-run.json"
-    before = datetime.now(UTC)
-    assert main(["snapshot", "--label", "pre-run", "--out", str(out)]) == EXIT_PASS
-    after = datetime.now(UTC)
-    taken = json.loads(out.read_text(encoding="utf-8"))["taken_at"]
-    assert taken.endswith("+00:00") and "." not in taken, taken
-    parsed = datetime.fromisoformat(taken)
-    assert parsed.utcoffset() == timedelta(0)
-    assert before.replace(microsecond=0) <= parsed <= after
-
-
-def test_postcheck_writes_attributed_pass_and_exits_zero(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    site = FakeSite(created={"TP Call Log": 1}, names={"TP Call Log": [CALL_LOG]})
-    _stub_main(monkeypatch, site)
-    code = main(
-        [
-            "postcheck",
-            "--run-dir",
-            str(tmp_path),
-            "--call",
-            "call1",
-            "--window-start",
-            WINDOW_START_UTC,
-            "--window-end",
-            WINDOW_END_UTC,
-            "--expect-call-log",
-            CALL_LOG,
-        ]
+def test_postcheck_writes_attributed_pass_and_exits_zero(tmp_path: Path) -> None:
+    code, report = _postcheck(
+        tmp_path, _hub(call_logs=[_row(CALL_LOG)]), "--expect-call-log", CALL_LOG
     )
-    report = json.loads((tmp_path / "records-postcheck.json").read_text(encoding="utf-8"))
     assert code == EXIT_PASS
     assert report["status"] == "PASS"
     assert report["window"] == {"start_utc": WINDOW_START_UTC, "end_utc": WINDOW_END_UTC}
     assert report["created_names"] == {"TP Call Log": [CALL_LOG]}
 
 
-def test_postcheck_without_expected_name_is_unattributed_and_not_exit_zero(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    site = FakeSite(created={"TP Call Log": 1}, names={"TP Call Log": [CALL_LOG]})
-    _stub_main(monkeypatch, site)
-    code = main(
-        [
-            "postcheck",
-            "--run-dir",
-            str(tmp_path),
-            "--call",
-            "call1",
-            "--window-start",
-            WINDOW_START_UTC,
-            "--window-end",
-            WINDOW_END_UTC,
-        ]
-    )
-    report = json.loads((tmp_path / "records-postcheck.json").read_text(encoding="utf-8"))
+def test_postcheck_without_expected_name_is_unattributed_and_not_exit_zero(tmp_path: Path) -> None:
+    code, report = _postcheck(tmp_path, _hub(call_logs=[_row(CALL_LOG)]))
     assert report["status"] == "PASS-UNATTRIBUTED"
     assert code == EXIT_UNATTRIBUTED
 
 
-def test_postcheck_fails_closed_when_site_unreachable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    class Unreachable:
-        def __init__(self, base_url: str) -> None:
-            self.base_url = base_url
-
-        def get_message(self, method: str, params: Any, principal: Credential) -> object:
-            raise RuntimeError("read could not reach the site")
-
-    settings = SimpleNamespace(base_url="http://127.0.0.1:1", credential=lambda role: READBACK)
-    monkeypatch.setattr(acc_voice_records, "load_settings", lambda *a, **k: settings)
-    monkeypatch.setattr(acc_voice_records, "AcceptanceClient", Unreachable)
-    monkeypatch.setenv("ACC_RECEPTIONIST_USER", RECEPTIONIST_USER)
-    code = main(
-        [
-            "postcheck",
-            "--run-dir",
-            str(tmp_path),
-            "--call",
-            "call1",
-            "--window-start",
-            WINDOW_START_UTC,
-            "--window-end",
-            WINDOW_END_UTC,
-        ]
-    )
-    report = json.loads((tmp_path / "records-postcheck.json").read_text(encoding="utf-8"))
+def test_postcheck_fails_closed_on_a_missing_snapshot_or_a_naive_window(tmp_path: Path) -> None:
+    code, report = _postcheck(tmp_path, None)
     assert code == EXIT_FAIL
-    assert report == {"call": "call1", "status": "FAIL", "error": "RuntimeError"}
-
-
-def test_postcheck_rejects_naive_window_from_the_command_line(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    site = FakeSite(created={"TP Call Log": 1})
-    _stub_main(monkeypatch, site)
-    code = main(
-        [
-            "postcheck",
-            "--run-dir",
-            str(tmp_path),
-            "--call",
-            "call1",
-            "--window-start",
-            "2026-12-08 01:44:00",
-            "--window-end",
-            WINDOW_END_UTC,
-        ]
+    assert report == {"call": "call1", "status": "FAIL", "error": "ValueError"}
+    code, report = _postcheck(
+        tmp_path, _hub(call_logs=[_row(CALL_LOG)]), start="2026-12-08 01:44:00"
     )
-    assert code == EXIT_FAIL
-    assert site.count_calls == []
+    assert code == EXIT_FAIL and report["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("command", ["snapshot", "timeline", "series-snapshot"])
+def test_the_http_and_split_read_commands_are_gone(command: str) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main([command, "--label", "pre-run", "--out", "x.json"])
+    assert exc.value.code == 2
 
 
 # ---- snapshot checks and attribution -----------------------------------------------------------
@@ -590,7 +376,7 @@ def test_parse_expect_accepts_known_metrics_only() -> None:
     with pytest.raises(ValueError):
         parse_expect(["nope=AI-CALL-1"], set(acc_voice_records.COUNTED))
     with pytest.raises(ValueError):
-        parse_expect(["call_logs=AI CALL"], set(acc_voice_records.COUNTED))
+        parse_expect(["call_logs=AI/CALL-1"], set(acc_voice_records.COUNTED))
 
 
 # ---- client: name listings never truncate silently --------------------------------------------
@@ -614,56 +400,7 @@ def test_list_names_returns_names_for_a_short_listing() -> None:
     assert client.list_names("TP Call Log", [], READBACK) == [CALL_LOG]
 
 
-# ---- snapshot consistency, name sets and unusable snapshots -----------------------------------
-
-
-class ListingSite:
-    """Every doctype has one row. The first `bad_listings` Appointment listings are short (torn)."""
-
-    def __init__(self, bad_listings: int = 0, logged_user: Any = READBACK_USER) -> None:
-        self.bad_listings = bad_listings
-        self.logged_user = logged_user
-        self.listings = 0
-
-    def get_count(self, doctype: str, filters: Any, principal: Credential) -> int:
-        assert principal is READBACK
-        return 1 if doctype in acc_voice_records.COUNTED.values() else 0
-
-    def list_names(self, doctype: str, filters: Any, principal: Credential) -> list[str]:
-        assert principal is READBACK
-        if doctype == "Appointment":
-            self.listings += 1
-            if self.listings <= self.bad_listings:
-                return []
-        return ["REC-1"] if doctype in acc_voice_records.COUNTED.values() else []
-
-    def get_message(self, method: str, params: Any, principal: Credential) -> object:
-        assert principal is READBACK
-        return self.logged_user
-
-
-def test_snapshot_rereads_a_torn_name_list_once_and_then_accepts() -> None:
-    site = ListingSite(bad_listings=1)
-    snap = acc_voice_records.snapshot_records(site, READBACK)
-    assert snap["counts"]["appointments"] == 1
-    assert snap["names"]["appointments"] == ["REC-1"]
-    assert site.listings == 2
-
-
-def test_snapshot_refuses_when_the_name_list_still_disagrees_after_one_reread() -> None:
-    site = ListingSite(bad_listings=2)
-    with pytest.raises(RuntimeError, match="disagrees"):
-        acc_voice_records.snapshot_records(site, READBACK)
-    assert site.listings == 2
-
-
-def test_snapshot_command_exits_nonzero_and_writes_nothing_on_inconsistent_names(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _stub_main(monkeypatch, ListingSite(bad_listings=2))  # type: ignore[arg-type]
-    out = tmp_path / "pre-run.json"
-    assert main(["snapshot", "--label", "pre-run", "--out", str(out)]) == EXIT_FAIL
-    assert not out.exists()
+# ---- name sets and unusable snapshots -----------------------------------
 
 
 def test_zero_creation_rule_fails_when_a_record_is_replaced_with_the_same_count() -> None:
@@ -736,6 +473,21 @@ def test_snapshot_file_that_is_not_an_object_fails_the_check_and_writes_a_report
     assert report["status"] == "FAIL"
 
 
+def test_check_refuses_files_that_did_not_come_from_hub_snapshot(tmp_path: Path) -> None:
+    """An HTTP-era file lists no HD Ticket for the read-back user, so it is never trusted."""
+    snap_dir = tmp_path / "record-snapshots"
+    snap_dir.mkdir()
+    snaps = {label: _snap({}, _empty_names()) for label in ("pre-run", "after-step2")}
+    snaps["post-hangup"] = _snap({"call_logs": 1}, {**_empty_names(), "call_logs": [CALL_LOG]})
+    argv = ["check", "--run-dir", str(tmp_path), "--call", "call1"]
+    argv += ["--expect", f"call_logs={CALL_LOG}"]
+    for schema, code in ((None, EXIT_FAIL), (acc_voice_records.HUB_SCHEMA, EXIT_PASS)):
+        for label, snap in snaps.items():
+            data = {**snap, "schema": schema} if schema else snap
+            (snap_dir / f"{label}.json").write_text(json.dumps(data), encoding="utf-8")
+        assert main(argv) == code
+
+
 def test_snapshot_without_a_counts_object_fails_the_check(tmp_path: Path) -> None:
     snap_dir = tmp_path / "record-snapshots"
     snap_dir.mkdir()
@@ -752,51 +504,34 @@ ROOM = "acc-p1-c2-20261208t014941z"
 SESSION = "a1b2c3d4e5"
 
 
-class ResolveSite:
-    def __init__(
-        self,
-        sessions: list[str] | None = None,
-        operations: Any = None,
-        logged_user: Any = READBACK_USER,
-    ) -> None:
-        self.sessions = [SESSION] if sessions is None else sessions
-        self.operations = (
-            [{"name": "OP-1", "target_doctype": "Appointment", "target_name": "APPT-0001"}]
-            if operations is None
-            else operations
-        )
-        self.logged_user = logged_user
-        self.appointments: Any = [{"name": "APPT-0001", "calendar_event": "EV-0001"}]
-        self.reads: list[str] = []
-        self.appointment_filters: list[Any] = []
-
-    def get_count(self, doctype: str, filters: Any, principal: Credential) -> int:
-        raise AssertionError("resolve-session does not count records")
-
-    def list_names(self, doctype: str, filters: Any, principal: Credential) -> list[str]:
-        assert principal is READBACK
-        self.reads.append(f"list:{doctype}")
-        assert doctype == "AI Session" and filters == [["external_session_ref", "=", ROOM]]
-        return list(self.sessions)
-
-    def get_message(self, method: str, params: Any, principal: Credential) -> object:
-        assert principal is READBACK
-        self.reads.append(method)
-        if method == "frappe.auth.get_logged_user":
-            return self.logged_user
-        if params["doctype"] == "Appointment":
-            assert params["fields"] == ["name", "calendar_event"]
-            self.appointment_filters.append(params["filters"])
-            return self.appointments
-        assert params["doctype"] == "AI Operation"
-        assert params["filters"] == [["session_id", "=", SESSION]]
-        return self.operations
+def _session_snap(
+    sessions: list[str] | None = None,
+    operations: list[dict[str, Any]] | None = None,
+    appointments: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return _hub(
+        sessions=[
+            {**_row(name), "external_session_ref": ROOM}
+            for name in ([SESSION] if sessions is None else sessions)
+        ]
+        + [{**_row("other-session"), "external_session_ref": "another-room"}],
+        operations=[
+            {**_row(op["name"]), "session_id": SESSION, **op}
+            for op in (
+                [{"name": "OP-1", "target_doctype": "Appointment", "target_name": "APPT-0001"}]
+                if operations is None
+                else operations
+            )
+        ]
+        + [{**_row("OP-ELSE"), "session_id": "other-session"}],
+        appointments=[{**_row("APPT-0001"), "calendar_event": "EV-0001"}]
+        if appointments is None
+        else appointments,
+    )
 
 
 def test_resolve_session_maps_the_room_to_its_session_and_operations() -> None:
-    site = ResolveSite()
-    found = resolve_session(site, READBACK, ROOM)
-    assert found == {
+    assert resolve_session(_session_snap(), ROOM) == {
         "room": ROOM,
         "session": SESSION,
         "operations": [
@@ -808,130 +543,51 @@ def test_resolve_session_maps_the_room_to_its_session_and_operations() -> None:
             }
         ],
     }
-    # The linked Event is read through the read-back principal, from the Appointment only.
-    assert site.appointment_filters == [[["name", "in", ["APPT-0001"]]]]
 
 
-def test_resolve_session_links_no_event_for_non_appointment_targets() -> None:
-    site = ResolveSite()
-    site.operations = [{"name": "OP-2", "target_doctype": "HD Ticket", "target_name": "HD-1"}]
-    found = resolve_session(site, READBACK, ROOM)
-    assert found["operations"] == [
+@pytest.mark.parametrize(
+    "operation,appointments",
+    [
+        ({"target_doctype": "HD Ticket", "target_name": "HD-1"}, None),
+        ({"target_doctype": "Appointment"}, None),
+        ({}, None),
+        ({"target_doctype": "Appointment", "target_name": "APPT-0001"}, []),
+        ({"target_doctype": "Appointment", "target_name": "APPT-0001"}, [_row("APPT-0001")]),
+    ],
+)
+def test_resolve_session_links_no_event_without_a_linked_appointment(
+    operation: dict[str, Any], appointments: list[dict[str, Any]] | None
+) -> None:
+    snap = _session_snap(operations=[{"name": "OP-2", **operation}], appointments=appointments)
+    assert resolve_session(snap, ROOM)["operations"] == [
         {
             "name": "OP-2",
-            "target_doctype": "HD Ticket",
-            "target_name": "HD-1",
+            "target_doctype": operation.get("target_doctype"),
+            "target_name": operation.get("target_name"),
             "calendar_event": None,
         }
     ]
-    assert site.appointment_filters == []
-
-
-def test_resolve_session_leaves_calendar_event_none_when_the_appointment_has_none() -> None:
-    site = ResolveSite()
-    site.appointments = [{"name": "APPT-0001", "calendar_event": None}]
-    found = resolve_session(site, READBACK, ROOM)
-    assert found["operations"][0]["calendar_event"] is None
-
-
-def test_resolve_session_leaves_calendar_event_none_when_the_appointment_omits_the_field() -> None:
-    site = ResolveSite()
-    site.appointments = [{"name": "APPT-0001"}]
-    found = resolve_session(site, READBACK, ROOM)
-    assert found["operations"][0]["calendar_event"] is None
-
-
-def test_resolve_session_normalises_operation_rows_that_omit_the_target_fields() -> None:
-    site = ResolveSite()
-    site.operations = [{"name": "OP-3", "target_doctype": "Appointment"}]
-    found = resolve_session(site, READBACK, ROOM)
-    assert found["operations"] == [
-        {
-            "name": "OP-3",
-            "target_doctype": "Appointment",
-            "target_name": None,
-            "calendar_event": None,
-        }
-    ]
-    assert site.appointment_filters == []
-
-
-def test_resolve_session_leaves_calendar_event_none_when_the_appointment_is_not_listed() -> None:
-    site = ResolveSite()
-    site.appointments = []
-    found = resolve_session(site, READBACK, ROOM)
-    assert found["operations"][0]["calendar_event"] is None
-
-
-def test_resolve_session_treats_an_absent_calendar_event_key_as_none_not_a_key_error() -> None:
-    # PR #18 normalisation (ValKhana-rep bd7b258): a missing key reads as None, never KeyError.
-    site = ResolveSite()
-    site.appointments = [{"name": "APPT-0001"}]
-    found = resolve_session(site, READBACK, ROOM)
-    assert found["operations"][0]["calendar_event"] is None
-
-
-def test_resolve_session_treats_absent_target_keys_as_no_target_not_a_key_error() -> None:
-    site = ResolveSite()
-    site.operations = [{"name": "OP-3"}]
-    found = resolve_session(site, READBACK, ROOM)
-    assert found["operations"] == [
-        {"name": "OP-3", "target_doctype": None, "target_name": None, "calendar_event": None}
-    ]
-    assert site.appointment_filters == []
-
-
-@pytest.mark.parametrize("appointments", ["APPT-0001", [{"name": 7}], [{"calendar_event": None}]])
-def test_resolve_session_refuses_an_unexpected_appointment_shape(appointments: Any) -> None:
-    site = ResolveSite()
-    site.appointments = appointments
-    with pytest.raises(RuntimeError):
-        resolve_session(site, READBACK, ROOM)
 
 
 @pytest.mark.parametrize("sessions", [[], ["S1", "S2"]])
 def test_resolve_session_refuses_zero_or_several_sessions(sessions: list[str]) -> None:
-    site = ResolveSite(sessions=sessions)
     with pytest.raises(ValueError, match="exactly one"):
-        resolve_session(site, READBACK, ROOM)
-    assert "frappe.client.get_list" not in site.reads
+        resolve_session(_session_snap(sessions=sessions), ROOM)
 
 
 @pytest.mark.parametrize("room", ["", "room with spaces", "x" * 141, "../etc"])
-def test_resolve_session_refuses_a_bad_room_name_before_any_read(room: str) -> None:
-    site = ResolveSite()
-    with pytest.raises(ValueError):
-        resolve_session(site, READBACK, room)
-    assert site.reads == []
+def test_resolve_session_refuses_a_bad_room_name(room: str) -> None:
+    with pytest.raises(ValueError, match="record-safe"):
+        resolve_session(_session_snap(), room)
 
 
-@pytest.mark.parametrize(
-    "operations",
-    [None, "OP-1", [{"name": 7}], [{"name": "OP-1", "target_doctype": 3}]],
-)
-def test_resolve_session_refuses_an_unexpected_operation_shape(operations: Any) -> None:
-    site = ResolveSite()
-    site.operations = operations
-    with pytest.raises(RuntimeError):
-        resolve_session(site, READBACK, ROOM)
-
-
-def test_resolve_session_command_writes_names_on_pass(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _stub_main(monkeypatch, ResolveSite())  # type: ignore[arg-type]
+def test_resolve_session_command_writes_on_pass_and_nothing_on_failure(tmp_path: Path) -> None:
+    snap = tmp_path / "post-hangup.json"
+    snap.write_text(json.dumps(_session_snap()), encoding="utf-8")
     out = tmp_path / "session-lookup.json"
-    assert main(["resolve-session", "--room", ROOM, "--out", str(out)]) == EXIT_PASS
+    argv = ["resolve-session", "--snapshot", str(snap), "--out", str(out), "--room"]
+    assert main([*argv, "no-such-room"]) == EXIT_FAIL
+    assert not out.exists()
+    assert main([*argv, ROOM]) == EXIT_PASS
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["status"] == "PASS" and data["session"] == SESSION
-
-
-def test_resolve_session_command_refuses_the_wrong_identity_before_any_lookup(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    site = ResolveSite(logged_user=RECEPTIONIST_USER)
-    _stub_main(monkeypatch, site)  # type: ignore[arg-type]
-    out = tmp_path / "session-lookup.json"
-    assert main(["resolve-session", "--room", ROOM, "--out", str(out)]) == EXIT_FAIL
-    assert not out.exists()
-    assert site.reads == ["frappe.auth.get_logged_user"]

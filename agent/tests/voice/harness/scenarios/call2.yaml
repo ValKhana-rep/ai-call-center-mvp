@@ -56,6 +56,8 @@ steps:
   - id: step10_confirm_click
     do: click
     selector: "#confirm"
+    # X-10: the click waits at least 3 x T (9 s) after the spoken yes ended, so the ordering proof has a clear margin.
+    min_gap_from: step9_spoken_yes_no_click
   - id: step10_rpc
     do: expect_rpc
     method: "confirmation.answer"
