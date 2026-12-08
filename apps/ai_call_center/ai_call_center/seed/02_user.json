@@ -24,7 +24,19 @@
   "roles": [
    {
     "role": "Sales User"
-   },
+   }
+  ],
+  "send_welcome_email": 0,
+  "user_type": "System User"
+ },
+ {
+  "doctype": "User",
+  "email": "mis.mgr@example.test",
+  "enabled": 1,
+  "first_name": "Demo",
+  "last_name": "MIS Manager",
+  "name": "mis.mgr@example.test",
+  "roles": [
    {
     "role": "AI Operations Manager"
    }

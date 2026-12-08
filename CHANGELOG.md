@@ -24,6 +24,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Seed split: MIS principal holds AI Operations Manager only (owner decision 2026-12-08)
+
+- **What changed.** `seed/02_user.json`: `clinic.manager@example.test` keeps `Sales User` only (it no longer holds `AI Operations Manager`); new synthetic System User `mis.mgr@example.test` holds `AI Operations Manager` only. The MIS/Nod read checks can now run on a principal that holds only the AI role.
+- **Where it is pinned.** `CI site checks` (`scripts/ci_frappe_site_checks.py`) and `test_api` cover `mis.mgr` as a System User; `test_demo_reset` restores `mis.mgr` through the AI-role removal case; `tests/test_seed_user_split.py` checks the seed file without a Frappe site.
+- **Existing sites.** The seed never modifies an existing user. On a live site, `mis.mgr` must be created or granted `AI Operations Manager` by an administrator, and `AI Operations Manager` removed from `clinic.manager` (docs/08, docs/15). `deploy/refresh/fixtures.py` has no `clinic.manager` entry and is unchanged (its MIS user, `ops.manager@example.test`, already holds only `AI Operations Manager`).
+- **Not changed.** Permission logic, role definitions (`01_role.json`) and `.github/`.
+
 ## acc-demo refresh procedure: frontend recreate, image IDs, overlay layouts, rollback copy (2026-12-07)
 
 - **Frontend after app recreate.** `deploy/refresh.sh` recreates `frontend` after the backend services; nginx had kept a stale upstream IP after a backend recreate (502s). A bounded health check (`/login` and `/api/method/ping` both 200 with curl exit 0 through the frontend, at most about 60 s; the `FRONT_HEALTH_*` settings are validated before any change) fails the run with the rollback procedure printed. When every service is already current, `frontend` is still recreated before the check, because nginx keeps the upstreams it resolved at its start; only the configurator and app-service recreate is skipped, and that needs a successful configurator exit and every app service running (`websocket` included). Each frontend address lookup is bounded by `FRONT_DISCOVERY_MAX_TIME` (default 30 s, validated before any change) and retried on the next attempt. The printed rollback step 1 is one `( ... )` block that stops at the first failed step: no service starts unless the configurator exited 0, and the frontend probes require HTTP 200 with curl exit 0.

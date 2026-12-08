@@ -73,7 +73,7 @@ from ai_call_center.tests.support import SITE, HttpTimeout, Residue, http
 TAG = "BOOK03"  # customer_name prefix of every Appointment these tests create (residue-checked)
 SETTINGS = "Appointment Booking Settings"
 PARTY = "Demo Clinic - Patient A"  # seeded synthetic Customer (no Lead is created when party is set)
-# F-EVT: clinic.manager@example.test (Sales User + AI Operations Manager) is a Nod-only, booking-blind principal now:
+# F-EVT: an AI Operations Manager principal (the seeded mis.mgr@example.test, AI role only, split 2026-12-08) is a Nod-only, booking-blind principal:
 # native assignment to it needs a share that refuse_booking_share refuses, so the pool's third member is a plain
 # Sales User created for these tests (ensure_pool_sales_user). agent.one and reception.staff are Sales Users only.
 POOL_SALES_USER = "pool.sales@example.test"

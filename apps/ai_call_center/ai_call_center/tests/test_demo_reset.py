@@ -253,7 +253,7 @@ class TestDemoReset(FrappeTestCase):
 	# --- (c2) AI Operations Manager: install metadata ignored, real drift restored ---------------------
 
 	MANAGER_ROLE = "AI Operations Manager"
-	MANAGER_USER = "clinic.manager@example.test"
+	MANAGER_USER = "mis.mgr@example.test"  # AI Operations Manager only (split 2026-12-08)
 
 	def test_reset_ignores_role_is_custom_install_metadata(self) -> None:
 		# Frappe auto-creates every role named in a DocType's DocPerms (here AI Operations Manager,
@@ -303,7 +303,7 @@ class TestDemoReset(FrappeTestCase):
 		self.assertNotIn("not_restored", first)
 		self.assertEqual(
 			[row.role for row in frappe.get_doc("User", self.MANAGER_USER).roles],
-			["Sales User", self.MANAGER_ROLE],
+			[self.MANAGER_ROLE],
 		)
 		self.assertEqual(self._reset(), {"inserted": [], "restored": []})
 
