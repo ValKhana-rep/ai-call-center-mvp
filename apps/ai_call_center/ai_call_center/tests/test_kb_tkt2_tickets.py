@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import frappe
 
-from ai_call_center import boundary, journal, profile, sessions, ticket_guard
+from ai_call_center import boundary, journal, nod_access, profile, sessions, ticket_guard
 from ai_call_center.api import ticket  # registers the ticket tools
 from ai_call_center.boundary import AI_RECEPTIONIST, PolicyRefused
 from ai_call_center.tests.kb_tkt2_support import TicketResidue, email_queue_count
@@ -585,6 +585,43 @@ class TestAssignTicket(TicketToolTestCase):
 		again = {**body, "expected_version": message["data"]["version"]}
 		self.assertError(self.tool("assign_ticket", again, corr=corr), 403, "policy_refused")
 		self.assertOneDenialRow(corr["X-Correlation-ID"], reason="already_assigned")
+
+	def test_nod_only_supervisor_with_leftover_hd_agent_is_refused_and_a_normal_agent_accepted(self) -> None:
+		"""A Nod-only supervisor (``AI Team Supervisor``) with a leftover active ``HD Agent`` record and team
+		membership is not an assignee: ``assign_ticket`` writes the ToDo directly, so ``refuse_assignment_share``
+		never runs. A normal Helpdesk agent of the same team is accepted."""
+		agent = self.tickets.agent()
+		supervisor = self.residue.user("sup", [nod_access.SUPERVISOR_ROLE])
+		frappe.get_doc(
+			{"doctype": "HD Agent", "user": supervisor.user, "agent_name": "sup", "is_active": 1}
+		).insert(ignore_permissions=True)
+		self.tickets.agents.append(supervisor.user)  # removed with the other HD Agent fixtures
+		frappe.db.commit()
+		self.assertTrue(nod_access.is_restricted_nod_principal(supervisor.user))
+		team = self.tickets.team([agent.user, supervisor.user])
+		body = {"category": "faq", "summary": unique("ticket"), "issue": "Hours?"}
+		data = self.committed(self.tool("create_ticket", body))["data"]
+		frappe.db.set_value("HD Ticket", data["ticket_id"], "agent_group", team, update_modified=False)
+		frappe.db.commit()
+		assign = {
+			"ticket_id": data["ticket_id"],
+			"assignee": supervisor.user,
+			"team": team,
+			"reason": "Policy routing",
+			"expected_version": data["version"],
+		}
+		corr = self.residue.correlation("assign-supervisor")
+		self.assertError(self.tool("assign_ticket", assign, corr=corr), 403, "policy_refused")
+		self.assertOneDenialRow(
+			corr["X-Correlation-ID"], result_code="policy_refused", reason="assignee_not_eligible"
+		)
+		self.assertEqual(self.tickets.open_todos(data["ticket_id"]), [])
+
+		accepted = self.committed(self.tool("assign_ticket", {**assign, "assignee": agent.user}))
+		self.assertEqual(accepted["data"]["assignee"], agent.user)
+		self.assertEqual(
+			[t.allocated_to for t in self.tickets.open_todos(data["ticket_id"])], [agent.user]
+		)
 
 	def test_ai_principal_cannot_read_assignment_todos_but_the_assignee_can(self) -> None:
 		"""P3 (f): the assignment ToDo is owned by the AI principal (its owner and ``assigned_by``), which
