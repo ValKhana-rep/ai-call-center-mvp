@@ -229,3 +229,11 @@ Commands for steps 1 and 5 (read-only):
 | O-3 | Readback credentials for the record checks come from `request_secret` at run time (file delivery, removed after the run). Not stored on the workstation. |
 | O-5 | Cleanup method: (a) owner Desk deletion from the candidates list, or (b) a new reviewed synthetic-only command. Until decided, no run creates records that cannot be removed. |
 | O-7 | Video: omitted (no-video fallback above). Retention: no new period; existing evidence rules apply. |
+
+## Known limit: record listing cap
+
+The snapshot lists the names of every counted record type through `acc_client.list_names`, which refuses
+when a type reaches 1000 rows. On a long-lived site, Event or TP Call Log will eventually pass that
+size and every live call will then stop before a slot is reserved. This fails closed (no call is spent),
+but it blocks testing: if it happens, narrow the snapshot to the run window instead of raising the cap
+blindly, and record the change.
