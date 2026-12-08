@@ -24,6 +24,10 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: X-07 Nod-only supervisor reads without an HD Agent (AI Council 2026-12-08, unanimous)
+
+- **X-07.** A Nod-only supervisor provisioned as A-10 designs it (no HD Agent record) read nothing: Helpdesk's HD Ticket hooks treat a user without an active HD Agent as a customer, and the AI Team Queue (`frappe.get_list`) and `ticket_detail` (`has_permission` with the document) inherited that refusal. Both now read through the explicit Nod scope: the queue uses `frappe.get_all` with the own-team `agent_group` filter, `ticket_detail` uses the existing `ticket_in_nod_scope` and the doctype-level read check without a document. Native paths are unchanged (`ticket_query_conditions` and `ticket_has_permission` untouched). Fail closed: a `User Permission` on HD Ticket or HD Team refuses both reads, and an AI service role holder with a Nod role is refused (`ai_service_role_refused`). Tests: `test_nod02b_read_tools` `TestNoHdAgentSupervisor` (6), `test_nod02c_management` `TestDetailThenRequestWithoutHdAgent` (1); the supervisor fixture of `test_nod02b_read_tools` and `test_nod_mcp_allowlist` no longer gives a supervisor an HD Agent record (the HD Agent variant stays where it is under test). `ci/frappe_min_tests.txt` 737 → 744 (`test_nod02b_read_tools` 30 → 36, `test_nod02c_management` 48 → 49). Docs 12 §2.2 updated.
+
 ## Unreleased: X-03 User.api_key masked in Version history
 
 - New `Version` `before_insert` hook (`version_guard.py`) replaces non-empty `User.api_key` values in Frappe change records with `[REDACTED]` before they are stored; Version rows already written are not rewritten by this change. `ci/frappe_min_tests.txt` 737 → 745.

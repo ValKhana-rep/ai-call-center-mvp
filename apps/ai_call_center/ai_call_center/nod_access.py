@@ -238,6 +238,23 @@ def ticket_in_nod_scope(user: str, ticket_id: str) -> bool:
 	return bool(team) and team in own_teams(user)
 
 
+def has_ticket_scope_user_permission(user: str) -> bool:
+	"""Whether ``user`` has a ``User Permission`` on ``HD Ticket`` or ``HD Team`` (X-07).
+
+	The Nod read paths (``ticket_detail``, the AI Team Queue) read with ``frappe.get_all`` or a doctype-level
+	permission check, and neither applies User Permissions. They refuse such a user instead of silently
+	ignoring the restriction (fail closed): the caller then gets the same refusal as a missing ticket on
+	``ticket_detail`` and a refused report on the queue."""
+	return bool(
+		frappe.get_all(
+			"User Permission",
+			filters={"user": user, "allow": ["in", [TICKET, "HD Team"]]},
+			pluck="name",
+			limit=1,
+		)
+	)
+
+
 # --- sanctioned reads ---------------------------------------------------------------------------
 
 

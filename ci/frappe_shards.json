@@ -96,11 +96,11 @@
       "seconds": 3.5
     },
     "ai_call_center.tests.test_nod02b_read_tools": {
-      "tests": 30,
+      "tests": 36,
       "seconds": 54.0
     },
     "ai_call_center.tests.test_nod02c_management": {
-      "tests": 48,
+      "tests": 49,
       "seconds": 140.1
     },
     "ai_call_center.tests.test_nod_mcp_allowlist": {

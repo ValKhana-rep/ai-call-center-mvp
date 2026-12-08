@@ -5,8 +5,11 @@ Read-only. Nod calls it with the caller's own API key through Frappe's report AP
 ``AI Operations Manager``) AND ``report`` permission on ``HD Ticket``. Rows are the caller's own
 teams' tickets only: ``agent_group`` must be one of the caller's enabled ``HD Team`` memberships (an
 explicit filter, independent of Helpdesk's ``restrict_tickets_by_agent_group`` setting and of any
-team's ``ignore_restrictions``), read with ``frappe.get_list`` under the caller's permissions inside
-``nod_access.sanctioned_read``. Columns never include the customer identity fields or free text.
+team's ``ignore_restrictions``), read with ``frappe.get_all`` inside ``nod_access.sanctioned_read`` (X-07):
+``get_all`` does not apply Helpdesk's ``permission_query_conditions``, which treat a user without an active
+HD Agent record as a customer, so a Nod-only supervisor with no HD Agent sees its own teams' tickets. The
+explicit ``agent_group`` filter is the scope; a caller with a ``User Permission`` on HD Ticket or HD Team is
+refused (fail closed). Columns never include the customer identity fields or free text.
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ def require_caller() -> str:
 		require_record_reader(user)
 	except frappe.PermissionError:
 		frappe.throw(
-			_("Your user can read protected ticket fields and is not a Nod record reader."),
+			_("Your user is not a Nod record reader (protected ticket fields or an AI service role)."),
 			frappe.PermissionError,
 		)
 	return user
@@ -56,6 +59,12 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 	category = filters.get("status_category") or "Open"
 	if category not in STATUS_CATEGORIES:
 		frappe.throw(_("Status Category must be one of {0}.").format(", ".join(STATUS_CATEGORIES)))
+	if nod_access.has_ticket_scope_user_permission(user):
+		# X-07 fail closed: ``get_all`` would ignore a User Permission that restricts HD Ticket or HD Team.
+		frappe.throw(
+			_("Your user has a User Permission on HD Ticket or HD Team; the team queue is not available."),
+			frappe.PermissionError,
+		)
 	teams = nod_access.own_teams(user)
 	selected = teams
 	if filters.get("team"):
@@ -70,9 +79,11 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 		if filters.get("priority"):
 			query_filters.append(["priority", "=", filters["priority"]])
 		with nod_access.sanctioned_read():
+			# X-07: get_all (ignore_permissions) instead of get_list: Helpdesk's HD Ticket permission hooks treat a
+			# user without an active HD Agent record as a customer. The scope is the explicit agent_group filter.
 			rows = [
 				dict(r)
-				for r in frappe.get_list(
+				for r in frappe.get_all(
 					nod_access.TICKET,
 					fields=list(QUEUE_FIELDS),
 					filters=query_filters,

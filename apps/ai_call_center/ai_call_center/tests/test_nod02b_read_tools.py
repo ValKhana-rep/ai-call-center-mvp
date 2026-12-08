@@ -37,7 +37,7 @@ import frappe.share
 from frappe.core.doctype.user.user import generate_keys
 from frappe.desk.doctype.notification_settings.notification_settings import create_notification_settings
 from frappe.tests.utils import FrappeTestCase
-from frappe.utils import add_to_date, now_datetime
+from frappe.utils import add_to_date, cint, now_datetime
 
 from ai_call_center import boundary, nod_access, ticket_guard
 from ai_call_center.api import management_read
@@ -214,9 +214,17 @@ class Nod02bTestCase(FrappeTestCase):
 			principal.api_key = frappe.db.get_value("User", user, "api_key")
 			frappe.db.commit()
 
-	def supervisor(self, label: str = "sup", extra_roles: tuple[str, ...] = ()) -> Principal:
+	def supervisor(
+		self, label: str = "sup", extra_roles: tuple[str, ...] = (), *, hd_agent: bool = False
+	) -> Principal:
+		"""A Nod supervisor as the A-10 design provisions it: ``AI Team Supervisor`` and NO HD Agent record
+		(X-07; Helpdesk's hooks then treat it as a customer on every native path, and the Nod read tools must
+		work anyway). ``hd_agent=True`` adds the active HD Agent record that ``helpdesk.utils.is_agent``
+		counts (the leftover-record case, see TestNativeAssignmentWrites). A holder of the native ``Agent``
+		role is native Helpdesk staff: it keeps the HD Agent record Helpdesk gives it, as before."""
 		principal = self.residue.user(label, [SUPERVISOR, *extra_roles])
-		self.make_agent(principal, keep_agent_role="Agent" in extra_roles)
+		if hd_agent or "Agent" in extra_roles:
+			self.make_agent(principal, keep_agent_role="Agent" in extra_roles)
 		return principal
 
 	def ensure_role(self, role: str) -> None:
@@ -802,7 +810,8 @@ class TestNativeAssignmentWrites(Nod02bTestCase):
 		lists only the supervisor, whom the assignment rule skips, so the ticket starts unassigned."""
 		from helpdesk.utils import is_agent
 
-		sup = self.supervisor()
+		# X-05/X-05b: this is the leftover-HD-Agent case on purpose (a restricted principal Helpdesk counts as agent)
+		sup = self.supervisor(hd_agent=True)
 		other = self.residue.user("other", ["Agent"])
 		self.make_agent(other, keep_agent_role=True)
 		ticket = self.ticket(self.team([sup.user]))
@@ -1384,3 +1393,141 @@ class TestReports(Nod02bTestCase):
 		self.assertIn(DETAIL, boundary.PUBLISHED_METHODS)
 		response = http("POST", DETAIL_PATH, headers=self.supervisor().auth, json_body={"ticket_id": "x"})
 		self.assertEqual(response.status, 405, response.body)
+
+
+class TestNoHdAgentSupervisor(Nod02bTestCase):
+	"""X-07 (AI Council 2026-12-08, unanimous: Opus 9, Astra 9, Hydrogen 9). A Nod-only supervisor provisioned
+	as A-10 designs it has NO HD Agent record. Helpdesk's HD Ticket hooks then treat it as a customer on every
+	native path, so ``ticket_detail`` and the AI Team Queue must read without them and enforce the Nod scope
+	themselves. Every other read path stays closed. The tests use supervisors without an HD Agent record
+	(``supervisor()``); a control in each test shows that the key authenticates."""
+
+	def test_x07_queue_and_detail_show_own_team_tickets_to_a_supervisor_without_hd_agent(self) -> None:
+		"""Own-team open tickets in the queue and a ticket_detail for an own-team ticket the supervisor did
+		not raise; the response keeps the documented keys and no customer identity or description."""
+		from helpdesk.utils import is_agent
+
+		sup = self.supervisor()
+		self.assertFalse(is_agent(sup.user))  # the A-10 provisioning: no active HD Agent record
+		ticket_a = self.ticket(self.team([sup.user]))
+		ticket_b = self.ticket(self.team([sup.user]))
+		self.assertEqual(self.queue_tickets(sup), {ticket_a["name"], ticket_b["name"]})
+		report = self.report(sup, QUEUE, OPEN)  # the same report run as the queue check above
+		self.assertEqual(report.status, 200, report.body)
+		self.assertEqual([c["fieldname"] for c in report.message["columns"]], QUEUE_COLUMNS)
+		self.assertNoLeak(report, ticket_a)  # customer identity and description never in the queue
+		response, _ = self.detail(sup, ticket_a["name"], "x07-own")
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(response.message["status"], "ok")
+		data = response.message["data"]
+		self.assertEqual(set(data), DETAIL_KEYS)
+		self.assertEqual(data["ticket_id"], ticket_a["name"])
+		self.assertEqual(data["subject"], ticket_a["subject"])
+		self.assertNoLeak(response, ticket_a)
+
+	def test_x07_other_team_no_team_missing_and_shared_tickets_are_not_found_and_not_queued(self) -> None:
+		"""Another team's ticket, a team-less ticket, a missing id and an explicitly DocShared other-team ticket
+		answer the same 404 not_found; none of them is in the queue. The share is effective natively (a
+		control), so the refusal is the tool's scope and not a missing grant."""
+		sup = self.supervisor()
+		own = self.ticket(self.team([sup.user]))
+		other = self.ticket(self.team([]))
+		teamless = self.ticket(None)
+		shared = self.ticket(self.team([]))
+		frappe.share.add_docshare(
+			"HD Ticket", shared["name"], sup.user, read=1, flags={"ignore_share_permission": True}
+		)
+		frappe.db.commit()
+		native = http("GET", f"/api/resource/HD Ticket/{shared['name']}", headers=sup.auth)
+		self.assertEqual(native.status, 200, native.body)  # control: the share is effective natively
+		control, _ = self.detail(sup, own["name"], "x07-control")
+		self.assertEqual(control.status, 200, control.body)
+		for ticket in (other, teamless, shared):
+			response, _ = self.detail(sup, ticket["name"], "x07-out")
+			with self.subTest(ticket=ticket["name"]):
+				self.assertNotFound(response)
+				self.assertNoLeak(response, ticket, subject=True)
+		missing, _ = self.detail(sup, tag("missing"), "x07-missing")
+		self.assertNotFound(missing)
+		queue = self.report(sup, QUEUE, OPEN)
+		self.assertEqual(queue.status, 200, queue.body)
+		self.assertEqual({row["ticket"] for row in queue.message["result"]}, {own["name"]})
+		for ticket in (other, teamless, shared):
+			self.assertNotIn(ticket["name"], json.dumps(queue.body, default=str))
+
+	def test_x07_native_paths_still_read_nothing_without_hd_agent(self) -> None:
+		"""The native paths of an own-team ticket still answer a documented denial or an empty result (the
+		Helpdesk hooks deny a non-agent, the ACC hooks deny outside sanctioned reads), never the ticket."""
+		sup = self.supervisor()
+		ticket = self.ticket(self.team([sup.user]))
+		control, _ = self.detail(sup, ticket["name"], "x07-native-control")
+		self.assertEqual(control.status, 200, control.body)
+		for label, (path, query) in self.native_calls(ticket).items():
+			response = http("GET", path, headers=sup.auth, query=query)
+			with self.subTest(path=label):
+				self.assertNativeNothing(response, label)
+				self.assertNoLeak(response, ticket, subject=True)
+
+	def test_x07_user_permission_on_ticket_or_team_fails_closed(self) -> None:
+		"""A ``User Permission`` restricting HD Ticket or HD Team would be ignored by ``frappe.get_all`` and the
+		doctype-level read check, so both reads refuse the supervisor while the permission exists: the queue
+		is a refused report (403) and ticket_detail is the same not_found as a missing ticket."""
+		sup = self.supervisor()
+		team = self.team([sup.user])
+		ticket = self.ticket(team)
+		self.assertEqual(self.queue_tickets(sup), {ticket["name"]})  # control, no User Permission
+		for allow, value in (("HD Ticket", ticket["name"]), ("HD Team", team)):
+			with self.subTest(allow=allow):
+				permission = frappe.get_doc(
+					{"doctype": "User Permission", "user": sup.user, "allow": allow, "for_value": value}
+				).insert(ignore_permissions=True)
+				frappe.db.commit()
+				try:
+					report = self.report(sup, QUEUE, OPEN)
+					self.assertEqual(report.status, 403, report.body)
+					self.assertNotIn(ticket["name"], json.dumps(report.body, default=str))
+					response, _ = self.detail(sup, ticket["name"], f"x07-up-{allow}")
+					self.assertNotFound(response)
+					self.assertNoLeak(response, ticket, subject=True)
+				finally:
+					frappe.delete_doc("User Permission", permission.name, ignore_permissions=True, force=True)
+					frappe.db.commit()
+		self.assertEqual(self.queue_tickets(sup), {ticket["name"]})  # restored after the permissions are gone
+
+	def test_x07_supervisor_who_also_holds_an_ai_service_role_is_refused(self) -> None:
+		"""An AI service role holder keeps no Nod read: the boundary's role allow-list would pass the supervisor
+		role, so ``require_record_reader`` refuses it explicitly (reason ``ai_service_role_refused``), on the
+		detail read (audited) and on the queue. A supervisor without the role still reads (control)."""
+		self.ensure_role(AUTOMATION)
+		control = self.supervisor("ctl")
+		control_ticket = self.ticket(self.team([control.user]))
+		response, _ = self.detail(control, control_ticket["name"], "x07-ai-control")
+		self.assertEqual(response.status, 200, response.body)
+		for index, role in enumerate(("AI Receptionist", "AI Trusted Runtime", AUTOMATION)):
+			principal = self.supervisor(f"ai{index}", (role,))
+			ticket = self.ticket(self.team([principal.user]))
+			with self.subTest(role=role):
+				response, corr = self.detail(principal, ticket["name"], f"x07-ai-{index}")
+				self.assertEqual(response.status, 403, response.body)
+				self.assertNoLeak(response, ticket, subject=True)
+				rows = self.residue.audit_by_correlation(corr)
+				self.assertEqual([(r.result_code, r.reason) for r in rows], [("forbidden", "ai_service_role_refused")])
+				report = self.report(principal, QUEUE, OPEN)
+				self.assertEqual(report.status, 403, report.body)
+				self.assertNotIn(ticket["name"], json.dumps(report.body, default=str))
+
+	def test_x07_queue_and_detail_fields_carry_no_protected_or_higher_level_field(self) -> None:
+		"""The allow-listed fields of both reads are never a protected field (customer identity) and never above
+		permission level 7, the level the supervisor role reads by design (R1). ``frappe.get_all`` selects
+		without the role's field-level check, so the lists themselves carry this guarantee. Standard fields
+		(``name``, ``modified``) have no permission level and count as level 0."""
+		from ai_call_center.report.ai_team_queue.ai_team_queue import QUEUE_FIELDS
+
+		meta = frappe.get_meta(nod_access.TICKET)
+		fields = {*management_read.DETAIL_FIELDS, *QUEUE_FIELDS}
+		levels = {}
+		for fieldname in fields:
+			field = meta.get_field(fieldname)
+			levels[fieldname] = cint(field.permlevel) if field else 0
+		self.assertFalse(set(PROTECTED) & fields)
+		self.assertTrue(all(level in (0, 7) for level in levels.values()), levels)

@@ -8,8 +8,11 @@ Administrator - is refused by the role allow-list). A caller that natively reads
 HD Ticket fields (a working Helpdesk role, see ``nod_access``) is refused: its key would expose those
 fields on native paths, so it is not a Nod record reader. A ticket that does not exist and one outside
 the caller's scope give the same ``not_found``: a supervisor reads only a ticket of one of their own
-enabled teams that they may also read natively; an ``AI Operations Manager`` reads no individual ticket.
-The scope is enforced here, so an explicit DocShare never widens it. Only the allow-listed fields below
+enabled teams, with no HD Ticket / HD Team ``User Permission`` (fail closed); an ``AI Operations Manager``
+reads no individual ticket. The read needs no Helpdesk agent record (X-07): the scope is the explicit
+``nod_access.ticket_in_nod_scope`` check and the doctype-level read permission of the supervisor role
+(``frappe.has_permission`` without a document, which runs no per-document controller hook). The scope is
+enforced here, so an explicit DocShare never widens it. Only the allow-listed fields below
 are returned; the customer identity fields
 (``raised_by``, ``contact``, ``customer``), the free text (``description``, ``resolution_details``,
 ``summary``, feedback), communications and comments never are.
@@ -25,7 +28,7 @@ from frappe.utils import now_datetime
 
 from ai_call_center import nod_access
 from ai_call_center.api.kb import rfc3339
-from ai_call_center.boundary import Forbidden, NotFound, ai_method, text
+from ai_call_center.boundary import Forbidden, NotFound, ai_method, is_ai_role_holder, text
 
 # HD Ticket fields returned by ticket_detail (all at permission level 0 or 7).
 DETAIL_FIELDS = (
@@ -44,6 +47,10 @@ DATETIME_FIELDS = ("response_by", "resolution_by", "first_responded_on", "resolu
 
 
 def require_record_reader(user: str) -> None:
+	# X-07: the Nod read paths no longer inherit Helpdesk's check (it refused an AI role holder as a customer
+	# without a Helpdesk agent record), so an AI service role holder with a Nod role is refused here explicitly.
+	if is_ai_role_holder(user):
+		raise Forbidden("ai_service_role_refused")
 	if nod_access.reads_protected_fields(user):
 		raise Forbidden("nod_principal_reads_protected_fields")
 
@@ -68,10 +75,14 @@ def ticket_detail(ticket_id: str) -> dict[str, Any]:
 	with nod_access.sanctioned_read():
 		# The Nod scope is decided here, not by Frappe: an explicit DocShare satisfies ``has_permission`` and
 		# bypasses the controller hooks, so it must not widen what this tool returns (R10, document 12).
+		# X-07: no document-level ``has_permission``. Without a document Frappe checks only the role's doctype
+		# permission (``frappe/permissions.py`` ``has_permission``: ``get_role_permissions``), so no per-app
+		# controller hook runs; Helpdesk's hook refuses a user without an active HD Agent record as a customer.
 		visible = (
 			bool(frappe.db.exists(nod_access.TICKET, ticket_id))
+			and not nod_access.has_ticket_scope_user_permission(user)
 			and nod_access.ticket_in_nod_scope(user, ticket_id)
-			and frappe.has_permission(nod_access.TICKET, "read", doc=ticket_id, user=user)
+			and frappe.has_permission(nod_access.TICKET, "read", user=user, ignore_share_permissions=True)
 		)
 		if not visible:
 			raise NotFound("not_found")
