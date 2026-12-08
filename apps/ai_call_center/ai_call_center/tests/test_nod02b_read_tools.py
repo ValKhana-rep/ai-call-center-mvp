@@ -1636,7 +1636,7 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		self.assertEqual(queue.status, 200, queue.body)
 		self.assertEqual({row["ticket"] for row in queue.message["result"]}, {own["name"]})
 		for ticket in (other, teamless, shared):
-			self.assertNotIn(ticket["name"], json.dumps(queue.body, default=str))
+			self.assertEqual(count_name_leaks(queue.body, ticket["name"]), 0, queue.body)
 
 	def test_x07_native_paths_still_read_nothing_without_hd_agent(self) -> None:
 		"""The native paths of an own-team ticket still answer a documented denial or an empty result (the
