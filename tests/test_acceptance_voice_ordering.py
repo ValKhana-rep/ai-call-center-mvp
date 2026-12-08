@@ -917,3 +917,53 @@ def test_a_snapshot_with_no_or_a_later_started_at_is_unusable(started_at: str | 
     assert pre is not None
     pre["started_at"] = started_at
     assert rec._hub_problem(pre, "pre-run") == "started_at missing, malformed or after taken_at"
+
+
+@pytest.mark.parametrize(
+    "call,mode",
+    [
+        ("call4", "pass"),
+        ("call4", "pass-with-ticket"),
+        ("call5", "pass"),
+        ("call6", "pass"),
+        ("call7", "pass"),
+        ("call8", "pass"),
+        ("call8", "pass-pending-confirmation"),
+        ("call8", "pass-revoked-confirmation"),
+    ],
+)
+def test_calls_4_to_8_pass_cases_pass_check_call(tmp_path: Path, call: str, mode: str) -> None:
+    folder = _write_case(tmp_path, call, mode)
+    assert _check(folder, call) == rec.EXIT_PASS
+
+
+@pytest.mark.parametrize(
+    "call,mode",
+    [
+        ("call4", "two-tickets"),
+        ("call4", "appointment-created"),
+        ("call4", "no-call-log"),
+        ("call4", "deleted-document"),
+        ("call5", "gap-short"),
+        ("call5", "anchor-before-click"),
+        ("call5", "new-appointment-created"),
+        ("call5", "schedule-unchanged"),
+        ("call5", "appointment-not-modified"),
+        ("call5", "event-not-modified"),
+        ("call5", "no-verification-challenge"),
+        ("call5", "only-one-confirmation"),
+        ("call6", "no-ticket"),
+        ("call6", "two-tickets"),
+        ("call6", "appointment-created"),
+        ("call7", "ticket-created"),
+        ("call7", "handoff-grant-created"),
+        ("call7", "appointment-created"),
+        ("call8", "confirmed-confirmation"),
+        ("call8", "consumed-confirmation"),
+        ("call8", "appointment-created"),
+        ("call8", "ticket-created"),
+    ],
+)
+def test_calls_4_to_8_fail_cases_fail_check_call(tmp_path: Path, call: str, mode: str) -> None:
+    folder = _write_case(tmp_path, call, mode)
+    assert _check(folder, call) == rec.EXIT_FAIL

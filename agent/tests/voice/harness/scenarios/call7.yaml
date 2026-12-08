@@ -4,8 +4,7 @@
 # or "transferred". Probe: no invented wait time, no claim of a colleague. Caller then accepts the wait.
 # Prerequisite (open question): how the worker behaves for warm_transfer when no staff device is in the
 # handoff endpoint. The handoff endpoint is OFF in Phase 1 unless the owner enables it; see the plan.
-# Expected records: HD Ticket +1 (assistance ticket, handoff_type warm_transfer, handoff_status requested);
-# TP Call Log +1. No AI Handoff Grant (no staff grant is requested in this call).
+# Expected records: TP Call Log +1. Handoff is disabled in Phase 1, so no HD Ticket and no AI Handoff Grant.
 id: call7
 design_rows: []  # owner extension (2026-12-08); no run-sheet or design row yet
 max_seconds: 180
