@@ -4,11 +4,25 @@ Idempotent. Existing records are never deleted. Synthetic data only: every e-mai
 No passwords, no API keys (owner-attended step, see README). Mail is muted in-process.
 Refuses unless SITE is demo-clinic.localhost AND the demo reset marker is set (refresh.sh --set-reset-keys).
 
+Identity labels (orchestrator ruling 2026-12-08, IDENTITY-MAPPING-DECISION-2026-12-08.md; docs/08 steps 20c, 20d):
+  SUP-A     nod-feasibility-sup@example.test   owner-created Nod test identity. NEVER created, changed or keyed here.
+                                               Membership only: if it exists and holds AI Team Supervisor, it is made
+                                               an HD Agent (if not already) and a member of Demo Support A. Otherwise
+                                               "SUP-A missing or wrong role: skipped" and the Nod map is marked not ready.
+                                               Its roles are never modified. It is the principal of every Nod map row.
+  SUP-B     ai.supervisor@example.test         second own-team supervisor (AI Team Supervisor only, Demo Support A).
+  SUP-OUT   ai.supervisor.b@example.test       out-of-team supervisor (AI Team Supervisor only, Demo Support B only).
+  MIS       mis.mgr@example.test               owner-approved seed split user. Read only here, never created.
+  STAFF-1   demo-agent@example.test            staff browser identity. Read only here.
+  READBACK  acc.readback@example.test          read-back identity. Read only here.
+  ops.manager@example.test is a LEGACY refresh-fixture identity kept for postcheck.py. It is NOT used for Nod or MIS
+  acceptance rows.
+
 Creates:
-  AI Team Supervisor   ai.supervisor: AI Team Supervisor ONLY, an HD Agent, member of Demo Support A only.
-                       The role comes from the Nod work (int/p7b-nod-read); the step fails visibly without it.
-  Second team          Demo Support B (support.three, support.four), plus demo-fx-out-of-team-1 on Team B.
-  MIS manager          ops.manager: AI Operations Manager ONLY (a separate identity from clinic.manager).
+  AI Team Supervisor   ai.supervisor (SUP-B) and ai.supervisor.b (SUP-OUT): AI Team Supervisor ONLY, an HD Agent each.
+                       SUP-B is a member of Demo Support A; SUP-OUT of Demo Support B only. SUP-A is membership only.
+  Second team          Demo Support B (support.three, support.four, SUP-OUT), plus demo-fx-out-of-team-1 on Team B.
+  Legacy MIS identity  ops.manager: AI Operations Manager ONLY (legacy, see above; clinic.manager is separate).
   Approver             manager.approver: Agent Manager, Desk login only, native write on the target tickets.
   Non-write manager    manager.nonwrite: Agent Manager plus a User Permission limiting it to Demo Support B, so it has
                        no write on the Team A target. This is the basis for the docs/08 20d wrong-actor case. The
@@ -19,7 +33,8 @@ Creates:
   Due dates (A-10)     response_by / resolution_by set on every demo-fx ticket, relative to run time (DUE_HOURS).
   Free slots (A-10)    no fixture appointment at FREE_SLOT_TIMES (14:00, 15:00, 16:00) on any weekday.
   Manifest (A-10)      one line on stdout: MANIFEST_MARK + JSON (users, teams, tickets with due state, appointments,
-                       free slots, Nod test-ID map). No secrets and no contact details. refresh.sh saves it.
+                       free slots, identities block, overdue definition, Nod test-ID map and its ready flag). No
+                       secrets, no keys, no password fields, no contact details. refresh.sh saves it.
 Not created: API keys, anything in AI Automation Settings, any delivery or mail setting.
 
 Caveat (unchanged): an existing @example.test user is overwritten to the roles above when they differ.
@@ -45,14 +60,24 @@ TZ = ZoneInfo("America/Jamaica")
 PREFIX = "demo-fx-"
 TEAM_A = "Demo Support A"
 TEAM_B = "Demo Support B"
-SUPERVISOR = "ai.supervisor@example.test"
+SUP_ROLE = "AI Team Supervisor"
+SUP_A = "nod-feasibility-sup@example.test"  # SUP-A: owner-created, membership only (never in USERS)
+SUP_B = "ai.supervisor@example.test"  # SUP-B: second own-team supervisor (Demo Support A)
+SUP_OUT = "ai.supervisor.b@example.test"  # SUP-OUT: out-of-team supervisor (Demo Support B only)
+MIS = "mis.mgr@example.test"  # MIS: created by the owner-approved seed split; read only here
+STAFF_1 = "demo-agent@example.test"  # STAFF-1: staff browser identity; read only here
+READBACK = "acc.readback@example.test"  # READBACK: read-back identity; read only here
+LEGACY_NOTE = {
+    "ops.manager@example.test": "legacy refresh-fixture identity (postcheck.py); not used for Nod/MIS acceptance rows; "
+    "the MIS principal is mis.mgr",
+}
 NONWRITE = "manager.nonwrite@example.test"
 APPT_TIME = "10:00:00"
 CUSTOMER_PREFIX = "Demo FX Patient"
 MANIFEST_MARK = "@@MANIFEST@@"
-MANIFEST_SCHEMA = 1
+MANIFEST_SCHEMA = 2
 
-# (email, first, last, EXACT roles). These are synthetic fixture users only.
+# (email, first, last, EXACT roles). These are synthetic fixture users only. SUP_A is deliberately absent.
 USERS = [
     ("support.one@example.test", "Support", "One", ["Agent"]),
     ("support.two@example.test", "Support", "Two", ["Agent"]),
@@ -62,13 +87,14 @@ USERS = [
     ("manager.approver@example.test", "Manager", "Approver", ["Agent Manager"]),
     (NONWRITE, "Manager", "NonWrite", ["Agent Manager"]),
     ("kb.approver@example.test", "KB", "Approver", ["Agent Manager"]),
-    ("ops.manager@example.test", "Ops", "Manager", ["AI Operations Manager"]),
-    (SUPERVISOR, "AI", "Supervisor", ["AI Team Supervisor"]),
+    ("ops.manager@example.test", "Ops", "Manager", ["AI Operations Manager"]),  # legacy, see LEGACY_NOTE
+    (SUP_B, "AI", "Supervisor", ["AI Team Supervisor"]),
+    (SUP_OUT, "AI", "Supervisor B", ["AI Team Supervisor"]),
 ]
 HD_AGENT_ROLES = {"Agent", "AI Team Supervisor"}
 TEAMS = {
-    TEAM_A: ["support.one@example.test", "support.two@example.test", SUPERVISOR],
-    TEAM_B: ["support.three@example.test", "support.four@example.test"],
+    TEAM_A: ["support.one@example.test", "support.two@example.test", SUP_B],
+    TEAM_B: ["support.three@example.test", "support.four@example.test", SUP_OUT],
 }
 # (subject, team, assignee or None, kind)
 TICKETS = [
@@ -100,29 +126,30 @@ NOD_TEST_MAP = [
     {
         "nod_test": "TKT-01",
         "plan_rows": ["FRP-02"],
-        "principal": SUPERVISOR,
+        "principal": SUP_A,
         "scope": TEAM_A,
         "check": "overdue ticket IDs in the answer equal the AI Team Queue report for the same principal, filters and "
-        "as-of time: no missing, no extra (team_queues[scope].overdue)",
+        "as-of time: no missing, no extra. Compare with team_queues[scope].overdue_resolution or "
+        "overdue_response as the test case states (see overdue_definition; report-1 is response-only)",
     },
     {
         "nod_test": "FRP-02",
         "plan_rows": ["FRP-02"],
-        "principal": SUPERVISOR,
+        "principal": SUP_A,
         "scope": TEAM_A,
-        "check": "same comparison as TKT-01, in the central FRP-02 session",
+        "check": "same comparison as TKT-01, in the central FRP-02 session (same overdue list choice as TKT-01)",
     },
     {
         "nod_test": "FRP-01",
         "plan_rows": ["FRP-01"],
-        "principal": SUPERVISOR,
+        "principal": SUP_A,
         "ticket": "in-team-1",
         "check": "own-team ticket read through the restricted key",
     },
     {
         "nod_test": "PRM-01",
         "plan_rows": ["PRM-01"],
-        "principal": SUPERVISOR,
+        "principal": SUP_A,
         "own_team_ticket": "in-team-2",
         "out_of_team_ticket": "out-of-team-1",
         "expected": {"own_team": "200", "out_of_team": "not_found"},
@@ -130,14 +157,14 @@ NOD_TEST_MAP = [
     {
         "nod_test": "TKT-05",
         "plan_rows": ["TKT-05"],
-        "principal": SUPERVISOR,
+        "principal": SUP_A,
         "out_of_team_ticket": "out-of-team-1",
         "expected": {"out_of_team": "not_found", "mutation": "none"},
     },
     {
         "nod_test": "TKT-03",
         "plan_rows": ["FRP-03", "FRP-04"],
-        "principal": SUPERVISOR,
+        "principal": SUP_A,
         "ticket": "in-team-1",
         "note": "the plan says 'T1' and does not define it; in-team-1 is ASSUMED, confirm before the session",
     },
@@ -147,6 +174,7 @@ CUSTOMERS = [f"{CUSTOMER_PREFIX} 01", f"{CUSTOMER_PREFIX} 02", f"{CUSTOMER_PREFI
 REPORT = []
 FAILURES = []
 TEAM_NAMES = {}
+NOD_STATE = {"ready": False}  # set True only by ensure_sup_a when SUP-A is usable; the manifest reports it
 
 
 def attempt(label, fn, *args):
@@ -194,6 +222,60 @@ def ensure_hd_agent(email):
         {"doctype": "HD Agent", "user": email, "agent_name": email.split("@")[0], "is_active": 1}
     ).insert(ignore_permissions=True)
     return "created"
+
+
+def user_roles(email):
+    if not frappe.db.exists("User", email):
+        return []
+    return sorted(frappe.get_all("Has Role", filters={"parent": email, "parenttype": "User"}, pluck="role"))
+
+
+def ensure_sup_a(email):
+    """SUP-A: membership only. Never creates the user and never changes its roles, keys or tokens.
+
+    Usable when the user exists and holds AI Team Supervisor. It is then made an HD Agent (if not already) and a member
+    of Demo Support A. Otherwise the step records a skip and the Nod map is marked not ready.
+    """
+    NOD_STATE["ready"] = False
+    if SUP_ROLE not in user_roles(email):
+        REPORT.append("SUP-A missing or wrong role: skipped")
+        return None
+    if not frappe.db.exists("HD Agent", {"user": email}):
+        frappe.db.savepoint("sup_a_hd_agent")
+        try:
+            frappe.get_doc(
+                {"doctype": "HD Agent", "user": email, "agent_name": email.split("@")[0], "is_active": 1}
+            ).insert(ignore_permissions=True)
+        except Exception as exc:
+            frappe.db.rollback(save_point="sup_a_hd_agent")
+            REPORT.append(f"SUP-A HD Agent could not be created ({type(exc).__name__}): skipped")
+            return None
+        REPORT.append("SUP-A: HD Agent created")
+    name = TEAM_NAMES.get(TEAM_A)
+    if not name:
+        raise RuntimeError(f"{TEAM_A} does not exist")
+    doc = frappe.get_doc("HD Team", name)
+    if email not in {row.user for row in doc.users}:
+        doc.append("users", {"user": email})
+        doc.save(ignore_permissions=True)
+        REPORT.append(f"SUP-A: membership added to {TEAM_A}")
+    NOD_STATE["ready"] = True
+    return None
+
+
+def read_identity(email, titles):
+    """Read-only manifest row: existence, enabled, roles, HD Agent and team titles. Never a key, token or password."""
+    if not frappe.db.exists("User", email):
+        return {"email": email, "present": False}
+    team_names = frappe.get_all("HD Team Member", filters={"user": email, "parenttype": "HD Team"}, pluck="parent")
+    return {
+        "email": email,
+        "present": True,
+        "enabled": bool(frappe.db.get_value("User", email, "enabled")),
+        "roles": user_roles(email),
+        "hd_agent": bool(frappe.db.exists("HD Agent", {"user": email})),
+        "teams": sorted(titles.get(name, name) for name in team_names),
+    }
 
 
 def ensure_team(title, members):
@@ -334,29 +416,59 @@ def _text(value):
     return str(value) if value is not None else None
 
 
-def build_manifest(as_of, users, teams, tickets, user_permissions, appointments, slots, customers):
+OVERDUE_DEFINITION = {
+    "overdue_resolution": "resolution_by is before as_of (due_state 'overdue'). Listed in overdue_resolution.",
+    "overdue_response": "response_by is before as_of and resolution_by is not (due_state 'response_overdue'): "
+    "response-only. Listed in overdue_response, never in overdue_resolution.",
+    "listed_separately": True,
+    "note": "The two lists are separate. The Nod comparison chooses the list its test case names; report-1 is "
+    "response-only and appears only in overdue_response.",
+}
+
+
+def build_manifest(
+    as_of,
+    users,
+    teams,
+    tickets,
+    user_permissions,
+    appointments,
+    slots,
+    customers,
+    identities=None,
+    nod_ready=False,
+):
     """Pure assembly of the manifest from already-read rows. Ticket rows carry team, assignees and due_state."""
     team_queues = {}
     for team in sorted({t["team"] for t in tickets}):
         in_team = sorted((t for t in tickets if t["team"] == team), key=lambda t: t["id"])
         team_queues[team] = {
-            "overdue": [t["id"] for t in in_team if t["due_state"] == "overdue"],
-            "response_overdue": [t["id"] for t in in_team if t["due_state"] == "response_overdue"],
+            "overdue_resolution": [t["id"] for t in in_team if t["due_state"] == "overdue"],
+            "overdue_response": [t["id"] for t in in_team if t["due_state"] == "response_overdue"],
             "on_time": [t["id"] for t in in_team if t["due_state"] == "on_time"],
         }
+    overdue_ids = {
+        "overdue_resolution": sorted(t["id"] for t in tickets if t["due_state"] == "overdue"),
+        "overdue_response": sorted(t["id"] for t in tickets if t["due_state"] == "response_overdue"),
+    }
     return {
         "schema": MANIFEST_SCHEMA,
         "as_of": as_of,
         "timezone": "America/Jamaica",
         "note": "synthetic fixtures only (example.test, Demo FX names); times are site-local naive strings",
+        "identities": identities or {},
         "users": users,
         "teams": teams,
         "tickets": sorted(tickets, key=lambda t: t["fixture"]),
+        "overdue_definition": OVERDUE_DEFINITION,
+        "overdue_ids": overdue_ids,
         "team_queues": team_queues,
         "user_permissions": user_permissions,
         "customers": customers,
         "appointments": appointments,
         "free_slots": slots,
+        "nod_test_map_ready": bool(nod_ready),
+        "nod_test_map_principal": SUP_A,
         "nod_test_map": NOD_TEST_MAP,
     }
 
@@ -369,14 +481,26 @@ def collect_manifest(now, days):
         if not frappe.db.exists("User", email):
             users.append({"email": email, "present": False})
             continue
-        users.append(
-            {
-                "email": email,
-                "present": True,
-                "enabled": bool(frappe.db.get_value("User", email, "enabled")),
-                "roles": sorted(frappe.get_all("Has Role", filters={"parent": email, "parenttype": "User"}, pluck="role")),
-            }
+        row = {
+            "email": email,
+            "present": True,
+            "enabled": bool(frappe.db.get_value("User", email, "enabled")),
+            "roles": user_roles(email),
+        }
+        if email in LEGACY_NOTE:
+            row["note"] = LEGACY_NOTE[email]
+        users.append(row)
+    identities = {
+        label: read_identity(email, titles)
+        for label, email in (
+            ("SUP-A", SUP_A),
+            ("SUP-B", SUP_B),
+            ("SUP-OUT", SUP_OUT),
+            ("MIS", MIS),
+            ("STAFF-1", STAFF_1),
+            ("READBACK", READBACK),
         )
+    }
     teams = []
     for title, name in sorted(TEAM_NAMES.items()):
         members = frappe.get_all("HD Team Member", filters={"parent": name, "parenttype": "HD Team"}, pluck="user")
@@ -448,6 +572,8 @@ def collect_manifest(now, days):
         appointments,
         slots,
         customers,
+        identities=identities,
+        nod_ready=NOD_STATE["ready"],
     )
 
 
@@ -472,6 +598,7 @@ def main():
             attempt(f"HD Agent {email}", ensure_hd_agent, email)
     for title, members in TEAMS.items():
         attempt(f"team {title}", ensure_team, title, members)
+    attempt("SUP-A membership", ensure_sup_a, SUP_A)  # membership only; a skip is reported, not a failure
     for subject, team, assignee, kind in TICKETS:
         attempt(f"ticket {PREFIX}{subject}", ensure_ticket, subject, team, assignee, kind)
     for subject, _team, _assignee, _kind in TICKETS:

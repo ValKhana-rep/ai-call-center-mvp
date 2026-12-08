@@ -186,8 +186,21 @@ Re-running a refresh whose services already run the target release on their inte
 
 - **Due dates.** Every `demo-fx-*` ticket gets `response_by` and `resolution_by` set relative to run time (`DUE_HOURS`). `demo-fx-in-team-1`, `demo-fx-complaint-2` (Team A) and `demo-fx-out-of-team-1` (Team B) are overdue. `demo-fx-report-1` is overdue on response only. All others are on time. The dates are re-applied on every run, so the states stay true on the session day.
 - **Free slots.** No fixture appointment is booked at 14:00, 15:00 or 16:00 on any weekday. The 10:00 appointment stays on every weekday, so the existing `postcheck.py` checks are unchanged. The manifest lists the free candidates per weekday. The writer reports a failure if a weekday has none left. Availability under Appointment Booking Settings (business hours, pool capacity) is not checked by the writer.
-- **Manifest.** The writer prints one line, `@@MANIFEST@@{…}`. `refresh.sh` saves it as `fixtures-manifest.json` next to `fixtures.out` and prints its path. It holds users and roles, teams and members, tickets with their IDs, team, assignees, due dates and `due_state` (`overdue`, `response_overdue`, `on_time`), `team_queues` (overdue ticket IDs per team, for the AI Team Queue comparison), user permissions, customers, appointments, free slots, and the Nod test-ID map. It contains no secrets and no contact details; the fixture phone number is not written.
-- **Nod test-ID map.** `nod_test_map` maps `TKT-01`, `FRP-01`, `FRP-02`, `PRM-01`, `TKT-05` and `TKT-03` to fixture subjects. `TKT-03`'s "T1" is assumed to be `demo-fx-in-team-1`; the test plan does not define it, so confirm it before the session.
+- **Identities (orchestrator ruling 2026-12-08).** Labels as in `IDENTITY-MAPPING-DECISION-2026-12-08.md`:
+  - `SUP-A` = `nod-feasibility-sup@example.test`, the principal of every Nod map row. The writer never creates it, never adds it to `USERS`, and never changes its roles or keys. If it exists with `AI Team Supervisor`, the writer makes it an `HD Agent` (only if it is not one already) and adds it to Demo Support A. Otherwise it records `SUP-A missing or wrong role: skipped`, and the manifest marks the Nod map not ready (`nod_test_map_ready: false`). The run still exits 0.
+  - `SUP-B` = `ai.supervisor@example.test`, the second own-team supervisor (Demo Support A, AI Team Supervisor only).
+  - `SUP-OUT` = `ai.supervisor.b@example.test`, the out-of-team supervisor (Demo Support B only, AI Team Supervisor only). Created by the writer.
+  - `MIS` = `mis.mgr@example.test`, created by the seed split. The writer only reads it.
+  - `STAFF-1` = `demo-agent@example.test` and `READBACK` = `acc.readback@example.test`. Read only.
+  - `ops.manager@example.test` is still created for `postcheck.py`. It is a legacy refresh-fixture identity and is not used for Nod or MIS acceptance rows.
+- **Manifest.** The writer prints one line, `@@MANIFEST@@{…}`. `refresh.sh` saves it as `fixtures-manifest.json` next to `fixtures.out` and prints its path. It holds:
+  - `identities`: `SUP-A`, `SUP-B`, `SUP-OUT`, `MIS`, `STAFF-1` and `READBACK`, each with `present`, `enabled`, `roles`, `hd_agent` and `teams`, read from the database. No keys, tokens or password fields.
+  - `users`, `teams`, `tickets` with IDs, team, assignees, due dates and `due_state`, `user_permissions`, `customers`, `appointments` and `free_slots`.
+  - `overdue_definition`, `overdue_ids`, `team_queues`. Two overdue lists are kept separate. `overdue_resolution` holds IDs whose `resolution_by` is past (`demo-fx-in-team-1`, `demo-fx-complaint-2`, `demo-fx-out-of-team-1`). `overdue_response` holds IDs that are overdue on response only (`demo-fx-report-1`), and it is never in `overdue_resolution`. The Nod comparison uses the list its test case names.
+  - `nod_test_map_ready`, `nod_test_map_principal` and `nod_test_map`.
+
+  It contains no secrets and no contact details; the fixture phone number is not written.
+- **Nod test-ID map.** `nod_test_map` maps `TKT-01`, `FRP-01`, `FRP-02`, `PRM-01`, `TKT-05` and `TKT-03` to fixture subjects, with `principal` = `SUP-A`. `TKT-03`'s "T1" is assumed to be `demo-fx-in-team-1`; the test plan does not define it, so confirm it before the session.
 
 Existing caveat, unchanged: an existing `@example.test` user whose roles differ from the fixture set is overwritten to those roles. The script never deletes records.
 

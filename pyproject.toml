@@ -30,7 +30,7 @@ line-length = 100
 target-version = "py312"
 src = ["src", "tests", "deploy/lib", "scripts/acceptance"]
 # agent/ is its own uv project (Python 3.14, LiveKit); its checks run in its own environment.
-# deploy/refresh/postcheck.py and deploy/refresh/fixtures.py are the verbatim Hub helpers as reviewed; they are not reformatted.
+# deploy/refresh/postcheck.py and deploy/refresh/fixtures.py began as the Hub helpers; they are now maintained in-repo and are not reformatted.
 extend-exclude = ["apps", "agent", "deploy/refresh/postcheck.py", "deploy/refresh/fixtures.py"]
 
 [tool.ruff.lint]
