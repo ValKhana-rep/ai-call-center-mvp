@@ -21,8 +21,9 @@ run by the boundary's ``auth_hooks`` (:func:`ai_call_center.boundary.enforce`) b
   three MIS reports accept only the filter keys in :data:`REPORT_FILTERS`; Frappe's own report permission still
   decides access.
 
-Every refusal writes one ``mcp_tool_refused`` audit row (``boundary.after_request``); an authorized success writes
-none. The AI roles stay refused by :func:`ai_call_center.boundary.decline_non_app_request`.
+Every refusal writes one ``mcp_tool_refused`` audit row (``boundary.after_request``). A successful Nod read (the
+team queue, ``ticket_detail``, the MIS reports) writes one ``success`` row with its exact row count and the ticket ids
+it returned, never a field value (X-08, ``nod_read_audit``; this route only, a plain-REST report run is not audited); other authorized successes write none. The AI roles stay refused by :func:`ai_call_center.boundary.decline_non_app_request`.
 """
 
 from __future__ import annotations

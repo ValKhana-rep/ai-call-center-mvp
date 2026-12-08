@@ -1,8 +1,9 @@
 """NOD-02b ``management_read.ticket_detail``: the sanitizing HD Ticket read of the Nod tool
 ``ticket_detail`` (document 12 §2.2 "NOD-02b", OC-18).
 
-Unkeyed read: no ``AI Operation``, no audit row on success; every refusal is audited by the boundary
-(``after_request``). Callers: ``AI Team Supervisor`` / ``AI Operations Manager`` with their own API key
+Unkeyed read: no ``AI Operation``; every refusal is audited by the boundary (``after_request``), a not_found also
+names the requested ticket id when it has the HD Ticket name format, and a success writes one audit row with the
+ticket it returned (X-08, ``nod_read_audit``). Callers: ``AI Team Supervisor`` / ``AI Operations Manager`` with their own API key
 (every other principal - AI Receptionist, trusted runtime, AI Automation, role-less, Guest,
 Administrator - is refused by the role allow-list). A caller that natively reads the protected
 HD Ticket fields (a working Helpdesk role, see ``nod_access``) is refused: its key would expose those
@@ -26,7 +27,7 @@ from typing import Any
 import frappe
 from frappe.utils import now_datetime
 
-from ai_call_center import nod_access
+from ai_call_center import nod_access, nod_read_audit
 from ai_call_center.api.kb import rfc3339
 from ai_call_center.boundary import Forbidden, NotFound, ai_method, is_ai_role_holder, text
 
@@ -85,6 +86,7 @@ def ticket_detail(ticket_id: str) -> dict[str, Any]:
 			and nod_access.has_unrestricted_ticket_read(user)
 		)
 		if not visible:
+			nod_read_audit.note_requested_ticket(ticket_id)
 			raise NotFound("not_found")
 		doc = frappe.get_doc(nod_access.TICKET, ticket_id)
 		doc.apply_fieldlevel_read_permissions()
@@ -98,4 +100,5 @@ def ticket_detail(ticket_id: str) -> dict[str, Any]:
 	data["created"] = rfc3339(doc.creation)
 	data["version"] = str(doc.modified)
 	data["as_of"] = rfc3339(now_datetime())
+	nod_read_audit.note_read(row_count=1, ticket_ids=[doc.name])
 	return data

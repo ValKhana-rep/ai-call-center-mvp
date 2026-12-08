@@ -466,7 +466,7 @@ class TestSetup(Nod02bTestCase):
 class TestTicketDetail(Nod02bTestCase):
 	def test_r4_own_team_ticket_sanitized_and_nothing_written(self) -> None:
 		"""R4: a Nod-only supervisor reads an own-team ticket: exact data keys, no protected field or
-		ticket text, no AI Operation and no audit row on success."""
+		ticket text, no AI Operation; X-08: its one success row names the ticket and carries no field value."""
 		sup = self.supervisor()
 		team = self.team([sup.user])
 		ticket = self.ticket(team)
@@ -482,7 +482,10 @@ class TestTicketDetail(Nod02bTestCase):
 		self.assertNoLeak(response, ticket)
 		frappe.db.rollback()
 		self.assertEqual(frappe.db.count("AI Operation"), operations)
-		self.assertEqual(self.residue.audit_by_correlation(corr), [])
+		rows = self.residue.audit_by_correlation(corr)
+		self.assertEqual([(r.outcome, r.reason) for r in rows], [("success", "nod_read")], rows)
+		self.assertEqual(json.loads(rows[0].details)["ticket_ids"], [ticket["name"]])
+		self.assertNotIn(ticket["subject"], rows[0].details)
 
 	def test_r5_other_team_and_missing_ticket_are_indistinguishable(self) -> None:
 		"""R5 (E2E-16, no existence leak): another team's ticket and a non-existent id both answer
