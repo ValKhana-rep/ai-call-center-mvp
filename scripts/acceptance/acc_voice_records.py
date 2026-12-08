@@ -856,7 +856,9 @@ HUB_SCHEMA = "acc-voice-hub-snapshot/1"
 # carries a LIMIT: `bench mariadb` starts the client with --safe-updates, which otherwise cuts a
 # SELECT to 1000 rows without an error.
 HUB_ROW_CAP = 100_000
-_DATETIME_FIELDS = frozenset({"creation", "modified", "confirmed_at", "consumed_at", "scheduled_time"})
+_DATETIME_FIELDS = frozenset(
+    {"creation", "modified", "confirmed_at", "consumed_at", "scheduled_time"}
+)
 _DELETED_FIELDS = ["name", "deleted_doctype", "deleted_name", "creation"]
 SERIES_KEYS: tuple[str, ...] = ("", "EV")
 HUB_TABLES: tuple[str, ...] = (
@@ -1302,7 +1304,9 @@ def evaluate_ordering(
                 out.append(r)
         return out
 
-    def check_confirmation_anchor(after_marker_name: str, after_label: str) -> tuple[str, float | None, dict[str, Any] | None, dict[str, Any] | None]:
+    def check_confirmation_anchor(
+        after_marker_name: str, after_label: str
+    ) -> tuple[str, float | None, dict[str, Any] | None, dict[str, Any] | None]:
         yes_s = to_server(m["yes_end"])
         click_s = to_server(m["confirm_click"])
         gap = m["confirm_click"] - m["yes_end"]
@@ -1311,9 +1315,9 @@ def evaluate_ordering(
             gap >= ORDERING_MIN_GAP_MS,
             f"gap {round(gap)} ms",
         )
-        # Round 4 (X-10): no harness-clock fallback. The server anchor is exactly one AI Confirmation
-        # in the window, confirmed or consumed, with confirmed_at set. A missing or unstamped anchor
-        # FAILS the call.
+        # Round 4 (X-10): no harness-clock fallback. The server anchor is one AI Confirmation
+        # in the window, confirmed or consumed, with confirmed_at set. A missing or unstamped
+        # anchor FAILS the call.
         in_window: list[dict[str, Any]] = []
         unstamped: list[dict[str, Any]] = []
         for r in recs.get("AI Confirmation", []):
