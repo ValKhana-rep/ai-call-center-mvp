@@ -8,11 +8,11 @@ The per-user local install is superseded. Owner decisions 2026-12-06 and 2026-12
 
 | Who | Nod instance | Site identity | What it may do |
 |---|---|---|---|
-| Team supervisor | Its own Nod instance on the Hub server | `AI Team Supervisor` only (no `Agent`, no `Agent Manager`, no level-9 role, no shares) | Read its own team's queue and ticket detail; **request** and **execute** a reassignment or callback. Never approves. |
+| Team supervisor | Its own Nod instance on the Hub server | `AI Team Supervisor` only (no `Agent`, no `Agent Manager`, no level-9 role, no shares) | Read its own team's queue and ticket detail; **request** and **execute** a reassignment or callback (execute is disabled over MCP until D4 clears). Never approves. |
 | Approving manager | Desk only (no Nod) | `Agent Manager` | **Approves** a proposal in an interactive Desk login session. Never used through Nod. |
 | `AI Operations Manager` (MIS) | Its own Nod instance on the Hub server, separate from the supervisor's | `AI Operations Manager` | KPI and staffing reports only. Never add this role to the supervisor: it is not team-scoped. |
 
-Each instance has its own Frappe identity, its own credential, its own data store and its own browser profile. Nothing is shared between them. A user holding `AI Team Supervisor` together with `Agent Manager`, or with any role that reads the protected ticket fields, is refused as requester by the server. Do not create such a user for Nod.
+Each instance has its own Frappe identity, its own credential, its own data store and its own browser profile. Nothing is shared between them, and only one instance runs at a time (owner decision 2026-12-06). A user holding `AI Team Supervisor` together with `Agent Manager`, or with any role that reads the protected ticket fields, is refused as requester by the server. Do not create such a user for Nod.
 
 ## 1. Version pin and update block
 
@@ -43,7 +43,7 @@ Each instance has its own Frappe identity, its own credential, its own data stor
 
 ## 4. MCP allowlist (what a Nod instance may call)
 
-The server applies a default-deny gate to Nod roles (`apps/ai_call_center/nod_mcp.py`).
+The server applies a default-deny gate to Nod roles (`apps/ai_call_center/ai_call_center/nod_mcp.py`).
 
 - **Protocol:** `initialize`, `ping`, `server/discover` and `tools/list` are allowed. Every other protocol method is refused with a JSON-RPC error (HTTP 403).
 - **`tools/list`:** after **PR #12** (`fix/nod-mcp-tools-list`, open at the time of writing) merges, a gated principal's `tools/list` returns **`call_method` only**. Until it merges, `tools/list` still returns Frappe's native tool list. A listed tool is not a permission. Only `call_method` on an allowlisted target succeeds, and every other call is refused.
