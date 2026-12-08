@@ -26,7 +26,7 @@ module is, together with Frappe roles and field permission levels:
    / ``_agent_query``). Explicit document shares are Frappe's own grant and bypass controller
    hooks (``frappe/permissions.py`` ``has_permission``); the level-9 fields stay stripped there.
 4. **No automatic assignment or sharing** (owner decision 2026-12-01, :class:`TicketAssignmentRule`,
-   :func:`refuse_assignment_share`): Helpdesk's team assignment rule never picks a Nod-only supervisor,
+   :func:`refuse_assignment_share`): Helpdesk's team assignment rule never picks a Nod-only principal (supervisor or AI Operations Manager),
    and the share Frappe's ``assign_to`` creates for an assignee without read is refused for them.
    Shares an earlier version created that way are removed on every migrate
    (:func:`remove_assignment_derived_shares`): Frappe honours a share *after* the hooks above, so no
@@ -323,7 +323,7 @@ ASSIGNMENT_POOLS = {
 
 
 def _eligible(rows: list[Any]) -> list[Any]:
-	return [row for row in rows if not (row.get("user") and is_restricted_nod_principal(row.user))]
+	return [row for row in rows if not (row.get("user") and is_nod_only_principal(row.user))]
 
 
 class TicketAssignmentRule:
@@ -331,11 +331,12 @@ class TicketAssignmentRule:
 
 	Frappe v16.56.0 puts extension classes before the controller in the MRO (``frappe/model/document.py``
 	``_get_extended_class``), so this composes with Helpdesk's ``override_doctype_class``
-	``HelpdeskAssignmentRule`` (availability tiers). For HD Ticket rules every Nod-only supervisor is
-	removed from the candidate pool before a user is picked: round robin, load balancing and weighted
-	distribution continue among the eligible members, and when removing them leaves no member the rule
-	picks no one, so ``do_assignment`` leaves the ticket unassigned (it returns False for no user) instead
-	of failing. Rules without a Nod-only supervisor in their pool behave exactly as before.
+	``HelpdeskAssignmentRule`` (availability tiers). For HD Ticket rules every Nod-only principal (either
+	Nod record role, no protected-level reader) is removed from the candidate pool before a user is
+	picked: round robin, load balancing and weighted distribution continue among the eligible members,
+	and when removing them leaves no member the rule picks no one, so ``do_assignment`` leaves the ticket
+	unassigned (it returns False for no user) instead of failing. Rules without a Nod-only principal in
+	their pool behave exactly as before.
 	"""
 
 	def get_user(self, doc: Any) -> str | None:
@@ -354,24 +355,24 @@ class TicketAssignmentRule:
 		finally:
 			for field, rows in original.items():
 				setattr(self, field, rows)
-		if user and is_restricted_nod_principal(user):  # e.g. "Based on Field"
+		if user and is_nod_only_principal(user):  # e.g. "Based on Field"
 			return None
 		return user
 
 
 def refuse_assignment_share(doc: Any, method: str | None = None) -> None:
 	"""``DocShare`` ``validate`` (hooks.py ``doc_events``): refuses the share Frappe's ``assign_to._add``
-	creates automatically for an assignee without read, when that assignee is a Nod-only supervisor.
+	creates automatically for an assignee without read, when that assignee is a Nod-only principal.
 
 	The automatic share is recognised by the open ``ToDo`` that ``_add`` inserts for the same ticket and
 	user just before sharing. An explicit share without such an assignment is left to Frappe (R10).
-	A refused share aborts the assignment (manual assign of an HD Ticket to a Nod-only supervisor fails
+	A refused share aborts the assignment (manual assign of an HD Ticket to a Nod-only principal fails
 	with 403); automatic rule assignment never reaches here because :class:`TicketAssignmentRule` does
 	not pick them.
 	"""
 	if doc.get("share_doctype") != TICKET or cint(doc.get("everyone")) or not doc.get("user"):
 		return
-	if not is_restricted_nod_principal(doc.user):
+	if not is_nod_only_principal(doc.user):
 		return
 	assigned = frappe.db.exists(
 		"ToDo",
@@ -384,7 +385,7 @@ def refuse_assignment_share(doc: Any, method: str | None = None) -> None:
 	)
 	if assigned:
 		frappe.throw(
-			f"HD Ticket {doc.share_name} cannot be assigned or shared to {doc.user}: Nod-only supervisors "
+			f"HD Ticket {doc.share_name} cannot be assigned or shared to {doc.user}: Nod-only principals "
 			"read tickets only through the Nod read tools.",
 			frappe.PermissionError,
 		)
@@ -404,13 +405,13 @@ ASSIGNMENT_SHARE_WINDOW_SECONDS = 60
 
 
 def remove_assignment_derived_shares() -> dict[str, int]:
-	"""Idempotent ``after_migrate`` cleanup, for Nod-only supervisors only.
+	"""Idempotent ``after_migrate`` cleanup, for Nod-only principals only (supervisors and AI Operations Managers).
 
-	A ``DocShare`` of an HD Ticket to a restricted Nod principal is assignment-derived when a ``ToDo``
+	A ``DocShare`` of an HD Ticket to a Nod-only principal is assignment-derived when a ``ToDo``
 	(any status) for the same user and ticket was created up to ``ASSIGNMENT_SHARE_WINDOW_SECONDS``
 	before the share. Such a share is deleted and the user's open ``ToDo`` rows for the ticket are
 	cancelled, so the ticket is not left assigned to someone who cannot read it. Not touched: shares of
-	users with a native role (not restricted), explicit shares without a matching ``ToDo`` in the window,
+	users with a native role (not Nod-only), explicit shares without a matching ``ToDo`` in the window,
 	the tickets, their audit rows and journals. ``ToDo`` is cancelled with the same ``status`` change
 	``assign_to.set_status`` makes but without its notification (it would put the ticket title into the
 	user's Notification Log). Returns and logs counts only.
@@ -425,7 +426,7 @@ def remove_assignment_derived_shares() -> dict[str, int]:
 	)
 	for share in shares:
 		if share.user not in restricted:
-			restricted[share.user] = is_restricted_nod_principal(share.user)
+			restricted[share.user] = is_nod_only_principal(share.user)
 		if not restricted[share.user]:
 			continue
 		todos = frappe.get_all(

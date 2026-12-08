@@ -24,6 +24,10 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: X-05c Nod-only AI Operations Managers are not auto-assigned or auto-shared HD Tickets (AI Council 2026-12-08)
+
+- **X-05c.** The assignment guards widen from the supervisor-only `nod_access.is_restricted_nod_principal` to `nod_access.is_nod_only_principal` (either Nod record role, no protected-level reader): the team rule's candidate pool (`TicketAssignmentRule`, Round Robin, Load Balancing, Weighted Distribution), the final candidate check of "Based on Field" rules, the `DocShare` refusal `refuse_assignment_share` (message now "Nod-only principals"), and the migrate cleanup `remove_assignment_derived_shares`. An `AI Operations Manager` with a leftover active `HD Agent` record was otherwise assignable and, through the DocShare Frappe creates for an assignee without read, could read tickets natively. The native read lock (`ticket_query_conditions`, `ticket_has_permission`) is unchanged. Tests R16-mgr, R17-mgr, R18-mgr, R19-mgr (new) and R20 (manager share now removed, ToDo Cancelled) in `test_nod02b_read_tools`; `ci/frappe_min_tests.txt` 758 → 764. The refusal targets only the automatic share Frappe creates when assigning to a user without read. If an explicit read share already exists, Frappe creates no automatic share and the assignment proceeds (granting that explicit share is a separate, deliberate Desk action, left to Frappe as for supervisors), so managers are not refused in every case. Note for operators: the next migrate acts only where a Nod-only manager has an assignment-derived share (a share with a matching `ToDo`, any status, created within 60 s before it). For each such share it removes the share and cancels that manager's open `ToDo`s on that ticket, as it already did for supervisors. Other open manager `ToDo`s are left unchanged.
+
 ## Unreleased: n8n Crypto node credential type
 
 - **Fix (n8n):** the Crypto node HMAC key is bound to credential type `crypto` (field `hmacSecret`), not `cryptoApi`, which n8n does not define. Verified against n8n-nodes-base 2.48.4 (`dist/credentials/Crypto.credentials.js`, `dist/nodes/Crypto/v2/CryptoV2.node.js`). Affects `n8n/workflows/ai-call-center-event-router.json`, `n8n/workflows/ai-call-center-error-callback.json`, `n8n/README.md`, `docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md`, and `tests/n8n_contract.py`. Credential display names are unchanged. A contract test now rejects any `cryptoApi` reference.
@@ -34,6 +38,15 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - Voice runbook (`RECORD-CHECKS-AND-CLEANUP.md`): a fallback or substitute method does not lift the owner-review requirement.
 - `version_guard`: unparseable `Version` data that contains `api_key` now fails closed (stored as a `[REDACTED]` placeholder instead of unchanged); test added in `test_x03_version_mask`. `ci/frappe_min_tests.txt` 757 → 758, `test_x03_version_mask` 8 → 9 tests.
 - Docs 12 §2.4: `AI Team Queue` default `status_category` (`Open`) stated.
+
+## Unreleased: X-08 Nod read audit (AI Council 2026-12-08, decision X-08)
+
+- Successful Nod reads (`ticket_detail`, the AI Team Queue and the MIS reports over the Nod MCP gate) now write one `success` AI Action Log row with the actor, the read, the correlation id, the exact row count and, for `ticket_detail` and the queue, the ticket ids returned (capped at 50, with a truncated flag). Never field values (`nod_read_audit.py`, doc 12 §2.6). A report's count and ids come from the final MCP payload (so a prepared or cached result is counted as Nod receives it); a payload without a row list records `unknown`.
+- A `ticket_detail` not_found row records the requested ticket id when it has the HD Ticket name format, else the marker `malformed`.
+- No change to responses or permissions. Audit failures are logged and never change the response.
+- **Scope limit (documented, not extended).** Report success rows are written for the Nod MCP route only; a Nod principal's plain-REST run of `frappe.desk.query_report.run` writes no success row. `ticket_detail` is audited on every route.
+- Tests: `test_x08_nod_read_audit` (12 tests, new module; the `report()` helper moved into the shared `NodMcpCase`). `ci/frappe_min_tests.txt` 764 → 776 (the module's 12 tests on main's 764) and `ci/frappe_shards.json` `test_x08_nod_read_audit` 9 → 12 tests (estimated duration).
+- Before real data: restrict `AI Action Log` read access and set retention (doc 12 §2.6).
 
 ## Unreleased: X-07 Nod-only supervisor reads without an HD Agent (AI Council 2026-12-08, unanimous)
 

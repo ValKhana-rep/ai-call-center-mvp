@@ -327,6 +327,8 @@ class AIRequest:
 	authorized: bool = False
 	# Nod MCP allowlist: the idempotency key validated from the ``call_method`` arguments (never logged).
 	idempotency_key: str | None = None
+	# X-08: what ``ticket_detail`` returned (``nod_read_audit.note_read``): exact row count and the ticket id.
+	read_audit: dict[str, Any] | None = None
 
 
 REGISTRY: dict[Callable[..., Any], MethodSpec] = {}
@@ -1235,6 +1237,7 @@ def _after_request(response: Any, request: Any) -> None:
 		# compact ACC envelope (HTTP 200 and the JSON-RPC framing are kept).
 		_envelope_tool_result(response, req.error)
 	if response.status_code < 400 and req.error is None:
+		_audit_nod_read(req, response)  # X-08: a successful Nod read writes one row; a non-read success writes none
 		return
 	if req.error is None and response.status_code >= 500 and response.status_code != 503:
 		req.error = InternalError("unhandled_exception")
@@ -1272,6 +1275,16 @@ def _after_request(response: Any, request: Any) -> None:
 		# Own transaction, only once the audit row is committed: a failed Error Log insert cannot undo
 		# it, and a request whose audit row failed leaves no diagnostic either.
 		_commit_audit(lambda: _log_diagnostic(req, details))
+
+
+def _audit_nod_read(req: AIRequest, response: Any) -> None:
+	"""X-08: the success row of a Nod read. ``nod_read_audit.audit_success`` never raises, so the response is kept."""
+	try:
+		from ai_call_center import nod_read_audit
+
+		nod_read_audit.audit_success(req, response)
+	except Exception as exc:
+		frappe.logger("ai_call_center.boundary").error(f"nod read audit failed\n{sanitized_traceback(exc)}")
 
 
 def _native_tool_refused(response: Any) -> bool:
