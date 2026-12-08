@@ -2,20 +2,30 @@
 
 Subcommands:
   snapshot --label LABEL --out PATH
-      Count the record types the three Phase 1 calls can create, with the read-back identity
-      (ACC_READBACK_KEY / ACC_READBACK_SECRET). Writes a JSON snapshot. Never writes to the site.
-  check --run-dir DIR --call {call1,call2,call3}
-      Compare the snapshots in DIR/record-snapshots/ with the rules below. Exit 0 only if every
-      rule passes. Writes DIR/records-check.json. A missing snapshot is a FAIL, never a skip.
-  postcheck --run-dir DIR --call call1 --window-start TS --window-end TS
+      Count and name the record types the three Phase 1 calls can create, with the read-back
+      identity (ACC_READBACK_KEY / ACC_READBACK_SECRET). Writes a JSON snapshot. Never writes to the
+      site. Refuses (exit 1, no file) unless the read-back key authenticates as the read-back user.
+  check --run-dir DIR --call {call1,call2,call3} [--expect METRIC=NAME ...]
+      Compare the snapshots in DIR/record-snapshots/ with the rules below. Writes
+      DIR/records-check.json. A missing snapshot is a FAIL, never a skip. Each positive rule (+1) is
+      attributed by the record names created between the two snapshots: with an --expect for that
+      metric the created name must match exactly; without one the rule is only PASS-UNATTRIBUTED.
+  postcheck --run-dir DIR --call call1 --window-start UTC --window-end UTC [--expect-call-log NAME]
       Post-hoc check for a call that has NO pre-run snapshot (call 1 on the OMEN, where
       ACC_RECORD_SNAPSHOT_PROGRAM was not set). Asks the site what was CREATED or MODIFIED inside
-      the call's time window. Exit 0 only if every rule passes. Writes DIR/records-postcheck.json.
-      TS is "YYYY-MM-DD HH:MM:SS" in the SITE's clock (Frappe stores `creation` and `modified`
-      in the site timezone, not UTC). Read-only; uses the read-back identity only.
+      the call's window. Writes DIR/records-postcheck.json. Windows are UTC ISO-8601 ending in 'Z'
+      (for example 2026-12-08T01:44:00Z); the tool converts them to the site clock
+      (America/Jamaica), because Frappe stores `creation` and `modified` in the site timezone.
+
+Exit codes (check and postcheck): 0 = PASS (every rule holds and, where an expected identifier was
+supplied, every created name matches it exactly); 4 = PASS-UNATTRIBUTED (every rule holds but no
+expected identifier was supplied, so the pass does not identify which record the call created);
+1 = FAIL; 2 = usage error. Only status PASS counts as an attributed pass.
 
 Credentials and the site are read by acc_config.load_settings (names only are logged). Values are
-never printed or written. Synthetic contacts only.
+never printed or written. The read-back identity must be ACC_READBACK_USER (default
+acc.readback@example.test) and must not be ACC_RECEPTIONIST_USER (required).
+Synthetic contacts only.
 
 Rules are deliberately narrow: they assert counts and links the harness can prove from the site.
 They do not assert the spoken answer, the ticket priority or the absence of a profile read (the
@@ -30,12 +40,23 @@ import os
 import re
 import sys
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from acc_client import AcceptanceClient
-from acc_config import Credential, load_settings
+from acc_config import Credential, load_settings, parse_env_file
+
+# The site clock Frappe stores `creation` and `modified` in (America/Jamaica, no DST).
+SITE_TIMEZONE = "America/Jamaica"
+READBACK_USER_VAR = "ACC_READBACK_USER"
+RECEPTIONIST_USER_VAR = "ACC_RECEPTIONIST_USER"
+DEFAULT_READBACK_USER = "acc.readback@example.test"
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_UNATTRIBUTED = 4
 
 # Doctypes the Phase 1 calls can create or change. Names follow docs/08 and the agent contract.
 COUNTED = {
@@ -97,53 +118,112 @@ POSTHOC_NO_EDIT_CALL1: tuple[str, ...] = ("Appointment", "Event", "HD Ticket", "
 POSTHOC_CALL_LOG_CREATED_CALL1 = 1
 POSTHOC_CALLS = ("call1",)
 
-_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,140}$")
+
+
+class IdentityMismatch(ValueError):
+    """The read-back key does not authenticate as the designated read-back user."""
 
 
 class CountClient(Protocol):
-    """The one client call the checks use. ``AcceptanceClient`` satisfies it."""
+    """The client calls the checks use. ``AcceptanceClient`` satisfies it."""
 
     def get_count(
         self, doctype: str, filters: Mapping[str, Any] | list[Any], principal: Credential
     ) -> int: ...
 
+    def list_names(
+        self, doctype: str, filters: Mapping[str, Any] | list[Any], principal: Credential
+    ) -> list[str]: ...
 
-def count_all(client: CountClient, principal: Credential) -> dict[str, Any]:
-    out: dict[str, Any] = {}
+    def get_message(
+        self, method: str, params: Mapping[str, Any], principal: Credential
+    ) -> object: ...
+
+
+def identity_names(environ: Mapping[str, str], env_file_text: str | None) -> tuple[str, str | None]:
+    """The designated read-back user and the receptionist user (process environment wins)."""
+    merged: dict[str, str] = parse_env_file(env_file_text) if env_file_text else {}
+    for key in (READBACK_USER_VAR, RECEPTIONIST_USER_VAR):
+        if environ.get(key):
+            merged[key] = environ[key]
+    return merged.get(READBACK_USER_VAR) or DEFAULT_READBACK_USER, merged.get(
+        RECEPTIONIST_USER_VAR
+    ) or None
+
+
+def verify_readback_identity(
+    client: CountClient, principal: Credential, readback_user: str, receptionist_user: str | None
+) -> None:
+    """Refuse unless the read-back key authenticates as the read-back user.
+
+    Runs before any record query.
+
+    Fails closed: an unknown receptionist identity, a non-string answer, the receptionist's own
+    identity, or any other user all raise. Error text never names an identity."""
+    if not receptionist_user:
+        raise ValueError(
+            f"{RECEPTIONIST_USER_VAR} is required so the read-back identity can be checked"
+        )
+    logged = client.get_message("frappe.auth.get_logged_user", {}, principal)
+    if not isinstance(logged, str) or not logged:
+        raise RuntimeError("identity check returned an unexpected answer")
+    if logged == receptionist_user:
+        raise IdentityMismatch("read-back key authenticates as the receptionist; refusing")
+    if logged != readback_user:
+        raise IdentityMismatch("read-back key is not the designated read-back user; refusing")
+
+
+def snapshot_records(client: CountClient, principal: Credential) -> dict[str, Any]:
+    """Counts and record names for the counted doctypes. Read-only."""
+    counts: dict[str, Any] = {}
+    names: dict[str, list[str]] = {}
     for key, doctype in COUNTED.items():
-        out[key] = client.get_count(doctype, {}, principal)
-    out["appointments_for_synthetic_contact"] = client.get_count(
+        counts[key] = client.get_count(doctype, {}, principal)
+        names[key] = client.list_names(doctype, {}, principal)
+    counts["appointments_for_synthetic_contact"] = client.get_count(
         "Appointment", {"customer_email": SYNTHETIC_CONTACT}, principal
     )
-    return out
+    return {"counts": counts, "names": names}
 
 
-def valid_window_ts(value: str) -> str:
-    """Return ``value`` if it is ``YYYY-MM-DD HH:MM:SS``; raise ``ValueError`` otherwise."""
-    if not _TS_RE.match(value):
-        raise ValueError("window timestamps must be 'YYYY-MM-DD HH:MM:SS' in the site clock")
+def utc_to_site_clock(value: str) -> str:
+    """Convert a UTC ISO-8601 timestamp ending in 'Z' to 'YYYY-MM-DD HH:MM:SS' in the site clock.
+
+    Naive values (no 'Z'), offsets, and impossible calendar values are refused, so a window can
+    never be read in the wrong zone."""
+    if not isinstance(value, str) or not _UTC_RE.match(value):
+        raise ValueError(
+            "window timestamps must be UTC ISO-8601 ending in 'Z', e.g. 2026-12-08T01:44:00Z"
+        )
     try:
-        datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+        moment = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     except ValueError as exc:
         raise ValueError("window timestamp is not a valid calendar date and time") from exc
-    return value
+    try:
+        site_zone = ZoneInfo(SITE_TIMEZONE)
+    except ZoneInfoNotFoundError as exc:
+        # Windows has no system zone database: the interpreter needs the tzdata package.
+        raise ValueError("site time zone database unavailable; install the tzdata package") from exc
+    return moment.astimezone(site_zone).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def collect_posthoc_counts(
     client: CountClient, principal: Credential, window_start: str, window_end: str
 ) -> dict[str, Any]:
-    """Count creations and edits inside the window. Read-only: only ``get_count`` is called."""
-    start = valid_window_ts(window_start)
-    end = valid_window_ts(window_end)
-    # Fixed-width 'YYYY-MM-DD HH:MM:SS' strings compare chronologically. An empty or inverted
-    # window (end <= start) would count nothing and could read as a PASS, so it fails closed.
+    """Count creations and edits inside the window (UTC input, site-clock filters). Read-only."""
+    start = utc_to_site_clock(window_start)
+    end = utc_to_site_clock(window_end)
+    # Fixed-width site-clock strings compare chronologically. An empty or inverted window would
+    # count nothing and could read as a PASS, so it fails closed before any site call.
     if start >= end:
         raise ValueError("window_start must be earlier than window_end")
+    created_filters = [["creation", ">=", start], ["creation", "<", end]]
     created: dict[str, int] = {}
     for doctype in (*POSTHOC_NO_CREATE_CALL1, "TP Call Log"):
-        created[doctype] = client.get_count(
-            doctype, [["creation", ">=", start], ["creation", "<", end]], principal
-        )
+        created[doctype] = client.get_count(doctype, created_filters, principal)
+    created_names = {"TP Call Log": client.list_names("TP Call Log", created_filters, principal)}
     edited: dict[str, int] = {}
     for doctype in POSTHOC_NO_EDIT_CALL1:
         # Modified inside the window but created before it: an edit to a pre-existing row.
@@ -156,15 +236,26 @@ def collect_posthoc_counts(
             ],
             principal,
         )
-    return {"created_in_window": created, "edited_existing_in_window": edited}
+    return {
+        "window_site_clock": {"start": start, "end": end},
+        "created_in_window": created,
+        "created_names": created_names,
+        "edited_existing_in_window": edited,
+    }
 
 
-def evaluate_posthoc(counts: Mapping[str, Any], call: str) -> dict[str, Any]:
-    """Apply the post-hoc rules to collected counts. Pure: no I/O."""
+def evaluate_posthoc(
+    counts: Mapping[str, Any], call: str, expect_call_log: str | None = None
+) -> dict[str, Any]:
+    """Apply the post-hoc rules to collected counts. Pure: no I/O.
+
+    Status is PASS only when every rule holds AND the one created TP Call Log matches
+    ``expect_call_log`` exactly. Without an expected name the status is PASS-UNATTRIBUTED."""
     if call not in POSTHOC_CALLS:
         raise ValueError(f"no post-hoc rules for {call}")
     created = counts["created_in_window"]
     edited = counts["edited_existing_in_window"]
+    names = list(counts.get("created_names", {}).get("TP Call Log", []))
     results: list[dict[str, Any]] = []
     for doctype in POSTHOC_NO_CREATE_CALL1:
         results.append(
@@ -183,6 +274,14 @@ def evaluate_posthoc(counts: Mapping[str, Any], call: str) -> dict[str, Any]:
             "ok": created["TP Call Log"] == POSTHOC_CALL_LOG_CREATED_CALL1,
         }
     )
+    results.append(
+        {
+            "rule": "created in window: TP Call Log names match count",
+            "value": len(names),
+            "expected": created["TP Call Log"],
+            "ok": len(names) == created["TP Call Log"],
+        }
+    )
     for doctype in POSTHOC_NO_EDIT_CALL1:
         results.append(
             {
@@ -192,20 +291,70 @@ def evaluate_posthoc(counts: Mapping[str, Any], call: str) -> dict[str, Any]:
                 "ok": edited[doctype] == 0,
             }
         )
-    ok_all = all(r["ok"] for r in results)
-    return {"call": call, "status": "PASS" if ok_all else "FAIL", "results": results}
+    report: dict[str, Any] = {
+        "call": call,
+        "results": results,
+        "created_names": {"TP Call Log": names},
+    }
+    if not all(r["ok"] for r in results):
+        report["status"] = "FAIL"
+    elif expect_call_log is None:
+        report["status"] = "PASS-UNATTRIBUTED"
+        report["attribution"] = (
+            "no expected call log name supplied; this pass does not identify the record"
+        )
+    elif names == [expect_call_log]:
+        report["status"] = "PASS"
+        report["attribution"] = "created TP Call Log matches the expected name exactly"
+    else:
+        report["status"] = "FAIL"
+        report["attribution"] = "created TP Call Log does not match the expected name"
+    return report
+
+
+def _new_names(
+    before: Mapping[str, Any], after: Mapping[str, Any], metric: str
+) -> list[str] | None:
+    """Names created between two snapshots, or None when either snapshot lacks names."""
+    a = before.get("names", {}).get(metric)
+    b = after.get("names", {}).get(metric)
+    if a is None or b is None:
+        return None
+    return sorted(set(b) - set(a))
+
+
+def _load_snapshot(snap_dir: Path, label: str) -> dict[str, Any] | None:
+    path = snap_dir / f"{label}.json"
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {"counts": data["counts"], "names": data.get("names")}
 
 
 def cmd_snapshot(args: argparse.Namespace) -> int:
-    settings = load_settings(os.environ, env_file_text=read_env(args.env_file), roles=("readback",))
+    env_text = read_env(args.env_file)
+    settings = load_settings(os.environ, env_file_text=env_text, roles=("readback",))
     client = AcceptanceClient(settings.base_url)
-    counts = count_all(client, settings.credential("readback"))
-    data = {"label": args.label, "counts": counts, "contact": "synthetic"}
+    principal = settings.credential("readback")
+    readback_user, receptionist_user = identity_names(os.environ, env_text)
+    try:
+        verify_readback_identity(client, principal, readback_user, receptionist_user)
+        snap = snapshot_records(client, principal)
+    except (RuntimeError, ValueError) as exc:
+        # Fail closed: no snapshot file. Only the error class is reported.
+        print(f"snapshot {args.label}: FAIL ({type(exc).__name__})")
+        return EXIT_FAIL
+    data = {
+        "label": args.label,
+        "counts": snap["counts"],
+        "names": snap["names"],
+        "contact": "synthetic",
+    }
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"snapshot {args.label}: written ({len(counts)} counts)")
-    return 0
+    print(f"snapshot {args.label}: written ({len(snap['counts'])} counts)")
+    return EXIT_PASS
 
 
 def read_env(path: str | None) -> str | None:
@@ -214,64 +363,134 @@ def read_env(path: str | None) -> str | None:
     return Path(path).read_text(encoding="utf-8")
 
 
-def cmd_check(args: argparse.Namespace) -> int:
-    snap_dir = Path(args.run_dir) / "record-snapshots"
-    snaps: dict[str, dict[str, Any]] = {}
-    labels = {r[0] for r in RULES[args.call]} | {r[1] for r in RULES[args.call]}
-    for label in labels:
-        path = snap_dir / f"{label}.json"
-        if path.exists():
-            snaps[label] = json.loads(path.read_text(encoding="utf-8"))["counts"]
+def parse_expect(values: list[str] | None, allowed: set[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in values or []:
+        metric, sep, name = item.partition("=")
+        if not sep or metric not in allowed or not _NAME_RE.match(name):
+            raise ValueError("--expect takes METRIC=NAME with a known metric and a record name")
+        if metric in out:
+            raise ValueError("each metric may be expected once")
+        out[metric] = name
+    return out
+
+
+def evaluate_check(
+    call: str, snaps: dict[str, dict[str, Any]], expect: Mapping[str, str]
+) -> dict[str, Any]:
+    """Apply RULES to the snapshots. Pure: no I/O. See the module docstring for the statuses."""
     results: list[dict[str, Any]] = []
-    ok_all = True
-    for frm, to, metric, expected in RULES[args.call]:
+    fail = False
+    unattributed = False
+    positive_metrics: set[str] = set()
+    labels = {r[0] for r in RULES[call]} | {r[1] for r in RULES[call]}
+    for frm, to, metric, expected in RULES[call]:
         if frm not in snaps or to not in snaps:
             results.append(
                 {"rule": f"{frm}->{to} {metric}", "ok": False, "reason": "snapshot missing"}
             )
-            ok_all = False
+            fail = True
             continue
-        delta = snaps[to][metric] - snaps[frm][metric]
+        delta = snaps[to]["counts"][metric] - snaps[frm]["counts"][metric]
         ok = (delta >= 0) if expected == ">=0" else (delta == expected)
-        ok_all = ok_all and ok
-        results.append(
-            {"rule": f"{frm}->{to} {metric}", "delta": delta, "expected": expected, "ok": ok}
+        fail = fail or not ok
+        entry: dict[str, Any] = {
+            "rule": f"{frm}->{to} {metric}",
+            "delta": delta,
+            "expected": expected,
+            "ok": ok,
+        }
+        if isinstance(expected, int) and expected > 0:
+            positive_metrics.add(metric)
+            created = _new_names(snaps[frm], snaps[to], metric)
+            entry["created_names"] = created
+            if metric in expect:
+                matched = created == [expect[metric]]
+                entry["attribution"] = "matched" if matched else "mismatch"
+                fail = fail or not matched
+            else:
+                entry["attribution"] = "unattributed"
+                unattributed = True
+        results.append(entry)
+    unused = sorted(set(expect) - positive_metrics)
+    if unused:
+        raise ValueError(
+            f"--expect given for a metric with no positive rule in {call}: {', '.join(unused)}"
         )
-    # Consistency: the contact-scoped Appointment count can never exceed the total.
-    for label, counts in snaps.items():
+    # Consistency: the contact-scoped Appointment count can never exceed the total, and every
+    # listed name set must agree with its count (a disagreement means a torn read).
+    for label in sorted(labels & set(snaps)):
+        counts = snaps[label]["counts"]
         consistent = counts["appointments_for_synthetic_contact"] <= counts["appointments"]
-        ok_all = ok_all and consistent
         results.append({"rule": f"{label} contact<=total appointments", "ok": consistent})
-    report = {"call": args.call, "status": "PASS" if ok_all else "FAIL", "results": results}
+        fail = fail or not consistent
+        names = snaps[label].get("names") or {}
+        for key in COUNTED:
+            if key in names:
+                agree = len(names[key]) == counts[key]
+                results.append({"rule": f"{label} names match count: {key}", "ok": agree})
+                fail = fail or not agree
+    status = "FAIL" if fail else ("PASS-UNATTRIBUTED" if unattributed else "PASS")
+    return {"call": call, "status": status, "results": results}
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    snap_dir = Path(args.run_dir) / "record-snapshots"
+    labels = {r[0] for r in RULES[args.call]} | {r[1] for r in RULES[args.call]}
+    snaps: dict[str, dict[str, Any]] = {}
+    for label in labels:
+        loaded = _load_snapshot(snap_dir, label)
+        if loaded is not None:
+            snaps[label] = loaded
+    try:
+        expect = parse_expect(args.expect, set(COUNTED))
+        report = evaluate_check(args.call, snaps, expect)
+    except ValueError as exc:
+        print(f"check refused: {exc}")
+        return 2
     Path(args.run_dir).mkdir(parents=True, exist_ok=True)
     (Path(args.run_dir) / "records-check.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
-    for r in results:
+    for r in report["results"]:
         print(
             ("ok   " if r["ok"] else "FAIL ")
             + r["rule"]
             + (f" delta={r['delta']}" if "delta" in r else "")
+            + (f" attribution={r['attribution']}" if "attribution" in r else "")
         )
     print(f"{args.call}: {report['status']}")
-    return 0 if ok_all else 1
+    return _exit_for(report["status"])
+
+
+def _exit_for(status: str) -> int:
+    if status == "PASS":
+        return EXIT_PASS
+    if status == "PASS-UNATTRIBUTED":
+        return EXIT_UNATTRIBUTED
+    return EXIT_FAIL
 
 
 def cmd_postcheck(args: argparse.Namespace) -> int:
-    settings = load_settings(os.environ, env_file_text=read_env(args.env_file), roles=("readback",))
+    env_text = read_env(args.env_file)
+    settings = load_settings(os.environ, env_file_text=env_text, roles=("readback",))
     client = AcceptanceClient(settings.base_url)
+    principal = settings.credential("readback")
+    readback_user, receptionist_user = identity_names(os.environ, env_text)
+    expect = args.expect_call_log
     report: dict[str, Any]
     try:
-        counts = collect_posthoc_counts(
-            client, settings.credential("readback"), args.window_start, args.window_end
-        )
+        if expect is not None and not _NAME_RE.match(expect):
+            raise ValueError("--expect-call-log must be a record name")
+        verify_readback_identity(client, principal, readback_user, receptionist_user)
+        counts = collect_posthoc_counts(client, principal, args.window_start, args.window_end)
     except (RuntimeError, ValueError) as exc:
         # Fail closed: no counts means no PASS. Only the error class is reported, never a message
-        # that could echo a response body.
+        # that could echo a response body or an identity.
         report = {"call": args.call, "status": "FAIL", "error": type(exc).__name__}
     else:
-        report = evaluate_posthoc(counts, args.call)
-        report["window"] = {"start": args.window_start, "end": args.window_end}
+        report = evaluate_posthoc(counts, args.call, expect)
+        report["window"] = {"start_utc": args.window_start, "end_utc": args.window_end}
         report["counts"] = counts
     Path(args.run_dir).mkdir(parents=True, exist_ok=True)
     out = Path(args.run_dir) / "records-postcheck.json"
@@ -281,7 +500,7 @@ def cmd_postcheck(args: argparse.Namespace) -> int:
     if "error" in report:
         print(f"postcheck error: {report['error']}")
     print(f"{args.call} post-hoc: {report['status']}")
-    return 0 if report["status"] == "PASS" else 1
+    return _exit_for(report["status"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -295,12 +514,22 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("check")
     c.add_argument("--run-dir", required=True)
     c.add_argument("--call", required=True, choices=sorted(RULES))
+    c.add_argument(
+        "--expect", action="append", metavar="METRIC=NAME", help="expected created record name"
+    )
     c.set_defaults(func=cmd_check)
     p = sub.add_parser("postcheck")
     p.add_argument("--run-dir", required=True)
     p.add_argument("--call", required=True, choices=POSTHOC_CALLS)
-    p.add_argument("--window-start", required=True, help="site clock, 'YYYY-MM-DD HH:MM:SS'")
-    p.add_argument("--window-end", required=True, help="site clock, 'YYYY-MM-DD HH:MM:SS'")
+    p.add_argument(
+        "--window-start",
+        required=True,
+        help="UTC, ISO-8601 ending in Z (e.g. 2026-12-08T01:44:00Z)",
+    )
+    p.add_argument("--window-end", required=True, help="UTC, ISO-8601 ending in Z")
+    p.add_argument(
+        "--expect-call-log", default=None, help="expected TP Call Log name (AI-CALL-<session>)"
+    )
     p.add_argument("--env-file", default=None, help="read-only env file (ACC_* names only)")
     p.set_defaults(func=cmd_postcheck)
     args = parser.parse_args(argv)

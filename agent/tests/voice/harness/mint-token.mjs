@@ -2,7 +2,7 @@
 // Token dry run. Mints one 15-minute participant token with the installed lk CLI, prints ONLY its
 // non-secret claims (room, join flag, lifetime, dispatch flag), then discards the token.
 // Local JWT signing only: no room is created or joined and no network call is made by this script.
-//   node mint-token.mjs --dry-run [--env-file <path>]
+//   node mint-token.mjs --dry-run --keys-file <absolute path>   (or set ACC_VOICE_ENV_FILE)
 import { loadNamedKeys } from "./lib/env.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 
@@ -11,8 +11,9 @@ if (!args.includes("--dry-run")) {
   console.error("refused: only --dry-run is implemented here; live minting happens inside run-call.mjs");
   process.exit(2);
 }
-const envIdx = args.indexOf("--env-file");
-const envFile = envIdx >= 0 ? args[envIdx + 1] : (process.env.ACC_VOICE_ENV_FILE || "C:\\acc\\agent-demo\\agent\\.env.local");
+const envIdx = args.indexOf("--keys-file");
+const envFile = envIdx >= 0 ? args[envIdx + 1] : process.env.ACC_VOICE_ENV_FILE;
+if (!envFile) { console.error("refused: pass --keys-file <absolute path> or set ACC_VOICE_ENV_FILE"); process.exit(2); }
 
 const secrets = {};
 const { loaded, empty } = loadNamedKeys(envFile, secrets, ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"]);

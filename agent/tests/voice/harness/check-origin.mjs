@@ -4,7 +4,8 @@
 // itself is never printed (the env file rule for this run).
 import { loadNamedKeys } from "./lib/env.mjs";
 
-const envFile = process.argv[2] || process.env.ACC_VOICE_ENV_FILE || "C:\\acc\\agent-demo\\agent\\.env.local";
+const envFile = process.argv[2] || process.env.ACC_VOICE_ENV_FILE;
+if (!envFile) { console.log("usage: node check-origin.mjs <absolute path to env file> (or set ACC_VOICE_ENV_FILE)"); process.exit(2); }
 const HARNESS_STAFF_ORIGIN = "http://127.0.0.1:5173"; // the origin the harness serves demo/ from
 
 const env = {};

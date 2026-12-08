@@ -1,15 +1,19 @@
 // Hermetic tests for the harness logic. No network, no browser, no LiveKit, no secrets.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHmac } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { parseDotenv, loadNamedKeys } from "../lib/env.mjs";
 import { makeRedactor } from "../lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "../lib/state.mjs";
-import { reserveCall, CallCapReached, readCounter } from "../lib/counter.mjs";
+import { reserveCall, CallCapReached, readCounter, resolveLedgerPath, LEDGER_ENV } from "../lib/counter.mjs";
+import { debugRefusal } from "../lib/guard.mjs";
+import { gateBeforeMint } from "../lib/gate.mjs";
+import { purgeLeaks } from "../lib/leaks.mjs";
 import { decodeClaims } from "../lib/mint.mjs";
 import { loadScenario, ALLOWED_CLICKS } from "../lib/scenario.mjs";
 import { describeWav } from "../lib/wavs.mjs";
@@ -18,6 +22,12 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const WAV_DIR = join(HERE, "..", "..", "wavs");
 const HARNESS = join(HERE, "..");
 const tmp = () => mkdtempSync(join(tmpdir(), "acc-harness-test-"));
+// A ledger as the operator creates it. The harness itself never writes this file.
+const writeLedger = (path, state = { cap: 3, calls: 0, history: [] }) => writeFileSync(path, JSON.stringify(state));
+const runNode = (args, env = {}) => {
+  const clean = { PATH: process.env.PATH || "", SYSTEMROOT: process.env.SYSTEMROOT || "" };
+  return spawnSync(process.execPath, args, { cwd: HARNESS, env: { ...clean, ...env }, encoding: "utf8", timeout: 20000 });
+};
 
 test("dotenv parser keeps values, skips comments and blanks, strips quotes", () => {
   const out = parseDotenv('# c\n\nLIVEKIT_URL="wss://x.example"\nGOOGLE_API_KEY=abc=def\nEMPTY=\n');
@@ -68,6 +78,7 @@ test("RPC result is the last column of a log line", () => {
 
 test("call counter enforces the cap of 3 and writes before use", () => {
   const path = join(tmp(), "call-counter.json");
+  writeLedger(path);
   assert.equal(reserveCall(path, "call1", 3), 1);
   assert.equal(reserveCall(path, "call2", 3), 2);
   assert.equal(reserveCall(path, "call3", 3), 3);
@@ -75,12 +86,140 @@ test("call counter enforces the cap of 3 and writes before use", () => {
   const state = readCounter(path);
   assert.equal(state.calls, 3);
   assert.deepEqual(state.history.map((h) => h.call), ["call1", "call2", "call3"]);
+  assert.equal(existsSync(`${path}.lock`), false, "lock released after the last reservation");
 });
 
 test("counter refuses a cap other than 3", () => {
   const path = join(tmp(), "c.json");
+  writeLedger(path);
   reserveCall(path, "call1", 3);
   assert.throws(() => reserveCall(path, "call2", 5), /counter cap is 3, expected 5/);
+});
+
+test("missing ledger: reservation refuses and creates nothing", () => {
+  const path = join(tmp(), "absent", "call-counter.json");
+  assert.throws(() => reserveCall(path, "call1", 3), /does not exist; refusing to reserve/);
+  assert.equal(existsSync(path), false);
+  assert.throws(() => readCounter(path), /does not exist/);
+});
+
+test("ledger path comes only from ACC_VOICE_CALL_COUNTER: unset, relative, missing and run-root values are refused", () => {
+  const dir = tmp();
+  const ledger = join(dir, "call-counter.json");
+  writeLedger(ledger);
+  assert.throws(() => resolveLedgerPath({}), new RegExp(LEDGER_ENV));
+  assert.throws(() => resolveLedgerPath({ [LEDGER_ENV]: "call-counter.json" }), /absolute path/);
+  assert.throws(() => resolveLedgerPath({ [LEDGER_ENV]: join(dir, "missing.json") }), /does not name an existing file/);
+  assert.throws(() => resolveLedgerPath({ [LEDGER_ENV]: dir }), /does not name an existing file/);
+  // A run folder that holds a counter is ignored: no alternate path is consulted.
+  mkdirSync(join(dir, "run"));
+  writeLedger(join(dir, "run", "call-counter.json"));
+  assert.throws(() => resolveLedgerPath({ ACC_VOICE_RUN_ROOT: join(dir, "run") }), new RegExp(LEDGER_ENV));
+  assert.equal(resolveLedgerPath({ [LEDGER_ENV]: ledger, ACC_VOICE_RUN_ROOT: join(dir, "run") }), ledger);
+});
+
+test("live mode refuses the --counter flag and a missing ledger before any scenario or browser step", () => {
+  const counter = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--counter", "x.json"]);
+  assert.equal(counter.status, 2);
+  assert.match(counter.stderr, /unknown argument --counter/);
+  const noLedger = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")]);
+  assert.equal(noLedger.status, 2);
+  assert.match(noLedger.stderr, new RegExp(LEDGER_ENV));
+  // --keys-file reaches the script (Node 24 would otherwise consume --env-file itself).
+  const ledger = join(tmp(), "call-counter.json");
+  writeLedger(ledger);
+  const noRoot = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\nonexistent.env"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(noRoot.status, 2);
+  assert.match(noRoot.stderr, /needs --run-root/);
+});
+
+test("inconsistent ledger (calls differs from history length) is refused and left unchanged", () => {
+  const path = join(tmp(), "c.json");
+  const body = { cap: 3, calls: 2, history: [{ call: "call1", reserved_at: "x" }] };
+  writeLedger(path, body);
+  assert.throws(() => reserveCall(path, "call2", 3), /inconsistent/);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), body);
+  assert.equal(existsSync(`${path}.lock`), false);
+});
+
+test("lock held: reservation refuses, the ledger is unchanged, and the foreign lock is not removed", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  const before = readFileSync(path, "utf8");
+  writeFileSync(`${path}.lock`, "held by another process");
+  assert.throws(() => reserveCall(path, "call1", 3), /locked/);
+  assert.equal(readFileSync(path, "utf8"), before);
+  assert.equal(readFileSync(`${path}.lock`, "utf8"), "held by another process");
+});
+
+test("lock is released when the cap is reached, so the refusal does not leave a stale lock", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path, { cap: 3, calls: 3, history: [{ call: "a" }, { call: "b" }, { call: "c" }] });
+  assert.throws(() => reserveCall(path, "call4", 3), CallCapReached);
+  assert.equal(existsSync(`${path}.lock`), false);
+});
+
+test("baseline failure aborts before reservation: no reservation, the ledger is unchanged, no mint", async () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  const before = readFileSync(path, "utf8");
+  for (const snapshot of [async () => false, async () => { throw new Error("program missing"); }]) {
+    // The caller mints only after the gate resolves, so a rejected gate means no token.
+    let minted = false;
+    await assert.rejects(async () => {
+      await gateBeforeMint({ snapshot, reserve: () => reserveCall(path, "call1", 3) });
+      minted = true;
+    }, /baseline .* did not pass; no call reserved, no token minted/);
+    assert.equal(minted, false);
+  }
+  assert.equal(readFileSync(path, "utf8"), before);
+  assert.equal(existsSync(`${path}.lock`), false);
+});
+
+test("baseline pass reserves exactly once, after the snapshot, and returns the count", async () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  const order = [];
+  const calls = await gateBeforeMint({
+    snapshot: async () => { order.push("snapshot"); return true; },
+    reserve: () => { order.push("reserve"); return reserveCall(path, "call1", 3); },
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(order, ["snapshot", "reserve"]);
+  assert.equal(readCounter(path).calls, 1);
+});
+
+test("NODE_DEBUG and DEBUG refusals: http, https, net and tls are refused; other values are not", () => {
+  assert.match(debugRefusal({ DEBUG: "pw:api" }), /DEBUG is set/);
+  for (const value of ["http", "https", "net", "tls", "https,net", "tls:*"]) {
+    assert.match(debugRefusal({ NODE_DEBUG: value }), /NODE_DEBUG enables/, value);
+  }
+  assert.equal(debugRefusal({ NODE_DEBUG: "fs" }), null);
+  assert.equal(debugRefusal({}), null);
+  const refused = runNode(["gemini-model-check.mjs", "C:\\nonexistent.env"], { NODE_DEBUG: "https" });
+  assert.equal(refused.status, 2);
+  assert.match(refused.stdout, /NODE_DEBUG enables/);
+  assert.equal(refused.stdout.includes("GOOGLE_API_KEY"), false);
+});
+
+test("leaking bundle file is deleted and only its name and rule are reported", () => {
+  const dir = tmp();
+  const leaking = join(dir, "events.jsonl");
+  const token = "aaaaaaaaaaaa.bbbbbbbbbbbb.cccccccccccc";
+  writeFileSync(leaking, `{"secret":"sup3rSecretValue"}\n`);
+  writeFileSync(join(dir, "verdict.json"), "{}\n");
+  writeFileSync(join(dir, "transcript.txt"), `token ${token}\n`);
+  const { assertClean } = makeRedactor(["sup3rSecretValue"]);
+  const files = [leaking, join(dir, "verdict.json"), join(dir, "transcript.txt")];
+  const leaks = purgeLeaks(files, dir, assertClean);
+  assert.deepEqual(leaks.map((l) => l.file).sort(), ["events.jsonl", "transcript.txt"]);
+  assert.deepEqual(leaks.find((l) => l.file === "events.jsonl"), { file: "events.jsonl", rule: "secret value" });
+  assert.deepEqual(leaks.find((l) => l.file === "transcript.txt"), { file: "transcript.txt", rule: "token-shaped string" });
+  assert.equal(existsSync(leaking), false);
+  assert.equal(existsSync(join(dir, "transcript.txt")), false);
+  assert.equal(existsSync(join(dir, "verdict.json")), true, "clean file is kept");
+  assert.equal(JSON.stringify(leaks).includes("sup3rSecretValue"), false);
+  assert.equal(JSON.stringify(leaks).includes(token), false);
 });
 
 test("counter fails closed on a malformed calls field", () => {

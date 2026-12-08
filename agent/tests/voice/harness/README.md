@@ -4,9 +4,8 @@ Drives the existing `agent/demo/caller.html` in Chromium with fixed WAV utteranc
 receptionist can be exercised without a person speaking. Synthetic data only. Prep only in this
 change: no live call has been made with it.
 
-Design: `E:\acc-work\design\ACC_Autonomous_Voice_Testing_Design_Rev2.md` (section 06, Phase 1).
-Phase 0 evidence: `E:\acc-work\acceptance\voice\phase0\REPORT-OMEN.md`.
-Phase 1 prep report: `E:\acc-work\acceptance\voice\phase1-prep\REPORT.md`.
+No workstation path is built into any script. Every live input is explicit (flag or environment
+variable), and offline output goes to `out-offline/` inside this folder (git-ignored).
 
 ## What it does (and what it does not)
 
@@ -16,19 +15,20 @@ Phase 1 prep report: `E:\acc-work\acceptance\voice\phase1-prep\REPORT.md`.
 | Microphone | `lib/inject.mjs` (`micShim`) | One WAV per step. Chromium's `--use-file-for-fake-audio-capture` takes one file per launch and loops it, so a per-step WAV needs this Web Audio shim. Fake-media flags still supply the permission and device layer. |
 | Remote audio | `lib/inject.mjs` (`remoteRecorder`) | One MediaRecorder per `<audio>` in `#audio-sink`, started on `playing` (Phase 0 found capture before playback returns no tracks). |
 | Turn-taking | `run-call.mjs` | Before each utterance, waits until `#agent-state` shows `(listening)` for 800 ms. Parses `lk.agent.state` from the page text; the page's own code is not changed. |
+| Baseline | `run-call.mjs` + `lib/gate.mjs` | Live mode takes a `pre-run` record snapshot. It must write a valid snapshot (exit 0, JSON with `counts`). If the snapshot program is unset or fails, the run aborts before any reservation or token. |
+| Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting. The ledger path is recorded in `verdict.json` and `events.jsonl`. A fourth call is refused. |
 | Token | `lib/mint.mjs` | `lk token create --join --room --identity --valid-for 15m --agent ai-receptionist --token-only`. Local JWT signing. The token goes straight into the page field and is never printed or written. |
-| Call cap | `lib/counter.mjs` | Global counter file, written before any token is minted. Refuses a fourth call. |
 | Deadline | `run-call.mjs` | Hard limit per call, never above 180 s; the browser is closed 10 s after the limit. |
 | Network | `run-call.mjs` | Only `127.0.0.1:5173`, the pinned SDK URL (`livekit-client@2.24.1`, SRI in `caller.html`), and the LiveKit host in live mode. Everything else is aborted and counted by host. |
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
-| Leak guard | `run-call.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A hit refuses the bundle (exit 3). |
-| Record snapshots | `run-call.mjs` + `scripts/acceptance/acc_voice_records.py` | Read-only counts at `pre-run`, each `snapshot` step, and `post-hangup`. Runs only through `ACC_RECORD_SNAPSHOT_PROGRAM`. |
+| Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**; the verdict keeps only its name and the rule it broke, the status becomes `REFUSED_LEAK`, and the run exits 3. |
+| Record snapshots | `run-call.mjs` + `scripts/acceptance/acc_voice_records.py` | Read-only counts and record names at `pre-run`, each `snapshot` step, and `post-hangup`. Runs only through `ACC_RECORD_SNAPSHOT_PROGRAM`. Every record query first checks the read-back identity. |
 
 Not done, on purpose:
 
 - **No video recording.** Playwright video cannot mask the verification-code field, and the
-  design requires masked recordings. Screenshots are masked instead. The owner must accept this
-  or request a masking method.
+  design requires masked recordings. Screenshots are masked instead (owner-approved no-video
+  fallback, 2026-12-08).
 - **No agent transcript.** The worker keeps none (`record` policy in `agent/README.md`). The
   harness records what it played and the agent's state. Speech content is judged from the audio.
 - **No LiveKit or Gemini call in prep.** `--offline` never mints, connects or reserves a call.
@@ -43,21 +43,37 @@ Not done, on purpose:
 
 Each `speak` step is gated on the agent state and its WAV hash. Live runs refuse a placeholder WAV
 (`placeholder: true` in `wavs/manifest.json`) and any WAV whose hash differs from the manifest.
-`step09_booking_request.wav` is now regenerated for call 2 (Wednesday 9 December 2026, from
+`step09_booking_request.wav` is regenerated for call 2 (Wednesday 9 December 2026, from
 `wavs/run-params-call2.json`). Its phase 0 placeholder is in git history only.
+
+## Live inputs (all required; none has a default)
+
+| Input | Form | Meaning |
+|---|---|---|
+| `ACC_VOICE_CALL_COUNTER` | environment variable | Absolute path to the **existing** ledger file. The only ledger. |
+| `--run-root` or `ACC_VOICE_RUN_ROOT` | flag or variable | Absolute folder for evidence bundles. |
+| `--keys-file` or `ACC_VOICE_ENV_FILE` | flag or variable | Absolute path to the agent env file holding the LiveKit names. |
+| `ACC_RECORD_SNAPSHOT_PROGRAM` | variable | The read-only checker to run for the baseline and each snapshot. Without it a live run aborts. |
+| `ACC_RECORD_SNAPSHOT_ARGS` / `ACC_RECORD_ENV_FILE` | variables | Optional: JSON argv prefix for the program, and the read-back env file. |
+| `ACC_CHROME_PATH` | variable | Optional Chromium path (defaults to the Playwright build under `%LOCALAPPDATA%`). |
+
+`--keys-file` is used instead of `--env-file` because Node 24 consumes `--env-file` itself and would
+load that file into `process.env`, where the browser would inherit it.
 
 ## Preconditions for a live call (none met in prep)
 
 1. Owner confirmations listed in `Phase 1 prep report`, section "Owner confirmations".
 2. `step09_booking_request.wav` regenerated from the call 2 run params (done; hash in the manifest).
-3. The worker running on the OMEN from the same `agent` SHA as the rest of the run.
+3. The worker running from the same `agent` SHA as the rest of the run.
 4. Free-tier availability and billing settings confirmed (owner).
-5. Readback credentials available to the snapshot program through `request_secret` (not in a file).
+5. Read-back credentials available to the snapshot program through `request_secret` (not in a file
+   kept in the repository), and `ACC_RECEPTIONIST_USER` set to the receptionist's Frappe user.
+6. A ledger file created by the operator with `{"cap": 3, "calls": 0, "history": []}`.
 
 ## Regenerate the step 9 WAV (from run params)
 
-The weekday is chosen on the session day (runbook Q14, `ACCEPTANCE-RUNBOOK-FINAL.md`) and recorded
-in the run manifest. Write a run-params file from it, then regenerate:
+The weekday is chosen on the session day (runbook Q14) and recorded in the run manifest. Write a
+run-params file from it, then regenerate, from the repository root:
 
 ```powershell
 # run-params.json: {"weekday_date": "YYYY-MM-DD"}   (Mon-Fri, within 14 days ahead)
@@ -72,12 +88,11 @@ PowerShell 5.1 writes the manifest with a UTF-8 BOM and reorders keys, so the ca
 edited in place (step 9 entry only). Check `git diff` after any regeneration and keep the diff to
 the regenerated entry.
 
-## Worker start (Phase 1, from `agent/` on the OMEN, not started in prep)
+## Worker start (Phase 1, not started in prep)
 
-From `agent/README.md`, "Live demo runbook" (R6), with the repository venv:
+From the `agent` folder on the worker host, with the repository venv:
 
 ```powershell
-cd C:\acc\agent-demo\agent
 uv sync --locked
 $env:PYTHONPATH = "src"
 uv run python -m receptionist.agent dev      # registers as agent name ai-receptionist
@@ -87,46 +102,45 @@ uv run python -m receptionist.agent dev      # registers as agent name ai-recept
   (the harness mints it that way).
 - The worker reads `agent/.env.local`. Names needed are in `agent/.env.example`.
 - **Fixed handoff port:** `HANDOFF_ENDPOINT_PORT` in `agent/.env.local` (name present; value not
-  recorded here). `docs/08` uses `8787` as its example. Calls 1–3 do not use the staff handoff, so
-  the endpoint is not needed for Phase 1. `HANDOFF_STAFF_ORIGIN` is checked by `check-origin.mjs`
-  (MATCH against `http://127.0.0.1:5173`).
+  recorded here). Calls 1–3 do not use the staff handoff, so the endpoint is not needed for Phase 1.
+  `HANDOFF_STAFF_ORIGIN` is checked by `check-origin.mjs` (MATCH against `http://127.0.0.1:5173`).
 
 ## Commands
 
-```powershell
-cd E:\acc-work\wt\voice-phase0\agent\tests\voice\harness
-npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 13 hermetic unit tests
-node check-origin.mjs                                      # MATCH / MISMATCH only
-node gemini-model-check.mjs                                # read-only model list; no generate call
-node mint-token.mjs --dry-run                              # claims only; token discarded
-node run-call.mjs --check-only --scenario scenarios\call1.yaml
-node run-call.mjs --offline --scenario scenarios\call1.yaml   # no connect, no counter
-node run-call.mjs --scenario scenarios\call1.yaml          # LIVE: one call from the counter
-```
+Run from `agent/tests/voice/harness` (repository-relative; substitute your absolute paths):
 
-Live mode needs `ACC_RECORD_SNAPSHOT_PROGRAM` (and optionally `ACC_RECORD_SNAPSHOT_ARGS` as a JSON
-array, `ACC_RECORD_ENV_FILE`). Without them the record snapshots are recorded as failed checks, so
-the call cannot be reported as complete.
+```powershell
+npm ci                                                     # pinned playwright-core and yaml only
+npm test                                                   # 25 hermetic unit tests
+node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
+node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
+node mint-token.mjs --dry-run --keys-file <absolute path>  # claims only; token discarded
+node run-call.mjs --check-only --scenario scenarios\call1.yaml
+node run-call.mjs --offline --scenario scenarios\call1.yaml   # no connect, no reservation; out-offline\
+node run-call.mjs --scenario scenarios\call1.yaml --keys-file <abs> --run-root <abs>   # LIVE: one call
+```
 
 ## Environment and secrets
 
-- Keys are read from `C:\acc\agent-demo\agent\.env.local` by name, into a process-local object.
-  They are not placed in `process.env`, so Chromium does not inherit them. The LiveKit pair goes
-  only to the `lk` child process.
-- Set `DEBUG` to nothing. The runner refuses to start if `DEBUG` is set (Playwright debug logs can
-  echo values).
+- Keys are read from the keys file by name, into a process-local object. They are not placed in
+  `process.env`, so Chromium does not inherit them. The LiveKit pair goes only to the `lk` child
+  process.
+- Set `DEBUG` and `NODE_DEBUG` (for `http`, `https`, `net` or `tls`) to nothing. The runners refuse
+  to start if either can echo credentials (Playwright or Node socket logging).
 - Never add a key to an argument list, a file or a chat message.
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs`: env parsing, redaction and the leak check, the agent-state
-and RPC parsers, the call cap, token claim decoding, scenario validation, the call plan, the WAV
-reader and the placeholder flag. No network or browser is used.
+`npm test` runs `test/unit.test.mjs` (25 tests): env parsing, redaction and the leak check, leak
+purge (file deleted, name and rule only), the agent-state and RPC parsers, the call ledger (missing,
+alternate path, inconsistent, lock held, cap), the baseline gate order, the DEBUG and NODE_DEBUG
+refusals, the live-mode refusals, token claim decoding, scenario validation, the call plan, the WAV
+reader and the placeholder flag. No network, browser or site is used.
 
 ## Known limits (Phase 1 gaps)
 
 See `Phase 1 prep report`. In short: step 19 has no tool-level trace (the worker keeps none), the
 call log is written at worker shutdown (timing depends on the LiveKit room departure timeout), and
 egress is limited by Playwright for HTTP and WebSocket only. WebRTC UDP is not covered by the
-harness and needs an OS firewall rule on the OMEN.
+harness and needs an OS firewall rule on the worker host. A lock left by a crashed run blocks
+further calls until the operator confirms the ledger and removes the `.lock` file by hand.

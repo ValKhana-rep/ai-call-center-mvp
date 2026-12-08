@@ -4,8 +4,14 @@
 // supports, and the field names the API exposes (tier fields, if any). No generate endpoint is called.
 import https from "node:https";
 import { loadNamedKeys } from "./lib/env.mjs";
+import { debugRefusal } from "./lib/guard.mjs";
 
-const envFile = process.argv[2] || process.env.ACC_VOICE_ENV_FILE || "C:\\acc\\agent-demo\\agent\\.env.local";
+// This script sends the Gemini key over HTTPS: refuse when debug logging could echo it.
+const refusal = debugRefusal(process.env);
+if (refusal) { console.log(refusal); process.exit(2); }
+// The env file is an explicit input (argument or ACC_VOICE_ENV_FILE); there is no workstation default.
+const envFile = process.argv[2] || process.env.ACC_VOICE_ENV_FILE;
+if (!envFile) { console.log("usage: node gemini-model-check.mjs <absolute path to env file> (or set ACC_VOICE_ENV_FILE)"); process.exit(2); }
 const env = {};
 const { loaded } = loadNamedKeys(envFile, env, ["GOOGLE_API_KEY", "AGENT_VOICE_MODEL"]);
 if (!loaded.includes("GOOGLE_API_KEY")) { console.log("GOOGLE_API_KEY: absent or empty"); process.exit(2); }

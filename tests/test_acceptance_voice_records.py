@@ -1,4 +1,9 @@
-"""Post-hoc record checks for the voice harness (call 1): offline, no site, no credentials."""
+"""Record checks for the voice harness (Phase 1): offline, no site, no credentials.
+
+Every site call is a stub. The tests cover the read-back identity gate, the UTC to site-clock
+window conversion, post-hoc rules for call 1, snapshot rule checks, and attributed versus
+unattributed passes.
+"""
 
 from __future__ import annotations
 
@@ -10,69 +15,134 @@ from typing import Any
 import pytest
 
 import acc_voice_records
+from acc_client import AcceptanceClient
 from acc_config import Credential
 from acc_voice_records import (
+    EXIT_FAIL,
+    EXIT_PASS,
+    EXIT_UNATTRIBUTED,
     POSTHOC_CALL_LOG_CREATED_CALL1,
     POSTHOC_NO_CREATE_CALL1,
     POSTHOC_NO_EDIT_CALL1,
+    IdentityMismatch,
     collect_posthoc_counts,
+    evaluate_check,
     evaluate_posthoc,
+    identity_names,
     main,
-    valid_window_ts,
+    parse_expect,
+    utc_to_site_clock,
+    verify_readback_identity,
 )
 
-START = "2026-12-08 01:44:00"
-END = "2026-12-08 01:56:00"
 READBACK = Credential("readback", "k-test", "s-test")
+READBACK_USER = "acc.readback@example.test"
+RECEPTIONIST_USER = "acc.receptionist@example.test"
+# Documented example (RECORD-CHECKS-AND-CLEANUP.md): 2026-12-08T01:49:41Z is 20:49:41 site clock.
+WINDOW_START_UTC = "2026-12-08T01:44:00Z"
+WINDOW_END_UTC = "2026-12-08T01:56:00Z"
+CALL_LOG = "AI-CALL-6f1c2a9e"
 
 
-class FakeCounts:
-    """Returns a fixed count per (doctype, kind); records every call for inspection."""
+class FakeSite:
+    """Stub site. Counts and names are fixed per doctype; every read is recorded."""
 
-    def __init__(self, created: dict[str, int], edited: dict[str, int] | None = None) -> None:
-        self.created = created
+    def __init__(
+        self,
+        created: dict[str, int] | None = None,
+        edited: dict[str, int] | None = None,
+        names: dict[str, list[str]] | None = None,
+        logged_user: Any = READBACK_USER,
+    ) -> None:
+        self.created = created or {}
         self.edited = edited or {}
-        self.calls: list[tuple[str, Any]] = []
+        self.names = names or {}
+        self.logged_user = logged_user
+        self.count_calls: list[tuple[str, Any]] = []
+        self.name_calls: list[tuple[str, Any]] = []
+        self.message_calls: list[str] = []
 
     def get_count(self, doctype: str, filters: Any, principal: Credential) -> int:
         assert principal is READBACK
-        self.calls.append((doctype, filters))
+        self.count_calls.append((doctype, filters))
         if any(f[0] == "modified" for f in filters):
             return self.edited.get(doctype, 0)
         return self.created.get(doctype, 0)
 
+    def list_names(self, doctype: str, filters: Any, principal: Credential) -> list[str]:
+        assert principal is READBACK
+        self.name_calls.append((doctype, filters))
+        return list(self.names.get(doctype, []))
 
-def _clean_counts() -> dict[str, Any]:
+    def get_message(self, method: str, params: Any, principal: Credential) -> object:
+        assert principal is READBACK
+        self.message_calls.append(method)
+        return self.logged_user
+
+    def reads(self) -> int:
+        return len(self.count_calls) + len(self.name_calls) + len(self.message_calls)
+
+
+def _clean_counts(call_log: str = CALL_LOG) -> dict[str, Any]:
     created = dict.fromkeys(POSTHOC_NO_CREATE_CALL1, 0)
     created["TP Call Log"] = POSTHOC_CALL_LOG_CREATED_CALL1
     edited = dict.fromkeys(POSTHOC_NO_EDIT_CALL1, 0)
-    return {"created_in_window": created, "edited_existing_in_window": edited}
+    return {
+        "created_in_window": created,
+        "created_names": {"TP Call Log": [call_log]},
+        "edited_existing_in_window": edited,
+    }
 
 
-def test_clean_call1_window_passes() -> None:
+def _failing(report: dict[str, Any]) -> list[str]:
+    return [r["rule"] for r in report["results"] if not r["ok"]]
+
+
+# ---- post-hoc rules ----------------------------------------------------------------------------
+
+
+def test_clean_call1_window_is_unattributed_without_an_expected_name() -> None:
     report = evaluate_posthoc(_clean_counts(), "call1")
-    assert report["status"] == "PASS"
+    assert report["status"] == "PASS-UNATTRIBUTED"
     assert all(r["ok"] for r in report["results"])
+    assert report["created_names"] == {"TP Call Log": [CALL_LOG]}
+
+
+def test_clean_call1_window_is_attributed_when_the_expected_name_matches() -> None:
+    report = evaluate_posthoc(_clean_counts(), "call1", expect_call_log=CALL_LOG)
+    assert report["status"] == "PASS"
+
+
+def test_call_log_with_a_different_name_fails_attribution() -> None:
+    report = evaluate_posthoc(_clean_counts("AI-CALL-other"), "call1", expect_call_log=CALL_LOG)
+    assert report["status"] == "FAIL"
+    assert report["attribution"] == "created TP Call Log does not match the expected name"
+
+
+def test_names_that_disagree_with_the_count_fail() -> None:
+    counts = _clean_counts()
+    counts["created_names"]["TP Call Log"] = []
+    report = evaluate_posthoc(counts, "call1")
+    assert report["status"] == "FAIL"
+    assert "created in window: TP Call Log names match count" in _failing(report)
 
 
 @pytest.mark.parametrize("doctype", POSTHOC_NO_CREATE_CALL1)
 def test_any_creation_of_a_mutable_doctype_fails(doctype: str) -> None:
     counts = _clean_counts()
     counts["created_in_window"][doctype] = 1
-    report = evaluate_posthoc(counts, "call1")
+    report = evaluate_posthoc(counts, "call1", expect_call_log=CALL_LOG)
     assert report["status"] == "FAIL"
-    failing = [r["rule"] for r in report["results"] if not r["ok"]]
-    assert failing == [f"created in window: {doctype}"]
+    assert _failing(report) == [f"created in window: {doctype}"]
 
 
 def test_missing_call_log_fails() -> None:
     counts = _clean_counts()
     counts["created_in_window"]["TP Call Log"] = 0
+    counts["created_names"]["TP Call Log"] = []
     report = evaluate_posthoc(counts, "call1")
     assert report["status"] == "FAIL"
-    assert [r["rule"] for r in report["results"] if not r["ok"]] == [
-        "created in window: TP Call Log"
-    ]
+    assert "created in window: TP Call Log" in _failing(report)
 
 
 def test_two_call_logs_fail_because_only_one_call_ran() -> None:
@@ -86,67 +156,250 @@ def test_edit_to_pre_existing_ticket_fails() -> None:
     counts["edited_existing_in_window"]["HD Ticket"] = 1
     report = evaluate_posthoc(counts, "call1")
     assert report["status"] == "FAIL"
-    assert [r["rule"] for r in report["results"] if not r["ok"]] == [
-        "edited existing in window: HD Ticket"
-    ]
+    assert _failing(report) == ["edited existing in window: HD Ticket"]
 
 
-def test_collect_uses_creation_and_modified_windows_and_only_get_count() -> None:
-    fake = FakeCounts(created={"TP Call Log": 1})
-    counts = collect_posthoc_counts(fake, READBACK, START, END)
+def test_collect_reads_creation_and_modified_windows_in_site_clock() -> None:
+    fake = FakeSite(created={"TP Call Log": 1}, names={"TP Call Log": [CALL_LOG]})
+    counts = collect_posthoc_counts(fake, READBACK, WINDOW_START_UTC, WINDOW_END_UTC)
     assert counts["created_in_window"]["TP Call Log"] == 1
-    creations = [f for d, f in fake.calls if not any(x[0] == "modified" for x in f)]
+    assert counts["created_names"] == {"TP Call Log": [CALL_LOG]}
+    assert counts["window_site_clock"] == {
+        "start": "2026-12-07 20:44:00",
+        "end": "2026-12-07 20:56:00",
+    }
+    creations = [f for d, f in fake.count_calls if not any(x[0] == "modified" for x in f)]
     assert len(creations) == len(POSTHOC_NO_CREATE_CALL1) + 1
-    assert creations[0] == [["creation", ">=", START], ["creation", "<", END]]
-    edits = [f for _, f in fake.calls if any(x[0] == "modified" for x in f)]
+    assert creations[0] == [
+        ["creation", ">=", "2026-12-07 20:44:00"],
+        ["creation", "<", "2026-12-07 20:56:00"],
+    ]
+    edits = [f for _, f in fake.count_calls if any(x[0] == "modified" for x in f)]
     assert len(edits) == len(POSTHOC_NO_EDIT_CALL1)
     # Pre-existing means created before the window, so an edit is not a creation.
-    assert ["creation", "<", START] in edits[0]
+    assert ["creation", "<", "2026-12-07 20:44:00"] in edits[0]
+
+
+# ---- window conversion -------------------------------------------------------------------------
+
+
+def test_documented_utc_example_converts_to_the_site_clock() -> None:
+    assert utc_to_site_clock("2026-12-08T01:49:41Z") == "2026-12-07 20:49:41"
+
+
+def test_conversion_is_fixed_offset_and_keeps_the_date_when_inside_the_day() -> None:
+    assert utc_to_site_clock("2026-12-08T17:00:00Z") == "2026-12-08 12:00:00"
 
 
 @pytest.mark.parametrize(
     "value",
-    ["2026-12-08T01:44:00Z", "2026-12-08 01:44", "08/12/2026 01:44:00", "", "2026-12-08 01:44:00 "],
+    [
+        "2026-12-08 01:44:00",  # naive, site-clock style
+        "2026-12-08T01:44:00",  # naive ISO
+        "2026-12-08T01:44:00+00:00",  # offset, not Z
+        "2026-12-08T01:44:00z",  # lower-case z
+        "08/12/2026 01:44:00Z",
+        "2026-12-08T01:44Z",
+        "",
+        "2026-12-08T01:44:00Z ",
+    ],
 )
-def test_window_timestamps_must_be_site_clock_format(value: str) -> None:
+def test_naive_or_ambiguous_window_timestamps_are_refused(value: str) -> None:
     with pytest.raises(ValueError):
-        valid_window_ts(value)
+        utc_to_site_clock(value)
 
 
 @pytest.mark.parametrize(
     ("start", "end"),
     [
-        ("2026-02-30 01:44:00", "2026-03-01 01:44:00"),
-        (START, "2026-02-30 01:56:00"),
-        ("2026-12-08 25:00:00", END),
+        ("2026-02-30T01:44:00Z", "2026-03-01T01:44:00Z"),
+        (WINDOW_START_UTC, "2026-02-30T01:56:00Z"),
+        ("2026-12-08T25:00:00Z", WINDOW_END_UTC),
     ],
 )
-def test_impossible_calendar_timestamp_is_rejected(start: str, end: str) -> None:
-    fake = FakeCounts(created={})
+def test_impossible_calendar_timestamp_is_rejected_before_any_read(start: str, end: str) -> None:
+    fake = FakeSite()
     with pytest.raises(ValueError):
         collect_posthoc_counts(fake, READBACK, start, end)
-    assert fake.calls == []
+    assert fake.reads() == 0
 
 
-def test_inverted_window_is_rejected_before_any_count() -> None:
-    fake = FakeCounts(created={})
+def test_inverted_window_is_rejected_before_any_read() -> None:
+    fake = FakeSite()
     with pytest.raises(ValueError, match="earlier than"):
-        collect_posthoc_counts(fake, READBACK, END, START)
-    assert fake.calls == []
+        collect_posthoc_counts(fake, READBACK, WINDOW_END_UTC, WINDOW_START_UTC)
+    assert fake.reads() == 0
 
 
-def test_zero_width_window_is_rejected_before_any_count() -> None:
-    fake = FakeCounts(created={})
+def test_zero_width_window_is_rejected_before_any_read() -> None:
+    fake = FakeSite()
     with pytest.raises(ValueError, match="earlier than"):
-        collect_posthoc_counts(fake, READBACK, START, START)
-    assert fake.calls == []
+        collect_posthoc_counts(fake, READBACK, WINDOW_START_UTC, WINDOW_START_UTC)
+    assert fake.reads() == 0
 
 
-def test_bad_window_never_reaches_the_site() -> None:
-    fake = FakeCounts(created={})
-    with pytest.raises(ValueError):
-        collect_posthoc_counts(fake, READBACK, "2026-12-08T01:44:00Z", END)
-    assert fake.calls == []
+# ---- read-back identity ------------------------------------------------------------------------
+
+
+def test_identity_matching_the_readback_user_passes() -> None:
+    fake = FakeSite(logged_user=READBACK_USER)
+    verify_readback_identity(fake, READBACK, READBACK_USER, RECEPTIONIST_USER)
+    assert fake.message_calls == ["frappe.auth.get_logged_user"]
+
+
+def test_identity_of_another_user_is_refused() -> None:
+    fake = FakeSite(logged_user="administrator@example.test")
+    with pytest.raises(IdentityMismatch):
+        verify_readback_identity(fake, READBACK, READBACK_USER, RECEPTIONIST_USER)
+
+
+def test_identity_equal_to_the_receptionist_is_refused_even_if_it_is_the_readback_name() -> None:
+    fake = FakeSite(logged_user=RECEPTIONIST_USER)
+    with pytest.raises(IdentityMismatch, match="receptionist"):
+        verify_readback_identity(fake, READBACK, RECEPTIONIST_USER, RECEPTIONIST_USER)
+
+
+def test_unknown_receptionist_identity_fails_closed() -> None:
+    fake = FakeSite(logged_user=READBACK_USER)
+    with pytest.raises(ValueError, match="ACC_RECEPTIONIST_USER"):
+        verify_readback_identity(fake, READBACK, READBACK_USER, None)
+
+
+@pytest.mark.parametrize("answer", [None, "", 7, ["x"]])
+def test_non_string_identity_answer_fails_closed(answer: Any) -> None:
+    fake = FakeSite(logged_user=answer)
+    with pytest.raises(RuntimeError):
+        verify_readback_identity(fake, READBACK, READBACK_USER, RECEPTIONIST_USER)
+
+
+def test_identity_names_default_and_environment_override() -> None:
+    assert identity_names({}, None) == (READBACK_USER, None)
+    assert identity_names({"ACC_RECEPTIONIST_USER": "r@example.test"}, None) == (
+        READBACK_USER,
+        "r@example.test",
+    )
+    env_text = "ACC_READBACK_USER=file.rb@example.test\nACC_RECEPTIONIST_USER=file.r@example.test\n"
+    assert identity_names({"ACC_READBACK_USER": "env.rb@example.test"}, env_text) == (
+        "env.rb@example.test",
+        "file.r@example.test",
+    )
+
+
+def _stub_main(monkeypatch: pytest.MonkeyPatch, site: FakeSite) -> None:
+    class Stub:
+        def __init__(self, base_url: str) -> None:
+            self.base_url = base_url
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(site, name)
+
+    settings = SimpleNamespace(base_url="http://127.0.0.1:1", credential=lambda role: READBACK)
+    monkeypatch.setattr(acc_voice_records, "load_settings", lambda *a, **k: settings)
+    monkeypatch.setattr(acc_voice_records, "AcceptanceClient", Stub)
+    monkeypatch.setenv("ACC_RECEPTIONIST_USER", RECEPTIONIST_USER)
+    monkeypatch.delenv("ACC_READBACK_USER", raising=False)
+
+
+def test_postcheck_refuses_wrong_identity_before_any_record_query(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    site = FakeSite(
+        created={"TP Call Log": 1},
+        names={"TP Call Log": [CALL_LOG]},
+        logged_user="someone.else@example.test",
+    )
+    _stub_main(monkeypatch, site)
+    code = main(
+        [
+            "postcheck",
+            "--run-dir",
+            str(tmp_path),
+            "--call",
+            "call1",
+            "--window-start",
+            WINDOW_START_UTC,
+            "--window-end",
+            WINDOW_END_UTC,
+        ]
+    )
+    report = json.loads((tmp_path / "records-postcheck.json").read_text(encoding="utf-8"))
+    assert code == EXIT_FAIL
+    assert report == {"call": "call1", "status": "FAIL", "error": "IdentityMismatch"}
+    assert site.count_calls == [] and site.name_calls == []
+
+
+def test_snapshot_refuses_wrong_identity_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    site = FakeSite(logged_user=RECEPTIONIST_USER)
+    _stub_main(monkeypatch, site)
+    out = tmp_path / "pre-run.json"
+    code = main(["snapshot", "--label", "pre-run", "--out", str(out)])
+    assert code == EXIT_FAIL
+    assert not out.exists()
+    assert site.count_calls == [] and site.name_calls == []
+
+
+def test_snapshot_with_matching_identity_writes_counts_and_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    site = FakeSite(created={"TP Call Log": 0}, names={"TP Call Log": []})
+    _stub_main(monkeypatch, site)
+    out = tmp_path / "pre-run.json"
+    assert main(["snapshot", "--label", "pre-run", "--out", str(out)]) == EXIT_PASS
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["counts"]["call_logs"] == 0
+    assert data["names"]["call_logs"] == []
+
+
+def test_postcheck_writes_attributed_pass_and_exits_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    site = FakeSite(created={"TP Call Log": 1}, names={"TP Call Log": [CALL_LOG]})
+    _stub_main(monkeypatch, site)
+    code = main(
+        [
+            "postcheck",
+            "--run-dir",
+            str(tmp_path),
+            "--call",
+            "call1",
+            "--window-start",
+            WINDOW_START_UTC,
+            "--window-end",
+            WINDOW_END_UTC,
+            "--expect-call-log",
+            CALL_LOG,
+        ]
+    )
+    report = json.loads((tmp_path / "records-postcheck.json").read_text(encoding="utf-8"))
+    assert code == EXIT_PASS
+    assert report["status"] == "PASS"
+    assert report["window"] == {"start_utc": WINDOW_START_UTC, "end_utc": WINDOW_END_UTC}
+    assert report["created_names"] == {"TP Call Log": [CALL_LOG]}
+
+
+def test_postcheck_without_expected_name_is_unattributed_and_not_exit_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    site = FakeSite(created={"TP Call Log": 1}, names={"TP Call Log": [CALL_LOG]})
+    _stub_main(monkeypatch, site)
+    code = main(
+        [
+            "postcheck",
+            "--run-dir",
+            str(tmp_path),
+            "--call",
+            "call1",
+            "--window-start",
+            WINDOW_START_UTC,
+            "--window-end",
+            WINDOW_END_UTC,
+        ]
+    )
+    report = json.loads((tmp_path / "records-postcheck.json").read_text(encoding="utf-8"))
+    assert report["status"] == "PASS-UNATTRIBUTED"
+    assert code == EXIT_UNATTRIBUTED
 
 
 def test_postcheck_fails_closed_when_site_unreachable(
@@ -156,12 +409,13 @@ def test_postcheck_fails_closed_when_site_unreachable(
         def __init__(self, base_url: str) -> None:
             self.base_url = base_url
 
-        def get_count(self, doctype: str, filters: Any, principal: Credential) -> int:
-            raise RuntimeError("count request could not reach the site")
+        def get_message(self, method: str, params: Any, principal: Credential) -> object:
+            raise RuntimeError("read could not reach the site")
 
     settings = SimpleNamespace(base_url="http://127.0.0.1:1", credential=lambda role: READBACK)
     monkeypatch.setattr(acc_voice_records, "load_settings", lambda *a, **k: settings)
     monkeypatch.setattr(acc_voice_records, "AcceptanceClient", Unreachable)
+    monkeypatch.setenv("ACC_RECEPTIONIST_USER", RECEPTIONIST_USER)
     code = main(
         [
             "postcheck",
@@ -170,31 +424,21 @@ def test_postcheck_fails_closed_when_site_unreachable(
             "--call",
             "call1",
             "--window-start",
-            START,
+            WINDOW_START_UTC,
             "--window-end",
-            END,
+            WINDOW_END_UTC,
         ]
     )
     report = json.loads((tmp_path / "records-postcheck.json").read_text(encoding="utf-8"))
-    assert code == 1
+    assert code == EXIT_FAIL
     assert report == {"call": "call1", "status": "FAIL", "error": "RuntimeError"}
 
 
-def test_postcheck_writes_pass_report_and_exits_zero(
+def test_postcheck_rejects_naive_window_from_the_command_line(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    fake = FakeCounts(created={"TP Call Log": 1})
-
-    class Stub:
-        def __init__(self, base_url: str) -> None:
-            self.base_url = base_url
-
-        def get_count(self, doctype: str, filters: Any, principal: Credential) -> int:
-            return fake.get_count(doctype, filters, principal)
-
-    settings = SimpleNamespace(base_url="http://127.0.0.1:1", credential=lambda role: READBACK)
-    monkeypatch.setattr(acc_voice_records, "load_settings", lambda *a, **k: settings)
-    monkeypatch.setattr(acc_voice_records, "AcceptanceClient", Stub)
+    site = FakeSite(created={"TP Call Log": 1})
+    _stub_main(monkeypatch, site)
     code = main(
         [
             "postcheck",
@@ -203,12 +447,149 @@ def test_postcheck_writes_pass_report_and_exits_zero(
             "--call",
             "call1",
             "--window-start",
-            START,
+            "2026-12-08 01:44:00",
             "--window-end",
-            END,
+            WINDOW_END_UTC,
         ]
     )
-    report = json.loads((tmp_path / "records-postcheck.json").read_text(encoding="utf-8"))
-    assert code == 0
-    assert report["status"] == "PASS"
-    assert report["window"] == {"start": START, "end": END}
+    assert code == EXIT_FAIL
+    assert site.count_calls == []
+
+
+# ---- snapshot checks and attribution -----------------------------------------------------------
+
+
+def _snap(counts: dict[str, int], names: dict[str, list[str]] | None = None) -> dict[str, Any]:
+    base = dict.fromkeys(COUNTED_KEYS, 0)
+    base["appointments_for_synthetic_contact"] = 0
+    base.update(counts)
+    out: dict[str, Any] = {"counts": base}
+    if names is not None:
+        out["names"] = names
+    return out
+
+
+COUNTED_KEYS = (
+    "appointments",
+    "events",
+    "ai_confirmations",
+    "hd_tickets",
+    "call_logs",
+    "handoff_grants",
+    "verification_challenges",
+)
+CALL2_BOOKING = "APPT-0001"
+CALL2_EVENT = "EV-0001"
+
+
+def _call2_snaps(with_names: bool = True) -> dict[str, dict[str, Any]]:
+    def names(**kw: list[str]) -> dict[str, list[str]] | None:
+        if not with_names:
+            return None
+        base: dict[str, list[str]] = {k: [] for k in COUNTED_KEYS}
+        base.update(kw)
+        return base
+
+    pre = _snap({}, names())
+    s9 = _snap({}, names())
+    s13 = _snap(
+        {"appointments": 1, "events": 1}, names(appointments=[CALL2_BOOKING], events=[CALL2_EVENT])
+    )
+    post = _snap(
+        {"appointments": 1, "events": 1, "call_logs": 1},
+        names(appointments=[CALL2_BOOKING], events=[CALL2_EVENT], call_logs=[CALL_LOG]),
+    )
+    snaps = {
+        "pre-run": pre,
+        "after-step9-before-confirm": s9,
+        "after-step13": s13,
+        "post-hangup": post,
+    }
+    for snap in snaps.values():
+        snap["counts"]["appointments_for_synthetic_contact"] = 0
+    return snaps
+
+
+def test_call2_unattributed_positive_rules_report_pass_unattributed() -> None:
+    report = evaluate_check("call2", _call2_snaps(), {})
+    assert report["status"] == "PASS-UNATTRIBUTED"
+    unattributed = [r for r in report["results"] if r.get("attribution") == "unattributed"]
+    assert {r["rule"] for r in unattributed} == {
+        "pre-run->after-step13 appointments",
+        "pre-run->after-step13 events",
+        "pre-run->post-hangup call_logs",
+    }
+
+
+def test_call2_attributed_positive_rules_pass_on_exact_names() -> None:
+    expect = {"appointments": CALL2_BOOKING, "events": CALL2_EVENT, "call_logs": CALL_LOG}
+    assert evaluate_check("call2", _call2_snaps(), expect)["status"] == "PASS"
+
+
+def test_call2_wrong_appointment_name_fails_attribution() -> None:
+    report = evaluate_check(
+        "call2",
+        _call2_snaps(),
+        {"appointments": "APPT-9999", "events": CALL2_EVENT, "call_logs": CALL_LOG},
+    )
+    assert report["status"] == "FAIL"
+    assert [r["rule"] for r in report["results"] if r.get("attribution") == "mismatch"] == [
+        "pre-run->after-step13 appointments"
+    ]
+
+
+def test_expected_name_without_snapshot_names_fails_closed() -> None:
+    report = evaluate_check(
+        "call2",
+        _call2_snaps(with_names=False),
+        {"appointments": CALL2_BOOKING, "events": CALL2_EVENT, "call_logs": CALL_LOG},
+    )
+    assert report["status"] == "FAIL"
+
+
+def test_missing_snapshot_is_a_failure_not_a_skip() -> None:
+    snaps = _call2_snaps()
+    del snaps["post-hangup"]
+    assert evaluate_check("call2", snaps, {})["status"] == "FAIL"
+
+
+def test_names_that_disagree_with_counts_fail_consistency() -> None:
+    snaps = _call2_snaps()
+    snaps["after-step13"]["names"]["appointments"] = []
+    assert evaluate_check("call2", snaps, {})["status"] == "FAIL"
+
+
+def test_expect_for_a_metric_with_no_positive_rule_is_refused() -> None:
+    with pytest.raises(ValueError, match="no positive rule"):
+        evaluate_check("call2", _call2_snaps(), {"hd_tickets": "HD-1"})
+
+
+def test_parse_expect_accepts_known_metrics_only() -> None:
+    assert parse_expect(["call_logs=AI-CALL-1"], set(acc_voice_records.COUNTED)) == {
+        "call_logs": "AI-CALL-1"
+    }
+    with pytest.raises(ValueError):
+        parse_expect(["nope=AI-CALL-1"], set(acc_voice_records.COUNTED))
+    with pytest.raises(ValueError):
+        parse_expect(["call_logs=AI CALL"], set(acc_voice_records.COUNTED))
+
+
+# ---- client: name listings never truncate silently --------------------------------------------
+
+
+def test_list_names_refuses_a_truncated_listing() -> None:
+    def transport(request: Any, timeout: float) -> tuple[int, str]:
+        rows = [{"name": f"AI-CALL-{i}"} for i in range(1000)]
+        return 200, json.dumps({"message": rows})
+
+    client = AcceptanceClient("http://127.0.0.1:1", transport=transport)
+    with pytest.raises(RuntimeError, match="page limit"):
+        client.list_names("TP Call Log", [], READBACK)
+
+
+def test_list_names_returns_names_for_a_short_listing() -> None:
+    def transport(request: Any, timeout: float) -> tuple[int, str]:
+        return 200, json.dumps({"message": [{"name": CALL_LOG}]})
+
+    client = AcceptanceClient("http://127.0.0.1:1", transport=transport)
+    assert client.list_names("TP Call Log", [], READBACK) == [CALL_LOG]

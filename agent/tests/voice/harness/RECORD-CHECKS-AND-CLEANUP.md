@@ -1,10 +1,13 @@
 # Phase 1: record checks and fixture cleanup (acc-demo)
 
 Scope: what calls 1–3 can create on the demo site, the deterministic checks that decide record
-outcomes, and the cleanup steps. Nothing here has been run. The checks run from the OMEN with the
-read-back identity; cleanup runs on the Hub, by hand, after owner approval.
+outcomes, and the cleanup steps. Nothing here has been run. The checks run from the operator's
+workstation with the read-back identity; cleanup runs on the Hub, by hand, after owner approval.
 
 Synthetic data only. The demo site is `acc-demo` on the product host (ValKhana Hub).
+
+Paths in this file are placeholders. Use the repository-relative script path and the run folders
+you choose; no workstation path is built into any tool (see README, "Live inputs").
 
 ## 1. What the calls can create
 
@@ -14,19 +17,22 @@ Synthetic data only. The demo site is `acc-demo` on the product host (ValKhana H
 | `AI Confirmation` | proposal / confirmation (state may change at proposal, before the click) | 2 |
 | `AI Verification Challenge` | verification (run sheet steps 6–7) | 2 |
 | `HD Ticket` (complaint) | `ticket.create_ticket` (step 13) | 2 |
-| `TP Call Log` | `calls.log_call` at worker shutdown, one per call | 1, 2, 3 |
+| `TP Call Log` (`AI-CALL-<session_id>`) | `calls.log_call` at worker shutdown, one per call | 1, 2, 3 |
 | `AI Handoff Grant` | staff handoff only | none in Phase 1 |
-| `AI Operation`, `AI Action Log` | audit rows written by the server | all (kept, see section 4) |
+| `AI Operation`, `AI Action Log` | audit rows written by the server | all (kept, see section 5) |
 
 ## 2. Deterministic record checks
 
 Implemented in `scripts/acceptance/acc_voice_records.py` (read-only; read-back identity only).
-Counts come from `frappe.client.get_count` through `AcceptanceClient`, the same client the
-acceptance scripts use.
+Counts and record names come from `frappe.client.get_count` and `frappe.client.get_list` through
+`AcceptanceClient`. Every record query is preceded by `frappe.auth.get_logged_user`: the read-back
+key must authenticate as `ACC_READBACK_USER` (default `acc.readback@example.test`) and must not
+authenticate as `ACC_RECEPTIONIST_USER` (required). Otherwise the tool exits 1 and writes no file.
 
-Snapshots, in order: `pre-run` (before connect), the call's own labels (`after-step2`,
-`after-step9-before-confirm`, `after-step13`, `after-step19`), and `post-hangup` (after teardown,
-after a 5 s wait for the worker's shutdown write).
+Snapshots, in order: `pre-run` (before the call reserves a slot; **required** in live mode, and the
+run aborts before reservation and token minting if it does not pass), the call's own labels
+(`after-step2`, `after-step9-before-confirm`, `after-step13`, `after-step19`), and `post-hangup`
+(after teardown, after a 5 s wait for the worker's shutdown write).
 
 | Call | Rule (from → to, metric, expected delta) |
 |---|---|
@@ -39,28 +45,45 @@ after a 5 s wait for the worker's shutdown write).
 | 2 | pre-run → post-hangup: call_logs +1, handoff_grants 0 |
 | 3 | pre-run → after-step19: appointments 0, events 0, ai_confirmations 0, handoff_grants 0 |
 | 3 | pre-run → post-hangup: call_logs +1 |
-| all | contact-scoped appointment count ≤ total appointment count |
+| all | contact-scoped appointment count ≤ total appointment count; every name list has the same length as its count |
+
+### 2.1 Attribution: what a pass means
+
+A positive rule (+1) only says that *one* row of that type appeared. The snapshots also hold the
+record **names**, so the created name is known. Exit codes:
+
+| Exit | Status | Meaning |
+|---|---|---|
+| 0 | `PASS` | every rule holds and every positive rule's created name matches the `--expect METRIC=NAME` given for it |
+| 4 | `PASS-UNATTRIBUTED` | every rule holds, but a positive rule had no expected name, so the pass does not identify the record. Only `PASS` is an attributed pass. |
+| 1 | `FAIL` | a rule failed, a snapshot is missing, names disagree with counts, or a created name differs from the expected one |
+| 2 | usage | an unknown metric, or an `--expect` for a metric with no positive rule |
+
+The expected names come from the run: the harness logs the session, and each `TP Call Log` is named
+`AI-CALL-<session_id>`. Pass the names you expect, for example `--expect call_logs=AI-CALL-<session>`.
 
 Pass means every rule holds and every snapshot exists. A missing snapshot is a FAIL. The check
 writes `records-check.json` into the run folder.
 
-Commands (OMEN). The Python interpreter is the worker venv's (stdlib only):
+Commands (run from the repository root; set the read-back env file and the snapshot program in the
+shell, not in the repository):
 
 ```powershell
-$py = "C:\acc\agent-demo\agent\.venv\Scripts\python.exe"
-$chk = "E:\acc-work\wt\voice-phase0\scripts\acceptance\acc_voice_records.py"
-& $py $chk check --run-dir "E:\acc-work\acceptance\voice\phase1\call2-live-<stamp>" --call call2
+$py  = "<path to the worker venv python, stdlib only>"
+$chk = ".\scripts\acceptance\acc_voice_records.py"
+& $py $chk check --run-dir "<run folder>" --call call2 --expect appointments=<APPT name> --expect events=<EV name> --expect call_logs=AI-CALL-<session>
 ```
 
 Snapshot (the harness runs this itself when `ACC_RECORD_SNAPSHOT_PROGRAM` is set):
 
 ```powershell
-& $py $chk snapshot --label pre-run --out "<run>\record-snapshots\pre-run.json" --env-file "<readback env file>"
+& $py $chk snapshot --label pre-run --out "<run folder>\record-snapshots\pre-run.json" --env-file "<readback env file>"
 ```
 
-The `--env-file` must hold `ACC_BASE_URL`, `ACC_SITE`, `ACC_READBACK_KEY`, `ACC_READBACK_SECRET`.
-These are not on the OMEN today. They must come from `request_secret` at run time, never from a
-file the repo or the chat can read (owner decision O-3).
+The `--env-file` must hold `ACC_BASE_URL`, `ACC_SITE`, `ACC_READBACK_KEY`, `ACC_READBACK_SECRET`,
+plus `ACC_READBACK_USER` and `ACC_RECEPTIONIST_USER` (names of the two Frappe users; no secret
+values). The read-back key is delivered through `request_secret` at run time, as a file that is
+removed after the run, never stored in the repository or the chat (owner decision O-3).
 
 ### 2a. Post-hoc check for call 1 (no pre-run snapshot)
 
@@ -72,25 +95,29 @@ read-only and uses the read-back identity only.
 | Rule | Expected |
 |---|---|
 | `creation` in window, for `Appointment`, `Event`, `AI Confirmation`, `AI Verification Challenge`, `HD Ticket`, `AI Handoff Grant` | 0 each |
-| `creation` in window, `TP Call Log` | exactly 1 |
+| `creation` in window, `TP Call Log` | exactly 1, and its name equals `--expect-call-log` when given |
 | `modified` in window but `creation` before it, for `Appointment`, `Event`, `HD Ticket`, `AI Handoff Grant` | 0 each (no edit to a pre-existing row) |
 
-Window: from the call's reservation time (`call-counter.json`, `reserved_at`, UTC) minus a margin,
-to the end of `events.jsonl` plus a margin. For call 1 the reservation was `2026-12-08T01:49:41Z`
-and the run lasted about 37 s, so use a window of about 10 minutes around it. Frappe stores
-`creation` and `modified` in the **site clock**, not UTC: convert the window to the site timezone
-before the run (check the site's System Settings), and pass it as `YYYY-MM-DD HH:MM:SS`. The margin
-is wide on purpose; a wider window can only add rows, so a pass stays meaningful.
+**Window.** Give the window in UTC, ISO-8601 with a `Z` suffix. The tool converts it to the site
+clock (`America/Jamaica`, which Frappe uses for `creation` and `modified`) itself. Naive times, other
+offsets and impossible dates are refused before any site call. Example from the call 1 reservation:
+`2026-12-08T01:49:41Z` is `2026-12-07 20:49:41` on the site clock, so the window is a margin of about
+10 minutes around that time. The run lasted about 37 s; use the reservation time in
+`call-counter.json` (`reserved_at`, UTC) minus a margin as the start and the end of `events.jsonl` plus
+a margin as the end. A wider window can only add rows, so a pass stays meaningful but less
+attributable: pass the expected name whenever you have it.
 
 ```powershell
-& $py $chk postcheck --run-dir "E:\acc-work\acceptance\voice\phase1\call1-live-20261208T014941Z" --call call1 --window-start "<site start>" --window-end "<site end>" --env-file "<readback env file>"
+& $py $chk postcheck --run-dir "<run folder>" --call call1 --window-start 2026-12-08T01:44:00Z --window-end 2026-12-08T01:56:00Z --expect-call-log AI-CALL-<session> --env-file "<readback env file>"
 ```
 
-It writes `records-postcheck.json` into the run folder (rule names, counts, window; no values) and
-exits 0 only on PASS. An unreachable site or a malformed timestamp is a FAIL with the error class
-only. A PASS does not replace the owner's check of the spoken answers from the audio, or the G-2 gap
-for step 19. It shows only that no booking, ticket, confirmation, challenge or handoff grant was
-created or edited in the window, and that exactly one call log row exists.
+It writes `records-postcheck.json` into the run folder (rule names, counts, the window in UTC and
+site clock, the created `TP Call Log` name; no contact values) and exits 0 only on `PASS`. Without
+`--expect-call-log` the status is `PASS-UNATTRIBUTED` and the exit code is 4. An unreachable site, an
+identity mismatch or a malformed timestamp is a FAIL with the error class only. A pass does not
+replace the owner's check of the spoken answers from the audio, or the G-2 gap for step 19. It shows
+only that no booking, ticket, confirmation, challenge or handoff grant was created or edited in the
+window, and that exactly one call log row exists.
 
 ## 3. Expected checks the harness cannot make (listed so they are not assumed)
 
@@ -103,58 +130,56 @@ created or edited in the window, and that exactly one call log row exists.
 
 ## 4. Cleanup (after each call and before the next)
 
-The repo has **no supported operation that deletes** the records in section 1.
-`ai_call_center.seeding.reset_demo` restores seed records to their committed values and deletes
-nothing (`apps/ai_call_center/ai_call_center/seeding.py:349-380`). It is therefore **not** a
-cleanup of run-created bookings or tickets. Its one use here is restoring seed fields that a run
-changed, and only if a run changed them.
+The repo has **no supported operation that deletes** the records in section 1. This runbook does
+not use the seed reset: `ai_call_center.seeding.reset_demo` restores seed records and deletes
+nothing, so it is not a cleanup of run-created bookings or tickets and is not part of this
+procedure.
 
 Steps, in order:
 
-1. **Baseline check (read-only, before call 1).** Confirm `pre-run` equals the baseline recorded at
-   A-10 in the run manifest (`manifest.md`, Q14). If not, stop and reconcile before any call.
-2. **List run-created records (read-only).** Use the read-back identity with the same filters as
-   the counts, plus a `creation` lower bound equal to the run's start time in the site clock (America/Jamaica), as in section 2a:
-   `Appointment` (`customer_email` = synthetic contact, `creation` ≥ run start), its linked `Event`
-   (`calendar_event` of each Appointment), `HD Ticket` (creation ≥ run start, synthetic contact),
-   `TP Call Log`, `AI Confirmation`, `AI Verification Challenge` (creation ≥ run start). Record the
-   names and counts in `<run>\cleanup-candidates.json`. Never record the contact's personal fields.
-3. **Remove them.** **Not decided.** Options for owner decision O-5:
+1. **Baseline (read-only, before call 1).** The `pre-run` snapshot must PASS the identity gate and
+   match the baseline recorded for the run in the run manifest (Q14). If it does not, stop and
+   reconcile before any call.
+2. **List candidates (read-only).** A record is a candidate only if **all** of these hold:
+   - its exact name appears in the **snapshot diff** for this run (names in `post-hangup` or the last
+     step snapshot that are not in `pre-run`), for `Appointment`, `Event` (the `calendar_event` of each
+     candidate Appointment), `HD Ticket`, `AI Confirmation` and `AI Verification Challenge`;
+   - the run's evidence ties it to this run's **session and operation IDs** (the `AI Session` and
+     `AI Operation` rows named in the run's `events.jsonl` and the call log's `AI-CALL-<session>` name);
+   - its `creation` lies **inside the run window at both ends**: at or after the run start and before
+     the run end, both in the site clock, as in section 2a. An open-ended lower bound is not enough.
+
+   Write the names and counts to `<run folder>\cleanup-candidates.json`. Never record the contact's
+   personal fields.
+3. **TP Call Logs are not candidates.** `TP Call Log` rows (`AI-CALL-<session>`) are the call record
+   and are explicitly **retained** (section 5). They never appear in the cleanup list.
+4. **Remove the candidates.** **Not decided.** Options for owner decision O-5:
    - (a) owner deletes the listed records in Desk, from the candidates file, with a second person
      or the harness's record check confirming the result;
    - (b) a new, reviewed, synthetic-only cleanup command (a code change, through the normal PR
-     gates). It would need its own principal with delete rights on the six doctypes, and it would
-     refuse any record that is not created in the run window for a synthetic contact.
+     gates). It would need its own principal with delete rights on the five doctypes, and it would
+     refuse any record whose name is not in the candidates file for the run window.
    No deletion is part of this prep.
-4. **Verify after cleanup (read-only).** Take `post-cleanup` with `snapshot`. Expect counts equal to
-   `pre-run` for appointments, events, ai_confirmations, hd_tickets and verification_challenges.
-   `call_logs` stays at `pre-run` + the calls' own rows; those are audit, kept (section 5).
-5. **Record the result** in the run folder: `cleanup-result.json` (counts before and after,
-   operator, time, method used). Attach the list from step 2.
+5. **Verify after cleanup (read-only).** Take `post-cleanup` with `snapshot`. Expect the names of
+   appointments, events, ai_confirmations, hd_tickets and verification challenges to equal the
+   `pre-run` names, and their counts to equal `pre-run` counts. `call_logs` stays at `pre-run` plus the
+   calls' own rows.
+6. **Record the result** in the run folder: `cleanup-result.json` (names and counts before and after,
+   operator, time, method used). Attach the candidates file from step 2.
 
-Commands for steps 1, 2 and 4 (read-only, OMEN):
+Commands for steps 1 and 5 (read-only):
 
 ```powershell
-& $py $chk snapshot --label baseline-pre-call1 --out "E:\acc-work\acceptance\voice\phase1\baseline\pre-call1.json" --env-file "<readback env file>"
-& $py $chk snapshot --label post-cleanup --out "<run>\record-snapshots\post-cleanup.json" --env-file "<readback env file>"
+& $py $chk snapshot --label baseline-pre-call1 --out "<baseline folder>\pre-call1.json" --env-file "<readback env file>"
+& $py $chk snapshot --label post-cleanup --out "<run folder>\record-snapshots\post-cleanup.json" --env-file "<readback env file>"
 ```
-
-Reset of the seed set (Hub only, by hand, owner-approved, only when a run changed seed fields):
-
-```bash
-bench --site <demo site> execute ai_call_center.seeding.reset_demo
-```
-
-The demo site must have `ai_call_center_site_marker` = `demo` and the site name in
-`ai_call_center_reset_allowed_sites` (`docs/08`, `acc_docker.require_demo_site`). The command
-refuses otherwise.
 
 ## 5. What is kept
 
 - `AI Action Log`, `AI Operation` and `Version` rows are audit records. They are kept and are part
   of the evidence (`docs/08` requires correlation IDs). They are not cleaned up.
-- `TP Call Log` rows from the calls are kept as the call record (run sheet step 17 counts them).
-  Their creation is checked, not removed.
+- **`TP Call Log` rows from the calls are kept**, always, as the call record (run sheet step 17
+  counts them). Their creation is checked, not removed, and they are never deletion candidates.
 - Evidence folders: kept under the existing evidence rules. No separate retention period is set
   (the 14-day retention proposal was rejected by the council, 2026-12-08); defect evidence is kept
   until closed.
@@ -167,6 +192,6 @@ refuses otherwise.
 
 | ID | Decision |
 |---|---|
-| O-3 | Readback credentials for the record checks come from `request_secret` at run time (file delivery, removed after the run). Not stored on the OMEN. |
+| O-3 | Readback credentials for the record checks come from `request_secret` at run time (file delivery, removed after the run). Not stored on the workstation. |
 | O-5 | Cleanup method: (a) owner Desk deletion from the candidates list, or (b) a new reviewed synthetic-only command. Until decided, no run creates records that cannot be removed. |
 | O-7 | Video: omitted (no-video fallback above). Retention: no new period; existing evidence rules apply. |

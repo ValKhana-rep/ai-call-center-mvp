@@ -311,6 +311,33 @@ class AcceptanceClient:
             raise RuntimeError("count request could not reach the site") from exc
         return parse_count(status, body)
 
+    def list_names(
+        self, doctype: str, filters: Mapping[str, Any] | list[Any], principal: Credential
+    ) -> list[str]:
+        """Record names matching ``filters`` through ``frappe.client.get_list`` (read-only).
+
+        Fails closed: a listing that reaches the page limit is refused, because a truncated list
+        could hide the one row that attribution needs."""
+        limit = 1000
+        rows = self.get_message(
+            "frappe.client.get_list",
+            {
+                "doctype": doctype,
+                "fields": ["name"],
+                "filters": filters,
+                "limit_page_length": limit,
+                "order_by": "name asc",
+            },
+            principal,
+        )
+        if not isinstance(rows, list) or not all(
+            isinstance(r, dict) and isinstance(r.get("name"), str) for r in rows
+        ):
+            raise RuntimeError("name listing returned an unexpected shape")
+        if len(rows) >= limit:
+            raise RuntimeError("name listing reached the page limit; refusing a truncated list")
+        return [str(r["name"]) for r in rows]
+
 
 def _encode_params(values: Mapping[str, Any]) -> dict[str, str]:
     encoded: dict[str, str] = {}
