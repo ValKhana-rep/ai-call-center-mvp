@@ -272,6 +272,38 @@ test("baseline gate: an invalid snapshot of any shape stops the run before reser
   assert.equal(existsSync(`${path}.lock`), false);
 });
 
+test("contact <= total: 0 Appointments in total with 1 for the synthetic contact is refused, live and as baseline", async () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  const before = readFileSync(path, "utf8");
+  const broken = {
+    ...validSnapshot(),
+    counts: { ...validSnapshot().counts, appointments: 0, appointments_for_synthetic_contact: 1 },
+    names: { ...validSnapshot().names, appointments: [] },
+  };
+  const text = JSON.stringify(broken);
+  // Live snapshot: refused on its own, before any baseline comparison.
+  assert.equal(snapshotFileProblem(text), "contact count appointments_for_synthetic_contact exceeds the total appointments");
+  // Baseline snapshot: a baseline file with the same relation is not a complete snapshot.
+  const dir = tmp();
+  const baselinePath = join(dir, "q14-baseline.json");
+  writeFileSync(baselinePath, text);
+  assert.throws(() => resolveBaselineCounts({ ACC_VOICE_BASELINE: baselinePath }), /is not a complete snapshot: contact count/);
+  // And through the gate: no reservation, no mint, ledger unchanged.
+  let reserved = false;
+  let minted = false;
+  await assert.rejects(async () => {
+    await gateBeforeMint({
+      snapshot: async () => snapshotFileProblem(text, broken.counts) === null,
+      reserve: () => { reserved = true; return reserveCall(path, "call2", 3); },
+    });
+    minted = true;
+  }, /did not pass; no call reserved, no token minted/);
+  assert.equal(reserved, false);
+  assert.equal(minted, false);
+  assert.equal(readFileSync(path, "utf8"), before);
+});
+
 test("baseline mismatch stops the run before reservation: the count differs from the Q14 baseline", async () => {
   const path = join(tmp(), "c.json");
   writeLedger(path);

@@ -344,7 +344,8 @@ def _snapshot_problem(snap: Mapping[str, Any]) -> str | None:
     """A fixed reason when a snapshot cannot be used by the rules, or None when it can.
 
     Usable means: counts for every counted metric and the contact count are non-negative integers,
-    names exist for every counted metric, and each name list has exactly `count` entries."""
+    names exist for every counted metric, every name is a non-empty string, and each name list has
+    exactly `count` entries."""
     if snap.get("malformed"):
         return "snapshot unreadable or not a JSON object"
     counts = snap.get("counts")
@@ -361,6 +362,8 @@ def _snapshot_problem(snap: Mapping[str, Any]) -> str | None:
         listed = names.get(key)
         if not isinstance(listed, list):
             return f"names {key} missing"
+        if not all(isinstance(name, str) and name for name in listed):
+            return f"names {key} holds an entry that is not a non-empty string"
         if len(listed) != counts[key]:
             return f"names {key} disagree with count {key}"
     return None
@@ -570,6 +573,7 @@ def cmd_postcheck(args: argparse.Namespace) -> int:
 
 SESSION_DOCTYPE = "AI Session"
 OPERATION_DOCTYPE = "AI Operation"
+APPOINTMENT_DOCTYPE = "Appointment"
 _OPERATION_FIELDS = ["name", "target_doctype", "target_name"]
 
 
@@ -580,7 +584,8 @@ def resolve_session(client: CountClient, principal: Credential, room: str) -> di
     The worker binds AI Session.external_session_ref to the room name (agent.py, external_ref;
     names of 1-140 characters are used unchanged). AI Operation.session_id holds the session name.
     Exactly one session must match; otherwise the lookup is refused. Each operation's target
-    (target_doctype, target_name) names the record it wrote, e.g. the Appointment of a booking."""
+    (target_doctype, target_name) names the record it wrote, e.g. the Appointment of a booking.
+    For an Appointment target, calendar_event is the Event linked to it (read-only), else None."""
     if not isinstance(room, str) or not _NAME_RE.match(room):
         raise ValueError("room must be a record-safe name of 1-140 characters")
     sessions = client.list_names(SESSION_DOCTYPE, [["external_session_ref", "=", room]], principal)
@@ -608,10 +613,49 @@ def resolve_session(client: CountClient, principal: Credential, room: str) -> di
         raise RuntimeError("operation listing returned an unexpected shape")
     if len(rows) >= 1000:
         raise RuntimeError("operation listing reached the page limit; refusing a truncated list")
-    operations = [
-        {"name": r["name"], "target_doctype": r["target_doctype"], "target_name": r["target_name"]}
-        for r in rows
-    ]
+    # A booking's AI Operation targets the Appointment; the Event it made is that Appointment's
+    # calendar_event (booking.py). Read it with the same read-back principal (read-only). If the
+    # Appointment cannot be read, its calendar_event stays None and no Event is attributed.
+    appointment_names = sorted(
+        {
+            r["target_name"]
+            for r in rows
+            if r["target_doctype"] == APPOINTMENT_DOCTYPE and r["target_name"]
+        }
+    )
+    calendar_events: dict[str, str | None] = {}
+    if appointment_names:
+        appointments = client.get_message(
+            "frappe.client.get_list",
+            {
+                "doctype": APPOINTMENT_DOCTYPE,
+                "fields": ["name", "calendar_event"],
+                "filters": [["name", "in", appointment_names]],
+                "limit_page_length": 1000,
+            },
+            principal,
+        )
+        if not isinstance(appointments, list) or not all(
+            isinstance(a, dict)
+            and isinstance(a.get("name"), str)
+            and isinstance(a.get("calendar_event"), (str, type(None)))
+            for a in appointments
+        ):
+            raise RuntimeError("appointment listing returned an unexpected shape")
+        calendar_events = {a["name"]: a["calendar_event"] or None for a in appointments}
+    operations = []
+    for r in rows:
+        linked = None
+        if r["target_doctype"] == APPOINTMENT_DOCTYPE and r["target_name"]:
+            linked = calendar_events.get(r["target_name"])
+        operations.append(
+            {
+                "name": r["name"],
+                "target_doctype": r["target_doctype"],
+                "target_name": r["target_name"],
+                "calendar_event": linked,
+            }
+        )
     return {"room": room, "session": session, "operations": operations}
 
 

@@ -682,6 +682,27 @@ def test_snapshot_without_usable_names_fails_with_a_clear_report_not_an_exceptio
     assert any(r.get("reason") for r in report["results"] if not r["ok"])
 
 
+@pytest.mark.parametrize("entry", [None, {}, "", 7])
+@pytest.mark.parametrize(
+    ("call", "labels", "expect"),
+    [
+        ("call1", ("pre-run", "after-step2", "post-hangup"), {}),
+        ("call2", ("pre-run", "after-step13", "post-hangup"), {"appointments": CALL2_BOOKING}),
+    ],
+)
+def test_malformed_name_entries_in_either_snapshot_fail_clearly_never_pass_or_raise(
+    entry: Any, call: str, labels: tuple[str, ...], expect: dict[str, str]
+) -> None:
+    # A malformed entry in a name list (null, {}, "", a number) in the snapshots the rule reads.
+    bad = {**_empty_names(), "appointments": [entry]}
+    snaps = {label: _snap({"appointments": 1}, bad) for label in labels}
+    report = evaluate_check(call, snaps, expect)
+    assert report["status"] == "FAIL"
+    usable = [r for r in report["results"] if r["rule"].endswith("snapshot usable")]
+    assert {r["rule"] for r in usable} == {f"{label} snapshot usable" for label in labels}
+    assert all(not r["ok"] and "not a non-empty string" in r["reason"] for r in usable)
+
+
 def test_snapshot_file_that_is_not_an_object_fails_the_check_and_writes_a_report(
     tmp_path: Path,
 ) -> None:
@@ -727,7 +748,9 @@ class ResolveSite:
             else operations
         )
         self.logged_user = logged_user
+        self.appointments: Any = [{"name": "APPT-0001", "calendar_event": "EV-0001"}]
         self.reads: list[str] = []
+        self.appointment_filters: list[Any] = []
 
     def get_count(self, doctype: str, filters: Any, principal: Credential) -> int:
         raise AssertionError("resolve-session does not count records")
@@ -743,6 +766,10 @@ class ResolveSite:
         self.reads.append(method)
         if method == "frappe.auth.get_logged_user":
             return self.logged_user
+        if params["doctype"] == "Appointment":
+            assert params["fields"] == ["name", "calendar_event"]
+            self.appointment_filters.append(params["filters"])
+            return self.appointments
         assert params["doctype"] == "AI Operation"
         assert params["filters"] == [["session_id", "=", SESSION]]
         return self.operations
@@ -755,9 +782,53 @@ def test_resolve_session_maps_the_room_to_its_session_and_operations() -> None:
         "room": ROOM,
         "session": SESSION,
         "operations": [
-            {"name": "OP-1", "target_doctype": "Appointment", "target_name": "APPT-0001"}
+            {
+                "name": "OP-1",
+                "target_doctype": "Appointment",
+                "target_name": "APPT-0001",
+                "calendar_event": "EV-0001",
+            }
         ],
     }
+    # The linked Event is read through the read-back principal, from the Appointment only.
+    assert site.appointment_filters == [[["name", "in", ["APPT-0001"]]]]
+
+
+def test_resolve_session_links_no_event_for_non_appointment_targets() -> None:
+    site = ResolveSite()
+    site.operations = [{"name": "OP-2", "target_doctype": "HD Ticket", "target_name": "HD-1"}]
+    found = resolve_session(site, READBACK, ROOM)
+    assert found["operations"] == [
+        {
+            "name": "OP-2",
+            "target_doctype": "HD Ticket",
+            "target_name": "HD-1",
+            "calendar_event": None,
+        }
+    ]
+    assert site.appointment_filters == []
+
+
+def test_resolve_session_leaves_calendar_event_none_when_the_appointment_has_none() -> None:
+    site = ResolveSite()
+    site.appointments = [{"name": "APPT-0001", "calendar_event": None}]
+    found = resolve_session(site, READBACK, ROOM)
+    assert found["operations"][0]["calendar_event"] is None
+
+
+def test_resolve_session_leaves_calendar_event_none_when_the_appointment_is_not_listed() -> None:
+    site = ResolveSite()
+    site.appointments = []
+    found = resolve_session(site, READBACK, ROOM)
+    assert found["operations"][0]["calendar_event"] is None
+
+
+@pytest.mark.parametrize("appointments", ["APPT-0001", [{"name": 7}], [{"calendar_event": None}]])
+def test_resolve_session_refuses_an_unexpected_appointment_shape(appointments: Any) -> None:
+    site = ResolveSite()
+    site.appointments = appointments
+    with pytest.raises(RuntimeError):
+        resolve_session(site, READBACK, ROOM)
 
 
 @pytest.mark.parametrize("sessions", [[], ["S1", "S2"]])

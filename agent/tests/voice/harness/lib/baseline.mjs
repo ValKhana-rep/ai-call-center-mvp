@@ -39,6 +39,10 @@ export function snapshotProblem(snap) {
     if (!list.every((n) => typeof n === "string" && n.length > 0)) return `names ${key} holds an entry that is not a name`;
     if (list.length !== counts[key]) return `names ${key} length differs from its count`;
   }
+  // The same relation the Python check enforces: the synthetic contact's Appointments are a subset.
+  if (counts.appointments_for_synthetic_contact > counts.appointments) {
+    return "contact count appointments_for_synthetic_contact exceeds the total appointments";
+  }
   return null;
 }
 

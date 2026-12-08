@@ -172,11 +172,17 @@ Steps, in order:
    reconcile before any call.
 2. **List candidates (read-only).** A record is a candidate only if **all** of these hold:
    - its exact name appears in the **snapshot diff** for this run (names in `post-hangup` or the last
-     step snapshot that are not in `pre-run`), for `Appointment`, `Event` (the `calendar_event` of each
-     candidate Appointment), `HD Ticket`, `AI Confirmation` and `AI Verification Challenge`;
+     step snapshot that are not in `pre-run`), for `Appointment`, `Event`, `HD Ticket`,
+     `AI Confirmation` and `AI Verification Challenge`;
    - the **session lookup** (section 2.1, `resolve-session`) ties it to this run: its `AI Operation`
      rows name it as `target_name` (with the matching `target_doctype`). The lookup starts from the
-     room name in `events.jsonl`, not from any ID that the log holds;
+     room name in `events.jsonl`, not from any ID that the log holds. A booking's AI Operation targets
+     the **Appointment**, not the Event, so an **Event** is attributed through its Appointment: it
+     qualifies only when it is the `calendar_event` of an Appointment that is itself attributed (an
+     `AI Operation` target of this session, reported as `calendar_event` by `resolve-session`). The
+     Event must also appear in the snapshot diff, and sit inside the window below. If
+     `resolve-session` cannot read the Appointment's `calendar_event`, that Event is not a candidate
+     and the run is left for owner review (no guessing from timing);
    - its `creation` lies **inside the run window at both ends**: at or after the run start and before
      the run end, both in the site clock, as in section 2a. An open-ended lower bound is not enough.
 
