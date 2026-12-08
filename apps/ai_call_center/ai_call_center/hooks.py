@@ -100,6 +100,9 @@ override_whitelisted_methods = {
 	),
 	"frappe.utils.weasyprint.download_pdf": "ai_call_center.desk_guard.weasyprint_download_pdf",
 	"frappe.utils.weasyprint_legacy.download_pdf": "ai_call_center.desk_guard.legacy_download_pdf",
+	# E1 e-mail gate (booking_guard.refuse_agent_appointment_email): native email.make checks ``email`` through the
+	# share fallback, which a read share satisfies.
+	"frappe.core.doctype.communication.email.make": "ai_call_center.desk_guard.communication_email_make",
 	# SEC-02d (docs/12 §1.7): native bulk User Permission writes without document events; the
 	# wrappers delegate unchanged, then revoke the affected user's sessions. Must equal
 	# ai_call_center.staff_sessions.WRAPPED.

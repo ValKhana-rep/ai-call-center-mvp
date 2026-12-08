@@ -45,6 +45,7 @@ SALES = "Sales User"
 GRANT = booking_setup.AGENT_APPOINTMENT_RIGHTS
 RIGHT_FIELDS = list(GRANT)
 PRINT_REASON = "agent_read_only_appointment_print"
+EMAIL_REASON = "agent_read_only_appointment_email"
 ACTIVITY_REASON = "agent_read_only_appointment"
 DELETE_REASON = "agent_read_only_appointment_delete"
 # The assignment e-mail is not under test here; BookingToolsTestCase.tearDown requires the Email Queue to be unchanged.
@@ -216,6 +217,49 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		self.assertEqual(self.refusal(lambda: frappe.get_print(APPOINTMENT, self.name)), PRINT_REASON)
 		self.assertEqual(self.refusal(lambda: download_pdf(APPOINTMENT, self.name)), PRINT_REASON)
 
+	def test_agent_cannot_e_mail_the_booking_through_the_native_gate(self) -> None:
+		# No share: the native e-mail check is refused by the Agent-only predicate before ``communication.email.make``.
+		self.as_user(self.agent.user)
+		with mock.patch("frappe.call") as native:
+			reason = self.refusal(lambda: desk_guard.communication_email_make(**self.email_kwargs()))
+		native.assert_not_called()
+		self.assertEqual(reason, EMAIL_REASON)
+
+	def test_agent_with_a_read_share_cannot_print_or_e_mail_the_booking(self) -> None:
+		# A read DocShare: Frappe's share fallback grants print and email (permissions.py ``false_if_not_shared``), so
+		# the native checks pass on the share alone. The Agent-only predicate ignores the share and refuses both.
+		frappe.set_user("Administrator")
+		frappe.share.add(APPOINTMENT, self.name, self.agent.user, read=1)
+		self.as_user(self.agent.user)
+		self.assertTrue(frappe.has_permission(APPOINTMENT, "print", doc=self.name, user=self.agent.user))
+		self.assertTrue(frappe.has_permission(APPOINTMENT, "email", doc=self.name, user=self.agent.user))
+		self.assertTrue(booking_guard.agent_lacks_appointment_right(self.name, "print", self.agent.user))
+		self.assertTrue(booking_guard.agent_lacks_appointment_right(self.name, "email", self.agent.user))
+
+		self.assertEqual(self.refusal(lambda: frappe.get_print(APPOINTMENT, self.name)), PRINT_REASON)
+		self.assertEqual(
+			self.refusal(lambda: frappe.get_doc(APPOINTMENT, self.name).check_permission("print")),
+			PRINT_REASON,
+		)
+		self.assertEqual(
+			self.refusal(lambda: frappe.get_doc(APPOINTMENT, self.name).check_permission("email")),
+			EMAIL_REASON,
+		)
+		with mock.patch("frappe.call") as native:
+			reason = self.refusal(lambda: desk_guard.communication_email_make(**self.email_kwargs()))
+		native.assert_not_called()
+		self.assertEqual(reason, EMAIL_REASON)
+
+	def email_kwargs(self) -> dict[str, Any]:
+		return {
+			"doctype": APPOINTMENT,
+			"name": self.name,
+			"content": "E1 e-mail",
+			"subject": "E1",
+			"sent_or_received": "Sent",
+			"send_email": 1,
+		}
+
 	def test_legacy_print_entry_points_refuse_agent_before_the_native_runs(self) -> None:
 		# The legacy WeasyPrint branches never fire before_print, so each whitelisted print wrapper refuses the Agent
 		# itself. Stand-in renderer: ``frappe.call`` (which every wrapper uses to reach the native) is patched to record
@@ -275,6 +319,13 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		self.assertFalse(booking_guard.agent_lacks_appointment_right(self.name, "print", self.sales.user))
 		html = frappe.get_print(APPOINTMENT, self.name)
 		self.assertTrue(html, "booking staff can render the print view")
+
+	def test_booking_staff_print_wrapper_reaches_the_real_native(self) -> None:
+		# Unmocked: a Sales User through a whitelisted print wrapper renders the booking with the standard format, so the
+		# wrapper's delegation to ``printview.get_html_and_style`` is proven end to end, not only with a stand-in.
+		self.as_user(self.sales.user)
+		result = desk_guard.get_html_and_style(doc=APPOINTMENT, name=self.name)
+		self.assertTrue(result.get("html"), "the wrapper returns the native's rendered html")
 
 	def test_agent_cannot_change_or_remove_an_appointment_assignment_or_comment(self) -> None:
 		# Staff assign the booking to an Agent-only user. That assignee may not clear the reference, close, or delete the
@@ -366,6 +417,8 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		self.assertTrue(frappe.has_permission(APPOINTMENT, "print", doc=self.name, user=user))
 		self.assertFalse(booking_guard.agent_lacks_appointment_right(self.name, "print", user))
 		self.assertFalse(booking_guard.agent_lacks_appointment_right(self.name, "write", user))
+		# The controller check (GuardedAppointment.check_permission) passes for the owner too.
+		frappe.get_doc(APPOINTMENT, self.name).check_permission("print")
 
 		self.assertTrue(frappe.get_print(APPOINTMENT, self.name), "the owner prints the booking")
 		comments = frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name})

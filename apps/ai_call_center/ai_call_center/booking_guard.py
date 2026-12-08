@@ -33,6 +33,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import frappe
+import frappe.permissions
 from erpnext.crm.doctype.appointment.appointment import Appointment
 from frappe.utils import cint
 
@@ -86,7 +87,13 @@ class GuardedAppointment(Appointment):
 	native document permission check is recorded for the durable audit at the point of refusal, as FND-02's
 	``ProtectedDocument`` does: ``frappe.client.bulk_update`` swallows the error into an HTTP 200, and
 	Frappe evaluates ``has_permission`` hooks only after role permissions allow
-	(``frappe/permissions.py:239``, role grants at ``:244``); this override records the role-level refusal too."""
+	(``frappe/permissions.py:239``, role grants at ``:244``); this override records the role-level refusal too.
+
+	``check_permission("print")`` and ``check_permission("email")`` also apply :func:`agent_lacks_appointment_right`
+	(no share fallback). Frappe's share fallback grants ``print`` and ``email`` with a read share
+	(``frappe/permissions.py`` ``false_if_not_shared``), and the legacy WeasyPrint web route
+	(``frappe/utils/weasyprint_legacy.get_html``) relies on this native check alone, since ``before_print`` never fires
+	on that branch. Users without ``Agent`` are unaffected."""
 
 	def check_permission(self, permtype: str = "read", permlevel: Any = None) -> None:
 		try:
@@ -99,19 +106,33 @@ class GuardedAppointment(Appointment):
 				reason="native_permission_layer",
 			)
 			raise
+		if permtype == "print":
+			refuse_agent_appointment_print(self.get("name"))
+		elif permtype == "email":
+			refuse_agent_appointment_email(self.get("name"))
 
 
 def agent_lacks_appointment_right(name: str | None, ptype: str, user: str | None = None) -> bool:
-	"""True when ``user`` holds the Helpdesk ``Agent`` role and lacks the ``ptype`` right (``write`` or ``print``) on THIS
-	Appointment (US-E1). The check is per document: Employee's write and print are ``if_owner``, so an Agent who is also
-	an Employee keeps them on the bookings they own and loses them on the others. A missing or unsaved document is
-	refused (fail closed). ``Administrator`` and users without ``Agent`` are never refused here."""
+	"""True when ``user`` holds the Helpdesk ``Agent`` role and lacks the ``ptype`` right (``write``, ``print`` or
+	``email``) on THIS Appointment (US-E1). The check is per document: Employee's write, print and email are ``if_owner``,
+	so an Agent who is also an Employee keeps them on the bookings they own and loses them on the others. The share
+	fallback is ignored (``ignore_share_permissions``): a read ``DocShare`` grants ``print`` and ``email`` through
+	Frappe's fallback, which must not satisfy an Agent-only check. A missing or unsaved document is refused (fail
+	closed). ``Administrator`` and users without ``Agent`` are never refused here."""
 	user = user or frappe.session.user
 	if user == "Administrator" or AGENT_ROLE not in frappe.get_roles(user):
 		return False
 	if not name or not frappe.db.exists(APPOINTMENT, name):
 		return True
-	return not frappe.has_permission(APPOINTMENT, ptype, doc=name, user=user, print_logs=False)
+	# The pinned ``frappe.has_permission`` has no ``print_logs`` argument; the permissions module takes both.
+	return not frappe.permissions.has_permission(
+		APPOINTMENT,
+		ptype,
+		doc=name,
+		user=user,
+		print_logs=False,
+		ignore_share_permissions=True,
+	)
 
 
 def _appointment_references(doc: Any) -> list[str]:
@@ -166,6 +187,25 @@ def refuse_agent_appointment_print(name: str | None) -> None:
 	)
 	frappe.throw(
 		f"Appointment {name} cannot be printed by a Helpdesk Agent with read-only access.",
+		frappe.PermissionError,
+	)
+
+
+APPOINTMENT_EMAIL_REASON = "agent_read_only_appointment_email"
+
+
+def refuse_agent_appointment_email(name: str | None) -> None:
+	"""Refuses e-mailing one Appointment for a user holding ``Agent`` who lacks ``email`` on it (recorded with
+	:data:`APPOINTMENT_EMAIL_REASON`). Frappe's native e-mail gate (``communication/email.py`` ``make``) runs the share
+	fallback, which a read share satisfies, so this refusal is the gate for Agent-only users. Used by the
+	``communication.email.make`` wrapper in ``desk_guard`` and by :meth:`GuardedAppointment.check_permission`."""
+	if not agent_lacks_appointment_right(name, "email"):
+		return
+	boundary.record_denial(
+		APPOINTMENT, name, result_code="permission_denied", reason=APPOINTMENT_EMAIL_REASON
+	)
+	frappe.throw(
+		f"Appointment {name} cannot be e-mailed by a Helpdesk Agent with read-only access.",
 		frappe.PermissionError,
 	)
 
