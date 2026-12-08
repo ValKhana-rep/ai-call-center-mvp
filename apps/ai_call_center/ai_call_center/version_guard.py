@@ -67,7 +67,7 @@ def mask_version_data(data: str | None) -> str | None:
 	except Exception as exc:  # the saving transaction must never fail here
 		with contextlib.suppress(Exception):
 			frappe.logger("ai_call_center.version_guard").error(
-				f"version masking skipped: {type(exc).__qualname__}"
+				f"version data replaced (fail closed): {type(exc).__qualname__}"
 			)
 		return UNPARSEABLE  # fail closed: never store data we could not mask
 

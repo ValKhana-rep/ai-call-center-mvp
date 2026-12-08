@@ -38,7 +38,7 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 ## Unreleased: X-03 User.api_key masked in Version history
 
 - New `Version` `before_insert` hook (`version_guard.py`) replaces non-empty `User.api_key` values in Frappe change records with `[REDACTED]` before they are stored; Version rows already written are not rewritten by this change. `ci/frappe_min_tests.txt` 737 → 745.
-- Known limitation: deleting a `User` is Administrator-only, and a deleted Document can still store that User's `api_key` in its change record; the key is revoked on deletion, so the stored value is no longer usable.
+- Known limitation: deleting a `User` (Administrator, or a System Manager under Frappe's default User permissions) writes a separate `Deleted Document` snapshot of the User that can contain its plaintext `api_key`; this hook does not cover that store. Deletion removes the account and its stored API secret, so the old credential no longer authenticates.
 
 ## Unreleased: X-05b assignee predicate alignment
 

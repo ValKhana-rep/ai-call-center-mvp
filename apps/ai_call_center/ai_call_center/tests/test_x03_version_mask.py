@@ -117,18 +117,18 @@ class VersionMaskDatabaseTests(FrappeTestCase):
 		self.assertTrue(any(REDACTED in data for data in rows))
 
 	def test_unparseable_user_version_data_is_replaced_before_insert(self) -> None:
-		# Calls the hook directly; inserting would also fire it (see test_non_user_version_is_stored_unchanged).
+		# A direct Version insert runs before_insert (only automatic Versions are skipped in tests).
 		version = frappe.get_doc(
 			{
 				"doctype": "Version",
 				"ref_doctype": "User",
-				"docname": "x03-unparseable",
+				"docname": f"x03-{frappe.generate_hash(length=10)}",
 				"data": "{not json, api_key=" + PLAIN_NEW,
 			}
-		)
-		mask_user_version(version, "before_insert")
-		self.assertEqual(version.data, UNPARSEABLE)
-		self.assertNotIn(PLAIN_NEW, version.data)
+		).insert(ignore_permissions=True)
+		stored = frappe.db.get_value("Version", version.name, "data")
+		self.assertEqual(stored, UNPARSEABLE)
+		self.assertNotIn(PLAIN_NEW, stored)
 
 	def test_non_user_version_is_stored_unchanged(self) -> None:
 		payload = json.dumps({"changed": [["api_key", PLAIN_OLD, PLAIN_NEW]]}, separators=(",", ":"))
