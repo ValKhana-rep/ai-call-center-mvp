@@ -23,11 +23,11 @@ The upstream methods of other apps (Telephony's ``fetch_applications``, CRM's ``
 are guarded in :mod:`ai_call_center.upstream_guard`, which imports this module, not the other way round, so the
 setup wizard guards depend on nothing but Frappe's setup wizard module.
 
-Residual (Frappe upstream), closed for the guarded targets only: ``frappe.handler.upload_file`` resolves a form
-``method`` with ``get_attr`` without the override map and calls it with no arguments. The boundary refuses that
-route for every name in ``boundary.UPLOAD_FILE_GUARDS`` (the native targets and their wrappers) unless the caller
-meets the target's guard (:func:`boundary.refuse_guarded_upload`). Other whitelisted zero-argument functions that
-are not in that table remain reachable through the upload route; that part is not fixed here.
+Upload route: ``frappe.handler.upload_file`` resolves a form ``method`` with ``get_attr`` without the override map, so
+it is overridden on its own dispatch names by :mod:`ai_call_center.upload_guard`, which refuses a guarded ``method``
+(``upload_guard.UPLOAD_FILE_GUARDS``, these targets included) unless the caller meets that target's guard. Other
+whitelisted zero-argument functions that are not in that table remain reachable through the upload route (narrowed,
+not closed).
 
 The original is looked up by name at call time, so a test can substitute a stub. In-process ``frappe.call`` of
 the native dotted path bypasses the hook (as for every override); that is server code, not a request.

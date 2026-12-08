@@ -147,8 +147,9 @@ class SetupWizardGuardTest(BoundaryTestCase):
 
 	def test_upload_file_route_refuses_a_setup_method_for_non_administrator_and_runs_nothing(self) -> None:
 		"""``frappe.handler.upload_file`` resolves a ``method`` form value with ``get_attr`` (no override map), so the
-		native writer would run through the upload route unguarded. The boundary refuses every setup wizard method
-		there for a System Manager and a website user (403), and nothing runs or changes."""
+		native writer would run through the upload route unguarded. The upload guard (upload_guard.py, overriding both
+		dispatch names) refuses every setup wizard method there for a System Manager and a website user (403), and
+		nothing runs or changes. Full route coverage: test_upload_guard.py."""
 		system = self.residue.user("wizup-sys", ["System Manager"])
 		website = self.residue.user("wizup-web", [])
 		for name in self.payloads:

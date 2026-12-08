@@ -81,6 +81,11 @@ override_whitelisted_methods = {
 		"ai_call_center.setup_guard.load_user_details"
 	),
 	"telephony.twilio.api.fetch_applications": "ai_call_center.upstream_guard.fetch_applications",
+	# Upload route guard (upload_guard, docs/12 §1.11): frappe.handler.upload_file resolves a form ``method`` without the
+	# override map, so the override sits on the dispatch of both names (legacy cmd, v1, v2, MCP call_method), and the
+	# wrapper refuses a guarded ``method``. Must equal ai_call_center.upload_guard.OVERRIDE_KEYS (asserted by the tests).
+	"upload_file": "ai_call_center.upload_guard.upload_file",
+	"frappe.handler.upload_file": "ai_call_center.upload_guard.upload_file",
 	"frappe.desk.like.toggle_like": "ai_call_center.desk_guard.toggle_like",
 	"frappe.desk.doctype.tag.tag.add_tag": "ai_call_center.desk_guard.add_tag",
 	"frappe.desk.doctype.tag.tag.add_tags": "ai_call_center.desk_guard.add_tags",

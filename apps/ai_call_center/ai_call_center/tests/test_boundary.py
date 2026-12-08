@@ -11,7 +11,15 @@ import frappe
 from frappe.core.doctype.user.user import generate_keys
 from frappe.tests.utils import FrappeTestCase
 
-from ai_call_center import boundary, desk_guard, journal, setup_guard, staff_sessions, upstream_guard
+from ai_call_center import (
+	boundary,
+	desk_guard,
+	journal,
+	setup_guard,
+	staff_sessions,
+	upload_guard,
+	upstream_guard,
+)
 from ai_call_center.api import (  # operations: registers get_operation
 	automation,
 	kb,
@@ -711,6 +719,8 @@ class TestRouteAliases(BoundaryTestCase):
 			**staff_sessions.WRAPPED,
 			**setup_guard.GUARDED,
 			**upstream_guard.GUARDED_UPSTREAM,
+			# The upload route's override, on both dispatch names (upload_guard.OVERRIDE_KEYS).
+			**dict.fromkeys(upload_guard.OVERRIDE_KEYS, upload_guard.OVERRIDE_TARGET),
 		}
 		guards = set(wrapped.values()) | upstream_guard.DOCTYPE_METHOD_GUARDS
 		self.assertEqual(
@@ -721,13 +731,13 @@ class TestRouteAliases(BoundaryTestCase):
 			frappe.get_hooks("override_doctype_class", app_name="ai_call_center")["FCRM Settings"],
 			[upstream_guard.DOCTYPE_CONTROLLERS["FCRM Settings"]],
 		)
-		# The upload_file table (refuse_guarded_upload) names exactly the setup wizard and upstream guards, native and
-		# wrapper paths alike, with the role each override enforces: Administrator for the setup wizard, System Manager
-		# (or Administrator) for the Telephony list.
+		# The upload guard's table (upload_guard.UPLOAD_FILE_GUARDS) names exactly the setup wizard and upstream guards,
+		# native and wrapper paths alike, with the role each override enforces: Administrator for the setup wizard,
+		# System Manager (or Administrator) for the Telephony list.
 		upload_names = {*setup_guard.GUARDED, *setup_guard.GUARDED.values()}
 		upload_names |= {*upstream_guard.GUARDED_UPSTREAM, *upstream_guard.GUARDED_UPSTREAM.values()}
-		self.assertEqual(set(boundary.UPLOAD_FILE_GUARDS), upload_names)
-		for name, kind in boundary.UPLOAD_FILE_GUARDS.items():
+		self.assertEqual(set(upload_guard.UPLOAD_FILE_GUARDS), upload_names)
+		for name, kind in upload_guard.UPLOAD_FILE_GUARDS.items():
 			expected = "system_manager" if "fetch_applications" in name else "administrator"
 			self.assertEqual(kind, expected, name)
 		for fn in frappe.whitelisted:
