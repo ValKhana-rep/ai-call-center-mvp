@@ -1217,9 +1217,7 @@ def after_request(response: Any = None, request: Any = None) -> None:
 	try:
 		from ai_call_center import nod_mcp
 
-		nod_mcp.shape_tools_list(
-			response
-		)  # a gated principal's tools/list: call_method alone (council 2026-12-08)
+		nod_mcp.shape_tools_list(response)  # a gated principal's tools/list: call_method alone (council 2026-12-08)
 		_after_request(response, request)
 	except Exception as exc:
 		# Frappe would log this with exc_info (message included); keep type + frames only, and never
@@ -1254,9 +1252,7 @@ def _after_request(response: Any, request: Any) -> None:
 		# compact ACC envelope (HTTP 200 and the JSON-RPC framing are kept).
 		_envelope_tool_result(response, req.error)
 	if response.status_code < 400 and req.error is None:
-		_audit_nod_read(
-			req, response
-		)  # X-08: a successful Nod read writes one row; a non-read success writes none
+		_audit_nod_read(req, response)  # X-08: a successful Nod read writes one row; a non-read success writes none
 		return
 	if req.error is None and response.status_code >= 500 and response.status_code != 503:
 		req.error = InternalError("unhandled_exception")

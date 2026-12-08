@@ -55,12 +55,13 @@ before_request = [
 # (request gate) answers non-app requests first; `confine_principal` then refuses the allowlisted names.
 # Applies to requests that reach these hooks. Frappe runs its own password login first for `cmd=login` and
 # `/api/method/login` only; a successful one can create a session before a hook's 403 (the seeded user has no password).
-# The upload guard's static v2 route check (upload_guard.refuse_v2_static_upload_route) runs here, after Frappe has
-# authenticated the request for every transport, and before the endpoint (not in before_request, which runs earlier).
+# The upload guard (upload_guard.refuse_guarded_method) runs here, after Frappe has authenticated the request for every
+# transport: it refuses a guarded form `method` on any route, and the static v2 upload route before the endpoint (not in
+# before_request, which runs earlier).
 auth_hooks = [
 	"ai_call_center.boundary.enforce",
 	"ai_call_center.api.automation.confine_principal",
-	"ai_call_center.upload_guard.refuse_v2_static_upload_route",
+	"ai_call_center.upload_guard.refuse_guarded_method",
 ]
 after_request = ["ai_call_center.boundary.after_request"]
 
@@ -88,13 +89,16 @@ override_whitelisted_methods = {
 	),
 	"telephony.twilio.api.fetch_applications": "ai_call_center.upstream_guard.fetch_applications",
 	# Upload route guard (upload_guard, docs/12 §1.11): frappe.handler.upload_file resolves a form ``method`` without the
-	# override map, so the override sits on the dispatch of all three names (legacy cmd, v1, v2, MCP call_method; the
-	# second dotted alias is frappe.api.v2.upload_file), and the wrapper refuses a guarded ``method``. The static v2 route
-	# /api/v2/method/upload_file bypasses this map and is guarded by the auth_hooks entry below. Must equal
+	# override map, so the override sits on the dispatch of every name (legacy cmd, v1, v2, MCP call_method; the dotted
+	# aliases are frappe.handler.upload_file, frappe.api.v2.upload_file and helpdesk.extends.data_import.upload_file), and
+	# the wrapper refuses a guarded ``method``. The static v2 route /api/v2/method/upload_file bypasses this map and is
+	# guarded by the auth_hooks entry below; the exact-name check there covers every route. Must equal
 	# ai_call_center.upload_guard.OVERRIDE_KEYS (asserted by the tests).
 	"upload_file": "ai_call_center.upload_guard.upload_file",
 	"frappe.handler.upload_file": "ai_call_center.upload_guard.upload_file",
 	"frappe.api.v2.upload_file": "ai_call_center.upload_guard.upload_file",
+	# Helpdesk's data_import re-exports the handler at module level and its bulk_insert calls it in-process.
+	"helpdesk.extends.data_import.upload_file": "ai_call_center.upload_guard.upload_file",
 	"frappe.desk.like.toggle_like": "ai_call_center.desk_guard.toggle_like",
 	"frappe.desk.doctype.tag.tag.add_tag": "ai_call_center.desk_guard.add_tag",
 	"frappe.desk.doctype.tag.tag.add_tags": "ai_call_center.desk_guard.add_tags",
