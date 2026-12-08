@@ -42,18 +42,19 @@ Not done, on purpose:
 | `scenarios/call3.yaml` | 3 | run sheet 19 | new room, new dispatch |
 
 Each `speak` step is gated on the agent state and its WAV hash. Live runs refuse a placeholder WAV
-(`placeholder: true` in `wavs/manifest.json`). Today that is `step09_booking_request.wav`, which
-carries the Phase 0 date and must be regenerated from the run manifest first.
+(`placeholder: true` in `wavs/manifest.json`) and any WAV whose hash differs from the manifest.
+`step09_booking_request.wav` is now regenerated for call 2 (Wednesday 9 December 2026, from
+`wavs/run-params-call2.json`). Its phase 0 placeholder is in git history only.
 
 ## Preconditions for a live call (none met in prep)
 
 1. Owner confirmations listed in `Phase 1 prep report`, section "Owner confirmations".
-2. `step09_booking_request.wav` regenerated from the run manifest's weekday (see below).
+2. `step09_booking_request.wav` regenerated from the call 2 run params (done; hash in the manifest).
 3. The worker running on the OMEN from the same `agent` SHA as the rest of the run.
 4. Free-tier availability and billing settings confirmed (owner).
 5. Readback credentials available to the snapshot program through `request_secret` (not in a file).
 
-## Regenerate the step 9 WAV (after the run manifest exists)
+## Regenerate the step 9 WAV (from run params)
 
 The weekday is chosen on the session day (runbook Q14, `ACCEPTANCE-RUNBOOK-FINAL.md`) and recorded
 in the run manifest. Write a run-params file from it, then regenerate:
@@ -66,6 +67,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File agent\tests\voice\wavs\gen_w
 
 Without `-RunParams` the script refuses to regenerate step 9 (exit 2). The `-UpdateManifest` switch
 clears the placeholder flag and records the date source.
+
+PowerShell 5.1 writes the manifest with a UTF-8 BOM and reorders keys, so the call 2 manifest was
+edited in place (step 9 entry only). Check `git diff` after any regeneration and keep the diff to
+the regenerated entry.
 
 ## Worker start (Phase 1, from `agent/` on the OMEN, not started in prep)
 

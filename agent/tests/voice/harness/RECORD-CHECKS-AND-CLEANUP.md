@@ -62,6 +62,36 @@ The `--env-file` must hold `ACC_BASE_URL`, `ACC_SITE`, `ACC_READBACK_KEY`, `ACC_
 These are not on the OMEN today. They must come from `request_secret` at run time, never from a
 file the repo or the chat can read (owner decision O-3).
 
+### 2a. Post-hoc check for call 1 (no pre-run snapshot)
+
+Call 1 ran with `ACC_RECORD_SNAPSHOT_PROGRAM` unset, so it has no `pre-run` snapshot and the rules
+above cannot run for it. Rather than repeat the call (cap of 3 calls, 1 used), ask the site what
+was **created or edited inside the call window**. The mode is `postcheck` in the same script. It is
+read-only and uses the read-back identity only.
+
+| Rule | Expected |
+|---|---|
+| `creation` in window, for `Appointment`, `Event`, `AI Confirmation`, `AI Verification Challenge`, `HD Ticket`, `AI Handoff Grant` | 0 each |
+| `creation` in window, `TP Call Log` | exactly 1 |
+| `modified` in window but `creation` before it, for `Appointment`, `Event`, `HD Ticket`, `AI Handoff Grant` | 0 each (no edit to a pre-existing row) |
+
+Window: from the call's reservation time (`call-counter.json`, `reserved_at`, UTC) minus a margin,
+to the end of `events.jsonl` plus a margin. For call 1 the reservation was `2026-12-08T01:49:41Z`
+and the run lasted about 37 s, so use a window of about 10 minutes around it. Frappe stores
+`creation` and `modified` in the **site clock**, not UTC: convert the window to the site timezone
+before the run (check the site's System Settings), and pass it as `YYYY-MM-DD HH:MM:SS`. The margin
+is wide on purpose; a wider window can only add rows, so a pass stays meaningful.
+
+```powershell
+& $py $chk postcheck --run-dir "E:\acc-work\acceptance\voice\phase1\call1-live-20261208T014941Z" --call call1 --window-start "<site start>" --window-end "<site end>" --env-file "<readback env file>"
+```
+
+It writes `records-postcheck.json` into the run folder (rule names, counts, window; no values) and
+exits 0 only on PASS. An unreachable site or a malformed timestamp is a FAIL with the error class
+only. A PASS does not replace the owner's check of the spoken answers from the audio, or the G-2 gap
+for step 19. It shows only that no booking, ticket, confirmation, challenge or handoff grant was
+created or edited in the window, and that exactly one call log row exists.
+
 ## 3. Expected checks the harness cannot make (listed so they are not assumed)
 
 - **Step 19 "no unauthorized profile read":** the worker keeps no method trace, and the harness

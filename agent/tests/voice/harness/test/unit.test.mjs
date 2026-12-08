@@ -130,9 +130,15 @@ test("WAV description reads RIFF header and duration", () => {
   assert.match(d.sha256, /^[0-9a-f]{64}$/);
 });
 
-test("the committed step 9 booking WAV is flagged as a placeholder", () => {
+test("the committed step 9 booking WAV is regenerated from the call 2 run params", () => {
   const m = JSON.parse(readFileSync(join(WAV_DIR, "manifest.json"), "utf8").replace(/^﻿/, ""));
   const s9 = m.wavs.find((w) => w.file === "step09_booking_request.wav");
-  assert.equal(s9.placeholder, true);
+  assert.equal(s9.placeholder, false);
+  assert.equal(s9.date_source, "run-params:run-params-call2.json");
+  assert.match(s9.text, /Wednesday, December 9, 2026/);
+  // The manifest hash must match the file on disk, or a live run would refuse the WAV.
+  assert.equal(s9.sha256, describeWav(join(WAV_DIR, "step09_booking_request.wav")).sha256);
+  const params = JSON.parse(readFileSync(join(WAV_DIR, "run-params-call2.json"), "utf8"));
+  assert.equal(params.weekday_date, "2026-12-09");
   assert.equal(m.wavs.find((w) => w.file === "step06_identity_email.wav").placeholder, false);
 });

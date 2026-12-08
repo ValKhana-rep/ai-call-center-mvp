@@ -60,15 +60,15 @@
       "file": "step09_booking_request.wav",
       "step": "9",
       "scripted": true,
-      "text": "I would like the first available slot on Monday, December 14, 2026.",
-      "duration_s": 5.96,
+      "text": "I would like the first available slot on Wednesday, December 9, 2026.",
+      "duration_s": 5.83,
       "sample_rate": 16000,
       "channels": 1,
       "bits": 16,
-      "note": "PLACEHOLDER. Regenerate with gen_wavs.ps1 -RunParams <run-params.json> -UpdateManifest once the run manifest (Q14 weekday) exists. Live runs refuse this file.",
-      "sha256": "0ad69b604d4231f83311e0cad599e562bbe9ea5c9d9f020264f59a7ecfe8d6fe",
-      "placeholder": true,
-      "date_source": "phase0 placeholder (Monday, December 14, 2026): NOT from the run manifest"
+      "note": "Step 9 slot request. Date from run-params:run-params-call2.json (weekday_date 2026-12-09, Wednesday; expected first slot 09:00, to-confirm live). Regenerated from run params.",
+      "sha256": "9c5d29674e2c851d89bae9b9e1a47edcd7766c60a6b1bce96de0a6c7dc1bf216",
+      "placeholder": false,
+      "date_source": "run-params:run-params-call2.json"
     },
     {
       "file": "step09_yes_confirmation.wav",
