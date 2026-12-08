@@ -524,7 +524,7 @@ test("stop rule: synthetic quota, rate-limit and model-access lines each stop wi
     ["google.genai ClientError: RESOURCE_EXHAUSTED", "resource_exhausted"],
     ["quota exceeded for metric generate_content_free_tier", "quota"],
     ["rate limit reached, retry later", "rate_limit"],
-    ["rate_limit: per-minute budget used", "rate_limit"],
+    ["rate_limit: per-minute budget exceeded", "rate_limit"],
     ["PERMISSION_DENIED: caller lacks access", "permission_denied"],
     ["model gemini-3.8-live is not found for this key", "model_access"],
     ["access denied for model gemini-3.8-live", "model_access"],
@@ -545,7 +545,7 @@ test("stop rule: ordinary worker lines do not stop the run", () => {
 });
 
 test("stop rule: the reason never echoes the matching line (only the fixed rule name)", () => {
-  const secretish = "429 with https://example.test/?key=SYNTHETIC-VALUE-123";
+  const secretish = "status 429 with https://example.test/?key=SYNTHETIC-VALUE-123";
   const rule = scanText(secretish);
   assert.equal(rule, "http_429");
   assert.ok(!String(rule).includes("SYNTHETIC"));
@@ -647,7 +647,7 @@ test("stop rule: benign lines that mention quota, models, timers or permissions 
 });
 
 test("stop rule: a match late in a long line is still found (the whole text is scanned)", () => {
-  assert.equal(scanText(`${"x".repeat(400)} 429`), "http_429");
+  assert.equal(scanText(`${"x".repeat(400)} HTTP 429`), "http_429");
   assert.equal(scanText(`${"x".repeat(400)}\nRESOURCE_EXHAUSTED`), "resource_exhausted");
 });
 
@@ -728,4 +728,15 @@ test("live mode refuses without ACC_WORKER_LOG before any reservation, token or 
   assert.equal(res.status, 2);
   assert.match(res.stderr, /ACC_WORKER_LOG/);
   assert.equal(readCounter(ledger).calls, 1, "no reservation without a worker log to watch");
+});
+
+test("stop rule: benign config, latency and port lines with 429 or 'rate limit' do not stop; compound SDK names do", () => {
+  for (const line of ["rate limit configured: 60 rpm", "latency 429 ms", "listening on 4429", "ratelimiter configured"])
+    assert.equal(stopRuleForLine(line), null, line);
+  for (const [line, rule] of [
+    ["PublisherQuotaExceeded: limit 0", "quota"],
+    ["APIRateLimitError: slow down", "rate_limit"],
+    ["HTTP/1.1 429 Too Many Requests", "http_429"],
+    ["Error code: 429", "http_429"],
+  ]) assert.equal(stopRuleForLine(line), rule, line);
 });

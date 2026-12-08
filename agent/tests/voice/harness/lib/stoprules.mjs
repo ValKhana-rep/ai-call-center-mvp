@@ -10,13 +10,19 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 // HTTP 403, "models/<name> is not found", "... is not supported for bidiGenerateContent".
 // Every rule needs a failure word, so a successful line that only names a model does not stop the run.
 export const STOP_PATTERNS = [
-  { rule: "http_429", re: /\b429\b|too many requests/i },
+  {
+    rule: "http_429",
+    re: /\b(?:http|status|status_code|code|error)\W{0,3}429\b|\bHTTP\/\d(?:\.\d)?\s+429\b|\b429\b\s*(?:too many|resource|rate|quota)|too many requests/i,
+  },
   { rule: "resource_exhausted", re: /resource[ _]?exhausted/i },
   {
     rule: "quota",
-    re: /\bquota[ _]?exceeded\b|\bquota\b[^\n]{0,120}\bexceeded\b|\bexceeded\b[^\n]{0,120}\bquota\b/i,
+    re: /quota[ _]?exceeded|\bquota\b[^\n]{0,120}\bexceeded\b|\bexceeded\b[^\n]{0,120}\bquota\b/i,
   },
-  { rule: "rate_limit", re: /\brate[ _-]?limit(?:ed|s|_?exceeded|error)?\b/i },
+  {
+    rule: "rate_limit",
+    re: /rate[ _-]?limit(?:ed|[ _]?exceeded|[ _]?error|[ _]?reached)\b|\brate[ _-]?limits?\b[^\n]{0,80}\b(?:exceeded|reached|hit)\b/i,
+  },
   { rule: "permission_denied", re: /permission[ _]?denied/i },
   {
     rule: "http_403",

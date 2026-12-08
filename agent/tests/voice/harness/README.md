@@ -158,7 +158,7 @@ node run-call.mjs --scenario scenarios\call1.yaml --keys-file <abs> --run-root <
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs` (54 tests): env parsing, redaction and the leak check, leak
+`npm test` runs `test/unit.test.mjs` (55 tests): env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
