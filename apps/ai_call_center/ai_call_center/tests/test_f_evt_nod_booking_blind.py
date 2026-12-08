@@ -710,7 +710,9 @@ class TestBookingCommentAccess(BookingBlindCase):
 				with self.subTest(principal=principal.user, probe=label):
 					response = self.send(principal, method, path, f"fevt-comment-{index}", **kwargs)
 					# Only the names this probe itself sent may be stripped: a list names the Appointment in its filter,
-					# the single get names the Comment in its path. Any other echo still fails the scan.
+					# the single get names the Comment in its path. The scan below looks for the booking's customer
+					# tokens (``secrets``), not for record ids; the strip only keeps a caller-supplied name from
+					# counting as a customer-token hit.
 					request = path + json.dumps(kwargs, default=str)
 					echoed = [name for name in (appointment, comment) if name in request]
 					text = self.without_echo(frappe.as_json(response.body), echoed)

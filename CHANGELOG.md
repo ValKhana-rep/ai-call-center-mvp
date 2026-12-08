@@ -26,7 +26,7 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 ## Follow-up review notes (PR #6, PR #9)
 
-- **Seed split (PR #9).** `test_api` drops a redundant assertion. `tests/test_seed_user_split.py` asserts that the seeded `mis.mgr` record has no `new_password`, `password`, `api_key` or `api_secret`; `scripts/ci_frappe_site_checks.py` asserts no stored `password` or `api_secret` for it (read silently through `get_decrypted_password`). Existing-site wording is corrected below.
+- **Seed split (PR #9).** `test_api` drops a redundant assertion. `tests/test_seed_user_split.py` asserts that the seeded `mis.mgr` record has no `new_password`, `password`, `api_key` or `api_secret`; `scripts/ci_frappe_site_checks.py` asserts that no `__Auth` row exists for its `password` (stored as a hash) or `api_secret` (stored encrypted); it counts rows and never reads or decrypts a value. Existing-site wording is corrected below.
 - **F-EVT (PR #6).** The Comment probe in `tests/test_f_evt_nod_booking_blind.py` strips only the names its own request carried. A new test covers a `Has Role` row moved to another parent (the former parent is re-evaluated). `ci/frappe_min_tests.txt` 725 -> 726; the module's shard entry 16 -> 17.
 - **Docs.** `deploy/README.md` lists every `refresh.sh` flag. `scripts/acceptance/README.md` warns that a `Custom DocPerm` replaces the standard DocPerm rows of its DocType, which must be copied for the readback role.
 
