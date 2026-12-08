@@ -25,7 +25,7 @@ import { assertLiveWavs, assertBookingWindow, DATED_WAVS } from "../lib/scenario
 import { settleRun, holdReservation } from "../lib/counter.mjs";
 import { operatorExit, ledgerFailureLines, LEDGER_NOT_FINALIZED_EXIT, LEAK_REFUSAL_EXIT } from "../lib/exit.mjs";
 import { createHash } from "node:crypto";
-import { closeBrowserForCoverage } from "../lib/teardown.mjs";
+import { closeBrowserForCoverage, createRemoteAudioSaver } from "../lib/teardown.mjs";
 import { gapRemainingMs, offsetSample, summarizeClock, startSampleProblem, buildMarkers, buildOrderingCapture, fetchClockSample, waitNextMs, MARKER_EVENT_KINDS, TOLERANCE_S, MIN_GAP_MS as GAP_MS, CAPTURE_SCHEMA, RTT_CAP_MS } from "../lib/timing.mjs";
 import { synthesizeEvents, syntheticSample } from "../ordering-dry-run.mjs";
 
@@ -1701,4 +1701,126 @@ test("call6 gives ticket consent exactly once (no double-consent risk)", () => {
   assert.equal(speaks.some((s) => s.wav === "c6_log_it.wav"), false);
   assert.equal(speaks[speaks.length - 1].id, "c6_ticket_consent");
   assert.equal(speaks[speaks.length - 1].wav, "c6_ticket_yes.wav");
+});
+
+test("stop rule: receptionist.usage call-usage summary with errors=none and key=unavailable telemetry do not stop", () => {
+  // Exact call 3 usage summary line that previously false-positived on model=... unavailable.
+  const call3Usage = '2026-12-08 16:59:29,173 - INFO receptionist.usage - call usage: provider=gemini-live model=gemini-3.8-live duration_s=41.38 replies=0 e2e_latency_mean_s=unavailable e2e_latency_max_s=unavailable llm_in=6674 llm_in_audio=593 llm_in_text=4953 llm_out=284 llm_out_audio=284 llm_out_text=0 llm_out_reasoning=0 errors=none cost_usd=unavailable allowance_remaining=unavailable first_audio_s=unavailable {"room": "acc-p1-c3-20261208t215844z"}';
+  assert.equal(stopRuleForLine(call3Usage), null);
+  assert.equal(scanText(call3Usage), null);
+
+  // key=unavailable telemetry without receptionist.usage also does not match model_access.
+  assert.equal(stopRuleForLine("telemetry: model=gemini-3.8-live cost_usd=unavailable allowance_remaining=unavailable"), null);
+
+  // Real model-access errors still stop.
+  for (const [line, want] of [
+    ["models/gemini-3.8-live is not found for API version v1beta", "model_access"],
+    ["model gemini-3.8-live not available in your region", "model_access"],
+    ["model gemini-3.8-live is unavailable", "model_access"],
+    ["Permission denied: model access", "permission_denied"],
+  ]) {
+    assert.equal(stopRuleForLine(line), want, line);
+  }
+});
+
+test("stop rule: receptionist.usage with non-none errors still stops on stop-rule errors, not on unrelated errors", () => {
+  const base = "2026-12-08 16:59:29,173 - INFO receptionist.usage - call usage: provider=gemini-live model=gemini-3.8-live duration_s=41.38 e2e_latency_mean_s=unavailable";
+  // Non-stop-rule error (TimeoutError) + key=unavailable must NOT falsely trigger model_access.
+  assert.equal(stopRuleForLine(`${base} errors=TimeoutError:1 cost_usd=unavailable`), null);
+  // Real stop-rule errors in errors= or stop_reason= MUST still stop.
+  assert.equal(stopRuleForLine(`${base} errors=quota_exceeded:1 cost_usd=unavailable`), "quota");
+  assert.equal(stopRuleForLine(`${base} errors=rate_limit_exceeded:1 cost_usd=unavailable`), "rate_limit");
+  assert.equal(stopRuleForLine(`${base} errors=RESOURCE_EXHAUSTED:1 cost_usd=unavailable`), "resource_exhausted");
+  assert.equal(stopRuleForLine(`${base} errors=permission_denied:1 cost_usd=unavailable`), "permission_denied");
+  assert.equal(stopRuleForLine(`${base} errors=none stop_reason=model_access`), "model_access");
+});
+
+test("stop rule: replaying all benign worker log lines from calls 2, 2b, and 3 produces no stop", () => {
+  const fixture = readFileSync(join(HERE, "fixtures", "worker-benign-call-logs.txt"), "utf8");
+  const lines = fixture.split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
+  assert.ok(lines.length >= 50, "covers full worker lifecycle lines");
+  for (const line of lines) {
+    assert.equal(stopRuleForLine(line), null, line);
+  }
+  let stopped = null;
+  const watcher = createStopWatcher((rule) => { stopped = rule; });
+  watcher.feed(lines.join("\n") + "\n");
+  watcher.flush();
+  assert.equal(stopped, null);
+});
+
+test("remote audio saver: persists tracks before browser.close() on stop, and is idempotent", async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, "audio"), { recursive: true });
+  const order = [];
+  let pageClosed = false;
+  const fakePage = { id: "page" };
+  const fakeBrowser = {
+    close: async () => {
+      pageClosed = true;
+      order.push("browser_close");
+    },
+  };
+  const events = [];
+  const fakeLog = { event: (kind, data) => events.push({ kind, data }) };
+  const payloadB64 = Buffer.from("WEBM-TEST-BYTES").toString("base64");
+  let collectCalls = 0;
+  const saveRemoteAudio = createRemoteAudioSaver({
+    getPage: () => fakePage,
+    runDir: dir,
+    log: fakeLog,
+    collect: async () => {
+      collectCalls++;
+      assert.equal(pageClosed, false, "collect runs before browser.close()");
+      order.push("collect");
+      return [{ index: 0, error: null, bytes: 15, webmB64: payloadB64 }];
+    },
+  });
+
+  // Simulate onStop firing during call or post-hangup wait.
+  await saveRemoteAudio().finally(() => fakeBrowser.close());
+  // Second call from normal/finally teardown returns cached tracks without re-evaluating closed page.
+  const tracksAgain = await saveRemoteAudio();
+
+  assert.deepEqual(order, ["collect", "browser_close"]);
+  assert.equal(collectCalls, 1);
+  assert.equal(tracksAgain.length, 1);
+  assert.equal(readFileSync(join(dir, "audio", "remote-track-0.webm"), "utf8"), "WEBM-TEST-BYTES");
+  assert.deepEqual(events, [{ kind: "remote_track_captured", data: { index: 0, bytes: 15, error: null } }]);
+});
+
+test("waitForCallLog exits early when shouldStop becomes true", async () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "");
+  let stopped = null;
+  const stopWatcher = createStopWatcher((r) => { stopped = r; });
+  const callLogWatcher = createCallLogWatcher();
+  const tail = createLogTail(log, createMultiWatcher(stopWatcher, callLogWatcher), { intervalMs: 60000 });
+  try {
+    appendFileSync(log, "RESOURCE_EXHAUSTED\n");
+    let sleeps = 0;
+    const ok = await waitForCallLog(tail, callLogWatcher, {
+      timeoutMs: 60000,
+      pollMs: 5,
+      shouldStop: () => Boolean(stopped),
+      sleepFn: async () => { sleeps++; },
+    });
+    assert.equal(ok, false);
+    assert.equal(stopped, "resource_exhausted");
+    assert.equal(sleeps, 0, "stopped on initial poll without waiting 60 s");
+  } finally {
+    tail.drain();
+  }
+});
+
+test("run-call wiring: onStop and finally save remote audio before browser close, and waitForCallLog checks shouldStop", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /const saveRemoteAudio = createRemoteAudioSaver\(/);
+  assert.match(src, /saveRemoteAudio\(\)\.finally\(\(\) => \{\s*if \(browser\) browser\.close\(\)\.catch\(\(\) => \{\}\);\s*\}\);/);
+  assert.match(src, /waitForCallLog\(stopWatch, callLogWatcher, \{ timeoutMs: CALL_LOG_WAIT_MS, shouldStop: \(\) => Boolean\(stopRule\) \}\)/);
+  const finallyIdx = src.indexOf("} finally {");
+  const saveInFinally = src.indexOf("await saveRemoteAudio();", finallyIdx);
+  const closeInFinally = src.indexOf("closeBrowserForCoverage(browser", finallyIdx);
+  assert.ok(saveInFinally > finallyIdx && closeInFinally > saveInFinally, "finally saves remote audio before closing browser");
 });

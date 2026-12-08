@@ -67,7 +67,8 @@ export const STOP_PATTERNS = [
     rule: "model_access",
     re: new RegExp([
       // "model ... not found / not supported / access denied", and the reverse order.
-      String.raw`\bmodel\b[^\n]{0,120}\b(?:not found|not supported|not available|unavailable|access denied|permission denied|no access)\b`,
+      // Exclude key=unavailable telemetry (e.g. e2e_latency_mean_s=unavailable) via negative lookbehind.
+      String.raw`\bmodel\b[^\n]{0,120}\b(?:not found|not supported|not available|(?<!=)unavailable|access denied|permission denied|no access)\b`,
       String.raw`\b(?:not found|access denied|permission denied|no access)\b[^\n]{0,120}\bmodel\b`,
       // Google GenAI: "models/gemini-x is not found for API version ...".
       String.raw`\bmodels\/[^\s'"]+\s+is not found`,
@@ -105,6 +106,9 @@ export const STOP_RULE_NAMES = Object.freeze([
 // Local lines that look like provider failures but are not: file errors, local models and the VAD, and an
 // exit status. They never stop the run through a text pattern (a worker stop_reason still counts).
 const LOCAL_EXCLUSIONS = /\bErrno\b|model not found in cache|turn detector|silero|\bVAD\b|process exited with code/i;
+// End-of-call usage telemetry from receptionist.usage when it reports errors=none.
+// If errors=<anything else>, the line is not excluded so real error names still match STOP_PATTERNS.
+const BENIGN_USAGE_TELEMETRY = /\breceptionist\.usage\b[^\n]*\bcall usage:[^\n]*\berrors=none\b/i;
 const STOP_REASON_FIELD = /\bstop_reason=([a-z_]+)\b/;
 
 // Returns the rule name for one line of text, or null. Never returns the line itself.
@@ -112,6 +116,7 @@ export function stopRuleForLine(line) {
   const field = STOP_REASON_FIELD.exec(line);
   if (field && Object.hasOwn(STOP_REASON_RULES, field[1])) return STOP_REASON_RULES[field[1]];
   if (LOCAL_EXCLUSIONS.test(line)) return null;
+  if (BENIGN_USAGE_TELEMETRY.test(line)) return null;
   for (const p of STOP_PATTERNS) {
     if (p.providerOnly && !providerScope(line)) continue;
     if (p.re.test(line)) return p.rule;
@@ -235,13 +240,14 @@ export function createMultiWatcher(...watchers) {
   };
 }
 
-// Polls `logTail` after hangup until `callLogWatcher.committed` is true or `timeoutMs` elapses.
+// Polls `logTail` after hangup until `callLogWatcher.committed` is true, `shouldStop()` is true, or `timeoutMs` elapses.
 export async function waitForCallLog(
   logTail,
   callLogWatcher,
   {
     timeoutMs = CALL_LOG_WAIT_MS,
     pollMs = 250,
+    shouldStop = () => false,
     now = () => Date.now(),
     sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   } = {},
@@ -249,11 +255,13 @@ export async function waitForCallLog(
   if (!logTail || !callLogWatcher) return false;
   logTail.poll();
   if (callLogWatcher.committed) return true;
+  if (shouldStop()) return false;
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
     await sleepFn(pollMs);
     logTail.poll();
     if (callLogWatcher.committed) return true;
+    if (shouldStop()) return false;
   }
   return false;
 }

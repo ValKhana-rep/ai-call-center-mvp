@@ -30,7 +30,7 @@ import {
   createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail,
   waitForCallLog, CALL_LOG_WAIT_MS, assertReadableLogFile, scanText,
 } from "./lib/stoprules.mjs";
-import { closeBrowserForCoverage } from "./lib/teardown.mjs";
+import { closeBrowserForCoverage, createRemoteAudioSaver } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
@@ -136,10 +136,13 @@ async function main(args) {
   const verdict = { scenario: scenario.id, mode, run_id: runId, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger: ledgerPath };
   let server = null;
   let browser = null;
+  let page = null;
   let callsUsed = null;
   let reservation = null; // { calls, reservationId }: the one IN_PROGRESS entry this run owns
   let aborted = null;
   let hardTimer = null;
+  // Remote audio: idempotent saver so both an early/post-hangup stop and normal teardown persist audio/ before browser.close().
+  const saveRemoteAudio = createRemoteAudioSaver({ getPage: () => page, runDir, log });
   // Stop rule: the first quota / rate-limit / model-access line ends the run. No retry, no fallback model.
   let stopRule = null;
   const onStop = (rule) => {
@@ -147,7 +150,9 @@ async function main(args) {
     stopRule = rule;
     aborted = `stop-rule:${rule}`;
     log.event("stop_rule", { rule });
-    if (browser) browser.close().catch(() => {});
+    saveRemoteAudio().finally(() => {
+      if (browser) browser.close().catch(() => {});
+    });
   };
   // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
   // Reuses the same log tail for both stop rules and the post-hangup calls.log_call shutdown write.
@@ -194,7 +199,7 @@ async function main(args) {
       ws.close({ code: 1008, reason: "blocked by harness" });
     });
 
-    const page = await context.newPage();
+    page = await context.newPage();
     page.setDefaultTimeout(10000);
     let pageErrorCount = 0;
     page.on("pageerror", () => { pageErrorCount++; }); // message withheld: it may echo a URL
@@ -460,7 +465,7 @@ async function main(args) {
       if (stopRule) {
         callLogMsg = `call log wait skipped (stop rule fired: ${stopRule})`;
       } else {
-        callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: CALL_LOG_WAIT_MS });
+        callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: CALL_LOG_WAIT_MS, shouldStop: () => Boolean(stopRule) });
         callLogMsg = callLogWritten ? "call log written; safe to stop the worker" : "call log NOT seen; do not stop the worker yet";
       }
       verdict.checks.push({ name: "worker_call_log_written", ok: callLogWritten, detail: callLogMsg });
@@ -476,25 +481,7 @@ async function main(args) {
     log.step = null;
 
     // Remote audio: stop each recorder, then collect one webm per track (the caller's own mic is not recorded).
-    const tracks = await page.evaluate(async () => {
-      const list = window.__accRec ? window.__accRec.tracks : [];
-      for (const t of list) {
-        if (t.recorder && t.recorder.state !== "inactive") {
-          await new Promise((r) => { t.recorder.addEventListener("stop", r, { once: true }); t.recorder.stop(); });
-        }
-      }
-      const out = [];
-      for (const t of list) {
-        const bytes = new Uint8Array(await new Blob(t.chunks, { type: t.mimeType || "audio/webm" }).arrayBuffer());
-        let bin = ""; for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
-        out.push({ index: t.index, error: t.error, bytes: bytes.length, webmB64: btoa(bin) });
-      }
-      return out;
-    }).catch(() => []);
-    for (const t of tracks) {
-      if (t.bytes > 0) writeFileSync(join(runDir, "audio", `remote-track-${t.index}.webm`), Buffer.from(t.webmB64, "base64"));
-      log.event("remote_track_captured", { index: t.index, bytes: t.bytes, error: t.error });
-    }
+    const tracks = await saveRemoteAudio();
     verdict.checks.push({ name: "remote_track_recorder_ran", ok: args.offline ? true : tracks.length > 0, detail: `${tracks.length} track recorder(s)` });
     await shot(page, runDir, "end", log).catch(() => {});
     verdict.checks.push({ name: "egress_policy", ok: true, detail: `requests blocked by host: ${JSON.stringify(Object.fromEntries(blocked))}; page errors: ${pageErrorCount}` });
@@ -510,6 +497,8 @@ async function main(args) {
     if (err instanceof CallCapReached) verdict.failures.push({ step: "cap", reason: "call cap reached" });
   } finally {
     if (hardTimer) clearTimeout(hardTimer);
+    // Persist any recorded remote audio before browser teardown closes the page.
+    await saveRemoteAudio();
     // A browser close that rejects or times out is not a clean finish: coverage is then not established (below).
     const browserClosed = await closeBrowserForCoverage(browser, 10000);
     if (!browserClosed) verdict.failures.push({ step: "browser", reason: "browser did not close cleanly at shutdown; worker log coverage is not established" });
