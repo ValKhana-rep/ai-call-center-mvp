@@ -81,6 +81,25 @@ override_whitelisted_methods = {
 	"frappe.desk.doctype.event.event.get_events": "ai_call_center.desk_guard.get_events",
 	# Helpdesk onboarding endpoint leaks ticket existence / earliest owned ticket via raw get_all.
 	"helpdesk.api.onboarding.get_first_ticket": "ai_call_center.desk_guard.get_first_ticket",
+	# US-E1: print entry points that can render a booking; the legacy WeasyPrint branches bypass before_print.
+	# Must equal ai_call_center.desk_guard.GUARDED (asserted by the test suite).
+	"frappe.www.printview.get_html_and_style": "ai_call_center.desk_guard.get_html_and_style",
+	"frappe.www.printview.get_rendered_raw_commands": "ai_call_center.desk_guard.get_rendered_raw_commands",
+	"frappe.utils.print_format.download_pdf": "ai_call_center.desk_guard.print_download_pdf",
+	"frappe.utils.print_format.download_multi_pdf": "ai_call_center.desk_guard.print_download_multi_pdf",
+	"frappe.utils.print_format.download_multi_pdf_async": (
+		"ai_call_center.desk_guard.print_download_multi_pdf_async"
+	),
+	"frappe.utils.print_format.print_by_server": "ai_call_center.desk_guard.print_by_server",
+	"frappe.utils.print_format_generator.download_pdf": "ai_call_center.desk_guard.generator_download_pdf",
+	"frappe.utils.print_format_generator.render_builder_preview": (
+		"ai_call_center.desk_guard.render_builder_preview"
+	),
+	"frappe.utils.print_format_generator.download_builder_preview_pdf": (
+		"ai_call_center.desk_guard.download_builder_preview_pdf"
+	),
+	"frappe.utils.weasyprint.download_pdf": "ai_call_center.desk_guard.weasyprint_download_pdf",
+	"frappe.utils.weasyprint_legacy.download_pdf": "ai_call_center.desk_guard.legacy_download_pdf",
 	# SEC-02d (docs/12 §1.7): native bulk User Permission writes without document events; the
 	# wrappers delegate unchanged, then revoke the affected user's sessions. Must equal
 	# ai_call_center.staff_sessions.WRAPPED.

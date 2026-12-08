@@ -101,14 +101,17 @@ class GuardedAppointment(Appointment):
 			raise
 
 
-def is_agent_read_only_appointment(user: str | None = None) -> bool:
-	"""A Helpdesk ``Agent`` with no native write right on ``Appointment`` (US-E1): it reads bookings and may not assign
-	or comment on them. Roles that write Appointment natively (Sales User, Sales Manager, Employee, System Manager)
-	are not read-only. ``Administrator`` never is."""
+def agent_lacks_appointment_right(name: str | None, ptype: str, user: str | None = None) -> bool:
+	"""True when ``user`` holds the Helpdesk ``Agent`` role and lacks the ``ptype`` right (``write`` or ``print``) on THIS
+	Appointment (US-E1). The check is per document: Employee's write and print are ``if_owner``, so an Agent who is also
+	an Employee keeps them on the bookings they own and loses them on the others. A missing or unsaved document is
+	refused (fail closed). ``Administrator`` and users without ``Agent`` are never refused here."""
 	user = user or frappe.session.user
 	if user == "Administrator" or AGENT_ROLE not in frappe.get_roles(user):
 		return False
-	return not frappe.has_permission(APPOINTMENT, "write", user=user)
+	if not name or not frappe.db.exists(APPOINTMENT, name):
+		return True
+	return not frappe.has_permission(APPOINTMENT, ptype, doc=name, user=user, print_logs=False)
 
 
 def _appointment_references(doc: Any) -> list[str]:
@@ -127,41 +130,52 @@ def _appointment_references(doc: Any) -> list[str]:
 
 
 def refuse_agent_appointment_activity(doc: Any, method: str | None = None) -> None:
-	"""``validate`` and ``on_trash`` of ``ToDo`` and ``Comment`` (hooks.py ``doc_events``): an Agent-only user may not
-	assign a booking (the assignment ``ToDo`` and the ``Assigned`` comment Frappe writes), comment on it, or change
-	or remove such a ``ToDo``/``Comment`` (close, re-point or delete an assignment; edit or delete a comment).
+	"""``validate`` and ``on_trash`` of ``ToDo`` and ``Comment`` (hooks.py ``doc_events``): a user holding ``Agent`` who
+	lacks write on a referenced booking may not assign it (the assignment ``ToDo`` and the ``Assigned`` comment Frappe
+	writes), comment on it, or change or remove such a ``ToDo``/``Comment`` (close, re-point or delete an assignment;
+	edit or delete a comment). Every referenced booking is checked, the incoming and the stored one.
 	``assign_to.add`` only checks read, and ``add_comment`` inserts with ``ignore_permissions``, so the writes are
 	refused here, on insert, update and delete."""
 	if booking_write_active():
 		return
-	names = _appointment_references(doc)
-	if not names or not is_agent_read_only_appointment():
-		return
-	name = names[0]
-	reason = "agent_read_only_appointment_delete" if method == "on_trash" else "agent_read_only_appointment"
-	boundary.record_denial(APPOINTMENT, name, result_code="permission_denied", reason=reason)
-	frappe.throw(
-		f"Appointment {name} cannot be assigned, commented on, or have an assignment or comment changed or removed "
-		"by a Helpdesk Agent with read-only access.",
-		frappe.PermissionError,
-	)
+	for name in _appointment_references(doc):
+		if not agent_lacks_appointment_right(name, "write"):
+			continue
+		reason = (
+			"agent_read_only_appointment_delete" if method == "on_trash" else "agent_read_only_appointment"
+		)
+		boundary.record_denial(APPOINTMENT, name, result_code="permission_denied", reason=reason)
+		frappe.throw(
+			f"Appointment {name} cannot be assigned, commented on, or have an assignment or comment changed or "
+			"removed by a Helpdesk Agent with read-only access.",
+			frappe.PermissionError,
+		)
 
 
-def appointment_before_print(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
-	"""``before_print`` doc event: every print path (the HTML print view, the PDF and raw printing) runs it after
-	Frappe's own permission check and before any HTML is rendered (``frappe/www/printview.py``
-	``get_rendered_template``). Frappe's print check accepts ``read`` OR ``print``, so an Agent-only user (read, no print
-	right) would otherwise render the booking; it is refused here, with no content produced."""
-	if not is_agent_read_only_appointment():
+APPOINTMENT_PRINT_REASON = "agent_read_only_appointment_print"
+
+
+def refuse_agent_appointment_print(name: str | None) -> None:
+	"""Refuses printing of one Appointment for a user holding ``Agent`` who lacks ``print`` on it (recorded with
+	:data:`APPOINTMENT_PRINT_REASON`). Used by ``before_print`` and by the whitelisted print entry points in
+	``desk_guard`` (which run before the legacy WeasyPrint renderers, not reached by ``before_print``)."""
+	if not agent_lacks_appointment_right(name, "print"):
 		return
-	name = doc.get("name")
 	boundary.record_denial(
-		APPOINTMENT, name, result_code="permission_denied", reason="agent_read_only_appointment_print"
+		APPOINTMENT, name, result_code="permission_denied", reason=APPOINTMENT_PRINT_REASON
 	)
 	frappe.throw(
 		f"Appointment {name} cannot be printed by a Helpdesk Agent with read-only access.",
 		frappe.PermissionError,
 	)
+
+
+def appointment_before_print(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
+	"""``before_print`` doc event (defence in depth): the HTML print view and the Jinja PDF path run it after Frappe's own
+	permission check and before any HTML is rendered (``frappe/www/printview.py`` ``get_rendered_template``). Frappe's
+	print check accepts ``read`` OR ``print``, so a user with Agent and read but no print right on the booking would
+	otherwise render it. The legacy WeasyPrint paths do not run this event; ``desk_guard`` refuses them first."""
+	refuse_agent_appointment_print(doc.get("name"))
 
 
 def _changed_ai_fields(doc: Any) -> list[str]:
@@ -200,9 +214,8 @@ def is_booking_blind(user: str | None = None) -> bool:
 	(``nod_access.is_nod_only_principal``: a Nod record role and no role that reads the protected HD Ticket level).
 	A Nod-only principal is a Desk user, so Frappe's own rules would let it read the customer's calendar Event
 	and participant e-mail; it has no calendar purpose. ``Administrator`` never is one."""
-	from ai_call_center.nod_access import (
-		is_nod_only_principal,
-	)  # local: keeps the Nod module out of this import graph
+	# Imported here, not at module level: keeps the Nod module out of this module's import graph.
+	from ai_call_center.nod_access import is_nod_only_principal
 
 	user = user or frappe.session.user
 	return is_ai_role_holder(user) or is_nod_only_principal(user)
