@@ -6,8 +6,8 @@
 // Live mode (NOT run in prep): checks the pre-run record snapshot that the HUB wrote (ACC_VOICE_PRERUN_SNAPSHOT),
 // reserves one call in the single ledger (ACC_VOICE_CALL_COUNTER) BEFORE minting, mints a 15-minute token
 // with lk, connects caller.html to LIVEKIT_URL, runs the scenario, hangs up, seals a redacted bundle.
-// No retry, no second call, no paid fallback. Record snapshots and record checks run ON THE HUB with the
-// read-back identity there; this machine never holds the read-back key and runs no record program.
+// No retry, no second call, no paid fallback. Record snapshots are taken ON THE HUB (hub-snapshot); this
+// machine holds no record credential and runs no record program.
 // A quota, rate-limit (429 / RESOURCE_EXHAUSTED) or model-access line in the worker log (ACC_WORKER_LOG)
 // stops the run at once and marks the call FAILED-STOP in the ledger (lib/stoprules.mjs).
 // Live inputs are explicit: --run-root (or ACC_VOICE_RUN_ROOT), --keys-file (or ACC_VOICE_ENV_FILE),
@@ -34,12 +34,14 @@ import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
 import { describeWav, peakOf16 } from "./lib/wavs.mjs";
 import { loadScenario, assertLiveWavs } from "./lib/scenario.mjs";
+import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture, startSampleProblem } from "./lib/timing.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEMO_DIR = resolve(HERE, "../../../demo");
 const WAV_DIR = resolve(HERE, "../wavs");
 const SDK_URL = "https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js";
 const PORT = 5173; // the staff origin check compares against this origin (check-origin.mjs)
+const RUN_ID_RE = /^[A-Za-z0-9._-]{1,140}$/; // same rule as the checker's run id (acc_voice_records.py)
 // No workstation paths here: every live input is explicit (flag or environment variable). Offline
 // checks write to a repo-relative, git-ignored folder.
 const OFFLINE_ROOT = join(HERE, "out-offline");
@@ -86,6 +88,18 @@ async function main(args) {
   }
   // Fail closed before the keys, the snapshot, the reservation or any token: the log must be a readable file.
   if (!args.offline) assertReadableLogFile(workerLogPath);
+  // Ordering proof (X-10): the site's HTTP Date header gives the OMEN-to-site clock offset at run start and end.
+  // Without a site URL there is no offset, so a live run refuses before any reservation.
+  const siteClockUrl = process.env.ACC_SITE_CLOCK_URL;
+  if (!args.offline && !isHttpUrl(siteClockUrl)) {
+    throw new Error("live mode needs ACC_SITE_CLOCK_URL (absolute http or https URL of the site, for the clock offset)");
+  }
+  // Run id (X-10 binding): the Hub takes the same value as --run-id for both hub-snapshot files.
+  // The checker refuses any capture or snapshot bound to another run. Refused before any reservation.
+  const runId = args.offline ? null : process.env.ACC_VOICE_RUN_ID;
+  if (!args.offline && !RUN_ID_RE.test(runId ?? "")) {
+    throw new Error("live mode needs ACC_VOICE_RUN_ID (1-140 characters: letters, digits, dot, underscore, hyphen)");
+  }
 
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const mode = args.offline ? "offline" : "live";
@@ -106,6 +120,7 @@ async function main(args) {
   const liveKitHost = args.offline ? null : new URL(secrets.LIVEKIT_URL).hostname;
 
   const log = new RunLog(runDir, redact, stamp, scenario.id, mode, scenario.max_seconds);
+  log.event("run_start", {});
   const wavs = new Map();
   const wavFor = (name) => {
     if (!wavs.has(name)) {
@@ -115,7 +130,7 @@ async function main(args) {
     return wavs.get(name);
   };
 
-  const verdict = { scenario: scenario.id, mode, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger: ledgerPath };
+  const verdict = { scenario: scenario.id, mode, run_id: runId, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger: ledgerPath };
   let server = null;
   let browser = null;
   let callsUsed = null;
@@ -135,6 +150,9 @@ async function main(args) {
   const stopWatch = args.offline ? null : createLogTail(workerLogPath, createStopWatcher(onStop));
   // Log coverage: true unless the worker log could not be read to its end at shutdown (set in finally).
   let logComplete = true;
+  // Site clock samples for the ordering proof (lib/timing.mjs): taken before the reservation and after hangup.
+  let clockStart = null;
+  let clockEnd = null;
 
   try {
     server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
@@ -232,6 +250,7 @@ async function main(args) {
     const runStep = async (step) => {
       const entry = { id: step.id, do: step.do, status: "run" };
       verdict.steps.push(entry);
+      log.step = step.id; // tags every event this step writes (the ordering proof reads step_id)
       if (args.offline && step.do !== "speak" && step.do !== "snapshot") {
         entry.status = "skipped_offline";
         log.event("step_skipped_offline", { id: step.id, do: step.do });
@@ -267,6 +286,15 @@ async function main(args) {
           break;
         }
         case "click":
+          if (step.min_gap_from) {
+            // Deliberate gap (X-10): the click waits until MIN_GAP_MS (3 x T) after the named spoken utterance ended.
+            const from = log.findEvent((e) => e.kind === "speak_end" && e.step_id === step.min_gap_from);
+            if (!from) throw new Error(`gap reference not spoken: ${step.min_gap_from}`);
+            const wait = gapRemainingMs(from.epoch_ms, Date.now(), MIN_GAP_MS);
+            if (Date.now() + wait > deadline) throw new Error("gap would exceed the call limit");
+            if (wait > 0) await sleep(wait);
+            log.event("gap_enforced", { from: step.min_gap_from, required_ms: MIN_GAP_MS });
+          }
           await waitFor(async () => !(await page.isDisabled(step.selector).catch(() => true)), 15, `enabled ${step.selector}`);
           await page.click(step.selector);
           log.event("click", { selector: step.selector });
@@ -289,6 +317,7 @@ async function main(args) {
           await shot(page, runDir, step.label, log);
           break;
         case "hangup":
+          log.event("hangup", {});
           if (snap.conn !== "disconnected") {
             await page.click("#disconnect");
             await waitFor(() => snap.conn === "disconnected", 15, "disconnect");
@@ -301,10 +330,16 @@ async function main(args) {
     };
 
     if (!args.offline) {
+      // Start clock sample, before any reservation: no offset means no ordering proof, so no call is spent.
+      clockStart = await fetchClockSample(siteClockUrl, "start");
+      log.event("clock_sample", { phase: "start", ok: !clockStart.error });
+      // Refused before the reservation: a start sample without a Date header or over the round-trip cap spends no call.
+      const startProblem = startSampleProblem(clockStart);
+      if (startProblem) throw new Error(`clock offset not established: ${startProblem}`);
       // Order is fixed: baseline snapshot must PASS, then the cap slot is reserved, then the token is
       // minted. Any failure before the reservation leaves the ledger untouched and mints nothing.
       callsUsed = await gateBeforeMint({
-        snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts),
+        snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId),
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
           reservation = reserveCallRecord(ledgerPath, scenario.id, 3);
@@ -413,8 +448,15 @@ async function main(args) {
       // taken ON THE HUB after the run (RECORD-CHECKS-AND-CLEANUP.md); it is listed as pending in the verdict.
       if (snap.conn && snap.conn !== "disconnected") await page.click("#disconnect").catch(() => {});
       await sleep(5000);
-      verdict.pending_hub_steps = ["post-hangup record snapshot (Hub)", "record checks (Hub, read-back identity)"];
+      // End clock sample (X-10): the second offset, after the worker's shutdown write has had time to land.
+      clockEnd = await fetchClockSample(siteClockUrl, "end");
+      log.event("clock_sample", { phase: "end", ok: !clockEnd.error });
+      verdict.pending_hub_steps = [
+        "post-hangup timeline (Hub: hub-snapshot --label post-hangup, same --run-id)",
+        "record checks (Hub: check-call --call, --run-id, --expect; ordering proof and record rules)",
+      ];
     }
+    log.step = null;
 
     // Remote audio: stop each recorder, then collect one webm per track (the caller's own mic is not recorded).
     const tracks = await page.evaluate(async () => {
@@ -484,6 +526,18 @@ async function main(args) {
   verdict.finished_at = new Date().toISOString();
   verdict.calls_used = callsUsed;
   verdict.wavs = [...wavs.values()].map(({ base64, ...rest }) => rest);
+  // Ordering capture (X-10): derived from the event log and the two clock samples, sealed with the bundle.
+  // A live run whose clock offset is not OK fails here, so the evidence is never sealed as complete.
+  const capture = buildOrderingCapture({
+    scenario: scenario.id,
+    mode,
+    runId,
+    events: log.events,
+    clockStart,
+    clockEnd,
+    clockNote: args.offline ? "offline run: no clock sampled, no call placed" : null,
+  });
+  if (!args.offline) verdict.checks.push({ name: "site_clock_offset", ok: capture.clock.status === "OK", detail: `clock ${capture.clock.status}` });
   const stepsOk = verdict.steps.every((s) => s.status === "ok" || s.status === "skipped_offline");
   const checksOk = verdict.checks.every((c) => c.ok);
   verdict.status = verdict.failures.length === 0 && stepsOk && checksOk
@@ -494,6 +548,7 @@ async function main(args) {
   writeFileSync(join(runDir, "verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
   writeFileSync(join(runDir, "events.jsonl"), redact(log.eventsText()));
   writeFileSync(join(runDir, "transcript.txt"), redact(readFileSync(log.path, "utf8")));
+  writeFileSync(join(runDir, "ordering-capture.json"), JSON.stringify(capture, null, 2) + "\n");
   writeFileSync(join(runDir, "redaction.json"), JSON.stringify({
     secret_values_loaded: stats().secretValues,
     replacements_applied: stats().replacements,
@@ -548,16 +603,25 @@ class RunLog {
     this.redact = redact;
     this.t0 = Date.now();
     this.events = [];
+    this.step = null; // the scenario step running now; every event carries it as step_id
     this.path = join(dir, "transcript.txt");
     writeFileSync(this.path, `# Harness transcript. ${id} ${mode}, run ${stamp}, limit ${maxSeconds}s. Agent speech is not transcribed; review the audio.\n`);
   }
   event(kind, data = {}) {
-    const t = Number(((Date.now() - this.t0) / 1000).toFixed(2));
-    this.events.push({ t_s: t, kind, ...data });
+    const epochMs = Date.now();
+    const t = Number(((epochMs - this.t0) / 1000).toFixed(2));
+    // epoch_ms: harness wall clock (UTC ms). step_id: the scenario step, for the ordering proof (lib/timing.mjs).
+    this.events.push({ t_s: t, epoch_ms: epochMs, step_id: this.step, kind, ...data });
     const line = describe(kind, data);
     if (line) appendFileSync(this.path, `[+${t.toFixed(2)}s] ${this.redact(line)}\n`);
   }
+  findEvent(pred) { return this.events.find(pred) ?? null; }
   eventsText() { return this.events.map((e) => JSON.stringify(e)).join("\n") + "\n"; }
+}
+
+function isHttpUrl(value) {
+  if (typeof value !== "string") return false;
+  try { const u = new URL(value); return u.protocol === "https:" || u.protocol === "http:"; } catch { return false; }
 }
 
 function describe(kind, d) {
@@ -597,12 +661,12 @@ async function shot(page, runDir, label, log) {
   log.event("snapshot_taken", { label: safe });
 }
 
-// Pre-run record snapshot, taken ON THE HUB just before the call (acc_voice_records.py snapshot, with the
-// read-back identity on the Hub). This machine never holds the read-back key and runs no record program.
+// Pre-run record snapshot, taken ON THE HUB just before the call (acc_voice_records.py hub-snapshot, a
+// read-only database read). This machine holds no record credential and runs no record program.
 // The harness only reads the finished file named by ACC_VOICE_PRERUN_SNAPSHOT: it must be complete, match
 // the Q14 baseline and be fresh (taken_at within the freshness window). Returns true only if all hold.
 // Fixed reasons only; the file path is never echoed.
-function checkPrerunSnapshot(runDir, log, verdict, baselineCounts) {
+function checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId) {
   const raw = process.env.ACC_VOICE_PRERUN_SNAPSHOT;
   let problem = null;
   let text = null;
@@ -613,7 +677,11 @@ function checkPrerunSnapshot(runDir, log, verdict, baselineCounts) {
   if (text !== null) {
     problem = snapshotFileProblem(text, baselineCounts);
     if (!problem) {
-      try { problem = snapshotFreshProblem(JSON.parse(text)); } catch { problem = "snapshot is not valid JSON"; }
+      try {
+        const parsed = JSON.parse(text);
+        // Bound to this run: a baseline or snapshot taken for another run is refused, never copied.
+        problem = snapshotFreshProblem(parsed) ?? (parsed.run_id === runId ? null : "pre-run snapshot is bound to another run");
+      } catch { problem = "snapshot is not valid JSON"; }
     }
   }
   const valid = problem === null;

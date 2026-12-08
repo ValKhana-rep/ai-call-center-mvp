@@ -1,0 +1,46 @@
+{
+  "schema": "acc-voice-ordering-capture/2",
+  "scenario": "call3",
+  "mode": "dry-run",
+  "run_id": "node-dry-run-call3",
+  "tolerance_s": 3,
+  "min_gap_ms": 9000,
+  "clock": {
+    "status": "OK",
+    "offset_ms": 1000,
+    "drift_ms": 0,
+    "uncertainty_ms": 540,
+    "band_ms": 3000,
+    "tolerance_ms": 3000,
+    "start": {
+      "phase": "start",
+      "t_send_ms": 1796824799460,
+      "t_recv_ms": 1796824799540,
+      "date_header": "Wed, 09 Dec 2026 14:00:00 GMT",
+      "rtt_ms": 80,
+      "server_ms": 1796824800000,
+      "offset_ms": 1000,
+      "uncertainty_ms": 540
+    },
+    "end": {
+      "phase": "end",
+      "t_send_ms": 1796824809460,
+      "t_recv_ms": 1796824809540,
+      "date_header": "Wed, 09 Dec 2026 14:00:10 GMT",
+      "rtt_ms": 80,
+      "server_ms": 1796824810000,
+      "offset_ms": 1000,
+      "uncertainty_ms": 540
+    }
+  },
+  "markers": {
+    "run_start": 1796824800000,
+    "step9_prompt": null,
+    "yes_end": null,
+    "confirm_click": null,
+    "after_step13": null,
+    "after_step19": 1796824805000,
+    "hangup": 1796824806000,
+    "run_end": 1796824812000
+  }
+}

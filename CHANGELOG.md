@@ -567,3 +567,22 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 
 **Verification status:** documentation revised; no repository changes, deployment, live gate check, compatibility smoke tests, or model benchmarks executed. All pins and implementation/test evidence remain pending.
 - **n8n workflows, chunk e** ([`n8n/workflows/`](n8n/workflows/), [`compose.n8n.yaml`](deploy/compose/compose.n8n.yaml)): signed event router (constant-time HMAC check before any side effect, 202 with `execution_id`, dedupe by `event_id`, Switch over the 12 event types, simulated-notification rows only, consent gate on follow-ups, signed raw-body callback) and an error-callback workflow (`retryable_failure`); n8n joins the external `frappe_default` network with a loopback-only port, healthcheck and execution pruning; `delivery._claim` clears the previous attempt's `execution_id` together with the new attempt (document 12 §4.1). Proven offline by `tests/test_n8n_contract.py` and by Frappe tests in CI; the live product host run (E2E-13, E2E-23, E2E-36 with n8n) is pending ([deploy README §7](deploy/README.md#7-n8n-activation-on-the-hub-auto-02-chunk-e)).
+
+## Unreleased: X-10 post-call ordering proof and PR #24 review items
+
+- **Voice harness, ordering evidence (council X-10, option a):** `ordering-capture.json` in every sealed
+  run (step timestamps; two site clock samples from the HTTP `Date` header; tolerance T = 3 s). The
+  spoken "yes" to confirm click gap is at least 3 × T, enforced by the harness (`min_gap_from` in
+  `scenarios/call2.yaml`). A live run refuses without `ACC_SITE_CLOCK_URL`, before any reservation.
+  `ordering-dry-run.mjs` writes a synthetic capture with no browser, network or token.
+- **Record checker, Hub-side ordering proof:** the post-hangup snapshot (creation times, the AI Confirmation
+  `confirmed_at` anchor, Deleted Document rows) and `ordering` (pure: capture plus both snapshots). FAIL when
+  the clock offset is missing, drifts beyond T or is unreliable; an in-band comparison is INCONCLUSIVE and
+  counts as FAIL. `ordering-dry-run` gives 65 synthetic cases (pass and each fail mode, calls 2 and 3).
+- **Harness stop rules (PR #24 review, Opus):** `ai.google.dev` (the Gemini docs host) joins the provider host
+  match, so a 429 or 403 line that links to it stops the run. Covered by a test.
+- **Worker log redaction (PR #24 review, Opus):** an aiohttp `ClientResponseError` is not read through its
+  deprecated `.code` alias, so a LiveKit or HTTP 401, 403 or 429 is not a provider stop. Covered by tests.
+- **Runbook:** the append-only worker-log rule is first in the pre-call checklist (harness README and
+  `RECORD-CHECKS-AND-CLEANUP.md`). The same-file rewrite limit stays documented.
+- **Hub-side record evidence (round 6; AI Council: no new read-back grants):** `acc_voice_records.py hub-snapshot` reads every record type, the Deleted Document tombstones (never `data`) and the series counters in one read-only `CONSISTENT SNAPSHOT` transaction through `bench mariadb`, stamped with the database clock. It replaces the HTTP `snapshot` and `timeline` commands and `series-snapshot`; `resolve-session` and `postcheck` now read its file. Counter movement is explained only by rows created inside the call window, HD Ticket is reconciled too, and an AI Confirmation consumed in the window that is not the anchor fails the call.

@@ -1,5 +1,5 @@
 // Snapshot validation and the baseline match. Pure apart from reading the baseline file.
-// A snapshot is the JSON written by acc_voice_records.py `snapshot`: { counts, names, ... }.
+// A snapshot is the JSON written by acc_voice_records.py `hub-snapshot`: { counts, names, ... }.
 // The runner accepts it only when every required count is a non-negative integer, every listed
 // metric has a name list whose length equals its count, and (live pre-run) the counts equal the
 // Q14 baseline recorded for the run in ACC_VOICE_BASELINE.
