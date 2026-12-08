@@ -51,6 +51,9 @@ if ($RunParams) {
   $culture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
   $dateSpoken = $d.ToString('dddd, MMMM d, yyyy', $culture)
   $dateSource = "run-params:$(Split-Path -Leaf $RunParams)"
+  # Binds the regenerated WAV to these exact run params. The live gate (lib/scenario.mjs) refuses the WAV
+  # when the run-params file no longer hashes to this value.
+  $runParamsSha = (Get-FileHash -LiteralPath $RunParams -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
 $targets = @()
@@ -103,6 +106,7 @@ if ($UpdateManifest) {
     $w | Add-Member -NotePropertyName text -NotePropertyValue $o.text -Force
     if ($o.file -eq 'step09_booking_request.wav') {
       $w | Add-Member -NotePropertyName date_source -NotePropertyValue $dateSource -Force
+      $w | Add-Member -NotePropertyName run_params_sha256 -NotePropertyValue $runParamsSha -Force
       $w | Add-Member -NotePropertyName placeholder -NotePropertyValue $false -Force
       $w | Add-Member -NotePropertyName note -NotePropertyValue "Step 9 slot request. Date from $dateSource (run manifest Q14 weekday)." -Force
     }

@@ -1,0 +1,7 @@
+# Worker redacted records for a REAL websockets InvalidStatus (a rejected WebSocket handshake), one per HTTP status.
+# Format: <http status> <expected stop_reason> | <the exact message text>. tests/test_log_redaction.py builds each
+# exception with the installed websockets classes and must produce these exact lines; test/unit.test.mjs feeds them
+# through lib/stoprules.mjs and expects the stop. Regenerate both sides together if the redacted format changes.
+403 permission | provider error logged without detail (logger=livekit.plugins.google, error=InvalidStatus, stop_reason=permission)
+404 model_access | provider error logged without detail (logger=livekit.plugins.google, error=InvalidStatus, stop_reason=model_access)
+429 rate_limit | provider error logged without detail (logger=livekit.plugins.google, error=InvalidStatus, stop_reason=rate_limit)

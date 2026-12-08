@@ -11,10 +11,14 @@ import io
 import json
 import logging
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx2
 import pytest
+from google.genai.errors import APIError as GenAIAPIError
+from google.genai.errors import ClientError as GenAIClientError
 from livekit.agents import APIConnectionError, llm
 from livekit.agents.cli.log import ColoredFormatter, JsonFormatter
 from livekit.agents.types import APIConnectOptions
@@ -365,3 +369,260 @@ def test_the_cli_handler_is_covered_in_either_install_order(
                 root.removeHandler(handler)
         root.setLevel(before_level)
         logging.setLogRecordFactory(factory)
+
+
+# ---- allowlisted stop category (the harness stop rule reads stop_reason=) ---------------------
+
+FIXTURE = (
+    Path(__file__).resolve().parent
+    / "voice"
+    / "harness"
+    / "test"
+    / "fixtures"
+    / "worker-stop-records.txt"
+)
+
+
+class ClientError(Exception):
+    """Shaped like google-genai's APIError: an HTTP ``code`` and a ``status`` word."""
+
+    def __init__(self, code: int, status: str, message: str) -> None:
+        super().__init__(f"{code} {status}. {message}")
+        self.code = code
+        self.status = status
+
+
+class ConnectionClosedError(Exception):
+    """Shaped like websockets' ConnectionClosed: the close frame is on ``rcvd``."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.rcvd = SimpleNamespace(code=code)
+
+
+STOP_CASES: list[tuple[str, Any]] = [
+    ("quota", lambda: ClientError(429, "RESOURCE_EXHAUSTED", f"quota for {MARKER}")),
+    ("rate_limit", lambda: ClientError(429, "TOO_MANY_REQUESTS", f"Rate limit exceeded {MARKER}")),
+    ("permission", lambda: ClientError(403, "PERMISSION_DENIED", f"no access {MARKER}")),
+    (
+        "model_access",
+        lambda: ClientError(404, "NOT_FOUND", f"models/gemini-x is not found {MARKER}"),
+    ),
+    ("auth_invalid", lambda: ConnectionClosedError(1008, f"API key not valid {MARKER}")),
+    ("none", lambda: RuntimeError(f"ordinary failure {MARKER}")),
+]
+
+
+def fixture_rows() -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    for raw in FIXTURE.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.startswith("#"):
+            continue
+        reason, text = raw.split(" | ", 1)
+        rows.append((reason, text))
+    return rows
+
+
+def fixture_lines() -> dict[str, str]:
+    """The first fixture row for each category (the ClientError rows come first)."""
+    lines: dict[str, str] = {}
+    for reason, text in fixture_rows():
+        lines.setdefault(reason, text)
+    return lines
+
+
+@pytest.mark.parametrize(("reason", "make"), STOP_CASES)
+def test_stop_category_is_kept_and_the_line_matches_the_harness_fixture(
+    sinks: list[Capture], reason: str, make: Any
+) -> None:
+    """The category is derived from the exception before its details go; the line is exact."""
+    logging.getLogger(PLUGIN_LOGGER).warning("connect failed", extra={"error": make()})
+    assert_marker_absent(sinks)
+    emitted = [r.getMessage() for r in sinks[0].records if r.name == PLUGIN_LOGGER]
+    assert emitted == [fixture_lines()[reason]]
+
+
+def test_stop_category_survives_a_traceback_and_is_never_the_message_text() -> None:
+    capture = Capture()
+    target = logging.getLogger(PLUGIN_LOGGER + ".tb")
+    target.addHandler(capture)
+    target.setLevel(logging.DEBUG)
+    factory = logging.getLogRecordFactory()
+    install_log_redaction()
+    try:
+        try:
+            raise ClientError(429, "RESOURCE_EXHAUSTED", MARKER)
+        except ClientError:
+            target.error("stream failed: %s", "detail", exc_info=True)
+        assert len(capture.records) == 1
+        assert capture.records[0].getMessage().endswith("stop_reason=quota)")
+        assert MARKER not in capture.formatted[0]
+    finally:
+        target.removeHandler(capture)
+        logging.setLogRecordFactory(factory)
+
+
+def test_every_category_the_redaction_can_emit_is_allowlisted() -> None:
+    from receptionist.log_redaction import STOP_REASONS, stop_reason_for
+
+    for _, make in STOP_CASES:
+        assert stop_reason_for(make(), "") in STOP_REASONS
+    assert stop_reason_for(None, "anything at all") in STOP_REASONS
+    expected = {"quota", "rate_limit", "permission", "model_access", "auth_invalid", "none"}
+    assert expected == STOP_REASONS
+
+
+# ---- typed handshake rejections (websockets InvalidStatus carries the HTTP status on .response) --
+
+HANDSHAKE_FIXTURE = (
+    Path(__file__).resolve().parent
+    / "voice"
+    / "harness"
+    / "test"
+    / "fixtures"
+    / "worker-handshake-stop-records.txt"
+)
+
+
+def handshake_error(status: int) -> Exception:
+    """A real websockets InvalidStatus for a rejected upgrade, built with the installed classes."""
+    from websockets.datastructures import Headers
+    from websockets.exceptions import InvalidStatus
+    from websockets.http11 import Response
+
+    return InvalidStatus(Response(status, "rejected", Headers(), b""))
+
+
+def handshake_fixture() -> dict[int, tuple[str, str]]:
+    """HTTP status -> (expected stop_reason, exact redacted line)."""
+    out: dict[int, tuple[str, str]] = {}
+    for raw in HANDSHAKE_FIXTURE.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.startswith("#"):
+            continue
+        left, text = raw.split(" | ", 1)
+        status, reason = left.split()
+        out[int(status)] = (reason, text)
+    return out
+
+
+@pytest.mark.parametrize("status", [403, 404, 429])
+def test_handshake_rejection_emits_its_stop_category(sinks: list[Capture], status: int) -> None:
+    """The status is read from the typed handshake response before the details are dropped."""
+    from receptionist.log_redaction import stop_reason_for
+
+    exc = handshake_error(status)
+    assert stop_reason_for(exc) != "none"
+    logging.getLogger(PLUGIN_LOGGER).warning("connect failed", extra={"error": exc})
+    emitted = [r.getMessage() for r in sinks[0].records if r.name == PLUGIN_LOGGER]
+    reason, text = handshake_fixture()[status]
+    assert emitted == [text]
+    assert f"stop_reason={reason})" in emitted[0]
+    assert "HTTP" not in emitted[0], "the handshake text is never written"
+
+
+def test_handshake_status_codes_map_to_the_expected_categories() -> None:
+    from receptionist.log_redaction import stop_reason_for
+
+    assert stop_reason_for(handshake_error(403)) == "permission"
+    assert stop_reason_for(handshake_error(404)) == "model_access"
+    assert stop_reason_for(handshake_error(429)) == "rate_limit"
+    assert stop_reason_for(handshake_error(500)) == "none"
+
+
+def test_a_mapped_typed_status_decides_over_the_free_text() -> None:
+    """A typed status the table maps is the verdict, whatever the text says."""
+    from receptionist.log_redaction import stop_reason_for
+
+    assert stop_reason_for(ClientError(403, "PERMISSION_DENIED", "quota exceeded")) == "permission"
+    assert stop_reason_for(RuntimeError("quota exceeded"), "") == "quota"
+
+
+def test_an_unmapped_typed_status_falls_through_to_the_text() -> None:
+    """A typed code or status the table does not map is not a verdict: the text is read as well,
+    so a 500 that says quota stops the run, and a 500 with benign text does not."""
+    from receptionist.log_redaction import stop_reason_for
+
+    assert stop_reason_for(ClientError(500, "INTERNAL", "quota exceeded")) == "quota"
+    assert stop_reason_for(ClientError(500, "INTERNAL", "ordinary failure")) == "none"
+
+
+# ---- real installed google-genai errors on the Live path (typed fields the table does not map) --
+
+
+def genai_error(code: int, text: str) -> BaseException:
+    """A real google-genai APIError, raised the way the SDK raises a Live failure (no response)."""
+    try:
+        GenAIAPIError.raise_error(code, text, None)
+    except GenAIAPIError as exc:
+        return exc
+    raise AssertionError("raise_error must raise")
+
+
+LIVE_SDK_CASES: list[tuple[str, Any]] = [
+    # code=1011, status=None: the quota arrives as the text.
+    ("quota", lambda: genai_error(1011, f"Quota exceeded for live API requests {MARKER}")),
+    ("quota", lambda: genai_error(1011, f"RESOURCE_EXHAUSTED {MARKER}")),
+    # code=1007: the model is not open to bidiGenerateContent for this key.
+    (
+        "model_access",
+        lambda: genai_error(
+            1007, f"models/gemini-x is not supported for bidiGenerateContent {MARKER}"
+        ),
+    ),
+    # a 400 FAILED_PRECONDITION whose message says the key was leaked.
+    (
+        "auth_invalid",
+        lambda: GenAIClientError(
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "status": "FAILED_PRECONDITION",
+                    "message": f"API key was reported as leaked {MARKER}",
+                }
+            },
+            None,
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(("reason", "make"), LIVE_SDK_CASES)
+def test_real_sdk_live_errors_stop_by_their_text_and_match_the_harness_fixture(
+    sinks: list[Capture], reason: str, make: Any
+) -> None:
+    from receptionist.log_redaction import stop_reason_for
+
+    exc = make()
+    assert stop_reason_for(exc) == reason
+    logging.getLogger(PLUGIN_LOGGER).warning("connect failed", extra={"error": exc})
+    assert_marker_absent(sinks)
+    emitted = [r.getMessage() for r in sinks[0].records if r.name == PLUGIN_LOGGER]
+    line = (
+        f"provider error logged without detail (logger={PLUGIN_LOGGER}, "
+        f"error={type(exc).__name__}, stop_reason={reason})"
+    )
+    assert emitted == [line]
+    assert (reason, line) in fixture_rows(), "the harness fixture carries this exact record"
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_a_backend_http_status_is_never_a_provider_stop(sinks: list[Capture], status: int) -> None:
+    """An ACC backend (Frappe) HTTP error carries its status on .response; only a websockets
+    handshake rejection is read as a provider status. The path naming gemini changes nothing."""
+    from receptionist.log_redaction import stop_reason_for
+
+    url = "http://frappe.internal:8000/api/resource/gemini"
+    request = httpx2.Request("GET", url)
+    exc = httpx2.HTTPStatusError(
+        f"Client error '{status}' for url '{url}'",
+        request=request,
+        response=httpx2.Response(status, request=request),
+    )
+    assert stop_reason_for(exc) == "none"
+    logging.getLogger("httpx2").warning("backend call failed", extra={"error": exc})
+    emitted = [r.getMessage() for r in sinks[0].records if r.name == "httpx2"]
+    assert emitted == [
+        "provider error logged without detail "
+        "(logger=httpx2, error=HTTPStatusError, stop_reason=none)"
+    ]

@@ -3,11 +3,15 @@
 //   --offline       no connect, no token, no call counter. Checks the code paths locally.
 //   --scenario F    scenario YAML under scenarios/
 //   --check-only   validate the scenario and exit
-// Live mode (NOT run in prep): takes a baseline record snapshot, reserves one call in the single
-// ledger (ACC_VOICE_CALL_COUNTER) BEFORE minting, mints a 15-minute token with lk, connects
-// caller.html to LIVEKIT_URL, runs the scenario, hangs up, seals a redacted bundle. No retry, no
-// second call, no paid fallback. Live inputs are explicit: --run-root (or ACC_VOICE_RUN_ROOT),
-// --keys-file (or ACC_VOICE_ENV_FILE), ACC_VOICE_CALL_COUNTER, ACC_RECORD_SNAPSHOT_PROGRAM.
+// Live mode (NOT run in prep): checks the pre-run record snapshot that the HUB wrote (ACC_VOICE_PRERUN_SNAPSHOT),
+// reserves one call in the single ledger (ACC_VOICE_CALL_COUNTER) BEFORE minting, mints a 15-minute token
+// with lk, connects caller.html to LIVEKIT_URL, runs the scenario, hangs up, seals a redacted bundle.
+// No retry, no second call, no paid fallback. Record snapshots and record checks run ON THE HUB with the
+// read-back identity there; this machine never holds the read-back key and runs no record program.
+// A quota, rate-limit (429 / RESOURCE_EXHAUSTED) or model-access line in the worker log (ACC_WORKER_LOG)
+// stops the run at once and marks the call FAILED-STOP in the ledger (lib/stoprules.mjs).
+// Live inputs are explicit: --run-root (or ACC_VOICE_RUN_ROOT), --keys-file (or ACC_VOICE_ENV_FILE),
+// ACC_VOICE_CALL_COUNTER, ACC_VOICE_BASELINE, ACC_VOICE_PRERUN_SNAPSHOT, ACC_WORKER_LOG.
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync, appendFileSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -17,11 +21,14 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCall, resolveLedgerPath, CallCapReached } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached } from "./lib/counter.mjs";
 import { debugRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
-import { resolveBaselineCounts, snapshotFileProblem } from "./lib/baseline.mjs";
+import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
+import { createStopWatcher, createLogTail, assertReadableLogFile, scanText } from "./lib/stoprules.mjs";
+import { closeBrowserForCoverage } from "./lib/teardown.mjs";
+import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
@@ -72,6 +79,13 @@ async function main(args) {
   // snapshot, reservation or token.
   const baselineCounts = args.offline ? null : resolveBaselineCounts(process.env);
   if (!args.offline) assertLiveWavs(scenario, WAV_DIR); // refuses placeholder or altered WAVs
+  // The stop rule needs the worker's log. Without it a quota or rate-limit error would go unseen, so live runs refuse.
+  const workerLogPath = args.offline ? null : process.env.ACC_WORKER_LOG;
+  if (!args.offline && (!workerLogPath || !isAbsolute(workerLogPath))) {
+    throw new Error("live mode needs ACC_WORKER_LOG (absolute path to the worker log the stop rule watches)");
+  }
+  // Fail closed before the keys, the snapshot, the reservation or any token: the log must be a readable file.
+  if (!args.offline) assertReadableLogFile(workerLogPath);
 
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const mode = args.offline ? "offline" : "live";
@@ -105,8 +119,22 @@ async function main(args) {
   let server = null;
   let browser = null;
   let callsUsed = null;
+  let reservation = null; // { calls, reservationId }: the one IN_PROGRESS entry this run owns
   let aborted = null;
   let hardTimer = null;
+  // Stop rule: the first quota / rate-limit / model-access line ends the run. No retry, no fallback model.
+  let stopRule = null;
+  const onStop = (rule) => {
+    if (stopRule) return;
+    stopRule = rule;
+    aborted = `stop-rule:${rule}`;
+    log.event("stop_rule", { rule });
+    if (browser) browser.close().catch(() => {});
+  };
+  // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
+  const stopWatch = args.offline ? null : createLogTail(workerLogPath, createStopWatcher(onStop));
+  // Log coverage: true unless the worker log could not be read to its end at shutdown (set in finally).
+  let logComplete = true;
 
   try {
     server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
@@ -257,8 +285,8 @@ async function main(args) {
           break;
         }
         case "snapshot":
+          // Record snapshots are taken on the Hub, not here (RECORD-CHECKS-AND-CLEANUP.md). Screenshot only.
           await shot(page, runDir, step.label, log);
-          if (!args.offline) await recordSnapshot(step.label, runDir, log, verdict);
           break;
         case "hangup":
           if (snap.conn !== "disconnected") {
@@ -276,11 +304,12 @@ async function main(args) {
       // Order is fixed: baseline snapshot must PASS, then the cap slot is reserved, then the token is
       // minted. Any failure before the reservation leaves the ledger untouched and mints nothing.
       callsUsed = await gateBeforeMint({
-        snapshot: () => recordSnapshot("pre-run", runDir, log, verdict, baselineCounts),
+        snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts),
         reserve: () => {
-          const n = reserveCall(ledgerPath, scenario.id, 3);
-          log.event("call_reserved", { calls_used: n, cap: 3, ledger: ledgerPath });
-          return n;
+          if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
+          reservation = reserveCallRecord(ledgerPath, scenario.id, 3);
+          log.event("call_reserved", { calls_used: reservation.calls, cap: 3, ledger: ledgerPath });
+          return reservation.calls;
         },
       });
       // Live connect. The token is minted in this process and handed straight to the page.
@@ -367,7 +396,11 @@ async function main(args) {
       } catch (err) {
         const e = verdict.steps[verdict.steps.length - 1];
         if (e) e.status = "failed";
-        const reason = String(err.message || "error").slice(0, 200);
+        // Scan the whole error text first; only the report copy is shortened.
+        const fullText = String(err.message || "error");
+        const rule = scanText(fullText);
+        if (rule) onStop(rule);
+        const reason = reasonFor(fullText, rule);
         verdict.failures.push({ step: step.id, reason });
         log.event("step_failed", { id: step.id, reason });
         break; // fail closed: no later steps after a failed step
@@ -376,10 +409,11 @@ async function main(args) {
     clearInterval(monitor);
     clearTimeout(deadlineTimer);
     if (!args.offline) {
-      // Post-call record snapshot, taken even after a failed step so the evidence shows the state.
+      // Hang up, then give the worker's shutdown write time to land. The post-hangup record snapshot is
+      // taken ON THE HUB after the run (RECORD-CHECKS-AND-CLEANUP.md); it is listed as pending in the verdict.
       if (snap.conn && snap.conn !== "disconnected") await page.click("#disconnect").catch(() => {});
-      await sleep(5000); // let the worker's shutdown write the call log before the count
-      await recordSnapshot("post-hangup", runDir, log, verdict);
+      await sleep(5000);
+      verdict.pending_hub_steps = ["post-hangup record snapshot (Hub)", "record checks (Hub, read-back identity)"];
     }
 
     // Remote audio: stop each recorder, then collect one webm per track (the caller's own mic is not recorded).
@@ -407,16 +441,44 @@ async function main(args) {
     verdict.checks.push({ name: "egress_policy", ok: true, detail: `requests blocked by host: ${JSON.stringify(Object.fromEntries(blocked))}; page errors: ${pageErrorCount}` });
     await context.close().catch(() => {});
   } catch (err) {
-    const reason = String(err.message || "error").slice(0, 200);
+    // Scan the whole error text first; only the report copy is shortened.
+    const fullText = String(err.message || "error");
+    const rule = scanText(fullText);
+    if (rule) onStop(rule);
+    const reason = reasonFor(fullText, rule);
     verdict.failures.push({ step: "harness", reason });
     log.event("harness_error", { reason });
     if (err instanceof CallCapReached) verdict.failures.push({ step: "cap", reason: "call cap reached" });
   } finally {
     if (hardTimer) clearTimeout(hardTimer);
-    if (browser) await withTimeout(browser.close(), 10000).catch(() => {});
+    // A browser close that rejects or times out is not a clean finish: coverage is then not established (below).
+    const browserClosed = await closeBrowserForCoverage(browser, 10000);
+    if (!browserClosed) verdict.failures.push({ step: "browser", reason: "browser did not close cleanly at shutdown; worker log coverage is not established" });
     if (server) server.close();
+    // Drain the worker log AFTER browser teardown, so every byte written up to EOF is read before the verdict is
+    // sealed. Coverage that cannot be established (file removed, replaced, truncated or rewritten, unreadable at
+    // EOF, or a browser that did not close) is a failure of the run, and the reservation is never finalized as
+    // DONE (settleRun below).
+    if (stopWatch) logComplete = stopWatch.drain().complete;
+    if (!browserClosed) logComplete = false;
+    if (!logComplete) verdict.failures.push({ step: "worker-log", reason: "worker log coverage not established: it could not be read to its end at shutdown" });
     log.event("run_end", {});
   }
+  // A stop rule marks the reserved call FAILED-STOP (still counted). Nothing is retried after this point.
+  // The reservation is settled by its id: DONE only with log coverage and no stop; a stop is FAILED-STOP; otherwise
+  // it is held IN_PROGRESS behind a halt marker. A ledger that cannot be written exits 4 (see operatorExit).
+  let ledgerFailure = null;
+  if (reservation) {
+    const fin = settleRun(ledgerPath, reservation.reservationId, { stopRule, logComplete });
+    verdict.ledger = fin.ledgerMessage;
+    if (!fin.recorded) {
+      ledgerFailure = fin;
+      verdict.failures.push({ step: "ledger", reason: "reservation not finalized; campaign halted for operator review" });
+    }
+  } else if (stopRule) {
+    verdict.ledger = "no call reserved before the stop; ledger unchanged";
+  }
+  if (stopRule) verdict.stop_rule = stopRule;
 
   // Seal: verdict, transcript, events, redaction report, hashes, protected folder.
   verdict.finished_at = new Date().toISOString();
@@ -427,6 +489,7 @@ async function main(args) {
   verdict.status = verdict.failures.length === 0 && stepsOk && checksOk
     ? (args.offline ? "PREP_CHECKS_PASS" : "CALL_COMPLETE_PENDING_RECORD_CHECKS")
     : "FAIL";
+  if (stopRule) verdict.status = "FAILED-STOP";
   verdict.failures = verdict.failures.map((f) => ({ ...f, reason: redact(f.reason) }));
   writeFileSync(join(runDir, "verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
   writeFileSync(join(runDir, "events.jsonl"), redact(log.eventsText()));
@@ -447,18 +510,26 @@ async function main(args) {
     const verdictPath = join(runDir, "verdict.json");
     writeFileSync(verdictPath, JSON.stringify(buildRefusalReport(scenario.id, mode, leaks), null, 2) + "\n");
     const refusalLeaks = purgeLeaks([verdictPath], runDir, assertClean);
-    console.error(`bundle refused: ${leaks.map((l) => `${l.file} (${l.rule}, deleted)`).join("; ")}${refusalLeaks.length ? "; refusal report withheld" : ""}`);
-    return 3;
+    const leakMessage = `bundle refused: ${leaks.map((l) => `${l.file} (${l.rule}, deleted)`).join("; ")}${refusalLeaks.length ? "; refusal report withheld" : ""}`;
+    // A ledger that could not be finalized still wins (exit 4), and the leak is reported as well (see lib/exit.mjs).
+    return operatorExit({ status: verdict.status, leakMessage, ledgerFailure });
   }
   const sums = walk(runDir).map((f) => `${createHash("sha256").update(readFileSync(f)).digest("hex")}  ${f.slice(runDir.length + 1).replaceAll("\\", "/")}`);
   writeFileSync(join(runDir, "SHA256SUMS.txt"), sums.join("\n") + "\n");
   const who = process.env.USERNAME || "";
   const acl = who ? spawnSync("icacls", [runDir, "/inheritance:r", "/grant:r", `${who}:(OI)(CI)F`], { windowsHide: true }).status : "no USERNAME";
   console.log(`${scenario.id} ${mode}: ${verdict.status}; bundle ${runDir}; acl exit ${acl}`);
-  return verdict.status === "FAIL" ? 1 : 0;
+  // Exit codes: FAILED-STOP 2, FAIL 1, pass 0, ledger not finalized 4 (see lib/exit.mjs).
+  return operatorExit({ status: verdict.status, ledgerFailure });
 }
 
 // ---- helpers -----------------------------------------------------------------------------------
+
+// The reason written to the transcript, events and verdict. A matched stop rule is reported as its rule id
+// ONLY: the matching text (which may hold a URL, key fragment or model name) is never written.
+function reasonFor(fullText, rule) {
+  return rule ? `stop-rule:${rule}` : fullText.slice(0, 200);
+}
 
 function readPageState() {
   const t = (id) => { const e = document.getElementById(id); return e ? e.textContent : null; };
@@ -513,6 +584,8 @@ function describe(kind, d) {
     case "step_failed": return `STEP FAILED ${d.id}: ${d.reason}`;
     case "harness_error": return `HARNESS ERROR: ${d.reason}`;
     case "remote_track_captured": return `REMOTE track ${d.index}: ${d.bytes} bytes`;
+    case "stop_rule": return `STOP RULE ${d.rule}: run stopped, no retry, no fallback model`;
+    case "record_snapshot": return `RECORD SNAPSHOT ${d.label} (${d.source ?? "local"}): ${d.valid ? "valid" : "not valid"}`;
     case "run_end": return "RUN end";
     default: return null;
   }
@@ -524,35 +597,33 @@ async function shot(page, runDir, label, log) {
   log.event("snapshot_taken", { label: safe });
 }
 
-// Record snapshot: runs the read-only checker (scripts/acceptance/acc_voice_records.py snapshot) through
-// an operator-configured program. The child gets a minimal environment; its read-back credentials
-// come from ACC_RECORD_ENV_FILE (a file outside the repository), never from this process's env.
-// Returns true only if the program exited 0 AND wrote a JSON snapshot with a counts object.
-async function recordSnapshot(label, runDir, log, verdict, baselineCounts = null) {
-  const safe = label.replace(/[^A-Za-z0-9_-]/g, "_");
-  const program = process.env.ACC_RECORD_SNAPSHOT_PROGRAM;
-  if (!program) {
-    log.event("record_snapshot", { label: safe, status: "not_configured" });
-    verdict.checks.push({ name: `record_snapshot_${safe}`, ok: false, detail: "ACC_RECORD_SNAPSHOT_PROGRAM not set" });
-    return false;
-  }
-  const prefix = JSON.parse(process.env.ACC_RECORD_SNAPSHOT_ARGS || "[]");
-  const outDir = join(runDir, "record-snapshots");
-  mkdirSync(outDir, { recursive: true });
-  const out = join(outDir, `${safe}.json`);
-  const argv = [...prefix, "snapshot", "--label", safe, "--out", out];
-  if (process.env.ACC_RECORD_ENV_FILE) argv.push("--env-file", process.env.ACC_RECORD_ENV_FILE);
-  const res = spawnSync(program, argv, { windowsHide: true, timeout: 60000, env: { PATH: process.env.PATH || "", SYSTEMROOT: process.env.SYSTEMROOT || "", PYTHONUTF8: "1" } });
-  // Valid only when the program exited 0 AND the file passes the full check: every required count,
-  // every name list with length equal to its count, and (pre-run only) a match to the Q14 baseline.
-  let problem;
-  if (res.status !== 0) problem = "program failed";
+// Pre-run record snapshot, taken ON THE HUB just before the call (acc_voice_records.py snapshot, with the
+// read-back identity on the Hub). This machine never holds the read-back key and runs no record program.
+// The harness only reads the finished file named by ACC_VOICE_PRERUN_SNAPSHOT: it must be complete, match
+// the Q14 baseline and be fresh (taken_at within the freshness window). Returns true only if all hold.
+// Fixed reasons only; the file path is never echoed.
+function checkPrerunSnapshot(runDir, log, verdict, baselineCounts) {
+  const raw = process.env.ACC_VOICE_PRERUN_SNAPSHOT;
+  let problem = null;
+  let text = null;
+  if (!raw || !isAbsolute(raw)) problem = "ACC_VOICE_PRERUN_SNAPSHOT must be an absolute path to the Hub-written pre-run snapshot";
   else {
-    try { problem = snapshotFileProblem(readFileSync(out, "utf8"), baselineCounts); } catch { problem = "snapshot file unreadable"; }
+    try { text = readFileSync(raw, "utf8"); } catch { problem = "pre-run snapshot file unreadable"; }
+  }
+  if (text !== null) {
+    problem = snapshotFileProblem(text, baselineCounts);
+    if (!problem) {
+      try { problem = snapshotFreshProblem(JSON.parse(text)); } catch { problem = "snapshot is not valid JSON"; }
+    }
   }
   const valid = problem === null;
-  log.event("record_snapshot", { label: safe, exit: res.status, valid });
-  verdict.checks.push({ name: `record_snapshot_${safe}`, ok: valid, detail: valid ? "valid snapshot" : `exit ${res.status}; ${problem}` });
+  if (valid) {
+    const outDir = join(runDir, "record-snapshots");
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, "pre-run.json"), text);
+  }
+  log.event("record_snapshot", { label: "pre-run", source: "hub", valid });
+  verdict.checks.push({ name: "record_snapshot_pre-run", ok: valid, detail: valid ? "Hub pre-run snapshot complete, matches baseline, fresh" : problem });
   return valid;
 }
 

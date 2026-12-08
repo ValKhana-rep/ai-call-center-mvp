@@ -15,14 +15,15 @@ variable), and offline output goes to `out-offline/` inside this folder (git-ign
 | Microphone | `lib/inject.mjs` (`micShim`) | One WAV per step. Chromium's `--use-file-for-fake-audio-capture` takes one file per launch and loops it, so a per-step WAV needs this Web Audio shim. Fake-media flags still supply the permission and device layer. |
 | Remote audio | `lib/inject.mjs` (`remoteRecorder`) | One MediaRecorder per `<audio>` in `#audio-sink`, started on `playing` (Phase 0 found capture before playback returns no tracks). |
 | Turn-taking | `run-call.mjs` | Before each utterance, waits until `#agent-state` shows `(listening)` for 800 ms. Parses `lk.agent.state` from the page text; the page's own code is not changed. |
-| Baseline | `run-call.mjs` + `lib/gate.mjs` + `lib/baseline.mjs` | Live mode resolves `ACC_VOICE_BASELINE` (the Q14 baseline snapshot) before anything else, then takes a `pre-run` record snapshot. The snapshot is accepted only if the program exits 0 and the file is complete: every required count is a non-negative integer, each name list has exactly `count` entries, and the counts equal the baseline. Anything else aborts before any reservation or token. |
-| Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting. The ledger path is recorded in `verdict.json` and `events.jsonl`. A fourth call is refused. |
+| Baseline | `run-call.mjs` + `lib/gate.mjs` + `lib/baseline.mjs` | Live mode resolves `ACC_VOICE_BASELINE` (the Q14 baseline snapshot) before anything else, then reads the pre-run record snapshot that the Hub wrote (`ACC_VOICE_PRERUN_SNAPSHOT`; this machine runs no snapshot program). The snapshot is accepted only if the file is complete and fresh (`taken_at` strictly less than 30 minutes old; a stamp up to 60 s ahead of this clock is allowed for skew, more is refused): every required count is a non-negative integer, each name list has exactly `count` entries, and the counts equal the baseline. Anything else aborts before any reservation or token. |
+| Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting, with a unique `reservation_id` and status `IN_PROGRESS`. An `IN_PROGRESS` entry blocks every other reservation (a second runner included) until `finalizeReservation` names that id and sets `DONE` or `FAILED-STOP`. A finalize that cannot be written leaves the entry `IN_PROGRESS` and writes a halt marker beside the ledger (`<ledger>.halt`); reservation refuses while that marker exists, and only the owner removes it. The ledger path is recorded in `verdict.json` and `events.jsonl`. A fourth call is refused. |
 | Token | `lib/mint.mjs` | `lk token create --join --room --identity --valid-for 15m --agent ai-receptionist --token-only`. Local JWT signing. The token goes straight into the page field and is never printed or written. |
 | Deadline | `run-call.mjs` | Hard limit per call, never above 180 s; the browser is closed 10 s after the limit. |
 | Network | `run-call.mjs` | Only `127.0.0.1:5173`, the pinned SDK URL (`livekit-client@2.24.1`, SRI in `caller.html`), and the LiveKit host in live mode. Everything else is aborted and counted by host. |
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
 | Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**. On a refusal the verdict is replaced by a fresh minimal report (`status: REFUSED_LEAK`, scenario, mode, and each file name with its rule); that report is scanned too, and the in-memory verdict is never written on this path. The run exits 3. |
-| Record snapshots | `run-call.mjs` + `scripts/acceptance/acc_voice_records.py` | Read-only counts and record names at `pre-run`, each `snapshot` step, and `post-hangup`. Runs only through `ACC_RECORD_SNAPSHOT_PROGRAM`. Every record query first checks the read-back identity. A name list that disagrees with its count is re-read once, then refused. |
+| Record snapshots (HUB) | `scripts/acceptance/acc_voice_records.py` on the Hub | Taken ON THE HUB with the read-back identity there; the read-back key never leaves the Hub and this machine runs no record program. The harness only checks the finished pre-run file named by `ACC_VOICE_PRERUN_SNAPSHOT` (complete, matches baseline, `taken_at` within 30 min). Post-hangup snapshot and record checks are Hub steps (RECORD-CHECKS-AND-CLEANUP.md). |
+| Stop rule | `lib/stoprules.mjs` + `lib/counter.mjs` | One rule registry (`STOP_RULE_NAMES`); the ledger's markable set is derived from it, so a rule the matcher can emit is always markable. The worker's redacted record carries `stop_reason=quota`, `rate_limit`, `permission`, `model_access` or `auth_invalid`, and that field is the primary signal. Text patterns cover the harness's own errors and SDK wordings only; local lines (`Errno`, a local model, the VAD, `process exited with code`) never match them. A WebSocket 1008, `API key not valid` or `reported as leaked` is `auth_invalid`. The worker log is tailed from its END when the harness starts, so earlier lines never count. The tail tracks the file's identity (device, inode, birth time): a replaced file is read again from its first byte, a truncated one likewise, and the log is drained to EOF after browser teardown. If the log cannot be read to its end (for example it was removed), log coverage is not established: the reservation is held `IN_PROGRESS` behind a halt marker and is never finalized as `DONE`. The HTTP status patterns (`http_403`, `http_429`) apply only to a line that names a Google / Gemini host or names no host; a backend (ACC/Frappe) 403 or 429 line is never a provider stop. A worker record for a rejected WebSocket handshake carries its HTTP status (403 permission, 404 model access, 429 rate limit). A stop rule marks the reservation `FAILED-STOP` by its reservation id; the call stays counted and the ledger refuses further reservations. Only the rule id is written to the transcript, events and verdict. The process exits `2` on `FAILED-STOP`, `4` when the ledger could not be finalized (the console prints `LEDGER NOT FINALIZED – operator action required`; this takes precedence over the leak refusal, which is still reported), `3` for the leak refusal alone, and `1` for `FAIL`. |
 | Session lookup | `scripts/acceptance/acc_voice_records.py resolve-session` | Read-only. Maps the room name in `events.jsonl` (`token_claims.room`) to its `AI Session` (`external_session_ref`) and that session's `AI Operation` rows (`session_id`, with target doctype and name). Exactly one session must match. Not run by the harness; see the runbook, section 2.1. |
 
 Not done, on purpose:
@@ -55,8 +56,8 @@ Each `speak` step is gated on the agent state and its WAV hash. Live runs refuse
 | `ACC_VOICE_BASELINE` | environment variable | Absolute path to the Q14 baseline: a snapshot JSON (`counts` and `names`, as `acc_voice_records.py snapshot` writes) recorded for this run. The pre-run counts must equal its counts. |
 | `--run-root` or `ACC_VOICE_RUN_ROOT` | flag or variable | Absolute folder for evidence bundles. |
 | `--keys-file` or `ACC_VOICE_ENV_FILE` | flag or variable | Absolute path to the agent env file holding the LiveKit names. |
-| `ACC_RECORD_SNAPSHOT_PROGRAM` | variable | The read-only checker to run for the baseline and each snapshot. Without it a live run aborts. |
-| `ACC_RECORD_SNAPSHOT_ARGS` / `ACC_RECORD_ENV_FILE` | variables | Optional: JSON argv prefix for the program, and the read-back env file. |
+| `ACC_VOICE_PRERUN_SNAPSHOT` | environment variable | Absolute path to the pre-run record snapshot JSON written ON THE HUB just before the call (copied to this machine; it holds counts and names, no key). Must match the baseline and carry `taken_at` within 30 minutes. |
+| `ACC_WORKER_LOG` | environment variable | Absolute path to the worker log the stop rule watches. It must be an existing, readable regular file; the harness refuses otherwise before the keys load and before any reservation. Use a fresh file for each run (see Worker log on OMEN). |
 | `ACC_CHROME_PATH` | variable | Optional Chromium path (defaults to the Playwright build under `%LOCALAPPDATA%`). |
 
 `--keys-file` is used instead of `--env-file` because Node 24 consumes `--env-file` itself and would
@@ -65,7 +66,7 @@ load that file into `process.env`, where the browser would inherit it.
 ## Preconditions for a live call (none met in prep)
 
 1. Owner confirmations listed in `Phase 1 prep report`, section "Owner confirmations".
-2. `step09_booking_request.wav` regenerated from the call 2 run params (done; hash in the manifest).
+2. `step09_booking_request.wav` regenerated from the call 2 run params and bound to them (`run_params_sha256` in the manifest). **Not done:** the committed WAV is a placeholder, so the live gate refuses it until it is regenerated (see the next section).
 3. The worker running from the same `agent` SHA as the rest of the run.
 4. Free-tier availability and billing settings confirmed (owner).
 5. Read-back credentials available to the snapshot program through `request_secret` (not in a file
@@ -79,6 +80,16 @@ load that file into `process.env`, where the browser would inherit it.
 7. `ACC_VOICE_BASELINE` names the Q14 baseline snapshot for this run, and the pre-run snapshot matches it.
 
 ## Regenerate the step 9 WAV (from run params)
+
+**Regenerate at run time, for the actual call date (no fixed date is set; calls 2 and 3 run back to back when everything is ready).** The single offline command is below; it reads `wavs/run-params-call2.json` and needs no network or paid service:
+
+```powershell
+# 1. Set "weekday_date" in agent\tests\voice\wavs\run-params-call2.json to the actual call date (Mon-Fri, within 14 days ahead of today).
+# 2. Regenerate step 9 and update its manifest entry (single command). -UpdateManifest records run_params_sha256 (the hash of the run-params file) and clears the placeholder; the live gate refuses the WAV if that file changes afterwards:
+powershell -NoProfile -ExecutionPolicy Bypass -File agent\tests\voice\wavs\gen_wavs.ps1 -RunParams agent\tests\voice\wavs\run-params-call2.json -Names step09_booking_request.wav -UpdateManifest
+# 3. Check: npm test (the step 9 test reads the date from the run params)
+```
+
 
 The weekday is chosen on the session day (runbook Q14) and recorded in the run manifest. Write a
 run-params file from it, then regenerate, from the repository root:
@@ -97,6 +108,9 @@ edited in place (step 9 entry only). Check `git diff` after any regeneration and
 the regenerated entry.
 
 ## Worker start (Phase 1, not started in prep)
+
+The worker's log file for `ACC_WORKER_LOG` (fresh for each run, on OMEN) is set up as in "Worker log on OMEN" below.
+
 
 From the `agent` folder on the worker host, with the repository venv:
 
@@ -119,14 +133,39 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 
 ```powershell
 npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 36 hermetic unit tests
+npm test                                                   # 76 hermetic unit tests
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
 node mint-token.mjs --dry-run --keys-file <absolute path>  # claims only; token discarded
 node run-call.mjs --check-only --scenario scenarios\call1.yaml
 node run-call.mjs --offline --scenario scenarios\call1.yaml   # no connect, no reservation; out-offline\
-node run-call.mjs --scenario scenarios\call1.yaml --keys-file <abs> --run-root <abs>   # LIVE: one call
+# LIVE: one call. Every value is an absolute path; none has a default. The Hub writes the pre-run
+# snapshot just before the call; ACC_WORKER_LOG is the worker log the stop rule watches.
+$env:ACC_VOICE_CALL_COUNTER = "<abs path to the existing campaign ledger>"
+$env:ACC_VOICE_BASELINE = "<abs path to the Q14 baseline snapshot>"
+$env:ACC_VOICE_PRERUN_SNAPSHOT = "<abs path to the pre-run snapshot copied from the Hub>"
+$env:ACC_WORKER_LOG = "<abs path to the worker log>"
+node run-call.mjs --scenario scenarios\call1.yaml --keys-file <abs> --run-root <abs>
 ```
+
+## Worker log on OMEN (a fresh file per run)
+
+The worker runs on this Windows machine (OMEN, `C:\acc\agent-demo`). The stop rule reads the worker's
+log file, so the worker's output must go to a file that is new for each run. Start the worker in its own
+window, before the harness:
+
+```powershell
+$env:PYTHONUTF8 = "1"                                     # the log is UTF-8, which the harness decodes
+$log = "C:\acc\logs\worker-call2-20261209-090000.log"    # a new name for every run; never reuse one
+New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
+New-Item -ItemType File -Path $log | Out-Null             # the file must exist before the harness starts
+Set-Location C:\acc\agent-demo\agent
+$env:PYTHONPATH = "src"
+cmd /c "uv run python -m receptionist.agent dev >> `"$log`" 2>&1"   # keep this window open for the run
+```
+
+In the harness shell set `$env:ACC_WORKER_LOG = "<the same $log>"`. The harness tails the file from its
+current end, so lines written before the run never count. Do not reuse a log from an earlier run.
 
 ## Environment and secrets
 
@@ -141,13 +180,21 @@ node run-call.mjs --scenario scenarios\call1.yaml --keys-file <abs> --run-root <
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs` (36 tests): env parsing, redaction and the leak check, leak
+`npm test` runs `test/unit.test.mjs` (87 tests): env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
 the baseline file, the baseline gate order, the DEBUG and NODE_DEBUG refusals at each entry point,
-the live-mode refusals, token claim decoding, scenario validation, the call plan, the WAV reader and
-the placeholder flag. No network, browser or site is used.
+the live-mode refusals, token claim decoding, scenario validation, the call plan, the WAV reader, the
+placeholder flag and the run_params binding of the regenerated step 9 WAV, the stop rules (realistic SDK lines,
+the worker `stop_reason` field, provider fixtures, local-line exclusions, benign negatives, case, the full-text
+scan), the one rule registry (every rule persists FAILED-STOP, refuses the next reservation and exits 2), the
+in-progress reservation and finalize-by-id, the halt marker, the settle rule (DONE only with log coverage), the
+operator exit codes (the ledger failure takes precedence over the leak refusal), the worker log tail (history
+ignored, a late 429 caught by the drain, multi-byte split reads, an unreadable path refused, a file replaced by a
+larger one or removed), the provider scoping of HTTP status lines, the rejected-handshake records, the reason-only
+report, the booking window of the step 9 WAV (1 to 14 days ahead, in the harness zone), and the strict pre-run
+freshness. No network, browser or site is used.
 
 ## Known limits (Phase 1 gaps)
 
@@ -156,3 +203,24 @@ call log is written at worker shutdown (timing depends on the LiveKit room depar
 egress is limited by Playwright for HTTP and WebSocket only. WebRTC UDP is not covered by the
 harness and needs an OS firewall rule on the worker host. A lock left by a crashed run blocks
 further calls until the operator confirms the ledger and removes the `.lock` file by hand.
+
+Worker log coverage has its own limits. The stop watcher proves coverage only while the worker log is the same
+file it started tailing: the same device, inode and birth time, no truncation, and the bytes it already read (from
+4 KiB before the run's start onward) still match. The worker log must not be rotated during a call, and it must not be
+truncated during one either. A rotation or truncation cannot be read to its end, so coverage is not established:
+the reservation stays IN_PROGRESS behind a halt marker (never DONE). Any rotation holds the campaign. A rewrite that reproduces the already-read bytes exactly cannot be told apart from an append, so the
+no-rotation rule is the control for that case. A browser that does not close within 10 seconds also holds the
+reservation, because the worker log is drained only after the browser has closed.
+
+## Clearing a halted or stuck campaign (operator)
+
+A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize writes `<ledger>.halt`; either one refuses every further reservation. Nothing clears them automatically.
+
+1. Do not start another call. Collect the run directory (`verdict.json`, `events.jsonl`) and note the reservation id from the ledger entry.
+2. Every reservation counts toward the cap of 3, whatever its outcome. The cap is never reset.
+3. Edit the ledger by hand. Set that entry's `status` to one of the two statuses the harness writes:
+   - `FAILED-STOP`, with `stop_rule` set to the rule the run reported, when a stop rule fired (or when the worker log shows a stop line, if the run could not read the log to its end);
+   - `DONE`, when no stop rule fired and the call otherwise ran to its end. Any `FAIL` verdict stays in the run folder's `verdict.json`.
+   Keep the entry in the history, and record the reason and your name in its `note`.
+4. Delete `<ledger>.halt` only after step 3, and only if the ledger now shows no `IN_PROGRESS` entry.
+5. Record the action in the run's evidence folder.

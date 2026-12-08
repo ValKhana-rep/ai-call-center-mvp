@@ -1,0 +1,301 @@
+// Stop rules for live runs. A quota, rate-limit (HTTP 429 / RESOURCE_EXHAUSTED), permission, model-access
+// or invalid-key failure in the worker log (or in the harness's own error text) ends the run at once. The run
+// then marks its reserved call FAILED-STOP in the ledger, does not retry, and never falls back to another or
+// a paid model. Only the fixed rule name is reported; the matching line is never echoed (it may hold a URL,
+// a key fragment or a model name the operator did not intend to publish).
+//
+// One registry: every rule that can be emitted is named here, and lib/counter.mjs derives its markable set
+// from STOP_RULE_NAMES. A rule that is not markable cannot be emitted (the tests check both directions).
+import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
+
+// The worker writes `stop_reason=<category>` in its redacted record (agent/src/receptionist/log_redaction.py),
+// derived from the provider exception before its details are dropped. That field is the primary signal.
+export const STOP_REASON_RULES = Object.freeze({
+  quota: "quota",
+  rate_limit: "rate_limit",
+  permission: "permission_denied",
+  model_access: "model_access",
+  auth_invalid: "auth_invalid",
+});
+
+// Text patterns: for the harness's own errors and SDK wordings only. Every pattern is case-insensitive and
+// needs a failure word, so a successful line that only names a model or a quota does not stop the run.
+// The HTTP status patterns (http_429, http_403) are provider stops only on a line that names a Google / Gemini
+// HOST, or on a line that names no URL at all (the SDK's own wording, e.g. "429 Too Many Requests from the
+// realtime endpoint"). When a line names a URL, only each URL's hostname is tested: a path or query that says
+// "gemini" on the ACC backend (http://frappe.internal/api/resource/gemini) is never a provider stop. A URL that
+// cannot be parsed counts as a provider stop (fail closed).
+export const PROVIDER_HOST_RE = /googleapis\.com|\bgenerativelanguage\b|\bgemini\b|google[._]genai/i;
+const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s'"]+/gi;
+const providerScope = (line) => {
+  const urls = line.match(URL_RE);
+  if (!urls) return true;
+  return urls.some((url) => {
+    let host;
+    try { host = new URL(url).hostname; } catch { return true; }
+    return PROVIDER_HOST_RE.test(host);
+  });
+};
+
+export const STOP_PATTERNS = [
+  {
+    rule: "http_429",
+    providerOnly: true,
+    re: /\b(?:http|status|status_code|code|error)\W{0,3}429\b|\bHTTP\/\d(?:\.\d)?\s+429\b|\b429\b\s*(?:too many|resource|rate|quota)|too many requests/i,
+  },
+  { rule: "resource_exhausted", re: /resource[ _]?exhausted/i },
+  {
+    rule: "quota",
+    re: /quota[ _]?exceeded|\bquota\b[^\n]{0,120}\bexceeded\b|\bexceeded\b[^\n]{0,120}\bquota\b/i,
+  },
+  {
+    rule: "rate_limit",
+    re: /rate[ _-]?limit(?:ed|[ _]?exceeded|[ _]?error|[ _]?reached)\b|\brate[ _-]?limits?\b[^\n]{0,80}\b(?:exceeded|reached|hit)\b/i,
+  },
+  { rule: "permission_denied", re: /permission[ _]?denied/i },
+  {
+    rule: "http_403",
+    providerOnly: true,
+    re: /\b(?:http|status|status_code|code)\W{0,3}403\b|\b403\b\s+(?:forbidden|permission|denied|access)/i,
+  },
+  {
+    rule: "model_access",
+    re: new RegExp([
+      // "model ... not found / not supported / access denied", and the reverse order.
+      String.raw`\bmodel\b[^\n]{0,120}\b(?:not found|not supported|not available|unavailable|access denied|permission denied|no access)\b`,
+      String.raw`\b(?:not found|access denied|permission denied|no access)\b[^\n]{0,120}\bmodel\b`,
+      // Google GenAI: "models/gemini-x is not found for API version ...".
+      String.raw`\bmodels\/[^\s'"]+\s+is not found`,
+      String.raw`\bmodel\s+not\s+found\b`,
+      // Google GenAI: "... is not supported for bidiGenerateContent" or "generateContent".
+      String.raw`\bis not supported for\b[^\n]{0,40}generate ?content`,
+      // A NOT_FOUND status that names a model.
+      String.raw`\bNOT_FOUND\b[^\n]{0,200}\bmodels?\b|\bmodels?\b[^\n]{0,200}\bNOT_FOUND\b`,
+      String.raw`\bdoes not have access\b`,
+      // A bare 404 on the Gemini model handshake (the realtime connect), not on any other endpoint.
+      String.raw`\b(?:handshake|bidiGenerateContent)\b[^\n]{0,120}\b404\b`,
+      String.raw`\b404\b[^\n]{0,120}\b(?:handshake|bidiGenerateContent)\b`,
+    ].join("|"), "i"),
+  },
+  {
+    // A WebSocket close 1008 (policy violation) or a key the provider refuses. Never a quota or model rule.
+    rule: "auth_invalid",
+    re: new RegExp([
+      String.raw`\b(?:close|closed|code)\W{0,3}1008\b`,
+      String.raw`\b1008\b[^\n]{0,60}\b(?:policy violation|api key|leaked)\b`,
+      String.raw`\bapi[ _]?key[ _]?(?:not valid|invalid)\b`,
+      String.raw`\breported as leaked\b`,
+      String.raw`\bAPI_KEY_INVALID\b`,
+      String.raw`\bUNAUTHENTICATED\b`,
+    ].join("|"), "i"),
+  },
+];
+
+// Every rule name that can be emitted, from the text patterns and from the worker's stop_reason values.
+// lib/counter.mjs builds its markable set from this list, so the two cannot drift apart.
+export const STOP_RULE_NAMES = Object.freeze([
+  ...new Set([...STOP_PATTERNS.map((p) => p.rule), ...Object.values(STOP_REASON_RULES)]),
+]);
+
+// Local lines that look like provider failures but are not: file errors, local models and the VAD, and an
+// exit status. They never stop the run through a text pattern (a worker stop_reason still counts).
+const LOCAL_EXCLUSIONS = /\bErrno\b|model not found in cache|turn detector|silero|\bVAD\b|process exited with code/i;
+const STOP_REASON_FIELD = /\bstop_reason=([a-z_]+)\b/;
+
+// Returns the rule name for one line of text, or null. Never returns the line itself.
+export function stopRuleForLine(line) {
+  const field = STOP_REASON_FIELD.exec(line);
+  if (field && Object.hasOwn(STOP_REASON_RULES, field[1])) return STOP_REASON_RULES[field[1]];
+  if (LOCAL_EXCLUSIONS.test(line)) return null;
+  for (const p of STOP_PATTERNS) {
+    if (p.providerOnly && !providerScope(line)) continue;
+    if (p.re.test(line)) return p.rule;
+  }
+  return null;
+}
+
+// The process exit code for a finished run status. FAILED-STOP (a stop rule fired) exits 2, FAIL exits 1,
+// and every other status exits 0. A stop is not an ordinary failure, so the two do not share a code.
+export function exitCodeForStatus(status) {
+  if (status === "FAILED-STOP") return 2;
+  return status === "FAIL" ? 1 : 0;
+}
+
+// Scans text line by line. Returns the first rule that matches, or null.
+export function scanText(text) {
+  for (const line of String(text).split(/\r?\n/)) {
+    const rule = stopRuleForLine(line);
+    if (rule) return rule;
+  }
+  return null;
+}
+
+// Incremental matcher. feed(chunk) takes new text, holds an unfinished last line until its newline
+// arrives, and calls onStop(rule) once, on the first matching line. After a stop it ignores input.
+export function createStopWatcher(onStop) {
+  let pending = "";
+  let stopped = null;
+  return {
+    feed(chunk) {
+      if (stopped) return stopped;
+      pending += String(chunk);
+      const lines = pending.split(/\r?\n/);
+      pending = lines.pop();
+      for (const line of lines) {
+        const rule = stopRuleForLine(line);
+        if (rule) { stopped = rule; onStop(rule); return rule; }
+      }
+      // Only complete lines are matched here; an unfinished line waits for its newline (or flush()).
+      return null;
+    },
+    flush() {
+      if (stopped || !pending) return stopped;
+      const rule = stopRuleForLine(pending);
+      pending = "";
+      if (rule) { stopped = rule; onStop(rule); }
+      return stopped;
+    },
+    get stopped() { return stopped; },
+  };
+}
+
+// Tails the worker log. Fail closed at creation: the path must be an existing, readable regular file, or
+// the run refuses before any reservation. Tailing starts at the CURRENT end of file, so historical lines
+// never count. If the file ends mid-line, the unfinished historical line is dropped up to its newline.
+//
+// Coverage (continuity). Every read goes through an open handle. The tail keeps the file's (dev, ino, birthtime),
+// the offset it has consumed, and a SHA-256 of the bytes it consumed since its start, together with the
+// ANCHOR_BYTES before its start. Each read re-checks them. Coverage stays established only while all of this
+// still holds. When it does not, the tail sets `continuous` to false for the rest of the run: a replaced file
+// (new identity), a truncated one (size below the offset), or a file whose consumed bytes no longer match
+// (truncated and regrown past the offset). The unread bytes of the old content can no longer be read, so the run
+// cannot prove it saw every stop line. The tail still reads the new content from byte 0 and matches it for stop
+// lines, but drain() then reports complete: false, and the caller holds the reservation (never DONE).
+// Known limit: a rewrite that reproduces the consumed bytes exactly is not distinguishable from an append, so the
+// worker log must not be rotated or truncated during a call (any rotation holds the campaign; see the README).
+//
+// poll() runs on a timer; drain() reads every byte up to EOF and flushes the last line before the verdict is
+// sealed. Bytes are decoded with StringDecoder, so a multi-byte character split across reads survives.
+export function assertReadableLogFile(path) {
+  let st;
+  try {
+    st = statSync(path);
+    closeSync(openSync(path, "r"));
+  } catch {
+    throw new Error("ACC_WORKER_LOG is not a readable file; refusing to reserve a call");
+  }
+  if (!st.isFile()) throw new Error("ACC_WORKER_LOG is not a regular file; refusing to reserve a call");
+  return st;
+}
+
+const identityOf = (st) => `${st.dev}:${st.ino}:${st.birthtimeMs}`;
+// The bytes before the tail's start that are part of its continuity proof (a rewrite there is detected too).
+const ANCHOR_BYTES = 4096;
+
+// Feeds sha256 input for bytes [start, end) of an open file into `hash`. A short read throws (fail closed).
+function hashRange(fd, start, end, hash) {
+  const buf = Buffer.alloc(Math.max(1, Math.min(65536, end - start)));
+  for (let pos = start; pos < end;) {
+    const n = readSync(fd, buf, 0, Math.min(buf.length, end - pos), pos);
+    if (n <= 0) throw new Error("short read");
+    hash.update(buf.subarray(0, n));
+    pos += n;
+  }
+  return hash;
+}
+
+export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 65536 } = {}) {
+  assertReadableLogFile(path); // fail closed first: a missing or non-regular log refuses the run
+
+  let identity = null;
+  let offset = 0; // bytes of the current file consumed (seeded to the file's end at start)
+  let anchor = 0; // first byte covered by `digest`
+  let digest = createHash("sha256"); // covers [anchor, offset): the continuity proof
+  let continuous = true; // sticky: once lost, coverage is not established for the rest of the run
+  let skipPartial = false;
+  let decoder = new StringDecoder("utf8");
+
+  // Seed the tail at the current end of the file the handle names (history is never counted).
+  {
+    const fd = openSync(path, "r");
+    try {
+      const st = fstatSync(fd);
+      identity = identityOf(st);
+      offset = st.size;
+      anchor = Math.max(0, st.size - ANCHOR_BYTES);
+      hashRange(fd, anchor, offset, digest);
+      if (st.size > 0) {
+        const last = Buffer.alloc(1);
+        readSync(fd, last, 0, 1, st.size - 1);
+        skipPartial = last[0] !== 0x0a;
+      }
+    } finally { closeSync(fd); }
+  }
+
+  // The file changed under the tail: end the old line, and read the new content from byte 0.
+  const restart = (id) => {
+    watcher.feed(decoder.end() + "\n");
+    decoder = new StringDecoder("utf8");
+    identity = id;
+    offset = 0;
+    anchor = 0;
+    digest = createHash("sha256");
+    skipPartial = false;
+  };
+
+  // Reads from the saved offset up to the size of the file the handle names. Throws when the file cannot be
+  // opened or read; the caller decides what that means (poll retries, drain reports coverage as not established).
+  const readTo = () => {
+    const fd = openSync(path, "r");
+    try {
+      const st = fstatSync(fd);
+      const id = identityOf(st);
+      if (id !== identity || st.size < offset) {
+        continuous = false; // replaced, or truncated below what was read: the old unread bytes are gone
+        restart(id);
+      } else if (offset > anchor && hashRange(fd, anchor, offset, createHash("sha256")).digest("hex") !== digest.copy().digest("hex")) {
+        continuous = false; // same file, but bytes already consumed were rewritten (truncated and regrown)
+        restart(id);
+      }
+      while (offset < st.size) {
+        const buf = Buffer.alloc(Math.min(chunkBytes, st.size - offset));
+        const n = readSync(fd, buf, 0, buf.length, offset);
+        if (n <= 0) throw new Error("short read");
+        offset += n;
+        digest.update(buf.subarray(0, n));
+        let text = decoder.write(buf.subarray(0, n));
+        if (skipPartial) {
+          const nl = text.indexOf("\n");
+          if (nl < 0) continue;
+          text = text.slice(nl + 1);
+          skipPartial = false;
+        }
+        watcher.feed(text);
+      }
+    } finally { closeSync(fd); }
+  };
+
+  let readFailures = 0;
+  const poll = () => {
+    try { readTo(); } catch { readFailures++; } // transient (briefly locked, rotating): the next tick retries
+  };
+  const timer = setInterval(poll, intervalMs);
+  timer.unref?.();
+
+  return {
+    // Shutdown: stop polling, read every byte up to EOF, then decide the unfinished last line.
+    // Returns { complete, stopped, readFailures }. complete is false when the file could not be read to its
+    // end (removed, unreadable, or never reached) or its continuity was lost (replaced, truncated, rewritten):
+    // log coverage is then NOT established.
+    drain() {
+      clearInterval(timer);
+      let complete = true;
+      try { readTo(); } catch { complete = false; }
+      try { watcher.feed(decoder.end()); } catch { complete = false; }
+      watcher.flush();
+      return { complete: complete && continuous, stopped: watcher.stopped, readFailures };
+    },
+  };
+}

@@ -400,6 +400,8 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         "counts": snap["counts"],
         "names": snap["names"],
         "contact": "synthetic",
+        # Harness pre-run freshness check: the snapshot must be taken just before the call.
+        "taken_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

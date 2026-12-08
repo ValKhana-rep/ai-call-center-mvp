@@ -65,9 +65,9 @@
       "sample_rate": 16000,
       "channels": 1,
       "bits": 16,
-      "note": "Step 9 slot request. Date from run-params:run-params-call2.json (weekday_date 2026-12-09, Wednesday; expected first slot 09:00, to-confirm live). Regenerated from run params.",
+      "note": "PLACEHOLDER (dated 2026-12-09 from the Phase 0 run params, not bound to the actual call date). The live gate refuses this entry. Regenerate with gen_wavs.ps1 -UpdateManifest, which records run_params_sha256 (harness README, Regenerate the step 9 WAV).",
       "sha256": "9c5d29674e2c851d89bae9b9e1a47edcd7766c60a6b1bce96de0a6c7dc1bf216",
-      "placeholder": false,
+      "placeholder": true,
       "date_source": "run-params:run-params-call2.json"
     },
     {
