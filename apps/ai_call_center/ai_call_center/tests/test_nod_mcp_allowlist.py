@@ -194,6 +194,11 @@ class NodMcpCase(ManagementTestCase):
 	def no_rows(self, corr: str) -> None:
 		self.assertEqual(self.residue.audit_by_correlation(corr), [])
 
+	def no_refusal_row(self, corr: str) -> None:
+		self.assertFalse(
+			[r for r in self.residue.audit_by_correlation(corr) if r.action == "mcp_tool_refused"]
+		)
+
 	def proposals_of(self, user: str) -> int:
 		frappe.db.rollback()
 		return frappe.db.count("AI Management Proposal", {"principal_id": user})
@@ -848,12 +853,15 @@ class TestReports(NodMcpCase):
 		self.assertIn('"report": "AI Operations KPIs"', row.details)
 
 	def test_manager_report_with_allowed_filters_passes_the_gate(self) -> None:
-		"""NB-1/O-N4: an authorized report run is a success (200, no isError) and writes no refusal row."""
+		"""NB-1/O-N4: an authorized report run is a success (200, no isError) and writes no refusal row. X-08: its one
+		success row is the read's (row count only for an aggregate MIS report)."""
 		manager = self.residue.user("kpi-mgr", [MANAGER], keys=False)
 		response, corr = self.report(manager, "AI Operations KPIs", {"from_date": "2026-12-01"})
 		self.assertEqual(response.status, 200, response.body)
 		self.assertFalse(response.body["result"].get("isError"), response.body)
-		self.no_rows(corr)
+		self.assertEqual(self.residue.audit_by_correlation(corr)[0].reason, "nod_read")
+		self.assertEqual(len(self.residue.audit_by_correlation(corr)), 1)
+		self.no_refusal_row(corr)
 
 	def test_supervisor_reads_the_team_queue_for_its_own_team(self) -> None:
 		"""O-N4: the own-team AI Team Queue is an authorized success for the supervisor (the control for E2E-17)."""
@@ -866,7 +874,12 @@ class TestReports(NodMcpCase):
 		self.assertEqual(response.status, 200, response.body)
 		self.assertFalse(response.body["result"].get("isError"), response.body)
 		self.assertIn(ticket, json.dumps(response.body))  # the supervisor's own-team ticket is in the queue
-		self.no_rows(corr)
+		# X-08: one success row names the ticket the queue returned (the id, never its subject).
+		rows = self.residue.audit_by_correlation(corr)
+		self.assertEqual(len(rows), 1, rows)
+		self.assertEqual(rows[0].outcome, "success")
+		self.assertEqual(json.loads(rows[0].details)["ticket_ids"], [ticket])
+		self.no_refusal_row(corr)
 
 	def test_filter_allowlist_refuses_everything_else(self) -> None:
 		supervisor = self.manager("filters")

@@ -19,12 +19,13 @@ from typing import Any
 from frappe import _
 from frappe.utils import escape_html
 
-from ai_call_center import mis
+from ai_call_center import mis, nod_read_audit
 
 
 def execute(filters: dict[str, Any] | None = None) -> tuple[list, list, str]:
 	mis.require_management_role()
 	rows, context = mis.staffing(dict(filters or {}))
+	nod_read_audit.note_read(row_count=len(rows))  # X-08: an aggregate report records its row count only
 	return columns(), rows, message(context)
 
 

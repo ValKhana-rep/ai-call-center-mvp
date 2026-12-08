@@ -22,7 +22,7 @@ import frappe
 from frappe import _
 from frappe.utils import escape_html, now_datetime
 
-from ai_call_center import nod_access
+from ai_call_center import nod_access, nod_read_audit
 from ai_call_center.api.management_read import require_record_reader
 
 STATUS_CATEGORIES = ("Open", "Paused", "Resolved")
@@ -137,6 +137,8 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 def execute(filters: dict[str, Any] | None = None) -> tuple[list, list, str]:
 	user = require_caller()
 	rows, context = queue_rows(user, dict(filters or {}))
+	# X-08: the audit row names the tickets this queue returned (the rows the response carries), never their values.
+	nod_read_audit.note_read(row_count=len(rows), ticket_ids=[str(r["ticket"]) for r in rows])
 	return columns(context["fields"]), rows, message(context)
 
 
