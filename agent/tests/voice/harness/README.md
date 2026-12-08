@@ -71,6 +71,7 @@ Each `speak` step is gated on the agent state and its WAV hash. Live runs refuse
 | `--keys-file` or `ACC_VOICE_ENV_FILE` | flag or variable | Absolute path to the agent env file holding the LiveKit names. |
 | `ACC_VOICE_PRERUN_SNAPSHOT` | environment variable | Absolute path to the pre-run record snapshot JSON written ON THE HUB just before the call (copied to this machine; it holds counts and names, no key). Must match the baseline and carry `taken_at` within 30 minutes. |
 | `ACC_WORKER_LOG` | environment variable | Absolute path to the worker log the stop rule watches. It must be an existing, readable regular file; the harness refuses otherwise before the keys load and before any reservation. Use a fresh file for each run (see Worker log on OMEN). |
+| `ACC_VOICE_RUN_ID` | environment variable | One run name (1-140 characters: letters, digits, dot, underscore, hyphen), required in live mode. The Hub pre-run snapshot and timeline take the same value as `--run-id`; a snapshot or capture bound to another run is refused. |
 | `ACC_SITE_CLOCK_URL` | environment variable | Absolute http or https URL of the site, used only for the clock offset: one HEAD request before the reservation (start sample) and one after hangup (end sample). Only the `Date` header is read. Missing or unreachable: the run refuses before any reservation (start) or is marked FAIL (end). The URL is never printed. |
 | `ACC_CHROME_PATH` | variable | Optional Chromium path (defaults to the Playwright build under `%LOCALAPPDATA%`). |
 
@@ -195,7 +196,7 @@ current end, so lines written before the run never count. Do not reuse a log fro
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs` (106 tests, including the ordering-proof tests): env parsing, redaction and the leak check, leak
+`npm test` runs `test/unit.test.mjs` (108 tests, including the ordering-proof tests): env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
@@ -236,33 +237,54 @@ evidence; the Hub checks it.
 - `ordering-dry-run.mjs` writes a capture from a synthetic timeline with no browser, no network, no
   token and no ledger. It imports no Playwright and never calls `fetch`.
 
-**Hub (`scripts/acceptance/acc_voice_records.py`, read-only):**
+**Hub (`scripts/acceptance/acc_voice_records.py`, read-only except the snapshot files it writes):**
 
-1. `timeline --label post-hangup --out <run>/record-snapshots/post-hangup.json` (on the Hub, with the read-back
-   identity). It writes the counts and names plus creation and modification times, the AI Confirmation
-   state and `confirmed_at`, and the Deleted Document rows for counted doctypes. It refuses to write if a
-   listing disagrees with the counts (a row created during the read).
-2. `ordering --run-dir <run> --call call2|call3` (pure: no site, no key; it can run on any machine that has
-   the folder). It writes `records-ordering.json` and exits 0 only for PASS.
-3. `ordering-dry-run --out <folder>` runs 20 synthetic cases (call 2 and call 3, pass and every fail mode)
-   through the same command path. Each must give its expected status.
+0. The run id is `ACC_VOICE_RUN_ID` (required in live mode, checked before any reservation). The pre-run
+   snapshot, the timeline and `check-call` all take the same `--run-id`. A capture or snapshot bound to another run
+   fails.
+1. `snapshot --label pre-run --run-id <id> --out <run>/record-snapshots/pre-run.json` before the call (section 2.2
+   of RECORD-CHECKS-AND-CLEANUP.md). The harness refuses it unless it is fresh, matches the baseline and is bound to
+   this run.
+2. `timeline --label post-hangup --run-id <id> --out <run>/record-snapshots/post-hangup.json` after hangup. It writes
+   the counts and names plus creation and modification times, the AI Confirmation state, `confirmed_at`, `consumed_at`
+   and `consumed_by_operation`, the AI Operation links, and the Deleted Document rows for counted doctypes. It refuses
+   to write if a listing disagrees with the counts (a row created during the read).
+3. `check-call --run-dir <run> --call call2|call3 --run-id <id> --expect ...` (Hub). The one entry point for calls 2
+   and 3: the ordering proof and the record count and attribution rules, from those two snapshots only. It writes
+   `records-ordering.json` and `records-check-call.json`. It exits 0 only for PASS; exit 4 is PASS without an attributed
+   name and does not count.
+4. `ordering --run-dir <run> --call call2|call3 --run-id <id>` runs the proof alone (pure: no site, no key).
+5. `ordering-dry-run --out <folder>` runs 40 synthetic cases through `check-call --dry-run` (call 2 and call 3, pass and
+   every fail mode). Each must give its expected status and exit code.
 
-**Rules.** The **server anchor** is the one `AI Confirmation` row in the window with `status = confirmed`
-and `confirmed_at` set. Server times are compared exactly with each other (same clock; a same-second tie is
-allowed). Harness times are offset-corrected and must clear T to count. The rules are:
+**Clock (recomputed by the checker).** The checker rebuilds each sample's offset, round trip and uncertainty from the raw
+evidence: `t_send_ms`, `t_recv_ms` and `date_header`. It never reads the harness's own `offset_ms`. A Date header that is
+missing or unparseable fails. A round trip above 1 s fails (the harness refuses such a start sample before the
+reservation). The drift between the two samples must be at most T. For each comparison the band is
+`max(T, worst uncertainty + drift)`, with the worst sample's uncertainty (500 ms Date granularity plus RTT/2), never an
+average. A harness-against-server ordering inside the band is INCONCLUSIVE, which fails.
 
-- Call 2: offset established; the gap is at least 9 s; the anchor is one row at most; the anchor is after
-  the spoken yes by more than T; exactly one Appointment, one Event linked to it (`calendar_event`), and one TP
-  Call Log are created in the window; none is created before the anchor; step 13 is after the anchor; no Deleted
-  Document for a counted doctype in the window; rows new since the pre-run snapshot are exactly the in-window
-  creations.
-- Call 3: offset established; no Appointment, Event, AI Confirmation or AI Handoff Grant is created in the
-  window (the stricter reading: the after-step-19 snapshot must show none, and none may be created before
-  step 19); exactly one TP Call Log in the window; no Deleted Document for a counted doctype; the same
-  new-names rule.
-- Both: pre-run and post-hangup snapshots present and usable; pre-run taken before post-hangup.
+**Rules.** The **server anchor** is the one `AI Confirmation` row in the window with status `confirmed` or `consumed`
+and `confirmed_at` set. It must be `consumed` by an `AI Operation` of the same session that targets the Appointment in
+the window. Server times are compared exactly with each other (same clock; a same-second tie is allowed). Harness times
+are offset-corrected and must clear the band to count.
 
-**FAIL, not INCONCLUSIVE:** a harness-against-server result inside T is INCONCLUSIVE and counts as FAIL.
+- Capture and snapshots: live capture (a dry run only with `--dry-run`); scenario equals the call; markers exist and
+  strictly increase (call 2: run start, yes, Confirm click, step 13, hangup, run end; call 3: run start, step 19,
+  hangup, run end); the capture, pre-run and post-hangup all carry the run id; the pre-run snapshot is not after the run
+  started, and the post-hangup timeline is not before the hangup (beyond the band); pre-run before post-hangup.
+- Call 2: the gap is at least 9 s; at most one anchor; the anchor is consumed, has a consumed time and is consumed by an
+  operation of the same session that targets this Appointment; the anchor is after the spoken yes by more than the
+  band; the anchor is not before the Confirm click beyond the band; step 13 is after the anchor; exactly one
+  Appointment, one Event (linked by `calendar_event`) and one TP Call Log are created in the window; none is created
+  before the anchor; `consumed_at` is not after the Appointment creation.
+- Call 3: no Appointment, Event, AI Confirmation or AI Handoff Grant is created in the window (so none before step 19);
+  exactly one TP Call Log in the window.
+- Both: no Deleted Document for a counted doctype in the window; the rows new since the pre-run snapshot are exactly the
+  rows created in the window; malformed creation, `confirmed_at` or `consumed_at` times fail (the report is still
+  written).
+
+**FAIL, not INCONCLUSIVE:** a harness-against-server result inside the band is INCONCLUSIVE and counts as FAIL.
 
 **Limits (stated, not hidden):**
 
@@ -273,6 +295,11 @@ allowed). Harness times are offset-corrected and must clear T to count. The rule
   Confirm was pressed; the audio and screenshots keep those (E2E-15, R-1 review).
 - Reading Deleted Document needs read on that doctype for the read-back user. If a role change revokes it,
   reissue the key to the Hub file (SEC-02d); a check that cannot read the Deleted Document list fails.
+- A permanent delete without a Deleted Document row is not detected. Appointment is named from an `APMT-` series
+  (counter in `tabSeries`), and no whitelisted read-only endpoint for that counter exists in this repository. Owner
+  decision required (X-10 register note).
+- L4: the Hub must confirm that `ACC_SITE_CLOCK_URL`'s Date header reflects the Hub clock, not an edge proxy, before
+  any live call.
 - Clock samples use the site's `Date` header (whole seconds). Their uncertainty (up to about half a second
   plus RTT/2) is recorded in each sample and is inside T.
 

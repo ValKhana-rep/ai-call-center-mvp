@@ -34,13 +34,14 @@ import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
 import { describeWav, peakOf16 } from "./lib/wavs.mjs";
 import { loadScenario, assertLiveWavs } from "./lib/scenario.mjs";
-import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture } from "./lib/timing.mjs";
+import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture, startSampleProblem } from "./lib/timing.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEMO_DIR = resolve(HERE, "../../../demo");
 const WAV_DIR = resolve(HERE, "../wavs");
 const SDK_URL = "https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js";
 const PORT = 5173; // the staff origin check compares against this origin (check-origin.mjs)
+const RUN_ID_RE = /^[A-Za-z0-9._-]{1,140}$/; // same rule as the checker's run id (acc_voice_records.py)
 // No workstation paths here: every live input is explicit (flag or environment variable). Offline
 // checks write to a repo-relative, git-ignored folder.
 const OFFLINE_ROOT = join(HERE, "out-offline");
@@ -93,6 +94,12 @@ async function main(args) {
   if (!args.offline && !isHttpUrl(siteClockUrl)) {
     throw new Error("live mode needs ACC_SITE_CLOCK_URL (absolute http or https URL of the site, for the clock offset)");
   }
+  // Run id (X-10 binding): the Hub takes the same value as --run-id for the pre-run snapshot and the post-hangup timeline.
+  // The checker refuses any capture or snapshot bound to another run. Refused before any reservation.
+  const runId = args.offline ? null : process.env.ACC_VOICE_RUN_ID;
+  if (!args.offline && !RUN_ID_RE.test(runId ?? "")) {
+    throw new Error("live mode needs ACC_VOICE_RUN_ID (1-140 characters: letters, digits, dot, underscore, hyphen)");
+  }
 
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const mode = args.offline ? "offline" : "live";
@@ -123,7 +130,7 @@ async function main(args) {
     return wavs.get(name);
   };
 
-  const verdict = { scenario: scenario.id, mode, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger: ledgerPath };
+  const verdict = { scenario: scenario.id, mode, run_id: runId, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger: ledgerPath };
   let server = null;
   let browser = null;
   let callsUsed = null;
@@ -326,11 +333,13 @@ async function main(args) {
       // Start clock sample, before any reservation: no offset means no ordering proof, so no call is spent.
       clockStart = await fetchClockSample(siteClockUrl, "start");
       log.event("clock_sample", { phase: "start", ok: !clockStart.error });
-      if (clockStart.error) throw new Error(`clock offset not established: ${clockStart.error}`);
+      // Refused before the reservation: a start sample without a Date header or over the round-trip cap spends no call.
+      const startProblem = startSampleProblem(clockStart);
+      if (startProblem) throw new Error(`clock offset not established: ${startProblem}`);
       // Order is fixed: baseline snapshot must PASS, then the cap slot is reserved, then the token is
       // minted. Any failure before the reservation leaves the ledger untouched and mints nothing.
       callsUsed = await gateBeforeMint({
-        snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts),
+        snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId),
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
           reservation = reserveCallRecord(ledgerPath, scenario.id, 3);
@@ -442,7 +451,10 @@ async function main(args) {
       // End clock sample (X-10): the second offset, after the worker's shutdown write has had time to land.
       clockEnd = await fetchClockSample(siteClockUrl, "end");
       log.event("clock_sample", { phase: "end", ok: !clockEnd.error });
-      verdict.pending_hub_steps = ["post-hangup record snapshot (Hub)", "record checks (Hub, read-back identity; ordering proof)"];
+      verdict.pending_hub_steps = [
+        "post-hangup timeline (Hub: timeline --run-id, read-back identity)",
+        "record checks (Hub: check-call --call, --run-id, --expect; ordering proof and record rules)",
+      ];
     }
     log.step = null;
 
@@ -519,6 +531,7 @@ async function main(args) {
   const capture = buildOrderingCapture({
     scenario: scenario.id,
     mode,
+    runId,
     events: log.events,
     clockStart,
     clockEnd,
@@ -653,7 +666,7 @@ async function shot(page, runDir, label, log) {
 // The harness only reads the finished file named by ACC_VOICE_PRERUN_SNAPSHOT: it must be complete, match
 // the Q14 baseline and be fresh (taken_at within the freshness window). Returns true only if all hold.
 // Fixed reasons only; the file path is never echoed.
-function checkPrerunSnapshot(runDir, log, verdict, baselineCounts) {
+function checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId) {
   const raw = process.env.ACC_VOICE_PRERUN_SNAPSHOT;
   let problem = null;
   let text = null;
@@ -664,7 +677,11 @@ function checkPrerunSnapshot(runDir, log, verdict, baselineCounts) {
   if (text !== null) {
     problem = snapshotFileProblem(text, baselineCounts);
     if (!problem) {
-      try { problem = snapshotFreshProblem(JSON.parse(text)); } catch { problem = "snapshot is not valid JSON"; }
+      try {
+        const parsed = JSON.parse(text);
+        // Bound to this run: a baseline or snapshot taken for another run is refused, never copied.
+        problem = snapshotFreshProblem(parsed) ?? (parsed.run_id === runId ? null : "pre-run snapshot is bound to another run");
+      } catch { problem = "snapshot is not valid JSON"; }
     }
   }
   const valid = problem === null;

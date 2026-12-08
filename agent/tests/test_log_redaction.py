@@ -13,7 +13,7 @@ import logging
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx2
 import pytest
@@ -644,7 +644,8 @@ def test_an_aiohttp_response_status_is_never_a_typed_provider_stop(
     from receptionist.log_redaction import stop_reason_for
 
     exc = ClientResponseError(
-        request_info=SimpleNamespace(real_url="http://livekit.invalid/rtc/validate"),
+        # Stand-in: the redaction reads only real_url, so the full RequestInfo is not needed.
+        request_info=cast("Any", SimpleNamespace(real_url="http://livekit.invalid/rtc/validate")),
         history=(),
         status=status,
         message="neutral",

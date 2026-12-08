@@ -27,8 +27,10 @@ export const STOP_REASON_RULES = Object.freeze({
 // realtime endpoint"). When a line names a URL, only each URL's hostname is tested: a path or query that says
 // "gemini" on the ACC backend (http://frappe.internal/api/resource/gemini) is never a provider stop. A URL that
 // cannot be parsed counts as a provider stop (fail closed).
-// google\.dev covers the Gemini docs host (ai.google.dev): a 429 or 403 line that links to it is a provider stop.
-export const PROVIDER_HOST_RE = /googleapis\.com|\bgenerativelanguage\b|\bgemini\b|google[._]genai|google\.dev/i;
+// The Gemini docs host is matched as a hostname, never as a substring: ai.google.dev, google.dev, or a subdomain
+// of google.dev at a proper dot boundary. notgoogle.dev and google.dev.example.invalid are not provider hosts.
+export const PROVIDER_HOST_RE = /googleapis\.com|\bgenerativelanguage\b|\bgemini\b|google[._]genai/i;
+const GOOGLE_DEV_HOST_RE = /(^|\.)google\.dev$/i;
 const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s'"]+/gi;
 const providerScope = (line) => {
   const urls = line.match(URL_RE);
@@ -36,7 +38,7 @@ const providerScope = (line) => {
   return urls.some((url) => {
     let host;
     try { host = new URL(url).hostname; } catch { return true; }
-    return PROVIDER_HOST_RE.test(host);
+    return PROVIDER_HOST_RE.test(host) || GOOGLE_DEV_HOST_RE.test(host);
   });
 };
 

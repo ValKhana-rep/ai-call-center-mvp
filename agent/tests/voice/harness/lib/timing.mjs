@@ -13,7 +13,11 @@
 export const TOLERANCE_S = 3;
 export const TOLERANCE_MS = TOLERANCE_S * 1000;
 export const MIN_GAP_MS = 3 * TOLERANCE_MS;
-export const CAPTURE_SCHEMA = "acc-voice-ordering-capture/1";
+export const CAPTURE_SCHEMA = "acc-voice-ordering-capture/2";
+// A clock sample whose round trip is longer than this is unusable: the Date header could be from anywhere in it.
+export const RTT_CAP_MS = 1000;
+// Whole-second Date header: the server time lies in [date, date + 1000 ms), so the centre estimate carries 500 ms.
+const DATE_HALF_SECOND_MS = 500;
 
 // Marker name -> how it is found in the event log. The checker reads these by name.
 export const MARKER_NAMES = ["run_start", "step9_prompt", "yes_end", "confirm_click", "after_step13", "after_step19", "hangup", "run_end"];
@@ -32,35 +36,47 @@ export function offsetSample({ phase, tSendMs, tRecvMs, dateHeader }) {
   const rtt = tRecvMs - tSendMs;
   if (!Number.isFinite(rtt) || rtt < 0) return { ...base, error: "invalid round trip" };
   const mid = (tSendMs + tRecvMs) / 2;
-  const serverEstimate = serverStart + 500; // centre of the whole second the header names
+  const serverEstimate = serverStart + DATE_HALF_SECOND_MS; // centre of the whole second the header names
   return {
     ...base,
     rtt_ms: rtt,
     server_ms: serverStart,
     offset_ms: Math.round(serverEstimate - mid),
-    uncertainty_ms: 500 + Math.round(rtt / 2),
+    uncertainty_ms: DATE_HALF_SECOND_MS + Math.round(rtt / 2),
   };
 }
 
+// A sample is usable for the start of a run only when its raw evidence is present and its round trip is within the cap.
+// Returns null when usable, else a fixed reason. Called BEFORE the call is reserved: an unusable start spends nothing.
+export function startSampleProblem(sample) {
+  if (!sample || sample.error) return "clock sample missing";
+  if (typeof sample.date_header !== "string") return "Date header missing";
+  if (!Number.isFinite(sample.rtt_ms) || sample.rtt_ms > RTT_CAP_MS) return "clock sample round trip above the cap";
+  return null;
+}
+
 // Start and end samples -> the offset to correct harness times by, and whether it can be trusted.
-// Status: OK, MISSING (a sample absent or without a Date header), UNRELIABLE (round trip above T), DRIFT (start and end
-// differ by more than T). Anything but OK fails the run.
+// Status: OK, MISSING (a sample absent, or without a Date header), UNRELIABLE (round trip above the cap), DRIFT (start and
+// end differ by more than T). Anything but OK fails the run. band_ms is the comparison band for every harness-against-server
+// ordering: max(T, uncertainty + drift), with the WORST uncertainty of the two samples (never averaged away). The checker
+// (acc_voice_records.py) recomputes all of this from the raw evidence and does not trust these numbers.
 export function summarizeClock(start, end, toleranceMs = TOLERANCE_MS) {
   for (const [name, sample] of [["start", start], ["end", end]]) {
-    if (!sample || sample.error || !Number.isFinite(sample.offset_ms)) {
+    if (!sample || sample.error || !Number.isFinite(sample.offset_ms) || typeof sample.date_header !== "string") {
       return { status: "MISSING", reason: `${name} clock sample missing`, tolerance_ms: toleranceMs };
     }
   }
-  if (start.rtt_ms > toleranceMs || end.rtt_ms > toleranceMs) {
-    return { status: "UNRELIABLE", reason: "clock sample round trip above tolerance", tolerance_ms: toleranceMs };
+  if (start.rtt_ms > RTT_CAP_MS || end.rtt_ms > RTT_CAP_MS) {
+    return { status: "UNRELIABLE", reason: "clock sample round trip above the cap", tolerance_ms: toleranceMs };
   }
   const drift = Math.abs(end.offset_ms - start.offset_ms);
   const offset = Math.round((start.offset_ms + end.offset_ms) / 2);
   const uncertainty = Math.max(start.uncertainty_ms, end.uncertainty_ms);
+  const band = Math.max(toleranceMs, uncertainty + drift);
   if (drift > toleranceMs) {
-    return { status: "DRIFT", reason: "start and end clock offsets differ by more than tolerance", offset_ms: offset, drift_ms: drift, uncertainty_ms: uncertainty, tolerance_ms: toleranceMs };
+    return { status: "DRIFT", reason: "start and end clock offsets differ by more than tolerance", offset_ms: offset, drift_ms: drift, uncertainty_ms: uncertainty, band_ms: band, tolerance_ms: toleranceMs };
   }
-  return { status: "OK", offset_ms: offset, drift_ms: drift, uncertainty_ms: uncertainty, tolerance_ms: toleranceMs };
+  return { status: "OK", offset_ms: offset, drift_ms: drift, uncertainty_ms: uncertainty, band_ms: band, tolerance_ms: toleranceMs };
 }
 
 // One HEAD request to the site, timed. A failure returns a sample with an error and never the URL.
@@ -94,7 +110,7 @@ export function buildMarkers(events) {
 }
 
 // The capture the checker reads. `clockStart` / `clockEnd` are samples (or null when not taken).
-export function buildOrderingCapture({ scenario, mode, events, clockStart, clockEnd, clockNote = null }) {
+export function buildOrderingCapture({ scenario, mode, runId, events, clockStart, clockEnd, clockNote = null }) {
   const clock = clockNote && !clockStart && !clockEnd
     ? { status: "NOT_SAMPLED", reason: clockNote, start: null, end: null }
     : { ...summarizeClock(clockStart, clockEnd), start: clockStart ?? null, end: clockEnd ?? null };
@@ -102,6 +118,7 @@ export function buildOrderingCapture({ scenario, mode, events, clockStart, clock
     schema: CAPTURE_SCHEMA,
     scenario,
     mode,
+    run_id: runId ?? null,
     tolerance_s: TOLERANCE_S,
     min_gap_ms: MIN_GAP_MS,
     clock,

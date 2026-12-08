@@ -1,11 +1,16 @@
 """X-10 post-call Hub-side ordering proof: clock offset, ordering rules, timeline read, dry run.
 
-No network: every site read is a stub. The fixture folder holds captures written by the Node dry run
-(agent/tests/voice/harness/ordering-dry-run.mjs), so the JS and Python sides share one schema."""
+No network: every site read is a stub. The clock is rebuilt from raw Date headers and timestamps, so
+these tests pass raw evidence (not harness offsets). The fixture folder holds captures written by
+the
+Node dry run (agent/tests/voice/harness/ordering-dry-run.mjs), so the JS and Python sides share a
+schema."""
 
 from __future__ import annotations
 
+import copy
 import json
+from email.utils import formatdate
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,25 +21,49 @@ import acc_voice_ordering_dryrun as dryrun
 import acc_voice_records as rec
 from acc_config import Credential
 
+CLOCK_RULE = (
+    "site clock offset recomputed from the raw Date headers (no drift, round trip within cap)"
+)
 FIXTURES = Path(__file__).parent / "fixtures" / "voice_ordering"
 READBACK_USER = "acc.readback@example.test"
 RECEPTIONIST_USER = "ai.receptionist@example.test"
+BASE_MS = 1_800_000_000_000  # a whole second: the Date header of a raw sample is exact at this base
 
 
-def _sample(
-    offset: int, rtt: int = 80, uncertainty: int = 540, phase: str = "start"
-) -> dict[str, Any]:
-    return {"phase": phase, "offset_ms": offset, "rtt_ms": rtt, "uncertainty_ms": uncertainty}
+def _sample(offset_ms: int, rtt: int = 80, phase: str = "start") -> dict[str, Any]:
+    """A raw clock sample (what the harness records) for a site offset_ms ahead of the harness.
+
+    The harness mid-point is placed so the Date header's whole second has its centre at exactly
+    harness + offset, so the recomputed offset equals offset_ms."""
+    mid = BASE_MS + 500 - offset_ms
+    return {
+        "phase": phase,
+        "t_send_ms": mid - rtt // 2,
+        "t_recv_ms": mid - rtt // 2 + rtt,
+        "date_header": formatdate(BASE_MS / 1000, usegmt=True),
+        "rtt_ms": rtt,
+        "offset_ms": offset_ms + 987,  # a harness value the checker must never trust
+        "uncertainty_ms": 500 + rtt // 2,
+    }
 
 
-# ---- clock: the same verdicts as lib/timing.mjs summarizeClock -------------------------------
+# ---- clock: recomputed from the raw evidence (never the harness's own numbers) -----
 
 
-def test_clock_ok_uses_the_mean_offset_and_reports_the_drift() -> None:
+def test_clock_ok_is_recomputed_from_the_raw_date_headers() -> None:
     out = rec.clock_summary(_sample(1000), _sample(1400, phase="end"))
     assert out["status"] == "OK"
     assert out["offset_ms"] == 1200
     assert out["drift_ms"] == 400
+    assert out["band_ms"] == 3000  # max(T, uncertainty 540 + drift 400)
+
+
+def test_the_harness_offset_field_is_never_read() -> None:
+    start = _sample(1000)
+    end = _sample(1400, phase="end")
+    start["offset_ms"] = -50_000  # a lying harness value
+    out = rec.clock_summary(start, end)
+    assert out["status"] == "OK" and out["offset_ms"] == 1200
 
 
 def test_clock_drift_of_exactly_the_tolerance_is_ok_and_one_more_is_drift() -> None:
@@ -42,42 +71,59 @@ def test_clock_drift_of_exactly_the_tolerance_is_ok_and_one_more_is_drift() -> N
     assert rec.clock_summary(_sample(0), _sample(3001, phase="end"))["status"] == "DRIFT"
 
 
+def test_band_grows_with_drift_and_uses_the_worst_sample_never_an_average() -> None:
+    out = rec.clock_summary(_sample(0, rtt=900), _sample(2500, phase="end"))
+    assert out["status"] == "OK"
+    assert out["uncertainty_ms"] == 500 + 450  # the worse of the two samples
+    assert out["band_ms"] == 950 + 2500  # uncertainty + drift, above T
+    assert rec.clock_summary(_sample(0), _sample(0, phase="end"))["band_ms"] == 3000
+
+
 @pytest.mark.parametrize(
     "start,end",
     [
         (None, _sample(0, phase="end")),
         (_sample(0), None),
-        ({"phase": "start", "error": "no usable Date header"}, _sample(0, phase="end")),
+        ({"phase": "start", "error": "clock request failed"}, _sample(0, phase="end")),
         (
-            {"phase": "start", "offset_ms": 0, "rtt_ms": 80},
+            {k: v for k, v in _sample(0).items() if k != "date_header"},
             _sample(0, phase="end"),
-        ),  # no uncertainty
+        ),  # raw Date header removed
+        ({**_sample(0), "date_header": None}, _sample(0, phase="end")),
+        ({**_sample(0), "date_header": "Tomorrow at noon"}, _sample(0, phase="end")),
+        ({**_sample(0), "date_header": "Tue, 08 Dec 2026 12:00:00 -0000"}, _sample(0, phase="end")),
+        ({k: v for k, v in _sample(0).items() if k != "t_send_ms"}, _sample(0, phase="end")),
         ("not a sample", _sample(0, phase="end")),
     ],
 )
-def test_clock_missing_or_unusable_samples_are_never_ok(start: Any, end: Any) -> None:
+def test_clock_missing_or_unusable_raw_evidence_is_never_ok(start: Any, end: Any) -> None:
     assert rec.clock_summary(start, end)["status"] == "MISSING"
 
 
-def test_clock_round_trip_above_tolerance_is_unreliable() -> None:
+def test_round_trip_above_the_cap_is_unreliable_and_at_the_cap_is_usable() -> None:
     assert (
-        rec.clock_summary(_sample(0, rtt=3001), _sample(0, phase="end"))["status"] == "UNRELIABLE"
+        rec.clock_summary(_sample(0, rtt=1001), _sample(0, phase="end"))["status"] == "UNRELIABLE"
+    )
+    assert (
+        rec.clock_summary(_sample(0), _sample(0, rtt=1001, phase="end"))["status"] == "UNRELIABLE"
+    )
+    assert (
+        rec.clock_summary(_sample(0, rtt=1000), _sample(0, rtt=1000, phase="end"))["status"] == "OK"
     )
 
 
-def test_clock_offset_rounds_half_up_like_the_harness() -> None:
-    assert (
-        rec.clock_summary(_sample(1), _sample(2, phase="end"))["offset_ms"] == 2
-    )  # (1+2)/2 = 1.5 -> 2
-
-
-# ---- ordering comparisons ---------------------------------------------------------------------
+def test_sols_clock_case_two_three_second_round_trips_with_drift_fails() -> None:
+    """Two 3 s round trips, asymmetric delays and a 3 s drift: the proof cannot be established."""
+    start = _sample(0, rtt=3000)
+    end = _sample(3000, rtt=3000, phase="end")
+    assert rec.clock_summary(start, end)["status"] == "UNRELIABLE"
 
 
 def test_harness_against_server_inside_the_band_is_inconclusive() -> None:
     assert rec.order_of(10_000, 10_000 + 3000, same_clock=False) == "inconclusive"  # exactly T
     assert rec.order_of(10_000 + 3001, 10_000, same_clock=False) == "after"
     assert rec.order_of(10_000, 10_000 + 3001, same_clock=False) == "before"
+    assert rec.order_of(10_000, 10_000 + 3400, same_clock=False, band_ms=3450) == "inconclusive"
 
 
 def test_two_server_times_are_compared_exactly_with_a_same_second_tie() -> None:
@@ -114,62 +160,235 @@ def test_time_parsers_refuse_the_wrong_kind_of_timestamp() -> None:
 # ---- the proof on synthetic fixtures (the dry run, through the real CLI path) ------------------
 
 
+def _write_case(tmp_path: Path, call: str, mode: str) -> Path:
+    capture, pre, post = dryrun.build(call, mode)
+    folder = tmp_path / f"{call}-{mode}"
+    dryrun._write(folder, copy.deepcopy(capture), copy.deepcopy(pre), copy.deepcopy(post))
+    return folder
+
+
+def _check(
+    folder: Path, call: str, *, dry_run: bool = True, expect: list[str] | None = None
+) -> int:
+    argv = ["check-call", "--run-dir", str(folder), "--call", call, "--run-id", dryrun.RUN_ID]
+    if dry_run:
+        argv.append("--dry-run")
+    for item in dryrun.EXPECT[call] if expect is None else expect:
+        argv += ["--expect", item]
+    return rec.main(argv)
+
+
+def _report(folder: Path, name: str = "records-check-call.json") -> dict[str, Any]:
+    data: dict[str, Any] = json.loads((folder / name).read_text(encoding="utf-8"))
+    return data
+
+
 def test_the_dry_run_has_every_case_and_each_is_as_expected(tmp_path: Path) -> None:
     results = dryrun.run(tmp_path)
-    assert len(results) == len(dryrun.CALL2_MODES) + len(dryrun.CALL3_MODES) == 20
-    assert [r["as_expected"] for r in results] == [True] * 20, results
+    assert len(results) == len(dryrun.CALL2_MODES) + len(dryrun.CALL3_MODES)
+    assert all(r["as_expected"] for r in results), [r for r in results if not r["as_expected"]]
     assert {r["mode"] for r in results if r["call"] == "call2"} == set(dryrun.CALL2_MODES)
     assert {r["mode"] for r in results if r["call"] == "call3"} == set(dryrun.CALL3_MODES)
 
 
-def test_the_pass_case_is_proved_by_the_server_anchor(tmp_path: Path) -> None:
+def test_the_pass_case_is_proved_by_the_consumed_server_anchor(tmp_path: Path) -> None:
     dryrun.run(tmp_path)
-    report = json.loads(
-        (tmp_path / "call2-pass" / "records-ordering.json").read_text(encoding="utf-8")
-    )
-    assert report["status"] == "PASS"
-    assert report["anchor"] == "server"
+    for name in ("records-ordering.json", "records-check-call.json"):
+        assert _report(tmp_path / "call2-pass", name)["status"] == "PASS"
+    assert _report(tmp_path / "call2-pass", "records-ordering.json")["anchor"] == "server"
 
 
 def test_the_harness_only_fallback_cannot_pass_a_booking_inside_the_band(tmp_path: Path) -> None:
     """A booking written about the click time, with no server anchor, is inconclusive: it fails."""
     dryrun.run(tmp_path)
-    report = json.loads(
-        (tmp_path / "call2-anchor-in-band-harness" / "records-ordering.json").read_text(
-            encoding="utf-8"
-        )
-    )
+    report = _report(tmp_path / "call2-anchor-in-band-harness", "records-ordering.json")
     assert report["status"] == "FAIL"
     assert report["anchor"] == "harness"
     assert any("inconclusive" in r["detail"] for r in report["rules"] if not r["ok"])
 
 
+def test_a_confirmed_but_never_consumed_confirmation_is_not_an_anchor(tmp_path: Path) -> None:
+    dryrun.run(tmp_path)
+    failing = [
+        r["rule"]
+        for r in _report(tmp_path / "call2-confirmed-not-consumed", "records-ordering.json")[
+            "rules"
+        ]
+        if not r["ok"]
+    ]
+    assert "the anchored confirmation was consumed by a booking operation" in failing
+
+
+def test_an_anchor_at_yes_plus_five_before_a_click_at_yes_plus_ten_fails(tmp_path: Path) -> None:
+    dryrun.run(tmp_path)
+    failing = [
+        r["rule"]
+        for r in _report(tmp_path / "call2-anchor-before-click", "records-ordering.json")["rules"]
+        if not r["ok"]
+    ]
+    assert failing == ["confirmation is not before the Confirm click (beyond the band)"]
+
+
+@pytest.mark.parametrize(
+    "mode,rule",
+    [
+        (
+            "clock-date-missing",
+            CLOCK_RULE,
+        ),
+        (
+            "clock-rtt-over-cap",
+            CLOCK_RULE,
+        ),
+        ("run-id-mismatch", "pre-run snapshot: bound to the expected run"),
+        ("shifted-run-start", "capture: markers occur in the required order (strictly increasing)"),
+        (
+            "malformed-creation",
+            "record times are well formed (creation, confirmed_at, consumed_at, deleted rows)",
+        ),
+        (
+            "deleted-without-creation",
+            "record times are well formed (creation, confirmed_at, consumed_at, deleted rows)",
+        ),
+        ("pre-after-run-start", "pre-run snapshot is not after the run started (beyond the band)"),
+    ],
+)
+def test_each_fail_mode_fails_for_its_own_reason(tmp_path: Path, mode: str, rule: str) -> None:
+    dryrun.run(tmp_path)
+    failing = [
+        r["rule"]
+        for r in _report(tmp_path / f"call2-{mode}", "records-ordering.json")["rules"]
+        if not r["ok"]
+    ]
+    assert rule in failing
+
+
+def test_sols_case_fails_on_the_clock_alone(tmp_path: Path) -> None:
+    """Two 3 s round trips, asymmetric delays, 3 s drift, booking 100 ms before the click: FAIL."""
+    dryrun.run(tmp_path)
+    folder = tmp_path / "call2-clock-rtt-over-cap"
+    report = _report(folder, "records-ordering.json")
+    assert report["status"] == "FAIL"
+    assert report["clock"]["status"] == "UNRELIABLE"
+
+
+def test_a_call2_labelled_capture_with_step_nineteen_after_hangup_fails_call3(
+    tmp_path: Path,
+) -> None:
+    dryrun.run(tmp_path)
+    assert (
+        _report(tmp_path / "call3-step19-after-hangup", "records-ordering.json")["status"] == "FAIL"
+    )
+    assert _report(tmp_path / "call3-wrong-scenario", "records-ordering.json")["status"] == "FAIL"
+
+
+def test_a_capture_that_is_not_live_fails_without_the_dry_run_flag(tmp_path: Path) -> None:
+    folder = _write_case(tmp_path, "call2", "pass")
+    assert _check(folder, "call2", dry_run=False) == rec.EXIT_FAIL
+    assert _report(folder, "records-ordering.json")["status"] == "FAIL"
+
+
+def test_a_capture_bound_to_another_run_fails_even_with_matching_snapshots(tmp_path: Path) -> None:
+    folder = _write_case(tmp_path, "call2", "pass")
+    capture = json.loads((folder / rec.ORDERING_CAPTURE_NAME).read_text(encoding="utf-8"))
+    capture["run_id"] = "another-run"
+    (folder / rec.ORDERING_CAPTURE_NAME).write_text(json.dumps(capture), encoding="utf-8")
+    assert _check(folder, "call2") == rec.EXIT_FAIL
+
+
+def test_unattributed_pass_is_exit_four_and_a_wrong_name_fails(tmp_path: Path) -> None:
+    folder = _write_case(tmp_path, "call2", "pass")
+    assert _check(folder, "call2", expect=[]) == rec.EXIT_UNATTRIBUTED
+    assert _report(folder)["status"] == "PASS-UNATTRIBUTED"
+    assert (
+        _check(
+            folder,
+            "call2",
+            expect=["appointments=APMT-WRONG", "events=EVT-0001", "call_logs=AI-CALL-1"],
+        )
+        == rec.EXIT_FAIL
+    )
+
+
+def test_check_call_refuses_an_expect_for_a_metric_with_no_positive_rule(tmp_path: Path) -> None:
+    folder = _write_case(tmp_path, "call3", "pass")
+    assert _check(folder, "call3", expect=["appointments=APMT-0001"]) == 2
+
+
+def test_the_ordering_command_reads_the_folder_and_writes_the_report(tmp_path: Path) -> None:
+    dryrun.run(tmp_path)
+    args = ["ordering", "--run-id", dryrun.RUN_ID, "--dry-run"]
+    assert (
+        rec.main(
+            ["ordering", "--run-dir", str(tmp_path / "call3-pass"), "--call", "call3", *args[1:]]
+        )
+        == 0
+    )
+    assert (
+        rec.main(
+            [
+                "ordering",
+                "--run-dir",
+                str(tmp_path / "call2-clock-missing"),
+                "--call",
+                "call2",
+                *args[1:],
+            ]
+        )
+        == 1
+    )
+    assert _report(tmp_path / "call3-pass", "records-ordering.json")["status"] == "PASS"
+
+
+def test_the_ordering_command_needs_no_site_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read-only and offline: the command never loads site settings or builds a client."""
+
+    def refuse(*a: Any, **k: Any) -> None:
+        raise AssertionError("ordering must not load site settings")
+
+    monkeypatch.setattr(rec, "load_settings", refuse)
+    monkeypatch.setattr(rec, "AcceptanceClient", refuse)
+    dryrun.run(tmp_path)
+    assert (
+        rec.main(
+            [
+                "ordering",
+                "--run-dir",
+                str(tmp_path / "call2-pass"),
+                "--call",
+                "call2",
+                "--run-id",
+                dryrun.RUN_ID,
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+
+
 def test_a_missing_ordering_capture_fails_with_no_rules_evaluated() -> None:
-    report = rec.evaluate_ordering("call2", None, None, None)
+    report = rec.evaluate_ordering("call2", None, None, None, expect_run_id=dryrun.RUN_ID)
     assert report["status"] == "FAIL"
     assert "prerequisite failed" in report["note"]
 
 
 def test_evaluate_ordering_refuses_an_unknown_call() -> None:
     with pytest.raises(ValueError):
-        rec.evaluate_ordering("call1", {}, {}, {})
+        rec.evaluate_ordering("call1", {}, {}, {}, expect_run_id=dryrun.RUN_ID)
 
 
 def test_the_node_dry_run_capture_has_the_schema_and_clock_the_checker_reads() -> None:
     """Cross-language check: a capture the harness wrote (ordering-dry-run.mjs) is read here."""
-    for name, markers in (
-        ("call2", rec.ORDERING_MARKERS["call2"]),
-        ("call3", rec.ORDERING_MARKERS["call3"]),
-    ):
+    for name in ("call2", "call3"):
         capture = json.loads(
             (FIXTURES / f"node-dry-run-{name}-capture.json").read_text(encoding="utf-8")
         )
         assert capture["schema"] == rec.ORDERING_SCHEMA
         assert capture["tolerance_s"] == rec.ORDERING_TOLERANCE_S
         assert capture["min_gap_ms"] == rec.ORDERING_MIN_GAP_MS
-        assert set(markers) <= set(capture["markers"]), (
-            f"{name}: harness capture lacks a marker the checker needs"
-        )
+        assert set(rec.ORDERING_MARKERS[name]) <= set(capture["markers"]), name
         summary = rec.clock_summary(capture["clock"]["start"], capture["clock"]["end"])
         assert summary["status"] == "OK", summary
     call2 = json.loads((FIXTURES / "node-dry-run-call2-capture.json").read_text(encoding="utf-8"))
@@ -223,7 +442,7 @@ def _stub_site(monkeypatch: pytest.MonkeyPatch, site: TimelineSite) -> None:
 
 
 def test_timeline_listing_asks_for_creation_times_and_the_deleted_document_filter() -> None:
-    rows = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
+    rows: dict[str, list[dict[str, Any]]] = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
     site = TimelineSite(rows)
     out = rec.timeline_records(site, object())  # type: ignore[arg-type]
     assert set(out["records"]) == set(rec.TIMELINE_FIELDS)
@@ -234,7 +453,7 @@ def test_timeline_listing_asks_for_creation_times_and_the_deleted_document_filte
 
 
 def test_timeline_refuses_a_listing_at_the_page_limit_and_a_malformed_row() -> None:
-    rows = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
+    rows: dict[str, list[dict[str, Any]]] = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
     rows["Appointment"] = [
         {"name": f"A{i}", "creation": "2026-12-09 09:00:00"} for i in range(1000)
     ]
@@ -249,15 +468,16 @@ def test_timeline_refuses_a_listing_at_the_page_limit_and_a_malformed_row() -> N
 def test_timeline_writes_a_post_hangup_file_when_names_agree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rows = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
+    rows: dict[str, list[dict[str, Any]]] = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
     rows["TP Call Log"] = [
         {"name": "AI-CALL-1", "creation": "2026-12-09 09:00:05", "modified": "2026-12-09 09:00:05"}
     ]
     _stub_site(monkeypatch, TimelineSite(rows))
     out = tmp_path / "record-snapshots" / "post-hangup.json"
-    assert rec.main(["timeline", "--out", str(out)]) == 0
+    assert rec.main(["timeline", "--run-id", "run-1", "--out", str(out)]) == 0
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["label"] == "post-hangup"
+    assert data["run_id"] == "run-1"
     assert data["names"]["call_logs"] == ["AI-CALL-1"]
     assert data["records"]["TP Call Log"][0]["creation"] == "2026-12-09 09:00:05"
     assert "taken_at" in data
@@ -271,43 +491,12 @@ def test_timeline_refuses_when_a_row_appears_between_the_two_reads(
             names = super().list_names(doctype, filters, principal)
             return [*names, "APMT-RACE"] if doctype == "Appointment" else names
 
-    rows = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
+    rows: dict[str, list[dict[str, Any]]] = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
     site = Racing(rows)
     _stub_site(monkeypatch, site)
     out = tmp_path / "post-hangup.json"
-    assert rec.main(["timeline", "--out", str(out)]) == 1
+    assert rec.main(["timeline", "--run-id", "run-1", "--out", str(out)]) == 1
     assert not out.exists(), "a timeline that disagrees with the snapshot is never written"
 
 
 # ---- the CLI on a run folder: read-only, no network ----------------------------------------------
-
-
-def test_the_ordering_command_reads_the_folder_and_writes_the_report(tmp_path: Path) -> None:
-    dryrun.run(tmp_path)
-    assert rec.main(["ordering", "--run-dir", str(tmp_path / "call3-pass"), "--call", "call3"]) == 0
-    assert (
-        rec.main(
-            ["ordering", "--run-dir", str(tmp_path / "call2-clock-missing"), "--call", "call2"]
-        )
-        == 1
-    )
-    assert (
-        json.loads((tmp_path / "call3-pass" / "records-ordering.json").read_text(encoding="utf-8"))[
-            "status"
-        ]
-        == "PASS"
-    )
-
-
-def test_the_ordering_command_needs_no_site_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Read-only and offline: the command never loads site settings or builds a client."""
-
-    def refuse(*a: Any, **k: Any) -> None:
-        raise AssertionError("ordering must not load site settings")
-
-    monkeypatch.setattr(rec, "load_settings", refuse)
-    monkeypatch.setattr(rec, "AcceptanceClient", refuse)
-    dryrun.run(tmp_path)
-    assert rec.main(["ordering", "--run-dir", str(tmp_path / "call2-pass"), "--call", "call2"]) == 0

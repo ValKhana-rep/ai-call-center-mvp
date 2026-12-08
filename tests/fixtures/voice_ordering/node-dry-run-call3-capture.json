@@ -1,7 +1,8 @@
 {
-  "schema": "acc-voice-ordering-capture/1",
+  "schema": "acc-voice-ordering-capture/2",
   "scenario": "call3",
   "mode": "dry-run",
+  "run_id": "node-dry-run-call3",
   "tolerance_s": 3,
   "min_gap_ms": 9000,
   "clock": {
@@ -9,6 +10,7 @@
     "offset_ms": 1000,
     "drift_ms": 0,
     "uncertainty_ms": 540,
+    "band_ms": 3000,
     "tolerance_ms": 3000,
     "start": {
       "phase": "start",

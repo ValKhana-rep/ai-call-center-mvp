@@ -91,7 +91,7 @@ function main() {
   const endEvent = events[events.length - 1];
   const clockStart = syntheticSample("start", SYNTHETIC_START_EPOCH - 500);
   const clockEnd = syntheticSample("end", endEvent.epoch_ms - 2500);
-  const capture = buildOrderingCapture({ scenario: scenario.id, mode: "dry-run", events, clockStart, clockEnd });
+  const capture = buildOrderingCapture({ scenario: scenario.id, mode: "dry-run", runId: `node-dry-run-${scenario.id}`, events, clockStart, clockEnd });
   const dir = join(OUT_ROOT, scenario.id);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "ordering-capture.json"), JSON.stringify(capture, null, 2) + "\n");

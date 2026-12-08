@@ -1,19 +1,19 @@
-"""Synthetic, fixture-driven dry run of the X-10 ordering checker (calls 2 and 3).
+"""Synthetic, fixture-driven dry run of the X-10 Hub check for calls 2 and 3. No network, no site.
 
-No network, no site.
-
-Each case writes a run folder (ordering-capture.json, record-snapshots/pre-run.json,
-record-snapshots/post-hangup.json) and runs the real ``ordering`` subcommand on it. The pass case
-must PASS; every fail mode must FAIL. The fixtures are
-made-up records with made-up times. They exercise the rules, not the site.
+Each case writes a run folder (ordering-capture.json, record-snapshots/pre-run.json and
+record-snapshots/post-hangup.json, every one bound to RUN_ID) and then runs the documented Hub entry
+point on it: ``check-call --dry-run --expect ...``. The pass case must PASS with its expected record
+names; every fail mode must FAIL with exit 1. The fixtures are made-up records with made-up times.
+They exercise the rules, not the site.
 
 Run: ``python acc_voice_records.py ordering-dry-run --out <folder>``.
 """
 
 from __future__ import annotations
 
-import argparse
+import contextlib
 import copy
+import io
 import json
 import math
 from datetime import UTC, datetime, timedelta
@@ -27,30 +27,55 @@ import acc_voice_records as rec
 SYNTHETIC_OFFSET_MS = 1200  # the made-up site clock is 1.2 s ahead of the harness clock
 RUN_START = datetime(2026, 12, 9, 14, 0, 0, tzinfo=UTC)
 SITE_TZ = ZoneInfo(rec.SITE_TIMEZONE)
+RUN_ID = "dryrun-run-0001"
+EXPECT: dict[str, list[str]] = {
+    "call2": ["appointments=APMT-0001", "events=EVT-0001", "call_logs=AI-CALL-1"],
+    "call3": ["call_logs=AI-CALL-1"],
+}
 
 CALL2_MODES = (
     "pass",
     "clock-missing",
+    "clock-date-missing",
     "clock-drift",
+    "clock-rtt-over-cap",
     "gap-short",
-    "early-appointment",
+    "anchor-before-click",
     "anchor-in-band-harness",
-    "anchor-at-yes",
+    "confirmed-not-consumed",
+    "operation-session-mismatch",
+    "operation-target-mismatch",
+    "early-appointment",
     "two-appointments",
     "unlinked-event",
     "no-call-log",
     "deleted-document",
+    "deleted-without-creation",
     "names-mismatch",
+    "malformed-creation",
+    "malformed-confirmed-at",
     "missing-post-snapshot",
     "missing-marker",
+    "shifted-run-start",
+    "run-id-mismatch",
+    "wrong-scenario",
+    "post-before-hangup",
+    "pre-after-run-start",
 )
 CALL3_MODES = (
     "pass",
     "clock-missing",
+    "clock-date-missing",
     "appointment-before-19",
     "handoff-grant-after-19",
+    "step19-after-hangup",
     "deleted-document",
+    "deleted-without-creation",
     "no-call-log",
+    "malformed-creation",
+    "run-id-mismatch",
+    "wrong-scenario",
+    "post-before-hangup",
 )
 
 
@@ -71,33 +96,48 @@ def _harness(server_moment: datetime) -> int:
 
 
 def _sample(phase: str, harness_mid_ms: int, date_shift_ms: int = 0) -> dict[str, Any]:
-    """A clock sample built the way the harness builds one (lib/timing.mjs offsetSample)."""
-    rtt = 80
+    """A clock sample built the way the harness builds one (lib/timing.mjs), 80 ms round trip."""
     server_floor_ms = (
         math.floor((harness_mid_ms + SYNTHETIC_OFFSET_MS + date_shift_ms) / 1000) * 1000
     )
-    header = formatdate(server_floor_ms / 1000, usegmt=True)
     return {
         "phase": phase,
-        "t_send_ms": harness_mid_ms - rtt // 2,
-        "t_recv_ms": harness_mid_ms + rtt // 2,
-        "date_header": header,
-        "rtt_ms": rtt,
-        "server_ms": server_floor_ms,
-        "offset_ms": (server_floor_ms + 500) - harness_mid_ms,
-        "uncertainty_ms": 500 + rtt // 2,
+        "t_send_ms": harness_mid_ms - 40,
+        "t_recv_ms": harness_mid_ms + 40,
+        "date_header": formatdate(server_floor_ms / 1000, usegmt=True),
+        "rtt_ms": 80,
+        "offset_ms": server_floor_ms + 500 - harness_mid_ms,
+        "uncertainty_ms": 540,
+    }
+
+
+def _asymmetric_sample(phase: str, harness_mid_ms: int, date_shift_ms: int = 0) -> dict[str, Any]:
+    """Sol's case: a 3 s round trip with the delay all on one side, and a 3 s clock drift."""
+    server_floor_ms = (
+        math.floor((harness_mid_ms + SYNTHETIC_OFFSET_MS + date_shift_ms) / 1000) * 1000
+    )
+    return {
+        "phase": phase,
+        "t_send_ms": harness_mid_ms - 2500,
+        "t_recv_ms": harness_mid_ms + 500,
+        "date_header": formatdate(server_floor_ms / 1000, usegmt=True),
+        "rtt_ms": 3000,
+        "offset_ms": server_floor_ms + 500 - harness_mid_ms,
+        "uncertainty_ms": 2000,
     }
 
 
 def _empty_post(taken_at: datetime) -> dict[str, Any]:
-    names = {key: [] for key in rec.COUNTED}
+    names: dict[str, list[str]] = {key: [] for key in rec.COUNTED}
     counts: dict[str, Any] = dict.fromkeys(rec.COUNTED, 0)
     counts["appointments_for_synthetic_contact"] = 0
+    records: dict[str, list[dict[str, Any]]] = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
     return {
         "label": "post-hangup",
+        "run_id": RUN_ID,
         "counts": counts,
         "names": names,
-        "records": {doctype: [] for doctype in rec.COUNTED.values()},
+        "records": records,
         "deleted_documents": [],
         "contact": "synthetic",
         "taken_at": _utc_iso(taken_at),
@@ -105,22 +145,23 @@ def _empty_post(taken_at: datetime) -> dict[str, Any]:
 
 
 def _set_names(snap: dict[str, Any]) -> None:
-    """Keep counts and name lists in step with the records (what the Hub snapshot does)."""
+    """Keep counts and name lists in step with the records (what the Hub timeline does)."""
     for key, doctype in rec.COUNTED.items():
         names = [r["name"] for r in snap["records"][doctype]]
         snap["names"][key] = names
         snap["counts"][key] = len(names)
 
 
-def _pre() -> dict[str, Any]:
+def _pre(taken_at: datetime) -> dict[str, Any]:
     counts: dict[str, Any] = dict.fromkeys(rec.COUNTED, 0)
     counts["appointments_for_synthetic_contact"] = 0
     return {
         "label": "pre-run",
+        "run_id": RUN_ID,
         "counts": counts,
         "names": {key: [] for key in rec.COUNTED},
         "contact": "synthetic",
-        "taken_at": _utc_iso(RUN_START - timedelta(minutes=2)),
+        "taken_at": _utc_iso(taken_at),
     }
 
 
@@ -128,9 +169,8 @@ def build(
     call: str, mode: str
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Return (capture, pre-run snapshot, post-hangup timeline) for a case. None: file absent."""
-    if call not in ("call2", "call3") or mode not in (
-        CALL2_MODES if call == "call2" else CALL3_MODES
-    ):
+    modes = CALL2_MODES if call == "call2" else CALL3_MODES
+    if call not in rec.ORDERING_CALLS or mode not in modes:
         raise ValueError(f"no fixture for {call} {mode}")
     yes = RUN_START + timedelta(seconds=60)
     click = yes + timedelta(seconds=10)
@@ -139,37 +179,60 @@ def build(
     after19 = RUN_START + timedelta(seconds=20)
     hangup = (after13 if call == "call2" else after19) + timedelta(seconds=10)
     run_end = hangup + timedelta(seconds=5)
-
     if call == "call2" and mode == "gap-short":
         click = yes + timedelta(seconds=4)
         anchor = click + timedelta(seconds=1)
         after13 = click + timedelta(seconds=5)
         hangup = after13 + timedelta(seconds=10)
         run_end = hangup + timedelta(seconds=5)
-    # The clock samples bracket the run: start before the call, end 5 s after hangup.
-    clock_start = _sample("start", _harness(RUN_START) - 300)
-    clock_end = _sample(
-        "end", _harness(hangup) + 5000, date_shift_ms=5000 if mode == "clock-drift" else 0
-    )
+    if call == "call2" and mode == "anchor-before-click":
+        anchor = yes + timedelta(seconds=5)
+    if call == "call2" and mode == "clock-rtt-over-cap":
+        anchor = click - timedelta(milliseconds=100)  # Sol's case: booking 100 ms before the click
+    if call == "call2" and mode == "anchor-in-band-harness":
+        anchor = click + timedelta(seconds=1)
+    # Clock samples bracket the run: start before the call, end 5 s after hangup.
+    clock_start: dict[str, Any] | None = _sample("start", _harness(RUN_START) - 300)
+    clock_end: dict[str, Any] | None = _sample("end", _harness(hangup) + 5000)
     if mode == "clock-missing":
         clock_end = None
+    if mode == "clock-date-missing":
+        clock_end = {**_sample("end", _harness(hangup) + 5000), "date_header": None}
+    if mode == "clock-drift":
+        clock_end = _sample("end", _harness(hangup) + 5000, date_shift_ms=5000)
+    if mode == "clock-rtt-over-cap":
+        clock_start = _asymmetric_sample("start", _harness(RUN_START) - 300)
+        clock_end = _asymmetric_sample("end", _harness(hangup) + 5000, date_shift_ms=3000)
+    step19_marker = after19
+    if call == "call3" and mode == "step19-after-hangup":
+        step19_marker = hangup + timedelta(seconds=2)
+    run_start_marker = RUN_START
+    if call == "call2" and mode == "shifted-run-start":
+        run_start_marker = yes + timedelta(seconds=5)
 
     markers: dict[str, Any] = {
-        "run_start": _harness(RUN_START),
+        "run_start": _harness(run_start_marker),
         "yes_end": _harness(yes) if call == "call2" else None,
         "confirm_click": _harness(click) if call == "call2" else None,
         "after_step13": _harness(after13) if call == "call2" else None,
-        "after_step19": _harness(after19) if call == "call3" else None,
+        "after_step19": _harness(step19_marker) if call == "call3" else None,
         "hangup": _harness(hangup),
         "run_end": _harness(run_end),
         "step9_prompt": _harness(RUN_START + timedelta(seconds=40)) if call == "call2" else None,
     }
     if mode == "missing-marker":
-        markers["confirm_click"] = None
+        if call == "call2":
+            markers["confirm_click"] = None
+        else:
+            markers["after_step19"] = None
+    scenario = "call3" if mode == "wrong-scenario" and call == "call2" else call
+    if mode == "wrong-scenario" and call == "call3":
+        scenario = "call2"
     capture: dict[str, Any] | None = {
         "schema": rec.ORDERING_SCHEMA,
-        "scenario": call,
+        "scenario": scenario,
         "mode": "dry-run",
+        "run_id": RUN_ID,
         "tolerance_s": rec.ORDERING_TOLERANCE_S,
         "min_gap_ms": rec.ORDERING_MIN_GAP_MS,
         "clock": {
@@ -179,24 +242,45 @@ def build(
         },
         "markers": markers,
     }
-    pre = _pre()
-    post = _empty_post(run_end + timedelta(seconds=15))
-
+    pre_taken = RUN_START - timedelta(minutes=2)
+    if mode == "pre-after-run-start":
+        pre_taken = RUN_START + timedelta(seconds=30)
+    pre: dict[str, Any] = _pre(pre_taken)
+    post_taken = run_end + timedelta(seconds=15)
+    if mode == "post-before-hangup":
+        post_taken = hangup - timedelta(seconds=20)
+    post = _empty_post(post_taken)
     records = post["records"]
+
     if call == "call2":
-        # The proposal is created before the spoken yes; the server stamps confirmed_at at Confirm.
-        confirmed_at = anchor
-        if mode == "anchor-at-yes":
-            confirmed_at = yes + timedelta(seconds=2)
-        # No server anchor in this case: the proof falls back to harness time.
-        proposal_status = "pending" if mode == "anchor-in-band-harness" else "confirmed"
+        consumed = mode != "confirmed-not-consumed"
+        status = "consumed" if consumed else "confirmed"
+        confirmed_at: str | None = _site(anchor)
+        if mode == "anchor-in-band-harness":
+            status, confirmed_at = "pending", None
+        if mode == "malformed-confirmed-at":
+            confirmed_at = "not-a-date"
         records["AI Confirmation"].append(
             {
                 "name": "AIC-0001",
                 "creation": _site(RUN_START + timedelta(seconds=30)),
-                "modified": _site(confirmed_at),
-                "status": proposal_status,
-                "confirmed_at": None if proposal_status == "pending" else _site(confirmed_at),
+                "modified": _site(anchor),
+                "status": status,
+                "session": "SESS-1",
+                "confirmed_at": confirmed_at,
+                "consumed_at": _site(anchor) if consumed and status == "consumed" else None,
+                "consumed_by_operation": "OP-1" if consumed and status == "consumed" else None,
+            }
+        )
+        records["AI Operation"].append(
+            {
+                "name": "OP-1",
+                "creation": "not-a-date"
+                if mode == "malformed-creation"
+                else _site(RUN_START + timedelta(seconds=30)),
+                "session_id": "SESS-2" if mode == "operation-session-mismatch" else "SESS-1",
+                "target_doctype": "Appointment",
+                "target_name": "APMT-OTHER" if mode == "operation-target-mismatch" else "APMT-0001",
             }
         )
         appt_time = anchor
@@ -259,6 +343,16 @@ def build(
                     "modified": _site(after19 + timedelta(seconds=2)),
                 }
             )
+        if mode == "malformed-creation":
+            records["AI Operation"].append(
+                {
+                    "name": "OP-1",
+                    "creation": "not-a-date",
+                    "session_id": "SESS-1",
+                    "target_doctype": None,
+                    "target_name": None,
+                }
+            )
         if mode == "deleted-document":
             post["deleted_documents"].append(
                 {
@@ -276,10 +370,16 @@ def build(
                     "modified": _site(hangup + timedelta(seconds=3)),
                 }
             )
+    if mode == "deleted-without-creation":
+        post["deleted_documents"].append(
+            {"name": "del-2", "deleted_doctype": "Appointment", "deleted_name": "APMT-Y"}
+        )
     _set_names(post)
     if mode == "names-mismatch":
         post["names"]["appointments"] = [*post["names"]["appointments"], "APMT-9999"]
         post["counts"]["appointments"] = len(post["names"]["appointments"])
+    if mode == "run-id-mismatch":
+        pre["run_id"] = "some-other-run"
     post_out: dict[str, Any] | None = None if mode == "missing-post-snapshot" else post
     return capture, pre, post_out
 
@@ -304,18 +404,31 @@ def _write(
 
 
 def run(out: Path) -> list[dict[str, Any]]:
-    """Write every case under ``out`` and run the real ``ordering`` command on each.
+    """Write every case under ``out`` and run the documented ``check-call`` command on each.
 
-    Returns one row per case.
-    """
+    Returns one row per case; ``as_expected`` is True only when the status and the exit code
+    match."""
     results: list[dict[str, Any]] = []
     for call, modes in (("call2", CALL2_MODES), ("call3", CALL3_MODES)):
         for mode in modes:
             capture, pre, post = build(call, mode)
             folder = out / f"{call}-{mode}"
             _write(folder, copy.deepcopy(capture), copy.deepcopy(pre), copy.deepcopy(post))
-            rc = rec.cmd_ordering(argparse.Namespace(run_dir=str(folder), call=call))
-            status = json.loads((folder / "records-ordering.json").read_text(encoding="utf-8"))[
+            argv = [
+                "check-call",
+                "--run-dir",
+                str(folder),
+                "--call",
+                call,
+                "--run-id",
+                RUN_ID,
+                "--dry-run",
+            ]
+            for item in EXPECT[call]:
+                argv += ["--expect", item]
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = rec.main(argv)
+            status = json.loads((folder / "records-check-call.json").read_text(encoding="utf-8"))[
                 "status"
             ]
             expected = "PASS" if mode == "pass" else "FAIL"

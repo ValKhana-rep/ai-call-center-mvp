@@ -26,7 +26,7 @@ import { settleRun, holdReservation } from "../lib/counter.mjs";
 import { operatorExit, ledgerFailureLines, LEDGER_NOT_FINALIZED_EXIT, LEAK_REFUSAL_EXIT } from "../lib/exit.mjs";
 import { createHash } from "node:crypto";
 import { closeBrowserForCoverage } from "../lib/teardown.mjs";
-import { gapRemainingMs, offsetSample, summarizeClock, buildMarkers, buildOrderingCapture, fetchClockSample, TOLERANCE_S, MIN_GAP_MS as GAP_MS, CAPTURE_SCHEMA } from "../lib/timing.mjs";
+import { gapRemainingMs, offsetSample, summarizeClock, startSampleProblem, buildMarkers, buildOrderingCapture, fetchClockSample, TOLERANCE_S, MIN_GAP_MS as GAP_MS, CAPTURE_SCHEMA, RTT_CAP_MS } from "../lib/timing.mjs";
 import { synthesizeEvents, syntheticSample } from "../ordering-dry-run.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1230,7 +1230,16 @@ test("PR #24 review: a Gemini docs-link (ai.google.dev) 429 or 403 line is a pro
   assert.equal(stopRuleForLine('HTTP Request: GET https://ai.google.dev/gemini-api/docs/rate-limits "HTTP/1.1 429 Too Many Requests"'), "http_429");
   assert.equal(stopRuleForLine('HTTP Request: GET https://ai.google.dev/gemini-api/docs/quickstart "HTTP/1.1 403 Forbidden"'), "http_403");
   assert.equal(stopRuleForLine('HTTP Request: GET https://example.dev/docs "HTTP/1.1 429 Too Many Requests"'), null, "a non-provider host is still scoped out");
-  assert.equal(PROVIDER_HOST_RE.test("ai.google.dev"), true);
+  assert.equal(stopRuleForLine('HTTP Request: GET https://ai.google.dev/x "HTTP/1.1 429 Too Many Requests"'), "http_429");
+});
+
+test("PR #28 review: the Gemini docs host is matched as a hostname, never as a substring", () => {
+  // Only a proper hostname suffix of google.dev is a provider host: notgoogle.dev and google.dev.example.invalid are not.
+  assert.equal(stopRuleForLine('GET https://notgoogle.dev/docs "HTTP/1.1 429 Too Many Requests"'), null, "notgoogle.dev is not a provider host");
+  assert.equal(stopRuleForLine('GET https://google.dev.example.invalid/docs "HTTP/1.1 403 Forbidden"'), null, "google.dev.example.invalid is not a provider host");
+  assert.equal(stopRuleForLine('GET https://google.dev/docs "HTTP/1.1 429 Too Many Requests"'), "http_429", "google.dev itself is");
+  assert.equal(stopRuleForLine('GET https://api.google.dev/docs "HTTP/1.1 403 Forbidden"'), "http_403", "a subdomain at a dot boundary is");
+  assert.equal(PROVIDER_HOST_RE.test("googleapis.com"), true, "the other provider hosts are unchanged");
 });
 
 test("booking window: a weekend weekday_date is refused at live preflight; a weekday in the window is accepted", () => {
@@ -1350,7 +1359,8 @@ test("handshake records (real InvalidStatus, redacted by the worker) feed throug
 test("X-10 tolerance: T is 3 s (inside the register's 2-5 s band) and the yes-to-click gap is 3 x T", () => {
   assert.equal(TOLERANCE_S, 3);
   assert.equal(GAP_MS, 9000);
-  assert.equal(CAPTURE_SCHEMA, "acc-voice-ordering-capture/1");
+  assert.equal(CAPTURE_SCHEMA, "acc-voice-ordering-capture/2");
+  assert.equal(RTT_CAP_MS, 1000, "a sample over 1 s round trip is unusable");
   assert.equal(gapRemainingMs(1000, 1000 + 4000), 5000, "4 s after the yes: 5 s still to wait");
   assert.equal(gapRemainingMs(1000, 1000 + 9000), 0, "exactly 3 x T after: nothing to wait");
   assert.equal(gapRemainingMs(1000, 60000), 0, "long after: never negative");
@@ -1368,18 +1378,29 @@ test("X-10 clock sample: a Date header gives the offset from the request midpoin
 });
 
 test("X-10 clock verdict: OK with the mean offset; MISSING, UNRELIABLE and DRIFT are not OK", () => {
-  const sample = (phase, offsetMs, rttMs = 80) => ({ phase, offset_ms: offsetMs, rtt_ms: rttMs, uncertainty_ms: 540 });
+  const sample = (phase, offsetMs, rttMs = 80) => ({ phase, offset_ms: offsetMs, rtt_ms: rttMs, uncertainty_ms: 500 + rttMs / 2, date_header: "Wed, 09 Dec 2026 14:00:00 GMT" });
   const ok = summarizeClock(sample("start", 1000), sample("end", 1400));
   assert.equal(ok.status, "OK");
   assert.equal(ok.offset_ms, 1200, "mean of the two offsets");
   assert.equal(ok.drift_ms, 400);
+  assert.equal(ok.band_ms, 3000, "band = max(T, uncertainty + drift)");
   assert.equal(summarizeClock(sample("start", 1000), null).status, "MISSING", "an absent end sample fails");
   assert.equal(summarizeClock({ phase: "start", error: "no usable Date header" }, sample("end", 1000)).status, "MISSING");
-  assert.equal(summarizeClock(sample("start", 1000, 3500), sample("end", 1000)).status, "UNRELIABLE", "round trip above T");
+  assert.equal(summarizeClock({ ...sample("start", 1000), date_header: null }, sample("end", 1000)).status, "MISSING", "raw Date header removed fails");
+  assert.equal(summarizeClock(sample("start", 1000, 1001), sample("end", 1000)).status, "UNRELIABLE", "round trip above the 1 s cap");
+  assert.equal(summarizeClock(sample("start", 1000, 3500), sample("end", 1000)).status, "UNRELIABLE", "round trip above the 1 s cap");
+  assert.equal(summarizeClock(sample("start", 0, 900), sample("end", 2500)).band_ms, 950 + 2500, "uses the worst uncertainty plus drift");
   const drift = summarizeClock(sample("start", 1000), sample("end", 5000));
   assert.equal(drift.status, "DRIFT", "start and end differ by more than T");
   assert.equal(drift.drift_ms, 4000);
   assert.equal(summarizeClock(sample("start", 0), sample("end", 3000)).status, "OK", "a drift of exactly T is within tolerance");
+});
+
+test("X-10 start sample: refused before the reservation when the Date header is missing or the round trip is over the cap", () => {
+  assert.equal(startSampleProblem({ phase: "start", error: "clock request failed" }), "clock sample missing");
+  assert.equal(startSampleProblem({ phase: "start", rtt_ms: 80, date_header: null }), "Date header missing");
+  assert.equal(startSampleProblem({ phase: "start", rtt_ms: 1001, date_header: "Wed, 09 Dec 2026 14:00:00 GMT" }), "clock sample round trip above the cap");
+  assert.equal(startSampleProblem({ phase: "start", rtt_ms: 1000, date_header: "Wed, 09 Dec 2026 14:00:00 GMT" }), null);
 });
 
 test("X-10 markers: found by step id and kind; the confirm click is #confirm; a missing marker is null", () => {
