@@ -6,8 +6,8 @@
 // Live mode (NOT run in prep): checks the pre-run record snapshot that the HUB wrote (ACC_VOICE_PRERUN_SNAPSHOT),
 // reserves one call in the single ledger (ACC_VOICE_CALL_COUNTER) BEFORE minting, mints a 15-minute token
 // with lk, connects caller.html to LIVEKIT_URL, runs the scenario, hangs up, seals a redacted bundle.
-// No retry, no second call, no paid fallback. Record snapshots and record checks run ON THE HUB with the
-// read-back identity there; this machine never holds the read-back key and runs no record program.
+// No retry, no second call, no paid fallback. Record snapshots are taken ON THE HUB (hub-snapshot); this
+// machine holds no record credential and runs no record program.
 // A quota, rate-limit (429 / RESOURCE_EXHAUSTED) or model-access line in the worker log (ACC_WORKER_LOG)
 // stops the run at once and marks the call FAILED-STOP in the ledger (lib/stoprules.mjs).
 // Live inputs are explicit: --run-root (or ACC_VOICE_RUN_ROOT), --keys-file (or ACC_VOICE_ENV_FILE),
@@ -94,7 +94,7 @@ async function main(args) {
   if (!args.offline && !isHttpUrl(siteClockUrl)) {
     throw new Error("live mode needs ACC_SITE_CLOCK_URL (absolute http or https URL of the site, for the clock offset)");
   }
-  // Run id (X-10 binding): the Hub takes the same value as --run-id for the pre-run snapshot and the post-hangup timeline.
+  // Run id (X-10 binding): the Hub takes the same value as --run-id for both hub-snapshot files.
   // The checker refuses any capture or snapshot bound to another run. Refused before any reservation.
   const runId = args.offline ? null : process.env.ACC_VOICE_RUN_ID;
   if (!args.offline && !RUN_ID_RE.test(runId ?? "")) {
@@ -452,7 +452,7 @@ async function main(args) {
       clockEnd = await fetchClockSample(siteClockUrl, "end");
       log.event("clock_sample", { phase: "end", ok: !clockEnd.error });
       verdict.pending_hub_steps = [
-        "post-hangup timeline (Hub: timeline --run-id, read-back identity)",
+        "post-hangup timeline (Hub: hub-snapshot --label post-hangup, same --run-id)",
         "record checks (Hub: check-call --call, --run-id, --expect; ordering proof and record rules)",
       ];
     }
@@ -661,8 +661,8 @@ async function shot(page, runDir, label, log) {
   log.event("snapshot_taken", { label: safe });
 }
 
-// Pre-run record snapshot, taken ON THE HUB just before the call (acc_voice_records.py snapshot, with the
-// read-back identity on the Hub). This machine never holds the read-back key and runs no record program.
+// Pre-run record snapshot, taken ON THE HUB just before the call (acc_voice_records.py hub-snapshot, a
+// read-only database read). This machine holds no record credential and runs no record program.
 // The harness only reads the finished file named by ACC_VOICE_PRERUN_SNAPSHOT: it must be complete, match
 // the Q14 baseline and be fresh (taken_at within the freshness window). Returns true only if all hold.
 // Fixed reasons only; the file path is never echoed.

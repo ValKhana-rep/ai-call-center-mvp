@@ -1,8 +1,9 @@
 # Phase 1: record checks and fixture cleanup (acc-demo)
 
 Scope: what calls 1–3 can create on the demo site, the deterministic checks that decide record
-outcomes, and the cleanup steps. Nothing here has been run. The checks run from the operator's
-workstation with the read-back identity; cleanup runs on the Hub, by hand, after owner approval.
+outcomes, and the cleanup steps. Nothing here has been run on the Hub. All record evidence is read on the Hub
+by one read-only command, `hub-snapshot` (section 2.2); the checks themselves read only its JSON files.
+Cleanup runs on the Hub, by hand, after owner approval.
 
 Synthetic data only. The demo site is `acc-demo` on the product host (ValKhana Hub).
 
@@ -15,25 +16,37 @@ you choose; no workstation path is built into any tool (see README, "Live inputs
    call runs; a new file for every run (README, "Pre-call checklist"). A same-file rewrite that keeps the
    bytes already read is a documented limit: this rule is the control, not the watcher alone.
 2. The ledger is the one existing file; no `.lock` and no `.halt`.
-3. The Hub pre-run snapshot is taken within 30 minutes of the call (section 2.2, step 1).
+3. The Hub pre-run `hub-snapshot` is taken within 30 minutes of the call (section 2.2, step 1).
 4. `ACC_SITE_CLOCK_URL` is set (ordering proof, section 2.3). The run refuses before any reservation without it.
-5. For calls 2 and 3 the post-hangup file is the `timeline` (section 2.2, step 2), not `snapshot`.
+5. The post-hangup file is a second `hub-snapshot`, labelled `post-hangup` (section 2.2, step 3). It is the timeline.
 6. `ACC_VOICE_RUN_ID` is set to one name for the run (1-140 characters: letters, digits, dot, underscore, hyphen). The
-   harness refuses before any reservation without it. The same value is the Hub `--run-id` for the pre-run snapshot,
-   the timeline and `check-call`; a snapshot or capture bound to another run fails.
-7. Calls 2 and 3 use **no mid-call snapshot**. Their record and ordering checks run after hangup from the pre-run
-   snapshot and the post-hangup timeline only (section 2.3).
-8. **Site gate: the ingress serves the demo site (round 5; operator, before the first live call).** Every record check
-   compares site **labels** (`ACC_SITE`, written into each snapshot). A matching label does not prove that
-   `ACC_BASE_URL` reaches that site: the ingress-to-site mapping is operator-trusted (`scripts/acceptance/README.md`,
-   "Endpoint trust"). Before the call, on the Hub, run the two reads below and record both values and the date in the run
-   folder. Stop if they differ, or if the value also exists on another site behind the same host.
-   - (a) Bench side: `bench --site <site> mariadb` with `SELECT name FROM tabCompany WHERE name = '<demo company>';`
-     (one non-secret, site-unique name chosen for the demo site; it is not a credential).
-   - (b) Ingress side: the read-back key, through `ACC_BASE_URL` only (no other host), reads the same Company name with
-     `frappe.client.get_list` on `Company`, `fields=["name"]`, `filters` on that name.
-   No script runs this gate and no Hub call is added for it. A pass here is a label-and-endpoint proof only as far as
-   the operator's ingress is what it is documented to be.
+   harness refuses before any reservation without it. The same value is `--run-id` for both `hub-snapshot` commands and
+   `check-call`; a snapshot or capture bound to another run fails.
+7. Calls 2 and 3 use **no mid-call snapshot**. Their record and ordering checks run after hangup from the pre-run and
+   post-hangup snapshots only (section 2.3). The Q14 baseline (`ACC_VOICE_BASELINE`) must also be a `hub-snapshot`
+   file: a baseline read over HTTP counts no HD Ticket and may not match.
+8. **Site gate: the ingress serves the demo site (round 5; operator, before the first live call).** `hub-snapshot`
+   reads the bench site named by `--site`. A matching site **label** does not prove that the address the call uses
+   reaches that site: the ingress-to-site mapping is operator-trusted (`scripts/acceptance/README.md`, "Endpoint
+   trust"). Choose one non-secret value that should exist only on the demo site (a demo Company name). Before the call,
+   on the Hub, do all three reads and record the results and the date in the run folder:
+   - (a) Bench side: `bench --site <site> mariadb` with `SELECT name FROM tabCompany WHERE name = '<demo company>';`.
+   - (b) Ingress side: through `ACC_BASE_URL` only (no other host), with an identity that can already read `Company`
+     (add no permission for this), read the same name with `frappe.client.get_list` on `Company`, `fields=["name"]`.
+   - (c) Every other site on the bench: the value must be absent. In the backend container's bench folder:
+
+     ```bash
+     for f in sites/*/site_config.json; do
+       s=$(basename "$(dirname "$f")")
+       printf '%s: ' "$s"
+       echo "SELECT COUNT(*) FROM tabCompany WHERE name = '<demo company>';" | bench --site "$s" mariadb --batch --skip-column-names
+     done
+     ```
+
+     Expect `1` for `<site>` and `0` for every other site listed.
+
+   Stop if (a) and (b) differ, if any other site counts more than 0, or if a site cannot be read. No script runs this
+   gate. It covers the sites on this bench only: a different host or bench behind the ingress is not detected by (c).
 
 ## 1. What the calls can create
 
@@ -49,16 +62,17 @@ you choose; no workstation path is built into any tool (see README, "Live inputs
 
 ## 2. Deterministic record checks
 
-Implemented in `scripts/acceptance/acc_voice_records.py` (read-only; read-back identity only).
-Counts and record names come from `frappe.client.get_count` and `frappe.client.get_list` through
-`AcceptanceClient`. Every record query is preceded by `frappe.auth.get_logged_user`: the read-back
-key must authenticate as `ACC_READBACK_USER` (default `acc.readback@example.test`) and must not
-authenticate as `ACC_RECEPTIONIST_USER` (required). Otherwise the tool exits 1 and writes no file.
+Implemented in `scripts/acceptance/acc_voice_records.py` (read-only, standard library only). Counts, record names,
+times and links come from `hub-snapshot` files. **No record is read over HTTP and no read-back key is used**: the
+read-back identity has no read on TP Call Log, AI Handoff Grant, Deleted Document and AI Operation, its HD Ticket
+listing returns no rows without an error, and a Deleted Document read grant would expose the full JSON of deleted
+documents. The council decided not to grant it. `check`, `check-call`, `postcheck` and `resolve-session` refuse a file
+that `hub-snapshot` did not write.
 
 Snapshots: `pre-run` (before the call reserves a slot; **required** in live mode, and the run aborts before
 reservation and token minting if it does not pass) and `post-hangup` (after teardown, after a 5 s wait for the
-worker's shutdown write). Call 1 keeps its own labels (`after-step2`). **Calls 2 and 3 take no mid-call
-snapshot**: their rules read only `pre-run` and `post-hangup` (the timeline, with creation times).
+worker's shutdown write). Call 1 keeps its own label (`after-step2`). **Calls 2 and 3 take no mid-call
+snapshot**: their rules read only `pre-run` and `post-hangup`.
 
 | Call | Rule (from → to, metric, expected delta) |
 |---|---|
@@ -90,29 +104,22 @@ A zero-creation rule (delta 0) also compares the **name sets** of its two snapsh
 is replaced by another one with the same count therefore fails. A snapshot without a complete name
 list (or with a name list whose length differs from its count) fails with a fixed reason.
 
-**Session lookup (read-only, `resolve-session`).** This is the source of every positive `--expect`
-name and of the cleanup list. Starting point: the LiveKit room name, which the harness logs in
-`events.jsonl` as the `token_claims` event (`room`).
+**Session lookup (`resolve-session`).** This is the source of every positive `--expect`
+name and of the cleanup list. It reads the post-hangup snapshot, not the site. Starting point: the LiveKit room name,
+which the harness logs in `events.jsonl` as the `token_claims` event (`room`).
 
 1. `AI Session` with `external_session_ref` equal to the room name. The worker sets this (agent.py,
    `external_ref`; names up to 140 characters are used unchanged). Exactly one must match.
 2. `AI Operation` rows with `session_id` equal to that session's name. Each row gives
    `target_doctype` and `target_name`: the record the operation wrote (for example the `Appointment`
-   of the booking). The `Event` is the `calendar_event` of that Appointment, read in Desk.
+   of the booking). The `Event` is that Appointment's `calendar_event`, reported beside it.
 3. `TP Call Log` is `AI-CALL-<session>`, using the session name from step 1.
 
-```powershell
-& $py $chk resolve-session --room "<room from events.jsonl>" --out "<run folder>\session-lookup.json" --env-file "<readback env file>"
+```bash
+python3 scripts/acceptance/acc_voice_records.py resolve-session --snapshot "$RUN/record-snapshots/post-hangup.json" --room "<room from events.jsonl>" --out "$RUN/session-lookup.json"
 ```
 
 A failed `resolve-session` lookup (no matching session, or an error) also means the call goes to owner review, not auto-pass. A fallback or substitute method does not lift this owner-review requirement.
-
-**Read-back permission.** The read-back role is not verified for `AI Session` or `AI Operation` on
-the live site. This change could not query the site. Code evidence: `acc_e2e15.py` already reads
-`AI Session` with the read-back credential. If `resolve-session` fails with an error class of
-`RuntimeError` or `ValueError` (for example a permission refusal from the site), no permission is
-added. Use the existing in-process read-only admin count method instead, and record that choice in
-the run folder.
 
 The expected names must come from the **session lookup** in section 2.1, not from snapshot diffs.
 Each `TP Call Log` is named `AI-CALL-<session_id>`, where `<session_id>` is the `AI Session` name, so
@@ -120,62 +127,58 @@ Each `TP Call Log` is named `AI-CALL-<session_id>`, where `<session_id>` is the 
 `--expect` names for call 2 (`appointments`, `events`, `call_logs`) come from that lookup too.
 
 Pass means every rule holds and every snapshot exists. A missing snapshot is a FAIL. Calls 2 and 3 are checked
-with `check-call` (section 2.3), which applies the count and attribution rules above to the pre-run snapshot and
-the post-hangup timeline and runs the ordering proof in the same call. `check` covers call 1 only. It writes
+with `check-call` (section 2.3), which applies the count and attribution rules above to the pre-run and post-hangup
+snapshots and runs the ordering proof and the counter check in the same call. `check` covers call 1 only. It writes
 `records-check.json` into the run folder.
 
-Commands (run from the repository root; set the read-back env file and the snapshot program in the
-shell, not in the repository):
+## 2.2 Hub run order
 
-```powershell
-$py  = "<path to the worker venv python, stdlib only>"
-$chk = ".\scripts\acceptance\acc_voice_records.py"
-& $py $chk check --run-dir "<run folder>" --call call1 --expect "call_logs=AI-CALL-<session>"
-& $py $chk check-call --run-dir "<run folder>" --call call2 --run-id "<ACC_VOICE_RUN_ID>" --expect "appointments=<APPT name>" --expect "events=<EV name>" --expect "call_logs=AI-CALL-<session>"
-```
+`hub-snapshot` runs ON THE HUB (product host), by an operator with bench access (the Hub operator is an agent session
+on the Hub). The harness runs on the operator's workstation and writes `ordering-capture.json`, the run window and
+markers. Files move between the two; no key does.
 
-## 2.2 Hub run order (the read-back key never leaves the Hub)
+**What `hub-snapshot` does.** One `bench --site <site> mariadb` session (with `--container`, `docker exec -i` into the
+backend container), fixed SQL on stdin, argv list, no shell:
 
-The read-back identity and key exist only on the Hub (product host). Every record snapshot and record
-check runs there. This machine receives the finished JSON files and nothing else. No record program is
-run by the harness (ACC_RECORD_SNAPSHOT_PROGRAM is retired).
+- `REPEATABLE READ`, `READ ONLY`, `START TRANSACTION WITH CONSISTENT SNAPSHOT`: every record, tombstone and counter is
+  read as of one instant. A record deleted while the command runs is either still listed, or gone with its Deleted
+  Document row; never neither.
+- `taken_at` is the database server clock, UTC, in microseconds.
+- Records: Appointment, Event, AI Confirmation, AI Session, AI Verification Challenge, AI Operation (with
+  `session_id`), HD Ticket, TP Call Log, AI Handoff Grant (names, times and link fields only); the synthetic contact's
+  Appointment count; Deleted Document rows for counted doctypes (`name`, `deleted_doctype`, `deleted_name`,
+  `creation`; **never `data`**); the `tabSeries` counters `''` and `EV`.
+- Output is never printed. Any failure (bench exit, a missing or non-InnoDB table, a partial or unexpected line, a
+  listing that disagrees with its count) prints the error class only and writes no file.
 
-Single documented commands, run ON THE HUB from the repository root (`<hub env>` is the Hub-only
-read-back env file; its values are never copied, printed or put in a chat):
+`$RUN_ID` is `ACC_VOICE_RUN_ID`, `$RUN` the run folder on the Hub, `$BACKEND` the backend container
+(`ACC_BACKEND_CONTAINER`). Run from a checkout of this branch on the Hub:
 
 ```bash
-# 1. Pre-run baseline, immediately before a call (the harness refuses it if older than 30 minutes). Bound to the run.
-python3 scripts/acceptance/acc_voice_records.py snapshot --label pre-run --run-id "$RUN_ID" --out "$RUN/record-snapshots/pre-run.json" --env-file "<hub env>"
-
-# 2. Post-hangup, after the harness run and its 5 s wait. Calls 2 and 3: `timeline` (creation times and links for the
-#    ordering proof). Call 1 may use `snapshot` with its own label.
-python3 scripts/acceptance/acc_voice_records.py timeline --label post-hangup --run-id "$RUN_ID" --out "$RUN/record-snapshots/post-hangup.json" --env-file "<hub env>"
-
-# 3. Record checks and ordering proof for calls 2 and 3 (one command; no key needed for this step).
+# 1. HUB: pre-run, immediately before the call (the harness refuses it if older than 30 minutes).
+python3 scripts/acceptance/acc_voice_records.py hub-snapshot --label pre-run --run-id "$RUN_ID" --site acc-demo --container "$BACKEND" --out "$RUN/record-snapshots/pre-run.json"
+# 2. Copy pre-run.json to the workstation, set ACC_VOICE_PRERUN_SNAPSHOT to it, run the harness (harness README).
+#    Then copy the harness bundle (ordering-capture.json, events.jsonl, record-snapshots/) to $RUN on the Hub.
+# 3. HUB: post-hangup (the timeline), after the harness has exited.
+python3 scripts/acceptance/acc_voice_records.py hub-snapshot --label post-hangup --run-id "$RUN_ID" --site acc-demo --container "$BACKEND" --out "$RUN/record-snapshots/post-hangup.json"
+# 4. Names for --expect (section 2.1).
+python3 scripts/acceptance/acc_voice_records.py resolve-session --snapshot "$RUN/record-snapshots/post-hangup.json" --room "<room from events.jsonl>" --out "$RUN/session-lookup.json"
+# 5. Check (call 2 shown; call 3 expects call_logs only).
 python3 scripts/acceptance/acc_voice_records.py check-call --run-dir "$RUN" --call call2 --run-id "$RUN_ID" --expect "appointments=<APPT>" --expect "events=<EV>" --expect "call_logs=AI-CALL-<session>"
 ```
 
-`$RUN_ID` is the `ACC_VOICE_RUN_ID` the harness was started with. Call 1 uses `check --call call1` (section 2).
-Calls 2 and 3 also need the two `series-snapshot` files (section 2.4): run each one right after its record snapshot.
+Where bench is on the host instead of a container, replace `--container "$BACKEND"` with `--bench-dir "<bench dir>"`.
+Steps 4 and 5 read files only, so they can also run on the workstation after copying `post-hangup.json` back.
+Call 1 takes `hub-snapshot --label after-step2` and `post-hangup`, then `check --call call1`.
 
-`$RUN` is the run folder copied to the Hub (its `record-snapshots/` holds `pre-run.json`).
-Only `pre-run.json` travels back to the operator machine before the call, as the file that
-`ACC_VOICE_PRERUN_SNAPSHOT` names. Its counts and names are not secret; the read-back key is.
-
-The read-back env file keeps the names used by the check (`ACC_READBACK_USER`, `ACC_RECEPTIONIST_USER`) and
-the key pair; neither is printed.
-
-The `--env-file` must hold `ACC_BASE_URL`, `ACC_SITE`, `ACC_READBACK_KEY`, `ACC_READBACK_SECRET`,
-plus `ACC_READBACK_USER` and `ACC_RECEPTIONIST_USER` (names of the two Frappe users; no secret
-values). The read-back key stays on the Hub (orchestrator decision, 2026-12-08: it does not move to the operator
-machine). Any Hub-side delivery follows owner decision O-3: never stored in the repository or the chat.
+The snapshot files hold record names (an Appointment name carries the synthetic customer's name), times, link fields
+and counts. They hold no contact values and no key. Keep them with the run evidence.
 
 ### 2a. Post-hoc check for call 1 (no pre-run snapshot)
 
-Call 1 ran with `ACC_RECORD_SNAPSHOT_PROGRAM` unset, so it has no `pre-run` snapshot and the rules
-above cannot run for it. Rather than repeat the call (cap of 3 calls, 1 used), ask the site what
-was **created or edited inside the call window**. The mode is `postcheck` in the same script. It is
-read-only and uses the read-back identity only.
+Call 1 ran with no pre-run snapshot, so the rules above cannot run for it. Rather than repeat the call, ask what
+was **created or edited inside the call window**. The mode is `postcheck` in the same script. It reads one
+`hub-snapshot` taken at or after the window end (a snapshot taken earlier is refused).
 
 | Rule | Expected |
 |---|---|
@@ -192,35 +195,30 @@ offsets and impossible dates are refused before any site call. Example from the 
 a margin as the end. A wider window can only add rows, so a pass stays meaningful but less
 attributable: pass the expected name whenever you have it.
 
-```powershell
-& $py $chk postcheck --run-dir "<run folder>" --call call1 --window-start 2026-12-08T01:44:00Z --window-end 2026-12-08T01:56:00Z --expect-call-log AI-CALL-<session> --env-file "<readback env file>"
+```bash
+python3 scripts/acceptance/acc_voice_records.py hub-snapshot --label call1-posthoc --run-id call1-posthoc --site acc-demo --container "$BACKEND" --out "<run folder>/call1-posthoc.json"
+python3 scripts/acceptance/acc_voice_records.py postcheck --run-dir "<run folder>" --call call1 --snapshot "<run folder>/call1-posthoc.json" --window-start 2026-12-08T01:44:00Z --window-end 2026-12-08T01:56:00Z --expect-call-log AI-CALL-<session>
 ```
 
 It writes `records-postcheck.json` into the run folder (rule names, counts, the window in UTC and
 site clock, the created `TP Call Log` name; no contact values) and exits 0 only on `PASS`. Without
-`--expect-call-log` the status is `PASS-UNATTRIBUTED` and the exit code is 4. An unreachable site, an
-identity mismatch or a malformed timestamp is a FAIL with the error class only. A pass does not
+`--expect-call-log` the status is `PASS-UNATTRIBUTED` and the exit code is 4. A missing or unusable snapshot, or a
+malformed timestamp, is a FAIL with the error class only. A pass does not
 replace the owner's check of the spoken answers from the audio, or the G-2 gap for step 19. It shows
 only that no booking, ticket, confirmation, challenge or handoff grant was created or edited in the
-window, and that exactly one call log row exists.
+window, and that exactly one call log row exists. It cannot see a record deleted before the snapshot was taken.
 
 ## 2.3 Ordering proof for calls 2 and 3 (council X-10, option a)
 
-The mid-call snapshots for calls 2 and 3 cannot run on the operator machine (the read-back key stays on the Hub)
-and are not used. They are replaced by one post-call Hub check, `check-call`, which combines the ordering proof with
-the record count and attribution rules of section 2. Full rules and limits: harness README, "Ordering proof".
+There are no mid-call snapshots for calls 2 and 3. They are replaced by one post-call check, `check-call`, which
+combines the ordering proof with the record count, attribution and series-counter rules. Full rules and limits: harness
+README, "Ordering proof".
 
-Run order for a call 2 or 3 run (`$RUN_ID` = `ACC_VOICE_RUN_ID`):
-
-1. Before the call: `snapshot --label pre-run --run-id $RUN_ID` on the Hub (step 1 above), then `series-snapshot --label pre-run` (section 2.4). Start the harness with
-   `ACC_VOICE_RUN_ID` set. It writes `ordering-capture.json` into the bundle: the two raw clock samples (send and
-   receive times and the Date header), and the step markers (run start, yes, Confirm click, step 13 or 19, hangup,
-   run end).
-2. After the harness: copy the bundle to the Hub. `timeline --label post-hangup --run-id $RUN_ID` (step 2 above), then `series-snapshot --label post-hangup` (section 2.4).
-3. On the Hub: `check-call --run-dir "$RUN" --call call2|call3 --run-id $RUN_ID --expect ...`. It writes
-   `records-ordering.json` and `records-check-call.json`. Only status PASS counts (exit 0; exit 4 means PASS without an
-   attributed name and does not count).
-4. Keep both JSON reports, `ordering-capture.json` and both snapshots in the bundle.
+Run order: section 2.2, steps 1-5. The harness writes `ordering-capture.json` into the bundle: the two raw clock samples
+(send and receive times and the Date header), and the step markers (run start, yes, Confirm click, step 13 or 19, hangup,
+run end). `check-call` writes `records-ordering.json` and `records-check-call.json`. Only status PASS counts (exit 0;
+exit 4 means PASS without an attributed name and does not count). Keep both JSON reports, `ordering-capture.json` and
+both snapshots in the bundle.
 
 What the ordering proof checks (`acc_voice_records.py`, `evaluate_ordering`):
 
@@ -243,16 +241,19 @@ What the ordering proof checks (`acc_voice_records.py`, `evaluate_ordering`):
 - Call 2, unstamped rows (round 5): an AI Confirmation with no `confirmed_at` that is confirmed or consumed (or has a
   `consumed_at`) and whose creation, `consumed_at` or modification falls in the window FAILS the call, even beside a valid
   anchor. An older row consumed inside the window is therefore named, not ignored.
-- The rows new since the pre-run snapshot are exactly the rows created in the window (names compared, not only counts).
+- Both calls (round 6): an AI Confirmation whose `consumed_at` is in the window and that is not the anchor FAILS,
+  whatever its `confirmed_at`. Call 3 has no anchor, so any consumption in its window fails.
+- The rows new since the pre-run snapshot are exactly the rows created in the window (names compared, not only counts),
+  for every counted doctype including HD Ticket and AI Verification Challenge.
   No Deleted Document for a counted doctype is in the window. Malformed creation or confirmation times fail.
-- The pre-run snapshot is not after the run started, and the post-hangup timeline is not before the hangup (beyond the
-  band). The ordering window runs from the run start less the band to the end of the timeline. The series counter
-  queries are checked against that window in milliseconds (section 2.4). All four snapshots carry one site **label**
+- The ordering window runs from the run start less the band to the post-hangup `taken_at`. The pre-run `taken_at` is at
+  or before the window start, and the post-hangup `taken_at` is at or after the hangup plus the band. Both are the
+  database clock in microseconds, with no further tolerance. Both snapshots carry one site **label**
   (a label match, not an endpoint check: pre-call gate 8).
 
 Before any live call, the checker and the capture are dry-run without a site:
-`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` (63 cases: 40 for call 2 and 23 for call 3; each case runs the real
-`check-call` command and must match its expected status and exit code) and
+`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` (65 cases: 41 for call 2 and 24 for
+call 3; each case runs the real `check-call` command and must match its expected status and exit code) and
 `node ordering-dry-run.mjs scenarios\call2.yaml` (harness capture, no browser).
 
 Still required before a live call 2 or 3 (not solved by the checker; listed so they are not assumed):
@@ -268,8 +269,11 @@ Still required before a live call 2 or 3 (not solved by the checker; listed so t
   must be done: (1) verify at runtime, on the Hub, the effective delete permissions of every AI principal (the source
   reading is not enough), and (2) account for any human delete in the window of the run. (ii) Hash, field and autoincrement doctypes (AI Confirmation, AI Handoff Grant, AI
   Verification Challenge, TP Call Log) have no counter; a permanent delete of one is caught only by a Deleted Document row.
-- **Deleted Document read permission.** Reading Deleted Document needs the read-back user's read permission on that
-  doctype (SEC-02d). Without it the check fails closed.
+- **First Hub run.** `hub-snapshot` has not run on the Hub. Run it once before a live call and confirm it writes a
+  file, and that the `series` rows match the keys in section 2.4. It was exercised on a MariaDB 11.8.8 container with
+  made-up tables, not on a Frappe site.
+- **Rows committed late.** A read sees committed rows only. A row stamped before `taken_at` and committed after it is
+  not in that snapshot; the 5 s wait after hangup is the margin for the worker's shutdown write.
 
 ## 2.4 Series-backed counters (X-10 item 6): permanent deletes leave a gap
 
@@ -292,88 +296,53 @@ parses a dotted series in one pass.
 
 **Discrepancy to confirm on the Hub.** The comment in `apps/ai_call_center/ai_call_center/tests/test_book03_capacity.py`
 (line 580) names the Appointment counters `APMT-BOOK03 ...` rows. The pinned source says the key is `""`. The check
-does not depend on either reading being right: it fails closed (see "What fails"). The first Hub `series-snapshot`
+does not depend on either reading being right: it fails closed (see "What the check does"). The first Hub `hub-snapshot`
 shows which rows exist. If a created Appointment does not match its `""` row, stop and report; do not run a live call.
 
 ### What the check does
 
-`series-snapshot` (Hub, read-only) runs the fixed statement
-`SELECT name, current FROM tabSeries WHERE name IN ('', 'EV');` through `bench --site <site> mariadb --batch
---skip-column-names` on stdin. There is no user SQL, no write, and no read-back key: the bench site's own database login
-is used. Output is never printed; a failure prints the error class only and writes no file. The file carries
-`label`, `run_id` (`ACC_VOICE_RUN_ID`), `site`, `keys`, `series` (key to current value), and `query_started_at` and
-`query_finished_at` (UTC, **milliseconds**): the start and finish of the counter query itself (round 5). The window
-check uses these two times, not a whole-second stamp.
-
-`check-call` (calls 2 and 3) now REQUIRES `record-snapshots/series-pre-run.json` and
-`record-snapshots/series-post-hangup.json`. For each key, `post current - pre current` must equal the number of names
-the key numbers that are new between the pre-run snapshot and the post-hangup timeline. Missing, unreadable, unbound
-or malformed files FAIL. A created name that does not match its doctype's series pattern FAILS.
+The pre-run and post-hangup `hub-snapshot` files each carry `series` (key to current value), read in the same
+transaction as the records, so counters and records have one `taken_at`. `check-call` requires both. For each key,
+`post current - pre current` must equal the number of names the key numbers among the rows **created inside the window**
+(round 6). A number taken after the pre-run snapshot but before the window is therefore not explained and FAILS.
+Missing, unbound or malformed content FAILS, and so does a created name that does not match its doctype's series
+pattern.
 
 | Rule (in `records-check-call.json`, key `series`) | Fails when |
 |---|---|
-| series pre-run and post-hangup: present, bound to `ACC_VOICE_RUN_ID`, well formed | a file is missing (`file missing or unreadable`), its run id differs, or its counters are malformed |
-| series snapshots within 300 s of the pre-run snapshot and the timeline; pre-run query finishes before post-hangup query starts | a file was taken earlier or later than its pair allows |
-| series window (milliseconds, round 5): the pre-run counter query **finishes** at or before the window start (run start less the band); the post-hangup counter query **starts** at or after the window end (the timeline's `taken_at`) | a counter read 2 s after the window start, or 2 s before the window end, or after the hangup but before the timeline end. This is what the 300 s rule cannot see. No tolerance is added beyond the band already in the window start. |
-| site label match (round 5; a label check, not an endpoint check): both counter files, and both record snapshots, carry the same site label (`ACC_SITE`) | the labels differ, or a record snapshot has no site label (retake snapshots made before this change). It does not prove that `ACC_BASE_URL` serves the site: pre-call gate 8. |
+| series pre-run and post-hangup: hub snapshot present, bound to `ACC_VOICE_RUN_ID`, well formed | a file is missing, was not written by `hub-snapshot`, carries another run id, or has no or malformed counters |
+| bracket rules (in the ordering rules): pre-run `taken_at` at or before the window start; post-hangup `taken_at` at or after the hangup plus the band | a snapshot read too late (pre-run) or too early (post-hangup), to the microsecond |
+| site label match (a label check, not an endpoint check): both snapshots carry the same site (`--site`) | the labels differ. It does not prove that the call reached that site: pre-call gate 8. |
 | created names follow the series pattern (Appointment `APMT-<name>-####`, HD Ticket digits, Event `EV#####`) | a name the counter could not have produced |
 | `counter ''` (Appointment, HD Ticket): delta equals the names it numbers | any gap (a number taken and not kept) or an unexplained number |
 | `counter 'EV'` (Event): delta equals the names it numbers | any gap |
 
-A gap in the window therefore FAILS the call with the counter rule, and nothing else is needed to see it. The record
-snapshots (`pre-run.json`, `post-hangup.json`) now carry `site` (`ACC_SITE`). A snapshot taken before this change has no
-site and the check fails closed: retake the pre-run snapshot and the timeline. `--site` in `series-snapshot` must equal
-`ACC_SITE` in the read-back env file, or the check FAILS.
+A gap in the window therefore FAILS the call with the counter rule, and nothing else is needed to see it.
 
-### Hub commands (read-only; run ON THE HUB from the repository root)
-
-`$RUN_ID` is `ACC_VOICE_RUN_ID`, `$RUN` the run folder on the Hub, `<site>` the bench site (`acc-demo`), and
-`<bench dir>` the bench folder. Run each series snapshot right after its record snapshot in section 2.2:
-
-```bash
-# A. Pre-run, immediately before the call (after `snapshot --label pre-run`, within 30 minutes of the call).
-python3 scripts/acceptance/acc_voice_records.py series-snapshot --label pre-run --run-id "$RUN_ID" --site <site> --bench-dir "<bench dir>" --out "$RUN/record-snapshots/series-pre-run.json"
-
-# B. Post-hangup, right after `timeline --label post-hangup` (after the harness run and its 5 s wait).
-python3 scripts/acceptance/acc_voice_records.py series-snapshot --label post-hangup --run-id "$RUN_ID" --site <site> --bench-dir "<bench dir>" --out "$RUN/record-snapshots/series-post-hangup.json"
-
-# C. Unchanged: the call 2 or 3 check now also reads both series files.
-python3 scripts/acceptance/acc_voice_records.py check-call --run-dir "$RUN" --call call2 --run-id "$RUN_ID" --expect "appointments=<APPT>" --expect "events=<EV>" --expect "call_logs=AI-CALL-<session>"
-```
-
-`--expect` names may now carry the customer name with a space (`APMT-Alex Rivera-0001`). Before this change the
-name pattern refused such names (exit 2), so a live call 2 with that persona could not be checked.
-
-Keep both series files in the bundle beside `records-check-call.json`. Only `check-call` status PASS (exit 0) counts.
+`--expect` names may carry the customer name with a space (`APMT-Alex Rivera-0001`).
 
 ### Dry run (no site, no network)
 
-`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` runs 56 synthetic cases through
-`check-call --dry-run`: 40 for call 2 and 23 for call 3. The pass case of each call must PASS; every other case must
-FAIL with exit 1. Ten series cases run for each call: `series-gap` adds one to the `''` counter (a number taken, no
-row) and FAILS on that counter rule alone; `series-missing` removes both series files and FAILS on `file missing or
-unreadable`; `series-stale` moves the post-hangup file 600 s away from the timeline; `series-run-id-mismatch` binds the
-files to another run; `series-pre-late` finishes the pre-run counter query one second before the hangup (passes the 300 s
-pairing, FAILS the window rule); `series-post-early` starts the post-hangup counter query 20 s before the hangup (FAILS
-the window rule); `series-other-site` names another site in the post-hangup file (FAILS the site label match);
-`series-pre-plus-2s` finishes the pre-run counter query 2 s AFTER the window start (FAILS, the unsafe direction);
-`series-post-minus-2s` starts the post-hangup counter query 2 s BEFORE the window end (FAILS);
-`series-post-between` starts it after the hangup but before the timeline end (FAILS). Call 2 cases pin the anchor:
-`anchor-missing` (no AI Confirmation) and `anchor-unstamped` (consumed, no `confirmed_at`) both FAIL, with no click
-fallback; `anchor-older-unstamped-consumed` adds an older row, consumed inside the window with no `confirmed_at`, beside a
-valid anchor, and FAILS (round 5).
+`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` runs 65 synthetic cases through
+`check-call --dry-run`: 41 for call 2 and 24 for call 3. The pass case of each call must PASS; every other case must
+FAIL with exit 1. Eleven cases run for each call: `series-gap` adds one to the `''` counter (a number taken, no row);
+`series-missing` removes the counters; `series-run-id-mismatch` binds the post-hangup file to another run;
+`series-other-site` names another site in it; `not-a-hub-snapshot` removes its `hub-snapshot` marker; `pre-late` and
+`pre-plus-2s` read the pre-run snapshot after the window start; `post-early` and `post-inside-band` read the
+post-hangup snapshot before the hangup plus the band; `ticket-before-window` creates an HD Ticket after the pre-run
+read and before the window; `consumed-in-window` consumes an older, stamped AI Confirmation inside the window. Call 2
+cases also pin the anchor: `anchor-missing` and `anchor-unstamped` FAIL with no click fallback, and
+`anchor-older-unstamped-consumed` FAILS beside a valid anchor.
 
-Tests: `tests/test_acceptance_voice_ordering.py` (run it with the repository's `uv run pytest`, or with the venv
-`python -m pytest tests/test_acceptance_voice_ordering.py`) covers the same fixtures, a created name outside its series
-pattern, the strict parser for `tabSeries` rows, the read-only SQL, a fail-closed `series-snapshot` with no file, the
-window rules to the millisecond, the site label match, the fail-closed window parser, and the residual below (a PASS,
-pinned on purpose).
+Tests: `tests/test_acceptance_voice_ordering.py` (`uv run pytest`) covers the same fixtures, the fixed read-only SQL
+(one consistent transaction, no `data` column, a LIMIT on every listing), the fail-closed output parser, the bracket
+edges to the microsecond, and the residual below (a PASS, pinned on purpose).
 
 ### Residual, stated
 
 - Hash, field and autoincrement doctypes (AI Confirmation, AI Handoff Grant, AI Verification Challenge, TP Call Log)
   have no counter. A permanent delete of one of them is caught only by a Deleted Document row. Their creation is still
-  checked, and a missing Deleted Document read permission still fails closed (below).
+  checked.
 - A counter shared across doctypes (`''`: Appointment and HD Ticket) is checked as one sum. A gap in one of them
   is visible; which of the two left it is not, and the name lists identify it.
 - If the Hub shows a different key than the source reading, the sums disagree and the check FAILS. That is the
@@ -413,7 +382,7 @@ procedure.
 
 Steps, in order:
 
-1. **Baseline (read-only, before call 1).** The `pre-run` snapshot must PASS the identity gate and
+1. **Baseline (read-only, before call 1).** The `pre-run` `hub-snapshot` must be written and must
    match the baseline recorded for the run in the run manifest (Q14). The harness reads that baseline
    from `ACC_VOICE_BASELINE` (an absolute path to the Q14 snapshot JSON, `counts` and `names`) and
    refuses to reserve a call if any required count differs. If the snapshot does not match, stop and
@@ -429,7 +398,7 @@ Steps, in order:
      qualifies only when it is the `calendar_event` of an Appointment that is itself attributed (an
      `AI Operation` target of this session, reported as `calendar_event` by `resolve-session`). The
      Event must also appear in the snapshot diff, and sit inside the window below. If
-     `resolve-session` cannot read the Appointment's `calendar_event`, that Event is not a candidate
+     `resolve-session` reports no `calendar_event` for the Appointment, that Event is not a candidate
      and the run is left for owner review (no guessing from timing);
    - its `creation` lies **inside the run window at both ends**: at or after the run start and before
      the run end, both in the site clock, as in section 2a. An open-ended lower bound is not enough.
@@ -448,18 +417,18 @@ Steps, in order:
      gates). It would need its own principal with delete rights on the five doctypes, and it would
      refuse any record whose name is not in the candidates file for the run window.
    No deletion is part of this prep.
-5. **Verify after cleanup (read-only).** Take `post-cleanup` with `snapshot`. Expect the names of
+5. **Verify after cleanup (read-only).** Take `post-cleanup` with `hub-snapshot`. Expect the names of
    appointments, events, ai_confirmations, hd_tickets and verification challenges to equal the
    `pre-run` names, and their counts to equal `pre-run` counts. `call_logs` stays at `pre-run` plus the
    calls' own rows.
 6. **Record the result** in the run folder: `cleanup-result.json` (names and counts before and after,
    operator, time, method used). Attach the candidates file from step 2.
 
-Commands for steps 1 and 5 (read-only):
+Commands for steps 1 and 5 (read-only, on the Hub):
 
-```powershell
-& $py $chk snapshot --label baseline-pre-call1 --out "<baseline folder>\pre-call1.json" --env-file "<readback env file>"
-& $py $chk snapshot --label post-cleanup --out "<run folder>\record-snapshots\post-cleanup.json" --env-file "<readback env file>"
+```bash
+python3 scripts/acceptance/acc_voice_records.py hub-snapshot --label baseline-pre-call1 --run-id "$RUN_ID" --site acc-demo --container "$BACKEND" --out "<baseline folder>/pre-call1.json"
+python3 scripts/acceptance/acc_voice_records.py hub-snapshot --label post-cleanup --run-id "$RUN_ID" --site acc-demo --container "$BACKEND" --out "<run folder>/record-snapshots/post-cleanup.json"
 ```
 
 ## 5. What is kept
@@ -480,14 +449,13 @@ Commands for steps 1 and 5 (read-only):
 
 | ID | Decision |
 |---|---|
-| O-3 | Readback credentials for the record checks come from `request_secret` at run time (file delivery, removed after the run). Not stored on the workstation. |
+| O-3 | Superseded for the record checks (round 6): they use no read-back credential. They need bench access on the Hub. |
 | O-5 | Cleanup method: (a) owner Desk deletion from the candidates list, or (b) a new reviewed synthetic-only command. Until decided, no run creates records that cannot be removed. |
 | O-7 | Video: omitted (no-video fallback above). Retention: no new period; existing evidence rules apply. |
 
 ## Known limit: record listing cap
 
-The snapshot lists the names of every counted record type through `acc_client.list_names`, which refuses
-when a type reaches 1000 rows. On a long-lived site, Event or TP Call Log will eventually pass that
-size and every live call will then stop before a slot is reserved. This fails closed (no call is spent),
-but it blocks testing: if it happens, narrow the snapshot to the run window instead of raising the cap
-blindly, and record the change.
+`hub-snapshot` lists up to 100,000 rows of each record type and refuses (no file) beyond that. Every listing carries
+an explicit LIMIT, because `bench mariadb` starts the client with `--safe-updates`, which otherwise cuts a SELECT to
+1000 rows without an error. The files grow with the site's history. If the cap is reached, narrow the read to the run
+window through review rather than raising the cap blindly.

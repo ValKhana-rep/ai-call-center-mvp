@@ -15,7 +15,7 @@ variable), and offline output goes to `out-offline/` inside this folder (git-ign
    that reproduces bytes already read cannot be told apart from an append, so this rule is the control.
    The same rule applies to any file the operator writes during a run.
 2. `ACC_VOICE_CALL_COUNTER` points at the one existing ledger. No `.lock`, no `.halt` marker.
-3. `ACC_VOICE_PRERUN_SNAPSHOT` is the Hub's pre-run snapshot, taken within 30 minutes of the call.
+3. `ACC_VOICE_PRERUN_SNAPSHOT` is the Hub's pre-run `hub-snapshot`, taken within 30 minutes of the call.
 4. `ACC_SITE_CLOCK_URL` is the site (for the clock offset). The run refuses without it, before any call is reserved.
 5. `ACC_WORKER_LOG` is a new, empty, readable file, created before the harness starts.
 6. `npm test` and `node ordering-dry-run.mjs scenarios\call2.yaml` pass on the pinned harness commit.
@@ -35,9 +35,9 @@ variable), and offline output goes to `out-offline/` inside this folder (git-ign
 | Network | `run-call.mjs` | Only `127.0.0.1:5173`, the pinned SDK URL (`livekit-client@2.24.1`, SRI in `caller.html`), and the LiveKit host in live mode. Everything else is aborted and counted by host. |
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
 | Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**. On a refusal the verdict is replaced by a fresh minimal report (`status: REFUSED_LEAK`, scenario, mode, and each file name with its rule); that report is scanned too, and the in-memory verdict is never written on this path. The run exits 3. |
-| Record snapshots (HUB) | `scripts/acceptance/acc_voice_records.py` on the Hub | Taken ON THE HUB with the read-back identity there; the read-back key never leaves the Hub and this machine runs no record program. The harness only checks the finished pre-run file named by `ACC_VOICE_PRERUN_SNAPSHOT` (complete, matches baseline, `taken_at` within 30 min). Post-hangup snapshot and record checks are Hub steps (RECORD-CHECKS-AND-CLEANUP.md). |
+| Record snapshots (HUB) | `scripts/acceptance/acc_voice_records.py` on the Hub | Taken ON THE HUB by `hub-snapshot`, a read-only database read; this machine holds no record credential and runs no record program. The harness only checks the finished pre-run file named by `ACC_VOICE_PRERUN_SNAPSHOT` (complete, matches baseline, `taken_at` within 30 min). Post-hangup snapshot and record checks are Hub steps (RECORD-CHECKS-AND-CLEANUP.md). |
 | Stop rule | `lib/stoprules.mjs` + `lib/counter.mjs` | One rule registry (`STOP_RULE_NAMES`); the ledger's markable set is derived from it, so a rule the matcher can emit is always markable. The worker's redacted record carries `stop_reason=quota`, `rate_limit`, `permission`, `model_access` or `auth_invalid`, and that field is the primary signal. Text patterns cover the harness's own errors and SDK wordings only; local lines (`Errno`, a local model, the VAD, `process exited with code`) never match them. A WebSocket 1008, `API key not valid` or `reported as leaked` is `auth_invalid`. The worker log is tailed from its END when the harness starts, so earlier lines never count. The tail tracks the file's identity (device, inode, birth time): a replaced file is read again from its first byte, a truncated one likewise, and the log is drained to EOF after browser teardown. If the log cannot be read to its end (for example it was removed), log coverage is not established: the reservation is held `IN_PROGRESS` behind a halt marker and is never finalized as `DONE`. The HTTP status patterns (`http_403`, `http_429`) apply only to a line that names a Google / Gemini host or names no host; a backend (ACC/Frappe) 403 or 429 line is never a provider stop. A worker record for a rejected WebSocket handshake carries its HTTP status (403 permission, 404 model access, 429 rate limit). A stop rule marks the reservation `FAILED-STOP` by its reservation id; the call stays counted and the ledger refuses further reservations. Only the rule id is written to the transcript, events and verdict. The process exits `2` on `FAILED-STOP`, `4` when the ledger could not be finalized (the console prints `LEDGER NOT FINALIZED – operator action required`; this takes precedence over the leak refusal, which is still reported), `3` for the leak refusal alone, and `1` for `FAIL`. |
-| Session lookup | `scripts/acceptance/acc_voice_records.py resolve-session` | Read-only. Maps the room name in `events.jsonl` (`token_claims.room`) to its `AI Session` (`external_session_ref`) and that session's `AI Operation` rows (`session_id`, with target doctype and name). Exactly one session must match. Not run by the harness; see the runbook, section 2.1. |
+| Session lookup | `scripts/acceptance/acc_voice_records.py resolve-session` | Reads the post-hangup `hub-snapshot` file. Maps the room name in `events.jsonl` (`token_claims.room`) to its `AI Session` (`external_session_ref`) and that session's `AI Operation` rows (`session_id`, with target doctype and name). Exactly one session must match. Not run by the harness; see the runbook, section 2.1. |
 
 Not done, on purpose:
 
@@ -66,12 +66,12 @@ Each `speak` step is gated on the agent state and its WAV hash. Live runs refuse
 | Input | Form | Meaning |
 |---|---|---|
 | `ACC_VOICE_CALL_COUNTER` | environment variable | Absolute path to the **existing** campaign ledger (the one that already records call 1). The only ledger. |
-| `ACC_VOICE_BASELINE` | environment variable | Absolute path to the Q14 baseline: a snapshot JSON (`counts` and `names`, as `acc_voice_records.py snapshot` writes) recorded for this run. The pre-run counts must equal its counts. |
+| `ACC_VOICE_BASELINE` | environment variable | Absolute path to the Q14 baseline: a snapshot JSON (`counts` and `names`, as `acc_voice_records.py hub-snapshot` writes) recorded for this run. The pre-run counts must equal its counts. |
 | `--run-root` or `ACC_VOICE_RUN_ROOT` | flag or variable | Absolute folder for evidence bundles. |
 | `--keys-file` or `ACC_VOICE_ENV_FILE` | flag or variable | Absolute path to the agent env file holding the LiveKit names. |
 | `ACC_VOICE_PRERUN_SNAPSHOT` | environment variable | Absolute path to the pre-run record snapshot JSON written ON THE HUB just before the call (copied to this machine; it holds counts and names, no key). Must match the baseline and carry `taken_at` within 30 minutes. |
 | `ACC_WORKER_LOG` | environment variable | Absolute path to the worker log the stop rule watches. It must be an existing, readable regular file; the harness refuses otherwise before the keys load and before any reservation. Use a fresh file for each run (see Worker log on OMEN). |
-| `ACC_VOICE_RUN_ID` | environment variable | One run name (1-140 characters: letters, digits, dot, underscore, hyphen), required in live mode. The Hub pre-run snapshot and timeline take the same value as `--run-id`; a snapshot or capture bound to another run is refused. |
+| `ACC_VOICE_RUN_ID` | environment variable | One run name (1-140 characters: letters, digits, dot, underscore, hyphen), required in live mode. Both Hub snapshots take the same value as `--run-id`; a snapshot or capture bound to another run is refused. |
 | `ACC_SITE_CLOCK_URL` | environment variable | Absolute http or https URL of the site, used only for the clock offset: one HEAD request before the reservation (start sample) and one after hangup (end sample). Only the `Date` header is read. Missing or unreachable: the run refuses before any reservation (start) or is marked FAIL (end). The URL is never printed. |
 | `ACC_CHROME_PATH` | variable | Optional Chromium path (defaults to the Playwright build under `%LOCALAPPDATA%`). |
 
@@ -214,7 +214,7 @@ freshness. No network, browser or site is used.
 
 ## Ordering proof (council X-10)
 
-The mid-call record snapshots for calls 2 and 3 cannot run on this machine (the read-back key stays on the
+The mid-call record snapshots for calls 2 and 3 cannot run on this machine (records are read only on the
 Hub). Council decision X-10 (option a) replaces them with a post-call proof on the Hub. This machine adds the
 evidence; the Hub checks it.
 
@@ -237,25 +237,24 @@ evidence; the Hub checks it.
 - `ordering-dry-run.mjs` writes a capture from a synthetic timeline with no browser, no network, no
   token and no ledger. It imports no Playwright and never calls `fetch`.
 
-**Hub (`scripts/acceptance/acc_voice_records.py`, read-only except the snapshot files it writes):**
+**Hub (`scripts/acceptance/acc_voice_records.py`, read-only; it writes only its own JSON files):**
 
-0. The run id is `ACC_VOICE_RUN_ID` (required in live mode, checked before any reservation). The pre-run
-   snapshot, the timeline and `check-call` all take the same `--run-id`. A capture or snapshot bound to another run
-   fails.
-1. `snapshot --label pre-run --run-id <id> --out <run>/record-snapshots/pre-run.json` before the call (section 2.2
-   of RECORD-CHECKS-AND-CLEANUP.md). The harness refuses it unless it is fresh, matches the baseline and is bound to
-   this run.
-2. `timeline --label post-hangup --run-id <id> --out <run>/record-snapshots/post-hangup.json` after hangup. It writes
-   the counts and names plus creation and modification times, the AI Confirmation state, `confirmed_at`, `consumed_at`
-   and `consumed_by_operation`, the AI Operation links, and the Deleted Document rows for counted doctypes. It refuses
-   to write if a listing disagrees with the counts (a row created during the read).
-3. `check-call --run-dir <run> --call call2|call3 --run-id <id> --expect ...` (Hub). The one entry point for calls 2
-   and 3: the ordering proof and the record count and attribution rules, from those two snapshots only. It writes
-   `records-ordering.json` and `records-check-call.json`. It exits 0 only for PASS; exit 4 is PASS without an attributed
-   name and does not count.
+0. The run id is `ACC_VOICE_RUN_ID` (required in live mode, checked before any reservation). Both snapshots and
+   `check-call` take the same `--run-id`. A capture or snapshot bound to another run fails.
+1. `hub-snapshot --label pre-run --run-id <id> --site <site> --container <backend> --out
+   <run>/record-snapshots/pre-run.json` before the call (section 2.2 of RECORD-CHECKS-AND-CLEANUP.md). The harness
+   refuses it unless it is fresh, matches the baseline and is bound to this run.
+2. `hub-snapshot --label post-hangup ... --out <run>/record-snapshots/post-hangup.json` after hangup: the timeline. Each
+   snapshot is one consistent, read-only database read of the records (names, times, links), the Deleted Document
+   tombstones (never their `data`) and the series counters, stamped with the database clock. No record is read over
+   HTTP and no read-back key is used.
+3. `check-call --run-dir <run> --call call2|call3 --run-id <id> --expect ...`. The one entry point for calls 2
+   and 3: the ordering proof, the record count and attribution rules and the counter check, from those two files only.
+   It writes `records-ordering.json` and `records-check-call.json`. It exits 0 only for PASS; exit 4 is PASS without an
+   attributed name and does not count.
 4. `ordering --run-dir <run> --call call2|call3 --run-id <id>` runs the proof alone (pure: no site, no key).
-5. `ordering-dry-run --out <folder>` runs 63 synthetic cases through `check-call --dry-run` (call 2: 40, call 3: 23; pass
-   and every fail mode, including the ten series-counter cases). Each must give its expected status and exit code.
+5. `ordering-dry-run --out <folder>` runs 65 synthetic cases through `check-call --dry-run` (call 2: 41, call 3: 24; pass
+   and every fail mode). Each must give its expected status and exit code.
 
 **Clock (recomputed by the checker).** The checker rebuilds each sample's offset, round trip and uncertainty from the raw
 evidence: `t_send_ms`, `t_recv_ms` and `date_header`. It never reads the harness's own `offset_ms`. A Date header that is
@@ -271,8 +270,8 @@ are offset-corrected and must clear the band to count.
 
 - Capture and snapshots: live capture (a dry run only with `--dry-run`); scenario equals the call; markers exist and
   strictly increase (call 2: run start, yes, Confirm click, step 13, hangup, run end; call 3: run start, step 19,
-  hangup, run end); the capture, pre-run and post-hangup all carry the run id; the pre-run snapshot is not after the run
-  started, and the post-hangup timeline is not before the hangup (beyond the band); pre-run before post-hangup.
+  hangup, run end); the capture, pre-run and post-hangup all carry the run id; the pre-run `taken_at` is at or before
+  the window start (run start less the band), and the post-hangup `taken_at` is at or after the hangup plus the band.
 - Call 2: the gap is at least 9 s; exactly one anchor, with no harness-clock fallback (no anchor, or an unstamped
   confirmed or consumed row placed in the window by its creation, `consumed_at` or modification, FAILS, even beside a
   valid anchor); the anchor is consumed, has a consumed time and is consumed by an
@@ -282,8 +281,9 @@ are offset-corrected and must clear the band to count.
   before the anchor; `consumed_at` is not after the Appointment creation.
 - Call 3: no Appointment, Event, AI Confirmation or AI Handoff Grant is created in the window (so none before step 19);
   exactly one TP Call Log in the window.
-- Both: no Deleted Document for a counted doctype in the window; the rows new since the pre-run snapshot are exactly the
-  rows created in the window; malformed creation, `confirmed_at` or `consumed_at` times fail (the report is still
+- Both: no AI Confirmation other than the anchor is consumed in the window (call 3 has no anchor); no Deleted
+  Document for a counted doctype in the window; the rows new since the pre-run snapshot are exactly the
+  rows created in the window, HD Ticket included; malformed creation, `confirmed_at` or `consumed_at` times fail (the report is still
   written).
 
 **FAIL, not INCONCLUSIVE:** a harness-against-server result inside the band is INCONCLUSIVE and counts as FAIL.
@@ -295,11 +295,9 @@ are offset-corrected and must clear the band to count.
   when the booking lands more than T after the click.
 - The proof shows the order of server-side writes. It does not show what the agent said or that the on-screen
   Confirm was pressed; the audio and screenshots keep those (E2E-15, R-1 review).
-- Reading Deleted Document needs read on that doctype for the read-back user. If a role change revokes it,
-  reissue the key to the Hub file (SEC-02d); a check that cannot read the Deleted Document list fails.
 - A permanent delete without a Deleted Document row is detected for series-backed doctypes (Appointment, HD Ticket,
-  Event) by the `tabSeries` counter check (RECORD-CHECKS-AND-CLEANUP.md, section 2.4), read by a Hub-side read-only
-  `series-snapshot`. **Known residual (round 4, not closed):** a permanent `delete_doc` of the NEWEST HD Ticket or Event
+  Event) by the `tabSeries` counter check (RECORD-CHECKS-AND-CLEANUP.md, section 2.4), with counters read in the same
+  `hub-snapshot` transaction as the records. **Known residual (round 4, not closed):** a permanent `delete_doc` of the NEWEST HD Ticket or Event
   rewinds the counter (Frappe reverts it) and passes the check; the mitigation (AI principals hold no delete right) is a
   claim to verify, and a human delete in the window is not covered. The check is NOT applied to hash, field and
   autoincrement doctypes (AI Confirmation, AI Handoff Grant, AI Verification Challenge, TP Call Log): those rely on the

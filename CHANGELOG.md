@@ -575,13 +575,14 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
   spoken "yes" to confirm click gap is at least 3 × T, enforced by the harness (`min_gap_from` in
   `scenarios/call2.yaml`). A live run refuses without `ACC_SITE_CLOCK_URL`, before any reservation.
   `ordering-dry-run.mjs` writes a synthetic capture with no browser, network or token.
-- **Record checker, Hub-side ordering proof:** `timeline` (read-only, creation times and the AI Confirmation
+- **Record checker, Hub-side ordering proof:** the post-hangup snapshot (creation times, the AI Confirmation
   `confirmed_at` anchor, Deleted Document rows) and `ordering` (pure: capture plus both snapshots). FAIL when
   the clock offset is missing, drifts beyond T or is unreliable; an in-band comparison is INCONCLUSIVE and
-  counts as FAIL. `ordering-dry-run` gives 20 synthetic cases (pass and each fail mode, calls 2 and 3).
+  counts as FAIL. `ordering-dry-run` gives 65 synthetic cases (pass and each fail mode, calls 2 and 3).
 - **Harness stop rules (PR #24 review, Opus):** `ai.google.dev` (the Gemini docs host) joins the provider host
   match, so a 429 or 403 line that links to it stops the run. Covered by a test.
 - **Worker log redaction (PR #24 review, Opus):** an aiohttp `ClientResponseError` is not read through its
   deprecated `.code` alias, so a LiveKit or HTTP 401, 403 or 429 is not a provider stop. Covered by tests.
 - **Runbook:** the append-only worker-log rule is first in the pre-call checklist (harness README and
   `RECORD-CHECKS-AND-CLEANUP.md`). The same-file rewrite limit stays documented.
+- **Hub-side record evidence (round 6; AI Council: no new read-back grants):** `acc_voice_records.py hub-snapshot` reads every record type, the Deleted Document tombstones (never `data`) and the series counters in one read-only `CONSISTENT SNAPSHOT` transaction through `bench mariadb`, stamped with the database clock. It replaces the HTTP `snapshot` and `timeline` commands and `series-snapshot`; `resolve-session` and `postcheck` now read its file. Counter movement is explained only by rows created inside the call window, HD Ticket is reconciled too, and an AI Confirmation consumed in the window that is not the anchor fails the call.

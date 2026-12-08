@@ -1,10 +1,10 @@
 """Synthetic, fixture-driven dry run of the X-10 Hub check for calls 2 and 3. No network, no site.
 
 Each case writes a run folder (ordering-capture.json, record-snapshots/pre-run.json and
-record-snapshots/post-hangup.json, every one bound to RUN_ID) and then runs the documented Hub entry
-point on it: ``check-call --dry-run --expect ...``. The pass case must PASS with its expected record
-names; every fail mode must FAIL with exit 1. The fixtures are made-up records with made-up times.
-They exercise the rules, not the site.
+record-snapshots/post-hangup.json in the `hub-snapshot` shape, every one bound to RUN_ID) and then
+runs the documented entry point on it: ``check-call --dry-run --expect ...``. The pass case must
+PASS with its expected record names; every fail mode must FAIL with exit 1. The fixtures are made-up
+records with made-up times. They exercise the rules, not the site.
 
 Run: ``python acc_voice_records.py ordering-dry-run --out <folder>``.
 """
@@ -28,25 +28,25 @@ SYNTHETIC_OFFSET_MS = 1200  # the made-up site clock is 1.2 s ahead of the harne
 RUN_START = datetime(2026, 12, 9, 14, 0, 0, tzinfo=UTC)
 SITE_TZ = ZoneInfo(rec.SITE_TIMEZONE)
 RUN_ID = "dryrun-run-0001"
-QUERY_MS = 50  # the made-up duration of one counter query: the finish is this long after the start
 EXPECT: dict[str, list[str]] = {
     "call2": ["appointments=APMT-DemoPatient-0001", "events=EV00001", "call_logs=AI-CALL-1"],
     "call3": ["call_logs=AI-CALL-1"],
 }
 
-SITE = "acc-dryrun"  # the made-up read-back site; every record and counter file names it
-SERIES_MODES = (
-    "series-gap",
-    "series-missing",
-    "series-stale",
-    "series-run-id-mismatch",
-    "series-pre-late",
-    "series-post-early",
+SITE = "acc-dryrun"  # the made-up bench site; every snapshot names it
+# Round 6: cases both calls run. One read gives records and counters, so there are no counter files.
+COMMON_MODES = (
+    "series-gap",  # a number taken, no row
+    "series-missing",  # no counter rows in the snapshots
+    "series-run-id-mismatch",  # the post-hangup snapshot is bound to another run
     "series-other-site",
-    # Round 5: the window edges in milliseconds, with no slack in the unsafe direction.
-    "series-pre-plus-2s",  # pre-run counter query finishes 2 s AFTER the window start
-    "series-post-minus-2s",  # post-hangup counter query starts 2 s BEFORE the window end
-    "series-post-between",  # post-hangup counter query starts after the hangup, before the timeline
+    "not-a-hub-snapshot",  # a file in the retired HTTP shape
+    "pre-late",  # pre-run read one second before the hangup
+    "pre-plus-2s",  # pre-run read 2 s AFTER the window start
+    "post-early",  # post-hangup read 20 s before the hangup
+    "post-inside-band",  # post-hangup read 1 s after the hangup: inside the band
+    "ticket-before-window",  # HD Ticket created after the pre-run read, before the window
+    "consumed-in-window",  # an older, stamped AI Confirmation consumed inside the window
 )
 CALL2_MODES = (
     "pass",
@@ -79,7 +79,7 @@ CALL2_MODES = (
     "wrong-scenario",
     "post-before-hangup",
     "pre-after-run-start",
-    *SERIES_MODES,
+    *COMMON_MODES,
 )
 CALL3_MODES = (
     "pass",
@@ -95,7 +95,7 @@ CALL3_MODES = (
     "run-id-mismatch",
     "wrong-scenario",
     "post-before-hangup",
-    *SERIES_MODES,
+    *COMMON_MODES,
 )
 
 
@@ -152,44 +152,37 @@ def _asymmetric_sample(phase: str, harness_mid_ms: int, date_shift_ms: int = 0) 
     }
 
 
-def _empty_post(taken_at: datetime) -> dict[str, Any]:
-    names: dict[str, list[str]] = {key: [] for key in rec.COUNTED}
-    counts: dict[str, Any] = dict.fromkeys(rec.COUNTED, 0)
-    counts["appointments_for_synthetic_contact"] = 0
-    records: dict[str, list[dict[str, Any]]] = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
-    return {
-        "label": "post-hangup",
-        "run_id": RUN_ID,
-        "site": SITE,
-        "counts": counts,
-        "names": names,
-        "records": records,
-        "deleted_documents": [],
-        "contact": "synthetic",
-        "taken_at": _utc_iso(taken_at),
-    }
-
-
-def _set_names(snap: dict[str, Any]) -> None:
-    """Keep counts and name lists in step with the records (what the Hub timeline does)."""
-    for key, doctype in rec.COUNTED.items():
-        names = [r["name"] for r in snap["records"][doctype]]
-        snap["names"][key] = names
-        snap["counts"][key] = len(names)
-
-
-def _pre(taken_at: datetime) -> dict[str, Any]:
+def _snapshot(label: str, taken_at: datetime) -> dict[str, Any]:
+    """An empty hub-snapshot."""
     counts: dict[str, Any] = dict.fromkeys(rec.COUNTED, 0)
     counts["appointments_for_synthetic_contact"] = 0
     return {
-        "label": "pre-run",
+        "schema": rec.HUB_SCHEMA,
+        "label": label,
         "run_id": RUN_ID,
         "site": SITE,
         "counts": counts,
         "names": {key: [] for key in rec.COUNTED},
+        "records": {doctype: [] for doctype in rec.TIMELINE_FIELDS},
+        "deleted_documents": [],
+        "series": {},
         "contact": "synthetic",
-        "taken_at": _utc_iso(taken_at),
+        "taken_at": taken_at.astimezone(UTC).isoformat(timespec="microseconds"),
     }
+
+
+def _set_names(snap: dict[str, Any]) -> None:
+    """Keep counts, name lists and counters in step with the records (what one Hub read gives).
+
+    Appointment and HD Ticket share counter "", Event uses "EV"."""
+    counters: dict[str, int] = dict.fromkeys(rec.SERIES_KEYS, 0)
+    for key, doctype in rec.COUNTED.items():
+        names = [r["name"] for r in snap["records"][doctype]]
+        snap["names"][key] = names
+        snap["counts"][key] = len(names)
+    for metric, (key, _pattern) in rec.SERIES_DOCTYPES.items():
+        counters[key] += len(snap["names"][metric])
+    snap["series"] = {k: v for k, v in counters.items() if v}
 
 
 def build(
@@ -272,11 +265,21 @@ def build(
     pre_taken = RUN_START - timedelta(minutes=2)
     if mode == "pre-after-run-start":
         pre_taken = RUN_START + timedelta(seconds=30)
-    pre: dict[str, Any] = _pre(pre_taken)
+    # The hangup and the window start on the server clock, in integer milliseconds.
+    hangup_server = _from_ms(_harness(hangup) + SYNTHETIC_OFFSET_MS)
+    band_ms = rec.clock_summary(clock_start, clock_end).get("band_ms")
+    window_start_ms = _ms(run_start_marker) - round(band_ms or rec.ORDERING_TOL_MS)
+    if mode == "pre-late":
+        pre_taken = hangup_server - timedelta(seconds=1)
+    if mode == "pre-plus-2s":
+        pre_taken = _from_ms(window_start_ms + 2000)
+    pre: dict[str, Any] = _snapshot("pre-run", pre_taken)
     post_taken = run_end + timedelta(seconds=15)
-    if mode == "post-before-hangup":
-        post_taken = hangup - timedelta(seconds=20)
-    post = _empty_post(post_taken)
+    if mode in ("post-before-hangup", "post-early"):
+        post_taken = hangup_server - timedelta(seconds=20)
+    if mode == "post-inside-band":
+        post_taken = hangup_server + timedelta(seconds=1)
+    post = _snapshot("post-hangup", post_taken)
     records = post["records"]
 
     if call == "call2":
@@ -421,7 +424,40 @@ def build(
         post["deleted_documents"].append(
             {"name": "del-2", "deleted_doctype": "Appointment", "deleted_name": "APMT-Y"}
         )
+    if mode == "ticket-before-window":
+        early = _site(RUN_START - timedelta(seconds=30))  # after the pre-run read (-2 min)
+        records["HD Ticket"].append({"name": "0001", "creation": early, "modified": early})
+    if mode == "consumed-in-window":
+        used = _site(RUN_START + timedelta(seconds=15))
+        older = _site(RUN_START - timedelta(days=1))
+        records["AI Confirmation"].append(
+            {
+                "name": "AIC-OLD",
+                "creation": older,
+                "modified": used,
+                "status": "consumed",
+                "session": "SESS-0",
+                "confirmed_at": older,
+                "consumed_at": used,
+                "consumed_by_operation": "OP-0",
+            }
+        )
+        # It existed before the call: the pre-run read holds it too.
+        pre["records"]["AI Confirmation"].append(
+            {**records["AI Confirmation"][-1], "status": "confirmed", "consumed_at": None}
+        )
+        _set_names(pre)
     _set_names(post)
+    if mode == "series-gap":
+        post["series"][""] = post["series"].get("", 0) + 1
+    if mode == "series-missing":
+        del pre["series"], post["series"]
+    if mode == "series-run-id-mismatch":
+        post["run_id"] = "some-other-run"
+    if mode == "series-other-site":
+        post["site"] = "other-site"
+    if mode == "not-a-hub-snapshot":
+        del post["schema"]
     if mode == "names-mismatch":
         post["names"]["appointments"] = [*post["names"]["appointments"], "APMT-DemoPatient-9999"]
         post["counts"]["appointments"] = len(post["names"]["appointments"])
@@ -431,107 +467,15 @@ def build(
     return capture, pre, post_out
 
 
-def build_series(
-    call: str,
-    mode: str,
-    pre: dict[str, Any] | None,
-    post: dict[str, Any] | None,
-    capture: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """The series counter files for a case (X-10 item 6). None: the file is absent.
-
-    The counters are what the names imply: Appointment and HD Ticket share key "", Event is "EV".
-    series-gap adds one to key "" as a created-then-deleted Appointment would (a number taken,
-    no row)."""
-    if call not in rec.ORDERING_CALLS or mode not in (*CALL2_MODES, *CALL3_MODES):
-        raise ValueError(f"no series fixture for {call} {mode}")
-    if mode == "series-missing" or pre is None:
-        return None, None
-    run_id = "some-other-run" if mode == "series-run-id-mismatch" else RUN_ID
-    # The hangup and the window start on the server clock, in integer milliseconds: the capture's
-    # harness markers plus the synthetic offset, and the run start less the band (round 5).
-    hangup_server: datetime | None = None
-    window_start_ms: int | None = None
-    if capture is not None:
-        hangup_server = _from_ms(int(capture["markers"]["hangup"]) + SYNTHETIC_OFFSET_MS)
-        band_ms = capture["clock"].get("band_ms")
-        if isinstance(band_ms, (int, float)):
-            run_start_ms = int(capture["markers"]["run_start"]) + SYNTHETIC_OFFSET_MS
-            window_start_ms = run_start_ms - round(band_ms)
-    created: dict[str, int] = dict.fromkeys(rec.SERIES_KEYS, 0)
-    counters_post: dict[str, int] = {}
-    if post is not None:
-        for metric, (key, _pattern) in rec.SERIES_DOCTYPES.items():
-            created[key] += len(post["names"][metric])
-        counters_post = {k: v for k, v in created.items() if v}
-    if mode == "series-gap":
-        counters_post[""] = counters_post.get("", 0) + 1
-    # Each counter query runs for QUERY_MS: the pre-run one FINISHES at pre_finish, the post-hangup
-    # one STARTS at post_start. The window is [window start, window end]; the timeline's taken_at is
-    # the window end.
-    query_ms = timedelta(milliseconds=QUERY_MS)
-    pre_finish = datetime.fromisoformat(pre["taken_at"])
-    if mode == "series-pre-late" and hangup_server is not None:
-        # One second before the hangup: after the window start, so it fails the window check.
-        pre_finish = hangup_server - timedelta(seconds=1)
-    if mode == "series-pre-plus-2s" and window_start_ms is not None:
-        # Two seconds AFTER the window start: the unsafe direction, which must fail.
-        pre_finish = _from_ms(window_start_ms + 2000)
-    series_pre = {
-        "label": "pre-run",
-        "run_id": run_id,
-        "site": SITE,
-        "keys": list(rec.SERIES_KEYS),
-        "series": {},
-        "query_started_at": _utc_iso(pre_finish - query_ms),
-        "query_finished_at": _utc_iso(pre_finish),
-    }
-    if post is None:
-        return series_pre, None
-    window_end = datetime.fromisoformat(post["taken_at"])
-    post_start = window_end
-    if mode == "series-stale":
-        post_start = window_end + timedelta(seconds=600)
-    if mode == "series-post-early" and hangup_server is not None:
-        # Twenty seconds before the hangup: the counter is read before the call ended.
-        post_start = hangup_server - timedelta(seconds=20)
-    if mode == "series-post-minus-2s":
-        # Two seconds BEFORE the window end: the unsafe direction, which must fail.
-        post_start = window_end - timedelta(seconds=2)
-    if mode == "series-post-between" and hangup_server is not None:
-        # After the hangup but before the timeline end: the counter misses the window's tail.
-        post_start = hangup_server + timedelta(seconds=10)
-    series_post = {
-        "label": "post-hangup",
-        "run_id": run_id,
-        "site": "other-site" if mode == "series-other-site" else SITE,
-        "keys": list(rec.SERIES_KEYS),
-        "series": counters_post,
-        "query_started_at": _utc_iso(post_start),
-        "query_finished_at": _utc_iso(post_start + query_ms),
-    }
-    return series_pre, series_post
-
-
 def _write(
     folder: Path,
     capture: dict[str, Any] | None,
     pre: dict[str, Any] | None,
     post: dict[str, Any] | None,
-    series_pre: dict[str, Any] | None = None,
-    series_post: dict[str, Any] | None = None,
 ) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     snaps = folder / "record-snapshots"
     snaps.mkdir(exist_ok=True)
-    if series_pre is not None:
-        (snaps / rec.SERIES_FILES["pre-run"]).write_text(
-            json.dumps(series_pre, indent=2) + "\n", encoding="utf-8"
-        )
-    if series_post is not None:
-        (snaps / rec.SERIES_FILES["post-hangup"]).write_text(
-            json.dumps(series_post, indent=2) + "\n", encoding="utf-8"
-        )
     if capture is not None:
         (folder / rec.ORDERING_CAPTURE_NAME).write_text(
             json.dumps(capture, indent=2) + "\n", encoding="utf-8"
@@ -551,16 +495,8 @@ def run(out: Path) -> list[dict[str, Any]]:
     for call, modes in (("call2", CALL2_MODES), ("call3", CALL3_MODES)):
         for mode in modes:
             capture, pre, post = build(call, mode)
-            series_pre, series_post = build_series(call, mode, pre, post, capture)
             folder = out / f"{call}-{mode}"
-            _write(
-                folder,
-                copy.deepcopy(capture),
-                copy.deepcopy(pre),
-                copy.deepcopy(post),
-                copy.deepcopy(series_pre),
-                copy.deepcopy(series_post),
-            )
+            _write(folder, copy.deepcopy(capture), copy.deepcopy(pre), copy.deepcopy(post))
             argv = [
                 "check-call",
                 "--run-dir",

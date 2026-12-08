@@ -1,6 +1,7 @@
-"""X-10 post-call Hub-side ordering proof: clock offset, ordering rules, timeline read, dry run.
+"""X-10 post-call Hub-side ordering proof: clock offset, ordering rules, hub-snapshot, dry run.
 
-No network: every site read is a stub. The clock is rebuilt from raw Date headers and timestamps, so
+No network: every database read is a stub. The clock is rebuilt from raw Date headers and
+timestamps, so
 these tests pass raw evidence (not harness offsets). The fixture folder holds captures written by
 the
 Node dry run (agent/tests/voice/harness/ordering-dry-run.mjs), so the JS and Python sides share a
@@ -12,24 +13,20 @@ import copy
 import json
 import re
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import formatdate
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import acc_voice_ordering_dryrun as dryrun
 import acc_voice_records as rec
-from acc_config import Credential
 
 CLOCK_RULE = (
     "site clock offset recomputed from the raw Date headers (no drift, round trip within cap)"
 )
 FIXTURES = Path(__file__).parent / "fixtures" / "voice_ordering"
-READBACK_USER = "acc.readback@example.test"
-RECEPTIONIST_USER = "ai.receptionist@example.test"
 BASE_MS = 1_800_000_000_000  # a whole second: the Date header of a raw sample is exact at this base
 
 
@@ -165,16 +162,8 @@ def test_time_parsers_refuse_the_wrong_kind_of_timestamp() -> None:
 
 def _write_case(tmp_path: Path, call: str, mode: str) -> Path:
     capture, pre, post = dryrun.build(call, mode)
-    series_pre, series_post = dryrun.build_series(call, mode, pre, post, capture)
     folder = tmp_path / f"{call}-{mode}"
-    dryrun._write(
-        folder,
-        copy.deepcopy(capture),
-        copy.deepcopy(pre),
-        copy.deepcopy(post),
-        copy.deepcopy(series_pre),
-        copy.deepcopy(series_post),
-    )
+    dryrun._write(folder, copy.deepcopy(capture), copy.deepcopy(pre), copy.deepcopy(post))
     return folder
 
 
@@ -229,7 +218,6 @@ def test_call2_has_no_click_fallback_when_the_anchor_is_missing(tmp_path: Path) 
     after the click, the case the old harness fallback passed. The fixture is moved to that case."""
     capture, pre, post = dryrun.build("call2", "anchor-missing")
     assert post is not None and capture is not None
-    series_pre, series_post = dryrun.build_series("call2", "anchor-missing", pre, post, capture)
     # Sixty seconds after the click, on the server clock: far outside the band.
     click_server_ms = float(capture["markers"]["confirm_click"]) + dryrun.SYNTHETIC_OFFSET_MS
     late = datetime.fromtimestamp(click_server_ms / 1000 + 60, tz=UTC)
@@ -237,7 +225,7 @@ def test_call2_has_no_click_fallback_when_the_anchor_is_missing(tmp_path: Path) 
         for row in post["records"][doctype]:
             row["creation"] = dryrun._site(late)
     folder = tmp_path / "call2-no-anchor-late-booking"
-    dryrun._write(folder, capture, pre, post, series_pre, series_post)
+    dryrun._write(folder, capture, pre, post)
     assert _check(folder, "call2") == rec.EXIT_FAIL
     report = _report(folder, "records-ordering.json")
     assert report["status"] == "FAIL"
@@ -298,7 +286,7 @@ def test_an_anchor_at_yes_plus_five_before_a_click_at_yes_plus_ten_fails(tmp_pat
             "deleted-without-creation",
             "record times are well formed (creation, confirmed_at, consumed_at, deleted rows)",
         ),
-        ("pre-after-run-start", "pre-run snapshot is not after the run started (beyond the band)"),
+        ("pre-after-run-start", rec.PRE_WINDOW_RULE),
     ],
 )
 def test_each_fail_mode_fails_for_its_own_reason(tmp_path: Path, mode: str, rule: str) -> None:
@@ -388,16 +376,15 @@ def test_the_ordering_command_reads_the_folder_and_writes_the_report(tmp_path: P
     assert _report(tmp_path / "call3-pass", "records-ordering.json")["status"] == "PASS"
 
 
-def test_the_ordering_command_needs_no_site_settings(
+def test_the_ordering_command_reads_files_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Read-only and offline: the command never loads site settings or builds a client."""
+    """Read-only and offline: the command never starts bench or any other process."""
 
     def refuse(*a: Any, **k: Any) -> None:
-        raise AssertionError("ordering must not load site settings")
+        raise AssertionError("ordering must not run a process")
 
-    monkeypatch.setattr(rec, "load_settings", refuse)
-    monkeypatch.setattr(rec, "AcceptanceClient", refuse)
+    monkeypatch.setattr(subprocess, "run", refuse)
     dryrun.run(tmp_path)
     assert (
         rec.main(
@@ -445,114 +432,189 @@ def test_the_node_dry_run_capture_has_the_schema_and_clock_the_checker_reads() -
     )
 
 
-# ---- Hub-side timeline read (read-only): listing shape and the consistency refusal ---------
+# ---- hub-snapshot: one consistent, read-only database read -------------------------------------
 
 
-class TimelineSite:
-    """Stub read-only site for the timeline: rows per doctype, and every call is recorded."""
-
-    def __init__(
-        self, rows: dict[str, list[dict[str, Any]]], deleted: list[dict[str, Any]] | None = None
-    ) -> None:
-        self.rows = rows
-        self.deleted = deleted or []
-        self.list_calls: list[tuple[str, Any]] = []
-
-    def get_count(self, doctype: str, filters: Any, principal: Credential) -> int:
-        return len(self.rows.get(doctype, []))
-
-    def list_names(self, doctype: str, filters: Any, principal: Credential) -> list[str]:
-        return [r["name"] for r in self.rows.get(doctype, [])]
-
-    def get_message(self, method: str, params: Any, principal: Credential) -> object:
-        if method == "frappe.auth.get_logged_user":
-            return READBACK_USER
-        assert method == "frappe.client.get_list"
-        self.list_calls.append((params["doctype"], params.get("filters")))
-        if params["doctype"] == rec.DELETED_DOCUMENT:
-            return self.deleted
-        return self.rows.get(params["doctype"], [])
+def _hub_lines(
+    rows: dict[str, list[dict[str, Any]]] | None = None,
+    deleted: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """What `bench mariadb` prints for HUB_SQL: one JSON object per line."""
+    rows = rows or {}
+    deleted = deleted or []
+    lines: list[dict[str, Any]] = [{"t": "taken_at", "utc": "2026-12-09T14:00:00.000123"}]
+    lines += [{"t": "engine", "table": t, "engine": "InnoDB"} for t in rec.HUB_TABLES]
+    for doctype in rec.TIMELINE_FIELDS:
+        listed = rows.get(doctype, [])
+        lines.append({"t": "count", "doctype": doctype, "n": len(listed)})
+        lines += [{"t": "row", "doctype": doctype, **r} for r in listed]
+    lines.append({"t": "count", "doctype": rec.DELETED_DOCUMENT, "n": len(deleted)})
+    lines += [{"t": "deleted", "doctype": rec.DELETED_DOCUMENT, **r} for r in deleted]
+    lines.append({"t": "contact", "n": 0})
+    lines.append({"t": "series", "name": "", "current": 5})
+    lines.append({"t": "series", "name": "EV", "current": 12})
+    lines.append({"t": "end"})
+    return lines
 
 
-def _stub_site(monkeypatch: pytest.MonkeyPatch, site: TimelineSite) -> None:
-    class Stub:
-        def __init__(self, base_url: str) -> None:
-            self.base_url = base_url
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(site, name)
-
-    settings = SimpleNamespace(
-        base_url="http://127.0.0.1:1", site="acc-demo", credential=lambda role: object()
-    )
-    monkeypatch.setattr(rec, "load_settings", lambda *a, **k: settings)
-    monkeypatch.setattr(rec, "AcceptanceClient", Stub)
-    monkeypatch.setenv("ACC_RECEPTIONIST_USER", RECEPTIONIST_USER)
-    monkeypatch.delenv("ACC_READBACK_USER", raising=False)
+def _text(lines: list[dict[str, Any]]) -> str:
+    return "".join(json.dumps(line) + "\n" for line in lines)
 
 
-def test_timeline_listing_asks_for_creation_times_and_the_deleted_document_filter() -> None:
-    rows: dict[str, list[dict[str, Any]]] = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
-    site = TimelineSite(rows)
-    out = rec.timeline_records(site, object())  # type: ignore[arg-type]
-    assert set(out["records"]) == set(rec.TIMELINE_FIELDS)
-    deleted_calls = [f for d, f in site.list_calls if d == rec.DELETED_DOCUMENT]
-    assert deleted_calls == [[["deleted_doctype", "in", list(rec.COUNTED.values())]]]
-    appointment_fields = [call for call in site.list_calls if call[0] == "Appointment"]
-    assert appointment_fields, "the Appointment listing was read"
+CALL_LOG_ROW = {
+    "name": "AI-CALL-1",
+    "creation": "2026-12-09 09:00:05.000000",
+    "modified": "2026-12-09 09:00:05.000000",
+}
 
 
-def test_timeline_refuses_a_listing_at_the_page_limit_and_a_malformed_row() -> None:
-    rows: dict[str, list[dict[str, Any]]] = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
-    rows["Appointment"] = [
-        {"name": f"A{i}", "creation": "2026-12-09 09:00:00"} for i in range(1000)
-    ]
-    with pytest.raises(RuntimeError, match="page limit"):
-        rec.timeline_records(TimelineSite(rows), object())  # type: ignore[arg-type]
-    rows = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
-    rows["Event"] = [{"name": "E1"}]  # no creation time
-    with pytest.raises(RuntimeError, match="unexpected shape"):
-        rec.timeline_records(TimelineSite(rows), object())  # type: ignore[arg-type]
+def _run_hub_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: str,
+    *extra: str,
+    returncode: int = 0,
+) -> tuple[int, Path, list[dict[str, Any]]]:
+    seen: list[dict[str, Any]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append({"cmd": cmd, "input": kwargs.get("input"), "shell": kwargs.get("shell")})
+        return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr="secret stderr")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    out = tmp_path / "record-snapshots" / "pre-run.json"
+    argv = ["hub-snapshot", "--label", "pre-run", "--run-id", "run-1", "--out", str(out)]
+    argv += ["--site", "acc-demo"] if "--site" not in extra else []
+    return rec.main([*argv, *extra]), out, seen
 
 
-def test_timeline_writes_a_post_hangup_file_when_names_agree(
+def test_hub_snapshot_makes_one_call_and_writes_every_part_of_the_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rows: dict[str, list[dict[str, Any]]] = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
-    rows["TP Call Log"] = [
-        {"name": "AI-CALL-1", "creation": "2026-12-09 09:00:05", "modified": "2026-12-09 09:00:05"}
+    deleted = [
+        {
+            "name": "d1",
+            "deleted_doctype": "Event",
+            "deleted_name": "EV00001",
+            "creation": "2026-12-09 09:00:06.000000",
+        }
     ]
-    _stub_site(monkeypatch, TimelineSite(rows))
-    out = tmp_path / "record-snapshots" / "post-hangup.json"
-    assert rec.main(["timeline", "--run-id", "run-1", "--out", str(out)]) == 0
+    stdout = _text(_hub_lines({"TP Call Log": [CALL_LOG_ROW]}, deleted))
+    code, out, seen = _run_hub_snapshot(tmp_path, monkeypatch, stdout)
+    assert code == 0
+    # One process, one database session: records, tombstones and counters cannot drift apart.
+    assert len(seen) == 1
+    assert seen[0]["input"] == rec.HUB_SQL and not seen[0]["shell"]
+    assert seen[0]["cmd"][:4] == ["bench", "--site", "acc-demo", "mariadb"]
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["label"] == "post-hangup"
-    assert data["run_id"] == "run-1"
-    assert data["names"]["call_logs"] == ["AI-CALL-1"]
-    assert data["records"]["TP Call Log"][0]["creation"] == "2026-12-09 09:00:05"
-    assert "taken_at" in data
+    assert data["schema"] == rec.HUB_SCHEMA
+    assert (data["label"], data["run_id"], data["site"]) == ("pre-run", "run-1", "acc-demo")
+    assert data["taken_at"] == "2026-12-09T14:00:00.000123+00:00"
+    assert data["series"] == {"": 5, "EV": 12}
+    assert data["names"]["call_logs"] == ["AI-CALL-1"] and data["counts"]["call_logs"] == 1
+    assert data["records"]["TP Call Log"] == [CALL_LOG_ROW]
+    assert data["deleted_documents"] == deleted
+    assert rec._hub_problem(data, "pre-run") is None and rec._snapshot_problem(data) is None
 
 
-def test_timeline_refuses_when_a_row_appears_between_the_two_reads(
+def test_hub_snapshot_can_run_bench_inside_the_backend_container(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class Racing(TimelineSite):
-        def list_names(self, doctype: str, filters: Any, principal: Credential) -> list[str]:
-            names = super().list_names(doctype, filters, principal)
-            return [*names, "APMT-RACE"] if doctype == "Appointment" else names
-
-    rows: dict[str, list[dict[str, Any]]] = {doctype: [] for doctype in rec.TIMELINE_FIELDS}
-    site = Racing(rows)
-    _stub_site(monkeypatch, site)
-    out = tmp_path / "post-hangup.json"
-    assert rec.main(["timeline", "--run-id", "run-1", "--out", str(out)]) == 1
-    assert not out.exists(), "a timeline that disagrees with the snapshot is never written"
+    code, _out, seen = _run_hub_snapshot(
+        tmp_path, monkeypatch, _text(_hub_lines()), "--container", "acc-backend-1"
+    )
+    assert code == 0
+    assert seen[0]["cmd"][:7] == ["docker", "exec", "-i", "--", "acc-backend-1", "bench", "--site"]
 
 
-# ---- the CLI on a run folder: read-only, no network ----------------------------------------------
+@pytest.mark.parametrize(
+    "extra",
+    [("--site", "-x"), ("--site", "a b"), ("--container=-v",), ("--container", "a;b")],
+)
+def test_hub_snapshot_refuses_a_bad_site_or_container_before_running_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: tuple[str, ...]
+) -> None:
+    if extra[0] == "--site":
+        extra = (f"--site={extra[1]}", "--site", extra[1]) if extra[1] != "-x" else ("--site=-x",)
+        code, out, seen = _run_hub_snapshot(tmp_path, monkeypatch, "", "--site", "ok", *extra)
+    else:
+        code, out, seen = _run_hub_snapshot(tmp_path, monkeypatch, "", *extra)
+    assert code == 1 and not out.exists() and seen == []
+
+
+def test_the_sql_is_one_read_only_consistent_transaction_without_deleted_data() -> None:
+    sql = rec.HUB_SQL
+    statements = [s for s in sql.split("\n") if s]
+    assert statements[:3] == [
+        "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;",
+        "SET SESSION TRANSACTION READ ONLY;",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT;",
+    ]
+    assert "UTC_TIMESTAMP(6)" in statements[3]
+    assert statements[-2] == "COMMIT;" and statements.count("COMMIT;") == 1
+    assert all(s.startswith("SELECT ") for s in statements[3:-2])
+    assert not re.search(r"\b(UPDATE|INSERT|DELETE|DROP|ALTER|CREATE)\b", sql)
+    assert not re.search(r"`data`", sql)
+    for doctype in (*rec.TIMELINE_FIELDS, rec.DELETED_DOCUMENT):
+        assert f"FROM `tab{doctype}`" in sql
+    assert "FROM `tabSeries`" in sql
+    # `bench mariadb` runs with --safe-updates: a listing without LIMIT would stop at 1000 rows.
+    listings = [s for s in statements if "ORDER BY" in s]
+    assert len(listings) == len(rec.TIMELINE_FIELDS) + 1
+    assert all(s.endswith(f"LIMIT {rec.HUB_ROW_CAP};") for s in listings)
+    columns = set(re.findall(r"CAST\(`(\w+)`|DATE_FORMAT\(`(\w+)`", sql))
+    allowed = {f for fields in rec.TIMELINE_FIELDS.values() for f in fields}
+    allowed |= {"deleted_doctype", "deleted_name"}
+    assert {a or b for a, b in columns} <= allowed
+
+
+def _without(lines: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
+    index = next(i for i, line in enumerate(lines) if line["t"] == kind)
+    return lines[:index] + lines[index + 1 :]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda ls: ls[:-1],  # cut short: no end marker
+        lambda ls: _without(ls, "taken_at"),
+        lambda ls: _without(ls, "engine"),
+        lambda ls: _without(ls, "count"),
+        lambda ls: _without(ls, "row"),  # the listing disagrees with its count
+        lambda ls: _without(ls, "contact"),
+        lambda ls: [{**line, "engine": "Aria"} if line["t"] == "engine" else line for line in ls],
+        lambda ls: [{"t": "series", "name": "", "current": 1}, *ls],  # duplicate counter
+        lambda ls: [{"t": "series", "name": "X-", "current": 1}, *ls],
+        lambda ls: [{"t": "surprise"}, *ls],
+        lambda ls: [{**line, "creation": None} if line["t"] == "row" else line for line in ls],
+        lambda ls: [{**line, "data": "x"} if line["t"] == "row" else line for line in ls],
+    ],
+)
+def test_hub_output_that_is_partial_or_unexpected_is_refused(damage: Any) -> None:
+    lines = _hub_lines({"TP Call Log": [CALL_LOG_ROW]})
+    assert rec.parse_hub_output(_text(lines))["counts"]["call_logs"] == 1
+    with pytest.raises(ValueError):
+        rec.parse_hub_output(_text(damage(lines)))
+
+
+@pytest.mark.parametrize(
+    "stdout,returncode",
+    [(_text(_hub_lines()), 1), ("not json\n", 0), ("", 0)],
+)
+def test_hub_snapshot_fails_closed_with_no_file_and_prints_no_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stdout: str,
+    returncode: int,
+) -> None:
+    code, out, _seen = _run_hub_snapshot(tmp_path, monkeypatch, stdout, returncode=returncode)
+    assert code == 1 and not out.exists()
+    printed = capsys.readouterr().out
+    assert "secret stderr" not in printed and "taken_at" not in printed
+
+
 # ---- X-10 item 6: series-backed counters (a permanent delete leaves a gap) ----------------------
-TAB = chr(9)
-NL = chr(10)
 
 
 def _series_rules(folder: Path) -> list[dict[str, Any]]:
@@ -560,123 +622,66 @@ def _series_rules(folder: Path) -> list[dict[str, Any]]:
     return rules
 
 
+def _failing(folder: Path) -> list[str]:
+    report = _report(folder)
+    rules = [*report["ordering"]["rules"], *report["series"]["rules"]]
+    return [r["rule"] for r in rules if not r["ok"]]
+
+
+def _window(capture: dict[str, Any] | None, post: dict[str, Any] | None) -> tuple[float, float]:
+    """The ordering window on the server clock for a dry-run case: the start is the run start less
+    the band, the end is the timeline's taken_at. The synthetic offset is exact."""
+    assert capture is not None and post is not None
+    run_start = float(capture["markers"]["run_start"]) + float(dryrun.SYNTHETIC_OFFSET_MS)
+    band = float(capture["clock"]["band_ms"])
+    return run_start - band, rec.utc_text_to_ms(post["taken_at"])
+
+
 def test_a_series_gap_fails_on_the_counter_rule_and_nothing_else(tmp_path: Path) -> None:
     folder = _write_case(tmp_path, "call2", "series-gap")
     assert _check(folder, "call2") == rec.EXIT_FAIL
-    failing = [r["rule"] for r in _series_rules(folder) if not r["ok"]]
+    failing = _failing(folder)
     assert failing and all(name.startswith("counter ''") for name in failing)
     assert _report(folder)["ordering_status"] == "PASS"
 
 
-def test_missing_series_files_fail_for_both_calls(tmp_path: Path) -> None:
-    for call in ("call2", "call3"):
-        folder = _write_case(tmp_path, call, "series-missing")
-        assert _check(folder, call) == rec.EXIT_FAIL
-        details = {r.get("detail") for r in _series_rules(folder)}
-        assert "file missing or unreadable" in details
+def test_missing_counters_another_run_or_an_http_file_fail(tmp_path: Path) -> None:
+    for mode, detail in (
+        ("series-missing", "counter rows missing or malformed"),
+        ("series-run-id-mismatch", "not bound to the expected run"),
+        ("not-a-hub-snapshot", "not a hub-snapshot file"),
+    ):
+        for call in rec.ORDERING_CALLS:
+            folder = _write_case(tmp_path, call, mode)
+            assert _check(folder, call) == rec.EXIT_FAIL
+            assert detail in {r.get("detail") for r in _series_rules(folder)}
 
 
-def test_series_files_for_another_run_or_taken_long_before_the_snapshots_fail(
-    tmp_path: Path,
-) -> None:
-    folder = _write_case(tmp_path, "call2", "series-run-id-mismatch")
+def test_snapshots_from_two_sites_fail_the_site_label_match(tmp_path: Path) -> None:
+    folder = _write_case(tmp_path, "call2", "series-other-site")
     assert _check(folder, "call2") == rec.EXIT_FAIL
-    assert "not bound to the expected run" in {r.get("detail") for r in _series_rules(folder)}
-    folder = _write_case(tmp_path, "call3", "series-stale")
-    assert _check(folder, "call3") == rec.EXIT_FAIL
-    stale = [r for r in _series_rules(folder) if "within 300 s" in r["rule"]]
-    assert stale and not stale[0]["ok"]
-
-
-def test_a_pass_case_carries_series_rules_that_all_hold(tmp_path: Path) -> None:
-    folder = _write_case(tmp_path, "call2", "pass")
-    assert _check(folder, "call2") == rec.EXIT_PASS
-    rules = _series_rules(folder)
-    assert rules and all(r["ok"] for r in rules)
+    assert _failing(folder) == [
+        "site label match: the pre-run and post-hangup snapshots carry the same site label"
+    ]
 
 
 def test_a_created_name_outside_its_series_pattern_fails_the_series_check() -> None:
-    _capture, pre, post = dryrun.build("call2", "pass")
-    series_pre, series_post = dryrun.build_series("call2", "pass", pre, post)
-    assert post is not None and series_post is not None
-    post["names"]["appointments"] = ["APMT-NO-COUNTER"]
-    result = rec.evaluate_series(series_pre, series_post, pre, post, expect_run_id=dryrun.RUN_ID)
+    capture, pre, post = dryrun.build("call2", "pass")
+    assert post is not None
+    window = _window(capture, post)
+    ok = rec.evaluate_series(pre, post, expect_run_id=dryrun.RUN_ID, window=window)
+    assert ok["status"] == "PASS"
+    post["records"]["Appointment"][0]["name"] = "APMT-NO-COUNTER"
+    dryrun._set_names(post)
+    result = rec.evaluate_series(pre, post, expect_run_id=dryrun.RUN_ID, window=window)
     assert result["status"] == "FAIL"
     assert any("follow the series pattern" in r["rule"] and not r["ok"] for r in result["rules"])
 
 
-def test_parse_series_rows_refuses_any_row_it_cannot_place() -> None:
-    assert rec.parse_series_rows(TAB + "5" + NL + "EV" + TAB + "12" + NL) == {"": 5, "EV": 12}
-    for bad in (
-        "APMT-x" + TAB + "3" + NL,
-        TAB + "5" + NL + TAB + "6" + NL,
-        TAB + "five" + NL,
-        "EV" + TAB + "1" + TAB + "extra" + NL,
-    ):
-        with pytest.raises(ValueError):
-            rec.parse_series_rows(bad)
-
-
-def test_series_snapshot_writes_a_bound_file_from_fixed_read_only_sql(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    seen: dict[str, Any] = {}
-
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        seen["cmd"] = cmd
-        seen["input"] = kwargs.get("input")
-        return subprocess.CompletedProcess(
-            cmd, 0, stdout=TAB + "5" + NL + "EV" + TAB + "12" + NL, stderr=""
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    out = tmp_path / "record-snapshots" / "series-pre-run.json"
-    argv = [
-        "series-snapshot",
-        "--label",
-        "pre-run",
-        "--run-id",
-        "run-1",
-        "--site",
-        "acc-demo",
-        "--out",
-        str(out),
-    ]
-    assert rec.main(argv) == 0
-    data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["series"] == {"": 5, "EV": 12}
-    assert data["run_id"] == "run-1" and data["label"] == "pre-run"
-    # Round 5: the counter query's own start and finish, in milliseconds (no whole-second taken_at).
-    assert "taken_at" not in data
-    for key in ("query_started_at", "query_finished_at"):
-        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+00:00", data[key])
-    assert seen["cmd"][:4] == ["bench", "--site", "acc-demo", "mariadb"]
-    sql = str(seen["input"]).strip().rstrip(";").upper()
-    assert sql.startswith("SELECT ") and "TABSERIES" in sql
-    assert not any(word in sql for word in ("UPDATE", "INSERT", "DELETE", "DROP"))
-
-
-def test_series_snapshot_fails_closed_with_no_file_when_bench_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def failing(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="error text")
-
-    monkeypatch.setattr(subprocess, "run", failing)
-    out = tmp_path / "series-pre-run.json"
-    argv = [
-        "series-snapshot",
-        "--label",
-        "pre-run",
-        "--run-id",
-        "run-1",
-        "--site",
-        "acc-demo",
-        "--out",
-        str(out),
-    ]
-    assert rec.main(argv) == 1
-    assert not out.exists()
+def test_the_series_check_without_a_window_fails_closed() -> None:
+    _capture, pre, post = dryrun.build("call2", "pass")
+    result = rec.evaluate_series(pre, post, expect_run_id=dryrun.RUN_ID)
+    assert result["status"] == "FAIL"
 
 
 def test_an_expected_appointment_name_may_carry_the_customer_name_with_a_space() -> None:
@@ -685,103 +690,6 @@ def test_an_expected_appointment_name_may_carry_the_customer_name_with_a_space()
     }
     with pytest.raises(ValueError):
         rec.parse_expect(["appointments=APMT-bad;name-0001"], set(rec.COUNTED))
-
-
-# ---- round 4: series counters must bracket the call, name one site, and the residual -----------
-
-
-def _window(capture: dict[str, Any] | None, post: dict[str, Any] | None) -> tuple[float, float]:
-    """The ordering window on the server clock for a dry-run case (round 5): the start is the run
-    start less the band, the end is the timeline's taken_at. The synthetic offset is exact."""
-    assert capture is not None and post is not None
-    run_start = float(capture["markers"]["run_start"]) + float(dryrun.SYNTHETIC_OFFSET_MS)
-    band = float(capture["clock"]["band_ms"])
-    return run_start - band, rec.utc_text_to_ms(post["taken_at"])
-
-
-def test_series_pre_taken_one_second_before_the_hangup_fails_the_bracket(tmp_path: Path) -> None:
-    folder = _write_case(tmp_path, "call2", "series-pre-late")
-    assert _check(folder, "call2") == rec.EXIT_FAIL
-    failing = [r["rule"] for r in _series_rules(folder) if not r["ok"]]
-    assert rec.SERIES_PRE_WINDOW_RULE in failing
-    # The 300 s pairing alone would have let it through: the window check is what catches it.
-    within = [r for r in _series_rules(folder) if "within 300 s" in r["rule"]]
-    assert within and within[0]["ok"]
-
-
-def test_series_post_taken_twenty_seconds_before_the_hangup_fails_the_bracket(
-    tmp_path: Path,
-) -> None:
-    folder = _write_case(tmp_path, "call3", "series-post-early")
-    assert _check(folder, "call3") == rec.EXIT_FAIL
-    failing = [r["rule"] for r in _series_rules(folder) if not r["ok"]]
-    assert rec.SERIES_POST_WINDOW_RULE in failing
-
-
-def test_series_snapshots_without_a_window_bracket_fail_closed() -> None:
-    capture, pre, post = dryrun.build("call2", "pass")
-    series_pre, series_post = dryrun.build_series("call2", "pass", pre, post, capture)
-    assert post is not None and series_post is not None
-    result = rec.evaluate_series(series_pre, series_post, pre, post, expect_run_id=dryrun.RUN_ID)
-    assert result["status"] == "FAIL"
-    assert any("series bracket" in r["rule"] and not r["ok"] for r in result["rules"])
-    ok = rec.evaluate_series(
-        series_pre,
-        series_post,
-        pre,
-        post,
-        expect_run_id=dryrun.RUN_ID,
-        window=_window(capture, post),
-    )
-    assert ok["status"] == "PASS"
-
-
-def test_series_post_from_another_site_fails_the_site_binding(tmp_path: Path) -> None:
-    folder = _write_case(tmp_path, "call2", "series-other-site")
-    assert _check(folder, "call2") == rec.EXIT_FAIL
-    failing = [r["rule"] for r in _series_rules(folder) if not r["ok"]]
-    assert "site label match: the two counter files carry the same site label" in failing
-    assert (
-        "site label match: counter files and record snapshots carry the same site label" in failing
-    )
-
-
-def test_series_files_must_match_the_record_snapshots_site() -> None:
-    capture, pre, post = dryrun.build("call2", "pass")
-    series_pre, series_post = dryrun.build_series("call2", "pass", pre, post, capture)
-    assert pre is not None and post is not None and series_post is not None
-    window = _window(capture, post)
-    # The record snapshots name a different site than both counter files: refused.
-    pre_other = {**pre, "site": "elsewhere"}
-    result = rec.evaluate_series(
-        series_pre,
-        series_post,
-        pre_other,
-        post,
-        expect_run_id=dryrun.RUN_ID,
-        window=window,
-    )
-    assert result["status"] == "FAIL"
-    failing = [r["rule"] for r in result["rules"] if not r["ok"]]
-    assert (
-        "site label match: counter files and record snapshots carry the same site label" in failing
-    )
-    # A record snapshot written before the site was recorded cannot be bound: fails closed.
-    no_site = {k: v for k, v in post.items() if k != "site"}
-    result = rec.evaluate_series(
-        series_pre, series_post, pre, no_site, expect_run_id=dryrun.RUN_ID, window=window
-    )
-    assert result["status"] == "FAIL"
-
-
-def test_a_series_file_without_a_site_is_malformed() -> None:
-    capture, pre, post = dryrun.build("call2", "pass")
-    series_pre, _series_post = dryrun.build_series("call2", "pass", pre, post, capture)
-    assert series_pre is not None
-    assert rec._series_problem(series_pre, "pre-run", dryrun.RUN_ID) is None
-    assert (
-        rec._series_problem({**series_pre, "site": ""}, "pre-run", dryrun.RUN_ID) == "site missing"
-    )
 
 
 def test_residual_newest_hd_ticket_deleted_by_delete_doc_passes_series() -> None:
@@ -797,85 +705,92 @@ def test_residual_newest_hd_ticket_deleted_by_delete_doc_passes_series() -> None
     capture, pre, full_post = dryrun.build("call2", "pass")
     assert full_post is not None
     # The window's surviving records: none. The only thing created was the HD Ticket, now gone.
-    post = dryrun._empty_post(datetime.fromisoformat(full_post["taken_at"]))
-    series_pre, series_post = dryrun.build_series("call2", "pass", pre, post, capture)
-    assert series_post is not None and series_post["series"] == {}
-    # The HD Ticket was numbered and then reverted: the counter is back at its pre-run value, no
-    # row and no Deleted Document remain. Nothing the check reads has moved.
-    result = rec.evaluate_series(
-        series_pre,
-        series_post,
-        pre,
-        post,
-        expect_run_id=dryrun.RUN_ID,
-        window=_window(capture, post),
-    )
+    post = dryrun._snapshot("post-hangup", datetime.fromisoformat(full_post["taken_at"]))
+    window = _window(capture, post)
+    # Counter back at its pre-run value, no row, no Deleted Document: nothing read has moved.
+    result = rec.evaluate_series(pre, post, expect_run_id=dryrun.RUN_ID, window=window)
     assert result["status"] == "PASS"  # the residual: a PASS that is not a guarantee
     # The same window with the counter NOT reverted (a non-last or raw-SQL delete) fails.
-    series_post["series"] = {"": 1}
-    result = rec.evaluate_series(
-        series_pre,
-        series_post,
-        pre,
-        post,
-        expect_run_id=dryrun.RUN_ID,
-        window=_window(capture, post),
-    )
+    post["series"] = {"": 1}
+    result = rec.evaluate_series(pre, post, expect_run_id=dryrun.RUN_ID, window=window)
     assert result["status"] == "FAIL"
 
 
-# ---- round 5: the series window edges in milliseconds, and an older unstamped row --------------
+# ---- bracket edges, and the round 6 review cases -------------------------------------------------
 
 
-def test_a_pre_counter_finishing_two_seconds_after_the_window_start_fails(tmp_path: Path) -> None:
-    for call in ("call2", "call3"):
-        folder = _write_case(tmp_path, call, "series-pre-plus-2s")
-        assert _check(folder, call) == rec.EXIT_FAIL
-        failing = [r["rule"] for r in _series_rules(folder) if not r["ok"]]
-        assert rec.SERIES_PRE_WINDOW_RULE in failing
-        assert rec.SERIES_POST_WINDOW_RULE not in failing
+@pytest.mark.parametrize("call", rec.ORDERING_CALLS)
+@pytest.mark.parametrize(
+    "mode,rule",
+    [
+        ("pre-late", rec.PRE_WINDOW_RULE),
+        ("pre-plus-2s", rec.PRE_WINDOW_RULE),
+        ("post-early", rec.POST_WINDOW_RULE),
+        ("post-inside-band", rec.POST_WINDOW_RULE),
+    ],
+)
+def test_snapshots_that_do_not_bracket_the_window_fail(
+    tmp_path: Path, call: str, mode: str, rule: str
+) -> None:
+    folder = _write_case(tmp_path, call, mode)
+    assert _check(folder, call) == rec.EXIT_FAIL
+    assert rule in _failing(folder)
 
 
-def test_a_post_counter_starting_two_seconds_before_the_window_end_fails(tmp_path: Path) -> None:
-    folder = _write_case(tmp_path, "call3", "series-post-minus-2s")
-    assert _check(folder, "call3") == rec.EXIT_FAIL
-    failing = [r["rule"] for r in _series_rules(folder) if not r["ok"]]
-    assert rec.SERIES_POST_WINDOW_RULE in failing
-    assert rec.SERIES_PRE_WINDOW_RULE not in failing
-
-
-def test_a_post_counter_between_the_hangup_and_the_timeline_end_fails(tmp_path: Path) -> None:
-    """Read after the hangup but before the timeline: the tail of the window is not covered."""
-    for call in ("call2", "call3"):
-        folder = _write_case(tmp_path, call, "series-post-between")
-        assert _check(folder, call) == rec.EXIT_FAIL
-        failing = [r["rule"] for r in _series_rules(folder) if not r["ok"]]
-        assert rec.SERIES_POST_WINDOW_RULE in failing
-
-
-def test_the_window_edges_are_checked_to_the_millisecond() -> None:
-    """Whole seconds would hide these: 400 ms late on the pre side, 1 ms early on the post side."""
+def test_the_window_edges_are_checked_to_the_microsecond() -> None:
     capture, pre, post = dryrun.build("call2", "pass")
-    series_pre, series_post = dryrun.build_series("call2", "pass", pre, post, capture)
-    assert pre is not None and post is not None and series_pre is not None and series_post
-    window = _window(capture, post)
-    window_start, window_end = window
+    assert capture is not None and pre is not None and post is not None
+    # The edges on the server clock, with the offset the checker recomputes from the raw samples.
+    base = rec.evaluate_ordering(
+        "call2", capture, pre, post, expect_run_id=dryrun.RUN_ID, dry_run=True
+    )
+    window_start = base["window"]["start_server_ms"]
+    hangup = capture["markers"]["hangup"] + base["clock"]["offset_ms"]
+    post_edge = hangup + base["clock"]["band_ms"]
 
-    def at_ms(ms: float) -> str:
-        return dryrun._utc_iso(dryrun._from_ms(int(ms)))
+    def at(ms: float, plus_us: int = 0) -> str:
+        moment = dryrun._from_ms(int(ms)) + timedelta(microseconds=plus_us)
+        return moment.isoformat(timespec="microseconds")
 
-    def verdict(sp: dict[str, Any], spost: dict[str, Any]) -> str:
-        result = rec.evaluate_series(
-            sp, spost, pre, post, expect_run_id=dryrun.RUN_ID, window=window
+    def failing(pre_at: str, post_at: str) -> list[str]:
+        report = rec.evaluate_ordering(
+            "call2",
+            capture,
+            {**pre, "taken_at": pre_at},
+            {**post, "taken_at": post_at},
+            expect_run_id=dryrun.RUN_ID,
+            dry_run=True,
         )
-        status: str = result["status"]
-        return status
+        return [r["rule"] for r in report["rules"] if not r["ok"]]
 
-    assert verdict(series_pre, series_post) == "PASS"
-    late_pre = {**series_pre, "query_finished_at": at_ms(window_start + 400)}
-    assert verdict(late_pre, series_post) == "FAIL"
-    early_post = {**series_post, "query_started_at": at_ms(window_end - 1)}
-    assert verdict(series_pre, early_post) == "FAIL"
+    edges = (rec.PRE_WINDOW_RULE, rec.POST_WINDOW_RULE)
+    assert not set(edges) & set(failing(at(window_start), at(post_edge)))
+    assert rec.PRE_WINDOW_RULE in failing(at(window_start, 100), post["taken_at"])
+    assert rec.POST_WINDOW_RULE in failing(pre["taken_at"], at(post_edge, -100))
+
+
+@pytest.mark.parametrize("call", rec.ORDERING_CALLS)
+def test_a_ticket_created_after_the_pre_run_read_but_before_the_window_fails(
+    tmp_path: Path, call: str
+) -> None:
+    """Sol round 6 #1: the counter movement is explained only by rows created INSIDE the window."""
+    folder = _write_case(tmp_path, call, "ticket-before-window")
+    assert _check(folder, call) == rec.EXIT_FAIL
+    failing = _failing(folder)
+    assert "rows new since the pre-run snapshot are exactly the in-window creations: HD Ticket" in (
+        failing
+    )
+    assert any(name.startswith("counter ''") for name in failing)
+
+
+@pytest.mark.parametrize("call", rec.ORDERING_CALLS)
+def test_a_stamped_pre_window_confirmation_consumed_in_the_window_fails(
+    tmp_path: Path, call: str
+) -> None:
+    """Sol round 6 #3 / Opus L1: beside a valid anchor, whatever its confirmed_at."""
+    folder = _write_case(tmp_path, call, "consumed-in-window")
+    assert _check(folder, call) == rec.EXIT_FAIL
+    assert _failing(folder) == [rec.STRAY_CONSUMED_RULE]
 
 
 def test_the_series_window_fails_closed_on_a_missing_or_non_numeric_bound() -> None:
@@ -885,24 +800,6 @@ def test_the_series_window_fails_closed_on_a_missing_or_non_numeric_bound() -> N
     assert rec._series_window({"start_server_ms": True, "end_server_ms": 2.0}) is None
     assert rec._series_window({"start_server_ms": 3.0, "end_server_ms": 2.0}) is None
     assert rec._series_window({"start_server_ms": 1.0, "end_server_ms": 2.0}) == (1.0, 2.0)
-
-
-def test_a_series_snapshot_with_a_finish_before_its_start_or_no_query_times_is_malformed() -> None:
-    capture, pre, post = dryrun.build("call2", "pass")
-    series_pre, _series_post = dryrun.build_series("call2", "pass", pre, post, capture)
-    assert series_pre is not None
-    swapped = {
-        **series_pre,
-        "query_started_at": series_pre["query_finished_at"],
-        "query_finished_at": series_pre["query_started_at"],
-    }
-    assert rec._series_problem(swapped, "pre-run", dryrun.RUN_ID) == (
-        "query finished before it started"
-    )
-    no_finish = {k: v for k, v in series_pre.items() if k != "query_finished_at"}
-    assert rec._series_problem(no_finish, "pre-run", dryrun.RUN_ID) == (
-        "query times missing or malformed"
-    )
 
 
 def test_an_older_unstamped_consumed_row_beside_a_valid_anchor_fails(tmp_path: Path) -> None:
