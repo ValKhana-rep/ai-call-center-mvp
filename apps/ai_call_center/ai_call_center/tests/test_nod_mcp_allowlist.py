@@ -199,6 +199,11 @@ class NodMcpCase(ManagementTestCase):
 			[r for r in self.residue.audit_by_correlation(corr) if r.action == "mcp_tool_refused"]
 		)
 
+	def report(self, principal: Principal, name: str, filters: Any = None, **extra: Any) -> tuple[Any, str]:
+		"""A ``frappe.desk.query_report.run`` call over the Nod MCP gate (shared by the report tests)."""
+		args: dict[str, Any] = {"report_name": name, "filters": {} if filters is None else filters, **extra}
+		return self.mcp(self.bearer(principal), call_method(QUERY_REPORT, args))
+
 	def proposals_of(self, user: str) -> int:
 		frappe.db.rollback()
 		return frappe.db.count("AI Management Proposal", {"principal_id": user})
@@ -837,10 +842,6 @@ class TestIdempotencyAndProposals(NodMcpCase):
 
 
 class TestReports(NodMcpCase):
-	def report(self, principal: Principal, name: str, filters: Any = None, **extra: Any) -> tuple[Any, str]:
-		args: dict[str, Any] = {"report_name": name, "filters": {} if filters is None else filters, **extra}
-		return self.mcp(self.bearer(principal), call_method(QUERY_REPORT, args))
-
 	def test_mis_report_is_denied_to_a_supervisor_and_audited(self) -> None:
 		"""E2E-17: the gate lets the call through; Frappe's own report permission denies it (a tool error)."""
 		supervisor = self.manager("e2e17")
@@ -859,8 +860,9 @@ class TestReports(NodMcpCase):
 		response, corr = self.report(manager, "AI Operations KPIs", {"from_date": "2026-12-01"})
 		self.assertEqual(response.status, 200, response.body)
 		self.assertFalse(response.body["result"].get("isError"), response.body)
-		self.assertEqual(self.residue.audit_by_correlation(corr)[0].reason, "nod_read")
-		self.assertEqual(len(self.residue.audit_by_correlation(corr)), 1)
+		rows = self.residue.audit_by_correlation(corr)
+		self.assertEqual(len(rows), 1, rows)
+		self.assertEqual(rows[0].reason, "nod_read")
 		self.no_refusal_row(corr)
 
 	def test_supervisor_reads_the_team_queue_for_its_own_team(self) -> None:

@@ -41,9 +41,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 ## Unreleased: X-08 Nod read audit (AI Council 2026-12-08, decision X-08)
 
-- Successful Nod reads (`ticket_detail`, the AI Team Queue and the MIS reports over the Nod MCP gate) now write one `success` AI Action Log row with the actor, the read, the correlation id, the exact row count and, for `ticket_detail` and the queue, the ticket ids returned (capped at 50, with a truncated flag). Never field values (`nod_read_audit.py`, doc 12 §2.6).
+- Successful Nod reads (`ticket_detail`, the AI Team Queue and the MIS reports over the Nod MCP gate) now write one `success` AI Action Log row with the actor, the read, the correlation id, the exact row count and, for `ticket_detail` and the queue, the ticket ids returned (capped at 50, with a truncated flag). Never field values (`nod_read_audit.py`, doc 12 §2.6). A report's count and ids come from the final MCP payload (so a prepared or cached result is counted as Nod receives it); a payload without a row list records `unknown`.
 - A `ticket_detail` not_found row records the requested ticket id when it has the HD Ticket name format, else the marker `malformed`.
 - No change to responses or permissions. Audit failures are logged and never change the response.
+- **Scope limit (documented, not extended).** Report success rows are written for the Nod MCP route only; a Nod principal's plain-REST run of `frappe.desk.query_report.run` writes no success row. `ticket_detail` is audited on every route.
+- Tests: `test_x08_nod_read_audit` (12 tests, new module; the `report()` helper moved into the shared `NodMcpCase`). `ci/frappe_min_tests.txt` 764 → 776 (the module's 12 tests on main's 764) and `ci/frappe_shards.json` `test_x08_nod_read_audit` 9 → 12 tests (estimated duration).
 - Before real data: restrict `AI Action Log` read access and set retention (doc 12 §2.6).
 
 ## Unreleased: X-07 Nod-only supervisor reads without an HD Agent (AI Council 2026-12-08, unanimous)

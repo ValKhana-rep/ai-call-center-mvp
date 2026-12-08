@@ -2,10 +2,11 @@
 
 A successful read of the Nod surface writes exactly one ``success`` row through the boundary's own
 ``_commit_audit`` (its own transaction, the same failure handling as a refusal): the actor, the read (the
-``ticket_detail`` method, or an allowlisted MIS report), the correlation id, the exact row count the read returned and,
-for ``ticket_detail`` and the team queue only, the ticket ids the response actually carried (at most
-:data:`MAX_TICKET_IDS`, with a ``ticket_ids_truncated`` flag). Never a field value, a subject, a customer identity or any
-free text: the aggregate MIS reports record their row count only.
+``ticket_detail`` method, or an allowlisted report run over the Nod MCP route), the correlation id, the exact row count
+of the payload the MCP response carried to Nod and, for ``ticket_detail`` and the team queue only, the ticket ids that
+payload carried (at most :data:`MAX_TICKET_IDS`, with a ``ticket_ids_truncated`` flag). A report's count is read from
+that final payload, never from inside the report, because Frappe can serve a prepared result without running it. Never
+a field value, a subject, a customer identity or any free text: the aggregate MIS reports record their row count only.
 
 A ``ticket_detail`` not_found also records the requested ticket id, but only when it has the HD Ticket name format
 (:func:`requested_ticket`); anything else (a phone number, an injected string) is recorded as the fixed
@@ -15,6 +16,7 @@ it is logged (type and frames only) and the response is sent as it was built.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -29,6 +31,8 @@ MAX_TICKET_IDS = 50
 # room to grow; a phone number (seven or more digits) or any non-digit input never matches.
 TICKET_NAME_RE = re.compile(r"[0-9]{4,6}")
 MALFORMED = "malformed"
+UNKNOWN = "unknown"
+QUEUE_REPORT = "AI Team Queue"
 SUCCESS_REASON = "nod_read"
 LOGGER = "ai_call_center.boundary"
 
@@ -48,7 +52,7 @@ def note_requested_ticket(raw: object) -> None:
 
 
 def note_read(*, row_count: int, ticket_ids: list[str] | None = None) -> None:
-	"""Called by a read just before it returns: what the response carries (an exact count; ids only where recorded)."""
+	"""Called by ``ticket_detail`` just before it returns: what its response carries (exact count and the ticket)."""
 	req = boundary.current_request()
 	if req is not None:
 		req.read_audit = {
@@ -69,13 +73,36 @@ def _kind(req: boundary.AIRequest) -> str | None:
 	return None
 
 
-def audit_success(req: boundary.AIRequest) -> None:
+def report_summary(response: Any, report: str | None) -> dict[str, Any]:
+	"""The row count and (team queue only) ticket ids of the report payload the MCP response carries to Nod.
+
+	Read from the final ``structuredContent`` of ``call_method`` (``{"result": <run() payload>}``), so a cached or
+	prepared result is counted as Nod receives it. A payload with no row list records :data:`UNKNOWN` and no ids, never a
+	guessed count. Never raises."""
+	try:
+		body = json.loads(response.get_data(as_text=True) or "null")
+		payload = body["result"]["structuredContent"]["result"]
+		rows = payload.get("result") if isinstance(payload, dict) else None
+	except Exception:
+		rows = None
+	if not isinstance(rows, list):
+		return {"row_count": UNKNOWN, "ticket_ids": None}
+	ids: list[str] | None = None
+	if report == QUEUE_REPORT and all(isinstance(r, dict) and r.get("ticket") is not None for r in rows):
+		ids = [str(r["ticket"]) for r in rows]
+	return {"row_count": len(rows), "ticket_ids": ids}
+
+
+def audit_success(req: boundary.AIRequest, response: Any) -> None:
 	"""Write the success row for a read the boundary served (2xx, no error). Never raises."""
 	try:
 		kind = _kind(req)
 		if kind is None:
 			return
-		summary = req.read_audit or {}
+		if kind == "ticket_detail":
+			summary = req.read_audit or {}
+		else:
+			summary = report_summary(response, req.extra.get("report"))
 		details: dict[str, Any] = {"route": req.route, "read": kind, "row_count": summary.get("row_count")}
 		if req.extra.get("tool") is not None:
 			details["tool"] = req.extra["tool"]

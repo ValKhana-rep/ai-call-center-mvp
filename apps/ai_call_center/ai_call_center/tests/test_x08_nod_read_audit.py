@@ -14,6 +14,7 @@ from unittest.mock import patch
 import frappe
 
 from ai_call_center import boundary, nod_read_audit
+from ai_call_center.report.ai_team_queue import ai_team_queue
 from ai_call_center.tests import test_nod_mcp_allowlist as base
 from ai_call_center.tests.support import unique
 
@@ -24,6 +25,20 @@ MALFORMED = nod_read_audit.MALFORMED
 
 def _details(row: Any) -> dict[str, Any]:
 	return json.loads(row.details)
+
+
+class _Raw:
+	"""A response stand-in: only ``get_data`` (the body the MCP transport built), as ``report_summary`` reads it."""
+
+	def __init__(self, text: str) -> None:
+		self._text = text
+
+	def get_data(self, as_text: bool = False) -> str:
+		return self._text
+
+
+def _payload_body(payload: Any) -> str:
+	return json.dumps({"result": {"structuredContent": {"result": payload}}})
 
 
 class TestNodReadAudit(base.NodMcpCase):
@@ -62,6 +77,42 @@ class TestNodReadAudit(base.NodMcpCase):
 		self.assertEqual(sorted(details["ticket_ids"]), sorted([first, second]))
 		self.assertFalse(details["ticket_ids_truncated"])
 		self.assertNotIn(subject_marker, row.details)  # never a field value
+		# The row is taken from the payload the response carried: the same count and the same ids.
+		payload_rows = response.body["result"]["structuredContent"]["result"]["result"]
+		self.assertEqual(len(payload_rows), details["row_count"])
+		self.assertEqual(sorted(r["ticket"] for r in payload_rows), sorted(details["ticket_ids"]))
+
+	def test_report_row_comes_from_the_payload_frappe_returns(self) -> None:
+		"""Frappe may serve a prepared result without running the report, so the count is read from the final payload
+		(here the report's execute is replaced by one that returns different rows than the queue would build)."""
+		supervisor = self.manager("x08-payload")
+		first, second = self.ticket(), self.ticket()
+		served = [{"ticket": first, "team": "t", "priority": "High"}, {"ticket": second, "team": "t", "priority": "Low"}]
+		with patch.object(ai_team_queue, "execute", return_value=([], served, "")):
+			response, corr = self.report(supervisor, "AI Team Queue", {"status_category": "Open"})
+		self.assertEqual(response.status, 200, response.body)
+		self.assertFalse(response.body["result"].get("isError"), response.body)
+		details = _details(self._one_success_row(corr))
+		self.assertEqual(details["row_count"], 2, details)
+		self.assertEqual(sorted(details["ticket_ids"]), sorted([first, second]))
+
+	def test_report_summary_reads_the_final_payload_rows(self) -> None:
+		rows = [{"ticket": "0001"}, {"ticket": "0002"}]
+		queue = nod_read_audit.report_summary(_Raw(_payload_body({"result": rows})), "AI Team Queue")
+		self.assertEqual(queue, {"row_count": 2, "ticket_ids": ["0001", "0002"]})
+		kpis = nod_read_audit.report_summary(_Raw(_payload_body({"result": rows})), "AI Operations KPIs")
+		self.assertEqual(kpis, {"row_count": 2, "ticket_ids": None})  # an MIS report records no ids
+		empty = nod_read_audit.report_summary(_Raw(_payload_body({"result": []})), "AI Team Queue")
+		self.assertEqual(empty, {"row_count": 0, "ticket_ids": []})
+
+	def test_a_payload_without_rows_is_recorded_as_unknown_not_a_count(self) -> None:
+		unknown = {"row_count": nod_read_audit.UNKNOWN, "ticket_ids": None}
+		for text in (_payload_body({"message": "cached"}), _payload_body("not a dict"), "not json", ""):
+			with self.subTest(text=text[:30]):
+				self.assertEqual(nod_read_audit.report_summary(_Raw(text), "AI Team Queue"), unknown)
+		# A queue row without its ticket id: the count is exact but no ids are guessed.
+		no_ids = nod_read_audit.report_summary(_Raw(_payload_body({"result": [{"team": "t"}]})), "AI Team Queue")
+		self.assertEqual(no_ids, {"row_count": 1, "ticket_ids": None})
 
 	def test_ticket_detail_success_row_names_the_one_ticket(self) -> None:
 		supervisor = self.manager("x08-detail")
