@@ -28,6 +28,8 @@ import frappe
 REDACTED = "[REDACTED]"
 FIELD = "api_key"
 USER = "User"
+# Stored instead of unparseable data that contains ``api_key`` (fail closed; the text is not kept).
+UNPARSEABLE = json.dumps({"redacted": REDACTED, "reason": "unparseable version data"}, separators=(",", ":"))
 
 
 def _redact(value: Any) -> Any:
@@ -47,9 +49,10 @@ def _mask(node: Any) -> Any:
 def mask_version_data(data: str | None) -> str | None:
 	"""Return ``data`` with every non-empty ``api_key`` value replaced by :data:`REDACTED`.
 
-	Returns the input object unchanged when there is nothing to mask, when it is not a JSON string,
-	or when it is not parseable JSON (left alone, as the guard is fail-safe). Never raises; a masking
-	failure is logged by exception type only, never with the data.
+	Returns the input object unchanged when there is nothing to mask or when it is not a JSON string.
+	Fails closed: data that is not parseable JSON but contains ``api_key`` is replaced by
+	:data:`UNPARSEABLE` (a redacted placeholder), so the key text is never stored. Never raises (any masking error also yields :data:`UNPARSEABLE`); a
+	masking failure is logged by exception type only, never with the data.
 	"""
 	if not isinstance(data, str) or FIELD not in data:
 		return data
@@ -60,13 +63,13 @@ def mask_version_data(data: str | None) -> str | None:
 			return data
 		return json.dumps(masked, separators=(",", ":"), ensure_ascii=False)
 	except ValueError:
-		return data
+		return UNPARSEABLE  # the early return above guarantees FIELD is in data
 	except Exception as exc:  # the saving transaction must never fail here
 		with contextlib.suppress(Exception):
 			frappe.logger("ai_call_center.version_guard").error(
-				f"version masking skipped: {type(exc).__qualname__}"
+				f"version data replaced (fail closed): {type(exc).__qualname__}"
 			)
-		return data
+		return UNPARSEABLE  # fail closed: never store data we could not mask
 
 
 def mask_user_version(doc: Any, method: str | None = None) -> None:

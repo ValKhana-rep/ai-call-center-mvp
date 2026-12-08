@@ -616,13 +616,12 @@ def resolve_session(client: CountClient, principal: Credential, room: str) -> di
     # A booking's AI Operation targets the Appointment; the Event it made is that Appointment's
     # calendar_event (booking.py). Read it with the same read-back principal (read-only). If the
     # Appointment cannot be read, its calendar_event stays None and no Event is attributed.
-    appointment_names = sorted(
-        {
-            r["target_name"]
-            for r in rows
-            if r["target_doctype"] == APPOINTMENT_DOCTYPE and r["target_name"]
-        }
-    )
+    appointment_targets = {
+        r.get("target_name")
+        for r in rows
+        if (r.get("target_doctype") or None) == APPOINTMENT_DOCTYPE
+    }
+    appointment_names = sorted(n for n in appointment_targets if isinstance(n, str) and n)
     calendar_events: dict[str, str | None] = {}
     if appointment_names:
         appointments = client.get_message(
@@ -646,13 +645,15 @@ def resolve_session(client: CountClient, principal: Credential, room: str) -> di
     operations = []
     for r in rows:
         linked = None
-        if r["target_doctype"] == APPOINTMENT_DOCTYPE and r["target_name"]:
-            linked = calendar_events.get(r["target_name"])
+        target_doctype = r.get("target_doctype") or None
+        target_name = r.get("target_name") or None
+        if target_doctype == APPOINTMENT_DOCTYPE and target_name:
+            linked = calendar_events.get(target_name)
         operations.append(
             {
                 "name": r["name"],
-                "target_doctype": r["target_doctype"],
-                "target_name": r["target_name"],
+                "target_doctype": target_doctype,
+                "target_name": target_name,
                 "calendar_event": linked,
             }
         )

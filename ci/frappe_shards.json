@@ -144,7 +144,7 @@
       "seconds": 6.3
     },
     "ai_call_center.tests.test_x03_version_mask": {
-      "tests": 8,
+      "tests": 9,
       "seconds": 4.0
     }
   }
