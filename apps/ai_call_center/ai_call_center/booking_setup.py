@@ -10,6 +10,7 @@ other change, for every user including ``Administrator`` (OC-10).
 from __future__ import annotations
 
 import frappe
+import frappe.permissions
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import cint
 
@@ -96,7 +97,60 @@ def seed_booking_pool_enabled() -> bool:
 	return True if value is None else bool(cint(value))
 
 
+# Owner decision 2026-12-08 (Council option B; US-E1 / E2E-12, E2E-40): the Helpdesk ``Agent`` role reads
+# Appointments, read-only. Exactly one Custom DocPerm row on Appointment, permlevel 0, read and report; every other
+# right 0. Business-wide read: not scoped to the ticket's customer (documented limitation; per-customer scoping is
+# post-MVP). booking_guard's booking-blind hooks still deny AI role holders and Nod-only principals.
+AGENT_ROLE = "Agent"
+AGENT_APPOINTMENT_RIGHTS: dict[str, int] = {
+	"read": 1,
+	"write": 0,
+	"create": 0,
+	"delete": 0,
+	"submit": 0,
+	"cancel": 0,
+	"amend": 0,
+	"mask": 0,
+	"report": 1,
+	"export": 0,
+	"import": 0,
+	"share": 0,
+	"print": 0,
+	"email": 0,
+	"select": 0,
+}
+
+
+def ensure_agent_appointment_read() -> None:
+	"""Idempotent. ``setup_custom_perms`` first copies the standard Appointment DocPerms (a no-op once the site has
+	Custom DocPerm rows for Appointment), so every existing row (Employee, Sales Manager, Sales User, System
+	Manager, ...) is preserved. The Agent row is then inserted when missing or updated to exactly the grant."""
+	frappe.permissions.setup_custom_perms(APPOINTMENT)
+	rows = frappe.get_all(
+		"Custom DocPerm",
+		filters={"parent": APPOINTMENT, "role": AGENT_ROLE, "permlevel": 0, "if_owner": 0},
+		pluck="name",
+	)
+	if rows:
+		frappe.db.set_value("Custom DocPerm", rows[0], AGENT_APPOINTMENT_RIGHTS, update_modified=False)
+	else:
+		frappe.get_doc(
+			{
+				"doctype": "Custom DocPerm",
+				"parent": APPOINTMENT,
+				"parenttype": "DocType",
+				"parentfield": "permissions",
+				"role": AGENT_ROLE,
+				"permlevel": 0,
+				"if_owner": 0,
+				**AGENT_APPOINTMENT_RIGHTS,
+			}
+		).insert(ignore_permissions=True)
+	frappe.clear_cache(doctype=APPOINTMENT)
+
+
 def setup() -> None:
 	"""after_install / after_migrate."""
 	create_custom_fields(custom_fields(), ignore_validate=True)
+	ensure_agent_appointment_read()
 	frappe.db.commit()

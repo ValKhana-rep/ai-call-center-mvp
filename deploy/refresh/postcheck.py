@@ -248,6 +248,26 @@ def booking_checks():
     )
     check("appointment booking: Monday to Friday availability", WEEKDAYS <= weekdays, sorted(WEEKDAYS - weekdays))
     check("appointment booking: holiday list set", bool(booking.holiday_list))
+    # Owner decision 2026-12-08 (US-E1 / E2E-12, E2E-40): Agent reads Appointment, read and report only.
+    agent_rows = frappe.get_all(
+        "Custom DocPerm",
+        filters={"parent": "Appointment", "role": "Agent"},
+        fields=["permlevel", "if_owner", "read", "report", "write", "create", "delete", "share", "export", "print", "email"],
+    )
+    granted = sorted(
+        right
+        for row in agent_rows
+        for right in ("read", "report", "write", "create", "delete", "share", "export", "print", "email")
+        if flag(row.get(right))
+    )
+    check(
+        "Appointment: Agent has exactly one row, permlevel 0, read and report only (owner 2026-12-08)",
+        len(agent_rows) == 1
+        and int(agent_rows[0].permlevel or 0) == 0
+        and not flag(agent_rows[0].if_owner)
+        and granted == ["read", "report"],
+        f"rows={len(agent_rows)} granted={granted}",
+    )
 
 
 # ---- verify-fixtures: C' assertions ------------------------------------------------------------------------------------

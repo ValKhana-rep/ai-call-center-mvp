@@ -1,7 +1,7 @@
 {
   "version": 1,
   "shards": 4,
-  "source": "mean of CI run 47597190855 (unsharded, 2 passes) and CI run 47603060065 (4 shards, 2 passes) per module, both on hosted runners; regenerate the second input with scripts/ci_frappe_shards.py profile; ai_call_center.tests.test_x03_version_mask (X-03) and ai_call_center.tests.test_x08_nod_read_audit (X-08) have an estimated, not profiled, duration",
+  "source": "mean of CI run 47597190855 (unsharded, 2 passes) and CI run 47603060065 (4 shards, 2 passes) per module, both on hosted runners; regenerate the second input with scripts/ci_frappe_shards.py profile; ai_call_center.tests.test_x03_version_mask (X-03), ai_call_center.tests.test_x08_nod_read_audit (X-08) and ai_call_center.tests.test_e1_agent_appointment_read (E1, 2026-12-08) have an estimated, not profiled, duration",
   "modules": {
     "ai_call_center.tests.test_api": {
       "tests": 20,
@@ -58,6 +58,10 @@
     "ai_call_center.tests.test_demo_reset": {
       "tests": 12,
       "seconds": 3.8
+    },
+    "ai_call_center.tests.test_e1_agent_appointment_read": {
+      "tests": 5,
+      "seconds": 25.0
     },
     "ai_call_center.tests.test_f_evt_nod_booking_blind": {
       "tests": 17,
