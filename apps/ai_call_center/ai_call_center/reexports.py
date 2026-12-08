@@ -47,6 +47,31 @@ REEXPORTS: dict[str, tuple[str, ...]] = {
 		"frappe.email.doctype.document_follow.test_document_follow.toggle_like",
 	),
 	"ai_call_center.desk_guard.get_events": ("frappe.desk.doctype.event.test_event.get_events",),
+	"ai_call_center.desk_guard.communication_email_make": (
+		"erpnext.buying.doctype.request_for_quotation.request_for_quotation.make",
+		"erpnext.crm.doctype.email_campaign.email_campaign.make",
+		"frappe.automation.doctype.auto_repeat.auto_repeat.make",
+		"crm.tests.test_email.make",
+		"frappe.core.doctype.communication.test_communication.make",
+		"frappe.email.doctype.email_account.test_email_account.make",
+		"frappe.tests.test_email.make",
+	),
+	"ai_call_center.desk_guard.print_download_pdf": (
+		"erpnext.buying.doctype.request_for_quotation.request_for_quotation.download_pdf",
+	),
+	"ai_call_center.desk_guard.generator_download_pdf": (
+		"frappe.printing.doctype.print_format.print_format.download_pdf",
+	),
+	"ai_call_center.desk_guard.get_html_and_style": (
+		"erpnext.tests.test_zform_loads.get_html_and_style",
+		"frappe.tests.test_printview.get_html_and_style",
+	),
+	"ai_call_center.desk_guard.print_download_multi_pdf": (
+		"frappe.tests.test_bulk_pdf_limits.download_multi_pdf",
+	),
+	"ai_call_center.desk_guard.print_download_multi_pdf_async": (
+		"frappe.tests.test_bulk_pdf_limits.download_multi_pdf_async",
+	),
 	"ai_call_center.staff_sessions.add_user_permissions": (
 		"erpnext.controllers.tests.test_queries.add_user_permissions",
 		"frappe.core.doctype.user_permission.test_user_permission.add_user_permissions",

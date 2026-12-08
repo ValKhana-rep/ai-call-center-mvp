@@ -30,6 +30,7 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Documented limitation:** the agent read is business-wide, not scoped to the ticket's customer. Per-customer scoping is post-MVP. Documented in `docs/12` (permission section, F-EVT paragraph).
 - A user holding `Agent` without `email` on a booking cannot follow it, so no follow digest e-mails booking data to them; existing such follows are removed on migrate and before each digest job.
 - Tests: `tests/test_e1_agent_appointment_read.py`. The deploy postcheck asserts the exact grant. `ci/frappe_shards.json` and `ci/frappe_min_tests.txt` are updated for the new module.
+- **Re-exports (PR #29 review B1).** Added the 13 upstream re-exports of the new `desk_guard` print/e-mail overrides (`communication_email_make`, `print_download_pdf`, `generator_download_pdf`, `get_html_and_style`, `print_download_multi_pdf`, `print_download_multi_pdf_async`) to `reexports.py` (`REEXPORTS` total 28 → 41) and switched `tests/test_e1_agent_appointment_read.py` to module imports so it binds no module-level aliases.
 
 ## Unreleased: setup wizard guard (security fix; Frappe upstream gap)
 

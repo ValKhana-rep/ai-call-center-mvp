@@ -31,10 +31,9 @@ from unittest import mock
 
 import frappe
 from frappe.core.doctype.communication import email as communication_email
-from frappe.desk.form import document_follow
-from frappe.desk.form.assign_to import add as assign_to_add
-from frappe.desk.form.utils import add_comment, update_comment
-from frappe.utils.print_format import download_pdf
+from frappe.desk.form import assign_to, document_follow
+from frappe.desk.form import utils as form_utils
+from frappe.utils import print_format
 
 from ai_call_center import booking_guard, booking_setup, boundary, desk_guard, nod_access
 from ai_call_center.nod_access import MANAGER_ROLE, SUPERVISOR_ROLE
@@ -150,7 +149,7 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 	def staff_comment(self, content: str) -> str:
 		"""A booking-staff comment on the Appointment, written as the Sales User."""
 		self.as_user(self.sales.user)
-		add_comment(APPOINTMENT, self.name, content, self.sales.user, "E1 Sales")
+		form_utils.add_comment(APPOINTMENT, self.name, content, self.sales.user, "E1 Sales")
 		comment = frappe.db.get_value(
 			"Comment",
 			{"reference_doctype": APPOINTMENT, "reference_name": self.name, "content": content},
@@ -162,7 +161,7 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 	def staff_assign(self, assignee: str, description: str) -> None:
 		self.as_user(self.sales.user)
 		with mock.patch(NOTIFY):
-			assign_to_add(
+			assign_to.add(
 				{
 					"assign_to": [assignee],
 					"doctype": APPOINTMENT,
@@ -211,7 +210,7 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 
 		todos = frappe.db.count("ToDo", {"reference_type": APPOINTMENT, "reference_name": self.name})
 		reason = self.refusal(
-			lambda: assign_to_add(
+			lambda: assign_to.add(
 				{
 					"assign_to": [self.sales.user],
 					"doctype": APPOINTMENT,
@@ -229,7 +228,7 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 
 		comments = frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name})
 		reason = self.refusal(
-			lambda: add_comment(APPOINTMENT, self.name, "E1 comment", self.agent.user, "E1 Agent")
+			lambda: form_utils.add_comment(APPOINTMENT, self.name, "E1 comment", self.agent.user, "E1 Agent")
 		)
 		self.assertEqual(reason, ACTIVITY_REASON)
 		self.assertEqual(
@@ -261,7 +260,9 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		self.as_user(self.agent.user)
 		self.assertTrue(frappe.has_permission(APPOINTMENT, "read", doc=self.name, user=self.agent.user))
 		self.assertEqual(self.refusal(lambda: frappe.get_print(APPOINTMENT, self.name)), PRINT_REASON)
-		self.assertEqual(self.refusal(lambda: download_pdf(APPOINTMENT, self.name)), PRINT_REASON)
+		self.assertEqual(
+			self.refusal(lambda: print_format.download_pdf(APPOINTMENT, self.name)), PRINT_REASON
+		)
 
 	def test_agent_cannot_e_mail_the_booking_through_the_native_gate(self) -> None:
 		# No share: the native e-mail check is refused by the Agent-only predicate before ``communication.email.make``.
@@ -527,7 +528,9 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		frappe.db.set_value("Comment", comment, "owner", self.agent.user)
 		before = frappe.db.get_value("Comment", comment, "content")
 		self.as_user(self.agent.user)
-		self.assertEqual(self.refusal(lambda: update_comment(comment, "E1 edited")), ACTIVITY_REASON)
+		self.assertEqual(
+			self.refusal(lambda: form_utils.update_comment(comment, "E1 edited")), ACTIVITY_REASON
+		)
 		self.assertEqual(frappe.db.get_value("Comment", comment, "content"), before)
 
 	def test_agent_comment_on_other_doctype_is_allowed(self) -> None:
@@ -537,7 +540,7 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		ticket = tickets.ticket()
 		self.as_user(self.agent.user)
 		before = frappe.db.count("Comment", {"reference_doctype": "HD Ticket", "reference_name": ticket})
-		add_comment("HD Ticket", ticket, "E1 agent note", self.agent.user, "E1 Agent")
+		form_utils.add_comment("HD Ticket", ticket, "E1 agent note", self.agent.user, "E1 Agent")
 		self.assertEqual(
 			frappe.db.count("Comment", {"reference_doctype": "HD Ticket", "reference_name": ticket}),
 			before + 1,
@@ -557,7 +560,7 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 			"a Sales User assigns the booking",
 		)
 		comments = frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name})
-		add_comment(APPOINTMENT, self.name, "E1 staff comment", self.sales.user, "E1 Sales")
+		form_utils.add_comment(APPOINTMENT, self.name, "E1 staff comment", self.sales.user, "E1 Sales")
 		self.assertEqual(
 			frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name}),
 			comments + 1,
@@ -581,7 +584,7 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 			html = frappe.get_print(APPOINTMENT, self.name)
 		self.assertIn(self.name, html, "the owner prints the booking")
 		comments = frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name})
-		add_comment(APPOINTMENT, self.name, "E1 owner note", user, "E1 Owner")
+		form_utils.add_comment(APPOINTMENT, self.name, "E1 owner note", user, "E1 Owner")
 		self.assertEqual(
 			frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name}),
 			comments + 1,
@@ -589,7 +592,7 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		)
 		todos = frappe.db.count("ToDo", {"reference_type": APPOINTMENT, "reference_name": self.name})
 		with mock.patch(NOTIFY):
-			assign_to_add(
+			assign_to.add(
 				{
 					"assign_to": [self.sales.user],
 					"doctype": APPOINTMENT,
@@ -615,13 +618,15 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 
 		self.assertEqual(self.refusal(lambda: frappe.get_print(APPOINTMENT, self.name)), PRINT_REASON)
 		self.assertEqual(
-			self.refusal(lambda: add_comment(APPOINTMENT, self.name, "E1 not owner", user, "E1 Owner")),
+			self.refusal(
+				lambda: form_utils.add_comment(APPOINTMENT, self.name, "E1 not owner", user, "E1 Owner")
+			),
 			ACTIVITY_REASON,
 		)
 		todos = frappe.db.count("ToDo", {"reference_type": APPOINTMENT, "reference_name": self.name})
 		self.assertEqual(
 			self.refusal(
-				lambda: assign_to_add(
+				lambda: assign_to.add(
 					{
 						"assign_to": [self.sales.user],
 						"doctype": APPOINTMENT,
