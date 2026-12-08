@@ -47,6 +47,12 @@ COMMON_MODES = (
     "post-inside-band",  # post-hangup read 1 s after the hangup: inside the band
     "ticket-before-window",  # HD Ticket created after the pre-run read, before the window
     "consumed-in-window",  # an older, stamped AI Confirmation consumed inside the window
+    "consumed-without-time",  # an older row now "consumed", no consumed_at, modified in the window
+    "preexisting-row-gone",  # an AI Verification Challenge in the pre-run read, gone afterwards
+    "deleted-before-window",  # a new tombstone stamped after the pre-run read, before the window
+    # The newest HD Ticket deleted before the window rewinds counter "", then an Appointment is
+    # created and permanently deleted inside it: the counter movement balances.
+    "rewind-then-delete",
 )
 CALL2_MODES = (
     "pass",
@@ -63,6 +69,9 @@ CALL2_MODES = (
     "confirmed-not-consumed",
     "operation-session-mismatch",
     "operation-target-mismatch",
+    "operation-session-empty",
+    "consumed-before-confirmed",
+    "consumed-before-window",
     "early-appointment",
     "two-appointments",
     "unlinked-event",
@@ -87,6 +96,8 @@ CALL3_MODES = (
     "clock-date-missing",
     "appointment-before-19",
     "handoff-grant-after-19",
+    "ticket-created",
+    "challenge-created",
     "step19-after-hangup",
     "deleted-document",
     "deleted-without-creation",
@@ -167,6 +178,7 @@ def _snapshot(label: str, taken_at: datetime) -> dict[str, Any]:
         "deleted_documents": [],
         "series": {},
         "contact": "synthetic",
+        "started_at": taken_at.astimezone(UTC).isoformat(timespec="microseconds"),
         "taken_at": taken_at.astimezone(UTC).isoformat(timespec="microseconds"),
     }
 
@@ -183,6 +195,10 @@ def _set_names(snap: dict[str, Any]) -> None:
     for metric, (key, _pattern) in rec.SERIES_DOCTYPES.items():
         counters[key] += len(snap["names"][metric])
     snap["series"] = {k: v for k, v in counters.items() if v}
+
+
+def _row(name: str, moment: datetime, **extra: Any) -> dict[str, Any]:
+    return {"name": name, "creation": _site(moment), "modified": _site(moment), **extra}
 
 
 def build(
@@ -292,6 +308,12 @@ def build(
             confirmed_at = "not-a-date"
         if mode == "anchor-unstamped":
             confirmed_at = None  # consumed, but the server never stamped confirmed_at
+        used_at = anchor
+        if mode == "consumed-before-confirmed":
+            used_at = anchor - timedelta(seconds=2)
+        if mode == "consumed-before-window":
+            used_at = RUN_START - timedelta(seconds=30)
+        session = "" if mode == "operation-session-empty" else "SESS-1"
         if mode != "anchor-missing":
             records["AI Confirmation"].append(
                 {
@@ -299,9 +321,9 @@ def build(
                     "creation": _site(RUN_START + timedelta(seconds=30)),
                     "modified": _site(anchor),
                     "status": status,
-                    "session": "SESS-1",
+                    "session": session,
                     "confirmed_at": confirmed_at,
-                    "consumed_at": _site(anchor) if consumed and status == "consumed" else None,
+                    "consumed_at": _site(used_at) if consumed and status == "consumed" else None,
                     "consumed_by_operation": "OP-1" if consumed and status == "consumed" else None,
                 }
             )
@@ -326,7 +348,7 @@ def build(
                 "creation": "not-a-date"
                 if mode == "malformed-creation"
                 else _site(RUN_START + timedelta(seconds=30)),
-                "session_id": "SESS-2" if mode == "operation-session-mismatch" else "SESS-1",
+                "session_id": "SESS-2" if mode == "operation-session-mismatch" else session,
                 "target_doctype": "Appointment",
                 "target_name": "APMT-OTHER"
                 if mode == "operation-target-mismatch"
@@ -393,6 +415,10 @@ def build(
                     "modified": _site(after19 + timedelta(seconds=2)),
                 }
             )
+        if mode == "ticket-created":
+            records["HD Ticket"].append(_row("0001", after19))
+        if mode == "challenge-created":
+            records["AI Verification Challenge"].append(_row("CHAL-1", after19))
         if mode == "malformed-creation":
             records["AI Operation"].append(
                 {
@@ -447,7 +473,45 @@ def build(
             {**records["AI Confirmation"][-1], "status": "confirmed", "consumed_at": None}
         )
         _set_names(pre)
+    day_before = RUN_START - timedelta(days=1)
+    before_window = RUN_START - timedelta(seconds=30)  # after the pre-run read (-2 min)
+    if mode == "consumed-without-time":
+        old = _row(
+            "AIC-OLD",
+            day_before,
+            status="confirmed",
+            session="SESS-0",
+            confirmed_at=_site(day_before),
+            consumed_at=None,
+            consumed_by_operation=None,
+        )
+        pre["records"]["AI Confirmation"].append(old)
+        used = _site(RUN_START + timedelta(seconds=15))
+        records["AI Confirmation"].append({**old, "status": "consumed", "modified": used})
+        _set_names(pre)
+    if mode == "preexisting-row-gone":
+        pre["records"]["AI Verification Challenge"].append(_row("CHAL-OLD", day_before))
+        _set_names(pre)
+    if mode == "deleted-before-window":
+        post["deleted_documents"].append(
+            {
+                "name": "del-early",
+                "deleted_doctype": "HD Ticket",
+                "deleted_name": "0009",
+                "creation": _site(before_window),
+            }
+        )
+    if mode == "rewind-then-delete":
+        pre["records"]["HD Ticket"].append(_row("0005", day_before))
+        _set_names(pre)
+        pre["series"][""] = 5
+        # Call 2 also opens its complaint ticket, so the HD Ticket count does not drop.
+        if call == "call2":
+            records["HD Ticket"].append(_row("0007", after13))
     _set_names(post)
+    if mode == "rewind-then-delete":
+        # 5 -> 4 (rewind) -> 5 (the Appointment that is then deleted) -> the surviving names.
+        post["series"][""] = 5 + len(records["Appointment"]) + len(records["HD Ticket"])
     if mode == "series-gap":
         post["series"][""] = post["series"].get("", 0) + 1
     if mode == "series-missing":

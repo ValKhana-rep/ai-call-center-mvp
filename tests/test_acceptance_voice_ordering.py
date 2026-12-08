@@ -442,7 +442,10 @@ def _hub_lines(
     """What `bench mariadb` prints for HUB_SQL: one JSON object per line."""
     rows = rows or {}
     deleted = deleted or []
-    lines: list[dict[str, Any]] = [{"t": "taken_at", "utc": "2026-12-09T14:00:00.000123"}]
+    lines: list[dict[str, Any]] = [
+        {"t": "started_at", "utc": "2026-12-09T14:00:00.000100"},
+        {"t": "taken_at", "utc": "2026-12-09T14:00:00.000123"},
+    ]
     lines += [{"t": "engine", "table": t, "engine": "InnoDB"} for t in rec.HUB_TABLES]
     for doctype in rec.TIMELINE_FIELDS:
         listed = rows.get(doctype, [])
@@ -509,6 +512,7 @@ def test_hub_snapshot_makes_one_call_and_writes_every_part_of_the_read(
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["schema"] == rec.HUB_SCHEMA
     assert (data["label"], data["run_id"], data["site"]) == ("pre-run", "run-1", "acc-demo")
+    assert data["started_at"] == "2026-12-09T14:00:00.000100+00:00"
     assert data["taken_at"] == "2026-12-09T14:00:00.000123+00:00"
     assert data["series"] == {"": 5, "EV": 12}
     assert data["names"]["call_logs"] == ["AI-CALL-1"] and data["counts"]["call_logs"] == 1
@@ -545,14 +549,15 @@ def test_hub_snapshot_refuses_a_bad_site_or_container_before_running_anything(
 def test_the_sql_is_one_read_only_consistent_transaction_without_deleted_data() -> None:
     sql = rec.HUB_SQL
     statements = [s for s in sql.split("\n") if s]
-    assert statements[:3] == [
+    assert statements[:2] == [
         "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;",
         "SET SESSION TRANSACTION READ ONLY;",
-        "START TRANSACTION WITH CONSISTENT SNAPSHOT;",
     ]
-    assert "UTC_TIMESTAMP(6)" in statements[3]
+    assert "'started_at'" in statements[2] and "UTC_TIMESTAMP(6)" in statements[2]
+    assert statements[3] == "START TRANSACTION WITH CONSISTENT SNAPSHOT;"
+    assert "'taken_at'" in statements[4] and "UTC_TIMESTAMP(6)" in statements[4]
     assert statements[-2] == "COMMIT;" and statements.count("COMMIT;") == 1
-    assert all(s.startswith("SELECT ") for s in statements[3:-2])
+    assert all(s.startswith("SELECT ") for s in statements[4:-2])
     assert not re.search(r"\b(UPDATE|INSERT|DELETE|DROP|ALTER|CREATE)\b", sql)
     assert not re.search(r"`data`", sql)
     for doctype in (*rec.TIMELINE_FIELDS, rec.DELETED_DOCUMENT):
@@ -578,6 +583,7 @@ def _without(lines: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     [
         lambda ls: ls[:-1],  # cut short: no end marker
         lambda ls: _without(ls, "taken_at"),
+        lambda ls: _without(ls, "started_at"),
         lambda ls: _without(ls, "engine"),
         lambda ls: _without(ls, "count"),
         lambda ls: _without(ls, "row"),  # the listing disagrees with its count
@@ -756,8 +762,8 @@ def test_the_window_edges_are_checked_to_the_microsecond() -> None:
         report = rec.evaluate_ordering(
             "call2",
             capture,
-            {**pre, "taken_at": pre_at},
-            {**post, "taken_at": post_at},
+            {**pre, "started_at": pre_at, "taken_at": pre_at},
+            {**post, "started_at": post_at, "taken_at": post_at},
             expect_run_id=dryrun.RUN_ID,
             dry_run=True,
         )
@@ -811,3 +817,103 @@ def test_an_older_unstamped_consumed_row_beside_a_valid_anchor_fails(tmp_path: P
     # The valid anchor is still the one and only anchor; the older row is named, not counted as one.
     assert ANCHOR_RULE not in failing
     assert report["anchor"] == "server"
+
+
+# ---- round 7 review cases: disappearance, anchor times, call 3 record set -----------------------
+
+
+def _gone_rule(doctype: str) -> str:
+    return f"{rec.NOT_GONE_RULE}: {doctype}"
+
+
+def _failing_rules(call: str, capture: Any, pre: Any, post: Any) -> list[str]:
+    report = rec.evaluate_ordering(
+        call, capture, pre, post, expect_run_id=dryrun.RUN_ID, dry_run=True
+    )
+    return [r["rule"] for r in report["rules"] if not r["ok"]]
+
+
+@pytest.mark.parametrize("call", rec.ORDERING_CALLS)
+def test_rewound_counter_hiding_a_deleted_appointment_fails(tmp_path: Path, call: str) -> None:
+    """Neon: delete the newest HD Ticket in [pre-run, window start), which rewinds counter "",
+    then create and permanently delete an Appointment in the window. The counters balance."""
+    folder = _write_case(tmp_path, call, "rewind-then-delete")
+    assert _check(folder, call) == rec.EXIT_FAIL
+    assert _report(folder)["series"]["status"] == "PASS"  # the counter alone cannot see it
+    assert _failing(folder) == [_gone_rule("HD Ticket")]
+
+
+@pytest.mark.parametrize("call", rec.ORDERING_CALLS)
+@pytest.mark.parametrize("metric", rec.ORDERING_NAME_KEYS)
+def test_a_pre_existing_row_that_disappears_fails(call: str, metric: str) -> None:
+    capture, pre, post = dryrun.build(call, "pass")
+    assert pre is not None and post is not None
+    doctype = rec.COUNTED[metric]
+    pre["records"][doctype].append(dryrun._row("OLD-1", dryrun.RUN_START - timedelta(days=1)))
+    pre["names"][metric].append("OLD-1")
+    pre["counts"][metric] += 1
+    assert _failing_rules(call, capture, pre, post) == [_gone_rule(doctype)]
+
+
+@pytest.mark.parametrize("call", rec.ORDERING_CALLS)
+def test_a_tombstone_written_before_the_window_fails(tmp_path: Path, call: str) -> None:
+    folder = _write_case(tmp_path, call, "deleted-before-window")
+    assert _check(folder, call) == rec.EXIT_FAIL
+    assert _failing(folder) == [rec.NEW_TOMBSTONE_RULE]
+
+
+def test_a_tombstone_already_in_the_pre_run_read_is_not_new() -> None:
+    capture, pre, post = dryrun.build("call2", "deleted-before-window")
+    assert pre is not None and post is not None
+    pre["deleted_documents"] = list(post["deleted_documents"])
+    assert _failing_rules("call2", capture, pre, post) == []
+
+
+@pytest.mark.parametrize("mode", ["consumed-before-confirmed", "consumed-before-window"])
+def test_an_anchor_consumed_before_it_was_confirmed_fails(tmp_path: Path, mode: str) -> None:
+    folder = _write_case(tmp_path, "call2", mode)
+    assert _check(folder, "call2") == rec.EXIT_FAIL
+    assert _failing(folder) == [rec.CONSUMED_ORDER_RULE]
+
+
+@pytest.mark.parametrize("call", rec.ORDERING_CALLS)
+def test_a_consumed_confirmation_with_no_consumed_at_fails(tmp_path: Path, call: str) -> None:
+    folder = _write_case(tmp_path, call, "consumed-without-time")
+    assert _check(folder, call) == rec.EXIT_FAIL
+    assert rec.STRAY_CONSUMED_RULE in _failing(folder)
+
+
+def test_an_empty_session_id_does_not_match_the_anchor(tmp_path: Path) -> None:
+    folder = _write_case(tmp_path, "call2", "operation-session-empty")
+    assert _check(folder, "call2") == rec.EXIT_FAIL
+    assert _failing(folder) == [
+        "the consuming operation is recorded in the same session as the confirmation"
+    ]
+
+
+@pytest.mark.parametrize(
+    "mode,doctype",
+    [("ticket-created", "HD Ticket"), ("challenge-created", "AI Verification Challenge")],
+)
+def test_call3_creates_no_ticket_and_no_verification_challenge(
+    tmp_path: Path, mode: str, doctype: str
+) -> None:
+    folder = _write_case(tmp_path, "call3", mode)
+    assert _check(folder, "call3") == rec.EXIT_FAIL
+    assert f"no {doctype} created in the call window" in _failing(folder)
+
+
+def test_the_post_hangup_cutoff_is_the_clock_read_before_the_transaction() -> None:
+    capture, pre, post = dryrun.build("call2", "pass")
+    assert capture is not None and post is not None
+    hangup_ms = capture["markers"]["hangup"] + dryrun.SYNTHETIC_OFFSET_MS
+    post["started_at"] = dryrun._from_ms(hangup_ms + 1000).isoformat()
+    assert _failing_rules("call2", capture, pre, post) == [rec.POST_WINDOW_RULE]
+
+
+@pytest.mark.parametrize("started_at", [None, "2099-01-01T00:00:00+00:00"])
+def test_a_snapshot_with_no_or_a_later_started_at_is_unusable(started_at: str | None) -> None:
+    _capture, pre, _post = dryrun.build("call2", "pass")
+    assert pre is not None
+    pre["started_at"] = started_at
+    assert rec._hub_problem(pre, "pre-run") == "started_at missing, malformed or after taken_at"

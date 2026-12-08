@@ -244,7 +244,8 @@ evidence; the Hub checks it.
 1. `hub-snapshot --label pre-run --run-id <id> --site <site> --container <backend> --out
    <run>/record-snapshots/pre-run.json` before the call (section 2.2 of RECORD-CHECKS-AND-CLEANUP.md). The harness
    refuses it unless it is fresh, matches the baseline and is bound to this run.
-2. `hub-snapshot --label post-hangup ... --out <run>/record-snapshots/post-hangup.json` after hangup: the timeline. Each
+2. `hub-snapshot --label post-hangup ... --out <run>/record-snapshots/post-hangup.json` after hangup, once the worker
+   process has exited and the site is quiet: the timeline. Each
    snapshot is one consistent, read-only database read of the records (names, times, links), the Deleted Document
    tombstones (never their `data`) and the series counters, stamped with the database clock. No record is read over
    HTTP and no read-back key is used.
@@ -253,7 +254,7 @@ evidence; the Hub checks it.
    It writes `records-ordering.json` and `records-check-call.json`. It exits 0 only for PASS; exit 4 is PASS without an
    attributed name and does not count.
 4. `ordering --run-dir <run> --call call2|call3 --run-id <id>` runs the proof alone (pure: no site, no key).
-5. `ordering-dry-run --out <folder>` runs 65 synthetic cases through `check-call --dry-run` (call 2: 41, call 3: 24; pass
+5. `ordering-dry-run --out <folder>` runs 78 synthetic cases through `check-call --dry-run` (call 2: 48, call 3: 30; pass
    and every fail mode). Each must give its expected status and exit code.
 
 **Clock (recomputed by the checker).** The checker rebuilds each sample's offset, round trip and uncertainty from the raw
@@ -271,18 +272,20 @@ are offset-corrected and must clear the band to count.
 - Capture and snapshots: live capture (a dry run only with `--dry-run`); scenario equals the call; markers exist and
   strictly increase (call 2: run start, yes, Confirm click, step 13, hangup, run end; call 3: run start, step 19,
   hangup, run end); the capture, pre-run and post-hangup all carry the run id; the pre-run `taken_at` is at or before
-  the window start (run start less the band), and the post-hangup `taken_at` is at or after the hangup plus the band.
+  the window start (run start less the band), and the post-hangup `started_at` (read before the transaction) is at or after the hangup plus the band.
 - Call 2: the gap is at least 9 s; exactly one anchor, with no harness-clock fallback (no anchor, or an unstamped
   confirmed or consumed row placed in the window by its creation, `consumed_at` or modification, FAILS, even beside a
   valid anchor); the anchor is consumed, has a consumed time and is consumed by an
-  operation of the same session that targets this Appointment; the anchor is after the spoken yes by more than the
+  operation of the same non-empty session that targets this Appointment; the anchor is after the spoken yes by more than the
   band; the anchor is not before the Confirm click beyond the band; step 13 is after the anchor; exactly one
   Appointment, one Event (linked by `calendar_event`) and one TP Call Log are created in the window; none is created
-  before the anchor; `consumed_at` is not after the Appointment creation.
-- Call 3: no Appointment, Event, AI Confirmation or AI Handoff Grant is created in the window (so none before step 19);
+  before the anchor; `confirmed_at` ≤ `consumed_at` ≤ the Appointment creation, and `consumed_at` is not before the window.
+- Call 3: no Appointment, Event, AI Confirmation, AI Handoff Grant, HD Ticket or AI Verification Challenge is created in
+  the window (so none before step 19);
   exactly one TP Call Log in the window.
-- Both: no AI Confirmation other than the anchor is consumed in the window (call 3 has no anchor); no Deleted
-  Document for a counted doctype in the window; the rows new since the pre-run snapshot are exactly the
+- Both: no AI Confirmation other than the anchor is consumed in the window (call 3 has no anchor; a row marked
+  `consumed` with no `consumed_at` and modified in the window counts); every pre-run row of a counted doctype is still
+  present; no Deleted Document for a counted doctype is new since the pre-run snapshot; the rows new since the pre-run snapshot are exactly the
   rows created in the window, HD Ticket included; malformed creation, `confirmed_at` or `consumed_at` times fail (the report is still
   written).
 
@@ -297,7 +300,7 @@ are offset-corrected and must clear the band to count.
   Confirm was pressed; the audio and screenshots keep those (E2E-15, R-1 review).
 - A permanent delete without a Deleted Document row is detected for series-backed doctypes (Appointment, HD Ticket,
   Event) by the `tabSeries` counter check (RECORD-CHECKS-AND-CLEANUP.md, section 2.4), with counters read in the same
-  `hub-snapshot` transaction as the records. **Known residual (round 4, not closed):** a permanent `delete_doc` of the NEWEST HD Ticket or Event
+  `hub-snapshot` transaction as the records. **Known residual (round 4, not closed):** a permanent `delete_doc`, of a row created after the pre-run read, of the NEWEST HD Ticket or Event
   rewinds the counter (Frappe reverts it) and passes the check; the mitigation (AI principals hold no delete right) is a
   claim to verify, and a human delete in the window is not covered. The check is NOT applied to hash, field and
   autoincrement doctypes (AI Confirmation, AI Handoff Grant, AI Verification Challenge, TP Call Log): those rely on the

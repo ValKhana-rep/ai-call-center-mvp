@@ -155,7 +155,8 @@ def test_collect_counts_creations_and_edits_inside_the_window() -> None:
 
 
 def test_collect_refuses_a_snapshot_taken_before_the_window_end_or_not_from_the_hub() -> None:
-    early = {**_hub(), "taken_at": "2026-12-08T01:50:00+00:00"}
+    at = "2026-12-08T01:50:00+00:00"
+    early = {**_hub(), "started_at": at, "taken_at": at}
     with pytest.raises(ValueError, match="before the window end"):
         collect_posthoc_counts(early, WINDOW_START_UTC, WINDOW_END_UTC)
     http_era = {k: v for k, v in _hub().items() if k != "schema"}
