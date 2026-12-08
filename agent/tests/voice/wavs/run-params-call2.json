@@ -1,0 +1,9 @@
+{
+  "weekday_date": "2026-12-09",
+  "call": "call2",
+  "owner_decision": "Call 2 on Wednesday 9 Dec 2026 (owner, 2026-12-08 council/owner rulings)",
+  "expected_first_slot": "09:00",
+  "slot_source": "availability_of_slots in Appointment Booking Settings fixture (Wed 09:00-17:00, 30-minute slots); no seeded appointments",
+  "slot_status": "to-confirm: live free slots are not read by the harness; confirm with the read-back identity before the run",
+  "synthetic": true
+}

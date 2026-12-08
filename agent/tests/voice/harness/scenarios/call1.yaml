@@ -1,0 +1,26 @@
+# Phase 1, call 1 of 3: run sheet steps 1-2 (E2E-01). Synthetic data only.
+# Owner limits: about 3 minutes; the harness stops at max_seconds regardless.
+# Fixed WAV caller. No code entry, no staff, no confirm click.
+id: call1
+design_rows: [E2E-01]
+max_seconds: 180
+room_prefix: acc-p1-c1
+identity: autotest-caller-c1
+steps:
+  - id: greeting
+    do: wait_agent
+    state: listening
+    timeout_s: 60
+  - id: step1_reply
+    do: speak
+    wav: step01_greeting_reply.wav
+    run_sheet_step: "1"
+  - id: step2_hours
+    do: speak
+    wav: step02_opening_hours.wav
+    run_sheet_step: "2"
+  - id: after_step2
+    do: snapshot
+    label: after-step2
+  - id: hangup
+    do: hangup
