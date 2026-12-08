@@ -101,7 +101,7 @@ shell, not in the repository):
 ```powershell
 $py  = "<path to the worker venv python, stdlib only>"
 $chk = ".\scripts\acceptance\acc_voice_records.py"
-& $py $chk check --run-dir "<run folder>" --call call2 --expect appointments=<APPT name> --expect events=<EV name> --expect call_logs=AI-CALL-<session>
+& $py $chk check --run-dir "<run folder>" --call call2 --expect "appointments=<APPT name>" --expect "events=<EV name>" --expect "call_logs=AI-CALL-<session>"
 ```
 
 ## 2.2 Hub run order (the read-back key never leaves the Hub)
@@ -121,7 +121,7 @@ python3 scripts/acceptance/acc_voice_records.py snapshot --label pre-run --out "
 python3 scripts/acceptance/acc_voice_records.py snapshot --label post-hangup --out "$RUN/record-snapshots/post-hangup.json" --env-file "<hub env>"
 
 # 3. Record checks for the call (attributed names from resolve-session).
-python3 scripts/acceptance/acc_voice_records.py check --run-dir "$RUN" --call call2 --expect appointments=<APPT> --expect events=<EV> --expect call_logs=AI-CALL-<session>
+python3 scripts/acceptance/acc_voice_records.py check --run-dir "$RUN" --call call2 --expect "appointments=<APPT>" --expect "events=<EV>" --expect "call_logs=AI-CALL-<session>"
 ```
 
 `$RUN` is the run folder copied to the Hub (its `record-snapshots/` holds `pre-run.json`).

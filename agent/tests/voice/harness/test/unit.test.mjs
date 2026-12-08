@@ -18,9 +18,11 @@ import { decodeClaims, mintParticipantToken } from "../lib/mint.mjs";
 import { loadScenario, ALLOWED_CLICKS } from "../lib/scenario.mjs";
 import { describeWav } from "../lib/wavs.mjs";
 import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
-import { markFailedStop, FAILED_STOP } from "../lib/counter.mjs";
-import { stopRuleForLine, scanText, createStopWatcher, watchLogFile, exitCodeForStatus } from "../lib/stoprules.mjs";
-import { appendFileSync } from "node:fs";
+import { markFailedStop, finalizeReservation, finishReservation, reserveCallRecord, writeHaltMarker, haltPathFor, FAILED_STOP, IN_PROGRESS, DONE, STOP_RULES } from "../lib/counter.mjs";
+import { stopRuleForLine, scanText, createStopWatcher, createLogTail, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS } from "../lib/stoprules.mjs";
+import { appendFileSync, readdirSync, unlinkSync } from "node:fs";
+import { assertLiveWavs, DATED_WAVS } from "../lib/scenario.mjs";
+import { createHash } from "node:crypto";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WAV_DIR = join(HERE, "..", "..", "wavs");
@@ -87,8 +89,13 @@ test("RPC result is the last column of a log line", () => {
 test("call counter enforces the cap of 3 and writes before use (call 1 already recorded)", () => {
   const path = join(tmp(), "call-counter.json");
   writeLedger(path);
-  assert.equal(reserveCall(path, "call2", 3), 2);
-  assert.equal(reserveCall(path, "call3", 3), 3);
+  // Each reservation is finalized before the next one: an IN_PROGRESS entry blocks any other reservation.
+  const first = reserveCallRecord(path, "call2", 3);
+  assert.equal(first.calls, 2);
+  finalizeReservation(path, first.reservationId, { status: DONE });
+  const second = reserveCallRecord(path, "call3", 3);
+  assert.equal(second.calls, 3);
+  finalizeReservation(path, second.reservationId, { status: DONE });
   assert.throws(() => reserveCall(path, "call4", 3), CallCapReached);
   const state = readCounter(path);
   assert.equal(state.calls, 3);
@@ -501,19 +508,52 @@ test("WAV description reads RIFF header and duration", () => {
   assert.match(d.sha256, /^[0-9a-f]{64}$/);
 });
 
-test("the committed step 9 booking WAV is regenerated from the call 2 run params", () => {
+test("the committed step 9 booking WAV is a placeholder: the live gate refuses it, the offline check does not", () => {
   const m = JSON.parse(readFileSync(join(WAV_DIR, "manifest.json"), "utf8").replace(/^﻿/, ""));
   const s9 = m.wavs.find((w) => w.file === "step09_booking_request.wav");
-  assert.equal(s9.placeholder, false);
-  assert.equal(s9.date_source, "run-params:run-params-call2.json");
-  // The spoken date follows the run params (regenerated for the actual call date at run time).
-  const params = JSON.parse(readFileSync(join(WAV_DIR, "run-params-call2.json"), "utf8"));
-  assert.match(params.weekday_date, /^\d{4}-\d{2}-\d{2}$/);
-  const spoken = new Date(`${params.weekday_date}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
-  assert.ok(s9.text.includes(spoken), `manifest text should say ${spoken}`);
-  // The manifest hash must match the file on disk, or a live run would refuse the WAV.
+  assert.equal(s9.placeholder, true, "the committed placeholder-date asset is not bound to the call date");
+  assert.equal(s9.run_params_sha256, undefined, "no binding is recorded for the committed asset");
+  // The manifest hash still matches the file on disk (the check is about binding, not corruption).
   assert.equal(s9.sha256, describeWav(join(WAV_DIR, "step09_booking_request.wav")).sha256);
   assert.equal(m.wavs.find((w) => w.file === "step06_identity_email.wav").placeholder, false);
+  const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
+  assert.throws(() => assertLiveWavs(scenario, WAV_DIR), /step09_booking_request\.wav is a placeholder/);
+  assert.ok(DATED_WAVS.has("step09_booking_request.wav"));
+});
+
+// A throwaway WAV folder: the committed call 2 scenario's WAVs are copied, and the manifest and run params are
+// rewritten for each case, so the live gate's binding checks run on real files.
+function liveFolder({ placeholder = false, bind = "match", dateSource = "run-params:run-params-call2.json", paramsText = null } = {}) {
+  const dir = tmp();
+  for (const f of readdirSync(WAV_DIR)) if (f.endsWith(".wav")) writeFileSync(join(dir, f), readFileSync(join(WAV_DIR, f)));
+  const params = paramsText ?? readFileSync(join(WAV_DIR, "run-params-call2.json"), "utf8");
+  writeFileSync(join(dir, "run-params-call2.json"), params);
+  const m = JSON.parse(readFileSync(join(WAV_DIR, "manifest.json"), "utf8").replace(/^﻿/, ""));
+  const s9 = m.wavs.find((w) => w.file === "step09_booking_request.wav");
+  const paramsSha = createHash("sha256").update(params).digest("hex");
+  s9.placeholder = placeholder;
+  s9.date_source = dateSource;
+  if (bind === "match") s9.run_params_sha256 = paramsSha;
+  if (bind === "other") s9.run_params_sha256 = "0".repeat(64);
+  if (bind === "malformed") s9.run_params_sha256 = "not-a-hash";
+  writeFileSync(join(dir, "manifest.json"), JSON.stringify(m, null, 2));
+  return dir;
+}
+
+test("the regenerated step 9 WAV passes the live gate only when bound to the current run params", () => {
+  const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
+  assert.doesNotThrow(() => assertLiveWavs(scenario, liveFolder({ bind: "match" })));
+  // Run params edited after regeneration: the recorded hash no longer matches the file.
+  const edited = JSON.stringify({ weekday_date: "2026-12-10", call: "call2" });
+  const drift = liveFolder({ bind: "match", paramsText: edited });
+  writeFileSync(join(drift, "run-params-call2.json"), JSON.stringify({ weekday_date: "2026-12-11", call: "call2" }));
+  assert.throws(() => assertLiveWavs(scenario, drift), /generated from different run params/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "none" })), /not bound to its run params/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "other" })), /different run params/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "malformed" })), /not bound to its run params/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ placeholder: true, bind: "match" })), /is a placeholder/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ dateSource: "run-params:missing.json", bind: "match" })), /names no run-params file/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ dateSource: "run-params:../secret.json", bind: "match" })), /names no run-params file/);
 });
 
 // ---- stop rules (quota, rate limit, model access) and the Hub-only snapshot path ----------------
@@ -571,23 +611,98 @@ test("stop watcher: an unterminated final line is checked on flush", () => {
   assert.deepEqual(seen, ["resource_exhausted"]);
 });
 
-test("stop watcher reads a worker log file incrementally and stops on the first synthetic 429", async () => {
+test("log tail: a historical 429 written before the run started is ignored; a benign append does not stop", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "worker: 429 Too Many Requests (written before this run)\n");
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
+  appendFileSync(log, "Gemini Realtime session connected\n");
+  const result = tail.drain();
+  assert.equal(result.complete, true);
+  assert.deepEqual(seen, [], "history never counts; only lines written after the tail started");
+});
+
+test("log tail: a 429 appended between polls is caught by the shutdown drain, before the verdict is sealed", () => {
   const dir = tmp();
   const log = join(dir, "worker.log");
   writeFileSync(log, "Gemini Realtime session connected\n");
   const seen = [];
-  const w = createStopWatcher((rule) => seen.push(rule));
-  const handle = watchLogFile(log, w, 20);
-  try {
-    await new Promise((r) => setTimeout(r, 120));
-    assert.deepEqual(seen, [], "the first lines are ordinary");
-    appendFileSync(log, "worker: 429 Too Many Requests\n");
-    await new Promise((r) => setTimeout(r, 150));
-    assert.deepEqual(seen, ["http_429"]);
-  } finally {
-    handle.stop();
-  }
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
+  // Appended after the last timer tick and before shutdown: only the drain can see it.
+  appendFileSync(log, "worker: 429 Too Many Requests\nlater line\n");
+  assert.deepEqual(seen, [], "no poll has run yet");
+  const result = tail.drain();
+  assert.deepEqual(seen, ["http_429"]);
+  assert.equal(result.stopped, "http_429");
+  assert.equal(result.complete, true);
 });
+
+test("log tail: the drain reads ALL unread bytes to EOF, including a large append spanning many chunks", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "");
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000, chunkBytes: 64 });
+  appendFileSync(log, `${"ok line\n".repeat(500)}RESOURCE_EXHAUSTED tail\n`);
+  assert.equal(tail.drain().complete, true);
+  assert.deepEqual(seen, ["resource_exhausted"], "the last line, far past the first chunk, is read");
+});
+
+test("log tail: a multi-byte character split across reads is decoded intact (StringDecoder)", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "");
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000, chunkBytes: 1 });
+  // "é" is two bytes; with one-byte reads the first read holds half a character.
+  appendFileSync(log, "caf\u00e9 quota exceeded for the day\n", "utf8");
+  assert.equal(tail.drain().complete, true);
+  assert.deepEqual(seen, ["quota"]);
+});
+
+test("log tail: an unfinished historical line is dropped, so its continuation cannot stop the run", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "worker: 429 Too Many Req"); // the historical line never gets its newline before the start
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
+  appendFileSync(log, "uests (completed after start)\nnormal line\n");
+  tail.drain();
+  assert.deepEqual(seen, [], "the continuation of a historical line is not a new line");
+});
+
+test("log tail: an unreadable worker log is refused before any reservation (missing file, directory)", () => {
+  const dir = tmp();
+  assert.throws(() => createLogTail(join(dir, "absent.log"), createStopWatcher(() => {})), /not a readable file/);
+  assert.throws(() => createLogTail(dir, createStopWatcher(() => {})), /not a readable file|not a regular file/);
+  const ledger = join(tmp(), "call-counter.json");
+  writeLedger(ledger);
+  const before = readFileSync(ledger, "utf8");
+  // call1: its WAVs are not placeholders, so the gate reaches the worker-log check.
+  const res = runNode(
+    ["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
+    { ACC_VOICE_CALL_COUNTER: ledger, ACC_VOICE_BASELINE: writeBaselineFile(), ACC_WORKER_LOG: join(dir, "missing.log") },
+  );
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /ACC_WORKER_LOG/);
+  assert.equal(readFileSync(ledger, "utf8"), before, "no reservation was written");
+});
+
+test("log tail: the run's stop watcher starts at the end of the file recorded before the gate", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  const tailAt = src.indexOf("createLogTail(workerLogPath");
+  const reserveAt = src.indexOf("reserveCallRecord(ledgerPath");
+  assert.ok(tailAt > 0 && reserveAt > tailAt, "the tail is created before the first reservation");
+  assert.match(src, /const drained = stopWatch \? stopWatch\.drain\(\)/, "the drain runs before the verdict is sealed");
+  assert.doesNotMatch(src, /watchLogFile/);
+});
+
+function writeBaselineFile() {
+  const p = join(tmp(), "baseline.json");
+  writeFileSync(p, JSON.stringify({ counts: Object.fromEntries(REQUIRED_COUNTS.map((k) => [k, 0])), names: Object.fromEntries(LISTED_METRICS.map((k) => [k, []])) }));
+  return p;
+}
 
 test("stop rule: realistic Google GenAI, Python SDK and gRPC lines each stop with the fixed rule name", () => {
   const cases = [
@@ -665,34 +780,115 @@ test("run-call scans the full error text before it shortens the report copy, and
   assert.match(src, /return exitCodeForStatus\(verdict\.status\)/);
 });
 
-test("FAILED-STOP: a stopped call is marked in the ledger, stays counted, and blocks further reservations", () => {
+// ---- one rule registry, reservations in progress, finalize by id, and the halt marker -------------
+
+test("registry: every rule the matcher can emit is markable in the ledger, and every markable rule is emitted", () => {
+  const emitted = new Set(STOP_PATTERNS.map((p) => p.rule));
+  for (const rule of Object.values(STOP_REASON_RULES)) emitted.add(rule);
+  assert.deepEqual([...emitted].sort(), [...STOP_RULE_NAMES].sort());
+  assert.deepEqual([...STOP_RULES].sort(), [...STOP_RULE_NAMES].sort(), "the ledger's set is derived from the one registry");
+  assert.ok(STOP_RULES.has("http_403"), "http_403 was missing from the ledger before");
+  assert.ok(STOP_RULES.has("auth_invalid"));
+  for (const p of STOP_PATTERNS) assert.ok(STOP_RULES.has(p.rule), p.rule);
+});
+
+test("registry: every emitted rule persists FAILED-STOP, makes the next reservation refuse, and exits 2", () => {
+  for (const rule of STOP_RULE_NAMES) {
+    const path = join(tmp(), "c.json");
+    writeLedger(path);
+    const { reservationId } = reserveCallRecord(path, "call2", 3);
+    finalizeReservation(path, reservationId, { status: FAILED_STOP, rule });
+    const state = readCounter(path);
+    assert.equal(state.history[1].status, FAILED_STOP, rule);
+    assert.equal(state.history[1].stop_rule, rule, rule);
+    assert.throws(() => reserveCallRecord(path, "call3", 3), /FAILED-STOP entry/, rule);
+    assert.equal(exitCodeForStatus("FAILED-STOP"), 2, rule);
+  }
+});
+
+test("reservation: a reservation stays IN_PROGRESS and a second runner is refused until it is finalized", () => {
   const path = join(tmp(), "c.json");
   writeLedger(path);
-  assert.equal(reserveCall(path, "call2", 3), 2);
-  const marked = markFailedStop(path, "call2", "http_429", "2026-12-08T12:00:00.000Z");
+  const first = reserveCallRecord(path, "call2", 3);
+  assert.equal(first.calls, 2);
+  assert.match(first.reservationId, /^[0-9a-f-]{36}$/);
+  assert.equal(readCounter(path).history[1].status, IN_PROGRESS);
+  const before = readFileSync(path, "utf8");
+  assert.throws(() => reserveCallRecord(path, "call3", 3), /reservation is in progress/);
+  assert.equal(readFileSync(path, "utf8"), before, "the second runner changed nothing");
+  finalizeReservation(path, first.reservationId, { status: DONE });
+  assert.equal(readCounter(path).history[1].status, DONE);
+  assert.equal(reserveCallRecord(path, "call3", 3).calls, 3, "after finalize the next reservation proceeds");
+});
+
+test("finalize is by reservation id: a scenario id, an unknown id, an unknown status or a repeat finalize change nothing", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  const { reservationId } = reserveCallRecord(path, "call2", 3);
+  const before = readFileSync(path, "utf8");
+  assert.throws(() => finalizeReservation(path, "call2", { status: DONE }), /reservation id not found/);
+  assert.throws(() => finalizeReservation(path, "00000000-0000-4000-8000-000000000000", { status: DONE }), /reservation id not found/);
+  assert.throws(() => finalizeReservation(path, reservationId, { status: "NOPE" }), /unknown reservation status/);
+  assert.throws(() => finalizeReservation(path, reservationId, { status: FAILED_STOP, rule: "some_other" }), /unknown stop rule/);
+  assert.equal(readFileSync(path, "utf8"), before);
+  finalizeReservation(path, reservationId, { status: DONE });
+  assert.throws(() => finalizeReservation(path, reservationId, { status: DONE }), /not in progress/);
+  assert.equal(existsSync(`${path}.lock`), false);
+});
+
+test("mark failure: a FAILED-STOP that cannot be written leaves the entry IN_PROGRESS and halts the campaign by marker", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  const { reservationId } = reserveCallRecord(path, "call2", 3);
+  writeFileSync(`${path}.lock`, "held by another writer");
+  const out = finishReservation(path, reservationId, { status: FAILED_STOP, rule: "quota" });
+  assert.equal(out.recorded, false);
+  assert.equal(out.halted, true);
+  assert.equal(out.haltMarker, haltPathFor(path));
+  assert.match(out.ledgerMessage, /ledger NOT updated/);
+  assert.equal(existsSync(`${path}.lock`), true, "the foreign lock is not removed");
+  unlinkSync(`${path}.lock`);
+  assert.equal(readCounter(path).history[1].status, IN_PROGRESS, "the entry stays in progress");
+  assert.throws(() => reserveCallRecord(path, "call3", 3), /halt marker/);
+  assert.equal(readCounter(path).calls, 2, "the stopped call still counts");
+});
+
+test("mark failure: when the halt marker cannot be written either, the outcome reports the campaign as NOT halted", () => {
+  const missing = join(tmp(), "absent-folder", "c.json");
+  const out = finishReservation(missing, "any-id", { status: FAILED_STOP, rule: "quota" });
+  assert.equal(out.recorded, false);
+  assert.equal(out.halted, false);
+  assert.equal(out.haltMarker, null);
+  assert.equal(writeHaltMarker(missing, {}), false);
+});
+
+test("halt marker: an existing marker refuses every reservation and is never overwritten", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  assert.equal(writeHaltMarker(path, { reason: "first" }), true);
+  const marker = readFileSync(haltPathFor(path), "utf8");
+  assert.equal(writeHaltMarker(path, { reason: "second" }), true, "an existing marker counts as in place");
+  assert.equal(readFileSync(haltPathFor(path), "utf8"), marker, "the first marker is kept");
+  assert.throws(() => reserveCallRecord(path, "call2", 3), /halt marker/);
+  assert.equal(readCounter(path).calls, 1);
+});
+
+test("FAILED-STOP: a stopped call is marked by reservation id, stays counted, and blocks further reservations", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  const { calls, reservationId } = reserveCallRecord(path, "call2", 3);
+  assert.equal(calls, 2);
+  const marked = markFailedStop(path, reservationId, "http_429", "2026-12-08T12:00:00.000Z");
   assert.equal(marked, "call2");
   const state = readCounter(path);
   assert.equal(state.calls, 2, "a stopped call still counts against the cap");
   assert.equal(state.history[1].status, FAILED_STOP);
   assert.equal(state.history[1].stop_rule, "http_429");
+  assert.equal(state.history[1].reservation_id, reservationId);
   assert.equal(existsSync(`${path}.lock`), false);
-  // No retry and no further call: the reservation refuses and leaves the ledger as it was.
   const before = readFileSync(path, "utf8");
   assert.throws(() => reserveCall(path, "call3", 3), /FAILED-STOP entry; campaign halted/);
   assert.equal(readFileSync(path, "utf8"), before);
-});
-
-test("FAILED-STOP: unknown rules, unreserved calls and repeat marks are refused and change nothing", () => {
-  const path = join(tmp(), "c.json");
-  writeLedger(path);
-  const before = readFileSync(path, "utf8");
-  assert.throws(() => markFailedStop(path, "call1", "some_other_rule"), /unknown stop rule/);
-  assert.throws(() => markFailedStop(path, "call9", "quota"), /never reserved/);
-  assert.equal(readFileSync(path, "utf8"), before);
-  reserveCall(path, "call2", 3);
-  markFailedStop(path, "call2", "quota");
-  assert.throws(() => markFailedStop(path, "call2", "quota"), /already FAILED-STOP/);
-  assert.equal(existsSync(`${path}.lock`), false);
 });
 
 test("pre-run freshness: a snapshot taken moments ago passes; old, future, untimed or zoneless stamps fail", () => {
@@ -722,7 +918,7 @@ test("live mode refuses without ACC_WORKER_LOG before any reservation, token or 
   const baseline = join(tmp(), "baseline.json");
   writeFileSync(baseline, JSON.stringify({ counts: Object.fromEntries(REQUIRED_COUNTS.map((k) => [k, 0])), names: Object.fromEntries(LISTED_METRICS.map((k) => [k, []])) }));
   const res = runNode(
-    ["run-call.mjs", "--scenario", "scenarios/call2.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
+    ["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
     { ACC_VOICE_CALL_COUNTER: ledger, ACC_VOICE_BASELINE: baseline },
   );
   assert.equal(res.status, 2);
@@ -739,4 +935,107 @@ test("stop rule: benign config, latency and port lines with 429 or 'rate limit' 
     ["HTTP/1.1 429 Too Many Requests", "http_429"],
     ["Error code: 429", "http_429"],
   ]) assert.equal(stopRuleForLine(line), rule, line);
+});
+
+// ---- matcher scoping, the worker stop_reason field, and the reason-only report --------------------
+
+test("worker stop_reason is the primary signal: each allowlisted category maps to its rule", () => {
+  for (const [reason, rule] of [
+    ["quota", "quota"],
+    ["rate_limit", "rate_limit"],
+    ["permission", "permission_denied"],
+    ["model_access", "model_access"],
+    ["auth_invalid", "auth_invalid"],
+  ]) {
+    assert.equal(stopRuleForLine(`provider error logged without detail (logger=livekit.plugins.google, error=ClientError, stop_reason=${reason})`), rule, reason);
+  }
+  assert.equal(stopRuleForLine("provider error logged without detail (logger=x, error=RuntimeError, stop_reason=none)"), null);
+});
+
+test("worker records from the redaction fixture feed through the matcher to the expected rule", () => {
+  const fixture = readFileSync(join(HERE, "fixtures", "worker-stop-records.txt"), "utf8");
+  const rows = fixture.split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
+  assert.equal(rows.length, 6, "one record per category, including none");
+  for (const row of rows) {
+    const [reason, text] = row.split(" | ");
+    const want = reason === "none" ? null : STOP_REASON_RULES[reason];
+    assert.equal(stopRuleForLine(text), want, row);
+  }
+});
+
+test("matcher scoping: local file, local model, VAD and exit-status lines never stop the run", () => {
+  for (const line of [
+    "PermissionError: [Errno 13] Permission denied: '/var/cache/model.onnx'",
+    "[Errno 13] Permission denied: 'C:\acc\agent-demo\.env.local'",
+    "model not found in cache; downloading the turn detector model",
+    "turn detector model not available, using the fallback",
+    "silero VAD model not available: loading the bundled copy",
+    "VAD: model not available",
+    "worker process exited with code 403",
+  ]) assert.equal(stopRuleForLine(line), null, line);
+});
+
+test("provider failures the matcher must catch: WebSocket 1008, invalid or leaked key, quota close, 404 on the handshake", () => {
+  const cases = [
+    ["websocket closed: received 1008 (policy violation) API key not valid. Please pass a valid API key.", "auth_invalid"],
+    ["received close code 1008 from generativelanguage.googleapis.com", "auth_invalid"],
+    ["API key was reported as leaked; the key is disabled", "auth_invalid"],
+    ["google.genai.errors.ClientError: 400 API_KEY_INVALID", "auth_invalid"],
+    ["google.genai.errors.ClientError: 401 UNAUTHENTICATED. Request had invalid authentication credentials", "auth_invalid"],
+    ["websocket closed: 1011 internal error, quota exceeded for Live API requests", "quota"],
+    ["websocket handshake failed: server rejected WebSocket connection: HTTP 404", "model_access"],
+    ["bidiGenerateContent connect returned 404", "model_access"],
+    ["HTTP 404 on the bidiGenerateContent handshake", "model_access"],
+  ];
+  for (const [line, rule] of cases) assert.equal(stopRuleForLine(line), rule, line);
+  for (const line of ["HTTP 404 for /health", "room 1008 joined", "websocket handshake ok 200", "closed connection 1008 bytes"]) {
+    assert.equal(stopRuleForLine(line), null, line);
+  }
+});
+
+test("every rule the matcher can emit is in the one registry, and each registry rule has a fixture that emits it", () => {
+  const fixtures = {
+    http_429: "status 429 from the endpoint",
+    resource_exhausted: "RESOURCE_EXHAUSTED",
+    quota: "quota exceeded for metric",
+    rate_limit: "rate limit reached",
+    permission_denied: "PERMISSION_DENIED for this caller",
+    http_403: "HTTP 403 Forbidden",
+    model_access: "model gemini-x is not found",
+    auth_invalid: "API key not valid",
+  };
+  const seen = new Set();
+  for (const [want, line] of Object.entries(fixtures)) {
+    assert.equal(stopRuleForLine(line), want, line);
+    seen.add(want);
+  }
+  assert.deepEqual([...seen].sort(), [...STOP_RULE_NAMES].sort(), "a registry rule without a fixture is not covered");
+});
+
+test("reason only: a matched harness error is written as its rule id, never as its text", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /function reasonFor\(fullText, rule\) \{\s*return rule \? `stop-rule:\$\{rule\}` : fullText\.slice\(0, 200\);\s*\}/);
+  assert.equal((src.match(/fullText\.slice\(0, 200\)/g) || []).length, 1, "the text copy is only the no-rule fallback");
+  assert.equal((src.match(/const reason = reasonFor\(fullText, rule\)/g) || []).length, 2, "both error paths use the helper");
+  const secret = "HTTP 429 https://example.test/?key=SYNTHETIC-VALUE-456";
+  const rule = scanText(secret);
+  assert.equal(rule, "http_429");
+  assert.ok(!`stop-rule:${rule}`.includes("SYNTHETIC"));
+});
+
+test("pre-run freshness is strict: exactly 30 minutes is stale; 60 s of future skew is allowed, more is refused", () => {
+  const now = Date.parse("2026-12-09T13:00:00Z");
+  assert.match(snapshotFreshProblem({ taken_at: "2026-12-09T12:30:00Z" }, now), /older than the freshness limit/);
+  assert.equal(snapshotFreshProblem({ taken_at: "2026-12-09T12:30:01Z" }, now), null);
+  assert.equal(snapshotFreshProblem({ taken_at: "2026-12-09T13:01:00Z" }, now), null, "60 s ahead is the allowance");
+  assert.match(snapshotFreshProblem({ taken_at: "2026-12-09T13:01:01Z" }, now), /in the future/);
+});
+
+test("ledger not finalized: the run prints the operator line and exits 3, distinct from FAILED-STOP (2) and FAIL (1)", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /console\.error\("LEDGER NOT HALTED – operator action required"\);/);
+  const block = src.slice(src.indexOf("if (ledgerFailure) {"), src.indexOf("return exitCodeForStatus(verdict.status);"));
+  assert.match(block, /return 3;/);
+  assert.match(src, /const fin = finishReservation\(ledgerPath, reservation\.reservationId, outcome\);/);
+  assert.match(src, /outcome = stopRule \? \{ status: FAILED_STOP, rule: stopRule \} : \{ status: DONE \}/);
 });

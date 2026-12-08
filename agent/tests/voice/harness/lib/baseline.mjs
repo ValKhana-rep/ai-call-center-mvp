@@ -82,14 +82,17 @@ export function resolveBaselineCounts(env = process.env) {
 
 // Pre-run freshness. The pre-run snapshot is taken on the Hub just before the call, and carries
 // `taken_at` (ISO 8601 with a zone). It is refused when it is missing, unparsable, in the future
-// (beyond a 60 s clock allowance) or older than maxAgeMs. Returns a fixed reason, or null.
+// (beyond the 60 s clock allowance below) or NOT strictly younger than maxAgeMs (age must be < 30 min;
+// exactly 30 min is already stale). The 60 s future allowance absorbs clock skew between the Hub and this
+// machine; a stamp more than 60 s ahead of this clock is refused. Returns a fixed reason, or null.
 export const PRERUN_MAX_AGE_MS = 30 * 60 * 1000;
+export const PRERUN_FUTURE_SKEW_MS = 60 * 1000;
 export function snapshotFreshProblem(snap, nowMs = Date.now(), maxAgeMs = PRERUN_MAX_AGE_MS) {
   if (!isPlainObject(snap) || typeof snap.taken_at !== "string") return "snapshot has no taken_at";
   if (!/(Z|[+-]\d{2}:\d{2})$/.test(snap.taken_at)) return "taken_at has no timezone";
   const t = Date.parse(snap.taken_at);
   if (!Number.isFinite(t)) return "taken_at is not a timestamp";
-  if (t > nowMs + 60000) return "taken_at is in the future";
-  if (nowMs - t > maxAgeMs) return "pre-run snapshot is older than the freshness limit; take it again on the Hub";
+  if (t > nowMs + PRERUN_FUTURE_SKEW_MS) return "taken_at is in the future";
+  if (nowMs - t >= maxAgeMs) return "pre-run snapshot is older than the freshness limit; take it again on the Hub";
   return null;
 }

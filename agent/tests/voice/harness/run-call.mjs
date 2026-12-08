@@ -21,12 +21,12 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCall, resolveLedgerPath, markFailedStop, CallCapReached } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, finishReservation, FAILED_STOP, DONE, CallCapReached } from "./lib/counter.mjs";
 import { debugRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
-import { createStopWatcher, watchLogFile, scanText, exitCodeForStatus } from "./lib/stoprules.mjs";
+import { createStopWatcher, createLogTail, assertReadableLogFile, scanText, exitCodeForStatus } from "./lib/stoprules.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
@@ -82,6 +82,8 @@ async function main(args) {
   if (!args.offline && (!workerLogPath || !isAbsolute(workerLogPath))) {
     throw new Error("live mode needs ACC_WORKER_LOG (absolute path to the worker log the stop rule watches)");
   }
+  // Fail closed before the keys, the snapshot, the reservation or any token: the log must be a readable file.
+  if (!args.offline) assertReadableLogFile(workerLogPath);
 
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const mode = args.offline ? "offline" : "live";
@@ -115,6 +117,7 @@ async function main(args) {
   let server = null;
   let browser = null;
   let callsUsed = null;
+  let reservation = null; // { calls, reservationId }: the one IN_PROGRESS entry this run owns
   let aborted = null;
   let hardTimer = null;
   // Stop rule: the first quota / rate-limit / model-access line ends the run. No retry, no fallback model.
@@ -126,7 +129,8 @@ async function main(args) {
     log.event("stop_rule", { rule });
     if (browser) browser.close().catch(() => {});
   };
-  const stopWatch = args.offline ? null : watchLogFile(workerLogPath, createStopWatcher(onStop));
+  // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
+  const stopWatch = args.offline ? null : createLogTail(workerLogPath, createStopWatcher(onStop));
 
   try {
     server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
@@ -299,9 +303,9 @@ async function main(args) {
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts),
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
-          const n = reserveCall(ledgerPath, scenario.id, 3);
-          log.event("call_reserved", { calls_used: n, cap: 3, ledger: ledgerPath });
-          return n;
+          reservation = reserveCallRecord(ledgerPath, scenario.id, 3);
+          log.event("call_reserved", { calls_used: reservation.calls, cap: 3, ledger: ledgerPath });
+          return reservation.calls;
         },
       });
       // Live connect. The token is minted in this process and handed straight to the page.
@@ -392,7 +396,7 @@ async function main(args) {
         const fullText = String(err.message || "error");
         const rule = scanText(fullText);
         if (rule) onStop(rule);
-        const reason = fullText.slice(0, 200);
+        const reason = reasonFor(fullText, rule);
         verdict.failures.push({ step: step.id, reason });
         log.event("step_failed", { id: step.id, reason });
         break; // fail closed: no later steps after a failed step
@@ -437,31 +441,35 @@ async function main(args) {
     const fullText = String(err.message || "error");
     const rule = scanText(fullText);
     if (rule) onStop(rule);
-    const reason = fullText.slice(0, 200);
+    const reason = reasonFor(fullText, rule);
     verdict.failures.push({ step: "harness", reason });
     log.event("harness_error", { reason });
     if (err instanceof CallCapReached) verdict.failures.push({ step: "cap", reason: "call cap reached" });
   } finally {
-    stopWatch?.stop();
+    // Read every byte the worker wrote up to EOF before the verdict is sealed. A failed read fails the run.
+    const drained = stopWatch ? stopWatch.drain() : { complete: true };
+    if (!drained.complete) verdict.failures.push({ step: "worker-log", reason: "worker log could not be read to its end at shutdown" });
     if (hardTimer) clearTimeout(hardTimer);
     if (browser) await withTimeout(browser.close(), 10000).catch(() => {});
     if (server) server.close();
     log.event("run_end", {});
   }
   // A stop rule marks the reserved call FAILED-STOP (still counted). Nothing is retried after this point.
-  if (stopRule) {
-    verdict.stop_rule = stopRule;
-    if (callsUsed !== null) {
-      try {
-        markFailedStop(ledgerPath, scenario.id, stopRule);
-        verdict.ledger = "FAILED-STOP recorded";
-      } catch (err) {
-        verdict.ledger = `FAILED-STOP not recorded: ${String(err.message).slice(0, 120)}`;
-      }
-    } else {
-      verdict.ledger = "no call reserved before the stop; ledger unchanged";
+  // Every reservation is finalized by its id. A failed finalize leaves the entry IN_PROGRESS and writes a halt
+  // marker; the run then exits 3 and prints the operator line (see the end of main).
+  let ledgerFailure = null;
+  if (reservation) {
+    const outcome = stopRule ? { status: FAILED_STOP, rule: stopRule } : { status: DONE };
+    const fin = finishReservation(ledgerPath, reservation.reservationId, outcome);
+    verdict.ledger = fin.ledgerMessage;
+    if (!fin.recorded) {
+      ledgerFailure = fin;
+      verdict.failures.push({ step: "ledger", reason: "reservation not finalized; campaign halted for operator review" });
     }
+  } else if (stopRule) {
+    verdict.ledger = "no call reserved before the stop; ledger unchanged";
   }
+  if (stopRule) verdict.stop_rule = stopRule;
 
   // Seal: verdict, transcript, events, redaction report, hashes, protected folder.
   verdict.finished_at = new Date().toISOString();
@@ -502,10 +510,21 @@ async function main(args) {
   const acl = who ? spawnSync("icacls", [runDir, "/inheritance:r", "/grant:r", `${who}:(OI)(CI)F`], { windowsHide: true }).status : "no USERNAME";
   console.log(`${scenario.id} ${mode}: ${verdict.status}; bundle ${runDir}; acl exit ${acl}`);
   // FAILED-STOP exits 2 (a stop rule fired); FAIL exits 1; passes exit 0.
+  if (ledgerFailure) {
+    console.error("LEDGER NOT HALTED – operator action required");
+    console.error(ledgerFailure.halted ? `campaign halted by halt marker: ${ledgerFailure.haltMarker}` : "campaign halt marker NOT written; the ledger entry stays IN_PROGRESS");
+    return 3;
+  }
   return exitCodeForStatus(verdict.status);
 }
 
 // ---- helpers -----------------------------------------------------------------------------------
+
+// The reason written to the transcript, events and verdict. A matched stop rule is reported as its rule id
+// ONLY: the matching text (which may hold a URL, key fragment or model name) is never written.
+function reasonFor(fullText, rule) {
+  return rule ? `stop-rule:${rule}` : fullText.slice(0, 200);
+}
 
 function readPageState() {
   const t = (id) => { const e = document.getElementById(id); return e ? e.textContent : null; };
