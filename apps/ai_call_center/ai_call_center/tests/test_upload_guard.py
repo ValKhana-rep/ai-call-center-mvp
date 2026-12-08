@@ -215,15 +215,16 @@ class UploadGuardTest(BoundaryTestCase):
 
 	def audit_log(self) -> str:
 		"""An ``AI Action Log`` row to name as the target of a Desk write (test_api inserts the same kind of row)."""
-		log = frappe.get_doc(
-			{
-				"doctype": "AI Action Log",
-				"actor": "Administrator",
-				"actor_type": "system",
-				"action": unique("upload_desk"),
-				"result_code": "ok",
-			}
-		).insert(ignore_permissions=True)
+		with boundary.trusted_write():
+			log = frappe.get_doc(
+				{
+					"doctype": "AI Action Log",
+					"actor": "Administrator",
+					"actor_type": "system",
+					"action": unique("upload_desk"),
+					"result_code": "ok",
+				}
+			).insert(ignore_permissions=True)
 		return str(log.name)
 
 	def desk_form(self, log: str, user: str) -> dict[str, str]:
