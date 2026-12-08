@@ -1508,7 +1508,9 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 				permission = frappe.get_doc(
 					{"doctype": "User Permission", "user": sup.user, "allow": allow, "for_value": value}
 				).insert(ignore_permissions=True)
-				frappe.db.commit()
+				# SEC-02d revokes the user's key when its User Permissions change; reissue so the call under
+				# test reaches the gate instead of answering 401
+				self.reissue_credentials(sup)
 				try:
 					report = self.report(sup, QUEUE, OPEN)
 					self.assertEqual(report.status, 403, report.body)
@@ -1518,7 +1520,7 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 					self.assertNoLeak(response, ticket, subject=True)
 				finally:
 					frappe.delete_doc("User Permission", permission.name, ignore_permissions=True, force=True)
-					frappe.db.commit()
+					self.reissue_credentials(sup)  # the delete revokes the key again
 		self.assertEqual(self.queue_tickets(sup), {ticket["name"]})  # restored after the permissions are gone
 
 	def test_x07_queue_needs_the_supervisor_role_and_ticket_read(self) -> None:
@@ -1526,7 +1528,7 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		The report API refuses it first (no HD Ticket report permission, R13), so the proof of the gate itself is
 		the direct call of ``queue_rows``: it raises ``PermissionError`` before ``get_all`` and returns nothing. The
 		same gate also demands the doctype-level HD Ticket read, which the supervisor role grants."""
-		from ai_call_center.report.ai_team_queue import ai_team_queue
+		from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
 
 		manager = self.residue.user("mgr-member", [MANAGER])
 		ticket = self.ticket(self.team([manager.user]))
@@ -1562,7 +1564,7 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 				self.assertEqual(report.status, 403, report.body)
 				self.assertNotIn(ticket["name"], json.dumps(report.body, default=str))
 				# in-process: the reason of the explicit refusal, and the queue's own guard refusing the same caller
-				from ai_call_center.report.ai_team_queue import ai_team_queue
+				from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
 
 				previous = frappe.session.user
 				frappe.set_user(principal.user)
@@ -1580,7 +1582,7 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		permission level 7, the level the supervisor role reads by design (R1). ``frappe.get_all`` selects
 		without the role's field-level check, so the lists themselves carry this guarantee. Standard fields
 		(``name``, ``modified``) have no permission level and count as level 0."""
-		from ai_call_center.report.ai_team_queue.ai_team_queue import QUEUE_FIELDS
+		from ai_call_center.ai_call_center.report.ai_team_queue.ai_team_queue import QUEUE_FIELDS
 
 		meta = frappe.get_meta(nod_access.TICKET)
 		fields = {*management_read.DETAIL_FIELDS, *QUEUE_FIELDS}
@@ -1622,7 +1624,7 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		``If Owner``-only read, which Frappe reports as ``read`` 1. The supervisor's level-0 row is made ``If Owner``
 		only (its only HD Ticket read), so the queue is refused and ``ticket_detail`` answers not_found for an own-team
 		ticket another user raised. The unchanged grant is the control and reads both."""
-		from ai_call_center.report.ai_team_queue import ai_team_queue
+		from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
 
 		sup = self.supervisor()
 		ticket = self.ticket(self.team([sup.user]))
@@ -1647,8 +1649,8 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 	def test_x07_queue_selects_every_queue_field_for_a_normal_supervisor(self) -> None:
 		"""Shipped metadata is unchanged (Sol Low, round 2): a supervisor with the standard grants may read every
 		``QUEUE_FIELDS`` field, so the queue selects all of them, keeps all ten columns and every row carries them."""
-		from ai_call_center.report.ai_team_queue import ai_team_queue
-		from ai_call_center.report.ai_team_queue.ai_team_queue import QUEUE_FIELDS
+		from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
+		from ai_call_center.ai_call_center.report.ai_team_queue.ai_team_queue import QUEUE_FIELDS
 
 		sup = self.supervisor()
 		ticket = self.ticket(self.team([sup.user]))
@@ -1663,8 +1665,8 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		for this test. The queue still runs (its own-team scope is a query condition on ``agent_group``) but selects
 		only the fields the caller may read: no level-7 field is selected, and no column or value of one is returned.
 		``name`` is always kept as the row key."""
-		from ai_call_center.report.ai_team_queue import ai_team_queue
-		from ai_call_center.report.ai_team_queue.ai_team_queue import QUEUE_FIELDS
+		from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
+		from ai_call_center.ai_call_center.report.ai_team_queue.ai_team_queue import QUEUE_FIELDS
 
 		sup = self.supervisor()
 		ticket = self.ticket(self.team([sup.user]))
@@ -1686,7 +1688,7 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		"""Sol Low (round 3): with the level-7 read removed as above, a caller-supplied ``priority``,
 		``status_category`` or ``team`` filter is refused (fail closed), not dropped: which rows match would reveal
 		the unreadable value. The same queue with no caller filter still runs (see the test above)."""
-		from ai_call_center.report.ai_team_queue import ai_team_queue
+		from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
 
 		sup = self.supervisor()
 		self.ticket(self.team([sup.user]))
