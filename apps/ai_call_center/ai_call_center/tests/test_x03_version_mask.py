@@ -12,7 +12,12 @@ import frappe
 from frappe.tests.utils import FrappeTestCase
 
 from ai_call_center import hooks, version_guard
-from ai_call_center.version_guard import REDACTED, mask_user_version, mask_version_data
+from ai_call_center.version_guard import (
+	REDACTED,
+	UNPARSEABLE,
+	mask_user_version,
+	mask_version_data,
+)
 
 PLAIN_OLD = "x03-old-plaintext-key"
 PLAIN_NEW = "x03-new-plaintext-key"
@@ -59,9 +64,14 @@ class VersionMaskPureTests(unittest.TestCase):
 		self.assertIsNone(mask_version_data(None))
 		self.assertEqual(mask_version_data(""), "")
 
-	def test_unparseable_data_is_left_alone_without_raising(self) -> None:
+	def test_unparseable_data_with_api_key_fails_closed_without_raising(self) -> None:
 		broken = "{not json, api_key=" + PLAIN_NEW
-		self.assertIs(mask_version_data(broken), broken)
+		out = mask_version_data(broken)
+		self.assertEqual(out, UNPARSEABLE)
+		assert out is not None
+		self.assertNotIn(PLAIN_NEW, out)
+		unrelated = "{not json, enabled=1"  # no api_key text: nothing to protect, left as it is
+		self.assertIs(mask_version_data(unrelated), unrelated)
 
 	def test_hook_masks_only_user_versions(self) -> None:
 		payload = json.dumps({"changed": [["api_key", None, PLAIN_NEW]]}, separators=(",", ":"))
@@ -105,6 +115,20 @@ class VersionMaskDatabaseTests(FrappeTestCase):
 			self.assertNotIn(key_one, data)
 			self.assertNotIn(key_two, data)
 		self.assertTrue(any(REDACTED in data for data in rows))
+
+	def test_unparseable_user_version_data_is_replaced_before_insert(self) -> None:
+		# Built, not inserted: Frappe tests skip Version writes by default.
+		version = frappe.get_doc(
+			{
+				"doctype": "Version",
+				"ref_doctype": "User",
+				"docname": "x03-unparseable",
+				"data": "{not json, api_key=" + PLAIN_NEW,
+			}
+		)
+		mask_user_version(version, "before_insert")
+		self.assertEqual(version.data, UNPARSEABLE)
+		self.assertNotIn(PLAIN_NEW, version.data)
 
 	def test_non_user_version_is_stored_unchanged(self) -> None:
 		payload = json.dumps({"changed": [["api_key", PLAIN_OLD, PLAIN_NEW]]}, separators=(",", ":"))

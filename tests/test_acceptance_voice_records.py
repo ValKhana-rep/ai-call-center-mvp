@@ -823,6 +823,21 @@ def test_resolve_session_leaves_calendar_event_none_when_the_appointment_omits_t
     assert found["operations"][0]["calendar_event"] is None
 
 
+def test_resolve_session_normalises_operation_rows_that_omit_the_target_fields() -> None:
+    site = ResolveSite()
+    site.operations = [{"name": "OP-3", "target_doctype": "Appointment"}]
+    found = resolve_session(site, READBACK, ROOM)
+    assert found["operations"] == [
+        {
+            "name": "OP-3",
+            "target_doctype": "Appointment",
+            "target_name": None,
+            "calendar_event": None,
+        }
+    ]
+    assert site.appointment_filters == []
+
+
 def test_resolve_session_leaves_calendar_event_none_when_the_appointment_is_not_listed() -> None:
     site = ResolveSite()
     site.appointments = []

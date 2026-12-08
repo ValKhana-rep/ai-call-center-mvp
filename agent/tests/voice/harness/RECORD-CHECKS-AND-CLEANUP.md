@@ -78,7 +78,7 @@ name and of the cleanup list. Starting point: the LiveKit room name, which the h
 & $py $chk resolve-session --room "<room from events.jsonl>" --out "<run folder>\session-lookup.json" --env-file "<readback env file>"
 ```
 
-A failed `resolve-session` lookup (no matching session, or an error) also means the call goes to owner review, not auto-pass.
+A failed `resolve-session` lookup (no matching session, or an error) also means the call goes to owner review, not auto-pass. A fallback or substitute method does not lift this owner-review requirement.
 
 **Read-back permission.** The read-back role is not verified for `AI Session` or `AI Operation` on
 the live site. This change could not query the site. Code evidence: `acc_e2e15.py` already reads
