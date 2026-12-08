@@ -27,15 +27,16 @@ from frappe.core.doctype.communication import email as communication_email
 from frappe.desk import like
 from frappe.desk.doctype.event import event
 from frappe.desk.doctype.tag import tag
-from frappe.desk.form import assign_to, utils
+from frappe.desk.form import assign_to, document_follow, utils
 from frappe.utils import print_format as utils_print_format
-from frappe.utils import print_format_generator, weasyprint, weasyprint_legacy
+from frappe.utils import print_format_generator, sbool, weasyprint, weasyprint_legacy
 from frappe.www import printview
 from helpdesk.api import onboarding
 
 from ai_call_center.booking_guard import (
 	is_booking_blind,
 	refuse_agent_appointment_email,
+	refuse_agent_appointment_follow,
 	refuse_agent_appointment_print,
 )
 from ai_call_center.booking_setup import APPOINTMENT
@@ -239,7 +240,8 @@ def _guard_print(
 	(:func:`booking_guard.refuse_agent_appointment_print`, recorded as ``agent_read_only_appointment_print``); everything
 	else is delegated unchanged, with the same HTTP verbs and the same guest access. ``before_print`` does not run on the
 	legacy WeasyPrint paths, so these wrappers are their only guard. ``refuse`` is the per-entry check: the e-mail
-	wrapper passes :func:`booking_guard.refuse_agent_appointment_email`."""
+	wrapper passes :func:`booking_guard.refuse_agent_appointment_email`, the follow wrappers
+	:func:`booking_guard.refuse_agent_appointment_follow`."""
 
 	def wrapper(**kwargs: Any) -> Any:
 		for doctype, docname in targets(kwargs):
@@ -318,6 +320,20 @@ communication_email_make = _guard_print(
 	lambda kw: [(kw.get("doctype"), kw.get("name"))],
 	refuse=refuse_agent_appointment_email,
 )
+# E1 follow gate: a follow e-mails the booking's changes in digests. ``update_follow`` calls ``follow_document`` in
+# Python, past the override, so both are wrapped; unfollowing is never refused.
+follow_document = _guard_print(
+	"follow_document",
+	document_follow.follow_document,
+	lambda kw: [(kw.get("doctype"), kw.get("doc_name"))],
+	refuse=refuse_agent_appointment_follow,
+)
+update_follow = _guard_print(
+	"update_follow",
+	document_follow.update_follow,
+	lambda kw: [(kw.get("doctype"), kw.get("doc_name"))] if sbool(kw.get("following")) else [],
+	refuse=refuse_agent_appointment_follow,
+)
 
 
 # Native dotted path -> guard (hooks.py `override_whitelisted_methods` lists exactly these).
@@ -353,4 +369,6 @@ GUARDED = {
 	"frappe.utils.weasyprint.download_pdf": "ai_call_center.desk_guard.weasyprint_download_pdf",
 	"frappe.utils.weasyprint_legacy.download_pdf": "ai_call_center.desk_guard.legacy_download_pdf",
 	"frappe.core.doctype.communication.email.make": "ai_call_center.desk_guard.communication_email_make",
+	"frappe.desk.form.document_follow.follow_document": "ai_call_center.desk_guard.follow_document",
+	"frappe.desk.form.document_follow.update_follow": "ai_call_center.desk_guard.update_follow",
 }

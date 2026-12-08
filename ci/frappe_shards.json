@@ -60,8 +60,8 @@
       "seconds": 3.8
     },
     "ai_call_center.tests.test_e1_agent_appointment_read": {
-      "tests": 25,
-      "seconds": 71.5
+      "tests": 34,
+      "seconds": 97.2
     },
     "ai_call_center.tests.test_f_evt_nod_booking_blind": {
       "tests": 17,

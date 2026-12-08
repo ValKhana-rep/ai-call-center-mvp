@@ -28,6 +28,7 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 - **US-E1 / E2E-12, E2E-40.** The Helpdesk `Agent` role gets read-only access to `Appointment`: one Custom DocPerm row (permlevel 0, `read` and `report` only; every other right 0). Set up idempotently by `booking_setup.ensure_agent_appointment_read` on every install and migrate, after `frappe.permissions.setup_custom_perms("Appointment")` so existing rows are preserved. No booking guard changed: AI role holders (including one who also holds `Agent`) and Nod-only principals stay refused.
 - **Documented limitation:** the agent read is business-wide, not scoped to the ticket's customer. Per-customer scoping is post-MVP. Documented in `docs/12` (permission section, F-EVT paragraph).
+- A user holding `Agent` without `email` on a booking cannot follow it, so no follow digest e-mails booking data to them; existing such follows are removed on migrate and before each digest job.
 - Tests: `tests/test_e1_agent_appointment_read.py`. The deploy postcheck asserts the exact grant. `ci/frappe_shards.json` and `ci/frappe_min_tests.txt` are updated for the new module.
 
 ## Unreleased: fix(voice): introduce the receptionist only once

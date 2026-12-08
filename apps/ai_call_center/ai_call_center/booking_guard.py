@@ -106,6 +106,7 @@ class GuardedAppointment(Appointment):
 				reason="native_permission_layer",
 			)
 			raise
+		# Intentional: these apply to Agent sessions even with ``flags.ignore_permissions`` (the native check passes).
 		if permtype == "print":
 			refuse_agent_appointment_print(self.get("name"))
 		elif permtype == "email":
@@ -208,6 +209,76 @@ def refuse_agent_appointment_email(name: str | None) -> None:
 		f"Appointment {name} cannot be e-mailed by a Helpdesk Agent with read-only access.",
 		frappe.PermissionError,
 	)
+
+
+APPOINTMENT_FOLLOW_REASON = "agent_read_only_appointment_follow"
+# The scheduled jobs of ``frappe/desk/form/document_follow.py`` that build and e-mail the follow digests.
+FOLLOW_DIGEST_JOBS = tuple(
+	f"frappe.desk.form.document_follow.send_{frequency}_updates"
+	for frequency in ("hourly", "daily", "weekly")
+)
+
+
+def refuse_agent_appointment_follow(name: str | None) -> None:
+	"""Refuses an explicit follow of one Appointment by a user holding ``Agent`` who lacks ``email`` on it: a follow
+	makes Frappe e-mail the booking's field changes and comments to the follower. Used by the ``follow_document`` and
+	``update_follow`` wrappers in ``desk_guard``."""
+	if not agent_lacks_appointment_right(name, "email"):
+		return
+	boundary.record_denial(
+		APPOINTMENT, name, result_code="permission_denied", reason=APPOINTMENT_FOLLOW_REASON
+	)
+	frappe.throw(
+		f"Appointment {name} cannot be followed by a Helpdesk Agent with read-only access.",
+		frappe.PermissionError,
+	)
+
+
+def _log_removed_follows(follows: list[str]) -> None:
+	"""Record names only (``Document Follow`` row names), never the follower or booking values."""
+	frappe.logger("ai_call_center.booking_guard", allow_site=True).info(
+		{"event": "agent_appointment_follows_removed", "follows": follows}
+	)
+
+
+def document_follow_on_update(doc: Any, method: str | None = None) -> None:
+	"""``Document Follow`` ``on_update`` (insert and update): drops a follow of an Appointment for a follower who lacks
+	``email`` on it. It removes the row and does not raise, because Frappe follows automatically inside assign, share,
+	like and comment (``_follow_document``), which for staff acting on an Agent must still succeed."""
+	if doc.get("ref_doctype") != APPOINTMENT:
+		return
+	if not agent_lacks_appointment_right(doc.get("ref_docname"), "email", doc.get("user")):
+		return
+	frappe.db.delete("Document Follow", {"name": doc.name})
+	_log_removed_follows([doc.name])
+
+
+def remove_agent_appointment_follows() -> int:
+	"""Deletes every Appointment follow whose follower lacks ``email`` on that booking: rows from before the guard, or
+	left behind by a later role change."""
+	rows = frappe.get_all(
+		"Document Follow",
+		filters={"ref_doctype": APPOINTMENT},
+		fields=["name", "ref_docname", "user"],
+	)
+	names = [row.name for row in rows if agent_lacks_appointment_right(row.ref_docname, "email", row.user)]
+	if names:
+		frappe.db.delete("Document Follow", {"name": ["in", names]})
+		_log_removed_follows(names)
+	return len(names)
+
+
+def apply_agent_follow_cleanup() -> None:
+	"""The ``after_install`` / ``after_migrate`` entry (hooks.py): :func:`remove_agent_appointment_follows`, committed."""
+	remove_agent_appointment_follows()
+	frappe.db.commit()
+
+
+def before_follow_digest_job(kwargs: dict[str, Any] | None = None) -> None:
+	"""``before_job`` hook: runs :func:`remove_agent_appointment_follows` before a follow digest job, so the digest is
+	built without those follows. A failure here fails the job, and no digest is sent."""
+	if (kwargs or {}).get("job_type") in FOLLOW_DIGEST_JOBS:
+		remove_agent_appointment_follows()
 
 
 def appointment_before_print(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:

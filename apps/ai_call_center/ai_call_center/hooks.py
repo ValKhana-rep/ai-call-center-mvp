@@ -26,6 +26,7 @@ after_install = [
 	"ai_call_center.ticket_setup.setup",
 	"ai_call_center.nod_access.apply",
 	"ai_call_center.booking_guard.apply_blind_share_cleanup",
+	"ai_call_center.booking_guard.apply_agent_follow_cleanup",
 ]
 after_migrate = [
 	"ai_call_center.seeding.seed",
@@ -34,7 +35,11 @@ after_migrate = [
 	"ai_call_center.ticket_setup.setup",
 	"ai_call_center.nod_access.apply",
 	"ai_call_center.booking_guard.apply_blind_share_cleanup",
+	"ai_call_center.booking_guard.apply_agent_follow_cleanup",
 ]
+
+# US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
+before_job = ["ai_call_center.booking_guard.before_follow_digest_job"]
 
 scheduler_events = {
 	"daily": ["ai_call_center.seeding.ensure_holiday_list"],
@@ -103,6 +108,9 @@ override_whitelisted_methods = {
 	# E1 e-mail gate (booking_guard.refuse_agent_appointment_email): native email.make checks ``email`` through the
 	# share fallback, which a read share satisfies.
 	"frappe.core.doctype.communication.email.make": "ai_call_center.desk_guard.communication_email_make",
+	# E1 follow gate: follow digests e-mail the booking's changes to the follower.
+	"frappe.desk.form.document_follow.follow_document": "ai_call_center.desk_guard.follow_document",
+	"frappe.desk.form.document_follow.update_follow": "ai_call_center.desk_guard.update_follow",
 	# SEC-02d (docs/12 §1.7): native bulk User Permission writes without document events; the
 	# wrappers delegate unchanged, then revoke the affected user's sessions. Must equal
 	# ai_call_center.staff_sessions.WRAPPED.
@@ -291,6 +299,8 @@ doc_events = {
 		],
 	},
 	"Event": {"before_insert": "ai_call_center.booking_guard.event_before_insert"},
+	# US-E1: no Appointment follow for a user who may not e-mail the booking (auto-follow paths included).
+	"Document Follow": {"on_update": "ai_call_center.booking_guard.document_follow_on_update"},
 	# Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): the share
 	# Frappe's assign_to creates for an assignee without read is refused for Nod-only principals
 	# (supervisors and AI Operations Managers).

@@ -29,6 +29,8 @@ from typing import Any
 from unittest import mock
 
 import frappe
+from frappe.core.doctype.communication import email as communication_email
+from frappe.desk.form import document_follow
 from frappe.desk.form.assign_to import add as assign_to_add
 from frappe.desk.form.utils import add_comment, update_comment
 from frappe.utils.print_format import download_pdf
@@ -46,6 +48,7 @@ GRANT = booking_setup.AGENT_APPOINTMENT_RIGHTS
 RIGHT_FIELDS = list(GRANT)
 PRINT_REASON = "agent_read_only_appointment_print"
 EMAIL_REASON = "agent_read_only_appointment_email"
+FOLLOW_REASON = "agent_read_only_appointment_follow"
 ACTIVITY_REASON = "agent_read_only_appointment"
 DELETE_REASON = "agent_read_only_appointment_delete"
 # The assignment e-mail is not under test here; BookingToolsTestCase.tearDown requires the Email Queue to be unchanged.
@@ -259,6 +262,113 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 			"sent_or_received": "Sent",
 			"send_email": 1,
 		}
+
+	def test_booking_staff_e_mail_wrapper_reaches_the_native(self) -> None:
+		# Positive control: the native is a stand-in, so nothing is sent (tearDown checks the Email Queue is unchanged).
+		self.as_user(self.sales.user)
+		kwargs = self.email_kwargs()
+		with mock.patch("frappe.call", return_value="NATIVE") as native:
+			self.assertEqual(desk_guard.communication_email_make(**kwargs), "NATIVE")
+		native.assert_called_once_with(communication_email.make, **kwargs)
+
+	def test_agent_e_mail_of_a_ticket_reaches_the_native(self) -> None:
+		tickets = TicketResidue(self.residue)
+		self.addCleanup(tickets.cleanup)
+		kwargs = {**self.email_kwargs(), "doctype": "HD Ticket", "name": tickets.ticket()}
+		self.as_user(self.agent.user)
+		with mock.patch("frappe.call", return_value="NATIVE") as native:
+			self.assertEqual(desk_guard.communication_email_make(**kwargs), "NATIVE")
+		native.assert_called_once_with(communication_email.make, **kwargs)
+
+	def enable_follow(self, user: str, **settings: int) -> None:
+		"""Turns Document Follow on for ``user`` (Frappe follows nothing otherwise); its follows are removed after."""
+		frappe.set_user("Administrator")
+		frappe.db.set_value("User", user, {"document_follow_notify": 1, **settings})
+		frappe.clear_document_cache("User", user)
+		self.addCleanup(frappe.db.delete, "Document Follow", {"user": user})
+
+	def follows(self, user: str, doctype: str = APPOINTMENT) -> int:
+		return frappe.db.count("Document Follow", {"user": user, "ref_doctype": doctype})
+
+	def stored_follow(self, user: str) -> str:
+		"""A follow row written past every hook, as one that existed before the guard."""
+		doc = frappe.new_doc("Document Follow")
+		doc.update({"ref_doctype": APPOINTMENT, "ref_docname": self.name, "user": user})
+		doc.set_new_name()
+		doc.db_insert()
+		return doc.name
+
+	def test_agent_cannot_follow_the_booking_explicitly(self) -> None:
+		self.enable_follow(self.agent.user)
+		self.as_user(self.agent.user)
+		target = {"doctype": APPOINTMENT, "doc_name": self.name}
+		for call in (
+			lambda: desk_guard.follow_document(**target),
+			lambda: desk_guard.update_follow(**target, following="true"),
+		):
+			with mock.patch("frappe.call") as native:
+				self.assertEqual(self.refusal(call), FOLLOW_REASON)
+			native.assert_not_called()
+		self.assertEqual(self.follows(self.agent.user), 0)
+		# Unfollowing is never refused.
+		self.assertFalse(desk_guard.update_follow(**target, following="false"))
+
+	def test_agent_follow_row_is_dropped_on_every_other_creation_path(self) -> None:
+		# The native function (the Python path auto-follow uses) does not raise, and no row remains.
+		self.enable_follow(self.agent.user)
+		self.as_user(self.agent.user)
+		document_follow.follow_document(APPOINTMENT, self.name)
+		self.assertEqual(self.follows(self.agent.user), 0)
+
+	def test_staff_assigning_to_an_auto_following_agent_succeeds_without_a_follow(self) -> None:
+		self.enable_follow(self.agent.user, follow_assigned_documents=1)
+		self.staff_assign(self.agent.user, "E1 auto follow")
+		self.assertTrue(
+			frappe.db.exists(
+				"ToDo",
+				{"reference_type": APPOINTMENT, "reference_name": self.name, "allocated_to": self.agent.user},
+			)
+		)
+		self.assertEqual(self.follows(self.agent.user), 0)
+
+	def test_booking_staff_can_follow_the_booking(self) -> None:
+		self.enable_follow(self.sales.user)
+		self.as_user(self.sales.user)
+		desk_guard.follow_document(doctype=APPOINTMENT, doc_name=self.name)
+		self.assertEqual(self.follows(self.sales.user), 1)
+
+	def test_agent_can_follow_a_ticket(self) -> None:
+		tickets = TicketResidue(self.residue)
+		self.addCleanup(tickets.cleanup)
+		ticket = tickets.ticket()
+		self.enable_follow(self.agent.user)
+		self.as_user(self.agent.user)
+		desk_guard.follow_document(doctype="HD Ticket", doc_name=ticket)
+		self.assertEqual(self.follows(self.agent.user, "HD Ticket"), 1)
+
+	def test_digest_job_and_setup_remove_existing_agent_follows_only(self) -> None:
+		self.enable_follow(self.agent.user)
+		self.enable_follow(self.sales.user)
+		self.stored_follow(self.sales.user)
+		digest = booking_guard.FOLLOW_DIGEST_JOBS[0]
+		self.assertIn("ai_call_center.booking_guard.before_follow_digest_job", frappe.get_hooks("before_job"))
+		for run in (
+			lambda: booking_guard.before_follow_digest_job(kwargs={"job_type": digest}),
+			booking_guard.remove_agent_appointment_follows,
+		):
+			self.stored_follow(self.agent.user)
+			run()
+			self.assertEqual(self.follows(self.agent.user), 0)
+			self.assertEqual(self.follows(self.sales.user), 1, "a staff follow is kept")
+		self.assertEqual(document_follow.get_document_followed_by_user(self.agent.user), [])
+		# Any other job leaves the rows alone.
+		self.stored_follow(self.agent.user)
+		booking_guard.before_follow_digest_job(kwargs={"job_type": "frappe.sessions.clear_expired_sessions"})
+		self.assertEqual(self.follows(self.agent.user), 1)
+
+	def test_follow_digest_job_names_exist(self) -> None:
+		for job in booking_guard.FOLLOW_DIGEST_JOBS:
+			self.assertTrue(callable(frappe.get_attr(job)), job)
 
 	def test_legacy_print_entry_points_refuse_agent_before_the_native_runs(self) -> None:
 		# The legacy WeasyPrint branches never fire before_print, so each whitelisted print wrapper refuses the Agent
