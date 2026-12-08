@@ -274,13 +274,13 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		custom = frappe.get_doc(
 			{"doctype": "Custom Role", "report": "AI Operations KPIs", "roles": [{"role": "System Manager"}]}
 		).insert(ignore_permissions=True)
-		frappe.db.commit()
 
 		def drop_override() -> None:
 			frappe.delete_doc("Custom Role", custom.name, ignore_permissions=True)
 			frappe.db.commit()
 
 		self.addCleanup(drop_override)
+		frappe.db.commit()
 		principal = self.residue.user("list-override", [MANAGER], keys=False)
 		response, corr = self.mcp(self.bearer(principal), rpc("tools/list"))
 		self.assertEqual(response.status, 200, response.body)
@@ -288,6 +288,26 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		self.assertIn("AI Team Queue", text)
 		self.assertIn("AI Staffing Suggestion", text)
 		self.assertNotIn("AI Operations KPIs", text)
+		self.no_rows(corr)
+
+	def test_tools_list_drops_a_disabled_report_and_its_method(self) -> None:
+		"""A disabled AI Team Queue is not callable (get_report_doc), so a supervisor, who may run no other MIS report,
+		is listed neither the report nor frappe.desk.query_report.run."""
+
+		def enable() -> None:
+			frappe.db.set_value("Report", "AI Team Queue", "disabled", 0)
+			frappe.db.commit()
+
+		self.addCleanup(enable)
+		frappe.db.set_value("Report", "AI Team Queue", "disabled", 1)
+		frappe.db.commit()
+		principal = self.residue.user("list-disabled", [SUPERVISOR], keys=False)
+		response, corr = self.mcp(self.bearer(principal), rpc("tools/list"))
+		self.assertEqual(response.status, 200, response.body)
+		tool = response.body["result"]["tools"][0]
+		self.assertEqual(tool["inputSchema"]["properties"]["method"]["enum"], [TICKET_DETAIL, REQUEST_ACTION])
+		self.assertNotIn("AI Team Queue", tool["description"])
+		self.assertNotIn(QUERY_REPORT, tool["description"])
 		self.no_rows(corr)
 
 	def test_tools_list_for_a_non_gated_desk_user_keeps_the_native_list(self) -> None:

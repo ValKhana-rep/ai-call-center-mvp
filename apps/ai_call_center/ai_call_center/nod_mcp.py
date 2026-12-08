@@ -113,8 +113,9 @@ def execute_over_mcp_allowed() -> bool:
 LISTED_TARGETS = (QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION, EXECUTE_ACTION)
 
 
-# One description line per MIS report, listed only when Frappe's own effective report permission admits the caller
-# (``Report.is_permitted``: a ``Custom Role`` override for the report wins over its ``Has Role`` rows; E2E-17).
+# One description line per MIS report, listed only when Frappe's own pre-run check admits the caller:
+# ``query_report.get_report_doc``, the same check ``frappe.desk.query_report.run`` applies (``Report.is_permitted``
+# with any ``Custom Role`` override, ``report`` permission on the reference DocType, and the disabled flag; E2E-17).
 REPORT_LINES: dict[str, str] = {
 	"AI Team Queue": "AI Team Queue (filters: status_category Open, Paused or Resolved; team; priority) lists the open "
 	"tickets of your own teams, each with response_by and resolution_by dates, so it answers questions about tickets "
@@ -125,10 +126,22 @@ REPORT_LINES: dict[str, str] = {
 
 
 def _listed_reports() -> tuple[str, ...]:
-	"""Run in the caller's request (after_request), so ``frappe.get_roles()`` inside ``is_permitted`` is the caller's."""
-	return tuple(
-		r for r in REPORT_LINES if frappe.db.exists("Report", r) and frappe.get_doc("Report", r).is_permitted()
-	)
+	"""Run in the caller's request (after_request), so the permission checks see the caller. A refusal from the check
+	drops the report; any other error propagates to :func:`shape_tools_list`, which fails closed."""
+	from frappe.desk.query_report import get_report_doc
+
+	listed = []
+	messages = list(getattr(frappe.local, "message_log", None) or [])
+	try:
+		for report in REPORT_LINES:
+			try:
+				get_report_doc(report)
+			except (frappe.PermissionError, frappe.DoesNotExistError, frappe.ValidationError):
+				continue
+			listed.append(report)
+	finally:
+		frappe.local.message_log = messages  # the refusal messages are not part of the tools/list reply
+	return tuple(listed)
 
 
 def _listed_targets(held: frozenset[str], reports: tuple[str, ...]) -> tuple[str, ...]:
