@@ -24,11 +24,11 @@
     },
     "end": {
       "phase": "end",
-      "t_send_ms": 1796824809460,
-      "t_recv_ms": 1796824809540,
-      "date_header": "Wed, 09 Dec 2026 14:00:10 GMT",
+      "t_send_ms": 1796824810460,
+      "t_recv_ms": 1796824810540,
+      "date_header": "Wed, 09 Dec 2026 14:00:11 GMT",
       "rtt_ms": 80,
-      "server_ms": 1796824810000,
+      "server_ms": 1796824811000,
       "offset_ms": 1000,
       "uncertainty_ms": 540
     }
@@ -39,8 +39,8 @@
     "yes_end": null,
     "confirm_click": null,
     "after_step13": null,
-    "after_step19": 1796824805000,
-    "hangup": 1796824806000,
-    "run_end": 1796824812000
+    "after_step19": 1796824806000,
+    "hangup": 1796824807000,
+    "run_end": 1796824813000
   }
 }

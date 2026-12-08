@@ -24,6 +24,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(voice): wait for greeting completion and specify consultation service in step 9
+
+- Voice harness scenarios (`call1.yaml`, `call2.yaml`, `call3.yaml`) now wait for `wait_agent` `state: speaking` (`greeting`) followed by `wait_agent` `state: listening` (`greeting_done`) before the first caller utterance, preventing the caller from speaking before the agent starts its greeting; updated `test/unit.test.mjs` and the `tests/fixtures/voice_ordering/node-dry-run-call*-capture.json` fixtures.
+- Step 9 booking request template in `agent/tests/voice/wavs/gen_wavs.ps1` and the committed placeholder entry in `agent/tests/voice/wavs/manifest.json` now specify `a consultation` (`"I would like a consultation, the first available slot on <date>."`).
+
 ## Unreleased: fix(voice): introduce the receptionist only once
 
 - The receptionist prompt now forbids re-introducing itself after the greeting (live call 1: the AI said it was the virtual receptionist twice); the greeting's AI disclosure is unchanged.

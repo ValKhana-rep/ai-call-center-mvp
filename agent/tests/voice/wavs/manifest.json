@@ -60,7 +60,7 @@
       "file": "step09_booking_request.wav",
       "step": "9",
       "scripted": true,
-      "text": "I would like the first available slot on Wednesday, December 9, 2026.",
+      "text": "I would like a consultation, the first available slot on Wednesday, December 9, 2026.",
       "duration_s": 5.83,
       "sample_rate": 16000,
       "channels": 1,
