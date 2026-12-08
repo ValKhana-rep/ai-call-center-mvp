@@ -198,6 +198,17 @@ class NodMcpCase(ManagementTestCase):
 		frappe.db.rollback()
 		return frappe.db.count("AI Management Proposal", {"principal_id": user})
 
+	def configure_site_flag(self, key: str, value: Any) -> None:
+		"""Site config, as the other tests do (the WSGI request runs on a worker thread that reads site config)."""
+		update_site_config(key, value)
+		frappe.local.conf[key] = value
+
+		def restore() -> None:
+			update_site_config(key, "None")  # removes the key and clears the config cache
+			frappe.local.conf.pop(key, None)
+
+		self.addCleanup(restore)
+
 
 class TestProtocolAndPrincipals(NodMcpCase):
 	def test_allowed_protocol_methods_for_both_roles(self) -> None:
@@ -248,7 +259,8 @@ class TestProtocolAndPrincipals(NodMcpCase):
 						self.assertNotIn(target, text)
 				reports = {
 					SUPERVISOR: (["AI Team Queue"], ["AI Operations KPIs", "AI Staffing Suggestion"]),
-					MANAGER: (["AI Team Queue", "AI Operations KPIs", "AI Staffing Suggestion"], []),
+					# the manager holds no HD Ticket report permission (NOD-02b grants it to the supervisor only)
+					MANAGER: (["AI Operations KPIs", "AI Staffing Suggestion"], ["AI Team Queue"]),
 				}[role]
 				for report in reports[0]:
 					self.assertIn(report, text)
@@ -259,8 +271,8 @@ class TestProtocolAndPrincipals(NodMcpCase):
 				else:
 					self.assertNotIn("idempotency_key", text)
 				self.assertIn("report_name", text)
-				self.assertIn("AI Team Queue", text)
-				self.assertIn("overdue", text)
+				if role == SUPERVISOR:
+					self.assertIn("overdue", text)
 				self.assertNotIn(APPROVE_ACTION, text)
 				self.assertNotIn("approve_action", text)
 				for native in MCP_TOOLS:
@@ -285,7 +297,6 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		response, corr = self.mcp(self.bearer(principal), rpc("tools/list"))
 		self.assertEqual(response.status, 200, response.body)
 		text = response.body["result"]["tools"][0]["description"]
-		self.assertIn("AI Team Queue", text)
 		self.assertIn("AI Staffing Suggestion", text)
 		self.assertNotIn("AI Operations KPIs", text)
 		self.no_rows(corr)
@@ -703,17 +714,6 @@ class TestToolsAndTargets(NodMcpCase):
 		self.assertNotIn(nod_mcp.EXECUTE_DISABLED, json.dumps(response.body))
 		rows = self.residue.audit_by_correlation(corr)
 		self.assertFalse([r for r in rows if r.action == "mcp_tool_refused"], rows)
-
-	def configure_site_flag(self, key: str, value: Any) -> None:
-		"""Site config, as the other tests do (the WSGI request runs on a worker thread that reads site config)."""
-		update_site_config(key, value)
-		frappe.local.conf[key] = value
-
-		def restore() -> None:
-			update_site_config(key, "None")  # removes the key and clears the config cache
-			frappe.local.conf.pop(key, None)
-
-		self.addCleanup(restore)
 
 
 class TestIdempotencyAndProposals(NodMcpCase):
