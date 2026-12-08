@@ -14,6 +14,9 @@ run by the boundary's ``auth_hooks`` (:func:`ai_call_center.boundary.enforce`) b
 * tools: only ``call_method``, and only for the targets in :data:`TARGETS` (exact effective name, no override or
   Server Script substitution, the HTTP verb that Frappe will use must equal the pinned one); everything else is
   refused as an ``isError`` tool result carrying the compact ACC envelope;
+* tools/list: a gated principal is answered with ``call_method`` alone, its description listing only the targets
+  that currently work (:func:`call_method_definition`; council 2026-12-08, TOOLSELECT). Every other principal keeps
+  Frappe's native list. The call enforcement above is unchanged by this;
 * arguments: keyed targets need a valid ``idempotency_key`` (the arguments are the only place Nod sends one); the
   three MIS reports accept only the filter keys in :data:`REPORT_FILTERS`; Frappe's own report permission still
   decides access.
@@ -43,6 +46,9 @@ from ai_call_center.boundary import AIRequest, BoundaryError, NodMcpRefusal
 TOOL = boundary.MCP_CALL_TOOL  # call_method: the only tool a gated principal may call
 MCP_PATHS = (boundary.MCP_PATH, f"{boundary.MCP_PATH}/")  # Frappe's url map has strict_slashes=False
 ALLOWED_PROTOCOL_METHODS = frozenset({"initialize", "ping", "server/discover", "tools/list"})
+TOOLS_LIST = "tools/list"
+# Set on ``frappe.local`` by :func:`_gate` for a gated principal's tools/list; read by :func:`shape_tools_list`.
+TOOLS_LIST_FLAG = "nod_mcp_tools_list"
 # Holders of these roles are refused in addition to the protected-field rule (council 2026-12-07).
 MIXED_ROLES = frozenset({"Agent", "Agent Manager"})
 DEFAULT_NOD_MCP_RATE_LIMIT = 60  # calls per user per minute (site config ``nod_mcp_rate_limit``)
@@ -96,6 +102,92 @@ def execute_over_mcp_allowed() -> bool:
 	if isinstance(value, str):
 		return value.strip().lower() in ("1", "true")
 	return False
+
+
+# --- tools/list (council 2026-12-08, TOOLSELECT) -------------------------------------------------------
+
+# The targets a gated principal can reach, in the order they are listed. execute_action is listed only while
+# execute_over_mcp_allowed() is true; approve_action is never listed (it is refused for every Nod role).
+LISTED_TARGETS = (QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION, EXECUTE_ACTION)
+
+
+def _listed_targets() -> tuple[str, ...]:
+	return tuple(t for t in LISTED_TARGETS if t != EXECUTE_ACTION or execute_over_mcp_allowed())
+
+
+def _target_lines() -> list[str]:
+	lines = [
+		f"- {QUERY_REPORT}: run a report. args: report_name and filters (only the filter keys listed). Reports: "
+		"AI Team Queue (filters: status_category Open, Paused or Resolved; team; priority) lists the open tickets of "
+		"your own teams, each with response_by and resolution_by dates, so it answers questions about tickets on your "
+		"team, including overdue ones. AI Operations KPIs (filters: from_date, to_date, grouping). AI Staffing "
+		"Suggestion (filters: to_date, shift_minutes, target_utilization).",
+		f"- {TICKET_DETAIL}: read one ticket. args: ticket_id.",
+		f"- {REQUEST_ACTION} (keyed): propose an action for a person to approve; it does not change the ticket. args: "
+		"action (reassign_ticket with args.assignee, or request_callback), target_id, args, reason, expected_version.",
+	]
+	if execute_over_mcp_allowed():
+		lines.append(f"- {EXECUTE_ACTION} (keyed): run an approved proposal once. args: proposal_id, approval_id.")
+	return lines
+
+
+def call_method_definition() -> dict[str, Any]:
+	"""The one tool a gated principal sees: ``call_method``, its method enum and description naming only the targets
+	that currently work. Read at request time, so the execute line follows the site flag."""
+	description = "\n".join(
+		[
+			"Call one ACC operation by its dotted name in method, with its arguments in args. Any other name is refused."
+			" A keyed operation also needs idempotency_key in args, a unique string per attempt.",
+			*_target_lines(),
+		]
+	)
+	return {
+		"name": TOOL,
+		"description": description,
+		"inputSchema": {
+			"type": "object",
+			"properties": {
+				"method": {
+					"type": "string",
+					"enum": list(_listed_targets()),
+					"description": "The operation's dotted name.",
+				},
+				"args": {"type": "object", "description": "The operation's arguments, as the description lists them."},
+			},
+			"required": ["method"],
+			"additionalProperties": False,
+		},
+		"annotations": {"destructiveHint": True},
+	}
+
+
+def shape_tools_list(response: Any) -> None:
+	"""Answer a gated principal's successful ``tools/list`` with :func:`call_method_definition` alone. Run from
+	``boundary.after_request`` (the transport has already built the response; the same shape as the ``isError``
+	rewrite there). Only :func:`_gate` sets the flag, so every other principal keeps Frappe's native list. Never
+	raises, and fails closed: a body that cannot be rebuilt becomes a JSON-RPC internal error, never the native list."""
+	if response is None or not getattr(frappe.local, TOOLS_LIST_FLAG, False) or response.status_code != 200:
+		return
+	try:
+		body = json.loads(response.get_data(as_text=True) or "null")
+		result = body["result"]
+		if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+			raise ValueError("not a tools/list result")
+		result["tools"] = [call_method_definition()]
+		response.set_data(json.dumps(body))
+	except Exception as exc:
+		frappe.logger("ai_call_center.nod_mcp").error(f"nod mcp tools/list shaping failed: {type(exc).__qualname__}")
+		ctx = getattr(frappe.local, "mcp_request", None)
+		response.status_code = 500
+		response.set_data(
+			json.dumps(
+				{
+					"jsonrpc": "2.0",
+					"id": getattr(ctx, "id", None),
+					"error": {"code": protocol.INTERNAL_ERROR, "message": "Internal error"},
+				}
+			)
+		)
 
 
 # --- rate limit ------------------------------------------------------------------------------------
@@ -360,6 +452,9 @@ def _gate(user: str, roles: set[str]) -> None:
 		if method.startswith("notifications/"):
 			return
 		_refuse("notification_not_allowed", user=user)
+	if method == TOOLS_LIST:
+		setattr(frappe.local, TOOLS_LIST_FLAG, True)  # the list is shaped in after_request (shape_tools_list)
+		return
 	if method in ALLOWED_PROTOCOL_METHODS:
 		return
 	if method != "tools/call":

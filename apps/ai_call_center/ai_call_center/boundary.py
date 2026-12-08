@@ -1198,6 +1198,9 @@ def _classify_rejected_early(response: Any, request: Any) -> AIRequest | None:
 
 def after_request(response: Any = None, request: Any = None) -> None:
 	try:
+		from ai_call_center import nod_mcp
+
+		nod_mcp.shape_tools_list(response)  # a gated principal's tools/list: call_method alone (council 2026-12-08)
 		_after_request(response, request)
 	except Exception as exc:
 		# Frappe would log this with exc_info (message included); keep type + frames only, and never

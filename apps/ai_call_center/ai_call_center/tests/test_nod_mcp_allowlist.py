@@ -221,11 +221,69 @@ class TestProtocolAndPrincipals(NodMcpCase):
 				self.assertIn("result", response.body)
 				self.no_rows(corr)  # an authorized success writes no refusal row
 
-	def test_tools_list_exposes_the_native_tools_but_only_call_method_is_callable(self) -> None:
-		principal = self.manager("list-sup")
-		response, corr = self.mcp(self.bearer(principal), rpc("tools/list"))
+	def test_tools_list_advertises_only_call_method_to_a_gated_principal(self) -> None:
+		"""Council 2026-12-08 (TOOLSELECT): a gated principal's tools/list names call_method alone, with a method enum
+		and a description of the working targets; the native tools stay refused on tools/call (the refusal tests)."""
+		for role in NOD_ROLES:
+			with self.subTest(role=role):
+				principal = self.residue.user(f"list-{role.split()[-1]}", [role], keys=False)
+				response, corr = self.mcp(self.bearer(principal), rpc("tools/list"))
+				self.assertEqual(response.status, 200, response.body)
+				tools = response.body["result"]["tools"]
+				self.assertEqual([t["name"] for t in tools], ["call_method"])
+				tool = tools[0]
+				self.assertEqual(tool["inputSchema"]["required"], ["method"])
+				self.assertFalse(tool["inputSchema"]["additionalProperties"])
+				self.assertEqual(
+					tool["inputSchema"]["properties"]["method"]["enum"],
+					[QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION],  # execute_action is off by default
+				)
+				text = tool["description"]
+				for target in (QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION):
+					self.assertIn(target, text)
+				self.assertIn("report_name", text)
+				self.assertIn("AI Team Queue", text)
+				self.assertIn("overdue", text)
+				self.assertNotIn(APPROVE_ACTION, text)
+				self.assertNotIn("approve_action", text)
+				for native in MCP_TOOLS:
+					if native != nod_mcp.TOOL:
+						self.assertNotIn(native, text, native)
+				self.no_rows(corr)  # an authorized success writes no refusal row
+
+	def test_tools_list_for_a_non_gated_desk_user_keeps_the_native_list(self) -> None:
+		plain = self.residue.user("list-plain", ["Desk User"], keys=False)
+		response, corr = self.mcp(self.bearer(plain), rpc("tools/list"))
 		self.assertEqual(response.status, 200, response.body)
 		self.assertEqual(sorted(t["name"] for t in response.body["result"]["tools"]), sorted(MCP_TOOLS))
+		self.no_rows(corr)
+
+	def test_tools_list_description_omits_execute_action_while_execute_is_disabled(self) -> None:
+		manager = self.manager("list-exec-off")
+		response, _ = self.mcp(self.bearer(manager), rpc("tools/list"))
+		tool = response.body["result"]["tools"][0]
+		self.assertNotIn(EXECUTE_ACTION, tool["description"])
+		self.assertNotIn("execute_action", tool["description"])
+		self.assertNotIn(EXECUTE_ACTION, tool["inputSchema"]["properties"]["method"]["enum"])
+
+	def test_tools_list_description_lists_execute_action_only_when_the_site_flag_is_set(self) -> None:
+		manager = self.manager("list-exec-on")
+		self.configure_site_flag(nod_mcp.EXECUTE_FLAG, 1)
+		response, _ = self.mcp(self.bearer(manager), rpc("tools/list"))
+		tool = response.body["result"]["tools"][0]
+		self.assertIn(EXECUTE_ACTION, tool["description"])
+		self.assertIn(EXECUTE_ACTION, tool["inputSchema"]["properties"]["method"]["enum"])
+		self.assertNotIn(APPROVE_ACTION, tool["description"])
+
+	def test_tools_list_under_the_latest_version_keeps_the_envelope(self) -> None:
+		manager = self.manager("list-latest")
+		body, headers = as_latest(rpc("tools/list"))
+		response, corr = self.mcp({**self.bearer(manager), **headers}, body)
+		self.assertEqual(response.status, 200, response.body)
+		result = response.body["result"]
+		self.assertEqual(result["resultType"], "complete")
+		self.assertEqual(result["ttlMs"], 3600000)
+		self.assertEqual([t["name"] for t in result["tools"]], ["call_method"])
 		self.no_rows(corr)
 
 	def test_refused_protocol_method_is_a_jsonrpc_403_with_a_refusal_row(self) -> None:
