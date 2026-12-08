@@ -149,10 +149,19 @@ run_fixtures() {  # run_fixtures: fixtures.py inside the backend container; outp
 
 manifest_is_one_json_line() {  # manifest_is_one_json_line <file>: exactly one line and valid JSON; python3 -I (the script's JSON tool), else jq; fails closed when neither
   [ "$(wc -l < "$1" | tr -d ' ')" = 1 ] || return 1
+  # Both paths require exactly one JSON value and that value to be an object: NaN, Infinity and -Infinity are refused (Python), and a second value (concatenated objects) or an array is refused.
   if python3 -I -c 'import sys' >/dev/null 2>&1; then
-    python3 -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$1" >/dev/null 2>&1
+    python3 -I -c '
+import json, sys
+def _refuse(token):
+    raise ValueError("non-finite JSON constant: " + token)
+with open(sys.argv[1], encoding="utf-8") as fh:
+    value = json.loads(fh.read(), parse_constant=_refuse)
+if not isinstance(value, dict):
+    raise SystemExit(1)
+' "$1" >/dev/null 2>&1
   elif command -v jq >/dev/null 2>&1; then
-    jq -e . "$1" >/dev/null 2>&1
+    jq -s -e 'length == 1 and (.[0] | type == "object")' "$1" >/dev/null 2>&1
   else
     return 1
   fi

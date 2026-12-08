@@ -955,7 +955,11 @@ def _json_tool_shim(tmp_path: Path) -> str:
     return shim_dir.as_posix()
 
 
-def _run_extract(tmp_path: Path, fixtures_out: str, dest_name: str) -> tuple[int, Path]:
+def _run_extract(
+    tmp_path: Path, fixtures_out: str, dest_name: str, *, python: bool = True
+) -> tuple[int, Path]:
+    """Runs extract_fixture_manifest. python=True puts a python3 shim first on PATH; python=False
+    leaves python3 out of PATH so the jq branch is the one exercised."""
     bash = _posix_bash()
     if bash is None:
         pytest.skip("no usable POSIX bash (Git Bash/MSYS/Linux) on PATH; WSL bash is refused")
@@ -965,7 +969,8 @@ def _run_extract(tmp_path: Path, fixtures_out: str, dest_name: str) -> tuple[int
     funcs = tmp_path / "funcs.sh"
     funcs.write_text(_manifest_shell_functions(), encoding="utf-8")
     dest = snap / dest_name
-    path = f"{_json_tool_shim(tmp_path)}:{Path(bash).parent.as_posix()}:/usr/bin:/bin"
+    shim = f"{_json_tool_shim(tmp_path)}:" if python else ""
+    path = f"{shim}{Path(bash).parent.as_posix()}:/usr/bin:/bin"
     env = {"PATH": path}
     # Constant script; the paths are test-created temp files, no user input.
     script = (
@@ -999,6 +1004,54 @@ def test_refresh_manifest_must_be_exactly_one_line_of_valid_json(tmp_path: Path)
     pretty = 'x\n@@MANIFEST@@{\n@@MANIFEST@@  "schema": 1\n'
     code, dest = _run_extract(tmp_path / "pretty", pretty, "fixtures-manifest.json")
     assert code == 1 and not dest.exists()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"schema": NaN}',
+        '{"schema": Infinity}',
+        '{"schema": -Infinity}',
+        '[{"schema": 1}]',
+        '{"schema": 1}{"schema": 2}',
+        '{"schema": 1} {"schema": 2}',
+    ],
+)
+def test_manifest_validator_refuses_nan_infinity_arrays_and_several_values(
+    tmp_path: Path, bad: str
+) -> None:
+    code, dest = _run_extract(tmp_path, f"x\n@@MANIFEST@@{bad}\n", "fixtures-manifest.json")
+    assert code == 1 and not dest.exists()
+
+
+def test_manifest_validator_accepts_one_plain_object_with_python(tmp_path: Path) -> None:
+    code, dest = _run_extract(tmp_path, '@@MANIFEST@@{"schema": 1, "x": null}\n', "m.json")
+    assert code == 0
+    assert dest.read_text(encoding="utf-8") == '{"schema": 1, "x": null}\n'
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '[{"schema": 1}]',
+        '{"schema": 1}{"schema": 2}',
+        '{"schema": 1} {"schema": 2}',
+    ],
+)
+def test_manifest_validator_jq_fallback_refuses_arrays_and_several_values(
+    tmp_path: Path, bad: str
+) -> None:
+    if shutil.which("jq") is None:
+        pytest.skip("jq not installed; the jq fallback cannot be exercised here")
+    code, dest = _run_extract(tmp_path, f"@@MANIFEST@@{bad}\n", "m.json", python=False)
+    assert code == 1 and not dest.exists()
+
+
+def test_manifest_validator_jq_fallback_accepts_one_plain_object(tmp_path: Path) -> None:
+    if shutil.which("jq") is None:
+        pytest.skip("jq not installed; the jq fallback cannot be exercised here")
+    code, dest = _run_extract(tmp_path, '@@MANIFEST@@{"schema": 1}\n', "m.json", python=False)
+    assert code == 0 and dest.exists()
 
 
 def test_failed_run_manifest_is_saved_under_the_failed_name_only() -> None:
