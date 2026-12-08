@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { parseDotenv, loadNamedKeys } from "../lib/env.mjs";
 import { makeRedactor } from "../lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "../lib/state.mjs";
-import { reserveCall, CallCapReached, readCounter, resolveLedgerPath, LEDGER_ENV, CAMPAIGN_ID } from "../lib/counter.mjs";
+import { reserveCall, CallCapReached, readCounter, resolveLedgerPath, LEDGER_ENV, CAMPAIGN_ID, DEFAULT_CALL_CAP, upgradeCap } from "../lib/counter.mjs";
 import { debugRefusal } from "../lib/guard.mjs";
 import { gateBeforeMint } from "../lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "../lib/leaks.mjs";
@@ -19,14 +19,14 @@ import { loadScenario, ALLOWED_CLICKS } from "../lib/scenario.mjs";
 import { describeWav } from "../lib/wavs.mjs";
 import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
 import { markFailedStop, finalizeReservation, finishReservation, reserveCallRecord, writeHaltMarker, haltPathFor, FAILED_STOP, IN_PROGRESS, DONE, STOP_RULES } from "../lib/counter.mjs";
-import { stopRuleForLine, scanText, createStopWatcher, createLogTail, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
+import { stopRuleForLine, scanText, createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail, waitForCallLog, isCallLogCommittedLine, CALL_LOG_WAIT_MS, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
 import { appendFileSync, readdirSync, unlinkSync, renameSync } from "node:fs";
 import { assertLiveWavs, assertBookingWindow, DATED_WAVS } from "../lib/scenario.mjs";
 import { settleRun, holdReservation } from "../lib/counter.mjs";
 import { operatorExit, ledgerFailureLines, LEDGER_NOT_FINALIZED_EXIT, LEAK_REFUSAL_EXIT } from "../lib/exit.mjs";
 import { createHash } from "node:crypto";
 import { closeBrowserForCoverage } from "../lib/teardown.mjs";
-import { gapRemainingMs, offsetSample, summarizeClock, startSampleProblem, buildMarkers, buildOrderingCapture, fetchClockSample, TOLERANCE_S, MIN_GAP_MS as GAP_MS, CAPTURE_SCHEMA, RTT_CAP_MS } from "../lib/timing.mjs";
+import { gapRemainingMs, offsetSample, summarizeClock, startSampleProblem, buildMarkers, buildOrderingCapture, fetchClockSample, waitNextMs, MARKER_EVENT_KINDS, TOLERANCE_S, MIN_GAP_MS as GAP_MS, CAPTURE_SCHEMA, RTT_CAP_MS } from "../lib/timing.mjs";
 import { synthesizeEvents, syntheticSample } from "../ordering-dry-run.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -508,6 +508,44 @@ test("the three Phase 1 scenarios match the owner's call plan", () => {
       [["greeting", "wait_agent", "speaking"], ["greeting_done", "wait_agent", "listening"]],
       `${c.id} waits for the greeting to start and finish before speaking`,
     );
+  }
+});
+
+test("the five extension scenarios (calls 4-8) validate, use only existing step kinds and manifest WAVs, and stay under the cap", () => {
+  const manifest = JSON.parse(readFileSync(join(WAV_DIR, "manifest.json"), "utf8").replace(/^﻿/, ""));
+  const ids = ["call4", "call5", "call6", "call7", "call8"];
+  for (const id of ids) {
+    const c = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
+    assert.equal(c.id, id);
+    assert.ok(c.max_seconds <= 180 && c.max_seconds > 0, `${id} max_seconds`);
+    assert.ok(c.steps.length >= 5, `${id} has at least five steps`);
+    assert.deepEqual(
+      c.steps.slice(0, 2).map((s) => [s.id, s.do, s.state]),
+      [["greeting", "wait_agent", "speaking"], ["greeting_done", "wait_agent", "listening"]],
+      `${id} waits for the greeting to start and finish before speaking`,
+    );
+    assert.equal(c.steps[0].timeout_s, 30, `${id} greeting speaking step uses 30s timeout`);
+    for (const s of c.steps.filter((x) => x.do === "speak")) {
+      const entry = manifest.wavs.find((w) => w.file === s.wav);
+      assert.ok(entry, `${id}: ${s.wav} listed in manifest`);
+      if (s.wav.startsWith("c4_") || s.wav.startsWith("c5_") || s.wav.startsWith("c6_") || s.wav.startsWith("c7_") || s.wav.startsWith("c8_")) {
+        assert.equal(entry.placeholder, false, `${id}: ${s.wav} is not a placeholder`);
+        assert.equal(entry.scripted, true);
+      }
+    }
+    assert.ok(c.steps.some((s) => s.do === "hangup"), `${id} hangs up`);
+    // No new step kind and no date-dependent WAV: the five calls must not need run params.
+    assert.ok(!c.steps.some((s) => s.do === "speak" && DATED_WAVS.has(s.wav)), `${id} uses no dated WAV`);
+  }
+  // Call 5 must confirm only through the page's Confirm after the spoken yes (X-10 style gap), and never by voice.
+  const c5 = loadScenario(join(HARNESS, "scenarios", "call5.yaml"), WAV_DIR);
+  const click = c5.steps.find((s) => s.do === "click");
+  assert.equal(click.selector, "#confirm");
+  assert.ok(c5.steps.some((s) => s.id === click.min_gap_from && s.do === "speak"));
+  // Call 4 and 8 must not click anything (no confirmation may be made by the probe itself).
+  for (const id of ["call4", "call6", "call7", "call8"]) {
+    const c = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
+    assert.ok(!c.steps.some((s) => s.do === "click"), `${id} has no click`);
   }
 });
 
@@ -1422,7 +1460,21 @@ test("X-10 markers: found by step id and kind; the confirm click is #confirm; a 
     { kind: "run_end", epoch_ms: 1300, step_id: null },
   ];
   const m = buildMarkers(events);
-  assert.deepEqual(m, { run_start: 100, step9_prompt: 150, yes_end: 200, confirm_click: 900, after_step13: 1100, after_step19: null, hangup: 1200, run_end: 1300 });
+  assert.deepEqual(m, {
+    run_start: 100,
+    step9_prompt: 150,
+    yes_end: 200,
+    confirm_click: 900,
+    after_step13: 1100,
+    after_step19: null,
+    after_call4: null,
+    after_call5: null,
+    after_call6: null,
+    after_call7: null,
+    after_call8: null,
+    hangup: 1200,
+    run_end: 1300,
+  });
 });
 
 test("X-10 capture: an offline run with no clock sample is NOT_SAMPLED, never OK", () => {
@@ -1486,4 +1538,138 @@ test("X-10 live mode refuses without ACC_SITE_CLOCK_URL before any reservation",
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /ACC_SITE_CLOCK_URL/);
   assert.equal(readCounter(ledger).calls, 1, "no reservation without a clock offset to measure");
+});
+
+test("default call cap is 8, and upgradeCap safely raises a cap-3 ledger to 8 without resetting calls or history", () => {
+  assert.equal(DEFAULT_CALL_CAP, 8);
+  const path = join(tmp(), "call-counter.json");
+  writeLedger(path); // cap: 3, calls: 1, history: [CALL_ONE]
+  // Before upgrade, default cap=8 refuses because ledger still has cap: 3.
+  assert.throws(() => reserveCallRecord(path, "call2"), /counter cap is 3, expected 8/);
+  const up = upgradeCap(path, DEFAULT_CALL_CAP, { reason: "owner authorized calls 4-8", when: "2026-12-08T19:00:00Z" });
+  assert.deepEqual(up, { previousCap: 3, cap: 8, calls: 1 });
+  const upgraded = readCounter(path);
+  assert.equal(upgraded.cap, 8);
+  assert.equal(upgraded.calls, 1);
+  assert.deepEqual(upgraded.history, [CALL_ONE]);
+  assert.deepEqual(upgraded.cap_history, [{ from: 3, to: 8, upgraded_at: "2026-12-08T19:00:00Z", reason: "owner authorized calls 4-8" }]);
+  for (let i = 2; i <= 8; i++) {
+    const r = reserveCallRecord(path, `call${i}`);
+    assert.equal(r.calls, i);
+    finalizeReservation(path, r.reservationId, { status: DONE });
+  }
+  assert.throws(() => reserveCall(path, "call9"), CallCapReached);
+  assert.equal(readCounter(path).calls, 8);
+});
+
+test("upgradeCap is strictly one-way and refuses halted, locked, missing, or malformed ledgers", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path, campaignLedger([CALL_ONE], { cap: 8 }));
+  assert.throws(() => upgradeCap(path, 3), /cannot lower call cap from 8 to 3/);
+  assert.throws(() => upgradeCap(path, 8), /already 8/);
+  assert.throws(() => upgradeCap(path, 0), /positive integer/);
+  assert.throws(() => upgradeCap(path, -1), /positive integer/);
+  assert.throws(() => upgradeCap(join(tmp(), "missing.json"), 8), /does not exist/);
+
+  const locked = join(tmp(), "locked.json");
+  writeLedger(locked);
+  writeFileSync(`${locked}.lock`, "held");
+  assert.throws(() => upgradeCap(locked, 8), /locked/);
+  assert.equal(readCounter(locked).cap, 3);
+
+  const halted = join(tmp(), "halted.json");
+  writeLedger(halted);
+  writeHaltMarker(halted, { reason: "test" });
+  assert.throws(() => upgradeCap(halted, 8), /halt marker/);
+  assert.equal(readCounter(halted).cap, 3);
+});
+
+test("upgrade-cap.mjs CLI upgrades ACC_VOICE_CALL_COUNTER from 3 to 8 and refuses missing env or lowering", () => {
+  const noEnv = runNode(["upgrade-cap.mjs"]);
+  assert.equal(noEnv.status, 2);
+  assert.match(noEnv.stderr, new RegExp(LEDGER_ENV));
+
+  const ledger = join(tmp(), "call-counter.json");
+  writeLedger(ledger);
+  const ok = runNode(["upgrade-cap.mjs", "--to", "8", "--reason", "owner go"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /cap upgraded: 3 -> 8 \(calls used: 1\)/);
+  assert.equal(readCounter(ledger).cap, 8);
+  assert.equal(readCounter(ledger).calls, 1);
+
+  const lower = runNode(["upgrade-cap.mjs", "--to", "3"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(lower.status, 2);
+  assert.match(lower.stderr, /cannot lower/);
+});
+
+test("X-10 dry run markers cover calls 4-8 (including call 5 yes_end, confirm_click, after_call5)", () => {
+  for (const id of ["call4", "call5", "call6", "call7", "call8"]) {
+    const scenario = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
+    const events = synthesizeEvents(scenario);
+    const m = buildMarkers(events);
+    assert.ok(m.run_start !== null && m.hangup !== null && m.run_end !== null, id);
+    assert.ok(m[`after_${id}`] !== null, `${id} has after_${id} marker`);
+    if (id === "call5") {
+      assert.ok(m.yes_end !== null && m.confirm_click !== null, "call5 has yes_end and confirm_click");
+      assert.ok(m.confirm_click - m.yes_end >= GAP_MS, "call5 enforces 3 x T gap");
+    }
+  }
+});
+
+test("X-10 marker tie prevention: waitNextMs advances past the previous marker epoch_ms", async () => {
+  for (const kind of ["snapshot_taken", "hangup", "click", "speak_end", "run_start", "run_end"]) {
+    assert.ok(MARKER_EVENT_KINDS.has(kind), `${kind} is a marker event`);
+  }
+  const firstMs = Date.now();
+  const nextMs = await waitNextMs(firstMs);
+  assert.ok(nextMs > firstMs, `expected ${nextMs} > ${firstMs}`);
+
+  // Fake clock: stays on `firstMs` for 3 ticks, then advances.
+  let ticks = 0;
+  let clock = 1_700_000_000_000;
+  const waited = await waitNextMs(clock, {
+    now: () => clock,
+    sleepFn: async () => { ticks++; if (ticks >= 3) clock += 1; },
+  });
+  assert.equal(ticks, 3);
+  assert.equal(waited, 1_700_000_000_001);
+});
+
+test("worker call log watcher: tails synthetic log for committed calls.log_call and times out when absent", async () => {
+  assert.equal(CALL_LOG_WAIT_MS, 90000);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.log_call", "status": "committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.log_call", "status": "failed"}'), false);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "booking.book", "status": "committed"}'), false);
+
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  // Historical line before the run starts must be ignored.
+  writeFileSync(log, '{"ai_method": "calls.log_call", "status": "committed", "seq": 0}\n');
+
+  let stopped = null;
+  const stopWatcher = createStopWatcher((r) => { stopped = r; });
+  const callLogWatcher = createCallLogWatcher();
+  const tail = createLogTail(log, createMultiWatcher(stopWatcher, callLogWatcher), { intervalMs: 60000 });
+  try {
+    // No committed line appended yet -> times out false.
+    const missing = await waitForCallLog(tail, callLogWatcher, { timeoutMs: 30, pollMs: 5 });
+    assert.equal(missing, false);
+    assert.equal(callLogWatcher.committed, false);
+
+    // Append a committed line asynchronously, as the worker does ~20 s after disconnect.
+    setTimeout(() => {
+      appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.log_call", "status": "committed", "session": "s1"}\n');
+    }, 15);
+    const seen = await waitForCallLog(tail, callLogWatcher, { timeoutMs: 1000, pollMs: 5 });
+    assert.equal(seen, true);
+    assert.equal(callLogWatcher.committed, true);
+    assert.equal(stopped, null);
+  } finally {
+    tail.drain();
+  }
+
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /worker_call_log_written/);
+  assert.match(src, /call log written; safe to stop the worker/);
+  assert.match(src, /call log NOT seen; do not stop the worker yet/);
 });

@@ -20,6 +20,7 @@ import { STOP_RULE_NAMES } from "./stoprules.mjs";
 export class CallCapReached extends Error {}
 
 export const LEDGER_ENV = "ACC_VOICE_CALL_COUNTER";
+export const DEFAULT_CALL_CAP = 8;
 export const CAMPAIGN_ID = "acc-voice-phase1";
 export const FIRST_CALL_ID = "call1";
 export const FAILED_STOP = "FAILED-STOP";
@@ -110,7 +111,7 @@ function writeLedger(path, next) {
 // Reserves one call. Serialised by the lock file. Refuses when a halt marker exists, when any entry is
 // still IN_PROGRESS (another run, or a run that did not finalize), when a FAILED-STOP entry exists, or
 // when the cap is reached. Returns { calls, reservationId }; the reservation is IN_PROGRESS until finalized.
-export function reserveCallRecord(path, callId, cap = 3) {
+export function reserveCallRecord(path, callId, cap = DEFAULT_CALL_CAP) {
   if (!existsSync(path)) throw new Error("call counter file does not exist; refusing to reserve a call");
   if (existsSync(haltPathFor(path))) throw new Error("campaign halted (halt marker present); refusing to reserve a call");
   const release = acquireLock(path);
@@ -140,8 +141,42 @@ export function reserveCallRecord(path, callId, cap = 3) {
   }
 }
 
-export function reserveCall(path, callId, cap = 3) {
+export function reserveCall(path, callId, cap = DEFAULT_CALL_CAP) {
   return reserveCallRecord(path, callId, cap).calls;
+}
+
+// One-way cap upgrade. Raises `cap` to `newCap` without modifying `calls` or `history`, and records the
+// upgrade in `cap_history`. Refuses to lower or keep the same cap, and refuses when halted or locked.
+export function upgradeCap(path, newCap = DEFAULT_CALL_CAP, { reason = null, when = new Date().toISOString() } = {}) {
+  if (!Number.isInteger(newCap) || newCap <= 0) {
+    throw new Error("new cap must be a positive integer; refusing to upgrade");
+  }
+  if (!existsSync(path)) throw new Error("call counter file does not exist; refusing to upgrade");
+  if (existsSync(haltPathFor(path))) throw new Error("campaign halted (halt marker present); refusing to upgrade");
+  const release = acquireLock(path);
+  try {
+    const state = readCounter(path);
+    assertLedgerShape(state);
+    if (!Number.isInteger(state.cap) || state.cap <= 0) {
+      throw new Error("call counter 'cap' must be a positive integer; refusing to upgrade");
+    }
+    if (newCap < state.cap) {
+      throw new Error(`cannot lower call cap from ${state.cap} to ${newCap}; refusing`);
+    }
+    if (newCap === state.cap) {
+      throw new Error(`call cap is already ${state.cap}; refusing no-op upgrade`);
+    }
+    const entry = { from: state.cap, to: newCap, upgraded_at: when, ...(reason ? { reason } : {}) };
+    const next = {
+      ...state,
+      cap: newCap,
+      cap_history: [...(Array.isArray(state.cap_history) ? state.cap_history : []), entry],
+    };
+    writeLedger(path, next);
+    return { previousCap: state.cap, cap: newCap, calls: state.calls };
+  } finally {
+    release();
+  }
 }
 
 // Finalizes ONE reservation, named by its unique reservation id (never by scenario id). status is DONE or
