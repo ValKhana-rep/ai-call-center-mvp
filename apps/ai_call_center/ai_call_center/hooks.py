@@ -28,6 +28,7 @@ after_install = [
 	"ai_call_center.ticket_setup.setup",
 	"ai_call_center.nod_access.apply",
 	"ai_call_center.booking_guard.apply_blind_share_cleanup",
+	"ai_call_center.booking_guard.apply_agent_follow_cleanup",
 ]
 after_migrate = [
 	"ai_call_center.seeding.seed",
@@ -36,7 +37,11 @@ after_migrate = [
 	"ai_call_center.ticket_setup.setup",
 	"ai_call_center.nod_access.apply",
 	"ai_call_center.booking_guard.apply_blind_share_cleanup",
+	"ai_call_center.booking_guard.apply_agent_follow_cleanup",
 ]
+
+# US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
+before_job = ["ai_call_center.booking_guard.before_follow_digest_job"]
 
 scheduler_events = {
 	"daily": ["ai_call_center.seeding.ensure_holiday_list"],
@@ -122,6 +127,31 @@ override_whitelisted_methods = {
 	"frappe.desk.doctype.event.event.get_events": "ai_call_center.desk_guard.get_events",
 	# Helpdesk onboarding endpoint leaks ticket existence / earliest owned ticket via raw get_all.
 	"helpdesk.api.onboarding.get_first_ticket": "ai_call_center.desk_guard.get_first_ticket",
+	# US-E1: print entry points that can render a booking; the legacy WeasyPrint branches bypass before_print.
+	# Must equal ai_call_center.desk_guard.GUARDED (asserted by the test suite).
+	"frappe.www.printview.get_html_and_style": "ai_call_center.desk_guard.get_html_and_style",
+	"frappe.www.printview.get_rendered_raw_commands": "ai_call_center.desk_guard.get_rendered_raw_commands",
+	"frappe.utils.print_format.download_pdf": "ai_call_center.desk_guard.print_download_pdf",
+	"frappe.utils.print_format.download_multi_pdf": "ai_call_center.desk_guard.print_download_multi_pdf",
+	"frappe.utils.print_format.download_multi_pdf_async": (
+		"ai_call_center.desk_guard.print_download_multi_pdf_async"
+	),
+	"frappe.utils.print_format.print_by_server": "ai_call_center.desk_guard.print_by_server",
+	"frappe.utils.print_format_generator.download_pdf": "ai_call_center.desk_guard.generator_download_pdf",
+	"frappe.utils.print_format_generator.render_builder_preview": (
+		"ai_call_center.desk_guard.render_builder_preview"
+	),
+	"frappe.utils.print_format_generator.download_builder_preview_pdf": (
+		"ai_call_center.desk_guard.download_builder_preview_pdf"
+	),
+	"frappe.utils.weasyprint.download_pdf": "ai_call_center.desk_guard.weasyprint_download_pdf",
+	"frappe.utils.weasyprint_legacy.download_pdf": "ai_call_center.desk_guard.legacy_download_pdf",
+	# E1 e-mail gate (booking_guard.refuse_agent_appointment_email): native email.make checks ``email`` through the
+	# share fallback, which a read share satisfies.
+	"frappe.core.doctype.communication.email.make": "ai_call_center.desk_guard.communication_email_make",
+	# E1 follow gate: follow digests e-mail the booking's changes to the follower.
+	"frappe.desk.form.document_follow.follow_document": "ai_call_center.desk_guard.follow_document",
+	"frappe.desk.form.document_follow.update_follow": "ai_call_center.desk_guard.update_follow",
 	# SEC-02d (docs/12 §1.7): native bulk User Permission writes without document events; the
 	# wrappers delegate unchanged, then revoke the affected user's sessions. Must equal
 	# ai_call_center.staff_sessions.WRAPPED.
@@ -284,10 +314,26 @@ doc_events = {
 		"validate": "ai_call_center.booking_guard.appointment_validate",
 		"on_trash": "ai_call_center.booking_guard.appointment_on_trash",
 		"before_rename": "ai_call_center.booking_guard.appointment_before_rename",
+		# US-E1: an Agent-only user may not print a booking (HTML print view, PDF, raw); Frappe's print check accepts read.
+		"before_print": "ai_call_center.booking_guard.appointment_before_print",
 	},
 	"ToDo": {
-		"validate": "ai_call_center.ticket_guard.todo_validate",
-		"on_trash": "ai_call_center.ticket_guard.todo_on_trash",
+		# US-E1: an Agent-only user may not assign a booking, nor change or remove an assignment on one
+		# (refuse_agent_appointment_activity runs after the ticket guard).
+		"validate": [
+			"ai_call_center.ticket_guard.todo_validate",
+			"ai_call_center.booking_guard.refuse_agent_appointment_activity",
+		],
+		"on_trash": [
+			"ai_call_center.ticket_guard.todo_on_trash",
+			"ai_call_center.booking_guard.refuse_agent_appointment_activity",
+		],
+	},
+	# US-E1: an Agent-only user may not comment on a booking, nor edit or delete a comment on one
+	# (add_comment inserts with ignore_permissions).
+	"Comment": {
+		"validate": "ai_call_center.booking_guard.refuse_agent_appointment_activity",
+		"on_trash": "ai_call_center.booking_guard.refuse_agent_appointment_activity",
 	},
 	"Email Queue": {
 		# Both list entries run: PR #22 outbound refusal for AI operations, then the KB-TKT write guard.
@@ -297,6 +343,8 @@ doc_events = {
 		],
 	},
 	"Event": {"before_insert": "ai_call_center.booking_guard.event_before_insert"},
+	# US-E1: no Appointment follow for a user who may not e-mail the booking (auto-follow paths included).
+	"Document Follow": {"on_update": "ai_call_center.booking_guard.document_follow_on_update"},
 	# Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): the share
 	# Frappe's assign_to creates for an assignee without read is refused for Nod-only principals
 	# (supervisors and AI Operations Managers).

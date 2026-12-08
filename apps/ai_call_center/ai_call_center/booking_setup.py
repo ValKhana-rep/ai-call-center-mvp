@@ -9,7 +9,10 @@ other change, for every user including ``Administrator`` (OC-10).
 
 from __future__ import annotations
 
+from typing import Any
+
 import frappe
+import frappe.permissions
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import cint
 
@@ -96,7 +99,86 @@ def seed_booking_pool_enabled() -> bool:
 	return True if value is None else bool(cint(value))
 
 
+# Owner decision 2026-12-08 (Council option B; US-E1 / E2E-12, E2E-40): the Helpdesk ``Agent`` role reads
+# Appointments, read-only. Exactly one Custom DocPerm row on Appointment, permlevel 0, read and report; every other
+# right 0. Business-wide read: not scoped to the ticket's customer (documented limitation; per-customer scoping is
+# post-MVP). booking_guard's booking-blind hooks still deny AI role holders and Nod-only principals.
+AGENT_ROLE = "Agent"
+AGENT_APPOINTMENT_RIGHTS: dict[str, int] = {
+	"read": 1,
+	"write": 0,
+	"create": 0,
+	"delete": 0,
+	"submit": 0,
+	"cancel": 0,
+	"amend": 0,
+	"mask": 0,
+	"report": 1,
+	"export": 0,
+	"import": 0,
+	"share": 0,
+	"print": 0,
+	"email": 0,
+	"select": 0,
+}
+
+
+def _log_removed_agent_rows(rows: list[Any]) -> None:
+	"""Logs the names and the granted rights of the Agent Appointment rows the setup deletes (no other values)."""
+	removed = [
+		{
+			"name": row.name,
+			"permlevel": cint(row.permlevel),
+			"if_owner": cint(row.if_owner),
+			"rights": sorted(right for right in AGENT_APPOINTMENT_RIGHTS if cint(row.get(right))),
+		}
+		for row in rows
+	]
+	frappe.logger("ai_call_center.booking_setup", allow_site=True).info(
+		{"event": "agent_appointment_perm_rows_removed", "removed": removed}
+	)
+
+
+def ensure_agent_appointment_read() -> None:
+	"""Idempotent. ``setup_custom_perms`` first copies the standard Appointment DocPerms (a no-op once the site has
+	Custom DocPerm rows for Appointment), so every existing row of another role (Employee, Sales Manager, Sales User,
+	System Manager, ...) is preserved. For the Agent role on Appointment, the single exact grant (permlevel 0,
+	if_owner 0) is kept and updated to exactly AGENT_APPOINTMENT_RIGHTS (the oldest one, if several), and every other
+	Agent row on Appointment (a duplicate, or one with if_owner 1 that could grant write) is deleted. The removed rows'
+	names and granted rights are logged; no other role's row is ever touched."""
+	frappe.permissions.setup_custom_perms(APPOINTMENT)
+	rows = frappe.get_all(
+		"Custom DocPerm",
+		filters={"parent": APPOINTMENT, "role": AGENT_ROLE},
+		fields=["name", "permlevel", "if_owner", *AGENT_APPOINTMENT_RIGHTS],
+		order_by="creation asc, name asc",
+	)
+	exact = [row for row in rows if cint(row.permlevel) == 0 and cint(row.if_owner) == 0]
+	keep = exact[0].name if exact else None
+	extra = [row for row in rows if row.name != keep]
+	if extra:
+		_log_removed_agent_rows(extra)
+		frappe.db.delete("Custom DocPerm", {"name": ["in", [row.name for row in extra]]})
+	if keep:
+		frappe.db.set_value("Custom DocPerm", keep, AGENT_APPOINTMENT_RIGHTS, update_modified=False)
+	else:
+		frappe.get_doc(
+			{
+				"doctype": "Custom DocPerm",
+				"parent": APPOINTMENT,
+				"parenttype": "DocType",
+				"parentfield": "permissions",
+				"role": AGENT_ROLE,
+				"permlevel": 0,
+				"if_owner": 0,
+				**AGENT_APPOINTMENT_RIGHTS,
+			}
+		).insert(ignore_permissions=True)
+	frappe.clear_cache(doctype=APPOINTMENT)
+
+
 def setup() -> None:
 	"""after_install / after_migrate."""
 	create_custom_fields(custom_fields(), ignore_validate=True)
+	ensure_agent_appointment_read()
 	frappe.db.commit()
