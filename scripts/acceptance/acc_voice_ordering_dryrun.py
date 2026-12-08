@@ -33,7 +33,16 @@ EXPECT: dict[str, list[str]] = {
     "call3": ["call_logs=AI-CALL-1"],
 }
 
-SERIES_MODES = ("series-gap", "series-missing", "series-stale", "series-run-id-mismatch")
+SITE = "acc-dryrun"  # the made-up read-back site; every record and counter file names it
+SERIES_MODES = (
+    "series-gap",
+    "series-missing",
+    "series-stale",
+    "series-run-id-mismatch",
+    "series-pre-late",
+    "series-post-early",
+    "series-other-site",
+)
 CALL2_MODES = (
     "pass",
     "clock-missing",
@@ -43,6 +52,8 @@ CALL2_MODES = (
     "gap-short",
     "anchor-before-click",
     "anchor-in-band-harness",
+    "anchor-missing",
+    "anchor-unstamped",
     "confirmed-not-consumed",
     "operation-session-mismatch",
     "operation-target-mismatch",
@@ -138,6 +149,7 @@ def _empty_post(taken_at: datetime) -> dict[str, Any]:
     return {
         "label": "post-hangup",
         "run_id": RUN_ID,
+        "site": SITE,
         "counts": counts,
         "names": names,
         "records": records,
@@ -161,6 +173,7 @@ def _pre(taken_at: datetime) -> dict[str, Any]:
     return {
         "label": "pre-run",
         "run_id": RUN_ID,
+        "site": SITE,
         "counts": counts,
         "names": {key: [] for key in rec.COUNTED},
         "contact": "synthetic",
@@ -263,18 +276,21 @@ def build(
             status, confirmed_at = "pending", None
         if mode == "malformed-confirmed-at":
             confirmed_at = "not-a-date"
-        records["AI Confirmation"].append(
-            {
-                "name": "AIC-0001",
-                "creation": _site(RUN_START + timedelta(seconds=30)),
-                "modified": _site(anchor),
-                "status": status,
-                "session": "SESS-1",
-                "confirmed_at": confirmed_at,
-                "consumed_at": _site(anchor) if consumed and status == "consumed" else None,
-                "consumed_by_operation": "OP-1" if consumed and status == "consumed" else None,
-            }
-        )
+        if mode == "anchor-unstamped":
+            confirmed_at = None  # consumed, but the server never stamped confirmed_at
+        if mode != "anchor-missing":
+            records["AI Confirmation"].append(
+                {
+                    "name": "AIC-0001",
+                    "creation": _site(RUN_START + timedelta(seconds=30)),
+                    "modified": _site(anchor),
+                    "status": status,
+                    "session": "SESS-1",
+                    "confirmed_at": confirmed_at,
+                    "consumed_at": _site(anchor) if consumed and status == "consumed" else None,
+                    "consumed_by_operation": "OP-1" if consumed and status == "consumed" else None,
+                }
+            )
         records["AI Operation"].append(
             {
                 "name": "OP-1",
@@ -390,7 +406,11 @@ def build(
 
 
 def build_series(
-    call: str, mode: str, pre: dict[str, Any] | None, post: dict[str, Any] | None
+    call: str,
+    mode: str,
+    pre: dict[str, Any] | None,
+    post: dict[str, Any] | None,
+    capture: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """The series counter files for a case (X-10 item 6). None: the file is absent.
 
@@ -402,6 +422,11 @@ def build_series(
     if mode == "series-missing" or pre is None:
         return None, None
     run_id = "some-other-run" if mode == "series-run-id-mismatch" else RUN_ID
+    # The call's hangup on the server clock: the capture's harness marker plus the synthetic offset.
+    hangup_server: datetime | None = None
+    if capture is not None:
+        hangup_ms = float(capture["markers"]["hangup"]) + SYNTHETIC_OFFSET_MS
+        hangup_server = datetime.fromtimestamp(hangup_ms / 1000, tz=UTC)
     created: dict[str, int] = dict.fromkeys(rec.SERIES_KEYS, 0)
     counters_post: dict[str, int] = {}
     if post is not None:
@@ -410,23 +435,30 @@ def build_series(
         counters_post = {k: v for k, v in created.items() if v}
     if mode == "series-gap":
         counters_post[""] = counters_post.get("", 0) + 1
+    pre_taken = datetime.fromisoformat(pre["taken_at"])
+    if mode == "series-pre-late":
+        # One second before the hangup: after the run started, so it must not bracket the window.
+        pre_taken = hangup_server - timedelta(seconds=1) if hangup_server else pre_taken
     series_pre = {
         "label": "pre-run",
         "run_id": run_id,
-        "site": "dryrun",
+        "site": SITE,
         "keys": list(rec.SERIES_KEYS),
         "series": {},
-        "taken_at": pre["taken_at"],
+        "taken_at": _utc_iso(pre_taken),
     }
     if post is None:
         return series_pre, None
     post_taken = datetime.fromisoformat(post["taken_at"])
     if mode == "series-stale":
         post_taken += timedelta(seconds=600)
+    if mode == "series-post-early" and hangup_server is not None:
+        # Twenty seconds before the hangup: beyond the band, so it does not bracket the call.
+        post_taken = hangup_server - timedelta(seconds=20)
     series_post = {
         "label": "post-hangup",
         "run_id": run_id,
-        "site": "dryrun",
+        "site": "other-site" if mode == "series-other-site" else SITE,
         "keys": list(rec.SERIES_KEYS),
         "series": counters_post,
         "taken_at": _utc_iso(post_taken),
@@ -472,7 +504,7 @@ def run(out: Path) -> list[dict[str, Any]]:
     for call, modes in (("call2", CALL2_MODES), ("call3", CALL3_MODES)):
         for mode in modes:
             capture, pre, post = build(call, mode)
-            series_pre, series_post = build_series(call, mode, pre, post)
+            series_pre, series_post = build_series(call, mode, pre, post, capture)
             folder = out / f"{call}-{mode}"
             _write(
                 folder,

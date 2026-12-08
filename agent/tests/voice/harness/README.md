@@ -254,8 +254,8 @@ evidence; the Hub checks it.
    `records-ordering.json` and `records-check-call.json`. It exits 0 only for PASS; exit 4 is PASS without an attributed
    name and does not count.
 4. `ordering --run-dir <run> --call call2|call3 --run-id <id>` runs the proof alone (pure: no site, no key).
-5. `ordering-dry-run --out <folder>` runs 48 synthetic cases through `check-call --dry-run` (call 2: 31, call 3: 17; pass
-   and every fail mode, including the four series-counter cases). Each must give its expected status and exit code.
+5. `ordering-dry-run --out <folder>` runs 56 synthetic cases through `check-call --dry-run` (call 2: 36, call 3: 20; pass
+   and every fail mode, including the seven series-counter cases). Each must give its expected status and exit code.
 
 **Clock (recomputed by the checker).** The checker rebuilds each sample's offset, round trip and uncertainty from the raw
 evidence: `t_send_ms`, `t_recv_ms` and `date_header`. It never reads the harness's own `offset_ms`. A Date header that is
@@ -273,7 +273,8 @@ are offset-corrected and must clear the band to count.
   strictly increase (call 2: run start, yes, Confirm click, step 13, hangup, run end; call 3: run start, step 19,
   hangup, run end); the capture, pre-run and post-hangup all carry the run id; the pre-run snapshot is not after the run
   started, and the post-hangup timeline is not before the hangup (beyond the band); pre-run before post-hangup.
-- Call 2: the gap is at least 9 s; at most one anchor; the anchor is consumed, has a consumed time and is consumed by an
+- Call 2: the gap is at least 9 s; exactly one anchor, with no harness-clock fallback (no anchor, or an unstamped
+  confirmed or consumed row in the window, FAILS); the anchor is consumed, has a consumed time and is consumed by an
   operation of the same session that targets this Appointment; the anchor is after the spoken yes by more than the
   band; the anchor is not before the Confirm click beyond the band; step 13 is after the anchor; exactly one
   Appointment, one Event (linked by `calendar_event`) and one TP Call Log are created in the window; none is created
@@ -288,17 +289,20 @@ are offset-corrected and must clear the band to count.
 
 **Limits (stated, not hidden):**
 
-- The harness-only path (no server anchor) can pass only when a booking lands more than T after the click.
-  A booking written in the Confirm request lands within a second of it, so without the server anchor a normal
-  booking fails. A PASS in practice needs the `AI Confirmation.confirmed_at` anchor.
+- There is no harness-only path for call 2 (round 4). A booking written in the Confirm request lands within a second of
+  the click, so it cannot prove the order; without the `AI Confirmation.confirmed_at` server anchor the call FAILS, even
+  when the booking lands more than T after the click.
 - The proof shows the order of server-side writes. It does not show what the agent said or that the on-screen
   Confirm was pressed; the audio and screenshots keep those (E2E-15, R-1 review).
 - Reading Deleted Document needs read on that doctype for the read-back user. If a role change revokes it,
   reissue the key to the Hub file (SEC-02d); a check that cannot read the Deleted Document list fails.
-- A permanent delete without a Deleted Document row is detected for the series-backed doctypes (Appointment, HD Ticket,
+- A permanent delete without a Deleted Document row is detected for series-backed doctypes (Appointment, HD Ticket,
   Event) by the `tabSeries` counter check (RECORD-CHECKS-AND-CLEANUP.md, section 2.4), read by a Hub-side read-only
-  `series-snapshot`. It is NOT detected for hash, field and autoincrement doctypes (AI Confirmation, AI Handoff Grant,
-  AI Verification Challenge, TP Call Log): those rely on the Deleted Document row alone (residual).
+  `series-snapshot`. **Known residual (round 4, not closed):** a permanent `delete_doc` of the NEWEST HD Ticket or Event
+  rewinds the counter (Frappe reverts it) and passes the check; the mitigation (AI principals hold no delete right) is a
+  claim to verify, and a human delete in the window is not covered. The check is NOT applied to hash, field and
+  autoincrement doctypes (AI Confirmation, AI Handoff Grant, AI Verification Challenge, TP Call Log): those rely on the
+  Deleted Document row alone (residual).
 - L4: the Hub must confirm that `ACC_SITE_CLOCK_URL`'s Date header reflects the Hub clock, not an edge proxy, before
   any live call.
 - Clock samples use the site's `Date` header (whole seconds). Their uncertainty (up to about half a second

@@ -413,6 +413,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         return EXIT_FAIL
     data = {
         "label": args.label,
+        "site": settings.site,
         "counts": snap["counts"],
         "names": snap["names"],
         "contact": "synthetic",
@@ -1003,6 +1004,7 @@ def cmd_timeline(args: argparse.Namespace) -> int:
     data = {
         "label": args.label,
         "run_id": args.run_id,
+        "site": settings.site,
         "counts": snap["counts"],
         "names": snap["names"],
         "records": timeline["records"],
@@ -1191,21 +1193,38 @@ def evaluate_ordering(
             gap >= ORDERING_MIN_GAP_MS,
             f"gap {round(gap)} ms",
         )
-        in_window = []
+        # Round 4 (X-10): call 2 has NO harness-clock fallback. The server anchor is exactly one
+        # AI Confirmation in the window, confirmed or consumed, with confirmed_at set. A missing
+        # or unstamped anchor FAILS the call. Without the server anchor a booking written in the
+        # Confirm request lands inside the band of the click and cannot prove the order.
+        in_window: list[dict[str, Any]] = []
+        unstamped: list[dict[str, Any]] = []
         for r in recs.get("AI Confirmation", []):
-            if r.get("status") in CONFIRMED_STATUSES:
-                at = _site_or_none(r.get("confirmed_at"))
-                if at is not None and window_start <= at <= window_end:
-                    in_window.append(r)
-        if (
-            rule(
-                "confirmation anchor: at most one confirmed or consumed AI Confirmation in window",
-                len(in_window) <= 1,
-                f"{len(in_window)} found",
-            )
-            and len(in_window) == 1
-        ):
-            anchor_row = in_window[0]
+            if r.get("status") not in CONFIRMED_STATUSES:
+                continue
+            at = _site_or_none(r.get("confirmed_at"))
+            if at is not None and window_start <= at <= window_end:
+                in_window.append(r)
+            elif r.get("confirmed_at") is None:
+                created_at = _site_or_none(r.get("creation"))
+                if created_at is not None and window_start <= created_at <= window_end:
+                    unstamped.append(r)
+        anchor_found = rule(
+            "confirmation anchor: exactly one confirmed or consumed AI Confirmation in window, "
+            "stamped with confirmed_at",
+            len(in_window) == 1,
+            f"{len(in_window)} found",
+        )
+        rule(
+            "every confirmed or consumed AI Confirmation in window carries confirmed_at",
+            not unstamped,
+            f"{len(unstamped)} without confirmed_at",
+        )
+        anchor_row = in_window[0] if anchor_found else None
+        anchor_op = None
+        anchor_ms = None
+        method = "none"
+        if anchor_row is not None:
             method = "server"
             anchor_ms = _site_ms(anchor_row["confirmed_at"])
             consumed_by = anchor_row.get("consumed_by_operation")
@@ -1230,24 +1249,21 @@ def evaluate_ordering(
                 and op.get("session_id") == anchor_row.get("session"),
             )
             anchor_op = op
-        if anchor_ms is None:
-            anchor_ms = click_s
-        yes_s = to_server(m["yes_end"])
-        rule(
-            "confirmation is after the spoken yes by more than the band",
-            order_of(anchor_ms, yes_s, same_clock=False, band_ms=band) == "after",
-            f"anchor via {method}",
-        )
-        rule(
-            "confirmation is not before the Confirm click (beyond the band)",
-            anchor_ms - click_s >= -band,
-            f"anchor via {method}",
-        )
-        after13_s = to_server(m["after_step13"])
-        rule(
-            "step 13 snapshot is after the confirmation (beyond the band)",
-            order_of(after13_s, anchor_ms, same_clock=False, band_ms=band) == "after",
-        )
+            rule(
+                "confirmation is after the spoken yes by more than the band",
+                order_of(anchor_ms, yes_s, same_clock=False, band_ms=band) == "after",
+                "server anchor",
+            )
+            rule(
+                "confirmation is not before the Confirm click (beyond the band)",
+                anchor_ms - click_s >= -band,
+                "server anchor",
+            )
+            after13_s = to_server(m["after_step13"])
+            rule(
+                "step 13 snapshot is after the confirmation (beyond the band)",
+                order_of(after13_s, anchor_ms, same_clock=False, band_ms=band) == "after",
+            )
         appts = created("Appointment")
         events_ = created("Event")
         logs = created("TP Call Log")
@@ -1262,18 +1278,21 @@ def evaluate_ordering(
         rule(
             "exactly 1 TP Call Log created in the call window", len(logs) == 1, f"{len(logs)} found"
         )
-        same_clock = method == "server"
         for appt in appts:
-            rel = order_of(
-                _site_ms(appt["creation"]), anchor_ms, same_clock=same_clock, band_ms=band
-            )
-            ok = rel in ("after", "same") if same_clock else rel == "after"
+            if anchor_ms is None:
+                rule(
+                    "Appointment created after the confirmation (none before it)",
+                    False,
+                    "no server anchor",
+                )
+                continue
+            rel = order_of(_site_ms(appt["creation"]), anchor_ms, same_clock=True, band_ms=band)
             rule(
                 "Appointment created after the confirmation (none before it)",
-                ok,
-                f"{rel} ({method})",
+                rel in ("after", "same"),
+                f"{rel} (server)",
             )
-            if same_clock and anchor_op is not None and anchor_row is not None:
+            if anchor_op is not None and anchor_row is not None:
                 consumed_at = _site_or_none(anchor_row.get("consumed_at"))
                 rule(
                     "the consumed_at time is not after the Appointment creation",
@@ -1285,9 +1304,19 @@ def evaluate_ordering(
                     and anchor_op.get("target_name") == appt["name"],
                 )
         for ev in events_:
-            rel = order_of(_site_ms(ev["creation"]), anchor_ms, same_clock=same_clock, band_ms=band)
-            ok = rel in ("after", "same") if same_clock else rel == "after"
-            rule("Event created after the confirmation (none before it)", ok, f"{rel} ({method})")
+            if anchor_ms is None:
+                rule(
+                    "Event created after the confirmation (none before it)",
+                    False,
+                    "no server anchor",
+                )
+                continue
+            rel = order_of(_site_ms(ev["creation"]), anchor_ms, same_clock=True, band_ms=band)
+            rule(
+                "Event created after the confirmation (none before it)",
+                rel in ("after", "same"),
+                f"{rel} (server)",
+            )
         linked = (
             len(appts) == 1
             and len(events_) == 1
@@ -1328,6 +1357,8 @@ def evaluate_ordering(
             "clock": summary,
             "anchor": method,
             "window": {"start_server_ms": window_start, "end_server_ms": window_end},
+            # The call window on the server clock, for the series bracket (evaluate_series).
+            "window_server_ms": {"run_start": run_start_s, "hangup": hangup_s, "band": band},
         }
     )
     return report
@@ -1387,6 +1418,20 @@ def cmd_ordering(args: argparse.Namespace) -> int:
 # Doctypes with a hash, field or autoincrement name have no counter and stay on the Deleted Document
 # check (residual, documented in the runbook). The key is verified on the Hub by the first
 # series-snapshot; a wrong key makes the sums disagree and fails closed.
+# Other doctypes that number from "" (for example Auto Repeat format:AUT-AR-{#####} and Automation
+# Flow format:AUTO-{#####}) also move key "". A failure on "" can come from them: the check fails
+# closed, and operators check those doctypes before diagnosing the Appointment or HD Ticket counter.
+#
+# RESIDUAL, NOT CLOSED (round 4). Frappe's delete_doc calls update_naming_series ->
+# revert_series_if_last before the row is removed, with or without delete_permanently
+# (delete_doc.py:195, :250-256; naming.py:426-478). That lowers the counter when the deleted
+# name is the LAST number issued for its key. So a permanent delete_doc of the NEWEST HD Ticket
+# (key "") or Event (key "EV") during the call window leaves the counter where it was and writes
+# no Deleted Document row: this check PASSES on it. Still caught: a non-last delete_doc delete,
+# a raw-SQL delete (no update_naming_series) and an Appointment delete (its format: autoname is
+# never reverted). Mitigation, a claim to verify: AI principals hold no delete permission
+# (docs/12 section 2; scripts/acceptance/README.md). It does not cover a human delete in the
+# window. Pinned by test_residual_newest_hd_ticket_deleted_by_delete_doc_passes_series.
 SERIES_FILES: dict[str, str] = {
     "pre-run": "series-pre-run.json",
     "post-hangup": "series-post-hangup.json",
@@ -1466,6 +1511,8 @@ def _series_problem(series: Any, label: str, expect_run_id: str | None) -> str |
         return "label does not match the file it was read as"
     if expect_run_id is None or series.get("run_id") != expect_run_id:
         return "not bound to the expected run"
+    if not isinstance(series.get("site"), str) or not series["site"]:
+        return "site missing"
     counters = series.get("series")
     if not isinstance(counters, dict) or not all(
         k in SERIES_KEYS and isinstance(v, int) and not isinstance(v, bool) and v >= 0
@@ -1487,10 +1534,28 @@ def _gap_ms(a: Any, b: Any) -> float | None:
 
 
 def evaluate_series(
-    series_pre: Any, series_post: Any, pre: Any, post: Any, *, expect_run_id: str | None
+    series_pre: Any,
+    series_post: Any,
+    pre: Any,
+    post: Any,
+    *,
+    expect_run_id: str | None,
+    bracket: tuple[float, float, float] | None = None,
 ) -> dict[str, Any]:
     """X-10 item 6: for each series key, post - pre must equal the in-window names that key numbers.
-    Missing, unbound or malformed series files FAIL. Pure: no I/O."""
+
+    Missing, unbound, malformed, unbracketed or other-site series files FAIL. ``bracket`` is
+    (run start, hangup, band) on the server clock, from the ordering proof: the pre-run counter
+    must not be taken after the run started and the post-hangup counter not before the hangup,
+    each beyond the band. Without a bracket the window cannot be proved and the check FAILS.
+    Pure: no I/O.
+
+    KNOWN RESIDUAL (not a guarantee): Frappe's delete_doc reverts a counter when the deleted name is
+    the last one it issued (revert_series_if_last), even for a permanent delete. A permanent
+    delete_doc of the NEWEST HD Ticket or Event in the window therefore leaves the counter where it
+    was, and this check PASSES on the surviving names. Appointment (format: autoname), non-last
+    deletes and raw-SQL deletes are not reverted and are caught. See RECORD-CHECKS-AND-CLEANUP.md
+    section 2.3 (item 6) and section 2.4."""
     rules: list[dict[str, Any]] = []
 
     def rule(name: str, ok: object, detail: str = "") -> bool:
@@ -1511,6 +1576,42 @@ def evaluate_series(
     rule("pre-run and post-hangup snapshots usable for the series check", snaps_ok)
     if not all(r["ok"] for r in rules):
         return {"status": "FAIL", "rules": rules}
+
+    # Site binding (round 4): both counter files name one site, and that site is the one the record
+    # readback used. A counter read from another site cannot be compared with these records.
+    rule(
+        "series pre-run and post-hangup name the same site",
+        series_pre.get("site") == series_post.get("site"),
+    )
+    sites = [series_pre.get("site"), series_post.get("site"), pre.get("site"), post.get("site")]
+    rule(
+        "series files and record snapshots name the same read-back site",
+        all(isinstance(s, str) and s for s in sites) and len(set(sites)) == 1,
+        "a snapshot carries no site" if any(s is None for s in sites) else "",
+    )
+
+    # Bracket (round 4): the counter snapshots must bracket the call window, not just sit near the
+    # record snapshots (300 s, below). Same server-clock tolerance as the record snapshots.
+    if bracket is None:
+        rule(
+            "call window is known from the ordering proof (series bracket)",
+            False,
+            "ordering prerequisites failed",
+        )
+    else:
+        run_start_s, hangup_s, band = bracket
+        pre_series_ms = utc_text_to_ms(series_pre["taken_at"])
+        post_series_ms = utc_text_to_ms(series_post["taken_at"])
+        rule(
+            "series pre-run is not after the run started (beyond the band)",
+            pre_series_ms - run_start_s <= band,
+            f"{round(pre_series_ms - run_start_s)} ms",
+        )
+        rule(
+            "series post-hangup is not before the hangup (beyond the band)",
+            hangup_s - post_series_ms <= band,
+            f"{round(hangup_s - post_series_ms)} ms",
+        )
 
     pre_gap = _gap_ms(series_pre["taken_at"], pre["taken_at"])
     post_gap = _gap_ms(series_post["taken_at"], post["taken_at"])
@@ -1620,7 +1721,13 @@ def evaluate_check_call(
             )
             results.append({"rule": f"{label} contact<=total appointments", "ok": consistent})
             fail = fail or not consistent
-    series = evaluate_series(series_pre, series_post, pre, post, expect_run_id=expect_run_id)
+    bracket: tuple[float, float, float] | None = None
+    window = ordering.get("window_server_ms")
+    if isinstance(window, dict):
+        bracket = (float(window["run_start"]), float(window["hangup"]), float(window["band"]))
+    series = evaluate_series(
+        series_pre, series_post, pre, post, expect_run_id=expect_run_id, bracket=bracket
+    )
     fail = fail or series["status"] != "PASS"
     status = "FAIL" if fail else ("PASS-UNATTRIBUTED" if unattributed else "PASS")
     return {

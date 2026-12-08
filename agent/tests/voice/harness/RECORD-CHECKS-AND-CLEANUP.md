@@ -221,19 +221,21 @@ What the ordering proof checks (`acc_voice_records.py`, `evaluate_ordering`):
   unparseable Date header fails; a round trip above 1 s fails; a start-to-end drift above 3 s fails. The comparison band
   is max(3 s, worst uncertainty + drift), and no sample is averaged to narrow it. A harness-against-server comparison
   inside the band is INCONCLUSIVE, and that counts as FAIL.
-- Call 2: exactly one AI Confirmation was confirmed or consumed in the window, and it is consumed by an AI Operation of
-  the same session that targets this Appointment. The yes-to-click gap is at least 9 s. The anchor is more than the band
-  after the spoken yes, and not before the Confirm click beyond the band. consumed_at is not after the Appointment
-  creation. Exactly one Appointment, one Event (linked) and one TP Call Log are created in the window.
+- Call 2: exactly one AI Confirmation confirmed or consumed in the window, with `confirmed_at` set, is the server anchor.
+  There is **no harness-clock fallback** (round 4): no anchor, or an unstamped confirmed or consumed row in the window,
+  FAILS the call. The anchor is consumed by an AI Operation of the same session that targets this Appointment. The
+  yes-to-click gap is at least 9 s. The anchor is more than the band after the spoken yes, and not before the Confirm
+  click beyond the band. consumed_at is not after the Appointment creation. Exactly one Appointment, one Event (linked)
+  and one TP Call Log are created in the window.
 - Call 3: nothing in Appointment, Event, AI Confirmation or AI Handoff Grant is created in the window; exactly one TP
   Call Log is created.
 - The rows new since the pre-run snapshot are exactly the rows created in the window (names compared, not only counts).
   No Deleted Document for a counted doctype is in the window. Malformed creation or confirmation times fail.
 - The pre-run snapshot is not after the run started, and the post-hangup timeline is not before the hangup (beyond the
-  band).
+  band). The series counter snapshots (section 2.4) are bracketed the same way, and all four snapshots name one site.
 
 Before any live call, the checker and the capture are dry-run without a site:
-`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` (40 cases: each case runs the real
+`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` (56 cases: 36 for call 2 and 20 for call 3; each case runs the real
 `check-call` command and must match its expected status and exit code) and
 `node ordering-dry-run.mjs scenarios\call2.yaml` (harness capture, no browser).
 
@@ -241,10 +243,13 @@ Still required before a live call 2 or 3 (not solved by the checker; listed so t
 
 - **L4, Hub clock.** The Hub must verify that `ACC_SITE_CLOCK_URL`'s Date header reflects the Hub clock, not an edge
   proxy's, before the live calls.
-- **Permanent delete without a tombstone (X-10 item 6).** Closed for the series-backed doctypes (Appointment, HD Ticket,
-  Event) by the counter check in section 2.4. **Residual, not closed:** hash, field and autoincrement doctypes (AI
-  Confirmation, AI Handoff Grant, AI Verification Challenge, TP Call Log) have no counter; a permanent delete of one is
-  caught only by a Deleted Document row (section 2.4, residual).
+- **Permanent delete without a tombstone (X-10 item 6). Partly closed, NOT closed.** The counter check in section 2.4
+  catches an Appointment delete, a non-last `delete_doc` delete of an HD Ticket or Event, and a raw-SQL delete.
+  **Residual, not closed:** (i) a `delete_doc` permanent delete of the NEWEST HD Ticket or Event during the window rewinds
+  its counter (Frappe reverts it), writes no Deleted Document row and so PASSES the counter check (section 2.4, residual;
+  pinned by a test). The mitigation is that AI principals hold no delete permission (a claim to verify; a human delete in
+  the window is not covered). (ii) Hash, field and autoincrement doctypes (AI Confirmation, AI Handoff Grant, AI
+  Verification Challenge, TP Call Log) have no counter; a permanent delete of one is caught only by a Deleted Document row.
 - **Deleted Document read permission.** Reading Deleted Document needs the read-back user's read permission on that
   doctype (SEC-02d). Without it the check fails closed.
 
@@ -262,8 +267,8 @@ parses a dotted series in one pass.
 | Doctype (counted) | Autoname (source file) | Counter key (`tabSeries.name`) | Series-backed | Permanent delete detected by |
 |---|---|---|---|---|
 | Appointment | `format:APMT-{customer_name}-{####}` (erpnext `crm/doctype/appointment/appointment.json`) | `""` (the `{####}` part is parsed alone) | yes | series check |
-| HD Ticket | `.####` (helpdesk `hd_ticket.json`) | `""`, **shared** with Appointment | yes | series check |
-| Event | `EV.#####` (frappe `desk/doctype/event/event.json`) | `"EV"` | yes | series check |
+| HD Ticket | `.####` (helpdesk `hd_ticket.json`) | `""`, **shared** with Appointment | yes | series check, except the newest one deleted by `delete_doc` (residual) |
+| Event | `EV.#####` (frappe `desk/doctype/event/event.json`) | `"EV"` | yes | series check, except the newest one deleted by `delete_doc` (residual) |
 | TP Call Log | `field:id` (telephony `tp_call_log.json`); name `AI-CALL-<session>` | none | no | Deleted Document only (residual) |
 | AI Confirmation, AI Handoff Grant, AI Verification Challenge | `hash` (`apps/ai_call_center/.../doctype/*.json`) | none | no | Deleted Document only (residual) |
 
@@ -289,11 +294,16 @@ or malformed files FAIL. A created name that does not match its doctype's series
 |---|---|
 | series pre-run and post-hangup: present, bound to `ACC_VOICE_RUN_ID`, well formed | a file is missing (`file missing or unreadable`), its run id differs, or its counters are malformed |
 | series snapshots within 300 s of the pre-run snapshot and the timeline; pre-run before post-hangup | a file was taken earlier or later than its pair allows |
+| series snapshots bracket the call (server clock, beyond the band): pre-run not after the run started, post-hangup not before the hangup | a counter snapshot was taken after the run started, or before the hangup. This is what the 300 s rule cannot see. |
+| one site: both counter files, and both record snapshots, name the same site (`ACC_SITE`, the read-back site) | the counter files name different sites, or a record snapshot has no site (retake snapshots made before this change) |
 | created names follow the series pattern (Appointment `APMT-<name>-####`, HD Ticket digits, Event `EV#####`) | a name the counter could not have produced |
 | `counter ''` (Appointment, HD Ticket): delta equals the names it numbers | any gap (a number taken and not kept) or an unexplained number |
 | `counter 'EV'` (Event): delta equals the names it numbers | any gap |
 
-A gap in the window therefore FAILS the call with the counter rule, and nothing else is needed to see it.
+A gap in the window therefore FAILS the call with the counter rule, and nothing else is needed to see it. The record
+snapshots (`pre-run.json`, `post-hangup.json`) now carry `site` (`ACC_SITE`). A snapshot taken before this change has no
+site and the check fails closed: retake the pre-run snapshot and the timeline. `--site` in `series-snapshot` must equal
+`ACC_SITE` in the read-back env file, or the check FAILS.
 
 ### Hub commands (read-only; run ON THE HUB from the repository root)
 
@@ -318,16 +328,21 @@ Keep both series files in the bundle beside `records-check-call.json`. Only `che
 
 ### Dry run (no site, no network)
 
-`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` runs 48 synthetic cases through
-`check-call --dry-run`: 31 for call 2 and 17 for call 3. The pass case of each call must PASS; every other case must
-FAIL with exit 1. The four series cases (`series-gap`, `series-missing`, `series-stale`, `series-run-id-mismatch`)
-exercise the new rules: `series-gap` adds one to the `''` counter (a number taken, no row) and FAILS on that counter
-rule alone; `series-missing` removes both series files and FAILS on `file missing or unreadable`; `series-stale`
-moves the post-hangup file 600 s away from the timeline; `series-run-id-mismatch` binds the files to another run.
+`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` runs 56 synthetic cases through
+`check-call --dry-run`: 36 for call 2 and 20 for call 3. The pass case of each call must PASS; every other case must
+FAIL with exit 1. Seven series cases run for each call: `series-gap` adds one to the `''` counter (a number taken, no
+row) and FAILS on that counter rule alone; `series-missing` removes both series files and FAILS on `file missing or
+unreadable`; `series-stale` moves the post-hangup file 600 s away from the timeline; `series-run-id-mismatch` binds the
+files to another run; `series-pre-late` takes the pre-run counter one second before the hangup (passes the 300 s pairing,
+FAILS the bracket); `series-post-early` takes the post-hangup counter 20 s before the hangup (FAILS the bracket);
+`series-other-site` names another site in the post-hangup file (FAILS the site binding). Two call 2 cases pin the
+anchor: `anchor-missing` (no AI Confirmation) and `anchor-unstamped` (consumed, no `confirmed_at`) both FAIL, with no
+click fallback.
 
 Tests: `tests/test_acceptance_voice_ordering.py` (run it with the repository's `uv run pytest`, or with the venv
 `python -m pytest tests/test_acceptance_voice_ordering.py`) covers the same fixtures, a created name outside its series
-pattern, the strict parser for `tabSeries` rows, the read-only SQL, and a fail-closed `series-snapshot` with no file.
+pattern, the strict parser for `tabSeries` rows, the read-only SQL, a fail-closed `series-snapshot` with no file, the
+bracket and site rules, and the residual below (a PASS, pinned on purpose).
 
 ### Residual, stated
 
@@ -338,6 +353,22 @@ pattern, the strict parser for `tabSeries` rows, the read-only SQL, and a fail-c
   is visible; which of the two left it is not, and the name lists identify it.
 - If the Hub shows a different key than the source reading, the sums disagree and the check FAILS. That is the
   intended failure mode. Fixing the key is a code change through review, not a runbook edit.
+- **Newest HD Ticket or Event, permanent `delete_doc` (round 4, KNOWN RESIDUAL, NOT CLOSED).** Frappe's `delete_doc`
+  calls `update_naming_series` -> `revert_series_if_last` even when `delete_permanently` is set
+  (`frappe/model/delete_doc.py:195`, `:250-256`; `frappe/model/naming.py:426-478`). When the deleted name is the last
+  one issued for its key, the counter goes back. The window then shows no movement and no Deleted Document row is
+  written, so the check PASSES although a record was created and deleted in the window. It is pinned by
+  `test_residual_newest_hd_ticket_deleted_by_delete_doc_passes_series`: a PASS, not a guarantee. The check still catches
+  a non-last `delete_doc` delete (the counter stays moved), a raw-SQL delete (no `update_naming_series`), and an
+  Appointment delete (its `format:` autoname is never reverted). **Mitigation (a claim to verify):** AI principals hold
+  no delete right: `docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md` section 2 (the `has_permission` hook denies AI principals
+  every permission type), `scripts/acceptance/README.md` ("Records these scripts leave behind"), and
+  `scripts/acceptance/acc_outage.py` (AI principals cannot delete tickets). **Not covered:** a staff or Administrator
+  permanent delete of the newest HD Ticket or Event during a call window. Whether to close that case is not decided here.
+- **Other doctypes that number from `""`.** A failure on the `''` counter can come from another doctype that numbers from
+  `""` by the same parsing rule as Appointment, for example Auto Repeat (`format:AUT-AR-{#####}`) or Automation Flow
+  (`format:AUTO-{#####}`). The check fails closed. Before diagnosing an Appointment or HD Ticket gap, check the `tabSeries`
+  rows and the creations of those doctypes in the window.
 
 ## 3. Expected checks the harness cannot make (listed so they are not assumed)
 

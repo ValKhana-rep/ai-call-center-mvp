@@ -295,7 +295,9 @@ def _stub_main(monkeypatch: pytest.MonkeyPatch, site: FakeSite) -> None:
         def __getattr__(self, name: str) -> Any:
             return getattr(site, name)
 
-    settings = SimpleNamespace(base_url="http://127.0.0.1:1", credential=lambda role: READBACK)
+    settings = SimpleNamespace(
+        base_url="http://127.0.0.1:1", site="acc-demo", credential=lambda role: READBACK
+    )
     monkeypatch.setattr(acc_voice_records, "load_settings", lambda *a, **k: settings)
     monkeypatch.setattr(acc_voice_records, "AcceptanceClient", Stub)
     monkeypatch.setenv("ACC_RECEPTIONIST_USER", RECEPTIONIST_USER)
@@ -431,7 +433,9 @@ def test_postcheck_fails_closed_when_site_unreachable(
         def get_message(self, method: str, params: Any, principal: Credential) -> object:
             raise RuntimeError("read could not reach the site")
 
-    settings = SimpleNamespace(base_url="http://127.0.0.1:1", credential=lambda role: READBACK)
+    settings = SimpleNamespace(
+        base_url="http://127.0.0.1:1", site="acc-demo", credential=lambda role: READBACK
+    )
     monkeypatch.setattr(acc_voice_records, "load_settings", lambda *a, **k: settings)
     monkeypatch.setattr(acc_voice_records, "AcceptanceClient", Unreachable)
     monkeypatch.setenv("ACC_RECEPTIONIST_USER", RECEPTIONIST_USER)
