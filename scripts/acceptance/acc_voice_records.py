@@ -642,7 +642,7 @@ def resolve_session(client: CountClient, principal: Credential, room: str) -> di
             for a in appointments
         ):
             raise RuntimeError("appointment listing returned an unexpected shape")
-        calendar_events = {a["name"]: a["calendar_event"] or None for a in appointments}
+        calendar_events = {a["name"]: a.get("calendar_event") or None for a in appointments}
     operations = []
     for r in rows:
         linked = None
