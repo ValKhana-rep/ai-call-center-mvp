@@ -8,7 +8,7 @@ Administrator - is refused by the role allow-list). A caller that natively reads
 HD Ticket fields (a working Helpdesk role, see ``nod_access``) is refused: its key would expose those
 fields on native paths, so it is not a Nod record reader. A ticket that does not exist and one outside
 the caller's scope give the same ``not_found``: a supervisor reads only a ticket of one of their own
-enabled teams, with no HD Ticket / HD Team ``User Permission`` (fail closed); an ``AI Operations Manager``
+enabled teams, with no ``User Permission`` of any doctype (fail closed); an ``AI Operations Manager``
 reads no individual ticket. The read needs no Helpdesk agent record (X-07): the scope is the explicit
 ``nod_access.ticket_in_nod_scope`` check and the doctype-level read permission of the supervisor role
 (``frappe.has_permission`` without a document, which runs no per-document controller hook). The scope is
@@ -80,7 +80,7 @@ def ticket_detail(ticket_id: str) -> dict[str, Any]:
 		# controller hook runs; Helpdesk's hook refuses a user without an active HD Agent record as a customer.
 		visible = (
 			bool(frappe.db.exists(nod_access.TICKET, ticket_id))
-			and not nod_access.has_ticket_scope_user_permission(user)
+			and not nod_access.has_any_user_permission(user)
 			and nod_access.ticket_in_nod_scope(user, ticket_id)
 			and frappe.has_permission(nod_access.TICKET, "read", user=user, ignore_share_permissions=True)
 		)

@@ -8,7 +8,7 @@ explicit filter, independent of Helpdesk's ``restrict_tickets_by_agent_group`` s
 team's ``ignore_restrictions``), read with ``frappe.get_all`` inside ``nod_access.sanctioned_read`` (X-07):
 ``get_all`` does not apply Helpdesk's ``permission_query_conditions``, which treat a user without an active
 HD Agent record as a customer, so a Nod-only supervisor with no HD Agent sees its own teams' tickets. The
-explicit ``agent_group`` filter is the scope; a caller with a ``User Permission`` on HD Ticket or HD Team is
+explicit ``agent_group`` filter is the scope; a caller with any ``User Permission`` is
 refused (fail closed). Columns never include the customer identity fields or free text.
 """
 
@@ -59,10 +59,20 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 	category = filters.get("status_category") or "Open"
 	if category not in STATUS_CATEGORIES:
 		frappe.throw(_("Status Category must be one of {0}.").format(", ".join(STATUS_CATEGORIES)))
-	if nod_access.has_ticket_scope_user_permission(user):
-		# X-07 fail closed: ``get_all`` would ignore a User Permission that restricts HD Ticket or HD Team.
+	if nod_access.SUPERVISOR_ROLE not in frappe.get_roles(user) or not frappe.has_permission(
+		nod_access.TICKET, "read", user=user, ignore_share_permissions=True
+	):
+		# Read gate (Sol Medium): the report role and a locally granted ``report`` permission do not read tickets.
+		# The queue needs the supervisor role AND the doctype-level HD Ticket read, as ``ticket_detail`` does, so a
+		# manager with team membership but no ticket read gets no rows.
 		frappe.throw(
-			_("Your user has a User Permission on HD Ticket or HD Team; the team queue is not available."),
+			_("Your user may not read HD Ticket records; the team queue is not available."),
+			frappe.PermissionError,
+		)
+	if nod_access.has_any_user_permission(user):
+		# X-07 fail closed: ``get_all`` ignores every User Permission, including on the doctypes HD Ticket links to.
+		frappe.throw(
+			_("Your user has a User Permission; the team queue is not available."),
 			frappe.PermissionError,
 		)
 	teams = nod_access.own_teams(user)

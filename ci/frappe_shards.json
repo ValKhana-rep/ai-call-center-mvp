@@ -96,7 +96,7 @@
       "seconds": 3.5
     },
     "ai_call_center.tests.test_nod02b_read_tools": {
-      "tests": 36,
+      "tests": 37,
       "seconds": 54.0
     },
     "ai_call_center.tests.test_nod02c_management": {

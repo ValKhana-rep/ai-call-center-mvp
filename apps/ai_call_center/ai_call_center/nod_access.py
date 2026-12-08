@@ -238,21 +238,17 @@ def ticket_in_nod_scope(user: str, ticket_id: str) -> bool:
 	return bool(team) and team in own_teams(user)
 
 
-def has_ticket_scope_user_permission(user: str) -> bool:
-	"""Whether ``user`` has a ``User Permission`` on ``HD Ticket`` or ``HD Team`` (X-07).
+def has_any_user_permission(user: str) -> bool:
+	"""Whether ``user`` has ANY ``User Permission`` row (X-07, fail closed).
 
 	The Nod read paths (``ticket_detail``, the AI Team Queue) read with ``frappe.get_all`` or a doctype-level
-	permission check, and neither applies User Permissions. They refuse such a user instead of silently
-	ignoring the restriction (fail closed): the caller then gets the same refusal as a missing ticket on
-	``ticket_detail`` and a refused report on the queue."""
-	return bool(
-		frappe.get_all(
-			"User Permission",
-			filters={"user": user, "allow": ["in", [TICKET, "HD Team"]]},
-			pluck="name",
-			limit=1,
-		)
-	)
+	permission check, and neither applies User Permissions. Pinned Frappe applies them not only to HD Ticket and
+	HD Team but also to the doctypes HD Ticket links to (HD Ticket Priority, HD Customer, Contact, HD Ticket
+	Type, ...), so a restriction on any of them would be silently ignored. Restricting only the doctypes this
+	check names is therefore not enough: the check is strict. A Nod-only principal with any User Permission is
+	refused: ``ticket_detail`` answers the same not_found as a missing ticket and the AI Team Queue a refused
+	report (403)."""
+	return bool(frappe.get_all("User Permission", filters={"user": user}, pluck="name", limit=1))
 
 
 # --- sanctioned reads ---------------------------------------------------------------------------
