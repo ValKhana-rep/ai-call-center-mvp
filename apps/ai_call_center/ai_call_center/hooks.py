@@ -1,3 +1,5 @@
+from ai_call_center.reexports import REEXPORTS as _REEXPORTS
+
 app_name = "ai_call_center"
 app_title = "AI Call Center"
 app_publisher = "Jovaughn Bennett (ValKhana project)"
@@ -55,7 +57,15 @@ before_request = [
 # (request gate) answers non-app requests first; `confine_principal` then refuses the allowlisted names.
 # Applies to requests that reach these hooks. Frappe runs its own password login first for `cmd=login` and
 # `/api/method/login` only; a successful one can create a session before a hook's 403 (the seeded user has no password).
-auth_hooks = ["ai_call_center.boundary.enforce", "ai_call_center.api.automation.confine_principal"]
+# The upload guard's static v2 route (upload_guard.refuse_v2_static_upload_route) runs here, after Frappe has authenticated
+# the request: POST /api/v2/method/upload_file bypasses the override map, so this is the one route the override wrappers
+# do not cover (not before_request, which runs earlier). A request with a truthy legacy cmd is skipped there (Frappe
+# dispatches it to execute_cmd, which applies the override). Every other upload-route check is in an override wrapper.
+auth_hooks = [
+	"ai_call_center.boundary.enforce",
+	"ai_call_center.api.automation.confine_principal",
+	"ai_call_center.upload_guard.refuse_v2_static_upload_route",
+]
 after_request = ["ai_call_center.boundary.after_request"]
 
 # Desk metadata writes on the protected AI DocTypes (FND-02, docs/12 §1.2): these native Desk methods
@@ -65,7 +75,38 @@ after_request = ["ai_call_center.boundary.after_request"]
 # G3: the Desk notification counter for Event calls the native get_events in Python (not interceptable by name).
 notification_config = "ai_call_center.desk_guard.get_notification_config"
 
+# Setup wizard guard (Frappe upstream gap, docs/12 §1.11): the setup wizard's whitelisted writers and the signup
+# reader are refused for every session user except Administrator, on every transport. Upstream Telephony's
+# Twilio application list is refused for every session user except System Manager and Administrator (upstream_guard).
+# This map is the composition of every override (the test suite asserts it): the setup wizard and upstream guards
+# (setup_guard.GUARDED, upstream_guard.GUARDED_UPSTREAM, keyed by their native paths), the upload route and Helpdesk's
+# bulk_insert (upload_guard.OVERRIDE_KEYS and BULK_INSERT_KEY, §1.11), the Desk metadata guards (desk_guard.GUARDED) and
+# the SEC-02d User Permission wrappers (staff_sessions.WRAPPED). A new entry needs its guard module's table updated too.
+# The other dotted names of those natives (upstream re-exports) come from reexports.REEXPORTS (last entry).
 override_whitelisted_methods = {
+	"frappe.desk.page.setup_wizard.setup_wizard.setup_complete": (
+		"ai_call_center.setup_guard.setup_complete"
+	),
+	"frappe.desk.page.setup_wizard.setup_wizard.initialize_system_settings_and_user": (
+		"ai_call_center.setup_guard.initialize_system_settings_and_user"
+	),
+	"frappe.desk.page.setup_wizard.setup_wizard.load_messages": "ai_call_center.setup_guard.load_messages",
+	"frappe.desk.page.setup_wizard.setup_wizard.load_user_details": (
+		"ai_call_center.setup_guard.load_user_details"
+	),
+	"telephony.twilio.api.fetch_applications": "ai_call_center.upstream_guard.fetch_applications",
+	# Upload route guard (upload_guard, docs/12 §1.11): frappe.handler.upload_file resolves a form ``method`` without the
+	# override map, so the override sits on the dispatch of every name (legacy cmd, v1, v2, MCP call_method; the dotted
+	# aliases are frappe.handler.upload_file, frappe.api.v2.upload_file and helpdesk.extends.data_import.upload_file), and
+	# the wrapper refuses a guarded ``method``. Helpdesk's bulk_insert calls the handler in-process with the same form, so
+	# it is wrapped too (last entry). The static v2 route /api/v2/method/upload_file bypasses this map and is guarded by the
+	# auth_hooks entry above. Must equal ai_call_center.upload_guard.OVERRIDE_KEYS + BULK_INSERT_KEY (asserted by the tests).
+	"upload_file": "ai_call_center.upload_guard.upload_file",
+	"frappe.handler.upload_file": "ai_call_center.upload_guard.upload_file",
+	"frappe.api.v2.upload_file": "ai_call_center.upload_guard.upload_file",
+	# Helpdesk's data_import re-exports the handler at module level (its bulk_insert calls it in-process).
+	"helpdesk.extends.data_import.upload_file": "ai_call_center.upload_guard.upload_file",
+	"helpdesk.extends.data_import.bulk_insert": "ai_call_center.upload_guard.bulk_insert",
 	"frappe.desk.like.toggle_like": "ai_call_center.desk_guard.toggle_like",
 	"frappe.desk.doctype.tag.tag.add_tag": "ai_call_center.desk_guard.add_tag",
 	"frappe.desk.doctype.tag.tag.add_tags": "ai_call_center.desk_guard.add_tags",
@@ -90,6 +131,9 @@ override_whitelisted_methods = {
 	"frappe.core.doctype.user_permission.user_permission.add_user_permissions": (
 		"ai_call_center.staff_sessions.add_user_permissions"
 	),
+	# Upstream re-exports of the natives above (reexports.py, docs/12 §1.11): the override applies to the requested name,
+	# so each one is routed to the same wrapper as the canonical name.
+	**{alias: wrapper for wrapper, aliases in _REEXPORTS.items() for alias in aliases},
 }
 
 # KB-TKT ticket tools (docs/12 §3 "KB-TKT tickets"; OC-7, OC-10, K3): HD Ticket AI fields and assignment
@@ -272,6 +316,10 @@ doc_events = {
 override_doctype_class = {
 	"Appointment": "ai_call_center.booking_guard.GuardedAppointment",
 	"HD Article": "ai_call_center.kb_approval.AIApprovedHDArticle",
+	# CRM's FCRM Settings controller: restore_defaults / restore_demo_data are controller methods (run_doc_method),
+	# not override_whitelisted_methods targets; refused unless System Manager (docs/12 §1.11). Must equal
+	# ai_call_center.upstream_guard.DOCTYPE_CONTROLLERS (asserted by the test suite).
+	"FCRM Settings": "ai_call_center.upstream_guard.GuardedFCRMSettings",
 }
 
 # Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): Nod-only principals
