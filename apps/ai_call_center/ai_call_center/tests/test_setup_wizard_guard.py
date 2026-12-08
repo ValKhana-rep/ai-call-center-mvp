@@ -71,17 +71,6 @@ def routes(native: str, payload: dict[str, Any]) -> tuple[tuple[str, str, dict[s
 	)
 
 
-def upload_routes(target: str) -> tuple[tuple[str, str, dict[str, Any]], ...]:
-	"""Every transport that reaches ``frappe.handler.upload_file`` naming ``target`` in its ``method`` form value."""
-	payload = {"method": target}
-	return (
-		("POST", "/api/method/upload_file", {"data": payload}),
-		("POST", "/api/v1/method/upload_file", {"data": payload}),
-		("POST", "/api/v2/method/upload_file", {"data": payload}),
-		("POST", "/", {"data": {"cmd": "upload_file", **payload}}),
-	)
-
-
 def returned(path: str, response: Any) -> Any:
 	"""The successful return value of a call: Frappe's v2 transport answers under ``data``, v1 and the ``cmd``
 	route under ``message``."""
@@ -142,27 +131,6 @@ class SetupWizardGuardTest(BoundaryTestCase):
 					self.assertEqual(response.status, 403, (label, response.body))
 					self.assertEqual(error_type(response.body), "PermissionError", (label, response.body))
 					self.assertEqual(spy.calls, [], label)  # the native function never ran
-					self.assertEqual(self.state(), before, label)
-					self.assertFalse(frappe.db.exists("User", self.email), label)
-
-	def test_upload_file_route_refuses_a_setup_method_for_non_administrator_and_runs_nothing(self) -> None:
-		"""``frappe.handler.upload_file`` resolves a ``method`` form value with ``get_attr`` (no override map), so the
-		native writer would run through the upload route unguarded. The upload guard (upload_guard.py, overriding both
-		dispatch names) refuses every setup wizard method there for a System Manager and a website user (403), and
-		nothing runs or changes. Full route coverage: test_upload_guard.py."""
-		system = self.residue.user("wizup-sys", ["System Manager"])
-		website = self.residue.user("wizup-web", [])
-		for name in self.payloads:
-			for principal in (system, website):
-				for method, path, kwargs in upload_routes(self.native[name]):
-					spy = Spy(name)
-					before = self.state()
-					with patch.object(setup_wizard, name, spy):
-						response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
-					label = (principal.user, path, name)
-					self.assertEqual(response.status, 403, (label, response.body))
-					self.assertEqual(error_type(response.body), "PermissionError", (label, response.body))
-					self.assertEqual(spy.calls, [], label)
 					self.assertEqual(self.state(), before, label)
 					self.assertFalse(frappe.db.exists("User", self.email), label)
 

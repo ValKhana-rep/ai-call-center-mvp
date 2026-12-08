@@ -5,7 +5,7 @@ controller methods ``restore_defaults`` / ``restore_demo_data`` (``override_doct
 through ``run_doc_method``, not by dotted name) are refused for every session user except System Manager and
 Administrator, and run the native function otherwise. The native functions are replaced by spies, so no test
 contacts Twilio or resets CRM settings. The upload route (``frappe.handler.upload_file`` with a ``method`` form value)
-is refused for the same callers before any spy could run.
+is refused for the same callers before any spy could run; test_upload_guard.py covers those routes.
 
 Committing tests over Frappe's real WSGI application (tests/support.py); users created here are removed in
 ``tearDown`` and the CI residue check asserts nothing is left.
@@ -25,7 +25,7 @@ from telephony.twilio import api as telephony_twilio_api
 from ai_call_center import boundary, hooks, upstream_guard
 from ai_call_center.tests.support import error_type, http
 from ai_call_center.tests.test_boundary import BoundaryTestCase
-from ai_call_center.tests.test_setup_wizard_guard import ACCEPT, returned, routes, upload_routes
+from ai_call_center.tests.test_setup_wizard_guard import ACCEPT, returned, routes
 
 FETCH = "telephony.twilio.api.fetch_applications"
 FETCH_WRAPPER = "ai_call_center.upstream_guard.fetch_applications"
@@ -87,23 +87,6 @@ class UpstreamMethodGuardTest(BoundaryTestCase):
 				self.assertEqual(response.status, 403, (label, response.body))
 				self.assertEqual(error_type(response.body), "PermissionError", (label, response.body))
 				self.assertEqual(calls, [], label)
-
-	def test_upload_file_route_refuses_fetch_applications_for_non_system_manager(self) -> None:
-		"""``frappe.handler.upload_file`` resolves its ``method`` form value with ``get_attr`` (no override map) and
-		calls it with no arguments, so the wrapper and the native function both need the boundary's upload refusal:
-		a Sales Manager and a website user get 403 on every upload route, and the stub never runs."""
-		sales = self.residue.user("upupl", ["Sales Manager"])
-		website = self.residue.user("upupw", [])
-		for principal in (sales, website):
-			for target in (FETCH, FETCH_WRAPPER):
-				for method, path, kwargs in upload_routes(target):
-					fetch, calls = zero_arg_spy()
-					with patch.object(telephony_twilio_api, "fetch_applications", fetch):
-						response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
-					label = (principal.user, path, target)
-					self.assertEqual(response.status, 403, (label, response.body))
-					self.assertEqual(error_type(response.body), "PermissionError", (label, response.body))
-					self.assertEqual(calls, [], label)
 
 	def test_fcrm_settings_methods_refuse_non_system_manager_and_run_nothing(self) -> None:
 		sales = self.residue.user("upfcrm", ["Sales Manager"])

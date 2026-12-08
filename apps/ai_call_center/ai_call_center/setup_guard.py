@@ -24,10 +24,10 @@ are guarded in :mod:`ai_call_center.upstream_guard`, which imports this module, 
 setup wizard guards depend on nothing but Frappe's setup wizard module.
 
 Upload route: ``frappe.handler.upload_file`` resolves a form ``method`` with ``get_attr`` without the override map, so
-it is overridden on its own dispatch names by :mod:`ai_call_center.upload_guard`, which refuses a guarded ``method``
-(``upload_guard.UPLOAD_FILE_GUARDS``, these targets included) unless the caller meets that target's guard. Other
-whitelisted zero-argument functions that are not in that table remain reachable through the upload route (narrowed,
-not closed).
+it is overridden on its dispatch names by :mod:`ai_call_center.upload_guard`, which refuses a guarded ``method``
+(``upload_guard.UPLOAD_FILE_GUARDS``, these targets included) unless the caller meets that target's guard. The static
+``/api/v2/method/upload_file`` route bypasses the override map and is checked by its auth hook. Other whitelisted
+zero-argument functions that are not in that table remain reachable through the upload route (narrowed, not closed).
 
 The original is looked up by name at call time, so a test can substitute a stub. In-process ``frappe.call`` of
 the native dotted path bypasses the hook (as for every override); that is server code, not a request.
@@ -55,10 +55,13 @@ def guard_method(
 	name: str,
 	module: ModuleType = setup_wizard,
 	refuse: Callable[[], None] = _refuse_non_administrator,
+	owner_module: str = __name__,
 ) -> Callable[..., Any]:
 	"""Whitelist a wrapper ``name`` of ``module.<name>`` (same HTTP verbs) that calls ``refuse`` first.
 
-	Shared with :mod:`ai_call_center.upstream_guard`, which passes the upstream module and its own refusal."""
+	Shared with :mod:`ai_call_center.upstream_guard`, which passes the upstream module, its own refusal and its own
+	``__name__`` as ``owner_module``. The wrapper's ``__module__`` is set to ``owner_module`` before it is whitelisted,
+	so Frappe registers it as ``<owner_module>.<name>``: the dotted name that ``hooks.py`` and ``upload_guard`` use."""
 	original = getattr(module, name)
 
 	def wrapper(**kwargs: Any) -> Any:
@@ -67,6 +70,7 @@ def guard_method(
 		return frappe.call(getattr(module, name), **kwargs)
 
 	wrapper.__name__ = wrapper.__qualname__ = name
+	wrapper.__module__ = owner_module
 	wrapper.__doc__ = original.__doc__
 	methods = frappe.allowed_http_methods_for_whitelisted_func.get(original)
 	return frappe.whitelist(methods=list(methods) if methods else None)(wrapper)

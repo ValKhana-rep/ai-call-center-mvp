@@ -38,7 +38,9 @@ def refuse_unless_system_manager() -> None:
 		raise frappe.PermissionError("This method is available only to System Manager.")
 
 
-fetch_applications = guard_method("fetch_applications", telephony_twilio_api, refuse_unless_system_manager)
+fetch_applications = guard_method(
+	"fetch_applications", telephony_twilio_api, refuse_unless_system_manager, owner_module=__name__
+)
 
 
 class GuardedFCRMSettings(crm_fcrm_settings.FCRMSettings):

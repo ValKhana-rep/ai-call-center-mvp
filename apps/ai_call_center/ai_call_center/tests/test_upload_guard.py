@@ -34,7 +34,8 @@ SETUP_WIZARD = setup_wizard.__name__
 SETUP_NAMES = ("setup_complete", "initialize_system_settings_and_user", "load_messages", "load_user_details")
 FETCH = "telephony.twilio.api.fetch_applications"
 FETCH_WRAPPER = "ai_call_center.upstream_guard.fetch_applications"
-UPLOAD_NAMES = ("upload_file", "frappe.handler.upload_file")
+UPLOAD_NAMES = ("upload_file", "frappe.handler.upload_file", "frappe.api.v2.upload_file")
+V2_STATIC = "/api/v2/method/upload_file"
 ALIAS_MODULE = "ai_call_center.tests.upload_guard_alias_probe"
 
 
@@ -250,6 +251,109 @@ class UploadGuardTest(BoundaryTestCase):
 		self.assertIn(response.status, (401, 403), response.body)
 		self.assertEqual(calls, [])
 
+	def test_v2_static_route_refuses_guarded_methods_with_and_without_trailing_slash(self) -> None:
+		"""``/api/v2/method/upload_file`` is a static route of ``frappe.api.v2`` (no override map): the auth hook refuses
+		it for every caller that does not meet the target's guard, with or without a trailing slash, and runs nothing."""
+		sales = self.residue.user("upgv2s", ["Sales Manager"])
+		website = self.residue.user("upgv2w", [])
+		for path in (V2_STATIC, V2_STATIC + "/"):
+			for native, _role in guarded_natives():
+				for principal in (
+					sales,
+					website,
+				):  # neither is Administrator; Sales Manager is no System Manager
+					calls: list[str] = []
+					module = telephony_twilio_api if native == FETCH else setup_wizard
+					attr = native.rpartition(".")[2]
+					with patch.object(module, attr, standin(native, calls)):
+						response = http(
+							"POST", path, headers={**principal.auth, **ACCEPT}, data={"method": native}
+						)
+					self.assert_refused((principal.user, path, native), response, calls)
+
+	def test_v2_static_route_reaches_authorized_targets_and_unguarded_methods(self) -> None:
+		"""Controls for the static route: Administrator (and System Manager for Telephony's list) reach the target, and
+		an unguarded whitelisted method runs for a website user, with and without a trailing slash."""
+		system = self.residue.user("upgv2-sys", ["System Manager"])
+		website = self.residue.user("upgv2-web", [])
+		for path in (V2_STATIC, V2_STATIC + "/"):
+			for native, role in guarded_natives():
+				callers = [("administrator", self.admin_auth())]
+				if role == "system_manager":
+					callers.append(("system manager", system.auth))
+				for label, headers in callers:
+					calls: list[str] = []
+					module = telephony_twilio_api if native == FETCH else setup_wizard
+					attr = native.rpartition(".")[2]
+					with patch.object(module, attr, standin(native, calls)):
+						response = http("POST", path, headers={**headers, **ACCEPT}, data={"method": native})
+					self.assertEqual(response.status, 200, (label, path, native, response.body))
+					self.assertEqual(calls, [native], (label, path, native))
+			response = http("POST", path, headers={**website.auth, **ACCEPT}, data={"method": "frappe.ping"})
+			self.assertEqual(response.status, 200, (path, response.body))
+			self.assertEqual(returned(path, response), "pong", path)
+
+	def test_guest_with_uploads_disallowed_is_handed_to_the_native_handler_without_resolving(self) -> None:
+		"""A Guest whose ``method`` is not a table name, on a site with guest uploads off: the guard does not resolve it
+		(no ``get_attr``) and the native handler refuses the Guest."""
+		original = frappe.get_system_settings
+
+		def settings(key: str, *args: Any, **kwargs: Any) -> Any:
+			if key == upload_guard.GUEST_UPLOADS_SETTING:
+				return 0
+			return original(key, *args, **kwargs)
+
+		with patch.object(frappe, "get_system_settings", side_effect=settings):
+			with patch.object(frappe, "get_attr", wraps=frappe.get_attr) as get_attr:
+				for path in ("/api/method/upload_file", V2_STATIC):
+					response = http("POST", path, data={"method": "frappe.ping"})
+					self.assertIn(response.status, (401, 403), (path, response.body))
+					self.assertNotIn(upload_guard.REFUSED, json.dumps(response.body), path)
+		resolved = [c.args[0] for c in get_attr.call_args_list if c.args]
+		self.assertNotIn("frappe.ping", resolved)
+
+	def test_wrappers_are_registered_under_their_owner_module(self) -> None:
+		"""``guard_method`` sets the wrapper's ``__module__`` to the owner, so Frappe registers the dotted name the
+		override map and the upload guard use (not ``ai_call_center.setup_guard.<name>`` for Telephony's list)."""
+		for name in (
+			"setup_complete",
+			"initialize_system_settings_and_user",
+			"load_messages",
+			"load_user_details",
+		):
+			fn = getattr(setup_guard, name)
+			self.assertEqual(fn.__module__, "ai_call_center.setup_guard", name)
+			self.assertIn(fn, frappe.whitelisted, name)
+		fetch = upstream_guard.fetch_applications
+		self.assertEqual(fetch.__module__, "ai_call_center.upstream_guard")
+		self.assertEqual(
+			f"{fetch.__module__}.{fetch.__qualname__}", "ai_call_center.upstream_guard.fetch_applications"
+		)
+		self.assertIn(fetch, frappe.whitelisted)
+		self.assertEqual(
+			boundary.classify("/api/method/ai_call_center.upstream_guard.fetch_applications", {}), None
+		)
+
+	def test_every_module_attribute_naming_the_native_upload_handler_is_overridden(self) -> None:
+		"""Every module attribute that is the native handler (captured by upload_guard at import) is an override key.
+		A new alias, such as a re-export in another Frappe module, fails here until it is added to OVERRIDE_KEYS."""
+		native = upload_guard._NATIVE_UPLOAD_FILE
+		found: set[str] = set()
+		for module_name, module in list(sys.modules.items()):
+			if module_name == upload_guard.__name__:
+				continue  # the guard captures the native handler itself; that is the one reference it is meant to hold
+			namespace = getattr(module, "__dict__", None)
+			if not isinstance(namespace, dict):
+				continue
+			for attr, value in list(namespace.items()):
+				if value is native:
+					found.add(f"{module_name}.{attr}")
+		self.assertIn("frappe.handler.upload_file", found)
+		self.assertIn("frappe.api.v2.upload_file", found)
+		for dotted in sorted(found):
+			self.assertIn(dotted, upload_guard.OVERRIDE_KEYS, dotted)
+			self.assertEqual(frappe.override_whitelisted_method(dotted), upload_guard.OVERRIDE_TARGET, dotted)
+
 
 class UploadGuardMcpTest(NodMcpCase):
 	"""``call_method`` over Frappe's MCP endpoint (``/api/v2/mcp``): ``v2.handle_rpc_call`` applies the same override."""
@@ -264,6 +368,9 @@ class UploadGuardMcpTest(NodMcpCase):
 				response, _ = self.mcp(self.bearer(system), body)
 				self.assertEqual(response.status, 200, response.body)
 				self.assertTrue(response.body["result"]["isError"], (name, response.body))
+				self.assertIn(
+					upload_guard.REFUSED, json.dumps(response.body), name
+				)  # the guard's own refusal
 		self.assertEqual(calls, [], "the setup writer ran through the MCP upload route")
 
 	def test_mcp_call_method_authorized_for_fetch_applications_reaches_the_target(self) -> None:
@@ -282,3 +389,4 @@ class UploadGuardMcpTest(NodMcpCase):
 		response, _ = self.mcp(self.bearer(system), body)
 		self.assertEqual(response.status, 200, response.body)
 		self.assertTrue(response.body["result"]["isError"], response.body)
+		self.assertIn(upload_guard.REFUSED, json.dumps(response.body))

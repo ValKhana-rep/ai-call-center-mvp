@@ -3,17 +3,21 @@
 Frappe's upload handler (``frappe.handler.upload_file``, v16.56.0) reads a form ``method``, resolves it with
 ``frappe.get_attr`` (it does not consult ``override_whitelisted_methods``) and calls the result with no arguments.
 So a guarded native writer (the setup wizard, Telephony's ``fetch_applications``) named there would run without its
-override wrapper. Every route that reaches the upload handler dispatches through the override map first, by the
-exact name the caller sent, so the guard lives on the dispatch itself:
+override wrapper. The guard therefore sits on every route that reaches the upload handler:
 
-* ``hooks.py`` ``override_whitelisted_methods`` maps both ``upload_file`` (the legacy ``cmd`` / ``/api/method/upload_file``
-  / ``/api/v1/method/upload_file`` / ``/api/v2/method/upload_file`` / MCP ``call_method`` spelling) and
-  ``frappe.handler.upload_file`` to :func:`upload_file` here. Frappe applies the map in ``handler.execute_cmd`` (legacy
-  ``cmd`` and v1 routes, ``POST /``), ``api.v2.handle_rpc_call`` (v2 route) and the MCP ``call_method`` tool (through
-  ``v2.handle_rpc_call``), so no entry point is missed.
-* :func:`upload_file` reads the form ``method``. A non-string is refused. A name that is guarded (:data:`UPLOAD_FILE_GUARDS`,
-  literally or by the function it resolves to, so re-export aliases are caught) is refused unless the caller meets that
-  guard. Everything else runs the native upload handler unchanged.
+* ``hooks.py`` ``override_whitelisted_methods`` maps the three dotted or short names of the handler (``upload_file``,
+  ``frappe.handler.upload_file`` and ``frappe.api.v2.upload_file``; :data:`OVERRIDE_KEYS`) to :func:`upload_file` here.
+  Frappe applies the map in ``handler.execute_cmd`` (legacy ``cmd``, ``/api/method``, ``/api/v1/method``, ``POST /``),
+  ``api.v2.handle_rpc_call`` (``/api/v2/method/<method>`` and the MCP ``call_method`` tool) and so reaches the wrapper.
+* ``/api/v2/method/upload_file`` is a *static* route in ``frappe.api.v2`` (``Rule("/method/upload_file",
+  endpoint=upload_file)``) that is matched before ``/method/<method>`` and calls the native handler directly, so the
+  override map is never consulted for it. :func:`refuse_v2_static_upload_route` (an ``auth_hooks`` entry, which runs
+  after Frappe has authenticated the request, for cookie, token and bearer callers alike) applies the same check to
+  that route before the endpoint runs.
+* :func:`refuse_guarded_upload` is the one check, used by both. It reads the form ``method``: a non-string is refused;
+  a name that is guarded (:data:`UPLOAD_FILE_GUARDS`, literally or by the function it resolves to, so re-export aliases
+  are caught) is refused unless the caller meets that guard. A Guest on a site where guest uploads are off is handed to
+  the native handler without any name being resolved (it refuses the Guest itself). Everything else runs unchanged.
 
 The wrapper copies the native upload handler's whitelist settings (guest access and HTTP methods), so who may call the
 route and by which verb is unchanged. The native handler is captured once at import and called directly, so the
@@ -37,8 +41,13 @@ REFUSED = "This method is not available through upload_file for this user."
 
 UPLOAD_GUARD_PREFIX = "ai_call_center.upload_guard."
 OVERRIDE_TARGET = f"{UPLOAD_GUARD_PREFIX}upload_file"
-# The two keys of the override map: the short name (``cmd`` / ``/api/.../method/upload_file``) and the dotted native name.
-OVERRIDE_KEYS = ("upload_file", "frappe.handler.upload_file")
+# The three keys of the override map: the short name (``cmd`` / ``/api/.../method/upload_file``), the dotted native
+# name, and the second dotted alias ``frappe.api.v2.upload_file`` (``frappe.api.v2`` imports the same function).
+OVERRIDE_KEYS = ("upload_file", "frappe.handler.upload_file", "frappe.api.v2.upload_file")
+# The static v2 route that bypasses the override map (see refuse_v2_static_upload_route), without its trailing slash.
+V2_UPLOAD_ROUTE = "/api/v2/method/upload_file"
+# The site setting Frappe's native upload handler reads to decide whether a Guest may upload at all.
+GUEST_UPLOADS_SETTING = "allow_guests_to_upload_files"
 
 # Setup wizard writers and signup reader (setup_guard), and Telephony's list (upstream_guard), both native and wrapper
 # paths, with the role each guard enforces: "administrator" (setup wizard) or "system_manager" (Telephony's list, which
@@ -82,30 +91,51 @@ def _resolve(name: str) -> Any | None:
 		raise frappe.PermissionError(REFUSED) from None
 
 
-def _refuse_guarded(method: Any) -> None:
+def refuse_guarded_upload(method: Any) -> None:
+	"""Refuse the upload route for a form ``method`` the session user may not reach (the one check, shared by the
+	override wrapper :func:`upload_file` and the static v2 route hook). ``None`` (no ``method``) is not checked here.
+	Raises ``frappe.PermissionError`` with :data:`REFUSED`; returns normally when the native handler may run."""
+	if method is None:
+		return
 	if not isinstance(method, str):
 		raise frappe.PermissionError(REFUSED)
 	name = method.strip()
 	if not name:
 		return
 	kind = UPLOAD_FILE_GUARDS.get(name)
-	if kind is None:
-		fn = _resolve(name)
-		if fn is None:
-			return
-		if fn is _NATIVE_UPLOAD_FILE or fn is upload_file:
-			raise frappe.PermissionError(REFUSED)  # the upload route named as its own method would recurse
-		module, qualname = getattr(fn, "__module__", None), getattr(fn, "__qualname__", None)
-		kind = UPLOAD_FILE_GUARDS.get(f"{module}.{qualname}") if module and qualname else None
+	if kind is not None:
+		if not _meets_guard(kind):
+			raise frappe.PermissionError(REFUSED)
+		return
+	if frappe.session.user == GUEST and not frappe.get_system_settings(GUEST_UPLOADS_SETTING):
+		return  # the native handler refuses every Guest here; no name is resolved on the way
+	fn = _resolve(name)
+	if fn is None:
+		return
+	if fn is _NATIVE_UPLOAD_FILE or fn is upload_file:
+		raise frappe.PermissionError(REFUSED)  # the upload route named as its own method would recurse
+	module, qualname = getattr(fn, "__module__", None), getattr(fn, "__qualname__", None)
+	kind = UPLOAD_FILE_GUARDS.get(f"{module}.{qualname}") if module and qualname else None
 	if kind is not None and not _meets_guard(kind):
 		raise frappe.PermissionError(REFUSED)
+
+
+def refuse_v2_static_upload_route() -> None:
+	"""``auth_hooks`` entry: ``POST /api/v2/method/upload_file`` (trailing slash optional) is a static route that calls the
+	native handler without the override map, so the guard runs here, for the same ``method`` the handler would resolve.
+
+	It is an ``auth_hooks`` entry rather than a ``before_request`` one because Frappe runs ``before_request`` before it
+	authenticates ``Authorization`` header callers (``validate_auth``), so the session user is not yet the caller's; the
+	auth hooks run after authentication on every route. Other requests return at once."""
+	request = frappe.request
+	if request is None or request.method != "POST" or request.path.rstrip("/") != V2_UPLOAD_ROUTE:
+		return
+	refuse_guarded_upload(frappe.form_dict.get("method"))
 
 
 # Whitelisted with the native handler's settings (who may call, by which verb), so Frappe's own checks are unchanged.
 @frappe.whitelist(allow_guest=_ALLOW_GUEST, methods=_METHODS)
 def upload_file() -> Any:
 	"""The override for ``upload_file``: refuse a guarded ``method`` for the caller, else run the native handler."""
-	method = frappe.form_dict.get("method")
-	if method is not None:
-		_refuse_guarded(method)
+	refuse_guarded_upload(frappe.form_dict.get("method"))
 	return _NATIVE_UPLOAD_FILE()
