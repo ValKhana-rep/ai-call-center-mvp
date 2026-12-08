@@ -184,6 +184,12 @@ cmd /c "uv run python -m receptionist.agent dev >> `"$log`" 2>&1"   # keep this 
 In the harness shell set `$env:ACC_WORKER_LOG = "<the same $log>"`. The harness tails the file from its
 current end, so lines written before the run never count. Do not reuse a log from an earlier run.
 
+**Stopping the worker:** the worker writes the TP Call Log (`calls.log_call`) at job shutdown (~20 s after
+the caller disconnects). After hangup, the harness tails `ACC_WORKER_LOG` for up to 90 s waiting for that
+committed write and prints `"call log written; safe to stop the worker"` (or `"call log NOT seen; do not
+stop the worker yet"`). **Stop the worker only after `"call log written; safe to stop the worker"` is
+printed.**
+
 ## Environment and secrets
 
 - Keys are read from the keys file by name, into a process-local object. They are not placed in

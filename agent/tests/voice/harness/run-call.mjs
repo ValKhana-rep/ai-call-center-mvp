@@ -26,7 +26,10 @@ import { debugRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
-import { createStopWatcher, createLogTail, assertReadableLogFile, scanText } from "./lib/stoprules.mjs";
+import {
+  createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail,
+  waitForCallLog, CALL_LOG_WAIT_MS, assertReadableLogFile, scanText,
+} from "./lib/stoprules.mjs";
 import { closeBrowserForCoverage } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
@@ -147,7 +150,9 @@ async function main(args) {
     if (browser) browser.close().catch(() => {});
   };
   // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
-  const stopWatch = args.offline ? null : createLogTail(workerLogPath, createStopWatcher(onStop));
+  // Reuses the same log tail for both stop rules and the post-hangup calls.log_call shutdown write.
+  const callLogWatcher = args.offline ? null : createCallLogWatcher();
+  const stopWatch = args.offline ? null : createLogTail(workerLogPath, createMultiWatcher(createStopWatcher(onStop), callLogWatcher));
   // Log coverage: true unless the worker log could not be read to its end at shutdown (set in finally).
   let logComplete = true;
   // Site clock samples for the ordering proof (lib/timing.mjs): taken before the reservation and after hangup.
@@ -447,10 +452,13 @@ async function main(args) {
     clearInterval(monitor);
     clearTimeout(deadlineTimer);
     if (!args.offline) {
-      // Hang up, then give the worker's shutdown write time to land. The post-hangup record snapshot is
-      // taken ON THE HUB after the run (RECORD-CHECKS-AND-CLEANUP.md); it is listed as pending in the verdict.
+      // Hang up, then tail ACC_WORKER_LOG until the worker writes its shutdown TP Call Log
+      // (`calls.log_call` with `status: "committed"`, typically ~20 s after room empty timeout; wait up to 90 s).
       if (snap.conn && snap.conn !== "disconnected") await page.click("#disconnect").catch(() => {});
-      await sleep(5000);
+      const callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: CALL_LOG_WAIT_MS });
+      const callLogMsg = callLogWritten ? "call log written; safe to stop the worker" : "call log NOT seen; do not stop the worker yet";
+      verdict.checks.push({ name: "worker_call_log_written", ok: callLogWritten, detail: callLogMsg });
+      console.log(callLogMsg);
       // End clock sample (X-10): the second offset, after the worker's shutdown write has had time to land.
       clockEnd = await fetchClockSample(siteClockUrl, "end");
       log.event("clock_sample", { phase: "end", ok: !clockEnd.error });

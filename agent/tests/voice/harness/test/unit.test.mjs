@@ -19,7 +19,7 @@ import { loadScenario, ALLOWED_CLICKS } from "../lib/scenario.mjs";
 import { describeWav } from "../lib/wavs.mjs";
 import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
 import { markFailedStop, finalizeReservation, finishReservation, reserveCallRecord, writeHaltMarker, haltPathFor, FAILED_STOP, IN_PROGRESS, DONE, STOP_RULES } from "../lib/counter.mjs";
-import { stopRuleForLine, scanText, createStopWatcher, createLogTail, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
+import { stopRuleForLine, scanText, createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail, waitForCallLog, isCallLogCommittedLine, CALL_LOG_WAIT_MS, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
 import { appendFileSync, readdirSync, unlinkSync, renameSync } from "node:fs";
 import { assertLiveWavs, assertBookingWindow, DATED_WAVS } from "../lib/scenario.mjs";
 import { settleRun, holdReservation } from "../lib/counter.mjs";
@@ -1633,4 +1633,43 @@ test("X-10 marker tie prevention: waitNextMs advances past the previous marker e
   });
   assert.equal(ticks, 3);
   assert.equal(waited, 1_700_000_000_001);
+});
+
+test("worker call log watcher: tails synthetic log for committed calls.log_call and times out when absent", async () => {
+  assert.equal(CALL_LOG_WAIT_MS, 90000);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.log_call", "status": "committed"}'), true);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "calls.log_call", "status": "failed"}'), false);
+  assert.equal(isCallLogCommittedLine('{"ai_method": "booking.book", "status": "committed"}'), false);
+
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  // Historical line before the run starts must be ignored.
+  writeFileSync(log, '{"ai_method": "calls.log_call", "status": "committed", "seq": 0}\n');
+
+  let stopped = null;
+  const stopWatcher = createStopWatcher((r) => { stopped = r; });
+  const callLogWatcher = createCallLogWatcher();
+  const tail = createLogTail(log, createMultiWatcher(stopWatcher, callLogWatcher), { intervalMs: 60000 });
+  try {
+    // No committed line appended yet -> times out false.
+    const missing = await waitForCallLog(tail, callLogWatcher, { timeoutMs: 30, pollMs: 5 });
+    assert.equal(missing, false);
+    assert.equal(callLogWatcher.committed, false);
+
+    // Append a committed line asynchronously, as the worker does ~20 s after disconnect.
+    setTimeout(() => {
+      appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.log_call", "status": "committed", "session": "s1"}\n');
+    }, 15);
+    const seen = await waitForCallLog(tail, callLogWatcher, { timeoutMs: 1000, pollMs: 5 });
+    assert.equal(seen, true);
+    assert.equal(callLogWatcher.committed, true);
+    assert.equal(stopped, null);
+  } finally {
+    tail.drain();
+  }
+
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /worker_call_log_written/);
+  assert.match(src, /call log written; safe to stop the worker/);
+  assert.match(src, /call log NOT seen; do not stop the worker yet/);
 });

@@ -164,6 +164,97 @@ export function createStopWatcher(onStop) {
   };
 }
 
+export const CALL_LOG_WAIT_MS = 90000;
+
+// True when a worker log line records a committed TP Call Log write at job shutdown.
+export function isCallLogCommittedLine(line) {
+  return typeof line === "string" && line.includes('"ai_method": "calls.log_call"') && line.includes('"status": "committed"');
+}
+
+// Incremental watcher for the worker's shutdown call-log write (`calls.log_call` committed).
+export function createCallLogWatcher(onCommitted) {
+  let pending = "";
+  let committed = false;
+  return {
+    feed(chunk) {
+      if (committed) return true;
+      pending += String(chunk);
+      const lines = pending.split(/\r?\n/);
+      pending = lines.pop();
+      for (const line of lines) {
+        if (isCallLogCommittedLine(line)) {
+          committed = true;
+          onCommitted?.();
+          return true;
+        }
+      }
+      return false;
+    },
+    flush() {
+      if (committed || !pending) return committed;
+      const line = pending;
+      pending = "";
+      if (isCallLogCommittedLine(line)) {
+        committed = true;
+        onCommitted?.();
+      }
+      return committed;
+    },
+    get committed() { return committed; },
+  };
+}
+
+// Fans out feed() and flush() across multiple line watchers on one createLogTail stream.
+export function createMultiWatcher(...watchers) {
+  return {
+    feed(chunk) {
+      let stopped = null;
+      for (const w of watchers) {
+        const res = w.feed(chunk);
+        if (typeof res === "string" && !stopped) stopped = res;
+      }
+      return stopped;
+    },
+    flush() {
+      let stopped = null;
+      for (const w of watchers) {
+        const res = w.flush();
+        if (typeof res === "string" && !stopped) stopped = res;
+      }
+      return stopped;
+    },
+    get stopped() {
+      for (const w of watchers) {
+        if (w.stopped) return w.stopped;
+      }
+      return null;
+    },
+  };
+}
+
+// Polls `logTail` after hangup until `callLogWatcher.committed` is true or `timeoutMs` elapses.
+export async function waitForCallLog(
+  logTail,
+  callLogWatcher,
+  {
+    timeoutMs = CALL_LOG_WAIT_MS,
+    pollMs = 250,
+    now = () => Date.now(),
+    sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+  } = {},
+) {
+  if (!logTail || !callLogWatcher) return false;
+  logTail.poll();
+  if (callLogWatcher.committed) return true;
+  const deadline = now() + timeoutMs;
+  while (now() < deadline) {
+    await sleepFn(pollMs);
+    logTail.poll();
+    if (callLogWatcher.committed) return true;
+  }
+  return false;
+}
+
 // Tails the worker log. Fail closed at creation: the path must be an existing, readable regular file, or
 // the run refuses before any reservation. Tailing starts at the CURRENT end of file, so historical lines
 // never count. If the file ends mid-line, the unfinished historical line is dropped up to its newline.
@@ -288,6 +379,9 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
   timer.unref?.();
 
   return {
+    poll() {
+      try { readTo(); return true; } catch { readFailures++; return false; }
+    },
     // Shutdown: stop polling, read every byte up to EOF, then decide the unfinished last line.
     // Returns { complete, stopped, readFailures }. complete is false when the file could not be read to its
     // end (removed, unreadable, or never reached) or its continuity was lost (replaced, truncated, rewritten):
