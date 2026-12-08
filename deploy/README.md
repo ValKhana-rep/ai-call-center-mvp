@@ -140,7 +140,7 @@ Secrets are provisioned on the host only (n8n's encrypted credential store, Frap
 `refresh.sh` deploys a commit that is on `origin/main` to the running acc-demo compose project, migrates, verifies and writes an evidence file. It is owner-attended: it takes a new backup on every run, never runs `down`, never removes volumes, and never touches n8n's data or the db and redis containers. Its gates and messages are unchanged from the reviewed procedure; `--dry-run` prints every state-changing step without changing anything.
 
 ```bash
-~/acc-demo/refresh/refresh.sh <SHA> [--dry-run] [--accept-divergence] [--set-reset-keys] [--with-fixtures] [--with-n8n] [--live-sha <SHA>]
+~/acc-demo/refresh/refresh.sh <SHA> [--dry-run] [--accept-divergence] [--set-reset-keys] [--with-fixtures] [--with-n8n] [--live-sha <SHA>] [--mem-floor-mib <MiB>]
 ```
 
 What the recreate step does, in order (all with `--no-deps`):

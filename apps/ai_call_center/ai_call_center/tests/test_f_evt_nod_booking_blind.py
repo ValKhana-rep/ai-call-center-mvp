@@ -609,6 +609,31 @@ class TestBlindBookingShares(BookingBlindCase):
 		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": nod_staff.user}), 0)
 		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": self.staff.user}), 1)
 
+	def test_moving_a_staff_role_row_makes_its_former_parent_blind_and_purges_its_share(self) -> None:
+		"""S2 (moved row): a ``Has Role`` row whose ``parent`` changes is saved, so ``on_update`` re-evaluates the
+		former parent. The user left with only a Nod role becomes booking-blind and loses the share it held; a
+		staff user sharing the record keeps its share."""
+		b = self.booking()
+		self.addCleanup(self.drop_shares, b["event"])
+		former = self.residue.user("fevt-moveout", [SUPERVISOR_ROLE, "System Manager"])  # Nod role + staff role
+		receiver = self.residue.user("fevt-movein", ["Sales User"])
+		self.insert_share("Event", b["event"], user=former.user)
+		self.insert_share("Event", b["event"], user=self.staff.user)  # staff: survives the move
+		self.assertFalse(booking_guard.is_booking_blind(former.user))
+
+		row = frappe.db.get_value(
+			"Has Role", {"parenttype": "User", "parent": former.user, "role": "System Manager"}, "name"
+		)
+		self.assertTrue(row, "the staff Has Role row exists")
+		moved = frappe.get_doc("Has Role", row)
+		moved.parent = receiver.user
+		moved.save(ignore_permissions=True)  # the on_update path under test: the row changes parent
+		frappe.db.commit()
+
+		self.assertTrue(booking_guard.is_booking_blind(former.user))
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": former.user}), 0)
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": b["event"], "user": self.staff.user}), 1)
+
 	def test_a_role_change_never_raises_even_when_the_share_purge_fails(self) -> None:
 		user = frappe.get_doc("User", self.calendar.user)
 		user.append("roles", {"role": SUPERVISOR_ROLE})
@@ -684,7 +709,13 @@ class TestBookingCommentAccess(BookingBlindCase):
 			for index, (label, method, path, kwargs, key) in enumerate(probes):
 				with self.subTest(principal=principal.user, probe=label):
 					response = self.send(principal, method, path, f"fevt-comment-{index}", **kwargs)
-					text = self.without_echo(frappe.as_json(response.body), [appointment, comment])
+					# Only the names this probe itself sent may be stripped: a list names the Appointment in its filter,
+					# the single get names the Comment in its path. The scan below looks for the booking's customer
+					# tokens (``secrets``), not for record ids; the strip only keeps a caller-supplied name from
+					# counting as a customer-token hit.
+					request = path + json.dumps(kwargs, default=str)
+					echoed = [name for name in (appointment, comment) if name in request]
+					text = self.without_echo(frappe.as_json(response.body), echoed)
 					for secret in secrets:
 						self.assertNotIn(secret, text, (label, response.status))
 					if key is None:

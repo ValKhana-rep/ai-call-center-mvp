@@ -176,7 +176,6 @@ class TestAICallCenter(FrappeTestCase):
 			for email in ("clinic.manager@example.test", "mis.mgr@example.test")
 		}
 		self.assertEqual(roles["clinic.manager@example.test"], ["Sales User"])
-		self.assertNotIn("AI Operations Manager", roles["clinic.manager@example.test"])
 		self.assertEqual(roles["mis.mgr@example.test"], ["AI Operations Manager"])
 
 	def test_seed_never_modifies_or_recreates_existing_records(self) -> None:

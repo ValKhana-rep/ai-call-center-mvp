@@ -40,3 +40,5 @@ def test_mis_mgr_is_an_enabled_system_user_without_welcome_mail() -> None:
     assert record["send_welcome_email"] == 0
     assert "api_key" not in record
     assert "password" not in record
+    assert "new_password" not in record
+    assert "api_secret" not in record

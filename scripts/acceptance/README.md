@@ -81,7 +81,7 @@ loaded value (in any encoded form) or a token-shaped string appears in the outpu
 | `ACC_EVIDENCE_ROOT` | Evidence root (default `~/acc-demo/evidence`) |
 | `ACC_TRUSTED_RUNTIME_KEY` / `_SECRET` | `ai-trusted-runtime@example.test` API key and secret |
 | `ACC_RECEPTIONIST_KEY` / `_SECRET` | `ai-receptionist@example.test` API key and secret |
-| `ACC_READBACK_KEY` / `_SECRET` | Read-only native identity for counts and read-back. **Not an Administrator key.** |
+| `ACC_READBACK_KEY` / `_SECRET` | Read-only native identity for counts and read-back. **Not an Administrator key.** A `Custom DocPerm` for this role replaces the standard DocPerm rows of its DocType: see the caveat in step 4 below. |
 | `ACC_COMPOSE_PROJECT` | Demo Compose project name; required for the demo-site check and every disruptive step (`com.docker.compose.project` label) |
 | `ACC_BACKEND_CONTAINER` | The Frappe backend container (required for every live script: the demo-site check runs `bench execute` in it; `container-restart --target backend`). Expected service `ACC_BACKEND_SERVICE` (default `backend`) |
 | `ACC_FRONTEND_CONTAINER` | The web tier for `container-restart --target frontend`. Expected service `ACC_FRONTEND_SERVICE` (default `frontend`) |
@@ -436,6 +436,7 @@ These are not automated and are marked in the plans and in the evidence limitati
    AI Verification Challenge, AI Confirmation and HD Ticket; if it cannot, the check fails (it does not
    guess). `AI Operation` is readable only by System Manager and AI Operations Manager, so the routing audit
    read may legitimately be `PENDING`.
+   **Custom DocPerm caveat.** Once a DocType has any `Custom DocPerm` row, Frappe ignores that DocType's standard `DocPerm` rows for every role. If the DocType has **no** `Custom DocPerm` rows yet, adding one for the readback role must also copy each standard row of that DocType (same rights for every other role), or staff lose their own read. If it **already** has custom rows, keep them as they are (they may deliberately narrow access) and add only the readback row; do not re-copy the standard set. On 2026-12-04 this removed staff Event and Appointment read on acc-demo; it was fixed on 2026-12-08 by copying the 7 standard rows: 3 for Event (Desk User, System Manager, All) and 4 for Appointment (System Manager, Sales Manager, Sales User, Employee). No script in this repository creates the readback identity or its DocPerm rows, so the copy is a manual step on the site; check a staff read afterwards.
 5. **Concurrent activity.** Event and Appointment totals are site-wide; an unrelated booking during the short
    replay window would be reported as a failure. Run on a quiet demo site.
 6. **Chained calls.** A failed step stops the chain and records what it saw. A partial run can leave records
