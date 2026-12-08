@@ -131,9 +131,10 @@ class TestNodReadAudit(base.NodMcpCase):
 				self.assertEqual(_details(rows[0])["requested_ticket"], MALFORMED)
 				self.assertNotIn(raw, rows[0].details)
 
-	def test_requested_ticket_accepts_only_the_four_digit_name(self) -> None:
-		self.assertEqual(nod_read_audit.requested_ticket("0025"), "0025")
-		for raw in ("25", "00025", "0025 ", "+27821234567", None, 25, "0025\n"):
+	def test_requested_ticket_accepts_only_the_ticket_name_format(self) -> None:
+		for name in ("0025", "10000", "123456"):  # autoname ".####" grows past 9999
+			self.assertEqual(nod_read_audit.requested_ticket(name), name)
+		for raw in ("25", "1234567", "0025 ", "+27821234567", None, 25, "0025\n"):
 			self.assertEqual(nod_read_audit.requested_ticket(raw), MALFORMED, raw)
 
 	def test_audit_failure_never_changes_the_response(self) -> None:

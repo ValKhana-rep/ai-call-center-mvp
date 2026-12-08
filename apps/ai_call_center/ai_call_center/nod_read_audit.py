@@ -25,9 +25,9 @@ from ai_call_center import boundary
 TICKET_DETAIL = "ai_call_center.api.management_read.ticket_detail"
 QUERY_REPORT = "frappe.desk.query_report.run"
 MAX_TICKET_IDS = 50
-# HD Ticket names on this site are zero-padded numbers (0025, 0028, 0033 in the Hub reports): exactly four digits.
-# Widen only after the site's naming is confirmed otherwise. A ten-digit phone number never matches.
-TICKET_NAME_RE = re.compile(r"[0-9]{4}")
+# HD Ticket autoname is ".####": zero-padded 0001..9999, then 10000 and up. Four to six digits covers the demo with
+# room to grow; a phone number (seven or more digits) or any non-digit input never matches.
+TICKET_NAME_RE = re.compile(r"[0-9]{4,6}")
 MALFORMED = "malformed"
 SUCCESS_REASON = "nod_read"
 LOGGER = "ai_call_center.boundary"
