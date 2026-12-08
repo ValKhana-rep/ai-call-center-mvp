@@ -26,6 +26,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.core.doctype.data_import.data_import import DataImport
+from frappe.core.doctype.user.user import generate_keys
 from frappe.desk.form import assign_to
 from frappe.desk.page.setup_wizard import setup_wizard
 from telephony.twilio import api as telephony_twilio_api
@@ -364,7 +365,7 @@ def assert_nothing_assigned(case: BoundaryTestCase, row: str) -> None:
 def restricted_assignment(case: BoundaryTestCase) -> tuple[Any, str, str, str]:
 	"""``(staff, hidden, permitted, note)``: a staff user whose ``User`` permission allows only ``permitted``, so
 	``hidden`` is invisible to them, and a public Note both can read. Everything an assignment writes is removed."""
-	staff = case.residue.user("upgasg-staff", ["Agent"])
+	staff = case.residue.user("upgasg-staff", ["Agent"], keys=False)
 	hidden = case.residue.user("upgasg-hidden", ["Agent"], keys=False).user
 	permitted = case.residue.user("upgasg-ok", ["Agent"], keys=False).user
 	frappe.get_doc(
@@ -373,6 +374,10 @@ def restricted_assignment(case: BoundaryTestCase) -> tuple[Any, str, str, str]:
 	# No assignment notification (its email would be queued).
 	frappe.db.set_value("Notification Settings", permitted, "enabled", 0)
 	note = desk_target()  # commits
+	# Issued after that commit: the User Permission insert revokes the staff user's API key on commit (SEC-02d).
+	staff.api_secret = generate_keys(staff.user)["api_secret"]
+	staff.api_key = frappe.db.get_value("User", staff.user, "api_key")
+	frappe.db.commit()
 
 	def cleanup() -> None:
 		frappe.db.rollback()
