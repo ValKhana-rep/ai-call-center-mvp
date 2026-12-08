@@ -1,4 +1,4 @@
-"""Setup wizard guard (apps/ai_call_center/ai_call_center/setup_guard.py, docs/12 §1.10).
+"""Setup wizard guard (apps/ai_call_center/ai_call_center/setup_guard.py, docs/12 §1.11).
 
 Frappe's setup wizard methods are whitelisted without a role check while setup is incomplete. The guard refuses
 every session user except Administrator on every transport (``/api/method``, ``/api/v2/method``, ``POST /`` with a

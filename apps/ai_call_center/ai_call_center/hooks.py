@@ -65,7 +65,7 @@ after_request = ["ai_call_center.boundary.after_request"]
 # G3: the Desk notification counter for Event calls the native get_events in Python (not interceptable by name).
 notification_config = "ai_call_center.desk_guard.get_notification_config"
 
-# Setup wizard guard (Frappe upstream gap, docs/12 §1.10): the setup wizard's whitelisted writers and the signup
+# Setup wizard guard (Frappe upstream gap, docs/12 §1.11): the setup wizard's whitelisted writers and the signup
 # reader are refused for every session user except Administrator, on every transport. Must equal
 # ai_call_center.setup_guard.GUARDED (asserted by the test suite).
 override_whitelisted_methods = {
