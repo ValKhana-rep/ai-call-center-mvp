@@ -623,9 +623,44 @@ class TestAssignTicket(TicketToolTestCase):
 
 		accepted = self.committed(self.tool("assign_ticket", {**assign, "assignee": agent.user}))
 		self.assertEqual(accepted["data"]["assignee"], agent.user)
-		self.assertEqual(
-			[t.allocated_to for t in self.tickets.open_todos(data["ticket_id"])], [agent.user]
-		)
+		self.assertEqual([t.allocated_to for t in self.tickets.open_todos(data["ticket_id"])], [agent.user])
+
+	def test_disabled_user_and_ai_role_holder_with_an_hd_agent_record_are_not_assignees(self) -> None:
+		"""``management._assignee_eligible`` checks, here too (same helper rules): a disabled user and an
+		``AI Receptionist`` holder are refused even with an active ``HD Agent`` record and team membership; an
+		ordinary agent of the team is accepted."""
+		agent = self.tickets.agent()
+		disabled = self.tickets.agent("disabled")
+		ai_holder = self.residue.user("ai-holder", ["Agent", AI_RECEPTIONIST])
+		frappe.get_doc(
+			{"doctype": "HD Agent", "user": ai_holder.user, "agent_name": "ai-holder", "is_active": 1}
+		).insert(ignore_permissions=True)
+		self.tickets.agents.append(ai_holder.user)
+		frappe.db.set_value("User", disabled.user, "enabled", 0)
+		frappe.db.commit()
+		team = self.tickets.team([agent.user, disabled.user, ai_holder.user])
+		body = {"category": "faq", "summary": unique("ticket"), "issue": "Hours?"}
+		data = self.committed(self.tool("create_ticket", body))["data"]
+		frappe.db.set_value("HD Ticket", data["ticket_id"], "agent_group", team, update_modified=False)
+		frappe.db.commit()
+		assign = {
+			"ticket_id": data["ticket_id"],
+			"team": team,
+			"reason": "Policy routing",
+			"expected_version": data["version"],
+		}
+		for label, assignee in (("disabled", disabled.user), ("ai", ai_holder.user)):
+			corr = self.residue.correlation(f"assign-{label}")
+			self.assertError(
+				self.tool("assign_ticket", {**assign, "assignee": assignee}, corr=corr), 403, "policy_refused"
+			)
+			self.assertOneDenialRow(
+				corr["X-Correlation-ID"], result_code="policy_refused", reason="assignee_not_eligible"
+			)
+		self.assertEqual(self.tickets.open_todos(data["ticket_id"]), [])
+
+		accepted = self.committed(self.tool("assign_ticket", {**assign, "assignee": agent.user}))
+		self.assertEqual(accepted["data"]["assignee"], agent.user)
 
 	def test_ai_principal_cannot_read_assignment_todos_but_the_assignee_can(self) -> None:
 		"""P3 (f): the assignment ToDo is owned by the AI principal (its owner and ``assigned_by``), which

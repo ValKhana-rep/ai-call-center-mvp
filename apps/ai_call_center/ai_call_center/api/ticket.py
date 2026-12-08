@@ -37,7 +37,17 @@ from typing import Any
 import frappe
 from frappe.utils import escape_html, nowdate
 
-from ai_call_center import boundary, journal, nod_access, profile, sessions, ticket_guard, ticket_rules, verification
+from ai_call_center import (
+	boundary,
+	journal,
+	management,
+	nod_access,
+	profile,
+	sessions,
+	ticket_guard,
+	ticket_rules,
+	verification,
+)
 from ai_call_center.boundary import (
 	AI_RECEPTIONIST,
 	Conflict,
@@ -385,10 +395,13 @@ def _routed_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 
 
 def _eligible_assignee(assignee: str, team: str) -> bool:
-	"""An active Helpdesk agent (``HD Agent.is_active``) who is a member of the routed team, and not a
-	Nod-only principal (a holder of a Nod record role without protected-level read is never an
-	assignee, even with a leftover active ``HD Agent`` record; same rule as
-	``ticket_guard.is_ticket_staff``)."""
+	"""An enabled, active Helpdesk agent (``HD Agent.is_active``) who is a member of the routed team, not a
+	machine principal (``management.REFUSED_ROLES``), and not a Nod-only principal (a holder of a Nod record
+	role without protected-level read is never an assignee, even with a leftover active ``HD Agent`` record;
+	same rule as ``ticket_guard.is_ticket_staff``)."""
+	enabled, roles = management._user_roles(assignee)
+	if not enabled or management.REFUSED_ROLES & roles:
+		return False
 	if not frappe.db.get_value("HD Agent", assignee, "is_active"):
 		return False
 	if nod_access.is_nod_only_principal(assignee):
