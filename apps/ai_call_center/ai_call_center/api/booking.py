@@ -212,7 +212,9 @@ def get_my_appointments(date: str | None = None) -> dict[str, Any]:
 	if req is None:
 		raise InternalError("request_not_bound")  # unreachable: ai_method sets it
 	session, _contact = profile.lock_verified(req, lock_contact=False)
-	_contact_id, customer = booking.session_party(session)
+	contact_id, customer = booking.session_party(session)
+	if verification.customer_of(contact_id) != customer:
+		raise PolicyRefused("verification_required")
 	day = booking.parse_local_date(date) if date is not None else None
 	appointments, truncated = booking.upcoming_appointments(customer, date=day)
 	log_action(

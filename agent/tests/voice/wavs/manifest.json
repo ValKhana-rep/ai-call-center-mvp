@@ -242,7 +242,7 @@
                      "file":  "c5_reschedule_request.wav",
                      "step":  "call5 4",
                      "scripted":  true,
-                     "duration_s":  6.79,
+                     "duration_s":  7.355,
                      "sample_rate":  16000,
                      "channels":  1,
                      "bits":  16,

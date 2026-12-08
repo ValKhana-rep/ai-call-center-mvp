@@ -204,7 +204,8 @@ in aggregate, each call inside the 45–90 s aim (call 5 may run to 100 s).
    - `call7`: `call_logs` = 1, `hd_tickets` = 0 (handoff disabled), all other counted doctypes = 0.
    - `call8`: `call_logs` = 1, `ai_confirmations` >= 0 with 0 confirmed/consumed in the window, all other counted doctypes = 0.
 6. **Warm transfer without staff** (call 7): runs with handoff disabled, so no `HD Ticket` or `AI Handoff Grant` is expected.
-7. **Call 5 prerequisite** (an open Appointment for Patient A) is not in the seed: `03_appointment_booking_settings`
+7. **Call 5 prerequisite** (the open Wednesday 9 Dec 2026 14:30 appointment of Patient A,
+   `APMT-Demo Clinic - Patient A-0140`) is not in the seed: `03_appointment_booking_settings`
    says "no seeded appointments". It needs call 2's booking or a Hub fixture.
 
 ## Owner decisions needed before any live run

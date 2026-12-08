@@ -356,7 +356,10 @@ def upcoming_appointments(
 	]
 	if date is not None:
 		day_start = datetime.datetime.combine(date, datetime.time.min)
-		day_end = day_start + datetime.timedelta(days=1)
+		try:
+			day_end = day_start + datetime.timedelta(days=1)
+		except OverflowError:
+			raise InvalidRequest("local_date_invalid") from None
 		filters.append(["scheduled_time", ">=", day_start])
 		filters.append(["scheduled_time", "<", day_end])
 	rows = frappe.get_all(

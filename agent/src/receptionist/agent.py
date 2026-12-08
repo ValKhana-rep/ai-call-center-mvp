@@ -131,7 +131,9 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - To reschedule or cancel an existing appointment, verify the caller, call
       get_my_appointments (with the date if the caller named a day), and pick the appointment
       the caller described by time; if more than one matches, ask which one. Pass its
-      appointment_id and version to propose_booking.
+      appointment_id and version to propose_booking. Never read out the list; mention only
+      the appointment(s) that match what the caller said. If the result is truncated and
+      nothing clearly matches, ask the caller for the date.
     - To book, change or cancel, first call propose_booking. The caller then confirms the exact
       choice on their screen. Words in the conversation, such as "yes, book it", are never a
       confirmation. Then call book, reschedule or cancel with exactly the proposed details.

@@ -83,6 +83,7 @@ RESCHEDULE_KEYS = {"appointment_id", "status", "starts_at", "ends_at", "version"
 CANCEL_KEYS = RESCHEDULE_KEYS | {"cancelled_at"}
 CONFIRMATION = "AI Confirmation"
 REASON = "synthetic: customer cannot attend"
+OTHER_CUSTOMER = "Demo Clinic - Patient B"  # seed/04_customer.json
 
 
 # --- fixtures --------------------------------------------------------------------------------------------
@@ -232,6 +233,39 @@ class BookingToolsTestCase(VerificationTestCase):
 	@staticmethod
 	def session_name(session: dict[str, str]) -> str:
 		return session[HEADER].split(".", 1)[0]
+
+	def lose_verification(self, session: dict[str, str]) -> None:
+		frappe.db.rollback()
+		frappe.db.sql(
+			"UPDATE `tabAI Session` SET verification_expires_at = %s WHERE name = %s",
+			(add_to_date(sessions.utcnow(), minutes=-1), self.session_name(session)),  # AI Session: naive UTC
+		)
+		frappe.db.commit()
+
+	def other_customer_session(self) -> dict[str, str]:
+		"""A session verified for a second Contact linked to ANOTHER Customer (removed in cleanup)."""
+		email = f"{unique('beta')}@example.test"
+		doc = frappe.get_doc(
+			{
+				"doctype": "Contact",
+				"first_name": "BOOK03",
+				"last_name": unique("beta"),
+				"email_ids": [{"email_id": email, "is_primary": 1}],
+				"links": [{"link_doctype": "Customer", "link_name": OTHER_CUSTOMER}],
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.addCleanup(self.remove_contact, doc.name)
+		_session_id, anonymous = self.session()
+		challenge = self.challenge(anonymous, email)
+		response = self.complete(challenge, self.code_for(challenge))
+		self.assertEqual(response.status, 200, response.body)
+		return header(response.message["data"]["session_token"])
+
+	@staticmethod
+	def clock(moment: datetime.datetime) -> Any:
+		"""The site-local business clock of the booking code (``booking.now_datetime``)."""
+		return patch.object(booking_api.booking, "now_datetime", return_value=moment)
 
 	def propose_ok(self, session: dict[str, str], **body: Any) -> str:
 		response = self.call("propose_booking", session, body)
@@ -881,38 +915,7 @@ class TestFieldsAndRedaction(BookingToolsTestCase):
 # ------------------------------------------------------------------------------- review round 2 (P2)
 
 TRUSTED_ROLE = "AI Trusted Runtime"
-OTHER_CUSTOMER = "Demo Clinic - Patient B"  # seed/04_customer.json
-
-
 class TestReviewRound2(BookingToolsTestCase):
-	def lose_verification(self, session: dict[str, str]) -> None:
-		frappe.db.rollback()
-		frappe.db.sql(
-			"UPDATE `tabAI Session` SET verification_expires_at = %s WHERE name = %s",
-			(add_to_date(sessions.utcnow(), minutes=-1), self.session_name(session)),  # AI Session: naive UTC
-		)
-		frappe.db.commit()
-
-	def other_customer_session(self) -> dict[str, str]:
-		"""A session verified for a second Contact linked to ANOTHER Customer (removed in cleanup)."""
-		email = f"{unique('beta')}@example.test"
-		doc = frappe.get_doc(
-			{
-				"doctype": "Contact",
-				"first_name": "BOOK03",
-				"last_name": unique("beta"),
-				"email_ids": [{"email_id": email, "is_primary": 1}],
-				"links": [{"link_doctype": "Customer", "link_name": OTHER_CUSTOMER}],
-			}
-		).insert(ignore_permissions=True)
-		frappe.db.commit()
-		self.addCleanup(self.remove_contact, doc.name)
-		_session_id, anonymous = self.session()
-		challenge = self.challenge(anonymous, email)
-		response = self.complete(challenge, self.code_for(challenge))
-		self.assertEqual(response.status, 200, response.body)
-		return header(response.message["data"]["session_token"])
-
 	# --- B1 --------------------------------------------------------------------------------------
 
 	def test_confirm_booking_choice_refuses_a_dual_role_principal_at_the_boundary(self) -> None:
@@ -1086,11 +1089,6 @@ class TestReviewRound2(BookingToolsTestCase):
 	def booked_appointment(self, session: dict[str, str]) -> tuple[dict[str, Any], datetime.datetime]:
 		made = self.book_ok(session, next(self.slots))
 		return made, get_datetime(self.appointment(made["appointment_id"]).scheduled_time)
-
-	@staticmethod
-	def clock(moment: datetime.datetime) -> Any:
-		"""The site-local business clock of the booking code (``booking.now_datetime``)."""
-		return patch.object(booking_api.booking, "now_datetime", return_value=moment)
 
 	def propose_change(
 		self, session: dict[str, str], action: str, made: dict[str, Any], **extra: Any
@@ -1444,3 +1442,52 @@ class TestGetMyAppointments(BookingToolsTestCase):
 			},
 		)
 		self.assertRefused(stale, 409, "version_conflict", "version_mismatch")
+
+	@staticmethod
+	def _set_contact_customer(contact: str, customer: str) -> None:
+		frappe.db.rollback()
+		frappe.db.sql(
+			"UPDATE `tabDynamic Link` SET link_name = %s WHERE parent = %s AND parenttype = 'Contact' "
+			"AND link_doctype = 'Customer'",
+			(customer, contact),
+		)
+		frappe.db.commit()
+
+	def test_stale_verified_customer_refused_and_leaks_nothing(self) -> None:
+		session = self.verified_session()
+		a1 = self.book_ok(session, next(self.slots))
+		self.addCleanup(self._set_contact_customer, self.contact, SEED_CUSTOMER)
+		self._set_contact_customer(self.contact, OTHER_CUSTOMER)
+
+		refused = self.call("get_my_appointments", session)
+		self.assertRefused(refused, 403, "policy_refused", "verification_required")
+		body_json = frappe.as_json(refused.body)
+		for secret in (a1["appointment_id"], SEED_CUSTOMER, OTHER_CUSTOMER):
+			self.assertNotIn(secret, body_json)
+
+	def test_verified_contact_without_customer_refused_with_customer_not_linked(self) -> None:
+		email = f"{unique('nocust')}@example.test"
+		doc = frappe.get_doc(
+			{
+				"doctype": "Contact",
+				"first_name": "BOOK03",
+				"last_name": unique("nocust"),
+				"email_ids": [{"email_id": email, "is_primary": 1}],
+				"links": [],
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.addCleanup(self.remove_contact, doc.name)
+		_sid, anonymous = self.session()
+		challenge = self.challenge(anonymous, email)
+		complete = self.complete(challenge, self.code_for(challenge))
+		self.assertEqual(complete.status, 200, complete.body)
+		no_customer = header(complete.message["data"]["session_token"])
+
+		refused = self.call("get_my_appointments", no_customer)
+		self.assertRefused(refused, 403, "policy_refused", "customer_not_linked")
+
+	def test_max_date_overflow_refused_as_invalid_request(self) -> None:
+		session = self.verified_session()
+		overflow = self.call("get_my_appointments", session, {"date": "9999-12-31"})
+		self.assertRefused(overflow, 400, "invalid_request", "local_date_invalid")
