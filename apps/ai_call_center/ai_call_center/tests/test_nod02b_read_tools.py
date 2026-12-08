@@ -29,6 +29,7 @@ has no built assets and no outgoing Email Account):
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from unittest import mock
 
@@ -1636,7 +1637,12 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		self.assertEqual(queue.status, 200, queue.body)
 		self.assertEqual({row["ticket"] for row in queue.message["result"]}, {own["name"]})
 		for ticket in (other, teamless, shared):
-			self.assertEqual(count_name_leaks(queue.body, ticket["name"]), 0, queue.body)
+			# Digit-boundary match on the serialized body: a 4-digit name must not match inside a longer number
+			# ("...650034" in the summary timestamp). count_name_leaks is not used here: it also counts numbers
+			# equal to the name, and the queue columns carry widths (90, 100, ...) that equal ticket names such as
+			# "0090".
+			text = json.dumps(queue.body, default=str)
+			self.assertIsNone(re.search(rf"(?<![0-9]){re.escape(ticket['name'])}(?![0-9])", text), text)
 
 	def test_x07_native_paths_still_read_nothing_without_hd_agent(self) -> None:
 		"""The native paths of an own-team ticket still answer a documented denial or an empty result (the
