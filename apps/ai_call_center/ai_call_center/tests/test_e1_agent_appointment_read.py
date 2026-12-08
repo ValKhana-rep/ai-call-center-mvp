@@ -161,7 +161,12 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 				self.assertFalse(
 					frappe.has_permission(APPOINTMENT, "read", doc=self.name, user=principal.user)
 				)
-				self.assertEqual(frappe.get_list(APPOINTMENT, filters={"name": self.name}, pluck="name"), [])
+				# Without any Appointment role get_list raises; with Sales User the list condition returns nothing.
+				try:
+					listed = frappe.get_list(APPOINTMENT, filters={"name": self.name}, pluck="name")
+				except frappe.PermissionError:
+					listed = []
+				self.assertEqual(listed, [])
 
 	def test_setup_keeps_every_standard_appointment_role_and_sales_user_reads(self) -> None:
 		# Custom DocPerm must hold a row for every standard role (setup_custom_perms copies them). Removing the
