@@ -826,8 +826,8 @@ class TestAutomaticAssignment(Nod02bTestCase):
 	def test_r16_mgr_round_robin_and_load_balancing_skip_nod_only_manager(self) -> None:
 		"""R16-mgr (X-05c): a team whose rule lists an AI Operations Manager with a leftover active HD Agent
 		record first assigns only its eligible agents, under Round Robin and under Load Balancing, over three
-		cycles; the manager gets no ToDo and no DocShare; a team where the manager is the only member leaves
-		the ticket unassigned."""
+		cycles; the manager gets no ToDo and no DocShare; a team where the manager is the only member
+		(under Load Balancing too) leaves the ticket unassigned."""
 		for rule_name in ("Round Robin", "Load Balancing"):
 			with self.subTest(rule=rule_name):
 				self.check_r16_mgr(rule_name)
@@ -853,7 +853,13 @@ class TestAutomaticAssignment(Nod02bTestCase):
 		self.assertEqual(set(assigned), {a.user for a in agents})
 		self.assertEqual(frappe.db.count("ToDo", {"allocated_to": mgr.user}), 0)
 		self.assertEqual(frappe.db.count("DocShare", {"share_doctype": "HD Ticket", "user": mgr.user}), 0)
-		alone = self.ticket(self.team([mgr.user]))
+		alone_team = self.team([mgr.user])
+		alone_rule = frappe.get_doc(
+			"Assignment Rule", frappe.db.get_value("HD Team", alone_team, "assignment_rule")
+		)
+		alone_rule.rule = "Load Balancing"
+		alone_rule.save(ignore_permissions=True)
+		alone = self.ticket(alone_team)
 		frappe.db.rollback()
 		self.assertTrue(frappe.db.exists("HD Ticket", alone["name"]))
 		self.assertEqual(self.open_todos(alone["name"]), [])
@@ -1336,7 +1342,7 @@ class TestLegacyAssignmentShares(Nod02bTestCase):
 	def test_r20_closed_todo_share_removed_and_untouched_cases(self) -> None:
 		"""R20: a share matched only by a Closed ToDo is removed and the ToDo stays Closed; the share of an
 		AI Operations Manager (a Nod-only principal) with an open ToDo is removed and the ToDo Cancelled
-		(R20 inverted for managers, Nod-only principals, owner decision 2026-12-08 X-05c); the share of an
+		(R20 inverted for managers, Nod-only principals, AI Council decision 2026-12-08, X-05c); the share of an
 		Agent-holding supervisor (not Nod-only) is left alone even with a matching ToDo; a share created
 		long after the ToDo (an explicit re-share) survives."""
 		sup = self.supervisor()
@@ -1472,12 +1478,15 @@ class TestLegacyAssignmentShares(Nod02bTestCase):
 				ticket = self.ticket(self.team([mgr.user]))
 				share, todo = self.legacy(mgr.user, ticket["name"])
 				self.assertEqual(self.todo_status(todo), "Open")
+				before = self.read_v1(mgr, ticket)
+				self.assertEqual(before.status, 200, before.body)  # the legacy share does grant read
 				counts = self.row_counts()
 				nod_access.apply()
 				self.assertEqual(self.row_counts(), counts)
 				self.assertFalse(frappe.db.exists("DocShare", share))
 				self.assertEqual(self.todo_status(todo), "Cancelled")
 				self.assertTrue(frappe.db.exists("HD Ticket", ticket["name"]))
+				self.assertNothingNative(mgr, ticket)
 
 
 class TestReports(Nod02bTestCase):

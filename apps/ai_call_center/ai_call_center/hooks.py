@@ -254,7 +254,8 @@ doc_events = {
 	},
 	"Event": {"before_insert": "ai_call_center.booking_guard.event_before_insert"},
 	# Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): the share
-	# Frappe's assign_to creates for an assignee without read is refused for Nod-only supervisors.
+	# Frappe's assign_to creates for an assignee without read is refused for Nod-only principals
+	# (supervisors and AI Operations Managers).
 	# F-EVT: a share of a booking record to a booking-blind principal (or to everyone) is refused at creation.
 	"DocShare": {
 		"validate": [
@@ -273,6 +274,6 @@ override_doctype_class = {
 	"HD Article": "ai_call_center.kb_approval.AIApprovedHDArticle",
 }
 
-# Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): Nod-only supervisors are
-# never picked by HD Ticket assignment rules (mixin, composes with Helpdesk's Assignment Rule override).
+# Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): Nod-only principals
+# (supervisors and AI Operations Managers) are never picked by HD Ticket assignment rules (mixin, composes with Helpdesk's Assignment Rule override).
 extend_doctype_class = {"Assignment Rule": ["ai_call_center.nod_access.TicketAssignmentRule"]}
