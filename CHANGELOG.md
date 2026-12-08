@@ -1,9 +1,3 @@
-# Changelog
-
-## Unreleased
-
-- **Fix (n8n):** the Crypto node HMAC key is bound to credential type `crypto` (field `hmacSecret`), not `cryptoApi`, which n8n does not define. Verified against n8n-nodes-base 2.48.4 (`dist/credentials/Crypto.credentials.js`, `dist/nodes/Crypto/v2/CryptoV2.node.js`). Affects `n8n/workflows/ai-call-center-event-router.json`, `n8n/workflows/ai-call-center-error-callback.json`, `n8n/README.md`, `docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md`, and `tests/n8n_contract.py`. Credential display names are unchanged. A contract test now rejects any `cryptoApi` reference.
-
 # Changelog — v1.3 (2026-11-29)
 
 Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026-11-29 (document 14). MVP functional scope and business requirements are unchanged; requirement and scenario IDs preserved; scenario text re-expressed for v1.3 components or the Slim ARCH-01 decision where noted (e.g. E2E-09, E2E-26, E2E-33, E2E-35); component choices are replaced. Security requirements are unchanged **except one recorded deviation**: the v1.2 rule that machine credentials expire within 60 minutes cannot be met natively because Frappe API keys do not expire; this is accepted as residual risk with a rotation cadence and a revisit trigger before real data (ADR-032, docs 04 and 12).
@@ -29,6 +23,10 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 | Remediation 11 (2026-11-30) | Fixes from reviews of `1154951`: doc 14 §4 confirmation-token review note matches doc 12 §2 (`propose_booking` issues the confirmation ID, `confirm_booking_choice` records assent, `book`/`reschedule`/`cancel` require it; body unchanged); `escalate` verification rule (anonymous: new unlinked ticket only; existing or customer-linked tickets need current verification plus record authorization) in docs 03 and 12, OC-23 (KB-TKT) added and mirrored in docs 06 and 11; OC-22 drift log populated (six items, log only) |
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
+
+## Unreleased: n8n Crypto node credential type
+
+- **Fix (n8n):** the Crypto node HMAC key is bound to credential type `crypto` (field `hmacSecret`), not `cryptoApi`, which n8n does not define. Verified against n8n-nodes-base 2.48.4 (`dist/credentials/Crypto.credentials.js`, `dist/nodes/Crypto/v2/CryptoV2.node.js`). Affects `n8n/workflows/ai-call-center-event-router.json`, `n8n/workflows/ai-call-center-error-callback.json`, `n8n/README.md`, `docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md`, and `tests/n8n_contract.py`. Credential display names are unchanged. A contract test now rejects any `cryptoApi` reference.
 
 ## Unreleased: review nits follow-up (PRs #18–#20)
 
