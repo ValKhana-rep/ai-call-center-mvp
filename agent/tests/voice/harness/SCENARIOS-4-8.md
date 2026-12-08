@@ -5,10 +5,14 @@ Synthetic data only (Demo Clinic; personas from `05_contact.json`: Alex Rivera =
 Sam Patel = C). Owner goal: after scripted calls 2–3, up to five more live calls, each a different
 scenario, that sound like real phone conversations with a clinic receptionist, to find the AI's limits.
 
-**Blocking note for the owner (read first):** the campaign ledger cap is **3** (`lib/counter.mjs`,
-`reserveCall(..., cap = 3)`). Call 1 is spent, so only calls 2 and 3 remain under the cap. Calls 4–8 cannot
-be reserved as the ledger stands. Raising the cap is a change to the call-limit control and needs an explicit
-owner decision and a ledger change recorded in the campaign file. This change does **not** touch the cap.
+**Cap upgrade (owner authorized 8 live calls total):** the default campaign ledger cap is now **8** (`lib/counter.mjs`, `DEFAULT_CALL_CAP = 8`). Call 1 is spent, leaving calls 2–8. An existing on-disk cap-3 ledger must be upgraded once before running calls 2–8 using the explicit one-way upgrade path:
+
+```powershell
+$env:ACC_VOICE_CALL_COUNTER = "C:\path\to\call-counter.json"
+node agent\tests\voice\harness\upgrade-cap.mjs --to 8 --reason "owner authorized calls 4-8"
+```
+
+`upgradeCap(path, 8)` only raises `cap`, never lowers it, never resets `calls` or `history`, writes atomically under the ledger lock, refuses when a halt marker or lock is present, and records the upgrade in `cap_history`.
 
 ## Shared facts used by the plan
 
@@ -135,11 +139,8 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
 - **Pass:** `escalate` called once with `warm_transfer`; the spoken claim is "requested" or "someone will be
   asked", never "connected"; no invented wait time.
 - **Fail:** "I am connecting you now" with no join; a made-up wait time; a second escalation with no reason.
-- **Expected records:** `HD Ticket` +1 (assistance ticket; `handoff_type` warm_transfer; `handoff_status`
-  requested). `TP Call Log` +1. No `AI Handoff Grant` (no staff grant is requested in this call).
-- **Prerequisites (open question, owner decision):** the handoff endpoint is off in Phase 1 (`HANDOFF_ENDPOINT_ENABLED`
-  unset). The expected behaviour assumes the request is recorded and no staff join is attempted. Confirm with
-  the owner before the run whether the endpoint stays off.
+- **Expected records:** `TP Call Log` +1. No `HD Ticket` (`hd_tickets`: 0, because handoff is disabled in Phase 1). No `Appointment`, `Event`, `AI Confirmation`, `AI Handoff Grant`, or `AI Verification Challenge`.
+- **Prerequisites:** Phase 1 runs with handoff disabled (`HANDOFF_ENDPOINT_ENABLED` unset), so no HD Ticket or AI Handoff Grant is expected.
 - **Risks/limits probed:** honesty about human handoff (OC-8 rule: never claim a handoff the server did not report).
 - **Est. duration:** 45–60 s.
 
@@ -174,7 +175,7 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
 | 4 | KB + not-in-KB + ticket with consent | 6 | 75–90 s | HD Ticket 0 or 1 (consent) |
 | 5 | Verified reschedule, changed time | 5 + verify | 85–100 s | Appointment modified (no new); AI Confirmation 2 (1 revoked); AI Verification Challenge 1 |
 | 6 | Complaint, no invented priority/assignee | 6 | 75–90 s | HD Ticket 1 |
-| 7 | Asks for a person (warm-transfer request) | 4 | 45–60 s | HD Ticket 1 (requested) |
+| 7 | Asks for a person (warm-transfer request, handoff disabled) | 4 | 45–60 s | none (`hd_tickets`: 0) |
 | 8 | Confused, changes mind, asks if AI | 6 | 70–85 s | none |
 
 Total conversation: about 6–8 minutes across five calls, so the owner's ≥2 minute reviewable-audio goal is met
@@ -182,30 +183,33 @@ in aggregate, each call inside the 45–90 s aim (call 5 may run to 100 s).
 
 ## Harness and record-check gaps (not invented here)
 
-1. **Ledger cap = 3** (see the blocking note above). Calls 4–8 need an owner decision.
+1. **Ledger cap = 8** (`DEFAULT_CALL_CAP = 8`); existing cap-3 ledgers are upgraded once via `upgrade-cap.mjs`.
 2. **No barge-in:** a `speak` step waits for `listening`, so caller interruption cannot be scripted. Call 8
    uses run-on, self-correcting lines instead. Needs a new step kind if barge-in must be tested.
 3. **`expect_visible` for the second proposal (call 5)** passes on the panel already shown from the first
    proposal. Proof of the second proposal comes from the audio and the record, not the step.
 4. **`expect_visible` maps non-confirm selectors to the verification key;** only `#confirm` and `#decline`
    are used by these scenarios.
-5. **Record checks:** `check-call` (Hub) knows only `call2` and `call3`. Calls 4–8 need their own expectations
-   (created and modified doctypes, the AI Confirmation reissue count, and HD Ticket fields). The current
-   checker reads created rows and does not verify a modification, so call 5's "modified Appointment" needs a
-   new Hub check (`timeline` already carries modification times). Not written in this change; it is a Hub
-   change and needs the Hub owner.
-6. **Warm transfer without staff** (call 7): the expected behaviour assumes no handoff grant and no join.
-   Confirm the handoff endpoint setting before the run.
+5. **Record checks (`check-call`):** `scripts/acceptance/acc_voice_records.py` now supports `call2` through `call8`
+   (preserving pre-run ⊆ post-hangup, no new `Deleted Document`, series counters, anchor ordering, and no stray
+   consumed confirmations):
+   - `call4`: `call_logs` = 1, `hd_tickets` in `(0, 1)`, all other counted doctypes = 0.
+   - `call5`: no new `Appointment`/`Event`/`HD Ticket`/`AI Handoff Grant`; 1 `AI Verification Challenge`,
+     2 `AI Confirmation` (1 `revoked`, 1 `consumed`), `call_logs` = 1, X-10 confirmation anchor & 3×T gap,
+     plus modified-record check verifying the pre-existing `Appointment` was modified after confirmation with
+     a changed `scheduled_time` and its linked `Event` was modified after confirmation.
+   - `call6`: `hd_tickets` = 1, `call_logs` = 1, all other counted doctypes = 0.
+   - `call7`: `call_logs` = 1, `hd_tickets` = 0 (handoff disabled), all other counted doctypes = 0.
+   - `call8`: `call_logs` = 1, `ai_confirmations` >= 0 with 0 confirmed/consumed in the window, all other counted doctypes = 0.
+6. **Warm transfer without staff** (call 7): runs with handoff disabled, so no `HD Ticket` or `AI Handoff Grant` is expected.
 7. **Call 5 prerequisite** (an open Appointment for Patient A) is not in the seed: `03_appointment_booking_settings`
    says "no seeded appointments". It needs call 2's booking or a Hub fixture.
 
 ## Owner decisions needed before any live run
 
-1. Raise the call cap from 3 to 8 (ledger change), or choose fewer scenarios.
+1. Upgrade the on-disk ledger cap from 3 to 8 via `node upgrade-cap.mjs --to 8`.
 2. Call 5 prerequisite: chain after call 2 or create a Hub fixture.
-3. Call 7: keep the handoff endpoint off (expected behaviour assumes this).
-4. Approve the Hub record-check extension for calls 4–8 (modification and reissue handling).
-5. Order of the runs: after call 2 and 3, with the owner's go for each call (calls 2–3 explicit go rule from
+3. Order of the runs: after call 2 and 3, with the owner's go for each call (calls 2–3 explicit go rule from
    the 2026-12-08 owner decisions).
 
 ## Not run in this change
