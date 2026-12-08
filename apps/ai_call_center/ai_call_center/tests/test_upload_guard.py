@@ -63,15 +63,19 @@ BULK_KEY = "helpdesk.extends.data_import.bulk_insert"
 BULK_INSERT_V2 = "/api/v2/method/helpdesk.extends.data_import.bulk_insert"
 
 
-def standin(native: str, calls: list[str]) -> Callable[[], dict[str, str]]:
+def standin(native: str, calls: list[str], *, stop: bool = False) -> Callable[[], dict[str, str]]:
 	"""An inert, whitelisted zero-argument stand-in for ``native`` (``upload_file`` calls its target with no arguments).
 
 	Its module and qualified name are those of ``native``, so a guard that matches by function identity sees the same
-	name the upload route would. It records that it ran and returns a marker."""
+	name the upload route would. It records that it ran and returns a marker. With ``stop`` it raises a ValidationError
+	(417) instead: for ``bulk_insert``, which would otherwise fail on the returned dict with a 500 whose Error Log
+	snapshot stays queued in Redis (CI residue)."""
 	module, _, name = native.rpartition(".")
 
 	def stand_in() -> dict[str, str]:
 		calls.append(native)
+		if stop:
+			raise frappe.ValidationError("stand-in reached")
 		return {"stub": native}
 
 	fn = frappe.whitelist(methods=["POST"])(stand_in)
@@ -213,25 +217,20 @@ class UploadGuardTest(BoundaryTestCase):
 		sys.modules.pop(DESK_ALIAS_MODULE, None)
 		super().tearDown()
 
-	def audit_log(self) -> str:
-		"""An ``AI Action Log`` row to name as the target of a Desk write (test_api inserts the same kind of row)."""
-		with boundary.trusted_write():
-			log = frappe.get_doc(
-				{
-					"doctype": "AI Action Log",
-					"actor": "Administrator",
-					"actor_type": "system",
-					"action": unique("upload_desk"),
-					"result_code": "ok",
-				}
-			).insert(ignore_permissions=True)
-		return str(log.name)
+	def desk_target(self) -> str:
+		"""A committed public Note to name as the target of a Desk write, removed by ``Residue.cleanup`` (title prefix).
+		Not an audited DocType, so a refused request writes no ``AI Action Log`` row that would outlive the test."""
+		note = frappe.get_doc({"doctype": "Note", "title": unique("upload_desk"), "public": 1}).insert(
+			ignore_permissions=True
+		)
+		frappe.db.commit()  # the request threads read it on their own connections
+		return str(note.name)
 
-	def desk_form(self, log: str, user: str) -> dict[str, str]:
+	def desk_form(self, note: str, user: str) -> dict[str, str]:
 		"""The form ``assign_to.add`` reads from ``frappe.local.form_dict`` (no arguments are passed by the upload handler)."""
 		return {
-			"doctype": "AI Action Log",
-			"name": log,
+			"doctype": "Note",
+			"name": note,
 			"assign_to": json.dumps([user]),
 			"description": "upload route",
 		}
@@ -581,8 +580,8 @@ class UploadGuardTest(BoundaryTestCase):
 
 	def test_bulk_insert_passes_the_check_for_an_authorised_caller(self) -> None:
 		"""The same route for an authorised caller: the guard lets the request through, so the native handler resolves the
-		target (no file is sent, so the upload handler goes straight to the ``method`` branch). The response then fails in
-		``bulk_insert``, which expects a file; the assertions are that the guard did not refuse and the target ran."""
+		target (no file is sent, so the upload handler goes straight to the ``method`` branch). The stand-in stops the request
+		there (417); the assertions are that the guard did not refuse and the target ran."""
 		system = self.residue.user("upgbulk-ok", ["System Manager"])
 		for native, role in guarded_natives():
 			callers = [("administrator", self.admin_auth())]
@@ -592,7 +591,7 @@ class UploadGuardTest(BoundaryTestCase):
 				calls: list[str] = []
 				module = telephony_twilio_api if native == FETCH else setup_wizard
 				attr = native.rpartition(".")[2]
-				with patch.object(module, attr, standin(native, calls)):
+				with patch.object(module, attr, standin(native, calls, stop=True)):
 					response = http(
 						"POST",
 						BULK_INSERT,
@@ -600,6 +599,7 @@ class UploadGuardTest(BoundaryTestCase):
 						data={"target_doctype": "ToDo", "method": native},
 					)
 				who = (label, native)
+				self.assertEqual(response.status, 417, (who, response.body))
 				self.assertNotIn(upload_guard.REFUSED, json.dumps(response.body), who)
 				self.assertEqual(calls, [native], who)
 
@@ -703,9 +703,9 @@ class UploadGuardTest(BoundaryTestCase):
 	def test_desk_natives_behind_an_override_are_refused_on_the_upload_routes(self) -> None:
 		"""``assign_to.add`` and ``add_multiple`` read the request's form and are overridden by desk_guard. The upload handler
 		would run them with that form and no override, so the upload routes refuse them outright, for a System Manager and
-		for Administrator: the native never runs and no ToDo is created on the audit row."""
+		for Administrator: the native never runs and no ToDo is created on the target."""
 		system = self.residue.user("upgdesk-sys", ["System Manager"])
-		log = self.audit_log()
+		note = self.desk_target()
 		for label, headers in (("system manager", system.auth), ("administrator", self.admin_auth())):
 			for native in (ASSIGN_ADD, ASSIGN_MULTIPLE):
 				for path in ("/api/method/upload_file", "/api/v2/method/upload_file"):
@@ -715,10 +715,11 @@ class UploadGuardTest(BoundaryTestCase):
 							"POST",
 							path,
 							headers={**headers, **ACCEPT},
-							data={"method": native, **self.desk_form(log, system.user)},
+							data={"method": native, **self.desk_form(note, system.user)},
 						)
 					self.assert_refused((label, path, native), response, calls)
-			todos = frappe.db.count("ToDo", {"reference_type": "AI Action Log", "reference_name": log})
+			frappe.db.rollback()  # fresh snapshot: a ToDo would be committed by a request connection
+			todos = frappe.db.count("ToDo", {"reference_type": "Note", "reference_name": note})
 			self.assertEqual(todos, 0, label)
 
 	def test_an_alias_of_a_desk_native_is_refused_by_the_native_it_resolves_to(self) -> None:
@@ -728,16 +729,17 @@ class UploadGuardTest(BoundaryTestCase):
 		probe = ModuleType(DESK_ALIAS_MODULE)
 		probe.assign_add = assign_to.add  # type: ignore[attr-defined]
 		sys.modules[DESK_ALIAS_MODULE] = probe
-		log = self.audit_log()
+		note = self.desk_target()
 		for path in ("/api/method/upload_file", "/api/v2/method/upload_file"):
 			response = http(
 				"POST",
 				path,
 				headers={**system.auth, **ACCEPT},
-				data={"method": f"{DESK_ALIAS_MODULE}.assign_add", **self.desk_form(log, system.user)},
+				data={"method": f"{DESK_ALIAS_MODULE}.assign_add", **self.desk_form(note, system.user)},
 			)
 			self.assert_refused((path, "alias"), response, [])
-		todos = frappe.db.count("ToDo", {"reference_type": "AI Action Log", "reference_name": log})
+		frappe.db.rollback()
+		todos = frappe.db.count("ToDo", {"reference_type": "Note", "reference_name": note})
 		self.assertEqual(todos, 0)
 
 	def test_v2_static_route_with_a_truthy_cmd_is_not_refused_by_the_hook(self) -> None:
@@ -825,7 +827,7 @@ class UploadGuardMcpTest(NodMcpCase):
 	def test_mcp_call_method_on_bulk_insert_passes_the_guard_for_an_authorised_caller(self) -> None:
 		system = self.residue.user("upgmcpbulk-ok", ["System Manager"])
 		calls: list[str] = []
-		with patch.object(telephony_twilio_api, "fetch_applications", standin(FETCH, calls)):
+		with patch.object(telephony_twilio_api, "fetch_applications", standin(FETCH, calls, stop=True)):
 			body = call_method(BULK_KEY, {"target_doctype": "ToDo", "method": FETCH})
 			response, _ = self.mcp(self.bearer(system), body)
 		self.assertEqual(response.status, 200, response.body)
