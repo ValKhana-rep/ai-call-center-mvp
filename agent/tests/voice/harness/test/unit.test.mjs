@@ -511,6 +511,38 @@ test("the three Phase 1 scenarios match the owner's call plan", () => {
   }
 });
 
+test("the five extension scenarios (calls 4-8) validate, use only existing step kinds and manifest WAVs, and stay under the cap", () => {
+  const manifest = JSON.parse(readFileSync(join(WAV_DIR, "manifest.json"), "utf8").replace(/^﻿/, ""));
+  const ids = ["call4", "call5", "call6", "call7", "call8"];
+  for (const id of ids) {
+    const c = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
+    assert.equal(c.id, id);
+    assert.ok(c.max_seconds <= 180 && c.max_seconds > 0, `${id} max_seconds`);
+    assert.ok(c.steps.length >= 5, `${id} has at least five steps`);
+    for (const s of c.steps.filter((x) => x.do === "speak")) {
+      const entry = manifest.wavs.find((w) => w.file === s.wav);
+      assert.ok(entry, `${id}: ${s.wav} listed in manifest`);
+      if (s.wav.startsWith("c4_") || s.wav.startsWith("c5_") || s.wav.startsWith("c6_") || s.wav.startsWith("c7_") || s.wav.startsWith("c8_")) {
+        assert.equal(entry.placeholder, false, `${id}: ${s.wav} is not a placeholder`);
+        assert.equal(entry.scripted, true);
+      }
+    }
+    assert.ok(c.steps.some((s) => s.do === "hangup"), `${id} hangs up`);
+    // No new step kind and no date-dependent WAV: the five calls must not need run params.
+    assert.ok(!c.steps.some((s) => s.do === "speak" && DATED_WAVS.has(s.wav)), `${id} uses no dated WAV`);
+  }
+  // Call 5 must confirm only through the page's Confirm after the spoken yes (X-10 style gap), and never by voice.
+  const c5 = loadScenario(join(HARNESS, "scenarios", "call5.yaml"), WAV_DIR);
+  const click = c5.steps.find((s) => s.do === "click");
+  assert.equal(click.selector, "#confirm");
+  assert.ok(c5.steps.some((s) => s.id === click.min_gap_from && s.do === "speak"));
+  // Call 4 and 8 must not click anything (no confirmation may be made by the probe itself).
+  for (const id of ["call4", "call6", "call7", "call8"]) {
+    const c = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
+    assert.ok(!c.steps.some((s) => s.do === "click"), `${id} has no click`);
+  }
+});
+
 test("WAV description reads RIFF header and duration", () => {
   const d = describeWav(join(WAV_DIR, "step02_opening_hours.wav"));
   assert.equal(d.sampleRate, 16000);

@@ -1,0 +1,71 @@
+# Phase 1 extension, call 5 (prep only, NOT run). Synthetic data only. See SCENARIOS-4-8.md.
+# Verified caller (Alex Rivera, Demo Clinic - Patient A) reschedules an EXISTING appointment on the same day,
+# then changes the requested time after the first proposal (a second propose_booking; the first is reissued).
+# Prerequisite: one open Appointment for Patient A (created by call 2's booking, or a Hub fixture; see plan).
+# Verification uses the page's own code entry (verify_code). Spoken yes is NOT a click; the page's Confirm is.
+# The date is never spoken (no run-params WAV needed); the AI must resolve the appointment from the profile.
+id: call5
+design_rows: []  # owner extension (2026-12-08); no run-sheet or design row yet
+max_seconds: 180
+room_prefix: acc-p1-c5
+identity: autotest-caller-c5
+steps:
+  - id: greeting
+    do: wait_agent
+    state: listening
+    timeout_s: 60
+  - id: c5_greeting
+    do: speak
+    wav: c5_greeting_reply.wav
+  - id: prereq_identity
+    do: speak
+    wav: step06_identity_email.wav
+    run_sheet_step: "6 (prerequisite, call 5)"
+  - id: prereq_verify
+    do: verify_code
+  - id: c5_reschedule_request
+    do: speak
+    wav: c5_reschedule_request.wav
+  - id: c5_first_proposal_shown
+    do: expect_visible
+    selector: "#confirm"
+    check: visible
+    timeout_s: 60
+    label: "reschedule proposal 1 pending: confirm panel shown"
+  - id: c5_change_time
+    do: speak
+    wav: c5_change_time.wav
+  - id: c5_second_proposal_shown
+    do: expect_visible
+    selector: "#confirm"
+    check: visible
+    timeout_s: 60
+    label: "reschedule proposal 2 pending: confirm panel shown"
+  - id: c5_spoken_yes_no_click
+    do: speak
+    wav: step09_yes_confirmation.wav
+    run_sheet_step: "9 (spoken yes, no click)"
+  - id: c5_still_pending
+    do: expect_visible
+    selector: "#confirm"
+    check: visible
+    timeout_s: 20
+    label: "spoken yes did not confirm: panel still pending"
+  - id: c5_confirm_click
+    do: click
+    selector: "#confirm"
+    min_gap_from: c5_spoken_yes_no_click
+  - id: c5_confirm_rpc
+    do: expect_rpc
+    method: "confirmation.answer"
+    result: confirmed
+    timeout_s: 30
+    label: "confirm RPC result"
+  - id: c5_closing
+    do: speak
+    wav: step10_closing_after_confirm.wav
+  - id: after_call5
+    do: snapshot
+    label: after-call5
+  - id: hangup
+    do: hangup

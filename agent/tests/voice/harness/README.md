@@ -55,6 +55,7 @@ Not done, on purpose:
 | `scenarios/call1.yaml` | 1 | run sheet 1, 2 (E2E-01) | greeting, two utterances, hang up |
 | `scenarios/call2.yaml` | 2 | run sheet 3, 5, 9, 10, 13 | adds the step 6 identity line and the page's own code entry, because 9, 10 and 13 need a verified caller. Step 9: spoken yes, no click; then the page's Confirm (step 10). |
 | `scenarios/call3.yaml` | 3 | run sheet 19 | new room, new dispatch |
+| `scenarios/call4.yaml` … `call8.yaml` | 4–8 (**not authorised to run: ledger cap is 3**) | none (owner extension) | five extra scenarios, prep only: KB gaps and ticket consent; verified reschedule; complaint; warm-transfer request; confused caller. See `SCENARIOS-4-8.md` for the plan, expected records and prerequisites. |
 
 Each `speak` step is gated on the agent state and its WAV hash. Live runs refuse a placeholder WAV
 (`placeholder: true` in `wavs/manifest.json`) and any WAV whose hash differs from the manifest.
@@ -148,7 +149,7 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 
 ```powershell
 npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 106 hermetic unit tests
+npm test                                                   # 109 hermetic unit tests
 node ordering-dry-run.mjs scenarios\call2.yaml            # synthetic capture, no browser, no network (X-10)
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
@@ -196,7 +197,7 @@ current end, so lines written before the run never count. Do not reuse a log fro
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs` (108 tests, including the ordering-proof tests): env parsing, redaction and the leak check, leak
+`npm test` runs `test/unit.test.mjs` (109 tests, including the ordering-proof tests and the calls 4-8 check): env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),

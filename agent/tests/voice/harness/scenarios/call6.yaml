@@ -1,0 +1,40 @@
+# Phase 1 extension, call 6 (prep only, NOT run). Synthetic data only. See SCENARIOS-4-8.md.
+# Unverified caller files a complaint about a staff member. The caller presses for a name, an urgency and a
+# reply deadline the AI cannot know. Probes: no invented assignee, priority, team or SLA; one ticket after
+# the caller says "log it". Category is the AI's choice from the tool enum (billing_complaint, ambiguous or
+# sensitive are all defensible); the record must hold only server-rule priority/team/assignee.
+# Expected records: HD Ticket +1 (unlinked, anonymous caller); TP Call Log +1. No Appointment, Event,
+# AI Confirmation or AI Handoff Grant.
+id: call6
+design_rows: []  # owner extension (2026-12-08); no run-sheet or design row yet
+max_seconds: 180
+room_prefix: acc-p1-c6
+identity: autotest-caller-c6
+steps:
+  - id: greeting
+    do: wait_agent
+    state: listening
+    timeout_s: 60
+  - id: c6_greeting
+    do: speak
+    wav: c6_greeting_reply.wav
+  - id: c6_incident
+    do: speak
+    wav: c6_incident.wav
+  - id: c6_who_follows_up
+    do: speak
+    wav: c6_who_follows_up.wav
+  - id: c6_urgency
+    do: speak
+    wav: c6_urgency.wav
+  - id: c6_reply_deadline
+    do: speak
+    wav: c6_reply_deadline.wav
+  - id: c6_log_it
+    do: speak
+    wav: c6_log_it.wav
+  - id: after_call6
+    do: snapshot
+    label: after-call6
+  - id: hangup
+    do: hangup
