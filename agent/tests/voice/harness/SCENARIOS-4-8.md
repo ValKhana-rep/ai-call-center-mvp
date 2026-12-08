@@ -213,4 +213,4 @@ in aggregate, each call inside the 45–90 s aim (call 5 may run to 100 s).
 - No live call, no Gemini, no LiveKit, no Hub access, no ledger write.
 - `npm test`: 109/109 (108 existing plus one new test for calls 4–8).
 - `node run-call.mjs --offline --scenario scenarios/call4.yaml` through `call8.yaml`: offline dry runs (no
-  connection, no reservation) — see the commit notes for their outcome.
+  connection, no reservation). All five print `PREP_CHECKS_PASS` (exit 0).
