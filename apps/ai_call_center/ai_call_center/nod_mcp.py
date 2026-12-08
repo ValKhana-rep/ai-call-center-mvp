@@ -47,7 +47,8 @@ TOOL = boundary.MCP_CALL_TOOL  # call_method: the only tool a gated principal ma
 MCP_PATHS = (boundary.MCP_PATH, f"{boundary.MCP_PATH}/")  # Frappe's url map has strict_slashes=False
 ALLOWED_PROTOCOL_METHODS = frozenset({"initialize", "ping", "server/discover", "tools/list"})
 TOOLS_LIST = "tools/list"
-# Set on ``frappe.local`` by :func:`_gate` for a gated principal's tools/list; read by :func:`shape_tools_list`.
+# Set on ``frappe.local`` by :func:`_gate` for a gated principal's tools/list (value: the caller's roles); read by
+# :func:`shape_tools_list`. Absent (None) for every other request.
 TOOLS_LIST_FLAG = "nod_mcp_tools_list"
 # Holders of these roles are refused in addition to the protected-field rule (council 2026-12-07).
 MIXED_ROLES = frozenset({"Agent", "Agent Manager"})
@@ -106,39 +107,56 @@ def execute_over_mcp_allowed() -> bool:
 
 # --- tools/list (council 2026-12-08, TOOLSELECT) -------------------------------------------------------
 
-# The targets a gated principal can reach, in the order they are listed. execute_action is listed only while
+# The targets a gated principal can reach, in the order they are listed. A target is listed only when the caller
+# holds one of its TARGETS roles (the gate's role_missing check); execute_action only while
 # execute_over_mcp_allowed() is true; approve_action is never listed (it is refused for every Nod role).
 LISTED_TARGETS = (QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION, EXECUTE_ACTION)
 
 
-def _listed_targets() -> tuple[str, ...]:
-	return tuple(t for t in LISTED_TARGETS if t != EXECUTE_ACTION or execute_over_mcp_allowed())
+def _listed_targets(held: frozenset[str]) -> tuple[str, ...]:
+	return tuple(
+		t
+		for t in LISTED_TARGETS
+		if held & set(TARGETS[t].roles) and (t != EXECUTE_ACTION or execute_over_mcp_allowed())
+	)
 
 
-def _target_lines() -> list[str]:
+def _target_lines(listed: tuple[str, ...]) -> list[str]:
 	lines = [
 		f"- {QUERY_REPORT}: run a report. args: report_name and filters (only the filter keys listed). Reports: "
 		"AI Team Queue (filters: status_category Open, Paused or Resolved; team; priority) lists the open tickets of "
 		"your own teams, each with response_by and resolution_by dates, so it answers questions about tickets on your "
 		"team, including overdue ones. AI Operations KPIs (filters: from_date, to_date, grouping). AI Staffing "
 		"Suggestion (filters: to_date, shift_minutes, target_utilization).",
-		f"- {TICKET_DETAIL}: read one ticket. args: ticket_id.",
-		f"- {REQUEST_ACTION} (keyed): propose an action for a person to approve; it does not change the ticket. args: "
-		"action (reassign_ticket with args.assignee, or request_callback), target_id, args, reason, expected_version.",
 	]
-	if execute_over_mcp_allowed():
+	if TICKET_DETAIL in listed:
+		lines.append(f"- {TICKET_DETAIL}: read one ticket. args: ticket_id.")
+	if REQUEST_ACTION in listed:
+		lines.append(
+			f"- {REQUEST_ACTION} (keyed): propose an action for a person to approve; it does not change the ticket. "
+			"args: action (reassign_ticket with args.assignee, or request_callback), target_id, args, reason, "
+			"expected_version."
+		)
+	if EXECUTE_ACTION in listed:
 		lines.append(f"- {EXECUTE_ACTION} (keyed): run an approved proposal once. args: proposal_id, approval_id.")
 	return lines
 
 
-def call_method_definition() -> dict[str, Any]:
+def call_method_definition(held: frozenset[str]) -> dict[str, Any]:
 	"""The one tool a gated principal sees: ``call_method``, its method enum and description naming only the targets
-	that currently work. Read at request time, so the execute line follows the site flag."""
+	that work for the caller's roles. Read at request time, so the execute line follows the site flag."""
+	listed = _listed_targets(held)
+	keyed = any(TARGETS[t].keyed for t in listed)
 	description = "\n".join(
 		[
 			"Call one ACC operation by its dotted name in method, with its arguments in args. Any other name is refused."
-			" A keyed operation also needs idempotency_key in args, a unique string per attempt.",
-			*_target_lines(),
+			+ (
+				" A keyed operation also needs idempotency_key in args: one key per logical operation, reused unchanged"
+				" when retrying that same operation."
+				if keyed
+				else ""
+			),
+			*_target_lines(listed),
 		]
 	)
 	return {
@@ -149,7 +167,7 @@ def call_method_definition() -> dict[str, Any]:
 			"properties": {
 				"method": {
 					"type": "string",
-					"enum": list(_listed_targets()),
+					"enum": list(listed),
 					"description": "The operation's dotted name.",
 				},
 				"args": {"type": "object", "description": "The operation's arguments, as the description lists them."},
@@ -166,17 +184,18 @@ def shape_tools_list(response: Any) -> None:
 	``boundary.after_request`` (the transport has already built the response; the same shape as the ``isError``
 	rewrite there). Only :func:`_gate` sets the flag, so every other principal keeps Frappe's native list. Never
 	raises, and fails closed: a body that cannot be rebuilt becomes a JSON-RPC internal error, never the native list."""
-	if response is None or not getattr(frappe.local, TOOLS_LIST_FLAG, False) or response.status_code != 200:
+	held = getattr(frappe.local, TOOLS_LIST_FLAG, None)
+	if response is None or held is None or response.status_code != 200:
 		return
 	try:
 		body = json.loads(response.get_data(as_text=True) or "null")
 		result = body["result"]
 		if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
 			raise ValueError("not a tools/list result")
-		result["tools"] = [call_method_definition()]
+		result["tools"] = [call_method_definition(frozenset(held))]
 		response.set_data(json.dumps(body))
 	except Exception as exc:
-		frappe.logger("ai_call_center.nod_mcp").error(f"nod mcp tools/list shaping failed: {type(exc).__qualname__}")
+		# Replace the body first: nothing after this point may leave the native list in place.
 		ctx = getattr(frappe.local, "mcp_request", None)
 		response.status_code = 500
 		response.mimetype = "application/json"
@@ -189,6 +208,12 @@ def shape_tools_list(response: Any) -> None:
 				}
 			)
 		)
+		try:
+			frappe.logger("ai_call_center.nod_mcp").error(
+				f"nod mcp tools/list shaping failed: {type(exc).__qualname__}"
+			)
+		except Exception:
+			pass  # diagnostics only; the reply is already the fail-closed error
 
 
 # --- rate limit ------------------------------------------------------------------------------------
@@ -454,7 +479,7 @@ def _gate(user: str, roles: set[str]) -> None:
 			return
 		_refuse("notification_not_allowed", user=user)
 	if method == TOOLS_LIST:
-		setattr(frappe.local, TOOLS_LIST_FLAG, True)  # the list is shaped in after_request (shape_tools_list)
+		setattr(frappe.local, TOOLS_LIST_FLAG, frozenset(roles))  # shaped in after_request (shape_tools_list)
 		return
 	if method in ALLOWED_PROTOCOL_METHODS:
 		return

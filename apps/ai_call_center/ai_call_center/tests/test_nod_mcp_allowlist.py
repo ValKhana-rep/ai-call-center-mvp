@@ -223,7 +223,12 @@ class TestProtocolAndPrincipals(NodMcpCase):
 
 	def test_tools_list_advertises_only_call_method_to_a_gated_principal(self) -> None:
 		"""Council 2026-12-08 (TOOLSELECT): a gated principal's tools/list names call_method alone, with a method enum
-		and a description of the working targets; the native tools stay refused on tools/call (the refusal tests)."""
+		and a description of the targets that work for the caller's roles; the native tools stay refused on tools/call
+		(the refusal tests). The manager is refused ticket_detail and request_action (role_missing), so it sees neither."""
+		expected = {
+			SUPERVISOR: [QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION],  # execute_action is off by default
+			MANAGER: [QUERY_REPORT],
+		}
 		for role in NOD_ROLES:
 			with self.subTest(role=role):
 				principal = self.residue.user(f"list-{role.split()[-1]}", [role], keys=False)
@@ -234,13 +239,17 @@ class TestProtocolAndPrincipals(NodMcpCase):
 				tool = tools[0]
 				self.assertEqual(tool["inputSchema"]["required"], ["method"])
 				self.assertFalse(tool["inputSchema"]["additionalProperties"])
-				self.assertEqual(
-					tool["inputSchema"]["properties"]["method"]["enum"],
-					[QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION],  # execute_action is off by default
-				)
+				self.assertEqual(tool["inputSchema"]["properties"]["method"]["enum"], expected[role])
 				text = tool["description"]
-				for target in (QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION):
-					self.assertIn(target, text)
+				for target in (QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION, EXECUTE_ACTION):
+					if target in expected[role]:
+						self.assertIn(target, text)
+					else:
+						self.assertNotIn(target, text)
+				if REQUEST_ACTION in expected[role]:
+					self.assertIn("reused unchanged when retrying", text)  # one key per logical operation
+				else:
+					self.assertNotIn("idempotency_key", text)
 				self.assertIn("report_name", text)
 				self.assertIn("AI Team Queue", text)
 				self.assertIn("overdue", text)
@@ -290,7 +299,7 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		from werkzeug.wrappers import Response
 
 		response = Response("data: not-json", status=200, mimetype="text/event-stream")
-		setattr(frappe.local, nod_mcp.TOOLS_LIST_FLAG, True)
+		setattr(frappe.local, nod_mcp.TOOLS_LIST_FLAG, frozenset({SUPERVISOR}))
 		try:
 			nod_mcp.shape_tools_list(response)
 		finally:
@@ -300,6 +309,26 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		body = json.loads(response.get_data(as_text=True))
 		self.assertEqual(body["error"]["code"], protocol.INTERNAL_ERROR)
 		self.assertNotIn("result", body)
+
+	def test_tools_list_shaping_fails_closed_when_the_logger_also_fails(self) -> None:
+		"""The native list must never survive a shaping failure, even when the diagnostic logger raises too."""
+		from werkzeug.wrappers import Response
+
+		native = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "list_documents"}]}})
+		response = Response(native, status=200, mimetype="application/json")
+		setattr(frappe.local, nod_mcp.TOOLS_LIST_FLAG, frozenset({SUPERVISOR}))
+		try:
+			with (
+				patch.object(nod_mcp, "call_method_definition", side_effect=RuntimeError("shape")),
+				patch.object(frappe, "logger", side_effect=OSError("log dir")),
+			):
+				nod_mcp.shape_tools_list(response)
+		finally:
+			delattr(frappe.local, nod_mcp.TOOLS_LIST_FLAG)
+		self.assertEqual(response.status_code, 500)
+		body = json.loads(response.get_data(as_text=True))
+		self.assertEqual(body["error"]["code"], protocol.INTERNAL_ERROR)
+		self.assertNotIn("list_documents", response.get_data(as_text=True))
 
 	def test_refused_protocol_method_is_a_jsonrpc_403_with_a_refusal_row(self) -> None:
 		principal = self.manager("proto")
