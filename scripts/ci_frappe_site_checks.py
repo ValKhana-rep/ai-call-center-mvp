@@ -152,6 +152,16 @@ def check_seed() -> None:
         not frappe.db.get_value("User", "mis.mgr@example.test", "api_key"),
         "mis.mgr@example.test must not have a seeded API key",
     )
+    # new_password is transient, never stored. A stored password or api_secret is encrypted
+    # in __Auth; raise_exception=False gives None when there is no row and prints nothing.
+    # local import: the root test stub of frappe has no frappe.utils.password module
+    from frappe.utils.password import get_decrypted_password
+
+    for fieldname in ("password", "api_secret"):
+        stored = get_decrypted_password(
+            "User", "mis.mgr@example.test", fieldname, raise_exception=False
+        )
+        ensure(not stored, f"mis.mgr@example.test must not have a stored {fieldname}")
     service_roles = frappe.get_all(
         "Has Role", filters={"parent": SERVICE_USER, "parenttype": "User"}, pluck="role"
     )
