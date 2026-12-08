@@ -1,0 +1,41 @@
+// Mints a short-lived participant token with the installed `lk` CLI (local JWT signing; no network
+// call is made by this helper itself). The token is returned to the caller only. Never print it.
+import { spawn } from "node:child_process";
+
+const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+export function mintParticipantToken({ room, identity, validFor = "15m", agent, env, lkBin = "lk" }) {
+  const args = ["token", "create", "--join", "--room", room, "--identity", identity, "--valid-for", validFor, "--token-only"];
+  if (agent) args.push("--agent", agent);
+  return new Promise((resolve, reject) => {
+    const child = spawn(lkBin, args, { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("error", (e) => reject(new Error(`lk not runnable: ${e.code || "error"}`)));
+    child.on("close", (code) => {
+      const token = out.trim();
+      if (code !== 0 || !JWT_SHAPE.test(token)) {
+        // stderr is never echoed: it may contain the key name or an argument value.
+        reject(new Error(`lk token create failed (exit ${code}); stderr withheld`));
+        return;
+      }
+      resolve(token);
+    });
+  });
+}
+
+// Non-secret claims only: room, identity (sub), lifetime and dispatch flag. The signature and the
+// token itself are never returned.
+export function decodeClaims(token) {
+  const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+  const start = payload.nbf ?? payload.iat;
+  return {
+    room: payload.video?.room ?? null,
+    roomJoin: payload.video?.roomJoin === true,
+    identity: payload.sub ?? null,
+    ttl_seconds: payload.exp - start,
+    has_agent_dispatch: Array.isArray(payload.roomConfig?.agents) && payload.roomConfig.agents.length > 0,
+  };
+}
