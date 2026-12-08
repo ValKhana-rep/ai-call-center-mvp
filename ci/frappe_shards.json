@@ -84,7 +84,7 @@
       "seconds": 0.0
     },
     "ai_call_center.tests.test_kb_tkt2_tickets": {
-      "tests": 26,
+      "tests": 27,
       "seconds": 37.1
     },
     "ai_call_center.tests.test_kb_token_search": {
@@ -100,7 +100,7 @@
       "seconds": 54.0
     },
     "ai_call_center.tests.test_nod02c_management": {
-      "tests": 47,
+      "tests": 48,
       "seconds": 140.1
     },
     "ai_call_center.tests.test_nod_mcp_allowlist": {

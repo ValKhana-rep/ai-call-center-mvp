@@ -24,6 +24,10 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: X-05b assignee predicate alignment
+
+- Nod-only principals (R29: `AI Operations Manager` as well as `AI Team Supervisor`, via `nod_access.is_nod_only_principal`) are refused as assignees by `management` `reassign_ticket` (`_assignee_eligible`), and `ticket.assign_ticket` (`_eligible_assignee`) now also refuses disabled users and `REFUSED_ROLES` holders; tests in `test_nod02c_management` and `test_kb_tkt2_tickets`, `ci/frappe_min_tests.txt` 735 → 737.
+
 ## Unreleased: A-10 acceptance fixtures and manifest
 
 - **`deploy/refresh/fixtures.py`.** Sets `response_by` and `resolution_by` on every `demo-fx-*` ticket relative to run time: `in-team-1`, `complaint-2` and `out-of-team-1` are overdue, `report-1` is overdue on response only, the rest are on time. Keeps the 10:00 appointment on every weekday and books nothing at 14:00, 15:00 or 16:00, so free slots remain for the voice booking test. Prints one `@@MANIFEST@@` JSON line (users, teams, tickets with IDs and due state, team queues, appointments, free slots, the Nod test-ID map) with no secrets and no contact details.

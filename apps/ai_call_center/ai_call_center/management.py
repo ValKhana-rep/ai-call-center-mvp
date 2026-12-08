@@ -517,12 +517,12 @@ def _open_assignees(ticket: str) -> list[Any]:
 
 def _assignee_eligible(assignee: Any, team: str | None, requester: str | None = None) -> bool:
 	"""An enabled, active ``HD Agent`` (``helpdesk/utils.py:42-58``), no machine principal, neither the
-	requester nor a restricted Nod principal (a Nod-only supervisor is not Helpdesk staff, even with a leftover
-	active ``HD Agent`` record), and a member of the ticket's team when it has one (``HD Team.users`` ->
-	``HD Team Member.user``)."""
+	requester nor a Nod-only principal (R29: an ``AI Team Supervisor`` or ``AI Operations Manager`` without a
+	protected-level role is not Helpdesk staff, even with a leftover active ``HD Agent`` record), and a member
+	of the ticket's team when it has one (``HD Team.users`` -> ``HD Team Member.user``)."""
 	if not isinstance(assignee, str) or not assignee or assignee in ("Guest", "Administrator"):
 		return False
-	if assignee == requester or nod_access.is_restricted_nod_principal(assignee):
+	if assignee == requester or nod_access.is_nod_only_principal(assignee):
 		return False
 	enabled, roles = _user_roles(assignee)
 	if not enabled or REFUSED_ROLES & roles:

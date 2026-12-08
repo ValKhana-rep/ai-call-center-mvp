@@ -1482,6 +1482,27 @@ class TestNarrowRequesterC2(ManagementTestCase):
 		frappe.db.rollback()
 		self.assertEqual(frappe.db.count(PROPOSAL, {"principal_id": requester.user}), 1)  # only the control
 
+	def test_nod_operations_manager_with_leftover_hd_agent_is_not_an_eligible_assignee(self) -> None:
+		"""R29: an ``AI Operations Manager`` with no protected-level role is Nod-only, not Helpdesk staff, even
+		with a leftover active ``HD Agent`` record and team membership. ``reassign_ticket`` refuses it at the
+		request (and again at execution, the same check); an ordinary agent of the team is accepted."""
+		ticket = self.ticket()
+		requester = self.manager("requester")
+		ops = self.manager("ops", [nod_access.MANAGER_ROLE])
+		agent = self.agent()
+		self.hd_agent_record(ops)  # removes the Agent role Helpdesk adds on HD Agent insert
+		frappe.db.rollback()
+		frappe.clear_cache(user=ops.user)
+		self.assertTrue(nod_access.is_nod_only_principal(ops.user))
+		self.assertFalse(nod_access.is_restricted_nod_principal(ops.user))  # not a supervisor
+		corr = self.residue.correlation("elig-ops")
+		response = self.request(requester, ticket, args={"assignee": ops.user}, corr=corr)
+		self.assertDenied(
+			response, 403, "policy_refused", corr, actor=requester.user, reason="assignee_not_eligible"
+		)
+		control = self.request(requester, ticket, args={"assignee": agent})
+		self.assertEqual(control.status, 200, control.body)  # control: an ordinary eligible agent is accepted
+
 	def test_disabled_requester_is_refused(self) -> None:
 		ticket = self.ticket()
 		assignee = self.agent()
