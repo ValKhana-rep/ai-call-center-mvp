@@ -42,7 +42,7 @@ Creates:
   Due dates (A-10)     response_by / resolution_by set on every demo-fx ticket, relative to run time (DUE_HOURS).
   Free slots (A-10)    a candidate start (14:00, 15:00, 16:00) is free only when no open appointment starts less than
                        one booking duration away from it (Appointment Booking Settings, 30 minutes when unset).
-  Manifest (A-10)      one line on stdout: MANIFEST_MARK + JSON (users, teams, tickets with due state, appointments,
+  Manifest (A-10)      one line on stdout: MANIFEST_MARK + JSON (users, teams, tickets with due state, bookings,
                        free slots, identities block, overdue definition, Nod test-ID map and its ready flag). No
                        secrets, no keys, no password fields, no contact details. refresh.sh saves it.
 Not created: API keys, anything in AI Automation Settings, any delivery or mail setting.
@@ -91,7 +91,7 @@ APPT_TIME = "10:00:00"
 PHONE = "+1-876-555-0101"  # written to the appointment only; never into the manifest or stdout
 CUSTOMER_PREFIX = "Demo FX Patient"
 MANIFEST_MARK = "@@MANIFEST@@"
-MANIFEST_SCHEMA = 3
+MANIFEST_SCHEMA = 4
 DEFAULT_DURATION = (
     30  # minutes, when Appointment Booking Settings has no usable appointment_duration
 )
@@ -545,7 +545,7 @@ def build_manifest(
     teams,
     tickets,
     user_permissions,
-    appointments,
+    bookings,
     slots,
     customers,
     identities=None,
@@ -588,7 +588,7 @@ def build_manifest(
         "team_queues": team_queues,
         "user_permissions": user_permissions,
         "customers": customers,
-        "appointments": appointments,
+        "bookings": bookings,
         "free_slots": slots,
         "nod_test_map_ready": bool(nod_ready),
         "nod_test_map_principal": SUP_A,
@@ -666,7 +666,7 @@ def collect_manifest(now, days):
         filters={"user": NONWRITE, "allow": "HD Team"},
         fields=["user", "allow", "for_value"],
     )
-    appointments = []
+    bookings = []
     if days:
         for row in frappe.get_all(
             "Appointment",
@@ -680,7 +680,7 @@ def collect_manifest(now, days):
             fields=["customer_name", "scheduled_time"],
             order_by="scheduled_time asc",
         ):
-            appointments.append(
+            bookings.append(
                 {"customer_name": row.customer_name, "scheduled_time": _text(row.scheduled_time)}
             )
     booked = []
@@ -709,7 +709,7 @@ def collect_manifest(now, days):
         teams,
         tickets,
         [{"user": p.user, "allow": p.allow, "for_value": p.for_value} for p in permissions],
-        appointments,
+        bookings,
         slots,
         customers,
         identities=identities,

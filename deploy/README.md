@@ -199,7 +199,7 @@ Re-running a refresh whose services already run the target release on their inte
   - `ops.manager@example.test` is still created for `postcheck.py`. It is a legacy refresh-fixture identity and is not used for Nod or MIS acceptance rows.
 - **Manifest.** The writer prints one line, `@@MANIFEST@@{…}`. `refresh.sh` saves it as `fixtures-manifest.json` next to `fixtures.out` and prints its path. It holds:
   - `identities`: `SUP-A`, `SUP-B`, `SUP-OUT`, `MIS`, `STAFF-1` and `READBACK`, each with `user` (the Frappe User ID), `present`, `enabled`, `roles`, `hd_agent` and `teams`, read from the database. No keys, tokens or password fields.
-  - `users` (each row keyed `user`, the Frappe User ID; schema 3), `teams`, `tickets` with IDs, team, assignees, due dates and `due_state`, `user_permissions`, `customers`, `appointments` (customer name and start time only, no contact fields) and `free_slots`.
+  - `users` (each row keyed `user`, the Frappe User ID; schema 4 renames `appointments` to `bookings`), `teams`, `tickets` with IDs, team, assignees, due dates and `due_state`, `user_permissions`, `customers`, `bookings` (synthetic appointments: customer name and start time only, no contact fields) and `free_slots`.
   - `overdue_definition`, `overdue_ids`, `team_queues`. Two overdue lists are kept separate. `overdue_resolution` holds IDs whose `resolution_by` is past (`demo-fx-in-team-1`, `demo-fx-complaint-2`, `demo-fx-out-of-team-1`). `overdue_response` holds IDs that are overdue on response only (`demo-fx-report-1`), and it is never in `overdue_resolution`. The Nod comparison uses the list its test case names.
   - `nod_test_map_ready`, `nod_test_map_principal` and `nod_test_map`.
 

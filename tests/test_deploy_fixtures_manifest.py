@@ -573,7 +573,7 @@ def test_manifest_identities_block_and_overdue_lists_are_separate(fx: Any) -> No
         teams=[],
         tickets=tickets,
         user_permissions=[],
-        appointments=[],
+        bookings=[],
         slots=[],
         customers=[],
         identities=identities,
@@ -619,7 +619,7 @@ def test_manifest_user_rows_use_the_key_user_not_email(fx: Any) -> None:
         teams=[],
         tickets=[],
         user_permissions=[],
-        appointments=[],
+        bookings=[],
         slots=[],
         customers=[],
         identities={"SUP-A": {"user": fx.SUP_A, "present": False}},
@@ -653,10 +653,10 @@ def test_collected_manifest_is_not_ready_when_sup_a_is_absent(fx: Any, site: Fak
     assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is False
 
 
-def test_manifest_appointments_carry_no_contact_fields(fx: Any, site: FakeSite) -> None:
+def test_manifest_bookings_carry_no_contact_fields(fx: Any, site: FakeSite) -> None:
     _open_appointment(site, "2026-12-14 10:00:00")
     manifest = fx.collect_manifest(NOW, DAYS)
-    assert manifest["appointments"] == [
+    assert manifest["bookings"] == [
         {"customer_name": "Demo FX Patient 02", "scheduled_time": "2026-12-14 10:00:00"}
     ]
     dumped = json.dumps(manifest)
@@ -760,7 +760,7 @@ def test_manifest_is_json_and_carries_no_contact_details_or_secrets(fx: Any) -> 
         teams=[{"team": fx.TEAM_A, "members": ["support.one@example.test"]}],
         tickets=tickets,
         user_permissions=[],
-        appointments=[],
+        bookings=[],
         slots=fx.free_slots(DAYS, booked=set()),
         customers=list(fx.CUSTOMERS),
     )
