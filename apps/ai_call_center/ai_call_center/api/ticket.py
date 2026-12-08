@@ -386,11 +386,12 @@ def _routed_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 
 def _eligible_assignee(assignee: str, team: str) -> bool:
 	"""An active Helpdesk agent (``HD Agent.is_active``) who is a member of the routed team, and not a
-	restricted Nod principal (a Nod-only supervisor is never an assignee, even with a leftover active
-	``HD Agent`` record; ``management._assignee_eligible``)."""
+	Nod-only principal (a holder of a Nod record role without protected-level read is never an
+	assignee, even with a leftover active ``HD Agent`` record; same rule as
+	``ticket_guard.is_ticket_staff``)."""
 	if not frappe.db.get_value("HD Agent", assignee, "is_active"):
 		return False
-	if nod_access.is_restricted_nod_principal(assignee):
+	if nod_access.is_nod_only_principal(assignee):
 		return False
 	return bool(
 		frappe.db.exists("HD Team Member", {"parenttype": "HD Team", "parent": team, "user": assignee})
