@@ -242,9 +242,15 @@ doc_events = {
 		"before_rename": "ai_call_center.booking_guard.appointment_before_rename",
 	},
 	"ToDo": {
-		"validate": "ai_call_center.ticket_guard.todo_validate",
+		# US-E1: an Agent-only user may not assign a booking (refuse_agent_appointment_activity runs after the ticket guard).
+		"validate": [
+			"ai_call_center.ticket_guard.todo_validate",
+			"ai_call_center.booking_guard.refuse_agent_appointment_activity",
+		],
 		"on_trash": "ai_call_center.ticket_guard.todo_on_trash",
 	},
+	# US-E1: an Agent-only user may not comment on a booking (add_comment inserts with ignore_permissions).
+	"Comment": {"validate": "ai_call_center.booking_guard.refuse_agent_appointment_activity"},
 	"Email Queue": {
 		# Both list entries run: PR #22 outbound refusal for AI operations, then the KB-TKT write guard.
 		"before_insert": [

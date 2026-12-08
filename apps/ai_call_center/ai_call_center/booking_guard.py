@@ -37,7 +37,7 @@ from erpnext.crm.doctype.appointment.appointment import Appointment
 from frappe.utils import cint
 
 from ai_call_center import boundary
-from ai_call_center.booking_setup import AI_APPOINTMENT_FIELDS, APPOINTMENT
+from ai_call_center.booking_setup import AGENT_ROLE, AI_APPOINTMENT_FIELDS, APPOINTMENT
 from ai_call_center.contact_guard import AI_ROLES
 
 FLAG = "ai_booking_write"
@@ -86,7 +86,7 @@ class GuardedAppointment(Appointment):
 	native document permission check is recorded for the durable audit at the point of refusal, as FND-02's
 	``ProtectedDocument`` does: ``frappe.client.bulk_update`` swallows the error into an HTTP 200, and
 	Frappe evaluates ``has_permission`` hooks only after role permissions allow
-	(``frappe/permissions.py:142-161``), so the hook above never sees a role-less AI principal."""
+	(``frappe/permissions.py:239``, role grants at ``:244``); this override records the role-level refusal too."""
 
 	def check_permission(self, permtype: str = "read", permlevel: Any = None) -> None:
 		try:
@@ -99,6 +99,33 @@ class GuardedAppointment(Appointment):
 				reason="native_permission_layer",
 			)
 			raise
+
+
+def is_agent_read_only_appointment(user: str | None = None) -> bool:
+	"""A Helpdesk ``Agent`` with no native write right on ``Appointment`` (US-E1): it reads bookings and may not assign
+	or comment on them. Roles that write Appointment natively (Sales User, Sales Manager, Employee, System Manager)
+	are not read-only. ``Administrator`` never is."""
+	user = user or frappe.session.user
+	if user == "Administrator" or AGENT_ROLE not in frappe.get_roles(user):
+		return False
+	return not frappe.has_permission(APPOINTMENT, "write", user=user)
+
+
+def refuse_agent_appointment_activity(doc: Any, method: str | None = None) -> None:
+	"""``validate`` of ``ToDo`` and ``Comment`` (hooks.py ``doc_events``): an Agent-only user may not assign a booking
+	(the assignment ``ToDo`` and the ``Assigned`` comment Frappe writes) nor comment on it. ``assign_to.add`` only checks
+	read, and ``add_comment`` inserts with ``ignore_permissions``, so the write is refused here, for insert and update."""
+	if booking_write_active():
+		return
+	ref_doctype = doc.get("reference_type") if doc.doctype == "ToDo" else doc.get("reference_doctype")
+	if ref_doctype != APPOINTMENT or not is_agent_read_only_appointment():
+		return
+	name = doc.get("reference_name")
+	boundary.record_denial(APPOINTMENT, name, result_code="permission_denied", reason="agent_read_only_appointment")
+	frappe.throw(
+		f"Appointment {name} cannot be assigned or commented on by a Helpdesk Agent with read-only access.",
+		frappe.PermissionError,
+	)
 
 
 def _changed_ai_fields(doc: Any) -> list[str]:

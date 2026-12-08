@@ -249,24 +249,28 @@ def booking_checks():
     check("appointment booking: Monday to Friday availability", WEEKDAYS <= weekdays, sorted(WEEKDAYS - weekdays))
     check("appointment booking: holiday list set", bool(booking.holiday_list))
     # Owner decision 2026-12-08 (US-E1 / E2E-12, E2E-40): Agent reads Appointment, read and report only.
+    # Expected grant = the app's own constant, all 15 permission fields (never a hand-written list). Imported here,
+    # not at module level: the supervisor gate tests load this file without the app installed.
+    from ai_call_center.booking_setup import AGENT_APPOINTMENT_RIGHTS
+
+    expected ={right: int(value) for right, value in AGENT_APPOINTMENT_RIGHTS.items()}
     agent_rows = frappe.get_all(
         "Custom DocPerm",
         filters={"parent": "Appointment", "role": "Agent"},
-        fields=["permlevel", "if_owner", "read", "report", "write", "create", "delete", "share", "export", "print", "email"],
+        fields=["permlevel", "if_owner", *expected],
     )
-    granted = sorted(
-        right
-        for row in agent_rows
-        for right in ("read", "report", "write", "create", "delete", "share", "export", "print", "email")
-        if flag(row.get(right))
+    granted = sorted(right for right, value in expected.items() if value)
+    row = agent_rows[0] if len(agent_rows) == 1 else None
+    matches = (
+        row is not None
+        and int(row.permlevel or 0) == 0
+        and not flag(row.if_owner)
+        and {right: int(row.get(right) or 0) for right in expected} == expected
     )
     check(
-        "Appointment: Agent has exactly one row, permlevel 0, read and report only (owner 2026-12-08)",
-        len(agent_rows) == 1
-        and int(agent_rows[0].permlevel or 0) == 0
-        and not flag(agent_rows[0].if_owner)
-        and granted == ["read", "report"],
-        f"rows={len(agent_rows)} granted={granted}",
+        "Appointment: Agent has exactly one row, permlevel 0, exactly AGENT_APPOINTMENT_RIGHTS (owner 2026-12-08)",
+        matches,
+        f"rows={len(agent_rows)} expected_granted={granted}",
     )
 
 

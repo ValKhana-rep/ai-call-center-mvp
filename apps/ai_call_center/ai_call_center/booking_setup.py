@@ -9,6 +9,8 @@ other change, for every user including ``Administrator`` (OC-10).
 
 from __future__ import annotations
 
+from typing import Any
+
 import frappe
 import frappe.permissions
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
@@ -121,18 +123,22 @@ AGENT_APPOINTMENT_RIGHTS: dict[str, int] = {
 }
 
 
+# The exact key of the Agent grant row. Only rows with this key are ever updated or deleted by the setup.
+AGENT_KEY: dict[str, Any] = {"parent": APPOINTMENT, "role": AGENT_ROLE, "permlevel": 0, "if_owner": 0}
+
+
 def ensure_agent_appointment_read() -> None:
 	"""Idempotent. ``setup_custom_perms`` first copies the standard Appointment DocPerms (a no-op once the site has
 	Custom DocPerm rows for Appointment), so every existing row (Employee, Sales Manager, Sales User, System
-	Manager, ...) is preserved. The Agent row is then inserted when missing or updated to exactly the grant."""
+	Manager, ...) is preserved. The Agent row is then inserted when missing or updated to exactly the grant. If
+	several rows carry the exact Agent key (an earlier run), the oldest is kept and the other exact-key duplicates
+	are deleted; rows of any other key or role are never touched."""
 	frappe.permissions.setup_custom_perms(APPOINTMENT)
-	rows = frappe.get_all(
-		"Custom DocPerm",
-		filters={"parent": APPOINTMENT, "role": AGENT_ROLE, "permlevel": 0, "if_owner": 0},
-		pluck="name",
-	)
+	rows = frappe.get_all("Custom DocPerm", filters=AGENT_KEY, pluck="name", order_by="creation asc, name asc")
 	if rows:
 		frappe.db.set_value("Custom DocPerm", rows[0], AGENT_APPOINTMENT_RIGHTS, update_modified=False)
+		if rows[1:]:
+			frappe.db.delete("Custom DocPerm", {"name": ["in", rows[1:]], **AGENT_KEY})
 	else:
 		frappe.get_doc(
 			{

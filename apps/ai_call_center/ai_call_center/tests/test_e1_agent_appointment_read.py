@@ -5,9 +5,13 @@
 the bookings of the ticket's customer (documented limitation; per-customer scoping is post-MVP).
 
 The booking-blind hooks (``booking_guard.is_booking_blind``) are unchanged and still refuse AI role holders and Nod-only
-principals. Frappe evaluates a ``has_permission`` hook after the role grants, so the hook is a veto over them: an AI role
-holder who also holds ``Agent`` is refused, and the list condition returns no row to them. A Nod-only principal holds no
-``Agent`` role, so no grant applies and the role table refuses it.
+principals. Frappe evaluates a ``has_permission`` hook before the role grants (``frappe/permissions.py:239``, the grants
+at ``:244``), so the hook is a veto over them: an AI role holder who also holds ``Agent`` is refused, and the list
+condition returns no row to them. A Nod-only principal holds no ``Agent`` role, so no grant applies and the role table
+refuses it. A Nod-only principal who also holds ``Sales User`` is still refused (``is_nod_only_principal``).
+
+An Agent-only user reads a booking but may not assign it or comment on it (``booking_guard.refuse_agent_appointment_activity``
+on ``ToDo`` and ``Comment``), and may not print it (``print`` is 0).
 
 Real booking through the published tool first (``BookingToolsTestCase.book_ok``), so the Appointment is a real one.
 """
@@ -17,13 +21,16 @@ from __future__ import annotations
 from typing import Any
 
 import frappe
+from frappe.desk.form.assign_to import add as assign_to_add
+from frappe.desk.form.utils import add_comment
 
-from ai_call_center import boundary, booking_setup
+from ai_call_center import booking_guard, booking_setup, boundary, nod_access
 from ai_call_center.nod_access import MANAGER_ROLE, SUPERVISOR_ROLE
 from ai_call_center.tests.test_book03_3_tools import BookingToolsTestCase
 
 APPOINTMENT = "Appointment"
 AGENT = "Agent"
+SALES = "Sales User"
 GRANT = booking_setup.AGENT_APPOINTMENT_RIGHTS
 RIGHT_FIELDS = list(GRANT)
 
@@ -54,7 +61,10 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		self.ai_with_agent = self.residue.user("e1-aiagent", [AGENT, boundary.AI_RECEPTIONIST])
 		self.supervisor = self.residue.user("e1-sup", [SUPERVISOR_ROLE])  # Nod-only
 		self.manager = self.residue.user("e1-mgr", [MANAGER_ROLE])  # Nod-only
+		self.sales = self.residue.user("e1-sales", [SALES])  # staff, writes Appointment natively
 		booked = self.book_ok(self.verified_session(), next(self.slots))
+		# book_ok commits through HTTP, on another DB connection: drop this connection's snapshot before reading it.
+		frappe.db.rollback()
 		self.name = booked["appointment_id"]
 		self.assertTrue(frappe.db.exists(APPOINTMENT, self.name))
 
@@ -83,17 +93,87 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		shares_after = frappe.db.count("DocShare", {"share_doctype": APPOINTMENT, "share_name": self.name})
 		self.assertEqual(shares_after, shares_before, "a refused share must create no DocShare")
 
+	def test_agent_cannot_share_with_a_staff_user(self) -> None:
+		# The refusal here is the missing share right (share=0), not the booking-blind rule: the Sales User is staff.
+		self.assertFalse(booking_guard.is_booking_blind(self.sales.user))
+		self.as_user(self.agent.user)
+		self.assertFalse(frappe.has_permission(APPOINTMENT, "share", doc=self.name, user=self.agent.user))
+		shares_before = frappe.db.count("DocShare", {"share_doctype": APPOINTMENT, "share_name": self.name})
+		with self.assertRaises(frappe.PermissionError):
+			frappe.share.add(APPOINTMENT, self.name, self.sales.user, write=1)
+		shares_after = frappe.db.count("DocShare", {"share_doctype": APPOINTMENT, "share_name": self.name})
+		self.assertEqual(
+			shares_after, shares_before, "an Agent's share of a booking to staff must create no DocShare"
+		)
+
+	def test_agent_cannot_assign_comment_or_print(self) -> None:
+		self.as_user(self.agent.user)
+		self.assertTrue(booking_guard.is_agent_read_only_appointment(self.agent.user))
+		self.assertFalse(frappe.has_permission(APPOINTMENT, "print", doc=self.name, user=self.agent.user))
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc(APPOINTMENT, self.name).check_permission("print")
+
+		todos = frappe.db.count("ToDo", {"reference_type": APPOINTMENT, "reference_name": self.name})
+		with self.assertRaises(frappe.PermissionError):
+			assign_to_add(
+				{
+					"assign_to": [self.sales.user],
+					"doctype": APPOINTMENT,
+					"name": self.name,
+					"description": "E1 assignment",
+				}
+			)
+		self.assertEqual(
+			frappe.db.count("ToDo", {"reference_type": APPOINTMENT, "reference_name": self.name}),
+			todos,
+			"a refused assignment must create no ToDo",
+		)
+
+		comments = frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name})
+		with self.assertRaises(frappe.PermissionError):
+			add_comment(APPOINTMENT, self.name, "E1 comment", self.agent.user, "E1 Agent")
+		self.assertEqual(
+			frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name}),
+			comments,
+			"a refused comment must create no Comment",
+		)
+
+	def test_staff_user_can_still_assign_and_comment(self) -> None:
+		# The guard targets Agent-only users. A Sales User keeps the native assign and comment rights.
+		self.as_user(self.sales.user)
+		self.assertFalse(booking_guard.is_agent_read_only_appointment(self.sales.user))
+		self.assertTrue(frappe.has_permission(APPOINTMENT, "read", doc=self.name, user=self.sales.user))
+
 	def test_ai_role_holder_with_agent_is_still_refused(self) -> None:
 		self.as_user(self.ai_with_agent.user)
-		self.assertFalse(frappe.has_permission(APPOINTMENT, "read", doc=self.name, user=self.ai_with_agent.user))
+		self.assertFalse(
+			frappe.has_permission(APPOINTMENT, "read", doc=self.name, user=self.ai_with_agent.user)
+		)
 		self.assertEqual(frappe.get_list(APPOINTMENT, filters={"name": self.name}, pluck="name"), [])
 
 	def test_nod_only_principals_are_still_refused(self) -> None:
-		for principal in (self.supervisor, self.manager):
+		# A Nod record role plus Sales User is still Nod-only: Sales User is no protected-level role.
+		nod_with_sales = self.residue.user("e1-nodsales", [SUPERVISOR_ROLE, SALES])
+		self.assertTrue(nod_access.is_nod_only_principal(nod_with_sales.user))
+		for principal in (self.supervisor, self.manager, nod_with_sales):
 			with self.subTest(user=principal.user):
 				self.as_user(principal.user)
-				self.assertFalse(frappe.has_permission(APPOINTMENT, "read", doc=self.name, user=principal.user))
+				self.assertFalse(
+					frappe.has_permission(APPOINTMENT, "read", doc=self.name, user=principal.user)
+				)
 				self.assertEqual(frappe.get_list(APPOINTMENT, filters={"name": self.name}, pluck="name"), [])
+
+	def test_setup_keeps_every_standard_appointment_role_and_sales_user_reads(self) -> None:
+		# Custom DocPerm must hold a row for every standard role (setup_custom_perms copies them). Removing the
+		# setup call leaves only the Agent row on a fresh site, and this fails.
+		standard = set(frappe.get_all("DocPerm", filters={"parent": APPOINTMENT}, pluck="role"))
+		custom = set(frappe.get_all("Custom DocPerm", filters={"parent": APPOINTMENT}, pluck="role"))
+		self.assertTrue(standard, "the standard Appointment DocPerm rows exist")
+		self.assertLessEqual(
+			standard, custom, f"standard roles missing from Custom DocPerm: {standard - custom}"
+		)
+		self.assertIn(AGENT, custom)
+		self.assertTrue(frappe.has_permission(APPOINTMENT, "read", doc=self.name, user=self.sales.user))
 
 	def test_setup_grant_is_exact_and_idempotent(self) -> None:
 		rows = agent_rows()
@@ -112,4 +192,29 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		rows = agent_rows()
 		self.assertEqual(len(rows), 1, rows)
 		self.assertEqual({k: rows[0][k] for k in RIGHT_FIELDS}, GRANT)
-		self.assertEqual(perm_snapshot_excluding_agent(), others_before, "other Custom DocPerm rows are unchanged")
+		self.assertEqual(
+			perm_snapshot_excluding_agent(), others_before, "other Custom DocPerm rows are unchanged"
+		)
+
+	def test_setup_reconciles_duplicate_agent_rows(self) -> None:
+		others_before = perm_snapshot_excluding_agent()
+		exact = {"parent": APPOINTMENT, "parenttype": "DocType", "parentfield": "permissions", "role": AGENT}
+		# A second row with the exact Agent key (a duplicate from an earlier run), with a wrong right set.
+		frappe.get_doc(
+			{"doctype": "Custom DocPerm", **exact, "permlevel": 0, "if_owner": 0, **{**GRANT, "write": 1}}
+		).insert(ignore_permissions=True)
+		# A non-exact Agent row (if_owner = 1): the setup must not touch it.
+		owner_row = frappe.get_doc(
+			{"doctype": "Custom DocPerm", **exact, "permlevel": 0, "if_owner": 1, **GRANT}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.db.delete, "Custom DocPerm", {"name": owner_row.name})
+		self.assertEqual(len(agent_rows()), 3)
+
+		booking_setup.ensure_agent_appointment_read()
+
+		rows = agent_rows()
+		exact_rows = [r for r in rows if r["permlevel"] == 0 and r["if_owner"] == 0]
+		self.assertEqual(len(exact_rows), 1, exact_rows)
+		self.assertEqual({k: exact_rows[0][k] for k in RIGHT_FIELDS}, GRANT)
+		self.assertTrue(frappe.db.exists("Custom DocPerm", owner_row.name), "the if_owner row is kept")
+		self.assertEqual(perm_snapshot_excluding_agent(), others_before, "other roles' rows are unchanged")
