@@ -7,8 +7,8 @@ e-mail), the assignment ``ToDo``, the ``Communication``, the ``Appointment`` and
 (AI role holders and Nod-only principals) now closes those records, the ``get_events`` wrapper and the Desk counters
 for them, and refuses new DocShares of them. Staff keep their access, and so do dual-role users.
 
-Review round 1 (PR #6) additions: a Nod-only principal that also holds ``Sales User`` (the seeded ``clinic.manager``
-combination) is refused the Appointment on every list path (S1); an AI Automation principal is refused the calendar
+Review round 1 (PR #6) additions: a Nod-only principal that also holds ``Sales User`` (the pre-split seeded ``clinic.manager``
+combination; the seed now gives ``clinic.manager`` ``Sales User`` only) is refused the Appointment on every list path (S1); an AI Automation principal is refused the calendar
 in process (O1); shares that already exist are purged at install/migrate and when a role change makes a user
 booking-blind (S2); the seeded assignment pool holds no booking-blind user (S3).
 

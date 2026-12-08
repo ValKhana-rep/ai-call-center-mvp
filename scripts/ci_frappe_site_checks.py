@@ -24,7 +24,12 @@ CONTACT_LINKS = {
     "Sam Patel": "Demo Clinic - Patient C",
     "Casey Kim": "Demo Clinic - Patient C",
 }
-STAFF = ("reception.staff@example.test", "clinic.manager@example.test", "agent.one@example.test")
+STAFF = (
+    "reception.staff@example.test",
+    "clinic.manager@example.test",
+    "agent.one@example.test",
+    "mis.mgr@example.test",
+)
 SERVICE_USER = "ai-receptionist@example.test"
 AUTOMATION_USER = "ai-automation@example.test"
 # "fnd02" covers the committing FND-02 tests (apps/ai_call_center/ai_call_center/tests/support.py).

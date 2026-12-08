@@ -159,8 +159,25 @@ class TestAICallCenter(FrappeTestCase):
 			"reception.staff@example.test",
 			"clinic.manager@example.test",
 			"agent.one@example.test",
+			"mis.mgr@example.test",
 		):
 			self.assertEqual(frappe.db.get_value("User", email, "user_type"), "System User", email)
+
+	def test_seed_split_clinic_manager_sales_only_and_mis_mgr_ai_only(self) -> None:
+		# Owner decision 2026-12-08: clinic.manager keeps Sales User only; mis.mgr holds
+		# AI Operations Manager only, so MIS/Nod read checks run on a principal with only the AI role.
+		seeding.seed()
+		roles = {
+			email: sorted(
+				frappe.get_all(
+					"Has Role", filters={"parent": email, "parenttype": "User"}, pluck="role"
+				)
+			)
+			for email in ("clinic.manager@example.test", "mis.mgr@example.test")
+		}
+		self.assertEqual(roles["clinic.manager@example.test"], ["Sales User"])
+		self.assertNotIn("AI Operations Manager", roles["clinic.manager@example.test"])
+		self.assertEqual(roles["mis.mgr@example.test"], ["AI Operations Manager"])
 
 	def test_seed_never_modifies_or_recreates_existing_records(self) -> None:
 		# What after_install / after_migrate run; existing seed records must survive untouched.
