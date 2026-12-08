@@ -307,7 +307,7 @@ def fx_teams_and_tickets():
         "out-of-team ticket exists on Demo Support B",
         bool(ticket) and frappe.db.get_value("HD Ticket", ticket, "agent_group") == team_b,
     )
-    check("supervisor is outside Demo Support B", team_b not in team_memberships(SUPERVISOR))
+    check("supervisor is outside Demo Support B", team_b not in team_memberships(SUP_B))
 
 
 def fx_mis_and_approvers():

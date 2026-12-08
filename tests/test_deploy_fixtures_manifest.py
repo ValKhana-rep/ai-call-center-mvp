@@ -1030,28 +1030,23 @@ def test_manifest_validator_accepts_one_plain_object_with_python(tmp_path: Path)
     assert dest.read_text(encoding="utf-8") == '{"schema": 1, "x": null}\n'
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        '[{"schema": 1}]',
-        '{"schema": 1}{"schema": 2}',
-        '{"schema": 1} {"schema": 2}',
-    ],
-)
-def test_manifest_validator_jq_fallback_refuses_arrays_and_several_values(
-    tmp_path: Path, bad: str
-) -> None:
-    if shutil.which("jq") is None:
-        pytest.skip("jq not installed; the jq fallback cannot be exercised here")
-    code, dest = _run_extract(tmp_path, f"@@MANIFEST@@{bad}\n", "m.json", python=False)
+def test_manifest_validator_fails_closed_without_python(tmp_path: Path) -> None:
+    """No jq fallback (some jq builds accept NaN): no python3, no manifest."""
+    code, dest = _run_extract(tmp_path, '@@MANIFEST@@{"schema": 1}\n', "m.json", python=False)
     assert code == 1 and not dest.exists()
 
 
-def test_manifest_validator_jq_fallback_accepts_one_plain_object(tmp_path: Path) -> None:
-    if shutil.which("jq") is None:
-        pytest.skip("jq not installed; the jq fallback cannot be exercised here")
-    code, dest = _run_extract(tmp_path, '@@MANIFEST@@{"schema": 1}\n', "m.json", python=False)
-    assert code == 0 and dest.exists()
+def test_postcheck_and_fixtures_have_no_undefined_names() -> None:
+    """Both Hub helpers are excluded from the repo-wide ruff run; check undefined names (F821)."""
+    for helper in ("deploy/refresh/postcheck.py", "deploy/refresh/fixtures.py"):
+        result = subprocess.run(  # noqa: S603 - fixed argv, repo-local ruff
+            [sys.executable, "-m", "ruff", "check", "--isolated", "--select", "F821", helper],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout
 
 
 def test_failed_run_manifest_is_saved_under_the_failed_name_only() -> None:
