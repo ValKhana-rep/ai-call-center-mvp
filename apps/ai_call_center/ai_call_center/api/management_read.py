@@ -10,8 +10,8 @@ fields on native paths, so it is not a Nod record reader. A ticket that does not
 the caller's scope give the same ``not_found``: a supervisor reads only a ticket of one of their own
 enabled teams, with no ``User Permission`` of any doctype (fail closed); an ``AI Operations Manager``
 reads no individual ticket. The read needs no Helpdesk agent record (X-07): the scope is the explicit
-``nod_access.ticket_in_nod_scope`` check and the doctype-level read permission of the supervisor role
-(``frappe.has_permission`` without a document, which runs no per-document controller hook). The scope is
+``nod_access.ticket_in_nod_scope`` check and an unrestricted doctype-level read of HD Ticket
+(``nod_access.has_unrestricted_ticket_read``, no document, so no per-document controller hook runs). The scope is
 enforced here, so an explicit DocShare never widens it. Only the allow-listed fields below
 are returned; the customer identity fields
 (``raised_by``, ``contact``, ``customer``), the free text (``description``, ``resolution_details``,
@@ -75,14 +75,14 @@ def ticket_detail(ticket_id: str) -> dict[str, Any]:
 	with nod_access.sanctioned_read():
 		# The Nod scope is decided here, not by Frappe: an explicit DocShare satisfies ``has_permission`` and
 		# bypasses the controller hooks, so it must not widen what this tool returns (R10, document 12).
-		# X-07: no document-level ``has_permission``. Without a document Frappe checks only the role's doctype
-		# permission (``frappe/permissions.py`` ``has_permission``: ``get_role_permissions``), so no per-app
-		# controller hook runs; Helpdesk's hook refuses a user without an active HD Agent record as a customer.
+		# X-07: no document-level ``has_permission``. Without a document only the role's doctype permission is
+		# checked (``nod_access.has_unrestricted_ticket_read``: an owner-only read does not count, Sol round 2),
+		# so no per-app controller hook runs; Helpdesk's hook refuses a user without an active HD Agent record.
 		visible = (
 			bool(frappe.db.exists(nod_access.TICKET, ticket_id))
 			and not nod_access.has_any_user_permission(user)
 			and nod_access.ticket_in_nod_scope(user, ticket_id)
-			and frappe.has_permission(nod_access.TICKET, "read", user=user, ignore_share_permissions=True)
+			and nod_access.has_unrestricted_ticket_read(user)
 		)
 		if not visible:
 			raise NotFound("not_found")

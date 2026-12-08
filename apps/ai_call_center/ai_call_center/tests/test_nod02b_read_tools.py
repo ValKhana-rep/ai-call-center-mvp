@@ -714,6 +714,7 @@ class TestNativePaths(Nod02bTestCase):
 		self.assertEqual(results[0][1], 0)
 		self.assertEqual(shapes[0], shapes[1])  # same status, error type, envelope keys and rows
 
+
 class TestAutomaticAssignment(Nod02bTestCase):
 	"""Owner decision 2026-12-01 (document 12 §2.2 "Automatic assignment and sharing"): a Nod-only
 	supervisor is never picked by the team's Helpdesk assignment rule and never gets the share Frappe's
@@ -1204,7 +1205,7 @@ class TestLegacyAssignmentShares(Nod02bTestCase):
 		self.assertEqual(self.todo_status(todo), "Cancelled")
 		self.assertTrue(frappe.db.exists("HD Ticket", ticket["name"]))
 		self.assertNothingNative(sup, ticket)
-		# the Nod read tool is unaffected: its own-team scope comes from the hook, not from the share
+		# the Nod read tool is unaffected: its own-team scope comes from ticket_in_nod_scope, not from the share
 		response, _ = self.detail(sup, ticket["name"])
 		self.assertEqual(response.status, 200, response.body)
 
@@ -1532,8 +1533,9 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 		self.assertEqual(self.report(manager, QUEUE, OPEN).status, 403)
 		with self.assertRaises(frappe.PermissionError):
 			ai_team_queue.queue_rows(manager.user, dict(OPEN))
-		supervisor = self.supervisor()  # control: the same team, the supervisor role, the gate passes
-		self.assertEqual(ai_team_queue.queue_rows(supervisor.user, dict(OPEN))[0], [])  # no team, no rows
+		supervisor = self.supervisor()  # control: the supervisor role and the ticket read pass the gate
+		# the control supervisor is a member of no team, so the gate passes and the queue is empty
+		self.assertEqual(ai_team_queue.queue_rows(supervisor.user, dict(OPEN))[0], [])
 		self.assertTrue(frappe.db.exists("HD Ticket", ticket["name"]))
 
 	def test_x07_supervisor_who_also_holds_an_ai_service_role_is_refused(self) -> None:
@@ -1588,3 +1590,93 @@ class TestNoHdAgentSupervisor(Nod02bTestCase):
 			levels[fieldname] = cint(field.permlevel) if field else 0
 		self.assertFalse(set(PROTECTED) & fields)
 		self.assertTrue(all(level in (0, 7) for level in levels.values()), levels)
+
+	# --- review round 2 (Sol Medium, Sol Low): unrestricted read and permitted queue fields ----------
+
+	def change_supervisor_docperm(self, permlevel: int, values: dict[str, int]) -> None:
+		"""Changes the standard ``AI Team Supervisor`` row of HD Ticket at ``permlevel`` for one test and restores
+		the original values at cleanup. The row is changed in the database; the doctype meta and the per-request
+		role permissions are reloaded, so the next check reads the new grant."""
+		name = frappe.db.get_value(
+			"Custom DocPerm",
+			{"parent": nod_access.TICKET, "role": SUPERVISOR, "permlevel": permlevel, "if_owner": 0},
+			"name",
+		)
+		self.assertTrue(name, f"no standard supervisor row at permlevel {permlevel}")
+		before = frappe.db.get_value("Custom DocPerm", name, list(values), as_dict=True)
+
+		def restore() -> None:
+			frappe.db.set_value("Custom DocPerm", name, before, update_modified=False)
+			frappe.db.commit()
+			frappe.clear_cache(doctype=nod_access.TICKET)
+			frappe.local.role_permissions = {}
+
+		self.addCleanup(restore)
+		frappe.db.set_value("Custom DocPerm", name, values, update_modified=False)
+		frappe.db.commit()
+		frappe.clear_cache(doctype=nod_access.TICKET)
+		frappe.local.role_permissions = {}
+
+	def test_x07_owner_only_ticket_read_is_no_unrestricted_read(self) -> None:
+		"""Sol Medium (round 2): ``frappe.has_permission(HD Ticket, read)`` without a document is also true for an
+		``If Owner``-only read, which Frappe reports as ``read`` 1. The supervisor's level-0 row is made ``If Owner``
+		only (its only HD Ticket read), so the queue is refused and ``ticket_detail`` answers not_found for an own-team
+		ticket another user raised. The unchanged grant is the control and reads both."""
+		from ai_call_center.report.ai_team_queue import ai_team_queue
+
+		sup = self.supervisor()
+		ticket = self.ticket(self.team([sup.user]))
+		self.assertEqual(self.queue_tickets(sup), {ticket["name"]})  # control: the standard grant
+		response, _ = self.detail(sup, ticket["name"], "x07-owner-control")
+		self.assertEqual(response.status, 200, response.body)
+		self.change_supervisor_docperm(0, {"if_owner": 1})
+		# the premise: the bare doctype-level check the gates used to make still says yes ...
+		self.assertTrue(
+			frappe.has_permission(nod_access.TICKET, "read", user=sup.user, ignore_share_permissions=True)
+		)
+		# ... but the read is owner-restricted, so no unrestricted read
+		self.assertFalse(nod_access.has_unrestricted_ticket_read(sup.user))
+		with self.assertRaises(frappe.PermissionError):
+			ai_team_queue.queue_rows(sup.user, dict(OPEN))
+		report = self.report(sup, QUEUE, OPEN)
+		self.assertNotIn(ticket["name"], json.dumps(report.body, default=str))
+		response, _ = self.detail(sup, ticket["name"], "x07-owner-only")
+		self.assertNotFound(response)
+		self.assertNoLeak(response, ticket, subject=True)
+
+	def test_x07_queue_selects_every_queue_field_for_a_normal_supervisor(self) -> None:
+		"""Shipped metadata is unchanged (Sol Low, round 2): a supervisor with the standard grants may read every
+		``QUEUE_FIELDS`` field, so the queue selects all of them, keeps all ten columns and every row carries them."""
+		from ai_call_center.report.ai_team_queue import ai_team_queue
+		from ai_call_center.report.ai_team_queue.ai_team_queue import QUEUE_FIELDS
+
+		sup = self.supervisor()
+		ticket = self.ticket(self.team([sup.user]))
+		rows, context = ai_team_queue.queue_rows(sup.user, dict(OPEN))
+		self.assertEqual(context["fields"], list(QUEUE_FIELDS))
+		self.assertEqual([c["fieldname"] for c in ai_team_queue.columns(context["fields"])], QUEUE_COLUMNS)
+		self.assertEqual([r["ticket"] for r in rows], [ticket["name"]])
+		self.assertEqual(set(rows[0]), set(QUEUE_COLUMNS))
+
+	def test_x07_queue_omits_the_columns_of_fields_the_supervisor_may_not_read(self) -> None:
+		"""Sol Low (round 2): the supervisor's level-7 read (team, priority, status category, SLA times) is removed
+		for this test. The queue still runs (its own-team scope is a query condition on ``agent_group``) but selects
+		only the fields the caller may read: no level-7 field is selected, and no column or value of one is returned.
+		``name`` is always kept as the row key."""
+		from ai_call_center.report.ai_team_queue import ai_team_queue
+		from ai_call_center.report.ai_team_queue.ai_team_queue import QUEUE_FIELDS
+
+		sup = self.supervisor()
+		ticket = self.ticket(self.team([sup.user]))
+		self.change_supervisor_docperm(7, {"read": 0})
+		rows, context = ai_team_queue.queue_rows(sup.user, dict(OPEN))
+		level_seven = ("agent_group", "priority", "status_category", "response_by", "resolution_by")
+		self.assertEqual(context["fields"], [f for f in QUEUE_FIELDS if f not in level_seven])
+		self.assertIn("name", context["fields"])
+		self.assertEqual([r["ticket"] for r in rows], [ticket["name"]])
+		# no value of a level-7 field: their row keys are absent (``team`` is the popped agent_group, set to None)
+		self.assertFalse(set(rows[0]) & {"priority", "status_category", "response_by", "resolution_by"})
+		self.assertIsNone(rows[0]["team"])
+		columns = [c["fieldname"] for c in ai_team_queue.columns(context["fields"])]
+		level_seven_columns = {"team", "priority", "status_category", "response_by", "resolution_by"}
+		self.assertEqual(columns, [c for c in QUEUE_COLUMNS if c not in level_seven_columns])

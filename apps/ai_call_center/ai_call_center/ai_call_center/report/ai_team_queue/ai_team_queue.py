@@ -15,6 +15,7 @@ refused (fail closed). Columns never include the customer identity fields or fre
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from typing import Any
 
 import frappe
@@ -59,12 +60,12 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 	category = filters.get("status_category") or "Open"
 	if category not in STATUS_CATEGORIES:
 		frappe.throw(_("Status Category must be one of {0}.").format(", ".join(STATUS_CATEGORIES)))
-	if nod_access.SUPERVISOR_ROLE not in frappe.get_roles(user) or not frappe.has_permission(
-		nod_access.TICKET, "read", user=user, ignore_share_permissions=True
-	):
+	is_supervisor = nod_access.SUPERVISOR_ROLE in frappe.get_roles(user)
+	if not is_supervisor or not nod_access.has_unrestricted_ticket_read(user):
 		# Read gate (Sol Medium): the report role and a locally granted ``report`` permission do not read tickets.
-		# The queue needs the supervisor role AND the doctype-level HD Ticket read, as ``ticket_detail`` does, so a
-		# manager with team membership but no ticket read gets no rows.
+		# The queue needs the supervisor role AND an unrestricted doctype-level HD Ticket read (not an ``If Owner``
+		# only grant, Sol round 2), as ``ticket_detail`` does, so a manager with team membership but no ticket read
+		# gets no rows.
 		frappe.throw(
 			_("Your user may not read HD Ticket records; the team queue is not available."),
 			frappe.PermissionError,
@@ -80,6 +81,11 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 	if filters.get("team"):
 		# A team outside the caller's own teams reads as an empty queue (no existence signal).
 		selected = [t for t in teams if t == filters["team"]]
+	# X-07 (Sol Low): get_all runs with ignore_permissions, so Frappe's field-level read check is skipped. Select only
+	# the queue fields the caller may read (frappe.model.get_permitted_fields, the list db_query applies natively);
+	# ``name`` is always kept as the row key. A field the caller may not read gets no column and no value (fail closed).
+	permitted = set(frappe.model.get_permitted_fields(nod_access.TICKET, user=user, permission_type="read"))
+	fields = [f for f in QUEUE_FIELDS if f == "name" or f in permitted]
 	rows: list[dict[str, Any]] = []
 	if selected:
 		query_filters: list[list[Any]] = [
@@ -95,7 +101,7 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 				dict(r)
 				for r in frappe.get_all(
 					nod_access.TICKET,
-					fields=list(QUEUE_FIELDS),
+					fields=fields,
 					filters=query_filters,
 					order_by="modified desc",
 					limit_page_length=MAX_ROWS + 1,
@@ -110,9 +116,10 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 		"teams": teams,
 		"selected": selected,
 		"status_category": category,
+		"fields": fields,
 		"as_of": now_datetime(),
 		"truncated": truncated,
-		"by_team": Counter(r["team"] for r in rows),
+		"by_team": Counter(r["team"] or _("(none)") for r in rows),
 		"by_priority": Counter(r.get("priority") or _("(none)") for r in rows),
 	}
 	return rows, context
@@ -121,10 +128,24 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 def execute(filters: dict[str, Any] | None = None) -> tuple[list, list, str]:
 	user = require_caller()
 	rows, context = queue_rows(user, dict(filters or {}))
-	return columns(), rows, message(context)
+	return columns(context["fields"]), rows, message(context)
 
 
-def columns() -> list[dict[str, Any]]:
+# Column fieldname -> the HD Ticket field it shows (``ticket`` is ``name``, ``team`` is ``agent_group``).
+COLUMN_FIELDS = {"ticket": "name", "team": "agent_group"}
+
+
+def columns(fields: Iterable[str] = QUEUE_FIELDS) -> list[dict[str, Any]]:
+	"""The report columns whose source field is in ``fields`` (X-07: a column of an unreadable field is omitted)."""
+	available = set(fields)
+	return [
+		column
+		for column in _all_columns()
+		if COLUMN_FIELDS.get(column["fieldname"], column["fieldname"]) in available
+	]
+
+
+def _all_columns() -> list[dict[str, Any]]:
 	return [
 		{
 			"fieldname": "ticket",
