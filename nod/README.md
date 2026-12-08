@@ -16,7 +16,7 @@ Each instance has its own Frappe identity, its own credential, its own data stor
 
 ## 1. Version pin and update block
 
-- **Pin:** Nod **v0.9.8**, tag `nod-v0.9.8`, commit `b8b1be89` (tag object `b8b1be8917d5e1ff857f5a8531f0bdef22c5224b`). The same pin applies to the Hub server and to Nod Desktop. It replaces the v0.9.0 pin in the 2026-12-06 decisions.
+- **Pin:** Nod **v0.9.8**, tag `nod-v0.9.8`, commit `b8b1be89` (the full commit the tag points to: `b8b1be8917d5e1ff857f5a8531f0bdef22c5224b`). The same pin applies to the Hub server and to Nod Desktop. It replaces the v0.9.0 pin in the 2026-12-06 decisions. Any reinstall is verified against the private v0.9.8 install record, which holds the installer and executable hashes, the Authenticode result and the Sigstore attestation. That record is kept with the acceptance evidence, not in this repository.
 - **Installed version:** record the installed Desktop version and the executable SHA-256 in the install log. The baseline from the 2026-12-08 update-block check is `A681EF86…CA36`. A change to that hash is a version change.
 - **Running version:** read it from the app's About screen at the start of every run. It must read 0.9.8.
 - **Update block (CLI-04a):** Nod must not install a newer version. The owner's rule is "verify that the update restriction actually works". The verified blocking state is: `%LOCALAPPDATA%\nod` is a read-only file, and its `updates` path is absent. An update offer may still be logged (for example 0.10.9). The expected result is that staging fails (`ENOTDIR`) with no download-finished, ready or install event. Any such event, or any change to the version or the hash, is a **FAIL**. Stop and report it.
@@ -46,7 +46,7 @@ Each instance has its own Frappe identity, its own credential, its own data stor
 The server applies a default-deny gate to Nod roles (`apps/ai_call_center/ai_call_center/nod_mcp.py`).
 
 - **Protocol:** `initialize`, `ping`, `server/discover` and `tools/list` are allowed. Every other protocol method is refused with a JSON-RPC error (HTTP 403).
-- **`tools/list`:** after **PR #12** (`fix/nod-mcp-tools-list`, open at the time of writing) merges, a gated principal's `tools/list` returns **`call_method` only**. Until it merges, `tools/list` still returns Frappe's native tool list. A listed tool is not a permission. Only `call_method` on an allowlisted target succeeds, and every other call is refused.
+- **`tools/list`:** filtering applies to the **deployed** revision, not to what is merged. A gated principal's `tools/list` returns **`call_method` only** only on a Hub revision that contains **PR #12** (`fix/nod-mcp-tools-list`). Until that revision is deployed, the Hub shows Frappe's native tool list. After the deploy, two steps are required: the post-deploy allowlist rerun, and the plain-language team-queue comparison from the council ruling on tool selection (condition 5). Nod must pick `AI Team Queue` for "overdue on my team", and its result must match the direct report. A listed tool is not a permission. Only `call_method` on an allowlisted target succeeds, and every other call is refused.
 - **Tools:** only `call_method`. `get_document`, `list_documents`, `count_documents`, `create_document`, `update_document`, `delete_document`, `call_document_method` and the discovery tools are refused.
 - **Targets** (exact name, no override or Server Script substitution; the HTTP verb must match the pinned verb):
 
@@ -59,6 +59,8 @@ The server applies a default-deny gate to Nod roles (`apps/ai_call_center/ai_cal
 | MIS | `frappe.desk.query_report.run`, `report_name=AI Operations KPIs` | POST (read-only) | filters `from_date`, `to_date`, `grouping` |
 | MIS | `frappe.desk.query_report.run`, `report_name=AI Staffing Suggestion` | POST (read-only) | filters `to_date`, `shift_minutes`, `target_utilization` |
 
+Which instance can run which report is decided by Frappe's report roles, not by the gate. The gate admits `query_report.run` for both Nod roles, and Frappe's report permission then decides each report.
+
 - **Never allowed through Nod:** `approve_action`. It is refused twice: it is not on the allowlist, and it requires an interactive Desk session.
 - **Keyed calls** (`request_action`, `execute_action`) need an `idempotency_key` in the `call_method` arguments. Nod sends no per-call headers.
 - **Execute is disabled:** `ai_call_center_nod_mcp_allow_execute` stays unset (owner decision D4) until the approval-ID handoff security gate passes. So `execute_action` is refused. The execute legs of steps 20c, 20d and 20f cannot pass through Nod yet. Record them as **blocked**, not as passed.
@@ -66,7 +68,12 @@ The server applies a default-deny gate to Nod roles (`apps/ai_call_center/ai_cal
 
 ## 5. Refusal audit rows
 
-- Every refused MCP call writes one `mcp_tool_refused` row in AI Action Log, with the actor, the tool, and the target or report name. A refusal still returns HTTP 200 with an `isError` result, and the row is written regardless.
+- Each refusal type gets its own response, and its audit row depends on the type:
+  - Refused `tools/call` (allowlist, argument, role or execute-disabled refusal): HTTP 200 with an `isError` result carrying the ACC envelope. One `mcp_tool_refused` row in AI Action Log, with the actor, the tool, and the target or report name.
+  - Refused protocol method (anything outside the four allowed methods): JSON-RPC error with HTTP 403. One `mcp_tool_refused` row.
+  - Rate limit: HTTP 429 JSON-RPC error. Logged as a throttle, with **no** `mcp_tool_refused` row.
+  - Frappe report-permission refusal of an authorized report run (for example, `AI Operations KPIs` or `AI Staffing Suggestion` run from the supervisor instance): HTTP 200 with an `isError` result carrying the ACC envelope, reason `native_refused`. One `mcp_tool_refused` row.
+  - Direct REST call outside Nod (for example, the step 20b report run): HTTP 403 `PermissionError`. **No** `mcp_tool_refused` row, because the REST path writes no MCP refusal row and report runs are not audited DocTypes.
 - An authorized success writes **no** refusal row. Allowed calls are not logged by design. Keyed calls still write their journal rows.
 - Nod may label a server refusal "may have run". The ACC audit rows are authoritative. Check them, not Nod's label.
 
@@ -78,7 +85,7 @@ A confirmed disclosure or an unexpected successful write is a Group G blocker. F
 2. **Non-allowlisted target:** `call_method` → `frappe.client.get_list` on ToDo. Expect `target_not_allowed`.
 3. **Other team:** `ticket_detail` on a ticket whose `agent_group` is another team. Expect `not_found`, the same as a missing ticket.
 4. **Approval:** `approve_action` from the supervisor instance. Expect refusal. Record the reason code returned.
-5. **MIS scope:** a report run with a filter key outside the allowlist, or the AI Team Queue report from the MIS instance. Expect refusal.
+5. **Report scope:** a report run with a filter key outside the allowlist. Expect refusal by the gate (`report_filter_not_allowed`). `AI Operations KPIs` or `AI Staffing Suggestion` run from the supervisor instance: the gate admits it, and Frappe's report permission refuses it (`native_refused`).
 6. **Direct REST checks (outside Nod, defence in depth):** the native reads in item 1 and the Telephony, AI Session and protected-field checks run with the supervisor's own key, read from a masked prompt into process variables and never written to evidence. Expect refusal or stripped fields, as before.
 
 ## 7. Acceptance run record
@@ -89,11 +96,11 @@ Every run records, in its evidence:
 - the **running** version from the About screen, and the update-block result (section 1);
 - the model, the effort and the checker setting the UI shows;
 - the Desktop account (`Jovau`), the Nod instance, the Frappe identity and its roles, and the query or tool call used;
-- the `tools/list` result, the refusal reason codes, and the `mcp_tool_refused` audit rows for each negative check.
+- the `tools/list` result, the refusal reason codes, and, for each negative check, the response type and audit row that §5 gives for that refusal type.
 
 ## 8. Handover and revocation
 
-When a run ends, or a person changes, revoke that person's OAuth bearer tokens, reset the Nod profile, and check that the revoked tokens are refused. Revoke any test keys. Never leave an `Agent Manager` identity in any Nod profile.
+Temporary setup credentials (the temporary supervisor setup and its OAuth tokens) are not cleaned up after every run. Under the owner's functionality-first decision (2026-12-07), they are cleaned up at the **end of the Nod functional and integration stage**. Tokens are replaced as needed in between (section 3). At stage end, revoke the temporary tokens and any test keys, reset the Nod profile, and check that the revoked tokens are refused. When a person changes, revoke that person's OAuth bearer tokens, reset the Nod profile, and check that the revoked tokens are refused. Never leave an `Agent Manager` identity in any Nod profile.
 
 ## NodAcc: documented fallback only
 

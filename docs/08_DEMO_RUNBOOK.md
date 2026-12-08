@@ -110,10 +110,10 @@ Expected for each report: HTTP `403` and a body naming `PermissionError`. Captur
 **Nod (Group G), remote-mode addendum:** the procedure is [`nod/README.md`](../nod/README.md), remote mode only. It supersedes the per-user local-install wording elsewhere in this section (local-mode first launch, separate Windows accounts, HTTP API allowlist). Mapping of the Group G step IDs used in the acceptance runbook:
 
 - **Setup (S0):** Nod Desktop v0.9.8 in remote mode on the owner's `Jovau` account, connected to the Hub server (README §§2–3). No local mode, no per-person Windows accounts, no account switching.
-- **Installer re-verification (F-5):** the pin is v0.9.8, commit `b8b1be89` (README §1). The v0.9.0 installer is no longer used.
+- **Installer re-verification (F-5):** the pin is v0.9.8, commit `b8b1be89` (README §1). Any reinstall is verified against the private v0.9.8 install record (installer and executable hashes, Authenticode result, Sigstore attestation). The v0.9.0 installer is no longer used.
 - **Account switching (SW-1 to SW-7):** removed. Each Nod instance has its own server-side data store, its own Frappe credential and its own browser profile.
 - **Restricted credentials (P-8):** one OAuth bearer token per person, entered only through `request_secret`. No `Agent Manager` identity in any Nod instance (README §3).
-- **Supervisor steps (N1; 20a to 20d, 20f):** reads and requests go through the MCP allowlist (README §4). `tools/list` shows only `call_method` after PR #12 merges. Refusals are checked against their `mcp_tool_refused` audit rows (README §5).
+- **Supervisor steps (N1; 20a to 20d, 20f):** reads and requests go through the MCP allowlist (README §4). `tools/list` shows only `call_method` once a deployed revision contains PR #12; until then it shows Frappe's native list. After that deploy, rerun the allowlist subset and the plain-language team-queue comparison (README §4). Each refusal is checked against the response and audit row that README §5 gives for its refusal type.
 - **Execute legs (20c, 20d, 20f):** `execute_action` stays disabled until the approval-ID handoff gate passes (decision D4). Record these legs as **blocked** until then, not as passed.
 - **MIS steps (M1; 20e):** KPI and staffing reports through the MCP allowlist (README §4).
 - **Update block:** each run records the installed and running version and the update-block result (README §§1, 7).
