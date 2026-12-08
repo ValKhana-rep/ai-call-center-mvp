@@ -25,7 +25,9 @@ from ai_call_center.tests.support import Principal, error_type, http, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 from ai_call_center.tests.test_nod_mcp_allowlist import NodMcpCase, call_method
 
-ACCEPT = {"Accept": "application/json"}  # the root POST / cmd route answers errors as JSON only with this header
+ACCEPT = {
+	"Accept": "application/json"
+}  # the root POST / cmd route answers errors as JSON only with this header
 
 
 class Spy:
@@ -66,6 +68,17 @@ def routes(native: str, payload: dict[str, Any]) -> tuple[tuple[str, str, dict[s
 		("POST", f"/api/v1/method/{native}", {"data": payload}),
 		("POST", f"/api/v2/method/{native}", {"data": payload}),
 		("POST", "/", {"data": {"cmd": native, **payload}}),
+	)
+
+
+def upload_routes(target: str) -> tuple[tuple[str, str, dict[str, Any]], ...]:
+	"""Every transport that reaches ``frappe.handler.upload_file`` naming ``target`` in its ``method`` form value."""
+	payload = {"method": target}
+	return (
+		("POST", "/api/method/upload_file", {"data": payload}),
+		("POST", "/api/v1/method/upload_file", {"data": payload}),
+		("POST", "/api/v2/method/upload_file", {"data": payload}),
+		("POST", "/", {"data": {"cmd": "upload_file", **payload}}),
 	)
 
 
@@ -132,6 +145,26 @@ class SetupWizardGuardTest(BoundaryTestCase):
 					self.assertEqual(self.state(), before, label)
 					self.assertFalse(frappe.db.exists("User", self.email), label)
 
+	def test_upload_file_route_refuses_a_setup_method_for_non_administrator_and_runs_nothing(self) -> None:
+		"""``frappe.handler.upload_file`` resolves a ``method`` form value with ``get_attr`` (no override map), so the
+		native writer would run through the upload route unguarded. The boundary refuses every setup wizard method
+		there for a System Manager and a website user (403), and nothing runs or changes."""
+		system = self.residue.user("wizup-sys", ["System Manager"])
+		website = self.residue.user("wizup-web", [])
+		for name in self.payloads:
+			for principal in (system, website):
+				for method, path, kwargs in upload_routes(self.native[name]):
+					spy = Spy(name)
+					before = self.state()
+					with patch.object(setup_wizard, name, spy):
+						response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
+					label = (principal.user, path, name)
+					self.assertEqual(response.status, 403, (label, response.body))
+					self.assertEqual(error_type(response.body), "PermissionError", (label, response.body))
+					self.assertEqual(spy.calls, [], label)
+					self.assertEqual(self.state(), before, label)
+					self.assertFalse(frappe.db.exists("User", self.email), label)
+
 	def test_guest_is_refused_before_the_native_function(self) -> None:
 		spy = Spy("load_user_details")
 		with patch.object(setup_wizard, "load_user_details", spy):
@@ -176,7 +209,11 @@ class SetupWizardGuardTest(BoundaryTestCase):
 	def test_ai_service_role_holders_are_declined_before_the_guard(self) -> None:
 		"""``boundary.decline_non_app_request`` runs first on every transport, so an AI service role holder never
 		reaches the wrapper (the guard is not a covered AI method either): refused 403, nothing runs, nothing changes."""
-		for label, role in (("wizrec", AI_RECEPTIONIST), ("wizaut", AI_AUTOMATION), ("wiztrt", AI_TRUSTED_RUNTIME)):
+		for label, role in (
+			("wizrec", AI_RECEPTIONIST),
+			("wizaut", AI_AUTOMATION),
+			("wiztrt", AI_TRUSTED_RUNTIME),
+		):
 			principal = self.residue.user(label, [role])
 			for name in self.payloads:
 				for method, path, kwargs in routes(self.native[name], self.payloads[name]):
@@ -197,7 +234,8 @@ class SetupWizardMcpTest(NodMcpCase):
 	def test_mcp_call_method_reaches_the_guard_for_a_non_administrator_only(self) -> None:
 		"""A Nod record holder never reaches the wrapper: the Nod MCP gate refuses a target outside its allowlist
 		first (``target_not_allowed``, audited). Any other logged-in user does: the wrapper refuses it as a tool error
-		and nothing runs. Administrator reaches the original function."""
+		and nothing runs. Administrator is refused by the Nod MCP gate itself (``administrator_refused``, HTTP 403,
+		audited), before any tool runs, so the wrapper and the original function are never reached."""
 		target = f"{setup_wizard.__name__}.setup_complete"
 		email = f"{unique('wizmcp')}@example.test"
 		body = call_method(target, payloads(email)["setup_complete"])
@@ -216,7 +254,9 @@ class SetupWizardMcpTest(NodMcpCase):
 			self.assertEqual(spy.calls, [])
 			self.assertFalse(frappe.db.exists("User", email))
 
-			response, _ = self.mcp(self.bearer(Principal(user="Administrator")), body)
-			self.assertFalse(response.body["result"].get("isError"), response.body)
-			self.assertIn("setup_complete", json.dumps(response.body))
-		self.assertEqual(len(spy.calls), 1)
+			response, corr = self.mcp(self.bearer(Principal(user="Administrator")), body)
+			self.assertEqual(response.status, 403, response.body)
+			self.assertIn("administrator_refused", json.dumps(response.body))
+			self.refusal_row(corr, actor="Administrator", reason="administrator_refused")
+			self.assertEqual(spy.calls, [], "the native setup_complete ran through MCP for Administrator")
+		self.assertFalse(frappe.db.exists("User", email))

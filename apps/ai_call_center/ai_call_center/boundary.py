@@ -96,7 +96,33 @@ DESK_GUARD_PREFIX = "ai_call_center.desk_guard."
 # classified as an AI endpoint (its override target starts with the app prefix) and was answered 404
 # route_alias_rejected for every caller, Administrator included, before the wrapper could run.
 SETUP_GUARD_PREFIX = "ai_call_center.setup_guard."
-NATIVE_WRAPPER_PREFIXES = (DESK_GUARD_PREFIX, "ai_call_center.staff_sessions.", SETUP_GUARD_PREFIX)
+# X-11 upstream guards (Telephony fetch_applications, CRM FCRM Settings methods; docs/12 §1.11): native, not AI methods.
+UPSTREAM_GUARD_PREFIX = "ai_call_center.upstream_guard."
+NATIVE_WRAPPER_PREFIXES = (
+	DESK_GUARD_PREFIX,
+	"ai_call_center.staff_sessions.",
+	SETUP_GUARD_PREFIX,
+	UPSTREAM_GUARD_PREFIX,
+)
+# frappe.handler.upload_file takes a form ``method``, resolves it with ``get_attr`` (no override map) and calls it with
+# no arguments (Frappe v16.56.0, handler.py ~L220-224), so a guarded target would run through the upload route unguarded.
+# Every guarded name (the native target, its wrapper, and each upstream target) maps to the role check its override
+# enforces: "administrator" (setup wizard) or "system_manager" (Telephony's list, Administrator too). Kept as literals
+# here, not imported, so the boundary does not import the CRM or Telephony packages; the test suite asserts this table
+# equals setup_guard.GUARDED, upstream_guard.GUARDED_UPSTREAM and the setup wizard wrapper names.
+_SETUP_WIZARD_WRITERS = (
+	"setup_complete",
+	"initialize_system_settings_and_user",
+	"load_messages",
+	"load_user_details",
+)
+UPLOAD_FILE_ROUTE = "upload_file"
+UPLOAD_FILE_GUARDS: dict[str, str] = {
+	**{f"frappe.desk.page.setup_wizard.setup_wizard.{n}": "administrator" for n in _SETUP_WIZARD_WRITERS},
+	**{f"ai_call_center.setup_guard.{n}": "administrator" for n in _SETUP_WIZARD_WRITERS},
+	"telephony.twilio.api.fetch_applications": "system_manager",
+	"ai_call_center.upstream_guard.fetch_applications": "system_manager",
+}
 RESOURCE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)(?:/([^/]+))?/?.*")
 V2_DOCUMENT_PATH_RE = re.compile(r"/api/v2/(?:document|doctype)/([^/]+)(?:/([^/]+))?/?.*")
 # Native writes/reads on these DocTypes that Frappe's permission layer denies are audited (P9, OC-10).
@@ -490,9 +516,9 @@ def classify(path: str, form_dict: Any) -> AIRequest | None:
 	if not (target.startswith(APP_PREFIX) or effective.startswith(APP_PREFIX)):
 		return None
 	if effective.startswith(NATIVE_WRAPPER_PREFIXES):
-		# Our Desk metadata guards (desk_guard), SEC-02d wrappers (staff_sessions) and setup wizard guards (setup_guard),
-		# reached by native path, override or own name on any route (incl. MCP call_method): not AI methods; they
-		# refuse/audit protected targets themselves (a setup guard checks Administrator itself).
+		# Our Desk metadata guards (desk_guard), SEC-02d wrappers (staff_sessions), setup wizard guards (setup_guard) and
+		# upstream guards (upstream_guard), reached by native path, override or own name on any route (incl. MCP
+		# call_method): not AI methods; they refuse/audit protected targets themselves (each guard checks its role itself).
 		return None
 	return AIRequest(
 		method=target,
@@ -664,7 +690,59 @@ def _resolve(method: str) -> tuple[Callable[..., Any], MethodSpec]:
 	return fn, spec
 
 
+def _upload_file_request(path: str, form_dict: Any) -> bool:
+	"""Whether the request reaches ``frappe.handler.upload_file``: by the ``cmd`` form key (``POST /``) or by a
+	``/api[/v1|/v2]/method/upload_file`` path. Either marker counts, so an unusual combination fails closed."""
+	cmd = form_dict.get("cmd") if isinstance(form_dict, dict) else None
+	if cmd == UPLOAD_FILE_ROUTE:
+		return True
+	match = METHOD_PATH_RE.fullmatch(path or "")
+	if not match:
+		return False
+	parts = [p for p in match.group(2).split("/") if p]
+	return bool(parts) and parts[0] == UPLOAD_FILE_ROUTE
+
+
+def _resolved_name(method: str) -> str | None:
+	"""The dotted name of the function ``method`` resolves to, the one upload_file would call. ``None`` if it does not
+	resolve: the upload handler then fails on the same lookup, so nothing runs."""
+	try:
+		fn = frappe.get_attr(method)
+	except Exception:
+		return None
+	module, qualname = getattr(fn, "__module__", None), getattr(fn, "__qualname__", None)
+	return f"{module}.{qualname}" if module and qualname else None
+
+
+def _meets_upload_guard(kind: str) -> bool:
+	user = frappe.session.user
+	if user == "Administrator":
+		return True  # holds every role; the setup wizard is Administrator only, so it passes both kinds
+	return kind == "system_manager" and "System Manager" in frappe.get_roles(user)
+
+
+def refuse_guarded_upload() -> None:
+	"""Refuse ``frappe.handler.upload_file`` that names a guarded method (:data:`UPLOAD_FILE_GUARDS`) unless the caller
+	meets that method's guard. Runs in :func:`enforce` for every HTTP request, before dispatch, so nothing runs on
+	refusal (HTTP 403, ``PermissionError``). A non-string ``method`` is refused outright (fail closed)."""
+	if not _has_request():
+		return
+	form_dict = getattr(frappe.local, "form_dict", None)
+	if not _upload_file_request(frappe.request.path, form_dict):
+		return
+	method = form_dict.get("method") if isinstance(form_dict, dict) else None
+	if method is None or method == "":
+		return
+	if not isinstance(method, str):
+		raise frappe.PermissionError("Not permitted")
+	names = {method} | ({_resolved_name(method)} - {None})
+	kinds = {UPLOAD_FILE_GUARDS[name] for name in names if name in UPLOAD_FILE_GUARDS}
+	if kinds and not all(_meets_upload_guard(kind) for kind in kinds):
+		raise frappe.PermissionError("This method is not available through upload_file for this user.")
+
+
 def enforce() -> None:
+	refuse_guarded_upload()  # first: every HTTP request, every principal, before any other gate
 	req = current_request()
 	if _has_request():
 		decline_non_app_request(req)  # before every early return below
@@ -1207,7 +1285,9 @@ def after_request(response: Any = None, request: Any = None) -> None:
 	try:
 		from ai_call_center import nod_mcp
 
-		nod_mcp.shape_tools_list(response)  # a gated principal's tools/list: call_method alone (council 2026-12-08)
+		nod_mcp.shape_tools_list(
+			response
+		)  # a gated principal's tools/list: call_method alone (council 2026-12-08)
 		_after_request(response, request)
 	except Exception as exc:
 		# Frappe would log this with exc_info (message included); keep type + frames only, and never
@@ -1242,7 +1322,9 @@ def _after_request(response: Any, request: Any) -> None:
 		# compact ACC envelope (HTTP 200 and the JSON-RPC framing are kept).
 		_envelope_tool_result(response, req.error)
 	if response.status_code < 400 and req.error is None:
-		_audit_nod_read(req, response)  # X-08: a successful Nod read writes one row; a non-read success writes none
+		_audit_nod_read(
+			req, response
+		)  # X-08: a successful Nod read writes one row; a non-read success writes none
 		return
 	if req.error is None and response.status_code >= 500 and response.status_code != 503:
 		req.error = InternalError("unhandled_exception")

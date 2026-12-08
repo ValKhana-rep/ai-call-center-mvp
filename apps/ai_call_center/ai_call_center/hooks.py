@@ -67,8 +67,8 @@ notification_config = "ai_call_center.desk_guard.get_notification_config"
 
 # Setup wizard guard (Frappe upstream gap, docs/12 §1.11): the setup wizard's whitelisted writers and the signup
 # reader are refused for every session user except Administrator, on every transport. Upstream Telephony's
-# Twilio application list is refused for every session user except System Manager and Administrator. Must equal
-# ai_call_center.setup_guard.GUARDED + GUARDED_UPSTREAM (asserted by the test suite).
+# Twilio application list is refused for every session user except System Manager and Administrator (upstream_guard).
+# Must equal ai_call_center.setup_guard.GUARDED + upstream_guard.GUARDED_UPSTREAM (asserted by the test suite).
 override_whitelisted_methods = {
 	"frappe.desk.page.setup_wizard.setup_wizard.setup_complete": (
 		"ai_call_center.setup_guard.setup_complete"
@@ -80,7 +80,7 @@ override_whitelisted_methods = {
 	"frappe.desk.page.setup_wizard.setup_wizard.load_user_details": (
 		"ai_call_center.setup_guard.load_user_details"
 	),
-	"telephony.twilio.api.fetch_applications": "ai_call_center.setup_guard.fetch_applications",
+	"telephony.twilio.api.fetch_applications": "ai_call_center.upstream_guard.fetch_applications",
 	"frappe.desk.like.toggle_like": "ai_call_center.desk_guard.toggle_like",
 	"frappe.desk.doctype.tag.tag.add_tag": "ai_call_center.desk_guard.add_tag",
 	"frappe.desk.doctype.tag.tag.add_tags": "ai_call_center.desk_guard.add_tags",
@@ -289,8 +289,8 @@ override_doctype_class = {
 	"HD Article": "ai_call_center.kb_approval.AIApprovedHDArticle",
 	# CRM's FCRM Settings controller: restore_defaults / restore_demo_data are controller methods (run_doc_method),
 	# not override_whitelisted_methods targets; refused unless System Manager (docs/12 §1.11). Must equal
-	# ai_call_center.setup_guard.DOCTYPE_CONTROLLERS (asserted by the test suite).
-	"FCRM Settings": "ai_call_center.setup_guard.GuardedFCRMSettings",
+	# ai_call_center.upstream_guard.DOCTYPE_CONTROLLERS (asserted by the test suite).
+	"FCRM Settings": "ai_call_center.upstream_guard.GuardedFCRMSettings",
 }
 
 # Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): Nod-only principals

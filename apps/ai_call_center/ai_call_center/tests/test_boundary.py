@@ -11,7 +11,7 @@ import frappe
 from frappe.core.doctype.user.user import generate_keys
 from frappe.tests.utils import FrappeTestCase
 
-from ai_call_center import boundary, desk_guard, journal, setup_guard, staff_sessions
+from ai_call_center import boundary, desk_guard, journal, setup_guard, staff_sessions, upstream_guard
 from ai_call_center.api import (  # operations: registers get_operation
 	automation,
 	kb,
@@ -710,17 +710,26 @@ class TestRouteAliases(BoundaryTestCase):
 			**desk_guard.GUARDED,
 			**staff_sessions.WRAPPED,
 			**setup_guard.GUARDED,
-			**setup_guard.GUARDED_UPSTREAM,
+			**upstream_guard.GUARDED_UPSTREAM,
 		}
-		guards = set(wrapped.values()) | setup_guard.DOCTYPE_METHOD_GUARDS
+		guards = set(wrapped.values()) | upstream_guard.DOCTYPE_METHOD_GUARDS
 		self.assertEqual(
 			frappe.get_hooks("override_whitelisted_methods", app_name="ai_call_center"),
 			{k: [v] for k, v in wrapped.items()},
 		)
 		self.assertEqual(
 			frappe.get_hooks("override_doctype_class", app_name="ai_call_center")["FCRM Settings"],
-			[setup_guard.DOCTYPE_CONTROLLERS["FCRM Settings"]],
+			[upstream_guard.DOCTYPE_CONTROLLERS["FCRM Settings"]],
 		)
+		# The upload_file table (refuse_guarded_upload) names exactly the setup wizard and upstream guards, native and
+		# wrapper paths alike, with the role each override enforces: Administrator for the setup wizard, System Manager
+		# (or Administrator) for the Telephony list.
+		upload_names = {*setup_guard.GUARDED, *setup_guard.GUARDED.values()}
+		upload_names |= {*upstream_guard.GUARDED_UPSTREAM, *upstream_guard.GUARDED_UPSTREAM.values()}
+		self.assertEqual(set(boundary.UPLOAD_FILE_GUARDS), upload_names)
+		for name, kind in boundary.UPLOAD_FILE_GUARDS.items():
+			expected = "system_manager" if "fetch_applications" in name else "administrator"
+			self.assertEqual(kind, expected, name)
 		for fn in frappe.whitelisted:
 			if getattr(fn, "__module__", "").startswith("ai_call_center"):
 				if f"{fn.__module__}.{fn.__name__}" in guards:
