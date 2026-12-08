@@ -11,6 +11,7 @@ import io
 import json
 import logging
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -365,3 +366,96 @@ def test_the_cli_handler_is_covered_in_either_install_order(
                 root.removeHandler(handler)
         root.setLevel(before_level)
         logging.setLogRecordFactory(factory)
+
+
+# ---- allowlisted stop category (the harness stop rule reads stop_reason=) ---------------------
+
+FIXTURE = (
+    Path(__file__).resolve().parent
+    / "voice"
+    / "harness"
+    / "test"
+    / "fixtures"
+    / "worker-stop-records.txt"
+)
+
+
+class ClientError(Exception):
+    """Shaped like google-genai's APIError: an HTTP ``code`` and a ``status`` word."""
+
+    def __init__(self, code: int, status: str, message: str) -> None:
+        super().__init__(f"{code} {status}. {message}")
+        self.code = code
+        self.status = status
+
+
+class ConnectionClosedError(Exception):
+    """Shaped like websockets' ConnectionClosed: the close frame is on ``rcvd``."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.rcvd = SimpleNamespace(code=code)
+
+
+STOP_CASES: list[tuple[str, Any]] = [
+    ("quota", lambda: ClientError(429, "RESOURCE_EXHAUSTED", f"quota for {MARKER}")),
+    ("rate_limit", lambda: ClientError(429, "RESOURCE_EXHAUSTED", f"Rate limit exceeded {MARKER}")),
+    ("permission", lambda: ClientError(403, "PERMISSION_DENIED", f"no access {MARKER}")),
+    (
+        "model_access",
+        lambda: ClientError(404, "NOT_FOUND", f"models/gemini-x is not found {MARKER}"),
+    ),
+    ("auth_invalid", lambda: ConnectionClosedError(1008, f"API key not valid {MARKER}")),
+    ("none", lambda: RuntimeError(f"ordinary failure {MARKER}")),
+]
+
+
+def fixture_lines() -> dict[str, str]:
+    lines: dict[str, str] = {}
+    for raw in FIXTURE.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.startswith("#"):
+            continue
+        reason, text = raw.split(" | ", 1)
+        lines[reason] = text
+    return lines
+
+
+@pytest.mark.parametrize(("reason", "make"), STOP_CASES)
+def test_stop_category_is_kept_and_the_line_matches_the_harness_fixture(
+    sinks: list[Capture], reason: str, make: Any
+) -> None:
+    """The category is derived from the exception before its details go; the line is exact."""
+    logging.getLogger(PLUGIN_LOGGER).warning("connect failed", extra={"error": make()})
+    assert_marker_absent(sinks)
+    emitted = [r.getMessage() for r in sinks[0].records if r.name == PLUGIN_LOGGER]
+    assert emitted == [fixture_lines()[reason]]
+
+
+def test_stop_category_survives_a_traceback_and_is_never_the_message_text() -> None:
+    capture = Capture()
+    target = logging.getLogger(PLUGIN_LOGGER + ".tb")
+    target.addHandler(capture)
+    target.setLevel(logging.DEBUG)
+    factory = logging.getLogRecordFactory()
+    install_log_redaction()
+    try:
+        try:
+            raise ClientError(429, "RESOURCE_EXHAUSTED", MARKER)
+        except ClientError:
+            target.error("stream failed: %s", "detail", exc_info=True)
+        assert len(capture.records) == 1
+        assert capture.records[0].getMessage().endswith("stop_reason=quota)")
+        assert MARKER not in capture.formatted[0]
+    finally:
+        target.removeHandler(capture)
+        logging.setLogRecordFactory(factory)
+
+
+def test_every_category_the_redaction_can_emit_is_allowlisted() -> None:
+    from receptionist.log_redaction import STOP_REASONS, stop_reason_for
+
+    for _, make in STOP_CASES:
+        assert stop_reason_for(make(), "") in STOP_REASONS
+    assert stop_reason_for(None, "anything at all") in STOP_REASONS
+    expected = {"quota", "rate_limit", "permission", "model_access", "auth_invalid", "none"}
+    assert expected == STOP_REASONS

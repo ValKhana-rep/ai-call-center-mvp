@@ -16,6 +16,7 @@ No pattern matching of secrets is attempted; exception-derived text is dropped e
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from typing import Any, Final
 
@@ -44,7 +45,13 @@ EXCEPTION_MESSAGE_PREFIXES: Final[tuple[str, ...]] = (
     "AgentSession is closing due to unrecoverable error: ",
     "error closing Gemini session: ",
 )
-_SAFE_MESSAGE: Final = "provider error logged without detail (logger=%s, error=%s)"
+# The redacted line keeps one allowlisted stop category (quota, rate-limit, permission, model-access
+# or invalid-key), so the operator's stop rule can tell them apart. It is derived from the exception
+# BEFORE its details are dropped; the message text itself is never written.
+_SAFE_MESSAGE: Final = "provider error logged without detail (logger=%s, error=%s, stop_reason=%s)"
+STOP_REASONS: Final[frozenset[str]] = frozenset(
+    {"quota", "rate_limit", "permission", "model_access", "auth_invalid", "none"}
+)
 _MARK: Final = "_receptionist_log_redaction"
 
 _STANDARD_RECORD_ATTRS: Final[frozenset[str]] = frozenset(
@@ -78,17 +85,96 @@ def _in_trees(name: str) -> bool:
     return any(name == tree or name.startswith(tree + ".") for tree in REDACTED_TREES)
 
 
-def _unwrap_exception_class(value: Any) -> str | None:
-    """Return the exception class name if ``value`` is an exception or wraps one via ``.error``."""
+def _unwrap_exception(value: Any) -> BaseException | None:
+    """The exception ``value`` is, or wraps via ``.error`` (four levels at most), else None."""
     cur = value
     for _ in range(4):
         if isinstance(cur, BaseException):
-            return type(cur).__name__
+            return cur
         inner = getattr(cur, "error", None)
         if inner is None or inner is cur:
             return None
         cur = inner
     return None
+
+
+def _unwrap_exception_class(value: Any) -> str | None:
+    """Return the exception class name if ``value`` is an exception or wraps one via ``.error``."""
+    exc = _unwrap_exception(value)
+    return type(exc).__name__ if exc is not None else None
+
+
+_AUTH_TEXT: Final = re.compile(
+    r"api[ _]?key[ _]?(?:not valid|invalid)|reported as leaked|API_KEY_INVALID|UNAUTHENTICATED",
+    re.IGNORECASE,
+)
+_QUOTA_TEXT: Final = re.compile(r"RESOURCE_EXHAUSTED|quota", re.IGNORECASE)
+_RATE_TEXT: Final = re.compile(r"rate[ _-]?limit|too many requests", re.IGNORECASE)
+_PERMISSION_TEXT: Final = re.compile(r"PERMISSION_DENIED", re.IGNORECASE)
+_MODEL_TEXT: Final = re.compile(
+    r"NOT_FOUND|is not found|not supported for bidiGenerateContent", re.IGNORECASE
+)
+
+
+def _status_code(exc: BaseException) -> int | None:
+    """The HTTP status (google-genai ``code``) or WebSocket close code (``rcvd.code``), if any."""
+    rcvd = getattr(exc, "rcvd", None)
+    for candidate in (getattr(exc, "code", None), getattr(rcvd, "code", None)):
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return candidate
+    return None
+
+
+def stop_reason_for(exc: BaseException | None, text: str = "") -> str:
+    """One allowlisted category (or ``none``) for a provider failure, from codes, the status word
+    and the text. Returns only the category, never any of that text."""
+    code = _status_code(exc) if exc is not None else None
+    status = str(getattr(exc, "status", "") or "") if exc is not None else ""
+    blob = " ".join(part for part in (status, text, str(exc) if exc is not None else "") if part)
+    if code in (401, 1008) or _AUTH_TEXT.search(blob):
+        return "auth_invalid"
+    if code == 429 or _QUOTA_TEXT.search(blob):
+        return "rate_limit" if _RATE_TEXT.search(blob) else "quota"
+    if code == 403 or _PERMISSION_TEXT.search(blob):
+        return "permission"
+    if code == 404 or _MODEL_TEXT.search(blob):
+        return "model_access"
+    return "none"
+
+
+def _exception_candidates(record: logging.LogRecord) -> list[BaseException]:
+    """Every exception the record carries, directly or via an ``extra=`` (``.error`` unwrapped)."""
+    found: list[BaseException] = []
+    info = record.exc_info
+    if isinstance(info, BaseException):
+        found.append(info)
+    elif isinstance(info, tuple) and len(info) > 1 and isinstance(info[1], BaseException):
+        found.append(info[1])
+    if isinstance(record.args, tuple):
+        found.extend(arg for arg in record.args if isinstance(arg, BaseException))
+    for key, value in list(record.__dict__.items()):
+        if key in _STANDARD_RECORD_ATTRS or key.startswith("_"):
+            continue
+        exc = _unwrap_exception(value)
+        if exc is not None:
+            found.append(exc)
+    return found
+
+
+def _stop_reason(record: logging.LogRecord) -> str:
+    """The stop category for the record, read before any detail is dropped."""
+    parts = [str(record.msg)]
+    if isinstance(record.args, tuple):
+        parts.extend(str(arg) for arg in record.args)
+    error_extra = record.__dict__.get("error")
+    if isinstance(error_extra, str):
+        parts.append(error_extra)
+    text = " ".join(parts)
+    for exc in _exception_candidates(record):
+        reason = stop_reason_for(exc, text)
+        if reason != "none":
+            return reason
+    return stop_reason_for(None, text)
 
 
 def _exception_class(record: logging.LogRecord) -> str | None:
@@ -137,23 +223,25 @@ def _redact_exception_extras(record: logging.LogRecord) -> str | None:
 
 
 def redact_record(record: logging.LogRecord) -> logging.LogRecord:
-    """Any level, with exception content, in a covered tree: fixed text + class only."""
+    """Any level, with exception content, in a covered tree: fixed text, class and stop category."""
     if not _in_trees(record.name):
         return record
     args = record.args
-    already_redacted = record.msg == _SAFE_MESSAGE and isinstance(args, tuple) and len(args) == 2
+    already_redacted = record.msg == _SAFE_MESSAGE and isinstance(args, tuple) and len(args) == 3
     if already_redacted and isinstance(args, tuple) and record.__dict__.get("error") == args[1]:
         return record
+    # Read the category first: _redact_exception_extras swaps the exception objects for class names.
+    reason = args[2] if already_redacted and isinstance(args, tuple) else _stop_reason(record)
     extra_class = _redact_exception_extras(record)
     if already_redacted:
         if extra_class is not None:
-            record.args = (record.name, extra_class)
+            record.args = (record.name, extra_class, reason)
         return record
     error_class = extra_class or _exception_class(record)
     if error_class is None:
         return record
     record.msg = _SAFE_MESSAGE
-    record.args = (record.name, error_class)
+    record.args = (record.name, error_class, reason)
     record.exc_info = None
     record.exc_text = None
     record.stack_info = None
