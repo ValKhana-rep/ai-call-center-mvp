@@ -981,7 +981,7 @@ This subsection specifies AUTO-02 chunk b (event identity, OC-12), chunk c (outb
 
 - *Router* (`ai-call-center-event-router.json`):
   - Webhook `POST ai-call-center/events` (raw body kept, answered by a Respond node) → If: `X-AI-Timestamp` 1–12 digits and within ±300 s, `X-AI-Signature` `v1=<64 hex>`, `X-AI-Event-ID` 64 hex, `X-AI-Attempt-ID` 32 hex.
-  - Raw body as text → Crypto HMAC-SHA256 hex over `"v1.event." + timestamp + "." + body`, key from a `cryptoApi` credential → one Code node: length check, then `crypto.timingSafeEqual` (the secret never enters it).
+  - Raw body as text → Crypto HMAC-SHA256 hex over `"v1.event." + timestamp + "." + body`, key from a `crypto` credential (field `hmacSecret`) → one Code node: length check, then `crypto.timingSafeEqual` (the secret never enters it).
   - Body check (If node): the body must be a JSON object with a non-empty string `event_type`, `schema_version` equal to 1 and no `outcome` key, and its `event_id` must equal the `X-AI-Event-ID` header; otherwise 400 `invalid_body`, before any processing or storage.
   - 401 on any failed header or signature check, before any side effect; otherwise 202 `{"accepted": true, "execution_id"}`.
   - Then: record `execution_id`/`event_id`/`attempt_id` (Data Table) → dedupe by `event_id` (Data Table; an already processed event repeats its recorded outcome with no side effect) → Switch with exactly the 12 `AI Event Delivery.event_type` options, fallback `permanent_failure`/`unknown_event_type`.

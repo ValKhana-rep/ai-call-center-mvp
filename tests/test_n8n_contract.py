@@ -92,6 +92,13 @@ def test_compose_conforms() -> None:
     assert c.check_compose(source, image=c.registered_n8n_image()) == []
 
 
+def test_no_workflow_references_the_undefined_cryptoapi_credential() -> None:
+    # n8n-nodes-base 2.48.4 defines the Crypto credential as "crypto" (field hmacSecret);
+    # "cryptoApi" is not a credential type, so a binding to it would never resolve.
+    for path in sorted((c.ROOT / "n8n" / "workflows").glob("*.json")):
+        assert "cryptoApi" not in path.read_text(encoding="utf-8"), path.name
+
+
 def test_deploy_readme_names_the_external_network() -> None:
     readme = (c.ROOT / "deploy" / "README.md").read_text(encoding="utf-8")
     assert "docker network inspect frappe_default" in readme
@@ -103,6 +110,10 @@ def test_deploy_readme_names_the_external_network() -> None:
 
 def _crypto_secret(wf: dict[str, Any]) -> None:
     named(wf, "Compute HMAC")["parameters"]["secret"] = "synthetic-not-a-secret"  # noqa: S105
+
+
+def _crypto_wrong_credential(wf: dict[str, Any]) -> None:
+    named(wf, "Compute HMAC")["credentials"] = {"cryptoApi": {"id": "x", "name": "x"}}
 
 
 def _auth_header(wf: dict[str, Any]) -> None:
@@ -277,6 +288,7 @@ def _callback_unsigned(wf: dict[str, Any]) -> None:
 
 ROUTER_MUTATIONS: dict[str, Mutation] = {
     "inline crypto secret": _crypto_secret,
+    "HMAC key bound to cryptoApi": _crypto_wrong_credential,
     "inline Authorization header": _auth_header,
     "inline credential data": _inline_credential,
     "token-like literal": _token_literal,

@@ -73,7 +73,7 @@ FORBIDDEN_NODE_TYPES = frozenset(
         "n8n-nodes-base.erpNext",
     }
 )
-CREDENTIAL_TYPES = frozenset({"cryptoApi", "httpHeaderAuth"})
+CREDENTIAL_TYPES = frozenset({"crypto", "httpHeaderAuth"})
 SECRET_KEYS = frozenset({"secret", "password", "apikey", "api_key", "token", "privatekey", "data"})
 LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 AUTH_PREFIX = re.compile(r"\b(token|bearer|basic)\s+[A-Za-z0-9]", re.IGNORECASE)
@@ -315,8 +315,8 @@ def check_signature_comparison(wf: Workflow) -> list[str]:
         p = n.get("parameters", {})
         if (p.get("action"), p.get("type"), p.get("encoding")) != ("hmac", "SHA256", "hex"):
             errors.append(f"{n['name']}: must be HMAC-SHA256 hex")
-        if "cryptoApi" not in (n.get("credentials") or {}):
-            errors.append(f"{n['name']}: the key must come from the cryptoApi credential")
+        if "crypto" not in (n.get("credentials") or {}):
+            errors.append(f"{n['name']}: the key must come from the crypto credential (hmacSecret)")
         # Direction-specific signing strings (docs/12 §4.1): what verifies inbound events is never
         # what signs callbacks, so a captured callback cannot be replayed into this webhook.
         prefix = "v1.callback." if "$json.callbackBody" in str(p.get("value", "")) else "v1.event."

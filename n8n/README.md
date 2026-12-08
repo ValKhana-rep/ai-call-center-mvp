@@ -6,7 +6,7 @@ The files contain **no secrets and no credential values**: nodes reference two c
 
 | File | Purpose |
 |---|---|
-| [`workflows/ai-call-center-event-router.json`](workflows/ai-call-center-event-router.json) | `POST /webhook/ai-call-center/events`: header and ±300 s timestamp gate → raw body text → HMAC-SHA256 (Crypto node, `cryptoApi` credential) → one Code node comparing with `crypto.timingSafeEqual` → **401** on any failure, before any side effect → **400** unless the body has an `event_type`, `schema_version` 1, no `outcome` key, and an `event_id` equal to `X-AI-Event-ID` → **202** `{"accepted": true, "execution_id": …}` → execution record → dedupe by `event_id` → Switch over the 12 `AI Event Delivery` event types (fallback → `permanent_failure` / `unknown_event_type`) → escalation, follow-up, callback and appointment events write one row to a *simulated notification* Data Table (`followup.requested` only with `metadata.consent === true`, else `permanent_failure` / `consent_missing`); other types are acknowledged only → signed callback to `automation.delivery_callback`. |
+| [`workflows/ai-call-center-event-router.json`](workflows/ai-call-center-event-router.json) | `POST /webhook/ai-call-center/events`: header and ±300 s timestamp gate → raw body text → HMAC-SHA256 (Crypto node, `crypto` credential) → one Code node comparing with `crypto.timingSafeEqual` → **401** on any failure, before any side effect → **400** unless the body has an `event_type`, `schema_version` 1, no `outcome` key, and an `event_id` equal to `X-AI-Event-ID` → **202** `{"accepted": true, "execution_id": …}` → execution record → dedupe by `event_id` → Switch over the 12 `AI Event Delivery` event types (fallback → `permanent_failure` / `unknown_event_type`) → escalation, follow-up, callback and appointment events write one row to a *simulated notification* Data Table (`followup.requested` only with `metadata.consent === true`, else `permanent_failure` / `consent_missing`); other types are acknowledged only → signed callback to `automation.delivery_callback`. |
 | [`workflows/ai-call-center-error-callback.json`](workflows/ai-call-center-error-callback.json) | Error Trigger → look up the failed execution in `ai_call_center_executions` → signed `retryable_failure` callback (`error_code` `n8n.execution_error`). Nothing is sent when the execution was never recorded (it failed before the 202; Frappe then sees a non-2xx answer or a lost response and handles it per §4.1). |
 
 Nothing in these workflows sends e-mail, SMS, WhatsApp, chat or any other message, and nothing writes to Frappe except the callback. The callback body is built once as a string, signed over exactly that string (`"v1.callback." + timestamp + "." + body`; inbound events are verified over `"v1.event." + timestamp + "." + body`, so a captured callback cannot be replayed into the webhook) and sent as the raw request body, with redirects disabled, a 10 s timeout and at most 3 tries.
@@ -15,7 +15,7 @@ Nothing in these workflows sends e-mail, SMS, WhatsApp, chat or any other messag
 
 | Kind | Name | Holds |
 |---|---|---|
-| Credential (`Crypto` / `cryptoApi`) | `AI Call Center signing secret` | the same value as Frappe's `AI Automation Settings.signing_secret` |
+| Credential (`crypto`, field `hmacSecret`) | `AI Call Center signing secret` | the same value as Frappe's `AI Automation Settings.signing_secret` |
 | Credential (`Header Auth` / `httpHeaderAuth`) | `AI Call Center ai-automation API key` | header `Authorization`, value `token <api_key>:<api_secret>` of `ai-automation@example.test` |
 | Data Table | `ai_call_center_executions` | columns `execution_id`, `event_id`, `attempt_id` |
 | Data Table | `ai_call_center_processed_events` | columns `event_id`, `event_type`, `outcome`, `error_code`, `execution_id` |
@@ -30,7 +30,7 @@ Nothing in these workflows sends e-mail, SMS, WhatsApp, chat or any other messag
 Written from n8n documentation and node source knowledge, not from a running 2.48.4 instance:
 
 1. Import of both files succeeds with these `typeVersion`s: Webhook 2, If 2.2, Extract from File 1, Crypto 2, Code 2, Set 3.4, Respond to Webhook 1.1, Data Table 1, Switch 3.2, HTTP Request 4.2, Error Trigger 1.
-2. The Crypto node takes its HMAC key from a credential of type `cryptoApi` (credential key name and the node version that supports it).
+2. The Crypto node (typeVersion 2) takes its HMAC key from a credential of type `crypto`, field `hmacSecret`. n8n-nodes-base 2.48.4 declares this in `dist/nodes/Crypto/v2/CryptoV2.node.js` (`credentials: [{ name: 'crypto' }]`) and `dist/credentials/Crypto.credentials.js` (`name = 'crypto'`, property `hmacSecret`); v1 declares no credential. Still to confirm on the host import.
 3. Webhook `options.rawBody: true` on an `application/json` request yields binary property `data`, and Extract from File `operation: text` returns the exact UTF-8 body in `rawBody` (byte-for-byte equal to what Frappe signed, including non-ASCII payloads).
 4. The Code node may `require('crypto')` with `NODE_FUNCTION_ALLOW_BUILTIN=crypto` under 2.48.4's task runner.
 5. Data Table node parameter names: `resource: row`, `operation: insert|get`, `dataTableId` by name (`mode: name`), `columns.mappingMode: defineBelow`, `filters.conditions[].keyName/condition/keyValue`; `alwaysOutputData` makes a miss produce one empty item.
