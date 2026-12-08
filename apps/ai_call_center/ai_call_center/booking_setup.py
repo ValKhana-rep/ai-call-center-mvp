@@ -123,22 +123,44 @@ AGENT_APPOINTMENT_RIGHTS: dict[str, int] = {
 }
 
 
-# The exact key of the Agent grant row. Only rows with this key are ever updated or deleted by the setup.
-AGENT_KEY: dict[str, Any] = {"parent": APPOINTMENT, "role": AGENT_ROLE, "permlevel": 0, "if_owner": 0}
+def _log_removed_agent_rows(rows: list[Any]) -> None:
+	"""Logs the names and the granted rights of the Agent Appointment rows the setup deletes (no other values)."""
+	removed = [
+		{
+			"name": row.name,
+			"permlevel": cint(row.permlevel),
+			"if_owner": cint(row.if_owner),
+			"rights": sorted(right for right in AGENT_APPOINTMENT_RIGHTS if cint(row.get(right))),
+		}
+		for row in rows
+	]
+	frappe.logger("ai_call_center.booking_setup", allow_site=True).info(
+		{"event": "agent_appointment_perm_rows_removed", "removed": removed}
+	)
 
 
 def ensure_agent_appointment_read() -> None:
 	"""Idempotent. ``setup_custom_perms`` first copies the standard Appointment DocPerms (a no-op once the site has
-	Custom DocPerm rows for Appointment), so every existing row (Employee, Sales Manager, Sales User, System
-	Manager, ...) is preserved. The Agent row is then inserted when missing or updated to exactly the grant. If
-	several rows carry the exact Agent key (an earlier run), the oldest is kept and the other exact-key duplicates
-	are deleted; rows of any other key or role are never touched."""
+	Custom DocPerm rows for Appointment), so every existing row of another role (Employee, Sales Manager, Sales User,
+	System Manager, ...) is preserved. For the Agent role on Appointment, the single exact grant (permlevel 0,
+	if_owner 0) is kept and updated to exactly AGENT_APPOINTMENT_RIGHTS (the oldest one, if several), and every other
+	Agent row on Appointment (a duplicate, or one with if_owner 1 that could grant write) is deleted. The removed rows'
+	names and granted rights are logged; no other role's row is ever touched."""
 	frappe.permissions.setup_custom_perms(APPOINTMENT)
-	rows = frappe.get_all("Custom DocPerm", filters=AGENT_KEY, pluck="name", order_by="creation asc, name asc")
-	if rows:
-		frappe.db.set_value("Custom DocPerm", rows[0], AGENT_APPOINTMENT_RIGHTS, update_modified=False)
-		if rows[1:]:
-			frappe.db.delete("Custom DocPerm", {"name": ["in", rows[1:]], **AGENT_KEY})
+	rows = frappe.get_all(
+		"Custom DocPerm",
+		filters={"parent": APPOINTMENT, "role": AGENT_ROLE},
+		fields=["name", "permlevel", "if_owner", *AGENT_APPOINTMENT_RIGHTS],
+		order_by="creation asc, name asc",
+	)
+	exact = [row for row in rows if cint(row.permlevel) == 0 and cint(row.if_owner) == 0]
+	keep = exact[0].name if exact else None
+	extra = [row for row in rows if row.name != keep]
+	if extra:
+		_log_removed_agent_rows(extra)
+		frappe.db.delete("Custom DocPerm", {"name": ["in", [row.name for row in extra]]})
+	if keep:
+		frappe.db.set_value("Custom DocPerm", keep, AGENT_APPOINTMENT_RIGHTS, update_modified=False)
 	else:
 		frappe.get_doc(
 			{

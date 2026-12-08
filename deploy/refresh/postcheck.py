@@ -253,7 +253,7 @@ def booking_checks():
     # not at module level: the supervisor gate tests load this file without the app installed.
     from ai_call_center.booking_setup import AGENT_APPOINTMENT_RIGHTS
 
-    expected ={right: int(value) for right, value in AGENT_APPOINTMENT_RIGHTS.items()}
+    expected = {right: int(value) for right, value in AGENT_APPOINTMENT_RIGHTS.items()}
     agent_rows = frappe.get_all(
         "Custom DocPerm",
         filters={"parent": "Appointment", "role": "Agent"},

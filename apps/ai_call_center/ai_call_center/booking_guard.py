@@ -111,19 +111,55 @@ def is_agent_read_only_appointment(user: str | None = None) -> bool:
 	return not frappe.has_permission(APPOINTMENT, "write", user=user)
 
 
+def _appointment_references(doc: Any) -> list[str]:
+	"""The Appointment names a ``ToDo`` or ``Comment`` references: the incoming value and, on update, the stored
+	(before-save) one. Checking both stops an update that clears or moves the reference from leaving the booking's
+	assignment or comment behind; a loaded document (``on_trash``) carries its stored value."""
+	type_field = "reference_type" if doc.doctype == "ToDo" else "reference_doctype"
+	versions = [doc]
+	if not doc.is_new() and (before := doc.get_doc_before_save()) is not None:
+		versions.append(before)
+	names: list[str] = []
+	for version in versions:
+		if version.get(type_field) == APPOINTMENT and version.get("reference_name"):
+			names.append(str(version.get("reference_name")))
+	return names
+
+
 def refuse_agent_appointment_activity(doc: Any, method: str | None = None) -> None:
-	"""``validate`` of ``ToDo`` and ``Comment`` (hooks.py ``doc_events``): an Agent-only user may not assign a booking
-	(the assignment ``ToDo`` and the ``Assigned`` comment Frappe writes) nor comment on it. ``assign_to.add`` only checks
-	read, and ``add_comment`` inserts with ``ignore_permissions``, so the write is refused here, for insert and update."""
+	"""``validate`` and ``on_trash`` of ``ToDo`` and ``Comment`` (hooks.py ``doc_events``): an Agent-only user may not
+	assign a booking (the assignment ``ToDo`` and the ``Assigned`` comment Frappe writes), comment on it, or change
+	or remove such a ``ToDo``/``Comment`` (close, re-point or delete an assignment; edit or delete a comment).
+	``assign_to.add`` only checks read, and ``add_comment`` inserts with ``ignore_permissions``, so the writes are
+	refused here, on insert, update and delete."""
 	if booking_write_active():
 		return
-	ref_doctype = doc.get("reference_type") if doc.doctype == "ToDo" else doc.get("reference_doctype")
-	if ref_doctype != APPOINTMENT or not is_agent_read_only_appointment():
+	names = _appointment_references(doc)
+	if not names or not is_agent_read_only_appointment():
 		return
-	name = doc.get("reference_name")
-	boundary.record_denial(APPOINTMENT, name, result_code="permission_denied", reason="agent_read_only_appointment")
+	name = names[0]
+	reason = "agent_read_only_appointment_delete" if method == "on_trash" else "agent_read_only_appointment"
+	boundary.record_denial(APPOINTMENT, name, result_code="permission_denied", reason=reason)
 	frappe.throw(
-		f"Appointment {name} cannot be assigned or commented on by a Helpdesk Agent with read-only access.",
+		f"Appointment {name} cannot be assigned, commented on, or have an assignment or comment changed or removed "
+		"by a Helpdesk Agent with read-only access.",
+		frappe.PermissionError,
+	)
+
+
+def appointment_before_print(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
+	"""``before_print`` doc event: every print path (the HTML print view, the PDF and raw printing) runs it after
+	Frappe's own permission check and before any HTML is rendered (``frappe/www/printview.py``
+	``get_rendered_template``). Frappe's print check accepts ``read`` OR ``print``, so an Agent-only user (read, no print
+	right) would otherwise render the booking; it is refused here, with no content produced."""
+	if not is_agent_read_only_appointment():
+		return
+	name = doc.get("name")
+	boundary.record_denial(
+		APPOINTMENT, name, result_code="permission_denied", reason="agent_read_only_appointment_print"
+	)
+	frappe.throw(
+		f"Appointment {name} cannot be printed by a Helpdesk Agent with read-only access.",
 		frappe.PermissionError,
 	)
 
@@ -164,7 +200,9 @@ def is_booking_blind(user: str | None = None) -> bool:
 	(``nod_access.is_nod_only_principal``: a Nod record role and no role that reads the protected HD Ticket level).
 	A Nod-only principal is a Desk user, so Frappe's own rules would let it read the customer's calendar Event
 	and participant e-mail; it has no calendar purpose. ``Administrator`` never is one."""
-	from ai_call_center.nod_access import is_nod_only_principal  # local: keeps the Nod module out of this import graph
+	from ai_call_center.nod_access import (
+		is_nod_only_principal,
+	)  # local: keeps the Nod module out of this import graph
 
 	user = user or frappe.session.user
 	return is_ai_role_holder(user) or is_nod_only_principal(user)

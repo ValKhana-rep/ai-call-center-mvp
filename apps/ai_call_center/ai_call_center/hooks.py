@@ -240,17 +240,27 @@ doc_events = {
 		"validate": "ai_call_center.booking_guard.appointment_validate",
 		"on_trash": "ai_call_center.booking_guard.appointment_on_trash",
 		"before_rename": "ai_call_center.booking_guard.appointment_before_rename",
+		# US-E1: an Agent-only user may not print a booking (HTML print view, PDF, raw); Frappe's print check accepts read.
+		"before_print": "ai_call_center.booking_guard.appointment_before_print",
 	},
 	"ToDo": {
-		# US-E1: an Agent-only user may not assign a booking (refuse_agent_appointment_activity runs after the ticket guard).
+		# US-E1: an Agent-only user may not assign a booking, nor change or remove an assignment on one
+		# (refuse_agent_appointment_activity runs after the ticket guard).
 		"validate": [
 			"ai_call_center.ticket_guard.todo_validate",
 			"ai_call_center.booking_guard.refuse_agent_appointment_activity",
 		],
-		"on_trash": "ai_call_center.ticket_guard.todo_on_trash",
+		"on_trash": [
+			"ai_call_center.ticket_guard.todo_on_trash",
+			"ai_call_center.booking_guard.refuse_agent_appointment_activity",
+		],
 	},
-	# US-E1: an Agent-only user may not comment on a booking (add_comment inserts with ignore_permissions).
-	"Comment": {"validate": "ai_call_center.booking_guard.refuse_agent_appointment_activity"},
+	# US-E1: an Agent-only user may not comment on a booking, nor edit or delete a comment on one
+	# (add_comment inserts with ignore_permissions).
+	"Comment": {
+		"validate": "ai_call_center.booking_guard.refuse_agent_appointment_activity",
+		"on_trash": "ai_call_center.booking_guard.refuse_agent_appointment_activity",
+	},
 	"Email Queue": {
 		# Both list entries run: PR #22 outbound refusal for AI operations, then the KB-TKT write guard.
 		"before_insert": [

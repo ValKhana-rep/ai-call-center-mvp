@@ -11,7 +11,9 @@ condition returns no row to them. A Nod-only principal holds no ``Agent`` role, 
 refuses it. A Nod-only principal who also holds ``Sales User`` is still refused (``is_nod_only_principal``).
 
 An Agent-only user reads a booking but may not assign it or comment on it (``booking_guard.refuse_agent_appointment_activity``
-on ``ToDo`` and ``Comment``), and may not print it (``print`` is 0).
+on ``ToDo`` and ``Comment``, on insert, update and delete), may not change or remove an assignment or comment on a booking,
+and may not print it: the HTML print view, the PDF and raw printing are refused by ``booking_guard.appointment_before_print``
+(Frappe's print check accepts ``read`` OR ``print``). A booking-staff user keeps all of these.
 
 Real booking through the published tool first (``BookingToolsTestCase.book_ok``), so the Appointment is a real one.
 """
@@ -23,9 +25,11 @@ from typing import Any
 import frappe
 from frappe.desk.form.assign_to import add as assign_to_add
 from frappe.desk.form.utils import add_comment
+from frappe.utils.print_format import download_pdf
 
 from ai_call_center import booking_guard, booking_setup, boundary, nod_access
 from ai_call_center.nod_access import MANAGER_ROLE, SUPERVISOR_ROLE
+from ai_call_center.tests.kb_tkt2_support import TicketResidue
 from ai_call_center.tests.test_book03_3_tools import BookingToolsTestCase
 
 APPOINTMENT = "Appointment"
@@ -138,11 +142,112 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 			"a refused comment must create no Comment",
 		)
 
+	def test_agent_cannot_print_appointment_as_html_or_pdf(self) -> None:
+		# Frappe's print check accepts read OR print, so the Agent (read only) passes it; the before_print guard refuses
+		# both the HTML print view and the PDF before any content is rendered.
+		self.as_user(self.agent.user)
+		self.assertTrue(frappe.has_permission(APPOINTMENT, "read", doc=self.name, user=self.agent.user))
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_print(APPOINTMENT, self.name)
+		with self.assertRaises(frappe.PermissionError):
+			download_pdf(APPOINTMENT, self.name)
+
+	def test_booking_staff_can_print_appointment(self) -> None:
+		# Positive control for the print guard: a Sales User (write on Appointment) still renders the booking.
+		self.as_user(self.sales.user)
+		self.assertFalse(booking_guard.is_agent_read_only_appointment(self.sales.user))
+		html = frappe.get_print(APPOINTMENT, self.name)
+		self.assertTrue(html, "booking staff can render the print view")
+
+	def test_agent_cannot_change_or_remove_an_appointment_assignment_or_comment(self) -> None:
+		# Staff assign the booking to an Agent-only user. That assignee may not clear the reference, close, or delete the
+		# assignment ToDo, nor delete the staff comment on the booking. Each refusal leaves the stored row unchanged.
+		self.as_user(self.sales.user)
+		assign_to_add(
+			{
+				"assign_to": [self.agent.user],
+				"doctype": APPOINTMENT,
+				"name": self.name,
+				"description": "E1 assignment",
+			}
+		)
+		todo = frappe.db.get_value(
+			"ToDo",
+			{"reference_type": APPOINTMENT, "reference_name": self.name, "allocated_to": self.agent.user},
+			"name",
+		)
+		self.assertTrue(todo, "the assignment ToDo exists")
+		add_comment(APPOINTMENT, self.name, "E1 staff note", self.sales.user, "E1 Sales")
+		comment = frappe.db.get_value(
+			"Comment",
+			{"reference_doctype": APPOINTMENT, "reference_name": self.name, "content": "E1 staff note"},
+			"name",
+		)
+		self.assertTrue(comment, "the staff comment exists")
+		fields = ["reference_type", "reference_name", "status"]
+		todo_before = frappe.db.get_value("ToDo", todo, fields, as_dict=True)
+
+		self.as_user(self.agent.user)
+		# Update that clears the reference (the stored reference is Appointment; the incoming one is empty).
+		doc = frappe.get_doc("ToDo", todo)
+		doc.reference_name = None
+		with self.assertRaises(frappe.PermissionError):
+			doc.save()
+		# Close the assignment.
+		doc = frappe.get_doc("ToDo", todo)
+		doc.status = "Closed"
+		with self.assertRaises(frappe.PermissionError):
+			doc.save()
+		# Delete the assignment.
+		with self.assertRaises(frappe.PermissionError):
+			frappe.delete_doc("ToDo", todo)
+		# Delete the staff comment on the booking.
+		with self.assertRaises(frappe.PermissionError):
+			frappe.delete_doc("Comment", comment)
+
+		self.assertEqual(frappe.db.get_value("ToDo", todo, fields, as_dict=True), todo_before)
+		self.assertTrue(frappe.db.exists("Comment", comment), "a refused comment delete keeps the comment")
+
+	def test_agent_comment_on_other_doctype_is_allowed(self) -> None:
+		# The comment guard is scoped to Appointment: an Agent-only user still comments on a ticket.
+		tickets = TicketResidue(self.residue)
+		self.addCleanup(tickets.cleanup)
+		ticket = tickets.ticket()
+		self.as_user(self.agent.user)
+		before = frappe.db.count("Comment", {"reference_doctype": "HD Ticket", "reference_name": ticket})
+		add_comment("HD Ticket", ticket, "E1 agent note", self.agent.user, "E1 Agent")
+		self.assertEqual(
+			frappe.db.count("Comment", {"reference_doctype": "HD Ticket", "reference_name": ticket}),
+			before + 1,
+			"an Agent-only user comments on an HD Ticket",
+		)
+
 	def test_staff_user_can_still_assign_and_comment(self) -> None:
-		# The guard targets Agent-only users. A Sales User keeps the native assign and comment rights.
+		# The guard targets Agent-only users. A Sales User keeps the native assign and comment rights on the same booking.
 		self.as_user(self.sales.user)
 		self.assertFalse(booking_guard.is_agent_read_only_appointment(self.sales.user))
 		self.assertTrue(frappe.has_permission(APPOINTMENT, "read", doc=self.name, user=self.sales.user))
+		todos = frappe.db.count("ToDo", {"reference_type": APPOINTMENT, "reference_name": self.name})
+		assign_to_add(
+			{
+				"assign_to": [self.sales.user],
+				"doctype": APPOINTMENT,
+				"name": self.name,
+				"description": "E1 staff assignment",
+			}
+		)
+		self.assertEqual(
+			frappe.db.count("ToDo", {"reference_type": APPOINTMENT, "reference_name": self.name}),
+			todos + 1,
+			"a Sales User assigns the booking",
+		)
+		comments = frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name})
+		add_comment(APPOINTMENT, self.name, "E1 staff comment", self.sales.user, "E1 Sales")
+		self.assertEqual(
+			frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name}),
+			comments + 1,
+			"a Sales User comments on the booking",
+		)
 
 	def test_ai_role_holder_with_agent_is_still_refused(self) -> None:
 		self.as_user(self.ai_with_agent.user)
@@ -208,7 +313,7 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		frappe.get_doc(
 			{"doctype": "Custom DocPerm", **exact, "permlevel": 0, "if_owner": 0, **{**GRANT, "write": 1}}
 		).insert(ignore_permissions=True)
-		# A non-exact Agent row (if_owner = 1): the setup must not touch it.
+		# A non-exact Agent row (if_owner = 1, which could grant write on the owner's rows): the setup deletes it.
 		owner_row = frappe.get_doc(
 			{"doctype": "Custom DocPerm", **exact, "permlevel": 0, "if_owner": 1, **GRANT}
 		).insert(ignore_permissions=True)
@@ -218,8 +323,11 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		booking_setup.ensure_agent_appointment_read()
 
 		rows = agent_rows()
-		exact_rows = [r for r in rows if r["permlevel"] == 0 and r["if_owner"] == 0]
-		self.assertEqual(len(exact_rows), 1, exact_rows)
-		self.assertEqual({k: exact_rows[0][k] for k in RIGHT_FIELDS}, GRANT)
-		self.assertTrue(frappe.db.exists("Custom DocPerm", owner_row.name), "the if_owner row is kept")
+		self.assertEqual(len(rows), 1, rows)
+		self.assertEqual(rows[0]["permlevel"], 0)
+		self.assertEqual(rows[0]["if_owner"], 0)
+		self.assertEqual({k: rows[0][k] for k in RIGHT_FIELDS}, GRANT)
+		self.assertFalse(
+			frappe.db.exists("Custom DocPerm", owner_row.name), "the if_owner Agent row is deleted"
+		)
 		self.assertEqual(perm_snapshot_excluding_agent(), others_before, "other roles' rows are unchanged")
