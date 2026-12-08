@@ -15,7 +15,7 @@ variable), and offline output goes to `out-offline/` inside this folder (git-ign
 | Microphone | `lib/inject.mjs` (`micShim`) | One WAV per step. Chromium's `--use-file-for-fake-audio-capture` takes one file per launch and loops it, so a per-step WAV needs this Web Audio shim. Fake-media flags still supply the permission and device layer. |
 | Remote audio | `lib/inject.mjs` (`remoteRecorder`) | One MediaRecorder per `<audio>` in `#audio-sink`, started on `playing` (Phase 0 found capture before playback returns no tracks). |
 | Turn-taking | `run-call.mjs` | Before each utterance, waits until `#agent-state` shows `(listening)` for 800 ms. Parses `lk.agent.state` from the page text; the page's own code is not changed. |
-| Baseline | `run-call.mjs` + `lib/gate.mjs` + `lib/baseline.mjs` | Live mode resolves `ACC_VOICE_BASELINE` (the Q14 baseline snapshot) before anything else, then takes a `pre-run` record snapshot. The snapshot is accepted only if the program exits 0 and the file is complete: every required count is a non-negative integer, each name list has exactly `count` entries, and the counts equal the baseline. Anything else aborts before any reservation or token. |
+| Baseline | `run-call.mjs` + `lib/gate.mjs` + `lib/baseline.mjs` | Live mode resolves `ACC_VOICE_BASELINE` (the Q14 baseline snapshot) before anything else, then reads the pre-run record snapshot that the Hub wrote (`ACC_VOICE_PRERUN_SNAPSHOT`; this machine runs no snapshot program). The snapshot is accepted only if the file is complete and fresh: every required count is a non-negative integer, each name list has exactly `count` entries, and the counts equal the baseline. Anything else aborts before any reservation or token. |
 | Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting. The ledger path is recorded in `verdict.json` and `events.jsonl`. A fourth call is refused. |
 | Token | `lib/mint.mjs` | `lk token create --join --room --identity --valid-for 15m --agent ai-receptionist --token-only`. Local JWT signing. The token goes straight into the page field and is never printed or written. |
 | Deadline | `run-call.mjs` | Hard limit per call, never above 180 s; the browser is closed 10 s after the limit. |
@@ -23,7 +23,7 @@ variable), and offline output goes to `out-offline/` inside this folder (git-ign
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
 | Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**. On a refusal the verdict is replaced by a fresh minimal report (`status: REFUSED_LEAK`, scenario, mode, and each file name with its rule); that report is scanned too, and the in-memory verdict is never written on this path. The run exits 3. |
 | Record snapshots (HUB) | `scripts/acceptance/acc_voice_records.py` on the Hub | Taken ON THE HUB with the read-back identity there; the read-back key never leaves the Hub and this machine runs no record program. The harness only checks the finished pre-run file named by `ACC_VOICE_PRERUN_SNAPSHOT` (complete, matches baseline, `taken_at` within 30 min). Post-hangup snapshot and record checks are Hub steps (RECORD-CHECKS-AND-CLEANUP.md). |
-| Stop rule | `lib/stoprules.mjs` + `lib/counter.mjs` | A quota, rate-limit (`429`, `RESOURCE_EXHAUSTED`), `PERMISSION_DENIED` or model-access line in the worker log (`ACC_WORKER_LOG`, polled every second) or in the harness error text stops the run at once. The reserved call is marked `FAILED-STOP` in the ledger; the ledger then refuses any further reservation until the owner reviews it. No retry, no fallback or paid model. Only the rule name is reported. |
+| Stop rule | `lib/stoprules.mjs` + `lib/counter.mjs` | A quota, rate-limit (`429`, `RESOURCE_EXHAUSTED`), `PERMISSION_DENIED` or model-access line in the worker log (`ACC_WORKER_LOG`, polled every second) or in the harness error text stops the run at once. The reserved call is marked `FAILED-STOP` in the ledger; the ledger then refuses any further reservation until the owner reviews it. No retry, no fallback or paid model. Matching is case-insensitive and covers `RESOURCE_EXHAUSTED`/`ResourceExhausted`, `429`/`Too Many Requests`, `PERMISSION_DENIED`/`PermissionDenied`, HTTP `403`, `models/<name> is not found`, `model not found`, `is not supported for bidiGenerateContent`, and `does not have access`. Each rule needs a failure word, so ordinary lines that name a model or a quota do not stop the run. The process exits `2` on `FAILED-STOP` (`1` for `FAIL`). Only the rule name is reported. |
 | Session lookup | `scripts/acceptance/acc_voice_records.py resolve-session` | Read-only. Maps the room name in `events.jsonl` (`token_claims.room`) to its `AI Session` (`external_session_ref`) and that session's `AI Operation` rows (`session_id`, with target doctype and name). Exactly one session must match. Not run by the harness; see the runbook, section 2.1. |
 
 Not done, on purpose:
@@ -84,9 +84,9 @@ load that file into `process.env`, where the browser would inherit it.
 **Regenerate at run time, for the actual call date (no fixed date is set; calls 2 and 3 run back to back when everything is ready).** The single offline command is below; it reads `wavs/run-params-call2.json` and needs no network or paid service:
 
 ```powershell
-# 1. Set "weekday_date" in agent	estsoicewavsun-params-call2.json to the actual call date (Mon-Fri, within 14 days ahead of today).
+# 1. Set "weekday_date" in agent\tests\voice\wavs\run-params-call2.json to the actual call date (Mon-Fri, within 14 days ahead of today).
 # 2. Regenerate step 9 and update its manifest entry (single command):
-powershell -NoProfile -ExecutionPolicy Bypass -File agent	estsoicewavsgen_wavs.ps1 -RunParams agent	estsoicewavsun-params-call2.json -Names step09_booking_request.wav -UpdateManifest
+powershell -NoProfile -ExecutionPolicy Bypass -File agent\tests\voice\wavs\gen_wavs.ps1 -RunParams agent\tests\voice\wavs\run-params-call2.json -Names step09_booking_request.wav -UpdateManifest
 # 3. Check: npm test (the step 9 test reads the date from the run params)
 ```
 
@@ -130,13 +130,19 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 
 ```powershell
 npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 36 hermetic unit tests
+npm test                                                   # 54 hermetic unit tests
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
 node mint-token.mjs --dry-run --keys-file <absolute path>  # claims only; token discarded
 node run-call.mjs --check-only --scenario scenarios\call1.yaml
 node run-call.mjs --offline --scenario scenarios\call1.yaml   # no connect, no reservation; out-offline\
-node run-call.mjs --scenario scenarios\call1.yaml --keys-file <abs> --run-root <abs>   # LIVE: one call
+# LIVE: one call. Every value is an absolute path; none has a default. The Hub writes the pre-run
+# snapshot just before the call; ACC_WORKER_LOG is the worker log the stop rule watches.
+$env:ACC_VOICE_CALL_COUNTER = "<abs path to the existing campaign ledger>"
+$env:ACC_VOICE_BASELINE = "<abs path to the Q14 baseline snapshot>"
+$env:ACC_VOICE_PRERUN_SNAPSHOT = "<abs path to the pre-run snapshot copied from the Hub>"
+$env:ACC_WORKER_LOG = "<abs path to the worker log>"
+node run-call.mjs --scenario scenarios\call1.yaml --keys-file <abs> --run-root <abs>
 ```
 
 ## Environment and secrets
@@ -152,13 +158,14 @@ node run-call.mjs --scenario scenarios\call1.yaml --keys-file <abs> --run-root <
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs` (36 tests): env parsing, redaction and the leak check, leak
+`npm test` runs `test/unit.test.mjs` (54 tests): env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
 the baseline file, the baseline gate order, the DEBUG and NODE_DEBUG refusals at each entry point,
-the live-mode refusals, token claim decoding, scenario validation, the call plan, the WAV reader and
-the placeholder flag. No network, browser or site is used.
+the live-mode refusals, token claim decoding, scenario validation, the call plan, the WAV reader, the
+placeholder flag, the stop rules (realistic SDK lines, benign negatives, case, the full-text scan,
+the FAILED-STOP exit code 2) and the stop watcher. No network, browser or site is used.
 
 ## Known limits (Phase 1 gaps)
 

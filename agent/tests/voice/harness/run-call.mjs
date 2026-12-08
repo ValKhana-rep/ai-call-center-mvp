@@ -26,7 +26,7 @@ import { debugRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
-import { createStopWatcher, watchLogFile, scanText } from "./lib/stoprules.mjs";
+import { createStopWatcher, watchLogFile, scanText, exitCodeForStatus } from "./lib/stoprules.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
@@ -388,9 +388,11 @@ async function main(args) {
       } catch (err) {
         const e = verdict.steps[verdict.steps.length - 1];
         if (e) e.status = "failed";
-        const reason = String(err.message || "error").slice(0, 200);
-        const rule = scanText(reason);
+        // Scan the whole error text first; only the report copy is shortened.
+        const fullText = String(err.message || "error");
+        const rule = scanText(fullText);
         if (rule) onStop(rule);
+        const reason = fullText.slice(0, 200);
         verdict.failures.push({ step: step.id, reason });
         log.event("step_failed", { id: step.id, reason });
         break; // fail closed: no later steps after a failed step
@@ -431,9 +433,11 @@ async function main(args) {
     verdict.checks.push({ name: "egress_policy", ok: true, detail: `requests blocked by host: ${JSON.stringify(Object.fromEntries(blocked))}; page errors: ${pageErrorCount}` });
     await context.close().catch(() => {});
   } catch (err) {
-    const reason = String(err.message || "error").slice(0, 200);
-    const rule = scanText(reason);
+    // Scan the whole error text first; only the report copy is shortened.
+    const fullText = String(err.message || "error");
+    const rule = scanText(fullText);
     if (rule) onStop(rule);
+    const reason = fullText.slice(0, 200);
     verdict.failures.push({ step: "harness", reason });
     log.event("harness_error", { reason });
     if (err instanceof CallCapReached) verdict.failures.push({ step: "cap", reason: "call cap reached" });
@@ -497,7 +501,8 @@ async function main(args) {
   const who = process.env.USERNAME || "";
   const acl = who ? spawnSync("icacls", [runDir, "/inheritance:r", "/grant:r", `${who}:(OI)(CI)F`], { windowsHide: true }).status : "no USERNAME";
   console.log(`${scenario.id} ${mode}: ${verdict.status}; bundle ${runDir}; acl exit ${acl}`);
-  return verdict.status === "FAIL" ? 1 : 0;
+  // FAILED-STOP exits 2 (a stop rule fired); FAIL exits 1; passes exit 0.
+  return exitCodeForStatus(verdict.status);
 }
 
 // ---- helpers -----------------------------------------------------------------------------------

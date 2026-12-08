@@ -19,7 +19,7 @@ import { loadScenario, ALLOWED_CLICKS } from "../lib/scenario.mjs";
 import { describeWav } from "../lib/wavs.mjs";
 import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
 import { markFailedStop, FAILED_STOP } from "../lib/counter.mjs";
-import { stopRuleForLine, scanText, createStopWatcher, watchLogFile } from "../lib/stoprules.mjs";
+import { stopRuleForLine, scanText, createStopWatcher, watchLogFile, exitCodeForStatus } from "../lib/stoprules.mjs";
 import { appendFileSync } from "node:fs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -587,6 +587,82 @@ test("stop watcher reads a worker log file incrementally and stops on the first 
   } finally {
     handle.stop();
   }
+});
+
+test("stop rule: realistic Google GenAI, Python SDK and gRPC lines each stop with the fixed rule name", () => {
+  const cases = [
+    ["google.genai.errors.ClientError: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'status': 'RESOURCE_EXHAUSTED'}}", "http_429"],
+    ["grpc._channel._InactiveRpcError: status = StatusCode.RESOURCE_EXHAUSTED", "resource_exhausted"],
+    ["google.api_core.exceptions.ResourceExhausted: Quota exceeded for quota metric 'Live API requests' and limit 'per minute'", "resource_exhausted"],
+    ["resource exhausted: try again later", "resource_exhausted"],
+    ["429 Too Many Requests from generativelanguage.googleapis.com", "http_429"],
+    ["Too Many Requests: the realtime endpoint asked us to back off", "http_429"],
+    ["google.genai.errors.ClientError: 403 PERMISSION_DENIED. Caller does not have required permission", "permission_denied"],
+    ["google.api_core.exceptions.PermissionDenied: 403 caller lacks access to the Live API", "permission_denied"],
+    ["Permission denied: the key cannot call this endpoint", "permission_denied"],
+    ["HTTP 403 Forbidden from generativelanguage.googleapis.com", "http_403"],
+    ["status_code=403 on the realtime connect", "http_403"],
+    ["google.genai.errors.ClientError: 404 NOT_FOUND. {'message': 'models/gemini-3.8-live is not found for API version v1beta, or is not supported for bidiGenerateContent.'}", "model_access"],
+    ["google.api_core.exceptions.NotFound: 404 models/gemini-x is not found for API version v1alpha", "model_access"],
+    ["Model 'gemini-3.8-live' not found", "model_access"],
+    ["model not found: gemini-3.8-live", "model_access"],
+    ["The model gemini-3.8-live is not supported for bidiGenerateContent", "model_access"],
+    ["ValueError: is not supported for bidiGenerateContent on this key", "model_access"],
+    ["the project does not have access to the Live API model", "model_access"],
+    ["quota exceeded for metric generate_content_free_tier", "quota"],
+    ["You exceeded your current quota, please check your plan and billing details", "quota"],
+    ["QuotaExceeded: monthly spend cap reached", "quota"],
+    ["rate limit reached, retry later", "rate_limit"],
+    ["RateLimitError: requests per minute exceeded", "rate_limit"],
+    ["RATE_LIMIT_EXCEEDED for this key", "rate_limit"],
+  ];
+  for (const [line, rule] of cases) assert.equal(stopRuleForLine(line), rule, line);
+});
+
+test("stop rule: matching is case-insensitive", () => {
+  assert.equal(stopRuleForLine("resource_exhausted"), "resource_exhausted");
+  assert.equal(stopRuleForLine("QUOTA EXCEEDED"), "quota");
+  assert.equal(stopRuleForLine("permission denied"), "permission_denied");
+  assert.equal(stopRuleForLine("MODEL NOT FOUND"), "model_access");
+});
+
+test("stop rule: benign lines that mention quota, models, timers or permissions do not stop the run", () => {
+  for (const line of [
+    "Gemini Realtime session connected",
+    "model loaded in 2 s",
+    "model gemini-3.8-live ready, status 200 OK",
+    "found 3 models in the list",
+    "the model was found and loaded",
+    "quota check 0 of 3 calls used",
+    "exceeded frame budget by 2 ms",
+    "ratelimiter configured for the worker",
+    "Permission granted for microphone",
+    "resource: ok, 4 slots free",
+    "Session connected 403 ms latency",
+    "room 403 joined",
+    "timer 1429ms elapsed, frames 4290",
+    "received server content but no active generation",
+    "ai-receptionist registered with LiveKit",
+  ]) assert.equal(stopRuleForLine(line), null, line);
+});
+
+test("stop rule: a match late in a long line is still found (the whole text is scanned)", () => {
+  assert.equal(scanText(`${"x".repeat(400)} 429`), "http_429");
+  assert.equal(scanText(`${"x".repeat(400)}\nRESOURCE_EXHAUSTED`), "resource_exhausted");
+});
+
+test("exit code: FAILED-STOP exits 2, FAIL exits 1, and passes exit 0", () => {
+  assert.equal(exitCodeForStatus("FAILED-STOP"), 2);
+  assert.equal(exitCodeForStatus("FAIL"), 1);
+  assert.equal(exitCodeForStatus("PREP_CHECKS_PASS"), 0);
+  assert.equal(exitCodeForStatus("CALL_COMPLETE_PENDING_RECORD_CHECKS"), 0);
+});
+
+test("run-call scans the full error text before it shortens the report copy, and uses the exit-code helper", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.equal((src.match(/scanText\(fullText\)/g) || []).length, 2, "both error paths scan the full text");
+  assert.doesNotMatch(src, /scanText\(reason\)/, "no scan of the truncated copy");
+  assert.match(src, /return exitCodeForStatus\(verdict\.status\)/);
 });
 
 test("FAILED-STOP: a stopped call is marked in the ledger, stays counted, and blocks further reservations", () => {

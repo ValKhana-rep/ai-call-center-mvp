@@ -8,6 +8,7 @@ unattributed passes.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -351,6 +352,23 @@ def test_snapshot_with_matching_identity_writes_counts_and_names(
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["counts"]["call_logs"] == 0
     assert data["names"]["call_logs"] == []
+
+
+def test_snapshot_records_taken_at_as_iso_8601_utc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The harness freshness check reads taken_at: it must be a whole-second ISO-8601 UTC stamp.
+    site = FakeSite(created={"TP Call Log": 0}, names={"TP Call Log": []})
+    _stub_main(monkeypatch, site)
+    out = tmp_path / "pre-run.json"
+    before = datetime.now(UTC)
+    assert main(["snapshot", "--label", "pre-run", "--out", str(out)]) == EXIT_PASS
+    after = datetime.now(UTC)
+    taken = json.loads(out.read_text(encoding="utf-8"))["taken_at"]
+    assert taken.endswith("+00:00") and "." not in taken, taken
+    parsed = datetime.fromisoformat(taken)
+    assert parsed.utcoffset() == timedelta(0)
+    assert before.replace(microsecond=0) <= parsed <= after
 
 
 def test_postcheck_writes_attributed_pass_and_exits_zero(

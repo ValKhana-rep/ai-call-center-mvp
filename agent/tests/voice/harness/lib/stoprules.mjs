@@ -5,15 +5,38 @@
 // a key fragment or a model name the operator did not intend to publish).
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 
+// Every pattern is case-insensitive and covers the texts the Google GenAI, Python and gRPC SDKs print:
+// RESOURCE_EXHAUSTED / ResourceExhausted, 429 Too Many Requests, PERMISSION_DENIED / PermissionDenied,
+// HTTP 403, "models/<name> is not found", "... is not supported for bidiGenerateContent".
+// Every rule needs a failure word, so a successful line that only names a model does not stop the run.
 export const STOP_PATTERNS = [
-  { rule: "http_429", re: /\b429\b/ },
-  { rule: "resource_exhausted", re: /RESOURCE_EXHAUSTED/i },
-  { rule: "quota", re: /\bquota\b/i },
-  { rule: "rate_limit", re: /rate[ _-]?limit/i },
-  { rule: "permission_denied", re: /PERMISSION_DENIED/ },
+  { rule: "http_429", re: /\b429\b|too many requests/i },
+  { rule: "resource_exhausted", re: /resource[ _]?exhausted/i },
+  {
+    rule: "quota",
+    re: /\bquota[ _]?exceeded\b|\bquota\b[^\n]{0,120}\bexceeded\b|\bexceeded\b[^\n]{0,120}\bquota\b/i,
+  },
+  { rule: "rate_limit", re: /\brate[ _-]?limit(?:ed|s|_?exceeded|error)?\b/i },
+  { rule: "permission_denied", re: /permission[ _]?denied/i },
+  {
+    rule: "http_403",
+    re: /\b(?:http|status|status_code|code)\W{0,3}403\b|\b403\b\s+(?:forbidden|permission|denied|access)/i,
+  },
   {
     rule: "model_access",
-    re: /\bmodel\b[^\n]{0,120}\b(not found|not supported|not available|unavailable|access denied|permission denied|no access)\b|\b(not found|access denied|permission denied|no access)\b[^\n]{0,120}\bmodel\b/i,
+    re: new RegExp([
+      // "model ... not found / not supported / access denied", and the reverse order.
+      String.raw`\bmodel\b[^\n]{0,120}\b(?:not found|not supported|not available|unavailable|access denied|permission denied|no access)\b`,
+      String.raw`\b(?:not found|access denied|permission denied|no access)\b[^\n]{0,120}\bmodel\b`,
+      // Google GenAI: "models/gemini-x is not found for API version ...", and "model not found".
+      String.raw`\bmodels\/[^\s'"]+\s+is not found`,
+      String.raw`\bmodel\s+not\s+found\b`,
+      // Google GenAI: "... is not supported for bidiGenerateContent" or "generateContent".
+      String.raw`\bis not supported for\b[^\n]{0,40}generate ?content`,
+      // A NOT_FOUND status that names a model.
+      String.raw`\bNOT_FOUND\b[^\n]{0,200}\bmodels?\b|\bmodels?\b[^\n]{0,200}\bNOT_FOUND\b`,
+      String.raw`\bdoes not have access\b`,
+    ].join("|"), "i"),
   },
 ];
 
@@ -21,6 +44,13 @@ export const STOP_PATTERNS = [
 export function stopRuleForLine(line) {
   for (const p of STOP_PATTERNS) if (p.re.test(line)) return p.rule;
   return null;
+}
+
+// The process exit code for a finished run status. FAILED-STOP (a stop rule fired) exits 2, FAIL exits 1,
+// and every other status exits 0. A stop is not an ordinary failure, so the two do not share a code.
+export function exitCodeForStatus(status) {
+  if (status === "FAILED-STOP") return 2;
+  return status === "FAIL" ? 1 : 0;
 }
 
 // Scans text line by line. Returns the first rule that matches, or null.
