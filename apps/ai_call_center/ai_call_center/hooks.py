@@ -194,6 +194,9 @@ doc_events = {
 		"on_trash": "ai_call_center.call_guard.guard_call_log_write",
 		"before_rename": "ai_call_center.call_guard.guard_call_log_write",
 	},
+	# X-03: Frappe's Version stores User.api_key (a plain Data field) in plaintext on every change; the
+	# guard masks it before the row is inserted (version_guard.py). Only ONE "Version" key may exist here.
+	"Version": {"before_insert": "ai_call_center.version_guard.mask_user_version"},
 	"User": {
 		# F-EVT (S2): a role change that makes the user booking-blind purges its booking-record shares (never raises).
 		"on_update": [

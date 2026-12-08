@@ -1,7 +1,7 @@
 {
   "version": 1,
   "shards": 4,
-  "source": "mean of CI run 47597190855 (unsharded, 2 passes) and CI run 47603060065 (4 shards, 2 passes) per module, both on hosted runners; regenerate the second input with scripts/ci_frappe_shards.py profile",
+  "source": "mean of CI run 47597190855 (unsharded, 2 passes) and CI run 47603060065 (4 shards, 2 passes) per module, both on hosted runners; regenerate the second input with scripts/ci_frappe_shards.py profile; ai_call_center.tests.test_x03_version_mask (X-03) has an estimated, not profiled, duration",
   "modules": {
     "ai_call_center.tests.test_api": {
       "tests": 20,
@@ -142,6 +142,10 @@
     "ai_call_center.tests.test_sec02h_request_gate": {
       "tests": 2,
       "seconds": 6.3
+    },
+    "ai_call_center.tests.test_x03_version_mask": {
+      "tests": 8,
+      "seconds": 4.0
     }
   }
 }
