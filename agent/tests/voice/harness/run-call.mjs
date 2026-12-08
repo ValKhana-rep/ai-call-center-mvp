@@ -1,0 +1,585 @@
+#!/usr/bin/env node
+// Autonomous voice harness (Phase 1 prep). See README.md. Synthetic data only.
+//   --offline       no connect, no token, no call counter. Checks the code paths locally.
+//   --scenario F    scenario YAML under scenarios/
+//   --check-only   validate the scenario and exit
+// Live mode (NOT run in prep): takes a baseline record snapshot, reserves one call in the single
+// ledger (ACC_VOICE_CALL_COUNTER) BEFORE minting, mints a 15-minute token with lk, connects
+// caller.html to LIVEKIT_URL, runs the scenario, hangs up, seals a redacted bundle. No retry, no
+// second call, no paid fallback. Live inputs are explicit: --run-root (or ACC_VOICE_RUN_ROOT),
+// --keys-file (or ACC_VOICE_ENV_FILE), ACC_VOICE_CALL_COUNTER, ACC_RECORD_SNAPSHOT_PROGRAM.
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync, appendFileSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { loadNamedKeys } from "./lib/env.mjs";
+import { makeRedactor } from "./lib/redact.mjs";
+import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
+import { reserveCall, resolveLedgerPath, CallCapReached } from "./lib/counter.mjs";
+import { debugRefusal } from "./lib/guard.mjs";
+import { gateBeforeMint } from "./lib/gate.mjs";
+import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
+import { resolveBaselineCounts, snapshotFileProblem } from "./lib/baseline.mjs";
+import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
+import { startStaticServer } from "./lib/server.mjs";
+import { INIT_SCRIPTS } from "./lib/inject.mjs";
+import { describeWav, peakOf16 } from "./lib/wavs.mjs";
+import { loadScenario, assertLiveWavs } from "./lib/scenario.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const DEMO_DIR = resolve(HERE, "../../../demo");
+const WAV_DIR = resolve(HERE, "../wavs");
+const SDK_URL = "https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js";
+const PORT = 5173; // the staff origin check compares against this origin (check-origin.mjs)
+// No workstation paths here: every live input is explicit (flag or environment variable). Offline
+// checks write to a repo-relative, git-ignored folder.
+const OFFLINE_ROOT = join(HERE, "out-offline");
+const DEFAULT_CHROME = join(process.env.LOCALAPPDATA || "", "ms-playwright", "chromium-1255", "chrome-win64", "chrome.exe");
+const MASKED = ["#token", "#code", "#delivered-code"];
+
+function parseArgs(argv) {
+  // No --counter: the ledger is ACC_VOICE_CALL_COUNTER only (lib/counter.mjs resolveLedgerPath).
+  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: process.env.ACC_CHROME_PATH || DEFAULT_CHROME, checkOnly: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--offline") out.offline = true;
+    else if (a === "--check-only") out.checkOnly = true;
+    else if (a === "--scenario") out.scenario = argv[++i];
+    else if (a === "--run-root") out.runRoot = argv[++i];
+    else if (a === "--keys-file") out.envFile = argv[++i]; // not --env-file: Node 24 consumes that flag itself
+    else if (a === "--chrome") out.chrome = argv[++i];
+    else throw new Error(`unknown argument ${a}`);
+  }
+  if (!out.scenario) throw new Error("--scenario is required");
+  return out;
+}
+
+async function main(args) {
+  const refusal = debugRefusal(process.env);
+  if (refusal) throw new Error(refusal);
+  const scenario = loadScenario(resolve(HERE, args.scenario), WAV_DIR);
+  if (args.checkOnly) { console.log(`scenario ${scenario.id}: ${scenario.steps.length} steps, valid`); return 0; }
+  // Live inputs are validated before anything else runs: no browser, no snapshot, no token.
+  // The ledger is ACC_VOICE_CALL_COUNTER only; nothing is derived from the run folder.
+  const ledgerPath = args.offline ? null : resolveLedgerPath(process.env);
+  if (!args.offline && !args.envFile) throw new Error("live mode needs --keys-file or ACC_VOICE_ENV_FILE (absolute path to the agent env file)");
+  const runRootInput = args.runRoot || (args.offline ? OFFLINE_ROOT : process.env.ACC_VOICE_RUN_ROOT);
+  if (!runRootInput) throw new Error("live mode needs --run-root or ACC_VOICE_RUN_ROOT (absolute folder for evidence)");
+  if (!isAbsolute(runRootInput) && !args.offline) throw new Error("the live run root must be an absolute path");
+  // Live pre-run counts must match the Q14 baseline (ACC_VOICE_BASELINE). Resolved before any browser,
+  // snapshot, reservation or token.
+  const baselineCounts = args.offline ? null : resolveBaselineCounts(process.env);
+  if (!args.offline) assertLiveWavs(scenario, WAV_DIR); // refuses placeholder or altered WAVs
+
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  const mode = args.offline ? "offline" : "live";
+  const runRoot = runRootInput;
+  const runDir = join(runRoot, `${scenario.id}-${mode}-${stamp}`);
+  mkdirSync(join(runDir, "audio"), { recursive: true });
+  mkdirSync(join(runDir, "shots"), { recursive: true });
+
+  // Secrets live in this object only, never in process.env, so the browser does not inherit them.
+  const secrets = {};
+  if (!args.offline) {
+    if (!isAbsolute(args.envFile)) throw new Error("the env file path must be absolute");
+    const { loaded, empty } = loadNamedKeys(args.envFile, secrets, ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"]);
+    if (empty.length || loaded.length !== 3) throw new Error(`env file lacks ${empty.join(", ") || "a LiveKit name"}`);
+    if (!/^wss:\/\//.test(secrets.LIVEKIT_URL)) throw new Error("LIVEKIT_URL must be wss://");
+  }
+  const { redact, assertClean, stats } = makeRedactor(Object.values(secrets));
+  const liveKitHost = args.offline ? null : new URL(secrets.LIVEKIT_URL).hostname;
+
+  const log = new RunLog(runDir, redact, stamp, scenario.id, mode, scenario.max_seconds);
+  const wavs = new Map();
+  const wavFor = (name) => {
+    if (!wavs.has(name)) {
+      const d = describeWav(join(WAV_DIR, name));
+      wavs.set(name, { file: name, sha256: d.sha256, durationS: d.durationS, peak: peakOf16(join(WAV_DIR, name)), base64: d.base64 });
+    }
+    return wavs.get(name);
+  };
+
+  const verdict = { scenario: scenario.id, mode, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger: ledgerPath };
+  let server = null;
+  let browser = null;
+  let callsUsed = null;
+  let aborted = null;
+  let hardTimer = null;
+
+  try {
+    server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
+    log.event("server_up", { origin: `http://127.0.0.1:${PORT}` });
+
+    browser = await chromium.launch({
+      executablePath: args.chrome,
+      headless: true,
+      args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--autoplay-policy=no-user-gesture-required", "--disable-background-networking", "--no-first-run"],
+    });
+    const context = await browser.newContext({ permissions: ["microphone"], timezoneId: "America/Jamaica", locale: "en-US", serviceWorkers: "block", viewport: { width: 1000, height: 800 } });
+    await context.grantPermissions(["microphone"], { origin: `http://127.0.0.1:${PORT}` });
+    for (const script of INIT_SCRIPTS) await context.addInitScript({ content: script });
+
+    // Network policy: 127.0.0.1 (this server), the pinned SDK URL, and the LiveKit host in live mode.
+    const blocked = new Map();
+    const allowed = (u) => {
+      if (u.protocol === "http:" && u.hostname === "127.0.0.1" && u.port === String(PORT)) return true;
+      if (u.href === SDK_URL) return true;
+      if (liveKitHost && u.hostname === liveKitHost && (u.protocol === "https:" || u.protocol === "wss:")) return true;
+      return false;
+    };
+    const note = (key) => blocked.set(key, (blocked.get(key) || 0) + 1);
+    await context.route("**/*", (route) => {
+      const u = new URL(route.request().url());
+      if (u.protocol === "data:" || u.protocol === "blob:" || allowed(u)) return route.continue();
+      note(`${u.protocol}//${u.hostname}`); // host only: no path or query
+      return route.abort("blockedbyclient");
+    });
+    await context.routeWebSocket(/.*/, (ws) => {
+      const u = new URL(ws.url());
+      if (allowed(u)) { ws.connectToServer(); return; }
+      note(`ws ${u.hostname}`);
+      ws.close({ code: 1008, reason: "blocked by harness" });
+    });
+
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    let pageErrorCount = 0;
+    page.on("pageerror", () => { pageErrorCount++; }); // message withheld: it may echo a URL
+
+    // Hard deadline for the whole call. The scenario cannot exceed 180 s.
+    const deadlineMs = scenario.max_seconds * 1000;
+    const deadline = Date.now() + deadlineMs;
+    const deadlineTimer = setTimeout(() => { aborted = "deadline"; }, deadlineMs);
+    hardTimer = setTimeout(() => { aborted = "deadline"; browser.close().catch(() => {}); }, deadlineMs + 10000);
+
+    await page.goto(`http://127.0.0.1:${PORT}/caller.html`, { waitUntil: "domcontentloaded", timeout: 30000 });
+    log.event("page_loaded", { path: "/caller.html" });
+
+    // Monitor: polls the page every 250 ms; logs transitions only.
+    let snap = { agentState: null, agentPresent: false, conn: null, mic: null, err: null, verification: false, confirmation: false, rpcTop: null, tracks: 0 };
+    let prev = {};
+    const monitor = setInterval(async () => {
+      try {
+        const s = await page.evaluate(readPageState);
+        snap = { agentState: parseAgentState(s.agent), agentPresent: !!s.agent && s.agent.includes("("), conn: s.conn, mic: s.mic, err: s.err, verification: s.verification, confirmation: s.confirmation, rpcTop: s.rpcTop, tracks: s.tracks };
+        if (snap.agentState !== prev.agentState) log.event("agent_state", { state: snap.agentState });
+        if (snap.conn !== prev.conn) log.event("connection", { state: snap.conn });
+        if (snap.verification !== prev.verification) log.event("verification_panel", { visible: snap.verification });
+        if (snap.confirmation !== prev.confirmation) log.event("confirmation_panel", { visible: snap.confirmation });
+        if (snap.rpcTop && snap.rpcTop !== prev.rpcTop) log.event("rpc_result", { result: parseRpcResult(snap.rpcTop) });
+        if (snap.err && snap.err !== prev.err && snap.err !== "none") log.event("page_error_shown", { text: "[page error text withheld]" });
+        if (snap.tracks !== prev.tracks) log.event("remote_tracks", { count: snap.tracks });
+        prev = snap;
+      } catch { /* page closing */ }
+    }, 250);
+
+    const waitFor = async (pred, timeoutS, label) => {
+      const until = Math.min(Date.now() + timeoutS * 1000, deadline);
+      while (Date.now() < until) {
+        if (aborted) throw new Error(`aborted: ${aborted}`);
+        if (await pred()) return true;
+        await sleep(100);
+      }
+      throw new Error(`timeout waiting for ${label}`);
+    };
+    const waitListening = (timeoutS, label) => {
+      let since = null;
+      return waitFor(() => {
+        if (snap.agentState === "listening") { since ??= Date.now(); return Date.now() - since >= 800; }
+        since = null;
+        return false;
+      }, timeoutS, label);
+    };
+    const waitRpc = async (method, timeoutS) => {
+      let result = null;
+      await waitFor(() => {
+        if (snap.rpcTop && snap.rpcTop.includes(method)) { result = parseRpcResult(snap.rpcTop); return true; }
+        return false;
+      }, timeoutS, `rpc ${method}`);
+      return result;
+    };
+
+    const runStep = async (step) => {
+      const entry = { id: step.id, do: step.do, status: "run" };
+      verdict.steps.push(entry);
+      if (args.offline && step.do !== "speak" && step.do !== "snapshot") {
+        entry.status = "skipped_offline";
+        log.event("step_skipped_offline", { id: step.id, do: step.do });
+        return;
+      }
+      switch (step.do) {
+        case "wait_agent":
+          await waitFor(() => snap.agentState === step.state, step.timeout_s ?? 60, `agent ${step.state}`);
+          break;
+        case "speak": {
+          if (!args.offline) await waitListening(60, "turn-taking precondition");
+          const w = wavFor(step.wav);
+          log.event("speak_start", { step: step.run_sheet_step ?? null, wav: w.file, duration_s: w.durationS, sha256_12: w.sha256.slice(0, 12) });
+          const played = await withDeadline(page.evaluate(async (b64) => window.__accMic.play(b64), w.base64), deadline, "speak");
+          log.event("speak_end", { wav: w.file, played_s: Number(played).toFixed(2) });
+          if (!args.offline) {
+            await waitFor(() => snap.agentState !== "listening", 8, "agent response start").catch(() => {});
+            await waitListening(60, "agent turn end");
+          }
+          break;
+        }
+        case "verify_code": {
+          await waitFor(() => snap.verification, 30, "verification panel");
+          await page.click("#deliver");
+          await waitFor(async () => (await page.textContent("#delivered-code")) !== "", 15, "delivered code");
+          const code = await page.textContent("#delivered-code");
+          await page.fill("#code", code); // the value stays in this process; it is never logged
+          log.event("code_entered", {});
+          await page.click("#submit");
+          const r = await waitRpc("verification.submit", 15);
+          log.event("verification_result", { result: r });
+          if (r !== "verified") throw new Error(`verification result ${r}`);
+          break;
+        }
+        case "click":
+          await waitFor(async () => !(await page.isDisabled(step.selector).catch(() => true)), 15, `enabled ${step.selector}`);
+          await page.click(step.selector);
+          log.event("click", { selector: step.selector });
+          break;
+        case "expect_visible": {
+          const want = step.check !== "hidden";
+          const key = step.selector === "#confirm" || step.selector === "#decline" ? "confirmation" : "verification";
+          await waitFor(() => snap[key] === want, step.timeout_s ?? 30, step.label);
+          log.event("expect", { label: step.label, ok: true });
+          break;
+        }
+        case "expect_rpc": {
+          const r = await waitRpc(step.method, step.timeout_s ?? 30);
+          log.event("expect", { label: step.label, result: r, ok: r === step.result });
+          if (r !== step.result) throw new Error(`expected ${step.result}, got ${r}`);
+          break;
+        }
+        case "snapshot":
+          await shot(page, runDir, step.label, log);
+          if (!args.offline) await recordSnapshot(step.label, runDir, log, verdict);
+          break;
+        case "hangup":
+          if (snap.conn !== "disconnected") {
+            await page.click("#disconnect");
+            await waitFor(() => snap.conn === "disconnected", 15, "disconnect");
+          }
+          break;
+        default:
+          throw new Error(`unhandled action ${step.do}`);
+      }
+      entry.status = "ok";
+    };
+
+    if (!args.offline) {
+      // Order is fixed: baseline snapshot must PASS, then the cap slot is reserved, then the token is
+      // minted. Any failure before the reservation leaves the ledger untouched and mints nothing.
+      callsUsed = await gateBeforeMint({
+        snapshot: () => recordSnapshot("pre-run", runDir, log, verdict, baselineCounts),
+        reserve: () => {
+          const n = reserveCall(ledgerPath, scenario.id, 3);
+          log.event("call_reserved", { calls_used: n, cap: 3, ledger: ledgerPath });
+          return n;
+        },
+      });
+      // Live connect. The token is minted in this process and handed straight to the page.
+      const room = `${scenario.room_prefix}-${stamp.toLowerCase()}`;
+      let token = await mintParticipantToken({
+        room,
+        identity: scenario.identity,
+        validFor: "15m",
+        agent: "ai-receptionist",
+        env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET },
+      });
+      const claims = decodeClaims(token);
+      log.event("token_claims", { room: claims.room, room_join: claims.roomJoin, ttl_seconds: claims.ttl_seconds, has_agent_dispatch: claims.has_agent_dispatch });
+      if (claims.room !== room || !claims.roomJoin || claims.ttl_seconds > 900 || !claims.has_agent_dispatch) {
+        throw new Error("token claims unexpected");
+      }
+      await page.fill("#url", secrets.LIVEKIT_URL);
+      await page.fill("#token", token);
+      token = null; // caller.js clears its own field on Connect
+      await page.click("#connect");
+      await waitFor(() => snap.conn === "connected", 30, "connected");
+      await waitFor(() => snap.agentPresent, 60, "agent dispatched");
+      await waitFor(() => (snap.mic || "").startsWith("on"), 15, "microphone publishing");
+      log.event("connected", { agent_present: true });
+    }
+
+    // Offline checks (no connect): page, SDK, mic shim, injection and remote-capture code paths.
+    if (args.offline) {
+      const probe = await page.evaluate(() => ({ sdk: typeof window.LivekitClient !== "undefined", shims: !!(window.__accMic && window.__accRec) }));
+      verdict.checks.push({ name: "page_and_shims_loaded", ok: probe.shims, detail: "caller.html loaded with the mic shim and remote recorder" });
+      verdict.checks.push({ name: "livekit_sdk_loaded_with_sri", ok: probe.sdk, detail: probe.sdk ? "pinned livekit-client@2.24.1 loaded" : "SDK not loaded (network or SRI failure)" });
+      const probeStep = scenario.steps.find((s) => s.do === "speak");
+      if (probeStep) {
+        const w = wavFor(probeStep.wav);
+        const mic = await page.evaluate(async (b64) => {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const live = stream.getAudioTracks()[0].readyState === "live";
+          const rec = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
+          const chunks = [];
+          rec.ondataavailable = (e) => chunks.push(e.data);
+          rec.start(200);
+          await window.__accMic.play(b64);
+          await new Promise((r) => setTimeout(r, 300));
+          rec.stop();
+          await new Promise((r) => rec.addEventListener("stop", r, { once: true }));
+          const bytes = new Uint8Array(await new Blob(chunks, { type: "audio/webm" }).arrayBuffer());
+          const decoded = await new AudioContext().decodeAudioData(bytes.buffer.slice(0));
+          const ch = decoded.getChannelData(0);
+          let peak = 0; for (let i = 0; i < ch.length; i++) { const v = Math.abs(ch[i]); if (v > peak) peak = v; }
+          let bin = ""; for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+          return { live, durationS: decoded.duration, peak, webmB64: btoa(bin) };
+        }, w.base64);
+        writeFileSync(join(runDir, "audio", "offline-mic-injection.webm"), Buffer.from(mic.webmB64, "base64"));
+        verdict.checks.push({ name: "mic_track_live", ok: mic.live, detail: "getUserMedia(audio) returned a live track" });
+        verdict.checks.push({ name: "mic_injection_matches_wav", ok: Math.abs(mic.durationS - w.durationS) < 0.35 && Math.abs(mic.peak - w.peak) < 0.15, detail: `${w.file}: wav ${w.durationS}s peak ${w.peak}; captured ${mic.durationS.toFixed(2)}s peak ${mic.peak.toFixed(3)}` });
+
+        // Remote-audio path: a local <audio> element appended to #audio-sink, as caller.js does for a
+        // remote track. The recorder must capture it, and the capture must match the source.
+        const remote = await page.evaluate(async (file) => {
+          const sink = document.getElementById("audio-sink");
+          const el = document.createElement("audio");
+          el.src = `/__wavs/${file}`;
+          sink.appendChild(el);
+          await new Promise((resolve) => { el.addEventListener("ended", resolve, { once: true }); el.addEventListener("error", resolve, { once: true }); el.play().catch(resolve); });
+          const idx = Number(el.dataset.accRecIndex);
+          const entry = window.__accRec.tracks[idx];
+          if (!entry || !entry.recorder) return { captured: false };
+          await new Promise((r) => setTimeout(r, 300));
+          if (entry.recorder.state !== "inactive") await new Promise((r) => { entry.recorder.addEventListener("stop", r, { once: true }); entry.recorder.stop(); });
+          const bytes = new Uint8Array(await new Blob(entry.chunks, { type: entry.mimeType || "audio/webm" }).arrayBuffer());
+          const decoded = await new AudioContext().decodeAudioData(bytes.buffer.slice(0));
+          const ch = decoded.getChannelData(0);
+          let peak = 0; for (let i = 0; i < ch.length; i++) { const v = Math.abs(ch[i]); if (v > peak) peak = v; }
+          el.remove();
+          return { captured: true, durationS: decoded.duration, peak, bytes: bytes.length };
+        }, probeStep.wav);
+        verdict.checks.push({ name: "remote_capture_matches_source", ok: remote.captured && Math.abs(remote.durationS - w.durationS) < 0.35 && Math.abs(remote.peak - w.peak) < 0.15, detail: `captured=${remote.captured}; capture ${remote.durationS ? remote.durationS.toFixed(2) : "n/a"}s peak ${remote.peak ? remote.peak.toFixed(3) : "n/a"} vs source ${w.durationS}s peak ${w.peak}` });
+      }
+    }
+
+    for (const step of scenario.steps) {
+      try {
+        await runStep(step);
+      } catch (err) {
+        const e = verdict.steps[verdict.steps.length - 1];
+        if (e) e.status = "failed";
+        const reason = String(err.message || "error").slice(0, 200);
+        verdict.failures.push({ step: step.id, reason });
+        log.event("step_failed", { id: step.id, reason });
+        break; // fail closed: no later steps after a failed step
+      }
+    }
+    clearInterval(monitor);
+    clearTimeout(deadlineTimer);
+    if (!args.offline) {
+      // Post-call record snapshot, taken even after a failed step so the evidence shows the state.
+      if (snap.conn && snap.conn !== "disconnected") await page.click("#disconnect").catch(() => {});
+      await sleep(5000); // let the worker's shutdown write the call log before the count
+      await recordSnapshot("post-hangup", runDir, log, verdict);
+    }
+
+    // Remote audio: stop each recorder, then collect one webm per track (the caller's own mic is not recorded).
+    const tracks = await page.evaluate(async () => {
+      const list = window.__accRec ? window.__accRec.tracks : [];
+      for (const t of list) {
+        if (t.recorder && t.recorder.state !== "inactive") {
+          await new Promise((r) => { t.recorder.addEventListener("stop", r, { once: true }); t.recorder.stop(); });
+        }
+      }
+      const out = [];
+      for (const t of list) {
+        const bytes = new Uint8Array(await new Blob(t.chunks, { type: t.mimeType || "audio/webm" }).arrayBuffer());
+        let bin = ""; for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        out.push({ index: t.index, error: t.error, bytes: bytes.length, webmB64: btoa(bin) });
+      }
+      return out;
+    }).catch(() => []);
+    for (const t of tracks) {
+      if (t.bytes > 0) writeFileSync(join(runDir, "audio", `remote-track-${t.index}.webm`), Buffer.from(t.webmB64, "base64"));
+      log.event("remote_track_captured", { index: t.index, bytes: t.bytes, error: t.error });
+    }
+    verdict.checks.push({ name: "remote_track_recorder_ran", ok: args.offline ? true : tracks.length > 0, detail: `${tracks.length} track recorder(s)` });
+    await shot(page, runDir, "end", log).catch(() => {});
+    verdict.checks.push({ name: "egress_policy", ok: true, detail: `requests blocked by host: ${JSON.stringify(Object.fromEntries(blocked))}; page errors: ${pageErrorCount}` });
+    await context.close().catch(() => {});
+  } catch (err) {
+    const reason = String(err.message || "error").slice(0, 200);
+    verdict.failures.push({ step: "harness", reason });
+    log.event("harness_error", { reason });
+    if (err instanceof CallCapReached) verdict.failures.push({ step: "cap", reason: "call cap reached" });
+  } finally {
+    if (hardTimer) clearTimeout(hardTimer);
+    if (browser) await withTimeout(browser.close(), 10000).catch(() => {});
+    if (server) server.close();
+    log.event("run_end", {});
+  }
+
+  // Seal: verdict, transcript, events, redaction report, hashes, protected folder.
+  verdict.finished_at = new Date().toISOString();
+  verdict.calls_used = callsUsed;
+  verdict.wavs = [...wavs.values()].map(({ base64, ...rest }) => rest);
+  const stepsOk = verdict.steps.every((s) => s.status === "ok" || s.status === "skipped_offline");
+  const checksOk = verdict.checks.every((c) => c.ok);
+  verdict.status = verdict.failures.length === 0 && stepsOk && checksOk
+    ? (args.offline ? "PREP_CHECKS_PASS" : "CALL_COMPLETE_PENDING_RECORD_CHECKS")
+    : "FAIL";
+  verdict.failures = verdict.failures.map((f) => ({ ...f, reason: redact(f.reason) }));
+  writeFileSync(join(runDir, "verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
+  writeFileSync(join(runDir, "events.jsonl"), redact(log.eventsText()));
+  writeFileSync(join(runDir, "transcript.txt"), redact(readFileSync(log.path, "utf8")));
+  writeFileSync(join(runDir, "redaction.json"), JSON.stringify({
+    secret_values_loaded: stats().secretValues,
+    replacements_applied: stats().replacements,
+    masked_selectors: MASKED,
+    video: "not recorded: Playwright video cannot mask the verification code field; screenshots are masked instead",
+    token_in_bundle: false,
+  }, null, 2) + "\n");
+
+  // A leaking text file is deleted before the refusal. The refusal writes a FRESH minimal report
+  // (status, file names, rules) built from the leak list, and scans that file; the in-memory verdict
+  // is never written on this path.
+  const leaks = purgeLeaks(walk(runDir), runDir, assertClean);
+  if (leaks.length) {
+    const verdictPath = join(runDir, "verdict.json");
+    writeFileSync(verdictPath, JSON.stringify(buildRefusalReport(scenario.id, mode, leaks), null, 2) + "\n");
+    const refusalLeaks = purgeLeaks([verdictPath], runDir, assertClean);
+    console.error(`bundle refused: ${leaks.map((l) => `${l.file} (${l.rule}, deleted)`).join("; ")}${refusalLeaks.length ? "; refusal report withheld" : ""}`);
+    return 3;
+  }
+  const sums = walk(runDir).map((f) => `${createHash("sha256").update(readFileSync(f)).digest("hex")}  ${f.slice(runDir.length + 1).replaceAll("\\", "/")}`);
+  writeFileSync(join(runDir, "SHA256SUMS.txt"), sums.join("\n") + "\n");
+  const who = process.env.USERNAME || "";
+  const acl = who ? spawnSync("icacls", [runDir, "/inheritance:r", "/grant:r", `${who}:(OI)(CI)F`], { windowsHide: true }).status : "no USERNAME";
+  console.log(`${scenario.id} ${mode}: ${verdict.status}; bundle ${runDir}; acl exit ${acl}`);
+  return verdict.status === "FAIL" ? 1 : 0;
+}
+
+// ---- helpers -----------------------------------------------------------------------------------
+
+function readPageState() {
+  const t = (id) => { const e = document.getElementById(id); return e ? e.textContent : null; };
+  const shown = (id) => { const e = document.getElementById(id); return !!e && !e.hidden; };
+  const rpc = document.querySelector("#rpc-log li");
+  return {
+    agent: t("agent-state"), conn: t("conn-state"), mic: t("mic-state"), err: t("error"),
+    verification: shown("verification"), confirmation: shown("confirmation"),
+    rpcTop: rpc ? rpc.textContent : null,
+    tracks: window.__accRec ? window.__accRec.tracks.length : 0,
+  };
+}
+
+class RunLog {
+  constructor(dir, redact, stamp, id, mode, maxSeconds) {
+    this.redact = redact;
+    this.t0 = Date.now();
+    this.events = [];
+    this.path = join(dir, "transcript.txt");
+    writeFileSync(this.path, `# Harness transcript. ${id} ${mode}, run ${stamp}, limit ${maxSeconds}s. Agent speech is not transcribed; review the audio.\n`);
+  }
+  event(kind, data = {}) {
+    const t = Number(((Date.now() - this.t0) / 1000).toFixed(2));
+    this.events.push({ t_s: t, kind, ...data });
+    const line = describe(kind, data);
+    if (line) appendFileSync(this.path, `[+${t.toFixed(2)}s] ${this.redact(line)}\n`);
+  }
+  eventsText() { return this.events.map((e) => JSON.stringify(e)).join("\n") + "\n"; }
+}
+
+function describe(kind, d) {
+  switch (kind) {
+    case "run_start": return null;
+    case "server_up": return `SERVER up on ${d.origin} (127.0.0.1 only)`;
+    case "call_reserved": return `CALL reserved ${d.calls_used} of ${d.cap}`;
+    case "page_loaded": return "PAGE caller.html loaded";
+    case "connected": return "CONNECTED, agent present, microphone publishing";
+    case "token_claims": return `TOKEN claims: room ${d.room}, ttl ${d.ttl_seconds}s, dispatch ${d.has_agent_dispatch}`;
+    case "agent_state": return `AGENT STATE ${d.state ?? "absent"}`;
+    case "speak_start": return `CALLER SPEAKS ${d.wav}${d.step ? ` (run sheet step ${d.step})` : ""}, ${d.duration_s}s`;
+    case "speak_end": return `CALLER DONE ${d.wav}`;
+    case "click": return `CLICK ${d.selector}`;
+    case "code_entered": return "CODE entered (masked)";
+    case "verification_result": return `VERIFICATION result ${d.result}`;
+    case "rpc_result": return `RPC result ${d.result}`;
+    case "expect": return `EXPECT ${d.label}: ${d.ok ? "ok" : "FAILED"}${d.result ? ` (${d.result})` : ""}`;
+    case "confirmation_panel": return `CONFIRMATION panel ${d.visible ? "shown" : "hidden"}`;
+    case "verification_panel": return `VERIFICATION panel ${d.visible ? "shown" : "hidden"}`;
+    case "connection": return `CONNECTION ${d.state}`;
+    case "step_skipped_offline": return `SKIP (offline) ${d.id}`;
+    case "snapshot_taken": return `SNAPSHOT ${d.label} (masked)`;
+    case "step_failed": return `STEP FAILED ${d.id}: ${d.reason}`;
+    case "harness_error": return `HARNESS ERROR: ${d.reason}`;
+    case "remote_track_captured": return `REMOTE track ${d.index}: ${d.bytes} bytes`;
+    case "run_end": return "RUN end";
+    default: return null;
+  }
+}
+
+async function shot(page, runDir, label, log) {
+  const safe = label.replace(/[^A-Za-z0-9_-]/g, "_");
+  await page.screenshot({ path: join(runDir, "shots", `${safe}.png`), mask: MASKED.map((s) => page.locator(s)) });
+  log.event("snapshot_taken", { label: safe });
+}
+
+// Record snapshot: runs the read-only checker (scripts/acceptance/acc_voice_records.py snapshot) through
+// an operator-configured program. The child gets a minimal environment; its read-back credentials
+// come from ACC_RECORD_ENV_FILE (a file outside the repository), never from this process's env.
+// Returns true only if the program exited 0 AND wrote a JSON snapshot with a counts object.
+async function recordSnapshot(label, runDir, log, verdict, baselineCounts = null) {
+  const safe = label.replace(/[^A-Za-z0-9_-]/g, "_");
+  const program = process.env.ACC_RECORD_SNAPSHOT_PROGRAM;
+  if (!program) {
+    log.event("record_snapshot", { label: safe, status: "not_configured" });
+    verdict.checks.push({ name: `record_snapshot_${safe}`, ok: false, detail: "ACC_RECORD_SNAPSHOT_PROGRAM not set" });
+    return false;
+  }
+  const prefix = JSON.parse(process.env.ACC_RECORD_SNAPSHOT_ARGS || "[]");
+  const outDir = join(runDir, "record-snapshots");
+  mkdirSync(outDir, { recursive: true });
+  const out = join(outDir, `${safe}.json`);
+  const argv = [...prefix, "snapshot", "--label", safe, "--out", out];
+  if (process.env.ACC_RECORD_ENV_FILE) argv.push("--env-file", process.env.ACC_RECORD_ENV_FILE);
+  const res = spawnSync(program, argv, { windowsHide: true, timeout: 60000, env: { PATH: process.env.PATH || "", SYSTEMROOT: process.env.SYSTEMROOT || "", PYTHONUTF8: "1" } });
+  // Valid only when the program exited 0 AND the file passes the full check: every required count,
+  // every name list with length equal to its count, and (pre-run only) a match to the Q14 baseline.
+  let problem;
+  if (res.status !== 0) problem = "program failed";
+  else {
+    try { problem = snapshotFileProblem(readFileSync(out, "utf8"), baselineCounts); } catch { problem = "snapshot file unreadable"; }
+  }
+  const valid = problem === null;
+  log.event("record_snapshot", { label: safe, exit: res.status, valid });
+  verdict.checks.push({ name: `record_snapshot_${safe}`, ok: valid, detail: valid ? "valid snapshot" : `exit ${res.status}; ${problem}` });
+  return valid;
+}
+
+function walk(dir) {
+  const out = [];
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    if (statSync(p).isDirectory()) out.push(...walk(p)); else out.push(p);
+  }
+  return out;
+}
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+function withTimeout(p, ms) { return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), ms))]); }
+function withDeadline(p, deadline, label) {
+  return withTimeout(p, Math.max(deadline - Date.now(), 1)).catch((e) => { throw new Error(`${label}: ${e.message}`); });
+}
+
+// Entry point last: classes and helpers above are defined before main() runs.
+let parsed;
+try {
+  parsed = parseArgs(process.argv.slice(2));
+} catch (err) {
+  console.error(`usage error: ${err && err.message ? err.message : "unknown"}`);
+  process.exit(2);
+}
+main(parsed).then(
+  (code) => process.exit(code),
+  (err) => { console.error(`harness error: ${err && err.message ? err.message : "unknown"}`); process.exit(2); },
+);

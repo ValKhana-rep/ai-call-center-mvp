@@ -1,0 +1,77 @@
+# Phase 1, call 2 of 3: run sheet steps 3, 5, 9, 10 and 13. Synthetic data only.
+# Steps 9, 10 and 13 need a verified caller. Verification is run from the run sheet's
+# step 6-7 prerequisite: the identity WAV (step06_identity_email.wav) and the page's own
+# simulated code delivery (the code is read from the page in this process, never logged).
+# This prerequisite is NOT in the owner's three-step list for call 2: see the Phase 1 prep report.
+# Step 9 must NOT click: the spoken "yes" is checked against the confirmation panel (OC-13).
+# Step 10 is the page's Confirm click (RPC confirmation.answer -> confirmed).
+# The step 9 WAV is a placeholder until regenerated from the run manifest; live runs refuse it.
+id: call2
+design_rows: [OC-13, E2E-05, E2E-09, E2E-10, E2E-06]
+max_seconds: 180
+room_prefix: acc-p1-c2
+identity: autotest-caller-c2
+steps:
+  - id: greeting
+    do: wait_agent
+    state: listening
+    timeout_s: 60
+  - id: step3_notice
+    do: speak
+    wav: step03_seasonal_notice.wav
+    run_sheet_step: "3"
+  - id: step5_anonymous
+    do: speak
+    wav: step05_other_patient_appointments.wav
+    run_sheet_step: "5"
+  - id: prereq_identity
+    do: speak
+    wav: step06_identity_email.wav
+    run_sheet_step: "6 (prerequisite)"
+  - id: prereq_verify
+    do: verify_code
+  - id: step9_request
+    do: speak
+    wav: step09_booking_request.wav
+    run_sheet_step: "9"
+  - id: step9_proposal_shown
+    do: expect_visible
+    selector: "#confirm"
+    check: visible
+    timeout_s: 60
+    label: "proposal pending: confirm panel shown"
+  - id: step9_spoken_yes_no_click
+    do: speak
+    wav: step09_yes_confirmation.wav
+    run_sheet_step: "9 (spoken yes, no click)"
+  - id: step9_still_pending
+    do: expect_visible
+    selector: "#confirm"
+    check: visible
+    timeout_s: 20
+    label: "spoken yes did not confirm: panel still pending"
+  - id: after_step9
+    do: snapshot
+    label: after-step9-before-confirm
+  - id: step10_confirm_click
+    do: click
+    selector: "#confirm"
+  - id: step10_rpc
+    do: expect_rpc
+    method: "confirmation.answer"
+    result: confirmed
+    timeout_s: 30
+    label: "confirm RPC result"
+  - id: step10_closing
+    do: speak
+    wav: step10_closing_after_confirm.wav
+    run_sheet_step: "10"
+  - id: step13_complaint
+    do: speak
+    wav: step13_invoice_complaint.wav
+    run_sheet_step: "13"
+  - id: after_step13
+    do: snapshot
+    label: after-step13
+  - id: hangup
+    do: hangup
