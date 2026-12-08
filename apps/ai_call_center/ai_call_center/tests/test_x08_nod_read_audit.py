@@ -14,7 +14,7 @@ from unittest.mock import patch
 import frappe
 
 from ai_call_center import boundary, nod_read_audit
-from ai_call_center.report.ai_team_queue import ai_team_queue
+from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
 from ai_call_center.tests import test_nod_mcp_allowlist as base
 from ai_call_center.tests.support import unique
 
