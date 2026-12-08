@@ -51,7 +51,7 @@ def mask_version_data(data: str | None) -> str | None:
 
 	Returns the input object unchanged when there is nothing to mask or when it is not a JSON string.
 	Fails closed: data that is not parseable JSON but contains ``api_key`` is replaced by
-	:data:`UNPARSEABLE` (a redacted placeholder), so the key text is never stored. Never raises; a
+	:data:`UNPARSEABLE` (a redacted placeholder), so the key text is never stored. Never raises (any masking error also yields :data:`UNPARSEABLE`); a
 	masking failure is logged by exception type only, never with the data.
 	"""
 	if not isinstance(data, str) or FIELD not in data:
@@ -63,13 +63,13 @@ def mask_version_data(data: str | None) -> str | None:
 			return data
 		return json.dumps(masked, separators=(",", ":"), ensure_ascii=False)
 	except ValueError:
-		return UNPARSEABLE if FIELD in data else data
+		return UNPARSEABLE  # the early return above guarantees FIELD is in data
 	except Exception as exc:  # the saving transaction must never fail here
 		with contextlib.suppress(Exception):
 			frappe.logger("ai_call_center.version_guard").error(
 				f"version masking skipped: {type(exc).__qualname__}"
 			)
-		return data
+		return UNPARSEABLE  # fail closed: never store data we could not mask
 
 
 def mask_user_version(doc: Any, method: str | None = None) -> None:

@@ -117,7 +117,7 @@ class VersionMaskDatabaseTests(FrappeTestCase):
 		self.assertTrue(any(REDACTED in data for data in rows))
 
 	def test_unparseable_user_version_data_is_replaced_before_insert(self) -> None:
-		# Built, not inserted: Frappe tests skip Version writes by default.
+		# Calls the hook directly; inserting would also fire it (see test_non_user_version_is_stored_unchanged).
 		version = frappe.get_doc(
 			{
 				"doctype": "Version",
