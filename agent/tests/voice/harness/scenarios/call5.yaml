@@ -12,6 +12,10 @@ identity: autotest-caller-c5
 steps:
   - id: greeting
     do: wait_agent
+    state: speaking
+    timeout_s: 30
+  - id: greeting_done
+    do: wait_agent
     state: listening
     timeout_s: 60
   - id: c5_greeting

@@ -519,6 +519,12 @@ test("the five extension scenarios (calls 4-8) validate, use only existing step 
     assert.equal(c.id, id);
     assert.ok(c.max_seconds <= 180 && c.max_seconds > 0, `${id} max_seconds`);
     assert.ok(c.steps.length >= 5, `${id} has at least five steps`);
+    assert.deepEqual(
+      c.steps.slice(0, 2).map((s) => [s.id, s.do, s.state]),
+      [["greeting", "wait_agent", "speaking"], ["greeting_done", "wait_agent", "listening"]],
+      `${id} waits for the greeting to start and finish before speaking`,
+    );
+    assert.equal(c.steps[0].timeout_s, 30, `${id} greeting speaking step uses 30s timeout`);
     for (const s of c.steps.filter((x) => x.do === "speak")) {
       const entry = manifest.wavs.find((w) => w.file === s.wav);
       assert.ok(entry, `${id}: ${s.wav} listed in manifest`);
