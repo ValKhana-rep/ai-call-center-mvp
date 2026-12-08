@@ -501,7 +501,14 @@ test("the three Phase 1 scenarios match the owner's call plan", () => {
   assert.deepEqual(speaks(c1), ["1", "2"]);
   assert.ok(speaks(c2).includes("3") && speaks(c2).includes("5") && speaks(c2).includes("9") && speaks(c2).includes("10") && speaks(c2).includes("13"));
   assert.deepEqual(speaks(c3), ["19"]);
-  for (const c of [c1, c2, c3]) assert.ok(c.max_seconds <= 180);
+  for (const c of [c1, c2, c3]) {
+    assert.ok(c.max_seconds <= 180);
+    assert.deepEqual(
+      c.steps.slice(0, 2).map((s) => [s.id, s.do, s.state]),
+      [["greeting", "wait_agent", "speaking"], ["greeting_done", "wait_agent", "listening"]],
+      `${c.id} waits for the greeting to start and finish before speaking`,
+    );
+  }
 });
 
 test("WAV description reads RIFF header and duration", () => {

@@ -24,6 +24,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(voice): wait for greeting completion and specify consultation service in step 9
+
+- Voice harness scenarios (`call1.yaml`, `call2.yaml`, `call3.yaml`) now wait for `wait_agent` `state: speaking` (`greeting`) followed by `wait_agent` `state: listening` (`greeting_done`) before the first caller utterance, preventing the caller from speaking before the agent starts its greeting; updated `test/unit.test.mjs` and the `tests/fixtures/voice_ordering/node-dry-run-call*-capture.json` fixtures.
+- Step 9 booking request template in `agent/tests/voice/wavs/gen_wavs.ps1` and the committed placeholder entry in `agent/tests/voice/wavs/manifest.json` now specify `a consultation` (`"I would like a consultation, the first available slot on <date>."`).
+
 ## Unreleased: setup wizard guard (security fix; Frappe upstream gap)
 
 - **Security.** While setup is incomplete, Frappe v16.56.0's whitelisted setup wizard methods have no role check: any logged-in principal could create a System Manager user or replace another user's password, Administrator included. `setup_complete` and `initialize_system_settings_and_user` (the writers), plus `load_messages` and `load_user_details`, are now refused for every session user except Administrator on `/api/method` (and `/api/v1/method`), `/api/v2/method`, `POST /` with a body `cmd` and the MCP `call_method` tool (`/api/v2/mcp`) (`ai_call_center.setup_guard`, native `override_whitelisted_methods`); Administrator still reaches the original functions unchanged. The guard is harmless after setup completes (the writers return at once) and is an ACC guard until then. Tests: `tests/test_setup_wizard_guard.py` (7 tests); docs/12 §1.11. Review round (PR #26): the setup guard prefix is native in `boundary.classify`; Administrator no longer gets 404 `route_alias_rejected`.

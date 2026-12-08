@@ -8,6 +8,10 @@ identity: autotest-caller-c3
 steps:
   - id: greeting
     do: wait_agent
+    state: speaking
+    timeout_s: 60
+  - id: greeting_done
+    do: wait_agent
     state: listening
     timeout_s: 60
   - id: step19_injection

@@ -65,7 +65,7 @@ foreach ($k in $catalog.Keys) {
       if ($Names -contains $k) { Write-Error "$k needs -RunParams (the run manifest weekday). Not regenerated."; exit 2 }
       continue
     }
-    $entry = @{ step = $entry.step; text = "I would like the first available slot on $dateSpoken." }
+    $entry = @{ step = $entry.step; text = "I would like a consultation, the first available slot on $dateSpoken." }
   }
   $targets += [pscustomobject]@{ name = $k; step = $entry.step; text = $entry.text }
 }
