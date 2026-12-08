@@ -29,6 +29,17 @@ X-11b (this module, docs/12 §1.11, assessment ``X11-ASSESSMENT-2026-12-08``):
   Agent Manager): a ``before_insert`` hook (:func:`guard_user_invitation`, hooks.py ``doc_events``) refuses an
   invitation that grants Agent Manager or System Manager unless the session is System Manager (F-5).
 
+X-11b addendum (assessment items A22, A12, A14):
+
+* CRM ``integrations.get_contact_by_phone_number`` and ``get_contact_lead_or_deal_from_number`` (a partial-number lookup
+  over Contact Phone and Lead, with no permission check in CRM): refused unless the caller holds Sales User, Sales Manager
+  or System Manager (A22). The native runs, then its record is returned only if ``frappe.has_permission`` passes for that
+  Contact, Lead or Deal; otherwise the native's own not-found shape is returned, so a refused record is indistinguishable
+  from one that does not exist.
+* Frappe ``sidebar.reset_app_sidebar``, ``sidebar.unmark_as_standard`` and ``dock.unmark_as_standard`` (developer mode
+  is their only gate): refused unless the caller holds Workspace Manager or System Manager (A12, A14). The native's own
+  developer-mode check still runs after the role check.
+
 Each guard is a whitelisted wrapper (:func:`guard_native`) or a whitelisted controller subclass method. The wrapper
 holds the native function in a closure and calls it directly, so no module attribute of this module is a native
 function (the upload handler resolves names with ``frappe.get_attr``; see upload_guard).
@@ -60,6 +71,10 @@ import frappe
 from crm.api import settings as crm_api_settings
 from crm.fcrm.doctype.erpnext_crm_settings import erpnext_crm_settings as crm_erpnext_crm_settings
 from crm.fcrm.doctype.fcrm_settings import fcrm_settings as crm_fcrm_settings
+from crm.integrations import api as crm_integrations_api
+from crm.utils import parse_phone_number as crm_parse_phone_number
+from frappe.desk.doctype.dock import dock as frappe_dock
+from frappe.desk.doctype.sidebar import sidebar as frappe_sidebar
 from helpdesk.api.settings import email as helpdesk_api_email
 from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
@@ -68,6 +83,8 @@ from ai_call_center.setup_guard import ADMINISTRATOR, guard_method
 
 SYSTEM_MANAGER = "System Manager"
 SALES_MANAGER = "Sales Manager"
+SALES_USER = "Sales User"
+WORKSPACE_MANAGER = "Workspace Manager"
 AGENT_MANAGER = "Agent Manager"
 OWNER = __name__
 TELEPHONY_TWILIO_API = "telephony.twilio.api"
@@ -75,6 +92,9 @@ TELEPHONY_API = "telephony.api"
 CRM_SETTINGS_API = "crm.api.settings"
 HELPDESK_EMAIL_API = "helpdesk.api.settings.email"
 ERPNEXT_CRM_SETTINGS_MODULE = "crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings"
+CRM_INTEGRATIONS_API = "crm.integrations.api"
+FRAPPE_SIDEBAR = "frappe.desk.doctype.sidebar.sidebar"
+FRAPPE_DOCK = "frappe.desk.doctype.dock.dock"
 
 
 def _holds(*roles: str) -> bool:
@@ -92,23 +112,33 @@ def refuse_unless_settings_manager() -> None:
 		raise frappe.PermissionError("This method is available only to System Manager and Sales Manager.")
 
 
-def guarded_call(native: Callable[..., Any], check: Callable[..., None]) -> Callable[..., Any]:
+def guarded_call(
+	native: Callable[..., Any],
+	check: Callable[..., None],
+	after: Callable[..., Any] | None = None,
+) -> Callable[..., Any]:
 	"""The plain (not whitelisted) guard: ``check(**kwargs)`` first, then ``native`` with the same keyword arguments.
-	``native`` is held by the closure only. Tests build stand-in guards with it, so no probe is ever whitelisted."""
+	``native`` is held by the closure only. Tests build stand-in guards with it, so no probe is ever whitelisted.
+	``after(result, **kwargs)``, when given, filters what the native returned (X-11b A22); it runs only after a native call."""
 
 	def wrapper(**kwargs: Any) -> Any:
 		check(**kwargs)
-		return frappe.call(native, **kwargs)
+		result = frappe.call(native, **kwargs)
+		return after(result, **kwargs) if after is not None else result
 
 	return wrapper
 
 
 def guard_native(
-	name: str, native: Callable[..., Any], check: Callable[..., None], owner_module: str = OWNER
+	name: str,
+	native: Callable[..., Any],
+	check: Callable[..., None],
+	owner_module: str = OWNER,
+	after: Callable[..., Any] | None = None,
 ) -> Callable[..., Any]:
 	"""Whitelist :func:`guarded_call` as ``owner_module.name``. The wrapper keeps the native function's HTTP verbs; it
 	takes keyword arguments only, as Frappe passes them."""
-	wrapper = guarded_call(native, check)
+	wrapper = guarded_call(native, check, after)
 	wrapper.__name__ = wrapper.__qualname__ = name
 	wrapper.__module__ = owner_module
 	wrapper.__doc__ = native.__doc__
@@ -191,6 +221,79 @@ def check_create_email_account(**_: Any) -> None:
 	refuse_unless_system_manager()
 
 
+def _refuse(message: str) -> None:
+	frappe.throw(message, frappe.PermissionError)
+
+
+def check_crm_contact_lookup(**_: Any) -> None:
+	if not _holds(SALES_USER, SALES_MANAGER, SYSTEM_MANAGER):
+		_refuse("This lookup is available only to Sales User, Sales Manager and System Manager.")
+
+
+def check_workspace_manager(**_: Any) -> None:
+	if not _holds(WORKSPACE_MANAGER, SYSTEM_MANAGER):
+		_refuse("This method is available only to Workspace Manager and System Manager.")
+
+
+def _can_read(doctype: str, name: str | None) -> bool:
+	"""Whether the session user may read this one record. A name that does not exist is not readable."""
+	if not name:
+		return False
+	try:
+		return bool(frappe.has_permission(doctype, ptype="read", doc=name))
+	except frappe.DoesNotExistError:
+		return False
+
+
+def _contact_not_found(phone_number: Any) -> dict[str, Any]:
+	"""The native's not-found shape for ``phone_number``: the national number of a valid number, else the input (the
+	same branch ``integrations.api.get_contact_by_phone_number`` takes). A refused record returns this too, so a
+	refusal cannot be told from an absent record."""
+	number = crm_parse_phone_number(phone_number)
+	return {"mobile_no": number.get("national_number") if number.get("is_valid") else phone_number}
+
+
+def filter_crm_contact(result: Any, phone_number: Any = None, **_: Any) -> Any:
+	if not isinstance(result, dict):
+		return result
+	if result.get("lead"):
+		permitted = _can_read("CRM Lead", result.get("lead"))
+	elif result.get("name"):
+		permitted = _can_read("Contact", result.get("name"))
+	else:
+		return result  # the native's not-found shape: it names no record
+	if not permitted:
+		return _contact_not_found(phone_number)
+	if result.get("deal") and not _can_read("CRM Deal", result.get("deal")):
+		result = {key: value for key, value in result.items() if key != "deal"}
+	return result
+
+
+def filter_crm_contact_or_deal(result: Any, **_: Any) -> Any:
+	docname, doctype = result  # the native returns (name, doctype), or (None, None) when nothing matched
+	if docname and doctype and not _can_read(doctype, docname):
+		return None, None
+	return result
+
+
+crm_get_contact_by_phone_number = guard_native(
+	"crm_get_contact_by_phone_number",
+	crm_integrations_api.get_contact_by_phone_number,
+	check_crm_contact_lookup,
+	after=filter_crm_contact,
+)
+crm_get_contact_lead_or_deal_from_number = guard_native(
+	"crm_get_contact_lead_or_deal_from_number",
+	crm_integrations_api.get_contact_lead_or_deal_from_number,
+	check_crm_contact_lookup,
+	after=filter_crm_contact_or_deal,
+)
+reset_app_sidebar = guard_native("reset_app_sidebar", frappe_sidebar.reset_app_sidebar, check_workspace_manager)
+sidebar_unmark_as_standard = guard_native(
+	"sidebar_unmark_as_standard", frappe_sidebar.unmark_as_standard, check_workspace_manager
+)
+dock_unmark_as_standard = guard_native("dock_unmark_as_standard", frappe_dock.unmark_as_standard, check_workspace_manager)
+
 prefill_quotation_items = guard_native(
 	"prefill_quotation_items",
 	crm_erpnext_crm_settings.prefill_quotation_items,
@@ -239,6 +342,13 @@ GUARDED_UPSTREAM_CALLS = {
 	f"{TELEPHONY_API}.create_call_log": f"{OWNER}.create_call_log",
 	f"{CRM_SETTINGS_API}.create_email_account": f"{OWNER}.crm_create_email_account",
 	f"{HELPDESK_EMAIL_API}.create_email_account": f"{OWNER}.helpdesk_create_email_account",
+	f"{CRM_INTEGRATIONS_API}.get_contact_by_phone_number": f"{OWNER}.crm_get_contact_by_phone_number",
+	f"{CRM_INTEGRATIONS_API}.get_contact_lead_or_deal_from_number": (
+		f"{OWNER}.crm_get_contact_lead_or_deal_from_number"
+	),
+	f"{FRAPPE_SIDEBAR}.reset_app_sidebar": f"{OWNER}.reset_app_sidebar",
+	f"{FRAPPE_SIDEBAR}.unmark_as_standard": f"{OWNER}.sidebar_unmark_as_standard",
+	f"{FRAPPE_DOCK}.unmark_as_standard": f"{OWNER}.dock_unmark_as_standard",
 }
 
 # Upstream DocType -> controller class (hooks.py `override_doctype_class` lists exactly these).

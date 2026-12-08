@@ -1,5 +1,10 @@
 """Upstream method guards (apps/ai_call_center/ai_call_center/upstream_guard.py, docs/12 §1.11).
 
+X-11b addendum (assessment A22, A12, A14): the CRM phone lookups (Sales User, Sales Manager or System Manager, then
+per-record filtering) and the Frappe sidebar and dock unmark methods (Workspace Manager or System Manager, before the
+native developer-mode check). Their natives are captured by the wrappers at import, so the tests stub what the natives
+call (CRM ``get_contact``, the developer-mode check) rather than the natives themselves.
+
 Telephony's ``telephony.twilio.api.fetch_applications`` (``override_whitelisted_methods``) and CRM's ``FCRM Settings``
 controller methods ``restore_defaults`` / ``restore_demo_data`` (``override_doctype_class``: Frappe dispatches them
 through ``run_doc_method``, not by dotted name) are refused for every session user except System Manager and
@@ -24,6 +29,9 @@ from unittest.mock import patch
 
 import frappe
 from crm.fcrm.doctype.fcrm_settings import fcrm_settings as crm_fcrm_settings
+from crm.integrations import api as crm_integrations_api
+from frappe.desk.doctype.dock import dock as frappe_dock
+from frappe.desk.doctype.sidebar import sidebar as frappe_sidebar
 from telephony.twilio import api as telephony_twilio_api
 
 from ai_call_center import boundary, hooks, upload_guard, upstream_guard
@@ -378,3 +386,124 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		with as_user(system.user), patch(USER_INVITATION_SEND_MAIL):
 			frappe.get_doc(invitation(["Agent Manager"])).insert()
 		self.assertTrue(frappe.db.exists("User Invitation", {"email": email}))
+
+
+CRM_PHONE = "crm.integrations.api.get_contact_by_phone_number"
+CRM_LEAD_OR_DEAL = "crm.integrations.api.get_contact_lead_or_deal_from_number"
+RESET_SIDEBAR = "frappe.desk.doctype.sidebar.sidebar.reset_app_sidebar"
+SIDEBAR_UNMARK = "frappe.desk.doctype.sidebar.sidebar.unmark_as_standard"
+DOCK_UNMARK = "frappe.desk.doctype.dock.dock.unmark_as_standard"
+PHONE = "+1 555 010 0199"
+
+
+class UpstreamX11bLookupGuardTest(BoundaryTestCase):
+	"""X-11b addendum (docs/12 §1.11; assessment A22, A12, A14). The CRM phone lookups refuse every role outside Sales
+	User, Sales Manager and System Manager, and return a record only when the caller can read that record. The sidebar
+	and dock unmark methods refuse everyone but Workspace Manager and System Manager before the developer-mode check."""
+
+	def test_crm_phone_lookups_refuse_roles_outside_sales_and_run_no_native(self) -> None:
+		principals = (
+			self.residue.user("x11bnone", []),
+			self.residue.user("x11bha", ["Helpdesk Agent"]),
+			self.residue.user("x11bam", ["Agent Manager"]),
+			self.residue.user("x11bnod", ["AI Team Supervisor"]),
+		)
+		lookups: list[str] = []
+
+		def stub_get_contact(phone_number: str, *args: Any, **kwargs: Any) -> dict[str, str]:
+			lookups.append(phone_number)
+			return {"name": "X11B-STUB-CONTACT", "mobile_no": phone_number}
+
+		with patch.object(crm_integrations_api, "get_contact", stub_get_contact):
+			for principal in principals:
+				for native, payload in ((CRM_PHONE, {"phone_number": PHONE}), (CRM_LEAD_OR_DEAL, {"number": PHONE})):
+					for method, path, kwargs in routes(native, payload):
+						response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
+						label = (principal.user, native, path)
+						self.assertEqual(response.status, 403, (label, response.body))
+						self.assertEqual(error_type(response.body), "PermissionError", (label, response.body))
+		self.assertEqual(lookups, [], "the CRM lookup ran for a refused caller")
+
+	def test_sales_user_lookup_returns_a_record_only_when_it_can_read_it(self) -> None:
+		sales = self.residue.user("x11bsl", ["Sales User"])
+		contact = frappe.get_doc(
+			{"doctype": "Contact", "first_name": f"X11B-{uuid.uuid4().hex[:8]}"}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "Contact", contact.name, ignore_permissions=True, force=True)
+		# The deal named here does not exist, so the caller can never read it and the link must be dropped.
+		record = {
+			"name": contact.name,
+			"full_name": "X11B",
+			"mobile_no": PHONE,
+			"matched_phone": PHONE,
+			"deal": "X11B-NO-SUCH-DEAL",
+		}
+
+		def stub_get_contact(*args: Any, **kwargs: Any) -> dict[str, str]:
+			return dict(record)
+
+		# What the native returns when nothing matches: the reference a refusal must be indistinguishable from.
+		with patch.object(crm_integrations_api, "get_contact", lambda phone, *a, **k: {"mobile_no": phone}):
+			expected_not_found = crm_integrations_api.get_contact_by_phone_number(PHONE)
+			expected_pair_not_found = crm_integrations_api.get_contact_lead_or_deal_from_number(PHONE)
+
+		with patch.object(crm_integrations_api, "get_contact", stub_get_contact):
+			with as_user(sales.user):
+				readable = bool(frappe.has_permission("Contact", ptype="read", doc=contact.name))
+				found = upstream_guard.crm_get_contact_by_phone_number(phone_number=PHONE)
+				pair = upstream_guard.crm_get_contact_lead_or_deal_from_number(number=PHONE)
+		if readable:
+			self.assertEqual(found["name"], contact.name)
+			self.assertNotIn("deal", found, "a deal the caller cannot read was returned")
+			self.assertEqual(pair, (contact.name, "Contact"))
+		else:
+			self.assertEqual(found, expected_not_found, "a refused record differs from not-found")
+			self.assertEqual(pair, expected_pair_not_found, "a refused record differs from not-found")
+
+		# Reception keeps the lookup over HTTP: a Sales User reaches the native and gets its own shape back.
+		with patch.object(crm_integrations_api, "get_contact", lambda phone, *a, **k: {"mobile_no": phone}):
+			for method, path, kwargs in routes(CRM_PHONE, {"phone_number": PHONE}):
+				response = http(method, path, headers={**sales.auth, **ACCEPT}, **kwargs)
+				self.assertEqual(response.status, 200, (path, response.body))
+				self.assertEqual(returned(path, response), expected_not_found, path)
+
+	def test_sidebar_and_dock_unmark_refuse_non_workspace_managers_before_the_native(self) -> None:
+		refused = (
+			self.residue.user("x11bsa", ["Sales User"]),
+			self.residue.user("x11bsh", ["Helpdesk Agent"]),
+			self.residue.user("x11bsn", ["AI Team Supervisor"]),
+		)
+		allowed = (
+			self.residue.user("x11bwm", ["Workspace Manager"]),
+			self.residue.user("x11bsy", ["System Manager"]),
+		)
+		gate_calls: list[str] = []
+
+		def reached_developer_mode_check(module: str) -> None:
+			"""Stands in for the native developer-mode check; raising stops the native before it writes anything."""
+			gate_calls.append(module)
+			raise frappe.ValidationError("reached the native developer-mode check")
+
+		cases = (
+			(RESET_SIDEBAR, {"module": "X11B"}),
+			(SIDEBAR_UNMARK, {"sidebar": "X11B-SIDEBAR"}),
+			(DOCK_UNMARK, {"app": "x11b"}),
+		)
+		with patch.object(frappe_sidebar, "check_developer_mode", lambda: reached_developer_mode_check("sidebar")):
+			with patch.object(frappe_dock, "check_developer_mode", lambda: reached_developer_mode_check("dock")):
+				for principal in refused:
+					for native, payload in cases:
+						for method, path, kwargs in routes(native, payload):
+							response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
+							label = (principal.user, native, path)
+							self.assertEqual(response.status, 403, (label, response.body))
+							self.assertEqual(error_type(response.body), "PermissionError", (label, response.body))
+				self.assertEqual(gate_calls, [], "a native ran for a refused caller")
+				for principal in allowed:
+					for native, payload in cases:
+						for method, path, kwargs in routes(native, payload):
+							response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
+							label = (principal.user, native, path)
+							# The role check passed, so the native ran up to its developer-mode check and stopped there.
+							self.assertEqual(error_type(response.body), "ValidationError", (label, response.body))
+				self.assertEqual(len(gate_calls), len(allowed) * len(cases), gate_calls)

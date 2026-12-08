@@ -112,6 +112,19 @@ override_whitelisted_methods = {
 	"helpdesk.api.settings.email.create_email_account": (
 		"ai_call_center.upstream_guard.helpdesk_create_email_account"
 	),
+	# X-11b addendum (assessment A22, A12, A14; upstream_guard.GUARDED_UPSTREAM_CALLS): the CRM phone lookups and the
+	# Frappe sidebar and dock unmark methods, which take required arguments.
+	"crm.integrations.api.get_contact_by_phone_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
+	),
+	"crm.integrations.api.get_contact_lead_or_deal_from_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_lead_or_deal_from_number"
+	),
+	"frappe.desk.doctype.sidebar.sidebar.reset_app_sidebar": "ai_call_center.upstream_guard.reset_app_sidebar",
+	"frappe.desk.doctype.sidebar.sidebar.unmark_as_standard": (
+		"ai_call_center.upstream_guard.sidebar_unmark_as_standard"
+	),
+	"frappe.desk.doctype.dock.dock.unmark_as_standard": "ai_call_center.upstream_guard.dock_unmark_as_standard",
 	# Upload route guard (upload_guard, docs/12 §1.11): frappe.handler.upload_file resolves a form ``method`` without the
 	# override map, so the override sits on the dispatch of every name (legacy cmd, v1, v2, MCP call_method; the dotted
 	# aliases are frappe.handler.upload_file, frappe.api.v2.upload_file and helpdesk.extends.data_import.upload_file), and
