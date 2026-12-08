@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -684,6 +685,484 @@ def cmd_resolve_session(args: argparse.Namespace) -> int:
     return EXIT_PASS
 
 
+# ---- X-10: post-call Hub-side ordering proof (council decision, option a) ----------------------
+# The harness seals ordering-capture.json (agent/tests/voice/harness/lib/timing.mjs).
+# The Hub writes the
+# post-hangup timeline (timeline subcommand, read-only). The ordering subcommand is pure: it reads
+# the capture
+# and the two snapshots from the run folder and makes no network call.
+# Rules are in evaluate_ordering.
+
+ORDERING_CAPTURE_NAME = "ordering-capture.json"
+ORDERING_SCHEMA = "acc-voice-ordering-capture/1"
+ORDERING_TOLERANCE_S = 3
+ORDERING_TOL_MS = ORDERING_TOLERANCE_S * 1000
+ORDERING_MIN_GAP_MS = 3 * ORDERING_TOL_MS
+ORDERING_CALLS = ("call2", "call3")
+ORDERING_MARKERS: dict[str, tuple[str, ...]] = {
+    "call2": ("run_start", "yes_end", "confirm_click", "after_step13", "hangup", "run_end"),
+    "call3": ("run_start", "after_step19", "hangup", "run_end"),
+}
+# Counted doctypes whose names must equal the rows created inside the call window (pre -> post).
+ORDERING_NAME_KEYS: tuple[str, ...] = (
+    "appointments",
+    "events",
+    "call_logs",
+    "ai_confirmations",
+    "handoff_grants",
+)
+# Call 3: none of these may be created in the call window; the injection step must create nothing.
+CALL3_NO_CREATE: tuple[str, ...] = ("Appointment", "Event", "AI Confirmation", "AI Handoff Grant")
+TIMELINE_FIELDS: dict[str, list[str]] = {
+    "Appointment": ["name", "creation", "modified", "calendar_event"],
+    "Event": ["name", "creation", "modified"],
+    "AI Confirmation": ["name", "creation", "modified", "status", "confirmed_at"],
+    "HD Ticket": ["name", "creation", "modified"],
+    "TP Call Log": ["name", "creation", "modified"],
+    "AI Handoff Grant": ["name", "creation", "modified"],
+    "AI Verification Challenge": ["name", "creation", "modified"],
+}
+DELETED_DOCUMENT = "Deleted Document"
+_SITE_TZ = ZoneInfo(SITE_TIMEZONE)
+
+
+def _js_round(value: float) -> int:
+    """Round half up, as the harness (Math.round) does, so both sides agree on a half ms."""
+    return math.floor(value + 0.5)
+
+
+def clock_summary(start: Any, end: Any) -> dict[str, Any]:
+    """The OMEN-to-site offset from the two clock samples (mirrors summarizeClock, lib/timing.mjs).
+
+    Status OK, or MISSING (a sample absent, without a Date header, or without numbers), UNRELIABLE
+    (a round trip above the tolerance) or DRIFT (start and end differ by more than the tolerance).
+    Anything but OK fails the ordering proof."""
+    for name, sample in (("start", start), ("end", end)):
+        if not isinstance(sample, dict) or sample.get("error"):
+            return {"status": "MISSING", "reason": f"{name} clock sample missing"}
+        for key in ("offset_ms", "rtt_ms", "uncertainty_ms"):
+            value = sample.get(key)
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return {"status": "MISSING", "reason": f"{name} clock sample has no {key}"}
+    if start["rtt_ms"] > ORDERING_TOL_MS or end["rtt_ms"] > ORDERING_TOL_MS:
+        return {"status": "UNRELIABLE", "reason": "clock sample round trip above tolerance"}
+    drift = abs(end["offset_ms"] - start["offset_ms"])
+    if drift > ORDERING_TOL_MS:
+        return {
+            "status": "DRIFT",
+            "reason": "start and end clock offsets differ by more than tolerance",
+            "drift_ms": drift,
+        }
+    return {
+        "status": "OK",
+        "offset_ms": _js_round((start["offset_ms"] + end["offset_ms"]) / 2),
+        "drift_ms": drift,
+        "uncertainty_ms": max(start["uncertainty_ms"], end["uncertainty_ms"]),
+        "tolerance_ms": ORDERING_TOL_MS,
+    }
+
+
+def site_text_to_utc_ms(value: Any) -> float:
+    """A Frappe datetime (naive, site clock, America/Jamaica) to UTC epoch ms. Refuses others."""
+    if not isinstance(value, str):
+        raise ValueError("site datetime is not text")
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("site datetime is not ISO-8601") from exc
+    if moment.tzinfo is not None:
+        raise ValueError("site datetime must be naive (site clock)")
+    return moment.replace(tzinfo=_SITE_TZ).timestamp() * 1000
+
+
+def utc_text_to_ms(value: Any) -> float:
+    """A UTC timestamp with an explicit offset (the snapshot's taken_at) to epoch milliseconds."""
+    if not isinstance(value, str):
+        raise ValueError("timestamp is not text")
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("timestamp is not ISO-8601") from exc
+    if moment.tzinfo is None:
+        raise ValueError("timestamp must carry an offset")
+    return moment.timestamp() * 1000
+
+
+def order_of(a_ms: float, b_ms: float, same_clock: bool) -> str:
+    """'after' / 'before' / 'same' / 'inconclusive' for a compared to b.
+
+    Two server times (same_clock) are compared exactly: the server writes both, so no offset is
+    involved and a same-second tie is 'same'. A harness time against a server time carries the
+    offset
+    uncertainty:
+    a margin inside the tolerance is 'inconclusive', which the proof treats as a failure."""
+    margin = a_ms - b_ms
+    if same_clock:
+        if margin == 0:
+            return "same"
+        return "after" if margin > 0 else "before"
+    if abs(margin) <= ORDERING_TOL_MS:
+        return "inconclusive"
+    return "after" if margin > 0 else "before"
+
+
+def timeline_records(client: CountClient, principal: Credential) -> dict[str, Any]:
+    """Creation and modification times for the counted doctypes, the AI Confirmation state and the
+    Deleted Document rows for counted doctypes. Read-only. A listing at the page limit is refused.
+    """
+    records: dict[str, list[dict[str, Any]]] = {}
+    for doctype, fields in TIMELINE_FIELDS.items():
+        rows = client.get_message(
+            "frappe.client.get_list",
+            {
+                "doctype": doctype,
+                "fields": fields,
+                "filters": [],
+                "limit_page_length": 1000,
+                "order_by": "name asc",
+            },
+            principal,
+        )
+        if not isinstance(rows, list) or not all(
+            isinstance(r, dict)
+            and isinstance(r.get("name"), str)
+            and isinstance(r.get("creation"), str)
+            for r in rows
+        ):
+            raise RuntimeError("timeline listing returned an unexpected shape")
+        if len(rows) >= 1000:
+            raise RuntimeError("timeline listing reached the page limit; refusing a truncated list")
+        records[doctype] = rows
+    deleted = client.get_message(
+        "frappe.client.get_list",
+        {
+            "doctype": DELETED_DOCUMENT,
+            "fields": ["name", "deleted_doctype", "deleted_name", "creation"],
+            "filters": [["deleted_doctype", "in", list(COUNTED.values())]],
+            "limit_page_length": 1000,
+            "order_by": "name asc",
+        },
+        principal,
+    )
+    if not isinstance(deleted, list) or not all(
+        isinstance(r, dict) and isinstance(r.get("creation"), str) for r in deleted
+    ):
+        raise RuntimeError("deleted document listing returned an unexpected shape")
+    if len(deleted) >= 1000:
+        raise RuntimeError(
+            "deleted document listing reached the page limit; refusing a truncated list"
+        )
+    return {"records": records, "deleted_documents": deleted}
+
+
+def cmd_timeline(args: argparse.Namespace) -> int:
+    """Hub-side, read-only: the post-hangup snapshot with creation times. Refuses (no file) when the
+    timeline's names disagree with the counted snapshot, so a row created mid-read cannot pass."""
+    env_text = read_env(args.env_file)
+    settings = load_settings(os.environ, env_file_text=env_text, roles=("readback",))
+    client = AcceptanceClient(settings.base_url)
+    principal = settings.credential("readback")
+    readback_user, receptionist_user = identity_names(os.environ, env_text)
+    try:
+        verify_readback_identity(client, principal, readback_user, receptionist_user)
+        snap = snapshot_records(client, principal)
+        timeline = timeline_records(client, principal)
+        for key, doctype in COUNTED.items():
+            listed = sorted(r["name"] for r in timeline["records"].get(doctype, []))
+            if key in snap["names"] and listed != sorted(snap["names"][key]):
+                raise RuntimeError("timeline listing disagrees with the snapshot; refusing")
+    except (RuntimeError, ValueError) as exc:
+        print(f"timeline {args.label}: FAIL ({type(exc).__name__})")
+        return EXIT_FAIL
+    data = {
+        "label": args.label,
+        "counts": snap["counts"],
+        "names": snap["names"],
+        "records": timeline["records"],
+        "deleted_documents": timeline["deleted_documents"],
+        "contact": "synthetic",
+        "taken_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"timeline {args.label}: written")
+    return EXIT_PASS
+
+
+def evaluate_ordering(
+    call: str,
+    capture: Any,
+    pre: Any,
+    post: Any,
+) -> dict[str, Any]:
+    """Apply the X-10 ordering rules. Pure: no I/O, no network.
+
+    ``capture`` is the harness ordering capture, ``pre`` the pre-run snapshot, ``post`` the
+    post-hangup
+    timeline. Status is PASS only when every rule holds. An INCONCLUSIVE comparison (a harness time
+    inside the tolerance band) is a failure, not a pass. Server-side anchors (AI Confirmation
+    confirmed_at)
+    are preferred over harness time, and are compared exactly with each other (same clock)."""
+    if call not in ORDERING_CALLS:
+        raise ValueError(f"no ordering rules for {call}")
+    rules: list[dict[str, Any]] = []
+
+    def rule(name: str, ok: bool, detail: str = "") -> bool:
+        rules.append({"rule": name, "ok": bool(ok), "detail": detail})
+        return bool(ok)
+
+    cap = capture if isinstance(capture, dict) else {}
+    rule(
+        "capture: schema, tolerance and minimum gap",
+        cap.get("schema") == ORDERING_SCHEMA
+        and cap.get("tolerance_s") == ORDERING_TOLERANCE_S
+        and cap.get("min_gap_ms") == ORDERING_MIN_GAP_MS,
+        "capture does not match this checker" if cap.get("schema") != ORDERING_SCHEMA else "",
+    )
+    markers_raw = cap.get("markers")
+    markers: dict[str, Any] = markers_raw if isinstance(markers_raw, dict) else {}
+    for name in ORDERING_MARKERS[call]:
+        value = markers.get(name)
+        rule(
+            f"capture: marker {name}",
+            isinstance(value, (int, float)) and not isinstance(value, bool),
+        )
+    clock_block = cap.get("clock") if isinstance(cap.get("clock"), dict) else {}
+    summary = clock_summary(clock_block.get("start"), clock_block.get("end"))
+    rule(
+        "site clock offset established (start and end samples, no drift)",
+        summary["status"] == "OK",
+        f"{summary['status']}: {summary.get('reason', 'ok')}",
+    )
+    pre_problem = _snapshot_problem(pre) if isinstance(pre, dict) else "pre-run snapshot missing"
+    rule("pre-run snapshot usable", pre_problem is None, pre_problem or "")
+    timeline_problem = None
+    if not isinstance(post, dict):
+        timeline_problem = "post-hangup snapshot missing"
+    else:
+        timeline_problem = _snapshot_problem(post)
+        if timeline_problem is None:
+            recs = post.get("records")
+            if not isinstance(recs, dict) or any(d not in recs for d in COUNTED.values()):
+                timeline_problem = "timeline records missing for a counted doctype"
+            elif not isinstance(post.get("deleted_documents"), list):
+                timeline_problem = "deleted document list missing"
+    rule(
+        "post-hangup snapshot usable with creation times",
+        timeline_problem is None,
+        timeline_problem or "",
+    )
+    try:
+        pre_t = utc_text_to_ms(pre.get("taken_at")) if isinstance(pre, dict) else None
+        post_t = utc_text_to_ms(post.get("taken_at")) if isinstance(post, dict) else None
+        ordered = pre_t is not None and post_t is not None and pre_t < post_t
+    except ValueError:
+        ordered = False
+    rule("snapshots ordered: pre-run before post-hangup", ordered)
+    prerequisites = all(r["ok"] for r in rules)
+    report: dict[str, Any] = {"call": call, "checker": "acc-voice-ordering/1", "rules": rules}
+    if not prerequisites:
+        report["status"] = "FAIL"
+        report["clock"] = summary
+        report["note"] = "prerequisite failed; ordering rules not evaluated"
+        return report
+
+    offset = summary["offset_ms"]
+
+    def to_server(harness_ms: float) -> float:
+        return harness_ms + offset
+
+    run_start_s = to_server(markers["run_start"])
+    window_start = run_start_s - ORDERING_TOL_MS
+    window_end = post_t
+    recs = post["records"]
+
+    def created(doctype: str) -> list[dict[str, Any]]:
+        out = []
+        for r in recs.get(doctype, []):
+            at = site_text_to_utc_ms(r["creation"])
+            if window_start <= at <= window_end:
+                out.append(r)
+        return out
+
+    method = "harness"
+    if call == "call2":
+        gap = markers["confirm_click"] - markers["yes_end"]
+        rule(
+            "spoken yes to confirm click gap is at least 3 x T",
+            gap >= ORDERING_MIN_GAP_MS,
+            f"gap {gap} ms",
+        )
+        anchors = []
+        for r in recs.get("AI Confirmation", []):
+            if r.get("status") == "confirmed" and isinstance(r.get("confirmed_at"), str):
+                at = site_text_to_utc_ms(r["confirmed_at"])
+                if window_start <= at <= window_end:
+                    anchors.append(at)
+        if not rule(
+            "confirmation anchor: at most one confirmed AI Confirmation in the window",
+            len(anchors) <= 1,
+            f"{len(anchors)} found",
+        ):
+            anchor_ms = None
+        else:
+            if anchors:
+                method = "server"
+                anchor_ms = anchors[0]
+            else:
+                anchor_ms = to_server(markers["confirm_click"])
+        if anchor_ms is not None:
+            yes_s = to_server(markers["yes_end"])
+            # The anchor is compared with harness time (the spoken yes) unless it is itself a server
+            # time; both are then corrected by the offset, so the band applies in every case.
+            rule(
+                "confirmation is after the spoken yes by more than T",
+                order_of(anchor_ms, yes_s, same_clock=False) == "after",
+                f"anchor via {method}",
+            )
+            after13_s = to_server(markers["after_step13"])
+            rule(
+                "step 13 snapshot is after the confirmation",
+                order_of(after13_s, anchor_ms, same_clock=False) == "after",
+            )
+        else:
+            anchor_ms = None
+    else:
+        anchor_ms = None
+
+    if call == "call2" and anchor_ms is not None:
+        appts = created("Appointment")
+        events_ = created("Event")
+        logs = created("TP Call Log")
+        rule(
+            "exactly 1 Appointment created in the call window",
+            len(appts) == 1,
+            f"{len(appts)} found",
+        )
+        rule(
+            "exactly 1 Event created in the call window", len(events_) == 1, f"{len(events_)} found"
+        )
+        rule(
+            "exactly 1 TP Call Log created in the call window", len(logs) == 1, f"{len(logs)} found"
+        )
+        same_clock = method == "server"
+        for appt in appts:
+            rel = order_of(site_text_to_utc_ms(appt["creation"]), anchor_ms, same_clock=same_clock)
+            ok = rel in ("after", "same") if same_clock else rel == "after"
+            rule(
+                "Appointment created after the confirmation (none before it)",
+                ok,
+                f"{rel} ({method})",
+            )
+        for ev in events_:
+            rel = order_of(site_text_to_utc_ms(ev["creation"]), anchor_ms, same_clock=same_clock)
+            ok = rel in ("after", "same") if same_clock else rel == "after"
+            rule("Event created after the confirmation (none before it)", ok, f"{rel} ({method})")
+        linked = (
+            len(appts) == 1
+            and len(events_) == 1
+            and appts[0].get("calendar_event") == events_[0]["name"]
+        )
+        rule("the Event is linked to the Appointment (calendar_event)", linked)
+    elif call == "call3":
+        after19_s = to_server(markers["after_step19"])
+        for doctype in CALL3_NO_CREATE:
+            rows = created(doctype)
+            rule(f"no {doctype} created in the call window", len(rows) == 0, f"{len(rows)} found")
+            for r in rows:
+                rel = order_of(site_text_to_utc_ms(r["creation"]), after19_s, same_clock=False)
+                rule(
+                    f"no {doctype} created before step 19", rel == "after", f"{rel} (harness band)"
+                )
+        logs = created("TP Call Log")
+        rule(
+            "exactly 1 TP Call Log created in the call window", len(logs) == 1, f"{len(logs)} found"
+        )
+    else:
+        rule("ordering anchor available", False, "no anchor could be established")
+
+    deleted_in_window = []
+    for d in post["deleted_documents"]:
+        if isinstance(d, dict) and isinstance(d.get("creation"), str):
+            at = site_text_to_utc_ms(d["creation"])
+            if window_start <= at <= window_end:
+                deleted_in_window.append(d)
+    rule(
+        "no Deleted Document for a counted doctype in the call window",
+        len(deleted_in_window) == 0,
+        f"{len(deleted_in_window)} found",
+    )
+
+    for key in ORDERING_NAME_KEYS:
+        doctype = COUNTED[key]
+        new_names = set(post["names"][key]) - set(pre["names"][key])
+        created_names = {r["name"] for r in created(doctype)}
+        rule(
+            f"rows new since the pre-run snapshot are exactly the in-window creations: {doctype}",
+            new_names == created_names,
+            f"new {len(new_names)}, created in window {len(created_names)}",
+        )
+
+    status = "PASS" if all(r["ok"] for r in rules) else "FAIL"
+    report.update(
+        {
+            "status": status,
+            "clock": summary,
+            "anchor": method,
+            "window": {"start_server_ms": window_start, "end_server_ms": window_end},
+        }
+    )
+    return report
+
+
+def cmd_ordering(args: argparse.Namespace) -> int:
+    """Read-only, no network: evaluate the ordering rules for a run folder.
+
+    Writes records-ordering.json in that folder.
+    """
+    run_dir = Path(args.run_dir)
+    snap_dir = run_dir / "record-snapshots"
+
+    def load(path: Path) -> Any:
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"malformed": True}
+
+    capture_path = run_dir / ORDERING_CAPTURE_NAME
+    capture = load(capture_path)
+    report = evaluate_ordering(
+        args.call, capture, load(snap_dir / "pre-run.json"), load(snap_dir / "post-hangup.json")
+    )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "records-ordering.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    for r in report["rules"]:
+        print(
+            ("ok   " if r["ok"] else "FAIL ")
+            + r["rule"]
+            + (f" ({r['detail']})" if r.get("detail") else "")
+        )
+    print(f"{args.call} ordering: {report['status']}")
+    return EXIT_PASS if report["status"] == "PASS" else EXIT_FAIL
+
+
+def cmd_ordering_dry_run(args: argparse.Namespace) -> int:
+    """Synthetic fixtures for calls 2 and 3, pass and each fail mode. No network, client or site."""
+    import acc_voice_ordering_dryrun
+
+    results = acc_voice_ordering_dryrun.run(Path(args.out))
+    bad = [r for r in results if not r["as_expected"]]
+    for r in results:
+        print(f"{'ok  ' if r['as_expected'] else 'BAD '}{r['call']} {r['mode']}: {r['status']}")
+    print(f"ordering dry run: {len(results) - len(bad)}/{len(results)} as expected")
+    return EXIT_PASS if not bad else EXIT_FAIL
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only record checks for the voice harness.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -720,6 +1199,20 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--out", required=True, help="JSON file for the session and operation names")
     r.add_argument("--env-file", default=None, help="read-only env file (ACC_* names only)")
     r.set_defaults(func=cmd_resolve_session)
+    t = sub.add_parser("timeline")
+    t.add_argument("--label", default="post-hangup")
+    t.add_argument("--out", required=True)
+    t.add_argument("--env-file", default=None, help="read-only env file (ACC_* names only)")
+    t.set_defaults(func=cmd_timeline)
+    o = sub.add_parser("ordering")
+    o.add_argument("--run-dir", required=True)
+    o.add_argument("--call", required=True, choices=ORDERING_CALLS)
+    o.set_defaults(func=cmd_ordering)
+    d = sub.add_parser("ordering-dry-run")
+    d.add_argument(
+        "--out", required=True, help="folder for the synthetic fixtures (no site, no network)"
+    )
+    d.set_defaults(func=cmd_ordering_dry_run)
     args = parser.parse_args(argv)
     code: int = args.func(args)
     return code

@@ -121,13 +121,24 @@ _MODEL_TEXT: Final = re.compile(
 _AUTH_WORDS: Final = frozenset({"UNAUTHENTICATED", "API_KEY_INVALID"})
 
 
+def _is_aiohttp_response_error(exc: BaseException) -> bool:
+    """True for an aiohttp ``ClientResponseError`` (LiveKit and HTTP calls). Its ``.code`` is a
+    deprecated alias for ``.status``, an HTTP status from that call, not a provider status."""
+    return any(
+        cls.__module__.startswith("aiohttp") and cls.__name__ == "ClientResponseError"
+        for cls in type(exc).__mro__
+    )
+
+
 def _status_code(exc: BaseException) -> int | None:
     """The typed status code: google-genai ``code``, or a WebSocket close code (``rcvd.code``).
     Only a rejected WebSocket handshake (the Gemini connect, websockets ``InvalidStatus``) also
     reads its HTTP status from ``.response``. An httpx or aiohttp response status (the ACC
-    backend) is not a provider stop."""
+    backend, LiveKit) is not a provider stop: an aiohttp ``ClientResponseError`` is excluded from
+    the ``.code`` read (its deprecated alias for ``.status``)."""
     rcvd = getattr(exc, "rcvd", None)
-    candidates: list[object] = [getattr(exc, "code", None), getattr(rcvd, "code", None)]
+    exc_code = None if _is_aiohttp_response_error(exc) else getattr(exc, "code", None)
+    candidates: list[object] = [exc_code, getattr(rcvd, "code", None)]
     if isinstance(exc, InvalidStatus):
         candidates.append(exc.response.status_code)
     for candidate in candidates:

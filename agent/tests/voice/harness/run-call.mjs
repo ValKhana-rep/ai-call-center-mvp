@@ -34,6 +34,7 @@ import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
 import { describeWav, peakOf16 } from "./lib/wavs.mjs";
 import { loadScenario, assertLiveWavs } from "./lib/scenario.mjs";
+import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture } from "./lib/timing.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEMO_DIR = resolve(HERE, "../../../demo");
@@ -86,6 +87,12 @@ async function main(args) {
   }
   // Fail closed before the keys, the snapshot, the reservation or any token: the log must be a readable file.
   if (!args.offline) assertReadableLogFile(workerLogPath);
+  // Ordering proof (X-10): the site's HTTP Date header gives the OMEN-to-site clock offset at run start and end.
+  // Without a site URL there is no offset, so a live run refuses before any reservation.
+  const siteClockUrl = process.env.ACC_SITE_CLOCK_URL;
+  if (!args.offline && !isHttpUrl(siteClockUrl)) {
+    throw new Error("live mode needs ACC_SITE_CLOCK_URL (absolute http or https URL of the site, for the clock offset)");
+  }
 
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const mode = args.offline ? "offline" : "live";
@@ -106,6 +113,7 @@ async function main(args) {
   const liveKitHost = args.offline ? null : new URL(secrets.LIVEKIT_URL).hostname;
 
   const log = new RunLog(runDir, redact, stamp, scenario.id, mode, scenario.max_seconds);
+  log.event("run_start", {});
   const wavs = new Map();
   const wavFor = (name) => {
     if (!wavs.has(name)) {
@@ -135,6 +143,9 @@ async function main(args) {
   const stopWatch = args.offline ? null : createLogTail(workerLogPath, createStopWatcher(onStop));
   // Log coverage: true unless the worker log could not be read to its end at shutdown (set in finally).
   let logComplete = true;
+  // Site clock samples for the ordering proof (lib/timing.mjs): taken before the reservation and after hangup.
+  let clockStart = null;
+  let clockEnd = null;
 
   try {
     server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
@@ -232,6 +243,7 @@ async function main(args) {
     const runStep = async (step) => {
       const entry = { id: step.id, do: step.do, status: "run" };
       verdict.steps.push(entry);
+      log.step = step.id; // tags every event this step writes (the ordering proof reads step_id)
       if (args.offline && step.do !== "speak" && step.do !== "snapshot") {
         entry.status = "skipped_offline";
         log.event("step_skipped_offline", { id: step.id, do: step.do });
@@ -267,6 +279,15 @@ async function main(args) {
           break;
         }
         case "click":
+          if (step.min_gap_from) {
+            // Deliberate gap (X-10): the click waits until MIN_GAP_MS (3 x T) after the named spoken utterance ended.
+            const from = log.findEvent((e) => e.kind === "speak_end" && e.step_id === step.min_gap_from);
+            if (!from) throw new Error(`gap reference not spoken: ${step.min_gap_from}`);
+            const wait = gapRemainingMs(from.epoch_ms, Date.now(), MIN_GAP_MS);
+            if (Date.now() + wait > deadline) throw new Error("gap would exceed the call limit");
+            if (wait > 0) await sleep(wait);
+            log.event("gap_enforced", { from: step.min_gap_from, required_ms: MIN_GAP_MS });
+          }
           await waitFor(async () => !(await page.isDisabled(step.selector).catch(() => true)), 15, `enabled ${step.selector}`);
           await page.click(step.selector);
           log.event("click", { selector: step.selector });
@@ -289,6 +310,7 @@ async function main(args) {
           await shot(page, runDir, step.label, log);
           break;
         case "hangup":
+          log.event("hangup", {});
           if (snap.conn !== "disconnected") {
             await page.click("#disconnect");
             await waitFor(() => snap.conn === "disconnected", 15, "disconnect");
@@ -301,6 +323,10 @@ async function main(args) {
     };
 
     if (!args.offline) {
+      // Start clock sample, before any reservation: no offset means no ordering proof, so no call is spent.
+      clockStart = await fetchClockSample(siteClockUrl, "start");
+      log.event("clock_sample", { phase: "start", ok: !clockStart.error });
+      if (clockStart.error) throw new Error(`clock offset not established: ${clockStart.error}`);
       // Order is fixed: baseline snapshot must PASS, then the cap slot is reserved, then the token is
       // minted. Any failure before the reservation leaves the ledger untouched and mints nothing.
       callsUsed = await gateBeforeMint({
@@ -413,8 +439,12 @@ async function main(args) {
       // taken ON THE HUB after the run (RECORD-CHECKS-AND-CLEANUP.md); it is listed as pending in the verdict.
       if (snap.conn && snap.conn !== "disconnected") await page.click("#disconnect").catch(() => {});
       await sleep(5000);
-      verdict.pending_hub_steps = ["post-hangup record snapshot (Hub)", "record checks (Hub, read-back identity)"];
+      // End clock sample (X-10): the second offset, after the worker's shutdown write has had time to land.
+      clockEnd = await fetchClockSample(siteClockUrl, "end");
+      log.event("clock_sample", { phase: "end", ok: !clockEnd.error });
+      verdict.pending_hub_steps = ["post-hangup record snapshot (Hub)", "record checks (Hub, read-back identity; ordering proof)"];
     }
+    log.step = null;
 
     // Remote audio: stop each recorder, then collect one webm per track (the caller's own mic is not recorded).
     const tracks = await page.evaluate(async () => {
@@ -484,6 +514,17 @@ async function main(args) {
   verdict.finished_at = new Date().toISOString();
   verdict.calls_used = callsUsed;
   verdict.wavs = [...wavs.values()].map(({ base64, ...rest }) => rest);
+  // Ordering capture (X-10): derived from the event log and the two clock samples, sealed with the bundle.
+  // A live run whose clock offset is not OK fails here, so the evidence is never sealed as complete.
+  const capture = buildOrderingCapture({
+    scenario: scenario.id,
+    mode,
+    events: log.events,
+    clockStart,
+    clockEnd,
+    clockNote: args.offline ? "offline run: no clock sampled, no call placed" : null,
+  });
+  if (!args.offline) verdict.checks.push({ name: "site_clock_offset", ok: capture.clock.status === "OK", detail: `clock ${capture.clock.status}` });
   const stepsOk = verdict.steps.every((s) => s.status === "ok" || s.status === "skipped_offline");
   const checksOk = verdict.checks.every((c) => c.ok);
   verdict.status = verdict.failures.length === 0 && stepsOk && checksOk
@@ -494,6 +535,7 @@ async function main(args) {
   writeFileSync(join(runDir, "verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
   writeFileSync(join(runDir, "events.jsonl"), redact(log.eventsText()));
   writeFileSync(join(runDir, "transcript.txt"), redact(readFileSync(log.path, "utf8")));
+  writeFileSync(join(runDir, "ordering-capture.json"), JSON.stringify(capture, null, 2) + "\n");
   writeFileSync(join(runDir, "redaction.json"), JSON.stringify({
     secret_values_loaded: stats().secretValues,
     replacements_applied: stats().replacements,
@@ -548,16 +590,25 @@ class RunLog {
     this.redact = redact;
     this.t0 = Date.now();
     this.events = [];
+    this.step = null; // the scenario step running now; every event carries it as step_id
     this.path = join(dir, "transcript.txt");
     writeFileSync(this.path, `# Harness transcript. ${id} ${mode}, run ${stamp}, limit ${maxSeconds}s. Agent speech is not transcribed; review the audio.\n`);
   }
   event(kind, data = {}) {
-    const t = Number(((Date.now() - this.t0) / 1000).toFixed(2));
-    this.events.push({ t_s: t, kind, ...data });
+    const epochMs = Date.now();
+    const t = Number(((epochMs - this.t0) / 1000).toFixed(2));
+    // epoch_ms: harness wall clock (UTC ms). step_id: the scenario step, for the ordering proof (lib/timing.mjs).
+    this.events.push({ t_s: t, epoch_ms: epochMs, step_id: this.step, kind, ...data });
     const line = describe(kind, data);
     if (line) appendFileSync(this.path, `[+${t.toFixed(2)}s] ${this.redact(line)}\n`);
   }
+  findEvent(pred) { return this.events.find(pred) ?? null; }
   eventsText() { return this.events.map((e) => JSON.stringify(e)).join("\n") + "\n"; }
+}
+
+function isHttpUrl(value) {
+  if (typeof value !== "string") return false;
+  try { const u = new URL(value); return u.protocol === "https:" || u.protocol === "http:"; } catch { return false; }
 }
 
 function describe(kind, d) {

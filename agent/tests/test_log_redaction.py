@@ -626,3 +626,49 @@ def test_a_backend_http_status_is_never_a_provider_stop(sinks: list[Capture], st
         "provider error logged without detail "
         "(logger=httpx2, error=HTTPStatusError, stop_reason=none)"
     ]
+
+
+# ---- PR #24 review: an aiohttp ClientResponseError (LiveKit / HTTP) is not a provider stop -------
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_an_aiohttp_response_status_is_never_a_typed_provider_stop(
+    sinks: list[Capture], status: int
+) -> None:
+    """aiohttp's ``.code`` is a deprecated alias for ``.status``. A 401, 403 or 429 from a
+    LiveKit or other HTTP call must not be classified as auth_invalid, permission or rate_limit."""
+    from types import SimpleNamespace
+
+    from aiohttp import ClientResponseError
+
+    from receptionist.log_redaction import stop_reason_for
+
+    exc = ClientResponseError(
+        request_info=SimpleNamespace(real_url="http://livekit.invalid/rtc/validate"),
+        history=(),
+        status=status,
+        message="neutral",
+    )
+    assert isinstance(type(exc).__dict__.get("code"), property), (
+        "the deprecated alias is what the fix must skip"
+    )
+    assert stop_reason_for(exc) == "none"
+    logging.getLogger("livekit.agents.http_probe").warning("http call failed", extra={"error": exc})
+    emitted = [r.getMessage() for r in sinks[0].records if r.name == "livekit.agents.http_probe"]
+    assert emitted == [
+        "provider error logged without detail "
+        "(logger=livekit.agents.http_probe, error=ClientResponseError, stop_reason=none)"
+    ]
+
+
+def test_a_non_aiohttp_exception_with_a_code_attribute_is_still_typed() -> None:
+    """The exclusion is for aiohttp's ClientResponseError only; other typed codes still count."""
+    from receptionist.log_redaction import stop_reason_for
+
+    class Typed(Exception):
+        def __init__(self, code: int) -> None:
+            super().__init__("neutral")
+            self.code = code
+
+    assert stop_reason_for(Typed(401)) == "auth_invalid"
+    assert stop_reason_for(Typed(429)) == "rate_limit"

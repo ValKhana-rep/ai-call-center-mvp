@@ -26,6 +26,12 @@ export function loadScenario(path, wavDir) {
       else if (!existsSync(join(wavDir, s.wav))) errors.push(`${where}: wav file missing`);
     }
     if (s?.do === "click" && !ALLOWED_CLICKS.has(s.selector)) errors.push(`${where}: selector not allowed`);
+    if (s?.min_gap_from !== undefined) {
+      // The click must wait for a spoken utterance that ran earlier in the same scenario (ordering proof, X-10).
+      const earlier = (doc?.steps || []).slice(0, i).some((p) => p?.id === s.min_gap_from && p?.do === "speak");
+      if (s?.do !== "click") errors.push(`${where}: min_gap_from is only for click steps`);
+      else if (!earlier) errors.push(`${where}: min_gap_from ${s.min_gap_from} must name an earlier speak step`);
+    }
     if (s?.do === "wait_agent" && !["listening", "speaking", "thinking"].includes(s.state)) errors.push(`${where}: bad state`);
   });
   if (errors.length) throw new Error(`scenario ${path} invalid: ${errors.join("; ")}`);

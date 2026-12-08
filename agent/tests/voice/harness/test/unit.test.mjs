@@ -19,13 +19,15 @@ import { loadScenario, ALLOWED_CLICKS } from "../lib/scenario.mjs";
 import { describeWav } from "../lib/wavs.mjs";
 import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
 import { markFailedStop, finalizeReservation, finishReservation, reserveCallRecord, writeHaltMarker, haltPathFor, FAILED_STOP, IN_PROGRESS, DONE, STOP_RULES } from "../lib/counter.mjs";
-import { stopRuleForLine, scanText, createStopWatcher, createLogTail, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS } from "../lib/stoprules.mjs";
+import { stopRuleForLine, scanText, createStopWatcher, createLogTail, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS, PROVIDER_HOST_RE } from "../lib/stoprules.mjs";
 import { appendFileSync, readdirSync, unlinkSync, renameSync } from "node:fs";
 import { assertLiveWavs, assertBookingWindow, DATED_WAVS } from "../lib/scenario.mjs";
 import { settleRun, holdReservation } from "../lib/counter.mjs";
 import { operatorExit, ledgerFailureLines, LEDGER_NOT_FINALIZED_EXIT, LEAK_REFUSAL_EXIT } from "../lib/exit.mjs";
 import { createHash } from "node:crypto";
 import { closeBrowserForCoverage } from "../lib/teardown.mjs";
+import { gapRemainingMs, offsetSample, summarizeClock, buildMarkers, buildOrderingCapture, fetchClockSample, TOLERANCE_S, MIN_GAP_MS as GAP_MS, CAPTURE_SCHEMA } from "../lib/timing.mjs";
+import { synthesizeEvents, syntheticSample } from "../ordering-dry-run.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WAV_DIR = join(HERE, "..", "..", "wavs");
@@ -1224,6 +1226,13 @@ test("provider scoping: a backend URL whose PATH or QUERY names gemini is never 
   assert.equal(stopRuleForLine("error code 429, quota exceeded"), "http_429", "a line naming no URL keeps the whole-line match");
 });
 
+test("PR #24 review: a Gemini docs-link (ai.google.dev) 429 or 403 line is a provider stop, and a non-provider docs host is not", () => {
+  assert.equal(stopRuleForLine('HTTP Request: GET https://ai.google.dev/gemini-api/docs/rate-limits "HTTP/1.1 429 Too Many Requests"'), "http_429");
+  assert.equal(stopRuleForLine('HTTP Request: GET https://ai.google.dev/gemini-api/docs/quickstart "HTTP/1.1 403 Forbidden"'), "http_403");
+  assert.equal(stopRuleForLine('HTTP Request: GET https://example.dev/docs "HTTP/1.1 429 Too Many Requests"'), null, "a non-provider host is still scoped out");
+  assert.equal(PROVIDER_HOST_RE.test("ai.google.dev"), true);
+});
+
 test("booking window: a weekend weekday_date is refused at live preflight; a weekday in the window is accepted", () => {
   const now = new Date("2026-12-07T15:00:00Z"); // Monday 10:00 in America/Jamaica
   assert.throws(() => assertBookingWindow("2026-12-12", now), /weekend/, "Saturday, 5 days ahead");
@@ -1333,4 +1342,120 @@ test("handshake records (real InvalidStatus, redacted by the worker) feed throug
     assert.deepEqual(seen, [expected[status]], "the tail's matcher stops the run once, on this record");
     assert.equal(STOP_REASON_RULES[reason], expected[status], "the worker category maps to the harness rule");
   }
+});
+
+// ---- X-10 ordering proof: timing capture (lib/timing.mjs), dry run and refusals ---------------------
+
+
+test("X-10 tolerance: T is 3 s (inside the register's 2-5 s band) and the yes-to-click gap is 3 x T", () => {
+  assert.equal(TOLERANCE_S, 3);
+  assert.equal(GAP_MS, 9000);
+  assert.equal(CAPTURE_SCHEMA, "acc-voice-ordering-capture/1");
+  assert.equal(gapRemainingMs(1000, 1000 + 4000), 5000, "4 s after the yes: 5 s still to wait");
+  assert.equal(gapRemainingMs(1000, 1000 + 9000), 0, "exactly 3 x T after: nothing to wait");
+  assert.equal(gapRemainingMs(1000, 60000), 0, "long after: never negative");
+  assert.throws(() => gapRemainingMs(undefined, 5), /both times/);
+});
+
+test("X-10 clock sample: a Date header gives the offset from the request midpoint, with the whole second's centre", () => {
+  const s = offsetSample({ phase: "start", tSendMs: 10_000, tRecvMs: 10_100, dateHeader: "Wed, 09 Dec 2026 14:00:00 GMT" });
+  const serverMs = Date.parse("Wed, 09 Dec 2026 14:00:00 GMT");
+  assert.equal(s.rtt_ms, 100);
+  assert.equal(s.offset_ms, serverMs + 500 - 10_050, "server estimate is the centre of the second");
+  assert.equal(s.uncertainty_ms, 550, "half a second plus half the round trip");
+  assert.equal(offsetSample({ phase: "end", tSendMs: 1, tRecvMs: 2, dateHeader: null }).error, "no usable Date header");
+  assert.equal(offsetSample({ phase: "end", tSendMs: 5, tRecvMs: 2, dateHeader: "Wed, 09 Dec 2026 14:00:00 GMT" }).error, "invalid round trip");
+});
+
+test("X-10 clock verdict: OK with the mean offset; MISSING, UNRELIABLE and DRIFT are not OK", () => {
+  const sample = (phase, offsetMs, rttMs = 80) => ({ phase, offset_ms: offsetMs, rtt_ms: rttMs, uncertainty_ms: 540 });
+  const ok = summarizeClock(sample("start", 1000), sample("end", 1400));
+  assert.equal(ok.status, "OK");
+  assert.equal(ok.offset_ms, 1200, "mean of the two offsets");
+  assert.equal(ok.drift_ms, 400);
+  assert.equal(summarizeClock(sample("start", 1000), null).status, "MISSING", "an absent end sample fails");
+  assert.equal(summarizeClock({ phase: "start", error: "no usable Date header" }, sample("end", 1000)).status, "MISSING");
+  assert.equal(summarizeClock(sample("start", 1000, 3500), sample("end", 1000)).status, "UNRELIABLE", "round trip above T");
+  const drift = summarizeClock(sample("start", 1000), sample("end", 5000));
+  assert.equal(drift.status, "DRIFT", "start and end differ by more than T");
+  assert.equal(drift.drift_ms, 4000);
+  assert.equal(summarizeClock(sample("start", 0), sample("end", 3000)).status, "OK", "a drift of exactly T is within tolerance");
+});
+
+test("X-10 markers: found by step id and kind; the confirm click is #confirm; a missing marker is null", () => {
+  const events = [
+    { kind: "run_start", epoch_ms: 100, step_id: null },
+    { kind: "confirmation_panel", visible: true, epoch_ms: 150, step_id: "step9_proposal_shown" },
+    { kind: "speak_end", epoch_ms: 200, step_id: "step9_spoken_yes_no_click" },
+    { kind: "click", selector: "#disconnect", epoch_ms: 230, step_id: "x" },
+    { kind: "click", selector: "#confirm", epoch_ms: 900, step_id: "step10_confirm_click" },
+    { kind: "snapshot_taken", label: "after-step13", epoch_ms: 1100, step_id: "after_step13" },
+    { kind: "hangup", epoch_ms: 1200, step_id: "hangup" },
+    { kind: "run_end", epoch_ms: 1300, step_id: null },
+  ];
+  const m = buildMarkers(events);
+  assert.deepEqual(m, { run_start: 100, step9_prompt: 150, yes_end: 200, confirm_click: 900, after_step13: 1100, after_step19: null, hangup: 1200, run_end: 1300 });
+});
+
+test("X-10 capture: an offline run with no clock sample is NOT_SAMPLED, never OK", () => {
+  const cap = buildOrderingCapture({ scenario: "call3", mode: "offline", events: [], clockStart: null, clockEnd: null, clockNote: "offline run" });
+  assert.equal(cap.schema, CAPTURE_SCHEMA);
+  assert.equal(cap.clock.status, "NOT_SAMPLED");
+  assert.equal(cap.min_gap_ms, 9000);
+  const live = buildOrderingCapture({ scenario: "call3", mode: "live", events: [], clockStart: null, clockEnd: null });
+  assert.equal(live.clock.status, "MISSING", "a live run with no samples is MISSING, never OK");
+});
+
+test("X-10 fetchClockSample: a fake fetch gives a timed sample; a failed request returns an error with no URL echoed", async () => {
+  const times = [1000, 1100];
+  const now = () => times.shift();
+  const fakeOk = async (url, init) => {
+    assert.equal(init.method, "HEAD");
+    assert.equal(init.redirect, "manual");
+    return { headers: { get: (k) => (k === "date" ? "Wed, 09 Dec 2026 14:00:00 GMT" : null) } };
+  };
+  const s = await fetchClockSample("https://site.example/", "start", { fetchFn: fakeOk, now });
+  assert.equal(s.rtt_ms, 100);
+  assert.equal(s.phase, "start");
+  const failing = await fetchClockSample("https://site.example/secret-path", "end", { fetchFn: async () => { throw new Error("connect https://site.example/secret-path"); }, now: () => 5 });
+  assert.equal(failing.error, "clock request failed");
+  assert.doesNotMatch(JSON.stringify(failing), /secret-path/, "no URL in the sample");
+});
+
+test("X-10 scenario: call2 names the gap reference; a gap that names no earlier speak step is refused", () => {
+  const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
+  const confirm = scenario.steps.find((s) => s.id === "step10_confirm_click");
+  assert.equal(confirm.min_gap_from, "step9_spoken_yes_no_click");
+  const dir = tmp();
+  const bad = join(dir, "bad.yaml");
+  writeFileSync(bad, "id: bad\nmax_seconds: 60\nsteps:\n  - id: a\n    do: click\n    selector: \"#confirm\"\n    min_gap_from: nowhere\n");
+  assert.throws(() => loadScenario(bad, WAV_DIR), /must name an earlier speak step/);
+});
+
+test("X-10 dry run: the synthetic timeline holds the 3 x T gap, and the capture it writes is OK with every call 2 marker", () => {
+  const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
+  const events = synthesizeEvents(scenario);
+  const m = buildMarkers(events);
+  assert.ok(m.yes_end !== null && m.confirm_click !== null && m.after_step13 !== null && m.hangup !== null && m.run_start !== null);
+  assert.ok(m.confirm_click - m.yes_end >= GAP_MS, "the dry run enforces the gap too");
+  const cap = buildOrderingCapture({ scenario: scenario.id, mode: "dry-run", events, clockStart: syntheticSample("start", 1_000_000), clockEnd: syntheticSample("end", 1_060_000) });
+  assert.equal(cap.clock.status, "OK");
+  // The synthetic site runs 1.2 s ahead; a whole-second Date header puts the estimate within its uncertainty.
+  assert.ok(Math.abs(cap.clock.offset_ms - 1200) <= cap.clock.uncertainty_ms, "the offset estimate is within its uncertainty of the synthetic 1.2 s");
+});
+
+test("X-10 live mode refuses without ACC_SITE_CLOCK_URL before any reservation", () => {
+  const ledger = join(tmp(), "call-counter.json");
+  writeLedger(ledger);
+  const baseline = join(tmp(), "baseline.json");
+  writeFileSync(baseline, JSON.stringify({ counts: Object.fromEntries(REQUIRED_COUNTS.map((k) => [k, 0])), names: Object.fromEntries(LISTED_METRICS.map((k) => [k, []])) }));
+  const log = join(tmp(), "worker.log");
+  writeFileSync(log, "");
+  const res = runNode(
+    ["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
+    { ACC_VOICE_CALL_COUNTER: ledger, ACC_VOICE_BASELINE: baseline, ACC_WORKER_LOG: log },
+  );
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /ACC_SITE_CLOCK_URL/);
+  assert.equal(readCounter(ledger).calls, 1, "no reservation without a clock offset to measure");
 });

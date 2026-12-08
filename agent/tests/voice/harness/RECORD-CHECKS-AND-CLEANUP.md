@@ -9,6 +9,16 @@ Synthetic data only. The demo site is `acc-demo` on the product host (ValKhana H
 Paths in this file are placeholders. Use the repository-relative script path and the run folders
 you choose; no workstation path is built into any tool (see README, "Live inputs").
 
+## Pre-call checklist (operator; read first)
+
+1. **The worker log is APPEND-ONLY for the whole run:** never rewritten, rotated, truncated or replaced while a
+   call runs; a new file for every run (README, "Pre-call checklist"). A same-file rewrite that keeps the
+   bytes already read is a documented limit: this rule is the control, not the watcher alone.
+2. The ledger is the one existing file; no `.lock` and no `.halt`.
+3. The Hub pre-run snapshot is taken within 30 minutes of the call (section 2.2, step 1).
+4. `ACC_SITE_CLOCK_URL` is set (ordering proof, section 2.3). The run refuses before any reservation without it.
+5. For calls 2 and 3 the post-hangup file is the `timeline` (section 2.2, step 2), not `snapshot`.
+
 ## 1. What the calls can create
 
 | Record | Created by | Call |
@@ -117,8 +127,9 @@ read-back env file; its values are never copied, printed or put in a chat):
 # 1. Pre-run baseline, immediately before a call (the harness refuses it if older than 30 minutes).
 python3 scripts/acceptance/acc_voice_records.py snapshot --label pre-run --out "$RUN/record-snapshots/pre-run.json" --env-file "<hub env>"
 
-# 2. Post-hangup, after the harness run and its 5 s wait.
-python3 scripts/acceptance/acc_voice_records.py snapshot --label post-hangup --out "$RUN/record-snapshots/post-hangup.json" --env-file "<hub env>"
+# 2. Post-hangup, after the harness run and its 5 s wait. Calls 2 and 3: use `timeline` (creation times for
+#    the ordering proof, section 2.3; same counts and names). Call 1 keeps `snapshot`.
+python3 scripts/acceptance/acc_voice_records.py timeline --label post-hangup --out "$RUN/record-snapshots/post-hangup.json" --env-file "<hub env>"
 
 # 3. Record checks for the call (attributed names from resolve-session).
 python3 scripts/acceptance/acc_voice_records.py check --run-dir "$RUN" --call call2 --expect "appointments=<APPT>" --expect "events=<EV>" --expect "call_logs=AI-CALL-<session>"
@@ -169,6 +180,30 @@ identity mismatch or a malformed timestamp is a FAIL with the error class only. 
 replace the owner's check of the spoken answers from the audio, or the G-2 gap for step 19. It shows
 only that no booking, ticket, confirmation, challenge or handoff grant was created or edited in the
 window, and that exactly one call log row exists.
+
+## 2.3 Ordering proof for calls 2 and 3 (council X-10, option a)
+
+The mid-call snapshots for calls 2 and 3 cannot run on the operator machine (the read-back key stays on the Hub).
+They are replaced by a post-call ordering proof. Full rules and limits: harness README, "Ordering proof".
+
+Run order for a call 2 or 3 run:
+
+1. Before the call: pre-run snapshot on the Hub (step 1 above). Start the harness. It writes
+   `ordering-capture.json` into the bundle (clock start and end samples; step timestamps).
+2. After the harness: copy the bundle to the Hub. `timeline --label post-hangup` (step 2 above).
+3. Run the proof, which needs no key, on any machine with the folder:
+   `python scripts/acceptance/acc_voice_records.py ordering --run-dir "$RUN" --call call2`
+   (or `call3`). It writes `records-ordering.json`. Only PASS counts.
+4. Keep `records-ordering.json`, `ordering-capture.json`, both snapshots and `records-check.json` in the bundle.
+
+Before any live call, the checker and the capture are dry-run without a site:
+`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` (20 cases, each must match
+its expected status) and `node ordering-dry-run.mjs scenarios\call2.yaml` (harness capture, no browser).
+
+Consequences to keep in view: a PASS needs the server anchor (`AI Confirmation.confirmed_at`), because a
+booking written inside the Confirm request is within the tolerance band of the click; without it the proof
+is INCONCLUSIVE and counts as FAIL. Reading Deleted Document needs the read-back user's read permission on
+that doctype (SEC-02d).
 
 ## 3. Expected checks the harness cannot make (listed so they are not assumed)
 
