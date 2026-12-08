@@ -464,8 +464,9 @@ python3 scripts/acceptance/acc_voice_records.py hub-snapshot --label post-cleanu
   until closed.
 - **No-video fallback (owner-approved, 2026-12-08).** Playwright video cannot mask the
   verification-code field, so calls record **no video**. Evidence is: per-track audio
-  (`audio/remote-track-N.webm`), masked screenshots (`shots/*.png`), transcript, event log,
-  deterministic record checks and the redacted verdict.
+  (`audio/remote-track-N.webm`, persisted before browser teardown even if a stop rule fires
+  during the call or post-hangup wait), masked screenshots (`shots/*.png`), transcript, event
+  log, deterministic record checks and the redacted verdict.
 
 ## 6. Owner decisions this file depends on
 
