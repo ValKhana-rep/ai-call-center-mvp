@@ -254,8 +254,8 @@ evidence; the Hub checks it.
    `records-ordering.json` and `records-check-call.json`. It exits 0 only for PASS; exit 4 is PASS without an attributed
    name and does not count.
 4. `ordering --run-dir <run> --call call2|call3 --run-id <id>` runs the proof alone (pure: no site, no key).
-5. `ordering-dry-run --out <folder>` runs 56 synthetic cases through `check-call --dry-run` (call 2: 36, call 3: 20; pass
-   and every fail mode, including the seven series-counter cases). Each must give its expected status and exit code.
+5. `ordering-dry-run --out <folder>` runs 63 synthetic cases through `check-call --dry-run` (call 2: 40, call 3: 23; pass
+   and every fail mode, including the ten series-counter cases). Each must give its expected status and exit code.
 
 **Clock (recomputed by the checker).** The checker rebuilds each sample's offset, round trip and uncertainty from the raw
 evidence: `t_send_ms`, `t_recv_ms` and `date_header`. It never reads the harness's own `offset_ms`. A Date header that is
@@ -274,7 +274,8 @@ are offset-corrected and must clear the band to count.
   hangup, run end); the capture, pre-run and post-hangup all carry the run id; the pre-run snapshot is not after the run
   started, and the post-hangup timeline is not before the hangup (beyond the band); pre-run before post-hangup.
 - Call 2: the gap is at least 9 s; exactly one anchor, with no harness-clock fallback (no anchor, or an unstamped
-  confirmed or consumed row in the window, FAILS); the anchor is consumed, has a consumed time and is consumed by an
+  confirmed or consumed row placed in the window by its creation, `consumed_at` or modification, FAILS, even beside a
+  valid anchor); the anchor is consumed, has a consumed time and is consumed by an
   operation of the same session that targets this Appointment; the anchor is after the spoken yes by more than the
   band; the anchor is not before the Confirm click beyond the band; step 13 is after the anchor; exactly one
   Appointment, one Event (linked by `calendar_event`) and one TP Call Log are created in the window; none is created

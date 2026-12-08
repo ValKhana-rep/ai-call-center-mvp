@@ -28,6 +28,7 @@ SYNTHETIC_OFFSET_MS = 1200  # the made-up site clock is 1.2 s ahead of the harne
 RUN_START = datetime(2026, 12, 9, 14, 0, 0, tzinfo=UTC)
 SITE_TZ = ZoneInfo(rec.SITE_TIMEZONE)
 RUN_ID = "dryrun-run-0001"
+QUERY_MS = 50  # the made-up duration of one counter query: the finish is this long after the start
 EXPECT: dict[str, list[str]] = {
     "call2": ["appointments=APMT-DemoPatient-0001", "events=EV00001", "call_logs=AI-CALL-1"],
     "call3": ["call_logs=AI-CALL-1"],
@@ -42,6 +43,10 @@ SERIES_MODES = (
     "series-pre-late",
     "series-post-early",
     "series-other-site",
+    # Round 5: the window edges in milliseconds, with no slack in the unsafe direction.
+    "series-pre-plus-2s",  # pre-run counter query finishes 2 s AFTER the window start
+    "series-post-minus-2s",  # post-hangup counter query starts 2 s BEFORE the window end
+    "series-post-between",  # post-hangup counter query starts after the hangup, before the timeline
 )
 CALL2_MODES = (
     "pass",
@@ -54,6 +59,7 @@ CALL2_MODES = (
     "anchor-in-band-harness",
     "anchor-missing",
     "anchor-unstamped",
+    "anchor-older-unstamped-consumed",  # a valid anchor plus an older row consumed in the window
     "confirmed-not-consumed",
     "operation-session-mismatch",
     "operation-target-mismatch",
@@ -102,7 +108,12 @@ def _site(moment: datetime) -> str:
 
 
 def _utc_iso(moment: datetime) -> str:
-    return moment.astimezone(UTC).isoformat(timespec="seconds")
+    return moment.astimezone(UTC).isoformat(timespec="milliseconds")
+
+
+def _from_ms(ms: int) -> datetime:
+    """Exact integer milliseconds since the epoch to an aware UTC datetime (no float rounding)."""
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=ms)
 
 
 def _harness(server_moment: datetime) -> int:
@@ -291,6 +302,21 @@ def build(
                     "consumed_by_operation": "OP-1" if consumed and status == "consumed" else None,
                 }
             )
+        if mode == "anchor-older-unstamped-consumed":
+            # An older row, created a day before the run, never stamped with confirmed_at, and
+            # consumed inside the window. It sits beside the valid anchor above (round 5, Sol).
+            records["AI Confirmation"].append(
+                {
+                    "name": "AIC-0000",
+                    "creation": _site(RUN_START - timedelta(days=1)),
+                    "modified": _site(anchor),
+                    "status": "consumed",
+                    "session": "SESS-0",
+                    "confirmed_at": None,
+                    "consumed_at": _site(anchor),
+                    "consumed_by_operation": "OP-1",
+                }
+            )
         records["AI Operation"].append(
             {
                 "name": "OP-1",
@@ -422,11 +448,16 @@ def build_series(
     if mode == "series-missing" or pre is None:
         return None, None
     run_id = "some-other-run" if mode == "series-run-id-mismatch" else RUN_ID
-    # The call's hangup on the server clock: the capture's harness marker plus the synthetic offset.
+    # The hangup and the window start on the server clock, in integer milliseconds: the capture's
+    # harness markers plus the synthetic offset, and the run start less the band (round 5).
     hangup_server: datetime | None = None
+    window_start_ms: int | None = None
     if capture is not None:
-        hangup_ms = float(capture["markers"]["hangup"]) + SYNTHETIC_OFFSET_MS
-        hangup_server = datetime.fromtimestamp(hangup_ms / 1000, tz=UTC)
+        hangup_server = _from_ms(int(capture["markers"]["hangup"]) + SYNTHETIC_OFFSET_MS)
+        band_ms = capture["clock"].get("band_ms")
+        if isinstance(band_ms, (int, float)):
+            run_start_ms = int(capture["markers"]["run_start"]) + SYNTHETIC_OFFSET_MS
+            window_start_ms = run_start_ms - round(band_ms)
     created: dict[str, int] = dict.fromkeys(rec.SERIES_KEYS, 0)
     counters_post: dict[str, int] = {}
     if post is not None:
@@ -435,33 +466,49 @@ def build_series(
         counters_post = {k: v for k, v in created.items() if v}
     if mode == "series-gap":
         counters_post[""] = counters_post.get("", 0) + 1
-    pre_taken = datetime.fromisoformat(pre["taken_at"])
-    if mode == "series-pre-late":
-        # One second before the hangup: after the run started, so it must not bracket the window.
-        pre_taken = hangup_server - timedelta(seconds=1) if hangup_server else pre_taken
+    # Each counter query runs for QUERY_MS: the pre-run one FINISHES at pre_finish, the post-hangup
+    # one STARTS at post_start. The window is [window start, window end]; the timeline's taken_at is
+    # the window end.
+    query_ms = timedelta(milliseconds=QUERY_MS)
+    pre_finish = datetime.fromisoformat(pre["taken_at"])
+    if mode == "series-pre-late" and hangup_server is not None:
+        # One second before the hangup: after the window start, so it fails the window check.
+        pre_finish = hangup_server - timedelta(seconds=1)
+    if mode == "series-pre-plus-2s" and window_start_ms is not None:
+        # Two seconds AFTER the window start: the unsafe direction, which must fail.
+        pre_finish = _from_ms(window_start_ms + 2000)
     series_pre = {
         "label": "pre-run",
         "run_id": run_id,
         "site": SITE,
         "keys": list(rec.SERIES_KEYS),
         "series": {},
-        "taken_at": _utc_iso(pre_taken),
+        "query_started_at": _utc_iso(pre_finish - query_ms),
+        "query_finished_at": _utc_iso(pre_finish),
     }
     if post is None:
         return series_pre, None
-    post_taken = datetime.fromisoformat(post["taken_at"])
+    window_end = datetime.fromisoformat(post["taken_at"])
+    post_start = window_end
     if mode == "series-stale":
-        post_taken += timedelta(seconds=600)
+        post_start = window_end + timedelta(seconds=600)
     if mode == "series-post-early" and hangup_server is not None:
-        # Twenty seconds before the hangup: beyond the band, so it does not bracket the call.
-        post_taken = hangup_server - timedelta(seconds=20)
+        # Twenty seconds before the hangup: the counter is read before the call ended.
+        post_start = hangup_server - timedelta(seconds=20)
+    if mode == "series-post-minus-2s":
+        # Two seconds BEFORE the window end: the unsafe direction, which must fail.
+        post_start = window_end - timedelta(seconds=2)
+    if mode == "series-post-between" and hangup_server is not None:
+        # After the hangup but before the timeline end: the counter misses the window's tail.
+        post_start = hangup_server + timedelta(seconds=10)
     series_post = {
         "label": "post-hangup",
         "run_id": run_id,
         "site": "other-site" if mode == "series-other-site" else SITE,
         "keys": list(rec.SERIES_KEYS),
         "series": counters_post,
-        "taken_at": _utc_iso(post_taken),
+        "query_started_at": _utc_iso(post_start),
+        "query_finished_at": _utc_iso(post_start + query_ms),
     }
     return series_pre, series_post
 

@@ -23,6 +23,17 @@ you choose; no workstation path is built into any tool (see README, "Live inputs
    the timeline and `check-call`; a snapshot or capture bound to another run fails.
 7. Calls 2 and 3 use **no mid-call snapshot**. Their record and ordering checks run after hangup from the pre-run
    snapshot and the post-hangup timeline only (section 2.3).
+8. **Site gate: the ingress serves the demo site (round 5; operator, before the first live call).** Every record check
+   compares site **labels** (`ACC_SITE`, written into each snapshot). A matching label does not prove that
+   `ACC_BASE_URL` reaches that site: the ingress-to-site mapping is operator-trusted (`scripts/acceptance/README.md`,
+   "Endpoint trust"). Before the call, on the Hub, run the two reads below and record both values and the date in the run
+   folder. Stop if they differ, or if the value also exists on another site behind the same host.
+   - (a) Bench side: `bench --site <site> mariadb` with `SELECT name FROM tabCompany WHERE name = '<demo company>';`
+     (one non-secret, site-unique name chosen for the demo site; it is not a credential).
+   - (b) Ingress side: the read-back key, through `ACC_BASE_URL` only (no other host), reads the same Company name with
+     `frappe.client.get_list` on `Company`, `fields=["name"]`, `filters` on that name.
+   No script runs this gate and no Hub call is added for it. A pass here is a label-and-endpoint proof only as far as
+   the operator's ingress is what it is documented to be.
 
 ## 1. What the calls can create
 
@@ -229,13 +240,18 @@ What the ordering proof checks (`acc_voice_records.py`, `evaluate_ordering`):
   and one TP Call Log are created in the window.
 - Call 3: nothing in Appointment, Event, AI Confirmation or AI Handoff Grant is created in the window; exactly one TP
   Call Log is created.
+- Call 2, unstamped rows (round 5): an AI Confirmation with no `confirmed_at` that is confirmed or consumed (or has a
+  `consumed_at`) and whose creation, `consumed_at` or modification falls in the window FAILS the call, even beside a valid
+  anchor. An older row consumed inside the window is therefore named, not ignored.
 - The rows new since the pre-run snapshot are exactly the rows created in the window (names compared, not only counts).
   No Deleted Document for a counted doctype is in the window. Malformed creation or confirmation times fail.
 - The pre-run snapshot is not after the run started, and the post-hangup timeline is not before the hangup (beyond the
-  band). The series counter snapshots (section 2.4) are bracketed the same way, and all four snapshots name one site.
+  band). The ordering window runs from the run start less the band to the end of the timeline. The series counter
+  queries are checked against that window in milliseconds (section 2.4). All four snapshots carry one site **label**
+  (a label match, not an endpoint check: pre-call gate 8).
 
 Before any live call, the checker and the capture are dry-run without a site:
-`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` (56 cases: 36 for call 2 and 20 for call 3; each case runs the real
+`python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` (63 cases: 40 for call 2 and 23 for call 3; each case runs the real
 `check-call` command and must match its expected status and exit code) and
 `node ordering-dry-run.mjs scenarios\call2.yaml` (harness capture, no browser).
 
@@ -248,7 +264,9 @@ Still required before a live call 2 or 3 (not solved by the checker; listed so t
   **Residual, not closed:** (i) a `delete_doc` permanent delete of the NEWEST HD Ticket or Event during the window rewinds
   its counter (Frappe reverts it), writes no Deleted Document row and so PASSES the counter check (section 2.4, residual;
   pinned by a test). The mitigation is that AI principals hold no delete permission (a claim to verify; a human delete in
-  the window is not covered). (ii) Hash, field and autoincrement doctypes (AI Confirmation, AI Handoff Grant, AI
+  the window is not covered). **Accepting this residual is an explicit OWNER decision.** Before it is accepted, two things
+  must be done: (1) verify at runtime, on the Hub, the effective delete permissions of every AI principal (the source
+  reading is not enough), and (2) account for any human delete in the window of the run. (ii) Hash, field and autoincrement doctypes (AI Confirmation, AI Handoff Grant, AI
   Verification Challenge, TP Call Log) have no counter; a permanent delete of one is caught only by a Deleted Document row.
 - **Deleted Document read permission.** Reading Deleted Document needs the read-back user's read permission on that
   doctype (SEC-02d). Without it the check fails closed.
@@ -283,7 +301,9 @@ shows which rows exist. If a created Appointment does not match its `""` row, st
 `SELECT name, current FROM tabSeries WHERE name IN ('', 'EV');` through `bench --site <site> mariadb --batch
 --skip-column-names` on stdin. There is no user SQL, no write, and no read-back key: the bench site's own database login
 is used. Output is never printed; a failure prints the error class only and writes no file. The file carries
-`label`, `run_id` (`ACC_VOICE_RUN_ID`), `site`, `keys`, `series` (key to current value) and `taken_at` (UTC).
+`label`, `run_id` (`ACC_VOICE_RUN_ID`), `site`, `keys`, `series` (key to current value), and `query_started_at` and
+`query_finished_at` (UTC, **milliseconds**): the start and finish of the counter query itself (round 5). The window
+check uses these two times, not a whole-second stamp.
 
 `check-call` (calls 2 and 3) now REQUIRES `record-snapshots/series-pre-run.json` and
 `record-snapshots/series-post-hangup.json`. For each key, `post current - pre current` must equal the number of names
@@ -293,9 +313,9 @@ or malformed files FAIL. A created name that does not match its doctype's series
 | Rule (in `records-check-call.json`, key `series`) | Fails when |
 |---|---|
 | series pre-run and post-hangup: present, bound to `ACC_VOICE_RUN_ID`, well formed | a file is missing (`file missing or unreadable`), its run id differs, or its counters are malformed |
-| series snapshots within 300 s of the pre-run snapshot and the timeline; pre-run before post-hangup | a file was taken earlier or later than its pair allows |
-| series snapshots bracket the call (server clock, beyond the band): pre-run not after the run started, post-hangup not before the hangup | a counter snapshot was taken after the run started, or before the hangup. This is what the 300 s rule cannot see. |
-| one site: both counter files, and both record snapshots, name the same site (`ACC_SITE`, the read-back site) | the counter files name different sites, or a record snapshot has no site (retake snapshots made before this change) |
+| series snapshots within 300 s of the pre-run snapshot and the timeline; pre-run query finishes before post-hangup query starts | a file was taken earlier or later than its pair allows |
+| series window (milliseconds, round 5): the pre-run counter query **finishes** at or before the window start (run start less the band); the post-hangup counter query **starts** at or after the window end (the timeline's `taken_at`) | a counter read 2 s after the window start, or 2 s before the window end, or after the hangup but before the timeline end. This is what the 300 s rule cannot see. No tolerance is added beyond the band already in the window start. |
+| site label match (round 5; a label check, not an endpoint check): both counter files, and both record snapshots, carry the same site label (`ACC_SITE`) | the labels differ, or a record snapshot has no site label (retake snapshots made before this change). It does not prove that `ACC_BASE_URL` serves the site: pre-call gate 8. |
 | created names follow the series pattern (Appointment `APMT-<name>-####`, HD Ticket digits, Event `EV#####`) | a name the counter could not have produced |
 | `counter ''` (Appointment, HD Ticket): delta equals the names it numbers | any gap (a number taken and not kept) or an unexplained number |
 | `counter 'EV'` (Event): delta equals the names it numbers | any gap |
@@ -329,20 +349,25 @@ Keep both series files in the bundle beside `records-check-call.json`. Only `che
 ### Dry run (no site, no network)
 
 `python scripts/acceptance/acc_voice_records.py ordering-dry-run --out <folder>` runs 56 synthetic cases through
-`check-call --dry-run`: 36 for call 2 and 20 for call 3. The pass case of each call must PASS; every other case must
-FAIL with exit 1. Seven series cases run for each call: `series-gap` adds one to the `''` counter (a number taken, no
+`check-call --dry-run`: 40 for call 2 and 23 for call 3. The pass case of each call must PASS; every other case must
+FAIL with exit 1. Ten series cases run for each call: `series-gap` adds one to the `''` counter (a number taken, no
 row) and FAILS on that counter rule alone; `series-missing` removes both series files and FAILS on `file missing or
 unreadable`; `series-stale` moves the post-hangup file 600 s away from the timeline; `series-run-id-mismatch` binds the
-files to another run; `series-pre-late` takes the pre-run counter one second before the hangup (passes the 300 s pairing,
-FAILS the bracket); `series-post-early` takes the post-hangup counter 20 s before the hangup (FAILS the bracket);
-`series-other-site` names another site in the post-hangup file (FAILS the site binding). Two call 2 cases pin the
-anchor: `anchor-missing` (no AI Confirmation) and `anchor-unstamped` (consumed, no `confirmed_at`) both FAIL, with no
-click fallback.
+files to another run; `series-pre-late` finishes the pre-run counter query one second before the hangup (passes the 300 s
+pairing, FAILS the window rule); `series-post-early` starts the post-hangup counter query 20 s before the hangup (FAILS
+the window rule); `series-other-site` names another site in the post-hangup file (FAILS the site label match);
+`series-pre-plus-2s` finishes the pre-run counter query 2 s AFTER the window start (FAILS, the unsafe direction);
+`series-post-minus-2s` starts the post-hangup counter query 2 s BEFORE the window end (FAILS);
+`series-post-between` starts it after the hangup but before the timeline end (FAILS). Call 2 cases pin the anchor:
+`anchor-missing` (no AI Confirmation) and `anchor-unstamped` (consumed, no `confirmed_at`) both FAIL, with no click
+fallback; `anchor-older-unstamped-consumed` adds an older row, consumed inside the window with no `confirmed_at`, beside a
+valid anchor, and FAILS (round 5).
 
 Tests: `tests/test_acceptance_voice_ordering.py` (run it with the repository's `uv run pytest`, or with the venv
 `python -m pytest tests/test_acceptance_voice_ordering.py`) covers the same fixtures, a created name outside its series
 pattern, the strict parser for `tabSeries` rows, the read-only SQL, a fail-closed `series-snapshot` with no file, the
-bracket and site rules, and the residual below (a PASS, pinned on purpose).
+window rules to the millisecond, the site label match, the fail-closed window parser, and the residual below (a PASS,
+pinned on purpose).
 
 ### Residual, stated
 

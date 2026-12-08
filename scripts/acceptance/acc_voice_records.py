@@ -1010,13 +1010,24 @@ def cmd_timeline(args: argparse.Namespace) -> int:
         "records": timeline["records"],
         "deleted_documents": timeline["deleted_documents"],
         "contact": "synthetic",
-        "taken_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        # Millisecond precision (round 5): the timeline end is the ordering window's end, and a
+        # whole-second truncation would move that edge the unsafe way for the series window check.
+        "taken_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
     }
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"timeline {args.label}: written")
     return EXIT_PASS
+
+
+def _touches_window(row: dict[str, Any], window_start: float, window_end: float) -> bool:
+    """True when the row's creation, consumed_at or modified time lies inside the window."""
+    for field in ("creation", "consumed_at", "modified"):
+        at = _site_or_none(row.get(field))
+        if at is not None and window_start <= at <= window_end:
+            return True
+    return False
 
 
 def evaluate_ordering(
@@ -1200,15 +1211,19 @@ def evaluate_ordering(
         in_window: list[dict[str, Any]] = []
         unstamped: list[dict[str, Any]] = []
         for r in recs.get("AI Confirmation", []):
-            if r.get("status") not in CONFIRMED_STATUSES:
+            if r.get("status") not in CONFIRMED_STATUSES and r.get("consumed_at") is None:
                 continue
             at = _site_or_none(r.get("confirmed_at"))
-            if at is not None and window_start <= at <= window_end:
+            if (
+                r.get("status") in CONFIRMED_STATUSES
+                and at is not None
+                and window_start <= at <= window_end
+            ):
                 in_window.append(r)
-            elif r.get("confirmed_at") is None:
-                created_at = _site_or_none(r.get("creation"))
-                if created_at is not None and window_start <= created_at <= window_end:
-                    unstamped.append(r)
+            elif r.get("confirmed_at") is None and _touches_window(r, window_start, window_end):
+                # Round 5 (Sol): an unstamped row is placed in the window by its creation, its
+                # consumed_at or its modification. An older row consumed inside the window is named.
+                unstamped.append(r)
         anchor_found = rule(
             "confirmation anchor: exactly one confirmed or consumed AI Confirmation in window, "
             "stamped with confirmed_at",
@@ -1356,9 +1371,9 @@ def evaluate_ordering(
             "status": status,
             "clock": summary,
             "anchor": method,
+            # The ordering window on the server clock for the series window check (evaluate_series):
+            # the start is the run start less the band, the end is the end of the timeline.
             "window": {"start_server_ms": window_start, "end_server_ms": window_end},
-            # The call window on the server clock, for the series bracket (evaluate_series).
-            "window_server_ms": {"run_start": run_start_s, "hangup": hangup_s, "band": band},
         }
     )
     return report
@@ -1473,6 +1488,7 @@ def cmd_series_snapshot(args: argparse.Namespace) -> int:
         print("series-snapshot: FAIL (run id: 1-140 letters, digits, dot, underscore, hyphen)")
         return EXIT_FAIL
     cmd = [args.bench, "--site", args.site, "mariadb", "--batch", "--skip-column-names"]
+    started_at = datetime.now(UTC)
     try:
         proc = subprocess.run(  # noqa: S603 - fixed argv list, no shell, read-only SELECT
             cmd,
@@ -1489,13 +1505,17 @@ def cmd_series_snapshot(args: argparse.Namespace) -> int:
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
         print(f"series-snapshot {args.label}: FAIL ({type(exc).__name__})")
         return EXIT_FAIL
+    finished_at = datetime.now(UTC)
+    # The counter query's own start and finish, in milliseconds (round 5). The window check compares
+    # the pre-run FINISH with the window start and the post-hangup START with the window end.
     data = {
         "label": args.label,
         "run_id": args.run_id,
         "site": args.site,
         "keys": list(SERIES_KEYS),
         "series": rows,
-        "taken_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "query_started_at": started_at.isoformat(timespec="milliseconds"),
+        "query_finished_at": finished_at.isoformat(timespec="milliseconds"),
     }
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1520,9 +1540,12 @@ def _series_problem(series: Any, label: str, expect_run_id: str | None) -> str |
     ):
         return "counter rows malformed"
     try:
-        utc_text_to_ms(series.get("taken_at"))
+        started = utc_text_to_ms(series.get("query_started_at"))
+        finished = utc_text_to_ms(series.get("query_finished_at"))
     except ValueError:
-        return "taken_at missing or malformed"
+        return "query times missing or malformed"
+    if started > finished:
+        return "query finished before it started"
     return None
 
 
@@ -1533,6 +1556,27 @@ def _gap_ms(a: Any, b: Any) -> float | None:
         return None
 
 
+def _series_window(window: object) -> tuple[float, float] | None:
+    """The ordering window (server ms) for the series check, or None. Fails closed: a missing,
+    non-dict, non-numeric or inverted bound gives None, and the series check then FAILS."""
+    if not isinstance(window, dict):
+        return None
+    start = _number(window.get("start_server_ms"))
+    end = _number(window.get("end_server_ms"))
+    if start is None or end is None or start > end:
+        return None
+    return start, end
+
+
+# Series window rules (round 5). Shared by the code and the tests: a change here is a change there.
+SERIES_PRE_WINDOW_RULE = (
+    "series pre-run query finished at or before the window start (series bracket, ms)"
+)
+SERIES_POST_WINDOW_RULE = (
+    "series post-hangup query started at or after the window end (series bracket, ms)"
+)
+
+
 def evaluate_series(
     series_pre: Any,
     series_post: Any,
@@ -1540,15 +1584,17 @@ def evaluate_series(
     post: Any,
     *,
     expect_run_id: str | None,
-    bracket: tuple[float, float, float] | None = None,
+    window: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """X-10 item 6: for each series key, post - pre must equal the in-window names that key numbers.
 
-    Missing, unbound, malformed, unbracketed or other-site series files FAIL. ``bracket`` is
-    (run start, hangup, band) on the server clock, from the ordering proof: the pre-run counter
-    must not be taken after the run started and the post-hangup counter not before the hangup,
-    each beyond the band. Without a bracket the window cannot be proved and the check FAILS.
-    Pure: no I/O.
+    Missing, unbound, malformed, unbracketed or other-site series files FAIL. ``window`` is
+    (window start, window end) on the server clock, from the ordering proof: the window start is
+    the run start less the band, and the window end is the end of the timeline (its taken_at). The
+    pre-run counter query must FINISH at or before the window start, and the post-hangup counter
+    query must START at or after the window end. Both edges are milliseconds with no tolerance
+    added, so the only slack is the band already inside the window start. Without a window the
+    window cannot be proved and the check FAILS. Pure: no I/O.
 
     KNOWN RESIDUAL (not a guarantee): Frappe's delete_doc reverts a counter when the deleted name is
     the last one it issued (revert_series_if_last), even for a permanent delete. A permanent
@@ -1577,44 +1623,49 @@ def evaluate_series(
     if not all(r["ok"] for r in rules):
         return {"status": "FAIL", "rules": rules}
 
-    # Site binding (round 4): both counter files name one site, and that site is the one the record
-    # readback used. A counter read from another site cannot be compared with these records.
+    # Site label match (round 5, renamed from "same read-back site"): both counter files carry one
+    # site label, and it is the label the record readback used. This compares labels recorded in the
+    # files. It does NOT check the HTTP endpoint: that ACC_BASE_URL is served by that site is the
+    # operator's pre-call gate (RECORD-CHECKS-AND-CLEANUP.md, pre-call item 8, and README "Endpoint
+    # trust"). A counter read from another site cannot be compared with these records.
     rule(
-        "series pre-run and post-hangup name the same site",
+        "site label match: the two counter files carry the same site label",
         series_pre.get("site") == series_post.get("site"),
     )
     sites = [series_pre.get("site"), series_post.get("site"), pre.get("site"), post.get("site")]
     rule(
-        "series files and record snapshots name the same read-back site",
+        "site label match: counter files and record snapshots carry the same site label",
         all(isinstance(s, str) and s for s in sites) and len(set(sites)) == 1,
-        "a snapshot carries no site" if any(s is None for s in sites) else "",
+        "a snapshot carries no site label" if any(s is None for s in sites) else "",
     )
 
-    # Bracket (round 4): the counter snapshots must bracket the call window, not just sit near the
-    # record snapshots (300 s, below). Same server-clock tolerance as the record snapshots.
-    if bracket is None:
+    # Window (round 5): the counter queries must cover the whole ordering window with no slack in
+    # the unsafe direction. The pre-run query must have FINISHED by the window start.
+    # The post-hangup query must have STARTED at or after the window end (the end of the
+    # timeline). Milliseconds: no whole-second truncation can move either edge.
+    if window is None:
         rule(
             "call window is known from the ordering proof (series bracket)",
             False,
             "ordering prerequisites failed",
         )
     else:
-        run_start_s, hangup_s, band = bracket
-        pre_series_ms = utc_text_to_ms(series_pre["taken_at"])
-        post_series_ms = utc_text_to_ms(series_post["taken_at"])
+        window_start, window_end = window
+        pre_finish_ms = utc_text_to_ms(series_pre["query_finished_at"])
+        post_start_ms = utc_text_to_ms(series_post["query_started_at"])
         rule(
-            "series pre-run is not after the run started (beyond the band)",
-            pre_series_ms - run_start_s <= band,
-            f"{round(pre_series_ms - run_start_s)} ms",
+            SERIES_PRE_WINDOW_RULE,
+            pre_finish_ms <= window_start,
+            f"finished {round(pre_finish_ms - window_start)} ms after the window start",
         )
         rule(
-            "series post-hangup is not before the hangup (beyond the band)",
-            hangup_s - post_series_ms <= band,
-            f"{round(hangup_s - post_series_ms)} ms",
+            SERIES_POST_WINDOW_RULE,
+            post_start_ms >= window_end,
+            f"started {round(window_end - post_start_ms)} ms before the window end",
         )
 
-    pre_gap = _gap_ms(series_pre["taken_at"], pre["taken_at"])
-    post_gap = _gap_ms(series_post["taken_at"], post["taken_at"])
+    pre_gap = _gap_ms(series_pre["query_finished_at"], pre["taken_at"])
+    post_gap = _gap_ms(series_post["query_started_at"], post["taken_at"])
     limit = SERIES_PAIR_MAX_GAP_S * 1000
     rule(
         f"series pre-run within {SERIES_PAIR_MAX_GAP_S} s of the pre-run snapshot, "
@@ -1623,8 +1674,9 @@ def evaluate_series(
         f"{round(pre_gap or 0)} ms, {round(post_gap or 0)} ms",
     )
     rule(
-        "series pre-run is taken before series post-hangup",
-        utc_text_to_ms(series_pre["taken_at"]) < utc_text_to_ms(series_post["taken_at"]),
+        "series pre-run query finishes before the series post-hangup query starts",
+        utc_text_to_ms(series_pre["query_finished_at"])
+        < utc_text_to_ms(series_post["query_started_at"]),
     )
 
     expected: dict[str, int] = dict.fromkeys(SERIES_KEYS, 0)
@@ -1721,12 +1773,13 @@ def evaluate_check_call(
             )
             results.append({"rule": f"{label} contact<=total appointments", "ok": consistent})
             fail = fail or not consistent
-    bracket: tuple[float, float, float] | None = None
-    window = ordering.get("window_server_ms")
-    if isinstance(window, dict):
-        bracket = (float(window["run_start"]), float(window["hangup"]), float(window["band"]))
     series = evaluate_series(
-        series_pre, series_post, pre, post, expect_run_id=expect_run_id, bracket=bracket
+        series_pre,
+        series_post,
+        pre,
+        post,
+        expect_run_id=expect_run_id,
+        window=_series_window(ordering.get("window")),
     )
     fail = fail or series["status"] != "PASS"
     status = "FAIL" if fail else ("PASS-UNATTRIBUTED" if unattributed else "PASS")
