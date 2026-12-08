@@ -23,7 +23,7 @@ The numbered files in `ai_call_center/seed/` are the **only** seed source. `ai_c
 | File | Content |
 |---|---|
 | `01_role.json` | Roles `AI Receptionist`, `AI Trusted Runtime` (no Desk access) and `AI Operations Manager` (MIS-02, Desk access) |
-| `02_user.json` | 4 synthetic staff users (`reception.staff`, `clinic.manager`, `agent.one`, `mis.mgr` @`example.test`), no passwords, `send_welcome_email = 0`, role `Sales User` so they stay System Users; plus `ai-receptionist@example.test` (role `AI Receptionist` only) and `ai-trusted-runtime@example.test` (role `AI Trusted Runtime` only), both Website Users seeded without API keys |; `mis.mgr` holds `AI Operations Manager` only (the MIS/Nod read-check principal; split from `clinic.manager` on 2026-12-08, which keeps `Sales User` only) (fresh sites only: an existing user is never modified)
+| `02_user.json` | 4 synthetic System Users @`example.test`, no passwords, `send_welcome_email = 0`: `reception.staff`, `clinic.manager` and `agent.one` with role `Sales User`, and `mis.mgr` with `AI Operations Manager` only (the MIS/Nod read-check principal; split from `clinic.manager` on 2026-12-08, which keeps `Sales User` only). Also `ai-receptionist@example.test` (role `AI Receptionist` only) and `ai-trusted-runtime@example.test` (role `AI Trusted Runtime` only), both Website Users seeded without API keys. Fresh sites only: an existing user is never modified. |
 | `03_appointment_booking_settings.json` | Mon–Fri 09:00–17:00, 30-min slots, 14 days advance, one agent (`agent.one@example.test`) → capacity 1 per slot |
 | `04_customer.json` | 3 synthetic Demo Clinic customers |
 | `05_contact.json` | 4 synthetic contacts (`example.test` emails, `555-01xx` numbers) linked to the customers |

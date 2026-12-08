@@ -30,6 +30,10 @@ STAFF = (
     "agent.one@example.test",
     "mis.mgr@example.test",
 )
+SEED_SPLIT_ROLES = {
+    "clinic.manager@example.test": ["Sales User"],
+    "mis.mgr@example.test": ["AI Operations Manager"],
+}
 SERVICE_USER = "ai-receptionist@example.test"
 AUTOMATION_USER = "ai-automation@example.test"
 # "fnd02" covers the committing FND-02 tests (apps/ai_call_center/ai_call_center/tests/support.py).
@@ -135,6 +139,19 @@ def check_seed() -> None:
     for email in STAFF:
         user_type = frappe.db.get_value("User", email, "user_type")
         ensure(user_type == "System User", (email, user_type))
+    # Seed split (2026-12-08): clinic.manager keeps Sales User only; mis.mgr holds AI Operations
+    # Manager only and has no seeded API key.
+    for email, expected in SEED_SPLIT_ROLES.items():
+        roles = sorted(
+            frappe.get_all(
+                "Has Role", filters={"parent": email, "parenttype": "User"}, pluck="role"
+            )
+        )
+        ensure(roles == expected, f"{email} roles: {roles}")
+    ensure(
+        not frappe.db.get_value("User", "mis.mgr@example.test", "api_key"),
+        "mis.mgr@example.test must not have a seeded API key",
+    )
     service_roles = frappe.get_all(
         "Has Role", filters={"parent": SERVICE_USER, "parenttype": "User"}, pluck="role"
     )
