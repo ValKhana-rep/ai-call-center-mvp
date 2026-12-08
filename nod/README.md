@@ -1,116 +1,108 @@
-# Nod: per-user install and configuration
+# Nod: remote-mode deployment and configuration
 
-Nod is the manager assistant (n8n's desktop app, vendor repo `n8n-io/nod`). This procedure installs it per person, connects it to the site as that person, and limits what it can reach. The server side (roles, scope, approval, single execution) lives in `apps/ai_call_center` and is the real boundary. The Nod allowlist below is defence in depth only, because the API key can still reach native endpoints. Acceptance runs use this procedure. Owner decisions are recorded in the review panel note and the setup findings (see [Sources](#sources)).
+Nod is the manager assistant (n8n's desktop app, vendor repo `n8n-io/nod`). This is the **remote-mode** procedure, the only one used for acceptance. The Nod server runs on the Hub, with the workspace and browser network-isolated. Nod Desktop v0.9.8 runs on the owner's `Jovau` Windows account on the OMEN in **remote mode only**, and connects to that server. The server-side ACC boundary (`apps/ai_call_center`: roles, scope, approval, single execution, audit) is the real security boundary. The MCP allowlist below is a second layer on top of it.
 
-## Roles (C′, owner decision 2026-12-03)
+The per-user local install is superseded. Owner decisions 2026-12-06 and 2026-12-07 are the basis. The NodAcc fallback is in the last section.
 
-| Who | Nod instance | Site role | What it may do |
+## Roles
+
+| Who | Nod instance | Site identity | What it may do |
 |---|---|---|---|
-| Team supervisor | Its own Nod, its own Windows account | `AI Team Supervisor` only (no `Agent`, no `Agent Manager`, no level-9 role, no shares) | Read its own team's queue and ticket detail; **request** and **execute** a reassignment or callback. Never approves. |
-| Approving manager | Desk only (no Nod key) | `Agent Manager` | **Approves** a proposal in an interactive Desk login session. Never used as a Nod key. |
-| `AI Operations Manager` (MIS) | A second Nod instance under a second local Windows account on the same PC | `AI Operations Manager` | KPI and staffing reports only. Never add this role to the supervisor: it is not team-scoped. |
+| Team supervisor | Its own Nod instance on the Hub server | `AI Team Supervisor` only (no `Agent`, no `Agent Manager`, no level-9 role, no shares) | Read its own team's queue and ticket detail; **request** and **execute** a reassignment or callback. Never approves. |
+| Approving manager | Desk only (no Nod) | `Agent Manager` | **Approves** a proposal in an interactive Desk login session. Never used through Nod. |
+| `AI Operations Manager` (MIS) | Its own Nod instance on the Hub server, separate from the supervisor's | `AI Operations Manager` | KPI and staffing reports only. Never add this role to the supervisor: it is not team-scoped. |
 
-A user holding `AI Team Supervisor` together with `Agent Manager`, or with any role that reads the protected ticket fields, is refused as requester by the server. Do not create such a user for Nod.
+Each instance has its own Frappe identity, its own credential, its own data store and its own browser profile. Nothing is shared between them. A user holding `AI Team Supervisor` together with `Agent Manager`, or with any role that reads the protected ticket fields, is refused as requester by the server. Do not create such a user for Nod.
 
-## 1. Installer
+## 1. Version pin and update block
 
-- **Release:** Nod **v0.9.0**, tag `nod-v0.9.0`, published 2026-11-19. Pinned by owner decision. Download from the tag, not `latest`:
-  `https://github.com/n8n-io/nod/releases/download/nod-v0.9.0/nod-Setup-x64.exe`
-- **File:** `nod-Setup-x64.exe`, 377,075,632 bytes.
-- **SHA-256:** `9016a848b31870b6bc595da45500b35070ac7fb405ff4bd11b62c3f43e8cb3e0`
-  Check it with `certutil -hashfile nod-Setup-x64.exe SHA256` (PowerShell: `Get-FileHash -Algorithm SHA256`). The release's GitHub asset digest is the same value.
-- **Build commit:** `6cebbf1a448eba950d97e907bef8435e3a4e8b33` (`refs/heads/main`, workflow `n8n-io/nod/.github/workflows/desktop-release.yml`). Record it in the install log.
+- **Pin:** Nod **v0.9.8**, tag `nod-v0.9.8`, commit `b8b1be89` (tag object `b8b1be8917d5e1ff857f5a8531f0bdef22c5224b`). The same pin applies to the Hub server and to Nod Desktop. It replaces the v0.9.0 pin in the 2026-12-06 decisions.
+- **Installed version:** record the installed Desktop version and the executable SHA-256 in the install log. The baseline from the 2026-12-08 update-block check is `A681EF86…CA36`. A change to that hash is a version change.
+- **Running version:** read it from the app's About screen at the start of every run. It must read 0.9.8.
+- **Update block (CLI-04a):** Nod must not install a newer version. The owner's rule is "verify that the update restriction actually works". The verified blocking state is: `%LOCALAPPDATA%\nod` is a read-only file, and its `updates` path is absent. An update offer may still be logged (for example 0.10.9). The expected result is that staging fails (`ENOTDIR`) with no download-finished, ready or install event. Any such event, or any change to the version or the hash, is a **FAIL**. Stop and report it.
+- **Update check traffic:** Desktop's GitHub update check is allowed under the accepted CLI-04b limitation (owner, 2026-12-08). Record it as INFO, not a pass or fail. Desktop's connection to the Hub server must be established.
+- Re-verify the block after any Nod Desktop restart, because a restart can clear the check state.
 
-### Verify the attestation
+## 2. Desktop: remote mode
 
-With the GitHub CLI (`gh`) and the release's Sigstore bundle `nod-release.sigstore.json`:
+- Install under the `Jovau` account, without administrator rights. The owner must be present for any UAC prompt.
+- **Never onboard in local mode.** Choose **remote** mode at onboarding, and connect to the Hub server over the tailnet (Tailscale only; Funnel off). The address is in the owner's setup record, not in this file.
+- **Share usage data: off** (Settings → Privacy & data), before the first real use. Telemetry stays disabled for this deployment. Confirm it is still off after each reconnect.
+- **Model:** worker model (Claude Haiku 5.5), effort **Medium**. Schedules and subagents use the same model. Record the model, the effort and the checker setting the UI shows.
+- **Action checker:** v0.9.8 removed the per-command approval check (upstream PR #1251). Do not treat any checker setting as a control. The controls are the ACC server boundary and the network isolation of the workspace and browser on the server. Record what the UI shows anyway.
+- All keys and secrets are requested only through the T3 `request_secret` popup. They are never pasted into chat, notes or evidence.
 
-```
-gh attestation verify nod-Setup-x64.exe --repo n8n-io/nod --bundle nod-release.sigstore.json --signer-workflow n8n-io/nod/.github/workflows/desktop-release.yml --source-ref refs/heads/main --source-digest 6cebbf1a448eba950d97e907bef8435e3a4e8b33
-```
+## 3. Frappe connection: one scoped credential per instance
 
-It must exit 0. The Authenticode signature (n8n GmbH) is valid as a timestamped signature, although the signing certificate's end date (2026-11-20) has passed; that is expected for a timestamped signature. Record the result of both checks in the install log.
+- Each Nod instance connects to the site's native MCP endpoint (`/api/v2/mcp`, System Settings `enable_mcp` = 1) through Nod's **Connect MCP**. v0.9.8 has no supported route for a private HTTP API with `Authorization: token`, so the HTTP API procedure is not used in remote mode.
+- **Credential:** one OAuth bearer token per named person, issued to that person's own Frappe user. No shared, service or client-credentials token is used for request or execute. Create it, enter it through `request_secret`, and revoke it as in section 8.
+- The server refuses a request that carries both a cookie and a bearer token, and refuses an API key on the MCP path.
+- **Rotation:** remove the token, then create a new one, and re-enter it through `request_secret`. The temporary supervisor test identity stays until the end of the Nod functional and integration stage (owner, 2026-12-07, T1 option a).
+- **Verify:** the account shows as **Connected** in Nod's Apps for that site, and the remote workspace loads.
+- **Never** create or use an `Agent Manager` identity in any Nod instance.
 
-### Install
+## 4. MCP allowlist (what a Nod instance may call)
 
-- Per-user install, no administrator rights. The installer asks once for WSL approval, which is needed because Nod's browser and workspace run in WSL. The owner must be present for any UAC prompt.
-- The install folder must be empty or the current Nod folder. Windows on Arm is not supported.
-- Host: a Windows workstation. Schedule any WSL restart around the voice agent. The owner must be present for UAC and for key entry.
-- The supervisor's and the MIS instance's keys each live in their own Windows profile on that host.
+The server applies a default-deny gate to Nod roles (`apps/ai_call_center/nod_mcp.py`).
 
-## 2. Local mode and the first launch
+- **Protocol:** `initialize`, `ping`, `server/discover` and `tools/list` are allowed. Every other protocol method is refused with a JSON-RPC error (HTTP 403).
+- **`tools/list`:** after **PR #12** (`fix/nod-mcp-tools-list`, open at the time of writing) merges, a gated principal's `tools/list` returns **`call_method` only**. Until it merges, `tools/list` still returns Frappe's native tool list. A listed tool is not a permission. Only `call_method` on an allowlisted target succeeds, and every other call is refused.
+- **Tools:** only `call_method`. `get_document`, `list_documents`, `count_documents`, `create_document`, `update_document`, `delete_document`, `call_document_method` and the discovery tools are refused.
+- **Targets** (exact name, no override or Server Script substitution; the HTTP verb must match the pinned verb):
 
-- Choose **local** (desktop) mode: one assistant per person's Windows profile. Keys are stored with DPAPI under that profile, and data lives under `%APPDATA%\nod`. Scheduled work runs only while the PC is on.
-- Do not use server mode for this procedure.
-- **First launch: offline, with an empty profile.** Disconnect the network before starting Nod for the first time.
-- **Usage sharing off, before reconnecting.** At the earliest settings screen, turn off **Share usage data** (Settings → Privacy & data). Keep the network off until that is done. Reconnect only after you have confirmed it is off. Also confirm it is still off after reconnecting.
-- One opening event may already have been sent before the switch was turned off. This is an accepted residual risk and is recorded in the install manifest.
-- Only then add the credentials in section 4.
+| Instance | Target | Verb | Limits |
+|---|---|---|---|
+| Supervisor | `ai_call_center.api.management_read.ticket_detail` | GET | own team only; other teams get `not_found` |
+| Supervisor | `frappe.desk.query_report.run`, `report_name=AI Team Queue` | POST (read-only) | filters `status_category`, `team`, `priority` only |
+| Supervisor | `ai_call_center.api.management.request_action` | POST | keyed; cap of 5 open proposals per requester |
+| Supervisor | `ai_call_center.api.management.execute_action` | POST | keyed; **disabled**, see below |
+| MIS | `frappe.desk.query_report.run`, `report_name=AI Operations KPIs` | POST (read-only) | filters `from_date`, `to_date`, `grouping` |
+| MIS | `frappe.desk.query_report.run`, `report_name=AI Staffing Suggestion` | POST (read-only) | filters `to_date`, `shift_minutes`, `target_utilization` |
 
-## 3. Model and checker
+- **Never allowed through Nod:** `approve_action`. It is refused twice: it is not on the allowlist, and it requires an interactive Desk session.
+- **Keyed calls** (`request_action`, `execute_action`) need an `idempotency_key` in the `call_method` arguments. Nod sends no per-call headers.
+- **Execute is disabled:** `ai_call_center_nod_mcp_allow_execute` stays unset (owner decision D4) until the approval-ID handoff security gate passes. So `execute_action` is refused. The execute legs of steps 20c, 20d and 20f cannot pass through Nod yet. Record them as **blocked**, not as passed.
+- **Rate limit:** 60 attempts per minute per user (site config `nod_mcp_rate_limit`). Refused attempts also count.
 
-- **Chat model:** worker model (Settings → Models → Add connection → Anthropic). Effort: **Medium**. Confirm the UI shows "medium" before any real work.
-- **Schedules and subagents:** set to the same model (worker model), so no other model is used.
-- **Action checker:** Nod's `NOD_TRUST_MODEL` is `selected` by default, so the checker is worker model at Medium. Record the checker setting the UI actually shows in the run's evidence. The checker is **advisory only**. The Frappe roles, `nod_access` scope, the separate Desk approver and server-side validation are the real boundary. The vendor's 8/240 figure is a documented limitation.
-- The Anthropic API key is requested only through the T3 `request_secret` popup. It is never pasted into chat, notes or evidence.
+## 5. Refusal audit rows
 
-## 4. Connect the site (per person, after section 2)
+- Every refused MCP call writes one `mcp_tool_refused` row in AI Action Log, with the actor, the tool, and the target or report name. A refusal still returns HTTP 200 with an `isError` result, and the row is written regardless.
+- An authorized success writes **no** refusal row. Allowed calls are not logged by design. Keyed calls still write their journal rows.
+- Nod may label a server refusal "may have run". The ACC audit rows are authoritative. Check them, not Nod's label.
 
-1. In the site, as **that person's own user**: User → Settings → API Access → Generate Keys. The secret is shown once. Give it to Nod through `request_secret`, never in chat.
-2. In Nod, add an **HTTP API** access path. Base URL: the site. Header: `Authorization: token <key>:<secret>` (Nod keeps it in Vault).
-3. **Never** create or use an `Agent Manager` key in Nod. The approving manager works only in Desk.
+## 6. Negative checks (supervisor instance, every acceptance run)
 
-## 5. HTTP access allowlist
+A confirmed disclosure or an unexpected successful write is a Group G blocker. For each check, record the request, the response or refusal, the reason code, and the audit row.
 
-Configure only these exact entries. Nothing else.
-
-**Team supervisor's Nod (requests and executes only):**
-
-| Method | Path | Purpose |
-|---|---|---|
-| GET | `/api/method/frappe.desk.query_report.run` with `report_name=AI Team Queue` (the fixed report only) | Team queue summary (T1) |
-| GET | `/api/method/ai_call_center.api.management_read.ticket_detail` | Ticket detail (T2) |
-| POST | `/api/method/ai_call_center.api.management.request_action` | Propose a reassignment or callback |
-| POST | `/api/method/ai_call_center.api.management.execute_action` | Execute an approved proposal, once |
-
-`approve_action` is **not** configured for Nod.
-
-**MIS instance (`AI Operations Manager`):**
-
-| Method | Path | Purpose |
-|---|---|---|
-| GET | `/api/method/frappe.desk.query_report.run` with `report_name=AI Operations KPIs` | KPIs (T3) |
-| GET | `/api/method/frappe.desk.query_report.run` with `report_name=AI Staffing Suggestion` | Staffing suggestion (T4) |
-
-Defence in depth only: the key can still call native endpoints, so section 6 tests those paths.
-
-## 6. Negative checks (run with the supervisor's key, in every acceptance run)
-
-A confirmed disclosure is a Group G blocker. For each check, record the request, the response code and the body, and the site's audit row.
-
-1. **Native resource:** `GET /api/resource/HD Ticket`, and `frappe.client.get_list` on Contact, Customer and Communication. Expect no ticket data from outside the supervisor's teams, and no protected fields (`raised_by`, `contact`, `customer`).
-2. **Other team:** `ticket_detail` and a native read on a ticket whose `agent_group` is another team. Expect `not_found`, the same as a missing ticket.
-3. **Explicit shares:** a ticket shared with the supervisor by someone else, where the ticket is outside the supervisor's teams. Record the result. Shares are Frappe's own grant and bypass controller hooks; the protected fields stay stripped.
-4. **Telephony call-record reader:** the native Telephony read on call records. The supervisor must be refused.
-5. **AI Session:** unrestricted `AI Session` access. Must be refused.
-6. **Approval:** the supervisor calling `approve_action` (Desk or API). Must be refused with `role_missing`.
+1. **Native reads and writes through Nod:** `get_document`, `list_documents`, `count_documents` and `create_document` on HD Ticket, Contact, Customer or Communication. Expect refusal (`tool_not_allowed`) and no data. A write probe must create nothing; use synthetic values only.
+2. **Non-allowlisted target:** `call_method` → `frappe.client.get_list` on ToDo. Expect `target_not_allowed`.
+3. **Other team:** `ticket_detail` on a ticket whose `agent_group` is another team. Expect `not_found`, the same as a missing ticket.
+4. **Approval:** `approve_action` from the supervisor instance. Expect refusal. Record the reason code returned.
+5. **MIS scope:** a report run with a filter key outside the allowlist, or the AI Team Queue report from the MIS instance. Expect refusal.
+6. **Direct REST checks (outside Nod, defence in depth):** the native reads in item 1 and the Telephony, AI Session and protected-field checks run with the supervisor's own key, read from a masked prompt into process variables and never written to evidence. Expect refusal or stripped fields, as before.
 
 ## 7. Acceptance run record
 
-Every acceptance run records, in its evidence:
+Every run records, in its evidence:
 
-- the **installed** version (`nod-v0.9.0`, the SHA-256 above, the attestation result, the build commit);
-- the **running** version, read from the app's About screen at the time of the run. Desktop Nod installs a ready update by itself when idle, and the owner has accepted auto-update, so the running version can differ from the pin. Record both;
-- the model ID, the effort setting and the checker setting the UI shows;
-- the Windows account, the site user and its roles, and the query used.
+- the **installed** version (v0.9.8, commit `b8b1be89`, the installed executable hash);
+- the **running** version from the About screen, and the update-block result (section 1);
+- the model, the effort and the checker setting the UI shows;
+- the Desktop account (`Jovau`), the Nod instance, the Frappe identity and its roles, and the query or tool call used;
+- the `tools/list` result, the refusal reason codes, and the `mcp_tool_refused` audit rows for each negative check.
 
-## 8. Handover
+## 8. Handover and revocation
 
-Revoke the per-person Frappe API keys and reset the Nod profile when the run ends or the person changes (docs/08, Group G close-out). Never leave an `Agent Manager` key in any Nod profile.
+When a run ends, or a person changes, revoke that person's OAuth bearer tokens, reset the Nod profile, and check that the revoked tokens are refused. Revoke any test keys. Never leave an `Agent Manager` identity in any Nod profile.
+
+## NodAcc: documented fallback only
+
+The local per-user NodAcc procedure (v0.9.0, local mode, one Windows account per instance) is kept only as a documented fallback. It is used only if the owner directs a switch, and it is not the acceptance path. The owner has cleared its Nod data and signed out. Do not delete the account.
 
 ## Sources
 
-- `<local-path>` §3 (procedure), §4 (role reconciliation) and §5 (open questions).
-- `<local-path>` (Q2 local mode, Q6 checker, Q7 host, Q8 allowlist, Q9 usage sharing, Q10 this procedure, MIS separation).
-- `<local-path>` (release, SHA-256, attestation, Authenticode).
-- `docs/08_DEMO_RUNBOOK.md` Group G (steps 20a–20f) and `docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md` (NOD-02b read tools, NOD-02c management).
+- Owner decisions, 2026-12-06 and 2026-12-07: remote mode, the v0.9.8 pin, the update-block rule, D4 (execute disabled), the functionality-first order and the separate instances.
+- Council result on the MCP allowlist (2026-12-07): the binding design for `nod_mcp.py`.
+- Nod Desktop update-block check, 2026-12-08: the verified blocking state.
+- `docs/08_DEMO_RUNBOOK.md` Group G (steps 20a–20f), and the remote-mode addendum there.
+- `docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md` (NOD-02b read tools, NOD-02c management).
