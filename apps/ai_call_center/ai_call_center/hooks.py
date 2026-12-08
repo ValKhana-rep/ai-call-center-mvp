@@ -57,7 +57,8 @@ before_request = [
 # `/api/method/login` only; a successful one can create a session before a hook's 403 (the seeded user has no password).
 # The upload guard's static v2 route (upload_guard.refuse_v2_static_upload_route) runs here, after Frappe has authenticated
 # the request: POST /api/v2/method/upload_file bypasses the override map, so this is the one route the override wrappers
-# do not cover (not before_request, which runs earlier). Every other upload-route check is in an override wrapper.
+# do not cover (not before_request, which runs earlier). A request with a truthy legacy cmd is skipped there (Frappe
+# dispatches it to execute_cmd, which applies the override). Every other upload-route check is in an override wrapper.
 auth_hooks = [
 	"ai_call_center.boundary.enforce",
 	"ai_call_center.api.automation.confine_principal",
@@ -75,7 +76,10 @@ notification_config = "ai_call_center.desk_guard.get_notification_config"
 # Setup wizard guard (Frappe upstream gap, docs/12 §1.11): the setup wizard's whitelisted writers and the signup
 # reader are refused for every session user except Administrator, on every transport. Upstream Telephony's
 # Twilio application list is refused for every session user except System Manager and Administrator (upstream_guard).
-# Must equal ai_call_center.setup_guard.GUARDED + upstream_guard.GUARDED_UPSTREAM (asserted by the test suite).
+# This map is the composition of every override (the test suite asserts it): the setup wizard and upstream guards
+# (setup_guard.GUARDED, upstream_guard.GUARDED_UPSTREAM, keyed by their native paths), the upload route and Helpdesk's
+# bulk_insert (upload_guard.OVERRIDE_KEYS and BULK_INSERT_KEY, §1.11), the Desk metadata guards (desk_guard.GUARDED) and
+# the SEC-02d User Permission wrappers (staff_sessions.WRAPPED). A new entry needs its guard module's table updated too.
 override_whitelisted_methods = {
 	"frappe.desk.page.setup_wizard.setup_wizard.setup_complete": (
 		"ai_call_center.setup_guard.setup_complete"

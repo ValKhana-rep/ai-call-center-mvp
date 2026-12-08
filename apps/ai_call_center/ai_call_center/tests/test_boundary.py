@@ -719,8 +719,10 @@ class TestRouteAliases(BoundaryTestCase):
 			**staff_sessions.WRAPPED,
 			**setup_guard.GUARDED,
 			**upstream_guard.GUARDED_UPSTREAM,
-			# The upload route's override, on both dispatch names (upload_guard.OVERRIDE_KEYS).
+			# The upload route's override on every dispatch name (upload_guard.OVERRIDE_KEYS), and Helpdesk's bulk_insert,
+			# which calls the upload handler in-process (upload_guard.BULK_INSERT_KEY).
 			**dict.fromkeys(upload_guard.OVERRIDE_KEYS, upload_guard.OVERRIDE_TARGET),
+			upload_guard.BULK_INSERT_KEY: upload_guard.BULK_INSERT_TARGET,
 		}
 		guards = set(wrapped.values()) | upstream_guard.DOCTYPE_METHOD_GUARDS
 		self.assertEqual(

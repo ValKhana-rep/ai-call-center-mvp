@@ -23,16 +23,24 @@ from typing import Any
 from unittest.mock import patch
 
 import frappe
+from frappe.desk.form import assign_to
 from frappe.desk.page.setup_wizard import setup_wizard
 from telephony.twilio import api as telephony_twilio_api
 
 from ai_call_center import boundary, hooks, setup_guard, upload_guard, upstream_guard
-from ai_call_center.tests.support import error_type, http
+from ai_call_center.tests.support import error_type, http, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 from ai_call_center.tests.test_nod_mcp_allowlist import NodMcpCase, call_method
 from ai_call_center.tests.test_setup_wizard_guard import ACCEPT, returned
 
 SETUP_WIZARD = setup_wizard.__name__
+# Desk metadata natives behind desk_guard overrides: the upload handler would run them unguarded (they read the request's
+# form, ``frappe.local.form_dict``), so the upload routes refuse them outright, for every caller.
+ASSIGN_ADD = "frappe.desk.form.assign_to.add"
+ASSIGN_MULTIPLE = "frappe.desk.form.assign_to.add_multiple"
+DESK_ALIAS_MODULE = (
+	"ai_call_center.tests.upload_guard_desk_alias"  # holds a re-export of the native assign_to.add
+)
 SETUP_NAMES = ("setup_complete", "initialize_system_settings_and_user", "load_messages", "load_user_details")
 FETCH = "telephony.twilio.api.fetch_applications"
 FETCH_WRAPPER = "ai_call_center.upstream_guard.fetch_applications"
@@ -48,8 +56,9 @@ BULK_INSERT = (
 REEXPORT_MODULES = ("frappe.handler", "frappe.api.v2")
 V2_STATIC = "/api/v2/method/upload_file"
 ALIAS_MODULE = "ai_call_center.tests.upload_guard_alias_probe"
-# Outside ai_call_center: boundary.classify does not treat it as an AI endpoint (a plain stand-in for a method field).
-PROBE_MODULE = "upload_guard_text_probe"
+# Under the installed ``frappe`` app, so ``frappe.get_attr`` resolves it (from sys.modules), and outside ``ai_call_center``,
+# so boundary.classify does not treat a call of it as an AI endpoint (a plain stand-in for a method field).
+PROBE_MODULE = "frappe.upload_guard_text_probe"
 BULK_KEY = "helpdesk.extends.data_import.bulk_insert"
 BULK_INSERT_V2 = "/api/v2/method/helpdesk.extends.data_import.bulk_insert"
 
@@ -71,17 +80,17 @@ def standin(native: str, calls: list[str]) -> Callable[[], dict[str, str]]:
 	return fn
 
 
-def module_level_reexports(path: Path) -> list[str]:
-	"""Names bound at module level to the native upload handler: ``from frappe.handler|frappe.api.v2 import upload_file``
-	(``as`` alias honoured) and ``name = <module>.upload_file``. Function-local imports bind no module attribute, so
-	they are not re-exports (frappe's own tests import the handler inside test methods)."""
+def module_level_reexports(path: Path, modules: tuple[str, ...], name: str) -> list[str]:
+	"""Names bound at module level to the native function ``name``: ``from <modules> import name`` (``as`` alias honoured)
+	and ``alias = <module>.name``. Function-local imports bind no module attribute, so they are not re-exports (frappe's
+	own tests import the handler inside test methods)."""
 	tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 	bound: list[str] = []
 	for node in tree.body:
-		if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in REEXPORT_MODULES:
-			bound += [alias.asname or alias.name for alias in node.names if alias.name == "upload_file"]
+		if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in modules:
+			bound += [alias.asname or alias.name for alias in node.names if alias.name == name]
 		elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute):
-			if node.value.attr == "upload_file":
+			if node.value.attr == name:
 				bound += [t.id for t in node.targets if isinstance(t, ast.Name)]
 	return bound
 
@@ -93,18 +102,21 @@ def module_name(path: Path, package: Path) -> str:
 	return ".".join(parts)
 
 
-def installed_app_reexports() -> set[str]:
+def installed_app_reexports(
+	modules: tuple[str, ...] = REEXPORT_MODULES, name: str = "upload_file"
+) -> set[str]:
 	"""Every dotted name, across the installed apps' Python packages, that is a module-level re-export of the native
-	handler (the static scan: a module need not be loaded for its re-export to be found). No module is skipped; the
-	guard's own module is scanned too, and it binds no re-export (the native handler is held in a closure)."""
+	function ``name`` imported from ``modules`` (the static scan: a module need not be loaded for its re-export to be
+	found). No module is skipped; the guard's own module is scanned too, and it binds no re-export (both natives are held
+	in closures)."""
 	found: set[str] = set()
 	for app in frappe.get_installed_apps():
 		package = Path(frappe.get_app_path(app))
 		for path in package.rglob("*.py"):
-			if "upload_file" not in path.read_text(encoding="utf-8", errors="replace"):
+			if name not in path.read_text(encoding="utf-8", errors="replace"):
 				continue
 			module = module_name(path, package)
-			found.update(f"{module}.{name}" for name in module_level_reexports(path))
+			found.update(f"{module}.{alias}" for alias in module_level_reexports(path, modules, name))
 	return found
 
 
@@ -198,7 +210,30 @@ class UploadGuardTest(BoundaryTestCase):
 	def tearDown(self) -> None:
 		sys.modules.pop(ALIAS_MODULE, None)
 		sys.modules.pop(PROBE_MODULE, None)
+		sys.modules.pop(DESK_ALIAS_MODULE, None)
 		super().tearDown()
+
+	def audit_log(self) -> str:
+		"""An ``AI Action Log`` row to name as the target of a Desk write (test_api inserts the same kind of row)."""
+		log = frappe.get_doc(
+			{
+				"doctype": "AI Action Log",
+				"actor": "Administrator",
+				"actor_type": "system",
+				"action": unique("upload_desk"),
+				"result_code": "ok",
+			}
+		).insert(ignore_permissions=True)
+		return str(log.name)
+
+	def desk_form(self, log: str, user: str) -> dict[str, str]:
+		"""The form ``assign_to.add`` reads from ``frappe.local.form_dict`` (no arguments are passed by the upload handler)."""
+		return {
+			"doctype": "AI Action Log",
+			"name": log,
+			"assign_to": json.dumps([user]),
+			"description": "upload route",
+		}
 
 	def assert_refused(self, label: Any, response: Any, calls: list[str]) -> None:
 		self.assertEqual(response.status, 403, (label, response.body))
@@ -458,29 +493,46 @@ class UploadGuardTest(BoundaryTestCase):
 		)
 
 	def test_every_module_attribute_naming_the_native_upload_handler_is_overridden(self) -> None:
-		"""Every module attribute, in any loaded module, that is the native upload handler is an override key, and no
-		ai_call_center module holds it: a dotted name that resolves to the native handler is a route to it, because
-		``frappe.get_attr`` (the upload handler's lookup) does not consult the override map. A new alias fails here until
-		it is added to OVERRIDE_KEYS. The guard's own module is scanned too."""
-		native = frappe.handler.upload_file
-		found: set[str] = set()
+		"""Every module attribute, in any loaded module, that is the native upload handler or the native Helpdesk
+		``bulk_insert`` is an override key, and no ai_call_center module holds either: a dotted name that resolves to a
+		native is a route to it, because ``frappe.get_attr`` (the upload handler's lookup) does not consult the override
+		map. A new alias fails here until it is added to OVERRIDE_KEYS (or BULK_INSERT_KEY). The guard's own module is
+		scanned too. This scans loaded modules only; the static scan below covers the installed apps' re-exports."""
+		from helpdesk.extends import data_import
+
+		natives = {
+			"upload_file": (
+				frappe.handler.upload_file,
+				(*upload_guard.OVERRIDE_KEYS,),
+				upload_guard.OVERRIDE_TARGET,
+			),
+			"bulk_insert": (
+				data_import.bulk_insert,
+				(upload_guard.BULK_INSERT_KEY,),
+				upload_guard.BULK_INSERT_TARGET,
+			),
+		}
+		found: dict[str, set[str]] = {label: set() for label in natives}
 		for module_name_, module in list(sys.modules.items()):
 			namespace = getattr(module, "__dict__", None)
 			if not isinstance(namespace, dict):
 				continue
 			for attr, value in list(namespace.items()):
-				if value is native:
-					found.add(f"{module_name_}.{attr}")
-		self.assertIn("frappe.handler.upload_file", found)
-		self.assertIn("frappe.api.v2.upload_file", found)
-		self.assertEqual(
-			sorted(d for d in found if d.startswith("ai_call_center.")),
-			[],
-			"an ai_call_center module holds the native",
-		)
-		for dotted in sorted(found):
-			self.assertIn(dotted, upload_guard.OVERRIDE_KEYS, dotted)
-			self.assertEqual(frappe.override_whitelisted_method(dotted), upload_guard.OVERRIDE_TARGET, dotted)
+				for label, (native, _keys, _target) in natives.items():
+					if value is native:
+						found[label].add(f"{module_name_}.{attr}")
+		self.assertIn("frappe.handler.upload_file", found["upload_file"])
+		self.assertIn("frappe.api.v2.upload_file", found["upload_file"])
+		self.assertIn(upload_guard.BULK_INSERT_KEY, found["bulk_insert"])  # the native's own module
+		for label, (_native, keys, target) in natives.items():
+			self.assertEqual(
+				sorted(d for d in found[label] if d.startswith("ai_call_center.")),
+				[],
+				f"an ai_call_center module holds the native {label}",
+			)
+			for dotted in sorted(found[label]):
+				self.assertIn(dotted, keys, dotted)
+				self.assertEqual(frappe.override_whitelisted_method(dotted), target, dotted)
 
 	def test_static_scan_pins_every_module_level_reexport_of_the_native_handler(self) -> None:
 		"""Every module-level re-export of ``frappe.handler.upload_file`` in an installed app is an override key, so a
@@ -492,6 +544,19 @@ class UploadGuardTest(BoundaryTestCase):
 		for dotted in sorted(found):
 			self.assertIn(dotted, upload_guard.OVERRIDE_KEYS, dotted)
 			self.assertEqual(frappe.override_whitelisted_method(dotted), upload_guard.OVERRIDE_TARGET, dotted)
+
+	def test_static_scan_pins_every_module_level_reexport_of_the_native_bulk_insert(self) -> None:
+		"""The same static scan for Helpdesk's native ``bulk_insert``: a module-level re-export of it in an installed app
+		must be the override key (BULK_INSERT_KEY), so the upload guard's wrapper covers that name too. The native is
+		defined in ``helpdesk.extends.data_import`` itself (not a re-export), so the scan finds only other modules' imports."""
+		found = installed_app_reexports(("helpdesk.extends.data_import",), "bulk_insert")
+		overrides = frappe.get_hooks("override_whitelisted_methods", app_name="ai_call_center")
+		self.assertIn(upload_guard.BULK_INSERT_KEY, overrides)
+		for dotted in sorted(found):
+			self.assertIn(dotted, overrides, dotted)
+			self.assertEqual(
+				frappe.override_whitelisted_method(dotted), upload_guard.BULK_INSERT_TARGET, dotted
+			)
 
 	def test_bulk_insert_refuses_a_guarded_method_for_callers_without_the_guard(self) -> None:
 		"""``bulk_insert`` has no role check and calls ``upload_file()`` in-process with the request's form. The
@@ -634,6 +699,80 @@ class UploadGuardTest(BoundaryTestCase):
 		self.assertNotIn(upload_guard.REFUSED, json.dumps(response.body))
 		self.assertIn("available only to System Manager", json.dumps(response.body))
 
+	def test_desk_natives_behind_an_override_are_refused_on_the_upload_routes(self) -> None:
+		"""``assign_to.add`` and ``add_multiple`` read the request's form and are overridden by desk_guard. The upload handler
+		would run them with that form and no override, so the upload routes refuse them outright, for a System Manager and
+		for Administrator: the native never runs and no ToDo is created on the audit row."""
+		system = self.residue.user("upgdesk-sys", ["System Manager"])
+		log = self.audit_log()
+		for label, headers in (("system manager", system.auth), ("administrator", self.admin_auth())):
+			for native in (ASSIGN_ADD, ASSIGN_MULTIPLE):
+				for path in ("/api/method/upload_file", "/api/v2/method/upload_file"):
+					calls: list[str] = []
+					with patch.object(assign_to, native.rpartition(".")[2], standin(native, calls)):
+						response = http(
+							"POST",
+							path,
+							headers={**headers, **ACCEPT},
+							data={"method": native, **self.desk_form(log, system.user)},
+						)
+					self.assert_refused((label, path, native), response, calls)
+			todos = frappe.db.count("ToDo", {"reference_type": "AI Action Log", "reference_name": log})
+			self.assertEqual(todos, 0, label)
+
+	def test_an_alias_of_a_desk_native_is_refused_by_the_native_it_resolves_to(self) -> None:
+		"""A name outside the override map that resolves to the native ``assign_to.add`` is refused by that function's
+		identity. The native is not patched here: a refusal that let it run would create the ToDo, which is what is checked."""
+		system = self.residue.user("upgdesk-alias", ["System Manager"])
+		probe = ModuleType(DESK_ALIAS_MODULE)
+		probe.assign_add = assign_to.add  # type: ignore[attr-defined]
+		sys.modules[DESK_ALIAS_MODULE] = probe
+		log = self.audit_log()
+		for path in ("/api/method/upload_file", "/api/v2/method/upload_file"):
+			response = http(
+				"POST",
+				path,
+				headers={**system.auth, **ACCEPT},
+				data={"method": f"{DESK_ALIAS_MODULE}.assign_add", **self.desk_form(log, system.user)},
+			)
+			self.assert_refused((path, "alias"), response, [])
+		todos = frappe.db.count("ToDo", {"reference_type": "AI Action Log", "reference_name": log})
+		self.assertEqual(todos, 0)
+
+	def test_v2_static_route_with_a_truthy_cmd_is_not_refused_by_the_hook(self) -> None:
+		"""Frappe dispatches a request with a truthy legacy ``cmd`` to ``execute_cmd`` before API routing, and the override
+		applies there. So the static-route hook does not refuse an ordinary command because its text ``method`` names a
+		guarded target, while the same ``cmd`` naming the upload handler is refused by its override wrapper."""
+		website = self.residue.user("upgcmd", [])
+		guarded = f"{SETUP_WIZARD}.setup_complete"
+		calls: list[str | None] = []
+
+		def record_method(method: str | None = None) -> dict[str, str | None]:
+			calls.append(method)
+			return {"method": method}
+
+		probe = ModuleType(PROBE_MODULE)
+		probe.record_method = frappe.whitelist(methods=["POST"])(record_method)  # type: ignore[attr-defined]
+		sys.modules[PROBE_MODULE] = probe
+		response = http(
+			"POST",
+			V2_STATIC,
+			headers={**website.auth, **ACCEPT},
+			data={"cmd": f"{PROBE_MODULE}.record_method", "method": guarded},
+		)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertNotIn(upload_guard.REFUSED, json.dumps(response.body))
+		self.assertEqual(calls, [guarded])
+		stand_calls: list[str] = []
+		with patch.object(setup_wizard, "setup_complete", standin(guarded, stand_calls)):
+			response = http(
+				"POST",
+				V2_STATIC,
+				headers={**website.auth, **ACCEPT},
+				data={"cmd": "upload_file", "method": guarded},
+			)
+		self.assert_refused(("cmd upload_file", V2_STATIC), response, stand_calls)
+
 
 class UploadGuardMcpTest(NodMcpCase):
 	"""``call_method`` over Frappe's MCP endpoint (``/api/v2/mcp``): ``v2.handle_rpc_call`` applies the same override."""
@@ -703,3 +842,23 @@ class UploadGuardMcpTest(NodMcpCase):
 				or "error" in response.body
 			)
 			self.assertTrue(failed, (target, response.body))
+
+	def test_mcp_call_method_on_the_upload_route_refuses_a_desk_native(self) -> None:
+		"""The same desk natives over MCP ``call_method``: the upload handler's ``method`` is refused for a System Manager,
+		the native never runs and the refusal is the guard's own."""
+		system = self.residue.user("upgmcp-desk", ["System Manager"])
+		for native in (ASSIGN_ADD, ASSIGN_MULTIPLE):
+			calls: list[str] = []
+			form = {
+				"doctype": "AI Action Log",
+				"name": "not-a-real-row",
+				"assign_to": '["x"]',
+				"description": "mcp",
+			}
+			with patch.object(assign_to, native.rpartition(".")[2], standin(native, calls)):
+				body = call_method("frappe.handler.upload_file", {"method": native, **form})
+				response, _ = self.mcp(self.bearer(system), body)
+			self.assertEqual(response.status, 200, response.body)
+			self.assertTrue(response.body["result"]["isError"], (native, response.body))
+			self.assertIn(upload_guard.REFUSED, json.dumps(response.body), native)
+			self.assertEqual(calls, [], native)
