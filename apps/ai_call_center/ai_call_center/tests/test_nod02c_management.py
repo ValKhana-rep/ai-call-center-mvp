@@ -1542,6 +1542,7 @@ class TestDetailThenRequestWithoutHdAgent(ManagementTestCase):
 		proposed = self.request(requester, own, args={"assignee": assignee})
 		self.assertEqual(proposed.status, 200, proposed.body)
 		self.assertEqual(proposed.message["data"]["status"], "proposed")
+		frappe.db.rollback()  # fresh snapshot: see what the HTTP request committed
 		self.assertEqual(frappe.db.count(PROPOSAL, {"principal_id": requester.user}), 1)
 		out = http("GET", self.DETAIL, headers=requester.auth, query={"ticket_id": foreign})
 		self.assertEqual((out.status, out.message["code"]), (404, "not_found"), out.body)
