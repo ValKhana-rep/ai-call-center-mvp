@@ -500,9 +500,10 @@ def classify(path: str, form_dict: Any) -> AIRequest | None:
 	if not (target.startswith(APP_PREFIX) or effective.startswith(APP_PREFIX)):
 		return None
 	if effective.startswith(NATIVE_WRAPPER_PREFIXES):
-		# Our Desk metadata guards (desk_guard), SEC-02d wrappers (staff_sessions), setup wizard guards (setup_guard) and
-		# upstream guards (upstream_guard), reached by native path, override or own name on any route (incl. MCP
-		# call_method): not AI methods; they refuse/audit protected targets themselves (each guard checks its role itself).
+		# Our Desk metadata guards (desk_guard), SEC-02d wrappers (staff_sessions), setup wizard guards (setup_guard),
+		# upstream guards (upstream_guard) and the upload guard's overrides (upload_guard: upload_file and bulk_insert),
+		# reached by native path, override or own name on any route (incl. MCP call_method): not AI methods; they refuse/
+		# audit protected targets themselves (each guard checks its role itself).
 		return None
 	return AIRequest(
 		method=target,

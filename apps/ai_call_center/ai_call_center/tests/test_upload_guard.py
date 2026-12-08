@@ -48,6 +48,10 @@ BULK_INSERT = (
 REEXPORT_MODULES = ("frappe.handler", "frappe.api.v2")
 V2_STATIC = "/api/v2/method/upload_file"
 ALIAS_MODULE = "ai_call_center.tests.upload_guard_alias_probe"
+# Outside ai_call_center: boundary.classify does not treat it as an AI endpoint (a plain stand-in for a method field).
+PROBE_MODULE = "upload_guard_text_probe"
+BULK_KEY = "helpdesk.extends.data_import.bulk_insert"
+BULK_INSERT_V2 = "/api/v2/method/helpdesk.extends.data_import.bulk_insert"
 
 
 def standin(native: str, calls: list[str]) -> Callable[[], dict[str, str]]:
@@ -82,23 +86,94 @@ def module_level_reexports(path: Path) -> list[str]:
 	return bound
 
 
+def module_name(path: Path, package: Path) -> str:
+	parts = list(path.relative_to(package.parent).with_suffix("").parts)
+	if parts[-1] == "__init__":
+		parts = parts[:-1]
+	return ".".join(parts)
+
+
 def installed_app_reexports() -> set[str]:
 	"""Every dotted name, across the installed apps' Python packages, that is a module-level re-export of the native
-	handler (the static scan: a module need not be loaded for its re-export to be found)."""
+	handler (the static scan: a module need not be loaded for its re-export to be found). No module is skipped; the
+	guard's own module is scanned too, and it binds no re-export (the native handler is held in a closure)."""
 	found: set[str] = set()
-	own = Path(upload_guard.__file__).resolve()
 	for app in frappe.get_installed_apps():
 		package = Path(frappe.get_app_path(app))
 		for path in package.rglob("*.py"):
-			if path.resolve() == own:
-				continue  # the guard captures the native handler itself
 			if "upload_file" not in path.read_text(encoding="utf-8", errors="replace"):
 				continue
-			parts = list(path.relative_to(package.parent).with_suffix("").parts)
-			if parts[-1] == "__init__":
-				parts = parts[:-1]
-			found.update(".".join([*parts, name]) for name in module_level_reexports(path))
+			module = module_name(path, package)
+			found.update(f"{module}.{name}" for name in module_level_reexports(path))
 	return found
+
+
+UPLOAD_SPELLINGS = frozenset(
+	{"frappe.handler.upload_file", "frappe.api.v2.upload_file", "handler.upload_file", "v2.upload_file"}
+)
+
+
+class UploadCallSites(ast.NodeVisitor):
+	"""Calls of the native upload handler: a name bound to it (an import of ``frappe.handler`` or ``frappe.api.v2``, at
+	any scope), or an attribute spelling of it. For each call whose innermost enclosing function is whitelisted, its
+	dotted name (module plus qualified name) and line. A call in a function that is not whitelisted is not a route."""
+
+	def __init__(self, module: str, bound: set[str]) -> None:
+		self.module = module
+		self.bound = bound
+		self.scopes: list[ast.AST] = []
+		self.callers: list[tuple[str, int]] = []
+
+	def _scope(self, node: ast.AST) -> None:
+		self.scopes.append(node)
+		self.generic_visit(node)
+		self.scopes.pop()
+
+	visit_ClassDef = _scope
+	visit_FunctionDef = _scope
+	visit_AsyncFunctionDef = _scope
+
+	def visit_Call(self, node: ast.Call) -> None:
+		named = isinstance(node.func, ast.Name) and node.func.id in self.bound
+		if named or ast.unparse(node.func) in UPLOAD_SPELLINGS:
+			functions = [
+				i
+				for i, scope in enumerate(self.scopes)
+				if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
+			]
+			if functions:
+				index = functions[-1]
+				decorators = self.scopes[index].decorator_list  # type: ignore[attr-defined]
+				if any("whitelist" in ast.unparse(d) for d in decorators):
+					qualname = ".".join(scope.name for scope in self.scopes[: index + 1])  # type: ignore[attr-defined]
+					self.callers.append((f"{self.module}.{qualname}", node.lineno))
+		self.generic_visit(node)
+
+
+def upload_bindings(tree: ast.AST, module: str) -> set[str]:
+	bound = {"upload_file"} if module in REEXPORT_MODULES else set()
+	for node in ast.walk(tree):
+		if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in REEXPORT_MODULES:
+			bound.update(alias.asname or alias.name for alias in node.names if alias.name == "upload_file")
+	return bound
+
+
+def installed_app_upload_callers() -> dict[str, list[str]]:
+	"""Whitelisted functions of the installed apps that call the native upload handler in-process: dotted name -> sites."""
+	callers: dict[str, list[str]] = {}
+	for app in frappe.get_installed_apps():
+		package = Path(frappe.get_app_path(app))
+		for path in package.rglob("*.py"):
+			text = path.read_text(encoding="utf-8", errors="replace")
+			if "upload_file" not in text:
+				continue
+			tree = ast.parse(text, filename=str(path))
+			module = module_name(path, package)
+			visitor = UploadCallSites(module, upload_bindings(tree, module))
+			visitor.visit(tree)
+			for dotted, line in visitor.callers:
+				callers.setdefault(dotted, []).append(f"{path}:{line}")
+	return callers
 
 
 def upload_routes(method_value: Any) -> tuple[tuple[str, str, dict[str, Any]], ...]:
@@ -122,6 +197,7 @@ def guarded_natives() -> tuple[tuple[str, str], ...]:
 class UploadGuardTest(BoundaryTestCase):
 	def tearDown(self) -> None:
 		sys.modules.pop(ALIAS_MODULE, None)
+		sys.modules.pop(PROBE_MODULE, None)
 		super().tearDown()
 
 	def assert_refused(self, label: Any, response: Any, calls: list[str]) -> None:
@@ -135,6 +211,8 @@ class UploadGuardTest(BoundaryTestCase):
 			self.assertEqual(hooks.override_whitelisted_methods[key], upload_guard.OVERRIDE_TARGET, key)
 			self.assertEqual(frappe.override_whitelisted_method(key), upload_guard.OVERRIDE_TARGET, key)
 		self.assertEqual(set(upload_guard.OVERRIDE_KEYS), set(UPLOAD_NAMES))
+		self.assertEqual(frappe.override_whitelisted_method(BULK_KEY), upload_guard.BULK_INSERT_TARGET)
+		self.assertEqual(hooks.override_whitelisted_methods[BULK_KEY], upload_guard.BULK_INSERT_TARGET)
 		self.assertIn(upload_guard.upload_file, frappe.whitelisted)
 		native = frappe.handler.upload_file
 		self.assertEqual(
@@ -380,21 +458,26 @@ class UploadGuardTest(BoundaryTestCase):
 		)
 
 	def test_every_module_attribute_naming_the_native_upload_handler_is_overridden(self) -> None:
-		"""Every module attribute that is the native handler (captured by upload_guard at import) is an override key.
-		A new alias, such as a re-export in another Frappe module, fails here until it is added to OVERRIDE_KEYS."""
-		native = upload_guard._NATIVE_UPLOAD_FILE
+		"""Every module attribute, in any loaded module, that is the native upload handler is an override key, and no
+		ai_call_center module holds it: a dotted name that resolves to the native handler is a route to it, because
+		``frappe.get_attr`` (the upload handler's lookup) does not consult the override map. A new alias fails here until
+		it is added to OVERRIDE_KEYS. The guard's own module is scanned too."""
+		native = frappe.handler.upload_file
 		found: set[str] = set()
-		for module_name, module in list(sys.modules.items()):
-			if module_name == upload_guard.__name__:
-				continue  # the guard captures the native handler itself; that is the one reference it is meant to hold
+		for module_name_, module in list(sys.modules.items()):
 			namespace = getattr(module, "__dict__", None)
 			if not isinstance(namespace, dict):
 				continue
 			for attr, value in list(namespace.items()):
 				if value is native:
-					found.add(f"{module_name}.{attr}")
+					found.add(f"{module_name_}.{attr}")
 		self.assertIn("frappe.handler.upload_file", found)
 		self.assertIn("frappe.api.v2.upload_file", found)
+		self.assertEqual(
+			sorted(d for d in found if d.startswith("ai_call_center.")),
+			[],
+			"an ai_call_center module holds the native",
+		)
 		for dotted in sorted(found):
 			self.assertIn(dotted, upload_guard.OVERRIDE_KEYS, dotted)
 			self.assertEqual(frappe.override_whitelisted_method(dotted), upload_guard.OVERRIDE_TARGET, dotted)
@@ -454,6 +537,88 @@ class UploadGuardTest(BoundaryTestCase):
 				self.assertNotIn(upload_guard.REFUSED, json.dumps(response.body), who)
 				self.assertEqual(calls, [native], who)
 
+	def test_bulk_insert_is_overridden_and_keeps_the_native_whitelist(self) -> None:
+		"""Helpdesk's ``bulk_insert`` override is a whitelisted wrapper with the native function's guest access and HTTP
+		methods, so the override changes only who is refused, never who may call it."""
+		from helpdesk.extends import data_import
+
+		native = data_import.bulk_insert
+		wrapper = frappe.get_attr(upload_guard.BULK_INSERT_TARGET)
+		self.assertIn(wrapper, frappe.whitelisted)
+		self.assertIsNot(wrapper, native)
+		self.assertEqual(
+			frappe.allowed_http_methods_for_whitelisted_func.get(wrapper),
+			frappe.allowed_http_methods_for_whitelisted_func.get(native),
+		)
+		self.assertEqual(wrapper in frappe.guest_methods, native in frappe.guest_methods)
+
+	def test_bulk_insert_refuses_a_guarded_method_on_the_rest_routes(self) -> None:
+		"""The bulk_insert override refuses a guarded ``method`` on both REST spellings, before the native function runs."""
+		sales = self.residue.user("upgbulk-rest", ["Sales Manager"])
+		for path in (BULK_INSERT, BULK_INSERT_V2):
+			for native, _role in guarded_natives():
+				calls: list[str] = []
+				module = telephony_twilio_api if native == FETCH else setup_wizard
+				attr = native.rpartition(".")[2]
+				with patch.object(module, attr, standin(native, calls)):
+					response = http(
+						"POST",
+						path,
+						headers={**sales.auth, **ACCEPT},
+						data={"target_doctype": "ToDo", "method": native},
+					)
+				self.assert_refused((path, native), response, calls)
+
+	def test_no_dotted_name_under_the_guard_module_resolves_to_the_native_handler(self) -> None:
+		"""The native handler is captured in a closure, not bound to a module attribute: the dotted name that used to hold
+		it (``_NATIVE_UPLOAD_FILE``) names nothing. Naming it as the upload ``method`` is refused for every logged-in
+		caller (the name does not resolve, so it fails closed), and naming it as the route is not a successful call."""
+		self.assertFalse(hasattr(upload_guard, "_NATIVE_UPLOAD_FILE"))
+		name = f"{upload_guard.UPLOAD_GUARD_PREFIX}_NATIVE_UPLOAD_FILE"
+		system = self.residue.user("upgnat-sys", ["System Manager"])
+		website = self.residue.user("upgnat-web", [])
+		for label, headers in (
+			("administrator", self.admin_auth()),
+			("system manager", system.auth),
+			("website", website.auth),
+		):
+			response = http(
+				"POST", "/api/method/upload_file", headers={**headers, **ACCEPT}, data={"method": name}
+			)
+			self.assert_refused((label, "method", name), response, [])
+			response = http("POST", f"/api/method/{name}", headers={**headers, **ACCEPT})
+			self.assertNotEqual(response.status, 200, (label, response.body))
+
+	def test_a_text_method_field_of_an_ordinary_method_is_not_refused(self) -> None:
+		"""The route-independent check is gone: an ordinary whitelisted method with a text ``method`` field (as
+		``make_access_log`` stores the HTTP method) that names a guarded target runs. Only the upload routes refuse it."""
+		calls: list[str | None] = []
+
+		def record_method(method: str | None = None) -> dict[str, str | None]:
+			calls.append(method)
+			return {"method": method}
+
+		probe = ModuleType(PROBE_MODULE)
+		probe.record_method = frappe.whitelist(methods=["POST"])(record_method)  # type: ignore[attr-defined]
+		sys.modules[PROBE_MODULE] = probe
+		website = self.residue.user("upgtext", [])
+		guarded = f"{SETUP_WIZARD}.setup_complete"
+		path = f"/api/method/{PROBE_MODULE}.record_method"
+		response = http("POST", path, headers={**website.auth, **ACCEPT}, data={"method": guarded})
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(returned(path, response), {"method": guarded})
+		self.assertEqual(calls, [guarded])
+
+	def test_in_process_callers_of_the_upload_handler_are_overridden(self) -> None:
+		"""A whitelisted function of an installed app that calls the native upload handler in-process has no override on
+		that path, so it must be in the override map (its own dispatch is then guarded). Today: Helpdesk's bulk_insert
+		only. A new caller fails here until it is wrapped (or the scan is updated on purpose)."""
+		callers = installed_app_upload_callers()
+		overrides = frappe.get_hooks("override_whitelisted_methods", app_name="ai_call_center")
+		self.assertIn(BULK_KEY, callers, "the scan must find Helpdesk's in-process call of upload_file")
+		for dotted, sites in sorted(callers.items()):
+			self.assertIn(dotted, overrides, (dotted, sites))
+
 	def test_run_doc_method_restore_defaults_is_not_refused_by_the_method_check(self) -> None:
 		"""``run_doc_method`` also carries a ``method`` form value, a doc-method name. The route-independent check does not
 		match it, so a Sales Manager is refused by the CRM controller's own guard (``GuardedFCRMSettings``), not by the
@@ -505,3 +670,36 @@ class UploadGuardMcpTest(NodMcpCase):
 		self.assertEqual(response.status, 200, response.body)
 		self.assertTrue(response.body["result"]["isError"], response.body)
 		self.assertIn(upload_guard.REFUSED, json.dumps(response.body))
+
+	def test_mcp_call_method_on_bulk_insert_refuses_a_guarded_method_for_an_unauthorised_caller(self) -> None:
+		sales = self.residue.user("upgmcpbulk", ["Sales Manager"])
+		calls: list[str] = []
+		with patch.object(telephony_twilio_api, "fetch_applications", standin(FETCH, calls)):
+			body = call_method(BULK_KEY, {"target_doctype": "ToDo", "method": FETCH})
+			response, _ = self.mcp(self.bearer(sales), body)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertTrue(response.body["result"]["isError"], response.body)
+		self.assertIn(upload_guard.REFUSED, json.dumps(response.body))
+		self.assertEqual(calls, [], "the Telephony list ran through bulk_insert over MCP")
+
+	def test_mcp_call_method_on_bulk_insert_passes_the_guard_for_an_authorised_caller(self) -> None:
+		system = self.residue.user("upgmcpbulk-ok", ["System Manager"])
+		calls: list[str] = []
+		with patch.object(telephony_twilio_api, "fetch_applications", standin(FETCH, calls)):
+			body = call_method(BULK_KEY, {"target_doctype": "ToDo", "method": FETCH})
+			response, _ = self.mcp(self.bearer(system), body)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertNotIn(upload_guard.REFUSED, json.dumps(response.body))
+		self.assertEqual(calls, [FETCH])
+
+	def test_mcp_call_method_cannot_reach_a_native_handler_under_the_guard_module(self) -> None:
+		system = self.residue.user("upgmcp-nat", ["System Manager"])
+		name = f"{upload_guard.UPLOAD_GUARD_PREFIX}_NATIVE_UPLOAD_FILE"
+		for target, args in (("frappe.handler.upload_file", {"method": name}), (name, {})):
+			response, _ = self.mcp(self.bearer(system), call_method(target, args))
+			failed = (
+				response.status != 200
+				or bool(response.body.get("result", {}).get("isError"))
+				or "error" in response.body
+			)
+			self.assertTrue(failed, (target, response.body))
