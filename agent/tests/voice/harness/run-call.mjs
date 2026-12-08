@@ -21,7 +21,7 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP } from "./lib/counter.mjs";
 import { debugRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
@@ -342,8 +342,8 @@ async function main(args) {
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId),
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
-          reservation = reserveCallRecord(ledgerPath, scenario.id, 3);
-          log.event("call_reserved", { calls_used: reservation.calls, cap: 3, ledger: ledgerPath });
+          reservation = reserveCallRecord(ledgerPath, scenario.id, DEFAULT_CALL_CAP);
+          log.event("call_reserved", { calls_used: reservation.calls, cap: DEFAULT_CALL_CAP, ledger: ledgerPath });
           return reservation.calls;
         },
       });

@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { parseDotenv, loadNamedKeys } from "../lib/env.mjs";
 import { makeRedactor } from "../lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "../lib/state.mjs";
-import { reserveCall, CallCapReached, readCounter, resolveLedgerPath, LEDGER_ENV, CAMPAIGN_ID } from "../lib/counter.mjs";
+import { reserveCall, CallCapReached, readCounter, resolveLedgerPath, LEDGER_ENV, CAMPAIGN_ID, DEFAULT_CALL_CAP, upgradeCap } from "../lib/counter.mjs";
 import { debugRefusal } from "../lib/guard.mjs";
 import { gateBeforeMint } from "../lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "../lib/leaks.mjs";
@@ -1454,7 +1454,21 @@ test("X-10 markers: found by step id and kind; the confirm click is #confirm; a 
     { kind: "run_end", epoch_ms: 1300, step_id: null },
   ];
   const m = buildMarkers(events);
-  assert.deepEqual(m, { run_start: 100, step9_prompt: 150, yes_end: 200, confirm_click: 900, after_step13: 1100, after_step19: null, hangup: 1200, run_end: 1300 });
+  assert.deepEqual(m, {
+    run_start: 100,
+    step9_prompt: 150,
+    yes_end: 200,
+    confirm_click: 900,
+    after_step13: 1100,
+    after_step19: null,
+    after_call4: null,
+    after_call5: null,
+    after_call6: null,
+    after_call7: null,
+    after_call8: null,
+    hangup: 1200,
+    run_end: 1300,
+  });
 });
 
 test("X-10 capture: an offline run with no clock sample is NOT_SAMPLED, never OK", () => {
@@ -1518,4 +1532,80 @@ test("X-10 live mode refuses without ACC_SITE_CLOCK_URL before any reservation",
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /ACC_SITE_CLOCK_URL/);
   assert.equal(readCounter(ledger).calls, 1, "no reservation without a clock offset to measure");
+});
+
+test("default call cap is 8, and upgradeCap safely raises a cap-3 ledger to 8 without resetting calls or history", () => {
+  assert.equal(DEFAULT_CALL_CAP, 8);
+  const path = join(tmp(), "call-counter.json");
+  writeLedger(path); // cap: 3, calls: 1, history: [CALL_ONE]
+  // Before upgrade, default cap=8 refuses because ledger still has cap: 3.
+  assert.throws(() => reserveCallRecord(path, "call2"), /counter cap is 3, expected 8/);
+  const up = upgradeCap(path, DEFAULT_CALL_CAP, { reason: "owner authorized calls 4-8", when: "2026-12-08T19:00:00Z" });
+  assert.deepEqual(up, { previousCap: 3, cap: 8, calls: 1 });
+  const upgraded = readCounter(path);
+  assert.equal(upgraded.cap, 8);
+  assert.equal(upgraded.calls, 1);
+  assert.deepEqual(upgraded.history, [CALL_ONE]);
+  assert.deepEqual(upgraded.cap_history, [{ from: 3, to: 8, upgraded_at: "2026-12-08T19:00:00Z", reason: "owner authorized calls 4-8" }]);
+  for (let i = 2; i <= 8; i++) {
+    const r = reserveCallRecord(path, `call${i}`);
+    assert.equal(r.calls, i);
+    finalizeReservation(path, r.reservationId, { status: DONE });
+  }
+  assert.throws(() => reserveCall(path, "call9"), CallCapReached);
+  assert.equal(readCounter(path).calls, 8);
+});
+
+test("upgradeCap is strictly one-way and refuses halted, locked, missing, or malformed ledgers", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path, campaignLedger([CALL_ONE], { cap: 8 }));
+  assert.throws(() => upgradeCap(path, 3), /cannot lower call cap from 8 to 3/);
+  assert.throws(() => upgradeCap(path, 8), /already 8/);
+  assert.throws(() => upgradeCap(path, 0), /positive integer/);
+  assert.throws(() => upgradeCap(path, -1), /positive integer/);
+  assert.throws(() => upgradeCap(join(tmp(), "missing.json"), 8), /does not exist/);
+
+  const locked = join(tmp(), "locked.json");
+  writeLedger(locked);
+  writeFileSync(`${locked}.lock`, "held");
+  assert.throws(() => upgradeCap(locked, 8), /locked/);
+  assert.equal(readCounter(locked).cap, 3);
+
+  const halted = join(tmp(), "halted.json");
+  writeLedger(halted);
+  writeHaltMarker(halted, { reason: "test" });
+  assert.throws(() => upgradeCap(halted, 8), /halt marker/);
+  assert.equal(readCounter(halted).cap, 3);
+});
+
+test("upgrade-cap.mjs CLI upgrades ACC_VOICE_CALL_COUNTER from 3 to 8 and refuses missing env or lowering", () => {
+  const noEnv = runNode(["upgrade-cap.mjs"]);
+  assert.equal(noEnv.status, 2);
+  assert.match(noEnv.stderr, new RegExp(LEDGER_ENV));
+
+  const ledger = join(tmp(), "call-counter.json");
+  writeLedger(ledger);
+  const ok = runNode(["upgrade-cap.mjs", "--to", "8", "--reason", "owner go"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /cap upgraded: 3 -> 8 \(calls used: 1\)/);
+  assert.equal(readCounter(ledger).cap, 8);
+  assert.equal(readCounter(ledger).calls, 1);
+
+  const lower = runNode(["upgrade-cap.mjs", "--to", "3"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(lower.status, 2);
+  assert.match(lower.stderr, /cannot lower/);
+});
+
+test("X-10 dry run markers cover calls 4-8 (including call 5 yes_end, confirm_click, after_call5)", () => {
+  for (const id of ["call4", "call5", "call6", "call7", "call8"]) {
+    const scenario = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
+    const events = synthesizeEvents(scenario);
+    const m = buildMarkers(events);
+    assert.ok(m.run_start !== null && m.hangup !== null && m.run_end !== null, id);
+    assert.ok(m[`after_${id}`] !== null, `${id} has after_${id} marker`);
+    if (id === "call5") {
+      assert.ok(m.yes_end !== null && m.confirm_click !== null, "call5 has yes_end and confirm_click");
+      assert.ok(m.confirm_click - m.yes_end >= GAP_MS, "call5 enforces 3 x T gap");
+    }
+  }
 });
