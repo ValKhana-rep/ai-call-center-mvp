@@ -91,10 +91,10 @@ class VersionMaskDatabaseTests(FrappeTestCase):
 		key_two = frappe.generate_hash(length=40)
 
 		user.api_key = key_one
-		user.save(ignore_permissions=True)
+		user.save(ignore_permissions=True, ignore_version=False)  # tests skip Versions by default
 		user.reload()
 		user.api_key = key_two
-		user.save(ignore_permissions=True)
+		user.save(ignore_permissions=True, ignore_version=False)  # tests skip Versions by default
 		self.assertEqual(frappe.db.get_value("User", user.name, "api_key"), key_two)
 
 		rows = frappe.get_all(

@@ -19,6 +19,7 @@ The ``[fieldname, old, new]`` shape and any ``"api_key"`` dict key are masked at
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import Any
 
@@ -61,9 +62,10 @@ def mask_version_data(data: str | None) -> str | None:
 	except ValueError:
 		return data
 	except Exception as exc:  # the saving transaction must never fail here
-		frappe.logger("ai_call_center.version_guard").error(
-			f"version masking skipped: {type(exc).__qualname__}"
-		)
+		with contextlib.suppress(Exception):
+			frappe.logger("ai_call_center.version_guard").error(
+				f"version masking skipped: {type(exc).__qualname__}"
+			)
 		return data
 
 
