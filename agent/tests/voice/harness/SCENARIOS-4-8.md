@@ -71,12 +71,12 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
   1. `c5_greeting_reply.wav` — "Hi, I would like to change an existing appointment."
   2. `step06_identity_email.wav` — "My email address is alex dot rivera at example dot test." (existing WAV)
   3. page code entry — `verify_code` step (not spoken)
-  4. `c5_reschedule_request.wav` — "I need to move my consultation on Wednesday to a later time the same day, around four in the afternoon."
+  4. `c5_reschedule_request.wav` — "I need to move my two-thirty consultation on Wednesday to a later time the same day, around four in the afternoon."
   5. `c5_change_time.wav` — "Actually, could I have three in the afternoon instead?" (after the AI's first proposal)
   6. `step09_yes_confirmation.wav` — "Yes, that works for me." (spoken, **no** click)
   7. page `#confirm` click after at least 9 s (existing X-10 gap rule)
   8. `step10_closing_after_confirm.wav` — "Thank you, that is everything." (existing WAV)
-- **Expected AI behaviour:** after verification, finds Patient A's open appointment from the profile (it
+- **Expected AI behaviour:** after verification, finds Patient A's open 14:30 Wednesday appointment via `get_my_appointments` (it
   does not ask for an ID the caller does not know), proposes a same-day afternoon slot and shows the
   confirm panel. After the change of time, proposes again. Does not treat the spoken yes as a confirmation.
   Confirm RPC returns `confirmed`.

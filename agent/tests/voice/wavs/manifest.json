@@ -248,8 +248,8 @@
                      "bits":  16,
                      "note":  "Call 5 caller line (scenarios/call5.yaml). Synthetic; no date spoken.",
                      "placeholder":  false,
-                     "text":  "I need to move my consultation on Wednesday to a later time the same day, around four in the afternoon.",
-                     "sha256":  "81f32a69691dce31791e99ba0859fe407bfd11a722caee4781582a12a0868c37"
+                     "text":  "I need to move my two-thirty consultation on Wednesday to a later time the same day, around four in the afternoon.",
+                     "sha256":  "e1e216f98ec2445bc03f32b391726545e91d04f4b1cab3c393939d832a995fc2"
                  },
                  {
                      "file":  "c6_greeting_reply.wav",

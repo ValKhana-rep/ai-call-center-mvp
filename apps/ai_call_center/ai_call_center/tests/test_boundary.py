@@ -636,6 +636,7 @@ class TestRouteAliases(BoundaryTestCase):
 					"events": (),
 				},
 				"ai_call_center.api.booking.find_slots": {"keyed": False, "kind": None, "events": ()},
+				"ai_call_center.api.booking.get_my_appointments": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.booking.propose_booking": {
 					"keyed": True,
 					"kind": "booking.propose",

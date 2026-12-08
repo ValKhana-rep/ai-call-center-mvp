@@ -58,6 +58,7 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         # `booking.propose`); `confirm_booking_choice` is unkeyed (the agent sends no
         # `Idempotency-Key`; changed in R7; OC-13 confirmation pending).
         MethodSpec("booking.find_slots", "GET", keyed=False),
+        MethodSpec("booking.get_my_appointments", "GET", keyed=False),
         MethodSpec("booking.propose_booking", "POST", keyed=True),
         # Trusted-runtime principal only; never a model tool (docs/12 §2, docs/04).
         MethodSpec("booking.confirm_booking_choice", "POST", keyed=False),

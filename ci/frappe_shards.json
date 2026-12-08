@@ -40,7 +40,7 @@
       "seconds": 25
     },
     "ai_call_center.tests.test_book03_3_tools": {
-      "tests": 27,
+      "tests": 32,
       "seconds": 68.8
     },
     "ai_call_center.tests.test_book03_capacity": {

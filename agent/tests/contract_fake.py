@@ -137,7 +137,7 @@ def integer(low: int, high: int, default: int) -> FakeField:
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
-def local_date() -> FakeField:
+def local_date(*, required: bool = True) -> FakeField:
     def parse(value: Any) -> date:
         if not isinstance(value, str) or not DATE_RE.fullmatch(value):
             raise Refusal("invalid_request")
@@ -146,7 +146,7 @@ def local_date() -> FakeField:
         except ValueError:
             raise Refusal("invalid_request") from None
 
-    return FakeField(parse, required=True)
+    return FakeField(parse, required=required)
 
 
 def true_only() -> FakeField:
@@ -734,6 +734,35 @@ def _find_slots(call: Call) -> Result:
         for slot in sorted(slots, key=lambda s: (s.starts_at, s.slot_id))
     ]
     return Result("ok", {"slots": items, "timezone": TIMEZONE})
+
+
+def _get_my_appointments(call: Call) -> Result:
+    site = call.site
+    state = _verified(call, "booking.get_my_appointments")
+    assert state.contact is not None
+    day = call.fields.get("date")
+    rows: list[tuple[datetime, FakeAppointment, FakeSlot]] = []
+    for appointment in site.appointments.values():
+        if appointment.customer != state.contact or appointment.status != "Open":
+            continue
+        slot = _slot_of(site, appointment)
+        if slot.starts_at <= site.now:
+            continue
+        if day is not None and slot.starts_at.astimezone(LOCAL_TZ).date() != day:
+            continue
+        rows.append((slot.starts_at, appointment, slot))
+    rows.sort(key=lambda item: (item[0], item[1].appointment_id))
+    truncated = len(rows) > 20
+    items = [
+        {
+            "appointment_id": appointment.appointment_id,
+            "starts_at": rfc3339(slot.starts_at),
+            "service_code": slot.service_code,
+            "version": appointment.version,
+        }
+        for _starts, appointment, slot in rows[:20]
+    ]
+    return Result("ok", {"appointments": items, "truncated": truncated})
 
 
 def _propose_booking(call: Call) -> Result:
@@ -1651,6 +1680,12 @@ METHODS: dict[str, FakeMethod] = {
             "resource_id": text(1, 140, required=False),
         },
         _find_slots,
+    ),
+    "ai_call_center.api.booking.get_my_appointments": FakeMethod(
+        "GET",
+        (AI_RECEPTIONIST,),
+        {"date": local_date(required=False)},
+        _get_my_appointments,
     ),
     "ai_call_center.api.booking.propose_booking": FakeMethod(
         "POST",

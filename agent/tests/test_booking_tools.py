@@ -1343,3 +1343,143 @@ async def test_a_stale_proposal_response_never_replaces_a_newer_proposal(
         assert view is not None
         assert await runtime.confirmation.record(view.ref, approved=True) == "confirmed"
         assert loads(await runtime.tools.book("slot-20261202-1500"))["status"] == "committed"
+
+
+# --- get_my_appointments --------------------------------------------------------------------
+
+
+def test_appointments_data_projection_and_redaction() -> None:
+    from receptionist.booking import APPOINTMENT_LIST_LIMIT, _appointments_data
+
+    raw = {
+        "appointments": [
+            {
+                "appointment_id": "APMT-1",
+                "starts_at": "2026-12-09T14:30:00-05:00",
+                "service_code": "consultation",
+                "version": "2026-12-08 10:00:00.000000",
+                "customer_id": "CUST-SECRET",
+                "contact_id": "CONT-SECRET",
+                "notes": "private note",
+            }
+        ],
+        "truncated": False,
+        "extra_field": "dropped",
+    }
+    projected = _appointments_data(raw)
+    assert projected == {
+        "appointments": [
+            {
+                "appointment_id": "APMT-1",
+                "starts_at": "2026-12-09T14:30:00-05:00",
+                "service_code": "consultation",
+                "version": "2026-12-08 10:00:00.000000",
+            }
+        ],
+        "truncated": False,
+    }
+    assert _appointments_data({"appointments": "bad", "truncated": False}) is None
+    assert _appointments_data({"appointments": [], "truncated": "no"}) is None
+    assert (
+        _appointments_data(
+            {
+                "appointments": [
+                    {
+                        "appointment_id": "APMT-1",
+                        "starts_at": "not-a-timestamp",
+                        "service_code": "consultation",
+                        "version": "v1",
+                    }
+                ],
+                "truncated": False,
+            }
+        )
+        is None
+    )
+    many = [
+        {
+            "appointment_id": f"APMT-{i}",
+            "starts_at": "2026-12-09T14:30:00-05:00",
+            "service_code": "consultation",
+            "version": "v1",
+        }
+        for i in range(APPOINTMENT_LIST_LIMIT + 1)
+    ]
+    capped = _appointments_data({"appointments": many, "truncated": False})
+    assert capped is not None
+    assert len(capped["appointments"]) == APPOINTMENT_LIST_LIMIT
+    assert capped["truncated"] is True
+
+
+async def test_get_my_appointments_requires_verification(
+    runtime: BookingRuntime, site: FakeSite
+) -> None:
+    result = loads(await runtime.tools.get_my_appointments())
+    assert (result["status"], result["code"]) == ("rejected", "booking_verification_required")
+    assert paths(site) == []
+
+
+@pytest.mark.parametrize("bad_date", ["2026-13-01", "tomorrow", "2026-12-2"])
+async def test_get_my_appointments_invalid_date_not_sent(
+    runtime: BookingRuntime, site: FakeSite, client: FrappeClient, bad_date: str
+) -> None:
+    verify(client, site)
+    result = loads(await runtime.tools.get_my_appointments(bad_date))
+    assert (result["status"], result["code"]) == ("rejected", "invalid_arguments")
+    assert paths(site) == []
+
+
+async def test_get_my_appointments_own_open_future_date_filter_and_reschedule(
+    runtime: BookingRuntime, site: FakeSite, client: FrappeClient
+) -> None:
+    from tests.booking_support import GET_APPOINTMENTS, at, slot
+    from tests.contract_fake import FakeAppointment
+
+    verify(client, site)
+    # Add a closed appointment and a past appointment for the same caller; both must be excluded.
+    past_slot = slot("slot-20261101-0900", "2026-11-01", 9)
+    site.slots[past_slot.slot_id] = past_slot
+    site.appointments["APP-PAST"] = FakeAppointment(
+        "APP-PAST", past_slot.slot_id, CONTACT, "2026-10-30 09:00:00.000000"
+    )
+    closed_slot = slot("slot-20261203-1100", "2026-12-03", 11)
+    site.slots[closed_slot.slot_id] = closed_slot
+    site.appointments["APP-CLOSED"] = FakeAppointment(
+        "APP-CLOSED", closed_slot.slot_id, CONTACT, "2026-11-30 09:00:00.000000", status="Closed"
+    )
+    # Another future open appointment earlier than OWN_APPOINTMENT to verify ascending order.
+    earlier_slot = slot("slot-20261202-0900", DAY, 9)
+    site.appointments["APP-EARLIER"] = FakeAppointment(
+        "APP-EARLIER", earlier_slot.slot_id, CONTACT, "2026-11-30 08:00:00.000000"
+    )
+
+    all_upcoming = loads(await runtime.tools.get_my_appointments())
+    assert all_upcoming["status"] == "ok"
+    assert all_upcoming["data"]["truncated"] is False
+    assert [a["appointment_id"] for a in all_upcoming["data"]["appointments"]] == [
+        "APP-EARLIER",
+        OWN_APPOINTMENT,
+    ]
+    assert OTHER_APPOINTMENT not in json.dumps(all_upcoming)
+
+    filtered = loads(await runtime.tools.get_my_appointments("2026-12-03"))
+    assert [a["appointment_id"] for a in filtered["data"]["appointments"]] == [OWN_APPOINTMENT]
+    item = filtered["data"]["appointments"][0]
+    assert item["starts_at"] == at("2026-12-03", 10).isoformat()
+    assert item["service_code"] == SERVICE
+    assert item["version"] == OWN_VERSION
+
+    empty_day = loads(await runtime.tools.get_my_appointments("2026-12-04"))
+    assert empty_day["data"] == {"appointments": [], "truncated": False}
+
+    # Returned appointment_id + version are accepted by propose_booking(action="reschedule").
+    proposed = loads(
+        await runtime.tools.propose_booking(
+            "reschedule",
+            slot_id="slot-20261202-1400",
+            appointment_id=item["appointment_id"],
+            expected_version=item["version"],
+        )
+    )
+    assert proposed["status"] == "committed"
+    assert GET_APPOINTMENTS in paths(site)

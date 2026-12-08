@@ -373,6 +373,7 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.automation.delivery_callback",
 		"ai_call_center.api.automation.get_event",
 		"ai_call_center.api.booking.find_slots",
+		"ai_call_center.api.booking.get_my_appointments",
 		"ai_call_center.api.booking.propose_booking",
 		"ai_call_center.api.booking.confirm_booking_choice",
 		"ai_call_center.api.booking.book",

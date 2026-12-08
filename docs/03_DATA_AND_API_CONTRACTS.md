@@ -69,6 +69,7 @@ Document 12 §2 lists every method with exact fields. Key semantics:
 | `get_my_profile` | — (from verified session) | allowed fields, Contact/Customer IDs, version | Verified self |
 | `update_profile_field` | field ∈ {display_name, contact_preference}, value, expected_version | new value, version | Verified self |
 | `find_slots` | service_code, local_date, resource_id? | expiring slot offers + timezone | Any active session, anonymous included (availability only, no customer data) |
+| `get_my_appointments` | date? (YYYY-MM-DD) | upcoming Open appointments (appointment_id, starts_at, service_code, version) + truncated | Verified self (customer derived only from verified session) |
 | `propose_booking` | action, slot_id or appointment_id/version | confirmation_id, summary, expiry | Verified customer |
 | `book` | slot_id, confirmation_id | appointment_id, times, version, calendar_event_id | Verified session + confirmed confirmation |
 | `reschedule` / `cancel` | appointment_id, expected_version, confirmation_id, new_slot_id? / reason | new state, version | Owner / authorized staff; atomic |

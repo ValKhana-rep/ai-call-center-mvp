@@ -214,7 +214,7 @@ class BookingToolsTestCase(VerificationTestCase):
 		headers = {**(who or self.ai).auth, **(session or {}), **self.residue.correlation(label or name)}
 		if name in KEYED:
 			headers["Idempotency-Key"] = key or unique("key")
-		if name == "find_slots":
+		if name in ("find_slots", "get_my_appointments"):
 			return http("GET", BASE + name, headers=headers, query=body)
 		return http("POST", BASE + name, headers=headers, json_body=body or {})
 
@@ -1286,3 +1286,161 @@ class TestReviewRound2(BookingToolsTestCase):
 		replay = self.call("propose_booking", session, body, key=key + "-b")
 		self.assertRefused(replay, 409, "slot_no_longer_available", "slot_capacity_full")
 		self.assertEqual([r.name for r in self.confirmation_rows(session)], [r.name for r in before])
+
+
+class TestGetMyAppointments(BookingToolsTestCase):
+	def test_own_open_future_only_and_allow_listed_fields(self) -> None:
+		session = self.verified_session()
+		other = self.other_customer_session()
+		s1, s2, s3, s_closed, s_other = (next(self.slots) for _ in range(5))
+		a1 = self.book_ok(session, s1)
+		a2 = self.book_ok(session, s2)
+		a3 = self.book_ok(session, s3)
+		a_closed = self.book_ok(session, s_closed)
+		a_other = self.book_ok(other, s_other)
+
+		cancel_token = self.confirmed(
+			session,
+			action="cancel",
+			appointment_id=a_closed["appointment_id"],
+			expected_version=a_closed["version"],
+			reason="test",
+		)
+		self.assertEqual(
+			self.call(
+				"cancel",
+				session,
+				{
+					"appointment_id": a_closed["appointment_id"],
+					"expected_version": a_closed["version"],
+					"confirmation_token": cancel_token,
+					"reason": "test",
+				},
+			).status,
+			200,
+		)
+
+		with self.clock(s1 + datetime.timedelta(seconds=1)):
+			response = self.call("get_my_appointments", session)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(response.message["status"], "ok")
+		data = response.message["data"]
+		self.assertEqual(set(data), {"appointments", "truncated"})
+		self.assertFalse(data["truncated"])
+		self.assertEqual(
+			[item["appointment_id"] for item in data["appointments"]],
+			[a2["appointment_id"], a3["appointment_id"]],
+		)
+		for item, start in zip(data["appointments"], (s2, s3), strict=True):
+			self.assertEqual(set(item), {"appointment_id", "starts_at", "service_code", "version"})
+			self.assertEqual(item["starts_at"], booking_api.booking.rfc3339(start))
+			self.assertEqual(item["service_code"], SERVICE)
+			row = self.appointment(item["appointment_id"])
+			self.assertEqual(item["version"], booking_api.booking.version_of(row))
+		body_json = frappe.as_json(response.body)
+		self.assertNotIn(a1["appointment_id"], body_json)
+		self.assertNotIn(a_closed["appointment_id"], body_json)
+		self.assertNotIn(a_other["appointment_id"], body_json)
+		self.assertNotIn(OTHER_CUSTOMER, body_json)
+
+	def test_date_filter_returns_only_that_local_day(self) -> None:
+		session = self.verified_session()
+		s1 = next(self.slots)
+		s2 = next(s for s in self.slots if s.date() > s1.date())
+		a1 = self.book_ok(session, s1)
+		a2 = self.book_ok(session, s2)
+
+		day1 = self.call("get_my_appointments", session, {"date": s1.date().isoformat()})
+		self.assertEqual(day1.status, 200, day1.body)
+		self.assertEqual(
+			[item["appointment_id"] for item in day1.message["data"]["appointments"]],
+			[a1["appointment_id"]],
+		)
+
+		day2 = self.call("get_my_appointments", session, {"date": s2.date().isoformat()})
+		self.assertEqual(day2.status, 200, day2.body)
+		self.assertEqual(
+			[item["appointment_id"] for item in day2.message["data"]["appointments"]],
+			[a2["appointment_id"]],
+		)
+
+		empty = self.call(
+			"get_my_appointments",
+			session,
+			{"date": (s2.date() + datetime.timedelta(days=1)).isoformat()},
+		)
+		self.assertEqual(empty.status, 200, empty.body)
+		self.assertEqual(empty.message["data"], {"appointments": [], "truncated": False})
+
+		bad = self.call("get_my_appointments", session, {"date": "tomorrow"})
+		self.assertEqual(bad.status, 400, bad.body)
+
+	def test_limit_and_truncated_flag(self) -> None:
+		session = self.verified_session()
+		s1, s2, s3 = (next(self.slots) for _ in range(3))
+		a1 = self.book_ok(session, s1)
+		a2 = self.book_ok(session, s2)
+		self.book_ok(session, s3)
+
+		with patch.object(booking_api.booking, "APPOINTMENT_LIST_LIMIT", 2):
+			response = self.call("get_my_appointments", session)
+		self.assertEqual(response.status, 200, response.body)
+		data = response.message["data"]
+		self.assertTrue(data["truncated"])
+		self.assertEqual(
+			[item["appointment_id"] for item in data["appointments"]],
+			[a1["appointment_id"], a2["appointment_id"]],
+		)
+
+	def test_unverified_and_unknown_field_refused(self) -> None:
+		_sid, anonymous = self.session()
+		refused = self.call("get_my_appointments", anonymous)
+		self.assertRefused(refused, 403, "policy_refused", "verification_required")
+
+		verified = self.verified_session()
+		for field in ("customer_id", "contact_id", "appointment_id"):
+			bad = self.call("get_my_appointments", verified, {field: "anything"})
+			self.assertEqual(bad.status, 400, bad.body)
+
+		wrong_verb = http("POST", BASE + "get_my_appointments", headers={**self.ai.auth, **verified}, json_body={})
+		self.assertEqual(wrong_verb.status, 405, wrong_verb.body)
+
+	def test_returned_version_accepted_by_propose_reschedule_and_stale_refused(self) -> None:
+		session = self.verified_session()
+		s1, s2, s3 = (next(self.slots) for _ in range(3))
+		self.book_ok(session, s1)
+
+		listed = self.call("get_my_appointments", session)
+		self.assertEqual(listed.status, 200, listed.body)
+		(item,) = listed.message["data"]["appointments"]
+
+		token = self.confirmed(
+			session,
+			action="reschedule",
+			slot_id=slot_id(s2),
+			appointment_id=item["appointment_id"],
+			expected_version=item["version"],
+		)
+		moved = self.call(
+			"reschedule",
+			session,
+			{
+				"appointment_id": item["appointment_id"],
+				"new_slot_id": slot_id(s2),
+				"expected_version": item["version"],
+				"confirmation_token": token,
+			},
+		)
+		self.assertEqual(moved.status, 200, moved.body)
+
+		stale = self.call(
+			"propose_booking",
+			session,
+			{
+				"action": "reschedule",
+				"slot_id": slot_id(s3),
+				"appointment_id": item["appointment_id"],
+				"expected_version": item["version"],
+			},
+		)
+		self.assertRefused(stale, 409, "version_conflict", "version_mismatch")

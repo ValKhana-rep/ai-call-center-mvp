@@ -37,6 +37,7 @@ def test_contract_tables_match_docs12_section_2_1() -> None:
         "ticket.create_ticket": ("POST", True),
         "ticket.escalate": ("POST", True),
         "booking.find_slots": ("GET", False),
+        "booking.get_my_appointments": ("GET", False),
         "booking.propose_booking": ("POST", True),
         "booking.confirm_booking_choice": ("POST", False),
         "booking.book": ("POST", True),
