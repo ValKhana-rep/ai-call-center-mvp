@@ -188,3 +188,23 @@ export function finishReservation(path, reservationId, outcome) {
     return { recorded: false, halted, haltMarker: halted ? haltPathFor(path) : null, ledgerMessage: `ledger NOT updated: ${msg}` };
   }
 }
+
+// Holds the run's reservation without finalizing it: the entry stays IN_PROGRESS and a halt marker is written,
+// so the ledger refuses every further reservation until the operator resolves it. Never throws.
+export function holdReservation(path, reservationId, reason) {
+  const halted = writeHaltMarker(path, { reason, reservation_id: reservationId, outcome: "HELD" });
+  return {
+    recorded: false,
+    halted,
+    haltMarker: halted ? haltPathFor(path) : null,
+    ledgerMessage: `ledger NOT finalized: ${reason}; reservation stays IN_PROGRESS`,
+  };
+}
+
+// Settles the run's one reservation. A stop rule marks it FAILED-STOP. DONE is written only when the worker log
+// was read to its end and no stop fired; when log coverage is not established, the reservation is held instead.
+export function settleRun(path, reservationId, { stopRule = null, logComplete }) {
+  if (stopRule) return finishReservation(path, reservationId, { status: FAILED_STOP, rule: stopRule });
+  if (!logComplete) return holdReservation(path, reservationId, "worker log coverage not established");
+  return finishReservation(path, reservationId, { status: DONE });
+}

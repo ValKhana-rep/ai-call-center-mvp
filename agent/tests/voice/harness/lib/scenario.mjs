@@ -42,7 +42,9 @@ const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
 // Also run before any reservation. A dated WAV is accepted only when the manifest records the sha256 of the
 // run-params file it was generated from (run_params_sha256, written by gen_wavs.ps1 -UpdateManifest) and that
 // file on disk still hashes to it. Editing the date after regeneration therefore refuses the live run.
-export function assertLiveWavs(doc, wavDir) {
+// The bound weekday_date must also sit inside the booking window at the time of the live run: a hash that
+// still matches does not keep an old date alive (see assertBookingWindow). `now` is injectable for the tests.
+export function assertLiveWavs(doc, wavDir, now = new Date()) {
   const manifest = JSON.parse(readFileSync(join(wavDir, "manifest.json"), "utf8").replace(/^﻿/, ""));
   for (const s of doc.steps) {
     if (s.do !== "speak") continue;
@@ -64,8 +66,35 @@ export function assertLiveWavs(doc, wavDir) {
     if (!/^[0-9a-f]{64}$/.test(entry.run_params_sha256 ?? "")) {
       throw new Error(`live run refused: ${s.wav} is not bound to its run params (no run_params_sha256)`);
     }
+    const paramsText = readFileSync(join(wavDir, name), "utf8").replace(/^﻿/, "");
     if (sha256Hex(readFileSync(join(wavDir, name))) !== entry.run_params_sha256) {
       throw new Error(`live run refused: ${s.wav} was generated from different run params; regenerate it`);
     }
+    let params;
+    try { params = JSON.parse(paramsText); } catch { throw new Error(`live run refused: ${s.wav} run params are not valid JSON`); }
+    assertBookingWindow(params?.weekday_date, now);
+  }
+}
+
+// The booking window the step 9 WAV is generated for: 1 to 14 calendar days ahead of today, counted in the
+// harness's time zone (America/Jamaica, the same zone the caller browser uses). gen_wavs.ps1 enforces the same
+// window when it writes the WAV; this check repeats it at live preflight so an old WAV cannot go out unchanged.
+export const BOOKING_WINDOW = Object.freeze({ minDaysAhead: 1, maxDaysAhead: 14, timeZone: "America/Jamaica" });
+const DAY_MS = 86400000;
+
+export function assertBookingWindow(weekdayDate, now = new Date()) {
+  const valid = typeof weekdayDate === "string"
+    && /^\d{4}-\d{2}-\d{2}$/.test(weekdayDate)
+    && new Date(`${weekdayDate}T00:00:00Z`).toISOString().slice(0, 10) === weekdayDate;
+  if (!valid) throw new Error("live run refused: step 9 run params carry no valid weekday_date");
+  const today = new Intl.DateTimeFormat("en-CA", {
+    timeZone: BOOKING_WINDOW.timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(now);
+  const ahead = Math.round((Date.parse(`${weekdayDate}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / DAY_MS);
+  if (ahead < BOOKING_WINDOW.minDaysAhead || ahead > BOOKING_WINDOW.maxDaysAhead) {
+    throw new Error(
+      `live run refused: step 9 weekday_date is outside the ${BOOKING_WINDOW.maxDaysAhead}-day booking window `
+      + `(${BOOKING_WINDOW.minDaysAhead} to ${BOOKING_WINDOW.maxDaysAhead} days ahead of today)`,
+    );
   }
 }

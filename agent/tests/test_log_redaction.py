@@ -399,7 +399,7 @@ class ConnectionClosedError(Exception):
 
 STOP_CASES: list[tuple[str, Any]] = [
     ("quota", lambda: ClientError(429, "RESOURCE_EXHAUSTED", f"quota for {MARKER}")),
-    ("rate_limit", lambda: ClientError(429, "RESOURCE_EXHAUSTED", f"Rate limit exceeded {MARKER}")),
+    ("rate_limit", lambda: ClientError(429, "TOO_MANY_REQUESTS", f"Rate limit exceeded {MARKER}")),
     ("permission", lambda: ClientError(403, "PERMISSION_DENIED", f"no access {MARKER}")),
     (
         "model_access",
@@ -459,3 +459,68 @@ def test_every_category_the_redaction_can_emit_is_allowlisted() -> None:
     assert stop_reason_for(None, "anything at all") in STOP_REASONS
     expected = {"quota", "rate_limit", "permission", "model_access", "auth_invalid", "none"}
     assert expected == STOP_REASONS
+
+
+# ---- typed handshake rejections (websockets InvalidStatus carries the HTTP status on .response) ----
+
+HANDSHAKE_FIXTURE = (
+    Path(__file__).resolve().parent
+    / "voice"
+    / "harness"
+    / "test"
+    / "fixtures"
+    / "worker-handshake-stop-records.txt"
+)
+
+
+def handshake_error(status: int) -> Exception:
+    """A real websockets InvalidStatus for a rejected upgrade, built with the installed classes."""
+    from websockets.datastructures import Headers
+    from websockets.exceptions import InvalidStatus
+    from websockets.http11 import Response
+
+    return InvalidStatus(Response(status, "rejected", Headers(), b""))
+
+
+def handshake_fixture() -> dict[int, tuple[str, str]]:
+    """HTTP status -> (expected stop_reason, exact redacted line)."""
+    out: dict[int, tuple[str, str]] = {}
+    for raw in HANDSHAKE_FIXTURE.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.startswith("#"):
+            continue
+        left, text = raw.split(" | ", 1)
+        status, reason = left.split()
+        out[int(status)] = (reason, text)
+    return out
+
+
+@pytest.mark.parametrize("status", [403, 404, 429])
+def test_handshake_rejection_emits_its_stop_category(sinks: list[Capture], status: int) -> None:
+    """The status is read from the typed handshake response before the details are dropped."""
+    from receptionist.log_redaction import stop_reason_for
+
+    exc = handshake_error(status)
+    assert stop_reason_for(exc) != "none"
+    logging.getLogger(PLUGIN_LOGGER).warning("connect failed", extra={"error": exc})
+    emitted = [r.getMessage() for r in sinks[0].records if r.name == PLUGIN_LOGGER]
+    reason, text = handshake_fixture()[status]
+    assert emitted == [text]
+    assert f"stop_reason={reason})" in emitted[0]
+    assert "HTTP" not in emitted[0], "the handshake text is never written"
+
+
+def test_handshake_status_codes_map_to_the_expected_categories() -> None:
+    from receptionist.log_redaction import stop_reason_for
+
+    assert stop_reason_for(handshake_error(403)) == "permission"
+    assert stop_reason_for(handshake_error(404)) == "model_access"
+    assert stop_reason_for(handshake_error(429)) == "rate_limit"
+    assert stop_reason_for(handshake_error(500)) == "none"
+
+
+def test_typed_fields_decide_and_the_free_text_is_not_scanned() -> None:
+    """A typed 500 is an ordinary failure even when the text says quota: the text is read only untyped."""
+    from receptionist.log_redaction import stop_reason_for
+
+    assert stop_reason_for(ClientError(500, "INTERNAL", "quota exceeded")) == "none"
+    assert stop_reason_for(RuntimeError("quota exceeded"), "") == "quota"

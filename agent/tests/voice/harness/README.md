@@ -23,7 +23,7 @@ variable), and offline output goes to `out-offline/` inside this folder (git-ign
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
 | Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**. On a refusal the verdict is replaced by a fresh minimal report (`status: REFUSED_LEAK`, scenario, mode, and each file name with its rule); that report is scanned too, and the in-memory verdict is never written on this path. The run exits 3. |
 | Record snapshots (HUB) | `scripts/acceptance/acc_voice_records.py` on the Hub | Taken ON THE HUB with the read-back identity there; the read-back key never leaves the Hub and this machine runs no record program. The harness only checks the finished pre-run file named by `ACC_VOICE_PRERUN_SNAPSHOT` (complete, matches baseline, `taken_at` within 30 min). Post-hangup snapshot and record checks are Hub steps (RECORD-CHECKS-AND-CLEANUP.md). |
-| Stop rule | `lib/stoprules.mjs` + `lib/counter.mjs` | One rule registry (`STOP_RULE_NAMES`); the ledger's markable set is derived from it, so a rule the matcher can emit is always markable. The worker's redacted record carries `stop_reason=quota`, `rate_limit`, `permission`, `model_access` or `auth_invalid`, and that field is the primary signal. Text patterns cover the harness's own errors and SDK wordings only; local lines (`Errno`, a local model, the VAD, `process exited with code`) never match them. A WebSocket 1008, `API key not valid` or `reported as leaked` is `auth_invalid`. The worker log is tailed from its END when the harness starts, so earlier lines never count, and it is read to EOF before the verdict is sealed. A stop rule marks the reservation `FAILED-STOP` by its reservation id; the call stays counted and the ledger refuses further reservations. Only the rule id is written to the transcript, events and verdict. The process exits `2` on `FAILED-STOP`, `4` when the ledger could not be finalized (`3` is the leak refusal) (the console prints `LEDGER NOT HALTED – operator action required`), and `1` for `FAIL`. |
+| Stop rule | `lib/stoprules.mjs` + `lib/counter.mjs` | One rule registry (`STOP_RULE_NAMES`); the ledger's markable set is derived from it, so a rule the matcher can emit is always markable. The worker's redacted record carries `stop_reason=quota`, `rate_limit`, `permission`, `model_access` or `auth_invalid`, and that field is the primary signal. Text patterns cover the harness's own errors and SDK wordings only; local lines (`Errno`, a local model, the VAD, `process exited with code`) never match them. A WebSocket 1008, `API key not valid` or `reported as leaked` is `auth_invalid`. The worker log is tailed from its END when the harness starts, so earlier lines never count. The tail tracks the file's identity (device, inode, birth time): a replaced file is read again from its first byte, a truncated one likewise, and the log is drained to EOF after browser teardown. If the log cannot be read to its end (for example it was removed), log coverage is not established: the reservation is held `IN_PROGRESS` behind a halt marker and is never finalized as `DONE`. The HTTP status patterns (`http_403`, `http_429`) apply only to a line that names a Google / Gemini host or names no host; a backend (ACC/Frappe) 403 or 429 line is never a provider stop. A worker record for a rejected WebSocket handshake carries its HTTP status (403 permission, 404 model access, 429 rate limit). A stop rule marks the reservation `FAILED-STOP` by its reservation id; the call stays counted and the ledger refuses further reservations. Only the rule id is written to the transcript, events and verdict. The process exits `2` on `FAILED-STOP`, `4` when the ledger could not be finalized (the console prints `LEDGER NOT FINALIZED – operator action required`; this takes precedence over the leak refusal, which is still reported), `3` for the leak refusal alone, and `1` for `FAIL`. |
 | Session lookup | `scripts/acceptance/acc_voice_records.py resolve-session` | Read-only. Maps the room name in `events.jsonl` (`token_claims.room`) to its `AI Session` (`external_session_ref`) and that session's `AI Operation` rows (`session_id`, with target doctype and name). Exactly one session must match. Not run by the harness; see the runbook, section 2.1. |
 
 Not done, on purpose:
@@ -180,7 +180,7 @@ current end, so lines written before the run never count. Do not reuse a log fro
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs` (76 tests): env parsing, redaction and the leak check, leak
+`npm test` runs `test/unit.test.mjs` (87 tests): env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
@@ -189,9 +189,12 @@ the live-mode refusals, token claim decoding, scenario validation, the call plan
 placeholder flag and the run_params binding of the regenerated step 9 WAV, the stop rules (realistic SDK lines,
 the worker `stop_reason` field, provider fixtures, local-line exclusions, benign negatives, case, the full-text
 scan), the one rule registry (every rule persists FAILED-STOP, refuses the next reservation and exits 2), the
-in-progress reservation and finalize-by-id, the halt marker and the exit-3 path, the worker log tail (history
-ignored, a late 429 caught by the drain, multi-byte split reads, an unreadable path refused), the reason-only
-report, and the strict pre-run freshness. No network, browser or site is used.
+in-progress reservation and finalize-by-id, the halt marker, the settle rule (DONE only with log coverage), the
+operator exit codes (the ledger failure takes precedence over the leak refusal), the worker log tail (history
+ignored, a late 429 caught by the drain, multi-byte split reads, an unreadable path refused, a file replaced by a
+larger one or removed), the provider scoping of HTTP status lines, the rejected-handshake records, the reason-only
+report, the booking window of the step 9 WAV (1 to 14 days ahead, in the harness zone), and the strict pre-run
+freshness. No network, browser or site is used.
 
 ## Known limits (Phase 1 gaps)
 
@@ -205,8 +208,11 @@ further calls until the operator confirms the ledger and removes the `.lock` fil
 
 A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize writes `<ledger>.halt`; either one refuses every further reservation. Nothing clears them automatically.
 
-1. Do not start another call. Collect the run directory (`verdict.json`, `events.jsonl`) and note the reservation id.
-2. Decide what the reservation was: if the call connected at all, it **counts** toward the cap of 3, whatever the outcome.
-3. Edit the ledger by hand: set that entry's status to `FAILED-STOP` (stop rule fired) or `FAIL` (any other failure), keep it in the history, and record the reason and your name in its `note`.
+1. Do not start another call. Collect the run directory (`verdict.json`, `events.jsonl`) and note the reservation id from the ledger entry.
+2. Every reservation counts toward the cap of 3, whatever its outcome. The cap is never reset.
+3. Edit the ledger by hand. Set that entry's `status` to one of the two statuses the harness writes:
+   - `FAILED-STOP`, with `stop_rule` set to the rule the run reported, when a stop rule fired (or when the worker log shows a stop line, if the run could not read the log to its end);
+   - `DONE`, when no stop rule fired and the call otherwise ran to its end. Any `FAIL` verdict stays in the run folder's `verdict.json`.
+   Keep the entry in the history, and record the reason and your name in its `note`.
 4. Delete `<ledger>.halt` only after step 3, and only if the ledger now shows no `IN_PROGRESS` entry.
-5. Record the action in the run's evidence folder. A cleared halt never resets the call cap.
+5. Record the action in the run's evidence folder.

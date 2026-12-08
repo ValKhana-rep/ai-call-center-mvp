@@ -21,12 +21,13 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, finishReservation, FAILED_STOP, DONE, CallCapReached } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached } from "./lib/counter.mjs";
 import { debugRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
-import { createStopWatcher, createLogTail, assertReadableLogFile, scanText, exitCodeForStatus } from "./lib/stoprules.mjs";
+import { createStopWatcher, createLogTail, assertReadableLogFile, scanText } from "./lib/stoprules.mjs";
+import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
@@ -131,6 +132,8 @@ async function main(args) {
   };
   // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
   const stopWatch = args.offline ? null : createLogTail(workerLogPath, createStopWatcher(onStop));
+  // Log coverage: true unless the worker log could not be read to its end at shutdown (set in finally).
+  let logComplete = true;
 
   try {
     server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
@@ -446,21 +449,22 @@ async function main(args) {
     log.event("harness_error", { reason });
     if (err instanceof CallCapReached) verdict.failures.push({ step: "cap", reason: "call cap reached" });
   } finally {
-    // Read every byte the worker wrote up to EOF before the verdict is sealed. A failed read fails the run.
-    const drained = stopWatch ? stopWatch.drain() : { complete: true };
-    if (!drained.complete) verdict.failures.push({ step: "worker-log", reason: "worker log could not be read to its end at shutdown" });
     if (hardTimer) clearTimeout(hardTimer);
     if (browser) await withTimeout(browser.close(), 10000).catch(() => {});
     if (server) server.close();
+    // Drain the worker log AFTER browser teardown, so every byte written up to EOF is read before the verdict is
+    // sealed. Coverage that cannot be established (file removed, replaced and unreadable, unreadable at EOF) is
+    // a failure of the run, and the reservation is never finalized as DONE (settleRun below).
+    if (stopWatch) logComplete = stopWatch.drain().complete;
+    if (!logComplete) verdict.failures.push({ step: "worker-log", reason: "worker log coverage not established: it could not be read to its end at shutdown" });
     log.event("run_end", {});
   }
   // A stop rule marks the reserved call FAILED-STOP (still counted). Nothing is retried after this point.
-  // Every reservation is finalized by its id. A failed finalize leaves the entry IN_PROGRESS and writes a halt
-  // marker; the run then exits 3 and prints the operator line (see the end of main).
+  // The reservation is settled by its id: DONE only with log coverage and no stop; a stop is FAILED-STOP; otherwise
+  // it is held IN_PROGRESS behind a halt marker. A ledger that cannot be written exits 4 (see operatorExit).
   let ledgerFailure = null;
   if (reservation) {
-    const outcome = stopRule ? { status: FAILED_STOP, rule: stopRule } : { status: DONE };
-    const fin = finishReservation(ledgerPath, reservation.reservationId, outcome);
+    const fin = settleRun(ledgerPath, reservation.reservationId, { stopRule, logComplete });
     verdict.ledger = fin.ledgerMessage;
     if (!fin.recorded) {
       ledgerFailure = fin;
@@ -501,21 +505,17 @@ async function main(args) {
     const verdictPath = join(runDir, "verdict.json");
     writeFileSync(verdictPath, JSON.stringify(buildRefusalReport(scenario.id, mode, leaks), null, 2) + "\n");
     const refusalLeaks = purgeLeaks([verdictPath], runDir, assertClean);
-    console.error(`bundle refused: ${leaks.map((l) => `${l.file} (${l.rule}, deleted)`).join("; ")}${refusalLeaks.length ? "; refusal report withheld" : ""}`);
-    return 3;
+    const leakMessage = `bundle refused: ${leaks.map((l) => `${l.file} (${l.rule}, deleted)`).join("; ")}${refusalLeaks.length ? "; refusal report withheld" : ""}`;
+    // A ledger that could not be finalized still wins (exit 4), and the leak is reported as well (see lib/exit.mjs).
+    return operatorExit({ status: verdict.status, leakMessage, ledgerFailure });
   }
   const sums = walk(runDir).map((f) => `${createHash("sha256").update(readFileSync(f)).digest("hex")}  ${f.slice(runDir.length + 1).replaceAll("\\", "/")}`);
   writeFileSync(join(runDir, "SHA256SUMS.txt"), sums.join("\n") + "\n");
   const who = process.env.USERNAME || "";
   const acl = who ? spawnSync("icacls", [runDir, "/inheritance:r", "/grant:r", `${who}:(OI)(CI)F`], { windowsHide: true }).status : "no USERNAME";
   console.log(`${scenario.id} ${mode}: ${verdict.status}; bundle ${runDir}; acl exit ${acl}`);
-  // FAILED-STOP exits 2 (a stop rule fired); FAIL exits 1; passes exit 0.
-  if (ledgerFailure) {
-    console.error("LEDGER NOT HALTED – operator action required");
-    console.error(ledgerFailure.halted ? `campaign halted by halt marker: ${ledgerFailure.haltMarker}` : "campaign halt marker NOT written; the ledger entry stays IN_PROGRESS");
-    return 4;
-  }
-  return exitCodeForStatus(verdict.status);
+  // Exit codes: FAILED-STOP 2, FAIL 1, pass 0, ledger not finalized 4 (see lib/exit.mjs).
+  return operatorExit({ status: verdict.status, ledgerFailure });
 }
 
 // ---- helpers -----------------------------------------------------------------------------------

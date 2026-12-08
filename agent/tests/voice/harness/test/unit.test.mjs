@@ -20,8 +20,10 @@ import { describeWav } from "../lib/wavs.mjs";
 import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS, snapshotFreshProblem, PRERUN_MAX_AGE_MS } from "../lib/baseline.mjs";
 import { markFailedStop, finalizeReservation, finishReservation, reserveCallRecord, writeHaltMarker, haltPathFor, FAILED_STOP, IN_PROGRESS, DONE, STOP_RULES } from "../lib/counter.mjs";
 import { stopRuleForLine, scanText, createStopWatcher, createLogTail, exitCodeForStatus, STOP_RULE_NAMES, STOP_REASON_RULES, STOP_PATTERNS } from "../lib/stoprules.mjs";
-import { appendFileSync, readdirSync, unlinkSync } from "node:fs";
-import { assertLiveWavs, DATED_WAVS } from "../lib/scenario.mjs";
+import { appendFileSync, readdirSync, unlinkSync, renameSync } from "node:fs";
+import { assertLiveWavs, assertBookingWindow, DATED_WAVS } from "../lib/scenario.mjs";
+import { settleRun, holdReservation } from "../lib/counter.mjs";
+import { operatorExit, ledgerFailureLines, LEDGER_NOT_FINALIZED_EXIT, LEAK_REFUSAL_EXIT } from "../lib/exit.mjs";
 import { createHash } from "node:crypto";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -540,20 +542,41 @@ function liveFolder({ placeholder = false, bind = "match", dateSource = "run-par
   return dir;
 }
 
+// A fixed clock for the live gate: 2026-12-08 in the harness zone. The committed run params (2026-12-09) are one day ahead.
+const NOW = new Date("2026-12-08T12:00:00Z");
+
 test("the regenerated step 9 WAV passes the live gate only when bound to the current run params", () => {
   const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
-  assert.doesNotThrow(() => assertLiveWavs(scenario, liveFolder({ bind: "match" })));
+  assert.doesNotThrow(() => assertLiveWavs(scenario, liveFolder({ bind: "match" }), NOW));
   // Run params edited after regeneration: the recorded hash no longer matches the file.
   const edited = JSON.stringify({ weekday_date: "2026-12-10", call: "call2" });
   const drift = liveFolder({ bind: "match", paramsText: edited });
   writeFileSync(join(drift, "run-params-call2.json"), JSON.stringify({ weekday_date: "2026-12-11", call: "call2" }));
-  assert.throws(() => assertLiveWavs(scenario, drift), /generated from different run params/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "none" })), /not bound to its run params/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "other" })), /different run params/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "malformed" })), /not bound to its run params/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ placeholder: true, bind: "match" })), /is a placeholder/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ dateSource: "run-params:missing.json", bind: "match" })), /names no run-params file/);
-  assert.throws(() => assertLiveWavs(scenario, liveFolder({ dateSource: "run-params:../secret.json", bind: "match" })), /names no run-params file/);
+  assert.throws(() => assertLiveWavs(scenario, drift, NOW), /generated from different run params/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "none" }), NOW), /not bound to its run params/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "other" }), NOW), /different run params/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ bind: "malformed" }), NOW), /not bound to its run params/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ placeholder: true, bind: "match" }), NOW), /is a placeholder/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ dateSource: "run-params:missing.json", bind: "match" }), NOW), /names no run-params file/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ dateSource: "run-params:../secret.json", bind: "match" }), NOW), /names no run-params file/);
+});
+
+test("booking window: a bound weekday_date in the past is refused at live preflight, even with a matching hash", () => {
+  const scenario = loadScenario(join(HARNESS, "scenarios", "call2.yaml"), WAV_DIR);
+  const params = (d) => JSON.stringify({ weekday_date: d, call: "call2" });
+  // The pinned hash matches in every case below: only the date decides.
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ paramsText: params("2000-01-03") }), NOW), /outside the 14-day booking window/);
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ paramsText: params("2026-12-08") }), NOW), /outside the 14-day booking window/, "today is not ahead");
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ paramsText: params("2026-12-23") }), NOW), /outside the 14-day booking window/, "15 days ahead");
+  assert.doesNotThrow(() => assertLiveWavs(scenario, liveFolder({ paramsText: params("2026-12-22") }), NOW), "14 days ahead is inside");
+  assert.throws(() => assertLiveWavs(scenario, liveFolder({ paramsText: params("2026-02-30") }), NOW), /no valid weekday_date/);
+});
+
+test("booking window counts days in the harness zone (America/Jamaica, UTC-5), not UTC", () => {
+  // 06:00 UTC on 9 Dec is 01:00 on 9 Dec in Jamaica: that day is today, so it is not ahead.
+  assert.throws(() => assertBookingWindow("2026-12-09", new Date("2026-12-09T06:00:00Z")), /outside the 14-day booking window/);
+  // 03:00 UTC on 9 Dec is still 22:00 on 8 Dec in Jamaica: 9 Dec is one day ahead.
+  assert.doesNotThrow(() => assertBookingWindow("2026-12-09", new Date("2026-12-09T03:00:00Z")));
 });
 
 // ---- stop rules (quota, rate limit, model access) and the Hub-only snapshot path ----------------
@@ -585,7 +608,7 @@ test("stop rule: ordinary worker lines do not stop the run", () => {
 });
 
 test("stop rule: the reason never echoes the matching line (only the fixed rule name)", () => {
-  const secretish = "status 429 with https://example.test/?key=SYNTHETIC-VALUE-123";
+  const secretish = "status 429 with https://generativelanguage.googleapis.com/?key=SYNTHETIC-VALUE-123";
   const rule = scanText(secretish);
   assert.equal(rule, "http_429");
   assert.ok(!String(rule).includes("SYNTHETIC"));
@@ -694,7 +717,11 @@ test("log tail: the run's stop watcher starts at the end of the file recorded be
   const tailAt = src.indexOf("createLogTail(workerLogPath");
   const reserveAt = src.indexOf("reserveCallRecord(ledgerPath");
   assert.ok(tailAt > 0 && reserveAt > tailAt, "the tail is created before the first reservation");
-  assert.match(src, /const drained = stopWatch \? stopWatch\.drain\(\)/, "the drain runs before the verdict is sealed");
+  assert.match(src, /if \(stopWatch\) logComplete = stopWatch\.drain\(\)\.complete;/, "the drain sets log coverage");
+  assert.ok(
+    src.indexOf("stopWatch.drain()") > src.indexOf("browser.close()"),
+    "the drain runs after browser teardown, and before the verdict is sealed",
+  );
   assert.doesNotMatch(src, /watchLogFile/);
 });
 
@@ -777,7 +804,7 @@ test("run-call scans the full error text before it shortens the report copy, and
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.equal((src.match(/scanText\(fullText\)/g) || []).length, 2, "both error paths scan the full text");
   assert.doesNotMatch(src, /scanText\(reason\)/, "no scan of the truncated copy");
-  assert.match(src, /return exitCodeForStatus\(verdict\.status\)/);
+  assert.match(src, /return operatorExit\(\{ status: verdict\.status, ledgerFailure \}\)/);
 });
 
 // ---- one rule registry, reservations in progress, finalize by id, and the halt marker -------------
@@ -1017,7 +1044,7 @@ test("reason only: a matched harness error is written as its rule id, never as i
   assert.match(src, /function reasonFor\(fullText, rule\) \{\s*return rule \? `stop-rule:\$\{rule\}` : fullText\.slice\(0, 200\);\s*\}/);
   assert.equal((src.match(/fullText\.slice\(0, 200\)/g) || []).length, 1, "the text copy is only the no-rule fallback");
   assert.equal((src.match(/const reason = reasonFor\(fullText, rule\)/g) || []).length, 2, "both error paths use the helper");
-  const secret = "HTTP 429 https://example.test/?key=SYNTHETIC-VALUE-456";
+  const secret = "HTTP 429 https://generativelanguage.googleapis.com/?key=SYNTHETIC-VALUE-456";
   const rule = scanText(secret);
   assert.equal(rule, "http_429");
   assert.ok(!`stop-rule:${rule}`.includes("SYNTHETIC"));
@@ -1031,11 +1058,155 @@ test("pre-run freshness is strict: exactly 30 minutes is stale; 60 s of future s
   assert.match(snapshotFreshProblem({ taken_at: "2026-12-09T13:01:01Z" }, now), /in the future/);
 });
 
-test("ledger not finalized: the run prints the operator line and exits 3, distinct from FAILED-STOP (2) and FAIL (1)", () => {
-  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
-  assert.match(src, /console\.error\("LEDGER NOT HALTED – operator action required"\);/);
-  const block = src.slice(src.indexOf("if (ledgerFailure) {"), src.indexOf("return exitCodeForStatus(verdict.status);"));
-  assert.match(block, /return 4;/);
-  assert.match(src, /const fin = finishReservation\(ledgerPath, reservation\.reservationId, outcome\);/);
-  assert.match(src, /outcome = stopRule \? \{ status: FAILED_STOP, rule: stopRule \} : \{ status: DONE \}/);
+test("ledger not finalized: the operator exit is 4, distinct from FAILED-STOP (2), FAIL (1) and the leak refusal (3)", () => {
+  const lines = [];
+  const log = (line) => lines.push(line);
+  const fin = { recorded: false, halted: true, haltMarker: "x.halt", ledgerMessage: "ledger NOT updated: test" };
+  assert.equal(operatorExit({ status: "PREP_CHECKS_PASS", ledgerFailure: fin, log }), LEDGER_NOT_FINALIZED_EXIT);
+  assert.equal(LEDGER_NOT_FINALIZED_EXIT, 4);
+  assert.equal(operatorExit({ status: "FAILED-STOP", log }), 2);
+  assert.equal(operatorExit({ status: "FAIL", log }), 1);
+  assert.equal(operatorExit({ status: "CALL_COMPLETE_PENDING_RECORD_CHECKS", log }), 0);
+  assert.equal(LEAK_REFUSAL_EXIT, 3);
+  assert.deepEqual(ledgerFailureLines(fin)[0], "LEDGER NOT FINALIZED – operator action required");
+  assert.ok(ledgerFailureLines(fin).some((l) => l === "campaign halted by halt marker: x.halt"));
+});
+
+test("combined path: a ledger that cannot be finalized AND a leak refusal exit 4, and both are reported", () => {
+  const dir = tmp();
+  const ledger = join(dir, "call-counter.json");
+  writeLedger(ledger);
+  const { reservationId } = reserveCallRecord(ledger, "call2", 3);
+  unlinkSync(ledger); // the finalize cannot be written: the ledger file is gone
+  const fin = settleRun(ledger, reservationId, { stopRule: null, logComplete: true });
+  assert.equal(fin.recorded, false);
+  const lines = [];
+  const code = operatorExit({
+    status: "CALL_COMPLETE_PENDING_RECORD_CHECKS",
+    leakMessage: "bundle refused: verdict.json (token, deleted)",
+    ledgerFailure: fin,
+    log: (line) => lines.push(line),
+  });
+  assert.equal(code, 4, "ledger failure takes precedence over the leak refusal (3)");
+  assert.ok(lines.includes("bundle refused: verdict.json (token, deleted)"), "the leak is still reported");
+  assert.ok(lines.includes("LEDGER NOT FINALIZED – operator action required"));
+  assert.ok(lines.some((l) => l.startsWith("campaign halted by halt marker:")), "the halt marker is named");
+  assert.ok(
+    lines.indexOf("bundle refused: verdict.json (token, deleted)") < lines.indexOf("LEDGER NOT FINALIZED – operator action required"),
+    "the leak line comes first, then the operator block",
+  );
+  assert.equal(existsSync(haltPathFor(ledger)), true, "the campaign is halted on disk");
+});
+
+test("leak refusal alone exits 3, and the status is not consulted", () => {
+  const lines = [];
+  assert.equal(operatorExit({ status: "FAILED-STOP", leakMessage: "bundle refused: x", log: (l) => lines.push(l) }), 3);
+  assert.deepEqual(lines, ["bundle refused: x"]);
+});
+
+// ---- log coverage (file identity), provider scoping of HTTP lines, and handshake records ------------
+
+const QUOTA_RECORD = "provider error logged without detail (logger=livekit.plugins.google, error=ClientError, stop_reason=quota)";
+
+test("log tail: a file REPLACED by a larger one whose first line is a quota stop is read from byte 0 and stops the run", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "Gemini Realtime session connected\n");
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
+  // A new file, larger than the old offset, with the stop at its start: a size-only tail would skip it.
+  const staged = join(dir, "replacement.log");
+  writeFileSync(staged, `${QUOTA_RECORD}\n${"filler line that makes the replacement larger\n".repeat(200)}`);
+  renameSync(staged, log);
+  const result = tail.drain();
+  assert.equal(result.complete, true, "the replacement was read to its end");
+  assert.equal(result.stopped, "quota");
+  assert.deepEqual(seen, ["quota"]);
+});
+
+test("log tail: a truncated file is read again from its first byte", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "a long historical line that makes the file bigger than its replacement\n");
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
+  writeFileSync(log, `${QUOTA_RECORD}\n`);
+  assert.equal(tail.drain().complete, true);
+  assert.deepEqual(seen, ["quota"]);
+});
+
+test("log tail: a removed worker log is NOT complete coverage; the reservation is held, never DONE, and the next call is refused", () => {
+  const dir = tmp();
+  const log = join(dir, "worker.log");
+  writeFileSync(log, "Gemini Realtime session connected\n");
+  const ledger = join(dir, "call-counter.json");
+  writeLedger(ledger);
+  const seen = [];
+  const tail = createLogTail(log, createStopWatcher((rule) => seen.push(rule)), { intervalMs: 1000000 });
+  const { reservationId } = reserveCallRecord(ledger, "call2", 3);
+  unlinkSync(log);
+  const result = tail.drain();
+  assert.equal(result.complete, false, "coverage is not established");
+  const fin = settleRun(ledger, reservationId, { stopRule: null, logComplete: result.complete });
+  assert.equal(fin.recorded, false);
+  assert.equal(fin.halted, true, "a halt marker is written beside the ledger");
+  const last = readCounter(ledger).history.at(-1);
+  assert.equal(last.status, IN_PROGRESS, "the entry is not DONE");
+  assert.equal(existsSync(haltPathFor(ledger)), true);
+  assert.throws(() => reserveCallRecord(ledger, "call3", 3), /refusing to reserve a call/, "the next call is refused");
+  assert.equal(readCounter(ledger).calls, 2, "no further call was counted");
+});
+
+test("settleRun: DONE only with log coverage and no stop; a stop is FAILED-STOP by id; coverage lost is held", () => {
+  const dir = tmp();
+  const ledger = join(dir, "call-counter.json");
+  writeLedger(ledger);
+  const a = reserveCallRecord(ledger, "call2", 3).reservationId;
+  assert.equal(settleRun(ledger, a, { stopRule: null, logComplete: true }).recorded, true);
+  assert.equal(readCounter(ledger).history.at(-1).status, DONE);
+  const b = reserveCallRecord(ledger, "call3", 3).reservationId;
+  assert.equal(settleRun(ledger, b, { stopRule: "quota", logComplete: false }).recorded, true, "a stop wins over coverage");
+  assert.equal(readCounter(ledger).history.at(-1).status, FAILED_STOP);
+  assert.equal(readCounter(ledger).history.at(-1).stop_rule, "quota");
+});
+
+test("holdReservation writes a halt marker and leaves the entry IN_PROGRESS (never throws)", () => {
+  const dir = tmp();
+  const ledger = join(dir, "call-counter.json");
+  writeLedger(ledger);
+  const id = reserveCallRecord(ledger, "call2", 3).reservationId;
+  const fin = holdReservation(ledger, id, "worker log coverage not established");
+  assert.equal(fin.recorded, false);
+  assert.equal(fin.halted, true);
+  assert.match(fin.ledgerMessage, /stays IN_PROGRESS/);
+  assert.equal(readCounter(ledger).history.at(-1).status, IN_PROGRESS);
+});
+
+test("provider scoping: an ACC backend (Frappe) 403 or 429 line never stops the run; the same status on a Gemini host does", () => {
+  const frappe403 = 'HTTP Request: POST http://frappe.internal:8000/api/method/acc.voice "HTTP/1.1 403 Forbidden"';
+  const frappe429 = 'HTTP Request: GET http://frappe.internal:8000/api/resource/Contact "HTTP/1.1 429 Too Many Requests"';
+  assert.equal(stopRuleForLine(frappe403), null, "a backend 403 is not a Gemini permission stop");
+  assert.equal(stopRuleForLine(frappe429), null, "a backend 429 is not a Gemini rate-limit stop");
+  assert.equal(scanText(`${frappe403}\n${frappe429}\n`), null);
+  const gemini403 = 'HTTP Request: POST https://generativelanguage.googleapis.com/v1beta/models/x:generateContent "HTTP/1.1 403 Forbidden"';
+  const gemini429 = 'HTTP Request: POST https://generativelanguage.googleapis.com/v1beta/models/x:generateContent "HTTP/1.1 429 Too Many Requests"';
+  assert.equal(stopRuleForLine(gemini403), "http_403");
+  assert.equal(stopRuleForLine(gemini429), "http_429");
+});
+
+test("handshake records (real InvalidStatus, redacted by the worker) feed through the matcher to their stop", () => {
+  const rows = readFileSync(join(HERE, "fixtures", "worker-handshake-stop-records.txt"), "utf8")
+    .split(/\r?\n/)
+    .filter((l) => l && !l.startsWith("#"));
+  assert.equal(rows.length, 3, "one record per handshake status: 403, 404, 429");
+  const expected = { 403: "permission_denied", 404: "model_access", 429: "rate_limit" };
+  for (const row of rows) {
+    const [left, text] = row.split(" | ");
+    const [status, reason] = left.split(" ");
+    const seen = [];
+    const watcher = createStopWatcher((rule) => seen.push(rule));
+    assert.equal(watcher.feed(`${text}\n`), expected[status], `${status} -> ${reason}`);
+    assert.deepEqual(seen, [expected[status]], "the tail's matcher stops the run once, on this record");
+    assert.equal(STOP_REASON_RULES[reason], expected[status], "the worker category maps to the harness rule");
+  }
 });

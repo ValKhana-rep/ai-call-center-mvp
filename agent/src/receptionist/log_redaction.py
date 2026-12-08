@@ -116,28 +116,61 @@ _MODEL_TEXT: Final = re.compile(
 )
 
 
+_AUTH_WORDS: Final = frozenset({"UNAUTHENTICATED", "API_KEY_INVALID"})
+
+
 def _status_code(exc: BaseException) -> int | None:
-    """The HTTP status (google-genai ``code``) or WebSocket close code (``rcvd.code``), if any."""
+    """The typed status code: google-genai ``code``, a WebSocket close code (``rcvd.code``), or the
+    HTTP status of a rejected WebSocket handshake (websockets ``InvalidStatus.response.status_code``)."""
     rcvd = getattr(exc, "rcvd", None)
-    for candidate in (getattr(exc, "code", None), getattr(rcvd, "code", None)):
+    response = getattr(exc, "response", None)
+    for candidate in (
+        getattr(exc, "code", None),
+        getattr(rcvd, "code", None),
+        getattr(response, "status_code", None),
+    ):
         if isinstance(candidate, int) and not isinstance(candidate, bool):
             return candidate
     return None
 
 
-def stop_reason_for(exc: BaseException | None, text: str = "") -> str:
-    """One allowlisted category (or ``none``) for a provider failure, from codes, the status word
-    and the text. Returns only the category, never any of that text."""
-    code = _status_code(exc) if exc is not None else None
-    status = str(getattr(exc, "status", "") or "") if exc is not None else ""
-    blob = " ".join(part for part in (status, text, str(exc) if exc is not None else "") if part)
-    if code in (401, 1008) or _AUTH_TEXT.search(blob):
+def _typed_status_word(exc: BaseException) -> str:
+    """The typed status word (google-genai ``status``, e.g. ``RESOURCE_EXHAUSTED``), upper-cased."""
+    status = getattr(exc, "status", None)
+    return status.upper() if isinstance(status, str) else ""
+
+
+def _typed_reason(code: int | None, word: str) -> str:
+    """The category for a typed status code or status word. A 429 that names RESOURCE_EXHAUSTED is a
+    quota; any other 429 is a rate limit."""
+    if code in (401, 1008) or word in _AUTH_WORDS:
         return "auth_invalid"
-    if code == 429 or _QUOTA_TEXT.search(blob):
-        return "rate_limit" if _RATE_TEXT.search(blob) else "quota"
-    if code == 403 or _PERMISSION_TEXT.search(blob):
+    if code == 429 or word == "RESOURCE_EXHAUSTED":
+        return "quota" if word == "RESOURCE_EXHAUSTED" else "rate_limit"
+    if code == 403 or word == "PERMISSION_DENIED":
         return "permission"
-    if code == 404 or _MODEL_TEXT.search(blob):
+    if code == 404 or word == "NOT_FOUND":
+        return "model_access"
+    return "none"
+
+
+def stop_reason_for(exc: BaseException | None, text: str = "") -> str:
+    """One allowlisted category (or ``none``) for a provider failure. Typed fields decide whenever the
+    exception carries one (a status code or a status word); the free text is read only when it does not.
+    Returns only the category, never any of that text."""
+    if exc is not None:
+        code = _status_code(exc)
+        word = _typed_status_word(exc)
+        if code is not None or word:
+            return _typed_reason(code, word)
+    blob = " ".join(part for part in (text, str(exc) if exc is not None else "") if part)
+    if _AUTH_TEXT.search(blob):
+        return "auth_invalid"
+    if _QUOTA_TEXT.search(blob):
+        return "rate_limit" if _RATE_TEXT.search(blob) else "quota"
+    if _PERMISSION_TEXT.search(blob):
+        return "permission"
+    if _MODEL_TEXT.search(blob):
         return "model_access"
     return "none"
 
