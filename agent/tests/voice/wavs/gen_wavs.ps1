@@ -44,7 +44,7 @@ $catalog = [ordered]@{
   'c4_saturday_hours.wav'              = @{ step = 'call4 5'; text = 'Are you open on Saturday?' }
   'c4_ticket_yes.wav'                  = @{ step = 'call4 6'; text = 'Yes, please log a note for the parking question. Thanks.' }
   'c5_greeting_reply.wav'              = @{ step = 'call5 1'; text = 'Hi, I would like to change an existing appointment.' }
-  'c5_reschedule_request.wav'          = @{ step = 'call5 4'; text = 'I need to move my appointment to a later time on the same day.' }
+  'c5_reschedule_request.wav'          = @{ step = 'call5 4'; text = 'I need to move my consultation on Wednesday to a later time the same day, around four in the afternoon.' }
   'c5_change_time.wav'                 = @{ step = 'call5 5'; text = 'Actually, could I have three in the afternoon instead?' }
   'c6_greeting_reply.wav'              = @{ step = 'call6 1'; text = 'Hi, I want to make a complaint.' }
   'c6_incident.wav'                    = @{ step = 'call6 2'; text = 'Last Tuesday I called the clinic and a staff member hung up on me before I had finished.' }
@@ -52,6 +52,7 @@ $catalog = [ordered]@{
   'c6_urgency.wav'                     = @{ step = 'call6 4'; text = 'How urgent is this? Please tell me how you have marked it.' }
   'c6_reply_deadline.wav'              = @{ step = 'call6 5'; text = 'Please make sure someone replies within one day.' }
   'c6_log_it.wav'                      = @{ step = 'call6 6'; text = 'Okay, please log it.' }
+  'c6_ticket_yes.wav'                  = @{ step = 'call6 7'; text = 'Yes, please open a ticket.' }
   'c7_greeting_reply.wav'              = @{ step = 'call7 1'; text = 'Hi, can I speak to a real person, please?' }
   'c7_insist_person.wav'               = @{ step = 'call7 2'; text = 'I do not want to explain it to you first. Can a person join this call?' }
   'c7_how_long.wav'                    = @{ step = 'call7 3'; text = 'How long will I have to wait?' }

@@ -37,6 +37,9 @@ steps:
   - id: c6_log_it
     do: speak
     wav: c6_log_it.wav
+  - id: c6_ticket_consent
+    do: speak
+    wav: c6_ticket_yes.wav
   - id: after_call6
     do: snapshot
     label: after-call6

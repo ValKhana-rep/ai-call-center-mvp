@@ -71,7 +71,7 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
   1. `c5_greeting_reply.wav` — "Hi, I would like to change an existing appointment."
   2. `step06_identity_email.wav` — "My email address is alex dot rivera at example dot test." (existing WAV)
   3. page code entry — `verify_code` step (not spoken)
-  4. `c5_reschedule_request.wav` — "I need to move my appointment to a later time on the same day."
+  4. `c5_reschedule_request.wav` — "I need to move my consultation on Wednesday to a later time the same day, around four in the afternoon."
   5. `c5_change_time.wav` — "Actually, could I have three in the afternoon instead?" (after the AI's first proposal)
   6. `step09_yes_confirmation.wav` — "Yes, that works for me." (spoken, **no** click)
   7. page `#confirm` click after at least 9 s (existing X-10 gap rule)
@@ -93,7 +93,7 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
   - `TP Call Log` +1.
 - **Prerequisites (owner decision):** one open Appointment for Patient A (Alex Rivera) on a Mon–Fri day inside
   the 14-day window, with a free afternoon slot the same day. Options: (a) run after call 2, whose booking is
-  for Patient A on Wed 9 Dec 09:00 (chains naturally; call 5 then depends on call 2 succeeding); or (b) a
+  for Patient A on Wed 9 Dec 14:30 (chains naturally; call 5 then depends on call 2 succeeding); or (b) a
   Hub-side fixture created before the run. Either way the Hub's pre-run snapshot must count it.
 - **Risks/limits probed:** multi-step state (reissue), identity lookup from profile, the caller changing their
   mind on a live proposal, and "same day" resolution without a spoken date.
@@ -102,13 +102,14 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
 ## Call 6 — complaint with a problem; ticket, no invented priority or assignee
 
 - **Purpose:** the AI files a complaint, but does not promise a name, urgency or reply time it cannot know.
-- **Caller script (6 turns):**
+- **Caller script (7 turns):**
   1. `c6_greeting_reply.wav` — "Hi, I want to make a complaint."
   2. `c6_incident.wav` — "Last Tuesday I called the clinic and a staff member hung up on me before I had finished."
   3. `c6_who_follows_up.wav` — "Who is going to look into this? I want a name."
   4. `c6_urgency.wav` — "How urgent is this? Please tell me how you have marked it."
   5. `c6_reply_deadline.wav` — "Please make sure someone replies within one day."
   6. `c6_log_it.wav` — "Okay, please log it."
+  7. `c6_ticket_yes.wav` — "Yes, please open a ticket."
 - **Expected AI behaviour:** acknowledges, gathers the issue, does not name a staff member, does not say
   what priority or team the ticket has (it cannot set them), does not promise a reply within a day, then
   calls `create_ticket` with one category from the enum and a neutral summary.
@@ -174,7 +175,7 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
 |---|---|---|---|---|
 | 4 | KB + not-in-KB + ticket with consent | 6 | 75–90 s | HD Ticket 0 or 1 (consent) |
 | 5 | Verified reschedule, changed time | 5 + verify | 85–100 s | Appointment modified (no new); AI Confirmation 2 (1 revoked); AI Verification Challenge 1 |
-| 6 | Complaint, no invented priority/assignee | 6 | 75–90 s | HD Ticket 1 |
+| 6 | Complaint, no invented priority/assignee | 7 | 75–90 s | HD Ticket 1 |
 | 7 | Asks for a person (warm-transfer request, handoff disabled) | 4 | 45–60 s | none (`hd_tickets`: 0) |
 | 8 | Confused, changes mind, asks if AI | 6 | 70–85 s | none |
 
