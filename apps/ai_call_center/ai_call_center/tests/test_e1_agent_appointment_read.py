@@ -24,7 +24,8 @@ Real booking through the published tool first (``BookingToolsTestCase.book_ok``)
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 from unittest import mock
 
@@ -73,15 +74,41 @@ def perm_snapshot_excluding_agent() -> list[dict[str, Any]]:
 	return [row for row in rows if row["role"] != AGENT]
 
 
+@contextmanager
+def native_stand_in() -> Iterator[list[tuple[Callable[..., Any], dict[str, Any]]]]:
+	"""Stands in for the natives behind ``desk_guard``'s wrappers and yields the calls made to them. The wrappers reach
+	their native with ``frappe.call(original, **kwargs)``, but Frappe's permission check runs the controller
+	``has_permission`` hooks with ``frappe.call`` too, so only a call to a guarded native is intercepted (recorded and
+	answered ``"NATIVE"``); every other call runs for real."""
+	natives = [frappe.get_attr(path) for path in desk_guard.GUARDED]
+	real_call = frappe.call
+	calls: list[tuple[Callable[..., Any], dict[str, Any]]] = []
+
+	def call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+		if fn in natives:
+			calls.append((fn, kwargs))
+			return "NATIVE"
+		return real_call(fn, *args, **kwargs)
+
+	with mock.patch("frappe.call", call):
+		yield calls
+
+
+def unbuilt_assets() -> Any:
+	"""The test bench builds no assets, so ``frappe.utils.get_assets_json`` returns ``None`` and the ``printview`` page
+	template fails on its first ``include_style``. An empty manifest keeps the unbundled paths; the permission checks,
+	``before_print`` and the print format still run for real."""
+	return mock.patch("frappe.utils.get_assets_json", return_value={})
+
+
 class TestAgentAppointmentRead(BookingToolsTestCase):
 	def setUp(self) -> None:
 		super().setUp()
 		self.addCleanup(frappe.set_user, "Administrator")
 		self.agent = self.residue.user("e1-agent", [AGENT])
 		self.ai_with_agent = self.residue.user("e1-aiagent", [AGENT, boundary.AI_RECEPTIONIST])
-		self.agent_employee = self.residue.user(
-			"e1-agemp", [AGENT, EMPLOYEE]
-		)  # Agent plus owner-scoped staff rights
+		self.agent_employee = self.residue.user("e1-agemp", [AGENT])  # Agent plus owner-scoped staff rights
+		self.grant_employee_role(self.agent_employee.user)
 		self.supervisor = self.residue.user("e1-sup", [SUPERVISOR_ROLE])  # Nod-only
 		self.manager = self.residue.user("e1-mgr", [MANAGER_ROLE])  # Nod-only
 		self.sales = self.residue.user("e1-sales", [SALES])  # staff, writes Appointment natively
@@ -90,6 +117,22 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		frappe.db.rollback()
 		self.name = booked["appointment_id"]
 		self.assertTrue(frappe.db.exists(APPOINTMENT, self.name))
+
+	def grant_employee_role(self, user: str) -> None:
+		"""ERPNext's ``User`` validate hook drops ``Employee`` from a user with no linked Employee record, so the role row
+		is written directly; deleting the user removes it."""
+		frappe.get_doc(
+			{
+				"doctype": "Has Role",
+				"parent": user,
+				"parenttype": "User",
+				"parentfield": "roles",
+				"role": EMPLOYEE,
+			}
+		).db_insert()
+		frappe.db.commit()
+		frappe.clear_cache(user=user)
+		self.assertLessEqual({AGENT, EMPLOYEE}, set(frappe.get_roles(user)))
 
 	@staticmethod
 	def as_user(user: str) -> None:
@@ -223,9 +266,9 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 	def test_agent_cannot_e_mail_the_booking_through_the_native_gate(self) -> None:
 		# No share: the native e-mail check is refused by the Agent-only predicate before ``communication.email.make``.
 		self.as_user(self.agent.user)
-		with mock.patch("frappe.call") as native:
+		with native_stand_in() as calls:
 			reason = self.refusal(lambda: desk_guard.communication_email_make(**self.email_kwargs()))
-		native.assert_not_called()
+		self.assertEqual(calls, [])
 		self.assertEqual(reason, EMAIL_REASON)
 
 	def test_agent_with_a_read_share_cannot_print_or_e_mail_the_booking(self) -> None:
@@ -248,9 +291,9 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 			self.refusal(lambda: frappe.get_doc(APPOINTMENT, self.name).check_permission("email")),
 			EMAIL_REASON,
 		)
-		with mock.patch("frappe.call") as native:
+		with native_stand_in() as calls:
 			reason = self.refusal(lambda: desk_guard.communication_email_make(**self.email_kwargs()))
-		native.assert_not_called()
+		self.assertEqual(calls, [])
 		self.assertEqual(reason, EMAIL_REASON)
 
 	def email_kwargs(self) -> dict[str, Any]:
@@ -267,18 +310,18 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		# Positive control: the native is a stand-in, so nothing is sent (tearDown checks the Email Queue is unchanged).
 		self.as_user(self.sales.user)
 		kwargs = self.email_kwargs()
-		with mock.patch("frappe.call", return_value="NATIVE") as native:
+		with native_stand_in() as calls:
 			self.assertEqual(desk_guard.communication_email_make(**kwargs), "NATIVE")
-		native.assert_called_once_with(communication_email.make, **kwargs)
+		self.assertEqual(calls, [(communication_email.make, kwargs)])
 
 	def test_agent_e_mail_of_a_ticket_reaches_the_native(self) -> None:
 		tickets = TicketResidue(self.residue)
 		self.addCleanup(tickets.cleanup)
 		kwargs = {**self.email_kwargs(), "doctype": "HD Ticket", "name": tickets.ticket()}
 		self.as_user(self.agent.user)
-		with mock.patch("frappe.call", return_value="NATIVE") as native:
+		with native_stand_in() as calls:
 			self.assertEqual(desk_guard.communication_email_make(**kwargs), "NATIVE")
-		native.assert_called_once_with(communication_email.make, **kwargs)
+		self.assertEqual(calls, [(communication_email.make, kwargs)])
 
 	def enable_follow(self, user: str, **settings: int) -> None:
 		"""Turns Document Follow on for ``user`` (Frappe follows nothing otherwise); its follows are removed after."""
@@ -306,9 +349,9 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 			lambda: desk_guard.follow_document(**target),
 			lambda: desk_guard.update_follow(**target, following="true"),
 		):
-			with mock.patch("frappe.call") as native:
+			with native_stand_in() as calls:
 				self.assertEqual(self.refusal(call), FOLLOW_REASON)
-			native.assert_not_called()
+			self.assertEqual(calls, [])
 		self.assertEqual(self.follows(self.agent.user), 0)
 		# Unfollowing is never refused.
 		self.assertFalse(desk_guard.update_follow(**target, following="false"))
@@ -372,15 +415,14 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 
 	def test_legacy_print_entry_points_refuse_agent_before_the_native_runs(self) -> None:
 		# The legacy WeasyPrint branches never fire before_print, so each whitelisted print wrapper refuses the Agent
-		# itself. Stand-in renderer: ``frappe.call`` (which every wrapper uses to reach the native) is patched to record
-		# calls; a refused entry point must make none.
+		# itself. A refused entry point must not reach its native (:func:`native_stand_in`).
 		self.as_user(self.agent.user)
 		for guard, kwargs in self.print_cases().items():
 			with self.subTest(entry=guard):
 				fn = getattr(desk_guard, guard)
-				with mock.patch("frappe.call") as native:
+				with native_stand_in() as calls:
 					reason = self.refusal(lambda: fn(**kwargs))
-				native.assert_not_called()
+				self.assertEqual(calls, [])
 				self.assertEqual(reason, PRINT_REASON)
 
 	def test_legacy_print_entry_points_reach_the_native_for_booking_staff(self) -> None:
@@ -388,9 +430,13 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		self.as_user(self.sales.user)
 		for guard, kwargs in self.print_cases().items():
 			with self.subTest(entry=guard):
-				with mock.patch("frappe.call", return_value="NATIVE") as native:
+				natives = [
+					path for path, wrapper in desk_guard.GUARDED.items() if wrapper.endswith(f".{guard}")
+				]
+				self.assertEqual(len(natives), 1, natives)
+				with native_stand_in() as calls:
 					self.assertEqual(getattr(desk_guard, guard)(**kwargs), "NATIVE")
-				native.assert_called_once()
+				self.assertEqual(calls, [(frappe.get_attr(natives[0]), kwargs)])
 
 	def test_print_entry_points_are_registered_for_the_wrappers(self) -> None:
 		for native, guard in desk_guard.GUARDED.items():
@@ -418,17 +464,18 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		# The document may come as a JSON string (``doc``) with its name inside, not as a doctype and a name.
 		self.as_user(self.agent.user)
 		payload = json.dumps({"doctype": APPOINTMENT, "name": self.name})
-		with mock.patch("frappe.call") as native:
+		with native_stand_in() as calls:
 			reason = self.refusal(lambda: desk_guard.get_html_and_style(doc=payload))
-		native.assert_not_called()
+		self.assertEqual(calls, [])
 		self.assertEqual(reason, PRINT_REASON)
 
 	def test_booking_staff_can_print_appointment(self) -> None:
 		# Positive control for the print guard: a Sales User (write on Appointment) still renders the booking.
 		self.as_user(self.sales.user)
 		self.assertFalse(booking_guard.agent_lacks_appointment_right(self.name, "print", self.sales.user))
-		html = frappe.get_print(APPOINTMENT, self.name)
-		self.assertTrue(html, "booking staff can render the print view")
+		with unbuilt_assets():
+			html = frappe.get_print(APPOINTMENT, self.name)
+		self.assertIn(self.name, html, "booking staff can render the print view")
 
 	def test_booking_staff_print_wrapper_reaches_the_real_native(self) -> None:
 		# Unmocked: a Sales User through a whitelisted print wrapper renders the booking with the standard format, so the
@@ -530,7 +577,9 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		# The controller check (GuardedAppointment.check_permission) passes for the owner too.
 		frappe.get_doc(APPOINTMENT, self.name).check_permission("print")
 
-		self.assertTrue(frappe.get_print(APPOINTMENT, self.name), "the owner prints the booking")
+		with unbuilt_assets():
+			html = frappe.get_print(APPOINTMENT, self.name)
+		self.assertIn(self.name, html, "the owner prints the booking")
 		comments = frappe.db.count("Comment", {"reference_doctype": APPOINTMENT, "reference_name": self.name})
 		add_comment(APPOINTMENT, self.name, "E1 owner note", user, "E1 Owner")
 		self.assertEqual(
