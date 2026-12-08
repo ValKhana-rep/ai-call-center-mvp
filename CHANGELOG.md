@@ -24,6 +24,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: A-10 acceptance fixtures and manifest
+
+- **`deploy/refresh/fixtures.py`.** Sets `response_by` and `resolution_by` on every `demo-fx-*` ticket relative to run time: `in-team-1`, `complaint-2` and `out-of-team-1` are overdue, `report-1` is overdue on response only, the rest are on time. Keeps the 10:00 appointment on every weekday and books nothing at 14:00, 15:00 or 16:00, so free slots remain for the voice booking test. Prints one `@@MANIFEST@@` JSON line (users, teams, tickets with IDs and due state, team queues, appointments, free slots, the Nod test-ID map) with no secrets and no contact details.
+- **`deploy/refresh.sh`.** Saves that line as `fixtures-manifest.json` next to `fixtures.out` and fails the run when it is missing.
+- **Tests.** `tests/test_deploy_fixtures_manifest.py` (13 tests) loads the writer with a stub `frappe` module. It checks the overdue set, the free-slot rule, the manifest contents, the refusal before any database call, and the `refresh.sh` extraction. No database or live site is used.
+- **Unchanged.** Role sets, the 14-day weekday rule, `postcheck.py` and the Frappe app tests. Existing `@example.test` users are still overwritten to the fixture roles when they differ. `TKT-03`'s "T1" is assumed to be `demo-fx-in-team-1` (to confirm).
+
 ## Follow-up review notes (PR #6, PR #9)
 
 - **Seed split (PR #9).** `test_api` drops a redundant assertion. `tests/test_seed_user_split.py` asserts that the seeded `mis.mgr` record has no `new_password`, `password`, `api_key` or `api_secret`; `scripts/ci_frappe_site_checks.py` asserts that no `__Auth` row exists for its `password` (stored as a hash) or `api_secret` (stored encrypted); it counts rows and never reads or decrypts a value. Existing-site wording is corrected below.

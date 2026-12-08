@@ -147,6 +147,11 @@ run_fixtures() {  # run_fixtures: fixtures.py inside the backend container; outp
     < "$REFRESH_DIR/fixtures.py" > "$SNAP/fixtures.out" 2>&1
 }
 
+extract_fixture_manifest() {  # writes $SNAP/fixtures-manifest.json from fixtures.out (the one @@MANIFEST@@ line); fails when absent
+  sed -n 's/^@@MANIFEST@@//p' "$SNAP/fixtures.out" > "$SNAP/fixtures-manifest.json"
+  [ -s "$SNAP/fixtures-manifest.json" ]
+}
+
 cid_of() {  # cid_of <service>: the service's container id (stopped one-shots included); prints nothing when absent
   "$DC" ps -a -q "$1" 2>/dev/null | head -n 1 || true
 }
@@ -760,10 +765,13 @@ if [ "$WITH_FIXTURES" = 1 ]; then
     printf '  [dry-run] fixtures.py via dc.sh exec (refuses unless the demo marker is set)\n'
   else
     if ! run_fixtures; then
-      sed 's/^/   /' "$SNAP/fixtures.out"
+      grep -v '^@@MANIFEST@@' "$SNAP/fixtures.out" | sed 's/^/   /'
+      extract_fixture_manifest || true
       fail_changed "fixtures.py failed (see $SNAP/fixtures.out)"
     fi
-    sed 's/^/   /' "$SNAP/fixtures.out"
+    grep -v '^@@MANIFEST@@' "$SNAP/fixtures.out" | sed 's/^/   /'
+    extract_fixture_manifest || fail_changed "fixtures manifest line missing (see $SNAP/fixtures.out)"
+    say "   manifest saved: $SNAP/fixtures-manifest.json"
   fi
 else
   say "h) fixtures not requested (--with-fixtures)"

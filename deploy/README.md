@@ -179,3 +179,16 @@ bash -n refresh.sh
 ```
 
 Re-running a refresh whose services already run the target release on their intended images skips the configurator and app-service recreate, still restarts `frontend` and runs its health check. A re-run after a partial failure past step d warns that the live backend already mounts the target: its new `.before` snapshot names the target, so use the snapshot from the run that first changed the overlay. Tests for the script are `tests/test_deploy_refresh.py` (static checks, and behavioural checks with stubbed docker, compose, curl and python; no Docker needed).
+
+### Acceptance fixtures and the session-day manifest (A-10)
+
+`--with-fixtures` runs `refresh/fixtures.py` inside the backend container. It refuses unless the demo marker is set, is idempotent, and creates only synthetic `@example.test` users, teams, tickets, customers and appointments. Since A-10 it also does the following:
+
+- **Due dates.** Every `demo-fx-*` ticket gets `response_by` and `resolution_by` set relative to run time (`DUE_HOURS`). `demo-fx-in-team-1`, `demo-fx-complaint-2` (Team A) and `demo-fx-out-of-team-1` (Team B) are overdue. `demo-fx-report-1` is overdue on response only. All others are on time. The dates are re-applied on every run, so the states stay true on the session day.
+- **Free slots.** No fixture appointment is booked at 14:00, 15:00 or 16:00 on any weekday. The 10:00 appointment stays on every weekday, so the existing `postcheck.py` checks are unchanged. The manifest lists the free candidates per weekday. The writer reports a failure if a weekday has none left. Availability under Appointment Booking Settings (business hours, pool capacity) is not checked by the writer.
+- **Manifest.** The writer prints one line, `@@MANIFEST@@{…}`. `refresh.sh` saves it as `fixtures-manifest.json` next to `fixtures.out` and prints its path. It holds users and roles, teams and members, tickets with their IDs, team, assignees, due dates and `due_state` (`overdue`, `response_overdue`, `on_time`), `team_queues` (overdue ticket IDs per team, for the AI Team Queue comparison), user permissions, customers, appointments, free slots, and the Nod test-ID map. It contains no secrets and no contact details; the fixture phone number is not written.
+- **Nod test-ID map.** `nod_test_map` maps `TKT-01`, `FRP-01`, `FRP-02`, `PRM-01`, `TKT-05` and `TKT-03` to fixture subjects. `TKT-03`'s "T1" is assumed to be `demo-fx-in-team-1`; the test plan does not define it, so confirm it before the session.
+
+Existing caveat, unchanged: an existing `@example.test` user whose roles differ from the fixture set is overwritten to those roles. The script never deletes records.
+
+Tests: `tests/test_deploy_fixtures_manifest.py` loads `fixtures.py` with a stub `frappe` module. It covers the overdue set, the free-slot rule, the manifest contents and the refusal before any database call, and it checks that `refresh.sh` extracts only the marked line.
