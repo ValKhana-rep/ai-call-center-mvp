@@ -1519,3 +1519,35 @@ class TestNarrowRequesterC2(ManagementTestCase):
 		frappe.db.rollback()
 		with self.assertRaises(boundary.Forbidden):  # the requester check itself refuses a disabled user
 			management.require_requester_now(requester.user)
+
+
+class TestDetailThenRequestWithoutHdAgent(ManagementTestCase):
+	"""X-07 chain (AI Council 2026-12-08): a supervisor with NO HD Agent record (the A-10 provisioning) reads a
+	ticket with ``ticket_detail`` and then proposes an action on it with ``request_action``. The own-team ticket
+	is read and proposed; a foreign-team ticket is refused by both (404), and no proposal is written for it."""
+
+	DETAIL = "/api/method/ai_call_center.api.management_read.ticket_detail"
+
+	def test_x07_detail_then_request_action_is_own_team_only(self) -> None:
+		from helpdesk.utils import is_agent
+
+		requester = self.manager("chain")  # AI Team Supervisor in the default team, no HD Agent record
+		self.assertFalse(is_agent(requester.user))
+		assignee = self.agent()
+		own = self.ticket()
+		foreign = self.ticket(self.team())
+		detail = http("GET", self.DETAIL, headers=requester.auth, query={"ticket_id": own})
+		self.assertEqual(detail.status, 200, detail.body)
+		self.assertEqual(detail.message["data"]["team"], self.default_team())
+		proposed = self.request(requester, own, args={"assignee": assignee})
+		self.assertEqual(proposed.status, 200, proposed.body)
+		self.assertEqual(proposed.message["data"]["status"], "proposed")
+		frappe.db.rollback()  # fresh snapshot: see what the HTTP request committed
+		self.assertEqual(frappe.db.count(PROPOSAL, {"principal_id": requester.user}), 1)
+		out = http("GET", self.DETAIL, headers=requester.auth, query={"ticket_id": foreign})
+		self.assertEqual((out.status, out.message["code"]), (404, "not_found"), out.body)
+		corr = self.residue.correlation("chain-foreign")
+		refused = self.request(requester, foreign, args={"assignee": assignee}, corr=corr)
+		self.assertEqual(refused.status, 404, refused.body)
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.count(PROPOSAL, {"principal_id": requester.user}), 1)  # only the own-team one

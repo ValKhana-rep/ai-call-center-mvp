@@ -238,6 +238,31 @@ def ticket_in_nod_scope(user: str, ticket_id: str) -> bool:
 	return bool(team) and team in own_teams(user)
 
 
+def has_any_user_permission(user: str) -> bool:
+	"""Whether ``user`` has ANY ``User Permission`` row (X-07, fail closed).
+
+	The Nod read paths (``ticket_detail``, the AI Team Queue) read with ``frappe.get_all`` or a doctype-level
+	permission check, and neither applies User Permissions. Pinned Frappe applies them not only to HD Ticket and
+	HD Team but also to the doctypes HD Ticket links to (HD Ticket Priority, HD Customer, Contact, HD Ticket
+	Type, ...), so a restriction on any of them would be silently ignored. Restricting only the doctypes this
+	check names is therefore not enough: the check is strict. A Nod-only principal with any User Permission is
+	refused: ``ticket_detail`` answers the same not_found as a missing ticket and the AI Team Queue a refused
+	report (403)."""
+	return bool(frappe.get_all("User Permission", filters={"user": user}, pluck="name", limit=1))
+
+
+def has_unrestricted_ticket_read(user: str) -> bool:
+	"""Whether ``user`` has an UNRESTRICTED doctype-level read on HD Ticket (X-07 review round 2, Sol Medium).
+
+	``frappe.has_permission(TICKET, "read")`` without a document is also true when the only read grant is
+	``If Owner``: ``frappe/permissions.py`` ``get_role_permissions`` then sets ``perms["read"] = 1`` and moves the
+	owner-only right under ``perms["if_owner"]``. A right that some row grants without the ``If Owner`` flag is
+	never recorded under ``perms["if_owner"]``, so an unrestricted read is ``read`` set with no ``"read"`` key
+	there. Shares are not consulted (``ignore_share_permissions`` semantics: a share never satisfies this)."""
+	perms = frappe.permissions.get_role_permissions(frappe.get_meta(TICKET), user=user, is_owner=False)
+	return bool(perms.get("read")) and "read" not in (perms.get("if_owner") or {})
+
+
 # --- sanctioned reads ---------------------------------------------------------------------------
 
 
