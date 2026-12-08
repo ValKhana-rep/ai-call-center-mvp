@@ -28,12 +28,23 @@ from typing import Any
 import frappe
 from frappe import client
 from frappe.core import notifications
+from frappe.core.doctype.communication import email as communication_email
 from frappe.desk import like
 from frappe.desk.doctype.event import event
 from frappe.desk.doctype.tag import tag
-from frappe.desk.form import assign_to, utils
+from frappe.desk.form import assign_to, document_follow, utils
+from frappe.utils import print_format as utils_print_format
+from frappe.utils import print_format_generator, sbool, weasyprint, weasyprint_legacy
+from frappe.www import printview
 from helpdesk.api import onboarding
 
+from ai_call_center.booking_guard import (
+	is_booking_blind,
+	refuse_agent_appointment_email,
+	refuse_agent_appointment_follow,
+	refuse_agent_appointment_print,
+)
+from ai_call_center.booking_setup import APPOINTMENT
 from ai_call_center.boundary import (
 	AUDITED_DOCTYPES,
 	PROTECTED_DOCTYPES,
@@ -41,7 +52,6 @@ from ai_call_center.boundary import (
 	is_ai_role_holder,
 	record_denial,
 )
-from ai_call_center.booking_guard import is_booking_blind
 
 
 def _assign_args(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -208,6 +218,149 @@ def get_notification_config() -> dict[str, Any]:
 	return {"for_doctype": {"Event": "ai_call_center.desk_guard.get_todays_events"}}
 
 
+def _doc_targets(doc: Any, name: Any = None) -> list[tuple[Any, Any]]:
+	"""``(doctype, name)`` of a print entry's ``doc`` argument: a doctype with a name, or a JSON document (a dict or its
+	string). An unreadable argument yields no doctype, so it is not refused here and the native call answers it."""
+	if isinstance(doc, str) and name is not None:
+		return [(doc, name)]
+	if isinstance(doc, str):
+		try:
+			doc = json.loads(doc)
+		except ValueError:
+			return [(doc, None)]
+	if isinstance(doc, dict):
+		return [(doc.get("doctype"), doc.get("name"))]
+	return [(None, None)]
+
+
+def _multi_targets(doctype: Any, name: Any) -> list[tuple[Any, Any]]:
+	"""``(doctype, name)`` pairs of ``download_multi_pdf``: a ``{doctype: [names]}`` mapping, or one doctype and a list
+	of names (a JSON list string or a list), as the native function reads them."""
+	if isinstance(doctype, str) and doctype.lstrip().startswith("{"):
+		try:
+			doctype = json.loads(doctype)
+		except ValueError:
+			pass
+	if isinstance(doctype, dict):
+		return [
+			(dt, n) for dt, names in doctype.items() for n in (names if isinstance(names, list) else [names])
+		]
+	names = name
+	if isinstance(names, str):
+		try:
+			names = json.loads(names)
+		except ValueError:
+			names = [names]
+	return [(doctype, n) for n in (names if isinstance(names, list) else [names])]
+
+
+def _guard_print(
+	name: str,
+	original: Callable[..., Any],
+	targets: Callable[[dict[str, Any]], list[tuple[Any, Any]]],
+	refuse: Callable[[str | None], None] = refuse_agent_appointment_print,
+):
+	"""Whitelist a wrapper ``name`` of a print entry point that can render an Appointment (US-E1). For each target that
+	is an Appointment, a user holding ``Agent`` without ``print`` on that booking is refused BEFORE the native runs
+	(:func:`booking_guard.refuse_agent_appointment_print`, recorded as ``agent_read_only_appointment_print``); everything
+	else is delegated unchanged, with the same HTTP verbs and the same guest access. ``before_print`` does not run on the
+	legacy WeasyPrint paths, so these wrappers are their only guard. ``refuse`` is the per-entry check: the e-mail
+	wrapper passes :func:`booking_guard.refuse_agent_appointment_email`, the follow wrappers
+	:func:`booking_guard.refuse_agent_appointment_follow`."""
+
+	def wrapper(**kwargs: Any) -> Any:
+		for doctype, docname in targets(kwargs):
+			if doctype == APPOINTMENT:
+				refuse(None if docname is None else str(docname))
+		return frappe.call(original, **kwargs)
+
+	wrapper.__name__ = wrapper.__qualname__ = name
+	wrapper.__doc__ = original.__doc__
+	methods = frappe.allowed_http_methods_for_whitelisted_func.get(original)
+	return frappe.whitelist(
+		allow_guest=original in frappe.guest_methods,
+		methods=list(methods) if methods else None,
+	)(wrapper)
+
+
+get_html_and_style = _guard_print(
+	"get_html_and_style",
+	printview.get_html_and_style,
+	lambda kw: _doc_targets(kw.get("doc"), kw.get("name")),
+)
+get_rendered_raw_commands = _guard_print(
+	"get_rendered_raw_commands",
+	printview.get_rendered_raw_commands,
+	lambda kw: _doc_targets(kw.get("doc"), kw.get("name")),
+)
+print_download_pdf = _guard_print(
+	"print_download_pdf",
+	utils_print_format.download_pdf,
+	lambda kw: [(kw.get("doctype"), kw.get("name"))],
+)
+print_download_multi_pdf = _guard_print(
+	"print_download_multi_pdf",
+	utils_print_format.download_multi_pdf,
+	lambda kw: _multi_targets(kw.get("doctype"), kw.get("name")),
+)
+print_download_multi_pdf_async = _guard_print(
+	"print_download_multi_pdf_async",
+	utils_print_format.download_multi_pdf_async,
+	lambda kw: _multi_targets(kw.get("doctype"), kw.get("name")),
+)
+print_by_server = _guard_print(
+	"print_by_server",
+	utils_print_format.print_by_server,
+	lambda kw: [(kw.get("doctype"), kw.get("name"))],
+)
+generator_download_pdf = _guard_print(
+	"generator_download_pdf",
+	print_format_generator.download_pdf,
+	lambda kw: [(kw.get("doctype"), kw.get("name"))],
+)
+render_builder_preview = _guard_print(
+	"render_builder_preview",
+	print_format_generator.render_builder_preview,
+	lambda kw: [(kw.get("doctype"), kw.get("name"))],
+)
+download_builder_preview_pdf = _guard_print(
+	"download_builder_preview_pdf",
+	print_format_generator.download_builder_preview_pdf,
+	lambda kw: [(kw.get("doctype"), kw.get("name"))],
+)
+weasyprint_download_pdf = _guard_print(
+	"weasyprint_download_pdf",
+	weasyprint.download_pdf,
+	lambda kw: [(kw.get("doctype"), kw.get("name"))],
+)
+legacy_download_pdf = _guard_print(
+	"legacy_download_pdf",
+	weasyprint_legacy.download_pdf,
+	lambda kw: [(kw.get("doctype"), kw.get("name"))],
+)
+# E1 e-mail gate: Frappe's native ``make`` checks ``email`` through the share fallback, so a read share would pass it.
+communication_email_make = _guard_print(
+	"communication_email_make",
+	communication_email.make,
+	lambda kw: [(kw.get("doctype"), kw.get("name"))],
+	refuse=refuse_agent_appointment_email,
+)
+# E1 follow gate: a follow e-mails the booking's changes in digests. ``update_follow`` calls ``follow_document`` in
+# Python, past the override, so both are wrapped; unfollowing is never refused.
+follow_document = _guard_print(
+	"follow_document",
+	document_follow.follow_document,
+	lambda kw: [(kw.get("doctype"), kw.get("doc_name"))],
+	refuse=refuse_agent_appointment_follow,
+)
+update_follow = _guard_print(
+	"update_follow",
+	document_follow.update_follow,
+	lambda kw: [(kw.get("doctype"), kw.get("doc_name"))] if sbool(kw.get("following")) else [],
+	refuse=refuse_agent_appointment_follow,
+)
+
+
 # Native dotted path -> guard (hooks.py `override_whitelisted_methods` lists exactly these).
 GUARDED = {
 	"frappe.desk.like.toggle_like": "ai_call_center.desk_guard.toggle_like",
@@ -222,4 +375,25 @@ GUARDED = {
 	"frappe.client.get_password": "ai_call_center.desk_guard.get_password",
 	"frappe.desk.doctype.event.event.get_events": "ai_call_center.desk_guard.get_events",
 	"helpdesk.api.onboarding.get_first_ticket": "ai_call_center.desk_guard.get_first_ticket",
+	# US-E1: print entry points that can render a booking; the legacy WeasyPrint branches bypass before_print.
+	"frappe.www.printview.get_html_and_style": "ai_call_center.desk_guard.get_html_and_style",
+	"frappe.www.printview.get_rendered_raw_commands": "ai_call_center.desk_guard.get_rendered_raw_commands",
+	"frappe.utils.print_format.download_pdf": "ai_call_center.desk_guard.print_download_pdf",
+	"frappe.utils.print_format.download_multi_pdf": "ai_call_center.desk_guard.print_download_multi_pdf",
+	"frappe.utils.print_format.download_multi_pdf_async": (
+		"ai_call_center.desk_guard.print_download_multi_pdf_async"
+	),
+	"frappe.utils.print_format.print_by_server": "ai_call_center.desk_guard.print_by_server",
+	"frappe.utils.print_format_generator.download_pdf": "ai_call_center.desk_guard.generator_download_pdf",
+	"frappe.utils.print_format_generator.render_builder_preview": (
+		"ai_call_center.desk_guard.render_builder_preview"
+	),
+	"frappe.utils.print_format_generator.download_builder_preview_pdf": (
+		"ai_call_center.desk_guard.download_builder_preview_pdf"
+	),
+	"frappe.utils.weasyprint.download_pdf": "ai_call_center.desk_guard.weasyprint_download_pdf",
+	"frappe.utils.weasyprint_legacy.download_pdf": "ai_call_center.desk_guard.legacy_download_pdf",
+	"frappe.core.doctype.communication.email.make": "ai_call_center.desk_guard.communication_email_make",
+	"frappe.desk.form.document_follow.follow_document": "ai_call_center.desk_guard.follow_document",
+	"frappe.desk.form.document_follow.update_follow": "ai_call_center.desk_guard.update_follow",
 }

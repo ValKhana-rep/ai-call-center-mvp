@@ -33,11 +33,12 @@ from contextlib import contextmanager
 from typing import Any
 
 import frappe
+import frappe.permissions
 from erpnext.crm.doctype.appointment.appointment import Appointment
 from frappe.utils import cint
 
 from ai_call_center import boundary
-from ai_call_center.booking_setup import AI_APPOINTMENT_FIELDS, APPOINTMENT
+from ai_call_center.booking_setup import AGENT_ROLE, AI_APPOINTMENT_FIELDS, APPOINTMENT
 from ai_call_center.contact_guard import AI_ROLES
 
 FLAG = "ai_booking_write"
@@ -86,7 +87,13 @@ class GuardedAppointment(Appointment):
 	native document permission check is recorded for the durable audit at the point of refusal, as FND-02's
 	``ProtectedDocument`` does: ``frappe.client.bulk_update`` swallows the error into an HTTP 200, and
 	Frappe evaluates ``has_permission`` hooks only after role permissions allow
-	(``frappe/permissions.py:142-161``), so the hook above never sees a role-less AI principal."""
+	(``frappe/permissions.py:239``, role grants at ``:244``); this override records the role-level refusal too.
+
+	``check_permission("print")`` and ``check_permission("email")`` also apply :func:`agent_lacks_appointment_right`
+	(no share fallback). Frappe's share fallback grants ``print`` and ``email`` with a read share
+	(``frappe/permissions.py`` ``false_if_not_shared``), and the legacy WeasyPrint web route
+	(``frappe/utils/weasyprint_legacy.get_html``) relies on this native check alone, since ``before_print`` never fires
+	on that branch. Users without ``Agent`` are unaffected."""
 
 	def check_permission(self, permtype: str = "read", permlevel: Any = None) -> None:
 		try:
@@ -99,6 +106,187 @@ class GuardedAppointment(Appointment):
 				reason="native_permission_layer",
 			)
 			raise
+		# Intentional: these apply to Agent sessions even with ``flags.ignore_permissions`` (the native check passes).
+		if permtype == "print":
+			refuse_agent_appointment_print(self.get("name"))
+		elif permtype == "email":
+			refuse_agent_appointment_email(self.get("name"))
+
+
+def agent_lacks_appointment_right(name: str | None, ptype: str, user: str | None = None) -> bool:
+	"""True when ``user`` holds the Helpdesk ``Agent`` role and lacks the ``ptype`` right (``write``, ``print`` or
+	``email``) on THIS Appointment (US-E1). The check is per document: Employee's write, print and email are ``if_owner``,
+	so an Agent who is also an Employee keeps them on the bookings they own and loses them on the others. The share
+	fallback is ignored (``ignore_share_permissions``): a read ``DocShare`` grants ``print`` and ``email`` through
+	Frappe's fallback, which must not satisfy an Agent-only check. A missing or unsaved document is refused (fail
+	closed). ``Administrator`` and users without ``Agent`` are never refused here."""
+	user = user or frappe.session.user
+	if user == "Administrator" or AGENT_ROLE not in frappe.get_roles(user):
+		return False
+	if not name or not frappe.db.exists(APPOINTMENT, name):
+		return True
+	# The pinned ``frappe.has_permission`` has no ``print_logs`` argument; the permissions module takes both.
+	return not frappe.permissions.has_permission(
+		APPOINTMENT,
+		ptype,
+		doc=name,
+		user=user,
+		print_logs=False,
+		ignore_share_permissions=True,
+	)
+
+
+def _appointment_references(doc: Any) -> list[str]:
+	"""The Appointment names a ``ToDo`` or ``Comment`` references: the incoming value and, on update, the stored
+	(before-save) one. Checking both stops an update that clears or moves the reference from leaving the booking's
+	assignment or comment behind; a loaded document (``on_trash``) carries its stored value."""
+	type_field = "reference_type" if doc.doctype == "ToDo" else "reference_doctype"
+	versions = [doc]
+	if not doc.is_new() and (before := doc.get_doc_before_save()) is not None:
+		versions.append(before)
+	names: list[str] = []
+	for version in versions:
+		if version.get(type_field) == APPOINTMENT and version.get("reference_name"):
+			names.append(str(version.get("reference_name")))
+	return names
+
+
+def refuse_agent_appointment_activity(doc: Any, method: str | None = None) -> None:
+	"""``validate`` and ``on_trash`` of ``ToDo`` and ``Comment`` (hooks.py ``doc_events``): a user holding ``Agent`` who
+	lacks write on a referenced booking may not assign it (the assignment ``ToDo`` and the ``Assigned`` comment Frappe
+	writes), comment on it, or change or remove such a ``ToDo``/``Comment`` (close, re-point or delete an assignment;
+	edit or delete a comment). Every referenced booking is checked, the incoming and the stored one.
+	``assign_to.add`` only checks read, and ``add_comment`` inserts with ``ignore_permissions``, so the writes are
+	refused here, on insert, update and delete."""
+	if booking_write_active():
+		return
+	for name in _appointment_references(doc):
+		if not agent_lacks_appointment_right(name, "write"):
+			continue
+		reason = (
+			"agent_read_only_appointment_delete" if method == "on_trash" else "agent_read_only_appointment"
+		)
+		boundary.record_denial(APPOINTMENT, name, result_code="permission_denied", reason=reason)
+		frappe.throw(
+			f"Appointment {name} cannot be assigned, commented on, or have an assignment or comment changed or "
+			"removed by a Helpdesk Agent with read-only access.",
+			frappe.PermissionError,
+		)
+
+
+APPOINTMENT_PRINT_REASON = "agent_read_only_appointment_print"
+
+
+def refuse_agent_appointment_print(name: str | None) -> None:
+	"""Refuses printing of one Appointment for a user holding ``Agent`` who lacks ``print`` on it (recorded with
+	:data:`APPOINTMENT_PRINT_REASON`). Used by ``before_print`` and by the whitelisted print entry points in
+	``desk_guard`` (which run before the legacy WeasyPrint renderers, not reached by ``before_print``)."""
+	if not agent_lacks_appointment_right(name, "print"):
+		return
+	boundary.record_denial(
+		APPOINTMENT, name, result_code="permission_denied", reason=APPOINTMENT_PRINT_REASON
+	)
+	frappe.throw(
+		f"Appointment {name} cannot be printed by a Helpdesk Agent with read-only access.",
+		frappe.PermissionError,
+	)
+
+
+APPOINTMENT_EMAIL_REASON = "agent_read_only_appointment_email"
+
+
+def refuse_agent_appointment_email(name: str | None) -> None:
+	"""Refuses e-mailing one Appointment for a user holding ``Agent`` who lacks ``email`` on it (recorded with
+	:data:`APPOINTMENT_EMAIL_REASON`). Frappe's native e-mail gate (``communication/email.py`` ``make``) runs the share
+	fallback, which a read share satisfies, so this refusal is the gate for Agent-only users. Used by the
+	``communication.email.make`` wrapper in ``desk_guard`` and by :meth:`GuardedAppointment.check_permission`."""
+	if not agent_lacks_appointment_right(name, "email"):
+		return
+	boundary.record_denial(
+		APPOINTMENT, name, result_code="permission_denied", reason=APPOINTMENT_EMAIL_REASON
+	)
+	frappe.throw(
+		f"Appointment {name} cannot be e-mailed by a Helpdesk Agent with read-only access.",
+		frappe.PermissionError,
+	)
+
+
+APPOINTMENT_FOLLOW_REASON = "agent_read_only_appointment_follow"
+# The scheduled jobs of ``frappe/desk/form/document_follow.py`` that build and e-mail the follow digests.
+FOLLOW_DIGEST_JOBS = tuple(
+	f"frappe.desk.form.document_follow.send_{frequency}_updates"
+	for frequency in ("hourly", "daily", "weekly")
+)
+
+
+def refuse_agent_appointment_follow(name: str | None) -> None:
+	"""Refuses an explicit follow of one Appointment by a user holding ``Agent`` who lacks ``email`` on it: a follow
+	makes Frappe e-mail the booking's field changes and comments to the follower. Used by the ``follow_document`` and
+	``update_follow`` wrappers in ``desk_guard``."""
+	if not agent_lacks_appointment_right(name, "email"):
+		return
+	boundary.record_denial(
+		APPOINTMENT, name, result_code="permission_denied", reason=APPOINTMENT_FOLLOW_REASON
+	)
+	frappe.throw(
+		f"Appointment {name} cannot be followed by a Helpdesk Agent with read-only access.",
+		frappe.PermissionError,
+	)
+
+
+def _log_removed_follows(follows: list[str]) -> None:
+	"""Record names only (``Document Follow`` row names), never the follower or booking values."""
+	frappe.logger("ai_call_center.booking_guard", allow_site=True).info(
+		{"event": "agent_appointment_follows_removed", "follows": follows}
+	)
+
+
+def document_follow_on_update(doc: Any, method: str | None = None) -> None:
+	"""``Document Follow`` ``on_update`` (insert and update): drops a follow of an Appointment for a follower who lacks
+	``email`` on it. It removes the row and does not raise, because Frappe follows automatically inside assign, share,
+	like and comment (``_follow_document``), which for staff acting on an Agent must still succeed."""
+	if doc.get("ref_doctype") != APPOINTMENT:
+		return
+	if not agent_lacks_appointment_right(doc.get("ref_docname"), "email", doc.get("user")):
+		return
+	frappe.db.delete("Document Follow", {"name": doc.name})
+	_log_removed_follows([doc.name])
+
+
+def remove_agent_appointment_follows() -> int:
+	"""Deletes every Appointment follow whose follower lacks ``email`` on that booking: rows from before the guard, or
+	left behind by a later role change."""
+	rows = frappe.get_all(
+		"Document Follow",
+		filters={"ref_doctype": APPOINTMENT},
+		fields=["name", "ref_docname", "user"],
+	)
+	names = [row.name for row in rows if agent_lacks_appointment_right(row.ref_docname, "email", row.user)]
+	if names:
+		frappe.db.delete("Document Follow", {"name": ["in", names]})
+		_log_removed_follows(names)
+	return len(names)
+
+
+def apply_agent_follow_cleanup() -> None:
+	"""The ``after_install`` / ``after_migrate`` entry (hooks.py): :func:`remove_agent_appointment_follows`, committed."""
+	remove_agent_appointment_follows()
+	frappe.db.commit()
+
+
+def before_follow_digest_job(kwargs: dict[str, Any] | None = None) -> None:
+	"""``before_job`` hook: runs :func:`remove_agent_appointment_follows` before a follow digest job, so the digest is
+	built without those follows. A failure here fails the job, and no digest is sent."""
+	if (kwargs or {}).get("job_type") in FOLLOW_DIGEST_JOBS:
+		remove_agent_appointment_follows()
+
+
+def appointment_before_print(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
+	"""``before_print`` doc event (defence in depth): the HTML print view and the Jinja PDF path run it after Frappe's own
+	permission check and before any HTML is rendered (``frappe/www/printview.py`` ``get_rendered_template``). Frappe's
+	print check accepts ``read`` OR ``print``, so a user with Agent and read but no print right on the booking would
+	otherwise render it. The legacy WeasyPrint paths do not run this event; ``desk_guard`` refuses them first."""
+	refuse_agent_appointment_print(doc.get("name"))
 
 
 def _changed_ai_fields(doc: Any) -> list[str]:
@@ -137,7 +325,8 @@ def is_booking_blind(user: str | None = None) -> bool:
 	(``nod_access.is_nod_only_principal``: a Nod record role and no role that reads the protected HD Ticket level).
 	A Nod-only principal is a Desk user, so Frappe's own rules would let it read the customer's calendar Event
 	and participant e-mail; it has no calendar purpose. ``Administrator`` never is one."""
-	from ai_call_center.nod_access import is_nod_only_principal  # local: keeps the Nod module out of this import graph
+	# Imported here, not at module level: keeps the Nod module out of this module's import graph.
+	from ai_call_center.nod_access import is_nod_only_principal
 
 	user = user or frappe.session.user
 	return is_ai_role_holder(user) or is_nod_only_principal(user)

@@ -24,6 +24,14 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: E1 Helpdesk Agent reads Appointments, read-only (owner decision 2026-12-08, AI Council option B)
+
+- **US-E1 / E2E-12, E2E-40.** The Helpdesk `Agent` role gets read-only access to `Appointment`: one Custom DocPerm row (permlevel 0, `read` and `report` only; every other right 0). Set up idempotently by `booking_setup.ensure_agent_appointment_read` on every install and migrate, after `frappe.permissions.setup_custom_perms("Appointment")` so existing rows are preserved. No booking guard changed: AI role holders (including one who also holds `Agent`) and Nod-only principals stay refused.
+- **Documented limitation:** the agent read is business-wide, not scoped to the ticket's customer. Per-customer scoping is post-MVP. Documented in `docs/12` (permission section, F-EVT paragraph).
+- A user holding `Agent` without `email` on a booking cannot follow it, so no follow digest e-mails booking data to them; existing such follows are removed on migrate and before each digest job.
+- Tests: `tests/test_e1_agent_appointment_read.py`. The deploy postcheck asserts the exact grant. `ci/frappe_shards.json` and `ci/frappe_min_tests.txt` are updated for the new module.
+- **Re-exports (PR #29 review B1).** Added the 13 upstream re-exports of the new `desk_guard` print/e-mail overrides (`communication_email_make`, `print_download_pdf`, `generator_download_pdf`, `get_html_and_style`, `print_download_multi_pdf`, `print_download_multi_pdf_async`) to `reexports.py` (`REEXPORTS` total 28 → 41) and switched `tests/test_e1_agent_appointment_read.py` to module imports so it binds no module-level aliases.
+
 ## Unreleased: fix(voice): exclude benign receptionist.usage telemetry from stop rules and persist remote audio before stop-rule browser close
 
 - `agent/tests/voice/harness/lib/stoprules.mjs`: `stopRuleForLine` now excludes `receptionist.usage` `call usage:` telemetry lines when `errors=none` (checked after `stop_reason=`, so an explicit `stop_reason` or non-`none` `errors=` still gets evaluated), and `model_access` uses `(?<!=)unavailable` so `key=unavailable` telemetry fields (such as `e2e_latency_mean_s=unavailable`, `cost_usd=unavailable`, `allowance_remaining=unavailable`) never trigger a false-positive `model_access` stop while real model-access errors still stop; `waitForCallLog` now accepts `shouldStop` to exit early if a stop rule fires during the post-hangup wait.
