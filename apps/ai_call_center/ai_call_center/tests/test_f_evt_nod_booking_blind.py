@@ -611,8 +611,8 @@ class TestBlindBookingShares(BookingBlindCase):
 
 	def test_moving_a_staff_role_row_makes_its_former_parent_blind_and_purges_its_share(self) -> None:
 		"""S2 (moved row): a ``Has Role`` row whose ``parent`` changes is saved, so ``on_update`` re-evaluates the
-		former parent. The user left with only a Nod role becomes booking-blind and loses the share it held; the
-		user the row moved to and a staff user sharing the record keep theirs."""
+		former parent. The user left with only a Nod role becomes booking-blind and loses the share it held; a
+		staff user sharing the record keeps its share."""
 		b = self.booking()
 		self.addCleanup(self.drop_shares, b["event"])
 		former = self.residue.user("fevt-moveout", [SUPERVISOR_ROLE, "System Manager"])  # Nod role + staff role
