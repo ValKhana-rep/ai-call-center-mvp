@@ -59,6 +59,8 @@ from frappe.model.document import Document
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cint, get_bench_path, now_datetime
 
+from ai_call_center.reexports import REEXPORTS
+
 APP_PREFIX = "ai_call_center."
 AI_RECEPTIONIST = "AI Receptionist"
 AI_AUTOMATION = "AI Automation"  # the n8n principal `ai-automation` (AUTO-02, docs/12 §1, §4.1)
@@ -91,8 +93,22 @@ MCP_PATH = "/api/v2/mcp"  # Frappe v16.56.0 native MCP endpoint (frappe.api.v2 u
 MCP_CALL_TOOL = "call_method"  # frappe.mcp.tools.methods.CALL_METHOD: dispatches a whitelisted method
 # Our override_whitelisted_methods targets (hooks.py): native Desk methods, not covered AI methods.
 DESK_GUARD_PREFIX = "ai_call_center.desk_guard."
-# SEC-02d bulk User Permission wrappers (staff_sessions.WRAPPED): native methods, not AI methods.
-NATIVE_WRAPPER_PREFIXES = (DESK_GUARD_PREFIX, "ai_call_center.staff_sessions.")
+# SEC-02d bulk User Permission wrappers (staff_sessions.WRAPPED) and the setup wizard guards (setup_guard.GUARDED,
+# docs/12 §1.11): native methods, not AI methods. Without the setup guard prefix a Frappe setup wizard call
+# classified as an AI endpoint (its override target starts with the app prefix) and was answered 404
+# route_alias_rejected for every caller, Administrator included, before the wrapper could run.
+SETUP_GUARD_PREFIX = "ai_call_center.setup_guard."
+# X-11 upstream guards (Telephony fetch_applications, CRM FCRM Settings methods; docs/12 §1.11): native, not AI methods.
+UPSTREAM_GUARD_PREFIX = "ai_call_center.upstream_guard."
+# The upload route's override (upload_guard, docs/12 §1.11): native, not an AI method.
+UPLOAD_GUARD_PREFIX = "ai_call_center.upload_guard."
+NATIVE_WRAPPER_PREFIXES = (
+	DESK_GUARD_PREFIX,
+	"ai_call_center.staff_sessions.",
+	SETUP_GUARD_PREFIX,
+	UPSTREAM_GUARD_PREFIX,
+	UPLOAD_GUARD_PREFIX,
+)
 RESOURCE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)(?:/([^/]+))?/?.*")
 V2_DOCUMENT_PATH_RE = re.compile(r"/api/v2/(?:document|doctype)/([^/]+)(?:/([^/]+))?/?.*")
 # Native writes/reads on these DocTypes that Frappe's permission layer denies are audited (P9, OC-10).
@@ -486,8 +502,10 @@ def classify(path: str, form_dict: Any) -> AIRequest | None:
 	if not (target.startswith(APP_PREFIX) or effective.startswith(APP_PREFIX)):
 		return None
 	if effective.startswith(NATIVE_WRAPPER_PREFIXES):
-		# Our Desk metadata guards (desk_guard) and SEC-02d wrappers (staff_sessions), reached by native path, override or own name on any
-		# route (incl. MCP call_method): not AI methods; they refuse/audit protected targets themselves.
+		# Our Desk metadata guards (desk_guard), SEC-02d wrappers (staff_sessions), setup wizard guards (setup_guard),
+		# upstream guards (upstream_guard) and the upload guard's overrides (upload_guard: upload_file and bulk_insert),
+		# reached by native path, override or own name on any route (incl. MCP call_method): not AI methods; they refuse/
+		# audit protected targets themselves (each guard checks its role itself).
 		return None
 	return AIRequest(
 		method=target,
@@ -1441,6 +1459,8 @@ DOC_RPC_METHODS: dict[str, bool] = {
 # ``reference_doctype`` / ``reference_name`` form args and ignores every other argument. Reachable as ``/api/method/``
 # or the legacy ``cmd`` field (``_rpc_method``).
 ADD_COMMENT_METHOD = "frappe.desk.form.utils.add_comment"
+# Every dotted name that dispatches it: the canonical one and its upstream re-exports, which share its wrapper.
+ADD_COMMENT_METHODS = frozenset({ADD_COMMENT_METHOD, *REEXPORTS["ai_call_center.desk_guard.add_comment"]})
 # The REST create routes (v16.56.0 ``api/v1.py`` and ``api/v2.py``: POST on the bare collection only; both rules are
 # registered with ``strict_slashes=False``, so one optional trailing slash is the same route).
 V1_CREATE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)/?")
@@ -1504,7 +1524,7 @@ def _resolve_reference(
 	method = (
 		_rpc_method(form_dict, getattr(request, "path", "") or "") if isinstance(form_dict, dict) else None
 	)
-	if method == ADD_COMMENT_METHOD and isinstance(form_dict, dict):
+	if method in ADD_COMMENT_METHODS and isinstance(form_dict, dict):
 		# Always a new Comment, whose reference is the form args (no stored row, no outer fallback).
 		document = {
 			"doctype": "Comment",

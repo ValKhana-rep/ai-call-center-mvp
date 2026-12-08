@@ -10,6 +10,10 @@ and otherwise delegates unchanged to the original (same arguments, same HTTP ver
 Only these entry points are guarded; other raw ``frappe.db`` writes by server code are the accepted
 residual risk recorded in docs/12 §1.3.
 
+``assign_to.add`` validates its assignees (User Permissions on ``User``) only when the request names its canonical path,
+so its wrapper names that path for the duration of the call (:func:`_as_endpoint`): upstream re-exports and MCP
+``call_method`` are checked like the canonical route. ``assign_to.add_multiple`` always validates.
+
 The same wrapper also guards the RPC secret read ``frappe.client.get_password`` (SEC-02a): refused on
 every protected DocType (``AI Settings.pepper_secret``) for every caller, Administrator included.
 """
@@ -17,7 +21,8 @@ every protected DocType (``AI Settings.pepper_secret``) for every caller, Admini
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import frappe
@@ -62,6 +67,23 @@ def _first_name(raw: Any) -> str | None:
 	return None
 
 
+@contextmanager
+def _as_endpoint(method: str) -> Iterator[None]:
+	"""Make Frappe's ``assign_to.is_endpoint_call(method)`` true inside the block (a request's ``form_dict.cmd``,
+	as ``/api/method/<method>`` sets it), then restore ``cmd``. Without a request the predicate stays false, so an
+	in-process call is unchanged. An override wrapper is reached only by an RPC name (HTTP or MCP)."""
+	form = frappe.local.form_dict
+	present, previous = "cmd" in form, form.get("cmd")
+	form["cmd"] = method
+	try:
+		yield
+	finally:
+		if present:
+			form["cmd"] = previous
+		else:
+			form.pop("cmd", None)
+
+
 def _guard(
 	name: str,
 	original: Callable[..., Any],
@@ -69,6 +91,7 @@ def _guard(
 	reason: str = "protected_record_desk_metadata",
 	*,
 	refuse_ai: bool = False,
+	endpoint: str | None = None,
 ):
 	"""Whitelist a wrapper ``name`` of ``original`` (same HTTP verbs) that refuses protected targets."""
 
@@ -85,7 +108,8 @@ def _guard(
 					doctype, docname, result_code="permission_denied", reason="native_permission_layer"
 				)
 			raise ProtectedRecordError("Assignment is not available to AI principals.")
-		return frappe.call(original, **kwargs)
+		with _as_endpoint(endpoint) if endpoint else nullcontext():
+			return frappe.call(original, **kwargs)
 
 	wrapper.__name__ = wrapper.__qualname__ = name
 	wrapper.__doc__ = original.__doc__
@@ -121,6 +145,7 @@ assign_add = _guard(
 	assign_to.add,
 	lambda kw: (_assign_args(kw).get("doctype"), _assign_args(kw).get("name")),
 	refuse_ai=True,
+	endpoint="frappe.desk.form.assign_to.add",
 )
 # All four assign wrappers refuse AI role holders before delegating. Without this, ``remove_multiple``
 # (which skips unassigned documents without a permission check) answered an AI principal 200 for an

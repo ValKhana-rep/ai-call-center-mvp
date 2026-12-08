@@ -11,7 +11,15 @@ import frappe
 from frappe.core.doctype.user.user import generate_keys
 from frappe.tests.utils import FrappeTestCase
 
-from ai_call_center import boundary, desk_guard, journal, staff_sessions
+from ai_call_center import (
+	boundary,
+	desk_guard,
+	journal,
+	setup_guard,
+	staff_sessions,
+	upload_guard,
+	upstream_guard,
+)
 from ai_call_center.api import (  # operations: registers get_operation
 	automation,
 	kb,
@@ -28,6 +36,7 @@ from ai_call_center.api import management as management_api  # registers the NOD
 from ai_call_center.api import session as session_api  # imported: registers the SEC-02b methods
 from ai_call_center.api import verification as verification_api  # registers the SEC-02e methods
 from ai_call_center.boundary import AI_RECEPTIONIST
+from ai_call_center.reexports import REEXPORTS
 from ai_call_center.tests.support import (
 	PUBLISHED_METHODS,
 	Residue,
@@ -702,15 +711,40 @@ class TestRouteAliases(BoundaryTestCase):
 		self.assertEqual(
 			(ticket.KIND_ASSIGN, ticket.EVENTS_ASSIGN), ("ticket.assign_ticket", ("ticket.assigned",))
 		)
-		# The only other whitelisted app functions are the Desk metadata guards (S3) and the SEC-02d
-		# bulk User Permission wrappers: exactly the override_whitelisted_methods targets, never
-		# classified as AI methods on their native paths.
-		wrapped = {**desk_guard.GUARDED, **staff_sessions.WRAPPED}
-		guards = set(wrapped.values())
+		# The only other whitelisted app functions are the Desk metadata guards (S3), the SEC-02d
+		# bulk User Permission wrappers and the setup wizard and upstream guards (docs/12 §1.11): exactly the
+		# override_whitelisted_methods targets, never classified as AI methods on their native paths, plus the
+		# two FCRM Settings controller methods (override_doctype_class), whitelisted by the subclass.
+		wrapped = {
+			**desk_guard.GUARDED,
+			**staff_sessions.WRAPPED,
+			**setup_guard.GUARDED,
+			**upstream_guard.GUARDED_UPSTREAM,
+			# The upload route's override on every dispatch name (upload_guard.OVERRIDE_KEYS), and Helpdesk's bulk_insert,
+			# which calls the upload handler in-process (upload_guard.BULK_INSERT_KEY).
+			**dict.fromkeys(upload_guard.OVERRIDE_KEYS, upload_guard.OVERRIDE_TARGET),
+			upload_guard.BULK_INSERT_KEY: upload_guard.BULK_INSERT_TARGET,
+			# Upstream re-exports of the natives above, routed to the same wrapper (reexports.py).
+			**{alias: wrapper for wrapper, aliases in REEXPORTS.items() for alias in aliases},
+		}
+		guards = set(wrapped.values()) | upstream_guard.DOCTYPE_METHOD_GUARDS
 		self.assertEqual(
 			frappe.get_hooks("override_whitelisted_methods", app_name="ai_call_center"),
 			{k: [v] for k, v in wrapped.items()},
 		)
+		self.assertEqual(
+			frappe.get_hooks("override_doctype_class", app_name="ai_call_center")["FCRM Settings"],
+			[upstream_guard.DOCTYPE_CONTROLLERS["FCRM Settings"]],
+		)
+		# The upload guard's table (upload_guard.UPLOAD_FILE_GUARDS) names exactly the setup wizard and upstream guards,
+		# native and wrapper paths alike, with the role each override enforces: Administrator for the setup wizard,
+		# System Manager (or Administrator) for the Telephony list.
+		upload_names = {*setup_guard.GUARDED, *setup_guard.GUARDED.values()}
+		upload_names |= {*upstream_guard.GUARDED_UPSTREAM, *upstream_guard.GUARDED_UPSTREAM.values()}
+		self.assertEqual(set(upload_guard.UPLOAD_FILE_GUARDS), upload_names)
+		for name, kind in upload_guard.UPLOAD_FILE_GUARDS.items():
+			expected = "system_manager" if "fetch_applications" in name else "administrator"
+			self.assertEqual(kind, expected, name)
 		for fn in frappe.whitelisted:
 			if getattr(fn, "__module__", "").startswith("ai_call_center"):
 				if f"{fn.__module__}.{fn.__name__}" in guards:
