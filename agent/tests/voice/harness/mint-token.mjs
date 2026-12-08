@@ -5,7 +5,10 @@
 //   node mint-token.mjs --dry-run --keys-file <absolute path>   (or set ACC_VOICE_ENV_FILE)
 import { loadNamedKeys } from "./lib/env.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
+import { debugRefusal } from "./lib/guard.mjs";
 
+const refusal = debugRefusal(process.env);
+if (refusal) { console.error(`refused: ${refusal}`); process.exit(2); }
 const args = process.argv.slice(2);
 if (!args.includes("--dry-run")) {
   console.error("refused: only --dry-run is implemented here; live minting happens inside run-call.mjs");

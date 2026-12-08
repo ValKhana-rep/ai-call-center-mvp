@@ -59,8 +59,36 @@ record **names**, so the created name is known. Exit codes:
 | 1 | `FAIL` | a rule failed, a snapshot is missing, names disagree with counts, or a created name differs from the expected one |
 | 2 | usage | an unknown metric, or an `--expect` for a metric with no positive rule |
 
-The expected names come from the run: the harness logs the session, and each `TP Call Log` is named
-`AI-CALL-<session_id>`. Pass the names you expect, for example `--expect call_logs=AI-CALL-<session>`.
+A zero-creation rule (delta 0) also compares the **name sets** of its two snapshots. A record that
+is replaced by another one with the same count therefore fails. A snapshot without a complete name
+list (or with a name list whose length differs from its count) fails with a fixed reason.
+
+**Session lookup (read-only, `resolve-session`).** This is the source of every positive `--expect`
+name and of the cleanup list. Starting point: the LiveKit room name, which the harness logs in
+`events.jsonl` as the `token_claims` event (`room`).
+
+1. `AI Session` with `external_session_ref` equal to the room name. The worker sets this (agent.py,
+   `external_ref`; names up to 140 characters are used unchanged). Exactly one must match.
+2. `AI Operation` rows with `session_id` equal to that session's name. Each row gives
+   `target_doctype` and `target_name`: the record the operation wrote (for example the `Appointment`
+   of the booking). The `Event` is the `calendar_event` of that Appointment, read in Desk.
+3. `TP Call Log` is `AI-CALL-<session>`, using the session name from step 1.
+
+```powershell
+& $py $chk resolve-session --room "<room from events.jsonl>" --out "<run folder>\session-lookup.json" --env-file "<readback env file>"
+```
+
+**Read-back permission.** The read-back role is not verified for `AI Session` or `AI Operation` on
+the live site. This change could not query the site. Code evidence: `acc_e2e15.py` already reads
+`AI Session` with the read-back credential. If `resolve-session` fails with an error class of
+`RuntimeError` or `ValueError` (for example a permission refusal from the site), no permission is
+added. Use the existing in-process read-only admin count method instead, and record that choice in
+the run folder.
+
+The expected names must come from the **session lookup** in section 2.1, not from snapshot diffs.
+Each `TP Call Log` is named `AI-CALL-<session_id>`, where `<session_id>` is the `AI Session` name, so
+`--expect call_logs=AI-CALL-<session>` uses the session that the lookup returned. Positive
+`--expect` names for call 2 (`appointments`, `events`, `call_logs`) come from that lookup too.
 
 Pass means every rule holds and every snapshot exists. A missing snapshot is a FAIL. The check
 writes `records-check.json` into the run folder.
@@ -138,19 +166,25 @@ procedure.
 Steps, in order:
 
 1. **Baseline (read-only, before call 1).** The `pre-run` snapshot must PASS the identity gate and
-   match the baseline recorded for the run in the run manifest (Q14). If it does not, stop and
+   match the baseline recorded for the run in the run manifest (Q14). The harness reads that baseline
+   from `ACC_VOICE_BASELINE` (an absolute path to the Q14 snapshot JSON, `counts` and `names`) and
+   refuses to reserve a call if any required count differs. If the snapshot does not match, stop and
    reconcile before any call.
 2. **List candidates (read-only).** A record is a candidate only if **all** of these hold:
    - its exact name appears in the **snapshot diff** for this run (names in `post-hangup` or the last
      step snapshot that are not in `pre-run`), for `Appointment`, `Event` (the `calendar_event` of each
      candidate Appointment), `HD Ticket`, `AI Confirmation` and `AI Verification Challenge`;
-   - the run's evidence ties it to this run's **session and operation IDs** (the `AI Session` and
-     `AI Operation` rows named in the run's `events.jsonl` and the call log's `AI-CALL-<session>` name);
+   - the **session lookup** (section 2.1, `resolve-session`) ties it to this run: its `AI Operation`
+     rows name it as `target_name` (with the matching `target_doctype`). The lookup starts from the
+     room name in `events.jsonl`, not from any ID that the log holds;
    - its `creation` lies **inside the run window at both ends**: at or after the run start and before
      the run end, both in the site clock, as in section 2a. An open-ended lower bound is not enough.
 
    Write the names and counts to `<run folder>\cleanup-candidates.json`. Never record the contact's
    personal fields.
+   **Correction:** `events.jsonl` does **not** hold AI Session or AI Operation IDs. Its only
+   attribution key is the LiveKit room name (the `token_claims` event). The earlier wording that
+   said the run's evidence named those IDs was wrong.
 3. **TP Call Logs are not candidates.** `TP Call Log` rows (`AI-CALL-<session>`) are the call record
    and are explicitly **retained** (section 5). They never appear in the cleanup list.
 4. **Remove the candidates.** **Not decided.** Options for owner decision O-5:

@@ -1,10 +1,14 @@
 // Mints a short-lived participant token with the installed `lk` CLI (local JWT signing; no network
 // call is made by this helper itself). The token is returned to the caller only. Never print it.
 import { spawn } from "node:child_process";
+import { debugRefusal } from "./guard.mjs";
 
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 export function mintParticipantToken({ room, identity, validFor = "15m", agent, env, lkBin = "lk" }) {
+  // Guard at the mint itself, so no entry point can mint with debug logging on.
+  const refusal = debugRefusal(process.env);
+  if (refusal) return Promise.reject(new Error(refusal));
   const args = ["token", "create", "--join", "--room", room, "--identity", identity, "--valid-for", validFor, "--token-only"];
   if (agent) args.push("--agent", agent);
   return new Promise((resolve, reject) => {

@@ -18,3 +18,14 @@ export function purgeLeaks(files, runDir, assertClean) {
   }
   return leaks;
 }
+
+// The only content written when a bundle is refused. Built fresh from the leak list: it never copies
+// the in-memory verdict, so no reason, step or check text can reach the refusal report.
+export function buildRefusalReport(scenarioId, mode, leaks) {
+  return {
+    scenario: scenarioId,
+    mode,
+    status: "REFUSED_LEAK",
+    leaks: leaks.map(({ file, rule }) => ({ file, rule })),
+  };
+}

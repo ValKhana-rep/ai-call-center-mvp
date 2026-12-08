@@ -1,7 +1,12 @@
-// Global cap on live calls: ONE authoritative ledger. The ledger path comes only from the
-// ACC_VOICE_CALL_COUNTER environment variable (an absolute path to an EXISTING file). The harness
-// never creates, initialises, or derives it from a run folder. A reservation is written BEFORE any
-// token is minted, so a failed call still counts.
+// Global cap on live calls: ONE authoritative ledger for the whole campaign. The ledger path comes
+// only from the ACC_VOICE_CALL_COUNTER environment variable (an absolute path to an EXISTING file).
+// The harness never creates, initialises, or derives it from a run folder. A reservation is written
+// BEFORE any token is minted, so a failed call still counts.
+//
+// Campaign binding: call 1 was already spent (ledger history[0] is the recorded call1 reservation).
+// A ledger is accepted only when its first entry is that call1 reservation. A `campaign` field is
+// optional on the existing file; when present it must equal CAMPAIGN_ID. A zeroed ledger, a ledger
+// without call1, or a ledger for another campaign is refused.
 import { existsSync, readFileSync, renameSync, writeFileSync, openSync, closeSync, unlinkSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -9,6 +14,8 @@ import { randomUUID } from "node:crypto";
 export class CallCapReached extends Error {}
 
 export const LEDGER_ENV = "ACC_VOICE_CALL_COUNTER";
+export const CAMPAIGN_ID = "acc-voice-phase1";
+export const FIRST_CALL_ID = "call1";
 
 export function resolveLedgerPath(env = process.env) {
   const raw = env[LEDGER_ENV];
@@ -27,8 +34,9 @@ export function readCounter(path) {
 }
 
 // Fail closed: a ledger that is not an object with a non-negative integer `calls`, an array
-// `history`, and `calls` equal to `history.length` cannot be trusted to enforce the cap.
-function assertCounterShape(state) {
+// `history`, and `calls` equal to `history.length` cannot be trusted to enforce the cap. It must also
+// hold the recorded call1 reservation as its first entry, and carry this campaign when it names one.
+export function assertLedgerShape(state) {
   if (state === null || typeof state !== "object" || Array.isArray(state)) {
     throw new Error("call counter is malformed; refusing to reserve a call");
   }
@@ -41,10 +49,21 @@ function assertCounterShape(state) {
   if (state.calls !== state.history.length) {
     throw new Error("call counter is inconsistent (calls differs from history length); refusing to reserve a call");
   }
+  if (state.calls < 1 || state.history.length < 1) {
+    throw new Error("call counter holds no recorded call1 reservation (zeroed ledger); refusing to reserve a call");
+  }
+  const first = state.history[0];
+  if (!first || typeof first !== "object" || first.call !== FIRST_CALL_ID) {
+    throw new Error(`call counter history must start with the recorded ${FIRST_CALL_ID} reservation; refusing to reserve a call`);
+  }
+  if (state.campaign !== undefined && state.campaign !== CAMPAIGN_ID) {
+    throw new Error("call counter belongs to a different campaign; refusing to reserve a call");
+  }
 }
 
 // Serialised by an exclusive lock file (O_EXCL). A lock that already exists is refused, and the
-// lock is removed in `finally` only when this call created it.
+// lock is removed in `finally` only when this call created it. Fields other than cap, calls and
+// history (such as `campaign`) are carried forward unchanged.
 export function reserveCall(path, callId, cap = 3) {
   if (!existsSync(path)) throw new Error("call counter file does not exist; refusing to reserve a call");
   const lock = `${path}.lock`;
@@ -57,10 +76,11 @@ export function reserveCall(path, callId, cap = 3) {
   }
   try {
     const state = readCounter(path);
-    assertCounterShape(state);
+    assertLedgerShape(state);
     if (state.cap !== cap) throw new Error(`counter cap is ${state.cap}, expected ${cap}`);
     if (state.calls >= cap) throw new CallCapReached(`call cap ${cap} reached; no further live calls`);
     const next = {
+      ...state,
       cap,
       calls: state.calls + 1,
       history: [...state.history, { call: callId, reserved_at: new Date().toISOString() }],

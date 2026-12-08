@@ -20,7 +20,8 @@ import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
 import { reserveCall, resolveLedgerPath, CallCapReached } from "./lib/counter.mjs";
 import { debugRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint } from "./lib/gate.mjs";
-import { purgeLeaks } from "./lib/leaks.mjs";
+import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
+import { resolveBaselineCounts, snapshotFileProblem } from "./lib/baseline.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
@@ -67,6 +68,9 @@ async function main(args) {
   const runRootInput = args.runRoot || (args.offline ? OFFLINE_ROOT : process.env.ACC_VOICE_RUN_ROOT);
   if (!runRootInput) throw new Error("live mode needs --run-root or ACC_VOICE_RUN_ROOT (absolute folder for evidence)");
   if (!isAbsolute(runRootInput) && !args.offline) throw new Error("the live run root must be an absolute path");
+  // Live pre-run counts must match the Q14 baseline (ACC_VOICE_BASELINE). Resolved before any browser,
+  // snapshot, reservation or token.
+  const baselineCounts = args.offline ? null : resolveBaselineCounts(process.env);
   if (!args.offline) assertLiveWavs(scenario, WAV_DIR); // refuses placeholder or altered WAVs
 
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
@@ -272,7 +276,7 @@ async function main(args) {
       // Order is fixed: baseline snapshot must PASS, then the cap slot is reserved, then the token is
       // minted. Any failure before the reservation leaves the ledger untouched and mints nothing.
       callsUsed = await gateBeforeMint({
-        snapshot: () => recordSnapshot("pre-run", runDir, log, verdict),
+        snapshot: () => recordSnapshot("pre-run", runDir, log, verdict, baselineCounts),
         reserve: () => {
           const n = reserveCall(ledgerPath, scenario.id, 3);
           log.event("call_reserved", { calls_used: n, cap: 3, ledger: ledgerPath });
@@ -435,13 +439,15 @@ async function main(args) {
     token_in_bundle: false,
   }, null, 2) + "\n");
 
-  // A leaking text file is deleted before the refusal; the verdict keeps only its name and the rule.
+  // A leaking text file is deleted before the refusal. The refusal writes a FRESH minimal report
+  // (status, file names, rules) built from the leak list, and scans that file; the in-memory verdict
+  // is never written on this path.
   const leaks = purgeLeaks(walk(runDir), runDir, assertClean);
   if (leaks.length) {
-    verdict.status = "REFUSED_LEAK";
-    verdict.leaks = leaks;
-    writeFileSync(join(runDir, "verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
-    console.error(`bundle refused: ${leaks.map((l) => `${l.file} (${l.rule}, deleted)`).join("; ")}`);
+    const verdictPath = join(runDir, "verdict.json");
+    writeFileSync(verdictPath, JSON.stringify(buildRefusalReport(scenario.id, mode, leaks), null, 2) + "\n");
+    const refusalLeaks = purgeLeaks([verdictPath], runDir, assertClean);
+    console.error(`bundle refused: ${leaks.map((l) => `${l.file} (${l.rule}, deleted)`).join("; ")}${refusalLeaks.length ? "; refusal report withheld" : ""}`);
     return 3;
   }
   const sums = walk(runDir).map((f) => `${createHash("sha256").update(readFileSync(f)).digest("hex")}  ${f.slice(runDir.length + 1).replaceAll("\\", "/")}`);
@@ -522,7 +528,7 @@ async function shot(page, runDir, label, log) {
 // an operator-configured program. The child gets a minimal environment; its read-back credentials
 // come from ACC_RECORD_ENV_FILE (a file outside the repository), never from this process's env.
 // Returns true only if the program exited 0 AND wrote a JSON snapshot with a counts object.
-async function recordSnapshot(label, runDir, log, verdict) {
+async function recordSnapshot(label, runDir, log, verdict, baselineCounts = null) {
   const safe = label.replace(/[^A-Za-z0-9_-]/g, "_");
   const program = process.env.ACC_RECORD_SNAPSHOT_PROGRAM;
   if (!program) {
@@ -537,12 +543,16 @@ async function recordSnapshot(label, runDir, log, verdict) {
   const argv = [...prefix, "snapshot", "--label", safe, "--out", out];
   if (process.env.ACC_RECORD_ENV_FILE) argv.push("--env-file", process.env.ACC_RECORD_ENV_FILE);
   const res = spawnSync(program, argv, { windowsHide: true, timeout: 60000, env: { PATH: process.env.PATH || "", SYSTEMROOT: process.env.SYSTEMROOT || "", PYTHONUTF8: "1" } });
-  let valid = false;
-  try {
-    valid = res.status === 0 && typeof JSON.parse(readFileSync(out, "utf8")).counts === "object";
-  } catch { valid = false; }
+  // Valid only when the program exited 0 AND the file passes the full check: every required count,
+  // every name list with length equal to its count, and (pre-run only) a match to the Q14 baseline.
+  let problem;
+  if (res.status !== 0) problem = "program failed";
+  else {
+    try { problem = snapshotFileProblem(readFileSync(out, "utf8"), baselineCounts); } catch { problem = "snapshot file unreadable"; }
+  }
+  const valid = problem === null;
   log.event("record_snapshot", { label: safe, exit: res.status, valid });
-  verdict.checks.push({ name: `record_snapshot_${safe}`, ok: valid, detail: valid ? "valid snapshot" : `exit ${res.status}; no valid snapshot` });
+  verdict.checks.push({ name: `record_snapshot_${safe}`, ok: valid, detail: valid ? "valid snapshot" : `exit ${res.status}; ${problem}` });
   return valid;
 }
 

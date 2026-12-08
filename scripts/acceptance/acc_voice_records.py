@@ -17,6 +17,12 @@ Subcommands:
       (for example 2026-12-08T01:44:00Z); the tool converts them to the site clock
       (America/Jamaica), because Frappe stores `creation` and `modified` in the site timezone.
 
+  resolve-session --room ROOM --out PATH
+      READ-ONLY. Maps the LiveKit room name (events.jsonl token_claims.room) to its AI Session
+      (external_session_ref == room) and that session's AI Operations (session_id), with each
+      operation's target doctype and name. Exactly one AI Session must match. Writes PATH on PASS.
+      Read-back identity only; it adds no permissions.
+
 Exit codes (check and postcheck): 0 = PASS (every rule holds and, where an expected identifier was
 supplied, every created name matches it exactly); 4 = PASS-UNATTRIBUTED (every rule holds but no
 expected identifier was supplied, so the pass does not identify which record the call created);
@@ -175,13 +181,25 @@ def verify_readback_identity(
         raise IdentityMismatch("read-back key is not the designated read-back user; refusing")
 
 
+def _read_metric(client: CountClient, doctype: str, principal: Credential) -> tuple[Any, list[str]]:
+    return client.get_count(doctype, {}, principal), client.list_names(doctype, {}, principal)
+
+
 def snapshot_records(client: CountClient, principal: Credential) -> dict[str, Any]:
-    """Counts and record names for the counted doctypes. Read-only."""
+    """Counts and record names for the counted doctypes. Read-only.
+
+    A name list that disagrees with its count is re-read ONCE (a row created or removed between
+    the two calls can explain it). If it still disagrees the snapshot is refused."""
     counts: dict[str, Any] = {}
     names: dict[str, list[str]] = {}
     for key, doctype in COUNTED.items():
-        counts[key] = client.get_count(doctype, {}, principal)
-        names[key] = client.list_names(doctype, {}, principal)
+        count, listed = _read_metric(client, doctype, principal)
+        if len(listed) != count:
+            count, listed = _read_metric(client, doctype, principal)
+            if len(listed) != count:
+                raise RuntimeError("name list disagrees with its count after one re-read; refusing")
+        counts[key] = count
+        names[key] = listed
     counts["appointments_for_synthetic_contact"] = client.get_count(
         "Appointment", {"customer_email": SYNTHETIC_CONTACT}, principal
     )
@@ -312,23 +330,53 @@ def evaluate_posthoc(
     return report
 
 
-def _new_names(
-    before: Mapping[str, Any], after: Mapping[str, Any], metric: str
-) -> list[str] | None:
-    """Names created between two snapshots, or None when either snapshot lacks names."""
-    a = before.get("names", {}).get(metric)
-    b = after.get("names", {}).get(metric)
-    if a is None or b is None:
-        return None
-    return sorted(set(b) - set(a))
+def _names_of(snap: Mapping[str, Any], metric: str) -> list[str]:
+    """The name list for a metric. The caller has already checked the snapshot is usable."""
+    return list(snap["names"][metric])
+
+
+def _new_names(before: Mapping[str, Any], after: Mapping[str, Any], metric: str) -> list[str]:
+    """Names present in `after` and absent from `before`."""
+    return sorted(set(_names_of(after, metric)) - set(_names_of(before, metric)))
+
+
+def _snapshot_problem(snap: Mapping[str, Any]) -> str | None:
+    """A fixed reason when a snapshot cannot be used by the rules, or None when it can.
+
+    Usable means: counts for every counted metric and the contact count are non-negative integers,
+    names exist for every counted metric, and each name list has exactly `count` entries."""
+    if snap.get("malformed"):
+        return "snapshot unreadable or not a JSON object"
+    counts = snap.get("counts")
+    if not isinstance(counts, dict):
+        return "counts missing"
+    for key in (*COUNTED, "appointments_for_synthetic_contact"):
+        value = counts.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return f"count {key} missing or not a non-negative integer"
+    names = snap.get("names")
+    if not isinstance(names, dict):
+        return "names missing"
+    for key in COUNTED:
+        listed = names.get(key)
+        if not isinstance(listed, list):
+            return f"names {key} missing"
+        if len(listed) != counts[key]:
+            return f"names {key} disagree with count {key}"
+    return None
 
 
 def _load_snapshot(snap_dir: Path, label: str) -> dict[str, Any] | None:
     path = snap_dir / f"{label}.json"
     if not path.exists():
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return {"counts": data["counts"], "names": data.get("names")}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"malformed": True}
+    if not isinstance(data, dict):
+        return {"malformed": True}
+    return {"counts": data.get("counts"), "names": data.get("names")}
 
 
 def cmd_snapshot(args: argparse.Namespace) -> int:
@@ -384,10 +432,27 @@ def evaluate_check(
     unattributed = False
     positive_metrics: set[str] = set()
     labels = {r[0] for r in RULES[call]} | {r[1] for r in RULES[call]}
+    # A snapshot that cannot be used fails every rule that reads it, with a fixed reason.
+    unusable: dict[str, str] = {}
+    for label in sorted(labels & set(snaps)):
+        problem = _snapshot_problem(snaps[label])
+        if problem is not None:
+            unusable[label] = problem
+            results.append({"rule": f"{label} snapshot usable", "ok": False, "reason": problem})
+            fail = True
     for frm, to, metric, expected in RULES[call]:
+        if isinstance(expected, int) and expected > 0:
+            # Registered before any skip, so an --expect for this metric is not read as a typo.
+            positive_metrics.add(metric)
         if frm not in snaps or to not in snaps:
             results.append(
                 {"rule": f"{frm}->{to} {metric}", "ok": False, "reason": "snapshot missing"}
+            )
+            fail = True
+            continue
+        if frm in unusable or to in unusable:
+            results.append(
+                {"rule": f"{frm}->{to} {metric}", "ok": False, "reason": "snapshot unusable"}
             )
             fail = True
             continue
@@ -401,7 +466,6 @@ def evaluate_check(
             "ok": ok,
         }
         if isinstance(expected, int) and expected > 0:
-            positive_metrics.add(metric)
             created = _new_names(snaps[frm], snaps[to], metric)
             entry["created_names"] = created
             if metric in expect:
@@ -412,24 +476,25 @@ def evaluate_check(
                 entry["attribution"] = "unattributed"
                 unattributed = True
         results.append(entry)
+        if expected == 0:
+            # A zero-creation rule compares the NAME SETS, not only the counts: a record replaced by
+            # another one with the same count must fail.
+            same = set(_names_of(snaps[frm], metric)) == set(_names_of(snaps[to], metric))
+            results.append({"rule": f"{frm}->{to} {metric} names unchanged", "ok": same})
+            fail = fail or not same
     unused = sorted(set(expect) - positive_metrics)
     if unused:
         raise ValueError(
             f"--expect given for a metric with no positive rule in {call}: {', '.join(unused)}"
         )
-    # Consistency: the contact-scoped Appointment count can never exceed the total, and every
-    # listed name set must agree with its count (a disagreement means a torn read).
+    # Consistency: the contact-scoped Appointment count can never exceed the total.
     for label in sorted(labels & set(snaps)):
+        if label in unusable:
+            continue
         counts = snaps[label]["counts"]
         consistent = counts["appointments_for_synthetic_contact"] <= counts["appointments"]
         results.append({"rule": f"{label} contact<=total appointments", "ok": consistent})
         fail = fail or not consistent
-        names = snaps[label].get("names") or {}
-        for key in COUNTED:
-            if key in names:
-                agree = len(names[key]) == counts[key]
-                results.append({"rule": f"{label} names match count: {key}", "ok": agree})
-                fail = fail or not agree
     status = "FAIL" if fail else ("PASS-UNATTRIBUTED" if unattributed else "PASS")
     return {"call": call, "status": status, "results": results}
 
@@ -503,6 +568,75 @@ def cmd_postcheck(args: argparse.Namespace) -> int:
     return _exit_for(report["status"])
 
 
+SESSION_DOCTYPE = "AI Session"
+OPERATION_DOCTYPE = "AI Operation"
+_OPERATION_FIELDS = ["name", "target_doctype", "target_name"]
+
+
+def resolve_session(client: CountClient, principal: Credential, room: str) -> dict[str, Any]:
+    """Map a LiveKit room name (logged in events.jsonl as token_claims.room) to its AI Session and
+    that session's AI Operations. READ-ONLY.
+
+    The worker binds AI Session.external_session_ref to the room name (agent.py, external_ref;
+    names of 1-140 characters are used unchanged). AI Operation.session_id holds the session name.
+    Exactly one session must match; otherwise the lookup is refused. Each operation's target
+    (target_doctype, target_name) names the record it wrote, e.g. the Appointment of a booking."""
+    if not isinstance(room, str) or not _NAME_RE.match(room):
+        raise ValueError("room must be a record-safe name of 1-140 characters")
+    sessions = client.list_names(SESSION_DOCTYPE, [["external_session_ref", "=", room]], principal)
+    if len(sessions) != 1:
+        raise ValueError(f"expected exactly one AI Session for the room, found {len(sessions)}")
+    session = sessions[0]
+    rows = client.get_message(
+        "frappe.client.get_list",
+        {
+            "doctype": OPERATION_DOCTYPE,
+            "fields": _OPERATION_FIELDS,
+            "filters": [["session_id", "=", session]],
+            "limit_page_length": 1000,
+            "order_by": "name asc",
+        },
+        principal,
+    )
+    if not isinstance(rows, list) or not all(
+        isinstance(r, dict)
+        and isinstance(r.get("name"), str)
+        and isinstance(r.get("target_doctype"), (str, type(None)))
+        and isinstance(r.get("target_name"), (str, type(None)))
+        for r in rows
+    ):
+        raise RuntimeError("operation listing returned an unexpected shape")
+    if len(rows) >= 1000:
+        raise RuntimeError("operation listing reached the page limit; refusing a truncated list")
+    operations = [
+        {"name": r["name"], "target_doctype": r["target_doctype"], "target_name": r["target_name"]}
+        for r in rows
+    ]
+    return {"room": room, "session": session, "operations": operations}
+
+
+def cmd_resolve_session(args: argparse.Namespace) -> int:
+    env_text = read_env(args.env_file)
+    settings = load_settings(os.environ, env_file_text=env_text, roles=("readback",))
+    client = AcceptanceClient(settings.base_url)
+    principal = settings.credential("readback")
+    readback_user, receptionist_user = identity_names(os.environ, env_text)
+    try:
+        verify_readback_identity(client, principal, readback_user, receptionist_user)
+        found = resolve_session(client, principal, args.room)
+    except (RuntimeError, ValueError) as exc:
+        # Fail closed: no output file. Only the error class is reported.
+        print(f"resolve-session: FAIL ({type(exc).__name__})")
+        return EXIT_FAIL
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        json.dumps({"status": "PASS", **found}, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    print(f"resolve-session: PASS ({len(found['operations'])} operations)")
+    return EXIT_PASS
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only record checks for the voice harness.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -532,6 +666,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--env-file", default=None, help="read-only env file (ACC_* names only)")
     p.set_defaults(func=cmd_postcheck)
+    r = sub.add_parser("resolve-session")
+    r.add_argument(
+        "--room", required=True, help="LiveKit room name from events.jsonl (token_claims)"
+    )
+    r.add_argument("--out", required=True, help="JSON file for the session and operation names")
+    r.add_argument("--env-file", default=None, help="read-only env file (ACC_* names only)")
+    r.set_defaults(func=cmd_resolve_session)
     args = parser.parse_args(argv)
     code: int = args.func(args)
     return code

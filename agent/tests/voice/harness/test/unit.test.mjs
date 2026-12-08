@@ -10,20 +10,25 @@ import { spawnSync } from "node:child_process";
 import { parseDotenv, loadNamedKeys } from "../lib/env.mjs";
 import { makeRedactor } from "../lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "../lib/state.mjs";
-import { reserveCall, CallCapReached, readCounter, resolveLedgerPath, LEDGER_ENV } from "../lib/counter.mjs";
+import { reserveCall, CallCapReached, readCounter, resolveLedgerPath, LEDGER_ENV, CAMPAIGN_ID } from "../lib/counter.mjs";
 import { debugRefusal } from "../lib/guard.mjs";
 import { gateBeforeMint } from "../lib/gate.mjs";
-import { purgeLeaks } from "../lib/leaks.mjs";
-import { decodeClaims } from "../lib/mint.mjs";
+import { purgeLeaks, buildRefusalReport } from "../lib/leaks.mjs";
+import { decodeClaims, mintParticipantToken } from "../lib/mint.mjs";
 import { loadScenario, ALLOWED_CLICKS } from "../lib/scenario.mjs";
 import { describeWav } from "../lib/wavs.mjs";
+import { snapshotProblem, snapshotFileProblem, baselineMismatch, resolveBaselineCounts, REQUIRED_COUNTS, LISTED_METRICS } from "../lib/baseline.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WAV_DIR = join(HERE, "..", "..", "wavs");
 const HARNESS = join(HERE, "..");
 const tmp = () => mkdtempSync(join(tmpdir(), "acc-harness-test-"));
-// A ledger as the operator creates it. The harness itself never writes this file.
-const writeLedger = (path, state = { cap: 3, calls: 0, history: [] }) => writeFileSync(path, JSON.stringify(state));
+// The recorded call 1 reservation (the campaign's first entry; the real ledger uses the `call` key).
+const CALL_ONE = { call: "call1", reserved_at: "2026-12-08T01:49:41.639Z" };
+// A campaign ledger in the owner's format. `campaign` is present here; the existing file may omit it.
+const campaignLedger = (history = [CALL_ONE], extra = {}) => ({ campaign: CAMPAIGN_ID, cap: 3, calls: history.length, history, ...extra });
+// The harness never creates the ledger; tests write one to a temp folder as a stand-in for the operator's file.
+const writeLedger = (path, state = campaignLedger()) => writeFileSync(path, JSON.stringify(state));
 const runNode = (args, env = {}) => {
   const clean = { PATH: process.env.PATH || "", SYSTEMROOT: process.env.SYSTEMROOT || "" };
   return spawnSync(process.execPath, args, { cwd: HARNESS, env: { ...clean, ...env }, encoding: "utf8", timeout: 20000 });
@@ -76,15 +81,15 @@ test("RPC result is the last column of a log line", () => {
   assert.equal(parseRpcResult("nothing"), null);
 });
 
-test("call counter enforces the cap of 3 and writes before use", () => {
+test("call counter enforces the cap of 3 and writes before use (call 1 already recorded)", () => {
   const path = join(tmp(), "call-counter.json");
   writeLedger(path);
-  assert.equal(reserveCall(path, "call1", 3), 1);
   assert.equal(reserveCall(path, "call2", 3), 2);
   assert.equal(reserveCall(path, "call3", 3), 3);
   assert.throws(() => reserveCall(path, "call4", 3), CallCapReached);
   const state = readCounter(path);
   assert.equal(state.calls, 3);
+  assert.equal(state.campaign, CAMPAIGN_ID, "campaign field carried forward unchanged");
   assert.deepEqual(state.history.map((h) => h.call), ["call1", "call2", "call3"]);
   assert.equal(existsSync(`${path}.lock`), false, "lock released after the last reservation");
 });
@@ -92,8 +97,46 @@ test("call counter enforces the cap of 3 and writes before use", () => {
 test("counter refuses a cap other than 3", () => {
   const path = join(tmp(), "c.json");
   writeLedger(path);
-  reserveCall(path, "call1", 3);
-  assert.throws(() => reserveCall(path, "call2", 5), /counter cap is 3, expected 5/);
+  reserveCall(path, "call2", 3);
+  assert.throws(() => reserveCall(path, "call3", 5), /counter cap is 3, expected 5/);
+});
+
+test("ledger binding: a zeroed ledger is refused and left unchanged", () => {
+  const path = join(tmp(), "c.json");
+  const body = { cap: 3, calls: 0, history: [] };
+  writeFileSync(path, JSON.stringify(body));
+  assert.throws(() => reserveCall(path, "call1", 3), /no recorded call1 reservation/);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), body);
+  assert.equal(existsSync(`${path}.lock`), false);
+});
+
+test("ledger binding: a ledger whose history does not start with call1 is refused", () => {
+  const path = join(tmp(), "c.json");
+  const body = { cap: 3, calls: 1, history: [{ call: "call2", reserved_at: "x" }] };
+  writeFileSync(path, JSON.stringify(body));
+  assert.throws(() => reserveCall(path, "call3", 3), /must start with the recorded call1 reservation/);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), body);
+});
+
+test("ledger binding: a ledger for another campaign is refused", () => {
+  const path = join(tmp(), "c.json");
+  const body = campaignLedger([CALL_ONE], { campaign: "some-other-campaign" });
+  writeFileSync(path, JSON.stringify(body));
+  assert.throws(() => reserveCall(path, "call2", 3), /belongs to a different campaign/);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), body);
+});
+
+test("ledger binding: the existing format (no campaign field) is accepted only with call1 first", () => {
+  const path = join(tmp(), "c.json");
+  writeFileSync(path, JSON.stringify({ cap: 3, calls: 1, history: [{ call: "call1", reserved_at: "2026-12-08T01:49:41.639Z" }] }));
+  assert.equal(reserveCall(path, "call2", 3), 2);
+  assert.equal("campaign" in readCounter(path), false, "no campaign field is invented");
+});
+
+test("ledger binding: a matching campaign id with call1 first is accepted", () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  assert.equal(reserveCall(path, "call2", 3), 2);
 });
 
 test("missing ledger: reservation refuses and creates nothing", () => {
@@ -131,6 +174,12 @@ test("live mode refuses the --counter flag and a missing ledger before any scena
   const noRoot = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\nonexistent.env"], { ACC_VOICE_CALL_COUNTER: ledger });
   assert.equal(noRoot.status, 2);
   assert.match(noRoot.stderr, /needs --run-root/);
+  // Live mode without the Q14 baseline stops before the browser, the snapshot and any reservation.
+  const runRoot = join(tmp(), "runs");
+  const noBaseline = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", runRoot], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(noBaseline.status, 2);
+  assert.match(noBaseline.stderr, /ACC_VOICE_BASELINE is required/);
+  assert.equal(readCounter(ledger).calls, 1, "no reservation without a baseline");
 });
 
 test("inconsistent ledger (calls differs from history length) is refused and left unchanged", () => {
@@ -154,7 +203,7 @@ test("lock held: reservation refuses, the ledger is unchanged, and the foreign l
 
 test("lock is released when the cap is reached, so the refusal does not leave a stale lock", () => {
   const path = join(tmp(), "c.json");
-  writeLedger(path, { cap: 3, calls: 3, history: [{ call: "a" }, { call: "b" }, { call: "c" }] });
+  writeLedger(path, campaignLedger([CALL_ONE, { call: "call2" }, { call: "call3" }]));
   assert.throws(() => reserveCall(path, "call4", 3), CallCapReached);
   assert.equal(existsSync(`${path}.lock`), false);
 });
@@ -182,24 +231,148 @@ test("baseline pass reserves exactly once, after the snapshot, and returns the c
   const order = [];
   const calls = await gateBeforeMint({
     snapshot: async () => { order.push("snapshot"); return true; },
-    reserve: () => { order.push("reserve"); return reserveCall(path, "call1", 3); },
+    reserve: () => { order.push("reserve"); return reserveCall(path, "call2", 3); },
   });
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
   assert.deepEqual(order, ["snapshot", "reserve"]);
-  assert.equal(readCounter(path).calls, 1);
+  assert.equal(readCounter(path).calls, 2);
 });
 
-test("NODE_DEBUG and DEBUG refusals: http, https, net and tls are refused; other values are not", () => {
-  assert.match(debugRefusal({ DEBUG: "pw:api" }), /DEBUG is set/);
-  for (const value of ["http", "https", "net", "tls", "https,net", "tls:*"]) {
-    assert.match(debugRefusal({ NODE_DEBUG: value }), /NODE_DEBUG enables/, value);
+test("baseline gate: an invalid snapshot of any shape stops the run before reservation and mint", async () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  const before = readFileSync(path, "utf8");
+  const good = validSnapshot();
+  const bad = {
+    "null": null,
+    "empty object": {},
+    "array": [good],
+    "null counts": { ...good, counts: null },
+    "empty counts": { ...good, counts: {} },
+    "array counts": { ...good, counts: [] },
+    "name list length mismatch": { ...good, names: { ...good.names, appointments: [] } },
+    "names missing": { counts: good.counts },
+    "names null": { ...good, names: null },
+    "metric list missing": { ...good, names: { ...good.names, events: undefined } },
+  };
+  for (const [name, body] of Object.entries(bad)) {
+    let minted = false;
+    let reserved = false;
+    await assert.rejects(async () => {
+      await gateBeforeMint({
+        snapshot: async () => snapshotFileProblem(JSON.stringify(body)) === null,
+        reserve: () => { reserved = true; return reserveCall(path, "call2", 3); },
+      });
+      minted = true;
+    }, /baseline .* did not pass; no call reserved, no token minted/, name);
+    assert.equal(reserved, false, `${name}: no reservation`);
+    assert.equal(minted, false, `${name}: no mint`);
   }
-  assert.equal(debugRefusal({ NODE_DEBUG: "fs" }), null);
+  assert.equal(readFileSync(path, "utf8"), before);
+  assert.equal(existsSync(`${path}.lock`), false);
+});
+
+test("baseline mismatch stops the run before reservation: the count differs from the Q14 baseline", async () => {
+  const path = join(tmp(), "c.json");
+  writeLedger(path);
+  const before = readFileSync(path, "utf8");
+  const current = JSON.stringify(validSnapshot());
+  const baseline = { ...validSnapshot().counts, events: 2 };
+  assert.equal(snapshotFileProblem(current, baseline), "count events differs from the baseline");
+  await assert.rejects(
+    gateBeforeMint({ snapshot: async () => snapshotFileProblem(current, baseline) === null, reserve: () => reserveCall(path, "call2", 3) }),
+    /did not pass; no call reserved, no token minted/,
+  );
+  assert.equal(readFileSync(path, "utf8"), before);
+});
+
+test("snapshot validation: the good snapshot passes; each required count and each name list is checked", () => {
+  const good = validSnapshot();
+  assert.equal(snapshotProblem(good), null);
+  assert.equal(snapshotFileProblem(JSON.stringify(good), good.counts), null);
+  for (const key of REQUIRED_COUNTS) {
+    const counts = { ...good.counts };
+    delete counts[key];
+    assert.match(snapshotProblem({ ...good, counts }), new RegExp(key), key);
+    assert.match(snapshotProblem({ ...good, counts: { ...good.counts, [key]: -1 } }), /non-negative integer/, `${key} negative`);
+    assert.match(snapshotProblem({ ...good, counts: { ...good.counts, [key]: 1.5 } }), /non-negative integer/, `${key} fraction`);
+  }
+  for (const key of LISTED_METRICS) {
+    const names = { ...good.names };
+    delete names[key];
+    assert.match(snapshotProblem({ ...good, names }), new RegExp(`names ${key}`), key);
+    assert.match(snapshotProblem({ ...good, names: { ...good.names, [key]: [""] } }), /not a name/, `${key} empty name`);
+  }
+  assert.equal(snapshotFileProblem("not json"), "snapshot is not valid JSON");
+});
+
+test("baseline file: ACC_VOICE_BASELINE must be absolute, existing and a complete snapshot", () => {
+  const dir = tmp();
+  const file = join(dir, "q14-baseline.json");
+  assert.throws(() => resolveBaselineCounts({}), /ACC_VOICE_BASELINE is required/);
+  assert.throws(() => resolveBaselineCounts({ ACC_VOICE_BASELINE: "q14.json" }), /must be an absolute path/);
+  assert.throws(() => resolveBaselineCounts({ ACC_VOICE_BASELINE: file }), /does not name an existing file/);
+  writeFileSync(file, JSON.stringify({ counts: { appointments: 1 } }));
+  assert.throws(() => resolveBaselineCounts({ ACC_VOICE_BASELINE: file }), /not a complete snapshot/);
+  writeFileSync(file, JSON.stringify(validSnapshot()));
+  assert.deepEqual(resolveBaselineCounts({ ACC_VOICE_BASELINE: file }), validSnapshot().counts);
+});
+
+test("refusal report is built fresh from the leak list and carries only status, names and rules", () => {
+  const report = buildRefusalReport("call1", "live", [{ file: "events.jsonl", rule: "secret value" }]);
+  assert.deepEqual(Object.keys(report).sort(), ["leaks", "mode", "scenario", "status"]);
+  assert.equal(report.status, "REFUSED_LEAK");
+  assert.deepEqual(report.leaks, [{ file: "events.jsonl", rule: "secret value" }]);
+  // The minimal report is itself scanned; a clean one passes.
+  const { assertClean } = makeRedactor(["sup3rSecretValue"]);
+  assert.doesNotThrow(() => assertClean(JSON.stringify(report, null, 2), "verdict.json"));
+});
+
+function validSnapshot() {
+  return {
+    label: "pre-run",
+    counts: { appointments: 1, events: 1, ai_confirmations: 0, hd_tickets: 0, call_logs: 0, handoff_grants: 0, verification_challenges: 0, appointments_for_synthetic_contact: 0 },
+    names: { appointments: ["APPT-1"], events: ["EV-1"], ai_confirmations: [], hd_tickets: [], call_logs: [], handoff_grants: [], verification_challenges: [] },
+    contact: "synthetic",
+  };
+}
+
+test("NODE_DEBUG and DEBUG refusals: any NODE_DEBUG value is refused, including child_process; the reason never echoes it", () => {
+  assert.match(debugRefusal({ DEBUG: "pw:api" }), /DEBUG is set/);
+  for (const value of ["http", "https", "net", "tls", "child_process", "fs", "https,net", "child_process,synthetic-marker-7Qz"]) {
+    assert.match(debugRefusal({ NODE_DEBUG: value }), /NODE_DEBUG is set/, value);
+  }
+  assert.equal(debugRefusal({ NODE_DEBUG: "child_process,synthetic-marker-7Qz" }).includes("synthetic-marker"), false);
   assert.equal(debugRefusal({}), null);
+  assert.equal(debugRefusal({ NODE_DEBUG: "" }), null);
   const refused = runNode(["gemini-model-check.mjs", "C:\\nonexistent.env"], { NODE_DEBUG: "https" });
   assert.equal(refused.status, 2);
-  assert.match(refused.stdout, /NODE_DEBUG enables/);
+  assert.match(refused.stdout, /NODE_DEBUG is set/);
+  assert.equal(refused.stdout.includes("https"), false, "the value is not echoed");
   assert.equal(refused.stdout.includes("GOOGLE_API_KEY"), false);
+});
+
+test("NODE_DEBUG=child_process (synthetic marker) is refused at every mint entry point, and the marker is never echoed", async () => {
+  const env = { NODE_DEBUG: "child_process,synthetic-marker-7Qz" };
+  for (const args of [
+    ["mint-token.mjs", "--dry-run", "--keys-file", "C:\\nonexistent.env"],
+    ["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--keys-file", "C:\\nonexistent.env", "--run-root", join(tmp(), "runs")],
+  ]) {
+    const r = runNode(args, env);
+    assert.equal(r.status, 2, args[0]);
+    assert.match(r.stderr + r.stdout, /NODE_DEBUG is set/, args[0]);
+    assert.equal((r.stderr + r.stdout).includes("synthetic-marker"), false, args[0]);
+  }
+  // The mint function itself refuses too, before any lk child process is started.
+  process.env.NODE_DEBUG = "child_process,synthetic-marker-7Qz";
+  try {
+    await assert.rejects(
+      mintParticipantToken({ room: "r", identity: "i", env: {}, lkBin: "lk-does-not-exist" }),
+      (err) => /NODE_DEBUG is set/.test(err.message) && !err.message.includes("synthetic-marker"),
+    );
+  } finally {
+    delete process.env.NODE_DEBUG;
+  }
 });
 
 test("leaking bundle file is deleted and only its name and rule are reported", () => {

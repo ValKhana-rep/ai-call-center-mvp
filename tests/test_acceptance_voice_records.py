@@ -31,6 +31,7 @@ from acc_voice_records import (
     identity_names,
     main,
     parse_expect,
+    resolve_session,
     utc_to_site_clock,
     verify_readback_identity,
 )
@@ -593,3 +594,215 @@ def test_list_names_returns_names_for_a_short_listing() -> None:
 
     client = AcceptanceClient("http://127.0.0.1:1", transport=transport)
     assert client.list_names("TP Call Log", [], READBACK) == [CALL_LOG]
+
+
+# ---- snapshot consistency, name sets and unusable snapshots -----------------------------------
+
+
+class ListingSite:
+    """Every doctype has one row. The first `bad_listings` Appointment listings are short (torn)."""
+
+    def __init__(self, bad_listings: int = 0, logged_user: Any = READBACK_USER) -> None:
+        self.bad_listings = bad_listings
+        self.logged_user = logged_user
+        self.listings = 0
+
+    def get_count(self, doctype: str, filters: Any, principal: Credential) -> int:
+        assert principal is READBACK
+        return 1 if doctype in acc_voice_records.COUNTED.values() else 0
+
+    def list_names(self, doctype: str, filters: Any, principal: Credential) -> list[str]:
+        assert principal is READBACK
+        if doctype == "Appointment":
+            self.listings += 1
+            if self.listings <= self.bad_listings:
+                return []
+        return ["REC-1"] if doctype in acc_voice_records.COUNTED.values() else []
+
+    def get_message(self, method: str, params: Any, principal: Credential) -> object:
+        assert principal is READBACK
+        return self.logged_user
+
+
+def test_snapshot_rereads_a_torn_name_list_once_and_then_accepts() -> None:
+    site = ListingSite(bad_listings=1)
+    snap = acc_voice_records.snapshot_records(site, READBACK)
+    assert snap["counts"]["appointments"] == 1
+    assert snap["names"]["appointments"] == ["REC-1"]
+    assert site.listings == 2
+
+
+def test_snapshot_refuses_when_the_name_list_still_disagrees_after_one_reread() -> None:
+    site = ListingSite(bad_listings=2)
+    with pytest.raises(RuntimeError, match="disagrees"):
+        acc_voice_records.snapshot_records(site, READBACK)
+    assert site.listings == 2
+
+
+def test_snapshot_command_exits_nonzero_and_writes_nothing_on_inconsistent_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_main(monkeypatch, ListingSite(bad_listings=2))  # type: ignore[arg-type]
+    out = tmp_path / "pre-run.json"
+    assert main(["snapshot", "--label", "pre-run", "--out", str(out)]) == EXIT_FAIL
+    assert not out.exists()
+
+
+def test_zero_creation_rule_fails_when_a_record_is_replaced_with_the_same_count() -> None:
+    snaps = {
+        "pre-run": _snap({}, {**_empty_names(), "appointments": ["APPT-A"]}),
+        "after-step2": _snap({}, {**_empty_names(), "appointments": ["APPT-B"]}),
+        "post-hangup": _snap({}, {**_empty_names(), "appointments": ["APPT-B"]}),
+    }
+    for label in snaps:
+        snaps[label]["counts"]["appointments"] = 1
+    report = evaluate_check("call1", snaps, {})
+    assert report["status"] == "FAIL"
+    failing = _failing(report)
+    assert "pre-run->after-step2 appointments names unchanged" in failing
+    # The count alone is equal, so only the name-set rule fails.
+    assert "pre-run->after-step2 appointments" not in failing
+
+
+def _empty_names() -> dict[str, list[str]]:
+    return {k: [] for k in COUNTED_KEYS}
+
+
+@pytest.mark.parametrize("names", [None, [], "APPT-A", {"appointments": "APPT-A"}])
+def test_snapshot_without_usable_names_fails_with_a_clear_report_not_an_exception(
+    names: Any,
+) -> None:
+    snaps = {
+        "pre-run": {"counts": _snap({})["counts"], "names": names},
+        "after-step2": {"counts": _snap({})["counts"], "names": names},
+        "post-hangup": {"counts": _snap({})["counts"], "names": names},
+    }
+    report = evaluate_check("call1", snaps, {})
+    assert report["status"] == "FAIL"
+    assert any(r.get("reason") for r in report["results"] if not r["ok"])
+
+
+def test_snapshot_file_that_is_not_an_object_fails_the_check_and_writes_a_report(
+    tmp_path: Path,
+) -> None:
+    snap_dir = tmp_path / "record-snapshots"
+    snap_dir.mkdir()
+    (snap_dir / "pre-run.json").write_text("[1, 2, 3]", encoding="utf-8")
+    (snap_dir / "after-step2.json").write_text("not json", encoding="utf-8")
+    (snap_dir / "post-hangup.json").write_text(
+        json.dumps(_snap({}, _empty_names())), encoding="utf-8"
+    )
+    assert main(["check", "--run-dir", str(tmp_path), "--call", "call1"]) == EXIT_FAIL
+    report = json.loads((tmp_path / "records-check.json").read_text(encoding="utf-8"))
+    assert report["status"] == "FAIL"
+
+
+def test_snapshot_without_a_counts_object_fails_the_check(tmp_path: Path) -> None:
+    snap_dir = tmp_path / "record-snapshots"
+    snap_dir.mkdir()
+    for label in ("pre-run", "after-step2", "post-hangup"):
+        (snap_dir / f"{label}.json").write_text(
+            json.dumps({"names": _empty_names()}), encoding="utf-8"
+        )
+    assert main(["check", "--run-dir", str(tmp_path), "--call", "call1"]) == EXIT_FAIL
+
+
+# ---- resolve-session: room -> AI Session -> AI Operations --------------------------------------
+
+ROOM = "acc-p1-c2-20261208t014941z"
+SESSION = "a1b2c3d4e5"
+
+
+class ResolveSite:
+    def __init__(
+        self,
+        sessions: list[str] | None = None,
+        operations: Any = None,
+        logged_user: Any = READBACK_USER,
+    ) -> None:
+        self.sessions = [SESSION] if sessions is None else sessions
+        self.operations = (
+            [{"name": "OP-1", "target_doctype": "Appointment", "target_name": "APPT-0001"}]
+            if operations is None
+            else operations
+        )
+        self.logged_user = logged_user
+        self.reads: list[str] = []
+
+    def get_count(self, doctype: str, filters: Any, principal: Credential) -> int:
+        raise AssertionError("resolve-session does not count records")
+
+    def list_names(self, doctype: str, filters: Any, principal: Credential) -> list[str]:
+        assert principal is READBACK
+        self.reads.append(f"list:{doctype}")
+        assert doctype == "AI Session" and filters == [["external_session_ref", "=", ROOM]]
+        return list(self.sessions)
+
+    def get_message(self, method: str, params: Any, principal: Credential) -> object:
+        assert principal is READBACK
+        self.reads.append(method)
+        if method == "frappe.auth.get_logged_user":
+            return self.logged_user
+        assert params["doctype"] == "AI Operation"
+        assert params["filters"] == [["session_id", "=", SESSION]]
+        return self.operations
+
+
+def test_resolve_session_maps_the_room_to_its_session_and_operations() -> None:
+    site = ResolveSite()
+    found = resolve_session(site, READBACK, ROOM)
+    assert found == {
+        "room": ROOM,
+        "session": SESSION,
+        "operations": [
+            {"name": "OP-1", "target_doctype": "Appointment", "target_name": "APPT-0001"}
+        ],
+    }
+
+
+@pytest.mark.parametrize("sessions", [[], ["S1", "S2"]])
+def test_resolve_session_refuses_zero_or_several_sessions(sessions: list[str]) -> None:
+    site = ResolveSite(sessions=sessions)
+    with pytest.raises(ValueError, match="exactly one"):
+        resolve_session(site, READBACK, ROOM)
+    assert "frappe.client.get_list" not in site.reads
+
+
+@pytest.mark.parametrize("room", ["", "room with spaces", "x" * 141, "../etc"])
+def test_resolve_session_refuses_a_bad_room_name_before_any_read(room: str) -> None:
+    site = ResolveSite()
+    with pytest.raises(ValueError):
+        resolve_session(site, READBACK, room)
+    assert site.reads == []
+
+
+@pytest.mark.parametrize(
+    "operations",
+    [None, "OP-1", [{"name": 7}], [{"name": "OP-1", "target_doctype": 3}]],
+)
+def test_resolve_session_refuses_an_unexpected_operation_shape(operations: Any) -> None:
+    site = ResolveSite()
+    site.operations = operations
+    with pytest.raises(RuntimeError):
+        resolve_session(site, READBACK, ROOM)
+
+
+def test_resolve_session_command_writes_names_on_pass(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_main(monkeypatch, ResolveSite())  # type: ignore[arg-type]
+    out = tmp_path / "session-lookup.json"
+    assert main(["resolve-session", "--room", ROOM, "--out", str(out)]) == EXIT_PASS
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["status"] == "PASS" and data["session"] == SESSION
+
+
+def test_resolve_session_command_refuses_the_wrong_identity_before_any_lookup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    site = ResolveSite(logged_user=RECEPTIONIST_USER)
+    _stub_main(monkeypatch, site)  # type: ignore[arg-type]
+    out = tmp_path / "session-lookup.json"
+    assert main(["resolve-session", "--room", ROOM, "--out", str(out)]) == EXIT_FAIL
+    assert not out.exists()
+    assert site.reads == ["frappe.auth.get_logged_user"]

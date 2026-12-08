@@ -15,14 +15,15 @@ variable), and offline output goes to `out-offline/` inside this folder (git-ign
 | Microphone | `lib/inject.mjs` (`micShim`) | One WAV per step. Chromium's `--use-file-for-fake-audio-capture` takes one file per launch and loops it, so a per-step WAV needs this Web Audio shim. Fake-media flags still supply the permission and device layer. |
 | Remote audio | `lib/inject.mjs` (`remoteRecorder`) | One MediaRecorder per `<audio>` in `#audio-sink`, started on `playing` (Phase 0 found capture before playback returns no tracks). |
 | Turn-taking | `run-call.mjs` | Before each utterance, waits until `#agent-state` shows `(listening)` for 800 ms. Parses `lk.agent.state` from the page text; the page's own code is not changed. |
-| Baseline | `run-call.mjs` + `lib/gate.mjs` | Live mode takes a `pre-run` record snapshot. It must write a valid snapshot (exit 0, JSON with `counts`). If the snapshot program is unset or fails, the run aborts before any reservation or token. |
-| Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting. The ledger path is recorded in `verdict.json` and `events.jsonl`. A fourth call is refused. |
+| Baseline | `run-call.mjs` + `lib/gate.mjs` + `lib/baseline.mjs` | Live mode resolves `ACC_VOICE_BASELINE` (the Q14 baseline snapshot) before anything else, then takes a `pre-run` record snapshot. The snapshot is accepted only if the program exits 0 and the file is complete: every required count is a non-negative integer, each name list has exactly `count` entries, and the counts equal the baseline. Anything else aborts before any reservation or token. |
+| Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting. The ledger path is recorded in `verdict.json` and `events.jsonl`. A fourth call is refused. |
 | Token | `lib/mint.mjs` | `lk token create --join --room --identity --valid-for 15m --agent ai-receptionist --token-only`. Local JWT signing. The token goes straight into the page field and is never printed or written. |
 | Deadline | `run-call.mjs` | Hard limit per call, never above 180 s; the browser is closed 10 s after the limit. |
 | Network | `run-call.mjs` | Only `127.0.0.1:5173`, the pinned SDK URL (`livekit-client@2.24.1`, SRI in `caller.html`), and the LiveKit host in live mode. Everything else is aborted and counted by host. |
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
-| Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**; the verdict keeps only its name and the rule it broke, the status becomes `REFUSED_LEAK`, and the run exits 3. |
-| Record snapshots | `run-call.mjs` + `scripts/acceptance/acc_voice_records.py` | Read-only counts and record names at `pre-run`, each `snapshot` step, and `post-hangup`. Runs only through `ACC_RECORD_SNAPSHOT_PROGRAM`. Every record query first checks the read-back identity. |
+| Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**. On a refusal the verdict is replaced by a fresh minimal report (`status: REFUSED_LEAK`, scenario, mode, and each file name with its rule); that report is scanned too, and the in-memory verdict is never written on this path. The run exits 3. |
+| Record snapshots | `run-call.mjs` + `scripts/acceptance/acc_voice_records.py` | Read-only counts and record names at `pre-run`, each `snapshot` step, and `post-hangup`. Runs only through `ACC_RECORD_SNAPSHOT_PROGRAM`. Every record query first checks the read-back identity. A name list that disagrees with its count is re-read once, then refused. |
+| Session lookup | `scripts/acceptance/acc_voice_records.py resolve-session` | Read-only. Maps the room name in `events.jsonl` (`token_claims.room`) to its `AI Session` (`external_session_ref`) and that session's `AI Operation` rows (`session_id`, with target doctype and name). Exactly one session must match. Not run by the harness; see the runbook, section 2.1. |
 
 Not done, on purpose:
 
@@ -50,7 +51,8 @@ Each `speak` step is gated on the agent state and its WAV hash. Live runs refuse
 
 | Input | Form | Meaning |
 |---|---|---|
-| `ACC_VOICE_CALL_COUNTER` | environment variable | Absolute path to the **existing** ledger file. The only ledger. |
+| `ACC_VOICE_CALL_COUNTER` | environment variable | Absolute path to the **existing** campaign ledger (the one that already records call 1). The only ledger. |
+| `ACC_VOICE_BASELINE` | environment variable | Absolute path to the Q14 baseline: a snapshot JSON (`counts` and `names`, as `acc_voice_records.py snapshot` writes) recorded for this run. The pre-run counts must equal its counts. |
 | `--run-root` or `ACC_VOICE_RUN_ROOT` | flag or variable | Absolute folder for evidence bundles. |
 | `--keys-file` or `ACC_VOICE_ENV_FILE` | flag or variable | Absolute path to the agent env file holding the LiveKit names. |
 | `ACC_RECORD_SNAPSHOT_PROGRAM` | variable | The read-only checker to run for the baseline and each snapshot. Without it a live run aborts. |
@@ -68,7 +70,13 @@ load that file into `process.env`, where the browser would inherit it.
 4. Free-tier availability and billing settings confirmed (owner).
 5. Read-back credentials available to the snapshot program through `request_secret` (not in a file
    kept in the repository), and `ACC_RECEPTIONIST_USER` set to the receptionist's Frappe user.
-6. A ledger file created by the operator with `{"cap": 3, "calls": 0, "history": []}`.
+6. **The campaign ledger is carried forward, not recreated.** Call 1 has already run and is recorded in
+   the single campaign ledger (`history[0]` is the `call1` reservation). Use that file as
+   `ACC_VOICE_CALL_COUNTER`; do not create a zeroed ledger. A second workstation must point at the
+   same file, never at a copy: two copies can each reserve call 2, and the cap would stop meaning
+   anything. The owner may add `"campaign": "acc-voice-phase1"` to the file; the harness accepts its
+   absence while `history[0]` is `call1`, and refuses any other campaign value.
+7. `ACC_VOICE_BASELINE` names the Q14 baseline snapshot for this run, and the pre-run snapshot matches it.
 
 ## Regenerate the step 9 WAV (from run params)
 
@@ -111,7 +119,7 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 
 ```powershell
 npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 25 hermetic unit tests
+npm test                                                   # 36 hermetic unit tests
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
 node mint-token.mjs --dry-run --keys-file <absolute path>  # claims only; token discarded
@@ -125,17 +133,21 @@ node run-call.mjs --scenario scenarios\call1.yaml --keys-file <abs> --run-root <
 - Keys are read from the keys file by name, into a process-local object. They are not placed in
   `process.env`, so Chromium does not inherit them. The LiveKit pair goes only to the `lk` child
   process.
-- Set `DEBUG` and `NODE_DEBUG` (for `http`, `https`, `net` or `tls`) to nothing. The runners refuse
-  to start if either can echo credentials (Playwright or Node socket logging).
+- Leave `DEBUG` and `NODE_DEBUG` unset. The runners refuse to start if either is set: `DEBUG` can
+  echo Playwright traffic, and `NODE_DEBUG` is refused for any value (http, net, tls and
+  child_process logging can echo credentials or the lk argument list). The mint function refuses
+  too, so `run-call.mjs` and `mint-token.mjs` both stop before any token is minted.
 - Never add a key to an argument list, a file or a chat message.
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs` (25 tests): env parsing, redaction and the leak check, leak
-purge (file deleted, name and rule only), the agent-state and RPC parsers, the call ledger (missing,
-alternate path, inconsistent, lock held, cap), the baseline gate order, the DEBUG and NODE_DEBUG
-refusals, the live-mode refusals, token claim decoding, scenario validation, the call plan, the WAV
-reader and the placeholder flag. No network, browser or site is used.
+`npm test` runs `test/unit.test.mjs` (36 tests): env parsing, redaction and the leak check, leak
+purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
+alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
+format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
+the baseline file, the baseline gate order, the DEBUG and NODE_DEBUG refusals at each entry point,
+the live-mode refusals, token claim decoding, scenario validation, the call plan, the WAV reader and
+the placeholder flag. No network, browser or site is used.
 
 ## Known limits (Phase 1 gaps)
 
