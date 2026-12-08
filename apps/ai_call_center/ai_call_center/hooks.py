@@ -64,6 +64,10 @@ after_request = ["ai_call_center.boundary.after_request"]
 # Must equal ai_call_center.desk_guard.GUARDED (asserted by the test suite).
 # G3: the Desk notification counter for Event calls the native get_events in Python (not interceptable by name).
 notification_config = "ai_call_center.desk_guard.get_notification_config"
+# Gate B technical prep: Desk "Join call" (existing handoff.request_grant) and "Open Nod" (separate window).
+# The boot hook carries validated, credential-free launch URLs only (ai_call_center.launchers).
+app_include_js = ["/assets/ai_call_center/js/acc_desk.js"]
+extend_bootinfo = ["ai_call_center.desk_boot.extend_bootinfo"]
 
 override_whitelisted_methods = {
 	"frappe.desk.like.toggle_like": "ai_call_center.desk_guard.toggle_like",
