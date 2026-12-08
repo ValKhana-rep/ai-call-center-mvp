@@ -1,45 +1,124 @@
-"""Upstream method guards (X-11; ACC guard, docs/12 §1.11): CRM and Telephony methods that Frappe apps whitelist
-without a role check, refused for every session user except System Manager and Administrator.
+"""Upstream method guards (X-11; ACC guard, docs/12 §1.11): CRM, ERPNext, Helpdesk and Telephony methods that Frappe
+apps whitelist without the role check their data or effect needs. Each guard refuses the session user before the
+native method runs, and otherwise runs the native method unchanged.
 
-* ``telephony.twilio.api.fetch_applications`` (Telephony's Twilio application list, which writes
-  ``TP Twilio Settings``) is replaced through ``override_whitelisted_methods`` (hooks.py) by a wrapper that
-  calls :func:`refuse_unless_system_manager` first and otherwise delegates unchanged (same verbs, no arguments).
-* ``crm.fcrm.doctype.fcrm_settings.fcrm_settings.FCRMSettings.restore_defaults`` and ``restore_demo_data`` are
-  controller methods, not module-level functions: Frappe dispatches them through ``run_doc_method`` on the
-  document, so ``override_whitelisted_methods`` (keyed by a dotted module function path) cannot reach them. They are
-  guarded instead by ``override_doctype_class`` (hooks.py): :class:`GuardedFCRMSettings` refuses non-System-Manager
-  callers and otherwise calls the CRM method. Without this, a Sales Manager (write permission on the Single) could
-  reset CRM settings with ``run_doc_method``.
+PR #26 (X-11 part 1), kept as it was:
 
-The setup wizard guards (:mod:`ai_call_center.setup_guard`) do not import this module, and this module imports only
-the guard factory from there, so the wizard guards never depend on the CRM or Telephony packages.
+* ``telephony.twilio.api.fetch_applications`` (Telephony's Twilio application list, which writes ``TP Twilio Settings``)
+  is replaced through ``override_whitelisted_methods`` (hooks.py) by :func:`fetch_applications`, which calls
+  :func:`refuse_unless_system_manager` first and otherwise delegates unchanged (same verbs, no arguments).
+* ``FCRM Settings.restore_defaults`` and ``restore_demo_data`` are controller methods: Frappe dispatches them through
+  ``run_doc_method`` on the document, so ``override_doctype_class`` (hooks.py) loads :class:`GuardedFCRMSettings`, whose
+  methods refuse non-System-Manager callers before calling the CRM method.
 
-Verified upstream paths (CRM pinned v16.0.3, ``deploy/pins.json``; Telephony pinned ``develop`` @ ``9447577``): the
-two CRM methods are ``FCRMSettings`` methods in ``crm/fcrm/doctype/fcrm_settings/fcrm_settings.py``, and
-``fetch_applications`` is a module function of ``telephony/twilio/api.py`` (read from the pinned commits, not from an
-installed bench; the Frappe suite imports them in CI).
+X-11b (this module, docs/12 §1.11, assessment ``X11-ASSESSMENT-2026-12-08``):
+
+* ERPNext CRM Settings (a CRM DocType; ``override_doctype_class`` -> :class:`GuardedERPNextCRMSettings`):
+  ``reset_erpnext_form_script``, ``run_product_sync`` and ``get_external_companies`` refuse every caller except System
+  Manager, Sales Manager and Administrator (G-3). Sales User can read these settings, so the read gate alone is not enough.
+* ``prefill_quotation_items(crm_deal)`` (CRM, no permission check): needs read on that CRM Deal (G-4).
+* ``create_email_account`` in CRM (``crm.api.settings``) and in Helpdesk (``helpdesk.api.settings.email``) creates an
+  inbound and outbound mailbox with caller-supplied credentials. Only System Manager (and Administrator) may call it
+  (G-5). Helpdesk's own check allowed Agent Manager, which holds create on Email Account.
+* Telephony ``get_call_log`` (read of a TP Call Log by name), ``get_contact_by_phone_number`` (a Contact lookup by
+  partial phone number) and ``create_call_log`` (inserts a TP Call Log with ``ignore_permissions``): the caller needs
+  read on TP Call Log, read on Contact, or create on TP Call Log, the permission the record already has (F-1, F-2, F-3).
+  ACC's own TP Call Log write path does not use ``create_call_log``: ``ai_call_center.api.calls.log_call`` writes inside
+  ``boundary.trusted_write`` and is refused for the AI principals by ``call_guard``, so it is unaffected.
+* User Invitation (Frappe core ``invite_by_email`` with Helpdesk's ``allowed_roles``, which lets Agent Manager invite
+  Agent Manager): a ``before_insert`` hook (:func:`guard_user_invitation`, hooks.py ``doc_events``) refuses an
+  invitation that grants Agent Manager or System Manager unless the session is System Manager (F-5).
+
+Each guard is a whitelisted wrapper (:func:`guard_native`) or a whitelisted controller subclass method. The wrapper
+holds the native function in a closure and calls it directly, so no module attribute of this module is a native
+function (the upload handler resolves names with ``frappe.get_attr``; see upload_guard).
+
+Upload route (upload_guard): ``frappe.handler.upload_file`` calls a zero-argument method. Every target in
+:data:`GUARDED_UPSTREAM_CALLS` requires at least one argument, so the native method cannot run through that route with
+no arguments (the test suite asserts this for each target). Only zero-argument targets belong in
+``upload_guard.UPLOAD_FILE_GUARDS`` (``fetch_applications``).
+
+Residuals not guarded here (docs/12 §1.11): ``telephony.twilio.api.generate_access_token`` (Twilio unused; latent),
+``crm.api.accept_invitation`` (a guest route; latent, no ACC principal can create an invitation), and
+``helpdesk...hd_agent.update_agent_role`` (refused today by Frappe's User write check; latent).
+
+The setup wizard guards (:mod:`ai_call_center.setup_guard`) do not import this module. This module imports only the
+guard factory from there, so the wizard guards never depend on the CRM, ERPNext, Helpdesk or Telephony packages.
+
+Verified upstream paths (pinned, deploy/pins.json): CRM ``e113ab98`` (``crm/api/settings.py``,
+``crm/fcrm/doctype/fcrm_settings``, ``crm/fcrm/doctype/erpnext_crm_settings``); Helpdesk ``e3269863``
+(``helpdesk/api/settings/email.py``, ``helpdesk/overrides``); Telephony ``9447577`` (``telephony/api.py``,
+``telephony/twilio/api.py``). Read from the pinned commits; the Frappe suite imports them in CI.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import frappe
+from crm.api import settings as crm_api_settings
+from crm.fcrm.doctype.erpnext_crm_settings import erpnext_crm_settings as crm_erpnext_crm_settings
 from crm.fcrm.doctype.fcrm_settings import fcrm_settings as crm_fcrm_settings
+from helpdesk.api.settings import email as helpdesk_api_email
+from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
 
 from ai_call_center.setup_guard import ADMINISTRATOR, guard_method
 
 SYSTEM_MANAGER = "System Manager"
+SALES_MANAGER = "Sales Manager"
+AGENT_MANAGER = "Agent Manager"
+OWNER = __name__
 TELEPHONY_TWILIO_API = "telephony.twilio.api"
+TELEPHONY_API = "telephony.api"
+CRM_SETTINGS_API = "crm.api.settings"
+HELPDESK_EMAIL_API = "helpdesk.api.settings.email"
+ERPNEXT_CRM_SETTINGS_MODULE = "crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings"
+
+
+def _holds(*roles: str) -> bool:
+	# Administrator holds every role; the explicit check keeps that true whatever Frappe returns for it.
+	return frappe.session.user == ADMINISTRATOR or any(role in frappe.get_roles() for role in roles)
 
 
 def refuse_unless_system_manager() -> None:
-	# Administrator holds every role, so the role check admits it too; a Guest or AI service role does not.
-	if frappe.session.user != ADMINISTRATOR and SYSTEM_MANAGER not in frappe.get_roles():
+	if not _holds(SYSTEM_MANAGER):
 		raise frappe.PermissionError("This method is available only to System Manager.")
 
 
+def refuse_unless_settings_manager() -> None:
+	if not _holds(SYSTEM_MANAGER, SALES_MANAGER):
+		raise frappe.PermissionError("This method is available only to System Manager and Sales Manager.")
+
+
+def guarded_call(native: Callable[..., Any], check: Callable[..., None]) -> Callable[..., Any]:
+	"""The plain (not whitelisted) guard: ``check(**kwargs)`` first, then ``native`` with the same keyword arguments.
+	``native`` is held by the closure only. Tests build stand-in guards with it, so no probe is ever whitelisted."""
+
+	def wrapper(**kwargs: Any) -> Any:
+		check(**kwargs)
+		return frappe.call(native, **kwargs)
+
+	return wrapper
+
+
+def guard_native(
+	name: str, native: Callable[..., Any], check: Callable[..., None], owner_module: str = OWNER
+) -> Callable[..., Any]:
+	"""Whitelist :func:`guarded_call` as ``owner_module.name``. The wrapper keeps the native function's HTTP verbs; it
+	takes keyword arguments only, as Frappe passes them."""
+	wrapper = guarded_call(native, check)
+	wrapper.__name__ = wrapper.__qualname__ = name
+	wrapper.__module__ = owner_module
+	wrapper.__doc__ = native.__doc__
+	methods = frappe.allowed_http_methods_for_whitelisted_func.get(native)
+	return frappe.whitelist(methods=list(methods) if methods else None)(wrapper)
+
+
+# PR #26: Telephony's Twilio application list (zero-argument; also in upload_guard.UPLOAD_FILE_GUARDS).
 fetch_applications = guard_method(
-	"fetch_applications", telephony_twilio_api, refuse_unless_system_manager, owner_module=__name__
+	"fetch_applications", telephony_twilio_api, refuse_unless_system_manager, owner_module=OWNER
 )
 
 
@@ -63,18 +142,121 @@ class GuardedFCRMSettings(crm_fcrm_settings.FCRMSettings):
 		super().restore_demo_data()
 
 
-# Upstream module functions guarded by name (hooks.py `override_whitelisted_methods` lists exactly these).
+class GuardedERPNextCRMSettings(crm_erpnext_crm_settings.ERPNextCRMSettings):
+	"""CRM's ``ERPNext CRM Settings`` controller (``override_doctype_class``). Sales User may read these settings, so the
+	read gate that ``run_doc_method`` applies is not enough: these three methods also need System Manager or Sales
+	Manager. Each keeps ``@frappe.whitelist()`` and is listed in :data:`DOCTYPE_METHOD_GUARDS`."""
+
+	@frappe.whitelist()
+	def reset_erpnext_form_script(self) -> Any:
+		refuse_unless_settings_manager()
+		return super().reset_erpnext_form_script()
+
+	@frappe.whitelist()
+	def get_external_companies(self) -> Any:
+		refuse_unless_settings_manager()
+		return super().get_external_companies()
+
+	@frappe.whitelist()
+	def run_product_sync(self) -> Any:
+		refuse_unless_settings_manager()
+		return super().run_product_sync()
+
+
+def _require(doctype: str, ptype: str, doc: str | None = None) -> None:
+	"""Refuse unless the session user holds ``ptype`` on ``doctype`` (and on ``doc``, when named). The doctype-level
+	check runs first, so a caller without the role is refused before any document is loaded (no existence oracle)."""
+	frappe.has_permission(doctype, ptype=ptype, throw=True)
+	if doc:
+		frappe.has_permission(doctype, ptype=ptype, doc=doc, throw=True)
+
+
+def check_prefill_quotation_items(crm_deal: str | None = None, **_: Any) -> None:
+	_require("CRM Deal", "read", crm_deal)
+
+
+def check_get_call_log(name: str | None = None, **_: Any) -> None:
+	_require("TP Call Log", "read", name)
+
+
+def check_get_contact_by_phone_number(**_: Any) -> None:
+	_require("Contact", "read")
+
+
+def check_create_call_log(**_: Any) -> None:
+	_require("TP Call Log", "create")
+
+
+def check_create_email_account(**_: Any) -> None:
+	refuse_unless_system_manager()
+
+
+prefill_quotation_items = guard_native(
+	"prefill_quotation_items",
+	crm_erpnext_crm_settings.prefill_quotation_items,
+	check_prefill_quotation_items,
+)
+get_call_log = guard_native("get_call_log", telephony_api.get_call_log, check_get_call_log)
+get_contact_by_phone_number = guard_native(
+	"get_contact_by_phone_number",
+	telephony_api.get_contact_by_phone_number,
+	check_get_contact_by_phone_number,
+)
+create_call_log = guard_native("create_call_log", telephony_api.create_call_log, check_create_call_log)
+crm_create_email_account = guard_native(
+	"crm_create_email_account", crm_api_settings.create_email_account, check_create_email_account
+)
+helpdesk_create_email_account = guard_native(
+	"helpdesk_create_email_account", helpdesk_api_email.create_email_account, check_create_email_account
+)
+
+# Frappe `doc_events` before_insert on User Invitation (hooks.py): the roles an invitation may not grant unless the
+# session is System Manager. Helpdesk lets Agent Manager invite Agent Manager (its allowed_roles), which mints an
+# approver; the guard keeps the rest of Helpdesk's allowed roles open to Agent Manager.
+PRIVILEGED_INVITE_ROLES = frozenset({AGENT_MANAGER, SYSTEM_MANAGER})
+
+
+def guard_user_invitation(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
+	granted = {row.get("role") for row in doc.get("roles") or []}
+	if granted & PRIVILEGED_INVITE_ROLES and not _holds(SYSTEM_MANAGER):
+		raise frappe.PermissionError(
+			"Only System Manager can invite a user with the Agent Manager or System Manager role."
+		)
+
+
+# Upstream module functions guarded by name and zero-argument (hooks.py `override_whitelisted_methods` lists these, with
+# GUARDED_UPSTREAM_CALLS). Also listed in upload_guard.UPLOAD_FILE_GUARDS: the upload route can call them with no arguments.
 GUARDED_UPSTREAM = {
-	f"{TELEPHONY_TWILIO_API}.fetch_applications": "ai_call_center.upstream_guard.fetch_applications",
+	f"{TELEPHONY_TWILIO_API}.fetch_applications": f"{OWNER}.fetch_applications",
+}
+
+# Upstream module functions guarded by name that take required arguments (the upload route cannot reach them; see the
+# module docstring). hooks.py `override_whitelisted_methods` lists exactly these with GUARDED_UPSTREAM.
+GUARDED_UPSTREAM_CALLS = {
+	f"{ERPNEXT_CRM_SETTINGS_MODULE}.prefill_quotation_items": f"{OWNER}.prefill_quotation_items",
+	f"{TELEPHONY_API}.get_call_log": f"{OWNER}.get_call_log",
+	f"{TELEPHONY_API}.get_contact_by_phone_number": f"{OWNER}.get_contact_by_phone_number",
+	f"{TELEPHONY_API}.create_call_log": f"{OWNER}.create_call_log",
+	f"{CRM_SETTINGS_API}.create_email_account": f"{OWNER}.crm_create_email_account",
+	f"{HELPDESK_EMAIL_API}.create_email_account": f"{OWNER}.helpdesk_create_email_account",
 }
 
 # Upstream DocType -> controller class (hooks.py `override_doctype_class` lists exactly these).
-DOCTYPE_CONTROLLERS = {"FCRM Settings": "ai_call_center.upstream_guard.GuardedFCRMSettings"}
+DOCTYPE_CONTROLLERS = {
+	"FCRM Settings": f"{OWNER}.GuardedFCRMSettings",
+	"ERPNext CRM Settings": f"{OWNER}.GuardedERPNextCRMSettings",
+}
 
-# Controller methods guarded by the subclass above, as `module.name` (boundary test: they are whitelisted here).
+# Controller methods guarded by the subclasses above, as `module.name` (boundary test: they are whitelisted here).
 DOCTYPE_METHOD_GUARDS = frozenset(
 	{
-		"ai_call_center.upstream_guard.restore_defaults",
-		"ai_call_center.upstream_guard.restore_demo_data",
+		f"{OWNER}.restore_defaults",
+		f"{OWNER}.restore_demo_data",
+		f"{OWNER}.reset_erpnext_form_script",
+		f"{OWNER}.get_external_companies",
+		f"{OWNER}.run_product_sync",
 	}
 )
+
+# The User Invitation before_insert guard (hooks.py `doc_events`); a hook, not a whitelisted method.
+USER_INVITATION_GUARD = f"{OWNER}.guard_user_invitation"
