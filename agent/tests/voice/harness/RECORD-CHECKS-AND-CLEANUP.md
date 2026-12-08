@@ -286,8 +286,10 @@ Still required before a live call 2 or 3 (not solved by the checker; listed so t
   made-up tables, not on a Frappe site. A dry run on the Hub (site `demo-clinic.localhost`, container
   `acc-demo-backend-1`) passed before `started_at` was added to the SQL; repeat it with this version.
 - **Rows committed late.** A read sees committed rows only. A row stamped before `taken_at` and committed after it is
-  not in that snapshot. The control is operational: take the post-hangup snapshot only after the worker process has
-  exited and the site is quiet.
+  not in that snapshot. The control is operational: the worker writes the TP Call Log (`calls.log_call`) at job
+  shutdown (~20 s after disconnect), so **stop the worker only after the harness prints
+  `"call log written; safe to stop the worker"`** (it tails `ACC_WORKER_LOG` up to 90 s after hangup), and take the
+  post-hangup snapshot only after the worker process has exited and the site is quiet.
 
 ## 2.4 Series-backed counters (X-10 item 6): permanent deletes leave a gap
 

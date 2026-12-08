@@ -21,12 +21,15 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP } from "./lib/counter.mjs";
 import { debugRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
-import { createStopWatcher, createLogTail, assertReadableLogFile, scanText } from "./lib/stoprules.mjs";
+import {
+  createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail,
+  waitForCallLog, CALL_LOG_WAIT_MS, assertReadableLogFile, scanText,
+} from "./lib/stoprules.mjs";
 import { closeBrowserForCoverage } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
@@ -34,7 +37,7 @@ import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
 import { describeWav, peakOf16 } from "./lib/wavs.mjs";
 import { loadScenario, assertLiveWavs } from "./lib/scenario.mjs";
-import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture, startSampleProblem } from "./lib/timing.mjs";
+import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture, startSampleProblem, MARKER_EVENT_KINDS, waitNextMs } from "./lib/timing.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEMO_DIR = resolve(HERE, "../../../demo");
@@ -147,7 +150,9 @@ async function main(args) {
     if (browser) browser.close().catch(() => {});
   };
   // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
-  const stopWatch = args.offline ? null : createLogTail(workerLogPath, createStopWatcher(onStop));
+  // Reuses the same log tail for both stop rules and the post-hangup calls.log_call shutdown write.
+  const callLogWatcher = args.offline ? null : createCallLogWatcher();
+  const stopWatch = args.offline ? null : createLogTail(workerLogPath, createMultiWatcher(createStopWatcher(onStop), callLogWatcher));
   // Log coverage: true unless the worker log could not be read to its end at shutdown (set in finally).
   let logComplete = true;
   // Site clock samples for the ordering proof (lib/timing.mjs): taken before the reservation and after hangup.
@@ -265,6 +270,7 @@ async function main(args) {
           const w = wavFor(step.wav);
           log.event("speak_start", { step: step.run_sheet_step ?? null, wav: w.file, duration_s: w.durationS, sha256_12: w.sha256.slice(0, 12) });
           const played = await withDeadline(page.evaluate(async (b64) => window.__accMic.play(b64), w.base64), deadline, "speak");
+          await log.waitNextMarker();
           log.event("speak_end", { wav: w.file, played_s: Number(played).toFixed(2) });
           if (!args.offline) {
             await waitFor(() => snap.agentState !== "listening", 8, "agent response start").catch(() => {});
@@ -297,6 +303,7 @@ async function main(args) {
           }
           await waitFor(async () => !(await page.isDisabled(step.selector).catch(() => true)), 15, `enabled ${step.selector}`);
           await page.click(step.selector);
+          await log.waitNextMarker();
           log.event("click", { selector: step.selector });
           break;
         case "expect_visible": {
@@ -317,6 +324,7 @@ async function main(args) {
           await shot(page, runDir, step.label, log);
           break;
         case "hangup":
+          await log.waitNextMarker();
           log.event("hangup", {});
           if (snap.conn !== "disconnected") {
             await page.click("#disconnect");
@@ -342,8 +350,8 @@ async function main(args) {
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId),
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
-          reservation = reserveCallRecord(ledgerPath, scenario.id, 3);
-          log.event("call_reserved", { calls_used: reservation.calls, cap: 3, ledger: ledgerPath });
+          reservation = reserveCallRecord(ledgerPath, scenario.id, DEFAULT_CALL_CAP);
+          log.event("call_reserved", { calls_used: reservation.calls, cap: DEFAULT_CALL_CAP, ledger: ledgerPath });
           return reservation.calls;
         },
       });
@@ -444,10 +452,13 @@ async function main(args) {
     clearInterval(monitor);
     clearTimeout(deadlineTimer);
     if (!args.offline) {
-      // Hang up, then give the worker's shutdown write time to land. The post-hangup record snapshot is
-      // taken ON THE HUB after the run (RECORD-CHECKS-AND-CLEANUP.md); it is listed as pending in the verdict.
+      // Hang up, then tail ACC_WORKER_LOG until the worker writes its shutdown TP Call Log
+      // (`calls.log_call` with `status: "committed"`, typically ~20 s after room empty timeout; wait up to 90 s).
       if (snap.conn && snap.conn !== "disconnected") await page.click("#disconnect").catch(() => {});
-      await sleep(5000);
+      const callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: CALL_LOG_WAIT_MS });
+      const callLogMsg = callLogWritten ? "call log written; safe to stop the worker" : "call log NOT seen; do not stop the worker yet";
+      verdict.checks.push({ name: "worker_call_log_written", ok: callLogWritten, detail: callLogMsg });
+      console.log(callLogMsg);
       // End clock sample (X-10): the second offset, after the worker's shutdown write has had time to land.
       clockEnd = await fetchClockSample(siteClockUrl, "end");
       log.event("clock_sample", { phase: "end", ok: !clockEnd.error });
@@ -504,6 +515,7 @@ async function main(args) {
     if (stopWatch) logComplete = stopWatch.drain().complete;
     if (!browserClosed) logComplete = false;
     if (!logComplete) verdict.failures.push({ step: "worker-log", reason: "worker log coverage not established: it could not be read to its end at shutdown" });
+    await log.waitNextMarker();
     log.event("run_end", {});
   }
   // A stop rule marks the reserved call FAILED-STOP (still counted). Nothing is retried after this point.
@@ -603,6 +615,7 @@ class RunLog {
     this.redact = redact;
     this.t0 = Date.now();
     this.events = [];
+    this.lastMarkerMs = null;
     this.step = null; // the scenario step running now; every event carries it as step_id
     this.path = join(dir, "transcript.txt");
     writeFileSync(this.path, `# Harness transcript. ${id} ${mode}, run ${stamp}, limit ${maxSeconds}s. Agent speech is not transcribed; review the audio.\n`);
@@ -612,8 +625,15 @@ class RunLog {
     const t = Number(((epochMs - this.t0) / 1000).toFixed(2));
     // epoch_ms: harness wall clock (UTC ms). step_id: the scenario step, for the ordering proof (lib/timing.mjs).
     this.events.push({ t_s: t, epoch_ms: epochMs, step_id: this.step, kind, ...data });
+    if (MARKER_EVENT_KINDS.has(kind)) {
+      this.lastMarkerMs = this.lastMarkerMs === null ? epochMs : Math.max(this.lastMarkerMs, epochMs);
+    }
     const line = describe(kind, data);
     if (line) appendFileSync(this.path, `[+${t.toFixed(2)}s] ${this.redact(line)}\n`);
+  }
+  // Ensures real wall-clock time advances past the previous ordering-marker event before recording the next one.
+  async waitNextMarker() {
+    if (this.lastMarkerMs !== null) await waitNextMs(this.lastMarkerMs);
   }
   findEvent(pred) { return this.events.find(pred) ?? null; }
   eventsText() { return this.events.map((e) => JSON.stringify(e)).join("\n") + "\n"; }
@@ -658,6 +678,7 @@ function describe(kind, d) {
 async function shot(page, runDir, label, log) {
   const safe = label.replace(/[^A-Za-z0-9_-]/g, "_");
   await page.screenshot({ path: join(runDir, "shots", `${safe}.png`), mask: MASKED.map((s) => page.locator(s)) });
+  await log.waitNextMarker();
   log.event("snapshot_taken", { label: safe });
 }
 

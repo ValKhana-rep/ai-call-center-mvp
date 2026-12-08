@@ -20,7 +20,46 @@ export const RTT_CAP_MS = 1000;
 const DATE_HALF_SECOND_MS = 500;
 
 // Marker name -> how it is found in the event log. The checker reads these by name.
-export const MARKER_NAMES = ["run_start", "step9_prompt", "yes_end", "confirm_click", "after_step13", "after_step19", "hangup", "run_end"];
+export const MARKER_NAMES = [
+  "run_start",
+  "step9_prompt",
+  "yes_end",
+  "confirm_click",
+  "after_step13",
+  "after_step19",
+  "after_call4",
+  "after_call5",
+  "after_call6",
+  "after_call7",
+  "after_call8",
+  "hangup",
+  "run_end",
+];
+
+// Event kinds that produce ordering markers in buildMarkers (plus confirmation_panel).
+export const MARKER_EVENT_KINDS = new Set([
+  "run_start",
+  "confirmation_panel",
+  "speak_end",
+  "click",
+  "snapshot_taken",
+  "hangup",
+  "run_end",
+]);
+
+// Real-time wait so the next ordering-marker event is recorded in a strictly later millisecond.
+export async function waitNextMs(
+  afterMs,
+  { now = () => Date.now(), sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)) } = {},
+) {
+  if (!Number.isFinite(afterMs)) return now();
+  let t = now();
+  while (t <= afterMs) {
+    await sleepFn(1);
+    t = now();
+  }
+  return t;
+}
 
 // Pure: milliseconds still to wait so that `nowMs` is at least MIN_GAP_MS after the spoken yes.
 export function gapRemainingMs(yesEndMs, nowMs, requiredMs = MIN_GAP_MS) {
@@ -96,7 +135,7 @@ export async function fetchClockSample(url, phase, { fetchFn = globalThis.fetch,
 // and the scenario step that was running (`step`), plus `label`, `selector` or `visible` where used.
 export function buildMarkers(events) {
   const first = (pred) => events.find(pred)?.epoch_ms ?? null;
-  const yesEnd = first((e) => e.kind === "speak_end" && e.step_id === "step9_spoken_yes_no_click");
+  const yesEnd = first((e) => e.kind === "speak_end" && (e.step_id === "step9_spoken_yes_no_click" || e.step_id === "c5_spoken_yes_no_click"));
   return {
     run_start: first((e) => e.kind === "run_start"),
     step9_prompt: first((e) => e.kind === "confirmation_panel" && e.visible === true && (yesEnd === null || e.epoch_ms <= yesEnd)),
@@ -104,6 +143,11 @@ export function buildMarkers(events) {
     confirm_click: first((e) => e.kind === "click" && e.selector === "#confirm"),
     after_step13: first((e) => e.kind === "snapshot_taken" && e.label === "after-step13"),
     after_step19: first((e) => e.kind === "snapshot_taken" && e.label === "after-step19"),
+    after_call4: first((e) => e.kind === "snapshot_taken" && e.label === "after-call4"),
+    after_call5: first((e) => e.kind === "snapshot_taken" && e.label === "after-call5"),
+    after_call6: first((e) => e.kind === "snapshot_taken" && e.label === "after-call6"),
+    after_call7: first((e) => e.kind === "snapshot_taken" && e.label === "after-call7"),
+    after_call8: first((e) => e.kind === "snapshot_taken" && e.label === "after-call8"),
     hangup: first((e) => e.kind === "hangup"),
     run_end: first((e) => e.kind === "run_end"),
   };

@@ -185,10 +185,10 @@ def _report(folder: Path, name: str = "records-check-call.json") -> dict[str, An
 
 def test_the_dry_run_has_every_case_and_each_is_as_expected(tmp_path: Path) -> None:
     results = dryrun.run(tmp_path)
-    assert len(results) == len(dryrun.CALL2_MODES) + len(dryrun.CALL3_MODES)
+    assert len(results) == sum(len(modes) for modes in dryrun.MODES_BY_CALL.values())
     assert all(r["as_expected"] for r in results), [r for r in results if not r["as_expected"]]
-    assert {r["mode"] for r in results if r["call"] == "call2"} == set(dryrun.CALL2_MODES)
-    assert {r["mode"] for r in results if r["call"] == "call3"} == set(dryrun.CALL3_MODES)
+    for call, modes in dryrun.MODES_BY_CALL.items():
+        assert {r["mode"] for r in results if r["call"] == call} == set(modes)
 
 
 def test_the_pass_case_is_proved_by_the_consumed_server_anchor(tmp_path: Path) -> None:
@@ -796,7 +796,13 @@ def test_a_stamped_pre_window_confirmation_consumed_in_the_window_fails(
     """Sol round 6 #3 / Opus L1: beside a valid anchor, whatever its confirmed_at."""
     folder = _write_case(tmp_path, call, "consumed-in-window")
     assert _check(folder, call) == rec.EXIT_FAIL
-    assert _failing(folder) == [rec.STRAY_CONSUMED_RULE]
+    if call == "call8":
+        assert set(_failing(folder)) == {
+            rec.STRAY_CONSUMED_RULE,
+            "no AI Confirmation confirmed or consumed in the call window",
+        }
+    else:
+        assert _failing(folder) == [rec.STRAY_CONSUMED_RULE]
 
 
 def test_the_series_window_fails_closed_on_a_missing_or_non_numeric_bound() -> None:
@@ -917,3 +923,53 @@ def test_a_snapshot_with_no_or_a_later_started_at_is_unusable(started_at: str | 
     assert pre is not None
     pre["started_at"] = started_at
     assert rec._hub_problem(pre, "pre-run") == "started_at missing, malformed or after taken_at"
+
+
+@pytest.mark.parametrize(
+    "call,mode",
+    [
+        ("call4", "pass"),
+        ("call4", "pass-with-ticket"),
+        ("call5", "pass"),
+        ("call6", "pass"),
+        ("call7", "pass"),
+        ("call8", "pass"),
+        ("call8", "pass-pending-confirmation"),
+        ("call8", "pass-revoked-confirmation"),
+    ],
+)
+def test_calls_4_to_8_pass_cases_pass_check_call(tmp_path: Path, call: str, mode: str) -> None:
+    folder = _write_case(tmp_path, call, mode)
+    assert _check(folder, call) == rec.EXIT_PASS
+
+
+@pytest.mark.parametrize(
+    "call,mode",
+    [
+        ("call4", "two-tickets"),
+        ("call4", "appointment-created"),
+        ("call4", "no-call-log"),
+        ("call4", "deleted-document"),
+        ("call5", "gap-short"),
+        ("call5", "anchor-before-click"),
+        ("call5", "new-appointment-created"),
+        ("call5", "schedule-unchanged"),
+        ("call5", "appointment-not-modified"),
+        ("call5", "event-not-modified"),
+        ("call5", "no-verification-challenge"),
+        ("call5", "only-one-confirmation"),
+        ("call6", "no-ticket"),
+        ("call6", "two-tickets"),
+        ("call6", "appointment-created"),
+        ("call7", "ticket-created"),
+        ("call7", "handoff-grant-created"),
+        ("call7", "appointment-created"),
+        ("call8", "confirmed-confirmation"),
+        ("call8", "consumed-confirmation"),
+        ("call8", "appointment-created"),
+        ("call8", "ticket-created"),
+    ],
+)
+def test_calls_4_to_8_fail_cases_fail_check_call(tmp_path: Path, call: str, mode: str) -> None:
+    folder = _write_case(tmp_path, call, mode)
+    assert _check(folder, call) == rec.EXIT_FAIL

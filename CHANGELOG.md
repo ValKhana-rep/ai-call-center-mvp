@@ -28,6 +28,9 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 - Voice harness scenarios (`call1.yaml`, `call2.yaml`, `call3.yaml`) now wait for `wait_agent` `state: speaking` (`greeting`) followed by `wait_agent` `state: listening` (`greeting_done`) before the first caller utterance, preventing the caller from speaking before the agent starts its greeting; updated `test/unit.test.mjs` and the `tests/fixtures/voice_ordering/node-dry-run-call*-capture.json` fixtures.
 - Step 9 booking request template in `agent/tests/voice/wavs/gen_wavs.ps1` and the committed placeholder entry in `agent/tests/voice/wavs/manifest.json` now specify `a consultation` (`"I would like a consultation, the first available slot on <date>."`).
+- Voice harness (`run-call.mjs`, `lib/timing.mjs`) now waits for real wall-clock time to advance past the previous ordering-marker `epoch_ms` before recording any ordering-marker event (`waitNextMs`), preventing same-millisecond marker ties (e.g. `after_step13` and `hangup`).
+- Voice harness (`run-call.mjs`, `lib/stoprules.mjs`) now tails `ACC_WORKER_LOG` after hangup for up to 90 s waiting for `"ai_method": "calls.log_call"` with `"status": "committed"`, records `worker_call_log_written` in `verdict.json`, and prints `"call log written; safe to stop the worker"` (or `"call log NOT seen; do not stop the worker yet"`); updated `README.md` and `RECORD-CHECKS-AND-CLEANUP.md`.
+- Added caller ticket-consent utterance `c6_ticket_yes.wav` (`"Yes, please open a ticket."`) to `scenarios/call6.yaml` and updated `c5_reschedule_request.wav` text to `"I need to move my consultation on Wednesday to a later time the same day, around four in the afternoon."` in `gen_wavs.ps1`, `manifest.json`, and `SCENARIOS-4-8.md`.
 
 ## Unreleased: setup wizard guard (security fix; Frappe upstream gap)
 

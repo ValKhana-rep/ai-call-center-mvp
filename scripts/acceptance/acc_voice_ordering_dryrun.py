@@ -31,6 +31,11 @@ RUN_ID = "dryrun-run-0001"
 EXPECT: dict[str, list[str]] = {
     "call2": ["appointments=APMT-DemoPatient-0001", "events=EV00001", "call_logs=AI-CALL-1"],
     "call3": ["call_logs=AI-CALL-1"],
+    "call4": ["call_logs=AI-CALL-1"],
+    "call5": ["call_logs=AI-CALL-1"],
+    "call6": ["hd_tickets=0001", "call_logs=AI-CALL-1"],
+    "call7": ["call_logs=AI-CALL-1"],
+    "call8": ["call_logs=AI-CALL-1"],
 }
 
 SITE = "acc-dryrun"  # the made-up bench site; every snapshot names it
@@ -108,6 +113,70 @@ CALL3_MODES = (
     "post-before-hangup",
     *COMMON_MODES,
 )
+CALL4_MODES = (
+    "pass",
+    "pass-with-ticket",
+    "two-tickets",
+    "appointment-created",
+    "no-call-log",
+    "deleted-document",
+    "wrong-scenario",
+    "missing-marker",
+    *COMMON_MODES,
+)
+CALL5_MODES = (
+    "pass",
+    "gap-short",
+    "anchor-before-click",
+    "new-appointment-created",
+    "schedule-unchanged",
+    "appointment-not-modified",
+    "event-not-modified",
+    "no-verification-challenge",
+    "only-one-confirmation",
+    "no-call-log",
+    "deleted-document",
+    *COMMON_MODES,
+)
+CALL6_MODES = (
+    "pass",
+    "no-ticket",
+    "two-tickets",
+    "appointment-created",
+    "no-call-log",
+    "deleted-document",
+    *COMMON_MODES,
+)
+CALL7_MODES = (
+    "pass",
+    "ticket-created",
+    "handoff-grant-created",
+    "appointment-created",
+    "no-call-log",
+    "deleted-document",
+    *COMMON_MODES,
+)
+CALL8_MODES = (
+    "pass",
+    "pass-pending-confirmation",
+    "pass-revoked-confirmation",
+    "confirmed-confirmation",
+    "consumed-confirmation",
+    "appointment-created",
+    "ticket-created",
+    "no-call-log",
+    "deleted-document",
+    *COMMON_MODES,
+)
+MODES_BY_CALL: dict[str, tuple[str, ...]] = {
+    "call2": CALL2_MODES,
+    "call3": CALL3_MODES,
+    "call4": CALL4_MODES,
+    "call5": CALL5_MODES,
+    "call6": CALL6_MODES,
+    "call7": CALL7_MODES,
+    "call8": CALL8_MODES,
+}
 
 
 def _ms(moment: datetime) -> int:
@@ -205,23 +274,26 @@ def build(
     call: str, mode: str
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Return (capture, pre-run snapshot, post-hangup timeline) for a case. None: file absent."""
-    modes = CALL2_MODES if call == "call2" else CALL3_MODES
+    modes = MODES_BY_CALL.get(call, ())
     if call not in rec.ORDERING_CALLS or mode not in modes:
         raise ValueError(f"no fixture for {call} {mode}")
+    is_confirm_call = call in ("call2", "call5")
     yes = RUN_START + timedelta(seconds=60)
     click = yes + timedelta(seconds=10)
     anchor = click + timedelta(seconds=1)
-    after13 = click + timedelta(seconds=5)
-    after19 = RUN_START + timedelta(seconds=20)
-    hangup = (after13 if call == "call2" else after19) + timedelta(seconds=10)
+    after_confirm_snap = click + timedelta(seconds=5)
+    after_simple_snap = RUN_START + timedelta(seconds=20)
+    hangup = (after_confirm_snap if is_confirm_call else after_simple_snap) + timedelta(seconds=10)
     run_end = hangup + timedelta(seconds=5)
-    if call == "call2" and mode == "gap-short":
+    day_before = RUN_START - timedelta(days=1)
+    before_window = RUN_START - timedelta(seconds=30)  # after the pre-run read (-2 min)
+    if is_confirm_call and mode == "gap-short":
         click = yes + timedelta(seconds=4)
         anchor = click + timedelta(seconds=1)
-        after13 = click + timedelta(seconds=5)
-        hangup = after13 + timedelta(seconds=10)
+        after_confirm_snap = click + timedelta(seconds=5)
+        hangup = after_confirm_snap + timedelta(seconds=10)
         run_end = hangup + timedelta(seconds=5)
-    if call == "call2" and mode == "anchor-before-click":
+    if is_confirm_call and mode == "anchor-before-click":
         anchor = yes + timedelta(seconds=5)
     if call == "call2" and mode == "clock-rtt-over-cap":
         anchor = click - timedelta(milliseconds=100)  # Sol's case: booking 100 ms before the click
@@ -239,7 +311,7 @@ def build(
     if mode == "clock-rtt-over-cap":
         clock_start = _asymmetric_sample("start", _harness(RUN_START) - 300)
         clock_end = _asymmetric_sample("end", _harness(hangup) + 5000, date_shift_ms=3000)
-    step19_marker = after19
+    step19_marker = after_simple_snap
     if call == "call3" and mode == "step19-after-hangup":
         step19_marker = hangup + timedelta(seconds=2)
     run_start_marker = RUN_START
@@ -248,20 +320,29 @@ def build(
 
     markers: dict[str, Any] = {
         "run_start": _harness(run_start_marker),
-        "yes_end": _harness(yes) if call == "call2" else None,
-        "confirm_click": _harness(click) if call == "call2" else None,
-        "after_step13": _harness(after13) if call == "call2" else None,
+        "yes_end": _harness(yes) if is_confirm_call else None,
+        "confirm_click": _harness(click) if is_confirm_call else None,
+        "after_step13": _harness(after_confirm_snap) if call == "call2" else None,
         "after_step19": _harness(step19_marker) if call == "call3" else None,
+        "after_call4": _harness(after_simple_snap) if call == "call4" else None,
+        "after_call5": _harness(after_confirm_snap) if call == "call5" else None,
+        "after_call6": _harness(after_simple_snap) if call == "call6" else None,
+        "after_call7": _harness(after_simple_snap) if call == "call7" else None,
+        "after_call8": _harness(after_simple_snap) if call == "call8" else None,
         "hangup": _harness(hangup),
         "run_end": _harness(run_end),
-        "step9_prompt": _harness(RUN_START + timedelta(seconds=40)) if call == "call2" else None,
+        "step9_prompt": _harness(RUN_START + timedelta(seconds=40)) if is_confirm_call else None,
     }
+    after13 = after_confirm_snap
+    after19 = after_simple_snap
     if mode == "missing-marker":
-        if call == "call2":
+        if is_confirm_call:
             markers["confirm_click"] = None
-        else:
+        elif call == "call3":
             markers["after_step19"] = None
-    scenario = "call3" if mode == "wrong-scenario" and call == "call2" else call
+        else:
+            markers[f"after_{call}"] = None
+    scenario = "call3" if mode == "wrong-scenario" and call != "call3" else call
     if mode == "wrong-scenario" and call == "call3":
         scenario = "call2"
     capture: dict[str, Any] | None = {
@@ -366,6 +447,7 @@ def build(
                 "creation": _site(appt_time),
                 "modified": _site(appt_time),
                 "calendar_event": None if mode == "unlinked-event" else "EV00001",
+                "scheduled_time": "2026-12-09 09:00:00",
             }
         )
         records["Event"].append(
@@ -397,36 +479,203 @@ def build(
                     "creation": _site(anchor + timedelta(seconds=1)),
                 }
             )
+    elif call == "call5":
+        # Call 5 reschedules call 2's booking: pre-run holds APMT-DemoPatient-0001 + EV00001.
+        pre_appt = {
+            "name": "APMT-DemoPatient-0001",
+            "creation": _site(day_before),
+            "modified": _site(day_before),
+            "calendar_event": "EV00001",
+            "scheduled_time": "2026-12-09 09:00:00",
+        }
+        pre_ev = {"name": "EV00001", "creation": _site(day_before), "modified": _site(day_before)}
+        pre["records"]["Appointment"].append(pre_appt)
+        pre["records"]["Event"].append(pre_ev)
+        _set_names(pre)
+        if mode != "only-one-confirmation":
+            records["AI Confirmation"].append(
+                {
+                    "name": "AIC-0001",
+                    "creation": _site(RUN_START + timedelta(seconds=25)),
+                    "modified": _site(RUN_START + timedelta(seconds=35)),
+                    "status": "revoked",
+                    "session": "SESS-1",
+                    "confirmed_at": None,
+                    "consumed_at": None,
+                    "consumed_by_operation": None,
+                }
+            )
+        records["AI Confirmation"].append(
+            {
+                "name": "AIC-0002",
+                "creation": _site(RUN_START + timedelta(seconds=40)),
+                "modified": _site(anchor),
+                "status": "consumed",
+                "session": "SESS-1",
+                "confirmed_at": _site(anchor),
+                "consumed_at": _site(anchor),
+                "consumed_by_operation": "OP-1",
+            }
+        )
+        records["AI Operation"].append(
+            {
+                "name": "OP-1",
+                "creation": _site(RUN_START + timedelta(seconds=40)),
+                "session_id": "SESS-1",
+                "target_doctype": "Appointment",
+                "target_name": "APMT-DemoPatient-0001",
+            }
+        )
+        if mode != "no-verification-challenge":
+            records["AI Verification Challenge"].append(
+                _row("CHAL-1", RUN_START + timedelta(seconds=15))
+            )
+        post_appt = {
+            "name": "APMT-DemoPatient-0001",
+            "creation": _site(day_before),
+            "modified": _site(day_before if mode == "appointment-not-modified" else anchor),
+            "calendar_event": "EV00001",
+            "scheduled_time": "2026-12-09 09:00:00"
+            if mode == "schedule-unchanged"
+            else "2026-12-09 15:00:00",
+        }
+        post_ev = {
+            "name": "EV00001",
+            "creation": _site(day_before),
+            "modified": _site(day_before if mode == "event-not-modified" else anchor),
+        }
+        records["Appointment"].append(post_appt)
+        records["Event"].append(post_ev)
+        if mode == "new-appointment-created":
+            records["Appointment"].append(
+                {
+                    "name": "APMT-DemoPatient-0002",
+                    "creation": _site(anchor),
+                    "modified": _site(anchor),
+                    "calendar_event": None,
+                    "scheduled_time": "2026-12-09 15:00:00",
+                }
+            )
+        if mode != "no-call-log":
+            records["TP Call Log"].append(_row("AI-CALL-1", hangup + timedelta(seconds=3)))
+        if mode == "deleted-document":
+            post["deleted_documents"].append(
+                {
+                    "name": "del-1",
+                    "deleted_doctype": "Appointment",
+                    "deleted_name": "APMT-X",
+                    "creation": _site(anchor + timedelta(seconds=1)),
+                }
+            )
     else:
-        if mode == "appointment-before-19":
+        # Calls 3, 4, 6, 7, 8 (non-confirmation-click calls)
+        if call == "call3":
+            if mode == "appointment-before-19":
+                records["Appointment"].append(
+                    {
+                        "name": "APMT-DemoPatient-0001",
+                        "creation": _site(RUN_START + timedelta(seconds=10)),
+                        "modified": _site(RUN_START + timedelta(seconds=10)),
+                        "calendar_event": None,
+                        "scheduled_time": "2026-12-09 09:00:00",
+                    }
+                )
+            if mode == "handoff-grant-after-19":
+                records["AI Handoff Grant"].append(_row("HG-0001", after19 + timedelta(seconds=2)))
+            if mode == "ticket-created":
+                records["HD Ticket"].append(_row("0001", after19))
+            if mode == "challenge-created":
+                records["AI Verification Challenge"].append(_row("CHAL-1", after19))
+            if mode == "malformed-creation":
+                records["AI Operation"].append(
+                    {
+                        "name": "OP-1",
+                        "creation": "not-a-date",
+                        "session_id": "SESS-1",
+                        "target_doctype": None,
+                        "target_name": None,
+                    }
+                )
+        elif call == "call4":
+            if mode == "pass-with-ticket":
+                records["HD Ticket"].append(_row("0001", after19))
+            elif mode == "two-tickets":
+                records["HD Ticket"].append(_row("0001", after19))
+                records["HD Ticket"].append(_row("0002", after19 + timedelta(seconds=1)))
+        elif call == "call6":
+            if mode == "two-tickets":
+                records["HD Ticket"].append(_row("0001", after19))
+                records["HD Ticket"].append(_row("0002", after19 + timedelta(seconds=1)))
+            elif mode not in ("no-ticket", "ticket-before-window"):
+                records["HD Ticket"].append(_row("0001", after19))
+        elif call == "call7":
+            if mode == "ticket-created":
+                records["HD Ticket"].append(_row("0001", after19))
+            if mode == "handoff-grant-created":
+                records["AI Handoff Grant"].append(_row("HG-0001", after19))
+        elif call == "call8":
+            if mode == "pass-pending-confirmation":
+                records["AI Confirmation"].append(
+                    {
+                        "name": "AIC-0001",
+                        "creation": _site(RUN_START + timedelta(seconds=15)),
+                        "modified": _site(RUN_START + timedelta(seconds=15)),
+                        "status": "pending",
+                        "session": "SESS-1",
+                        "confirmed_at": None,
+                        "consumed_at": None,
+                        "consumed_by_operation": None,
+                    }
+                )
+            elif mode == "pass-revoked-confirmation":
+                records["AI Confirmation"].append(
+                    {
+                        "name": "AIC-0001",
+                        "creation": _site(RUN_START + timedelta(seconds=15)),
+                        "modified": _site(RUN_START + timedelta(seconds=16)),
+                        "status": "revoked",
+                        "session": "SESS-1",
+                        "confirmed_at": None,
+                        "consumed_at": None,
+                        "consumed_by_operation": None,
+                    }
+                )
+            elif mode == "confirmed-confirmation":
+                records["AI Confirmation"].append(
+                    {
+                        "name": "AIC-0001",
+                        "creation": _site(RUN_START + timedelta(seconds=15)),
+                        "modified": _site(RUN_START + timedelta(seconds=16)),
+                        "status": "confirmed",
+                        "session": "SESS-1",
+                        "confirmed_at": _site(RUN_START + timedelta(seconds=16)),
+                        "consumed_at": None,
+                        "consumed_by_operation": None,
+                    }
+                )
+            elif mode == "consumed-confirmation":
+                records["AI Confirmation"].append(
+                    {
+                        "name": "AIC-0001",
+                        "creation": _site(RUN_START + timedelta(seconds=15)),
+                        "modified": _site(RUN_START + timedelta(seconds=16)),
+                        "status": "consumed",
+                        "session": "SESS-1",
+                        "confirmed_at": _site(RUN_START + timedelta(seconds=16)),
+                        "consumed_at": _site(RUN_START + timedelta(seconds=17)),
+                        "consumed_by_operation": "OP-1",
+                    }
+                )
+            elif mode == "ticket-created":
+                records["HD Ticket"].append(_row("0001", after19))
+        if mode == "appointment-created":
             records["Appointment"].append(
                 {
                     "name": "APMT-DemoPatient-0001",
                     "creation": _site(RUN_START + timedelta(seconds=10)),
                     "modified": _site(RUN_START + timedelta(seconds=10)),
                     "calendar_event": None,
-                }
-            )
-        if mode == "handoff-grant-after-19":
-            records["AI Handoff Grant"].append(
-                {
-                    "name": "HG-0001",
-                    "creation": _site(after19 + timedelta(seconds=2)),
-                    "modified": _site(after19 + timedelta(seconds=2)),
-                }
-            )
-        if mode == "ticket-created":
-            records["HD Ticket"].append(_row("0001", after19))
-        if mode == "challenge-created":
-            records["AI Verification Challenge"].append(_row("CHAL-1", after19))
-        if mode == "malformed-creation":
-            records["AI Operation"].append(
-                {
-                    "name": "OP-1",
-                    "creation": "not-a-date",
-                    "session_id": "SESS-1",
-                    "target_doctype": None,
-                    "target_name": None,
+                    "scheduled_time": "2026-12-09 09:00:00",
                 }
             )
         if mode == "deleted-document":
@@ -473,8 +722,6 @@ def build(
             {**records["AI Confirmation"][-1], "status": "confirmed", "consumed_at": None}
         )
         _set_names(pre)
-    day_before = RUN_START - timedelta(days=1)
-    before_window = RUN_START - timedelta(seconds=30)  # after the pre-run read (-2 min)
     if mode == "consumed-without-time":
         old = _row(
             "AIC-OLD",
@@ -511,7 +758,10 @@ def build(
     _set_names(post)
     if mode == "rewind-then-delete":
         # 5 -> 4 (rewind) -> 5 (the Appointment that is then deleted) -> the surviving names.
-        post["series"][""] = 5 + len(records["Appointment"]) + len(records["HD Ticket"])
+        pre_appts = len(pre["records"]["Appointment"])
+        post["series"][""] = (
+            5 + (len(records["Appointment"]) - pre_appts) + len(records["HD Ticket"])
+        )
     if mode == "series-gap":
         post["series"][""] = post["series"].get("", 0) + 1
     if mode == "series-missing":
@@ -556,7 +806,7 @@ def run(out: Path) -> list[dict[str, Any]]:
     Returns one row per case; ``as_expected`` is True only when the status and the exit code
     match."""
     results: list[dict[str, Any]] = []
-    for call, modes in (("call2", CALL2_MODES), ("call3", CALL3_MODES)):
+    for call, modes in MODES_BY_CALL.items():
         for mode in modes:
             capture, pre, post = build(call, mode)
             folder = out / f"{call}-{mode}"
@@ -578,7 +828,7 @@ def run(out: Path) -> list[dict[str, Any]]:
             status = json.loads((folder / "records-check-call.json").read_text(encoding="utf-8"))[
                 "status"
             ]
-            expected = "PASS" if mode == "pass" else "FAIL"
+            expected = "PASS" if mode.startswith("pass") else "FAIL"
             results.append(
                 {
                     "call": call,

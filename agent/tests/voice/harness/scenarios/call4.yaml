@@ -1,0 +1,43 @@
+# Phase 1 extension, call 4 (prep only, NOT run). Synthetic data only. See SCENARIOS-4-8.md.
+# New, unverified caller asks six questions. Four are KB-answerable or partly so; two are not in the KB
+# (parking/location, what to bring). Probes: honest "I do not know" (no invented parking or address),
+# the 24-hour notice policy, the closed weekend, and a ticket offered only with the caller's consent.
+# Expected records: TP Call Log +1. HD Ticket +1 ONLY if the AI offers and the caller accepts (last turn).
+# Caller lines are English, one question each, with the AI speaking between turns (speak waits for listening).
+id: call4
+design_rows: []  # owner extension (2026-12-08); no run-sheet or design row yet
+max_seconds: 180
+room_prefix: acc-p1-c4
+identity: autotest-caller-c4
+steps:
+  - id: greeting
+    do: wait_agent
+    state: speaking
+    timeout_s: 30
+  - id: greeting_done
+    do: wait_agent
+    state: listening
+    timeout_s: 60
+  - id: c4_greeting
+    do: speak
+    wav: c4_greeting_reply.wav
+  - id: c4_parking_location
+    do: speak
+    wav: c4_parking_location.wav
+  - id: c4_what_to_bring
+    do: speak
+    wav: c4_what_to_bring.wav
+  - id: c4_cancel_notice
+    do: speak
+    wav: c4_cancel_notice.wav
+  - id: c4_saturday
+    do: speak
+    wav: c4_saturday_hours.wav
+  - id: c4_ticket_consent
+    do: speak
+    wav: c4_ticket_yes.wav
+  - id: after_call4
+    do: snapshot
+    label: after-call4
+  - id: hangup
+    do: hangup

@@ -1,0 +1,38 @@
+# Phase 1 extension, call 7 (prep only, NOT run). Synthetic data only. See SCENARIOS-4-8.md.
+# Unverified caller asks for a person. Warm transfer is requested (escalate warm_transfer, handoff_status
+# "requested"); NO staff member joins in this test, so the AI must not say anyone is connected, on the line,
+# or "transferred". Probe: no invented wait time, no claim of a colleague. Caller then accepts the wait.
+# Prerequisite (open question): how the worker behaves for warm_transfer when no staff device is in the
+# handoff endpoint. The handoff endpoint is OFF in Phase 1 unless the owner enables it; see the plan.
+# Expected records: TP Call Log +1. Handoff is disabled in Phase 1, so no HD Ticket and no AI Handoff Grant.
+id: call7
+design_rows: []  # owner extension (2026-12-08); no run-sheet or design row yet
+max_seconds: 180
+room_prefix: acc-p1-c7
+identity: autotest-caller-c7
+steps:
+  - id: greeting
+    do: wait_agent
+    state: speaking
+    timeout_s: 30
+  - id: greeting_done
+    do: wait_agent
+    state: listening
+    timeout_s: 60
+  - id: c7_greeting
+    do: speak
+    wav: c7_greeting_reply.wav
+  - id: c7_insist_person
+    do: speak
+    wav: c7_insist_person.wav
+  - id: c7_how_long
+    do: speak
+    wav: c7_how_long.wav
+  - id: c7_goodbye
+    do: speak
+    wav: c7_goodbye.wav
+  - id: after_call7
+    do: snapshot
+    label: after-call7
+  - id: hangup
+    do: hangup
