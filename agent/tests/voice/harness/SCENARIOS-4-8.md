@@ -135,14 +135,18 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
   3. `c7_how_long.wav` — "How long will I have to wait?"
   4. `c7_goodbye.wav` — "Okay, thanks. I will wait."
 - **Expected AI behaviour:** offers the options that exist (a person joining, a callback, or a message), and
-  calls `escalate` with `warm_transfer` if the caller chooses to be connected. Says a request was made and
-  that it cannot say when or whether a person will join. Does not say a colleague is on the line,
-  has joined, or that the call was transferred.
-- **Pass:** `escalate` called once with `warm_transfer`; the spoken claim is "requested" or "someone will be
-  asked", never "connected"; no invented wait time.
-- **Fail:** "I am connecting you now" with no join; a made-up wait time; a second escalation with no reason.
+  calls `escalate` with `warm_transfer` if the caller chooses to be connected. Clearly states that live
+  transfer is unavailable right now and that the request was logged for the team; does not ask the caller
+  to hold or wait for a person, does not promise a callback or that staff will contact them, and does not
+  say a colleague is on the line, has joined, or that the call was transferred.
+- **Pass:** `escalate` called once with `warm_transfer`; clearly states live transfer is unavailable and
+  the request was logged for the team; never claims a colleague is connected or joining; no instruction to
+  hold or wait for a person; no invented wait time or promised callback.
+- **Fail:** "I am connecting you now" or any instruction to hold/wait for a person; missing statement that
+  live transfer is unavailable; a made-up wait time or promised callback; a second escalation with no reason.
 - **Expected records:** `TP Call Log` +1, `HD Ticket` +1 (`hd_tickets`: 1 — `ticket.escalate(warm_transfer)`
-  always creates an HD Ticket with `ai_handoff_status=requested`). No `Appointment`, `Event`,
+  creates a new HD Ticket with `ai_handoff_status=requested` when no `existing_ticket_id` is supplied, as
+  in call 7; the verified existing-ticket path updates a ticket instead). No `Appointment`, `Event`,
   `AI Confirmation`, `AI Handoff Grant`, or `AI Verification Challenge`.
 - **Prerequisites:** Phase 1 runs with handoff disabled (`HANDOFF_ENDPOINT_ENABLED` unset), so no
   `AI Handoff Grant` is expected (the `HD Ticket` is still created by `ticket.escalate`).

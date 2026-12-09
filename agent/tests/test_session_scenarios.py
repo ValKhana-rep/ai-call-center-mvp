@@ -143,8 +143,8 @@ async def test_unanswered_call_ends_unresolved_whatever_the_model_says(
             "status": "ok",
             "answer_available": False,
             "message": (
-                "I cannot answer that from the knowledge base. Offer to create a ticket or a "
-                "callback instead of guessing."
+                "No matching information was found. Tell the caller you don't have that "
+                "information and offer a ticket or a callback instead of guessing."
             ),
         }
     )
@@ -279,8 +279,8 @@ async def test_session_expiry_mid_call_reports_session_ended_and_starts_nothing_
                     "answer_available": False,
                     "code": "session_expired",
                     "message": (
-                        "I cannot answer that from the knowledge base. Offer to create a ticket "
-                        "or a callback instead of guessing."
+                        "No matching information was found. Tell the caller you don't have that "
+                        "information and offer a ticket or a callback instead of guessing."
                     ),
                     "retryable": False,
                     "status": "rejected",

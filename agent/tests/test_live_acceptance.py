@@ -174,8 +174,8 @@ def test_the_instructions_include_voice_campaign_wording_guards() -> None:
     )
     assert "keep any promise you made" in text
     assert "acknowledge or apologise briefly" in text
-    assert "Never claim not to know a value a tool result returned" in text
-    assert "if unknown, say staff set it" in text
+    assert "If a tool result includes a value (such as a ticket's priority), use it" in text
+    assert "if it doesn't, say the team sets it" in text
 
 
 def test_the_escalate_tool_description_prefers_warm_transfer_and_forbids_the_simulated_one() -> (

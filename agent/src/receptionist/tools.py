@@ -28,8 +28,8 @@ from receptionist.frappe_client import FrappeClient, new_idempotency_key
 KB_RESULT_LIMIT: Final = 5
 KB_QUERY_MAX: Final = 500  # docs/12 §2: bounded free text, query 500 chars
 KB_NO_ANSWER: Final = (
-    "I cannot answer that from the knowledge base. Offer to create a ticket or a callback "
-    "instead of guessing."
+    "No matching information was found. Tell the caller you don't have that information and "
+    "offer a ticket or a callback instead of guessing."
 )
 
 
@@ -89,9 +89,9 @@ HANDOFF_MESSAGES: Final[dict[str, str]] = {
 }
 HANDOFF_DISABLED_MESSAGE: Final = (
     "No live transfer is available right now, so no person can join this call. "
-    "The request was logged for staff follow-up. Do not ask the caller to hold "
-    "or say you are connecting them; let them know staff will follow up and "
-    "offer to note any callback preference they give."
+    "The request has been logged for the team. Do not ask the caller to hold "
+    "or say anyone is connecting or joining; do not promise a callback or that "
+    "staff will contact them, and do not offer to record a callback preference."
 )
 
 
@@ -208,7 +208,11 @@ async def _keyed_call(
     result = tool_result(outcome, data)
     handoff_status = data.get("handoff_status")
     if isinstance(handoff_status, str):
-        if not handoff_enabled and handoff_status in ("requested", "queued"):
+        if (
+            not handoff_enabled
+            and params.get("request_type") == "warm_transfer"
+            and handoff_status in ("requested", "queued")
+        ):
             result["message"] = HANDOFF_DISABLED_MESSAGE
         else:
             result["message"] = HANDOFF_MESSAGES[handoff_status]

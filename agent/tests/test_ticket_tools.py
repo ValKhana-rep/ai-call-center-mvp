@@ -381,9 +381,28 @@ async def test_handoff_disabled_replaces_waiting_messages_with_followup_guidance
     result = json.loads(text)
     assert result["data"]["handoff_status"] == handoff_status
     assert result["message"] == HANDOFF_DISABLED_MESSAGE
-    assert "no live transfer" in result["message"].lower()
-    assert "hold" in result["message"].lower()
+    lower = result["message"].lower()
+    assert "no live transfer" in lower
+    assert "logged for the team" in lower
+    assert "hold" in lower
+    assert "will follow up" not in lower
+    assert "do not promise a callback" in lower
+    assert "do not offer to record a callback preference" in lower
     assert "transferred" not in text.lower()
+
+
+@pytest.mark.parametrize("request_type", ["callback", "message"])
+@pytest.mark.parametrize("handoff_status", ["requested", "queued"])
+async def test_handoff_disabled_preserves_non_warm_transfer_messages(
+    client: FrappeClient, site: FakeSite, request_type: str, handoff_status: str
+) -> None:
+    site.handoff_status = handoff_status
+    text = await escalate(
+        client, KeyLedger(), request_type, "Please call back", handoff_enabled=False
+    )
+    result = json.loads(text)
+    assert result["data"]["handoff_status"] == handoff_status
+    assert result["message"] == HANDOFF_MESSAGES[handoff_status]
 
 
 @pytest.mark.parametrize("handoff_status", ["transferred", "failed"])

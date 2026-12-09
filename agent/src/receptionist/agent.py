@@ -128,7 +128,8 @@ INSTRUCTIONS: Final = textwrap.dedent(
       If a runtime status says a transfer could not be completed or confirmed, tell the caller
       briefly and keep helping. Never claim a phone transfer.
     - You never choose a ticket's priority, team or assignee; staff and the business's rules set
-      them. Never claim not to know a value a tool result returned; if unknown, say staff set it.
+      them. If a tool result includes a value (such as a ticket's priority), use it; if it
+      doesn't, say the team sets it.
 
     # Appointments
 
