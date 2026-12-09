@@ -492,6 +492,8 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 			frappe.db.commit()
 
 		self.addCleanup(_cleanup)
+		# Acceptance creates the invitee: Residue then removes the SEC-02d revocation rows that name them.
+		self.residue.users.append(email)
 		with as_user(system.user), patch("frappe.sendmail"):
 			inv = frappe.get_doc(
 				{
@@ -902,7 +904,9 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 				or mod_name.startswith("helpdesk.test_utils.")
 			):
 				return True
-			if any(part == "tests" or part.startswith("test_") for part in parts):
+			# "test" too: erpnext.accounts.test.accounts_mixin imports erpnext.tests.utils, which seeds and commits test
+			# records (users, Employees and their User Permissions) as an import side effect.
+			if any(part in ("test", "tests") or part.startswith("test_") for part in parts):
 				return True
 			return ".tests." in mod_name or ".test_" in mod_name
 
@@ -1136,9 +1140,10 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		native = "crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log"
 		for name, party, match, readable in cases:
 			named = {"label": match.full_name, "image": match.image}
-			# The native names the match even when it is hidden, so the refusal below is not vacuous.
+			# The unwrapped CRM helper names the match even when it is hidden, so the refusal below is not vacuous.
 			with as_user(sales.user):
-				self.assertEqual(crm_call_log_doctype.get_call_log(name=name)[party], named, name)
+				native_match = crm_call_log_doctype.get_call_contact.__wrapped__({}, match.phone_nos[0].phone)
+			self.assertEqual(native_match.get("full_name"), match.full_name, name)
 			expected = named if readable else {"label": "Unknown", "image": None}
 			v2_doctype_route = (
 				"POST",
@@ -1151,6 +1156,289 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 				self.assertEqual(returned(path, response)[party], expected, (name, path))
 				if not readable:
 					self.assertNotIn(match.full_name, json.dumps(response.body), (name, path))
+
+	def _make(self, doctype: str, values: dict[str, Any]) -> Any:
+		doc = frappe.get_doc({"doctype": doctype, **values}).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, doctype, doc.name, ignore_permissions=True, force=True)
+		return doc
+
+	def _crm_call_log(self, call_type: str, other_party: str, **values: Any) -> str:
+		ours = "+12025550100"
+		incoming = call_type == "Incoming"
+		return self._make(
+			"CRM Call Log",
+			{
+				"id": f"X11B-{uuid.uuid4().hex[:8]}",
+				"type": call_type,
+				"status": "Completed",
+				"from": other_party if incoming else ours,
+				"to": ours if incoming else other_party,
+				**values,
+			},
+		).name
+
+	def _post(self, principal: Principal, method: str, body: dict[str, Any]) -> Any:
+		response = http("POST", f"/api/method/{method}", headers={**principal.auth, **ACCEPT}, json_body=body)
+		self.assertEqual(response.status, 200, (method, response.body))
+		return response
+
+	def test_crm_call_log_list_and_activities_name_only_readable_phone_matches(self) -> None:
+		"""A22: the CRM list and a Lead's activity feed share CRM's formatter; another rep's Lead and a hidden Contact
+		show as an unmatched number, a readable record is named."""
+		# The wrappers keep the native signature and are installed once.
+		for module, helper, _build in upstream_guard.IDENTITY_FILTERS:
+			installed = getattr(module, helper)
+			upstream_guard.install_identity_filters()
+			self.assertIs(getattr(module, helper), installed, helper)
+			self.assertEqual(inspect.signature(installed), inspect.signature(installed.__wrapped__), helper)
+			self.assertFalse(hasattr(installed.__wrapped__, "__wrapped__"), f"{helper} is wrapped twice")
+		self.assertIn("ai_call_center.upstream_guard.install_identity_filters", hooks.before_request)
+
+		self.addCleanup(frappe.db.commit)  # runs after the deletes below (reissue_keys commits the fixtures)
+		sales = self.residue.user("x11bls", ["Sales User"])
+		other_rep = self.residue.user("x11blo", ["Sales User"])
+		statuses = frappe.get_all("CRM Lead Status", filters={"type": ["!=", "Lost"]}, limit=1, pluck="name")
+
+		def lead(owner: str, phone: str) -> Any:
+			tag = uuid.uuid4().hex[:8]
+			return self._make(
+				"CRM Lead",
+				{
+					"first_name": f"X11B-{tag}",
+					"image": f"https://example.test/{tag}.png",
+					"mobile_no": phone,
+					"lead_owner": owner,
+					**({"status": statuses[0]} if statuses else {}),
+				},
+			)
+
+		def contact(phone: str) -> Any:
+			tag = uuid.uuid4().hex[:8]
+			return self._make(
+				"Contact",
+				{
+					"first_name": f"X11B-{tag}",
+					"image": f"https://example.test/{tag}.png",
+					"phone_nos": [{"phone": phone, "is_primary_mobile_no": 1}],
+				},
+			)
+
+		own_phone, other_phone = "+12025550121", "+12025550122"
+		shown_phone, hidden_phone = "+12025550133", "+12025550134"
+		own, others = lead(sales.user, own_phone), lead(other_rep.user, other_phone)
+		shown, hidden = contact(shown_phone), contact(hidden_phone)
+		# Unreferenced calls, linked to the caller's own Lead so that Lead's activity feed lists them.
+		links = [{"link_doctype": "CRM Lead", "link_name": own.name}]
+		unknown = {"label": "Unknown", "image": None}
+
+		def named(label: str, doc: Any) -> dict[str, Any]:
+			return {"label": label, "image": doc.image}
+
+		expected = {
+			self._crm_call_log("Incoming", other_phone, links=links): ("_caller", unknown),
+			self._crm_call_log("Outgoing", hidden_phone, links=links): ("_receiver", unknown),
+			self._crm_call_log("Incoming", shown_phone, links=links): (
+				"_caller",
+				named(shown.full_name, shown),
+			),
+			self._crm_call_log("Outgoing", own_phone, links=links): ("_receiver", named(own.lead_name, own)),
+		}
+		self._make("User Permission", {"user": sales.user, "allow": "Contact", "for_value": shown.name})
+		reissue_keys(sales)
+
+		with as_user(sales.user):
+			self.assertFalse(frappe.has_permission("CRM Lead", ptype="read", doc=others.name))
+			self.assertFalse(frappe.has_permission("Contact", ptype="read", doc=hidden.name))
+			# The unwrapped CRM helper names both hidden records, so the refusals below are not vacuous.
+			native = crm_call_log_doctype.get_call_contact.__wrapped__
+			self.assertEqual(native({}, other_phone).get("full_name"), others.lead_name)
+			self.assertEqual(native({}, hidden_phone).get("full_name"), hidden.full_name)
+
+		listing = self._post(
+			sales,
+			"crm.api.doc.get_data",
+			{
+				"doctype": "CRM Call Log",
+				"filters": {"name": ["in", list(expected)]},
+				"order_by": "creation desc",
+			},
+		)
+		feed = self._post(sales, "crm.api.activities.get_activities", {"name": own.name})
+		for label, response, calls in (
+			("get_data", listing, listing.message["data"]),
+			("get_activities", feed, feed.message[1]),
+		):
+			by_name = {call["name"]: call for call in calls}
+			self.assertEqual(set(by_name), set(expected), label)
+			for name, (party, identity) in expected.items():
+				self.assertEqual(by_name[name][party], identity, (label, name))
+			for secret in (others.lead_name, others.image, hidden.full_name, hidden.image):
+				self.assertNotIn(secret, json.dumps(response.body), label)
+
+	def test_crm_deal_call_names_the_primary_contact_only_when_the_caller_can_read_it(self) -> None:
+		self.addCleanup(frappe.db.commit)  # runs after the deletes below (reissue_keys commits the fixtures)
+		sales = self.residue.user("x11bdl", ["Sales User"])
+		statuses = frappe.get_all("CRM Deal Status", filters={"type": ["!=", "Lost"]}, limit=1, pluck="name")
+
+		def contact() -> Any:
+			tag = uuid.uuid4().hex[:8]
+			return self._make(
+				"Contact", {"first_name": f"X11B-{tag}", "image": f"https://example.test/{tag}.png"}
+			)
+
+		def deal(primary: str) -> Any:
+			return self._make(
+				"CRM Deal",
+				{
+					"deal_owner": sales.user,
+					"organization_name": f"X11B-Org-{uuid.uuid4().hex[:8]}",
+					"contacts": [{"contact": primary, "is_primary": 1}],
+					**({"status": statuses[0]} if statuses else {}),
+				},
+			)
+
+		shown, hidden = contact(), contact()
+		shown_deal, hidden_deal = deal(shown.name), deal(hidden.name)
+		logs = {
+			record.name: self._crm_call_log(
+				"Incoming", "+12025550155", reference_doctype="CRM Deal", reference_docname=record.name
+			)
+			for record in (shown_deal, hidden_deal)
+		}
+		# Applies to Contact itself only: a Contact permission on every DocType would also hide the Deal.
+		self._make(
+			"User Permission",
+			{
+				"user": sales.user,
+				"allow": "Contact",
+				"for_value": shown.name,
+				"apply_to_all_doctypes": 0,
+				"applicable_for": "Contact",
+			},
+		)
+		reissue_keys(sales)
+
+		with as_user(sales.user):
+			self.assertTrue(frappe.has_permission("CRM Deal", ptype="read", doc=hidden_deal.name))
+			self.assertFalse(frappe.has_permission("Contact", ptype="read", doc=hidden.name))
+			native = crm_call_log_doctype.get_reference_contact.__wrapped__("CRM Deal", hidden_deal.name)
+			self.assertEqual(native["full_name"], hidden.full_name)
+
+		own_fields = frappe.db.get_value(
+			"CRM Deal", hidden_deal.name, ["lead_name", "organization", "organization_name"], as_dict=True
+		)
+		fallback = own_fields.lead_name or own_fields.organization or own_fields.organization_name
+		cases = (
+			(shown_deal, {"label": shown.full_name, "image": shown.image}),
+			(hidden_deal, {"label": fallback, "image": None}),
+		)
+		for record, identity in cases:
+			log = logs[record.name]
+			listing = self._post(
+				sales,
+				"crm.api.doc.get_data",
+				{"doctype": "CRM Call Log", "filters": {"name": log}, "order_by": "creation desc"},
+			)
+			single = self._post(
+				sales, "crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log", {"name": log}
+			)
+			feed = self._post(sales, "crm.api.activities.get_activities", {"name": record.name})
+			for label, call in (
+				("get_data", listing.message["data"][0]),
+				("get_call_log", single.message),
+				("get_activities", next(call for call in feed.message[1] if call["name"] == log)),
+			):
+				self.assertEqual(call["_caller"], identity, (label, record.name))
+
+	def test_telephony_call_log_links_and_names_a_contact_only_for_a_permitted_caller(self) -> None:
+		"""F-1, F-3: TP Agent without a Sales role gets no Contact link and no name; a Sales User gets both for a Contact
+		they can read, and neither for one they cannot."""
+		self.addCleanup(frappe.db.commit)  # runs after the deletes below (reissue_keys commits the fixtures)
+		agent = self.residue.user("x11btlt", ["TP Agent"])
+		sales = self.residue.user("x11btls", ["Sales User", "TP Agent"])
+
+		def contact(phone: str) -> Any:
+			tag = uuid.uuid4().hex[:8]
+			return self._make(
+				"Contact",
+				{
+					"first_name": f"X11B-{tag}",
+					"image": f"https://example.test/{tag}.png",
+					"phone_nos": [{"phone": phone, "is_primary_phone": 1}],
+				},
+			)
+
+		shown_phone, hidden_phone = "5550177301", "5550177402"
+		shown, hidden = contact(shown_phone), contact(hidden_phone)
+		self._make("User Permission", {"user": sales.user, "allow": "Contact", "for_value": shown.name})
+		reissue_keys(sales)
+
+		def contact_links(call_log: str) -> list[str]:
+			frappe.db.commit()  # a new snapshot, so the request's rows are visible
+			filters = {"parenttype": "TP Call Log", "parent": call_log, "link_doctype": "Contact"}
+			return frappe.get_all("Dynamic Link", filters=filters, pluck="link_name")
+
+		def create(principal: Principal, phone: str) -> tuple[str, Any]:
+			call_id = f"X11B-{uuid.uuid4().hex[:8]}"
+			self.addCleanup(frappe.delete_doc, "TP Call Log", call_id, ignore_permissions=True, force=True)
+			response = self._post(
+				principal,
+				"telephony.api.create_call_log",
+				{
+					"id": call_id,
+					"telephony_medium": "Manual",
+					"from_number": phone,
+					"to_number": "5550100",
+					"duration": 0,
+					"status": "Completed",
+					"call_type": "Incoming",
+					"caller": None,
+					"receiver": principal.user,
+					"links": [],
+				},
+			)
+			return call_id, response
+
+		def linked(message: dict[str, Any]) -> list[str]:
+			return [
+				row["link_name"] for row in message.get("links") or [] if row["link_doctype"] == "Contact"
+			]
+
+		# A log linked by the system (Administrator, as an integration would): the read side must filter it too.
+		system_log = f"X11B-{uuid.uuid4().hex[:8]}"
+		self.addCleanup(frappe.delete_doc, "TP Call Log", system_log, ignore_permissions=True, force=True)
+		telephony_api.create_call_log(
+			system_log, "Manual", shown_phone, "5550100", 0, "Completed", "Incoming", None, None, []
+		)
+		self.assertEqual(contact_links(system_log), [shown.name], "Administrator keeps the native link")
+
+		cases = (
+			(agent, shown, shown_phone, False),
+			(sales, hidden, hidden_phone, False),
+			(sales, shown, shown_phone, True),
+		)
+		for principal, match, phone, permitted in cases:
+			label = (principal.user, phone)
+			call_id, created = create(principal, phone)
+			expected_links = [match.name] if permitted else []
+			self.assertEqual(linked(created.message), expected_links, label)
+			self.assertEqual(contact_links(call_id), expected_links, label)
+			read = self._post(principal, "telephony.api.get_call_log", {"name": call_id})
+			identity = (
+				{"label": match.full_name, "image": match.image}
+				if permitted
+				else {"label": "Unknown", "image": None}
+			)
+			self.assertEqual(read.message["_caller"], identity, label)
+			self.assertEqual(linked(read.message), expected_links, label)
+			if not permitted:
+				for response in (created, read):
+					self.assertNotIn(match.full_name, json.dumps(response.body), label)
+
+		read = self._post(agent, "telephony.api.get_call_log", {"name": system_log})
+		self.assertEqual(read.message["_caller"], {"label": "Unknown", "image": None})
+		self.assertEqual(linked(read.message), [])
+		self.assertNotIn(shown.full_name, json.dumps(read.body))
 
 	def test_sidebar_and_dock_unmark_refuse_non_workspace_managers_before_the_native(self) -> None:
 		refused = (

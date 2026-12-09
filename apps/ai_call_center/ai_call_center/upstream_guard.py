@@ -44,9 +44,14 @@ X-11b addendum (assessment items A22, A12, A14):
   match via ``filter_crm_contact``, and derives ``(docname, doctype)`` from the filtered dict (so an unreadable Contact
   never reveals its Deal, and a readable Contact with an unreadable Deal returns ``(contact, "Contact")``). Otherwise the
   native's own not-found shape is returned, so a refused record is indistinguishable from one that does not exist.
-* CRM ``crm_call_log.get_call_log``: for a call with no CRM Lead or CRM Deal reference CRM names the other party from
-  the same phone lookup, called directly. The native runs (with its own CRM Call Log read check), then
-  :func:`filter_crm_call_log` applies :func:`filter_crm_contact` to that party (A22).
+* CRM's call-log formatter (the list ``crm.api.doc.get_data``, the ``crm.api.activities`` feeds and
+  ``crm_call_log.get_call_log``): for a call with no CRM Lead or CRM Deal reference CRM names the other party from the
+  same phone lookup, called directly, and for a Deal call it names the Deal's primary Contact with no Contact check.
+  :func:`install_identity_filters` wraps ``get_call_contact`` and ``get_reference_contact``, which the formatter
+  resolves as module globals, so every caller of it is covered (A22). ``crm_get_call_log`` runs the native unchanged.
+* Telephony ``create_call_log`` links the phone-matched Contact and ``get_call_log`` names it and returns its link row:
+  both now need Sales User, Sales Manager or System Manager and read on that Contact (F-1, F-3). The link step is
+  wrapped in ``telephony.api`` only, so the Twilio and Exotel webhook handlers keep their own native import.
 * Frappe ``sidebar.reset_app_sidebar``, ``sidebar.unmark_as_standard`` and ``dock.unmark_as_standard`` (developer mode
   is their only gate): refused unless the caller holds Workspace Manager or System Manager (A12, A14). The native's own
   developer-mode check still runs after the role check.
@@ -76,6 +81,7 @@ Verified upstream paths (pinned, deploy/pins.json): CRM ``e113ab98`` (``crm/api/
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import wraps
 from typing import Any
 
 import frappe
@@ -352,31 +358,103 @@ def crm_get_contact_lead_or_deal_from_number(number: str) -> tuple[str, str] | t
 
 
 def check_native_permission_only(**_: Any) -> None:
-	"""No extra role check: the native checks read on the record itself and the guard only filters its result."""
-
-
-def filter_crm_call_log(call: Any, **_: Any) -> Any:
-	"""Redo the phone match ``parse_call_log`` made for a call with no CRM Lead or CRM Deal reference, filtered per
-	record. A record the caller cannot read is shown as CRM shows an unmatched number."""
-	party, number = {"Incoming": ("_caller", "from"), "Outgoing": ("_receiver", "to")}.get(
-		call.get("type"), (None, None)
-	)
-	referenced = call.get("reference_doctype") in ("CRM Lead", "CRM Deal") and call.get("reference_docname")
-	if not party or referenced:
-		return call
-	phone = call.get(number)
-	raw = frappe.call(crm_integrations_api.get_contact_by_phone_number, phone_number=phone)
-	contact = filter_crm_contact(raw, phone_number=phone)
-	call[party] = {"label": contact.get("full_name", "Unknown"), "image": contact.get("image")}
-	return call
+	"""No extra role check: the native checks read on the record itself, and its formatter helpers are filtered by
+	:func:`install_identity_filters`."""
 
 
 crm_get_call_log = guard_native(
-	"crm_get_call_log",
-	crm_call_log_doctype.get_call_log,
-	check_native_permission_only,
-	after=filter_crm_call_log,
+	"crm_get_call_log", crm_call_log_doctype.get_call_log, check_native_permission_only
 )
+
+
+def _filtered_call_contact(native: Callable[..., Any]) -> Callable[..., Any]:
+	def get_call_contact(call: Any, phone_number: Any) -> Any:
+		contact = native(call, phone_number)
+		if call.get("reference_doctype") in ("CRM Lead", "CRM Deal") and call.get("reference_docname"):
+			return contact  # the native checked read on the referenced record
+		return filter_crm_contact(contact, phone_number=phone_number)
+
+	return get_call_contact
+
+
+def _filtered_reference_contact(native: Callable[..., Any]) -> Callable[..., Any]:
+	def get_reference_contact(doctype: str, name: str) -> Any:
+		if doctype == "CRM Deal":
+			primary = {"parenttype": "CRM Deal", "parent": name, "is_primary": 1}
+			contact = frappe.db.get_value("CRM Contacts", primary, "contact")
+			if contact and not _can_read("Contact", contact):
+				# What the native returns for a Deal with no primary Contact: the Deal's own name fields.
+				fields = ["lead_name", "organization", "organization_name"]
+				deal = frappe.db.get_value("CRM Deal", name, fields, as_dict=True)
+				deal_name = deal and (deal.lead_name or deal.organization or deal.organization_name)
+				return deal_name and {"full_name": deal_name}
+		return native(doctype, name)
+
+	return get_reference_contact
+
+
+def _may_identify_telephony_contact(contact: str | None) -> bool:
+	"""The F-2 rule: a lookup role, and read on this Contact."""
+	return _holds(SALES_USER, SALES_MANAGER, SYSTEM_MANAGER) and _can_read("Contact", contact)
+
+
+def _telephony_match_refused(phone_number: Any) -> bool:
+	match = telephony_api.get_contact_by_phone_number(phone_number)
+	return bool(match.get("name")) and not _may_identify_telephony_contact(match.get("name"))
+
+
+def _filtered_link_call_with_contact(native: Callable[..., Any]) -> Callable[..., Any]:
+	def link_call_with_contact(
+		contact_number: Any, call_log: Any, doctype: str | None = None, docname: str | None = None
+	) -> Any:
+		if _telephony_match_refused(contact_number):
+			contact_number = ""  # the native matches nothing for an empty number
+		return native(contact_number, call_log, doctype, docname)
+
+	return link_call_with_contact
+
+
+def filter_telephony_call_log(call: Any, **_: Any) -> Any:
+	"""Drop Contact link rows the caller may not see, and show a refused phone match as Telephony shows an unmatched
+	number."""
+	if call.get("links"):
+		call["links"] = [
+			row
+			for row in call["links"]
+			if row.get("link_doctype") != "Contact" or _may_identify_telephony_contact(row.get("link_name"))
+		]
+	party, number = {"Incoming": ("_caller", "from"), "Outgoing": ("_receiver", "to")}.get(
+		call.get("type"), (None, None)
+	)
+	if party and _telephony_match_refused(call.get(number)):
+		call[party] = {"label": "Unknown", "image": None}
+	return call
+
+
+_IDENTITY_FILTER = "_ai_call_center_identity_filter"
+
+# (module, helper name, wrapper factory). Each helper is looked up as a global of that module when it is called.
+IDENTITY_FILTERS = (
+	(crm_call_log_doctype, "get_call_contact", _filtered_call_contact),
+	(crm_call_log_doctype, "get_reference_contact", _filtered_reference_contact),
+	(telephony_api, "link_call_with_contact", _filtered_link_call_with_contact),
+)
+
+
+def install_identity_filters() -> None:
+	"""Wrap the upstream helpers in :data:`IDENTITY_FILTERS`, once per process. Runs when this module is imported and as
+	a ``before_request`` hook (hooks.py), so a web worker has the filters before it dispatches its first request. The
+	marker on the wrapper makes a repeat call, or a reload of this module, a no-op; ``wraps`` keeps the signature."""
+	for module, name, build in IDENTITY_FILTERS:
+		native = getattr(module, name)
+		if getattr(native, _IDENTITY_FILTER, False):
+			continue
+		wrapper = wraps(native)(build(native))
+		setattr(wrapper, _IDENTITY_FILTER, True)
+		setattr(module, name, wrapper)
+
+
+install_identity_filters()
 
 reset_app_sidebar = guard_native("reset_app_sidebar", frappe_sidebar.reset_app_sidebar, check_workspace_manager)
 sidebar_unmark_as_standard = guard_native(
@@ -389,7 +467,9 @@ prefill_quotation_items = guard_native(
 	crm_erpnext_crm_settings.prefill_quotation_items,
 	check_prefill_quotation_items,
 )
-get_call_log = guard_native("get_call_log", telephony_api.get_call_log, check_get_call_log)
+get_call_log = guard_native(
+	"get_call_log", telephony_api.get_call_log, check_get_call_log, after=filter_telephony_call_log
+)
 get_contact_by_phone_number = guard_native(
 	"get_contact_by_phone_number",
 	telephony_api.get_contact_by_phone_number,
