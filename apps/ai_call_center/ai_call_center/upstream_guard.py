@@ -49,8 +49,9 @@ X-11b addendum (assessment items A22, A12, A14):
   same phone lookup, called directly, and for a Deal call it names the Deal's primary Contact with no Contact check.
   :func:`install_identity_filters` wraps ``get_call_contact`` and ``get_reference_contact``, which the formatter
   resolves as module globals, so every caller of it is covered (A22). ``crm_get_call_log`` runs the native unchanged.
-* Telephony ``create_call_log`` links the phone-matched Contact and ``get_call_log`` names it and returns its link row:
-  both now need Sales User, Sales Manager or System Manager and read on that Contact (F-1, F-3). The link step is
+* Telephony ``create_call_log`` links the phone-matched Contact only for Sales User, Sales Manager or System Manager with
+  read on that Contact (F-1, F-3). ``get_call_log`` names the Contact only with read on it (Helpdesk's rule, no role
+  gate) and returns the stored ``links`` rows unchanged, because Helpdesk's call-log editor saves them back. The link step is
   wrapped in ``telephony.api`` only, so the Twilio and Exotel webhook handlers keep their own native import.
 * Helpdesk's call-log formatter (``helpdesk.utils.parse_call_log``: its call-log list and a ticket's calls) names the
   phone-matched Contact and a ticket's calls carry their link rows: both now need read on that Contact. No role gate,
@@ -418,19 +419,22 @@ def _filtered_link_call_with_contact(native: Callable[..., Any]) -> Callable[...
 	return link_call_with_contact
 
 
+def _telephony_naming_refused(phone_number: Any) -> bool:
+	"""Helpdesk's naming rule: the phone-matched Contact is named only to a caller with read on it (no role gate;
+	Helpdesk grants Agent read on Contact), so the detail view agrees with Helpdesk's call-log list."""
+	match = telephony_api.get_contact_by_phone_number(phone_number)
+	return bool(match.get("name")) and not _can_read("Contact", match.get("name"))
+
+
 def filter_telephony_call_log(call: Any, **_: Any) -> Any:
-	"""Drop Contact link rows the caller may not see, and show a refused phone match as Telephony shows an unmatched
-	number."""
-	if call.get("links"):
-		call["links"] = [
-			row
-			for row in call["links"]
-			if row.get("link_doctype") != "Contact" or _may_identify_telephony_contact(row.get("link_name"))
-		]
+	"""Show a refused phone match as Telephony shows an unmatched number. The stored ``links`` rows are returned
+	unchanged: Helpdesk's call-log editor loads a call through ``get_call_log`` and saves ``links`` back with
+	``frappe.client.set_value``, so dropping a row here would delete the stored Contact link of an editor who cannot read
+	that Contact. Stored-link readability by other routes is the documented limitation (docs/12 §1.11)."""
 	party, number = {"Incoming": ("_caller", "from"), "Outgoing": ("_receiver", "to")}.get(
 		call.get("type"), (None, None)
 	)
-	if party and _telephony_match_refused(call.get(number)):
+	if party and _telephony_naming_refused(call.get(number)):
 		call[party] = {"label": "Unknown", "image": None}
 	return call
 
@@ -485,11 +489,15 @@ def install_identity_filters() -> None:
 
 install_identity_filters()
 
-reset_app_sidebar = guard_native("reset_app_sidebar", frappe_sidebar.reset_app_sidebar, check_workspace_manager)
+reset_app_sidebar = guard_native(
+	"reset_app_sidebar", frappe_sidebar.reset_app_sidebar, check_workspace_manager
+)
 sidebar_unmark_as_standard = guard_native(
 	"sidebar_unmark_as_standard", frappe_sidebar.unmark_as_standard, check_workspace_manager
 )
-dock_unmark_as_standard = guard_native("dock_unmark_as_standard", frappe_dock.unmark_as_standard, check_workspace_manager)
+dock_unmark_as_standard = guard_native(
+	"dock_unmark_as_standard", frappe_dock.unmark_as_standard, check_workspace_manager
+)
 
 prefill_quotation_items = guard_native(
 	"prefill_quotation_items",
