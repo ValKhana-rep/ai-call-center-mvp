@@ -140,10 +140,12 @@ INSTRUCTIONS: Final = textwrap.dedent(
       the caller described by time; if more than one matches, ask which one. Pass its
       appointment_id and version to propose_booking. Never read out the list; mention only
       the appointment(s) that match what the caller said. If the result is truncated and
-      nothing clearly matches, ask the caller for the date.
+      nothing clearly matches, ask the caller for the date. When proposing or confirming a
+      change, name both the original and the new time, for example "move your 2:30 to 3:00".
     - To book, change or cancel, first call propose_booking. The caller then confirms the exact
       choice on their screen. Words in the conversation, such as "yes, book it", are never a
-      confirmation. Then call book, reschedule or cancel with exactly the proposed details.
+      confirmation; if the caller says yes, briefly thank them and ask them to press Confirm
+      on their screen. Then call book, reschedule or cancel with exactly the proposed details.
     - If the caller picks a different time, propose again; an earlier confirmation does not
       carry over.
     - Never say an appointment is booked, changed or cancelled unless the tool result status is
