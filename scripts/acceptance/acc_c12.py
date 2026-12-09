@@ -151,7 +151,10 @@ def _is_native_capacity_refusal(http_status: int, body: str) -> bool:
         parsed = json.loads(body)
     except ValueError:
         return False
-    if not isinstance(parsed, dict) or parsed.get("exc_type") != "ValidationError":
+    # Frappe may omit exc_type when traceback access is not allowed; if present it must match.
+    if not isinstance(parsed, dict) or parsed.get("exc_type", "ValidationError") != (
+        "ValidationError"
+    ):
         return False
     return any(
         _normalize_frappe_message(msg) == NATIVE_CAPACITY_ERROR

@@ -14,6 +14,7 @@ envelopes. Tests inject a ``Transport`` so the client is exercised with no netwo
 
 from __future__ import annotations
 
+import copy
 import json
 import urllib.error
 import urllib.parse
@@ -152,6 +153,7 @@ class AcceptanceClient:
         timeout: float = 20.0,
         dry_run: bool = False,
         transport: Transport | None = None,
+        no_proxy_transport: Transport | None = None,
     ) -> None:
         if not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must be an http(s) URL")
@@ -159,15 +161,29 @@ class AcceptanceClient:
         self.timeout = timeout
         self.dry_run = dry_run
         self._transport: Transport = transport or urllib_transport
-        self._no_proxy_transport: Transport = transport or urllib_no_proxy_transport
+        self._no_proxy_transport: Transport = (
+            no_proxy_transport or transport or urllib_no_proxy_transport
+        )
+        self._always_no_proxy = False
+        # One entry per request sent: True when it took the no-proxy route.
+        self.sent_no_proxy: list[bool] = []
         self.planned: list[PlannedCall] = []
+
+    def direct(self) -> AcceptanceClient:
+        """A copy whose every request takes the no-proxy route."""
+        clone = copy.copy(self)
+        clone._always_no_proxy = True
+        clone.sent_no_proxy = []
+        return clone
 
     def _send(
         self, request: urllib.request.Request, timeout: float, *, no_proxy: bool = False
     ) -> tuple[int, str]:
         """Send one request. Any 3xx is a failure (``RedirectRefused``, an ``OSError``), so every
         caller treats it like an unreachable site; a redirect is never followed or retried."""
-        send_fn = self._no_proxy_transport if no_proxy else self._transport
+        direct = no_proxy or self._always_no_proxy
+        self.sent_no_proxy.append(direct)
+        send_fn = self._no_proxy_transport if direct else self._transport
         status, body = send_fn(request, timeout)
         if 300 <= status < 400:
             raise RedirectRefused("the site answered with a redirect")

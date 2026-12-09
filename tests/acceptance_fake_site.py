@@ -482,10 +482,16 @@ class FakeSite:
                     return False
                 if op == "like" and not str(have).startswith(str(want).rstrip("%")):
                     return False
+                if op == "not in" and have in want:
+                    return False
+                if op not in ("=", "!=", ">", "<", ">=", "<=", "like", "not in"):
+                    raise ValueError(f"unsupported list-filter operator: {op!r}")
             return True
         for key, want in filters.items():
             have = record.get(key)
-            if isinstance(want, list) and want and want[0] == "like":
+            if isinstance(want, list) and want:
+                if want[0] != "like":
+                    raise ValueError(f"unsupported list-filter operator: {want[0]!r}")
                 if not str(have).startswith(str(want[1]).rstrip("%")):
                     return False
             elif have != want:

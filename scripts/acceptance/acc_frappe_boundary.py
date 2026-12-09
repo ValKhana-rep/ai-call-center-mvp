@@ -99,7 +99,7 @@ class BoundaryOutcome(Outcome):
     mcp_mode: str = ""
     skip_docker: bool = False
     live_control_ok: bool = False
-    identity_no_proxy: bool = True
+    identity_no_proxy: bool = False  # True only if every HTTP request went direct
     items: list[ProbeItem] = field(default_factory=list)
 
 
@@ -163,6 +163,8 @@ def run_boundary_probes(
         skip_docker=skip_docker,
     )
     probe = port_probe or tcp_port_open
+    # Every HTTP request goes direct, so all rows hit the same ingress as the TCP checks.
+    client = client.direct()
 
     parsed_url = urllib.parse.urlsplit(settings.base_url)
     url_host = (parsed_url.hostname or "").lower()
@@ -173,8 +175,9 @@ def run_boundary_probes(
     readback = settings.credential("readback")
     staff = settings.credential("staff")
 
-    # Frappe identity/health check against base_url (must match probe_host:ingress_port, no proxy).
-    ping_env = client.call(PING, http_method="GET", principal=receptionist, no_proxy=True)
+    # Frappe identity/health check against base_url (must match probe_host:ingress_port).
+    ping_env = client.call(PING, http_method="GET", principal=receptionist)
+    ping_route = f"(no_proxy={all(client.sent_no_proxy)})"
 
     # Live-target control: direct TCP connect to ingress_port MUST succeed before any "closed"
     # internal port counts as PASS (an alternate --control-port alone is not sufficient).
@@ -255,9 +258,9 @@ def run_boundary_probes(
         "FB-NET-05",
         "Frappe identity check (ping) on ingress target",
         STATUS_PASS if (endpoint_bound and ping_env.succeeded) else STATUS_FAIL,
-        f"{ping_env.summary()} (no_proxy=True)"
+        f"{ping_env.summary()} {ping_route}"
         if endpoint_bound
-        else f"unbound target; {ping_env.summary()} (no_proxy=True)",
+        else f"unbound target; {ping_env.summary()} {ping_route}",
     )
 
     # FB-ISO-01: positive control + restricted settings/user reads
@@ -376,6 +379,7 @@ def run_boundary_probes(
             f"http={mcp_status} (expected 403)",
         )
 
+    outcome.identity_no_proxy = bool(client.sent_no_proxy) and all(client.sent_no_proxy)
     outcome.completed = True
     return outcome
 

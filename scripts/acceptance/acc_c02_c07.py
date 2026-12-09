@@ -103,6 +103,17 @@ def _is_clean_conflict(env: Envelope) -> bool:
     return not env.succeeded and env.http_status == 409 and env.code == "slot_no_longer_available"
 
 
+def _overlap_filters(slot_dt: str, duration: int) -> list[list[object]]:
+    """ERPNext ``count_overlapping_appointments`` as list filters (before and after the race)."""
+    start = datetime.datetime.fromisoformat(slot_dt)
+    delta = datetime.timedelta(minutes=duration)
+    return [
+        ["scheduled_time", ">", (start - delta).strftime("%Y-%m-%d %H:%M:%S")],
+        ["scheduled_time", "<", (start + delta).strftime("%Y-%m-%d %H:%M:%S")],
+        ["status", "not in", ["Closed", "Unverified"]],
+    ]
+
+
 def run_concurrency_race(
     client: AcceptanceClient,
     settings: Settings,
@@ -180,26 +191,16 @@ def _flow(
         return
 
     slot_dt = scheduled_time_for_slot(outcome.slot_id)
-    slot_start = datetime.datetime.fromisoformat(slot_dt)
-    win_start = (slot_start - datetime.timedelta(minutes=duration)).strftime("%Y-%m-%d %H:%M:%S")
-    win_end = (slot_start + datetime.timedelta(minutes=duration)).strftime("%Y-%m-%d %H:%M:%S")
+    overlap_filters = _overlap_filters(slot_dt, duration)
     before = read_counts(
         client, readback, operation_id=None, slot_id=outcome.slot_id, contact_ref=contact_ref
     )
-    open_before = client.get_count(
-        "Appointment",
-        [
-            ["scheduled_time", ">", win_start],
-            ["scheduled_time", "<", win_end],
-            ["status", "=", "Open"],
-        ],
-        readback,
-    )
+    open_before = client.get_count("Appointment", overlap_filters, readback)
     outcome.open_before = open_before
     if open_before != 0:
         outcome.indeterminate_reason = (
             f"INDETERMINATE: target slot {outcome.slot_id} has {open_before} "
-            f"overlapping Open appointment(s) in ({win_start}, {win_end})"
+            f"overlapping Open appointment(s) within {duration} minutes"
         )
     if not outcome.check(
         "target slot is free before the race (no overlapping Open appointments)",
@@ -302,21 +303,19 @@ def _flow(
         slot_id=outcome.slot_id,
         contact_ref=contact_ref,
     )
-    open_after = client.get_count(
-        "Appointment", {"scheduled_time": slot_dt, "status": "Open"}, readback
-    )
+    open_after = client.get_count("Appointment", overlap_filters, readback)
     counts_ok = (
         after.appointments_for_operation == 1
         and after.appointments_for_contact_slot == before.appointments_for_contact_slot + 1
         and after.events_in_slot == before.events_in_slot + 1
-        and open_after == open_before + 1
+        and open_after == 1
     )
     outcome.counts_summary = (
         f"op={after.appointments_for_operation}, "
         f"contact_slot={before.appointments_for_contact_slot}->"
         f"{after.appointments_for_contact_slot}, "
         f"events_slot={before.events_in_slot}->{after.events_in_slot}, "
-        f"open_slot={open_before}->{open_after}"
+        f"open_overlap={open_before}->{open_after}"
     )
     outcome.check(
         "slot-scoped and run-scoped counts increased by +1 with no double booking",

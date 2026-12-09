@@ -1291,3 +1291,90 @@ def test_c02_c07_overlap_precondition_missing_capacity_and_actual_time(
     assert "15:00" not in cap_recs["C-02"].method
     assert "16:00" in cap_recs["C-07"].requirement
     assert "15:00" not in cap_recs["C-07"].requirement
+
+
+def test_c02_c07_loser_leaving_overlapping_open_appointment_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acc_client import AcceptanceClient
+
+    class _LoserLeaves1515(_GateFakeTransport):
+        def _book(self, request: urllib.request.Request, timeout: float) -> tuple[int, str]:
+            status, raw = super()._book(request, timeout)
+            if status == 409:
+                self.appointments["APPT-LOSER"] = {
+                    "name": "APPT-LOSER",
+                    "scheduled_time": "2026-12-14 15:15:00",
+                    "status": "Open",
+                }
+            return status, raw
+
+    _apply_gate_env(monkeypatch, tmp_path)
+    settings = _gate_settings()
+    outcome = acc_c02_c07.run_concurrency_race(
+        AcceptanceClient(
+            settings.base_url,
+            transport=_LoserLeaves1515(race_barrier=threading.Barrier(2)),
+        ),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        time_hhmm="15:00",
+        concurrency=2,
+        run_id="c02-loser-1515",
+    )
+    assert "open_overlap=0->2" in outcome.counts_summary
+    assert not outcome.passed
+    records = acc_c02_c07.build_records(outcome, "loc", "rev")
+    assert all(r.status == STATUS_FAIL for r in records)
+
+
+def test_frappe_boundary_split_route_uses_direct_transport_for_every_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acc_client import AcceptanceClient
+
+    class _DirectExposesProbe(_GateFakeTransport):
+        def __call__(self, request: urllib.request.Request, timeout: float) -> tuple[int, str]:
+            if request.full_url.endswith(".testonly.journal_probe"):
+                return 200, json.dumps({"message": {"status": "ok"}})
+            return super().__call__(request, timeout)
+
+    def _proxied_must_not_be_used(
+        request: urllib.request.Request, timeout: float
+    ) -> tuple[int, str]:
+        proxied_urls.append(request.full_url)
+        return _GateFakeTransport()(request, timeout)
+
+    proxied_urls: list[str] = []
+    _apply_gate_env(monkeypatch, tmp_path)
+    settings = _gate_settings()
+    parsed = urllib.parse.urlsplit(settings.base_url)
+    outcome = acc_frappe_boundary.run_boundary_probes(
+        AcceptanceClient(
+            settings.base_url,
+            transport=_proxied_must_not_be_used,
+            no_proxy_transport=_DirectExposesProbe(),
+        ),
+        settings,
+        probe_host=parsed.hostname or "",
+        ingress_port=parsed.port or 443,
+        mcp_mode="disabled",
+        port_probe=lambda _h, port, _t: port == (parsed.port or 443),
+    )
+    assert proxied_urls == []
+    assert outcome.identity_no_proxy
+    records = {r.element: r for r in acc_frappe_boundary.build_records(outcome, "loc", "rev")}
+    assert records["FB-AUTH-01"].status == STATUS_FAIL
+
+
+def test_c12_native_refusal_accepts_source_shaped_server_messages_only() -> None:
+    def _body(message: str, **extra: str) -> str:
+        entry = json.dumps({"message": message, "raise_exception": 1, "indicator": "red"})
+        return json.dumps({"_server_messages": json.dumps([entry]), **extra})
+
+    assert acc_c12._is_native_capacity_refusal(417, _body("Time slot is not available"))
+    assert not acc_c12._is_native_capacity_refusal(417, _body("Appointment date is a holiday"))
+    assert not acc_c12._is_native_capacity_refusal(
+        417, _body("Time slot is not available", exc_type="PermissionError")
+    )
