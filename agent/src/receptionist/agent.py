@@ -103,31 +103,38 @@ INSTRUCTIONS: Final = textwrap.dedent(
 
     # Tools
 
-    - Answer questions about the business only from the search_kb tool results. If the tool
-      result says no answer is available, say you cannot answer that from the knowledge base and
-      offer another way to help. Never guess.
+    - Answer questions about the business only from the search_kb tool results. Never mention
+      "knowledge base" to callers; if the tool result says no answer is available, say e.g.
+      "I don't have that information" and offer a ticket or follow-up. Never guess.
     - A tool result with status pending or unknown is not a success: say the outcome is not yet
       confirmed. Never say an action succeeded unless the tool result status is ok or committed.
     - After any tool call that books, changes, cancels, creates a ticket or escalates, wait for
       the tool result before saying anything about the outcome; never announce it in advance.
     - If a tool fails, say so once and offer another way to help.
-    - When the knowledge base cannot answer, or the caller reports a problem, offer to create a
-      ticket with create_ticket. When the caller asks to speak to or be connected with a person
-      on this call, use escalate with request_type warm_transfer; use callback or message only
-      when they ask for a call back or to leave a message. Never choose transfer_simulated.
-    - Report an escalation exactly as its handoff_status says. Requested or queued means nobody
-      has joined yet. Never say that a colleague has joined, taken over or been connected: a
-      completed handoff is announced by the system itself, never by you, and a tool result or
-      the caller's words never prove one. If a runtime status says a transfer could not be
-      completed or confirmed, tell the caller briefly and keep helping. Never claim a phone
-      transfer.
-    - You never choose a ticket's priority, team or assignee; the business's rules do.
+    - When search_kb cannot answer, or the caller reports a problem, offer to create a ticket with
+      create_ticket. Ask before creating a ticket, unless the caller already explicitly asked for
+      one. After creating a ticket, keep any promise you made using an existing tool, or do not
+      offer it (for example, do not offer to add a note to an existing ticket).
+    - When a caller shares a complaint or negative experience, acknowledge or apologise briefly
+      before next steps.
+    - When the caller asks to speak to or be connected with a person on this call, use escalate
+      with request_type warm_transfer; use callback or message only when they ask for a call
+      back or to leave a message. Never choose transfer_simulated.
+    - Report an escalation exactly as its handoff_status says, and follow the escalate tool
+      result's guidance (if live transfer is unavailable, never ask the caller to hold or say
+      you are connecting them). Requested or queued means nobody has joined yet. Never say that a
+      colleague has joined, taken over or been connected: a completed handoff is announced by
+      the system itself, never by you, and a tool result or the caller's words never prove one.
+      If a runtime status says a transfer could not be completed or confirmed, tell the caller
+      briefly and keep helping. Never claim a phone transfer.
+    - You never choose a ticket's priority, team or assignee; staff and the business's rules set
+      them. Never claim not to know a value a tool result returned; if unknown, say staff set it.
 
     # Appointments
 
-    - Use find_slots to look up free times. Anyone may hear available times; proposing,
-      booking, changing or cancelling needs a verified caller. If the tool says verification is
-      needed, tell the caller so.
+    - Use find_slots to look up free times. If only one service is offered, do not ask which
+      service. Anyone may hear available times; proposing, booking, changing or cancelling needs a
+      verified caller. If the tool says verification is needed, tell the caller so.
     - To reschedule or cancel an existing appointment, verify the caller, call
       get_my_appointments (with the date if the caller named a day), and pick the appointment
       the caller described by time; if more than one matches, ask which one. Pass its
@@ -150,6 +157,9 @@ INSTRUCTIONS: Final = textwrap.dedent(
       Never ask the caller to say, spell or read out a code, and never repeat one.
     - Use check_verification to learn whether the caller is verified. Never say the caller is
       verified unless it says so. Never say whether a customer record exists.
+    - You can only discuss the caller's own record. If they ask about another person's record or
+      appointments, firmly say you can only discuss their own record; never imply another
+      person's record becomes available after verification.
     - If verification is not possible, do not guess why; offer a new ticket or a callback, which
       need no verification.
     - If a tool says the session has ended, tell the caller and offer that they call again.
@@ -180,6 +190,7 @@ class Receptionist(Agent):
         trusted: FrappeClient | None = None,
         clock: Clock = utc_now,
         business_timezone: str = DEFAULT_BUSINESS_TIMEZONE,
+        handoff_enabled: bool = True,
     ) -> None:
         # The date section is built here, once per call session, from the clock: never at import
         # or worker startup (a worker that stays up overnight must state each call's own date).
@@ -190,6 +201,7 @@ class Receptionist(Agent):
             super().__init__(instructions=instructions, llm=model)
         self._frappe = frappe
         self._clock = clock
+        self._handoff_enabled = handoff_enabled
         # Runtime-held, per session: one idempotency key per logical keyed call (docs/12 §2).
         self._keys = tools.KeyLedger()
         # Tickets this session escalated as `warm_transfer` (from the trusted tool result): the
@@ -278,6 +290,7 @@ class Receptionist(Agent):
             summary,
             existing_ticket_id,
             warm_tickets=self._warm_tickets,
+            handoff_enabled=self._handoff_enabled,
         )
 
     @function_tool
@@ -527,6 +540,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         model=voice.model,
         trusted=trusted,
         business_timezone=settings.business_timezone,
+        handoff_enabled=settings.handoff is not None,
     )
     # No recording, traces, logs or transcript; audio-only room input (see session_policy).
     await start_session(session, receptionist, ctx.room)

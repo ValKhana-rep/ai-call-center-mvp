@@ -605,7 +605,6 @@ NO_CREATE_BY_CALL: dict[str, tuple[str, ...]] = {
         "Event",
         "AI Confirmation",
         "AI Handoff Grant",
-        "HD Ticket",
         "AI Verification Challenge",
     ),
     "call8": (
@@ -692,7 +691,7 @@ CALL_COUNT_RULES: dict[str, list[tuple[str, object]]] = {
         ("events", 0),
         ("ai_confirmations", 0),
         ("handoff_grants", 0),
-        ("hd_tickets", 0),
+        ("hd_tickets", 1),
         ("verification_challenges", 0),
         ("call_logs", 1),
     ],

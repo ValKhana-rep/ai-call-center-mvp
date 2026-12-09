@@ -19,7 +19,7 @@ from livekit.agents.voice.run_result import RunResult
 from receptionist.agent import Receptionist
 from receptionist.contract import dump_tool_result
 from receptionist.frappe_client import FrappeClient
-from receptionist.tools import HANDOFF_MESSAGES, KB_NO_ANSWER
+from receptionist.tools import HANDOFF_DISABLED_MESSAGE, HANDOFF_MESSAGES, KB_NO_ANSWER
 from tests.contract_fake import FakeSite
 from tests.fake_llm import FakeLLM, FakeLLMResponse
 
@@ -44,11 +44,15 @@ def reply(trigger: str) -> FakeLLMResponse:
 
 
 async def run_turn(
-    client: FrappeClient, script: list[FakeLLMResponse], said: str
+    client: FrappeClient,
+    script: list[FakeLLMResponse],
+    said: str,
+    *,
+    handoff_enabled: bool = True,
 ) -> RunResult[None]:
     # No greeting is scripted: on_enter's reply is empty and adds no events to this run.
     async with AgentSession(llm=FakeLLM(fake_responses=script)) as session:
-        await session.start(Receptionist(client))
+        await session.start(Receptionist(client, handoff_enabled=handoff_enabled))
         result: RunResult[None] = await session.run(user_input=said)
     return result
 
@@ -217,3 +221,29 @@ async def test_anonymous_escalation_of_an_existing_ticket_is_blocked_in_a_sessio
     output = result.expect.next_event().is_function_call_output().event().item.output
     assert json.loads(output)["code"] == "verification_required"
     assert site.requests == []
+
+
+async def test_caller_asks_for_a_person_when_handoff_is_disabled(
+    client: FrappeClient, site: FakeSite
+) -> None:
+    args = {"request_type": "warm_transfer", "summary": "Caller asked to speak with a person."}
+    disabled = dump_tool_result(
+        {
+            "status": "committed",
+            "data": {"ticket_id": "HD-00001", "handoff_status": "requested"},
+            "message": HANDOFF_DISABLED_MESSAGE,
+        }
+    )
+    said = "Can I talk to a real person, please?"
+    result = await run_turn(
+        client,
+        [tool_step(said, "escalate", args, "esc-1"), reply(disabled)],
+        said,
+        handoff_enabled=False,
+    )
+    result.expect.next_event().is_function_call(name="escalate", arguments=args)
+    result.expect.next_event().is_function_call_output(output=disabled)
+    result.expect.next_event().is_message(role="assistant")
+    result.expect.no_more_events()
+    assert "transferred" not in disabled.lower()
+    assert [r.path for r in site.requests] == [ESCALATE]

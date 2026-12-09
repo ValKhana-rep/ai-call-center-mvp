@@ -162,6 +162,22 @@ def test_the_instructions_send_a_request_for_a_person_to_warm_transfer() -> None
     assert "Never say that a colleague has joined" in text
 
 
+def test_the_instructions_include_voice_campaign_wording_guards() -> None:
+    text = " ".join(INSTRUCTIONS.split())
+    assert "only discuss the caller's own record" in text
+    assert "never imply another person's record becomes available after verification" in text
+    assert "If only one service is offered, do not ask which service" in text
+    assert 'Never mention "knowledge base" to callers' in text
+    assert "I don't have that information" in text
+    assert (
+        "Ask before creating a ticket, unless the caller already explicitly asked for one" in text
+    )
+    assert "keep any promise you made" in text
+    assert "acknowledge or apologise briefly" in text
+    assert "Never claim not to know a value a tool result returned" in text
+    assert "if unknown, say staff set it" in text
+
+
 def test_the_escalate_tool_description_prefers_warm_transfer_and_forbids_the_simulated_one() -> (
     None
 ):
