@@ -24,10 +24,10 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
-## Unreleased: feat(acceptance): add Gate A drivers for C-01, C-02/C-07, C-05, C-12, and G-48
+## Unreleased: feat(acceptance): add Gate A drivers for C-01, C-02/C-07, C-05, C-12, and Frappe boundary
 
-- Acceptance drivers (`scripts/acceptance/acc_gate_a.py`, `acc_c01.py`, `acc_c02_c07.py`, `acc_c05.py`, `acc_c12.py`, `acc_g48.py`, `acc_client.py`, `acc_config.py`, `README.md`): added synthetic-only acceptance drivers with `--dry-run`, `--base-url`, `--env-file`, and leak-scanned `acc_evidence` output for `C-01` (occupied-slot rejection), `C-02`/`C-07` (N-way concurrent booking race), `C-05` (staff visibility, reschedule, cancel, and audit trail), `C-12` (staff reschedule vs AI booking race), and `G-48` (strictly read-only `NET-01..NET-05`, `ISO-03`, `AUTH-06` probes).
-- Tests (`tests/test_acceptance_gate_a.py`): added unit tests covering `--dry-run`, happy paths, and failure classifications for all five Gate A drivers against `FakeSite`/`FakeDocker`.
+- Acceptance drivers (`scripts/acceptance/acc_gate_a.py`, `acc_c01.py`, `acc_c02_c07.py`, `acc_c05.py`, `acc_c12.py`, `acc_frappe_boundary.py`, `acc_client.py`, `acc_config.py`, `README.md`): added synthetic-only acceptance drivers with `--dry-run`, `--base-url`, `--env-file`, and leak-scanned `acc_evidence` output for `C-01` (readback on-grid/occupied precondition + occupied-slot rejection), `C-02`/`C-07` (N-way concurrent booking race on `15:00` covering `C-07` at pool capacity 1 with overlap timestamp verification and run/slot-scoped counts), `C-05` (AI `E2E-29` reschedule/cancel + separate labelled staff visibility/reschedule/cancel with exact `modified_by` and Event/record retention checks), `C-12` (staff reschedule vs AI booking race with native 417 `Time slot is not available` oracle, Event sync, and overlap timestamp verification), and `acc_frappe_boundary.py` (`FB-NET-01..05`, `FB-ISO-01`, `FB-AUTH-01` with explicit `--probe-host`/`--ingress-port`, live-target control, single-vantage limitation, GET `testonly.journal_probe`, and `enable_mcp=0` + Desk-user 404 `/api/v2/mcp` check; real `G-48` remains `isolation-probes.sh` on the Hub).
+- Tests (`tests/test_acceptance_gate_a.py`): added unit tests covering `--dry-run`, happy paths, and negative/false-PASS paths for all five Gate A drivers against `FakeSite`/`FakeDocker`.
 
 ## Unreleased: fix(voice): address 2026-12-08 live voice campaign findings
 

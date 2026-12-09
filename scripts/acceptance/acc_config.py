@@ -66,6 +66,8 @@ COMPOSE_PROJECT_VAR = "ACC_COMPOSE_PROJECT"
 EXPECTED_HOST_VAR = "ACC_EXPECTED_HOST"
 DEPLOYED_MAIN_SHA_VAR = "ACC_DEPLOYED_MAIN_SHA"
 AGENT_SHA_VAR = "ACC_AGENT_SHA"
+STAFF_USER_VAR = "ACC_STAFF_USER"
+DEFAULT_STAFF_USER = "reception.staff@example.test"
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$")
@@ -134,6 +136,7 @@ class Settings:
     compose_project: str | None = None
     deployed_main_sha: str | None = None
     agent_sha: str | None = None
+    staff_user: str = DEFAULT_STAFF_USER
 
     def credential(self, role: str) -> Credential:
         """Return the credential for ``role`` or raise a ConfigError that names the variables."""
@@ -314,6 +317,7 @@ def load_settings(
         compose_project=compose_project,
         deployed_main_sha=merged.get(DEPLOYED_MAIN_SHA_VAR) or None,
         agent_sha=merged.get(AGENT_SHA_VAR) or None,
+        staff_user=merged.get(STAFF_USER_VAR) or DEFAULT_STAFF_USER,
     )
 
 
@@ -322,6 +326,6 @@ def _env_names() -> frozenset[str]:
         {BASE_URL_VAR, ENV_FILE_VAR, EVIDENCE_ROOT_VAR, "ACC_SITE", FRONTEND_CONTAINER_VAR}
         | {WORKER_CONTAINER_VAR, BACKEND_CONTAINER_VAR, COMPOSE_PROJECT_VAR, EXPECTED_HOST_VAR}
         | {FRONTEND_SERVICE_VAR, BACKEND_SERVICE_VAR, WORKER_SERVICE_VAR, ALLOW_HTTP_VAR}
-        | {DEPLOYED_MAIN_SHA_VAR, AGENT_SHA_VAR}
+        | {DEPLOYED_MAIN_SHA_VAR, AGENT_SHA_VAR, STAFF_USER_VAR}
         | _SECRET_VALUE_NAMES
     )

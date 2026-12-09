@@ -51,12 +51,12 @@ as a full pass while elements are missing. What each row can reach:
 | `acc_e2e15.py` | E2E-15 supporting server-boundary probes (real records) plus the optional FakeLLM test | yes (live) |
 | `acc_outage.py` | `model-outage` (E2E-14) and `container-restart` (E2E-24) | yes, plus `docker` |
 | `acc_collect.py` | Environment manifest, revisions, pins, read-only config, health | yes, plus `docker` |
-| `acc_gate_a.py` | Shared helpers for Gate A drivers (`slot_id_for_local`, setup booking, evidence writer) | via the client |
-| `acc_c01.py` | C-01 occupied-slot rejection probe (omitted from `find_slots`, 409 on `propose_booking`, counts unchanged) | yes (live) |
-| `acc_c02_c07.py` | C-02 / C-07 N-way barrier-synchronized concurrent booking race on a single free slot | yes (live) |
-| `acc_c05.py` | C-05 staff visibility, native reschedule, native cancel, and audit trail verification | yes (live) |
-| `acc_c12.py` | C-12 2-way barrier-synchronized race: staff native reschedule vs AI `booking.book` | yes (live) |
-| `acc_g48.py` | G-48 strictly read-only isolation probes (`NET-01..NET-05`, `ISO-03`, `AUTH-06`) | yes (read-only) |
+| `acc_gate_a.py` | Shared helpers for Gate A drivers (`slot_id_for_local`, setup booking, aggregate status, overlap check, evidence writer) | via the client |
+| `acc_c01.py` | C-01 occupied-slot rejection probe (readback on-grid + occupied precondition, omitted from `find_slots`, 409 `slot_no_longer_available` on `propose_booking`, counts unchanged) | yes (live) |
+| `acc_c02_c07.py` | C-02 / C-07 N-way barrier-synchronized concurrent booking race on `15:00` (covers C-07 at pool capacity 1; requires client request window overlap and 409 `slot_no_longer_available`) | yes (live) |
+| `acc_c05.py` | C-05 AI reschedule/cancel (`E2E-29`) plus separate labelled staff visibility, native PUT reschedule/cancel, exact `modified_by`, and record-retention sub-check | yes (live) |
+| `acc_c12.py` | C-12 2-way barrier-synchronized race: staff native reschedule vs AI `booking.book` (requires client window overlap, native 417 `Time slot is not available` / 409 `slot_no_longer_available`, Event sync, `+1` Event) | yes (live) |
+| `acc_frappe_boundary.py` | Frappe-boundary probes (`FB-NET-01..05`, `FB-ISO-01`, `FB-AUTH-01`; requires explicit `--probe-host` and `--ingress-port` + live-target control; HTTP probes leave `AI Action Log` audit rows so not strictly zero-write). **Note:** real `G-48` (`NET-01..05`, `ISO-03`, `AUTH-06`) is the Nod isolation probe set run on the Hub via `OWNER_SUDO_WINDOW=1 isolation-probes.sh <group|all> <out_dir>` (`acceptance/nod-remote/feasibility-test/isolation-probes.sh`). | yes (non-destructive; leaves audit rows) |
 
 Tests: `tests/test_acceptance_*.py` (root pytest). Run `uv run pytest`.
 
@@ -88,7 +88,8 @@ loaded value (in any encoded form) or a token-shaped string appears in the outpu
 | `ACC_TRUSTED_RUNTIME_KEY` / `_SECRET` | `ai-trusted-runtime@example.test` API key and secret |
 | `ACC_RECEPTIONIST_KEY` / `_SECRET` | `ai-receptionist@example.test` API key and secret |
 | `ACC_READBACK_KEY` / `_SECRET` | Read-only native identity for counts and read-back. **Not an Administrator key.** A `Custom DocPerm` for this role replaces the standard DocPerm rows of its DocType: see the caveat in step 4 below. |
-| `ACC_STAFF_KEY` / `_SECRET` | Staff identity (`reception.staff@example.test`, `Sales User`) for native `Appointment` read/reschedule/cancel in `acc_c05.py` and `acc_c12.py` |
+| `ACC_STAFF_KEY` / `_SECRET` | Staff identity (`reception.staff@example.test`, `Sales User`) for native `Appointment` read/reschedule/cancel in `acc_c05.py`, `acc_c12.py`, and Desk `/api/v2/mcp` 404 probe in `acc_frappe_boundary.py` |
+| `ACC_STAFF_USER` | Expected exact `modified_by` username for staff operations in `acc_c05.py` (default `reception.staff@example.test`) |
 | `ACC_COMPOSE_PROJECT` | Demo Compose project name; required for the demo-site check and every disruptive step (`com.docker.compose.project` label) |
 | `ACC_BACKEND_CONTAINER` | The Frappe backend container (required for every live script: the demo-site check runs `bench execute` in it; `container-restart --target backend`). Expected service `ACC_BACKEND_SERVICE` (default `backend`) |
 | `ACC_FRONTEND_CONTAINER` | The web tier for `container-restart --target frontend`. Expected service `ACC_FRONTEND_SERVICE` (default `frontend`) |

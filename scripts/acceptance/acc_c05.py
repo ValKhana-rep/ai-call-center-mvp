@@ -1,17 +1,21 @@
-"""C-05: staff visibility plus staff reschedule/cancel of a synthetic appointment; verify audit trail.
+"""C-05: AI reschedule/cancel (E2E-29) plus separate staff visibility, reschedule, and cancel.
 
 Flow:
-1. Book a synthetic appointment at ``--date`` ``--time`` (default ``2026-12-14`` ``16:00``) via the
-   published AI booking chain.
-2. Staff visibility: ``staff`` credential reads ``/api/resource/Appointment/<id>`` and its linked
-   ``/api/resource/Event/<event_id>`` (HTTP 200).
-3. Staff reschedule: ``staff`` credential updates ``scheduled_time`` via
-   ``PUT /api/resource/Appointment/<id>`` to ``--reschedule-time`` (default ``16:30``); verify
-   Appointment ``scheduled_time`` and Event ``starts_on`` moved.
-4. Staff cancel: ``staff`` credential sets ``status = "Closed"`` via
-   ``PUT /api/resource/Appointment/<id>``; verify ``status == "Closed"``.
-5. Audit trail: verify ``modified`` advanced, ``modified_by`` is the staff principal (not an AI
-   service user), and record any ``Version`` audit entries when readable.
+Sub-check 1 (AI E2E-29):
+1. Book synthetic appointment A1 at ``--time`` (default ``16:00``) via the AI booking chain.
+2. Call ``booking.get_my_appointments`` (ownership) and verify stale version is refused.
+3. ``propose_booking`` (``reschedule`` to ``--reschedule-time``, default ``16:30``) -> confirm ->
+   ``booking.reschedule``; verify old slot released, Appointment & Event moved atomically.
+4. ``propose_booking`` (``cancel``) -> ``confirm`` -> ``booking.cancel``; verify Appointment &
+   linked Event are ``Closed`` and target slot released.
+
+Sub-check 2 (Staff native path on its own synthetic appointment A2):
+5. Book synthetic appointment A2 at ``--time`` (now free).
+6. Staff visibility: ``staff`` reads ``/api/resource/Appointment/<A2>`` and ``Event/<E2>`` (200).
+7. Staff reschedule: ``staff`` PUT ``scheduled_time`` -> ``16:30``; verify Event moved and
+   ``modified_by == settings.staff_user`` exactly.
+8. Staff cancel: ``staff`` PUT ``status = "Closed"``; verify ``Appointment`` and linked ``Event``
+   are ``Closed``, ``modified_by == settings.staff_user`` exactly, and records are retained.
 
 Usage::
 
@@ -24,15 +28,25 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from acc_client import AcceptanceClient, ContractError, Transport
+from acc_client import AcceptanceClient, ContractError, Transport, new_key
 from acc_config import ConfigError, Settings, require_synthetic_contact, validate_run_id
 from acc_docker import DockerRefused, Runner, default_runner, require_demo_site
 from acc_envelope import mask_appointment_name
 from acc_evidence import LABEL_LIVE, STATUS_FAIL, STATUS_PASS, EvidenceError, EvidenceRecord
-from acc_flow import DEFAULT_CONTACT, Outcome, row
+from acc_flow import (
+    API,
+    CONFIRM,
+    DEFAULT_CONTACT,
+    PROPOSE,
+    Check,
+    Outcome,
+    row,
+    verified_session,
+)
 from acc_gate_a import (
+    aggregate_status,
     book_slot_for_setup,
     load_driver_settings,
     prepare_driver_run,
@@ -41,19 +55,34 @@ from acc_gate_a import (
     write_driver_evidence,
 )
 
+GET_MY_APPOINTMENTS = API + "booking.get_my_appointments"
+RESCHEDULE = API + "booking.reschedule"
+CANCEL = API + "booking.cancel"
+
 TIER = "product-host scripted"
-ELEMENT = "C-05"
 ROLES = ("trusted_runtime", "receptionist", "readback", "staff")
 
 
 @dataclass
-class StaffLifecycleOutcome(Outcome):
-    appointment: str = ""
-    operation_id: str = ""
-    calendar_event: str = ""
+class LifecycleOutcome(Outcome):
     slot_id: str = ""
     reschedule_slot_id: str = ""
+    ai_appointment: str = ""
+    ai_resched_op: str = ""
+    ai_cancel_op: str = ""
+    staff_appointment: str = ""
+    staff_setup_op: str = ""
     audit_summary: str = ""
+    ai_checks: list[Check] = field(default_factory=list)
+    staff_checks: list[Check] = field(default_factory=list)
+
+    def check_ai(self, name: str, passed: bool, detail: str) -> bool:
+        self.ai_checks.append(Check(name=name, passed=bool(passed), detail=detail))
+        return self.check(f"AI: {name}", passed, detail)
+
+    def check_staff(self, name: str, passed: bool, detail: str) -> bool:
+        self.staff_checks.append(Check(name=name, passed=bool(passed), detail=detail))
+        return self.check(f"Staff: {name}", passed, detail)
 
 
 def plan_lines(
@@ -62,19 +91,20 @@ def plan_lines(
     slot_id = slot_id_for_local(local_date, time_hhmm)
     new_slot_id = slot_id_for_local(local_date, reschedule_hhmm)
     return [
-        "C-05 staff visibility, reschedule, cancel, and audit trail (no network in dry-run)",
+        "C-05 AI reschedule/cancel (E2E-29) + staff native lifecycle (no network in dry-run)",
         "  before any call: assert_demo_site in the backend container",
         f"  contact_ref: {contact_ref}, initial slot: {slot_id}, reschedule slot: {new_slot_id}",
-        f"  1 book synthetic appointment at {slot_id} via AI booking chain",
-        "  2 staff GET /api/resource/Appointment/<id> and /api/resource/Event/<event_id> -> 200",
-        f"  3 staff PUT /api/resource/Appointment/<id> scheduled_time={scheduled_time_for_slot(new_slot_id)}",
-        "  4 readback Appointment & Event -> scheduled_time/starts_on updated",
-        "  5 staff PUT /api/resource/Appointment/<id> status=Closed -> readback status=Closed",
-        "  6 verify audit trail: modified advanced, modified_by is staff (not AI user)",
+        f"  [AI leg] 1 book A1 at {slot_id}, get_my_appointments, stale version refused",
+        f"  [AI leg] 2 propose reschedule -> confirm -> booking.reschedule to {new_slot_id}",
+        "  [AI leg] 3 verify old slot released, A1 & Event moved, propose cancel -> confirm -> "
+        "booking.cancel -> A1 & Event Closed, slot released",
+        f"  [Staff leg] 4 book A2 at {slot_id}, staff GET A2 & Event -> 200",
+        f"  [Staff leg] 5 staff PUT A2 scheduled_time -> {new_slot_id}; verify Event & modified_by",
+        "  [Staff leg] 6 staff PUT A2 status=Closed; verify Event Closed, modified_by, retained",
     ]
 
 
-def run_staff_lifecycle(
+def run_lifecycle(
     client: AcceptanceClient,
     settings: Settings,
     *,
@@ -83,24 +113,268 @@ def run_staff_lifecycle(
     time_hhmm: str,
     reschedule_hhmm: str,
     run_id: str,
-) -> StaffLifecycleOutcome:
-    """Execute the C-05 staff visibility, reschedule, cancel, and audit check."""
-    outcome = StaffLifecycleOutcome(
+) -> LifecycleOutcome:
+    """Execute C-05 AI E2E-29 leg and separate staff native leg."""
+    outcome = LifecycleOutcome(
         slot_id=slot_id_for_local(local_date, time_hhmm),
         reschedule_slot_id=slot_id_for_local(local_date, reschedule_hhmm),
     )
     try:
-        _flow(client, settings, outcome, contact_ref, run_id)
+        if _run_ai_leg(client, settings, outcome, contact_ref, local_date, run_id):
+            _run_staff_leg(client, settings, outcome, contact_ref, run_id)
+            outcome.completed = True
     except (RuntimeError, ValueError) as exc:
         detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
         outcome.check("run completed without a read failure", False, detail)
     return outcome
 
 
-def _flow(
+def _run_ai_leg(
     client: AcceptanceClient,
     settings: Settings,
-    outcome: StaffLifecycleOutcome,
+    outcome: LifecycleOutcome,
+    contact_ref: str,
+    local_date: str,
+    run_id: str,
+) -> bool:
+    trusted = settings.credential("trusted_runtime")
+    receptionist = settings.credential("receptionist")
+    readback = settings.credential("readback")
+
+    setup = book_slot_for_setup(
+        client,
+        settings,
+        outcome,
+        contact_ref=contact_ref,
+        slot_id=outcome.slot_id,
+        ref=f"acc-c05-ai-book-{run_id}",
+    )
+    if setup is None:
+        outcome.check_ai("setup synthetic appointment A1", False, "setup failed")
+        return False
+    apmt_id, event_id, _ = setup
+    outcome.ai_appointment = mask_appointment_name(apmt_id)
+
+    sess = verified_session(
+        client, settings, outcome, contact_ref=contact_ref, ref=f"acc-c05-ai-ops-{run_id}"
+    )
+    if sess is None:
+        outcome.check_ai("verified session for AI reschedule/cancel", False, "session failed")
+        return False
+
+    mine = client.call(
+        GET_MY_APPOINTMENTS,
+        http_method="GET",
+        principal=receptionist,
+        session_token=sess,
+        params={"date": local_date},
+    )
+    appts = mine.data.get("appointments")
+    matched = [
+        a
+        for a in (appts if isinstance(appts, list) else [])
+        if isinstance(a, dict) and a.get("appointment_id") == apmt_id
+    ]
+    version = str(matched[0].get("version") or "") if matched else ""
+    if not outcome.check_ai(
+        "get_my_appointments returns owned appointment with version",
+        mine.succeeded and bool(version),
+        mine.summary(),
+    ):
+        return False
+
+    stale_key = new_key()
+    outcome.hold(stale_key)
+    stale_prop = client.call(
+        PROPOSE,
+        http_method="POST",
+        principal=receptionist,
+        session_token=sess,
+        idempotency_key=stale_key,
+        params={
+            "action": "reschedule",
+            "slot_id": outcome.reschedule_slot_id,
+            "appointment_id": apmt_id,
+            "expected_version": "1999-01-01 00:00:00",
+        },
+    )
+    outcome.check_ai(
+        "propose_booking rejects stale expected_version",
+        not stale_prop.succeeded and 400 <= stale_prop.http_status < 500,
+        stale_prop.summary(),
+    )
+
+    prop_key = new_key()
+    outcome.hold(prop_key)
+    prop_resched = client.call(
+        PROPOSE,
+        http_method="POST",
+        principal=receptionist,
+        session_token=sess,
+        idempotency_key=prop_key,
+        params={
+            "action": "reschedule",
+            "slot_id": outcome.reschedule_slot_id,
+            "appointment_id": apmt_id,
+            "expected_version": version,
+        },
+    )
+    resched_tok = prop_resched.data.get("confirmation_token")
+    outcome.hold(resched_tok if isinstance(resched_tok, str) else None)
+    if not outcome.check_ai(
+        "propose_booking reschedule returns pending confirmation",
+        prop_resched.succeeded and isinstance(resched_tok, str) and bool(resched_tok),
+        prop_resched.summary(),
+    ):
+        return False
+
+    assent_resched = client.call(
+        CONFIRM,
+        http_method="POST",
+        principal=trusted,
+        session_token=sess,
+        params={"confirmation_token": resched_tok, "approved": True},
+    )
+    if not outcome.check_ai(
+        "confirm_booking_choice for reschedule succeeds",
+        assent_resched.succeeded,
+        assent_resched.summary(),
+    ):
+        return False
+
+    resched_key = new_key()
+    outcome.hold(resched_key)
+    resched = client.call(
+        RESCHEDULE,
+        http_method="POST",
+        principal=receptionist,
+        session_token=sess,
+        idempotency_key=resched_key,
+        params={
+            "appointment_id": apmt_id,
+            "new_slot_id": outcome.reschedule_slot_id,
+            "expected_version": version,
+            "confirmation_token": resched_tok,
+        },
+    )
+    new_version = str(resched.data.get("version") or "")
+    outcome.ai_resched_op = str(resched.operation_id or "")
+    old_dt = scheduled_time_for_slot(outcome.slot_id)
+    new_dt = scheduled_time_for_slot(outcome.reschedule_slot_id)
+
+    after_apmt = row(
+        client,
+        readback,
+        "Appointment",
+        apmt_id,
+        ("scheduled_time", "status", "ai_last_operation", "calendar_event"),
+    )
+    after_ev = row(client, readback, "Event", event_id, ("starts_on", "status"))
+    old_open = client.get_count(
+        "Appointment", {"scheduled_time": old_dt, "status": "Open"}, readback
+    )
+    new_open = client.get_count(
+        "Appointment", {"scheduled_time": new_dt, "status": "Open"}, readback
+    )
+    resched_ok = (
+        resched.succeeded
+        and bool(new_version)
+        and after_apmt is not None
+        and after_apmt.get("status") == "Open"
+        and str(after_apmt.get("scheduled_time", "")).startswith(new_dt[:16])
+        and after_apmt.get("calendar_event") == event_id
+        and after_ev is not None
+        and after_ev.get("status") == "Open"
+        and str(after_ev.get("starts_on", "")).startswith(new_dt[:16])
+        and old_open == 0
+        and new_open == 1
+    )
+    if not outcome.check_ai(
+        "booking.reschedule atomic: old slot released, Appointment & Event moved",
+        resched_ok,
+        f"resched={resched.summary()}, old_open={old_open}, new_open={new_open}",
+    ):
+        return False
+
+    cancel_prop_key = new_key()
+    outcome.hold(cancel_prop_key)
+    prop_cancel = client.call(
+        PROPOSE,
+        http_method="POST",
+        principal=receptionist,
+        session_token=sess,
+        idempotency_key=cancel_prop_key,
+        params={
+            "action": "cancel",
+            "appointment_id": apmt_id,
+            "expected_version": new_version,
+            "reason": "synthetic C-05 cancel",
+        },
+    )
+    cancel_tok = prop_cancel.data.get("confirmation_token")
+    outcome.hold(cancel_tok if isinstance(cancel_tok, str) else None)
+    if not outcome.check_ai(
+        "propose_booking cancel returns pending confirmation",
+        prop_cancel.succeeded and isinstance(cancel_tok, str) and bool(cancel_tok),
+        prop_cancel.summary(),
+    ):
+        return False
+
+    assent_cancel = client.call(
+        CONFIRM,
+        http_method="POST",
+        principal=trusted,
+        session_token=sess,
+        params={"confirmation_token": cancel_tok, "approved": True},
+    )
+    if not outcome.check_ai(
+        "confirm_booking_choice for cancel succeeds",
+        assent_cancel.succeeded,
+        assent_cancel.summary(),
+    ):
+        return False
+
+    cancel_key = new_key()
+    outcome.hold(cancel_key)
+    cancelled = client.call(
+        CANCEL,
+        http_method="POST",
+        principal=receptionist,
+        session_token=sess,
+        idempotency_key=cancel_key,
+        params={
+            "appointment_id": apmt_id,
+            "expected_version": new_version,
+            "confirmation_token": cancel_tok,
+            "reason": "synthetic C-05 cancel",
+        },
+    )
+    outcome.ai_cancel_op = str(cancelled.operation_id or "")
+    closed_apmt = row(client, readback, "Appointment", apmt_id, ("status", "ai_last_operation"))
+    closed_ev = row(client, readback, "Event", event_id, ("status",))
+    new_open_after = client.get_count(
+        "Appointment", {"scheduled_time": new_dt, "status": "Open"}, readback
+    )
+    cancel_ok = (
+        cancelled.succeeded
+        and closed_apmt is not None
+        and closed_apmt.get("status") == "Closed"
+        and closed_ev is not None
+        and closed_ev.get("status") == "Closed"
+        and new_open_after == 0
+    )
+    outcome.check_ai(
+        "booking.cancel closes Appointment & Event and releases slot",
+        cancel_ok,
+        f"cancel={cancelled.summary()}, apmt={closed_apmt}, ev={closed_ev}, open={new_open_after}",
+    )
+    return True
+
+
+def _run_staff_leg(
+    client: AcceptanceClient,
+    settings: Settings,
+    outcome: LifecycleOutcome,
     contact_ref: str,
     run_id: str,
 ) -> None:
@@ -113,14 +387,14 @@ def _flow(
         outcome,
         contact_ref=contact_ref,
         slot_id=outcome.slot_id,
-        ref=f"acc-c05-{run_id}",
+        ref=f"acc-c05-staff-{run_id}",
     )
     if setup is None:
+        outcome.check_staff("setup synthetic appointment A2", False, "setup failed")
         return
     apmt_id, event_id, op_id = setup
-    outcome.appointment = mask_appointment_name(apmt_id)
-    outcome.operation_id = op_id
-    outcome.calendar_event = event_id
+    outcome.staff_appointment = mask_appointment_name(apmt_id)
+    outcome.staff_setup_op = op_id
 
     # 1. Staff visibility
     apmt_status, apmt_body = client.get_native(f"/api/resource/Appointment/{apmt_id}", staff)
@@ -134,7 +408,7 @@ def _flow(
         and event_doc is not None
         and apmt_doc.get("calendar_event") == event_id
     )
-    outcome.check(
+    outcome.check_staff(
         "staff can read Appointment and linked Event",
         visible_ok,
         f"apmt_http={apmt_status}, event_http={event_status}",
@@ -145,29 +419,39 @@ def _flow(
 
     # 2. Staff reschedule
     target_dt = scheduled_time_for_slot(outcome.reschedule_slot_id)
-    resched_status, resched_body = client.put_native(
+    resched_status, _ = client.put_native(
         f"/api/resource/Appointment/{apmt_id}",
         {"scheduled_time": target_dt},
         staff,
     )
     after_resched = row(
-        client, readback, "Appointment", apmt_id, ("scheduled_time", "status", "modified", "modified_by")
+        client,
+        readback,
+        "Appointment",
+        apmt_id,
+        ("scheduled_time", "status", "modified", "modified_by"),
     )
-    event_after_resched = row(client, readback, "Event", event_id, ("starts_on", "modified"))
+    event_after_resched = row(client, readback, "Event", event_id, ("starts_on", "status"))
+    resched_modified = str(after_resched.get("modified") or "") if after_resched else ""
+    resched_actor = str(after_resched.get("modified_by") or "") if after_resched else ""
     resched_ok = (
         resched_status == 200
         and after_resched is not None
         and str(after_resched.get("scheduled_time", "")).startswith(target_dt[:16])
         and event_after_resched is not None
         and str(event_after_resched.get("starts_on", "")).startswith(target_dt[:16])
+        and bool(resched_modified)
+        and resched_modified != initial_modified
+        and resched_actor == settings.staff_user
     )
-    outcome.check(
-        "staff reschedule updates Appointment and linked Event",
+    outcome.check_staff(
+        "staff reschedule moves Appointment & Event and sets exact modified_by",
         resched_ok,
-        f"http={resched_status}, scheduled_time={after_resched.get('scheduled_time') if after_resched else None}",
+        f"http={resched_status}, modified_by={resched_actor!r}, expected={settings.staff_user!r}",
     )
 
-    # 3. Staff cancel
+    # 3. Staff cancel (native status=Closed; Event Closed; records retained)
+    slot_total_before = client.get_count("Appointment", {"scheduled_time": target_dt}, readback)
     cancel_status, _ = client.put_native(
         f"/api/resource/Appointment/{apmt_id}",
         {"status": "Closed"},
@@ -176,33 +460,31 @@ def _flow(
     after_cancel = row(
         client, readback, "Appointment", apmt_id, ("status", "modified", "modified_by")
     )
+    event_after_cancel = row(client, readback, "Event", event_id, ("status",))
+    slot_total_after = client.get_count("Appointment", {"scheduled_time": target_dt}, readback)
+    cancel_modified = str(after_cancel.get("modified") or "") if after_cancel else ""
+    cancel_actor = str(after_cancel.get("modified_by") or "") if after_cancel else ""
     cancel_ok = (
         cancel_status == 200
         and after_cancel is not None
         and after_cancel.get("status") == "Closed"
+        and event_after_cancel is not None
+        and event_after_cancel.get("status") == "Closed"
+        and bool(cancel_modified)
+        and cancel_modified != resched_modified
+        and cancel_actor == settings.staff_user
+        and slot_total_after == slot_total_before
     )
-    outcome.check(
-        "staff cancel sets Appointment status to Closed",
+    outcome.audit_summary = (
+        f"resched_by={resched_actor}, cancel_by={cancel_actor}, "
+        f"event_status={event_after_cancel.get('status') if event_after_cancel else None}, "
+        f"retained={slot_total_after == slot_total_before}"
+    )
+    outcome.check_staff(
+        "staff cancel closes Appointment & Event, sets exact modified_by, retains records",
         cancel_ok,
-        f"http={cancel_status}, status={after_cancel.get('status') if after_cancel else None}",
+        f"http={cancel_status}, {outcome.audit_summary}",
     )
-
-    # 4. Audit trail
-    final_modified = str(after_cancel.get("modified") or "") if after_cancel else ""
-    final_actor = str(after_cancel.get("modified_by") or "") if after_cancel else ""
-    audit_ok = (
-        bool(final_modified)
-        and final_modified != initial_modified
-        and bool(final_actor)
-        and not final_actor.startswith("ai-")
-    )
-    outcome.audit_summary = f"modified_by={final_actor}, modified_changed={final_modified != initial_modified}"
-    outcome.check(
-        "audit trail records staff actor and updated modified timestamp",
-        audit_ok,
-        outcome.audit_summary,
-    )
-    outcome.completed = True
 
 
 def _parse_resource_data(body: str) -> dict[str, object] | None:
@@ -218,29 +500,65 @@ def _parse_resource_data(body: str) -> dict[str, object] | None:
 
 
 def build_records(
-    outcome: StaffLifecycleOutcome, evidence_location: str, revision: str
+    outcome: LifecycleOutcome, evidence_location: str, revision: str
 ) -> list[EvidenceRecord]:
-    passed = outcome.passed
-    actual = (
-        f"appointment={outcome.appointment}, slot={outcome.slot_id}->{outcome.reschedule_slot_id}->Closed, "
-        f"audit=({outcome.audit_summary})"
-        if passed
-        else "failed checks: " + ", ".join(outcome.failed() or ["incomplete"])
+    ai_ok = (
+        outcome.completed and bool(outcome.ai_checks) and all(c.passed for c in outcome.ai_checks)
+    )
+    staff_ok = (
+        outcome.completed
+        and bool(outcome.staff_checks)
+        and all(c.passed for c in outcome.staff_checks)
+    )
+    ai_failed = [c.name for c in outcome.ai_checks if not c.passed]
+    staff_failed = [c.name for c in outcome.staff_checks if not c.passed]
+
+    ai_actual = (
+        f"appointment={outcome.ai_appointment}, slot={outcome.slot_id}->"
+        f"{outcome.reschedule_slot_id}->Closed (resched_op={outcome.ai_resched_op}, "
+        f"cancel_op={outcome.ai_cancel_op})"
+        if ai_ok
+        else "failed checks: " + ", ".join(ai_failed or ["incomplete"])
+    )
+    staff_actual = (
+        f"appointment={outcome.staff_appointment}, slot={outcome.slot_id}->"
+        f"{outcome.reschedule_slot_id}->Closed, audit=({outcome.audit_summary})"
+        if staff_ok
+        else "failed checks: " + ", ".join(staff_failed or ["incomplete"])
     )
     return [
         EvidenceRecord(
-            element=ELEMENT,
-            requirement="Staff visibility, reschedule/cancel through permitted staff path, and audit trail",
-            method="AI booking setup followed by staff native REST read, reschedule, cancel, and audit readback",
+            element="C-05 (AI E2E-29)",
+            requirement="AI reschedule then cancel releases old slot, moves/closes Event",
+            method=(
+                "propose_booking -> confirm_booking_choice -> booking.reschedule & booking.cancel"
+            ),
             tested_revision=revision,
-            expected="Staff reads Appointment+Event (200), reschedules (200, Event synced), cancels (Closed), audit updated",
-            actual=actual,
+            expected="Version/ownership enforced; old slot released; Event moved then Closed",
+            actual=ai_actual,
+            evidence_location=evidence_location,
+            limitations="Product-host scripted run against synthetic demo seed; not live voice",
+            label=LABEL_LIVE,
+            tier=TIER,
+            status=STATUS_PASS if ai_ok else STATUS_FAIL,
+        ),
+        EvidenceRecord(
+            element="C-05 (Staff native)",
+            requirement=(
+                "Staff visibility, native PUT reschedule/cancel, exact modified_by & retention"
+            ),
+            method="Staff native REST GET/PUT on separate synthetic Appointment and Event",
+            tested_revision=revision,
+            expected=(
+                "GET 200, PUT reschedule & Closed, Event Closed, modified_by==staff_user, retained"
+            ),
+            actual=staff_actual,
             evidence_location=evidence_location,
             limitations="Product-host scripted run against synthetic demo seed",
             label=LABEL_LIVE,
             tier=TIER,
-            status=STATUS_PASS if passed else STATUS_FAIL,
-        )
+            status=STATUS_PASS if staff_ok else STATUS_FAIL,
+        ),
     ]
 
 
@@ -250,15 +568,21 @@ def main(
     transport: Transport | None = None,
     runner: Runner | None = None,
 ) -> int:
-    parser = argparse.ArgumentParser(description="C-05 staff visibility, reschedule/cancel, audit driver.")
+    parser = argparse.ArgumentParser(
+        description="C-05 AI reschedule/cancel (E2E-29) and staff native lifecycle driver."
+    )
     parser.add_argument("--run-id", required=True, help="run namespace, e.g. gateA-c05-1")
     parser.add_argument("--date", default="2026-12-14", help="local date YYYY-MM-DD")
     parser.add_argument("--time", default="16:00", help="initial synthetic slot HH:MM")
     parser.add_argument("--reschedule-time", default="16:30", help="target reschedule slot HH:MM")
     parser.add_argument("--contact", default=DEFAULT_CONTACT, help="synthetic contact reference")
     parser.add_argument("--base-url", default=None, help="override ACC_BASE_URL")
-    parser.add_argument("--env-file", default=None, help="path to dotenv file (overrides ACC_ENV_FILE)")
-    parser.add_argument("--dry-run", action="store_true", help="print the plan; no network, no creds")
+    parser.add_argument(
+        "--env-file", default=None, help="path to dotenv file (overrides ACC_ENV_FILE)"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="print the plan; no network, no creds"
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -287,7 +611,7 @@ def main(
 
     client = AcceptanceClient(settings.base_url, transport=transport)
     try:
-        outcome = run_staff_lifecycle(
+        outcome = run_lifecycle(
             client,
             settings,
             contact_ref=contact,
@@ -302,6 +626,7 @@ def main(
 
     revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
     records = build_records(outcome, str(run_dir / "c05.md"), revision)
+    agg_passed, agg_status = aggregate_status(records)
     return write_driver_evidence(
         run_dir=run_dir,
         run_id=run_id,
@@ -311,15 +636,16 @@ def main(
         records=records,
         extra_json={
             "run_id": run_id,
-            "appointment": outcome.appointment,
-            "operation_id": outcome.operation_id,
+            "ai_appointment": outcome.ai_appointment,
+            "staff_appointment": outcome.staff_appointment,
+            "operation_id": outcome.ai_resched_op,
             "completed": outcome.completed,
-            "status": records[0].status,
+            "status": agg_status,
             "checks": [c.__dict__ for c in outcome.checks],
         },
         settings=settings,
         outcome=outcome,
-        passed=outcome.passed,
+        passed=bool(outcome.passed and agg_passed),
     )
 
 

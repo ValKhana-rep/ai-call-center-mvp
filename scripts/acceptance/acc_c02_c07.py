@@ -1,16 +1,21 @@
 """C-02 and C-07: concurrent booking attempts for the same free slot (use 15:00 on 2026-12-14).
 
+Pool capacity is 1 in the demo seed (``seed/03_appointment_booking_settings.json``), so this
+combined run covers both C-02 (concurrent same-slot race) and C-07 (pooled capacity == 1 =>
+exactly one winner).
+
 Prepares N independent verified sessions and confirmed proposals for the same ``slot_id``,
-snapshots Appointment and Event counts before, releases all N ``booking.book`` calls at a
-``threading.Barrier``, and asserts:
-- Exactly 1 attempt commits with ``appointment_id`` and ``calendar_event_id``;
-- The remaining N - 1 attempts receive a clean conflict (HTTP 409 ``slot_no_longer_available`` or
-  ``operation_in_progress``);
-- Scoped Appointment and Event counts increase by exactly +1 (no double booking).
+snapshots slot-scoped Appointment and Event counts before, releases all N ``booking.book`` calls at
+a ``threading.Barrier``, captures per-request send/receive timestamps, and asserts:
+- Client request windows overlapped (otherwise INDETERMINATE, never PASS);
+- Exactly 1 attempt commits with ``appointment_id``, ``calendar_event_id``, and ``operation_id``;
+- The remaining N - 1 attempts receive HTTP 409 ``slot_no_longer_available`` (no other 4xx);
+- Run-scoped and slot-scoped counts increase by exactly +1 (no double booking).
 
 Usage::
 
-    python scripts/acceptance/acc_c02_c07.py --run-id c02-run --date 2026-12-14 --time 15:00 --dry-run
+    python scripts/acceptance/acc_c02_c07.py --run-id c02-run --date 2026-12-14 --time 15:00 \\
+        --dry-run
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ from __future__ import annotations
 import argparse
 import sys
 import threading
+import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -26,7 +32,14 @@ from acc_client import AcceptanceClient, ContractError, Transport, new_key
 from acc_config import ConfigError, Settings, require_synthetic_contact, validate_run_id
 from acc_docker import DockerRefused, Runner, default_runner, require_demo_site
 from acc_envelope import Envelope, mask_appointment_name
-from acc_evidence import LABEL_LIVE, STATUS_FAIL, STATUS_PASS, EvidenceError, EvidenceRecord
+from acc_evidence import (
+    LABEL_LIVE,
+    STATUS_FAIL,
+    STATUS_PARTIAL,
+    STATUS_PASS,
+    EvidenceError,
+    EvidenceRecord,
+)
 from acc_flow import (
     BOOK,
     DEFAULT_CONTACT,
@@ -39,14 +52,16 @@ from acc_flow import (
     verified_session,
 )
 from acc_gate_a import (
+    aggregate_status,
     load_driver_settings,
     prepare_driver_run,
+    scheduled_time_for_slot,
     slot_id_for_local,
+    windows_overlap,
     write_driver_evidence,
 )
 
 TIER = "product-host scripted"
-ELEMENTS = ("C-02", "C-07")
 ROLES = ("trusted_runtime", "receptionist", "readback")
 
 
@@ -57,6 +72,8 @@ class ConcurrencyOutcome(Outcome):
     winner_appointment: str = ""
     winner_operation: str = ""
     winner_event: str = ""
+    overlap_observed: bool = False
+    request_windows: list[tuple[float, float]] = field(default_factory=list)
     summaries: list[str] = field(default_factory=list)
     counts_summary: str = ""
 
@@ -64,24 +81,20 @@ class ConcurrencyOutcome(Outcome):
 def plan_lines(contact_ref: str, local_date: str, time_hhmm: str, concurrency: int) -> list[str]:
     slot_id = slot_id_for_local(local_date, time_hhmm)
     return [
-        f"C-02 / C-07 concurrent booking race ({concurrency} parallel callers, no network in dry-run)",
+        f"C-02 / C-07 concurrent booking race ({concurrency} parallel callers, no network)",
         "  before any call: assert_demo_site in the backend container",
         f"  contact_ref: {contact_ref}, date: {local_date}, target slot: {slot_id}",
-        f"  1 prepare {concurrency} verified sessions + propose_booking + confirm_booking_choice for {slot_id}",
-        "  2 read_counts before (Appointment, Event, open_for_resource)",
-        f"  3 barrier-sync {concurrency} parallel {BOOK} calls [receptionist, fresh Idempotency-Key each]",
-        "  4 assert: exactly 1 committed (with appointment_id + calendar_event_id); "
-        f"{concurrency - 1} rejected with 409 slot_no_longer_available/operation_in_progress",
-        "  5 read_counts after -> +1 Appointment (operation & contact+slot), +1 Event, +1 open",
+        f"  1 prepare {concurrency} verified sessions + propose + confirm for {slot_id}",
+        "  2 read slot-scoped counts before (Appointment, Event, Open at slot)",
+        f"  3 barrier-sync {concurrency} parallel {BOOK} calls + capture send/recv timestamps",
+        "  4 assert: request windows overlapped; exactly 1 committed; "
+        f"{concurrency - 1} rejected with 409 slot_no_longer_available",
+        "  5 read slot-scoped counts after -> +1 Appointment (op & slot), +1 Event in slot",
     ]
 
 
 def _is_clean_conflict(env: Envelope) -> bool:
-    return (
-        not env.succeeded
-        and env.http_status == 409
-        and env.code in ("slot_no_longer_available", "operation_in_progress")
-    )
+    return not env.succeeded and env.http_status == 409 and env.code == "slot_no_longer_available"
 
 
 def run_concurrency_race(
@@ -134,16 +147,21 @@ def _flow(
         outcome.hold(key)
         prepared.append((session_token, proposal.confirmation_token, key))
 
+    slot_dt = scheduled_time_for_slot(outcome.slot_id)
     before = read_counts(
         client, readback, operation_id=None, slot_id=outcome.slot_id, contact_ref=contact_ref
+    )
+    open_before = client.get_count(
+        "Appointment", {"scheduled_time": slot_dt, "status": "Open"}, readback
     )
 
     barrier = threading.Barrier(len(prepared))
 
-    def _attempt(item: tuple[str, str, str]) -> Envelope:
+    def _attempt(item: tuple[str, str, str]) -> tuple[Envelope, float, float]:
         sess, tok, key = item
         barrier.wait(timeout=30.0)
-        return client.call(
+        t_send = time.perf_counter()
+        env = client.call(
             BOOK,
             http_method="POST",
             principal=receptionist,
@@ -151,9 +169,21 @@ def _flow(
             idempotency_key=key,
             params={"slot_id": outcome.slot_id, "confirmation_token": tok},
         )
+        t_recv = time.perf_counter()
+        return env, t_send, t_recv
 
     with ThreadPoolExecutor(max_workers=len(prepared)) as pool:
-        results = list(pool.map(_attempt, prepared))
+        timed_results = list(pool.map(_attempt, prepared))
+
+    results = [r for r, _, _ in timed_results]
+    windows = [(s, e) for _, s, e in timed_results]
+    outcome.request_windows = windows
+    outcome.overlap_observed = windows_overlap(windows)
+    outcome.check(
+        "client request windows overlapped",
+        outcome.overlap_observed,
+        f"overlap={outcome.overlap_observed}, count={len(windows)}",
+    )
 
     outcome.summaries = [r.summary() for r in results]
     winners = [r for r in results if r.succeeded]
@@ -165,7 +195,7 @@ def _flow(
         f"winners={len(winners)}, summaries={outcome.summaries}",
     )
     outcome.check(
-        "all other concurrent bookings receive a clean 409 conflict",
+        "all other concurrent bookings receive 409 slot_no_longer_available",
         len(conflicts) == outcome.concurrency - 1,
         f"conflicts={len(conflicts)}/{outcome.concurrency - 1}",
     )
@@ -184,7 +214,11 @@ def _flow(
         and isinstance(op_id, str)
         and bool(op_id)
     )
-    outcome.check("winner carries appointment_id, calendar_event_id, and operation_id", has_ids, win.summary())
+    outcome.check(
+        "winner carries appointment_id, calendar_event_id, and operation_id",
+        has_ids,
+        win.summary(),
+    )
     if not has_ids:
         return
 
@@ -199,20 +233,27 @@ def _flow(
         slot_id=outcome.slot_id,
         contact_ref=contact_ref,
     )
+    open_after = client.get_count(
+        "Appointment", {"scheduled_time": slot_dt, "status": "Open"}, readback
+    )
     counts_ok = (
         after.appointments_for_operation == 1
         and after.appointments_for_contact_slot == before.appointments_for_contact_slot + 1
         and after.events_in_slot == before.events_in_slot + 1
-        and after.events_total == before.events_total + 1
-        and after.open_for_resource == before.open_for_resource + 1
+        and open_after == open_before + 1
     )
     outcome.counts_summary = (
         f"op={after.appointments_for_operation}, "
-        f"contact_slot={before.appointments_for_contact_slot}->{after.appointments_for_contact_slot}, "
+        f"contact_slot={before.appointments_for_contact_slot}->"
+        f"{after.appointments_for_contact_slot}, "
         f"events_slot={before.events_in_slot}->{after.events_in_slot}, "
-        f"open={before.open_for_resource}->{after.open_for_resource}"
+        f"open_slot={open_before}->{open_after}"
     )
-    outcome.check("counts increased by exactly +1 with no double booking", counts_ok, outcome.counts_summary)
+    outcome.check(
+        "slot-scoped and run-scoped counts increased by +1 with no double booking",
+        counts_ok,
+        outcome.counts_summary,
+    )
 
     persisted = row(
         client, readback, "Appointment", str(apmt_id), ("ai_operation", "calendar_event", "status")
@@ -228,32 +269,63 @@ def _flow(
     outcome.completed = True
 
 
-def build_records(outcome: ConcurrencyOutcome, evidence_location: str, revision: str) -> list[EvidenceRecord]:
+def build_records(
+    outcome: ConcurrencyOutcome, evidence_location: str, revision: str
+) -> list[EvidenceRecord]:
     passed = outcome.passed
+    non_overlap_only = (
+        outcome.completed
+        and not outcome.overlap_observed
+        and outcome.failed() == ["client request windows overlapped"]
+    )
+    if passed:
+        status = STATUS_PASS
+        missing: tuple[str, ...] = ()
+    elif non_overlap_only:
+        status = STATUS_PARTIAL
+        missing = ("INDETERMINATE: client request windows did not overlap",)
+    else:
+        status = STATUS_FAIL
+        missing = ()
+
     actual = (
-        f"concurrency={outcome.concurrency}, slot={outcome.slot_id}, winner={outcome.winner_appointment} "
-        f"(op={outcome.winner_operation}), counts=({outcome.counts_summary})"
+        f"concurrency={outcome.concurrency}, slot={outcome.slot_id}, "
+        f"winner={outcome.winner_appointment} (op={outcome.winner_operation}), "
+        f"overlap={outcome.overlap_observed}, counts=({outcome.counts_summary})"
         if passed
         else "failed checks: " + ", ".join(outcome.failed() or ["incomplete"])
     )
+    limitations = (
+        "Product-host scripted concurrency race against synthetic demo seed (C-07 covered by "
+        "this combined 15:00 run at pool capacity 1); client barriers and send/receive timestamps "
+        "show client-side request window overlap only and cannot prove server-side execution "
+        "overlap"
+    )
     records = []
     for elem, req in (
-        ("C-02", "Concurrent booking requests for same free slot: <=1 succeeds, rest get conflict"),
-        ("C-07", "Concurrent booking requests respect pooled capacity with exact +1 record counts"),
+        ("C-02", "Concurrent booking requests for same free slot: <=1 succeeds, rest get 409"),
+        (
+            "C-07",
+            "Concurrent booking requests respect pool capacity 1 (covered by combined 15:00 run)",
+        ),
     ):
         records.append(
             EvidenceRecord(
                 element=elem,
                 requirement=req,
-                method=f"{outcome.concurrency}-way barrier-synchronized booking.book race",
+                method=f"{outcome.concurrency}-way barrier-synchronized booking.book race on 15:00",
                 tested_revision=revision,
-                expected="Exactly 1 committed booking, N-1 409 conflicts, +1 Appointment/+1 Event",
+                expected=(
+                    "Overlapping client windows; 1 committed booking, N-1 409 "
+                    "slot_no_longer_available, +1 slot-scoped Appointment/+1 Event"
+                ),
                 actual=actual,
                 evidence_location=evidence_location,
-                limitations="Product-host scripted concurrency race against synthetic demo seed",
+                limitations=limitations,
                 label=LABEL_LIVE,
                 tier=TIER,
-                status=STATUS_PASS if passed else STATUS_FAIL,
+                status=status,
+                missing=missing,
             )
         )
     return records
@@ -272,8 +344,12 @@ def main(
     parser.add_argument("--concurrency", type=int, default=4, help="parallel callers (>= 2)")
     parser.add_argument("--contact", default=DEFAULT_CONTACT, help="synthetic contact reference")
     parser.add_argument("--base-url", default=None, help="override ACC_BASE_URL")
-    parser.add_argument("--env-file", default=None, help="path to dotenv file (overrides ACC_ENV_FILE)")
-    parser.add_argument("--dry-run", action="store_true", help="print the plan; no network, no creds")
+    parser.add_argument(
+        "--env-file", default=None, help="path to dotenv file (overrides ACC_ENV_FILE)"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="print the plan; no network, no creds"
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -316,6 +392,7 @@ def main(
 
     revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
     records = build_records(outcome, str(run_dir / "c02_c07.md"), revision)
+    agg_passed, agg_status = aggregate_status(records)
     return write_driver_evidence(
         run_dir=run_dir,
         run_id=run_id,
@@ -327,15 +404,16 @@ def main(
             "run_id": run_id,
             "slot_id": outcome.slot_id,
             "concurrency": outcome.concurrency,
+            "overlap_observed": outcome.overlap_observed,
             "winner": outcome.winner_appointment,
             "operation_id": outcome.winner_operation,
             "completed": outcome.completed,
-            "status": records[0].status,
+            "status": agg_status,
             "checks": [c.__dict__ for c in outcome.checks],
         },
         settings=settings,
         outcome=outcome,
-        passed=outcome.passed,
+        passed=bool(outcome.passed and agg_passed),
     )
 
 

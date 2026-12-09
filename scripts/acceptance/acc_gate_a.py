@@ -1,4 +1,4 @@
-"""Shared helpers for Gate A acceptance drivers (C-01, C-02/C-07, C-05, C-12, G-48)."""
+"""Shared helpers for Gate A acceptance drivers (C-01, C-02/C-07, C-05, C-12, Frappe boundary)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,11 @@ from acc_config import (
     load_settings,
 )
 from acc_evidence import (
+    NON_PASSING_LABELS,
+    STATUS_FAIL,
+    STATUS_PARTIAL,
+    STATUS_PASS,
+    STATUS_PENDING,
     EvidenceError,
     EvidenceRecord,
     prepare_run_dir,
@@ -82,9 +88,7 @@ def book_slot_for_setup(
     """
     trusted = settings.credential("trusted_runtime")
     receptionist = settings.credential("receptionist")
-    session_token = verified_session(
-        client, settings, outcome, contact_ref=contact_ref, ref=ref
-    )
+    session_token = verified_session(client, settings, outcome, contact_ref=contact_ref, ref=ref)
     if session_token is None:
         return None
     proposal = propose(client, receptionist, outcome, session_token, slot_id)
@@ -120,6 +124,29 @@ def book_slot_for_setup(
     return str(appointment_id), str(event_id), str(op_id)
 
 
+def aggregate_status(records: Sequence[EvidenceRecord]) -> tuple[bool, str]:
+    """Derive aggregate (passed, status) across all evidence records."""
+    if not records:
+        return False, STATUS_FAIL
+    statuses = [r.status for r in records]
+    if any(s == STATUS_FAIL for s in statuses):
+        return False, STATUS_FAIL
+    if all(r.status == STATUS_PASS and r.label not in NON_PASSING_LABELS for r in records):
+        return True, STATUS_PASS
+    if any(s == STATUS_PARTIAL for s in statuses) or (
+        any(s == STATUS_PASS for s in statuses) and any(s == STATUS_PENDING for s in statuses)
+    ):
+        return False, STATUS_PARTIAL
+    return False, STATUS_PENDING
+
+
+def windows_overlap(windows: Sequence[tuple[float, float]]) -> bool:
+    """True when at least two send/receive intervals all overlapped simultaneously."""
+    if len(windows) < 2:
+        return False
+    return max(start for start, _ in windows) < min(end for _, end in windows)
+
+
 def write_driver_evidence(
     *,
     run_dir: Path,
@@ -133,11 +160,15 @@ def write_driver_evidence(
     outcome: Outcome,
     passed: bool,
 ) -> int:
-    """Validate records, write the leak-scanned evidence bundle, and return the process exit code."""
+    """Validate records, write the leak-scanned evidence bundle, and return the exit code."""
     problems = validate_records(records)
     if problems:
         print("error: " + "; ".join(problems), file=sys.stderr)
         return 2
+    agg_passed, agg_status = aggregate_status(records)
+    final_passed = bool(passed and agg_passed)
+    if not final_passed and agg_status == STATUS_PASS:
+        agg_status = STATUS_FAIL
     files = {
         md_name: render_markdown(records, title=title),
         json_name: render_json(records, extra_json),
@@ -152,19 +183,17 @@ def write_driver_evidence(
         json.dumps(
             {
                 "run_id": run_id,
-                "passed": passed,
-                "status": records[0].status,
+                "passed": final_passed,
+                "status": agg_status,
                 "checks": len(outcome.checks),
                 **{k: v for k, v in extra_json.items() if k in ("operation_id", "winner")},
             }
         )
     )
-    return 0 if passed else 1
+    return 0 if final_passed else 1
 
 
-def prepare_driver_run(
-    settings: Settings, run_id: str, filenames: tuple[str, ...]
-) -> Path:
+def prepare_driver_run(settings: Settings, run_id: str, filenames: tuple[str, ...]) -> Path:
     """Create the run directory before any live call."""
     return prepare_run_dir(settings.evidence_root / run_id, filenames)
 
@@ -172,10 +201,12 @@ def prepare_driver_run(
 __all__ = [
     "ConfigError",
     "EvidenceError",
+    "aggregate_status",
     "book_slot_for_setup",
     "load_driver_settings",
     "prepare_driver_run",
     "scheduled_time_for_slot",
     "slot_id_for_local",
+    "windows_overlap",
     "write_driver_evidence",
 ]
