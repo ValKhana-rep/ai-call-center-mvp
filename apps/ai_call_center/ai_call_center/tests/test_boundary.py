@@ -746,7 +746,11 @@ class TestRouteAliases(BoundaryTestCase):
 			[upstream_guard.DOCTYPE_CONTROLLERS["ERPNext CRM Settings"]],
 		)
 		self.assertEqual(
-			hooks.doc_events["User Invitation"], {"before_insert": upstream_guard.USER_INVITATION_GUARD}
+			hooks.doc_events["User Invitation"],
+			{
+				"before_insert": upstream_guard.USER_INVITATION_GUARD,
+				"validate": upstream_guard.USER_INVITATION_GUARD,
+			},
 		)
 		# The upload guard's table (upload_guard.UPLOAD_FILE_GUARDS) names exactly the setup wizard and upstream guards,
 		# native and wrapper paths alike, with the role each override enforces: Administrator for the setup wizard,

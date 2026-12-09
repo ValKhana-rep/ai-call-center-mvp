@@ -177,6 +177,7 @@ class TestApprovedRevision(KBTestCase):
 				"Appointment": ["ai_call_center.booking_guard.GuardedAppointment"],
 				"HD Article": ["ai_call_center.kb_approval.AIApprovedHDArticle"],
 				"FCRM Settings": ["ai_call_center.upstream_guard.GuardedFCRMSettings"],
+				"ERPNext CRM Settings": ["ai_call_center.upstream_guard.GuardedERPNextCRMSettings"],
 			},
 		)
 		self.assertIsInstance(frappe.get_doc(ARTICLE, SEEDED_PUBLISHED[0]), kb_approval.AIApprovedHDArticle)

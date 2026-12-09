@@ -120,6 +120,18 @@ override_whitelisted_methods = {
 	"crm.integrations.api.get_contact_lead_or_deal_from_number": (
 		"ai_call_center.upstream_guard.crm_get_contact_lead_or_deal_from_number"
 	),
+	"crm.integrations.twilio.api.get_contact_by_phone_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
+	),
+	"crm.integrations.exotel.handler.get_contact_by_phone_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
+	),
+	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_contact_by_phone_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
+	),
+	"crm.api.whatsapp.get_contact_lead_or_deal_from_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_lead_or_deal_from_number"
+	),
 	"frappe.desk.doctype.sidebar.sidebar.reset_app_sidebar": "ai_call_center.upstream_guard.reset_app_sidebar",
 	"frappe.desk.doctype.sidebar.sidebar.unmark_as_standard": (
 		"ai_call_center.upstream_guard.sidebar_unmark_as_standard"
@@ -294,8 +306,11 @@ doc_events = {
 		"before_rename": "ai_call_center.call_guard.guard_call_log_write",
 	},
 	# X-11b F-5 (docs/12 §1.11): an Agent Manager may not mint an Agent Manager or System Manager by invitation (Helpdesk
-	# allowed_roles). Refused unless System Manager. Frappe core User Invitation has no such check.
-	"User Invitation": {"before_insert": "ai_call_center.upstream_guard.guard_user_invitation"},
+	# allowed_roles), on insert or on a subsequent edit. Refused unless System Manager.
+	"User Invitation": {
+		"before_insert": "ai_call_center.upstream_guard.guard_user_invitation",
+		"validate": "ai_call_center.upstream_guard.guard_user_invitation",
+	},
 	# X-03: Frappe's Version stores User.api_key (a plain Data field) in plaintext on every change; the
 	# guard masks it before the row is inserted (version_guard.py). Only ONE "Version" key may exist here.
 	"Version": {"before_insert": "ai_call_center.version_guard.mask_user_version"},

@@ -156,8 +156,8 @@
       "seconds": 111
     },
     "ai_call_center.tests.test_upstream_method_guard": {
-      "tests": 12,
-      "seconds": 60
+      "tests": 15,
+      "seconds": 75
     },
     "ai_call_center.tests.test_x03_version_mask": {
       "tests": 9,

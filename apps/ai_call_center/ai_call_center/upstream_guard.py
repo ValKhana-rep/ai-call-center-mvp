@@ -195,10 +195,16 @@ class GuardedERPNextCRMSettings(crm_erpnext_crm_settings.ERPNextCRMSettings):
 
 def _require(doctype: str, ptype: str, doc: str | None = None) -> None:
 	"""Refuse unless the session user holds ``ptype`` on ``doctype`` (and on ``doc``, when named). The doctype-level
-	check runs first, so a caller without the role is refused before any document is loaded (no existence oracle)."""
+	check runs first, so a caller without the role is refused before any document is loaded (no existence oracle).
+	A missing ``doc`` raises the same ``PermissionError`` as an unreadable one, so existence cannot be probed."""
 	frappe.has_permission(doctype, ptype=ptype, throw=True)
 	if doc:
-		frappe.has_permission(doctype, ptype=ptype, doc=doc, throw=True)
+		try:
+			permitted = bool(frappe.has_permission(doctype, ptype=ptype, doc=doc))
+		except frappe.DoesNotExistError:
+			permitted = False
+		if not permitted:
+			frappe.throw(f"Not permitted to {ptype} {doctype}.", frappe.PermissionError)
 
 
 def check_prefill_quotation_items(crm_deal: str | None = None, **_: Any) -> None:
@@ -210,7 +216,8 @@ def check_get_call_log(name: str | None = None, **_: Any) -> None:
 
 
 def check_get_contact_by_phone_number(**_: Any) -> None:
-	_require("Contact", "read")
+	if not _holds(SALES_USER, SALES_MANAGER, SYSTEM_MANAGER):
+		_refuse("This lookup is available only to Sales User, Sales Manager and System Manager.")
 
 
 def check_create_call_log(**_: Any) -> None:
@@ -260,6 +267,8 @@ def filter_crm_contact(result: Any, phone_number: Any = None, **_: Any) -> Any:
 		permitted = _can_read("CRM Lead", result.get("lead"))
 	elif result.get("name"):
 		permitted = _can_read("Contact", result.get("name"))
+	elif result.get("deal"):
+		permitted = _can_read("CRM Deal", result.get("deal"))
 	else:
 		return result  # the native's not-found shape: it names no record
 	if not permitted:
@@ -270,10 +279,23 @@ def filter_crm_contact(result: Any, phone_number: Any = None, **_: Any) -> Any:
 
 
 def filter_crm_contact_or_deal(result: Any, **_: Any) -> Any:
+	if not isinstance(result, (tuple, list)) or len(result) != 2:
+		return None, None
 	docname, doctype = result  # the native returns (name, doctype), or (None, None) when nothing matched
 	if docname and doctype and not _can_read(doctype, docname):
 		return None, None
 	return result
+
+
+def filter_telephony_contact(result: Any, **_: Any) -> Any:
+	"""Filter ``telephony.api.get_contact_by_phone_number`` per record; an unreadable Contact is hidden."""
+	if not result:
+		return result
+	if isinstance(result, list):
+		return [row for row in result if isinstance(row, dict) and _can_read("Contact", row.get("name"))]
+	if isinstance(result, dict):
+		return result if _can_read("Contact", result.get("name")) else None
+	return None
 
 
 crm_get_contact_by_phone_number = guard_native(
@@ -304,6 +326,7 @@ get_contact_by_phone_number = guard_native(
 	"get_contact_by_phone_number",
 	telephony_api.get_contact_by_phone_number,
 	check_get_contact_by_phone_number,
+	after=filter_telephony_contact,
 )
 create_call_log = guard_native("create_call_log", telephony_api.create_call_log, check_create_call_log)
 crm_create_email_account = guard_native(
@@ -344,6 +367,15 @@ GUARDED_UPSTREAM_CALLS = {
 	f"{HELPDESK_EMAIL_API}.create_email_account": f"{OWNER}.helpdesk_create_email_account",
 	f"{CRM_INTEGRATIONS_API}.get_contact_by_phone_number": f"{OWNER}.crm_get_contact_by_phone_number",
 	f"{CRM_INTEGRATIONS_API}.get_contact_lead_or_deal_from_number": (
+		f"{OWNER}.crm_get_contact_lead_or_deal_from_number"
+	),
+	# Re-export aliases of the CRM phone lookups above (B2: override_whitelisted_methods matches exact dotted names).
+	"crm.integrations.twilio.api.get_contact_by_phone_number": f"{OWNER}.crm_get_contact_by_phone_number",
+	"crm.integrations.exotel.handler.get_contact_by_phone_number": f"{OWNER}.crm_get_contact_by_phone_number",
+	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_contact_by_phone_number": (
+		f"{OWNER}.crm_get_contact_by_phone_number"
+	),
+	"crm.api.whatsapp.get_contact_lead_or_deal_from_number": (
 		f"{OWNER}.crm_get_contact_lead_or_deal_from_number"
 	),
 	f"{FRAPPE_SIDEBAR}.reset_app_sidebar": f"{OWNER}.reset_app_sidebar",
