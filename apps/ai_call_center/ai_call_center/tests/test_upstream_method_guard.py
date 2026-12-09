@@ -35,6 +35,7 @@ from crm.fcrm.doctype.fcrm_settings import fcrm_settings as crm_fcrm_settings
 from crm.integrations import api as crm_integrations_api
 from frappe.desk.doctype.dock import dock as frappe_dock
 from frappe.desk.doctype.sidebar import sidebar as frappe_sidebar
+from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
 
 from ai_call_center import boundary, hooks, upload_guard, upstream_guard
@@ -440,6 +441,8 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 			doc.append("roles", {"role": "System Manager"})
 			with self.assertRaises(frappe.PermissionError):
 				doc.save()
+		# Release the FOR UPDATE row lock acquired by the failed local saves before the HTTP request runs.
+		frappe.db.rollback()
 		# And via frappe.client.save over HTTP as Agent Manager:
 		payload = frappe.get_doc("User Invitation", inserted.name).as_dict()
 		payload["roles"].append({"role": "Agent Manager"})
@@ -513,6 +516,83 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		with as_user(agent_manager.user), patch("frappe.sendmail"):
 			doc = frappe.get_doc("User Invitation", inv.name)
 			self.assertTrue(doc.cancel_invite())
+		frappe.db.commit()
+		self.assertEqual(frappe.db.get_value("User Invitation", inv.name, "status"), "Cancelled")
+
+	def test_agent_manager_cannot_tamper_with_key_or_reopen_privileged_invitation(self) -> None:
+		"""F-5: on an existing privileged invitation, Agent Manager cannot overwrite key or reopen Cancelled -> Pending
+		via REST or frappe.client.save."""
+		system = self.residue.user("x11btams", ["System Manager"])
+		agent_manager = self.residue.user("x11btamam", ["Agent Manager"])
+		email = f"x11b-tam-{uuid.uuid4().hex[:8]}@example.test"
+		self.addCleanup(lambda: (frappe.db.delete("User Invitation", {"email": email}), frappe.db.commit()))
+		with as_user(system.user), patch("frappe.sendmail"):
+			inv = frappe.get_doc(
+				{
+					"doctype": "User Invitation",
+					"email": email,
+					"roles": [{"role": "Agent Manager"}],
+					"app_name": "helpdesk",
+					"redirect_to_path": "/helpdesk",
+				}
+			).insert()
+			inv.send_invitation_mail()
+		frappe.db.commit()
+		original_key = frappe.db.get_value("User Invitation", inv.name, "key")
+		fake_key_hash = frappe.utils.sha256_hash("attacker-known-key")
+
+		# REST PUT and frappe.client.save setting key on a Pending privileged invitation -> 403.
+		frappe.db.rollback()
+		r_put_key = http(
+			"PUT",
+			f"/api/resource/User Invitation/{inv.name}",
+			headers={**agent_manager.auth, **ACCEPT},
+			json_body={"key": fake_key_hash},
+		)
+		self.assertEqual(r_put_key.status, 403, r_put_key.body)
+		self.assertEqual(error_type(r_put_key.body), "PermissionError", r_put_key.body)
+
+		payload = frappe.get_doc("User Invitation", inv.name).as_dict()
+		payload["key"] = fake_key_hash
+		frappe.db.rollback()
+		r_save_key = http(
+			"POST",
+			"/api/method/frappe.client.save",
+			headers={**agent_manager.auth, **ACCEPT},
+			data={"doc": json.dumps(payload, default=str)},
+		)
+		self.assertEqual(r_save_key.status, 403, r_save_key.body)
+		self.assertEqual(error_type(r_save_key.body), "PermissionError", r_save_key.body)
+		self.assertEqual(frappe.db.get_value("User Invitation", inv.name, "key"), original_key)
+
+		# Agent Manager cancel_invite still succeeds; reopening Cancelled -> Pending is refused.
+		with as_user(agent_manager.user), patch("frappe.sendmail"):
+			doc = frappe.get_doc("User Invitation", inv.name)
+			self.assertTrue(doc.cancel_invite())
+		frappe.db.commit()
+		self.assertEqual(frappe.db.get_value("User Invitation", inv.name, "status"), "Cancelled")
+
+		frappe.db.rollback()
+		r_put_reopen = http(
+			"PUT",
+			f"/api/resource/User Invitation/{inv.name}",
+			headers={**agent_manager.auth, **ACCEPT},
+			json_body={"status": "Pending"},
+		)
+		self.assertEqual(r_put_reopen.status, 403, r_put_reopen.body)
+		self.assertEqual(error_type(r_put_reopen.body), "PermissionError", r_put_reopen.body)
+
+		reopen_payload = frappe.get_doc("User Invitation", inv.name).as_dict()
+		reopen_payload["status"] = "Pending"
+		frappe.db.rollback()
+		r_save_reopen = http(
+			"POST",
+			"/api/method/frappe.client.save",
+			headers={**agent_manager.auth, **ACCEPT},
+			data={"doc": json.dumps(reopen_payload, default=str)},
+		)
+		self.assertEqual(r_save_reopen.status, 403, r_save_reopen.body)
+		self.assertEqual(error_type(r_save_reopen.body), "PermissionError", r_save_reopen.body)
 		self.assertEqual(frappe.db.get_value("User Invitation", inv.name, "status"), "Cancelled")
 
 	def test_telephony_phone_lookup_refuses_non_sales_and_filters_per_record(self) -> None:
@@ -546,10 +626,18 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		hidden_phone = "5550100222"
 		miss_phone = "5550100999"
 		c_ok = frappe.get_doc(
-			{"doctype": "Contact", "first_name": f"X11B-{uuid.uuid4().hex[:8]}", "phone": ok_phone}
+			{
+				"doctype": "Contact",
+				"first_name": f"X11B-{uuid.uuid4().hex[:8]}",
+				"phone_nos": [{"phone": ok_phone, "is_primary_phone": 1}],
+			}
 		).insert(ignore_permissions=True)
 		c_hidden = frappe.get_doc(
-			{"doctype": "Contact", "first_name": f"X11B-{uuid.uuid4().hex[:8]}", "phone": hidden_phone}
+			{
+				"doctype": "Contact",
+				"first_name": f"X11B-{uuid.uuid4().hex[:8]}",
+				"phone_nos": [{"phone": hidden_phone, "is_primary_phone": 1}],
+			}
 		).insert(ignore_permissions=True)
 		perm = frappe.get_doc(
 			{
@@ -568,6 +656,13 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 
 		self.addCleanup(_cleanup_contacts)
 		frappe.db.commit()
+
+		# Pin that the native lookup finds both fixtures (so the hidden-match refusal is not vacuous).
+		with as_user("Administrator"):
+			self.assertEqual(telephony_api.get_contact_by_phone_number(ok_phone).get("name"), c_ok.name)
+			self.assertEqual(
+				telephony_api.get_contact_by_phone_number(hidden_phone).get("name"), c_hidden.name
+			)
 
 		for method, path, kwargs in routes("telephony.api.get_contact_by_phone_number", {"phone_number": ok_phone}):
 			r_ok = http(method, path, headers={**sales.auth, **ACCEPT}, **kwargs)
@@ -716,6 +811,19 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			native_to_wrapper[id(fn)] = (fn, wrapper)
 		installed_apps = set(frappe.get_installed_apps())
 		walk_apps = installed_apps & {"crm", "telephony", "helpdesk", "frappe", "erpnext"}
+
+		def _skip_module(mod_name: str) -> bool:
+			parts = mod_name.split(".")
+			if (
+				"patches" in parts
+				or mod_name == "helpdesk.test_utils"
+				or mod_name.startswith("helpdesk.test_utils.")
+			):
+				return True
+			if any(part == "tests" or part.startswith("test_") for part in parts):
+				return True
+			return ".tests." in mod_name or ".test_" in mod_name
+
 		for app in sorted(walk_apps):
 			try:
 				pkg = importlib.import_module(app)
@@ -727,8 +835,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			for _importer, mod_name, _ispkg in pkgutil.walk_packages(
 				pkg_path, prefix=f"{app}.", onerror=lambda _name: None
 			):
-				parts = mod_name.split(".")
-				if "tests" in parts or "patches" in parts:
+				if _skip_module(mod_name):
 					continue
 				try:
 					importlib.import_module(mod_name)
@@ -738,7 +845,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			if not isinstance(mod, ModuleType):
 				continue
 			parts = mod_name.split(".")
-			if parts[0] not in installed_apps or "tests" in parts or "patches" in parts:
+			if parts[0] not in installed_apps or _skip_module(mod_name):
 				continue
 			for attr, val in list(vars(mod).items()):
 				entry = native_to_wrapper.get(id(val))
@@ -805,17 +912,33 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			{"doctype": "CRM Deal", **({"status": deal_status[0]} if deal_status else {})}
 		).insert(ignore_permissions=True)
 		self.addCleanup(frappe.delete_doc, "CRM Deal", deal.name, ignore_permissions=True, force=True)
+		hidden_deal = frappe.get_doc(
+			{"doctype": "CRM Deal", **({"status": deal_status[0]} if deal_status else {})}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "CRM Deal", hidden_deal.name, ignore_permissions=True, force=True)
+		perm_deal = frappe.get_doc(
+			{
+				"doctype": "User Permission",
+				"user": sales.user,
+				"allow": "CRM Deal",
+				"for_value": deal.name,
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(
+			frappe.delete_doc, "User Permission", perm_deal.name, ignore_permissions=True, force=True
+		)
 
 		# What the native returns when nothing matches: the reference a refusal must be indistinguishable from.
 		with patch.object(crm_integrations_api, "get_contact", lambda phone, *a, **k: {"mobile_no": phone}):
 			expected_not_found = crm_integrations_api.get_contact_by_phone_number(PHONE)
 			expected_pair_not_found = crm_integrations_api.get_contact_lead_or_deal_from_number(PHONE)
 
-		# Pin the expected branch: Sales User has Contact, CRM Lead and CRM Deal read.
+		# Pin the expected branch: Sales User can read Contact, CRM Lead and deal, and cannot read hidden_deal.
 		with as_user(sales.user):
 			self.assertTrue(frappe.has_permission("Contact", ptype="read", doc=contact.name))
 			self.assertTrue(frappe.has_permission("CRM Lead", ptype="read", doc=lead.name))
 			self.assertTrue(frappe.has_permission("CRM Deal", ptype="read", doc=deal.name))
+			self.assertFalse(frappe.has_permission("CRM Deal", ptype="read", doc=hidden_deal.name))
 
 		# 1. Readable Contact with unreadable Deal: Deal is stripped from the contact dict; pair is (contact, "Contact").
 		record_bad_deal = {
@@ -823,7 +946,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			"full_name": "X11B",
 			"mobile_no": PHONE,
 			"matched_phone": PHONE,
-			"deal": "X11B-NO-SUCH-DEAL",
+			"deal": hidden_deal.name,
 		}
 		with patch.object(crm_integrations_api, "get_contact", lambda *a, **k: dict(record_bad_deal)):
 			with as_user(sales.user):

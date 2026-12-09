@@ -29,10 +29,10 @@ X-11b (this module, docs/12 §1.11, assessment ``X11-ASSESSMENT-2026-12-08``):
   ``boundary.trusted_write`` and is refused for the AI principals by ``call_guard``, so it is unaffected.
 * User Invitation (Frappe core ``invite_by_email`` with Helpdesk's ``allowed_roles``, which lets Agent Manager invite
   Agent Manager): ``before_insert`` and ``validate`` hooks (:func:`guard_user_invitation`, hooks.py ``doc_events``)
-  refuse an invitation that grants Agent Manager or System Manager on insert, or newly adds either role on save
-  compared with ``doc.get_doc_before_save()``, unless the session is System Manager (F-5). Unchanged role sets pass
-  for any session so Guest ``accept_invitation`` and Agent Manager ``cancel_invite`` on a System-Manager-issued
-  privileged invitation succeed.
+  refuse an invitation that grants Agent Manager or System Manager on insert unless the session is System Manager (F-5).
+  On an existing invitation that carries either privileged role before or after, non-System-Manager sessions are
+  restricted to the exact ``Pending -> Cancelled`` (``cancel_invite``) or ``Pending -> Accepted`` (``accept``)
+  transitions with no other field changes.
 
 X-11b addendum (assessment items A22, A12, A14):
 
@@ -344,6 +344,8 @@ def crm_get_contact_lead_or_deal_from_number(number: str) -> tuple[str, str] | t
 			docname = contact.get("deal")
 		return docname, doctype
 	return None, None
+
+
 reset_app_sidebar = guard_native("reset_app_sidebar", frappe_sidebar.reset_app_sidebar, check_workspace_manager)
 sidebar_unmark_as_standard = guard_native(
 	"sidebar_unmark_as_standard", frappe_sidebar.unmark_as_standard, check_workspace_manager
@@ -372,24 +374,63 @@ helpdesk_create_email_account = guard_native(
 
 # Frappe `doc_events` before_insert and validate on User Invitation (hooks.py): the roles an invitation may not grant
 # unless the session is System Manager. Helpdesk lets Agent Manager invite Agent Manager (its allowed_roles), which
-# mints an approver; the guard keeps the rest of Helpdesk's allowed roles open to Agent Manager. On validate (updates),
-# only newly added privileged roles compared with `doc.get_doc_before_save()` are refused, so unchanged role sets pass
-# for any session (e.g. Guest `accept_invitation` and Agent Manager `cancel_invite` on an SM-issued invitation).
+# mints an approver; the guard keeps the rest of Helpdesk's allowed roles open to Agent Manager. On an existing
+# invitation that carries a privileged role (before or after), non-System-Manager sessions may only perform the exact
+# Pending -> Cancelled (`cancel_invite`) or Pending -> Accepted (`accept`) transitions with no other field changes.
 PRIVILEGED_INVITE_ROLES = frozenset({AGENT_MANAGER, SYSTEM_MANAGER})
+
+
+def _invitation_roles(target: Any) -> list[str]:
+	return sorted((row.get("role") or "") for row in (target.get("roles") or []))
+
+
+def _table_rows_equal(doc: Any, before: Any, fieldname: str) -> bool:
+	if fieldname == "roles":
+		return _invitation_roles(doc) == _invitation_roles(before)
+	curr = [r.as_dict() if hasattr(r, "as_dict") else r for r in (doc.get(fieldname) or [])]
+	prev = [r.as_dict() if hasattr(r, "as_dict") else r for r in (before.get(fieldname) or [])]
+	return curr == prev
 
 
 def guard_user_invitation(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
 	granted = {row.get("role") for row in doc.get("roles") or []}
 	if method == "before_insert" or doc.is_new():
-		added = granted
-	else:
-		before = doc.get_doc_before_save()
-		previous = {row.get("role") for row in (before.get("roles") if before else None) or []}
-		added = granted - previous
-	if added & PRIVILEGED_INVITE_ROLES and not _holds(SYSTEM_MANAGER):
-		raise frappe.PermissionError(
-			"Only System Manager can invite a user with the Agent Manager or System Manager role."
-		)
+		if granted & PRIVILEGED_INVITE_ROLES and not _holds(SYSTEM_MANAGER):
+			raise frappe.PermissionError(
+				"Only System Manager can invite a user with the Agent Manager or System Manager role."
+			)
+		return
+	before = doc.get_doc_before_save()
+	previous = {row.get("role") for row in (before.get("roles") if before else None) or []}
+	if not ((granted | previous) & PRIVILEGED_INVITE_ROLES) or _holds(SYSTEM_MANAGER):
+		return
+	if before is None:
+		raise frappe.PermissionError("Only System Manager can modify a privileged User Invitation.")
+	for df in doc.meta.fields:
+		if df.fieldtype in frappe.model.table_fields and not _table_rows_equal(doc, before, df.fieldname):
+			raise frappe.PermissionError("Only System Manager can modify a privileged User Invitation.")
+	changed = {
+		df.fieldname
+		for df in doc.meta.fields
+		if df.fieldtype not in frappe.model.NO_VALUE_FIELDS
+		and df.fieldtype not in frappe.model.table_fields
+		and doc.has_value_changed(df.fieldname)
+	}
+	if doc.has_value_changed("docstatus"):
+		changed.add("docstatus")
+	prev_status = before.get("status")
+	curr_status = doc.get("status")
+	is_cancel = prev_status == "Pending" and curr_status == "Cancelled" and changed == {"status"}
+	is_accept = (
+		prev_status == "Pending"
+		and curr_status == "Accepted"
+		and bool(doc.get("accepted_at"))
+		and doc.get("user") == before.get("email")
+		and not doc.get("key")
+		and changed <= {"status", "accepted_at", "user", "key"}
+	)
+	if not (is_cancel or is_accept):
+		raise frappe.PermissionError("Only System Manager can modify a privileged User Invitation.")
 
 
 # Upstream module functions guarded by name and zero-argument (hooks.py `override_whitelisted_methods` lists these, with
@@ -442,5 +483,5 @@ DOCTYPE_METHOD_GUARDS = frozenset(
 	}
 )
 
-# The User Invitation before_insert guard (hooks.py `doc_events`); a hook, not a whitelisted method.
+# The User Invitation before_insert and validate guard (hooks.py `doc_events`); a hook, not a whitelisted method.
 USER_INVITATION_GUARD = f"{OWNER}.guard_user_invitation"
