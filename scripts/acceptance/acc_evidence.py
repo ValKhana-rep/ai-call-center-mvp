@@ -48,7 +48,8 @@ _TOKEN_SHAPES = (
     re.compile(r"token\s+[A-Za-z0-9]{8,}:[A-Za-z0-9]{8,}"),
     re.compile(r"Authorization\s*:", re.IGNORECASE),
     re.compile(r"\b(?:confirmation_token|verification_token|session_token|approval_id)\b"),
-    re.compile(r"\bAPMT-(?!<redacted>)[A-Za-z0-9 ]+-\d{4}\b"),
+    # Any unmasked Appointment name: the customer part may hold spaces, hyphens or punctuation.
+    re.compile(r"APMT-(?!<redacted>-\d{4})[^\r\n]{1,200}?-\d{4}"),
     # A one-time verification code written next to its field name (a 6-digit value).
     re.compile(r"\b(?:verification_token|verification_code)\W{1,12}\d{6}\b"),
 )

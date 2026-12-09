@@ -129,7 +129,9 @@ class FakeSite:
         query = dict(urllib.parse.parse_qsl(url.query))
         raw = request.data
         body: dict[str, Any] = json.loads(raw) if isinstance(raw, bytes) else {}
-        native_path = path.startswith("/api/resource/") or "frappe.client" in path
+        native_path = (
+            path.startswith(("/api/resource/", "/api/v2/document/")) or "frappe.client" in path
+        )
         if principal == "receptionist" and native_path:
             if self.native_status is not None:
                 return self.native_status, "{}"
@@ -141,6 +143,16 @@ class FakeSite:
             return self._ai(path.removeprefix(API), request, principal, {**query, **body})
         if path.startswith("/api/method/frappe.client."):
             return self._native(path.rsplit(".", 1)[-1], principal, query)
+        if path == "/api/v2/document/AI%20Session":
+            # ``frappe/api/v2.py`` ``document_list``: ``{data, has_next_page}``.
+            if principal != "readback" or "AI Session" in self.fail_reads:
+                return 403, json.dumps({"exc_type": "PermissionError"})
+            assert query == {
+                "fields": '["name", "creation"]',
+                "order_by": "creation desc, name desc",
+                "limit": "5",
+            }, query
+            return 200, json.dumps({"data": self.newest_sessions(), "has_next_page": False})
         return 404, json.dumps({"exc_type": "DoesNotExistError"})
 
     # -- AI methods ---------------------------------------------------------------------------
@@ -187,6 +199,8 @@ class FakeSite:
         token = self._next("session") + "-" + "s" * 24
         self.sessions[token] = {
             "id": session_id,
+            "creation": f"{self._tick()}.123456",
+            "ref": params.get("external_session_ref"),
             "verified": False,
             "state": "active",
             "ended_at": None,
@@ -354,7 +368,8 @@ class FakeSite:
                 modified=self._tick(),
             )
         appointment_id = f"APMT-Jordan Lee-{self.seq:04d}"
-        event_id = self._next("EV")
+        self.seq += 1
+        event_id = f"EV{self.seq:05d}"
         slot = str(params["slot_id"]).split("-")
         starts = f"{slot[1][:4]}-{slot[1][4:6]}-{slot[1][6:]} {slot[2][:2]}:{slot[2][2:]}:00"
         self.events[event_id] = {
@@ -438,6 +453,10 @@ class FakeSite:
                 return 200, json.dumps({"message": {}})
             return 200, json.dumps({"message": {f: record.get(f) for f in fields}})
         return 404, "{}"
+
+    def newest_sessions(self) -> list[dict[str, str]]:
+        rows = [{"name": s["id"], "creation": s["creation"]} for s in self.sessions.values()]
+        return sorted(rows, key=lambda r: (r["creation"], r["name"]), reverse=True)[:5]
 
     def _table(self, doctype: str) -> dict[str, dict[str, Any]]:
         return {

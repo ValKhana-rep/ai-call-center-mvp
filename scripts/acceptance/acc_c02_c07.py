@@ -29,7 +29,8 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from acc_client import AcceptanceClient, ContractError, Transport, new_key
+from acc_booking_config import SOURCE_NONE, SettingsUnavailable, read_booking_config
+from acc_client import AcceptanceClient, Transport, new_key
 from acc_config import ConfigError, Settings, require_synthetic_contact, validate_run_id
 from acc_docker import DockerRefused, Runner, default_runner, require_demo_site
 from acc_envelope import Envelope, mask_appointment_name
@@ -56,6 +57,8 @@ from acc_gate_a import (
     aggregate_status,
     load_driver_settings,
     prepare_driver_run,
+    record_crash,
+    run_then_write,
     scheduled_time_for_slot,
     slot_id_for_local,
     windows_overlap,
@@ -82,6 +85,7 @@ class ConcurrencyOutcome(Outcome):
     request_windows: list[tuple[float, float]] = field(default_factory=list)
     summaries: list[str] = field(default_factory=list)
     counts_summary: str = ""
+    settings_source: str = SOURCE_NONE
 
 
 def plan_lines(contact_ref: str, local_date: str, time_hhmm: str, concurrency: int) -> list[str]:
@@ -123,18 +127,19 @@ def run_concurrency_race(
     time_hhmm: str,
     concurrency: int,
     run_id: str,
+    runner: Runner | None = None,
+    outcome: ConcurrencyOutcome | None = None,
 ) -> ConcurrencyOutcome:
     """Execute N parallel booking attempts for the same slot."""
-    outcome = ConcurrencyOutcome(
+    outcome = outcome or ConcurrencyOutcome(
         slot_id=slot_id_for_local(local_date, time_hhmm),
         time_hhmm=time_hhmm,
         concurrency=concurrency,
     )
     try:
-        _flow(client, settings, outcome, contact_ref, run_id)
-    except (RuntimeError, ValueError) as exc:
-        detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-        outcome.check("run completed without a read failure", False, detail)
+        _flow(client, settings, outcome, contact_ref, run_id, runner)
+    except Exception as exc:
+        record_crash(outcome, exc)
     return outcome
 
 
@@ -144,21 +149,20 @@ def _flow(
     outcome: ConcurrencyOutcome,
     contact_ref: str,
     run_id: str,
+    runner: Runner | None,
 ) -> None:
     trusted = settings.credential("trusted_runtime")
     receptionist = settings.credential("receptionist")
     readback = settings.credential("readback")
 
-    booking_cfg = row(
-        client,
-        readback,
-        "Appointment Booking Settings",
-        "Appointment Booking Settings",
-        ("enable_scheduling", "number_of_agents", "appointment_duration"),
-    )
-    if booking_cfg is None:
-        outcome.check("Appointment Booking Settings readable", False, "settings read returned None")
+    try:
+        config = read_booking_config(client, readback, settings, runner)
+    except SettingsUnavailable as exc:
+        outcome.indeterminate_reason = f"INDETERMINATE: {exc}"
+        outcome.check("Appointment Booking Settings readable", False, outcome.indeterminate_reason)
         return
+    outcome.settings_source = config.source
+    booking_cfg = config.settings
     raw_agents = booking_cfg.get("number_of_agents")
     if raw_agents is None or raw_agents == "":
         outcome.pool_capacity = None
@@ -240,6 +244,9 @@ def _flow(
             params={"slot_id": outcome.slot_id, "confirmation_token": tok},
         )
         t_recv = time.perf_counter()
+        outcome.note_created(
+            env.data.get("appointment_id"), env.data.get("calendar_event_id"), outcome.slot_id
+        )
         return env, t_send, t_recv
 
     with ThreadPoolExecutor(max_workers=len(prepared)) as pool:
@@ -371,7 +378,7 @@ def build_records(
         "Product-host scripted concurrency race against synthetic demo seed (C-07 covered by "
         f"this combined {time_label} run at pool capacity 1); client barriers and send/receive "
         "timestamps show client-side request window overlap only and cannot prove server-side "
-        "execution overlap"
+        f"execution overlap; booking settings source: {outcome.settings_source}"
     )
     records = []
     for elem, req in (
@@ -384,7 +391,7 @@ def build_records(
     ):
         elem_status = status
         elem_missing = missing
-        if outcome.indeterminate_reason:
+        if outcome.indeterminate_reason or outcome.crash:
             pass
         elif elem == "C-07" and outcome.pool_capacity != 1:
             elem_status = STATUS_PARTIAL
@@ -470,8 +477,49 @@ def main(
         return 2
 
     client = AcceptanceClient(settings.base_url, transport=transport)
-    try:
-        outcome = run_concurrency_race(
+    outcome = ConcurrencyOutcome(
+        slot_id=slot_id_for_local(args.date, args.time),
+        time_hhmm=args.time,
+        concurrency=args.concurrency,
+    )
+
+    def _write() -> int:
+        revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
+        records = build_records(outcome, str(run_dir / "c02_c07.md"), revision)
+        agg_passed, agg_status = aggregate_status(records)
+        return write_driver_evidence(
+            run_dir=run_dir,
+            run_id=run_id,
+            title=f"C-02 / C-07 run {run_id}",
+            md_name="c02_c07.md",
+            json_name="c02_c07.records.json",
+            records=records,
+            extra_json={
+                "run_id": run_id,
+                "slot_id": outcome.slot_id,
+                "settings_source": outcome.settings_source,
+                "concurrency": outcome.concurrency,
+                "pool_capacity": outcome.pool_capacity,
+                "open_before": outcome.open_before,
+                "overlap_observed": outcome.overlap_observed,
+                "request_windows": [
+                    {"request": idx, "send": send, "recv": recv}
+                    for idx, (send, recv) in enumerate(outcome.request_windows)
+                ],
+                "winner": outcome.winner_appointment,
+                "operation_id": outcome.winner_operation,
+                "completed": outcome.completed,
+                "status": agg_status,
+                "checks": [c.__dict__ for c in outcome.checks],
+            },
+            settings=settings,
+            outcome=outcome,
+            passed=bool(outcome.passed and agg_passed),
+        )
+
+    return run_then_write(
+        outcome,
+        lambda: run_concurrency_race(
             client,
             settings,
             contact_ref=contact,
@@ -479,41 +527,10 @@ def main(
             time_hhmm=args.time,
             concurrency=args.concurrency,
             run_id=run_id,
-        )
-    except (RuntimeError, ValueError, ContractError) as exc:
-        print(f"error: run stopped on a read failure: {exc}", file=sys.stderr)
-        return 1
-
-    revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
-    records = build_records(outcome, str(run_dir / "c02_c07.md"), revision)
-    agg_passed, agg_status = aggregate_status(records)
-    return write_driver_evidence(
-        run_dir=run_dir,
-        run_id=run_id,
-        title=f"C-02 / C-07 run {run_id}",
-        md_name="c02_c07.md",
-        json_name="c02_c07.records.json",
-        records=records,
-        extra_json={
-            "run_id": run_id,
-            "slot_id": outcome.slot_id,
-            "concurrency": outcome.concurrency,
-            "pool_capacity": outcome.pool_capacity,
-            "open_before": outcome.open_before,
-            "overlap_observed": outcome.overlap_observed,
-            "request_windows": [
-                {"request": idx, "send": send, "recv": recv}
-                for idx, (send, recv) in enumerate(outcome.request_windows)
-            ],
-            "winner": outcome.winner_appointment,
-            "operation_id": outcome.winner_operation,
-            "completed": outcome.completed,
-            "status": agg_status,
-            "checks": [c.__dict__ for c in outcome.checks],
-        },
-        settings=settings,
-        outcome=outcome,
-        passed=bool(outcome.passed and agg_passed),
+            runner=runner or default_runner,
+            outcome=outcome,
+        ),
+        _write,
     )
 
 

@@ -28,13 +28,15 @@ with the site name validated. It never reads the whole site configuration.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from types import MappingProxyType
+from typing import Any, Protocol
 
 from acc_config import DOCKER_NAME_RE, Settings, validate_docker_name
 
@@ -42,6 +44,21 @@ PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
 COMMAND_TIMEOUT = 120.0
 DEMO_ASSERTION = "ai_call_center.seeding.assert_demo_site"
+# The only methods :func:`bench_read` runs. All are reads. The listing is ``frappe.get_list``, which
+# never saves user settings (``frappe.client.get_list`` does, via ``reportview.validate_args``).
+BENCH_LIST_METHOD = "frappe.get_list"
+BENCH_READ_METHODS = ("frappe.client.get", "frappe.client.get_single_value", BENCH_LIST_METHOD)
+# The one listing :func:`bench_read` runs, with exactly these arguments: the identifiers of the
+# newest AI Sessions. The same query is sent over HTTP (``/api/v2/document/AI%20Session``) to
+# compare the two answers.
+BINDING_LIST_KWARGS: Mapping[str, Any] = MappingProxyType(
+    {
+        "doctype": "AI Session",
+        "fields": ("name", "creation"),
+        "order_by": "creation desc, name desc",
+        "limit_page_length": 5,
+    }
+)
 RESTORE_ATTEMPTS = 3
 # A stop or pause that Docker accepted can take effect AFTER the script was interrupted. Every
 # ``docker stop`` the scripts issue carries this explicit, fixed grace (:func:`stop_argv`). Moby's
@@ -320,34 +337,69 @@ def restore_to_initial(
     return False, f"{last}; the restored state could not be confirmed stable"
 
 
-def require_demo_site(runner: Runner, settings: Settings) -> None:
+def backend_target(runner: Runner, settings: Settings) -> tuple[str, str]:
+    """``(container_id, site)`` of the validated, running backend service in the demo project."""
+    if not settings.backend_container:
+        raise DockerRefused("ACC_BACKEND_CONTAINER is required to run bench in the backend")
+    # ``bench --site all`` runs on every site (frappe/utils/bench_helper.py): one site only.
+    if settings.site.lower() == "all" or not DOCKER_NAME_RE.fullmatch(settings.site):
+        raise DockerRefused("ACC_SITE must name one concrete site")
+    identity = validate_container(
+        runner, settings.backend_container, settings.compose_project, settings.backend_service
+    )
+    return identity.container_id, settings.site
+
+
+def _bench_argv(container_id: str, site: str, method: str) -> list[str]:
+    return ["docker", "exec", "--", container_id, "bench", "--site", site, "execute", method]
+
+
+def _jsonable(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """A plain dict with tuples as lists (what ``json`` writes), to compare and to dump."""
+    return {k: list(v) if isinstance(v, tuple) else v for k, v in kwargs.items()}
+
+
+def bench_read(
+    runner: Runner, container_id: str, site: str, method: str, kwargs: Mapping[str, Any]
+) -> str:
+    """Run one allowlisted read with ``bench execute`` and return its stdout.
+
+    Frappe evaluates ``--kwargs`` as Python, so it is only ever ``json.dumps`` of a string-to-string
+    mapping (string literals in both languages), or of the one fixed listing mapping (strings, a
+    list of strings and an int: literals in both languages). Fixed argv, no shell, site config
+    never read.
+    """
+    if method not in BENCH_READ_METHODS:
+        raise DockerRefused("bench read method is not allowlisted")
+    if method == BENCH_LIST_METHOD:
+        if _jsonable(kwargs) != _jsonable(BINDING_LIST_KWARGS):
+            raise DockerRefused("bench listing arguments are not the fixed ones")
+    elif not all(isinstance(value, str) for value in kwargs.values()):
+        raise DockerRefused("bench read arguments must be strings")
+    # Dispatch the validated canonical value, never the caller's (5.0 == 5 would pass the check).
+    payload = _jsonable(BINDING_LIST_KWARGS) if method == BENCH_LIST_METHOD else _jsonable(kwargs)
+    argv = [*_bench_argv(container_id, site, method), "--kwargs", json.dumps(payload)]
+    code, out = runner(argv, COMMAND_TIMEOUT)
+    if code != 0:
+        raise DockerRefused(f"bench execute {method} failed (exit={code})")
+    return out
+
+
+def require_demo_site(runner: Runner, settings: Settings) -> tuple[str, str]:
     """Refuse unless the site's own config marks it as the allowlisted demo site.
 
     Runs before any credential is sent or any record is written. The backend container must be the
     ``backend`` service in the demo Compose project and running. The command is fixed and writes
-    nothing; its output is never recorded.
+    nothing; its output is never recorded. Returns the ``(container_id, site)`` it checked.
     """
     if not settings.backend_container:
         raise DockerRefused("ACC_BACKEND_CONTAINER is required to check the demo site marker")
-    identity = validate_container(
-        runner, settings.backend_container, settings.compose_project, settings.backend_service
-    )
-    site = validate_docker_name(settings.site, "ACC_SITE")
-    argv = [
-        "docker",
-        "exec",
-        "--",
-        identity.container_id,
-        "bench",
-        "--site",
-        site,
-        "execute",
-        DEMO_ASSERTION,
-    ]
-    code, _out = runner(argv, COMMAND_TIMEOUT)
+    container_id, site = backend_target(runner, settings)
+    code, _out = runner(_bench_argv(container_id, site, DEMO_ASSERTION), COMMAND_TIMEOUT)
     if code != 0:
         raise DockerRefused(
             "the site is not marked as the demo site: seeding.assert_demo_site refused "
             f"(exit={code}); expected ai_call_center_site_marker=demo and the site name in "
             "ai_call_center_reset_allowed_sites"
         )
+    return container_id, site

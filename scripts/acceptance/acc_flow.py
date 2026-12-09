@@ -14,12 +14,13 @@ call without one.
 from __future__ import annotations
 
 import datetime
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from acc_client import AcceptanceClient, new_key
 from acc_config import Credential, Settings
-from acc_envelope import Envelope
+from acc_envelope import Envelope, mask_appointment_name
 from acc_evidence import digest
 
 API = "ai_call_center.api."
@@ -40,6 +41,7 @@ DEFAULT_CONTACT = "jordan.lee@example.test"  # synthetic seed contact (docs/08 s
 EVENT_SUBJECT_LIKE = "Appointment with %"  # Event subject ERPNext writes (main test_book03_3_tools)
 
 MIN_HELD_LENGTH = 16
+EVENT_NAME_RE = re.compile(r"EV\d{5,}")  # frappe Event autoname "EV.#####"
 
 APPOINTMENT_FIELDS = (
     "modified",
@@ -79,6 +81,9 @@ class Outcome:
     notes: list[str] = field(default_factory=list)
     held: list[str] = field(default_factory=list)
     completed: bool = False
+    # Exception type name when the run crashed, and the synthetic records it had created.
+    crash: str = ""
+    created: list[str] = field(default_factory=list)
     # The ``AI Session`` name returned by the most recent ``start_session`` (not a credential).
     last_session_id: str | None = None
 
@@ -99,6 +104,18 @@ class Outcome:
         """
         if value and len(value) >= MIN_HELD_LENGTH:
             self.held.append(value)
+
+    def note_created(self, appointment_id: object, event_id: object, slot_id: str) -> None:
+        """Remember a committed booking (Appointment name masked, as docs/08 requires)."""
+        if isinstance(appointment_id, str) and appointment_id:
+            event = "unknown"
+            if isinstance(event_id, str) and event_id:
+                # Anything but a native Event name could carry a customer name.
+                known = EVENT_NAME_RE.fullmatch(event_id)
+                event = event_id if known else "<redacted-event>"
+            self.created.append(
+                f"{mask_appointment_name(appointment_id)} event={event} booked_at={slot_id}"
+            )
 
     def failed(self) -> list[str]:
         return [c.name for c in self.checks if not c.passed]
