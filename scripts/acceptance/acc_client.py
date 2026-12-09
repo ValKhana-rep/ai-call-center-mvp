@@ -32,6 +32,7 @@ SESSION_HEADER = "X-AI-Session"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 METHOD_PREFIX = "/api/method/"
 RESOURCE_PREFIX = "/api/resource/"
+V2_DOCUMENT_PREFIX = "/api/v2/document/"
 API_PREFIX = "ai_call_center.api."
 
 
@@ -303,6 +304,39 @@ class AcceptanceClient:
             raise ReadRefused(status)
         payload: object = json.loads(body)
         return payload.get("message") if isinstance(payload, dict) else None
+
+    def get_document_list(
+        self,
+        doctype: str,
+        params: Mapping[str, Any],
+        principal: Credential,
+    ) -> object:
+        """``GET /api/v2/document/<doctype>`` (read-only list); returns the ``data`` value.
+
+        Unlike ``frappe.client.get_list`` this path never saves user settings (no write on a cold
+        cache): ``frappe/api/v2.py`` ``document_list`` builds the query itself.
+        """
+        if not doctype:
+            raise ValueError("doctype must not be empty")
+        path = V2_DOCUMENT_PREFIX + urllib.parse.quote(doctype, safe="")
+        self.planned.append(
+            PlannedCall("GET", path, principal.label, False, False, tuple(sorted(params)))
+        )
+        if self.dry_run:
+            return None
+        query = urllib.parse.urlencode(_encode_params(params))
+        url = f"{self.base_url}{path}?{query}"
+        request = urllib.request.Request(url, method="GET")  # noqa: S310
+        request.add_header("Accept", "application/json")
+        request.add_header("Authorization", principal.authorization_header())
+        try:
+            status, body = self._send(request, self.timeout)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError("read could not reach the site") from exc
+        if status != 200:
+            raise ReadRefused(status)
+        payload: object = json.loads(body)
+        return payload.get("data") if isinstance(payload, dict) else None
 
     def get_native(self, path: str, principal: Credential | None) -> tuple[int, str]:
         """Raw native GET with the given identity. ``path`` is already encoded: build resource

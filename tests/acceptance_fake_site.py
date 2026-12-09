@@ -129,7 +129,9 @@ class FakeSite:
         query = dict(urllib.parse.parse_qsl(url.query))
         raw = request.data
         body: dict[str, Any] = json.loads(raw) if isinstance(raw, bytes) else {}
-        native_path = path.startswith("/api/resource/") or "frappe.client" in path
+        native_path = (
+            path.startswith(("/api/resource/", "/api/v2/document/")) or "frappe.client" in path
+        )
         if principal == "receptionist" and native_path:
             if self.native_status is not None:
                 return self.native_status, "{}"
@@ -141,6 +143,16 @@ class FakeSite:
             return self._ai(path.removeprefix(API), request, principal, {**query, **body})
         if path.startswith("/api/method/frappe.client."):
             return self._native(path.rsplit(".", 1)[-1], principal, query)
+        if path == "/api/v2/document/AI%20Session":
+            # ``frappe/api/v2.py`` ``document_list``: ``{data, has_next_page}``.
+            if principal != "readback" or "AI Session" in self.fail_reads:
+                return 403, json.dumps({"exc_type": "PermissionError"})
+            assert query == {
+                "fields": '["name", "creation"]',
+                "order_by": "creation desc, name desc",
+                "limit": "5",
+            }, query
+            return 200, json.dumps({"data": self.newest_sessions(), "has_next_page": False})
         return 404, json.dumps({"exc_type": "DoesNotExistError"})
 
     # -- AI methods ---------------------------------------------------------------------------
@@ -187,7 +199,7 @@ class FakeSite:
         token = self._next("session") + "-" + "s" * 24
         self.sessions[token] = {
             "id": session_id,
-            "creation": self._tick(),
+            "creation": f"{self._tick()}.123456",
             "ref": params.get("external_session_ref"),
             "verified": False,
             "state": "active",
@@ -427,10 +439,6 @@ class FakeSite:
         if name == "get_count":
             filters = json.loads(query.get("filters", "{}"))
             return 200, json.dumps({"message": self._count(doctype, filters)})
-        if name == "get_list" and doctype == "AI Session":
-            if doctype in self.fail_reads:
-                return 403, json.dumps({"exc_type": "PermissionError"})
-            return 200, json.dumps({"message": self.newest_sessions()})
         if name == "get_value":
             if doctype in self.fail_reads:
                 return 403, json.dumps({"exc_type": "PermissionError"})

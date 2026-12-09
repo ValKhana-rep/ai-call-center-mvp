@@ -35,7 +35,8 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from types import MappingProxyType
+from typing import Any, Protocol
 
 from acc_config import DOCKER_NAME_RE, Settings, validate_docker_name
 
@@ -43,17 +44,21 @@ PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
 COMMAND_TIMEOUT = 120.0
 DEMO_ASSERTION = "ai_call_center.seeding.assert_demo_site"
-# The only methods :func:`bench_read` runs. All are reads.
-BENCH_LIST_METHOD = "frappe.client.get_list"
+# The only methods :func:`bench_read` runs. All are reads. The listing is ``frappe.get_list``, which
+# never saves user settings (``frappe.client.get_list`` does, via ``reportview.validate_args``).
+BENCH_LIST_METHOD = "frappe.get_list"
 BENCH_READ_METHODS = ("frappe.client.get", "frappe.client.get_single_value", BENCH_LIST_METHOD)
 # The one listing :func:`bench_read` runs, with exactly these arguments: the identifiers of the
-# newest AI Sessions. The same arguments are sent over HTTP to compare the two answers.
-BINDING_LIST_KWARGS = {
-    "doctype": "AI Session",
-    "fields": '["name", "creation"]',
-    "order_by": "creation desc, name desc",
-    "limit_page_length": "5",
-}
+# newest AI Sessions. The same query is sent over HTTP (``/api/v2/document/AI%20Session``) to
+# compare the two answers.
+BINDING_LIST_KWARGS: Mapping[str, Any] = MappingProxyType(
+    {
+        "doctype": "AI Session",
+        "fields": ("name", "creation"),
+        "order_by": "creation desc, name desc",
+        "limit_page_length": 5,
+    }
+)
 RESTORE_ATTEMPTS = 3
 # A stop or pause that Docker accepted can take effect AFTER the script was interrupted. Every
 # ``docker stop`` the scripts issue carries this explicit, fixed grace (:func:`stop_argv`). Moby's
@@ -349,21 +354,29 @@ def _bench_argv(container_id: str, site: str, method: str) -> list[str]:
     return ["docker", "exec", "--", container_id, "bench", "--site", site, "execute", method]
 
 
+def _jsonable(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """A plain dict with tuples as lists (what ``json`` writes), to compare and to dump."""
+    return {k: list(v) if isinstance(v, tuple) else v for k, v in kwargs.items()}
+
+
 def bench_read(
-    runner: Runner, container_id: str, site: str, method: str, kwargs: Mapping[str, str]
+    runner: Runner, container_id: str, site: str, method: str, kwargs: Mapping[str, Any]
 ) -> str:
     """Run one allowlisted read with ``bench execute`` and return its stdout.
 
     Frappe evaluates ``--kwargs`` as Python, so it is only ever ``json.dumps`` of a string-to-string
-    mapping (string literals in both languages). Fixed argv, no shell, site config never read.
+    mapping (string literals in both languages), or of the one fixed listing mapping (strings, a
+    list of strings and an int: literals in both languages). Fixed argv, no shell, site config
+    never read.
     """
     if method not in BENCH_READ_METHODS:
         raise DockerRefused("bench read method is not allowlisted")
-    if not all(isinstance(value, str) for value in kwargs.values()):
+    if method == BENCH_LIST_METHOD:
+        if _jsonable(kwargs) != _jsonable(BINDING_LIST_KWARGS):
+            raise DockerRefused("bench listing arguments are not the fixed ones")
+    elif not all(isinstance(value, str) for value in kwargs.values()):
         raise DockerRefused("bench read arguments must be strings")
-    if method == BENCH_LIST_METHOD and dict(kwargs) != BINDING_LIST_KWARGS:
-        raise DockerRefused("bench listing arguments are not the fixed ones")
-    argv = [*_bench_argv(container_id, site, method), "--kwargs", json.dumps(dict(kwargs))]
+    argv = [*_bench_argv(container_id, site, method), "--kwargs", json.dumps(_jsonable(kwargs))]
     code, out = runner(argv, COMMAND_TIMEOUT)
     if code != 0:
         raise DockerRefused(f"bench execute {method} failed (exit={code})")

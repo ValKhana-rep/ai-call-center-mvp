@@ -213,7 +213,7 @@ reads the same values in the validated backend container (`ACC_BACKEND_CONTAINER
 
 ```text
 docker exec -- <id> bench --site <site> execute ai_call_center.seeding.assert_demo_site
-docker exec -- <id> bench --site <site> execute frappe.client.get_list --kwargs '{"doctype": "AI Session", "fields": "[\"name\", \"creation\"]", "order_by": "creation desc, name desc", "limit_page_length": "5"}'
+docker exec -- <id> bench --site <site> execute frappe.get_list --kwargs '{"doctype": "AI Session", "fields": ["name", "creation"], "order_by": "creation desc, name desc", "limit_page_length": 5}'
 docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"doctype": "Appointment Booking Settings", "name": "Appointment Booking Settings"}'
 docker exec -- <id> bench --site <site> execute frappe.client.get_single_value --kwargs '{"doctype": "System Settings", "field": "time_zone"}'   # C-01 only
 docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"doctype": "Holiday List", "name": "<holiday_list>"}'            # C-01 only
@@ -221,9 +221,11 @@ docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"do
 
 The first command is the demo-site check, run again before any `bench` data is used. The second binds
 the two paths **by reading only**: the driver lists the `name` and `creation` of the five newest AI
-Sessions over HTTP (read-only identity) and through `bench --site <ACC_SITE>`, and requires the two
+Sessions over HTTP (`GET /api/v2/document/AI%20Session?fields=["name", "creation"]&order_by=creation desc, name desc&limit=5`, read-only identity, URL-encoded) and through `bench --site <ACC_SITE>`, and requires the two
 lists to be equal and not empty. Otherwise the values could come from another site, and the result is
-`PARTIAL`. Nothing is written to either site. `ACC_SITE` must name one site (`all` is refused).
+`PARTIAL`. Neither list path saves user settings (`frappe.client.get_list` does, so it is not used), so
+nothing is written to either site. The read-only identity needs **read permission on `AI Session`** for
+this HTTP listing: verify it on the Hub before the run (an HTTP 403 or an empty list gives `PARTIAL`). `ACC_SITE` must name one site (`all` is refused).
 
 - The site needs at least one AI Session. A freshly restored baseline may have none: the result is then
   `PARTIAL` until some earlier run or call has created one.
@@ -233,7 +235,7 @@ lists to be equal and not empty. Otherwise the values could come from another si
 Only `enable_scheduling`, `appointment_duration`, `number_of_agents`, `advance_booking_days`,
 `holiday_list`, the `availability_of_slots` rows, the holidays' `holiday_date` and `is_half_day`, and
 `time_zone` are kept. `bench execute` runs as Administrator inside the container; the drivers allow only
-these three read methods through it, and `get_list` only with the arguments shown. REST and `bench`
+these three read methods through it, and `frappe.get_list` only with the arguments shown. REST and `bench`
 values pass the same validation (a holiday row needs an ISO `YYYY-MM-DD` `holiday_date` and an
 `is_half_day` of integer `0` or `1`, or `null`; `null` counts as `0`, a full-day holiday). Evidence records `settings_source` (`rest`, `bench-execute` or
 `unavailable`). Any other REST error, a failed command or unexpected output gives `PARTIAL`

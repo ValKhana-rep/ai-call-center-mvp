@@ -157,7 +157,17 @@ def _require_same_site(
     """
     refused = "the HTTP site could not be shown to be ACC_SITE"
     try:
-        served = _identities(client.get_message(BENCH_LIST_METHOD, BINDING_LIST_KWARGS, readback))
+        served = _identities(
+            client.get_document_list(
+                str(BINDING_LIST_KWARGS["doctype"]),
+                {
+                    "fields": list(BINDING_LIST_KWARGS["fields"]),
+                    "order_by": BINDING_LIST_KWARGS["order_by"],
+                    "limit": BINDING_LIST_KWARGS["limit_page_length"],
+                },
+                readback,
+            )
+        )
     except (RuntimeError, ValueError) as exc:
         raise SettingsUnavailable(f"{refused}: no AI Session listing over HTTP") from exc
     if not served:

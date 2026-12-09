@@ -77,7 +77,7 @@ class _Forbidden(_GateFakeTransport):
         self.verbs: list[str] = []
         # A session an earlier run left behind: what the two read paths are bound on.
         name = uuid.uuid4().hex[:10]
-        self.sessions["earlier"] = {"id": name, "creation": f"2026-12-08 09:00:00 {name}"}
+        self.sessions["earlier"] = {"id": name, "creation": "2026-12-08 09:00:00.123456"}
 
     def __call__(self, request: urllib.request.Request, timeout: float) -> tuple[int, str]:
         self.verbs.append(request.get_method())
@@ -106,8 +106,8 @@ class _BenchDocker:
         kwargs = json.loads(argv[argv.index("--kwargs") + 1])
         if method == "frappe.client.get_single_value":
             return self.overrides.get("time_zone", (0, "America/New_York\n"))
-        if method == "frappe.client.get_list":
-            assert kwargs == BINDING_LIST_KWARGS
+        if method == "frappe.get_list":
+            assert kwargs == {**BINDING_LIST_KWARGS, "fields": list(BINDING_LIST_KWARGS["fields"])}
             rows = self.site.newest_sessions()
             # ``bench execute`` prints nothing for an empty list.
             return self.overrides.get("sessions", (0, json.dumps(rows) + "\n" if rows else ""))
@@ -143,7 +143,7 @@ def test_c01_rest_403_falls_back_to_bench_and_passes() -> None:
     prefix = ["docker", "exec", "--", container_id("demo-backend-1"), "bench", "--site"]
     assert [argv[:6] for argv in bench.reads] == [prefix] * 4
     assert [argv[8] for argv in bench.reads] == [
-        "frappe.client.get_list",  # the newest AI Sessions, to bind the two sites
+        "frappe.get_list",  # the newest AI Sessions, to bind the two sites
         "frappe.client.get",
         "frappe.client.get_single_value",
         "frappe.client.get",
@@ -372,7 +372,7 @@ def test_bench_site_other_than_the_http_site_writes_nothing_and_never_passes(
     for site in (served, other_site):
         assert (site.appointments, site.events, site.challenges, site.operations) == ({},) * 4
     # No settings are read from a site that is not shown to be the served one.
-    assert [argv[8] for argv in bench.reads] == ["frappe.client.get_list"]
+    assert [argv[8] for argv in bench.reads] == ["frappe.get_list"]
 
 
 @pytest.mark.parametrize("case", ["http-403", "both-empty", "bench-garbage", "creation-differs"])
@@ -409,16 +409,42 @@ def test_bench_fallback_reads_nothing_unless_the_demo_assertion_passes() -> None
 
 @pytest.mark.parametrize(
     "change",
-    [{"doctype": "User"}, {"fields": '["*"]'}, {"limit_page_length": "0"}, {"filters": "{}"}],
+    [
+        {"doctype": "User"},
+        {"fields": ["*"]},
+        {"limit_page_length": 0},
+        {"filters": "{}"},
+        {"save_user_settings": True},
+    ],
 )
 def test_bench_listing_accepts_only_the_fixed_arguments(change: dict[str, str]) -> None:
     def runner(argv: list[str], timeout: float) -> tuple[int, str]:
         raise AssertionError("must be refused before anything runs")
 
     with pytest.raises(DockerRefused):
-        bench_read(
-            runner, "abc", "site", "frappe.client.get_list", {**BINDING_LIST_KWARGS, **change}
-        )
+        bench_read(runner, "abc", "site", "frappe.get_list", {**BINDING_LIST_KWARGS, **change})
+
+
+def test_binding_list_never_persists_user_settings() -> None:
+    """The binding uses the v2 document list and ``frappe.get_list``: no user-settings write."""
+    site = _Forbidden(occupied_slots={OCCUPIED})
+    bench = _BenchDocker(site)
+    outcome = _c01(site, bench.runner)
+    assert outcome.settings_source == "bench-execute"
+    assert "/api/v2/document/AI%20Session" in site.calls
+    assert not any(label.endswith("frappe.client.get_list") for label in site.calls)
+    assert next(argv[8] for argv in bench.reads) == "frappe.get_list"
+    assert not any("frappe.client.get_list" in argv for argv in bench.reads)
+    with pytest.raises(TypeError):
+        BINDING_LIST_KWARGS["limit_page_length"] = 6  # type: ignore[index]
+
+
+def test_bench_listing_refuses_the_persisting_method() -> None:
+    def runner(argv: list[str], timeout: float) -> tuple[int, str]:
+        raise AssertionError("must be refused before anything runs")
+
+    with pytest.raises(DockerRefused):
+        bench_read(runner, "abc", "site", "frappe.client.get_list", BINDING_LIST_KWARGS)
 
 
 @pytest.mark.parametrize("site_name", ["all", "ALL"])
