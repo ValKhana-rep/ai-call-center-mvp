@@ -376,7 +376,9 @@ def bench_read(
             raise DockerRefused("bench listing arguments are not the fixed ones")
     elif not all(isinstance(value, str) for value in kwargs.values()):
         raise DockerRefused("bench read arguments must be strings")
-    argv = [*_bench_argv(container_id, site, method), "--kwargs", json.dumps(_jsonable(kwargs))]
+    # Dispatch the validated canonical value, never the caller's (5.0 == 5 would pass the check).
+    payload = _jsonable(BINDING_LIST_KWARGS) if method == BENCH_LIST_METHOD else _jsonable(kwargs)
+    argv = [*_bench_argv(container_id, site, method), "--kwargs", json.dumps(payload)]
     code, out = runner(argv, COMMAND_TIMEOUT)
     if code != 0:
         raise DockerRefused(f"bench execute {method} failed (exit={code})")

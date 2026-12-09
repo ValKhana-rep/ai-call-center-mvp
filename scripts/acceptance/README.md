@@ -224,7 +224,10 @@ the two paths **by reading only**: the driver lists the `name` and `creation` of
 Sessions over HTTP (`GET /api/v2/document/AI%20Session?fields=["name", "creation"]&order_by=creation desc, name desc&limit=5`, read-only identity, URL-encoded) and through `bench --site <ACC_SITE>`, and requires the two
 lists to be equal and not empty. Otherwise the values could come from another site, and the result is
 `PARTIAL`. Neither list path saves user settings (`frappe.client.get_list` does, so it is not used), so
-nothing is written to either site. The read-only identity needs **read permission on `AI Session`** for
+the drivers make no application write on either site before the binding holds. Scope of that guarantee:
+like every authenticated GET, the HTTP listing may still be recorded by Frappe's own framework request
+logging (`Log API Requests`, off by default) on whichever site serves the ingress; that is framework
+behaviour shared by every probe in these drivers, not an application write. The read-only identity needs **read permission on `AI Session`** for
 this HTTP listing: verify it on the Hub before the run (an HTTP 403 or an empty list gives `PARTIAL`). `ACC_SITE` must name one site (`all` is refused).
 
 - The site needs at least one AI Session. A freshly restored baseline may have none: the result is then

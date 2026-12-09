@@ -447,6 +447,22 @@ def test_bench_listing_refuses_the_persisting_method() -> None:
         bench_read(runner, "abc", "site", "frappe.client.get_list", BINDING_LIST_KWARGS)
 
 
+def test_bench_listing_dispatches_the_canonical_arguments() -> None:
+    """An equal-but-different value (5.0 == 5) passes the check; the fixed value is what is sent."""
+    sent: list[list[str]] = []
+
+    def runner(argv: list[str], timeout: float) -> tuple[int, str]:
+        sent.append(argv)
+        return 0, "[]"
+
+    bench_read(
+        runner, "abc", "site", "frappe.get_list", {**BINDING_LIST_KWARGS, "limit_page_length": 5.0}
+    )
+    payload = json.loads(sent[0][sent[0].index("--kwargs") + 1])
+    assert payload["limit_page_length"] == 5
+    assert type(payload["limit_page_length"]) is int
+
+
 @pytest.mark.parametrize("site_name", ["all", "ALL"])
 def test_bench_is_never_run_against_every_site(site_name: str) -> None:
     settings = replace(_gate_settings(), site=site_name, backend_container="demo-backend-1")
