@@ -42,7 +42,7 @@ from frappe.sessions import get_expired_threshold
 from frappe.utils import add_to_date, get_datetime, now_datetime, nowdate
 from frappe.utils.password import get_decrypted_password
 
-from ai_call_center import boundary, journal, nod_access, ticket_guard
+from ai_call_center import boundary, call_redaction, journal, nod_access, ticket_guard
 from ai_call_center.boundary import (
 	Conflict,
 	Forbidden,
@@ -90,6 +90,8 @@ KIND_EXECUTE = "management.execute_action"
 PROPOSAL_TTL_MINUTES = 10  # docs/12 §2: management proposals expire after 10 minutes
 APPROVAL_TTL_MINUTES = 5  # docs/12 §2: approvals expire after 5 minutes, single use
 HASH_VERSION = "v1"
+# The API field limit on the RAW reason (api/management.py ``text(1, 500)``); the masked text is not cut again.
+REASON_MAX_CHARS = 500
 SESSION_PURPOSE = "nod02c.approver_sid"
 APPROVAL_PURPOSE = "nod02c.approval_id"
 APPROVAL_PREFIX = "apv_"
@@ -175,6 +177,17 @@ def action_hash(
 		ensure_ascii=False,
 	)
 	return f"{HASH_VERSION}:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
+
+
+def mask_reason(reason: str) -> str:
+	"""The reason as stored, hashed and fingerprinted: phone numbers and e-mail addresses masked (LEAK-01, owner
+	decision 2026-12-09; ``call_redaction.redact_contact``). The API accepts at most :data:`REASON_MAX_CHARS` characters
+	of raw text and the FULL masked text is kept (no second cut: a cut would silently drop ordinary text and make
+	distinct requests collapse into one). Worst-case expansion is bounded: the shortest e-mail address (5 characters)
+	becomes 16, so 500 raw characters give at most about 1,600 stored characters, far inside the ``Small Text``
+	column. Idempotent: masking a stored reason is a no-op, which the legacy-row patch relies on."""
+	masked, _count = call_redaction.redact_contact(reason)
+	return masked
 
 
 def _row_action_hash(row: Any) -> str:
@@ -650,6 +663,10 @@ def request_action(
 	user = frappe.session.user
 	refuse_machine_principal(user)
 	args = validate_args(action, args)
+	# LEAK-01: mask contact details in the reason BEFORE the payload (journal request fingerprint), the stored row
+	# and the action hash are built, so all three agree and approve/execute still bind the stored text. ``args`` is
+	# not masked: ``assignee`` is an e-mail by design and ``validate_args`` allows no other free-text value.
+	reason = mask_reason(reason)
 	payload = {
 		"action": action,
 		"target_id": target_id,

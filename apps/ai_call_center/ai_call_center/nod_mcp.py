@@ -168,7 +168,8 @@ def _target_lines(listed: tuple[str, ...], reports: tuple[str, ...]) -> list[str
 		lines.append(
 			f"- {REQUEST_ACTION} (keyed): propose an action for a person to approve; it does not change the ticket. "
 			"args: action (reassign_ticket with args.assignee, or request_callback), target_id, args, reason, "
-			"expected_version."
+			"expected_version. Do not put contact details (phone numbers, e-mail addresses) in reason and do not "
+			"repeat them in your replies: refer to the ticket instead. The server masks them in the stored reason."
 		)
 	if EXECUTE_ACTION in listed:
 		lines.append(f"- {EXECUTE_ACTION} (keyed): run an approved proposal once. args: proposal_id, approval_id.")
