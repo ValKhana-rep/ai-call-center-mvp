@@ -25,7 +25,9 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import html
 import json
+import re
 import sys
 import threading
 import time
@@ -133,6 +135,15 @@ def _extract_frappe_messages(parsed: dict[str, object]) -> list[str]:
     return messages
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_EXC_PREFIX_RE = re.compile(r"^(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:Error|Exception):\s*")
+
+
+def _normalize_frappe_message(raw: str) -> str:
+    text = html.unescape(_HTML_TAG_RE.sub("", raw)).strip()
+    return _EXC_PREFIX_RE.sub("", text).strip()
+
+
 def _is_native_capacity_refusal(http_status: int, body: str) -> bool:
     if http_status != 417:
         return False
@@ -142,7 +153,10 @@ def _is_native_capacity_refusal(http_status: int, body: str) -> bool:
         return False
     if not isinstance(parsed, dict) or parsed.get("exc_type") != "ValidationError":
         return False
-    return any(NATIVE_CAPACITY_ERROR in msg for msg in _extract_frappe_messages(parsed))
+    return any(
+        _normalize_frappe_message(msg) == NATIVE_CAPACITY_ERROR
+        for msg in _extract_frappe_messages(parsed)
+    )
 
 
 def run_staff_race(

@@ -91,7 +91,7 @@ class _GateFakeTransport(FakeSite):
         enable_mcp: int = 0,
         number_of_agents: int = 1,
         advance_booking_days: int = 30,
-        holidays: list[dict[str, str]] | None = None,
+        holidays: list[dict[str, Any]] | None = None,
         stale_version_status: int = 409,
         stale_version_code: str = "version_conflict",
         c05_keep_new_slot_offered: bool = False,
@@ -997,7 +997,8 @@ def test_aggregate_summary_status_mismatch(
     )
     assert aggregate_status([r_pass, r_fail]) == (False, STATUS_FAIL)
     run_dir = tmp_path / "agg-test"
-    run_dir.mkdir()
+    run_dir.mkdir(mode=0o700)
+    run_dir.chmod(0o700)
     outcome = Outcome(completed=True)
     outcome.check("one", True, "ok")
     rc = write_driver_evidence(
@@ -1130,3 +1131,163 @@ def test_sol_blocker_negative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         runner=make_docker().runner,
     )
     assert rc_bad_slots == 1
+
+
+def test_frappe_boundary_alternate_control_port_ingress_closed_indeterminate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acc_client import AcceptanceClient
+
+    _apply_gate_env(monkeypatch, tmp_path)
+    settings = _gate_settings()
+    site = _GateFakeTransport()
+    parsed = urllib.parse.urlsplit(settings.base_url)
+    host = parsed.hostname or "localhost"
+    ingress_port = parsed.port or 443
+    # Alternate control_port (9443) is open, but direct ingress_port is closed.
+    outcome = acc_frappe_boundary.run_boundary_probes(
+        AcceptanceClient(settings.base_url, transport=site),
+        settings,
+        probe_host=host,
+        ingress_port=ingress_port,
+        control_port=9443,
+        mcp_mode="disabled",
+        port_probe=lambda _host, port, _timeout: port == 9443,
+    )
+    assert not outcome.live_control_ok
+    records = {r.element: r for r in acc_frappe_boundary.build_records(outcome, "loc", "rev")}
+    for grp in ("FB-NET-01", "FB-NET-02", "FB-NET-03", "FB-NET-04"):
+        assert records[grp].status == STATUS_PARTIAL
+    assert records["FB-NET-05"].status == STATUS_FAIL
+    assert "no_proxy=True" in records["FB-NET-05"].actual
+
+
+def test_c12_exact_native_refusal_rejects_extra_text_and_accepts_html_prefix() -> None:
+    body_extra = json.dumps(
+        {
+            "exc_type": "ValidationError",
+            "exception": (
+                "frappe.exceptions.ValidationError: Time slot is not available for another reason"
+            ),
+        }
+    )
+    assert not acc_c12._is_native_capacity_refusal(417, body_extra)
+
+    body_html = json.dumps(
+        {
+            "exc_type": "ValidationError",
+            "exception": "frappe.exceptions.ValidationError: <p>Time slot is not available</p>",
+        }
+    )
+    assert acc_c12._is_native_capacity_refusal(417, body_html)
+
+
+def test_c01_negative_advance_days_half_day_holiday_and_missing_holidays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acc_client import AcceptanceClient
+
+    _apply_gate_env(monkeypatch, tmp_path)
+    settings = _gate_settings()
+    now_fixed = lambda: datetime.datetime(2026, 12, 10, 12, 0, 0)  # noqa: E731
+
+    # Negative advance_booking_days must NOT be treated as unlimited (server rejects date_diff > -1)
+    neg_adv_site = _GateFakeTransport(
+        occupied_slots={"slot-20261214-1000"}, advance_booking_days=-1
+    )
+    neg_adv_out = acc_c01.run_occupied_slot_check(
+        AcceptanceClient(settings.base_url, transport=neg_adv_site),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        time_hhmm="10:00",
+        run_id="c01-neg-adv",
+        now_fn=now_fixed,
+    )
+    assert not neg_adv_out.passed
+    assert acc_c01.build_records(neg_adv_out, "loc", "rev")[0].status == STATUS_PARTIAL
+
+    # Half-day holiday is NOT a holiday in ERPNext is_holiday()
+    half_hol_site = _GateFakeTransport(
+        occupied_slots={"slot-20261214-1000"},
+        holidays=[{"holiday_date": "2026-12-14", "is_half_day": 1}],
+    )
+    half_hol_out = acc_c01.run_occupied_slot_check(
+        AcceptanceClient(settings.base_url, transport=half_hol_site),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        time_hhmm="10:00",
+        run_id="c01-half-hol",
+        now_fn=now_fixed,
+    )
+    assert half_hol_out.passed
+    assert acc_c01.build_records(half_hol_out, "loc", "rev")[0].status == STATUS_PASS
+
+    # Holiday List missing holidays list => INDETERMINATE (STATUS_PARTIAL)
+    missing_hol_site = _GateFakeTransport(occupied_slots={"slot-20261214-1000"})
+    missing_hol_site.holiday_lists["Demo Holidays"] = {"name": "Demo Holidays"}
+    missing_hol_out = acc_c01.run_occupied_slot_check(
+        AcceptanceClient(settings.base_url, transport=missing_hol_site),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        time_hhmm="10:00",
+        run_id="c01-missing-hol",
+        now_fn=now_fixed,
+    )
+    assert not missing_hol_out.passed
+    assert acc_c01.build_records(missing_hol_out, "loc", "rev")[0].status == STATUS_PARTIAL
+
+
+def test_c02_c07_overlap_precondition_missing_capacity_and_actual_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acc_client import AcceptanceClient
+
+    _apply_gate_env(monkeypatch, tmp_path)
+    settings = _gate_settings()
+
+    # Overlapping Open appointment at 15:15 (within [15:00, 15:30)) => INDETERMINATE
+    overlap_site = _GateFakeTransport()
+    overlap_site.appointments["APPT-OVERLAP"] = {
+        "name": "APPT-OVERLAP",
+        "scheduled_time": "2026-12-14 15:15:00",
+        "status": "Open",
+        "modified": "2026-12-10 10:00:00",
+    }
+    overlap_out = acc_c02_c07.run_concurrency_race(
+        AcceptanceClient(settings.base_url, transport=overlap_site),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        time_hhmm="15:00",
+        concurrency=2,
+        run_id="c02-overlap",
+    )
+    assert not overlap_out.passed
+    overlap_recs = {r.element: r for r in acc_c02_c07.build_records(overlap_out, "loc", "rev")}
+    assert overlap_recs["C-02"].status == STATUS_PARTIAL
+    assert overlap_recs["C-07"].status == STATUS_PARTIAL
+
+    # Missing number_of_agents => capacity unknown => C-02 & C-07 INDETERMINATE
+    missing_cap_site = _GateFakeTransport()
+    del missing_cap_site.booking_settings["number_of_agents"]
+    cap_out = acc_c02_c07.run_concurrency_race(
+        AcceptanceClient(settings.base_url, transport=missing_cap_site),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        time_hhmm="16:00",
+        concurrency=2,
+        run_id="c02-missing-cap",
+    )
+    assert cap_out.capacity_unknown
+    cap_recs = {r.element: r for r in acc_c02_c07.build_records(cap_out, "loc", "rev")}
+    assert cap_recs["C-02"].status == STATUS_PARTIAL
+    assert cap_recs["C-07"].status == STATUS_PARTIAL
+    assert "capacity unknown" in cap_recs["C-02"].missing[0]
+    assert "16:00" in cap_recs["C-02"].method
+    assert "15:00" not in cap_recs["C-02"].method
+    assert "16:00" in cap_recs["C-07"].requirement
+    assert "15:00" not in cap_recs["C-07"].requirement

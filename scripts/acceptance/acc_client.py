@@ -124,6 +124,10 @@ def transport_for_opener(opener: urllib.request.OpenerDirector) -> Transport:
 
 # The default transport: an opener whose redirect handler follows nothing.
 urllib_transport: Transport = transport_for_opener(urllib.request.build_opener(_NoRedirect))
+# No-proxy transport: ignores HTTP_PROXY/HTTPS_PROXY env vars so TCP & HTTP hit the same host.
+urllib_no_proxy_transport: Transport = transport_for_opener(
+    urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+)
 
 
 @dataclass(frozen=True)
@@ -155,12 +159,16 @@ class AcceptanceClient:
         self.timeout = timeout
         self.dry_run = dry_run
         self._transport: Transport = transport or urllib_transport
+        self._no_proxy_transport: Transport = transport or urllib_no_proxy_transport
         self.planned: list[PlannedCall] = []
 
-    def _send(self, request: urllib.request.Request, timeout: float) -> tuple[int, str]:
+    def _send(
+        self, request: urllib.request.Request, timeout: float, *, no_proxy: bool = False
+    ) -> tuple[int, str]:
         """Send one request. Any 3xx is a failure (``RedirectRefused``, an ``OSError``), so every
         caller treats it like an unreachable site; a redirect is never followed or retried."""
-        status, body = self._transport(request, timeout)
+        send_fn = self._no_proxy_transport if no_proxy else self._transport
+        status, body = send_fn(request, timeout)
         if 300 <= status < 400:
             raise RedirectRefused("the site answered with a redirect")
         return status, body
@@ -175,6 +183,7 @@ class AcceptanceClient:
         idempotency_key: str | None = None,
         params: Mapping[str, Any] | None = None,
         timeout: float | None = None,
+        no_proxy: bool = False,
     ) -> Envelope:
         """Call ``/api/method/<method>``. GET sends ``params`` as query, POST as a JSON body."""
         verb = http_method.upper()
@@ -226,7 +235,7 @@ class AcceptanceClient:
             request.add_header(IDEMPOTENCY_HEADER, idempotency_key)
 
         try:
-            status, body = self._send(request, timeout or self.timeout)
+            status, body = self._send(request, timeout or self.timeout, no_proxy=no_proxy)
         except (urllib.error.URLError, TimeoutError, OSError):
             # Never echo the exception text: it can include the request URL.
             return Envelope(http_status=0, status="transport-error")

@@ -569,7 +569,10 @@ def build_records(
             expected="Version/ownership enforced; old slot released; Event moved then Closed",
             actual=ai_actual,
             evidence_location=evidence_location,
-            limitations="Product-host scripted run against synthetic demo seed; not live voice",
+            limitations=(
+                "Product-host scripted run against synthetic demo seed; not live voice; "
+                "post-reschedule find_slots expectation assumes pool capacity 1"
+            ),
             label=LABEL_LIVE,
             tier=TIER,
             status=STATUS_PASS if ai_ok else STATUS_FAIL,

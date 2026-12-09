@@ -99,6 +99,7 @@ class BoundaryOutcome(Outcome):
     mcp_mode: str = ""
     skip_docker: bool = False
     live_control_ok: bool = False
+    identity_no_proxy: bool = True
     items: list[ProbeItem] = field(default_factory=list)
 
 
@@ -172,16 +173,22 @@ def run_boundary_probes(
     readback = settings.credential("readback")
     staff = settings.credential("staff")
 
-    # Frappe identity/health check against base_url (must match probe_host:ingress_port).
-    ping_env = client.call(PING, http_method="GET", principal=receptionist)
+    # Frappe identity/health check against base_url (must match probe_host:ingress_port, no proxy).
+    ping_env = client.call(PING, http_method="GET", principal=receptionist, no_proxy=True)
 
-    # Live-target control must connect before any "closed" port result counts as PASS.
+    # Live-target control: direct TCP connect to ingress_port MUST succeed before any "closed"
+    # internal port counts as PASS (an alternate --control-port alone is not sufficient).
     if port_probe is None:
-        control_open, local_addr = _tcp_connect_with_local_addr(probe_host, ctrl_port, timeout)
+        ingress_open, local_addr = _tcp_connect_with_local_addr(probe_host, ingress_port, timeout)
         outcome.observed_local_addr = local_addr
     else:
-        control_open = probe(probe_host, ctrl_port, timeout)
-    outcome.live_control_ok = control_open and endpoint_bound and ping_env.succeeded
+        ingress_open = probe(probe_host, ingress_port, timeout)
+    control_open = (
+        ingress_open if ctrl_port == ingress_port else probe(probe_host, ctrl_port, timeout)
+    )
+    outcome.live_control_ok = (
+        ingress_open and control_open and endpoint_bound and ping_env.succeeded
+    )
 
     # FB-NET-01 .. FB-NET-04: internal ports must NOT be reachable (never skip ingress port).
     internal_groups = (
@@ -209,14 +216,15 @@ def run_boundary_probes(
                 f"probe target {probe_host}:{ingress_port} does not match Frappe base_url "
                 f"{url_host}:{url_port}; checked={list(ports)}",
             )
-        elif not control_open or not ping_env.succeeded:
+        elif not ingress_open or not control_open or not ping_env.succeeded:
             _add_item(
                 outcome,
                 group,
                 f"{label} internal ports closed",
                 "INDETERMINATE",
-                f"INDETERMINATE: live-target control {probe_host}:{ctrl_port} "
-                f"tcp={control_open}, ping={ping_env.succeeded}; checked={list(ports)}",
+                f"INDETERMINATE: live-target control ingress={probe_host}:{ingress_port} "
+                f"tcp={ingress_open}, control={probe_host}:{ctrl_port} tcp={control_open}, "
+                f"ping={ping_env.succeeded}; checked={list(ports)}",
             )
         else:
             _add_item(
@@ -224,13 +232,10 @@ def run_boundary_probes(
                 group,
                 f"{label} internal ports closed",
                 STATUS_PASS,
-                f"checked={list(ports)}, open=[], live_control={probe_host}:{ctrl_port}",
+                f"checked={list(ports)}, open=[], live_control={probe_host}:{ingress_port}",
             )
 
     # FB-NET-05: expected ingress port IS reachable and bound to the Frappe deployment.
-    ingress_open = (
-        control_open if ingress_port == ctrl_port else probe(probe_host, ingress_port, timeout)
-    )
     _add_item(
         outcome,
         "FB-NET-05",
@@ -250,7 +255,9 @@ def run_boundary_probes(
         "FB-NET-05",
         "Frappe identity check (ping) on ingress target",
         STATUS_PASS if (endpoint_bound and ping_env.succeeded) else STATUS_FAIL,
-        ping_env.summary() if endpoint_bound else f"unbound target; {ping_env.summary()}",
+        f"{ping_env.summary()} (no_proxy=True)"
+        if endpoint_bound
+        else f"unbound target; {ping_env.summary()} (no_proxy=True)",
     )
 
     # FB-ISO-01: positive control + restricted settings/user reads
@@ -552,6 +559,7 @@ def main(
             "mcp_mode": outcome.mcp_mode,
             "skip_docker": outcome.skip_docker,
             "live_control_ok": outcome.live_control_ok,
+            "identity_no_proxy": outcome.identity_no_proxy,
             "completed": outcome.completed,
             "status": agg_status,
             "checks": [c.__dict__ for c in outcome.checks],

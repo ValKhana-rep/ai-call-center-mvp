@@ -208,7 +208,7 @@ def _flow(
         slot_aware = slot_naive.replace(tzinfo=tz)
         in_future = slot_aware > now_local
         days_ahead = (slot_aware.date() - now_local.date()).days
-        in_window = advance_days <= 0 or days_ahead <= advance_days
+        in_window = advance_days == 0 or days_ahead <= advance_days
     else:
         in_future = False
         in_window = False
@@ -226,9 +226,13 @@ def _flow(
             holiday_ok = False
         else:
             holidays = hl_doc.get("holidays")
-            if isinstance(holidays, list):
+            if not isinstance(holidays, list):
+                holiday_ok = False
+            else:
                 is_holiday = any(
-                    isinstance(h, dict) and str(h.get("holiday_date", "")) == local_date
+                    isinstance(h, dict)
+                    and str(h.get("holiday_date", "")) == local_date
+                    and int(h.get("is_half_day") or 0) == 0
                     for h in holidays
                 )
 

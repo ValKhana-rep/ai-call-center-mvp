@@ -21,6 +21,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import datetime
 import sys
 import threading
 import time
@@ -68,8 +69,11 @@ ROLES = ("trusted_runtime", "receptionist", "readback")
 @dataclass
 class ConcurrencyOutcome(Outcome):
     slot_id: str = ""
+    time_hhmm: str = ""
     concurrency: int = 0
     pool_capacity: int | None = None
+    capacity_unknown: bool = False
+    indeterminate_reason: str = ""
     open_before: int = 0
     winner_appointment: str = ""
     winner_operation: str = ""
@@ -112,6 +116,7 @@ def run_concurrency_race(
     """Execute N parallel booking attempts for the same slot."""
     outcome = ConcurrencyOutcome(
         slot_id=slot_id_for_local(local_date, time_hhmm),
+        time_hhmm=time_hhmm,
         concurrency=concurrency,
     )
     try:
@@ -138,11 +143,23 @@ def _flow(
         readback,
         "Appointment Booking Settings",
         "Appointment Booking Settings",
-        ("enable_scheduling", "number_of_agents"),
+        ("enable_scheduling", "number_of_agents", "appointment_duration"),
     )
-    outcome.pool_capacity = (
-        int(booking_cfg.get("number_of_agents") or 0) if booking_cfg is not None else None
-    )
+    if booking_cfg is None:
+        outcome.check("Appointment Booking Settings readable", False, "settings read returned None")
+        return
+    raw_agents = booking_cfg.get("number_of_agents")
+    if raw_agents is None or raw_agents == "":
+        outcome.pool_capacity = None
+        outcome.capacity_unknown = True
+        outcome.indeterminate_reason = "INDETERMINATE: capacity unknown (number_of_agents missing)"
+        outcome.check(
+            "pool capacity (number_of_agents) readable for C-07",
+            False,
+            outcome.indeterminate_reason,
+        )
+        return
+    outcome.pool_capacity = int(raw_agents)
     pool_ok = outcome.pool_capacity == 1
     outcome.check(
         "pool capacity (number_of_agents) == 1 for C-07",
@@ -150,16 +167,42 @@ def _flow(
         f"number_of_agents={outcome.pool_capacity}",
     )
 
+    duration = int(booking_cfg.get("appointment_duration") or 0)
+    if duration <= 0:
+        outcome.indeterminate_reason = (
+            f"INDETERMINATE: appointment_duration missing or invalid ({duration!r})"
+        )
+        outcome.check(
+            "appointment_duration > 0 for overlap precondition",
+            False,
+            outcome.indeterminate_reason,
+        )
+        return
+
     slot_dt = scheduled_time_for_slot(outcome.slot_id)
+    slot_start = datetime.datetime.fromisoformat(slot_dt)
+    win_start = (slot_start - datetime.timedelta(minutes=duration)).strftime("%Y-%m-%d %H:%M:%S")
+    win_end = (slot_start + datetime.timedelta(minutes=duration)).strftime("%Y-%m-%d %H:%M:%S")
     before = read_counts(
         client, readback, operation_id=None, slot_id=outcome.slot_id, contact_ref=contact_ref
     )
     open_before = client.get_count(
-        "Appointment", {"scheduled_time": slot_dt, "status": "Open"}, readback
+        "Appointment",
+        [
+            ["scheduled_time", ">", win_start],
+            ["scheduled_time", "<", win_end],
+            ["status", "=", "Open"],
+        ],
+        readback,
     )
     outcome.open_before = open_before
+    if open_before != 0:
+        outcome.indeterminate_reason = (
+            f"INDETERMINATE: target slot {outcome.slot_id} has {open_before} "
+            f"overlapping Open appointment(s) in ({win_start}, {win_end})"
+        )
     if not outcome.check(
-        "target slot is free before the race (open_before == 0)",
+        "target slot is free before the race (no overlapping Open appointments)",
         open_before == 0,
         f"open_before={open_before}",
     ):
@@ -298,15 +341,19 @@ def _flow(
 def build_records(
     outcome: ConcurrencyOutcome, evidence_location: str, revision: str
 ) -> list[EvidenceRecord]:
+    time_label = outcome.time_hhmm or "15:00"
     passed = outcome.passed
     non_overlap_only = (
         outcome.completed
         and not outcome.overlap_observed
         and outcome.failed() == ["client request windows overlapped"]
     )
-    if passed:
+    if outcome.indeterminate_reason:
+        status = STATUS_PARTIAL
+        missing: tuple[str, ...] = (outcome.indeterminate_reason,)
+    elif passed:
         status = STATUS_PASS
-        missing: tuple[str, ...] = ()
+        missing = ()
     elif non_overlap_only:
         status = STATUS_PARTIAL
         missing = ("INDETERMINATE: client request windows did not overlap",)
@@ -323,21 +370,24 @@ def build_records(
     )
     limitations = (
         "Product-host scripted concurrency race against synthetic demo seed (C-07 covered by "
-        "this combined 15:00 run at pool capacity 1); client barriers and send/receive timestamps "
-        "show client-side request window overlap only and cannot prove server-side execution "
-        "overlap"
+        f"this combined {time_label} run at pool capacity 1); client barriers and send/receive "
+        "timestamps show client-side request window overlap only and cannot prove server-side "
+        "execution overlap"
     )
     records = []
     for elem, req in (
         ("C-02", "Concurrent booking requests for same free slot: <=1 succeeds, rest get 409"),
         (
             "C-07",
-            "Concurrent booking requests respect pool capacity 1 (covered by combined 15:00 run)",
+            "Concurrent booking requests respect pool capacity 1 "
+            f"(covered by combined {time_label} run)",
         ),
     ):
         elem_status = status
         elem_missing = missing
-        if elem == "C-07" and outcome.pool_capacity != 1:
+        if outcome.indeterminate_reason:
+            pass
+        elif elem == "C-07" and outcome.pool_capacity != 1:
             elem_status = STATUS_PARTIAL
             elem_missing = (
                 f"INDETERMINATE: pool capacity number_of_agents={outcome.pool_capacity!r} != 1",
@@ -355,7 +405,10 @@ def build_records(
             EvidenceRecord(
                 element=elem,
                 requirement=req,
-                method=f"{outcome.concurrency}-way barrier-synchronized booking.book race on 15:00",
+                method=(
+                    f"{outcome.concurrency}-way barrier-synchronized booking.book race on "
+                    f"{time_label}"
+                ),
                 tested_revision=revision,
                 expected=(
                     "Overlapping client windows; 1 committed booking, N-1 409 "
