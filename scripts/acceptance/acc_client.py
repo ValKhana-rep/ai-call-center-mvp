@@ -14,6 +14,7 @@ envelopes. Tests inject a ``Transport`` so the client is exercised with no netwo
 
 from __future__ import annotations
 
+import copy
 import json
 import urllib.error
 import urllib.parse
@@ -50,10 +51,14 @@ class MethodRule:
 # refuses to send them without one, and refuses a verb that is not the contract's.
 METHOD_RULES: dict[str, MethodRule] = {
     "ping": MethodRule(keyed=False, http_method="GET"),
+    "testonly.journal_probe": MethodRule(keyed=True),
     "booking.find_slots": MethodRule(keyed=False, http_method="GET"),
+    "booking.get_my_appointments": MethodRule(keyed=False, http_method="GET"),
     "booking.propose_booking": MethodRule(keyed=True),
     "booking.confirm_booking_choice": MethodRule(keyed=False),
     "booking.book": MethodRule(keyed=True),
+    "booking.reschedule": MethodRule(keyed=True),
+    "booking.cancel": MethodRule(keyed=True),
     "session.start_session": MethodRule(keyed=True, session_header=False),
     "session.end_session": MethodRule(keyed=False),
     "verification.verify_customer": MethodRule(keyed=False),
@@ -120,6 +125,10 @@ def transport_for_opener(opener: urllib.request.OpenerDirector) -> Transport:
 
 # The default transport: an opener whose redirect handler follows nothing.
 urllib_transport: Transport = transport_for_opener(urllib.request.build_opener(_NoRedirect))
+# No-proxy transport: ignores HTTP_PROXY/HTTPS_PROXY env vars so TCP & HTTP hit the same host.
+urllib_no_proxy_transport: Transport = transport_for_opener(
+    urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+)
 
 
 @dataclass(frozen=True)
@@ -144,6 +153,7 @@ class AcceptanceClient:
         timeout: float = 20.0,
         dry_run: bool = False,
         transport: Transport | None = None,
+        no_proxy_transport: Transport | None = None,
     ) -> None:
         if not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must be an http(s) URL")
@@ -151,12 +161,30 @@ class AcceptanceClient:
         self.timeout = timeout
         self.dry_run = dry_run
         self._transport: Transport = transport or urllib_transport
+        self._no_proxy_transport: Transport = (
+            no_proxy_transport or transport or urllib_no_proxy_transport
+        )
+        self._always_no_proxy = False
+        # One entry per request sent: True when it took the no-proxy route.
+        self.sent_no_proxy: list[bool] = []
         self.planned: list[PlannedCall] = []
 
-    def _send(self, request: urllib.request.Request, timeout: float) -> tuple[int, str]:
+    def direct(self) -> AcceptanceClient:
+        """A copy whose every request takes the no-proxy route."""
+        clone = copy.copy(self)
+        clone._always_no_proxy = True
+        clone.sent_no_proxy = []
+        return clone
+
+    def _send(
+        self, request: urllib.request.Request, timeout: float, *, no_proxy: bool = False
+    ) -> tuple[int, str]:
         """Send one request. Any 3xx is a failure (``RedirectRefused``, an ``OSError``), so every
         caller treats it like an unreachable site; a redirect is never followed or retried."""
-        status, body = self._transport(request, timeout)
+        direct = no_proxy or self._always_no_proxy
+        self.sent_no_proxy.append(direct)
+        send_fn = self._no_proxy_transport if direct else self._transport
+        status, body = send_fn(request, timeout)
         if 300 <= status < 400:
             raise RedirectRefused("the site answered with a redirect")
         return status, body
@@ -171,6 +199,7 @@ class AcceptanceClient:
         idempotency_key: str | None = None,
         params: Mapping[str, Any] | None = None,
         timeout: float | None = None,
+        no_proxy: bool = False,
     ) -> Envelope:
         """Call ``/api/method/<method>``. GET sends ``params`` as query, POST as a JSON body."""
         verb = http_method.upper()
@@ -222,7 +251,7 @@ class AcceptanceClient:
             request.add_header(IDEMPOTENCY_HEADER, idempotency_key)
 
         try:
-            status, body = self._send(request, timeout or self.timeout)
+            status, body = self._send(request, timeout or self.timeout, no_proxy=no_proxy)
         except (urllib.error.URLError, TimeoutError, OSError):
             # Never echo the exception text: it can include the request URL.
             return Envelope(http_status=0, status="transport-error")
@@ -254,13 +283,35 @@ class AcceptanceClient:
         payload: object = json.loads(body)
         return payload.get("message") if isinstance(payload, dict) else None
 
-    def get_native(self, path: str, principal: Credential) -> tuple[int, str]:
+    def get_native(self, path: str, principal: Credential | None) -> tuple[int, str]:
         """Raw native GET (for example ``/api/resource/Appointment``) with the given identity."""
-        self.planned.append(PlannedCall("GET", path, principal.label, False, False, ()))
+        label = principal.label if principal else "none"
+        self.planned.append(PlannedCall("GET", path, label, False, False, ()))
         if self.dry_run:
             return 0, ""
         request = urllib.request.Request(f"{self.base_url}{path}", method="GET")  # noqa: S310
         request.add_header("Accept", "application/json")
+        if principal is not None:
+            request.add_header("Authorization", principal.authorization_header())
+        try:
+            return self._send(request, self.timeout)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return 0, ""
+
+    def put_native(
+        self, path: str, body: Mapping[str, Any], principal: Credential
+    ) -> tuple[int, str]:
+        """Raw native PUT with a JSON body (for permitted staff resource updates)."""
+        self.planned.append(
+            PlannedCall("PUT", path, principal.label, False, False, tuple(sorted(body)))
+        )
+        if self.dry_run:
+            return 0, ""
+        request = urllib.request.Request(  # noqa: S310
+            f"{self.base_url}{path}", data=json.dumps(dict(body)).encode("utf-8"), method="PUT"
+        )
+        request.add_header("Accept", "application/json")
+        request.add_header("Content-Type", "application/json")
         request.add_header("Authorization", principal.authorization_header())
         try:
             return self._send(request, self.timeout)

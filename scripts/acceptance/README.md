@@ -51,6 +51,12 @@ as a full pass while elements are missing. What each row can reach:
 | `acc_e2e15.py` | E2E-15 supporting server-boundary probes (real records) plus the optional FakeLLM test | yes (live) |
 | `acc_outage.py` | `model-outage` (E2E-14) and `container-restart` (E2E-24) | yes, plus `docker` |
 | `acc_collect.py` | Environment manifest, revisions, pins, read-only config, health | yes, plus `docker` |
+| `acc_gate_a.py` | Shared helpers for Gate A drivers (`slot_id_for_local`, setup booking, aggregate status, overlap check, evidence writer) | via the client |
+| `acc_c01.py` | C-01 occupied-slot rejection probe (readback on-grid + occupied precondition, omitted from `find_slots`, 409 `slot_no_longer_available` on `propose_booking`, counts unchanged) | yes (live) |
+| `acc_c02_c07.py` | C-02 / C-07 N-way barrier-synchronized concurrent booking race on a free slot (`--time`, default `15:00`; covers C-07 at pool capacity 1; requires client request window overlap and 409 `slot_no_longer_available`) | yes (live) |
+| `acc_c05.py` | C-05 AI reschedule/cancel (`E2E-29`) plus separate labelled staff visibility, native PUT reschedule/cancel, exact `modified_by`, and record-retention sub-check (post-reschedule `find_slots` expectation assumes pool capacity 1) | yes (live) |
+| `acc_c12.py` | C-12 2-way barrier-synchronized race: staff native reschedule vs AI `booking.book` (requires client window overlap, native 417 `Time slot is not available` / 409 `slot_no_longer_available`, Event sync, `+1` Event) | yes (live) |
+| `acc_frappe_boundary.py` | Frappe-boundary probes (`FB-NET-01..05`, `FB-ISO-01`, `FB-AUTH-01`; requires explicit `--probe-host`, `--ingress-port`, and `--mcp-mode {disabled,nod-allowlist}`; binds probe target to `base_url` + live-target control; all HTTP probes use direct no-proxy HTTP; HTTP probes leave `AI Action Log` audit rows so not strictly zero-write). **Note:** real `G-48` (`NET-01..05`, `ISO-03`, `AUTH-06`) is the Nod isolation probe set run on the Hub via the Hub/operator script `isolation-probes.sh` (not in this repo: `OWNER_SUDO_WINDOW=1 isolation-probes.sh <group|all> <out_dir>`). | yes (non-destructive; leaves audit rows) |
 
 Tests: `tests/test_acceptance_*.py` (root pytest). Run `uv run pytest`.
 
@@ -82,6 +88,8 @@ loaded value (in any encoded form) or a token-shaped string appears in the outpu
 | `ACC_TRUSTED_RUNTIME_KEY` / `_SECRET` | `ai-trusted-runtime@example.test` API key and secret |
 | `ACC_RECEPTIONIST_KEY` / `_SECRET` | `ai-receptionist@example.test` API key and secret |
 | `ACC_READBACK_KEY` / `_SECRET` | Read-only native identity for counts and read-back. **Not an Administrator key.** A `Custom DocPerm` for this role replaces the standard DocPerm rows of its DocType: see the caveat in step 4 below. |
+| `ACC_STAFF_KEY` / `_SECRET` | Staff identity (`reception.staff@example.test`, `Sales User`) for native `Appointment` read/reschedule/cancel in `acc_c05.py`, `acc_c12.py`, and Desk `/api/v2/mcp` 404 probe in `acc_frappe_boundary.py` |
+| `ACC_STAFF_USER` | Expected exact `modified_by` username for staff operations in `acc_c05.py` (default `reception.staff@example.test`) |
 | `ACC_COMPOSE_PROJECT` | Demo Compose project name; required for the demo-site check and every disruptive step (`com.docker.compose.project` label) |
 | `ACC_BACKEND_CONTAINER` | The Frappe backend container (required for every live script: the demo-site check runs `bench execute` in it; `container-restart --target backend`). Expected service `ACC_BACKEND_SERVICE` (default `backend`) |
 | `ACC_FRONTEND_CONTAINER` | The web tier for `container-restart --target frontend`. Expected service `ACC_FRONTEND_SERVICE` (default `frontend`) |
@@ -147,6 +155,11 @@ uv run python scripts/acceptance/acc_e2e15.py --run-id e15-a --dry-run
 uv run python scripts/acceptance/acc_outage.py model-outage --run-id out-a --fault stop-container --dry-run
 uv run python scripts/acceptance/acc_outage.py container-restart --run-id rst-a --target backend --dry-run
 uv run python scripts/acceptance/acc_collect.py --run-id 20261214-a --dry-run
+uv run python scripts/acceptance/acc_c01.py --run-id c01-a --date 2026-12-14 --time 10:00 --dry-run
+uv run python scripts/acceptance/acc_c02_c07.py --run-id c02-a --date 2026-12-14 --time 15:00 --dry-run
+uv run python scripts/acceptance/acc_c05.py --run-id c05-a --date 2026-12-14 --time 16:00 --dry-run
+uv run python scripts/acceptance/acc_c12.py --run-id c12-a --date 2026-12-14 --dry-run
+uv run python scripts/acceptance/acc_frappe_boundary.py --run-id fb-a --probe-host 100.100.156.33 --ingress-port 8090 --mcp-mode nod-allowlist --dry-run
 
 # Live, on the product host only, after owner approval
 uv run python scripts/acceptance/acc_e2e08.py --run-id e2e08-a --date 2026-12-14 --slot-index 0
@@ -154,6 +167,14 @@ uv run python scripts/acceptance/acc_e2e15.py --run-id e15-a [--worker-policy-te
 uv run python scripts/acceptance/acc_outage.py container-restart --run-id rst-a --target backend --confirm-disruption
 uv run python scripts/acceptance/acc_outage.py model-outage --run-id out-a --owner-present --confirm-disruption --fault stop-container --include-routing
 uv run python scripts/acceptance/acc_collect.py --run-id 20261214-a
+
+# Gate A Batch C drivers on Hub (env files under ~/acc-demo/secrets/, base URL http://100.100.156.33:8090)
+# Note: Hub uses --mcp-mode nod-allowlist because Hub-hosted remote Nod uses /api/v2/mcp with the Nod allowlist (docs/12 §2.5; enable_mcp == 1). Use --mcp-mode disabled when verifying docs/15 MCP-off hardening.
+ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c01.py --run-id gateA-C-c01 --date 2026-12-14 --time 10:00 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
+ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c02_c07.py --run-id gateA-C-c02-c07 --date 2026-12-14 --time 15:00 --concurrency 4 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
+ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c05.py --run-id gateA-C-c05 --date 2026-12-14 --time 16:00 --reschedule-time 16:30 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
+ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c12.py --run-id gateA-C-c12 --date 2026-12-14 --source-time 11:00 --target-time 11:30 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
+ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_frappe_boundary.py --run-id gateA-C-fb --probe-host 100.100.156.33 --ingress-port 8090 --mcp-mode nod-allowlist --vantage hub --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
 ```
 
 Exit codes: `0` every executed check passed (the row status in the evidence and in the printed JSON says
@@ -440,7 +461,8 @@ These are not automated and are marked in the plans and in the evidence limitati
    they cannot show what the model suggests; the row therefore stays `PENDING` for the owner's live call.
 4. **Counts identity.** Counts use a separate read-only native identity (`ACC_READBACK_*`). docs/15 forbids
    AI service roles from native reads. That identity must be able to read Appointment, Event, AI Session,
-   AI Verification Challenge, AI Confirmation and HD Ticket; if it cannot, the check fails (it does not
+   AI Verification Challenge, AI Confirmation, HD Ticket, Appointment Booking Settings, Holiday List, and
+   System Settings; if it cannot, the check fails (it does not
    guess). `AI Operation` is readable only by System Manager and AI Operations Manager, so the routing audit
    read may legitimately be `PENDING`.
    **Custom DocPerm caveat.** Once a DocType has any `Custom DocPerm` row, Frappe ignores that DocType's standard `DocPerm` rows for every role. If the DocType has **no** `Custom DocPerm` rows yet, adding one for the readback role must also copy each standard row of that DocType (same rights for every other role), or staff lose their own read. If it **already** has custom rows, keep them as they are (they may deliberately narrow access) and add only the readback row; do not re-copy the standard set. On 2026-12-04 this removed staff Event and Appointment read on acc-demo; it was fixed on 2026-12-08 by copying the 7 standard rows: 3 for Event (Desk User, System Manager, All) and 4 for Appointment (System Manager, Sales Manager, Sales User, Employee). No script in this repository creates the readback identity or its DocPerm rows, so the copy is a manual step on the site; check a staff read afterwards.

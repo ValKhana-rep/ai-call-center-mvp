@@ -461,17 +461,44 @@ class FakeSite:
         return None
 
     @staticmethod
-    def _matches(record: dict[str, Any], filters: dict[str, Any]) -> bool:
+    def _matches(record: dict[str, Any], filters: dict[str, Any] | list[Any]) -> bool:
+        if isinstance(filters, list):
+            for clause in filters:
+                if not isinstance(clause, (list, tuple)) or len(clause) != 3:
+                    return False
+                key, op, want = clause
+                have = record.get(str(key))
+                if op == "=" and have != want:
+                    return False
+                if op == "!=" and have == want:
+                    return False
+                if op == ">" and not (have is not None and str(have) > str(want)):
+                    return False
+                if op == "<" and not (have is not None and str(have) < str(want)):
+                    return False
+                if op == ">=" and not (have is not None and str(have) >= str(want)):
+                    return False
+                if op == "<=" and not (have is not None and str(have) <= str(want)):
+                    return False
+                if op == "like" and not str(have).startswith(str(want).rstrip("%")):
+                    return False
+                if op == "not in" and have in want:
+                    return False
+                if op not in ("=", "!=", ">", "<", ">=", "<=", "like", "not in"):
+                    raise ValueError(f"unsupported list-filter operator: {op!r}")
+            return True
         for key, want in filters.items():
             have = record.get(key)
-            if isinstance(want, list) and want and want[0] == "like":
+            if isinstance(want, list) and want:
+                if want[0] != "like":
+                    raise ValueError(f"unsupported list-filter operator: {want[0]!r}")
                 if not str(have).startswith(str(want[1]).rstrip("%")):
                     return False
             elif have != want:
                 return False
         return True
 
-    def _count(self, doctype: str, filters: dict[str, Any]) -> int:
+    def _count(self, doctype: str, filters: dict[str, Any] | list[Any]) -> int:
         return sum(1 for r in self._table(doctype).values() if self._matches(r, filters))
 
 
