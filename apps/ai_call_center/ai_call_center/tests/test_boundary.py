@@ -14,6 +14,7 @@ from frappe.tests.utils import FrappeTestCase
 from ai_call_center import (
 	boundary,
 	desk_guard,
+	hooks,
 	journal,
 	setup_guard,
 	staff_sessions,
@@ -721,6 +722,8 @@ class TestRouteAliases(BoundaryTestCase):
 			**staff_sessions.WRAPPED,
 			**setup_guard.GUARDED,
 			**upstream_guard.GUARDED_UPSTREAM,
+			# X-11b (docs/12 §1.11): methods with required arguments, guarded by name.
+			**upstream_guard.GUARDED_UPSTREAM_CALLS,
 			# The upload route's override on every dispatch name (upload_guard.OVERRIDE_KEYS), and Helpdesk's bulk_insert,
 			# which calls the upload handler in-process (upload_guard.BULK_INSERT_KEY).
 			**dict.fromkeys(upload_guard.OVERRIDE_KEYS, upload_guard.OVERRIDE_TARGET),
@@ -736,6 +739,18 @@ class TestRouteAliases(BoundaryTestCase):
 		self.assertEqual(
 			frappe.get_hooks("override_doctype_class", app_name="ai_call_center")["FCRM Settings"],
 			[upstream_guard.DOCTYPE_CONTROLLERS["FCRM Settings"]],
+		)
+		# X-11b: the ERPNext CRM Settings controller and the User Invitation before_insert guard (hooks.py).
+		self.assertEqual(
+			frappe.get_hooks("override_doctype_class", app_name="ai_call_center")["ERPNext CRM Settings"],
+			[upstream_guard.DOCTYPE_CONTROLLERS["ERPNext CRM Settings"]],
+		)
+		self.assertEqual(
+			hooks.doc_events["User Invitation"],
+			{
+				"before_insert": upstream_guard.USER_INVITATION_GUARD,
+				"validate": upstream_guard.USER_INVITATION_GUARD,
+			},
 		)
 		# The upload guard's table (upload_guard.UPLOAD_FILE_GUARDS) names exactly the setup wizard and upstream guards,
 		# native and wrapper paths alike, with the role each override enforces: Administrator for the setup wizard,

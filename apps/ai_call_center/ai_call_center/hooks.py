@@ -57,6 +57,8 @@ before_request = [
 	"ai_call_center.boundary.before_request",
 	# SEC-02d (docs/12 §1.7): a revoked staff sid re-cached in Redis resumes as an expired session.
 	"ai_call_center.staff_sessions.before_request",
+	# X-11b (docs/12 §1.11): the CRM, Telephony and Helpdesk call-log identity filters, installed once per process.
+	"ai_call_center.upstream_guard.install_identity_filters",
 ]
 # AUTO-02 (docs/12 §4.1): the `AI Automation` principal may reach only its own covered methods. `enforce`
 # (request gate) answers non-app requests first; `confine_principal` then refuses the allowlisted names.
@@ -100,6 +102,44 @@ override_whitelisted_methods = {
 		"ai_call_center.setup_guard.load_user_details"
 	),
 	"telephony.twilio.api.fetch_applications": "ai_call_center.upstream_guard.fetch_applications",
+	# X-11b (docs/12 §1.11; upstream_guard.GUARDED_UPSTREAM_CALLS): methods that take required arguments. The
+	# upload route cannot reach them (it calls a method with no arguments), so they are not in upload_guard.
+	"crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.prefill_quotation_items": (
+		"ai_call_center.upstream_guard.prefill_quotation_items"
+	),
+	"telephony.api.get_call_log": "ai_call_center.upstream_guard.get_call_log",
+	"telephony.api.get_contact_by_phone_number": "ai_call_center.upstream_guard.get_contact_by_phone_number",
+	"telephony.api.create_call_log": "ai_call_center.upstream_guard.create_call_log",
+	"crm.api.settings.create_email_account": "ai_call_center.upstream_guard.crm_create_email_account",
+	"helpdesk.api.settings.email.create_email_account": (
+		"ai_call_center.upstream_guard.helpdesk_create_email_account"
+	),
+	# X-11b addendum (assessment A22, A12, A14; upstream_guard.GUARDED_UPSTREAM_CALLS): the CRM phone lookups and the
+	# Frappe sidebar and dock unmark methods, which take required arguments.
+	"crm.integrations.api.get_contact_by_phone_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
+	),
+	"crm.integrations.api.get_contact_lead_or_deal_from_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_lead_or_deal_from_number"
+	),
+	"crm.integrations.twilio.api.get_contact_by_phone_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
+	),
+	"crm.integrations.exotel.handler.get_contact_by_phone_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
+	),
+	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_contact_by_phone_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
+	),
+	"crm.api.whatsapp.get_contact_lead_or_deal_from_number": (
+		"ai_call_center.upstream_guard.crm_get_contact_lead_or_deal_from_number"
+	),
+	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log": "ai_call_center.upstream_guard.crm_get_call_log",
+	"frappe.desk.doctype.sidebar.sidebar.reset_app_sidebar": "ai_call_center.upstream_guard.reset_app_sidebar",
+	"frappe.desk.doctype.sidebar.sidebar.unmark_as_standard": (
+		"ai_call_center.upstream_guard.sidebar_unmark_as_standard"
+	),
+	"frappe.desk.doctype.dock.dock.unmark_as_standard": "ai_call_center.upstream_guard.dock_unmark_as_standard",
 	# Upload route guard (upload_guard, docs/12 §1.11): frappe.handler.upload_file resolves a form ``method`` without the
 	# override map, so the override sits on the dispatch of every name (legacy cmd, v1, v2, MCP call_method; the dotted
 	# aliases are frappe.handler.upload_file, frappe.api.v2.upload_file and helpdesk.extends.data_import.upload_file), and
@@ -268,6 +308,12 @@ doc_events = {
 		"on_trash": "ai_call_center.call_guard.guard_call_log_write",
 		"before_rename": "ai_call_center.call_guard.guard_call_log_write",
 	},
+	# X-11b F-5 (docs/12 §1.11): an Agent Manager may not mint an Agent Manager or System Manager by invitation (Helpdesk
+	# allowed_roles), on insert or on a subsequent edit. Refused unless System Manager.
+	"User Invitation": {
+		"before_insert": "ai_call_center.upstream_guard.guard_user_invitation",
+		"validate": "ai_call_center.upstream_guard.guard_user_invitation",
+	},
 	# X-03: Frappe's Version stores User.api_key (a plain Data field) in plaintext on every change; the
 	# guard masks it before the row is inserted (version_guard.py). Only ONE "Version" key may exist here.
 	"Version": {"before_insert": "ai_call_center.version_guard.mask_user_version"},
@@ -368,6 +414,9 @@ override_doctype_class = {
 	# not override_whitelisted_methods targets; refused unless System Manager (docs/12 §1.11). Must equal
 	# ai_call_center.upstream_guard.DOCTYPE_CONTROLLERS (asserted by the test suite).
 	"FCRM Settings": "ai_call_center.upstream_guard.GuardedFCRMSettings",
+	# X-11b G-3 (docs/12 §1.11): ERPNext CRM Settings methods refuse unless System Manager or Sales Manager. Must equal
+	# the upstream_guard.DOCTYPE_CONTROLLERS entry (asserted by the test suite).
+	"ERPNext CRM Settings": "ai_call_center.upstream_guard.GuardedERPNextCRMSettings",
 }
 
 # Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): Nod-only principals
