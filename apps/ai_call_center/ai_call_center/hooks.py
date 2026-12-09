@@ -41,7 +41,12 @@ after_migrate = [
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
-before_job = ["ai_call_center.booking_guard.before_follow_digest_job"]
+before_job = [
+	"ai_call_center.booking_guard.before_follow_digest_job",
+	# X-11b (docs/12 §1.11): the same idempotent identity-filter install, so RQ workers (no before_request) format call
+	# logs through the filters too.
+	"ai_call_center.upstream_guard.install_identity_filters",
+]
 
 scheduler_events = {
 	"daily": ["ai_call_center.seeding.ensure_holiday_list"],

@@ -233,7 +233,13 @@ STAND_INS = (
 		["Agent", "Agent Manager"],
 		["Sales User", "Sales Manager", "System Manager"],
 	),
-	("create_call_log", upstream_guard.check_create_call_log, {}, ["Agent", "Agent Manager"], ["System Manager"]),
+	(
+		"create_call_log",
+		upstream_guard.check_create_call_log,
+		{},
+		["Agent", "Agent Manager"],
+		["System Manager"],
+	),
 	(
 		"crm.create_email_account",
 		upstream_guard.check_create_email_account,
@@ -291,10 +297,17 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 
 	def _make_deal(self) -> str:
 		status = frappe.get_all("CRM Deal Status", filters={"type": ["!=", "Lost"]}, limit=1, pluck="name")
-		doc = frappe.get_doc(
-			{"doctype": "CRM Deal", **({"status": status[0]} if status else {})}
-		).insert(ignore_permissions=True)
-		self.addCleanup(frappe.delete_doc, "CRM Deal", doc.name, ignore_permissions=True, force=True)
+		doc = frappe.get_doc({"doctype": "CRM Deal", **({"status": status[0]} if status else {})}).insert(
+			ignore_permissions=True
+		)
+		self.addCleanup(
+			frappe.delete_doc,
+			"CRM Deal",
+			doc.name,
+			ignore_permissions=True,
+			force=True,
+			delete_permanently=True,
+		)
 		return doc.name
 
 	def _make_call_log(self) -> str:
@@ -308,7 +321,14 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 				"type": "Incoming",
 			}
 		).insert(ignore_permissions=True)
-		self.addCleanup(frappe.delete_doc, "TP Call Log", doc.name, ignore_permissions=True, force=True)
+		self.addCleanup(
+			frappe.delete_doc,
+			"TP Call Log",
+			doc.name,
+			ignore_permissions=True,
+			force=True,
+			delete_permanently=True,
+		)
 		return doc.name
 
 	def test_stand_in_guards_refuse_unauthorised_roles_before_the_target_and_forward_for_allowed(
@@ -487,10 +507,12 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 
 		def _cleanup() -> None:
 			for agent in frappe.get_all("HD Agent", filters={"user": email}, pluck="name"):
-				frappe.delete_doc("HD Agent", agent, ignore_permissions=True, force=True)
+				frappe.delete_doc(
+					"HD Agent", agent, ignore_permissions=True, force=True, delete_permanently=True
+				)
 			frappe.db.delete("User Invitation", {"email": email})
 			if frappe.db.exists("User", email):
-				frappe.delete_doc("User", email, ignore_permissions=True, force=True)
+				frappe.delete_doc("User", email, ignore_permissions=True, force=True, delete_permanently=True)
 			frappe.db.commit()
 
 		self.addCleanup(_cleanup)
@@ -690,10 +712,14 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 			self.residue.user("x11btpam", ["Agent Manager"]),
 		)
 		for principal in refused:
-			for method, path, kwargs in routes("telephony.api.get_contact_by_phone_number", {"phone_number": "5550100"}):
+			for method, path, kwargs in routes(
+				"telephony.api.get_contact_by_phone_number", {"phone_number": "5550100"}
+			):
 				response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
 				self.assertEqual(response.status, 403, (principal.user, path, response.body))
-				self.assertEqual(error_type(response.body), "PermissionError", (principal.user, path, response.body))
+				self.assertEqual(
+					error_type(response.body), "PermissionError", (principal.user, path, response.body)
+				)
 		spy = Spy("telephony_phone")
 		wrapped = upstream_guard.guarded_call(
 			spy,
@@ -734,9 +760,15 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		).insert(ignore_permissions=True)
 
 		def _cleanup_contacts() -> None:
-			frappe.delete_doc("User Permission", perm.name, ignore_permissions=True, force=True)
-			frappe.delete_doc("Contact", c_ok.name, ignore_permissions=True, force=True)
-			frappe.delete_doc("Contact", c_hidden.name, ignore_permissions=True, force=True)
+			frappe.delete_doc(
+				"User Permission", perm.name, ignore_permissions=True, force=True, delete_permanently=True
+			)
+			frappe.delete_doc(
+				"Contact", c_ok.name, ignore_permissions=True, force=True, delete_permanently=True
+			)
+			frappe.delete_doc(
+				"Contact", c_hidden.name, ignore_permissions=True, force=True, delete_permanently=True
+			)
 			frappe.db.commit()
 
 		self.addCleanup(_cleanup_contacts)
@@ -749,17 +781,23 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 				telephony_api.get_contact_by_phone_number(hidden_phone).get("name"), c_hidden.name
 			)
 
-		for method, path, kwargs in routes("telephony.api.get_contact_by_phone_number", {"phone_number": ok_phone}):
+		for method, path, kwargs in routes(
+			"telephony.api.get_contact_by_phone_number", {"phone_number": ok_phone}
+		):
 			r_ok = http(method, path, headers={**sales.auth, **ACCEPT}, **kwargs)
 			self.assertEqual(r_ok.status, 200, (path, r_ok.body))
 			self.assertEqual(returned(path, r_ok)["name"], c_ok.name, path)
 
-		for method, path, kwargs in routes("telephony.api.get_contact_by_phone_number", {"phone_number": hidden_phone}):
+		for method, path, kwargs in routes(
+			"telephony.api.get_contact_by_phone_number", {"phone_number": hidden_phone}
+		):
 			r_hidden = http(method, path, headers={**sales.auth, **ACCEPT}, **kwargs)
 			self.assertEqual(r_hidden.status, 200, (path, r_hidden.body))
 			self.assertEqual(returned(path, r_hidden), {"mobile_no": hidden_phone}, path)
 
-		for method, path, kwargs in routes("telephony.api.get_contact_by_phone_number", {"phone_number": miss_phone}):
+		for method, path, kwargs in routes(
+			"telephony.api.get_contact_by_phone_number", {"phone_number": miss_phone}
+		):
 			r_miss = http(method, path, headers={**sales.auth, **ACCEPT}, **kwargs)
 			self.assertEqual(r_miss.status, 200, (path, r_miss.body))
 			self.assertEqual(returned(path, r_miss), {"mobile_no": miss_phone}, path)
@@ -783,8 +821,20 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		).insert(ignore_permissions=True)
 
 		def _cleanup_perms() -> None:
-			frappe.delete_doc("User Permission", perm_deal.name, ignore_permissions=True, force=True)
-			frappe.delete_doc("User Permission", perm_call.name, ignore_permissions=True, force=True)
+			frappe.delete_doc(
+				"User Permission",
+				perm_deal.name,
+				ignore_permissions=True,
+				force=True,
+				delete_permanently=True,
+			)
+			frappe.delete_doc(
+				"User Permission",
+				perm_call.name,
+				ignore_permissions=True,
+				force=True,
+				delete_permanently=True,
+			)
 			frappe.db.commit()
 
 		self.addCleanup(_cleanup_perms)
@@ -976,18 +1026,29 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 				)
 				self.assertEqual(response.status, 403, (principal.user, CRM_CALL_LOG_V2_ROUTE, response.body))
 				self.assertEqual(
-					error_type(response.body), "PermissionError", (principal.user, CRM_CALL_LOG_V2_ROUTE, response.body)
+					error_type(response.body),
+					"PermissionError",
+					(principal.user, CRM_CALL_LOG_V2_ROUTE, response.body),
 				)
 		self.assertEqual(lookups, [], "the CRM lookup ran for a refused caller")
 
 	def test_sales_user_lookup_returns_a_record_only_when_it_can_read_it(self) -> None:
 		self.addCleanup(frappe.db.commit)  # runs after the deletes below (reissue_keys commits the fixtures)
 		sales = self.residue.user("x11bsl", ["Sales User"])
-		contact = frappe.get_doc(
-			{"doctype": "Contact", "first_name": f"X11B-{uuid.uuid4().hex[:8]}"}
-		).insert(ignore_permissions=True)
-		self.addCleanup(frappe.delete_doc, "Contact", contact.name, ignore_permissions=True, force=True)
-		lead_status = frappe.get_all("CRM Lead Status", filters={"type": ["!=", "Lost"]}, limit=1, pluck="name")
+		contact = frappe.get_doc({"doctype": "Contact", "first_name": f"X11B-{uuid.uuid4().hex[:8]}"}).insert(
+			ignore_permissions=True
+		)
+		self.addCleanup(
+			frappe.delete_doc,
+			"Contact",
+			contact.name,
+			ignore_permissions=True,
+			force=True,
+			delete_permanently=True,
+		)
+		lead_status = frappe.get_all(
+			"CRM Lead Status", filters={"type": ["!=", "Lost"]}, limit=1, pluck="name"
+		)
 		lead = frappe.get_doc(
 			{
 				"doctype": "CRM Lead",
@@ -996,8 +1057,17 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 				**({"status": lead_status[0]} if lead_status else {}),
 			}
 		).insert(ignore_permissions=True)
-		self.addCleanup(frappe.delete_doc, "CRM Lead", lead.name, ignore_permissions=True, force=True)
-		deal_status = frappe.get_all("CRM Deal Status", filters={"type": ["!=", "Lost"]}, limit=1, pluck="name")
+		self.addCleanup(
+			frappe.delete_doc,
+			"CRM Lead",
+			lead.name,
+			ignore_permissions=True,
+			force=True,
+			delete_permanently=True,
+		)
+		deal_status = frappe.get_all(
+			"CRM Deal Status", filters={"type": ["!=", "Lost"]}, limit=1, pluck="name"
+		)
 		deal = frappe.get_doc(
 			{
 				"doctype": "CRM Deal",
@@ -1005,11 +1075,25 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 				**({"status": deal_status[0]} if deal_status else {}),
 			}
 		).insert(ignore_permissions=True)
-		self.addCleanup(frappe.delete_doc, "CRM Deal", deal.name, ignore_permissions=True, force=True)
+		self.addCleanup(
+			frappe.delete_doc,
+			"CRM Deal",
+			deal.name,
+			ignore_permissions=True,
+			force=True,
+			delete_permanently=True,
+		)
 		hidden_deal = frappe.get_doc(
 			{"doctype": "CRM Deal", **({"status": deal_status[0]} if deal_status else {})}
 		).insert(ignore_permissions=True)
-		self.addCleanup(frappe.delete_doc, "CRM Deal", hidden_deal.name, ignore_permissions=True, force=True)
+		self.addCleanup(
+			frappe.delete_doc,
+			"CRM Deal",
+			hidden_deal.name,
+			ignore_permissions=True,
+			force=True,
+			delete_permanently=True,
+		)
 		# What the native returns when nothing matches: the reference a refusal must be indistinguishable from.
 		with patch.object(crm_integrations_api, "get_contact", lambda phone, *a, **k: {"mobile_no": phone}):
 			expected_not_found = crm_integrations_api.get_contact_by_phone_number(PHONE)
@@ -1066,7 +1150,14 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		other_contact = frappe.get_doc(
 			{"doctype": "Contact", "first_name": f"X11B-{uuid.uuid4().hex[:8]}"}
 		).insert(ignore_permissions=True)
-		self.addCleanup(frappe.delete_doc, "Contact", other_contact.name, ignore_permissions=True, force=True)
+		self.addCleanup(
+			frappe.delete_doc,
+			"Contact",
+			other_contact.name,
+			ignore_permissions=True,
+			force=True,
+			delete_permanently=True,
+		)
 		perm = frappe.get_doc(
 			{
 				"doctype": "User Permission",
@@ -1075,13 +1166,24 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 				"for_value": other_contact.name,
 			}
 		).insert(ignore_permissions=True)
-		self.addCleanup(frappe.delete_doc, "User Permission", perm.name, ignore_permissions=True, force=True)
+		self.addCleanup(
+			frappe.delete_doc,
+			"User Permission",
+			perm.name,
+			ignore_permissions=True,
+			force=True,
+			delete_permanently=True,
+		)
 		with patch.object(crm_integrations_api, "get_contact", lambda *a, **k: dict(record_good_deal)):
 			with as_user(sales.user):
 				refused_contact = upstream_guard.crm_get_contact_by_phone_number(phone_number=PHONE)
 				refused_pair = upstream_guard.crm_get_contact_lead_or_deal_from_number(number=PHONE)
-		self.assertEqual(refused_contact, expected_not_found, "unreadable contact leaked deal or differed from not-found")
-		self.assertEqual(refused_pair, (None, None), "unreadable contact leaked deal or differed from not-found")
+		self.assertEqual(
+			refused_contact, expected_not_found, "unreadable contact leaked deal or differed from not-found"
+		)
+		self.assertEqual(
+			refused_pair, (None, None), "unreadable contact leaked deal or differed from not-found"
+		)
 		self.assertEqual(refused_pair, expected_pair_not_found)
 
 		# Reception keeps the lookup over HTTP: a Sales User reaches the native and gets its own shape back.
@@ -1100,7 +1202,14 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 
 		def make(doctype: str, values: dict[str, Any]) -> Any:
 			doc = frappe.get_doc({"doctype": doctype, **values}).insert(ignore_permissions=True)
-			self.addCleanup(frappe.delete_doc, doctype, doc.name, ignore_permissions=True, force=True)
+			self.addCleanup(
+				frappe.delete_doc,
+				doctype,
+				doc.name,
+				ignore_permissions=True,
+				force=True,
+				delete_permanently=True,
+			)
 			return doc
 
 		def contact(phone: str) -> Any:
@@ -1161,7 +1270,9 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 
 	def _make(self, doctype: str, values: dict[str, Any]) -> Any:
 		doc = frappe.get_doc({"doctype": doctype, **values}).insert(ignore_permissions=True)
-		self.addCleanup(frappe.delete_doc, doctype, doc.name, ignore_permissions=True, force=True)
+		self.addCleanup(
+			frappe.delete_doc, doctype, doc.name, ignore_permissions=True, force=True, delete_permanently=True
+		)
 		return doc
 
 	def _crm_call_log(self, call_type: str, other_party: str, **values: Any) -> str:
@@ -1353,8 +1464,8 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 				self.assertEqual(call["_caller"], identity, (label, record.name))
 
 	def test_telephony_call_log_links_and_names_a_contact_only_for_a_permitted_caller(self) -> None:
-		"""F-1, F-3: TP Agent without a Sales role gets no Contact link and no name; a Sales User gets both for a Contact
-		they can read, and neither for one they cannot."""
+		"""F-1, F-3: create_call_log links a Contact only for a Sales User that can read it (TP Agent alone: no link);
+		get_call_log names a Contact only to a caller that can read it, and returns the stored link rows unchanged."""
 		self.addCleanup(frappe.db.commit)  # runs after the deletes below (reissue_keys commits the fixtures)
 		agent = self.residue.user("x11btlt", ["TP Agent"])
 		sales = self.residue.user("x11btls", ["Sales User", "TP Agent"])
@@ -1382,7 +1493,14 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 
 		def create(principal: Principal, phone: str) -> tuple[str, Any]:
 			call_id = f"X11B-{uuid.uuid4().hex[:8]}"
-			self.addCleanup(frappe.delete_doc, "TP Call Log", call_id, ignore_permissions=True, force=True)
+			self.addCleanup(
+				frappe.delete_doc,
+				"TP Call Log",
+				call_id,
+				ignore_permissions=True,
+				force=True,
+				delete_permanently=True,
+			)
 			response = self._post(
 				principal,
 				"telephony.api.create_call_log",
@@ -1408,7 +1526,14 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 
 		# A log linked by the system (Administrator, as an integration would): the read side must filter it too.
 		system_log = f"X11B-{uuid.uuid4().hex[:8]}"
-		self.addCleanup(frappe.delete_doc, "TP Call Log", system_log, ignore_permissions=True, force=True)
+		self.addCleanup(
+			frappe.delete_doc,
+			"TP Call Log",
+			system_log,
+			ignore_permissions=True,
+			force=True,
+			delete_permanently=True,
+		)
 		telephony_api.create_call_log(
 			system_log, "Manual", shown_phone, "5550100", 0, "Completed", "Incoming", None, None, []
 		)
@@ -1439,8 +1564,80 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 
 		read = self._post(agent, "telephony.api.get_call_log", {"name": system_log})
 		self.assertEqual(read.message["_caller"], {"label": "Unknown", "image": None})
-		self.assertEqual(linked(read.message), [])
-		self.assertNotIn(shown.full_name, json.dumps(read.body))
+		# The stored link row is returned as it is (Helpdesk's editor saves `links` back); the name and image are not.
+		self.assertEqual(linked(read.message), [shown.name])
+		self.assertNotIn(shown.image, json.dumps(read.body))
+
+	def test_telephony_get_call_log_names_with_contact_read_and_keeps_stored_links(self) -> None:
+		"""Helpdesk's rule for naming (read on the Contact, no Sales role), and no stored link row dropped: an Agent that
+		reads one Contact sees that name and not the other, and Helpdesk's editor round trip (`get_call_log`, then
+		`frappe.client.set_value` with the returned `links`) leaves both stored Contact rows in place."""
+		self.addCleanup(frappe.db.commit)  # runs after the deletes below (reissue_keys commits the fixtures)
+		agent = self.residue.user("x11btlh", ["Agent", "TP Agent"])
+
+		def contact(phone: str) -> Any:
+			tag = uuid.uuid4().hex[:8]
+			return self._make(
+				"Contact",
+				{
+					"first_name": f"X11B-{tag}",
+					"image": f"https://example.test/{tag}.png",
+					"phone_nos": [{"phone": phone, "is_primary_phone": 1}],
+				},
+			)
+
+		shown_phone, hidden_phone = "5550177511", "5550177612"
+		shown, hidden = contact(shown_phone), contact(hidden_phone)
+		self._make("User Permission", {"user": agent.user, "allow": "Contact", "for_value": shown.name})
+		reissue_keys(agent)
+		with as_user(agent.user):
+			self.assertTrue(frappe.has_permission("Contact", ptype="read", doc=shown.name))
+			self.assertFalse(frappe.has_permission("Contact", ptype="read", doc=hidden.name))
+
+		def call_log(phone: str, *contacts: Any) -> str:
+			return self._make(
+				"TP Call Log",
+				{
+					"id": f"X11B-{uuid.uuid4().hex[:8]}",
+					"type": "Incoming",
+					"status": "Completed",
+					"from": phone,
+					"to": "5550100",
+					"links": [{"link_doctype": "Contact", "link_name": c.name} for c in contacts],
+				},
+			).name
+
+		def contact_links(name: str) -> set[str]:
+			frappe.db.commit()  # a new snapshot, so the request's rows are visible
+			filters = {"parenttype": "TP Call Log", "parent": name, "link_doctype": "Contact"}
+			return set(frappe.get_all("Dynamic Link", filters=filters, pluck="link_name"))
+
+		shown_log = call_log(shown_phone, shown, hidden)
+		hidden_log = call_log(hidden_phone, hidden, shown)
+		frappe.db.commit()
+
+		named = self._post(agent, "telephony.api.get_call_log", {"name": shown_log})
+		self.assertEqual(named.message["_caller"], {"label": shown.full_name, "image": shown.image})
+		unnamed = self._post(agent, "telephony.api.get_call_log", {"name": hidden_log})
+		self.assertEqual(unnamed.message["_caller"], {"label": "Unknown", "image": None})
+		self.assertNotIn(hidden.image, json.dumps(unnamed.body))
+		for read, log in ((named, shown_log), (unnamed, hidden_log)):
+			stored = {row["link_name"] for row in read.message["links"] if row["link_doctype"] == "Contact"}
+			self.assertEqual(stored, {shown.name, hidden.name}, log)
+
+		# Helpdesk's call-log editor: load through get_call_log, save `links` back through set_value.
+		for read, log in ((named, shown_log), (unnamed, hidden_log)):
+			saved = self._post(
+				agent,
+				"frappe.client.set_value",
+				{
+					"doctype": "TP Call Log",
+					"name": log,
+					"fieldname": {"status": "Completed", "links": read.message["links"]},
+				},
+			)
+			self.assertEqual(saved.status, 200, saved.body)
+			self.assertEqual(contact_links(log), {shown.name, hidden.name}, log)
 
 	def test_helpdesk_call_logs_name_and_link_only_readable_contacts(self) -> None:
 		"""Helpdesk's call-log list and a ticket's calls: an Agent sees a Contact they can read, and neither the name nor
@@ -1554,15 +1751,21 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			(SIDEBAR_UNMARK, {"sidebar": "X11B-SIDEBAR"}),
 			(DOCK_UNMARK, {"app": "frappe"}),
 		)
-		with patch.object(frappe_sidebar, "check_developer_mode", lambda: reached_developer_mode_check("sidebar")):
-			with patch.object(frappe_dock, "check_developer_mode", lambda: reached_developer_mode_check("dock")):
+		with patch.object(
+			frappe_sidebar, "check_developer_mode", lambda: reached_developer_mode_check("sidebar")
+		):
+			with patch.object(
+				frappe_dock, "check_developer_mode", lambda: reached_developer_mode_check("dock")
+			):
 				for principal in refused:
 					for native, payload in cases:
 						for method, path, kwargs in routes(native, payload):
 							response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
 							label = (principal.user, native, path)
 							self.assertEqual(response.status, 403, (label, response.body))
-							self.assertEqual(error_type(response.body), "PermissionError", (label, response.body))
+							self.assertEqual(
+								error_type(response.body), "PermissionError", (label, response.body)
+							)
 				self.assertEqual(gate_calls, [], "a native ran for a refused caller")
 				for principal in allowed:
 					for native, payload in cases:
@@ -1570,6 +1773,8 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 							response = http(method, path, headers={**principal.auth, **ACCEPT}, **kwargs)
 							label = (principal.user, native, path)
 							# The role check passed, so the native ran up to its developer-mode check and stopped there.
-							self.assertEqual(error_type(response.body), "ValidationError", (label, response.body))
+							self.assertEqual(
+								error_type(response.body), "ValidationError", (label, response.body)
+							)
 				expected_calls = len(allowed) * sum(len(routes(n, p)) for n, p in cases)
 				self.assertEqual(len(gate_calls), expected_calls, gate_calls)

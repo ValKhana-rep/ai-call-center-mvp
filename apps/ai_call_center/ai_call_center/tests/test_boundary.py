@@ -637,7 +637,11 @@ class TestRouteAliases(BoundaryTestCase):
 					"events": (),
 				},
 				"ai_call_center.api.booking.find_slots": {"keyed": False, "kind": None, "events": ()},
-				"ai_call_center.api.booking.get_my_appointments": {"keyed": False, "kind": None, "events": ()},
+				"ai_call_center.api.booking.get_my_appointments": {
+					"keyed": False,
+					"kind": None,
+					"events": (),
+				},
 				"ai_call_center.api.booking.propose_booking": {
 					"keyed": True,
 					"kind": "booking.propose",
@@ -751,6 +755,23 @@ class TestRouteAliases(BoundaryTestCase):
 				"before_insert": upstream_guard.USER_INVITATION_GUARD,
 				"validate": upstream_guard.USER_INVITATION_GUARD,
 			},
+		)
+		# X-11b: the identity filters install on web workers (before_request) and on RQ workers (before_job); both
+		# lists are pinned exactly, so a dropped or reordered entry fails here.
+		self.assertEqual(
+			hooks.before_request,
+			[
+				"ai_call_center.boundary.before_request",
+				"ai_call_center.staff_sessions.before_request",
+				"ai_call_center.upstream_guard.install_identity_filters",
+			],
+		)
+		self.assertEqual(
+			hooks.before_job,
+			[
+				"ai_call_center.booking_guard.before_follow_digest_job",
+				"ai_call_center.upstream_guard.install_identity_filters",
+			],
 		)
 		# The upload guard's table (upload_guard.UPLOAD_FILE_GUARDS) names exactly the setup wizard and upstream guards,
 		# native and wrapper paths alike, with the role each override enforces: Administrator for the setup wizard,
