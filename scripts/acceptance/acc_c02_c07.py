@@ -69,6 +69,8 @@ ROLES = ("trusted_runtime", "receptionist", "readback")
 class ConcurrencyOutcome(Outcome):
     slot_id: str = ""
     concurrency: int = 0
+    pool_capacity: int | None = None
+    open_before: int = 0
     winner_appointment: str = ""
     winner_operation: str = ""
     winner_event: str = ""
@@ -131,6 +133,38 @@ def _flow(
     receptionist = settings.credential("receptionist")
     readback = settings.credential("readback")
 
+    booking_cfg = row(
+        client,
+        readback,
+        "Appointment Booking Settings",
+        "Appointment Booking Settings",
+        ("enable_scheduling", "number_of_agents"),
+    )
+    outcome.pool_capacity = (
+        int(booking_cfg.get("number_of_agents") or 0) if booking_cfg is not None else None
+    )
+    pool_ok = outcome.pool_capacity == 1
+    outcome.check(
+        "pool capacity (number_of_agents) == 1 for C-07",
+        pool_ok,
+        f"number_of_agents={outcome.pool_capacity}",
+    )
+
+    slot_dt = scheduled_time_for_slot(outcome.slot_id)
+    before = read_counts(
+        client, readback, operation_id=None, slot_id=outcome.slot_id, contact_ref=contact_ref
+    )
+    open_before = client.get_count(
+        "Appointment", {"scheduled_time": slot_dt, "status": "Open"}, readback
+    )
+    outcome.open_before = open_before
+    if not outcome.check(
+        "target slot is free before the race (open_before == 0)",
+        open_before == 0,
+        f"open_before={open_before}",
+    ):
+        return
+
     prepared: list[tuple[str, str, str]] = []
     for idx in range(outcome.concurrency):
         session_token = verified_session(
@@ -146,14 +180,6 @@ def _flow(
         key = new_key()
         outcome.hold(key)
         prepared.append((session_token, proposal.confirmation_token, key))
-
-    slot_dt = scheduled_time_for_slot(outcome.slot_id)
-    before = read_counts(
-        client, readback, operation_id=None, slot_id=outcome.slot_id, contact_ref=contact_ref
-    )
-    open_before = client.get_count(
-        "Appointment", {"scheduled_time": slot_dt, "status": "Open"}, readback
-    )
 
     barrier = threading.Barrier(len(prepared))
 
@@ -309,6 +335,22 @@ def build_records(
             "Concurrent booking requests respect pool capacity 1 (covered by combined 15:00 run)",
         ),
     ):
+        elem_status = status
+        elem_missing = missing
+        if elem == "C-07" and outcome.pool_capacity != 1:
+            elem_status = STATUS_PARTIAL
+            elem_missing = (
+                f"INDETERMINATE: pool capacity number_of_agents={outcome.pool_capacity!r} != 1",
+            )
+        elif elem == "C-02" and outcome.pool_capacity != 1:
+            c02_failed = [
+                c.name
+                for c in outcome.checks
+                if not c.passed and c.name != "pool capacity (number_of_agents) == 1 for C-07"
+            ]
+            if outcome.completed and not c02_failed:
+                elem_status = STATUS_PASS
+                elem_missing = ()
         records.append(
             EvidenceRecord(
                 element=elem,
@@ -324,8 +366,8 @@ def build_records(
                 limitations=limitations,
                 label=LABEL_LIVE,
                 tier=TIER,
-                status=status,
-                missing=missing,
+                status=elem_status,
+                missing=elem_missing,
             )
         )
     return records
@@ -404,7 +446,13 @@ def main(
             "run_id": run_id,
             "slot_id": outcome.slot_id,
             "concurrency": outcome.concurrency,
+            "pool_capacity": outcome.pool_capacity,
+            "open_before": outcome.open_before,
             "overlap_observed": outcome.overlap_observed,
+            "request_windows": [
+                {"request": idx, "send": send, "recv": recv}
+                for idx, (send, recv) in enumerate(outcome.request_windows)
+            ],
             "winner": outcome.winner_appointment,
             "operation_id": outcome.winner_operation,
             "completed": outcome.completed,

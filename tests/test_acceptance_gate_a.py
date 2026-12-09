@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import threading
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -54,6 +56,20 @@ def _slot_from_dt(dt: str) -> str:
     return f"slot-{dt[:10].replace('-', '')}-{dt[11:16].replace(':', '')}"
 
 
+def _request_json_body(request: urllib.request.Request) -> dict[str, Any]:
+    raw = request.data
+    if raw is None:
+        return {}
+    if isinstance(raw, (bytes, bytearray)):
+        text = bytes(raw).decode("utf-8")
+    elif isinstance(raw, memoryview):
+        text = raw.tobytes().decode("utf-8")
+    else:
+        raise TypeError(f"unexpected request.data type: {type(raw)!r}")
+    parsed = json.loads(text or "{}")
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
 class _GateFakeTransport(FakeSite):
     """Thread-safe FakeSite extension supporting Gate A drivers and negative failure toggles."""
 
@@ -66,11 +82,19 @@ class _GateFakeTransport(FakeSite):
         unauth_ping_200: bool = False,
         staff_reschedule_status: int = 200,
         staff_unrelated_417: bool = False,
+        staff_diagnostic_only_417: bool = False,
         staff_modified_by: str = "reception.staff@example.test",
         leave_event_open_on_cancel: bool = False,
+        leave_src_event_closed_on_loss: bool = False,
         skip_event_sync: bool = False,
         mcp_status: int = 404,
         enable_mcp: int = 0,
+        number_of_agents: int = 1,
+        advance_booking_days: int = 30,
+        holidays: list[dict[str, str]] | None = None,
+        stale_version_status: int = 409,
+        stale_version_code: str = "version_conflict",
+        c05_keep_new_slot_offered: bool = False,
         race_barrier: threading.Barrier | None = None,
         race_slot: str | None = None,
         serialize_sleep: float = 0.0,
@@ -83,20 +107,35 @@ class _GateFakeTransport(FakeSite):
         self.unauth_ping_200 = unauth_ping_200
         self.staff_reschedule_status = staff_reschedule_status
         self.staff_unrelated_417 = staff_unrelated_417
+        self.staff_diagnostic_only_417 = staff_diagnostic_only_417
         self.staff_modified_by = staff_modified_by
         self.leave_event_open_on_cancel = leave_event_open_on_cancel
+        self.leave_src_event_closed_on_loss = leave_src_event_closed_on_loss
         self.skip_event_sync = skip_event_sync
         self.mcp_status = mcp_status
         self.system_settings["enable_mcp"] = enable_mcp
+        self.system_settings["time_zone"] = "America/New_York"
+        self.stale_version_status = stale_version_status
+        self.stale_version_code = stale_version_code
+        self.c05_keep_new_slot_offered = c05_keep_new_slot_offered
         self.race_barrier = race_barrier
         self.race_slot = race_slot
         self.serialize_sleep = serialize_sleep
         self.slot_appointments: dict[str, int] = dict.fromkeys(self.occupied_slots, 1)
         self.slot_events: dict[str, int] = dict.fromkeys(self.occupied_slots, 1)
-        self.booking_settings = {
+        self.holiday_lists: dict[str, dict[str, Any]] = {
+            "Demo Holidays": {"name": "Demo Holidays", "holidays": list(holidays or [])}
+        }
+        self.booking_settings: dict[str, Any] = {
             "enable_scheduling": 1,
             "appointment_duration": 30,
-            "number_of_agents": 1,
+            "number_of_agents": number_of_agents,
+            "advance_booking_days": advance_booking_days,
+            "holiday_list": "Demo Holidays",
+            "availability_of_slots": [
+                {"day_of_week": d, "from_time": "09:00:00", "to_time": "17:00:00"}
+                for d in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
+            ],
         }
 
     def __call__(self, request: urllib.request.Request, timeout: float) -> tuple[int, str]:
@@ -111,7 +150,7 @@ class _GateFakeTransport(FakeSite):
             is_staff and method == "PUT" and path.startswith("/api/resource/Appointment/")
         )
         if is_raced and self.race_slot is not None:
-            raw_body = json.loads((request.data or b"{}").decode("utf-8"))
+            raw_body = _request_json_body(request)
             req_slot = raw_body.get("slot_id") or (
                 _slot_from_dt(str(raw_body["scheduled_time"]))
                 if "scheduled_time" in raw_body
@@ -167,10 +206,17 @@ class _GateFakeTransport(FakeSite):
         if path.endswith(".booking.find_slots"):
             status, raw = super().__call__(request, timeout)
             if status == 200:
+                qs = urllib.parse.parse_qs(parsed.query)
+                day = str(qs.get("local_date", ["2026-12-14"])[0]).replace("-", "")
                 payload = json.loads(raw)
-                slots = payload.get("message", {}).get("data", {}).get("slots", [])
+                all_slots = [
+                    {"slot_id": f"slot-{day}-{hhmm}"}
+                    for hhmm in ("0900", "1000", "1100", "1500", "1600", "1630")
+                ]
                 payload["message"]["data"]["slots"] = [
-                    s for s in slots if s.get("slot_id") not in self.occupied_slots
+                    s
+                    for s in all_slots
+                    if s["slot_id"] not in self.occupied_slots or self.c05_keep_new_slot_offered
                 ]
                 return 200, json.dumps(payload)
             return status, raw
@@ -207,6 +253,18 @@ class _GateFakeTransport(FakeSite):
 
         if path.endswith(".booking.cancel") and is_receptionist:
             return self._cancel(request)
+
+        if path.endswith("frappe.client.get") and not is_receptionist:
+            qs = urllib.parse.parse_qs(parsed.query)
+            doctype = qs.get("doctype", [""])[0]
+            name = qs.get("name", [""])[0]
+            if doctype == "Appointment Booking Settings":
+                return 200, json.dumps({"message": self.booking_settings})
+            if doctype == "Holiday List":
+                hl = self.holiday_lists.get(name)
+                if hl is None:
+                    return 404, json.dumps({"exc_type": "DoesNotExistError"})
+                return 200, json.dumps({"message": hl})
 
         if path.endswith("frappe.client.get_value") and not is_receptionist:
             qs = urllib.parse.parse_qs(parsed.query)
@@ -254,19 +312,30 @@ class _GateFakeTransport(FakeSite):
         if method == "GET":
             return 200, json.dumps({"data": doc})
         if method == "PUT":
-            body = json.loads((request.data or b"{}").decode("utf-8"))
+            body = _request_json_body(request)
             if "scheduled_time" in body:
                 if self.staff_reschedule_status != 200:
                     return self.staff_reschedule_status, json.dumps({"exc_type": "ValidationError"})
                 new_dt = str(body["scheduled_time"])
                 target_slot = _slot_from_dt(new_dt)
                 if target_slot in self.occupied_slots and not self.force_both_win:
+                    if self.leave_src_event_closed_on_loss:
+                        src_ev = doc.get("calendar_event")
+                        if src_ev and src_ev in self.events:
+                            self.events[src_ev]["status"] = "Closed"
                     msg = (
                         "unrelated error"
-                        if self.staff_unrelated_417
+                        if (self.staff_unrelated_417 or self.staff_diagnostic_only_417)
                         else "Time slot is not available"
                     )
-                    return 417, json.dumps({"exc_type": "ValidationError", "message": msg})
+                    err_body: dict[str, Any] = {
+                        "exc_type": "ValidationError",
+                        "exception": f"frappe.exceptions.ValidationError: {msg}",
+                        "_server_messages": json.dumps([json.dumps({"message": msg})]),
+                    }
+                    if self.staff_diagnostic_only_417:
+                        err_body["exc"] = '["Traceback: Time slot is not available"]'
+                    return 417, json.dumps(err_body)
                 old_slot = _slot_from_dt(str(doc.get("scheduled_time", "")))
                 self.occupied_slots.discard(old_slot)
                 if target_slot not in self.occupied_slots:
@@ -296,7 +365,7 @@ class _GateFakeTransport(FakeSite):
         return 405, "{}"
 
     def _propose(self, request: urllib.request.Request, timeout: float) -> tuple[int, str]:
-        body = json.loads((request.data or b"{}").decode("utf-8"))
+        body = _request_json_body(request)
         action = str(body.get("action", "book"))
         if action == "book":
             slot_id = str(body.get("slot_id", ""))
@@ -317,7 +386,9 @@ class _GateFakeTransport(FakeSite):
         if doc is None:
             return 404, json.dumps({"message": {"status": "rejected", "code": "not_found"}})
         if str(body.get("expected_version", "")) != str(doc.get("modified", "")):
-            return 409, json.dumps({"message": {"status": "rejected", "code": "version_conflict"}})
+            return self.stale_version_status, json.dumps(
+                {"message": {"status": "rejected", "code": self.stale_version_code}}
+            )
         if action == "reschedule":
             slot_id = str(body.get("slot_id", ""))
             if slot_id in self.occupied_slots:
@@ -346,7 +417,7 @@ class _GateFakeTransport(FakeSite):
         )
 
     def _book(self, request: urllib.request.Request, timeout: float) -> tuple[int, str]:
-        body = json.loads((request.data or b"{}").decode("utf-8"))
+        body = _request_json_body(request)
         slot_id = str(body.get("slot_id", ""))
         if slot_id in self.occupied_slots and not self.force_both_win:
             return 409, json.dumps(
@@ -372,7 +443,7 @@ class _GateFakeTransport(FakeSite):
         return status, raw
 
     def _reschedule(self, request: urllib.request.Request) -> tuple[int, str]:
-        body = json.loads((request.data or b"{}").decode("utf-8"))
+        body = _request_json_body(request)
         apmt_id = str(body.get("appointment_id", ""))
         new_slot = str(body.get("new_slot_id", ""))
         doc = self.appointments.get(apmt_id)
@@ -406,7 +477,7 @@ class _GateFakeTransport(FakeSite):
         )
 
     def _cancel(self, request: urllib.request.Request) -> tuple[int, str]:
-        body = json.loads((request.data or b"{}").decode("utf-8"))
+        body = _request_json_body(request)
         apmt_id = str(body.get("appointment_id", ""))
         doc = self.appointments.get(apmt_id)
         if doc is None:
@@ -508,12 +579,9 @@ def test_c01_happy_and_negative_paths(tmp_path: Path, monkeypatch: pytest.Monkey
         )
         == 1
     )
-    assert (
-        json.loads((tmp_path / "c01-offgrid" / "c01.records.json").read_text())["records"][0][
-            "status"
-        ]
-        == STATUS_FAIL
-    )
+    offgrid_bundle = json.loads((tmp_path / "c01-offgrid" / "c01.records.json").read_text())
+    assert offgrid_bundle["records"][0]["status"] == STATUS_PARTIAL
+    assert "INDETERMINATE" in offgrid_bundle["records"][0]["missing"][0]
 
     # Negative: occupied slot unexpectedly allowed to propose
     bad_site = _GateFakeTransport(
@@ -704,22 +772,38 @@ def test_frappe_boundary_happy_and_negative_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _apply_gate_env(monkeypatch, tmp_path)
-    # Missing explicit --probe-host / --ingress-port => exit 2
+    # Missing explicit --probe-host / --ingress-port / --mcp-mode => exit 2
     assert acc_frappe_boundary.main(["--run-id", "fb-missing-args", "--skip-docker"]) == 2
+    assert (
+        acc_frappe_boundary.main(
+            [
+                "--run-id",
+                "fb-missing-mcp",
+                "--probe-host",
+                "hub.example.test",
+                "--ingress-port",
+                "443",
+                "--skip-docker",
+            ]
+        )
+        == 2
+    )
 
     site = _GateFakeTransport()
 
     def _ports_ok(host: str, port: int, timeout: float) -> bool:
-        return port == 8090
+        return port == 443
 
     rc = acc_frappe_boundary.main(
         [
             "--run-id",
             "fb-pass",
             "--probe-host",
-            "100.100.156.33",
+            "hub.example.test",
             "--ingress-port",
-            "8090",
+            "443",
+            "--mcp-mode",
+            "disabled",
             "--vantage",
             "hub-test",
         ],
@@ -732,17 +816,20 @@ def test_frappe_boundary_happy_and_negative_paths(
     assert len(bundle["records"]) == 7
     assert all(r["status"] == STATUS_PASS for r in bundle["records"])
     assert bundle["metadata"]["vantage"] == "hub-test"
+    assert bundle["metadata"]["observed_vantage"]
 
-    # Negative: MCP returns 403 (NOT a pass; must be 404)
+    # Negative: MCP disabled mode returns 403 (NOT a pass; must be 404)
     mcp_403_site = _GateFakeTransport(mcp_status=403)
     rc_403 = acc_frappe_boundary.main(
         [
             "--run-id",
             "fb-mcp-403",
             "--probe-host",
-            "100.100.156.33",
+            "hub.example.test",
             "--ingress-port",
-            "8090",
+            "443",
+            "--mcp-mode",
+            "disabled",
             "--skip-docker",
         ],
         transport=mcp_403_site,
@@ -752,6 +839,96 @@ def test_frappe_boundary_happy_and_negative_paths(
     mcp_bundle = json.loads((tmp_path / "fb-mcp-403" / "frappe_boundary.records.json").read_text())
     statuses_403 = {r["element"]: r["status"] for r in mcp_bundle["records"]}
     assert statuses_403["FB-AUTH-01"] == STATUS_FAIL
+    assert "--skip-docker" in mcp_bundle["records"][0]["limitations"]
+
+    # Negative: disabled mode with enable_mcp=1 + 404 => FAIL
+    mcp_on_404_site = _GateFakeTransport(enable_mcp=1, mcp_status=404)
+    rc_on_404 = acc_frappe_boundary.main(
+        [
+            "--run-id",
+            "fb-mcp-on-404",
+            "--probe-host",
+            "hub.example.test",
+            "--ingress-port",
+            "443",
+            "--mcp-mode",
+            "disabled",
+            "--skip-docker",
+        ],
+        transport=mcp_on_404_site,
+        port_probe=_ports_ok,
+    )
+    assert rc_on_404 == 1
+    on_404_bundle = json.loads(
+        (tmp_path / "fb-mcp-on-404" / "frappe_boundary.records.json").read_text()
+    )
+    assert {r["element"]: r["status"] for r in on_404_bundle["records"]}[
+        "FB-AUTH-01"
+    ] == STATUS_FAIL
+
+    # Positive & negative: nod-allowlist mode (enable_mcp=1 + receptionist 403 => PASS; 200 => FAIL)
+    nod_ok_site = _GateFakeTransport(enable_mcp=1, mcp_status=403)
+    rc_nod_ok = acc_frappe_boundary.main(
+        [
+            "--run-id",
+            "fb-nod-ok",
+            "--probe-host",
+            "hub.example.test",
+            "--ingress-port",
+            "443",
+            "--mcp-mode",
+            "nod-allowlist",
+            "--skip-docker",
+        ],
+        transport=nod_ok_site,
+        port_probe=_ports_ok,
+    )
+    assert rc_nod_ok == 0
+    nod_bundle = json.loads((tmp_path / "fb-nod-ok" / "frappe_boundary.records.json").read_text())
+    assert all(r["status"] == STATUS_PASS for r in nod_bundle["records"])
+    assert "docs/12" in nod_bundle["records"][0]["limitations"]
+
+    nod_bad_site = _GateFakeTransport(enable_mcp=1, mcp_status=200)
+    rc_nod_bad = acc_frappe_boundary.main(
+        [
+            "--run-id",
+            "fb-nod-bad",
+            "--probe-host",
+            "hub.example.test",
+            "--ingress-port",
+            "443",
+            "--mcp-mode",
+            "nod-allowlist",
+            "--skip-docker",
+        ],
+        transport=nod_bad_site,
+        port_probe=_ports_ok,
+    )
+    assert rc_nod_bad == 1
+
+    # Negative (B1): probe-host/ingress-port mismatch against base_url => FB-NET-05 & FB-NET-01 FAIL
+    rc_unbound = acc_frappe_boundary.main(
+        [
+            "--run-id",
+            "fb-unbound",
+            "--probe-host",
+            "100.100.156.33",
+            "--ingress-port",
+            "8090",
+            "--mcp-mode",
+            "disabled",
+            "--skip-docker",
+        ],
+        transport=site,
+        port_probe=lambda h, p, t: p == 8090,
+    )
+    assert rc_unbound == 1
+    unbound_bundle = json.loads(
+        (tmp_path / "fb-unbound" / "frappe_boundary.records.json").read_text()
+    )
+    statuses_unbound = {r["element"]: r["status"] for r in unbound_bundle["records"]}
+    assert statuses_unbound["FB-NET-05"] == STATUS_FAIL
+    assert statuses_unbound["FB-NET-01"] == STATUS_FAIL
 
     # Negative: Port check without live control => FB-NET-01..04 INDETERMINATE (STATUS_PARTIAL)
     def _all_closed(host: str, port: int, timeout: float) -> bool:
@@ -762,9 +939,11 @@ def test_frappe_boundary_happy_and_negative_paths(
             "--run-id",
             "fb-no-ctrl",
             "--probe-host",
-            "100.100.156.33",
+            "hub.example.test",
             "--ingress-port",
-            "8090",
+            "443",
+            "--mcp-mode",
+            "disabled",
             "--skip-docker",
         ],
         transport=site,
@@ -837,3 +1016,117 @@ def test_aggregate_summary_status_mismatch(
     summary = json.loads(capsys.readouterr().out)
     assert summary["passed"] is False
     assert summary["status"] == STATUS_FAIL
+
+
+def test_sol_blocker_negative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from acc_client import AcceptanceClient
+
+    _apply_gate_env(monkeypatch, tmp_path)
+    settings = _gate_settings()
+
+    # B2: diagnostic-only "Time slot is not available" in exc traceback must FAIL C-12
+    diag_site = _GateFakeTransport(staff_diagnostic_only_417=True, serialize_sleep=0.05)
+    diag_outcome = acc_c12.run_staff_race(
+        AcceptanceClient(settings.base_url, transport=diag_site),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        source_hhmm="11:00",
+        target_hhmm="11:30",
+        run_id="c12-diag",
+    )
+    assert not diag_outcome.passed
+    assert len(diag_outcome.request_windows) == 2
+
+    # B2: source Event closed when staff loses must FAIL C-12
+    ev_closed_site = _GateFakeTransport(leave_src_event_closed_on_loss=True, serialize_sleep=0.05)
+    ev_closed_outcome = acc_c12.run_staff_race(
+        AcceptanceClient(settings.base_url, transport=ev_closed_site),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        source_hhmm="11:00",
+        target_hhmm="11:30",
+        run_id="c12-ev-closed",
+    )
+    assert not ev_closed_outcome.passed
+
+    # B3: past / holiday / out-of-window slot => INDETERMINATE (STATUS_PARTIAL), never PASS
+    c01_site = _GateFakeTransport(occupied_slots={"slot-20261214-1000"})
+    past_out = acc_c01.run_occupied_slot_check(
+        AcceptanceClient(settings.base_url, transport=c01_site),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        time_hhmm="10:00",
+        run_id="c01-past",
+        now_fn=lambda: datetime.datetime(2026, 12, 14, 12, 0, 0),
+    )
+    assert not past_out.passed
+    assert acc_c01.build_records(past_out, "loc", "rev")[0].status == STATUS_PARTIAL
+
+    hol_site = _GateFakeTransport(
+        occupied_slots={"slot-20261214-1000"},
+        holidays=[{"holiday_date": "2026-12-14"}],
+    )
+    hol_out = acc_c01.run_occupied_slot_check(
+        AcceptanceClient(settings.base_url, transport=hol_site),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        time_hhmm="10:00",
+        run_id="c01-hol",
+    )
+    assert not hol_out.passed
+    assert acc_c01.build_records(hol_out, "loc", "rev")[0].status == STATUS_PARTIAL
+
+    win_site = _GateFakeTransport(
+        occupied_slots={"slot-20261214-1000"},
+        advance_booking_days=1,
+    )
+    win_out = acc_c01.run_occupied_slot_check(
+        AcceptanceClient(settings.base_url, transport=win_site),
+        settings,
+        contact_ref="acc-synthetic-001@example.test",
+        local_date="2026-12-14",
+        time_hhmm="10:00",
+        run_id="c01-win",
+    )
+    assert not win_out.passed
+    assert acc_c01.build_records(win_out, "loc", "rev")[0].status == STATUS_PARTIAL
+
+    # B4: pre-occupied slot => FAIL; pool capacity != 1 => C-07 INDETERMINATE (STATUS_PARTIAL)
+    rc_busy = acc_c02_c07.main(
+        ["--run-id", "c02-busy", "--date", "2026-12-14", "--time", "15:00"],
+        transport=_GateFakeTransport(occupied_slots={"slot-20261214-1500"}),
+        runner=make_docker().runner,
+    )
+    assert rc_busy == 1
+
+    rc_cap2 = acc_c02_c07.main(
+        ["--run-id", "c02-cap2", "--date", "2026-12-14", "--time", "15:00"],
+        transport=_GateFakeTransport(number_of_agents=2, serialize_sleep=0.05),
+        runner=make_docker().runner,
+    )
+    assert rc_cap2 == 1
+    cap2_bundle = json.loads((tmp_path / "c02-cap2" / "c02_c07.records.json").read_text())
+    cap2_statuses = {r["element"]: r["status"] for r in cap2_bundle["records"]}
+    assert cap2_statuses["C-07"] == STATUS_PARTIAL
+    assert len(cap2_bundle["metadata"]["request_windows"]) == 4
+
+    # B5: stale version wrong code => FAIL; find_slots after reschedule fails => FAIL
+    rc_bad_ver = acc_c05.main(
+        ["--run-id", "c05-bad-ver", "--date", "2026-12-14"],
+        transport=_GateFakeTransport(
+            stale_version_status=400, stale_version_code="invalid_request"
+        ),
+        runner=make_docker().runner,
+    )
+    assert rc_bad_ver == 1
+
+    rc_bad_slots = acc_c05.main(
+        ["--run-id", "c05-bad-slots", "--date", "2026-12-14"],
+        transport=_GateFakeTransport(c05_keep_new_slot_offered=True),
+        runner=make_docker().runner,
+    )
+    assert rc_bad_slots == 1

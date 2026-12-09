@@ -39,7 +39,10 @@ from acc_flow import (
     API,
     CONFIRM,
     DEFAULT_CONTACT,
+    FIND_SLOTS,
     PROPOSE,
+    RESOURCE_ID,
+    SERVICE_CODE,
     Check,
     Outcome,
     row,
@@ -199,8 +202,10 @@ def _run_ai_leg(
         },
     )
     outcome.check_ai(
-        "propose_booking rejects stale expected_version",
-        not stale_prop.succeeded and 400 <= stale_prop.http_status < 500,
+        "propose_booking rejects stale expected_version with 409 version_conflict",
+        not stale_prop.succeeded
+        and stale_prop.http_status == 409
+        and stale_prop.code == "version_conflict",
         stale_prop.summary(),
     )
 
@@ -293,6 +298,32 @@ def _run_ai_leg(
         "booking.reschedule atomic: old slot released, Appointment & Event moved",
         resched_ok,
         f"resched={resched.summary()}, old_open={old_open}, new_open={new_open}",
+    ):
+        return False
+
+    slots_after = client.call(
+        FIND_SLOTS,
+        http_method="GET",
+        principal=receptionist,
+        session_token=sess,
+        params={"service_code": SERVICE_CODE, "local_date": local_date, "resource_id": RESOURCE_ID},
+    )
+    offers_after = slots_after.data.get("slots")
+    offered_ids_after = [
+        str(s.get("slot_id"))
+        for s in (offers_after if isinstance(offers_after, list) else [])
+        if isinstance(s, dict) and isinstance(s.get("slot_id"), str)
+    ]
+    slots_ok = (
+        slots_after.succeeded
+        and outcome.slot_id in offered_ids_after
+        and outcome.reschedule_slot_id not in offered_ids_after
+    )
+    if not outcome.check_ai(
+        "find_slots after reschedule offers original slot again and omits new slot",
+        slots_ok,
+        f"original_offered={outcome.slot_id in offered_ids_after}, "
+        f"new_omitted={outcome.reschedule_slot_id not in offered_ids_after}",
     ):
         return False
 
@@ -495,7 +526,8 @@ def _parse_resource_data(body: str) -> dict[str, object] | None:
     except ValueError:
         return None
     if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
-        return parsed["data"]
+        data = parsed["data"]
+        return {str(k): v for k, v in data.items()}
     return None
 
 

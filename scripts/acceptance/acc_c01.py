@@ -20,13 +20,21 @@ from __future__ import annotations
 import argparse
 import datetime
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from acc_client import AcceptanceClient, ContractError, Transport, new_key
 from acc_config import ConfigError, Settings, require_synthetic_contact, validate_run_id
 from acc_docker import DockerRefused, Runner, default_runner, require_demo_site
-from acc_evidence import LABEL_LIVE, STATUS_FAIL, STATUS_PASS, EvidenceError, EvidenceRecord
+from acc_evidence import (
+    LABEL_LIVE,
+    STATUS_FAIL,
+    STATUS_PARTIAL,
+    STATUS_PASS,
+    EvidenceError,
+    EvidenceRecord,
+)
 from acc_flow import (
     DEFAULT_CONTACT,
     FIND_SLOTS,
@@ -55,6 +63,8 @@ ROLES = ("trusted_runtime", "receptionist", "readback")
 class OccupiedSlotOutcome(Outcome):
     slot_id: str = ""
     precondition_met: bool = False
+    offerability_indeterminate: bool = False
+    precondition_detail: str = ""
     alternative_count: int = 0
     rejection_summary: str = ""
     counts_summary: str = ""
@@ -78,23 +88,54 @@ def plan_lines(contact_ref: str, local_date: str, time_hhmm: str) -> list[str]:
     ]
 
 
-def _is_on_grid_offered_slot(
-    local_date: str, time_hhmm: str, duration_minutes: int
+def _parse_hhmmss(raw: object) -> datetime.timedelta | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    parts = raw.strip().split(":")
+    if len(parts) not in (2, 3):
+        return None
+    try:
+        hours = int(parts[0])
+        minutes = int(parts[1])
+        seconds = int(float(parts[2])) if len(parts) == 3 else 0
+    except ValueError:
+        return None
+    return datetime.timedelta(hours=hours, minutes=minutes, seconds=seconds)
+
+
+def _is_on_settings_grid(
+    local_date: str,
+    time_hhmm: str,
+    duration_minutes: int,
+    availability_rows: object,
 ) -> tuple[bool, str]:
-    day = datetime.date.fromisoformat(local_date)
-    if day.weekday() >= 5:
-        return False, f"weekday={day.strftime('%A')} is outside Mon-Fri schedule"
-    hour, minute = (int(part) for part in time_hhmm.split(":"))
-    total_min = hour * 60 + minute
-    start_min = 9 * 60
-    end_min = 17 * 60
     if duration_minutes <= 0:
         return False, f"invalid appointment_duration={duration_minutes}"
-    if total_min < start_min or total_min + duration_minutes > end_min:
-        return False, f"time={time_hhmm} is outside 09:00-17:00 window"
-    if (total_min - start_min) % duration_minutes != 0:
-        return False, f"time={time_hhmm} is off-grid for duration={duration_minutes}m"
-    return True, f"on-grid {day.strftime('%A')} {time_hhmm} ({duration_minutes}m)"
+    if not isinstance(availability_rows, list) or not availability_rows:
+        return False, "availability_of_slots is empty"
+    day = datetime.date.fromisoformat(local_date)
+    weekday = day.strftime("%A")
+    hour, minute = (int(part) for part in time_hhmm.split(":"))
+    target_td = datetime.timedelta(hours=hour, minutes=minute)
+    step = datetime.timedelta(minutes=duration_minutes)
+
+    matching_rows = 0
+    for avail in availability_rows:
+        if not isinstance(avail, dict) or avail.get("day_of_week") != weekday:
+            continue
+        matching_rows += 1
+        start_td = _parse_hhmmss(avail.get("from_time"))
+        end_td = _parse_hhmmss(avail.get("to_time"))
+        if start_td is None or end_td is None:
+            continue
+        cur = start_td
+        while cur + step <= end_td:
+            if cur == target_td:
+                return True, f"on-grid {weekday} {time_hhmm} ({duration_minutes}m)"
+            cur += step
+    if matching_rows == 0:
+        return False, f"weekday={weekday} has no availability_of_slots rows"
+    return False, f"time={time_hhmm} is off-grid for {weekday} ({duration_minutes}m)"
 
 
 def run_occupied_slot_check(
@@ -105,11 +146,12 @@ def run_occupied_slot_check(
     local_date: str,
     time_hhmm: str,
     run_id: str,
+    now_fn: Callable[[], datetime.datetime] | None = None,
 ) -> OccupiedSlotOutcome:
     """Execute the C-01 occupied-slot rejection check."""
     outcome = OccupiedSlotOutcome(slot_id=slot_id_for_local(local_date, time_hhmm))
     try:
-        _flow(client, settings, outcome, contact_ref, local_date, time_hhmm, run_id)
+        _flow(client, settings, outcome, contact_ref, local_date, time_hhmm, run_id, now_fn=now_fn)
     except (RuntimeError, ValueError) as exc:
         detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
         outcome.check("run completed without a read failure", False, detail)
@@ -124,43 +166,109 @@ def _flow(
     local_date: str,
     time_hhmm: str,
     run_id: str,
+    *,
+    now_fn: Callable[[], datetime.datetime] | None = None,
 ) -> None:
     receptionist = settings.credential("receptionist")
     readback = settings.credential("readback")
 
-    booking_cfg = row(
-        client,
+    booking_cfg = client.get_message(
+        "frappe.client.get",
+        {"doctype": "Appointment Booking Settings", "name": "Appointment Booking Settings"},
         readback,
-        "Appointment Booking Settings",
-        "Appointment Booking Settings",
-        ("enable_scheduling", "appointment_duration", "number_of_agents"),
     )
-    if booking_cfg is None:
+    if not isinstance(booking_cfg, dict) or not booking_cfg:
+        outcome.offerability_indeterminate = True
+        outcome.precondition_detail = "INDETERMINATE: could not read Appointment Booking Settings"
         outcome.check(
             "precondition: Appointment Booking Settings readable",
             False,
-            "INDETERMINATE: could not read Appointment Booking Settings",
+            outcome.precondition_detail,
         )
         return
+
+    sys_cfg = row(client, readback, "System Settings", "System Settings", ("time_zone",))
+    tz_name = str(sys_cfg.get("time_zone") or "") if isinstance(sys_cfg, dict) else ""
+    try:
+        tz = ZoneInfo(tz_name) if tz_name else None
+    except ZoneInfoNotFoundError:
+        tz = None
+
     enabled = int(booking_cfg.get("enable_scheduling") or 0) == 1
-    duration = int(booking_cfg.get("appointment_duration") or 30)
+    duration = int(booking_cfg.get("appointment_duration") or 0)
     capacity = int(booking_cfg.get("number_of_agents") or 0)
-    on_grid, grid_detail = _is_on_grid_offered_slot(local_date, time_hhmm, duration)
-    slot_dt = scheduled_time_for_slot(outcome.slot_id)
+    advance_days = int(booking_cfg.get("advance_booking_days") or 0)
+    holiday_list_name = str(booking_cfg.get("holiday_list") or "")
+
+    slot_dt_str = scheduled_time_for_slot(outcome.slot_id)
+    slot_naive = datetime.datetime.fromisoformat(slot_dt_str)
+    if tz is not None:
+        now_raw = now_fn() if now_fn else datetime.datetime.now(tz)
+        now_local = now_raw.astimezone(tz) if now_raw.tzinfo else now_raw.replace(tzinfo=tz)
+        slot_aware = slot_naive.replace(tzinfo=tz)
+        in_future = slot_aware > now_local
+        days_ahead = (slot_aware.date() - now_local.date()).days
+        in_window = advance_days <= 0 or days_ahead <= advance_days
+    else:
+        in_future = False
+        in_window = False
+        days_ahead = -1
+
+    is_holiday = False
+    holiday_ok = bool(holiday_list_name)
+    if holiday_ok:
+        hl_doc = client.get_message(
+            "frappe.client.get",
+            {"doctype": "Holiday List", "name": holiday_list_name},
+            readback,
+        )
+        if not isinstance(hl_doc, dict):
+            holiday_ok = False
+        else:
+            holidays = hl_doc.get("holidays")
+            if isinstance(holidays, list):
+                is_holiday = any(
+                    isinstance(h, dict) and str(h.get("holiday_date", "")) == local_date
+                    for h in holidays
+                )
+
+    on_grid, grid_detail = _is_on_settings_grid(
+        local_date, time_hhmm, duration, booking_cfg.get("availability_of_slots")
+    )
     open_at_slot = client.get_count(
         "Appointment",
-        {"scheduled_time": slot_dt, "status": "Open"},
+        {"scheduled_time": slot_dt_str, "status": "Open"},
         readback,
     )
-    precond_ok = enabled and capacity >= 1 and on_grid and open_at_slot >= capacity
+    offerable = (
+        enabled
+        and capacity >= 1
+        and tz is not None
+        and in_future
+        and in_window
+        and holiday_ok
+        and not is_holiday
+        and on_grid
+    )
+    precond_ok = offerable and open_at_slot >= capacity
+    detail_msg = (
+        f"enabled={enabled}, tz={tz_name!r}, in_future={in_future}, in_window={in_window} "
+        f"(days_ahead={days_ahead}, max={advance_days}), holiday_list={holiday_list_name!r}, "
+        f"is_holiday={is_holiday}, {grid_detail}, open_at_slot={open_at_slot}, capacity={capacity}"
+    )
     outcome.precondition_met = precond_ok
-    outcome.check(
-        "precondition: slot is valid on-grid offered slot and occupied (>= pool capacity)",
-        precond_ok,
-        f"enabled={enabled}, {grid_detail}, open_at_slot={open_at_slot}, capacity={capacity}"
+    outcome.offerability_indeterminate = not offerable
+    outcome.precondition_detail = (
+        detail_msg
         if precond_ok
-        else f"INDETERMINATE: enabled={enabled}, {grid_detail}, "
-        f"open_at_slot={open_at_slot}, capacity={capacity}",
+        else f"INDETERMINATE: {detail_msg}"
+        if not offerable
+        else detail_msg
+    )
+    outcome.check(
+        "precondition: slot is valid future on-grid offered slot and occupied (>= pool capacity)",
+        precond_ok,
+        outcome.precondition_detail,
     )
     if not precond_ok:
         return
@@ -239,6 +347,20 @@ def build_records(
     outcome: OccupiedSlotOutcome, evidence_location: str, revision: str
 ) -> list[EvidenceRecord]:
     passed = outcome.passed
+    indeterminate = (
+        not outcome.completed
+        and outcome.offerability_indeterminate
+        and bool(outcome.precondition_detail)
+    )
+    if passed:
+        status = STATUS_PASS
+        missing: tuple[str, ...] = ()
+    elif indeterminate:
+        status = STATUS_PARTIAL
+        missing = (outcome.precondition_detail,)
+    else:
+        status = STATUS_FAIL
+        missing = ()
     actual = (
         f"slot={outcome.slot_id} omitted from find_slots "
         f"(alternatives={outcome.alternative_count}); "
@@ -263,7 +385,8 @@ def build_records(
             limitations="Product-host scripted run against synthetic demo seed; not live voice",
             label=LABEL_LIVE,
             tier=TIER,
-            status=STATUS_PASS if passed else STATUS_FAIL,
+            status=status,
+            missing=missing,
         )
     ]
 

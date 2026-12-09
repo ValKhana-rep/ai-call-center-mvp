@@ -31,7 +31,7 @@ import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from acc_client import AcceptanceClient, ContractError, Transport, new_key
 from acc_config import ConfigError, Settings, require_synthetic_contact, validate_run_id
@@ -82,6 +82,7 @@ class StaffRaceOutcome(Outcome):
     ai_summary: str = ""
     counts_summary: str = ""
     overlap_observed: bool = False
+    request_windows: list[dict[str, object]] = field(default_factory=list)
 
 
 def plan_lines(contact_ref: str, local_date: str, source_hhmm: str, target_hhmm: str) -> list[str]:
@@ -99,14 +100,49 @@ def plan_lines(contact_ref: str, local_date: str, source_hhmm: str, target_hhmm:
     ]
 
 
+def _extract_frappe_messages(parsed: dict[str, object]) -> list[str]:
+    messages: list[str] = []
+    exc_msg = parsed.get("exception")
+    if isinstance(exc_msg, str) and exc_msg:
+        messages.append(exc_msg)
+    raw_server = parsed.get("_server_messages")
+    server_list: list[object] = []
+    if isinstance(raw_server, str) and raw_server:
+        try:
+            decoded = json.loads(raw_server)
+            if isinstance(decoded, list):
+                server_list = decoded
+        except ValueError:
+            pass
+    elif isinstance(raw_server, list):
+        server_list = raw_server
+    for entry in server_list:
+        if isinstance(entry, dict):
+            msg = entry.get("message")
+            if isinstance(msg, str):
+                messages.append(msg)
+        elif isinstance(entry, str):
+            try:
+                inner = json.loads(entry)
+                if isinstance(inner, dict) and isinstance(inner.get("message"), str):
+                    messages.append(inner["message"])
+                    continue
+            except ValueError:
+                pass
+            messages.append(entry)
+    return messages
+
+
 def _is_native_capacity_refusal(http_status: int, body: str) -> bool:
-    if http_status != 417 or NATIVE_CAPACITY_ERROR not in body:
+    if http_status != 417:
         return False
     try:
         parsed = json.loads(body)
     except ValueError:
         return False
-    return isinstance(parsed, dict) and parsed.get("exc_type") == "ValidationError"
+    if not isinstance(parsed, dict) or parsed.get("exc_type") != "ValidationError":
+        return False
+    return any(NATIVE_CAPACITY_ERROR in msg for msg in _extract_frappe_messages(parsed))
 
 
 def run_staff_race(
@@ -211,6 +247,10 @@ def _flow(
         staff_http, staff_body, staff_send, staff_recv = staff_fut.result()
         ai_env, ai_send, ai_recv = ai_fut.result()
 
+    outcome.request_windows = [
+        {"leg": "staff", "send": staff_send, "recv": staff_recv},
+        {"leg": "ai", "send": ai_send, "recv": ai_recv},
+    ]
     outcome.overlap_observed = windows_overlap([(staff_send, staff_recv), (ai_send, ai_recv)])
     outcome.check(
         "client request windows overlapped",
@@ -304,13 +344,21 @@ def _flow(
             winner_ok,
             f"{link_detail}, event={ai_event}",
         )
-        src_apmt = row(client, readback, "Appointment", staff_apmt_id, ("status", "scheduled_time"))
+        src_apmt = row(
+            client,
+            readback,
+            "Appointment",
+            staff_apmt_id,
+            ("calendar_event", "status", "scheduled_time"),
+        )
         src_event = row(client, readback, "Event", staff_event_id, ("starts_on", "status"))
         src_ok = (
             src_apmt is not None
             and src_apmt.get("status") == "Open"
+            and src_apmt.get("calendar_event") == staff_event_id
             and str(src_apmt.get("scheduled_time", "")).startswith(source_dt[:16])
             and src_event is not None
+            and src_event.get("status") == "Open"
             and str(src_event.get("starts_on", "")).startswith(source_dt[:16])
         )
         outcome.check(
@@ -464,6 +512,7 @@ def main(
             "source_slot_id": outcome.source_slot_id,
             "target_slot_id": outcome.target_slot_id,
             "overlap_observed": outcome.overlap_observed,
+            "request_windows": outcome.request_windows,
             "winner": outcome.winner,
             "completed": outcome.completed,
             "status": agg_status,

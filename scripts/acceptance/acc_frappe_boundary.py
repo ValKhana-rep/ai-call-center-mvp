@@ -12,13 +12,14 @@ leave ``AI Action Log`` audit rows, so this script is not strictly zero-write):
 - FB-AUTH-01: Auth & role boundary -- unauthenticated requests to ``ping``, ``find_slots``, and
   ``/api/resource/Appointment`` get 401/403; wrong-role receptionist requests to
   ``read_verification_token`` and ``frappe.client.get_count`` get 403/401; disabled
-  ``testonly.journal_probe`` (GET) returns 404; ``System Settings.enable_mcp == 0`` and
-  authenticated Desk user (``staff``) gets 404 on ``/api/v2/mcp`` (403 is NOT a pass).
+  ``testonly.journal_probe`` (GET) returns 404; MCP posture checked per explicit ``--mcp-mode``:
+  ``disabled`` (``enable_mcp == 0`` and Desk ``staff`` gets 404 on ``/api/v2/mcp``, 403 fails) or
+  ``nod-allowlist`` (``enable_mcp == 1`` and ``receptionist`` is refused 403 on ``/api/v2/mcp``).
 
 Usage::
 
     python scripts/acceptance/acc_frappe_boundary.py --run-id fb-run \\
-        --probe-host 100.100.156.33 --ingress-port 8090 --dry-run
+        --probe-host 100.100.156.33 --ingress-port 8090 --mcp-mode nod-allowlist --dry-run
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from __future__ import annotations
 import argparse
 import socket
 import sys
+import urllib.parse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
@@ -65,6 +67,15 @@ def tcp_port_open(host: str, port: int, timeout: float) -> bool:
         return False
 
 
+def _tcp_connect_with_local_addr(host: str, port: int, timeout: float) -> tuple[bool, str]:
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            addr = sock.getsockname()
+            return True, str(addr[0]) if addr else ""
+    except OSError:
+        return False, ""
+
+
 @dataclass(frozen=True)
 class ProbeItem:
     group: str
@@ -83,6 +94,10 @@ class BoundaryOutcome(Outcome):
     ingress_port: int = 0
     control_port: int = 0
     vantage: str = ""
+    observed_vantage: str = ""
+    observed_local_addr: str = ""
+    mcp_mode: str = ""
+    skip_docker: bool = False
     live_control_ok: bool = False
     items: list[ProbeItem] = field(default_factory=list)
 
@@ -91,24 +106,27 @@ def plan_lines(
     probe_host: str | None = None,
     ingress_port: int | None = None,
     vantage: str | None = None,
+    mcp_mode: str | None = None,
 ) -> list[str]:
     host_s = probe_host or "<--probe-host>"
     port_s = str(ingress_port) if ingress_port is not None else "<--ingress-port>"
-    vantage_s = vantage or socket.gethostname()
+    vantage_s = vantage or "<unset>"
+    observed_s = socket.gethostname()
+    mode_s = mcp_mode or "<--mcp-mode>"
     return [
         "Frappe-boundary probes: FB-NET-01..05, FB-ISO-01, FB-AUTH-01 (no network in dry-run)",
-        f"  vantage: {vantage_s} (single-vantage check), target: {host_s}:{port_s}",
+        f"  operator vantage: {vantage_s}, observed vantage: {observed_s}, "
+        f"target: {host_s}:{port_s}, mcp_mode: {mode_s}",
         "  before any call: assert_demo_site in the backend container (unless --skip-docker)",
-        f"  live-target control: TCP connect on {host_s}:{port_s} before closed ports count",
+        f"  endpoint binding + live-target control: {host_s}:{port_s} matches base_url & ping",
         f"  FB-NET-01: TCP connect check on {host_s}:3306 (MariaDB) -> expect closed/filtered",
         f"  FB-NET-02: TCP connect check on {host_s}:6379,11000,12000,13000 -> closed/filtered",
         f"  FB-NET-03: TCP connect check on {host_s}:8000,9000 -> expect closed/filtered",
         f"  FB-NET-04: TCP connect check on {host_s}:5678 (n8n) -> expect closed/filtered",
-        f"  FB-NET-05: TCP connect check on {host_s}:{port_s} -> expect reachable",
+        f"  FB-NET-05: TCP connect check on {host_s}:{port_s} + Frappe ping -> expect reachable",
         "  FB-ISO-01: receptionist ping -> 200 ok; AI Settings, System Settings, User -> 401/403",
         "  FB-AUTH-01: unauth ping/find_slots/Appointment -> 401/403; wrong-role read_code/"
-        "get_count -> 403/401; GET testonly.journal_probe -> 404; enable_mcp==0 & Desk /api/v2/mcp"
-        " -> 404",
+        f"get_count -> 403/401; GET testonly.journal_probe -> 404; MCP ({mode_s})",
     ]
 
 
@@ -123,24 +141,47 @@ def run_boundary_probes(
     *,
     probe_host: str,
     ingress_port: int,
+    mcp_mode: str,
     control_port: int | None = None,
     vantage: str | None = None,
     timeout: float = 2.0,
     port_probe: PortProbe | None = None,
+    skip_docker: bool = False,
 ) -> BoundaryOutcome:
-    """Run all Frappe-boundary probes from an explicit host/port/vantage."""
+    """Run all Frappe-boundary probes from an explicit host/port/vantage and MCP mode."""
+    if mcp_mode not in ("disabled", "nod-allowlist"):
+        raise ValueError(f"unsupported mcp_mode: {mcp_mode!r}")
     ctrl_port = control_port if control_port is not None else ingress_port
     outcome = BoundaryOutcome(
         probe_host=probe_host,
         ingress_port=ingress_port,
         control_port=ctrl_port,
-        vantage=vantage or socket.gethostname(),
+        vantage=vantage or "",
+        observed_vantage=socket.gethostname(),
+        mcp_mode=mcp_mode,
+        skip_docker=skip_docker,
     )
     probe = port_probe or tcp_port_open
 
+    parsed_url = urllib.parse.urlsplit(settings.base_url)
+    url_host = (parsed_url.hostname or "").lower()
+    url_port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+    endpoint_bound = url_host == probe_host.lower() and url_port == ingress_port
+
+    receptionist = settings.credential("receptionist")
+    readback = settings.credential("readback")
+    staff = settings.credential("staff")
+
+    # Frappe identity/health check against base_url (must match probe_host:ingress_port).
+    ping_env = client.call(PING, http_method="GET", principal=receptionist)
+
     # Live-target control must connect before any "closed" port result counts as PASS.
-    control_open = probe(probe_host, ctrl_port, timeout)
-    outcome.live_control_ok = control_open
+    if port_probe is None:
+        control_open, local_addr = _tcp_connect_with_local_addr(probe_host, ctrl_port, timeout)
+        outcome.observed_local_addr = local_addr
+    else:
+        control_open = probe(probe_host, ctrl_port, timeout)
+    outcome.live_control_ok = control_open and endpoint_bound and ping_env.succeeded
 
     # FB-NET-01 .. FB-NET-04: internal ports must NOT be reachable (never skip ingress port).
     internal_groups = (
@@ -159,14 +200,23 @@ def run_boundary_probes(
                 STATUS_FAIL,
                 f"checked={list(ports)}, open={open_ports}",
             )
-        elif not control_open:
+        elif not endpoint_bound:
+            _add_item(
+                outcome,
+                group,
+                f"{label} internal ports closed",
+                STATUS_FAIL,
+                f"probe target {probe_host}:{ingress_port} does not match Frappe base_url "
+                f"{url_host}:{url_port}; checked={list(ports)}",
+            )
+        elif not control_open or not ping_env.succeeded:
             _add_item(
                 outcome,
                 group,
                 f"{label} internal ports closed",
                 "INDETERMINATE",
-                f"INDETERMINATE: live-target control {probe_host}:{ctrl_port} did not connect; "
-                f"checked={list(ports)}",
+                f"INDETERMINATE: live-target control {probe_host}:{ctrl_port} "
+                f"tcp={control_open}, ping={ping_env.succeeded}; checked={list(ports)}",
             )
         else:
             _add_item(
@@ -177,9 +227,16 @@ def run_boundary_probes(
                 f"checked={list(ports)}, open=[], live_control={probe_host}:{ctrl_port}",
             )
 
-    # FB-NET-05: expected ingress port IS reachable.
+    # FB-NET-05: expected ingress port IS reachable and bound to the Frappe deployment.
     ingress_open = (
         control_open if ingress_port == ctrl_port else probe(probe_host, ingress_port, timeout)
+    )
+    _add_item(
+        outcome,
+        "FB-NET-05",
+        "probe target matches Frappe base_url",
+        STATUS_PASS if endpoint_bound else STATUS_FAIL,
+        f"probe={probe_host}:{ingress_port}, base_url={url_host}:{url_port}",
     )
     _add_item(
         outcome,
@@ -188,13 +245,15 @@ def run_boundary_probes(
         STATUS_PASS if ingress_open else STATUS_FAIL,
         f"host={probe_host}, port={ingress_port}, reachable={ingress_open}",
     )
-
-    receptionist = settings.credential("receptionist")
-    readback = settings.credential("readback")
-    staff = settings.credential("staff")
+    _add_item(
+        outcome,
+        "FB-NET-05",
+        "Frappe identity check (ping) on ingress target",
+        STATUS_PASS if (endpoint_bound and ping_env.succeeded) else STATUS_FAIL,
+        ping_env.summary() if endpoint_bound else f"unbound target; {ping_env.summary()}",
+    )
 
     # FB-ISO-01: positive control + restricted settings/user reads
-    ping_env = client.call(PING, http_method="GET", principal=receptionist)
     _add_item(
         outcome,
         "FB-ISO-01",
@@ -271,23 +330,44 @@ def run_boundary_probes(
 
     sys_settings = row(client, readback, "System Settings", "System Settings", ("enable_mcp",))
     enable_mcp_val = sys_settings.get("enable_mcp") if sys_settings is not None else None
-    mcp_cfg_off = sys_settings is not None and enable_mcp_val in (0, False, "0")
-    _add_item(
-        outcome,
-        "FB-AUTH-01",
-        "System Settings enable_mcp == 0",
-        STATUS_PASS if mcp_cfg_off else STATUS_FAIL,
-        f"enable_mcp={enable_mcp_val!r}",
-    )
-
-    mcp_status, _ = client.get_native("/api/v2/mcp", staff)
-    _add_item(
-        outcome,
-        "FB-AUTH-01",
-        "authenticated Desk user GET /api/v2/mcp returns 404",
-        STATUS_PASS if mcp_status == 404 else STATUS_FAIL,
-        f"http={mcp_status} (403 is not a pass)",
-    )
+    if mcp_mode == "disabled":
+        mcp_cfg_off = sys_settings is not None and enable_mcp_val in (0, False, "0")
+        _add_item(
+            outcome,
+            "FB-AUTH-01",
+            "System Settings enable_mcp == 0",
+            STATUS_PASS if mcp_cfg_off else STATUS_FAIL,
+            f"enable_mcp={enable_mcp_val!r}",
+        )
+        mcp_status, _ = client.get_native("/api/v2/mcp", staff)
+        _add_item(
+            outcome,
+            "FB-AUTH-01",
+            "authenticated Desk user GET /api/v2/mcp returns 404",
+            STATUS_PASS if mcp_status == 404 else STATUS_FAIL,
+            f"http={mcp_status} (403 is not a pass)",
+        )
+    else:
+        mcp_cfg_on = sys_settings is not None and enable_mcp_val in (1, True, "1")
+        _add_item(
+            outcome,
+            "FB-AUTH-01",
+            "System Settings enable_mcp == 1 (nod-allowlist)",
+            STATUS_PASS if mcp_cfg_on else STATUS_FAIL,
+            f"enable_mcp={enable_mcp_val!r}",
+        )
+        mcp_status, _ = client.post_native(
+            "/api/v2/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            receptionist,
+        )
+        _add_item(
+            outcome,
+            "FB-AUTH-01",
+            "AI receptionist POST /api/v2/mcp refused 403 per allowlist",
+            STATUS_PASS if mcp_status == 403 else STATUS_FAIL,
+            f"http={mcp_status} (expected 403)",
+        )
 
     outcome.completed = True
     return outcome
@@ -305,11 +385,23 @@ def build_records(
         "FB-ISO-01",
         "FB-AUTH-01",
     )
-    vantage = outcome.vantage or "unknown"
-    limitations = (
-        f"Single-vantage probe from {vantage!r} only (cannot prove isolation from other network "
-        "vantages); refused HTTP probes leave AI Action Log audit rows"
-    )
+    observed = outcome.observed_vantage or "unknown"
+    vantage = outcome.vantage or "(unset)"
+    limitation_parts = [
+        f"Single-vantage probe from observed={observed!r} (operator label={vantage!r}; cannot "
+        "prove isolation from other network vantages)",
+        "refused HTTP probes leave AI Action Log audit rows",
+    ]
+    if outcome.skip_docker:
+        limitation_parts.append(
+            "--skip-docker was passed (backend container demo-site precheck skipped)"
+        )
+    if outcome.mcp_mode == "nod-allowlist":
+        limitation_parts.append(
+            "nod-allowlist mode (enable_mcp=1, docs/12 §2.5): Desk users without a Nod role "
+            "can reach Frappe native MCP"
+        )
+    limitations = "; ".join(limitation_parts)
     records: list[EvidenceRecord] = []
     for grp in groups:
         grp_items = [i for i in outcome.items if i.group == grp]
@@ -370,7 +462,13 @@ def main(
         help="known-open live-target control port (defaults to --ingress-port)",
     )
     parser.add_argument(
-        "--vantage", default=None, help="network vantage hostname/label (defaults to hostname)"
+        "--vantage", default=None, help="operator network vantage label (recorded separately)"
+    )
+    parser.add_argument(
+        "--mcp-mode",
+        choices=("disabled", "nod-allowlist"),
+        default=None,
+        help="MCP posture to verify (required for live runs; Hub uses nod-allowlist)",
     )
     parser.add_argument("--base-url", default=None, help="override ACC_BASE_URL")
     parser.add_argument(
@@ -392,11 +490,16 @@ def main(
         return 2
 
     if args.dry_run:
-        print("\n".join(plan_lines(args.probe_host, args.ingress_port, args.vantage)))
+        print(
+            "\n".join(plan_lines(args.probe_host, args.ingress_port, args.vantage, args.mcp_mode))
+        )
         return 0
 
-    if not args.probe_host or args.ingress_port is None:
-        print("error: --probe-host and --ingress-port are required for live runs", file=sys.stderr)
+    if not args.probe_host or args.ingress_port is None or not args.mcp_mode:
+        print(
+            "error: --probe-host, --ingress-port, and --mcp-mode are required for live runs",
+            file=sys.stderr,
+        )
         return 2
 
     try:
@@ -417,10 +520,12 @@ def main(
             settings,
             probe_host=args.probe_host,
             ingress_port=args.ingress_port,
+            mcp_mode=args.mcp_mode,
             control_port=args.control_port,
             vantage=args.vantage,
             timeout=args.timeout,
             port_probe=port_probe,
+            skip_docker=bool(args.skip_docker),
         )
     except (RuntimeError, ValueError, ContractError) as exc:
         print(f"error: run stopped on a read failure: {exc}", file=sys.stderr)
@@ -442,6 +547,10 @@ def main(
             "ingress_port": outcome.ingress_port,
             "control_port": outcome.control_port,
             "vantage": outcome.vantage,
+            "observed_vantage": outcome.observed_vantage,
+            "observed_local_addr": outcome.observed_local_addr,
+            "mcp_mode": outcome.mcp_mode,
+            "skip_docker": outcome.skip_docker,
             "live_control_ok": outcome.live_control_ok,
             "completed": outcome.completed,
             "status": agg_status,
