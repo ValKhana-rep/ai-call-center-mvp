@@ -21,6 +21,8 @@ CREDENTIAL_NAMES: dict[str, tuple[str, str]] = {
     "receptionist": ("ACC_RECEPTIONIST_KEY", "ACC_RECEPTIONIST_SECRET"),
     # Read-only native identity for counts and read-back. Never an Administrator key.
     "readback": ("ACC_READBACK_KEY", "ACC_READBACK_SECRET"),
+    # Staff identity (e.g. Sales User) for native Desk/REST appointment operations (C-05, C-12).
+    "staff": ("ACC_STAFF_KEY", "ACC_STAFF_SECRET"),
 }
 
 BASE_URL_VAR = "ACC_BASE_URL"

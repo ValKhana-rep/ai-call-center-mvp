@@ -50,10 +50,14 @@ class MethodRule:
 # refuses to send them without one, and refuses a verb that is not the contract's.
 METHOD_RULES: dict[str, MethodRule] = {
     "ping": MethodRule(keyed=False, http_method="GET"),
+    "testonly.journal_probe": MethodRule(keyed=True),
     "booking.find_slots": MethodRule(keyed=False, http_method="GET"),
+    "booking.get_my_appointments": MethodRule(keyed=False, http_method="GET"),
     "booking.propose_booking": MethodRule(keyed=True),
     "booking.confirm_booking_choice": MethodRule(keyed=False),
     "booking.book": MethodRule(keyed=True),
+    "booking.reschedule": MethodRule(keyed=True),
+    "booking.cancel": MethodRule(keyed=True),
     "session.start_session": MethodRule(keyed=True, session_header=False),
     "session.end_session": MethodRule(keyed=False),
     "verification.verify_customer": MethodRule(keyed=False),
@@ -254,13 +258,35 @@ class AcceptanceClient:
         payload: object = json.loads(body)
         return payload.get("message") if isinstance(payload, dict) else None
 
-    def get_native(self, path: str, principal: Credential) -> tuple[int, str]:
+    def get_native(self, path: str, principal: Credential | None) -> tuple[int, str]:
         """Raw native GET (for example ``/api/resource/Appointment``) with the given identity."""
-        self.planned.append(PlannedCall("GET", path, principal.label, False, False, ()))
+        label = principal.label if principal else "none"
+        self.planned.append(PlannedCall("GET", path, label, False, False, ()))
         if self.dry_run:
             return 0, ""
         request = urllib.request.Request(f"{self.base_url}{path}", method="GET")  # noqa: S310
         request.add_header("Accept", "application/json")
+        if principal is not None:
+            request.add_header("Authorization", principal.authorization_header())
+        try:
+            return self._send(request, self.timeout)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return 0, ""
+
+    def put_native(
+        self, path: str, body: Mapping[str, Any], principal: Credential
+    ) -> tuple[int, str]:
+        """Raw native PUT with a JSON body (for permitted staff resource updates)."""
+        self.planned.append(
+            PlannedCall("PUT", path, principal.label, False, False, tuple(sorted(body)))
+        )
+        if self.dry_run:
+            return 0, ""
+        request = urllib.request.Request(  # noqa: S310
+            f"{self.base_url}{path}", data=json.dumps(dict(body)).encode("utf-8"), method="PUT"
+        )
+        request.add_header("Accept", "application/json")
+        request.add_header("Content-Type", "application/json")
         request.add_header("Authorization", principal.authorization_header())
         try:
             return self._send(request, self.timeout)

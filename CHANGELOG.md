@@ -24,6 +24,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(acceptance): add Gate A drivers for C-01, C-02/C-07, C-05, C-12, and G-48
+
+- Acceptance drivers (`scripts/acceptance/acc_gate_a.py`, `acc_c01.py`, `acc_c02_c07.py`, `acc_c05.py`, `acc_c12.py`, `acc_g48.py`, `acc_client.py`, `acc_config.py`, `README.md`): added synthetic-only acceptance drivers with `--dry-run`, `--base-url`, `--env-file`, and leak-scanned `acc_evidence` output for `C-01` (occupied-slot rejection), `C-02`/`C-07` (N-way concurrent booking race), `C-05` (staff visibility, reschedule, cancel, and audit trail), `C-12` (staff reschedule vs AI booking race), and `G-48` (strictly read-only `NET-01..NET-05`, `ISO-03`, `AUTH-06` probes).
+- Tests (`tests/test_acceptance_gate_a.py`): added unit tests covering `--dry-run`, happy paths, and failure classifications for all five Gate A drivers against `FakeSite`/`FakeDocker`.
+
 ## Unreleased: fix(voice): address 2026-12-08 live voice campaign findings
 
 - Worker handoff-disabled escalation (`agent/src/receptionist/agent.py`, `tools.py`, `agent/tests/test_ticket_tools.py`, `test_ticket_scenarios.py`): wired `handoff_enabled=(settings.handoff is not None)` from `entrypoint` through `Receptionist` to `tools.escalate`; when handoff is disabled, `request_type == "warm_transfer"`, and `handoff_status` is `requested` or `queued`, `escalate` returns `HANDOFF_DISABLED_MESSAGE` telling the model no live transfer is available right now, the request has been logged for the team, not to ask the caller to hold or say anyone is connecting or joining, and not to promise a callback, staff contact, or offer to record a callback preference (`callback`/`message` escalations and enabled handoff keep their existing messages).

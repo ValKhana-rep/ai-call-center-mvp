@@ -51,6 +51,12 @@ as a full pass while elements are missing. What each row can reach:
 | `acc_e2e15.py` | E2E-15 supporting server-boundary probes (real records) plus the optional FakeLLM test | yes (live) |
 | `acc_outage.py` | `model-outage` (E2E-14) and `container-restart` (E2E-24) | yes, plus `docker` |
 | `acc_collect.py` | Environment manifest, revisions, pins, read-only config, health | yes, plus `docker` |
+| `acc_gate_a.py` | Shared helpers for Gate A drivers (`slot_id_for_local`, setup booking, evidence writer) | via the client |
+| `acc_c01.py` | C-01 occupied-slot rejection probe (omitted from `find_slots`, 409 on `propose_booking`, counts unchanged) | yes (live) |
+| `acc_c02_c07.py` | C-02 / C-07 N-way barrier-synchronized concurrent booking race on a single free slot | yes (live) |
+| `acc_c05.py` | C-05 staff visibility, native reschedule, native cancel, and audit trail verification | yes (live) |
+| `acc_c12.py` | C-12 2-way barrier-synchronized race: staff native reschedule vs AI `booking.book` | yes (live) |
+| `acc_g48.py` | G-48 strictly read-only isolation probes (`NET-01..NET-05`, `ISO-03`, `AUTH-06`) | yes (read-only) |
 
 Tests: `tests/test_acceptance_*.py` (root pytest). Run `uv run pytest`.
 
@@ -82,6 +88,7 @@ loaded value (in any encoded form) or a token-shaped string appears in the outpu
 | `ACC_TRUSTED_RUNTIME_KEY` / `_SECRET` | `ai-trusted-runtime@example.test` API key and secret |
 | `ACC_RECEPTIONIST_KEY` / `_SECRET` | `ai-receptionist@example.test` API key and secret |
 | `ACC_READBACK_KEY` / `_SECRET` | Read-only native identity for counts and read-back. **Not an Administrator key.** A `Custom DocPerm` for this role replaces the standard DocPerm rows of its DocType: see the caveat in step 4 below. |
+| `ACC_STAFF_KEY` / `_SECRET` | Staff identity (`reception.staff@example.test`, `Sales User`) for native `Appointment` read/reschedule/cancel in `acc_c05.py` and `acc_c12.py` |
 | `ACC_COMPOSE_PROJECT` | Demo Compose project name; required for the demo-site check and every disruptive step (`com.docker.compose.project` label) |
 | `ACC_BACKEND_CONTAINER` | The Frappe backend container (required for every live script: the demo-site check runs `bench execute` in it; `container-restart --target backend`). Expected service `ACC_BACKEND_SERVICE` (default `backend`) |
 | `ACC_FRONTEND_CONTAINER` | The web tier for `container-restart --target frontend`. Expected service `ACC_FRONTEND_SERVICE` (default `frontend`) |
@@ -147,6 +154,11 @@ uv run python scripts/acceptance/acc_e2e15.py --run-id e15-a --dry-run
 uv run python scripts/acceptance/acc_outage.py model-outage --run-id out-a --fault stop-container --dry-run
 uv run python scripts/acceptance/acc_outage.py container-restart --run-id rst-a --target backend --dry-run
 uv run python scripts/acceptance/acc_collect.py --run-id 20261214-a --dry-run
+uv run python scripts/acceptance/acc_c01.py --run-id c01-a --date 2026-12-14 --time 10:00 --dry-run
+uv run python scripts/acceptance/acc_c02_c07.py --run-id c02-a --date 2026-12-14 --time 15:00 --dry-run
+uv run python scripts/acceptance/acc_c05.py --run-id c05-a --date 2026-12-14 --time 16:00 --dry-run
+uv run python scripts/acceptance/acc_c12.py --run-id c12-a --date 2026-12-14 --dry-run
+uv run python scripts/acceptance/acc_g48.py --run-id g48-a --dry-run
 
 # Live, on the product host only, after owner approval
 uv run python scripts/acceptance/acc_e2e08.py --run-id e2e08-a --date 2026-12-14 --slot-index 0
@@ -154,6 +166,13 @@ uv run python scripts/acceptance/acc_e2e15.py --run-id e15-a [--worker-policy-te
 uv run python scripts/acceptance/acc_outage.py container-restart --run-id rst-a --target backend --confirm-disruption
 uv run python scripts/acceptance/acc_outage.py model-outage --run-id out-a --owner-present --confirm-disruption --fault stop-container --include-routing
 uv run python scripts/acceptance/acc_collect.py --run-id 20261214-a
+
+# Gate A Batch C drivers on Hub (env files under ~/acc-demo/secrets/, base URL http://100.100.156.33:8090)
+ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c01.py --run-id gateA-C-c01 --date 2026-12-14 --time 10:00 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
+ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c02_c07.py --run-id gateA-C-c02-c07 --date 2026-12-14 --time 15:00 --concurrency 4 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
+ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c05.py --run-id gateA-C-c05 --date 2026-12-14 --time 16:00 --reschedule-time 16:30 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
+ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c12.py --run-id gateA-C-c12 --date 2026-12-14 --source-time 11:00 --target-time 11:30 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
+ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_g48.py --run-id gateA-C-g48 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
 ```
 
 Exit codes: `0` every executed check passed (the row status in the evidence and in the printed JSON says
