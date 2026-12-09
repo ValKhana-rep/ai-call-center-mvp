@@ -187,6 +187,7 @@ class FakeSite:
         token = self._next("session") + "-" + "s" * 24
         self.sessions[token] = {
             "id": session_id,
+            "ref": params.get("external_session_ref"),
             "verified": False,
             "state": "active",
             "ended_at": None,
@@ -354,7 +355,8 @@ class FakeSite:
                 modified=self._tick(),
             )
         appointment_id = f"APMT-Jordan Lee-{self.seq:04d}"
-        event_id = self._next("EV")
+        self.seq += 1
+        event_id = f"EV{self.seq:05d}"
         slot = str(params["slot_id"]).split("-")
         starts = f"{slot[1][:4]}-{slot[1][4:6]}-{slot[1][6:]} {slot[2][:2]}:{slot[2][2:]}:00"
         self.events[event_id] = {

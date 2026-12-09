@@ -14,6 +14,7 @@ call without one.
 from __future__ import annotations
 
 import datetime
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,6 +41,7 @@ DEFAULT_CONTACT = "jordan.lee@example.test"  # synthetic seed contact (docs/08 s
 EVENT_SUBJECT_LIKE = "Appointment with %"  # Event subject ERPNext writes (main test_book03_3_tools)
 
 MIN_HELD_LENGTH = 16
+EVENT_NAME_RE = re.compile(r"EV\d{5,}")  # frappe Event autoname "EV.#####"
 
 APPOINTMENT_FIELDS = (
     "modified",
@@ -106,7 +108,11 @@ class Outcome:
     def note_created(self, appointment_id: object, event_id: object, slot_id: str) -> None:
         """Remember a committed booking (Appointment name masked, as docs/08 requires)."""
         if isinstance(appointment_id, str) and appointment_id:
-            event = event_id if isinstance(event_id, str) and event_id else "unknown"
+            event = "unknown"
+            if isinstance(event_id, str) and event_id:
+                # Anything but a native Event name could carry a customer name.
+                known = EVENT_NAME_RE.fullmatch(event_id)
+                event = event_id if known else "<redacted-event>"
             self.created.append(
                 f"{mask_appointment_name(appointment_id)} event={event} booked_at={slot_id}"
             )

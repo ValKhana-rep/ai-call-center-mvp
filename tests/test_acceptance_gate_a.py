@@ -1275,7 +1275,7 @@ def test_c02_c07_overlap_precondition_missing_capacity_and_actual_time(
 
     # Missing number_of_agents => capacity unknown => C-02 & C-07 INDETERMINATE
     missing_cap_site = _GateFakeTransport()
-    del missing_cap_site.booking_settings["number_of_agents"]
+    missing_cap_site.booking_settings["number_of_agents"] = None
     cap_out = acc_c02_c07.run_concurrency_race(
         AcceptanceClient(settings.base_url, transport=missing_cap_site),
         settings,

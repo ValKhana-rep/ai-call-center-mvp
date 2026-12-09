@@ -10,6 +10,7 @@ import datetime
 import json
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +22,10 @@ import acc_c05
 import acc_c12
 import acc_frappe_boundary
 from acc_client import AcceptanceClient, resource_path
-from acc_docker import DockerRefused, bench_read
-from acc_evidence import STATUS_PARTIAL, STATUS_PASS
+from acc_docker import DockerRefused, backend_target, bench_read
+from acc_evidence import STATUS_PARTIAL, STATUS_PASS, find_leaks
+from acc_flow import Outcome
+from acc_gate_a import run_then_write
 from tests.acceptance_fake_site import apply_env, container_id, make_docker
 from tests.test_acceptance_gate_a import _gate_settings, _GateFakeTransport
 
@@ -91,6 +94,13 @@ class _BenchDocker:
         kwargs = json.loads(argv[argv.index("--kwargs") + 1])
         if method == "frappe.client.get_single_value":
             return self.overrides.get("time_zone", (0, "America/New_York\n"))
+        if kwargs["doctype"] == "AI Session":
+            for session in self.site.sessions.values():
+                if session["id"] == kwargs["name"]:
+                    doc = {"doctype": "AI Session", "name": session["id"]}
+                    doc["external_session_ref"] = session["ref"]
+                    return 0, json.dumps(doc) + "\n"
+            return 1, ""  # DoesNotExistError: this bench site never saw the session
         if kwargs["doctype"] == BOOKING:
             doc = {**self.site.booking_settings, "doctype": BOOKING, "name": BOOKING}
             return self.overrides.get("booking", (0, json.dumps(doc) + "\n"))
@@ -121,8 +131,9 @@ def test_c01_rest_403_falls_back_to_bench_and_passes() -> None:
     assert record.status == STATUS_PASS
     assert "booking settings source: bench-execute" in record.limitations
     prefix = ["docker", "exec", "--", container_id("demo-backend-1"), "bench", "--site"]
-    assert [argv[:6] for argv in bench.reads] == [prefix] * 3
+    assert [argv[:6] for argv in bench.reads] == [prefix] * 4
     assert [argv[8] for argv in bench.reads] == [
+        "frappe.client.get",  # the HTTP session, to bind the two sites
         "frappe.client.get",
         "frappe.client.get_single_value",
         "frappe.client.get",
@@ -158,7 +169,7 @@ def test_c01_bench_full_day_holiday_is_honoured() -> None:
         {"holidays": (0, "[]")},
         {"holidays": (1, "")},
         {"time_zone": (0, "")},
-        {"time_zone": (0, "Warning: something\nAmerica/Jamaica")},
+        {"time_zone": (0, "America/Jamaica\nWarning: something else")},
     ],
 )
 def test_c01_both_sources_failing_is_indeterminate(overrides: dict[str, tuple[int, str]]) -> None:
@@ -322,3 +333,105 @@ def test_boundary_crash_writes_evidence_and_never_passes(
     bundle = _bundle(root, "fb-crash", "frappe_boundary.records.json")
     assert bundle["exception_type"] == "TypeError"
     assert "PASS" not in {record["status"] for record in bundle["records"]}
+
+
+def test_bench_site_other_than_the_http_site_never_passes_c07(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _env(monkeypatch, tmp_path)
+    served = _Forbidden(number_of_agents=2)
+    other_site = _Forbidden(number_of_agents=1)
+    code = acc_c02_c07.main(
+        ["--run-id", "c07-other", *C02_ARGS],
+        transport=served,
+        runner=_BenchDocker(other_site).runner,
+    )
+    assert code == 1
+    bundle = _bundle(root, "c07-other", "c02_c07.records.json")
+    assert bundle["status"] == STATUS_PARTIAL
+    assert bundle["settings_source"] == "unavailable"
+    assert served.appointments == {}
+
+
+@pytest.mark.parametrize("site_name", ["all", "ALL"])
+def test_bench_is_never_run_against_every_site(site_name: str) -> None:
+    settings = replace(_gate_settings(), site=site_name, backend_container="demo-backend-1")
+    with pytest.raises(DockerRefused, match="one concrete site"):
+        backend_target(make_docker().runner, settings)
+
+
+@pytest.mark.parametrize("forbidden", [True, False], ids=["bench", "rest"])
+@pytest.mark.parametrize("holiday_date", ["2026/12/14", "", "20261214", "2026-13-01"])
+def test_c01_unreadable_holiday_date_is_indeterminate(holiday_date: str, forbidden: bool) -> None:
+    holidays = [{"holiday_date": holiday_date, "is_half_day": 0}]
+    fake = _Forbidden if forbidden else _GateFakeTransport
+    site = fake(occupied_slots={OCCUPIED}, holidays=holidays)
+    outcome = _c01(site, _BenchDocker(site).runner)
+    record = acc_c01.build_records(outcome, "c01.md", "rev")[0]
+    assert record.status == STATUS_PARTIAL
+    assert record.missing[0].startswith("INDETERMINATE:")
+    assert "booking.propose_booking" not in site.calls
+
+
+def test_bench_payload_is_the_last_line_of_stdout() -> None:
+    site = _Forbidden(occupied_slots={OCCUPIED})
+    doc = {**site.booking_settings, "doctype": BOOKING, "name": BOOKING}
+    noisy = (0, "Warning: deprecated\n" + json.dumps(doc) + "\n\n")
+    outcome = _c01(site, _BenchDocker(site, booking=noisy).runner)
+    assert outcome.passed, outcome.checks
+
+
+def test_docker_permission_error_in_the_fallback_is_indeterminate() -> None:
+    def runner(argv: list[str], timeout: float) -> tuple[int, str]:
+        raise PermissionError("docker.sock")
+
+    outcome = _c01(_Forbidden(occupied_slots={OCCUPIED}), runner)
+    record = acc_c01.build_records(outcome, "c01.md", "rev")[0]
+    assert record.status == STATUS_PARTIAL
+
+
+RAW_NAME = "APMT-Demo Clinic - Patient B-0152"
+
+
+def test_c05_runtime_error_message_never_reaches_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _env(monkeypatch, tmp_path)
+    site = _CrashOnStaffPut(RuntimeError(f"could not update {RAW_NAME}"))
+    code = acc_c05.main(
+        ["--run-id", "c05-raw", *C05_ARGS], transport=site, runner=make_docker().runner
+    )
+    assert code == 1
+    for name in ("c05.records.json", "c05.md"):
+        assert "Patient B" not in (root / "c05-raw" / name).read_text(encoding="utf-8")
+    bundle = _bundle(root, "c05-raw", "c05.records.json")
+    assert bundle["exception_type"] == "RuntimeError"
+    assert "staff leg was interrupted" in bundle["records"][0]["actual"]
+
+
+@pytest.mark.parametrize("event_id", [RAW_NAME, f"EV00001 {RAW_NAME}", "Patient B"])
+def test_malformed_event_id_is_not_recorded(event_id: str) -> None:
+    outcome = Outcome()
+    outcome.note_created(RAW_NAME, event_id, OCCUPIED)
+    assert outcome.created == [f"APMT-<redacted>-0152 event=<redacted-event> booked_at={OCCUPIED}"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [RAW_NAME, "APMT-O'Brien, Jr.-0007", "APMT-Zoë-Ann-0007", urllib.parse.quote(RAW_NAME)],
+)
+def test_scanner_rejects_unmasked_appointment_names(name: str) -> None:
+    assert find_leaks(json.dumps({"actual": f"booked {name}"}), [])
+    masked = f"APMT-<redacted>-0152 event=EV00001 booked_at={OCCUPIED}"
+    assert not find_leaks(json.dumps({"actual": masked}), [])
+
+
+def test_run_then_write_keeps_the_original_exception() -> None:
+    def run() -> None:
+        raise KeyboardInterrupt
+
+    def write() -> int:
+        raise OSError("disk full")
+
+    with pytest.raises(KeyboardInterrupt):
+        run_then_write(Outcome(), run, write)

@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from acc_client import AcceptanceClient, new_key
+from acc_client import AcceptanceClient, ReadRefused, new_key
 from acc_config import (
     BASE_URL_VAR,
     ENV_FILE_VAR,
@@ -127,10 +127,12 @@ def book_slot_for_setup(
 
 
 def record_crash(outcome: Outcome, exc: BaseException) -> None:
-    """Turn an escaped exception into a failed check. Only a ``RuntimeError`` message is kept
-    (the scripts write those); other messages can echo a URL or a record name."""
+    """Turn an escaped exception into a failed check. The exception message is never recorded:
+    it can echo a URL or a record name."""
     outcome.crash = type(exc).__name__
-    detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+    detail = f"{outcome.crash} raised; message withheld from evidence"
+    if isinstance(exc, ReadRefused):
+        detail += f" (http={int(exc.http_status)})"
     outcome.check("run completed without a read failure", False, detail)
 
 
@@ -140,10 +142,13 @@ def run_then_write(outcome: Outcome, run: Callable[[], object], write: Callable[
         run()
     except BaseException as exc:
         record_crash(outcome, exc)
+        try:
+            write()
+        except Exception as write_error:
+            # The run's own exception is the one to keep.
+            print(f"error: evidence write failed ({type(write_error).__name__})", file=sys.stderr)
         raise
-    finally:
-        code = write()
-    return code
+    return write()
 
 
 def aggregate_status(records: Sequence[EvidenceRecord]) -> tuple[bool, str]:

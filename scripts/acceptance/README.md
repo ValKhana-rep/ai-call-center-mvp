@@ -212,15 +212,22 @@ reads the same values in the validated backend container (`ACC_BACKEND_CONTAINER
 `ACC_COMPOSE_PROJECT` are required), with these fixed commands:
 
 ```text
+docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"doctype": "AI Session", "name": "<session_id>"}'
 docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"doctype": "Appointment Booking Settings", "name": "Appointment Booking Settings"}'
 docker exec -- <id> bench --site <site> execute frappe.client.get_single_value --kwargs '{"doctype": "System Settings", "field": "time_zone"}'   # C-01 only
 docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"doctype": "Holiday List", "name": "<holiday_list>"}'            # C-01 only
 ```
 
+The first command binds the two paths. The driver starts an anonymous AI Session over HTTP (trusted
+runtime credential) and requires `bench --site <ACC_SITE>` to find that same session; otherwise the
+values could come from another site, and the result is `PARTIAL`. The session is left to expire.
+`ACC_SITE` must name one site (`all` is refused).
+
 Only `enable_scheduling`, `appointment_duration`, `number_of_agents`, `advance_booking_days`,
 `holiday_list`, the `availability_of_slots` rows, the holidays' `holiday_date` and `is_half_day`, and
 `time_zone` are kept. `bench execute` runs as Administrator inside the container; the drivers allow only
-these two read methods through it. Evidence records `settings_source` (`rest`, `bench-execute` or
+these two read methods through it. REST and `bench` values pass the same validation (a
+holiday row needs an ISO `YYYY-MM-DD` `holiday_date` and a 0/1 `is_half_day`). Evidence records `settings_source` (`rest`, `bench-execute` or
 `unavailable`). Any other REST error, a failed command or unexpected output gives `PARTIAL`
 (INDETERMINATE), never `PASS`.
 
@@ -450,9 +457,11 @@ Evidence must be redacted as docs/08 requires (no Contact names, emails, phones,
 handoff tokens or approval IDs). The bundle stays on the product host, is never copied into the repo or chat, and
 must not be committed.
 
-The Gate A drivers write their bundle even when a run crashes or is interrupted: the rows are
-`FAIL` or `PARTIAL`, with `exception_type` and the masked names of the bookings made
-(`records_created`). Resource names with spaces, `/` or `#` are percent-encoded in request paths.
+The Gate A drivers write their bundle when a run raises or is interrupted with Ctrl+C: the aggregate
+status is not `PASS`, and the bundle carries `exception_type` (never the exception message) and the
+masked names of the bookings made (`records_created`). A row that had already earned its result
+keeps it (the C-05 AI row can stay `PASS` when the staff leg crashes). `SIGTERM`, `SIGHUP` and
+`SIGKILL` are not handled: a run ended that way writes no bundle. Resource names with spaces, `/` or `#` are percent-encoded in request paths.
 
 ## Records these scripts leave behind
 

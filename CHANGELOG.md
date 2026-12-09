@@ -654,5 +654,6 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Resource paths (`acc_client.resource_path`): doctype and document name are percent-encoded per segment; `acc_c05.py` and `acc_c12.py` no longer raise `InvalidURL` on Appointment names with spaces.
 - Booking settings (`acc_booking_config.py`, `acc_docker.py`): on a REST 403 the drivers read the needed values with allowlisted `bench execute` calls in the validated backend container; no permission or role is added. Evidence records `settings_source`; if neither source works the rows are `PARTIAL` (INDETERMINATE). `acc_c05.py` now checks pool capacity before booking.
 - Evidence (`acc_gate_a.run_then_write`): Gate A drivers write a `FAIL`/`PARTIAL` bundle with the exception type and masked record names when a run crashes or is interrupted.
+- Review fixes: the `bench` fallback must find a session started over HTTP before its values count; unreadable holiday rows are INDETERMINATE; evidence never carries exception messages, unexpected Event names or unmasked Appointment names.
 - `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
 - Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.

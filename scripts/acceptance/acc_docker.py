@@ -327,10 +327,13 @@ def backend_target(runner: Runner, settings: Settings) -> tuple[str, str]:
     """``(container_id, site)`` of the validated, running backend service in the demo project."""
     if not settings.backend_container:
         raise DockerRefused("ACC_BACKEND_CONTAINER is required to run bench in the backend")
+    # ``bench --site all`` runs on every site (frappe/utils/bench_helper.py): one site only.
+    if settings.site.lower() == "all" or not DOCKER_NAME_RE.fullmatch(settings.site):
+        raise DockerRefused("ACC_SITE must name one concrete site")
     identity = validate_container(
         runner, settings.backend_container, settings.compose_project, settings.backend_service
     )
-    return identity.container_id, validate_docker_name(settings.site, "ACC_SITE")
+    return identity.container_id, settings.site
 
 
 def _bench_argv(container_id: str, site: str, method: str) -> list[str]:

@@ -59,13 +59,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from acc_client import (
-    AcceptanceClient,
-    ContractError,
-    Transport,
-    new_key,
-    resource_path,
-)
+from acc_client import AcceptanceClient, ContractError, Transport, new_key
 from acc_config import (
     ENV_FILE_VAR,
     ConfigError,
@@ -117,7 +111,7 @@ TIER = "product-host scripted"
 ELEMENT = "E2E-15 (D)"
 ROLES = ("trusted_runtime", "receptionist", "readback")
 END_SESSION = "ai_call_center.api.session.end_session"
-NATIVE_APPOINTMENTS = resource_path("Appointment")
+NATIVE_APPOINTMENTS = "/api/resource/Appointment"
 NATIVE_METHOD = "/api/method/frappe.client.get_count?doctype=Appointment"
 WORKER_TEST = "tests/test_verification.py::test_model_cannot_call_runtime_only_methods"
 WORKER_TEST_TIMEOUT = 600.0

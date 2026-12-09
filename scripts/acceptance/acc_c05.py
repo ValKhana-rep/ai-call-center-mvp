@@ -608,6 +608,8 @@ def build_records(
         if staff_ok
         else "failed checks: " + ", ".join(staff_failed or ["incomplete"])
     )
+    if outcome.crash and outcome.ai_completed and not outcome.completed:
+        ai_actual += "; the staff leg was interrupted, so the run did not complete"
     source_note = f"; booking settings source: {outcome.settings_source}"
     records = [
         EvidenceRecord(
