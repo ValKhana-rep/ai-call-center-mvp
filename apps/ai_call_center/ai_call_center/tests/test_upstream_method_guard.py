@@ -31,15 +31,17 @@ from typing import Any
 from unittest.mock import patch
 
 import frappe
+from crm.fcrm.doctype.crm_call_log import crm_call_log as crm_call_log_doctype
 from crm.fcrm.doctype.fcrm_settings import fcrm_settings as crm_fcrm_settings
 from crm.integrations import api as crm_integrations_api
+from frappe.core.doctype.user.user import generate_keys
 from frappe.desk.doctype.dock import dock as frappe_dock
 from frappe.desk.doctype.sidebar import sidebar as frappe_sidebar
 from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
 
 from ai_call_center import boundary, hooks, upload_guard, upstream_guard
-from ai_call_center.tests.support import error_type, http
+from ai_call_center.tests.support import Principal, error_type, http
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 from ai_call_center.tests.test_setup_wizard_guard import ACCEPT, returned, routes
 
@@ -188,6 +190,15 @@ def as_user(user: str) -> Iterator[None]:
 		yield
 	finally:
 		frappe.set_user("Administrator")
+
+
+def reissue_keys(principal: Principal) -> None:
+	"""SEC-02d revokes a user's API key once a User Permission for that user is committed: commit first so that runs,
+	then issue new keys for the HTTP requests."""
+	frappe.db.commit()
+	principal.api_secret = generate_keys(principal.user)["api_secret"]
+	principal.api_key = frappe.db.get_value("User", principal.user, "api_key")
+	frappe.db.commit()
 
 
 def native_function(dotted: str) -> Callable[..., Any]:
@@ -454,6 +465,7 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		)
 		self.assertEqual(response.status, 403, response.body)
 		self.assertEqual(error_type(response.body), "PermissionError", response.body)
+		self.assertIn("privileged User Invitation", json.dumps(response.body))
 		stored_roles = [r.role for r in frappe.get_doc("User Invitation", inserted.name).roles]
 		self.assertEqual(stored_roles, ["Agent"])
 		# System Manager may grant the privileged roles.
@@ -551,6 +563,7 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		)
 		self.assertEqual(r_put_key.status, 403, r_put_key.body)
 		self.assertEqual(error_type(r_put_key.body), "PermissionError", r_put_key.body)
+		self.assertIn("privileged User Invitation", json.dumps(r_put_key.body))
 
 		payload = frappe.get_doc("User Invitation", inv.name).as_dict()
 		payload["key"] = fake_key_hash
@@ -563,6 +576,7 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		)
 		self.assertEqual(r_save_key.status, 403, r_save_key.body)
 		self.assertEqual(error_type(r_save_key.body), "PermissionError", r_save_key.body)
+		self.assertIn("privileged User Invitation", json.dumps(r_save_key.body))
 		self.assertEqual(frappe.db.get_value("User Invitation", inv.name, "key"), original_key)
 
 		# Agent Manager cancel_invite still succeeds; reopening Cancelled -> Pending is refused.
@@ -581,6 +595,7 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		)
 		self.assertEqual(r_put_reopen.status, 403, r_put_reopen.body)
 		self.assertEqual(error_type(r_put_reopen.body), "PermissionError", r_put_reopen.body)
+		self.assertIn("privileged User Invitation", json.dumps(r_put_reopen.body))
 
 		reopen_payload = frappe.get_doc("User Invitation", inv.name).as_dict()
 		reopen_payload["status"] = "Pending"
@@ -593,7 +608,73 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		)
 		self.assertEqual(r_save_reopen.status, 403, r_save_reopen.body)
 		self.assertEqual(error_type(r_save_reopen.body), "PermissionError", r_save_reopen.body)
+		self.assertIn("privileged User Invitation", json.dumps(r_save_reopen.body))
 		self.assertEqual(frappe.db.get_value("User Invitation", inv.name, "status"), "Cancelled")
+
+	def _make_privileged_invitation(self, email: str) -> str:
+		"""A committed, System-Manager-issued, Pending Agent Manager invitation."""
+		system = self.residue.user("x11bpis", ["System Manager"])
+		self.addCleanup(lambda: (frappe.db.delete("User Invitation", {"email": email}), frappe.db.commit()))
+		with as_user(system.user), patch(USER_INVITATION_SEND_MAIL):
+			inv = frappe.get_doc(
+				{
+					"doctype": "User Invitation",
+					"email": email,
+					"roles": [{"role": "Agent Manager"}],
+					"app_name": "helpdesk",
+					"redirect_to_path": "/helpdesk",
+				}
+			).insert()
+		frappe.db.commit()
+		return inv.name
+
+	def test_agent_manager_cannot_spoof_the_accept_transition(self) -> None:
+		"""F-5: writing exactly the fields ``accept`` writes through REST or frappe.client.save is refused."""
+		agent_manager = self.residue.user("x11bspam", ["Agent Manager"])
+		# The invitee already has a User, so the ``user`` link is valid and only the guard can refuse.
+		email = self.residue.user("x11bspinv", []).user
+		name = self._make_privileged_invitation(email)
+		spoof = {"status": "Accepted", "accepted_at": frappe.utils.now(), "user": email, "key": ""}
+
+		r_put = http(
+			"PUT",
+			f"/api/resource/User Invitation/{name}",
+			headers={**agent_manager.auth, **ACCEPT},
+			json_body=spoof,
+		)
+		payload = {**frappe.get_doc("User Invitation", name).as_dict(), **spoof}
+		frappe.db.rollback()
+		r_save = http(
+			"POST",
+			"/api/method/frappe.client.save",
+			headers={**agent_manager.auth, **ACCEPT},
+			data={"doc": json.dumps({**payload, "flags": {"ignore_permissions": 1}}, default=str)},
+		)
+		for response in (r_put, r_save):
+			self.assertEqual(response.status, 403, response.body)
+			self.assertEqual(error_type(response.body), "PermissionError", response.body)
+			self.assertIn("privileged User Invitation", json.dumps(response.body))
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.get_value("User Invitation", name, "status"), "Pending")
+
+	def test_agent_manager_may_expire_a_privileged_invitation_but_change_nothing_else(self) -> None:
+		"""F-5: ``expire`` (status-only Pending -> Expired) grants nothing and stays open; any extra change is refused."""
+		agent_manager = self.residue.user("x11bexam", ["Agent Manager"])
+		email = f"x11b-exp-{uuid.uuid4().hex[:8]}@example.test"
+		name = self._make_privileged_invitation(email)
+		response = http(
+			"PUT",
+			f"/api/resource/User Invitation/{name}",
+			headers={**agent_manager.auth, **ACCEPT},
+			json_body={"status": "Expired", "key": frappe.utils.sha256_hash("attacker-known-key")},
+		)
+		self.assertEqual(response.status, 403, response.body)
+		self.assertIn("privileged User Invitation", json.dumps(response.body))
+		frappe.db.rollback()
+		with as_user(agent_manager.user), patch("frappe.sendmail"):
+			frappe.get_doc("User Invitation", name).expire()
+		frappe.db.commit()
+		self.assertEqual(frappe.db.get_value("User Invitation", name, "status"), "Expired")
 
 	def test_telephony_phone_lookup_refuses_non_sales_and_filters_per_record(self) -> None:
 		"""B3 (F-2): Telephony get_contact_by_phone_number refuses no-role, Agent and Agent Manager before the native
@@ -655,7 +736,7 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 			frappe.db.commit()
 
 		self.addCleanup(_cleanup_contacts)
-		frappe.db.commit()
+		reissue_keys(sales)
 
 		# Pin that the native lookup finds both fixtures (so the hidden-match refusal is not vacuous).
 		with as_user("Administrator"):
@@ -703,7 +784,8 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 			frappe.db.commit()
 
 		self.addCleanup(_cleanup_perms)
-		frappe.db.commit()
+		reissue_keys(sales)
+		reissue_keys(tp_agent)
 
 		def _normalized_body(body: Any) -> Any:
 			if not isinstance(body, dict):
@@ -893,6 +975,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		self.assertEqual(lookups, [], "the CRM lookup ran for a refused caller")
 
 	def test_sales_user_lookup_returns_a_record_only_when_it_can_read_it(self) -> None:
+		self.addCleanup(frappe.db.commit)  # runs after the deletes below (reissue_keys commits the fixtures)
 		sales = self.residue.user("x11bsl", ["Sales User"])
 		contact = frappe.get_doc(
 			{"doctype": "Contact", "first_name": f"X11B-{uuid.uuid4().hex[:8]}"}
@@ -903,31 +986,24 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			{
 				"doctype": "CRM Lead",
 				"first_name": f"X11B-{uuid.uuid4().hex[:8]}",
+				"lead_owner": sales.user,  # CRM: a Sales User reads only leads and deals they own or are assigned
 				**({"status": lead_status[0]} if lead_status else {}),
 			}
 		).insert(ignore_permissions=True)
 		self.addCleanup(frappe.delete_doc, "CRM Lead", lead.name, ignore_permissions=True, force=True)
 		deal_status = frappe.get_all("CRM Deal Status", filters={"type": ["!=", "Lost"]}, limit=1, pluck="name")
 		deal = frappe.get_doc(
-			{"doctype": "CRM Deal", **({"status": deal_status[0]} if deal_status else {})}
+			{
+				"doctype": "CRM Deal",
+				"deal_owner": sales.user,
+				**({"status": deal_status[0]} if deal_status else {}),
+			}
 		).insert(ignore_permissions=True)
 		self.addCleanup(frappe.delete_doc, "CRM Deal", deal.name, ignore_permissions=True, force=True)
 		hidden_deal = frappe.get_doc(
 			{"doctype": "CRM Deal", **({"status": deal_status[0]} if deal_status else {})}
 		).insert(ignore_permissions=True)
 		self.addCleanup(frappe.delete_doc, "CRM Deal", hidden_deal.name, ignore_permissions=True, force=True)
-		perm_deal = frappe.get_doc(
-			{
-				"doctype": "User Permission",
-				"user": sales.user,
-				"allow": "CRM Deal",
-				"for_value": deal.name,
-			}
-		).insert(ignore_permissions=True)
-		self.addCleanup(
-			frappe.delete_doc, "User Permission", perm_deal.name, ignore_permissions=True, force=True
-		)
-
 		# What the native returns when nothing matches: the reference a refusal must be indistinguishable from.
 		with patch.object(crm_integrations_api, "get_contact", lambda phone, *a, **k: {"mobile_no": phone}):
 			expected_not_found = crm_integrations_api.get_contact_by_phone_number(PHONE)
@@ -1003,11 +1079,78 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		self.assertEqual(refused_pair, expected_pair_not_found)
 
 		# Reception keeps the lookup over HTTP: a Sales User reaches the native and gets its own shape back.
+		reissue_keys(sales)
 		with patch.object(crm_integrations_api, "get_contact", lambda phone, *a, **k: {"mobile_no": phone}):
 			for method, path, kwargs in routes(CRM_PHONE, {"phone_number": PHONE}):
 				response = http(method, path, headers={**sales.auth, **ACCEPT}, **kwargs)
 				self.assertEqual(response.status, 200, (path, response.body))
 				self.assertEqual(returned(path, response), expected_not_found, path)
+
+	def test_crm_call_log_names_a_phone_match_only_when_the_caller_can_read_it(self) -> None:
+		"""A22: CRM's get_call_log names the other party of an unreferenced call from a phone match; a Contact the
+		caller cannot read is shown as an unmatched number."""
+		self.addCleanup(frappe.db.commit)  # runs after the deletes below (reissue_keys commits the fixtures)
+		sales = self.residue.user("x11bcl", ["Sales User"])
+
+		def make(doctype: str, values: dict[str, Any]) -> Any:
+			doc = frappe.get_doc({"doctype": doctype, **values}).insert(ignore_permissions=True)
+			self.addCleanup(frappe.delete_doc, doctype, doc.name, ignore_permissions=True, force=True)
+			return doc
+
+		def contact(phone: str) -> Any:
+			tag = uuid.uuid4().hex[:8]
+			return make(
+				"Contact",
+				{
+					"first_name": f"X11B-{tag}",
+					"image": f"https://example.test/{tag}.png",
+					"phone_nos": [{"phone": phone, "is_primary_mobile_no": 1}],
+				},
+			)
+
+		def call_log(call_type: str, other_party: str) -> str:
+			ours = "+12025550100"
+			incoming = call_type == "Incoming"
+			return make(
+				"CRM Call Log",
+				{
+					"id": f"X11B-{uuid.uuid4().hex[:8]}",
+					"type": call_type,
+					"status": "Completed",
+					"from": other_party if incoming else ours,
+					"to": ours if incoming else other_party,
+				},
+			).name
+
+		shown_phone, hidden_phone = "+12025550143", "+12025550178"
+		shown, hidden = contact(shown_phone), contact(hidden_phone)
+		cases = (
+			(call_log("Incoming", hidden_phone), "_caller", hidden, False),
+			(call_log("Outgoing", hidden_phone), "_receiver", hidden, False),
+			(call_log("Incoming", shown_phone), "_caller", shown, True),
+			(call_log("Outgoing", shown_phone), "_receiver", shown, True),
+		)
+		make("User Permission", {"user": sales.user, "allow": "Contact", "for_value": shown.name})
+		reissue_keys(sales)
+
+		native = "crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log"
+		for name, party, match, readable in cases:
+			named = {"label": match.full_name, "image": match.image}
+			# The native names the match even when it is hidden, so the refusal below is not vacuous.
+			with as_user(sales.user):
+				self.assertEqual(crm_call_log_doctype.get_call_log(name=name)[party], named, name)
+			expected = named if readable else {"label": "Unknown", "image": None}
+			v2_doctype_route = (
+				"POST",
+				"/api/v2/method/CRM%20Call%20Log/get_call_log",
+				{"data": {"name": name}},
+			)
+			for method, path, kwargs in (*routes(native, {"name": name}), v2_doctype_route):
+				response = http(method, path, headers={**sales.auth, **ACCEPT}, **kwargs)
+				self.assertEqual(response.status, 200, (path, response.body))
+				self.assertEqual(returned(path, response)[party], expected, (name, path))
+				if not readable:
+					self.assertNotIn(match.full_name, json.dumps(response.body), (name, path))
 
 	def test_sidebar_and_dock_unmark_refuse_non_workspace_managers_before_the_native(self) -> None:
 		refused = (

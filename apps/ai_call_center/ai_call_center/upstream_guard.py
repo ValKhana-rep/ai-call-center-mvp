@@ -31,8 +31,9 @@ X-11b (this module, docs/12 §1.11, assessment ``X11-ASSESSMENT-2026-12-08``):
   Agent Manager): ``before_insert`` and ``validate`` hooks (:func:`guard_user_invitation`, hooks.py ``doc_events``)
   refuse an invitation that grants Agent Manager or System Manager on insert unless the session is System Manager (F-5).
   On an existing invitation that carries either privileged role before or after, non-System-Manager sessions are
-  restricted to the exact ``Pending -> Cancelled`` (``cancel_invite``) or ``Pending -> Accepted`` (``accept``)
-  transitions with no other field changes.
+  restricted, with no other field changes, to ``Pending -> Cancelled`` (``cancel_invite``), ``Pending -> Expired``
+  (``expire``; it grants nothing) or ``Pending -> Accepted`` from Frappe's native accept path only (``accept`` saves
+  with ``flags.ignore_permissions``, which a client or REST save cannot set).
 
 X-11b addendum (assessment items A22, A12, A14):
 
@@ -43,6 +44,9 @@ X-11b addendum (assessment items A22, A12, A14):
   match via ``filter_crm_contact``, and derives ``(docname, doctype)`` from the filtered dict (so an unreadable Contact
   never reveals its Deal, and a readable Contact with an unreadable Deal returns ``(contact, "Contact")``). Otherwise the
   native's own not-found shape is returned, so a refused record is indistinguishable from one that does not exist.
+* CRM ``crm_call_log.get_call_log``: for a call with no CRM Lead or CRM Deal reference CRM names the other party from
+  the same phone lookup, called directly. The native runs (with its own CRM Call Log read check), then
+  :func:`filter_crm_call_log` applies :func:`filter_crm_contact` to that party (A22).
 * Frappe ``sidebar.reset_app_sidebar``, ``sidebar.unmark_as_standard`` and ``dock.unmark_as_standard`` (developer mode
   is their only gate): refused unless the caller holds Workspace Manager or System Manager (A12, A14). The native's own
   developer-mode check still runs after the role check.
@@ -76,6 +80,7 @@ from typing import Any
 
 import frappe
 from crm.api import settings as crm_api_settings
+from crm.fcrm.doctype.crm_call_log import crm_call_log as crm_call_log_doctype
 from crm.fcrm.doctype.erpnext_crm_settings import erpnext_crm_settings as crm_erpnext_crm_settings
 from crm.fcrm.doctype.fcrm_settings import fcrm_settings as crm_fcrm_settings
 from crm.integrations import api as crm_integrations_api
@@ -346,6 +351,33 @@ def crm_get_contact_lead_or_deal_from_number(number: str) -> tuple[str, str] | t
 	return None, None
 
 
+def check_native_permission_only(**_: Any) -> None:
+	"""No extra role check: the native checks read on the record itself and the guard only filters its result."""
+
+
+def filter_crm_call_log(call: Any, **_: Any) -> Any:
+	"""Redo the phone match ``parse_call_log`` made for a call with no CRM Lead or CRM Deal reference, filtered per
+	record. A record the caller cannot read is shown as CRM shows an unmatched number."""
+	party, number = {"Incoming": ("_caller", "from"), "Outgoing": ("_receiver", "to")}.get(
+		call.get("type"), (None, None)
+	)
+	referenced = call.get("reference_doctype") in ("CRM Lead", "CRM Deal") and call.get("reference_docname")
+	if not party or referenced:
+		return call
+	phone = call.get(number)
+	raw = frappe.call(crm_integrations_api.get_contact_by_phone_number, phone_number=phone)
+	contact = filter_crm_contact(raw, phone_number=phone)
+	call[party] = {"label": contact.get("full_name", "Unknown"), "image": contact.get("image")}
+	return call
+
+
+crm_get_call_log = guard_native(
+	"crm_get_call_log",
+	crm_call_log_doctype.get_call_log,
+	check_native_permission_only,
+	after=filter_crm_call_log,
+)
+
 reset_app_sidebar = guard_native("reset_app_sidebar", frappe_sidebar.reset_app_sidebar, check_workspace_manager)
 sidebar_unmark_as_standard = guard_native(
 	"sidebar_unmark_as_standard", frappe_sidebar.unmark_as_standard, check_workspace_manager
@@ -375,8 +407,9 @@ helpdesk_create_email_account = guard_native(
 # Frappe `doc_events` before_insert and validate on User Invitation (hooks.py): the roles an invitation may not grant
 # unless the session is System Manager. Helpdesk lets Agent Manager invite Agent Manager (its allowed_roles), which
 # mints an approver; the guard keeps the rest of Helpdesk's allowed roles open to Agent Manager. On an existing
-# invitation that carries a privileged role (before or after), non-System-Manager sessions may only perform the exact
-# Pending -> Cancelled (`cancel_invite`) or Pending -> Accepted (`accept`) transitions with no other field changes.
+# invitation that carries a privileged role (before or after), non-System-Manager sessions may only perform, with no
+# other field changes, Pending -> Cancelled (`cancel_invite`), Pending -> Expired (`expire`) or Pending -> Accepted
+# through `accept`.
 PRIVILEGED_INVITE_ROLES = frozenset({AGENT_MANAGER, SYSTEM_MANAGER})
 
 
@@ -405,10 +438,10 @@ def guard_user_invitation(doc: Any, method: str | None = None, *args: Any, **kwa
 	if not ((granted | previous) & PRIVILEGED_INVITE_ROLES) or _holds(SYSTEM_MANAGER):
 		return
 	if before is None:
-		raise frappe.PermissionError("Only System Manager can modify a privileged User Invitation.")
+		_refuse("Only System Manager can modify a privileged User Invitation.")
 	for df in doc.meta.fields:
 		if df.fieldtype in frappe.model.table_fields and not _table_rows_equal(doc, before, df.fieldname):
-			raise frappe.PermissionError("Only System Manager can modify a privileged User Invitation.")
+			_refuse("Only System Manager can modify a privileged User Invitation.")
 	changed = {
 		df.fieldname
 		for df in doc.meta.fields
@@ -421,16 +454,20 @@ def guard_user_invitation(doc: Any, method: str | None = None, *args: Any, **kwa
 	prev_status = before.get("status")
 	curr_status = doc.get("status")
 	is_cancel = prev_status == "Pending" and curr_status == "Cancelled" and changed == {"status"}
+	is_expire = prev_status == "Pending" and curr_status == "Expired" and changed == {"status"}
+	# `accept_invitation` saves with ignore_permissions; client and REST saves cannot set doc.flags. Not a Guest check:
+	# a logged-in invitee may accept.
 	is_accept = (
-		prev_status == "Pending"
+		bool(doc.flags.ignore_permissions)
+		and prev_status == "Pending"
 		and curr_status == "Accepted"
 		and bool(doc.get("accepted_at"))
 		and doc.get("user") == before.get("email")
 		and not doc.get("key")
 		and changed <= {"status", "accepted_at", "user", "key"}
 	)
-	if not (is_cancel or is_accept):
-		raise frappe.PermissionError("Only System Manager can modify a privileged User Invitation.")
+	if not (is_cancel or is_expire or is_accept):
+		_refuse("Only System Manager can modify a privileged User Invitation.")
 
 
 # Upstream module functions guarded by name and zero-argument (hooks.py `override_whitelisted_methods` lists these, with
@@ -461,6 +498,7 @@ GUARDED_UPSTREAM_CALLS = {
 	"crm.api.whatsapp.get_contact_lead_or_deal_from_number": (
 		f"{OWNER}.crm_get_contact_lead_or_deal_from_number"
 	),
+	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log": f"{OWNER}.crm_get_call_log",
 	f"{FRAPPE_SIDEBAR}.reset_app_sidebar": f"{OWNER}.reset_app_sidebar",
 	f"{FRAPPE_SIDEBAR}.unmark_as_standard": f"{OWNER}.sidebar_unmark_as_standard",
 	f"{FRAPPE_DOCK}.unmark_as_standard": f"{OWNER}.dock_unmark_as_standard",

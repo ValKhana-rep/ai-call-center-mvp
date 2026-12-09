@@ -132,6 +132,7 @@ override_whitelisted_methods = {
 	"crm.api.whatsapp.get_contact_lead_or_deal_from_number": (
 		"ai_call_center.upstream_guard.crm_get_contact_lead_or_deal_from_number"
 	),
+	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log": "ai_call_center.upstream_guard.crm_get_call_log",
 	"frappe.desk.doctype.sidebar.sidebar.reset_app_sidebar": "ai_call_center.upstream_guard.reset_app_sidebar",
 	"frappe.desk.doctype.sidebar.sidebar.unmark_as_standard": (
 		"ai_call_center.upstream_guard.sidebar_unmark_as_standard"
