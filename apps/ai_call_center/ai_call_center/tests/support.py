@@ -74,6 +74,7 @@ PUBLISHED_METHODS = {
 	"ai_call_center.api.automation.delivery_callback": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.automation.get_event": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.booking.find_slots": {"keyed": False, "kind": None, "events": ()},
+	"ai_call_center.api.booking.get_my_appointments": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.booking.propose_booking": {"keyed": True, "kind": "booking.propose", "events": ()},
 	"ai_call_center.api.booking.confirm_booking_choice": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.booking.book": {

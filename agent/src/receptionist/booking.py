@@ -50,6 +50,7 @@ VERSION_MAX: Final = 64  # book-03-3 api/booking.py `version_field`: at most 64 
 UNBOUND_FIELDS: Final = frozenset({"reason"})
 SUMMARY_MAX: Final = 500  # assumption: bounded display summary
 SLOT_LIMIT: Final = 10  # at most this many slots are read out to the model
+APPOINTMENT_LIST_LIMIT: Final = 20  # server page limit for get_my_appointments
 logger = logging.getLogger("receptionist.booking")
 
 ZONE_LOG_MAX: Final = 64  # a server-supplied zone name is capped before it is logged
@@ -247,6 +248,36 @@ def _appointment_data(data: dict[str, Any]) -> dict[str, Any] | None:
     return projected
 
 
+def _appointments_data(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Caller's own upcoming open appointments: allow-listed fields only."""
+    items = data.get("appointments")
+    truncated = data.get("truncated")
+    if not isinstance(items, list) or not isinstance(truncated, bool):
+        return None
+    appointments: list[dict[str, str]] = []
+    for item in items[:APPOINTMENT_LIST_LIMIT]:
+        if not isinstance(item, dict):
+            return None
+        appointment_id = _text(item.get("appointment_id"), ID_MAX)
+        starts = _timestamp(item.get("starts_at"))
+        service_code = _text(item.get("service_code"), ID_MAX)
+        version = _text(item.get("version"), VERSION_MAX)
+        if appointment_id is None or starts is None or service_code is None or version is None:
+            return None
+        appointments.append(
+            {
+                "appointment_id": appointment_id,
+                "starts_at": starts.isoformat(),
+                "service_code": service_code,
+                "version": version,
+            }
+        )
+    return {
+        "appointments": appointments,
+        "truncated": truncated or len(items) > APPOINTMENT_LIST_LIMIT,
+    }
+
+
 class BookingTools:
     """Logic behind the booking function tools, one instance per session."""
 
@@ -301,6 +332,26 @@ class BookingTools:
         if data is not None and not self._verified():
             result["message"] = UNVERIFIED_SLOTS_MESSAGE
         return dump_tool_result(result)
+
+    async def get_my_appointments(self, date_str: str | None = None) -> str:
+        """List the verified caller's own upcoming open appointments."""
+        params: dict[str, Any] = {}
+        if _given(date_str):
+            day = date_str.strip() if isinstance(date_str, str) else ""
+            if not LOCAL_DATE_RE.fullmatch(day):
+                return _refusal("invalid_arguments")
+            try:
+                date.fromisoformat(day)
+            except ValueError:
+                return _refusal("invalid_arguments")
+            params["date"] = day
+        if not self._verified():
+            return self._unverified()
+        outcome = await self._client.call("booking.get_my_appointments", params)
+        data = _appointments_data(outcome.data) if outcome.succeeded else None
+        if outcome.succeeded and data is None:
+            outcome = replace(outcome, status="failed", code="invalid_response", data={})
+        return dump_tool_result(tool_result(outcome, data))
 
     def _check_timezone(self, reported: object) -> None:
         """Slot times from the server stay authoritative; a zone name that differs from the

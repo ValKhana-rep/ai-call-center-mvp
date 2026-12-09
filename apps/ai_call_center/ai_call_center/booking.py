@@ -49,6 +49,7 @@ CUSTOMER = "Customer"
 # The pilot's one bookable service on the native pool (docs/12 §3 "BOOK-03 booking tools"; defaults).
 SERVICE_CODE = "consultation"
 RESOURCE_ID = "agent-pool"
+APPOINTMENT_LIST_LIMIT = 20
 SLOT_ID_RE = re.compile(r"slot-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -337,6 +338,48 @@ def check_version(doc: Document, expected_version: str) -> str:
 def current_slot(doc: Document) -> ResolvedSlot:
 	start = get_datetime(doc.scheduled_time)
 	return ResolvedSlot(slot_id_for(start), start, start + duration())
+
+
+def upcoming_appointments(
+	customer: str,
+	*,
+	date: datetime.date | None = None,
+	limit: int | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+	"""The verified customer's upcoming Open appointments, ordered soonest first."""
+	page_limit = APPOINTMENT_LIST_LIMIT if limit is None else limit
+	filters: list[Any] = [
+		["appointment_with", "=", CUSTOMER],
+		["party", "=", customer],
+		["status", "=", "Open"],
+		["scheduled_time", ">", now_datetime()],
+	]
+	if date is not None:
+		day_start = datetime.datetime.combine(date, datetime.time.min)
+		try:
+			day_end = day_start + datetime.timedelta(days=1)
+		except OverflowError:
+			raise InvalidRequest("local_date_invalid") from None
+		filters.append(["scheduled_time", ">=", day_start])
+		filters.append(["scheduled_time", "<", day_end])
+	rows = frappe.get_all(
+		APPOINTMENT,
+		filters=filters,
+		fields=["name", "scheduled_time", "ai_service_code", "modified"],
+		order_by="scheduled_time asc",
+		limit_page_length=page_limit + 1,
+	)
+	truncated = len(rows) > page_limit
+	items = [
+		{
+			"appointment_id": str(row.name),
+			"starts_at": rfc3339(get_datetime(row.scheduled_time)),
+			"service_code": str(row.ai_service_code or SERVICE_CODE),
+			"version": confirmations.normalise_version(get_datetime(row.modified)),
+		}
+		for row in rows[:page_limit]
+	]
+	return items, truncated
 
 
 # --- proposed actions (always built from server-resolved data) ----------------------------------------

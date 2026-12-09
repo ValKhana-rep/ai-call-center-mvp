@@ -62,7 +62,10 @@ HANDOFF_METHODS: Final = frozenset({"ticket.create_ticket", "ticket.escalate"})
 BOOKING_WRITES: Final = frozenset({"booking.book", "booking.reschedule", "booking.cancel"})
 PROFILE_METHODS: Final = frozenset({"customer.get_my_profile", "customer.update_profile_field"})
 BUSINESS_METHODS: Final = (
-    HANDOFF_METHODS | BOOKING_WRITES | PROFILE_METHODS | {"kb.search_kb", "booking.find_slots"}
+    HANDOFF_METHODS
+    | BOOKING_WRITES
+    | PROFILE_METHODS
+    | {"kb.search_kb", "booking.find_slots", "booking.get_my_appointments"}
 )
 
 

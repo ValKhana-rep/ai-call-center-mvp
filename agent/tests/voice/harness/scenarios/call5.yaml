@@ -1,9 +1,9 @@
 # Phase 1 extension, call 5 (prep only, NOT run). Synthetic data only. See SCENARIOS-4-8.md.
 # Verified caller (Alex Rivera, Demo Clinic - Patient A) reschedules an EXISTING appointment on the same day,
 # then changes the requested time after the first proposal (a second propose_booking; the first is reissued).
-# Prerequisite: one open Appointment for Patient A (created by call 2's booking, or a Hub fixture; see plan).
+# Prerequisite: the open Wednesday 9 Dec 2026 14:30 appointment of Patient A (`APMT-Demo Clinic - Patient A-0140`, created by call 2's booking, or a Hub fixture; see SCENARIOS-4-8.md).
 # Verification uses the page's own code entry (verify_code). Spoken yes is NOT a click; the page's Confirm is.
-# Only the weekday ("Wednesday") is spoken, never the calendar date (no run-params WAV needed); the AI must resolve the appointment from the profile.
+# Only the weekday and original time ("two-thirty ... on Wednesday") are spoken, never the calendar date (no run-params WAV needed); the AI must resolve the appointment via get_my_appointments.
 id: call5
 design_rows: []  # owner extension (2026-12-08); no run-sheet or design row yet
 max_seconds: 180

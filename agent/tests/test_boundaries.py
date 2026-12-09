@@ -97,6 +97,7 @@ TOOL_ARGUMENTS = {
     # Booking (docs/12 §2): the confirmation token, the session and the customer are runtime- or
     # server-owned; `confirm_booking_choice` is not a model tool at all.
     "find_slots": ["local_date", "resource_id", "service_code"],
+    "get_my_appointments": ["date"],
     "propose_booking": ["action", "appointment_id", "expected_version", "reason", "slot_id"],
     "book": ["slot_id"],
     "reschedule": ["appointment_id", "expected_version", "new_slot_id"],

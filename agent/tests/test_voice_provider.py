@@ -55,6 +55,7 @@ RECEPTIONIST_TOOLS = {
     "verify_customer",
     "check_verification",
     "find_slots",
+    "get_my_appointments",
     "propose_booking",
     "book",
     "reschedule",

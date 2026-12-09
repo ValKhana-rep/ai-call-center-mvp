@@ -24,6 +24,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(booking): add get_my_appointments for verified caller upcoming appointments
+
+- Server (`apps/ai_call_center/ai_call_center/api/booking.py`, `booking.py`, `boundary.py`, `tests/support.py`, `tests/test_boundary.py`, `tests/test_book03_3_tools.py`): added read-only `GET` method `ai_call_center.api.booking.get_my_appointments(date?)` (`AI Receptionist`, bound currently-verified `X-AI-Session`; derives customer strictly from the verified session with no customer/contact/appointment ID parameter; returns upcoming `Open` appointments ordered `scheduled_time asc`, limit 20 with `truncated`, allow-listed fields `appointment_id`, `starts_at`, `service_code`, `version`); updated `ci/frappe_shards.json` and `ci/frappe_min_tests.txt`.
+- Worker (`agent/src/receptionist/booking.py`, `agent.py`, `contract.py`, `session_runtime.py`, `agent/tests/`): added `get_my_appointments` tool and `_appointments_data` projection/redaction, updated `INSTRUCTIONS` under `# Appointments` for reschedule/cancel lookup, updated `contract_fake.py`, and added unit tests in `test_booking_tools.py`.
+- Voice scenario call 5 (`agent/tests/voice/harness/scenarios/call5.yaml`, `SCENARIOS-4-8.md`, `agent/tests/voice/wavs/gen_wavs.ps1`, `manifest.json`, `c5_reschedule_request.wav`): updated `c5_reschedule_request` to name the original time (`two-thirty consultation on Wednesday`) and regenerated the WAV.
+- Docs (`docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md`, `docs/03_DATA_AND_API_CONTRACTS.md`): documented `booking.get_my_appointments` contract and privacy note.
+
 ## Unreleased: E1 Helpdesk Agent reads Appointments, read-only (owner decision 2026-12-08, AI Council option B)
 
 - **US-E1 / E2E-12, E2E-40.** The Helpdesk `Agent` role gets read-only access to `Appointment`: one Custom DocPerm row (permlevel 0, `read` and `report` only; every other right 0). Set up idempotently by `booking_setup.ensure_agent_appointment_read` on every install and migrate, after `frappe.permissions.setup_custom_perms("Appointment")` so existing rows are preserved. No booking guard changed: AI role holders (including one who also holds `Agent`) and Nod-only principals stay refused.

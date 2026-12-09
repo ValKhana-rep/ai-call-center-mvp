@@ -19,6 +19,7 @@ OWN_VERSION = "2026-11-30 09:00:00.000000"
 OTHER_APPOINTMENT = "APP-SEED-0002"
 
 FIND = "/api/method/ai_call_center.api.booking.find_slots"
+GET_APPOINTMENTS = "/api/method/ai_call_center.api.booking.get_my_appointments"
 PROPOSE = "/api/method/ai_call_center.api.booking.propose_booking"
 CONFIRM = "/api/method/ai_call_center.api.booking.confirm_booking_choice"
 BOOK = "/api/method/ai_call_center.api.booking.book"

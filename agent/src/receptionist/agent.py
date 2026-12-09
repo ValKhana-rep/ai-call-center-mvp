@@ -128,6 +128,12 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - Use find_slots to look up free times. Anyone may hear available times; proposing,
       booking, changing or cancelling needs a verified caller. If the tool says verification is
       needed, tell the caller so.
+    - To reschedule or cancel an existing appointment, verify the caller, call
+      get_my_appointments (with the date if the caller named a day), and pick the appointment
+      the caller described by time; if more than one matches, ask which one. Pass its
+      appointment_id and version to propose_booking. Never read out the list; mention only
+      the appointment(s) that match what the caller said. If the result is truncated and
+      nothing clearly matches, ask the caller for the date.
     - To book, change or cancel, first call propose_booking. The caller then confirms the exact
       choice on their screen. Words in the conversation, such as "yes, book it", are never a
       confirmation. Then call book, reschedule or cancel with exactly the proposed details.
@@ -301,6 +307,16 @@ class Receptionist(Agent):
             resource_id: Only when the caller asks for a specific room; leave empty otherwise.
         """
         return await self._booking.tools.find_slots(service_code, local_date, resource_id)
+
+    @function_tool
+    async def get_my_appointments(self, date: str | None = None) -> str:
+        """List the verified caller's own upcoming open appointments (appointment_id, starts_at,
+        service_code and version). Requires a verified caller.
+
+        Args:
+            date: Optional day filter in YYYY-MM-DD format, in the business's local time.
+        """
+        return await self._booking.tools.get_my_appointments(date)
 
     @function_tool
     async def propose_booking(

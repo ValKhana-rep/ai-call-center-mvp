@@ -7,6 +7,9 @@ outstanding confirmations before the refusal.
 
 * ``find_slots`` (GET, unkeyed; ``AI Receptionist``): availability only - anonymous sessions included
   (OC-21): slot IDs and times, never a customer, booking or agent.
+* ``get_my_appointments`` (GET, unkeyed; ``AI Receptionist``, verified session only): returns the
+  verified customer's own upcoming ``Open`` appointments (``appointment_id``, ``starts_at``,
+  ``service_code``, ``version``) and ``truncated``.
 * ``propose_booking`` (keyed ``booking.propose``, no §4 event; ``AI Receptionist``, verified session
   only - anonymous is refused, OC-21): validates the action against server state and records a
   pending ``AI Confirmation`` (``confirmations.create_pending``) inside the journal. The confirmation
@@ -85,11 +88,11 @@ def slot_field(*, required: bool = True) -> Field:
 	return Field(parse, required=required)
 
 
-def date_field() -> Field:
+def date_field(*, required: bool = True) -> Field:
 	def parse(value: Any) -> str:
 		return booking.parse_local_date(value).isoformat()
 
-	return Field(parse, required=True)
+	return Field(parse, required=required)
 
 
 def version_field(*, required: bool = True) -> Field:
@@ -192,6 +195,40 @@ def find_slots(service_code: str, local_date: str, resource_id: str | None = Non
 	day = booking.parse_local_date(local_date)
 	slots = [slot.as_offer(expires_at) for slot in booking.available_slots(day)]
 	return {"slots": slots, "timezone": booking.timezone()}
+
+
+# --- get_my_appointments ----------------------------------------------------------------------------------
+
+
+@ai_method(
+	roles=(AI_RECEPTIONIST,),
+	methods=("GET",),
+	fields={"date": date_field(required=False)},
+	session=sessions.REQUIRED,
+)
+def get_my_appointments(date: str | None = None) -> dict[str, Any]:
+	"""The verified customer's own upcoming open appointments (read-only)."""
+	req = current_request()
+	if req is None:
+		raise InternalError("request_not_bound")  # unreachable: ai_method sets it
+	session, _contact = profile.lock_verified(req, lock_contact=False)
+	contact_id, customer = booking.session_party(session)
+	if verification.customer_of(contact_id) != customer:
+		raise PolicyRefused("verification_required")
+	day = booking.parse_local_date(date) if date is not None else None
+	appointments, truncated = booking.upcoming_appointments(customer, date=day)
+	log_action(
+		action=req.method,
+		role=req.role,
+		result_code="ok",
+		outcome="success",
+		reason="appointments_read",
+		target_doctype=booking.CUSTOMER,
+		target_name=customer,
+		correlation_id=req.correlation_id,
+		details={"session": session.name, "count": len(appointments), "truncated": truncated},
+	)
+	return {"appointments": appointments, "truncated": truncated}
 
 
 # --- propose_booking --------------------------------------------------------------------------------------
