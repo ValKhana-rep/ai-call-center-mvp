@@ -37,10 +37,12 @@ from crm.integrations import api as crm_integrations_api
 from frappe.core.doctype.user.user import generate_keys
 from frappe.desk.doctype.dock import dock as frappe_dock
 from frappe.desk.doctype.sidebar import sidebar as frappe_sidebar
+from helpdesk import utils as helpdesk_utils
 from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
 
 from ai_call_center import boundary, hooks, upload_guard, upstream_guard
+from ai_call_center.tests.kb_tkt2_support import TicketResidue
 from ai_call_center.tests.support import Principal, error_type, http
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 from ai_call_center.tests.test_setup_wizard_guard import ACCEPT, returned, routes
@@ -1439,6 +1441,96 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		self.assertEqual(read.message["_caller"], {"label": "Unknown", "image": None})
 		self.assertEqual(linked(read.message), [])
 		self.assertNotIn(shown.full_name, json.dumps(read.body))
+
+	def test_helpdesk_call_logs_name_and_link_only_readable_contacts(self) -> None:
+		"""Helpdesk's call-log list and a ticket's calls: an Agent sees a Contact they can read, and neither the name nor
+		the link row of one they cannot."""
+		self.addCleanup(frappe.db.commit)
+		tickets = TicketResidue(self.residue)
+		self.addCleanup(tickets.cleanup)
+		self.addCleanup(frappe.db.commit)  # commits the deletes below before TicketResidue rolls back
+		agent = self.residue.user("x11bhd", ["Agent", "TP Agent"])
+
+		def contact(phone: str) -> Any:
+			tag = uuid.uuid4().hex[:8]
+			return self._make(
+				"Contact",
+				{
+					"first_name": f"X11B-{tag}",
+					"image": f"https://example.test/{tag}.png",
+					"phone_nos": [{"phone": phone, "is_primary_phone": 1}],
+				},
+			)
+
+		shown_phone, hidden_phone = "5550188501", "5550188602"
+		shown, hidden = contact(shown_phone), contact(hidden_phone)
+		ticket = tickets.ticket(contact=shown.name)
+
+		def call_log(call_type: str, phone: str, match: Any) -> str:
+			call_id = f"X11B-{uuid.uuid4().hex[:8]}"
+			incoming = call_type == "Incoming"
+			return self._make(
+				"TP Call Log",
+				{
+					"id": call_id,
+					"type": call_type,
+					"status": "Completed",
+					"from": phone if incoming else "5550100",
+					"to": "5550100" if incoming else phone,
+					"links": [
+						{"link_doctype": "HD Ticket", "link_name": ticket},
+						{"link_doctype": "Contact", "link_name": match.name},
+					],
+				},
+			).name
+
+		# call log -> (the party that is the other end, the matched Contact, whether the Agent may read it)
+		cases = {
+			call_log("Incoming", shown_phone, shown): ("_caller", shown, True),
+			call_log("Incoming", hidden_phone, hidden): ("_caller", hidden, False),
+			call_log("Outgoing", hidden_phone, hidden): ("_receiver", hidden, False),
+		}
+		self._make("User Permission", {"user": agent.user, "allow": "Contact", "for_value": shown.name})
+		reissue_keys(agent)
+
+		with as_user(agent.user):
+			self.assertTrue(frappe.has_permission("Contact", ptype="read", doc=shown.name))
+			self.assertFalse(frappe.has_permission("Contact", ptype="read", doc=hidden.name))
+			self.assertTrue(frappe.has_permission("HD Ticket", ptype="read", doc=ticket))
+			native = helpdesk_utils.get_contact_by_phone_number.__wrapped__(hidden_phone)
+			self.assertEqual(native.get("name"), hidden.name, "the unwrapped lookup finds the hidden Contact")
+
+		listing = self._post(
+			agent,
+			"helpdesk.api.doc.get_list_data",
+			{
+				"doctype": "TP Call Log",
+				"filters": {"name": ["in", list(cases)]},
+				"rows": ["name", "type", "from", "to", "duration", "caller", "receiver"],
+			},
+		)
+		feed = self._post(agent, "helpdesk.api.timeline.get_ticket_calls", {"ticket": ticket})
+		for label, response, calls in (
+			("get_list_data", listing, listing.message["data"]),
+			("get_ticket_calls", feed, feed.message),
+		):
+			by_name = {call["name"]: call for call in calls}
+			self.assertEqual(set(by_name), set(cases), label)
+			for name, (party, match, readable) in cases.items():
+				identity = (
+					{"label": match.full_name, "image": match.image}
+					if readable
+					else {"label": "Unknown", "image": None}
+				)
+				self.assertEqual(by_name[name][party], identity, (label, name))
+			for secret in (hidden.full_name, hidden.image):
+				self.assertNotIn(secret, json.dumps(response.body), label)
+		# The ticket's calls carry link rows: only the unreadable Contact's row is dropped.
+		for call in feed.message:
+			_party, match, readable = cases[call["name"]]
+			expected = {("HD Ticket", ticket)} | ({("Contact", match.name)} if readable else set())
+			found = {(row["link_doctype"], str(row["link_name"])) for row in call["links"]}
+			self.assertEqual(found, expected, call["name"])
 
 	def test_sidebar_and_dock_unmark_refuse_non_workspace_managers_before_the_native(self) -> None:
 		refused = (

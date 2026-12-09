@@ -52,6 +52,9 @@ X-11b addendum (assessment items A22, A12, A14):
 * Telephony ``create_call_log`` links the phone-matched Contact and ``get_call_log`` names it and returns its link row:
   both now need Sales User, Sales Manager or System Manager and read on that Contact (F-1, F-3). The link step is
   wrapped in ``telephony.api`` only, so the Twilio and Exotel webhook handlers keep their own native import.
+* Helpdesk's call-log formatter (``helpdesk.utils.parse_call_log``: its call-log list and a ticket's calls) names the
+  phone-matched Contact and a ticket's calls carry their link rows: both now need read on that Contact. No role gate,
+  because Helpdesk grants Agent read on Contact.
 * Frappe ``sidebar.reset_app_sidebar``, ``sidebar.unmark_as_standard`` and ``dock.unmark_as_standard`` (developer mode
   is their only gate): refused unless the caller holds Workspace Manager or System Manager (A12, A14). The native's own
   developer-mode check still runs after the role check.
@@ -93,6 +96,7 @@ from crm.integrations import api as crm_integrations_api
 from crm.utils import parse_phone_number as crm_parse_phone_number
 from frappe.desk.doctype.dock import dock as frappe_dock
 from frappe.desk.doctype.sidebar import sidebar as frappe_sidebar
+from helpdesk import utils as helpdesk_utils
 from helpdesk.api.settings import email as helpdesk_api_email
 from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
@@ -431,6 +435,29 @@ def filter_telephony_call_log(call: Any, **_: Any) -> Any:
 	return call
 
 
+def _filtered_helpdesk_lookup(native: Callable[..., Any]) -> Callable[..., Any]:
+	def get_contact_by_phone_number(phone_number: Any) -> Any:
+		contact = native(phone_number)
+		if contact.get("name") and not _can_read("Contact", contact.get("name")):
+			return _contact_not_found(phone_number, helpdesk_utils.parse_phone_number)
+		return contact
+
+	return get_contact_by_phone_number
+
+
+def _filtered_helpdesk_call_log(native: Callable[..., Any]) -> Callable[..., Any]:
+	def parse_call_log(call: Any) -> Any:
+		if call.get("links"):
+			call["links"] = [
+				row
+				for row in call["links"]
+				if row.get("link_doctype") != "Contact" or _can_read("Contact", row.get("link_name"))
+			]
+		return native(call)
+
+	return parse_call_log
+
+
 _IDENTITY_FILTER = "_ai_call_center_identity_filter"
 
 # (module, helper name, wrapper factory). Each helper is looked up as a global of that module when it is called.
@@ -438,6 +465,8 @@ IDENTITY_FILTERS = (
 	(crm_call_log_doctype, "get_call_contact", _filtered_call_contact),
 	(crm_call_log_doctype, "get_reference_contact", _filtered_reference_contact),
 	(telephony_api, "link_call_with_contact", _filtered_link_call_with_contact),
+	(helpdesk_utils, "get_contact_by_phone_number", _filtered_helpdesk_lookup),
+	(helpdesk_utils, "parse_call_log", _filtered_helpdesk_call_log),
 )
 
 

@@ -57,7 +57,7 @@ before_request = [
 	"ai_call_center.boundary.before_request",
 	# SEC-02d (docs/12 §1.7): a revoked staff sid re-cached in Redis resumes as an expired session.
 	"ai_call_center.staff_sessions.before_request",
-	# X-11b (docs/12 §1.11): the CRM and Telephony call-log identity filters, installed once per process.
+	# X-11b (docs/12 §1.11): the CRM, Telephony and Helpdesk call-log identity filters, installed once per process.
 	"ai_call_center.upstream_guard.install_identity_filters",
 ]
 # AUTO-02 (docs/12 §4.1): the `AI Automation` principal may reach only its own covered methods. `enforce`
