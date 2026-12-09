@@ -93,51 +93,75 @@ def _request_fingerprint(row, reason: str) -> str:
 	return journal.request_fingerprint(management.KIND_REQUEST, (management.TICKET, row.target_name), payload)
 
 
+SAVEPOINT = "leak01_mask_row"
+
+
+def _scrub(row, now) -> str:
+	"""Scrub one proposal. Returns "unchanged", "live" or "scrubbed"."""
+	masked = management.mask_reason(row.reason)
+	if masked == row.reason:
+		return "unchanged"
+	if not _lapsed(row, now):
+		return "live"
+
+	raw_fingerprint = _request_fingerprint(row, row.reason)
+	operation = "unlinked"
+	if row.request_operation:
+		current = frappe.db.get_value(OPERATION, row.request_operation, "request_fingerprint")
+		if current == raw_fingerprint:
+			operation = "replaced"
+	new_row = frappe._dict(row, reason=masked)
+	values = {"reason": masked, "action_hash": management._row_action_hash(new_row)}
+	frappe.db.set_value(PROPOSAL, row.name, values, update_modified=False)
+	if operation == "replaced":
+		frappe.db.set_value(
+			OPERATION,
+			row.request_operation,
+			"request_fingerprint",
+			_request_fingerprint(row, masked),
+			update_modified=False,
+		)
+	boundary.log_action(
+		action=AUDIT_ACTION,
+		result_code="ok",
+		outcome="success",
+		actor="Administrator",
+		reason="legacy_contact_scrub",
+		target_doctype=PROPOSAL,
+		target_name=row.name,
+		operation=row.request_operation if operation == "replaced" else None,
+		details={
+			"redactions": call_redaction.redact_contact(row.reason)[1],
+			"status": row.status,
+			"operation": operation,
+			"version_rows": frappe.db.count("Version", {"ref_doctype": PROPOSAL, "docname": row.name}),
+		},
+	)
+	return "scrubbed"
+
+
 def execute() -> None:
 	now = now_datetime()
-	scrubbed = live = 0
+	counts = {"scrubbed": 0, "live": 0, "unchanged": 0, "failed": 0}
 	rows = frappe.get_all(PROPOSAL, fields=FIELDS, filters={"reason": ["is", "set"]}, order_by="creation asc")
 	for row in rows:
-		masked = management.mask_reason(row.reason)
-		if masked == row.reason:
-			continue
-		if not _lapsed(row, now):
-			live += 1
-			continue
-
-		raw_fingerprint = _request_fingerprint(row, row.reason)
-		operation = "unlinked"
-		if row.request_operation:
-			current = frappe.db.get_value(OPERATION, row.request_operation, "request_fingerprint")
-			if current == raw_fingerprint:
-				operation = "replaced"
-		new_row = frappe._dict(row, reason=masked)
-		values = {"reason": masked, "action_hash": management._row_action_hash(new_row)}
-		frappe.db.set_value(PROPOSAL, row.name, values, update_modified=False)
-		if operation == "replaced":
-			frappe.db.set_value(
-				OPERATION,
-				row.request_operation,
-				"request_fingerprint",
-				_request_fingerprint(row, masked),
-				update_modified=False,
+		# Per-row isolation (Hydrogen LEAK-01 impl review #2): one malformed row (e.g. invalid args_json) is
+		# rolled back to the savepoint and counted, and never aborts ``bench migrate``. The error log names the
+		# proposal and the exception class only - never the reason or any other value.
+		frappe.db.savepoint(SAVEPOINT)
+		try:
+			counts[_scrub(row, now)] += 1
+		except Exception as exc:
+			frappe.db.rollback(save_point=SAVEPOINT)
+			counts["failed"] += 1
+			frappe.log_error(
+				title="LEAK-01 mask_proposal_reason_contacts: row skipped",
+				message=f"proposal {row.name}: {type(exc).__name__}",
+				reference_doctype=PROPOSAL,
+				reference_name=row.name,
 			)
-		boundary.log_action(
-			action=AUDIT_ACTION,
-			result_code="ok",
-			outcome="success",
-			actor="Administrator",
-			reason="legacy_contact_scrub",
-			target_doctype=PROPOSAL,
-			target_name=row.name,
-			operation=row.request_operation if operation == "replaced" else None,
-			details={
-				"redactions": call_redaction.redact_contact(row.reason)[1],
-				"status": row.status,
-				"operation": operation,
-				"version_rows": frappe.db.count("Version", {"ref_doctype": PROPOSAL, "docname": row.name}),
-			},
-		)
-		scrubbed += 1
 	# Counts only (never a value) so a deploy log shows what was left for a later run.
-	print(f"mask_proposal_reason_contacts: scrubbed={scrubbed} live_left_untouched={live}")
+	print(
+		"mask_proposal_reason_contacts: "
+		f"scrubbed={counts['scrubbed']} live_left_untouched={counts['live']} failed={counts['failed']}"
+	)

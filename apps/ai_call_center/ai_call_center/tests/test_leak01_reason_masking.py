@@ -125,7 +125,7 @@ class TestReasonMasking(ManagementTestCase):
 		frappe.db.rollback()
 		rows = [dict(self.proposal(s["proposal"]))]
 		operations = operations_for(s["requester"].user) + operations_for(s["approver"].user)
-		audit = self.audit_rows()
+		audit = self.residue.audit_rows()
 		self.assertTrue(operations and audit)
 		for label, data in (("proposal", rows), ("operations", operations), ("audit", audit)):
 			text = json.dumps(data, default=str)
@@ -372,3 +372,32 @@ class TestMaskPatch(ManagementTestCase):
 		)
 		self.assertEqual(json.loads(self.audit(legacy.name)[0].details)["operation"], "unlinked")
 		self.assertEqual(frappe.db.get_value(PROPOSAL, legacy.name, "reason"), "call [redacted:phone]")
+
+	def test_a_malformed_row_is_skipped_and_logged_without_blocking_the_others(self) -> None:
+		"""Per-row isolation (Hydrogen impl review #2): one bad row never aborts ``bench migrate``."""
+		self.requester_user = self.manager("requester").user
+		self.ticket_name = self.ticket()
+		bad = self.legacy("expired", f"call {PHONE}", expires_in=-30)
+		good = self.legacy("expired", f"call {PHONE}", expires_in=-30)
+		frappe.db.set_value(PROPOSAL, bad.name, "args_json", "{not json", update_modified=False)
+		frappe.db.commit()
+		self.addCleanup(self._drop_error_logs, bad.name)
+
+		patch.execute()
+
+		# the malformed row is rolled back to its savepoint: raw reason and hash unchanged, no audit row
+		row = frappe.db.get_value(PROPOSAL, bad.name, ["reason", "action_hash"], as_dict=True)
+		self.assertEqual((row.reason, row.action_hash), (bad.reason, bad.action_hash))
+		self.assertEqual(self.audit(bad.name), [])
+		# the next row is still scrubbed
+		self.assertEqual(frappe.db.get_value(PROPOSAL, good.name, "reason"), "call [redacted:phone]")
+		self.assertEqual(len(self.audit(good.name)), 1)
+		# the error log names the proposal and the exception class only, never the reason
+		logs = frappe.get_all("Error Log", filters={"reference_name": bad.name}, fields=["method", "error"])
+		self.assertEqual(len(logs), 1)
+		self.assertNotIn(PHONE_LEAK, json.dumps(logs, default=str))
+
+	def _drop_error_logs(self, proposal: str) -> None:
+		frappe.db.rollback()
+		frappe.db.delete("Error Log", {"reference_name": proposal})
+		frappe.db.commit()
