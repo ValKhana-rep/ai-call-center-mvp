@@ -28,11 +28,12 @@ with the site name validated. It never reads the whole site configuration.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -42,6 +43,8 @@ PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
 COMMAND_TIMEOUT = 120.0
 DEMO_ASSERTION = "ai_call_center.seeding.assert_demo_site"
+# The only methods :func:`bench_read` runs. Both are reads.
+BENCH_READ_METHODS = ("frappe.client.get", "frappe.client.get_single_value")
 RESTORE_ATTEMPTS = 3
 # A stop or pause that Docker accepted can take effect AFTER the script was interrupted. Every
 # ``docker stop`` the scripts issue carries this explicit, fixed grace (:func:`stop_argv`). Moby's
@@ -320,6 +323,39 @@ def restore_to_initial(
     return False, f"{last}; the restored state could not be confirmed stable"
 
 
+def backend_target(runner: Runner, settings: Settings) -> tuple[str, str]:
+    """``(container_id, site)`` of the validated, running backend service in the demo project."""
+    if not settings.backend_container:
+        raise DockerRefused("ACC_BACKEND_CONTAINER is required to run bench in the backend")
+    identity = validate_container(
+        runner, settings.backend_container, settings.compose_project, settings.backend_service
+    )
+    return identity.container_id, validate_docker_name(settings.site, "ACC_SITE")
+
+
+def _bench_argv(container_id: str, site: str, method: str) -> list[str]:
+    return ["docker", "exec", "--", container_id, "bench", "--site", site, "execute", method]
+
+
+def bench_read(
+    runner: Runner, container_id: str, site: str, method: str, kwargs: Mapping[str, str]
+) -> str:
+    """Run one allowlisted read with ``bench execute`` and return its stdout.
+
+    Frappe evaluates ``--kwargs`` as Python, so it is only ever ``json.dumps`` of a string-to-string
+    mapping (string literals in both languages). Fixed argv, no shell, site config never read.
+    """
+    if method not in BENCH_READ_METHODS:
+        raise DockerRefused("bench read method is not allowlisted")
+    if not all(isinstance(value, str) for value in kwargs.values()):
+        raise DockerRefused("bench read arguments must be strings")
+    argv = [*_bench_argv(container_id, site, method), "--kwargs", json.dumps(dict(kwargs))]
+    code, out = runner(argv, COMMAND_TIMEOUT)
+    if code != 0:
+        raise DockerRefused(f"bench execute {method} failed (exit={code})")
+    return out
+
+
 def require_demo_site(runner: Runner, settings: Settings) -> None:
     """Refuse unless the site's own config marks it as the allowlisted demo site.
 
@@ -329,22 +365,8 @@ def require_demo_site(runner: Runner, settings: Settings) -> None:
     """
     if not settings.backend_container:
         raise DockerRefused("ACC_BACKEND_CONTAINER is required to check the demo site marker")
-    identity = validate_container(
-        runner, settings.backend_container, settings.compose_project, settings.backend_service
-    )
-    site = validate_docker_name(settings.site, "ACC_SITE")
-    argv = [
-        "docker",
-        "exec",
-        "--",
-        identity.container_id,
-        "bench",
-        "--site",
-        site,
-        "execute",
-        DEMO_ASSERTION,
-    ]
-    code, _out = runner(argv, COMMAND_TIMEOUT)
+    container_id, site = backend_target(runner, settings)
+    code, _out = runner(_bench_argv(container_id, site, DEMO_ASSERTION), COMMAND_TIMEOUT)
     if code != 0:
         raise DockerRefused(
             "the site is not marked as the demo site: seeding.assert_demo_site refused "

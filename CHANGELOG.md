@@ -648,3 +648,11 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - **Runbook:** the append-only worker-log rule is first in the pre-call checklist (harness README and
   `RECORD-CHECKS-AND-CLEANUP.md`). The same-file rewrite limit stays documented.
 - **Hub-side record evidence (round 6; AI Council: no new read-back grants):** `acc_voice_records.py hub-snapshot` reads every record type, the Deleted Document tombstones (never `data`) and the series counters in one read-only `CONSISTENT SNAPSHOT` transaction through `bench mariadb`, stamped with the database clock. It replaces the HTTP `snapshot` and `timeline` commands and `series-snapshot`; `resolve-session` and `postcheck` now read its file. Counter movement is explained only by rows created inside the call window, HD Ticket is reconciled too, and an AI Confirmation consumed in the window that is not the anchor fails the call.
+
+## Unreleased: fix(acceptance): Gate A drivers after the first live Hub run
+
+- Resource paths (`acc_client.resource_path`): doctype and document name are percent-encoded per segment; `acc_c05.py` and `acc_c12.py` no longer raise `InvalidURL` on Appointment names with spaces.
+- Booking settings (`acc_booking_config.py`, `acc_docker.py`): on a REST 403 the drivers read the needed values with allowlisted `bench execute` calls in the validated backend container; no permission or role is added. Evidence records `settings_source`; if neither source works the rows are `PARTIAL` (INDETERMINATE). `acc_c05.py` now checks pool capacity before booking.
+- Evidence (`acc_gate_a.run_then_write`): Gate A drivers write a `FAIL`/`PARTIAL` bundle with the exception type and masked record names when a run crashes or is interrupted.
+- `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
+- Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.

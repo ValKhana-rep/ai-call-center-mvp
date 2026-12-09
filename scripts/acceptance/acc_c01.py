@@ -1,6 +1,7 @@
 """C-01: booking an already occupied slot is rejected cleanly (no duplicate Appointment/Event).
 
-Default slot: ``2026-12-14`` at ``10:00`` (``slot-20261214-1000``, occupied in the demo seed).
+Default slot: ``2026-12-14`` at ``10:00``. The seed creates no Appointment: pass a slot that is
+already occupied (see *Hub slot plan* in ``README.md``).
 Verifies:
 0. Precondition (readback): the slot is a valid on-grid offered slot AND is occupied
    (count of Open Appointments at that slot start >= pool capacity from Appointment Booking
@@ -24,7 +25,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from acc_client import AcceptanceClient, ContractError, Transport, new_key
+from acc_booking_config import SOURCE_NONE, SettingsUnavailable, read_booking_config
+from acc_client import AcceptanceClient, Transport, new_key
 from acc_config import ConfigError, Settings, require_synthetic_contact, validate_run_id
 from acc_docker import DockerRefused, Runner, default_runner, require_demo_site
 from acc_evidence import (
@@ -43,12 +45,13 @@ from acc_flow import (
     SERVICE_CODE,
     Outcome,
     read_counts,
-    row,
     verified_session,
 )
 from acc_gate_a import (
     load_driver_settings,
     prepare_driver_run,
+    record_crash,
+    run_then_write,
     scheduled_time_for_slot,
     slot_id_for_local,
     write_driver_evidence,
@@ -68,6 +71,7 @@ class OccupiedSlotOutcome(Outcome):
     alternative_count: int = 0
     rejection_summary: str = ""
     counts_summary: str = ""
+    settings_source: str = SOURCE_NONE
 
 
 def plan_lines(contact_ref: str, local_date: str, time_hhmm: str) -> list[str]:
@@ -147,14 +151,25 @@ def run_occupied_slot_check(
     time_hhmm: str,
     run_id: str,
     now_fn: Callable[[], datetime.datetime] | None = None,
+    runner: Runner | None = None,
+    outcome: OccupiedSlotOutcome | None = None,
 ) -> OccupiedSlotOutcome:
     """Execute the C-01 occupied-slot rejection check."""
-    outcome = OccupiedSlotOutcome(slot_id=slot_id_for_local(local_date, time_hhmm))
+    outcome = outcome or OccupiedSlotOutcome(slot_id=slot_id_for_local(local_date, time_hhmm))
     try:
-        _flow(client, settings, outcome, contact_ref, local_date, time_hhmm, run_id, now_fn=now_fn)
-    except (RuntimeError, ValueError) as exc:
-        detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-        outcome.check("run completed without a read failure", False, detail)
+        _flow(
+            client,
+            settings,
+            outcome,
+            contact_ref,
+            local_date,
+            time_hhmm,
+            run_id,
+            now_fn=now_fn,
+            runner=runner,
+        )
+    except Exception as exc:
+        record_crash(outcome, exc)
     return outcome
 
 
@@ -168,18 +183,16 @@ def _flow(
     run_id: str,
     *,
     now_fn: Callable[[], datetime.datetime] | None = None,
+    runner: Runner | None = None,
 ) -> None:
     receptionist = settings.credential("receptionist")
     readback = settings.credential("readback")
 
-    booking_cfg = client.get_message(
-        "frappe.client.get",
-        {"doctype": "Appointment Booking Settings", "name": "Appointment Booking Settings"},
-        readback,
-    )
-    if not isinstance(booking_cfg, dict) or not booking_cfg:
+    try:
+        config = read_booking_config(client, readback, settings, runner, calendar=True)
+    except SettingsUnavailable as exc:
         outcome.offerability_indeterminate = True
-        outcome.precondition_detail = "INDETERMINATE: could not read Appointment Booking Settings"
+        outcome.precondition_detail = f"INDETERMINATE: {exc}"
         outcome.check(
             "precondition: Appointment Booking Settings readable",
             False,
@@ -187,8 +200,9 @@ def _flow(
         )
         return
 
-    sys_cfg = row(client, readback, "System Settings", "System Settings", ("time_zone",))
-    tz_name = str(sys_cfg.get("time_zone") or "") if isinstance(sys_cfg, dict) else ""
+    outcome.settings_source = config.source
+    booking_cfg = config.settings
+    tz_name = config.time_zone
     try:
         tz = ZoneInfo(tz_name) if tz_name else None
     except ZoneInfoNotFoundError:
@@ -215,26 +229,14 @@ def _flow(
         days_ahead = -1
 
     is_holiday = False
-    holiday_ok = bool(holiday_list_name)
+    holiday_ok = bool(holiday_list_name) and config.holidays is not None
     if holiday_ok:
-        hl_doc = client.get_message(
-            "frappe.client.get",
-            {"doctype": "Holiday List", "name": holiday_list_name},
-            readback,
+        is_holiday = any(
+            isinstance(h, dict)
+            and str(h.get("holiday_date", "")) == local_date
+            and int(h.get("is_half_day") or 0) == 0
+            for h in config.holidays or []
         )
-        if not isinstance(hl_doc, dict):
-            holiday_ok = False
-        else:
-            holidays = hl_doc.get("holidays")
-            if not isinstance(holidays, list):
-                holiday_ok = False
-            else:
-                is_holiday = any(
-                    isinstance(h, dict)
-                    and str(h.get("holiday_date", "")) == local_date
-                    and int(h.get("is_half_day") or 0) == 0
-                    for h in holidays
-                )
 
     on_grid, grid_detail = _is_on_settings_grid(
         local_date, time_hhmm, duration, booking_cfg.get("availability_of_slots")
@@ -386,7 +388,10 @@ def build_records(
             ),
             actual=actual,
             evidence_location=evidence_location,
-            limitations="Product-host scripted run against synthetic demo seed; not live voice",
+            limitations=(
+                "Product-host scripted run against synthetic demo seed; not live voice; "
+                f"booking settings source: {outcome.settings_source}"
+            ),
             label=LABEL_LIVE,
             tier=TIER,
             status=status,
@@ -436,39 +441,45 @@ def main(
         return 2
 
     client = AcceptanceClient(settings.base_url, transport=transport)
-    try:
-        outcome = run_occupied_slot_check(
+    outcome = OccupiedSlotOutcome(slot_id=slot_id_for_local(args.date, args.time))
+
+    def _write() -> int:
+        revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
+        records = build_records(outcome, str(run_dir / "c01.md"), revision)
+        return write_driver_evidence(
+            run_dir=run_dir,
+            run_id=run_id,
+            title=f"C-01 run {run_id}",
+            md_name="c01.md",
+            json_name="c01.records.json",
+            records=records,
+            extra_json={
+                "run_id": run_id,
+                "slot_id": outcome.slot_id,
+                "settings_source": outcome.settings_source,
+                "precondition_met": outcome.precondition_met,
+                "completed": outcome.completed,
+                "status": records[0].status,
+                "checks": [c.__dict__ for c in outcome.checks],
+            },
+            settings=settings,
+            outcome=outcome,
+            passed=outcome.passed,
+        )
+
+    return run_then_write(
+        outcome,
+        lambda: run_occupied_slot_check(
             client,
             settings,
             contact_ref=contact,
             local_date=args.date,
             time_hhmm=args.time,
             run_id=run_id,
-        )
-    except (RuntimeError, ValueError, ContractError) as exc:
-        print(f"error: run stopped on a read failure: {exc}", file=sys.stderr)
-        return 1
-
-    revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
-    records = build_records(outcome, str(run_dir / "c01.md"), revision)
-    return write_driver_evidence(
-        run_dir=run_dir,
-        run_id=run_id,
-        title=f"C-01 run {run_id}",
-        md_name="c01.md",
-        json_name="c01.records.json",
-        records=records,
-        extra_json={
-            "run_id": run_id,
-            "slot_id": outcome.slot_id,
-            "precondition_met": outcome.precondition_met,
-            "completed": outcome.completed,
-            "status": records[0].status,
-            "checks": [c.__dict__ for c in outcome.checks],
-        },
-        settings=settings,
-        outcome=outcome,
-        passed=outcome.passed,
+            runner=runner or default_runner,
+            outcome=outcome,
+        ),
+        _write,
     )
 
 

@@ -1,6 +1,9 @@
 """C-05: AI reschedule/cancel (E2E-29) plus separate staff visibility, reschedule, and cancel.
 
 Flow:
+Precondition: pool capacity ``number_of_agents == 1`` (REST read-back, ``bench execute`` on 403);
+otherwise nothing is booked and both rows are ``PARTIAL`` (INDETERMINATE).
+
 Sub-check 1 (AI E2E-29):
 1. Book synthetic appointment A1 at ``--time`` (default ``16:00``) via the AI booking chain.
 2. Call ``booking.get_my_appointments`` (ownership) and verify stale version is refused.
@@ -28,13 +31,21 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from acc_client import AcceptanceClient, ContractError, Transport, new_key
+from acc_booking_config import SOURCE_NONE, SettingsUnavailable, read_booking_config
+from acc_client import AcceptanceClient, Transport, new_key, resource_path
 from acc_config import ConfigError, Settings, require_synthetic_contact, validate_run_id
 from acc_docker import DockerRefused, Runner, default_runner, require_demo_site
 from acc_envelope import mask_appointment_name
-from acc_evidence import LABEL_LIVE, STATUS_FAIL, STATUS_PASS, EvidenceError, EvidenceRecord
+from acc_evidence import (
+    LABEL_LIVE,
+    STATUS_FAIL,
+    STATUS_PARTIAL,
+    STATUS_PASS,
+    EvidenceError,
+    EvidenceRecord,
+)
 from acc_flow import (
     API,
     CONFIRM,
@@ -53,6 +64,8 @@ from acc_gate_a import (
     book_slot_for_setup,
     load_driver_settings,
     prepare_driver_run,
+    record_crash,
+    run_then_write,
     scheduled_time_for_slot,
     slot_id_for_local,
     write_driver_evidence,
@@ -76,6 +89,9 @@ class LifecycleOutcome(Outcome):
     staff_appointment: str = ""
     staff_setup_op: str = ""
     audit_summary: str = ""
+    settings_source: str = SOURCE_NONE
+    indeterminate_reason: str = ""
+    ai_completed: bool = False
     ai_checks: list[Check] = field(default_factory=list)
     staff_checks: list[Check] = field(default_factory=list)
 
@@ -116,20 +132,51 @@ def run_lifecycle(
     time_hhmm: str,
     reschedule_hhmm: str,
     run_id: str,
+    runner: Runner | None = None,
+    outcome: LifecycleOutcome | None = None,
 ) -> LifecycleOutcome:
     """Execute C-05 AI E2E-29 leg and separate staff native leg."""
-    outcome = LifecycleOutcome(
+    outcome = outcome or LifecycleOutcome(
         slot_id=slot_id_for_local(local_date, time_hhmm),
         reschedule_slot_id=slot_id_for_local(local_date, reschedule_hhmm),
     )
     try:
+        if not _capacity_is_one(client, settings, outcome, runner):
+            return outcome
         if _run_ai_leg(client, settings, outcome, contact_ref, local_date, run_id):
+            outcome.ai_completed = True
             _run_staff_leg(client, settings, outcome, contact_ref, run_id)
             outcome.completed = True
-    except (RuntimeError, ValueError) as exc:
-        detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-        outcome.check("run completed without a read failure", False, detail)
+    except Exception as exc:
+        record_crash(outcome, exc)
     return outcome
+
+
+def _capacity_is_one(
+    client: AcceptanceClient,
+    settings: Settings,
+    outcome: LifecycleOutcome,
+    runner: Runner | None,
+) -> bool:
+    """The post-reschedule ``find_slots`` expectation holds only at pool capacity 1."""
+    try:
+        config = read_booking_config(client, settings.credential("readback"), settings, runner)
+    except SettingsUnavailable as exc:
+        reason = f"INDETERMINATE: {exc}"
+    else:
+        outcome.settings_source = config.source
+        capacity = config.settings.get("number_of_agents")
+        reason = (
+            ""
+            if str(capacity) == "1"
+            else f"INDETERMINATE: pool capacity number_of_agents={capacity!r} != 1"
+        )
+    outcome.indeterminate_reason = reason
+    return outcome.check(
+        "pool capacity (number_of_agents) == 1",
+        not reason,
+        reason or f"number_of_agents=1 (source={outcome.settings_source})",
+    )
 
 
 def _run_ai_leg(
@@ -428,8 +475,9 @@ def _run_staff_leg(
     outcome.staff_setup_op = op_id
 
     # 1. Staff visibility
-    apmt_status, apmt_body = client.get_native(f"/api/resource/Appointment/{apmt_id}", staff)
-    event_status, event_body = client.get_native(f"/api/resource/Event/{event_id}", staff)
+    appointment_path = resource_path("Appointment", apmt_id)
+    apmt_status, apmt_body = client.get_native(appointment_path, staff)
+    event_status, event_body = client.get_native(resource_path("Event", event_id), staff)
     apmt_doc = _parse_resource_data(apmt_body)
     event_doc = _parse_resource_data(event_body)
     visible_ok = (
@@ -451,7 +499,7 @@ def _run_staff_leg(
     # 2. Staff reschedule
     target_dt = scheduled_time_for_slot(outcome.reschedule_slot_id)
     resched_status, _ = client.put_native(
-        f"/api/resource/Appointment/{apmt_id}",
+        appointment_path,
         {"scheduled_time": target_dt},
         staff,
     )
@@ -484,7 +532,7 @@ def _run_staff_leg(
     # 3. Staff cancel (native status=Closed; Event Closed; records retained)
     slot_total_before = client.get_count("Appointment", {"scheduled_time": target_dt}, readback)
     cancel_status, _ = client.put_native(
-        f"/api/resource/Appointment/{apmt_id}",
+        appointment_path,
         {"status": "Closed"},
         staff,
     )
@@ -535,7 +583,9 @@ def build_records(
     outcome: LifecycleOutcome, evidence_location: str, revision: str
 ) -> list[EvidenceRecord]:
     ai_ok = (
-        outcome.completed and bool(outcome.ai_checks) and all(c.passed for c in outcome.ai_checks)
+        outcome.ai_completed
+        and bool(outcome.ai_checks)
+        and all(c.passed for c in outcome.ai_checks)
     )
     staff_ok = (
         outcome.completed
@@ -558,7 +608,8 @@ def build_records(
         if staff_ok
         else "failed checks: " + ", ".join(staff_failed or ["incomplete"])
     )
-    return [
+    source_note = f"; booking settings source: {outcome.settings_source}"
+    records = [
         EvidenceRecord(
             element="C-05 (AI E2E-29)",
             requirement="AI reschedule then cancel releases old slot, moves/closes Event",
@@ -571,7 +622,7 @@ def build_records(
             evidence_location=evidence_location,
             limitations=(
                 "Product-host scripted run against synthetic demo seed; not live voice; "
-                "post-reschedule find_slots expectation assumes pool capacity 1"
+                "post-reschedule find_slots expectation assumes pool capacity 1" + source_note
             ),
             label=LABEL_LIVE,
             tier=TIER,
@@ -589,12 +640,16 @@ def build_records(
             ),
             actual=staff_actual,
             evidence_location=evidence_location,
-            limitations="Product-host scripted run against synthetic demo seed",
+            limitations="Product-host scripted run against synthetic demo seed" + source_note,
             label=LABEL_LIVE,
             tier=TIER,
             status=STATUS_PASS if staff_ok else STATUS_FAIL,
         ),
     ]
+    if outcome.indeterminate_reason:
+        missing = (outcome.indeterminate_reason,)
+        records = [replace(r, status=STATUS_PARTIAL, missing=missing) for r in records]
+    return records
 
 
 def main(
@@ -645,8 +700,37 @@ def main(
         return 2
 
     client = AcceptanceClient(settings.base_url, transport=transport)
-    try:
-        outcome = run_lifecycle(
+    outcome = LifecycleOutcome(slot_id=s1, reschedule_slot_id=s2)
+
+    def _write() -> int:
+        revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
+        records = build_records(outcome, str(run_dir / "c05.md"), revision)
+        agg_passed, agg_status = aggregate_status(records)
+        return write_driver_evidence(
+            run_dir=run_dir,
+            run_id=run_id,
+            title=f"C-05 run {run_id}",
+            md_name="c05.md",
+            json_name="c05.records.json",
+            records=records,
+            extra_json={
+                "run_id": run_id,
+                "settings_source": outcome.settings_source,
+                "ai_appointment": outcome.ai_appointment,
+                "staff_appointment": outcome.staff_appointment,
+                "operation_id": outcome.ai_resched_op,
+                "completed": outcome.completed,
+                "status": agg_status,
+                "checks": [c.__dict__ for c in outcome.checks],
+            },
+            settings=settings,
+            outcome=outcome,
+            passed=bool(outcome.passed and agg_passed),
+        )
+
+    return run_then_write(
+        outcome,
+        lambda: run_lifecycle(
             client,
             settings,
             contact_ref=contact,
@@ -654,33 +738,10 @@ def main(
             time_hhmm=args.time,
             reschedule_hhmm=args.reschedule_time,
             run_id=run_id,
-        )
-    except (RuntimeError, ValueError, ContractError) as exc:
-        print(f"error: run stopped on a read failure: {exc}", file=sys.stderr)
-        return 1
-
-    revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
-    records = build_records(outcome, str(run_dir / "c05.md"), revision)
-    agg_passed, agg_status = aggregate_status(records)
-    return write_driver_evidence(
-        run_dir=run_dir,
-        run_id=run_id,
-        title=f"C-05 run {run_id}",
-        md_name="c05.md",
-        json_name="c05.records.json",
-        records=records,
-        extra_json={
-            "run_id": run_id,
-            "ai_appointment": outcome.ai_appointment,
-            "staff_appointment": outcome.staff_appointment,
-            "operation_id": outcome.ai_resched_op,
-            "completed": outcome.completed,
-            "status": agg_status,
-            "checks": [c.__dict__ for c in outcome.checks],
-        },
-        settings=settings,
-        outcome=outcome,
-        passed=bool(outcome.passed and agg_passed),
+            runner=runner or default_runner,
+            outcome=outcome,
+        ),
+        _write,
     )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import threading
 import time
@@ -139,6 +140,8 @@ class _GateFakeTransport(FakeSite):
         }
 
     def __call__(self, request: urllib.request.Request, timeout: float) -> tuple[int, str]:
+        if any(ch <= " " for ch in request.selector):  # what http.client refuses to send
+            raise http.client.InvalidURL("URL can't contain control characters")
         parsed = urllib.parse.urlsplit(request.full_url)
         path = parsed.path
         method = request.get_method()
@@ -197,7 +200,7 @@ class _GateFakeTransport(FakeSite):
             return self._staff_appointment(request, path, method)
 
         if is_staff and path.startswith("/api/resource/Event/"):
-            ev_id = path.rsplit("/", 1)[-1]
+            ev_id = urllib.parse.unquote(path.rsplit("/", 1)[-1])
             ev = self.events.get(ev_id)
             if ev is None:
                 return 404, json.dumps({"exc_type": "DoesNotExistError"})
@@ -305,7 +308,7 @@ class _GateFakeTransport(FakeSite):
     def _staff_appointment(
         self, request: urllib.request.Request, path: str, method: str
     ) -> tuple[int, str]:
-        apmt_id = path.rsplit("/", 1)[-1]
+        apmt_id = urllib.parse.unquote(path.rsplit("/", 1)[-1])
         doc = self.appointments.get(apmt_id)
         if doc is None:
             return 404, json.dumps({"exc_type": "DoesNotExistError"})

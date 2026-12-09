@@ -4,7 +4,7 @@ Scripts that run the **existing acceptance requirements** against the published 
 add no product feature and do not change app or agent behaviour. They call the same published API an
 AI caller uses, and they never mock an endpoint.
 
-- **Scope:** Python 3.12, standard library only. Root-level pytest covers the logic with a fake site
+- **Scope:** standard library only; Python 3.12 (CI) to 3.14 (the Hub's system `python3`). Root-level pytest covers the logic with a fake site
   and a fake Docker (`tests/acceptance_fake_site.py`): the happy path, each failure classification,
   the disruption restore paths and the evidence protections. No test opens a socket.
 - **Principle: narrow claims.** A script records only the elements it actually proves. A row reaches
@@ -43,7 +43,7 @@ as a full pass while elements are missing. What each row can reach:
 |---|---|---|
 | `acc_envelope.py` | Parse envelopes and counts, mask Appointment names, classify refusals (pure) | no |
 | `acc_config.py` | Read names, load env file and env vars, endpoint/scheme/contact/Docker-name guards, hide secrets | no |
-| `acc_client.py` | Stdlib HTTP client; enforces the contract (keyed methods always send an `Idempotency-Key`; the HTTP verb is the contract's); **never follows a redirect** (any 3xx is a failure) | only when not dry-run |
+| `acc_client.py` | Stdlib HTTP client; percent-encodes resource paths (`resource_path`); enforces the contract (keyed methods always send an `Idempotency-Key`; the HTTP verb is the contract's); **never follows a redirect** (any 3xx is a failure) | only when not dry-run |
 | `acc_docker.py` | Container identity (project **and** service label), restore to initial state, demo-site marker check | `docker` only |
 | `acc_flow.py` | Shared booking chain, state snapshots, scoped counts, link checks, outcome bookkeeping | via the client |
 | `acc_evidence.py` | the traceability register record with status, label rules, decoded-view leak scan, protected bundle writer | no |
@@ -51,6 +51,7 @@ as a full pass while elements are missing. What each row can reach:
 | `acc_e2e15.py` | E2E-15 supporting server-boundary probes (real records) plus the optional FakeLLM test | yes (live) |
 | `acc_outage.py` | `model-outage` (E2E-14) and `container-restart` (E2E-24) | yes, plus `docker` |
 | `acc_collect.py` | Environment manifest, revisions, pins, read-only config, health | yes, plus `docker` |
+| `acc_booking_config.py` | Booking settings for the Gate A drivers: REST read-back, `bench execute` fallback on 403 | yes, plus `docker` |
 | `acc_gate_a.py` | Shared helpers for Gate A drivers (`slot_id_for_local`, setup booking, aggregate status, overlap check, evidence writer) | via the client |
 | `acc_c01.py` | C-01 occupied-slot rejection probe (readback on-grid + occupied precondition, omitted from `find_slots`, 409 `slot_no_longer_available` on `propose_booking`, counts unchanged) | yes (live) |
 | `acc_c02_c07.py` | C-02 / C-07 N-way barrier-synchronized concurrent booking race on a free slot (`--time`, default `15:00`; covers C-07 at pool capacity 1; requires client request window overlap and 409 `slot_no_longer_available`) | yes (live) |
@@ -91,7 +92,7 @@ loaded value (in any encoded form) or a token-shaped string appears in the outpu
 | `ACC_STAFF_KEY` / `_SECRET` | Staff identity (`reception.staff@example.test`, `Sales User`) for native `Appointment` read/reschedule/cancel in `acc_c05.py`, `acc_c12.py`, and Desk `/api/v2/mcp` 404 probe in `acc_frappe_boundary.py` |
 | `ACC_STAFF_USER` | Expected exact `modified_by` username for staff operations in `acc_c05.py` (default `reception.staff@example.test`) |
 | `ACC_COMPOSE_PROJECT` | Demo Compose project name; required for the demo-site check and every disruptive step (`com.docker.compose.project` label) |
-| `ACC_BACKEND_CONTAINER` | The Frappe backend container (required for every live script: the demo-site check runs `bench execute` in it; `container-restart --target backend`). Expected service `ACC_BACKEND_SERVICE` (default `backend`) |
+| `ACC_BACKEND_CONTAINER` | The Frappe backend container (required for every live script: the demo-site check runs `bench execute` in it; `container-restart --target backend`; the booking settings fallback). Expected service `ACC_BACKEND_SERVICE` (default `backend`) |
 | `ACC_FRONTEND_CONTAINER` | The web tier for `container-restart --target frontend`. Expected service `ACC_FRONTEND_SERVICE` (default `frontend`) |
 | `ACC_WORKER_CONTAINER` | The agent worker (the only caller of the model): the `model-outage` fault target. Expected service `ACC_WORKER_SERVICE` (**no default**; required). `ACC_WORKER_SERVICE` is refused when it is any other Compose service the deployment defines (`acc_config.NON_WORKER_SERVICES`: `backend`, `frontend`, `websocket`, `queue-short`, `queue-long`, `scheduler`, `configurator`, `create-site`, `db`, `redis-cache`, `redis-queue`, `n8n`) or the configured backend or frontend service; beyond that list the value is **operator-trusted configuration** |
 | `ACC_DEPLOYED_MAIN_SHA`, `ACC_AGENT_SHA` | Revisions the operator reads from the product host (recorded, not inferred) |
@@ -168,14 +169,60 @@ uv run python scripts/acceptance/acc_outage.py container-restart --run-id rst-a 
 uv run python scripts/acceptance/acc_outage.py model-outage --run-id out-a --owner-present --confirm-disruption --fault stop-container --include-routing
 uv run python scripts/acceptance/acc_collect.py --run-id 20261214-a
 
-# Gate A Batch C drivers on Hub (env files under ~/acc-demo/secrets/, base URL http://100.100.156.33:8090)
+# Gate A Batch C drivers on Hub: system python3 (stdlib only; uv is not installed there).
+# Env file ~/acc-demo/secrets/gate-a-drivers.env, base URL http://100.100.156.33:8090. Slots: see *Hub slot plan*.
+# Run C-02/C-07 before C-01. Use a run id that has no evidence bundle yet.
 # Note: Hub uses --mcp-mode nod-allowlist because Hub-hosted remote Nod uses /api/v2/mcp with the Nod allowlist (docs/12 §2.5; enable_mcp == 1). Use --mcp-mode disabled when verifying docs/15 MCP-off hardening.
-ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c01.py --run-id gateA-C-c01 --date 2026-12-14 --time 10:00 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
-ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c02_c07.py --run-id gateA-C-c02-c07 --date 2026-12-14 --time 15:00 --concurrency 4 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
-ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c05.py --run-id gateA-C-c05 --date 2026-12-14 --time 16:00 --reschedule-time 16:30 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
-ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_c12.py --run-id gateA-C-c12 --date 2026-12-14 --source-time 11:00 --target-time 11:30 --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
-ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33 uv run python scripts/acceptance/acc_frappe_boundary.py --run-id gateA-C-fb --probe-host 100.100.156.33 --ingress-port 8090 --mcp-mode nod-allowlist --vantage hub --base-url http://100.100.156.33:8090 --env-file ~/acc-demo/secrets/acc.env
+export ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33
+HUB_ARGS="--base-url http://100.100.156.33:8090 --env-file $HOME/acc-demo/secrets/gate-a-drivers.env"
+python3 scripts/acceptance/acc_c02_c07.py --run-id gateA-C2-c02-c07 --date 2026-12-15 --time 15:00 --concurrency 4 $HUB_ARGS
+python3 scripts/acceptance/acc_c01.py --run-id gateA-C2-c01 --date 2026-12-15 --time 15:00 $HUB_ARGS
+python3 scripts/acceptance/acc_c05.py --run-id gateA-C2-c05 --date 2026-12-15 --time 13:00 --reschedule-time 13:30 $HUB_ARGS
+python3 scripts/acceptance/acc_c12.py --run-id gateA-C2-c12 --date 2026-12-15 --source-time 14:00 --target-time 14:30 $HUB_ARGS
+python3 scripts/acceptance/acc_frappe_boundary.py --run-id gateA-C2-fb --probe-host 100.100.156.33 --ingress-port 8090 --mcp-mode nod-allowlist --vantage hub $HUB_ARGS
 ```
+
+### Hub slot plan
+
+The seeded availability (`apps/ai_call_center/ai_call_center/seed/03_appointment_booking_settings.json`)
+is Monday to Friday, 09:00 to 17:00, in 30-minute slots, with pool capacity 1 and a 14-day advance
+window. 2026-12-15 is a Tuesday.
+
+| Driver | Needs | Slot on 2026-12-15 |
+|---|---|---|
+| `acc_c02_c07.py` | a free slot | 15:00 |
+| `acc_c01.py` | an **occupied** slot | 15:00, left `Open` by the C-02/C-07 winner |
+| `acc_c05.py` | a free slot and a free reschedule target | 13:00 and 13:30 |
+| `acc_c12.py` | a free source and a free target | 14:00 and 14:30 |
+
+- **Picking C-01's occupied slot.** The seed creates no Appointment, so 10:00 is not occupied unless an
+  operator booked it as the docs/08 conflict fixture. Use any slot that holds an `Open` Appointment: the
+  C-02/C-07 winner, a slot a C-12 run left behind, or a leftover of the 2026-12-09 Hub run
+  (2026-12-14 at 16:00 or 11:00). The precondition check reports `open_at_slot` and stops if it is free.
+- **Leftovers.** The 2026-12-09 run left `Open` synthetic appointments on 2026-12-14 at 11:00 and 16:00,
+  and its C-12 AI leg may have booked 11:30. Do not delete them; use other slots.
+- A slot must still be in the future and inside the advance window when the driver runs, and a repeat
+  run needs free slots again. A run that crashes lists what it booked under `records_created`.
+
+### Booking settings read (REST, then `bench execute`)
+
+`acc_c01.py`, `acc_c02_c07.py` and `acc_c05.py` read the booking settings with the read-only identity.
+That identity gets HTTP 403 on the Hub, and no permission or role is added for it. On a 403 the driver
+reads the same values in the validated backend container (`ACC_BACKEND_CONTAINER` and
+`ACC_COMPOSE_PROJECT` are required), with these fixed commands:
+
+```text
+docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"doctype": "Appointment Booking Settings", "name": "Appointment Booking Settings"}'
+docker exec -- <id> bench --site <site> execute frappe.client.get_single_value --kwargs '{"doctype": "System Settings", "field": "time_zone"}'   # C-01 only
+docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"doctype": "Holiday List", "name": "<holiday_list>"}'            # C-01 only
+```
+
+Only `enable_scheduling`, `appointment_duration`, `number_of_agents`, `advance_booking_days`,
+`holiday_list`, the `availability_of_slots` rows, the holidays' `holiday_date` and `is_half_day`, and
+`time_zone` are kept. `bench execute` runs as Administrator inside the container; the drivers allow only
+these two read methods through it. Evidence records `settings_source` (`rest`, `bench-execute` or
+`unavailable`). Any other REST error, a failed command or unexpected output gives `PARTIAL`
+(INDETERMINATE), never `PASS`.
 
 Exit codes: `0` every executed check passed (the row status in the evidence and in the printed JSON says
 whether anything is `PARTIAL` or `PENDING`), `1` a check failed (evidence still written), `2` refused or
@@ -402,6 +449,10 @@ It refuses the whole bundle if any is found.
 Evidence must be redacted as docs/08 requires (no Contact names, emails, phones, Contact/Customer IDs,
 handoff tokens or approval IDs). The bundle stays on the product host, is never copied into the repo or chat, and
 must not be committed.
+
+The Gate A drivers write their bundle even when a run crashes or is interrupted: the rows are
+`FAIL` or `PARTIAL`, with `exception_type` and the masked names of the bookings made
+(`records_created`). Resource names with spaces, `/` or `#` are percent-encoded in request paths.
 
 ## Records these scripts leave behind
 

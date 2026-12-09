@@ -35,7 +35,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from acc_client import AcceptanceClient, ContractError, Transport, new_key
+from acc_client import AcceptanceClient, Transport, new_key, resource_path
 from acc_config import ConfigError, Settings, require_synthetic_contact, validate_run_id
 from acc_docker import DockerRefused, Runner, default_runner, require_demo_site
 from acc_envelope import Envelope, mask_appointment_name
@@ -63,6 +63,8 @@ from acc_gate_a import (
     book_slot_for_setup,
     load_driver_settings,
     prepare_driver_run,
+    record_crash,
+    run_then_write,
     scheduled_time_for_slot,
     slot_id_for_local,
     windows_overlap,
@@ -171,17 +173,17 @@ def run_staff_race(
     source_hhmm: str,
     target_hhmm: str,
     run_id: str,
+    outcome: StaffRaceOutcome | None = None,
 ) -> StaffRaceOutcome:
     """Execute the C-12 staff reschedule vs AI booking race."""
-    outcome = StaffRaceOutcome(
+    outcome = outcome or StaffRaceOutcome(
         source_slot_id=slot_id_for_local(local_date, source_hhmm),
         target_slot_id=slot_id_for_local(local_date, target_hhmm),
     )
     try:
         _flow(client, settings, outcome, contact_ref, run_id)
-    except (RuntimeError, ValueError) as exc:
-        detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-        outcome.check("run completed without a read failure", False, detail)
+    except Exception as exc:
+        record_crash(outcome, exc)
     return outcome
 
 
@@ -234,7 +236,7 @@ def _flow(
         barrier.wait(timeout=30.0)
         t_send = time.perf_counter()
         status, body = client.put_native(
-            f"/api/resource/Appointment/{staff_apmt_id}",
+            resource_path("Appointment", staff_apmt_id),
             {"scheduled_time": target_dt},
             staff,
         )
@@ -256,6 +258,11 @@ def _flow(
             },
         )
         t_recv = time.perf_counter()
+        outcome.note_created(
+            env.data.get("appointment_id"),
+            env.data.get("calendar_event_id"),
+            outcome.target_slot_id,
+        )
         return env, t_send, t_recv
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -500,8 +507,38 @@ def main(
         return 2
 
     client = AcceptanceClient(settings.base_url, transport=transport)
-    try:
-        outcome = run_staff_race(
+    outcome = StaffRaceOutcome(source_slot_id=s1, target_slot_id=s2)
+
+    def _write() -> int:
+        revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
+        records = build_records(outcome, str(run_dir / "c12.md"), revision)
+        agg_passed, agg_status = aggregate_status(records)
+        return write_driver_evidence(
+            run_dir=run_dir,
+            run_id=run_id,
+            title=f"C-12 run {run_id}",
+            md_name="c12.md",
+            json_name="c12.records.json",
+            records=records,
+            extra_json={
+                "run_id": run_id,
+                "source_slot_id": outcome.source_slot_id,
+                "target_slot_id": outcome.target_slot_id,
+                "overlap_observed": outcome.overlap_observed,
+                "request_windows": outcome.request_windows,
+                "winner": outcome.winner,
+                "completed": outcome.completed,
+                "status": agg_status,
+                "checks": [c.__dict__ for c in outcome.checks],
+            },
+            settings=settings,
+            outcome=outcome,
+            passed=bool(outcome.passed and agg_passed),
+        )
+
+    return run_then_write(
+        outcome,
+        lambda: run_staff_race(
             client,
             settings,
             contact_ref=contact,
@@ -509,35 +546,9 @@ def main(
             source_hhmm=args.source_time,
             target_hhmm=args.target_time,
             run_id=run_id,
-        )
-    except (RuntimeError, ValueError, ContractError) as exc:
-        print(f"error: run stopped on a read failure: {exc}", file=sys.stderr)
-        return 1
-
-    revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
-    records = build_records(outcome, str(run_dir / "c12.md"), revision)
-    agg_passed, agg_status = aggregate_status(records)
-    return write_driver_evidence(
-        run_dir=run_dir,
-        run_id=run_id,
-        title=f"C-12 run {run_id}",
-        md_name="c12.md",
-        json_name="c12.records.json",
-        records=records,
-        extra_json={
-            "run_id": run_id,
-            "source_slot_id": outcome.source_slot_id,
-            "target_slot_id": outcome.target_slot_id,
-            "overlap_observed": outcome.overlap_observed,
-            "request_windows": outcome.request_windows,
-            "winner": outcome.winner,
-            "completed": outcome.completed,
-            "status": agg_status,
-            "checks": [c.__dict__ for c in outcome.checks],
-        },
-        settings=settings,
-        outcome=outcome,
-        passed=bool(outcome.passed and agg_passed),
+            outcome=outcome,
+        ),
+        _write,
     )
 
 
