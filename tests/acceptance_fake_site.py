@@ -187,6 +187,7 @@ class FakeSite:
         token = self._next("session") + "-" + "s" * 24
         self.sessions[token] = {
             "id": session_id,
+            "creation": self._tick(),
             "ref": params.get("external_session_ref"),
             "verified": False,
             "state": "active",
@@ -426,6 +427,10 @@ class FakeSite:
         if name == "get_count":
             filters = json.loads(query.get("filters", "{}"))
             return 200, json.dumps({"message": self._count(doctype, filters)})
+        if name == "get_list" and doctype == "AI Session":
+            if doctype in self.fail_reads:
+                return 403, json.dumps({"exc_type": "PermissionError"})
+            return 200, json.dumps({"message": self.newest_sessions()})
         if name == "get_value":
             if doctype in self.fail_reads:
                 return 403, json.dumps({"exc_type": "PermissionError"})
@@ -440,6 +445,10 @@ class FakeSite:
                 return 200, json.dumps({"message": {}})
             return 200, json.dumps({"message": {f: record.get(f) for f in fields}})
         return 404, "{}"
+
+    def newest_sessions(self) -> list[dict[str, str]]:
+        rows = [{"name": s["id"], "creation": s["creation"]} for s in self.sessions.values()]
+        return sorted(rows, key=lambda r: (r["creation"], r["name"]), reverse=True)[:5]
 
     def _table(self, doctype: str) -> dict[str, dict[str, Any]]:
         return {

@@ -4,8 +4,10 @@ The read-only identity may not read ``Appointment Booking Settings``, ``Holiday 
 Settings`` over REST (HTTP 403), and no permission or role is added for the drivers. On a 403 the
 same values are read inside the validated backend container with ``bench execute``
 (:func:`acc_docker.bench_read`). The fallback reads all the values the caller needs, so one run has
-one source. Before it reads anything it proves that ``bench --site ACC_SITE`` is the site the HTTP
-ingress serves: it starts an AI Session over HTTP and requires ``bench`` to find that same session.
+one source. Before it uses any ``bench`` data it runs the demo-site assertion there and binds that
+site to the one the HTTP ingress serves, by reading only: the ``name`` and ``creation`` of the
+newest AI Sessions, over HTTP (read-only identity) and through ``bench``, must be equal and not
+empty. The binding writes nothing to either site.
 Only the fields listed here are kept, and both sources pass the same field validation. Any other
 REST failure, a refused ``docker`` step, an unproven site or data in an unexpected shape raises
 :class:`SettingsUnavailable`, which a driver records as INDETERMINATE (``PARTIAL``), never
@@ -21,14 +23,20 @@ from __future__ import annotations
 import datetime
 import json
 import re
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from acc_client import AcceptanceClient, ReadRefused, new_key
+from acc_client import AcceptanceClient, ReadRefused
 from acc_config import ConfigError, Credential, Settings
-from acc_docker import DockerRefused, Runner, backend_target, bench_read
-from acc_flow import SESSION_START, row
+from acc_docker import (
+    BENCH_LIST_METHOD,
+    BINDING_LIST_KWARGS,
+    DockerRefused,
+    Runner,
+    bench_read,
+    require_demo_site,
+)
+from acc_flow import row
 
 SOURCE_REST = "rest"
 SOURCE_BENCH = "bench-execute"
@@ -44,7 +52,6 @@ NUMBER_FIELDS = (
 SLOT_ROW_FIELDS = ("day_of_week", "from_time", "to_time")
 HOLIDAY_FIELDS = ("holiday_date", "is_half_day")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,140}$")
 _TIME_ZONE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*$")
 
 
@@ -83,7 +90,7 @@ def read_booking_config(
     if runner is None:
         raise SettingsUnavailable("REST answered 403 and no docker fallback is configured")
     try:
-        return _read_bench(client, runner, settings, calendar)
+        return _read_bench(client, readback, runner, settings, calendar)
     except (ConfigError, DockerRefused, SettingsUnavailable) as exc:
         raise SettingsUnavailable(
             f"REST answered 403 and the docker fallback failed: {exc}"
@@ -123,42 +130,55 @@ def _last_line(out: str) -> str:
     return lines[-1] if lines else ""
 
 
+def _identities(listing: object) -> list[tuple[str, str]]:
+    """The ``(name, creation)`` pairs of a session listing; empty if it cannot identify a site."""
+    if not isinstance(listing, list):
+        return []
+    pairs = [
+        (r["name"], r["creation"])
+        for r in listing
+        if isinstance(r, dict)
+        and all(isinstance(r.get(key), str) and r[key] for key in ("name", "creation"))
+    ]
+    return pairs if len(pairs) == len(listing) else []
+
+
 def _require_same_site(
     client: AcceptanceClient,
-    settings: Settings,
-    get_doc: Callable[[str, str], dict[str, Any]],
+    readback: Credential,
+    runner: Runner,
+    container_id: str,
+    site: str,
 ) -> None:
-    """Prove that ``bench --site ACC_SITE`` reads the site the HTTP ingress serves.
+    """Require ``bench --site ACC_SITE`` and the HTTP ingress to list the same newest AI Sessions.
 
-    A session started now over HTTP exists only in that site's database (a copy of the site, or
-    another site on the same bench, cannot hold it).
+    Read-only on both sides: nothing is written to a site before it is shown to be the right one.
+    A session started between the two reads makes them differ, which also refuses.
     """
     refused = "the HTTP site could not be shown to be ACC_SITE"
-    ref = f"acc-site-check-{new_key()}"
-    started = client.call(
-        SESSION_START,
-        http_method="POST",
-        principal=settings.credential("trusted_runtime"),
-        idempotency_key=new_key(),
-        params={"channel": "simulated", "external_session_ref": ref},
-    )
-    session_id = started.data.get("session_id")
-    if not (
-        started.succeeded and isinstance(session_id, str) and _SESSION_ID_RE.fullmatch(session_id)
-    ):
-        raise SettingsUnavailable(f"{refused}: no session over HTTP ({started.summary()})")
     try:
-        doc = get_doc("AI Session", session_id)
-    except (DockerRefused, SettingsUnavailable) as exc:
-        raise SettingsUnavailable(f"{refused}: bench does not find the HTTP session") from exc
-    if doc.get("external_session_ref") != ref:
-        raise SettingsUnavailable(f"{refused}: bench finds a different session")
+        served = _identities(client.get_message(BENCH_LIST_METHOD, BINDING_LIST_KWARGS, readback))
+    except (RuntimeError, ValueError) as exc:
+        raise SettingsUnavailable(f"{refused}: no AI Session listing over HTTP") from exc
+    if not served:
+        raise SettingsUnavailable(f"{refused}: HTTP lists no usable AI Session to compare")
+    out = bench_read(runner, container_id, site, BENCH_LIST_METHOD, BINDING_LIST_KWARGS)
+    try:
+        local = _identities(json.loads(_last_line(out)))
+    except ValueError:
+        local = []
+    if served != local:
+        raise SettingsUnavailable(f"{refused}: bench lists different AI Sessions")
 
 
 def _read_bench(
-    client: AcceptanceClient, runner: Runner, settings: Settings, calendar: bool
+    client: AcceptanceClient,
+    readback: Credential,
+    runner: Runner,
+    settings: Settings,
+    calendar: bool,
 ) -> BookingConfig:
-    container_id, site = backend_target(runner, settings)
+    container_id, site = require_demo_site(runner, settings)
 
     def get_doc(doctype: str, name: str) -> dict[str, Any]:
         out = bench_read(
@@ -172,7 +192,7 @@ def _read_bench(
             raise SettingsUnavailable(f"bench output for {doctype} has an unexpected shape")
         return doc
 
-    _require_same_site(client, settings, get_doc)
+    _require_same_site(client, readback, runner, container_id, site)
     config = _booking_fields(get_doc(BOOKING_SETTINGS, BOOKING_SETTINGS))
     if not calendar:
         return BookingConfig(SOURCE_BENCH, config)
@@ -214,7 +234,8 @@ def _is_holiday_row(value: object) -> bool:
         datetime.date.fromisoformat(day)
     except ValueError:
         return False
-    return value["is_half_day"] in (None, 0, 1)
+    half = value["is_half_day"]
+    return half is None or (type(half) is int and half in (0, 1))
 
 
 def _booking_fields(doc: dict[str, Any]) -> dict[str, Any]:

@@ -212,22 +212,30 @@ reads the same values in the validated backend container (`ACC_BACKEND_CONTAINER
 `ACC_COMPOSE_PROJECT` are required), with these fixed commands:
 
 ```text
-docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"doctype": "AI Session", "name": "<session_id>"}'
+docker exec -- <id> bench --site <site> execute ai_call_center.seeding.assert_demo_site
+docker exec -- <id> bench --site <site> execute frappe.client.get_list --kwargs '{"doctype": "AI Session", "fields": "[\"name\", \"creation\"]", "order_by": "creation desc, name desc", "limit_page_length": "5"}'
 docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"doctype": "Appointment Booking Settings", "name": "Appointment Booking Settings"}'
 docker exec -- <id> bench --site <site> execute frappe.client.get_single_value --kwargs '{"doctype": "System Settings", "field": "time_zone"}'   # C-01 only
 docker exec -- <id> bench --site <site> execute frappe.client.get --kwargs '{"doctype": "Holiday List", "name": "<holiday_list>"}'            # C-01 only
 ```
 
-The first command binds the two paths. The driver starts an anonymous AI Session over HTTP (trusted
-runtime credential) and requires `bench --site <ACC_SITE>` to find that same session; otherwise the
-values could come from another site, and the result is `PARTIAL`. The session is left to expire.
-`ACC_SITE` must name one site (`all` is refused).
+The first command is the demo-site check, run again before any `bench` data is used. The second binds
+the two paths **by reading only**: the driver lists the `name` and `creation` of the five newest AI
+Sessions over HTTP (read-only identity) and through `bench --site <ACC_SITE>`, and requires the two
+lists to be equal and not empty. Otherwise the values could come from another site, and the result is
+`PARTIAL`. Nothing is written to either site. `ACC_SITE` must name one site (`all` is refused).
+
+- The site needs at least one AI Session. A freshly restored baseline may have none: the result is then
+  `PARTIAL` until some earlier run or call has created one.
+- A session started between the two reads makes them differ (`PARTIAL`); rerun on a quiet site.
+- Limitation: a copy of the site with no session activity since it was copied lists the same sessions.
 
 Only `enable_scheduling`, `appointment_duration`, `number_of_agents`, `advance_booking_days`,
 `holiday_list`, the `availability_of_slots` rows, the holidays' `holiday_date` and `is_half_day`, and
 `time_zone` are kept. `bench execute` runs as Administrator inside the container; the drivers allow only
-these two read methods through it. REST and `bench` values pass the same validation (a
-holiday row needs an ISO `YYYY-MM-DD` `holiday_date` and a 0/1 `is_half_day`). Evidence records `settings_source` (`rest`, `bench-execute` or
+these three read methods through it, and `get_list` only with the arguments shown. REST and `bench`
+values pass the same validation (a holiday row needs an ISO `YYYY-MM-DD` `holiday_date` and an
+`is_half_day` of integer `0` or `1`, or `null`; `null` counts as `0`, a full-day holiday). Evidence records `settings_source` (`rest`, `bench-execute` or
 `unavailable`). Any other REST error, a failed command or unexpected output gives `PARTIAL`
 (INDETERMINATE), never `PASS`.
 
@@ -477,6 +485,10 @@ either, so none of these scripts can clean up after itself.
 | `acc_outage.py model-outage` | AI Sessions and challenges from the baseline, during and after checks; with `--include-routing` one HD Ticket (subject `ACC routing probe <run-id>`, id or marker in the evidence) and its `AI Operation` |
 | `acc_outage.py container-restart` | An AI Session, a Confirmation and, when it committed, one `Open` Appointment with its Event |
 | `acc_collect.py` | Audit rows for the `ping` only |
+| `acc_c01.py` | When the slot precondition holds: one AI Session, its verification challenge and the audit rows; no Appointment (the proposal on the occupied slot is refused) |
+| `acc_c02_c07.py` | One AI Session, verification challenge and Confirmation per caller (`--concurrency`; the winner's Confirmation is consumed), the winner's `Open` Appointment and its Event, the journal/audit rows |
+| `acc_c05.py` | Three AI Sessions with their challenges, four Confirmations, two synthetic Appointments (AI leg, staff leg) and their Events, all `Closed` by a complete run, the journal/audit rows |
+| `acc_c12.py` | Two AI Sessions with their challenges and two Confirmations. Staff wins: one `Open` Appointment (moved to the target slot) and its Event. AI wins: two `Open` Appointments (source and target) and their Events. Plus the journal/audit rows |
 
 A partial run (a failed step stops the chain) can leave any of the above in an intermediate state. The
 evidence records the operation id, ticket id or marker so the leftovers can be found.

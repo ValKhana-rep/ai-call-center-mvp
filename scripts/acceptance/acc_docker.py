@@ -43,8 +43,17 @@ PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
 COMMAND_TIMEOUT = 120.0
 DEMO_ASSERTION = "ai_call_center.seeding.assert_demo_site"
-# The only methods :func:`bench_read` runs. Both are reads.
-BENCH_READ_METHODS = ("frappe.client.get", "frappe.client.get_single_value")
+# The only methods :func:`bench_read` runs. All are reads.
+BENCH_LIST_METHOD = "frappe.client.get_list"
+BENCH_READ_METHODS = ("frappe.client.get", "frappe.client.get_single_value", BENCH_LIST_METHOD)
+# The one listing :func:`bench_read` runs, with exactly these arguments: the identifiers of the
+# newest AI Sessions. The same arguments are sent over HTTP to compare the two answers.
+BINDING_LIST_KWARGS = {
+    "doctype": "AI Session",
+    "fields": '["name", "creation"]',
+    "order_by": "creation desc, name desc",
+    "limit_page_length": "5",
+}
 RESTORE_ATTEMPTS = 3
 # A stop or pause that Docker accepted can take effect AFTER the script was interrupted. Every
 # ``docker stop`` the scripts issue carries this explicit, fixed grace (:func:`stop_argv`). Moby's
@@ -352,6 +361,8 @@ def bench_read(
         raise DockerRefused("bench read method is not allowlisted")
     if not all(isinstance(value, str) for value in kwargs.values()):
         raise DockerRefused("bench read arguments must be strings")
+    if method == BENCH_LIST_METHOD and dict(kwargs) != BINDING_LIST_KWARGS:
+        raise DockerRefused("bench listing arguments are not the fixed ones")
     argv = [*_bench_argv(container_id, site, method), "--kwargs", json.dumps(dict(kwargs))]
     code, out = runner(argv, COMMAND_TIMEOUT)
     if code != 0:
@@ -359,12 +370,12 @@ def bench_read(
     return out
 
 
-def require_demo_site(runner: Runner, settings: Settings) -> None:
+def require_demo_site(runner: Runner, settings: Settings) -> tuple[str, str]:
     """Refuse unless the site's own config marks it as the allowlisted demo site.
 
     Runs before any credential is sent or any record is written. The backend container must be the
     ``backend`` service in the demo Compose project and running. The command is fixed and writes
-    nothing; its output is never recorded.
+    nothing; its output is never recorded. Returns the ``(container_id, site)`` it checked.
     """
     if not settings.backend_container:
         raise DockerRefused("ACC_BACKEND_CONTAINER is required to check the demo site marker")
@@ -376,3 +387,4 @@ def require_demo_site(runner: Runner, settings: Settings) -> None:
             f"(exit={code}); expected ai_call_center_site_marker=demo and the site name in "
             "ai_call_center_reset_allowed_sites"
         )
+    return container_id, site

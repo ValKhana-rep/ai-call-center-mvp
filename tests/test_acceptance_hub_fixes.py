@@ -10,6 +10,7 @@ import datetime
 import json
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,13 @@ import acc_c05
 import acc_c12
 import acc_frappe_boundary
 from acc_client import AcceptanceClient, resource_path
-from acc_docker import DockerRefused, backend_target, bench_read
+from acc_docker import (
+    BINDING_LIST_KWARGS,
+    DEMO_ASSERTION,
+    DockerRefused,
+    backend_target,
+    bench_read,
+)
 from acc_evidence import STATUS_PARTIAL, STATUS_PASS, find_leaks
 from acc_flow import Outcome
 from acc_gate_a import run_then_write
@@ -67,8 +74,13 @@ class _Forbidden(_GateFakeTransport):
         super().__init__(**kw)
         self.status = status
         self.forbidden = doctypes or (BOOKING, "Holiday List", "System Settings")
+        self.verbs: list[str] = []
+        # A session an earlier run left behind: what the two read paths are bound on.
+        name = uuid.uuid4().hex[:10]
+        self.sessions["earlier"] = {"id": name, "creation": f"2026-12-08 09:00:00 {name}"}
 
     def __call__(self, request: urllib.request.Request, timeout: float) -> tuple[int, str]:
+        self.verbs.append(request.get_method())
         url = urllib.parse.urlsplit(request.full_url)
         doctype = dict(urllib.parse.parse_qsl(url.query)).get("doctype")
         reads = ("frappe.client.get", "frappe.client.get_value")
@@ -83,7 +95,7 @@ class _BenchDocker:
     def __init__(self, site: _GateFakeTransport, **overrides: tuple[int, str]) -> None:
         self.docker = make_docker()
         self.site = site
-        self.overrides = overrides  # keys: booking, holidays, time_zone
+        self.overrides = overrides  # keys: sessions, booking, holidays, time_zone
         self.reads: list[list[str]] = []
 
     def runner(self, argv: list[str], timeout: float) -> tuple[int, str]:
@@ -94,13 +106,11 @@ class _BenchDocker:
         kwargs = json.loads(argv[argv.index("--kwargs") + 1])
         if method == "frappe.client.get_single_value":
             return self.overrides.get("time_zone", (0, "America/New_York\n"))
-        if kwargs["doctype"] == "AI Session":
-            for session in self.site.sessions.values():
-                if session["id"] == kwargs["name"]:
-                    doc = {"doctype": "AI Session", "name": session["id"]}
-                    doc["external_session_ref"] = session["ref"]
-                    return 0, json.dumps(doc) + "\n"
-            return 1, ""  # DoesNotExistError: this bench site never saw the session
+        if method == "frappe.client.get_list":
+            assert kwargs == BINDING_LIST_KWARGS
+            rows = self.site.newest_sessions()
+            # ``bench execute`` prints nothing for an empty list.
+            return self.overrides.get("sessions", (0, json.dumps(rows) + "\n" if rows else ""))
         if kwargs["doctype"] == BOOKING:
             doc = {**self.site.booking_settings, "doctype": BOOKING, "name": BOOKING}
             return self.overrides.get("booking", (0, json.dumps(doc) + "\n"))
@@ -133,7 +143,7 @@ def test_c01_rest_403_falls_back_to_bench_and_passes() -> None:
     prefix = ["docker", "exec", "--", container_id("demo-backend-1"), "bench", "--site"]
     assert [argv[:6] for argv in bench.reads] == [prefix] * 4
     assert [argv[8] for argv in bench.reads] == [
-        "frappe.client.get",  # the HTTP session, to bind the two sites
+        "frappe.client.get_list",  # the newest AI Sessions, to bind the two sites
         "frappe.client.get",
         "frappe.client.get_single_value",
         "frappe.client.get",
@@ -335,22 +345,80 @@ def test_boundary_crash_writes_evidence_and_never_passes(
     assert "PASS" not in {record["status"] for record in bundle["records"]}
 
 
-def test_bench_site_other_than_the_http_site_never_passes_c07(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("module", "args", "name"),
+    [
+        (acc_c02_c07, C02_ARGS, "c02_c07.records.json"),
+        (acc_c05, C05_ARGS, "c05.records.json"),
+    ],
+)
+def test_bench_site_other_than_the_http_site_writes_nothing_and_never_passes(
+    module: Any, args: list[str], name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = _env(monkeypatch, tmp_path)
     served = _Forbidden(number_of_agents=2)
     other_site = _Forbidden(number_of_agents=1)
-    code = acc_c02_c07.main(
-        ["--run-id", "c07-other", *C02_ARGS],
-        transport=served,
-        runner=_BenchDocker(other_site).runner,
-    )
+    before = [dict(served.sessions), dict(other_site.sessions)]
+    bench = _BenchDocker(other_site)
+    code = module.main(["--run-id", "other-run", *args], transport=served, runner=bench.runner)
     assert code == 1
-    bundle = _bundle(root, "c07-other", "c02_c07.records.json")
+    bundle = _bundle(root, "other-run", name)
     assert bundle["status"] == STATUS_PARTIAL
+    assert {record["status"] for record in bundle["records"]} == {STATUS_PARTIAL}
     assert bundle["settings_source"] == "unavailable"
-    assert served.appointments == {}
+    assert set(served.verbs) == {"GET"}
+    assert other_site.verbs == []
+    assert [served.sessions, other_site.sessions] == before
+    for site in (served, other_site):
+        assert (site.appointments, site.events, site.challenges, site.operations) == ({},) * 4
+    # No settings are read from a site that is not shown to be the served one.
+    assert [argv[8] for argv in bench.reads] == ["frappe.client.get_list"]
+
+
+@pytest.mark.parametrize("case", ["http-403", "both-empty", "bench-garbage", "creation-differs"])
+def test_unprovable_site_binding_is_indeterminate_and_writes_nothing(case: str) -> None:
+    site = _Forbidden(occupied_slots={OCCUPIED})
+    overrides: dict[str, tuple[int, str]] = {}
+    if case == "http-403":
+        site.fail_reads = {"AI Session"}
+    elif case == "both-empty":
+        site.sessions.clear()
+    elif case == "bench-garbage":
+        overrides["sessions"] = (0, "Traceback (most recent call last):")
+    else:
+        row = {**site.newest_sessions()[0], "creation": "2026-12-08 09:00:00.000001"}
+        overrides["sessions"] = (0, json.dumps([row]))
+    outcome = _c01(site, _BenchDocker(site, **overrides).runner)
+    record = acc_c01.build_records(outcome, "c01.md", "rev")[0]
+    assert record.status == STATUS_PARTIAL
+    assert outcome.settings_source == "unavailable"
+    assert set(site.verbs) == {"GET"}
+
+
+def test_bench_fallback_reads_nothing_unless_the_demo_assertion_passes() -> None:
+    site = _Forbidden(occupied_slots={OCCUPIED})
+    bench = _BenchDocker(site)
+
+    def runner(argv: list[str], timeout: float) -> tuple[int, str]:
+        return (1, "") if argv[-1] == DEMO_ASSERTION else bench.runner(argv, timeout)
+
+    outcome = _c01(site, runner)
+    assert acc_c01.build_records(outcome, "c01.md", "rev")[0].status == STATUS_PARTIAL
+    assert bench.reads == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"doctype": "User"}, {"fields": '["*"]'}, {"limit_page_length": "0"}, {"filters": "{}"}],
+)
+def test_bench_listing_accepts_only_the_fixed_arguments(change: dict[str, str]) -> None:
+    def runner(argv: list[str], timeout: float) -> tuple[int, str]:
+        raise AssertionError("must be refused before anything runs")
+
+    with pytest.raises(DockerRefused):
+        bench_read(
+            runner, "abc", "site", "frappe.client.get_list", {**BINDING_LIST_KWARGS, **change}
+        )
 
 
 @pytest.mark.parametrize("site_name", ["all", "ALL"])
@@ -358,6 +426,13 @@ def test_bench_is_never_run_against_every_site(site_name: str) -> None:
     settings = replace(_gate_settings(), site=site_name, backend_container="demo-backend-1")
     with pytest.raises(DockerRefused, match="one concrete site"):
         backend_target(make_docker().runner, settings)
+
+
+@pytest.mark.parametrize("is_half_day", [True, 1.0, "0", 2])
+def test_c01_is_half_day_other_than_0_1_null_is_indeterminate(is_half_day: object) -> None:
+    holidays = [{"holiday_date": "2026-12-14", "is_half_day": is_half_day}]
+    outcome = _c01(_GateFakeTransport(occupied_slots={OCCUPIED}, holidays=holidays), None)
+    assert acc_c01.build_records(outcome, "c01.md", "rev")[0].status == STATUS_PARTIAL
 
 
 @pytest.mark.parametrize("forbidden", [True, False], ids=["bench", "rest"])
