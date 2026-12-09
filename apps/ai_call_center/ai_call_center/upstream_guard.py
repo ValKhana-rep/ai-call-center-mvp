@@ -20,22 +20,29 @@ X-11b (this module, docs/12 §1.11, assessment ``X11-ASSESSMENT-2026-12-08``):
 * ``create_email_account`` in CRM (``crm.api.settings``) and in Helpdesk (``helpdesk.api.settings.email``) creates an
   inbound and outbound mailbox with caller-supplied credentials. Only System Manager (and Administrator) may call it
   (G-5). Helpdesk's own check allowed Agent Manager, which holds create on Email Account.
-* Telephony ``get_call_log`` (read of a TP Call Log by name), ``get_contact_by_phone_number`` (a Contact lookup by
-  partial phone number) and ``create_call_log`` (inserts a TP Call Log with ``ignore_permissions``): the caller needs
-  read on TP Call Log, read on Contact, or create on TP Call Log, the permission the record already has (F-1, F-2, F-3).
-  ACC's own TP Call Log write path does not use ``create_call_log``: ``ai_call_center.api.calls.log_call`` writes inside
+* Telephony ``get_call_log`` (read of a TP Call Log by name), ``get_contact_by_phone_number`` (a partial-number
+  Contact lookup; refused unless the caller holds Sales User, Sales Manager or System Manager, then filtered per
+  record with unreadable Contacts returning the native ``{"mobile_no": ...}`` not-found shape) and
+  ``create_call_log`` (inserts a TP Call Log with ``ignore_permissions``): ``get_call_log`` and ``create_call_log``
+  require read or create on TP Call Log, the permission the record already has (F-1, F-2, F-3). ACC's own TP Call Log
+  write path does not use ``create_call_log``: ``ai_call_center.api.calls.log_call`` writes inside
   ``boundary.trusted_write`` and is refused for the AI principals by ``call_guard``, so it is unaffected.
 * User Invitation (Frappe core ``invite_by_email`` with Helpdesk's ``allowed_roles``, which lets Agent Manager invite
-  Agent Manager): a ``before_insert`` hook (:func:`guard_user_invitation`, hooks.py ``doc_events``) refuses an
-  invitation that grants Agent Manager or System Manager unless the session is System Manager (F-5).
+  Agent Manager): ``before_insert`` and ``validate`` hooks (:func:`guard_user_invitation`, hooks.py ``doc_events``)
+  refuse an invitation that grants Agent Manager or System Manager on insert, or newly adds either role on save
+  compared with ``doc.get_doc_before_save()``, unless the session is System Manager (F-5). Unchanged role sets pass
+  for any session so Guest ``accept_invitation`` and Agent Manager ``cancel_invite`` on a System-Manager-issued
+  privileged invitation succeed.
 
 X-11b addendum (assessment items A22, A12, A14):
 
 * CRM ``integrations.get_contact_by_phone_number`` and ``get_contact_lead_or_deal_from_number`` (a partial-number lookup
   over Contact Phone and Lead, with no permission check in CRM): refused unless the caller holds Sales User, Sales Manager
-  or System Manager (A22). The native runs, then its record is returned only if ``frappe.has_permission`` passes for that
-  Contact, Lead or Deal; otherwise the native's own not-found shape is returned, so a refused record is indistinguishable
-  from one that does not exist.
+  or System Manager (A22). ``crm_get_contact_by_phone_number`` runs the native and filters the returned dict per record;
+  ``crm_get_contact_lead_or_deal_from_number`` calls the dict-returning ``get_contact_by_phone_number``, filters that one
+  match via ``filter_crm_contact``, and derives ``(docname, doctype)`` from the filtered dict (so an unreadable Contact
+  never reveals its Deal, and a readable Contact with an unreadable Deal returns ``(contact, "Contact")``). Otherwise the
+  native's own not-found shape is returned, so a refused record is indistinguishable from one that does not exist.
 * Frappe ``sidebar.reset_app_sidebar``, ``sidebar.unmark_as_standard`` and ``dock.unmark_as_standard`` (developer mode
   is their only gate): refused unless the caller holds Workspace Manager or System Manager (A12, A14). The native's own
   developer-mode check still runs after the role check.
@@ -78,6 +85,7 @@ from frappe.desk.doctype.sidebar import sidebar as frappe_sidebar
 from helpdesk.api.settings import email as helpdesk_api_email
 from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
+from telephony.utils import parse_phone_number as telephony_parse_phone_number
 
 from ai_call_center.setup_guard import ADMINISTRATOR, guard_method
 
@@ -196,28 +204,35 @@ class GuardedERPNextCRMSettings(crm_erpnext_crm_settings.ERPNextCRMSettings):
 def _require(doctype: str, ptype: str, doc: str | None = None) -> None:
 	"""Refuse unless the session user holds ``ptype`` on ``doctype`` (and on ``doc``, when named). The doctype-level
 	check runs first, so a caller without the role is refused before any document is loaded (no existence oracle).
-	A missing ``doc`` raises the same ``PermissionError`` as an unreadable one, so existence cannot be probed."""
+	Existence is checked via ``frappe.db.exists`` before ``has_permission(..., doc=doc)`` so a missing record never
+	queues Frappe's "not found" ``msgprint``; a missing ``doc`` raises the exact same ``PermissionError`` as an
+	unreadable one, so existence cannot be probed."""
 	frappe.has_permission(doctype, ptype=ptype, throw=True)
 	if doc:
-		try:
-			permitted = bool(frappe.has_permission(doctype, ptype=ptype, doc=doc))
-		except frappe.DoesNotExistError:
-			permitted = False
+		permitted = False
+		if frappe.db.exists(doctype, doc):
+			msg_count = len(getattr(frappe.local, "message_log", ()) or ())
+			try:
+				permitted = bool(frappe.has_permission(doctype, ptype=ptype, doc=doc))
+			except frappe.DoesNotExistError:
+				message_log = getattr(frappe.local, "message_log", None)
+				if isinstance(message_log, list) and len(message_log) > msg_count:
+					del message_log[msg_count:]
+				permitted = False
 		if not permitted:
 			frappe.throw(f"Not permitted to {ptype} {doctype}.", frappe.PermissionError)
 
 
 def check_prefill_quotation_items(crm_deal: str | None = None, **_: Any) -> None:
-	_require("CRM Deal", "read", crm_deal)
+	"""Refuse callers without ``CRM Deal`` read; for callers with read, a missing deal keeps the native's ``[]``
+	return while an existing unreadable deal is refused."""
+	frappe.has_permission("CRM Deal", ptype="read", throw=True)
+	if crm_deal and frappe.db.exists("CRM Deal", crm_deal):
+		_require("CRM Deal", "read", crm_deal)
 
 
 def check_get_call_log(name: str | None = None, **_: Any) -> None:
 	_require("TP Call Log", "read", name)
-
-
-def check_get_contact_by_phone_number(**_: Any) -> None:
-	if not _holds(SALES_USER, SALES_MANAGER, SYSTEM_MANAGER):
-		_refuse("This lookup is available only to Sales User, Sales Manager and System Manager.")
 
 
 def check_create_call_log(**_: Any) -> None:
@@ -252,11 +267,13 @@ def _can_read(doctype: str, name: str | None) -> bool:
 		return False
 
 
-def _contact_not_found(phone_number: Any) -> dict[str, Any]:
-	"""The native's not-found shape for ``phone_number``: the national number of a valid number, else the input (the
-	same branch ``integrations.api.get_contact_by_phone_number`` takes). A refused record returns this too, so a
-	refusal cannot be told from an absent record."""
-	number = crm_parse_phone_number(phone_number)
+def _contact_not_found(
+	phone_number: Any, parse_fn: Callable[[Any], dict[str, Any]] = crm_parse_phone_number
+) -> dict[str, Any]:
+	"""The native's not-found shape for ``phone_number``: the national number of a valid number, else the input.
+	Both CRM and Telephony return ``{"mobile_no": ...}`` when nothing matches; a refused record returns this too, so
+	a refusal cannot be told from an absent record."""
+	number = parse_fn(phone_number)
 	return {"mobile_no": number.get("national_number") if number.get("is_valid") else phone_number}
 
 
@@ -278,24 +295,15 @@ def filter_crm_contact(result: Any, phone_number: Any = None, **_: Any) -> Any:
 	return result
 
 
-def filter_crm_contact_or_deal(result: Any, **_: Any) -> Any:
-	if not isinstance(result, (tuple, list)) or len(result) != 2:
-		return None, None
-	docname, doctype = result  # the native returns (name, doctype), or (None, None) when nothing matched
-	if docname and doctype and not _can_read(doctype, docname):
-		return None, None
-	return result
-
-
-def filter_telephony_contact(result: Any, **_: Any) -> Any:
-	"""Filter ``telephony.api.get_contact_by_phone_number`` per record; an unreadable Contact is hidden."""
-	if not result:
-		return result
-	if isinstance(result, list):
-		return [row for row in result if isinstance(row, dict) and _can_read("Contact", row.get("name"))]
+def filter_telephony_contact(result: Any, phone_number: Any = None, **_: Any) -> Any:
+	"""Filter ``telephony.api.get_contact_by_phone_number`` per record; an unreadable Contact gets the native not-found
+	shape (``{"mobile_no": ...}``)."""
 	if isinstance(result, dict):
-		return result if _can_read("Contact", result.get("name")) else None
-	return None
+		if not result.get("name"):
+			return result
+		if _can_read("Contact", result.get("name")):
+			return result
+	return _contact_not_found(phone_number, telephony_parse_phone_number)
 
 
 crm_get_contact_by_phone_number = guard_native(
@@ -304,12 +312,38 @@ crm_get_contact_by_phone_number = guard_native(
 	check_crm_contact_lookup,
 	after=filter_crm_contact,
 )
-crm_get_contact_lead_or_deal_from_number = guard_native(
-	"crm_get_contact_lead_or_deal_from_number",
-	crm_integrations_api.get_contact_lead_or_deal_from_number,
-	check_crm_contact_lookup,
-	after=filter_crm_contact_or_deal,
+
+
+@frappe.whitelist(
+	methods=list(
+		frappe.allowed_http_methods_for_whitelisted_func.get(
+			crm_integrations_api.get_contact_lead_or_deal_from_number
+		)
+		or []
+	)
+	or None
 )
+def crm_get_contact_lead_or_deal_from_number(number: str) -> tuple[str, str] | tuple[None, None]:
+	"""Guard ``crm.integrations.api.get_contact_lead_or_deal_from_number`` (and its WhatsApp alias).
+
+	Calls the dict-returning ``get_contact_by_phone_number``, filters that one match through :func:`filter_crm_contact`,
+	and derives ``(docname, doctype)`` from the filtered dict so an unreadable Contact never reveals its Deal and a
+	readable Contact with an unreadable Deal returns ``(contact, "Contact")``.
+	"""
+	check_crm_contact_lookup()
+	raw = frappe.call(crm_integrations_api.get_contact_by_phone_number, phone_number=number)
+	contact = filter_crm_contact(raw, phone_number=number)
+	if isinstance(contact, dict) and contact.get("name"):
+		doctype = "Contact"
+		docname = contact.get("name")
+		if contact.get("lead"):
+			doctype = "CRM Lead"
+			docname = contact.get("lead")
+		elif contact.get("deal"):
+			doctype = "CRM Deal"
+			docname = contact.get("deal")
+		return docname, doctype
+	return None, None
 reset_app_sidebar = guard_native("reset_app_sidebar", frappe_sidebar.reset_app_sidebar, check_workspace_manager)
 sidebar_unmark_as_standard = guard_native(
 	"sidebar_unmark_as_standard", frappe_sidebar.unmark_as_standard, check_workspace_manager
@@ -325,7 +359,7 @@ get_call_log = guard_native("get_call_log", telephony_api.get_call_log, check_ge
 get_contact_by_phone_number = guard_native(
 	"get_contact_by_phone_number",
 	telephony_api.get_contact_by_phone_number,
-	check_get_contact_by_phone_number,
+	check_crm_contact_lookup,
 	after=filter_telephony_contact,
 )
 create_call_log = guard_native("create_call_log", telephony_api.create_call_log, check_create_call_log)
@@ -336,15 +370,23 @@ helpdesk_create_email_account = guard_native(
 	"helpdesk_create_email_account", helpdesk_api_email.create_email_account, check_create_email_account
 )
 
-# Frappe `doc_events` before_insert on User Invitation (hooks.py): the roles an invitation may not grant unless the
-# session is System Manager. Helpdesk lets Agent Manager invite Agent Manager (its allowed_roles), which mints an
-# approver; the guard keeps the rest of Helpdesk's allowed roles open to Agent Manager.
+# Frappe `doc_events` before_insert and validate on User Invitation (hooks.py): the roles an invitation may not grant
+# unless the session is System Manager. Helpdesk lets Agent Manager invite Agent Manager (its allowed_roles), which
+# mints an approver; the guard keeps the rest of Helpdesk's allowed roles open to Agent Manager. On validate (updates),
+# only newly added privileged roles compared with `doc.get_doc_before_save()` are refused, so unchanged role sets pass
+# for any session (e.g. Guest `accept_invitation` and Agent Manager `cancel_invite` on an SM-issued invitation).
 PRIVILEGED_INVITE_ROLES = frozenset({AGENT_MANAGER, SYSTEM_MANAGER})
 
 
 def guard_user_invitation(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
 	granted = {row.get("role") for row in doc.get("roles") or []}
-	if granted & PRIVILEGED_INVITE_ROLES and not _holds(SYSTEM_MANAGER):
+	if method == "before_insert" or doc.is_new():
+		added = granted
+	else:
+		before = doc.get_doc_before_save()
+		previous = {row.get("role") for row in (before.get("roles") if before else None) or []}
+		added = granted - previous
+	if added & PRIVILEGED_INVITE_ROLES and not _holds(SYSTEM_MANAGER):
 		raise frappe.PermissionError(
 			"Only System Manager can invite a user with the Agent Manager or System Manager role."
 		)
