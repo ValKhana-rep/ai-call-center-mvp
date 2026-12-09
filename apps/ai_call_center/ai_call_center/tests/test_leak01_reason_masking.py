@@ -122,6 +122,15 @@ class TestRedactContact(FrappeTestCase):
 			"bad 2026-04-31": "bad [redacted:phone]",  # April has 30 days
 			"leap 2024-02-29": "leap 2024-02-29",  # a real date: kept (control)
 			"0876-11-22 33 44": "[redacted:phone]",  # year outside 19xx/20xx: not a date, masked as a run
+			# digits attached to a real date by any supported dash join one run, ASCII and Unicode alike (Sol R3)
+			"x 2026-02-28-12": "x [redacted:phone]",
+			"x 12-2026-02-28": "x [redacted:phone]",
+			"x 2026-02-28–12": "x [redacted:phone]",  # en dash after the date
+			"x 12–2026-02-28": "x [redacted:phone]",  # en dash before the date
+			"x 2026-02-28‐12": "x [redacted:phone]",  # hyphen (U+2010)
+			"x 12―2026-02-28": "x [redacted:phone]",  # horizontal bar (U+2015)
+			"x 2026-02-28": "x 2026-02-28",  # a standalone real date: kept (control)
+			"x 2026-02-28 – 2026-03-01": "x 2026-02-28 – 2026-03-01",  # a spaced dash range: both kept
 		}
 		for text, expected in cases.items():
 			with self.subTest(text):

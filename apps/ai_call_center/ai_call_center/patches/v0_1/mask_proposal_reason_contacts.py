@@ -31,7 +31,7 @@ Per scrubbed proposal, in one savepoint (all of it rolls back together, includin
      stored ``action_hash`` is kept as it is: recomputing would paper over the tampering or corruption. The audit
      row carries ``result_code = hash_mismatch_preserved`` (outcome ``conflict``) instead of ``ok``, and
      ``remaining()`` keeps reporting the row until someone adjudicates it (after investigation: recompute the hash, or
-   set it to a fixed void marker). No value is written either way;
+     set it to a fixed void marker). No value is written either way;
 2. the linked request operation (``AI Management Proposal.request_operation``, written in the same transaction as
    the proposal) gets ``request_fingerprint`` recomputed over the masked payload exactly as ``request_action``
    builds it, but ONLY if it currently equals the fingerprint of the RAW payload (a deterministic link); otherwise
@@ -74,9 +74,15 @@ DEPLOY PROCEDURE (cutover):
 4. Otherwise re-run ``... mask_proposal_reason_contacts.execute`` once the live rows have lapsed (<= 15 minutes), then
    ``remaining`` again. ``execute`` is idempotent.
 
-With zero open proposals at cutover no legacy row is live, so the same-key replay concern does not arise: a client
-retry of a legacy request with the same idempotency key and raw reason would get ``409 request_mismatch`` (the
-journal still holds the raw fingerprint) only for a live row, and there is none. The patch deliberately does not make
+Same-key retries: a client retry of a legacy request with the same idempotency key and raw reason gets
+``409 request_mismatch`` while the journal still holds the raw fingerprint - for an expired row too, not only a live
+one (the test shows the 409 before the scrub). After a successful scrub the fingerprint is rewritten and the retry
+replays. A row left ``unlinked`` keeps producing the 409 until it is adjudicated.
+
+Blank link: a proposal with an EMPTY ``request_operation`` (not produced by the API, which writes the link with the
+proposal in one transaction; only a damaged historical row) is scrubbed and audited with ``operation: "unlinked"``
+but is NOT counted by ``remaining().unlinked`` (there is no operation to compare). At cutover, adjudicate such rows
+from their ``proposal_reason_masked`` audit rows (``details.operation == "unlinked"``). The patch deliberately does not make
 ``bench migrate`` fail; the completion check is ``remaining()``.
 
 Idempotent: a row whose reason no longer changes under ``mask_reason`` is skipped, so a second run writes nothing.

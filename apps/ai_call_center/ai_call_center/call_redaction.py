@@ -97,7 +97,11 @@ _EMAIL = re.compile(rf"{_LOCAL}@{_LABEL}(?:\.{_LABEL})+")
 CONTACT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (("email", _EMAIL),)
 # a standalone ISO date candidate: not glued to more digits (or to digits by a hyphen) on either side; the year is
 # 19xx/20xx and ``_real_date`` additionally requires a real calendar date
-_DATE = re.compile(r"(?<!\d)(?<!\d-)((?:19|20)\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)(?!-\d)")
+# A date is a delimiter only when no digit is attached on either side, directly or through ANY dash the phone
+# matcher accepts (ASCII "-" and U+2010-U+2015): otherwise it is part of a connected digit run (Sol PR41 R3).
+_DATE = re.compile(
+	r"(?<!\d)(?<!\d[\u2010-\u2015-])((?:19|20)\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)(?![\u2010-\u2015-]\d)"
+)
 _HSPACE = r"[^\S\r\n\v\f\x85\u2028\u2029]"  # any whitespace except a line break
 _SEP = rf"(?:{_HSPACE}|[.()\u2010-\u2015-])"  # plus ASCII and Unicode hyphens/dashes
 _RUN = re.compile(rf"[+(]{{0,2}}\d(?:{_SEP}*\d)*")
