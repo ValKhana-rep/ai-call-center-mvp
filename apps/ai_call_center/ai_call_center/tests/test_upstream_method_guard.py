@@ -56,6 +56,19 @@ USER_INVITATION_SEND_MAIL = (
 )
 
 
+def _delete_permanently(doctype: str, name: str, **kwargs: Any) -> None:
+	"""``frappe.delete_doc`` (permanent) plus removal of the "Deleted" feed Comment it leaves behind.
+
+	Frappe's ``insert_feed`` (frappe/model/delete_doc.py) writes a Comment with ``comment_type="Deleted"``,
+	``reference_doctype=<doctype>``, ``subject="<doctype> <name>"`` and no reference_name, even for a
+	permanent delete. Only that exact row is removed."""
+	flags: dict[str, Any] = {"ignore_permissions": True, "force": True, "delete_permanently": True, **kwargs}
+	frappe.delete_doc(doctype, name, **flags)
+	frappe.db.delete(
+		"Comment", {"comment_type": "Deleted", "reference_doctype": doctype, "subject": f"{doctype} {name}"}
+	)
+
+
 class Spy:
 	"""Stands in for a native upstream method with arguments: records its arguments, returns a marker."""
 
@@ -301,7 +314,7 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 			ignore_permissions=True
 		)
 		self.addCleanup(
-			frappe.delete_doc,
+			_delete_permanently,
 			"CRM Deal",
 			doc.name,
 			ignore_permissions=True,
@@ -322,7 +335,7 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 			}
 		).insert(ignore_permissions=True)
 		self.addCleanup(
-			frappe.delete_doc,
+			_delete_permanently,
 			"TP Call Log",
 			doc.name,
 			ignore_permissions=True,
@@ -507,12 +520,12 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 
 		def _cleanup() -> None:
 			for agent in frappe.get_all("HD Agent", filters={"user": email}, pluck="name"):
-				frappe.delete_doc(
+				_delete_permanently(
 					"HD Agent", agent, ignore_permissions=True, force=True, delete_permanently=True
 				)
 			frappe.db.delete("User Invitation", {"email": email})
 			if frappe.db.exists("User", email):
-				frappe.delete_doc("User", email, ignore_permissions=True, force=True, delete_permanently=True)
+				_delete_permanently("User", email, ignore_permissions=True, force=True, delete_permanently=True)
 			frappe.db.commit()
 
 		self.addCleanup(_cleanup)
@@ -760,13 +773,13 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		).insert(ignore_permissions=True)
 
 		def _cleanup_contacts() -> None:
-			frappe.delete_doc(
+			_delete_permanently(
 				"User Permission", perm.name, ignore_permissions=True, force=True, delete_permanently=True
 			)
-			frappe.delete_doc(
+			_delete_permanently(
 				"Contact", c_ok.name, ignore_permissions=True, force=True, delete_permanently=True
 			)
-			frappe.delete_doc(
+			_delete_permanently(
 				"Contact", c_hidden.name, ignore_permissions=True, force=True, delete_permanently=True
 			)
 			frappe.db.commit()
@@ -821,14 +834,14 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		).insert(ignore_permissions=True)
 
 		def _cleanup_perms() -> None:
-			frappe.delete_doc(
+			_delete_permanently(
 				"User Permission",
 				perm_deal.name,
 				ignore_permissions=True,
 				force=True,
 				delete_permanently=True,
 			)
-			frappe.delete_doc(
+			_delete_permanently(
 				"User Permission",
 				perm_call.name,
 				ignore_permissions=True,
@@ -1039,7 +1052,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			ignore_permissions=True
 		)
 		self.addCleanup(
-			frappe.delete_doc,
+			_delete_permanently,
 			"Contact",
 			contact.name,
 			ignore_permissions=True,
@@ -1058,7 +1071,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			}
 		).insert(ignore_permissions=True)
 		self.addCleanup(
-			frappe.delete_doc,
+			_delete_permanently,
 			"CRM Lead",
 			lead.name,
 			ignore_permissions=True,
@@ -1076,7 +1089,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			}
 		).insert(ignore_permissions=True)
 		self.addCleanup(
-			frappe.delete_doc,
+			_delete_permanently,
 			"CRM Deal",
 			deal.name,
 			ignore_permissions=True,
@@ -1087,7 +1100,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			{"doctype": "CRM Deal", **({"status": deal_status[0]} if deal_status else {})}
 		).insert(ignore_permissions=True)
 		self.addCleanup(
-			frappe.delete_doc,
+			_delete_permanently,
 			"CRM Deal",
 			hidden_deal.name,
 			ignore_permissions=True,
@@ -1151,7 +1164,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			{"doctype": "Contact", "first_name": f"X11B-{uuid.uuid4().hex[:8]}"}
 		).insert(ignore_permissions=True)
 		self.addCleanup(
-			frappe.delete_doc,
+			_delete_permanently,
 			"Contact",
 			other_contact.name,
 			ignore_permissions=True,
@@ -1167,7 +1180,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			}
 		).insert(ignore_permissions=True)
 		self.addCleanup(
-			frappe.delete_doc,
+			_delete_permanently,
 			"User Permission",
 			perm.name,
 			ignore_permissions=True,
@@ -1203,7 +1216,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		def make(doctype: str, values: dict[str, Any]) -> Any:
 			doc = frappe.get_doc({"doctype": doctype, **values}).insert(ignore_permissions=True)
 			self.addCleanup(
-				frappe.delete_doc,
+				_delete_permanently,
 				doctype,
 				doc.name,
 				ignore_permissions=True,
@@ -1271,7 +1284,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 	def _make(self, doctype: str, values: dict[str, Any]) -> Any:
 		doc = frappe.get_doc({"doctype": doctype, **values}).insert(ignore_permissions=True)
 		self.addCleanup(
-			frappe.delete_doc, doctype, doc.name, ignore_permissions=True, force=True, delete_permanently=True
+			_delete_permanently, doctype, doc.name, ignore_permissions=True, force=True, delete_permanently=True
 		)
 		return doc
 
@@ -1494,7 +1507,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		def create(principal: Principal, phone: str) -> tuple[str, Any]:
 			call_id = f"X11B-{uuid.uuid4().hex[:8]}"
 			self.addCleanup(
-				frappe.delete_doc,
+				_delete_permanently,
 				"TP Call Log",
 				call_id,
 				ignore_permissions=True,
@@ -1527,7 +1540,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		# A log linked by the system (Administrator, as an integration would): the read side must filter it too.
 		system_log = f"X11B-{uuid.uuid4().hex[:8]}"
 		self.addCleanup(
-			frappe.delete_doc,
+			_delete_permanently,
 			"TP Call Log",
 			system_log,
 			ignore_permissions=True,
