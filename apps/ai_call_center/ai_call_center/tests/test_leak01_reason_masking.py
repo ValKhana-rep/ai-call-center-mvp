@@ -11,9 +11,13 @@ Everything a test commits is removed in cleanup (the CI residue check counts pro
 
 from __future__ import annotations
 
+import io
 import json
+import re
+from contextlib import redirect_stdout
 from datetime import timedelta
 from typing import Any
+from unittest import mock
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
@@ -39,7 +43,8 @@ class TestRedactContact(FrappeTestCase):
 			"call 876.555.0199": "call [redacted:phone]",
 			"call +18765550199": "call [redacted:phone]",
 			"call 5550199": "call [redacted:phone]",  # 7 digits: the lower bound
-			"call 123456789012345": "call [redacted:phone]",  # 15 digits: the upper bound
+			"call 123456789012345": "call [redacted:phone]",  # 15 digits
+			"call 1234567890123456": "call [redacted:phone]",  # 16 digits: no upper bound, fails closed
 			f"mail {EMAIL}": "mail [redacted:email]",
 			f"{EMAIL} / {PHONE}": "[redacted:email] / [redacted:phone]",
 		}
@@ -64,7 +69,6 @@ class TestRedactContact(FrappeTestCase):
 			"Customer asked, code review pending",
 			"Callback at 4 pm, ref 12345, floor 3",
 			"123456 is six digits",  # below the 7 digit lower bound
-			"1234567890123456 is sixteen digits",  # above the 15 digit upper bound: not a phone number
 			"Workload balancing after shift change",
 		):
 			with self.subTest(text):
@@ -84,6 +88,83 @@ class TestRedactContact(FrappeTestCase):
 	def test_masking_is_idempotent(self) -> None:
 		once, _ = call_redaction.redact_contact(f"{EMAIL} {PHONE} HD Ticket 0032")
 		self.assertEqual(call_redaction.redact_contact(once), (once, 0))
+
+	def test_long_runs_and_adjacent_phones_are_masked_whole(self) -> None:
+		cases = {
+			"call 876 555 0199 876 555 0200": "call [redacted:phone]",  # two phones, 20 digits
+			"call 876 555 0199 12345678": "call [redacted:phone]",
+			"call 876-555-0199, (876) 555 0200": "call [redacted:phone], [redacted:phone]",
+			"1234567890123456789012345": "[redacted:phone]",
+		}
+		for text, expected in cases.items():
+			with self.subTest(text):
+				self.assertEqual(call_redaction.redact_contact(text)[0], expected)
+
+	def test_a_phone_and_a_date_are_masked_and_kept_in_either_order_and_an_invalid_date_is_masked(
+		self,
+	) -> None:
+		cases = {
+			"876 555 0199 (2026-12-01)": "[redacted:phone] (2026-12-01)",
+			"(2026-12-01) 876 555 0199": "(2026-12-01) [redacted:phone]",
+			"876 555 0199 2026-12-01": "[redacted:phone] 2026-12-01",
+			"2026-12-01 876 555 0199 2026-12-02": "2026-12-01 [redacted:phone] 2026-12-02",
+			"2026-12-01 - 2026-12-02": "2026-12-01 - 2026-12-02",
+			"bad 2026-99-99": "bad [redacted:phone]",  # not a calendar date: 8 digits, masked as a run
+			"bad 2026-13-01": "bad [redacted:phone]",
+			"bad 2026-12-32": "bad [redacted:phone]",
+			"2026-12-018765550199": "[redacted:phone]",  # a date glued to a phone is not a standalone date
+			"876-555-2026-12-01": "[redacted:phone]",
+		}
+		for text, expected in cases.items():
+			with self.subTest(text):
+				self.assertEqual(call_redaction.redact_contact(text)[0], expected)
+
+	def test_a_ticket_id_next_to_a_parenthesized_phone_survives_as_its_own_token(self) -> None:
+		cases = {
+			"HD Ticket 0032 (876) 555 0199": "HD Ticket 0032 [redacted:phone]",
+			"ticket 12345 (876) 555 0199 now": "ticket 12345 [redacted:phone] now",
+			"HD Ticket 0032 and 876 555 0199": "HD Ticket 0032 and [redacted:phone]",
+			"+1 (876) 555 0199": "[redacted:phone]",  # a country code is part of the phone, not a ticket
+		}
+		for text, expected in cases.items():
+			with self.subTest(text):
+				self.assertEqual(call_redaction.redact_contact(text)[0], expected)
+
+	def test_a_line_break_never_joins_two_runs(self) -> None:
+		cases = {
+			"876 555 0199\n876 555 0200": "[redacted:phone]\n[redacted:phone]",
+			"4\n5\n6\n7\n8\n9\n0": "4\n5\n6\n7\n8\n9\n0",  # seven digits on seven lines: no run
+			"ticket 0032\n(876) 555 0199": "ticket 0032\n[redacted:phone]",
+		}
+		for text, expected in cases.items():
+			with self.subTest(text):
+				self.assertEqual(call_redaction.redact_contact(text)[0], expected)
+
+	def test_whole_address_email_matching(self) -> None:
+		cases = {
+			"mail jo@ex\u00e4mple.test now": "mail [redacted:email] now",  # Unicode domain label
+			"mail jo@example.xn--p1ai now": "mail [redacted:email] now",  # punycode label, whole
+			"mail jo@xn--bcher-kva.example now": "mail [redacted:email] now",
+			"mail jo!contact@example.test": "mail [redacted:email]",  # local part punctuation, whole address
+			"mail a_b+c/d=e?f'g@example.test": "mail [redacted:email]",
+			"mail {jo}|x~y^z@example.test.": "mail [redacted:email].",  # sentence period stays
+			"mail j\u00f6@m\u00fcnchen.de": "mail [redacted:email]",
+		}
+		for text, expected in cases.items():
+			with self.subTest(text):
+				self.assertEqual(call_redaction.redact_contact(text)[0], expected)
+		# the call-summary rule is a separate matcher and still the ASCII one
+		self.assertNotEqual(call_redaction.RULES[0][1], call_redaction.CONTACT_RULES[0][1])
+
+	def test_worst_case_expansion_is_bounded_and_nothing_is_cut(self) -> None:
+		for unit, kind in (("a@b.c ", "email"), ("1234567 a ", "phone")):
+			with self.subTest(kind):
+				raw = unit * (500 // len(unit))
+				self.assertLessEqual(len(raw), management.REASON_MAX_CHARS)
+				masked = management.mask_reason(raw)
+				self.assertEqual(masked.count(f"[redacted:{kind}]"), 500 // len(unit))
+				self.assertGreater(len(masked), management.REASON_MAX_CHARS)  # expanded, not cut back
+				self.assertLess(len(masked), 4000)  # far inside a Small Text column (65,535 bytes)
 
 
 class TestReasonMasking(ManagementTestCase):
@@ -146,15 +227,33 @@ class TestReasonMasking(ManagementTestCase):
 		approve = self.approve(s["desk"], s["proposal"])
 		self.assertEqual(approve.status, 200, approve.body)
 
-	def test_masking_that_lengthens_the_text_is_cut_back_to_the_500_character_limit(self) -> None:
-		reason = "a 1234567 " * 50  # exactly 500 raw characters: the API limit; every 7 digit run grows to 16
-		self.assertEqual(len(reason), 500)
-		s = self.proposed(reason=reason)
-		stored = self.proposal(s["proposal"]).reason
-		self.assertEqual(len(stored), 500)
-		self.assertTrue(stored.startswith("a [redacted:phone] a [redacted:phone] "))
+	def test_masking_that_lengthens_the_text_keeps_the_whole_text_and_distinct_suffixes_conflict(
+		self,
+	) -> None:
+		head = "a 1234567 " * 45  # 450 raw characters; every 7 digit run grows from 7 to 16 characters
+		reason_a = head + "final note ALPHA"
+		reason_b = head + "final note BETA"
+		self.assertLessEqual(
+			len(reason_a), management.REASON_MAX_CHARS
+		)  # the raw ingress limit still applies
+		requester = self.manager("requester")
+		assignee = self.agent()
+		ticket = self.ticket()
+		key = unique("key")
+		first = self.request(requester, ticket, args={"assignee": assignee}, reason=reason_a, key=key)
+		self.assertEqual(first.status, 200, first.body)
+		stored = self.proposal(first.message["data"]["proposal_id"]).reason
+		self.assertEqual(stored, management.mask_reason(reason_a))
+		self.assertGreater(len(stored), management.REASON_MAX_CHARS)  # not cut back to 500
+		self.assertTrue(stored.endswith("final note ALPHA"))  # the trailing non-contact text survives
+		self.assertEqual(stored.count("[redacted:phone]"), 45)
+		self.assertEqual(
+			re.sub(r"\[redacted:phone\]", "", stored).count("["), 0
+		)  # every placeholder is whole
 		self.assertNotIn("1234567", stored)
-		self.assertEqual(stored, management.mask_reason(reason))
+		# a distinct non-contact suffix under the same key is a different request: 409, not a replay
+		other = self.request(requester, ticket, args={"assignee": assignee}, reason=reason_b, key=key)
+		self.assertEqual(other.status, 409, other.body)
 
 	def test_the_same_key_and_the_same_raw_reason_is_a_replay(self) -> None:
 		requester = self.manager("requester")
@@ -278,11 +377,17 @@ class TestMaskPatch(ManagementTestCase):
 	def test_lapsed_rows_are_scrubbed_live_rows_untouched_and_a_second_run_changes_nothing(self) -> None:
 		self.requester_user = self.manager("requester").user
 		self.ticket_name = self.ticket()
+		# an approver who still holds authority and a live session: the approved rows below differ only by clock
+		for name in ("_approver_authorized", "_approver_can_write_target", "approver_session_alive"):
+			self.enterContext(mock.patch.object(management, name, return_value=True))
 		raw = f"callback number {PHONE}, email {EMAIL}, HD Ticket 0032"
 		expired = self.legacy("expired", raw, expires_in=-30)
 		executed = self.legacy("executed", "call 876-555-0148 re 0032", expires_in=-30)
 		proposed_lapsed = self.legacy("proposed", f"call {PHONE}", expires_in=-5)
 		approved_lapsed = self.legacy("approved", f"call {PHONE}", expires_in=-30, approval_in=-20)
+		# the approval token has expired while the proposal deadline is still ahead: ``execute_action`` refuses it
+		# (``approval_expires_at`` is its only clock), so it is lapsed (``lapse_reason``: approval_expired)
+		approved_token_expired = self.legacy("approved", f"call {PHONE}", expires_in=10, approval_in=-1)
 		live_proposed = self.legacy("proposed", f"call {PHONE}", expires_in=10)
 		live_approved = self.legacy(
 			"approved", f"call {PHONE}", expires_in=-1, approval_in=4
@@ -291,7 +396,7 @@ class TestMaskPatch(ManagementTestCase):
 
 		patch.execute()
 
-		for legacy in (expired, executed, proposed_lapsed, approved_lapsed):
+		for legacy in (expired, executed, proposed_lapsed, approved_lapsed, approved_token_expired):
 			with self.subTest(legacy.name):
 				row = frappe.db.get_value(PROPOSAL, legacy.name, "*", as_dict=True)
 				self.assertEqual(row.reason, management.mask_reason(legacy.reason))
@@ -319,6 +424,7 @@ class TestMaskPatch(ManagementTestCase):
 					self.assertNotIn(leaked, text)
 				self.assertEqual(rows[0].result_code, "ok")
 				self.assertEqual(json.loads(rows[0].details)["operation"], "replaced")
+				self.assertEqual(json.loads(rows[0].details)["hash"], "recomputed")
 				# no Version row holds the old reason (track_changes is off; nothing is written through a save)
 				self.assertEqual(
 					frappe.db.count("Version", {"ref_doctype": PROPOSAL, "docname": legacy.name}), 0
@@ -347,6 +453,7 @@ class TestMaskPatch(ManagementTestCase):
 				executed,
 				proposed_lapsed,
 				approved_lapsed,
+				approved_token_expired,
 				live_proposed,
 				live_approved,
 				clean,
@@ -393,11 +500,135 @@ class TestMaskPatch(ManagementTestCase):
 		self.assertEqual(frappe.db.get_value(PROPOSAL, good.name, "reason"), "call [redacted:phone]")
 		self.assertEqual(len(self.audit(good.name)), 1)
 		# the error log names the proposal and the exception class only, never the reason
-		logs = frappe.get_all("Error Log", filters={"reference_name": bad.name}, fields=["method", "error"])
+		self.assert_clean_error_log(bad.name, "JSONDecodeError")
+
+	def assert_clean_error_log(self, proposal: str, exception: str) -> None:
+		"""Exactly one Error Log row for the proposal; the WHOLE persisted row (metadata, trace id, ...) holds the
+		proposal id and the exception class and no fixture contact data."""
+		logs = frappe.get_all(
+			"Error Log", filters={"error": ["like", f"proposal {proposal}:%"]}, fields=["*"]
+		)
 		self.assertEqual(len(logs), 1)
-		self.assertNotIn(PHONE_LEAK, json.dumps(logs, default=str))
+		log = logs[0]
+		self.assertEqual(log.method, patch.ERROR_METHOD)
+		self.assertEqual(log.error, f"proposal {proposal}: {exception}")
+		self.assertEqual(
+			json.loads(log.metadata), {"type": "patch", "proposal": proposal, "exception_type": exception}
+		)
+		self.assertFalse(log.reference_doctype or log.reference_name or log.trace_id)
+		text = json.dumps(log, default=str)
+		for leaked in (PHONE_LEAK, "8765550199", "876-555-0148", "jo.contact", "mail-leak"):
+			self.assertNotIn(leaked, text)
+
+	def test_a_failure_after_the_row_writes_rolls_the_whole_row_back_and_a_later_row_still_succeeds(
+		self,
+	) -> None:
+		"""Atomicity (Sol #3, Opus #3): ``log_action`` raises AFTER the proposal and operation were written."""
+		self.requester_user = self.manager("requester").user
+		self.ticket_name = self.ticket()
+		first = self.legacy("expired", f"call {PHONE}", expires_in=-30)
+		later = self.legacy("expired", f"call {PHONE}", expires_in=-30)
+		self.addCleanup(self._drop_error_logs, first.name)
+		fingerprint = frappe.db.get_value(OPERATION, first.operation, "request_fingerprint")
+		real = boundary.log_action
+
+		def flaky(**kwargs: Any) -> Any:
+			if kwargs["target_name"] == first.name:
+				raise RuntimeError(f"boom {PHONE}")  # the message quotes a contact: it must never be logged
+			return real(**kwargs)
+
+		with mock.patch.object(patch.boundary, "log_action", side_effect=flaky):
+			patch.execute()
+
+		row = frappe.db.get_value(PROPOSAL, first.name, ["reason", "action_hash"], as_dict=True)
+		self.assertEqual((row.reason, row.action_hash), (first.reason, first.action_hash))
+		self.assertEqual(frappe.db.get_value(OPERATION, first.operation, "request_fingerprint"), fingerprint)
+		self.assertEqual(self.audit(first.name), [])
+		self.assert_clean_error_log(first.name, "RuntimeError")
+		# the next row is scrubbed in full
+		done = frappe.db.get_value(PROPOSAL, later.name, ["reason", "action_hash"], as_dict=True)
+		self.assertEqual(done.reason, "call [redacted:phone]")
+		self.assertNotEqual(done.action_hash, later.action_hash)
+		self.assertEqual(len(self.audit(later.name)), 1)
+
+	def test_a_row_whose_stored_hash_does_not_verify_is_masked_but_keeps_its_hash(self) -> None:
+		"""Opus #3 / Sol #3: PII removal wins, the integrity failure stays visible, and the audit says so."""
+		self.requester_user = self.manager("requester").user
+		self.ticket_name = self.ticket()
+		legacy = self.legacy("expired", f"call {PHONE}, email {EMAIL}", expires_in=-30)
+		broken = "v1:" + "1" * 64
+		frappe.db.set_value(PROPOSAL, legacy.name, "action_hash", broken, update_modified=False)
+		frappe.db.commit()
+
+		patch.execute()
+
+		row = frappe.db.get_value(PROPOSAL, legacy.name, ["reason", "action_hash"], as_dict=True)
+		self.assertEqual(row.reason, "call [redacted:phone], email [redacted:email]")
+		self.assertEqual(row.action_hash, broken)  # NOT recomputed
+		rows = self.audit(legacy.name)
+		self.assertEqual(len(rows), 1)
+		self.assertEqual((rows[0].result_code, rows[0].outcome), (patch.RESULT_HASH_MISMATCH, "conflict"))
+		self.assertEqual(json.loads(rows[0].details)["hash"], "mismatch_preserved")
+		text = json.dumps(rows[0], default=str)
+		for leaked in (PHONE_LEAK, "jo.contact", "mail-leak", broken):
+			self.assertNotIn(leaked, text)
+		# the raw-reason fingerprint is still removed (it is a brute-forceable hash of the reason)
+		self.assertNotEqual(
+			frappe.db.get_value(OPERATION, legacy.operation, "request_fingerprint"),
+			journal.request_fingerprint(
+				management.KIND_REQUEST,
+				(TICKET, self.ticket_name),
+				{
+					"action": "request_callback",
+					"target_id": self.ticket_name,
+					"args": {},
+					"reason": legacy.reason,
+					"expected_version": "2026-12-01 10:00:00.000000",
+				},
+			),
+		)
+		self.assertEqual(json.loads(rows[0].details)["operation"], "replaced")
+
+	def test_remaining_reports_counts_only_and_writes_nothing(self) -> None:
+		"""``remaining()`` (Sol #4 / Opus #5): live and other rows that would still change, preserved mismatches."""
+		self.requester_user = self.manager("requester").user
+		self.ticket_name = self.ticket()
+		base = patch.remaining()
+		live = self.legacy("proposed", f"call {PHONE}", expires_in=10)
+		lapsed = self.legacy("expired", f"call {PHONE}", expires_in=-30)
+		mismatch = self.legacy("expired", "Synthetic reason without contact data", expires_in=-30)
+		frappe.db.set_value(PROPOSAL, mismatch.name, "action_hash", "v1:" + "2" * 64, update_modified=False)
+		frappe.db.commit()
+		before = {
+			n: frappe.db.get_value(PROPOSAL, n, ["reason", "action_hash"]) for n in (live.name, lapsed.name)
+		}
+
+		out = io.StringIO()
+		with redirect_stdout(out):
+			found = patch.remaining()
+		self.assertEqual(found["live"] - base["live"], 1)
+		self.assertEqual(found["other"] - base["other"], 1)
+		self.assertEqual(found["hash_mismatch"] - base["hash_mismatch"], 1)
+		self.assertEqual(
+			out.getvalue().strip(),
+			"mask_proposal_reason_contacts remaining: "
+			f"live={found['live']} other={found['other']} hash_mismatch={found['hash_mismatch']}",
+		)
+		self.assertNotIn(PHONE_LEAK, out.getvalue())
+		# read-only: nothing changed, nothing audited
+		self.assertEqual(
+			before, {n: frappe.db.get_value(PROPOSAL, n, ["reason", "action_hash"]) for n in before}
+		)
+		self.assertEqual(self.audit(lapsed.name), [])
+
+		# after ``execute`` the lapsed row no longer counts; the live row still does until it lapses
+		patch.execute()
+		after = patch.remaining()
+		self.assertEqual(after["other"], base["other"])
+		self.assertEqual(after["live"] - base["live"], 1)
+		self.assertEqual(after["hash_mismatch"] - base["hash_mismatch"], 1)
 
 	def _drop_error_logs(self, proposal: str) -> None:
 		frappe.db.rollback()
-		frappe.db.delete("Error Log", {"reference_name": proposal})
+		frappe.db.delete("Error Log", {"error": ["like", f"proposal {proposal}:%"]})
 		frappe.db.commit()

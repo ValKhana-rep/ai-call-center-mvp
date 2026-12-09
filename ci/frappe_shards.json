@@ -1,7 +1,7 @@
 {
   "version": 1,
   "shards": 4,
-  "source": "mean of CI run 47597190855 (unsharded, 2 passes) and CI run 47603060065 (4 shards, 2 passes) per module, both on hosted runners; regenerate the second input with scripts/ci_frappe_shards.py profile; ai_call_center.tests.test_x03_version_mask (X-03), ai_call_center.tests.test_x08_nod_read_audit (X-08), ai_call_center.tests.test_setup_wizard_guard (Frappe setup-wizard guard, 7 tests) and ai_call_center.tests.test_upstream_method_guard (X-11 upstream guards, 26 tests) and ai_call_center.tests.test_upload_guard (upload route guard, 44 tests) and ai_call_center.tests.test_e1_agent_appointment_read (E1, 2026-12-08) and ai_call_center.tests.test_leak01_reason_masking (LEAK-01, 14 tests, 2026-12-09) have estimated, not profiled, durations",
+  "source": "mean of CI run 47597190855 (unsharded, 2 passes) and CI run 47603060065 (4 shards, 2 passes) per module, both on hosted runners; regenerate the second input with scripts/ci_frappe_shards.py profile; ai_call_center.tests.test_x03_version_mask (X-03), ai_call_center.tests.test_x08_nod_read_audit (X-08), ai_call_center.tests.test_setup_wizard_guard (Frappe setup-wizard guard, 7 tests) and ai_call_center.tests.test_upstream_method_guard (X-11 upstream guards, 26 tests) and ai_call_center.tests.test_upload_guard (upload route guard, 44 tests) and ai_call_center.tests.test_e1_agent_appointment_read (E1, 2026-12-08) and ai_call_center.tests.test_leak01_reason_masking (LEAK-01, 23 tests, 2026-12-09) have estimated, not profiled, durations",
   "modules": {
     "ai_call_center.tests.test_api": {
       "tests": 20,
@@ -96,8 +96,8 @@
       "seconds": 0.3
     },
     "ai_call_center.tests.test_leak01_reason_masking": {
-      "tests": 14,
-      "seconds": 40
+      "tests": 23,
+      "seconds": 65
     },
     "ai_call_center.tests.test_mis": {
       "tests": 44,

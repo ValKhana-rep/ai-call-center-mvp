@@ -90,7 +90,7 @@ KIND_EXECUTE = "management.execute_action"
 PROPOSAL_TTL_MINUTES = 10  # docs/12 §2: management proposals expire after 10 minutes
 APPROVAL_TTL_MINUTES = 5  # docs/12 §2: approvals expire after 5 minutes, single use
 HASH_VERSION = "v1"
-# The API field limit (api/management.py ``text(1, 500)``); it also bounds the masked reason.
+# The API field limit on the RAW reason (api/management.py ``text(1, 500)``); the masked text is not cut again.
 REASON_MAX_CHARS = 500
 SESSION_PURPOSE = "nod02c.approver_sid"
 APPROVAL_PURPOSE = "nod02c.approval_id"
@@ -182,11 +182,12 @@ def action_hash(
 def mask_reason(reason: str) -> str:
 	"""The reason as stored, hashed and fingerprinted: phone numbers and e-mail addresses masked (LEAK-01, owner
 	decision 2026-12-09; ``call_redaction.redact_contact``). The API accepts at most :data:`REASON_MAX_CHARS` characters
-	of raw text and a placeholder can be longer than the digits it replaces, so the masked text is cut back to the
-	same limit (a cut can only drop the tail, never expose a value). Idempotent: masking a stored reason is a no-op,
-	which the legacy-row patch relies on."""
+	of raw text and the FULL masked text is kept (no second cut: a cut would silently drop ordinary text and make
+	distinct requests collapse into one). Worst-case expansion is bounded: the shortest e-mail address (5 characters)
+	becomes 16, so 500 raw characters give at most about 1,600 stored characters, far inside the ``Small Text``
+	column. Idempotent: masking a stored reason is a no-op, which the legacy-row patch relies on."""
 	masked, _count = call_redaction.redact_contact(reason)
-	return masked[:REASON_MAX_CHARS]
+	return masked
 
 
 def _row_action_hash(row: Any) -> str:
