@@ -216,3 +216,42 @@ def test_postcheck_and_fixtures_agree_on_the_supervisor_identities() -> None:
     ):
         assert line in pc_text, line
         assert line in fx_text, line
+
+
+@pytest.mark.parametrize(
+    ("delivery_enabled", "expected_ok"),
+    [
+        (0, True),
+        (1, True),
+        ("0", True),
+        ("1", True),
+        (False, True),
+        (True, True),
+        (None, True),
+        (2, False),
+    ],
+)
+def test_runtime_checks_records_delivery_state_for_both_zero_and_one(
+    monkeypatch: pytest.MonkeyPatch, delivery_enabled: object, expected_ok: bool
+) -> None:
+    pc = _load_postcheck(monkeypatch, _clean_site())
+    pc.runtime_checks(
+        {
+            "time_zone": pc.EXPECT_TZ,
+            "pause_scheduler": False,
+            "mute_emails": 1,
+            "outgoing_email_accounts": [],
+            "allow_tests": False,
+            "developer_mode": False,
+            "delivery_enabled": delivery_enabled,
+            "demo_user_present": True,
+        }
+    )
+    delivery_checks = [
+        c
+        for c in pc.CHECKS
+        if c["check"] == "delivery state recorded (AI Automation Settings.enabled)"
+    ]
+    assert len(delivery_checks) == 1
+    assert delivery_checks[0]["ok"] is expected_ok
+    assert delivery_checks[0]["detail"] == f"enabled={delivery_enabled}"

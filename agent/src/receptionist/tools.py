@@ -28,8 +28,8 @@ from receptionist.frappe_client import FrappeClient, new_idempotency_key
 KB_RESULT_LIMIT: Final = 5
 KB_QUERY_MAX: Final = 500  # docs/12 §2: bounded free text, query 500 chars
 KB_NO_ANSWER: Final = (
-    "I cannot answer that from the knowledge base. Offer to create a ticket or a callback "
-    "instead of guessing."
+    "No matching information was found. Tell the caller you don't have that information and "
+    "offer a ticket or a callback instead of guessing."
 )
 
 
@@ -87,6 +87,12 @@ HANDOFF_MESSAGES: Final[dict[str, str]] = {
     "transferred": "The server confirms that a person has taken over the conversation.",
     "failed": "The handoff did not succeed. Say so once and offer another way to help.",
 }
+HANDOFF_DISABLED_MESSAGE: Final = (
+    "No live transfer is available right now, so no person can join this call. "
+    "The request has been logged for the team. Do not ask the caller to hold "
+    "or say anyone is connecting or joining; do not promise a callback or that "
+    "staff will contact them, and do not offer to record a callback preference."
+)
 
 
 class KeyLedger:
@@ -179,6 +185,7 @@ async def _keyed_call(
     error_messages: Mapping[str, str] | None = None,
     on_outcome: Callable[[CallOutcome, dict[str, Any] | None], None] | None = None,
     refusal_generation: int | None = None,
+    handoff_enabled: bool = True,
 ) -> str:
     """Run one logical keyed call and return the model-facing result. ``project`` maps success
     data to the model-safe fields, or ``None`` when the data is unusable. ``on_outcome`` is the
@@ -201,7 +208,14 @@ async def _keyed_call(
     result = tool_result(outcome, data)
     handoff_status = data.get("handoff_status")
     if isinstance(handoff_status, str):
-        result["message"] = HANDOFF_MESSAGES[handoff_status]
+        if (
+            not handoff_enabled
+            and params.get("request_type") == "warm_transfer"
+            and handoff_status in ("requested", "queued")
+        ):
+            result["message"] = HANDOFF_DISABLED_MESSAGE
+        else:
+            result["message"] = HANDOFF_MESSAGES[handoff_status]
     return dump_tool_result(result)
 
 
@@ -256,6 +270,8 @@ async def escalate(
     summary: str,
     existing_ticket_id: str | None = None,
     warm_tickets: set[str] | None = None,
+    *,
+    handoff_enabled: bool = True,
 ) -> str:
     """Ask for human help (callback, message, simulated or warm handoff). The result reports the
     server's ``handoff_status`` verbatim; nothing here claims a handoff the server did not report
@@ -289,7 +305,13 @@ async def escalate(
             warm_tickets.discard(ticket_id)
 
     return await _keyed_call(
-        client, ledger, "ticket.escalate", params, _escalation_data, on_outcome=record
+        client,
+        ledger,
+        "ticket.escalate",
+        params,
+        _escalation_data,
+        on_outcome=record,
+        handoff_enabled=handoff_enabled,
     )
 
 

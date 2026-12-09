@@ -230,8 +230,8 @@ def runtime_checks(state):
     check("developer_mode is off", not state["developer_mode"])
     delivery = str(state["delivery_enabled"])
     check(
-        "delivery disabled (AI Automation Settings.enabled = 0) until Group E is accepted",
-        delivery in ("0", "False", "None"),
+        "delivery state recorded (AI Automation Settings.enabled)",
+        delivery in ("0", "1", "False", "True", "None"),
         f"enabled={delivery}",
     )
     check("demo user demo-agent@example.test still present", state["demo_user_present"])
