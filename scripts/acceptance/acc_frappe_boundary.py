@@ -31,7 +31,7 @@ import urllib.parse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
-from acc_client import AcceptanceClient, ContractError, Transport
+from acc_client import AcceptanceClient, Transport, resource_path
 from acc_config import ConfigError, Settings, validate_run_id
 from acc_docker import DockerRefused, Runner, default_runner, require_demo_site
 from acc_envelope import classify_native_refusal, classify_refusal
@@ -48,6 +48,8 @@ from acc_gate_a import (
     aggregate_status,
     load_driver_settings,
     prepare_driver_run,
+    record_crash,
+    run_then_write,
     write_driver_evidence,
 )
 
@@ -148,20 +150,20 @@ def run_boundary_probes(
     timeout: float = 2.0,
     port_probe: PortProbe | None = None,
     skip_docker: bool = False,
+    outcome: BoundaryOutcome | None = None,
 ) -> BoundaryOutcome:
     """Run all Frappe-boundary probes from an explicit host/port/vantage and MCP mode."""
     if mcp_mode not in ("disabled", "nod-allowlist"):
         raise ValueError(f"unsupported mcp_mode: {mcp_mode!r}")
     ctrl_port = control_port if control_port is not None else ingress_port
-    outcome = BoundaryOutcome(
-        probe_host=probe_host,
-        ingress_port=ingress_port,
-        control_port=ctrl_port,
-        vantage=vantage or "",
-        observed_vantage=socket.gethostname(),
-        mcp_mode=mcp_mode,
-        skip_docker=skip_docker,
-    )
+    outcome = outcome or BoundaryOutcome()
+    outcome.probe_host = probe_host
+    outcome.ingress_port = ingress_port
+    outcome.control_port = ctrl_port
+    outcome.vantage = vantage or ""
+    outcome.observed_vantage = socket.gethostname()
+    outcome.mcp_mode = mcp_mode
+    outcome.skip_docker = skip_docker
     probe = port_probe or tcp_port_open
     # Every HTTP request goes direct, so all rows hit the same ingress as the TCP checks.
     client = client.direct()
@@ -272,9 +274,9 @@ def run_boundary_probes(
         ping_env.summary(),
     )
     for path in (
-        "/api/resource/AI%20Settings",
-        "/api/resource/System%20Settings",
-        "/api/resource/User",
+        resource_path("AI Settings"),
+        resource_path("System Settings"),
+        resource_path("User"),
     ):
         status, _ = client.get_native(path, receptionist)
         refused, cls = classify_native_refusal(status)
@@ -290,7 +292,7 @@ def run_boundary_probes(
     for path in (
         "/api/method/ai_call_center.api.ping",
         f"/api/method/{FIND_SLOTS}?service_code=consultation&local_date=2026-12-14",
-        "/api/resource/Appointment",
+        resource_path("Appointment"),
     ):
         status, _ = client.get_native(path, None)
         refused, cls = classify_native_refusal(status)
@@ -430,6 +432,9 @@ def build_records(
         else:
             status = STATUS_PASS
             missing = ()
+        if outcome.crash and status == STATUS_PASS:
+            status = STATUS_PARTIAL
+            missing = ("INDETERMINATE: the run crashed before all probes ran",)
         records.append(
             EvidenceRecord(
                 element=grp,
@@ -525,53 +530,59 @@ def main(
         return 2
 
     client = AcceptanceClient(settings.base_url, transport=transport)
-    try:
-        outcome = run_boundary_probes(
-            client,
-            settings,
-            probe_host=args.probe_host,
-            ingress_port=args.ingress_port,
-            mcp_mode=args.mcp_mode,
-            control_port=args.control_port,
-            vantage=args.vantage,
-            timeout=args.timeout,
-            port_probe=port_probe,
-            skip_docker=bool(args.skip_docker),
-        )
-    except (RuntimeError, ValueError, ContractError) as exc:
-        print(f"error: run stopped on a read failure: {exc}", file=sys.stderr)
-        return 1
+    outcome = BoundaryOutcome()
 
-    revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
-    records = build_records(outcome, str(run_dir / "frappe_boundary.md"), revision)
-    agg_passed, agg_status = aggregate_status(records)
-    return write_driver_evidence(
-        run_dir=run_dir,
-        run_id=run_id,
-        title=f"Frappe boundary run {run_id}",
-        md_name="frappe_boundary.md",
-        json_name="frappe_boundary.records.json",
-        records=records,
-        extra_json={
-            "run_id": run_id,
-            "probe_host": outcome.probe_host,
-            "ingress_port": outcome.ingress_port,
-            "control_port": outcome.control_port,
-            "vantage": outcome.vantage,
-            "observed_vantage": outcome.observed_vantage,
-            "observed_local_addr": outcome.observed_local_addr,
-            "mcp_mode": outcome.mcp_mode,
-            "skip_docker": outcome.skip_docker,
-            "live_control_ok": outcome.live_control_ok,
-            "identity_no_proxy": outcome.identity_no_proxy,
-            "completed": outcome.completed,
-            "status": agg_status,
-            "checks": [c.__dict__ for c in outcome.checks],
-        },
-        settings=settings,
-        outcome=outcome,
-        passed=bool(outcome.passed and agg_passed),
-    )
+    def _run() -> None:
+        try:
+            run_boundary_probes(
+                client,
+                settings,
+                probe_host=args.probe_host,
+                ingress_port=args.ingress_port,
+                mcp_mode=args.mcp_mode,
+                control_port=args.control_port,
+                vantage=args.vantage,
+                timeout=args.timeout,
+                port_probe=port_probe,
+                skip_docker=bool(args.skip_docker),
+                outcome=outcome,
+            )
+        except Exception as exc:
+            record_crash(outcome, exc)
+
+    def _write() -> int:
+        revision = settings.deployed_main_sha or "not recorded (set ACC_DEPLOYED_MAIN_SHA)"
+        records = build_records(outcome, str(run_dir / "frappe_boundary.md"), revision)
+        agg_passed, agg_status = aggregate_status(records)
+        return write_driver_evidence(
+            run_dir=run_dir,
+            run_id=run_id,
+            title=f"Frappe boundary run {run_id}",
+            md_name="frappe_boundary.md",
+            json_name="frappe_boundary.records.json",
+            records=records,
+            extra_json={
+                "run_id": run_id,
+                "probe_host": outcome.probe_host,
+                "ingress_port": outcome.ingress_port,
+                "control_port": outcome.control_port,
+                "vantage": outcome.vantage,
+                "observed_vantage": outcome.observed_vantage,
+                "observed_local_addr": outcome.observed_local_addr,
+                "mcp_mode": outcome.mcp_mode,
+                "skip_docker": outcome.skip_docker,
+                "live_control_ok": outcome.live_control_ok,
+                "identity_no_proxy": outcome.identity_no_proxy,
+                "completed": outcome.completed,
+                "status": agg_status,
+                "checks": [c.__dict__ for c in outcome.checks],
+            },
+            settings=settings,
+            outcome=outcome,
+            passed=bool(outcome.passed and agg_passed),
+        )
+
+    return run_then_write(outcome, _run, _write)
 
 
 if __name__ == "__main__":

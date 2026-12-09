@@ -7,11 +7,12 @@ import json
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from acc_client import AcceptanceClient, new_key
+from acc_client import AcceptanceClient, ReadRefused, new_key
 from acc_config import (
     BASE_URL_VAR,
     ENV_FILE_VAR,
@@ -108,6 +109,7 @@ def book_slot_for_setup(
     )
     appointment_id = booked.data.get("appointment_id")
     event_id = booked.data.get("calendar_event_id")
+    outcome.note_created(appointment_id, event_id, slot_id)
     op_id = booked.operation_id
     ok = (
         booked.succeeded
@@ -122,6 +124,31 @@ def book_slot_for_setup(
     if not ok:
         return None
     return str(appointment_id), str(event_id), str(op_id)
+
+
+def record_crash(outcome: Outcome, exc: BaseException) -> None:
+    """Turn an escaped exception into a failed check. The exception message is never recorded:
+    it can echo a URL or a record name."""
+    outcome.crash = type(exc).__name__
+    detail = f"{outcome.crash} raised; message withheld from evidence"
+    if isinstance(exc, ReadRefused):
+        detail += f" (http={int(exc.http_status)})"
+    outcome.check("run completed without a read failure", False, detail)
+
+
+def run_then_write(outcome: Outcome, run: Callable[[], object], write: Callable[[], int]) -> int:
+    """Run the flow, then write its evidence bundle even if the run is interrupted."""
+    try:
+        run()
+    except BaseException as exc:
+        record_crash(outcome, exc)
+        try:
+            write()
+        except Exception as write_error:
+            # The run's own exception is the one to keep.
+            print(f"error: evidence write failed ({type(write_error).__name__})", file=sys.stderr)
+        raise
+    return write()
 
 
 def aggregate_status(records: Sequence[EvidenceRecord]) -> tuple[bool, str]:
@@ -161,6 +188,16 @@ def write_driver_evidence(
     passed: bool,
 ) -> int:
     """Validate records, write the leak-scanned evidence bundle, and return the exit code."""
+    if outcome.crash:
+        note = f"; exception={outcome.crash}; records created: " + (
+            ", ".join(outcome.created) or "none recorded"
+        )
+        records = [replace(r, actual=r.actual + note) for r in records]
+    extra_json = {
+        **extra_json,
+        "exception_type": outcome.crash,
+        "records_created": list(outcome.created),
+    }
     problems = validate_records(records)
     if problems:
         print("error: " + "; ".join(problems), file=sys.stderr)
@@ -205,6 +242,8 @@ __all__ = [
     "book_slot_for_setup",
     "load_driver_settings",
     "prepare_driver_run",
+    "record_crash",
+    "run_then_write",
     "scheduled_time_for_slot",
     "slot_id_for_local",
     "windows_overlap",
