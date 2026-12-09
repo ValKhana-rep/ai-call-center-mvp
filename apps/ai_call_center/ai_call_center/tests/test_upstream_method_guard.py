@@ -65,7 +65,7 @@ def _delete_permanently(doctype: str, name: str, **kwargs: Any) -> None:
 	flags: dict[str, Any] = {"ignore_permissions": True, "force": True, "delete_permanently": True, **kwargs}
 	frappe.delete_doc(doctype, name, **flags)
 	frappe.db.delete(
-		"Comment", {"comment_type": "Deleted", "reference_doctype": doctype, "subject": f"{doctype} {name}"}
+		"Comment", {"comment_type": "Deleted", "reference_doctype": doctype, "subject": f"{frappe._(doctype)} {name}"}
 	)
 
 
@@ -313,6 +313,9 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		doc = frappe.get_doc({"doctype": "CRM Deal", **({"status": status[0]} if status else {})}).insert(
 			ignore_permissions=True
 		)
+		# LIFO: this commit runs right after the delete below; later steps (residue.user, reissue_keys) commit the
+		# fixture, so without it Residue.cleanup's rollback would undo the delete and the row would survive.
+		self.addCleanup(frappe.db.commit)
 		self.addCleanup(
 			_delete_permanently,
 			"CRM Deal",
@@ -334,6 +337,9 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 				"type": "Incoming",
 			}
 		).insert(ignore_permissions=True)
+		# LIFO: this commit runs right after the delete below; later steps (residue.user, reissue_keys) commit the
+		# fixture, so without it Residue.cleanup's rollback would undo the delete and the row would survive.
+		self.addCleanup(frappe.db.commit)
 		self.addCleanup(
 			_delete_permanently,
 			"TP Call Log",
