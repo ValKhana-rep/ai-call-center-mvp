@@ -30,7 +30,8 @@ Per scrubbed proposal, in one savepoint (all of it rolls back together, includin
    * mismatch: the row already fails its integrity check. PII removal wins, so ``reason`` is still masked, but the
      stored ``action_hash`` is kept as it is: recomputing would paper over the tampering or corruption. The audit
      row carries ``result_code = hash_mismatch_preserved`` (outcome ``conflict``) instead of ``ok``, and
-     ``remaining()`` keeps reporting the row until someone adjudicates it. No value is written either way;
+     ``remaining()`` keeps reporting the row until someone adjudicates it (after investigation: recompute the hash, or
+   set it to a fixed void marker). No value is written either way;
 2. the linked request operation (``AI Management Proposal.request_operation``, written in the same transaction as
    the proposal) gets ``request_fingerprint`` recomputed over the masked payload exactly as ``request_action``
    builds it, but ONLY if it currently equals the fingerprint of the RAW payload (a deterministic link); otherwise
@@ -58,9 +59,18 @@ DEPLOY PROCEDURE (cutover):
 
        bench --site <site> execute ai_call_center.patches.v0_1.mask_proposal_reason_contacts.remaining
 
-   It prints and returns counts only. ``live`` and ``other`` must both be 0 (proposals whose reason would still
-   change; ``other`` = lapsed rows the patch failed on, e.g. a malformed ``args_json``) and ``hash_mismatch`` must be
-   adjudicated (rows whose stored hash fails verification, preserved on purpose).
+   It prints and returns counts only. AFTER migrate ``live``, ``other``, ``hash_mismatch`` and ``unlinked`` must ALL
+   be 0:
+
+   * ``live``: open proposals whose reason would still change (not yet lapsed);
+   * ``other``: lapsed rows the patch failed on or has not run on (e.g. a malformed ``args_json``);
+   * ``hash_mismatch``: rows whose stored hash fails verification (preserved on purpose);
+   * ``unlinked``: proposals whose linked request operation does not carry the fingerprint recomputed over the
+     CURRENT stored row (the patch never overwrites such a fingerprint, so it is still the raw-reason hash, or the
+     operation is gone). Includes rows the patch already scrubbed with ``operation: "unlinked"``.
+
+   Any expected nonzero count must be adjudicated (investigated and the decision recorded) before sign-off. BEFORE
+   migrate the same command must show ``open = 0`` (proposals in ``proposed``/``approved`` that have not lapsed).
 4. Otherwise re-run ``... mask_proposal_reason_contacts.execute`` once the live rows have lapsed (<= 15 minutes), then
    ``remaining`` again. ``execute`` is idempotent.
 
@@ -235,19 +245,40 @@ def execute() -> None:
 	)
 
 
-def remaining() -> dict[str, int]:
-	"""Read-only completion check (writes nothing, locks nothing). Returns and prints COUNTS only:
+def _linked(row) -> bool:
+	"""Does the linked request operation carry the fingerprint recomputed over the row AS STORED NOW?
+	Rows without a link, a missing operation or an unreadable ``args_json`` are not linked."""
+	if not row.request_operation:
+		return False
+	try:
+		current = frappe.db.get_value(OPERATION, row.request_operation, "request_fingerprint")
+		return bool(current) and current == _request_fingerprint(row, row.reason or "")
+	except Exception:
+		return False
 
+
+def remaining() -> dict[str, int]:
+	"""Read-only check (writes nothing, locks nothing). Returns and prints COUNTS only:
+
+	* ``open``: proposals in ``proposed``/``approved`` that have not lapsed (must be 0 BEFORE migrate);
 	* ``live``: open proposals whose reason would still change under ``mask_reason`` (not yet lapsed);
 	* ``other``: lapsed or terminal proposals whose reason would still change (the patch failed on them or has not
 	  run), including a row whose ``args_json`` cannot be read;
 	* ``hash_mismatch``: proposals whose stored ``action_hash`` does not verify (a preserved integrity failure; a row
-	  whose hash cannot be computed counts here too).
+	  whose hash cannot be computed counts here too);
+	* ``unlinked``: proposals whose linked ``request_operation`` fingerprint is not the one recomputed over the
+	  CURRENT stored row (including rows already scrubbed with ``operation: "unlinked"``, whose raw-reason
+	  fingerprint was deliberately left alone).
 
+	After migrate ``live``, ``other``, ``hash_mismatch`` and ``unlinked`` must be 0 or adjudicated.
 	Run ``bench --site <site> execute ai_call_center.patches.v0_1.mask_proposal_reason_contacts.remaining``."""
 	now = management._now()
-	result = {"live": 0, "other": 0, "hash_mismatch": 0}
-	for row in frappe.get_all(PROPOSAL, fields=FIELDS, filters={"reason": ["is", "set"]}):
+	result = {"open": 0, "live": 0, "other": 0, "hash_mismatch": 0, "unlinked": 0}
+	for row in frappe.get_all(PROPOSAL, fields=FIELDS):
+		if row.status in OPEN_STATUSES and not _lapsed(row, now):
+			result["open"] += 1
+		if not row.reason:
+			continue  # nothing to leak, nothing to scrub (the patch selects reasons that are set)
 		if management.mask_reason(row.reason) != row.reason:
 			result["live" if not _lapsed(row, now) else "other"] += 1
 		try:
@@ -255,8 +286,11 @@ def remaining() -> dict[str, int]:
 		except Exception:
 			intact = False
 		result["hash_mismatch"] += not intact
+		if row.request_operation and not _linked(row):
+			result["unlinked"] += 1
 	print(
 		"mask_proposal_reason_contacts remaining: "
-		f"live={result['live']} other={result['other']} hash_mismatch={result['hash_mismatch']}"
+		f"open={result['open']} live={result['live']} other={result['other']} "
+		f"hash_mismatch={result['hash_mismatch']} unlinked={result['unlinked']}"
 	)
 	return result

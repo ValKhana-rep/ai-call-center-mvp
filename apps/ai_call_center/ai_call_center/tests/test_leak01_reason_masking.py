@@ -45,6 +45,9 @@ class TestRedactContact(FrappeTestCase):
 			"call 5550199": "call [redacted:phone]",  # 7 digits: the lower bound
 			"call 123456789012345": "call [redacted:phone]",  # 15 digits
 			"call 1234567890123456": "call [redacted:phone]",  # 16 digits: no upper bound, fails closed
+			"call 876\u00a0555\u00a00199": "call [redacted:phone]",  # no-break space
+			"call 876\u202f555\u202f0199": "call [redacted:phone]",  # narrow no-break space
+			"call 876\u2013555\u20130199": "call [redacted:phone]",  # en dash
 			f"mail {EMAIL}": "mail [redacted:email]",
 			f"{EMAIL} / {PHONE}": "[redacted:email] / [redacted:phone]",
 		}
@@ -114,17 +117,26 @@ class TestRedactContact(FrappeTestCase):
 			"bad 2026-12-32": "bad [redacted:phone]",
 			"2026-12-018765550199": "[redacted:phone]",  # a date glued to a phone is not a standalone date
 			"876-555-2026-12-01": "[redacted:phone]",
+			# a date shape that is not a calendar date is no delimiter: the whole run is masked (Sol R2 blocker 1)
+			"bad 2026-02-29": "bad [redacted:phone]",  # 2026 is not a leap year
+			"bad 2026-04-31": "bad [redacted:phone]",  # April has 30 days
+			"leap 2024-02-29": "leap 2024-02-29",  # a real date: kept (control)
+			"0876-11-22 33 44": "[redacted:phone]",  # year outside 19xx/20xx: not a date, masked as a run
 		}
 		for text, expected in cases.items():
 			with self.subTest(text):
 				self.assertEqual(call_redaction.redact_contact(text)[0], expected)
 
-	def test_a_ticket_id_next_to_a_parenthesized_phone_survives_as_its_own_token(self) -> None:
+	def test_a_ticket_id_inside_a_run_of_seven_or_more_digits_is_masked_with_it(self) -> None:
+		"""No ticket exemption (Sol R2 blocker 1): over-redaction is accepted, a leak is not. A standalone ticket ID
+		(under 7 digits, no adjacent digits) still survives (``test_ticket_ids_short_numbers_...``)."""
 		cases = {
-			"HD Ticket 0032 (876) 555 0199": "HD Ticket 0032 [redacted:phone]",
-			"ticket 12345 (876) 555 0199 now": "ticket 12345 [redacted:phone] now",
-			"HD Ticket 0032 and 876 555 0199": "HD Ticket 0032 and [redacted:phone]",
-			"+1 (876) 555 0199": "[redacted:phone]",  # a country code is part of the phone, not a ticket
+			"call 5550 (199)": "call [redacted:phone])",  # 7 digits with a parenthesized tail; the closing paren is outside the run
+			"HD Ticket 0032 (876) 555 0199": "HD Ticket [redacted:phone]",
+			"ticket 12345 (876) 555 0199 now": "ticket [redacted:phone] now",
+			"HD Ticket 0032 and 876 555 0199": "HD Ticket 0032 and [redacted:phone]",  # words end a run
+			"HD Ticket 0032": "HD Ticket 0032",
+			"+1 (876) 555 0199": "[redacted:phone]",
 		}
 		for text, expected in cases.items():
 			with self.subTest(text):
@@ -610,9 +622,16 @@ class TestMaskPatch(ManagementTestCase):
 		self.assertEqual(found["other"] - base["other"], 1)
 		self.assertEqual(found["hash_mismatch"] - base["hash_mismatch"], 1)
 		self.assertEqual(
+			found["open"] - base["open"], 1
+		)  # the live proposed row (the lapsed ones are not open)
+		self.assertEqual(
+			found["unlinked"], base["unlinked"]
+		)  # every fixture's fingerprint matches its stored row
+		self.assertEqual(
 			out.getvalue().strip(),
 			"mask_proposal_reason_contacts remaining: "
-			f"live={found['live']} other={found['other']} hash_mismatch={found['hash_mismatch']}",
+			f"open={found['open']} live={found['live']} other={found['other']} "
+			f"hash_mismatch={found['hash_mismatch']} unlinked={found['unlinked']}",
 		)
 		self.assertNotIn(PHONE_LEAK, out.getvalue())
 		# read-only: nothing changed, nothing audited
@@ -627,6 +646,106 @@ class TestMaskPatch(ManagementTestCase):
 		self.assertEqual(after["other"], base["other"])
 		self.assertEqual(after["live"] - base["live"], 1)
 		self.assertEqual(after["hash_mismatch"] - base["hash_mismatch"], 1)
+		self.assertEqual(after["unlinked"], base["unlinked"])  # a replaced fingerprint matches the masked row
+		self.assertEqual(after["open"] - base["open"], 1)
+
+	def test_an_unresolved_linked_fingerprint_stays_visible_in_remaining_after_the_scrub(self) -> None:
+		"""Sol R2 blocker 2 / Opus #6: the patch never overwrites an unmatched fingerprint, and ``remaining()`` says so."""
+		self.requester_user = self.manager("requester").user
+		self.ticket_name = self.ticket()
+		base = patch.remaining()
+		legacy = self.legacy("expired", f"call {PHONE}", expires_in=-30)
+		odd = "v1:" + "0" * 64
+		frappe.db.set_value(OPERATION, legacy.operation, "request_fingerprint", odd, update_modified=False)
+		frappe.db.commit()
+		# before the scrub the row is both an unmasked reason and an unresolved link
+		before = patch.remaining()
+		self.assertEqual(before["other"] - base["other"], 1)
+		self.assertEqual(before["unlinked"] - base["unlinked"], 1)
+
+		patch.execute()
+
+		self.assertEqual(frappe.db.get_value(OPERATION, legacy.operation, "request_fingerprint"), odd)
+		self.assertEqual(json.loads(self.audit(legacy.name)[0].details)["operation"], "unlinked")
+		out = io.StringIO()
+		with redirect_stdout(out):
+			after = patch.remaining()
+		self.assertEqual(after["other"], base["other"])  # the reason is scrubbed ...
+		self.assertEqual(after["live"], base["live"])
+		self.assertEqual(
+			after["unlinked"] - base["unlinked"], 1
+		)  # ... but the unresolved link is still reported
+		self.assertEqual(
+			after["hash_mismatch"], base["hash_mismatch"]
+		)  # the proposal's own hash was recomputed
+		self.assertIn(f"unlinked={after['unlinked']}", out.getvalue())
+		self.assertNotIn(PHONE_LEAK, out.getvalue())
+		# a second scrub neither fixes nor hides it
+		patch.execute()
+		self.assertEqual(patch.remaining()["unlinked"] - base["unlinked"], 1)
+
+	def test_a_same_key_retry_of_a_matching_pre_upgrade_committed_request_replays_after_the_patch(
+		self,
+	) -> None:
+		"""Sol R2 blocker 2: a client retry of a pre-upgrade request (same key, same RAW reason). The request is
+		made through the real API, then its stored state is rewritten to what the old code left behind: raw reason,
+		raw action hash and a journal fingerprint over the RAW payload (identity key, session binding and stored
+		result stay exactly as the API wrote them). The retry runs the NEW code, which masks the reason before
+		fingerprinting: before the patch that is a 409, after it the rewritten fingerprint matches and it replays."""
+		requester = self.manager("requester")
+		assignee = self.agent()
+		ticket = self.ticket()
+		key = unique("key")
+		reason = f"call {PHONE}"
+		expected = self.version(ticket)
+		args = {"assignee": assignee}
+		first = self.request(requester, ticket, args=args, reason=reason, key=key, expected=expected)
+		self.assertEqual(first.status, 200, first.body)
+		proposal = first.message["data"]["proposal_id"]
+		row = self.proposal(proposal)
+		raw_payload = {
+			"action": "reassign_ticket",
+			"target_id": ticket,
+			"args": args,
+			"reason": reason,
+			"expected_version": row.expected_version,
+		}
+		raw_fingerprint = journal.request_fingerprint(management.KIND_REQUEST, (TICKET, ticket), raw_payload)
+		self.assertNotEqual(
+			frappe.db.get_value(OPERATION, row.request_operation, "request_fingerprint"), raw_fingerprint
+		)
+		# the pre-upgrade state: raw reason, raw hash, raw fingerprint, and a proposal that has lapsed
+		frappe.db.set_value(
+			PROPOSAL,
+			proposal,
+			{
+				"reason": reason,
+				"action_hash": management._row_action_hash(frappe._dict(row, reason=reason)),
+				"status": "expired",
+			},
+			update_modified=False,
+		)
+		frappe.db.set_value(
+			OPERATION, row.request_operation, "request_fingerprint", raw_fingerprint, update_modified=False
+		)
+		frappe.db.commit()
+
+		# control: the new code cannot match the raw fingerprint yet (it masks first), so the retry conflicts
+		blocked = self.request(requester, ticket, args=args, reason=reason, key=key, expected=expected)
+		self.assertEqual(blocked.status, 409, blocked.body)
+
+		patch.execute()
+		frappe.db.commit()  # the API runs on its own connection: make the patch visible to it
+		self.assertEqual(json.loads(self.audit(proposal)[0].details)["operation"], "replaced")
+		self.assertEqual(frappe.db.get_value(PROPOSAL, proposal, "reason"), "call [redacted:phone]")
+
+		retry = self.request(requester, ticket, args=args, reason=reason, key=key, expected=expected)
+		self.assertEqual(retry.status, 200, retry.body)
+		self.assertEqual(retry.message["operation_id"], first.message["operation_id"])
+		self.assertEqual(retry.message["data"]["proposal_id"], proposal)
+		self.assertTrue(
+			patch._linked(self.proposal(proposal))
+		)  # the link now matches the stored (masked) row
 
 	def _drop_error_logs(self, proposal: str) -> None:
 		frappe.db.rollback()
