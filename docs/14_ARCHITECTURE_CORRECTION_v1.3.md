@@ -16,7 +16,7 @@ repository or PR change had been made beyond putting PRs #8/#9/#10 on hold; per 
 ## 1. Revised architecture
 
 ```
- Customer (browser demo; PSTN later: Out of current scope (owner 2026-12-10); not implemented)          Manager / CEO / Supervisor
+ Customer (browser demo; PSTN: out of scope)  Manager / CEO / Supervisor
         │ WebRTC                                     │ Nod desktop app (one per person)
         ▼                                            ▼ MCP / HTTP tools, own Frappe API key
  LiveKit Cloud (Build tier)  ◄──►  agent/  LiveKit Agents worker (from agent-starter-python)
@@ -80,7 +80,7 @@ actual install, not assumed.
 | MIS dashboards | Report Builder, Query/Script reports, Dashboard Charts, Number Cards | config + 1–2 Script Reports |
 | DSS staffing suggestion | — | small deterministic Script Report |
 | Notifications / reminders | Frappe Notification, Auto Repeat, Assignment Rules | config; no real outbound (simulated) |
-| Voice pipeline, turn-taking, transfer | LiveKit Agents (+ WarmTransferTask, SIP REFER; SIP and call hold: Out of current scope (owner 2026-12-10); not implemented) | agent from starter |
+| Voice pipeline, turn-taking, transfer | LiveKit Agents. Current transfer path: custom browser staff handoff (`agent/src/receptionist/handoff.py`, `ConversationHold`). Out of current scope (owner 2026-12-10), not implemented: SDK WarmTransferTask, SIP REFER, SIP and call hold | agent from starter |
 | LLM inference | OpenRouter (free models with tool support) | provider config |
 | Cross-system automation, specialised agents | n8n (ERPNext node, Webhook, AI Agent, MCP) | a few workflows |
 | Manager assistant | Nod (MCP/HTTP tools, OpenRouter) | per-manager install + tool config |

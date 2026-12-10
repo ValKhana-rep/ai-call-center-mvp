@@ -1,6 +1,6 @@
 # LiveKit Stack Research (Fact-Only)
 
-> Scope note (owner 2026-12-10): SIP inbound, outbound calling, call hold (WarmTransferTask, cold/warm transfer) and PSTN are out of current scope (owner 2026-12-10); not implemented. Section 5 is kept as fact-only research.
+> Scope note (owner 2026-12-10): SIP inbound, outbound calling, SIP-based cold/warm transfer (WarmTransferTask), call hold and PSTN are out of current scope; not implemented. The browser staff handoff in `agent/` is separate and implemented. Section 5 is kept as fact-only research.
 
 ## 1. Stable Releases & Licenses
 | Component | Stable Release (>=2 wks old) | Release Date | Latest / Note | License (SPDX) | Source |
