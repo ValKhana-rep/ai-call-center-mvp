@@ -66,15 +66,18 @@ def test_no_pilot_target_is_approve_or_execute() -> None:
 
 
 def test_the_pilot_agent_targets_are_the_flow_targets_and_every_report() -> None:
-    """T10: the three ``FLOW_TARGETS`` and the three ACC reports."""
+    """T10: the four ``FLOW_TARGETS`` and the three ACC reports."""
     spec = policy.PILOT_AGENTS[AGENT]
-    assert spec["targets"] == frozenset({policy.QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION})
+    assert spec["targets"] == frozenset(
+        {policy.QUERY_REPORT, TICKET_DETAIL, policy.TICKET_CONTEXT, REQUEST_ACTION}
+    )
     assert spec["reports"] == frozenset({TEAM_QUEUE, policy.OPERATIONS_KPIS, policy.STAFFING})
     assert policy.TEAM_QUEUE == TEAM_QUEUE
 
 
 def test_the_policy_constants_equal_the_acc_names() -> None:
     assert policy.TICKET_DETAIL == TICKET_DETAIL
+    assert policy.TICKET_CONTEXT == "ai_call_center.api.management_read.ticket_context"
     assert policy.REQUEST_ACTION == REQUEST_ACTION
     for name in ("SUPERVISOR_AGENT", "MIS_AGENT"):  # there is one agent only
         assert not hasattr(policy, name), name

@@ -74,6 +74,7 @@ class FakeSite:
 		self.links: list[dict[str, Any]] = []
 		self.appointments: list[dict[str, Any]] = []
 		self.spy: list[tuple[str, str, Any]] = []
+		self.row_reads: list[tuple[str, str]] = []  # reads of several fields of one record (the anchor's own row, step 3)
 
 	def put(self, doctype: str, name: str, **fields: Any) -> None:
 		self.rows.setdefault(doctype, {})[name] = dict(fields)
@@ -88,6 +89,7 @@ class FakeSite:
 		self.spy.append(("get_value", doctype, name))
 		row = self.rows.get(doctype, {}).get(name)
 		if isinstance(fieldname, list):
+			self.row_reads.append((doctype, name))
 			if row is None:
 				return None
 			return SimpleNamespace(**{field: row.get(field) for field in fieldname})
@@ -293,7 +295,7 @@ class TestTicketContextRead(_ContextCase):
 		starts = data["next_appointment"]["starts_at"]
 		# CTX-09: the soonest booking of ERP-X, never the equal-text customer's; minute precision.
 		self.assertEqual(
-			starts, add_to_date(self.now, days=2, hours=1).strftime("%Y-%m-%dT%H:%M") + starts[-6:]
+			starts, add_to_date(self.now, days=2, hours=1, seconds=30).strftime("%Y-%m-%dT%H:%M") + starts[-6:]
 		)
 		self.assertEqual(data["next_appointment"]["service_code"], "consultation")
 		self.assertNotIn("appointment_id", str(data))
@@ -467,7 +469,8 @@ class TestScopeComposition(_ContextCase):
 		with self.assertRaises(NotFound) as cm:
 			self._read()
 		self.assertEqual(cm.exception.reason, "not_found")
-		self.assertEqual([e for e in self.site.reads_of(TICKET) if e[0] == "get_value"], [])
+		# the scope check may read the ticket's team (``ticket_in_nod_scope``), but never the anchor's row (step 3)
+		self.assertEqual(self.site.row_reads, [])
 		self.assertEqual(self.site.reads_of(booking.APPOINTMENT), [])
 
 	def test_a_supervisor_of_the_ticket_team_with_unrestricted_read_is_served(self) -> None:
@@ -492,6 +495,8 @@ class TestScopeComposition(_ContextCase):
 	def test_team_membership_revoked_between_two_calls_gets_not_found(self) -> None:
 		# CTX-05: the first call is served; once the team is revoked the second call gets not_found.
 		self.assertTrue(self._read()["customer_on_file"])
+		self.site.row_reads.clear()  # the first call read the anchor's row; the second must not
+		self.site.spy.clear()
 		self.teams = []
 		self._assert_not_found_with_no_context_read()
 
@@ -501,12 +506,23 @@ class TestScopeComposition(_ContextCase):
 		self._assert_not_found_with_no_context_read()
 
 	def test_a_manager_only_owner_is_refused_at_the_gate_with_role_missing(self) -> None:
-		# CTX-06 (gate): the role check refuses a manager-only principal before the body runs.
-		spec = next(s for s in boundary.REGISTRY.values() if s.name.endswith(".ticket_context"))
+		# CTX-06 (gate): the Flow target row is the supervisor row (the method itself admits both Nod roles, so that a manager
+		# reaches the body and gets not_found); a manager-only principal is refused role_missing before the body runs.
+		from ai_call_center import flow_guard
+
+		target = "ai_call_center.api.management_read.ticket_context"
+		spec = boundary.REGISTRY[frappe.get_attr(target)]
+		row = flow_guard.FLOW_TARGETS[target]
+		self.assertEqual(row.roles, (SUPERVISOR_ROLE,))
 		with patch.object(boundary, "_user_state", return_value=(True, {MANAGER_ROLE})):
-			with self.assertRaises(Forbidden) as cm:
-				boundary.authorize("manager@example.invalid", spec)
-		self.assertEqual(cm.exception.reason, "role_missing")
+			refusal = nod_mcp.target_refusal(row, spec, "manager@example.invalid", {"ticket_id": TICKET_ID})
+		self.assertIsInstance(refusal, nod_mcp.TargetRefusal)
+		self.assertEqual(refusal.reason, "role_missing")
+		with patch.object(boundary, "_user_state", return_value=(True, {SUPERVISOR_ROLE})):
+			self.assertEqual(
+				nod_mcp.target_refusal(row, spec, "supervisor@example.invalid", {"ticket_id": TICKET_ID})[0],
+				SUPERVISOR_ROLE,
+			)
 
 	def test_a_supervisor_native_appointment_contact_and_event_queries_return_nothing(self) -> None:
 		# CTX-08 / FA-21: the native permission query condition is 1=0 for a Nod-only principal, for every booking doctype.

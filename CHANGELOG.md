@@ -24,16 +24,22 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(flow): Flow parity commit 1 (transport, turn guards and verified context; replaces Nod)
+
+- Integration of commit 0 (characterization), part A (T1-T17), part B (T18-T20) and the `ticket_context` commit on `main` at `391f9cc` (which includes #55). `ticket_context` is a Flow-only target of `flow_guard.FLOW_TARGETS` (not in `nod_mcp.TARGETS`) and of the pilot policy; the pilot agent's instructions describe it; the own-scope name refusal and `ticket_context` share `flow_verified` (NAME-17, both halves tested).
+- Method ruling (orchestrator): `set_prefs`, `delete_session`, `cleanup_attachments` and `unshare_session` are admitted on a pilot session; `set_general_access` is refused `flow_turn_method_refused` (widening a session is out of pilot scope).
+- Masker (Opus review of PR #55, N-7): `redact_contact_strict` also masks the spans LEAK-01 finds in the raw text, so it is never weaker than LEAK-01 on what the caller sent; property test with zero-width spaces, soft hyphens and fullwidth dashes.
+- Tests: NAME-11 with T12 (admission, then the shared-session rule, before T18 and T19), NAME-17 against `ticket_context`, NAME-12 and the turn-guard part of EGR-03 with an in-process stub provider, the method ruling at table and guard level. `ci/frappe_shards.json` takes the measured module means of PR #67 (four shards, unchanged) and prices the new modules; `ci/frappe_min_tests.txt` is the shard sum.
+
 ## Unreleased: feat(flow): parity commit 1, part A (transport and tool policy)
 
 - Flow `call_api` can reach `ticket_detail` and `request_action` (T1 to T17 of the Flow parity design). `flow_guard.gate` mints one single-use, principal- and argument-bound `flow` authorization (`boundary._use_flow_authorization`, `_bind_flow_arguments`, `flow_args_fp`) after Nod's principal and target rules (shared helpers in `nod_mcp`; the MCP behaviour is unchanged); `execute_action` and `approve_action` stay unreachable with both execute flags on or off. Journal key, audit rows (one correlation id per request, no fingerprint or marks), `ticket_detail` subject withheld over Flow, the code-only `method_error` and `flow_call_not_completed`, the published result shapes (`flow_result_shape`, `flow_transport.py`), admission with Nod's principal rules, shared-session turn refusal, and owner-only read of a pilot agent's Flow Session and Flow Run (with DocShare refused at creation).
-- `ticket_context` and the read audit join with parity commit 2; the turn-method table and the name rules are commit 1b.
 
 ## Unreleased: feat(flow): Flow parity commit 1, part B (turn method table, contact and name refusal)
 
 - T20 (`flow_turn`, new, pure): the Flow turn guard (`refuse_flow_session_turn`) holds one closed per-method table for every whitelisted method of `frappe/flow/api/api.py` at the pinned Frappe commit (30 methods, with their parameter lists). On a pilot session `run` needs a string `message` and readable `attachments` (any attachment is `flow_turn_attachment_refused`), `resume` needs an `answers` object (depth 8, 64 KiB, every string key and value a typed-text leaf), `compact` is admitted only on a verified pilot session with no content field, `screen_result` and a non-empty `submit_feedback` comment are `flow_turn_method_refused`, `set_model` and `create_session(model=...)` refuse any model but the pinned one, and an unlisted or ambiguous method is `flow_turn_unreadable`. Names-only audit, no Flow dispatch.
 - T18: contact data (phone, e-mail, long digit run) in any typed-text leaf is `flow_turn_contact_refused` (the strict masker's replacement count). T19 (`flow_names`, `flow_mask.NameMatcher`): a typed turn that names the verified customer or verified contact of one of the caller's authorized open tickets is `flow_turn_name_refused`; the set uses `flow_verified.verified_customer` / `verified_contact` unchanged over six batched queries, fails closed above 2,000 customers or on any error, and is never cached, logged or audited.
-- Tests: TURN-01, TURN-01b..d, TURN-02 (with the static pin to the pinned Flow API), NAME-01..11 and NAME-13..17 in `test_flow_turn_guard`; the TURN-00 probe now covers every declared field of the table; root tests `test_flow_turn_table` and `test_flow_name_matcher`. `ci/frappe_min_tests.txt` 1414 -> 1463.
+- Tests: TURN-01, TURN-01b..d, TURN-02 (with the static pin to the pinned Flow API), NAME-01..11 and NAME-13..17 in `test_flow_turn_guard`; the TURN-00 probe now covers every declared field of the table; root tests `test_flow_turn_table` and `test_flow_name_matcher`.
 
 ## Unreleased: feat(flow): PR #52 one management assistant on OpenRouter (fix rounds 1-4)
 

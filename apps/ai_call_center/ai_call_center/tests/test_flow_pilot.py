@@ -227,7 +227,9 @@ class TestPilotNamesAndConfigStatic(FrappeTestCase):
 		self.assertIn("AI Team Queue", spec["instructions"])
 		self.assertIn("ticket detail", spec["description"])
 		self.assertIn("propose action", spec["description"])
-		self.assertIn("customer and booking reads arrive in the Flow parity PR", spec["description"])
+		self.assertIn("customer and booking context run on the Flow parity transport", " ".join(spec["description"].split()))
+		self.assertIn("ticket_context", spec["instructions"])
+		self.assertNotIn("You cannot read customer or booking records", spec["instructions"])
 		for text in (spec["description"], spec["instructions"]):
 			self.assertNotIn("aggregate-only", text)
 			self.assertNotIn("reports-only", text)
@@ -373,10 +375,11 @@ class TestPilotGateWiring(_Audited):
 		self.assertEqual(world.audit.call_args.kwargs["details"]["tool"], "call_api")
 
 	def test_the_gate_applies_nods_role_rows_to_ticket_level_tools_in_ask(self) -> None:
-		"""T5/T10: ``ticket_detail`` and ``request_action`` are Flow targets with Nod's rows (supervisor only). A manager-only
-		owner is refused ``role_missing`` even in Ask; ``approve_action`` and ``execute_action`` stay outside the set."""
+		"""T5/T10: ``ticket_detail``, ``ticket_context`` and ``request_action`` are Flow targets with the supervisor row. A
+		manager-only owner is refused ``role_missing`` even in Ask; ``approve_action`` and ``execute_action`` stay outside."""
 		for method, args in (
 			(nod_mcp.TICKET_DETAIL, {"ticket_id": "0001"}),
+			(flow_pilot_policy.TICKET_CONTEXT, {"ticket_id": "0001"}),
 			(nod_mcp.REQUEST_ACTION, {"action": "request_callback", "idempotency_key": "k-1"}),
 		):
 			with _pilot_world() as world, self.assertRaises(flow_guard.FlowToolRefused) as raised:

@@ -11,12 +11,20 @@ SEC-26, SEC-27, SEC-29, SEC-30, SEC-33, SEC-34, SEC-35, SEC-36, SEC-37, SEC-38, 
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 import frappe
 
-from ai_call_center import boundary, flow_guard, flow_pilot_policy, flow_transport, management, nod_mcp
+from ai_call_center import (
+	boundary,
+	flow_guard,
+	flow_pilot_policy,
+	flow_transport,
+	flow_turn,
+	management,
+	nod_mcp,
+)
 from ai_call_center.tests.test_flow_guard import (
 	AGENT,
 	APPROVE_ACTION,
@@ -27,6 +35,7 @@ from ai_call_center.tests.test_flow_guard import (
 	QUERY_REPORT,
 	REQUEST_ACTION,
 	SUPERVISOR,
+	TICKET_CONTEXT,
 	TICKET_DETAIL,
 	_Audited,
 	flow_origin,
@@ -93,13 +102,20 @@ class GateCase(_Audited):
 
 
 class TestTargetTable(GateCase):
-	"""T2: the Flow target table is Nod's rows for exactly the three methods, and execute/approve are not in it."""
+	"""T2: the Flow target table is Nod's rows for three methods plus the Flow-only ``ticket_context``; execute/approve are
+	not in it."""
 
-	def test_the_table_is_exactly_the_runner_ticket_detail_and_request_action(self) -> None:
-		self.assertEqual(set(flow_guard.FLOW_TARGETS), {QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION})
+	def test_the_table_is_exactly_the_runner_ticket_detail_ticket_context_and_request_action(self) -> None:
+		self.assertEqual(
+			set(flow_guard.FLOW_TARGETS), {QUERY_REPORT, TICKET_DETAIL, TICKET_CONTEXT, REQUEST_ACTION}
+		)
 		for target, row in flow_guard.FLOW_TARGETS.items():
 			with self.subTest(target=target):
-				self.assertEqual(row, nod_mcp.TARGETS[target])  # the same row, so the two cannot drift
+				if target == TICKET_CONTEXT:
+					self.assertNotIn(target, nod_mcp.TARGETS)  # SEC-40 / FA-23
+					self.assertEqual(row, nod_mcp.TARGETS[TICKET_DETAIL])
+				else:
+					self.assertEqual(row, nod_mcp.TARGETS[target])  # the same row, so the two cannot drift
 		self.assertNotIn(EXECUTE_ACTION, flow_guard.FLOW_TARGETS)
 		self.assertNotIn(APPROVE_ACTION, flow_guard.FLOW_TARGETS)
 		self.assertEqual(flow_guard.FLOW_ACC_TARGETS, frozenset(flow_guard.FLOW_TARGETS))
@@ -151,6 +167,23 @@ class TestMintedAuthorization(GateCase):
 		self.assertEqual(req.extra["args_fp"], boundary.flow_args_fp({"ticket_id": "0001"}))
 		self.assertEqual(req.correlation_id, flow_guard.flow_correlation_id())
 		self.log_action.assert_not_called()
+
+	def test_ticket_context_mints_one_bound_authorization_and_needs_the_supervisor_role(self) -> None:
+		"""T2, T5: ``ticket_context`` is an unkeyed supervisor read, minted exactly like ``ticket_detail``; a manager-only
+		owner is refused ``role_missing``; an argument outside its one field is refused before any lookup."""
+		self.call_api(TICKET_CONTEXT, {"ticket_id": "0001"}, mode="execute")
+		req = self.minted()
+		self.assertEqual((req.route, req.method, req.role), ("flow", TICKET_CONTEXT, SUPERVISOR))
+		self.assertTrue(req.authorized)
+		self.assertIs(req.spec, boundary.REGISTRY[frappe.get_attr(TICKET_CONTEXT)])
+		self.assertIsNone(req.idempotency_key)
+		self.assertEqual(req.extra["args_fp"], boundary.flow_args_fp({"ticket_id": "0001"}))
+		for inner in ({"ticket_id": "0001", "customer": "C"}, {"ticket_id": "0001", "idempotency_key": KEY}):
+			self.refused("flow_arguments_invalid", "call_api", {"method": TICKET_CONTEXT, "args": inner})
+		self.roles = [MANAGER]
+		self.refused(
+			"role_missing", "call_api", {"method": TICKET_CONTEXT, "args": {"ticket_id": "0001"}}, mode="execute"
+		)
 
 	def test_request_action_in_execute_mode_mints_with_the_validated_key(self) -> None:
 		inner = {**PROPOSAL, "idempotency_key": KEY}
@@ -472,10 +505,17 @@ class TestSharedSessionTurn(GateCase):
 		turn_state.start()
 		self.addCleanup(turn_state.stop)
 
-	def turn(self, caller: str, method: str = "run") -> None:
+	# A body each turn method's table row reads (parity part B), so that T12 is the only rule in play for the owner.
+	OWNER_BODIES: ClassVar[dict[str, dict[str, Any]]] = {
+		"run": {"message": "show the queue"},
+		"resume": {"answers": {"call-1": "Approve"}},
+		"compact": {},
+	}
+
+	def turn(self, caller: str, method: str = "run", body: dict[str, Any] | None = None) -> None:
 		with (
 			patch.dict(frappe.local.session, {"user": caller}),
-			request_at(f"/api/method/frappe.flow.api.api.{method}", {"session": "FS-OLD"}),
+			request_at(f"/api/method/frappe.flow.api.api.{method}", {"session": "FS-OLD", **(body or {})}),
 		):
 			flow_guard.gate()
 
@@ -497,10 +537,17 @@ class TestSharedSessionTurn(GateCase):
 		self.assertFalse(flow_guard.shared_session_refusal(OWNER, self.CALLER, None))
 
 	def test_the_owner_itself_is_not_refused_by_this_rule(self) -> None:
-		for method in sorted(flow_guard.FLOW_TURN_METHODS):
-			with self.subTest(method=method):
-				self.turn(OWNER, method)
-		self.log_action.assert_not_called()
+		"""The owner's own turn is not a shared turn. The method table and the name refusal (part B, tested in
+		``test_flow_turn_guard``) are isolated here: the bodies are ones the table reads and no name is typed."""
+		with patch.object(flow_guard.flow_names, "name_refusal", return_value=None):
+			for method, body in self.OWNER_BODIES.items():
+				with self.subTest(method=method):
+					self.turn(OWNER, method, body)
+			self.log_action.assert_not_called()
+			# ``screen_result`` is refused by the table for everyone, and never as a shared session
+			with self.assertRaises(flow_guard.FlowSessionRefused) as caught:
+				self.turn(OWNER, "screen_result", {"token": "t", "screen": {"rows": [1]}})
+			self.assertEqual(caught.exception.reason, flow_turn.METHOD_REFUSED)
 
 
 class TestPilotSessionReadControl(GateCase):

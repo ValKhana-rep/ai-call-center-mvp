@@ -32,6 +32,7 @@ ERROR_RESULT_SHAPE = "flow_result_shape"
 _PARSE_ERRORS = (ValueError, RecursionError)
 
 TICKET_DETAIL = "ai_call_center.api.management_read.ticket_detail"
+TICKET_CONTEXT = "ai_call_center.api.management_read.ticket_context"
 REQUEST_ACTION = "ai_call_center.api.management.request_action"
 QUERY_REPORT = "frappe.desk.query_report.run"
 
@@ -85,7 +86,7 @@ FLOW_RESULT_FIELDS: dict[str, frozenset[str]] = {
 		}
 	),
 	REQUEST_ACTION: frozenset({"proposal_id", "status", "summary", "expires_at"}),
-	"ai_call_center.api.management_read.ticket_context": frozenset(
+	TICKET_CONTEXT: frozenset(
 		{
 			"ticket_id",
 			"customer_on_file",
@@ -98,7 +99,7 @@ FLOW_RESULT_FIELDS: dict[str, frozenset[str]] = {
 }
 # The nested field set of a result key whose value is itself an object (``None`` is always allowed for it).
 FLOW_NESTED_FIELDS: dict[tuple[str, str], frozenset[str]] = {
-	("ai_call_center.api.management_read.ticket_context", "next_appointment"): NEXT_APPOINTMENT_FIELDS,
+	(TICKET_CONTEXT, "next_appointment"): NEXT_APPOINTMENT_FIELDS,
 }
 # The keys of the boundary envelope an ACC method returns (``boundary.ai_method``): ``data`` is the producer's fields.
 ENVELOPE_KEYS = frozenset({"status", "correlation_id", "operation_id", "data"})

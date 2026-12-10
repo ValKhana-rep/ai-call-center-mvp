@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import frappe
 
-from ai_call_center import boundary, flow_guard, flow_mask, flow_transport, journal
+from ai_call_center import boundary, flow_context, flow_guard, flow_mask, flow_transport, journal
 from ai_call_center.ai_call_center.report.ai_operations_kpis import ai_operations_kpis
 from ai_call_center.ai_call_center.report.ai_staffing_suggestion import ai_staffing_suggestion
 from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
@@ -32,6 +32,7 @@ KEY = "flow-key-0001-aaaaaaaa"
 TICKET_DETAIL = "ai_call_center.api.management_read.ticket_detail"
 REQUEST_ACTION = "ai_call_center.api.management.request_action"
 QUERY_REPORT = flow_transport.QUERY_REPORT
+TICKET_CONTEXT = flow_transport.TICKET_CONTEXT
 
 
 class FlowBoundaryCase(BoundaryTestCase):
@@ -377,6 +378,16 @@ TICKET_DATA = {
 	"version": "2026-12-10 10:00:00",
 }
 PROPOSAL_DATA = dict.fromkeys(flow_transport.FLOW_RESULT_FIELDS[REQUEST_ACTION], "x")
+# A served ``ticket_context`` (FA-16, FA-17): values the masker leaves alone, so a passing result compares equal.
+CONTEXT_DATA: dict[str, Any] = {
+	"ticket_id": "0001",
+	"customer_on_file": True,
+	"contact_preference": "Phone",
+	"last_ticket_activity_on": "2026-12-09",
+	"next_appointment": {"starts_at": "2026-12-12T10:30+00:00", "service_code": "consultation"},
+	"as_of": "2026-12-10T10:30:45+00:00",
+}
+WITHHELD_CONTEXT_DATA = flow_context.withheld("0001", "2026-12-10T10:30:45+00:00")
 QUEUE_REPORT = {
 	"columns": [{"fieldname": "ticket", "label": "Ticket"}, {"fieldname": "status", "label": "Status"}],
 	"result": [{"ticket": "0001", "status": "Open"}],
@@ -428,6 +439,35 @@ class TestResultShapeOnTheCallback(BoundaryTestCase):
 		):
 			with self.subTest(label=label):
 				self.assert_shape_error(self.ticket_call(data))  # an absent mode is Flow's execute
+
+	def context_call(self, data: dict[str, Any], **extra: Any) -> FakeResponse:
+		args = {"method": TICKET_CONTEXT, "args": {"ticket_id": "0001"}}
+		return self.serve("call_api", args, wire(call_api_result(data)), **extra)
+
+	def test_a_published_ticket_context_passes_served_and_withheld(self) -> None:
+		"""FA-16, FA-17: the (b) + (B1) key set, nested ``next_appointment`` included, leaves unchanged by masking; the
+		withheld shape (every field present, no context) is a published shape too."""
+		for label, data in (("served", CONTEXT_DATA), ("withheld", WITHHELD_CONTEXT_DATA)):
+			with self.subTest(label=label):
+				parsed = json.loads(self.context_call(data, mode="execute").data)
+				self.assertFalse(parsed["message"]["is_error"])
+				self.assertEqual(json.loads(parsed["message"]["content"])["result"]["data"], data)
+
+	def test_a_ticket_context_with_another_shape_is_replaced_by_the_error_body(self) -> None:
+		"""CTX-11, EGR-06: a producer that adds a list, a presence flag, a name or a nested key (or drops one) gets
+		``flow_result_shape`` with no field value."""
+		appointment = CONTEXT_DATA["next_appointment"]
+		for label, data in (
+			("open_tickets", {**CONTEXT_DATA, "open_tickets": []}),
+			("presence flag", {**CONTEXT_DATA, "has_upcoming_appointment": True}),
+			("customer name", {**CONTEXT_DATA, "customer_name": "x"}),
+			("missing", {k: v for k, v in CONTEXT_DATA.items() if k != "as_of"}),
+			("nested extra", {**CONTEXT_DATA, "next_appointment": {**appointment, "appointment_id": "A-1"}}),
+			("nested missing", {**CONTEXT_DATA, "next_appointment": {"starts_at": "x"}}),
+			("nested wrong type", {**CONTEXT_DATA, "next_appointment": ["x"]}),
+		):
+			with self.subTest(label=label):
+				self.assert_shape_error(self.context_call(data, mode="execute"))
 
 	def test_a_confirm_prompt_is_not_a_tool_result(self) -> None:
 		response = self.ticket_call({"anything": 1}, mode="confirm")
@@ -505,6 +545,17 @@ class TestPublishedFieldSets(BoundaryTestCase):
 		returned = {"team" if name == "agent_group" else name for name in management_read.DETAIL_FIELDS}
 		returned |= {"ticket_id", "assigned_to", "created", "version", "as_of"}
 		self.assertEqual(returned, set(flow_transport.FLOW_RESULT_FIELDS[TICKET_DETAIL]))
+
+	def test_ticket_context_publishes_exactly_the_producers_fixed_key_set(self) -> None:
+		"""FA-16: the published set (T17) is the (b) + (B1) set of ``flow_context``, nested keys included, and the withheld
+		shape has the same keys."""
+		self.assertEqual(set(flow_transport.FLOW_RESULT_FIELDS[TICKET_CONTEXT]), set(flow_context.KEYS))
+		self.assertEqual(
+			flow_transport.FLOW_NESTED_FIELDS[(TICKET_CONTEXT, "next_appointment")],
+			frozenset(flow_context.NEXT_APPOINTMENT_KEYS),
+		)
+		self.assertEqual(set(flow_context.withheld("1", "x")), set(flow_context.KEYS))
+		self.assertEqual(set(CONTEXT_DATA), set(flow_context.KEYS))
 
 	def test_the_report_columns_are_the_published_set(self) -> None:
 		for report, names in (

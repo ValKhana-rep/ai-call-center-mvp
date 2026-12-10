@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from typing import Any
+from typing import Any, ClassVar
 
 import frappe
 from frappe.app import init_request, make_form_dict
@@ -158,7 +158,7 @@ class TestTurn00ExposureOfTurnArguments(FrappeTestCase):
 class TestTurn00EveryDeclaredField(FrappeTestCase):
 	"""R35-11: for each method in the T20 table, the guard can read exactly the declared input fields."""
 
-	OVERRIDES: dict[str, Any] = {
+	OVERRIDES: ClassVar[dict[str, Any]] = {
 		"attachments": ATTACHMENTS,
 		"answers": ANSWERS,
 		"approval_seq": 2,

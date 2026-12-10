@@ -36,9 +36,9 @@ There is one agent and no agent-to-agent routing. Ask-only is not stored on the 
 field). It is enforced at the gate by :mod:`ai_call_center.flow_pilot_policy`. The fixed tool set, the roles and the
 reports (the team queue and the two MIS reports) are enforced there too (C14).
 
-**Pilot: temporary restrictions** — ticket detail, propose action, customer and booking reads arrive in the Flow parity
-PR; Nod remains until replacement acceptance. This agent is not a Nod replacement yet, and reports-only is not the end
-state (owner directive 2026-12-10).
+**Pilot: temporary restrictions** — the Flow parity PR adds ticket detail, propose action and the customer and booking
+context (``ticket_context``) to the three reports; the pilot stays synthetic-data only and Nod remains until replacement
+acceptance. Reports-only was never the end state (owner directive 2026-12-10).
 """
 
 from __future__ import annotations
@@ -71,8 +71,8 @@ AGENTS: dict[str, dict[str, Any]] = {
 		"roles": flow_pilot_policy.PILOT_AGENTS[flow_pilot_policy.MANAGEMENT_AGENT]["roles"],
 		"description": (
 			"Pilot (Council D2): management assistant for operations management. Pilot: temporary restrictions - "
-			"ticket detail, propose action, customer and booking reads arrive in the Flow parity PR; Nod remains "
-			"until replacement acceptance."
+			"synthetic data only; ticket detail, propose action and customer and booking context run on the Flow "
+			"parity transport; Nod remains until replacement acceptance."
 		),
 		"instructions": (
 			"You answer questions for operations management with three reports: AI Team Queue (the open tickets "
@@ -82,9 +82,11 @@ AGENTS: dict[str, dict[str, Any]] = {
 			"customer callback (ai_call_center.api.management.request_action, with an idempotency_key of your "
 			"own, the ticket's version as expected_version and a reason without phone numbers or e-mail "
 			"addresses). A proposal only asks a manager to decide: you cannot approve or execute anything. "
-			"Pilot: temporary restrictions. You cannot read customer or booking records; those arrive in the Flow "
-			"parity PR and Nod remains until then. Say so when a question needs them. Refer to tickets by id, "
-			"never by customer name."
+			"For one ticket you may also read its customer and booking context "
+			"(ai_call_center.api.management_read.ticket_context, argument ticket_id): whether a customer is on file, "
+			"the contact preference, the last ticket activity date and the next appointment, and nothing else. "
+			"Pilot: temporary restrictions. Typed contact details and customer names are refused before they reach "
+			"you, and Nod remains until replacement acceptance. Refer to tickets by id, never by customer name."
 		),
 	},
 }

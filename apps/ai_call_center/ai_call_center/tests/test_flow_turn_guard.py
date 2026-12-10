@@ -2,8 +2,9 @@
 
 FLOW-PARITY-DESIGN Revision 3.5: T18 (contact data and attachments in typed text), T19 (the caller's own customer and contact
 names), T20 (the fixed per-method table, ``flow_turn``) and the tests TURN-01, TURN-01b..d, TURN-02 and NAME-01..07,
-NAME-09..11, NAME-13..17. NAME-08 (the pure matcher) is a root test (``tests/test_flow_name_matcher.py``); NAME-12 needs a
-synthetic site and the stub provider.
+NAME-09..11, NAME-13..17, and (integrated commit) NAME-11 with T12, NAME-17 against ``ticket_context``, NAME-12 and the turn-guard part
+of EGR-03 with an in-process stub provider. NAME-08 (the pure matcher) is a root test (``tests/test_flow_name_matcher.py``). The
+synthetic-site runs of NAME-12 and EGR-03 through the real Flow daemon stay cutover gates.
 
 Every request is built the way Frappe builds it: a werkzeug request (a JSON body, or a form-encoded one) goes through
 Frappe's own ``make_form_dict``, then ``flow_guard.gate()`` (the ``auth_hooks`` entry) runs, and only if it does not refuse
@@ -18,16 +19,19 @@ import inspect
 import json
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.app import make_form_dict
 from frappe.tests.utils import FrappeTestCase
+from frappe.utils import now_datetime
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request
 
 from ai_call_center import (
+	booking,
 	boundary,
 	flow_guard,
 	flow_mask,
@@ -37,6 +41,7 @@ from ai_call_center import (
 	flow_turn,
 	flow_verified,
 	nod_access,
+	nod_read_audit,
 )
 from ai_call_center.api import management_read
 from ai_call_center.tests.test_flow_guard import request_at
@@ -106,6 +111,14 @@ class _TurnCase(FrappeTestCase):
 		stack.enter_context(patch.object(flow_guard, "_session", side_effect=lookup))
 		stack.enter_context(patch.object(frappe, "get_roles", side_effect=lambda u: self.roles.get(u, [])))
 		stack.enter_context(patch.object(flow_guard, "_agent_violations", return_value=[]))
+		# T11: admission runs Nod's principal rules, which read the enabled flag. The synthetic owners are not User rows, so the
+		# account state is the (patched) roles of an enabled account (as in ``test_flow_guard._Audited``).
+		stack.enter_context(
+			patch.object(
+				boundary, "_user_state", side_effect=lambda user, fresh=False: (True, set(frappe.get_roles(user)))
+			)
+		)
+		stack.enter_context(patch.object(nod_access, "reads_protected_fields", return_value=False))
 		stack.enter_context(patch.object(flow_guard, "_pilot_turn_refusal", return_value=None))
 		stack.enter_context(
 			patch.object(
@@ -372,6 +385,7 @@ class TestTurn02MethodTable(_TurnCase):
 			"abort": ({"message": "x"}, UNREADABLE),
 			"cancel_pending": ({"answers": {}}, UNREADABLE),
 			"compact": ({"attachments": []}, UNREADABLE),
+			"set_general_access": ({"access": "Everyone"}, METHOD),
 		}
 		admitted: dict[str, dict[str, Any]] = {
 			"run": {"message": "show the queue"},
@@ -396,17 +410,33 @@ class TestTurn02MethodTable(_TurnCase):
 			"list_shares": {},
 			"share_session": {"user": "x@example.test"},
 			"unshare_session": {"user": "x@example.test"},
-			"set_general_access": {"access": "Restricted"},
 			"find_users": {"query": "x"},
 			"sync_session": {},
 			"attach_file": {"file": "FILE-1", "model": "anything"},
 			"cleanup_attachments": {"attachments": []},
 		}
-		self.assertEqual(set(admitted) | {"screen_result", "set_model", "rewind"}, set(flow_turn.TABLE))
+		self.assertEqual(set(admitted) | {"screen_result", "set_model", "rewind", "set_general_access"}, set(flow_turn.TABLE))
 		for method, (fields, code) in refused.items():
 			self.refused(method, self.body(method, **fields), code)
 		for method, fields in admitted.items():
 			self.admitted(method, self.body(method, **fields))
+
+	def test_the_ruling_on_the_five_unnamed_methods(self) -> None:
+		"""Orchestrator ruling: ``set_prefs``, ``delete_session``, ``cleanup_attachments`` (no model input) and
+		``unshare_session`` (it only narrows access) are admitted on a pilot session, in both body forms, whatever they carry;
+		``set_general_access`` can widen a session to every user and is refused ``flow_turn_method_refused``, for every value
+		of ``access``, before any Flow dispatch."""
+		self.admitted("set_prefs", {"prefs": {"theme": "dark", "note": f"call {PHONE}"}})
+		self.admitted("delete_session", self.body("delete_session"))
+		self.admitted("cleanup_attachments", self.body("cleanup_attachments", attachments=["FILE-1"]))
+		self.admitted("unshare_session", self.body("unshare_session", user="x@example.test"))
+		for access in ("Restricted", "Everyone", "", "anything"):
+			self.refused("set_general_access", self.body("set_general_access", access=access), METHOD)
+		# another agent's session is left to Flow, as for every table row
+		self.session = (OWNER, "Manual", OTHER_AGENT)
+		self.admitted("set_general_access", self.body("set_general_access", access="Everyone"))
+		self.session = None  # an unknown session: Flow refuses it itself
+		self.admitted("set_general_access", self.body("set_general_access", access="Everyone"))
 
 	def test_screen_result_is_refused_before_delivery_in_both_forms(self) -> None:
 		for fields in ({"token": "t", "screen": {"rows": [1]}}, {"token": "t", "error": "blocked"}):
@@ -578,6 +608,63 @@ class FakeSite:
 		return [link for c, link in self.links if c == filters["parent"]]
 
 
+def _nae_fixtures(site: FakeSite) -> None:
+	"""The mapping fixtures of NAME-13..16 and CTX-02/CTX-09 that NAME-17 sweeps (on top of ``HDC-1`` and ``T1``)."""
+	site.customer("Odalys Marn", None)  # no erpnext_customer
+	site.customer("Ferran Quist", "CUST-GONE", None)  # names a deleted ERPNext Customer
+	site.customer("Sable Quorn", "CUST-0007", "Sable Quorn Holdings")  # two HD Customers, one ERPNext Customer
+	site.customer("Sable Quorn Ltd", "CUST-0007", None)
+	site.customer("Orla Vensk", "CUST-0006", "Orla Vensk Trading")
+	site.contact("CON-A", "Anselm", "Rooke")  # no Customer link
+	site.contact("CON-B", "Bertrand", "Sisk", "CUST-OTHER")  # a stale link
+	site.contact("CON-D", "Dorian", "Pell", "CUST-0006")
+	for tid, hd, contact, status in (
+		("T10", "Odalys Marn", None, "Open"),
+		("T11", "Ferran Quist", None, "Open"),
+		("T12", "Sable Quorn", None, "Open"),
+		("T13", "Sable Quorn Ltd", None, "Open"),
+		("T14", "Orla Vensk", "CON-D", "Closed"),
+		("T20", "HDC-1", "CON-A", "Open"),
+		("T21", "HDC-1", "CON-B", "Open"),
+	):
+		site.ticket(tid, hd, contact, status=status)
+
+
+class _ContextDb:
+	"""``frappe.db`` for ``ticket_context_read`` over the same fake records the T19 build reads (NAME-17). It holds no
+	appointment: the booking part of the result is not compared here."""
+
+	def __init__(self, site: FakeSite) -> None:
+		self.site = site
+
+	def exists(self, doctype: str, name: Any = None) -> Any:
+		if doctype == nod_access.TICKET:
+			return name if name in self.site.tickets else None
+		return self.site.exists(doctype, name)
+
+	def get_value(self, doctype: str, name: str, fieldname: Any = None, as_dict: bool = False, **_: Any) -> Any:
+		if doctype == nod_access.TICKET:
+			row = self.site.tickets.get(name)
+			if row is None:
+				return None
+			return SimpleNamespace(
+				customer=row["customer"],
+				contact=row["contact"],
+				status_category=row["status_category"],
+				modified=now_datetime(),
+			)
+		if doctype == flow_verified.CONTACT and fieldname == "contact_preference":
+			return self.site.contacts.get(name, {}).get("contact_preference")
+		return self.site.get_value(doctype, name, fieldname)
+
+	def get_all(
+		self, doctype: str, filters: Any = None, fields: Any = None, pluck: str | None = None, **_: Any
+	) -> list[Any]:
+		if doctype == booking.APPOINTMENT:
+			return []
+		return self.site.reader_get_all(doctype, filters, pluck)
+
+
 class _SiteReader:
 	"""``FakeSite`` through the narrow reader interface of ``flow_verified``."""
 
@@ -588,7 +675,9 @@ class _SiteReader:
 		self.get_all = site.reader_get_all
 
 
-class TestNameRefusal(_TurnCase):
+class _NameCase(_TurnCase):
+	"""The T19 world: one open own-team ticket with a verified customer and contact, over the in-memory site."""
+
 	isolate_names = False
 
 	def setUp(self) -> None:
@@ -625,6 +714,8 @@ class TestNameRefusal(_TurnCase):
 	def pass_(self, text: str, *, kinds: tuple[str, ...] = ("json",)) -> None:
 		self.admitted("run", self.body("run", message=text), kinds=kinds)
 
+
+class TestNameRefusal(_NameCase):
 	# NAME-01
 	def test_a_full_name_of_the_verified_customer_is_refused_in_every_spelling_form(self) -> None:
 		self.say(f"what is open for {CUSTOMER_NAME}?", kinds=KINDS)
@@ -753,6 +844,30 @@ class TestNameRefusal(_TurnCase):
 		self.refused("run", self.body("run", message=CUSTOMER_NAME), flow_guard.FLOW_SESSION_NOT_ADMITTED)
 		self.assertEqual(self.site.queries, [])
 
+	# NAME-11 (T12 part): admission, then the shared-session rule, both before T18 and T19
+	def test_a_shared_session_turn_is_refused_after_admission_and_before_t18_and_t19(self) -> None:
+		other = "other.supervisor@example.test"
+		self.roles[other] = [nod_access.MANAGER_ROLE, SUPERVISOR]
+		shared = flow_guard.FLOW_SHARED_SESSION_REFUSAL
+		accounts = {flow_pilot_policy.PILOT_ACCOUNTS_KEY: [OWNER, other]}
+		with patch.dict(frappe.conf, accounts), self.as_user(other):
+			for fields in (
+				{"message": CUSTOMER_NAME},  # T19 would refuse
+				{"message": f"call {PHONE}"},  # T18 would refuse
+				{"message": "hello", "attachments": ["FILE-1"]},  # the attachment rule would refuse
+				{"message": "show the queue"},  # nothing would refuse: the session is still not the caller's
+			):
+				self.refused("run", self.body("run", **fields), shared, kinds=KINDS)
+			self.refused("resume", self.body("resume", answers={"c": CUSTOMER_NAME}), shared)
+			self.refused("abort", self.body("abort"), shared)
+			self.assertEqual(self.site.queries, [])  # the refusal came before any name set was built
+		with self.as_user("stranger@example.test"):  # admission comes first: not admitted, not "shared"
+			self.refused("run", self.body("run", message=CUSTOMER_NAME), flow_guard.FLOW_SESSION_NOT_ADMITTED)
+		self.assertEqual(self.site.queries, [])
+		# the owner's own turn is no shared turn: T18 first, then T19
+		self.refused("run", self.body("run", message=f"{CUSTOMER_NAME} {PHONE}"), CONTACT)
+		self.say(CUSTOMER_NAME)
+
 	# NAME-13
 	def test_closed_tickets_contribute_nothing_and_closing_the_last_open_one_ends_the_match(self) -> None:
 		self.site.customer("HDC-6", "CUST-0006", "Orla Vensk")
@@ -822,24 +937,7 @@ class TestNameRefusal(_TurnCase):
 		contact's names only if ``verified_contact`` holds too. (The ``ticket_context`` half of NAME-17 runs where that
 		method exists, in the integrated commit.)"""
 		site = self.site
-		site.customer("Odalys Marn", None)
-		site.customer("Ferran Quist", "CUST-GONE", None)
-		site.customer("Sable Quorn", "CUST-0007", "Sable Quorn Holdings")
-		site.customer("Sable Quorn Ltd", "CUST-0007", None)
-		site.customer("Orla Vensk", "CUST-0006", "Orla Vensk Trading")
-		site.contact("CON-A", "Anselm", "Rooke")
-		site.contact("CON-B", "Bertrand", "Sisk", "CUST-OTHER")
-		site.contact("CON-D", "Dorian", "Pell", "CUST-0006")
-		for tid, hd, contact, status in (
-			("T10", "Odalys Marn", None, "Open"),
-			("T11", "Ferran Quist", None, "Open"),
-			("T12", "Sable Quorn", None, "Open"),
-			("T13", "Sable Quorn Ltd", None, "Open"),
-			("T14", "Orla Vensk", "CON-D", "Closed"),
-			("T20", "HDC-1", "CON-A", "Open"),
-			("T21", "HDC-1", "CON-B", "Open"),
-		):
-			site.ticket(tid, hd, contact, status=status)
+		_nae_fixtures(site)
 		reader = _SiteReader(site)
 		expectations: list[tuple[str, bool]] = []
 		for row in site.tickets.values():
@@ -862,6 +960,47 @@ class TestNameRefusal(_TurnCase):
 			self.assertGreater(contact_check.call_count, 0)
 		self.assertIn(("About " + CUSTOMER_NAME, True), expectations)
 		self.assertIn(("About Sable Quorn", False), expectations)
+
+	# NAME-17, the ``ticket_context`` half
+	def test_t19_agrees_with_what_ticket_context_says_for_every_fixture_ticket(self) -> None:
+		"""Over the NAME-13..16 and CTX-02/CTX-09 fixtures: a ticket's customer names are refused by T19 if and only if the
+		ticket is open and ``ticket_context`` returns ``customer_on_file: true``; its contact's names if and only if
+		additionally the contact check behind ``contact_preference`` holds (every fixture contact has a valid preference, so a
+		non-null ``contact_preference`` is exactly ``verified_contact``). Both sides call the two shared helpers."""
+		site = self.site
+		_nae_fixtures(site)
+		for contact in site.contacts:
+			site.contacts[contact]["contact_preference"] = "Phone"
+		expectations: list[tuple[str, bool]] = []
+		with (
+			patch.object(frappe, "db", _ContextDb(site)),
+			patch.object(
+				nod_access,
+				"ticket_in_nod_scope",
+				side_effect=lambda user, ticket: site.tickets[ticket]["agent_group"] in self.teams,
+			),
+			patch.object(nod_read_audit, "note_read"),
+			patch.object(flow_verified, "verified_customer", wraps=flow_verified.verified_customer) as customer,
+			patch.object(flow_verified, "verified_contact", wraps=flow_verified.verified_contact) as contact_check,
+		):
+			for tid, row in site.tickets.items():
+				context = management_read.ticket_context_read(tid)
+				on_file = bool(context["customer_on_file"])
+				hd, contact = row["customer"], row["contact"]
+				erp = flow_verified.verified_customer(hd, _SiteReader(site)) if on_file else None
+				expectations.append((f"About {site.customers.get(erp or '', hd)}", on_file))
+				if contact in site.contacts:
+					expectations.append(
+						(f"About {site.contacts[contact]['full_name']}", on_file and context["contact_preference"] is not None)
+					)
+			self.assertGreater(customer.call_count, 0)  # ticket_context asked the shared helpers
+			self.assertGreater(contact_check.call_count, 0)
+		customer_expectations = [flag for text, flag in expectations if text.startswith("About ") and flag]
+		self.assertTrue(customer_expectations)  # a non-vacuous run: some names are in the set ...
+		self.assertFalse(all(flag for _text, flag in expectations))  # ... and some are not
+		for text, refused in expectations:
+			with self.subTest(text=text):
+				(self.say if refused else self.pass_)(text)
 
 	# the caller predicate
 	def test_a_caller_without_an_authorized_ticket_has_an_empty_set(self) -> None:
@@ -890,3 +1029,134 @@ class TestNameRefusal(_TurnCase):
 		self.admitted("resume", self.body("resume", answers={"call-1": "Approve"}))
 		# a name split across two leaves is admitted (residual, asserted)
 		self.admitted("resume", self.body("resume", answers={"a": "brisa", "b": "tolvane"}))
+
+
+# --- NAME-12 and the turn-guard part of EGR-03, with a local stub provider --------------------------------------------
+
+
+class StubFlow:
+	"""The Flow methods the guard lets through, and the stub provider behind them (EGR-01's local stub, in process).
+
+	Like Flow's own ``run``, ``resume`` and ``compact``, every call keeps what it was given in the session history and
+	sends the whole history to the provider: ``payloads`` is the list of actual outbound model payloads. A tool result
+	enters the history only after the response masker (``flow_mask.mask_callback_body``), as it does on the callback."""
+
+	def __init__(self) -> None:
+		self.history: list[str] = []
+		self.payloads: list[str] = []
+
+	def _send(self) -> None:
+		self.payloads.append(json.dumps(self.history))
+
+	def run(self, session: str, message: str, attachments: Any = None, **_: Any) -> None:
+		self.history.append(message)
+		self._send()
+
+	def resume(self, session: str, answers: Any, approval_seq: Any = None, **_: Any) -> None:
+		self.history.append(json.dumps(answers))
+		self._send()
+
+	def compact(self, session: str, **_: Any) -> None:
+		self._send()  # the helper model gets the session history to summarise
+
+	def tool_result(self, body: dict[str, Any]) -> None:
+		masked, _count = flow_mask.mask_callback_body(json.dumps(body))
+		self.history.append(masked.decode("utf-8"))
+
+
+class TestStubProviderEgress(_NameCase):
+	"""NAME-12 (a typed own-team name sends nothing; an out-of-scope or misspelled name reaches the stub, the residual
+	asserted exactly) and the turn-guard part of EGR-03 (contact data, attachments and names send nothing; admitted history
+	and compaction carry no canary from ACC records). The synthetic-site run through the real Flow daemon is a cutover gate;
+	here the stub sits where Flow's method would, behind the real gate."""
+
+	def setUp(self) -> None:
+		super().setUp()
+		self.flow = StubFlow()
+		self.site.customer("HDC-9", "CUST-0009", "Mirela Quennel")  # another team's customer
+		self.site.ticket("T9", "HDC-9", None, team="Team B")
+
+	def turn(self, method: str, body: dict[str, Any]) -> None:
+		request = _request(f"/api/method/frappe.flow.api.api.{method}", body, "json")
+		with patch.object(frappe.local, "request", request, create=True):
+			make_form_dict(request)
+			flow_guard.gate()
+			getattr(self.flow, method)(**frappe.local.form_dict)
+
+	def sends_nothing(self, method: str, body: dict[str, Any], code: str) -> None:
+		before = (list(self.flow.history), list(self.flow.payloads))
+		with self.assertRaises(flow_guard.FlowSessionRefused) as caught:
+			self.turn(method, body)
+		self.assertEqual(caught.exception.reason, code)
+		self.assertEqual((self.flow.history, self.flow.payloads), before)  # nothing stored, nothing sent
+
+	# NAME-12
+	def test_an_own_team_name_sends_nothing_and_an_out_of_scope_or_misspelled_name_reaches_the_stub(self) -> None:
+		self.sends_nothing("run", self.body("run", message=f"what is open for {CUSTOMER_NAME}?"), NAME)
+		self.sends_nothing("run", self.body("run", message=f"{CONTACT_NAME} called"), NAME)
+		self.assertEqual(self.flow.payloads, [])
+		typed = ["What about Mirela Quennel?", "Brysa Tolvene rang again", "ask brisa about it"]
+		for text in typed:
+			self.turn("run", self.body("run", message=text))
+		# the residual, exactly: the typed text reached the stub, and it is the only thing that did
+		self.assertEqual(self.flow.payloads[-1], json.dumps(typed))
+		self.assertEqual(len(self.flow.payloads), len(typed))
+		self.assertNotIn(CUSTOMER_NAME, self.flow.payloads[-1])
+		self.assertNotIn(CONTACT_NAME, self.flow.payloads[-1])
+
+	# EGR-03
+	def test_contact_data_attachments_and_names_send_nothing_to_the_stub(self) -> None:
+		self.sends_nothing("run", self.body("run", message=f"call {PHONE}"), CONTACT)
+		self.sends_nothing("run", self.body("run", message="mail jane@example.test"), CONTACT)
+		self.sends_nothing("run", self.body("run", message="account 12345678901"), CONTACT)
+		self.sends_nothing("run", self.body("run", message="hello", attachments=["FILE-1"]), ATTACHMENT)
+		self.sends_nothing("run", self.body("run", message=CUSTOMER_NAME), NAME)
+		self.sends_nothing("resume", self.body("resume", answers={"call-1": f"{CUSTOMER_NAME} please"}), NAME)
+		self.sends_nothing("resume", self.body("resume", answers={"call-1": f"call {PHONE}"}), CONTACT)
+		self.assertEqual((self.flow.history, self.flow.payloads), ([], []))
+
+	def test_the_residuals_reach_the_stub_and_nothing_else_does(self) -> None:
+		"""EGR-03: a typed name T19 does not match (closed-only ticket, unverified mapping, mismatched contact, another team,
+		a misspelling) does reach the stub. The test passes only because the payload is exactly the typed text."""
+		site = self.site
+		site.customer("HDC-C", "CUST-0006", "Orla Vensk")  # closed tickets only
+		site.ticket("TC", "HDC-C", None, status="Closed")
+		site.customer("Odalys Marn", None)  # no erpnext_customer
+		site.ticket("TU", "Odalys Marn", None)
+		site.contact("CON-B", "Bertrand", "Sisk", "CUST-OTHER")  # a stale link
+		site.ticket("TM", "HDC-1", "CON-B")
+		typed = [
+			"What about Orla Vensk?",
+			"Tell me about Odalys Marn",
+			"Ask Bertrand Sisk",
+			"What about Mirela Quennel?",
+			"Brysa Tolvene",
+		]
+		for text in typed:
+			self.turn("run", self.body("run", message=text))
+		self.assertEqual(self.flow.payloads[-1], json.dumps(typed))
+		self.assertEqual(self.flow.history, typed)  # no ACC record value was added to the history
+
+	def test_resumed_history_and_compaction_payloads_carry_no_canary_from_acc_records(self) -> None:
+		canaries = (CUSTOMER_NAME, CONTACT_NAME, "HDC-1", "CUST-0001", "CON-1", PHONE, "jane@example.test")
+		self.turn("run", self.body("run", message="show the queue"))
+		# a producer result that carries contact data is masked before it enters the history (#55)
+		self.flow.tool_result(
+			{
+				"status": "ok",
+				"data": {"ticket_id": "0001", "reason": f"call {PHONE} or jane@example.test", "version": "x"},
+			}
+		)
+		self.turn("resume", self.body("resume", answers={"call-1": "Approve"}))
+		self.turn("compact", self.body("compact"))
+		self.assertEqual(len(self.flow.payloads), 3)
+		for payload in self.flow.payloads:
+			for canary in canaries:
+				self.assertNotIn(canary, payload)
+		self.assertIn("[redacted:phone]", self.flow.payloads[-1])  # the masked result is what compaction re-sends
+		self.assertIn("[redacted:email]", self.flow.payloads[-1])
+		# a compaction on a session the guard cannot verify is never admitted, so nothing is re-sent
+		self.session = None
+		before = list(self.flow.payloads)
+		self.sends_nothing("compact", self.body("compact"), UNREADABLE)
+		self.assertEqual(self.flow.payloads, before)

@@ -35,6 +35,7 @@ REQUEST_ACTION = "ai_call_center.api.management.request_action"
 EXECUTE_ACTION = "ai_call_center.api.management.execute_action"
 APPROVE_ACTION = "ai_call_center.api.management.approve_action"
 TICKET_DETAIL = "ai_call_center.api.management_read.ticket_detail"
+TICKET_CONTEXT = "ai_call_center.api.management_read.ticket_context"
 QUERY_REPORT = "frappe.desk.query_report.run"
 POLICY_FLAG = management.EXECUTE_POLICY_FLAG
 MCP_FLAG = nod_mcp.EXECUTE_FLAG
@@ -485,15 +486,32 @@ class TestC1PureAllowlist(BoundaryTestCase):
 			self.refusal("call_api", {"method": EXECUTE_ACTION, "args": {}}), "flow_target_not_allowed"
 		)
 
-	def test_the_flow_targets_are_the_report_runner_ticket_detail_and_request_action(self) -> None:
-		"""T2/T3: Flow's own target table (``FLOW_TARGETS``) holds exactly Nod's rows for three targets; ``execute_action``
-		and ``approve_action`` are not in it. The shape of each call is checked here (the roles at the gate, T5)."""
+	def test_the_flow_targets_are_the_report_runner_ticket_detail_ticket_context_and_request_action(self) -> None:
+		"""T2/T3: Flow's own target table (``FLOW_TARGETS``) holds Nod's rows for three targets and the Flow-only
+		``ticket_context`` row (the supervisor read row, not in ``nod_mcp.TARGETS``); ``execute_action`` and ``approve_action``
+		are not in it. The shape of each call is checked here (the roles at the gate, T5)."""
 		self.assertEqual(
-			flow_guard.FLOW_ACC_TARGETS, frozenset({QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION})
+			flow_guard.FLOW_ACC_TARGETS,
+			frozenset({QUERY_REPORT, TICKET_DETAIL, TICKET_CONTEXT, REQUEST_ACTION}),
 		)
 		for target, row in flow_guard.FLOW_TARGETS.items():
-			self.assertEqual(row, nod_mcp.TARGETS[target], target)
+			if target == TICKET_CONTEXT:
+				self.assertNotIn(target, nod_mcp.TARGETS)  # SEC-40: Nod MCP can neither list nor call it
+				self.assertEqual(row, nod_mcp.TARGETS[TICKET_DETAIL])
+			else:
+				self.assertEqual(row, nod_mcp.TARGETS[target], target)
 		self.assertIsNone(self.refusal("call_api", {"method": TICKET_DETAIL, "args": {"ticket_id": "0001"}}))
+		self.assertIsNone(self.refusal("call_api", {"method": TICKET_CONTEXT, "args": {"ticket_id": "0001"}}))
+		self.assertEqual(
+			self.refusal("call_api", {"method": TICKET_CONTEXT, "args": {"ticket_id": "0001", "customer": "C"}}),
+			"flow_arguments_invalid",
+		)
+		self.assertEqual(
+			self.refusal(
+				"call_api", {"method": TICKET_CONTEXT, "args": {"ticket_id": "0001", "idempotency_key": "k"}}
+			),
+			"flow_arguments_invalid",
+		)
 		self.assertIsNone(
 			self.refusal(
 				"call_api",
@@ -705,8 +723,9 @@ class TestToolIdentityAndTarget(BoundaryTestCase):
 			self.assertEqual(flow_guard.resolved_target_refusal(QUERY_REPORT), "flow_target_replaced")
 
 	def test_only_the_flow_targets_can_pass(self) -> None:
-		"""T4: the report runner, ``ticket_detail`` and ``request_action`` resolve; every other name is refused."""
-		for target in (QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION):
+		"""T4: the report runner, ``ticket_detail``, ``ticket_context`` and ``request_action`` resolve; every other name is
+		refused."""
+		for target in (QUERY_REPORT, TICKET_DETAIL, TICKET_CONTEXT, REQUEST_ACTION):
 			with self.subTest(target=target):
 				self.assertIsNone(flow_guard.resolved_target_refusal(target))
 		for target in (EXECUTE_ACTION, APPROVE_ACTION, "frappe.client.get_list"):
@@ -789,11 +808,12 @@ class TestC1GateOnTheCallback(_Audited):
 			self.callback("call_api", {"method": EXECUTE_ACTION, "args": {"proposal_id": "P-1"}})
 		self.assertEqual(self.log_action.call_args.kwargs["details"]["method"], EXECUTE_ACTION)
 
-	def test_ticket_detail_and_request_action_are_refused_for_a_manager_at_the_gate(self) -> None:
-		"""T5: both targets are Flow targets now, with Nod's rows: a manager-only owner holds neither supervisor role, so the
+	def test_ticket_detail_context_and_request_action_are_refused_for_a_manager_at_the_gate(self) -> None:
+		"""T5: these targets are Flow targets with the supervisor row: a manager-only owner holds no supervisor role, so the
 		refusal is ``role_missing`` (the same code as Nod), audited with the method name."""
 		for method, args in (
 			(TICKET_DETAIL, {"ticket_id": "0001"}),
+			(TICKET_CONTEXT, {"ticket_id": "0001"}),
 			(REQUEST_ACTION, {"action": "request_callback", "idempotency_key": "k-1"}),
 		):
 			with self.subTest(method=method), patch.object(frappe, "get_roles", return_value=[MANAGER]):

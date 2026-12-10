@@ -136,10 +136,14 @@ ACC_ROLES = frozenset(
 # callback request, where the boundary has no authorized request for it (``boundary._authorized_request`` refuses it with
 # ``route_not_authorized``) unless :func:`gate` minted a ``flow`` route authorization for exactly this call (T5, T6, T7).
 # ``execute_action`` is a TARGET for MCP only, and ``approve_action`` is not a target at all: neither is in this table, so neither
-# is reachable from Flow, with the execute policy on or off. ``ticket_context`` joins this table with commit 2 of the parity PR.
+# is reachable from Flow, with the execute policy on or off. ``ticket_context`` is a Flow-ONLY target (T2, SEC-40): its row is
+# the supervisor read row of ``ticket_detail`` and it is NOT in ``nod_mcp.TARGETS``, so Nod MCP can neither list nor call it.
 FLOW_TARGETS: dict[str, nod_mcp.Target] = {
-	target: nod_mcp.TARGETS[target]
-	for target in (nod_mcp.QUERY_REPORT, nod_mcp.TICKET_DETAIL, nod_mcp.REQUEST_ACTION)
+	**{
+		target: nod_mcp.TARGETS[target]
+		for target in (nod_mcp.QUERY_REPORT, nod_mcp.TICKET_DETAIL, nod_mcp.REQUEST_ACTION)
+	},
+	flow_transport.TICKET_CONTEXT: nod_mcp.Target("GET", (nod_access.SUPERVISOR_ROLE,)),
 }
 FLOW_ACC_TARGETS = frozenset(FLOW_TARGETS)
 FLOW_ACC_REPORT_TOOL = "run_report"

@@ -14,9 +14,9 @@ pass. Each rule is enforced at the server, whatever the agent's configuration sa
 
 **Pilot: temporary restrictions** — ticket detail, propose action, customer and booking reads arrive in the Flow parity
 PR; Nod remains until replacement acceptance. A reports-only assistant is NOT the target end state (owner directive
-2026-12-10). Ticket detail and propose action run on the Flow transport of the parity PR (``flow_guard`` T1 to T17); the
-customer and booking context (``ticket_context``) is the same PR's commit 2. Execute and approve stay refused for Flow by
-design.
+2026-12-10). Ticket detail, propose action and the customer and booking context (``ticket_context``) run on the Flow
+transport of the parity PR (``flow_guard`` T1 to T17); the pilot stays synthetic-data only. Execute and approve stay refused
+for Flow by design.
 
 The constants are the ACC names of :mod:`ai_call_center.nod_mcp`. ``tests/test_flow_pilot.py`` (Frappe) asserts they
 still equal those names, so a rename there fails CI.
@@ -37,6 +37,7 @@ REPORT_TOOL = "run_report"  # Frappe Flow's built-in run_report (frappe/run_repo
 QUERY_REPORT = "frappe.desk.query_report.run"
 
 TICKET_DETAIL = "ai_call_center.api.management_read.ticket_detail"
+TICKET_CONTEXT = "ai_call_center.api.management_read.ticket_context"
 REQUEST_ACTION = "ai_call_center.api.management.request_action"
 SUPERVISOR_ROLE = "AI Team Supervisor"
 MANAGER_ROLE = "AI Operations Manager"
@@ -51,7 +52,7 @@ PILOT_AGENTS: Mapping[str, Mapping[str, Any]] = {
 			SUPERVISOR_ROLE,
 			MANAGER_ROLE,
 		),  # the two Nod record roles (``nod_access.NOD_RECORD_ROLES``)
-		"targets": frozenset({QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION}),
+		"targets": frozenset({QUERY_REPORT, TICKET_DETAIL, TICKET_CONTEXT, REQUEST_ACTION}),
 		"reports": frozenset({TEAM_QUEUE, OPERATIONS_KPIS, STAFFING}),
 	},
 }
