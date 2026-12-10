@@ -367,6 +367,7 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.kb.search_kb",
 		"ai_call_center.api.operations.get_operation",  # SEC-02g
 		"ai_call_center.api.management_read.ticket_detail",
+		"ai_call_center.api.management_read.ticket_context",  # FLOW-PARITY §2.1 (Flow route only)
 		"ai_call_center.api.testonly.journal_probe",
 		"ai_call_center.api.session.start_session",  # SEC-02b
 		"ai_call_center.api.session.end_session",  # SEC-02b
