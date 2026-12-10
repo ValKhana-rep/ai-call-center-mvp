@@ -39,7 +39,7 @@ on `main` via HANDOFF-01 (PR #37, `895d2b7`)
 | `src/receptionist/session_runtime.py` | `SessionRuntime` (trusted-runtime principal; not a model tool): `start_session` with lost-response replay, `log_call` and `end_session` with an evidence-derived outcome |
 | `src/receptionist/verification.py` | `verify_customer`/`check_verification` tool logic and the non-LLM code entry (`VerificationEntry`: simulated delivery, `complete_verification`, rotated-credential adoption) |
 | `src/receptionist/handoff.py` | Browser human handoff, agent side (HANDOFF-01; trusted runtime, not a tool): grant validation, the staff member's room token, the live-audio room watcher, `handoff.complete` with one key per grant, and the handover cleanup |
-| `src/receptionist/handoff_endpoint.py` | The opt-in, single-route room-token listener inside the worker process (loopback by default, one origin, 1 KiB, constant refusal) |
+| `src/receptionist/handoff_endpoint.py` | The opt-in, single-route room-token listener inside the worker process, ONE per process for every concurrent call (loopback by default, one origin, 1 KiB, constant refusal); a router hands each single-use grant to the call that owns it |
 | `src/receptionist/caller_channel.py` | The caller's runtime-only RPC channel (R10): simulated code delivery, code entry and booking confirm/decline from the caller's browser, bypassing the LLM |
 | `src/receptionist/booking.py` | Booking tool logic (`find_slots`, `propose_booking`, `book`, `reschedule`, `cancel`) and the runtime confirmation component (`RuntimeConfirmation`, trusted-runtime principal; not a model tool) |
 | `src/receptionist/frappe_client.py` | Typed async client for the docs/12 §2.1 envelope |
@@ -535,6 +535,12 @@ concurrent call's job cannot bind it and simply has no browser handoff.
   `HANDOFF_ENDPOINT_ENABLED=true`, `HANDOFF_ENDPOINT_PORT=8787`,
   `HANDOFF_STAFF_ORIGIN=http://127.0.0.1:5173` (the origin that serves `staff.html`, exactly; never
   `*`). `HANDOFF_ENDPOINT_HOST` defaults to `127.0.0.1`; a wildcard address is refused.
+  **Multiple concurrent calls:** the worker runs one listener on this one port for all calls; each call
+  registers with it, and the staff page needs no port or room knowledge. A grant reaches only the call
+  whose AI session it belongs to (the server validates it per session), and that call alone mints the
+  room token for its own room. With the endpoint enabled `agent.main` selects the thread job executor so
+  every call lives in the one process that holds the registry. Several worker processes are not
+  supported: the second finds the port taken and its calls continue without browser handoff.
 
 **Staff steps** (call in progress; the caller asked for a person, e.g. "I'd like to speak to a
 person", so the model used `escalate`):

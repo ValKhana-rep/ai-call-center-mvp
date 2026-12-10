@@ -308,13 +308,32 @@ class HandoffRuntime:
 
     # --- 1. presentation ---------------------------------------------------------------------
 
-    async def present(self, handoff_token: str) -> RoomGrant | None:
+    def accepting(self) -> bool:
+        """Whether this call could admit a human now: its session is live, it has escalated a
+        ticket as ``warm_transfer`` and nothing has settled yet. The shared endpoint
+        (:class:`~receptionist.handoff_endpoint.HandoffRouter`) asks only calls that say yes."""
+        return (
+            not self._closed
+            and not self.transferred
+            and not self._completing
+            and self._runtime.state == "active"
+            and self._presentations < self._max
+            and bool(self._warm_tickets())
+        )
+
+    async def present(self, handoff_token: str, *, routed: bool = False) -> RoomGrant | None:
         """Validate a presented token and mint the staff member's room token; ``None`` for every
-        refusal (unknown, wrong session, expired, consumed, capped, session ended, ...)."""
+        refusal (unknown, wrong session, expired, consumed, capped, session ended, ...).
+
+        ``routed``: the shared endpoint offers the token to several calls in turn; the server
+        validates it against THIS call's session only, so a token that belongs to another call
+        is refused here without using up this call's presentation cap. The cap is spent only by
+        tokens this call's session actually owns."""
         async with self._lock:
             if self._presentations >= self._max:
                 return None
-            self._presentations += 1
+            if not routed:
+                self._presentations += 1
             if (
                 self._closed
                 or self.transferred
@@ -328,6 +347,8 @@ class HandoffRuntime:
             outcome = await self._trusted.call(VALIDATE_METHOD, {"handoff_token": handoff_token})
             if outcome.status != "ok":
                 return None
+            if routed:
+                self._presentations += 1  # a token this session owns: it counts against the cap
             if (
                 self._closed
                 or self.transferred

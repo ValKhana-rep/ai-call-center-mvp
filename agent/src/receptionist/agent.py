@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal
 
 from dotenv import load_dotenv
@@ -30,6 +31,7 @@ from livekit.agents import (
     AgentServer,
     AgentSession,
     JobContext,
+    JobExecutorType,
     cli,
     function_tool,
     llm,
@@ -60,7 +62,7 @@ from receptionist.handoff import (
     guard_notify,
     livekit_minter,
 )
-from receptionist.handoff_endpoint import HandoffEndpoint
+from receptionist.handoff_endpoint import HandoffRegistration, acquire_handoff_endpoint
 from receptionist.log_redaction import install_log_redaction
 from receptionist.session_policy import (
     CloseWatch,
@@ -590,7 +592,7 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
 
     handoff: HandoffRuntime | None = None
-    endpoint: HandoffEndpoint | None = None
+    endpoint: HandoffRegistration | None = None
 
     # INF-01: one speech-to-speech Gemini Live model (default) or the STT + LLM + TTS pipeline;
     # the agent's tools, instructions, runtime and RPC channel are identical on both. Building
@@ -704,14 +706,25 @@ async def receptionist_session(ctx: JobContext) -> None:
             caller_present=caller_present,
         )
         handoff.attach(ctx.room)
-        endpoint = HandoffEndpoint(handoff, settings.handoff)
-        if not await endpoint.start():
+        # One listener per worker process serves every call; this call only registers with it.
+        endpoint = await acquire_handoff_endpoint(handoff, settings.handoff)
+        if endpoint is None:
             logger.warning("handoff endpoint not available; the call continues without it")
+
+
+def select_job_executor(env: Mapping[str, str]) -> None:
+    """The shared handoff endpoint keeps its registry of calls in one process, so every call of the
+    worker must run in that process: with the endpoint enabled the thread job executor is
+    required (the Linux default is one process per call, which would give each call its own
+    registry behind one port)."""
+    if env.get("HANDOFF_ENDPOINT_ENABLED", "").strip().lower() == "true":
+        server.update_options(job_executor_type=JobExecutorType.THREAD)
 
 
 def main() -> None:
     install_log_redaction()  # worker, console and dev entry: provider error text is never logged
     load_dotenv(".env.local")
+    select_job_executor(os.environ)
     cli.run_app(server)
 
 
