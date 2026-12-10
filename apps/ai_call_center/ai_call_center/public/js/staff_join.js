@@ -78,7 +78,7 @@
     return envelope.data;
   }
 
-  async function requestRoomToken(base, handoffToken) {
+  async function requestRoomToken(base, handoffToken, ticketId) {
     const url = new URL(ROOM_TOKEN_ROUTE, new URL(base).origin).toString();
     let response;
     try {
@@ -89,7 +89,8 @@
         cache: "no-store",
         referrerPolicy: "no-referrer",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ handoff_token: handoffToken }),
+        // ticket_id routes the request to the call that holds this ticket (the endpoint validates it).
+        body: JSON.stringify({ handoff_token: handoffToken, ticket_id: ticketId }),
       });
     } catch {
       throw new Error("the call's audio server refused or could not be reached");
@@ -193,7 +194,7 @@
     }
     let roomGrant;
     try {
-      roomGrant = await requestRoomToken(state.config.endpoint, handoffToken);
+      roomGrant = await requestRoomToken(state.config.endpoint, handoffToken, state.ticket_id);
     } catch (err) {
       show("grant-state", "refused");
       setError(errText(err));
@@ -216,10 +217,15 @@
       refreshParticipants();
     } catch (err) {
       setError(`join failed: ${errText(err)}`);
-      await r.disconnect();
-      if (room === r) room = null;
-      await release();
-      setCallControls(false);
+      try {
+        await r.disconnect();
+      } catch {
+        // The room is abandoned anyway; the grant and the controls below must still be given back.
+      } finally {
+        if (room === r) room = null;
+        await release();
+        setCallControls(false);
+      }
     }
   }
 

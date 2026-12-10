@@ -70,3 +70,25 @@ def test_escalate_is_the_function_the_ai_method_decorator_registers() -> None:
 
     assert decorated(functions["escalate"])
     assert not decorated(functions["_notify_warm_transfer"])
+
+
+def test_a_failed_join_gives_the_grant_and_controls_back_even_if_disconnect_throws() -> None:
+    """``join()``'s catch runs ``release()`` and the control reset in a ``finally``, so a throwing
+    ``disconnect()`` cannot leave the grant held and the buttons disabled."""
+    join = JS[JS.index("async function join()") :]
+    join = join[: join.index("async function release()")]
+    catch = join[join.index("join failed:") :]
+    assert "try {" in catch and "await r.disconnect();" in catch
+    protected, rest = catch.split("finally", 1)
+    assert "release()" not in protected  # nothing before the finally can skip the release
+    assert "if (room === r) room = null;" in rest
+    assert "await release();" in rest and "setCallControls(false);" in rest
+    assert rest.index("await release();") < rest.index("setCallControls(false);")
+
+
+def test_the_room_token_request_names_the_ticket_it_joins() -> None:
+    """The shared endpoint routes by ``ticket_id`` (a hint it validates): the page must send it."""
+    request = JS[JS.index("async function requestRoomToken") :]
+    request = request[: request.index("async function", 10)]  # up to the next function
+    assert "ticket_id: ticketId" in request and "handoff_token: handoffToken" in request
+    assert "requestRoomToken(state.config.endpoint, handoffToken, state.ticket_id)" in JS

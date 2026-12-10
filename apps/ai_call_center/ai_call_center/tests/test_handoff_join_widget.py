@@ -240,6 +240,28 @@ class AtomicClaimTests(HandoffTestCase):
 			[first["grant_id"]],
 		)
 
+	def test_a_second_ticket_of_the_same_call_cannot_give_a_second_staff_user_a_grant(self) -> None:
+		"""The claim is per CALL (session), not per ticket: two warm transfers escalated by one call must not put
+		two staff users into the one room (docs/12 section 1.10, "one live grant per call")."""
+		session = self.new_session()
+		first_ticket = self.escalate(session)
+		second_ticket = self.escalate(session)
+		self.assertNotEqual(first_ticket, second_ticket)
+		self.assertEqual(self.ticket_status(second_ticket), "requested")
+		held = self.request_grant(first_ticket)  # staff A holds the call through the first ticket
+		refusal = self.staff(self.second, {"ticket_id": second_ticket})  # staff B asks via the second ticket
+		self.refused(refusal, 409, "handoff_claimed", handoff.CLAIMED_BY_OTHER, self.second.user)
+		self.assertEqual(self.validate(held["handoff_token"], session).status, 200)
+		frappe.db.rollback()
+		self.assertEqual(frappe.get_all(GRANT, filters={"ticket": second_ticket}, pluck="name"), [])
+		self.assertEqual(
+			frappe.get_all(GRANT, filters={"session": self.session_name(session), "status": "pending"}, pluck="name"),
+			[held["grant_id"]],
+		)
+		# Once the holder lets go, the other staff user can claim the call through either ticket.
+		self.assertEqual(self.release(self.agent, first_ticket, held["grant_id"], "rel-first").status, 200)
+		self.assertTrue(self.request_grant(second_ticket, self.second)["handoff_token"])
+
 	def test_a_released_grant_lets_the_next_eligible_staff_user_claim(self) -> None:
 		session = self.new_session()
 		ticket = self.escalate(session)

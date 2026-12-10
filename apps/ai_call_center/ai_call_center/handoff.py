@@ -232,7 +232,7 @@ def issue(*, session_id: str, ticket: str, escalation_operation: str) -> tuple[D
 		raise PolicyRefused(NOT_LIVE_TRANSFER)
 	# The claim: one live grant per call. Runs under the session lock (serialized with every other
 	# issuer of this call), so exactly one staff user can hold a grant; a second one is refused (409).
-	if _live_grant_of_other_user(ticket, user, session_id):
+	if _live_grant_of_other_user(user, session_id):
 		raise HandoffClaimed(CLAIMED_BY_OTHER)
 	handoff_token = secrets.token_urlsafe(TOKEN_BYTES)
 	doc = frappe.get_doc(
@@ -326,17 +326,18 @@ def display_name(user: str) -> str:
 # --- one claim per call; release; realtime escalation notice; join page view ----------------------
 
 
-def _live_grant_of_other_user(ticket: str, user: str, session_id: str) -> bool:
-	"""Whether another staff user holds a pending, unexpired grant for ``ticket`` IN THIS CALL (``session_id``):
-	a grant of an earlier call on a reused ticket is unusable (:func:`check` binds a grant to its session) and
-	must not block the new call. Read under the session lock taken by :func:`issue` (every issuer of one call
-	is serialized there), so the answer is current."""
+def _live_grant_of_other_user(user: str, session_id: str) -> bool:
+	"""Whether another staff user holds a pending, unexpired grant for THIS CALL (``session_id``), on ANY of its
+	tickets: the claim is one live grant per call (docs/12 section 1.10), so a second ticket escalated by the
+	same call cannot give a second staff user a second grant into the same room. A grant of an EARLIER call on a
+	reused ticket has another session and is unusable (:func:`check` binds a grant to its session), so it does
+	not block the new call. Read under the session lock taken by :func:`issue` (every issuer of one call is
+	serialized there), so the answer is current."""
 	return bool(
 		frappe.db.exists(
 			DOCTYPE,
 			{
 				"session": session_id,
-				"ticket": ticket,
 				"status": "pending",
 				"staff_user": ["!=", user],
 				"expires_at": [">", now_datetime()],
