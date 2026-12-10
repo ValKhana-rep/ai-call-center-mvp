@@ -14,7 +14,7 @@ import httpx2
 from livekit import rtc
 
 from receptionist.config import ApiCredential
-from receptionist.handoff import HandoffRuntime
+from receptionist.handoff import HandoffRuntime, WarmTickets, server_order
 from receptionist.secrets import Secret
 from tests.conftest import BASE_URL, ROOM_TOKEN_MARKER
 from tests.contract_fake import FakeSite
@@ -130,7 +130,8 @@ class Harness:
         assert outcome.succeeded and outcome.data["handoff_status"] in ("requested", "queued")
         ticket = str(outcome.data["ticket_id"])
         if request_type == "warm_transfer":
-            self.warm.add(ticket)
+            assert isinstance(self.warm, WarmTickets)
+            self.warm.add(ticket, server_order(outcome.operation_id, outcome.data))
         return ticket
 
     async def settle(self, seconds: float = HOLD * 6) -> None:
@@ -192,7 +193,7 @@ async def handoff_call(
         holds: list[bool] = []
         timeline: list[tuple[Any, ...]] = []
         done = asyncio.Event()
-        warm: set[str] = set()
+        warm: set[str] = WarmTickets()
 
         async def on_transferred() -> None:
             transfers.append("transferred")

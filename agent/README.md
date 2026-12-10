@@ -538,9 +538,18 @@ call on that one port (see below).
   **Multiple concurrent calls:** the worker runs one listener on this one port for all calls; each call
   registers with it, and the staff page needs no port or room knowledge. The page posts the grant
   token and, as an optional routing hint, the `ticket_id` its grant was issued for (the page already
-  has it from `handoff.request_grant`); the request goes only to the call that escalated that ticket,
-  so the server validates it once, in the owning call's session. A request without `ticket_id` is
-  offered to at most 3 waiting calls. A grant reaches only the call whose AI session it belongs to
+  has it from `handoff.request_grant`); the request goes only to the calls that escalated that ticket,
+  the one with the latest escalation first, in the server's own order (the creation time and
+  name of the escalation's operation, which `ticket.escalate` reports for a live transfer, the
+  same order the server picks the session of a grant by), so the server normally validates it
+  once, in the owning call's session. A ticket several live calls still list (re-escalated in
+  another call) normally does not let an older call use up the request's 3 validations before
+  the current one; against a server that reports no order the worker falls back to the order it
+  saw the escalations in, and then a refusal is possible when more than 3 newer-looking calls
+  list the ticket. One routing deadline of 10 seconds covers the whole request. A request without `ticket_id` is offered to at most 3 waiting
+  calls in no particular order, so with several calls waiting it can be refused although the grant
+  is valid; the bundled demo page `demo/staff.html` posts the token only and is therefore for
+  single-call demonstrations (the Frappe staff join page sends `ticket_id`). A grant reaches only the call whose AI session it belongs to
   (the server validates it per session), and that call alone mints the room token for its own room.
   With the endpoint enabled `agent.main` selects the thread job executor so every call lives in the
   one process that holds the registry. **All concurrent calls share that one process, so a crash or

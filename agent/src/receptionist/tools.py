@@ -316,7 +316,13 @@ async def escalate(
             return
         ticket_id = data["ticket_id"]
         if request_type == "warm_transfer":
-            warm_tickets.add(ticket_id)
+            # `WarmTickets` records the server's commit order of this escalation (its operation's
+            # identity and creation time), not the moment this response was processed.
+            add_escalation = getattr(warm_tickets, "add_escalation", None)
+            if add_escalation is not None:
+                add_escalation(ticket_id, outcome.operation_id, outcome.data)
+            else:
+                warm_tickets.add(ticket_id)
         else:
             warm_tickets.discard(ticket_id)
 

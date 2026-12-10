@@ -480,7 +480,14 @@ class TestEscalate(TicketToolTestCase):
 				404,
 				"not_found",
 			)
-		self.assertEqual(message["data"], {"ticket_id": own, "handoff_status": "requested"})
+		data = dict(message["data"])
+		# A live-transfer escalation also reports its operation's creation time: with the operation ID it
+		# is the order the handoff picks a ticket's latest escalation by (`handoff.pending_handoff`).
+		created = data.pop("operation_creation")
+		self.assertEqual(data, {"ticket_id": own, "handoff_status": "requested"})
+		frappe.db.rollback()
+		stored = frappe.db.get_value("AI Operation", message["operation_id"], "creation")
+		self.assertEqual(created, stored.strftime("%Y-%m-%d %H:%M:%S.%f"))
 		row = self.tickets.ticket_row(own)
 		self.assertEqual(row.priority, "High")  # raised from Medium by the escalation rule
 		self.assertEqual(
