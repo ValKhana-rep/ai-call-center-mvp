@@ -52,8 +52,11 @@ def test_exactly_one_pilot_agent_the_management_assistant() -> None:
     assert set(policy.PILOT_AGENTS) == {"ACC Management Assistant"}
 
 
-def test_the_pilot_agent_has_one_acc_role() -> None:
-    assert policy.PILOT_AGENTS[AGENT]["role"] == "AI Operations Manager"
+def test_the_pilot_agent_has_exactly_the_two_nod_roles() -> None:
+    """T10: the two Nod record roles (``NOD_RECORD_ROLES``), in order; no ``role``."""
+    spec = policy.PILOT_AGENTS[AGENT]
+    assert spec["roles"] == ("AI Team Supervisor", "AI Operations Manager")
+    assert "role" not in spec
 
 
 def test_no_pilot_target_is_approve_or_execute() -> None:
@@ -62,17 +65,18 @@ def test_no_pilot_target_is_approve_or_execute() -> None:
         assert EXECUTE not in spec["targets"]
 
 
-def test_the_pilot_agent_reaches_every_report_that_is_reachable_today() -> None:
-    """Owner directive 2026-12-10: the team queue and the two MIS reports, all guarded by #45."""
+def test_the_pilot_agent_targets_are_the_flow_targets_and_every_report() -> None:
+    """T10: the three ``FLOW_TARGETS`` and the three ACC reports."""
     spec = policy.PILOT_AGENTS[AGENT]
-    assert spec["targets"] == frozenset({policy.QUERY_REPORT})
+    assert spec["targets"] == frozenset({policy.QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION})
     assert spec["reports"] == frozenset({TEAM_QUEUE, policy.OPERATIONS_KPIS, policy.STAFFING})
     assert policy.TEAM_QUEUE == TEAM_QUEUE
 
 
-def test_the_policy_has_no_ticket_detail_or_action_constants() -> None:
-    # Ticket detail and propose arrive in the Flow parity PR: nothing is added for them here.
-    for name in ("SUPERVISOR_AGENT", "MIS_AGENT", "TICKET_DETAIL", "REQUEST_ACTION"):
+def test_the_policy_constants_equal_the_acc_names() -> None:
+    assert policy.TICKET_DETAIL == TICKET_DETAIL
+    assert policy.REQUEST_ACTION == REQUEST_ACTION
+    for name in ("SUPERVISOR_AGENT", "MIS_AGENT"):  # there is one agent only
         assert not hasattr(policy, name), name
 
 
@@ -117,12 +121,13 @@ def test_approve_and_execute_are_refused(method: str) -> None:
     )
 
 
-def test_the_agent_cannot_reach_ticket_detail_or_request_action() -> None:
+def test_the_agent_reaches_ticket_detail_and_request_action_in_ask_only() -> None:
     for method in (TICKET_DETAIL, REQUEST_ACTION):
-        assert (
-            policy.refusal(AGENT, "Ask", "call_api", _call(method))
-            == "flow_pilot_target_not_allowed"
-        )
+        assert policy.refusal(AGENT, "Ask", "call_api", _call(method)) is None
+        for mode in ("Auto", "Auto-approve", None):
+            assert (
+                policy.refusal(AGENT, mode, "call_api", _call(method)) == "flow_pilot_ask_required"
+            )
 
 
 def test_ask_passes_the_team_queue_through_both_report_paths() -> None:

@@ -76,11 +76,13 @@ def validate_idempotency_key(key: Any) -> str:
 def idempotency_key_from_request() -> str:
 	"""The request's idempotency key. Over HTTP: the ``Idempotency-Key`` header. On the Nod MCP route
 	(council 2026-12-07): the key the boundary's gate validated from the ``call_method`` arguments; the
-	JSON-RPC ``id`` is never used, and a conflicting header is refused."""
+	JSON-RPC ``id`` is never used, and a conflicting header is refused. On the Flow route (T8,
+	FLOW-PARITY §1.2): the key ``flow_guard.gate`` validated from the callback's inner arguments, with the same rules, so the
+	journal identity stays route-independent."""
 	request = getattr(frappe.local, "request", None)
 	header = frappe.get_request_header(IDEMPOTENCY_HEADER) if request else None
 	req = boundary.current_request()
-	if req is not None and req.route == "mcp":
+	if req is not None and req.route in ("mcp", "flow"):
 		if not req.idempotency_key:
 			raise InvalidRequest("idempotency_key_required")
 		if header and header != req.idempotency_key:

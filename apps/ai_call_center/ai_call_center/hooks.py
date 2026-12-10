@@ -249,6 +249,9 @@ has_permission = {
 	"Communication Link": "ai_call_center.booking_guard.ai_blind_has_permission",
 	# NOD-02c: a proposal is readable only where its target HD Ticket is (Helpdesk team restrictions).
 	"AI Management Proposal": "ai_call_center.management.proposal_has_permission",
+	# FLOW-PARITY T16: a pilot agent's Flow Session and Flow Run are readable only by their owner (deny-only).
+	"Flow Session": "ai_call_center.flow_guard.pilot_session_has_permission",
+	"Flow Run": "ai_call_center.flow_guard.pilot_session_has_permission",
 }
 permission_query_conditions = {
 	# NOD-02b (deny-only, ANDed with the KB-TKT condition below): Nod-only supervisors see only their own teams' tickets.
@@ -270,6 +273,9 @@ permission_query_conditions = {
 	"Appointment": "ai_call_center.booking_guard.ai_blind_query_conditions",
 	# NOD-02c: a proposal is readable only where its target HD Ticket is (Helpdesk team restrictions).
 	"AI Management Proposal": "ai_call_center.management.proposal_permission_query_conditions",
+	# FLOW-PARITY T16: a pilot agent's Flow Session and Flow Run rows are listed only for their owner (deny-only, ANDed).
+	"Flow Session": "ai_call_center.flow_guard.pilot_session_query_conditions",
+	"Flow Run": "ai_call_center.flow_guard.pilot_session_query_conditions",
 }
 # SEC-02 contracts: Contact field protection (SEC-02c, docs/12 §1.6; direct child-row writes never
 # run the parent's validate, so its sensitive child DocTypes are hooked too and the handlers ignore
@@ -451,6 +457,7 @@ doc_events = {
 		"validate": [
 			"ai_call_center.nod_access.refuse_assignment_share",
 			"ai_call_center.booking_guard.refuse_booking_share",
+			"ai_call_center.flow_guard.refuse_pilot_session_share",
 		],
 	},
 }

@@ -27,7 +27,7 @@ from typing import Any
 import frappe
 from frappe.utils import now_datetime
 
-from ai_call_center import nod_access, nod_read_audit
+from ai_call_center import boundary, flow_pilot_policy, nod_access, nod_read_audit
 from ai_call_center.api.kb import rfc3339
 from ai_call_center.boundary import Forbidden, NotFound, ai_method, is_ai_role_holder, text
 
@@ -91,11 +91,16 @@ def ticket_detail(ticket_id: str) -> dict[str, Any]:
 		doc = frappe.get_doc(nod_access.TICKET, ticket_id)
 		doc.apply_fieldlevel_read_permissions()
 	data: dict[str, Any] = {"ticket_id": doc.name}
+	flow_request = boundary.current_request()
+	flow_route = flow_request is not None and flow_request.route == "flow"
 	for fieldname in DETAIL_FIELDS:
 		value = doc.get(fieldname)
 		data["team" if fieldname == "agent_group" else fieldname] = (
 			rfc3339(value) if fieldname in DATETIME_FIELDS else value
 		)
+	if flow_route:
+		# Council C-2 (T13): the free-text subject never reaches Flow, whatever it holds. The Nod and REST views are unchanged.
+		data["subject"] = flow_pilot_policy.SUBJECT_PLACEHOLDER
 	data["assigned_to"] = _assignees(doc.get("_assign"))
 	data["created"] = rfc3339(doc.creation)
 	data["version"] = str(doc.modified)
