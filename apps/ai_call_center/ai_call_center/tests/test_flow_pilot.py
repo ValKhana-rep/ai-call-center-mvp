@@ -88,10 +88,16 @@ def _prepared_reports(*names: str) -> Iterator[None]:
 	lookup goes to the real ``frappe.db.get_value``."""
 	real = frappe.db.get_value
 
-	def get_value(doctype: Any, name: Any = None, fieldname: Any = None, *args: Any, **kwargs: Any) -> Any:
+	def get_value(*args: Any, **kwargs: Any) -> Any:
+		# Real signature: ``Database.get_value(doctype, filters=None, fieldname="name", ...)``. Frappe itself calls it by
+		# keyword (``Document.load_from_db`` passes ``doctype=``, ``filters=``, ``fieldname=``), so every call is forwarded
+		# untouched and only the one Report lookup the pilot makes is answered here.
+		doctype = kwargs.get("doctype", args[0] if args else None)
+		name = kwargs.get("filters", args[1] if len(args) > 1 else None)
+		fieldname = kwargs.get("fieldname", args[2] if len(args) > 2 else None)
 		if doctype == "Report" and fieldname == "prepared_report":
 			return 1 if name in names else 0
-		return real(doctype, name, fieldname, *args, **kwargs)
+		return real(*args, **kwargs)
 
 	with patch.object(frappe.db, "get_value", side_effect=get_value):
 		yield

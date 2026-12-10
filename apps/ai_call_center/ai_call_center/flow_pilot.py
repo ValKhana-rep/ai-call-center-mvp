@@ -285,7 +285,7 @@ def _model_facts(name: Any) -> dict[str, Any] | None:
 		"extra_params": doc.get("extra_params"),
 		"modified": get_datetime(doc.modified) if doc.get("modified") else None,
 		"provider_modified": get_datetime(provider.modified)
-		if provider and provider.get("modified")
+		if provider and getattr(provider, "modified", None)
 		else None,
 	}
 
