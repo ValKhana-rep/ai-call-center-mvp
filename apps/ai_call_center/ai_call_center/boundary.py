@@ -773,7 +773,8 @@ def refuse_insights_row_doc_methods(path: str, form_dict: Any) -> None:
 	candidates = _path_targets(path)
 	candidates.extend(_form_targets(form_dict))
 	doctypes = [doctype for doctype, _name in candidates]
-	doctypes.extend(unquote(doctype) for doctype in doctypes if isinstance(doctype, str))
+	# A list, not a generator: a generator over ``doctypes`` would read the items ``extend`` appends to it, and never end.
+	doctypes.extend([unquote(doctype) for doctype in doctypes if isinstance(doctype, str)])
 	from ai_call_center import upstream_guard
 
 	upstream_guard.check_insights_doc_methods(doctypes, _document_method_names(path, form_dict))

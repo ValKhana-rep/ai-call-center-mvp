@@ -26,6 +26,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import signal
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -36,7 +37,7 @@ from unittest.mock import MagicMock, patch
 
 import frappe
 
-from ai_call_center import upstream_guard
+from ai_call_center import boundary, upstream_guard
 from ai_call_center.tests.support import error_type, http
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 from ai_call_center.tests.test_setup_wizard_guard import ACCEPT
@@ -386,3 +387,38 @@ class InsightsRowDocMethodTest(BoundaryTestCase):
 				check(["ToDo", None, 7], ["execute", None])
 				check([], [])
 				self.assertEqual(len(fake.consulted), before, who)
+
+
+class InsightsRowDocMethodCandidateTest(BoundaryTestCase):
+	"""``boundary.refuse_insights_row_doc_methods`` collects the candidate DocTypes before it asks ``upstream_guard``."""
+
+	def collect(self, path: str, form: dict[str, Any]) -> list[Any]:
+		"""The DocTypes handed to the Insights check. A runaway collection is cut off after 3 s, so a regression fails here
+		instead of exhausting the runner (the first version of this function extended a list from a generator over itself)."""
+		seen: list[Any] = []
+
+		def record(doctypes: Any, methods: Any) -> None:
+			seen.extend(doctypes)
+
+		def timed_out(*_: Any) -> None:
+			raise AssertionError("refuse_insights_row_doc_methods did not finish: the candidate list grows without end")
+
+		with patch.object(upstream_guard, "check_insights_doc_methods", record):
+			previous = signal.signal(signal.SIGALRM, timed_out)
+			signal.setitimer(signal.ITIMER_REAL, 3)
+			try:
+				boundary.refuse_insights_row_doc_methods(path, form)
+			finally:
+				signal.setitimer(signal.ITIMER_REAL, 0)
+				signal.signal(signal.SIGALRM, previous)
+		return seen
+
+	def test_a_request_that_names_a_doctype_finishes_with_each_candidate_once_raw_and_once_decoded(self) -> None:
+		self.assertEqual(self.collect("/api/resource/ToDo/x", {}), ["ToDo", "ToDo", "ToDo", "ToDo"])
+		self.assertEqual(self.collect("/", {"dt": "ToDo", "dn": "x"}), ["ToDo", "ToDo"])
+		self.assertEqual(self.collect("/", {"cmd": "run_doc_method"}), [])
+
+	def test_a_percent_encoded_insights_doctype_in_the_path_is_a_decoded_candidate(self) -> None:
+		seen = self.collect("/api/resource/Insights%20Query%20v3/x", {})
+		self.assertIn(QUERY, seen)
+		self.assertIn("Insights%20Query%20v3", seen)
