@@ -336,8 +336,8 @@ doc_events = {
 	# guard masks it before the row is inserted (version_guard.py). Only ONE "Version" key may exist here.
 	"Version": {"before_insert": "ai_call_center.version_guard.mask_user_version"},
 	"User": {
-		# D13: AI principals get the ACC desk module blocked (a Workspace `roles` table cannot deny).
-		"validate": "ai_call_center.desk_access.block_acc_module_for_ai_principals",
+		# D13: refuse (never edit) a save that gives an AI principal a desk role; Workspace roles cannot deny.
+		"validate": "ai_call_center.desk_access.refuse_staff_role_on_ai_principal",
 		# F-EVT (S2): a role change that makes the user booking-blind purges its booking-record shares (never raises).
 		"on_update": [
 			"ai_call_center.staff_sessions.on_user_change",

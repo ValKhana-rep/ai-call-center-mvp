@@ -15,14 +15,20 @@ Rules:
 * staff (``Agent``) and managers (``Agent Manager``) see ``ACC Call Center``;
 * managers see ``ACC Management`` (Insights);
 * ``ACC Flow Pilot`` is the pilot gate for ``ACC Flow``;
-* AI principals see nothing, with a real deny at two levels. The pure table checks the AI roles first, and the
-  apps-screen tile (``has_call_center_access``) follows it. Frappe's Workspace ``roles`` table is allow-any-of and
-  cannot deny, so the workspaces and the Dock rows are denied through the one native lever that can: Frappe's
-  ``Workspace.is_permitted`` returns False when the Workspace's module is in the user's ``block_modules``. A User
-  ``validate`` hook (``block_acc_module_for_ai_principals``) adds the ``AI Call Center`` module to every user that
-  holds an AI principal role, whatever staff role is added later, and a patch does the same for existing users.
-  The AI roles are the boundary's own (``boundary.AI_ROLES``) plus the two Nod principal roles; the root test and
-  the Frappe test assert the pure table matches.
+* AI principals see nothing. An AI principal is a holder of one of the boundary's AI service roles
+  (``boundary.AI_ROLES``: ``AI Receptionist``, ``AI Automation``, ``AI Trusted Runtime``). The Nod roles
+  ``AI Team Supervisor`` and ``AI Operations Manager`` are held by human supervisors and managers and are NOT AI
+  principals here, so they see the workspaces their other roles grant.
+
+How the deny is enforced (Frappe has no native deny for a Workspace: its ``roles`` table is allow-any-of, and
+``get_workspaces`` offers no per-request hook, so nothing here rewrites a user's configuration):
+
+* read time: ``boundary.decline_non_app_request`` answers 403 to every non-app HTTP request of an AI role holder, which
+  includes the desk boot, the workspace, sidebar and Dock reads, and the apps-screen call; the tile is also hidden by
+  ``has_call_center_access``, which checks the AI roles first;
+* write time: ``refuse_staff_role_on_ai_principal`` (a User ``validate`` hook) refuses a save that gives an AI principal
+  a staff, manager or pilot role, or gives a staff holder an AI role. It refuses; it never edits ``block_modules`` or
+  roles, and a user already configured is left alone until someone tries to add the conflicting role.
 
 Nothing here loosens the trusted boundary, protected DocTypes, approvals, audit rows, LEAK-01 masking or the Nod
 MCP gate. It only decides which existing pages a person's desktop offers.
@@ -39,19 +45,10 @@ STAFF_ROLE = "Agent"
 MANAGER_ROLE = "Agent Manager"
 FLOW_PILOT_ROLE = "ACC Flow Pilot"
 
-# Every AI principal role the ACC defines. Checked before any staff role: AI principals see nothing.
-AI_PRINCIPAL_ROLES = frozenset(
-	{
-		"AI Automation",
-		"AI Receptionist",
-		"AI Trusted Runtime",
-		"AI Team Supervisor",
-		"AI Operations Manager",
-	}
-)
-
-ACC_MODULE = "AI Call Center"
-NOD_PRINCIPAL_ROLES = frozenset({"AI Team Supervisor", "AI Operations Manager"})
+# The boundary's AI service roles (``boundary.AI_ROLES``), spelled out so this module imports no Frappe. A Frappe test
+# asserts it equals ``ai_principal_roles()``. Checked before any staff role: AI principals see nothing.
+AI_PRINCIPAL_ROLES = frozenset({"AI Receptionist", "AI Automation", "AI Trusted Runtime"})
+DESK_ROLES = frozenset({STAFF_ROLE, MANAGER_ROLE, FLOW_PILOT_ROLE})
 
 CALL_CENTER_WORKSPACE = "ACC Call Center"
 MANAGEMENT_WORKSPACE = "ACC Management"
@@ -89,18 +86,40 @@ def has_call_center_access(user: str | None = None) -> bool:
 
 
 def ai_principal_roles() -> frozenset[str]:
-	"""The roles that make a user an AI principal: the boundary's AI roles plus the Nod principal roles."""
+	"""The roles that make a user an AI principal: exactly the boundary's own ``AI_ROLES``."""
 	from ai_call_center.boundary import AI_ROLES
 
-	return frozenset(AI_ROLES) | NOD_PRINCIPAL_ROLES
+	return frozenset(AI_ROLES)
 
 
-def block_acc_module_for_ai_principals(doc: Any, method: str | None = None) -> None:
-	"""User ``validate`` hook: an AI principal gets the ACC module in ``block_modules``, so Frappe hides the ACC
-	Workspaces and Dock rows from it even when a staff role is also held. Adds only; ``Administrator`` is skipped."""
+def staff_role_conflict(roles: Iterable[str], before: Iterable[str] = ()) -> frozenset[str]:
+	"""Return the desk roles a save would newly combine with an AI principal role (empty when it is fine). Pure.
+
+	``before`` is the user's roles as stored; only a role this save adds can conflict, so a user that is already
+	configured is never refused for an unrelated edit."""
+	held, stored = frozenset(roles), frozenset(before)
+	added = held - stored
+	if held & AI_PRINCIPAL_ROLES and added & DESK_ROLES:
+		return frozenset(added & DESK_ROLES)
+	if added & AI_PRINCIPAL_ROLES and held & DESK_ROLES:
+		return frozenset(held & DESK_ROLES)
+	return frozenset()
+
+
+def refuse_staff_role_on_ai_principal(doc: Any, method: str | None = None) -> None:
+	"""User ``validate`` hook: refuse a save that would give an AI principal a staff, manager or pilot role. Read-only
+	on the document; it raises and never changes roles or ``block_modules``. ``Administrator`` is skipped."""
+	import frappe
+
 	if doc.name == "Administrator":
 		return
-	if not {row.role for row in doc.get("roles") or []} & ai_principal_roles():
-		return
-	if ACC_MODULE not in {row.module for row in doc.get("block_modules") or []}:
-		doc.append("block_modules", {"module": ACC_MODULE})
+	before = doc.get_doc_before_save()
+	conflict = staff_role_conflict(
+		(row.role for row in doc.get("roles") or []),
+		(row.role for row in (before.get("roles") if before else None) or []),
+	)
+	if conflict:
+		frappe.throw(
+			"An AI principal cannot also hold a staff role ({}).".format(", ".join(sorted(conflict))),
+			frappe.PermissionError,
+		)

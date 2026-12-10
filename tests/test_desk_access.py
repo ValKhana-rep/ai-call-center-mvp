@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import re
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -85,13 +86,24 @@ def test_staff_manager_and_pilot_see_their_workspaces(roles: list[str], expected
         ["AI Receptionist", STAFF],
         ["AI Trusted Runtime", MANAGER, PILOT],
         ["AI Automation", STAFF],
-        ["AI Team Supervisor", MANAGER],
-        ["AI Operations Manager", MANAGER, PILOT],
     ],
 )
 def test_ai_principals_see_nothing_even_with_a_staff_role(roles: list[str]) -> None:
     assert da.visible_workspaces(roles) == frozenset()
     assert da.apps_screen_visible(roles) is False
+
+
+@pytest.mark.parametrize(
+    ("roles", "expected"),
+    [
+        (["AI Team Supervisor", STAFF], {CALL}),
+        (["AI Operations Manager", MANAGER], {CALL, MGMT}),
+        (["AI Operations Manager", MANAGER, PILOT], {CALL, MGMT, FLOW}),
+    ],
+)
+def test_human_nod_role_holders_are_not_ai_principals(roles: list[str], expected: set[str]) -> None:
+    assert not set(roles) & da.AI_PRINCIPAL_ROLES
+    assert da.visible_workspaces(roles) == frozenset(expected)
 
 
 def test_apps_screen_tile_follows_the_workspace_rule() -> None:
@@ -220,65 +232,52 @@ def test_seeded_ai_principals_hold_no_staff_role() -> None:
         if roles & da.AI_PRINCIPAL_ROLES:
             ai_users += 1
             assert not roles & {STAFF, MANAGER, PILOT}, user["name"]
-    assert ai_users >= 3  # the receptionist, trusted runtime and MIS principals are seeded
+    assert (
+        ai_users >= 2
+    )  # the receptionist and trusted runtime principals; the MIS manager is human
 
 
-# --- the server-side deny: AI principals get the ACC module blocked ---------------------------
-
-
-class _Row:
-    def __init__(self, **values: str) -> None:
-        self.__dict__.update(values)
-
-
-class _FakeUser:
-    def __init__(self, name: str, roles: list[str], blocked: list[str] | None = None) -> None:
-        self.name = name
-        self.rows: dict[str, list[Any]] = {
-            "roles": [_Row(role=r) for r in roles],
-            "block_modules": [_Row(module=m) for m in blocked or []],
-        }
-
-    def get(self, field: str) -> list[Any]:
-        return self.rows[field]
-
-    def append(self, field: str, values: dict[str, str]) -> None:
-        self.rows[field].append(_Row(**values))
-
-
-def _block(user: _FakeUser, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    import sys
-
-    fake = ModuleType("ai_call_center.boundary")
-    fake.AI_ROLES = frozenset({"AI Receptionist", "AI Automation", "AI Trusted Runtime"})  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "ai_call_center.boundary", fake)
-    da.block_acc_module_for_ai_principals(user)
-    return [row.module for row in user.get("block_modules")]
+# --- the write-time refusal: an AI principal is never given a desk role -----------------
 
 
 @pytest.mark.parametrize("role", sorted(da.AI_PRINCIPAL_ROLES))
-def test_ai_principal_gets_the_acc_module_blocked_even_with_a_staff_role(
-    role: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    user = _FakeUser("ai@example.test", [role, STAFF, MANAGER])
-    assert _block(user, monkeypatch) == [da.ACC_MODULE]
+@pytest.mark.parametrize("desk", sorted(da.DESK_ROLES))
+def test_adding_a_desk_role_to_an_ai_principal_conflicts(role: str, desk: str) -> None:
+    assert da.staff_role_conflict([role, desk], [role]) == {desk}
+    assert da.staff_role_conflict([role, desk], []) == {desk}  # a new user
+    assert da.staff_role_conflict([role, desk], [desk]) == {desk}  # adding the AI role to staff
 
 
-def test_block_is_added_once_and_never_for_staff_or_administrator(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert _block(
-        _FakeUser("a@example.test", ["AI Receptionist"], [da.ACC_MODULE]), monkeypatch
-    ) == [da.ACC_MODULE]
-    assert _block(_FakeUser("s@example.test", [STAFF, MANAGER]), monkeypatch) == []
-    assert _block(_FakeUser("Administrator", ["AI Receptionist"]), monkeypatch) == []
-
-
-def test_user_validate_hook_and_patch_are_registered() -> None:
-    hooks_src = (PACKAGE / "hooks.py").read_text(encoding="utf-8")
+def test_unchanged_or_unrelated_roles_never_conflict() -> None:
     assert (
-        '"validate": "ai_call_center.desk_access.block_acc_module_for_ai_principals"' in hooks_src
+        da.staff_role_conflict([PILOT, "AI Receptionist"], [PILOT, "AI Receptionist"])
+        == frozenset()
     )
-    patches = (PACKAGE / "patches.txt").read_text(encoding="utf-8")
-    assert "ai_call_center.patches.v0_1.block_acc_module_for_ai_principals" in patches
-    assert (PACKAGE / "patches" / "v0_1" / "block_acc_module_for_ai_principals.py").is_file()
+    assert (
+        da.staff_role_conflict(["AI Receptionist", "Sales User"], ["AI Receptionist"])
+        == frozenset()
+    )
+    assert da.staff_role_conflict([STAFF, MANAGER], [STAFF]) == frozenset()
+    # Human Nod role holders are not AI principals.
+    assert da.staff_role_conflict(["AI Team Supervisor", STAFF], []) == frozenset()
+    assert da.staff_role_conflict(["AI Operations Manager", MANAGER], []) == frozenset()
+
+
+def test_ai_principal_roles_are_exactly_the_boundary_roles() -> None:
+    # boundary.py uses syntax this interpreter cannot parse, so read the constants textually.
+    source = (PACKAGE / "boundary.py").read_text(encoding="utf-8")
+    found = {
+        name: re.search(rf'^{name} = "([^"]+)"', source, re.MULTILINE)
+        for name in ("AI_RECEPTIONIST", "AI_AUTOMATION", "AI_TRUSTED_RUNTIME")
+    }
+    expected = {m.group(1) for m in found.values() if m}
+    assert len(expected) == 3
+    assert "AI_ROLES = frozenset({AI_RECEPTIONIST, AI_AUTOMATION, AI_TRUSTED_RUNTIME})" in source
+    assert expected == da.AI_PRINCIPAL_ROLES
+
+
+def test_user_validate_hook_is_registered_and_no_user_config_is_rewritten() -> None:
+    hooks_src = (PACKAGE / "hooks.py").read_text(encoding="utf-8")
+    assert '"validate": "ai_call_center.desk_access.refuse_staff_role_on_ai_principal"' in hooks_src
+    assert not (PACKAGE / "patches" / "v0_1" / "block_acc_module_for_ai_principals.py").exists()
+    assert "block_acc_module" not in (PACKAGE / "patches.txt").read_text(encoding="utf-8")

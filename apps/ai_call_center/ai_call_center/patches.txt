@@ -6,4 +6,3 @@
 ai_call_center.patches.v0_1.align_journal_fields_with_docs12
 ai_call_center.patches.v0_1.set_confirmation_ttl_default
 ai_call_center.patches.v0_1.mask_proposal_reason_contacts
-ai_call_center.patches.v0_1.block_acc_module_for_ai_principals

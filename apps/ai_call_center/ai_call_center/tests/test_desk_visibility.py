@@ -102,42 +102,51 @@ class TestStaffSeesCallCenter(DeskVisibilityCase):
 
 
 class TestAIPrincipalsSeeNothing(DeskVisibilityCase):
-	def test_ai_principals_with_only_ai_roles_see_nothing(self) -> None:
+	def test_ai_principals_see_nothing(self) -> None:
 		for role in sorted(da.AI_PRINCIPAL_ROLES):
 			with self.subTest(role=role):
 				self.as_user(self.user([role]))
 				self.assertEqual(self.tile(), [])
 				self.assertEqual(self.workspaces(), set())
 				self.assertEqual(self.rail(), set())
+				self.assertFalse(da.has_call_center_access(frappe.session.user))
 
-	def test_ai_principals_see_nothing_even_with_a_staff_role(self) -> None:
+	def test_a_save_that_gives_an_ai_principal_a_desk_role_is_refused(self) -> None:
 		for roles in (
 			["AI Receptionist", da.STAFF_ROLE],
 			["AI Trusted Runtime", da.MANAGER_ROLE, da.FLOW_PILOT_ROLE],
-			["AI Operations Manager", da.MANAGER_ROLE],
+			["AI Automation", da.MANAGER_ROLE],
 		):
-			with self.subTest(roles=roles):
-				self.as_user(self.user(roles))
-				self.assertEqual(self.tile(), [])
-				self.assertEqual(self.workspaces(), set())
-				self.assertEqual(self.rail(), set())
-				self.assertFalse(da.has_call_center_access(frappe.session.user))
+			with self.subTest(roles=roles), self.assertRaises(frappe.PermissionError):
+				self.user(roles)
 
-	def test_the_block_survives_a_staff_role_added_later(self) -> None:
+	def test_adding_a_desk_role_later_is_refused_and_changes_nothing(self) -> None:
 		name = self.user(["AI Receptionist"])
 		doc = frappe.get_doc("User", name)
 		doc.append("roles", {"role": da.MANAGER_ROLE})
+		with self.assertRaises(frappe.PermissionError):
+			doc.save(ignore_permissions=True)
+		self.assertEqual({row.role for row in frappe.get_doc("User", name).roles}, {"AI Receptionist"})
+		self.assertEqual(frappe.get_doc("User", name).get_blocked_modules(), [])
+
+	def test_an_unrelated_edit_of_an_ai_principal_is_not_refused(self) -> None:
+		name = self.user(["AI Receptionist"])
+		doc = frappe.get_doc("User", name)
+		doc.first_name = "D13b"
 		doc.save(ignore_permissions=True)
-		frappe.db.commit()
-		self.as_user(name)
-		self.assertEqual(self.workspaces(), set())
 
 	def test_ai_role_table_matches_the_boundary(self) -> None:
 		self.assertEqual(da.ai_principal_roles(), da.AI_PRINCIPAL_ROLES)
 
-	def test_a_staff_user_is_not_blocked(self) -> None:
-		doc = frappe.get_doc("User", self.user([da.STAFF_ROLE]))
-		self.assertNotIn(da.ACC_MODULE, doc.get_blocked_modules())
+
+class TestHumanNodRoleHoldersAreNotAIPrincipals(DeskVisibilityCase):
+	def test_supervisor_and_manager_roles_keep_the_workspaces_their_staff_role_grants(self) -> None:
+		self.as_user(self.user(["AI Team Supervisor", da.STAFF_ROLE]))
+		self.assertEqual(len(self.tile()), 1)
+		self.assertEqual(self.workspaces(), {da.CALL_CENTER_WORKSPACE})
+		self.as_user(self.user(["AI Operations Manager", da.MANAGER_ROLE]))
+		self.assertEqual(self.workspaces(), {da.CALL_CENTER_WORKSPACE, da.MANAGEMENT_WORKSPACE})
+		self.assertEqual(self.rail(), {da.CALL_CENTER_WORKSPACE, da.MANAGEMENT_WORKSPACE})
 
 
 class TestShippedRecords(DeskVisibilityCase):
