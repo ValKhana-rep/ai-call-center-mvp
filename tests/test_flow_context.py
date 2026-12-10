@@ -142,3 +142,23 @@ def test_minute_precision_drops_only_the_seconds() -> None:
 def test_minute_precision_refuses_a_value_without_seconds(bad: str) -> None:
     with pytest.raises(ValueError):
         ctx.minute_precision(bad)
+
+
+@pytest.mark.parametrize("status", ["Open", "Paused", "Replied", "", None])
+def test_open_statuses_are_served(status: str | None) -> None:
+    # Orchestrator ruling (T19 rule, rev 3.4/3.5): "open" means not Resolved and not Closed.
+    assert _served(status_category=status)["customer_on_file"] is True
+
+
+@pytest.mark.parametrize("status", ["Resolved", "Closed"])
+def test_only_resolved_and_closed_withhold(status: str) -> None:
+    assert _served(status_category=status)["customer_on_file"] is False
+    assert frozenset({"Resolved", "Closed"}) == ctx.CLOSED_STATUS_CATEGORIES
+
+
+def test_ticket_context_is_absent_from_the_nod_mcp_module() -> None:
+    # FA-23: nod_mcp.py names no ticket_context route, so it cannot appear in a Nod tools/list.
+    source = (REPO / "apps" / "ai_call_center" / "ai_call_center" / "nod_mcp.py").read_text(
+        encoding="utf-8"
+    )
+    assert "ticket_context" not in source
