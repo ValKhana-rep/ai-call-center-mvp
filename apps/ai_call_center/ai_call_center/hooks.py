@@ -353,8 +353,13 @@ doc_events = {
 		"before_insert": [
 			"ai_call_center.flow_guard.admit_flow_session",
 			"ai_call_center.flow_pilot.pin_session",
-		]
+		],
+		# Round 4: the model of an existing pilot session is frozen (the daemon route is kept consistent by refusing
+		# mutation, not by synchronising it).
+		"validate": "ai_call_center.flow_pilot.refuse_model_change",
 	},
+	# Round 4: an approved pilot model id may not carry Extra Params (they are merged into the model request).
+	"Flow Model": {"validate": "ai_call_center.flow_pilot.validate_flow_model"},
 	# Round 4 (docs/12 §2.7): knowledge ingestion sends source content to the embedding provider with no session, so a
 	# knowledge source and an embedding model are default-denied (the allowed sets are empty). Only ONE key per DocType.
 	"Flow Knowledge Source": {

@@ -70,6 +70,7 @@ from hmac import compare_digest
 from typing import Any
 
 import frappe
+from frappe.utils import get_datetime
 
 from ai_call_center import boundary, flow_pilot_policy, nod_access, nod_mcp
 
@@ -188,7 +189,7 @@ FLOW_PILOT_ROLE = nod_access.MANAGER_ROLE
 FLOW_ALLOWED_AGENTS: frozenset[str] = frozenset({"ACC Management Assistant"})
 # The provider MODEL IDs (``Flow Model.model_id``: Flow stores ``custom_openai/<OpenRouter id>``) the owner approved, never
 # the Flow Model's document name (its title: ``flow_model.json`` ``autoname: field:title``). Checked by
-# :func:`_flow_model_approved`. The pilot's default and its one fallback (``flow_pilot_policy.APPROVED_MODEL_IDS``).
+# :func:`_models_outside_approved_set`. The pilot's default and its one fallback (``flow_pilot_policy.APPROVED_MODEL_IDS``).
 FLOW_APPROVED_MODELS: frozenset[str] = frozenset(
 	{"custom_openai/anthropic/claude-haiku-5.5", "custom_openai/openai/gpt-oss-120b"}
 )
@@ -202,6 +203,10 @@ FLOW_ALLOWED_KNOWLEDGE_SOURCE_TYPES: frozenset[str] = frozenset()
 FLOW_API_MODULE = "frappe.flow.api.api"
 FLOW_API_PREFIX = f"{FLOW_API_MODULE}."
 FLOW_TURN_METHODS: frozenset[str] = frozenset({"run", "resume", "screen_result", "compact"})
+# Session-state mutations refused outright for a PILOT session (round 4): ``set_model`` (db_set of the model and a daemon
+# config push) and ``rewind`` (the daemon transcript changes its effective model). The daemon route is held consistent
+# with the database by refusing mutation, not by synchronising it (docs/12 §2.7).
+FLOW_PILOT_FROZEN_METHODS: frozenset[str] = frozenset({"set_model", "rewind"})
 FLOW_KNOWLEDGE_AUDIT_ACTION = "flow.knowledge_refused"
 FLOW_KNOWLEDGE_SOURCE_REFUSAL = "flow_knowledge_source_refused"
 FLOW_EMBEDDING_MODEL_REFUSAL = "flow_embedding_model_refused"
@@ -352,9 +357,10 @@ def _flow_callback_request() -> bool:
 def _turn_method_of(name: str) -> str | None:
 	"""The Flow session-turn method (:data:`FLOW_TURN_METHODS`) that ``name`` dispatches, else None. By name, and for any
 	other Flow-namespaced name by the function it resolves to (a re-export of the same function)."""
+	watched = FLOW_TURN_METHODS | FLOW_PILOT_FROZEN_METHODS
 	if name.startswith(FLOW_API_PREFIX):
 		suffix = name[len(FLOW_API_PREFIX) :]
-		return suffix if suffix in FLOW_TURN_METHODS else None
+		return suffix if suffix in watched else None
 	if not name.startswith("frappe.flow."):
 		return None
 	try:
@@ -362,7 +368,7 @@ def _turn_method_of(name: str) -> str | None:
 	except Exception:
 		return None
 	function = getattr(fn, "__name__", "")
-	if getattr(fn, "__module__", "") == FLOW_API_MODULE and function in FLOW_TURN_METHODS:
+	if getattr(fn, "__module__", "") == FLOW_API_MODULE and function in watched:
 		return str(function)
 	return None
 
@@ -428,8 +434,13 @@ def refuse_flow_session_turn() -> None:
 	if session is None:
 		return  # an unknown session: Flow refuses it itself
 	owner, source, agent = session
+	frozen = method in FLOW_PILOT_FROZEN_METHODS
+	if frozen and not _is_pilot_agent(agent):
+		return  # set_model / rewind are refused for pilot sessions only; other agents are left to admission as before
 	reason: str | None = FLOW_TRIGGER_REFUSAL if source == FLOW_TRIGGER_SOURCE else None
 	count = 0
+	if reason is None and frozen:
+		reason = flow_pilot_policy.SESSION_FROZEN
 	if reason is None:
 		# The owner (whose memory, tools and context the turn carries) and the caller (whose text and screen it carries)
 		# must each be admitted: a shared session cannot be used to type into a pilot session from a non-pilot account.
@@ -441,7 +452,7 @@ def refuse_flow_session_turn() -> None:
 	if reason is None:
 		reason = _pilot_turn_refusal(
 			session_id.strip(), agent
-		)  # Council D2 pilot: on, unheld, model route pinned
+		)  # Council D2 pilot: on, unheld, model route pinned and unchanged since the session started
 	if reason is None:
 		return
 	details: dict[str, Any] = {"refusal": reason, "method": method}
@@ -719,6 +730,14 @@ def _session_policy(session_id: Any) -> tuple[str | None, str | None]:
 	return (row.approval_mode, row.model) if row else (None, None)
 
 
+def _session_created(session_id: Any) -> Any:
+	"""The creation time of a Flow Session (the moment its model route was pinned), or None when unknown."""
+	if not isinstance(session_id, str) or not frappe.db.exists("DocType", "Flow Session"):
+		return None
+	value = frappe.db.get_value("Flow Session", session_id, "creation")
+	return get_datetime(value) if value else None
+
+
 def _is_pilot_agent(agent: Any) -> bool:
 	return isinstance(agent, str) and agent in flow_pilot_policy.PILOT_AGENTS
 
@@ -733,8 +752,10 @@ def _pilot_refusal(session_id: Any, agent: Any, tool: Any, args: Any) -> str | N
 	from ai_call_center import flow_pilot
 
 	mode, model = _session_policy(session_id)
-	return flow_pilot.run_refusal(str(agent), model) or flow_pilot_policy.refusal(
-		str(agent), mode, tool, args
+	return (
+		flow_pilot.run_refusal(str(agent), model, _session_created(session_id))
+		or flow_pilot_policy.refusal(str(agent), mode, tool, args)
+		or flow_pilot.prepared_report_refusal(tool, args)
 	)
 
 
@@ -745,7 +766,7 @@ def _pilot_turn_refusal(session_id: str, agent: Any) -> str | None:
 		return None
 	from ai_call_center import flow_pilot
 
-	return flow_pilot.run_refusal(str(agent), _session_policy(session_id)[1])
+	return flow_pilot.run_refusal(str(agent), _session_policy(session_id)[1], _session_created(session_id))
 
 
 def _clamp_report_limit(tool: str, args: Any) -> None:
@@ -755,6 +776,18 @@ def _clamp_report_limit(tool: str, args: Any) -> None:
 		limit = args.get("limit")
 		if isinstance(limit, int) and not isinstance(limit, bool) and limit > FLOW_REPORT_MAX_LIMIT:
 			args["limit"] = FLOW_REPORT_MAX_LIMIT
+
+
+def _force_live_report(tool: str, args: Any) -> None:
+	"""Make a Flow-served report call live-only: set ``ignore_prepared_report`` in the arguments of a ``call_api`` to the
+	report runner (``frappe.desk.query_report.run`` otherwise serves a cached Prepared Report without calling the report's
+	``execute``, so the subject placeholder would not run). The built-in ``run_report`` already passes it. Belt and braces
+	with the pilot's refusal of prepared reports (:func:`ai_call_center.flow_pilot.prepared_report_refusal`)."""
+	if tool != FLOW_CALL_TOOL or not isinstance(args, dict):
+		return
+	inner = args.get("args")
+	if isinstance(inner, dict):
+		inner["ignore_prepared_report"] = True
 
 
 def flow_masking_hook() -> Callable[..., Any] | None:
@@ -833,6 +866,7 @@ def gate() -> None:
 	if reason is not None:
 		_refuse_tool(reason, owner=owner, tool=tool, method=method)
 	_clamp_report_limit(str(tool), args)
+	_force_live_report(str(tool), args)
 	# ``mode = confirm`` only builds the approval prompt: no data is served, so no read is expected.
 	if payload.get("mode") in (None, "execute"):
 		frappe.local.flow_report_read = _report_read_intent(owner, str(tool), args)
@@ -1177,19 +1211,14 @@ def admit_flow_session(doc: Any, method: str | None = None) -> None:
 	)
 
 
-def _flow_model_id(model: Any) -> str | None:
-	"""The provider model id (``Flow Model.model_id``) of the Flow Model document named ``model``, or None when the name is
-	empty, the document is gone or it has no model id. The document NAME is the model's title, not its id."""
-	if not isinstance(model, str) or not model:
-		return None
-	value = frappe.db.get_value("Flow Model", model, "model_id")
-	return value if isinstance(value, str) and value else None
-
-
-def _flow_model_approved(model: Any) -> bool:
-	"""Whether the Flow Model document ``model`` carries a provider model id that is in :data:`FLOW_APPROVED_MODELS`."""
-	model_id = _flow_model_id(model)
-	return model_id is not None and model_id in FLOW_APPROVED_MODELS
+def flow_model_extra_params_violations() -> list[str]:
+	"""Flow Models that carry an approved pilot model id and Extra Params outside the allowlist (empty), by name."""
+	rows = frappe.get_all(
+		"Flow Model",
+		filters={"model_id": ["in", sorted(FLOW_APPROVED_MODELS)]},
+		fields=["name", "extra_params"],
+	)
+	return sorted(row.name for row in rows if flow_pilot_policy.extra_params_refusal(row.get("extra_params")))
 
 
 def refuse_flow_knowledge_source(doc: Any, method: str | None = None) -> None:
@@ -1216,8 +1245,8 @@ def refuse_flow_knowledge_source(doc: Any, method: str | None = None) -> None:
 
 
 def refuse_flow_embedding_model(doc: Any, method: str | None = None) -> None:
-	"""``before_validate`` doc_event on Flow Knowledge Settings (hooks.py): refuse to configure an embedding model whose provider
-	model id is not in :data:`FLOW_APPROVED_MODELS` (empty), default deny (round 4, Sol 2).
+	"""``before_validate`` doc_event on Flow Knowledge Settings (hooks.py): refuse to configure ANY embedding model, default deny
+	(round 4, Sol 2; round 4 of #52: the pilot keeps it empty, an approved chat model id on another endpoint was no control).
 
 	Every embedding call (``embed_texts``: knowledge ingestion, knowledge search, memory vectors, chat attachment indexing)
 	needs ``Flow Knowledge Settings.embedding_model`` (``frappe/flow/knowledge/embedder.py:_embedding_config``), and saving
@@ -1225,7 +1254,7 @@ def refuse_flow_embedding_model(doc: Any, method: str | None = None) -> None:
 	``before_validate``). Leaving it empty, or clearing it, is always allowed. An embedding model already set is a cutover
 	item (``flow_model_configuration``)."""
 	model = doc.get("embedding_model")
-	if not model or _flow_model_approved(model):
+	if not model:
 		return
 	_refuse(
 		FlowKnowledgeRefused,
@@ -1289,9 +1318,11 @@ def assert_flow_controls() -> dict[str, list[str]]:
 	* ``flow_user_holders_without_pilot_role``: users holding ``Flow User`` without :data:`FLOW_PILOT_ROLE`.
 	* ``flow_system_manager_pilot_holders``: users holding ``System Manager`` together with :data:`FLOW_PILOT_ROLE` or
 	  ``Flow User``, by user name only. They are never admitted (the self-grant control), so each is a role grant to remove.
-	* ``flow_model_configuration``: ``Flow Settings.small_model`` (the helper model, which receives chat content for
-	  titles) and ``Flow Knowledge Settings.embedding_model`` when the Flow Model it names has a provider model id outside
-	  :data:`FLOW_APPROVED_MODELS` (the id is read from the Flow Model document, whose name is its title).
+	* ``flow_model_configuration``: ``Flow Settings.small_model`` (the helper model: titles, suggested replies over the whole
+	  transcript, the Auto reviewer) and ``Flow Knowledge Settings.embedding_model`` when EITHER is set at all. The pilot
+	  requires both empty: each is a separate inference route with its own credentials, so an approved id is no control.
+	* ``flow_model_extra_params``: every Flow Model with an approved pilot model id and non-empty Extra Params (merged into
+	  the model request by the harness; the pilot allows none).
 	* ``flow_models_outside_approved_set``: every **enabled** Flow Model whose provider model id is outside
 	  :data:`FLOW_APPROVED_MODELS`, as its document name (the models a pilot session could still pick: ``set_model``).
 	* ``flow_knowledge_sources``: every ``Flow Knowledge Source`` row (its content is embedded by the embedding provider).
@@ -1322,6 +1353,7 @@ def assert_flow_controls() -> dict[str, list[str]]:
 		"flow_user_holders_without_pilot_role": _flow_user_holders_without_pilot_role(),
 		"flow_system_manager_pilot_holders": _system_manager_pilot_holders(),
 		"flow_model_configuration": _unapproved_model_configuration(),
+		"flow_model_extra_params": flow_model_extra_params_violations(),
 		"flow_models_outside_approved_set": _models_outside_approved_set(),
 		"flow_knowledge_sources": sorted(frappe.get_all("Flow Knowledge Source", pluck="name")),
 		"flow_tools_shadowing_builtins": shadowing_tool_violations(
@@ -1430,13 +1462,12 @@ def _system_manager_pilot_holders() -> list[str]:
 
 def _unapproved_model_configuration() -> list[str]:
 	"""The helper (``Flow Settings.small_model``) and embedding (``Flow Knowledge Settings.embedding_model``) models when
-	the Flow Model they name does not carry a provider model id in :data:`FLOW_APPROVED_MODELS`, as
-	``"<doctype>.<field>: <Flow Model name>"``. Both fields are Links to a Flow Model **document** (named by its title),
-	so the id is read from that document (:func:`_flow_model_approved`), never compared with the name. Empty is fine."""
+	either is set, as ``"<doctype>.<field>: <Flow Model name>"``. The pilot requires both empty (default deny): they are
+	separate inference routes with their own credentials, which the pinned session model does not cover."""
 	found = []
 	for doctype, field in (("Flow Settings", "small_model"), ("Flow Knowledge Settings", "embedding_model")):
 		value = frappe.db.get_single_value(doctype, field)
-		if value and not _flow_model_approved(value):
+		if value:
 			found.append(f"{doctype}.{field}: {value}")
 	return sorted(found)
 

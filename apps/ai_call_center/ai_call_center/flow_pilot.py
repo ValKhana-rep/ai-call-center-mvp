@@ -45,6 +45,7 @@ from __future__ import annotations
 from typing import Any
 
 import frappe
+from frappe.utils import get_datetime
 
 from ai_call_center import flow_guard, flow_pilot_policy, nod_mcp
 
@@ -149,8 +150,16 @@ def _upsert_provider() -> None:
 		if frappe.db.exists("Flow Provider", PROVIDER)
 		else frappe.new_doc("Flow Provider", provider=PROVIDER)
 	)
-	doc.update({"enabled": 1, "base_url": OPENROUTER_BASE_URL})
+	wanted = {"enabled": 1, "base_url": OPENROUTER_BASE_URL}
+	if not doc.is_new() and _same(doc, wanted):
+		return  # an unchanged row is not saved: a save moves ``modified``, which the session pin watches
+	doc.update(wanted)
 	doc.save(ignore_permissions=True)
+
+
+def _same(doc: Any, wanted: dict[str, Any]) -> bool:
+	"""Whether ``doc`` already holds every wanted value (blank and missing text are equal)."""
+	return all((doc.get(key) or "") == (value or "") for key, value in wanted.items())
 
 
 def _upsert_model(model: str) -> None:
@@ -161,11 +170,15 @@ def _upsert_model(model: str) -> None:
 		"provider": PROVIDER,
 		"model_id": flow_pilot_policy.canonical_model_id(model),
 		"base_url": OPENROUTER_BASE_URL,
+		"extra_params": None,  # (a JSON column rejects "") no extra parameter can re-route the request (flow_pilot_policy.ALLOWED_EXTRA_PARAMS)
 	}
 	roles = [{"role": AGENTS[title]["role"]} for title in AGENTS]
 	if frappe.db.exists("Flow Model", MODEL_TITLE):
 		doc = frappe.get_doc("Flow Model", MODEL_TITLE)
-		doc.update({**values, "enabled": 1})
+		wanted = {**values, "enabled": 1}
+		if _same(doc, wanted) and {r.role for r in doc.get("roles") or []} == {r["role"] for r in roles}:
+			return  # unchanged: not saved, so ``modified`` (watched by the session pin) only moves on a real change
+		doc.update(wanted)
 		doc.set("roles", roles)
 		doc.save(ignore_permissions=True)
 		return
@@ -233,7 +246,22 @@ def state_refusal() -> str | None:
 		return flow_pilot_policy.NO_PROVIDER
 	if flow_guard.flow_masking_hook() is None:
 		return flow_guard.MASKING_UNAVAILABLE
-	return None
+	return aux_model_refusal()
+
+
+def aux_model_refusal() -> str | None:
+	"""The pilot needs ``Flow Settings.small_model`` (the helper: titles, suggested replies, the Auto reviewer) and
+	``Flow Knowledge Settings.embedding_model`` EMPTY. Each is a separate inference route with its own credentials that the
+	pinned session model does not cover, so any value is refused at session start, callback and turn."""
+	if not (
+		frappe.db.exists("DocType", "Flow Settings")
+		and frappe.db.exists("DocType", "Flow Knowledge Settings")
+	):
+		return None
+	return flow_pilot_policy.aux_model_refusal(
+		frappe.db.get_single_value("Flow Settings", "small_model"),
+		frappe.db.get_single_value("Flow Knowledge Settings", "embedding_model"),
+	)
 
 
 def _model_facts(name: Any) -> dict[str, Any] | None:
@@ -242,7 +270,7 @@ def _model_facts(name: Any) -> dict[str, Any] | None:
 		return None
 	doc = frappe.get_doc("Flow Model", name)
 	provider = (
-		frappe.db.get_value("Flow Provider", doc.provider, ["enabled", "base_url"], as_dict=True)
+		frappe.db.get_value("Flow Provider", doc.provider, ["enabled", "base_url", "modified"], as_dict=True)
 		if doc.provider and frappe.db.exists("Flow Provider", doc.provider)
 		else None
 	)
@@ -254,19 +282,69 @@ def _model_facts(name: Any) -> dict[str, Any] | None:
 		"has_api_key": bool(doc.get_password("api_key", raise_exception=False)),
 		"provider_enabled": bool(provider and provider.enabled),
 		"provider_base_url": provider.base_url if provider else None,
+		"extra_params": doc.get("extra_params"),
+		"modified": get_datetime(doc.modified) if doc.get("modified") else None,
+		"provider_modified": get_datetime(provider.modified)
+		if provider and provider.get("modified")
+		else None,
 	}
 
 
-def model_refusal(session_model: Any, agent: str) -> str | None:
+def model_refusal(session_model: Any, agent: str, session_created: Any = None) -> str | None:
 	"""The refusal reason when the model a session of ``agent`` uses (the session's own, else the agent's) is not the
-	approved OpenRouter route (:func:`flow_pilot_policy.model_refusal`), else None."""
+	approved OpenRouter route (:func:`flow_pilot_policy.model_refusal`), or when its row was modified after the session
+	was created (``session_created``), else None."""
 	name = session_model or frappe.db.get_value("Flow Agent", agent, "model")
-	return flow_pilot_policy.model_refusal(_model_facts(name))
+	return flow_pilot_policy.model_refusal(_model_facts(name), session_created)
 
 
-def run_refusal(agent: str, session_model: Any) -> str | None:
+def run_refusal(agent: str, session_model: Any, session_created: Any = None) -> str | None:
 	"""The state and model checks for a session of the pilot ``agent``: used on a tool callback and on a session turn."""
-	return state_refusal() or model_refusal(session_model, agent)
+	return state_refusal() or model_refusal(session_model, agent, session_created)
+
+
+def prepared_report_refusal(tool: Any, args: Any) -> str | None:
+	"""Reports a pilot run may name must be live: a Report with ``prepared_report`` set is refused. It would be served from
+	a cached Prepared Report (so the report function, and its subject placeholder, would not run) or dispatched to a
+	background job that delivers without the HTTP gate. Refusing is simpler and safer than masking at delivery."""
+	name = flow_pilot_policy.report_name_of(tool, args)
+	if name and frappe.db.get_value("Report", name, "prepared_report"):
+		return flow_pilot_policy.PREPARED_REPORT_REFUSED
+	return None
+
+
+def validate_flow_model(doc: Any, method: str | None = None) -> None:
+	"""``validate`` doc_event on Flow Model (hooks.py): a model that carries an approved pilot model id may not be saved
+	with Extra Params outside the allowlist (empty), for a new model and an edited one alike (``before_validate`` is
+	not used: Flow's own ``validate`` parses the JSON, this runs first on the raw value)."""
+	if doc.get("model_id") not in flow_pilot_policy.APPROVED_MODEL_IDS:
+		return
+	reason = flow_pilot_policy.extra_params_refusal(doc.get("extra_params"))
+	if reason is None:
+		return
+	flow_guard._refuse(
+		flow_guard.FlowSessionRefused,
+		flow_guard.FLOW_SESSION_AUDIT_ACTION,
+		actor=frappe.session.user or "Guest",
+		details={"refusal": reason, "doctype": "Flow Model"},
+		result_code=reason,
+	)
+
+
+def refuse_model_change(doc: Any, method: str | None = None) -> None:
+	"""``validate`` doc_event on Flow Session: the model of an existing pilot session may not be changed by a document
+	save (the daemon holds the route it was started with; it is kept consistent by refusing mutation, not by
+	synchronising). ``FlowSession.set_model`` and ``rewind`` write with ``db_set`` and are refused at the request
+	(:func:`flow_guard.refuse_flow_session_turn`)."""
+	if doc.get("agent") not in AGENTS or doc.is_new() or not doc.has_value_changed("model"):
+		return
+	flow_guard._refuse(
+		flow_guard.FlowSessionRefused,
+		flow_guard.FLOW_SESSION_AUDIT_ACTION,
+		actor=frappe.session.user or "Guest",
+		details={"refusal": flow_pilot_policy.SESSION_FROZEN, "field": "model"},
+		result_code=flow_pilot_policy.SESSION_FROZEN,
+	)
 
 
 def pin_session(doc: Any, method: str | None = None) -> None:
@@ -277,6 +355,9 @@ def pin_session(doc: Any, method: str | None = None) -> None:
 	agent = doc.get("agent")
 	if agent not in AGENTS:
 		return
+	doc.approval_mode = (
+		"Ask"  # the pilot is Ask-only; Flow's default is Auto (a native field, set before insert)
+	)
 	reason = run_refusal(agent, doc.get("model"))
 	if reason is None:
 		return

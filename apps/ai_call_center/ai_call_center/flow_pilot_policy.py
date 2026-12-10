@@ -24,6 +24,7 @@ still equal those names, so a rename there fails CI.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -95,6 +96,12 @@ APPROVED_OPENROUTER_MODELS: tuple[str, ...] = (DEFAULT_MODEL, FALLBACK_MODEL)
 APPROVED_MODEL_IDS: frozenset[str] = frozenset(f"{PROVIDER}/{model}" for model in APPROVED_OPENROUTER_MODELS)
 
 MODEL_NOT_APPROVED = "flow_pilot_model_not_approved"
+EXTRA_PARAMS_REFUSED = "flow_pilot_extra_params_refused"
+MODEL_CHANGED_SINCE_PIN = "flow_pilot_model_changed_since_pin"
+HELPER_MODEL_SET = "flow_pilot_helper_model_set"
+EMBEDDING_MODEL_SET = "flow_pilot_embedding_model_set"
+SESSION_FROZEN = "flow_pilot_session_frozen"
+PREPARED_REPORT_REFUSED = "flow_pilot_prepared_report_refused"
 ENDPOINT_NOT_PINNED = "flow_pilot_endpoint_not_pinned"
 PILOT_DISABLED = "flow_pilot_disabled"
 NO_PROVIDER = "flow_pilot_no_provider"
@@ -110,7 +117,52 @@ def _same_url(value: Any, expected: str) -> bool:
 	return isinstance(value, str) and value.strip().rstrip("/") == expected
 
 
-def model_refusal(facts: Mapping[str, Any] | None) -> str | None:
+# Flow Model "Extra Params" (a JSON object) is merged by the harness into the model request AFTER the model name and
+# messages (``flow/harness/.../model/litellm.py``), so a key such as ``model``, ``api_base``, ``base_url`` or ``api_key``
+# could re-route an approved model row. The pilot allows no extra parameter at all: the allowlist is EMPTY on purpose
+# (simplest fail-closed control; widen it only by a reviewed change). Empty, ``{}`` and blank text are fine.
+ALLOWED_EXTRA_PARAMS: frozenset[str] = frozenset()
+
+
+def extra_params_refusal(raw: Any) -> str | None:
+	""":data:`EXTRA_PARAMS_REFUSED` unless ``raw`` (a Flow Model's Extra Params: JSON text, a dict, or empty) is empty or
+	holds only keys in :data:`ALLOWED_EXTRA_PARAMS`. Text that is not a JSON object is refused (fail closed)."""
+	if raw is None:
+		return None
+	value: Any = raw
+	if isinstance(raw, str):
+		if not raw.strip():
+			return None
+		try:
+			value = json.loads(raw)
+		except ValueError:
+			return EXTRA_PARAMS_REFUSED
+	if not isinstance(value, dict):
+		return EXTRA_PARAMS_REFUSED
+	if all(isinstance(key, str) and key in ALLOWED_EXTRA_PARAMS for key in value):
+		return None
+	return EXTRA_PARAMS_REFUSED
+
+
+def aux_model_refusal(small_model: Any, embedding_model: Any) -> str | None:
+	"""The helper (``Flow Settings.small_model``) and embedding (``Flow Knowledge Settings.embedding_model``) models are
+	separate inference routes with their own credentials, outside the pinned session model. The pilot requires BOTH to be
+	empty (default deny); any value is refused."""
+	if small_model:
+		return HELPER_MODEL_SET
+	if embedding_model:
+		return EMBEDDING_MODEL_SET
+	return None
+
+
+def report_name_of(tool: Any, args: Any) -> str | None:
+	"""The report a ``run_report`` / ``call_api`` (report runner) call names, or None."""
+	inner = args.get("args") if tool == CALL_TOOL and isinstance(args, dict) else args
+	name = inner.get("report_name") if isinstance(inner, dict) else None
+	return name if isinstance(name, str) else None
+
+
+def model_refusal(facts: Mapping[str, Any] | None, session_created: Any = None) -> str | None:
 	"""The refusal reason when the model a pilot session would use is not the approved OpenRouter route, else None.
 
 	``facts`` are read from the Flow Model and its Flow Provider by the caller: ``model_id``, ``provider``, ``enabled``,
@@ -130,6 +182,14 @@ def model_refusal(facts: Mapping[str, Any] | None) -> str | None:
 		facts.get("provider_base_url"), OPENROUTER_BASE_URL
 	):
 		return ENDPOINT_NOT_PINNED
+	if extra_params_refusal(facts.get("extra_params")) is not None:
+		return EXTRA_PARAMS_REFUSED
+	# The daemon holds the route it was given at the session start. It is kept consistent by refusing mutation, not by
+	# synchronising it: a model or provider row modified after the session was created is refused.
+	if session_created is not None:
+		for stamp in (facts.get("modified"), facts.get("provider_modified")):
+			if stamp is not None and stamp > session_created:
+				return MODEL_CHANGED_SINCE_PIN
 	return None
 
 

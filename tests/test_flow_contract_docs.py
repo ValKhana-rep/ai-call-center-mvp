@@ -333,3 +333,29 @@ def test_the_contract_states_the_pilot_design_and_the_server_script_residual() -
     assert "`safe_exec`'s `call_whitelisted_function`" in section
     # residual (b) no longer says the pilot's model is unpinned
     assert "`flow_pilot.pin_session`, `before_insert`" in section
+
+
+def test_round_4_pilot_controls_are_documented_and_pinned_in_code() -> None:
+    """PR #52 round 4 controls are in the contract and pinned in code."""
+    doc = DOC.read_text(encoding="utf-8")
+    section = _section()
+    for text in (
+        "Helper and embedding models must be empty; Extra Params are refused",
+        "Daemon route kept consistent by refusing mutation, not by synchronisation",
+        "Reports are live-only; prepared reports and background dispatch are refused",
+        "Team queue scope: superseding owner decision",
+        "Residual: identity administration",
+        "reset the password of an allowlisted pilot account",
+        "#52 must rebase onto #63",
+        "`flow_model_extra_params`",
+    ):
+        assert text in section or text in doc, text
+    assert "or approve its provider model id" in section  # runbook step 4 is owned by #63
+    assert (
+        "so the two approved chat model ids are the only values that could ever be accepted"
+        not in section
+    )
+    assert _guard_set("FLOW_PILOT_FROZEN_METHODS") == frozenset({"set_model", "rewind"})
+    events = _doc_events()
+    assert events["Flow Model"] == {"validate": "ai_call_center.flow_pilot.validate_flow_model"}
+    assert events["Flow Session"]["validate"] == "ai_call_center.flow_pilot.refuse_model_change"

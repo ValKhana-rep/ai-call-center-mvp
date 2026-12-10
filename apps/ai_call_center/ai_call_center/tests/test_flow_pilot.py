@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
+from frappe.utils import get_datetime
 
 from ai_call_center import (
 	boundary,
@@ -82,6 +83,21 @@ def _masking(present: bool) -> Any:
 
 
 @contextmanager
+def _prepared_reports(*names: str) -> Iterator[None]:
+	"""``Report.prepared_report`` is set for the named reports (read by ``flow_pilot.prepared_report_refusal``); every other
+	lookup goes to the real ``frappe.db.get_value``."""
+	real = frappe.db.get_value
+
+	def get_value(doctype: Any, name: Any = None, fieldname: Any = None, *args: Any, **kwargs: Any) -> Any:
+		if doctype == "Report" and fieldname == "prepared_report":
+			return 1 if name in names else 0
+		return real(doctype, name, fieldname, *args, **kwargs)
+
+	with patch.object(frappe.db, "get_value", side_effect=get_value):
+		yield
+
+
+@contextmanager
 def _pilot_world(
 	*,
 	flag: bool = True,
@@ -94,6 +110,10 @@ def _pilot_world(
 	caller: str = OWNER,
 	accounts: list[str] | None = None,
 	roles: list[str] | None = None,
+	helper: str | None = None,
+	embedding: str | None = None,
+	created: Any = None,
+	prepared: tuple[str, ...] = (),
 ) -> Iterator[SimpleNamespace]:
 	"""The state a pilot session runs in, with no Flow app and no network: the switch, the stored key, the masking
 	hook, the model row (``facts``) and the session's mode and model. ``accounts`` is the pilot-account allowlist (default:
@@ -120,6 +140,15 @@ def _pilot_world(
 		stack.enter_context(_masking(masking))
 		stack.enter_context(patch.object(flow_pilot, "_provider_key_set", return_value=key))
 		stack.enter_context(patch.object(flow_pilot, "_model_facts", side_effect=model_facts))
+		stack.enter_context(
+			patch.object(
+				flow_pilot,
+				"aux_model_refusal",
+				side_effect=lambda: flow_pilot_policy.aux_model_refusal(helper, embedding),
+			)
+		)
+		stack.enter_context(patch.object(flow_guard, "_session_created", return_value=created))
+		stack.enter_context(_prepared_reports(*prepared))
 		stack.enter_context(patch.object(flow_guard, "_session", return_value=(OWNER, "Manual", agent)))
 		stack.enter_context(
 			patch.object(flow_guard, "_session_policy", return_value=(approval_mode, session_model))
@@ -565,11 +594,271 @@ class TestPilotGateWiring(_Audited):
 				self._insert()
 			self.assertEqual(str(raised.exception), reason)
 
+	# --- round 4: helper and embedding models, extra params, drift, cache ------------------------------
+
+	def test_a_helper_or_embedding_model_refuses_session_start_callback_and_turn(self) -> None:
+		"""Opus F1 / Sol 3: the helper and embedding routes are separate inference routes with their own credentials."""
+		cases = {
+			"flow_pilot_helper_model_set": {"helper": "Helper Model"},
+			"flow_pilot_embedding_model_set": {"embedding": "Embed Model"},
+		}
+		for reason, world_args in cases.items():
+			with self.subTest(reason=reason, place="callback"):
+				with _pilot_world(**world_args), self.assertRaises(flow_guard.FlowToolRefused) as raised:
+					_callback(KPI_CALL)
+				self.assertEqual(str(raised.exception), reason)
+			with self.subTest(reason=reason, place="turn"):
+				with _pilot_world(**world_args), self.assertRaises(flow_guard.FlowSessionRefused) as raised:
+					_turn()
+				self.assertEqual(str(raised.exception), reason)
+			with self.subTest(reason=reason, place="start"):
+				with _pilot_world(**world_args), self.assertRaises(flow_guard.FlowSessionRefused) as raised:
+					self._insert()
+				self.assertEqual(str(raised.exception), reason)
+
+	def test_empty_helper_and_embedding_models_are_the_positive_control(self) -> None:
+		with _pilot_world(helper=None, embedding="") as world:
+			_callback(KPI_CALL)
+			_turn()
+			self._insert()
+		world.audit.assert_not_called()
+
+	def test_the_aux_model_check_reads_both_settings(self) -> None:
+		values = {"small_model": None, "embedding_model": None}
+		with (
+			patch.object(frappe.db, "exists", return_value=True),
+			patch.object(frappe.db, "get_single_value", side_effect=lambda doctype, field: values[field]),
+		):
+			self.assertIsNone(flow_pilot.aux_model_refusal())
+			values["small_model"] = "Helper"
+			self.assertEqual(flow_pilot.aux_model_refusal(), "flow_pilot_helper_model_set")
+			values.update(small_model=None, embedding_model="Embed")
+			self.assertEqual(flow_pilot.aux_model_refusal(), "flow_pilot_embedding_model_set")
+		with patch.object(frappe.db, "exists", return_value=False):
+			self.assertIsNone(flow_pilot.aux_model_refusal())  # Flow not installed: nothing to check
+
+	def test_the_gate_refuses_extra_params_on_the_approved_model(self) -> None:
+		"""Sol 1: an approved model row with Extra Params could override the model, ``api_base`` or ``api_key``."""
+		for params in (
+			'{"model": "openai/other"}',
+			{"api_base": "https://example.test/v1"},
+			'{"base_url": "https://example.test/v1"}',
+			{"api_key": "x"},
+			{"temperature": 0.2},  # the allowlist is empty: even a harmless key is refused
+			"not json",
+			'["a"]',
+		):
+			with (
+				self.subTest(params=params),
+				_pilot_world(facts={**GOOD_FACTS, "extra_params": params}),
+				self.assertRaises(flow_guard.FlowToolRefused) as raised,
+			):
+				_callback(KPI_CALL)
+			self.assertEqual(str(raised.exception), "flow_pilot_extra_params_refused")
+		for params in (None, "", "  ", "{}", {}):
+			with self.subTest(params=params), _pilot_world(facts={**GOOD_FACTS, "extra_params": params}):
+				_callback(KPI_CALL)  # empty extra params are the positive control
+
+	def test_a_flow_model_with_an_approved_id_cannot_be_saved_with_extra_params(self) -> None:
+		"""Newly provisioned (``is_new``) and pre-existing edited models alike; other model ids are not this hook's concern."""
+		approved = f"custom_openai/{MODEL}"
+		for is_new in (True, False):
+			for params in ('{"model": "x"}', {"api_base": "https://example.test"}, {"temperature": 0}):
+				with (
+					self.subTest(is_new=is_new, params=params),
+					patch.object(boundary, "log_action") as audit,
+					patch.object(boundary, "_commit_audit", side_effect=lambda write: (write(), True)[1]),
+					self.assertRaises(flow_guard.FlowSessionRefused) as raised,
+				):
+					doc = frappe._dict(model_id=approved, extra_params=params)
+					doc.is_new = lambda is_new=is_new: is_new  # type: ignore[attr-defined]
+					flow_pilot.validate_flow_model(doc)
+				self.assertEqual(str(raised.exception), "flow_pilot_extra_params_refused")
+				self.assertEqual(audit.call_args.kwargs["details"]["doctype"], "Flow Model")
+		with patch.object(boundary, "log_action") as audit:
+			for params in (None, "", "{}", {}):
+				flow_pilot.validate_flow_model(frappe._dict(model_id=approved, extra_params=params))
+			flow_pilot.validate_flow_model(
+				frappe._dict(model_id="custom_openai/other/model", extra_params='{"model": "x"}')
+			)
+		audit.assert_not_called()
+
+	def test_the_flow_model_validate_hook_is_registered(self) -> None:
+		self.assertEqual(
+			hooks.doc_events["Flow Model"], {"validate": "ai_call_center.flow_pilot.validate_flow_model"}
+		)
+		self.assertEqual(
+			hooks.doc_events["Flow Session"]["validate"], "ai_call_center.flow_pilot.refuse_model_change"
+		)
+
+	def test_a_model_or_provider_row_modified_after_the_session_started_is_refused(self) -> None:
+		"""Sol 2: the daemon holds the route it was started with; a later change to the rows is refused, not synchronised."""
+		pinned = get_datetime("2026-12-10 10:00:00")
+		before, after = get_datetime("2026-12-10 09:00:00"), get_datetime("2026-12-10 11:00:00")
+		for facts in ({"modified": after}, {"provider_modified": after}):
+			with (
+				self.subTest(facts=facts),
+				_pilot_world(created=pinned, facts={**GOOD_FACTS, **facts}),
+				self.assertRaises(flow_guard.FlowToolRefused) as raised,
+			):
+				_callback(KPI_CALL)
+			self.assertEqual(str(raised.exception), "flow_pilot_model_changed_since_pin")
+			with (
+				_pilot_world(created=pinned, facts={**GOOD_FACTS, **facts}),
+				self.assertRaises(flow_guard.FlowSessionRefused) as raised,
+			):
+				_turn()
+			self.assertEqual(str(raised.exception), "flow_pilot_model_changed_since_pin")
+		with _pilot_world(
+			created=pinned, facts={**GOOD_FACTS, "modified": before, "provider_modified": before}
+		) as world:
+			_callback(KPI_CALL)  # rows older than the session: the positive control
+			_turn()
+		world.audit.assert_not_called()
+
+	def test_the_model_of_an_existing_pilot_session_cannot_be_changed_by_a_save(self) -> None:
+		def doc(agent: str, new: bool, changed: bool) -> Any:
+			return SimpleNamespace(
+				get=lambda key: {"agent": agent}.get(key),
+				is_new=lambda: new,
+				has_value_changed=lambda field: changed and field == "model",
+			)
+
+		with (
+			_pilot_world() as world,
+			self.assertRaises(flow_guard.FlowSessionRefused) as raised,
+		):
+			flow_pilot.refuse_model_change(doc(AGENT_TITLE, new=False, changed=True))
+		self.assertEqual(str(raised.exception), "flow_pilot_session_frozen")
+		self.assertEqual(world.audit.call_args.kwargs["action"], "flow.session_refused")
+		with _pilot_world() as world:
+			flow_pilot.refuse_model_change(
+				doc(AGENT_TITLE, new=True, changed=True)
+			)  # insert is pin_session's
+			flow_pilot.refuse_model_change(doc(AGENT_TITLE, new=False, changed=False))
+			flow_pilot.refuse_model_change(doc("Some Other Agent", new=False, changed=True))
+		world.audit.assert_not_called()
+
+	def test_set_model_and_rewind_are_refused_for_a_pilot_session_only(self) -> None:
+		"""``set_model`` (db_set) and ``rewind`` change the daemon route without any hook: refused at the request."""
+		for method in ("set_model", "rewind"):
+			self.assertEqual(flow_guard._turn_method_of(f"frappe.flow.api.api.{method}"), method)
+			with (
+				self.subTest(method=method),
+				_pilot_world() as world,
+				patch.object(flow_guard, "_flow_turn_method", return_value=method),
+				flow_origin({"session": "FS-PILOT"}),
+				self.assertRaises(flow_guard.FlowSessionRefused) as raised,
+			):
+				flow_guard.refuse_flow_session_turn()
+			self.assertEqual(str(raised.exception), "flow_pilot_session_frozen")
+			self.assertEqual(world.audit.call_args.kwargs["details"]["method"], method)
+			with (
+				_pilot_world(agent="Some Other Agent") as world,
+				patch.object(flow_guard, "_flow_turn_method", return_value=method),
+				flow_origin({"session": "FS-OTHER"}),
+			):
+				flow_guard.refuse_flow_session_turn()  # other agents are left to admission, as before
+			world.audit.assert_not_called()
+		self.assertIn("set_model", flow_guard.FLOW_PILOT_FROZEN_METHODS)
+		self.assertIn("rewind", flow_guard.FLOW_PILOT_FROZEN_METHODS)
+		self.assertFalse(flow_guard.FLOW_PILOT_FROZEN_METHODS & flow_guard.FLOW_TURN_METHODS)
+
+	def test_a_new_pilot_session_is_set_to_ask(self) -> None:
+		"""Opus F3: Flow defaults a session to Auto; the pilot sets the native Approval Mode to Ask at the start."""
+		with _pilot_world() as world:
+			doc = frappe._dict({"agent": AGENT_TITLE, "owner": OWNER, "approval_mode": "Auto"})
+			flow_pilot.pin_session(doc)
+			self.assertEqual(doc.approval_mode, "Ask")
+			other = frappe._dict({"agent": "Some Other Agent", "approval_mode": "Auto"})
+			flow_pilot.pin_session(other)
+			self.assertEqual(other.approval_mode, "Auto")  # other agents are untouched
+		world.audit.assert_not_called()
+
+	def test_a_prepared_report_is_refused_on_both_report_paths_so_no_cached_or_background_result_is_served(
+		self,
+	) -> None:
+		"""Sol 4 / Sol 5: with prepared reports enabled for the report, the cache would be served by ``call_api`` without
+		the report's ``execute``, and ``run_report`` would be dispatched to ``run_background_tool``. Both are refused."""
+		filters = {"team": "Billing"}
+		for report in (
+			flow_pilot_policy.TEAM_QUEUE,
+			flow_pilot_policy.OPERATIONS_KPIS,
+			flow_pilot_policy.STAFFING,
+		):
+			for tool, args in (
+				("call_api", {"method": nod_mcp.QUERY_REPORT, "args": {"report_name": report}}),
+				("run_report", {"report_name": report, "limit": 20, "filters": filters}),
+			):
+				with (
+					self.subTest(report=report, tool=tool),
+					_pilot_world(prepared=(report,)) as world,
+					self.assertRaises(flow_guard.FlowToolRefused) as raised,
+				):
+					_callback(args, tool=tool)
+				self.assertEqual(str(raised.exception), "flow_pilot_prepared_report_refused")
+				self.assert_refused("flow_pilot_prepared_report_refused", world)
+		with _pilot_world(prepared=("Some Other Report",)):
+			_callback(KPI_CALL)  # live reports (prepared_report off) pass: the positive control
+
+	def test_a_flow_report_call_is_forced_live_and_the_real_dispatcher_honours_it(self) -> None:
+		"""Belt and braces: ``call_api`` to the report runner always carries ``ignore_prepared_report``, which
+		``frappe.desk.query_report`` uses to skip the cached Prepared Report path."""
+		args = {"method": nod_mcp.QUERY_REPORT, "args": {"report_name": "AI Team Queue", "filters": {}}}
+		form = {"callback_type": "tool", "session_id": "FS-PILOT", "tool": "call_api", "args": args}
+		with _pilot_world(), flow_origin(form):
+			flow_guard.gate()
+			self.assertIs(frappe.local.form_dict["args"]["args"]["ignore_prepared_report"], True)
+		import frappe.desk.query_report as query_report
+
+		self.assertIn("ignore_prepared_report", inspect.getsource(query_report))
+
+	def test_the_cached_subject_cannot_reach_flow_when_prepared_reports_are_enabled(self) -> None:
+		"""Cached prepared rows carry the subject (the report's ``execute`` never ran for them). The Flow route therefore
+		refuses the prepared report; with it off the live ``execute`` serves the placeholder and no subject."""
+		subject = "Call Jane Q. Planted about the fence"
+		cached = {"result": [{"ticket": "HD-1", "subject": subject}]}
+		call = {"method": nod_mcp.QUERY_REPORT, "args": {"report_name": "AI Team Queue"}}
+		with (
+			_pilot_world(prepared=("AI Team Queue",)),
+			self.assertRaises(flow_guard.FlowToolRefused),
+		):
+			_callback(
+				call
+			)  # refused before dispatch: the cached rows (``cached``) are never returned to Flow
+		self.assertIn(subject, str(cached))
+		with flow_origin({"callback_type": "tool"}):
+			_columns, rows, message = _team_queue_execute(
+				[{"ticket": "HD-1", "subject": subject, "priority": "High", "team": "Ops"}]
+			)
+		self.assertNotIn("Planted", str((rows, message)))
+
 	def test_the_session_hook_ignores_other_agents_which_admission_refuses(self) -> None:
 		with _pilot_world() as world:
 			self._insert(agent="Some Other Agent")
 		self.assertEqual(world.lookups, [])
 		world.audit.assert_not_called()
+
+
+def _team_queue_execute(rows: list[dict[str, Any]]) -> tuple[list, list, str]:
+	"""The AI Team Queue ``execute`` with its row acquisition stubbed (no tickets needed)."""
+	from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
+
+	context = {
+		"fields": ["name", "subject", "priority", "agent_group"],
+		"teams": ["Ops"],
+		"selected": ["Ops"],
+		"status_category": "Open",
+		"as_of": "now",
+		"truncated": False,
+		"by_team": {"Ops": len(rows)},
+		"by_priority": {"High": 1},
+	}
+	with (
+		patch.object(ai_team_queue, "require_caller", return_value="mgr@example.test"),
+		patch.object(ai_team_queue, "queue_rows", return_value=(rows, context)),
+	):
+		return ai_team_queue.execute({})
 
 
 class TestTeamQueueSubjectPlaceholder(FrappeTestCase):
@@ -584,23 +873,7 @@ class TestTeamQueueSubjectPlaceholder(FrappeTestCase):
 		]
 
 	def _execute(self, rows: list[dict[str, Any]]) -> tuple[list, list, str]:
-		from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
-
-		context = {
-			"fields": ["name", "subject", "priority", "agent_group"],
-			"teams": ["Ops"],
-			"selected": ["Ops"],
-			"status_category": "Open",
-			"as_of": "now",
-			"truncated": False,
-			"by_team": {"Ops": len(rows)},
-			"by_priority": {"High": 1},
-		}
-		with (
-			patch.object(ai_team_queue, "require_caller", return_value="mgr@example.test"),
-			patch.object(ai_team_queue, "queue_rows", return_value=(rows, context)),
-		):
-			return ai_team_queue.execute({})
+		return _team_queue_execute(rows)
 
 	def test_the_flow_served_result_has_the_placeholder_and_no_planted_name(self) -> None:
 		with flow_origin({"callback_type": "tool"}):
@@ -648,6 +921,9 @@ class _FakeDoc:
 
 	def update(self, values: dict[str, Any]) -> None:
 		self.__dict__.update(values)
+
+	def get(self, key: str, default: Any = None) -> Any:
+		return self.__dict__.get(key, default)
 
 	def set(self, key: str, rows: list[dict[str, Any]]) -> None:
 		self.__dict__[key] = [SimpleNamespace(**row) for row in rows]

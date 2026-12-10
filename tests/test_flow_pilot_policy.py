@@ -478,3 +478,71 @@ def test_the_report_withholds_subjects_only_for_a_flow_origin_call() -> None:
     assert (
         "withhold_subjects" not in source.split("def execute(", 1)[0].split("def queue_rows(", 1)[1]
     )
+
+
+# --- round 4: extra params, helper and embedding models, pin drift, prepared reports ---
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"model": "openai/other"}',
+        {"api_base": "https://example.test/v1"},
+        '{"base_url": "https://example.test/v1"}',
+        {"api_key": "x"},
+        {"temperature": 0.2},  # the allowlist is empty on purpose: even a harmless key is refused
+        '{"provider": {"zdr": true}}',
+        "not json",
+        '["model"]',
+        "7",
+        7,
+        ["model"],
+    ],
+)
+def test_any_extra_param_is_refused_for_an_approved_model(raw: object) -> None:
+    assert frozenset() == policy.ALLOWED_EXTRA_PARAMS
+    assert policy.extra_params_refusal(raw) == "flow_pilot_extra_params_refused"
+    assert policy.model_refusal(_facts(extra_params=raw)) == "flow_pilot_extra_params_refused"
+
+
+@pytest.mark.parametrize("raw", [None, "", "   ", "{}", {}])
+def test_empty_extra_params_pass(raw: object) -> None:
+    assert policy.extra_params_refusal(raw) is None
+    assert policy.model_refusal(_facts(extra_params=raw)) is None
+
+
+def test_a_key_that_could_override_the_route_can_never_be_allowed() -> None:
+    forbidden = {"model", "api_base", "base_url", "api_key"}
+    assert not forbidden & set(policy.ALLOWED_EXTRA_PARAMS)
+
+
+def test_the_helper_and_embedding_models_must_be_empty() -> None:
+    assert policy.aux_model_refusal(None, None) is None
+    assert policy.aux_model_refusal("", "") is None
+    assert policy.aux_model_refusal("Helper", None) == "flow_pilot_helper_model_set"
+    assert policy.aux_model_refusal(None, "Embed") == "flow_pilot_embedding_model_set"
+    assert policy.aux_model_refusal("Helper", "Embed") == "flow_pilot_helper_model_set"
+
+
+def test_a_row_modified_after_the_session_started_is_refused() -> None:
+    from datetime import datetime
+
+    created = datetime(2026, 12, 10, 10, 0, 0)
+    older, newer = datetime(2026, 12, 10, 9, 0, 0), datetime(2026, 12, 10, 11, 0, 0)
+    assert policy.model_refusal(_facts(modified=older, provider_modified=older), created) is None
+    assert policy.model_refusal(_facts(modified=None), created) is None
+    for changes in ({"modified": newer}, {"provider_modified": newer}):
+        assert (
+            policy.model_refusal(_facts(**changes), created) == "flow_pilot_model_changed_since_pin"
+        )
+    # No session creation time (the pin at insert itself): only the current route is checked.
+    assert policy.model_refusal(_facts(modified=newer)) is None
+
+
+def test_the_report_name_is_read_from_both_report_paths() -> None:
+    assert policy.report_name_of("run_report", {"report_name": TEAM_QUEUE}) == TEAM_QUEUE
+    call = _call(policy.QUERY_REPORT, {"report_name": TEAM_QUEUE})
+    assert policy.report_name_of("call_api", call) == TEAM_QUEUE
+    assert policy.report_name_of("call_api", {"method": policy.QUERY_REPORT}) is None
+    assert policy.report_name_of("call_api", "x") is None
+    assert policy.report_name_of("run_report", {"report_name": ["x"]}) is None
