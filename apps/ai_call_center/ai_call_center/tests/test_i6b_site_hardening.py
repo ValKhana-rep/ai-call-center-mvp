@@ -380,7 +380,12 @@ class QueryCsrfSiteTests(ManagementTestCase):
 			return token if name == boundary.CSRF_HEADER_NAME else None
 
 		request = SimpleNamespace(method="QUERY", path=self.PATH, form={})
-		session = SimpleNamespace(user="i6b-cookie@example.test", data={"csrf_token": session_token})
+		# Shaped like the real session (a _dict with a cookie sid), so boundary._is_cookie_session takes the cookie path.
+		session = frappe._dict(
+			user="i6b-cookie@example.test",
+			sid="i6b-cookie-sid-0123456789abcdef",
+			data=frappe._dict(csrf_token=session_token),
+		)
 		with (
 			mock.patch.object(frappe, "request", request, create=True),
 			mock.patch.object(frappe, "session", session),
