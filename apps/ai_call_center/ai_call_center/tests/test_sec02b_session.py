@@ -28,6 +28,7 @@ from ai_call_center import boundary, journal, sessions
 from ai_call_center.api import session as session_api
 from ai_call_center.boundary import AI_RECEPTIONIST, AIRequest
 from ai_call_center.tests.support import (
+	NATIVE_MCP_REFUSED,
 	PUBLISHED_METHODS,
 	Principal,
 	Response,
@@ -644,9 +645,12 @@ class TestSessionRoutes(SessionTestCase):
 					self.assertEqual(response.status, status, (method, path, response.body))
 					if status == 200:
 						self.assertTrue(response.body["result"]["isError"], response.body)
-					reason = "route_not_authorized" if status == 200 else "mcp_transport_refused"
+					# A Desk user without a Nod role is refused by the default-deny gate (I3), before the transport
+					# runs; the AI-role principals are declined by the request gate and the anonymous one by the transport.
+					reason = NATIVE_MCP_REFUSED if status == 200 else "mcp_transport_refused"
+					action = "mcp_tool_refused" if status == 200 else method
 					self.assertNotIn("session_token", frappe.as_json(response.body))
-					row = self.assertOneDenialRow(corr["X-Correlation-ID"], action=method, reason=reason)
+					row = self.assertOneDenialRow(corr["X-Correlation-ID"], action=action, reason=reason)
 					self.assertIn('"route": "mcp"', row.details)
 		self.assertEqual(self.count("AI Session", {"service_user": self.ai.user}), 0)
 

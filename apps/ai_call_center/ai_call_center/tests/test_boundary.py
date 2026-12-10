@@ -39,8 +39,10 @@ from ai_call_center.api import verification as verification_api  # registers the
 from ai_call_center.boundary import AI_RECEPTIONIST
 from ai_call_center.reexports import REEXPORTS
 from ai_call_center.tests.support import (
+	NATIVE_MCP_REFUSED,
 	PUBLISHED_METHODS,
 	Residue,
+	assert_native_mcp_refused,
 	events_for,
 	http,
 	in_new_connection,
@@ -455,8 +457,9 @@ class TestRouteAliases(BoundaryTestCase):
 		"""R4: Frappe v16.56.0's native MCP endpoint (/api/v2/mcp, System Settings ``enable_mcp``, set
 		to 1 by a Frappe patch on install/migrate) serves desk users (``Desk User`` role), e.g. the
 		``Agent`` and ``System Manager`` principals of ``kb.search_kb``; its ``call_method`` tool
-		dispatches to covered methods. The boundary refuses that route and the refusal is durably audited although
-		the transport answers HTTP 200 (a tool result)."""
+		dispatches to covered methods. A desk user without a Nod role is now refused by the default-deny gate
+		before the transport runs (I3): an HTTP 200 tool result, one ``mcp_tool_refused`` row. The refusal is durably
+		audited although the transport answers HTTP 200."""
 		agent = self.residue.user("agent", ["Agent"])
 		ai = self.residue.user("ai", [AI_RECEPTIONIST])  # role-only service principal: a Website User
 		previous = frappe.db.get_single_value("System Settings", "enable_mcp")
@@ -498,13 +501,15 @@ class TestRouteAliases(BoundaryTestCase):
 			row = self.assertOneDenialRow(
 				corr["X-Correlation-ID"],
 				actor=agent.user,
-				action=method,
-				result_code="route_not_supported",
-				reason="route_not_authorized",
-				outcome="denied",
+				action="mcp_tool_refused",
+				result_code="policy_refused",
+				reason=NATIVE_MCP_REFUSED,
 			)
 			self.assertIn('"transport_status": 200', row.details)
 			self.assertIn('"route": "mcp"', row.details)  # classified, not only the decorator's fallback
+			self.assertIn(
+				method, row.details
+			)  # the refused target is recorded by name (allowlisted names only)
 
 		# S1: the AI-role-only principal (a Website User) is declined by the central AI-role gate
 		# (boundary.decline_non_app_request) before the MCP transport runs, so it gets Frappe's own 403, not
@@ -533,23 +538,31 @@ class TestRouteAliases(BoundaryTestCase):
 			)
 			self.assertIn('"route": "mcp"', row.details)
 
-		# Non-covered MCP traffic is untouched: no classification, no correlation header, no row.
-		for principal, method, status in ((agent, "frappe.ping", 200), (ai, "frappe.ping", 403)):
-			corr = self.residue.correlation("mcp-other")
-			response = call(principal, method, corr)
-			self.assertEqual(response.status, status, response.body)
-			self.assertNotIn("X-Correlation-ID", response.headers)
-			self.assertEqual(self.residue.audit_by_correlation(corr["X-Correlation-ID"]), [])
-		self.assertEqual(call(agent, "frappe.ping", {}).body["result"]["structuredContent"]["result"], "pong")
+		# Non-covered MCP traffic: the AI-role principal is declined by the request gate (its own 403, no MCP framing);
+		# no classification, no correlation header, no row. A Desk user's non-covered call (frappe.ping) is refused
+		# by the default-deny gate before the transport runs (I3): one audited refusal, no covered body.
+		corr = self.residue.correlation("mcp-other")
+		response = call(ai, "frappe.ping", corr)
+		self.assertEqual(response.status, 403, response.body)
+		self.assertNotIn("X-Correlation-ID", response.headers)
+		self.assertEqual(self.residue.audit_by_correlation(corr["X-Correlation-ID"]), [])
+		corr = self.residue.correlation("mcp-ping")
+		response = call(agent, "frappe.ping", corr)
+		assert_native_mcp_refused(self, response, corr["X-Correlation-ID"], agent.user)
 
-		# T3: our Desk metadata guards are not AI methods on any route: a successful MCP call_method of
-		# a guard (here a like on the agent's own ToDo) is not classified and leaves no denial row.
+		# T3: our Desk metadata guards are not AI methods on any route. A like on the agent's own ToDo (a guard,
+		# reached over REST) is not classified and leaves no denial row. Over MCP a Desk user is refused by the
+		# default-deny gate (I3), so the guard's MCP path is no longer reachable for it.
 		todo = self.own_todo(agent.user)
 		corr = self.residue.correlation("mcp-guard")
 		args = {"doctype": "ToDo", "name": todo, "add": "Yes"}
-		response = call(agent, "ai_call_center.desk_guard.toggle_like", corr, args=args)
+		response = http(
+			"POST",
+			"/api/method/ai_call_center.desk_guard.toggle_like",
+			headers={**agent.auth, **corr, "Accept": "application/json"},
+			json_body=args,
+		)
 		self.assertEqual(response.status, 200, response.body)
-		self.assertFalse(response.body["result"].get("isError"), response.body)
 		self.assertNotIn("X-Correlation-ID", response.headers)
 		self.assertEqual(self.residue.audit_by_correlation(corr["X-Correlation-ID"]), [])
 		frappe.db.rollback()

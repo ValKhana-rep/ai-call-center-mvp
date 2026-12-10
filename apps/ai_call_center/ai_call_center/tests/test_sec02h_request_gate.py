@@ -130,8 +130,10 @@ TARGETS = (
 		("cmd",),
 		query={"cmd": "frappe.ping"},
 	),
-	Target("MCP", "POST", "/api/v2/mcp", API, body=MCP_PING, headers=JSON),
-	Target("MCP, trailing slash", "POST", "/api/v2/mcp/", API, body=MCP_PING, headers=JSON),
+	# No staff control for MCP (I3, docs/12 §2.5): a staff user without a Nod role is refused by the default-deny gate
+	# (``test_nod_mcp_allowlist``), so no staff identity reaches the API handler for this path any more.
+	Target("MCP", "POST", "/api/v2/mcp", API, body=MCP_PING, headers=JSON, control=False),
+	Target("MCP, trailing slash", "POST", "/api/v2/mcp/", API, body=MCP_PING, headers=JSON, control=False),
 	Target("website page", "GET", "/login", WEBSITE),
 	Target("website /mcp", "GET", "/mcp", WEBSITE),
 	Target("website /app", "GET", "/app", WEBSITE, control=False),

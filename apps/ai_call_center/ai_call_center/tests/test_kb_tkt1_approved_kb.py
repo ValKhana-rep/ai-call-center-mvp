@@ -30,7 +30,7 @@ from frappe.tests.utils import FrappeTestCase
 
 from ai_call_center import kb_approval, kb_tkt_setup
 from ai_call_center.boundary import AI_RECEPTIONIST, AI_TRUSTED_RUNTIME
-from ai_call_center.tests.support import error_type, http, unique
+from ai_call_center.tests.support import assert_native_mcp_refused, error_type, http, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 SEARCH = "/api/method/ai_call_center.api.kb.search_kb"
@@ -476,10 +476,11 @@ class TestApprovalProtection(KBTestCase):
 				self._refused(
 					headers, actor, method, path, status=status, name=target, reason=FORGE, **kwargs
 				)
-		# A desk agent reaches the MCP document tool; the policy refuses inside it (HTTP 200 tool error).
+		# A desk agent reaches no native MCP tool (I3): the default-deny gate refuses the document tool before the write.
 		mcp = self._mcp_update(name, {HASH: forged[HASH]})
-		headers = {**self.agent.auth, "Accept": "application/json"}
-		self._refused(headers, self.agent.user, "POST", MCP, status=200, name=name, reason=FORGE, **mcp)
+		corr = self.residue.correlation("kbmcp")
+		response = http("POST", MCP, headers={**self.agent.auth, "Accept": "application/json", **corr}, **mcp)
+		assert_native_mcp_refused(self, response, corr["X-Correlation-ID"], self.agent.user)
 
 		row = self.stored(name)
 		self.assertEqual((row[HASH], row[BY], row[ON]), (None, None, None))

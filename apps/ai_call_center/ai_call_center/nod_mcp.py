@@ -1,8 +1,9 @@
 """Nod MCP allowlist: the only MCP surface a Nod principal gets (council 2026-12-07, docs/12 §2.5).
 
-Frappe's native MCP endpoint ``/api/v2/mcp`` is open to every Desk user. For a holder of a Nod record role
-(:data:`ai_call_center.nod_access.NOD_RECORD_ROLES`) :func:`gate` replaces that with a default-deny allowlist,
-run by the boundary's ``auth_hooks`` (:func:`ai_call_center.boundary.enforce`) before any dispatch:
+Frappe's native MCP endpoint ``/api/v2/mcp`` (13 tools, document tools included, in v16.56.0 and v16.65.0) is closed to
+every caller without a Nod record role: default deny (I3, docs/12 §2.5), see :func:`_refuse_native`. For a holder of a
+Nod record role (:data:`ai_call_center.nod_access.NOD_RECORD_ROLES`) :func:`gate` replaces the native endpoint with a
+default-deny allowlist, run by the boundary's ``auth_hooks`` (:func:`ai_call_center.boundary.enforce`) before any dispatch:
 
 * credentials: one OAuth bearer token per person; an API key, a session cookie, or a cookie together with a bearer
   token is refused;
@@ -15,8 +16,8 @@ run by the boundary's ``auth_hooks`` (:func:`ai_call_center.boundary.enforce`) b
   Server Script substitution, the HTTP verb that Frappe will use must equal the pinned one); everything else is
   refused as an ``isError`` tool result carrying the compact ACC envelope;
 * tools/list: a gated principal is answered with ``call_method`` alone, its description listing only the targets
-  that currently work (:func:`call_method_definition`; council 2026-12-08, TOOLSELECT). Every other principal keeps
-  Frappe's native list. The call enforcement above is unchanged by this;
+  that currently work (:func:`call_method_definition`; council 2026-12-08, TOOLSELECT). Every other caller, Desk
+  users included, is refused and never sees Frappe's native list (I3). The call enforcement above is unchanged by this;
 * arguments: keyed targets need a valid ``idempotency_key`` (the arguments are the only place Nod sends one); the
   three MIS reports accept only the filter keys in :data:`REPORT_FILTERS`; Frappe's own report permission still
   decides access.
@@ -48,6 +49,8 @@ TOOL = boundary.MCP_CALL_TOOL  # call_method: the only tool a gated principal ma
 MCP_PATHS = (boundary.MCP_PATH, f"{boundary.MCP_PATH}/")  # Frappe's url map has strict_slashes=False
 ALLOWED_PROTOCOL_METHODS = frozenset({"initialize", "ping", "server/discover", "tools/list"})
 TOOLS_LIST = "tools/list"
+# The refusal of every MCP request of a caller without a Nod record role (I3): the audit row's reason.
+NATIVE_DENIED = "native_mcp_not_permitted"
 # Set on ``frappe.local`` by :func:`_gate` for a gated principal's tools/list (value: the caller's roles); read by
 # :func:`shape_tools_list`. Absent (None) for every other request.
 TOOLS_LIST_FLAG = "nod_mcp_tools_list"
@@ -217,8 +220,9 @@ def call_method_definition(held: frozenset[str]) -> dict[str, Any]:
 def shape_tools_list(response: Any) -> None:
 	"""Answer a gated principal's successful ``tools/list`` with :func:`call_method_definition` alone. Run from
 	``boundary.after_request`` (the transport has already built the response; the same shape as the ``isError``
-	rewrite there). Only :func:`_gate` sets the flag, so every other principal keeps Frappe's native list. Never
-	raises, and fails closed: a body that cannot be rebuilt becomes a JSON-RPC internal error, never the native list."""
+	rewrite there). Only :func:`_gate` sets the flag, for a Nod principal; every other caller is refused by
+	:func:`_refuse_native` before the transport runs. Never raises, and fails closed: a body that cannot be rebuilt
+	becomes a JSON-RPC internal error, never the native list."""
 	held = getattr(frappe.local, TOOLS_LIST_FLAG, None)
 	if response is None or held is None or response.status_code != 200:
 		return
@@ -419,10 +423,37 @@ def _validate_report(args: dict[str, Any]) -> str:
 # --- the gate ------------------------------------------------------------------------------------
 
 
+def _request_payload() -> dict[str, Any] | None:
+	"""The JSON-RPC body as a dict, or None. Framing only: it names the protocol method a refusal answers."""
+	try:
+		payload = json.loads(frappe.request.get_data() or b"null")
+	except ValueError, UnicodeDecodeError:
+		return None
+	return payload if isinstance(payload, dict) else None
+
+
+def _refuse_native(user: str) -> NoReturn:
+	"""Default deny (I3, docs/12 §2.5): Frappe's native MCP is closed to every caller without a Nod record role, so
+	its 13 tools (v16.56.0 and v16.65.0; the document tools included) are unreachable for it. A refused ``tools/call``
+	is the same ``isError`` envelope as a Nod refusal; any other method is a JSON-RPC 403. One ``mcp_tool_refused``
+	row is written by ``boundary.after_request``. A Guest is refused earlier, by Frappe's transport (401, before any
+	dispatch), so :func:`gate` returns for it without reaching here."""
+	payload = _request_payload()
+	_set_frame(payload)
+	params = payload.get("params") if payload else None
+	if isinstance(params, dict) and params.get("name") == TOOL:
+		arguments = params.get("arguments")
+		target = arguments.get("method") if isinstance(arguments, dict) else None
+		# The requested target is recorded through _label (allowlisted names only, never the request's own text).
+		_refuse(NATIVE_DENIED, user=user, tool=TOOL, target=target if isinstance(target, str) else None)
+	_refuse(NATIVE_DENIED, user=user)
+
+
 def gate() -> None:
 	"""Run from :func:`ai_call_center.boundary.enforce` on every request. Returns for everything that is not an
-	MCP request of a Nod record role holder (native MCP then applies, unchanged), and for an authorized call.
-	Raises (framed refusal) for everything else."""
+	MCP request, and for an authorized call of a Nod record role holder. Refuses every other MCP request of a
+	logged-in caller (:func:`_refuse_native`, default deny) and raises (framed refusal) for everything a Nod holder
+	may not do."""
 	if not boundary._has_request() or frappe.request.path not in MCP_PATHS:
 		return
 	user = frappe.session.user
@@ -430,7 +461,12 @@ def gate() -> None:
 		return
 	roles = set(frappe.get_roles(user))
 	if not roles & set(nod_access.NOD_RECORD_ROLES):
-		return
+		if not frappe.get_system_settings("enable_mcp"):
+			# MCP is off site-wide: Frappe's own entry point (``frappe.mcp.handle``, same setting) answers every caller
+			# with its native 404 and nothing is dispatched, so the disabled-mode contract (docs/12 §2.5, docs/15,
+			# ``acc_frappe_boundary.py --mcp-mode disabled``) holds. Returning here lets that 404 stand; it opens nothing.
+			return
+		_refuse_native(user)
 	_set_frame(None)
 	try:
 		_gate(user, roles)

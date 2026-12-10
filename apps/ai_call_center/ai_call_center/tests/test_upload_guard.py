@@ -41,7 +41,7 @@ from ai_call_center import (
 	upstream_guard,
 )
 from ai_call_center.reexports import REEXPORTS
-from ai_call_center.tests.support import error_type, http, unique
+from ai_call_center.tests.support import assert_native_mcp_refused, error_type, http, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 from ai_call_center.tests.test_nod_mcp_allowlist import NodMcpCase, call_method
 from ai_call_center.tests.test_setup_wizard_guard import ACCEPT, returned
@@ -1115,7 +1115,10 @@ class UploadGuardTest(BoundaryTestCase):
 
 
 class UploadGuardMcpTest(NodMcpCase):
-	"""``call_method`` over Frappe's MCP endpoint (``/api/v2/mcp``): ``v2.handle_rpc_call`` applies the same override."""
+	"""``call_method`` over Frappe's MCP endpoint (``/api/v2/mcp``). Since I3 (docs/12 §2.5) every caller without a Nod
+	record role is refused by the default-deny gate before ``v2.handle_rpc_call`` runs, so the upload route, its
+	override and the guards behind it are unreachable over MCP for these callers: each test asserts the gate's audited
+	refusal and that the target never ran. The guards themselves are covered over the HTTP routes above."""
 
 	def test_mcp_call_method_on_the_upload_route_is_guarded_for_both_names(self) -> None:
 		system = self.residue.user("upgmcp-sys", ["System Manager"])
@@ -1124,52 +1127,42 @@ class UploadGuardMcpTest(NodMcpCase):
 		with patch.object(setup_wizard, "setup_complete", stand_in):
 			for name in UPLOAD_NAMES:
 				body = call_method(name, {"method": f"{SETUP_WIZARD}.setup_complete"})
-				response, _ = self.mcp(self.bearer(system), body)
-				self.assertEqual(response.status, 200, response.body)
-				self.assertTrue(response.body["result"]["isError"], (name, response.body))
-				self.assertIn(
-					upload_guard.REFUSED, json.dumps(response.body), name
-				)  # the guard's own refusal
+				response, corr = self.mcp(self.bearer(system), body)
+				assert_native_mcp_refused(self, response, corr, system.user)
 		self.assertEqual(calls, [], "the setup writer ran through the MCP upload route")
 
-	def test_mcp_call_method_authorized_for_fetch_applications_reaches_the_target(self) -> None:
+	def test_mcp_call_method_for_fetch_applications_is_refused_by_the_native_gate(self) -> None:
 		system = self.residue.user("upgmcp-ok", ["System Manager"])
 		calls: list[str] = []
 		with patch.object(telephony_twilio_api, "fetch_applications", standin(FETCH, calls)):
 			body = call_method("frappe.handler.upload_file", {"method": FETCH})
-			response, _ = self.mcp(self.bearer(system), body)
-		self.assertEqual(response.status, 200, response.body)
-		self.assertFalse(response.body["result"].get("isError"), response.body)
-		self.assertEqual(calls, [FETCH])
+			response, corr = self.mcp(self.bearer(system), body)
+		assert_native_mcp_refused(self, response, corr, system.user)
+		self.assertEqual(calls, [], "the Telephony list ran through the MCP upload route")
 
 	def test_mcp_call_method_refuses_a_non_string_method(self) -> None:
 		system = self.residue.user("upgmcp-nonstr", ["System Manager"])
 		body = call_method("frappe.handler.upload_file", {"method": ["x"]})
-		response, _ = self.mcp(self.bearer(system), body)
-		self.assertEqual(response.status, 200, response.body)
-		self.assertTrue(response.body["result"]["isError"], response.body)
-		self.assertIn(upload_guard.REFUSED, json.dumps(response.body))
+		response, corr = self.mcp(self.bearer(system), body)
+		assert_native_mcp_refused(self, response, corr, system.user)
 
 	def test_mcp_call_method_on_bulk_insert_refuses_a_guarded_method_for_an_unauthorised_caller(self) -> None:
 		sales = self.residue.user("upgmcpbulk", ["Sales Manager"])
 		calls: list[str] = []
 		with patch.object(telephony_twilio_api, "fetch_applications", standin(FETCH, calls)):
 			body = call_method(BULK_KEY, {"target_doctype": "ToDo", "method": FETCH})
-			response, _ = self.mcp(self.bearer(sales), body)
-		self.assertEqual(response.status, 200, response.body)
-		self.assertTrue(response.body["result"]["isError"], response.body)
-		self.assertIn(upload_guard.REFUSED, json.dumps(response.body))
+			response, corr = self.mcp(self.bearer(sales), body)
+		assert_native_mcp_refused(self, response, corr, sales.user)
 		self.assertEqual(calls, [], "the Telephony list ran through bulk_insert over MCP")
 
-	def test_mcp_call_method_on_bulk_insert_passes_the_guard_for_an_authorised_caller(self) -> None:
+	def test_mcp_call_method_on_bulk_insert_is_refused_by_the_native_gate(self) -> None:
 		system = self.residue.user("upgmcpbulk-ok", ["System Manager"])
 		calls: list[str] = []
 		with patch.object(telephony_twilio_api, "fetch_applications", standin(FETCH, calls, stop=True)):
 			body = call_method(BULK_KEY, {"target_doctype": "ToDo", "method": FETCH})
-			response, _ = self.mcp(self.bearer(system), body)
-		self.assertEqual(response.status, 200, response.body)
-		self.assertNotIn(upload_guard.REFUSED, json.dumps(response.body))
-		self.assertEqual(calls, [FETCH])
+			response, corr = self.mcp(self.bearer(system), body)
+		assert_native_mcp_refused(self, response, corr, system.user)
+		self.assertEqual(calls, [], "bulk_insert ran over MCP for a caller without a Nod role")
 
 	def test_mcp_call_method_cannot_reach_a_native_handler_under_the_guard_module(self) -> None:
 		system = self.residue.user("upgmcp-nat", ["System Manager"])
@@ -1184,18 +1177,17 @@ class UploadGuardMcpTest(NodMcpCase):
 			self.assertTrue(failed, (target, response.body))
 
 	def test_mcp_call_method_validates_the_assignee_for_assign_add_and_its_alias(self) -> None:
-		"""Over MCP the request path is the MCP endpoint, so natively even the canonical name skips the assignee check."""
+		"""I3: a staff user without a Nod role is refused every MCP ``call_method``, the assignment included (the native
+		path skips the assignee check over MCP, so the gate is what keeps both names closed)."""
 		staff, hidden, permitted, note = restricted_assignment(self)
 		headers = self.bearer(staff)
 		for target in (ASSIGN_ADD, CRM_ASSIGN):
-			response, _ = self.mcp(headers, call_method(target, desk_form(note, hidden)))
-			self.assertEqual(response.status, 200, response.body)
-			self.assertTrue(response.body["result"]["isError"], (target, response.body))
-			self.assertIn(f"Could not find Allocated To: {hidden}", json.dumps(response.body), target)
+			response, corr = self.mcp(headers, call_method(target, desk_form(note, hidden)))
+			assert_native_mcp_refused(self, response, corr, staff.user)
 		self.assertEqual(note_assignees(note), [])
-		response, _ = self.mcp(headers, call_method(CRM_ASSIGN, desk_form(note, permitted)))
-		self.assertFalse(response.body["result"].get("isError"), response.body)
-		self.assertEqual(note_assignees(note), [permitted])
+		response, corr = self.mcp(headers, call_method(CRM_ASSIGN, desk_form(note, permitted)))
+		assert_native_mcp_refused(self, response, corr, staff.user)
+		self.assertEqual(note_assignees(note), [])
 
 	def test_mcp_call_method_on_the_upload_route_refuses_a_desk_native(self) -> None:
 		"""The same desk natives over MCP ``call_method``: the upload handler's ``method`` is refused for a System Manager,
@@ -1206,10 +1198,10 @@ class UploadGuardMcpTest(NodMcpCase):
 			calls: list[str] = []
 			with patch.object(assign_to, native.rpartition(".")[2], standin(native, calls)):
 				args = {"method": native, **desk_form(note, system.user)}
-				response, _ = self.mcp(self.bearer(system), call_method("frappe.handler.upload_file", args))
-			self.assertEqual(response.status, 200, response.body)
-			self.assertTrue(response.body["result"]["isError"], (native, response.body))
-			self.assertIn(upload_guard.REFUSED, json.dumps(response.body), native)
+				response, corr = self.mcp(
+					self.bearer(system), call_method("frappe.handler.upload_file", args)
+				)
+			assert_native_mcp_refused(self, response, corr, system.user)
 			self.assertEqual(calls, [], native)
 
 	def test_mcp_call_method_on_the_crm_alias_is_refused_like_the_canonical_name(self) -> None:
@@ -1218,8 +1210,6 @@ class UploadGuardMcpTest(NodMcpCase):
 		headers = self.bearer(system)
 		for target in (ASSIGN_ADD, CRM_ASSIGN):
 			self.assertEqual(frappe.override_whitelisted_method(target), ASSIGN_ADD_WRAPPER, target)
-			response, _ = self.mcp(headers, call_method(target, assign_form(row, system.user)))
-			self.assertEqual(response.status, 200, response.body)
-			self.assertTrue(response.body["result"]["isError"], (target, response.body))
-			self.assertIn("written only by the ai_call_center", json.dumps(response.body), target)
+			response, corr = self.mcp(headers, call_method(target, assign_form(row, system.user)))
+			assert_native_mcp_refused(self, response, corr, system.user)
 		assert_nothing_assigned(self, row)

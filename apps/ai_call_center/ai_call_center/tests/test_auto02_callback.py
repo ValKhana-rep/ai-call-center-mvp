@@ -44,6 +44,7 @@ from ai_call_center.tests.auto02_support import unique as auto_unique
 from ai_call_center.tests.kb_tkt2_support import TicketResidue
 from ai_call_center.tests.kb_tkt2_support import tool as raw_tool
 from ai_call_center.tests.support import (
+	NATIVE_MCP_REFUSED,
 	Principal,
 	http,
 	in_new_connection,
@@ -1180,10 +1181,11 @@ class TestRoutes(CallbackTestCase):
 			(GET_EVENT, {"event_id": row.name}, "/api/v2/mcp/"),
 		)
 		for method, args, path in calls:
-			for principal, status, code, reason in (
-				(agent, 200, "route_not_supported", "route_not_authorized"),
-				(self.n8n, 403, "forbidden", "mcp_transport_refused"),
-				(None, 401, "unauthenticated", "mcp_transport_refused"),
+			# A Desk user without a Nod role is refused by the default-deny gate (I3) before the transport runs.
+			for principal, status, action, code, reason in (
+				(agent, 200, "mcp_tool_refused", "policy_refused", NATIVE_MCP_REFUSED),
+				(self.n8n, 403, method, "forbidden", "mcp_transport_refused"),
+				(None, 401, method, "unauthenticated", "mcp_transport_refused"),
 			):
 				corr = self.residue.correlation("mcp")
 				response = http(
@@ -1203,7 +1205,7 @@ class TestRoutes(CallbackTestCase):
 				rows = self.residue.audit_by_correlation(corr["X-Correlation-ID"])
 				self.assertEqual(len(rows), 1, rows)
 				self.assertEqual(
-					(rows[0].action, rows[0].result_code, rows[0].reason), (method, code, reason)
+					(rows[0].action, rows[0].result_code, rows[0].reason), (action, code, reason)
 				)
 		self.assertEqual(self.state(row.name), before)
 

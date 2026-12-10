@@ -412,7 +412,8 @@ def build_records(
     if outcome.mcp_mode == "nod-allowlist":
         limitation_parts.append(
             "nod-allowlist mode (enable_mcp=1, docs/12 §2.5): Desk users without a Nod role "
-            "can reach Frappe native MCP"
+            "are refused every native MCP request by the default-deny gate (I3, "
+            "native_mcp_not_permitted; Guest and AI-role callers keep their own earlier paths)"
         )
     limitations = "; ".join(limitation_parts)
     records: list[EvidenceRecord] = []

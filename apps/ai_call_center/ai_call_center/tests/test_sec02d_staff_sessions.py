@@ -12,7 +12,7 @@ import frappe
 from frappe.utils.password import update_password
 
 from ai_call_center import staff_sessions
-from ai_call_center.tests.support import http, in_new_connection, unique
+from ai_call_center.tests.support import assert_native_mcp_refused, http, in_new_connection, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 SEARCH = "ai_call_center.api.kb.search_kb"
@@ -403,7 +403,8 @@ class TestRevocationTriggers(StaffSessionTestCase):
 		self.assertEqual(self.revocation_rows(agent.user), [])
 
 	def test_mcp_update_document_of_user_roles_revokes(self) -> None:
-		"""MCP document tool update_document -> v2 update_doc -> User.save -> User on_update."""
+		"""A role change of a User saves it (User.save -> User on_update) and revokes the staff sessions. Over native
+		MCP (update_document) the same change is refused for a System Manager without a Nod role (I3)."""
 		manager = self.residue.user("mcp-admin", ["System Manager"])
 		staff, cookie, _ = self.staff("mcp-target", ["Agent", "Sales User"])
 		previous = frappe.db.get_single_value("System Settings", "enable_mcp")
@@ -416,10 +417,12 @@ class TestRevocationTriggers(StaffSessionTestCase):
 		self.addCleanup(restore)
 		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
 		frappe.db.commit()
-		response = http(
+		# I3: the native MCP document tool is closed to a System Manager (no Nod role): refused before the write.
+		corr = self.residue.correlation("roles-mcp")
+		refused = http(
 			"POST",
 			"/api/v2/mcp",
-			headers={**manager.auth, "Accept": "application/json"},
+			headers={**manager.auth, **corr, "Accept": "application/json"},
 			json_body={
 				"jsonrpc": "2.0",
 				"id": 1,
@@ -434,8 +437,16 @@ class TestRevocationTriggers(StaffSessionTestCase):
 				},
 			},
 		)
+		assert_native_mcp_refused(self, refused, corr["X-Correlation-ID"], manager.user)
+		self.assertEqual(self.revocation_rows(staff.user), [])
+		# The same role change over REST still runs User.save, so the revocation it must cause is unchanged.
+		response = http(
+			"PUT",
+			f"/api/resource/User/{staff.user}",
+			headers={**manager.auth, "Accept": "application/json"},
+			json_body={"roles": [{"role": "Agent"}]},
+		)
 		self.assertEqual(response.status, 200, response.body)
-		self.assertFalse(response.body["result"].get("isError"), response.body)
 		self.assertRevoked(staff, cookie)
 		row = self.assertOneRevocation(staff.user, staff_sessions.ROLE_CHANGED, sessions_revoked=1)
 		self.assertEqual(row.actor, manager.user)
