@@ -2,15 +2,21 @@
 
 * ``insights_security.violations``: each of settings 1 to 7 is refused on a snapshot that breaks it,
   and a compliant snapshot passes. These tests need no Insights content and no Frappe data.
-* On a site where Insights is installed, ``assert_compliant`` enforces setting 6 (download off) and
-  passes against the live content. Only ``Insights Settings.allow_download`` is written, and the
-  test database rolls it back.
+* ``assert_compliant`` (the after_migrate entry point) is run over a fake site state: it does nothing without
+  Insights, writes ``allow_download`` = 0 first, and fails the migrate on content that breaks another setting.
+  The CI site does not install Insights and the CI gate refuses skipped tests, so there is no live-site test here;
+  the live checks are OMEN rehearsal probes R-1 and R-11 (deploy/README.md 5.1).
 
 Synthetic names only.
 """
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import frappe
 from frappe.tests.utils import FrappeTestCase
 
 from ai_call_center import insights_security as sec
@@ -119,15 +125,63 @@ class InsightsSecurityRulesTests(FrappeTestCase):
 		self.assertTrue(any("3 named Insights Admins" in m for m in found))
 
 
-class InsightsLiveSiteTests(FrappeTestCase):
-	def test_live_site_is_compliant_when_insights_is_installed(self):
-		if not sec.insights_installed():
-			self.skipTest("Insights is not installed on this site")
-		sec.assert_compliant()
-		self.assertEqual(sec.violations(sec.read_snapshot()), [])
+class FakeInsightsSite:
+	"""Stands in for a site where Insights is installed. The CI site does not install Insights (ci.yml), and the CI gate
+	refuses any skipped test, so ``assert_compliant`` is driven over a fake site state instead of a live one.
+	Only ``Insights Settings.allow_download`` is mutable, as in the real code (``set_single_value``)."""
 
-	def test_enforce_turns_download_off_on_a_live_site(self):
-		if not sec.insights_installed():
-			self.skipTest("Insights is not installed on this site")
-		sec.enforce_download_off()
-		self.assertFalse(sec.read_snapshot().allow_download)
+	def __init__(self, *, installed: bool, allow_download: bool, **content) -> None:
+		self.installed = installed
+		self.allow_download = allow_download
+		self.content = content
+		self.writes: list[tuple[str, str, int]] = []
+
+	def set_single_value(self, doctype, field, value, *args, **kwargs):
+		self.writes.append((doctype, field, value))
+		if (doctype, field) == ("Insights Settings", "allow_download"):
+			self.allow_download = bool(value)
+
+	def snapshot(self) -> sec.Snapshot:
+		return snap(allow_download=self.allow_download, **self.content)
+
+	def patched(self):
+		stack = ExitStack()
+		stack.enter_context(patch.object(sec, "insights_installed", lambda: self.installed))
+		stack.enter_context(patch.object(sec, "read_snapshot", self.snapshot))
+		stack.enter_context(patch.object(frappe, "db", SimpleNamespace(set_single_value=self.set_single_value)))
+		return stack
+
+
+class InsightsAssertCompliantTests(FrappeTestCase):
+	"""``after_migrate`` entry point over a fake site state. The same checks on a real Insights install are OMEN
+	rehearsal probes R-1 and R-11 (deploy/README.md 5.1), because the CI site has no Insights."""
+
+	def test_does_nothing_when_insights_is_not_installed(self):
+		site = FakeInsightsSite(installed=False, allow_download=True)
+		with site.patched():
+			sec.assert_compliant()
+		self.assertEqual(site.writes, [])
+		self.assertTrue(site.allow_download)  # untouched: there is no Insights Settings to write
+
+	def test_enforce_turns_download_off_and_a_compliant_site_passes(self):
+		site = FakeInsightsSite(installed=True, allow_download=True)  # Insights ships allow_download on
+		with site.patched():
+			sec.assert_compliant()
+		self.assertEqual(site.writes, [("Insights Settings", "allow_download", 0)])
+		self.assertFalse(site.allow_download)
+		self.assertEqual(sec.violations(site.snapshot()), [])
+
+	def test_a_site_that_breaks_a_setting_fails_the_migrate_after_download_is_turned_off(self):
+		site = FakeInsightsSite(
+			installed=True,
+			allow_download=True,
+			dashboards=(sec.DashboardRow("D", "Public", "[]"),),
+			insights_grants=("HD Ticket",),
+		)
+		with site.patched(), self.assertRaises(frappe.ValidationError) as caught:
+			sec.assert_compliant()
+		self.assertFalse(site.allow_download)  # setting 6 is written first, so it is never one of the reported problems
+		message = str(caught.exception)
+		self.assertIn("Setting 3", message)
+		self.assertIn("Setting 7", message)
+		self.assertNotIn("Setting 6", message)

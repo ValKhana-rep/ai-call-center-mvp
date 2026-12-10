@@ -5,7 +5,7 @@
 * The four ``insights.api.ai.*`` endpoints are refused for every caller, System Manager and Administrator included.
 
 Insights is not installed on the CI test site (ci.yml installs ``erpnext crm telephony helpdesk ai_call_center``), so these
-tests put stand-in ``insights.api.*`` and ``insights.permissions`` modules in ``sys.modules`` for the duration of a test.
+tests put stand-in ``insights.api.*`` and ``insights.permissions`` modules in ``sys.modules`` for the duration of a test (only those keys are restored afterwards).
 They prove the wiring (override map, wrapper names, verbs, re-export names, which user the check is made for, that the
 native does not run for a refused caller). They do not prove what the real ``can_download`` answers; that needs a site where
 Insights is installed (README 5.1).
@@ -135,11 +135,22 @@ def fake_insights(may_download: str) -> Iterator[FakeInsights]:
 
 	permissions = ModuleType("insights.permissions")
 	permissions.can_download = fake.can_download  # type: ignore[attr-defined]
-	with (
-		patch.object(frappe, "get_attr", get_attr),
-		patch.dict(sys.modules, {"insights.permissions": permissions}),
-	):
-		yield fake
+	# Insert and restore only this one key. ``patch.dict(sys.modules, ...)`` restores the whole table on exit and
+	# drops every module first imported meanwhile (for example ``oauth_settings``, imported by the in-process
+	# requests). The next test then imports a second copy of the class while Frappe's controller cache still holds
+	# the first one, and caching the doc fails with a PicklingError ("not the same object").
+	key = "insights.permissions"
+	missing = object()
+	previous = sys.modules.get(key, missing)
+	sys.modules[key] = permissions
+	try:
+		with patch.object(frappe, "get_attr", get_attr):
+			yield fake
+	finally:
+		if previous is missing:
+			sys.modules.pop(key, None)
+		else:
+			sys.modules[key] = previous
 
 
 class InsightsGuardTest(BoundaryTestCase):

@@ -64,8 +64,8 @@ Insights controls (owner decisions 3 and 4, 2026-12-10; ``deploy/README.md`` §5
 
 * ``insights.api.view.get_dashboard_image`` and ``get_dashboard_preview`` draw or serve a dashboard as a JPEG and never
   call Insights' ``can_export``, so ``Insights Settings.allow_download = 0`` (setting 6) does not cover them. Both are
-  refused unless the caller passes Insights' own ``insights.permissions.can_download`` (an Insights admin and
-  Administrator keep access; nobody else does while ``allow_download`` is 0), then run the native unchanged. Same HTTP
+  refused unless the caller passes Insights' own ``insights.permissions.can_download`` (Administrator, an Insights admin-team
+  member and every System Manager keep access, per Insights 3.51.2 ``is_admin``; nobody else does while ``allow_download`` is 0), then run the native unchanged. Same HTTP
   verbs as the natives (POST for the image, GET for the preview).
 * ``insights.api.ai.*`` (``search_content``, ``search_columns``, ``describe_query``, ``verify_workbook``) are whitelisted
   to ``Insights User`` and no Insights screen calls them. They are refused for every caller, System Manager and

@@ -132,14 +132,16 @@ Settings 1 to 5 are checked on every `bench migrate` by the `after_migrate` hook
 
 Two more rules (owner decisions 3 and 4, 2026-12-10) are enforced by the same hook:
 
-6. **No data download for ordinary users.** `Insights Settings.allow_download` is written to `0` on every migrate, and a site where it is on is reported as non-compliant. Insights 3.51.2 reads it in `permissions.can_download` for every user; only users Insights treats as admins can still download.
+6. **No data download for ordinary users.** `Insights Settings.allow_download` is written to `0` on every migrate, and a site where it is on is reported as non-compliant. Insights 3.51.2 reads it in `permissions.can_download` for every user; only users Insights treats as admins can still download: Administrator, members of the Insights admin team and every System Manager (`insights_team.is_admin`, Insights 3.51.2). A staff account given System Manager for an unrelated reason therefore keeps CSV/XLSX, image and preview access.
+
+   **Run `bench migrate` right after `bench install-app insights`.** Insights ships `allow_download` on (default 1), so downloads and dashboard images stay open until the next migrate writes it to `0`. Afterwards verify it: `bench --site <site> execute frappe.client.get_single_value --kwargs "{'doctype': 'Insights Settings', 'field': 'allow_download'}"` must print `0`. Toggling it back on in Insights Settings at runtime reopens downloads and images until the next migrate. `deploy/create-site.sh` migrates after installing; an in-place upgrade of an existing site must do the same.
 7. **No AI or Flow access through Insights.** Neither Insights role (`Insights User`, `Insights Admin`) may be an AI or Flow access role, and neither may hold a DocPerm or Custom DocPerm on an AI, protected or native protected DocType (`HD Ticket`, `Appointment`, `Contact`, `TP Call Log`). AI access comes only from the separately authorized Flow role.
 
 **Dashboards are deferred.** Insights is installed and configured, but no dashboard, chart or query is shipped. The MIS/DSS requirements must be determined and approved by the owner first (owner scope correction, 2026-12-10). Settings 1 to 7 already apply to any dashboard someone creates in the meantime.
 
 **Guarded Insights endpoints (owner decisions 3 and 4).** Two Insights 3.51.2 gaps are closed by `override_whitelisted_methods` wrappers in `ai_call_center.upstream_guard` (`GUARDED_UPSTREAM_CALLS`), which apply on every route (`/api/method`, `/api/v2`, MCP `call_method`, Flow `call_api`):
 
-- `insights.api.view.get_dashboard_image` (POST) and `get_dashboard_preview` (GET) draw or serve a dashboard as a JPEG and never call Insights' `can_export`, so setting 6 did not cover them. They are now refused unless Insights' own `can_download()` passes for the caller, so while `allow_download = 0` only Insights admins and Administrator can use them. Ordinary users get no dashboard card thumbnail (Insights falls back to a placeholder).
+- `insights.api.view.get_dashboard_image` (POST) and `get_dashboard_preview` (GET) draw or serve a dashboard as a JPEG and never call Insights' `can_export`, so setting 6 did not cover them. They are now refused unless Insights' own `can_download()` passes for the caller, so while `allow_download = 0` only Administrator, Insights admin-team members and System Managers can use them (Insights 3.51.2 `is_admin`). Dashboard card thumbnails are therefore off for ordinary users (Insights falls back to a placeholder); re-enabling them is a separate owner decision.
 - `insights.api.ai.search.search_content`, `search_columns`, `insights.api.ai.lineage.describe_query` and `insights.api.ai.verify.verify_workbook` are refused for every caller, System Manager and Administrator included. No Insights screen calls them.
 
 Re-check both lists on every Insights pin bump (new `api/ai/*` modules, new whitelisted export or image methods).
@@ -147,7 +149,7 @@ Re-check both lists on every Insights pin bump (new `api/ai/*` modules, new whit
 **Known limitations (each needs an owner decision; none is fixed here):**
 
 - Whether an `Insights User` can reach Frappe MCP is unverified.
-- Paged row reads (`get_chart_data` with `page`, the `get_drill_*` endpoints) are gated by Insights' row-read rule, not by `allow_download`, so setting 6 covers file downloads only. Dashboard card thumbnails for ordinary users are likewise an open decision.
+- Paged row reads (`get_chart_data` with `page`, the `get_drill_*` endpoints) are gated by Insights' row-read rule, not by `allow_download`, so setting 6 covers file downloads only. Re-enabling dashboard card thumbnails for ordinary users (they are off, see above) is an open owner decision.
 
 The exact Insights setting names are to be confirmed on OMEN staging before the first real-data use. Source: `E:\acc-work\frappe-upgrade\R3-INSIGHTS.md` and `R6-INFRA-SECURITY.md` section 5.
 
