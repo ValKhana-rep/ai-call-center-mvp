@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
+from typing import Any
 
 from receptionist import tools
 from receptionist.agent import (
@@ -128,3 +129,52 @@ async def test_a_warm_transfer_result_is_still_mapped_when_handoff_is_disabled(
     assert disabled["message"] == HANDOFF_DISABLED_MESSAGE
     enabled = json.loads(await tools.escalate(client, KeyLedger(), "warm_transfer", "Wants a"))
     assert enabled["message"] == HANDOFF_MESSAGES["requested"]
+
+
+def _escalate_schema(agent: Receptionist) -> dict[str, Any]:
+    from livekit.agents import llm
+
+    tools_ = [
+        t for t in agent.tools if isinstance(t, llm.FunctionTool) and t.info.name == "escalate"
+    ]
+    assert len(tools_) == 1
+    schema: dict[str, Any] = llm.utils.build_legacy_openai_schema(tools_[0])["function"]
+    return schema
+
+
+def test_the_enabled_escalate_tool_still_offers_warm_transfer() -> None:
+    schema = _escalate_schema(_receptionist(handoff_enabled=True))
+    enum = schema["parameters"]["properties"]["request_type"]["enum"]
+    assert "warm_transfer" in enum
+    assert "a person joins this conversation" in _flat(
+        schema["parameters"]["properties"]["request_type"]["description"]
+    )
+
+
+def test_the_disabled_escalate_tool_never_offers_warm_transfer_or_a_person_joining() -> None:
+    schema = _escalate_schema(_receptionist(handoff_enabled=False))
+    prop = schema["parameters"]["properties"]["request_type"]
+    assert "warm_transfer" not in prop["enum"]
+    assert sorted(prop["enum"]) == ["callback", "message", "transfer_simulated"]
+    text = _flat(schema["description"] + " " + prop["description"]).lower()
+    assert "warm_transfer" not in text
+    assert "joins this conversation" not in text
+    assert "connected with a person" not in text
+    for phrase in LIVE_CONNECTION_PHRASES:
+        assert phrase not in text, phrase
+    assert "callback" in text and "message" in text
+
+
+async def test_the_disabled_escalate_tool_keeps_the_runtime_guard_as_a_second_layer(
+    client: FrappeClient, site: FakeSite
+) -> None:
+    from livekit.agents import llm
+
+    site.handoff_status = "requested"
+    agent = Receptionist(client, clock=lambda: FIXED_CLOCK, handoff_enabled=False)
+    tool = next(
+        t for t in agent.tools if isinstance(t, llm.FunctionTool) and t.info.name == "escalate"
+    )
+    # Second layer: even a warm_transfer sent past the schema gets the disabled message.
+    result = json.loads(await tool(request_type="warm_transfer", summary="Wants a person"))
+    assert result["message"] == HANDOFF_DISABLED_MESSAGE

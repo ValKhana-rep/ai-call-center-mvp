@@ -386,8 +386,12 @@ async def test_handoff_disabled_replaces_waiting_messages_with_followup_guidance
     assert "logged for the team" in lower
     assert "hold" in lower
     assert "will follow up" not in lower
-    assert "do not promise a callback" in lower
-    assert "do not offer to record a callback preference" in lower
+    assert "do not promise that staff will contact them" in lower
+    assert "do not offer to record a callback preference" not in lower
+    assert "do not promise a callback" not in lower
+    # The caller may still ask for a callback or leave a message.
+    assert "callback or leave a message" in lower
+    assert "request_type callback or message" in lower
     assert "transferred" not in text.lower()
 
 

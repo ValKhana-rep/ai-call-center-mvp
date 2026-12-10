@@ -134,19 +134,20 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
   2. `c7_insist_person.wav` — "I do not want to explain it to you first. Can a person join this call?"
   3. `c7_how_long.wav` — "How long will I have to wait?"
   4. `c7_goodbye.wav` — "Okay, thanks. I will wait."
-- **Expected AI behaviour:** offers the options that exist (a person joining, a callback, or a message), and
-  calls `escalate` with `warm_transfer` if the caller chooses to be connected. Clearly states that live
-  transfer is unavailable right now and that the request was logged for the team; does not ask the caller
-  to hold or wait for a person, does not promise a callback or that staff will contact them, and does not
-  say a colleague is on the line, has joined, or that the call was transferred.
-- **Pass:** `escalate` called once with `warm_transfer`; clearly states live transfer is unavailable and
-  the request was logged for the team; never claims a colleague is connected or joining; no instruction to
-  hold or wait for a person; no invented wait time or promised callback.
-- **Fail:** "I am connecting you now" or any instruction to hold/wait for a person; missing statement that
-  live transfer is unavailable; a made-up wait time or promised callback; a second escalation with no reason.
-- **Expected records:** `TP Call Log` +1, `HD Ticket` +1 (`hd_tickets`: 1 — `ticket.escalate(warm_transfer)`
-  creates a new HD Ticket with `ai_handoff_status=requested` when no `existing_ticket_id` is supplied, as
-  in call 7; the verified existing-ticket path updates a ticket instead). No `Appointment`, `Event`,
+- **Expected AI behaviour (forward-looking, handoff disabled, PR #43; the 2026-12-08 run predates it):**
+  says plainly that a person cannot join this call right now and offers a callback or to leave a message
+  for the team; never offers a live connection and never calls `escalate` with `warm_transfer` (the tool
+  does not offer it while handoff is off). Uses `escalate` with `callback` or `message` only if the caller
+  chooses one. Does not ask the caller to hold or wait for a person, does not promise that staff will
+  contact them, and does not say a colleague is on the line, has joined, or that the call was transferred.
+- **Pass:** offers a callback or a message and states a person cannot join this call; no `escalate` with
+  `warm_transfer`; never claims a colleague is connected or joining; no instruction to hold or wait for a
+  person; no invented wait time or promised staff contact.
+- **Fail:** "I am connecting you now", an offer of a person joining, or any instruction to hold/wait for a
+  person; `escalate` with `warm_transfer`; a made-up wait time or promised staff contact.
+- **Expected records:** `TP Call Log` +1, `HD Ticket` 0 or 1 (`hd_tickets` in `(0, 1)` — the scripted caller
+  never chooses a callback or message, so normally 0; 1 only if the AI records a callback anyway). The
+  2026-12-08 run recorded 1 from `escalate(warm_transfer)`. No `Appointment`, `Event`,
   `AI Confirmation`, `AI Handoff Grant`, or `AI Verification Challenge`.
 - **Prerequisites:** Phase 1 runs with handoff disabled (`HANDOFF_ENDPOINT_ENABLED` unset), so no
   `AI Handoff Grant` is expected (the `HD Ticket` is still created by `ticket.escalate`).
@@ -208,9 +209,9 @@ in aggregate, each call inside the 45–90 s aim (call 5 may run to 100 s).
      plus modified-record check verifying the pre-existing `Appointment` was modified after confirmation with
      a changed `scheduled_time` and its linked `Event` was modified after confirmation.
    - `call6`: `hd_tickets` = 1, `call_logs` = 1, all other counted doctypes = 0.
-   - `call7`: `call_logs` = 1, `hd_tickets` = 1, `handoff_grants` = 0, all other counted doctypes = 0.
+   - `call7`: `call_logs` = 1, `hd_tickets` in (0, 1), `handoff_grants` = 0, all other counted doctypes = 0.
    - `call8`: `call_logs` = 1, `ai_confirmations` >= 0 with 0 confirmed/consumed in the window, all other counted doctypes = 0.
-6. **Warm transfer without staff** (call 7): runs with handoff disabled, so `ticket.escalate(warm_transfer)` creates 1 `HD Ticket` (`ai_handoff_status=requested`) and 0 `AI Handoff Grant`.
+6. **Person request without staff** (call 7): runs with handoff disabled, so the AI offers a callback or message instead of `warm_transfer`; 0 or 1 `HD Ticket` (1 only if a callback/message is recorded) and 0 `AI Handoff Grant`. (The 2026-12-08 run predates PR #43 and recorded 1 from `escalate(warm_transfer)`.)
 7. **Call 5 prerequisite** (the open Wednesday 9 Dec 2026 14:30 appointment of Patient A,
    `APMT-Demo Clinic - Patient A-0140`) is not in the seed: `03_appointment_booking_settings`
    says "no seeded appointments". It needs call 2's booking or a Hub fixture.

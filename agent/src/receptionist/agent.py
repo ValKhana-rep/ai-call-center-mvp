@@ -21,7 +21,7 @@ import hashlib
 import logging
 import textwrap
 from collections.abc import Callable
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from dotenv import load_dotenv
 from livekit import api
@@ -186,6 +186,9 @@ INSTRUCTIONS: Final = textwrap.dedent(
 # With handoff disabled (`settings.handoff is None`) no person can join a call, so the model must
 # not offer a live connection. These pairs are the only text that differs; each enabled text must
 # occur exactly once in INSTRUCTIONS (tests/test_handoff_instructions.py pins this).
+# The escalation request types offered while handoff is disabled: never warm_transfer.
+EscalationRequestTypeNoHandoff = Literal["callback", "message", "transfer_simulated"]
+
 _PERSON_REQUEST_ENABLED: Final = (
     "- When the caller asks to speak to or be connected with a person on this call, use escalate\n"
     "  with request_type warm_transfer; use callback or message only when they ask for a call\n"
@@ -261,6 +264,17 @@ class Receptionist(Agent):
         )
         # The code entry (keypad/form) uses `trusted` too; it is never a function tool.
         self._verification = VerificationRuntime(frappe, trusted, clock=clock)
+        if not handoff_enabled:
+            # The tool guidance must agree with the disabled prompt: swap the registered
+            # `escalate` for one whose schema never offers warm_transfer. The runtime guard in
+            # tools.escalate stays as a second layer.
+            self._tools = [
+                function_tool(self._escalate_without_handoff, name="escalate")
+                if isinstance(t, llm.FunctionTool) and t.info.name == "escalate"
+                else t
+                for t in self._tools
+            ]
+            self._chat_ctx = self._chat_ctx.copy(tools=self._tools)
 
     @property
     def warm_transfer_tickets(self) -> set[str]:
@@ -338,6 +352,32 @@ class Receptionist(Agent):
             existing_ticket_id,
             warm_tickets=self._warm_tickets,
             handoff_enabled=self._handoff_enabled,
+        )
+
+    async def _escalate_without_handoff(
+        self,
+        request_type: EscalationRequestTypeNoHandoff,
+        summary: str,
+        existing_ticket_id: str | None = None,
+    ) -> str:
+        """Ask for a person to follow up for the caller. Nobody can join this call right now.
+
+        Args:
+            request_type: callback for a call back later; message to leave a message for staff.
+                Use these when the caller asks to speak to a person. Never transfer_simulated:
+                it exists only for synthetic test scenarios and cannot connect a person.
+            summary: A brief neutral summary of what the caller needs.
+            existing_ticket_id: Only when the caller refers to one of their own existing
+                tickets; leave empty otherwise.
+        """
+        return await tools.escalate(
+            self._frappe,
+            self._keys,
+            request_type,
+            summary,
+            existing_ticket_id,
+            warm_tickets=self._warm_tickets,
+            handoff_enabled=False,
         )
 
     @function_tool

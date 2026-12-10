@@ -34,7 +34,7 @@ EXPECT: dict[str, list[str]] = {
     "call4": ["call_logs=AI-CALL-1"],
     "call5": ["call_logs=AI-CALL-1"],
     "call6": ["hd_tickets=0001", "call_logs=AI-CALL-1"],
-    "call7": ["hd_tickets=0001", "call_logs=AI-CALL-1"],
+    "call7": ["call_logs=AI-CALL-1"],
     "call8": ["call_logs=AI-CALL-1"],
 }
 
@@ -149,7 +149,7 @@ CALL6_MODES = (
 )
 CALL7_MODES = (
     "pass",
-    "no-ticket",
+    "pass-with-ticket",
     "two-tickets",
     "handoff-grant-created",
     "appointment-created",
@@ -613,7 +613,7 @@ def build(
             if mode == "two-tickets":
                 records["HD Ticket"].append(_row("0001", after19))
                 records["HD Ticket"].append(_row("0002", after19 + timedelta(seconds=1)))
-            elif mode not in ("no-ticket", "ticket-before-window"):
+            elif mode == "pass-with-ticket":
                 records["HD Ticket"].append(_row("0001", after19))
             if mode == "handoff-grant-created":
                 records["AI Handoff Grant"].append(_row("HG-0001", after19))

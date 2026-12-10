@@ -90,8 +90,10 @@ HANDOFF_MESSAGES: Final[dict[str, str]] = {
 HANDOFF_DISABLED_MESSAGE: Final = (
     "No live transfer is available right now, so no person can join this call. "
     "The request has been logged for the team. Do not ask the caller to hold "
-    "or say anyone is connecting or joining; do not promise a callback or that "
-    "staff will contact them, and do not offer to record a callback preference."
+    "or say anyone is connecting or joining, and do not promise that staff will "
+    "contact them or when. The caller may ask for a callback or leave a message "
+    "for the team: offer that and use escalate with request_type callback or "
+    "message as the caller chooses."
 )
 
 
