@@ -6,12 +6,14 @@ audit rows target the test users and are removed by ``_remove_revocation_rows``)
 """
 
 import json
+from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
 import frappe
+from frappe.utils import add_to_date, now_datetime
 from frappe.utils.password import update_password
 
-from ai_call_center import staff_sessions
+from ai_call_center import boundary, management, staff_sessions
 from ai_call_center.session_ids import stored_sid
 from ai_call_center.tests.support import (
 	assert_native_mcp_refused,
@@ -47,6 +49,10 @@ class StaffSessionTestCase(BoundaryTestCase):
 		frappe.db.sql(
 			"DELETE FROM `tabAI Action Log` WHERE action = %s AND target_name IN %s",
 			(staff_sessions.ACTION, users),
+		)
+		frappe.db.sql(
+			"DELETE FROM `tabDefaultValue` WHERE defkey = %s AND parent IN %s",
+			(staff_sessions.PENDING_KEY, users),
 		)
 		frappe.db.commit()
 
@@ -127,8 +133,10 @@ class StaffSessionTestCase(BoundaryTestCase):
 			(row.target_doctype, row.result_code, row.outcome),
 			("User", staff_sessions.RESULT_CODE, "success"),
 		)
+		# A completed revocation leaves no marker.
+		self.assertFalse(staff_sessions.has_pending_revocation(user))
 		recorded = json.loads(row.details)
-		self.assertEqual(set(recorded), {"sessions_revoked", "api_key_revoked", "reasons"})
+		self.assertEqual(set(recorded) - {"recovered"}, {"sessions_revoked", "api_key_revoked", "reasons"})
 		for key, value in details.items():
 			self.assertEqual(recorded[key], value, (key, recorded))
 		return row
@@ -544,6 +552,7 @@ class TestRevocationGuarantees(StaffSessionTestCase):
 		self.assertIn("Sales User", user_roles(staff.user))
 		self.assertSessionValid(staff, cookie)
 		self.assertEqual(self.revocation_rows(staff.user), [])
+		self.assertFalse(staff_sessions.has_pending_revocation(staff.user))  # the marker rolled back too
 
 	def test_recached_revoked_sid_is_rejected(self) -> None:
 		"""C: an in-flight request re-writes the revoked sid into Redis (Session.update after the
@@ -615,7 +624,7 @@ class TestRevocationGuarantees(StaffSessionTestCase):
 		self.assertEqual(self.revocation_rows(staff.user), [])
 
 	def test_revocation_failure_is_logged_sanitized_and_save_succeeds(self) -> None:
-		staff, cookie, sid = self.staff("failure", ["Agent", "Sales User"])
+		staff, _, sid = self.staff("failure", ["Agent", "Sales User"])
 		logger = MagicMock()
 		with (
 			patch.object(staff_sessions, "_logger", return_value=logger),
@@ -630,7 +639,9 @@ class TestRevocationGuarantees(StaffSessionTestCase):
 		self.assertNotIn(sid, message)
 		self.assertNotIn("boom", message)
 
-		logger.reset_mock()
+	def test_a_failing_hook_is_logged_sanitized_and_save_succeeds(self) -> None:
+		staff, cookie, _ = self.staff("hook-failure", ["Agent"])
+		logger = MagicMock()
 		with (
 			patch.object(staff_sessions, "_logger", return_value=logger),
 			patch.object(staff_sessions, "_before", side_effect=RuntimeError("hook boom")),
@@ -655,3 +666,92 @@ class TestRevocationGuarantees(StaffSessionTestCase):
 		staff_sessions.before_request()  # in-process (no request): nothing to do
 		self.assertSessionValid(staff, cookie)
 		self.assertEqual(http("GET", "/api/method/frappe.ping").status, 200)  # Guest unaffected
+
+
+class TestRevocationFailsClosed(StaffSessionTestCase):
+	"""PR #49 review (Sol, high): a revocation that fails after the triggering commit must not leave the pre-change
+	credentials usable or unaudited. The durable marker keeps them refused until the sweep completes the revocation."""
+
+	def _age_marker(self, user: str) -> None:
+		frappe.db.rollback()
+		frappe.db.sql(
+			"UPDATE `tabDefaultValue` SET creation = %s WHERE defkey = %s AND parent = %s",
+			(add_to_date(now_datetime(), minutes=-5), staff_sessions.PENDING_KEY, user),
+		)
+		frappe.db.commit()
+
+	def _fail_revocation(self, staff, patches) -> None:
+		"""Change the role set of ``staff`` while the after-commit revocation fails as ``patches`` says."""
+		logger = MagicMock()
+		with ExitStack() as stack:
+			stack.enter_context(patch.object(staff_sessions, "_logger", return_value=logger))
+			for target, kwargs in patches:
+				stack.enter_context(patch.object(*target, **kwargs))
+			self.save_roles(staff.user, ["Agent"])
+			frappe.db.commit()  # the failure never raises out of commit()
+		self.assertEqual(logger.error.call_count, 1)
+
+	def assertRefusedWhilePending(self, staff, cookie) -> None:
+		self.assertTrue(staff_sessions.has_pending_revocation(staff.user))
+		# The cookie session row may still exist and the API key may still be set: both are refused anyway.
+		self.assertError(self.search(cookie), 401, "session_expired")
+		self.assertError(self.search(staff.auth), 401, "unauthenticated")
+
+	def assertCompletedByTheSweep(self, staff) -> None:
+		# A young marker is left to the after-commit callback.
+		self.assertEqual(staff_sessions.retry_pending(), 0)
+		self.assertTrue(staff_sessions.has_pending_revocation(staff.user))
+		self._age_marker(staff.user)
+		self.assertEqual(staff_sessions.retry_pending(), 1)
+		self.assertFalse(staff_sessions.has_pending_revocation(staff.user))
+		self.assertEqual(frappe.db.count("Sessions", {"user": staff.user}), 0)
+		self.assertFalse(frappe.db.get_value("User", staff.user, "api_key"))
+		row = self.revocation_rows(staff.user)
+		self.assertEqual([r.outcome for r in row], ["success"], row)
+		self.assertTrue(json.loads(row[0].details)["recovered"])
+
+	def test_a_failed_clear_refuses_the_old_credentials_until_the_sweep_revokes_them(self) -> None:
+		staff, cookie, _ = self.staff("failclosed", ["Agent", "Sales User"])
+		self._fail_revocation(
+			staff,
+			[
+				((staff_sessions, "clear_sessions"), {"side_effect": RuntimeError("clear")}),
+				((staff_sessions, "_revoke_api_key"), {"side_effect": RuntimeError("key")}),
+			],
+		)
+		self.assertEqual(frappe.db.count("Sessions", {"user": staff.user}), 1)  # nothing was revoked
+		self.assertEqual(self.revocation_rows(staff.user), [])  # and nothing is reported as revoked
+		self.assertRefusedWhilePending(staff, cookie)
+		self.assertCompletedByTheSweep(staff)
+
+	def test_a_clear_that_makes_no_progress_is_not_reported_as_a_success(self) -> None:
+		staff, cookie, _ = self.staff("noprogress", ["Agent", "Sales User"])
+		self._fail_revocation(staff, [((staff_sessions, "clear_sessions"), {})])  # returns, deletes nothing
+		self.assertEqual(self.revocation_rows(staff.user), [])  # no ``credentials_revoked`` / ``success`` row
+		self.assertEqual(frappe.db.count("Sessions", {"user": staff.user}), 1)
+		self.assertRefusedWhilePending(staff, cookie)
+		self.assertCompletedByTheSweep(staff)
+
+	def test_an_audit_failure_after_the_native_deletes_leaves_a_recoverable_obligation(self) -> None:
+		staff, _, _sid = self.staff("auditfail", ["Agent", "Sales User"])
+		self._fail_revocation(staff, [((boundary, "log_action"), {"side_effect": RuntimeError("audit")})])
+		self.assertEqual(frappe.db.count("Sessions", {"user": staff.user}), 0)  # the native deletes committed
+		self.assertEqual(self.revocation_rows(staff.user), [])  # without an audit row ...
+		# ... but not without an obligation.
+		self.assertTrue(staff_sessions.has_pending_revocation(staff.user))
+		self.assertError(self.search(staff.auth), 401, "unauthenticated")
+		self.assertCompletedByTheSweep(staff)
+
+	def test_a_pending_revocation_ends_the_approver_session_binding(self) -> None:
+		staff, _, sid = self.staff("approver", ["Agent"])
+		bound = management.bind_session_hash(sid)
+		self.assertTrue(management.approver_session_alive(staff.user, bound))
+		with (
+			patch.object(staff_sessions, "_logger", return_value=MagicMock()),
+			patch.object(staff_sessions, "clear_sessions", side_effect=RuntimeError("clear")),
+		):
+			self.save_roles(staff.user, ["Agent", "Sales User"])
+			frappe.db.commit()
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.count("Sessions", {"user": staff.user}), 1)  # the bound row survives
+		self.assertFalse(management.approver_session_alive(staff.user, bound))  # but it is not an approval

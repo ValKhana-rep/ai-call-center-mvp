@@ -23,6 +23,14 @@ every call, so running it inside the triggering save would commit that transacti
 rolled-back save therefore revokes nothing. Nothing here ever raises into the triggering operation;
 a failure is logged with exception type and stack frames only.
 
+Fail closed (PR #49 review): the revocation is recorded durably, IN the triggering transaction (a ``DefaultValue``
+row of the user, :data:`PENDING_KEY`), and removed only in the commit that also writes the success audit row. If the
+after-commit callback fails (an exception, a clear that made no progress, an audit insert failure, a crash after the
+COMMIT), the row stays. While it exists the user has no usable credential: :func:`enforce_pending` (first
+``auth_hooks`` entry) turns every authenticated request of that user into a Guest request, and an approval bound to the
+user's session is not alive (``management.approver_session_alive``). The every-minute :func:`retry_pending` sweep
+repeats the revocation until it completes.
+
 Re-cache race: an in-flight request of a revoked user can write its session back into the Redis
 session cache (``Session.update`` after the response), and Frappe resumes a session from Redis
 before the database. :func:`before_request` therefore drops a cookie session whose ``sid`` no
@@ -40,6 +48,7 @@ from frappe.cache_manager import clear_user_cache
 from frappe.core.doctype.user_permission import user_permission as native_user_permission
 from frappe.model import no_value_fields, table_fields
 from frappe.sessions import clear_sessions
+from frappe.utils import add_to_date, now_datetime
 
 from ai_call_center import boundary
 from ai_call_center.session_ids import stored_sid
@@ -59,6 +68,11 @@ BULK_USER_PERMISSION_CHANGE = "bulk_user_permission_change"
 # frappe.sessions.get_sessions_to_clear returns at most 100 sids per call (v16.56.0 sessions.py:76).
 MAX_CLEAR_ROUNDS = 100
 _PENDING = "ai_staff_session_revocations"
+# Durable marker of an incomplete revocation: tabDefaultValue (parent = user, defkey = this key, defvalue = JSON of the
+# reasons, actor and correlation ID). Written in the triggering transaction, removed in the revocation's own commit.
+PENDING_KEY = "ai_staff_session_revocation_pending"
+# The sweep leaves a marker alone this long, so it never races the after-commit callback of the same change.
+RETRY_AFTER_SECONDS = 60
 
 
 def _logger() -> Any:
@@ -124,37 +138,147 @@ def _revoke_api_key(user: str) -> bool:
 
 
 def revoke_user_sessions(
-	user: str, *, reason: str, actor: str | None = None, correlation_id: str | None = None
+	user: str,
+	*,
+	reason: str,
+	actor: str | None = None,
+	correlation_id: str | None = None,
+	recovered: bool = False,
 ) -> None:
 	"""Clear the user's sessions and API key now, audit it, and COMMIT (OC-11).
 
 	Commits: native ``delete_session`` commits per session. Never call this inside a document hook
 	or any other transaction that must stay open; use :func:`schedule_revocation`.
+
+	Fails closed: every step is attempted, and the pending marker (:data:`PENDING_KEY`) is removed, in the commit that
+	writes the success row, only when no step failed and no session of the user is left. Otherwise this raises and the
+	marker stays. ``recovered`` marks a retry by :func:`retry_pending` (the first attempt's counts are not known then).
 	"""
 	if not user or user == "Guest":
 		return
 	if frappe.flags.read_only:  # delete_session is a no-op in read-only mode (sessions.py:85)
 		_logger().warning({"event": "staff_session_revocation_skipped", "reason": "read_only"})
 		return
-	sessions = _clear_all_sessions(user) + _revoke_oauth_tokens(user)
-	api_key = _revoke_api_key(user)
+	marker = _read_marker(user)
+	errors: list[BaseException] = []
+
+	def attempt(step: Callable[[], Any], default: Any) -> Any:
+		try:
+			return step()
+		except Exception as exc:
+			errors.append(exc)
+			return default
+
+	sessions = attempt(lambda: _clear_all_sessions(user), 0) + attempt(lambda: _revoke_oauth_tokens(user), 0)
+	api_key = attempt(lambda: _revoke_api_key(user), False)
 	# Effective roles / permissions are cached per user in Redis and a native ``Has Role`` child write
 	# never clears them: evict them whatever happened to the sessions or the key.
-	clear_user_cache(user)
-	if not (sessions or api_key or frappe.db.exists("User", user)):
-		return  # a deleted user holding no credential: nothing was revoked, nothing to record
-	boundary.log_action(
-		action=ACTION,
-		actor=actor or getattr(frappe.session, "user", None) or "Guest",
-		result_code=RESULT_CODE,
-		outcome="success",
-		reason=reason,
-		target_doctype="User",
-		target_name=user[:140],
-		correlation_id=correlation_id,
-		details={"sessions_revoked": sessions, "api_key_revoked": api_key, "reasons": reason.split(",")},
-	)
+	attempt(lambda: clear_user_cache(user), None)
+	if errors:
+		try:
+			frappe.db.commit()  # keep the steps that did complete
+		except Exception:
+			pass
+		raise errors[0]
+	if frappe.db.count("Sessions", {"user": user}):
+		raise RuntimeError("sessions_remain")  # a clear that made no progress is not a revocation
+	if sessions or api_key or frappe.db.exists("User", user):  # else a deleted user holding no credential
+		details: dict[str, Any] = {
+			"sessions_revoked": sessions,
+			"api_key_revoked": api_key,
+			"reasons": reason.split(","),
+		}
+		if recovered:
+			details["recovered"] = True
+		boundary.log_action(
+			action=ACTION,
+			actor=actor or getattr(frappe.session, "user", None) or "Guest",
+			result_code=RESULT_CODE,
+			outcome="success",
+			reason=reason,
+			target_doctype="User",
+			target_name=user[:140],
+			correlation_id=correlation_id,
+			details=details,
+		)
+	_clear_marker(user, marker)
 	frappe.db.commit()
+
+
+# --- durable pending marker (fail closed) -----------------------------------------------------------
+
+
+def _read_marker(user: str) -> str | None:
+	rows = frappe.db.sql(
+		"SELECT `defvalue` FROM `tabDefaultValue` WHERE `parent` = %s AND `defkey` = %s LIMIT 1",
+		(user, PENDING_KEY),
+	)
+	return (rows[0][0] or "{}") if rows else None
+
+
+def _write_marker(user: str, entry: dict[str, Any]) -> None:
+	"""In the CURRENT (triggering) transaction: it commits with the authorization change and rolls back with it."""
+	frappe.defaults.set_default(PENDING_KEY, json.dumps(entry, sort_keys=True), user, "User")
+
+
+def _clear_marker(user: str, marker: str | None) -> None:
+	"""Remove the marker this revocation started from (a marker re-written meanwhile by a newer change stays)."""
+	if marker is not None:
+		frappe.defaults.clear_default(key=PENDING_KEY, value=marker, parent=user)
+
+
+def has_pending_revocation(user: str | None) -> bool:
+	"""Whether ``user`` has an authorization change whose credential revocation has not completed."""
+	if not user or user == "Guest":
+		return False
+	return _read_marker(user) is not None
+
+
+def enforce_pending() -> None:
+	"""First ``auth_hooks`` entry (after Frappe authenticated the request by cookie, API key or OAuth token): a user with
+	an incomplete revocation has no usable credential, so the request continues as Guest (an expired session for a
+	cookie). A failed lookup raises, so the request is refused rather than passed."""
+	if not has_pending_revocation(frappe.session.user):
+		return
+	form_dict = frappe.local.form_dict
+	frappe.set_user("Guest")  # resets the form dict, so restore the request's own parameters
+	frappe.local.form_dict = form_dict
+	login_manager = getattr(frappe.local, "login_manager", None)
+	if login_manager is not None and getattr(login_manager, "resume", False):
+		frappe.local.response["session_expired"] = 1
+
+
+def retry_pending() -> int:
+	"""``scheduler_events`` cron ``* * * * *``: repeat every revocation whose marker is older than
+	:data:`RETRY_AFTER_SECONDS`. Returns the number completed. Never raises."""
+	done = 0
+	try:
+		threshold = add_to_date(now_datetime(), seconds=-RETRY_AFTER_SECONDS)
+		rows = frappe.db.sql(
+			"SELECT `parent`, `defvalue` FROM `tabDefaultValue` WHERE `defkey` = %s AND `creation` < %s",
+			(PENDING_KEY, threshold),
+		)
+	except Exception as exc:
+		_log_failure("staff session revocation sweep", exc)
+		return 0
+	for user, value in rows:
+		try:
+			entry = json.loads(value or "{}")
+			revoke_user_sessions(
+				user,
+				reason=",".join(entry.get("reasons") or ["unknown"]),
+				actor=entry.get("actor"),
+				correlation_id=entry.get("correlation_id"),
+				recovered=True,
+			)
+			done += 1
+		except Exception as exc:
+			_log_failure("staff session revocation retry", exc)
+			try:
+				frappe.db.rollback()
+			except Exception:
+				pass
+	return done
 
 
 # --- after-commit scheduling ------------------------------------------------------------------------
@@ -184,6 +308,8 @@ def schedule_revocation(user: str | None, reason: str) -> None:
 			}
 		if reason not in entry["reasons"]:
 			entry["reasons"].append(reason)
+		# Durable, in this transaction: it survives a failed or lost after-commit callback.
+		_write_marker(user, entry)
 	except Exception as exc:
 		_log_failure("staff session revocation scheduling", exc)
 

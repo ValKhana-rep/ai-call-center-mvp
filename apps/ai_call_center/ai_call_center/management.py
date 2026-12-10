@@ -42,7 +42,7 @@ from frappe.sessions import get_expired_threshold
 from frappe.utils import add_to_date, get_datetime, now_datetime, nowdate
 from frappe.utils.password import get_decrypted_password
 
-from ai_call_center import boundary, call_redaction, flow_guard, journal, nod_access, nod_mcp, ticket_guard
+from ai_call_center import boundary, call_redaction, flow_guard, journal, nod_access, nod_mcp, staff_sessions, ticket_guard
 from ai_call_center.boundary import (
 	Conflict,
 	Forbidden,
@@ -336,6 +336,9 @@ def approver_session_alive(approver: str | None, bound_hash: str | None) -> bool
 	The binding is ``session_hash`` of the STORED form of the sid (:func:`bind_session_hash`), and each row's stored
 	``sid`` is compared in that same form, so the comparison holds on both Frappe versions (I6)."""
 	if not approver or not bound_hash:
+		return False
+	# An incomplete SEC-02d revocation (fail closed): the pre-change session is not an approval.
+	if staff_sessions.has_pending_revocation(approver):
 		return False
 	rows = frappe.db.sql(
 		"SELECT sid FROM `tabSessions` WHERE user = %s AND lastupdate > %s",
