@@ -1,6 +1,6 @@
 """Coverage proof and behaviour tests for the Frappe test sharding (scripts/ci_frappe_shards.py).
 
-The CI ``frappe-tests`` job runs 4 isolated shards. Nothing may be lost or run twice:
+The CI ``frappe-tests`` job runs 6 isolated shards. Nothing may be lost or run twice:
 
 * the manifest (ci/frappe_shards.json) names exactly the test modules Frappe's discovery finds on
   disk, so a new or deleted test file is caught here and by the ``plan`` step in CI;
@@ -34,6 +34,12 @@ def _load() -> ModuleType:
     spec.loader.exec_module(module)
     return module
 
+
+# The 25-minute budget for one frappe-tests leg (two passes plus setup) is unchanged by the move
+# from 4 to 6 shards; the per-shard cap for ONE pass is derived from it, never set separately.
+TOTAL_BUDGET_S = 25 * 60
+SETUP_BUDGET_S = 6 * 60
+PER_SHARD_CAP_S = (TOTAL_BUDGET_S - SETUP_BUDGET_S) / 2  # 570 s per pass
 
 shards = _load()
 MANIFEST = shards.load_manifest()
@@ -88,9 +94,9 @@ def test_partition_is_complete_and_disjoint_for_any_shard_count(count: int) -> N
     assert all(part for part in parts), "a shard is empty"
 
 
-def test_union_of_the_four_shard_lists_equals_the_full_unsharded_list() -> None:
+def test_union_of_the_six_shard_lists_equals_the_full_unsharded_list() -> None:
     rows = shards.shard_summary(MANIFEST)
-    assert [r.shard for r in rows] == [1, 2, 3, 4]
+    assert [r.shard for r in rows] == [1, 2, 3, 4, 5, 6]
     union: list[str] = []
     for row in rows:
         union += row.modules
@@ -100,12 +106,12 @@ def test_union_of_the_four_shard_lists_equals_the_full_unsharded_list() -> None:
 
 
 def test_partition_is_deterministic_and_independent_of_input_order() -> None:
-    baseline = shards.assign(MODULES, 4)
-    assert shards.assign(MODULES, 4) == baseline
+    baseline = shards.assign(MODULES, 6)
+    assert shards.assign(MODULES, 6) == baseline
     items = list(MODULES.items())
     for seed in range(5):
         random.Random(seed).shuffle(items)  # noqa: S311 - deterministic test shuffle
-        assert shards.assign(dict(items), 4) == baseline
+        assert shards.assign(dict(items), 6) == baseline
 
 
 def test_shard_floors_sum_to_the_global_floor() -> None:
@@ -125,7 +131,9 @@ def test_shards_are_balanced_within_five_percent() -> None:
     assert max(seconds) <= mean * 1.05, seconds
     assert min(seconds) >= mean * 0.95, seconds
     # Predicted test time per pass, both passes, plus 6 minutes of setup stays within the target.
-    assert 2 * max(seconds) + 6 * 60 <= 25 * 60
+    assert 2 * max(seconds) + SETUP_BUDGET_S <= TOTAL_BUDGET_S
+    # The same bound as a per-shard cap, derived from the unchanged 25-minute total budget.
+    assert max(seconds) <= PER_SHARD_CAP_S
 
 
 def test_manifest_is_validated_strictly(tmp_path: Path) -> None:
@@ -150,13 +158,13 @@ def test_manifest_is_validated_strictly(tmp_path: Path) -> None:
 
 
 def test_select_rejects_out_of_range_shards() -> None:
-    for bad in (0, 5, -1):
+    for bad in (0, 7, -1):
         with pytest.raises(shards.ShardError):
             shards.select(MANIFEST, bad)
 
 
 def test_plan_writes_the_shard_module_list_and_floor(tmp_path: Path) -> None:
-    for index in (1, 2, 3, 4):
+    for index in range(1, 7):
         out = tmp_path / str(index)
         assert shards.main(["plan", "--shard", str(index), "--out", str(out)]) == 0
         row = shards.select(MANIFEST, index)
@@ -187,8 +195,8 @@ def test_manifest_rejects_a_module_floor_below_one(tmp_path: Path, tests: object
         shards.load_manifest(path)
 
 
-@pytest.mark.parametrize("count", [1, 3, 5, 8])
-def test_plan_fails_closed_unless_the_manifest_shard_count_is_four(
+@pytest.mark.parametrize("count", [1, 4, 5, 8])
+def test_plan_fails_closed_unless_the_manifest_shard_count_is_six(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], count: int
 ) -> None:
     data = json.loads((REPO / "ci" / "frappe_shards.json").read_text(encoding="utf-8"))
