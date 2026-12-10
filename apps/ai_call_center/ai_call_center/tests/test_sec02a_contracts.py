@@ -43,6 +43,10 @@ SENSITIVE_FIELDS = {
 	SESSION: {"token_hash", "token_salt"},
 	CHALLENGE: {"contact_ref_hash", "code_hash", "code_salt"},
 }
+# Exact-name exemptions: these two AI Session fields are LLM usage counters (I4), not credentials. An exemption
+# holds only while the field is numeric, so reusing a name for a text credential still fails the guard.
+USAGE_COUNTER_FIELDS = {SESSION: {"usage_llm_input_tokens", "usage_llm_output_tokens"}}
+NUMERIC_FIELDTYPES = {"Int", "Float", "Currency"}
 # Frappe's native key-name mask (sanitized request/Error Log keys) matches these substrings.
 NATIVE_MASK_RE = re.compile(r"token|secret|key|password")
 EXPECTED_DOC_EVENTS = {
@@ -436,7 +440,14 @@ class TestSeedAndSchema(SealedBoundaryTestCase):
 				for df in frappe.get_meta(doctype).fields
 				if df.fieldtype not in no_value_fields  # layout fields store nothing
 			}
-			sensitive = {name for name in fields if SENSITIVE_RE.search(name)}
+			counters = USAGE_COUNTER_FIELDS.get(doctype, set())
+			for name in counters:
+				self.assertIn(fields.get(name), NUMERIC_FIELDTYPES, (doctype, name))
+			sensitive = {
+				name
+				for name in fields
+				if SENSITIVE_RE.search(name) and not (name in counters and fields[name] in NUMERIC_FIELDTYPES)
+			}
 			self.assertEqual(sensitive, SENSITIVE_FIELDS[doctype], doctype)
 			for name in sensitive:
 				if fields[name] == "Password":
