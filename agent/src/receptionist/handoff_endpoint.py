@@ -27,8 +27,9 @@ disconnects its caller.
 Deployment rule: every concurrent call must run in the SAME worker process, because the registry
 lives in that process. ``agent.main`` therefore selects the thread job executor whenever the
 endpoint is enabled. Several worker processes would each need their own port and a front proxy
-that cannot tell which one holds a call; that is not supported (the second process finds the port
-taken, logs it and its calls continue without a browser handoff).
+that cannot tell which one holds a call; that is not supported. A worker started with the endpoint
+enabled while another process holds the port refuses to start (:func:`ensure_port_free`), so calls
+never run silently without a browser handoff.
 
 It is off unless ``HANDOFF_ENDPOINT_ENABLED=true`` (see
 :func:`receptionist.config.load_handoff_settings`), binds one concrete address (loopback by
@@ -45,6 +46,8 @@ import asyncio
 import concurrent.futures
 import json
 import logging
+import socket
+import sys
 import threading
 import time
 from collections import deque
@@ -67,7 +70,9 @@ JSON_TYPE: Final = "application/json"
 
 
 ROUTE_WINDOW_SECONDS: Final = 60.0
-ROUTE_MAX_REQUESTS: Final = 30  # token presentations the shared endpoint serves per window
+ROUTE_MAX_REQUESTS: Final = 30  # token presentations served per window per registered call
+ROUTE_MAX_CALLS: Final = 10  # the cap scales with registered calls up to this many (anti-abuse)
+PROBE_TIMEOUT: Final = 10.0  # one call's validation; a stalled call never blocks the others
 START_TIMEOUT: Final = 5.0
 
 
@@ -262,40 +267,70 @@ class HandoffRouter:
             return len(self._entries)
 
     def _admit(self) -> list[_Entry] | None:
-        """The calls to ask, or ``None`` when the request window is full."""
+        """The calls to ask, or ``None`` when the request window is full. The cap is
+        :data:`ROUTE_MAX_REQUESTS` per registered call (at least one, at most
+        :data:`ROUTE_MAX_CALLS`), so many concurrent calls do not starve each other's staff while
+        the total stays bounded."""
         now = self._clock()
         with self._lock:
             while self._recent and now - self._recent[0] > ROUTE_WINDOW_SECONDS:
                 self._recent.popleft()
-            if len(self._recent) >= ROUTE_MAX_REQUESTS:
+            cap = ROUTE_MAX_REQUESTS * min(max(1, len(self._entries)), ROUTE_MAX_CALLS)
+            if len(self._recent) >= cap:
                 return None
             self._recent.append(now)
             return list(self._entries)
 
     async def present(self, handoff_token: str) -> RoomGrant | None:
         entries = self._admit()
-        if entries is None:
+        if not entries:
             return None
-        for entry in entries:
-            try:
-                if not entry.runtime.accepting():
-                    continue
-                grant = await self._ask(entry, handoff_token)
-            except Exception as exc:  # one broken or ended call never blocks the others
-                logger.warning("handoff routing skipped a call (%s)", type(exc).__name__)
-                continue
-            if grant is not None:
-                return grant
-        return None
+        # Every call is probed concurrently, each on its own loop and with its own timeout, so one
+        # stalled validation never delays the call that owns the token.
+        pending = {asyncio.ensure_future(self._probe(e, handoff_token)) for e in entries}
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    grant = task.result()
+                    if grant is not None:
+                        return grant
+            return None
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _probe(self, entry: _Entry, token: str) -> RoomGrant | None:
+        try:
+            return await asyncio.wait_for(self._ask(entry, token), PROBE_TIMEOUT)
+        except Exception as exc:  # one broken, stalled or ended call never blocks the others
+            logger.warning("handoff routing skipped a call (%s)", type(exc).__name__)
+            return None
 
     @staticmethod
-    async def _ask(entry: _Entry, token: str) -> RoomGrant | None:
+    async def _offer(runtime: HandoffRuntime, token: str) -> RoomGrant | None:
+        # Runs on the call's own loop: its state is only ever read and changed there.
+        if not runtime.accepting():
+            return None
+        return await runtime.present(token, routed=True)
+
+    @classmethod
+    async def _ask(cls, entry: _Entry, token: str) -> RoomGrant | None:
         if asyncio.get_running_loop() is entry.loop:
-            return await entry.runtime.present(token, routed=True)
-        future = asyncio.run_coroutine_threadsafe(
-            entry.runtime.present(token, routed=True), entry.loop
-        )
-        return await asyncio.wrap_future(future)
+            return await cls._offer(entry.runtime, token)
+        offer = cls._offer(entry.runtime, token)
+        try:
+            future = asyncio.run_coroutine_threadsafe(offer, entry.loop)
+        except RuntimeError:  # the call's loop is closed: it has ended
+            offer.close()
+            raise
+        try:
+            return await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            future.cancel()
+            raise
 
 
 class HandoffRegistration:
@@ -322,6 +357,11 @@ class _Host:
         self._loop: asyncio.AbstractEventLoop | None = None
         # Resolved once by the call that starts the host; calls that arrive meanwhile await it.
         self.started: concurrent.futures.Future[bool] = concurrent.futures.Future()
+        # ``closing`` is set (under ``_hosts_lock``) when the last call leaves; the host stays in
+        # ``_hosts`` until its listener has fully closed, and ``closed`` then resolves, so a new
+        # call waits for that instead of binding the port while the old socket is still open.
+        self.closing = False
+        self.closed: concurrent.futures.Future[None] = concurrent.futures.Future()
 
     async def start(self) -> bool:
         ready = threading.Event()
@@ -368,10 +408,16 @@ class _Host:
     async def release(self, entry: _Entry) -> None:
         with _hosts_lock:
             self.router.unregister(entry)
-            if len(self.router) or _hosts.get(_key(self.settings)) is not self:
+            if len(self.router) or self.closing or _hosts.get(_key(self.settings)) is not self:
                 return
-            del _hosts[_key(self.settings)]
-        await self.stop()
+            self.closing = True
+        try:
+            await self.stop()
+        finally:
+            with _hosts_lock:
+                if _hosts.get(_key(self.settings)) is self:
+                    del _hosts[_key(self.settings)]
+            self.closed.set_result(None)
 
 
 _hosts: dict[tuple[str, int, str], _Host] = {}
@@ -390,27 +436,54 @@ async def acquire_handoff_endpoint(
     ``None`` (and no registration) when the listener cannot be bound, for example because another
     worker process holds the port: the call itself carries on without a browser handoff."""
     key = _key(settings)
-    with _hosts_lock:
-        host = _hosts.get(key)
-        fresh = host is None
-        if host is None:
-            host = _hosts[key] = _Host(settings)
-    if fresh:
-        try:
-            started = await host.start()
-        except BaseException:
+    while True:
+        with _hosts_lock:
+            host = _hosts.get(key)
+            fresh = host is None
+            if host is None:
+                host = _hosts[key] = _Host(settings)
+            closing = host.closing
+        if closing:  # the previous listener is still closing: wait until its port is free
+            await asyncio.wrap_future(host.closed)
+            continue
+        if fresh:
             started = False
-            raise
-        finally:
-            with _hosts_lock:
-                if not started and _hosts.get(key) is host:
-                    del _hosts[key]
-            host.started.set_result(started)
-        if not started:
+            try:
+                started = await host.start()
+            finally:
+                with _hosts_lock:
+                    if not started and _hosts.get(key) is host:
+                        del _hosts[key]
+                host.started.set_result(started)
+            if not started:
+                return None
+        elif not await asyncio.wrap_future(host.started):
             return None
-    elif not await asyncio.wrap_future(host.started):
-        return None
-    with _hosts_lock:  # register under the lock `release` takes, so a stopping host is never joined
-        if _hosts.get(key) is host:
-            return HandoffRegistration(host, host.router.register(runtime))
-    return await acquire_handoff_endpoint(runtime, settings)  # the last call stopped it: start anew
+        with _hosts_lock:  # register under the lock `release` takes: a closing host is never joined
+            if _hosts.get(key) is host and not host.closing:
+                return HandoffRegistration(host, host.router.register(runtime))
+
+
+class HandoffPortInUse(RuntimeError):
+    """The configured handoff port is held by another process (a second worker)."""
+
+
+def ensure_port_free(settings: HandoffSettings) -> None:
+    """Fail loudly, at worker startup, when the endpoint port is already held by another process.
+
+    Several worker processes are not supported (the call registry lives in one process), and a
+    second one would otherwise run every call silently without browser handoff."""
+    family = socket.AF_INET6 if ":" in settings.host else socket.AF_INET
+    probe = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if sys.platform != "win32":  # as the listener does; on Windows it would allow hijacking
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind((settings.host, settings.port))
+    except OSError as exc:
+        raise HandoffPortInUse(
+            f"HANDOFF_ENDPOINT_ENABLED=true but {settings.host}:{settings.port} cannot be bound "
+            f"({type(exc).__name__}): another worker process probably holds it. Run exactly one "
+            "worker process per handoff port, or disable the endpoint."
+        ) from None
+    finally:
+        probe.close()

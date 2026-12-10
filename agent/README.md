@@ -521,8 +521,8 @@ holder of the LiveKit secret (the worker) and the worker has no other channel to
 route lives **inside the existing worker job process**, is off unless enabled, binds one address,
 allows one browser origin, reads at most 1 KiB, caps presentations per call and answers every
 refusal identically (`403 {"result":"refused"}`). It has no TLS: keep it on loopback, or on a
-private tailnet address by explicit setting. A fixed port means one call at a time: a second
-concurrent call's job cannot bind it and simply has no browser handoff.
+private tailnet address by explicit setting. One worker process serves every concurrent
+call on that one port (see below).
 
 **Prerequisites.**
 
@@ -540,7 +540,9 @@ concurrent call's job cannot bind it and simply has no browser handoff.
   whose AI session it belongs to (the server validates it per session), and that call alone mints the
   room token for its own room. With the endpoint enabled `agent.main` selects the thread job executor so
   every call lives in the one process that holds the registry. Several worker processes are not
-  supported: the second finds the port taken and its calls continue without browser handoff.
+  supported and refused loudly: a worker started with the endpoint enabled while another process
+  holds the port exits at startup with a clear error (`HandoffPortInUse`), so calls never run silently
+  without browser handoff. Run exactly one worker process per handoff port.
 
 **Staff steps** (call in progress; the caller asked for a person, e.g. "I'd like to speak to a
 person", so the model used `escalate`):

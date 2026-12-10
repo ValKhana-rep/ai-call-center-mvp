@@ -673,3 +673,30 @@ def test_a_non_aiohttp_exception_with_a_code_attribute_is_still_typed() -> None:
 
     assert stop_reason_for(Typed(401)) == "auth_invalid"
     assert stop_reason_for(Typed(429)) == "rate_limit"
+
+
+def test_installing_from_many_threads_is_safe_and_wraps_the_factory_once() -> None:
+    """The THREAD job executor calls it from every job thread while loggers are being created."""
+    import threading
+
+    install_log_redaction()
+    marked = logging.getLogRecordFactory()
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(16)
+
+    def work(n: int) -> None:
+        try:
+            barrier.wait()
+            for i in range(30):
+                logging.getLogger(f"test.install.{n}.{i}").addHandler(logging.NullHandler())
+                install_log_redaction()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert logging.getLogRecordFactory() is marked  # not wrapped a second time

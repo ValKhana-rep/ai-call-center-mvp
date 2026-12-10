@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import threading
 from typing import Any, Final
 
 from websockets.exceptions import InvalidStatus
@@ -318,11 +319,19 @@ class _RedactingLogRecord(logging.LogRecord):
         return super().getMessage()
 
 
+_INSTALL_LOCK: Final = threading.RLock()
+
+
 def _attach_filter_to_existing_handlers() -> None:
     loggers: list[logging.Logger] = [logging.getLogger()]
-    for entry in logging.Logger.manager.loggerDict.values():
-        if isinstance(entry, logging.Logger):
-            loggers.append(entry)
+    registered: list[Any] = []
+    for _ in range(5):  # another thread may create a logger while the registry is copied
+        try:
+            registered = list(logging.Logger.manager.loggerDict.values())
+            break
+        except RuntimeError:
+            continue
+    loggers.extend(entry for entry in registered if isinstance(entry, logging.Logger))
     for lgr in loggers:
         for handler in lgr.handlers:
             if not any(isinstance(f, RedactingFilter) for f in handler.filters):
@@ -330,7 +339,13 @@ def _attach_filter_to_existing_handlers() -> None:
 
 
 def install_log_redaction() -> None:
-    """Install the record factory and handler filter once per process (safe to call again)."""
+    """Install the record factory and handler filter once per process (safe to call again, and
+    from several job threads at once: the whole installation runs under one lock)."""
+    with _INSTALL_LOCK:
+        _install()
+
+
+def _install() -> None:
     _attach_filter_to_existing_handlers()
     previous = logging.getLogRecordFactory()
     if getattr(previous, _MARK, False):

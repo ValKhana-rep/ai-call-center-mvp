@@ -47,7 +47,7 @@ from receptionist.caller_channel import (
     pin_first_identity,
     pin_when_linked,
 )
-from receptionist.config import load_settings
+from receptionist.config import ConfigError, load_handoff_settings, load_settings
 from receptionist.contract import (
     BookingAction,
     EscalationRequestType,
@@ -62,7 +62,12 @@ from receptionist.handoff import (
     guard_notify,
     livekit_minter,
 )
-from receptionist.handoff_endpoint import HandoffRegistration, acquire_handoff_endpoint
+from receptionist.handoff_endpoint import (
+    HandoffPortInUse,
+    HandoffRegistration,
+    acquire_handoff_endpoint,
+    ensure_port_free,
+)
 from receptionist.log_redaction import install_log_redaction
 from receptionist.session_policy import (
     CloseWatch,
@@ -721,10 +726,26 @@ def select_job_executor(env: Mapping[str, str]) -> None:
         server.update_options(job_executor_type=JobExecutorType.THREAD)
 
 
+def check_handoff_port(env: Mapping[str, str]) -> None:
+    """With the endpoint enabled, refuse to start a worker whose handoff port another process
+    already holds (raises :class:`HandoffPortInUse`); never a worker that silently has no handoff.
+    An invalid handoff configuration is reported by the first call as before."""
+    try:
+        settings = load_handoff_settings(env)
+    except ConfigError:
+        return
+    if settings is not None:
+        ensure_port_free(settings)
+
+
 def main() -> None:
     install_log_redaction()  # worker, console and dev entry: provider error text is never logged
     load_dotenv(".env.local")
     select_job_executor(os.environ)
+    try:
+        check_handoff_port(os.environ)
+    except HandoffPortInUse as exc:
+        raise SystemExit(f"error: {exc}") from None
     cli.run_app(server)
 
 
