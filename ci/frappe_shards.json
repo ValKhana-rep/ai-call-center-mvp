@@ -1,7 +1,7 @@
 {
   "version": 1,
   "shards": 4,
-  "source": "mean of CI run 47597190855 (unsharded, 2 passes) and CI run 47603060065 (4 shards, 2 passes) per module, both on hosted runners; regenerate the second input with scripts/ci_frappe_shards.py profile; ai_call_center.tests.test_x03_version_mask (X-03), ai_call_center.tests.test_x08_nod_read_audit (X-08), ai_call_center.tests.test_setup_wizard_guard (Frappe setup-wizard guard, 7 tests) and ai_call_center.tests.test_upstream_method_guard (X-11 upstream guards, 28 tests) and ai_call_center.tests.test_upload_guard (upload route guard, 44 tests) and ai_call_center.tests.test_e1_agent_appointment_read (E1, 2026-12-08) and ai_call_center.tests.test_leak01_reason_masking (LEAK-01, 26 tests, 2026-12-10) and ai_call_center.tests.test_i6_upstream_165_surfaces (I6 Upstream 16.5 MCP surfaces, 7 tests) and ai_call_center.tests.test_i6_upstream_compat (I6 upstream compat, 11 tests) and ai_call_center.tests.test_i6b_http_verbs (QUERY verbs and the document-method resolver, 24 tests), test_i6b_approval_drain (I6b approval drain and binding, 13 tests), test_i6b_automation_policy (I6b Automation and Auto Repeat policy, 20 tests) and test_i6b_site_hardening (I6b site hardening, 27 tests, needs a bench) and ai_call_center.tests.test_pr49_query_doc_methods (PR #49 QUERY document methods, 26 tests) and ai_call_center.tests.test_sec02d_staff_sessions (25 tests, PR #49 fail-closed revocation) and ai_call_center.tests.test_flow_install (3 tests, PR #49 hash-locked Flow on the bench) and ai_call_center.tests.test_exp13_expire_before_migrate (decision 13, 6 tests) and ai_call_center.tests.test_role_rename_guard (role rename/merge guard, 6 tests) and ai_call_center.tests.test_flow_pilot (Council D2 pilot, 73 tests, 2026-12-10) and ai_call_center.tests.test_flow_masking (I10 Flow masking, code-only errors and rate limit, 31 tests, 2026-12-10) have estimated, not profiled, durations",
+  "source": "mean of CI run 47597190855 (unsharded, 2 passes) and CI run 47603060065 (4 shards, 2 passes) per module, both on hosted runners; regenerate the second input with scripts/ci_frappe_shards.py profile; ai_call_center.tests.test_x03_version_mask (X-03), ai_call_center.tests.test_x08_nod_read_audit (X-08), ai_call_center.tests.test_setup_wizard_guard (Frappe setup-wizard guard, 7 tests) and ai_call_center.tests.test_upstream_method_guard (X-11 upstream guards, 28 tests) and ai_call_center.tests.test_upload_guard (upload route guard, 44 tests) and ai_call_center.tests.test_e1_agent_appointment_read (E1, 2026-12-08) and ai_call_center.tests.test_leak01_reason_masking (LEAK-01, 26 tests, 2026-12-10) and ai_call_center.tests.test_i6_upstream_165_surfaces (I6 Upstream 16.5 MCP surfaces, 7 tests) and ai_call_center.tests.test_i6_upstream_compat (I6 upstream compat, 11 tests) and ai_call_center.tests.test_i6b_http_verbs (QUERY verbs and the document-method resolver, 24 tests), test_i6b_approval_drain (I6b approval drain and binding, 13 tests), test_i6b_automation_policy (I6b Automation and Auto Repeat policy, 20 tests) and test_i6b_site_hardening (I6b site hardening, 27 tests, needs a bench) and ai_call_center.tests.test_pr49_query_doc_methods (PR #49 QUERY document methods, 26 tests) and ai_call_center.tests.test_sec02d_staff_sessions (25 tests, PR #49 fail-closed revocation) and ai_call_center.tests.test_flow_install (3 tests, PR #49 hash-locked Flow on the bench) and ai_call_center.tests.test_exp13_expire_before_migrate (decision 13, 6 tests) and ai_call_center.tests.test_role_rename_guard (role rename/merge guard, 6 tests) and ai_call_center.tests.test_flow_pilot (Council D2 pilot, 73 tests, 2026-12-10) and ai_call_center.tests.test_flow_masking (I10 Flow masking, code-only errors and rate limit, 31 tests, 2026-12-10) and ai_call_center.tests.test_flow_turn_exposure (TURN-00, 7 tests, 3.1 s = 7 x 0.444 s/test (4 s over 9 tests), the rate of test_x03_version_mask, a non-HTTP module of the same kind; 2026-12-10) and ai_call_center.tests.test_sec42_nod_mcp_execute (SEC-42, 5 tests, 8.6 s = 5 x 1.72 s/test (110.1 s over 64 tests), the rate of test_nod_mcp_allowlist, which shares its base class, bearer setup and HTTP path; 2026-12-10) have estimated, not profiled, durations",
   "modules": {
     "ai_call_center.tests.test_api": {
       "tests": 20,
@@ -85,7 +85,7 @@
     },
     "ai_call_center.tests.test_flow_turn_exposure": {
       "tests": 7,
-      "seconds": 8
+      "seconds": 3.1
     },
     "ai_call_center.tests.test_flow_install": {
       "tests": 3,
@@ -212,8 +212,8 @@
       "seconds": 6.3
     },
     "ai_call_center.tests.test_sec42_nod_mcp_execute": {
-      "tests": 2,
-      "seconds": 60
+      "tests": 5,
+      "seconds": 8.6
     },
     "ai_call_center.tests.test_setup_wizard_guard": {
       "tests": 7,
