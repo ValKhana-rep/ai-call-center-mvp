@@ -35,9 +35,23 @@ def test_leave_releases_the_grant_even_if_disconnect_throws() -> None:
     assert "finally" in leave and "release()" in leave.split("finally", 1)[1]
 
 
-def test_the_page_sets_a_csp_header_and_a_meta_tag() -> None:
+def test_the_csp_is_delivered_as_a_meta_tag_only() -> None:
+    """Frappe sends no ``context.headers`` for www pages, so a header line is a false claim."""
     assert 'http-equiv="Content-Security-Policy"' in HTML and "{{ csp }}" in HTML
-    assert "Content-Security-Policy" in PY and "join_csp" in PY
+    assert "join_csp" in PY and "context.csp = csp" in PY
+    assert "context.headers =" not in PY
+
+
+def test_pagehide_releases_the_held_grant_with_a_keepalive_fetch_and_the_csrf_header() -> None:
+    hide = JS[JS.index('addEventListener("pagehide"') :]
+    assert "keepalive: true" in hide
+    assert 'METHOD + "release"' in hide and "X-Frappe-CSRF-Token" in hide
+    assert "grant_id: grantId" in hide
+
+
+def test_every_release_names_the_grant_it_holds() -> None:
+    assert 'release", { ticket_id: state.ticket_id }' not in JS
+    assert JS.count("grant_id: grantId") == 2  # the release() helper and the pagehide fetch
 
 
 def test_escalate_is_the_function_the_ai_method_decorator_registers() -> None:

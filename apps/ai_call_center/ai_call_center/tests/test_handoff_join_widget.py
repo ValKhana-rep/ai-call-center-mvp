@@ -3,10 +3,12 @@
 Proves, over Frappe's real WSGI application like ``test_handoff01_server.py``:
 
 * the ``acc_call_escalation`` notice goes only to eligible staff (team member, staff role, native write),
-  only for a warm_transfer, only when the handoff is enabled, carries a masked summary and a join URL, and
-  is never an ``exotel_call``;
-* exactly one staff user can hold a live grant for a call; a second one is refused with an audited 409, a
-  released or expired grant lets the next one claim, and a release never touches another user's grant;
+  only for a warm_transfer, only when the handoff is enabled, carries only the ticket id, fixed text and a
+  join URL (no caller free text, so no caller name), and is never an ``exotel_call``;
+* exactly one staff user can hold a live grant for a CALL (session); a second one is refused with an
+  audited 409, a released or expired grant lets the next one claim, a grant of an earlier call on a reused
+  ticket never blocks the new call, and a release is bound to the one grant id it names: it never touches
+  another user's grant nor a newer grant of the same user in another tab;
 * the grant's lifetime is five minutes and it is the same single-use grant the worker's room token is
   minted from (the worker side is covered by ``agent/tests/test_handoff_endpoint.py``);
 * the join page gets nothing for a non-staff caller and nothing for a ticket without a pending call.
@@ -72,39 +74,47 @@ class EscalationNoticeTests(HandoffTestCase):
 	def test_a_warm_transfer_publishes_only_acc_events_and_never_exotel(self) -> None:
 		session = self.new_session()
 		summary = "call me on 020 7946 0958 or jane.doe@example.test, password is hunter2x9"
-		with patch.dict(frappe.conf, ENABLED), patch("frappe.publish_realtime") as publish:
+		# The routed team is chosen by the ticket rules; fix the recipients so the escalate -> notify wiring
+		# through the real tool is proven (a warm transfer MUST publish at least one notice).
+		with (
+			patch.dict(frappe.conf, ENABLED),
+			patch.object(handoff, "escalation_recipients", return_value=[self.agent.user]),
+			patch("frappe.publish_realtime") as publish,
+		):
 			self.escalate_with_summary(session, summary, "warm_transfer")
 		events = [call.args[0] for call in publish.call_args_list]
 		self.assertNotIn("exotel_call", events)
-		for call in publish.call_args_list:
-			if call.args[0] == EVENT:
-				self.assertTrue(call.kwargs.get("after_commit"))
-				self.assertIsNotNone(call.kwargs.get("user"))
+		notices = escalation_notices(publish)
+		self.assertGreaterEqual(len(notices), 1, "a warm transfer published no acc_call_escalation notice")
+		for call in notices:
+			self.assertTrue(call.kwargs.get("after_commit"))
+			self.assertEqual(call.kwargs.get("user"), self.agent.user)
 
-	def test_the_notice_payload_is_ids_masked_summary_and_join_url_only(self) -> None:
+	def test_the_notice_payload_is_ticket_id_fixed_text_and_join_url_only(self) -> None:
 		agent = self.agent
 		team = self.tickets.team([agent.user])
 		session = self.new_session()
-		summary = "call me on 020 7946 0958 or jane.doe@example.test, password is hunter2x9"
+		summary = "Zebediah Quillfeather on 020 7946 0958 or jane.doe@example.test, password is hunter2x9"
 		ticket = self.escalate_with_summary(session, summary, "warm_transfer")
 		frappe.db.rollback()
 		frappe.db.set_value("HD Ticket", ticket, "agent_group", team)
 		frappe.db.commit()
 		with patch.dict(frappe.conf, ENABLED), patch("frappe.publish_realtime") as publish:
-			recipients = handoff.notify_escalation(ticket=ticket, summary=summary)
+			recipients = handoff.notify_escalation(ticket=ticket)
 		self.assertEqual(recipients, [agent.user])
 		self.assertEqual(publish.call_count, 1)
 		args, kwargs = publish.call_args
 		self.assertEqual(args[0], EVENT)
 		self.assertEqual(kwargs, {"user": agent.user, "after_commit": True})
 		payload = args[1]
-		self.assertEqual(set(payload), {"ticket_id", "summary", "join_url"})
+		self.assertEqual(set(payload), {"ticket_id", "message", "join_url"})
 		self.assertEqual(payload["ticket_id"], ticket)
+		self.assertEqual(payload["message"], handoff.NOTICE_TEXT)
 		self.assertIn(f"/ai-call-center/join?ticket={ticket}", payload["join_url"])
-		self.assertNotIn("@", payload["summary"])
-		self.assertNotIn("jane.doe", payload["summary"])
-		self.assertNotIn("7946", payload["summary"])
-		self.assertNotIn("hunter2x9", payload["summary"])
+		# No caller free text of any kind: not the name, the number, the e-mail or the secret.
+		rendered = repr(payload)
+		for leaked in ("Zebediah", "Quillfeather", "7946", "@", "jane.doe", "hunter2x9"):
+			self.assertNotIn(leaked, rendered)
 
 	def test_no_notice_when_the_handoff_is_disabled_or_the_request_is_not_a_warm_transfer(self) -> None:
 		session = self.new_session()
@@ -145,12 +155,6 @@ class EscalationNoticeTests(HandoffTestCase):
 		self.assertNotIn("*", csp)
 		self.assertIn("connect-src 'self'; object-src", handoff.join_csp(None))
 
-	def test_the_masked_summary_is_capped_and_redacted(self) -> None:
-		text = "reach me at +44 20 7946 0958 " + "x" * 300
-		masked = handoff.masked_summary(text)
-		self.assertLessEqual(len(masked), handoff.SUMMARY_MAX)
-		self.assertNotIn("7946", masked)
-
 	def test_join_config_needs_an_http_endpoint_and_a_wss_livekit_url(self) -> None:
 		ok = {
 			handoff.HANDOFF_ENDPOINT_CONF: "http://127.0.0.1:8787",
@@ -172,6 +176,14 @@ class AtomicClaimTests(HandoffTestCase):
 		super().setUp()
 		self.second = self.tickets.agent("agent2")
 
+	def release(self, principal: Any, ticket: str, grant_id: str, label: str) -> Any:
+		return http(
+			"POST",
+			f"{PATH}release",
+			headers={**principal.auth, **self.residue.correlation(label)},
+			json_body={"ticket_id": ticket, "grant_id": grant_id},
+		)
+
 	def test_a_second_staff_user_is_refused_while_the_first_holds_the_call(self) -> None:
 		session = self.new_session()
 		ticket = self.escalate(session)
@@ -188,28 +200,52 @@ class AtomicClaimTests(HandoffTestCase):
 	def test_a_released_grant_lets_the_next_eligible_staff_user_claim(self) -> None:
 		session = self.new_session()
 		ticket = self.escalate(session)
-		self.request_grant(ticket)
-		released = http(
-			"POST",
-			f"{PATH}release",
-			headers={**self.agent.auth, **self.residue.correlation("rel")},
-			json_body={"ticket_id": ticket},
-		)
+		held = self.request_grant(ticket)
+		released = self.release(self.agent, ticket, held["grant_id"], "rel")
 		self.assertEqual(released.status, 200, released.body)
 		self.assertEqual(released.message["data"]["released"], 1)
 		second = self.request_grant(ticket, self.second)
 		self.assertTrue(second["handoff_token"])
 
+	def test_a_late_release_from_one_tab_never_revokes_the_newer_grant_of_another_tab(self) -> None:
+		session = self.new_session()
+		ticket = self.escalate(session)
+		tab_one = self.request_grant(ticket)
+		tab_two = self.request_grant(ticket)  # the same user in a second tab: supersedes the first grant
+		self.assertNotEqual(tab_one["grant_id"], tab_two["grant_id"])
+		late = self.release(self.agent, ticket, tab_one["grant_id"], "late")  # tab one's delayed cleanup
+		self.assertEqual(late.status, 200, late.body)
+		self.assertEqual(late.message["data"]["released"], 0)  # an audited no-op
+		self.assertEqual(self.validate(tab_two["handoff_token"], session).status, 200)
+		self.assertEqual(self.grant_row(tab_two["grant_id"]).status, "pending")
+		own = self.release(self.agent, ticket, tab_two["grant_id"], "own")  # tab two releases its own
+		self.assertEqual(own.message["data"]["released"], 1)
+		self.assertEqual(self.grant_row(tab_two["grant_id"]).status, "revoked")
+
+	def test_a_grant_of_an_earlier_call_on_a_reused_ticket_does_not_block_the_new_call(self) -> None:
+		first_session = self.new_session()
+		ticket = self.escalate(first_session)
+		old = self.request_grant(ticket)  # still pending from the earlier call
+		second_session = self.new_session()
+		frappe.db.rollback()
+		pending = handoff.pending_handoff(ticket)
+		# The ticket's pending handoff now belongs to the new call (an escalate with ``existing_ticket_id``
+		# from a new session makes exactly this the latest escalate operation).
+		moved = (self.session_name(second_session), pending[1], pending[2])
+		with patch.object(handoff, "pending_handoff", return_value=moved):
+			fresh = self.request_grant(ticket, self.second)
+		self.assertTrue(fresh["handoff_token"])
+		self.assertEqual(self.grant_row(fresh["grant_id"]).session, self.session_name(second_session))
+		self.assertEqual(self.grant_row(old["grant_id"]).status, "pending")  # untouched, unusable, expires
+		self.refused(
+			self.validate(old["handoff_token"], second_session), 403, "policy_refused", handoff.GRANT_NOT_FOUND
+		)
+
 	def test_release_never_touches_another_users_grant(self) -> None:
 		session = self.new_session()
 		ticket = self.escalate(session)
 		first = self.request_grant(ticket)
-		other = http(
-			"POST",
-			f"{PATH}release",
-			headers={**self.second.auth, **self.residue.correlation("rel2")},
-			json_body={"ticket_id": ticket},
-		)
+		other = self.release(self.second, ticket, first["grant_id"], "rel2")
 		self.assertEqual(other.status, 200, other.body)
 		self.assertEqual(other.message["data"]["released"], 0)
 		self.assertEqual(self.validate(first["handoff_token"], session).status, 200)
@@ -218,12 +254,7 @@ class AtomicClaimTests(HandoffTestCase):
 		session = self.new_session()
 		ticket = self.escalate(session)
 		manager = self.residue.user("mgr2", ["System Manager"])
-		response = http(
-			"POST",
-			f"{PATH}release",
-			headers={**manager.auth, **self.residue.correlation("rel3")},
-			json_body={"ticket_id": ticket},
-		)
+		response = self.release(manager, ticket, unique("grant"), "rel3")
 		self.refused(response, 403, "forbidden", "role_missing", manager.user)
 
 	def test_an_expired_grant_does_not_block_the_next_staff_user(self) -> None:

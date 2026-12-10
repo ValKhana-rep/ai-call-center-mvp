@@ -101,19 +101,22 @@ def request_grant(ticket_id: str) -> dict[str, Any]:
 @ai_method(
 	roles=handoff.STAFF_ROLES,
 	methods=("POST",),
-	fields={"ticket_id": text(1, 140)},
+	fields={"ticket_id": text(1, 140), "grant_id": text(1, 140)},
 )
-def release(ticket_id: str) -> dict[str, Any]:
-	"""Revoke the calling staff user's OWN pending grants for ``ticket_id`` (they left or declined), so
-	another eligible staff user can claim the call. Same gates as ``request_grant``: a caller who is not an
-	eligible agent is 403; a ticket they cannot see is one 404. Never affects the AI or another user's grant."""
+def release(ticket_id: str, grant_id: str) -> dict[str, Any]:
+	"""Revoke the ONE pending grant ``grant_id`` (as returned by ``request_grant``) that the calling staff user
+	holds for ``ticket_id`` (they left or declined), so another eligible staff user can claim the call. Bound to
+	that grant, not to the user and ticket: a late release from one browser tab cannot revoke the newer grant
+	the same user holds in another tab. A superseded, consumed, expired-and-revoked or foreign grant is a
+	no-op (``released`` 0, audited ``nothing_to_release``). Same gates as ``request_grant``: a caller who is
+	not an eligible agent is 403; a ticket they cannot see is one 404. Never affects the AI or another user's grant."""
 	req = current_request()
 	user = frappe.session.user
 	if handoff.staff_refusal(user, fresh=False):
 		raise Forbidden(handoff.STAFF_NOT_AUTHORIZED)
 	if not handoff.ticket_permitted(user, ticket_id):
 		raise NotFound("ticket_not_visible")
-	revoked = handoff.release(ticket_id)
+	revoked = handoff.release(ticket_id, grant_id)
 	log_action(
 		action=req.method if req else "",
 		role=req.role if req else "",

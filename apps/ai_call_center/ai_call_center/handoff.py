@@ -32,7 +32,7 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import add_to_date, get_datetime, get_url, now_datetime
 
-from ai_call_center import boundary, call_redaction, journal, nod_mcp, sessions
+from ai_call_center import boundary, journal, nod_mcp, sessions
 from ai_call_center.api.ticket import CLOSED_CATEGORY
 from ai_call_center.boundary import Conflict, InProgress, NotFound, PolicyRefused, trusted_write
 
@@ -67,7 +67,7 @@ HANDOFF_ENABLED_CONF = "ai_call_center_handoff_enabled"  # site config: the brow
 HANDOFF_ENDPOINT_CONF = "ai_call_center_handoff_endpoint"  # worker room-token endpoint (http(s), private)
 LIVEKIT_URL_CONF = "ai_call_center_livekit_url"  # the LiveKit server URL the join page connects to (wss)
 JOIN_PAGE = "/ai-call-center/join"
-SUMMARY_MAX = 140
+NOTICE_TEXT = "A caller is waiting for a human. Open the ticket to join the call."  # fixed, caller-independent
 
 
 class HandoffClaimed(Conflict):
@@ -232,7 +232,7 @@ def issue(*, session_id: str, ticket: str, escalation_operation: str) -> tuple[D
 		raise PolicyRefused(NOT_LIVE_TRANSFER)
 	# The claim: one live grant per call. Runs under the session lock (serialized with every other
 	# issuer of this call), so exactly one staff user can hold a grant; a second one is refused (409).
-	if _live_grant_of_other_user(ticket, user):
+	if _live_grant_of_other_user(ticket, user, session_id):
 		raise HandoffClaimed(CLAIMED_BY_OTHER)
 	handoff_token = secrets.token_urlsafe(TOKEN_BYTES)
 	doc = frappe.get_doc(
@@ -326,13 +326,16 @@ def display_name(user: str) -> str:
 # --- one claim per call; release; realtime escalation notice; join page view ----------------------
 
 
-def _live_grant_of_other_user(ticket: str, user: str) -> bool:
-	"""Whether another staff user holds a pending, unexpired grant for ``ticket``. Read under the session
-	lock taken by :func:`issue` (every issuer of one call is serialized there), so the answer is current."""
+def _live_grant_of_other_user(ticket: str, user: str, session_id: str) -> bool:
+	"""Whether another staff user holds a pending, unexpired grant for ``ticket`` IN THIS CALL (``session_id``):
+	a grant of an earlier call on a reused ticket is unusable (:func:`check` binds a grant to its session) and
+	must not block the new call. Read under the session lock taken by :func:`issue` (every issuer of one call
+	is serialized there), so the answer is current."""
 	return bool(
 		frappe.db.exists(
 			DOCTYPE,
 			{
+				"session": session_id,
 				"ticket": ticket,
 				"status": "pending",
 				"staff_user": ["!=", user],
@@ -342,25 +345,34 @@ def _live_grant_of_other_user(ticket: str, user: str) -> bool:
 	)
 
 
-def release(ticket: str) -> int:
-	"""Revoke the CALLING staff user's own pending grants for ``ticket`` (they left or declined before the
-	human was admitted), so another eligible staff user can claim the call. Never touches the AI, the
-	ticket or another user's grant. Returns the number revoked (``handoff.release``)."""
+def release(ticket: str, grant_id: str) -> int:
+	"""Revoke the ONE pending grant ``grant_id`` of the CALLING staff user for ``ticket`` (they left or declined
+	before the human was admitted), so another eligible staff user can claim the call. Bound to the grant a
+	browser tab holds, never to the user and ticket: a late cleanup from one tab cannot revoke the newer grant
+	the same user holds in another tab (that grant has a different id). A grant that is already superseded,
+	released, expired-and-revoked, consumed or another user's is a no-op (returns 0). Never touches the AI,
+	the ticket or another user's grant. Returns the number revoked (``handoff.release``)."""
 	user = frappe.session.user
 	frappe.db.rollback()  # nothing has been written in this request yet
 	pending = pending_handoff(ticket)
 	if pending is None:
 		return 0  # no pending handoff: nothing of this user's can be live on it
 	session_id = pending[0]
+	frappe.db.rollback()  # the session lock is the first statement of a fresh transaction, as in issue()
 	if not _lock_row("SELECT name FROM `tabAI Session` WHERE name = %s FOR UPDATE", session_id):
 		raise NotFound("session_not_active")
+	try:
+		rows = frappe.db.sql(
+			f"""SELECT name FROM `tab{DOCTYPE}` WHERE name = %s AND ticket = %s AND staff_user = %s
+			AND status = 'pending' AND session = %s FOR UPDATE""",
+			(grant_id, ticket, user, session_id),
+			as_dict=True,
+		)
+	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+		raise InProgress(LOCKED) from None
 	revoked = 0
-	for name in frappe.get_all(
-		DOCTYPE,
-		filters={"ticket": ticket, "staff_user": user, "status": "pending", "session": session_id},
-		pluck="name",
-	):
-		doc = _locked_get(name)
+	for row in rows:
+		doc = _locked_get(str(row.name))
 		if doc.status == "pending":
 			_revoke(doc, "released")
 			revoked += 1
@@ -384,25 +396,21 @@ def escalation_recipients(ticket: str) -> list[str]:
 	return [user for user in members if staff_refusal(user, fresh=False) is None and ticket_permitted(user, ticket)]
 
 
-def masked_summary(text: str) -> str:
-	"""The caller summary as staff may see it in the notice: phone numbers, e-mail addresses and secrets
-	masked by the CALL-01/LEAK-01 redaction, then capped. No name, number or contact field is sent."""
-	masked = call_redaction.redact(call_redaction.redact_contact(text)[0])[0]
-	return masked[:SUMMARY_MAX]
-
-
 def join_url(ticket: str) -> str:
 	return get_url(f"{JOIN_PAGE}?ticket={quote(ticket, safe='')}")
 
 
-def notify_escalation(*, ticket: str, summary: str) -> list[str]:
+def notify_escalation(*, ticket: str) -> list[str]:
 	"""Publish one ``acc_call_escalation`` notice per eligible staff user, when the browser handoff is
 	enabled in site config. Delivered only after the escalation commits (``after_commit``), so a rolled-back
-	escalation notifies nobody. Payload: ticket id, masked summary, join URL. Returns the recipients."""
+	escalation notifies nobody. Payload: ticket id, fixed text, join URL. NO caller free text (summary, name,
+	number or e-mail) is sent: masking cannot recognise a personal name, and the telephony design keeps
+	caller details out of notification text. Staff open the ticket, which they may already see natively.
+	Returns the recipients."""
 	if not nod_mcp.flag_enabled(HANDOFF_ENABLED_CONF):
 		return []
 	recipients = escalation_recipients(ticket)
-	payload = {"ticket_id": ticket, "summary": masked_summary(summary), "join_url": join_url(ticket)}
+	payload = {"ticket_id": ticket, "message": NOTICE_TEXT, "join_url": join_url(ticket)}
 	for user in recipients:
 		frappe.publish_realtime(CALL_ESCALATION_EVENT, payload, user=user, after_commit=True)
 	return recipients

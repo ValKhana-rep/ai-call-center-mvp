@@ -26,6 +26,7 @@
 
   let state = null;
   let room = null;
+  let heldGrantId = null; // the one grant this tab holds; release is bound to it
 
   function readState() {
     try {
@@ -181,6 +182,7 @@
     let grant;
     try {
       grant = await callMethod("request_grant", { ticket_id: state.ticket_id });
+      heldGrantId = grant.grant_id;
       handoffToken = grant.handoff_token;
       delete grant.handoff_token;
     } catch (err) {
@@ -222,8 +224,11 @@
   }
 
   async function release() {
+    const grantId = heldGrantId;
+    heldGrantId = null;
+    if (!grantId) return; // this tab holds no grant (the request was refused): nothing to give back
     try {
-      await callMethod("release", { ticket_id: state.ticket_id });
+      await callMethod("release", { ticket_id: state.ticket_id, grant_id: grantId });
     } catch {
       // Nothing to release, or the grant already expired: the grant expires in five minutes anyway.
     }
@@ -289,7 +294,29 @@
     }
   });
 
+  // Closing the tab frees the claim: sendBeacon cannot carry the CSRF header, a keepalive fetch can
+  // (best effort; the five-minute grant lifetime stays the bound).
   window.addEventListener("pagehide", () => {
+    const grantId = heldGrantId;
+    heldGrantId = null;
+    if (grantId && state) {
+      try {
+        fetch(METHOD + "release", {
+          method: "POST",
+          keepalive: true,
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            "X-Frappe-CSRF-Token": state.csrf_token,
+          },
+          body: JSON.stringify({ ticket_id: state.ticket_id, grant_id: grantId }),
+        }).catch(() => {});
+      } catch {
+        // the page is going away; the grant expires in five minutes anyway
+      }
+    }
     if (room) room.disconnect();
   });
 

@@ -34,8 +34,9 @@ def get_context(context):
 	view = handoff.join_view(ticket) if TICKET_ID.match(ticket) else None
 	config = handoff.join_config()
 	csp = handoff.join_csp(config)
-	context.headers = {"Content-Security-Policy": csp}  # Frappe sends ``context.headers`` on the response
-	context.csp = csp  # and the template repeats it as a <meta>, so it holds even if headers are dropped
+	# Frappe's www renderer sends no per-page response headers (``context.headers`` is not read), so the policy
+	# is delivered only as the <meta http-equiv> in join.html; every directive used is valid in a <meta>.
+	context.csp = csp
 	context.join_state = {
 		"view": view,
 		"config": config,
