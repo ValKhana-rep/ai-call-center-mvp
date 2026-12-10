@@ -17,7 +17,10 @@ from receptionist.contract import CLIENT_CODES, ERROR_CODES, UNCERTAIN_MESSAGE
 from receptionist.frappe_client import FrappeClient
 from receptionist.secrets import Secret
 from receptionist.tools import (
+    HANDOFF_DISABLED_CALLBACK_MESSAGE,
     HANDOFF_DISABLED_MESSAGE,
+    HANDOFF_DISABLED_MESSAGE_RECORDED,
+    HANDOFF_DISABLED_REQUEST_MESSAGE,
     HANDOFF_MESSAGES,
     KeyLedger,
     create_ticket,
@@ -386,14 +389,16 @@ async def test_handoff_disabled_replaces_waiting_messages_with_followup_guidance
     assert "logged for the team" in lower
     assert "hold" in lower
     assert "will follow up" not in lower
-    assert "do not promise a callback" in lower
-    assert "do not offer to record a callback preference" in lower
+    assert "do not promise that staff will contact them" in lower
+    # The request is already logged: no invitation to a second (duplicate) escalate.
+    assert "do not call escalate again" in lower
+    assert "request_type callback or message" not in lower
     assert "transferred" not in text.lower()
 
 
 @pytest.mark.parametrize("request_type", ["callback", "message"])
 @pytest.mark.parametrize("handoff_status", ["requested", "queued"])
-async def test_handoff_disabled_preserves_non_warm_transfer_messages(
+async def test_handoff_disabled_uses_request_specific_guidance(
     client: FrappeClient, site: FakeSite, request_type: str, handoff_status: str
 ) -> None:
     site.handoff_status = handoff_status
@@ -402,7 +407,33 @@ async def test_handoff_disabled_preserves_non_warm_transfer_messages(
     )
     result = json.loads(text)
     assert result["data"]["handoff_status"] == handoff_status
-    assert result["message"] == HANDOFF_MESSAGES[handoff_status]
+    expected = {
+        "callback": HANDOFF_DISABLED_CALLBACK_MESSAGE,
+        "message": HANDOFF_DISABLED_MESSAGE_RECORDED,
+    }[request_type]
+    assert result["message"] == expected
+    lower = result["message"].lower()
+    assert "recorded" in lower
+    assert "no person can join this call" in lower
+    for banned in ("has been asked", "yet", "will follow up", "in the queue"):
+        assert banned not in lower
+    assert "do not promise that staff will contact them or when" in lower
+    assert "do not ask the caller to hold or wait" in lower
+
+
+@pytest.mark.parametrize("request_type", ["transfer_simulated"])
+async def test_handoff_disabled_unmapped_request_type_uses_generic_recorded_guidance(
+    client: FrappeClient, site: FakeSite, request_type: str
+) -> None:
+    site.handoff_status = "requested"
+    text = await escalate(client, KeyLedger(), request_type, "Please help", handoff_enabled=False)
+    result = json.loads(text)
+    assert result["message"] == HANDOFF_DISABLED_REQUEST_MESSAGE
+    lower = result["message"].lower()
+    assert lower.startswith("the request was recorded.")
+    assert "no person can join this call" in lower
+    assert "do not ask the caller to hold or wait" in lower
+    assert "do not promise that staff will contact them or when" in lower
 
 
 @pytest.mark.parametrize("handoff_status", ["transferred", "failed"])

@@ -19,7 +19,7 @@ from livekit.agents.voice.run_result import RunResult
 from receptionist.agent import Receptionist
 from receptionist.contract import dump_tool_result
 from receptionist.frappe_client import FrappeClient
-from receptionist.tools import HANDOFF_DISABLED_MESSAGE, HANDOFF_MESSAGES, KB_NO_ANSWER
+from receptionist.tools import HANDOFF_DISABLED_CALLBACK_MESSAGE, HANDOFF_MESSAGES, KB_NO_ANSWER
 from tests.contract_fake import FakeSite
 from tests.fake_llm import FakeLLM, FakeLLMResponse
 
@@ -223,27 +223,39 @@ async def test_anonymous_escalation_of_an_existing_ticket_is_blocked_in_a_sessio
     assert site.requests == []
 
 
-async def test_caller_asks_for_a_person_when_handoff_is_disabled(
+async def test_caller_accepts_a_callback_when_handoff_is_disabled(
     client: FrappeClient, site: FakeSite
 ) -> None:
-    args = {"request_type": "warm_transfer", "summary": "Caller asked to speak with a person."}
-    disabled = dump_tool_result(
+    args = {"request_type": "callback", "summary": "Caller asked to speak with a person."}
+    said = "Can I talk to a real person, please? A callback is fine."
+    # A callback ticket for the same request: the disabled schema still accepts it. The
+    # warm_transfer rejection is covered against the registered schema in
+    # test_handoff_instructions.py.
+    requested = dump_tool_result(
         {
             "status": "committed",
-            "data": {"ticket_id": "HD-00001", "handoff_status": "requested"},
-            "message": HANDOFF_DISABLED_MESSAGE,
+            "data": {
+                "callback_ref": "CB-AIOP-00001",
+                "handoff_status": "requested",
+                "ticket_id": "HD-00001",
+            },
+            "message": HANDOFF_DISABLED_CALLBACK_MESSAGE,
         }
     )
-    said = "Can I talk to a real person, please?"
     result = await run_turn(
         client,
-        [tool_step(said, "escalate", args, "esc-1"), reply(disabled)],
+        [tool_step(said, "escalate", args, "esc-1"), reply(requested)],
         said,
         handoff_enabled=False,
     )
     result.expect.next_event().is_function_call(name="escalate", arguments=args)
-    result.expect.next_event().is_function_call_output(output=disabled)
+    result.expect.next_event().is_function_call_output(output=requested)
     result.expect.next_event().is_message(role="assistant")
     result.expect.no_more_events()
-    assert "transferred" not in disabled.lower()
     assert [r.path for r in site.requests] == [ESCALATE]
+    (ticket,) = site.tickets
+    assert ticket.escalations == ["callback"]
+    lower = HANDOFF_DISABLED_CALLBACK_MESSAGE.lower()
+    assert lower.startswith("your callback request was recorded")
+    for banned in ("has been asked", "yet", "will follow up", "wait for"):
+        assert banned not in lower

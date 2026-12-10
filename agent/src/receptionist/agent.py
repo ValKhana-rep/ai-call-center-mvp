@@ -21,7 +21,7 @@ import hashlib
 import logging
 import textwrap
 from collections.abc import Callable
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from dotenv import load_dotenv
 from livekit import api
@@ -183,6 +183,49 @@ INSTRUCTIONS: Final = textwrap.dedent(
     """
 )
 
+# With handoff disabled (`settings.handoff is None`) no person can join a call, so the model must
+# not offer a live connection. These pairs are the only text that differs; each enabled text must
+# occur exactly once in INSTRUCTIONS (tests/test_handoff_instructions.py pins this).
+# The escalation request types offered while handoff is disabled: never warm_transfer.
+EscalationRequestTypeNoHandoff = Literal["callback", "message", "transfer_simulated"]
+
+_PERSON_REQUEST_ENABLED: Final = (
+    "- When the caller asks to speak to or be connected with a person on this call, use escalate\n"
+    "  with request_type warm_transfer; use callback or message only when they ask for a call\n"
+    "  back or to leave a message. Never choose transfer_simulated.\n"
+)
+_PERSON_REQUEST_DISABLED: Final = (
+    "- When the caller asks to speak to or be connected with a person on this call, say plainly\n"
+    "  that a person cannot join this call right now. Offer a callback, or to leave a message for\n"
+    "  the team, and use escalate with request_type callback or message as the caller chooses.\n"
+    "  Do not offer a live connection. Never choose warm_transfer or transfer_simulated.\n"
+)
+_PROFILE_OFFER_ENABLED: Final = (
+    "  change email addresses, phone numbers or other fields; offer a person or ticket instead.\n"
+)
+_PROFILE_OFFER_DISABLED: Final = (
+    "  change email addresses, phone numbers or other fields; offer a ticket or a callback"
+    " instead.\n"
+)
+
+
+def instructions_for(*, handoff_enabled: bool) -> str:
+    """The receptionist's standing instructions for this session's handoff mode.
+
+    Enabled returns ``INSTRUCTIONS`` unchanged. Disabled swaps the two rules that would otherwise
+    offer a live connection to a person."""
+    if handoff_enabled:
+        return INSTRUCTIONS
+    text = INSTRUCTIONS
+    for enabled, disabled in (
+        (_PERSON_REQUEST_ENABLED, _PERSON_REQUEST_DISABLED),
+        (_PROFILE_OFFER_ENABLED, _PROFILE_OFFER_DISABLED),
+    ):
+        if text.count(enabled) != 1:
+            raise RuntimeError("INSTRUCTIONS no longer contains the rule to vary by handoff mode")
+        text = text.replace(enabled, disabled)
+    return text
+
 
 class Receptionist(Agent):
     def __init__(
@@ -197,7 +240,11 @@ class Receptionist(Agent):
     ) -> None:
         # The date section is built here, once per call session, from the clock: never at import
         # or worker startup (a worker that stays up overnight must state each call's own date).
-        instructions = INSTRUCTIONS + "\n" + date_instructions(clock(), business_timezone)
+        instructions = (
+            instructions_for(handoff_enabled=handoff_enabled)
+            + "\n"
+            + date_instructions(clock(), business_timezone)
+        )
         if model is None:
             super().__init__(instructions=instructions)
         else:
@@ -217,6 +264,21 @@ class Receptionist(Agent):
         )
         # The code entry (keypad/form) uses `trusted` too; it is never a function tool.
         self._verification = VerificationRuntime(frappe, trusted, clock=clock)
+        if not handoff_enabled:
+            # The tool guidance must agree with the disabled prompt: swap the registered
+            # `escalate` for one whose schema never offers warm_transfer. The runtime guard in
+            # tools.escalate stays as a second layer.
+            # NOTE: this writes LiveKit's private `Agent._tools` and `_chat_ctx` (livekit-agents
+            # voice/agent.py). A LiveKit upgrade may break it silently; the registered-schema
+            # tests in tests/test_handoff_instructions.py (`_escalate_schema`, the disabled
+            # enum and runtime-guard tests) and tests/test_ticket_scenarios.py guard it.
+            self._tools = [
+                function_tool(self._escalate_without_handoff, name="escalate")
+                if isinstance(t, llm.FunctionTool) and t.info.name == "escalate"
+                else t
+                for t in self._tools
+            ]
+            self._chat_ctx = self._chat_ctx.copy(tools=self._tools)
 
     @property
     def warm_transfer_tickets(self) -> set[str]:
@@ -294,6 +356,37 @@ class Receptionist(Agent):
             existing_ticket_id,
             warm_tickets=self._warm_tickets,
             handoff_enabled=self._handoff_enabled,
+        )
+
+    async def _escalate_without_handoff(
+        self,
+        request_type: EscalationRequestTypeNoHandoff,
+        summary: str,
+        existing_ticket_id: str | None = None,
+    ) -> str:
+        """Ask for a person to follow up for the caller. Nobody can join this call right now.
+
+        Call this only after the caller has explicitly chosen a callback or a message.
+
+        Args:
+            request_type: callback for a call back later; message to leave a message for staff.
+                Use one only after the caller has explicitly chosen it. When the caller asks
+                for a person, explain that nobody can join this call and offer these two
+                choices; do not call this tool until the caller chooses. Never
+                transfer_simulated: it exists only for synthetic test scenarios and cannot
+                connect a person.
+            summary: A brief neutral summary of what the caller needs.
+            existing_ticket_id: Only when the caller refers to one of their own existing
+                tickets; leave empty otherwise.
+        """
+        return await tools.escalate(
+            self._frappe,
+            self._keys,
+            request_type,
+            summary,
+            existing_ticket_id,
+            warm_tickets=self._warm_tickets,
+            handoff_enabled=False,
         )
 
     @function_tool

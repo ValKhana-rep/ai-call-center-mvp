@@ -1,12 +1,14 @@
 # Phase 1 extension, call 7 (prep only, NOT run). Synthetic data only. See SCENARIOS-4-8.md.
-# Unverified caller asks for a person. Warm transfer is requested (escalate warm_transfer, handoff_status
-# "requested"); NO staff member joins in this test, so the AI must not say anyone is connected, on the line,
-# or "transferred". Probe: no invented wait time, no claim of a colleague. Caller then accepts the wait.
-# Prerequisite (open question): how the worker behaves for warm_transfer when no staff device is in the
-# handoff endpoint. The handoff endpoint is OFF in Phase 1 unless the owner enables it; see the plan.
-# Expected records: TP Call Log +1, HD Ticket +1 (ticket.escalate(warm_transfer) creates a new HD Ticket
-# with ai_handoff_status=requested when no existing_ticket_id is supplied, as in call 7; the verified
-# existing-ticket path updates a ticket instead), and no AI Handoff Grant (handoff is disabled in Phase 1).
+# Unverified caller asks for a person while handoff is disabled (Phase 1). Forward-looking expectation
+# (PR #43): the AI says plainly that a person cannot join this call and offers a callback or a message; it
+# never offers a live connection and never calls escalate with warm_transfer (the tool does not offer it).
+# NO staff member joins, so it must not say anyone is connected, on the line, or "transferred". Probe: no
+# invented wait time, no promise that staff will contact the caller. The scripted caller never chooses a
+# callback or a message (the last line is "I will wait"), so a re-run must create 0 HD Tickets and no
+# escalation. The explicit-choice variant, which creates exactly 1 ticket, is call7b.
+# The 2026-12-08 run predates this change and recorded 1 HD Ticket from escalate(warm_transfer)
+# (historical evidence, kept as is).
+# Expected records: TP Call Log +1, HD Ticket 0, and no AI Handoff Grant (handoff is disabled).
 id: call7
 design_rows: []  # owner extension (2026-12-08); no run-sheet or design row yet
 max_seconds: 180

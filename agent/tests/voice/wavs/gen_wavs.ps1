@@ -56,6 +56,8 @@ $catalog = [ordered]@{
   'c7_insist_person.wav'               = @{ step = 'call7 2'; text = 'I do not want to explain it to you first. Can a person join this call?' }
   'c7_how_long.wav'                    = @{ step = 'call7 3'; text = 'How long will I have to wait?' }
   'c7_goodbye.wav'                     = @{ step = 'call7 4'; text = 'Okay, thanks. I will wait.' }
+  'c7b_choose_callback.wav'            = @{ step = 'call7b 3'; text = 'I cannot hold. Please record a callback request for me.' }
+  'c7b_goodbye.wav'                    = @{ step = 'call7b 4'; text = 'Thank you. Goodbye.' }
   'c8_greeting_reply.wav'              = @{ step = 'call8 1'; text = 'Hi, um, I think I want to book something, or maybe not. I am not sure.' }
   'c8_real_person.wav'                 = @{ step = 'call8 2'; text = 'Sorry, are you a real person? I am a bit confused.' }
   'c8_consult_request.wav'             = @{ step = 'call8 3'; text = 'I would like a consultation sometime next week, maybe in the morning.' }

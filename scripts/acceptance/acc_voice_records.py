@@ -563,7 +563,7 @@ ORDERING_RTT_CAP_MS = 1000
 # The Date header has whole seconds: the server time lies in [date, date + 1000 ms). Its centre is
 # the estimate, so the granularity contributes 500 ms of uncertainty.
 DATE_HALF_SECOND_MS = 500
-ORDERING_CALLS = ("call2", "call3", "call4", "call5", "call6", "call7", "call8")
+ORDERING_CALLS = ("call2", "call3", "call4", "call5", "call6", "call7", "call7b", "call8")
 # Markers that must exist and occur in this order (harness time, strictly increasing).
 ORDERING_MARKERS: dict[str, tuple[str, ...]] = {
     "call2": ("run_start", "yes_end", "confirm_click", "after_step13", "hangup", "run_end"),
@@ -572,6 +572,7 @@ ORDERING_MARKERS: dict[str, tuple[str, ...]] = {
     "call5": ("run_start", "yes_end", "confirm_click", "after_call5", "hangup", "run_end"),
     "call6": ("run_start", "after_call6", "hangup", "run_end"),
     "call7": ("run_start", "after_call7", "hangup", "run_end"),
+    "call7b": ("run_start", "after_call7b", "hangup", "run_end"),
     "call8": ("run_start", "after_call8", "hangup", "run_end"),
 }
 # Counted doctypes whose new names (pre -> post) must equal the rows created inside the window.
@@ -601,6 +602,14 @@ NO_CREATE_BY_CALL: dict[str, tuple[str, ...]] = {
         "AI Verification Challenge",
     ),
     "call7": (
+        "Appointment",
+        "Event",
+        "AI Confirmation",
+        "AI Handoff Grant",
+        "HD Ticket",
+        "AI Verification Challenge",
+    ),
+    "call7b": (
         "Appointment",
         "Event",
         "AI Confirmation",
@@ -686,7 +695,18 @@ CALL_COUNT_RULES: dict[str, list[tuple[str, object]]] = {
         ("verification_challenges", 0),
         ("call_logs", 1),
     ],
+    # Call 7 never chooses a callback or message ("I will wait"): no escalation, no ticket.
     "call7": [
+        ("appointments", 0),
+        ("events", 0),
+        ("ai_confirmations", 0),
+        ("handoff_grants", 0),
+        ("hd_tickets", 0),
+        ("verification_challenges", 0),
+        ("call_logs", 1),
+    ],
+    # Call 7b: the caller explicitly chooses a callback: exactly one ticket.
+    "call7b": [
         ("appointments", 0),
         ("events", 0),
         ("ai_confirmations", 0),
@@ -1560,7 +1580,7 @@ def evaluate_ordering(
                 len(tickets) in (0, 1),
                 f"{len(tickets)} found",
             )
-        elif call == "call6":
+        elif call in ("call6", "call7b"):
             tickets = created("HD Ticket")
             rule(
                 "exactly 1 HD Ticket created in the call window",

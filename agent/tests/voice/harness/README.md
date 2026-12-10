@@ -256,11 +256,11 @@ evidence; the Hub checks it.
    snapshot is one consistent, read-only database read of the records (names, times, links), the Deleted Document
    tombstones (never their `data`) and the series counters, stamped with the database clock. No record is read over
    HTTP and no read-back key is used.
-3. `check-call --run-dir <run> --call call2|call3|call4|call5|call6|call7|call8 --run-id <id> --expect ...`. The one entry point for calls 2–8:
+3. `check-call --run-dir <run> --call call2|call3|call4|call5|call6|call7|call7b|call8 --run-id <id> --expect ...`. The one entry point for calls 2–8:
    the ordering proof, the record count/modification and attribution rules and the counter check, from those two files only.
    It writes `records-ordering.json` and `records-check-call.json`. It exits 0 only for PASS; exit 4 is PASS without an
    attributed name and does not count.
-4. `ordering --run-dir <run> --call call2|call3|call4|call5|call6|call7|call8 --run-id <id>` runs the proof alone (pure: no site, no key).
+4. `ordering --run-dir <run> --call call2|call3|call4|call5|call6|call7|call7b|call8 --run-id <id>` runs the proof alone (pure: no site, no key).
 5. `ordering-dry-run --out <folder>` runs synthetic cases for calls 2–8 through `check-call --dry-run` (pass
    and every fail mode). Each must give its expected status and exit code.
 

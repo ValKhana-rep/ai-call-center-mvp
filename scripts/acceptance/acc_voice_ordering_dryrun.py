@@ -34,7 +34,8 @@ EXPECT: dict[str, list[str]] = {
     "call4": ["call_logs=AI-CALL-1"],
     "call5": ["call_logs=AI-CALL-1"],
     "call6": ["hd_tickets=0001", "call_logs=AI-CALL-1"],
-    "call7": ["hd_tickets=0001", "call_logs=AI-CALL-1"],
+    "call7": ["call_logs=AI-CALL-1"],
+    "call7b": ["hd_tickets=0001", "call_logs=AI-CALL-1"],
     "call8": ["call_logs=AI-CALL-1"],
 }
 
@@ -149,6 +150,16 @@ CALL6_MODES = (
 )
 CALL7_MODES = (
     "pass",
+    "ticket-created",
+    "two-tickets",
+    "handoff-grant-created",
+    "appointment-created",
+    "no-call-log",
+    "deleted-document",
+    *COMMON_MODES,
+)
+CALL7B_MODES = (
+    "pass",
     "no-ticket",
     "two-tickets",
     "handoff-grant-created",
@@ -176,6 +187,7 @@ MODES_BY_CALL: dict[str, tuple[str, ...]] = {
     "call5": CALL5_MODES,
     "call6": CALL6_MODES,
     "call7": CALL7_MODES,
+    "call7b": CALL7B_MODES,
     "call8": CALL8_MODES,
 }
 
@@ -329,6 +341,7 @@ def build(
         "after_call5": _harness(after_confirm_snap) if call == "call5" else None,
         "after_call6": _harness(after_simple_snap) if call == "call6" else None,
         "after_call7": _harness(after_simple_snap) if call == "call7" else None,
+        "after_call7b": _harness(after_simple_snap) if call == "call7b" else None,
         "after_call8": _harness(after_simple_snap) if call == "call8" else None,
         "hangup": _harness(hangup),
         "run_end": _harness(run_end),
@@ -609,11 +622,13 @@ def build(
                 records["HD Ticket"].append(_row("0002", after19 + timedelta(seconds=1)))
             elif mode not in ("no-ticket", "ticket-before-window"):
                 records["HD Ticket"].append(_row("0001", after19))
-        elif call == "call7":
+        elif call in ("call7", "call7b"):
             if mode == "two-tickets":
                 records["HD Ticket"].append(_row("0001", after19))
                 records["HD Ticket"].append(_row("0002", after19 + timedelta(seconds=1)))
-            elif mode not in ("no-ticket", "ticket-before-window"):
+            elif (call == "call7" and mode == "ticket-created") or (
+                call == "call7b" and mode not in ("no-ticket", "ticket-before-window")
+            ):
                 records["HD Ticket"].append(_row("0001", after19))
             if mode == "handoff-grant-created":
                 records["AI Handoff Grant"].append(_row("HG-0001", after19))

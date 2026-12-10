@@ -196,6 +196,8 @@ def test_the_escalate_tool_description_prefers_warm_transfer_and_forbids_the_sim
     assert "Never transfer_simulated" in described
     # Kept in the contract: the enum and the existing synthetic scenarios still use it.
     assert "transfer_simulated" in schema["parameters"]["properties"]["request_type"]["enum"]
+    assert "warm_transfer" in schema["parameters"]["properties"]["request_type"]["enum"]
+    # With handoff disabled the registered tool is different: see test_handoff_instructions.py.
 
 
 # --- the real worker wiring (agent.pin_caller, called by the entrypoint) ------------------------
