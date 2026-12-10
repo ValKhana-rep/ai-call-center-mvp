@@ -15,6 +15,12 @@ Settings (section 5.1):
 4. ``run_as_owner`` is off on every chart.
 5. Native SQL, scripts and stored-procedure data sources are admin-only: a native or script query
    has an Insights Admin owner, and at most two named Insights Admins exist (Administrator aside).
+6. Data download is off (owner decision 3, 2026-12-10): ``Insights Settings.allow_download`` is 0.
+   Insights 3.51.2 reads it in ``permissions.can_download`` for every user. ``assert_compliant`` sets it to 0
+   on each migrate, so only users that Insights treats as admins (``is_admin``) can download.
+7. No AI-assistant or Flow access through Insights (owner decision 4, 2026-12-10): no Insights role is an
+   AI or Flow access role, and no Insights role holds any permission on an AI, protected or native protected
+   DocType. AI access comes only from the separately authorized Flow role (ACC Flow Pilot, PR #48 and #52).
 """
 
 from __future__ import annotations
@@ -28,10 +34,16 @@ ADMIN_OWNER = "Administrator"
 MAX_NAMED_ADMINS = 2
 AI_ACTION_LOG = "AI Action Log"
 PUBLIC_VISIBILITY = frozenset({"Public", "Everyone"})
+INSIGHTS_ROLES = ("Insights User", "Insights Admin")
 
 # Protected tables: the ACC protected and audited DocTypes (boundary.AUDITED_DOCTYPES), plus the
 # native tables that hold call, appointment, ticket and contact data. Any "AI " table is protected too.
 NATIVE_PROTECTED_TABLES = frozenset({"TP Call Log", "HD Ticket", "Appointment", "Contact"})
+
+# Roles that open AI-assistant or Flow access. Owner decision 4 (2026-12-10): an Insights role never
+# grants them. AI access comes only from the separately authorized Flow role.
+AI_ACCESS_ROLES = frozenset({"ACC Flow Pilot", "Flow User"})
+AI_ROLE_PREFIXES = ("AI ", "Flow ")
 
 
 @dataclass(frozen=True)
@@ -74,6 +86,15 @@ class Snapshot:
 	admins: tuple[str, ...] = ()
 	stored_procedure_sources: tuple[str, ...] = ()
 	protected_tables: frozenset[str] = field(default_factory=frozenset)
+	# Setting 6: the site's ``Insights Settings.allow_download``. False is the compliant value.
+	allow_download: bool = False
+	# Setting 7: DocTypes on which an Insights role holds any permission (DocPerm or Custom DocPerm).
+	insights_grants: tuple[str, ...] = ()
+
+
+def is_ai_access_role(role: str) -> bool:
+	"""Whether ``role`` opens AI-assistant or Flow access. An Insights role must never be one."""
+	return role in AI_ACCESS_ROLES or role.startswith(AI_ROLE_PREFIXES) or "MCP" in role.upper()
 
 
 def _table_name(table: str) -> str:
@@ -141,6 +162,23 @@ def violations(snapshot: Snapshot) -> list[str]:
 			f"Setting 5: {len(named)} named Insights Admins; at most {MAX_NAMED_ADMINS} are allowed"
 		)
 
+	if snapshot.allow_download:
+		problems.append(
+			"Setting 6: Insights Settings.allow_download is on; ordinary Insights users can download rows "
+			"(Insights 3.51.2 permissions.can_download). Turn it off"
+		)
+
+	for role in INSIGHTS_ROLES:
+		if is_ai_access_role(role):
+			problems.append(
+				f"Setting 7: {role} is an AI or Flow access role; an Insights role must not grant AI access"
+			)
+	for doctype in sorted(set(snapshot.insights_grants)):
+		if _is_protected(doctype, protected):
+			problems.append(
+				f"Setting 7: an Insights role holds a permission on {doctype}; Insights roles reach no AI or protected DocType"
+			)
+
 	return problems
 
 
@@ -190,6 +228,18 @@ def read_snapshot() -> Snapshot:
 		for r in rows("Insights Data Source v3", ["name", "enable_stored_procedure_execution"])
 		if r.enable_stored_procedure_execution
 	)
+	allow_download = bool(frappe.db.get_single_value("Insights Settings", "allow_download"))
+	grant_params = (tuple(INSIGHTS_ROLES),)
+	grants = tuple(
+		sorted(
+			set(frappe.db.sql_list("select distinct parent from `tabDocPerm` where role in %s", grant_params))
+			| set(
+				frappe.db.sql_list(
+					"select distinct parent from `tabCustom DocPerm` where role in %s", grant_params
+				)
+			)
+		)
+	)
 	return Snapshot(
 		tables=tables,
 		charts=charts,
@@ -198,6 +248,8 @@ def read_snapshot() -> Snapshot:
 		admins=admins,
 		stored_procedure_sources=sources,
 		protected_tables=frozenset(AUDITED_DOCTYPES),
+		allow_download=allow_download,
+		insights_grants=grants,
 	)
 
 
@@ -207,6 +259,13 @@ def insights_installed() -> bool:
 	return bool(frappe.db.exists("DocType", INSIGHTS_TABLE_DOCTYPE))
 
 
+def enforce_download_off() -> None:
+	"""Setting 6: write ``allow_download`` = 0 (owner decision 3). Insights Admin does not bypass it; is_admin users do."""
+	import frappe
+
+	frappe.db.set_single_value("Insights Settings", "allow_download", 0)
+
+
 def assert_compliant() -> None:
 	"""``after_migrate`` entry point. Does nothing when Insights is not installed."""
 	import frappe
@@ -214,6 +273,7 @@ def assert_compliant() -> None:
 	if not insights_installed():
 		return
 
+	enforce_download_off()
 	problems = violations(read_snapshot())
 	if problems:
 		frappe.throw(

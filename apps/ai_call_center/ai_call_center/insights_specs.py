@@ -99,6 +99,12 @@ FILTER_OPERATORS = frozenset({"=", "in", "is_set", "not_set", ">=", "<"})
 ALLOWED_STATUS = "available"
 ALLOWED_DATA = "measured"
 
+# Owner decisions 3 and 4 (2026-12-10). Every dashboard ships with these values, and no chart may change them:
+# ordinary dashboard users get no data download (Insights Settings.allow_download is 0, enforced by
+# insights_security.assert_compliant), and no AI-assistant access comes through Insights.
+DOWNLOADS = "none"
+AI_ASSISTANT = "off"
+
 
 def load(path: Path = SPEC_PATH) -> dict[str, Any]:
 	"""The shipped specification, parsed. Raises ``ValueError`` when the file is not JSON."""
@@ -144,6 +150,12 @@ def validate(spec: Any) -> list[str]:
 			problems.append(f"{label}: visibility must be 'Roles' (never Public or Everyone)")
 		if dash.get("run_as_owner") is not False:
 			problems.append(f"{label}: run_as_owner must be false")
+		if dash.get("downloads") != DOWNLOADS:
+			problems.append(
+				f"{label}: downloads must be '{DOWNLOADS}' (no data download for dashboard users)"
+			)
+		if dash.get("ai_assistant") != AI_ASSISTANT:
+			problems.append(f"{label}: ai_assistant must be '{AI_ASSISTANT}' (no AI access through Insights)")
 		roles = dash.get("roles")
 		if not isinstance(roles, list) or not roles or not set(roles) <= set(MANAGEMENT_ROLES):
 			problems.append(f"{label}: roles must be a non-empty subset of {list(MANAGEMENT_ROLES)}")
@@ -235,4 +247,8 @@ def _chart_problems(chart: Any, label: str, dash_roles: set[str], seen_charts: s
 		)
 	if chart.get("data") != ALLOWED_DATA:
 		problems.append(f"{where}: data must be '{ALLOWED_DATA}'")
+	if "downloads" in chart and chart["downloads"] != DOWNLOADS:
+		problems.append(f"{where}: a chart cannot change downloads from '{DOWNLOADS}'")
+	if "ai_assistant" in chart and chart["ai_assistant"] != AI_ASSISTANT:
+		problems.append(f"{where}: a chart cannot change ai_assistant from '{AI_ASSISTANT}'")
 	return problems

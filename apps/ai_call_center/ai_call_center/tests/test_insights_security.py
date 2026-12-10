@@ -1,12 +1,14 @@
 """Insights security settings (deploy/README.md 5.1; Council D3) and the shipped dashboard specification.
 
-* ``insights_security.violations``: each of the five settings is refused on a snapshot that breaks it,
+* ``insights_security.violations``: each of settings 1 to 7 is refused on a snapshot that breaks it,
   and a compliant snapshot passes. These tests need no Insights content and no Frappe data.
 * The shipped specification (``insights_dashboards.json``) validates, and its sources match the
   protected DocType list (``boundary.AUDITED_DOCTYPES``): AI Action Log is never a source.
-* On a site where Insights is installed, ``assert_compliant`` passes against the live content.
+* On a site where Insights is installed, ``assert_compliant`` enforces setting 6 (download off) and
+  passes against the live content. Only ``Insights Settings.allow_download`` is written, and the
+  test database rolls it back.
 
-Synthetic names only. Nothing is written: the live check reads the site and changes nothing.
+Synthetic names only.
 """
 
 from __future__ import annotations
@@ -97,6 +99,17 @@ class InsightsSecurityRulesTests(FrappeTestCase):
 		self.assertEqual(messages(admin_owned), [])
 		self.assertEqual(messages(administrator), [])
 
+	def test_setting_6_refuses_download_left_on(self):
+		found = messages(snap(allow_download=True))
+		self.assertEqual(len(found), 1)
+		self.assertIn("Setting 6", found[0])
+
+	def test_setting_7_refuses_an_insights_grant_on_an_ai_or_protected_doctype(self):
+		found = messages(snap(insights_grants=("Insights Query v3", "AI Session", "HD Ticket")))
+		self.assertEqual(len(found), 2)
+		self.assertTrue(all("Setting 7" in m for m in found))
+		self.assertEqual(messages(snap(insights_grants=("Insights Query v3", "Insights Chart v3"))), [])
+
 	def test_setting_5_refuses_stored_procedure_execution_and_too_many_admins(self):
 		found = messages(
 			snap(
@@ -132,5 +145,11 @@ class InsightsLiveSiteTests(FrappeTestCase):
 	def test_live_site_is_compliant_when_insights_is_installed(self):
 		if not sec.insights_installed():
 			self.skipTest("Insights is not installed on this site")
-		self.assertEqual(sec.violations(sec.read_snapshot()), [])
 		sec.assert_compliant()
+		self.assertEqual(sec.violations(sec.read_snapshot()), [])
+
+	def test_enforce_turns_download_off_on_a_live_site(self):
+		if not sec.insights_installed():
+			self.skipTest("Insights is not installed on this site")
+		sec.enforce_download_off()
+		self.assertFalse(sec.read_snapshot().allow_download)

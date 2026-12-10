@@ -8,6 +8,8 @@
 			"visibility": "Roles",
 			"roles": ["System Manager", "AI Operations Manager"],
 			"run_as_owner": false,
+			"downloads": "none",
+			"ai_assistant": "off",
 			"charts": [
 				{
 					"id": "exec-sessions-started",
@@ -81,6 +83,8 @@
 			"visibility": "Roles",
 			"roles": ["System Manager", "AI Operations Manager"],
 			"run_as_owner": false,
+			"downloads": "none",
+			"ai_assistant": "off",
 			"charts": [
 				{
 					"id": "hd-open-backlog-by-category",
@@ -153,6 +157,8 @@
 			"visibility": "Roles",
 			"roles": ["System Manager", "AI Operations Manager"],
 			"run_as_owner": false,
+			"downloads": "none",
+			"ai_assistant": "off",
 			"charts": [
 				{
 					"id": "dss-bookings-per-week",
@@ -204,6 +210,8 @@
 			"visibility": "Roles",
 			"roles": ["System Manager"],
 			"run_as_owner": false,
+			"downloads": "none",
+			"ai_assistant": "off",
 			"charts": [
 				{
 					"id": "rec-sessions-per-day",
@@ -255,6 +263,8 @@
 			"visibility": "Roles",
 			"roles": ["System Manager", "AI Operations Manager"],
 			"run_as_owner": false,
+			"downloads": "none",
+			"ai_assistant": "off",
 			"charts": [
 				{
 					"id": "appt-closed-per-week",
@@ -303,6 +313,8 @@
 			"visibility": "Roles",
 			"roles": ["System Manager"],
 			"run_as_owner": false,
+			"downloads": "none",
+			"ai_assistant": "off",
 			"charts": [
 				{
 					"id": "cc-handovers-per-week",
