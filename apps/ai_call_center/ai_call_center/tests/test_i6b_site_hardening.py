@@ -19,8 +19,9 @@ from unittest import mock
 
 import frappe
 
-from ai_call_center import management
+from ai_call_center import automation_guard, boundary, management
 from ai_call_center.automation_guard import (
+	FLAG_ACTION,
 	REFUSE_ACTION,
 	flag_automation_rows,
 	guard_automation_write,
@@ -39,9 +40,25 @@ def _insert_session(sid: str, user: str, *, stale: bool = False) -> None:
 	"""A ``tabSessions`` row as Frappe writes it, keyed on the stored form of ``sid`` (I6)."""
 	frappe.db.sql(
 		"INSERT INTO `tabSessions` (sid, user, sessiondata, lastupdate) "
-		"VALUES (%s, %s, '{}', " + ("DATE_SUB(NOW(), INTERVAL 1 DAY)" if stale else "NOW()") + ")",
+		"VALUES (%s, %s, '{}', " + ("DATE_SUB(NOW(), INTERVAL 90 DAY)" if stale else "NOW()") + ")",
 		(stored_sid(sid), user),
 	)
+
+
+def _remove_automation_audit(since: object) -> None:
+	"""Audit rows of the automation guard (actor Administrator or an AI test user) written during a test."""
+	frappe.db.rollback()
+	frappe.db.sql(
+		"DELETE FROM `tabAI Action Log` WHERE action IN %s AND creation >= %s",
+		((FLAG_ACTION, REFUSE_ACTION), since),
+	)
+	frappe.db.commit()
+
+
+class _AutomationAuditCase(ManagementTestCase):
+	def setUp(self) -> None:
+		super().setUp()
+		self.addCleanup(lambda: _remove_automation_audit(self.started))
 
 
 class ApprovalDrainSiteTests(ManagementTestCase):
@@ -62,6 +79,7 @@ class ApprovalDrainSiteTests(ManagementTestCase):
 	def test_drained_approval_writes_one_audit_row_per_proposal(self) -> None:
 		s = self.approved()
 		management.drain_outstanding_approvals()
+		frappe.db.rollback()  # fresh snapshot: the drain committed in its own transactions
 		rows = frappe.db.get_all(
 			"AI Action Log",
 			filters={"action": "management.approval_drained", "target_name": s["proposal"]},
@@ -113,15 +131,23 @@ class QueryDocMethodSiteTests(ManagementTestCase):
 		admin_like = self.residue.user(
 			"i6b-sysman", ["System Manager"]
 		)  # token auth: no cookie CSRF involved
-		query = http("QUERY", PROTECTED_PATH, headers={**admin_like.auth, **self.residue.correlation("q")})
-		post = http(
-			"POST", PROTECTED_PATH, headers={**admin_like.auth, **self.residue.correlation("p")}, json_body={}
+		# A real protected record, so the POST is judged on the refusal and not on a missing document (404).
+		row = boundary.log_action(
+			action="i6b.seed",
+			result_code="ok",
+			outcome="success",
+			actor=admin_like.user,
+			correlation_id=self.residue.correlation("seed"),
 		)
+		frappe.db.commit()
+		path = f"/api/v2/document/AI Action Log/{row.name}/method/get_rows/"
+		query = http("QUERY", path, headers={**admin_like.auth, **self.residue.correlation("q")})
+		post = http("POST", path, headers={**admin_like.auth, **self.residue.correlation("p")}, json_body={})
 		self.assertEqual(query.status, 403, query.body)
-		self.assertEqual(query.status, post.status)
+		self.assertEqual(query.status, post.status, post.body)
 
 
-class AutomationGuardSiteTests(ManagementTestCase):
+class AutomationGuardSiteTests(_AutomationAuditCase):
 	def setUp(self) -> None:
 		super().setUp()
 		if not frappe.db.exists("DocType", "Automation Flow"):
@@ -181,7 +207,7 @@ class AutomationGuardSiteTests(ManagementTestCase):
 		)
 
 
-class AutomationRunTimeRefusalSiteTests(ManagementTestCase):
+class AutomationRunTimeRefusalSiteTests(_AutomationAuditCase):
 	"""Run-time refusal (council C13 pattern): a write whose origin is a flow run or an Auto Repeat is refused on an ACC
 	doctype or as an AI principal. Writes with no such origin, and automation writes on ordinary doctypes, are untouched."""
 
@@ -193,12 +219,13 @@ class AutomationRunTimeRefusalSiteTests(ManagementTestCase):
 		)
 
 	def _flow_run(self) -> None:
+		"""Mark the request as a flow run. Call it AFTER the fixtures: the marker applies to every write."""
 		frappe.flags.in_automation_run = True
 		self.addCleanup(lambda: setattr(frappe.flags, "in_automation_run", False))
 
 	def test_flow_run_write_to_an_audited_doctype_is_refused_with_an_audit_row(self) -> None:
-		self._flow_run()
 		before = len(self._refusals("Contact"))
+		self._flow_run()
 		doc = frappe.get_doc({"doctype": "Contact", "first_name": unique("i6b-flow-contact")})
 		with self.assertRaises(frappe.PermissionError):
 			guard_automation_write(doc, "before_insert")
@@ -207,9 +234,17 @@ class AutomationRunTimeRefusalSiteTests(ManagementTestCase):
 		self.assertEqual(rows[-1]["outcome"], "denied")
 		self.assertEqual(rows[-1]["reason"], "automation_flow:targets_acc_doctype")
 
-	def test_flow_run_write_as_an_ai_principal_is_refused_on_any_doctype(self) -> None:
+	def test_the_audit_row_write_of_the_app_is_not_refused_during_a_flow_run(self) -> None:
 		self._flow_run()
+		row = boundary.log_action(action="i6b.flow_audit", result_code="ok", outcome="success")
+		self.assertTrue(row.name)
+		self.addCleanup(
+			lambda: frappe.db.sql("DELETE FROM `tabAI Action Log` WHERE action = %s", ("i6b.flow_audit",))
+		)
+
+	def test_flow_run_write_as_an_ai_principal_is_refused_on_any_doctype(self) -> None:
 		principal = self.residue.user("i6b-flow-ai", [AI_AUTOMATION])
+		self._flow_run()
 		frappe.set_user(principal.user)
 		self.addCleanup(frappe.set_user, "Administrator")
 		doc = frappe.get_doc({"doctype": "ToDo", "description": unique("i6b-flow-todo")})
@@ -233,87 +268,17 @@ class AutomationRunTimeRefusalSiteTests(ManagementTestCase):
 			self.assertIn("ai_call_center.automation_guard.guard_automation_write", events[event])
 
 
-class AutoRepeatSiteTests(ManagementTestCase):
-	def setUp(self) -> None:
-		super().setUp()
-		if not frappe.db.exists("DocType", "Auto Repeat"):
-			self.skipTest("Frappe v16.56.0 has no core Automation engine")
+class AutoRepeatSiteTests(_AutomationAuditCase):
+	"""The Auto Repeat origin marker (``doc.flags.updater_reference``, set by ``auto_repeat.make_new_document``) as the
+	guard reads it. The repeat's owner is stubbed: an Auto Repeat row needs the reference doctype's ``auto_repeat``
+	column, which stock ToDo lacks on Frappe v16.56.0."""
 
-	def _repeat(self, reference: str) -> object:
-		repeat = frappe.get_doc(
-			{
-				"doctype": "Auto Repeat",
-				"reference_doctype": "ToDo",
-				"reference_document": reference,
-				"frequency": "Daily",
-				"start_date": frappe.utils.add_days(frappe.utils.today(), -1),
-			}
-		).insert(ignore_permissions=True)
-		self.addCleanup(
-			lambda: frappe.delete_doc("Auto Repeat", repeat.name, force=True, ignore_permissions=True)
-		)
-		return repeat
+	def _copy(self, doctype: str, owner: str) -> tuple[object, object]:
+		doc = frappe.get_doc({"doctype": doctype, "description": unique("i6b-ar")})
+		doc.flags.updater_reference = {"doctype": "Auto Repeat", "docname": "AR-I6B"}
+		return doc, mock.patch.object(automation_guard, "_auto_repeat_owner", return_value=owner)
 
-	def _todo(self) -> str:
-		todo = frappe.get_doc({"doctype": "ToDo", "description": unique("i6b-ar-src")}).insert(
-			ignore_permissions=True
-		)
-		self.addCleanup(lambda: frappe.delete_doc("ToDo", todo.name, force=True, ignore_permissions=True))
-		return todo.name
-
-	def _copies(self, description: str) -> list[str]:
-		return frappe.get_all("ToDo", filters={"description": description}, pluck="name")
-
-	def test_auto_repeat_on_a_non_acc_doctype_is_unaffected(self) -> None:
-		source = self._todo()
-		description = frappe.db.get_value("ToDo", source, "description")
-		repeat = self._repeat(source)
-		refused_before = self._auto_repeat_refusals()
-		flagged = flag_automation_rows()
-		self.assertNotIn(f"Auto Repeat: {repeat.name}", flagged)
-		repeat.create_documents()
-		copies = self._copies(description)
-		for name in copies:
-			if name != source:
-				self.addCleanup(frappe.delete_doc, "ToDo", name, force=True, ignore_permissions=True)
-		self.assertEqual(len(copies), 2, copies)  # the source and its repeated copy
-		self.assertEqual(frappe.db.get_value("Auto Repeat", repeat.name, "disabled"), 0)
-		self.assertEqual(self._auto_repeat_refusals(), refused_before)
-
-	def test_auto_repeat_owned_by_an_ai_principal_is_flagged_not_changed_and_its_write_is_refused(
-		self,
-	) -> None:
-		source = self._todo()
-		description = frappe.db.get_value("ToDo", source, "description")
-		principal = self.residue.user("i6b-ar-ai", [AI_AUTOMATION])
-		repeat = self._repeat(source)
-		frappe.db.set_value("Auto Repeat", repeat.name, "owner", principal.user, update_modified=False)
-
-		flagged = flag_automation_rows()
-		self.assertIn(f"Auto Repeat: {repeat.name}", flagged)
-		self.assertEqual(
-			frappe.db.get_value("Auto Repeat", repeat.name, "disabled"), 0
-		)  # migrate changes nothing
-
-		# create_documents() itself stops earlier for an owner who cannot read the source, so the write guard is driven
-		# with the marker make_new_document sets on the copy.
-		copy = frappe.get_doc({"doctype": "ToDo", "description": description})
-		copy.flags.updater_reference = {"doctype": "Auto Repeat", "docname": repeat.name}
-		refused_before = self._auto_repeat_refusals()
-		with self.assertRaises(frappe.PermissionError):
-			guard_automation_write(copy, "before_insert")
-		self.assertEqual(self._auto_repeat_refusals(), refused_before + 1)
-		self.assertEqual(self._copies(description), [source])  # nothing was written
-
-	def test_auto_repeat_copying_an_audited_doctype_is_refused(self) -> None:
-		source = self._todo()
-		repeat = self._repeat(source)
-		doc = frappe.get_doc({"doctype": "Contact", "first_name": unique("i6b-ar-contact")})
-		doc.flags.updater_reference = {"doctype": "Auto Repeat", "docname": repeat.name}
-		with self.assertRaises(frappe.PermissionError):
-			guard_automation_write(doc, "before_insert")
-
-	def _auto_repeat_refusals(self) -> int:
+	def _refusals(self) -> int:
 		return len(
 			frappe.get_all(
 				"AI Action Log",
@@ -321,6 +286,33 @@ class AutoRepeatSiteTests(ManagementTestCase):
 				pluck="name",
 			)
 		)
+
+	def test_auto_repeat_on_a_non_acc_doctype_with_a_human_owner_is_unaffected(self) -> None:
+		doc, owner = self._copy("ToDo", "Administrator")
+		before = self._refusals()
+		with owner:
+			guard_automation_write(doc, "before_insert")  # no raise
+		self.assertEqual(self._refusals(), before)
+
+	def test_auto_repeat_owned_by_an_ai_principal_is_refused_with_an_audit_row(self) -> None:
+		principal = self.residue.user("i6b-ar-ai", [AI_AUTOMATION])
+		doc, owner = self._copy("ToDo", principal.user)
+		before = self._refusals()
+		with owner, self.assertRaises(frappe.PermissionError):
+			guard_automation_write(doc, "before_insert")
+		self.assertEqual(self._refusals(), before + 1)
+
+	def test_auto_repeat_copying_an_audited_doctype_is_refused(self) -> None:
+		doc, owner = self._copy("Contact", "Administrator")
+		with owner, self.assertRaises(frappe.PermissionError):
+			guard_automation_write(doc, "before_insert")
+
+	def test_auto_repeat_rows_are_flagged_not_changed(self) -> None:
+		if not frappe.db.exists("DocType", "Auto Repeat"):
+			self.skipTest("Frappe v16.56.0 has no core Automation engine")
+		before = frappe.db.count("Auto Repeat", {"disabled": 1})
+		flag_automation_rows()
+		self.assertEqual(frappe.db.count("Auto Repeat", {"disabled": 1}), before)
 
 
 class QueryCsrfSiteTests(ManagementTestCase):

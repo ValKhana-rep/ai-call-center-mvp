@@ -108,7 +108,7 @@
       "seconds": 1
     },
     "ai_call_center.tests.test_i6b_site_hardening": {
-      "tests": 23,
+      "tests": 25,
       "seconds": 60
     },
     "ai_call_center.tests.test_journal": {

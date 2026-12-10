@@ -24,6 +24,7 @@ from __future__ import annotations
 from typing import Any
 
 import frappe
+from frappe.utils import cint
 
 from ai_call_center import boundary
 from ai_call_center.automation_policy import (
@@ -113,6 +114,11 @@ def _auto_repeat_name(doc: Any) -> str | None:
 	return None
 
 
+def _auto_repeat_owner(name: str) -> str | None:
+	owner = frappe.db.get_value(AUTO_REPEAT_DOCTYPE, name, "owner")
+	return str(owner) if owner else None
+
+
 def _origin(doc: Any) -> tuple[str | None, bool]:
 	"""``(origin, actor_is_ai)`` of a write. Flow: the session user is the acting identity (``run_as`` is applied with
 	``frappe.set_user``). Auto Repeat: the owner of the repeat (it inserts with ``ignore_permissions``, as the owner)."""
@@ -120,7 +126,7 @@ def _origin(doc: Any) -> tuple[str | None, bool]:
 		return ORIGIN_FLOW, boundary.is_ai_role_holder(frappe.session.user)
 	repeat = _auto_repeat_name(doc)
 	if repeat:
-		owner = frappe.db.get_value(AUTO_REPEAT_DOCTYPE, repeat, "owner")
+		owner = _auto_repeat_owner(repeat)
 		return ORIGIN_AUTO_REPEAT, boundary.is_ai_role_holder(owner) if owner else False
 	return None, False
 
@@ -161,6 +167,8 @@ def _audit_refusal(doc: Any, origin: str, reason: str) -> None:
 def guard_automation_write(doc: Any, method: str | None = None) -> None:
 	"""``doc_events`` ``"*"`` hook (``before_insert``, ``validate``, ``on_trash``): refuse a write made by an Automation
 	Flow run or an Auto Repeat to an ACC doctype, or as an AI principal. Returns at once for every other write."""
+	if cint(frappe.flags.get("ai_trusted_write")) > 0:
+		return  # the app's own journal and audit writes (boundary.trusted_write), including this guard's audit row
 	origin, actor_is_ai = _origin(doc)
 	if origin is None:
 		return
