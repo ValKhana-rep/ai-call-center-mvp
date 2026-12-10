@@ -60,6 +60,16 @@ X-11b addendum (assessment items A22, A12, A14):
   is their only gate): refused unless the caller holds Workspace Manager or System Manager (A12, A14). The native's own
   developer-mode check still runs after the role check.
 
+Insights row reads (owner ruling 2026-12-10 ~15:20 EST, Option C-M; ``INSIGHTS-OPTION-C-EVALUATION.md`` §3-§4):
+
+* A chart's rows beyond the chart as saved (a page past the first, the reader's own sort or card filter, the count, a
+  drill, filter and card value lists, and the Builder's authoring reads) need Insights' own ``can_download`` (administrators)
+  or a role in :data:`INSIGHTS_ROW_READ_ROLES` (``AI Operations Manager``). Everyone else sees the chart as saved
+  (``get_chart_data`` page 1, no sort, no card filter); the Builder's authoring reads are administrators only.
+* Every row reader is capped at :data:`INSIGHTS_MAX_PAGE` pages (administrators too). A row reader who is not an
+  administrator is also counted per user: :data:`INSIGHTS_ROW_CALLS_PER_MINUTE` and :data:`INSIGHTS_ROW_CALLS_PER_DAY`
+  (one shared Frappe counter across every wrapped endpoint). Downloads and images keep ``can_download`` only.
+
 Insights controls (owner decisions 3 and 4, 2026-12-10; ``deploy/README.md`` §5.1; Insights 3.51.2 ``5e46a016``):
 
 * ``insights.api.view.get_dashboard_image`` and ``get_dashboard_preview`` draw or serve a dashboard as a JPEG and never
@@ -111,6 +121,8 @@ from crm.integrations import api as crm_integrations_api
 from crm.utils import parse_phone_number as crm_parse_phone_number
 from frappe.desk.doctype.dock import dock as frappe_dock
 from frappe.desk.doctype.sidebar import sidebar as frappe_sidebar
+from frappe.rate_limiter import rate_limit
+from frappe.utils import cint
 from helpdesk import utils as helpdesk_utils
 from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
@@ -138,6 +150,17 @@ INSIGHTS_VIEW = "insights.api.view"
 INSIGHTS_AI_SEARCH = "insights.api.ai.search"
 INSIGHTS_AI_LINEAGE = "insights.api.ai.lineage"
 INSIGHTS_AI_VERIFY = "insights.api.ai.verify"
+INSIGHTS_AUTHORING = "insights.api.authoring"
+# Option C-M (owner ruling 2026-12-10): the row-reader role, the page cap for every reader, and the per-user budget of
+# a row reader who is not an administrator. Tests patch these module constants; the counters read them at each call.
+INSIGHTS_ROW_READ_ROLES = ("AI Operations Manager",)
+INSIGHTS_MAX_PAGE = 10
+INSIGHTS_ROW_CALLS_PER_MINUTE = 20
+INSIGHTS_ROW_CALLS_PER_DAY = 300
+INSIGHTS_ROW_ENDPOINT = "ai_call_center.upstream_guard.insights_rows"
+INSIGHTS_ROW_REFUSED = (
+	"Reading more rows of this chart than the saved chart shows is not available to your account."
+)
 
 
 def _holds(*roles: str) -> bool:
@@ -309,6 +332,68 @@ def check_insights_download(**_: Any) -> None:
 def check_insights_ai_off(**_: Any) -> None:
 	"""Refuse every caller: AI access comes only from the separately authorized Flow role (owner decision 4)."""
 	_refuse("The Insights AI endpoints are not enabled on this site.")
+
+
+@rate_limit(
+	limit=lambda: INSIGHTS_ROW_CALLS_PER_MINUTE,
+	seconds=60,
+	user_based=True,
+	ip_based=False,
+	endpoint=INSIGHTS_ROW_ENDPOINT,
+)
+def _count_insights_row_minute() -> None:
+	"""Native frappe.rate_limiter counter: a row reader's calls per minute, across every wrapped Insights row endpoint."""
+
+
+@rate_limit(
+	limit=lambda: INSIGHTS_ROW_CALLS_PER_DAY,
+	seconds=24 * 60 * 60,
+	user_based=True,
+	ip_based=False,
+	endpoint=INSIGHTS_ROW_ENDPOINT,
+)
+def _count_insights_row_day() -> None:
+	"""Native frappe.rate_limiter counter: a row reader's calls per day (the same endpoint name, a separate window)."""
+
+
+def _insights_page(page: Any) -> int:
+	# Frappe passes form values, so a page arrives as text; anything that is not a whole number reads as 0 and is refused.
+	return 1 if page is None else cint(page)
+
+
+def _insights_row_access(page: int, row_readers: bool) -> None:
+	"""Option C-M: refuse unless the session user may read rows beyond the chart as saved. Insights' ``can_download``
+	passes with no rate limit; a row reader (``row_readers``, and a role in INSIGHTS_ROW_READ_ROLES) passes within the
+	per-user budget. Every caller is held to INSIGHTS_MAX_PAGE pages."""
+	from insights.permissions import can_download
+
+	if not can_download():
+		if not (row_readers and any(role in frappe.get_roles() for role in INSIGHTS_ROW_READ_ROLES)):
+			_refuse(INSIGHTS_ROW_REFUSED)
+		_count_insights_row_minute()
+		_count_insights_row_day()
+	if page < 1 or page > INSIGHTS_MAX_PAGE:
+		_refuse(INSIGHTS_ROW_REFUSED)
+
+
+def check_insights_chart_data(
+	page: Any = None, order_by: Any = None, card_filters: Any = None, **_: Any
+) -> None:
+	"""``get_chart_data``: the chart as saved (page 1, the saved order, no card filter) is open to every reader."""
+	number = _insights_page(page)
+	if number == 1 and not order_by and not card_filters:
+		return
+	_insights_row_access(number, row_readers=True)
+
+
+def check_insights_row_reads(page: Any = None, **_: Any) -> None:
+	"""The count, drill, filter and card lists: row-level answers, so only administrators and row readers."""
+	_insights_row_access(_insights_page(page), row_readers=True)
+
+
+def check_insights_authoring_rows(page: Any = None, **_: Any) -> None:
+	"""The Builder's authoring reads run an ad hoc pipeline with its own limits, so only administrators may run them."""
+	_insights_row_access(_insights_page(page), row_readers=False)
 
 
 def _can_read(doctype: str, name: str | None) -> bool:
@@ -568,6 +653,55 @@ insights_verify_workbook = guard_native(
 	methods=["POST"],
 )
 
+# Option C-M row reads. The natives take Frappe's default verbs (no ``methods=``), so the wrappers do too; the tests
+# compare them with the verbs Frappe stores for each wrapper. The chart as saved stays open (page 1, no sort).
+insights_chart_data = guard_native(
+	"insights_chart_data", f"{INSIGHTS_VIEW}.get_chart_data", check_insights_chart_data
+)
+insights_chart_count = guard_native(
+	"insights_chart_count", f"{INSIGHTS_VIEW}.get_chart_count", check_insights_row_reads
+)
+insights_drill_data = guard_native(
+	"insights_drill_data", f"{INSIGHTS_VIEW}.get_drill_data", check_insights_row_reads
+)
+insights_drill_rows_values = guard_native(
+	"insights_drill_rows_values", f"{INSIGHTS_VIEW}.get_drill_rows_values", check_insights_row_reads
+)
+insights_drill_rows_range = guard_native(
+	"insights_drill_rows_range", f"{INSIGHTS_VIEW}.get_drill_rows_range", check_insights_row_reads
+)
+insights_filter_values = guard_native(
+	"insights_filter_values", f"{INSIGHTS_VIEW}.get_filter_values", check_insights_row_reads
+)
+insights_filter_range = guard_native(
+	"insights_filter_range", f"{INSIGHTS_VIEW}.get_filter_range", check_insights_row_reads
+)
+insights_card_values = guard_native(
+	"insights_card_values", f"{INSIGHTS_VIEW}.get_card_values", check_insights_row_reads
+)
+insights_card_range = guard_native(
+	"insights_card_range", f"{INSIGHTS_VIEW}.get_card_range", check_insights_row_reads
+)
+insights_authoring_chart_data = guard_native(
+	"insights_authoring_chart_data", f"{INSIGHTS_AUTHORING}.get_chart_data", check_insights_authoring_rows
+)
+insights_authoring_chart_count = guard_native(
+	"insights_authoring_chart_count", f"{INSIGHTS_AUTHORING}.get_chart_count", check_insights_authoring_rows
+)
+insights_authoring_drill_data = guard_native(
+	"insights_authoring_drill_data", f"{INSIGHTS_AUTHORING}.get_drill_data", check_insights_authoring_rows
+)
+insights_authoring_drill_rows_values = guard_native(
+	"insights_authoring_drill_rows_values",
+	f"{INSIGHTS_AUTHORING}.get_drill_rows_values",
+	check_insights_authoring_rows,
+)
+insights_authoring_drill_rows_range = guard_native(
+	"insights_authoring_drill_rows_range",
+	f"{INSIGHTS_AUTHORING}.get_drill_rows_range",
+	check_insights_authoring_rows,
+)
+
 prefill_quotation_items = guard_native(
 	"prefill_quotation_items",
 	crm_erpnext_crm_settings.prefill_quotation_items,
@@ -707,6 +841,21 @@ GUARDED_UPSTREAM_CALLS = {
 	f"{INSIGHTS_AI_SEARCH}.search_columns": f"{OWNER}.insights_search_columns",
 	f"{INSIGHTS_AI_LINEAGE}.describe_query": f"{OWNER}.insights_describe_query",
 	f"{INSIGHTS_AI_VERIFY}.verify_workbook": f"{OWNER}.insights_verify_workbook",
+	# Option C-M row reads (see the module docstring). The view natives, then the Builder's authoring twins.
+	f"{INSIGHTS_VIEW}.get_chart_data": f"{OWNER}.insights_chart_data",
+	f"{INSIGHTS_VIEW}.get_chart_count": f"{OWNER}.insights_chart_count",
+	f"{INSIGHTS_VIEW}.get_drill_data": f"{OWNER}.insights_drill_data",
+	f"{INSIGHTS_VIEW}.get_drill_rows_values": f"{OWNER}.insights_drill_rows_values",
+	f"{INSIGHTS_VIEW}.get_drill_rows_range": f"{OWNER}.insights_drill_rows_range",
+	f"{INSIGHTS_VIEW}.get_filter_values": f"{OWNER}.insights_filter_values",
+	f"{INSIGHTS_VIEW}.get_filter_range": f"{OWNER}.insights_filter_range",
+	f"{INSIGHTS_VIEW}.get_card_values": f"{OWNER}.insights_card_values",
+	f"{INSIGHTS_VIEW}.get_card_range": f"{OWNER}.insights_card_range",
+	f"{INSIGHTS_AUTHORING}.get_chart_data": f"{OWNER}.insights_authoring_chart_data",
+	f"{INSIGHTS_AUTHORING}.get_chart_count": f"{OWNER}.insights_authoring_chart_count",
+	f"{INSIGHTS_AUTHORING}.get_drill_data": f"{OWNER}.insights_authoring_drill_data",
+	f"{INSIGHTS_AUTHORING}.get_drill_rows_values": f"{OWNER}.insights_authoring_drill_rows_values",
+	f"{INSIGHTS_AUTHORING}.get_drill_rows_range": f"{OWNER}.insights_authoring_drill_rows_range",
 }
 
 # Upstream DocType -> controller class (hooks.py `override_doctype_class` lists exactly these).

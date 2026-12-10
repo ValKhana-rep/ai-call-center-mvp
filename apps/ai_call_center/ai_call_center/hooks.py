@@ -172,6 +172,22 @@ override_whitelisted_methods = {
 	"insights.api.ai.search.search_columns": "ai_call_center.upstream_guard.insights_search_columns",
 	"insights.api.ai.lineage.describe_query": "ai_call_center.upstream_guard.insights_describe_query",
 	"insights.api.ai.verify.verify_workbook": "ai_call_center.upstream_guard.insights_verify_workbook",
+	# Option C-M row reads (owner ruling 2026-12-10; upstream_guard.INSIGHTS_ROW_READ_ROLES, INSIGHTS_MAX_PAGE and the
+	# per-user counters). Each row-level native is wrapped; the Builder's authoring twins are administrator-only.
+	"insights.api.view.get_chart_data": "ai_call_center.upstream_guard.insights_chart_data",
+	"insights.api.view.get_chart_count": "ai_call_center.upstream_guard.insights_chart_count",
+	"insights.api.view.get_drill_data": "ai_call_center.upstream_guard.insights_drill_data",
+	"insights.api.view.get_drill_rows_values": "ai_call_center.upstream_guard.insights_drill_rows_values",
+	"insights.api.view.get_drill_rows_range": "ai_call_center.upstream_guard.insights_drill_rows_range",
+	"insights.api.view.get_filter_values": "ai_call_center.upstream_guard.insights_filter_values",
+	"insights.api.view.get_filter_range": "ai_call_center.upstream_guard.insights_filter_range",
+	"insights.api.view.get_card_values": "ai_call_center.upstream_guard.insights_card_values",
+	"insights.api.view.get_card_range": "ai_call_center.upstream_guard.insights_card_range",
+	"insights.api.authoring.get_chart_data": "ai_call_center.upstream_guard.insights_authoring_chart_data",
+	"insights.api.authoring.get_chart_count": "ai_call_center.upstream_guard.insights_authoring_chart_count",
+	"insights.api.authoring.get_drill_data": "ai_call_center.upstream_guard.insights_authoring_drill_data",
+	"insights.api.authoring.get_drill_rows_values": "ai_call_center.upstream_guard.insights_authoring_drill_rows_values",
+	"insights.api.authoring.get_drill_rows_range": "ai_call_center.upstream_guard.insights_authoring_drill_rows_range",
 	# Upload route guard (upload_guard, docs/12 §1.11): frappe.handler.upload_file resolves a form ``method`` without the
 	# override map, so the override sits on the dispatch of every name (legacy cmd, v1, v2, MCP call_method; the dotted
 	# aliases are frappe.handler.upload_file, frappe.api.v2.upload_file and helpdesk.extends.data_import.upload_file), and
