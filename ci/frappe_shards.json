@@ -100,7 +100,7 @@
       "seconds": 1
     },
     "ai_call_center.tests.test_i6b_automation_policy": {
-      "tests": 14,
+      "tests": 20,
       "seconds": 1
     },
     "ai_call_center.tests.test_i6b_http_verbs": {
@@ -108,7 +108,7 @@
       "seconds": 1
     },
     "ai_call_center.tests.test_i6b_site_hardening": {
-      "tests": 10,
+      "tests": 23,
       "seconds": 60
     },
     "ai_call_center.tests.test_journal": {

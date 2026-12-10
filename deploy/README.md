@@ -243,16 +243,19 @@ closed. The drain turns that into an explicit, audited expiry instead of a silen
    ```
 
    It is idempotent and returns the drained names. Each expiry writes one `management.approval_drained` AI Action Log row.
-3. `after_migrate` (`automation_guard.disable_flows_on_acc_doctypes`) disables any enabled core **Automation Flow** that
-   targets an ACC protected or audited doctype, or runs as an AI role holder. The disabled flow gets
-   `disabled_reason = "ai_call_center: <rule>"` and an `automation.flow_disabled` audit row. There is no Automation
-   Flow DocType on v16.56.0, so the step does nothing there.
+3. `after_migrate` (`automation_guard.flag_automation_rows`) FLAGS, and changes nothing. Each enabled core **Automation
+   Flow** or **Auto Repeat** that targets an ACC protected or audited doctype, or runs as (or is owned by) an AI role
+   holder, gets one `Error Log` entry and one `automation.row_flagged` AI Action Log row (names only). The row stays
+   enabled and unedited. At run time a write made by a flow run or an Auto Repeat to such a doctype, or as an AI
+   principal, is refused (`automation_guard.guard_automation_write`, a `doc_events` `"*"` hook) and audited as
+   `automation.write_refused`. Auto Repeats on ordinary doctypes are unaffected. There is no Automation Flow or Auto
+   Repeat DocType on v16.56.0, so the flagging does nothing there.
 
 **Check after migrate.**
 
 ```
 SELECT status, COUNT(*) FROM `tabAI Management Proposal` GROUP BY status;   -- no 'approved' rows
-SELECT name, document_type FROM `tabAutomation Flow` WHERE enabled = 1 AND document_type IN ('HD Ticket', 'AI Action Log');  -- none
+SELECT target_doctype, target_name, reason FROM `tabAI Action Log` WHERE action = 'automation.row_flagged';  -- review each; reconfigure or retire it
 ```
 
 **Owner-visible effect.** An approver with an approval in flight at cut-over must propose the action again. Nothing is

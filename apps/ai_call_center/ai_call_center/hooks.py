@@ -45,8 +45,9 @@ after_migrate = [
 	"ai_call_center.booking_guard.apply_agent_follow_cleanup",
 	# I2b C11-C13 (docs/12 §2.7): flags the Flow Triggers, Public Flow Agents and Flow User holders. Flags, never changes.
 	"ai_call_center.flow_guard.assert_flow_controls",
-	# I6b (council D5): disable enabled core Automation flows that target ACC protected doctypes or run as an AI user.
-	"ai_call_center.automation_guard.disable_flows_on_acc_doctypes",
+	# I6b (council D5, C13 pattern): FLAG (log + audit, never change) enabled core Automation flows and Auto Repeats that
+	# target ACC protected or audited doctypes or run as an AI user. The run-time refusal is the "*" doc_events hook below.
+	"ai_call_center.automation_guard.flag_automation_rows",
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
@@ -275,6 +276,13 @@ permission_query_conditions = {
 # following the Contact (SEC-02f, docs/12 §1.9) are all implemented.
 # ---------------------------------------------------------------------------------------
 doc_events = {
+	# I6b (council D5): refuse a write made by an Automation Flow run or an Auto Repeat to an ACC protected or audited
+	# doctype, or as an AI principal. Returns at once for every other write (no origin marker).
+	"*": {
+		"before_insert": "ai_call_center.automation_guard.guard_automation_write",
+		"validate": "ai_call_center.automation_guard.guard_automation_write",
+		"on_trash": "ai_call_center.automation_guard.guard_automation_write",
+	},
 	# AUTO-02 event identity (docs/12 §4.1, OC-12): event rows in the same transaction as the change.
 	"AI Operation": {"on_update": "ai_call_center.events.on_operation_update"},
 	# HD Ticket: AUTO-02 ticket.resolved (on_update) + KB-TKT ticket_guard (OC-7, OC-10, K3). ONE key: a
