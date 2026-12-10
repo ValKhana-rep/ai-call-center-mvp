@@ -83,6 +83,10 @@ def test_an_unmasked_datetime_would_have_been_destroyed_without_the_exemption() 
         "2026-12-10 10:04:05.1234567",  # seven fractional digits
         "2026-12-10 10:04",
         "２０２６-12-10 10:04:05",  # noqa: RUF001  (fullwidth digits)
+        "0876-55-50 19:90:00",  # the shape, not a calendar date or a time (N-1)
+        "2026-02-30 10:04:05",
+        "2026-12-10 24:00:00",
+        "0000-12-10 10:04:05",
         "876 555 0199",
         "jo@mail-leak.test",
         "not a date",

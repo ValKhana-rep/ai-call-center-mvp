@@ -10,6 +10,7 @@ Every case is a synthetic contact value (``+1 876 555 01xx``, ``@mail-leak.test`
 from __future__ import annotations
 
 import json
+import random
 import re
 import sys
 from pathlib import Path
@@ -132,8 +133,20 @@ def test_ordinary_text_is_left_alone(text: str) -> None:
 
 
 def test_a_real_date_is_kept_and_a_phone_beside_it_is_masked() -> None:
-    assert strict("on 2026-12-01/876/555/0199") == "on 2026-12-01/[redacted:phone]"
-    assert strict("2026-12-01_876_555_0199 ok") == "2026-12-01_[redacted:phone] ok"
+    assert strict("on 2026-12-01 call 876 555 0199") == f"on 2026-12-01 call {PHONE}"
+    assert strict("2026-12-01, then 876/555/0199") == f"2026-12-01, then {PHONE}"
+
+
+def test_a_date_joined_to_a_number_by_a_slash_or_underscore_is_masked_with_it() -> None:
+    # Since PR #61 LEAK-01 masks the date when a short digit run touches it (``01/876``). The strict
+    # masker used to keep the date there (it ran LEAK-01 on its own output); it now masks the union
+    # with LEAK-01 (Opus review of PR #55, F-3).
+    for text, expected in (
+        ("on 2026-12-01/876/555/0199", f"on {PHONE}"),
+        ("2026-12-01_876_555_0199 ok", f"{PHONE} ok"),
+    ):
+        assert call_redaction.redact_contact(text)[0] == expected
+        assert strict(text) == expected
 
 
 def test_a_date_glued_to_a_phone_by_a_separator_is_not_a_delimiter() -> None:
@@ -153,12 +166,33 @@ def test_strict_counts_each_replacement() -> None:
     )
 
 
+_PLACEHOLDER = re.compile(r"\[redacted:\w+\]")
+
+
+def _units_left(masked: str) -> int:
+    """Digits and digit words that survive outside a placeholder."""
+    return len(call_redaction._UNIT.findall(_PLACEHOLDER.sub("#", masked)))
+
+
+def _leak01_on_the_original(text: str) -> str:
+    """LEAK-01 on the original text (normalised like the strict masker), not on its output."""
+    return str(call_redaction.redact_contact(call_redaction._without_format_characters(text))[0])
+
+
 def test_the_strict_masker_is_never_weaker_than_leak01() -> None:
-    # PR #61 widened LEAK-01 (slash, comma and underscore now join digit runs; digit words count).
-    # ``redact_contact_strict`` runs its own separators first, then ``redact_contact``, so nothing
-    # LEAK-01 would mask is left in the strict output.
+    # Opus review of PR #55 (F-3): the strict placeholder stops LEAK-01 joining digit words and
+    # digits, so running LEAK-01 on the strict output left ``eight seven six`` of a number LEAK-01
+    # masks whole. The strict masker now masks the union of both maskers' spans, computed on the
+    # original text. The property: no digit or digit word that LEAK-01 masks in the original text
+    # survives in the strict output.
     assert call_redaction.redact_contact("876 555 0199") == (PHONE, 1)
+    assert strict("my number is eight seven six 555 0199") == f"my number is {PHONE}"
+    assert strict("+1 eight seven six 555 0199") == PHONE
+    assert strict("876|555 0199") == PHONE  # the opposite case: strict-only fragments
     samples = [
+        "my number is eight seven six 555 0199",
+        "+1 eight seven six 555 0199",
+        "876|555 0199",
         "876/555/0199",
         "876 555 0199",
         "eight seven six five five five zero one nine nine",
@@ -167,11 +201,28 @@ def test_the_strict_masker_is_never_weaker_than_leak01() -> None:
         "+44 7911 1234\n56",
         "jo@localhost and jo@mail-leak.test",
         "876_555_0199, call me",
+        "1234567 5 5-six\n )-/-123456",  # an earlier strict version masked the tail by accident
     ]
     for sample in samples:
         masked, _count = call_redaction.redact_contact_strict(sample)
-        assert call_redaction.redact_contact(masked) == (masked, 0), sample
         assert masked != sample, sample
+        assert call_redaction.redact_contact(masked) == (masked, 0), sample
+        assert _units_left(masked) <= _units_left(_leak01_on_the_original(sample)), (sample, masked)
+
+
+def test_the_strict_masker_never_leaves_what_leak01_masks_on_random_text() -> None:
+    rng = random.Random(55)  # noqa: S311 (a seeded test generator, not a secret)
+    atoms = [
+        *("eight", "seven", "six", "one", "zero", "5", "55", "555", "0199", "876", "+1"),
+        *("2026-12-01", "2026-02-30", "jo@mail-leak.test", "9", "12", "123456", "1234567"),
+        *("hello", "\u200b", "\uff15\uff15"),
+    ]
+    gaps = ["", " ", " ", "-", "/", "\n", ".", "(", ")", "_", "|"]
+    for _ in range(4000):
+        sample = "".join(rng.choice(atoms) + rng.choice(gaps) for _ in range(rng.randint(1, 12)))
+        masked = strict(sample)
+        assert _units_left(masked) <= _units_left(_leak01_on_the_original(sample)), (sample, masked)
+        assert strict(masked) == masked, sample  # idempotent
 
 
 # --- structured masking: JSON tool results ---

@@ -24,6 +24,7 @@ Pure: no ``frappe`` import, so the root suite runs it. ``flow_guard.mask_callbac
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 from typing import Any
@@ -49,6 +50,18 @@ _SAFE_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _SAFE_CORRELATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,127}")
 
 
+def _is_exact_datetime(item: Any) -> bool:
+	"""``item`` is a datetime as Frappe stores it: the exact shape, and a real calendar date and time (so ``0876-55-50 19:90:00``,
+	which has the shape, is not a datetime and is not kept: Opus review of PR #55, N-1)."""
+	if not isinstance(item, str) or not _EXACT_DATETIME.fullmatch(item):
+		return False
+	try:
+		datetime.datetime.strptime(item[:19], "%Y-%m-%d %H:%M:%S")  # noqa: DTZ007 (a check of the form, no time zone)
+	except ValueError:
+		return False
+	return True
+
+
 def _keyed_value(key: Any, item: Any) -> tuple[Any, int]:
 	"""The masked value under one dict key, with the key rules applied: ``subject`` and the datetime keys."""
 	if key == SUBJECT_KEY:
@@ -56,7 +69,7 @@ def _keyed_value(key: Any, item: Any) -> tuple[Any, int]:
 	if key in VERSION_KEYS:
 		if item is None:
 			return None, 0  # nothing to leak: an absent version stays absent
-		if isinstance(item, str) and _EXACT_DATETIME.fullmatch(item):
+		if _is_exact_datetime(item):
 			return item, 0
 		return WITHHELD, 1  # a malformed value (any type) is replaced whole, never partly masked
 	return mask_value(item)

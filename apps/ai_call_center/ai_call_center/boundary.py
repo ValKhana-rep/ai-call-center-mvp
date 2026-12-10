@@ -1362,8 +1362,6 @@ def after_request(response: Any = None, request: Any = None) -> None:
 
 		flow_guard.mask_callback_response(response)  # I10 / G-49: Flow tool results leave with contacts masked
 		nod_mcp.shape_tools_list(response)  # a gated principal's tools/list: call_method alone (council 2026-12-08)
-		from ai_call_center import flow_guard
-
 		flow_guard.audit_report_read(response)  # I2b: one names-only success row for a report served to Flow
 		_after_request(response, request)
 	except Exception as exc:

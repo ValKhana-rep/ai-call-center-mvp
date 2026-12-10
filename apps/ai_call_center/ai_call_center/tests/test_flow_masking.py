@@ -201,6 +201,22 @@ class TestB2CodeOnlyErrors(FrappeTestCase):
 		response = Response(self.leaky(), status=403, mimetype="application/json")
 		self.assert_code_only(response, self.request(error), "tool_error")
 
+	def test_viii_a_failure_while_classifying_or_building_the_error_never_lets_the_body_leave(self) -> None:
+		# MSK-11 at the hook (Opus review of PR #55, N-4): the body is replaced whatever step raises.
+		plain = json.dumps({"message": {"content": self.CANARIES[0], "ok": True}})
+		cases = (
+			(patch.object(flow_guard, "_callback_error_code", side_effect=RuntimeError("boom")), self.leaky(), 500),
+			(patch.object(boundary, "_correlation_id", side_effect=RuntimeError("boom")), self.leaky(), 500),
+			(patch.object(flow_mask, "mask_callback_body", side_effect=RuntimeError("boom")), plain, 200),
+		)
+		for patched, body, status in cases:
+			response = Response(body, status=status, mimetype="application/json")
+			with flow_origin(), patch.object(boundary, "current_request", return_value=None), patched:
+				flow_guard.mask_callback_response(response)
+			self.assertEqual(response.get_data(), flow_mask.FAILED_BODY)
+			for canary in self.CANARIES:
+				self.assertNotIn(canary, response.get_data().decode())
+
 	def test_a_native_error_is_not_touched(self) -> None:
 		body = self.leaky()
 		response = Response(body, status=500, mimetype="application/json")
@@ -232,7 +248,6 @@ class TestI10FlowRateLimit(_Audited):
 		patches = [
 			patch.object(flow_guard, "_session", side_effect=lambda _sid: (self.owner, self.source, AGENT)),
 			patch.object(frappe, "get_roles", side_effect=lambda _user=None: [MANAGER]),
-			patch.object(frappe, "set_user"),
 			patch.object(flow_guard, "admission_refusal", return_value=None),
 			patch.object(flow_guard, "_agent_tool_rows", return_value=GENUINE_TOOLS),
 		]
@@ -378,10 +393,23 @@ class TestI10FlowRateLimit(_Audited):
 	def test_the_previous_user_is_restored_after_the_count(self) -> None:
 		owner = self.new_owner()
 		previous = f"prev-{unique('rl')}@example.test"
-		with patch.object(frappe, "session", SimpleNamespace(user=previous)):
+		seen: list[str] = []
+		session = SimpleNamespace(user=previous)
+		with (
+			patch.object(frappe, "session", session),
+			patch.object(
+				flow_guard, "_count_flow_tool_run", side_effect=lambda: seen.append(session.user)
+			),
+		):
 			self.assertTrue(flow_guard._within_flow_rate_limit(owner))
-			calls = [call.args[0] for call in frappe.set_user.call_args_list]  # type: ignore[attr-defined]
-		self.assertEqual(calls[-2:], [owner, previous])
+		self.assertEqual(seen, [owner])  # the counter sees the owner
+		self.assertEqual(session.user, previous)  # and the user is back, also when the budget is spent
+		with (
+			patch.object(frappe, "session", session),
+			patch.object(flow_guard, "_count_flow_tool_run", side_effect=frappe.RateLimitExceededError),
+		):
+			self.assertFalse(flow_guard._within_flow_rate_limit(owner))
+		self.assertEqual(session.user, previous)
 
 	def test_the_default_budget_is_conservative_and_site_config_overrides_it(self) -> None:
 		with patch.dict(frappe.conf):
@@ -390,3 +418,70 @@ class TestI10FlowRateLimit(_Audited):
 			self.assertEqual(flow_guard.DEFAULT_FLOW_RATE_LIMIT, 30)
 			frappe.conf["ai_call_center_flow_rate_limit"] = 7
 			self.assertEqual(flow_guard.flow_rate_limit(), 7)
+
+
+class TestTheRateCountKeepsTheRequest(_Audited):
+	"""Opus review of PR #55, F-2. The gate runs as an auth hook, before Frappe's handler. ``frappe.set_user`` (Frappe 16.65)
+	replaces ``frappe.local.form_dict`` with an empty dict and resets ``session.sid``, so a count made through it left Flow's
+	``callback()`` with no arguments and lost the report clamp and the live-only flag. Nothing here patches ``set_user`` or the
+	counter: the real native rate limiter counts, for a fresh owner."""
+
+	def setUp(self) -> None:
+		super().setUp()
+		self.owner = f"flow-{unique('keep')}@example.test"
+		patches = [
+			patch.object(flow_guard, "_session", side_effect=lambda _sid: (self.owner, "Manual", AGENT)),
+			patch.object(frappe, "get_roles", side_effect=lambda _user=None: [MANAGER]),
+			patch.object(flow_guard, "admission_refusal", return_value=None),
+			patch.object(flow_guard, "_agent_tool_rows", return_value=GENUINE_TOOLS),
+		]
+		for item in patches:
+			item.start()
+			self.addCleanup(item.stop)
+		mask_available(self)
+		self.addCleanup(setattr, frappe.local, "flow_report_read", None)
+
+	def form(self, tool: str, args: dict) -> dict:
+		return {"callback_type": "tool", "session_id": "FS-TEST", "tool": tool, "args": args}
+
+	def test_the_count_leaves_the_form_the_session_and_the_gates_own_changes_alone(self) -> None:
+		report = {"report_name": "AI Team Queue", "filters": {}}
+		for form, check in (
+			(
+				self.form("call_api", {"method": "frappe.desk.query_report.run", "args": dict(report)}),
+				lambda args: self.assertIs(args["args"]["ignore_prepared_report"], True),  # the live-only flag
+			),
+			(
+				self.form("run_report", {**report, "limit": 100000}),
+				lambda args: self.assertEqual(args["limit"], flow_guard.FLOW_REPORT_MAX_LIMIT),  # the clamp
+			),
+		):
+			with flow_origin(form), patch.object(frappe, "set_user", wraps=frappe.set_user) as set_user:
+				form_dict, user, sid = frappe.local.form_dict, frappe.session.user, frappe.local.session.sid
+				flow_guard.gate()
+				set_user.assert_not_called()
+				self.assertIs(frappe.local.form_dict, form_dict)  # the same dict, not an empty one
+				self.assertEqual(frappe.local.form_dict["callback_type"], "tool")
+				self.assertEqual(frappe.local.form_dict["session_id"], "FS-TEST")
+				self.assertEqual(frappe.local.form_dict["tool"], form["tool"])
+				check(frappe.local.form_dict["args"])  # what Flow will dispatch
+				self.assertEqual(frappe.session.user, user)
+				self.assertEqual(frappe.local.session.sid, sid)
+
+	def test_the_real_counter_counts_and_the_state_survives_the_refusal_too(self) -> None:
+		args = {"report_name": "AI Team Queue"}
+		with (
+			patch.dict(frappe.conf, {"ai_call_center_flow_rate_limit": 2}),
+			flow_origin(self.form("run_report", args)),
+			patch.object(frappe, "set_user", wraps=frappe.set_user) as set_user,
+		):
+			form_dict, user, sid = frappe.local.form_dict, frappe.session.user, frappe.local.session.sid
+			flow_guard.gate()
+			flow_guard.gate()
+			with self.assertRaises(flow_guard.FlowRateLimited):  # the real limiter: the third callback is refused
+				flow_guard.gate()
+			set_user.assert_not_called()
+			self.assertIs(frappe.local.form_dict, form_dict)
+			self.assertEqual(frappe.local.form_dict["args"], args)
+			self.assertEqual(frappe.session.user, user)
+			self.assertEqual(frappe.local.session.sid, sid)

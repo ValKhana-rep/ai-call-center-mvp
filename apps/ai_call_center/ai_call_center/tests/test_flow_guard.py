@@ -139,11 +139,24 @@ def pilot_allowed(
 		test.addCleanup(conf.stop)
 
 
+TEST_FLOW_RATE_BUDGET = 100_000  # callbacks per window: a budget no gate test comes near (see ``_Audited``)
+
+
 class _Audited(BoundaryTestCase):
-	"""Audit writes are captured instead of written, so refusals can be asserted without a committed row."""
+	"""Audit writes are captured instead of written, so refusals can be asserted without a committed row.
+
+	Test isolation for the Flow rate limit (PR #55, M-3): the budget is Frappe's native counter in the site cache, keyed by user
+	and window (60 s), and it outlives a test. Since M-3 every callback of an ACC principal is a charge, refused ones and
+	``confirm`` included, and these tests send hundreds of callbacks as the one constant ``OWNER`` within a minute, so the real
+	budget (30) is spent by the earlier tests and a later one meets ``FlowRateLimited``. The limiter itself stays on and the
+	product budget is untouched: each test only runs with a site-config budget (``ai_call_center_flow_rate_limit``) it cannot
+	reach. The tests that exercise the budget (``TestI10FlowRateLimit``) set their own value and use a fresh owner each."""
 
 	def setUp(self) -> None:
 		super().setUp()
+		budget = patch.dict(frappe.conf, {"ai_call_center_flow_rate_limit": TEST_FLOW_RATE_BUDGET})
+		budget.start()
+		self.addCleanup(budget.stop)
 		audit = patch.object(boundary, "log_action")
 		self.log_action = audit.start()
 		self.addCleanup(audit.stop)

@@ -909,16 +909,20 @@ def _count_flow_tool_run() -> None:
 
 def _within_flow_rate_limit(owner: str) -> bool:
 	"""Count one Flow tool callback against the owner's budget. False when the budget is spent. The counter is keyed by the
-	session user, and the gate runs before Flow sets the owner, so the owner is set for the count and the previous user is
-	restored. This is the only counter on the Flow route: nothing else charges the budget."""
-	previous = frappe.session.user
-	frappe.set_user(owner)  # nosemgrep: frappe-setuser
+	session user, and the gate runs before Flow sets the owner, so ``frappe.session.user`` is the owner for the count and the
+	previous user is restored. ``frappe.set_user`` is NOT used (Opus review of PR #55, F-2): in Frappe 16.65 it also replaces
+	``frappe.local.form_dict`` with an empty dict and resets ``session.sid`` and ``session.data``, and the gate runs before the
+	handler, so Flow's ``callback()`` would receive no arguments and the clamp and live-only changes of this gate would be
+	lost. Only the user name is changed, and only for the count. This is the only counter on the Flow route."""
+	session = frappe.session
+	previous = session.user
+	session.user = owner
 	try:
 		_count_flow_tool_run()
 	except frappe.RateLimitExceededError:
 		return False
 	finally:
-		frappe.set_user(previous)  # nosemgrep: frappe-setuser
+		session.user = previous
 	return True
 
 
@@ -949,18 +953,24 @@ def mask_callback_response(response: Any) -> None:
 	Never raises: a body that cannot be classified or masked is replaced by a fixed error body (``flow_mask.FAILED_BODY``)."""
 	if response is None or not _flow_callback_request():
 		return
-	body = response.get_data()
 	try:
-		parsed = json.loads(body or b"null")
+		body = response.get_data()
+		try:
+			parsed = json.loads(body or b"null")
+		except Exception:
+			parsed = None  # not JSON: the masker below fails closed on it
+		code = _callback_error_code(response, parsed)
+		if code is not None:
+			correlation_id = getattr(boundary.current_request(), "correlation_id", None) or boundary._correlation_id()
+			response.set_data(flow_mask.error_body(code, correlation_id))
+			return
+		masked, _count = flow_mask.mask_callback_body(body)
+		response.set_data(masked)
 	except Exception:
-		parsed = None  # not JSON: the masker below fails closed on it
-	code = _callback_error_code(response, parsed)
-	if code is not None:
-		correlation_id = getattr(boundary.current_request(), "correlation_id", None) or boundary._correlation_id()
-		response.set_data(flow_mask.error_body(code, correlation_id))
-		return
-	masked, _count = flow_mask.mask_callback_body(body)
-	response.set_data(masked)
+		# MSK-11 at the hook (Opus review of PR #55, N-4): whatever fails above (reading the body, classifying it, the
+		# correlation id), a Flow body never leaves as it was. ``set_data`` is the last resort; if it fails too, the
+		# exception reaches ``boundary.after_request``, which logs type and frames only.
+		response.set_data(flow_mask.FAILED_BODY)
 
 
 def _report_read_intent(owner: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -996,7 +1006,7 @@ def _refuse_tool(
 	owner: str | None,
 	tool: Any,
 	method: Any,
-	error: type[boundary.Forbidden] = FlowToolRefused,
+	error: type[boundary.BoundaryError] = FlowToolRefused,
 ) -> None:
 	"""Audit the refusal in its own transaction (the request is failing), then refuse. Names only, never arguments.
 	The tool label is recorded only when it is one of Flow's own built-in names, the method only when it is an ACC
@@ -1013,7 +1023,7 @@ def _refuse_tool(
 
 
 def _refuse(
-	error: type[boundary.Forbidden],
+	error: type[boundary.BoundaryError],
 	action: str,
 	*,
 	actor: str,

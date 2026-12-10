@@ -28,6 +28,7 @@ section at the end of this module.
 
 from __future__ import annotations
 
+import bisect
 import datetime
 import re
 import unicodedata
@@ -291,8 +292,8 @@ def _joins_short_run(text: str, date: re.Match[str], lower: int, upper: int) -> 
 	return _touches_right(text, date, upper) or _touches_left(text, date, lower)
 
 
-def _mask_runs(segment: str) -> tuple[str, int]:
-	"""Mask every run, or group of joined runs, of 7+ units in text that holds no date. No exemptions: fail closed.
+def _run_spans(segment: str) -> list[tuple[int, int]]:
+	"""The spans of every run, or group of joined runs, of 7+ units in text that holds no date. No exemptions: fail closed.
 
 	Runs apart by a gap that holds whitespace, ``/``, ``,`` or ``_`` are one number when each holds 2-9 units or is a
 	digit word, or when one lone digit sits between two such runs (``876/5/550142``); a 10+ unit run joins nothing,
@@ -321,29 +322,29 @@ def _mask_runs(segment: str) -> tuple[str, int]:
 				continue
 		groups.append([start, end, units])
 		state = kind
-	out: list[str] = []
-	last_end = 0
-	count = 0
-	for start, end, units in groups:
-		if units >= PHONE_MIN_DIGITS:
-			out += [segment[last_end:start], _PHONE]
-			last_end = end
-			count += 1
-	out.append(segment[last_end:])
-	return "".join(out), count
+	return [(start, end) for start, end, units in groups if units >= PHONE_MIN_DIGITS]
 
 
-def redact_contact(text: str) -> tuple[str, int]:
-	"""Return ``(text with phone numbers and e-mail addresses masked, number of replacements)``.
-
-	E-mail addresses go first (whole address). Then real standalone ISO calendar dates (unless a short digit run touches
-	them) are set aside as delimiters and every run of 7+ digit units between them is masked (no upper bound)."""
-	total = 0
-	for kind, pattern in CONTACT_RULES:
-		text, count = pattern.subn(PLACEHOLDER.format(kind=kind), text)
-		total += count
+def _replace_spans(text: str, spans: list[tuple[int, int]]) -> str:
+	"""``text`` with each span (sorted, not overlapping) replaced by the phone placeholder."""
 	out: list[str] = []
 	last = 0
+	for start, end in spans:
+		out += [text[last:start], _PHONE]
+		last = end
+	out.append(text[last:])
+	return "".join(out)
+
+
+def _mask_runs(segment: str) -> tuple[str, int]:
+	"""Mask every run, or group of joined runs, of 7+ units in text that holds no date (see :func:`_run_spans`)."""
+	spans = _run_spans(segment)
+	return _replace_spans(segment, spans), len(spans)
+
+
+def _leak01_phone_spans(text: str) -> list[tuple[int, int]]:
+	"""The spans LEAK-01 masks as phone numbers in ``text`` (e-mail addresses already masked): every run of 7+ units
+	between the real standalone ISO dates that no short digit run touches, which are delimiters."""
 	dates = [date for date in _DATE.finditer(text) if _real_date(date)]
 	delimiters = [
 		date
@@ -355,14 +356,26 @@ def redact_contact(text: str) -> tuple[str, int]:
 			dates[index + 1].start() if index + 1 < len(dates) else len(text),
 		)
 	]
+	spans: list[tuple[int, int]] = []
+	last = 0
 	for date in delimiters:
-		segment, count = _mask_runs(text[last : date.start()])
-		out += [segment, date.group(0)]
-		total += count
+		spans += [(last + start, last + end) for start, end in _run_spans(text[last : date.start()])]
 		last = date.end()
-	segment, count = _mask_runs(text[last:])
-	out.append(segment)
-	return "".join(out), total + count
+	spans += [(last + start, last + end) for start, end in _run_spans(text[last:])]
+	return spans
+
+
+def redact_contact(text: str) -> tuple[str, int]:
+	"""Return ``(text with phone numbers and e-mail addresses masked, number of replacements)``.
+
+	E-mail addresses go first (whole address). Then real standalone ISO calendar dates (unless a short digit run touches
+	them) are set aside as delimiters and every run of 7+ digit units between them is masked (no upper bound)."""
+	total = 0
+	for kind, pattern in CONTACT_RULES:
+		text, count = pattern.subn(PLACEHOLDER.format(kind=kind), text)
+		total += count
+	spans = _leak01_phone_spans(text)
+	return _replace_spans(text, spans), total + len(spans)
 
 
 # --- L-MASK-1: strict contact masking for Frappe Flow tool results (I10, docs/12 Flow controls, G-49/R16) ---------
@@ -380,8 +393,9 @@ def redact_contact(text: str) -> tuple[str, int]:
 #
 # Fails closed in the same direction: a ticket list such as ``0032, 0033`` also joins (8 digits) and is masked.
 # Dates (standalone real calendar dates are delimiters) and the 7-digit floor are as in the first LEAK-01 masker; the
-# e-mail matcher is :data:`_EMAIL`. After that pass :func:`redact_contact` runs on what is left, so everything LEAK-01
-# masks (digit words, a date that a short run touches) is masked here too: this masker is never weaker than it.
+# e-mail matcher is :data:`_EMAIL`. The strict spans and the spans LEAK-01 finds in the same text are masked together
+# (their union, :func:`redact_contact_strict`), so everything LEAK-01 masks (digit words, a date that a short run touches)
+# is masked here too: this masker is never weaker than it.
 
 _STRICT_SEP = r"(?:\s|[.()\[\]{}/,_:;|~*\u00b7\u2010-\u2015\u2212\ufe58\ufe63\uff0d-])"
 _RUN_STRICT = re.compile(rf"[+(\[{{]{{0,2}}\d(?:{_STRICT_SEP}*\d)*")
@@ -393,36 +407,81 @@ def _without_format_characters(text: str) -> str:
 	return unicodedata.normalize("NFKC", kept)
 
 
-def _mask_strict_runs(segment: str) -> tuple[str, int]:
-	"""Mask every digit run (strict separators) of 7+ digits in text that holds no date. No exemptions: fail closed."""
-	count = 0
+def _strict_run_spans(segment: str) -> list[tuple[int, int]]:
+	"""The spans of every digit run (strict separators) of 7+ digits in text that holds no date. No exemptions: fail
+	closed."""
+	return [
+		match.span()
+		for match in _RUN_STRICT.finditer(segment)
+		if len(re.findall(r"\d", match.group(0))) >= PHONE_MIN_DIGITS
+	]
 
-	def sub(match: re.Match[str]) -> str:
-		nonlocal count
-		if len(re.findall(r"\d", match.group(0))) >= PHONE_MIN_DIGITS:
-			count += 1
-			return _PHONE
-		return match.group(0)
 
-	return _RUN_STRICT.sub(sub, segment), count
+def _strict_phone_spans(text: str) -> list[tuple[int, int]]:
+	"""The spans the strict rules mask as phone numbers in ``text`` (e-mail addresses already masked): every strict run of
+	7+ digits between the real standalone ISO dates, which are delimiters."""
+	spans: list[tuple[int, int]] = []
+	last = 0
+	for date in filter(_real_date, _DATE.finditer(text)):
+		spans += [(last + start, last + end) for start, end in _strict_run_spans(text[last : date.start()])]
+		last = date.end()
+	spans += [(last + start, last + end) for start, end in _strict_run_spans(text[last:])]
+	return spans
+
+
+def _union(*groups: list[tuple[int, int]]) -> list[tuple[int, int]]:
+	"""The spans of every group merged: overlapping or touching spans become one."""
+	merged: list[tuple[int, int]] = []
+	for start, end in sorted(span for group in groups for span in group):
+		if merged and start <= merged[-1][1]:
+			merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+		else:
+			merged.append((start, end))
+	return merged
+
+
+def _spans_in_original(masked: list[tuple[int, int]], found: list[tuple[int, int]]) -> list[tuple[int, int]]:
+	"""Map spans found in a text that had ``masked`` (spans of the original, sorted, not overlapping) replaced by the phone
+	placeholder back to spans of the original text. A span that touches a placeholder takes in its whole original span."""
+	# pieces of the masked text: (start in masked text, start in original, end in original, is a placeholder)
+	pieces: list[tuple[int, int, int, bool]] = []
+	position = origin = 0
+	for start, end in masked:
+		if start > origin:
+			pieces.append((position, origin, start, False))
+			position += start - origin
+		pieces.append((position, start, end, True))
+		position += len(_PHONE)
+		origin = end
+	pieces.append((position, origin, origin + max((end for _, end in found), default=0) + 1, False))
+	starts = [piece[0] for piece in pieces]
+	out: list[tuple[int, int]] = []
+	for start, end in found:
+		first, last = pieces[bisect.bisect_right(starts, start) - 1], pieces[bisect.bisect_right(starts, end - 1) - 1]
+		low = first[1] if first[3] else first[1] + start - first[0]
+		high = last[2] if last[3] else last[1] + end - last[0]
+		out.append((low, high))
+	return out
 
 
 def redact_contact_strict(text: str) -> tuple[str, int]:
 	"""Return ``(text with phone numbers and e-mail addresses masked, number of replacements)`` under the strict
-	L-MASK-1 separator rules. The output is the normalised text with the masks applied (format characters removed)."""
+	L-MASK-1 separator rules. The output is the normalised text with the masks applied (format characters removed).
+
+	Never weaker than LEAK-01 (Opus review of PR #55, F-3). The text is normalised and its e-mail addresses are masked; then
+	the union is masked of (a) the strict spans, (b) the spans LEAK-01 finds in that same text, and (c) the spans LEAK-01 finds
+	once the strict spans are masked (mapped back to the text), which is what an earlier version of this function masked, so
+	nothing it masked is lost. Running LEAK-01 only on the strict output was not enough: the strict placeholder stops LEAK-01
+	joining digit words and digits, so ``eight seven six 555 0199`` kept its digit words. :func:`redact_contact` still runs on
+	the result, so anything it would still mask is masked."""
 	text = _without_format_characters(text)
 	total = 0
 	for kind, pattern in CONTACT_RULES:
 		text, count = pattern.subn(PLACEHOLDER.format(kind=kind), text)
 		total += count
-	out: list[str] = []
-	last = 0
-	for date in filter(_real_date, _DATE.finditer(text)):
-		segment, count = _mask_strict_runs(text[last : date.start()])
-		out += [segment, date.group(0)]
-		total += count
-		last = date.end()
-	segment, count = _mask_strict_runs(text[last:])
-	out.append(segment)
-	text, extra = redact_contact("".join(out))
-	return text, total + count + extra
+	strict = _strict_phone_spans(text)
+	after_strict = _spans_in_original(strict, _leak01_phone_spans(_replace_spans(text, strict)))
+	spans = _union(strict, _leak01_phone_spans(text), after_strict)
+	text = _replace_spans(text, spans)
+	text, extra = redact_contact(text)
+	return text, total + len(spans) + extra
