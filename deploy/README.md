@@ -223,3 +223,63 @@ A staff user whose credential revocation did not complete is a Guest on every re
 4. Confirm the marker is gone (step 1 returns no row) and that the audit row `staff_session_revocation` / `credentials_revoked` with `details.recovered` exists for the user.
 
 Do not delete the marker row by hand: it is the only record that the old credentials may still be live.
+
+## 10. Frappe v16.65 upgrade: approvals, QUERY and Automation (I6b)
+
+Owner decision D1 (council 2026-12-10): before the Frappe v16.65 migrate, outstanding AI approvals are expired.
+
+**Why.** Frappe v16.65 stores `sha256(sid)` where v16.56 stores the raw sid (`frappe/sessions.py:30, 286`, patch
+`v16_0/hash_session_ids`). An approval bound to the old session form no longer matches after migration, so it fails
+closed. The drain turns that into an explicit, audited expiry instead of a silent refusal.
+
+**What runs.**
+
+1. `before_migrate` (`hooks.py`) calls `ai_call_center.management.before_migrate_drain_approvals`, which expires every
+   `AI Management Proposal` in status `approved` (proposed rows are not touched). It runs before any patch.
+2. Bench-callable, for a manual run or to re-run after a failure:
+
+   ```
+   bench --site <site> execute ai_call_center.management.drain_outstanding_approvals
+   ```
+
+   It is idempotent and returns the drained names. Each expiry writes one `management.approval_drained` AI Action Log row.
+3. `after_migrate` (`automation_guard.flag_automation_rows`) FLAGS, and changes nothing. Each enabled core **Automation
+   Flow** or **Auto Repeat** that targets an ACC protected or audited doctype, or runs as (or is owned by) an AI role
+   holder, gets one `Error Log` entry and one `automation.row_flagged` AI Action Log row (names only). The row stays
+   enabled and unedited. At run time a write made by a flow run or an Auto Repeat to such a doctype, or as an AI
+   principal, is refused (`automation_guard.guard_automation_write`, a `doc_events` `"*"` hook) and audited as
+   `automation.write_refused`. Auto Repeats on ordinary doctypes are unaffected. Auto Repeat exists on v16.56.0 too, so
+   its rows are flagged there; Automation Flow is new in v16.65.
+
+**Order.** Enter maintenance mode, run the manual expiry from section 9 / decision 13, then migrate. The `before_migrate`
+drain is the backstop and finds nothing left to do:
+
+```
+bench --site <site> execute ai_call_center.management.expire_approved_before_migrate --kwargs "{'confirm': True}"
+bench --site <site> migrate
+```
+
+The drain commits once before it starts (Frappe runs `before_migrate` inside a transaction that already holds
+uncommitted Module Def inserts; a rollback there would discard them), then isolates each proposal in its own
+transaction.
+
+**Check after migrate.**
+
+```
+SELECT status, COUNT(*) FROM `tabAI Management Proposal` GROUP BY status;   -- no 'approved' rows
+SELECT action, reason, COUNT(*) FROM `tabAI Action Log` WHERE action IN ('management.proposal_lapsed', 'management.approval_drained') GROUP BY action, reason;   -- both names count: the manual expiry (expired_before_migrate) and the drain
+SELECT target_doctype, target_name, reason FROM `tabAI Action Log` WHERE action = 'automation.row_flagged';  -- review each; reconfigure or retire it
+```
+
+**Known limitation.** The Automation guard does not cover Notification "set property after alert" or Assignment Rule
+(System Manager surfaces outside the guard's scope).
+
+**Owner-visible effect.** An approver with an approval in flight at cut-over must propose the action again. Nothing is
+executed on the expired approval.
+
+**Rollback.** Rollback is a database restore with the matching image, files, config and encryption key (council D1,
+rehearsed on the OMEN). A restore returns proposals to their pre-drain state, which matches the old image's raw session binding.
+
+**Verification status.** The pure policy, binding and verb tests (`test_i6b_http_verbs`, `test_i6b_approval_drain`,
+`test_i6b_automation_policy`) run without a bench. The Frappe-site tests (`test_i6b_site_hardening`) need a bench and run
+in the hosted `frappe-tests` shards.

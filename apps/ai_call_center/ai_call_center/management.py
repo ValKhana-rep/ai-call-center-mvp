@@ -43,6 +43,13 @@ from frappe.utils import add_to_date, get_datetime, now_datetime, nowdate
 from frappe.utils.password import get_decrypted_password
 
 from ai_call_center import boundary, call_redaction, flow_guard, journal, nod_access, nod_mcp, staff_sessions, ticket_guard
+from ai_call_center.approval_drain import (
+	APPROVED_STATUS,
+	DRAIN_REASON,
+	EXPIRED_STATUS,
+	binding_matches,
+	drainable_approvals,
+)
 from ai_call_center.boundary import (
 	Conflict,
 	Forbidden,
@@ -344,7 +351,7 @@ def approver_session_alive(approver: str | None, bound_hash: str | None) -> bool
 		"SELECT sid FROM `tabSessions` WHERE user = %s AND lastupdate > %s",
 		(approver, get_expired_threshold()),
 	)
-	return any(_same(session_hash(stored), bound_hash) for (stored,) in rows)
+	return binding_matches(bound_hash, [stored for (stored,) in rows], session_hash)
 
 
 def bind_session_hash(sid: str) -> str:
@@ -1149,3 +1156,66 @@ def expire_approved_before_migrate(confirm: bool = False) -> dict[str, Any]:
 			)
 			result["failed"].append(name)
 	return result
+
+# --- I6b: approvals across the Frappe v16.65 session-ID hash migration (council D1, Sol) ---------------------
+
+
+def drain_outstanding_approvals() -> list[str]:
+	"""I6b: expire every outstanding ``approved`` proposal so no approval bound to a pre-migration session binding
+	survives the SID hash change. Bench-callable (``bench --site <site> execute
+	ai_call_center.management.drain_outstanding_approvals``) and run by the ``before_migrate`` hook. One locked
+	transaction per proposal, one ``management.approval_drained`` audit row each. Idempotent: a second run finds no
+	``approved`` rows. ``proposed`` rows (no approval yet) are not touched. Returns the drained names, sorted.
+
+	Runs against the pre-migrate schema: ``AI Action Log`` is written with the new code's meta, which is safe only
+	while that doctype is unchanged since the old release; a future column addition would make every drain row fail
+	into the fail-closed path (logged, row stays ``approved``)."""
+	# Commit once, never roll back the whole transaction, and do it BEFORE the candidate read. Frappe runs
+	# before_migrate inside ``@atomic pre_schema_updates``, after ``sync_module_defs`` has inserted Module Def rows (and
+	# others) it has not committed yet; a full ROLLBACK here would discard them and abort the migrate. ``@atomic``
+	# commits that work anyway, so committing it first changes nothing. The commit also ends the REPEATABLE READ
+	# snapshot the pre-schema work opened: without it the candidate read sees only approvals committed before that
+	# snapshot and misses one a live web worker committed since (it would survive the drain until a second run). After
+	# this the per-row rollbacks can only undo that row's own uncommitted writes (one failing proposal never undoes
+	# another's expiry).
+	frappe.db.commit()
+	if not frappe.db.exists("DocType", PROPOSAL):
+		return []
+	candidates = drainable_approvals(
+		frappe.get_all(PROPOSAL, filters={"status": APPROVED_STATUS}, fields=["name", "status"])
+	)
+	drained: list[str] = []
+	for name in candidates:
+		try:
+			row = _lock_proposal(name)
+			if row is None or row.status != APPROVED_STATUS:
+				frappe.db.rollback()  # changed or consumed since the read: nothing to expire
+				continue
+			# A targeted column write, not a full save: this runs before migrate, so the document's new meta may
+			# name columns the current schema does not have yet.
+			frappe.db.set_value(PROPOSAL, name, {"status": EXPIRED_STATUS}, update_modified=False)
+			boundary.log_action(
+				action="management.approval_drained",
+				result_code=EXPIRED_STATUS,
+				outcome="success",
+				reason=DRAIN_REASON,
+				target_doctype=PROPOSAL,
+				target_name=name,
+				details={"approved_by": row.approved_by},
+			)
+			frappe.db.commit()
+			drained.append(name)
+		except Exception as exc:
+			frappe.db.rollback()
+			frappe.logger("ai_call_center.management", allow_site=True).error(
+				f"approval drain failed\n{boundary.sanitized_traceback(exc)}"
+			)
+	return sorted(drained)
+
+
+def before_migrate_drain_approvals() -> None:
+	"""``before_migrate`` hook: the drain runs before any schema or patch change, so an approval issued on the old
+	binding is gone before the new session hash exists. A proposal whose per-row expiry fails (logged) stays
+	``approved``: across a session-hash change its binding no longer matches and ``approver_session_alive`` refuses it;
+	otherwise its 5-minute TTL governs. A failure to read the proposal table at all stops the migrate."""
+	drain_outstanding_approvals()
