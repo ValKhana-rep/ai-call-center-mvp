@@ -223,3 +223,44 @@ A staff user whose credential revocation did not complete is a Guest on every re
 4. Confirm the marker is gone (step 1 returns no row) and that the audit row `staff_session_revocation` / `credentials_revoked` with `details.recovered` exists for the user.
 
 Do not delete the marker row by hand: it is the only record that the old credentials may still be live.
+
+## 10. Frappe v16.65 upgrade: approvals, QUERY and Automation (I6b)
+
+Owner decision D1 (council 2026-12-10): before the Frappe v16.65 migrate, outstanding AI approvals are expired.
+
+**Why.** Frappe v16.65 stores `sha256(sid)` where v16.56 stores the raw sid (`frappe/sessions.py:30, 286`, patch
+`v16_0/hash_session_ids`). An approval bound to the old session form no longer matches after migration, so it fails
+closed. The drain turns that into an explicit, audited expiry instead of a silent refusal.
+
+**What runs.**
+
+1. `before_migrate` (`hooks.py`) calls `ai_call_center.management.before_migrate_drain_approvals`, which expires every
+   `AI Management Proposal` in status `approved` (proposed rows are not touched). It runs before any patch.
+2. Bench-callable, for a manual run or to re-run after a failure:
+
+   ```
+   bench --site <site> execute ai_call_center.management.drain_outstanding_approvals
+   ```
+
+   It is idempotent and returns the drained names. Each expiry writes one `management.approval_drained` AI Action Log row.
+3. `after_migrate` (`automation_guard.disable_flows_on_acc_doctypes`) disables any enabled core **Automation Flow** that
+   targets an ACC protected or audited doctype, or runs as an AI role holder. The disabled flow gets
+   `disabled_reason = "ai_call_center: <rule>"` and an `automation.flow_disabled` audit row. There is no Automation
+   Flow DocType on v16.56.0, so the step does nothing there.
+
+**Check after migrate.**
+
+```
+SELECT status, COUNT(*) FROM `tabAI Management Proposal` GROUP BY status;   -- no 'approved' rows
+SELECT name, document_type FROM `tabAutomation Flow` WHERE enabled = 1 AND document_type IN ('HD Ticket', 'AI Action Log');  -- none
+```
+
+**Owner-visible effect.** An approver with an approval in flight at cut-over must propose the action again. Nothing is
+executed on the expired approval.
+
+**Rollback.** Rollback is a database restore with the matching image, files, config and encryption key (council D1,
+rehearsed on the OMEN). A restore returns proposals to their pre-drain state, which matches the old image's raw session binding.
+
+**Verification status.** The pure policy, binding and verb tests (`test_i6b_http_verbs`, `test_i6b_approval_drain`,
+`test_i6b_automation_policy`) run without a bench. The Frappe-site tests (`test_i6b_site_hardening`) need a bench and run
+in the hosted `frappe-tests` shards.

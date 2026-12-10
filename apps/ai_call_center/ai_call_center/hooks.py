@@ -30,6 +30,11 @@ after_install = [
 	"ai_call_center.booking_guard.apply_blind_share_cleanup",
 	"ai_call_center.booking_guard.apply_agent_follow_cleanup",
 ]
+# I6b (council D1): expire outstanding approvals before any schema or patch change, so none bound to the old session
+# binding survives the Frappe v16.65 SID hash migration. Runs before the patches, so the drain sees the old schema.
+before_migrate = [
+	"ai_call_center.management.before_migrate_drain_approvals",
+]
 after_migrate = [
 	"ai_call_center.seeding.seed",
 	"ai_call_center.booking_setup.setup",
@@ -40,6 +45,8 @@ after_migrate = [
 	"ai_call_center.booking_guard.apply_agent_follow_cleanup",
 	# I2b C11-C13 (docs/12 §2.7): flags the Flow Triggers, Public Flow Agents and Flow User holders. Flags, never changes.
 	"ai_call_center.flow_guard.assert_flow_controls",
+	# I6b (council D5): disable enabled core Automation flows that target ACC protected doctypes or run as an AI user.
+	"ai_call_center.automation_guard.disable_flows_on_acc_doctypes",
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
