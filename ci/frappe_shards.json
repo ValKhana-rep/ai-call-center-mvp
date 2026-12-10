@@ -83,6 +83,10 @@
       "tests": 34,
       "seconds": 62.4
     },
+    "ai_call_center.tests.test_handoff_join_widget": {
+      "tests": 14,
+      "seconds": 30.0
+    },
     "ai_call_center.tests.test_i6_upstream_165_surfaces": {
       "tests": 7,
       "seconds": 25.0
