@@ -21,14 +21,14 @@ APPS = REPO / "apps" / "ai_call_center"
 if str(APPS) not in sys.path:
     sys.path.insert(0, str(APPS))
 
-from ai_call_center import call_redaction, flow_mask  # noqa: E402
+from ai_call_center import call_redaction, flow_mask  # type: ignore[import-not-found]  # noqa: E402
 
 PHONE = "[redacted:phone]"
 EMAIL = "[redacted:email]"
 
 
 def strict(text: str) -> str:
-    return call_redaction.redact_contact_strict(text)[0]
+    return str(call_redaction.redact_contact_strict(text)[0])
 
 
 # --- the L-MASK-1 residual separators and adversarial formats ---
