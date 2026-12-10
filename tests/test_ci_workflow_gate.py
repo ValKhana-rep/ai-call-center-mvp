@@ -604,18 +604,18 @@ def _block_lines(job: Job, key: str) -> list[str]:
     return [line for line in nested if line]
 
 
-def test_frappe_tests_is_exactly_four_isolated_shards() -> None:
+def test_frappe_tests_is_exactly_six_isolated_shards() -> None:
     jobs = _jobs(CI_YML)
     frappe = jobs["frappe-tests"]
     # One matrix leg per shard, every leg reports, nothing added or removed by include/exclude.
     assert _block_lines(frappe, "strategy") == [
         "fail-fast: false",
         "matrix:",
-        "shard: [1, 2, 3, 4]",
+        "shard: [1, 2, 3, 4, 5, 6]",
     ]
     # The shard count the workflow runs is the shard count the partition was proven for.
     manifest = json.loads((REPO / "ci" / "frappe_shards.json").read_text(encoding="utf-8"))
-    assert manifest["shards"] == 4
+    assert manifest["shards"] == 6
     # Each leg is its own job on its own runner: it declares its own MariaDB and Redis services,
     # and builds its own bench and site (no artifacts, caches or sites shared between legs).
     assert "mariadb:" in _block_lines(frappe, "services")

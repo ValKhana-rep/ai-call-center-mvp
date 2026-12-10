@@ -1,7 +1,7 @@
 """``management.*``: Nod management proposal -> Desk approval -> single execution (NOD-02c, docs/12 §2).
 
 Thin boundary wrappers; the policy lives in :mod:`ai_call_center.management`. All three methods are
-keyed POST methods (``Idempotency-Key``). C′: ``request_action`` and ``execute_action`` are for the restricted
+keyed POST methods (``Idempotency-Key``). C': ``request_action`` and ``execute_action`` are for the restricted
 Nod requester ``AI Team Supervisor`` (own team); ``approve_action`` is for ``Agent Manager`` in a Desk session. ``Administrator`` is
 refused by the boundary, the machine principals (``AI Automation``, ``AI Receptionist``, ``AI Trusted
 Runtime``) by the boundary or, when they also hold the role, by :mod:`ai_call_center.management`.
