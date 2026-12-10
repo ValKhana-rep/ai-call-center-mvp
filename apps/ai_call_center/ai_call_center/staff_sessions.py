@@ -240,11 +240,19 @@ def enforce_pending() -> None:
 	cookie). A failed lookup raises, so the request is refused rather than passed."""
 	if not has_pending_revocation(frappe.session.user):
 		return
+	# A cookie session is resumed with its real session ID; API-key and OAuth authentication call
+	# ``frappe.set_user``, which sets ``frappe.session.sid`` to the user name (``frappe/__init__.py:381-391``,
+	# ``frappe/auth.py:694, 748-749``). Read it before the user is replaced. ``login_manager.resume`` is true
+	# for every non-login request, so it cannot tell the two apart (an API-key caller must stay
+	# ``unauthenticated``, docs/12 §1.2 step 3; only a presented login session is ``session_expired``).
+	user = frappe.session.user
+	sid = str(frappe.session.get("sid") or "")
+	cookie_session = bool(sid) and sid not in ("Guest", user)
 	form_dict = frappe.local.form_dict
 	frappe.set_user("Guest")  # resets the form dict, so restore the request's own parameters
 	frappe.local.form_dict = form_dict
 	login_manager = getattr(frappe.local, "login_manager", None)
-	if login_manager is not None and getattr(login_manager, "resume", False):
+	if cookie_session and login_manager is not None and getattr(login_manager, "resume", False):
 		frappe.local.response["session_expired"] = 1
 
 
