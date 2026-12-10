@@ -61,7 +61,7 @@ from frappe.model.document import Document
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cint, get_bench_path, now_datetime
 
-from ai_call_center import http_verbs
+from ai_call_center import flow_transport, http_verbs
 from ai_call_center.reexports import REEXPORTS
 
 APP_PREFIX = "ai_call_center."
@@ -149,6 +149,9 @@ NATIVE_AUDITED_METHODS: dict[str, tuple[str, str | None]] = {
 }
 TRANSPORT_FIELDS = frozenset({"cmd"})  # set by Frappe's v1 RPC handler itself
 UNRESOLVED_METHOD = "(unresolved)"  # recorded instead of a requested name that is not a published method
+# Keys of ``AIRequest.extra`` that belong to the Flow transport (T5 to T7) and never reach an audit row: the argument
+# fingerprint is derived from the arguments, and the two flags are request state (names only in the audit, AUD-01).
+FLOW_PRIVATE_EXTRA = frozenset({"args_fp", "dispatched", "completed"})
 
 
 # --- errors -------------------------------------------------------------------------------------
@@ -407,6 +410,13 @@ def method_label(method: str) -> str:
 
 def current_request() -> AIRequest | None:
 	return getattr(frappe.local, "ai_request", None)
+
+
+def flow_args_fp(args: dict[str, Any]) -> str:
+	"""The Flow argument fingerprint (FLOW-PARITY §1.2a, R3-1): the one definition behind T5 and T7. It excludes
+	``idempotency_key`` (bound separately) and the transport fields (:data:`TRANSPORT_FIELDS`). Raises on a value that is
+	not JSON-serialisable; the caller refuses the call."""
+	return flow_transport.flow_args_fp(args, TRANSPORT_FIELDS)
 
 
 def _has_request() -> bool:
@@ -959,6 +969,8 @@ def _authorized_request(spec: MethodSpec) -> AIRequest:
 	if _has_request():
 		req = current_request()
 		if req is not None and req.spec is spec:
+			if req.route == "flow":
+				_use_flow_authorization(req)
 			return req
 		# Reached through a route the boundary did not authorize (MCP tool call, server script,
 		# nested call, ...): refuse and let after_request write the durable audit row.
@@ -985,6 +997,42 @@ def _authorized_request(spec: MethodSpec) -> AIRequest:
 	_bind_session(req, spec)
 	req.spec = spec
 	return req
+
+
+def _use_flow_authorization(req: AIRequest) -> None:
+	"""T6 (FLOW-PARITY §1.2): a ``flow`` authorization (minted only by ``flow_guard.gate``, T5) is used once, by the
+	principal it was minted for. It must be authorized, ``frappe.session.user`` must equal the principal (Flow's
+	``tool_callback`` has set the session owner by the time the method runs), and it must not have been dispatched already.
+	Anything else is ``route_not_authorized``. The first use marks it dispatched (single use, SEC-25)."""
+	if not req.authorized or frappe.session.user != req.principal or req.extra.get("dispatched"):
+		req.error = RouteNotSupported("route_not_authorized")
+		raise req.error
+	req.extra["dispatched"] = True
+
+
+def _bind_flow_arguments(req: AIRequest, kwargs: dict[str, Any]) -> None:
+	"""T7 (FLOW-PARITY §1.2, §1.2a): on a ``flow`` request, in this order and before the query-string and field checks:
+	(1) pop ``idempotency_key``; (2) refuse unless it equals the key the gate validated (both None for an unkeyed row, and
+	for a keyed row the validated ``given`` must equal ``req.idempotency_key``); (3) refuse unless the fingerprint of the
+	remaining kwargs equals the gate's. Every refusal is ``route_not_authorized``, and the method body does not run."""
+	given = kwargs.pop("idempotency_key", None)
+	expected = req.idempotency_key
+	if expected is None:
+		bound = given is None
+	else:
+		from ai_call_center import journal
+
+		try:
+			bound = journal.validate_idempotency_key(given) == expected
+		except BoundaryError:
+			bound = False
+	if bound:
+		try:
+			bound = flow_args_fp(kwargs) == req.extra.get("args_fp")
+		except TypeError, ValueError, RecursionError:
+			bound = False
+	if not bound:
+		raise RouteNotSupported("route_not_authorized")
 
 
 def _bind_session(req: AIRequest, spec: MethodSpec) -> None:
@@ -1059,6 +1107,9 @@ def ai_method(
 					# Nod MCP (nod_mcp.gate): the key travels in call_method's arguments and is consumed here,
 					# before field validation; the journal reads it from the request (journal.idempotency_key_from_request).
 					kwargs.pop("idempotency_key", None)
+				elif req.route == "flow":
+					# Flow (T7): the authorized arguments are the arguments that run (FLOW-PARITY §1.2a).
+					_bind_flow_arguments(req, kwargs)
 				_refuse_query_string_fields(spec)
 				result = fn(**_validate_fields(kwargs, spec.fields))
 			except BoundaryError as error:
@@ -1068,6 +1119,10 @@ def ai_method(
 			except Exception as exc:
 				current = current_request()
 				if not _has_request() or current is None or getattr(exc, "http_status_code", 500) < 500:
+					if current is not None and current.route == "flow" and current.error is None:
+						# Flow (T7, B-2): main re-raises a framework 4xx without recording it. Record a signal with no
+						# message, so the callback response is replaced by the code-only error body.
+						current.error = BoundaryError("method_error")
 					raise  # framework 4xx keep their native mapping; in-process callers see the original
 				raise _unexpected_failure(current, exc) from None
 			try:
@@ -1077,6 +1132,10 @@ def ai_method(
 				if current is None:
 					raise  # in-process: _commit_inside_boundary never commits, nothing to envelope
 				raise _unexpected_failure(current, exc) from None
+			if req.route == "flow":
+				req.extra["completed"] = (
+					True  # T7: the body ran and its transaction committed (B-2 reads this)
+				)
 			if not isinstance(result, Outcome):
 				result = Outcome(status="ok", data=result or {})
 			if result.http_status != 200 and _has_request():
@@ -1369,7 +1428,7 @@ def after_request(response: Any = None, request: Any = None) -> None:
 		# leave a covered error response in Frappe's native (payload-describing) format.
 		frappe.logger("ai_call_center.boundary").error(f"after_request failed\n{sanitized_traceback(exc)}")
 		req = current_request()
-		if req is not None and req.route not in ("other", "mcp") and response is not None:
+		if req is not None and req.route not in ("other", "mcp", "flow") and response is not None:
 			if response.status_code >= 400:
 				_write_envelope(response, InternalError("after_request_failed"), req.correlation_id)
 
@@ -1396,6 +1455,14 @@ def _after_request(response: Any, request: Any) -> None:
 		# council S5/O-L1: the tool text may be raw framework or database exception text; the client gets only the
 		# compact ACC envelope (HTTP 200 and the JSON-RPC framing are kept).
 		_envelope_tool_result(response, req.error)
+	if (
+		req.route == "flow"
+		and req.error is None
+		and req.extra.get("dispatched")
+		and not req.extra.get("completed")
+	):
+		# Flow (T9, B-2): the method was dispatched and never completed, whatever HTTP status Flow answered with.
+		req.error = InternalError("flow_call_not_completed")
 	if response.status_code < 400 and req.error is None:
 		_audit_nod_read(req, response)  # X-08: a successful Nod read writes one row; a non-read success writes none
 		return
@@ -1404,7 +1471,8 @@ def _after_request(response: Any, request: Any) -> None:
 	error = req.error or _framework_error(response.status_code, req)
 	# MCP/JSON-RPC keeps its own protocol framing and status (a refused tool call is an HTTP 200 tool
 	# result, a pre-dispatch refusal a JSON-RPC error); the refusal is still audited below.
-	if req.route not in ("other", "mcp") and response.status_code >= 400:
+	# ``flow`` keeps the callback framing: ``flow_guard.mask_callback_response`` already built the one code-only error body (T9).
+	if req.route not in ("other", "mcp", "flow") and response.status_code >= 400:
 		_write_envelope(response, error, req.correlation_id)
 	if isinstance(error, RateLimited) or getattr(error, "throttle", False):
 		observe_throttle(req)
@@ -1413,7 +1481,7 @@ def _after_request(response: Any, request: Any) -> None:
 		"route": req.route,
 		"http_method": getattr(request, "method", None),
 		"http_status": error.http_status_code,
-		**req.extra,
+		**{k: v for k, v in req.extra.items() if k not in FLOW_PRIVATE_EXTRA},
 	}
 	if response.status_code != error.http_status_code:
 		details["transport_status"] = response.status_code

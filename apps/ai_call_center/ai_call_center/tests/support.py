@@ -151,6 +151,7 @@ def reset_ai_request_state() -> None:
 	by a later test as its own. Test bases call this in ``setUp`` and again as a cleanup."""
 	frappe.local.ai_request = None
 	frappe.local.ai_protected_denial = None
+	frappe.local.flow_correlation_id = None  # one Flow callback's id (flow_guard.gate resets it per request)
 
 
 class HttpTimeout(RuntimeError):

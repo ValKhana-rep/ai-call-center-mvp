@@ -6,17 +6,17 @@ pass. Each rule is enforced at the server, whatever the agent's configuration sa
 
 * **Ask only (C14).** Approval Mode lives on the Flow Session and defaults to Auto, so the gate refuses any pilot tool
   run whose session is not in Ask. Auto and Auto-approve never reach the pilot agent's tools.
-* **Fixed targets.** The pilot agent may call only the ACC report runner through ``call_api``, and only the ACC
-  reports in its own set through ``run_report`` or ``call_api``. ``approve_action``, ``execute_action``, ticket
-  detail and request_action are in no set. Generic reads, writes, scripts, knowledge search and sub-agents are refused.
-* **Everything reachable today, nothing more.** The set is the three ACC reports #45 already guards: the team queue
-  (own teams, the native report scope) and the two MIS reports. Nothing here widens #45's guard or adds a boundary
-  method. There is one agent: no agent-to-agent routing or handoff exists.
+* **Fixed targets (Flow parity T10).** The pilot agent may call only the targets of ``flow_guard.FLOW_TARGETS`` through
+  ``call_api``: the ACC report runner (and then only the ACC reports in its own set, also through ``run_report``), ticket
+  detail, and request_action. ``approve_action`` and ``execute_action`` are in no set. Generic reads, writes, scripts,
+  knowledge search and sub-agents are refused. The pilot's roles are the two Nod record roles (C-1).
+* **One assistant.** There is one agent: no agent-to-agent routing or handoff exists.
 
 **Pilot: temporary restrictions** — ticket detail, propose action, customer and booking reads arrive in the Flow parity
 PR; Nod remains until replacement acceptance. A reports-only assistant is NOT the target end state (owner directive
-2026-12-10): ticket detail and propose need a Flow transport the boundary accepts (new code, separate PR), and execute
-and approve stay refused for Flow by design.
+2026-12-10). Ticket detail and propose action run on the Flow transport of the parity PR (``flow_guard`` T1 to T17); the
+customer and booking context (``ticket_context``) is the same PR's commit 2. Execute and approve stay refused for Flow by
+design.
 
 The constants are the ACC names of :mod:`ai_call_center.nod_mcp`. ``tests/test_flow_pilot.py`` (Frappe) asserts they
 still equal those names, so a rename there fails CI.
@@ -36,14 +36,22 @@ REPORT_TOOL = "run_report"  # Frappe Flow's built-in run_report (frappe/run_repo
 
 QUERY_REPORT = "frappe.desk.query_report.run"
 
+TICKET_DETAIL = "ai_call_center.api.management_read.ticket_detail"
+REQUEST_ACTION = "ai_call_center.api.management.request_action"
+SUPERVISOR_ROLE = "AI Team Supervisor"
+MANAGER_ROLE = "AI Operations Manager"
+
 TEAM_QUEUE = "AI Team Queue"  # the supervisor's own-team ticket queue (native scope: ai_team_queue.py)
 OPERATIONS_KPIS = "AI Operations KPIs"
 STAFFING = "AI Staffing Suggestion"
 
 PILOT_AGENTS: Mapping[str, Mapping[str, Any]] = {
 	MANAGEMENT_AGENT: {
-		"role": "AI Operations Manager",
-		"targets": frozenset({QUERY_REPORT}),
+		"roles": (
+			SUPERVISOR_ROLE,
+			MANAGER_ROLE,
+		),  # the two Nod record roles (``nod_access.NOD_RECORD_ROLES``)
+		"targets": frozenset({QUERY_REPORT, TICKET_DETAIL, REQUEST_ACTION}),
 		"reports": frozenset({TEAM_QUEUE, OPERATIONS_KPIS, STAFFING}),
 	},
 }
