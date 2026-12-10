@@ -4,6 +4,7 @@
 !deploy/pins.json
 !deploy/lib/pins.py
 !deploy/requirements-bench.txt
+!deploy/requirements-flow.txt
 !deploy/compose/LICENSE.frappe_docker
 !deploy/compose/nginx-acc-logging.conf
 apps/ai_call_center/**/__pycache__

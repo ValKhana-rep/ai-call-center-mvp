@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build the pinned Frappe v16 image (ai-call-center-frappe:v16.56.0) from deploy/pins.json.
+# Build the pinned Frappe v16 image (image.tag in deploy/pins.json, e.g. ai-call-center-frappe:v16.65.0) from deploy/pins.json.
 #
 #   bash deploy/build-image.sh [-- <extra docker buildx build args, e.g. --cache-from ...>]
 #
@@ -91,6 +91,11 @@ yarn_v="$(docker run --rm --entrypoint yarn "${IMAGE_TAG}" --version)"
 echo "node ${node_v}, yarn ${yarn_v}"
 [[ "${node_v}" == "v$(pin image.node_version)" ]] || { echo "Error: node ${node_v}" >&2; exit 1; }
 [[ "${yarn_v}" == "$(pin image.yarn_version)" ]] || { echo "Error: yarn ${yarn_v}" >&2; exit 1; }
+# Hash-locked Flow package (deploy/requirements-flow.txt, Council D1). Flow is not started here: only its version is checked.
+FLOW_VERSION="0.1.30"
+flow_v="$(docker run --rm --entrypoint /home/frappe/frappe-bench/env/bin/python "${IMAGE_TAG}" -c 'import importlib.metadata as m; print(m.version("frappe-flow"))')"
+echo "frappe-flow ${flow_v}"
+[[ "${flow_v}" == "${FLOW_VERSION}" ]] || { echo "Error: frappe-flow ${flow_v} != ${FLOW_VERSION}" >&2; exit 1; }
 
 version_out="$(docker run --rm --entrypoint bench "${IMAGE_TAG}" version)"
 echo "${version_out}"
