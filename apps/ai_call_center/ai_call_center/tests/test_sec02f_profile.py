@@ -25,6 +25,7 @@ from ai_call_center.tests.support import (
 	NATIVE_MCP_REFUSED,
 	PUBLISHED_METHODS,
 	Response,
+	bind_csrf_token,
 	events_for,
 	http,
 	in_new_connection,
@@ -1223,9 +1224,7 @@ class TestProfileRoutes(ProfileTestCase):
 		self.assertEqual(login.status, 200, login.body)
 		sid = login.cookies["sid"]
 		token = frappe.generate_hash()
-		cached = frappe.cache.hget("session", sid)
-		cached["data"]["csrf_token"] = token
-		frappe.cache.hset("session", sid, cached)
+		bind_csrf_token(sid, token)
 		_session_id, session = self.verified_session()
 		version = self.version(session)
 		body = {"field": "display_name", "value": "Csrf", "expected_version": version}

@@ -12,18 +12,21 @@ import frappe
 from frappe.utils.password import update_password
 
 from ai_call_center import staff_sessions
-from ai_call_center.tests.support import assert_native_mcp_refused, http, in_new_connection, unique
+from ai_call_center.session_ids import stored_sid
+from ai_call_center.tests.support import (
+	assert_native_mcp_refused,
+	cached_session,
+	http,
+	in_new_connection,
+	recache_session,
+	session_data,
+	unique,
+)
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 SEARCH = "ai_call_center.api.kb.search_kb"
 UP = "frappe.core.doctype.user_permission.user_permission"
 PATIENT_A, PATIENT_B = "Demo Clinic - Patient A", "Demo Clinic - Patient B"
-
-
-def cached_session(sid: str):
-	"""Read Redis directly (``RedisWrapper.hget`` first serves this process's request-local copy)."""
-	frappe.local.cache.pop(frappe.cache.make_key("session"), None)
-	return frappe.cache.hget("session", sid)
 
 
 def user_roles(user: str) -> list[str]:
@@ -332,7 +335,7 @@ class TestRevocationTriggers(StaffSessionTestCase):
 
 		manager, cookie, sid = self.staff("self", ["System Manager", "Agent"])
 		roles = [{"role": r} for r in ("System Manager", "Agent", "Sales User")]
-		csrf = ((cached_session(sid) or {}).get("data") or {}).get("csrf_token")
+		csrf = (session_data(cached_session(sid)) or {}).get("csrf_token")
 		response = http(
 			"PUT",
 			f"/api/resource/User/{manager.user}",
@@ -553,7 +556,7 @@ class TestRevocationGuarantees(StaffSessionTestCase):
 		self.save_roles(staff.user, ["Agent"])  # search_kb stays allowed for the remaining role
 		frappe.db.commit()
 		self.assertIsNone(cached_session(sid))
-		frappe.cache.hset("session", sid, cached)  # the in-flight re-write
+		recache_session(sid, cached)  # the in-flight re-write
 		self.assertTrue(cached_session(sid))
 
 		corr = self.residue.correlation("recache")
@@ -574,7 +577,7 @@ class TestRevocationGuarantees(StaffSessionTestCase):
 			self.save_roles(staff.user, ["Agent"])
 			frappe.db.commit()
 			self.assertIsNone(cached_session(sid))
-			frappe.cache.hset("session", sid, cached)  # the in-flight re-write
+			recache_session(sid, cached)  # the in-flight re-write
 			corr = self.residue.correlation("recache-hdr")
 			response = self.search({**cookie, "Authorization": header, **corr})
 			self.assertEqual(response.status, 401, (header, response.body))
@@ -586,11 +589,11 @@ class TestRevocationGuarantees(StaffSessionTestCase):
 		staff, cookie, sid = self.staff("stale-cookie-key", ["Agent"])
 		cached = cached_session(sid)
 		frappe.db.rollback()
-		frappe.db.delete("Sessions", {"sid": sid})  # the revocation of the cookie session only
+		frappe.db.delete("Sessions", {"sid": stored_sid(sid)})  # the revocation of the cookie session only
 		frappe.db.commit()
-		frappe.cache.hset("session", sid, cached)  # re-cached by an in-flight request
+		recache_session(sid, cached)  # re-cached by an in-flight request
 		self.assertEqual(self.search(cookie).status, 401)  # the cookie alone is dead
-		frappe.cache.hset("session", sid, cached)
+		recache_session(sid, cached)
 		corr = self.residue.correlation("stale-key")
 		response = self.search({**cookie, **staff.auth, **corr})
 		self.assertEqual(response.status, 200, response.body)
@@ -605,7 +608,7 @@ class TestRevocationGuarantees(StaffSessionTestCase):
 		frappe.db.commit()
 		frappe.cache.hdel("roles", staff.user)  # a raw write also bypasses the native role cache
 
-		self.assertEqual(frappe.db.count("Sessions", {"sid": sid}), 1)  # no revocation fired
+		self.assertEqual(frappe.db.count("Sessions", {"sid": stored_sid(sid)}), 1)  # no revocation fired
 		corr = self.residue.correlation("rawdown")
 		self.assertError(self.search({**cookie, **corr}), 403, "forbidden")
 		self.assertOneDenialRow(corr["X-Correlation-ID"], actor=staff.user, reason="role_missing")

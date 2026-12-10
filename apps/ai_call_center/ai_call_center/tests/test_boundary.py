@@ -43,6 +43,7 @@ from ai_call_center.tests.support import (
 	PUBLISHED_METHODS,
 	Residue,
 	assert_native_mcp_refused,
+	bind_csrf_token,
 	events_for,
 	http,
 	in_new_connection,
@@ -368,9 +369,7 @@ class TestRejectedBeforeBoundaryHooks(BoundaryTestCase):
 		sid = cookie["Cookie"].removeprefix("sid=")
 		# What loading /desk does (frappe.sessions.get_csrf_token): bind a CSRF token to the session.
 		token = frappe.generate_hash()
-		session = frappe.cache.hget("session", sid)
-		session["data"]["csrf_token"] = token
-		frappe.cache.hset("session", sid, session)
+		bind_csrf_token(sid, token)
 
 		corr = self.residue.correlation("csrf")
 		response = http("POST", PROBE_PATH, headers={**cookie, **corr}, json_body={"title": unique("note")})

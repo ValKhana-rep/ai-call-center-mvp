@@ -23,11 +23,17 @@ REEXPORTS: dict[str, tuple[str, ...]] = {
 		"frappe.desk.doctype.notification_log.test_notification_log.assign_task",
 		"frappe.desk.form.test_assign.add",
 		"frappe.email.doctype.document_follow.test_document_follow.add",
+		"crm.tests.test_brief.assign",
+		"crm.tests.test_digest.assign",
+		"crm.tests.test_home.assign",
+		"crm.tests.test_home_widgets.assign",
+		"crm.tests.test_reply_alerts.assign",
 	),
 	"ai_call_center.desk_guard.assign_remove": (
 		"crm.fcrm.doctype.crm_task.crm_task.unassign",
 		"crm.fcrm.doctype.crm_deal.test_crm_deal.assign_remove",
 		"crm.fcrm.doctype.crm_lead.test_crm_lead.assign_remove",
+		"crm.tests.test_home_widgets.unassign",
 	),
 	"ai_call_center.desk_guard.add_comment": (
 		"crm.api.comment.frappe_add_comment",
@@ -53,14 +59,13 @@ REEXPORTS: dict[str, tuple[str, ...]] = {
 		"frappe.automation.doctype.auto_repeat.auto_repeat.make",
 		"crm.tests.test_email.make",
 		"frappe.core.doctype.communication.test_communication.make",
+		"frappe.core.doctype.communication.test_scheduled_email.make",
 		"frappe.email.doctype.email_account.test_email_account.make",
 		"frappe.tests.test_email.make",
 	),
 	"ai_call_center.desk_guard.print_download_pdf": (
 		"erpnext.buying.doctype.request_for_quotation.request_for_quotation.download_pdf",
-	),
-	"ai_call_center.desk_guard.generator_download_pdf": (
-		"frappe.printing.doctype.print_format.print_format.download_pdf",
+		"erpnext.setup.doctype.territory.test_territory.download_pdf",
 	),
 	"ai_call_center.desk_guard.get_html_and_style": (
 		"erpnext.tests.test_zform_loads.get_html_and_style",

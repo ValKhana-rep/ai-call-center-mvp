@@ -502,3 +502,35 @@ def quiet_for(session_name: str, minutes: int) -> None:
 		update_modified=False,
 	)
 	frappe.db.commit()
+
+
+def cached_session(sid: str) -> Any:
+	"""The Redis ``session`` entry of the raw cookie ``sid``, read from Redis rather than this process's request-local copy.
+
+	The key is the stored form of the sid (Frappe 16.65 hashes it, 16.56 keeps it raw). ``RedisWrapper.hget`` first serves
+	a request-local copy, which is dropped here so a write made by the server process is seen."""
+	from ai_call_center.session_ids import stored_sid
+
+	frappe.local.cache.pop(frappe.cache.make_key("session"), None)
+	return frappe.cache.hget("session", stored_sid(sid))
+
+
+def recache_session(sid: str, cached: Any) -> None:
+	"""Write ``cached`` back under the stored key of ``sid`` (an in-flight request re-caching a session)."""
+	from ai_call_center.session_ids import stored_sid
+
+	frappe.cache.hset("session", stored_sid(sid), cached)
+
+
+def session_data(cached: Any) -> Any:
+	"""The session payload that holds ``csrf_token``: 16.65 caches it directly, 16.56 nests it under ``data``."""
+	if not cached:
+		return cached
+	return cached["data"] if isinstance(cached.get("data"), dict) else cached
+
+
+def bind_csrf_token(sid: str, token: str) -> None:
+	"""What loading /desk does (``frappe.sessions.get_csrf_token``): bind a CSRF token to the cached session."""
+	cached = cached_session(sid)
+	session_data(cached)["csrf_token"] = token
+	recache_session(sid, cached)

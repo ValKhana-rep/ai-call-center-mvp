@@ -111,7 +111,33 @@ class Upstream165QueryVerb(NodMcpCase):
 			"/api/method/ai_call_center.api.ping",
 			headers={**self.bearer(principal), **ACCEPT},
 		)
-		self.assertIn(response.status, (403, 405), response.body)
+		# 405 and the boundary's own code prove that enforce()'s verb check refused it, not the AI-role decline (403).
+		self.assertEqual(response.status, 405, response.body)
+		self.assertEqual((response.message or {}).get("code"), "method_not_allowed", response.body)
+
+	def test_new_mcp_methods_and_document_method_routes_are_refused_for_ai_service_roles(self) -> None:
+		# POST on the MCP transport with each new method, plus the 16.65 discovery, document-method and RPC routes:
+		# none is an app method, so decline_non_app_request answers 403 before dispatch.
+		document_routes = (
+			("GET", "/api/v2/discovery"),
+			("GET", "/api/v2/discovery/method"),
+			("GET", "/api/v2/discovery/doctype/ToDo"),
+			("GET", "/api/v2/document/ToDo/NO-SUCH-TODO/method/get_title/"),
+			("POST", "/api/v2/document/ToDo/NO-SUCH-TODO/method/get_title/"),
+			("POST", "/api/v2/method/ToDo/get_title"),
+			("POST", "/api/v2/method/run_doc_method"),
+		)
+		for role in (AI_RECEPTIONIST, AI_AUTOMATION):
+			principal = self.residue.user(f"i6-ai-post-{role.split()[-1]}", [role], keys=False)
+			headers = {**self.bearer(principal), **ACCEPT}
+			for method, params in NEW_MCP_METHODS.items():
+				with self.subTest(role=role, mcp=method):
+					response = http("POST", MCP, headers=headers, json_body=rpc(method, params))
+					self.assertEqual(response.status, 403, (method, response.body))
+			for verb, path in document_routes:
+				with self.subTest(role=role, verb=verb, path=path):
+					response = http(verb, path, headers=headers, json_body={} if verb == "POST" else None)
+					self.assertEqual(response.status, 403, (path, response.body))
 
 
 class Upstream165AccessRoleUnchanged(NodMcpCase):

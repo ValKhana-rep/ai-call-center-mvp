@@ -41,11 +41,16 @@ from helpdesk import utils as helpdesk_utils
 from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
 
-from ai_call_center import boundary, hooks, upload_guard, upstream_guard
+from ai_call_center import boundary, hooks, upload_guard, upstream_compat, upstream_guard
 from ai_call_center.tests.kb_tkt2_support import TicketResidue
-from ai_call_center.tests.support import Principal, error_type, http
+from ai_call_center.tests.support import Principal, error_type, http, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 from ai_call_center.tests.test_setup_wizard_guard import ACCEPT, returned, routes
+
+# CRM 16.8 (crm.integrations.api.get_contact(readable_only=...)) filters phone matches by the caller's read permission.
+CRM_NATIVE_IS_PERMISSION_AWARE = (
+	"readable_only" in inspect.signature(crm_integrations_api.get_contact).parameters
+)
 
 FETCH = "telephony.twilio.api.fetch_applications"
 FETCH_WRAPPER = "ai_call_center.upstream_guard.fetch_applications"
@@ -65,7 +70,8 @@ def _delete_permanently(doctype: str, name: str, **kwargs: Any) -> None:
 	flags: dict[str, Any] = {"ignore_permissions": True, "force": True, "delete_permanently": True, **kwargs}
 	frappe.delete_doc(doctype, name, **flags)
 	frappe.db.delete(
-		"Comment", {"comment_type": "Deleted", "reference_doctype": doctype, "subject": f"{frappe._(doctype)} {name}"}
+		"Comment",
+		{"comment_type": "Deleted", "reference_doctype": doctype, "subject": f"{frappe._(doctype)} {name}"},
 	)
 
 
@@ -221,6 +227,17 @@ def native_function(dotted: str) -> Callable[..., Any]:
 	return getattr(importlib.import_module(module), name)
 
 
+def native_is_installed(dotted: str) -> bool:
+	"""False only when the module of ``dotted`` does not exist on the installed pin (Helpdesk 16.2+ removed
+	``helpdesk.api.settings.email``). Any other import failure still raises, so a broken dependency is not hidden."""
+	return upstream_compat.optional_module(dotted.rsplit(".", 1)[0]) is not None
+
+
+def installed_guarded(guarded: dict[str, str]) -> dict[str, str]:
+	"""``guarded`` without the natives whose module was removed upstream (those are covered by their own test)."""
+	return {native: guard for native, guard in guarded.items() if native_is_installed(native)}
+
+
 # Stand-in cases (X-11b): the guard's check and the real call arguments, with the roles that must be refused and
 # the role that must be allowed. Each check is the one the registered wrapper runs.
 STAND_INS = (
@@ -298,8 +315,33 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 		for native in upstream_guard.GUARDED_UPSTREAM_CALLS:
 			self.assertNotIn(native, upload_guard.UPLOAD_FILE_GUARDS, native)
 
+	def test_helpdesk_email_endpoint_is_guarded_where_present_and_refused_where_removed(self) -> None:
+		"""I6: Helpdesk 16.1 keeps the real guard on ``create_email_account``. Helpdesk 16.2+ has no such module, so the
+		retained override must route the old dotted name to a function that refuses every caller, and the HTTP route
+		(v1 and v2) must refuse even a System Manager without creating anything."""
+		native = f"{upstream_guard.HELPDESK_EMAIL_API}.create_email_account"
+		wrapper = upstream_guard.GUARDED_UPSTREAM_CALLS[native]
+		self.assertEqual(str(frappe.override_whitelisted_method(native)), wrapper)
+		fallback = getattr(upstream_guard, wrapper.rsplit(".", 1)[1])
+		if native_is_installed(native):
+			self.assertIsNot(fallback, upstream_guard._removed_upstream)
+			return
+		self.assertIs(fallback, upstream_guard._removed_upstream)
+		self.assertNotIn(fallback, frappe.whitelisted)
+		with self.assertRaises(frappe.PermissionError):
+			fallback(data="{}")
+		system = self.residue.user("x11b-removed", ["System Manager"])
+		email = f"{unique('x11b-removed')}@example.test"
+		for method, path, kwargs in routes(
+			native, {"data": json.dumps({"email_id": email, "service": "Custom"})}
+		):
+			response = http(method, path, headers={**system.auth, **ACCEPT}, **kwargs)
+			self.assertEqual(response.status, 403, (path, response.body))
+			self.assertEqual(error_type(response.body), "PermissionError", (path, response.body))
+		self.assertFalse(frappe.db.exists("Email Account", email))
+
 	def test_each_guarded_target_requires_an_argument_so_the_upload_route_cannot_run_it(self) -> None:
-		for native in upstream_guard.GUARDED_UPSTREAM_CALLS:
+		for native in installed_guarded(upstream_guard.GUARDED_UPSTREAM_CALLS):
 			required = [
 				p.name
 				for p in inspect.signature(native_function(native)).parameters.values()
@@ -531,7 +573,9 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 				)
 			frappe.db.delete("User Invitation", {"email": email})
 			if frappe.db.exists("User", email):
-				_delete_permanently("User", email, ignore_permissions=True, force=True, delete_permanently=True)
+				_delete_permanently(
+					"User", email, ignore_permissions=True, force=True, delete_permanently=True
+				)
 			frappe.db.commit()
 
 		self.addCleanup(_cleanup)
@@ -959,7 +1003,9 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		"""B2: walk installed apps' packages (skipping tests and patches) and scan modules for attributes that are the
 		SAME object as any guarded native, asserting each such dotted path is overridden in
 		hooks.override_whitelisted_methods."""
-		all_guarded = {**upstream_guard.GUARDED_UPSTREAM, **upstream_guard.GUARDED_UPSTREAM_CALLS}
+		all_guarded = installed_guarded(
+			{**upstream_guard.GUARDED_UPSTREAM, **upstream_guard.GUARDED_UPSTREAM_CALLS}
+		)
 		native_to_wrapper: dict[int, tuple[Callable[..., Any], str]] = {}
 		for dotted, wrapper in all_guarded.items():
 			fn = native_function(dotted)
@@ -1273,7 +1319,10 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			# The unwrapped CRM helper names the match even when it is hidden, so the refusal below is not vacuous.
 			with as_user(sales.user):
 				native_match = crm_call_log_doctype.get_call_contact.__wrapped__({}, match.phone_nos[0].phone)
-			self.assertEqual(native_match.get("full_name"), match.full_name, name)
+			# CRM 16.8 made the helper itself permission-aware (``get_contact(readable_only=...)``): a hidden match is no
+			# longer named by the unwrapped native. The ACC refusal asserted below is unchanged on both versions.
+			native_names = match.full_name if readable or not CRM_NATIVE_IS_PERMISSION_AWARE else None
+			self.assertEqual(native_match.get("full_name"), native_names, name)
 			expected = named if readable else {"label": "Unknown", "image": None}
 			v2_doctype_route = (
 				"POST",
@@ -1290,7 +1339,12 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 	def _make(self, doctype: str, values: dict[str, Any]) -> Any:
 		doc = frappe.get_doc({"doctype": doctype, **values}).insert(ignore_permissions=True)
 		self.addCleanup(
-			_delete_permanently, doctype, doc.name, ignore_permissions=True, force=True, delete_permanently=True
+			_delete_permanently,
+			doctype,
+			doc.name,
+			ignore_permissions=True,
+			force=True,
+			delete_permanently=True,
 		)
 		return doc
 
@@ -1383,8 +1437,15 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			self.assertFalse(frappe.has_permission("Contact", ptype="read", doc=hidden.name))
 			# The unwrapped CRM helper names both hidden records, so the refusals below are not vacuous.
 			native = crm_call_log_doctype.get_call_contact.__wrapped__
-			self.assertEqual(native({}, other_phone).get("full_name"), others.lead_name)
-			self.assertEqual(native({}, hidden_phone).get("full_name"), hidden.full_name)
+			# CRM 16.8's helper is permission-aware itself, so the unwrapped native names neither hidden record there.
+			self.assertEqual(
+				native({}, other_phone).get("full_name"),
+				None if CRM_NATIVE_IS_PERMISSION_AWARE else others.lead_name,
+			)
+			self.assertEqual(
+				native({}, hidden_phone).get("full_name"),
+				None if CRM_NATIVE_IS_PERMISSION_AWARE else hidden.full_name,
+			)
 
 		listing = self._post(
 			sales,

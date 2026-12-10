@@ -30,6 +30,7 @@ from ai_call_center.tests.support import (
 	PUBLISHED_METHODS,
 	Principal,
 	Response,
+	bind_csrf_token,
 	events_for,
 	http,
 	in_new_connection,
@@ -554,8 +555,9 @@ class TestCompletion(VerificationTestCase):
 		)
 		self.assertEqual(self.session_doc(session_id).state, "verified")
 
-
-	def test_only_the_completion_that_made_the_current_verification_replays_even_across_a_clock_step(self) -> None:
+	def test_only_the_completion_that_made_the_current_verification_replays_even_across_a_clock_step(
+		self,
+	) -> None:
 		"""Two completions in the same second, the second one under a clock that stepped BACK: the session's
 		``verified_at`` stays strictly increasing, so exactly the newer completion matches it. A completion
 		stored without a marker (written before the marker existed) fails closed."""
@@ -591,7 +593,9 @@ class TestCompletion(VerificationTestCase):
 		operation = done2.message["operation_id"]
 		stored = json.loads(frappe.db.get_value("AI Operation", operation, "result_redacted"))
 		stored.pop("verification_marker")
-		frappe.db.set_value("AI Operation", operation, "result_redacted", json.dumps(stored), update_modified=False)
+		frappe.db.set_value(
+			"AI Operation", operation, "result_redacted", json.dumps(stored), update_modified=False
+		)
 		frappe.db.commit()
 		self.assertRefused(
 			self.complete(second, "000000", key=key2), 403, "policy_refused", "verification_not_recoverable"
@@ -953,9 +957,7 @@ class TestVerificationRoutes(VerificationTestCase):
 		self.assertEqual(login.status, 200, login.body)
 		sid = login.cookies["sid"]
 		token = frappe.generate_hash()
-		cached = frappe.cache.hget("session", sid)
-		cached["data"]["csrf_token"] = token
-		frappe.cache.hset("session", sid, cached)
+		bind_csrf_token(sid, token)
 		_session_id, session = self.session()
 		challenge = self.challenge(session, self.email)
 		body = {"challenge_id": challenge, "verification_token": "000000"}

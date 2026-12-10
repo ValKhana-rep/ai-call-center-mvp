@@ -32,6 +32,7 @@ from ai_call_center.tests.support import (
 	PUBLISHED_METHODS,
 	Principal,
 	Response,
+	bind_csrf_token,
 	events_for,
 	http,
 	in_new_connection,
@@ -662,9 +663,7 @@ class TestSessionRoutes(SessionTestCase):
 		sid = login.cookies["sid"]
 		# What loading /desk does (frappe.sessions.get_csrf_token): bind a CSRF token to the session.
 		token = frappe.generate_hash()
-		cached = frappe.cache.hget("session", sid)
-		cached["data"]["csrf_token"] = token
-		frappe.cache.hset("session", sid, cached)
+		bind_csrf_token(sid, token)
 		body = {"channel": "simulated", "external_session_ref": unique("ref")}
 		cookie = {"Cookie": f"sid={sid}", "Idempotency-Key": unique("key")}
 		corr = self.residue.correlation("csrf")
