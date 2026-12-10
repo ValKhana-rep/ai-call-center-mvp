@@ -461,6 +461,11 @@ def gate() -> None:
 		return
 	roles = set(frappe.get_roles(user))
 	if not roles & set(nod_access.NOD_RECORD_ROLES):
+		if not frappe.get_system_settings("enable_mcp"):
+			# MCP is off site-wide: Frappe's own entry point (``frappe.mcp.handle``, same setting) answers every caller
+			# with its native 404 and nothing is dispatched, so the disabled-mode contract (docs/12 §2.5, docs/15,
+			# ``acc_frappe_boundary.py --mcp-mode disabled``) holds. Returning here lets that 404 stand; it opens nothing.
+			return
 		_refuse_native(user)
 	_set_frame(None)
 	try:

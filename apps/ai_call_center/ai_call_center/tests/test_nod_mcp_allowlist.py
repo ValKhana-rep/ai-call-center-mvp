@@ -347,6 +347,43 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		self.assertEqual(response.body["error"]["code"], protocol.INVALID_REQUEST, response.body)
 		self.refusal_row(corr, actor=plain.user, reason=NATIVE_MCP_REFUSED, result_code="policy_refused")
 
+	def disable_mcp(self) -> None:
+		frappe.db.set_single_value("System Settings", "enable_mcp", 0)
+		frappe.db.commit()
+
+	def test_disabled_mcp_answers_frappes_native_404_to_a_caller_without_a_nod_role(self) -> None:
+		"""Disabled mode (docs/12 §2.5, docs/15, ``acc_frappe_boundary.py --mcp-mode disabled``): with
+		``enable_mcp = 0`` Frappe's own entry point answers 404 and the default-deny gate stays out of the way, so a
+		Desk user gets the native 404 (not the gate's 403) on every method and writes no audit row. Nothing is opened:
+		the request is still refused, by Frappe, and nothing is dispatched."""
+		self.disable_mcp()
+		plain = self.residue.user("disabled-plain", ["Desk User"], keys=False)
+		headers = self.bearer(plain)
+		for body in (rpc("tools/list"), rpc("initialize"), call_method(TICKET_DETAIL)):
+			response, corr = self.mcp(headers, body)
+			self.assertEqual(response.status, 404, (body["method"], response.body))
+			self.assertNotIn(NATIVE_MCP_REFUSED, str(response.body))
+			self.no_rows(corr)
+		for name in MCP_TOOLS:
+			response, corr = self.mcp(headers, rpc("tools/call", {"name": name, "arguments": {}}))
+			self.assertEqual(response.status, 404, (name, response.body))
+			self.no_rows(corr)
+
+	def test_enabled_mcp_still_refuses_a_caller_without_a_nod_role_after_disabled_mode(self) -> None:
+		"""The disabled-mode return is keyed only on the site setting: switching it back on restores the audited
+		default-deny refusal for the same caller (the enabled-mode contract is unchanged)."""
+		plain = self.residue.user("toggle-plain", ["Desk User"], keys=False)
+		headers = self.bearer(plain)
+		self.disable_mcp()
+		response, corr = self.mcp(headers, rpc("tools/list"))
+		self.assertEqual(response.status, 404, response.body)
+		self.no_rows(corr)
+		frappe.db.set_single_value("System Settings", "enable_mcp", 1)
+		frappe.db.commit()
+		response, corr = self.mcp(headers, rpc("tools/list"))
+		self.assertEqual(response.status, 403, response.body)
+		self.refusal_row(corr, actor=plain.user, reason=NATIVE_MCP_REFUSED, result_code="policy_refused")
+
 	def test_native_mcp_is_refused_for_every_caller_without_a_nod_role(self) -> None:
 		"""I3, default deny (docs/12 §2.5): Desk users with any ordinary role, Agent, Sales User and System Manager,
 		get no native MCP. Every tools/list is a JSON-RPC 403 and every tools/call an HTTP 200 ``isError`` envelope;

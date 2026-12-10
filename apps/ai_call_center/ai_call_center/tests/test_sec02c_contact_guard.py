@@ -486,10 +486,11 @@ class TestNativeEntryPoints(ContactGuardTestCase):
 		frappe.db.commit()
 		owned = self.make_contact(agent.user)
 		accept = {"Accept": "application/json"}
+		created_name = unique("mcp")  # one name for every create_document attempt: none may leave a Contact
 
 		for caller in (desk, agent, sales):
 			for body in (
-				_mcp_call("create_document", {"doctype": CONTACT, "data": {"first_name": unique("mcp")}}),
+				_mcp_call("create_document", {"doctype": CONTACT, "data": {"first_name": created_name}}),
 				_mcp_call("update_document", {"doctype": CONTACT, "name": owned, "data": {"last_name": "Mcp"}}),
 			):
 				corr = self.residue.correlation("contact-mcp")
@@ -497,6 +498,7 @@ class TestNativeEntryPoints(ContactGuardTestCase):
 				assert_native_mcp_refused(self, response, corr["X-Correlation-ID"], caller.user)
 		frappe.db.rollback()
 		self.assertEqual(frappe.db.get_value(CONTACT, owned, "last_name"), "Guard")
+		self.assertEqual(frappe.get_all(CONTACT, filters={"first_name": created_name}, pluck="name"), [])
 
 	def test_crm_and_helpdesk_contact_apis(self) -> None:
 		"""Criteria E/F: crm.api.contact.create_new / set_as_primary and helpdesk.api.contact
