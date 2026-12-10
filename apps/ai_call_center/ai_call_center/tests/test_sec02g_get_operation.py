@@ -17,7 +17,13 @@ import frappe
 from ai_call_center import sessions
 from ai_call_center.api import operations  # registers the covered method
 from ai_call_center.boundary import AI_RECEPTIONIST, trusted_write
-from ai_call_center.tests.support import PUBLISHED_METHODS, http, operations_for, unique
+from ai_call_center.tests.support import (
+	PUBLISHED_METHODS,
+	assert_native_mcp_refused,
+	http,
+	operations_for,
+	unique,
+)
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 GET_OP = "ai_call_center.api.operations.get_operation"
@@ -384,8 +390,9 @@ class TestGetOperationEntryPoints(GetOperationTestCase):
 		self.assertOneDenialRow(corr["X-Correlation-ID"], actor=user, reason="http_method_not_allowed")
 
 	def test_mcp_call_method_is_refused_and_audited(self) -> None:
-		"""E-03: a supervisor (desk user) reaches the tool but the body never runs (HTTP 200 tool
-		error); the receptionist (Website User) and Guest are refused before dispatch; all audited."""
+		"""E-03: a supervisor here is a System Manager, a desk user without a Nod role: the default-deny gate refuses
+		its native MCP call before the body can run (I3, HTTP 200 tool error); the receptionist (Website User) and
+		Guest are refused before dispatch; all audited."""
 		ai = self.residue.user("ai", [AI_RECEPTIONIST])
 		supervisor = self.residue.user("supervisor", [SUPERVISOR])
 		operation_id = self.make_op(ai.user, result={"ticket_id": "T-1"})
@@ -423,13 +430,7 @@ class TestGetOperationEntryPoints(GetOperationTestCase):
 			response, corr = call(supervisor, path)
 			self.assertEqual(response.status, 200, response.body)
 			self.assertTrue(response.body["result"]["isError"], response.body)
-			self.assertOneDenialRow(
-				corr,
-				actor=supervisor.user,
-				action=GET_OP,
-				result_code="route_not_supported",
-				reason="route_not_authorized",
-			)
+			assert_native_mcp_refused(self, response, corr, supervisor.user)
 			for principal, status, code in ((ai, 403, "forbidden"), (None, 401, "unauthenticated")):
 				response, corr = call(principal, path)
 				self.assertEqual(response.status, status, response.body)

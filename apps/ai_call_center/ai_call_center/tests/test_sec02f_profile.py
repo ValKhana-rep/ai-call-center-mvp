@@ -22,6 +22,7 @@ from ai_call_center import journal, profile, sessions, verification
 from ai_call_center.boundary import AIRequest, PolicyRefused
 from ai_call_center.tests.auto02_support import ERROR_LOG_QUEUE, RaceErrorLogs
 from ai_call_center.tests.support import (
+	NATIVE_MCP_REFUSED,
 	PUBLISHED_METHODS,
 	Response,
 	events_for,
@@ -1206,8 +1207,10 @@ class TestProfileRoutes(ProfileTestCase):
 					self.assertEqual(response.status, status, (method, path, response.body))
 					if status == 200:
 						self.assertTrue(response.body["result"]["isError"], response.body)
-					reason = "route_not_authorized" if status == 200 else "mcp_transport_refused"
-					row = self.assertOneDenialRow(corr["X-Correlation-ID"], action=method, reason=reason)
+					# A Desk user without a Nod role is refused by the default-deny gate (I3), before the transport runs.
+					reason = NATIVE_MCP_REFUSED if status == 200 else "mcp_transport_refused"
+					action = "mcp_tool_refused" if status == 200 else method
+					row = self.assertOneDenialRow(corr["X-Correlation-ID"], action=action, reason=reason)
 					self.assertIn('"route": "mcp"', row.details)
 		self.assertEqual(self.contact_row().first_name, DISPLAY_NAME)
 		self.assertEqual(operations_for(agent.user), [])

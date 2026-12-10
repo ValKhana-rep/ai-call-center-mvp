@@ -304,6 +304,27 @@ class Principal:
 		return {"Authorization": f"token {self.api_key}:{self.api_secret}"}
 
 
+NATIVE_MCP_REFUSED = "native_mcp_not_permitted"  # nod_mcp.NATIVE_DENIED (I3, default deny of native MCP)
+
+
+def assert_native_mcp_refused(case: Any, response: Any, correlation_id: str, actor: str) -> None:
+	"""I3 (docs/12 §2.5): a caller without a Nod record role is refused every native MCP request. A ``tools/call`` is an
+	HTTP 200 ``isError`` tool result carrying the ACC envelope (reason ``native_mcp_not_permitted``), and it leaves
+	exactly one ``mcp_tool_refused`` audit row for ``actor`` (``policy_refused``), with no covered method run."""
+	case.assertEqual(response.status, 200, response.body)
+	case.assertTrue(response.body["result"]["isError"], response.body)
+	envelope = json.loads(response.body["result"]["content"][0]["text"])
+	case.assertEqual((envelope["code"], envelope["reason"]), ("policy_refused", NATIVE_MCP_REFUSED), envelope)
+	frappe.db.rollback()  # fresh snapshot: the refusal row is committed by its own transaction
+	rows = frappe.get_all("AI Action Log", filters={"correlation_id": correlation_id}, fields=["*"])
+	case.assertEqual(len(rows), 1, rows)
+	case.assertEqual(
+		(rows[0].action, rows[0].actor, rows[0].reason, rows[0].result_code),
+		("mcp_tool_refused", actor, NATIVE_MCP_REFUSED, "policy_refused"),
+		rows[0],
+	)
+
+
 class Residue:
 	"""Tracks everything a committing test creates and deletes it (audit rows via raw SQL, test-only)."""
 

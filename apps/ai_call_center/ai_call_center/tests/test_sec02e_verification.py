@@ -26,6 +26,7 @@ from ai_call_center import journal, sessions, verification
 from ai_call_center.api import verification as verification_api
 from ai_call_center.boundary import AI_RECEPTIONIST, PolicyRefused
 from ai_call_center.tests.support import (
+	NATIVE_MCP_REFUSED,
 	PUBLISHED_METHODS,
 	Principal,
 	Response,
@@ -935,8 +936,10 @@ class TestVerificationRoutes(VerificationTestCase):
 					self.assertEqual(response.status, status, (method, path, response.body))
 					if status == 200:
 						self.assertTrue(response.body["result"]["isError"], response.body)
-					reason = "route_not_authorized" if status == 200 else "mcp_transport_refused"
-					row = self.assertOneDenialRow(corr["X-Correlation-ID"], action=method, reason=reason)
+					# A Desk user without a Nod role is refused by the default-deny gate (I3), before the transport runs.
+					reason = NATIVE_MCP_REFUSED if status == 200 else "mcp_transport_refused"
+					action = "mcp_tool_refused" if status == 200 else method
+					row = self.assertOneDenialRow(corr["X-Correlation-ID"], action=action, reason=reason)
 					self.assertIn('"route": "mcp"', row.details)
 		# Nothing was read, counted or issued through MCP: the code is still undelivered.
 		self.assertEqual(self.challenge_row(challenge).failed_attempts, 0)

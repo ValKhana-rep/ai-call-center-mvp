@@ -11,9 +11,9 @@ request before any method body runs:
    dispatch: authentication -> AI-principal throttle -> route alias -> method/HTTP verb ->
    role authorization. Each failure raises a :class:`BoundaryError` carrying a stable code.
    An MCP ``tools/call`` of ``call_method`` naming a covered method (JSON-RPC body of
-   ``/api/v2/mcp``) is classified too, but left to Frappe's MCP transport (its own checks, JSON-RPC
-   framing and status). Only :mod:`ai_call_center.nod_mcp` (council 2026-12-07) authorizes such a call, for a holder of a
-   Nod record role and only for its allowlist; every other one ends as one audited refusal.
+   ``/api/v2/mcp``) is classified too. Only :mod:`ai_call_center.nod_mcp` (council 2026-12-07) authorizes such a call,
+   for a holder of a Nod record role and only for its allowlist. Every other MCP request, from any other caller, is
+   refused by that gate before Frappe's MCP transport runs (I3, default deny); each ends as one audited refusal.
 3. :func:`ai_method` wraps each covered function: its body only runs if step 2 authorized exactly
    this method for this request (any other route, e.g. MCP or a server script, is refused); it
    validates fields (unknown fields rejected) and returns the success envelope. An unexpected

@@ -28,7 +28,13 @@ from frappe.utils import add_to_date, now_datetime
 from ai_call_center import boundary, management, nod_access, nod_mcp, staff_sessions
 from ai_call_center.boundary import AI_RECEPTIONIST, InProgress
 from ai_call_center.tests.auto02_support import RaceErrorLogs
-from ai_call_center.tests.support import Principal, http, unique
+from ai_call_center.tests.support import (
+	NATIVE_MCP_REFUSED,
+	Principal,
+	assert_native_mcp_refused,
+	http,
+	unique,
+)
 from ai_call_center.tests.test_nod02c_management import ManagementTestCase
 
 MCP = "/api/v2/mcp"
@@ -331,12 +337,53 @@ class TestProtocolAndPrincipals(NodMcpCase):
 		self.assertNotIn(QUERY_REPORT, tool["description"])
 		self.no_rows(corr)
 
-	def test_tools_list_for_a_non_gated_desk_user_keeps_the_native_list(self) -> None:
+	def test_tools_list_for_a_non_gated_desk_user_is_refused(self) -> None:
+		"""I3 (default deny): a Desk user without a Nod role never gets Frappe's native tool list. The refusal is a
+		JSON-RPC 403 and leaves one ``mcp_tool_refused`` row (it was the documented residual before I3)."""
 		plain = self.residue.user("list-plain", ["Desk User"], keys=False)
 		response, corr = self.mcp(self.bearer(plain), rpc("tools/list"))
-		self.assertEqual(response.status, 200, response.body)
-		self.assertEqual(sorted(t["name"] for t in response.body["result"]["tools"]), sorted(MCP_TOOLS))
-		self.no_rows(corr)
+		self.assertEqual(response.status, 403, response.body)
+		self.assertNotIn("tools", str(response.body))
+		self.assertEqual(response.body["error"]["code"], protocol.INVALID_REQUEST, response.body)
+		self.refusal_row(corr, actor=plain.user, reason=NATIVE_MCP_REFUSED, result_code="policy_refused")
+
+	def test_native_mcp_is_refused_for_every_caller_without_a_nod_role(self) -> None:
+		"""I3, default deny (docs/12 §2.5): Desk users with any ordinary role, Agent, Sales User and System Manager,
+		get no native MCP. Every tools/list is a JSON-RPC 403 and every tools/call an HTTP 200 ``isError`` envelope;
+		each refusal leaves exactly one ``mcp_tool_refused`` row for that caller."""
+		for label, roles in (
+			("desk", ["Desk User"]),
+			("agent", ["Agent"]),
+			("sales", ["Sales User"]),
+			("sysmgr", ["System Manager"]),
+		):
+			caller = self.residue.user(f"native-{label}", roles)
+			response, corr = self.mcp(caller.auth, rpc("tools/list"))
+			self.assertEqual(response.status, 403, (label, response.body))
+			self.refusal_row(corr, actor=caller.user, reason=NATIVE_MCP_REFUSED, result_code="policy_refused")
+			for name in MCP_TOOLS:
+				response, corr = self.mcp(caller.auth, rpc("tools/call", {"name": name, "arguments": {}}))
+				assert_native_mcp_refused(self, response, corr, caller.user)
+
+	def test_every_native_tool_name_is_gated_for_nod_and_refused_for_others(self) -> None:
+		"""I3: each tool name of Frappe's registry is checked against both gates. A caller without a Nod role is
+		refused by name-independent default deny. A Nod principal may call only ``call_method``: every other name
+		is refused by the allowlist (``tool_not_allowed``). The list is compared with the live registry, so an
+		upstream tool that is missing from ``MCP_TOOLS`` fails this test instead of slipping through."""
+		self.assertEqual(sorted(t.name for t in registry()), sorted(MCP_TOOLS))
+		plain = self.residue.user("native-enum", ["Desk User"])
+		nod = self.manager("native-enum-nod")
+		nod_headers = self.bearer(nod)
+		for name in MCP_TOOLS:
+			response, corr = self.mcp(plain.auth, rpc("tools/call", {"name": name, "arguments": {}}))
+			assert_native_mcp_refused(self, response, corr, plain.user)
+			response, corr = self.mcp(nod_headers, rpc("tools/call", {"name": name, "arguments": {}}))
+			envelope = self.envelope(response)
+			if name == "call_method":
+				self.assertNotEqual(envelope["reason"], "tool_not_allowed", envelope)
+			else:
+				self.assertEqual(envelope["reason"], "tool_not_allowed", (name, envelope))
+				self.refusal_row(corr, actor=nod.user, reason="tool_not_allowed")
 
 	def test_tools_list_description_omits_execute_action_while_execute_is_disabled(self) -> None:
 		manager = self.manager("list-exec-off")
@@ -605,16 +652,22 @@ class TestToolsAndTargets(NodMcpCase):
 			)  # any other tool is recorded as None, never echoed
 
 	def test_malformed_args_on_a_covered_call_are_still_audited(self) -> None:
-		"""O-N2: a covered ``tools/call`` whose ``args`` is not an object is still classified by the boundary and audited
-		(the boundary's own row, for a principal the gate does not handle)."""
+		"""O-N2: a covered ``tools/call`` whose ``args`` is not an object is still audited. A caller without a Nod role
+		is refused first by the default-deny gate (I3, one ``mcp_tool_refused`` row); a Nod principal reaches the
+		allowlist's own ``invalid_arguments`` refusal, which names the target."""
 		plain = self.residue.user("o-n2", [], keys=False)
 		body = rpc(
 			"tools/call", {"name": "call_method", "arguments": {"method": TICKET_DETAIL, "args": "bad"}}
 		)
-		_response, corr = self.mcp(self.bearer(plain), body)
-		rows = self.residue.audit_by_correlation(corr)
-		self.assertTrue(rows, "a malformed covered call must leave an audit row")
-		self.assertEqual(rows[0].action, TICKET_DETAIL)
+		response, corr = self.mcp(self.bearer(plain), body)
+		assert_native_mcp_refused(self, response, corr, plain.user)
+		nod = self.manager("o-n2-nod")
+		response, corr = self.mcp(self.bearer(nod), body)
+		self.envelope(response)
+		row = self.refusal_row(
+			corr, actor=nod.user, reason="invalid_arguments", result_code="invalid_request"
+		)
+		self.assertIn(TICKET_DETAIL, row.details)  # the refused target is recorded by name
 
 	def test_approve_action_is_refused_for_every_nod_role(self) -> None:
 		for role in NOD_ROLES:

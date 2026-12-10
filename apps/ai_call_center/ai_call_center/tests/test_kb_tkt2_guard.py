@@ -27,7 +27,7 @@ import frappe
 from ai_call_center import boundary, desk_guard, ticket_guard, ticket_rules, ticket_setup
 from ai_call_center.boundary import AI_RECEPTIONIST, ProtectedRecordError
 from ai_call_center.tests.kb_tkt2_support import TicketResidue, email_queue_count
-from ai_call_center.tests.support import error_type, http, unique
+from ai_call_center.tests.support import assert_native_mcp_refused, error_type, http, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 TICKET = "HD Ticket"
@@ -1009,7 +1009,8 @@ class TestAIPrincipalNativePaths(GuardTestCase):
 class TestAIFields(GuardTestCase):
 	def test_ai_fields_are_refused_for_staff_and_administrator_on_every_path(self) -> None:
 		"""E-06/E-10: a change to an AI field is refused (not silently reset) and audited, Administrator
-		included; REST, the bulk client API (HTTP 200) and an MCP document tool (HTTP 200, E-03)."""
+		included; REST and the bulk client API (HTTP 200). A desk agent's MCP document tool is refused earlier by the
+		default-deny native MCP gate (I3, not the field guard), see the last check."""
 		agent = self.tickets.agent()
 		ticket = self.tickets.ticket()
 		before = self.snapshot(ticket)
@@ -1050,14 +1051,6 @@ class TestAIFields(GuardTestCase):
 				{"data": {"docs": bulk}},
 				200,
 			),
-			(
-				{**agent.auth, "Accept": "application/json"},
-				agent.user,
-				"POST",
-				"/api/v2/mcp",
-				{"json_body": mcp},
-				200,
-			),
 		)
 		for headers, actor, method, url, kwargs, status in cases:
 			correlation_id = self.denied(headers, method, url, status=status, **kwargs)
@@ -1070,6 +1063,12 @@ class TestAIFields(GuardTestCase):
 			)
 			self.assertTrue(row.reason.startswith("protected_field_update:ai_"), row.reason)
 			self.assertNotIn("forged", row.reason)  # field names only, never values
+		# I3: the desk agent's MCP document tool never reaches the field guard (default-deny gate, one refusal row).
+		corr = self.residue.correlation("guard-mcp")
+		response = http(
+			"POST", "/api/v2/mcp", headers={**agent.auth, "Accept": "application/json", **corr}, json_body=mcp
+		)
+		assert_native_mcp_refused(self, response, corr["X-Correlation-ID"], agent.user)
 		self.assertEqual(self.snapshot(ticket), before)
 
 

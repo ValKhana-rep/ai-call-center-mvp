@@ -27,7 +27,7 @@ from frappe.core.doctype.communication.communication import get_contacts
 from ai_call_center import boundary, contact_guard, seeding
 from ai_call_center.boundary import AI_RECEPTIONIST
 from ai_call_center.contact_guard import ContactFieldProtected
-from ai_call_center.tests.support import http, in_new_connection, unique
+from ai_call_center.tests.support import assert_native_mcp_refused, http, in_new_connection, unique
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
 CONTACT = "Contact"
@@ -468,10 +468,10 @@ class TestNativeEntryPoints(ContactGuardTestCase):
 		self.assertFalse(frappe.db.exists(CONTACT, renamed))
 
 	def test_mcp_document_tools(self) -> None:
-		"""Criterion E: /api/v2/mcp ``create_document`` / ``update_document`` (desk users only). The
-		guard's refusal is an HTTP 200 tool error and is still audited; a Sales User succeeds. A desk
-		user without a Contact role is refused a create; a Helpdesk Agent is refused an edit of a Contact
-		it owns."""
+		"""Criterion E, I3: /api/v2/mcp ``create_document`` / ``update_document`` are closed to every caller without a
+		Nod record role (default deny, docs/12 §2.5). A desk user, a Helpdesk Agent (owner of ``owned``) and a Sales User
+		are each refused both calls: an HTTP 200 tool error with one ``mcp_tool_refused`` row and no write. The Contact
+		field guard itself is covered over REST by the other tests of this class."""
 		users = self.principals()
 		agent, sales, desk = users["agent"], users["sales"], users["desk"]
 		previous = frappe.db.get_single_value("System Settings", "enable_mcp")
@@ -487,45 +487,16 @@ class TestNativeEntryPoints(ContactGuardTestCase):
 		owned = self.make_contact(agent.user)
 		accept = {"Accept": "application/json"}
 
-		refusals = (
-			(
-				desk,
+		for caller in (desk, agent, sales):
+			for body in (
 				_mcp_call("create_document", {"doctype": CONTACT, "data": {"first_name": unique("mcp")}}),
-				None,
-				{"first_name", "full_name"},
-			),
-			(
-				agent,
-				_mcp_call(
-					"update_document", {"doctype": CONTACT, "name": owned, "data": {"last_name": "Mcp"}}
-				),
-				owned,
-				{"last_name", "full_name"},
-			),
-		)
-		for caller, body, name, fields in refusals:
-			response, _row = self.denied(
-				{**caller.auth, **accept},
-				"POST",
-				MCP,
-				actor=caller.user,
-				name=name,
-				fields=fields,
-				status=200,
-				json_body=body,
-			)
-			self.assertTrue(response.body["result"]["isError"], response.body)
+				_mcp_call("update_document", {"doctype": CONTACT, "name": owned, "data": {"last_name": "Mcp"}}),
+			):
+				corr = self.residue.correlation("contact-mcp")
+				response = http("POST", MCP, headers={**caller.auth, **accept, **corr}, json_body=body)
+				assert_native_mcp_refused(self, response, corr["X-Correlation-ID"], caller.user)
 		frappe.db.rollback()
 		self.assertEqual(frappe.db.get_value(CONTACT, owned, "last_name"), "Guard")
-
-		for body in (
-			_mcp_call("create_document", {"doctype": CONTACT, "data": {"first_name": unique("mcp")}}),
-			_mcp_call("update_document", {"doctype": CONTACT, "name": owned, "data": {"last_name": "Ok"}}),
-		):
-			response = self.allowed({**sales.auth, **accept}, "POST", MCP, json_body=body)
-			self.assertFalse(response.body["result"]["isError"], response.body)
-		frappe.db.rollback()
-		self.assertEqual(frappe.db.get_value(CONTACT, owned, "last_name"), "Ok")
 
 	def test_crm_and_helpdesk_contact_apis(self) -> None:
 		"""Criteria E/F: crm.api.contact.create_new / set_as_primary and helpdesk.api.contact
