@@ -363,6 +363,11 @@ class TestC1PureAllowlist(BoundaryTestCase):
 		)
 		self.assertEqual(self.refusal("run_report", "not-a-dict"), "flow_arguments_invalid")
 
+	def test_run_report_rejects_extra_arguments(self) -> None:
+		for extra in ({"limit": 5}, {"background": True}, {"user": "x"}):
+			args = {"report_name": "AI Team Queue", "filters": {"team": "A"}, **extra}
+			self.assertEqual(self.refusal("run_report", args), "report_argument_not_allowed")
+
 	def test_query_report_through_call_api_follows_the_mcp_report_rules(self) -> None:
 		ok = {
 			"method": QUERY_REPORT,
@@ -534,6 +539,50 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 		if frappe.db.exists("DocType", "Flow Trigger"):
 			self.skipTest("Flow is installed on this site: the site check is covered by the OMEN acceptance")
 		self.assertEqual(flow_guard.assert_flow_controls(), {})
+
+	def test_the_site_check_reports_every_violation_when_flow_is_present(self) -> None:
+		def get_all(doctype: str, filters: dict[str, Any] | None = None, pluck: str | None = None) -> list[str]:
+			if doctype == "Flow Trigger":
+				return ["TRG-B", "TRG-A"]
+			if doctype == "Flow Agent":
+				return ["Guest Helper"]
+			if doctype == "Has Role" and filters and filters.get("parenttype") == "User":
+				return ["b@example.test", "a@example.test", "a@example.test"]
+			if doctype == "Has Role":
+				return ["AI Supervisor"]
+			return []
+
+		with (
+			patch.object(frappe.db, "exists", return_value=True),
+			patch.object(frappe, "get_all", side_effect=get_all),
+			patch.object(frappe, "log_error") as log_error,
+		):
+			findings = flow_guard.assert_flow_controls()
+		self.assertEqual(
+			findings,
+			{
+				"enabled_flow_triggers": ["TRG-A", "TRG-B"],
+				"public_flow_agents": ["Guest Helper"],
+				"flow_user_holders": ["a@example.test", "b@example.test"],
+				"role_profiles_with_flow_user": ["AI Supervisor"],
+			},
+		)
+		log_error.assert_called_once()
+		message = log_error.call_args.kwargs["message"]
+		self.assertIn("enabled_flow_triggers: TRG-A, TRG-B", message)
+		self.assertIn("public_flow_agents: Guest Helper", message)
+		self.assertIn("flow_user_holders: a@example.test, b@example.test", message)
+		self.assertIn("role_profiles_with_flow_user: AI Supervisor", message)
+
+	def test_the_site_check_logs_nothing_when_flow_is_present_and_clean(self) -> None:
+		with (
+			patch.object(frappe.db, "exists", return_value=True),
+			patch.object(frappe, "get_all", return_value=[]),
+			patch.object(frappe, "log_error") as log_error,
+		):
+			findings = flow_guard.assert_flow_controls()
+		self.assertTrue(all(not names for names in findings.values()))
+		log_error.assert_not_called()
 
 	def test_the_site_check_is_registered_after_migrate(self) -> None:
 		self.assertIn("ai_call_center.flow_guard.assert_flow_controls", frappe.get_hooks("after_migrate"))

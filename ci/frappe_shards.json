@@ -72,7 +72,7 @@
       "seconds": 84
     },
     "ai_call_center.tests.test_flow_guard": {
-      "tests": 53,
+      "tests": 56,
       "seconds": 60.0
     },
     "ai_call_center.tests.test_handoff01_server": {

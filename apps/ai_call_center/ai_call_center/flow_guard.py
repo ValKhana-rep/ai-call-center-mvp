@@ -214,6 +214,8 @@ def refusal_for(roles: Iterable[str], tool: Any, args: Any) -> str | None:
 	if tool == FLOW_ACC_REPORT_TOOL:
 		if not isinstance(args, dict):
 			return "flow_arguments_invalid"
+		if set(args) - nod_mcp.REPORT_ARGUMENTS:
+			return "report_argument_not_allowed"  # fail closed on any extra key, as on the call_api path
 		filters = args.get("filters")
 		refusal = nod_mcp.report_refusal(
 			{"report_name": args.get("report_name"), "filters": {} if filters is None else filters}

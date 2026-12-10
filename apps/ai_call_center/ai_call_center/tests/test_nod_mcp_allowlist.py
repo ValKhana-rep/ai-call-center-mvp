@@ -820,7 +820,7 @@ class TestToolsAndTargets(NodMcpCase):
 			self.bearer(supervisor),
 			call_method(EXECUTE_ACTION, {"proposal_id": unique("nope"), "approval_id": "apv_x"}, key=unique("key")),
 		)
-		self.assertEqual(self.envelope(response)["code"], "execute_disabled")
+		self.assertEqual(self.tool_text(response), "execute_disabled")  # raised by the covered method, not the gate
 		self.assertEqual(self.proposals_of(supervisor.user), 0)
 
 	def test_execute_action_over_mcp_passes_the_gate_when_both_flags_are_set(self) -> None:
