@@ -26,6 +26,7 @@ import sys
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import wraps
 from types import ModuleType
 from typing import Any
 from unittest.mock import patch
@@ -211,6 +212,20 @@ def as_user(user: str) -> Iterator[None]:
 		yield
 	finally:
 		frappe.set_user("Administrator")
+
+
+@contextmanager
+def identity_filter_over(
+	module: ModuleType,
+	helper: str,
+	build: Callable[[Callable[..., Any]], Callable[..., Any]],
+	native: Callable[..., Any],
+) -> Iterator[Callable[..., Any]]:
+	"""Install ACC's identity filter (``build``, as ``install_identity_filters`` does) over the stand-in ``native`` for
+	one block: ``module.helper`` is the filtered stand-in, ``.__wrapped__`` the stand-in itself."""
+	installed = wraps(native)(build(native))
+	with patch.object(module, helper, installed):
+		yield installed
 
 
 def reissue_keys(principal: Principal) -> None:
@@ -1346,25 +1361,34 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		native = "crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log"
 		for name, party, match, readable in cases:
 			named = {"label": match.full_name, "image": match.image}
-			# The unwrapped CRM helper names the match even when it is hidden, so the refusal below is not vacuous.
-			with as_user(sales.user):
-				native_match = crm_call_log_doctype.get_call_contact.__wrapped__({}, match.phone_nos[0].phone)
-			# CRM 16.8 made the helper itself permission-aware (``get_contact(readable_only=...)``): a hidden match is no
-			# longer named by the unwrapped native. The ACC refusal asserted below is unchanged on both versions.
-			native_names = match.full_name if readable or not CRM_NATIVE_IS_PERMISSION_AWARE else None
-			self.assertEqual(native_match.get("full_name"), native_names, name)
 			expected = named if readable else {"label": "Unknown", "image": None}
 			v2_doctype_route = (
 				"POST",
 				"/api/v2/method/CRM%20Call%20Log/get_call_log",
 				{"data": {"name": name}},
 			)
-			for method, path, kwargs in (*routes(native, {"name": name}), v2_doctype_route):
-				response = http(method, path, headers={**sales.auth, **ACCEPT}, **kwargs)
-				self.assertEqual(response.status, 200, (path, response.body))
-				self.assertEqual(returned(path, response)[party], expected, (name, path))
-				if not readable:
-					self.assertNotIn(match.full_name, json.dumps(response.body), (name, path))
+
+			def names_the_match(call: Any, phone_number: Any, match: Any = match) -> dict[str, Any]:
+				return {"name": match.name, "full_name": match.full_name, "image": match.image}
+
+			# CRM 16.8's own helper is permission-aware and no longer names a hidden match, so the real native alone
+			# cannot show that ACC's filter refuses it. The filter goes over a native that names the match whoever asks
+			# (what 16.56 did): the refusal below is then the ACC filter's, and the test is not vacuous.
+			with identity_filter_over(
+				crm_call_log_doctype,
+				"get_call_contact",
+				upstream_guard._filtered_call_contact,
+				names_the_match,
+			) as installed:
+				with as_user(sales.user):
+					unfiltered = installed.__wrapped__({}, match.phone_nos[0].phone)
+				self.assertEqual(unfiltered.get("full_name"), match.full_name, name)
+				for method, path, kwargs in (*routes(native, {"name": name}), v2_doctype_route):
+					response = http(method, path, headers={**sales.auth, **ACCEPT}, **kwargs)
+					self.assertEqual(response.status, 200, (path, response.body))
+					self.assertEqual(returned(path, response)[party], expected, (name, path))
+					if not readable:
+						self.assertNotIn(match.full_name, json.dumps(response.body), (name, path))
 
 	def _make(self, doctype: str, values: dict[str, Any]) -> Any:
 		doc = frappe.get_doc({"doctype": doctype, **values}).insert(ignore_permissions=True)
@@ -1465,28 +1489,37 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 		with as_user(sales.user):
 			self.assertFalse(frappe.has_permission("CRM Lead", ptype="read", doc=others.name))
 			self.assertFalse(frappe.has_permission("Contact", ptype="read", doc=hidden.name))
-			# The unwrapped CRM helper names both hidden records, so the refusals below are not vacuous.
-			native = crm_call_log_doctype.get_call_contact.__wrapped__
-			# CRM 16.8's helper is permission-aware itself, so the unwrapped native names neither hidden record there.
-			self.assertEqual(
-				native({}, other_phone).get("full_name"),
-				None if CRM_NATIVE_IS_PERMISSION_AWARE else others.lead_name,
-			)
-			self.assertEqual(
-				native({}, hidden_phone).get("full_name"),
-				None if CRM_NATIVE_IS_PERMISSION_AWARE else hidden.full_name,
-			)
 
-		listing = self._post(
-			sales,
-			"crm.api.doc.get_data",
-			{
-				"doctype": "CRM Call Log",
-				"filters": {"name": ["in", list(expected)]},
-				"order_by": "creation desc",
-			},
-		)
-		feed = self._post(sales, "crm.api.activities.get_activities", {"name": own.name})
+		real_native = crm_call_log_doctype.get_call_contact.__wrapped__
+
+		def names_the_hidden_records(call: Any, phone_number: Any) -> Any:
+			# CRM 16.8's helper is permission-aware itself and names neither hidden record, so the real native alone
+			# cannot show that ACC's filter refuses them. This native names both whoever asks (what 16.56 did).
+			if str(phone_number).endswith(other_phone[-10:]):
+				return {"lead": others.name, "full_name": others.lead_name, "image": others.image}
+			if str(phone_number).endswith(hidden_phone[-10:]):
+				return {"name": hidden.name, "full_name": hidden.full_name, "image": hidden.image}
+			return real_native(call, phone_number)
+
+		with identity_filter_over(
+			crm_call_log_doctype,
+			"get_call_contact",
+			upstream_guard._filtered_call_contact,
+			names_the_hidden_records,
+		) as installed:
+			with as_user(sales.user):
+				self.assertEqual(installed.__wrapped__({}, other_phone).get("full_name"), others.lead_name)
+				self.assertEqual(installed.__wrapped__({}, hidden_phone).get("full_name"), hidden.full_name)
+			listing = self._post(
+				sales,
+				"crm.api.doc.get_data",
+				{
+					"doctype": "CRM Call Log",
+					"filters": {"name": ["in", list(expected)]},
+					"order_by": "creation desc",
+				},
+			)
+			feed = self._post(sales, "crm.api.activities.get_activities", {"name": own.name})
 		for label, response, calls in (
 			("get_data", listing, listing.message["data"]),
 			("get_activities", feed, feed.message[1]),
