@@ -22,7 +22,7 @@ Nothing at runtime. It records the decision so a reader of `nod/` knows that `RE
 
 ## What stays, and why
 
-- **The native MCP gate** (`apps/ai_call_center/ai_call_center/nod_mcp.py`) stays until native MCP is closed site-wide **and that closure is verified** (step 6). It is the control in place while MCP is enabled. Removing it earlier would reopen the endpoint. Its removal is a separate, later PR (step 7).
+- **The native MCP gate** (`apps/ai_call_center/ai_call_center/nod_mcp.py`) stays until native MCP is closed site-wide **and that closure is verified** (step 6). It is the control in place while MCP is enabled. Removing it earlier would reopen the endpoint. Its removal is a separate, later PR (step 7), after `enable_mcp = 0` is verified.
 - **Server-side policy and shared role set** stay: `nod_access.py`, `nod_read_audit.py`, `api/management.py`, `api/management_read.py`, `management.py`, and the ACC trusted boundary (`boundary.py`, protected doctypes, approval workflow, audit log). `NOD_RECORD_ROLES` is shared policy: the AI Team Queue report, `api/management_read.py` and the record policy in `nod_access.py` depend on it. It is **not** removed. At step 7 it is kept, or renamed together with every caller and its tests.
 - **Roles** stay. `AI Team Supervisor` and `AI Operations Manager` are product roles used by the team queue, the MIS reports and the seed users, not only by Nod.
 - **Tests and fixtures** stay until the entry preconditions are met and step 7 is approved: they are the regression suite for the server gate, and the Hub refresh reads the Nod test map (`NOD_TEST_MAP`, `deploy/refresh/fixtures.py`).
@@ -32,7 +32,7 @@ Nothing at runtime. It records the decision so a reader of `nod/` knows that `RE
 
 - **Hub Nod server v0.9.8** (remote mode) and its **two instances**: the supervisor instance (SUP-A) and the MIS instance (`mis.mgr`). Runbook details live outside the repo.
 - **NodAcc fallback** (local per-user v0.9.0 install, described at the end of `nod/README.md`). Its procedure is archived with `nod/README.md`; the owner decides whether to keep an archived note.
-- **Refresh fixtures and postcheck:** `deploy/refresh/fixtures.py` (`SUP_A`, `NOD_TEST_MAP`, `ensure_sup_a`) and `deploy/refresh/postcheck.py` (`SUP_A` and its supervisor-role check, around `:310`). Their retirement must be coordinated with the SUP-A role change and gate removal so the postcheck does not fail in between.
+- **Refresh fixtures and postcheck:** `deploy/refresh/fixtures.py` (`SUP_A`, `NOD_TEST_MAP`, `ensure_sup_a`) and `deploy/refresh/postcheck.py` (`SUP_A` and its supervisor-role check, around `:310`). The postcheck and SUP-A fixture change ships at step 5 (identity transition), before the SUP-A role is removed, so the postcheck does not fail in between; the remaining Nod fixtures go at step 7.
 - **Acceptance scripts:** `scripts/acceptance/acc_frappe_boundary.py` (native-MCP probe), `acc_collect.py`, `acc_voice_records.py`. The probe is **kept until closure is verified**, and after gate removal.
 - **`boundary.py` call sites** of `nod_mcp` (the gate, `shape_tools_list` and the refusal framing). Gate removal changes these together.
 - **Docs:** `nod/README.md` is archived after #42 merges (#42 edits it). `docs/research/nod-n8n.md` **stays as research**, pending a separate owner decision. Docs that cite Nod are reworded in one later docs PR.
@@ -43,34 +43,54 @@ Nothing at runtime. It records the decision so a reader of `nod/` knows that `RE
 
 ## Removal order (plan numbering)
 
+**Execution order is 0, 1, 2, 3, 4, 6, 5, 7, 8.** The numbers are the plan's, and step 6 (close MCP) runs before step 5 (identities).
+
 0. Repo only: this PR, held. No Hub contact.
 1. **Approval A.** The three entry preconditions are recorded; the owner approves the plan and the merge of this PR.
 2. **Stop new Nod use.** Stop the supervisor and MIS Nod instances. Issue no new tokens and allow no new code exchanges for the affected clients.
 3. **Credential retirement** (approval B). Details below.
 4. **Remove the Nod server** (approval C). Disconnect Connect MCP on the Hub, then stop and remove the v0.9.8 container. Keep the image and install record outside the repo.
-5. **Deactivate identities** (approval D), **only after step 6 closure is verified for product-role holders** (see below): SUP-A `enabled = 0`; `mis.mgr` stays active for Desk reports unless the owner decides otherwise. **Users are deactivated, never deleted.**
-6. **Close unnecessary external MCP access** (approval E), after the Flow verification below. PR #42 merged and deployed, including the 404-deferral fix.
-7. **Remove the Nod code** in a follow-up PR (approval F), only after step 6 is verified. Whether the gate itself goes depends on the step 6 end state.
+5. **Deactivate identities** (approval D), **only after step 6 closure is verified for product-role holders**: SUP-A `enabled = 0` and its `AI Team Supervisor` assignment removed; `mis.mgr` stays active for Desk reports unless the owner decides otherwise. **Users are deactivated, never deleted.** The retirement-aware postcheck and fixture change ships and is deployed at this step (see "Step 5 coordination").
+6. **Close external native MCP access** (approval E): `enable_mcp = 0`, set with the gate still in place, after the verification below. PR #42 merged and deployed, including the 404-deferral fix.
+7. **Remove the Nod gate, code and tests** in a follow-up PR (approval F), only after step 6 is verified.
 8. Docs and evidence PR.
 
-### Step 6 prerequisite: verify Flow and integrations (owner decision 10)
+### Step 6 prerequisite: the decision-10 verification (R8)
 
-Frappe's native AI capabilities are **not** disabled automatically. Before `enable_mcp = 0` is a step, verify whether it affects **Flow** or any required integration (n8n, Flow's own tools). Record the result in the evidence. Only unnecessary *external* MCP access is then disabled. Two end states:
+Frappe's native AI capabilities are **not** disabled automatically (owner decision 10). The verification is the read-only study `R8-ENABLE-MCP-IMPACT.md`, kept with the evidence folder. It found that `enable_mcp` gates only the `/api/v2/mcp` route handler (`frappe/mcp/__init__.py:10-12`), that **Flow, n8n and the voice worker do not use `/api/v2/mcp`**, and that **Nod is the only MCP client**. So the plan has **one end state: `enable_mcp = 0`**. Nothing in the plan keeps MCP enabled after Nod is retired.
 
-- **End state 1:** nothing needs MCP. `enable_mcp = 0`, set with the gate still in place; the gate is removed in step 7.
-- **End state 2:** Flow or an integration needs MCP. `enable_mcp` stays `1`, the **PR #42 default-deny gate is kept permanently**, and the Nod role holders are removed. Step 7 then removes only Nod-specific allowlist code, not the gate. The probes below apply to this end state (callers without an allowed role are refused by the gate, not answered 404).
+Two limits. R8 left **Insights unverified** (its source was not in the local tree), so **Insights must be rechecked at execution time**, and the result recorded in the evidence before step 6. And R8 is a static study: if the execution-time recheck finds any other MCP consumer, step 6 stops and the owner decides. That would be a new decision, not a branch of this plan.
 
 ### Order that matters: close first, then change roles, then remove the gate
 
-The plan lists identity changes as step 5 and closure as step 6. The safe order is:
+The safe order, which the execution order above implements:
 
-1. Choose the end state after the Flow verification. End state 1: set `enable_mcp = 0` on the deployed revision, **gate still in place**; the gate cannot be the reason for removing itself. End state 2: keep `enable_mcp = 1` and the gate permanently.
-2. Verify closure with **separate probes** for `GET`, `initialize`, `tools/list` and `tools/call`, each expecting, in end state 1, 404 with no `mcp_tool_refused` row (in end state 2, a gate refusal for callers without an allowed role), and each run as a Desk user **and as a product-role holder** (`AI Team Supervisor` or `AI Operations Manager`).
-3. Only then: role changes and identity deactivation.
-4. Only then (end state 1): gate removal (step 7).
-5. **Verify closure again after step 7**, with the same four probes.
+1. Set `enable_mcp = 0` on the deployed revision, **gate still in place**. The gate cannot be the reason for removing itself.
+2. Verify closure (probe matrix below) before any role change.
+3. Only then: role changes and identity deactivation (step 5).
+4. Only then: gate removal (step 7).
+5. **Verify closure again after step 5 and after step 7.**
 
-**Follow-up for the acceptance script (not written here).** The current probe in `acc_frappe_boundary.py` performs only a Desk `GET`. It needs separate `initialize`, `tools/list` and `tools/call` probes, a mode that runs them as a product-role holder, and a post-removal run. Keep the existing probe through all of this.
+#### Probe matrix (OWNER/RUNBOOK; record responses and row counts only)
+
+Run the four methods, `GET`, `initialize`, `tools/list` and `tools/call`, separately for each authentication path below. Read back the `enable_mcp` setting (it must read `0`) before and after each run.
+
+**Before gate removal** (steps 6 and 5; #42 deployed). The gate defers to Frappe's 404 only for callers without a Nod record role (`nod_mcp.gate()` on #42, `nod_mcp.py:463-468`), so a product-role holder reaches the gate's own credential checks first. Record the **observed** response for every path. The expectations below are what the #42 head `1e52823` should produce, to be confirmed on the deployed revision:
+
+| Path | Expected before gate removal |
+|---|---|
+| Anonymous (no credentials) | 404 from Frappe (it checks `enable_mcp` before authentication, `frappe/mcp/__init__.py:10-12`), nothing dispatched, no gate row. If a transport 401 is observed instead, record it; nothing is dispatched either way. |
+| Ordinary Desk session (no product role) | 404, nothing dispatched, no `mcp_tool_refused` row. |
+| Product-role Desk session (cookie; `AI Team Supervisor` or `AI Operations Manager`) | **Refused by the gate** as a non-OAuth credential (`credential_not_oauth`): a JSON-RPC 403, or the `isError` envelope for `tools/call`, with one `mcp_tool_refused` row. Nothing dispatched. This is **not** a 404, and it is not a failure. |
+| Product-role OAuth bearer | A **revoked** bearer (always available after step 3): refused by the gate, with a `mcp_tool_refused` row. If the owner supplies a live, owner-controlled test bearer for a product-role holder, the gate admits it to Frappe, which answers 404 with nothing dispatched and no row. A new test credential needs owner approval, goes through `request_secret`, and is revoked afterwards. |
+
+The mixed expectation is deliberate. An operator who sees a gate refusal for a product-role holder must **not** "fix" it by removing or bypassing the gate early; that is the inversion this section forbids.
+
+**After gate removal** (step 7, and the re-check): every path above returns Frappe's 404, nothing is dispatched, and no gate row is written.
+
+A code-level, all-caller disabled-mode short circuit in the gate would make the pre-removal answer uniform. It is an **optional follow-up**, not part of this PR, and nothing here requires it.
+
+**Follow-up for the acceptance script (not written here).** The current probe in `acc_frappe_boundary.py` performs only a Desk `GET`. It needs separate `initialize`, `tools/list` and `tools/call` probes, a mode per authentication path above, and a post-removal run. Keep the existing probe through all of this.
 
 ### Step 3 detail: credentials
 
@@ -85,29 +105,32 @@ Name and retire, per user and client:
 Procedure:
 
 1. **Inventory first.** List grants by OAuth client and by user (counts only). The per-user helper `staff_sessions.revoke_user_sessions` (`staff_sessions.py:125`) also clears Desk sessions and the API key for that user. Do not use it for a user who stays active (`mis.mgr`) until the inventory shows that is acceptable; revoke the bearer rows and codes directly for that user instead.
-2. **Stop new issuance and code exchanges** for the affected clients before revoking.
-3. **Account for an exchange already in flight.** A refresh or code exchange that passed validation before the revocation committed can still mint a row (known race, `docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md`, S1, around `:446`). Re-run the inventory after the revocation and revoke anything new.
-4. **Revoke before removing anything:** every Active bearer token to `Revoked`, every Valid authorization code to `Invalid`.
-5. **Verify:** a refresh with a revoked grant fails; the count of Active bearer tokens and Valid codes for these users and clients is 0. Record response codes and counts only, never token values.
+2. **Stop issuance, and verify it is stopped.** Block new authorizations, authorization-code exchanges and refreshes for the affected clients, using the OAuth client control below. Verify with a test request on each of the three paths that none issues a grant. Nothing is revoked yet.
+3. **Drain in-flight work.** An exchange or refresh that passed validation before the stop can still save and commit a bearer row (known race, `docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md`, S1, around `:446`; Frappe persists the row in `save_bearer_token`, `frappe/oauth.py:196`). After the stop is verified, wait for in-flight requests to finish (the longest request timeout, plus the web workers' queue), then re-inventory.
+4. **Final revocation sweep, after the drain:** every Active bearer token to `Revoked`, every Valid authorization code to `Invalid`. A zero count taken before the drain does not count.
+5. **Zero-count checks and refusals.** The count of Active bearer tokens and Valid codes for these users and clients is 0. A call made with a **revoked bearer** is refused (response code and audit row), and a **refresh with a revoked grant fails**. Record response codes and counts only, never token values.
 
-### OAuth client: disable, do not delete
+### OAuth client: restrict, do not delete
 
-Bearer tokens and authorization codes link to their OAuth client, and revocation keeps those links, so a normal client delete can fail and would destroy referenced records. The supported path:
+Bearer tokens and authorization codes link to their OAuth client, and revocation keeps those links, so a normal client delete can fail and would destroy referenced records. The pinned Frappe `OAuth Client` has **no enabled/disabled field**, and `scopes` is required, so "disable" and "clear scopes" are not available. The control is the following three settings **together**, an OWNER/RUNBOOK change, marked **verify on the pinned version at execution time**:
 
-1. Leave the bearer-token and code rows as `Revoked` / `Invalid`.
-2. **Disable the client, or set its scopes empty**, so it cannot issue grants. Do not delete it while any record references it.
-3. **Verify** that the client can no longer issue a grant (an authorization or token request is refused).
-4. Export affected client rows first (secrets and token values excluded).
+1. Set the client's **`allowed_roles` to a role nobody holds**. `validate_client_id` refuses a client whose allowed roles the session user does not hold (`frappe/oauth.py:17-25`; `user_has_allowed_role`, `frappe/integrations/doctype/oauth_client/oauth_client.py:66-69`). That check uses the session user's roles, so it cannot be assumed to bind the token endpoint, which is why the next two settings are included.
+2. **Rotate the client secret** and **clear `redirect_uris`**. The redirect-URI check (`frappe/oauth.py:27-40`) then fails for any authorization or code exchange. Whether the token endpoint also checks the secret is **to verify**: `authenticate_client` (`frappe/oauth.py:93-118`) does not visibly do so.
+3. **Verify that BOTH the authorization endpoint and the token endpoint refuse** for the client: a new authorization request, a code exchange and a refresh. A refusal on one request can come from its own scope or from an already-revoked grant, so use a request that would otherwise succeed. If either surface still issues, keep the step 2 issuance stop and stop the procedure until the owner chooses another control.
 
-**Rollback:** a revoked token cannot be restored. Re-enable or **recreate the client registration first**, then issue fresh credentials through `request_secret`, then reconnect the container. MCP may be re-enabled (`enable_mcp = 1`) **only with owner approval, with the gate restored and verified first**.
+**Record the prior configuration first** (`allowed_roles`, the redirect URIs, and a note that a secret existed; no secret values), together with the export of the affected client rows (token values excluded). **Rollback:** a revoked token cannot be restored. Restore `allowed_roles` and `redirect_uris` from the record **before** issuing anything fresh, then set a new client secret (the old one is not restored), then issue fresh credentials through `request_secret`, then reconnect the container. A fresh credential needs owner approval, and `enable_mcp = 1` may be re-enabled **only with owner approval, with the gate restored and verified first**. A step 7 revert does not reopen anything: `enable_mcp` stays `0`, and the client restriction stays until the owner restores it.
+
+### Step 5 coordination
+
+The refresh postcheck currently asserts that SUP-A holds `AI Team Supervisor` whenever the user exists, even if it is disabled (`deploy/refresh/postcheck.py`, around `:310`), and `ensure_sup_a` in `deploy/refresh/fixtures.py` provisions that role. Removing SUP-A's role at step 5 would otherwise fail the next refresh. So the **retirement-aware postcheck and fixture change ship, and are deployed to the Hub, at step 5, before the role is removed**, in a reviewed follow-up PR with the matching test updates (`tests/test_deploy_postcheck_supervisors.py`, `tests/test_deploy_fixtures_manifest.py`, not weakened). The shared policy and its tests stay; only the SUP-A Nod-identity assertions become retirement-aware. This is not part of the gate-removal PR.
 
 ### Step 7 coordination
 
-Gate removal changes together: the `boundary.py` call sites of `nod_mcp`; the refresh postcheck's SUP-A supervisor-role check (`postcheck.py`, around `:310`) and the SUP-A fixtures, so the postcheck never fails in the interim; and the Nod tests. `NOD_RECORD_ROLES` and the tests for the team queue, management reads and record policy are kept (or renamed with their callers).
+Gate removal changes together: the `boundary.py` call sites of `nod_mcp`, the remaining Nod fixtures (`NOD_TEST_MAP`) and the Nod tests. The postcheck and SUP-A fixture change is **already done at step 5**. `NOD_RECORD_ROLES` and the tests for the team queue, management reads and record policy are kept (or renamed with their callers).
 
 ## Audit preservation
 
 - `AI Action Log` rows of every type, `mcp_tool_refused` rows and the X-08 Nod read rows are **never deleted**, at any step or during rollback.
 - Before each step, affected rows are **exported** (read-only) to the evidence folder, with no token or key values.
-- OAuth Bearer Token and OAuth Client rows are **revoked or disabled, not deleted**, while any audit row or record refers to them.
-- Users are **deactivated, never deleted**; so are their roles and `HD Agent` rows.
+- OAuth Bearer Token, **OAuth Authorization Code** and OAuth Client rows are **revoked, invalidated or restricted, not deleted**, while any audit row or record refers to them.
+- Users are **deactivated, never deleted**. Role definitions and existing records are kept. What step 5 removes is the approved user's role assignment (SUP-A's `AI Team Supervisor`), after the record is exported. SUP-A is preserved as an existing user: **no `HD Agent` is created or deleted for it**.
