@@ -128,7 +128,20 @@ Insights (`frappe/insights`, pinned in `pins.json`, installed by `create-site.sh
 
 Also: grant `Insights User` only to named management users. That role makes the user a System User with Desk and MCP sign-in, so it must be reviewed against the MCP-execute-disabled rule. No AI principal receives any Insights role. Insights must not read `TP Call Log` numbers or transcripts, nor the free-text `reason` and `details` fields.
 
-Settings 1 to 5 are checked on every `bench migrate` by the `after_migrate` hook `ai_call_center.insights_security.assert_compliant`. When Insights is installed and its content breaks one of them, the migrate fails. The shipped dashboard specification is `apps/ai_call_center/ai_call_center/insights_dashboards.json`. Dashboards and their roles are listed in `E:\acc-work\frappe-upgrade\D8-MIS-DASHBOARDS.md`. Insights does not block native SQL for an Insights User, so setting 5 is detected after the fact and not prevented.
+Settings 1 to 5 are checked on every `bench migrate` by the `after_migrate` hook `ai_call_center.insights_security.assert_compliant`. When Insights is installed and its content breaks one of them, the migrate fails. Insights does not block native SQL for an Insights User, so setting 5 is detected after the fact and not prevented.
+
+Two more rules (owner decisions 3 and 4, 2026-12-10) are enforced by the same hook:
+
+6. **No data download for ordinary users.** `Insights Settings.allow_download` is written to `0` on every migrate, and a site where it is on is reported as non-compliant. Insights 3.51.2 reads it in `permissions.can_download` for every user; only users Insights treats as admins can still download.
+7. **No AI or Flow access through Insights.** Neither Insights role (`Insights User`, `Insights Admin`) may be an AI or Flow access role, and neither may hold a DocPerm or Custom DocPerm on an AI, protected or native protected DocType (`HD Ticket`, `Appointment`, `Contact`, `TP Call Log`). AI access comes only from the separately authorized Flow role.
+
+**Dashboards are deferred.** Insights is installed and configured, but no dashboard, chart or query is shipped. The MIS/DSS requirements must be determined and approved by the owner first (owner scope correction, 2026-12-10). Settings 1 to 7 already apply to any dashboard someone creates in the meantime.
+
+**Known limitations (each needs an owner decision; none is fixed here):**
+
+- Insights 3.51.2 `api/ai/*` endpoints are whitelisted to `Insights User` and cannot be switched off by a setting. Setting 7 stops an Insights role from granting AI or Flow access, but an `Insights User` can still call those endpoints.
+- Whether an `Insights User` can reach Frappe MCP is unverified.
+- The dashboard JPEG endpoint has no download gate, so `allow_download = 0` does not cover it.
 
 The exact Insights setting names are to be confirmed on OMEN staging before the first real-data use. Source: `E:\acc-work\frappe-upgrade\R3-INSIGHTS.md` and `R6-INFRA-SECURITY.md` section 5.
 

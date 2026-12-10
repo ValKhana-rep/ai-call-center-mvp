@@ -1,9 +1,7 @@
-"""Insights security settings (deploy/README.md 5.1; Council D3) and the shipped dashboard specification.
+"""Insights security settings (deploy/README.md 5.1; Council D3; owner decisions 3 and 4).
 
 * ``insights_security.violations``: each of settings 1 to 7 is refused on a snapshot that breaks it,
   and a compliant snapshot passes. These tests need no Insights content and no Frappe data.
-* The shipped specification (``insights_dashboards.json``) validates, and its sources match the
-  protected DocType list (``boundary.AUDITED_DOCTYPES``): AI Action Log is never a source.
 * On a site where Insights is installed, ``assert_compliant`` enforces setting 6 (download off) and
   passes against the live content. Only ``Insights Settings.allow_download`` is written, and the
   test database rolls it back.
@@ -16,7 +14,6 @@ from __future__ import annotations
 from frappe.tests.utils import FrappeTestCase
 
 from ai_call_center import insights_security as sec
-from ai_call_center import insights_specs as specs
 from ai_call_center.boundary import AUDITED_DOCTYPES
 
 PROTECTED = frozenset(AUDITED_DOCTYPES)
@@ -120,25 +117,6 @@ class InsightsSecurityRulesTests(FrappeTestCase):
 		self.assertEqual(len(found), 2)
 		self.assertTrue(any("stored-procedure" in m for m in found))
 		self.assertTrue(any("3 named Insights Admins" in m for m in found))
-
-
-class InsightsSpecificationTests(FrappeTestCase):
-	def test_shipped_specification_validates(self):
-		self.assertEqual(specs.validate(specs.load()), [])
-
-	def test_sources_are_protected_doctypes_or_known_native_doctypes_and_never_action_log(self):
-		self.assertNotIn("AI Action Log", specs.SOURCE_FIELDS)
-		for source in specs.SOURCE_FIELDS:
-			with self.subTest(source=source):
-				self.assertTrue(
-					source in PROTECTED or source in ("HD Ticket", "Appointment"),
-					f"{source} is neither a protected ACC DocType nor a reviewed native source",
-				)
-
-	def test_known_protected_doctypes_are_never_spec_sources(self):
-		for name in ("AI Action Log", "AI Settings", "TP Call Log"):
-			with self.subTest(name=name):
-				self.assertNotIn(name, specs.SOURCE_FIELDS)
 
 
 class InsightsLiveSiteTests(FrappeTestCase):
