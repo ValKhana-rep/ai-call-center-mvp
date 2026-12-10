@@ -53,6 +53,7 @@ from ai_call_center.boundary import (
 	PolicyRefused,
 	trusted_write,
 )
+from ai_call_center.session_ids import stored_sid
 
 PROPOSAL = "AI Management Proposal"
 TICKET = "HD Ticket"
@@ -317,11 +318,12 @@ def require_interactive_session() -> str:
 
 
 def _session_live(user: str, sid: str) -> bool:
-	"""The session row exists and is inside the idle window (``sessions.py:384-399, 514-520``)."""
+	"""The session row exists and is inside the idle window (``sessions.py:384-399, 514-520``). The row is matched on
+	its stored form of ``sid`` (I6: sha256 on Frappe v16.65.0, raw on v16.56.0)."""
 	return bool(
 		frappe.db.sql(
 			"SELECT 1 FROM `tabSessions` WHERE sid = %s AND user = %s AND lastupdate > %s LIMIT 1",
-			(sid, user, get_expired_threshold()),
+			(stored_sid(sid), user, get_expired_threshold()),
 		)
 	)
 
@@ -329,14 +331,22 @@ def _session_live(user: str, sid: str) -> bool:
 def approver_session_alive(approver: str | None, bound_hash: str | None) -> bool:
 	"""OC-9: the approver's bound Desk session still exists and is not idle-expired. Covers manual logout
 	and idle expiry (``delete_session``, ``sessions.py:82-98``; ``on_logout`` fires only on manual logout,
-	``auth.py:368-374``), an expired row not yet swept, and SEC-02d's ``clear_sessions``."""
+	``auth.py:368-374``), an expired row not yet swept, and SEC-02d's ``clear_sessions``.
+
+	The binding is ``session_hash`` of the STORED form of the sid (:func:`bind_session_hash`), and each row's stored
+	``sid`` is compared in that same form, so the comparison holds on both Frappe versions (I6)."""
 	if not approver or not bound_hash:
 		return False
 	rows = frappe.db.sql(
 		"SELECT sid FROM `tabSessions` WHERE user = %s AND lastupdate > %s",
 		(approver, get_expired_threshold()),
 	)
-	return any(_same(session_hash(sid), bound_hash) for (sid,) in rows)
+	return any(_same(session_hash(stored), bound_hash) for (stored,) in rows)
+
+
+def bind_session_hash(sid: str) -> str:
+	"""The approver binding for the raw session ``sid``: ``session_hash`` of its stored form (I6)."""
+	return session_hash(stored_sid(sid))
 
 
 # --- targets ----------------------------------------------------------------------------------------
@@ -798,7 +808,7 @@ def approve_action(*, proposal_id: str, approve: bool) -> Outcome:
 				status="approved",
 				approval_expires_at=expires_at,
 				approval_token_hash=approval_hash(row.name, row.action_hash, approval_id),
-				approver_session_hash=session_hash(sid),
+				approver_session_hash=bind_session_hash(sid),
 			)
 			issued["approval_id"] = approval_id
 			data.update(status="approved", expires_at=_rfc3339(expires_at))

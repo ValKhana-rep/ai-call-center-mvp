@@ -42,6 +42,7 @@ from frappe.model import no_value_fields, table_fields
 from frappe.sessions import clear_sessions
 
 from ai_call_center import boundary
+from ai_call_center.session_ids import stored_sid
 
 ACTION = "staff_session_revocation"
 RESULT_CODE = "credentials_revoked"
@@ -409,11 +410,12 @@ def _drop_revoked_session() -> None:
 	sid, user = session.get("sid"), session.get("user")
 	if not sid or sid == "Guest" or not user or user == "Guest":
 		return
-	if frappe.db.sql("SELECT 1 FROM `tabSessions` WHERE `sid` = %s LIMIT 1", (sid,)):
+	stored = stored_sid(sid)  # the form Frappe stores: raw (v16.56.0) or sha256 (v16.65.0, I6)
+	if frappe.db.sql("SELECT 1 FROM `tabSessions` WHERE `sid` = %s LIMIT 1", (stored,)):
 		return  # the common case: one indexed lookup (KEY `sid`)
 	# Revoked: drop the cached copy and resume natively, i.e. cache miss -> database miss ->
 	# `session_expired` -> Guest (frappe.sessions.Session.get_session_record), cookies cleared.
-	frappe.cache.hdel("session", sid)
+	frappe.cache.hdel("session", stored)
 	frappe.local.form_dict["sid"] = sid  # Session() reads (and pops) it before the cookie
 	from frappe.auth import LoginManager
 
