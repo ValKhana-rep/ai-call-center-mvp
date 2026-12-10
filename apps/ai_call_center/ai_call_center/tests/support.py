@@ -374,6 +374,14 @@ class Residue:
 				}
 			).db_insert()
 		if deferred:
+			# The insert saw only the AI role, so ``user_type`` was stored as ``Website User``. ``generate_keys`` below
+			# saves again with the desk role loaded, which flips it to ``System User``; the staff-session revocation hook
+			# (``staff_sessions.on_user_change``, SEC-02d) reads that as a ``user_type`` change and clears the API key and
+			# secret after commit, so every keyed request of this user would be 401. Store the type the desk role implies
+			# first (a plain write, no document events) so the later save is not a type change.
+			doc.reload()
+			doc.set_system_user()
+			frappe.db.set_value("User", doc.name, "user_type", doc.user_type, update_modified=False)
 			frappe.clear_cache(user=doc.name)
 		self.users.append(doc.name)
 		principal = Principal(doc.name)
