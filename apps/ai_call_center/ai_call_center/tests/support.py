@@ -337,9 +337,22 @@ class Residue:
 		return {"X-Correlation-ID": f"{self.correlation_prefix}-{label}-{frappe.generate_hash(length=6)}"}
 
 	def user(
-		self, label: str, roles: list[str], *, keys: bool = True, password: str | None = None
+		self,
+		label: str,
+		roles: list[str],
+		*,
+		keys: bool = True,
+		password: str | None = None,
+		ai_with_desk_role: bool = False,
 	) -> Principal:
+		"""Create a committed test user. ``ai_with_desk_role=True`` builds the state the User write guard
+		(``ai_principal_guard``) refuses, an AI role together with ``Agent`` / ``Agent Manager``, so a test can prove
+		the downstream defence-in-depth checks that must still refuse such an account. The desk roles are then written
+		as ``Has Role`` rows directly, as ``grant_employee_role`` in the E1 test does; production code has no such path."""
 		email = f"{unique(label)}@example.test"
+		from ai_call_center import ai_principal_guard
+
+		deferred = [r for r in roles if ai_with_desk_role and r in ai_principal_guard.DESK_ROLES]
 		doc = frappe.get_doc(
 			{
 				"doctype": "User",
@@ -347,9 +360,21 @@ class Residue:
 				"first_name": "FND02",
 				"last_name": label,
 				"send_welcome_email": 0,
-				"roles": [{"role": role} for role in roles],
+				"roles": [{"role": role} for role in roles if role not in deferred],
 			}
 		).insert(ignore_permissions=True)
+		for role in deferred:
+			frappe.get_doc(
+				{
+					"doctype": "Has Role",
+					"parent": doc.name,
+					"parenttype": "User",
+					"parentfield": "roles",
+					"role": role,
+				}
+			).db_insert()
+		if deferred:
+			frappe.clear_cache(user=doc.name)
 		self.users.append(doc.name)
 		principal = Principal(doc.name)
 		if keys:
