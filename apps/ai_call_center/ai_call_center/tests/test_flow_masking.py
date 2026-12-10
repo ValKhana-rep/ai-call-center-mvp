@@ -21,7 +21,7 @@ import frappe
 from frappe.tests.utils import FrappeTestCase
 from werkzeug.wrappers import Response
 
-from ai_call_center import boundary, flow_guard, flow_pilot_policy
+from ai_call_center import boundary, flow_guard, nod_mcp
 from ai_call_center.tests.support import unique
 from ai_call_center.tests.test_flow_guard import (
 	NATIVE_PATH,
@@ -86,7 +86,7 @@ class TestI10ResponseMasking(FrappeTestCase):
 	def test_the_three_acc_reports_run_synchronously_so_the_job_path_carries_no_report_result(self) -> None:
 		# frappe.flow.daemon.callback runs a prepared report in a background job, whose result is posted by the daemon,
 		# not in the callback response. None of the three ACC reports is prepared, so all their results are masked above.
-		for report in (flow_pilot_policy.TEAM_QUEUE, flow_pilot_policy.OPERATIONS_KPIS, flow_pilot_policy.STAFFING):
+		for report in nod_mcp.REPORT_FILTERS:  # every ACC report a Flow principal can reach, the assistant's two included
 			with self.subTest(report=report):
 				self.assertEqual(frappe.db.get_value("Report", report, "prepared_report"), 0)
 
