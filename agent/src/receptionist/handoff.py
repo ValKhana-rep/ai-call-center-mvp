@@ -245,31 +245,61 @@ def completion_key(grant_id: str) -> str:
     return "handoff-complete-" + hashlib.sha256(grant_id.encode()).hexdigest()[:32]
 
 
-_ESCALATIONS = itertools.count(1)  # process-wide order of warm-transfer escalations
+_ESCALATIONS = itertools.count(1)  # process-wide order in which this worker saw escalations
+
+# The server's order of an escalation: the creation time and name of its AI Operation, the very
+# keys the server sorts by when it picks the session of a ticket's latest escalation.
+ServerOrder = tuple[str, str]
+Rank = tuple[int, str, str, int]  # (has server order, creation, name, local order)
+
+
+def server_order(operation_id: str | None, data: Mapping[str, Any]) -> ServerOrder | None:
+    """The server's commit order of one escalation, from its trusted response (``operation_id``
+    and ``operation_creation``), or ``None`` when the server did not report it."""
+    creation = data.get("operation_creation")
+    if isinstance(creation, str) and creation and operation_id:
+        return creation, operation_id
+    return None
 
 
 class WarmTickets(set[str]):
-    """The tickets one call escalated as ``warm_transfer``, remembering the order of escalation
-    across every call of the process (a re-escalation counts as the latest). The server gives a
-    grant to the session of a ticket's LATEST escalation, so several live calls can hold the same
-    ticket while only the latest one can take a grant for it. Only :meth:`add` and :meth:`discard`
-    are used by the tool layer."""
+    """The tickets one call escalated as ``warm_transfer``, with the order of each escalation.
+    The server gives a grant to the session of a ticket's LATEST escalation (by AI Operation
+    creation, then name), so several live calls can hold the same ticket while only the latest
+    one can take a grant for it. The order kept here is the server's (``order`` of :meth:`add`),
+    not the time this worker happened to process the response; the order this worker saw
+    escalations in is only the fallback when the server reported none. Only :meth:`add` and
+    :meth:`discard` are used by the tool layer."""
 
     def __init__(self) -> None:
         super().__init__()
-        self._stamps: dict[str, int] = {}
+        self._seen: dict[str, int] = {}
+        self._orders: dict[str, ServerOrder] = {}
 
-    def add(self, ticket_id: str) -> None:
+    def add(self, ticket_id: str, order: ServerOrder | None = None) -> None:
         super().add(ticket_id)
-        self._stamps[ticket_id] = next(_ESCALATIONS)
+        self._seen[ticket_id] = next(_ESCALATIONS)
+        if order is not None:
+            current = self._orders.get(ticket_id)
+            if current is None or order > current:  # responses can arrive out of commit order
+                self._orders[ticket_id] = order
+
+    def add_escalation(
+        self, ticket_id: str, operation_id: str | None, data: Mapping[str, Any]
+    ) -> None:
+        """:meth:`add` with the order the server reported for this escalation's response."""
+        self.add(ticket_id, server_order(operation_id, data))
 
     def discard(self, ticket_id: object) -> None:
         super().discard(ticket_id)
         if isinstance(ticket_id, str):
-            self._stamps.pop(ticket_id, None)
+            self._seen.pop(ticket_id, None)
+            self._orders.pop(ticket_id, None)
 
-    def stamp(self, ticket_id: str) -> int:
-        return self._stamps.get(ticket_id, 0)
+    def rank(self, ticket_id: str) -> Rank:
+        order = self._orders.get(ticket_id)
+        seen = self._seen.get(ticket_id, 0)
+        return (0, "", "", seen) if order is None else (1, order[0], order[1], seen)
 
 
 class HandoffRuntime:
@@ -336,16 +366,16 @@ class HandoffRuntime:
 
     # --- 1. presentation ---------------------------------------------------------------------
 
-    def escalation_stamp(self, ticket_id: str) -> int | None:
+    def escalation_rank(self, ticket_id: str) -> Rank | None:
         """``None`` when ``ticket_id`` is not one of this call's warm-transfer tickets, else how
-        recently this call escalated it (higher = later; ``0`` when the call does not record the
-        order). The shared endpoint uses it to try the call with the LATEST escalation of a ticket
-        first, as the server does when it picks the session of a grant. Safe to read from the
-        listener's thread (single reads of a set and a dict)."""
+        recent this call's escalation of it is, in the server's own order (higher = later; a
+        call that does not record the order ranks lowest). The shared endpoint tries the call with
+        the LATEST escalation of a ticket first, as the server does when it picks the session of a
+        grant. Safe to read from the listener's thread (single reads of a set and a dict)."""
         tickets = self._warm_tickets()
         if ticket_id not in tickets:
             return None
-        return tickets.stamp(ticket_id) if isinstance(tickets, WarmTickets) else 0
+        return tickets.rank(ticket_id) if isinstance(tickets, WarmTickets) else (0, "", "", 0)
 
     def accepting(self, ticket_id: str | None = None) -> bool:
         """Whether this call could admit a human now: its session is live, it has escalated a

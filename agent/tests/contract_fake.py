@@ -492,6 +492,10 @@ def _escalate(call: Call) -> Result:
         "ticket_id": ticket.ticket_id,
         "handoff_status": ticket.handoff_status,
     }
+    if request_type == "warm_transfer":
+        # The operation's creation time (`api/ticket.py`): with the operation ID, the server's order
+        # of escalations. Strictly increasing here, in the order the site commits them.
+        data["operation_creation"] = site.next_operation_creation()
     if request_type == "callback":
         # `CB-<AI Operation name>` (`api/ticket.py`): the operation this call is journaled under.
         data["callback_ref"] = f"CB-{site.next_operation_id()}"
@@ -1885,6 +1889,7 @@ class FakeSite:
     tickets: list[FakeTicket] = field(default_factory=list)
     denials: list[tuple[str, str]] = field(default_factory=list)  # durable denial rows
     ticket_versions: int = 0
+    operations_created: int = 0
     # Booking state (BOOK-03) and the site clock (confirmation and slot expiry).
     now: datetime = field(default_factory=lambda: datetime(2026, 12, 1, 10, 0, tzinfo=LOCAL_TZ))
     booking_capacity: int = 1
@@ -1999,6 +2004,10 @@ class FakeSite:
     def next_ticket_modified(self) -> datetime:
         self.ticket_versions += 1
         return datetime(2026, 12, 1, 10, 0) + timedelta(microseconds=self.ticket_versions)
+
+    def next_operation_creation(self) -> str:
+        self.operations_created += 1
+        return f"2026-12-01 10:00:00.{self.operations_created:06d}"
 
     def next_operation_id(self) -> str:
         return f"AIOP-{len(self.journal) + 1:05d}"

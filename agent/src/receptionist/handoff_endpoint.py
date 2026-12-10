@@ -64,7 +64,7 @@ from typing import Final, Protocol
 from aiohttp import web
 
 from receptionist.config import HandoffSettings
-from receptionist.handoff import HandoffRuntime, RoomGrant
+from receptionist.handoff import HandoffRuntime, Rank, RoomGrant
 
 logger = logging.getLogger("receptionist.handoff.endpoint")
 
@@ -82,6 +82,7 @@ ROUTE_MAX_REQUESTS: Final = 30  # token presentations served per window per regi
 ROUTE_MAX_CALLS: Final = 10  # the cap scales with registered calls up to this many (anti-abuse)
 MAX_PROBES: Final = 3  # backend validations one request may cause, however many calls are waiting
 PROBE_TIMEOUT: Final = 10.0  # one call's validation; a stalled call never blocks the others
+ROUTE_DEADLINE: Final = 10.0  # the whole of one request's routing, however many calls it tries
 START_TIMEOUT: Final = 5.0
 
 
@@ -341,27 +342,46 @@ class HandoffRouter:
         self, entries: list[_Entry], token: str, ticket_id: str, budget: _Budget
     ) -> RoomGrant | None:
         """A request that names its ticket goes to the calls that escalated it, the LATEST
-        escalation first, one at a time: the server gives a grant to the session of a ticket's
-        latest escalation, so an earlier call that still lists the ticket (a live call whose caller
-        escalated it again in another call) is asked only if the later ones refuse, and never
-        uses up the request's validations before the current call is asked. The budget still caps
-        the backend work of the request, and the server still decides."""
-        ranked: list[tuple[int, int, _Entry]] = []
+        escalation first, one at a time. "Latest" is the server's own order (the creation and
+        name of the escalation's operation, as the server's choice of a grant's session), not the
+        order this worker happened to process the responses in. An earlier call that still lists
+        the ticket (a live call whose caller escalated it again in another call) is asked only if
+        the later ones refuse, and never uses up the request's validations before the current call
+        is asked. The budget still caps the backend work of the request and the server still
+        decides.
+
+        One deadline (:data:`ROUTE_DEADLINE`) covers the whole routing. No candidate is scheduled
+        once the validation budget is spent or the deadline has passed, so no loop is waited on
+        then; each candidate waits for its fair share of what is left, so a stalled call cannot
+        use up the time of the call that owns the grant."""
+        ranked: list[tuple[Rank, int, _Entry]] = []
         for position, entry in enumerate(entries):
-            stamp = entry.runtime.escalation_stamp(ticket_id)
-            if stamp is not None:
-                ranked.append((stamp, position, entry))
-        for _stamp, _position, entry in sorted(ranked, key=lambda r: r[:2], reverse=True):
-            grant = await self._probe(entry, token, ticket_id, budget)
+            rank = entry.runtime.escalation_rank(ticket_id)
+            if rank is not None:
+                ranked.append((rank, position, entry))
+        ranked.sort(key=lambda r: r[:2], reverse=True)
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + ROUTE_DEADLINE
+        for index, (_rank, _position, entry) in enumerate(ranked):
+            remaining = deadline - clock()
+            if remaining <= 0 or budget.left() <= 0:
+                break
+            share = remaining / (len(ranked) - index)
+            grant = await self._probe(entry, token, ticket_id, budget, min(share, PROBE_TIMEOUT))
             if grant is not None:
                 return grant
         return None
 
     async def _probe(
-        self, entry: _Entry, token: str, ticket_id: str | None, budget: _Budget
+        self,
+        entry: _Entry,
+        token: str,
+        ticket_id: str | None,
+        budget: _Budget,
+        timeout: float | None = None,
     ) -> RoomGrant | None:
         try:
-            return await self._ask(entry, token, ticket_id, budget)
+            return await self._ask(entry, token, ticket_id, budget, timeout or PROBE_TIMEOUT)
         except asyncio.CancelledError:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
@@ -388,14 +408,19 @@ class HandoffRouter:
 
     @classmethod
     async def _ask(
-        cls, entry: _Entry, token: str, ticket_id: str | None, budget: _Budget
+        cls,
+        entry: _Entry,
+        token: str,
+        ticket_id: str | None,
+        budget: _Budget,
+        timeout: float = PROBE_TIMEOUT,
     ) -> RoomGrant | None:
-        """Ask one call, with :data:`PROBE_TIMEOUT` on the validation. The call and this listener
-        (two event loops) contend for ONE :class:`_Decision`: if the call admits the staff member
-        first, the outcome is final, that work is never cancelled or timed out and its result is
-        waited for, so an admission that stands is always answered with its token; if this side
-        gives up first (timeout or cancellation), the call can no longer admit, so nothing it
-        recorded outlives a refusal."""
+        """Ask one call, with ``timeout`` (at most :data:`PROBE_TIMEOUT`) on the validation. The
+        call and this listener (two event loops) contend for ONE :class:`_Decision`: if the call
+        admits the staff member first, the outcome is final, that work is never cancelled or timed
+        out and its result is waited for, so an admission that stands is always answered with its
+        token; if this side gives up first (timeout or cancellation), the call can no longer admit,
+        so nothing it recorded outlives a refusal."""
         decision = _Decision()
         offer = cls._offer(entry.runtime, token, ticket_id, budget, decision)
         stop: Callable[[], object]
@@ -412,12 +437,16 @@ class HandoffRouter:
             waiter = asyncio.wrap_future(future)
             stop = future.cancel
         try:
-            return await asyncio.wait_for(asyncio.shield(waiter), PROBE_TIMEOUT)
+            return await asyncio.wait_for(asyncio.shield(waiter), timeout)
         except TimeoutError:
             if not decision.abandon():  # the call admitted first: collect its result
                 return await asyncio.shield(waiter)
             stop()
-            await asyncio.gather(waiter, return_exceptions=True)  # the cancelled work has ended
+            # Same-loop work is cancelled and awaited here; for a call on another loop `stop` only
+            # marks the future cancelled, so this does not wait for the call's own coroutine, which
+            # may still be running. Correctness never depends on that wait: the settled decision
+            # already makes the abandoned `present` return without recording an admission.
+            await asyncio.gather(waiter, return_exceptions=True)
             raise
         except asyncio.CancelledError:
             if decision.abandon():
@@ -456,6 +485,10 @@ class _Budget:
     def __init__(self, limit: int) -> None:
         self._left = limit
         self._lock = threading.Lock()
+
+    def left(self) -> int:
+        with self._lock:
+            return self._left
 
     def take(self) -> bool:
         with self._lock:
