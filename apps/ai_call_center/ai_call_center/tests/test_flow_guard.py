@@ -2321,11 +2321,40 @@ class TestAdmissionOfTurnsOnExistingSessions(_Audited):
 	def test_an_mcp_call_that_names_a_turn_method_is_not_the_one_a_cmd_runs(self) -> None:
 		"""With a ``cmd`` present Frappe runs only the ``cmd``: an unrelated ``cmd`` beside an MCP ``call_method`` of ``run``
 		runs no turn, so the MCP call's (decoy) arguments are not read and no lookup is made."""
-		form = {"cmd": "frappe.ping", **self.decoy_mcp_call("frappe.flow.api.api.run")}
-		form["params"]["arguments"]["args"] = {"session": "FS-OLD"}
+		form = {
+			"cmd": "frappe.ping",
+			"session": "FS-TOP",  # a legacy top-level session of the unrelated command: the one Frappe actually passes
+			**self.decoy_mcp_call("frappe.flow.api.api.run"),
+		}
+		form["params"]["arguments"]["args"] = {"session": "FS-OLD"}  # a different, nested (ignored) session
 		self.turn(path="/api/v2/mcp", form=form)
 		self.assertEqual(self.lookups, [])
 		self.log_action.assert_not_called()
+
+	def test_a_harmless_cmd_beside_an_ignored_target_and_a_legacy_session_is_not_refused(self) -> None:
+		"""Sol #45 post-merge (medium): the winning ``cmd`` is classified before the path or an MCP target. A non-Flow
+		``cmd`` (on the MCP path with an ignored ``call_method`` of ``run``, or on a Flow ``run`` URL) with a top-level
+		``session`` runs no Flow turn, so it must not produce ``flow.session_refused`` or a session lookup."""
+		mcp = {"cmd": "frappe.ping", "session": "FS-TOP", **self.decoy_mcp_call("frappe.flow.api.api.run")}
+		mcp["params"]["arguments"]["args"] = {"session": "FS-NESTED"}
+		for path, form in (
+			("/api/v2/mcp", mcp),
+			("/api/method/frappe.flow.api.api.run", {"cmd": "frappe.ping", "session": "FS-TOP"}),
+		):
+			with self.subTest(path=path):
+				self.log_action.reset_mock()
+				self.turn(path=path, form=form)
+				self.assertEqual(self.lookups, [])
+				self.log_action.assert_not_called()
+
+	def test_a_real_flow_cmd_with_a_bad_session_is_still_refused_whatever_the_path(self) -> None:
+		"""Positive control: the winning ``cmd`` is a Flow turn, so its top-level session is checked even when the path or
+		an MCP target names something else."""
+		for path in ("/api/method/frappe.ping", "/api/v2/mcp"):
+			with self.subTest(path=path):
+				form = {"cmd": "frappe.flow.api.api.run", "session": "FS-OLD", **self.decoy_mcp_call()}
+				self.assert_refused(path=path, form=form)
+				self.assertEqual(self.lookups[-1], "FS-OLD")
 
 	def test_a_function_that_resolves_to_a_turn_method_under_another_flow_name_is_checked(self) -> None:
 		def run() -> None:
