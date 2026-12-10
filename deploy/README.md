@@ -128,6 +128,8 @@ Insights (`frappe/insights`, pinned in `pins.json`, installed by `create-site.sh
 
 Also: grant `Insights User` only to named management users. That role makes the user a System User with Desk and MCP sign-in, so it must be reviewed against the MCP-execute-disabled rule. No AI principal receives any Insights role. Insights must not read `TP Call Log` numbers or transcripts, nor the free-text `reason` and `details` fields.
 
+Settings 1 to 5 are checked on every `bench migrate` by the `after_migrate` hook `ai_call_center.insights_security.assert_compliant`. When Insights is installed and its content breaks one of them, the migrate fails. The shipped dashboard specification is `apps/ai_call_center/ai_call_center/insights_dashboards.json`. Dashboards and their roles are listed in `E:\acc-work\frappe-upgrade\D8-MIS-DASHBOARDS.md`. Insights does not block native SQL for an Insights User, so setting 5 is detected after the fact and not prevented.
+
 The exact Insights setting names are to be confirmed on OMEN staging before the first real-data use. Source: `E:\acc-work\frappe-upgrade\R3-INSIGHTS.md` and `R6-INFRA-SECURITY.md` section 5.
 
 ## 6. Verification Scope and Deferred Steps

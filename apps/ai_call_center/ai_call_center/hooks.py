@@ -50,6 +50,9 @@ after_migrate = [
 	"ai_call_center.automation_guard.flag_automation_rows",
 	# Council D2 pilot agent (flow_pilot.py): off unless the site enables it, the masking hook exists and an OpenRouter key is set.
 	"ai_call_center.flow_pilot.ensure_pilot_config",
+	# D3 (deploy/README.md 5.1): fails the migrate when Insights content breaks one of the five security settings.
+	# Insights is installed before this app (create-site.sh order), so its shipped-content imports have already run.
+	"ai_call_center.insights_security.assert_compliant",
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
