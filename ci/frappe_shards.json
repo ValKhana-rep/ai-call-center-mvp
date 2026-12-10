@@ -211,6 +211,10 @@
       "tests": 2,
       "seconds": 6.3
     },
+    "ai_call_center.tests.test_sec42_nod_mcp_execute": {
+      "tests": 2,
+      "seconds": 60
+    },
     "ai_call_center.tests.test_setup_wizard_guard": {
       "tests": 7,
       "seconds": 40
