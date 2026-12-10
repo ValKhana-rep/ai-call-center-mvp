@@ -1,0 +1,63 @@
+{
+ "charts": [],
+ "content": "[{\"id\":\"acc-cc-h\",\"type\":\"header\",\"data\":{\"text\":\"Call Center\",\"col\":12}},{\"id\":\"acc-cc-1\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Escalation join\",\"col\":4}},{\"id\":\"acc-cc-2\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Call history\",\"col\":4}},{\"id\":\"acc-cc-3\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Helpdesk tickets\",\"col\":4}}]",
+ "custom_blocks": [],
+ "docstatus": 0,
+ "doctype": "Workspace",
+ "for_user": "",
+ "hide_custom": 0,
+ "icon": "",
+ "idx": 0,
+ "indicator_color": "green",
+ "is_hidden": 0,
+ "label": "ACC Call Center",
+ "link_type": "DocType",
+ "links": [],
+ "module": "AI Call Center",
+ "name": "ACC Call Center",
+ "number_cards": [],
+ "public": 0,
+ "quick_lists": [],
+ "roles": [
+  {
+   "doctype": "Has Role",
+   "role": "Agent"
+  },
+  {
+   "doctype": "Has Role",
+   "role": "Agent Manager"
+  }
+ ],
+ "shortcuts": [
+  {
+   "color": "",
+   "doc_view": "",
+   "icon": "",
+   "label": "Escalation join",
+   "link_to": "",
+   "type": "URL",
+   "url": "/ai-call-center/join"
+  },
+  {
+   "color": "",
+   "doc_view": "List",
+   "icon": "",
+   "label": "Call history",
+   "link_to": "TP Call Log",
+   "type": "DocType",
+   "url": ""
+  },
+  {
+   "color": "",
+   "doc_view": "List",
+   "icon": "",
+   "label": "Helpdesk tickets",
+   "link_to": "HD Ticket",
+   "type": "DocType",
+   "url": ""
+  }
+ ],
+ "standard": 1,
+ "title": "ACC Call Center",
+ "type": "Workspace"
+}

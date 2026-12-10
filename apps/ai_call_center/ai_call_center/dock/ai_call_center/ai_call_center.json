@@ -1,0 +1,38 @@
+{
+ "app": "ai_call_center",
+ "docstatus": 0,
+ "doctype": "Dock",
+ "idx": 0,
+ "items": [
+  {
+   "added": 0,
+   "hidden": 0,
+   "icon": "",
+   "link_to": "ACC Call Center",
+   "link_type": "Workspace",
+   "title": "Call Center",
+   "url": ""
+  },
+  {
+   "added": 0,
+   "hidden": 0,
+   "icon": "",
+   "link_to": "ACC Management",
+   "link_type": "Workspace",
+   "title": "Management",
+   "url": ""
+  },
+  {
+   "added": 0,
+   "hidden": 0,
+   "icon": "",
+   "link_to": "ACC Flow",
+   "link_type": "Workspace",
+   "title": "Flow",
+   "url": ""
+  }
+ ],
+ "name": "ai_call_center",
+ "standard": 1,
+ "user": ""
+}

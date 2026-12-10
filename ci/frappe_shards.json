@@ -59,6 +59,10 @@
       "tests": 12,
       "seconds": 3.8
     },
+    "ai_call_center.tests.test_desk_visibility": {
+      "tests": 7,
+      "seconds": 15
+    },
     "ai_call_center.tests.test_e1_agent_appointment_read": {
       "tests": 34,
       "seconds": 97.2

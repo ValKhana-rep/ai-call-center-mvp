@@ -7,6 +7,19 @@ app_description = "AI call-center policy boundary, operation journal, and audit 
 app_email = "ops@example.test"
 app_license = "AGPL-3.0-or-later"
 
+# Unified desktop (D13): one apps-screen tile for the Call Center. `has_permission` hides it from every user who
+# holds no ACC workspace role, and from every AI principal. The rail under it is the shipped Dock record
+# (dock/ai_call_center/ai_call_center.json); each row is a Workspace that carries its own role list.
+add_to_apps_screen = [
+	{
+		"name": "ai_call_center",
+		"logo": "/assets/ai_call_center/images/acc-call-center.svg",
+		"title": "Call Center",
+		"route": "/app/acc-call-center",
+		"has_permission": "ai_call_center.desk_access.has_call_center_access",
+	}
+]
+
 # Apps
 # ------------------
 

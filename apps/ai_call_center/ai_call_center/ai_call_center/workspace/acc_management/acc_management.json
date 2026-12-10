@@ -1,0 +1,59 @@
+{
+ "charts": [],
+ "content": "[{\"id\":\"acc-mg-h\",\"type\":\"header\",\"data\":{\"text\":\"Management\",\"col\":12}},{\"id\":\"acc-mg-1\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Insights\",\"col\":4}},{\"id\":\"acc-mg-2\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Management proposals\",\"col\":4}},{\"id\":\"acc-mg-3\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"AI Action Log\",\"col\":4}}]",
+ "custom_blocks": [],
+ "docstatus": 0,
+ "doctype": "Workspace",
+ "for_user": "",
+ "hide_custom": 0,
+ "icon": "",
+ "idx": 0,
+ "indicator_color": "blue",
+ "is_hidden": 0,
+ "label": "ACC Management",
+ "link_type": "DocType",
+ "links": [],
+ "module": "AI Call Center",
+ "name": "ACC Management",
+ "number_cards": [],
+ "public": 0,
+ "quick_lists": [],
+ "roles": [
+  {
+   "doctype": "Has Role",
+   "role": "Agent Manager"
+  }
+ ],
+ "shortcuts": [
+  {
+   "color": "",
+   "doc_view": "",
+   "icon": "",
+   "label": "Insights",
+   "link_to": "",
+   "type": "URL",
+   "url": "/insights"
+  },
+  {
+   "color": "",
+   "doc_view": "List",
+   "icon": "",
+   "label": "Management proposals",
+   "link_to": "AI Management Proposal",
+   "type": "DocType",
+   "url": ""
+  },
+  {
+   "color": "",
+   "doc_view": "List",
+   "icon": "",
+   "label": "AI Action Log",
+   "link_to": "AI Action Log",
+   "type": "DocType",
+   "url": ""
+  }
+ ],
+ "standard": 1,
+ "title": "ACC Management",
+ "type": "Workspace"
+}

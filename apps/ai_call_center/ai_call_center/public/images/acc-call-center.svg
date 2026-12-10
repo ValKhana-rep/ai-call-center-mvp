@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Call Center">
+  <rect width="64" height="64" rx="14" fill="#1f5fae"/>
+  <path d="M14 36v-6a18 18 0 0 1 36 0v6" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
+  <rect x="10" y="34" width="9" height="14" rx="3" fill="#ffffff"/>
+  <rect x="45" y="34" width="9" height="14" rx="3" fill="#ffffff"/>
+  <path d="M46 48c0 4-4 6-12 6h-4" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>
+</svg>

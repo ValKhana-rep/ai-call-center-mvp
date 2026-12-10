@@ -1,0 +1,41 @@
+{
+ "charts": [],
+ "content": "[{\"id\":\"acc-fl-h\",\"type\":\"header\",\"data\":{\"text\":\"Flow (pilot)\",\"col\":12}},{\"id\":\"acc-fl-1\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Flow\",\"col\":4}}]",
+ "custom_blocks": [],
+ "docstatus": 0,
+ "doctype": "Workspace",
+ "for_user": "",
+ "hide_custom": 0,
+ "icon": "",
+ "idx": 0,
+ "indicator_color": "purple",
+ "is_hidden": 0,
+ "label": "ACC Flow",
+ "link_type": "DocType",
+ "links": [],
+ "module": "AI Call Center",
+ "name": "ACC Flow",
+ "number_cards": [],
+ "public": 0,
+ "quick_lists": [],
+ "roles": [
+  {
+   "doctype": "Has Role",
+   "role": "ACC Flow Pilot"
+  }
+ ],
+ "shortcuts": [
+  {
+   "color": "",
+   "doc_view": "",
+   "icon": "",
+   "label": "Flow",
+   "link_to": "",
+   "type": "URL",
+   "url": "/flow"
+  }
+ ],
+ "standard": 1,
+ "title": "ACC Flow",
+ "type": "Workspace"
+}
