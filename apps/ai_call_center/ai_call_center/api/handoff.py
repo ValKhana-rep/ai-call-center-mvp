@@ -191,6 +191,7 @@ def complete(handoff_token: str, participant_identity: str) -> Outcome:
 				{"ai_handoff_status": handoff.TRANSFERRED, "ai_last_operation": op.name},
 			)
 		handoff.revoke_for_session(session_id, reason="handoff_completed")
+		sessions.stamp_once(session_id, "handoff_joined_at", sessions.utcnow())  # I4b: the human is connected
 		completed_at = rfc3339(grant.consumed_at)
 		return journal.DomainResult(
 			data={

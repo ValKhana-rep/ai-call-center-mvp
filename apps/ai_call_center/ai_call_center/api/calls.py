@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 import frappe
 from frappe.utils import escape_html, get_system_timezone
 
-from ai_call_center import call_redaction, journal, sessions
+from ai_call_center import call_redaction, journal, operating_metrics, sessions
 from ai_call_center.api.session import choice
 from ai_call_center.boundary import (
 	Field,
@@ -113,6 +113,8 @@ def _write(
 	redacted: str,
 	redactions: int,
 	outcome: str,
+	session_id: str,
+	call_result: str,
 ) -> journal.DomainResult:
 	if frappe.db.exists(CALL_LOG, call_id):
 		raise PolicyRefused("call_already_logged")
@@ -129,7 +131,7 @@ def _write(
 			"id": call_id,
 			"telephony_medium": "Manual",
 			"type": DIRECTIONS[direction],
-			"status": "Completed",
+			"status": operating_metrics.telephony_status(call_result),  # I4b: a real status, not always Completed
 			"from": CALLER_SIDE if inbound else AI_SIDE,
 			"to": AI_SIDE if inbound else CALLER_SIDE,
 			"receiver": user if inbound else None,
@@ -147,6 +149,8 @@ def _write(
 	except frappe.DuplicateEntryError, frappe.UniqueValidationError:
 		frappe.clear_messages()
 		raise PolicyRefused("call_already_logged") from None
+	# I4b: the session carries the same result as its call log (provisional until end_session refines it).
+	frappe.db.set_value(sessions.SESSION_DOCTYPE, session_id, "call_result", call_result, update_modified=False)
 	content = summary_content(doc.name, outcome, redacted)
 	for doctype, name in ((CALL_LOG, doc.name), *((row["link_doctype"], row["link_name"]) for row in links)):
 		frappe.get_doc(
@@ -165,6 +169,7 @@ def _write(
 		# Names of what changed only: never the summary text, a contact name or a phone number.
 		allowed_diff={
 			"tp_call_log": [None, doc.name],
+			"call_result": [None, call_result],
 			"linked_doctypes": [row["link_doctype"] for row in links],
 			"summary_redactions": redactions,
 		},
@@ -213,6 +218,10 @@ def log_call(
 	if contact and not frappe.db.exists("Contact", contact):
 		contact = None
 	call_id = f"{CALL_ID_PREFIX}{session_id}"
+	# I4b: what the caller got, from the outcome and the handoff already committed on this session. Measured
+	# usage is not known yet (the agent sends it at end_session, after this call), so end_session refines it.
+	handoff_joined = bool(frappe.db.get_value(sessions.SESSION_DOCTYPE, session_id, "handoff_joined_at"))
+	call_result = operating_metrics.classify(outcome, handoff_joined=handoff_joined)
 	# The fingerprint covers the REDACTED summary: the journal never holds a digest of the raw text, and
 	# two summaries that differ only in redacted values are the same logical request.
 	redacted, redactions = call_redaction.redact(summary)
@@ -237,6 +246,8 @@ def log_call(
 			redacted=redacted,
 			redactions=redactions,
 			outcome=outcome,
+			session_id=session_id,
+			call_result=call_result,
 		),
 		events=EVENTS,
 	)

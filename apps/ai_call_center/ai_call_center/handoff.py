@@ -226,6 +226,7 @@ def issue(*, session_id: str, ticket: str, escalation_operation: str) -> tuple[D
 	)
 	with trusted_write():
 		doc.insert(ignore_permissions=True)
+	sessions.stamp_once(session_id, "handoff_attempted_at", sessions.utcnow())  # I4b: a join was attempted
 	return doc, handoff_token
 
 

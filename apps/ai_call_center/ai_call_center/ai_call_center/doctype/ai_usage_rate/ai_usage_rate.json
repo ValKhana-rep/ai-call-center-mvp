@@ -1,12 +1,14 @@
 {
  "actions": [],
  "creation": "2026-12-10 12:00:00.000000",
- "description": "One model's rates for the AI operating cost estimate (I4). Blank rates price nothing.",
+ "description": "One price version of one model (I4b): the rates that apply to calls that start on or after the effective-from date. Blank rates price nothing.",
  "doctype": "DocType",
  "editable_grid": 1,
  "engine": "InnoDB",
  "field_order": [
   "model",
+  "effective_from",
+  "price_version",
   "llm_input_usd_per_million_tokens",
   "llm_output_usd_per_million_tokens",
   "stt_usd_per_minute",
@@ -23,15 +25,29 @@
    "description": "The model name the agent reports (AI Session Model)."
   },
   {
+   "fieldname": "effective_from",
+   "fieldtype": "Date",
+   "in_list_view": 1,
+   "label": "Effective From",
+   "reqd": 1,
+   "description": "Calls that start on or after this day use this price version (until a later one takes over)."
+  },
+  {
+   "fieldname": "price_version",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Price Version",
+   "read_only": 1,
+   "description": "Set from the model and the effective-from date. The version stored on each estimated session."
+  },
+  {
    "fieldname": "llm_input_usd_per_million_tokens",
    "fieldtype": "Currency",
-   "in_list_view": 1,
    "label": "LLM Input USD / 1M tokens"
   },
   {
    "fieldname": "llm_output_usd_per_million_tokens",
    "fieldtype": "Currency",
-   "in_list_view": 1,
    "label": "LLM Output USD / 1M tokens"
   },
   {

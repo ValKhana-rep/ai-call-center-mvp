@@ -8,6 +8,8 @@ production rates. Everything committed is removed in cleanup (sessions, rate row
 
 from __future__ import annotations
 
+from datetime import date
+
 import frappe
 from frappe.utils import flt
 
@@ -17,6 +19,7 @@ from ai_call_center.tests.test_sec02b_session import END_PATH, SessionTestCase, 
 RATE_MODEL = "i4-test-model"
 RATE_ROW = {
 	"model": RATE_MODEL,
+	"effective_from": date(2026, 1, 1),
 	"llm_input_usd_per_million_tokens": 2.0,
 	"llm_output_usd_per_million_tokens": 8.0,
 	"stt_usd_per_minute": 0.5,
@@ -93,6 +96,7 @@ class TestUsageStoredOnEnd(UsageTestCase):
 		self.assertEqual(row.usage_handoff_status, "transferred")
 		self.assertEqual(row.usage_human_took_over, 1)
 		self.assertAlmostEqual(flt(row.usage_estimated_cost, 6), EXPECTED_COST, places=6)
+		self.assertEqual(row.usage_price_version, f"{RATE_MODEL}@2026-01-01")  # I4b: the version that priced it
 
 	def test_absent_keys_stay_empty_never_zero(self) -> None:
 		partial = {"provider": "gemini-live", "model": RATE_MODEL, "turns": 0, "error_count": 0}

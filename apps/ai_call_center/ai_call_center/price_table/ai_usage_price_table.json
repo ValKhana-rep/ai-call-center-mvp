@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "note": "Versioned AI price table (I4b) seed. Rates are blank on purpose: no vendor price is committed. The owner enters each rate on the site (AI Usage Rates). A blank rate prices nothing, so a call with no priced rate has no cost estimate. A later effective-from row supersedes an earlier one for calls that start on or after its date; an existing row is never overwritten by the seed.",
+ "rows": [
+  {"model": "gemini-3.8-live", "effective_from": "2026-01-01", "llm_input_usd_per_million_tokens": null, "llm_output_usd_per_million_tokens": null, "stt_usd_per_minute": null, "tts_usd_per_minute": null, "tts_usd_per_million_characters": null},
+  {"model": "gemini-3.8-live-extended-thinking", "effective_from": "2026-01-01", "llm_input_usd_per_million_tokens": null, "llm_output_usd_per_million_tokens": null, "stt_usd_per_minute": null, "tts_usd_per_minute": null, "tts_usd_per_million_characters": null},
+  {"model": "gemini-3.1-flash-live-preview", "effective_from": "2026-01-01", "llm_input_usd_per_million_tokens": null, "llm_output_usd_per_million_tokens": null, "stt_usd_per_minute": null, "tts_usd_per_minute": null, "tts_usd_per_million_characters": null},
+  {"model": "gemini-2.5-flash-native-audio-preview-12-2025", "effective_from": "2026-01-01", "llm_input_usd_per_million_tokens": null, "llm_output_usd_per_million_tokens": null, "stt_usd_per_minute": null, "tts_usd_per_minute": null, "tts_usd_per_million_characters": null},
+  {"model": "google/gemma-4-31b-it", "effective_from": "2026-01-01", "llm_input_usd_per_million_tokens": null, "llm_output_usd_per_million_tokens": null, "stt_usd_per_minute": null, "tts_usd_per_minute": null, "tts_usd_per_million_characters": null}
+ ]
+}

@@ -317,6 +317,14 @@ def rotate_credential(session: Document) -> str:
 	return f"{session.name}.{secret}"
 
 
+def stamp_once(session_id: str, field: str, moment: datetime) -> None:
+	"""I4b: record a handoff milestone on the session the first time it happens (later calls keep the first
+	time). Called inside the request that already holds the session row (the grant issue or the completion), so
+	it adds no lock of its own and writes nothing else. The clock is :func:`utcnow` (UTC)."""
+	if not frappe.db.get_value(SESSION_DOCTYPE, session_id, field):
+		frappe.db.set_value(SESSION_DOCTYPE, session_id, field, moment, update_modified=False)
+
+
 def end_session(session: Document, *, outcome: str) -> None:
 	"""End the session; its credential is refused from then on (``session_expired``, ``ai_session_ended``).
 

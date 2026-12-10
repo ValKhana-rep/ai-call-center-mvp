@@ -1,8 +1,10 @@
 """Non-destructive synthetic seed for the Demo Clinic MVP.
 
-The committed, numbered files in ``ai_call_center/seed/`` are the ONLY seed source. Their records
+The committed, numbered files in ``ai_call_center/seed/`` are the ONLY seed source for records. Their records
 are applied in filename order by :func:`seed`, which runs on ``after_install`` and
-``after_migrate``. Seeding is insert-if-missing: a record whose doctype + name already exists is
+``after_migrate``. The one other input is the versioned AI price table (I4b): :func:`seed` ends by calling
+``operating_metrics.seed_price_table``, which inserts the missing price versions of
+``ai_call_center/price_table/`` (blank rates) and never replaces an owner's row. Seeding is insert-if-missing: a record whose doctype + name already exists is
 never modified, deleted or recreated (so ``bench migrate`` cannot reset a seeded user's enabled
 state, roles, password or API key); a missing record is inserted. Frappe's file importer is
 deliberately NOT used because it deletes and re-inserts existing records. The Single
@@ -78,6 +80,7 @@ import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import cint, cstr, flt, getdate
 
+from ai_call_center import operating_metrics
 from ai_call_center.booking_setup import seed_booking_pool_enabled
 from ai_call_center.boundary import trusted_write
 
@@ -235,6 +238,9 @@ def seed() -> None:
 		for record in json.loads(path.read_text(encoding="utf-8")):
 			_insert_if_missing(record)
 		frappe.db.commit()
+	# I4b: the versioned AI price table, insert-if-missing per (model, effective-from); an owner's rates are kept.
+	operating_metrics.seed_price_table()
+	frappe.db.commit()
 
 
 # --- demo reset (E2E-38) ---------------------------------------------------------------------------

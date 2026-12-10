@@ -117,8 +117,23 @@ def end_session(outcome: str, usage: dict[str, Any] | None = None) -> dict[str, 
 		# (sessions.resolve_session owner_only), so a non-owner always gets the unknown-credential 401.
 		# Kept as the last line of defence (OC-1); nothing is changed.
 		raise Unauthenticated("ai_session_invalid")
-	operating_metrics.apply(session, usage, now=sessions.utcnow())  # saved by sessions.end_session below
-	sessions.end_session(session, outcome=outcome)
+	now = sessions.utcnow()
+	measured: dict[str, Any] = usage or {}
+	operating_metrics.apply(session, usage, now=now, priced_at=session.started_at)  # saved below
+	# I4b: the call result, refined with the measured turns and errors (log_call wrote a provisional one), and
+	# the TP Call Log status that mirrors it. A session that ends after a joined human is a completed handoff.
+	joined = bool(session.handoff_joined_at)
+	result = operating_metrics.classify(
+		outcome,
+		handoff_joined=joined,
+		turns=measured.get("turns"),
+		errors=measured.get("error_count"),
+	)
+	session.call_result = result
+	if joined:
+		session.handoff_completed_at = now
+	operating_metrics.sync_call_status(session.name, result)
+	sessions.end_session(session, outcome=outcome)  # saves the session with the fields above
 	log_action(
 		action=req.method,
 		role=req.role,

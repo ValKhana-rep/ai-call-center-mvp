@@ -43,7 +43,13 @@
   "usage_auth_error_count",
   "usage_handoff_status",
   "usage_human_took_over",
-  "usage_estimated_cost"
+  "usage_estimated_cost",
+  "usage_price_version",
+  "call_result_section",
+  "call_result",
+  "handoff_attempted_at",
+  "handoff_joined_at",
+  "handoff_completed_at"
  ],
  "fields": [
   {
@@ -277,6 +283,43 @@
    "fieldname": "usage_estimated_cost",
    "fieldtype": "Currency",
    "label": "Estimated Cost (USD, estimate)"
+  },
+  {
+   "description": "ESTIMATE: the AI Usage Rates price version (model@effective-from) in force when the call started, snapshotted with the cost. Empty when no cost was estimated.",
+   "fieldname": "usage_price_version",
+   "fieldtype": "Data",
+   "label": "Price Version"
+  },
+  {
+   "description": "DERIVED (I4b): what the caller got. answered_by_ai, abandoned_before_answer, failed or escalated_not_joined. Written at log_call and refined at end_session when measured usage is known. Empty = not yet classified.",
+   "fieldname": "call_result_section",
+   "fieldtype": "Section Break",
+   "label": "Call Result and Handoff (I4b)"
+  },
+  {
+   "description": "DERIVED: the call result, mirrored onto TP Call Log status (Completed, Canceled, Failed, No Answer).",
+   "fieldname": "call_result",
+   "fieldtype": "Select",
+   "options": "\nanswered_by_ai\nabandoned_before_answer\nfailed\nescalated_not_joined",
+   "label": "Call Result"
+  },
+  {
+   "description": "RECORDED: UTC time a staff member was granted a handoff for this call (a join was attempted). First one only. Empty = no attempt.",
+   "fieldname": "handoff_attempted_at",
+   "fieldtype": "Datetime",
+   "label": "Handoff Attempted At"
+  },
+  {
+   "description": "RECORDED: UTC time handoff.complete committed (the runtime attests the human is connected and the ticket is transferred). First one only.",
+   "fieldname": "handoff_joined_at",
+   "fieldtype": "Datetime",
+   "label": "Handoff Joined At"
+  },
+  {
+   "description": "RECORDED: UTC time the call ended after a joined handoff (end_session). Empty = the call did not end with a joined human.",
+   "fieldname": "handoff_completed_at",
+   "fieldtype": "Datetime",
+   "label": "Handoff Completed At"
   }
  ],
  "index_web_pages_for_search": 0,
