@@ -511,7 +511,7 @@ test("the three Phase 1 scenarios match the owner's call plan", () => {
   }
 });
 
-test("the five extension scenarios (calls 4-8) validate, use only existing step kinds and manifest WAVs, and stay under the cap", () => {
+test("the six extension scenarios (calls 4-8) validate, use only existing step kinds and manifest WAVs, and stay under the cap", () => {
   const manifest = JSON.parse(readFileSync(join(WAV_DIR, "manifest.json"), "utf8").replace(/^﻿/, ""));
   const ids = ["call4", "call5", "call6", "call7", "call7b", "call8"];
   for (const id of ids) {
@@ -534,7 +534,7 @@ test("the five extension scenarios (calls 4-8) validate, use only existing step 
       }
     }
     assert.ok(c.steps.some((s) => s.do === "hangup"), `${id} hangs up`);
-    // No new step kind and no date-dependent WAV: the five calls must not need run params.
+    // No new step kind and no date-dependent WAV: the six calls must not need run params.
     assert.ok(!c.steps.some((s) => s.do === "speak" && DATED_WAVS.has(s.wav)), `${id} uses no dated WAV`);
   }
   // Call 5 must confirm only through the page's Confirm after the spoken yes (X-10 style gap), and never by voice.

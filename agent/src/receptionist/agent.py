@@ -366,10 +366,15 @@ class Receptionist(Agent):
     ) -> str:
         """Ask for a person to follow up for the caller. Nobody can join this call right now.
 
+        Call this only after the caller has explicitly chosen a callback or a message.
+
         Args:
             request_type: callback for a call back later; message to leave a message for staff.
-                Use these when the caller asks to speak to a person. Never transfer_simulated:
-                it exists only for synthetic test scenarios and cannot connect a person.
+                Use one only after the caller has explicitly chosen it. When the caller asks
+                for a person, explain that nobody can join this call and offer these two
+                choices; do not call this tool until the caller chooses. Never
+                transfer_simulated: it exists only for synthetic test scenarios and cannot
+                connect a person.
             summary: A brief neutral summary of what the caller needs.
             existing_ticket_id: Only when the caller refers to one of their own existing
                 tickets; leave empty otherwise.

@@ -178,3 +178,32 @@ async def test_the_disabled_escalate_tool_keeps_the_runtime_guard_as_a_second_la
     # Second layer: even a warm_transfer sent past the schema gets the disabled message.
     result = json.loads(await tool(request_type="warm_transfer", summary="Wants a person"))
     assert result["message"] == HANDOFF_DISABLED_MESSAGE
+
+
+def _disabled_text_variants() -> dict[str, str]:
+    """The disabled escalate guidance as each registered builder emits it."""
+    from livekit.agents import llm
+    from livekit.plugins.google.utils import create_tools_config
+
+    agent = _receptionist(handoff_enabled=False)
+    out: dict[str, str] = {}
+    schema = _escalate_schema(agent)
+    request_type = schema["parameters"]["properties"]["request_type"]
+    out["livekit"] = _flat(schema["description"] + " " + request_type["description"]).lower()
+    tools_, _ = create_tools_config(llm.ToolContext(agent.tools))
+    declarations = [d for t in tools_ for d in (t.function_declarations or [])]
+    escalate = [d for d in declarations if d.name == "escalate"]
+    assert len(escalate) == 1
+    params = escalate[0].parameters_json_schema or {}
+    out["google"] = _flat(
+        (escalate[0].description or "") + " " + params["properties"]["request_type"]["description"]
+    ).lower()
+    return out
+
+
+def test_the_disabled_escalate_tool_requires_an_explicit_callback_or_message_choice() -> None:
+    for name, text in _disabled_text_variants().items():
+        assert "only after the caller has explicitly chosen a callback or a message" in text, name
+        assert "do not call this tool until the caller chooses" in text, name
+        assert "when the caller asks to speak to a person" not in text, name
+        assert "when the caller asks for a person, explain that nobody can join" in text, name

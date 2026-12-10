@@ -1,7 +1,8 @@
 # Phase 1 extension, call 7b (prep only, NOT run). Synthetic data only. See SCENARIOS-4-8.md.
 # Explicit-choice variant of call 7 (PR #43), handoff disabled. The caller asks for a person, hears that no
 # person can join, then CHOOSES a callback. The AI records exactly one callback request (escalate with
-# callback or message, never warm_transfer) and says only that the request was recorded: no hold or wait
+# request_type=callback exactly; never warm_transfer, message or transfer_simulated; the record checker sees only
+# the ticket count, so the transcript or tool trace verifies the request type) and says only that the request was recorded: no hold or wait
 # instruction, no promise that staff will contact the caller or when, no claim that anyone is connecting.
 # Expected records: TP Call Log +1, HD Ticket exactly 1, and no AI Handoff Grant.
 id: call7b

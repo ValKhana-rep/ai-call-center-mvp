@@ -20,6 +20,7 @@ from receptionist.tools import (
     HANDOFF_DISABLED_CALLBACK_MESSAGE,
     HANDOFF_DISABLED_MESSAGE,
     HANDOFF_DISABLED_MESSAGE_RECORDED,
+    HANDOFF_DISABLED_REQUEST_MESSAGE,
     HANDOFF_MESSAGES,
     KeyLedger,
     create_ticket,
@@ -418,6 +419,21 @@ async def test_handoff_disabled_uses_request_specific_guidance(
         assert banned not in lower
     assert "do not promise that staff will contact them or when" in lower
     assert "do not ask the caller to hold or wait" in lower
+
+
+@pytest.mark.parametrize("request_type", ["transfer_simulated"])
+async def test_handoff_disabled_unmapped_request_type_uses_generic_recorded_guidance(
+    client: FrappeClient, site: FakeSite, request_type: str
+) -> None:
+    site.handoff_status = "requested"
+    text = await escalate(client, KeyLedger(), request_type, "Please help", handoff_enabled=False)
+    result = json.loads(text)
+    assert result["message"] == HANDOFF_DISABLED_REQUEST_MESSAGE
+    lower = result["message"].lower()
+    assert lower.startswith("the request was recorded.")
+    assert "no person can join this call" in lower
+    assert "do not ask the caller to hold or wait" in lower
+    assert "do not promise that staff will contact them or when" in lower
 
 
 @pytest.mark.parametrize("handoff_status", ["transferred", "failed"])

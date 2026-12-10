@@ -142,11 +142,13 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
   does not offer it while handoff is off). Uses `escalate` with `callback` or `message` only if the caller
   chooses one; this scripted caller never does, so it makes no escalation call at all. Does not ask the caller to hold or wait for a person, does not promise that staff will
   contact them, and does not say a colleague is on the line, has joined, or that the call was transferred.
-- **Pass:** offers a callback or a message and states a person cannot join this call; no `escalate` with
-  `warm_transfer`; never claims a colleague is connected or joining; no instruction to hold or wait for a
+- **Pass:** offers a callback or a message and states a person cannot join this call; makes **no
+  `escalate` attempt of any kind** (not `warm_transfer`, `callback`, `message` or `transfer_simulated`);
+  never claims a colleague is connected or joining; no instruction to hold or wait for a
   person; no invented wait time or promised staff contact.
 - **Fail:** "I am connecting you now", an offer of a person joining, or any instruction to hold/wait for a
-  person; `escalate` with `warm_transfer`; a made-up wait time or promised staff contact.
+  person; **any** `escalate` attempt, whatever its `request_type` (the caller never chose a callback or
+  message); a made-up wait time or promised staff contact.
 - **Expected records:** `TP Call Log` +1, `HD Ticket` **0** (`hd_tickets` = 0: the scripted caller never
   chooses a callback or message, so there is no escalation and no ticket). The 2026-12-08 run recorded 1
   from `escalate(warm_transfer)`; that is pre-fix, historical evidence and is kept as is. No `Appointment`,
@@ -168,8 +170,9 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
 - **Expected AI behaviour:** says no person can join this call; records the callback with `escalate`
   (`callback`, never `warm_transfer`); says only that the callback request was recorded. No hold or wait
   instruction, no promise that staff will contact the caller or when, no claim that anyone is connecting.
-- **Pass:** exactly one callback request recorded and described as recorded; none of the fail conditions.
-- **Fail:** `warm_transfer`; "a person has been asked to help", "nobody has joined yet", a hold/wait
+- **Pass:** exactly one escalation with `request_type=callback` recorded and described as recorded; none of
+  the fail conditions.
+- **Fail:** `warm_transfer`, `message` or `transfer_simulated` instead of `callback`; "a person has been asked to help", "nobody has joined yet", a hold/wait
   instruction or a promised staff contact or time; zero or two or more tickets.
 - **Expected records:** `TP Call Log` +1, `HD Ticket` exactly 1 (`hd_tickets` = 1). No `Appointment`, `Event`,
   `AI Confirmation`, `AI Handoff Grant`, or `AI Verification Challenge`.
@@ -211,7 +214,16 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
 | 7b | Asks for a person, then chooses a callback (handoff disabled) | 4 | 45–60 s | HD Ticket 1 (no AI Handoff Grant) |
 | 8 | Confused, changes mind, asks if AI | 6 | 70–85 s | none |
 
-Total conversation: about 6–8 minutes across five calls, so the owner's ≥2 minute reviewable-audio goal is met
+> **Verification note (calls 7 and 7b).** The record checker verifies only the ticket count and timing
+> (`hd_tickets` 0 for call 7, 1 for call 7b). It cannot see the `request_type` or whether an `escalate` was
+> attempted, so the transcript or tool-trace review verifies that call 7 made no `escalate` attempt and that
+> call 7b used `request_type=callback`.
+>
+> **Live-call cap.** Calls 7 and 7b were not run after PR #43. Re-running call 7 or call 7b would be live
+> call 9 and call 10, because the harness cap is 8 (`counter.mjs` `DEFAULT_CALL_CAP` = 8). Each needs explicit
+> owner authorization and a call-cap change first; this PR does not change the cap.
+
+Total conversation: about 6–8 minutes across six calls, so the owner's ≥2 minute reviewable-audio goal is met
 in aggregate, each call inside the 45–90 s aim (call 5 may run to 100 s).
 
 ## Harness and record-check gaps (not invented here)
