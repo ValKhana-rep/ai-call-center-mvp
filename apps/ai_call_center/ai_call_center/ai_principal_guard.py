@@ -84,7 +84,7 @@ def refuse_staff_role_on_ai_principal_row(doc: Any, method: str | None = None) -
 	it is guarded once, by the user hook. Rows of other parents and ``Administrator`` are skipped.
 
 	Canonical metadata. Frappe resolves a user's effective roles with ``parenttype = 'User' AND parent = <user>`` under
-	the table collation ``utf8mb4_unicode_ci``, which ignores case, accents, width, soft hyphens and trailing spaces.
+	the table collation ``utf8mb4_unicode_ci``, which ignores case, accents, width and trailing spaces (a soft hyphen is a distinct character, not ignored).
 	No Python comparison reproduces that, so the hook asks the database: ``parenttype`` is resolved through the
 	``DocType`` table (``resolve_doctype``) and ``parentfield`` through the ``User`` doctype's ``DocField`` rows
 	(``resolve_roles_field``), and a row whose ``parenttype`` resolves to ``User`` is rewritten to the exact ``User`` /
@@ -122,7 +122,7 @@ ROLES_FIELD = "roles"
 
 def resolve_doctype(value: Any) -> str | None:
 	"""The stored DocType name a ``parenttype`` value denotes, resolved by the database so its collation decides (accents,
-	fullwidth forms, soft hyphens, case and trailing spaces all compare as the column does). The exact ``User`` is
+	fullwidth forms, case and trailing spaces all compare as the column does). The exact ``User`` is
 	answered without a query."""
 	import frappe
 

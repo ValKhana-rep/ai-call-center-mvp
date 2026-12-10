@@ -413,6 +413,15 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 			self.addCleanup(patcher.stop)
 		return calls
 
+	def assert_lock_precedes_every_read(self, calls: list[tuple[str, str]], user: str) -> None:
+		mine = [call for call in calls if call[1] == user]
+		self.assertIn(("lock", user), mine, calls)
+		self.assertIn(("read", user), mine, calls)
+		self.assertEqual(mine[0], ("lock", user), calls)  # nothing is read before the first lock
+		for index, call in enumerate(mine):
+			if call == ("read", user):
+				self.assertEqual(mine[index - 1], ("lock", user), calls)  # every read directly follows a lock
+
 	def test_the_user_is_locked_before_the_stored_roles_are_read(self) -> None:
 		frappe.set_user("Administrator")
 		calls = self.watch_db()
@@ -423,9 +432,13 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 		calls.clear()
 		self.insert_row(first, "Sales User")
 		self.insert_row(second, "Stock User")
+		# the guard is registered on both ``before_insert`` and ``validate``, so one insert runs lock-then-read twice; the
+		# invariant is the order, not the count
 		for user in (first, second):
-			mine = [call for call in calls if call[1] == user]
-			self.assertEqual(mine, [("lock", user), ("read", user)], calls)
+			self.assert_lock_precedes_every_read(calls, user)
+		# user B never interleaves inside user A's lock-then-read pairs: the calls form contiguous per-user blocks
+		order = [call[1] for call in calls]
+		self.assertEqual(order, sorted(order, key=[first, second].index), calls)
 		# a User save takes the same lock before it reads the roles; the two users never share a lock
 		doc = frappe.get_doc("User", first)
 		doc.append("roles", {"role": "Stock User"})
