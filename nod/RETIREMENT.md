@@ -12,7 +12,7 @@ Merging this document has no runtime effect; Nod stays in service until these co
 
 ## Current posture (read this first)
 
-Until PR #42 is **merged and deployed**, Frappe's native MCP endpoint `/api/v2/mcp` is **open to every Desk user who holds no Nod record role**. `nod_mcp.gate()` returns early for such callers (`nod_mcp.py`, the early return on `NOD_RECORD_ROLES`); today the gate only restricts holders of a Nod record role. Default-deny for every non-Nod caller arrives with #42. Even after #42, eligible role holders can still use MCP while `enable_mcp` is `1`.
+Until PR #42 is **merged and deployed**, Frappe's native MCP endpoint `/api/v2/mcp` is **open to every Desk user who holds no Nod record role**. `nod_mcp.gate()` returns early for such callers (`nod_mcp.py`, the early return on `NOD_RECORD_ROLES`). That early return describes the deployed Hub until the #42 code is deployed. On `main` the default-deny gate is merged (#42, `5f5c5a3`), so every non-Nod caller is refused there, or gets Frappe's 404 when `enable_mcp = 0`. Even after #42, eligible role holders can still use MCP while `enable_mcp` is `1`.
 
 So this file does **not** claim native MCP is closed. External MCP access is closed only by step 6 below, on a deployed revision that contains #42, and only after the Flow verification described there.
 
@@ -20,7 +20,7 @@ So this file does **not** claim native MCP is closed. External MCP access is clo
 
 ## What this changes
 
-Nothing at runtime. It records the decision so a reader of `nod/` knows that `README.md` describes a retired procedure. **A pointer from `nod/README.md` to this file is deferred until #42 merges**, because #42 edits `nod/README.md`. Until then this PR leaves that file unchanged, and this file is the only place the retirement is recorded.
+Nothing at runtime. It records the decision so a reader of `nod/` knows that `README.md` describes a retired procedure. **A pointer from `nod/README.md` to this file is now due**, since #42 has merged (#42 edited `nod/README.md`). It is a follow-up docs change, not part of this PR, which leaves that file unchanged. Until it lands, this file is the only place the retirement is recorded.
 
 ## What stays, and why
 
@@ -37,7 +37,7 @@ Nothing at runtime. It records the decision so a reader of `nod/` knows that `RE
 - **Refresh fixtures and postcheck:** `deploy/refresh/fixtures.py` (`SUP_A`, `NOD_TEST_MAP`, `ensure_sup_a`) and `deploy/refresh/postcheck.py` (`SUP_A` and its supervisor-role check, around `:310`). The postcheck and SUP-A fixture change ships at step 5 (identity transition), before the SUP-A role is removed, so the postcheck does not fail in between; the remaining Nod fixtures go at step 7.
 - **Acceptance scripts:** `scripts/acceptance/acc_frappe_boundary.py` (native-MCP probe), `acc_collect.py`, `acc_voice_records.py`. The probe is **kept until closure is verified**, and after gate removal.
 - **`boundary.py` call sites** of `nod_mcp` (the gate, `shape_tools_list` and the refusal framing). Gate removal changes these together.
-- **Docs:** `nod/README.md` is archived after #42 merges (#42 edits it). `docs/research/nod-n8n.md` **stays as research**, pending a separate owner decision. Docs that cite Nod are reworded in one later docs PR.
+- **Docs:** archiving `nod/README.md` is now due, since #42 has merged (#42 edited it). It is a later docs step, not part of this PR. `docs/research/nod-n8n.md` **stays as research**, pending a separate owner decision. Docs that cite Nod are reworded in one later docs PR.
 
 ## Hub actions: owner or runbook only
 
@@ -77,7 +77,7 @@ The safe order, which the execution order above implements:
 
 Run the four methods, `GET`, `initialize`, `tools/list` and `tools/call`, separately for each authentication path below. Read back the `enable_mcp` setting (it must read `0`) before and after each run.
 
-**Before gate removal** (steps 6 and 5; #42 deployed). The gate defers to Frappe's 404 only for callers without a Nod record role (`nod_mcp.gate()` on #42, `nod_mcp.py:463-468`), so a product-role holder reaches the gate's own credential checks first. A bearer that Frappe itself rejects never reaches the gate (see the revoked-bearer row). Record the **observed** response for every path. The expectations below are what the #42 head `1e52823` should produce, to be confirmed on the deployed revision:
+**Before gate removal** (steps 6 and 5; #42 deployed). The gate defers to Frappe's 404 only for callers without a Nod record role (`nod_mcp.gate()` on #42, `nod_mcp.py:463-468`), so a product-role holder reaches the gate's own credential checks first. A bearer that Frappe itself rejects never reaches the gate (see the revoked-bearer row). Record the **observed** response for every path. The expectations below are what #42 on `main` (`5f5c5a3`) should produce, to be confirmed on the deployed revision:
 
 | Path | Expected before gate removal |
 |---|---|
