@@ -110,9 +110,17 @@ def _clean_site() -> _Site:
     return site
 
 
-def _load_postcheck(monkeypatch: pytest.MonkeyPatch, site: _Site) -> Any:
+def _load_postcheck(
+    monkeypatch: pytest.MonkeyPatch,
+    site: _Site,
+    common: dict[str, Any] | None = None,
+    site_conf: dict[str, Any] | None = None,
+) -> Any:
     fake = types.ModuleType("frappe")
     setattr(fake, "db", site.db)  # noqa: B010 - stub module, attributes set dynamically
+    # get_common_site_config() reads common_site_config.json only; frappe.conf adds the site on top.
+    setattr(fake, "get_common_site_config", lambda *a, **k: dict(common or {}))  # noqa: B010
+    setattr(fake, "conf", {**(common or {}), **(site_conf or {})})  # noqa: B010
     setattr(fake, "get_all", site.get_all)  # noqa: B010
     monkeypatch.setitem(sys.modules, "frappe", fake)
     monkeypatch.setenv("SITE", "demo-clinic.localhost")
@@ -255,3 +263,103 @@ def test_runtime_checks_records_delivery_state_for_both_zero_and_one(
     assert len(delivery_checks) == 1
     assert delivery_checks[0]["ok"] is expected_ok
     assert delivery_checks[0]["detail"] == f"enabled={delivery_enabled}"
+
+
+@pytest.mark.parametrize(
+    ("state_extra", "expected_ok", "expected_detail"),
+    [
+        ({}, True, "server_script_enabled truthy=False"),  # key absent from the site config
+        ({"server_script_enabled": False}, True, "server_script_enabled truthy=False"),
+        ({"server_script_enabled": True}, False, "server_script_enabled truthy=True"),
+    ],
+)
+def test_runtime_checks_requires_server_script_off(
+    monkeypatch: pytest.MonkeyPatch,
+    state_extra: dict[str, object],
+    expected_ok: bool,
+    expected_detail: str,
+) -> None:
+    pc = _load_postcheck(monkeypatch, _clean_site())
+    pc.runtime_checks(
+        {
+            "time_zone": pc.EXPECT_TZ,
+            "pause_scheduler": False,
+            "mute_emails": 1,
+            "outgoing_email_accounts": [],
+            "allow_tests": False,
+            "developer_mode": False,
+            "delivery_enabled": 0,
+            "demo_user_present": True,
+            **state_extra,
+        }
+    )
+    checks = [c for c in pc.CHECKS if c["check"] == "server_script_enabled is absent or off"]
+    assert len(checks) == 1
+    assert checks[0]["ok"] is expected_ok
+    assert checks[0]["detail"] == expected_detail
+
+
+_ABSENT = object()
+
+
+def _server_script_verdict(
+    monkeypatch: pytest.MonkeyPatch, common: object, site_conf: object
+) -> tuple[bool, dict[str, Any]]:
+    """Capture the state as postcheck does, then verify it; return the result and the check."""
+    common_conf: dict[str, Any] = {} if common is _ABSENT else {"server_script_enabled": common}
+    site_values: dict[str, Any] = (
+        {} if site_conf is _ABSENT else {"server_script_enabled": site_conf}
+    )
+    pc = _load_postcheck(monkeypatch, _clean_site(), common_conf, site_values)
+    captured = pc.server_script_enabled()
+    assert isinstance(captured, bool)
+    pc.runtime_checks(
+        {
+            "time_zone": pc.EXPECT_TZ,
+            "pause_scheduler": False,
+            "mute_emails": 1,
+            "outgoing_email_accounts": [],
+            "allow_tests": False,
+            "developer_mode": False,
+            "delivery_enabled": 0,
+            "demo_user_present": True,
+            "server_script_enabled": captured,
+        }
+    )
+    checks = [c for c in pc.CHECKS if c["check"] == "server_script_enabled is absent or off"]
+    assert len(checks) == 1
+    return checks[0]["ok"], checks[0]
+
+
+@pytest.mark.parametrize(
+    ("common", "site_conf", "passes"),
+    [
+        (_ABSENT, _ABSENT, True),  # missing
+        (0, _ABSENT, True),  # false
+        (False, _ABSENT, True),
+        (
+            "0",
+            _ABSENT,
+            False,
+        ),  # a "0" string is non-empty, so Frappe's bool() enables Server Scripts
+        (1, _ABSENT, False),  # true
+        (True, _ABSENT, False),
+        ("false", _ABSENT, False),  # Frappe's bool(): any non-empty string enables Server Scripts
+        ("on", _ABSENT, False),
+        ("enabled", _ABSENT, False),
+        (1, 0, False),  # common=1, site=0: Frappe reads common only, so scripts run
+        (
+            _ABSENT,
+            1,
+            True,
+        ),  # site=1, common absent: Frappe ignores the site value, scripts stay disabled
+        (0, 1, True),
+    ],
+)
+def test_server_script_check_follows_frappes_common_config_predicate(
+    monkeypatch: pytest.MonkeyPatch, common: object, site_conf: object, passes: bool
+) -> None:
+    ok, check = _server_script_verdict(monkeypatch, common, site_conf)
+    assert ok is passes
+    # key name and boolean only: the configured value never reaches the output
+    assert check["detail"] == f"server_script_enabled truthy={not passes}"
