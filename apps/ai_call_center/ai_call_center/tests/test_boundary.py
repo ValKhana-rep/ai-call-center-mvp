@@ -784,6 +784,7 @@ class TestRouteAliases(BoundaryTestCase):
 			[
 				"ai_call_center.booking_guard.before_follow_digest_job",
 				"ai_call_center.upstream_guard.install_identity_filters",
+				"ai_call_center.flow_guard.mark_flow_background_job",
 			],
 		)
 		# The upload guard's table (upload_guard.UPLOAD_FILE_GUARDS) names exactly the setup wizard and upstream guards,

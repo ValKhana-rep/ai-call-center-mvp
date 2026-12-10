@@ -685,7 +685,8 @@ def enforce() -> None:
 		from ai_call_center import flow_guard, nod_mcp
 
 		nod_mcp.gate()  # Nod MCP allowlist (council 2026-12-07): before the early return below
-		flow_guard.gate()  # I2 / R4 C1: Frappe Flow tool callbacks by Nod roles (no-op for every other request)
+		flow_guard.refuse_guest_flow_api()  # I2b C11: the guest Flow API is refused for every caller
+		flow_guard.gate()  # I2 / R4 C1, C13, C14: Frappe Flow tool callbacks (no-op for every other request)
 	if req is None:
 		return
 	if req.route == "mcp":
@@ -840,6 +841,10 @@ def _authorized_request(spec: MethodSpec) -> AIRequest:
 			frappe.local.ai_request = req
 		req.error = RouteNotSupported("route_not_authorized")
 		raise req.error
+	# A Flow background tool job has no request, so it would take this in-process path. It is refused here (I2b C3).
+	from ai_call_center import flow_guard
+
+	flow_guard.refuse_flow_job(spec.name)
 	# In-process call (bench console, tests): same authentication/authorization, no HTTP concerns.
 	req = AIRequest(method=spec.name, route="internal", canonical=True, correlation_id=_correlation_id())
 	frappe.local.ai_request = req

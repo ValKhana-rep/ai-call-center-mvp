@@ -97,9 +97,10 @@ EXECUTE_FLAG = "ai_call_center_nod_mcp_allow_execute"
 EXECUTE_DISABLED = "mcp_execute_disabled"
 
 
-def execute_over_mcp_allowed() -> bool:
-	"""Strict and fail-closed: only True, 1, "1" or "true" enable it; anything else (e.g. "0", "false") does not."""
-	value = frappe.conf.get(EXECUTE_FLAG)
+def flag_enabled(key: str) -> bool:
+	"""Strict and fail-closed site-config switch: only True, 1, "1" or "true" enable it; anything else (e.g. "0",
+	"false", "", 2) does not. The one parser for every execute switch (I2b, docs/12 §2.7)."""
+	value = frappe.conf.get(key)
 	if isinstance(value, bool):
 		return value
 	if isinstance(value, int):
@@ -107,6 +108,11 @@ def execute_over_mcp_allowed() -> bool:
 	if isinstance(value, str):
 		return value.strip().lower() in ("1", "true")
 	return False
+
+
+def execute_over_mcp_allowed() -> bool:
+	"""The MCP-only execute gate (``EXECUTE_FLAG``). Over MCP, this AND the site-wide execute policy must both hold."""
+	return flag_enabled(EXECUTE_FLAG)
 
 
 # --- tools/list (council 2026-12-08, TOOLSELECT) -------------------------------------------------------

@@ -21,7 +21,7 @@ from frappe.core.doctype.user.user import generate_keys
 from frappe.installer import update_site_config
 from frappe.utils import get_bench_path, now_datetime
 
-from ai_call_center import boundary, management, nod_access, nod_mcp, staff_sessions
+from ai_call_center import boundary, management, nod_access, staff_sessions
 from ai_call_center.api import management as management_api  # registers the methods
 from ai_call_center.tests.support import (
 	PUBLISHED_METHODS,
@@ -56,8 +56,8 @@ class ManagementTestCase(BoundaryTestCase):
 		# Registered first, so it runs last (after Residue.cleanup has deleted the test users).
 		self.addCleanup(self._remove_unowned_rows)
 		super().setUp()
-		# I2 / R4 C2: execute_action refuses every caller while the execute switch is off. These tests prove the
-		# execution paths work with the switch on; the refusal with it off is in tests/test_flow_guard.py.
+		# I2b / D2: execute_action refuses every caller while the site-wide execute policy is off. These tests prove the
+		# execution paths work with the policy on; the refusal with it off is in tests/test_flow_guard.py.
 		self.configure_execute_switch(1)
 		# Fixture users get no assignment e-mail (CI builds no assets; see test_nod02b_read_tools.QuietResidue).
 		self.residue = QuietResidue()
@@ -74,8 +74,8 @@ class ManagementTestCase(BoundaryTestCase):
 		self.addCleanup(self._cleanup)
 
 	def configure_execute_switch(self, value: Any) -> None:
-		"""Site config for the execute switch (``nod_mcp.EXECUTE_FLAG``), restored after the test."""
-		key = nod_mcp.EXECUTE_FLAG
+		"""Site config for the site-wide execute policy (``management.EXECUTE_POLICY_FLAG``), restored after the test."""
+		key = management.EXECUTE_POLICY_FLAG
 		update_site_config(key, value)
 		frappe.local.conf[key] = value
 

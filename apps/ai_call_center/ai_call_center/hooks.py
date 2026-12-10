@@ -38,6 +38,8 @@ after_migrate = [
 	"ai_call_center.nod_access.apply",
 	"ai_call_center.booking_guard.apply_blind_share_cleanup",
 	"ai_call_center.booking_guard.apply_agent_follow_cleanup",
+	# I2b C11-C13 (docs/12 §2.7): flags the Flow Triggers, Public Flow Agents and Flow User holders. Flags, never changes.
+	"ai_call_center.flow_guard.assert_flow_controls",
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
@@ -46,6 +48,8 @@ before_job = [
 	# X-11b (docs/12 §1.11): the same idempotent identity-filter install, so RQ workers (no before_request) format call
 	# logs through the filters too.
 	"ai_call_center.upstream_guard.install_identity_filters",
+	# I2b C3 (docs/12 §2.7): marks a Flow background tool job, so the in-process ACC path refuses it.
+	"ai_call_center.flow_guard.mark_flow_background_job",
 ]
 
 scheduler_events = {

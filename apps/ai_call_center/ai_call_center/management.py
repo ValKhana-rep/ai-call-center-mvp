@@ -86,6 +86,9 @@ ACTION_EVENTS: dict[str, tuple[str, ...]] = {
 KIND_REQUEST = "management.request_action"
 KIND_APPROVE = "management.approve_action"
 KIND_EXECUTE = "management.execute_action"
+# I2b (D2): the site-wide execute policy. Default OFF; strict parse (nod_mcp.flag_enabled); checked for every caller.
+EXECUTE_POLICY_FLAG = "ai_call_center_allow_execute"
+EXECUTE_POLICY_DISABLED = "execute_disabled"
 
 PROPOSAL_TTL_MINUTES = 10  # docs/12 §2: management proposals expire after 10 minutes
 APPROVAL_TTL_MINUTES = 5  # docs/12 §2: approvals expire after 5 minutes, single use
@@ -825,21 +828,22 @@ def approve_action(*, proposal_id: str, approve: bool) -> Outcome:
 
 
 class ExecuteDisabled(Forbidden):
-	"""Execution is off by owner policy (G-13 not run; D4). Refused for every caller, with the code the MCP gate uses."""
+	"""Execution is off by the site-wide execute policy (I2b, D2; docs/12 §2.7). Refused for every caller, native
+	Desk/REST and MCP alike. Over MCP the MCP-only flag must also be on (``mcp_execute_disabled``, checked first)."""
 
-	code = nod_mcp.EXECUTE_DISABLED
+	code = EXECUTE_POLICY_DISABLED
 
 
-def execute_switch_on() -> bool:
-	"""The execute switch (I2 / R4 C2): the same site flag the MCP gate reads (``nod_mcp.EXECUTE_FLAG``), strict."""
-	return nod_mcp.execute_over_mcp_allowed()
+def execute_policy_allowed() -> bool:
+	"""The site-wide execute policy (I2b): ``EXECUTE_POLICY_FLAG``, strict and default OFF. Checked for every caller."""
+	return nod_mcp.flag_enabled(EXECUTE_POLICY_FLAG)
 
 
 def execute_action(*, proposal_id: str, approval_id: str) -> Outcome:
 	flow_guard.refuse_flow_origin()  # I2 / R4 C3: an agent never executes (before any read or lock)
-	# I2 / R4 C2: the switch is enforced here, not only in the MCP gate (nod_mcp._authorize_call)
-	if not execute_switch_on():
-		raise ExecuteDisabled(nod_mcp.EXECUTE_DISABLED)
+	# I2b / D2: the site-wide policy, for every caller. Over MCP the MCP-only flag is checked earlier (nod_mcp).
+	if not execute_policy_allowed():
+		raise ExecuteDisabled(EXECUTE_POLICY_DISABLED)
 	user = frappe.session.user
 	request = getattr(frappe.local, "request", None)
 	if request is not None and "approval_id" in (getattr(request, "args", None) or {}):
