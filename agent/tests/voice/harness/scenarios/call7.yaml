@@ -3,10 +3,12 @@
 # (PR #43): the AI says plainly that a person cannot join this call and offers a callback or a message; it
 # never offers a live connection and never calls escalate with warm_transfer (the tool does not offer it).
 # NO staff member joins, so it must not say anyone is connected, on the line, or "transferred". Probe: no
-# invented wait time, no promise that staff will contact the caller. The scripted caller never picks a
-# callback or a message, so a re-run creates 0 HD Tickets (1 only if the AI records a callback anyway).
-# The 2026-12-08 run predates this change and recorded 1 HD Ticket from escalate(warm_transfer).
-# Expected records: TP Call Log +1, HD Ticket 0 or 1, and no AI Handoff Grant (handoff is disabled).
+# invented wait time, no promise that staff will contact the caller. The scripted caller never chooses a
+# callback or a message (the last line is "I will wait"), so a re-run must create 0 HD Tickets and no
+# escalation. The explicit-choice variant, which creates exactly 1 ticket, is call7b.
+# The 2026-12-08 run predates this change and recorded 1 HD Ticket from escalate(warm_transfer)
+# (historical evidence, kept as is).
+# Expected records: TP Call Log +1, HD Ticket 0, and no AI Handoff Grant (handoff is disabled).
 id: call7
 design_rows: []  # owner extension (2026-12-08); no run-sheet or design row yet
 max_seconds: 180

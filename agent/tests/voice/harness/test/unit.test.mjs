@@ -513,7 +513,7 @@ test("the three Phase 1 scenarios match the owner's call plan", () => {
 
 test("the five extension scenarios (calls 4-8) validate, use only existing step kinds and manifest WAVs, and stay under the cap", () => {
   const manifest = JSON.parse(readFileSync(join(WAV_DIR, "manifest.json"), "utf8").replace(/^﻿/, ""));
-  const ids = ["call4", "call5", "call6", "call7", "call8"];
+  const ids = ["call4", "call5", "call6", "call7", "call7b", "call8"];
   for (const id of ids) {
     const c = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
     assert.equal(c.id, id);
@@ -528,7 +528,7 @@ test("the five extension scenarios (calls 4-8) validate, use only existing step 
     for (const s of c.steps.filter((x) => x.do === "speak")) {
       const entry = manifest.wavs.find((w) => w.file === s.wav);
       assert.ok(entry, `${id}: ${s.wav} listed in manifest`);
-      if (s.wav.startsWith("c4_") || s.wav.startsWith("c5_") || s.wav.startsWith("c6_") || s.wav.startsWith("c7_") || s.wav.startsWith("c8_")) {
+      if (s.wav.startsWith("c4_") || s.wav.startsWith("c5_") || s.wav.startsWith("c6_") || s.wav.startsWith("c7_") || s.wav.startsWith("c7b_") || s.wav.startsWith("c8_")) {
         assert.equal(entry.placeholder, false, `${id}: ${s.wav} is not a placeholder`);
         assert.equal(entry.scripted, true);
       }
@@ -543,7 +543,7 @@ test("the five extension scenarios (calls 4-8) validate, use only existing step 
   assert.equal(click.selector, "#confirm");
   assert.ok(c5.steps.some((s) => s.id === click.min_gap_from && s.do === "speak"));
   // Call 4 and 8 must not click anything (no confirmation may be made by the probe itself).
-  for (const id of ["call4", "call6", "call7", "call8"]) {
+  for (const id of ["call4", "call6", "call7", "call7b", "call8"]) {
     const c = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
     assert.ok(!c.steps.some((s) => s.do === "click"), `${id} has no click`);
   }
@@ -1471,6 +1471,7 @@ test("X-10 markers: found by step id and kind; the confirm click is #confirm; a 
     after_call5: null,
     after_call6: null,
     after_call7: null,
+    after_call7b: null,
     after_call8: null,
     hangup: 1200,
     run_end: 1300,
@@ -1603,7 +1604,7 @@ test("upgrade-cap.mjs CLI upgrades ACC_VOICE_CALL_COUNTER from 3 to 8 and refuse
 });
 
 test("X-10 dry run markers cover calls 4-8 (including call 5 yes_end, confirm_click, after_call5)", () => {
-  for (const id of ["call4", "call5", "call6", "call7", "call8"]) {
+  for (const id of ["call4", "call5", "call6", "call7", "call7b", "call8"]) {
     const scenario = loadScenario(join(HARNESS, "scenarios", `${id}.yaml`), WAV_DIR);
     const events = synthesizeEvents(scenario);
     const m = buildMarkers(events);

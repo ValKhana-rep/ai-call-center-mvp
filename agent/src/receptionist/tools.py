@@ -87,14 +87,30 @@ HANDOFF_MESSAGES: Final[dict[str, str]] = {
     "transferred": "The server confirms that a person has taken over the conversation.",
     "failed": "The handoff did not succeed. Say so once and offer another way to help.",
 }
+_HANDOFF_DISABLED_TAIL: Final = (
+    "No person can join this call. Do not ask the caller to hold or wait, do not say anyone "
+    "is connecting or joining, and do not promise that staff will contact them or when."
+)
+# Disabled-mode guidance for a `requested`/`queued` result, whatever the request type.
+HANDOFF_DISABLED_CALLBACK_MESSAGE: Final = (
+    "Your callback request was recorded. " + _HANDOFF_DISABLED_TAIL
+)
+HANDOFF_DISABLED_MESSAGE_RECORDED: Final = "The message was recorded. " + _HANDOFF_DISABLED_TAIL
+HANDOFF_DISABLED_REQUEST_MESSAGE: Final = "The request was recorded. " + _HANDOFF_DISABLED_TAIL
+# A warm_transfer that got past the schema already logged a ticket: do not invite a second
+# escalate call that would duplicate it.
 HANDOFF_DISABLED_MESSAGE: Final = (
     "No live transfer is available right now, so no person can join this call. "
     "The request has been logged for the team. Do not ask the caller to hold "
     "or say anyone is connecting or joining, and do not promise that staff will "
-    "contact them or when. The caller may ask for a callback or leave a message "
-    "for the team: offer that and use escalate with request_type callback or "
-    "message as the caller chooses."
+    "contact them or when. The request is already logged: do not call escalate again "
+    "for it, and do not offer a second callback or message request."
 )
+_HANDOFF_DISABLED_BY_TYPE: Final[dict[str, str]] = {
+    "callback": HANDOFF_DISABLED_CALLBACK_MESSAGE,
+    "message": HANDOFF_DISABLED_MESSAGE_RECORDED,
+    "warm_transfer": HANDOFF_DISABLED_MESSAGE,
+}
 
 
 class KeyLedger:
@@ -210,12 +226,10 @@ async def _keyed_call(
     result = tool_result(outcome, data)
     handoff_status = data.get("handoff_status")
     if isinstance(handoff_status, str):
-        if (
-            not handoff_enabled
-            and params.get("request_type") == "warm_transfer"
-            and handoff_status in ("requested", "queued")
-        ):
-            result["message"] = HANDOFF_DISABLED_MESSAGE
+        if not handoff_enabled and handoff_status in ("requested", "queued"):
+            result["message"] = _HANDOFF_DISABLED_BY_TYPE.get(
+                str(params.get("request_type")), HANDOFF_DISABLED_REQUEST_MESSAGE
+            )
         else:
             result["message"] = HANDOFF_MESSAGES[handoff_status]
     return dump_tool_result(result)

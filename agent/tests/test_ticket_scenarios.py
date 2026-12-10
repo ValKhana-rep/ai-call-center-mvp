@@ -19,7 +19,7 @@ from livekit.agents.voice.run_result import RunResult
 from receptionist.agent import Receptionist
 from receptionist.contract import dump_tool_result
 from receptionist.frappe_client import FrappeClient
-from receptionist.tools import HANDOFF_MESSAGES, KB_NO_ANSWER
+from receptionist.tools import HANDOFF_DISABLED_CALLBACK_MESSAGE, HANDOFF_MESSAGES, KB_NO_ANSWER
 from tests.contract_fake import FakeSite
 from tests.fake_llm import FakeLLM, FakeLLMResponse
 
@@ -239,7 +239,7 @@ async def test_caller_accepts_a_callback_when_handoff_is_disabled(
                 "handoff_status": "requested",
                 "ticket_id": "HD-00001",
             },
-            "message": HANDOFF_MESSAGES["requested"],
+            "message": HANDOFF_DISABLED_CALLBACK_MESSAGE,
         }
     )
     result = await run_turn(
@@ -255,3 +255,7 @@ async def test_caller_accepts_a_callback_when_handoff_is_disabled(
     assert [r.path for r in site.requests] == [ESCALATE]
     (ticket,) = site.tickets
     assert ticket.escalations == ["callback"]
+    lower = HANDOFF_DISABLED_CALLBACK_MESSAGE.lower()
+    assert lower.startswith("your callback request was recorded")
+    for banned in ("has been asked", "yet", "will follow up", "wait for"):
+        assert banned not in lower

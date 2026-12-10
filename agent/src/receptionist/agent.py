@@ -268,6 +268,10 @@ class Receptionist(Agent):
             # The tool guidance must agree with the disabled prompt: swap the registered
             # `escalate` for one whose schema never offers warm_transfer. The runtime guard in
             # tools.escalate stays as a second layer.
+            # NOTE: this writes LiveKit's private `Agent._tools` and `_chat_ctx` (livekit-agents
+            # voice/agent.py). A LiveKit upgrade may break it silently; the registered-schema
+            # tests in tests/test_handoff_instructions.py (`_escalate_schema`, the disabled
+            # enum and runtime-guard tests) and tests/test_ticket_scenarios.py guard it.
             self._tools = [
                 function_tool(self._escalate_without_handoff, name="escalate")
                 if isinstance(t, llm.FunctionTool) and t.info.name == "escalate"

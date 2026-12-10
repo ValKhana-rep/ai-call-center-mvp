@@ -458,6 +458,32 @@
                      "placeholder":  false,
                      "text":  "Yes, please open a ticket.",
                      "sha256":  "3ed48cac7994379a47668827acf418a71586c53e6875fec5535a98e2470cb21b"
+                 },
+                 {
+                     "file":  "c7b_choose_callback.wav",
+                     "step":  "call7b 3",
+                     "scripted":  true,
+                     "duration_s":  4.8,
+                     "sample_rate":  16000,
+                     "channels":  1,
+                     "bits":  16,
+                     "note":  "Call 7b caller line (scenarios/call7b.yaml). Synthetic; explicit callback choice.",
+                     "placeholder":  false,
+                     "text":  "I cannot hold. Please record a callback request for me.",
+                     "sha256":  "fe67cc2b0c36ebf7df64628cc19023ec2c2b4cb284d77f6f78afbc98d7b2c097"
+                 },
+                 {
+                     "file":  "c7b_goodbye.wav",
+                     "step":  "call7b 4",
+                     "scripted":  true,
+                     "duration_s":  2.65,
+                     "sample_rate":  16000,
+                     "channels":  1,
+                     "bits":  16,
+                     "note":  "Call 7b caller line (scenarios/call7b.yaml). Synthetic; explicit callback choice.",
+                     "placeholder":  false,
+                     "text":  "Thank you. Goodbye.",
+                     "sha256":  "bf673293e91bec376ee158c62f26d688d8322e1776d6494018bf198f6f64b453"
                  }
              ]
 }
