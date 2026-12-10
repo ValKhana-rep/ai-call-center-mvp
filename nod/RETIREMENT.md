@@ -12,7 +12,7 @@ Merging this document has no runtime effect; Nod stays in service until these co
 
 ## Current posture (read this first)
 
-Until PR #42 is **merged and deployed**, Frappe's native MCP endpoint `/api/v2/mcp` is **open to every Desk user who holds no Nod record role**. `nod_mcp.gate()` returns early for such callers (`nod_mcp.py`, the early return on `NOD_RECORD_ROLES`). That early return describes the deployed Hub until the #42 code is deployed. On `main` the default-deny gate is merged (#42, `5f5c5a3`), so every non-Nod caller is refused there, or gets Frappe's 404 when `enable_mcp = 0`. Even after #42, eligible role holders can still use MCP while `enable_mcp` is `1`.
+Until PR #42 is **merged and deployed**, Frappe's native MCP endpoint `/api/v2/mcp` is **open to every Desk user who holds no Nod record role**. `nod_mcp.gate()` returns early for such callers (`nod_mcp.py`, the early return on `NOD_RECORD_ROLES`). That early return describes the deployed Hub until the #42 code is deployed. On `main` the default-deny gate is merged (#42, `5f5c5a3`), so authenticated MCP callers who hold no Nod record role are refused there, or get Frappe's 404 when `enable_mcp = 0`. Guest requests are left to Frappe's own handling. Even after #42, eligible role holders can still use MCP while `enable_mcp` is `1`.
 
 So this file does **not** claim native MCP is closed. External MCP access is closed only by step 6 below, on a deployed revision that contains #42, and only after the Flow verification described there.
 
@@ -37,7 +37,7 @@ Nothing at runtime. It records the decision so a reader of `nod/` knows that `RE
 - **Refresh fixtures and postcheck:** `deploy/refresh/fixtures.py` (`SUP_A`, `NOD_TEST_MAP`, `ensure_sup_a`) and `deploy/refresh/postcheck.py` (`SUP_A` and its supervisor-role check, around `:310`). The postcheck and SUP-A fixture change ships at step 5 (identity transition), before the SUP-A role is removed, so the postcheck does not fail in between; the remaining Nod fixtures go at step 7.
 - **Acceptance scripts:** `scripts/acceptance/acc_frappe_boundary.py` (native-MCP probe), `acc_collect.py`, `acc_voice_records.py`. The probe is **kept until closure is verified**, and after gate removal.
 - **`boundary.py` call sites** of `nod_mcp` (the gate, `shape_tools_list` and the refusal framing). Gate removal changes these together.
-- **Docs:** archiving `nod/README.md` is now due, since #42 has merged (#42 edited it). It is a later docs step, not part of this PR. `docs/research/nod-n8n.md` **stays as research**, pending a separate owner decision. Docs that cite Nod are reworded in one later docs PR.
+- **Docs:** archiving `nod/README.md` belongs to step 8 of the execution order and stays under the execution hold until step 8 is reached. The #42 merge alone does not clear it, even though #42 edited that file. It is a later docs step, not part of this PR. `docs/research/nod-n8n.md` **stays as research**, pending a separate owner decision. Docs that cite Nod are reworded in one later docs PR.
 
 ## Hub actions: owner or runbook only
 
