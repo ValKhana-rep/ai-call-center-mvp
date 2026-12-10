@@ -14,6 +14,7 @@ The policy itself is tested with pytest in the root suite (``tests/test_flow_pil
 from __future__ import annotations
 
 import ast
+import copy
 import inspect
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
@@ -97,6 +98,10 @@ def _prepared_reports(*names: str) -> Iterator[None]:
 		fieldname = kwargs.get("fieldname", args[2] if len(args) > 2 else None)
 		if doctype == "Report" and fieldname == "prepared_report":
 			return 1 if name in names else 0
+		if doctype == "Flow Agent" and fieldname == "model":
+			return (
+				flow_pilot.MODEL_TITLE
+			)  # CI has no Flow app, so no ``tabFlow Agent`` table: the agent's model as set up
 		return real(*args, **kwargs)
 
 	with patch.object(frappe.db, "get_value", side_effect=get_value):
@@ -171,7 +176,10 @@ def _pilot_world(
 
 def _callback(args: dict[str, Any], tool: str = "call_api") -> None:
 	"""Run the callback gate for a tool call of a pilot session (``_pilot_world`` supplies the session)."""
-	form = {"callback_type": "tool", "session_id": "FS-PILOT", "tool": tool, "args": args}
+	# A deep copy: the gate sets ``ignore_prepared_report`` in the request's own nested arguments (``_force_live_report``),
+	# so a shared module-level payload such as ``KPI_CALL`` would carry the flag into every later test and be refused by the
+	# report-argument allowlist (``report_argument_not_allowed``). Each real callback is a fresh request.
+	form = {"callback_type": "tool", "session_id": "FS-PILOT", "tool": tool, "args": copy.deepcopy(args)}
 	with flow_origin(form):
 		flow_guard.gate()
 
@@ -786,7 +794,11 @@ class TestPilotGateWiring(_Audited):
 	) -> None:
 		"""Sol 4 / Sol 5: with prepared reports enabled for the report, the cache would be served by ``call_api`` without
 		the report's ``execute``, and ``run_report`` would be dispatched to ``run_background_tool``. Both are refused."""
-		filters = {"team": "Billing"}
+		allowed_filters = {  # each report's own allowlisted filter keys: the refusal under test is the pilot's, not the filters'
+			flow_pilot_policy.TEAM_QUEUE: {"team": "Billing"},
+			flow_pilot_policy.OPERATIONS_KPIS: {"grouping": "day"},
+			flow_pilot_policy.STAFFING: {"shift_minutes": 60},
+		}
 		for report in (
 			flow_pilot_policy.TEAM_QUEUE,
 			flow_pilot_policy.OPERATIONS_KPIS,
@@ -794,7 +806,7 @@ class TestPilotGateWiring(_Audited):
 		):
 			for tool, args in (
 				("call_api", {"method": nod_mcp.QUERY_REPORT, "args": {"report_name": report}}),
-				("run_report", {"report_name": report, "limit": 20, "filters": filters}),
+				("run_report", {"report_name": report, "limit": 20, "filters": allowed_filters[report]}),
 			):
 				with (
 					self.subTest(report=report, tool=tool),
@@ -821,6 +833,14 @@ class TestPilotGateWiring(_Audited):
 		self.assertRegex(
 			source, r"not\s+sbool\(ignore_prepared_report\)"
 		)  # the flag is what skips the cached path
+
+	def test_the_forced_live_flag_never_leaks_into_the_shared_test_payload(self) -> None:
+		"""Round 7 regression: ``_callback`` copies its payload, so the module-level ``KPI_CALL`` stays flag-free and a
+		later callback with it is not refused by the report-argument allowlist."""
+		with _pilot_world():
+			_callback(KPI_CALL)
+			_callback(KPI_CALL)
+		self.assertEqual(KPI_CALL["args"], {"report_name": "AI Operations KPIs"})
 
 	def test_the_cached_subject_cannot_reach_flow_when_prepared_reports_are_enabled(self) -> None:
 		"""Cached prepared rows carry the subject (the report's ``execute`` never ran for them). The Flow route therefore
