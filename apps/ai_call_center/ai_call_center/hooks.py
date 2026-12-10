@@ -326,6 +326,11 @@ doc_events = {
 	# X-03: Frappe's Version stores User.api_key (a plain Data field) in plaintext on every change; the
 	# guard masks it before the row is inserted (version_guard.py). Only ONE "Version" key may exist here.
 	"Version": {"before_insert": "ai_call_center.version_guard.mask_user_version"},
+	# I2b (docs/12 §2.7): daemon-side Flow tools and sub-agents never pass the callback gate, so they are controlled by
+	# configuration. A Flow Agent that ACC principals can use may not enable them (refused at save), and a session of
+	# such an agent is refused at its start for an ACC principal. Only ONE "Flow Agent" and ONE "Flow Session" key here.
+	"Flow Agent": {"validate": "ai_call_center.flow_guard.validate_flow_agent"},
+	"Flow Session": {"before_insert": "ai_call_center.flow_guard.admit_flow_session"},
 	"User": {
 		# F-EVT (S2): a role change that makes the user booking-blind purges its booking-record shares (never raises).
 		"on_update": [

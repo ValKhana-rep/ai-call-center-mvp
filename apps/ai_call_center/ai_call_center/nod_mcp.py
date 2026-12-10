@@ -400,6 +400,11 @@ def _server_script_names() -> frozenset[str]:
 	return frozenset(v2.get_server_script_map().get("_api", {}))
 
 
+def server_script_names() -> frozenset[str]:
+	"""The names API Server Scripts answer as whitelisted methods (shared with the Flow gate, ``flow_guard``)."""
+	return _server_script_names()
+
+
 def report_refusal(args: dict[str, Any]) -> dict[str, Any] | None:
 	"""The refusal for a report run's arguments, or None when they pass. Pure (no framing, no audit): shared by the
 	MCP gate (:func:`_validate_report`) and the Flow-origin gate (:mod:`ai_call_center.flow_guard`). A refusal is a

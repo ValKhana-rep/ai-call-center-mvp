@@ -89,6 +89,7 @@ KIND_EXECUTE = "management.execute_action"
 # I2b (D2): the site-wide execute policy. Default OFF; strict parse (nod_mcp.flag_enabled); checked for every caller.
 EXECUTE_POLICY_FLAG = "ai_call_center_allow_execute"
 EXECUTE_POLICY_DISABLED = "execute_disabled"
+EXECUTE_ACTION_METHOD = "ai_call_center.api.management.execute_action"
 
 PROPOSAL_TTL_MINUTES = 10  # docs/12 §2: management proposals expire after 10 minutes
 APPROVAL_TTL_MINUTES = 5  # docs/12 §2: approvals expire after 5 minutes, single use
@@ -839,10 +840,30 @@ def execute_policy_allowed() -> bool:
 	return nod_mcp.flag_enabled(EXECUTE_POLICY_FLAG)
 
 
+def _audit_in_process_execute_refusal() -> None:
+	"""I2b (Opus N6): an execute refusal with no HTTP request (bench console, a job) writes its own audit row, because only
+	``boundary.after_request`` audits a refusal and it never runs here. Names only: no proposal, approval or argument.
+	An HTTP refusal is audited by ``after_request``, so no second row is written for it."""
+	if boundary._has_request():
+		return
+	user = frappe.session.user or "Guest"
+	boundary._commit_audit(
+		lambda: boundary.log_action(
+			action=boundary.method_label(EXECUTE_ACTION_METHOD),
+			actor=user,
+			result_code=EXECUTE_POLICY_DISABLED,
+			outcome="denied",
+			reason=EXECUTE_POLICY_DISABLED,
+			details={"route": "internal", "http_status": ExecuteDisabled.http_status_code},
+		)
+	)
+
+
 def execute_action(*, proposal_id: str, approval_id: str) -> Outcome:
 	flow_guard.refuse_flow_origin()  # I2 / R4 C3: an agent never executes (before any read or lock)
 	# I2b / D2: the site-wide policy, for every caller. Over MCP the MCP-only flag is checked earlier (nod_mcp).
 	if not execute_policy_allowed():
+		_audit_in_process_execute_refusal()
 		raise ExecuteDisabled(EXECUTE_POLICY_DISABLED)
 	user = frappe.session.user
 	request = getattr(frappe.local, "request", None)

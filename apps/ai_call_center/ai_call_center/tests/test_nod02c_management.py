@@ -76,12 +76,18 @@ class ManagementTestCase(BoundaryTestCase):
 	def configure_execute_switch(self, value: Any) -> None:
 		"""Site config for the site-wide execute policy (``management.EXECUTE_POLICY_FLAG``), restored after the test."""
 		key = management.EXECUTE_POLICY_FLAG
+		absent = object()
+		persisted = frappe.get_site_config().get(key, absent)  # snapshot: a reused site may carry an explicit value
+		in_memory = frappe.local.conf.get(key, absent)
 		update_site_config(key, value)
 		frappe.local.conf[key] = value
 
 		def restore() -> None:
-			update_site_config(key, "None")  # removes the key and clears the config cache
-			frappe.local.conf.pop(key, None)
+			update_site_config(key, "None" if persisted is absent else persisted)  # "None" removes the key
+			if in_memory is absent:
+				frappe.local.conf.pop(key, None)
+			else:
+				frappe.local.conf[key] = in_memory
 
 		self.addCleanup(restore)
 
