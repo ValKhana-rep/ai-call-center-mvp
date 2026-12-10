@@ -79,6 +79,14 @@
       "tests": 34,
       "seconds": 62.4
     },
+    "ai_call_center.tests.test_i6_upstream_165_surfaces": {
+      "tests": 6,
+      "seconds": 25.0
+    },
+    "ai_call_center.tests.test_i6_upstream_compat": {
+      "tests": 11,
+      "seconds": 0.5
+    },
     "ai_call_center.tests.test_journal": {
       "tests": 18,
       "seconds": 20.9
