@@ -143,6 +143,13 @@ def team_memberships(user):
     return frappe.get_all("HD Team Member", filters={"user": user}, pluck="parent")
 
 
+def server_script_enabled():
+    """Frappe's own gate (frappe/utils/safe_exec.py is_safe_exec_enabled): plain bool() of the COMMON site config only.
+    Not merged frappe.conf (a site_config value is ignored for this key) and not flag() (any non-empty value, even
+    the string "false", enables Server Scripts)."""
+    return bool(frappe.get_common_site_config().get("server_script_enabled"))
+
+
 def capture_state():
     conf = frappe.conf
     outgoing = frappe.get_all("Email Account", filters={"enable_outgoing": 1}, pluck="name")
@@ -162,7 +169,7 @@ def capture_state():
         "outgoing_email_accounts": sorted(outgoing),
         "allow_tests": flag(conf.get("allow_tests")),
         "developer_mode": flag(conf.get("developer_mode")),
-        "server_script_enabled": flag(conf.get("server_script_enabled")),
+        "server_script_enabled": server_script_enabled(),
         "reset_marker": conf.get("ai_call_center_site_marker"),
         "reset_allowed_sites": conf.get("ai_call_center_reset_allowed_sites"),
         "demo_user_present": bool(frappe.db.exists("User", "demo-agent@example.test")),
@@ -229,7 +236,8 @@ def runtime_checks(state):
 
     check("allow_tests is off", not state["allow_tests"])
     check("developer_mode is off", not state["developer_mode"])
-    # docs/04 "Server Script: No" for every role. Reports the key name and truthiness only, never a value.
+    # docs/04 "Server Script: No" for every role. Verifies the bench-wide (common_site_config) setting, which is the
+    # only one Frappe reads. Reports the key name and truthiness only, never a value.
     check(
         "server_script_enabled is absent or off",
         not state.get("server_script_enabled", False),
