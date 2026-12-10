@@ -57,7 +57,10 @@ scheduler_events = {
 	# NOD-02c (docs/12 §3 "NOD-02c"): mark lapsed management proposals expired/revoked + audit.
 	"hourly": ["ai_call_center.management.sweep_proposals"],
 	# AUTO-02 (docs/12 §4.1): lease expiry, 2-minute reconcile and due retries of outbound events.
-	"cron": {"* * * * *": ["ai_call_center.delivery.run_scheduled"]},
+	# SEC-02d: repeat a staff-session revocation that did not complete (staff_sessions.PENDING_KEY).
+	"cron": {
+		"* * * * *": ["ai_call_center.delivery.run_scheduled", "ai_call_center.staff_sessions.retry_pending"]
+	},
 }
 
 # AI boundary (FND-02, docs/12 §1.1): classify -> enforce after authentication -> envelope + audit
@@ -78,6 +81,8 @@ before_request = [
 # do not cover (not before_request, which runs earlier). A request with a truthy legacy cmd is skipped there (Frappe
 # dispatches it to execute_cmd, which applies the override). Every other upload-route check is in an override wrapper.
 auth_hooks = [
+	# SEC-02d (docs/12 §1.7): a user whose credential revocation did not complete is a Guest, first, before any other check.
+	"ai_call_center.staff_sessions.enforce_pending",
 	"ai_call_center.boundary.enforce",
 	"ai_call_center.api.automation.confine_principal",
 	"ai_call_center.upload_guard.refuse_v2_static_upload_route",
@@ -131,17 +136,10 @@ override_whitelisted_methods = {
 	"crm.integrations.api.get_contact_lead_or_deal_from_number": (
 		"ai_call_center.upstream_guard.crm_get_contact_lead_or_deal_from_number"
 	),
-	"crm.integrations.twilio.api.get_contact_by_phone_number": (
-		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
-	),
-	"crm.integrations.exotel.handler.get_contact_by_phone_number": (
-		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
-	),
+	# CRM 16.8 no longer re-exports the whitelisted lookups from crm.integrations.twilio.api, crm.integrations.exotel.handler
+	# or crm.api.whatsapp (they import the non-whitelisted find_* variants), so only the CRM Call Log alias remains.
 	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_contact_by_phone_number": (
 		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
-	),
-	"crm.api.whatsapp.get_contact_lead_or_deal_from_number": (
-		"ai_call_center.upstream_guard.crm_get_contact_lead_or_deal_from_number"
 	),
 	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log": "ai_call_center.upstream_guard.crm_get_call_log",
 	"frappe.desk.doctype.sidebar.sidebar.reset_app_sidebar": "ai_call_center.upstream_guard.reset_app_sidebar",

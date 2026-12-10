@@ -208,11 +208,19 @@ def _insert_ticket(
 	# Insert unlinked (raised_by="" clears CustomerEditController's session-user default so
 	# HDTicket.after_insert -> tag_first_ticket skips add_tag -> doc.check_permission("write")).
 	# Description, agent_group and any verified requester links are written together via db_set.
+	# Helpdesk 16.3 (customer_edit_controller.reset_read_only_fields) resets every read-only field of a non-agent
+	# insert to its default, which wipes the ``ai_*`` custom fields (all read-only). ``ticket_before_validate`` restores
+	# them from this intent, only while the ai_ticket_write guard is active.
 	doc.flags.ai_ticket_intent = {
 		"raised_by": "",
 		"contact": None,
 		"customer": None,
 		"via_customer_portal": 1,
+		"ai_operation": op.name,
+		"ai_session": caller.session_id,
+		"ai_last_operation": op.name,
+		"ai_handoff_status": handoff,
+		"ai_handoff_type": handoff_type,
 	}
 	with ticket_guard.ai_ticket_write():
 		doc.insert(ignore_permissions=True)

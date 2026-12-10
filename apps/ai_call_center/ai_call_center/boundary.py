@@ -42,6 +42,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hmac
+import importlib
 import json
 import logging
 import re
@@ -59,6 +61,7 @@ from frappe.model.document import Document
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cint, get_bench_path, now_datetime
 
+from ai_call_center import http_verbs
 from ai_call_center.reexports import REEXPORTS
 
 APP_PREFIX = "ai_call_center."
@@ -109,8 +112,8 @@ NATIVE_WRAPPER_PREFIXES = (
 	UPSTREAM_GUARD_PREFIX,
 	UPLOAD_GUARD_PREFIX,
 )
-RESOURCE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)(?:/([^/]+))?/?.*")
-V2_DOCUMENT_PATH_RE = re.compile(r"/api/v2/(?:document|doctype)/([^/]+)(?:/([^/]+))?/?.*")
+RESOURCE_PATH_RE = re.compile(r"/api(?:/v1)?/resource/([^/]+)(?:/([^/]+))?/?.*", re.DOTALL)
+V2_DOCUMENT_PATH_RE = re.compile(r"/api/v2/(?:document|doctype)/([^/]+)(?:/([^/]+))?/?.*", re.DOTALL)
 # Native writes/reads on these DocTypes that Frappe's permission layer denies are audited (P9, OC-10).
 PROTECTED_DOCTYPES = frozenset(
 	{
@@ -133,6 +136,9 @@ PROTECTED_DOCTYPES = frozenset(
 # (ticket_guard refuses only what it guards; its records are not trusted-write-only).
 NATIVE_AUDITED_DOCTYPES: frozenset[str] = frozenset({"Contact", "Appointment", "HD Article", "HD Ticket"})
 AUDITED_DOCTYPES = PROTECTED_DOCTYPES | NATIVE_AUDITED_DOCTYPES
+# Folded name -> canonical name, for the document-method refusal: a DocType name that differs only in case or trailing
+# space must not hide a protected doctype (MariaDB's default collation compares both loosely; defence in depth).
+PROTECTED_BY_FOLDED_NAME: dict[str, str] = {name.casefold(): name for name in PROTECTED_DOCTYPES}
 # Native whitelisted methods whose permission-layer 403s concern an audited DocType (their form keys
 # carry no ``doctype``): dotted path -> (DocType, form key of the document name or None). SEC-02c.
 NATIVE_AUDITED_METHODS: dict[str, tuple[str, str | None]] = {
@@ -678,6 +684,130 @@ def _resolve(method: str) -> tuple[Callable[..., Any], MethodSpec]:
 	return fn, spec
 
 
+def _is_run_doc_method_alias(name: str) -> bool:
+	"""Whether an RPC name resolves, the way Frappe resolves it (``override_whitelisted_methods`` first, then
+	``frappe.get_attr``; ``handler.py:59-66``), to the document-method runner: the v1 handler function or the v2 route
+	function. Catches a re-export of the function under another name that the known spellings do not list. A name that
+	does not resolve is not an alias (Frappe fails it too). The app is checked first: ``frappe.get_attr`` of a name of an
+	uninstalled app would leave a message in the request."""
+	try:
+		target = frappe.override_whitelisted_method(name)
+		if "." not in target:
+			# The handler resolves a bare name from its own globals (`handler.py:get_attr`): only the runner's spellings.
+			return target in http_verbs.RUN_DOC_METHOD_NAMES
+		if target.split(".", 1)[0] not in frappe.get_installed_apps():
+			return False
+		resolved = frappe.get_attr(target)
+		handler = importlib.import_module("frappe.handler")
+		v2 = importlib.import_module("frappe.api.v2")
+		return resolved is handler.run_doc_method or resolved is v2.run_doc_method
+	except Exception:
+		return False
+
+
+def refuse_query_doc_methods(req: AIRequest | None) -> None:
+	"""I6b (council D1; PR #49 round 5): Frappe v16.65 runs document methods through several routes
+	(``api/v1.py:33, 75, 153``, ``api/v2.py:31, 313, 326``, the legacy ``cmd`` form value of ``app.py:122``) and
+	``QUERY`` reaches them as POST does while being CSRF-"safe" (``auth.py:28``). The method Frappe will execute is
+	resolved the way Frappe resolves it (``http_verbs.runs_doc_method``: ``cmd`` wins on any path, every spelling of
+	``run_doc_method`` is one identity), not by matching a URL, and then:
+
+	* a document method that names a PROTECTED doctype anywhere (every candidate target of the request, never just the
+	  first: a decoy doctype key cannot shadow the real document) is refused for every verb, and audited naming the
+	  protected record;
+	* a QUERY document method by a cookie session must carry the session's CSRF token, as a POST must.
+
+	Other requests (lists, counts, reads) keep Frappe's own checks. Nothing here is more permissive than before."""
+	request = frappe.request
+	method = getattr(request, "method", None)
+	path = getattr(request, "path", "") or ""
+	form_dict = getattr(frappe.local, "form_dict", None)
+	if not http_verbs.runs_doc_method(method, path, form_dict, alias=_is_run_doc_method_alias):
+		return
+	if protected := _protected_document_target(path, form_dict):
+		# Named explicitly: the audit row (after_request) must name the protected record, never a decoy.
+		record_denial(
+			protected[0], protected[1], result_code="permission_denied", reason="native_permission_layer"
+		)
+		raise frappe.PermissionError("Not permitted")
+	if (method or "").upper() != http_verbs.QUERY_VERB:
+		return
+	# Decided from the session, not from the header: Frappe ignores an ``Authorization`` value that is not
+	# ``<scheme> <token>`` and keeps the cookie session (``auth.py:645-657``), so a junk header must not hide it.
+	cookie_session = _is_cookie_session()
+	if not http_verbs.query_doc_method_needs_csrf(
+		method, path, cookie_session=cookie_session, form_dict=form_dict, alias=_is_run_doc_method_alias
+	):
+		return
+	expected = str((frappe.session.data or {}).get("csrf_token") or "")
+	presented = str(frappe.get_request_header(CSRF_HEADER_NAME) or "")
+	# Bytes, not str: compare_digest raises on non-ASCII str, and the header is client-supplied.
+	if not expected or not hmac.compare_digest(expected.encode(), presented.encode()):
+		raise frappe.PermissionError("Not permitted")
+
+
+def _protected_document_target(path: str, form_dict: Any) -> tuple[str, str | None] | None:
+	"""The first PROTECTED document among EVERY candidate target of the request (the path's doctype/name, ``doctype``/
+	``dt``/``parent`` with ``name``/``dn``, ``doc``, ``document``, ``docs``, ``data`` as a dict, a list or a JSON string
+	of either, MCP arguments), as ``(canonical doctype, name)``, else None. A protected child row reports its parent."""
+	candidates = _path_targets(path)
+	candidates.extend(_form_targets(form_dict))
+	candidates.extend(_single_targets(form_dict))
+	for doctype, name in candidates:
+		canonical = _protected_name(doctype)
+		if canonical:
+			return _parent_target(canonical, name)
+	return None
+
+
+def _single_targets(form_dict: Any) -> list[tuple[str | None, str | None]]:
+	"""A document argument that is a JSON STRING literal names a Single DocType: ``frappe.parse_json('"AI Settings"')`` is
+	the str ``AI Settings``, and ``frappe.get_doc("AI Settings")`` loads that Single (v1 ``run_doc_method`` ``docs``,
+	``handler.py:310-311``; v2 ``document``, ``api/v2.py:253-254``). A string that is not valid JSON never reaches
+	``get_doc`` (``orjson.loads`` raises), so it is not a candidate. Every key a document can arrive under is read, as in
+	``_form_targets``. Only a protected name matters here (a Single's name is its DocType), reported canonically."""
+	if not isinstance(form_dict, dict):
+		return []
+	targets: list[tuple[str | None, str | None]] = []
+	for key in ("doc", "document", "docs", "data"):
+		value = form_dict.get(key)
+		if isinstance(value, str):
+			value = _json_value(value)
+			if isinstance(value, str) and (canonical := _protected_name(value)):
+				targets.append((canonical, canonical))
+	return targets
+
+
+def _protected_name(doctype: Any) -> str | None:
+	"""The canonical protected DocType name of ``doctype`` (case and surrounding space folded), or None."""
+	if not isinstance(doctype, str):
+		return None
+	return PROTECTED_BY_FOLDED_NAME.get(doctype.strip().casefold())
+
+
+def _path_targets(path: str) -> list[tuple[str | None, str | None]]:
+	"""The doctype/name a REST path names, raw and percent-decoded once more (a doubly encoded name is a candidate too)."""
+	targets: list[tuple[str | None, str | None]] = []
+	for pattern in (RESOURCE_PATH_RE, V2_DOCUMENT_PATH_RE):
+		if match := pattern.fullmatch(path):
+			targets.append((match.group(1), match.group(2)))
+			targets.append((unquote(match.group(1)), unquote(match.group(2)) if match.group(2) else None))
+	return targets
+
+
+def _is_cookie_session() -> bool:
+	"""Whether the request is authenticated by a login (cookie) session, judged from the session itself: a cookie
+	session has a real ``sid``; API-key and OAuth authentication call ``frappe.set_user``, which sets ``sid`` to the
+	user name (``frappe/__init__.py:381-391``). The same test as ``staff_sessions.enforce_pending``."""
+	user = frappe.session.user or "Guest"
+	sid = str(frappe.session.get("sid") or "")
+	return user != "Guest" and bool(sid) and sid not in ("Guest", user)
+
+
+# The Desk CSRF header (management.CSRF_HEADER). Repeated here: management imports boundary, not the reverse.
+CSRF_HEADER_NAME = "X-Frappe-CSRF-Token"
+
+
 def enforce() -> None:
 	req = current_request()
 	if _has_request():
@@ -687,6 +817,7 @@ def enforce() -> None:
 		nod_mcp.gate()  # Nod MCP allowlist (council 2026-12-07): before the early return below
 		flow_guard.refuse_guest_flow_api()  # I2b C11: the guest Flow API is refused for every caller
 		flow_guard.gate()  # I2 / R4 C1, C13, C14: Frappe Flow tool callbacks (no-op for every other request)
+		refuse_query_doc_methods(req)  # I6b: QUERY document methods are writes (POST rule)
 	if req is None:
 		return
 	if req.route == "mcp":
@@ -873,7 +1004,8 @@ def _commit_inside_boundary() -> None:
 	the decorator maps every exception raised here, framework 4xx and ``BoundaryError`` included, to it
 	(a commit failure is never a client error). What it leaves behind depends
 	on where it happens: before the SQL COMMIT the request's staged writes roll back; after the SQL
-	COMMIT (an ``after_commit`` callback that raises) its committed writes remain, including any success
+	COMMIT (an exception raised by ``commit()`` after it; Frappe 16.65 logs an ``after_commit`` callback that raises
+	instead of raising it, ``database.py:1244-1258``) its committed writes remain, including any success
 	audit row the method wrote. Delivering the 500 envelope needs Frappe's following rollback to finish,
 	and the ``internal_error`` audit row needs its own transaction to commit (docs/12 §1.5, which also
 	states the counts observed in the injected ``start_session`` tests). Frappe's own commit afterwards
@@ -1379,23 +1511,32 @@ def _doc_target(doc: Any) -> tuple[str | None, str | None]:
 	return doc["doctype"], name if isinstance(name, str) else None
 
 
+def _documents(value: Any) -> list[Any]:
+	"""The documents a client-API argument carries: a dict, or a list of them, or a JSON string of either
+	(``frappe.parse_json`` accepts all of them). No cap: every entry is a candidate target, so a flood of decoys cannot
+	push the real document out of view."""
+	value = _json_value(value)
+	if isinstance(value, list):
+		return value
+	return [value] if isinstance(value, dict) else []
+
+
 def _form_targets(form_dict: Any) -> list[tuple[str | None, str | None]]:
-	"""Targets in the request shapes of Frappe's native client API: ``doctype``/``dt``/``parent`` (+
-	``name``/``dn``), ``doc`` (``insert``/``save``/``savedocs``), ``docs`` lists (``insert_many``,
-	``bulk_update``) and v1 ``data`` list bodies."""
+	"""EVERY candidate target in the request shapes of Frappe's native client API, in a fixed order: ``doctype``/``dt``/
+	``parent`` each with each of ``name``/``dn`` (v1 ``run_doc_method`` reads ``dt``/``dn``), ``doc``
+	(``insert``/``save``/``savedocs``), ``document`` (v2 ``/method/run_doc_method``, ``api/v2.py:246``), ``docs`` (v1
+	``run_doc_method``: one document; ``insert_many``, ``bulk_update``: lists) and ``data``, each as a dict, a list or a
+	JSON string of either, and the MCP argument shapes. Callers that attribute ONE target take the first audited one;
+	the document-method refusal looks at all of them (``_protected_document_target``)."""
 	if not isinstance(form_dict, dict):
 		return []
 	targets: list[tuple[str | None, str | None]] = []
+	names = [n for n in (form_dict.get("name"), form_dict.get("dn")) if isinstance(n, str) and n]
 	for key in ("doctype", "dt", "parent"):
 		if isinstance(form_dict.get(key), str):
-			name = form_dict.get("name") or form_dict.get("dn")
-			targets.append((form_dict[key], name if isinstance(name, str) else None))
-			break
-	targets.append(_doc_target(_json_value(form_dict.get("doc"))))
-	for key in ("docs", "data"):
-		docs = _json_value(form_dict.get(key))
-		if isinstance(docs, list):
-			targets.extend(_doc_target(doc) for doc in docs[:200])
+			targets.extend((form_dict[key], name) for name in names or [None])
+	for key in ("doc", "document", "docs", "data"):
+		targets.extend(_doc_target(doc) for doc in _documents(form_dict.get(key)))
 	targets.append(_mcp_document_target(form_dict))
 	# MCP document tools (JSON-RPC ``tools/call``): ``params.arguments`` carries doctype/name (KB-TKT).
 	params = form_dict.get("params")

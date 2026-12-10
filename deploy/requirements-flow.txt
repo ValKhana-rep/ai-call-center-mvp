@@ -1,0 +1,17 @@
+# Hash-locked Flow package for the image (Council D1, 2026-12-10). frappe 16.65.0 pulls frappe-flow
+# through its dependencies; the Containerfile reinstalls these two with --require-hashes --no-deps.
+# Licence of frappe-flow 0.1.30: MIT, recorded in deploy/licenses/frappe-flow-0.1.30-LICENSE.txt.
+# Regenerate: uv pip compile <input: frappe-flow==0.1.30, litellm==1.103.2> --generate-hashes --no-deps
+#   --exclude-newer 2026-12-11T00:00:00Z --python-version 3.14 --python-platform x86_64-manylinux_2_28
+frappe-flow==0.1.30 \
+    --hash=sha256:84ec434b01a5ecbf1949a6fdbb8bb8805df1184bc270fc0420b11f9067ba6dab \
+    --hash=sha256:e9ae3b6df51de8e3fb1bd988216b17aadf82d44eddabe3c58916f312129af1eb
+litellm==1.103.2 \
+    --hash=sha256:0dc3fb3439653e218bca4c905efd5bdb69e61ab4df31dbb0ede05013e1c4c649 \
+    --hash=sha256:2dc9ebb340a9b3ba0e0a72e6ba86d28b702f5489e53eb6ef96c5831fcaa50108 \
+    --hash=sha256:36632b326132139db55eb47186b08f8425cb8c1757f0b3201ee2aa251139aa0a \
+    --hash=sha256:a9d54a0e48c5342b7cbfeb7f0053caca2aa0bb5d68ed69133ccf7107402855cb \
+    --hash=sha256:c9c4b32c685ca62d7eaf246c94e4a943c884d1ab56607b408b2c9cdf959b658c \
+    --hash=sha256:f73617d4d6b6741903f01f003b23c825045276b35a057a72080c816772a90e31 \
+    --hash=sha256:fa4f6f158bb6e9da41958fe57dd292ac851f23ecceb75b50e70177255e291d3b \
+    --hash=sha256:ff38483d5dd7384e285aaec0d60ce4b0924a5c14f7250af6549baac409ca4150

@@ -13,6 +13,7 @@ import ast
 import inspect
 import re
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
@@ -386,13 +387,31 @@ class TestCredentialExposure(SessionTestCase):
 		self.assertNowhere(secret, logs)
 
 
+def fail_after_next_commit(boom: Callable[[], None]) -> None:
+	"""Make the next ``frappe.db.commit()`` run the real SQL COMMIT and then raise from ``boom``.
+
+	Frappe 16.65 no longer propagates an exception from an ``after_commit`` callback (it logs it, see
+	``Database.run_after_transaction_callbacks``), whereas 16.56 re-raised it out of ``commit()``. Wrapping
+	``commit`` itself reproduces "failure after the SQL COMMIT" on both. One shot: the wrapper removes itself."""
+	real_commit = frappe.db.commit
+
+	def commit_then_fail(*args: Any, **kwargs: Any) -> None:
+		del frappe.db.commit  # back to the class method before anything else runs
+		real_commit(*args, **kwargs)
+		boom()
+
+	frappe.db.commit = commit_then_fail  # type: ignore[method-assign]
+
+
 class TestCommitAndRace(SessionTestCase):
 	def assertSanitizedFailure(self, response: Response) -> None:
 		self.assertEqual((response.status, response.message["code"]), (500, "internal_error"), response.body)
 		rows = self.residue.audit_by_correlation(response.message["correlation_id"])
 		self.assertEqual([(r.result_code, r.outcome) for r in rows], [("internal_error", "failed")])
 
-	def test_failure_after_the_boundary_commit_leaves_one_session_and_a_same_key_replay_recovers(self) -> None:
+	def test_failure_after_the_boundary_commit_leaves_one_session_and_a_same_key_replay_recovers(
+		self,
+	) -> None:
 		marker, key, ref = unique("after-commit"), unique("key"), unique("ref")
 		issued: list[str] = []
 		original_secret = sessions._new_secret
@@ -407,7 +426,7 @@ class TestCommitAndRace(SessionTestCase):
 
 		def inject(name: str) -> None:
 			if name == "finalized":  # the operation is final; the SQL COMMIT is next, boom() runs after it
-				frappe.db.after_commit.add(boom)
+				fail_after_next_commit(boom)
 
 		with captured_logs() as logs, patch.object(sessions, "_new_secret", side_effect=capture):
 			with patch.object(journal, "_checkpoint", side_effect=inject):
@@ -457,7 +476,7 @@ class TestCommitAndRace(SessionTestCase):
 
 		def inject(name: str) -> None:
 			if name == "finalized":  # the SQL COMMIT is next; boom() runs after it
-				frappe.db.after_commit.add(boom)
+				fail_after_next_commit(boom)
 
 		with captured_logs() as logs, patch.object(journal, "_checkpoint", side_effect=inject):
 			failed = self.start(key=key, ref=ref, label="after-commit-4xx")
@@ -536,7 +555,9 @@ class TestCommitAndRace(SessionTestCase):
 		lock, then the lock is released: an attempt to induce contention, not a confirmed one.
 		Returns (tool response, end response, session id, credential)."""
 		session_id, token = self.started()
-		can_see = self.lock_waiters() is not None  # probed BEFORE the lock: a failed probe must not release it
+		can_see = (
+			self.lock_waiters() is not None
+		)  # probed BEFORE the lock: a failed probe must not release it
 		frappe.db.rollback()
 		entered: list[str] = []
 		original = sessions.resolve_session

@@ -212,3 +212,14 @@ Re-running a refresh whose services already run the target release on their inte
 Existing caveat, unchanged: an existing `@example.test` user whose roles differ from the fixture set is overwritten to those roles. The script never deletes records.
 
 Tests: `tests/test_deploy_fixtures_manifest.py` loads `fixtures.py` with a stub `frappe` module. The stub models the Helpdesk rule (an `HD Agent` insert adds `Agent`) and the ERPNext capacity refusal. It covers the overdue set, the free-slot rule (including the 13:45 overlap and the booking duration), the HD Agent rule for supervisors, the Sunday-then-Monday rerun, the failure output (type names only, with a synthetic secret marker that must not reach stdout), the manifest contents and the refusal before any database call, and it checks that `refresh.sh` extracts only the marked line. It also covers an active `HD Agent` left on SUP-A (not ready). `tests/test_deploy_postcheck_supervisors.py` loads `postcheck.py` with a stub `frappe` and runs the supervisor checks: a clean site passes, an active `HD Agent` on SUP-B, SUP-OUT or SUP-A fails (an inactive one does not), and the SUP-A and SUP-OUT membership and role rules hold.
+
+## 9. Operations: a stuck staff-session revocation (SEC-02d)
+
+A staff user whose credential revocation did not complete is a Guest on every request until it does (fail closed; `docs/12` §1.7). The marker is a `tabDefaultValue` row with `defkey = 'ai_staff_session_revocation_pending'` (`staff_sessions.PENDING_KEY`) and the user as `parent`. The scheduler's one-minute sweep (`staff_sessions.retry_pending`) normally completes it within about a minute. If a user, Administrator included, stays locked out:
+
+1. Find the marker: open `bench --site <site> mariadb` and run `SELECT parent, creation FROM tabDefaultValue WHERE defkey = 'ai_staff_session_revocation_pending';`.
+2. Find and fix the cause. The sweep logs `staff session revocation retry failed` (exception type and frames only) to the `ai_call_center.staff_sessions` log in the bench `logs/` directory, once per user per minute. Typical causes: a stopped scheduler (check with `bench --site <site> doctor`, then `bench --site <site> scheduler resume`), Redis unreachable for the cache eviction, or a failing OAuth-token or API-key update.
+3. Once the cause is fixed, run the sweep by hand: `bench --site <site> execute ai_call_center.staff_sessions.retry_pending`. It returns the number of revocations completed and only touches markers older than 60 seconds.
+4. Confirm the marker is gone (step 1 returns no row) and that the audit row `staff_session_revocation` / `credentials_revoked` with `details.recovered` exists for the user.
+
+Do not delete the marker row by hand: it is the only record that the old credentials may still be live.

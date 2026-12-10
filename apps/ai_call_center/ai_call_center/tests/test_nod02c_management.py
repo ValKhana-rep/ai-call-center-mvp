@@ -23,9 +23,11 @@ from frappe.utils import get_bench_path, now_datetime
 
 from ai_call_center import boundary, management, nod_access, staff_sessions
 from ai_call_center.api import management as management_api  # registers the methods
+from ai_call_center.session_ids import stored_sid
 from ai_call_center.tests.support import (
 	PUBLISHED_METHODS,
 	Principal,
+	bind_csrf_token,
 	events_for,
 	http,
 	operations_for,
@@ -169,10 +171,7 @@ class ManagementTestCase(BoundaryTestCase):
 		sid = login.cookies["sid"]
 		# What loading /desk does (frappe.sessions.get_csrf_token, sessions.py:202-206).
 		token = frappe.generate_hash()
-		frappe.local.cache.pop(frappe.cache.make_key("session"), None)
-		session = frappe.cache.hget("session", sid)
-		session["data"]["csrf_token"] = token
-		frappe.cache.hset("session", sid, session)
+		bind_csrf_token(sid, token)
 		return principal, {"Cookie": f"sid={sid}", "X-Frappe-CSRF-Token": token}
 
 	def ensure_role(self, role: str) -> None:
@@ -891,6 +890,37 @@ class TestOC9ApprovalRevocation(ManagementTestCase):
 		self.assertEqual(frappe.db.count("Sessions", {"user": s["approver"].user}), 0)
 		self.assertRevoked(s, "approval_revoked")
 
+	def test_a_raw_sid_approval_from_before_the_hash_migration_is_denied_and_a_new_one_binds(self) -> None:
+		"""I6 migration: Frappe 16.65's ``hash_session_ids`` patch rewrites the stored sid of a LIVE Desk session. An
+		approval bound to the raw sid before that (``session_hash(raw)``) no longer matches the stored form: execution
+		is denied (``approval_revoked``), the approval is not consumed and the target is unchanged. There is no
+		dual-accept. A fresh approval of the same session binds the stored form and executes. Only meaningful where the
+		stored form differs from the raw one (16.65), so it is skipped on 16.56."""
+		if stored_sid("probe-sid") == "probe-sid":
+			self.skipTest("this Frappe stores the raw sid, so there is no migration to a hashed form")
+		old = self.approved()
+		raw_sid = old["desk"]["Cookie"].removeprefix("sid=")
+		self.assertEqual(
+			frappe.db.count("Sessions", {"user": old["approver"].user}), 1
+		)  # the Desk session is live
+		self.assertEqual(
+			self.proposal(old["proposal"]).approver_session_hash, management.bind_session_hash(raw_sid)
+		)
+		legacy = management.session_hash(raw_sid)  # what 16.56 bound before the patch
+		self.assertNotEqual(legacy, management.bind_session_hash(raw_sid))
+		frappe.db.set_value(PROPOSAL, old["proposal"], "approver_session_hash", legacy)
+		frappe.db.commit()
+		self.assertRevoked(old, "approval_revoked")
+		self.assertIsNone(self.proposal(old["proposal"]).consumed_at)
+		self.assertEqual(self.proposal(old["proposal"]).status, "approved")
+
+		new = (
+			self.approved()
+		)  # the same kind of flow after the migration: a fresh session binds the stored form
+		response = self.execute(new["requester"], new["proposal"], new["approval_id"])
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(self.todos(new["ticket"]), [new["assignee"]])
+
 	def test_approve_idle_expired_session_execute_is_denied(self) -> None:
 		s = self.approved()
 		frappe.db.delete("Sessions", {"user": s["approver"].user})  # what idle expiry's delete_session does
@@ -1572,4 +1602,6 @@ class TestDetailThenRequestWithoutHdAgent(ManagementTestCase):
 		refused = self.request(requester, foreign, args={"assignee": assignee}, corr=corr)
 		self.assertEqual(refused.status, 404, refused.body)
 		frappe.db.rollback()
-		self.assertEqual(frappe.db.count(PROPOSAL, {"principal_id": requester.user}), 1)  # only the own-team one
+		self.assertEqual(
+			frappe.db.count(PROPOSAL, {"principal_id": requester.user}), 1
+		)  # only the own-team one

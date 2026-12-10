@@ -7,7 +7,7 @@ key (required, invalid, replay, conflict, header conflict), cookie + bearer and 
 ``revoke_user_sessions``, the rate limit (429), the proposal cap, notifications, the AI roles, mixed roles, E2E-17
 (supervisors denied the MIS reports), the report filter allowlist and the Frappe pins (tool registry, verb rule).
 
-Frappe 16.56.0 is pinned by :func:`test_frappe_pins`; the ``frappe`` sources read by the pins are not in this repo.
+Frappe 16.65.0 is pinned by :func:`test_frappe_pins`; the ``frappe`` sources read by the pins are not in this repo.
 """
 
 from __future__ import annotations
@@ -1115,8 +1115,8 @@ class TestReports(NodMcpCase):
 
 class TestPins(NodMcpCase):
 	def test_frappe_pins(self) -> None:
-		"""The allowlist is coupled to Frappe 16.56.0 (council residual): these fail loudly on an upgrade."""
-		self.assertEqual(frappe.__version__, "16.56.0")
+		"""The allowlist is coupled to Frappe 16.65.0 (council residual): these fail loudly on an upgrade."""
+		self.assertEqual(frappe.__version__, "16.65.0")
 		self.assertEqual(
 			[tool.name for tool in registry()],
 			[

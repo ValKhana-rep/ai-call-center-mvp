@@ -1,7 +1,7 @@
 {
   "version": 1,
   "shards": 4,
-  "source": "mean of CI run 47597190855 (unsharded, 2 passes) and CI run 47603060065 (4 shards, 2 passes) per module, both on hosted runners; regenerate the second input with scripts/ci_frappe_shards.py profile; ai_call_center.tests.test_x03_version_mask (X-03), ai_call_center.tests.test_x08_nod_read_audit (X-08), ai_call_center.tests.test_setup_wizard_guard (Frappe setup-wizard guard, 7 tests) and ai_call_center.tests.test_upstream_method_guard (X-11 upstream guards, 26 tests) and ai_call_center.tests.test_upload_guard (upload route guard, 44 tests) and ai_call_center.tests.test_e1_agent_appointment_read (E1, 2026-12-08) and ai_call_center.tests.test_leak01_reason_masking (LEAK-01, 25 tests, 2026-12-09) and ai_call_center.tests.test_exp13_expire_before_migrate (decision 13, 6 tests) and ai_call_center.tests.test_role_rename_guard (role rename/merge guard, 6 tests) have estimated, not profiled, durations",
+  "source": "mean of CI run 47597190855 (unsharded, 2 passes) and CI run 47603060065 (4 shards, 2 passes) per module, both on hosted runners; regenerate the second input with scripts/ci_frappe_shards.py profile; ai_call_center.tests.test_x03_version_mask (X-03), ai_call_center.tests.test_x08_nod_read_audit (X-08), ai_call_center.tests.test_setup_wizard_guard (Frappe setup-wizard guard, 7 tests) and ai_call_center.tests.test_upstream_method_guard (X-11 upstream guards, 28 tests) and ai_call_center.tests.test_upload_guard (upload route guard, 44 tests) and ai_call_center.tests.test_e1_agent_appointment_read (E1, 2026-12-08) and ai_call_center.tests.test_leak01_reason_masking (LEAK-01, 25 tests, 2026-12-09) and ai_call_center.tests.test_i6_upstream_165_surfaces (I6 Upstream 16.5 MCP surfaces, 7 tests) and ai_call_center.tests.test_i6_upstream_compat (I6 upstream compat, 11 tests) and ai_call_center.tests.test_i6b_http_verbs (QUERY verbs and the document-method resolver, 24 tests) and ai_call_center.tests.test_pr49_query_doc_methods (PR #49 QUERY document methods, 26 tests) and ai_call_center.tests.test_sec02d_staff_sessions (25 tests, PR #49 fail-closed revocation) and ai_call_center.tests.test_flow_install (3 tests, PR #49 hash-locked Flow on the bench) and ai_call_center.tests.test_exp13_expire_before_migrate (decision 13, 6 tests) and ai_call_center.tests.test_role_rename_guard (role rename/merge guard, 6 tests) have estimated, not profiled, durations",
   "modules": {
     "ai_call_center.tests.test_api": {
       "tests": 20,
@@ -75,9 +75,25 @@
       "tests": 199,
       "seconds": 60.0
     },
+    "ai_call_center.tests.test_flow_install": {
+      "tests": 3,
+      "seconds": 1
+    },
     "ai_call_center.tests.test_handoff01_server": {
       "tests": 34,
       "seconds": 62.4
+    },
+    "ai_call_center.tests.test_i6_upstream_165_surfaces": {
+      "tests": 7,
+      "seconds": 25.0
+    },
+    "ai_call_center.tests.test_i6_upstream_compat": {
+      "tests": 11,
+      "seconds": 0.5
+    },
+    "ai_call_center.tests.test_i6b_http_verbs": {
+      "tests": 24,
+      "seconds": 1
     },
     "ai_call_center.tests.test_journal": {
       "tests": 18,
@@ -116,12 +132,16 @@
       "seconds": 54
     },
     "ai_call_center.tests.test_nod02c_management": {
-      "tests": 49,
+      "tests": 50,
       "seconds": 140.1
     },
     "ai_call_center.tests.test_nod_mcp_allowlist": {
       "tests": 64,
       "seconds": 110.1
+    },
+    "ai_call_center.tests.test_pr49_query_doc_methods": {
+      "tests": 26,
+      "seconds": 45
     },
     "ai_call_center.tests.test_role_rename_guard": {
       "tests": 6,
@@ -144,8 +164,8 @@
       "seconds": 80.5
     },
     "ai_call_center.tests.test_sec02d_staff_sessions": {
-      "tests": 20,
-      "seconds": 33.2
+      "tests": 25,
+      "seconds": 45
     },
     "ai_call_center.tests.test_sec02e_verification": {
       "tests": 30,
@@ -172,7 +192,7 @@
       "seconds": 111
     },
     "ai_call_center.tests.test_upstream_method_guard": {
-      "tests": 26,
+      "tests": 28,
       "seconds": 150
     },
     "ai_call_center.tests.test_x03_version_mask": {

@@ -86,7 +86,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import wraps
-from typing import Any
+from typing import Any, NoReturn
 
 import frappe
 from crm.api import settings as crm_api_settings
@@ -98,12 +98,12 @@ from crm.utils import parse_phone_number as crm_parse_phone_number
 from frappe.desk.doctype.dock import dock as frappe_dock
 from frappe.desk.doctype.sidebar import sidebar as frappe_sidebar
 from helpdesk import utils as helpdesk_utils
-from helpdesk.api.settings import email as helpdesk_api_email
 from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
 from telephony.utils import parse_phone_number as telephony_parse_phone_number
 
 from ai_call_center.setup_guard import ADMINISTRATOR, guard_method
+from ai_call_center.upstream_compat import optional_module
 
 SYSTEM_MANAGER = "System Manager"
 SALES_MANAGER = "Sales Manager"
@@ -114,7 +114,8 @@ OWNER = __name__
 TELEPHONY_TWILIO_API = "telephony.twilio.api"
 TELEPHONY_API = "telephony.api"
 CRM_SETTINGS_API = "crm.api.settings"
-HELPDESK_EMAIL_API = "helpdesk.api.settings.email"
+HELPDESK_EMAIL_MODULE = "helpdesk.api.settings.email"
+HELPDESK_EMAIL_API = HELPDESK_EMAIL_MODULE
 ERPNEXT_CRM_SETTINGS_MODULE = "crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings"
 CRM_INTEGRATIONS_API = "crm.integrations.api"
 FRAPPE_SIDEBAR = "frappe.desk.doctype.sidebar.sidebar"
@@ -517,9 +518,23 @@ create_call_log = guard_native("create_call_log", telephony_api.create_call_log,
 crm_create_email_account = guard_native(
 	"crm_create_email_account", crm_api_settings.create_email_account, check_create_email_account
 )
-helpdesk_create_email_account = guard_native(
-	"helpdesk_create_email_account", helpdesk_api_email.create_email_account, check_create_email_account
-)
+
+
+# I6: Helpdesk v16.2.0 removed ``helpdesk.api.settings.email`` (and its ``create_email_account``; v16.3.0 has no
+# replacement endpoint). On Helpdesk 16.1.0 the module exists and its endpoint keeps the same guard. Where it is absent
+# the mapped name has no native function left: nothing can reach it, and it refuses every caller if it is ever called.
+def _removed_upstream(**_: Any) -> NoReturn:
+	"""Stands in for a Helpdesk endpoint that no longer exists (see the note above): refuses every caller."""
+	raise frappe.PermissionError("helpdesk_create_email_account_removed_upstream")
+
+
+helpdesk_api_email = optional_module(HELPDESK_EMAIL_MODULE)
+if helpdesk_api_email is not None:
+	helpdesk_create_email_account = guard_native(
+		"helpdesk_create_email_account", helpdesk_api_email.create_email_account, check_create_email_account
+	)
+else:
+	helpdesk_create_email_account = _removed_upstream
 
 # Frappe `doc_events` before_insert and validate on User Invitation (hooks.py): the roles an invitation may not grant
 # unless the session is System Manager. Helpdesk lets Agent Manager invite Agent Manager (its allowed_roles), which
@@ -606,14 +621,12 @@ GUARDED_UPSTREAM_CALLS = {
 	f"{CRM_INTEGRATIONS_API}.get_contact_lead_or_deal_from_number": (
 		f"{OWNER}.crm_get_contact_lead_or_deal_from_number"
 	),
-	# Re-export aliases of the CRM phone lookups above (B2: override_whitelisted_methods matches exact dotted names).
-	"crm.integrations.twilio.api.get_contact_by_phone_number": f"{OWNER}.crm_get_contact_by_phone_number",
-	"crm.integrations.exotel.handler.get_contact_by_phone_number": f"{OWNER}.crm_get_contact_by_phone_number",
+	# Re-export alias of the CRM phone lookup above (B2: override_whitelisted_methods matches exact dotted names). CRM
+	# 16.8 no longer re-exports the whitelisted lookups from crm.integrations.twilio.api, crm.integrations.exotel.handler
+	# or crm.api.whatsapp: those import the non-whitelisted server-side find_* variants, so there is no attribute to
+	# override there (test_crm_16_8_phone_lookup_names_are_gone_and_find_variants_are_not_whitelisted pins that).
 	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_contact_by_phone_number": (
 		f"{OWNER}.crm_get_contact_by_phone_number"
-	),
-	"crm.api.whatsapp.get_contact_lead_or_deal_from_number": (
-		f"{OWNER}.crm_get_contact_lead_or_deal_from_number"
 	),
 	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log": f"{OWNER}.crm_get_call_log",
 	f"{FRAPPE_SIDEBAR}.reset_app_sidebar": f"{OWNER}.reset_app_sidebar",

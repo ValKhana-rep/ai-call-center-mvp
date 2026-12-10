@@ -20,6 +20,7 @@ from ai_call_center.boundary import AI_RECEPTIONIST, trusted_write
 from ai_call_center.tests.support import (
 	PUBLISHED_METHODS,
 	assert_native_mcp_refused,
+	bind_csrf_token,
 	http,
 	operations_for,
 	unique,
@@ -371,9 +372,7 @@ class TestGetOperationEntryPoints(GetOperationTestCase):
 		user, cookie = self.login("sm", [SUPERVISOR])
 		sid = cookie["Cookie"].removeprefix("sid=")
 		token = frappe.generate_hash()
-		session = frappe.cache.hget("session", sid)
-		session["data"]["csrf_token"] = token
-		frappe.cache.hset("session", sid, session)
+		bind_csrf_token(sid, token)
 		corr = self.residue.correlation("csrf")
 		response = http("POST", GET_OP_PATH, headers={**cookie, **corr}, json_body={"operation_id": "abc"})
 		self.assertError(response, 401, "unauthenticated")
