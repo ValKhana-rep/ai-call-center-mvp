@@ -218,6 +218,7 @@ class FakeSessionState:
     external_session_ref: str | None = None
     outcome: str | None = None
     ended_at: datetime | None = None
+    usage: dict[str, Any] | None = None  # I4: the measured usage stored at end (None = not sent)
     # Sliding idle windows (SEC-02b `session_idle_minutes`, SEC-02e `verification_idle_minutes`):
     # touched by every successful binding. None (seeded sessions) skips the idle check, exactly as
     # the server's `row.get("last_activity_at")` guard does.
@@ -1066,6 +1067,50 @@ def _reissue_start(call: Call, data: dict[str, Any]) -> dict[str, Any]:
     return {"session_token": site.rotate(state)}
 
 
+USAGE_KEYS = frozenset(
+    {
+        "provider",
+        "model",
+        "turns",
+        "llm_input_tokens",
+        "llm_output_tokens",
+        "stt_audio_seconds",
+        "tts_audio_seconds",
+        "tts_characters",
+        "e2e_latency_mean_seconds",
+        "e2e_latency_max_seconds",
+        "error_count",
+        "rate_limit_count",
+        "auth_error_count",
+        "handoff_status",
+        "human_took_over",
+    }
+)  # I4: the server's closed vocabulary (ai_call_center.operating_metrics.SPECS), checked loosely
+
+
+def _usage_object() -> FakeField:
+    """The optional ``usage`` of ``end_session``: known keys with plain types. Anything else
+    refuses the whole request (400 ``invalid_request``), as the server does."""
+
+    def parse(value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict) or not set(value) <= USAGE_KEYS:
+            raise Refusal("invalid_request")
+        for key, item in value.items():
+            if item is None:
+                continue
+            if key in ("human_took_over",):
+                ok = isinstance(item, bool)
+            elif key in ("provider", "model", "handoff_status"):
+                ok = isinstance(item, str)
+            else:
+                ok = isinstance(item, int | float) and not isinstance(item, bool) and item >= 0
+            if not ok:
+                raise Refusal("invalid_request")
+        return dict(value)
+
+    return FakeField(parse, default=None)
+
+
 def _end_session(call: Call) -> Result:
     """`AI Trusted Runtime` only (role check in METHODS; sec-02b `bd6b47a`, owner decision
     2026-12-01). Bound as anything but the session's owner -> 401 `unauthenticated`
@@ -1076,6 +1121,9 @@ def _end_session(call: Call) -> Result:
     state.state = "ended"
     state.verified = False
     state.outcome = call.fields["outcome"]
+    state.usage = call.fields.get(
+        "usage"
+    )  # I4: the server stores it in the same write (or not at all)
     state.ended_at = call.site.now
     for grant in call.site.grants.values():
         if grant.session == call.session_name and grant.status == "pending":
@@ -1764,7 +1812,7 @@ METHODS: dict[str, FakeMethod] = {
     "ai_call_center.api.session.end_session": FakeMethod(
         "POST",
         (AI_TRUSTED_RUNTIME,),  # never the conversational principal (sec-02b `bd6b47a`)
-        {"outcome": choice(*SESSION_OUTCOMES)},
+        {"outcome": choice(*SESSION_OUTCOMES), "usage": _usage_object()},
         _end_session,
     ),
     # SEC-02e verification rows (`api/verification.py`).

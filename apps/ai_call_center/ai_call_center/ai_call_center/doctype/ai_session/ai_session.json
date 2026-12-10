@@ -25,7 +25,25 @@
   "expires_at",
   "ended_at",
   "outcome",
-  "correlation_id"
+  "correlation_id",
+  "usage_section",
+  "usage_recorded_at",
+  "usage_provider",
+  "usage_model",
+  "usage_turns",
+  "usage_llm_input_tokens",
+  "usage_llm_output_tokens",
+  "usage_stt_audio_seconds",
+  "usage_tts_audio_seconds",
+  "usage_tts_characters",
+  "usage_e2e_latency_mean_seconds",
+  "usage_e2e_latency_max_seconds",
+  "usage_error_count",
+  "usage_rate_limit_count",
+  "usage_auth_error_count",
+  "usage_handoff_status",
+  "usage_human_took_over",
+  "usage_estimated_cost"
  ],
  "fields": [
   {
@@ -148,6 +166,117 @@
    "fieldtype": "Data",
    "label": "Correlation ID",
    "search_index": 1
+  },
+  {
+   "description": "MEASURED by the voice agent from the LiveKit SDK at session end (I4). Not billing data. Empty on sessions that ended before measurement or where the SDK measured nothing.",
+   "fieldname": "usage_section",
+   "fieldtype": "Section Break",
+   "label": "AI Operating Metrics (measured)"
+  },
+  {
+   "description": "MEASURED: UTC time the agent's usage object was accepted. Empty = not measured.",
+   "fieldname": "usage_recorded_at",
+   "fieldtype": "Datetime",
+   "label": "Usage Recorded At"
+  },
+  {
+   "description": "MEASURED: voice provider label reported by the agent (e.g. livekit-inference).",
+   "fieldname": "usage_provider",
+   "fieldtype": "Data",
+   "label": "Provider"
+  },
+  {
+   "description": "MEASURED: model name reported by the agent. Joins to the AI Usage Rate table.",
+   "fieldname": "usage_model",
+   "fieldtype": "Data",
+   "label": "Model"
+  },
+  {
+   "description": "MEASURED: assistant replies in the call that have a measured end-to-end latency (the agent's count of replies).",
+   "fieldname": "usage_turns",
+   "fieldtype": "Int",
+   "label": "Turns (measured replies)"
+  },
+  {
+   "description": "MEASURED: LLM input tokens summed over the call (SDK model usage).",
+   "fieldname": "usage_llm_input_tokens",
+   "fieldtype": "Int",
+   "label": "LLM Input Tokens"
+  },
+  {
+   "description": "MEASURED: LLM output tokens summed over the call (SDK model usage).",
+   "fieldname": "usage_llm_output_tokens",
+   "fieldtype": "Int",
+   "label": "LLM Output Tokens"
+  },
+  {
+   "description": "MEASURED: speech-to-text audio seconds (set only when the provider reports it).",
+   "fieldname": "usage_stt_audio_seconds",
+   "fieldtype": "Float",
+   "label": "STT Audio Seconds"
+  },
+  {
+   "description": "MEASURED: text-to-speech audio seconds (set only when the provider reports it).",
+   "fieldname": "usage_tts_audio_seconds",
+   "fieldtype": "Float",
+   "label": "TTS Audio Seconds"
+  },
+  {
+   "description": "MEASURED: text-to-speech characters (set only when the provider reports it).",
+   "fieldname": "usage_tts_characters",
+   "fieldtype": "Int",
+   "label": "TTS Characters"
+  },
+  {
+   "description": "MEASURED: mean end-to-end latency of the call's measured replies, seconds (speech end to reply).",
+   "fieldname": "usage_e2e_latency_mean_seconds",
+   "fieldtype": "Float",
+   "label": "E2E Latency Mean (s)",
+   "precision": "3"
+  },
+  {
+   "description": "MEASURED: largest end-to-end latency of the call's measured replies, seconds.",
+   "fieldname": "usage_e2e_latency_max_seconds",
+   "fieldtype": "Float",
+   "label": "E2E Latency Max (s)",
+   "precision": "3"
+  },
+  {
+   "description": "MEASURED: model and session errors in the call (all classes).",
+   "fieldname": "usage_error_count",
+   "fieldtype": "Int",
+   "label": "Errors"
+  },
+  {
+   "description": "MEASURED: errors classified as rate limit or quota (429, RESOURCE_EXHAUSTED).",
+   "fieldname": "usage_rate_limit_count",
+   "fieldtype": "Int",
+   "label": "Rate-Limit Errors"
+  },
+  {
+   "description": "MEASURED: errors classified as authentication or permission failures.",
+   "fieldname": "usage_auth_error_count",
+   "fieldtype": "Int",
+   "label": "Auth Errors"
+  },
+  {
+   "description": "MEASURED: last handoff status the server reported for this call (none if no handoff was requested). Requested/granted/joined counts come from AI Handoff Grant rows, not from this field.",
+   "fieldname": "usage_handoff_status",
+   "fieldtype": "Select",
+   "label": "Handoff Status (last)",
+   "options": "none\nrequested\nqueued\ntransferred\nfailed"
+  },
+  {
+   "description": "MEASURED: a human took over the call (handoff.complete committed while the call was live).",
+   "fieldname": "usage_human_took_over",
+   "fieldtype": "Check",
+   "label": "Human Took Over"
+  },
+  {
+   "description": "ESTIMATE, not measured: measured quantities times the AI Usage Rates row for the model, snapshotted at session end, in USD. Empty when no rate row exists for the model.",
+   "fieldname": "usage_estimated_cost",
+   "fieldtype": "Currency",
+   "label": "Estimated Cost (USD, estimate)"
   }
  ],
  "index_web_pages_for_search": 0,

@@ -22,7 +22,7 @@ from typing import Any
 
 import frappe
 
-from ai_call_center import journal, sessions
+from ai_call_center import journal, operating_metrics, sessions
 from ai_call_center.boundary import (
 	Field,
 	InternalError,
@@ -86,15 +86,28 @@ def start_session(channel: str, external_session_ref: str) -> Outcome:
 	return Outcome("committed", {**outcome.data, "session_token": credential}, outcome.operation_id)
 
 
+def usage_object() -> Field:
+	"""Optional measured AI operating metrics (I4): a closed vocabulary with bounds (operating_metrics.parse)."""
+
+	def parse(value: Any) -> dict[str, Any]:
+		try:
+			return operating_metrics.parse(value)
+		except operating_metrics.UsageRejected as exc:
+			raise InvalidRequest(exc.code) from None
+
+	return Field(parse, required=False)
+
+
 @ai_method(
 	roles=(sessions.AI_TRUSTED_RUNTIME,),
 	methods=("POST",),
-	fields={"outcome": choice(sessions.OUTCOMES)},
+	fields={"outcome": choice(sessions.OUTCOMES), "usage": usage_object()},
 	session=sessions.REQUIRED,
 	runtime_only=True,
 )
-def end_session(outcome: str) -> dict[str, Any]:
-	"""End the bound session; its credential is refused afterwards."""
+def end_session(outcome: str, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+	"""End the bound session; its credential is refused afterwards. ``usage`` (optional) stores the measured
+	AI operating metrics on the session in the same write, with the rate-table cost estimate."""
 	req = current_request()
 	if req is None or not req.session_id:
 		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
@@ -104,6 +117,7 @@ def end_session(outcome: str) -> dict[str, Any]:
 		# (sessions.resolve_session owner_only), so a non-owner always gets the unknown-credential 401.
 		# Kept as the last line of defence (OC-1); nothing is changed.
 		raise Unauthenticated("ai_session_invalid")
+	operating_metrics.apply(session, usage, now=sessions.utcnow())  # saved by sessions.end_session below
 	sessions.end_session(session, outcome=outcome)
 	log_action(
 		action=req.method,

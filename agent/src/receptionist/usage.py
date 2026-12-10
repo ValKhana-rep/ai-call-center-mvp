@@ -72,6 +72,27 @@ def _num(value: float) -> str:
     return f"{value:.2f}"
 
 
+def _totals(usage: AgentSessionUsage | None) -> tuple[Counter[str], dict[str, float]]:
+    """Token counts, TTS characters and STT/TTS audio seconds, summed over the SDK's model usage."""
+    counts: Counter[str] = Counter()
+    seconds: dict[str, float] = {"stt_audio_s": 0.0, "tts_audio_s": 0.0}
+    for item in usage.model_usage if usage is not None else ():
+        if isinstance(item, LLMModelUsage):
+            counts["llm_in"] += item.input_tokens
+            counts["llm_in_audio"] += item.input_audio_tokens
+            counts["llm_in_text"] += item.input_text_tokens
+            counts["llm_out"] += item.output_tokens
+            counts["llm_out_audio"] += item.output_audio_tokens
+            counts["llm_out_text"] += item.output_text_tokens
+            counts["llm_out_reasoning"] += item.output_reasoning_tokens
+        elif isinstance(item, STTModelUsage):
+            seconds["stt_audio_s"] += item.audio_duration
+        elif isinstance(item, TTSModelUsage):
+            seconds["tts_audio_s"] += item.audio_duration
+            counts["tts_chars"] += item.characters_count
+    return counts, seconds
+
+
 class CallUsage:
     """Collects the per-call numbers the SDK exposes and renders the one usage line."""
 
@@ -113,22 +134,7 @@ class CallUsage:
             ),
             "e2e_latency_max_s": _num(max(self._latencies)) if self._latencies else "unavailable",
         }
-        counts: Counter[str] = Counter()
-        seconds: dict[str, float] = {"stt_audio_s": 0.0, "tts_audio_s": 0.0}
-        for item in usage.model_usage if usage is not None else ():
-            if isinstance(item, LLMModelUsage):
-                counts["llm_in"] += item.input_tokens
-                counts["llm_in_audio"] += item.input_audio_tokens
-                counts["llm_in_text"] += item.input_text_tokens
-                counts["llm_out"] += item.output_tokens
-                counts["llm_out_audio"] += item.output_audio_tokens
-                counts["llm_out_text"] += item.output_text_tokens
-                counts["llm_out_reasoning"] += item.output_reasoning_tokens
-            elif isinstance(item, STTModelUsage):
-                seconds["stt_audio_s"] += item.audio_duration
-            elif isinstance(item, TTSModelUsage):
-                seconds["tts_audio_s"] += item.audio_duration
-                counts["tts_chars"] += item.characters_count
+        counts, seconds = _totals(usage)
         for key in _LLM_KEYS:
             out[key] = str(counts[key])
         if self._info.provider == "livekit-inference":
@@ -144,6 +150,37 @@ class CallUsage:
         out["allowance_remaining"] = "unavailable"
         out["first_audio_s"] = "unavailable"
         return out
+
+    def measured(self, usage: AgentSessionUsage | None) -> dict[str, Any]:
+        """The measured numbers the server stores on the AI Session (I4, ``session.end_session``).
+
+        Only what the SDK measured: a value it did not report is left out, never sent as zero. The
+        mean and max latency exist only when a reply was measured. Counts and quantities hold no
+        content; the labels are the configured provider and model name."""
+        counts, seconds = _totals(usage)
+        out: dict[str, Any] = {
+            "provider": self._info.provider,
+            "model": self._info.model,
+            "turns": len(self._latencies),
+            "error_count": sum(self._errors.values()),
+            "rate_limit_count": self._error_count("rate_limit"),
+            "auth_error_count": self._error_count("auth"),
+        }
+        if usage is not None:
+            out["llm_input_tokens"] = counts["llm_in"]
+            out["llm_output_tokens"] = counts["llm_out"]
+        if self._latencies:
+            out["e2e_latency_mean_seconds"] = round(sum(self._latencies) / len(self._latencies), 3)
+            out["e2e_latency_max_seconds"] = round(max(self._latencies), 3)
+        if usage is not None and self._info.provider == "livekit-inference":
+            out["stt_audio_seconds"] = round(seconds["stt_audio_s"], 3)
+            out["tts_audio_seconds"] = round(seconds["tts_audio_s"], 3)
+            out["tts_characters"] = counts["tts_chars"]
+        return out
+
+    def _error_count(self, label: str) -> int:
+        """Errors of one class, fatal or not (the label may carry a ``(fatal)`` suffix)."""
+        return sum(count for name, count in self._errors.items() if name.split("(")[0] == label)
 
     def emit(self, usage: AgentSessionUsage | None) -> None:
         """Log the usage line once per call; later calls do nothing."""

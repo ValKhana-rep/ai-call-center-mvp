@@ -1,0 +1,43 @@
+{
+ "actions": [],
+ "creation": "2026-12-10 12:00:00.000000",
+ "description": "Admin-editable price list (USD) for the AI operating cost estimate (I4). Not a vendor price list: the owner enters the rates that apply. A session's estimate is a snapshot taken when the session ends. Leave a row out and that model has no estimate.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "rates"
+ ],
+ "fields": [
+  {
+   "fieldname": "rates",
+   "fieldtype": "Table",
+   "label": "Rates by Model",
+   "options": "AI Usage Rate"
+  }
+ ],
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-10 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "AI Call Center",
+ "name": "AI Usage Rates",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 0,
+   "export": 0,
+   "print": 0,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 0,
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

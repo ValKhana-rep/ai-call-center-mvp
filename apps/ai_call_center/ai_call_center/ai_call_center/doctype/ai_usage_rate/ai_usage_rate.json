@@ -1,0 +1,66 @@
+{
+ "actions": [],
+ "creation": "2026-12-10 12:00:00.000000",
+ "description": "One model's rates for the AI operating cost estimate (I4). Blank rates price nothing.",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "model",
+  "llm_input_usd_per_million_tokens",
+  "llm_output_usd_per_million_tokens",
+  "stt_usd_per_minute",
+  "tts_usd_per_minute",
+  "tts_usd_per_million_characters"
+ ],
+ "fields": [
+  {
+   "fieldname": "model",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Model",
+   "reqd": 1,
+   "description": "The model name the agent reports (AI Session Model)."
+  },
+  {
+   "fieldname": "llm_input_usd_per_million_tokens",
+   "fieldtype": "Currency",
+   "in_list_view": 1,
+   "label": "LLM Input USD / 1M tokens"
+  },
+  {
+   "fieldname": "llm_output_usd_per_million_tokens",
+   "fieldtype": "Currency",
+   "in_list_view": 1,
+   "label": "LLM Output USD / 1M tokens"
+  },
+  {
+   "fieldname": "stt_usd_per_minute",
+   "fieldtype": "Currency",
+   "label": "STT USD / minute"
+  },
+  {
+   "fieldname": "tts_usd_per_minute",
+   "fieldtype": "Currency",
+   "label": "TTS USD / minute"
+  },
+  {
+   "fieldname": "tts_usd_per_million_characters",
+   "fieldtype": "Currency",
+   "label": "TTS USD / 1M characters"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-10 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "AI Call Center",
+ "name": "AI Usage Rate",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}

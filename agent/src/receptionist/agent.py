@@ -517,14 +517,16 @@ async def receptionist_session(ctx: JobContext) -> None:
     async def shutdown() -> None:
         # Shutdown callbacks run concurrently: end the session before closing the clients. After
         # a completed handoff the runtime is already closed and this changes nothing.
+        measured: dict[str, Any] | None = None
         try:
             usage.emit(session.usage)  # one secret-free usage line per call (INF-01)
+            measured = usage.measured(session.usage)  # the same numbers, for the server (I4)
         except Exception as exc:  # measurement never blocks the call log or end_session
             logger.warning("usage line not written (%s)", type(exc).__name__)
         if handoff is not None:
             handoff.finalize_evidence()  # an unknown completion outcome reaches the call log
         try:
-            await runtime.close(disconnected=closing.disconnected)
+            await runtime.close(disconnected=closing.disconnected, usage=measured)
         finally:
             if handoff is not None:
                 await handoff.aclose()

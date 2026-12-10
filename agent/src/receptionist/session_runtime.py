@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Final, Literal
 
@@ -203,6 +204,12 @@ class SessionEvidence:
         if adopted:
             return "yes"
         return "unknown" if self.verified or self._completions else "no"
+
+    def handoff_report(self) -> dict[str, Any]:
+        """The handoff fields of the measured usage (I4): the last server-reported status (``none``
+        when no status the server defines was seen) and whether a human took over."""
+        status = self.handoff_status if self.handoff_status in HANDOFF_STATUSES else None
+        return {"handoff_status": status or "none", "human_took_over": self.human_took_over}
 
     def diverged(self) -> None:
         """A ``handoff.complete`` committed on the server, but the human was no longer in the call
@@ -382,7 +389,9 @@ class SessionRuntime:
         self.started_at = self._clock()
         return True
 
-    async def close(self, *, disconnected: bool = False) -> SessionOutcome:
+    async def close(
+        self, *, disconnected: bool = False, usage: Mapping[str, Any] | None = None
+    ) -> SessionOutcome:
         """Write the call log, then end the session, with the evidence-derived outcome.
         Idempotent: the call log and ``end_session`` are attempted at most once per runtime.
 
@@ -390,7 +399,12 @@ class SessionRuntime:
         shutdown callback), an error or timeout (the outcome is then ``unknown`` or
         ``unresolved``) and a completed handoff (``escalated``). When the session is already
         ended (start failed, or the server ended or expired it), nothing is sent: the server
-        would refuse both calls (401 ``session_expired``)."""
+        would refuse both calls (401 ``session_expired``).
+
+        ``usage`` (I4) is the SDK's measured operating metrics. It rides on ``end_session`` with the
+        handoff evidence; a refusal of that object (``invalid_request``, also an older server that
+        does not know the field) never costs the session its end: ``end_session`` is then sent again
+        without it."""
         if self.final_outcome is not None:
             return self.final_outcome
         outcome = self.evidence.outcome(disconnected=disconnected)
@@ -406,11 +420,26 @@ class SessionRuntime:
                         extra={"error_type": type(error).__name__},
                     )
                 if not session.ended:
-                    await self._trusted.call(END_METHOD, {"outcome": outcome})
+                    await self._end(outcome, usage)
         finally:
             session.end()  # whatever the server answered, the credential is never used again
             self._state = "ended"
         return outcome
+
+    async def _end(self, outcome: SessionOutcome, usage: Mapping[str, Any] | None) -> None:
+        """``session.end_session``: the outcome, plus the measured usage (I4) when there is any."""
+        if usage is None:
+            await self._trusted.call(END_METHOD, {"outcome": outcome})
+            return
+        payload = {**usage, **self.evidence.handoff_report()}
+        result = await self._trusted.call(END_METHOD, {"outcome": outcome, "usage": payload})
+        if (
+            not result.succeeded
+            and result.code == "invalid_request"
+            and not self._trusted.session.ended
+        ):
+            # The usage object was refused (or this server predates it): end the call anyway.
+            await self._trusted.call(END_METHOD, {"outcome": outcome})
 
     async def _log_call(self, outcome: SessionOutcome, *, disconnected: bool) -> None:
         """``calls.log_call`` once per runtime (one key; the client retries a lost response with
