@@ -4,6 +4,7 @@ socket is opened (the listener's start and stop are replaced by recorders)."""
 
 from __future__ import annotations
 
+import _socket
 import asyncio
 import contextlib
 import json
@@ -1012,6 +1013,23 @@ def test_one_process_cannot_hold_the_same_port_twice() -> None:
         agent_module.check_handoff_port(_env(port))
 
 
+def allow_loopback_port(monkeypatch: pytest.MonkeyPatch, port: int) -> None:
+    """Let this test connect to its own held listener on 127.0.0.1:<port> and nothing else.
+
+    The suite blocks every IP connect (conftest `_no_network`); the selector event loop (Linux)
+    reaches it through `socket.connect`, the Windows proactor loop does not, so this test passed
+    locally and failed in CI. Narrow exemption: any other address still hits the guard."""
+    guarded = socket.socket.connect
+
+    def connect(self: socket.socket, address: Any) -> None:
+        if address == ("127.0.0.1", port):
+            _socket.socket.connect(self, address)  # the C original, below the guard
+        else:
+            guarded(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+
+
 async def test_the_held_port_serves_calls_and_stays_held_between_them(
     site: FakeSite,
     credential: ApiCredential,
@@ -1022,6 +1040,7 @@ async def test_the_held_port_serves_calls_and_stays_held_between_them(
     port = free_port()
     config = settings(port)
     hold_handoff_port(config)
+    allow_loopback_port(monkeypatch, port)
     assert not can_bind(port)  # idle, before any call
 
     async def preflight() -> bytes:
