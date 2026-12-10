@@ -70,9 +70,10 @@ from hmac import compare_digest
 from typing import Any
 
 import frappe
+from frappe.rate_limiter import rate_limit
 from frappe.utils import get_datetime
 
-from ai_call_center import boundary, flow_pilot_policy, nod_access, nod_mcp
+from ai_call_center import boundary, flow_mask, flow_pilot_policy, nod_access, nod_mcp
 
 FLOW_CALLBACK_METHOD = "frappe.flow.daemon.callback.callback"  # frappe/flow/daemon/lifecycle.py:136-138
 FLOW_CALLBACK_MODULE = "frappe.flow.daemon.callback"
@@ -100,6 +101,13 @@ FLOW_CALLBACK_AUDIT_ACTION = "flow.callback_refused"
 FLOW_SESSION_AUDIT_ACTION = "flow.session_refused"
 FLOW_REPORT_AUDIT_ACTION = "flow.report_read"
 FLOW_REPORT_READ_REASON = "flow_report_read"
+# R11 / I10: a per-user budget for Flow tool callbacks by an ACC principal, in Frappe's native rate limiter. Counted ONCE
+# per callback, at the entry of :func:`gate` (:func:`_within_flow_rate_limit`): every callback is a charge, a refused one
+# and a ``confirm`` included. Site config ``ai_call_center_flow_rate_limit`` overrides the default. The default is
+# deliberately low: a manager asks a handful of questions a minute, and a runaway agent should stop early.
+DEFAULT_FLOW_RATE_LIMIT = 30  # tool callbacks per user per window
+FLOW_RATE_LIMIT_SECONDS = 60
+FLOW_RATE_LIMIT_ENDPOINT = "ai_call_center.flow"
 UNKNOWN_NAME = "(unknown)"
 MAX_TICKET_IDS = 50
 
@@ -234,6 +242,12 @@ class FlowGuestApiRefused(boundary.Forbidden):
 	"""A call to the guest Flow API (C11). Refused for every caller, signed in or not."""
 
 	code = "flow_guest_api_refused"
+
+
+class FlowRateLimited(boundary.RateLimited):
+	"""An ACC principal's Flow tool runs exceeded the per-user budget (I10, R11). Refused before any other rule is read."""
+
+	code = "flow_rate_limited"
 
 
 class FlowCallbackRefused(boundary.Forbidden):
@@ -834,10 +848,16 @@ def gate() -> None:
 	if session is None:
 		return  # an unknown string session id: Flow refuses it itself
 	owner, source, agent = session
+	roles = frappe.get_roles(owner)
+	method = args.get("method") if isinstance(args, dict) and tool == FLOW_CALL_TOOL else None
+	if set(roles) & ACC_ROLES and not _within_flow_rate_limit(owner):
+		# I10 / R11, the one counting point (council 2026-12-10, M-3): after the route, token, payload shape and session
+		# owner are known, before any other refusal. A callback that is refused below was counted here already, and a
+		# ``confirm`` is a callback like any other. Audited with names only, before any other rule is read.
+		_refuse_tool("flow_rate_limited", owner=owner, tool=tool, method=method, error=FlowRateLimited)
 	if source == "Trigger":
 		# C13: Flow Triggers are not used while ACC is installed. Refused at run time whatever their configuration.
 		_refuse_tool("flow_trigger_refused", owner=owner, tool=tool, method=None)
-	roles = frappe.get_roles(owner)
 	# Backstop (owner directive 2026-12-10): a callback is served only for a session that would pass admission today,
 	# whoever owns it. This covers a session created before the guard existed (``admit_flow_session`` runs at insert only)
 	# and a session whose agent or owner changed since. Default deny: no session of a non-pilot owner or a non-allowed
@@ -851,7 +871,6 @@ def gate() -> None:
 	if user_context and user_context.get("agent") not in (None, agent):
 		# A sub-agent's call (callback.py:54-59). The pilot has no sub-agents, so none may run for an ACC principal.
 		_refuse_tool("flow_subagent_refused", owner=owner, tool=tool, method=None)
-	method = args.get("method") if isinstance(args, dict) and tool == FLOW_CALL_TOOL else None
 	reason = refusal_for(roles, tool, args)
 	if reason is None:
 		reason = execution_refusal(agent, str(tool))
@@ -870,6 +889,88 @@ def gate() -> None:
 	# ``mode = confirm`` only builds the approval prompt: no data is served, so no read is expected.
 	if payload.get("mode") in (None, "execute"):
 		frappe.local.flow_report_read = _report_read_intent(owner, str(tool), args)
+
+
+def flow_rate_limit() -> int:
+	"""The per-user Flow tool-callback budget per window: site config ``ai_call_center_flow_rate_limit``, else the default."""
+	return int(frappe.conf.get("ai_call_center_flow_rate_limit") or DEFAULT_FLOW_RATE_LIMIT)
+
+
+@rate_limit(
+	limit=lambda: flow_rate_limit(),
+	seconds=FLOW_RATE_LIMIT_SECONDS,
+	user_based=True,
+	ip_based=False,
+	endpoint=FLOW_RATE_LIMIT_ENDPOINT,
+)
+def _count_flow_tool_run() -> None:
+	"""Native frappe.rate_limiter counter: one budget per ACC principal across every Flow tool callback."""
+
+
+def _within_flow_rate_limit(owner: str) -> bool:
+	"""Count one Flow tool callback against the owner's budget. False when the budget is spent. The counter is keyed by the
+	session user, and the gate runs before Flow sets the owner, so ``frappe.session.user`` is the owner for the count and the
+	previous user is restored. ``frappe.set_user`` is NOT used (Opus review of PR #55, F-2): in Frappe 16.65 it also replaces
+	``frappe.local.form_dict`` with an empty dict and resets ``session.sid`` and ``session.data``, and the gate runs before the
+	handler, so Flow's ``callback()`` would receive no arguments and the clamp and live-only changes of this gate would be
+	lost. Only the user name is changed, and only for the count. This is the only counter on the Flow route."""
+	session = frappe.session
+	previous = session.user
+	session.user = owner
+	try:
+		_count_flow_tool_run()
+	except frappe.RateLimitExceededError:
+		return False
+	finally:
+		session.user = previous
+	return True
+
+
+def _callback_error_code(response: Any, parsed: Any) -> str | None:
+	"""Whether a Flow callback response is an error, and its code: ``None`` when it is not (B-2). Whatever the HTTP status, an
+	error is any of: HTTP status 400 or more, ``is_error`` true, a framework error field in the body
+	(:func:`flow_mask.has_error_signal`), ``req.error`` set on the current request, or a request that was dispatched and
+	never completed (``extra["dispatched"]`` without ``extra["completed"]``). The code is ``req.error.code`` when set, else
+	``tool_error``."""
+	req = boundary.current_request()
+	error = getattr(req, "error", None)
+	extra = getattr(req, "extra", None)
+	dispatched_only = isinstance(extra, dict) and bool(extra.get("dispatched")) and not extra.get("completed")
+	if error is None and not dispatched_only and not flow_mask.has_error_signal(parsed, response.status_code):
+		return None
+	code = getattr(error, "code", None)
+	return code if isinstance(code, str) else flow_mask.DEFAULT_ERROR_CODE
+
+
+def mask_callback_response(response: Any) -> None:
+	"""I10 / G-49 and B-2: what a Flow harness callback response carries when it leaves the server, and so what reaches the
+	model provider. Run from ``boundary.after_request`` for every request; acts only on the Flow callback.
+
+	* An error (:func:`_callback_error_code`) leaves as the code-only body (:func:`flow_mask.error_body`: code and
+	  correlation id, nothing else), never as raw exception text. The HTTP status is kept.
+	* Any other body is masked (:func:`flow_mask.mask_callback_body`).
+
+	Never raises: a body that cannot be classified or masked is replaced by a fixed error body (``flow_mask.FAILED_BODY``)."""
+	if response is None or not _flow_callback_request():
+		return
+	try:
+		body = response.get_data()
+		try:
+			parsed = json.loads(body or b"null")
+		except Exception:
+			parsed = None  # not JSON: the masker below fails closed on it
+		code = _callback_error_code(response, parsed)
+		if code is not None:
+			correlation_id = getattr(boundary.current_request(), "correlation_id", None) or boundary._correlation_id()
+			response.set_data(flow_mask.error_body(code, correlation_id))
+			return
+		masked, _count = flow_mask.mask_callback_body(body)
+		response.set_data(masked)
+	except Exception:
+		# MSK-11 at the hook (Opus review of PR #55, N-4): whatever fails above (reading the body, classifying it, the
+		# correlation id), a Flow body never leaves as it was. ``set_data`` is the last resort; if it fails too, the
+		# exception reaches ``boundary.after_request``, which logs type and frames only.
+		response.set_data(flow_mask.FAILED_BODY)
 
 
 def _report_read_intent(owner: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -899,7 +1000,14 @@ def _refuse_callback(reason: str) -> None:
 	)
 
 
-def _refuse_tool(reason: str, *, owner: str | None, tool: Any, method: Any) -> None:
+def _refuse_tool(
+	reason: str,
+	*,
+	owner: str | None,
+	tool: Any,
+	method: Any,
+	error: type[boundary.BoundaryError] = FlowToolRefused,
+) -> None:
 	"""Audit the refusal in its own transaction (the request is failing), then refuse. Names only, never arguments.
 	The tool label is recorded only when it is one of Flow's own built-in names, the method only when it is an ACC
 	target; anything else is ``(unknown)``/None (a model- or caller-chosen string is never persisted). ``owner`` is
@@ -911,11 +1019,11 @@ def _refuse_tool(reason: str, *, owner: str | None, tool: Any, method: Any) -> N
 		"refusal": reason,
 	}
 	actor = owner or frappe.session.user or "Guest"
-	_refuse(FlowToolRefused, FLOW_AUDIT_ACTION, actor=actor, details=details, result_code=reason)
+	_refuse(error, FLOW_AUDIT_ACTION, actor=actor, details=details, result_code=reason)
 
 
 def _refuse(
-	error: type[boundary.Forbidden],
+	error: type[boundary.BoundaryError],
 	action: str,
 	*,
 	actor: str,
