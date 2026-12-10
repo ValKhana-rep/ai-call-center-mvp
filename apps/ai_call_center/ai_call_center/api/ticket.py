@@ -299,6 +299,16 @@ def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 	return rows[0]
 
 
+def _notify_warm_transfer(ticket: str, request_type: str) -> None:
+	"""P2 staff join: a warm_transfer escalation notifies the eligible staff (after commit, handoff enabled
+	in site config). Imported here because ``ai_call_center.handoff`` imports this module."""
+	if request_type != "warm_transfer":
+		return
+	from ai_call_center import handoff as staff_handoff
+
+	staff_handoff.notify_escalation(ticket=ticket)
+
+
 @ai_method(
 	roles=(AI_RECEPTIONIST,),
 	methods=("POST",),
@@ -340,6 +350,7 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 			handoff=handoff,
 			handoff_type=request_type,
 		)
+		_notify_warm_transfer(name, request_type)
 		return _created(name, decision, caller, result(op, name))
 
 	def execute_existing(op: Any) -> journal.DomainResult:
@@ -359,6 +370,7 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 					"ai_handoff_type": request_type,
 				},
 			)
+		_notify_warm_transfer(str(row.name), request_type)
 		return journal.DomainResult(
 			data=result(op, str(row.name)),
 			target_doctype=TICKET,

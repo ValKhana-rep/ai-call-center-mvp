@@ -109,6 +109,7 @@ PUBLISHED_METHODS = {
 	},
 	"ai_call_center.api.calls.log_call": {"keyed": True, "kind": "calls.log_call", "events": ()},
 	"ai_call_center.api.handoff.request_grant": {"keyed": False, "kind": None, "events": ()},
+	"ai_call_center.api.handoff.release": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.handoff.list_pending": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.handoff.validate": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.handoff.complete": {"keyed": True, "kind": "handoff.complete", "events": ()},
