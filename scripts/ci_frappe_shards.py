@@ -43,7 +43,7 @@ from typing import TextIO
 REPO = Path(__file__).resolve().parents[1]
 MANIFEST = REPO / "ci" / "frappe_shards.json"
 APP = "ai_call_center"
-PLAN_SHARDS = 4  # the ci.yml matrix runs exactly these shards; the manifest must agree
+PLAN_SHARDS = 6  # the ci.yml matrix runs exactly these shards; the manifest must agree
 APP_PATH = REPO / "apps" / APP / APP
 # Every `bench run-tests` invocation boots Frappe and the test environment (about 1 s in CI run
 # 47597190855); it is part of a module's cost when each module is its own invocation.
@@ -412,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--log", type=Path, required=True)
     prof = sub.add_parser("profile")
     prof.add_argument("logs", nargs="+", type=Path)
-    prof.add_argument("--shards", type=int, default=4)
+    prof.add_argument("--shards", type=int, default=PLAN_SHARDS)
     prof.add_argument("--source", default="regenerated from CI logs")
     args = parser.parse_args(argv)
     try:

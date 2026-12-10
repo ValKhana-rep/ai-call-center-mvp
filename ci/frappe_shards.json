@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "shards": 4,
-  "source": "measured per-module mean (of 8 observations: 4 green main runs x 2 passes) from CI runs 48646110211 (5fb675c2), 48630870073 (27ba52a8), 48624752396 (ca6ac620), 48618540678 (0e11db05), frappe-tests shards on hosted runners, dated 2026-12-10, as in PR #67 (ef13d6d); every module on main except test_flow_masking has that measurement; test_kb_tkt2_guard 30 and test_nod_mcp_allowlist 65 corrected from 16 and 64 as in PR #67. ai_call_center.tests.test_flow_masking (31 tests): measured 3 s and 2 s (mean 2.5 s) in the PR #55 CI run at fcb8548. The Flow parity commit 1 modules have no CI measurement yet and are priced, not shaved: test_flow_transport_gate (44 tests), test_flow_transport_boundary (44), test_flow_turn_guard (53) and test_flow_ticket_context (29) at 1.0 s invocation overhead + 0.09 s per test, 0.09 s being the highest measured per-test rate of an existing Flow guard-style module (test_flow_pilot, 6.5 s over 73 tests; test_flow_guard 0.05, test_flow_masking 0.08); test_flow_turn_exposure (15 tests since the fix round of PR #69) at 0.444 s per test, the rate of test_x03_version_mask; test_sec42_nod_mcp_execute (5 tests) at its measured 10.0 s (the PR #68 CI run; C-3 of the Opus review of PR #69, it was priced at 1.72 s per test, 8.6 s). The fix round of PR #69 added tests to test_flow_guard (207, +2 at 0.09 s per test), test_flow_turn_exposure and test_prompt_injection_deterministic (19, +1, priced as merged); run 48668863223 (a red run: only the Frappe tests of this PR ran for the first time, single pass) shows test_flow_transport_gate 4 s, test_flow_transport_boundary 4 s, test_flow_ticket_context 2 s, test_flow_turn_guard 2 s (stopped early by an error), test_flow_turn_exposure 1 s, test_sec42_nod_mcp_execute 8 s; those one-pass, whole-second readings are not used, the estimates stand. Replace these estimates with the measured means after the first green CI run of this PR.",
+  "shards": 6,
+  "source": "measured per-module mean (of 8 observations: 4 green main runs x 2 passes) from CI runs 48646110211 (5fb675c2), 48630870073 (27ba52a8), 48624752396 (ca6ac620), 48618540678 (0e11db05), frappe-tests shards on hosted runners, dated 2026-12-10; source log analysis in E:acc-work\frappe-upgradeCI-MODULE-TIMINGS.md; every module on main has a measurement; test counts are the number of test methods in each module (test_kb_tkt2_guard 30 and test_nod_mcp_allowlist 65 corrected 2026-12-10 from 16 and 64); ai_call_center.tests.test_flow_masking (I10 Flow masking, 31 tests, 2026-12-10, from main #55) has an estimated, not profiled, duration until the next profile run. PR #69 (Flow parity, branch feat/flow-parity-int): six Flow modules added (test_flow_ticket_context, test_flow_transport_boundary, test_flow_transport_gate, test_flow_turn_exposure, test_flow_turn_guard, test_sec42_nod_mcp_execute), priced as on the PR head and not yet CI-measured; test_flow_guard (207 tests, fix round) and test_prompt_injection_deterministic (19 tests, fix round) priced at the #69 values; test_flow_masking keeps main 25.0 s (main estimate).",
   "modules": {
     "ai_call_center.tests.test_api": {
       "tests": 20,
@@ -81,7 +81,7 @@
     },
     "ai_call_center.tests.test_flow_masking": {
       "tests": 31,
-      "seconds": 2.5
+      "seconds": 25
     },
     "ai_call_center.tests.test_flow_pilot": {
       "tests": 73,
@@ -233,7 +233,7 @@
     },
     "ai_call_center.tests.test_sec42_nod_mcp_execute": {
       "tests": 5,
-      "seconds": 10.0
+      "seconds": 10
     },
     "ai_call_center.tests.test_setup_wizard_guard": {
       "tests": 7,

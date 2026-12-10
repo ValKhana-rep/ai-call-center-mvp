@@ -23,7 +23,7 @@ concurrency:
 # `needs:` list and bump REQUIRED_JOB_COUNT. No other job may be named `ci`.
 # tests/test_ci_workflow_gate.py enforces this.
 #
-# SHARDING (phase G): `frappe-tests` is a matrix of 4 legs (shard 1..4). Each leg is its own
+# SHARDING (phase G): `frappe-tests` is a matrix of 6 legs (shard 1..6). Each leg is its own
 # hosted runner with its own MariaDB, Redis, bench and site, runs its share of the
 # `ai_call_center` test modules twice (fresh site, then the same site) and then the strict
 # zero-residual-rows check. The partition is deterministic and proven complete and disjoint by
@@ -188,7 +188,7 @@ jobs:
       # Every leg must report: one failing shard must not hide another's failure.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     env:
       # Synthetic, test-only credentials for the disposable CI containers below.
       MARIADB_ROOT_PASSWORD: "ci_root_password"
