@@ -1,0 +1,279 @@
+"""Council D2 pilot for Frappe Flow (OMEN only): one management assistant, installed by ``after_migrate``.
+
+Off by default. Nothing is created unless the site config ``ai_call_center_flow_pilot_enabled`` is strictly true, and
+the switch really switches it off: with the flag unset or false every migrate sets an installed pilot agent
+``enabled=0``, and the gate refuses its sessions (:func:`state_refusal`) whatever the agent row says.
+
+Inference goes through OpenRouter only, on the approved models of :mod:`ai_call_center.flow_pilot_policy` (its default
+and its one fallback; the site config ``ai_call_center_flow_pilot_model`` may name the fallback, and a blank value means
+the default; any other value fails closed). The route is pinned on the
+Flow Model itself (provider ``custom_openai``, ``base_url`` = :data:`OPENROUTER_BASE_URL`, no key of its own, readable
+only by the pilot role), because a Flow Model's own endpoint and key take precedence over its provider's
+(``frappe/flow/lib/model.py:model_config``). :func:`model_refusal` re-checks that route on every pilot session start
+(:func:`pin_session`), tool callback and session turn, so a session cannot be moved to another model or endpoint.
+
+The API key is never in this code, the site config or the repository. The operator enters it in the Flow Provider's
+``api_key`` Password field (Frappe's encrypted secret store), and the installer only checks that one is set.
+
+**The pilot is held until the masking hook exists.** Activation needs ``ai_call_center.flow_mask.mask_callback_body``
+(PR #55). Until it is importable the installer refuses to activate (``masking_unavailable``), switches an installed
+agent off, and :func:`state_refusal` refuses its sessions, so merging this PR on its own activates nothing.
+
+The installer fails closed. With no valid model, no key, no masking hook or missing Flow tools it creates nothing and
+switches an installed agent off. When configured it creates or updates, idempotently, and re-applies the fixed values
+on every migrate:
+
+* Flow Provider ``custom_openai`` (OpenAI-compatible) with the OpenRouter base URL, and no key written;
+* Flow Model ``ACC Pilot Model`` on that provider, pinned to OpenRouter and to the pilot role. It is inserted disabled
+  and enabled afterwards: Flow's ``FlowModel.after_insert`` creates the built-in Assistant (every built-in tool, no
+  roles) for the first enabled chat model, and this pilot must not activate it. The built-in Assistant is also switched
+  off if it is enabled (it is refused at admission regardless: ``flow_guard.FLOW_ALLOWED_AGENTS`` does not list it);
+* one Flow Agent, ``ACC Management Assistant``: not Public, enabled, the one ACC role ``AI Operations Manager``, tools
+  ``frappe/call_api`` and ``frappe/run_report`` only, no knowledge base, skills or sub-agents, and no Flow Trigger.
+
+There is one agent and no agent-to-agent routing. Ask-only is not stored on the agent (Approval Mode is a Flow Session
+field). It is enforced at the gate by :mod:`ai_call_center.flow_pilot_policy`. The fixed tool set, the roles and the
+aggregate-only reports are enforced there too (C14).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import frappe
+
+from ai_call_center import flow_guard, flow_pilot_policy, nod_mcp
+
+ENABLED_KEY = "ai_call_center_flow_pilot_enabled"
+MODEL_KEY = "ai_call_center_flow_pilot_model"  # an approved OpenRouter model id; blank means the default
+
+PROVIDER = (
+	flow_pilot_policy.PROVIDER
+)  # Flow Provider: "OpenAI-compatible endpoint" (flow_provider.json options)
+OPENROUTER_BASE_URL = flow_pilot_policy.OPENROUTER_BASE_URL  # the only endpoint the pilot uses
+KEY_FIELD = (
+	"api_key"  # the Flow Provider Password field the operator fills in; this module only checks it is set
+)
+NO_PROVIDER_ERROR = "no model provider configured"
+MODEL_TITLE = "ACC Pilot Model"
+PILOT_TOOLS = ("frappe/call_api", "frappe/run_report")  # frappe.flow.tools.builtins.builtin_name(slug)
+MAX_ITERATIONS = 8
+ASSISTANT_AGENT = "frappe/Flow"  # frappe.flow.assistant.ASSISTANT_AGENT_NAME: Flow's built-in Assistant
+
+AGENTS: dict[str, dict[str, str]] = {
+	flow_pilot_policy.MANAGEMENT_AGENT: {
+		"role": flow_pilot_policy.PILOT_AGENTS[flow_pilot_policy.MANAGEMENT_AGENT]["role"],
+		"description": "Pilot (Council D2): aggregate-only management assistant for operations management.",
+		"instructions": (
+			"You answer aggregate questions for operations management using only the AI Operations KPIs and "
+			"AI Staffing Suggestion reports. Do not name, list or read individual tickets, contacts or customers. "
+			"Say when a question needs data these reports do not give."
+		),
+	},
+}
+
+
+def ensure_pilot_config() -> dict[str, str]:
+	"""``after_migrate``: install or refresh the pilot agent when it is enabled, held-open conditions are met and a
+	provider is set. Returns its status. Every status other than ``configured`` leaves an installed agent switched off."""
+	if not nod_mcp.flag_enabled(ENABLED_KEY):
+		return _switch_off({"status": "disabled"})
+	if not frappe.db.exists("DocType", "Flow Agent"):
+		return {"status": "flow_not_installed"}
+	if flow_guard.flow_masking_hook() is None:
+		return _switch_off({"status": flow_guard.MASKING_UNAVAILABLE})  # pilot hold: PR #55 has not merged
+	model = _configured_model()
+	if model is None:
+		return _switch_off({"status": "model_not_approved"})
+	_upsert_provider()
+	if not _provider_key_set():
+		return _no_provider()
+	missing = [tool for tool in PILOT_TOOLS if not frappe.db.exists("Flow Tool", tool)]
+	if missing:
+		# An agent without its tools is not the pilot: refuse to create a partial one.
+		return _switch_off({"status": "flow_tools_missing", "tools": ", ".join(missing)})
+	_upsert_model(model)
+	_switch_off_assistant()
+	for title, spec in AGENTS.items():
+		_upsert_agent(title, spec)
+	return {"status": "configured"}
+
+
+def _configured_model() -> str | None:
+	"""The approved OpenRouter model id the site selects: the default when the config is blank, else only an approved id
+	(with or without Flow's ``custom_openai/`` prefix). Anything else is None, so the pilot is not configured."""
+	value = str(frappe.conf.get(MODEL_KEY) or "").strip()
+	if not value:
+		return flow_pilot_policy.DEFAULT_MODEL
+	value = value.removeprefix(f"{PROVIDER}/")
+	return value if value in flow_pilot_policy.APPROVED_OPENROUTER_MODELS else None
+
+
+def _switch_off(result: dict[str, str]) -> dict[str, str]:
+	"""Set an installed pilot agent ``enabled=0`` (never left live on an invalid configuration) and return ``result``."""
+	if frappe.db.exists("DocType", "Flow Agent"):
+		for title in AGENTS:
+			if frappe.db.exists("Flow Agent", title):
+				doc = frappe.get_doc("Flow Agent", title)
+				doc.enabled = 0
+				doc.save(ignore_permissions=True)
+	return result
+
+
+def _no_provider() -> dict[str, str]:
+	"""Fail closed: no model provider, no pilot. An agent installed earlier is switched off, not left live."""
+	return _switch_off({"status": "no_model_provider", "error": NO_PROVIDER_ERROR})
+
+
+def _provider_key_set() -> bool:
+	"""Whether the operator has stored an OpenRouter key on the provider. The value is only tested, never kept or shown."""
+	if not frappe.db.exists("Flow Provider", PROVIDER):
+		return False
+	return bool(frappe.get_doc("Flow Provider", PROVIDER).get_password(KEY_FIELD, raise_exception=False))
+
+
+def _upsert_provider() -> None:
+	"""The OpenAI-compatible provider row, pointed at OpenRouter. No key is written (the operator sets it in Desk)."""
+	doc = (
+		frappe.get_doc("Flow Provider", PROVIDER)
+		if frappe.db.exists("Flow Provider", PROVIDER)
+		else frappe.new_doc("Flow Provider", provider=PROVIDER)
+	)
+	doc.update({"enabled": 1, "base_url": OPENROUTER_BASE_URL})
+	doc.save(ignore_permissions=True)
+
+
+def _upsert_model(model: str) -> None:
+	"""The pilot Flow Model, pinned: provider, canonical id, OpenRouter ``base_url`` on the model itself and the pilot role
+	only. No key is written, and none is cleared here: a model-level key is refused at the gate (:func:`model_refusal`)."""
+	values: dict[str, Any] = {
+		"embedding": 0,
+		"provider": PROVIDER,
+		"model_id": flow_pilot_policy.canonical_model_id(model),
+		"base_url": OPENROUTER_BASE_URL,
+	}
+	roles = [{"role": AGENTS[title]["role"]} for title in AGENTS]
+	if frappe.db.exists("Flow Model", MODEL_TITLE):
+		doc = frappe.get_doc("Flow Model", MODEL_TITLE)
+		doc.update({**values, "enabled": 1})
+		doc.set("roles", roles)
+		doc.save(ignore_permissions=True)
+		return
+	doc = frappe.new_doc("Flow Model", title=MODEL_TITLE)
+	# Inserted disabled: FlowModel.after_insert bootstraps the built-in Assistant for an enabled chat model.
+	doc.update({**values, "enabled": 0})
+	doc.set("roles", roles)
+	doc.insert(ignore_permissions=True)
+	doc.enabled = 1
+	doc.save(ignore_permissions=True)
+
+
+def _switch_off_assistant() -> None:
+	"""Flow's built-in Assistant must not be live on this site. It is created for the first enabled chat model (not by
+	:func:`_upsert_model`, which enables the model after insert) or by Flow's own migrate, and ACC admission refuses its
+	sessions anyway; this keeps the agent row off as well."""
+	if frappe.db.exists("Flow Agent", ASSISTANT_AGENT) and frappe.db.get_value(
+		"Flow Agent", ASSISTANT_AGENT, "enabled"
+	):
+		frappe.db.set_value("Flow Agent", ASSISTANT_AGENT, "enabled", 0)
+
+
+def _upsert_agent(title: str, spec: dict[str, str]) -> None:
+	"""The pilot agent, set to the fixed configuration. Nothing outside this list is kept (tools, roles, the rest)."""
+	if frappe.db.exists("Flow Agent", title):
+		doc = frappe.get_doc("Flow Agent", title)
+	else:
+		doc = frappe.new_doc("Flow Agent", title=title)
+	doc.update(
+		{
+			"enabled": 1,
+			"public": 0,  # C11: never a Public agent
+			"description": spec["description"],
+			"instructions": spec["instructions"],
+			"model": MODEL_TITLE,
+			"max_iterations": MAX_ITERATIONS,
+		}
+	)
+	doc.set("tools", [{"tool": tool} for tool in PILOT_TOOLS])  # C14: fixed tool set
+	doc.set("roles", [{"role": spec["role"]}])  # one ACC role, and no Flow grant (C12)
+	doc.set("knowledge_bases", [])  # no knowledge base in the pilot
+	doc.set("skills", [])
+	doc.set("sub_agents", [])
+	if doc.is_new():
+		doc.insert(ignore_permissions=True)
+	else:
+		doc.save(ignore_permissions=True)
+
+
+def pilot_agent_names() -> list[str]:
+	"""The pilot agent titles (their Flow Agent names). Used by the tests and the after_migrate check."""
+	return sorted(AGENTS)
+
+
+# --- run-time checks, applied by flow_guard (callback gate, session turns) and pin_session --------------------------------
+
+
+def state_refusal() -> str | None:
+	"""Why the pilot may not run right now, or None. Checked on every session start, tool callback and session turn, so
+	the flag, the provider key and the masking hook are not only install-time conditions: a session that was started
+	earlier stops at its next callback or turn once the pilot is switched off or its key is removed."""
+	if not nod_mcp.flag_enabled(ENABLED_KEY):
+		return flow_pilot_policy.PILOT_DISABLED
+	if not _provider_key_set():
+		return flow_pilot_policy.NO_PROVIDER
+	if flow_guard.flow_masking_hook() is None:
+		return flow_guard.MASKING_UNAVAILABLE
+	return None
+
+
+def _model_facts(name: Any) -> dict[str, Any] | None:
+	"""What :func:`flow_pilot_policy.model_refusal` needs, read from the Flow Model named ``name`` and its provider."""
+	if not isinstance(name, str) or not name or not frappe.db.exists("Flow Model", name):
+		return None
+	doc = frappe.get_doc("Flow Model", name)
+	provider = (
+		frappe.db.get_value("Flow Provider", doc.provider, ["enabled", "base_url"], as_dict=True)
+		if doc.provider and frappe.db.exists("Flow Provider", doc.provider)
+		else None
+	)
+	return {
+		"enabled": doc.enabled,
+		"model_id": doc.model_id,
+		"provider": doc.provider,
+		"base_url": doc.base_url,
+		"has_api_key": bool(doc.get_password("api_key", raise_exception=False)),
+		"provider_enabled": bool(provider and provider.enabled),
+		"provider_base_url": provider.base_url if provider else None,
+	}
+
+
+def model_refusal(session_model: Any, agent: str) -> str | None:
+	"""The refusal reason when the model a session of ``agent`` uses (the session's own, else the agent's) is not the
+	approved OpenRouter route (:func:`flow_pilot_policy.model_refusal`), else None."""
+	name = session_model or frappe.db.get_value("Flow Agent", agent, "model")
+	return flow_pilot_policy.model_refusal(_model_facts(name))
+
+
+def run_refusal(agent: str, session_model: Any) -> str | None:
+	"""The state and model checks for a session of the pilot ``agent``: used on a tool callback and on a session turn."""
+	return state_refusal() or model_refusal(session_model, agent)
+
+
+def pin_session(doc: Any, method: str | None = None) -> None:
+	"""``before_insert`` doc_event on Flow Session (hooks.py, after ``flow_guard.admit_flow_session``): a session of the pilot
+	agent is refused at its start, before any daemon session or model turn, when the pilot is off, held or unconfigured, or
+	when the model it would use (the one chosen at ``create_session(model=...)``, else the agent's) is not the pinned
+	OpenRouter route. Sessions of other agents are left to ``admit_flow_session``, which refuses them."""
+	agent = doc.get("agent")
+	if agent not in AGENTS:
+		return
+	reason = run_refusal(agent, doc.get("model"))
+	if reason is None:
+		return
+	flow_guard._refuse(
+		flow_guard.FlowSessionRefused,
+		flow_guard.FLOW_SESSION_AUDIT_ACTION,
+		actor=doc.get("owner") or frappe.session.user or "Guest",
+		details={"refusal": reason},
+		result_code=reason,
+	)

@@ -1772,13 +1772,20 @@ class TestPilotOnlyAdmission(_Audited):
 		self.assertEqual(kwargs["result_code"], reason)
 		self.assertEqual(kwargs["details"]["refusal"], reason)
 
-	def test_the_allowed_set_and_the_approved_models_start_empty(self) -> None:
-		"""Fail closed until PR #52 adds the pilot agent: nothing is patched here."""
-		self.assertEqual(flow_guard.FLOW_ALLOWED_AGENTS, frozenset())
-		self.assertEqual(flow_guard.FLOW_APPROVED_MODELS, frozenset())
+	def test_the_allowed_set_and_the_approved_models_are_the_pilot_only(self) -> None:
+		"""PR #52 adds exactly the one pilot agent and its approved OpenRouter models: nothing is patched here."""
+		self.assertEqual(flow_guard.FLOW_ALLOWED_AGENTS, frozenset({"ACC Management Assistant"}))
+		self.assertEqual(
+			flow_guard.FLOW_APPROVED_MODELS,
+			frozenset({"custom_openai/anthropic/claude-haiku-5.5", "custom_openai/openai/gpt-oss-120b"}),
+		)
 		self.assertEqual(flow_guard.FLOW_PILOT_ROLE, MANAGER)
 
 	def test_an_empty_allowed_set_refuses_everyone(self) -> None:
+		with patch.object(flow_guard, "FLOW_ALLOWED_AGENTS", frozenset()):
+			self._refuses_every_agent_and_role()
+
+	def _refuses_every_agent_and_role(self) -> None:
 		for agent in (AGENT, "ACC Management Assistant", "Assistant", "frappe/assistant", "", None):
 			for roles in ([MANAGER], [SUPERVISOR, MANAGER], ["System Manager"], [*ACC_ROLE_NAMES], []):
 				with self.subTest(agent=agent, roles=roles):
@@ -2414,10 +2421,11 @@ class TestKnowledgeIngestionIsDefaultDenied(_Audited):
 	admission cannot see it. A knowledge source and an embedding model are refused unless explicitly allowed (both
 	allowed sets are empty)."""
 
-	def test_nothing_is_allowed_by_default(self) -> None:
-		"""Nothing is patched here."""
+	def test_no_knowledge_source_type_is_allowed_by_default(self) -> None:
+		"""Nothing is patched here. No source type is allowed; the only approved model ids are the two pilot chat models."""
 		self.assertEqual(flow_guard.FLOW_ALLOWED_KNOWLEDGE_SOURCE_TYPES, frozenset())
-		self.assertEqual(flow_guard.FLOW_APPROVED_MODELS, frozenset())
+		self.assertTrue(all(model.startswith("custom_openai/") for model in flow_guard.FLOW_APPROVED_MODELS))
+		self.assertEqual(len(flow_guard.FLOW_APPROVED_MODELS), 2)
 
 	def test_the_hooks_are_registered_before_flows_own_validation(self) -> None:
 		from ai_call_center import hooks

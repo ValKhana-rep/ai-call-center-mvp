@@ -1,0 +1,820 @@
+"""Council D2 pilot agent for Frappe Flow (C11-C14): the installed config satisfies the controls.
+
+Two kinds of test. The static ones need no Flow app: they check that the names the pilot relies on equal the ACC
+names, that the fixed configuration is what the controls require, that inference is OpenRouter only and pinned, that
+nothing here can call a model, and that the gate and the session hooks apply the pilot rules to a simulated Flow
+callback, turn and session start. The installer tests run twice: against a faithful in-memory stand-in for the Flow
+DocTypes (always, so CI, whose Frappe 16.56 site ships no Flow app, runs them and nothing is skipped) and against the
+real Flow DocTypes (defined only on a site that has them, the Flow pin). Nothing here calls a model or an endpoint:
+every Flow and OpenRouter interaction is a mock or an in-memory row, and the only key is a placeholder string.
+
+The policy itself is tested with pytest in the root suite (``tests/test_flow_pilot_policy.py``).
+"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import frappe
+from frappe.tests.utils import FrappeTestCase
+
+from ai_call_center import (
+	boundary,
+	flow_guard,
+	flow_pilot,
+	flow_pilot_policy,
+	hooks,
+	nod_access,
+	nod_mcp,
+)
+from ai_call_center.tests.test_flow_guard import GENUINE_TOOLS, _Audited, flow_origin
+
+AGENT_TITLE = "ACC Management Assistant"
+TITLES = (AGENT_TITLE,)
+OWNER = "flow.pilot.owner@example.test"
+MODEL = flow_pilot_policy.DEFAULT_MODEL  # the approved default; nothing here calls it
+FALLBACK = flow_pilot_policy.FALLBACK_MODEL
+TEST_KEY = "placeholder-not-a-real-key"
+KPI_CALL = {"method": nod_mcp.QUERY_REPORT, "args": {"report_name": "AI Operations KPIs"}}
+GOOD_FACTS: dict[str, Any] = {
+	"enabled": 1,
+	"model_id": f"custom_openai/{MODEL}",
+	"provider": "custom_openai",
+	"base_url": flow_pilot.OPENROUTER_BASE_URL,
+	"has_api_key": False,
+	"provider_enabled": True,
+	"provider_base_url": flow_pilot.OPENROUTER_BASE_URL,
+}
+
+
+def _flow_installed() -> bool:
+	"""True when the site has the Flow DocTypes. Evaluated when this module is imported; a missing site means no."""
+	try:
+		return bool(
+			frappe.db.exists("DocType", "Flow Agent") and frappe.db.exists("DocType", "Flow Provider")
+		)
+	except Exception:
+		return False
+
+
+def _set_conf(**values: Any) -> Any:
+	"""Patch the site config for one test; the patch is undone at the end of it."""
+	return patch.dict(frappe.conf, values)
+
+
+def _masking(present: bool) -> Any:
+	"""PR #55's masking hook as ``flow_guard.flow_masking_hook`` sees it: a callable, or None while it has not merged."""
+	return patch.object(
+		flow_guard, "flow_masking_hook", return_value=(lambda body: (body, 0)) if present else None
+	)
+
+
+@contextmanager
+def _pilot_world(
+	*,
+	flag: bool = True,
+	key: bool = True,
+	masking: bool = True,
+	facts: dict[str, Any] | None = None,
+	session_model: str = flow_pilot.MODEL_TITLE,
+	approval_mode: str = "Ask",
+	agent: str = AGENT_TITLE,
+	caller: str = OWNER,
+) -> Iterator[SimpleNamespace]:
+	"""The state a pilot session runs in, with no Flow app and no network: the switch, the stored key, the masking
+	hook, the model row (``facts``) and the session's mode and model. Yields the audit mock and the model lookups."""
+	lookups: list[Any] = []
+
+	def model_facts(name: Any) -> dict[str, Any] | None:
+		lookups.append(name)
+		return dict(facts if facts is not None else GOOD_FACTS)
+
+	with ExitStack() as stack:
+		stack.enter_context(_set_conf(**{flow_pilot.ENABLED_KEY: flag}))
+		audit = stack.enter_context(patch.object(boundary, "log_action"))
+		stack.enter_context(
+			patch.object(boundary, "_commit_audit", side_effect=lambda write: (write(), True)[1])
+		)
+		stack.enter_context(_masking(masking))
+		stack.enter_context(patch.object(flow_pilot, "_provider_key_set", return_value=key))
+		stack.enter_context(patch.object(flow_pilot, "_model_facts", side_effect=model_facts))
+		stack.enter_context(patch.object(flow_guard, "_session", return_value=(OWNER, "Manual", agent)))
+		stack.enter_context(
+			patch.object(flow_guard, "_session_policy", return_value=(approval_mode, session_model))
+		)
+		stack.enter_context(patch.object(flow_guard, "_agent_violations", return_value=[]))
+		stack.enter_context(patch.object(flow_guard, "_agent_tool_rows", return_value=GENUINE_TOOLS))
+		stack.enter_context(patch.object(frappe, "get_roles", return_value=[nod_access.MANAGER_ROLE]))
+		stack.enter_context(patch.dict(frappe.local.session, {"user": caller}))
+		stack.callback(setattr, frappe.local, "flow_report_read", None)
+		yield SimpleNamespace(audit=audit, lookups=lookups)
+
+
+def _callback(args: dict[str, Any], tool: str = "call_api") -> None:
+	"""Run the callback gate for a tool call of a pilot session (``_pilot_world`` supplies the session)."""
+	form = {"callback_type": "tool", "session_id": "FS-PILOT", "tool": tool, "args": args}
+	with flow_origin(form):
+		flow_guard.gate()
+
+
+def _turn(session: str = "FS-PILOT") -> None:
+	"""Run the session-turn check for a typed turn on ``session`` (``frappe.flow.api.api.run``)."""
+	with (
+		flow_origin({"session": session}),
+		patch.object(flow_guard, "_flow_turn_method", return_value="run"),
+	):
+		flow_guard.refuse_flow_session_turn()
+
+
+class TestPilotNamesAndConfigStatic(FrappeTestCase):
+	"""No Flow app needed."""
+
+	def test_the_policy_names_equal_the_acc_names(self) -> None:
+		self.assertEqual(flow_pilot_policy.QUERY_REPORT, nod_mcp.QUERY_REPORT)
+		self.assertEqual(
+			{flow_pilot_policy.OPERATIONS_KPIS, flow_pilot_policy.STAFFING},
+			set(nod_mcp.REPORT_FILTERS) - {"AI Team Queue"},
+		)
+
+	def test_there_is_exactly_one_pilot_agent_and_the_installer_and_policy_agree(self) -> None:
+		self.assertEqual(set(flow_pilot.AGENTS), set(flow_pilot_policy.PILOT_AGENTS))
+		self.assertEqual(set(flow_pilot.AGENTS), set(TITLES))
+		self.assertEqual(len(flow_pilot.AGENTS), 1)
+
+	def test_the_guard_admits_exactly_the_pilot_agent_and_its_approved_models(self) -> None:
+		"""#45's default-deny sets hold the one pilot agent and the two OpenRouter models, in the form Flow stores them."""
+		self.assertEqual(flow_guard.FLOW_ALLOWED_AGENTS, frozenset(flow_pilot.AGENTS))
+		self.assertEqual(flow_guard.FLOW_APPROVED_MODELS, flow_pilot_policy.APPROVED_MODEL_IDS)
+		self.assertEqual(
+			flow_guard.FLOW_APPROVED_MODELS,
+			{"custom_openai/anthropic/claude-haiku-5.5", "custom_openai/openai/gpt-oss-120b"},
+		)
+		self.assertEqual(flow_guard.FLOW_PILOT_ROLE, flow_pilot.AGENTS[AGENT_TITLE]["role"])
+
+	def test_the_pilot_role_is_an_acc_role_and_never_flow_user(self) -> None:
+		for title, spec in flow_pilot.AGENTS.items():
+			self.assertIn(spec["role"], flow_guard.ACC_ROLES, title)
+			self.assertNotEqual(spec["role"], flow_guard.FLOW_USER_ROLE)  # C12
+
+	def test_the_tools_are_the_two_flow_builtins_only(self) -> None:
+		# C14: frappe/call_api and frappe/run_report are the only tools the agent receives (frappe.flow builtin_name).
+		self.assertEqual(flow_pilot.PILOT_TOOLS, ("frappe/call_api", "frappe/run_report"))
+
+	def test_inference_is_openrouter_only(self) -> None:
+		self.assertEqual(flow_pilot.OPENROUTER_BASE_URL, "https://openrouter.ai/api/v1")
+		self.assertEqual(flow_pilot.NO_PROVIDER_ERROR, "no model provider configured")
+		module = inspect.getsource(flow_pilot).lower()
+		for other in ("ollama", "qwen", "11434", "anthropic", "gemini", "groq", "together", "localhost"):
+			self.assertNotIn(other, module, other)  # no local-inference or other cloud provider config
+		self.assertFalse(hasattr(flow_pilot, "BASE_URL_KEY"))  # the endpoint is not configurable
+
+	def test_the_models_are_the_default_and_the_fallback_on_the_openrouter_route(self) -> None:
+		self.assertEqual(flow_pilot_policy.DEFAULT_MODEL, "anthropic/claude-haiku-5.5")
+		self.assertEqual(flow_pilot_policy.FALLBACK_MODEL, "openai/gpt-oss-120b")
+		self.assertEqual(flow_pilot.PROVIDER, "custom_openai")
+
+	def test_the_pilot_module_cannot_make_a_model_call(self) -> None:
+		"""No live model call and no spend: the module imports no HTTP or LLM client, only frappe and ACC modules."""
+		tree = ast.parse(inspect.getsource(flow_pilot))
+		imported = set()
+		for node in ast.walk(tree):
+			if isinstance(node, ast.Import):
+				imported.update(alias.name.split(".")[0] for alias in node.names)
+			elif isinstance(node, ast.ImportFrom) and node.module:
+				imported.add(node.module.split(".")[0])
+		self.assertEqual(imported, {"__future__", "typing", "frappe", "ai_call_center"})
+
+	def test_the_installer_code_never_writes_a_key_a_trigger_or_a_flow_user_grant(self) -> None:
+		code = "".join(
+			inspect.getsource(fn)
+			for fn in (
+				flow_pilot.ensure_pilot_config,
+				flow_pilot._no_provider,
+				flow_pilot._switch_off,
+				flow_pilot._switch_off_assistant,
+				flow_pilot._upsert_provider,
+				flow_pilot._upsert_model,
+				flow_pilot._upsert_agent,
+			)
+		)
+		self.assertNotIn(
+			"api_key", code
+		)  # only the KEY_FIELD constant names the key, and only to test it is set
+		self.assertNotIn("set_password", code)  # no key is written
+		self.assertNotIn("Flow Trigger", code)  # C13
+		self.assertNotIn("Flow User", code)  # C12
+		secret_reads = inspect.getsource(flow_pilot._provider_key_set) + inspect.getsource(
+			flow_pilot._model_facts
+		)
+		self.assertEqual(secret_reads.count("raise_exception=False"), 2)
+		self.assertNotIn("print", secret_reads)
+		self.assertNotIn("log", secret_reads.lower())  # the value is tested for presence and dropped
+
+	def test_the_installer_never_marks_an_agent_public(self) -> None:
+		for spec in flow_pilot.AGENTS.values():
+			self.assertNotIn("public", spec)  # the install writes public=0 literally; no spec may turn it on
+		self.assertIn('"public": 0', inspect.getsource(flow_pilot._upsert_agent))  # C11
+
+	def test_the_installer_wires_no_agent_to_agent_routing(self) -> None:
+		code = inspect.getsource(flow_pilot._upsert_agent)
+		self.assertIn('doc.set("sub_agents", [])', code)
+		self.assertNotIn("handoff", inspect.getsource(flow_pilot).lower())
+
+	def test_the_hooks_register_the_installer_and_the_session_pin(self) -> None:
+		self.assertIn("ai_call_center.flow_pilot.ensure_pilot_config", hooks.after_migrate)
+		self.assertEqual(
+			hooks.doc_events["Flow Session"]["before_insert"],
+			["ai_call_center.flow_guard.admit_flow_session", "ai_call_center.flow_pilot.pin_session"],
+		)
+
+	def test_the_pilot_is_off_unless_the_flag_is_strictly_true(self) -> None:
+		with _set_conf(**{flow_pilot.MODEL_KEY: MODEL}):
+			frappe.conf.pop(flow_pilot.ENABLED_KEY, None)
+			self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "disabled")
+			for value in ("yes", "0", 2, "", False):
+				frappe.conf[flow_pilot.ENABLED_KEY] = value
+				self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "disabled", repr(value))
+
+	def test_a_blank_model_is_the_default_and_only_approved_models_are_accepted(self) -> None:
+		with _set_conf(**{flow_pilot.MODEL_KEY: ""}):
+			self.assertEqual(flow_pilot._configured_model(), MODEL)
+			frappe.conf.pop(flow_pilot.MODEL_KEY, None)
+			self.assertEqual(flow_pilot._configured_model(), MODEL)
+			for given, expected in (
+				(FALLBACK, FALLBACK),
+				(f"custom_openai/{FALLBACK}", FALLBACK),
+				(f" {MODEL} ", MODEL),
+			):
+				frappe.conf[flow_pilot.MODEL_KEY] = given
+				self.assertEqual(flow_pilot._configured_model(), expected, given)
+			for other in ("example-vendor/pilot-test-model", "ollama/qwen3", "google/gemini-3.1-flash-lite"):
+				frappe.conf[flow_pilot.MODEL_KEY] = other
+				self.assertIsNone(flow_pilot._configured_model(), other)
+
+
+class TestPilotGateWiring(_Audited):
+	"""The gate, the turn check and the session hook apply the pilot rules. A simulated Flow callback, no Flow app."""
+
+	def assert_refused(self, reason: str, world: SimpleNamespace) -> None:
+		self.assertEqual(world.audit.call_args.kwargs["result_code"], reason)
+		self.assertEqual(world.audit.call_args.kwargs["outcome"], "denied")
+
+	def test_the_gate_refuses_a_pilot_session_that_is_not_in_ask(self) -> None:
+		"""C14 wiring: a callback from the pilot session in Auto is refused before dispatch, and audited."""
+		with (
+			_pilot_world(approval_mode="Auto") as world,
+			self.assertRaises(flow_guard.FlowToolRefused) as raised,
+		):
+			_callback(KPI_CALL)
+		self.assertEqual(str(raised.exception), "flow_pilot_ask_required")
+		self.assert_refused("flow_pilot_ask_required", world)
+		self.assertEqual(world.audit.call_args.kwargs["details"]["tool"], "call_api")
+
+	def test_the_gate_refuses_ticket_level_tools_even_in_ask(self) -> None:
+		"""The removed Supervisor tools stay unreachable: ticket_detail and request_action are not Flow targets."""
+		for method in (nod_mcp.TICKET_DETAIL, nod_mcp.REQUEST_ACTION):
+			with _pilot_world() as world, self.assertRaises(flow_guard.FlowToolRefused) as raised:
+				_callback({"method": method})
+			self.assertEqual(str(raised.exception), "flow_target_not_allowed", method)
+			self.assert_refused("flow_target_not_allowed", world)
+
+	def test_the_gate_refuses_the_ticket_level_queue_report_through_the_pilot_policy(self) -> None:
+		queue = {"method": nod_mcp.QUERY_REPORT, "args": {"report_name": "AI Team Queue"}}
+		with _pilot_world() as world, self.assertRaises(flow_guard.FlowToolRefused) as raised:
+			_callback(queue)
+		self.assertEqual(str(raised.exception), "flow_pilot_report_not_allowed")
+		self.assert_refused("flow_pilot_report_not_allowed", world)
+
+	def test_the_gate_lets_an_aggregate_report_through_in_ask(self) -> None:
+		with _pilot_world() as world:
+			_callback(KPI_CALL)  # no refusal
+		world.audit.assert_not_called()
+		self.assertEqual(world.lookups, [flow_pilot.MODEL_TITLE])  # the session's own model was checked
+
+	def test_the_gate_checks_the_model_the_session_uses_not_the_agents(self) -> None:
+		"""A session moved to another model (``set_model`` is a db_set that runs no hook) is caught at its next callback."""
+		with _pilot_world(
+			session_model="Some Other Model", facts={**GOOD_FACTS, "model_id": "openrouter/x/y"}
+		) as world:
+			with self.assertRaises(flow_guard.FlowToolRefused) as raised:
+				_callback(KPI_CALL)
+		self.assertEqual(str(raised.exception), "flow_pilot_model_not_approved")
+		self.assertEqual(world.lookups, ["Some Other Model"])
+
+	def test_the_gate_refuses_every_route_that_is_not_the_pinned_openrouter_one(self) -> None:
+		cases = {
+			"flow_pilot_model_not_approved": [
+				{"model_id": "custom_openai/google/gemini-3.1-flash-lite"},
+				{"model_id": "ollama/qwen3"},
+				{"provider": "openrouter"},
+				{"enabled": 0},
+			],
+			"flow_pilot_endpoint_not_pinned": [
+				{"base_url": "http://localhost:11434/v1"},
+				{"base_url": ""},
+				{"has_api_key": True},
+				{"provider_enabled": False},
+				{"provider_base_url": "https://example.test/v1"},
+			],
+		}
+		for reason, changes in cases.items():
+			for change in changes:
+				with (
+					self.subTest(change=change),
+					_pilot_world(facts={**GOOD_FACTS, **change}),
+					self.assertRaises(flow_guard.FlowToolRefused) as raised,
+				):
+					_callback(KPI_CALL)
+				self.assertEqual(str(raised.exception), reason)
+
+	def test_a_missing_model_row_is_refused(self) -> None:
+		with _pilot_world() as world:
+			with (
+				patch.object(flow_pilot, "_model_facts", return_value=None),
+				self.assertRaises(flow_guard.FlowToolRefused) as raised,
+			):
+				_callback(KPI_CALL)
+		self.assertEqual(str(raised.exception), "flow_pilot_model_not_approved")
+		world.audit.assert_called_once()
+
+	def test_the_feature_flag_really_disables_a_session_started_earlier(self) -> None:
+		with _pilot_world(flag=False) as world, self.assertRaises(flow_guard.FlowToolRefused) as raised:
+			_callback(KPI_CALL)
+		self.assertEqual(str(raised.exception), "flow_pilot_disabled")
+		self.assert_refused("flow_pilot_disabled", world)
+
+	def test_removing_the_provider_key_stops_a_session_started_earlier(self) -> None:
+		with _pilot_world(key=False) as world, self.assertRaises(flow_guard.FlowToolRefused) as raised:
+			_callback(KPI_CALL)
+		self.assertEqual(str(raised.exception), "flow_pilot_no_provider")
+		self.assert_refused("flow_pilot_no_provider", world)
+
+	def test_without_the_masking_hook_the_pilot_is_held(self) -> None:
+		with _pilot_world(masking=False) as world, self.assertRaises(flow_guard.FlowToolRefused) as raised:
+			_callback(KPI_CALL)
+		self.assertEqual(str(raised.exception), "masking_unavailable")
+		self.assert_refused("masking_unavailable", world)
+
+	def test_another_agent_is_not_looked_up_by_the_pilot_checks(self) -> None:
+		"""A session of any other agent is refused by admission before the pilot checks, and they never read a model row."""
+		with _pilot_world(agent="Some Other Agent") as world, self.assertRaises(flow_guard.FlowToolRefused):
+			_callback(KPI_CALL)
+		self.assertEqual(world.lookups, [])
+		self.assertEqual(flow_guard._pilot_refusal("FS-X", "Some Other Agent", "call_api", {}), None)
+		self.assertIsNone(flow_guard._pilot_turn_refusal("FS-X", None))
+
+	# --- turns on an existing session ----------------------------------------------------------------
+
+	def test_a_turn_on_a_pilot_session_runs_when_everything_holds(self) -> None:
+		with _pilot_world() as world:
+			_turn()
+		world.audit.assert_not_called()
+
+	def test_a_turn_is_refused_when_the_pilot_is_off_held_keyless_or_on_another_route(self) -> None:
+		cases = {
+			"flow_pilot_disabled": {"flag": False},
+			"flow_pilot_no_provider": {"key": False},
+			"masking_unavailable": {"masking": False},
+			"flow_pilot_model_not_approved": {"facts": {**GOOD_FACTS, "model_id": "custom_openai/x/y"}},
+			"flow_pilot_endpoint_not_pinned": {"facts": {**GOOD_FACTS, "has_api_key": True}},
+		}
+		for reason, world_args in cases.items():
+			with (
+				self.subTest(reason=reason),
+				_pilot_world(**world_args) as world,
+				self.assertRaises(flow_guard.FlowSessionRefused) as raised,
+			):
+				_turn()
+			self.assertEqual(str(raised.exception), reason)
+			self.assertEqual(world.audit.call_args.kwargs["action"], "flow.session_refused")
+			self.assertEqual(world.audit.call_args.kwargs["details"]["method"], "run")
+
+	# --- the session start ---------------------------------------------------------------------------
+
+	def _insert(self, **doc: Any) -> None:
+		flow_pilot.pin_session(frappe._dict({"agent": AGENT_TITLE, "owner": OWNER, **doc}))
+
+	def test_a_new_pilot_session_is_pinned_to_the_openrouter_model(self) -> None:
+		with (
+			_pilot_world() as world,
+			patch.object(frappe.db, "get_value", return_value=flow_pilot.MODEL_TITLE),
+		):
+			self._insert()  # no model chosen: the agent's own model is checked
+			self._insert(model=flow_pilot.MODEL_TITLE)
+		world.audit.assert_not_called()
+		self.assertEqual(world.lookups, [flow_pilot.MODEL_TITLE, flow_pilot.MODEL_TITLE])
+
+	def test_a_new_pilot_session_on_another_model_is_refused_before_any_turn(self) -> None:
+		"""``create_session(model=...)`` picks any readable Flow Model; the pilot refuses one that is not the pinned route."""
+		with (
+			_pilot_world(facts={**GOOD_FACTS, "model_id": "custom_openai/other/model"}) as world,
+			self.assertRaises(flow_guard.FlowSessionRefused) as raised,
+		):
+			self._insert(model="Other Model")
+		self.assertEqual(str(raised.exception), "flow_pilot_model_not_approved")
+		self.assertEqual(world.lookups, ["Other Model"])
+		self.assertEqual(world.audit.call_args.kwargs["action"], "flow.session_refused")
+		self.assertEqual(world.audit.call_args.kwargs["actor"], OWNER)
+
+	def test_a_new_pilot_session_is_refused_when_the_pilot_is_off_or_held(self) -> None:
+		for reason, world_args in (
+			("flow_pilot_disabled", {"flag": False}),
+			("masking_unavailable", {"masking": False}),
+		):
+			with (
+				self.subTest(reason=reason),
+				_pilot_world(**world_args),
+				self.assertRaises(flow_guard.FlowSessionRefused) as raised,
+			):
+				self._insert()
+			self.assertEqual(str(raised.exception), reason)
+
+	def test_the_session_hook_ignores_other_agents_which_admission_refuses(self) -> None:
+		with _pilot_world() as world:
+			self._insert(agent="Some Other Agent")
+		self.assertEqual(world.lookups, [])
+		world.audit.assert_not_called()
+
+
+class _FakeDoc:
+	"""A Flow document stand-in: the attributes the installer sets, child rows as namespaces, and a provider key the test stores."""
+
+	def __init__(
+		self, store: dict[str, dict[str, _FakeDoc]], doctype: str, name: str, values: dict[str, Any]
+	) -> None:
+		self.__dict__["_store"] = store
+		self.__dict__["doctype"] = doctype
+		self.__dict__["name"] = name
+		self.__dict__["_new"] = True
+		self.__dict__.update(values)
+
+	def update(self, values: dict[str, Any]) -> None:
+		self.__dict__.update(values)
+
+	def set(self, key: str, rows: list[dict[str, Any]]) -> None:
+		self.__dict__[key] = [SimpleNamespace(**row) for row in rows]
+
+	def is_new(self) -> bool:
+		return bool(self.__dict__["_new"])
+
+	def insert(self, **_kwargs: Any) -> None:
+		if self.__dict__["_new"]:
+			self.__dict__["inserted_enabled"] = self.__dict__.get(
+				"enabled"
+			)  # what Flow's after_insert would see
+		self.__dict__["_new"] = False
+		self._store.setdefault(self.doctype, {})[self.name] = self
+
+	save = insert
+
+	def get_password(self, field: str, raise_exception: bool = True) -> str | None:
+		return self.__dict__.get("_secrets", {}).get(field)  # a key exists only when the test stores one
+
+
+class _FakeDb:
+	def __init__(self, store: dict[str, dict[str, _FakeDoc]]) -> None:
+		self._store = store
+
+	def exists(self, doctype: str, name: str | None = None) -> bool:
+		if doctype == "DocType":
+			return name in ("Flow Agent", "Flow Provider", "Flow Model", "Flow Tool", "Flow Trigger")
+		if doctype == "Flow Tool":
+			return name in flow_pilot.PILOT_TOOLS
+		return name in self._store.get(doctype, {})
+
+	def count(self, doctype: str, filters: dict[str, Any] | None = None) -> int:
+		rows = self._store.get(doctype, {})
+		if filters and "name" in filters:
+			return int(filters["name"] in rows)
+		return len(rows)
+
+	def get_value(self, doctype: str, name: str, field: Any, as_dict: bool = False) -> Any:
+		doc = self._store.get(doctype, {}).get(name)
+		if doc is None:
+			return None
+		if isinstance(field, list):
+			values = {key: doc.__dict__.get(key) for key in field}
+			return SimpleNamespace(**values) if as_dict else tuple(values.values())
+		return doc.__dict__.get(field)
+
+	def set_value(self, doctype: str, name: str, field: str, value: Any) -> None:
+		self._store[doctype][name].__dict__[field] = value
+
+
+class _FakeFrappe:
+	"""The slice of ``frappe`` that ``flow_pilot`` uses, over an in-memory store of Flow rows."""
+
+	def __init__(self) -> None:
+		self.store: dict[str, dict[str, _FakeDoc]] = {}
+		self.db = _FakeDb(self.store)
+		self.conf = frappe.conf
+
+	def new_doc(self, doctype: str, **values: Any) -> _FakeDoc:
+		name = str(values.get("title") or values.get("provider"))
+		return _FakeDoc(self.store, doctype, name, values)
+
+	def get_doc(self, doctype: str, name: str) -> _FakeDoc:
+		return self.store[doctype][name]
+
+
+class _InstallerChecks:
+	"""The installer assertions, shared by the stand-in class and the real-Flow class. ``self.fx`` is the frappe module.
+
+	Subclasses supply ``_store_key`` (put the placeholder key on the provider, as the operator does in Desk),
+	``_clear_key`` (remove it) and ``_assistant_enabled`` (whether Flow's built-in Assistant is enabled).
+	"""
+
+	fx: Any
+
+	def _agent(self, title: str) -> Any:
+		return self.fx.get_doc("Flow Agent", title)
+
+	def _store_key(self) -> None:
+		raise NotImplementedError
+
+	def _clear_key(self) -> None:
+		raise NotImplementedError
+
+	def _assistant_enabled(self) -> bool:
+		raise NotImplementedError
+
+	def _install_with_key(self) -> None:
+		"""The operator's sequence: a first migrate creates the provider row, the key is entered, the next migrate installs."""
+		self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "no_model_provider")
+		self._store_key()
+		self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "configured")
+
+	def test_install_creates_the_one_pilot_agent_with_the_fixed_config(self) -> None:
+		self._install_with_key()
+		for title in TITLES:
+			agent = self._agent(title)
+			self.assertEqual(agent.public, 0, title)  # C11
+			self.assertEqual(agent.enabled, 1, title)
+			self.assertEqual(agent.model, flow_pilot.MODEL_TITLE, title)
+			self.assertEqual(sorted(row.tool for row in agent.tools), sorted(flow_pilot.PILOT_TOOLS))  # C14
+			self.assertEqual(len(agent.knowledge_bases), 0, title)
+			self.assertEqual(len(agent.skills), 0, title)
+			self.assertEqual(len(agent.sub_agents), 0, title)  # no agent-to-agent routing
+			self.assertEqual(
+				[row.role for row in agent.roles], [flow_pilot.AGENTS[title]["role"]], title
+			)  # C12/C14
+
+	def test_install_points_the_provider_at_openrouter_and_writes_no_key(self) -> None:
+		flow_pilot.ensure_pilot_config()  # creates the provider row; the operator has not entered a key
+		provider = self.fx.get_doc("Flow Provider", flow_pilot.PROVIDER)
+		self.assertEqual(provider.base_url, "https://openrouter.ai/api/v1")
+		self.assertFalse(provider.get_password("api_key", raise_exception=False))
+		self.assertFalse(
+			self.fx.db.exists("Flow Model", flow_pilot.MODEL_TITLE)
+		)  # the model row waits for the key
+		self._store_key()
+		flow_pilot.ensure_pilot_config()
+		# a re-run keeps the operator's key and never overwrites the endpoint with anything else
+		self.assertEqual(
+			self.fx.get_doc("Flow Provider", flow_pilot.PROVIDER).base_url, flow_pilot.OPENROUTER_BASE_URL
+		)
+		self.assertTrue(
+			self.fx.get_doc("Flow Provider", flow_pilot.PROVIDER).get_password(
+				"api_key", raise_exception=False
+			)
+		)
+
+	def test_the_model_is_stored_with_the_prefix_flow_gives_it_and_is_pinned(self) -> None:
+		"""Flow stores ``custom_openai/<id>`` (``_apply_provider``); the pilot model is also pinned on the model itself."""
+		self._install_with_key()
+		model = self.fx.get_doc("Flow Model", flow_pilot.MODEL_TITLE)
+		self.assertEqual(model.provider, flow_pilot.PROVIDER)
+		self.assertEqual(model.model_id, f"custom_openai/{MODEL}")
+		self.assertIn(model.model_id, flow_guard.FLOW_APPROVED_MODELS)  # what the guard compares
+		self.assertEqual(model.base_url, flow_pilot.OPENROUTER_BASE_URL)
+		self.assertFalse(model.get_password("api_key", raise_exception=False))  # no key of its own
+		self.assertEqual(model.enabled, 1)
+		self.assertEqual(model.embedding, 0)
+		self.assertEqual([row.role for row in model.roles], ["AI Operations Manager"])
+		self.assertIsNone(
+			flow_pilot.model_refusal(flow_pilot.MODEL_TITLE, AGENT_TITLE)
+		)  # the installed route passes
+
+	def test_the_fallback_model_is_accepted_and_any_other_is_not(self) -> None:
+		self._install_with_key()
+		with _set_conf(**{flow_pilot.MODEL_KEY: FALLBACK}):
+			self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "configured")
+		model = self.fx.get_doc("Flow Model", flow_pilot.MODEL_TITLE)
+		self.assertEqual(model.model_id, f"custom_openai/{FALLBACK}")
+		self.assertIn(model.model_id, flow_guard.FLOW_APPROVED_MODELS)
+		with _set_conf(**{flow_pilot.MODEL_KEY: "example-vendor/pilot-test-model"}):
+			self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "model_not_approved")
+		self.assertEqual(self._agent(AGENT_TITLE).enabled, 0)  # fail closed: not left live
+		self.assertEqual(
+			self.fx.get_doc("Flow Model", flow_pilot.MODEL_TITLE).model_id, f"custom_openai/{FALLBACK}"
+		)  # and no unapproved id was ever written
+
+	def test_a_drifted_model_is_pinned_again_on_every_migrate(self) -> None:
+		self._install_with_key()
+		model = self.fx.get_doc("Flow Model", flow_pilot.MODEL_TITLE)
+		model.update({"base_url": "https://example.test/v1", "model_id": "custom_openai/other/model"})
+		model.save(ignore_permissions=True)
+		self.assertEqual(
+			flow_pilot.model_refusal(flow_pilot.MODEL_TITLE, AGENT_TITLE), "flow_pilot_model_not_approved"
+		)
+		flow_pilot.ensure_pilot_config()
+		self.assertIsNone(flow_pilot.model_refusal(flow_pilot.MODEL_TITLE, AGENT_TITLE))
+
+	def test_install_is_idempotent(self) -> None:
+		self._install_with_key()
+		flow_pilot.ensure_pilot_config()
+		for title in TITLES:
+			self.assertEqual(self.fx.db.count("Flow Agent", {"name": title}), 1)
+			self.assertEqual(len(self._agent(title).tools), len(flow_pilot.PILOT_TOOLS))
+		self.assertEqual(self.fx.db.count("Flow Model", {"name": flow_pilot.MODEL_TITLE}), 1)
+
+	def test_a_drifted_agent_is_reset_to_the_fixed_config(self) -> None:
+		self._install_with_key()
+		self.fx.db.set_value("Flow Agent", AGENT_TITLE, "public", 1)
+		flow_pilot.ensure_pilot_config()
+		self.assertEqual(self._agent(AGENT_TITLE).public, 0)  # C11 holds after every migrate
+
+	def test_install_creates_no_flow_trigger(self) -> None:
+		before = self.fx.db.count("Flow Trigger")
+		self._install_with_key()
+		self.assertEqual(self.fx.db.count("Flow Trigger"), before)  # C13
+
+	def test_no_flow_user_grant_is_made_for_the_pilot_role(self) -> None:
+		self._install_with_key()
+		for title in TITLES:
+			self.assertNotIn(flow_guard.FLOW_USER_ROLE, [row.role for row in self._agent(title).roles])  # C12
+
+	def test_no_valid_model_fails_closed_and_creates_nothing(self) -> None:
+		with _set_conf(**{flow_pilot.MODEL_KEY: "not-approved/model"}):
+			result = flow_pilot.ensure_pilot_config()
+		self.assertEqual(result, {"status": "model_not_approved"})
+		for title in TITLES:
+			self.assertFalse(self.fx.db.exists("Flow Agent", title))
+		self.assertFalse(self.fx.db.exists("Flow Model", flow_pilot.MODEL_TITLE))
+
+	def test_no_key_fails_closed_and_creates_no_agent(self) -> None:
+		result = flow_pilot.ensure_pilot_config()
+		self.assertEqual(result, {"status": "no_model_provider", "error": "no model provider configured"})
+		for title in TITLES:
+			self.assertFalse(self.fx.db.exists("Flow Agent", title))
+		self.assertFalse(self.fx.db.exists("Flow Model", flow_pilot.MODEL_TITLE))
+
+	def test_losing_the_key_or_the_model_switches_the_installed_agent_off(self) -> None:
+		self._install_with_key()
+		self._clear_key()
+		self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "no_model_provider")
+		self.assertEqual(self._agent(AGENT_TITLE).enabled, 0)  # not left live without a provider
+		self._store_key()
+		self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "configured")
+		self.assertEqual(self._agent(AGENT_TITLE).enabled, 1)
+		with _set_conf(**{flow_pilot.MODEL_KEY: "not-approved/model"}):
+			self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "model_not_approved")
+		self.assertEqual(self._agent(AGENT_TITLE).enabled, 0)
+
+	def test_turning_the_flag_off_switches_an_installed_agent_off(self) -> None:
+		"""Opus PR #52 B2, Sol 4: the off switch must reach the installed agent, not only the returned status."""
+		self._install_with_key()
+		self.assertEqual(self._agent(AGENT_TITLE).enabled, 1)
+		for value in (False, "0", ""):
+			self.fx.db.set_value("Flow Agent", AGENT_TITLE, "enabled", 1)
+			with _set_conf(**{flow_pilot.ENABLED_KEY: value}):
+				self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "disabled", repr(value))
+			self.assertEqual(self._agent(AGENT_TITLE).enabled, 0, repr(value))
+		frappe.conf.pop(flow_pilot.ENABLED_KEY, None)  # unset altogether
+		self.fx.db.set_value("Flow Agent", AGENT_TITLE, "enabled", 1)
+		self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "disabled")
+		self.assertEqual(self._agent(AGENT_TITLE).enabled, 0)
+
+	def test_a_missing_flow_tool_switches_an_installed_agent_off(self) -> None:
+		self._install_with_key()
+		with patch.object(self.fx.db, "exists", side_effect=self._without_run_report(self.fx.db.exists)):
+			result = flow_pilot.ensure_pilot_config()
+		self.assertEqual(result["status"], "flow_tools_missing")
+		self.assertEqual(self._agent(AGENT_TITLE).enabled, 0)
+
+	@staticmethod
+	def _without_run_report(original: Callable[..., bool]) -> Callable[..., bool]:
+		def exists(doctype: str, name: str | None = None) -> bool:
+			if (doctype, name) == ("Flow Tool", "frappe/run_report"):
+				return False
+			return original(doctype, name)
+
+		return exists
+
+	def test_the_pilot_is_held_while_the_masking_hook_is_missing(self) -> None:
+		"""#55 has not merged: no agent, no model, and an installed agent is switched off. Merging this PR activates nothing."""
+		self._install_with_key()
+		with _masking(False):
+			self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "masking_unavailable")
+		self.assertEqual(self._agent(AGENT_TITLE).enabled, 0)
+		self.assertEqual(
+			flow_pilot.ensure_pilot_config()["status"], "configured"
+		)  # the hook is back: open again
+		self.assertEqual(self._agent(AGENT_TITLE).enabled, 1)
+
+	def test_a_fresh_site_without_the_masking_hook_creates_nothing(self) -> None:
+		with _masking(False):
+			self.assertEqual(flow_pilot.ensure_pilot_config()["status"], "masking_unavailable")
+		self.assertFalse(self.fx.db.exists("Flow Agent", AGENT_TITLE))
+		self.assertFalse(self.fx.db.exists("Flow Model", flow_pilot.MODEL_TITLE))
+
+	def test_the_builtin_assistant_is_not_activated(self) -> None:
+		"""Flow's ``FlowModel.after_insert`` bootstraps the Assistant for the first ENABLED chat model: the pilot model is
+		inserted disabled and enabled afterwards, and an Assistant that is enabled anyway is switched off."""
+		self._install_with_key()
+		model = self.fx.get_doc("Flow Model", flow_pilot.MODEL_TITLE)
+		self.assertEqual(
+			getattr(model, "inserted_enabled", 0), 0
+		)  # nothing for after_insert to bootstrap from
+		self.assertEqual(model.enabled, 1)
+		self.assertFalse(self._assistant_enabled())
+
+	def test_an_enabled_builtin_assistant_is_switched_off_by_the_install(self) -> None:
+		self._install_with_key()
+		self._enable_assistant()
+		flow_pilot.ensure_pilot_config()
+		self.assertFalse(self._assistant_enabled())
+		self.assertEqual(self._agent(AGENT_TITLE).enabled, 1)  # the pilot agent itself stays on
+
+	def _enable_assistant(self) -> None:
+		raise NotImplementedError
+
+
+class TestPilotInstallerSimulated(_InstallerChecks, FrappeTestCase):
+	"""Always runs: the installer against the in-memory Flow stand-in."""
+
+	def setUp(self) -> None:
+		super().setUp()
+		self.fx = _FakeFrappe()
+		patcher = patch.object(flow_pilot, "frappe", self.fx)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+		self.conf = _set_conf(**{flow_pilot.ENABLED_KEY: True})
+		self.conf.start()
+		self.addCleanup(self.conf.stop)
+		frappe.conf.pop(flow_pilot.MODEL_KEY, None)  # blank: the default model
+		masking = _masking(True)
+		masking.start()
+		self.addCleanup(masking.stop)
+
+	def _store_key(self) -> None:
+		self.fx.store["Flow Provider"][flow_pilot.PROVIDER].__dict__["_secrets"] = {"api_key": TEST_KEY}
+
+	def _clear_key(self) -> None:
+		self.fx.store["Flow Provider"][flow_pilot.PROVIDER].__dict__["_secrets"] = {}
+
+	def _assistant_enabled(self) -> bool:
+		assistant = self.fx.store.get("Flow Agent", {}).get(flow_pilot.ASSISTANT_AGENT)
+		return bool(assistant and assistant.enabled)
+
+	def _enable_assistant(self) -> None:
+		doc = _FakeDoc(self.fx.store, "Flow Agent", flow_pilot.ASSISTANT_AGENT, {"enabled": 1})
+		doc.insert()
+
+
+if (
+	_flow_installed()
+):  # defined only where the Flow DocTypes exist (the Flow pin), so CI reports no skipped test
+
+	class TestPilotInstallerOnFlow(_InstallerChecks, FrappeTestCase):
+		"""Runs on a site with Flow installed. Each test is rolled back by FrappeTestCase."""
+
+		def setUp(self) -> None:
+			super().setUp()
+			self.fx = frappe
+			self.conf = _set_conf(**{flow_pilot.ENABLED_KEY: True})
+			self.conf.start()
+			self.addCleanup(self.conf.stop)
+			frappe.conf.pop(flow_pilot.MODEL_KEY, None)
+			masking = _masking(True)
+			masking.start()
+			self.addCleanup(masking.stop)
+
+		def _set_key(self, value: str) -> None:
+			doc = frappe.get_doc("Flow Provider", flow_pilot.PROVIDER)
+			doc.set(flow_pilot.KEY_FIELD, value)
+			doc.save(ignore_permissions=True)
+
+		def _store_key(self) -> None:
+			self._set_key(TEST_KEY)
+
+		def _clear_key(self) -> None:
+			self._set_key("")
+
+		def _assistant_enabled(self) -> bool:
+			return bool(frappe.db.get_value("Flow Agent", flow_pilot.ASSISTANT_AGENT, "enabled"))
+
+		def _enable_assistant(self) -> None:
+			if frappe.db.exists("Flow Agent", flow_pilot.ASSISTANT_AGENT):
+				frappe.db.set_value("Flow Agent", flow_pilot.ASSISTANT_AGENT, "enabled", 1)
+			else:  # what Flow's own migrate does for an enabled chat model
+				from frappe.flow.assistant.assistant import sync_builtin_assistant
+
+				sync_builtin_assistant(model=flow_pilot.MODEL_TITLE)
+				frappe.db.set_value("Flow Agent", flow_pilot.ASSISTANT_AGENT, "enabled", 1)

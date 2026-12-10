@@ -22,7 +22,7 @@ def _section() -> str:
     return text[start : text.index("## 3. Persistence", start)]
 
 
-def _doc_events() -> dict[str, dict[str, str]]:
+def _doc_events() -> dict[str, dict[str, str | list[str]]]:
     tree = ast.parse(HOOKS.read_text(encoding="utf-8"))
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
@@ -92,7 +92,10 @@ def test_the_contract_mentions_no_check_that_is_not_in_the_repository() -> None:
 def test_the_daemon_side_controls_are_registered_as_doc_events() -> None:
     events = _doc_events()
     assert events["Flow Agent"]["validate"] == "ai_call_center.flow_guard.validate_flow_agent"
-    assert events["Flow Session"]["before_insert"] == "ai_call_center.flow_guard.admit_flow_session"
+    assert events["Flow Session"]["before_insert"] == [
+        "ai_call_center.flow_guard.admit_flow_session",
+        "ai_call_center.flow_pilot.pin_session",
+    ]
 
 
 def _guard_constant(name: str) -> str:
@@ -168,10 +171,12 @@ def _guard_set(name: str) -> frozenset[str]:
     raise AssertionError(f"{name} not found")
 
 
-def test_the_allowed_agent_set_and_approved_models_are_empty_in_this_pr() -> None:
-    """Default deny: PR #52 adds the pilot agent; until then no session is admitted."""
-    assert _guard_set("FLOW_ALLOWED_AGENTS") == frozenset()
-    assert _guard_set("FLOW_APPROVED_MODELS") == frozenset()
+def test_the_allowed_agent_set_and_approved_models_are_the_pilot_only() -> None:
+    """Default deny: exactly the one pilot agent and its two approved OpenRouter model ids."""
+    assert _guard_set("FLOW_ALLOWED_AGENTS") == frozenset({"ACC Management Assistant"})
+    assert _guard_set("FLOW_APPROVED_MODELS") == frozenset(
+        {"custom_openai/anthropic/claude-haiku-5.5", "custom_openai/openai/gpt-oss-120b"}
+    )
     assert _guard_constant("FLOW_SESSION_NOT_ADMITTED") == "flow_session_not_admitted"
 
 
@@ -307,3 +312,24 @@ def test_the_contract_states_the_knowledge_residual_and_the_model_identity() -> 
     assert "`flow_models_outside_approved_set`" in section
     assert "A System Manager can grant themselves the pilot role" in section
     assert "synthetic lifecycle check" in section
+
+
+def test_the_contract_states_the_pilot_design_and_the_server_script_residual() -> None:
+    """PR #52: the pilot section, and Opus #45 R5 N1 (residual d)."""
+    section = _section()
+    for text in (
+        "#### 2.7.1 The Flow pilot",
+        "`flow_pilot.pin_session`",
+        "**Held until masking.**",
+        "**The flag really disables it.**",
+        "**The built-in Assistant is not activated.**",
+        "anthropic/claude-haiku-5.5",
+        "openai/gpt-oss-120b",
+        "OpenRouter only: no Ollama, no local inference, no other provider",
+    ):
+        assert text in section, text
+    assert "or a Server Script of type API that calls the Flow API in-process" in section
+    assert "`server_script_enabled`" in section
+    assert "`safe_exec`'s `call_whitelisted_function`" in section
+    # residual (b) no longer says the pilot's model is unpinned
+    assert "`flow_pilot.pin_session`, `before_insert`" in section

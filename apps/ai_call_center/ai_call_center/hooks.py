@@ -48,6 +48,8 @@ after_migrate = [
 	# I6b (council D5, C13 pattern): FLAG (log + audit, never change) enabled core Automation flows and Auto Repeats that
 	# target ACC protected or audited doctypes or run as an AI user. The run-time refusal is the "*" doc_events hook below.
 	"ai_call_center.automation_guard.flag_automation_rows",
+	# Council D2 pilot agent (flow_pilot.py): off unless the site enables it, the masking hook exists and an OpenRouter key is set.
+	"ai_call_center.flow_pilot.ensure_pilot_config",
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
@@ -346,7 +348,13 @@ doc_events = {
 	# configuration. A Flow Agent that ACC principals can use may not enable them (refused at save), and a session of
 	# such an agent is refused at its start for an ACC principal. Only ONE "Flow Agent" and ONE "Flow Session" key here.
 	"Flow Agent": {"validate": "ai_call_center.flow_guard.validate_flow_agent"},
-	"Flow Session": {"before_insert": "ai_call_center.flow_guard.admit_flow_session"},
+	# Council D2 pilot: after admission, a pilot-agent session must also be on, unheld and on the pinned OpenRouter route.
+	"Flow Session": {
+		"before_insert": [
+			"ai_call_center.flow_guard.admit_flow_session",
+			"ai_call_center.flow_pilot.pin_session",
+		]
+	},
 	# Round 4 (docs/12 §2.7): knowledge ingestion sends source content to the embedding provider with no session, so a
 	# knowledge source and an embedding model are default-denied (the allowed sets are empty). Only ONE key per DocType.
 	"Flow Knowledge Source": {

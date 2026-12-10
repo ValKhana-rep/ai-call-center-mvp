@@ -49,12 +49,11 @@ This module does not import Flow, so it works on Frappe 16.56 with no Flow app i
   (``flow_session_not_admitted``), which covers the tool callbacks of sessions created before the guard, and
   :func:`refuse_flow_session_turn` applies it to a typed turn, an approval answer, a browser screen result or a compaction
   on an existing session (``run``, ``resume``, ``screen_result``, ``compact`` of ``frappe.flow.api.api``) before Flow
-  dispatches it. The allowed set starts empty, so Flow is unusable until PR #52 adds the pilot agent (see the constant's
-  comment). **What is enforced is exactly this**: a new session, a tool callback, and those four API methods. An in-flight
+  dispatches it. The allowed set is the one pilot agent (PR #52); the pilot stays held until the masking hook exists, is
+  off with its flag, and its model route is pinned to OpenRouter (:mod:`ai_call_center.flow_pilot`). **What is enforced is exactly this**: a new session, a tool callback, and those four API methods. An in-flight
   run, server-side code that calls ``FlowSession.chat`` directly, the daemon-side tools an old session started with, and a
   row written with raw SQL are NOT covered: ``flow_sessions_not_admitted`` must be empty (a cutover precondition), every
-  pre-existing session ended before the pilot opens, and the embedding model empty with no knowledge sources. Other residuals (docs/12 §2.7): text the pilot types or attaches, and a
-  later model switch inside a pilot session. Knowledge ingestion has no session: :func:`refuse_flow_knowledge_source` and
+  pre-existing session ended before the pilot opens, and the embedding model empty with no knowledge sources. Other residuals (docs/12 §2.7): text the pilot types or attaches, a Server Script that calls the Flow API in-process, and a model switch inside a run that is already in flight. Knowledge ingestion has no session: :func:`refuse_flow_knowledge_source` and
   :func:`refuse_flow_embedding_model` default-deny new sources and embedding models; existing ones are cutover items.
 * :func:`audit_report_read`: one names-only success row for a report served to a Flow tool run.
 * :func:`validate_flow_agent`, :func:`admit_flow_session`, :func:`assert_flow_controls` (C11-C13): the configuration
@@ -72,7 +71,7 @@ from typing import Any
 
 import frappe
 
-from ai_call_center import boundary, nod_access, nod_mcp
+from ai_call_center import boundary, flow_pilot_policy, nod_access, nod_mcp
 
 FLOW_CALLBACK_METHOD = "frappe.flow.daemon.callback.callback"  # frappe/flow/daemon/lifecycle.py:136-138
 FLOW_CALLBACK_MODULE = "frappe.flow.daemon.callback"
@@ -180,16 +179,18 @@ FLOW_MASKING_FUNCTION = "mask_callback_body"
 MASKING_UNAVAILABLE = "masking_unavailable"
 # Pilot-only session admission, default deny (owner directive 2026-12-10: no unmasked customer data reaches an external
 # AI provider; MASKING-AND-FLOW-EGRESS-PLAN part 2). A Flow Session is admitted only when its agent is in
-# ``FLOW_ALLOWED_AGENTS`` AND its owner holds ``FLOW_PILOT_ROLE``. **How PR #52 plugs in:** add the pilot agent's Flow Agent
-# name (``ACC Management Assistant``) to ``FLOW_ALLOWED_AGENTS``, and the approved model id(s) to ``FLOW_APPROVED_MODELS``;
-# nothing else in this module changes. Both start EMPTY in PR #45, so no Flow session is admitted for anyone (System
-# Managers included) until #52 adds the pilot agent. They are code constants on purpose: a site setting could be edited
-# by the same administrators the control is meant to bind.
+# ``FLOW_ALLOWED_AGENTS`` AND its owner holds ``FLOW_PILOT_ROLE``. Both sets were EMPTY in PR #45 (no Flow session admitted
+# for anyone, System Managers included); PR #52 adds the one pilot agent and its approved models, and nothing else in this
+# module's admission changes. They are code constants on purpose: a site setting could be edited by the same
+# administrators the control is meant to bind. Literal strings, equal to ``flow_pilot_policy`` (a root test pins that).
 FLOW_PILOT_ROLE = nod_access.MANAGER_ROLE
-FLOW_ALLOWED_AGENTS: frozenset[str] = frozenset()
-# The provider MODEL IDs (``Flow Model.model_id``, e.g. ``openrouter/...``) the owner approved, never the Flow Model's
-# document name (its title: ``flow_model.json`` ``autoname: field:title``). Checked by :func:`_flow_model_approved`.
-FLOW_APPROVED_MODELS: frozenset[str] = frozenset()
+FLOW_ALLOWED_AGENTS: frozenset[str] = frozenset({"ACC Management Assistant"})
+# The provider MODEL IDs (``Flow Model.model_id``: Flow stores ``custom_openai/<OpenRouter id>``) the owner approved, never
+# the Flow Model's document name (its title: ``flow_model.json`` ``autoname: field:title``). Checked by
+# :func:`_flow_model_approved`. The pilot's default and its one fallback (``flow_pilot_policy.APPROVED_MODEL_IDS``).
+FLOW_APPROVED_MODELS: frozenset[str] = frozenset(
+	{"custom_openai/anthropic/claude-haiku-5.5", "custom_openai/openai/gpt-oss-120b"}
+)
 # Knowledge ingestion sends source content to the embedding provider with no session (round 4, Sol 2): a Flow Knowledge
 # Source of a ``source_type`` outside this set cannot be created or saved, and an embedding model whose model id is not in
 # ``FLOW_APPROVED_MODELS`` cannot be configured. Empty: no knowledge source and no embedding model for anyone.
@@ -436,6 +437,10 @@ def refuse_flow_session_turn() -> None:
 			refusal = admission_refusal(caller, agent)
 		if refusal is not None:
 			reason, count = refusal
+	if reason is None:
+		reason = _pilot_turn_refusal(
+			session_id.strip(), agent
+		)  # Council D2 pilot: on, unheld, model route pinned
 	if reason is None:
 		return
 	details: dict[str, Any] = {"refusal": reason, "method": method}
@@ -705,6 +710,43 @@ def _session(session_id: Any) -> tuple[str, str | None, str | None] | None:
 	return row.owner, row.source, row.agent
 
 
+def _session_policy(session_id: Any) -> tuple[str | None, str | None]:
+	"""The approval mode and the model of a Flow Session, or (None, None) when Flow or the session is absent."""
+	if not isinstance(session_id, str) or not frappe.db.exists("DocType", "Flow Session"):
+		return None, None
+	row = frappe.db.get_value("Flow Session", session_id, ["approval_mode", "model"], as_dict=True)
+	return (row.approval_mode, row.model) if row else (None, None)
+
+
+def _is_pilot_agent(agent: Any) -> bool:
+	return isinstance(agent, str) and agent in flow_pilot_policy.PILOT_AGENTS
+
+
+def _pilot_refusal(session_id: Any, agent: Any, tool: Any, args: Any) -> str | None:
+	"""Council D2 pilot (``flow_pilot``, ``flow_pilot_policy``), on top of the ACC allowlist: for a session of the pilot
+	agent only (None for any other agent, with no lookup): the pilot is on, its key and the masking hook exist and the
+	model route is the pinned OpenRouter one (:func:`ai_call_center.flow_pilot.run_refusal`), and then C14: Ask only, fixed
+	targets, aggregate-only reports (:func:`flow_pilot_policy.refusal`)."""
+	if not _is_pilot_agent(agent):
+		return None
+	from ai_call_center import flow_pilot
+
+	mode, model = _session_policy(session_id)
+	return flow_pilot.run_refusal(str(agent), model) or flow_pilot_policy.refusal(
+		str(agent), mode, tool, args
+	)
+
+
+def _pilot_turn_refusal(session_id: str, agent: Any) -> str | None:
+	"""The same state and model-route checks for a typed turn, an approval answer, a screen result or a compaction on a
+	session of the pilot agent (:func:`refuse_flow_session_turn`). None for any other agent."""
+	if not _is_pilot_agent(agent):
+		return None
+	from ai_call_center import flow_pilot
+
+	return flow_pilot.run_refusal(str(agent), _session_policy(session_id)[1])
+
+
 def _clamp_report_limit(tool: str, args: Any) -> None:
 	"""Clamp a ``run_report`` ``limit`` to :data:`FLOW_REPORT_MAX_LIMIT`, in the request's own arguments, before Flow
 	dispatches them (the callback runs with this same ``form_dict``). Only lowers a value."""
@@ -779,6 +821,10 @@ def gate() -> None:
 	reason = refusal_for(roles, tool, args)
 	if reason is None:
 		reason = execution_refusal(agent, str(tool))
+	if reason is None:
+		# Council D2 pilot (flow_pilot, flow_pilot_policy): the pilot is on and unheld, its model route is pinned to
+		# OpenRouter, and the call is Ask-only, fixed targets, aggregate reports. A no-op for any other agent.
+		reason = _pilot_refusal(session_id, agent, tool, args)
 	if reason is None and flow_masking_hook() is None:
 		# Every call that reaches this point serves an ACC report (``run_report`` or ``call_api`` to the report runner),
 		# and its rows go to the harness and the inference provider. Unmasked is never allowed (PR #45 review R2, Sol 1).
@@ -1058,7 +1104,7 @@ def admission_refusal(owner: Any, agent: Any, roles: Iterable[str] | None = None
 	Admitted only when ALL hold (every owner, System Managers included; no exemption):
 
 	* the owner is a named user, never ``Administrator`` or ``Guest`` (:data:`FLOW_NEVER_ADMITTED_OWNERS`);
-	* the agent is in :data:`FLOW_ALLOWED_AGENTS` (empty until PR #52 adds the pilot agent, so nobody is admitted);
+	* the agent is in :data:`FLOW_ALLOWED_AGENTS` (the one pilot agent);
 	* the owner holds :data:`FLOW_PILOT_ROLE`;
 	* the agent enables no daemon-side tool, Server tool or sub-agent (:func:`_agent_violations`, kept from round 1).
 
@@ -1083,8 +1129,7 @@ def admit_flow_session(doc: Any, method: str | None = None) -> None:
 	A session is admitted only when :func:`admission_refusal` finds nothing: its agent is in :data:`FLOW_ALLOWED_AGENTS`,
 	its owner holds :data:`FLOW_PILOT_ROLE`, and the agent enables no daemon-side tool or sub-agent. Every other session
 	(a System Manager, a Flow User without the pilot role, Guest, Administrator, any other agent) raises
-	:class:`FlowSessionRefused` with a ``flow.session_refused`` audit row (names only). The allowed set starts empty
-	(PR #52 extends it), so until then no session is admitted for anyone.
+	:class:`FlowSessionRefused` with a ``flow.session_refused`` audit row (names only). The allowed set is the one pilot agent (PR #52); the pilot is further pinned by :func:`ai_call_center.flow_pilot.pin_session`.
 
 	Why this is the one place (Frappe v16.65.0): the only code that inserts a Flow Session is ``new_session``
 	(``frappe/flow/lib/session.py:72-83``: ``frappe.get_doc({"doctype": "Flow Session", ...}).insert(ignore_permissions=
