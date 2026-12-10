@@ -6,7 +6,9 @@ The governing procedure is the decommission plan `D-NOD-DECOMMISSION-PLAN.md`, k
 
 ## Entry preconditions (owner decision 17, 2026-12-10)
 
-The whole procedure below starts only when **all three** hold: (1) **Flow has passed replacement acceptance**; (2) **security verification** is complete; (3) the **owner has approved cutover**. A Gate A GO does not satisfy any of them. Until then nothing on the Hub changes, and this PR is not merged.
+The whole procedure below starts only when **all three** hold: (1) **Flow has passed replacement acceptance**; (2) **security verification** is complete; (3) the **owner has approved cutover**. A Gate A GO does not satisfy any of them. Until then nothing on the Hub changes, and this plan is not executed.
+
+Merging this document has no runtime effect; Nod stays in service until these conditions are met.
 
 ## Current posture (read this first)
 
