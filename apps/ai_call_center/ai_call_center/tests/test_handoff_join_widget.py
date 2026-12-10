@@ -36,6 +36,11 @@ EVENT = "acc_call_escalation"
 ENABLED = {handoff.HANDOFF_ENABLED_CONF: 1}
 
 
+def escalation_notices(publish: Any) -> list[Any]:
+	"""The ``acc_call_escalation`` calls only: the ticket and Helpdesk code publishes its own realtime events."""
+	return [call for call in publish.call_args_list if call.args and call.args[0] == EVENT]
+
+
 class EscalationNoticeTests(HandoffTestCase):
 	def escalate_with_summary(self, session: dict[str, str], summary: str, request_type: str) -> str:
 		response = raw_tool(
@@ -108,10 +113,10 @@ class EscalationNoticeTests(HandoffTestCase):
 			patch("frappe.publish_realtime") as off,
 		):
 			self.escalate_with_summary(session, "disabled handoff", "warm_transfer")
-		self.assertEqual(off.call_count, 0)
+		self.assertEqual(escalation_notices(off), [])
 		with patch.dict(frappe.conf, ENABLED), patch("frappe.publish_realtime") as callback:
 			self.escalate_with_summary(session, "a callback, not a transfer", "callback")
-		self.assertEqual(callback.call_count, 0)
+		self.assertEqual(escalation_notices(callback), [])
 
 	def test_the_handoff_flag_is_parsed_strictly_and_fails_closed(self) -> None:
 		session = self.new_session()
@@ -121,7 +126,7 @@ class EscalationNoticeTests(HandoffTestCase):
 				patch("frappe.publish_realtime") as publish,
 			):
 				self.escalate_with_summary(session, f"flag {value!r}", "warm_transfer")
-			self.assertEqual(publish.call_count, 0, f"{value!r} must not enable the notice")
+			self.assertEqual(escalation_notices(publish), [], f"{value!r} must not enable the notice")
 		for value in (True, 1, "1", "true", " TRUE "):
 			with patch.dict(frappe.conf, {handoff.HANDOFF_ENABLED_CONF: value}):
 				self.assertTrue(nod_mcp.flag_enabled(handoff.HANDOFF_ENABLED_CONF), repr(value))
@@ -292,12 +297,12 @@ class JoinViewTests(HandoffTestCase):
 	def test_the_join_view_is_empty_for_a_non_staff_user_and_for_no_pending_call(self) -> None:
 		session = self.new_session()
 		ticket = self.escalate(session)
+		manager = self.residue.user("mgr3", ["System Manager"])  # created before the session user changes
 		frappe.set_user(self.agent.user)
 		view = handoff.join_view(ticket)
 		self.assertIsNotNone(view)
 		self.assertEqual(view["ticket_id"], ticket)
 		self.assertNotIn("handoff_token", view)
-		manager = self.residue.user("mgr3", ["System Manager"])
 		frappe.set_user(manager.user)
 		self.assertIsNone(handoff.join_view(ticket))
 		frappe.set_user(self.agent.user)

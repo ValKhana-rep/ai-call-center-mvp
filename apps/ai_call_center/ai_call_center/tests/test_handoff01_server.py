@@ -949,13 +949,17 @@ class TestSecretsAndStorage(HandoffTestCase):
 		other = self.tickets.agent("agent2")
 		self.emails_before = email_queue_count()  # creating a second agent is not a handoff path
 		first = self.request_grant(ticket)
-		second = self.request_grant(ticket, other)
+		# P2 atomic claim: exactly one staff user holds a call, so the second claim is refused (409) and the
+		# refusal carries no token; the pending list shows only the holder.
+		refused = self.staff(other, {"ticket_id": ticket})
+		self.assertEqual(refused.status, 409, refused.body)
+		self.assertEqual(refused.message["code"], "handoff_claimed")
+		self.assertNotIn("handoff_token", json.dumps(refused.body))
 		response = self.runtime_call("list_pending", None, session=session, http_method="GET")
 		self.assertEqual(response.status, 200, response.body)
 		items = response.message["data"]["items"]
-		self.assertEqual({i["grant_id"] for i in items}, {first["grant_id"], second["grant_id"]})
+		self.assertEqual({i["grant_id"] for i in items}, {first["grant_id"]})
 		for item in items:
 			self.assertEqual(set(item), {"grant_id", "ticket_id", "staff_user", "display_name", "expires_at"})
 		dumped = json.dumps(response.body)
 		self.assertNotIn(first["handoff_token"], dumped)
-		self.assertNotIn(second["handoff_token"], dumped)
