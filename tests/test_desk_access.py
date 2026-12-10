@@ -12,6 +12,7 @@ import importlib.util
 import json
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -44,15 +45,18 @@ def _scrub(name: str) -> str:
     return name.lower().replace(" ", "_")
 
 
-def _json(path: Path) -> object:
+def _json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _workspace(name: str) -> dict:
-    return _json(MODULE_DIR / "workspace" / _scrub(name) / f"{_scrub(name)}.json")
+def _workspace(name: str) -> dict[str, Any]:
+    workspace: dict[str, Any] = _json(
+        MODULE_DIR / "workspace" / _scrub(name) / f"{_scrub(name)}.json"
+    )
+    return workspace
 
 
-def _seed_role_names() -> dict[str, dict]:
+def _seed_role_names() -> dict[str, dict[str, Any]]:
     return {row["name"]: row for row in _json(SEED / "01_role.json")}
 
 
@@ -182,7 +186,7 @@ def test_shipped_dock_lists_exactly_the_three_workspaces() -> None:
     assert len(items) == len(da.WORKSPACE_ROLES)
 
 
-def _hook_value(name: str) -> object:
+def _hook_value(name: str) -> Any:
     tree = ast.parse((PACKAGE / "hooks.py").read_text(encoding="utf-8"))
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(

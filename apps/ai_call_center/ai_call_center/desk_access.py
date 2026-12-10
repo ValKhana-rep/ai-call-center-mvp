@@ -16,7 +16,8 @@ Rules:
 * managers see ``ACC Management`` (Insights);
 * ``ACC Flow Pilot`` is the pilot gate for ``ACC Flow``;
 * AI principals see nothing. The AI roles are checked first, so a staff role that is added to an AI principal by
-  mistake does not open the desktop.
+  mistake does not show the apps-screen tile. Frappe's Workspace ``roles`` table is allow-any-of and cannot deny, so
+  the workspaces themselves rely on the seed keeping AI principals off staff roles (root-tested).
 
 Nothing here loosens the trusted boundary, protected DocTypes, approvals, audit rows, LEAK-01 masking or the Nod
 MCP gate. It only decides which existing pages a person's desktop offers.

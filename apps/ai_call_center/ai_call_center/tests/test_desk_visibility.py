@@ -102,7 +102,19 @@ class TestStaffSeesCallCenter(DeskVisibilityCase):
 
 
 class TestAIPrincipalsSeeNothing(DeskVisibilityCase):
-	def test_ai_principals_see_no_tile_and_no_workspace_even_with_a_staff_role(self) -> None:
+	def test_ai_principals_with_only_ai_roles_see_nothing(self) -> None:
+		for role in sorted(da.AI_PRINCIPAL_ROLES):
+			with self.subTest(role=role):
+				self.as_user(self.user([role]))
+				self.assertEqual(self.tile(), [])
+				self.assertEqual(self.workspaces(), set())
+				self.assertEqual(self.rail(), set())
+
+	def test_apps_tile_stays_hidden_when_a_staff_role_is_added_to_an_ai_principal_by_mistake(self) -> None:
+		# Frappe's Workspace `roles` table is allow-any-of: it cannot express "deny AI roles", so the
+		# workspaces themselves open for a staff role held by mistake. The apps-screen tile is the part
+		# this change gates (AI roles are checked first), and the seed keeps AI principals off staff
+		# roles (root test `test_seeded_ai_principals_hold_no_staff_role`).
 		for roles in (
 			["AI Receptionist", da.STAFF_ROLE],
 			["AI Trusted Runtime", da.MANAGER_ROLE, da.FLOW_PILOT_ROLE],
@@ -111,8 +123,7 @@ class TestAIPrincipalsSeeNothing(DeskVisibilityCase):
 			with self.subTest(roles=roles):
 				self.as_user(self.user(roles))
 				self.assertEqual(self.tile(), [])
-				self.assertEqual(self.workspaces(), set())
-				self.assertEqual(self.rail(), set())
+				self.assertFalse(da.has_call_center_access(frappe.session.user))
 
 
 class TestShippedRecords(DeskVisibilityCase):
