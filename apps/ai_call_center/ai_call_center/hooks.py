@@ -370,6 +370,8 @@ doc_events = {
 		# `validate` doc-event hook runs (controller first, then hooks), so holders are captured here.
 		"before_validate": "ai_call_center.staff_sessions.on_role_change",
 		"on_update": "ai_call_center.staff_sessions.on_role_change",
+		# Rename/merge rewrite Has Role by raw SQL and skip the User guards: refuse protected ACC roles.
+		"before_rename": "ai_call_center.role_guard.before_role_rename",
 	},
 	"User Type": {
 		"on_update": "ai_call_center.staff_sessions.on_user_type_change",

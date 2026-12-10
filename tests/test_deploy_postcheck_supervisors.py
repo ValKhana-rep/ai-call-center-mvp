@@ -255,3 +255,42 @@ def test_runtime_checks_records_delivery_state_for_both_zero_and_one(
     assert len(delivery_checks) == 1
     assert delivery_checks[0]["ok"] is expected_ok
     assert delivery_checks[0]["detail"] == f"enabled={delivery_enabled}"
+
+
+@pytest.mark.parametrize(
+    ("state_extra", "expected_ok", "expected_detail"),
+    [
+        ({}, True, "server_script_enabled truthy=False"),  # key absent from the site config
+        ({"server_script_enabled": False}, True, "server_script_enabled truthy=False"),
+        ({"server_script_enabled": True}, False, "server_script_enabled truthy=True"),
+    ],
+)
+def test_runtime_checks_requires_server_script_off(
+    monkeypatch: pytest.MonkeyPatch,
+    state_extra: dict[str, object],
+    expected_ok: bool,
+    expected_detail: str,
+) -> None:
+    pc = _load_postcheck(monkeypatch, _clean_site())
+    pc.runtime_checks(
+        {
+            "time_zone": pc.EXPECT_TZ,
+            "pause_scheduler": False,
+            "mute_emails": 1,
+            "outgoing_email_accounts": [],
+            "allow_tests": False,
+            "developer_mode": False,
+            "delivery_enabled": 0,
+            "demo_user_present": True,
+            **state_extra,
+        }
+    )
+    checks = [c for c in pc.CHECKS if c["check"] == "server_script_enabled is absent or off"]
+    assert len(checks) == 1
+    assert checks[0]["ok"] is expected_ok
+    assert checks[0]["detail"] == expected_detail
+
+
+def test_state_collector_reads_server_script_key_as_a_flag() -> None:
+    source = POSTCHECK.read_text(encoding="utf-8")
+    assert '"server_script_enabled": flag(conf.get("server_script_enabled"))' in source
