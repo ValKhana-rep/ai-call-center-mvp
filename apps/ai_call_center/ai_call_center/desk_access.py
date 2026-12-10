@@ -15,9 +15,14 @@ Rules:
 * staff (``Agent``) and managers (``Agent Manager``) see ``ACC Call Center``;
 * managers see ``ACC Management`` (Insights);
 * ``ACC Flow Pilot`` is the pilot gate for ``ACC Flow``;
-* AI principals see nothing. The AI roles are checked first, so a staff role that is added to an AI principal by
-  mistake does not show the apps-screen tile. Frappe's Workspace ``roles`` table is allow-any-of and cannot deny, so
-  the workspaces themselves rely on the seed keeping AI principals off staff roles (root-tested).
+* AI principals see nothing, with a real deny at two levels. The pure table checks the AI roles first, and the
+  apps-screen tile (``has_call_center_access``) follows it. Frappe's Workspace ``roles`` table is allow-any-of and
+  cannot deny, so the workspaces and the Dock rows are denied through the one native lever that can: Frappe's
+  ``Workspace.is_permitted`` returns False when the Workspace's module is in the user's ``block_modules``. A User
+  ``validate`` hook (``block_acc_module_for_ai_principals``) adds the ``AI Call Center`` module to every user that
+  holds an AI principal role, whatever staff role is added later, and a patch does the same for existing users.
+  The AI roles are the boundary's own (``boundary.AI_ROLES``) plus the two Nod principal roles; the root test and
+  the Frappe test assert the pure table matches.
 
 Nothing here loosens the trusted boundary, protected DocTypes, approvals, audit rows, LEAK-01 masking or the Nod
 MCP gate. It only decides which existing pages a person's desktop offers.
@@ -26,6 +31,7 @@ MCP gate. It only decides which existing pages a person's desktop offers.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Any
 
 APP_NAME = "ai_call_center"
 
@@ -43,6 +49,9 @@ AI_PRINCIPAL_ROLES = frozenset(
 		"AI Operations Manager",
 	}
 )
+
+ACC_MODULE = "AI Call Center"
+NOD_PRINCIPAL_ROLES = frozenset({"AI Team Supervisor", "AI Operations Manager"})
 
 CALL_CENTER_WORKSPACE = "ACC Call Center"
 MANAGEMENT_WORKSPACE = "ACC Management"
@@ -77,3 +86,21 @@ def has_call_center_access(user: str | None = None) -> bool:
 	import frappe
 
 	return apps_screen_visible(frappe.get_roles(user))
+
+
+def ai_principal_roles() -> frozenset[str]:
+	"""The roles that make a user an AI principal: the boundary's AI roles plus the Nod principal roles."""
+	from ai_call_center.boundary import AI_ROLES
+
+	return frozenset(AI_ROLES) | NOD_PRINCIPAL_ROLES
+
+
+def block_acc_module_for_ai_principals(doc: Any, method: str | None = None) -> None:
+	"""User ``validate`` hook: an AI principal gets the ACC module in ``block_modules``, so Frappe hides the ACC
+	Workspaces and Dock rows from it even when a staff role is also held. Adds only; ``Administrator`` is skipped."""
+	if doc.name == "Administrator":
+		return
+	if not {row.role for row in doc.get("roles") or []} & ai_principal_roles():
+		return
+	if ACC_MODULE not in {row.module for row in doc.get("block_modules") or []}:
+		doc.append("block_modules", {"module": ACC_MODULE})
