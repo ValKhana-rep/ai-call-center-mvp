@@ -42,7 +42,16 @@ from frappe.sessions import get_expired_threshold
 from frappe.utils import add_to_date, get_datetime, now_datetime, nowdate
 from frappe.utils.password import get_decrypted_password
 
-from ai_call_center import boundary, call_redaction, flow_guard, journal, nod_access, nod_mcp, staff_sessions, ticket_guard
+from ai_call_center import (
+	boundary,
+	call_redaction,
+	flow_guard,
+	journal,
+	nod_access,
+	nod_mcp,
+	staff_sessions,
+	ticket_guard,
+)
 from ai_call_center.approval_drain import (
 	APPROVED_STATUS,
 	DRAIN_REASON,
