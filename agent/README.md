@@ -536,13 +536,19 @@ call on that one port (see below).
   `HANDOFF_STAFF_ORIGIN=http://127.0.0.1:5173` (the origin that serves `staff.html`, exactly; never
   `*`). `HANDOFF_ENDPOINT_HOST` defaults to `127.0.0.1`; a wildcard address is refused.
   **Multiple concurrent calls:** the worker runs one listener on this one port for all calls; each call
-  registers with it, and the staff page needs no port or room knowledge. A grant reaches only the call
-  whose AI session it belongs to (the server validates it per session), and that call alone mints the
-  room token for its own room. With the endpoint enabled `agent.main` selects the thread job executor so
-  every call lives in the one process that holds the registry. Several worker processes are not
-  supported and refused loudly: a worker started with the endpoint enabled while another process
-  holds the port exits at startup with a clear error (`HandoffPortInUse`), so calls never run silently
-  without browser handoff. Run exactly one worker process per handoff port.
+  registers with it, and the staff page needs no port or room knowledge. The page posts the grant
+  token and, as an optional routing hint, the `ticket_id` its grant was issued for (the page already
+  has it from `handoff.request_grant`); the request goes only to the call that escalated that ticket,
+  so the server validates it once, in the owning call's session. A request without `ticket_id` is
+  offered to at most 3 waiting calls. A grant reaches only the call whose AI session it belongs to
+  (the server validates it per session), and that call alone mints the room token for its own room.
+  With the endpoint enabled `agent.main` selects the thread job executor so every call lives in the
+  one process that holds the registry. **All concurrent calls share that one process, so a crash or
+  out-of-memory error of the worker ends every call at once.** Several worker processes are not
+  supported and refused loudly: a worker started with the endpoint enabled binds and holds the port
+  from startup (also while no call is active); a second worker that finds it held exits at startup
+  with a clear error (`HandoffPortInUse`), so calls never run silently without browser handoff. Run
+  exactly one worker process per handoff port.
 
 **Staff steps** (call in progress; the caller asked for a person, e.g. "I'd like to speak to a
 person", so the model used `escalate`):

@@ -66,7 +66,7 @@ from receptionist.handoff_endpoint import (
     HandoffPortInUse,
     HandoffRegistration,
     acquire_handoff_endpoint,
-    ensure_port_free,
+    hold_handoff_port,
 )
 from receptionist.log_redaction import install_log_redaction
 from receptionist.session_policy import (
@@ -613,10 +613,13 @@ async def receptionist_session(ctx: JobContext) -> None:
     session.on("close", on_voice_closed)
 
     closing = CloseWatch()
+    shutting_down = False  # set when the call is ending: nothing may register after it
 
     async def shutdown() -> None:
         # Shutdown callbacks run concurrently: end the session before closing the clients. After
         # a completed handoff the runtime is already closed and this changes nothing.
+        nonlocal shutting_down
+        shutting_down = True
         try:
             usage.emit(session.usage)  # one secret-free usage line per call (INF-01)
         except Exception as exc:  # measurement never blocks the call log or end_session
@@ -712,7 +715,9 @@ async def receptionist_session(ctx: JobContext) -> None:
         )
         handoff.attach(ctx.room)
         # One listener per worker process serves every call; this call only registers with it.
-        endpoint = await acquire_handoff_endpoint(handoff, settings.handoff)
+        endpoint = await acquire_handoff_endpoint(
+            handoff, settings.handoff, closed=lambda: shutting_down
+        )
         if endpoint is None:
             logger.warning("handoff endpoint not available; the call continues without it")
 
@@ -727,15 +732,16 @@ def select_job_executor(env: Mapping[str, str]) -> None:
 
 
 def check_handoff_port(env: Mapping[str, str]) -> None:
-    """With the endpoint enabled, refuse to start a worker whose handoff port another process
-    already holds (raises :class:`HandoffPortInUse`); never a worker that silently has no handoff.
-    An invalid handoff configuration is reported by the first call as before."""
+    """With the endpoint enabled, bind and hold the handoff port for the life of this worker, and
+    refuse to start when another process already holds it (raises :class:`HandoffPortInUse`);
+    never a worker that silently has no handoff. An invalid handoff configuration is reported by
+    the first call as before."""
     try:
         settings = load_handoff_settings(env)
     except ConfigError:
         return
     if settings is not None:
-        ensure_port_free(settings)
+        hold_handoff_port(settings)
 
 
 def main() -> None:
