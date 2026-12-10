@@ -42,7 +42,7 @@ from frappe.sessions import get_expired_threshold
 from frappe.utils import add_to_date, get_datetime, now_datetime, nowdate
 from frappe.utils.password import get_decrypted_password
 
-from ai_call_center import boundary, call_redaction, journal, nod_access, ticket_guard
+from ai_call_center import boundary, call_redaction, flow_guard, journal, nod_access, nod_mcp, ticket_guard
 from ai_call_center.boundary import (
 	Conflict,
 	Forbidden,
@@ -750,6 +750,7 @@ def request_action(
 
 
 def approve_action(*, proposal_id: str, approve: bool) -> Outcome:
+	flow_guard.refuse_flow_origin()  # I2 / R4 C3: approval is a native Desk decision, never an agent's (before any read)
 	sid = require_interactive_session()
 	user = frappe.session.user
 	refuse_machine_principal(user)
@@ -823,7 +824,22 @@ def approve_action(*, proposal_id: str, approve: bool) -> Outcome:
 # --- execute_action ---------------------------------------------------------------------------------------
 
 
+class ExecuteDisabled(Forbidden):
+	"""Execution is off by owner policy (G-13 not run; D4). Refused for every caller, with the code the MCP gate uses."""
+
+	code = nod_mcp.EXECUTE_DISABLED
+
+
+def execute_switch_on() -> bool:
+	"""The execute switch (I2 / R4 C2): the same site flag the MCP gate reads (``nod_mcp.EXECUTE_FLAG``), strict."""
+	return nod_mcp.execute_over_mcp_allowed()
+
+
 def execute_action(*, proposal_id: str, approval_id: str) -> Outcome:
+	flow_guard.refuse_flow_origin()  # I2 / R4 C3: an agent never executes (before any read or lock)
+	# I2 / R4 C2: the switch is enforced here, not only in the MCP gate (nod_mcp._authorize_call)
+	if not execute_switch_on():
+		raise ExecuteDisabled(nod_mcp.EXECUTE_DISABLED)
 	user = frappe.session.user
 	request = getattr(frappe.local, "request", None)
 	if request is not None and "approval_id" in (getattr(request, "args", None) or {}):

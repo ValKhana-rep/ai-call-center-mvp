@@ -682,9 +682,10 @@ def enforce() -> None:
 	req = current_request()
 	if _has_request():
 		decline_non_app_request(req)  # before every early return below
-		from ai_call_center import nod_mcp
+		from ai_call_center import flow_guard, nod_mcp
 
 		nod_mcp.gate()  # Nod MCP allowlist (council 2026-12-07): before the early return below
+		flow_guard.gate()  # I2 / R4 C1: Frappe Flow tool callbacks by Nod roles (no-op for every other request)
 	if req is None:
 		return
 	if req.route == "mcp":

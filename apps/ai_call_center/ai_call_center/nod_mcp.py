@@ -394,30 +394,32 @@ def _server_script_names() -> frozenset[str]:
 	return frozenset(v2.get_server_script_map().get("_api", {}))
 
 
-def _validate_report(args: dict[str, Any]) -> str:
-	"""Validate a report run's arguments; returns the report name. Refuses anything outside the allowlist."""
+def report_refusal(args: dict[str, Any]) -> dict[str, Any] | None:
+	"""The refusal for a report run's arguments, or None when they pass. Pure (no framing, no audit): shared by the
+	MCP gate (:func:`_validate_report`) and the Flow-origin gate (:mod:`ai_call_center.flow_guard`). A refusal is a
+	dict of ``reason``, ``code``, ``status`` and, when the report is allowlisted, ``report``."""
 	if set(args) - REPORT_ARGUMENTS:
-		_refuse_call("report_argument_not_allowed", code="invalid_request", status=400, target=QUERY_REPORT)
+		return {"reason": "report_argument_not_allowed", "code": "invalid_request", "status": 400}
 	report = args.get("report_name")
 	if not isinstance(report, str) or report not in REPORT_FILTERS:
-		_refuse_call("report_not_allowed", target=QUERY_REPORT)
+		return {"reason": "report_not_allowed", "code": "policy_refused", "status": 403}
 	filters = args.get("filters", {})
 	if not isinstance(filters, dict):
-		_refuse_call(
-			"report_filter_invalid", code="invalid_request", status=400, target=QUERY_REPORT, report=report
-		)
+		return {"reason": "report_filter_invalid", "code": "invalid_request", "status": 400, "report": report}
 	if set(filters) - REPORT_FILTERS[report]:
-		_refuse_call("report_filter_not_allowed", target=QUERY_REPORT, report=report)
+		return {"reason": "report_filter_not_allowed", "code": "policy_refused", "status": 403, "report": report}
 	for value in filters.values():
 		if value is not None and not isinstance(value, str | int | float | bool):
-			_refuse_call(
-				"report_filter_value_type",
-				code="invalid_request",
-				status=400,
-				target=QUERY_REPORT,
-				report=report,
-			)
-	return report
+			return {"reason": "report_filter_value_type", "code": "invalid_request", "status": 400, "report": report}
+	return None
+
+
+def _validate_report(args: dict[str, Any]) -> str:
+	"""Validate a report run's arguments; returns the report name. Refuses anything outside the allowlist."""
+	refusal = report_refusal(args)
+	if refusal is not None:
+		_refuse_call(refusal.pop("reason"), target=QUERY_REPORT, **refusal)
+	return args["report_name"]
 
 
 # --- the gate ------------------------------------------------------------------------------------
