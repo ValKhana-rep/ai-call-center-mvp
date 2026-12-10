@@ -72,8 +72,10 @@ class ApprovalDrainSiteTests(ManagementTestCase):
 		self.assertEqual(frappe.db.get_value(PROPOSAL, proposed["proposal"], "status"), "proposed")
 
 	def test_drain_is_idempotent(self) -> None:
-		self.approved()
-		management.drain_outstanding_approvals()
+		s = self.approved()
+		# The web server committed the approval after this connection's snapshot began. The first run must still see it
+		# (the drain commits before reading), so the second run proves idempotency instead of passing vacuously.
+		self.assertIn(s["proposal"], management.drain_outstanding_approvals())
 		self.assertEqual(management.drain_outstanding_approvals(), [])
 
 	def test_drained_approval_writes_one_audit_row_per_proposal(self) -> None:

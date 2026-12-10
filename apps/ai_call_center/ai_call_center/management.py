@@ -1170,18 +1170,21 @@ def drain_outstanding_approvals() -> list[str]:
 	Runs against the pre-migrate schema: ``AI Action Log`` is written with the new code's meta, which is safe only
 	while that doctype is unchanged since the old release; a future column addition would make every drain row fail
 	into the fail-closed path (logged, row stays ``approved``)."""
+	# Commit once, never roll back the whole transaction, and do it BEFORE the candidate read. Frappe runs
+	# before_migrate inside ``@atomic pre_schema_updates``, after ``sync_module_defs`` has inserted Module Def rows (and
+	# others) it has not committed yet; a full ROLLBACK here would discard them and abort the migrate. ``@atomic``
+	# commits that work anyway, so committing it first changes nothing. The commit also ends the REPEATABLE READ
+	# snapshot the pre-schema work opened: without it the candidate read sees only approvals committed before that
+	# snapshot and misses one a live web worker committed since (it would survive the drain until a second run). After
+	# this the per-row rollbacks can only undo that row's own uncommitted writes (one failing proposal never undoes
+	# another's expiry).
+	frappe.db.commit()
 	if not frappe.db.exists("DocType", PROPOSAL):
 		return []
 	candidates = drainable_approvals(
 		frappe.get_all(PROPOSAL, filters={"status": APPROVED_STATUS}, fields=["name", "status"])
 	)
 	drained: list[str] = []
-	# Commit once, never roll back the whole transaction. Frappe runs before_migrate inside ``@atomic pre_schema_updates``,
-	# after ``sync_module_defs`` has inserted Module Def rows (and others) it has not committed yet; a full ROLLBACK here
-	# would discard them and abort the migrate. ``@atomic`` commits that work anyway, so committing it first changes
-	# nothing; after this the per-row rollbacks below can only undo this row's own uncommitted writes (one failing
-	# proposal never undoes another's expiry).
-	frappe.db.commit()
 	for name in candidates:
 		try:
 			row = _lock_proposal(name)
