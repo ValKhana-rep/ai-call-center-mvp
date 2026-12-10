@@ -131,17 +131,10 @@ override_whitelisted_methods = {
 	"crm.integrations.api.get_contact_lead_or_deal_from_number": (
 		"ai_call_center.upstream_guard.crm_get_contact_lead_or_deal_from_number"
 	),
-	"crm.integrations.twilio.api.get_contact_by_phone_number": (
-		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
-	),
-	"crm.integrations.exotel.handler.get_contact_by_phone_number": (
-		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
-	),
+	# CRM 16.8 no longer re-exports the whitelisted lookups from crm.integrations.twilio.api, crm.integrations.exotel.handler
+	# or crm.api.whatsapp (they import the non-whitelisted find_* variants), so only the CRM Call Log alias remains.
 	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_contact_by_phone_number": (
 		"ai_call_center.upstream_guard.crm_get_contact_by_phone_number"
-	),
-	"crm.api.whatsapp.get_contact_lead_or_deal_from_number": (
-		"ai_call_center.upstream_guard.crm_get_contact_lead_or_deal_from_number"
 	),
 	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log": "ai_call_center.upstream_guard.crm_get_call_log",
 	"frappe.desk.doctype.sidebar.sidebar.reset_app_sidebar": "ai_call_center.upstream_guard.reset_app_sidebar",

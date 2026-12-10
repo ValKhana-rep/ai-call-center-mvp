@@ -980,13 +980,20 @@ class UpstreamX11bGuardTest(BoundaryTestCase):
 
 
 CRM_PHONE = "crm.integrations.api.get_contact_by_phone_number"
-CRM_PHONE_ALIASES = (
+CRM_PHONE_ALIASES = ("crm.fcrm.doctype.crm_call_log.crm_call_log.get_contact_by_phone_number",)
+CRM_LEAD_OR_DEAL = "crm.integrations.api.get_contact_lead_or_deal_from_number"
+CRM_LEAD_OR_DEAL_ALIASES: tuple[str, ...] = ()
+# CRM 16.8 stopped re-exporting the whitelisted lookups from these modules (they import the server-side find_*
+# variants instead). Before 16.8 each name was a second route to the same native, so each was overridden.
+CRM_REMOVED_PHONE_ALIASES = (
 	"crm.integrations.twilio.api.get_contact_by_phone_number",
 	"crm.integrations.exotel.handler.get_contact_by_phone_number",
-	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_contact_by_phone_number",
+	"crm.api.whatsapp.get_contact_lead_or_deal_from_number",
 )
-CRM_LEAD_OR_DEAL = "crm.integrations.api.get_contact_lead_or_deal_from_number"
-CRM_LEAD_OR_DEAL_ALIASES = ("crm.api.whatsapp.get_contact_lead_or_deal_from_number",)
+CRM_SERVER_SIDE_LOOKUPS = (
+	"crm.integrations.api.find_contact_by_phone_number",
+	"crm.integrations.api.find_contact_lead_or_deal_from_number",
+)
 CRM_CALL_LOG_V2_ROUTE = "/api/v2/method/CRM%20Call%20Log/get_contact_by_phone_number"
 RESET_SIDEBAR = "frappe.desk.doctype.sidebar.sidebar.reset_app_sidebar"
 SIDEBAR_UNMARK = "frappe.desk.doctype.sidebar.sidebar.unmark_as_standard"
@@ -1056,6 +1063,29 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 					dotted = f"{mod_name}.{attr}"
 					self.assertIn(dotted, hooks.override_whitelisted_methods, dotted)
 					self.assertEqual(str(frappe.override_whitelisted_method(dotted)), entry[1], dotted)
+
+	def test_crm_16_8_phone_lookup_names_are_gone_and_find_variants_are_not_whitelisted(self) -> None:
+		"""CRM 16.8 moved the Twilio, Exotel and WhatsApp modules to the server-side ``find_*`` lookups, which return
+		records whatever the session user can read and so must never be reachable over HTTP. The old names must not
+		resolve at all (there is no route to guard, so no override is kept), and a ``find_*`` variant must be neither
+		whitelisted nor overridden. If a later pin brings an alias back, the B2 test above fails for the missing
+		override; if it whitelists a ``find_*`` variant, this test fails."""
+		for dotted in CRM_REMOVED_PHONE_ALIASES:
+			module, name = dotted.rsplit(".", 1)
+			self.assertFalse(hasattr(importlib.import_module(module), name), dotted)
+			self.assertNotIn(dotted, hooks.override_whitelisted_methods, dotted)
+			self.assertNotIn(dotted, upstream_guard.GUARDED_UPSTREAM_CALLS, dotted)
+		for dotted in CRM_SERVER_SIDE_LOOKUPS:
+			self.assertNotIn(native_function(dotted), frappe.whitelisted, dotted)
+			self.assertNotIn(dotted, hooks.override_whitelisted_methods, dotted)
+		# The whitelisted lookups and the CRM Call Log alias stay guarded.
+		for dotted in (CRM_PHONE, *CRM_PHONE_ALIASES, CRM_LEAD_OR_DEAL):
+			self.assertIn(dotted, upstream_guard.GUARDED_UPSTREAM_CALLS, dotted)
+			self.assertEqual(
+				str(frappe.override_whitelisted_method(dotted)),
+				upstream_guard.GUARDED_UPSTREAM_CALLS[dotted],
+				dotted,
+			)
 
 	def test_crm_phone_lookups_refuse_roles_outside_sales_and_run_no_native(self) -> None:
 		principals = (

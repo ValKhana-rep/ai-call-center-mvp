@@ -621,14 +621,12 @@ GUARDED_UPSTREAM_CALLS = {
 	f"{CRM_INTEGRATIONS_API}.get_contact_lead_or_deal_from_number": (
 		f"{OWNER}.crm_get_contact_lead_or_deal_from_number"
 	),
-	# Re-export aliases of the CRM phone lookups above (B2: override_whitelisted_methods matches exact dotted names).
-	"crm.integrations.twilio.api.get_contact_by_phone_number": f"{OWNER}.crm_get_contact_by_phone_number",
-	"crm.integrations.exotel.handler.get_contact_by_phone_number": f"{OWNER}.crm_get_contact_by_phone_number",
+	# Re-export alias of the CRM phone lookup above (B2: override_whitelisted_methods matches exact dotted names). CRM
+	# 16.8 no longer re-exports the whitelisted lookups from crm.integrations.twilio.api, crm.integrations.exotel.handler
+	# or crm.api.whatsapp: those import the non-whitelisted server-side find_* variants, so there is no attribute to
+	# override there (test_crm_16_8_phone_lookup_names_are_gone_and_find_variants_are_not_whitelisted pins that).
 	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_contact_by_phone_number": (
 		f"{OWNER}.crm_get_contact_by_phone_number"
-	),
-	"crm.api.whatsapp.get_contact_lead_or_deal_from_number": (
-		f"{OWNER}.crm_get_contact_lead_or_deal_from_number"
 	),
 	"crm.fcrm.doctype.crm_call_log.crm_call_log.get_call_log": f"{OWNER}.crm_get_call_log",
 	f"{FRAPPE_SIDEBAR}.reset_app_sidebar": f"{OWNER}.reset_app_sidebar",
