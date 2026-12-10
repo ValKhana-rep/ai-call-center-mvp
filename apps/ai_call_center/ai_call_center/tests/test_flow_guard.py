@@ -123,6 +123,13 @@ def mask_available(test: Any) -> None:
 	test.addCleanup(patcher.stop)
 
 
+def pilot_allowed(test: Any, agents: tuple[str, ...] = (AGENT,)) -> None:
+	"""Simulate PR #52 adding the pilot agent to ``flow_guard.FLOW_ALLOWED_AGENTS`` (empty in PR #45), restored after."""
+	patcher = patch.object(flow_guard, "FLOW_ALLOWED_AGENTS", frozenset(agents))
+	patcher.start()
+	test.addCleanup(patcher.stop)
+
+
 class _Audited(BoundaryTestCase):
 	"""Audit writes are captured instead of written, so refusals can be asserted without a committed row."""
 
@@ -693,9 +700,14 @@ class TestC1GateOnTheCallback(_Audited):
 		session = patch.object(flow_guard, "_session", return_value=(OWNER, "Manual", AGENT))
 		self.session = session.start()
 		self.addCleanup(session.stop)
-		roles = patch.object(frappe, "get_roles", return_value=[SUPERVISOR])
+		roles = patch.object(frappe, "get_roles", return_value=[MANAGER])
 		roles.start()
 		self.addCleanup(roles.stop)
+		# PR #45 review R3: a session is served only when it would be admitted (pilot agent + pilot role)
+		pilot_allowed(self)
+		violations = patch.object(flow_guard, "_agent_violations", return_value=[])
+		violations.start()
+		self.addCleanup(violations.stop)
 		tools = patch.object(flow_guard, "_agent_tool_rows", return_value=GENUINE_TOOLS)
 		self.tools = tools.start()
 		self.addCleanup(tools.stop)
@@ -739,7 +751,7 @@ class TestC1GateOnTheCallback(_Audited):
 		"""PR #45 review R1 (Sol 2, Opus N1): the assistant is reports-only. Both targets were advertised, and neither
 		could run through ``call_api``; now both are refused at the gate, for every ACC role."""
 		for method in (TICKET_DETAIL, REQUEST_ACTION):
-			for roles in ([SUPERVISOR], [MANAGER], [SUPERVISOR, MANAGER]):
+			for roles in ([MANAGER], [SUPERVISOR, MANAGER]):
 				with (
 					self.subTest(method=method, roles=roles),
 					patch.object(frappe, "get_roles", return_value=roles),
@@ -837,10 +849,23 @@ class TestC1GateOnTheCallback(_Audited):
 		self.callback("execute", {"code": "x"})
 		self.log_action.assert_not_called()
 
-	def test_a_non_acc_owner_is_not_gated(self) -> None:
-		with patch.object(frappe, "get_roles", return_value=["System Manager"]):
-			self.callback("execute", {"code": "x"})
-		self.log_action.assert_not_called()
+	def test_a_non_pilot_owner_is_refused_at_the_gate_too(self) -> None:
+		"""PR #45 review R3 (owner directive 2026-12-10): an owner without the pilot role is no longer left to Frappe's
+		permissions. A System Manager and a Flow User are refused whatever tool they call."""
+		for roles in (["System Manager"], ["System Manager", "Flow User"], ["Flow User"], [SUPERVISOR], []):
+			for tool, args in (("execute", {"code": "x"}), ("run_report", {"report_name": "AI Team Queue"})):
+				with (
+					self.subTest(roles=roles, tool=tool),
+					patch.object(frappe, "get_roles", return_value=roles),
+				):
+					self.log_action.reset_mock()
+					with self.assertRaises(flow_guard.FlowToolRefused) as caught:
+						self.callback(tool, args)
+					self.assertEqual(caught.exception.reason, "flow_session_not_admitted")
+					kwargs = self.log_action.call_args.kwargs
+					self.assertEqual(kwargs["action"], "flow.tool_refused")
+					self.assertEqual(kwargs["actor"], OWNER)
+					self.assertEqual(kwargs["details"]["refusal"], "flow_session_not_admitted")
 
 	def test_a_flow_trigger_run_is_refused_whatever_the_owner_holds(self) -> None:
 		"""C13 at run time: Flow Triggers are not used while ACC is installed, with or without ACC roles."""
@@ -947,9 +972,14 @@ class TestCallbackRouteAndAuthentication(_Audited):
 		session = patch.object(flow_guard, "_session", return_value=(OWNER, "Manual", AGENT))
 		self.session = session.start()
 		self.addCleanup(session.stop)
-		roles = patch.object(frappe, "get_roles", return_value=[SUPERVISOR])
+		roles = patch.object(frappe, "get_roles", return_value=[MANAGER])
 		roles.start()
 		self.addCleanup(roles.stop)
+		# PR #45 review R3: a session is served only when it would be admitted (pilot agent + pilot role)
+		pilot_allowed(self)
+		violations = patch.object(flow_guard, "_agent_violations", return_value=[])
+		violations.start()
+		self.addCleanup(violations.stop)
 
 	FORM: ClassVar[dict[str, Any]] = {
 		"callback_type": "tool",
@@ -1299,6 +1329,11 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 					"role_profiles_with_flow_user",
 					"flow_agents_with_daemon_tools",
 					"flow_sessions_on_noncompliant_agents",
+					"flow_sessions_not_admitted",
+					"flow_agents_outside_allowed_set",
+					"flow_user_holders_without_pilot_role",
+					"flow_model_configuration",
+					"flow_knowledge_sources",
 					"flow_tools_shadowing_builtins",
 				},
 			)
@@ -1313,6 +1348,10 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				return ["TRG-B", "TRG-A"]
 			if doctype == "Flow Agent":
 				return ["Guest Helper"]
+			if doctype == "Has Role" and filters and filters.get("role") == flow_guard.FLOW_PILOT_ROLE:
+				return ["a@example.test"]
+			if doctype == "Flow Knowledge Source":
+				return ["KS-2", "KS-1"]
 			if doctype == "Has Role" and filters and filters.get("parenttype") == "User":
 				return ["b@example.test", "a@example.test", "a@example.test"]
 			if doctype == "Has Role":
@@ -1332,6 +1371,13 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				"_acc_sessions_on_noncompliant_agents",
 				return_value=["a@example.test on Assistant"],
 			),
+			patch.object(flow_guard, "_sessions_not_admitted", return_value=["b@example.test on Assistant"]),
+			patch.object(flow_guard, "_agents_outside_allowed_set", return_value=["Assistant"]),
+			patch.object(
+				flow_guard,
+				"_unapproved_model_configuration",
+				return_value=["Flow Settings.small_model: helper"],
+			),
 			patch.object(frappe, "log_error") as log_error,
 		):
 			findings = flow_guard.assert_flow_controls()
@@ -1344,6 +1390,11 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				"role_profiles_with_flow_user": ["AI Supervisor"],
 				"flow_agents_with_daemon_tools": ["Assistant"],
 				"flow_sessions_on_noncompliant_agents": ["a@example.test on Assistant"],
+				"flow_sessions_not_admitted": ["b@example.test on Assistant"],
+				"flow_agents_outside_allowed_set": ["Assistant"],
+				"flow_user_holders_without_pilot_role": ["b@example.test"],
+				"flow_model_configuration": ["Flow Settings.small_model: helper"],
+				"flow_knowledge_sources": ["KS-1", "KS-2"],
 				"flow_tools_shadowing_builtins": ["run_report"],
 			},
 		)
@@ -1356,11 +1407,17 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 		self.assertIn("flow_agents_with_daemon_tools: Assistant", message)
 		self.assertIn("flow_sessions_on_noncompliant_agents: a@example.test on Assistant", message)
 		self.assertIn("flow_tools_shadowing_builtins: run_report", message)
+		self.assertIn("flow_sessions_not_admitted: b@example.test on Assistant", message)
+		self.assertIn("flow_agents_outside_allowed_set: Assistant", message)
+		self.assertIn("flow_user_holders_without_pilot_role: b@example.test", message)
+		self.assertIn("flow_model_configuration: Flow Settings.small_model: helper", message)
+		self.assertIn("flow_knowledge_sources: KS-1, KS-2", message)
 
 	def test_the_site_check_logs_nothing_when_flow_is_present_and_clean(self) -> None:
 		with (
 			patch.object(frappe.db, "exists", return_value=True),
 			patch.object(frappe, "get_all", return_value=[]),
+			patch.object(frappe.db, "get_single_value", return_value=None),
 			patch.object(frappe, "log_error") as log_error,
 		):
 			findings = flow_guard.assert_flow_controls()
@@ -1381,6 +1438,10 @@ class TestDaemonSideToolControls(_Audited):
 		"frappe/run_report": "Imported",
 		"frappe/call_api": "Imported",
 	}
+
+	def setUp(self) -> None:
+		super().setUp()
+		pilot_allowed(self)  # PR #45 review R3: admission needs the agent in the allowed set
 
 	def test_the_daemon_builtins_are_flows_server_tool_slugs(self) -> None:
 		"""Pinned to Frappe v16.65.0 ``SERVER_TOOL_SLUGS`` (builtins.py:36)."""
@@ -1518,7 +1579,7 @@ class TestDaemonSideToolControls(_Audited):
 
 	def test_an_acc_principal_cannot_start_a_session_on_an_agent_with_web_fetch(self) -> None:
 		with self.assertRaises(flow_guard.FlowSessionRefused) as caught:
-			self.admit(self.session(OWNER), [SUPERVISOR], {self.WEB: "Imported"}, [])
+			self.admit(self.session(OWNER), [MANAGER], {self.WEB: "Imported"}, [])
 		self.assertEqual(caught.exception.reason, "flow_agent_scope_refused")
 		kwargs = self.log_action.call_args.kwargs
 		self.assertEqual(kwargs["action"], "flow.session_refused")
@@ -1531,9 +1592,9 @@ class TestDaemonSideToolControls(_Audited):
 		with self.assertRaises(flow_guard.FlowSessionRefused):
 			self.admit(self.session(OWNER), [MANAGER], {"ext_tool": "Server"}, [])
 
-	def test_a_reports_only_agent_starts_and_other_users_are_left_to_frappe(self) -> None:
-		self.admit(self.session(OWNER), [SUPERVISOR], self.READ_ONLY, [])
-		self.admit(self.session(OWNER), ["System Manager"], {self.WEB: "Imported"}, ["Helper"])
+	def test_a_reports_only_pilot_agent_starts_for_the_pilot_role(self) -> None:
+		self.admit(self.session(OWNER), [MANAGER], self.READ_ONLY, [])
+		self.admit(self.session(OWNER), [SUPERVISOR, MANAGER], self.READ_ONLY, [])
 		self.log_action.assert_not_called()
 
 	def test_a_flow_trigger_session_is_refused_for_every_owner_before_it_starts(self) -> None:
@@ -1563,13 +1624,16 @@ class TestDaemonSideToolControls(_Audited):
 			)
 		self.assertEqual(self.log_action.call_args.kwargs["actor"], frappe.session.user or "Guest")
 		self.log_action.reset_mock()
-		self.admit(frappe._dict(owner=OWNER, agent=AGENT, source="Manual"), [SUPERVISOR], self.READ_ONLY, [])
-		self.admit(frappe._dict(owner=OWNER, agent=AGENT), [SUPERVISOR], self.READ_ONLY, [])
+		self.admit(frappe._dict(owner=OWNER, agent=AGENT, source="Manual"), [MANAGER], self.READ_ONLY, [])
+		self.admit(frappe._dict(owner=OWNER, agent=AGENT), [MANAGER], self.READ_ONLY, [])
 		self.log_action.assert_not_called()
 
-	def test_a_session_with_no_agent_is_left_to_flow(self) -> None:
-		self.admit(self.session(OWNER, agent=""), [SUPERVISOR], {self.WEB: "Imported"}, [])
-		self.log_action.assert_not_called()
+	def test_a_session_with_no_agent_is_refused(self) -> None:
+		"""Default deny: a session that names no agent is not in the allowed set."""
+		for agent in ("", None):
+			with self.subTest(agent=agent), self.assertRaises(flow_guard.FlowSessionRefused) as caught:
+				self.admit(self.session(OWNER, agent=agent), [MANAGER], self.READ_ONLY, [])  # type: ignore[arg-type]
+			self.assertEqual(caught.exception.reason, "flow_session_not_admitted")
 
 	# --- the migrate check -----------------------------------------------------------------------------
 
@@ -1670,6 +1734,333 @@ class TestDaemonSideToolControls(_Audited):
 		]
 		self.assertEqual(flow_guard.shadowing_tool_violations(tools), ["frappe/call_api", "run_report"])
 		self.assertEqual(flow_guard.shadowing_tool_violations(GENUINE_TOOLS), [])
+
+
+class TestPilotOnlyAdmission(_Audited):
+	"""PR #45 review R3 (owner directive 2026-12-10: no unmasked customer data reaches an external AI provider): a Flow
+	Session is admitted only for the pilot agent and the pilot role, for EVERY owner. The allowed set is empty in this PR."""
+
+	NOT_ADMITTED = "flow_session_not_admitted"
+	WEB = "frappe/web_fetch"
+
+	def setUp(self) -> None:
+		super().setUp()
+		self.violations: list[str] = []
+		violations = patch.object(flow_guard, "_agent_violations", side_effect=lambda agent: self.violations)
+		violations.start()
+		self.addCleanup(violations.stop)
+
+	def admit(self, owner: str, agent: str | None, roles: list[str], **extra: Any) -> None:
+		doc = frappe._dict(owner=owner, agent=agent, **extra)
+		with patch.object(frappe, "get_roles", return_value=roles):
+			flow_guard.admit_flow_session(doc)
+
+	def refused(self, owner: str, agent: str | None, roles: list[str], reason: str = NOT_ADMITTED) -> None:
+		self.log_action.reset_mock()
+		with self.assertRaises(flow_guard.FlowSessionRefused) as caught:
+			self.admit(owner, agent, roles)
+		self.assertEqual(caught.exception.reason, reason)
+		self.log_action.assert_called_once()
+		kwargs = self.log_action.call_args.kwargs
+		self.assertEqual(kwargs["action"], "flow.session_refused")
+		self.assertEqual(kwargs["actor"], owner)
+		self.assertEqual(kwargs["outcome"], "denied")
+		self.assertEqual(kwargs["result_code"], reason)
+		self.assertEqual(kwargs["details"]["refusal"], reason)
+
+	def test_the_allowed_set_and_the_approved_models_start_empty(self) -> None:
+		"""Fail closed until PR #52 adds the pilot agent: nothing is patched here."""
+		self.assertEqual(flow_guard.FLOW_ALLOWED_AGENTS, frozenset())
+		self.assertEqual(flow_guard.FLOW_APPROVED_MODELS, frozenset())
+		self.assertEqual(flow_guard.FLOW_PILOT_ROLE, MANAGER)
+
+	def test_an_empty_allowed_set_refuses_everyone(self) -> None:
+		for agent in (AGENT, "ACC Management Assistant", "Assistant", "frappe/assistant", "", None):
+			for roles in ([MANAGER], [SUPERVISOR, MANAGER], ["System Manager"], [*ACC_ROLE_NAMES], []):
+				with self.subTest(agent=agent, roles=roles):
+					self.refused(OWNER, agent, roles)
+
+	def test_a_system_manager_session_is_refused_even_on_an_allowed_agent(self) -> None:
+		pilot_allowed(self)
+		for roles in (
+			["System Manager"],
+			["System Manager", "Flow User"],
+			["System Manager", "Flow User", SUPERVISOR],
+			["Flow User"],
+			[SUPERVISOR],
+			[],
+		):
+			with self.subTest(roles=roles):
+				self.refused(OWNER, AGENT, roles)
+
+	def test_a_system_manager_who_holds_the_pilot_role_is_the_pilot(self) -> None:
+		"""The role, not the title, decides: there is no System Manager bypass in either direction."""
+		pilot_allowed(self)
+		self.admit(OWNER, AGENT, ["System Manager", "Flow User", MANAGER])
+		self.log_action.assert_not_called()
+
+	def test_a_non_pilot_agent_is_refused_for_the_pilot_role(self) -> None:
+		pilot_allowed(self)
+		for agent in ("Assistant", "Other Pilot", "pilot assistant", AGENT + " ", "", None):
+			with self.subTest(agent=agent):
+				self.refused(OWNER, agent, [MANAGER])
+
+	def test_the_pilot_agent_and_the_pilot_role_are_admitted_once_the_agent_is_in_the_set(self) -> None:
+		self.refused(OWNER, AGENT, [MANAGER])  # the set is empty: refused
+		pilot_allowed(self)
+		self.log_action.reset_mock()
+		self.admit(OWNER, AGENT, [MANAGER])
+		self.admit(OWNER, AGENT, [SUPERVISOR, MANAGER], source="Manual")
+		self.log_action.assert_not_called()
+		self.refused(OWNER, "Assistant", [MANAGER])  # another agent is still refused
+
+	def test_administrator_and_guest_are_never_admitted(self) -> None:
+		"""``get_roles("Administrator")`` returns every role, so the role check alone would admit it."""
+		pilot_allowed(self)
+		for owner in ("Administrator", "Guest", ""):
+			with self.subTest(owner=owner):
+				self.log_action.reset_mock()
+				with self.assertRaises(flow_guard.FlowSessionRefused) as caught:
+					self.admit(owner, AGENT, [MANAGER, "System Manager"])
+				self.assertEqual(caught.exception.reason, self.NOT_ADMITTED)
+				self.assertEqual(
+					self.log_action.call_args.kwargs["actor"], owner or frappe.session.user or "Guest"
+				)
+
+	def test_a_pilot_agent_that_enables_a_daemon_tool_is_refused_with_a_count_only(self) -> None:
+		pilot_allowed(self)
+		self.violations = [self.WEB, "(sub-agents)"]
+		self.refused(OWNER, AGENT, [MANAGER], reason="flow_agent_scope_refused")
+		kwargs = self.log_action.call_args.kwargs
+		self.assertEqual(kwargs["details"], {"refusal": "flow_agent_scope_refused", "count": 2})
+		self.assertNotIn(self.WEB, str(kwargs))
+
+	def test_the_refusal_audit_names_no_agent_and_no_tool(self) -> None:
+		pilot_allowed(self)
+		self.refused(OWNER, "jane.doe@example.test", [MANAGER])
+		self.assertEqual(self.log_action.call_args.kwargs["details"], {"refusal": self.NOT_ADMITTED})
+		self.assertNotIn("jane.doe", str(self.log_action.call_args.kwargs))
+
+	def test_a_trigger_session_keeps_its_own_refusal_even_for_the_pilot(self) -> None:
+		pilot_allowed(self)
+		with self.assertRaises(flow_guard.FlowSessionRefused) as caught:
+			self.admit(OWNER, AGENT, [MANAGER], source="Trigger")
+		self.assertEqual(caught.exception.reason, "flow_trigger_refused")
+
+	def test_the_pure_check_is_the_one_both_the_hook_and_the_gate_use(self) -> None:
+		source = inspect.getsource(flow_guard)
+		self.assertIn("admission = admission_refusal(owner, agent, roles)", source)
+		self.assertIn('refusal = admission_refusal(owner, doc.get("agent"))', source)
+		with patch.object(frappe, "get_roles", return_value=[MANAGER]):
+			self.assertEqual(flow_guard.admission_refusal(OWNER, AGENT), (self.NOT_ADMITTED, 0))
+			pilot_allowed(self)
+			self.assertIsNone(flow_guard.admission_refusal(OWNER, AGENT))
+			self.assertIsNone(flow_guard.admission_refusal(OWNER, AGENT, [MANAGER]))
+			self.assertEqual(
+				flow_guard.admission_refusal(OWNER, AGENT, ["System Manager"]), (self.NOT_ADMITTED, 0)
+			)
+
+
+class TestAdmissionBackstopAtTheCallback(_Audited):
+	"""PR #45 review R3: ``gate()`` refuses the callback of any session that would not pass admission today, so a session
+	created before the guard (``admit_flow_session`` runs at insert only) cannot call a tool."""
+
+	def setUp(self) -> None:
+		super().setUp()
+		self.owner_session = (OWNER, "Manual", AGENT)
+		session = patch.object(flow_guard, "_session", side_effect=lambda session_id: self.owner_session)
+		session.start()
+		self.addCleanup(session.stop)
+		self.roles = [MANAGER]
+		roles = patch.object(frappe, "get_roles", side_effect=lambda user: self.roles)
+		roles.start()
+		self.addCleanup(roles.stop)
+		self.violations: list[str] = []
+		violations = patch.object(flow_guard, "_agent_violations", side_effect=lambda agent: self.violations)
+		violations.start()
+		self.addCleanup(violations.stop)
+		tools = patch.object(flow_guard, "_agent_tool_rows", return_value=GENUINE_TOOLS)
+		tools.start()
+		self.addCleanup(tools.stop)
+		mask_available(self)
+		self.addCleanup(setattr, frappe.local, "flow_report_read", None)
+
+	def call(self, tool: str = "run_report", args: Any = None) -> None:
+		form = {
+			"callback_type": "tool",
+			"session_id": "FS-OLD",
+			"tool": tool,
+			"args": args if args is not None else {"report_name": "AI Team Queue"},
+		}
+		with flow_origin(form):
+			flow_guard.gate()
+
+	def assert_refused(self, reason: str) -> None:
+		self.log_action.reset_mock()
+		with self.assertRaises(flow_guard.FlowToolRefused) as caught:
+			self.call()
+		self.assertEqual(caught.exception.reason, reason)
+		kwargs = self.log_action.call_args.kwargs
+		self.assertEqual(kwargs["action"], "flow.tool_refused")
+		self.assertEqual(kwargs["actor"], self.owner_session[0])
+		self.assertEqual(kwargs["details"]["refusal"], reason)
+		self.assertIsNone(frappe.local.flow_report_read)
+
+	def test_an_empty_allowed_set_refuses_the_callback_of_a_session_that_pre_dates_the_guard(self) -> None:
+		self.assert_refused("flow_session_not_admitted")
+
+	def test_a_pre_existing_session_on_a_non_allowed_agent_is_refused(self) -> None:
+		pilot_allowed(self)
+		self.owner_session = (OWNER, "Manual", "Assistant")
+		self.assert_refused("flow_session_not_admitted")
+
+	def test_a_pre_existing_session_of_a_system_manager_is_refused_whatever_the_tool(self) -> None:
+		pilot_allowed(self)
+		self.roles = ["System Manager", "Flow User"]
+		for tool, args in (
+			("run_report", None),
+			("read_records", {"doctype": "HD Ticket"}),
+			("web_fetch", {}),
+		):
+			with self.subTest(tool=tool):
+				self.log_action.reset_mock()
+				with self.assertRaises(flow_guard.FlowToolRefused) as caught:
+					self.call(tool, args)
+				self.assertEqual(caught.exception.reason, "flow_session_not_admitted")
+
+	def test_a_pre_existing_session_whose_agent_now_enables_a_daemon_tool_is_refused(self) -> None:
+		pilot_allowed(self)
+		self.violations = ["frappe/web_fetch"]
+		self.assert_refused("flow_agent_scope_refused")
+
+	def test_an_administrator_owned_session_is_refused(self) -> None:
+		pilot_allowed(self)
+		self.owner_session = ("Administrator", "Manual", AGENT)
+		self.roles = [MANAGER, "System Manager"]
+		self.assert_refused("flow_session_not_admitted")
+
+	def test_the_pilot_session_on_the_pilot_agent_is_served(self) -> None:
+		pilot_allowed(self)
+		self.call()
+		self.log_action.assert_not_called()
+		self.assertEqual(frappe.local.flow_report_read["owner"], OWNER)
+
+	def test_the_trigger_refusal_keeps_its_own_reason_before_admission(self) -> None:
+		pilot_allowed(self)
+		self.owner_session = (OWNER, "Trigger", AGENT)
+		self.assert_refused("flow_trigger_refused")
+
+
+class TestAdmissionFindings(_Audited):
+	"""PR #45 review R3: ``assert_flow_controls`` flags (never changes) what pilot-only admission leaves behind."""
+
+	def test_stray_sessions_are_the_pairs_that_would_not_be_admitted(self) -> None:
+		pilot_allowed(self)
+		rows = [
+			frappe._dict(owner=OWNER, agent=AGENT),  # the pilot: admitted
+			frappe._dict(owner=OWNER, agent="Assistant"),
+			frappe._dict(owner=OWNER, agent="Assistant"),
+			frappe._dict(owner="admin@example.test", agent=AGENT),  # System Manager, no pilot role
+			frappe._dict(owner="Guest", agent=AGENT),
+		]
+		roles = {OWNER: [MANAGER], "admin@example.test": ["System Manager"], "Guest": ["Guest"]}
+		with (
+			patch.object(frappe, "get_all", return_value=rows) as get_all,
+			patch.object(frappe, "get_roles", side_effect=lambda user: roles[user]),
+			patch.object(flow_guard, "_agent_violations", return_value=[]),
+			patch.object(frappe, "delete_doc") as delete_doc,
+			patch.object(frappe.db, "set_value") as set_value,
+		):
+			found = flow_guard._sessions_not_admitted()
+		self.assertEqual(
+			found, ["Guest on " + AGENT, f"admin@example.test on {AGENT}", f"{OWNER} on Assistant"]
+		)
+		self.assertEqual(get_all.call_args.args[0], "Flow Session")
+		delete_doc.assert_not_called()
+		set_value.assert_not_called()
+
+	def test_every_session_is_stray_while_the_allowed_set_is_empty(self) -> None:
+		rows = [frappe._dict(owner=OWNER, agent=AGENT)]
+		with patch.object(frappe, "get_all", return_value=rows):
+			self.assertEqual(flow_guard._sessions_not_admitted(), [f"{OWNER} on {AGENT}"])
+
+	def test_enabled_agents_outside_the_allowed_set_are_listed(self) -> None:
+		seen: dict[str, Any] = {}
+
+		def get_all(doctype: str, filters: dict[str, Any] | None = None, **_: Any) -> list[str]:
+			seen["args"] = (doctype, filters)
+			return ["Assistant", AGENT, "Other"]
+
+		with patch.object(frappe, "get_all", side_effect=get_all):
+			self.assertEqual(flow_guard._agents_outside_allowed_set(), ["Assistant", "Other", AGENT])
+			pilot_allowed(self)
+			self.assertEqual(flow_guard._agents_outside_allowed_set(), ["Assistant", "Other"])
+		self.assertEqual(seen["args"], ("Flow Agent", {"enabled": 1}))
+
+	def test_flow_user_holders_without_the_pilot_role_are_listed(self) -> None:
+		def get_all(doctype: str, filters: dict[str, Any] | None = None, **_: Any) -> list[str]:
+			role = (filters or {}).get("role")
+			if role == flow_guard.FLOW_USER_ROLE:
+				return ["pilot@example.test", "b@example.test", "a@example.test", "a@example.test"]
+			if role == flow_guard.FLOW_PILOT_ROLE:
+				return ["pilot@example.test", "other-manager@example.test"]
+			return []
+
+		with patch.object(frappe, "get_all", side_effect=get_all):
+			self.assertEqual(
+				flow_guard._flow_user_holders_without_pilot_role(), ["a@example.test", "b@example.test"]
+			)
+		with patch.object(frappe, "get_all", return_value=[]):
+			self.assertEqual(flow_guard._flow_user_holders_without_pilot_role(), [])
+
+	def test_the_helper_and_embedding_models_are_flagged_unless_empty_or_approved(self) -> None:
+		values: dict[str, str | None] = {"small_model": "helper-model", "embedding_model": "embed-model"}
+		seen: list[tuple[str, str]] = []
+
+		def get_single_value(doctype: str, field: str) -> str | None:
+			seen.append((doctype, field))
+			return values[field]
+
+		with patch.object(frappe.db, "get_single_value", side_effect=get_single_value):
+			self.assertEqual(
+				flow_guard._unapproved_model_configuration(),
+				[
+					"Flow Knowledge Settings.embedding_model: embed-model",
+					"Flow Settings.small_model: helper-model",
+				],
+			)
+			values["small_model"] = None
+			self.assertEqual(
+				flow_guard._unapproved_model_configuration(),
+				["Flow Knowledge Settings.embedding_model: embed-model"],
+			)
+			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"embed-model"})):
+				self.assertEqual(flow_guard._unapproved_model_configuration(), [])
+		self.assertIn(("Flow Settings", "small_model"), seen)
+		self.assertIn(("Flow Knowledge Settings", "embedding_model"), seen)
+
+	def test_the_findings_never_delete_or_change_anything(self) -> None:
+		with (
+			patch.object(frappe.db, "exists", return_value=True),
+			patch.object(frappe, "get_all", return_value=[]),
+			patch.object(frappe.db, "get_single_value", return_value="helper-model"),
+			patch.object(frappe, "log_error") as log_error,
+			patch.object(frappe, "delete_doc") as delete_doc,
+			patch.object(frappe.db, "set_value") as set_value,
+			patch.object(frappe.db, "delete") as delete,
+		):
+			findings = flow_guard.assert_flow_controls()
+		self.assertEqual(
+			findings["flow_model_configuration"],
+			[
+				"Flow Knowledge Settings.embedding_model: helper-model",
+				"Flow Settings.small_model: helper-model",
+			],
+		)
+		log_error.assert_called_once()
+		delete_doc.assert_not_called()
+		set_value.assert_not_called()
+		delete.assert_not_called()
 
 
 class TestMaskingHookContract(BoundaryTestCase):

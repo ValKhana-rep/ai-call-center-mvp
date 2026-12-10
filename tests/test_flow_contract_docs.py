@@ -63,9 +63,10 @@ def test_the_contract_holds_the_pilot_until_masking_is_merged() -> None:
     assert "does **not mask** it" in section
 
 
-def test_the_unmasked_read_path_of_non_acc_flow_users_is_recorded_as_an_owner_decision() -> None:
+def test_the_unmasked_read_path_of_non_acc_flow_users_is_closed_by_pilot_only_admission() -> None:
     section = _section()
-    assert "Known limitation, owner decision needed" in section
+    assert "Known limitation, owner decision needed" not in section
+    assert "Non-ACC Flow users: resolved in round 3" in section
     assert "without** an ACC role" in section
 
 
@@ -127,7 +128,7 @@ def test_the_contract_states_the_masking_hook_contract_that_the_code_checks() ->
 
 def test_the_contract_states_the_deployment_precondition_and_the_existing_session_flag() -> None:
     section = _section()
-    assert "Deploy this guard **before** Flow is enabled for ACC users" in section
+    assert "Deploy this guard **before** Flow is enabled for any user" in section
     assert "`flow_sessions_on_noncompliant_agents`" in section
     assert "ACC never deletes or edits a session" in section
 
@@ -145,3 +146,77 @@ def test_the_sync_exemption_covers_any_code_defined_agent() -> None:
     assert "system sync of **any** code-defined (system-generated) agent" in GUARD.read_text(
         encoding="utf-8"
     )
+
+
+def _guard_set(name: str) -> frozenset[str]:
+    """A module-level ``name: frozenset[str] = frozenset(...)`` of flow_guard.py, read by ast."""
+    tree = ast.parse(GUARD.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+        ):
+            call = node.value
+            assert isinstance(call, ast.Call)
+            assert isinstance(call.func, ast.Name) and call.func.id == "frozenset"
+            members: set[str] = set()
+            for set_node in call.args:
+                assert isinstance(set_node, ast.Set)
+                members.update(ast.literal_eval(member) for member in set_node.elts)
+            return frozenset(members)
+    raise AssertionError(f"{name} not found")
+
+
+def test_the_allowed_agent_set_and_approved_models_are_empty_in_this_pr() -> None:
+    """Default deny: PR #52 adds the pilot agent; until then no session is admitted."""
+    assert _guard_set("FLOW_ALLOWED_AGENTS") == frozenset()
+    assert _guard_set("FLOW_APPROVED_MODELS") == frozenset()
+    assert _guard_constant("FLOW_SESSION_NOT_ADMITTED") == "flow_session_not_admitted"
+
+
+def test_the_contract_states_pilot_only_admission_its_backstop_and_the_source_it_rests_on() -> None:
+    section = _section()
+    assert "Pilot-only session admission, default deny, for every owner" in section
+    assert "`flow_guard.FLOW_ALLOWED_AGENTS`" in section
+    assert "`flow_guard.FLOW_PILOT_ROLE` (`AI Operations Manager`)" in section
+    assert "**The allowed set starts empty in PR #45**" in section
+    assert "`flow_session_not_admitted`" in section
+    assert "`Administrator` (refused outright" in section
+    assert "Callback backstop" in section
+    for cited in (
+        "frappe/flow/lib/session.py:72-83",
+        "`client.create_session`, `:84-85`",
+        "frappe/flow/api/api.py:111-126",
+        "flow_session.py:66-67",
+        "frappe/flow/permissions.py:92-96",
+    ):
+        assert cited in section
+    assert "contacts neither the daemon nor any provider" in section
+
+
+def test_the_contract_states_the_residuals_and_the_cutover_runbook_needs_owner_approval() -> None:
+    section = _section()
+    assert "**Residuals, stated for the owner:**" in section
+    assert "text the pilot manager types or attaches" in section
+    assert "a later model switch inside a pilot session" in section
+    assert "Cutover runbook for pilot-only admission" in section
+    assert "each step needs owner approval; none is code" in section
+    for step in (
+        "Disable the built-in Assistant",
+        "Remove the `Flow User` role from every account except the named pilot accounts",
+        "delete those sessions",
+        "`Flow Settings.small_model`",
+        "`Flow Knowledge Settings.embedding_model`",
+        "`Flow Knowledge Source`",
+    ):
+        assert step in section
+    for finding in (
+        "flow_sessions_not_admitted",
+        "flow_agents_outside_allowed_set",
+        "flow_user_holders_without_pilot_role",
+        "flow_model_configuration",
+        "flow_knowledge_sources",
+    ):
+        assert f"`{finding}`" in section
+        assert f'"{finding}"' in GUARD.read_text(encoding="utf-8")

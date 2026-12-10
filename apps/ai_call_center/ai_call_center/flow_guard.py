@@ -41,6 +41,14 @@ This module does not import Flow, so it works on Frappe 16.56 with no Flow app i
   of Flow Triggers are refused. An allowed report is refused with ``masking_unavailable`` until the Flow masking hook
   (:func:`flow_masking_hook`, PR #55) exists. A Flow Trigger session is refused for every owner when it starts
   (:func:`admit_flow_session`), before any model turn.
+* **Pilot-only admission, default deny (owner directive 2026-12-10).** No unmasked customer data may reach an external AI
+  provider, and that includes a Flow user without an ACC role (a System Manager, any Flow User). So **every** Flow Session
+  of **every** owner is refused unless its agent is in :data:`FLOW_ALLOWED_AGENTS` and its owner holds
+  :data:`FLOW_PILOT_ROLE` (:func:`admission_refusal`). :func:`admit_flow_session` (``before_insert``) applies it to a new
+  session, before any daemon session or model turn; :func:`gate` applies it again to the callback of an existing session
+  (``flow_session_not_admitted``), which covers sessions created before the guard. The allowed set starts empty, so Flow
+  is unusable until PR #52 adds the pilot agent (see the constant's comment). Residuals (docs/12 §2.7): text the pilot types
+  or attaches, and a later model switch inside a pilot session.
 * :func:`audit_report_read`: one names-only success row for a report served to a Flow tool run.
 * :func:`validate_flow_agent`, :func:`admit_flow_session`, :func:`assert_flow_controls` (C11-C13): the configuration
   controls. :func:`assert_flow_controls` runs ``after_migrate``, flags and never changes. See its docstring.
@@ -163,6 +171,21 @@ FLOW_TRIGGER_REFUSAL = "flow_trigger_refused"
 FLOW_MASKING_MODULE = "ai_call_center.flow_mask"
 FLOW_MASKING_FUNCTION = "mask_callback_body"
 MASKING_UNAVAILABLE = "masking_unavailable"
+# Pilot-only session admission, default deny (owner directive 2026-12-10: no unmasked customer data reaches an external
+# AI provider; MASKING-AND-FLOW-EGRESS-PLAN part 2). A Flow Session is admitted only when its agent is in
+# ``FLOW_ALLOWED_AGENTS`` AND its owner holds ``FLOW_PILOT_ROLE``. **How PR #52 plugs in:** add the pilot agent's Flow Agent
+# name (``ACC Management Assistant``) to ``FLOW_ALLOWED_AGENTS``, and the approved model id(s) to ``FLOW_APPROVED_MODELS``;
+# nothing else in this module changes. Both start EMPTY in PR #45, so no Flow session is admitted for anyone (System
+# Managers included) until #52 adds the pilot agent. They are code constants on purpose: a site setting could be edited
+# by the same administrators the control is meant to bind.
+FLOW_PILOT_ROLE = nod_access.MANAGER_ROLE
+FLOW_ALLOWED_AGENTS: frozenset[str] = frozenset()
+FLOW_APPROVED_MODELS: frozenset[str] = frozenset()
+# ``frappe.get_roles("Administrator")`` returns every role, so the role check would admit it. The pilot is a named
+# manager, never Administrator or Guest: both are refused whatever the roles say.
+FLOW_NEVER_ADMITTED_OWNERS = frozenset({"Administrator", "Guest"})
+FLOW_SESSION_NOT_ADMITTED = "flow_session_not_admitted"
+FLOW_AGENT_SCOPE_REFUSAL = "flow_agent_scope_refused"
 
 
 class FlowOriginRefused(boundary.Forbidden):
@@ -191,7 +214,8 @@ class FlowCallbackRefused(boundary.Forbidden):
 
 
 class FlowSessionRefused(boundary.Forbidden):
-	"""A Flow session of an ACC principal on an agent that enables daemon-side tools or sub-agents."""
+	"""A Flow session that pilot-only admission refuses (:func:`admission_refusal`): an owner without the pilot role, an
+	agent outside the allowed set, an agent that enables daemon-side tools or sub-agents, or a Flow Trigger session."""
 
 	code = "flow_session_refused"
 
@@ -398,7 +422,8 @@ def refusal_for(roles: Iterable[str], tool: Any, args: Any) -> str | None:
 	"""The refusal reason for one Flow **client** tool run as a user with ``roles``, or None when it may run.
 
 	Pure (no database, no request): :func:`gate` supplies the owner's roles and the tool call. Only principals with an
-	ACC role are restricted; any other user's Flow calls are left to Frappe's permissions and the other ACC hooks.
+	ACC role are restricted here (a non-ACC owner is refused earlier: :func:`gate` calls :func:`admission_refusal` for every
+	session, so a session of an owner without the pilot role never reaches this function).
 	Only client tools reach the callback at all; the daemon-side tools (``web_fetch``, ``web_search``, ``subagent``,
 	``read``, ``grep``, Server-type tools) never call back, so this function never sees them (module docstring).
 
@@ -564,8 +589,9 @@ def flow_masking_hook() -> Callable[..., Any] | None:
 
 def gate() -> None:
 	"""Run from ``boundary.enforce`` on every request. Acts only on a request that dispatches the Flow harness callback,
-	before Flow dispatches it. Order: route, harness token, payload shape, session, then the tool policy. Nothing about
-	a claimed session is read or recorded until the request has proven it is the harness."""
+	before Flow dispatches it. Order: route, harness token, payload shape, session, Trigger refusal, admission backstop
+	(:func:`admission_refusal`, every owner), then the tool policy. Nothing about a claimed session is read or recorded
+	until the request has proven it is the harness."""
 	frappe.local.flow_report_read = None
 	if not boundary._has_request() or not _flow_callback_request():
 		return
@@ -590,8 +616,13 @@ def gate() -> None:
 		# C13: Flow Triggers are not used while ACC is installed. Refused at run time whatever their configuration.
 		_refuse_tool("flow_trigger_refused", owner=owner, tool=tool, method=None)
 	roles = frappe.get_roles(owner)
-	if not set(roles) & ACC_ROLES:
-		return
+	# Backstop (owner directive 2026-12-10): a callback is served only for a session that would pass admission today,
+	# whoever owns it. This covers a session created before the guard existed (``admit_flow_session`` runs at insert only)
+	# and a session whose agent or owner changed since. Default deny: no session of a non-pilot owner or a non-allowed
+	# agent reaches any tool, ACC role or not.
+	admission = admission_refusal(owner, agent, roles)
+	if admission is not None:
+		_refuse_tool(admission[0], owner=owner, tool=tool, method=None)
 	user_context = payload.get("user_context")
 	if user_context is not None and not isinstance(user_context, dict):
 		_refuse_tool("flow_arguments_invalid", owner=owner, tool=tool, method=None)
@@ -873,20 +904,55 @@ def validate_flow_agent(doc: Any, method: str | None = None) -> None:
 		)
 
 
-def admit_flow_session(doc: Any, method: str | None = None) -> None:
-	"""``before_insert`` doc_event on Flow Session (hooks.py): refuse to start a session for an ACC principal on an agent
-	that enables a daemon-side tool or has sub-agents. Closes what :func:`validate_flow_agent` cannot: an agent that was
-	saved before ACC, Flow's own system-generated Assistant, and a Flow Tool changed after the agent was saved. Checked
-	against the current configuration on every start. Any other principal is left to Frappe's permissions, **except for a
-	Flow Trigger session**.
+def admission_refusal(owner: Any, agent: Any, roles: Iterable[str] | None = None) -> tuple[str, int] | None:
+	"""Pilot-only admission, default deny: ``(reason, violation_count)`` when a Flow Session of ``agent`` owned by ``owner``
+	would NOT be admitted today, else None. Used by :func:`admit_flow_session` (a new session) and by :func:`gate` (the
+	callback of a session that may pre-date the guard), so both ask the same question.
 
-	A session with ``source = "Trigger"`` is refused for **every** owner, before the role check (PR #45 review R2). A
-	trigger renders its prompt template with the target document's fields and ``new_session`` inserts the session, which
-	starts inference, before any tool callback: the callback gate would refuse only the later tool runs, after the first
-	model turn already carried the document data to the provider. The trigger runs in a worker job
-	(``frappe/flow/triggers/triggers.py:37-39,67``, enqueued after the commit), so the refusal fails that job only, never
-	the save of the document that fired it. The session is refused before ``client.create_session`` (``lib/session.py:
-	72-84``), so no daemon session and no model turn exist."""
+	Admitted only when ALL hold (every owner, System Managers included; no exemption):
+
+	* the owner is a named user, never ``Administrator`` or ``Guest`` (:data:`FLOW_NEVER_ADMITTED_OWNERS`);
+	* the agent is in :data:`FLOW_ALLOWED_AGENTS` (empty until PR #52 adds the pilot agent, so nobody is admitted);
+	* the owner holds :data:`FLOW_PILOT_ROLE`;
+	* the agent enables no daemon-side tool, Server tool or sub-agent (:func:`_agent_violations`, kept from round 1).
+
+	Reasons: :data:`FLOW_SESSION_NOT_ADMITTED` for the first three, :data:`FLOW_AGENT_SCOPE_REFUSAL` (with the number of
+	violations, never their names) for the last. ``roles`` may supply the owner's roles when the caller already read them."""
+	if not isinstance(owner, str) or not owner or owner in FLOW_NEVER_ADMITTED_OWNERS:
+		return FLOW_SESSION_NOT_ADMITTED, 0
+	if not isinstance(agent, str) or agent not in FLOW_ALLOWED_AGENTS:
+		return FLOW_SESSION_NOT_ADMITTED, 0
+	if FLOW_PILOT_ROLE not in set(frappe.get_roles(owner) if roles is None else roles):
+		return FLOW_SESSION_NOT_ADMITTED, 0
+	violations = _agent_violations(agent)
+	if violations:
+		return FLOW_AGENT_SCOPE_REFUSAL, len(violations)
+	return None
+
+
+def admit_flow_session(doc: Any, method: str | None = None) -> None:
+	"""``before_insert`` doc_event on Flow Session (hooks.py): the one place every Flow Session is admitted, **default
+	deny for every owner** (owner directive 2026-12-10: no unmasked customer data reaches an external AI provider).
+
+	A session is admitted only when :func:`admission_refusal` finds nothing: its agent is in :data:`FLOW_ALLOWED_AGENTS`,
+	its owner holds :data:`FLOW_PILOT_ROLE`, and the agent enables no daemon-side tool or sub-agent. Every other session
+	(a System Manager, a Flow User without the pilot role, Guest, Administrator, any other agent) raises
+	:class:`FlowSessionRefused` with a ``flow.session_refused`` audit row (names only). The allowed set starts empty
+	(PR #52 extends it), so until then no session is admitted for anyone.
+
+	Why this is the one place (Frappe v16.65.0): the only code that inserts a Flow Session is ``new_session``
+	(``frappe/flow/lib/session.py:72-83``: ``frappe.get_doc({"doctype": "Flow Session", ...}).insert(ignore_permissions=
+	True)``), and it creates the daemon session only afterwards (``client.create_session``, ``:84-85``). It serves
+	``create_session`` (``api/api.py:111-126``), ``Agent.run`` and ``Agent.new_session`` (``doctype/flow_agent/
+	flow_agent.py:389-433``, ``lib/agent.py:148-159``), Triggers (``triggers/triggers.py:110-112``) and the guest API
+	(``api/guest.py:43``). A REST or Desk insert reaches the same hook (``flow_session.py:66-67``). ``insert`` runs
+	``before_insert`` first, so a refused start contacts neither the daemon nor any provider. Not covered: a session row
+	written without the Document API (raw SQL), and a session that already exists (:func:`gate` and
+	:func:`assert_flow_controls` cover those).
+
+	A session with ``source = "Trigger"`` is refused first, with its own reason, for every owner (PR #45 review R2): a
+	trigger renders the target document into its prompt and starts inference before any tool callback. It runs in a worker
+	job (``triggers.py:37-39,67``), so only that job fails, never the save of the document that fired it."""
 	owner = doc.get("owner") or frappe.session.user
 	if doc.get("source") == FLOW_TRIGGER_SOURCE:
 		_refuse(
@@ -896,20 +962,20 @@ def admit_flow_session(doc: Any, method: str | None = None) -> None:
 			details={"refusal": FLOW_TRIGGER_REFUSAL},
 			result_code=FLOW_TRIGGER_REFUSAL,
 		)
-	if not owner or not set(frappe.get_roles(owner)) & ACC_ROLES:
+	refusal = admission_refusal(owner, doc.get("agent"))
+	if refusal is None:
 		return
-	agent = doc.get("agent")
-	if not agent:
-		return
-	violations = _agent_violations(agent)
-	if violations:
-		_refuse(
-			FlowSessionRefused,
-			FLOW_SESSION_AUDIT_ACTION,
-			actor=owner,
-			details={"refusal": "flow_agent_scope_refused", "count": len(violations)},
-			result_code="flow_agent_scope_refused",
-		)
+	reason, count = refusal
+	details: dict[str, Any] = {"refusal": reason}
+	if count:
+		details["count"] = count
+	_refuse(
+		FlowSessionRefused,
+		FLOW_SESSION_AUDIT_ACTION,
+		actor=owner or "Guest",
+		details=details,
+		result_code=reason,
+	)
 
 
 def _agent_violations(agent: str) -> list[str]:
@@ -953,6 +1019,18 @@ def assert_flow_controls() -> dict[str, list[str]]:
 	must be deployed before Flow is enabled for ACC users; a finding here means an operator must end those sessions.
 	Nothing is deleted or modified.
 
+	Pilot-only admission findings (owner directive 2026-12-10; findings only, nothing is deleted, disabled or changed):
+
+	* ``flow_sessions_not_admitted``: every existing Flow Session that would not pass :func:`admission_refusal` today,
+	  as ``"<owner> on <agent>"`` (one entry per owner and agent). :func:`admit_flow_session` runs at insert only, and a
+	  session keeps the tools it started with, so these are cutover items for an operator.
+	* ``flow_agents_outside_allowed_set``: every enabled Flow Agent not in :data:`FLOW_ALLOWED_AGENTS`, which includes
+	  Flow's own built-in Assistant while the set is empty.
+	* ``flow_user_holders_without_pilot_role``: users holding ``Flow User`` without :data:`FLOW_PILOT_ROLE`.
+	* ``flow_model_configuration``: ``Flow Settings.small_model`` (the helper model, which receives chat content for
+	  titles) and ``Flow Knowledge Settings.embedding_model`` when set to anything outside :data:`FLOW_APPROVED_MODELS`.
+	* ``flow_knowledge_sources``: every ``Flow Knowledge Source`` row (its content is embedded by the embedding provider).
+
 	Does nothing when Flow is not installed on the site.
 	"""
 	if not frappe.db.exists("DocType", "Flow Trigger"):
@@ -974,6 +1052,11 @@ def assert_flow_controls() -> dict[str, list[str]]:
 		"role_profiles_with_flow_user": flow_user_profile_violations(_role_profiles_with_flow_user()),
 		"flow_agents_with_daemon_tools": _agents_with_daemon_tools(),
 		"flow_sessions_on_noncompliant_agents": _acc_sessions_on_noncompliant_agents(),
+		"flow_sessions_not_admitted": _sessions_not_admitted(),
+		"flow_agents_outside_allowed_set": _agents_outside_allowed_set(),
+		"flow_user_holders_without_pilot_role": _flow_user_holders_without_pilot_role(),
+		"flow_model_configuration": _unapproved_model_configuration(),
+		"flow_knowledge_sources": sorted(frappe.get_all("Flow Knowledge Source", pluck="name")),
 		"flow_tools_shadowing_builtins": shadowing_tool_violations(
 			frappe.get_all("Flow Tool", fields=["name", "type", "import_path", "is_system_generated"])
 		),
@@ -1026,6 +1109,48 @@ def _acc_sessions_on_noncompliant_agents() -> list[str]:
 			is_acc[row.owner] = bool(set(frappe.get_roles(row.owner)) & ACC_ROLES)
 		if is_acc[row.owner]:
 			found.add(f"{row.owner} on {row.agent}")
+	return sorted(found)
+
+
+def _sessions_not_admitted() -> list[str]:
+	"""The existing Flow Sessions that would not be admitted today (:func:`admission_refusal`), as sorted
+	``"<owner> on <agent>"`` pairs. Reads only; a session is never deleted or changed."""
+	rows = frappe.get_all("Flow Session", fields=["owner", "agent"], distinct=True)
+	return sorted(
+		{f"{row.owner} on {row.agent}" for row in rows if admission_refusal(row.owner, row.agent) is not None}
+	)
+
+
+def _agents_outside_allowed_set() -> list[str]:
+	"""The enabled Flow Agents that are not in :data:`FLOW_ALLOWED_AGENTS`. Sorted names."""
+	return sorted(
+		name
+		for name in frappe.get_all("Flow Agent", filters={"enabled": 1}, pluck="name")
+		if name not in FLOW_ALLOWED_AGENTS
+	)
+
+
+def _flow_user_holders_without_pilot_role() -> list[str]:
+	"""The users that hold ``Flow User`` but not :data:`FLOW_PILOT_ROLE`. Sorted names."""
+	holders = set(
+		frappe.get_all("Has Role", filters={"role": FLOW_USER_ROLE, "parenttype": "User"}, pluck="parent")
+	)
+	if not holders:
+		return []
+	pilots = set(
+		frappe.get_all("Has Role", filters={"role": FLOW_PILOT_ROLE, "parenttype": "User"}, pluck="parent")
+	)
+	return sorted(holders - pilots)
+
+
+def _unapproved_model_configuration() -> list[str]:
+	"""The helper (``Flow Settings.small_model``) and embedding (``Flow Knowledge Settings.embedding_model``) models when
+	set to anything outside :data:`FLOW_APPROVED_MODELS`, as ``"<doctype>.<field>: <model>"``. Empty and approved are fine."""
+	found = []
+	for doctype, field in (("Flow Settings", "small_model"), ("Flow Knowledge Settings", "embedding_model")):
+		value = frappe.db.get_single_value(doctype, field)
+		if value and value not in FLOW_APPROVED_MODELS:
+			found.append(f"{doctype}.{field}: {value}")
 	return sorted(found)
 
 
