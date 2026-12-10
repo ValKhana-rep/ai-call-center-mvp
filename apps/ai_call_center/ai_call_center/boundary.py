@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hmac
 import json
 import logging
 import re
@@ -59,6 +60,7 @@ from frappe.model.document import Document
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cint, get_bench_path, now_datetime
 
+from ai_call_center import http_verbs
 from ai_call_center.reexports import REEXPORTS
 
 APP_PREFIX = "ai_call_center."
@@ -678,6 +680,37 @@ def _resolve(method: str) -> tuple[Callable[..., Any], MethodSpec]:
 	return fn, spec
 
 
+def refuse_query_doc_methods(req: AIRequest | None) -> None:
+	"""I6b (council D1): ``QUERY`` runs document methods on Frappe v16.65 (``api/v1.py:153``, ``api/v2.py:313, 326``)
+	and is CSRF-"safe" there (``auth.py:28``). It is classified as POST:
+
+	* a QUERY document method on a PROTECTED doctype (written only through the journal) is refused, as the same POST is;
+	* a QUERY document method by a cookie session must carry the session's CSRF token, as a POST must.
+
+	Other QUERY requests are reads and keep Frappe's own permission checks. Nothing here is more permissive than before."""
+	request = frappe.request
+	path = getattr(request, "path", "") or ""
+	if not http_verbs.is_query_doc_method(getattr(request, "method", None), path):
+		return
+	doctype, _name = _parent_target(*_native_target(request))
+	if doctype in PROTECTED_DOCTYPES:
+		# A 403 is audited by after_request (_audit_native_denial), as the refused POST is.
+		raise frappe.PermissionError("Not permitted")
+	user = frappe.session.user or "Guest"
+	cookie_session = not frappe.get_request_header("Authorization") and user != "Guest"
+	if not http_verbs.query_doc_method_needs_csrf(request.method, path, cookie_session=cookie_session):
+		return
+	expected = str((frappe.session.data or {}).get("csrf_token") or "")
+	presented = str(frappe.get_request_header(CSRF_HEADER_NAME) or "")
+	# Bytes, not str: compare_digest raises on non-ASCII str, and the header is client-supplied.
+	if not expected or not hmac.compare_digest(expected.encode(), presented.encode()):
+		raise frappe.PermissionError("Not permitted")
+
+
+# The Desk CSRF header (management.CSRF_HEADER). Repeated here: management imports boundary, not the reverse.
+CSRF_HEADER_NAME = "X-Frappe-CSRF-Token"
+
+
 def enforce() -> None:
 	req = current_request()
 	if _has_request():
@@ -687,6 +720,7 @@ def enforce() -> None:
 		nod_mcp.gate()  # Nod MCP allowlist (council 2026-12-07): before the early return below
 		flow_guard.refuse_guest_flow_api()  # I2b C11: the guest Flow API is refused for every caller
 		flow_guard.gate()  # I2 / R4 C1, C13, C14: Frappe Flow tool callbacks (no-op for every other request)
+		refuse_query_doc_methods(req)  # I6b: QUERY document methods are writes (POST rule)
 	if req is None:
 		return
 	if req.route == "mcp":
@@ -873,7 +907,8 @@ def _commit_inside_boundary() -> None:
 	the decorator maps every exception raised here, framework 4xx and ``BoundaryError`` included, to it
 	(a commit failure is never a client error). What it leaves behind depends
 	on where it happens: before the SQL COMMIT the request's staged writes roll back; after the SQL
-	COMMIT (an ``after_commit`` callback that raises) its committed writes remain, including any success
+	COMMIT (an exception raised by ``commit()`` after it; Frappe 16.65 logs an ``after_commit`` callback that raises
+	instead of raising it, ``database.py:1244-1258``) its committed writes remain, including any success
 	audit row the method wrote. Delivering the 500 envelope needs Frappe's following rollback to finish,
 	and the ``internal_error`` audit row needs its own transaction to commit (docs/12 §1.5, which also
 	states the counts observed in the injected ``start_session`` tests). Frappe's own commit afterwards
