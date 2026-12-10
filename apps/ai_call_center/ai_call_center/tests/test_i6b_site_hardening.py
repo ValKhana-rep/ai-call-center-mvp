@@ -135,7 +135,10 @@ class QueryDocMethodSiteTests(ManagementTestCase):
 		admin_like = self.residue.user(
 			"i6b-sysman", ["System Manager"]
 		)  # token auth: no cookie CSRF involved
-		# A real protected record, so the POST is judged on the refusal and not on a missing document (404).
+		# A real protected record and a method that exists on every document (Document.add_comment, whitelisted):
+		# Frappe resolves the method (404 "Method not found") before it checks permission, so a method the controller
+		# lacks never reaches the refusal the POST is compared on. System Manager has read but not write on the log, so
+		# the POST is a 403 (check_permission("write")) and the QUERY (mapped to "read" by Frappe) must be a 403 too.
 		# log_action takes the correlation ID itself, not the header dict.
 		seed_correlation = self.residue.correlation("seed")["X-Correlation-ID"]
 		row = boundary.log_action(
@@ -146,7 +149,7 @@ class QueryDocMethodSiteTests(ManagementTestCase):
 			correlation_id=seed_correlation,
 		)
 		frappe.db.commit()
-		path = f"/api/v2/document/AI Action Log/{row.name}/method/get_rows/"
+		path = f"/api/v2/document/AI Action Log/{row.name}/method/add_comment/"
 		query = http("QUERY", path, headers={**admin_like.auth, **self.residue.correlation("q")})
 		post = http("POST", path, headers={**admin_like.auth, **self.residue.correlation("p")}, json_body={})
 		self.assertEqual(query.status, 403, query.body)
