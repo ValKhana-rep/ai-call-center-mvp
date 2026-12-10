@@ -108,6 +108,7 @@ def test_only_rows_with_a_rule_to_check_are_checked() -> None:
         "cancel_pending",
         "rewind",
         "screen_result",
+        "set_general_access",
         "submit_feedback",
         "set_model",
         "create_session",
@@ -382,7 +383,6 @@ NON_TURN_METHODS = [
     "list_shares",
     "share_session",
     "unshare_session",
-    "set_general_access",
     "find_users",
     "sync_session",
     "attach_file",
@@ -393,6 +393,48 @@ NON_TURN_METHODS = [
 @pytest.mark.parametrize("method", NON_TURN_METHODS)
 def test_the_classified_non_turn_methods_are_admitted_whatever_they_carry(method: str) -> None:
     assert verdict(method, {"session": "S", "message": "x", "model": "anything"}) == READABLE
+
+
+# The orchestrator ruling on the five methods the Council rows do not name (integrated commit 1).
+RULING_ADMITTED = ["set_prefs", "delete_session", "cleanup_attachments", "unshare_session"]
+
+
+@pytest.mark.parametrize("method", RULING_ADMITTED)
+def test_the_ruling_admits_the_methods_that_take_no_model_input_like_set_title(method: str) -> None:
+    row = flow_turn.TABLE[method]
+    assert row.rule == flow_turn.TABLE["set_title"].rule == flow_turn.ADMIT
+    assert not row.checked  # no field is read and no lookup is made
+    assert (
+        verdict(method, {"session": "S", "user": "x@example.test", "prefs": {"a": 1}}) == READABLE
+    )
+    for field in ("message", "answers", "comment", "title"):
+        assert field not in row.params, (method, field)
+
+
+def test_set_general_access_is_refused_because_it_can_widen_a_session() -> None:
+    row = flow_turn.TABLE["set_general_access"]
+    assert row.params == ("session", "access") and row.rule == flow_turn.REFUSE and row.checked
+    for access in ("Restricted", "Everyone", "", None, 3):
+        assert (
+            reason("set_general_access", {"session": "S", "access": access})
+            == flow_turn.METHOD_REFUSED
+        )
+    assert reason("set_general_access", {}) == flow_turn.METHOD_REFUSED  # whatever the form carries
+    assert (
+        flow_turn.turn_verdict("set_general_access", [], pinned_model=PINNED).reason
+        == flow_turn.UNREADABLE
+    )
+
+
+def test_only_set_general_access_and_screen_result_are_always_refused() -> None:
+    refuse = {name for name, row in flow_turn.TABLE.items() if row.rule == flow_turn.REFUSE}
+    assert refuse == {"set_general_access"}
+    always = {
+        name
+        for name in flow_turn.TABLE
+        if reason(name, {"session": "S", "model": PINNED}) == flow_turn.METHOD_REFUSED
+    }
+    assert always == {"screen_result", "set_general_access"}
 
 
 # --- T18: contact data in the typed text ------------

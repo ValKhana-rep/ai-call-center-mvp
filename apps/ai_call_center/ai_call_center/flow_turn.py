@@ -21,6 +21,10 @@ Rules (refusal, never a rewrite; fail closed):
   admitted when no content field is present.
 * ``screen_result`` is refused; a non-empty ``submit_feedback`` comment is refused; ``set_model`` and
   ``create_session`` refuse any model other than the pinned one (``flow_turn_method_refused``).
+* Orchestrator ruling (integrated commit 1, 2026-12-10), the five methods the Council rows do not name: ``set_prefs``,
+  ``delete_session`` and ``cleanup_attachments`` carry no model input and are admitted with no text check, like
+  ``set_title``; ``unshare_session`` only narrows who can open a session and is admitted; ``set_general_access`` can widen a
+  session to every user, which is out of pilot scope, and is refused ``flow_turn_method_refused`` on a pilot session.
 
 The names this module returns are reason codes only. It never logs, stores or raises typed text.
 """
@@ -61,6 +65,7 @@ SCREEN = "screen"
 FEEDBACK = "feedback"
 SET_MODEL = "set_model"
 CREATE = "create"
+REFUSE = "refuse"  # a method that is never admitted on a pilot session
 
 # How the guard finds the session (or agent) a method addresses.
 SCOPE_SESSION = "session"
@@ -118,7 +123,7 @@ TABLE: dict[str, Row] = {
 	"list_shares": Row(("session",), READ),
 	"share_session": Row(("session", "user"), ADMIT),
 	"unshare_session": Row(("session", "user"), ADMIT),
-	"set_general_access": Row(("session", "access"), ADMIT),
+	"set_general_access": Row(("session", "access"), REFUSE),
 	"find_users": Row(("query",), READ, SCOPE_NONE),
 	"sync_session": Row(("session",), READ),
 	"submit_feedback": Row(("run_name", "rating", "comment"), FEEDBACK, SCOPE_RUN),
@@ -154,7 +159,7 @@ def turn_verdict(
 		return Verdict(UNREADABLE) if not verified or _has_content_field(form) else Verdict()
 	if rule == NO_TEXT:
 		return Verdict(UNREADABLE) if _has_content_field(form) else Verdict()
-	if rule == SCREEN:
+	if rule in (SCREEN, REFUSE):
 		return Verdict(METHOD_REFUSED)
 	if rule == FEEDBACK:
 		return _feedback(form)
