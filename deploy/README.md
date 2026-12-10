@@ -30,7 +30,7 @@ bash deploy/build-image.sh
 
 [`compose/Containerfile.ai-call-center`](compose/Containerfile.ai-call-center) is our own multi-stage Containerfile, **derived minimally from** frappe_docker v4.2.0 [`images/custom/Containerfile`](https://github.com/frappe/frappe_docker/blob/v4.2.0/images/custom/Containerfile). The upstream file cannot consume verified sources: it runs `bench init --frappe-branch <tag> --apps_path`, which clones frappe and every app by tag inside the build and strips `.git`, and it installs unpinned `frappe-bench`, Node (`nvm install 24`) and Yarn. Our differences:
 
-1. **Sources by commit.** The builder stage runs `pins.py fetch` (by SHA, HEAD asserted) and then hands the verified local checkouts to Bench 5.31.1: `bench init --frappe-path /home/frappe/verified/frappe` (no `--frappe-branch`, so Bench never resolves a tag) and `bench get-app /home/frappe/verified/<app>` for erpnext, crm, telephony and helpdesk. Bench clones the local path, so `apps/<app>` keeps the verified commit; `pins.py verify-apps` asserts it before `.git` is removed. `apps/ai_call_center` is copied from this repository.
+1. **Sources by commit.** The builder stage runs `pins.py fetch` (by SHA, HEAD asserted) and then hands the verified local checkouts to Bench 5.31.1: `bench init --frappe-path /home/frappe/verified/frappe` (no `--frappe-branch`, so Bench never resolves a tag) and `bench get-app /home/frappe/verified/<app>` for erpnext, crm, telephony, helpdesk and insights. Bench clones the local path, so `apps/<app>` keeps the verified commit; `pins.py verify-apps` asserts it before `.git` is removed. `apps/ai_call_center` is copied from this repository.
 2. **Tooling pinned and verified.** `frappe-bench` from the hash-locked [`requirements-bench.txt`](requirements-bench.txt) (`pip --require-hashes`), then `bench --version` asserted; Node from the sha256-verified official tarball (placed where upstream's nvm layout puts it, so `PATH` is unchanged); Yarn from the sha512-verified npm tarball; the wkhtmltopdf `.deb` sha256-verified; the `# syntax=` frontend pinned by digest.
 3. **frappe_docker resources** (nginx template, entrypoints) come from a named build context that is a `git archive` of the verified frappe_docker commit.
 4. One build (no separate `custom-base` image); assets are built once with `bench build` after all apps are present.
@@ -91,7 +91,7 @@ The script is safe to re-run and distinguishes three site states:
 
 **Safe recovery for (ii):** inspect `sites/<site>` and the `db_name` in its `site_config.json`. If it is a failed first creation with no data to keep, drop it explicitly with `"${FRAPPE_COMPOSE[@]}" exec backend bench drop-site <site> --no-backup --force` (prompts for the MariaDB root password), or move the directory aside and drop its database by hand, then re-run the script. If the database is merely unreachable, fix connectivity and re-run.
 
-Apps are installed in dependency order — `telephony` (required by `helpdesk`), `erpnext`, `crm`, `helpdesk`, `ai_call_center` (requires `erpnext` + `helpdesk`) — followed by `bench migrate` and `bench version` on every run. `ai_call_center` seeds its synthetic data from `ai_call_center/seed/` on install and every migrate (see [`../apps/ai_call_center/README.md`](../apps/ai_call_center/README.md)).
+Apps are installed in dependency order — `telephony` (required by `helpdesk`), `erpnext`, `crm`, `helpdesk`, `insights` (configured per §5.1), `ai_call_center` (requires `erpnext` + `helpdesk`) — followed by `bench migrate` and `bench version` on every run. `ai_call_center` seeds its synthetic data from `ai_call_center/seed/` on install and every migrate (see [`../apps/ai_call_center/README.md`](../apps/ai_call_center/README.md)).
 
 **Encryption key and the service user's API key (FND-02):** `create-site.sh` persists the site's `encryption_key` (`bench execute frappe.utils.password.get_encryption_key`, output discarded) before installing apps. Frappe v16.56.0 creates that key lazily on first use, and request-serving processes cache `site_config.json` for up to 60 s (`frappe.config._cached_get_site_config`); a worker whose cached config predates the key generates a *different* key and overwrites `site_config.json`, after which secrets encrypted under the first key fail with "Encryption key is invalid". This is what made API secrets generated about a minute after site creation unusable during FND-02's first host phase. With the key persisted at creation time no process can see a key-less config. The seeded service user `ai-receptionist@example.test` (role `AI Receptionist` only) ships **without** keys. Provision its key after `create-site.sh` has finished, as Administrator, either in Desk (User → Settings → API Access → *Generate Keys*; the secret is shown once) or from the CLI straight into a protected file — never onto a terminal or into the repository:
 
@@ -111,10 +111,24 @@ Store key and secret only in the receptionist runtime's secret store; rotate eve
 The target demo host (`target demo host`, 2 cores / 4 threads) is **below the recommended 4 vCPU / 16 GB** in the architecture specification. Mitigations:
 
 - Reduce Gunicorn concurrency (`GUNICORN_WORKERS=2`, `GUNICORN_THREADS=2` in [`compose/.env.example`](compose/.env.example); drop to `GUNICORN_WORKERS=1` if RAM is tight).
-- Do not install `frappe/insights` or extra analytics apps.
+- `frappe/insights` is installed **only with the security settings in the next subsection** (owner directive 2026-12-10). No other analytics app is allowed on the demo host. Insights adds in-process Python dependencies to every Gunicorn worker that serves its pages, so its RAM cost must be measured on OMEN staging before it reaches the demo host.
 - Keep n8n on SQLite ([`compose/compose.n8n.yaml`](compose/compose.n8n.yaml)) rather than adding a second database container.
 - Keep LiveKit media on LiveKit Cloud rather than self-hosting LiveKit Server + TURN.
 - Limit Frappe background workers to one short/default queue worker if memory pressure occurs.
+
+### 5.1 Insights security settings (required)
+
+Insights (`frappe/insights`, pinned in `pins.json`, installed by `create-site.sh`) reads the site database through Desk permissions. Its default configuration is not safe for ACC data, so every site where it is installed must have all of the following set. A site that does not match is not compliant.
+
+1. **No Data Store copies of ACC doctypes.** Never mark an ACC doctype or any table that holds call, session, appointment or ticket data as stored (`stored = 1`). The Data Store `sync_tables` job copies rows with no per-user check.
+2. **AI Action Log is excluded** from every Insights data source, query and dashboard. Its read access and retention are still open (L14, `docs/15`). Management may use the count-only `ai_actions_audited` metric from `mis.py` instead.
+3. **No public dashboards.** Share dashboards only with named roles.
+4. **`Run as owner` is off** on every chart and dashboard. With it on, the chart runs with the owner's rights and ignores the reader's Desk permissions.
+5. **Native SQL and scripts are admin-only.** Grant `Insights Admin` to one or two named people only.
+
+Also: grant `Insights User` only to named management users. That role makes the user a System User with Desk and MCP sign-in, so it must be reviewed against the MCP-execute-disabled rule. No AI principal receives any Insights role. Insights must not read `TP Call Log` numbers or transcripts, nor the free-text `reason` and `details` fields.
+
+The exact Insights setting names are to be confirmed on OMEN staging before the first real-data use. Source: `E:\acc-work\frappe-upgrade\R3-INSIGHTS.md` and `R6-INFRA-SECURITY.md` section 5.
 
 ## 6. Verification Scope and Deferred Steps
 

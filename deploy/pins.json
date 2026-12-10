@@ -41,6 +41,14 @@
       "version": "16.3.0",
       "commit_sha": "937f42f453c59e0ab4267360a50b687f6d5b3f45",
       "license": "AGPL-3.0"
+    },
+    {
+      "name": "insights",
+      "url": "https://github.com/frappe/insights",
+      "ref": "v3.51.2",
+      "version": "3.51.2",
+      "commit_sha": "5e46a016035d55d70739a6eb7f0cc97f8bee4341",
+      "license": "AGPL-3.0"
     }
   ],
   "bench": {

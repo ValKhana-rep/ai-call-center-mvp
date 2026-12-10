@@ -23,7 +23,7 @@ SITE_NAME="${SITE_NAME:-demo-clinic.localhost}"
 # MariaDB host scope for the site's DB user. Must cover the backend containers' addresses on the
 # Compose network; the default matches Docker's default bridge pools (172.17.0.0/16-172.31.0.0/16).
 DB_USER_HOST_SCOPE="${DB_USER_HOST_SCOPE:-172.%.%.%}"
-APPS_IN_ORDER=(telephony erpnext crm helpdesk ai_call_center)
+APPS_IN_ORDER=(telephony erpnext crm helpdesk insights ai_call_center)
 
 ENVFILE=(python3 "${REPO_ROOT}/deploy/lib/envfile.py")
 
