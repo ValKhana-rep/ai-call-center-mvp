@@ -99,7 +99,8 @@ def redact(text: str) -> tuple[str, int]:
 #   digits (``2026-12-018765550199``, ``876-555-2026-12-01``) is not a standalone date and is masked with its run.
 #   Known false positives accepted (safe direction): any 7+ digit run, e.g. an IPv4 address ``192.168.100.200``,
 #   a 16-digit number, a ticket ID directly followed by a phone number, two 4-digit ticket IDs joined by a comma
-#   (``tickets 0032, 0033``), ``pages 12, 34, 56, 78``, a ``dd/mm/yyyy`` date, a date next to another number
+#   (``tickets 0032, 0033``), ``pages 12, 34, 56, 78``, an amount of 7+ digits (``10,000,000``; ``1,000,000`` stays),
+#   a ``dd/mm/yyyy`` date, a date next to another number
 #   (``2026-12-01 5 tickets``, ``0032<LF>2026-12-01``), a ``+`` number or 11-digit number followed by a 2-9 digit
 #   number after a gap (``+1 876 555 0199, 15 minutes``), seven or more digit words in a row or in a list.
 #   Known limits (NOT masked; a requester who sets out to leak a number can still do it): ``oh`` for zero,
