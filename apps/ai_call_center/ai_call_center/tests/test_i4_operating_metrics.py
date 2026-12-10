@@ -99,7 +99,7 @@ class TestUsageStoredOnEnd(UsageTestCase):
 		session_id, _token, response = self.end_with(partial)
 		self.assertEqual(response.status, 200, response.body)
 		frappe.db.rollback()
-		row = frappe.get_doc("AI Session", session_id)
+		row = frappe.db.get_value("AI Session", session_id, "*", as_dict=True)  # raw columns: get_doc reads NULL numbers as 0
 		self.assertIsNone(row.usage_stt_audio_seconds)
 		self.assertIsNone(row.usage_e2e_latency_mean_seconds)
 		self.assertIsNone(row.usage_tts_characters)
@@ -111,7 +111,7 @@ class TestUsageStoredOnEnd(UsageTestCase):
 		session_id, _token, response = self.end_with({**MEASURED, "model": "i4-unpriced-model"})
 		self.assertEqual(response.status, 200, response.body)
 		frappe.db.rollback()
-		row = frappe.get_doc("AI Session", session_id)
+		row = frappe.db.get_value("AI Session", session_id, "*", as_dict=True)
 		self.assertEqual(row.usage_llm_input_tokens, 1_000_000)
 		self.assertIsNone(row.usage_estimated_cost)
 
@@ -119,7 +119,7 @@ class TestUsageStoredOnEnd(UsageTestCase):
 		session_id, _token, response = self.end_with(None)
 		self.assertEqual(response.status, 200, response.body)
 		frappe.db.rollback()
-		row = frappe.get_doc("AI Session", session_id)
+		row = frappe.db.get_value("AI Session", session_id, "*", as_dict=True)
 		self.assertEqual(row.state, "ended")
 		self.assertIsNone(row.usage_recorded_at)
 		self.assertIsNone(row.usage_estimated_cost)

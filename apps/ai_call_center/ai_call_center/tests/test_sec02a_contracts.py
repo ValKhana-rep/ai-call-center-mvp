@@ -36,7 +36,8 @@ NEW_DOCTYPES = (SETTINGS, SESSION, CHALLENGE)
 TRUSTED_RUNTIME = "ai-trusted-runtime@example.test"
 TRUSTED_ROLE = "AI Trusted Runtime"
 # Fields that hold (derived) credential, code or contact material: exactly these, never a raw value.
-SENSITIVE_RE = re.compile(r"token|code|credential|secret|pepper|password|contact_ref|salt")
+# "tokens" (plural) is an LLM usage counter (I4 usage_llm_*_tokens), never a credential; credential fields are singular.
+SENSITIVE_RE = re.compile(r"token(?!s\b)|code|credential|secret|pepper|password|contact_ref|salt")
 SENSITIVE_FIELDS = {
 	SETTINGS: {"pepper_secret"},
 	SESSION: {"token_hash", "token_salt"},
