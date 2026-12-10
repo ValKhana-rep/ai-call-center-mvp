@@ -2,9 +2,9 @@
 
 Frappe v16.64.0 serves MCP ``resources/*`` and ``skills/*`` to every Desk user (``frappe/mcp/server.py``), and
 v16.56.0 through v16.65.0 add the ``QUERY`` HTTP verb to ``/api/resource``, ``/api/v2/document`` and
-``/api/v2/doctype/<dt>/count`` (``frappe/api/v1.py``, ``frappe/api/v2.py``). The pinned site is Frappe 16.56.0, where the
-MCP methods below answer ``Unknown MCP method`` and ``QUERY`` is not routed. These tests run the same requests against
-the current gate, so they hold whichever Frappe is installed:
+``/api/v2/doctype/<dt>/count`` (``frappe/api/v1.py``, ``frappe/api/v2.py``). The pinned site is Frappe 16.65.0. On the
+previous pin, 16.56.0, the MCP methods below answer ``Unknown MCP method`` and ``QUERY`` is not routed. These tests run
+the same requests against the current gate, so they hold whichever Frappe is installed:
 
 * a Nod record role holder: every MCP method other than the protocol set and ``tools/call`` is refused before dispatch
   (``nod_mcp._gate``, default deny), and ``QUERY`` on ``/api/v2/mcp`` is refused by the gate's POST-only rule;

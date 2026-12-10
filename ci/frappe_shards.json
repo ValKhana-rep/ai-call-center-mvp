@@ -87,6 +87,10 @@
       "tests": 11,
       "seconds": 0.5
     },
+    "ai_call_center.tests.test_i6b_http_verbs": {
+      "tests": 12,
+      "seconds": 1
+    },
     "ai_call_center.tests.test_journal": {
       "tests": 18,
       "seconds": 20.9
@@ -131,6 +135,10 @@
       "tests": 64,
       "seconds": 110.1
     },
+    "ai_call_center.tests.test_pr49_query_doc_methods": {
+      "tests": 9,
+      "seconds": 20
+    },
     "ai_call_center.tests.test_role_rename_guard": {
       "tests": 6,
       "seconds": 30
@@ -152,8 +160,8 @@
       "seconds": 80.5
     },
     "ai_call_center.tests.test_sec02d_staff_sessions": {
-      "tests": 20,
-      "seconds": 33.2
+      "tests": 25,
+      "seconds": 45
     },
     "ai_call_center.tests.test_sec02e_verification": {
       "tests": 30,
