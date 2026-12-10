@@ -124,6 +124,277 @@ class QueryDocMethodSiteTests(ManagementTestCase):
 					("AI Action Log", "AAL-1"),
 				)
 
+	# --- round 5 (Neon R2): the method Frappe will execute is resolved; every candidate target is considered ---------
+
+	def _run(
+		self,
+		verb: str,
+		path: str,
+		*,
+		label: str,
+		json_body: object = None,
+		query: dict[str, str] | None = None,
+	) -> tuple[object, dict[str, str]]:
+		correlation = self.residue.correlation(label)
+		headers = {**self._caller.auth, **ACCEPT, **correlation}
+		return http(verb, path, headers=headers, json_body=json_body, query=query), correlation
+
+	def _setup_caller(self, label: str) -> str:
+		"""A token-authenticated System Manager (read, not write, on the protected log) and one protected row."""
+		self._caller = self.residue.user(label, ["System Manager"])
+		return self._protected_row(self._caller.user)
+
+	def test_query_run_doc_method_with_docs_as_a_dict_or_a_json_string_is_refused_and_audited(self) -> None:
+		"""Neon R2 #1: v1 ``run_doc_method(method, docs, ...)`` takes ONE document in ``docs`` (``handler.py:296-318``: a
+		dict or a JSON string, ``frappe.parse_json``), which the target extraction read only as a list. QUERY ran it under
+		``read`` permission."""
+		name = self._setup_caller("pr49-r5-docs")
+		for verb in ("QUERY", "POST"):
+			for shape in ("dict", "json_string", "list", "json_string_list"):
+				with self.subTest(verb=verb, shape=shape):
+					document: object = {"doctype": "AI Action Log", "name": name}
+					docs: object = {
+						"dict": document,
+						"json_string": json.dumps(document),
+						"list": [document],
+						"json_string_list": json.dumps([document]),
+					}[shape]
+					response, correlation = self._run(
+						verb,
+						"/api/method/run_doc_method",
+						label=f"docs-{verb}-{shape}",
+						json_body={"method": "add_comment", "docs": docs},
+					)
+					self._assert_refused_and_audited(response, correlation, name)
+
+	def test_every_spelling_of_run_doc_method_is_refused_on_a_protected_doctype_and_audited(self) -> None:
+		"""Neon R2 #2: the route did not decide the method. v1 ``/method/<path:m>`` runs ``m`` up to the first ``/``
+		(``api/v1.py:36``), the handler accepts the shorthand and the dotted name, and a ``cmd`` form value is dispatched
+		on any path before ``/api/`` routing (``app.py:122``). None of these matched the old route pattern."""
+		name = self._setup_caller("pr49-r5-spelling")
+		body = {"method": "add_comment", "docs": {"doctype": "AI Action Log", "name": name}}
+		target = {"method": "add_comment", "dt": "AI Action Log", "dn": name}
+		cases: list[tuple[str, str, dict[str, object]]] = [
+			("QUERY", "/api/v1/method/run_doc_method", {"json_body": body}),
+			("QUERY", "/api/method/frappe.handler.run_doc_method", {"json_body": body}),
+			("QUERY", "/api/v1/method/frappe.handler.run_doc_method", {"json_body": body}),
+			("QUERY", "/api/method/run_doc_method/extra", {"json_body": body}),
+			("QUERY", "/api/v1/method/frappe.handler.run_doc_method/extra/more", {"json_body": body}),
+			("QUERY", "/", {"query": {"cmd": "run_doc_method", **target}}),
+			("QUERY", "/", {"query": {"cmd": "frappe.handler.run_doc_method", **target}}),
+			("QUERY", "/api/resource/ToDo", {"query": {"cmd": "run_doc_method", **target}}),
+			("QUERY", "/api/v2/document/ToDo", {"query": {"cmd": "run_doc_method", **target}}),
+			("POST", "/", {"json_body": {"cmd": "run_doc_method", **target}}),
+		]
+		for index, (verb, path, kwargs) in enumerate(cases):
+			with self.subTest(verb=verb, path=path, via=sorted(kwargs)):
+				response, correlation = self._run(
+					verb,
+					path,
+					label=f"spelling-{index}",
+					json_body=kwargs.get("json_body"),
+					query=kwargs.get("query"),  # type: ignore[arg-type]
+				)
+				self._assert_refused_and_audited(response, correlation, name)
+
+	def test_a_decoy_doctype_key_does_not_shadow_the_protected_document(self) -> None:
+		"""Neon R2 #3: ``_native_target`` returned the first AUDITED target, so ``doctype=Contact`` (audited, not protected)
+		shadowed ``document={AI Action Log}``, which Frappe's v2 ``run_doc_method`` actually runs. Every candidate is
+		now considered and the audit row names the protected one."""
+		name = self._setup_caller("pr49-r5-decoy")
+		protected = {"doctype": "AI Action Log", "name": name}
+		decoy = {"doctype": "Contact", "name": "PR49-DECOY"}
+		cases: list[tuple[str, str, dict[str, object]]] = [
+			(
+				"QUERY",
+				"/api/v2/method/run_doc_method",
+				{"doctype": "Contact", "method": "add_comment", "document": protected},
+			),
+			(
+				"POST",
+				"/api/v2/method/run_doc_method",
+				{"doctype": "Contact", "method": "add_comment", "document": json.dumps(protected)},
+			),
+			(
+				"QUERY",
+				"/api/v2/method/run_doc_method",
+				{"doctype": "ToDo", "method": "x", "document": protected},
+			),
+			(
+				"QUERY",
+				"/api/method/run_doc_method",
+				{"method": "add_comment", "dt": "Contact", "docs": protected},
+			),
+			(
+				"QUERY",
+				"/api/method/run_doc_method",
+				{"method": "add_comment", "dt": "Contact", "dn": "PR49-DECOY", "docs": json.dumps(protected)},
+			),
+			("QUERY", "/api/method/run_doc_method", {"method": "add_comment", "docs": [decoy, protected]}),
+			(
+				"QUERY",
+				"/api/method/run_doc_method",
+				{"method": "add_comment", "docs": [decoy] * 300 + [protected]},
+			),
+			(
+				"QUERY",
+				"/api/method/run_doc_method",
+				{"method": "add_comment", "doc": decoy, "docs": protected},
+			),
+			# The path names an unprotected doctype and the form the protected one: both are candidates.
+			(
+				"QUERY",
+				"/api/resource/Contact/PR49-DECOY",
+				{"run_method": "add_comment", "dt": "AI Action Log", "dn": name},
+			),
+			# A DocType name's case and trailing space must not hide it (MariaDB compares them loosely).
+			(
+				"QUERY",
+				"/api/method/run_doc_method",
+				{"method": "add_comment", "dt": "ai action log", "dn": name},
+			),
+			(
+				"QUERY",
+				"/api/method/run_doc_method",
+				{"method": "add_comment", "dt": "AI Action Log ", "dn": name},
+			),
+		]
+		for index, (verb, path, body) in enumerate(cases):
+			with self.subTest(verb=verb, path=path, body=sorted(body)):
+				response, correlation = self._run(verb, path, label=f"decoy-{index}", json_body=body)
+				self._assert_refused_and_audited(response, correlation, name)
+
+	def test_a_document_method_on_a_protected_doctype_is_refused_for_every_verb(self) -> None:
+		"""Opus R2 info note, closed by the same resolver: GET and POST reach these routes with ``read`` permission only
+		(v1 ``run_doc_method`` checks ``read`` for every verb, ``handler.py:313-318``; v2 GET maps to ``read``)."""
+		name = self._setup_caller("pr49-r5-verbs")
+		document = {"doctype": "AI Action Log", "name": name}
+		cases: list[tuple[str, str, dict[str, object]]] = [
+			(
+				"GET",
+				"/api/method/run_doc_method",
+				{"query": {"method": "add_comment", "dt": "AI Action Log", "dn": name}},
+			),
+			(
+				"POST",
+				"/api/method/run_doc_method",
+				{"json_body": {"method": "add_comment", "dt": "AI Action Log", "dn": name}},
+			),
+			("GET", f"/api/v2/document/AI Action Log/{name}/method/add_comment/", {}),
+			("GET", f"/api/resource/AI Action Log/{name}", {"query": {"run_method": "add_comment"}}),
+			(
+				"GET",
+				"/api/v2/method/run_doc_method",
+				{"query": {"method": "add_comment", "document": json.dumps(document)}},
+			),
+		]
+		for index, (verb, path, kwargs) in enumerate(cases):
+			with self.subTest(verb=verb, path=path):
+				response, correlation = self._run(
+					verb,
+					path,
+					label=f"verbs-{index}",
+					json_body=kwargs.get("json_body"),
+					query=kwargs.get("query"),  # type: ignore[arg-type]
+				)
+				self._assert_refused_and_audited(response, correlation, name)
+		# A plain read of the record is not a document method and is not touched.
+		response, correlation = self._run("GET", f"/api/resource/AI Action Log/{name}", label="verbs-read")
+		self.assertEqual(getattr(response, "status", None), 200, getattr(response, "body", None))
+		self.assertEqual(self.residue.audit_by_correlation(correlation["X-Correlation-ID"]), [])
+
+	def test_an_unprotected_document_is_not_refused_under_any_spelling(self) -> None:
+		self._setup_caller("pr49-r5-unprotected")
+		missing = {"doctype": "ToDo", "name": "PR49-R5-NO-SUCH-TODO"}
+		for index, (verb, path, kwargs) in enumerate(
+			(
+				(
+					"QUERY",
+					"/api/v1/method/run_doc_method",
+					{"json_body": {"method": "get_title", "docs": missing}},
+				),
+				(
+					"QUERY",
+					"/api/method/frappe.handler.run_doc_method",
+					{"json_body": {"method": "get_title", "docs": missing}},
+				),
+				(
+					"QUERY",
+					"/",
+					{
+						"query": {
+							"cmd": "run_doc_method",
+							"method": "get_title",
+							"dt": "ToDo",
+							"dn": "PR49-R5-NO-SUCH-TODO",
+						}
+					},
+				),
+			)
+		):
+			with self.subTest(verb=verb, path=path):
+				_response, correlation = self._run(
+					verb,
+					path,
+					label=f"unprot-{index}",
+					json_body=kwargs.get("json_body"),
+					query=kwargs.get("query"),  # type: ignore[arg-type]
+				)
+				# Frappe answers (the record does not exist); the boundary refused nothing, so it wrote no audit row.
+				self.assertEqual(self.residue.audit_by_correlation(correlation["X-Correlation-ID"]), [])
+
+	def test_protected_document_target_collects_every_candidate(self) -> None:
+		protected = {"doctype": "AI Action Log", "name": "AAL-1"}
+		cases: list[tuple[str, dict[str, object], tuple[str, str | None] | None]] = [
+			("/api/method/run_doc_method", {"docs": protected}, ("AI Action Log", "AAL-1")),
+			("/api/method/run_doc_method", {"docs": json.dumps(protected)}, ("AI Action Log", "AAL-1")),
+			(
+				"/api/method/run_doc_method",
+				{"docs": [{"doctype": "Contact"}] * 500 + [protected]},
+				("AI Action Log", "AAL-1"),
+			),
+			(
+				"/api/method/run_doc_method",
+				{"dt": "AI Action Log", "dn": "AAL-2"},
+				("AI Action Log", "AAL-2"),
+			),
+			(
+				"/api/method/run_doc_method",
+				{"doctype": "Contact", "dt": "AI Action Log", "dn": "AAL-2"},
+				("AI Action Log", "AAL-2"),
+			),
+			(
+				"/api/v2/method/run_doc_method",
+				{"doctype": "Contact", "document": protected},
+				("AI Action Log", "AAL-1"),
+			),
+			("/api/resource/AI Settings/AI Settings", {}, ("AI Settings", "AI Settings")),
+			("/api/v2/document/AI Settings/AI Settings/method/x/", {}, ("AI Settings", "AI Settings")),
+			(
+				"/api/method/run_doc_method",
+				{"dt": "ai settings ", "dn": "AI Settings"},
+				("AI Settings", "AI Settings"),
+			),
+			("/api/method/run_doc_method", {"docs": {"doctype": "Contact", "name": "C"}}, None),
+			("/api/method/run_doc_method", {"docs": "not json", "document": 5, "doc": [1, 2]}, None),
+			("/api/resource/ToDo/x", {}, None),
+		]
+		for path, form, expected in cases:
+			with self.subTest(path=path, form=str(form)[:80]):
+				self.assertEqual(boundary._protected_document_target(path, form), expected)
+
+	def test_alias_resolution_follows_frappes_own_lookup(self) -> None:
+		self.assertTrue(boundary._is_run_doc_method_alias("frappe.handler.run_doc_method"))
+		self.assertFalse(boundary._is_run_doc_method_alias("frappe.ping"))
+		self.assertFalse(boundary._is_run_doc_method_alias("no_such_app.module.run_doc_method"))
+		self.assertFalse(boundary._is_run_doc_method_alias("frappe.no_such_module.run_doc_method"))
+		self.assertFalse(boundary._is_run_doc_method_alias("not_dotted"))
+		# An ``override_whitelisted_methods`` entry changes what Frappe runs for a name (``handler.py:59``): resolved.
+		with mock.patch.object(
+			frappe, "override_whitelisted_method", return_value="frappe.handler.run_doc_method"
+		):
+			self.assertTrue(boundary._is_run_doc_method_alias("frappe.ping"))
+
 
 class QueryCsrfSiteTests(ManagementTestCase):
 	"""The cookie-session CSRF branch of ``boundary.refuse_query_doc_methods``."""
@@ -139,20 +410,72 @@ class QueryCsrfSiteTests(ManagementTestCase):
 		session_token: str = "good-csrf-token",
 		authorization: str | None = None,
 		sid: str = "cookie-sid-0123456789",
+		path: str | None = None,
+		form: dict[str, object] | None = None,
 	) -> None:
 		def header(name: str) -> str | None:
 			if name == "Authorization":
 				return authorization
 			return token if name == boundary.CSRF_HEADER_NAME else None
 
-		request = SimpleNamespace(method="QUERY", path=self.PATH, form={})
+		request = SimpleNamespace(method="QUERY", path=path or self.PATH, form={})
 		session = frappe._dict(user=self.USER, sid=sid, data={"csrf_token": session_token})
 		with (
 			mock.patch.object(frappe, "request", request, create=True),
+			mock.patch.object(frappe.local, "form_dict", form or {}, create=True),
 			mock.patch.object(frappe, "session", session),
 			mock.patch.object(frappe, "get_request_header", side_effect=header),
 		):
 			boundary.refuse_query_doc_methods(None)
+
+	def test_cookie_session_on_a_cmd_dispatched_route_needs_the_csrf_token(self) -> None:
+		"""Neon R2 #2: a ``cmd`` form value is dispatched on any path (``app.py:122``) and every spelling of
+		``run_doc_method`` is one method, so the cookie-session CSRF rule applies to all of them, not to one URL."""
+		routes = (
+			("/", {"cmd": "run_doc_method"}),
+			("/", {"cmd": "frappe.handler.run_doc_method"}),
+			("/api/resource/ToDo", {"cmd": "run_doc_method"}),
+			("/api/v2/document/ToDo", {"cmd": "frappe.handler.run_doc_method"}),
+			("/api/v1/method/run_doc_method", {}),
+			("/api/method/frappe.handler.run_doc_method", {}),
+			("/api/v1/method/frappe.handler.run_doc_method", {}),
+			("/api/method/run_doc_method/extra", {}),
+		)
+		for path, form in routes:
+			with self.subTest(path=path, form=form):
+				with self.assertRaises(frappe.PermissionError):
+					self._call(token=None, path=path, form=dict(form))
+				with self.assertRaises(frappe.PermissionError):
+					self._call(token="wrong", path=path, form=dict(form))
+				self._call(token="good-csrf-token", path=path, form=dict(form))  # the token passes
+				# A token-authenticated caller (sid is the user name) is not checked here.
+				self._call(token=None, path=path, form=dict(form), sid=self.USER)
+
+	def test_a_cmd_that_names_another_method_is_not_a_document_method(self) -> None:
+		"""``cmd`` wins on every path: a document-method URL with ``cmd=frappe.ping`` runs ``ping`` and needs no token."""
+		self._call(token=None, path=self.PATH, form={"cmd": "frappe.ping"})
+		self._call(token=None, path="/api/v2/method/run_doc_method", form={"cmd": "frappe.ping"})
+
+	def test_http_cookie_session_without_csrf_on_a_cmd_dispatched_route_is_403(self) -> None:
+		_principal, desk = self.desk("pr49-cmd-csrf", ["System Manager"])
+		cookie_only = {"Cookie": desk["Cookie"], **ACCEPT}
+		target = {
+			"method": "get_title",
+			"dt": "ToDo",
+			"dn": "PR49-CSRF",
+		}  # a missing ToDo: only the guard answers 403
+		for path, query in (
+			("/", {"cmd": "run_doc_method", **target}),
+			("/", {"cmd": "frappe.handler.run_doc_method", **target}),
+			("/api/resource/ToDo", {"cmd": "run_doc_method", **target}),
+			("/api/v1/method/run_doc_method", target),
+			("/api/method/frappe.handler.run_doc_method", target),
+			("/api/v1/method/frappe.handler.run_doc_method", target),
+			("/api/method/run_doc_method/extra", target),
+		):
+			with self.subTest(path=path, query=sorted(query)):
+				response = http("QUERY", path, headers=cookie_only, query=query)
+				self.assertEqual(response.status, 403, response.body)
 
 	def test_cookie_session_without_the_csrf_token_is_refused(self) -> None:
 		with self.assertRaises(frappe.PermissionError):
