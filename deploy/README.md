@@ -137,11 +137,17 @@ Two more rules (owner decisions 3 and 4, 2026-12-10) are enforced by the same ho
 
 **Dashboards are deferred.** Insights is installed and configured, but no dashboard, chart or query is shipped. The MIS/DSS requirements must be determined and approved by the owner first (owner scope correction, 2026-12-10). Settings 1 to 7 already apply to any dashboard someone creates in the meantime.
 
+**Guarded Insights endpoints (owner decisions 3 and 4).** Two Insights 3.51.2 gaps are closed by `override_whitelisted_methods` wrappers in `ai_call_center.upstream_guard` (`GUARDED_UPSTREAM_CALLS`), which apply on every route (`/api/method`, `/api/v2`, MCP `call_method`, Flow `call_api`):
+
+- `insights.api.view.get_dashboard_image` (POST) and `get_dashboard_preview` (GET) draw or serve a dashboard as a JPEG and never call Insights' `can_export`, so setting 6 did not cover them. They are now refused unless Insights' own `can_download()` passes for the caller, so while `allow_download = 0` only Insights admins and Administrator can use them. Ordinary users get no dashboard card thumbnail (Insights falls back to a placeholder).
+- `insights.api.ai.search.search_content`, `search_columns`, `insights.api.ai.lineage.describe_query` and `insights.api.ai.verify.verify_workbook` are refused for every caller, System Manager and Administrator included. No Insights screen calls them.
+
+Re-check both lists on every Insights pin bump (new `api/ai/*` modules, new whitelisted export or image methods).
+
 **Known limitations (each needs an owner decision; none is fixed here):**
 
-- Insights 3.51.2 `api/ai/*` endpoints are whitelisted to `Insights User` and cannot be switched off by a setting. Setting 7 stops an Insights role from granting AI or Flow access, but an `Insights User` can still call those endpoints.
 - Whether an `Insights User` can reach Frappe MCP is unverified.
-- The dashboard JPEG endpoint has no download gate, so `allow_download = 0` does not cover it.
+- Paged row reads (`get_chart_data` with `page`, the `get_drill_*` endpoints) are gated by Insights' row-read rule, not by `allow_download`, so setting 6 covers file downloads only. Dashboard card thumbnails for ordinary users are likewise an open decision.
 
 The exact Insights setting names are to be confirmed on OMEN staging before the first real-data use. Source: `E:\acc-work\frappe-upgrade\R3-INSIGHTS.md` and `R6-INFRA-SECURITY.md` section 5.
 

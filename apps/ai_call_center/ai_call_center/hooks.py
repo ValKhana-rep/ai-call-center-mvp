@@ -163,6 +163,15 @@ override_whitelisted_methods = {
 		"ai_call_center.upstream_guard.sidebar_unmark_as_standard"
 	),
 	"frappe.desk.doctype.dock.dock.unmark_as_standard": "ai_call_center.upstream_guard.dock_unmark_as_standard",
+	# Insights (owner decisions 3 and 4; upstream_guard.GUARDED_UPSTREAM_CALLS): the dashboard image and preview need
+	# Insights' own `can_download`; the four `api/ai/*` endpoints are refused for every caller. The test modules that
+	# re-export these natives are listed in reexports.py.
+	"insights.api.view.get_dashboard_image": "ai_call_center.upstream_guard.insights_dashboard_image",
+	"insights.api.view.get_dashboard_preview": "ai_call_center.upstream_guard.insights_dashboard_preview",
+	"insights.api.ai.search.search_content": "ai_call_center.upstream_guard.insights_search_content",
+	"insights.api.ai.search.search_columns": "ai_call_center.upstream_guard.insights_search_columns",
+	"insights.api.ai.lineage.describe_query": "ai_call_center.upstream_guard.insights_describe_query",
+	"insights.api.ai.verify.verify_workbook": "ai_call_center.upstream_guard.insights_verify_workbook",
 	# Upload route guard (upload_guard, docs/12 §1.11): frappe.handler.upload_file resolves a form ``method`` without the
 	# override map, so the override sits on the dispatch of every name (legacy cmd, v1, v2, MCP call_method; the dotted
 	# aliases are frappe.handler.upload_file, frappe.api.v2.upload_file and helpdesk.extends.data_import.upload_file), and
