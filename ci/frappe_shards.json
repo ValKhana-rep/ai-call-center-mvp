@@ -83,6 +83,10 @@
       "tests": 73,
       "seconds": 40.0
     },
+    "ai_call_center.tests.test_flow_turn_exposure": {
+      "tests": 7,
+      "seconds": 8
+    },
     "ai_call_center.tests.test_flow_install": {
       "tests": 3,
       "seconds": 1
