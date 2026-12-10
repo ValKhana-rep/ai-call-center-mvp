@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.core.doctype.user.user import generate_keys
+from frappe.installer import update_site_config
 from frappe.utils import get_bench_path, now_datetime
 
 from ai_call_center import boundary, management, nod_access, staff_sessions
@@ -55,6 +56,9 @@ class ManagementTestCase(BoundaryTestCase):
 		# Registered first, so it runs last (after Residue.cleanup has deleted the test users).
 		self.addCleanup(self._remove_unowned_rows)
 		super().setUp()
+		# I2b / D2: execute_action refuses every caller while the site-wide execute policy is off. These tests prove the
+		# execution paths work with the policy on; the refusal with it off is in tests/test_flow_guard.py.
+		self.configure_execute_switch(1)
 		# Fixture users get no assignment e-mail (CI builds no assets; see test_nod02b_read_tools.QuietResidue).
 		self.residue = QuietResidue()
 		self.addCleanup(self.residue.cleanup)
@@ -68,6 +72,24 @@ class ManagementTestCase(BoundaryTestCase):
 		self.started = now_datetime()
 		self.started_epoch = time.time()
 		self.addCleanup(self._cleanup)
+
+	def configure_execute_switch(self, value: Any) -> None:
+		"""Site config for the site-wide execute policy (``management.EXECUTE_POLICY_FLAG``), restored after the test."""
+		key = management.EXECUTE_POLICY_FLAG
+		absent = object()
+		persisted = frappe.get_site_config().get(key, absent)  # snapshot: a reused site may carry an explicit value
+		in_memory = frappe.local.conf.get(key, absent)
+		update_site_config(key, value)
+		frappe.local.conf[key] = value
+
+		def restore() -> None:
+			update_site_config(key, "None" if persisted is absent else persisted)  # "None" removes the key
+			if in_memory is absent:
+				frappe.local.conf.pop(key, None)
+			else:
+				frappe.local.conf[key] = in_memory
+
+		self.addCleanup(restore)
 
 	# --- cleanup ----------------------------------------------------------------------------------
 

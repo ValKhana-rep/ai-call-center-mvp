@@ -1,0 +1,1365 @@
+"""Frappe Flow origin guards (I2 + I2b; docs/12 §2.7; R4 C1-C3, C10-C14; Council D2).
+
+Frappe Flow (framework v16.60+, beta) runs its agents in a separate harness. Flow runs a tool in one of two ways, and
+the guards cover both (Frappe v16.65.0, ``frappe/flow/daemon/callback.py``):
+
+* **Callback (HTTP).** The harness POSTs to ``/api/method/frappe.flow.daemon.callback.callback`` with its
+  ``X-Harness-Token`` (``_authenticate``), then ``tool_callback`` runs the tool as the session owner
+  (``frappe.set_user(session.owner)``). A tool that is not a background tool runs inside that request. The generic
+  ``call_api`` tool runs any whitelisted method in-process with ``frappe.call`` (``frappe/flow/tools/builtins.py``).
+* **Background job.** A tool with ``background`` set (``run_report`` on prepared reports) is queued by ``_enqueue``
+  as ``frappe.enqueue("frappe.flow.daemon.callback.run_background_tool", ...)``. The job runs in an RQ worker with no
+  HTTP request, so the request path alone cannot identify it. :func:`mark_flow_background_job` marks it through the
+  ``before_job`` hook, and :func:`refuse_flow_job` refuses the in-process ACC path while the mark is set.
+
+Frappe Flow sets no marker of its own on ``frappe.local``. So ACC's marker is the request (callback) or the job
+method (background job). A header, an outer URL check or a role match alone is not enough to identify every Flow
+tool run; the boundary also refuses the operations Flow must never reach (approve, execute) on both paths.
+
+**What the gate covers, and what it does not.** The callback gate sees **client tools only**: the tools Flow runs inside
+Frappe through the callback (``FlowAgent.client_tools``, ``frappe/flow/doctype/flow_agent/flow_agent.py:207-253``). The
+daemon-side tools (``web_fetch``, ``web_search``, ``subagent``, ``read``, ``grep``: ``SERVER_TOOL_SLUGS``,
+``frappe/flow/tools/builtins.py:35-36``, and every Flow Tool of ``type = Server``) run in the Flow daemon and never call
+back to Frappe, so **no request-time gate can see or refuse them**. They are controlled by configuration instead, and
+the controls fail closed: :func:`validate_flow_agent` refuses to save an agent that ACC principals can use and that
+enables one of them, :func:`admit_flow_session` refuses to start a session of such an agent for an ACC principal, and
+:func:`assert_flow_controls` flags existing agents in that state.
+
+This module does not import Flow, so it works on Frappe 16.56 with no Flow app installed. Tests simulate the markers
+(``tests/test_flow_guard.py``).
+
+* :func:`is_flow_origin` (C3 detection): the current request dispatches the Flow harness callback by any route, or the
+  current job is a Flow background tool. :func:`refuse_flow_origin` is called by ``management.approve_action`` and
+  ``execute_action``.
+* :func:`refuse_flow_job` (C3, background): run from ``boundary._authorized_request`` for the in-process path.
+* :func:`refuse_guest_flow_api` (C11): the guest Flow API (``frappe/flow/api/guest.py``) is refused at the boundary on
+  every route that can dispatch it (:func:`dispatched_names`).
+* :func:`gate` (C1, C13, C14): run from :func:`ai_call_center.boundary.enforce` on the callback. The callback is
+  accepted on its one canonical route only, and only with the harness token. A **client** tool run by a principal with
+  an ACC role may use only the Flow built-ins ``run_report`` and ``call_api`` (checked by type and origin, not by
+  name) for the ACC reports, and nothing else; every other client tool is refused server-side (default deny). Tool runs
+  of Flow Triggers are refused. An allowed report is refused with ``masking_unavailable`` until the Flow masking hook
+  (:func:`flow_masking_hook`, PR #55) exists. A Flow Trigger session is refused for every owner when it starts
+  (:func:`admit_flow_session`), before any model turn.
+* **Pilot-only admission, default deny (owner directive 2026-12-10).** No unmasked customer data may reach an external AI
+  provider, and that includes a Flow user without an ACC role (a System Manager, any Flow User). So **every** Flow Session
+  of **every** owner is refused unless its agent is in :data:`FLOW_ALLOWED_AGENTS` and its owner holds
+  :data:`FLOW_PILOT_ROLE` (:func:`admission_refusal`). :func:`admit_flow_session` (``before_insert``) applies it to a new
+  session, before any daemon session or model turn; :func:`gate` applies it again to the callback of an existing session
+  (``flow_session_not_admitted``), which covers the tool callbacks of sessions created before the guard, and
+  :func:`refuse_flow_session_turn` applies it to a typed turn, an approval answer, a browser screen result or a compaction
+  on an existing session (``run``, ``resume``, ``screen_result``, ``compact`` of ``frappe.flow.api.api``) before Flow
+  dispatches it. The allowed set starts empty, so Flow is unusable until PR #52 adds the pilot agent (see the constant's
+  comment). **What is enforced is exactly this**: a new session, a tool callback, and those four API methods. An in-flight
+  run, server-side code that calls ``FlowSession.chat`` directly, the daemon-side tools an old session started with, and a
+  row written with raw SQL are NOT covered: ``flow_sessions_not_admitted`` must be empty (a cutover precondition), every
+  pre-existing session ended before the pilot opens, and the embedding model empty with no knowledge sources. Other residuals (docs/12 §2.7): text the pilot types or attaches, and a
+  later model switch inside a pilot session. Knowledge ingestion has no session: :func:`refuse_flow_knowledge_source` and
+  :func:`refuse_flow_embedding_model` default-deny new sources and embedding models; existing ones are cutover items.
+* :func:`audit_report_read`: one names-only success row for a report served to a Flow tool run.
+* :func:`validate_flow_agent`, :func:`admit_flow_session`, :func:`assert_flow_controls` (C11-C13): the configuration
+  controls. :func:`assert_flow_controls` runs ``after_migrate``, flags and never changes. See its docstring.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import re
+from collections.abc import Callable, Iterable, Mapping
+from hmac import compare_digest
+from typing import Any
+
+import frappe
+
+from ai_call_center import boundary, nod_access, nod_mcp
+
+FLOW_CALLBACK_METHOD = "frappe.flow.daemon.callback.callback"  # frappe/flow/daemon/lifecycle.py:136-138
+FLOW_CALLBACK_MODULE = "frappe.flow.daemon.callback"
+FLOW_BACKGROUND_METHOD = (
+	"frappe.flow.daemon.callback.run_background_tool"  # frappe/flow/daemon/callback.py (_enqueue)
+)
+FLOW_GUEST_MODULE = "frappe.flow.api.guest"
+FLOW_GUEST_PREFIX = f"{FLOW_GUEST_MODULE}."  # frappe/flow/api/guest.py: start, send, entries, can_stream
+FLOW_GUEST_METHODS = frozenset(
+	{"start", "send", "entries", "can_stream"}
+)  # frappe/flow/api/guest.py:38,49,60,67
+FLOW_USER_ROLE = "Flow User"  # frappe/flow/permissions.py FLOW_USER_ROLE
+FLOW_SECRET_KEY = "flow_server_secret"  # frappe/flow/daemon/callback.py:_authenticate
+FLOW_HARNESS_HEADER = "X-Harness-Token"  # frappe/flow/daemon/callback.py:_authenticate
+# The one route the harness uses (``callback_url``: lifecycle.py:136-138). The callback on any other route is refused.
+_FLOW_CANONICAL_ROUTE = re.compile(r"/api/method/frappe\.flow\.daemon\.callback\.callback/?")
+# Frappe's method routes (frappe/api/__init__.py:91-96 mounts the v1 rules at /api and /api/v1, the v2 rules at /api/v2).
+# DOTALL, like werkzeug's ``path`` converter: a newline in a path never hides a method name.
+_METHOD_ROUTE = re.compile(r"/api(/v1|/v2)?/method/(.*)", re.DOTALL)
+_FUNCTION_PATH = re.compile(r"\w+(\.\w+)+")  # frappe/flow/tools/builtins.py is_function_path
+FLOW_AUDIT_ACTION = "flow.tool_refused"
+FLOW_JOB_AUDIT_ACTION = "flow.job_refused"
+FLOW_GUEST_AUDIT_ACTION = "flow.guest_api_refused"
+FLOW_CALLBACK_AUDIT_ACTION = "flow.callback_refused"
+FLOW_SESSION_AUDIT_ACTION = "flow.session_refused"
+FLOW_REPORT_AUDIT_ACTION = "flow.report_read"
+FLOW_REPORT_READ_REASON = "flow_report_read"
+UNKNOWN_NAME = "(unknown)"
+MAX_TICKET_IDS = 50
+
+# Every role ACC defines (seed/01_role.json, seed/07_ai_automation.json). A principal holding any of them is restricted.
+ACC_ROLES = frozenset(
+	{
+		nod_access.SUPERVISOR_ROLE,
+		nod_access.MANAGER_ROLE,
+		"AI Receptionist",
+		"AI Trusted Runtime",
+		"AI Automation",
+	}
+)
+# The one method a Flow ``call_api`` may reach: the ACC report runner. The earlier targets ``ticket_detail`` and
+# ``request_action`` are removed (PR #45 review R1): Flow's ``call_api`` runs a covered ACC method inside the callback
+# request, where the boundary has no authorized request for it (``boundary._authorized_request`` refuses it with
+# ``route_not_authorized``), so they could never run. The Flow assistant is reports-only. execute_action is a TARGET for
+# MCP only, and approve_action is not a target at all: neither is reachable from Flow, with the execute policy on or off.
+FLOW_ACC_TARGETS = frozenset({nod_mcp.QUERY_REPORT})
+FLOW_ACC_REPORT_TOOL = "run_report"
+FLOW_CALL_TOOL = "call_api"
+# The Flow built-ins an ACC principal may use, with the import path of the genuine tool (``_ensure_tool``:
+# frappe/flow/lib/agent.py:173-210 writes each built-in as the Flow Tool ``frappe/<name>``, type Imported, system
+# generated, import path ``<module>.<attribute>``).
+FLOW_BUILTIN_IMPORTS = {
+	FLOW_ACC_REPORT_TOOL: "frappe.flow.tools.builtins.run_report",
+	FLOW_CALL_TOOL: "frappe.flow.tools.builtins.call_api",
+}
+# The largest ``limit`` a Flow ``run_report`` may ask for: the largest report the ACC team queue ever returns
+# (``ai_team_queue.MAX_ROWS``; asserted equal by the tests). A larger value is clamped, never refused.
+FLOW_REPORT_MAX_LIMIT = 500
+# Flow's own tool names, the only tool names an audit row may carry (``BUILTIN_TOOLS``: frappe/flow/tools/builtins.py:1280-1305).
+# Any other name is attacker- or administrator-chosen free text and is recorded as ``(unknown)``.
+FLOW_BUILTIN_TOOL_NAMES = frozenset(
+	{
+		"find_doctypes",
+		"describe",
+		"find_apis",
+		"describe_api",
+		"read_records",
+		"run_report",
+		"read",
+		"grep",
+		"subagent",
+		"web_fetch",
+		"web_search",
+		"search_docs",
+		"search_knowledge",
+		"search_attachments",
+		"read_attachment",
+		"update_memory",
+		"load_skill",
+		"create",
+		"update",
+		"delete",
+		"run_action",
+		"call_api",
+		"execute",
+		"read_screen",
+		"request_secret",
+	}
+)
+# The daemon-side Flow built-ins (``SERVER_TOOL_SLUGS``: frappe/flow/tools/builtins.py:35-36). They run in the Flow
+# daemon and never call back, so no gate can see them. Flow Tool names are ``frappe/<slug>`` (``builtin_name``).
+DAEMON_TOOL_SLUGS = frozenset({"read", "grep", "subagent", "web_fetch", "web_search"})
+DAEMON_TOOL_NAMES = frozenset(f"frappe/{slug}" for slug in DAEMON_TOOL_SLUGS)
+SERVER_TOOL_TYPE = "Server"  # Flow Tool ``type`` option (frappe/flow/doctype/flow_tool/flow_tool.json:49-58)
+# A Flow Trigger run is a Flow Session with ``source = "Trigger"`` (``flow_session.json:52-58``, options ``Manual`` and
+# ``Trigger``). ``triggers.fire`` (frappe/flow/triggers/triggers.py:70-117, a worker job) calls ``Agent.run(...,
+# source="Trigger")`` (:110-112), and ``new_session`` (frappe/flow/lib/session.py:72-84) inserts the session with that
+# ``source`` (:78) before it creates the daemon session.
+FLOW_TRIGGER_SOURCE = "Trigger"
+FLOW_TRIGGER_REFUSAL = "flow_trigger_refused"
+# Masking contract (docs/12 §2.7; PR #55 provides the hook). Until the hook below is importable, every Flow report path
+# for an ACC principal is refused with ``MASKING_UNAVAILABLE``.
+FLOW_MASKING_MODULE = "ai_call_center.flow_mask"
+FLOW_MASKING_FUNCTION = "mask_callback_body"
+MASKING_UNAVAILABLE = "masking_unavailable"
+# Pilot-only session admission, default deny (owner directive 2026-12-10: no unmasked customer data reaches an external
+# AI provider; MASKING-AND-FLOW-EGRESS-PLAN part 2). A Flow Session is admitted only when its agent is in
+# ``FLOW_ALLOWED_AGENTS`` AND its owner holds ``FLOW_PILOT_ROLE``. **How PR #52 plugs in:** add the pilot agent's Flow Agent
+# name (``ACC Management Assistant``) to ``FLOW_ALLOWED_AGENTS``, and the approved model id(s) to ``FLOW_APPROVED_MODELS``;
+# nothing else in this module changes. Both start EMPTY in PR #45, so no Flow session is admitted for anyone (System
+# Managers included) until #52 adds the pilot agent. They are code constants on purpose: a site setting could be edited
+# by the same administrators the control is meant to bind.
+FLOW_PILOT_ROLE = nod_access.MANAGER_ROLE
+FLOW_ALLOWED_AGENTS: frozenset[str] = frozenset()
+# The provider MODEL IDs (``Flow Model.model_id``, e.g. ``openrouter/...``) the owner approved, never the Flow Model's
+# document name (its title: ``flow_model.json`` ``autoname: field:title``). Checked by :func:`_flow_model_approved`.
+FLOW_APPROVED_MODELS: frozenset[str] = frozenset()
+# Knowledge ingestion sends source content to the embedding provider with no session (round 4, Sol 2): a Flow Knowledge
+# Source of a ``source_type`` outside this set cannot be created or saved, and an embedding model whose model id is not in
+# ``FLOW_APPROVED_MODELS`` cannot be configured. Empty: no knowledge source and no embedding model for anyone.
+FLOW_ALLOWED_KNOWLEDGE_SOURCE_TYPES: frozenset[str] = frozenset()
+# The Flow session-turn API (``frappe/flow/api/api.py``): the four methods that send content to the daemon, and so to the
+# model provider, for a session that already exists: ``run`` (typed turn, attachments, memory), ``resume`` (approval answers),
+# ``screen_result`` (what the browser panel shows) and ``compact`` (summary run).
+FLOW_API_MODULE = "frappe.flow.api.api"
+FLOW_API_PREFIX = f"{FLOW_API_MODULE}."
+FLOW_TURN_METHODS: frozenset[str] = frozenset({"run", "resume", "screen_result", "compact"})
+FLOW_KNOWLEDGE_AUDIT_ACTION = "flow.knowledge_refused"
+FLOW_KNOWLEDGE_SOURCE_REFUSAL = "flow_knowledge_source_refused"
+FLOW_EMBEDDING_MODEL_REFUSAL = "flow_embedding_model_refused"
+# ``frappe.get_roles("Administrator")`` returns every role, so the role check would admit it. The pilot is a named
+# manager, never Administrator or Guest: both are refused whatever the roles say.
+FLOW_NEVER_ADMITTED_OWNERS = frozenset({"Administrator", "Guest"})
+FLOW_SESSION_NOT_ADMITTED = "flow_session_not_admitted"
+FLOW_AGENT_SCOPE_REFUSAL = "flow_agent_scope_refused"
+
+
+class FlowOriginRefused(boundary.Forbidden):
+	"""A call that originates from Flow (an agent, a Flow session or a Flow background job) reached a method that only
+	a native Desk call may use."""
+
+	code = "flow_origin_refused"
+
+
+class FlowToolRefused(boundary.Forbidden):
+	"""A Flow tool run by an ACC principal (or a Flow Trigger run) that is outside the fixed ACC tool set (C1, C14)."""
+
+	code = "flow_tool_refused"
+
+
+class FlowGuestApiRefused(boundary.Forbidden):
+	"""A call to the guest Flow API (C11). Refused for every caller, signed in or not."""
+
+	code = "flow_guest_api_refused"
+
+
+class FlowCallbackRefused(boundary.Forbidden):
+	"""The Flow callback reached by a route other than the canonical one, or without the harness token."""
+
+	code = "flow_callback_refused"
+
+
+class FlowSessionRefused(boundary.Forbidden):
+	"""A Flow session that pilot-only admission refuses (:func:`admission_refusal`): an owner without the pilot role, an
+	agent outside the allowed set, an agent that enables daemon-side tools or sub-agents, or a Flow Trigger session."""
+
+	code = "flow_session_refused"
+
+
+class FlowKnowledgeRefused(boundary.Forbidden):
+	"""A Flow Knowledge Source, or an embedding model, that is not explicitly allowed (round 4): ingestion sends source
+	content to the embedding provider with no session."""
+
+	code = "flow_knowledge_refused"
+
+
+# --- detection (C3, C11) --------------------------------------------------------------------------------
+
+
+def _request_path(request: Any) -> str:
+	"""The request path as a string (empty when there is none or it is not text)."""
+	path = getattr(request, "path", "")
+	return path if isinstance(path, str) else ""
+
+
+def dispatched_names() -> frozenset[str]:
+	"""Every method name the current HTTP request can dispatch, as written and after Frappe's own override.
+
+	Mirrors Frappe v16.65.0 routing, so no route reaches a method without being seen here:
+
+	* ``cmd``: ``frappe/app.py:121-131`` dispatches a truthy ``cmd`` form or query value on ANY path, before the API router.
+	* ``/api/method/<path:method>`` and ``/api/v1/method/...`` (v1, ``frappe/api/v1.py:35-39,147``): the first path
+	  segment is the method, and further segments are ignored (``/api/method/<m>/anything`` dispatches ``<m>``).
+	* ``/api/v2/method/<method>`` (v2, ``frappe/api/v2.py:31-54,310``): the method, or ``<doctype>/<method>`` (a doctype
+	  controller module, never a Flow function; its first segment is still returned, so the check stays conservative).
+	* ``/api/v2/mcp`` ``call_method`` (``frappe/mcp/tools/methods.py:call_method`` calls ``v2.handle_rpc_call``): the
+	  method the tool call names.
+
+	Both the requested name and its ``override_whitelisted_methods`` replacement are returned. Empty with no request."""
+	request = getattr(frappe.local, "request", None)
+	if request is None:
+		return frozenset()
+	names: set[str] = set()
+	form = getattr(frappe.local, "form_dict", None)
+	if isinstance(form, dict):
+		cmd = form.get("cmd")
+		if isinstance(cmd, str) and cmd:
+			names.add(cmd)
+	path = _request_path(request)
+	if path in (boundary.MCP_PATH, f"{boundary.MCP_PATH}/"):
+		target = boundary._mcp_target(form)
+		if target:
+			names.add(target)
+	elif match := _METHOD_ROUTE.fullmatch(path):
+		raw = match.group(2)
+		if match.group(1) == "/v2":
+			parts = [part for part in raw.split("/") if part]
+			if parts:
+				names.add(parts[0])
+		else:
+			names.add(raw.split("/")[0])
+	names.discard("")
+	for name in tuple(names):
+		try:
+			names.add(str(frappe.override_whitelisted_method(name)))
+		except Exception:
+			continue  # an override that cannot be resolved dispatches nothing
+	return frozenset(names)
+
+
+def _flow_function(name: str) -> str | None:
+	"""``"callback"`` or ``"guest"`` when ``name`` resolves to the Flow harness callback or a guest Flow API method, else
+	None. By name, and for any other Flow-namespaced name by the function it actually resolves to, so a re-export of
+	either function under another module path is still recognised."""
+	if name == FLOW_CALLBACK_METHOD:
+		return "callback"
+	if name.startswith(FLOW_GUEST_PREFIX):
+		return "guest"
+	if not name.startswith("frappe.flow."):
+		return None
+	try:
+		fn = frappe.get_attr(name)
+	except Exception:
+		return None
+	module, function = getattr(fn, "__module__", ""), getattr(fn, "__name__", "")
+	if module == FLOW_GUEST_MODULE:
+		return "guest"
+	if module == FLOW_CALLBACK_MODULE and function == "callback":
+		return "callback"
+	return None
+
+
+def _flow_callback_request() -> bool:
+	"""The current HTTP request dispatches the Flow harness tool callback, by any route (path, version alias, ``cmd``,
+	trailing segments or MCP ``call_method``)."""
+	return any(_flow_function(name) == "callback" for name in dispatched_names())
+
+
+def _turn_method_of(name: str) -> str | None:
+	"""The Flow session-turn method (:data:`FLOW_TURN_METHODS`) that ``name`` dispatches, else None. By name, and for any
+	other Flow-namespaced name by the function it resolves to (a re-export of the same function)."""
+	if name.startswith(FLOW_API_PREFIX):
+		suffix = name[len(FLOW_API_PREFIX) :]
+		return suffix if suffix in FLOW_TURN_METHODS else None
+	if not name.startswith("frappe.flow."):
+		return None
+	try:
+		fn = frappe.get_attr(name)
+	except Exception:
+		return None
+	function = getattr(fn, "__name__", "")
+	if getattr(fn, "__module__", "") == FLOW_API_MODULE and function in FLOW_TURN_METHODS:
+		return str(function)
+	return None
+
+
+def _flow_turn_method() -> str | None:
+	"""The Flow session-turn method the current request dispatches (any route: path, version alias, ``cmd`` or MCP
+	``call_method``), as one of the fixed labels in :data:`FLOW_TURN_METHODS`, else None."""
+	for name in sorted(dispatched_names()):
+		method = _turn_method_of(name)
+		if method is not None:
+			return method
+	return None
+
+
+def _turn_arguments(form: Any) -> Any:
+	"""The arguments the dispatched method receives: ``form_dict``, or for MCP ``call_method`` the call's own ``args``
+	(Frappe swaps them into ``form_dict`` for the call: ``frappe/mcp/tools/methods.py:call_method``).
+
+	A truthy ``cmd`` wins on every path (``frappe/app.py:121-135`` dispatches it before the API router, so even a request
+	to ``/api/v2/mcp`` never reaches the MCP handler): the method then receives the top-level ``form_dict``, whatever MCP
+	call the body also carries (R4-1)."""
+	if isinstance(form, dict) and isinstance(form.get("cmd"), str) and form["cmd"]:
+		return form
+	path = _request_path(getattr(frappe.local, "request", None))
+	if path in (boundary.MCP_PATH, f"{boundary.MCP_PATH}/"):
+		call = boundary.mcp_call(form)
+		if call is not None and call.tool == boundary.MCP_CALL_TOOL:
+			return call.args
+	return form
+
+
+def refuse_flow_session_turn() -> None:
+	"""Round 4 (PR #45 review R3, Sol 1 / Opus R3-1): refuse a typed turn, an approval answer, a browser screen result or a
+	compaction on a Flow Session that would not pass admission today, before Flow dispatches it.
+
+	``admit_flow_session`` runs when a session is inserted, and the callback backstop in :func:`gate` stops only tool
+	callbacks. A session that already exists is otherwise served by ``frappe.flow.api.api.run`` (text, attachments, memory
+	block), ``resume``, ``screen_result`` (what the open Desk form shows: the browser posts it straight to the daemon, no
+	callback) and ``compact``, which check only Flow's own agent and model access. This is the request-level hook (the
+	same ``auth_hooks`` entry, ``boundary.enforce``, as the callback gate): when the request dispatches one of those four
+	methods, the session it names is refused unless its owner AND the caller both pass :func:`admission_refusal` for its
+	agent, and a Trigger session is always refused. Audited as ``flow.session_refused`` (reason, method label and violation count only).
+
+	Not covered (docs/12 §2.7): server-side Python that calls ``FlowSession.chat`` directly (in Flow v16.65 only the guest
+	API, which is refused at the boundary, and ``Agent.run``/``new_session``, which insert a new session first), and a
+	session that is already running a turn (an in-flight run continues; its tool callbacks are refused)."""
+	method = _flow_turn_method()
+	caller = frappe.session.user
+	if method is None or not caller or caller == "Guest":
+		return  # Frappe itself refuses a Guest call to a method that is not allow_guest
+	form = _turn_arguments(getattr(frappe.local, "form_dict", None))
+	session_id = form.get("session") if isinstance(form, dict) else None
+	if not isinstance(session_id, str) or not session_id.strip():
+		return  # Flow refuses a missing or non-text session itself, before any daemon call
+	session = _session(session_id.strip())
+	if session is None:
+		return  # an unknown session: Flow refuses it itself
+	owner, source, agent = session
+	reason: str | None = FLOW_TRIGGER_REFUSAL if source == FLOW_TRIGGER_SOURCE else None
+	count = 0
+	if reason is None:
+		# The owner (whose memory, tools and context the turn carries) and the caller (whose text and screen it carries)
+		# must each be admitted: a shared session cannot be used to type into a pilot session from a non-pilot account.
+		refusal = admission_refusal(owner, agent)
+		if refusal is None and caller != owner:
+			refusal = admission_refusal(caller, agent)
+		if refusal is not None:
+			reason, count = refusal
+	if reason is None:
+		return
+	details: dict[str, Any] = {"refusal": reason, "method": method}
+	if count:
+		details["count"] = count
+	_refuse(FlowSessionRefused, FLOW_SESSION_AUDIT_ACTION, actor=caller, details=details, result_code=reason)
+
+
+def _canonical_callback_route() -> bool:
+	"""The callback reached the one route the harness uses: ``/api/method/frappe.flow.daemon.callback.callback``, no
+	``cmd`` and no MCP. ``X-Harness-Token`` is checked separately (:func:`_harness_token_valid`)."""
+	path = _request_path(getattr(frappe.local, "request", None))
+	form = getattr(frappe.local, "form_dict", None)
+	has_cmd = isinstance(form, dict) and bool(form.get("cmd"))
+	return bool(_FLOW_CANONICAL_ROUTE.fullmatch(path)) and not has_cmd
+
+
+def _harness_token_valid() -> bool:
+	"""Whether the request carries the Flow harness secret: the check Flow makes in ``_authenticate``
+	(``frappe/flow/daemon/callback.py:101-105``), made here first so ACC never reads or attributes anything for a request
+	that has not proven it is the harness."""
+	secret = frappe.conf.get(FLOW_SECRET_KEY) or ""
+	headers = getattr(getattr(frappe.local, "request", None), "headers", None)
+	given = headers.get(FLOW_HARNESS_HEADER, "") if headers is not None else ""
+	if not isinstance(secret, str) or not secret or not isinstance(given, str):
+		return False
+	return compare_digest(given.encode(), secret.encode())
+
+
+def flow_job_origin() -> bool:
+	"""The current background job is a Flow background tool run (marked by :func:`mark_flow_background_job`)."""
+	job = getattr(frappe.local, "job", None)
+	return bool(job) and bool(job.get("flow_origin"))
+
+
+def is_flow_origin() -> bool:
+	"""Whether the current call is a Flow tool run: the harness callback request (by any route), or a Flow background
+	tool job.
+
+	Both are needed. Flow runs ``run_report`` on prepared reports in an RQ job
+	(``frappe.flow.daemon.callback.run_background_tool``, enqueued from the callback), and that job has no request.
+	A native Desk, MCP or REST request, or any other job, is not a Flow origin.
+	"""
+	return _flow_callback_request() or flow_job_origin()
+
+
+def refuse_flow_origin() -> None:
+	"""C3: refuse the calling method when the call originates from Flow. Called first by approve and execute."""
+	if is_flow_origin():
+		raise FlowOriginRefused("flow_origin_refused")
+
+
+def mark_flow_background_job(method: str | None = None, **_ignored: Any) -> None:
+	"""``before_job`` hook (hooks.py): mark a Flow background tool job, before its method runs.
+
+	Frappe calls every ``before_job`` hook with the job's method name, after it set ``frappe.local.job`` for this job
+	(``frappe/utils/background_jobs.py`` ``_execute_job``). The mark lives on that job record, so it ends with the job
+	and does not leak into a later job or into the caller of a synchronous job. Any other job is left unmarked.
+	"""
+	if method != FLOW_BACKGROUND_METHOD:
+		return
+	job = getattr(frappe.local, "job", None)
+	if job is None:
+		frappe.local.job = frappe._dict(method=method, flow_origin=True)
+		return
+	job["flow_origin"] = True
+
+
+def refuse_flow_job(method_name: str) -> None:
+	"""C3 (background): the in-process ACC path refuses a Flow background job. Called by ``boundary._authorized_request``
+	when there is no HTTP request. Audited in its own transaction, names only, before any read."""
+	if not flow_job_origin():
+		return
+	_refuse(
+		FlowOriginRefused,
+		FLOW_JOB_AUDIT_ACTION,
+		actor=frappe.session.user or "Guest",
+		details={"method": _short(method_name), "job": FLOW_BACKGROUND_METHOD},
+		result_code=FlowOriginRefused.code,
+	)
+
+
+# --- guest Flow API (C11) ----------------------------------------------------------------------------
+
+
+def _guest_api_method() -> str | None:
+	"""The guest Flow API method this request dispatches, as a stable label: its name when it is one of the four
+	published methods, ``(unknown)`` for any other guest-module function, None when the request is not that API."""
+	label: str | None = None
+	for name in sorted(dispatched_names()):
+		if _flow_function(name) != "guest":
+			continue
+		suffix = name[len(FLOW_GUEST_PREFIX) :] if name.startswith(FLOW_GUEST_PREFIX) else ""
+		if suffix in FLOW_GUEST_METHODS:
+			return suffix
+		label = UNKNOWN_NAME
+	return label
+
+
+def refuse_guest_flow_api() -> None:
+	"""C11: refuse every call to ``frappe.flow.api.guest`` (start, send, entries, can_stream), for every caller, on every
+	route that dispatches it (:func:`dispatched_names`: the v1, v2 and legacy ``cmd`` forms and ``call_method``).
+
+	Flow's guest chat runs tools as Guest without asking for approval, so it is closed at the boundary, not by
+	configuration. The ``public`` flag on a Flow Agent is then inert for these calls (see :func:`assert_flow_controls`).
+	The audit row carries the method name only when it is one of the four published ones (never free text from the path).
+	"""
+	if not boundary._has_request():
+		return
+	method = _guest_api_method()
+	if method is None:
+		return
+	_refuse(
+		FlowGuestApiRefused,
+		FLOW_GUEST_AUDIT_ACTION,
+		actor=frappe.session.user or "Guest",
+		details={"method": method},
+		result_code=FlowGuestApiRefused.code,
+	)
+
+
+# --- allowlist (C1, C14) ------------------------------------------------------------------------------
+
+
+def refusal_for(roles: Iterable[str], tool: Any, args: Any) -> str | None:
+	"""The refusal reason for one Flow **client** tool run as a user with ``roles``, or None when it may run.
+
+	Pure (no database, no request): :func:`gate` supplies the owner's roles and the tool call. Only principals with an
+	ACC role are restricted here (a non-ACC owner is refused earlier: :func:`gate` calls :func:`admission_refusal` for every
+	session, so a session of an owner without the pilot role never reaches this function).
+	Only client tools reach the callback at all; the daemon-side tools (``web_fetch``, ``web_search``, ``subagent``,
+	``read``, ``grep``, Server-type tools) never call back, so this function never sees them (module docstring).
+
+	For an ACC principal, the only tools that may run are the two Flow built-ins ``run_report`` (an ACC report, with an
+	optional integer ``limit``) and ``call_api`` to the ACC report runner :data:`FLOW_ACC_TARGETS`. Every other tool
+	name, including ``ticket_detail`` and ``request_action`` through ``call_api``, ``run_action``, ``execute``,
+	generic reads, create, update, delete, dispatch, scripts, attachments, knowledge search, secrets, memory and
+	external tools, is refused: default deny. That ``tool`` is the genuine built-in of that name, and that the report
+	runner is the function Frappe would execute, is checked by :func:`execution_refusal`.
+	"""
+	if not set(roles) & ACC_ROLES:
+		return None
+	if not isinstance(tool, str):
+		return "flow_tool_not_allowed"
+	if tool == FLOW_ACC_REPORT_TOOL:
+		if not isinstance(args, dict):
+			return "flow_arguments_invalid"
+		if set(args) - (nod_mcp.REPORT_ARGUMENTS | {"limit"}):
+			return "report_argument_not_allowed"  # fail closed on any extra key, as on the call_api path
+		if "limit" in args:
+			limit = args["limit"]
+			if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+				return "report_limit_invalid"
+		filters = args.get("filters")
+		refusal = nod_mcp.report_refusal(
+			{"report_name": args.get("report_name"), "filters": {} if filters is None else filters}
+		)
+		return refusal["reason"] if refusal else None
+	if tool != FLOW_CALL_TOOL:
+		return "flow_tool_not_allowed"  # default-deny: every other built-in and external tool
+	if not isinstance(args, dict):
+		return "flow_arguments_invalid"
+	method = args.get("method")
+	if not isinstance(method, str) or not _FUNCTION_PATH.fullmatch(method) or method not in FLOW_ACC_TARGETS:
+		return (
+			"flow_target_not_allowed"  # approve, execute, ticket_detail, a record method, or any other method
+		)
+	inner = args.get("args")
+	if inner is None:
+		inner = {}  # no arguments at all; anything present but not an object is refused below
+	if not isinstance(inner, dict):
+		return "flow_arguments_invalid"
+	refusal = nod_mcp.report_refusal(inner)  # the same report and filter rules as the MCP gate
+	return refusal["reason"] if refusal else None
+
+
+def _call_name(flow_tool_name: str) -> str:
+	"""What the model (and the callback's ``tool`` argument) calls a Flow Tool: ``tool_call_name``
+	(``frappe/flow/tools/builtins.py:49``): ``frappe/read`` is ``read``, ``crm/read_records`` is ``crm__read_records``."""
+	return flow_tool_name.removeprefix("frappe/").replace("/", "__")
+
+
+def tool_identity_refusal(tool_rows: Iterable[Mapping[str, Any]], tool: str) -> str | None:
+	"""Pure: ``flow_tool_identity_refused`` unless every enabled Flow Tool of the agent that answers to the call name
+	``tool`` is Flow's own built-in of that name, and there is one.
+
+	Flow resolves a callback by the call name alone (``frappe/flow/daemon/callback.py:115``), so a Script or Imported
+	Flow Tool, or a Server tool, that answers to ``run_report`` or ``call_api`` would pass a name check and run other
+	code. The genuine built-in is identified by its origin: the Flow Tool ``frappe/<name>``, type ``Imported``, system
+	generated, with the built-in's import path. ``tool_rows`` are the agent's Flow Tools (``name``, ``type``,
+	``import_path``, ``is_system_generated``)."""
+	expected_path = FLOW_BUILTIN_IMPORTS.get(tool)
+	if expected_path is None:
+		return "flow_tool_identity_refused"
+	matches = [row for row in tool_rows if _call_name(str(row.get("name") or "")) == tool]
+	if not matches:
+		return "flow_tool_identity_refused"
+	for row in matches:
+		genuine = (
+			row.get("name") == f"frappe/{tool}"
+			and row.get("type") == "Imported"
+			and row.get("import_path") == expected_path
+			and bool(row.get("is_system_generated"))
+		)
+		if not genuine:
+			return "flow_tool_identity_refused"
+	return None
+
+
+def resolved_target_refusal(target: str) -> str | None:
+	"""``flow_target_replaced`` unless ``target`` resolves, as Frappe would dispatch it, to the function ACC expects.
+
+	The same collision checks the Nod MCP gate makes (``nod_mcp._authorize_call``): an ``override_whitelisted_methods``
+	replacement, an API Server Script of the same name (Flow's ``_call_api`` checks both before it dispatches:
+	``frappe/flow/tools/builtins.py:1079-1093``), or a name that resolves to a different function. Only the ACC report
+	runner :data:`nod_mcp.QUERY_REPORT` is a Flow target, so that is the function it must be."""
+	try:
+		if str(frappe.override_whitelisted_method(target)) != target:
+			return "flow_target_replaced"
+		if target in nod_mcp.server_script_names():
+			return "flow_target_replaced"
+		fn = frappe.get_attr(target)
+		if target == nod_mcp.QUERY_REPORT:
+			from frappe.desk import query_report
+
+			return None if fn is query_report.run else "flow_target_replaced"
+	except Exception:
+		return "flow_target_replaced"  # fail closed: a target that cannot be resolved is not the expected one
+	return "flow_target_replaced"
+
+
+def _agent_tool_rows(agent: str) -> list[dict[str, Any]]:
+	"""The enabled Flow Tools of one Flow Agent (``Flow Agent Tool.tool``: frappe/flow/doctype/flow_agent_tool/
+	flow_agent_tool.json:12), with the fields that identify a tool: name, type, import path, system-generated flag."""
+	names = frappe.get_all("Flow Agent Tool", filters={"parent": agent, "parentfield": "tools"}, pluck="tool")
+	if not names:
+		return []
+	return list(
+		frappe.get_all(
+			"Flow Tool",
+			filters={"name": ["in", names], "enabled": 1},
+			fields=["name", "type", "import_path", "is_system_generated"],
+		)
+	)
+
+
+def execution_refusal(agent: Any, tool: str) -> str | None:
+	"""The database-backed checks for a tool :func:`refusal_for` allowed: it is the genuine Flow built-in of its name
+	(:func:`tool_identity_refusal`), and the report runner it reaches is the function Frappe would execute
+	(:func:`resolved_target_refusal`). Both Flow built-ins end in the ACC report runner."""
+	if not isinstance(agent, str) or not agent:
+		return "flow_tool_identity_refused"
+	refusal = tool_identity_refusal(_agent_tool_rows(agent), tool)
+	if refusal is not None:
+		return refusal
+	return resolved_target_refusal(nod_mcp.QUERY_REPORT)
+
+
+def _session(session_id: Any) -> tuple[str, str | None, str | None] | None:
+	"""The owner, source and agent of a Flow Session, or None when Flow is not installed or the session is unknown (Flow
+	refuses those itself). ``session_id`` is already known to be a non-empty string."""
+	if not isinstance(session_id, str) or not frappe.db.exists("DocType", "Flow Session"):
+		return None
+	row = frappe.db.get_value("Flow Session", session_id, ["owner", "source", "agent"], as_dict=True)
+	if not row or not row.owner:
+		return None
+	return row.owner, row.source, row.agent
+
+
+def _clamp_report_limit(tool: str, args: Any) -> None:
+	"""Clamp a ``run_report`` ``limit`` to :data:`FLOW_REPORT_MAX_LIMIT`, in the request's own arguments, before Flow
+	dispatches them (the callback runs with this same ``form_dict``). Only lowers a value."""
+	if tool == FLOW_ACC_REPORT_TOOL and isinstance(args, dict):
+		limit = args.get("limit")
+		if isinstance(limit, int) and not isinstance(limit, bool) and limit > FLOW_REPORT_MAX_LIMIT:
+			args["limit"] = FLOW_REPORT_MAX_LIMIT
+
+
+def flow_masking_hook() -> Callable[..., Any] | None:
+	"""The Flow output masking hook, or None while it is not available (fail closed).
+
+	The contract PR #55 plugs into: the module :data:`FLOW_MASKING_MODULE` (``ai_call_center.flow_mask``) exports the
+	callable :data:`FLOW_MASKING_FUNCTION` (``mask_callback_body(body: bytes | str | None) -> tuple[bytes, int]``), the
+	function that masks the body of a Flow harness callback response. This module only checks that it is importable and
+	callable; the wiring that applies it to every callback response is PR #55's. Nothing is imported at module load, so
+	the check sees the hook as it is when a report is requested. Any import failure is "unavailable"."""
+	try:
+		hook = getattr(importlib.import_module(FLOW_MASKING_MODULE), FLOW_MASKING_FUNCTION, None)
+	except Exception:
+		return None
+	return hook if callable(hook) else None
+
+
+def gate() -> None:
+	"""Run from ``boundary.enforce`` on every request. Acts only on a request that dispatches a Flow session turn
+	(:func:`refuse_flow_session_turn`) or the Flow harness callback, before Flow dispatches it. Callback order: route,
+	harness token, payload shape, session, Trigger refusal, admission backstop (:func:`admission_refusal`, every owner),
+	then the tool policy. Nothing about a claimed session is read or recorded until the request has proven it is the
+	harness."""
+	frappe.local.flow_report_read = None
+	if not boundary._has_request():
+		return
+	refuse_flow_session_turn()  # round 4: a turn on an existing session (run, resume, screen_result, compact)
+	if not _flow_callback_request():
+		return
+	if not _canonical_callback_route():
+		_refuse_callback("flow_callback_route_refused")
+	if not _harness_token_valid():
+		_refuse_callback("flow_callback_unauthenticated")
+	payload = frappe.local.form_dict
+	if not isinstance(payload, dict) or payload.get("callback_type") != "tool":
+		return  # run_ended and unknown callbacks carry no tool call
+	session_id = payload.get("session_id")
+	tool, args = payload.get("tool"), payload.get("args")
+	if not isinstance(session_id, str) or not session_id:
+		# Fail closed: a session that cannot be named is never left unchecked (Frappe's lookup can still resolve some
+		# non-string filters to a real session).
+		_refuse_tool("flow_arguments_invalid", owner=None, tool=tool, method=None)
+	session = _session(session_id)
+	if session is None:
+		return  # an unknown string session id: Flow refuses it itself
+	owner, source, agent = session
+	if source == "Trigger":
+		# C13: Flow Triggers are not used while ACC is installed. Refused at run time whatever their configuration.
+		_refuse_tool("flow_trigger_refused", owner=owner, tool=tool, method=None)
+	roles = frappe.get_roles(owner)
+	# Backstop (owner directive 2026-12-10): a callback is served only for a session that would pass admission today,
+	# whoever owns it. This covers a session created before the guard existed (``admit_flow_session`` runs at insert only)
+	# and a session whose agent or owner changed since. Default deny: no session of a non-pilot owner or a non-allowed
+	# agent reaches any tool, ACC role or not.
+	admission = admission_refusal(owner, agent, roles)
+	if admission is not None:
+		_refuse_tool(admission[0], owner=owner, tool=tool, method=None)
+	user_context = payload.get("user_context")
+	if user_context is not None and not isinstance(user_context, dict):
+		_refuse_tool("flow_arguments_invalid", owner=owner, tool=tool, method=None)
+	if user_context and user_context.get("agent") not in (None, agent):
+		# A sub-agent's call (callback.py:54-59). The pilot has no sub-agents, so none may run for an ACC principal.
+		_refuse_tool("flow_subagent_refused", owner=owner, tool=tool, method=None)
+	method = args.get("method") if isinstance(args, dict) and tool == FLOW_CALL_TOOL else None
+	reason = refusal_for(roles, tool, args)
+	if reason is None:
+		reason = execution_refusal(agent, str(tool))
+	if reason is None and flow_masking_hook() is None:
+		# Every call that reaches this point serves an ACC report (``run_report`` or ``call_api`` to the report runner),
+		# and its rows go to the harness and the inference provider. Unmasked is never allowed (PR #45 review R2, Sol 1).
+		reason = MASKING_UNAVAILABLE
+	if reason is not None:
+		_refuse_tool(reason, owner=owner, tool=tool, method=method)
+	_clamp_report_limit(str(tool), args)
+	# ``mode = confirm`` only builds the approval prompt: no data is served, so no read is expected.
+	if payload.get("mode") in (None, "execute"):
+		frappe.local.flow_report_read = _report_read_intent(owner, str(tool), args)
+
+
+def _report_read_intent(owner: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+	"""What :func:`audit_report_read` records once the report was served: names only (report, filter key names)."""
+	inner = args.get("args") if tool == FLOW_CALL_TOOL and isinstance(args.get("args"), dict) else args
+	report = inner.get("report_name") if isinstance(inner, dict) else None
+	filters = inner.get("filters") if isinstance(inner, dict) else None
+	return {
+		"owner": owner,
+		"tool": tool if tool in FLOW_BUILTIN_TOOL_NAMES else UNKNOWN_NAME,
+		"report": report if report in nod_mcp.REPORT_FILTERS else UNKNOWN_NAME,
+		"filters": sorted(k for k in (filters or {}) if isinstance(k, str) and len(k) <= 40)
+		if isinstance(filters, dict)
+		else [],
+	}
+
+
+def _refuse_callback(reason: str) -> None:
+	"""A callback refused before anything about it was read: the route or the harness token is wrong. The row carries
+	the HTTP caller (``Guest`` when not signed in) and the reason, never a claimed session, owner, tool or argument."""
+	_refuse(
+		FlowCallbackRefused,
+		FLOW_CALLBACK_AUDIT_ACTION,
+		actor=frappe.session.user or "Guest",
+		details={"refusal": reason},
+		result_code=reason,
+	)
+
+
+def _refuse_tool(reason: str, *, owner: str | None, tool: Any, method: Any) -> None:
+	"""Audit the refusal in its own transaction (the request is failing), then refuse. Names only, never arguments.
+	The tool label is recorded only when it is one of Flow's own built-in names, the method only when it is an ACC
+	target; anything else is ``(unknown)``/None (a model- or caller-chosen string is never persisted). ``owner`` is
+	the session owner of a session already resolved after the harness token was checked, or None."""
+	known_method = isinstance(method, str) and method in nod_mcp.TARGETS
+	details = {
+		"tool": tool if isinstance(tool, str) and tool in FLOW_BUILTIN_TOOL_NAMES else UNKNOWN_NAME,
+		"method": method if known_method else None,
+		"refusal": reason,
+	}
+	actor = owner or frappe.session.user or "Guest"
+	_refuse(FlowToolRefused, FLOW_AUDIT_ACTION, actor=actor, details=details, result_code=reason)
+
+
+def _refuse(
+	error: type[boundary.Forbidden],
+	action: str,
+	*,
+	actor: str,
+	details: dict[str, Any],
+	result_code: str,
+) -> None:
+	"""Write the refusal's audit row in its own transaction, then raise ``error`` with the same stable reason code."""
+	boundary._commit_audit(
+		lambda: boundary.log_action(
+			action=action,
+			actor=actor,
+			result_code=result_code,
+			outcome="denied",
+			reason=result_code,
+			details=details,
+		)
+	)
+	raise error(result_code)
+
+
+def _short(name: Any) -> str | None:
+	"""A method name for an audit row: a short string, or None (never arguments)."""
+	return name if isinstance(name, str) and len(name) <= 160 else None
+
+
+# --- successful report reads (Sol 5, Opus N4) -----------------------------------------------------------
+
+
+def _report_rows(response: Any) -> list[Any] | None:
+	"""The row list of a served report, from the callback's final answer: ``{"message": {"content": <json text>,
+	"is_error": false}}`` where the text is the ``run_report`` result (``rows``) or the ``call_api`` result
+	(``result.result`` rows). None when it cannot be read."""
+
+	try:
+		body = json.loads(response.get_data(as_text=True) or "null")
+		message = body["message"]
+		if message.get("is_error") is not False:
+			return None
+		content = json.loads(message["content"])
+	except Exception:
+		return None
+	if not isinstance(content, dict):
+		return None
+	rows = content.get("rows")
+	if rows is None and isinstance(content.get("result"), dict):
+		rows = content["result"].get("result")
+	return rows if isinstance(rows, list) else None
+
+
+def audit_report_read(response: Any) -> None:
+	"""``after_request``: write one names-only success row for a report served to a Flow tool run. Never raises, and never
+	changes the response. Written only for a call :func:`gate` allowed (the marker it set) that Flow answered with a
+	result, not an error. The row carries the owner, tool, report and filter key names, the exact row count and, for the
+	team queue, the ticket ids (at most :data:`MAX_TICKET_IDS`); never a field value or a subject (X-08, §2.6).
+
+	This records the read; it does not mask it. Masking of Flow report rows is PR #55 (docs/12 §2.7)."""
+	intent = getattr(frappe.local, "flow_report_read", None)
+	if not intent:
+		return
+	frappe.local.flow_report_read = None
+	try:
+		if response is None or response.status_code >= 400:
+			return
+		rows = _report_rows(response)
+		if rows is None and not _served_ok(response):
+			return
+		details: dict[str, Any] = {
+			"route": "flow_callback",
+			"read": "report",
+			"tool": intent["tool"],
+			"report": intent["report"],
+			"filters": intent["filters"],
+			"row_count": len(rows) if rows is not None else "unknown",
+		}
+		if rows is not None and intent["report"] == "AI Team Queue":
+			ids = [str(r["ticket"]) for r in rows if isinstance(r, dict) and r.get("ticket") is not None]
+			details["ticket_ids"] = ids[:MAX_TICKET_IDS]
+			details["ticket_ids_truncated"] = len(ids) > MAX_TICKET_IDS
+
+		def write() -> None:
+			boundary.log_action(
+				action=FLOW_REPORT_AUDIT_ACTION,
+				actor=intent["owner"],
+				result_code="ok",
+				outcome="success",
+				reason=FLOW_REPORT_READ_REASON,
+				details=details,
+			)
+
+		boundary._commit_audit(write)
+	except Exception as exc:
+		# Type + frames only (E2E-21); the response is already built and an audit failure does not change it.
+		frappe.logger("ai_call_center.boundary").error(
+			f"flow report audit failed\n{boundary.sanitized_traceback(exc)}"
+		)
+
+
+def _served_ok(response: Any) -> bool:
+	"""Whether the callback's final answer is a non-error tool result (so a report may have been served)."""
+
+	try:
+		message = json.loads(response.get_data(as_text=True) or "null")["message"]
+	except Exception:
+		return False
+	return isinstance(message, dict) and message.get("is_error") is False
+
+
+# --- configuration controls (C11-C13, daemon-side tools; doc_events, after_migrate) ---------------------
+
+
+def flow_trigger_violations(triggers: Iterable[str]) -> list[str]:
+	"""C13: the enabled Flow Triggers while ACC is installed. Pure; the names are sorted."""
+	return sorted(set(triggers))
+
+
+def public_agent_violations(agents: Iterable[str]) -> list[str]:
+	"""C11: the Flow Agents marked ``public`` (the guest API's agents). Pure; the names are sorted."""
+	return sorted(set(agents))
+
+
+def flow_user_profile_violations(profiles: dict[str, Iterable[str]]) -> list[str]:
+	"""C12: the Role Profiles that include the Flow User role. ``profiles`` maps a profile name to its roles. Pure."""
+	return sorted(name for name, roles in profiles.items() if FLOW_USER_ROLE in set(roles))
+
+
+def daemon_tool_violations(tool_types: Mapping[str, str | None]) -> list[str]:
+	"""The tools in ``tool_types`` (Flow Tool name -> ``type``) that run in the Flow daemon and so never pass the callback
+	gate: the daemon built-ins (:data:`DAEMON_TOOL_NAMES`) and every Flow Tool of ``type = Server``. Pure; sorted."""
+	return sorted(
+		name for name, kind in tool_types.items() if name in DAEMON_TOOL_NAMES or kind == SERVER_TOOL_TYPE
+	)
+
+
+def agent_scope_violations(tool_types: Mapping[str, str | None], sub_agents: Iterable[str]) -> list[str]:
+	"""Why an agent cannot be used by an ACC principal: its daemon-side tools, and ``(sub-agents)`` when it has any."""
+	found = daemon_tool_violations(tool_types)
+	if any(True for _ in sub_agents):
+		found.append("(sub-agents)")
+	return found
+
+
+def agent_reaches_acc(public: bool, roles: Iterable[str], acc_holder_has_role: bool = False) -> bool:
+	"""Whether an ACC principal can use a Flow Agent (``has_role_permission``: frappe/flow/permissions.py:92-96).
+
+	True for a public agent, for an agent with no roles (open to every Flow User), for one whose roles include an ACC
+	role or ``Flow User`` (ACC principals need it to use Flow at all), and when a holder of an ACC role also holds one
+	of its roles (``acc_holder_has_role``, read from the database). False only for an agent restricted to roles no ACC
+	principal holds."""
+	role_set = set(roles)
+	return bool(public or not role_set or role_set & (ACC_ROLES | {FLOW_USER_ROLE}) or acc_holder_has_role)
+
+
+def _tool_types(tool_names: Iterable[str]) -> dict[str, str | None]:
+	"""Flow Tool name -> ``type`` for the named tools. A name with no Flow Tool row maps to None."""
+	names = sorted(set(tool_names))
+	if not names:
+		return {}
+	found = {
+		row.name: row.type
+		for row in frappe.get_all("Flow Tool", filters={"name": ["in", names]}, fields=["name", "type"])
+	}
+	return {name: found.get(name) for name in names}
+
+
+def _acc_holder_has_role(roles: Iterable[str]) -> bool:
+	"""Whether any user holding an ACC role also holds one of ``roles`` (Has Role rows of Users)."""
+	wanted = sorted(set(roles))
+	if not wanted:
+		return False
+	holders = frappe.get_all(
+		"Has Role", filters={"role": ["in", sorted(ACC_ROLES)], "parenttype": "User"}, pluck="parent"
+	)
+	if not holders:
+		return False
+	return bool(
+		frappe.db.exists(
+			"Has Role", {"role": ["in", wanted], "parenttype": "User", "parent": ["in", sorted(set(holders))]}
+		)
+	)
+
+
+def validate_flow_agent(doc: Any, method: str | None = None) -> None:
+	"""``validate`` doc_event on Flow Agent (hooks.py): refuse to save an enabled agent that an ACC principal can use and
+	that enables a daemon-side tool (``web_fetch``, ``web_search``, ``subagent``, ``read``, ``grep``, or any Server-type Flow
+	Tool) or has sub-agents.
+
+	Those tools run in the Flow daemon and never call back, so the callback gate cannot see them (module docstring). A
+	``web_fetch`` after a report run is an exfiltration channel and a sub-agent is multi-agent orchestration, which the
+	owner's scope excludes. The check is on the saved configuration, so it fails closed: it also refuses a disabled tool
+	row, which an administrator could enable later without saving the agent.
+
+	Not applied to the system sync of **any** code-defined (system-generated) agent: ``Agent.sync`` saves every agent that
+	an installed app defines in code, with ``ignore_permissions`` (``frappe/flow/lib/agent.py:119-146``), and the built-in
+	Assistant is one of them (it is saved with every built-in tool and no roles on every migrate). Refusing such a save
+	would fail ``bench migrate``, so these agents are covered the other way: :func:`admit_flow_session` refuses their
+	sessions for ACC principals and :func:`assert_flow_controls` flags them."""
+	if not doc.get("enabled"):
+		return
+	if doc.flags.get("ignore_permissions") and doc.get("is_system_generated"):
+		return
+	roles = [row.role for row in doc.get("roles") or []]
+	if not agent_reaches_acc(bool(doc.get("public")), roles, _acc_holder_has_role(roles)):
+		return
+	tools = [row.tool for row in doc.get("tools") or [] if row.get("tool")]
+	sub_agents = [row.agent for row in doc.get("sub_agents") or [] if row.get("agent")]
+	violations = agent_scope_violations(_tool_types(tools), sub_agents)
+	if violations:
+		frappe.throw(
+			"This Flow Agent can be used by AI Call Center roles, so it cannot enable tools the Flow gate cannot see "
+			f"or sub-agents: {', '.join(violations)}. Remove them, or restrict the agent to roles no AI Call Center "
+			"user holds.",
+			title="Flow Agent not allowed",
+		)
+
+
+def admission_refusal(owner: Any, agent: Any, roles: Iterable[str] | None = None) -> tuple[str, int] | None:
+	"""Pilot-only admission, default deny: ``(reason, violation_count)`` when a Flow Session of ``agent`` owned by ``owner``
+	would NOT be admitted today, else None. Used by :func:`admit_flow_session` (a new session) and by :func:`gate` (the
+	callback of a session that may pre-date the guard), so both ask the same question.
+
+	Admitted only when ALL hold (every owner, System Managers included; no exemption):
+
+	* the owner is a named user, never ``Administrator`` or ``Guest`` (:data:`FLOW_NEVER_ADMITTED_OWNERS`);
+	* the agent is in :data:`FLOW_ALLOWED_AGENTS` (empty until PR #52 adds the pilot agent, so nobody is admitted);
+	* the owner holds :data:`FLOW_PILOT_ROLE`;
+	* the agent enables no daemon-side tool, Server tool or sub-agent (:func:`_agent_violations`, kept from round 1).
+
+	Reasons: :data:`FLOW_SESSION_NOT_ADMITTED` for the first three, :data:`FLOW_AGENT_SCOPE_REFUSAL` (with the number of
+	violations, never their names) for the last. ``roles`` may supply the owner's roles when the caller already read them."""
+	if not isinstance(owner, str) or not owner or owner in FLOW_NEVER_ADMITTED_OWNERS:
+		return FLOW_SESSION_NOT_ADMITTED, 0
+	if not isinstance(agent, str) or agent not in FLOW_ALLOWED_AGENTS:
+		return FLOW_SESSION_NOT_ADMITTED, 0
+	if FLOW_PILOT_ROLE not in set(frappe.get_roles(owner) if roles is None else roles):
+		return FLOW_SESSION_NOT_ADMITTED, 0
+	violations = _agent_violations(agent)
+	if violations:
+		return FLOW_AGENT_SCOPE_REFUSAL, len(violations)
+	return None
+
+
+def admit_flow_session(doc: Any, method: str | None = None) -> None:
+	"""``before_insert`` doc_event on Flow Session (hooks.py): the one place every Flow Session is admitted, **default
+	deny for every owner** (owner directive 2026-12-10: no unmasked customer data reaches an external AI provider).
+
+	A session is admitted only when :func:`admission_refusal` finds nothing: its agent is in :data:`FLOW_ALLOWED_AGENTS`,
+	its owner holds :data:`FLOW_PILOT_ROLE`, and the agent enables no daemon-side tool or sub-agent. Every other session
+	(a System Manager, a Flow User without the pilot role, Guest, Administrator, any other agent) raises
+	:class:`FlowSessionRefused` with a ``flow.session_refused`` audit row (names only). The allowed set starts empty
+	(PR #52 extends it), so until then no session is admitted for anyone.
+
+	Why this is the one place (Frappe v16.65.0): the only code that inserts a Flow Session is ``new_session``
+	(``frappe/flow/lib/session.py:72-83``: ``frappe.get_doc({"doctype": "Flow Session", ...}).insert(ignore_permissions=
+	True)``), and it creates the daemon session only afterwards (``client.create_session``, ``:84-85``). It serves
+	``create_session`` (``api/api.py:111-126``), ``Agent.run`` and ``Agent.new_session`` (``doctype/flow_agent/
+	flow_agent.py:389-433``, ``lib/agent.py:148-159``), Triggers (``triggers/triggers.py:110-112``) and the guest API
+	(``api/guest.py:43``). A REST or Desk insert reaches the same hook (``flow_session.py:66-67``). ``insert`` runs
+	``before_insert`` first, so a refused start contacts neither the daemon nor any provider. Not covered: a session row
+	written without the Document API (raw SQL), and a session that already exists (its tool callbacks and its API turns
+	are refused by :func:`gate` / :func:`refuse_flow_session_turn`; :func:`assert_flow_controls` lists it).
+
+	A session with ``source = "Trigger"`` is refused first, with its own reason, for every owner (PR #45 review R2): a
+	trigger renders the target document into its prompt and starts inference before any tool callback. It runs in a worker
+	job (``triggers.py:37-39,67``), so only that job fails, never the save of the document that fired it."""
+	owner = doc.get("owner") or frappe.session.user
+	if doc.get("source") == FLOW_TRIGGER_SOURCE:
+		_refuse(
+			FlowSessionRefused,
+			FLOW_SESSION_AUDIT_ACTION,
+			actor=owner or "Guest",
+			details={"refusal": FLOW_TRIGGER_REFUSAL},
+			result_code=FLOW_TRIGGER_REFUSAL,
+		)
+	refusal = admission_refusal(owner, doc.get("agent"))
+	if refusal is None:
+		return
+	reason, count = refusal
+	details: dict[str, Any] = {"refusal": reason}
+	if count:
+		details["count"] = count
+	_refuse(
+		FlowSessionRefused,
+		FLOW_SESSION_AUDIT_ACTION,
+		actor=owner or "Guest",
+		details=details,
+		result_code=reason,
+	)
+
+
+def _flow_model_id(model: Any) -> str | None:
+	"""The provider model id (``Flow Model.model_id``) of the Flow Model document named ``model``, or None when the name is
+	empty, the document is gone or it has no model id. The document NAME is the model's title, not its id."""
+	if not isinstance(model, str) or not model:
+		return None
+	value = frappe.db.get_value("Flow Model", model, "model_id")
+	return value if isinstance(value, str) and value else None
+
+
+def _flow_model_approved(model: Any) -> bool:
+	"""Whether the Flow Model document ``model`` carries a provider model id that is in :data:`FLOW_APPROVED_MODELS`."""
+	model_id = _flow_model_id(model)
+	return model_id is not None and model_id in FLOW_APPROVED_MODELS
+
+
+def refuse_flow_knowledge_source(doc: Any, method: str | None = None) -> None:
+	"""``before_insert`` and ``before_validate`` doc_events on Flow Knowledge Source (hooks.py): default deny (round 4, Sol 2).
+
+	Knowledge ingestion is a path to the embedding provider that has no Flow Session: a System Manager creates a source
+	(``frappe/flow/doctype/flow_knowledge_source/flow_knowledge_source.json``), ``after_insert`` and ``on_update`` queue
+	``ingest_source``, and the worker passes the source content to ``embed_texts`` (``frappe/flow/knowledge/ingest.py:148-159,
+	276-283``). Admission of sessions cannot see it. So **creating or saving** a source whose ``source_type`` is not in
+	:data:`FLOW_ALLOWED_KNOWLEDGE_SOURCE_TYPES` (empty) is refused with ``flow.knowledge_refused`` (reason only), before
+	Flow's own validation and before any ingestion is queued. Deleting a source is not refused (that is the cutover step).
+	``before_validate`` is skipped by ``flags.ignore_validate``; ``before_insert`` is not, so a new source is refused either
+	way. Existing sources, a resync of one and already queued jobs are cutover items (:func:`assert_flow_controls`)."""
+	source_type = doc.get("source_type")
+	if isinstance(source_type, str) and source_type in FLOW_ALLOWED_KNOWLEDGE_SOURCE_TYPES:
+		return
+	_refuse(
+		FlowKnowledgeRefused,
+		FLOW_KNOWLEDGE_AUDIT_ACTION,
+		actor=frappe.session.user or "Guest",
+		details={"refusal": FLOW_KNOWLEDGE_SOURCE_REFUSAL, "doctype": "Flow Knowledge Source"},
+		result_code=FLOW_KNOWLEDGE_SOURCE_REFUSAL,
+	)
+
+
+def refuse_flow_embedding_model(doc: Any, method: str | None = None) -> None:
+	"""``before_validate`` doc_event on Flow Knowledge Settings (hooks.py): refuse to configure an embedding model whose provider
+	model id is not in :data:`FLOW_APPROVED_MODELS` (empty), default deny (round 4, Sol 2).
+
+	Every embedding call (``embed_texts``: knowledge ingestion, knowledge search, memory vectors, chat attachment indexing)
+	needs ``Flow Knowledge Settings.embedding_model`` (``frappe/flow/knowledge/embedder.py:_embedding_config``), and saving
+	one also sends a probe to its provider (``probe_dimension``, in Flow's own ``validate``, which runs after this hook's
+	``before_validate``). Leaving it empty, or clearing it, is always allowed. An embedding model already set is a cutover
+	item (``flow_model_configuration``)."""
+	model = doc.get("embedding_model")
+	if not model or _flow_model_approved(model):
+		return
+	_refuse(
+		FlowKnowledgeRefused,
+		FLOW_KNOWLEDGE_AUDIT_ACTION,
+		actor=frappe.session.user or "Guest",
+		details={"refusal": FLOW_EMBEDDING_MODEL_REFUSAL, "doctype": "Flow Knowledge Settings"},
+		result_code=FLOW_EMBEDDING_MODEL_REFUSAL,
+	)
+
+
+def _agent_violations(agent: str) -> list[str]:
+	"""The daemon-side tools and ``(sub-agents)`` an agent's saved configuration enables, whoever can use it."""
+	names = frappe.get_all("Flow Agent Tool", filters={"parent": agent, "parentfield": "tools"}, pluck="tool")
+	sub_agents = frappe.get_all("Flow Agent Sub Agent", filters={"parent": agent}, pluck="agent")
+	return agent_scope_violations(_tool_types(names), sub_agents)
+
+
+def shadowing_tool_violations(tools: Iterable[Mapping[str, Any]]) -> list[str]:
+	"""The Flow Tools that answer to the call name of a Flow built-in the gate allows (``run_report``, ``call_api``) but
+	are not that built-in (Opus N3). Pure; the Flow Tool names, sorted."""
+	found = set()
+	for tool in tools:
+		name = str(tool.get("name") or "")
+		call_name = _call_name(name)
+		if call_name not in FLOW_BUILTIN_IMPORTS:
+			continue
+		if tool_identity_refusal([tool], call_name) is not None:
+			found.add(name)
+	return sorted(found)
+
+
+def assert_flow_controls() -> dict[str, list[str]]:
+	"""``after_migrate`` (hooks.py): flag the configuration that would break the ACC Flow controls. Returns the findings.
+
+	Why flag and not change: a Flow Trigger, a Public agent, a Flow User role or a tool on an agent is an
+	administrator's decision recorded on the site, and migrate must not silently rewrite it. The runtime controls do not
+	depend on this check: the guest API is refused at the boundary (C11), every Flow Trigger session is refused when it
+	starts and its tool runs at the gate (C13), the fixed ACC client tool set is enforced at the gate (C14), and
+	sessions of ACC principals on agents with daemon-side tools are refused at their start
+	(:func:`admit_flow_session`). A finding is logged as an Error Log row with the names, so an operator sees it on
+	every migrate until the configuration is fixed.
+
+	``flow_agents_with_daemon_tools`` lists every enabled agent an ACC principal can use that enables a daemon-side tool
+	or has sub-agents. Flow's own system-generated Assistant is always in it while ACC principals can use it; it is
+	refused at the session start, not at its save (see :func:`validate_flow_agent`).
+
+	``flow_sessions_on_noncompliant_agents`` lists the **existing** Flow Sessions owned by an ACC principal on such an
+	agent (``"<owner> on <agent>"``), which :func:`admit_flow_session` cannot reach because it runs at insert. The guard
+	must be deployed before Flow is enabled for ACC users; a finding here means an operator must end those sessions.
+	Nothing is deleted or modified.
+
+	Pilot-only admission findings (owner directive 2026-12-10; findings only, nothing is deleted, disabled or changed):
+
+	* ``flow_sessions_not_admitted``: every existing Flow Session that would not pass :func:`admission_refusal` today,
+	  as ``"<owner> on <agent>"`` (one entry per owner and agent), and every existing **Trigger** session, as
+	  ``"<owner> on <agent> (Trigger)"``, whoever owns it (the insert hook and the gate refuse a Trigger session first).
+	  :func:`admit_flow_session` runs at insert only, and a session keeps the tools it started with, so these are cutover items
+	  for an operator. **An empty list is a precondition of the pilot-only guarantee**, not an optional runbook step.
+	* ``flow_agents_outside_allowed_set``: every enabled Flow Agent not in :data:`FLOW_ALLOWED_AGENTS`, which includes
+	  Flow's own built-in Assistant while the set is empty.
+	* ``flow_user_holders_without_pilot_role``: users holding ``Flow User`` without :data:`FLOW_PILOT_ROLE`.
+	* ``flow_model_configuration``: ``Flow Settings.small_model`` (the helper model, which receives chat content for
+	  titles) and ``Flow Knowledge Settings.embedding_model`` when the Flow Model it names has a provider model id outside
+	  :data:`FLOW_APPROVED_MODELS` (the id is read from the Flow Model document, whose name is its title).
+	* ``flow_models_outside_approved_set``: every **enabled** Flow Model whose provider model id is outside
+	  :data:`FLOW_APPROVED_MODELS`, as its document name (the models a pilot session could still pick: ``set_model``).
+	* ``flow_knowledge_sources``: every ``Flow Knowledge Source`` row (its content is embedded by the embedding provider).
+
+	Does nothing when Flow is not installed on the site.
+	"""
+	if not frappe.db.exists("DocType", "Flow Trigger"):
+		return {}
+	findings: dict[str, list[str]] = {
+		"enabled_flow_triggers": flow_trigger_violations(
+			frappe.get_all("Flow Trigger", filters={"enabled": 1}, pluck="name")
+		),
+		"public_flow_agents": public_agent_violations(
+			frappe.get_all("Flow Agent", filters={"public": 1}, pluck="name")
+		),
+		"flow_user_holders": sorted(
+			set(
+				frappe.get_all(
+					"Has Role", filters={"role": FLOW_USER_ROLE, "parenttype": "User"}, pluck="parent"
+				)
+			)
+		),
+		"role_profiles_with_flow_user": flow_user_profile_violations(_role_profiles_with_flow_user()),
+		"flow_agents_with_daemon_tools": _agents_with_daemon_tools(),
+		"flow_sessions_on_noncompliant_agents": _acc_sessions_on_noncompliant_agents(),
+		"flow_sessions_not_admitted": _sessions_not_admitted(),
+		"flow_agents_outside_allowed_set": _agents_outside_allowed_set(),
+		"flow_user_holders_without_pilot_role": _flow_user_holders_without_pilot_role(),
+		"flow_model_configuration": _unapproved_model_configuration(),
+		"flow_models_outside_approved_set": _models_outside_approved_set(),
+		"flow_knowledge_sources": sorted(frappe.get_all("Flow Knowledge Source", pluck="name")),
+		"flow_tools_shadowing_builtins": shadowing_tool_violations(
+			frappe.get_all("Flow Tool", fields=["name", "type", "import_path", "is_system_generated"])
+		),
+	}
+	flagged = {key: names for key, names in findings.items() if names}
+	if flagged:
+		frappe.log_error(
+			title="ACC Flow controls: review required after migrate",
+			message="\n".join(f"{key}: {', '.join(names)}" for key, names in flagged.items()),
+		)
+	return findings
+
+
+def _agents_with_daemon_tools() -> list[str]:
+	"""The enabled Flow Agents an ACC principal can use that enable a daemon-side tool or have sub-agents. Sorted names."""
+	found = []
+	for agent in frappe.get_all("Flow Agent", filters={"enabled": 1}, fields=["name", "public"]):
+		roles = frappe.get_all(
+			"Has Role", filters={"parent": agent.name, "parenttype": "Flow Agent"}, pluck="role"
+		)
+		if not agent_reaches_acc(bool(agent.public), roles, _acc_holder_has_role(roles)):
+			continue
+		tools = frappe.get_all(
+			"Flow Agent Tool", filters={"parent": agent.name, "parentfield": "tools"}, pluck="tool"
+		)
+		sub_agents = frappe.get_all("Flow Agent Sub Agent", filters={"parent": agent.name}, pluck="agent")
+		if agent_scope_violations(_tool_types(tools), sub_agents):
+			found.append(agent.name)
+	return sorted(found)
+
+
+def _acc_sessions_on_noncompliant_agents() -> list[str]:
+	"""The existing Flow Sessions owned by an ACC principal on an agent that enables a daemon-side tool or has
+	sub-agents, as sorted ``"<owner> on <agent>"`` pairs (one entry per owner and agent, not per session).
+
+	:func:`admit_flow_session` runs only when a session is inserted, so a session that already existed before the guard
+	was deployed keeps the tools it started with (``frappe/flow/lib/session.py:107-116``), and the callback gate cannot see
+	its daemon-side ones (module docstring). A session on an agent whose configuration is non-compliant *now* is listed
+	too. This lists them so an operator can end them. It never deletes or changes a session."""
+	bad = sorted(name for name in frappe.get_all("Flow Agent", pluck="name") if _agent_violations(name))
+	if not bad:
+		return []
+	rows = frappe.get_all(
+		"Flow Session", filters={"agent": ["in", bad]}, fields=["owner", "agent"], distinct=True
+	)
+	is_acc: dict[str, bool] = {}
+	found = set()
+	for row in rows:
+		if row.owner not in is_acc:
+			is_acc[row.owner] = bool(set(frappe.get_roles(row.owner)) & ACC_ROLES)
+		if is_acc[row.owner]:
+			found.add(f"{row.owner} on {row.agent}")
+	return sorted(found)
+
+
+def _sessions_not_admitted() -> list[str]:
+	"""The existing Flow Sessions that would not be admitted today (:func:`admission_refusal`), as sorted
+	``"<owner> on <agent>"`` pairs, plus every Trigger session as ``"<owner> on <agent> (Trigger)"`` (the insert hook and
+	the gate refuse a Trigger session before admission, so an eligible owner and agent do not clear it). Reads only; a
+	session is never deleted or changed."""
+	rows = frappe.get_all("Flow Session", fields=["owner", "agent", "source"], distinct=True)
+	found = set()
+	for row in rows:
+		if row.get("source") == FLOW_TRIGGER_SOURCE:
+			found.add(f"{row.owner} on {row.agent} (Trigger)")
+		elif admission_refusal(row.owner, row.agent) is not None:
+			found.add(f"{row.owner} on {row.agent}")
+	return sorted(found)
+
+
+def _agents_outside_allowed_set() -> list[str]:
+	"""The enabled Flow Agents that are not in :data:`FLOW_ALLOWED_AGENTS`. Sorted names."""
+	return sorted(
+		name
+		for name in frappe.get_all("Flow Agent", filters={"enabled": 1}, pluck="name")
+		if name not in FLOW_ALLOWED_AGENTS
+	)
+
+
+def _flow_user_holders_without_pilot_role() -> list[str]:
+	"""The users that hold ``Flow User`` but not :data:`FLOW_PILOT_ROLE`. Sorted names."""
+	holders = set(
+		frappe.get_all("Has Role", filters={"role": FLOW_USER_ROLE, "parenttype": "User"}, pluck="parent")
+	)
+	if not holders:
+		return []
+	pilots = set(
+		frappe.get_all("Has Role", filters={"role": FLOW_PILOT_ROLE, "parenttype": "User"}, pluck="parent")
+	)
+	return sorted(holders - pilots)
+
+
+def _unapproved_model_configuration() -> list[str]:
+	"""The helper (``Flow Settings.small_model``) and embedding (``Flow Knowledge Settings.embedding_model``) models when
+	the Flow Model they name does not carry a provider model id in :data:`FLOW_APPROVED_MODELS`, as
+	``"<doctype>.<field>: <Flow Model name>"``. Both fields are Links to a Flow Model **document** (named by its title),
+	so the id is read from that document (:func:`_flow_model_approved`), never compared with the name. Empty is fine."""
+	found = []
+	for doctype, field in (("Flow Settings", "small_model"), ("Flow Knowledge Settings", "embedding_model")):
+		value = frappe.db.get_single_value(doctype, field)
+		if value and not _flow_model_approved(value):
+			found.append(f"{doctype}.{field}: {value}")
+	return sorted(found)
+
+
+def _models_outside_approved_set() -> list[str]:
+	"""The enabled Flow Models (document names) whose provider model id is not in :data:`FLOW_APPROVED_MODELS`. Sorted.
+	A pilot session can pick any enabled, readable Flow Model (``set_model``), so this lists what #52 must disable or pin."""
+	rows = frappe.get_all("Flow Model", filters={"enabled": 1}, fields=["name", "model_id"])
+	return sorted(row.name for row in rows if row.get("model_id") not in FLOW_APPROVED_MODELS)
+
+
+def _role_profiles_with_flow_user() -> dict[str, list[str]]:
+	"""Each Role Profile name with its roles, for the Flow User check. Only profiles that hold the role are read."""
+	holders = frappe.get_all(
+		"Has Role", filters={"role": FLOW_USER_ROLE, "parenttype": "Role Profile"}, pluck="parent"
+	)
+	return {name: [FLOW_USER_ROLE] for name in set(holders)}

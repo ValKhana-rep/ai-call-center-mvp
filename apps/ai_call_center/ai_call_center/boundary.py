@@ -682,9 +682,11 @@ def enforce() -> None:
 	req = current_request()
 	if _has_request():
 		decline_non_app_request(req)  # before every early return below
-		from ai_call_center import nod_mcp
+		from ai_call_center import flow_guard, nod_mcp
 
 		nod_mcp.gate()  # Nod MCP allowlist (council 2026-12-07): before the early return below
+		flow_guard.refuse_guest_flow_api()  # I2b C11: the guest Flow API is refused for every caller
+		flow_guard.gate()  # I2 / R4 C1, C13, C14: Frappe Flow tool callbacks (no-op for every other request)
 	if req is None:
 		return
 	if req.route == "mcp":
@@ -839,6 +841,10 @@ def _authorized_request(spec: MethodSpec) -> AIRequest:
 			frappe.local.ai_request = req
 		req.error = RouteNotSupported("route_not_authorized")
 		raise req.error
+	# A Flow background tool job has no request, so it would take this in-process path. It is refused here (I2b C3).
+	from ai_call_center import flow_guard
+
+	flow_guard.refuse_flow_job(spec.name)
 	# In-process call (bench console, tests): same authentication/authorization, no HTTP concerns.
 	req = AIRequest(method=spec.name, route="internal", canonical=True, correlation_id=_correlation_id())
 	frappe.local.ai_request = req
@@ -1222,6 +1228,9 @@ def after_request(response: Any = None, request: Any = None) -> None:
 		from ai_call_center import nod_mcp
 
 		nod_mcp.shape_tools_list(response)  # a gated principal's tools/list: call_method alone (council 2026-12-08)
+		from ai_call_center import flow_guard
+
+		flow_guard.audit_report_read(response)  # I2b: one names-only success row for a report served to Flow
 		_after_request(response, request)
 	except Exception as exc:
 		# Frappe would log this with exc_info (message included); keep type + frames only, and never

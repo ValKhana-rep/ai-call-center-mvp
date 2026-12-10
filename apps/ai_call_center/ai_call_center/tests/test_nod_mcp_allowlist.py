@@ -811,9 +811,22 @@ class TestToolsAndTargets(NodMcpCase):
 				)
 				self.assertEqual(self.envelope(response)["code"], nod_mcp.EXECUTE_DISABLED)
 
-	def test_execute_action_over_mcp_passes_the_gate_when_the_site_flag_is_set(self) -> None:
+	def test_execute_action_over_mcp_needs_the_mcp_flag_and_the_site_policy(self) -> None:
+		"""I2b / D2: over MCP both flags are needed. The MCP flag alone is refused by the policy (execute_disabled)."""
+		supervisor = self.manager("exec-mcp-only")
+		self.configure_site_flag(nod_mcp.EXECUTE_FLAG, 1)
+		self.configure_site_flag("ai_call_center_allow_execute", 0)
+		response, _corr = self.mcp(
+			self.bearer(supervisor),
+			call_method(EXECUTE_ACTION, {"proposal_id": unique("nope"), "approval_id": "apv_x"}, key=unique("key")),
+		)
+		self.assertEqual(self.tool_text(response), "execute_disabled")  # raised by the covered method, not the gate
+		self.assertEqual(self.proposals_of(supervisor.user), 0)
+
+	def test_execute_action_over_mcp_passes_the_gate_when_both_flags_are_set(self) -> None:
 		supervisor = self.manager("exec-on")
 		self.configure_site_flag(nod_mcp.EXECUTE_FLAG, 1)
+		self.configure_site_flag("ai_call_center_allow_execute", 1)
 		response, corr = self.mcp(
 			self.bearer(supervisor),
 			call_method(
