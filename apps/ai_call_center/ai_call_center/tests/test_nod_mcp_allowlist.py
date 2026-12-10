@@ -354,16 +354,27 @@ class TestProtocolAndPrincipals(NodMcpCase):
 	def test_disabled_mcp_answers_frappes_native_404_to_a_caller_without_a_nod_role(self) -> None:
 		"""Disabled mode (docs/12 §2.5, docs/15, ``acc_frappe_boundary.py --mcp-mode disabled``): with
 		``enable_mcp = 0`` Frappe's own entry point answers 404 and the default-deny gate stays out of the way, so a
-		Desk user gets the native 404 (not the gate's 403) on every method and writes no audit row. Nothing is opened:
-		the request is still refused, by Frappe, and nothing is dispatched."""
+		Desk user gets the native 404 (not the gate's 403) on every method. The gate writes no ``native_mcp_not_permitted``
+		row; the only row is the boundary's existing one for a ``call_method`` of a covered method
+		(``mcp_transport_refused``, ``not_found``, HTTP 404). Nothing is opened: Frappe refuses and nothing runs."""
 		self.disable_mcp()
 		plain = self.residue.user("disabled-plain", ["Desk User"], keys=False)
 		headers = self.bearer(plain)
-		for body in (rpc("tools/list"), rpc("initialize"), call_method(TICKET_DETAIL)):
+		for body in (rpc("tools/list"), rpc("initialize")):
 			response, corr = self.mcp(headers, body)
 			self.assertEqual(response.status, 404, (body["method"], response.body))
 			self.assertNotIn(NATIVE_MCP_REFUSED, str(response.body))
 			self.no_rows(corr)
+		response, corr = self.mcp(headers, call_method(TICKET_DETAIL))
+		self.assertEqual(response.status, 404, response.body)
+		self.assertNotIn(NATIVE_MCP_REFUSED, str(response.body))
+		rows = self.residue.audit_by_correlation(corr)  # the boundary's existing row for a covered call_method
+		self.assertEqual(len(rows), 1, rows)
+		self.assertEqual(
+			(rows[0].actor, rows[0].action, rows[0].reason, rows[0].result_code),
+			(plain.user, TICKET_DETAIL, "mcp_transport_refused", "not_found"),
+			rows[0],
+		)
 		for name in MCP_TOOLS:
 			response, corr = self.mcp(headers, rpc("tools/call", {"name": name, "arguments": {}}))
 			self.assertEqual(response.status, 404, (name, response.body))
