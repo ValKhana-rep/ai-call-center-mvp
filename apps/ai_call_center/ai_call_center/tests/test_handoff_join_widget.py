@@ -46,6 +46,22 @@ def flag_enabled_for_handoff(name: str) -> bool:
 	return True if name == handoff.HANDOFF_ENABLED_CONF else _REAL_FLAG_ENABLED(name)
 
 
+def handoff_flag_as(value: Any, seen: list[bool]) -> Any:
+	"""A ``nod_mcp.flag_enabled`` replacement for the HTTP worker thread: the handoff flag is read by the REAL strict
+	parser from ``value``, and every result is appended to ``seen`` so a test can prove the worker observed it. Other
+	flags read as usual. ``patch.dict(frappe.conf)`` in the test thread never reaches the worker (own ``frappe.local``)."""
+
+	def reader(name: str) -> bool:
+		if name != handoff.HANDOFF_ENABLED_CONF:
+			return _REAL_FLAG_ENABLED(name)
+		with patch.dict(frappe.conf, {name: value}):  # ``frappe.conf`` here is the calling (worker) thread's
+			result = _REAL_FLAG_ENABLED(name)
+		seen.append(result)
+		return result
+
+	return reader
+
+
 def escalation_notices(publish: Any) -> list[Any]:
 	"""The ``acc_call_escalation`` calls only: the ticket and Helpdesk code publishes its own realtime events."""
 	return [call for call in publish.call_args_list if call.args and call.args[0] == EVENT]
@@ -63,6 +79,20 @@ class EscalationNoticeTests(HandoffTestCase):
 		ticket = str(response.message["data"]["ticket_id"])
 		self.tickets.tickets.add(ticket)
 		return ticket
+
+	def escalate_publishing(
+		self, session: dict[str, str], flag: Any, request_type: str, summary: str
+	) -> tuple[list[Any], list[bool]]:
+		"""Escalate over HTTP with the handoff flag set to ``flag`` as the WORKER thread sees it and the recipient fixed
+		(so the flag is the only thing that can suppress the notice). Returns the notices and what the worker read."""
+		seen: list[bool] = []
+		with (
+			patch.object(nod_mcp, "flag_enabled", side_effect=handoff_flag_as(flag, seen)),
+			patch.object(handoff, "escalation_recipients", return_value=[self.agent.user]),
+			patch("frappe.publish_realtime") as publish,
+		):
+			self.escalate_with_summary(session, summary, request_type)
+		return escalation_notices(publish), seen
 
 	def test_the_notice_reaches_only_eligible_team_members(self) -> None:
 		agent = self.agent
@@ -128,25 +158,28 @@ class EscalationNoticeTests(HandoffTestCase):
 
 	def test_no_notice_when_the_handoff_is_disabled_or_the_request_is_not_a_warm_transfer(self) -> None:
 		session = self.new_session()
-		with (
-			patch.dict(frappe.conf, {handoff.HANDOFF_ENABLED_CONF: 0}),
-			patch("frappe.publish_realtime") as off,
-		):
-			self.escalate_with_summary(session, "disabled handoff", "warm_transfer")
-		self.assertEqual(escalation_notices(off), [])
-		with patch.dict(frappe.conf, ENABLED), patch("frappe.publish_realtime") as callback:
-			self.escalate_with_summary(session, "a callback, not a transfer", "callback")
-		self.assertEqual(escalation_notices(callback), [])
+		off, seen_off = self.escalate_publishing(session, 0, "warm_transfer", "disabled handoff")
+		self.assertTrue(seen_off, "the worker never read the handoff flag")
+		self.assertFalse(any(seen_off), "the worker must have observed the handoff flag as OFF")
+		self.assertEqual(off, [])
+		# Positive control: the identical setup with the flag ON does publish, so the empty result above is the flag.
+		on, seen_on = self.escalate_publishing(session, 1, "warm_transfer", "enabled handoff")
+		self.assertTrue(seen_on and all(seen_on), "the worker must have observed the handoff flag as ON")
+		self.assertGreaterEqual(len(on), 1, "the control (flag ON, warm transfer) published no notice")
+		callback, _ = self.escalate_publishing(session, 1, "callback", "a callback, not a transfer")
+		self.assertEqual(callback, [])
 
 	def test_the_handoff_flag_is_parsed_strictly_and_fails_closed(self) -> None:
 		session = self.new_session()
 		for value in ("0", "false", "off", "", "no", 2, None, [], 0.5):
-			with (
-				patch.dict(frappe.conf, {handoff.HANDOFF_ENABLED_CONF: value}),
-				patch("frappe.publish_realtime") as publish,
-			):
-				self.escalate_with_summary(session, f"flag {value!r}", "warm_transfer")
-			self.assertEqual(escalation_notices(publish), [], f"{value!r} must not enable the notice")
+			notices, seen = self.escalate_publishing(session, value, "warm_transfer", f"flag {value!r}")
+			self.assertTrue(seen, f"the worker never read the handoff flag for {value!r}")
+			self.assertFalse(any(seen), f"the worker must have observed {value!r} as OFF")
+			self.assertEqual(notices, [], f"{value!r} must not enable the notice")
+		# Positive control: the identical setup with a valid ON value does publish.
+		notices, seen = self.escalate_publishing(session, True, "warm_transfer", "flag True")
+		self.assertTrue(seen and all(seen), "the worker must have observed True as ON")
+		self.assertGreaterEqual(len(notices), 1, "the control (flag ON, warm transfer) published no notice")
 		for value in (True, 1, "1", "true", " TRUE "):
 			with patch.dict(frappe.conf, {handoff.HANDOFF_ENABLED_CONF: value}):
 				self.assertTrue(nod_mcp.flag_enabled(handoff.HANDOFF_ENABLED_CONF), repr(value))
