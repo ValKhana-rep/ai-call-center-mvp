@@ -66,6 +66,7 @@ _LANGUAGE_RE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}")
 _API_VERSION_RE = re.compile(r"v[0-9]{1,2}(?:alpha|beta)?[0-9]{0,2}")
 _SAFE_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}")
 FRAPPE_TIMEOUT_SECONDS = 5.0  # docs/12 §5: agent → ai_call_center call timeout
+HANDOFF_PORT_SPAN_MAX: Final = 32  # listeners one worker host may hold for concurrent calls
 HANDOFF_DEFAULT_HOST = "127.0.0.1"  # the demo's staff page and worker share one machine
 
 
@@ -142,14 +143,16 @@ class HandoffSettings:
     the worker's own (the room token the endpoint mints is signed with them)."""
 
     host: str
-    port: int
+    port: int  # the first port of the pool; each call binds the first free port from the pool
     staff_origin: str
     livekit_api_key: Secret
     livekit_api_secret: Secret
+    port_span: int = 1  # ports in the pool: one listener per concurrent call (handoff_endpoint)
 
     def __repr__(self) -> str:
         return (
-            f"HandoffSettings(host={self.host!r}, port={self.port}, origin={self.staff_origin!r})"
+            f"HandoffSettings(host={self.host!r}, port={self.port}, span={self.port_span}, "
+            f"origin={self.staff_origin!r})"
         )
 
 
@@ -338,6 +341,16 @@ def load_handoff_settings(env: Mapping[str, str]) -> HandoffSettings | None:
     raw_port = _required(env, "HANDOFF_ENDPOINT_PORT")
     if not raw_port.isdecimal() or not 1024 <= int(raw_port) <= 65535:
         raise ConfigError("HANDOFF_ENDPOINT_PORT must be a port from 1024 to 65535")
+    raw_span = env.get("HANDOFF_ENDPOINT_PORT_SPAN", "").strip() or "1"
+    if (
+        not raw_span.isdecimal()
+        or not 1 <= int(raw_span) <= HANDOFF_PORT_SPAN_MAX
+        or int(raw_port) + int(raw_span) - 1 > 65535
+    ):
+        raise ConfigError(
+            f"HANDOFF_ENDPOINT_PORT_SPAN must be from 1 to {HANDOFF_PORT_SPAN_MAX} and keep "
+            "the pool inside the port range"
+        )
     host = env.get("HANDOFF_ENDPOINT_HOST", "").strip() or HANDOFF_DEFAULT_HOST
     try:
         address = ipaddress.ip_address(host)
@@ -351,6 +364,7 @@ def load_handoff_settings(env: Mapping[str, str]) -> HandoffSettings | None:
         staff_origin=_staff_origin(_required(env, "HANDOFF_STAFF_ORIGIN")),
         livekit_api_key=Secret(_required(env, "LIVEKIT_API_KEY")),
         livekit_api_secret=Secret(_required(env, "LIVEKIT_API_SECRET")),
+        port_span=int(raw_span),
     )
 
 

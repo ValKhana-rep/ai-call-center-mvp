@@ -59,6 +59,7 @@ class HandoffEndpoint:
         self._handoff = handoff
         self._settings = settings
         self._runner: web.AppRunner | None = None
+        self._port: int | None = None
 
     # --- logic ---------------------------------------------------------------------------------
 
@@ -158,29 +159,48 @@ class HandoffEndpoint:
         app.router.add_options(ROUTE, self._options)
         return app
 
+    @property
+    def bound_port(self) -> int | None:
+        """The port this call's listener holds, or ``None`` when it has none."""
+        return self._port
+
     async def start(self) -> bool:
-        """Bind the one configured address. ``False`` (and no listener) when it cannot be bound,
-        for example because another call's worker job already holds the port: the call itself
-        carries on without a browser handoff."""
-        runner = web.AppRunner(self.app(), access_log=None)
-        await runner.setup()
-        try:
-            await web.TCPSite(runner, self._settings.host, self._settings.port).start()
-        except OSError as exc:
-            logger.warning("handoff endpoint could not start (%s)", type(exc).__name__)
-            await runner.cleanup()
-            return False
-        self._runner = runner
-        logger.info(
-            "handoff endpoint listening",
-            extra={"host": self._settings.host, "port": self._settings.port},
+        """Bind this call's listener: the first free port of the configured pool (one port per
+        concurrent call; a pool of one is the single fixed port). ``False`` (and no listener)
+        when every port of the pool is taken, so the call itself carries on without a browser
+        handoff. Each job process runs its own endpoint, so calls never share a listener."""
+        host = self._settings.host
+        first = self._settings.port
+        for port in range(first, first + self._settings.port_span):
+            runner = web.AppRunner(self.app(), access_log=None)
+            await runner.setup()
+            try:
+                await web.TCPSite(runner, host, port).start()
+            except OSError as exc:
+                await runner.cleanup()
+                logger.info(
+                    "handoff port busy, trying the next one",
+                    extra={"host": host, "port": port, "error": type(exc).__name__},
+                )
+                continue
+            self._runner, self._port = runner, port
+            logger.info("handoff endpoint listening", extra={"host": host, "port": port})
+            return True
+        logger.warning(
+            "handoff endpoint could not start: every pool port is busy; the call continues "
+            "without it",
+            extra={"host": host, "first_port": first, "span": self._settings.port_span},
         )
-        return True
+        return False
 
     async def aclose(self) -> None:
         runner, self._runner = self._runner, None
+        self._port = None
         if runner is not None:
             await runner.cleanup()
 
     def __repr__(self) -> str:
-        return f"HandoffEndpoint(host={self._settings.host!r}, port={self._settings.port})"
+        return (
+            f"HandoffEndpoint(host={self._settings.host!r}, port={self._settings.port}, "
+            f"span={self._settings.port_span}, bound={self._port!r})"
+        )
