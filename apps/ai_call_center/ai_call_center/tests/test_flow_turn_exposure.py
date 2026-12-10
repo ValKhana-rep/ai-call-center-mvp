@@ -16,6 +16,12 @@ Expected results (synthetic data only):
 * ``resume``: the ``answers`` value is visible.
 * ``compact``: takes ``session`` only (no typed text exists). The guard sees the request's arguments; no text is
   expected. TURN-01 must treat compaction as method-specific, or it would refuse every compaction.
+
+Revision 3.5 (R35-11): the probe covers every method of the T20 table (``flow_turn.TABLE``), not only ``run``, ``resume``
+and ``compact``: for each method and each declared field, on a JSON body and a form-encoded body, the guard's
+``form_dict`` carries exactly the declared fields with the value the method receives (``approval_seq``,
+``screen_result`` ``screen``/``error``, ``submit_feedback`` ``comment``, ``set_model`` and ``create_session``
+``model``, ...). Characterization only: the values are synthetic and nothing is stored.
 """
 
 from __future__ import annotations
@@ -30,6 +36,8 @@ from frappe.flow.api import api as flow_api
 from frappe.tests.utils import FrappeTestCase
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request
+
+from ai_call_center import flow_turn
 
 SESSION = "SYNTHETIC-SESSION-TURN00"
 MESSAGE = "Synthetic typed turn for TURN-00"
@@ -145,3 +153,63 @@ class TestTurn00ExposureOfTurnArguments(FrappeTestCase):
 		)
 		self.assertNotIn("message", view)
 		self.assertNotIn("attachments", view)
+
+
+class TestTurn00EveryDeclaredField(FrappeTestCase):
+	"""R35-11: for each method in the T20 table, the guard can read exactly the declared input fields."""
+
+	OVERRIDES: dict[str, Any] = {
+		"attachments": ATTACHMENTS,
+		"answers": ANSWERS,
+		"approval_seq": 2,
+		"screen": {"rows": [1]},
+		"prefs": {"mode": "ask"},
+		"limit": 5,
+		"since": 0,
+		"target_seq": 3,
+	}
+
+	def setUp(self) -> None:
+		super().setUp()
+		previous = getattr(frappe.local, "form_dict", None)
+		self.addCleanup(TestTurn00ExposureOfTurnArguments._restore_form_dict, previous)
+
+	def sample(self, param: str) -> Any:
+		return self.OVERRIDES.get(param, f"synthetic-{param}")
+
+	def test_every_method_in_the_table_exposes_exactly_its_declared_fields(self) -> None:
+		for method, row in flow_turn.TABLE.items():
+			body = {param: self.sample(param) for param in row.params}
+			path = f"/api/method/frappe.flow.api.api.{method}"
+			for kind, request in (("json", _json_request(path, body)), ("form", _form_request(path, _form(body)))):
+				with self.subTest(method=method, kind=kind):
+					view = _guard_view(request)
+					self.assertEqual(set(view) - {"cmd"}, set(row.params))
+					for param, value in body.items():
+						expected = value if kind == "json" or isinstance(value, str) else json.dumps(value)
+						self.assertEqual(view[param], expected, param)
+
+	def test_a_field_the_method_does_not_declare_is_not_in_the_table(self) -> None:
+		"""The guard reads declared fields only; the pinned signatures are the declared lists."""
+		for method, row in flow_turn.TABLE.items():
+			with self.subTest(method=method):
+				self.assertEqual(tuple(inspect.signature(getattr(flow_api, method)).parameters), row.params)
+
+	def test_the_selector_and_feedback_and_model_fields_keep_their_types(self) -> None:
+		path = "/api/method/frappe.flow.api.api."
+		view = _guard_view(_json_request(path + "resume", {"session": SESSION, "answers": ANSWERS, "approval_seq": 2}))
+		self.assertIsInstance(view["approval_seq"], int)
+		view = _guard_view(_form_request(path + "resume", {"session": SESSION, "answers": json.dumps(ANSWERS), "approval_seq": "2"}))
+		self.assertEqual(view["approval_seq"], "2")  # text from a form body: the guard reads digits, never text
+		view = _guard_view(_json_request(path + "submit_feedback", {"run_name": "R", "rating": "Down", "comment": "synthetic"}))
+		self.assertEqual(view["comment"], "synthetic")
+		view = _guard_view(_json_request(path + "set_model", {"session": SESSION, "model": "Synthetic Model"}))
+		self.assertEqual(view["model"], "Synthetic Model")
+		view = _guard_view(_json_request(path + "create_session", {"agent": "A", "model": "Synthetic Model"}))
+		self.assertEqual(view["model"], "Synthetic Model")
+		view = _guard_view(_json_request(path + "screen_result", {"session": SESSION, "token": "t", "error": "synthetic"}))
+		self.assertEqual(view["error"], "synthetic")
+
+
+def _form(body: dict[str, Any]) -> dict[str, str]:
+	return {key: value if isinstance(value, str) else json.dumps(value) for key, value in body.items()}

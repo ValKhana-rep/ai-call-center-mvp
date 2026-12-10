@@ -27,6 +27,8 @@ from __future__ import annotations
 import datetime
 import json
 import re
+import unicodedata
+from collections.abc import Iterable
 from typing import Any
 
 from ai_call_center import call_redaction
@@ -169,3 +171,77 @@ def error_body(code: Any = None, correlation_id: Any = None) -> bytes:
 	safe_id = correlation_id if isinstance(correlation_id, str) and _SAFE_CORRELATION.fullmatch(correlation_id) else ""
 	content = json.dumps({"code": safe_code, "correlation_id": safe_id}, separators=(",", ":"))
 	return json.dumps({"message": {"content": content, "is_error": True}}, separators=(",", ":")).encode("utf-8")
+
+
+# --- own-scope name matching (T19, FLOW-PARITY-DESIGN §2.3 Option 1R) ------------------------------------------------
+# A pure matcher over names the caller already may know (built by ``flow_names``). It never rewrites: the caller refuses
+# the turn on a match. Normalisation is the masker's (NFKC, format characters removed), then casefold and accent stripping.
+# What it matches, and what it cannot (misspellings, nicknames, initials, other scripts, lowercase single names, names of
+# fewer than 3 letters), is stated in §2.3; the tests record each as a residual.
+
+NAME_MIN_LETTERS = 3  # a single name token needs at least this many letters
+NAME_MAX_NGRAM = 4  # a full name is matched as at most four consecutive words (longer names: their first four)
+_NAME_TOKEN = re.compile(r"[^\W_]+")
+
+
+def _name_prepared(text: str) -> str:
+	"""``text`` with every Unicode format character (category Cf) removed and NFKC-normalised (the masker's rule)."""
+	kept = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+	return unicodedata.normalize("NFKC", kept)
+
+
+def _name_fold(token: str) -> str:
+	"""Casefolded token without accents (``José`` = ``jose``)."""
+	decomposed = unicodedata.normalize("NFKD", token.casefold())
+	return unicodedata.normalize("NFC", "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn"))
+
+
+def name_tokens(text: str) -> list[tuple[str, bool]]:
+	"""The words of ``text`` as ``(folded word, typed with an initial capital)``, in order."""
+	return [
+		(_name_fold(match.group(0)), match.group(0)[:1].isupper())
+		for match in _NAME_TOKEN.finditer(_name_prepared(text))
+	]
+
+
+class NameMatcher:
+	"""A set of normalised names and the one question ``matches(text)``.
+
+	* A name of two or more words is matched as a run of those words in the text, in any case (word-bounded: ``Ann`` is not
+	  in ``Annual``). Above :data:`NAME_MAX_NGRAM` words a name is keyed by its first four.
+	* Every word of a name that has 3 or more letters is also matched alone, but only when the text types it with an
+	  initial capital (``Smith``, ``SMITH``; not ``smith``).
+	* An empty matcher matches nothing."""
+
+	__slots__ = ("_full", "_single", "_sizes")
+
+	def __init__(self, names: Iterable[str] = ()) -> None:
+		full: set[tuple[str, ...]] = set()
+		single: set[str] = set()
+		for name in names:
+			words = [word for word, _capital in name_tokens(name)]
+			if not words:
+				continue
+			if len(words) > 1:
+				full.add(tuple(words[:NAME_MAX_NGRAM]))
+			single.update(word for word in words if word.isalpha() and len(word) >= NAME_MIN_LETTERS)
+		self._full = frozenset(full)
+		self._single = frozenset(single)
+		self._sizes = tuple(sorted({len(key) for key in full}))
+
+	def __bool__(self) -> bool:
+		return bool(self._full or self._single)
+
+	def matches(self, text: str) -> bool:
+		words = name_tokens(text)
+		if not words:
+			return False
+		if self._single and any(capital and word in self._single for word, capital in words):
+			return True
+		if self._full:
+			folded = [word for word, _capital in words]
+			for size in self._sizes:
+				for start in range(len(folded) - size + 1):
+					if tuple(folded[start : start + size]) in self._full:
+						return True
+		return False

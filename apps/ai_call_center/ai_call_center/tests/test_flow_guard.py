@@ -2457,11 +2457,9 @@ class TestAdmissionOfTurnsOnExistingSessions(_Audited):
 
 	def test_other_flow_methods_and_other_requests_are_left_alone(self) -> None:
 		for path in (
-			"/api/method/frappe.flow.api.api.abort",
 			"/api/method/frappe.flow.api.api.session",
 			"/api/method/frappe.flow.api.api.set_title",
 			"/api/method/frappe.flow.api.api.entries",
-			"/api/method/frappe.flow.api.api.run_extra",
 			"/api/method/frappe.flow.api.apix.run",
 			"/api/method/frappe.auth.get_logged_user",
 			"/api/resource/HD Ticket",

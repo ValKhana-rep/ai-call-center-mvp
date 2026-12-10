@@ -73,7 +73,7 @@ import frappe
 from frappe.rate_limiter import rate_limit
 from frappe.utils import get_datetime
 
-from ai_call_center import boundary, flow_mask, flow_pilot_policy, nod_access, nod_mcp
+from ai_call_center import boundary, flow_mask, flow_names, flow_pilot_policy, flow_turn, nod_access, nod_mcp
 
 FLOW_CALLBACK_METHOD = "frappe.flow.daemon.callback.callback"  # frappe/flow/daemon/lifecycle.py:136-138
 FLOW_CALLBACK_MODULE = "frappe.flow.daemon.callback"
@@ -215,6 +215,10 @@ FLOW_TURN_METHODS: frozenset[str] = frozenset({"run", "resume", "screen_result",
 # config push) and ``rewind`` (the daemon transcript changes its effective model). The daemon route is held consistent
 # with the database by refusing mutation, not by synchronising it (docs/12 §2.7).
 FLOW_PILOT_FROZEN_METHODS: frozenset[str] = frozenset({"set_model", "rewind"})
+# T20 (FLOW-PARITY-DESIGN §1.2b): the two no-text methods that are not frozen. On a PILOT session they pass the same admission
+# checks as a turn, then the method table; on any other session they are left alone, as ``set_model`` and ``rewind`` are.
+FLOW_PILOT_GUARDED_METHODS: frozenset[str] = frozenset({"abort", "cancel_pending"})
+_ADMISSION_METHODS: frozenset[str] = FLOW_TURN_METHODS | FLOW_PILOT_FROZEN_METHODS | FLOW_PILOT_GUARDED_METHODS
 FLOW_KNOWLEDGE_AUDIT_ACTION = "flow.knowledge_refused"
 FLOW_KNOWLEDGE_SOURCE_REFUSAL = "flow_knowledge_source_refused"
 FLOW_EMBEDDING_MODEL_REFUSAL = "flow_embedding_model_refused"
@@ -419,6 +423,118 @@ def _turn_arguments(form: Any) -> Any:
 	return form
 
 
+def _flow_api_method() -> str | None:
+	"""T20: the Flow API method (``frappe/flow/api/api.py``) the current request dispatches, by any route (path, version
+	alias, ``cmd`` or MCP ``call_method``), as its function name; None when the request dispatches no function of that
+	module, :data:`flow_turn.AMBIGUOUS` when it dispatches two different ones. A winning ``cmd`` is classified alone, as in
+	:func:`_flow_turn_method`. By name, and for any other Flow-namespaced name by the function it resolves to."""
+	found: set[str] = set()
+	for name in _winning_cmd_names() or dispatched_names():
+		if name.startswith(FLOW_API_PREFIX):
+			found.add(name[len(FLOW_API_PREFIX) :])
+		elif name.startswith("frappe.flow."):
+			try:
+				fn = frappe.get_attr(name)
+			except Exception:
+				continue
+			if getattr(fn, "__module__", "") == FLOW_API_MODULE:
+				found.add(str(getattr(fn, "__name__", "")))
+	if not found:
+		return None
+	return next(iter(found)) if len(found) == 1 else flow_turn.AMBIGUOUS
+
+
+def _pinned_model_name() -> str:
+	"""The one Flow Model a pilot session may use (``flow_pilot.MODEL_TITLE``): ``set_model`` and ``create_session`` refuse any
+	other (T20). Imported late, as ``flow_pilot`` imports this module."""
+	from ai_call_center import flow_pilot
+
+	return str(flow_pilot.MODEL_TITLE)
+
+
+def _turn_row_refusal(method: str, form: Any, caller: str, *, verified: bool) -> str | None:
+	"""T20, then T18, then T19, for ``method`` on a pilot session: the row rule of :mod:`ai_call_center.flow_turn` (readable
+	declared fields, no-text methods, ``screen_result``, feedback comment, model), then contact data in the typed text, then the
+	caller's own customer and contact names. The first refusal wins. None when the turn may go on to Flow."""
+	verdict = flow_turn.turn_verdict(
+		method, form if isinstance(form, dict) else {}, pinned_model=_pinned_model_name(), verified=verified
+	)
+	if verdict.reason is not None:
+		return verdict.reason
+	if not verdict.texts:
+		return None
+	return flow_turn.contact_refusal(verdict.texts) or flow_names.name_refusal(verdict.texts, caller)
+
+
+def _flow_run_session(run_name: str) -> str | None:
+	"""The session a Flow Run belongs to, or None when Flow or the run is absent (Flow refuses those itself)."""
+	if not frappe.db.exists("DocType", "Flow Run"):
+		return None
+	value = frappe.db.get_value("Flow Run", run_name.strip(), "session")
+	return value if isinstance(value, str) and value else None
+
+
+def _run_pilot_scope(session_id: Any, agent: Any = None) -> bool | None:
+	"""Whether the session ``session_id`` is a pilot-agent session: True or False, or None when it is not a known session.
+	``agent`` names an agent instead (``create_session``); it is compared without case or padding, as the database does."""
+	if isinstance(agent, str):
+		wanted = agent.strip().casefold()
+		return any(wanted == pilot.casefold() for pilot in flow_pilot_policy.PILOT_AGENTS)
+	if not isinstance(session_id, str) or not session_id.strip():
+		return None
+	session = _session(session_id.strip())
+	return None if session is None else _is_pilot_agent(session[2])
+
+
+def _unwatched_scope(row: flow_turn.Row | None, form: Any) -> bool | None:
+	"""T20: whether a method outside the admission set addresses a pilot session (or, for ``create_session``, a pilot
+	agent): True, False, or None when it cannot be told. Read only from fields the method itself resolves."""
+	if not isinstance(form, dict):
+		return None
+	if row is not None and row.scope == flow_turn.SCOPE_NONE:
+		return False
+	if row is not None and row.scope == flow_turn.SCOPE_AGENT:
+		agent = form.get("agent")
+		return _run_pilot_scope(None, agent) if isinstance(agent, str) and agent.strip() else False
+	if row is not None and row.scope == flow_turn.SCOPE_RUN:
+		run_name = form.get("run_name")
+		if not isinstance(run_name, str) or not run_name.strip():
+			return None
+		return _run_pilot_scope(_flow_run_session(run_name))
+	known = _run_pilot_scope(form.get("session"))
+	if known is not None or row is not None:
+		return known
+	agent = form.get("agent")  # an unlisted method: any hint of a pilot session or agent counts
+	if isinstance(agent, str) and agent.strip() and _run_pilot_scope(None, agent):
+		return True
+	run_name = form.get("run_name")
+	if isinstance(run_name, str) and run_name.strip():
+		return _run_pilot_scope(_flow_run_session(run_name))
+	return None
+
+
+def _refuse_unwatched_method(method: str, form: Any, caller: str) -> None:
+	"""T20 for a Flow API method outside the admission set (:data:`FLOW_TURN_METHODS`, the frozen and the guarded two): read
+	endpoints, ``create_session``, ``submit_feedback``, ``attach_file``, ... A listed method that has no rule to check is
+	admitted without any lookup. An unlisted or ambiguous one is refused ``flow_turn_unreadable`` unless it addresses a known
+	non-pilot session; a listed one is checked only on a pilot session or pilot agent."""
+	row = flow_turn.TABLE.get(method)
+	if row is not None and not row.checked:
+		return
+	pilot = _unwatched_scope(row, form)
+	if row is None:
+		if pilot is False:
+			return  # a known session of another agent: left to Flow, as before
+		reason: str | None = flow_turn.UNREADABLE
+	else:
+		if pilot is not True:
+			return  # not a pilot session or pilot agent (or unknown: Flow refuses it itself)
+		reason = _turn_row_refusal(method, form, caller, verified=True)
+	if reason is None:
+		return
+	_refuse_turn(reason, method, caller)
+
+
 def refuse_flow_session_turn() -> None:
 	"""Round 4 (PR #45 review R3, Sol 1 / Opus R3-1): refuse a typed turn, an approval answer, a browser screen result or a
 	compaction on a Flow Session that would not pass admission today, before Flow dispatches it.
@@ -431,6 +547,14 @@ def refuse_flow_session_turn() -> None:
 	methods, the session it names is refused unless its owner AND the caller both pass :func:`admission_refusal` for its
 	agent, and a Trigger session is always refused. Audited as ``flow.session_refused`` (reason, method label and violation count only).
 
+	T20 (FLOW-PARITY-DESIGN Revision 3.5, :mod:`ai_call_center.flow_turn`): on a session of the pilot agent every Flow API
+	method (``frappe/flow/api/api.py``) is also checked against one closed per-method table, after the checks above: the
+	declared input fields must be readable, ``screen_result``, a non-empty feedback comment and a model other than the pinned
+	one are refused, an unlisted or ambiguous method is ``flow_turn_unreadable``, and the typed text (the ``run`` message, every
+	string leaf of the ``resume`` answers) goes through T18 (contact data and attachments) and T19 (the caller's own customer
+	and contact names). Methods outside the admission set (reads, ``create_session``, ``submit_feedback``, ...) are looked up
+	only when their row has a rule to check. Each refusal is the same names-only audit row, before Flow dispatches anything.
+
 	Not covered (docs/12 §2.7): server-side Python that calls ``FlowSession.chat`` directly (in Flow v16.65 the guest
 	API, which is refused at the boundary; ``new_session`` and the code-defined ``Agent.run`` helper, which insert a new
 	session first; and the server-side ``FlowAgent.run(session=...)`` continuation helper, ``flow_agent.py:408-433``,
@@ -438,19 +562,30 @@ def refuse_flow_session_turn() -> None:
 	continues; its tool callbacks and next turn are refused only while it fails admission)."""
 	method = _flow_turn_method()
 	caller = frappe.session.user
-	if method is None or not caller or caller == "Guest":
+	if not caller or caller == "Guest":
 		return  # Frappe itself refuses a Guest call to a method that is not allow_guest
+	table_method = _flow_api_method()  # T20: every Flow API method, not only the watched ones
+	ambiguous = table_method == flow_turn.AMBIGUOUS
+	if method is None:
+		method = table_method
+	if method is None:
+		return
 	form = _turn_arguments(getattr(frappe.local, "form_dict", None))
+	if method not in _ADMISSION_METHODS:
+		_refuse_unwatched_method(method, form, caller)
+		return
 	session_id = form.get("session") if isinstance(form, dict) else None
 	if not isinstance(session_id, str) or not session_id.strip():
 		return  # Flow refuses a missing or non-text session itself, before any daemon call
 	session = _session(session_id.strip())
 	if session is None:
+		if method == "compact":  # T20: a compaction on a session the guard cannot classify is never admitted
+			_refuse_turn(flow_turn.UNREADABLE, method, caller)
 		return  # an unknown session: Flow refuses it itself
 	owner, source, agent = session
 	frozen = method in FLOW_PILOT_FROZEN_METHODS
-	if frozen and not _is_pilot_agent(agent):
-		return  # set_model / rewind are refused for pilot sessions only; other agents are left to admission as before
+	if (frozen or method in FLOW_PILOT_GUARDED_METHODS) and not _is_pilot_agent(agent):
+		return  # set_model / rewind / abort / cancel_pending: pilot sessions only; other agents are left alone as before
 	reason: str | None = FLOW_TRIGGER_REFUSAL if source == FLOW_TRIGGER_SOURCE else None
 	count = 0
 	if reason is None and frozen:
@@ -467,9 +602,20 @@ def refuse_flow_session_turn() -> None:
 		reason = _pilot_turn_refusal(
 			session_id.strip(), agent
 		)  # Council D2 pilot: on, unheld, model route pinned and unchanged since the session started
+	if reason is None and _is_pilot_agent(agent):
+		# T20, T18, T19 (Revision 3.5): the session is a verified pilot session here, so the method table applies. A request
+		# that dispatches two different Flow methods cannot be classified and is refused.
+		reason = (
+			flow_turn.UNREADABLE if ambiguous else _turn_row_refusal(method, form, caller, verified=True)
+		)
 	if reason is None:
 		return
-	details: dict[str, Any] = {"refusal": reason, "method": method}
+	_refuse_turn(reason, method, caller, count)
+
+
+def _refuse_turn(reason: str, method: str, caller: str, count: int = 0) -> None:
+	"""Audit (reason, method label and violation count only; never an argument) and refuse a session turn."""
+	details: dict[str, Any] = {"refusal": reason, "method": flow_turn.label(method)}
 	if count:
 		details["count"] = count
 	_refuse(FlowSessionRefused, FLOW_SESSION_AUDIT_ACTION, actor=caller, details=details, result_code=reason)

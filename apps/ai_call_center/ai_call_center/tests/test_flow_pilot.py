@@ -29,6 +29,7 @@ from frappe.utils import get_datetime
 from ai_call_center import (
 	boundary,
 	flow_guard,
+	flow_names,
 	flow_pilot,
 	flow_pilot_policy,
 	hooks,
@@ -188,8 +189,9 @@ def _callback(args: dict[str, Any], tool: str = "call_api") -> None:
 def _turn(session: str = "FS-PILOT") -> None:
 	"""Run the session-turn check for a typed turn on ``session`` (``frappe.flow.api.api.run``)."""
 	with (
-		flow_origin({"session": session}),
+		flow_origin({"session": session, "message": "show the queue"}),
 		patch.object(flow_guard, "_flow_turn_method", return_value="run"),
+		patch.object(flow_names, "name_refusal", return_value=None),  # T19 has its own tests (test_flow_turn_guard)
 	):
 		flow_guard.refuse_flow_session_turn()
 
