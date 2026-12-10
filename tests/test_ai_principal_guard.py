@@ -11,6 +11,7 @@ import ast
 import importlib.util
 import json
 import re
+import unicodedata
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -148,6 +149,31 @@ class _Refused(Exception):
     pass
 
 
+def _collate(value: Any) -> str:
+    """Stand-in for ``utf8mb4_unicode_ci``: case, accents, width, ignorables, trailing pad."""
+    text = unicodedata.normalize("NFKD", str(value))
+    text = "".join(
+        c for c in text if not unicodedata.combining(c) and unicodedata.category(c) != "Cf"
+    )
+    return text.casefold().rstrip(" ")
+
+
+_DOCTYPES = ("User", "Role Profile", "Has Role")
+
+
+def _fake_db_get_value(users: tuple[str, ...], log: list[str]) -> Any:
+    def get_value(doctype: str, name: Any, field: str, for_update: bool = False) -> str | None:
+        if doctype == "DocType":
+            return next((d for d in _DOCTYPES if _collate(d) == _collate(name)), None)
+        if doctype == "DocField":
+            assert name["parent"] == "User"
+            return "roles" if _collate(name["fieldname"]) == "roles" else None
+        log.append(f"lock:{name}" if for_update else f"read:{name}")
+        return next((u for u in users if _collate(u) == _collate(name)), None)
+
+    return get_value
+
+
 def _run_row_hook(
     monkeypatch: pytest.MonkeyPatch,
     stored: list[tuple[str, str]],
@@ -156,7 +182,7 @@ def _run_row_hook(
 ) -> tuple[str | None, _Doc, list[str]]:
     """Run the Has Role row hook against a fake ``frappe``.
 
-    ``db.get_value`` resolves a user case-insensitively (as MariaDB does).
+    ``db.get_value`` resolves a user, DocType and field the way the collation does (``_collate``).
     ``db.sql`` returns ``stored``.
     Returns (refusal, the document after the hook, call log)."""
     import sys
@@ -167,9 +193,7 @@ def _run_row_hook(
     def throw(message: str, exc: type[Exception] = Exception) -> None:
         raise exc(message)
 
-    def get_value(doctype: str, name: str, field: str, for_update: bool = False) -> str | None:
-        log.append(f"lock:{name}" if for_update else f"read:{name}")
-        return next((u for u in users if u.casefold() == str(name).strip().casefold()), None)
+    get_value = _fake_db_get_value(users, log)
 
     def sql(query: str, values: Any = None) -> list[tuple[str, str]]:
         assert "FOR UPDATE" in query, "the stored roles must be a current (locking) read"
@@ -223,6 +247,20 @@ _U = {"parent": "u", "parenttype": "User", "parentfield": "roles"}
         ),
         ([("r1", "AI Receptionist")], {**_U, "parent": "Administrator", "role": STAFF}, False),
         # variant-case or padded metadata is the same row for the database: still refused
+        ([("r1", "AI Receptionist")], {**_U, "parenttype": "\u00dcser", "role": STAFF}, True),
+        (
+            [("r1", "AI Receptionist")],
+            {**_U, "parenttype": "\uff35\uff53\uff45\uff52", "role": STAFF},
+            True,
+        ),
+        ([("r1", "AI Receptionist")], {**_U, "parenttype": "Us\u00ader", "role": MANAGER}, True),
+        ([("r1", MANAGER)], {**_U, "parenttype": "U\u200bser", "role": "AI Automation"}, True),
+        ([("r1", "AI Receptionist")], {**_U, "parentfield": "R\u00f4les", "role": STAFF}, True),
+        (
+            [("r1", "AI Receptionist")],
+            {**_U, "parenttype": "\u00dcser", "role": "Sales User"},
+            False,
+        ),
         ([("r1", "AI Receptionist")], {**_U, "parenttype": "user", "role": STAFF}, True),
         (
             [("r1", "AI Receptionist")],
@@ -231,7 +269,7 @@ _U = {"parent": "u", "parenttype": "User", "parentfield": "roles"}
         ),
         (
             [("r1", "AI Receptionist")],
-            {**_U, "parenttype": " uSeR", "parentfield": "", "role": MANAGER},
+            {**_U, "parenttype": "uSeR", "parentfield": "", "role": MANAGER},
             True,
         ),
         ([("r1", MANAGER)], {**_U, "parenttype": "uSER", "role": "AI Trusted Runtime"}, True),
@@ -265,7 +303,10 @@ def test_has_role_row_hook_refuses_with_the_guard_message(monkeypatch: pytest.Mo
     assert message is not None and "An AI principal cannot also hold a staff role" in message
 
 
-@pytest.mark.parametrize("parenttype", ["user", "USER", " User ", "uSeR  "])
+@pytest.mark.parametrize(
+    "parenttype",
+    ["user", "USER", "User ", "uSeR  ", "\u00dcser", "\uff35\uff53\uff45\uff52", "Us\u00ader"],
+)
 def test_has_role_row_hook_canonicalises_matching_metadata(
     monkeypatch: pytest.MonkeyPatch, parenttype: str
 ) -> None:
@@ -282,6 +323,14 @@ def test_has_role_row_hook_canonicalises_matching_metadata(
     )
     assert message is None
     assert (row["parenttype"], row["parentfield"], row["parent"]) == ("User", "roles", "u")
+
+
+def test_has_role_row_hook_refuses_an_orphan_user_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    message, _row, log = _run_row_hook(
+        monkeypatch, [], {**_U, "parent": "ghost", "role": "Sales User"}
+    )
+    assert message is not None and "existing user" in message
+    assert log == ["lock:ghost"]
 
 
 def test_has_role_row_hook_leaves_other_parents_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -318,8 +367,27 @@ def test_role_change_side_effects_classify_rows_with_the_shared_matcher(module: 
     assert 'get("parenttype") != "User"' not in source
 
 
-def test_row_matcher_is_case_and_whitespace_insensitive() -> None:
-    for value in ("User", "user", "USER", " User", "User  "):
+def test_row_matcher_asks_the_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    fake = types.ModuleType("frappe")
+    log: list[str] = []
+    fake.db = types.SimpleNamespace(get_value=_fake_db_get_value((), log))  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "frappe", fake)
+    for value in (
+        "User",
+        "user",
+        "USER",
+        "User  ",
+        "\u00dcser",
+        "\uff35\uff53\uff45\uff52",
+        "Us\u00ader",
+    ):
         assert guard.is_user_role_row({"parenttype": value}), value
-    for other in ("Role Profile", "Users", "", None):
+    for other in ("Role Profile", "Users", " User", "", None):
         assert not guard.is_user_role_row({"parenttype": other}), other
+    # the exact strings never reach the database
+    fake.db = types.SimpleNamespace(get_value=lambda *a, **k: pytest.fail("queried"))  # type: ignore[attr-defined]
+    assert guard.is_user_role_row({"parenttype": "User"})
+    assert guard.resolve_roles_field("roles") == "roles"

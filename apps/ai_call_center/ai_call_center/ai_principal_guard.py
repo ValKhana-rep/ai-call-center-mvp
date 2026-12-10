@@ -83,19 +83,21 @@ def refuse_staff_role_on_ai_principal_row(doc: Any, method: str | None = None) -
 	conflicts. A save through the user (form, role profile, ``add_roles``, Helpdesk agent) does not run child hooks, so
 	it is guarded once, by the user hook. Rows of other parents and ``Administrator`` are skipped.
 
-	Canonical metadata. Frappe resolves a user's effective roles with ``parenttype = 'User' AND parent = <user>``, and
-	MariaDB compares those text columns case-insensitively (and ignores trailing spaces). A caller-supplied
-	``parenttype`` of ``user`` or ``USER `` therefore grants roles exactly like ``User``. The hook matches the metadata
-	the same way (case-insensitive, whitespace-trimmed), rewrites a matching row to the exact ``User`` / ``roles`` (and
-	to the user's stored name) before it is written, and refuses a row that names a ``User`` parent in any other
-	``parentfield`` (ambiguous: it would grant roles outside the ``roles`` table). Rewriting, not only refusing, keeps a
-	legitimate writer working and leaves stored rows in the form Frappe's own predicates expect.
+	Canonical metadata. Frappe resolves a user's effective roles with ``parenttype = 'User' AND parent = <user>`` under
+	the table collation ``utf8mb4_unicode_ci``, which ignores case, accents, width, soft hyphens and trailing spaces.
+	No Python comparison reproduces that, so the hook asks the database: ``parenttype`` is resolved through the
+	``DocType`` table (``resolve_doctype``) and ``parentfield`` through the ``User`` doctype's ``DocField`` rows
+	(``resolve_roles_field``), and a row whose ``parenttype`` resolves to ``User`` is rewritten to the exact ``User`` /
+	``roles`` (and to the user's stored name) before it is written. A row that names a ``User`` parent in any other
+	``parentfield`` (it would grant roles outside the ``roles`` table) or whose ``User`` parent does not exist (an
+	orphan that a later user insert could adopt) is refused.
 
 	Serialised decision: the ``User`` row is locked first and the stored rows are read after the lock (a current read),
 	so two concurrent grants to one user decide one after the other. Writes to different users lock different rows."""
 	if not is_user_role_row(doc):
 		return
-	if normalise(doc.get("parentfield")) not in ("", ROLES_FIELD):
+	field = doc.get("parentfield")
+	if field and resolve_roles_field(field) != ROLES_FIELD:
 		_refuse("A role row for a user must be in the roles table.")
 	doc.parenttype, doc.parentfield = USER_DOCTYPE, ROLES_FIELD
 	parent = doc.get("parent")
@@ -103,6 +105,7 @@ def refuse_staff_role_on_ai_principal_row(doc: Any, method: str | None = None) -
 		return
 	name = _lock_user(parent)
 	if not name:
+		_refuse("A role row for a user must name an existing user.")
 		return
 	doc.parent = name
 	if name == "Administrator":
@@ -117,15 +120,35 @@ USER_DOCTYPE = "User"
 ROLES_FIELD = "roles"
 
 
-def normalise(value: Any) -> str:
-	"""Metadata the way the database compares it: trimmed and case-folded. Pure."""
-	return str(value or "").strip().casefold()
+def resolve_doctype(value: Any) -> str | None:
+	"""The stored DocType name a ``parenttype`` value denotes, resolved by the database so its collation decides (accents,
+	fullwidth forms, soft hyphens, case and trailing spaces all compare as the column does). The exact ``User`` is
+	answered without a query."""
+	import frappe
+
+	if value == USER_DOCTYPE:
+		return USER_DOCTYPE
+	if not value or not isinstance(value, str):
+		return None
+	return frappe.db.get_value("DocType", value, "name")
+
+
+def resolve_roles_field(value: Any) -> str | None:
+	"""The stored fieldname a ``parentfield`` value denotes on the ``User`` doctype, resolved by the database (its
+	``DocField`` rows). The exact ``roles`` is answered without a query; ``None`` when no such field exists."""
+	import frappe
+
+	if value == ROLES_FIELD:
+		return ROLES_FIELD
+	if not value or not isinstance(value, str):
+		return None
+	return frappe.db.get_value("DocField", {"parent": USER_DOCTYPE, "fieldname": value}, "fieldname")
 
 
 def is_user_role_row(doc: Any) -> bool:
-	"""True when a ``Has Role`` row's ``parenttype`` names ``User`` the way Frappe's role predicate matches it (any
-	case, surrounding whitespace ignored). Pure; the one place the role-change side effects classify a row."""
-	return normalise(doc.get("parenttype")) == normalise(USER_DOCTYPE)
+	"""True when a ``Has Role`` row's ``parenttype`` is ``User`` for the database (``resolve_doctype``). The one place the
+	guard and the role-change side effects classify a row."""
+	return resolve_doctype(doc.get("parenttype")) == USER_DOCTYPE
 
 
 def _lock_user(user: str) -> str | None:

@@ -256,7 +256,19 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 	# columns case-insensitively, so a row whose ``parenttype`` is ``user`` grants roles like ``User``. The hook matches
 	# the metadata the same way and writes the canonical form.
 
-	VARIANTS = ("user", "USER", " User", "User  ", "uSeR ")
+	# The database, not Python, decides which spellings are ``User``: ``utf8mb4_unicode_ci`` ignores case, accents, width,
+	# soft hyphens and trailing spaces (a leading space is significant, so it is not a variant).
+	VARIANTS = (
+		"user",
+		"USER",
+		"User  ",
+		"uSeR ",
+		"\u00dcser",  # accented
+		"Us\u00e9r",
+		"\uff35\uff53\uff45\uff52",  # fullwidth
+		"Us\u00ader",  # soft hyphen
+		"U\u200bser",  # zero-width space
+	)
 
 	def insert_row(self, user: str, role: str, **overrides: Any) -> Any:
 		metadata = {"parent": user, "parenttype": "User", "parentfield": "roles", "role": role} | overrides
@@ -268,17 +280,41 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 			self.VARIANTS,
 			((self.ai.user, "Agent"), (self.ai.user, "Agent Manager"), (self.agent.user, "AI Receptionist")),
 		):
-			with self.subTest(parenttype=parenttype, user=user, role=role), self.assertRaisesRegex(
-				frappe.PermissionError, REFUSAL
+			with (
+				self.subTest(parenttype=parenttype, user=user, role=role),
+				self.assertRaisesRegex(frappe.PermissionError, REFUSAL),
 			):
 				self.insert_row(user, role, parenttype=parenttype)
 		self.assertEqual(self.roles(self.ai.user), {"AI Receptionist"})
 		self.assertEqual(self.roles(self.agent.user), {"Agent"})
 
+	def test_the_matcher_classifies_variant_rows_the_way_the_database_does(self) -> None:
+		for parenttype in ("User", *self.VARIANTS):
+			with self.subTest(parenttype=parenttype):
+				self.assertTrue(guard.is_user_role_row({"parenttype": parenttype}))
+		for other in ("Role Profile", "Users", "", None):
+			with self.subTest(parenttype=other):
+				self.assertFalse(guard.is_user_role_row({"parenttype": other}))
+		self.assertEqual(guard.resolve_roles_field("R\u00f4les"), "roles")
+		self.assertIsNone(guard.resolve_roles_field("block_modules_x"))
+
+	def test_a_row_for_a_user_that_does_not_exist_is_refused(self) -> None:
+		frappe.set_user("Administrator")
+		for parenttype in ("User", "\u00dcser"):
+			with (
+				self.subTest(parenttype=parenttype),
+				self.assertRaisesRegex(frappe.PermissionError, "existing user"),
+			):
+				self.insert_row(
+					f"{PREFIX}-ghost-{frappe.generate_hash(length=8)}@example.com",
+					"Sales User",
+					parenttype=parenttype,
+				)
+
 	def test_a_variant_case_parent_user_name_and_parentfield_are_resolved_too(self) -> None:
 		frappe.set_user("Administrator")
 		with self.assertRaisesRegex(frappe.PermissionError, REFUSAL):
-			self.insert_row(self.ai.user.upper(), "Agent", parenttype="user", parentfield="Roles")
+			self.insert_row(self.ai.user.upper(), "Agent", parenttype="user", parentfield="R\u00f4les")
 		# a User parent in another table is ambiguous and refused
 		with self.assertRaises(frappe.PermissionError):
 			self.insert_row(self.ai.user, "Sales User", parentfield="block_modules")
@@ -289,9 +325,7 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 		for parenttype in self.VARIANTS:
 			with self.subTest(parenttype=parenttype):
 				user = self.fresh("hr-ai-canon", "AI Receptionist")
-				row = self.insert_row(
-					user.upper(), "Sales User", parenttype=parenttype, parentfield="Roles"
-				)
+				row = self.insert_row(user.upper(), "Sales User", parenttype=parenttype, parentfield="Roles")
 				frappe.db.commit()
 				stored = frappe.db.sql(
 					"SELECT parenttype, parentfield, parent FROM `tabHas Role` WHERE name = %s", (row.name,)
@@ -304,11 +338,18 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 		frappe.set_user("Administrator")
 		name = f"{PREFIX}-profile-{frappe.generate_hash(length=8)}"
 		profile = frappe.get_doc(
-			{"doctype": "Role Profile", "role_profile": name, "roles": [{"role": "Sales User"}, {"role": "Agent"}]}
+			{
+				"doctype": "Role Profile",
+				"role_profile": name,
+				"roles": [{"role": "Sales User"}, {"role": "Agent"}],
+			}
 		).insert()
 		try:
 			rows = frappe.get_all("Has Role", filters={"parent": profile.name}, fields=["parenttype", "role"])
-			self.assertEqual({(row.parenttype, row.role) for row in rows}, {("Role Profile", "Sales User"), ("Role Profile", "Agent")})
+			self.assertEqual(
+				{(row.parenttype, row.role) for row in rows},
+				{("Role Profile", "Sales User"), ("Role Profile", "Agent")},
+			)
 			user = self.fresh("hr-ai-profile", "AI Receptionist")
 			plain = self.insert_row(user, "Stock User")
 			self.assertEqual((plain.parenttype, plain.parentfield), ("User", "roles"))
@@ -335,7 +376,11 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 			return get_value(*args, **kwargs)
 
 		def reading_sql(query: Any, values: Any = None, *args: Any, **kwargs: Any) -> Any:
-			if "`tabHas Role`" in str(query) and "FOR UPDATE" in str(query) and isinstance(values, tuple | list):
+			if (
+				"`tabHas Role`" in str(query)
+				and "FOR UPDATE" in str(query)
+				and isinstance(values, tuple | list)
+			):
 				calls.append(("read", values[0]))
 			return sql(query, values, *args, **kwargs)
 
@@ -348,7 +393,10 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 	def test_the_user_is_locked_before_the_stored_roles_are_read(self) -> None:
 		frappe.set_user("Administrator")
 		calls = self.watch_db()
-		first, second = self.fresh("hr-ai-lock-a", "AI Receptionist"), self.fresh("hr-ai-lock-b", "AI Receptionist")
+		first, second = (
+			self.fresh("hr-ai-lock-a", "AI Receptionist"),
+			self.fresh("hr-ai-lock-b", "AI Receptionist"),
+		)
 		calls.clear()
 		self.insert_row(first, "Sales User")
 		self.insert_row(second, "Stock User")
@@ -374,7 +422,13 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 			if args[:1] == ("User",) and kwargs.get("for_update") and args[2:3] == ("name",) and not landed:
 				landed.append(True)
 				frappe.get_doc(
-					{"doctype": "Has Role", "parent": user, "parenttype": "User", "parentfield": "roles", "role": role}
+					{
+						"doctype": "Has Role",
+						"parent": user,
+						"parenttype": "User",
+						"parentfield": "roles",
+						"role": role,
+					}
 				).db_insert()
 				frappe.db.commit()
 			return result
