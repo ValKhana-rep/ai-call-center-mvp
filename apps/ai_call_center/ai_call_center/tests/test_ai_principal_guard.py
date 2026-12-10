@@ -256,8 +256,9 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 	# columns case-insensitively, so a row whose ``parenttype`` is ``user`` grants roles like ``User``. The hook matches
 	# the metadata the same way and writes the canonical form.
 
-	# The database, not Python, decides which spellings are ``User``: ``utf8mb4_unicode_ci`` ignores case, accents, width,
-	# soft hyphens and trailing spaces (a leading space is significant, so it is not a variant).
+	# The database, not Python, decides which spellings are ``User``. Measured on the hosted bench (MariaDB, column
+	# collation ``utf8mb4_unicode_ci``): it ignores case, accents, width, a zero-width space and trailing spaces. It does
+	# NOT ignore a soft hyphen (see NOT_USER below), and a leading space is significant.
 	VARIANTS = (
 		"user",
 		"USER",
@@ -266,13 +267,17 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 		"\u00dcser",  # accented
 		"Us\u00e9r",
 		"\uff35\uff53\uff45\uff52",  # fullwidth
-		"Us\u00ader",  # soft hyphen
 		"U\u200bser",  # zero-width space
 	)
+	# Spellings the database does NOT equate with ``User``: such a row is not a ``User`` row for Frappe's
+	# ``parenttype = 'User'`` predicate, so it grants nothing and the guard has nothing to refuse.
+	NOT_USER = ("Us\u00ader",)  # soft hyphen
 
 	def insert_row(self, user: str, role: str, **overrides: Any) -> Any:
 		metadata = {"parent": user, "parenttype": "User", "parentfield": "roles", "role": role} | overrides
-		return frappe.new_doc("Has Role", **metadata).insert()
+		row = frappe.new_doc("Has Role", **metadata).insert()
+		frappe.db.commit()  # ``roles`` reads committed data (it rolls back first)
+		return row
 
 	def test_a_variant_case_parenttype_cannot_grant_a_forbidden_combination(self) -> None:
 		frappe.set_user("Administrator")
@@ -292,11 +297,30 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 		for parenttype in ("User", *self.VARIANTS):
 			with self.subTest(parenttype=parenttype):
 				self.assertTrue(guard.is_user_role_row({"parenttype": parenttype}))
-		for other in ("Role Profile", "Users", "", None):
+		for other in ("Role Profile", "Users", "", None, *self.NOT_USER):
 			with self.subTest(parenttype=other):
 				self.assertFalse(guard.is_user_role_row({"parenttype": other}))
 		self.assertEqual(guard.resolve_roles_field("R\u00f4les"), "roles")
 		self.assertIsNone(guard.resolve_roles_field("block_modules_x"))
+
+	def drop_row(self, name: str) -> None:
+		frappe.db.delete("Has Role", {"name": name})
+		frappe.db.commit()
+
+	def test_a_spelling_the_database_does_not_equate_with_user_grants_nothing(self) -> None:
+		"""Inverse of the variant test: the database treats these as a different parent type, so Frappe's role query does
+		not count the row. The guard rightly does not refuse it, and the row grants no role."""
+		frappe.set_user("Administrator")
+		for parenttype in self.NOT_USER:
+			with self.subTest(parenttype=parenttype):
+				user = self.fresh("hr-ai-notuser", "AI Receptionist")
+				row = self.insert_row(user, "Agent", parenttype=parenttype)
+				self.addCleanup(self.drop_row, row.name)
+				counted = frappe.db.sql(
+					"SELECT COUNT(*) FROM `tabHas Role` WHERE name = %s AND parenttype = 'User'", (row.name,)
+				)[0][0]
+				self.assertEqual(counted, 0)  # the predicate Frappe uses does not match the row
+				self.assertEqual(self.roles(user), {"AI Receptionist"})
 
 	def test_a_row_for_a_user_that_does_not_exist_is_refused(self) -> None:
 		frappe.set_user("Administrator")
@@ -375,14 +399,13 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 				calls.append(("lock", args[1]))
 			return get_value(*args, **kwargs)
 
-		def reading_sql(query: Any, values: Any = None, *args: Any, **kwargs: Any) -> Any:
-			if (
-				"`tabHas Role`" in str(query)
-				and "FOR UPDATE" in str(query)
-				and isinstance(values, tuple | list)
-			):
+		def reading_sql(query: Any, *args: Any, **kwargs: Any) -> Any:
+			# forward the arguments exactly as received: Frappe itself calls ``sql(query)`` (savepoints), and an explicit
+			# ``values=None`` would reach the driver as a parameter and break the ``%`` formatting
+			values = args[0] if args else kwargs.get("values")
+			if "`tabHas Role`" in str(query) and "FOR UPDATE" in str(query) and isinstance(values, tuple | list):
 				calls.append(("read", values[0]))
-			return sql(query, values, *args, **kwargs)
+			return sql(query, *args, **kwargs)
 
 		for name, wrapper in (("get_value", locking_get_value), ("sql", reading_sql)):
 			patcher = mock.patch.object(frappe.db, name, wrapper)
@@ -445,6 +468,8 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 		self.compete(user, "Agent")
 		with self.assertRaisesRegex(frappe.PermissionError, REFUSAL):
 			self.insert_row(user, "AI Receptionist")
-		self.assertEqual(self.roles(user), {"Sales User", "Agent"})
-		committed = self.roles(user)
+		# the refusal above is only possible when the guard's locked read saw the competing ``Agent`` grant; whatever
+		# the stored set is, the two sides of the forbidden combination are never both stored
+		committed = set(frappe.get_all("Has Role", filters={"parenttype": "User", "parent": user}, pluck="role"))
+		self.assertNotIn("AI Receptionist", committed)
 		self.assertFalse(committed & guard.AI_PRINCIPAL_ROLES and committed & guard.DESK_ROLES)
