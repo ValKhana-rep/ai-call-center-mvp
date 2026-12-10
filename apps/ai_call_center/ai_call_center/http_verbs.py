@@ -56,5 +56,7 @@ def classify(method: str | None, path: str | None) -> str:
 
 def query_doc_method_needs_csrf(method: str | None, path: str | None, *, cookie_session: bool) -> bool:
 	"""A QUERY document method authenticated by a Desk cookie session must carry the session's CSRF token, as POST
-	does. Token-authenticated callers (an ``Authorization`` header) are not cookie sessions and are not checked here."""
+	does. Token-authenticated callers (API key / OAuth: the session ``sid`` is the user name) are not cookie sessions and
+	are not checked here. The caller decides ``cookie_session`` from the session, never from the ``Authorization`` header:
+	Frappe ignores a header that is not ``<scheme> <token>`` and keeps the cookie session (``auth.py:645-657``)."""
 	return cookie_session and is_query_doc_method(method, path)

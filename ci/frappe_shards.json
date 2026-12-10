@@ -140,7 +140,7 @@
       "seconds": 110.1
     },
     "ai_call_center.tests.test_pr49_query_doc_methods": {
-      "tests": 9,
+      "tests": 15,
       "seconds": 20
     },
     "ai_call_center.tests.test_role_rename_guard": {

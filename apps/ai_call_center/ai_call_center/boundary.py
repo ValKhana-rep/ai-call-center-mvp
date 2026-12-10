@@ -696,8 +696,9 @@ def refuse_query_doc_methods(req: AIRequest | None) -> None:
 	if doctype in PROTECTED_DOCTYPES:
 		# A 403 is audited by after_request (_audit_native_denial), as the refused POST is.
 		raise frappe.PermissionError("Not permitted")
-	user = frappe.session.user or "Guest"
-	cookie_session = not frappe.get_request_header("Authorization") and user != "Guest"
+	# Decided from the session, not from the header: Frappe ignores an ``Authorization`` value that is not
+	# ``<scheme> <token>`` and keeps the cookie session (``auth.py:645-657``), so a junk header must not hide it.
+	cookie_session = _is_cookie_session()
 	if not http_verbs.query_doc_method_needs_csrf(request.method, path, cookie_session=cookie_session):
 		return
 	expected = str((frappe.session.data or {}).get("csrf_token") or "")
@@ -705,6 +706,15 @@ def refuse_query_doc_methods(req: AIRequest | None) -> None:
 	# Bytes, not str: compare_digest raises on non-ASCII str, and the header is client-supplied.
 	if not expected or not hmac.compare_digest(expected.encode(), presented.encode()):
 		raise frappe.PermissionError("Not permitted")
+
+
+def _is_cookie_session() -> bool:
+	"""Whether the request is authenticated by a login (cookie) session, judged from the session itself: a cookie
+	session has a real ``sid``; API-key and OAuth authentication call ``frappe.set_user``, which sets ``sid`` to the
+	user name (``frappe/__init__.py:381-391``). The same test as ``staff_sessions.enforce_pending``."""
+	user = frappe.session.user or "Guest"
+	sid = str(frappe.session.get("sid") or "")
+	return user != "Guest" and bool(sid) and sid not in ("Guest", user)
 
 
 # The Desk CSRF header (management.CSRF_HEADER). Repeated here: management imports boundary, not the reverse.
@@ -1416,8 +1426,9 @@ def _doc_target(doc: Any) -> tuple[str | None, str | None]:
 
 def _form_targets(form_dict: Any) -> list[tuple[str | None, str | None]]:
 	"""Targets in the request shapes of Frappe's native client API: ``doctype``/``dt``/``parent`` (+
-	``name``/``dn``), ``doc`` (``insert``/``save``/``savedocs``), ``docs`` lists (``insert_many``,
-	``bulk_update``) and v1 ``data`` list bodies."""
+	``name``/``dn``), ``doc`` (``insert``/``save``/``savedocs``), ``document`` (v2 ``/method/run_doc_method``,
+	``api/v2.py:246``: a dict or a JSON string), ``docs`` lists (``insert_many``, ``bulk_update``) and v1 ``data``
+	list bodies."""
 	if not isinstance(form_dict, dict):
 		return []
 	targets: list[tuple[str | None, str | None]] = []
@@ -1426,7 +1437,8 @@ def _form_targets(form_dict: Any) -> list[tuple[str | None, str | None]]:
 			name = form_dict.get("name") or form_dict.get("dn")
 			targets.append((form_dict[key], name if isinstance(name, str) else None))
 			break
-	targets.append(_doc_target(_json_value(form_dict.get("doc"))))
+	for key in ("doc", "document"):
+		targets.append(_doc_target(_json_value(form_dict.get(key))))
 	for key in ("docs", "data"):
 		docs = _json_value(form_dict.get(key))
 		if isinstance(docs, list):
