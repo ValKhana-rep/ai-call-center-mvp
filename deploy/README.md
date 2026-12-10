@@ -248,15 +248,31 @@ closed. The drain turns that into an explicit, audited expiry instead of a silen
    holder, gets one `Error Log` entry and one `automation.row_flagged` AI Action Log row (names only). The row stays
    enabled and unedited. At run time a write made by a flow run or an Auto Repeat to such a doctype, or as an AI
    principal, is refused (`automation_guard.guard_automation_write`, a `doc_events` `"*"` hook) and audited as
-   `automation.write_refused`. Auto Repeats on ordinary doctypes are unaffected. There is no Automation Flow or Auto
-   Repeat DocType on v16.56.0, so the flagging does nothing there.
+   `automation.write_refused`. Auto Repeats on ordinary doctypes are unaffected. Auto Repeat exists on v16.56.0 too, so
+   its rows are flagged there; Automation Flow is new in v16.65.
+
+**Order.** Enter maintenance mode, run the manual expiry from section 9 / decision 13, then migrate. The `before_migrate`
+drain is the backstop and finds nothing left to do:
+
+```
+bench --site <site> execute ai_call_center.management.expire_approved_before_migrate --kwargs "{'confirm': True}"
+bench --site <site> migrate
+```
+
+The drain commits once before it starts (Frappe runs `before_migrate` inside a transaction that already holds
+uncommitted Module Def inserts; a rollback there would discard them), then isolates each proposal in its own
+transaction.
 
 **Check after migrate.**
 
 ```
 SELECT status, COUNT(*) FROM `tabAI Management Proposal` GROUP BY status;   -- no 'approved' rows
+SELECT action, reason, COUNT(*) FROM `tabAI Action Log` WHERE action IN ('management.proposal_lapsed', 'management.approval_drained') GROUP BY action, reason;   -- both names count: the manual expiry (expired_before_migrate) and the drain
 SELECT target_doctype, target_name, reason FROM `tabAI Action Log` WHERE action = 'automation.row_flagged';  -- review each; reconfigure or retire it
 ```
+
+**Known limitation.** The Automation guard does not cover Notification "set property after alert" or Assignment Rule
+(System Manager surfaces outside the guard's scope).
 
 **Owner-visible effect.** An approver with an approval in flight at cut-over must propose the action again. Nothing is
 executed on the expired approval.

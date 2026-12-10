@@ -91,6 +91,48 @@ class ApprovalDrainSiteTests(ManagementTestCase):
 		)
 		self.assertEqual(len(rows), 1)
 
+	def test_before_migrate_hook_keeps_uncommitted_pre_schema_writes(self) -> None:
+		# Frappe runs before_migrate inside a transaction that already holds uncommitted inserts (sync_module_defs).
+		# The hook must not roll them back: the marker stands in for such a row.
+		s = self.approved()
+		frappe.db.rollback()  # fresh snapshot, so the web-committed approval is visible
+		marker = frappe.get_doc({"doctype": "ToDo", "description": unique("i6b-marker")})
+		marker.insert(ignore_permissions=True)  # uncommitted
+		self.addCleanup(self._remove_marker, marker.name)
+		management.before_migrate_drain_approvals()
+		frappe.db.rollback()  # whatever is still uncommitted is discarded now
+		self.assertTrue(frappe.db.exists("ToDo", marker.name), "the drain discarded an uncommitted write")
+		self.assertEqual(frappe.db.get_value(PROPOSAL, s["proposal"], "status"), "expired")
+		rows = frappe.db.get_all(
+			"AI Action Log",
+			filters={"action": "management.approval_drained", "target_name": s["proposal"]},
+			pluck="name",
+		)
+		self.assertEqual(len(rows), 1)
+
+	def test_drain_after_manual_expiry_adds_no_rows(self) -> None:
+		# Decision 13's manual expiry (#60) runs first; the drain backstop then finds nothing (OD-8 overlap).
+		s = self.approved()
+		frappe.db.rollback()
+		previous = frappe.session.user
+		frappe.set_user("Administrator")
+		self.addCleanup(frappe.set_user, previous)
+		result = management.expire_approved_before_migrate(confirm=True)
+		self.assertIn(s["proposal"], result["expired"])
+		self.assertEqual(management.drain_outstanding_approvals(), [])
+		frappe.db.rollback()
+		for action, expected in (("management.proposal_lapsed", 1), ("management.approval_drained", 0)):
+			rows = frappe.db.get_all(
+				"AI Action Log", filters={"action": action, "target_name": s["proposal"]}, pluck="name"
+			)
+			self.assertEqual(len(rows), expected, action)
+
+	@staticmethod
+	def _remove_marker(name: str) -> None:
+		frappe.db.rollback()
+		frappe.delete_doc("ToDo", name, ignore_permissions=True, force=True)
+		frappe.db.commit()
+
 
 class ApproverBindingSiteTests(ManagementTestCase):
 	def setUp(self) -> None:

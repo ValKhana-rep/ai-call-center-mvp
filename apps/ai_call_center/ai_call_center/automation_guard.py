@@ -5,7 +5,7 @@ Existing configuration is preserved: nothing here edits an Automation Flow or an
 
 1. ``after_migrate`` (:func:`flag_automation_rows`) FLAGS each enabled Automation Flow or Auto Repeat that targets an ACC
    protected or audited doctype, or runs as an AI role holder: one ``frappe.log_error`` and one ``AI Action Log`` row,
-   names only. It changes nothing. Frappe v16.56.0 has neither DocType, so it does nothing there.
+   names only. It changes nothing. Auto Repeat exists on v16.56.0 too, so its rows are flagged there; Automation Flow is new in v16.65.
 2. Run time (:func:`guard_automation_write`, a ``doc_events`` ``"*"`` hook on ``before_insert``, ``validate`` and
    ``on_trash``) REFUSES a write whose origin is an Automation Flow run (``frappe.flags.in_automation_run``, set by
    ``frappe/automation_engine/runner.py``) or an Auto Repeat (``doc.flags.updater_reference`` names ``Auto Repeat``,
