@@ -38,6 +38,14 @@ EVENT = "acc_call_escalation"
 ENABLED = {handoff.HANDOFF_ENABLED_CONF: 1}
 
 
+_REAL_FLAG_ENABLED = nod_mcp.flag_enabled
+
+
+def flag_enabled_for_handoff(name: str) -> bool:
+	"""``nod_mcp.flag_enabled`` with only the browser-handoff flag forced on; every other flag reads as usual."""
+	return True if name == handoff.HANDOFF_ENABLED_CONF else _REAL_FLAG_ENABLED(name)
+
+
 def escalation_notices(publish: Any) -> list[Any]:
 	"""The ``acc_call_escalation`` calls only: the ticket and Helpdesk code publishes its own realtime events."""
 	return [call for call in publish.call_args_list if call.args and call.args[0] == EVENT]
@@ -76,8 +84,10 @@ class EscalationNoticeTests(HandoffTestCase):
 		summary = "call me on 020 7946 0958 or jane.doe@example.test, password is hunter2x9"
 		# The routed team is chosen by the ticket rules; fix the recipients so the escalate -> notify wiring
 		# through the real tool is proven (a warm transfer MUST publish at least one notice).
+		# The tool runs in the HTTP worker thread, which has its own ``frappe.conf``: ``patch.dict(frappe.conf)``
+		# in this thread never reaches it. Patch the flag reader instead (module level, seen by every thread).
 		with (
-			patch.dict(frappe.conf, ENABLED),
+			patch.object(nod_mcp, "flag_enabled", side_effect=flag_enabled_for_handoff),
 			patch.object(handoff, "escalation_recipients", return_value=[self.agent.user]),
 			patch("frappe.publish_realtime") as publish,
 		):
