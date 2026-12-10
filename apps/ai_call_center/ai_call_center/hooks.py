@@ -368,6 +368,8 @@ doc_events = {
 	},
 	"Flow Knowledge Settings": {"before_validate": "ai_call_center.flow_guard.refuse_flow_embedding_model"},
 	"User": {
+		# Write-time guard (security): refuse, never edit, a save that gives an AI principal a staff or manager role.
+		"validate": "ai_call_center.ai_principal_guard.refuse_staff_role_on_ai_principal",
 		# F-EVT (S2): a role change that makes the user booking-blind purges its booking-record shares (never raises).
 		"on_update": [
 			"ai_call_center.staff_sessions.on_user_change",
