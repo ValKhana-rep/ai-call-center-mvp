@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import frappe
-from frappe.utils import escape_html, nowdate
+from frappe.utils import escape_html, get_datetime, nowdate
 
 from ai_call_center import (
 	boundary,
@@ -312,6 +312,11 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 
 	def result(op: Any, name: str) -> dict[str, Any]:
 		data: dict[str, Any] = {"ticket_id": name, "handoff_status": handoff}
+		if request_type == "warm_transfer":
+			# The operation's creation time with its name (returned as ``operation_id``) is the order the
+			# handoff picks a ticket's latest escalation by, so a worker holding several calls can rank them
+			# by the server's order, not by when it processed each response.
+			data["operation_creation"] = get_datetime(op.creation).strftime("%Y-%m-%d %H:%M:%S.%f")
 		if request_type == "callback":
 			data["callback_ref"] = f"CB-{op.name}"
 		return data

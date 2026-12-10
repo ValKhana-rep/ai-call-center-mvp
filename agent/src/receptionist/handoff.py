@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import itertools
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
@@ -244,6 +245,63 @@ def completion_key(grant_id: str) -> str:
     return "handoff-complete-" + hashlib.sha256(grant_id.encode()).hexdigest()[:32]
 
 
+_ESCALATIONS = itertools.count(1)  # process-wide order in which this worker saw escalations
+
+# The server's order of an escalation: the creation time and name of its AI Operation, the very
+# keys the server sorts by when it picks the session of a ticket's latest escalation.
+ServerOrder = tuple[str, str]
+Rank = tuple[int, str, str, int]  # (has server order, creation, name, local order)
+
+
+def server_order(operation_id: str | None, data: Mapping[str, Any]) -> ServerOrder | None:
+    """The server's commit order of one escalation, from its trusted response (``operation_id``
+    and ``operation_creation``), or ``None`` when the server did not report it."""
+    creation = data.get("operation_creation")
+    if isinstance(creation, str) and creation and operation_id:
+        return creation, operation_id
+    return None
+
+
+class WarmTickets(set[str]):
+    """The tickets one call escalated as ``warm_transfer``, with the order of each escalation.
+    The server gives a grant to the session of a ticket's LATEST escalation (by AI Operation
+    creation, then name), so several live calls can hold the same ticket while only the latest
+    one can take a grant for it. The order kept here is the server's (``order`` of :meth:`add`),
+    not the time this worker happened to process the response; the order this worker saw
+    escalations in is only the fallback when the server reported none. Only :meth:`add` and
+    :meth:`discard` are used by the tool layer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._seen: dict[str, int] = {}
+        self._orders: dict[str, ServerOrder] = {}
+
+    def add(self, ticket_id: str, order: ServerOrder | None = None) -> None:
+        super().add(ticket_id)
+        self._seen[ticket_id] = next(_ESCALATIONS)
+        if order is not None:
+            current = self._orders.get(ticket_id)
+            if current is None or order > current:  # responses can arrive out of commit order
+                self._orders[ticket_id] = order
+
+    def add_escalation(
+        self, ticket_id: str, operation_id: str | None, data: Mapping[str, Any]
+    ) -> None:
+        """:meth:`add` with the order the server reported for this escalation's response."""
+        self.add(ticket_id, server_order(operation_id, data))
+
+    def discard(self, ticket_id: object) -> None:
+        super().discard(ticket_id)
+        if isinstance(ticket_id, str):
+            self._seen.pop(ticket_id, None)
+            self._orders.pop(ticket_id, None)
+
+    def rank(self, ticket_id: str) -> Rank:
+        order = self._orders.get(ticket_id)
+        seen = self._seen.get(ticket_id, 0)
+        return (0, "", "", seen) if order is None else (1, order[0], order[1], seen)
+
+
 class HandoffRuntime:
     """One call's handoff state (trusted runtime). Never a model tool."""
 
@@ -308,6 +366,17 @@ class HandoffRuntime:
 
     # --- 1. presentation ---------------------------------------------------------------------
 
+    def escalation_rank(self, ticket_id: str) -> Rank | None:
+        """``None`` when ``ticket_id`` is not one of this call's warm-transfer tickets, else how
+        recent this call's escalation of it is, in the server's own order (higher = later; a
+        call that does not record the order ranks lowest). The shared endpoint tries the call with
+        the LATEST escalation of a ticket first, as the server does when it picks the session of a
+        grant. Safe to read from the listener's thread (single reads of a set and a dict)."""
+        tickets = self._warm_tickets()
+        if ticket_id not in tickets:
+            return None
+        return tickets.rank(ticket_id) if isinstance(tickets, WarmTickets) else (0, "", "", 0)
+
     def accepting(self, ticket_id: str | None = None) -> bool:
         """Whether this call could admit a human now: its session is live, it has escalated a
         ticket as ``warm_transfer`` and nothing has settled yet. With ``ticket_id``, only when that
@@ -330,7 +399,7 @@ class HandoffRuntime:
         *,
         routed: bool = False,
         ticket_id: str | None = None,
-        on_admitted: Callable[[], None] | None = None,
+        on_admitted: Callable[[], bool] | None = None,
     ) -> RoomGrant | None:
         """Validate a presented token and mint the staff member's room token; ``None`` for every
         refusal (unknown, wrong session, expired, consumed, capped, session ended, ...).
@@ -344,9 +413,11 @@ class HandoffRuntime:
         that did not escalate that ticket refuses without asking the server. It is a routing hint
         only: the server still validates the grant's session, owner and ticket.
 
-        ``on_admitted`` is called once, synchronously, the moment this call has recorded the
-        admission (before any removal of a replaced person). From there the outcome is final, and
-        the caller stops timing this method."""
+        ``on_admitted`` is called once, synchronously, immediately before this call records the
+        admission (and before any removal of a replaced person). It is the one decision shared with
+        a caller that may give up: ``True`` means the admission is recorded and the outcome is final
+        (the caller stops timing this method); ``False`` means the caller has already given up, so
+        nothing is recorded and the token is refused, leaving the grant presentable again."""
         async with self._lock:
             if self._presentations >= self._max:
                 return None
@@ -417,9 +488,9 @@ class HandoffRuntime:
             admission = Admission(
                 grant_id, ticket_id, staff_user, name, expires_at, Secret(handoff_token)
             )
+            if on_admitted is not None and not on_admitted():
+                return None  # the caller gave up first: no admission is left behind
             self._admit(admission)
-            if on_admitted is not None:
-                on_admitted()
             if (
                 previous is not None
                 and previous.grant_id != grant_id

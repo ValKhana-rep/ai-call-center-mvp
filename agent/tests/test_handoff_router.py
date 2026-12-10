@@ -11,6 +11,7 @@ import json
 import socket
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any
@@ -21,7 +22,7 @@ from livekit.agents import JobExecutorType, room_io
 from receptionist import agent as agent_module
 from receptionist import handoff_endpoint
 from receptionist.config import ApiCredential, HandoffSettings
-from receptionist.handoff import RoomGrant
+from receptionist.handoff import RoomGrant, WarmTickets
 from receptionist.handoff_endpoint import (
     MAX_PROBES,
     ROUTE_MAX_REQUESTS,
@@ -988,6 +989,308 @@ async def test_a_stalled_validation_before_any_admission_still_times_out(
         assert await router.present(token, ticket_id=ticket) is None
         assert asyncio.get_running_loop().time() - started < 3
         assert not a.handoff._lock.locked()  # the stalled work was cancelled, not left running
+
+
+async def test_a_timeout_while_the_call_is_minting_leaves_no_admission_to_block_the_retry(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The listener (its own loop) gives up while the call's loop is still inside the synchronous
+    mint. The call must then not record an admission after the refusal was sent."""
+    monkeypatch.setattr(handoff_endpoint, "PROBE_TIMEOUT", 0.2)
+    async with handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a:
+        ticket = await a.escalate()
+        token = await request_grant(site, ticket)
+        endpoint = HandoffEndpoint(router_for(a), settings())
+        real_mint = a.minter.mint
+        release = threading.Event()
+        first_mint = [True]
+
+        def slow_mint(**kwargs: Any) -> Secret:
+            if first_mint[0]:
+                first_mint[0] = False
+                threading.Timer(0.8, release.set).start()
+                release.wait(10)  # the call's loop is blocked past the listener's timeout
+            return real_mint(**kwargs)
+
+        a.minter.mint = slow_mint  # type: ignore[method-assign]
+
+        def from_listener_thread() -> Any:  # the listener's own loop, as in the worker
+            body = post(token, ticket)
+            return asyncio.run(endpoint.process(origin=ORIGIN, content_type=JSON, body=body))
+
+        refused = await asyncio.to_thread(from_listener_thread)
+        assert refused.status == 403  # the listener gave up first
+        await a.settle()  # the call's loop resumes and finishes its (now abandoned) presentation
+        assert a.handoff._admission is None  # ... and recorded nothing behind the refusal
+        retry = await asyncio.to_thread(from_listener_thread)
+        assert retry.status == 200  # the same grant is still presentable
+        assert a.handoff._admission is not None and a.handoff._admission.staff_user == STAFF_USER
+        again = await asyncio.to_thread(from_listener_thread)
+        assert again.status == 403  # and once admitted, replay is refused as before
+
+
+def test_the_listener_and_the_call_settle_an_admission_exactly_once() -> None:
+    won_by_call = handoff_endpoint._Decision()
+    assert won_by_call.admit() and not won_by_call.abandon()  # admitted: the listener collects
+    won_by_listener = handoff_endpoint._Decision()
+    assert won_by_listener.abandon() and not won_by_listener.admit()  # gave up: nothing recorded
+
+
+# --- a ticket several live calls still list goes to the call of its latest escalation -----------
+
+
+OLDER = ("2026-11-30 09:00:00.000000", "AIOP-90001")  # committed before the owner's escalation
+NEWER = ("2026-12-02 09:00:00.000000", "AIOP-90002")  # committed after it
+
+
+async def _reused_ticket(
+    stack: contextlib.AsyncExitStack,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    *,
+    stale: int,
+    stale_is_newer: bool,
+    stale_seen_last: bool = False,
+    owner_registers_first: bool = False,
+) -> tuple[Harness, list[Harness], str, str, HandoffRouter]:
+    """``stale`` live calls that still list the owner's ticket. Frappe gives the grant to the
+    session of the ticket's latest committed escalation (the owner), unless ``stale_is_newer``
+    (their escalations were committed after it). The order this worker PROCESSED the responses in
+    is separate: by default the owner's is processed last; ``stale_seen_last`` makes the stale
+    calls' responses arrive after the owner's. The owner registers last unless
+    ``owner_registers_first``."""
+    others = [
+        await stack.enter_async_context(
+            handoff_call(site, credential, trusted_credential, ref=f"room-synthetic-{n:04d}")
+        )
+        for n in range(11, 11 + stale)
+    ]
+    owner = await stack.enter_async_context(
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME)
+    )
+    ticket = await owner.escalate()  # processed first: it holds the owner's server order
+    token = await request_grant(site, ticket)
+    owner_order = server_order_of(owner.warm, ticket)
+    for n, other in enumerate(others):
+        base = NEWER if stale_is_newer else OLDER
+        assert isinstance(other.warm, WarmTickets)
+        other.warm.add(ticket, (base[0], f"{base[1]}-{n}"))
+    if not stale_seen_last:
+        assert isinstance(owner.warm, WarmTickets)
+        owner.warm.add(ticket, owner_order)  # the owner's response is processed last
+    router = HandoffRouter()
+    for h in (owner, *others) if owner_registers_first else (*others, owner):
+        router.register(h.handoff)
+    return owner, others, ticket, token, router
+
+
+def server_order_of(warm: set[str], ticket: str) -> tuple[str, str] | None:
+    assert isinstance(warm, WarmTickets)
+    return warm._orders.get(ticket)
+
+
+async def test_a_reused_ticket_is_validated_once_by_the_call_that_owns_the_latest_grant(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        owner, others, ticket, token, router = await _reused_ticket(
+            stack, site, credential, trusted_credential, stale=4, stale_is_newer=False
+        )
+        assert all(h.handoff.accepting(ticket) for h in (*others, owner))  # all look eligible
+        before = _validations(site)
+        endpoint = HandoffEndpoint(router, settings())
+        reply = await endpoint.process(origin=ORIGIN, content_type=JSON, body=post(token, ticket))
+        assert reply.status == 200
+        assert _validations(site) - before == 1  # no stale call was asked first
+        assert [m["room"] for m in owner.minter.minted] == [ROOM_NAME]
+        assert all(h.minter.minted == [] for h in others)
+        assert all(h.handoff._presentations == 0 for h in others)  # no wrong-session denial
+
+
+@pytest.mark.parametrize("owner_registers_first", [False, True])
+async def test_the_servers_order_decides_even_when_older_escalations_are_processed_later(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    owner_registers_first: bool,
+) -> None:
+    """Older escalations whose responses arrive AFTER the owner's (so this worker stamped them
+    last) must not rank ahead of the owner, however many there are or in what order the calls
+    registered: the owner is admitted within the 3-validation cap."""
+    async with contextlib.AsyncExitStack() as stack:
+        owner, others, ticket, token, router = await _reused_ticket(
+            stack,
+            site,
+            credential,
+            trusted_credential,
+            stale=5,
+            stale_is_newer=False,
+            stale_seen_last=True,
+            owner_registers_first=owner_registers_first,
+        )
+        before = _validations(site)
+        reply = await HandoffEndpoint(router, settings()).process(
+            origin=ORIGIN, content_type=JSON, body=post(token, ticket)
+        )
+        assert reply.status == 200
+        assert _validations(site) - before == 1  # the owner first, not three stale calls
+        assert [m["room"] for m in owner.minter.minted] == [ROOM_NAME]
+        assert all(h.minter.minted == [] and h.handoff._presentations == 0 for h in others)
+
+
+async def test_a_ticket_without_a_server_order_falls_back_to_the_order_it_was_seen_in() -> None:
+    warm = WarmTickets()
+    warm.add("T-1")
+    warm.add("T-2")
+    assert warm.rank("T-2") > warm.rank("T-1")  # no server order: this worker's order
+    warm.add("T-1", ("2026-12-01 10:00:00.000001", "AIOP-00001"))
+    assert warm.rank("T-1") > warm.rank("T-2")  # any server order outranks none
+    warm.add("T-1", ("2026-12-01 09:00:00.000000", "AIOP-00000"))  # an older response, late
+    assert warm._orders["T-1"] == ("2026-12-01 10:00:00.000001", "AIOP-00001")
+
+
+async def test_a_reused_ticket_whose_newest_call_refuses_falls_back_within_the_budget(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        owner, others, ticket, token, router = await _reused_ticket(
+            stack, site, credential, trusted_credential, stale=1, stale_is_newer=True
+        )
+        before = _validations(site)
+        grant = await router.present(token, ticket_id=ticket)
+        assert grant is not None and [m["room"] for m in owner.minter.minted] == [ROOM_NAME]
+        assert _validations(site) - before == 2  # the newer call refused, then the owner
+        assert others[0].minter.minted == []
+
+
+async def test_stale_calls_never_raise_the_backend_cost_of_a_request_above_the_budget(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        owner, _others, ticket, token, router = await _reused_ticket(
+            stack, site, credential, trusted_credential, stale=5, stale_is_newer=True
+        )
+        before = _validations(site)
+        assert await router.present(token, ticket_id=ticket) is None
+        assert _validations(site) - before == MAX_PROBES  # bounded, and the server still decides
+        assert owner.minter.minted == []
+
+
+class _Ranked:
+    """A registered call that holds the ticket at a given server order and either refuses at once
+    or sits on an event loop that never answers."""
+
+    def __init__(self, rank: int, mode: str = "refuse") -> None:
+        self._rank = (1, "2026-12-03 00:00:00.000000", f"AIOP-{rank:05d}", 0)
+        self.mode = mode
+        self.asked = 0
+
+    def escalation_rank(self, ticket_id: str) -> tuple[int, str, str, int]:
+        return self._rank
+
+    def accepting(self, ticket_id: str | None = None) -> bool:
+        return True
+
+    async def present(self, token: str, **_: Any) -> RoomGrant | None:
+        self.asked += 1
+        return None
+
+
+@contextlib.contextmanager
+def _blocked_loop(seconds: float) -> Iterator[asyncio.AbstractEventLoop]:
+    """An event loop on its own thread that is busy (answers nothing) for ``seconds``."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    loop.call_soon_threadsafe(time.sleep, seconds)
+    try:
+        yield loop
+    finally:
+        # Once it is free again, let it finish the work cancelled meanwhile, then stop it.
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop).result()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.close()
+
+
+async def test_stalled_stale_loops_never_hold_a_ticket_request_past_one_deadline(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handoff_endpoint, "PROBE_TIMEOUT", 0.6)
+    monkeypatch.setattr(handoff_endpoint, "ROUTE_DEADLINE", 0.6)
+    ticket = "HD-00001"
+    asked_at: list[float] = []
+    real_probe = HandoffRouter._probe
+
+    async def recording(self: HandoffRouter, *args: Any, **kwargs: Any) -> RoomGrant | None:
+        asked_at.append(asyncio.get_running_loop().time())
+        return await real_probe(self, *args, **kwargs)
+
+    monkeypatch.setattr(HandoffRouter, "_probe", recording)
+    async with handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as owner:
+        ticket = await owner.escalate()
+        token = await request_grant(site, ticket)
+        with contextlib.ExitStack() as blocked:
+            router = HandoffRouter()
+            for rank in range(10, 15):  # five newer calls whose loops are stuck
+                loop = blocked.enter_context(_blocked_loop(1.5))
+                _register_fake(router, _Ranked(rank), loop)
+            router.register(owner.handoff)  # the owner ranks below all of them
+            started = asyncio.get_running_loop().time()
+            before = _validations(site)
+            await router.present(token, ticket_id=ticket)  # the owner's share may or may not do
+            elapsed = asyncio.get_running_loop().time() - started
+        assert elapsed < 1.2  # one deadline, not one timeout per stuck loop (5 x 0.6)
+        # No call was scheduled once the deadline had passed, so nothing waited past it.
+        assert all(t - started < 0.6 for t in asked_at)
+        assert _validations(site) - before <= MAX_PROBES
+
+
+async def test_a_stuck_loop_leaves_the_owner_time_to_be_admitted(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handoff_endpoint, "PROBE_TIMEOUT", 2.0)
+    monkeypatch.setattr(handoff_endpoint, "ROUTE_DEADLINE", 2.0)
+    async with handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as owner:
+        ticket = await owner.escalate()
+        token = await request_grant(site, ticket)
+        with _blocked_loop(2.5) as stuck:
+            router = HandoffRouter()
+            _register_fake(router, _Ranked(99), stuck)  # newer than the owner, never answers
+            router.register(owner.handoff)
+            started = asyncio.get_running_loop().time()
+            grant = await router.present(token, ticket_id=ticket)
+            elapsed = asyncio.get_running_loop().time() - started
+        assert grant is not None and [m["room"] for m in owner.minter.minted] == [ROOM_NAME]
+        assert elapsed < 2.0  # the stuck call used only its share of the one deadline
+
+
+async def test_no_loop_is_waited_on_once_the_validation_budget_is_spent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handoff_endpoint, "PROBE_TIMEOUT", 2.0)
+    monkeypatch.setattr(handoff_endpoint, "ROUTE_DEADLINE", 2.0)
+    loop = asyncio.get_running_loop()
+    router = HandoffRouter()
+    refusers = [_Ranked(rank) for rank in range(20, 20 + MAX_PROBES)]
+    for fake in refusers:
+        _register_fake(router, fake, loop)  # newest: each takes one validation and refuses
+    with _blocked_loop(1.0) as stuck:
+        _register_fake(router, _Ranked(1), stuck)  # older, stuck: asked only if budget remained
+        started = loop.time()
+        assert await router.present("t", ticket_id="HD-00001") is None
+        assert loop.time() - started < 0.5  # it never waited on the stuck loop
+    assert all(f.asked == 1 for f in refusers)
 
 
 # --- the port is held from startup, also while no call is active -------------------------------
