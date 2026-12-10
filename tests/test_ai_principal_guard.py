@@ -121,3 +121,109 @@ def test_seeded_ai_principals_hold_no_staff_role() -> None:
             assert not roles & guard.DESK_ROLES, user["name"]
     # The receptionist and trusted runtime principals; the MIS manager is human.
     assert ai_users >= 2
+
+
+def test_has_role_hooks_are_registered() -> None:
+    # A direct Has Role REST write skips User.validate, so the row has its own
+    # before_insert and validate hooks.
+    hooks_src = (PACKAGE / "hooks.py").read_text(encoding="utf-8")
+    row_hook = "ai_call_center.ai_principal_guard.refuse_staff_role_on_ai_principal_row"
+    start = hooks_src.index('"Has Role": {')
+    block = hooks_src[start : hooks_src.index('"User Permission": {', start)]
+    assert f'"before_insert": "{row_hook}"' in block
+    assert f'"validate": "{row_hook}"' in block
+
+
+class _Row(dict[str, Any]):
+    __getattr__ = dict.__getitem__
+
+
+class _Doc(dict[str, Any]):
+    __getattr__ = dict.get
+
+    def is_new(self) -> bool:
+        return self.get("name") is None
+
+
+def _run_row_hook(
+    monkeypatch: pytest.MonkeyPatch, stored: list[tuple[str, str]], doc: dict[str, Any]
+) -> str | None:
+    """Run the Has Role row hook against a fake ``frappe`` whose ``get_all`` returns ``stored``."""
+    import sys
+    import types
+
+    class PermissionError_(Exception):
+        pass
+
+    thrown: list[str] = []
+
+    def throw(message: str, exc: type[Exception] = Exception) -> None:
+        thrown.append(message)
+        raise exc(message)
+
+    fake = types.ModuleType("frappe")
+    fake.PermissionError = PermissionError_  # type: ignore[attr-defined]
+    fake.throw = throw  # type: ignore[attr-defined]
+    fake.get_all = lambda *a, **k: [_Row(name=n, role=r) for n, r in stored]  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "frappe", fake)
+    try:
+        guard.refuse_staff_role_on_ai_principal_row(_Doc(doc))
+    except PermissionError_:
+        return thrown[0]
+    return None
+
+
+@pytest.mark.parametrize(
+    ("stored", "doc", "refused"),
+    [
+        # insert: an AI principal given a desk role, and a desk holder given an AI role
+        ([("r1", "AI Receptionist")], {"parent": "u", "parenttype": "User", "role": STAFF}, True),
+        ([("r1", MANAGER)], {"parent": "u", "parenttype": "User", "role": "AI Automation"}, True),
+        # insert: unrelated roles, and a role the user already holds
+        (
+            [("r1", "AI Receptionist")],
+            {"parent": "u", "parenttype": "User", "role": "Sales User"},
+            False,
+        ),
+        ([("r1", STAFF)], {"parent": "u", "parenttype": "User", "role": "Sales User"}, False),
+        ([("r1", MANAGER)], {"parent": "u", "parenttype": "User", "role": MANAGER}, False),
+        # update: the stored row is re-pointed at a desk role (the PUT bypass), or left as it is
+        (
+            [("r1", "AI Receptionist"), ("r2", "Sales User")],
+            {"name": "r2", "parent": "u", "parenttype": "User", "role": STAFF},
+            True,
+        ),
+        (
+            [("r1", "AI Receptionist"), ("r2", "Sales User")],
+            {"name": "r2", "parent": "u", "parenttype": "User", "role": "Sales User"},
+            False,
+        ),
+        # legacy user with both roles: re-saving a row without changing it is not refused
+        (
+            [("r1", "AI Receptionist"), ("r2", STAFF)],
+            {"name": "r2", "parent": "u", "parenttype": "User", "role": STAFF},
+            False,
+        ),
+        # other parents and Administrator are skipped
+        (
+            [("r1", "AI Receptionist")],
+            {"parent": "u", "parenttype": "Role Profile", "role": STAFF},
+            False,
+        ),
+        (
+            [("r1", "AI Receptionist")],
+            {"parent": "Administrator", "parenttype": "User", "role": STAFF},
+            False,
+        ),
+    ],
+)
+def test_has_role_row_hook_applies_the_same_rule(
+    monkeypatch: pytest.MonkeyPatch,
+    stored: list[tuple[str, str]],
+    doc: dict[str, Any],
+    refused: bool,
+) -> None:
+    message = _run_row_hook(monkeypatch, stored, doc)
+    assert (message is not None) is refused
+    if refused:
+        assert message is not None and "An AI principal cannot also hold a staff role" in message

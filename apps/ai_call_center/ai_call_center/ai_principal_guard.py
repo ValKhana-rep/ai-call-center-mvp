@@ -65,10 +65,37 @@ def refuse_staff_role_on_ai_principal(doc: Any, method: str | None = None) -> No
 	if doc.name == "Administrator":
 		return
 	before = doc.get_doc_before_save()
-	conflict = staff_role_conflict(
-		(row.role for row in doc.get("roles") or []),
-		(row.role for row in (before.get("roles") if before else None) or []),
+	_refuse_conflict(
+		staff_role_conflict(
+			(row.role for row in doc.get("roles") or []),
+			(row.role for row in (before.get("roles") if before else None) or []),
+		)
 	)
+
+
+def refuse_staff_role_on_ai_principal_row(doc: Any, method: str | None = None) -> None:
+	"""``Has Role`` ``before_insert`` / ``validate`` hook: the same rule for a role row written directly.
+
+	Frappe's REST API saves a ``Has Role`` child row on its own (``POST /api/resource/Has Role``, ``POST
+	/api/v2/document/Has Role``, and ``PUT`` on an existing row) without running ``User.validate``, and a ``PUT``
+	writes the row before it re-saves the user, so the user's own guard would then see the new role as already stored.
+	This hook computes the user's resulting role set from the stored rows plus this row and refuses the same
+	conflicts. A save through the user (form, role profile, ``add_roles``, Helpdesk agent) does not run child hooks, so
+	it is guarded once, by the user hook. Rows of other parents and ``Administrator`` are skipped; read-only on the row."""
+	import frappe
+
+	parent = doc.get("parent")
+	if doc.get("parenttype") != "User" or not parent or parent == "Administrator":
+		return
+	rows = frappe.get_all("Has Role", filters={"parenttype": "User", "parent": parent}, fields=["name", "role"])
+	stored = {row.role for row in rows}
+	held = {row.role for row in rows if doc.is_new() or row.name != doc.name} | {doc.get("role")}
+	_refuse_conflict(staff_role_conflict(held, stored))
+
+
+def _refuse_conflict(conflict: frozenset[str]) -> None:
+	import frappe
+
 	if conflict:
 		frappe.throw(
 			"An AI principal cannot also hold a staff role ({}).".format(", ".join(sorted(conflict))),
