@@ -407,6 +407,88 @@ def _without_format_characters(text: str) -> str:
 	return unicodedata.normalize("NFKC", kept)
 
 
+def _normalised_with_origin(raw: str) -> tuple[str, list[int] | None]:
+	"""``_without_format_characters(raw)`` and, for each character of it, the index of the ``raw`` character it comes from.
+
+	The text is normalised one cluster at a time (a starter and the combining marks after it), which is how NFKC composes. The
+	origin of every character a cluster produces is the first raw character of the cluster, so the list never decreases. When
+	the clusters do not add up to the normal form of the whole text (a composition across two starters, as in Hangul jamo), the
+	origin is None and the caller fails closed."""
+	norm = _without_format_characters(raw)
+	if norm == raw:
+		return norm, list(range(len(raw)))
+	origin: list[int] = []
+	pieces: list[str] = []
+	cluster: list[str] = []
+	first = 0
+
+	def flush() -> None:
+		if cluster:
+			piece = unicodedata.normalize("NFKC", "".join(cluster))
+			pieces.append(piece)
+			origin.extend([first] * len(piece))
+
+	for index, ch in enumerate(raw):
+		if unicodedata.category(ch) == "Cf":
+			continue
+		if not cluster or unicodedata.combining(ch) == 0:
+			flush()
+			cluster = []
+			first = index
+		cluster.append(ch)
+	flush()
+	return (norm, origin) if "".join(pieces) == norm else (norm, None)
+
+
+def _carry_through_replacement(
+	spans: list[tuple[int, int]], replaced: list[tuple[int, int]], replacement: int
+) -> list[tuple[int, int]]:
+	"""Map ``spans`` of a text to the same text after each span of ``replaced`` (sorted, not overlapping) became
+	``replacement`` characters. A boundary that falls inside a replaced span moves to the edge of its replacement that keeps the
+	span whole, so the result covers what the span covered."""
+	if not replaced:
+		return list(spans)
+	ends = [end for _, end in replaced]
+	shifts = [0]
+	for start, end in replaced:
+		shifts.append(shifts[-1] + (end - start) - replacement)
+
+	def move(position: int, *, end: bool) -> int:
+		k = bisect.bisect_right(ends, position)  # replaced spans that end at or before the position
+		if k < len(replaced) and replaced[k][0] < position < replaced[k][1]:
+			return replaced[k][0] - shifts[k] + (replacement if end else 0)
+		return position - shifts[k]
+
+	moved = [(move(start, end=False), move(end, end=True)) for start, end in spans]
+	return [(start, end) for start, end in moved if end > start]
+
+
+def _raw_leak01_spans(raw: str, norm: str, text_emails: list[tuple[int, int]]) -> list[tuple[int, int]]:
+	"""The spans LEAK-01 masks as phone numbers in the RAW text (Opus review of PR #55, N-7), as spans of the text the strict
+	masker works on: ``norm`` (the raw text without format characters, NFKC) with the e-mail addresses ``text_emails`` masked.
+
+	LEAK-01's grouping is not monotone (a run of 10 or more units joins nothing, and a date stops being a delimiter when a short
+	run touches it), so removing a zero-width space or a soft hyphen, or turning a fullwidth dash into ``-``, can regroup the text
+	and leave units that LEAK-01 on the raw text masks. Computing its spans on the raw text and carrying them over makes the
+	strict masker never weaker than LEAK-01 on what it was given, not only on the normalised text."""
+	emails = _EMAIL.spans(raw)
+	filled = raw
+	for start, end in reversed(emails):  # an inert filler of the same length: the raw coordinates stay as they are
+		filled = filled[:start] + "[" + "x" * (end - start - 2) + "]" + filled[end:]
+	found = _leak01_phone_spans(filled)
+	if not found:
+		return []
+	origin = _normalised_with_origin(raw)[1]
+	if origin is None:
+		return [(0, len(norm))]  # the text could not be mapped: mask all of it rather than guess
+	in_norm: list[tuple[int, int]] = []
+	for start, end in found:
+		low, high = bisect.bisect_left(origin, start), bisect.bisect_left(origin, end)
+		if high > low:
+			in_norm.append((low, high))
+	return _carry_through_replacement(in_norm, text_emails, len(PLACEHOLDER.format(kind="email")))
+
+
 def _strict_run_spans(segment: str) -> list[tuple[int, int]]:
 	"""The spans of every digit run (strict separators) of 7+ digits in text that holds no date. No exemptions: fail
 	closed."""
@@ -464,24 +546,51 @@ def _spans_in_original(masked: list[tuple[int, int]], found: list[tuple[int, int
 	return out
 
 
-def redact_contact_strict(text: str) -> tuple[str, int]:
-	"""Return ``(text with phone numbers and e-mail addresses masked, number of replacements)`` under the strict
-	L-MASK-1 separator rules. The output is the normalised text with the masks applied (format characters removed).
+def _strict_pass(text: str) -> tuple[str, int, bool]:
+	"""One pass of :func:`redact_contact_strict`: ``(masked text, replacements, widened)``. ``widened`` says the spans LEAK-01
+	finds in the raw text covered more than the other three sets together, so the masked text may hold units that a second
+	pass would still mask (a date the raw span cut in two stops being a date).
 
-	Never weaker than LEAK-01 (Opus review of PR #55, F-3). The text is normalised and its e-mail addresses are masked; then
-	the union is masked of (a) the strict spans, (b) the spans LEAK-01 finds in that same text, and (c) the spans LEAK-01 finds
-	once the strict spans are masked (mapped back to the text), which is what an earlier version of this function masked, so
-	nothing it masked is lost. Running LEAK-01 only on the strict output was not enough: the strict placeholder stops LEAK-01
-	joining digit words and digits, so ``eight seven six 555 0199`` kept its digit words. :func:`redact_contact` still runs on
-	the result, so anything it would still mask is masked."""
-	text = _without_format_characters(text)
+	Never weaker than LEAK-01 (Opus review of PR #55, F-3 and N-7). The text is normalised and its e-mail addresses are
+	masked; then the union is masked of (a) the strict spans, (b) the spans LEAK-01 finds in that same text, (c) the spans
+	LEAK-01 finds once the strict spans are masked (mapped back to the text), which is what an earlier version of this function
+	masked, so nothing it masked is lost, and (d) the spans LEAK-01 finds in the RAW text, carried over to the normalised text
+	(:func:`_raw_leak01_spans`), so the result is not weaker than LEAK-01 on what the caller sent, whatever its invisible
+	characters and fullwidth dashes do to LEAK-01's grouping. Running LEAK-01 only on the strict output was not enough: the
+	strict placeholder stops LEAK-01 joining digit words and digits, so ``eight seven six 555 0199`` kept its digit words.
+	:func:`redact_contact` still runs on the result, so anything it would still mask is masked."""
+	raw = text
+	norm = _without_format_characters(raw)
+	text = norm
+	text_emails = _EMAIL.spans(text)
 	total = 0
 	for kind, pattern in CONTACT_RULES:
 		text, count = pattern.subn(PLACEHOLDER.format(kind=kind), text)
 		total += count
 	strict = _strict_phone_spans(text)
 	after_strict = _spans_in_original(strict, _leak01_phone_spans(_replace_spans(text, strict)))
-	spans = _union(strict, _leak01_phone_spans(text), after_strict)
+	raw_spans = _raw_leak01_spans(raw, norm, text_emails)
+	base = _union(strict, _leak01_phone_spans(text), after_strict)
+	spans = _union(base, raw_spans)
 	text = _replace_spans(text, spans)
 	text, extra = redact_contact(text)
-	return text, total + len(spans) + extra
+	return text, total + len(spans) + extra, spans != base
+
+
+_STRICT_MAX_PASSES = 4
+
+
+def redact_contact_strict(text: str) -> tuple[str, int]:
+	"""Return ``(text with phone numbers and e-mail addresses masked, number of replacements)`` under the strict
+	L-MASK-1 separator rules. The output is the normalised text with the masks applied (format characters removed).
+
+	One pass of :func:`_strict_pass` is final unless the raw-text spans widened it; then the result is masked again, so that
+	masking masked text changes nothing (idempotent), as for LEAK-01. Each further pass finds fewer units, and the loop stops
+	after :data:`_STRICT_MAX_PASSES` passes whatever it finds (the text is then masked at least as much as one pass masks it)."""
+	total = 0
+	for _ in range(_STRICT_MAX_PASSES):
+		text, count, widened = _strict_pass(text)
+		total += count
+		if not widened:
+			break
+	return text, total

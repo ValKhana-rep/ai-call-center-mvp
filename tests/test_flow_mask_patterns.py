@@ -225,6 +225,107 @@ def test_the_strict_masker_never_leaves_what_leak01_masks_on_random_text() -> No
         assert strict(masked) == masked, sample  # idempotent
 
 
+def _leak01_on_the_raw(text: str) -> str:
+    """LEAK-01 on the text exactly as the caller sent it: no normalisation, format characters and
+    fullwidth dashes intact."""
+    return str(call_redaction.redact_contact(text)[0])
+
+
+_RAW_REVIEW_CASES = [
+    # Opus review of PR #55 at fcb8548, N-7: raw LEAK-01 masked units that the strict masker left
+    "123456  seven-\u200b 123456\u00a05_five,5\u20130199:six|",
+    "12_1999-01-31\uff0d(876),six5.876\u200b+1-five_zero)",
+    "ref 2026\uff0d12\uff0d01 ph 876 555 0199",
+    "ticket 0032\u200b phone 876-555-0199 ext 12",
+    "876\u200b555\u200b0199",
+    "+1\u00ad876\u00ad555\u00ad0199",
+]
+
+
+@pytest.mark.parametrize("sample", _RAW_REVIEW_CASES)
+def test_the_strict_masker_is_never_weaker_than_leak01_on_the_raw_text(sample: str) -> None:
+    masked = strict(sample)
+    assert _units_left(masked) <= _units_left(_leak01_on_the_raw(sample)), (sample, masked)
+    assert _units_left(masked) <= _units_left(_leak01_on_the_original(sample)), (sample, masked)
+    assert strict(masked) == masked  # idempotent
+
+
+def _split_units(text: str) -> tuple[int, int]:
+    """(digits, digit words) outside a placeholder, counted separately."""
+    found = call_redaction._UNIT.findall(_PLACEHOLDER.sub("#", text))
+    return sum(len(unit) == 1 for unit in found), sum(len(unit) > 1 for unit in found)
+
+
+def test_the_strict_masker_never_leaves_what_leak01_masks_in_the_raw_text() -> None:
+    """N-7 property: on random text with zero-width spaces, soft hyphens and fullwidth dashes (the
+    characters that make LEAK-01 group the raw text differently from the normalised text) no digit
+    and no digit word that LEAK-01 masks in the RAW text survives in the strict output. The
+    comparison is LEAK-01 on the raw text, not on the normalised text. Digits and words are
+    counted apart, so a surviving word cannot hide behind a masked digit."""
+    rng = random.Random(77)  # noqa: S311 (a seeded test generator, not a secret)
+    atoms = [
+        *(
+            "eight",
+            "seven",
+            "six",
+            "five",
+            "one",
+            "zero",
+            "5",
+            "55",
+            "555",
+            "0199",
+            "876",
+            "+1",
+            "-",
+            "1",
+        ),
+        *(
+            "2026-12-01",
+            "2026\uff0d12\uff0d01",
+            "1999-01-31",
+            "9",
+            "12",
+            "123456",
+            "1234567",
+            "hello",
+        ),
+        *("\u200b", "\u00ad", "\uff0d", "\u2013", "\uff15\uff15", "\u200d", "\ufeff"),
+    ]
+    gaps = [
+        "",
+        "",
+        " ",
+        " ",
+        "-",
+        "\u200b",
+        "\u00ad",
+        "\uff0d",
+        "/",
+        "\n",
+        ".",
+        "(",
+        ")",
+        "_",
+        ",",
+        "\u00a0",
+        "|",
+        ":",
+    ]
+    interesting = 0
+    for _ in range(6000):
+        sample = "".join(rng.choice(atoms) + rng.choice(gaps) for _ in range(rng.randint(1, 14)))
+        masked = strict(sample)
+        raw_digits, raw_words = _split_units(_leak01_on_the_raw(sample))
+        digits, words = _split_units(masked)
+        assert digits <= raw_digits and words <= raw_words, (sample, masked)
+        assert strict(masked) == masked, sample  # idempotent
+        interesting += sum(_split_units(_leak01_on_the_raw(sample))) < sum(
+            _split_units(sample)
+        )  # LEAK-01 masked something
+    assert interesting > 500  # the generator reaches inputs in which LEAK-01 masks something
+
+
 # --- structured masking: JSON tool results ---
 
 
