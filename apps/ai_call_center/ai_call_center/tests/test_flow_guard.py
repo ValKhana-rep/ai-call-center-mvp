@@ -1341,6 +1341,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 					"flow_sessions_not_admitted",
 					"flow_agents_outside_allowed_set",
 					"flow_user_holders_without_pilot_role",
+					"flow_system_manager_pilot_holders",
 					"flow_model_configuration",
 					"flow_model_extra_params",
 					"flow_models_outside_approved_set",

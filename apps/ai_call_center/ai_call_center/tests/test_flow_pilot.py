@@ -49,6 +49,7 @@ OWNER = "flow.pilot.owner@example.test"
 MODEL = flow_pilot_policy.DEFAULT_MODEL  # the approved default; nothing here calls it
 FALLBACK = flow_pilot_policy.FALLBACK_MODEL
 TEST_KEY = "placeholder-not-a-real-key"
+_SAVEPOINT = "acc_flow_pilot_installer"  # per-test isolation of the real-Flow installer class
 KPI_CALL = {"method": nod_mcp.QUERY_REPORT, "args": {"report_name": "AI Operations KPIs"}}
 GOOD_FACTS: dict[str, Any] = {
 	"enabled": 1,
@@ -1278,10 +1279,15 @@ if (
 ):  # defined only where the Flow DocTypes exist (the Flow pin), so CI reports no skipped test
 
 	class TestPilotInstallerOnFlow(_InstallerChecks, FrappeTestCase):
-		"""Runs on a site with Flow installed. Each test is rolled back by FrappeTestCase."""
+		"""Runs on a site with Flow installed. FrappeTestCase rolls back once per class, not per test, so each test
+		runs inside its own savepoint and rolls back to it: the installer writes the provider, model and agent rows,
+		and a later test must start from a site where none of them exist (the first migrate creates the provider
+		without a key)."""
 
 		def setUp(self) -> None:
 			super().setUp()
+			frappe.db.savepoint(_SAVEPOINT)
+			self.addCleanup(frappe.db.rollback, save_point=_SAVEPOINT)
 			self.fx = frappe
 			self.conf = _set_conf(**{flow_pilot.ENABLED_KEY: True})
 			self.conf.start()
