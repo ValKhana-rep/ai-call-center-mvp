@@ -258,6 +258,28 @@ def _request_path(request: Any) -> str:
 	return path if isinstance(path, str) else ""
 
 
+def _with_overrides(names: set[str]) -> frozenset[str]:
+	"""``names`` plus each name's ``override_whitelisted_methods`` replacement (an unresolvable override adds nothing)."""
+	names.discard("")
+	for name in tuple(names):
+		try:
+			names.add(str(frappe.override_whitelisted_method(name)))
+		except Exception:
+			continue  # an override that cannot be resolved dispatches nothing
+	return frozenset(names)
+
+
+def _winning_cmd_names() -> frozenset[str]:
+	"""The ``cmd`` the request dispatches (and its override), or empty when no truthy ``cmd`` wins. Frappe v16.65.0
+	(``frappe/app.py:121-135``) runs a truthy ``cmd`` on ANY path before the API router, so the path and an MCP target are
+	then never dispatched (Sol #45 post-merge, medium)."""
+	form = getattr(frappe.local, "form_dict", None)
+	cmd = form.get("cmd") if isinstance(form, dict) else None
+	if isinstance(cmd, str) and cmd:
+		return _with_overrides({cmd})
+	return frozenset()
+
+
 def dispatched_names() -> frozenset[str]:
 	"""Every method name the current HTTP request can dispatch, as written and after Frappe's own override.
 
@@ -294,13 +316,7 @@ def dispatched_names() -> frozenset[str]:
 				names.add(parts[0])
 		else:
 			names.add(raw.split("/")[0])
-	names.discard("")
-	for name in tuple(names):
-		try:
-			names.add(str(frappe.override_whitelisted_method(name)))
-		except Exception:
-			continue  # an override that cannot be resolved dispatches nothing
-	return frozenset(names)
+	return _with_overrides(names)
 
 
 def _flow_function(name: str) -> str | None:
@@ -351,8 +367,13 @@ def _turn_method_of(name: str) -> str | None:
 
 def _flow_turn_method() -> str | None:
 	"""The Flow session-turn method the current request dispatches (any route: path, version alias, ``cmd`` or MCP
-	``call_method``), as one of the fixed labels in :data:`FLOW_TURN_METHODS`, else None."""
-	for name in sorted(dispatched_names()):
+	``call_method``), as one of the fixed labels in :data:`FLOW_TURN_METHODS`, else None.
+
+	When a truthy ``cmd`` wins it is classified alone, before the path or an MCP target: those are never dispatched, so an
+	ignored Flow target must not make an unrelated command's arguments (a legacy top-level ``session``) look like a turn.
+	The callback and guest checks keep the wider :func:`dispatched_names` (conservative)."""
+	winning = _winning_cmd_names()
+	for name in sorted(winning or dispatched_names()):
 		method = _turn_method_of(name)
 		if method is not None:
 			return method
@@ -388,9 +409,11 @@ def refuse_flow_session_turn() -> None:
 	methods, the session it names is refused unless its owner AND the caller both pass :func:`admission_refusal` for its
 	agent, and a Trigger session is always refused. Audited as ``flow.session_refused`` (reason, method label and violation count only).
 
-	Not covered (docs/12 §2.7): server-side Python that calls ``FlowSession.chat`` directly (in Flow v16.65 only the guest
-	API, which is refused at the boundary, and ``Agent.run``/``new_session``, which insert a new session first), and a
-	session that is already running a turn (an in-flight run continues; its tool callbacks are refused)."""
+	Not covered (docs/12 §2.7): server-side Python that calls ``FlowSession.chat`` directly (in Flow v16.65 the guest
+	API, which is refused at the boundary; ``new_session`` and the code-defined ``Agent.run`` helper, which insert a new
+	session first; and the server-side ``FlowAgent.run(session=...)`` continuation helper, ``flow_agent.py:408-433``,
+	which can call ``chat`` on an existing session), and a session that is already running a turn (an in-flight run
+	continues; its tool callbacks and next turn are refused only while it fails admission)."""
 	method = _flow_turn_method()
 	caller = frappe.session.user
 	if method is None or not caller or caller == "Guest":
