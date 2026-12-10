@@ -92,3 +92,56 @@ def test_the_daemon_side_controls_are_registered_as_doc_events() -> None:
     events = _doc_events()
     assert events["Flow Agent"]["validate"] == "ai_call_center.flow_guard.validate_flow_agent"
     assert events["Flow Session"]["before_insert"] == "ai_call_center.flow_guard.admit_flow_session"
+
+
+def _guard_constant(name: str) -> str:
+    tree = ast.parse(GUARD.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == name for t in node.targets
+        ):
+            value = ast.literal_eval(node.value)
+            assert isinstance(value, str)
+            return value
+    raise AssertionError(f"{name} not found")
+
+
+def test_the_contract_states_the_trigger_session_refusal_for_every_owner() -> None:
+    section = _section()
+    assert "refused when the session starts, for every owner" in section
+    assert "`flow_trigger_refused`" in section
+    assert "flow_session.json:52-58" in section
+    assert _guard_constant("FLOW_TRIGGER_SOURCE") == "Trigger"
+
+
+def test_the_contract_states_the_masking_hook_contract_that_the_code_checks() -> None:
+    section = _section()
+    module = _guard_constant("FLOW_MASKING_MODULE")
+    function = _guard_constant("FLOW_MASKING_FUNCTION")
+    assert (module, function) == ("ai_call_center.flow_mask", "mask_callback_body")
+    assert f"{module}.{function}" in section
+    assert "mask_callback_body(body: bytes | str | None) -> tuple[bytes, int]" in section
+    assert f"`{_guard_constant('MASKING_UNAVAILABLE')}`" in section
+    assert "Until #55 merges, Flow reports are refused for every ACC principal" in section
+
+
+def test_the_contract_states_the_deployment_precondition_and_the_existing_session_flag() -> None:
+    section = _section()
+    assert "Deploy this guard **before** Flow is enabled for ACC users" in section
+    assert "`flow_sessions_on_noncompliant_agents`" in section
+    assert "ACC never deletes or edits a session" in section
+
+
+def test_the_contract_separates_what_the_code_enforces_from_configuration() -> None:
+    section = _section()
+    assert "What is enforced in code, and what is configuration" in section
+    assert "*Configuration only, not enforced by these guards:*" in section
+    for item in ("designated management assistant", "synthetic accounts", "OpenRouter"):
+        assert item in section
+
+
+def test_the_sync_exemption_covers_any_code_defined_agent() -> None:
+    assert "**any code-defined (system-generated) agent**" in _section()
+    assert "system sync of **any** code-defined (system-generated) agent" in GUARD.read_text(
+        encoding="utf-8"
+    )

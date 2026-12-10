@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import inspect
 import json
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import patch
 
@@ -113,6 +114,13 @@ GENUINE_TOOLS = [
 	}
 	for name, path in flow_guard.FLOW_BUILTIN_IMPORTS.items()
 ]
+
+
+def mask_available(test: Any) -> None:
+	"""Simulate PR #55's masking hook being present (``flow_guard.flow_masking_hook`` resolves it), restored after."""
+	patcher = patch.object(flow_guard, "flow_masking_hook", return_value=lambda body: (body, 0))
+	patcher.start()
+	test.addCleanup(patcher.stop)
 
 
 class _Audited(BoundaryTestCase):
@@ -691,6 +699,8 @@ class TestC1GateOnTheCallback(_Audited):
 		tools = patch.object(flow_guard, "_agent_tool_rows", return_value=GENUINE_TOOLS)
 		self.tools = tools.start()
 		self.addCleanup(tools.stop)
+		# PR #45 review R2: an allowed report needs the masking hook; the absent cases patch it away
+		mask_available(self)
 		self.addCleanup(setattr, frappe.local, "flow_report_read", None)
 
 	def form(self, tool: Any, args: Any = None, **extra: Any) -> dict[str, Any]:
@@ -765,6 +775,53 @@ class TestC1GateOnTheCallback(_Audited):
 		"""``mode = confirm`` only builds the approval prompt: no report is served, so no success row is expected."""
 		self.callback("run_report", {"report_name": "AI Team Queue"}, mode="confirm")
 		self.assertIsNone(frappe.local.flow_report_read)
+
+	def test_an_allowed_report_is_refused_while_the_masking_hook_is_absent(self) -> None:
+		"""PR #45 review R2 (Sol 1): both Flow report paths fail closed with ``masking_unavailable`` until PR #55's hook
+		exists, in execute and in confirm mode, and no read is marked."""
+		calls = (
+			("run_report", {"report_name": "AI Team Queue"}, {}),
+			("run_report", {"report_name": "AI Team Queue"}, {"mode": "confirm"}),
+			("call_api", self.report_call(team="A"), {}),
+			("call_api", self.report_call(), {"mode": "confirm"}),
+		)
+		for tool, args, extra in calls:
+			with (
+				self.subTest(tool=tool, extra=extra),
+				patch.object(flow_guard, "flow_masking_hook", return_value=None),
+			):
+				self.log_action.reset_mock()
+				frappe.local.flow_report_read = None
+				with self.assertRaises(flow_guard.FlowToolRefused) as caught:
+					self.callback(tool, args, **extra)
+				self.assertEqual(caught.exception.reason, "masking_unavailable")
+				self.log_action.assert_called_once()
+				kwargs = self.log_action.call_args.kwargs
+				self.assertEqual(kwargs["action"], "flow.tool_refused")
+				self.assertEqual(kwargs["actor"], OWNER)
+				self.assertEqual(kwargs["outcome"], "denied")
+				self.assertEqual(kwargs["result_code"], "masking_unavailable")
+				self.assertEqual(kwargs["details"]["refusal"], "masking_unavailable")
+				self.assertEqual(kwargs["details"]["tool"], tool)
+				self.assertIsNone(frappe.local.flow_report_read)
+
+	def test_an_allowed_report_passes_when_the_masking_hook_is_present(self) -> None:
+		for tool, args in (
+			("run_report", {"report_name": "AI Team Queue"}),
+			("call_api", self.report_call()),
+		):
+			with self.subTest(tool=tool):
+				self.log_action.reset_mock()
+				self.callback(tool, args)
+				self.log_action.assert_not_called()
+				self.assertEqual(frappe.local.flow_report_read["report"], "AI Team Queue")
+
+	def test_the_masking_check_never_hides_an_earlier_refusal(self) -> None:
+		"""A call the allowlist refuses keeps its own reason, hook or no hook."""
+		with patch.object(flow_guard, "flow_masking_hook", return_value=None):
+			with self.assertRaises(flow_guard.FlowToolRefused) as caught:
+				self.callback("call_api", {"method": EXECUTE_ACTION, "args": {}})
+		self.assertEqual(caught.exception.reason, "flow_target_not_allowed")
 
 	def test_a_native_request_is_not_gated(self) -> None:
 		with request_at(NATIVE_PATH, {"tool": "execute"}):
@@ -980,6 +1037,7 @@ class TestCallbackRouteAndAuthentication(_Audited):
 		self.assertEqual(self.log_action.call_args.kwargs["actor"], "someone@example.test")
 
 	def test_the_canonical_route_with_the_token_reaches_the_tool_policy(self) -> None:
+		mask_available(self)
 		with patch.object(flow_guard, "_agent_tool_rows", return_value=GENUINE_TOOLS):
 			with flow_origin(self.FORM):
 				flow_guard.gate()
@@ -1240,6 +1298,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 					"flow_user_holders",
 					"role_profiles_with_flow_user",
 					"flow_agents_with_daemon_tools",
+					"flow_sessions_on_noncompliant_agents",
 					"flow_tools_shadowing_builtins",
 				},
 			)
@@ -1268,6 +1327,11 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 			patch.object(frappe.db, "exists", return_value=True),
 			patch.object(frappe, "get_all", side_effect=get_all),
 			patch.object(flow_guard, "_agents_with_daemon_tools", return_value=["Assistant"]),
+			patch.object(
+				flow_guard,
+				"_acc_sessions_on_noncompliant_agents",
+				return_value=["a@example.test on Assistant"],
+			),
 			patch.object(frappe, "log_error") as log_error,
 		):
 			findings = flow_guard.assert_flow_controls()
@@ -1279,6 +1343,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				"flow_user_holders": ["a@example.test", "b@example.test"],
 				"role_profiles_with_flow_user": ["AI Supervisor"],
 				"flow_agents_with_daemon_tools": ["Assistant"],
+				"flow_sessions_on_noncompliant_agents": ["a@example.test on Assistant"],
 				"flow_tools_shadowing_builtins": ["run_report"],
 			},
 		)
@@ -1289,6 +1354,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 		self.assertIn("flow_user_holders: a@example.test, b@example.test", message)
 		self.assertIn("role_profiles_with_flow_user: AI Supervisor", message)
 		self.assertIn("flow_agents_with_daemon_tools: Assistant", message)
+		self.assertIn("flow_sessions_on_noncompliant_agents: a@example.test on Assistant", message)
 		self.assertIn("flow_tools_shadowing_builtins: run_report", message)
 
 	def test_the_site_check_logs_nothing_when_flow_is_present_and_clean(self) -> None:
@@ -1470,6 +1536,37 @@ class TestDaemonSideToolControls(_Audited):
 		self.admit(self.session(OWNER), ["System Manager"], {self.WEB: "Imported"}, ["Helper"])
 		self.log_action.assert_not_called()
 
+	def test_a_flow_trigger_session_is_refused_for_every_owner_before_it_starts(self) -> None:
+		"""PR #45 review R2 (Opus R2-B1, Sol 2): a Trigger renders the target document into its prompt and starts
+		inference before any callback, so it is refused at the insert for every owner and every agent."""
+		self.assertEqual(flow_guard.FLOW_TRIGGER_SOURCE, "Trigger")  # flow_session.json:52-58 option
+		for roles in ([SUPERVISOR], [MANAGER], ["System Manager"], ["Flow User"], []):
+			for tool_types in (self.READ_ONLY, {self.WEB: "Imported"}):
+				with self.subTest(roles=roles, tools=sorted(tool_types)):
+					self.log_action.reset_mock()
+					doc = frappe._dict(owner=OWNER, agent=AGENT, source="Trigger")
+					with self.assertRaises(flow_guard.FlowSessionRefused) as caught:
+						self.admit(doc, roles, tool_types, [])
+					self.assertEqual(caught.exception.reason, "flow_trigger_refused")
+					self.log_action.assert_called_once()
+					kwargs = self.log_action.call_args.kwargs
+					self.assertEqual(kwargs["action"], "flow.session_refused")
+					self.assertEqual(kwargs["actor"], OWNER)
+					self.assertEqual(kwargs["outcome"], "denied")
+					self.assertEqual(kwargs["result_code"], "flow_trigger_refused")
+					self.assertEqual(kwargs["details"], {"refusal": "flow_trigger_refused"})
+
+	def test_a_trigger_session_is_refused_even_with_no_agent_or_owner_and_a_manual_one_is_not(self) -> None:
+		with self.assertRaises(flow_guard.FlowSessionRefused):
+			self.admit(
+				frappe._dict(owner="", agent="", source="Trigger"), ["System Manager"], self.READ_ONLY, []
+			)
+		self.assertEqual(self.log_action.call_args.kwargs["actor"], frappe.session.user or "Guest")
+		self.log_action.reset_mock()
+		self.admit(frappe._dict(owner=OWNER, agent=AGENT, source="Manual"), [SUPERVISOR], self.READ_ONLY, [])
+		self.admit(frappe._dict(owner=OWNER, agent=AGENT), [SUPERVISOR], self.READ_ONLY, [])
+		self.log_action.assert_not_called()
+
 	def test_a_session_with_no_agent_is_left_to_flow(self) -> None:
 		self.admit(self.session(OWNER, agent=""), [SUPERVISOR], {self.WEB: "Imported"}, [])
 		self.log_action.assert_not_called()
@@ -1507,6 +1604,58 @@ class TestDaemonSideToolControls(_Audited):
 		):
 			self.assertEqual(flow_guard._agents_with_daemon_tools(), ["Assistant"])
 
+	def test_existing_acc_sessions_on_noncompliant_agents_are_flagged_and_never_changed(self) -> None:
+		"""PR #45 review R2 (Sol 2, Opus N1): ``admit_flow_session`` runs at insert, so a session that existed before the
+		guard keeps its daemon tools. The migrate check lists them (one entry per owner and agent), and changes nothing."""
+		rows = [
+			frappe._dict(owner=OWNER, agent="Assistant"),
+			frappe._dict(owner=OWNER, agent="Assistant"),
+			frappe._dict(owner="admin@example.test", agent="Assistant"),
+			frappe._dict(owner="mgr@example.test", agent="Helper"),
+		]
+		roles = {OWNER: [SUPERVISOR], "admin@example.test": ["System Manager"], "mgr@example.test": [MANAGER]}
+		seen: dict[str, Any] = {}
+
+		def get_all(doctype: str, filters: dict[str, Any] | None = None, **_: Any) -> list[Any]:
+			if doctype == "Flow Agent":
+				return ["Assistant", "Pilot", "Helper"]
+			if doctype == "Flow Session":
+				seen["filters"] = filters
+				return rows
+			return []
+
+		with (
+			patch.object(frappe, "get_all", side_effect=get_all),
+			patch.object(
+				flow_guard,
+				"_agent_violations",
+				side_effect=lambda name: [self.WEB] if name in ("Assistant", "Helper") else [],
+			),
+			patch.object(frappe, "get_roles", side_effect=lambda user: roles[user]),
+			patch.object(frappe, "delete_doc") as delete_doc,
+			patch.object(frappe.db, "set_value") as set_value,
+		):
+			found = flow_guard._acc_sessions_on_noncompliant_agents()
+		self.assertEqual(found, [f"{OWNER} on Assistant", "mgr@example.test on Helper"])
+		# compliant agents are not read
+		self.assertEqual(seen["filters"], {"agent": ["in", ["Assistant", "Helper"]]})
+		delete_doc.assert_not_called()
+		set_value.assert_not_called()
+
+	def test_no_session_is_read_when_every_agent_is_compliant(self) -> None:
+		doctypes: list[str] = []
+
+		def get_all(doctype: str, **_: Any) -> list[Any]:
+			doctypes.append(doctype)
+			return ["Pilot"] if doctype == "Flow Agent" else []
+
+		with (
+			patch.object(frappe, "get_all", side_effect=get_all),
+			patch.object(flow_guard, "_agent_violations", return_value=[]),
+		):
+			self.assertEqual(flow_guard._acc_sessions_on_noncompliant_agents(), [])
+		self.assertNotIn("Flow Session", doctypes)
+
 	def test_a_tool_that_shadows_a_builtin_is_flagged_and_a_genuine_one_is_not(self) -> None:
 		tools = [
 			*GENUINE_TOOLS,
@@ -1521,3 +1670,40 @@ class TestDaemonSideToolControls(_Audited):
 		]
 		self.assertEqual(flow_guard.shadowing_tool_violations(tools), ["frappe/call_api", "run_report"])
 		self.assertEqual(flow_guard.shadowing_tool_violations(GENUINE_TOOLS), [])
+
+
+class TestMaskingHookContract(BoundaryTestCase):
+	"""PR #45 review R2 (Sol 1): the contract PR #55 plugs into. Absence is simulated through ``sys.modules`` (a ``None``
+	entry blocks the import), so these tests give the same answer before and after #55 merges."""
+
+	MODULE = "ai_call_center.flow_mask"
+
+	def test_the_contract_names_are_fixed(self) -> None:
+		self.assertEqual(flow_guard.FLOW_MASKING_MODULE, self.MODULE)
+		self.assertEqual(flow_guard.FLOW_MASKING_FUNCTION, "mask_callback_body")
+		self.assertEqual(flow_guard.MASKING_UNAVAILABLE, "masking_unavailable")
+
+	def test_the_hook_is_unavailable_when_the_module_cannot_be_imported(self) -> None:
+		with patch.dict(sys.modules, {self.MODULE: None}):
+			self.assertIsNone(flow_guard.flow_masking_hook())
+
+	def test_the_hook_is_unavailable_without_the_function_or_when_it_is_not_callable(self) -> None:
+		for attrs in ({}, {"mask_callback_body": None}, {"mask_callback_body": "mask"}):
+			with self.subTest(attrs=attrs):
+				module = ModuleType(self.MODULE)
+				module.__dict__.update(attrs)
+				with patch.dict(sys.modules, {self.MODULE: module}):
+					self.assertIsNone(flow_guard.flow_masking_hook())
+
+	def test_the_hook_is_unavailable_when_importing_it_fails(self) -> None:
+		with patch("importlib.import_module", side_effect=RuntimeError("boom")):
+			self.assertIsNone(flow_guard.flow_masking_hook())
+
+	def test_the_hook_is_the_function_when_the_module_provides_it(self) -> None:
+		def mask_callback_body(body: Any) -> tuple[bytes, int]:
+			return b"", 0
+
+		module = ModuleType(self.MODULE)
+		module.mask_callback_body = mask_callback_body  # type: ignore[attr-defined]
+		with patch.dict(sys.modules, {self.MODULE: module}):
+			self.assertIs(flow_guard.flow_masking_hook(), mask_callback_body)
