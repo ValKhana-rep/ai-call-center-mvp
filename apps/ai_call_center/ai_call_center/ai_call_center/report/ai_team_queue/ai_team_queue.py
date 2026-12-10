@@ -10,6 +10,9 @@ team's ``ignore_restrictions``), read with ``frappe.get_all`` inside ``nod_acces
 HD Agent record as a customer, so a Nod-only supervisor with no HD Agent sees its own teams' tickets. The
 explicit ``agent_group`` filter is the scope; a caller with any ``User Permission`` is
 refused (fail closed). Columns never include the customer identity fields or free text.
+
+Flow (Council C-2): when the report is served to a Flow tool run (``flow_guard.is_flow_origin``), the ticket ``subject``
+value of every row is replaced by ``flow_pilot_policy.SUBJECT_PLACEHOLDER``. The Desk view is unchanged.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ import frappe
 from frappe import _
 from frappe.utils import escape_html, now_datetime
 
-from ai_call_center import nod_access
+from ai_call_center import flow_guard, flow_pilot_policy, nod_access
 from ai_call_center.api.management_read import require_record_reader
 
 STATUS_CATEGORIES = ("Open", "Paused", "Resolved")
@@ -137,6 +140,10 @@ def queue_rows(user: str, filters: dict[str, Any]) -> tuple[list[dict[str, Any]]
 def execute(filters: dict[str, Any] | None = None) -> tuple[list, list, str]:
 	user = require_caller()
 	rows, context = queue_rows(user, dict(filters or {}))
+	if flow_guard.is_flow_origin():
+		# Council C-2: the free-text subject never reaches Flow (and so its inference provider). Applied here, before the
+		# callback response is masked; the Desk and Nod views of this report keep the subject.
+		rows = flow_pilot_policy.withhold_subjects(rows)
 	return columns(context["fields"]), rows, message(context)
 
 

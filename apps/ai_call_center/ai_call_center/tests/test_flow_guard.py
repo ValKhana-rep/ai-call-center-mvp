@@ -21,7 +21,7 @@ from unittest.mock import patch
 import frappe
 from frappe.installer import update_site_config
 
-from ai_call_center import boundary, flow_guard, management, nod_access, nod_mcp
+from ai_call_center import boundary, flow_guard, flow_pilot_policy, management, nod_access, nod_mcp
 from ai_call_center.api import management as api_management
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
@@ -123,11 +123,20 @@ def mask_available(test: Any) -> None:
 	test.addCleanup(patcher.stop)
 
 
-def pilot_allowed(test: Any, agents: tuple[str, ...] = (AGENT,)) -> None:
-	"""Simulate PR #52 adding the pilot agent to ``flow_guard.FLOW_ALLOWED_AGENTS`` (empty in PR #45), restored after."""
+def pilot_allowed(
+	test: Any, agents: tuple[str, ...] = (AGENT,), accounts: tuple[str, ...] | None = (OWNER,)
+) -> None:
+	"""Simulate PR #52 adding the pilot agent to ``flow_guard.FLOW_ALLOWED_AGENTS`` (empty in PR #45), restored after.
+
+	Also names ``accounts`` on the pilot-account allowlist (site config, round 3 self-grant control): ``OWNER`` by default,
+	``None`` leaves the list unset."""
 	patcher = patch.object(flow_guard, "FLOW_ALLOWED_AGENTS", frozenset(agents))
 	patcher.start()
 	test.addCleanup(patcher.stop)
+	if accounts is not None:
+		conf = patch.dict(frappe.conf, {flow_pilot_policy.PILOT_ACCOUNTS_KEY: list(accounts)})
+		conf.start()
+		test.addCleanup(conf.stop)
 
 
 class _Audited(BoundaryTestCase):
@@ -1332,7 +1341,9 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 					"flow_sessions_not_admitted",
 					"flow_agents_outside_allowed_set",
 					"flow_user_holders_without_pilot_role",
+					"flow_system_manager_pilot_holders",
 					"flow_model_configuration",
+					"flow_model_extra_params",
 					"flow_models_outside_approved_set",
 					"flow_knowledge_sources",
 					"flow_tools_shadowing_builtins",
@@ -1349,6 +1360,8 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				return ["TRG-B", "TRG-A"]
 			if doctype == "Flow Agent":
 				return ["Guest Helper"]
+			if doctype == "Has Role" and filters and filters.get("role") == "System Manager":
+				return ["a@example.test", "unrelated.admin@example.test"]
 			if doctype == "Has Role" and filters and filters.get("role") == flow_guard.FLOW_PILOT_ROLE:
 				return ["a@example.test"]
 			if doctype == "Flow Knowledge Source":
@@ -1380,6 +1393,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				return_value=["Flow Settings.small_model: helper"],
 			),
 			patch.object(flow_guard, "_models_outside_approved_set", return_value=["Spare Model"]),
+			patch.object(flow_guard, "flow_model_extra_params_violations", return_value=["Edited Model"]),
 			patch.object(frappe, "log_error") as log_error,
 		):
 			findings = flow_guard.assert_flow_controls()
@@ -1395,7 +1409,9 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				"flow_sessions_not_admitted": ["b@example.test on Assistant"],
 				"flow_agents_outside_allowed_set": ["Assistant"],
 				"flow_user_holders_without_pilot_role": ["b@example.test"],
+				"flow_system_manager_pilot_holders": ["a@example.test"],
 				"flow_model_configuration": ["Flow Settings.small_model: helper"],
+				"flow_model_extra_params": ["Edited Model"],
 				"flow_models_outside_approved_set": ["Spare Model"],
 				"flow_knowledge_sources": ["KS-1", "KS-2"],
 				"flow_tools_shadowing_builtins": ["run_report"],
@@ -1413,7 +1429,9 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 		self.assertIn("flow_sessions_not_admitted: b@example.test on Assistant", message)
 		self.assertIn("flow_agents_outside_allowed_set: Assistant", message)
 		self.assertIn("flow_user_holders_without_pilot_role: b@example.test", message)
+		self.assertIn("flow_system_manager_pilot_holders: a@example.test", message)
 		self.assertIn("flow_model_configuration: Flow Settings.small_model: helper", message)
+		self.assertIn("flow_model_extra_params: Edited Model", message)
 		self.assertIn("flow_models_outside_approved_set: Spare Model", message)
 		self.assertIn("flow_knowledge_sources: KS-1, KS-2", message)
 
@@ -1772,13 +1790,20 @@ class TestPilotOnlyAdmission(_Audited):
 		self.assertEqual(kwargs["result_code"], reason)
 		self.assertEqual(kwargs["details"]["refusal"], reason)
 
-	def test_the_allowed_set_and_the_approved_models_start_empty(self) -> None:
-		"""Fail closed until PR #52 adds the pilot agent: nothing is patched here."""
-		self.assertEqual(flow_guard.FLOW_ALLOWED_AGENTS, frozenset())
-		self.assertEqual(flow_guard.FLOW_APPROVED_MODELS, frozenset())
+	def test_the_allowed_set_and_the_approved_models_are_the_pilot_only(self) -> None:
+		"""PR #52 adds exactly the one pilot agent and its approved OpenRouter models: nothing is patched here."""
+		self.assertEqual(flow_guard.FLOW_ALLOWED_AGENTS, frozenset({"ACC Management Assistant"}))
+		self.assertEqual(
+			flow_guard.FLOW_APPROVED_MODELS,
+			frozenset({"custom_openai/anthropic/claude-haiku-5.5", "custom_openai/openai/gpt-oss-120b"}),
+		)
 		self.assertEqual(flow_guard.FLOW_PILOT_ROLE, MANAGER)
 
 	def test_an_empty_allowed_set_refuses_everyone(self) -> None:
+		with patch.object(flow_guard, "FLOW_ALLOWED_AGENTS", frozenset()):
+			self._refuses_every_agent_and_role()
+
+	def _refuses_every_agent_and_role(self) -> None:
 		for agent in (AGENT, "ACC Management Assistant", "Assistant", "frappe/assistant", "", None):
 			for roles in ([MANAGER], [SUPERVISOR, MANAGER], ["System Manager"], [*ACC_ROLE_NAMES], []):
 				with self.subTest(agent=agent, roles=roles):
@@ -1797,11 +1822,43 @@ class TestPilotOnlyAdmission(_Audited):
 			with self.subTest(roles=roles):
 				self.refused(OWNER, AGENT, roles)
 
-	def test_a_system_manager_who_holds_the_pilot_role_is_the_pilot(self) -> None:
-		"""The role, not the title, decides: there is no System Manager bypass in either direction."""
-		pilot_allowed(self)
-		self.admit(OWNER, AGENT, ["System Manager", "Flow User", MANAGER])
+	def test_a_system_manager_who_grants_themself_the_pilot_role_is_refused_even_when_allowlisted(
+		self,
+	) -> None:
+		"""Round 3 (docs/12 §2.7): the role alone does not bind a System Manager, who can grant it to themself. The
+		allowlisted owner here holds the pilot role AND System Manager: refused."""
+		pilot_allowed(self)  # OWNER is on the allowlist
+		self.refused(OWNER, AGENT, ["System Manager", "Flow User", MANAGER])
+		self.refused(OWNER, AGENT, [MANAGER, "System Manager"])
+
+	def test_an_allowlisted_plain_pilot_is_admitted(self) -> None:
+		"""Positive control: the allowlist admits, it does not refuse everything."""
+		pilot_allowed(self, accounts=(OWNER, "second.pilot@example.test"))
+		self.admit(OWNER, AGENT, ["Flow User", MANAGER])
+		self.admit("second.pilot@example.test", AGENT, [MANAGER])
 		self.log_action.assert_not_called()
+
+	def test_a_pilot_who_is_not_on_the_allowlist_is_refused(self) -> None:
+		pilot_allowed(self, accounts=("someone.else@example.test",))
+		self.refused(OWNER, AGENT, ["Flow User", MANAGER])
+		self.assertNotIn("someone.else", str(self.log_action.call_args.kwargs))
+
+	def test_administrator_is_refused_even_when_allowlisted(self) -> None:
+		pilot_allowed(self, accounts=("Administrator", "Guest", OWNER))
+		for owner in ("Administrator", "Guest"):
+			with self.subTest(owner=owner):
+				self.refused(owner, AGENT, [MANAGER, "System Manager"])
+
+	def test_an_empty_or_missing_allowlist_admits_nobody(self) -> None:
+		for accounts in ((), None):
+			with self.subTest(accounts=accounts):
+				pilot_allowed(self, accounts=accounts)
+				for value in ([], "", "  ", None):
+					with patch.dict(frappe.conf, {flow_pilot_policy.PILOT_ACCOUNTS_KEY: value}):
+						self.refused(OWNER, AGENT, [MANAGER])
+		with patch.dict(frappe.conf):
+			frappe.conf.pop(flow_pilot_policy.PILOT_ACCOUNTS_KEY, None)
+			self.refused(OWNER, AGENT, [MANAGER])
 
 	def test_a_non_pilot_agent_is_refused_for_the_pilot_role(self) -> None:
 		pilot_allowed(self)
@@ -2017,22 +2074,41 @@ class TestAdmissionFindings(_Audited):
 		with patch.object(frappe, "get_all", return_value=[]):
 			self.assertEqual(flow_guard._flow_user_holders_without_pilot_role(), [])
 
-	def test_the_helper_and_embedding_models_are_compared_by_provider_model_id_not_by_document_name(
-		self,
-	) -> None:
-		"""Both settings fields link to a Flow Model DOCUMENT, named by its title; the approved set holds provider model ids
-		(PR #45 review R3, Sol 3)."""
+	def test_system_manager_holders_of_the_pilot_role_or_flow_user_are_listed_by_name_only(self) -> None:
+		holders = {
+			"System Manager": ["sm.pilot@example.test", "sm.flow@example.test", "sm.plain@example.test"],
+			flow_guard.FLOW_PILOT_ROLE: ["sm.pilot@example.test", "pilot@example.test"],
+			flow_guard.FLOW_USER_ROLE: [
+				"sm.flow@example.test",
+				"sm.flow@example.test",
+				"flow.only@example.test",
+			],
+		}
+		seen: list[dict[str, Any]] = []
+
+		def get_all(doctype: str, filters: dict[str, Any] | None = None, **kwargs: Any) -> list[str]:
+			seen.append({"doctype": doctype, **(filters or {}), **kwargs})
+			return holders.get((filters or {}).get("role"), [])
+
+		with patch.object(frappe, "get_all", side_effect=get_all):
+			found = flow_guard._system_manager_pilot_holders()
+		self.assertEqual(
+			found, ["sm.flow@example.test", "sm.pilot@example.test"]
+		)  # names only, sorted, no plain SM
+		self.assertTrue(all(call["doctype"] == "Has Role" and call["pluck"] == "parent" for call in seen))
+		holders["System Manager"] = []
+		with patch.object(frappe, "get_all", side_effect=get_all):
+			self.assertEqual(flow_guard._system_manager_pilot_holders(), [])
+
+	def test_any_helper_or_embedding_model_is_flagged_even_with_an_approved_id(self) -> None:
+		"""Round 4 of #52 (Opus F1, Sol 3): both fields link to a Flow Model DOCUMENT with its own endpoint and key, so the pilot
+		requires them EMPTY: an approved model id on a foreign endpoint is no control. Empty is fine."""
 		values: dict[str, str | None] = {"small_model": "Helper Title", "embedding_model": "embed-model"}
-		model_ids = {"Helper Title": "openrouter/helper", "embed-model": "openrouter/embed"}
 		seen: list[tuple[str, str]] = []
 
 		def get_single_value(doctype: str, field: str) -> str | None:
 			seen.append((doctype, field))
 			return values[field]
-
-		def get_value(doctype: str, name: str, field: str) -> str | None:
-			self.assertEqual((doctype, field), ("Flow Model", "model_id"))
-			return model_ids.get(name)
 
 		both = [
 			"Flow Knowledge Settings.embedding_model: embed-model",
@@ -2040,32 +2116,30 @@ class TestAdmissionFindings(_Audited):
 		]
 		with (
 			patch.object(frappe.db, "get_single_value", side_effect=get_single_value),
-			patch.object(frappe.db, "get_value", side_effect=get_value),
+			patch.object(
+				flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed", "openrouter/helper"})
+			),
 		):
-			self.assertEqual(
-				flow_guard._unapproved_model_configuration(), both
-			)  # nothing approved: both flagged
+			self.assertEqual(flow_guard._unapproved_model_configuration(), both)  # approved ids do not clear them
 			values["small_model"] = None
-			self.assertEqual(flow_guard._unapproved_model_configuration(), both[:1])  # empty is fine
-			values["small_model"] = "Helper Title"
-			# A document NAME equal to an approved id clears nothing: the id on the document decides.
-			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"embed-model", "Helper Title"})):
-				self.assertEqual(flow_guard._unapproved_model_configuration(), both)
-			# The approved id on a differently titled document clears it.
-			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed"})):
-				self.assertEqual(flow_guard._unapproved_model_configuration(), both[1:])
-			with patch.object(
-				flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed", "openrouter/helper"})
-			):
-				self.assertEqual(flow_guard._unapproved_model_configuration(), [])
-			# A model document that is gone, or has no id, is never approved.
-			model_ids.clear()
-			with patch.object(
-				flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed", "openrouter/helper"})
-			):
-				self.assertEqual(flow_guard._unapproved_model_configuration(), both)
+			self.assertEqual(flow_guard._unapproved_model_configuration(), both[:1])
+			values["embedding_model"] = ""
+			self.assertEqual(flow_guard._unapproved_model_configuration(), [])  # the positive control
 		self.assertIn(("Flow Settings", "small_model"), seen)
 		self.assertIn(("Flow Knowledge Settings", "embedding_model"), seen)
+
+	def test_flow_models_with_an_approved_id_and_extra_params_are_listed(self) -> None:
+		rows = [
+			frappe._dict(name="ACC Pilot Model", extra_params=None),
+			frappe._dict(name="Edited", extra_params={"model": "x"}),
+			frappe._dict(name="Blank", extra_params="{}"),
+			frappe._dict(name="Warm", extra_params='{"temperature": 0.2}'),
+		]
+		with patch.object(frappe, "get_all", return_value=rows) as get_all:
+			self.assertEqual(flow_guard.flow_model_extra_params_violations(), ["Edited", "Warm"])
+		self.assertEqual(
+			get_all.call_args.kwargs["filters"], {"model_id": ["in", sorted(flow_guard.FLOW_APPROVED_MODELS)]}
+		)
 
 	def test_enabled_flow_models_outside_the_approved_set_are_listed_by_provider_model_id(self) -> None:
 		seen: dict[str, Any] = {}
@@ -2414,10 +2488,11 @@ class TestKnowledgeIngestionIsDefaultDenied(_Audited):
 	admission cannot see it. A knowledge source and an embedding model are refused unless explicitly allowed (both
 	allowed sets are empty)."""
 
-	def test_nothing_is_allowed_by_default(self) -> None:
-		"""Nothing is patched here."""
+	def test_no_knowledge_source_type_is_allowed_by_default(self) -> None:
+		"""Nothing is patched here. No source type is allowed; the only approved model ids are the two pilot chat models."""
 		self.assertEqual(flow_guard.FLOW_ALLOWED_KNOWLEDGE_SOURCE_TYPES, frozenset())
-		self.assertEqual(flow_guard.FLOW_APPROVED_MODELS, frozenset())
+		self.assertTrue(all(model.startswith("custom_openai/") for model in flow_guard.FLOW_APPROVED_MODELS))
+		self.assertEqual(len(flow_guard.FLOW_APPROVED_MODELS), 2)
 
 	def test_the_hooks_are_registered_before_flows_own_validation(self) -> None:
 		from ai_call_center import hooks
@@ -2460,34 +2535,25 @@ class TestKnowledgeIngestionIsDefaultDenied(_Audited):
 			with self.assertRaises(flow_guard.FlowKnowledgeRefused):
 				flow_guard.refuse_flow_knowledge_source(frappe._dict(source_type="URL"), "before_validate")
 
-	def test_an_embedding_model_is_refused_unless_its_provider_model_id_is_approved(self) -> None:
-		with patch.object(frappe.db, "get_value", return_value="openrouter/embed"):
-			with self.assertRaises(flow_guard.FlowKnowledgeRefused) as caught:
-				flow_guard.refuse_flow_embedding_model(frappe._dict(embedding_model="Embed Title"))
-			self.assertEqual(caught.exception.reason, "flow_embedding_model_refused")
-			kwargs = self.log_action.call_args.kwargs
-			self.assertEqual(kwargs["action"], "flow.knowledge_refused")
-			self.assertEqual(
-				kwargs["details"],
-				{"refusal": "flow_embedding_model_refused", "doctype": "Flow Knowledge Settings"},
-			)
-			self.assertNotIn("Embed Title", str(kwargs))
-			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed"})):
+	def test_any_embedding_model_is_refused_even_with_an_approved_provider_model_id(self) -> None:
+		"""Default deny (empty): an approved chat model id on another endpoint was no control (Opus F1)."""
+		for approved in (frozenset(), frozenset({"openrouter/embed"})):
+			with (
+				self.subTest(approved=approved),
+				patch.object(frappe.db, "get_value", return_value="openrouter/embed"),
+				patch.object(flow_guard, "FLOW_APPROVED_MODELS", approved),
+			):
 				self.log_action.reset_mock()
-				flow_guard.refuse_flow_embedding_model(frappe._dict(embedding_model="Embed Title"))
-				self.log_action.assert_not_called()
-			# A document NAME equal to an approved id does not count: the id on the document decides.
-			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"Embed Title"})):
-				with self.assertRaises(flow_guard.FlowKnowledgeRefused):
+				with self.assertRaises(flow_guard.FlowKnowledgeRefused) as caught:
 					flow_guard.refuse_flow_embedding_model(frappe._dict(embedding_model="Embed Title"))
-
-	def test_a_model_document_that_is_gone_is_never_approved(self) -> None:
-		with (
-			patch.object(frappe.db, "get_value", return_value=None),
-			patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed"})),
-			self.assertRaises(flow_guard.FlowKnowledgeRefused),
-		):
-			flow_guard.refuse_flow_embedding_model(frappe._dict(embedding_model="Gone"))
+				self.assertEqual(caught.exception.reason, "flow_embedding_model_refused")
+				kwargs = self.log_action.call_args.kwargs
+				self.assertEqual(kwargs["action"], "flow.knowledge_refused")
+				self.assertEqual(
+					kwargs["details"],
+					{"refusal": "flow_embedding_model_refused", "doctype": "Flow Knowledge Settings"},
+				)
+				self.assertNotIn("Embed Title", str(kwargs))
 
 	def test_leaving_the_embedding_model_empty_or_clearing_it_is_always_allowed(self) -> None:
 		for value in (None, "", MISSING):
