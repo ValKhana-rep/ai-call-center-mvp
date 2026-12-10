@@ -5,25 +5,25 @@
     {
       "name": "frappe",
       "url": "https://github.com/frappe/frappe",
-      "ref": "v16.56.0",
-      "version": "16.56.0",
-      "commit_sha": "49789a1711d4dde2be9c6888efe35651465f4b64",
+      "ref": "v16.65.0",
+      "version": "16.65.0",
+      "commit_sha": "314dec450f578db4f4cd1987b152563648b32010",
       "license": "MIT"
     },
     {
       "name": "erpnext",
       "url": "https://github.com/frappe/erpnext",
-      "ref": "v16.55.0",
-      "version": "16.55.0",
-      "commit_sha": "8e10a348daaa93853de8c36dc55ec789a440c219",
+      "ref": "v16.63.0",
+      "version": "16.63.0",
+      "commit_sha": "316a03a7b660b672b40f23c75c920128a924669e",
       "license": "GPL-3.0"
     },
     {
       "name": "crm",
       "url": "https://github.com/frappe/crm",
-      "ref": "v16.0.3",
-      "version": "16.0.3",
-      "commit_sha": "e113ab9847de4a5198f1c7e48da328227c37cfc2",
+      "ref": "v16.8.0",
+      "version": "16.8.0",
+      "commit_sha": "b625726a5a02a1610c8e4d79ddc907a5a7220638",
       "license": "AGPL-3.0"
     },
     {
@@ -31,15 +31,15 @@
       "url": "https://github.com/frappe/telephony",
       "ref": "develop",
       "version": "0.0.1",
-      "commit_sha": "9447577500a25d242088398157b72c654fa34b20",
+      "commit_sha": "99c0c3b2cbd70246ed33295ebe8548e2ddded17d",
       "license": "AGPL-3.0"
     },
     {
       "name": "helpdesk",
       "url": "https://github.com/frappe/helpdesk",
-      "ref": "v16.1.0",
-      "version": "16.1.0",
-      "commit_sha": "e326986329341c803dd4bf094322670ad0591ca5",
+      "ref": "v16.3.0",
+      "version": "16.3.0",
+      "commit_sha": "937f42f453c59e0ab4267360a50b687f6d5b3f45",
       "license": "AGPL-3.0"
     }
   ],
@@ -65,6 +65,6 @@
     "wkhtmltopdf_distro": "bookworm",
     "wkhtmltopdf_sha256_amd64": "98ba0d157b50d36f23bd0dedf4c0aa28c7b0c50fcdcdc54aa5b6bbba81a3941d",
     "wkhtmltopdf_sha256_arm64": "b6606157b27c13e044d0abbe670301f88de4e1782afca4f9c06a5817f3e03a9c",
-    "tag": "ai-call-center-frappe:v16.56.0"
+    "tag": "ai-call-center-frappe:v16.65.0"
   }
 }

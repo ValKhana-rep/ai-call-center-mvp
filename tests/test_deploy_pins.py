@@ -50,8 +50,9 @@ def test_repository_pins_are_valid_and_match_containerfile_frontend() -> None:
     names = [s["name"] for s in data["sources"]]
     assert names == ["frappe", "erpnext", "crm", "telephony", "helpdesk"]
     assert pins.get_value(data, "sources.frappe.commit_sha") == (
-        "49789a1711d4dde2be9c6888efe35651465f4b64"
+        "314dec450f578db4f4cd1987b152563648b32010"
     )
+    assert pins.get_value(data, "image.tag") == "ai-call-center-frappe:v16.65.0"
     assert pins.get_value(data, "bench.version") == "5.31.1"
     requirements = (REPO_ROOT / data["bench"]["requirements"]).read_text(encoding="utf-8")
     assert f"frappe-bench=={data['bench']['version']}" in requirements
@@ -138,7 +139,31 @@ def test_verify_frappe_docker_requires_pinned_head_and_clean_tree(tmp_path: Path
 def test_cli_versions_and_get(capsys: pytest.CaptureFixture[str]) -> None:
     assert pins.main(["versions"]) == 0
     versions = json.loads(capsys.readouterr().out)
-    assert versions["frappe"] == "16.56.0"
+    assert versions["frappe"] == "16.65.0"
     assert pins.main(["get", "frappe_docker.commit_sha"]) == 0
     assert capsys.readouterr().out.strip() == "61d35da827ebc04d01b64c9e78385597ccebc9d8"
     assert pins.main(["get", "sources.nope.commit_sha"]) == 1
+
+
+def test_flow_package_is_hash_locked_and_asserted_in_build() -> None:
+    # Council D1: frappe 16.65 pulls frappe-flow 0.1.30 unhashed; the image reinstalls it locked.
+    lock = (REPO_ROOT / "deploy" / "requirements-flow.txt").read_text(encoding="utf-8")
+    assert "frappe-flow==0.1.30 \\" in lock
+    assert "litellm==1.103.2 \\" in lock
+    # 2 frappe-flow artifacts (wheel + sdist) and 8 litellm artifacts are locked.
+    assert lock.count("--hash=sha256:") == 10
+    assert "--hash=sha256:84ec434b01a5ecbf1949a6fdbb8bb8805df1184bc270fc0420b11f9067ba6dab" in lock
+
+    containerfile = (REPO_ROOT / "deploy" / "compose" / "Containerfile.ai-call-center").read_text(
+        encoding="utf-8"
+    )
+    assert "--require-hashes --no-deps --force-reinstall" in containerfile
+    assert "requirements-flow.txt" in containerfile
+
+    build = (REPO_ROOT / "deploy" / "build-image.sh").read_text(encoding="utf-8")
+    assert 'FLOW_VERSION="0.1.30"' in build
+    assert (
+        (REPO_ROOT / "deploy" / "licenses" / "frappe-flow-0.1.30-LICENSE.txt")
+        .read_text(encoding="utf-8")
+        .startswith("MIT License")
+    )
