@@ -77,23 +77,31 @@ def redact(text: str) -> tuple[str, int]:
 #   Unicode or punycode (``xn--p1ai``); the whole address is replaced.
 # * phone - FAILS CLOSED. Standalone REAL calendar dates (``YYYY-MM-DD``, year 19xx/20xx, validated with
 #   ``datetime.date``: ``2026-02-29`` and ``2026-04-31`` are not dates) are found first and act as DELIMITERS (kept as
-#   they are, never merged into a phone run). In the text between them, every digit run (optional leading ``+``/``(``;
-#   any whitespace except a line break, ``.``, ``(``, ``)`` and ASCII or Unicode hyphens and dashes U+2010-U+2015
-#   allowed between digits, so no-break spaces and en dashes join a number) holding 7 or MORE digits is masked. There
-#   is no upper bound and no exemption: a run that begins with a 4-6 digit ticket ID is masked whole
-#   (``5550 (199)``). A line break is never a separator: it ends a run. Runs under 7 digits (a standalone ticket ID
-#   such as ``0032``, "4 pm", 4-6 digit numbers) stay. A date shape that is not a calendar date (``2026-99-99``,
-#   ``2026-02-29``) is just digits and is masked as a run; a date glued to digits by a hyphen or more digits
-#   (``2026-12-018765550199``, ``876-555-2026-12-01``) is not a standalone date and is masked with its run.
+#   they are, never merged into a phone run), EXCEPT when a run of 1-6 digits touches the date through the run
+#   separators (``1990-12-12 34 56``: the date is then the head of a longer number and is masked with it; a clock time
+#   such as ``2026-12-01 10:30`` is not such a run). In the text between them, every digit run (optional leading
+#   ``+``/``(``; any whitespace except a line break, ``.``, ``(``, ``)`` and ASCII or Unicode hyphens and dashes
+#   U+2010-U+2015 allowed between digits, so no-break spaces and en dashes join a number) holding 7 or MORE digit
+#   units is masked. A unit is a digit or an English digit word (``zero`` ... ``nine``, whole word, any case).
+#   There is no upper bound and no exemption: a run that begins with a 4-6 digit ticket ID is masked whole
+#   (``5550 (199)``). Runs under 7 digits (a standalone ticket ID such as ``0032``, "4 pm", 4-6 digit numbers) stay.
+#   Two runs separated only by a line break, ``/``, ``,`` or ``_`` (``876/555/0142``, ``876 555<LF>0142``) are joined
+#   when neither is a complete number of 10+ digits on its own (each one is masked separately) and each holds at
+#   least two digits (a column of single digits or a list ``1, 2, 3, 4, 5, 6, 7`` is not a number). A date shape that is not a
+#   calendar date (``2026-99-99``, ``2026-02-29``) is just digits and is masked as a run; a date glued to digits by a
+#   hyphen or more digits (``2026-12-018765550199``, ``876-555-2026-12-01``) is not a standalone date and is masked
+#   with its run.
 #   Known false positives accepted (safe direction): any 7+ digit run, e.g. an IPv4 address ``192.168.100.200``,
-#   a 16-digit number, or a ticket ID directly followed by a phone number. Known under-redaction (documented): a
-#   number split across a line break or separated only by ``/``, ``,`` or ``_``.
+#   a 16-digit number, a ticket ID directly followed by a phone number, two 4-digit ticket IDs joined by a comma
+#   (``tickets 0032, 0033``), a date followed by another number (``2026-12-01 5 tickets``), a ``dd/mm/yyyy`` date, or
+#   seven English digit words in a row. Documented limits (not masked): ``oh`` for zero, ``double``/``triple``, other
+#   languages and homophones.
 #
 # Idempotent: the placeholders contain no digits or ``@``, so masking masked text changes nothing.
 
 _LOCAL = r"[\w!#$%&'*+/=?^`{|}~.-]+"
 _LABEL = r"\w(?:[\w-]*\w)?"
-_EMAIL = re.compile(rf"{_LOCAL}@{_LABEL}(?:\.{_LABEL})+")
+_EMAIL = re.compile(rf"{_LOCAL}@{_LABEL}(?:\.{_LABEL})*")  # the domain needs no dot: ``jo@localhost``
 CONTACT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (("email", _EMAIL),)
 # a standalone ISO date candidate: not glued to more digits (or to digits by a hyphen) on either side; the year is
 # 19xx/20xx and ``_real_date`` additionally requires a real calendar date
@@ -104,8 +112,17 @@ _DATE = re.compile(
 )
 _HSPACE = r"[^\S\r\n\v\f\x85\u2028\u2029]"  # any whitespace except a line break
 _SEP = rf"(?:{_HSPACE}|[.()\u2010-\u2015-])"  # plus ASCII and Unicode hyphens/dashes
-_RUN = re.compile(rf"[+(]{{0,2}}\d(?:{_SEP}*\d)*")
+# a digit unit: a digit or an English digit word (whole word, any case); ``one`` inside ``someone`` is not a unit
+_UNIT = re.compile(r"\d|(?<![^\W_])(?i:zero|one|two|three|four|five|six|seven|eight|nine)(?![^\W_])")
+_RUN = re.compile(rf"[+(]{{0,2}}(?:{_UNIT.pattern})(?:{_SEP}*(?:{_UNIT.pattern}))*")
+# the gap between two runs that joins them when it holds a line break, ``/``, ``,`` or ``_`` (see ``_mask_runs``)
+_GAP = re.compile(rf"(?:{_SEP}|[\s/,_])+")
+_GAP_BREAK = re.compile(r"[\s/,_]")
+# a digit run that touches a date through the run separators, on its right and on its left
+_TOUCH_RIGHT = re.compile(rf"{_SEP}*(\d(?:{_SEP}*\d)*)")
+_TOUCH_LEFT = re.compile(rf"(\d(?:{_SEP}*\d)*){_SEP}*$")
 PHONE_MIN_DIGITS = 7
+_WHOLE_NUMBER_UNITS = 10  # a run this long is a complete number by itself: it is never joined to its neighbour
 _PHONE = PLACEHOLDER.format(kind="phone")
 
 
@@ -118,32 +135,77 @@ def _real_date(match: re.Match[str]) -> bool:
 	return True
 
 
+def _joins_short_run(text: str, date: re.Match[str], lower: int, upper: int) -> bool:
+	"""True if a run of 1-6 digits touches ``date`` (through the run separators, within ``lower``..``upper``): the
+	date is then the head or tail of a longer number (``1990-12-12 34 56``) and is not a delimiter. A run that is a
+	7+ digit number on its own is masked by itself and leaves the date alone; a clock time (``10:30``) is no run."""
+	right = _TOUCH_RIGHT.match(text, date.end(), upper)
+	if right and 0 < len(re.findall(r"\d", right.group(1))) < PHONE_MIN_DIGITS:
+		if not re.match(r":\d", text[right.end(1) :]):
+			return True
+	left = _TOUCH_LEFT.search(text, lower, date.start())
+	if left and 0 < len(re.findall(r"\d", left.group(1))) < PHONE_MIN_DIGITS:
+		start = left.start(1)
+		if not (start >= 2 and text[start - 1] == ":" and text[start - 2].isdigit()):
+			return True
+	return False
+
+
 def _mask_runs(segment: str) -> tuple[str, int]:
-	"""Mask every digit run of 7+ digits in text that holds no date. No exemptions: fail closed."""
+	"""Mask every run of 7+ digit units in text that holds no date. No exemptions: fail closed.
+
+	Two runs apart by only a line break, ``/``, ``,`` or ``_`` (plus run separators) are one number when neither is
+	10+ units alone and each holds at least two (``876/555/0142``, ``876 555<LF>0142``)."""
+	groups: list[list[int]] = []  # [start, end, units]
+	for match in _RUN.finditer(segment):
+		units = len(_UNIT.findall(match.group(0)))
+		if groups:
+			last = groups[-1]
+			gap = segment[last[1] : match.start()]
+			if (
+				2 <= last[2] < _WHOLE_NUMBER_UNITS
+				and 2 <= units < _WHOLE_NUMBER_UNITS
+				and _GAP.fullmatch(gap)
+				and _GAP_BREAK.search(gap)
+			):
+				last[1:] = [match.end(), last[2] + units]
+				continue
+		groups.append([match.start(), match.end(), units])
+	out: list[str] = []
+	last_end = 0
 	count = 0
-
-	def sub(match: re.Match[str]) -> str:
-		nonlocal count
-		if len(re.findall(r"\d", match.group(0))) >= PHONE_MIN_DIGITS:
+	for start, end, units in groups:
+		if units >= PHONE_MIN_DIGITS:
+			out += [segment[last_end:start], _PHONE]
+			last_end = end
 			count += 1
-			return _PHONE
-		return match.group(0)
-
-	return _RUN.sub(sub, segment), count
+	out.append(segment[last_end:])
+	return "".join(out), count
 
 
 def redact_contact(text: str) -> tuple[str, int]:
 	"""Return ``(text with phone numbers and e-mail addresses masked, number of replacements)``.
 
-	E-mail addresses go first (whole address). Then real standalone ISO calendar dates are set aside as delimiters and
-	every digit run of 7+ digits between them is masked (no upper bound, no run crosses a line break)."""
+	E-mail addresses go first (whole address). Then real standalone ISO calendar dates (unless a short digit run touches
+	them) are set aside as delimiters and every run of 7+ digit units between them is masked (no upper bound)."""
 	total = 0
 	for kind, pattern in CONTACT_RULES:
 		text, count = pattern.subn(PLACEHOLDER.format(kind=kind), text)
 		total += count
 	out: list[str] = []
 	last = 0
-	for date in filter(_real_date, _DATE.finditer(text)):
+	dates = [date for date in _DATE.finditer(text) if _real_date(date)]
+	delimiters = [
+		date
+		for index, date in enumerate(dates)
+		if not _joins_short_run(
+			text,
+			date,
+			dates[index - 1].end() if index else 0,
+			dates[index + 1].start() if index + 1 < len(dates) else len(text),
+		)
+	]
+	for date in delimiters:
 		segment, count = _mask_runs(text[last : date.start()])
 		out += [segment, date.group(0)]
 		total += count

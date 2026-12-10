@@ -25,6 +25,7 @@ from frappe.utils import now_datetime
 
 from ai_call_center import boundary, call_redaction, journal, management
 from ai_call_center.patches.v0_1 import mask_proposal_reason_contacts as patch
+from ai_call_center.patches.v0_1 import mask_proposal_reason_residuals as residuals_patch
 from ai_call_center.tests.support import operations_for, unique
 from ai_call_center.tests.test_nod02c_management import PROPOSAL, TICKET, ManagementTestCase
 
@@ -609,6 +610,56 @@ class TestMaskPatch(ManagementTestCase):
 			),
 		)
 		self.assertEqual(json.loads(rows[0].details)["operation"], "replaced")
+
+	def test_the_residuals_patch_rescrubs_rows_the_old_masker_left_and_a_second_run_changes_nothing(self) -> None:
+		"""A row stored (and already scrubbed) under the old masker still holds the five residual shapes: the new
+		patch line masks it, recomputes hash and fingerprint, deletes nothing, and a second run writes nothing."""
+		self.requester_user = self.manager("requester").user
+		self.ticket_name = self.ticket()
+		stale_reason = (
+			"call 876/555/0142, 1990-12-12 34 56, jo@localhost, eight seven six five five five zero, HD Ticket 0032"
+		)
+		stale = self.legacy("expired", stale_reason, expires_in=-30)
+		clean = self.legacy("rejected", "Synthetic workload balancing re HD Ticket 0032", expires_in=-30)
+		live = self.legacy("proposed", "call 876/555/0142", expires_in=10)
+		count_before = frappe.db.count(PROPOSAL)
+
+		residuals_patch.execute()
+
+		row = frappe.db.get_value(PROPOSAL, stale.name, "*", as_dict=True)
+		self.assertEqual(row.reason, management.mask_reason(stale_reason))
+		for leaked in ("876/555", "34 56", "jo@localhost", "eight seven"):
+			self.assertNotIn(leaked, row.reason)
+		self.assertIn("HD Ticket 0032", row.reason)
+		self.assertEqual(row.action_hash, management._row_action_hash(row))
+		self.assertNotEqual(row.action_hash, stale.action_hash)
+		self.assertEqual(frappe.db.count(PROPOSAL), count_before)  # no row is deleted
+		# the fields the masker does not cover are untouched
+		self.assertEqual((row.action, row.target_name, row.args_json), ("request_callback", self.ticket_name, "{}"))
+		# the audit row is the existing patch's own (counts and names, no value)
+		rows = self.audit(stale.name)
+		self.assertEqual(len(rows), 1)
+		self.assertEqual(rows[0].result_code, "ok")
+		text = json.dumps(rows[0], default=str)
+		for leaked in ("876/555", "34 56", "jo@localhost", "eight seven"):
+			self.assertNotIn(leaked, text)
+		# rows with nothing to mask and open rows that can still be approved are not touched or audited
+		for untouched in (clean, live):
+			with self.subTest(untouched.name):
+				now = frappe.db.get_value(PROPOSAL, untouched.name, ["reason", "action_hash"], as_dict=True)
+				self.assertEqual((now.reason, now.action_hash), (untouched.reason, untouched.action_hash))
+				self.assertEqual(self.audit(untouched.name), [])
+
+		after_first = (
+			frappe.db.get_value(PROPOSAL, stale.name, ["reason", "action_hash"]),
+			len(self.audit(stale.name)),
+		)
+		residuals_patch.execute()
+		self.assertEqual(
+			(frappe.db.get_value(PROPOSAL, stale.name, ["reason", "action_hash"]), len(self.audit(stale.name))),
+			after_first,
+		)
+		self.assertEqual(frappe.db.count(PROPOSAL), count_before)
 
 	def test_remaining_reports_counts_only_and_writes_nothing(self) -> None:
 		"""``remaining()`` (Sol #4 / Opus #5): live and other rows that would still change, preserved mismatches."""
