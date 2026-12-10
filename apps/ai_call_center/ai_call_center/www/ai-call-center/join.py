@@ -32,9 +32,13 @@ def get_context(context):
 		raise Redirect
 
 	view = handoff.join_view(ticket) if TICKET_ID.match(ticket) else None
+	config = handoff.join_config()
+	csp = handoff.join_csp(config)
+	context.headers = {"Content-Security-Policy": csp}  # Frappe sends ``context.headers`` on the response
+	context.csp = csp  # and the template repeats it as a <meta>, so it holds even if headers are dropped
 	context.join_state = {
 		"view": view,
-		"config": handoff.join_config(),
+		"config": config,
 		"csrf_token": get_csrf_token(),
 		"ticket_id": ticket,
 	}

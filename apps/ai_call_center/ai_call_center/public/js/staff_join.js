@@ -145,7 +145,11 @@
     r.on(E.Disconnected, () => {
       if (room === r) {
         room = null;
-        $("audio-sink").replaceChildren();
+        try {
+          $("audio-sink").replaceChildren();
+        } catch {
+          // a missing sink must not stop the controls from resetting
+        }
         setCallControls(false);
         refreshParticipants();
       }
@@ -267,8 +271,11 @@
 
   $("leave").addEventListener("click", async () => {
     const r = room;
-    if (r) await r.disconnect();
-    await release();
+    try {
+      if (r) await r.disconnect();
+    } finally {
+      await release(); // the call is given back even if disconnect or the UI cleanup threw
+    }
     show("grant-state", "left the call");
   });
 

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="{{ csp }}">
 <title>Join AI call</title>
 <style>
   body { font: 15px/1.45 system-ui, sans-serif; max-width: 46rem; margin: 1.5rem auto; padding: 0 1rem; color: #1b1b1b; background: #fff; }
@@ -62,6 +63,8 @@
   <p>Leaving before the handoff completes returns the caller to the AI receptionist. The handoff completes only when the
     server records it; this page cannot see that record, so check the ticket in Helpdesk.</p>
 </fieldset>
+
+<div id="audio-sink" aria-hidden="true"></div>
 
 <script type="application/json" id="join-state">{{ join_state | tojson }}</script>
 <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js"

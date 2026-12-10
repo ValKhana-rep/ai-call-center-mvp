@@ -26,13 +26,13 @@ from __future__ import annotations
 import hashlib
 import secrets
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import frappe
 from frappe.model.document import Document
 from frappe.utils import add_to_date, get_datetime, get_url, now_datetime
 
-from ai_call_center import boundary, call_redaction, journal, sessions
+from ai_call_center import boundary, call_redaction, journal, nod_mcp, sessions
 from ai_call_center.api.ticket import CLOSED_CATEGORY
 from ai_call_center.boundary import Conflict, InProgress, NotFound, PolicyRefused, trusted_write
 
@@ -399,7 +399,7 @@ def notify_escalation(*, ticket: str, summary: str) -> list[str]:
 	"""Publish one ``acc_call_escalation`` notice per eligible staff user, when the browser handoff is
 	enabled in site config. Delivered only after the escalation commits (``after_commit``), so a rolled-back
 	escalation notifies nobody. Payload: ticket id, masked summary, join URL. Returns the recipients."""
-	if not frappe.conf.get(HANDOFF_ENABLED_CONF):
+	if not nod_mcp.flag_enabled(HANDOFF_ENABLED_CONF):
 		return []
 	recipients = escalation_recipients(ticket)
 	payload = {"ticket_id": ticket, "summary": masked_summary(summary), "join_url": join_url(ticket)}
@@ -417,6 +417,39 @@ def join_config() -> dict[str, str] | None:
 	if not endpoint.startswith(("http://", "https://")) or not livekit.startswith("wss://"):
 		return None
 	return {"endpoint": endpoint, "livekit_url": livekit}
+
+
+LIVEKIT_CLIENT_SRC = "https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js"
+
+
+def _origin(url: str) -> str:
+	parts = urlsplit(url)
+	return f"{parts.scheme}://{parts.netloc}"
+
+
+def join_csp(config: dict[str, str] | None) -> str:
+	"""Content-Security-Policy for the join page: this site, the one pinned LiveKit client script, and
+	connections only to this site, the worker endpoint and the LiveKit server (``wss://`` and its ``https://``
+	validate/signal twin). No plugins, no foreign base, no form posts. The inline JSON state block is data
+	(``type="application/json"``), not script, so ``script-src`` need not allow it."""
+	connect = ["'self'"]
+	if config:
+		livekit = _origin(config["livekit_url"])
+		connect += [_origin(config["endpoint"]), livekit, "https://" + livekit[len("wss://") :]]
+	return "; ".join(
+		[
+			"default-src 'none'",
+			f"script-src 'self' {LIVEKIT_CLIENT_SRC}",
+			"style-src 'self' 'unsafe-inline'",
+			"img-src 'self' data:",
+			"media-src 'self' blob:",
+			"worker-src 'self' blob:",
+			"connect-src " + " ".join(connect),
+			"object-src 'none'",
+			"base-uri 'self'",
+			"form-action 'none'",
+		]
+	)
 
 
 def join_view(ticket: str) -> dict[str, Any] | None:

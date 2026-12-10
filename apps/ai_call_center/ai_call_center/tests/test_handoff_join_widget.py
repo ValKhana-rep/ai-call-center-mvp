@@ -25,7 +25,7 @@ from unittest.mock import patch
 import frappe
 from frappe.utils import get_datetime
 
-from ai_call_center import handoff
+from ai_call_center import handoff, nod_mcp
 from ai_call_center.api import handoff as handoff_api
 from ai_call_center.tests.kb_tkt2_support import tool as raw_tool
 from ai_call_center.tests.support import http, start_http, unique
@@ -112,6 +112,33 @@ class EscalationNoticeTests(HandoffTestCase):
 		with patch.dict(frappe.conf, ENABLED), patch("frappe.publish_realtime") as callback:
 			self.escalate_with_summary(session, "a callback, not a transfer", "callback")
 		self.assertEqual(callback.call_count, 0)
+
+	def test_the_handoff_flag_is_parsed_strictly_and_fails_closed(self) -> None:
+		session = self.new_session()
+		for value in ("0", "false", "off", "", "no", 2, None, [], 0.5):
+			with (
+				patch.dict(frappe.conf, {handoff.HANDOFF_ENABLED_CONF: value}),
+				patch("frappe.publish_realtime") as publish,
+			):
+				self.escalate_with_summary(session, f"flag {value!r}", "warm_transfer")
+			self.assertEqual(publish.call_count, 0, f"{value!r} must not enable the notice")
+		for value in (True, 1, "1", "true", " TRUE "):
+			with patch.dict(frappe.conf, {handoff.HANDOFF_ENABLED_CONF: value}):
+				self.assertTrue(nod_mcp.flag_enabled(handoff.HANDOFF_ENABLED_CONF), repr(value))
+
+	def test_the_join_page_csp_allows_only_self_the_pinned_script_and_the_two_servers(self) -> None:
+		config = {"endpoint": "http://10.0.0.5:8081/room", "livekit_url": "wss://lk.example.test"}
+		csp = handoff.join_csp(config)
+		self.assertIn("default-src 'none'", csp)
+		self.assertIn(f"script-src 'self' {handoff.LIVEKIT_CLIENT_SRC}", csp)
+		self.assertIn(
+			"connect-src 'self' http://10.0.0.5:8081 wss://lk.example.test https://lk.example.test", csp
+		)
+		self.assertIn("object-src 'none'", csp)
+		self.assertIn("base-uri 'self'", csp)
+		self.assertNotIn("unsafe-eval", csp)
+		self.assertNotIn("*", csp)
+		self.assertIn("connect-src 'self'; object-src", handoff.join_csp(None))
 
 	def test_the_masked_summary_is_capped_and_redacted(self) -> None:
 		text = "reach me at +44 20 7946 0958 " + "x" * 300
