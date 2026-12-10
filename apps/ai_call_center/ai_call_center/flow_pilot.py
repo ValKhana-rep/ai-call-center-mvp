@@ -33,7 +33,11 @@ on every migrate:
 
 There is one agent and no agent-to-agent routing. Ask-only is not stored on the agent (Approval Mode is a Flow Session
 field). It is enforced at the gate by :mod:`ai_call_center.flow_pilot_policy`. The fixed tool set, the roles and the
-aggregate-only reports are enforced there too (C14).
+reports (the team queue and the two MIS reports) are enforced there too (C14).
+
+**Pilot: temporary restrictions** — ticket detail, propose action, customer and booking reads arrive in the Flow parity
+PR; Nod remains until replacement acceptance. This agent is not a Nod replacement yet, and reports-only is not the end
+state (owner directive 2026-12-10).
 """
 
 from __future__ import annotations
@@ -63,11 +67,17 @@ ASSISTANT_AGENT = "frappe/Flow"  # frappe.flow.assistant.ASSISTANT_AGENT_NAME: F
 AGENTS: dict[str, dict[str, str]] = {
 	flow_pilot_policy.MANAGEMENT_AGENT: {
 		"role": flow_pilot_policy.PILOT_AGENTS[flow_pilot_policy.MANAGEMENT_AGENT]["role"],
-		"description": "Pilot (Council D2): aggregate-only management assistant for operations management.",
+		"description": (
+			"Pilot (Council D2): management assistant for operations management. Pilot: temporary restrictions - "
+			"ticket detail, propose action, customer and booking reads arrive in the Flow parity PR; Nod remains "
+			"until replacement acceptance."
+		),
 		"instructions": (
-			"You answer aggregate questions for operations management using only the AI Operations KPIs and "
-			"AI Staffing Suggestion reports. Do not name, list or read individual tickets, contacts or customers. "
-			"Say when a question needs data these reports do not give."
+			"You answer questions for operations management using only three reports: AI Team Queue (the open "
+			"tickets of the requesting user's own teams), AI Operations KPIs and AI Staffing Suggestion. "
+			"Pilot: temporary restrictions. You cannot read ticket details, customer or booking records, and you "
+			"cannot propose, approve or execute actions; those arrive in a later release and Nod remains until "
+			"then. Say so when a question needs them."
 		),
 	},
 }

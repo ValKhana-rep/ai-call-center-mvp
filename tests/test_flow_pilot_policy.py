@@ -62,17 +62,29 @@ def test_no_pilot_target_is_approve_or_execute() -> None:
         assert EXECUTE not in spec["targets"]
 
 
-def test_the_pilot_agent_is_aggregate_only() -> None:
+def test_the_pilot_agent_reaches_every_report_that_is_reachable_today() -> None:
+    """Owner directive 2026-12-10: the team queue and the two MIS reports, all guarded by #45."""
     spec = policy.PILOT_AGENTS[AGENT]
     assert spec["targets"] == frozenset({policy.QUERY_REPORT})
-    assert spec["reports"] == frozenset({policy.OPERATIONS_KPIS, policy.STAFFING})
-    assert TEAM_QUEUE not in spec["reports"]
+    assert spec["reports"] == frozenset({TEAM_QUEUE, policy.OPERATIONS_KPIS, policy.STAFFING})
+    assert policy.TEAM_QUEUE == TEAM_QUEUE
 
 
-def test_the_policy_has_no_ticket_level_or_action_constants() -> None:
-    # The removed Supervisor agent's targets are gone, not just unused.
-    for name in ("SUPERVISOR_AGENT", "MIS_AGENT", "TICKET_DETAIL", "REQUEST_ACTION", "TEAM_QUEUE"):
+def test_the_policy_has_no_ticket_detail_or_action_constants() -> None:
+    # Ticket detail and propose arrive in the Flow parity PR: nothing is added for them here.
+    for name in ("SUPERVISOR_AGENT", "MIS_AGENT", "TICKET_DETAIL", "REQUEST_ACTION"):
         assert not hasattr(policy, name), name
+
+
+def test_the_policy_labels_the_pilot_restrictions_as_temporary() -> None:
+    doc = " ".join((policy.__doc__ or "").split())
+    assert "Pilot: temporary restrictions" in doc
+    assert (
+        "ticket detail, propose action, customer and booking reads arrive in the Flow parity PR"
+        in doc
+    )
+    assert "Nod remains until replacement acceptance" in doc
+    assert "NOT the target end state" in doc
 
 
 # --- Ask only (C14) -------------------------------------------------------------------------------
@@ -113,11 +125,27 @@ def test_the_agent_cannot_reach_ticket_detail_or_request_action() -> None:
         )
 
 
-def test_the_agent_cannot_run_the_ticket_level_team_queue() -> None:
-    queue = _report(TEAM_QUEUE, team="Billing")
-    assert policy.refusal(AGENT, "Ask", "run_report", queue) == "flow_pilot_report_not_allowed"
+def test_ask_passes_the_team_queue_through_both_report_paths() -> None:
+    queue = _report(TEAM_QUEUE, team="Billing", status_category="Open")
+    assert policy.refusal(AGENT, "Ask", "run_report", queue) is None
+    assert policy.refusal(AGENT, "Ask", "call_api", _call(policy.QUERY_REPORT, queue)) is None
+
+
+@pytest.mark.parametrize("mode", ["Auto", "Auto-approve", None])
+def test_the_team_queue_is_refused_outside_ask(mode: str | None) -> None:
+    queue = _report(TEAM_QUEUE)
+    assert policy.refusal(AGENT, mode, "run_report", queue) == "flow_pilot_ask_required"
     assert (
-        policy.refusal(AGENT, "Ask", "call_api", _call(policy.QUERY_REPORT, queue))
+        policy.refusal(AGENT, mode, "call_api", _call(policy.QUERY_REPORT, queue))
+        == "flow_pilot_ask_required"
+    )
+
+
+def test_a_report_outside_the_pilot_set_is_still_refused() -> None:
+    other = _report("AI Action Log")
+    assert policy.refusal(AGENT, "Ask", "run_report", other) == "flow_pilot_report_not_allowed"
+    assert (
+        policy.refusal(AGENT, "Ask", "call_api", _call(policy.QUERY_REPORT, other))
         == "flow_pilot_report_not_allowed"
     )
 

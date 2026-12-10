@@ -137,10 +137,30 @@ class TestPilotNamesAndConfigStatic(FrappeTestCase):
 
 	def test_the_policy_names_equal_the_acc_names(self) -> None:
 		self.assertEqual(flow_pilot_policy.QUERY_REPORT, nod_mcp.QUERY_REPORT)
+		self.assertEqual(flow_pilot_policy.TEAM_QUEUE, "AI Team Queue")
+		# The pilot reaches every ACC report #45 guards (nothing is added to the allowlist here), no more.
 		self.assertEqual(
-			{flow_pilot_policy.OPERATIONS_KPIS, flow_pilot_policy.STAFFING},
-			set(nod_mcp.REPORT_FILTERS) - {"AI Team Queue"},
+			{flow_pilot_policy.TEAM_QUEUE, flow_pilot_policy.OPERATIONS_KPIS, flow_pilot_policy.STAFFING},
+			set(nod_mcp.REPORT_FILTERS),
 		)
+		self.assertEqual(
+			flow_pilot_policy.PILOT_AGENTS[AGENT_TITLE]["reports"], frozenset(nod_mcp.REPORT_FILTERS)
+		)
+		self.assertEqual(flow_pilot_policy.PILOT_AGENTS[AGENT_TITLE]["targets"], flow_guard.FLOW_ACC_TARGETS)
+
+	def test_the_agent_config_labels_the_restrictions_as_temporary(self) -> None:
+		"""Owner directive 2026-12-10: reports-only is not the end state, and the agent says what is missing."""
+		spec = flow_pilot.AGENTS[AGENT_TITLE]
+		for text in (spec["description"], spec["instructions"]):
+			self.assertIn("Pilot: temporary restrictions", text)
+			self.assertIn("Nod remains until", text)
+		self.assertIn("AI Team Queue", spec["instructions"])
+		self.assertIn("ticket detail", spec["description"])
+		self.assertIn("propose action", spec["description"])
+		self.assertIn("customer and booking reads arrive in the Flow parity PR", spec["description"])
+		for text in (spec["description"], spec["instructions"]):
+			self.assertNotIn("aggregate-only", text)
+			self.assertNotIn("reports-only", text)
 
 	def test_there_is_exactly_one_pilot_agent_and_the_installer_and_policy_agree(self) -> None:
 		self.assertEqual(set(flow_pilot.AGENTS), set(flow_pilot_policy.PILOT_AGENTS))
@@ -284,12 +304,68 @@ class TestPilotGateWiring(_Audited):
 			self.assertEqual(str(raised.exception), "flow_target_not_allowed", method)
 			self.assert_refused("flow_target_not_allowed", world)
 
-	def test_the_gate_refuses_the_ticket_level_queue_report_through_the_pilot_policy(self) -> None:
+	def test_the_gate_lets_the_team_queue_through_in_ask_on_both_report_paths(self) -> None:
+		"""The team queue is reachable today through #45's guarded paths, so the pilot has it (owner directive 2026-12-10)."""
+		filters = {"team": "Billing", "status_category": "Open"}
+		queue_call = {
+			"method": nod_mcp.QUERY_REPORT,
+			"args": {"report_name": "AI Team Queue", "filters": filters},
+		}
+		for tool, args in (
+			("call_api", queue_call),
+			("run_report", {"report_name": "AI Team Queue", "filters": filters, "limit": 50}),
+		):
+			with self.subTest(tool=tool), _pilot_world() as world:
+				_callback(args, tool=tool)  # no refusal
+				self.assertEqual(frappe.local.flow_report_read["report"], "AI Team Queue")
+			world.audit.assert_not_called()
+
+	def test_the_team_queue_is_refused_for_the_pilot_outside_ask_or_while_held_or_off(self) -> None:
+		"""The same gates as every report: Ask only, the masking hook (#55), the flag and the pinned route."""
 		queue = {"method": nod_mcp.QUERY_REPORT, "args": {"report_name": "AI Team Queue"}}
-		with _pilot_world() as world, self.assertRaises(flow_guard.FlowToolRefused) as raised:
+		cases = {
+			"flow_pilot_ask_required": {"approval_mode": "Auto"},
+			"masking_unavailable": {"masking": False},
+			"flow_pilot_disabled": {"flag": False},
+			"flow_pilot_no_provider": {"key": False},
+			"flow_pilot_endpoint_not_pinned": {"facts": {**GOOD_FACTS, "has_api_key": True}},
+		}
+		for reason, world_args in cases.items():
+			with (
+				self.subTest(reason=reason),
+				_pilot_world(**world_args) as world,
+				self.assertRaises(flow_guard.FlowToolRefused) as raised,
+			):
+				_callback(queue)
+			self.assertEqual(str(raised.exception), reason)
+			self.assert_refused(reason, world)
+
+	def test_the_team_queue_is_refused_for_a_session_that_is_not_an_admitted_pilot(self) -> None:
+		"""Another agent, or an owner without the pilot role: refused by admission, before any pilot check or model read."""
+		queue = {"method": nod_mcp.QUERY_REPORT, "args": {"report_name": "AI Team Queue"}}
+		with (
+			_pilot_world(agent="Some Other Agent") as world,
+			self.assertRaises(flow_guard.FlowToolRefused) as raised,
+		):
 			_callback(queue)
-		self.assertEqual(str(raised.exception), "flow_pilot_report_not_allowed")
-		self.assert_refused("flow_pilot_report_not_allowed", world)
+		self.assertEqual(str(raised.exception), "flow_session_not_admitted")
+		self.assertEqual(world.lookups, [])
+		with (
+			_pilot_world() as world,
+			patch.object(frappe, "get_roles", return_value=["AI Team Supervisor"]),
+			self.assertRaises(flow_guard.FlowToolRefused) as raised,
+		):
+			_callback(queue)
+		self.assertEqual(str(raised.exception), "flow_session_not_admitted")
+		self.assertEqual(world.lookups, [])
+
+	def test_the_team_queue_filters_stay_the_nod_ones(self) -> None:
+		"""The guard's report and filter allowlist is unchanged: a filter outside it is refused for the pilot too."""
+		bad = {"report_name": "AI Team Queue", "filters": {"raised_by": "x"}}
+		with _pilot_world() as world, self.assertRaises(flow_guard.FlowToolRefused) as raised:
+			_callback({"method": nod_mcp.QUERY_REPORT, "args": bad})
+		self.assertEqual(str(raised.exception), "report_filter_not_allowed")
+		self.assert_refused("report_filter_not_allowed", world)
 
 	def test_the_gate_lets_an_aggregate_report_through_in_ask(self) -> None:
 		with _pilot_world() as world:

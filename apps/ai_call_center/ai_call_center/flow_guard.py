@@ -115,7 +115,8 @@ ACC_ROLES = frozenset(
 # The one method a Flow ``call_api`` may reach: the ACC report runner. The earlier targets ``ticket_detail`` and
 # ``request_action`` are removed (PR #45 review R1): Flow's ``call_api`` runs a covered ACC method inside the callback
 # request, where the boundary has no authorized request for it (``boundary._authorized_request`` refuses it with
-# ``route_not_authorized``), so they could never run. The Flow assistant is reports-only. execute_action is a TARGET for
+# ``route_not_authorized``), so they could never run. Until a Flow transport exists (the Flow parity PR) the Flow assistant
+# reaches reports only: a temporary restriction, not the end state (owner directive 2026-12-10). execute_action is a TARGET for
 # MCP only, and approve_action is not a target at all: neither is reachable from Flow, with the execute policy on or off.
 FLOW_ACC_TARGETS = frozenset({nod_mcp.QUERY_REPORT})
 FLOW_ACC_REPORT_TOOL = "run_report"
@@ -726,7 +727,7 @@ def _pilot_refusal(session_id: Any, agent: Any, tool: Any, args: Any) -> str | N
 	"""Council D2 pilot (``flow_pilot``, ``flow_pilot_policy``), on top of the ACC allowlist: for a session of the pilot
 	agent only (None for any other agent, with no lookup): the pilot is on, its key and the masking hook exist and the
 	model route is the pinned OpenRouter one (:func:`ai_call_center.flow_pilot.run_refusal`), and then C14: Ask only, fixed
-	targets, aggregate-only reports (:func:`flow_pilot_policy.refusal`)."""
+	targets, the pilot's report set (:func:`flow_pilot_policy.refusal`)."""
 	if not _is_pilot_agent(agent):
 		return None
 	from ai_call_center import flow_pilot
@@ -823,7 +824,7 @@ def gate() -> None:
 		reason = execution_refusal(agent, str(tool))
 	if reason is None:
 		# Council D2 pilot (flow_pilot, flow_pilot_policy): the pilot is on and unheld, its model route is pinned to
-		# OpenRouter, and the call is Ask-only, fixed targets, aggregate reports. A no-op for any other agent.
+		# OpenRouter, and the call is Ask-only, fixed targets, the pilot's reports. A no-op for any other agent.
 		reason = _pilot_refusal(session_id, agent, tool, args)
 	if reason is None and flow_masking_hook() is None:
 		# Every call that reaches this point serves an ACC report (``run_report`` or ``call_api`` to the report runner),
