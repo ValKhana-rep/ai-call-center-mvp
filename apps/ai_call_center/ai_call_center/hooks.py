@@ -331,6 +331,13 @@ doc_events = {
 	# such an agent is refused at its start for an ACC principal. Only ONE "Flow Agent" and ONE "Flow Session" key here.
 	"Flow Agent": {"validate": "ai_call_center.flow_guard.validate_flow_agent"},
 	"Flow Session": {"before_insert": "ai_call_center.flow_guard.admit_flow_session"},
+	# Round 4 (docs/12 §2.7): knowledge ingestion sends source content to the embedding provider with no session, so a
+	# knowledge source and an embedding model are default-denied (the allowed sets are empty). Only ONE key per DocType.
+	"Flow Knowledge Source": {
+		"before_insert": "ai_call_center.flow_guard.refuse_flow_knowledge_source",
+		"before_validate": "ai_call_center.flow_guard.refuse_flow_knowledge_source",
+	},
+	"Flow Knowledge Settings": {"before_validate": "ai_call_center.flow_guard.refuse_flow_embedding_model"},
 	"User": {
 		# F-EVT (S2): a role change that makes the user booking-blind purges its booking-record shares (never raises).
 		"on_update": [

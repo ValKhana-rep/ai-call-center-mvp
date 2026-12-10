@@ -1333,6 +1333,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 					"flow_agents_outside_allowed_set",
 					"flow_user_holders_without_pilot_role",
 					"flow_model_configuration",
+					"flow_models_outside_approved_set",
 					"flow_knowledge_sources",
 					"flow_tools_shadowing_builtins",
 				},
@@ -1378,6 +1379,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				"_unapproved_model_configuration",
 				return_value=["Flow Settings.small_model: helper"],
 			),
+			patch.object(flow_guard, "_models_outside_approved_set", return_value=["Spare Model"]),
 			patch.object(frappe, "log_error") as log_error,
 		):
 			findings = flow_guard.assert_flow_controls()
@@ -1394,6 +1396,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				"flow_agents_outside_allowed_set": ["Assistant"],
 				"flow_user_holders_without_pilot_role": ["b@example.test"],
 				"flow_model_configuration": ["Flow Settings.small_model: helper"],
+				"flow_models_outside_approved_set": ["Spare Model"],
 				"flow_knowledge_sources": ["KS-1", "KS-2"],
 				"flow_tools_shadowing_builtins": ["run_report"],
 			},
@@ -1411,6 +1414,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 		self.assertIn("flow_agents_outside_allowed_set: Assistant", message)
 		self.assertIn("flow_user_holders_without_pilot_role: b@example.test", message)
 		self.assertIn("flow_model_configuration: Flow Settings.small_model: helper", message)
+		self.assertIn("flow_models_outside_approved_set: Spare Model", message)
 		self.assertIn("flow_knowledge_sources: KS-1, KS-2", message)
 
 	def test_the_site_check_logs_nothing_when_flow_is_present_and_clean(self) -> None:
@@ -2013,37 +2017,117 @@ class TestAdmissionFindings(_Audited):
 		with patch.object(frappe, "get_all", return_value=[]):
 			self.assertEqual(flow_guard._flow_user_holders_without_pilot_role(), [])
 
-	def test_the_helper_and_embedding_models_are_flagged_unless_empty_or_approved(self) -> None:
-		values: dict[str, str | None] = {"small_model": "helper-model", "embedding_model": "embed-model"}
+	def test_the_helper_and_embedding_models_are_compared_by_provider_model_id_not_by_document_name(
+		self,
+	) -> None:
+		"""Both settings fields link to a Flow Model DOCUMENT, named by its title; the approved set holds provider model ids
+		(PR #45 review R3, Sol 3)."""
+		values: dict[str, str | None] = {"small_model": "Helper Title", "embedding_model": "embed-model"}
+		model_ids = {"Helper Title": "openrouter/helper", "embed-model": "openrouter/embed"}
 		seen: list[tuple[str, str]] = []
 
 		def get_single_value(doctype: str, field: str) -> str | None:
 			seen.append((doctype, field))
 			return values[field]
 
-		with patch.object(frappe.db, "get_single_value", side_effect=get_single_value):
+		def get_value(doctype: str, name: str, field: str) -> str | None:
+			self.assertEqual((doctype, field), ("Flow Model", "model_id"))
+			return model_ids.get(name)
+
+		both = [
+			"Flow Knowledge Settings.embedding_model: embed-model",
+			"Flow Settings.small_model: Helper Title",
+		]
+		with (
+			patch.object(frappe.db, "get_single_value", side_effect=get_single_value),
+			patch.object(frappe.db, "get_value", side_effect=get_value),
+		):
 			self.assertEqual(
-				flow_guard._unapproved_model_configuration(),
-				[
-					"Flow Knowledge Settings.embedding_model: embed-model",
-					"Flow Settings.small_model: helper-model",
-				],
-			)
+				flow_guard._unapproved_model_configuration(), both
+			)  # nothing approved: both flagged
 			values["small_model"] = None
-			self.assertEqual(
-				flow_guard._unapproved_model_configuration(),
-				["Flow Knowledge Settings.embedding_model: embed-model"],
-			)
-			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"embed-model"})):
+			self.assertEqual(flow_guard._unapproved_model_configuration(), both[:1])  # empty is fine
+			values["small_model"] = "Helper Title"
+			# A document NAME equal to an approved id clears nothing: the id on the document decides.
+			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"embed-model", "Helper Title"})):
+				self.assertEqual(flow_guard._unapproved_model_configuration(), both)
+			# The approved id on a differently titled document clears it.
+			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed"})):
+				self.assertEqual(flow_guard._unapproved_model_configuration(), both[1:])
+			with patch.object(
+				flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed", "openrouter/helper"})
+			):
 				self.assertEqual(flow_guard._unapproved_model_configuration(), [])
+			# A model document that is gone, or has no id, is never approved.
+			model_ids.clear()
+			with patch.object(
+				flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed", "openrouter/helper"})
+			):
+				self.assertEqual(flow_guard._unapproved_model_configuration(), both)
 		self.assertIn(("Flow Settings", "small_model"), seen)
 		self.assertIn(("Flow Knowledge Settings", "embedding_model"), seen)
+
+	def test_enabled_flow_models_outside_the_approved_set_are_listed_by_provider_model_id(self) -> None:
+		seen: dict[str, Any] = {}
+		rows = [
+			frappe._dict(name="Zeta", model_id="openrouter/zeta"),
+			frappe._dict(name="Approved Title", model_id="openrouter/approved"),
+			frappe._dict(
+				name="openrouter/approved", model_id="openrouter/other"
+			),  # name equals an approved id
+			frappe._dict(name="No Id", model_id=None),
+			frappe._dict(name="Alpha", model_id="openai/alpha"),
+		]
+
+		def get_all(
+			doctype: str, filters: dict[str, Any] | None = None, fields: list[str] | None = None, **_: Any
+		):
+			seen["args"] = (doctype, filters, fields)
+			return rows
+
+		with (
+			patch.object(frappe, "get_all", side_effect=get_all),
+			patch.object(frappe, "delete_doc") as delete_doc,
+			patch.object(frappe.db, "set_value") as set_value,
+		):
+			self.assertEqual(
+				flow_guard._models_outside_approved_set(),
+				["Alpha", "Approved Title", "No Id", "Zeta", "openrouter/approved"],
+			)
+			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/approved"})):
+				self.assertEqual(
+					flow_guard._models_outside_approved_set(),
+					["Alpha", "No Id", "Zeta", "openrouter/approved"],
+				)
+		self.assertEqual(seen["args"], ("Flow Model", {"enabled": 1}, ["name", "model_id"]))
+		delete_doc.assert_not_called()
+		set_value.assert_not_called()
+
+	def test_a_trigger_session_is_listed_even_for_the_pilot_owner_on_an_allowed_agent(self) -> None:
+		"""The hook and the gate refuse a Trigger session before admission, so the finding must not clear it (Sol 4)."""
+		pilot_allowed(self)
+		rows = [
+			frappe._dict(owner=OWNER, agent=AGENT, source="Manual"),  # admitted
+			frappe._dict(owner=OWNER, agent=AGENT, source="Trigger"),  # same owner and agent: still refused
+			frappe._dict(owner="other@example.test", agent="Assistant", source="Trigger"),
+		]
+		with (
+			patch.object(frappe, "get_all", return_value=rows) as get_all,
+			patch.object(frappe, "get_roles", return_value=[MANAGER]),
+			patch.object(flow_guard, "_agent_violations", return_value=[]),
+		):
+			found = flow_guard._sessions_not_admitted()
+		self.assertEqual(
+			found, [f"{OWNER} on {AGENT} (Trigger)", "other@example.test on Assistant (Trigger)"]
+		)
+		self.assertIn("source", get_all.call_args.kwargs["fields"])
 
 	def test_the_findings_never_delete_or_change_anything(self) -> None:
 		with (
 			patch.object(frappe.db, "exists", return_value=True),
 			patch.object(frappe, "get_all", return_value=[]),
 			patch.object(frappe.db, "get_single_value", return_value="helper-model"),
+			patch.object(frappe.db, "get_value", return_value=None),
 			patch.object(frappe, "log_error") as log_error,
 			patch.object(frappe, "delete_doc") as delete_doc,
 			patch.object(frappe.db, "set_value") as set_value,
@@ -2061,6 +2145,286 @@ class TestAdmissionFindings(_Audited):
 		delete_doc.assert_not_called()
 		set_value.assert_not_called()
 		delete.assert_not_called()
+
+
+class TestAdmissionOfTurnsOnExistingSessions(_Audited):
+	"""PR #45 review R3 (Sol 1 / Opus R3-1): ``frappe.flow.api.api.run``, ``resume``, ``screen_result`` and ``compact``
+	send content to the daemon, and so to the provider, for a session that already exists, with no callback and no insert.
+	``gate()`` (the ``before_request`` hook) refuses them for a session that would not pass admission today."""
+
+	TURN_METHODS = ("run", "resume", "screen_result", "compact")
+	NOT_ADMITTED = "flow_session_not_admitted"
+	CALLER = OWNER
+
+	def setUp(self) -> None:
+		super().setUp()
+		self.session: tuple[str, str | None, str | None] | None = (OWNER, "Manual", AGENT)
+		self.lookups: list[str] = []
+
+		def lookup(session_id: str) -> tuple[str, str | None, str | None] | None:
+			self.lookups.append(session_id)
+			return self.session
+
+		session = patch.object(flow_guard, "_session", side_effect=lookup)
+		session.start()
+		self.addCleanup(session.stop)
+		self.roles: dict[str, list[str]] = {OWNER: [MANAGER], "shared@example.test": ["System Manager"]}
+		roles = patch.object(frappe, "get_roles", side_effect=lambda user: self.roles.get(user, []))
+		roles.start()
+		self.addCleanup(roles.stop)
+		self.violations: list[str] = []
+		violations = patch.object(flow_guard, "_agent_violations", side_effect=lambda agent: self.violations)
+		violations.start()
+		self.addCleanup(violations.stop)
+
+	@contextmanager
+	def as_caller(self, user: str) -> Iterator[None]:
+		with patch.dict(frappe.local.session, {"user": user}):
+			yield
+
+	def turn(
+		self,
+		method: str = "run",
+		session: Any = "FS-OLD",
+		caller: str | None = None,
+		path: str | None = None,
+		form: dict[str, Any] | None = None,
+	) -> None:
+		with (
+			self.as_caller(caller or self.CALLER),
+			request_at(
+				path or f"/api/method/frappe.flow.api.api.{method}",
+				form if form is not None else {"session": session},
+			),
+		):
+			flow_guard.gate()
+
+	def assert_refused(self, reason: str = NOT_ADMITTED, **turn: Any) -> None:
+		self.log_action.reset_mock()
+		with self.assertRaises(flow_guard.FlowSessionRefused) as caught:
+			self.turn(**turn)
+		self.assertEqual(caught.exception.reason, reason)
+		kwargs = self.log_action.call_args.kwargs
+		self.assertEqual(kwargs["action"], "flow.session_refused")
+		self.assertEqual(kwargs["actor"], turn.get("caller") or self.CALLER)
+		self.assertEqual(kwargs["outcome"], "denied")
+		self.assertEqual(kwargs["details"]["refusal"], reason)
+		self.assertEqual(kwargs["details"]["method"], turn.get("method", "run"))
+		self.assertNotIn("FS-OLD", str(kwargs))
+
+	def test_the_turn_methods_are_exactly_the_four_that_send_content_to_the_daemon(self) -> None:
+		self.assertEqual(flow_guard.FLOW_TURN_METHODS, frozenset(self.TURN_METHODS))
+		self.assertEqual(flow_guard.FLOW_API_MODULE, "frappe.flow.api.api")
+
+	def test_every_turn_method_is_refused_while_the_allowed_set_is_empty(self) -> None:
+		"""A pre-existing session of the pilot manager, with nothing in the allowed set: typed text, attachments, memory,
+		an approval answer, a browser screen and a compaction all stop before Flow runs them."""
+		for method in self.TURN_METHODS:
+			with self.subTest(method=method):
+				self.assert_refused(method=method)
+
+	def test_a_system_manager_session_is_refused_even_on_an_allowed_agent(self) -> None:
+		pilot_allowed(self)
+		self.session = ("shared@example.test", "Manual", AGENT)
+		for method in self.TURN_METHODS:
+			with self.subTest(method=method):
+				self.assert_refused(method=method, caller="shared@example.test")
+
+	def test_a_session_on_a_non_allowed_agent_is_refused(self) -> None:
+		pilot_allowed(self)
+		self.session = (OWNER, "Manual", "Assistant")
+		self.assert_refused()
+
+	def test_a_session_whose_agent_now_enables_a_daemon_tool_is_refused_with_a_count_only(self) -> None:
+		pilot_allowed(self)
+		self.violations = ["frappe/web_fetch", "(sub-agents)"]
+		self.assert_refused("flow_agent_scope_refused")
+		self.assertEqual(self.log_action.call_args.kwargs["details"]["count"], 2)
+		self.assertNotIn("web_fetch", str(self.log_action.call_args.kwargs))
+
+	def test_a_trigger_session_is_refused_even_for_the_pilot_on_an_allowed_agent(self) -> None:
+		pilot_allowed(self)
+		self.session = (OWNER, "Trigger", AGENT)
+		self.assert_refused("flow_trigger_refused")
+
+	def test_the_caller_must_be_admitted_too_so_a_shared_session_cannot_be_typed_into_by_a_non_pilot(
+		self,
+	) -> None:
+		pilot_allowed(self)
+		self.assert_refused(
+			caller="shared@example.test"
+		)  # the owner is the pilot; the caller is a System Manager
+		self.assert_refused(caller="Administrator")  # never admitted, whatever its roles
+
+	def test_the_pilot_on_the_pilot_agent_is_served(self) -> None:
+		pilot_allowed(self)
+		for method in self.TURN_METHODS:
+			with self.subTest(method=method):
+				self.turn(method=method)
+		self.log_action.assert_not_called()
+
+	def test_every_route_that_dispatches_a_turn_method_is_checked(self) -> None:
+		"""The v1, v2 and legacy ``cmd`` forms, trailing path segments, and MCP ``call_method`` (whose arguments are in the
+		call, not in the request's own form)."""
+		run = "frappe.flow.api.api.run"
+		for kwargs in (
+			{"path": f"/api/v1/method/{run}"},
+			{"path": f"/api/v2/method/{run}"},
+			{"path": f"/api/method/{run}/anything"},
+			{"path": "/api/method/frappe.auth.get_logged_user", "form": {"cmd": run, "session": "FS-OLD"}},
+			{
+				"path": "/api/v2/mcp",
+				"form": {
+					"method": "tools/call",
+					"params": {
+						"name": "call_method",
+						"arguments": {"method": run, "args": {"session": "FS-OLD"}},
+					},
+				},
+			},
+		):
+			with self.subTest(**{"route": kwargs["path"]}):
+				self.assert_refused(**kwargs)
+
+	def test_a_function_that_resolves_to_a_turn_method_under_another_flow_name_is_checked(self) -> None:
+		def run() -> None:
+			return None
+
+		run.__module__ = flow_guard.FLOW_API_MODULE
+		with patch.object(frappe, "get_attr", return_value=run):
+			self.assert_refused(path="/api/method/frappe.flow.alias.run")
+
+	def test_the_session_name_is_read_the_way_flow_reads_it(self) -> None:
+		self.assert_refused(session="  FS-OLD  ")
+		self.assertEqual(self.lookups[-1], "FS-OLD")
+
+	def test_other_flow_methods_and_other_requests_are_left_alone(self) -> None:
+		for path in (
+			"/api/method/frappe.flow.api.api.abort",
+			"/api/method/frappe.flow.api.api.session",
+			"/api/method/frappe.flow.api.api.set_title",
+			"/api/method/frappe.flow.api.api.entries",
+			"/api/method/frappe.flow.api.api.run_extra",
+			"/api/method/frappe.flow.api.apix.run",
+			"/api/method/frappe.auth.get_logged_user",
+			"/api/resource/HD Ticket",
+		):
+			with self.subTest(path=path):
+				self.turn(path=path)
+		self.assertEqual(self.lookups, [])
+		self.log_action.assert_not_called()
+
+	def test_what_flow_refuses_itself_is_left_to_flow_without_a_lookup(self) -> None:
+		for session in ("", "   ", None, ["FS-OLD"], {"x": 1}, 7):
+			with self.subTest(session=session):
+				self.turn(session=session)
+		self.turn(form={})
+		self.assertEqual(self.lookups, [])
+		self.session = None  # an unknown session: Flow answers "not found"
+		self.turn()
+		self.log_action.assert_not_called()
+
+	def test_a_guest_call_is_left_to_frappes_own_whitelist_check_and_writes_no_audit_row(self) -> None:
+		self.turn(caller="Guest")
+		self.assertEqual(self.lookups, [])
+		self.log_action.assert_not_called()
+
+	def test_the_callback_gate_still_runs_after_the_turn_check(self) -> None:
+		"""A harness callback is not a turn: the existing callback backstop answers it, with its own audit action."""
+		form = {"callback_type": "tool", "session_id": "FS-OLD", "tool": "run_report", "args": {}}
+		self.log_action.reset_mock()
+		with self.assertRaises(flow_guard.FlowToolRefused) as caught, flow_origin(form):
+			flow_guard.gate()
+		self.assertEqual(caught.exception.reason, self.NOT_ADMITTED)
+		self.assertEqual(self.log_action.call_args.kwargs["action"], "flow.tool_refused")
+
+
+class TestKnowledgeIngestionIsDefaultDenied(_Audited):
+	"""PR #45 review R3 (Sol 2): knowledge ingestion sends source content to the embedding provider with no session, so
+	admission cannot see it. A knowledge source and an embedding model are refused unless explicitly allowed (both
+	allowed sets are empty)."""
+
+	def test_nothing_is_allowed_by_default(self) -> None:
+		"""Nothing is patched here."""
+		self.assertEqual(flow_guard.FLOW_ALLOWED_KNOWLEDGE_SOURCE_TYPES, frozenset())
+		self.assertEqual(flow_guard.FLOW_APPROVED_MODELS, frozenset())
+
+	def test_the_hooks_are_registered_before_flows_own_validation(self) -> None:
+		from ai_call_center import hooks
+
+		source = hooks.doc_events["Flow Knowledge Source"]
+		self.assertEqual(source["before_insert"], "ai_call_center.flow_guard.refuse_flow_knowledge_source")
+		self.assertEqual(source["before_validate"], "ai_call_center.flow_guard.refuse_flow_knowledge_source")
+		self.assertEqual(
+			hooks.doc_events["Flow Knowledge Settings"],
+			{"before_validate": "ai_call_center.flow_guard.refuse_flow_embedding_model"},
+		)
+
+	def test_a_knowledge_source_of_every_type_is_refused_and_audited_without_its_content(self) -> None:
+		for source_type in ("Text", "File", "URL", "DocType", "", None, 7):
+			with self.subTest(source_type=source_type):
+				self.log_action.reset_mock()
+				doc = frappe._dict(
+					source_type=source_type,
+					title="Customer list",
+					content="Jane Doe +1 555 0100 jane@example.test",
+					url="https://example.test/secret",
+				)
+				with self.assertRaises(flow_guard.FlowKnowledgeRefused) as caught:
+					flow_guard.refuse_flow_knowledge_source(doc, "before_insert")
+				self.assertEqual(caught.exception.reason, "flow_knowledge_source_refused")
+				kwargs = self.log_action.call_args.kwargs
+				self.assertEqual(kwargs["action"], "flow.knowledge_refused")
+				self.assertEqual(kwargs["outcome"], "denied")
+				self.assertEqual(
+					kwargs["details"],
+					{"refusal": "flow_knowledge_source_refused", "doctype": "Flow Knowledge Source"},
+				)
+				for leaked in ("Jane", "555", "jane@", "example.test", "Customer list"):
+					self.assertNotIn(leaked, str(kwargs))
+
+	def test_a_source_type_in_the_allowed_set_is_not_refused(self) -> None:
+		with patch.object(flow_guard, "FLOW_ALLOWED_KNOWLEDGE_SOURCE_TYPES", frozenset({"Text"})):
+			flow_guard.refuse_flow_knowledge_source(frappe._dict(source_type="Text"), "before_validate")
+			self.log_action.assert_not_called()
+			with self.assertRaises(flow_guard.FlowKnowledgeRefused):
+				flow_guard.refuse_flow_knowledge_source(frappe._dict(source_type="URL"), "before_validate")
+
+	def test_an_embedding_model_is_refused_unless_its_provider_model_id_is_approved(self) -> None:
+		with patch.object(frappe.db, "get_value", return_value="openrouter/embed"):
+			with self.assertRaises(flow_guard.FlowKnowledgeRefused) as caught:
+				flow_guard.refuse_flow_embedding_model(frappe._dict(embedding_model="Embed Title"))
+			self.assertEqual(caught.exception.reason, "flow_embedding_model_refused")
+			kwargs = self.log_action.call_args.kwargs
+			self.assertEqual(kwargs["action"], "flow.knowledge_refused")
+			self.assertEqual(
+				kwargs["details"],
+				{"refusal": "flow_embedding_model_refused", "doctype": "Flow Knowledge Settings"},
+			)
+			self.assertNotIn("Embed Title", str(kwargs))
+			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed"})):
+				self.log_action.reset_mock()
+				flow_guard.refuse_flow_embedding_model(frappe._dict(embedding_model="Embed Title"))
+				self.log_action.assert_not_called()
+			# A document NAME equal to an approved id does not count: the id on the document decides.
+			with patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"Embed Title"})):
+				with self.assertRaises(flow_guard.FlowKnowledgeRefused):
+					flow_guard.refuse_flow_embedding_model(frappe._dict(embedding_model="Embed Title"))
+
+	def test_a_model_document_that_is_gone_is_never_approved(self) -> None:
+		with (
+			patch.object(frappe.db, "get_value", return_value=None),
+			patch.object(flow_guard, "FLOW_APPROVED_MODELS", frozenset({"openrouter/embed"})),
+			self.assertRaises(flow_guard.FlowKnowledgeRefused),
+		):
+			flow_guard.refuse_flow_embedding_model(frappe._dict(embedding_model="Gone"))
+
+	def test_leaving_the_embedding_model_empty_or_clearing_it_is_always_allowed(self) -> None:
+		for value in (None, "", MISSING):
+			with self.subTest(value=value):
+				doc = frappe._dict() if value is MISSING else frappe._dict(embedding_model=value)
+				flow_guard.refuse_flow_embedding_model(doc)
+		self.log_action.assert_not_called()
 
 
 class TestMaskingHookContract(BoundaryTestCase):

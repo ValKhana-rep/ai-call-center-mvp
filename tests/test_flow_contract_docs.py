@@ -205,7 +205,7 @@ def test_the_contract_states_the_residuals_and_the_cutover_runbook_needs_owner_a
     for step in (
         "Disable the built-in Assistant",
         "Remove the `Flow User` role from every account except the named pilot accounts",
-        "delete those sessions",
+        "delete **every** Flow Session that pre-dates the guard",
         "`Flow Settings.small_model`",
         "`Flow Knowledge Settings.embedding_model`",
         "`Flow Knowledge Source`",
@@ -216,7 +216,75 @@ def test_the_contract_states_the_residuals_and_the_cutover_runbook_needs_owner_a
         "flow_agents_outside_allowed_set",
         "flow_user_holders_without_pilot_role",
         "flow_model_configuration",
+        "flow_models_outside_approved_set",
         "flow_knowledge_sources",
     ):
         assert f"`{finding}`" in section
         assert f'"{finding}"' in GUARD.read_text(encoding="utf-8")
+
+
+def test_the_turn_methods_and_the_knowledge_defaults_are_pinned_in_code() -> None:
+    """Round 4: the four Flow API turn methods are pinned, and no knowledge source is allowed."""
+    assert _guard_set("FLOW_TURN_METHODS") == frozenset(
+        {"run", "resume", "screen_result", "compact"}
+    )
+    assert _guard_set("FLOW_ALLOWED_KNOWLEDGE_SOURCE_TYPES") == frozenset()
+    assert _guard_constant("FLOW_API_MODULE") == "frappe.flow.api.api"
+    assert _guard_constant("FLOW_KNOWLEDGE_SOURCE_REFUSAL") == "flow_knowledge_source_refused"
+    assert _guard_constant("FLOW_EMBEDDING_MODEL_REFUSAL") == "flow_embedding_model_refused"
+
+
+def test_the_knowledge_hooks_are_registered_as_doc_events() -> None:
+    events = _doc_events()
+    source = events["Flow Knowledge Source"]
+    assert source["before_insert"] == "ai_call_center.flow_guard.refuse_flow_knowledge_source"
+    assert source["before_validate"] == "ai_call_center.flow_guard.refuse_flow_knowledge_source"
+    assert events["Flow Knowledge Settings"] == {
+        "before_validate": "ai_call_center.flow_guard.refuse_flow_embedding_model"
+    }
+
+
+def test_the_guarantee_is_scoped_to_what_the_code_enforces() -> None:
+    """PR #45 review R3: no claim that no typed turn exists; an explicit cutover precondition."""
+    section = _section()
+    assert "no Flow session, tool call or typed turn can exist" not in section
+    assert "**Guarantee, scoped to what the code enforces:**" in section
+    assert "this does **not** say that no typed turn can exist" in section
+    assert (
+        "**The guarantee holds only while the cutover precondition holds: "
+        "`flow_sessions_not_admitted` is empty "
+        "and every Flow Session that pre-dates this guard has been deleted**"
+    ) in section
+    assert (
+        "**`flow_sessions_not_admitted` empty is a precondition of the guarantee above" in section
+    )
+    assert "a session that looks admitted today" in section
+    assert "a run that is in flight when the guard is deployed continues" in section
+    doc = ast.get_docstring(ast.parse(GUARD.read_text(encoding="utf-8"))) or ""
+    assert "no Flow session, tool call, trigger or typed turn can exist" not in doc
+    assert "**What is enforced is exactly this**" in doc
+    assert "must be empty (a cutover precondition)" in doc
+
+
+def test_the_contract_states_the_turn_check_on_existing_sessions_and_its_source() -> None:
+    section = _section()
+    assert "**Turn check for existing sessions (round 4):**" in section
+    assert "`flow_guard.refuse_flow_session_turn`" in section
+    for method in ("`frappe.flow.api.api.run`", "`resume`", "`screen_result`", "`compact`"):
+        assert method in section
+    for cited in ("api/api.py:184-198", "`api.py:202-209`", "`api.py:213-230`", "`api.py:285-289`"):
+        assert cited in section
+    assert "unless **both** its owner and the caller pass `admission_refusal`" in section
+    assert "exception code `flow_session_refused`" in section
+
+
+def test_the_contract_states_the_knowledge_residual_and_the_model_identity() -> None:
+    section = _section()
+    assert "**knowledge ingestion has no session**" in section
+    assert "`flow_guard.refuse_flow_knowledge_source`" in section
+    assert "`flow_guard.refuse_flow_embedding_model`" in section
+    assert "`flow.knowledge_refused`" in section
+    assert "the Flow Model **document name** is its title" in section
+    assert "`flow_models_outside_approved_set`" in section
+    assert "A System Manager can grant themselves the pilot role" in section
+    assert "synthetic lifecycle check" in section
