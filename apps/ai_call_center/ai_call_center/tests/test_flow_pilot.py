@@ -443,7 +443,7 @@ class TestPilotGateWiring(_Audited):
 		self.assertEqual(world.lookups, [])
 		with (
 			_pilot_world() as world,
-			patch.object(frappe, "get_roles", return_value=["AI Team Supervisor"]),
+			patch.object(frappe, "get_roles", return_value=["Flow User"]),  # T11: AI Team Supervisor is a pilot role now
 			self.assertRaises(flow_guard.FlowToolRefused) as raised,
 		):
 			_callback(queue)
@@ -1121,7 +1121,9 @@ class _InstallerChecks:
 		self.assertFalse(model.get_password("api_key", raise_exception=False))  # no key of its own
 		self.assertEqual(model.enabled, 1)
 		self.assertEqual(model.embedding, 0)
-		self.assertEqual([row.role for row in model.roles], ["AI Operations Manager"])
+		self.assertEqual(  # T10: the two Nod roles, the same set as the pilot agent
+			sorted(row.role for row in model.roles), sorted(flow_pilot.AGENTS[AGENT_TITLE]["roles"])
+		)
 		self.assertIsNone(
 			flow_pilot.model_refusal(flow_pilot.MODEL_TITLE, AGENT_TITLE)
 		)  # the installed route passes

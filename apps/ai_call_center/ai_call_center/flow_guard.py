@@ -1325,7 +1325,8 @@ def _refuse_tool(
 	The tool label is recorded only when it is one of Flow's own built-in names, the method only when it is an ACC
 	target; anything else is ``(unknown)``/None (a model- or caller-chosen string is never persisted). ``owner`` is
 	the session owner of a session already resolved after the harness token was checked, or None."""
-	known_method = isinstance(method, str) and method in nod_mcp.TARGETS
+	# A fixed ACC target name only: Nod's rows and Flow's own (``ticket_context`` is Flow-only, so it is not in ``nod_mcp.TARGETS``).
+	known_method = isinstance(method, str) and (method in nod_mcp.TARGETS or method in FLOW_TARGETS)
 	details = {
 		"tool": tool if isinstance(tool, str) and tool in FLOW_BUILTIN_TOOL_NAMES else UNKNOWN_NAME,
 		"method": method if known_method else None,

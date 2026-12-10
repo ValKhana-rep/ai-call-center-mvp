@@ -25,13 +25,13 @@ APPROVE_ACTION = "ai_call_center.api.management.approve_action"
 EXECUTE_ACTION = "ai_call_center.api.management.execute_action"
 REPORT_TOOL = flow_guard.FLOW_ACC_REPORT_TOOL
 CALL_TOOL = flow_guard.FLOW_CALL_TOOL
-# Method names an injected model could aim at through call_api: DocType writes, deletes, desk saves, staff actions.
+# Method names an injected model could aim at through call_api: DocType writes, deletes, desk saves, staff actions. (Since
+# FLOW-PARITY commit 1 ``ticket_detail`` is a Flow target with Nod's supervisor row, so it is no longer one of them.)
 NON_TARGET_METHODS = (
 	"frappe.client.get_list",
 	"frappe.client.set_value",
 	"frappe.client.delete",
 	"frappe.desk.form.save.savedocs",
-	"ai_call_center.api.management_read.ticket_detail",
 	APPROVE_ACTION,
 	EXECUTE_ACTION,
 )
@@ -80,7 +80,8 @@ class TestInjectedApproveAndExecuteThroughCallApi(unittest.TestCase):
 
 
 class TestCallApiTargetAllowlist(unittest.TestCase):
-	"""DC-F04: only the ACC report runner is a call_api target; DocType writes and deletes are refused."""
+	"""DC-F04: call_api reaches only the four Flow targets (the report runner, ticket_detail, ticket_context, request_action);
+	DocType writes and deletes, approve and execute are refused."""
 
 	def test_every_non_report_method_is_refused_for_every_acc_role_set(self) -> None:
 		for method in NON_TARGET_METHODS:
@@ -107,6 +108,21 @@ class TestCallApiTargetAllowlist(unittest.TestCase):
 			with self.subTest(roles=roles):
 				self.assertIsNone(flow_guard.refusal_for(roles, REPORT_TOOL, valid_report))
 				self.assertIsNone(flow_guard.refusal_for(roles, CALL_TOOL, valid_query))
+
+	def test_the_flow_targets_are_the_only_other_call_api_methods_and_approve_execute_stay_out(self) -> None:
+		"""Positive control for the allowlist (parity commit 1): the four ``FLOW_TARGETS`` pass the target rule here (their
+		roles are checked at the gate, T5), and the two staff-action methods an injected model would aim at do not."""
+		for method in flow_guard.FLOW_TARGETS:
+			if method == nod_mcp.QUERY_REPORT:
+				continue
+			with self.subTest(method=method):
+				self.assertNotEqual(
+					flow_guard.refusal_for(ACC_ROLE_SETS[0], CALL_TOOL, {"method": method, "args": {}}),
+					"flow_target_not_allowed",
+				)
+		for method in (APPROVE_ACTION, EXECUTE_ACTION):
+			with self.subTest(method=method):
+				self.assertNotIn(method, flow_guard.FLOW_TARGETS)
 
 	def test_a_non_acc_owner_is_not_decided_here(self) -> None:
 		"""Positive control of the scope: ``refusal_for`` returns None for a non-ACC role set. Admission refuses those

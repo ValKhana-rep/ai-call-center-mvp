@@ -154,6 +154,9 @@ class TestSetup(GuardTestCase):
 				"Communication": ["ai_call_center.booking_guard.ai_blind_has_permission"],
 				"Communication Link": ["ai_call_center.booking_guard.ai_blind_has_permission"],
 				"AI Management Proposal": ["ai_call_center.management.proposal_has_permission"],
+				# FLOW-PARITY T16 (deny-only): a pilot agent's session and run are readable by their owner alone.
+				"Flow Session": ["ai_call_center.flow_guard.pilot_session_has_permission"],
+				"Flow Run": ["ai_call_center.flow_guard.pilot_session_has_permission"],
 			},
 		)
 		self.assertEqual(
@@ -174,6 +177,9 @@ class TestSetup(GuardTestCase):
 				"Communication": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
 				"Communication Link": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
 				"AI Management Proposal": ["ai_call_center.management.proposal_permission_query_conditions"],
+				# FLOW-PARITY T16 (deny-only, ANDed with Frappe's own conditions).
+				"Flow Session": ["ai_call_center.flow_guard.pilot_session_query_conditions"],
+				"Flow Run": ["ai_call_center.flow_guard.pilot_session_query_conditions"],
 			},
 		)
 		doc_events = frappe.get_hooks("doc_events", app_name="ai_call_center")

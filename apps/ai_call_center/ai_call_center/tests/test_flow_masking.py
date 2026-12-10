@@ -210,6 +210,9 @@ class TestB2CodeOnlyErrors(FrappeTestCase):
 			(patch.object(flow_mask, "mask_callback_body", side_effect=RuntimeError("boom")), plain, 200),
 		)
 		for patched, body, status in cases:
+			# AUD-04: the id is made once per request and kept on ``frappe.local``; this test stands for three separate
+			# requests, so no id made by an earlier case or test may stand in for the one that fails to be made.
+			frappe.local.flow_correlation_id = None
 			response = Response(body, status=status, mimetype="application/json")
 			with flow_origin(), patch.object(boundary, "current_request", return_value=None), patched:
 				flow_guard.mask_callback_response(response)
@@ -334,11 +337,13 @@ class TestI10FlowRateLimit(_Audited):
 		owner = self.new_owner()
 		with patch.dict(frappe.conf, {"ai_call_center_flow_rate_limit": 3}):
 			self.run_as(owner)  # a report: 1
-			self.refused(  # a ticket detail (refused on the pilot allowlist): 1
-				"flow_target_not_allowed", owner, "call_api", {"method": TICKET_DETAIL, "args": {}}
+			# T5: both are Flow targets now, with Nod's supervisor row, so this manager-only owner is refused ``role_missing``
+			# (after the count): each is still one charge.
+			self.refused(  # a ticket detail (refused on the role): 1
+				"role_missing", owner, "call_api", {"method": TICKET_DETAIL, "args": {}}
 			)
-			self.refused(  # a proposal (refused on the pilot allowlist): 1
-				"flow_target_not_allowed", owner, "call_api", {"method": REQUEST_ACTION, "args": {}}
+			self.refused(  # a proposal (refused on the role): 1
+				"role_missing", owner, "call_api", {"method": REQUEST_ACTION, "args": {}}
 			)
 			self.exhausted(owner)
 
@@ -387,7 +392,9 @@ class TestI10FlowRateLimit(_Audited):
 			patch.object(flow_guard, "_count_flow_tool_run") as counter,
 		):
 			for _ in range(3):
-				self.run_as(owner)  # not restricted by the ACC gate, so no budget is spent
+				# Not restricted by the ACC allowlist, so no budget is spent. T5(a): the Nod principal rules run for every ACC
+				# tool call, so this System Manager (a protected-field reader) is refused after the allowlist, never counted.
+				self.refused("nod_principal_reads_protected_fields", owner)
 			counter.assert_not_called()
 
 	def test_the_previous_user_is_restored_after_the_count(self) -> None:

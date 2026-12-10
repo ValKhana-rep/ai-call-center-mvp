@@ -913,8 +913,9 @@ class TestC1GateOnTheCallback(_Audited):
 
 	def test_a_non_pilot_owner_is_refused_at_the_gate_too(self) -> None:
 		"""PR #45 review R3 (owner directive 2026-12-10): an owner without the pilot role is no longer left to Frappe's
-		permissions. A System Manager and a Flow User are refused whatever tool they call."""
-		for roles in (["System Manager"], ["System Manager", "Flow User"], ["Flow User"], [SUPERVISOR], []):
+		permissions. A System Manager and a Flow User are refused whatever tool they call. (T11: ``AI Team Supervisor`` is a
+		pilot role since parity commit 1, so a supervisor-only owner is no longer in this list; it is admitted below.)"""
+		for roles in (["System Manager"], ["System Manager", "Flow User"], ["Flow User"], []):
 			for tool, args in (("execute", {"code": "x"}), ("run_report", {"report_name": "AI Team Queue"})):
 				with (
 					self.subTest(roles=roles, tool=tool),
@@ -928,6 +929,17 @@ class TestC1GateOnTheCallback(_Audited):
 					self.assertEqual(kwargs["action"], "flow.tool_refused")
 					self.assertEqual(kwargs["actor"], OWNER)
 					self.assertEqual(kwargs["details"]["refusal"], "flow_session_not_admitted")
+
+	def test_a_supervisor_only_owner_is_admitted_at_the_gate_but_keeps_the_tool_allowlist(self) -> None:
+		"""T11: the pilot roles are the two Nod roles, so an owner who holds only ``AI Team Supervisor`` is admitted: the
+		allowlisted report runs, and a tool outside the allowlist is still ``flow_tool_not_allowed``."""
+		with patch.object(frappe, "get_roles", return_value=[SUPERVISOR]):
+			self.log_action.reset_mock()
+			self.callback("run_report", {"report_name": "AI Team Queue"})
+			self.log_action.assert_not_called()
+			with self.assertRaises(flow_guard.FlowToolRefused) as caught:
+				self.callback("execute", {"code": "x"})
+			self.assertEqual(caught.exception.reason, "flow_tool_not_allowed")
 
 	def test_a_flow_trigger_run_is_refused_whatever_the_owner_holds(self) -> None:
 		"""C13 at run time: Flow Triggers are not used while ACC is installed, with or without ACC roles."""
@@ -1399,6 +1411,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 					"flow_model_extra_params",
 					"flow_models_outside_approved_set",
 					"flow_knowledge_sources",
+					"flow_pilot_session_shares",
 					"flow_tools_shadowing_builtins",
 				},
 			)
@@ -1467,6 +1480,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				"flow_model_extra_params": ["Edited Model"],
 				"flow_models_outside_approved_set": ["Spare Model"],
 				"flow_knowledge_sources": ["KS-1", "KS-2"],
+				"flow_pilot_session_shares": [],  # T16: nothing shared in this fake site
 				"flow_tools_shadowing_builtins": ["run_report"],
 			},
 		)
@@ -1648,6 +1662,9 @@ class TestDaemonSideToolControls(_Audited):
 		with (
 			patch.object(frappe, "get_roles", return_value=roles),
 			patch.object(frappe, "get_all", side_effect=get_all),
+			# T11: admission also runs ``reads_protected_fields``, which reads the HD Ticket Custom DocPerm rows. This fake
+			# ``get_all`` answers every doctype with names, so no row is protected here (the principal rules have their own tests).
+			patch.object(nod_access, "_custom_perm_rows", return_value=[]),
 			patch.object(flow_guard, "_tool_types", return_value=tool_types),
 		):
 			flow_guard.admit_flow_session(doc)
@@ -1869,11 +1886,18 @@ class TestPilotOnlyAdmission(_Audited):
 			["System Manager", "Flow User"],
 			["System Manager", "Flow User", SUPERVISOR],
 			["Flow User"],
-			[SUPERVISOR],
 			[],
 		):
 			with self.subTest(roles=roles):
 				self.refused(OWNER, AGENT, roles)
+
+	def test_a_supervisor_only_owner_is_admitted_t11(self) -> None:
+		"""T11: ``AI Team Supervisor`` is one of the two pilot roles (``FLOW_PILOT_ROLES``); a supervisor-only pilot on the
+		allowlist is admitted, one who also holds ``System Manager`` is not (the self-grant control still binds)."""
+		pilot_allowed(self)
+		self.admit(OWNER, AGENT, [SUPERVISOR])
+		self.log_action.assert_not_called()
+		self.refused(OWNER, AGENT, [SUPERVISOR, "System Manager"])
 
 	def test_a_system_manager_who_grants_themself_the_pilot_role_is_refused_even_when_allowlisted(
 		self,
@@ -2067,6 +2091,14 @@ class TestAdmissionBackstopAtTheCallback(_Audited):
 
 class TestAdmissionFindings(_Audited):
 	"""PR #45 review R3: ``assert_flow_controls`` flags (never changes) what pilot-only admission leaves behind."""
+
+	def setUp(self) -> None:
+		super().setUp()
+		# T11: the finding applies ``admission_refusal``, which runs ``reads_protected_fields`` (HD Ticket Custom DocPerm
+		# rows). These tests fake ``frappe.get_all`` for the sessions, so the permission rows are faked as "none protected".
+		rows = patch.object(nod_access, "_custom_perm_rows", return_value=[])
+		rows.start()
+		self.addCleanup(rows.stop)
 
 	def test_stray_sessions_are_the_pairs_that_would_not_be_admitted(self) -> None:
 		pilot_allowed(self)

@@ -15,6 +15,7 @@ checked for names only. Nothing calls Flow, the daemon, a model or a network; ev
 
 from __future__ import annotations
 
+import datetime
 import inspect
 import json
 from collections.abc import Callable, Iterator
@@ -26,7 +27,6 @@ from unittest.mock import MagicMock, patch
 import frappe
 from frappe.app import make_form_dict
 from frappe.tests.utils import FrappeTestCase
-from frappe.utils import now_datetime
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request
 
@@ -630,6 +630,11 @@ def _nae_fixtures(site: FakeSite) -> None:
 		site.ticket(tid, hd, contact, status=status)
 
 
+# A fixed clock for ``ticket_context_read``: the fake ``frappe.db`` below cannot serve System Settings (the site time zone that
+# ``frappe.utils.now_datetime`` and ``rfc3339`` read), so the tests pass an aware datetime and patch ``management_read.now_datetime``.
+CONTEXT_NOW = datetime.datetime(2026, 12, 10, 12, 0, 0, tzinfo=datetime.UTC)  # aware: no site time zone is read
+
+
 class _ContextDb:
 	"""``frappe.db`` for ``ticket_context_read`` over the same fake records the T19 build reads (NAME-17). It holds no
 	appointment: the booking part of the result is not compared here."""
@@ -651,7 +656,7 @@ class _ContextDb:
 				customer=row["customer"],
 				contact=row["contact"],
 				status_category=row["status_category"],
-				modified=now_datetime(),
+				modified=CONTEXT_NOW,
 			)
 		if doctype == flow_verified.CONTACT and fieldname == "contact_preference":
 			return self.site.contacts.get(name, {}).get("contact_preference")
@@ -974,6 +979,7 @@ class TestNameRefusal(_NameCase):
 		expectations: list[tuple[str, bool]] = []
 		with (
 			patch.object(frappe, "db", _ContextDb(site)),
+			patch.object(management_read, "now_datetime", return_value=CONTEXT_NOW),
 			patch.object(
 				nod_access,
 				"ticket_in_nod_scope",

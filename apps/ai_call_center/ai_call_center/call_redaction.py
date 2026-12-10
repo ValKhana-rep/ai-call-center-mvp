@@ -325,12 +325,12 @@ def _run_spans(segment: str) -> list[tuple[int, int]]:
 	return [(start, end) for start, end, units in groups if units >= PHONE_MIN_DIGITS]
 
 
-def _replace_spans(text: str, spans: list[tuple[int, int]]) -> str:
-	"""``text`` with each span (sorted, not overlapping) replaced by the phone placeholder."""
+def _replace_spans(text: str, spans: list[tuple[int, int]], placeholder: str = _PHONE) -> str:
+	"""``text`` with each span (sorted, not overlapping) replaced by ``placeholder`` (the phone placeholder by default)."""
 	out: list[str] = []
 	last = 0
 	for start, end in spans:
-		out += [text[last:start], _PHONE]
+		out += [text[last:start], placeholder]
 		last = end
 	out.append(text[last:])
 	return "".join(out)
@@ -395,7 +395,8 @@ def redact_contact(text: str) -> tuple[str, int]:
 # Dates (standalone real calendar dates are delimiters) and the 7-digit floor are as in the first LEAK-01 masker; the
 # e-mail matcher is :data:`_EMAIL`. The strict spans and the spans LEAK-01 finds in the same text are masked together
 # (their union, :func:`redact_contact_strict`), so everything LEAK-01 masks (digit words, a date that a short run touches)
-# is masked here too: this masker is never weaker than it.
+# is masked here too: this masker is never weaker than it on the text as the caller sent it (phone numbers and e-mail
+# addresses alike; the property tests are in ``tests/test_flow_mask_patterns.py``).
 
 _STRICT_SEP = r"(?:\s|[.()\[\]{}/,_:;|~*\u00b7\u2010-\u2015\u2212\ufe58\ufe63\uff0d-])"
 _RUN_STRICT = re.compile(rf"[+(\[{{]{{0,2}}\d(?:{_STRICT_SEP}*\d)*")
@@ -489,6 +490,30 @@ def _raw_leak01_spans(raw: str, norm: str, text_emails: list[tuple[int, int]]) -
 	return _carry_through_replacement(in_norm, text_emails, len(PLACEHOLDER.format(kind="email")))
 
 
+def _raw_email_spans(raw: str, norm: str) -> list[tuple[int, int]]:
+	"""The spans LEAK-01 masks as e-mail addresses in the RAW text (Opus review of PR #69, C-1), as spans of ``norm``.
+
+	Removing an invisible character can join what the raw text keeps apart: two addresses glued by a zero-width space
+	(``x@y.test1`` U+200B ``x@y.test2``) are two addresses to LEAK-01 on the raw text, but the matcher sees one run on the normalised
+	text and takes the first address up to the second ``@``, leaving a fragment of the second. Carrying the raw spans over
+	through the same character-origin map as :func:`_raw_leak01_spans` makes the strict masker mask every address LEAK-01 masks
+	in what the caller sent. Empty when normalising changed nothing (the two texts then have the same spans)."""
+	if norm == raw:
+		return []
+	found = _EMAIL.spans(raw)
+	if not found:
+		return []
+	origin = _normalised_with_origin(raw)[1]
+	if origin is None:
+		return [(0, len(norm))]  # the text could not be mapped: mask all of it rather than guess
+	in_norm: list[tuple[int, int]] = []
+	for start, end in found:
+		low, high = bisect.bisect_left(origin, start), bisect.bisect_left(origin, end)
+		if high > low:
+			in_norm.append((low, high))
+	return in_norm
+
+
 def _strict_run_spans(segment: str) -> list[tuple[int, int]]:
 	"""The spans of every digit run (strict separators) of 7+ digits in text that holds no date. No exemptions: fail
 	closed."""
@@ -522,9 +547,12 @@ def _union(*groups: list[tuple[int, int]]) -> list[tuple[int, int]]:
 	return merged
 
 
-def _spans_in_original(masked: list[tuple[int, int]], found: list[tuple[int, int]]) -> list[tuple[int, int]]:
-	"""Map spans found in a text that had ``masked`` (spans of the original, sorted, not overlapping) replaced by the phone
-	placeholder back to spans of the original text. A span that touches a placeholder takes in its whole original span."""
+def _spans_in_original(
+	masked: list[tuple[int, int]], found: list[tuple[int, int]], replacement: int = len(_PHONE)
+) -> list[tuple[int, int]]:
+	"""Map spans found in a text that had ``masked`` (spans of the original, sorted, not overlapping) replaced by a placeholder
+	of ``replacement`` characters (the phone placeholder by default) back to spans of the original text. A span that touches a
+	placeholder takes in its whole original span."""
 	# pieces of the masked text: (start in masked text, start in original, end in original, is a placeholder)
 	pieces: list[tuple[int, int, int, bool]] = []
 	position = origin = 0
@@ -533,7 +561,7 @@ def _spans_in_original(masked: list[tuple[int, int]], found: list[tuple[int, int
 			pieces.append((position, origin, start, False))
 			position += start - origin
 		pieces.append((position, start, end, True))
-		position += len(_PHONE)
+		position += replacement
 		origin = end
 	pieces.append((position, origin, origin + max((end for _, end in found), default=0) + 1, False))
 	starts = [piece[0] for piece in pieces]
@@ -548,11 +576,12 @@ def _spans_in_original(masked: list[tuple[int, int]], found: list[tuple[int, int
 
 def _strict_pass(text: str) -> tuple[str, int, bool]:
 	"""One pass of :func:`redact_contact_strict`: ``(masked text, replacements, widened)``. ``widened`` says the spans LEAK-01
-	finds in the raw text covered more than the other three sets together, so the masked text may hold units that a second
-	pass would still mask (a date the raw span cut in two stops being a date).
+	finds in the raw text covered more than the other sets together (phone spans or e-mail addresses), so the masked text may
+	hold units that a second pass would still mask (a date the raw span cut in two stops being a date).
 
-	Never weaker than LEAK-01 (Opus review of PR #55, F-3 and N-7). The text is normalised and its e-mail addresses are
-	masked; then the union is masked of (a) the strict spans, (b) the spans LEAK-01 finds in that same text, (c) the spans
+	Never weaker than LEAK-01 (Opus review of PR #55, F-3 and N-7; of PR #69, C-1). The text is normalised and its e-mail
+	addresses are masked, the union of those of the normalised text and those LEAK-01 finds in the raw text
+	(:func:`_raw_email_spans`); then the union is masked of (a) the strict spans, (b) the spans LEAK-01 finds in that same text, (c) the spans
 	LEAK-01 finds once the strict spans are masked (mapped back to the text), which is what an earlier version of this function
 	masked, so nothing it masked is lost, and (d) the spans LEAK-01 finds in the RAW text, carried over to the normalised text
 	(:func:`_raw_leak01_spans`), so the result is not weaker than LEAK-01 on what the caller sent, whatever its invisible
@@ -561,20 +590,31 @@ def _strict_pass(text: str) -> tuple[str, int, bool]:
 	:func:`redact_contact` still runs on the result, so anything it would still mask is masked."""
 	raw = text
 	norm = _without_format_characters(raw)
-	text = norm
-	text_emails = _EMAIL.spans(text)
-	total = 0
-	for kind, pattern in CONTACT_RULES:
-		text, count = pattern.subn(PLACEHOLDER.format(kind=kind), text)
-		total += count
+	# E-mail addresses first: those of the normalised text, and those LEAK-01 finds in the raw text (C-1). The raw spans only
+	# ever add: when each lies inside a span of the normalised text, the normalised spans stand as they are.
+	norm_emails = _EMAIL.spans(norm)
+	raw_emails = _raw_email_spans(raw, norm)
+	covered = all(any(s <= start and end <= e for s, e in norm_emails) for start, end in raw_emails)
+	text_emails = norm_emails if covered else _union(norm_emails, raw_emails)
+	email_mark = PLACEHOLDER.format(kind="email")
+	text = _replace_spans(norm, text_emails, email_mark)
+	total = len(text_emails)
+	legacy: list[tuple[int, int]] = []
+	if not covered:
+		# What LEAK-01 finds when only the addresses of the normalised text are masked (the masker before C-1): digits that the
+		# wider address now hides can no longer join the numbers around them, so its spans are carried over to this text.
+		found = _leak01_phone_spans(_replace_spans(norm, norm_emails, email_mark))
+		legacy = _carry_through_replacement(
+			_spans_in_original(norm_emails, found, len(email_mark)), text_emails, len(email_mark)
+		)
 	strict = _strict_phone_spans(text)
 	after_strict = _spans_in_original(strict, _leak01_phone_spans(_replace_spans(text, strict)))
 	raw_spans = _raw_leak01_spans(raw, norm, text_emails)
-	base = _union(strict, _leak01_phone_spans(text), after_strict)
+	base = _union(strict, _leak01_phone_spans(text), after_strict, legacy)
 	spans = _union(base, raw_spans)
 	text = _replace_spans(text, spans)
 	text, extra = redact_contact(text)
-	return text, total + len(spans) + extra, spans != base
+	return text, total + len(spans) + extra, spans != base or not covered
 
 
 _STRICT_MAX_PASSES = 4

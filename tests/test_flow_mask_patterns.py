@@ -326,6 +326,79 @@ def test_the_strict_masker_never_leaves_what_leak01_masks_in_the_raw_text() -> N
     assert interesting > 500  # the generator reaches inputs in which LEAK-01 masks something
 
 
+# The invisible characters of the C-1 cases, by code point (none is written out in the source).
+_INVISIBLE = (0x200B, 0xAD, 0x2060, 0x200D, 0xFEFF, 0xFF0D, 0x2013)
+ZWSP, SHY, WJ, ZWJ, BOM, FWDASH, ENDASH = (chr(c) for c in _INVISIBLE)
+
+_EMAIL_REVIEW_CASES = [
+    # Opus review of PR #69 at c3f47fd, C-1: two addresses glued by an invisible character.
+    # Normalising removes the character, and the matcher then takes the first address up to the
+    # second ``@``; LEAK-01 on the raw text masks both addresses.
+    f"x@y.test876123456{ZWSP}x@y.test123456",
+    f"a@b.test1{SHY}c@d.test2",
+    f"a@b.test1{WJ}c@d.test2 ph 876 555 0199",
+    f"mail a1@b2.test{ZWJ}3c@d4.test5 now",
+    f"a@b.test1{ZWSP}{ZWSP}c@d.test2{ZWSP}q@r.test3",
+]
+
+
+@pytest.mark.parametrize("sample", _EMAIL_REVIEW_CASES)
+def test_two_addresses_glued_by_an_invisible_character_are_both_masked(sample: str) -> None:
+    masked = strict(sample)
+    assert "@" not in masked  # no address, and no fragment of one, survives
+    assert not re.search(r"\d", _PLACEHOLDER.sub("#", masked))  # nor a digit of one
+    assert masked.count(EMAIL) >= 1
+    assert _split_units(masked) <= _split_units(_leak01_on_the_raw(sample))
+    assert strict(masked) == masked  # idempotent
+
+
+def test_the_review_case_leaves_nothing_of_either_address() -> None:
+    masked, count = call_redaction.redact_contact_strict(f"x@y.test876123456{ZWSP}x@y.test123456")
+    assert masked == EMAIL
+    assert count == 1
+
+
+def test_digits_that_a_wider_address_hides_do_not_free_the_number_beside_them() -> None:
+    """The address LEAK-01 finds in the raw text hides the digits that, in the normalised text,
+    joined ``0199`` to a number LEAK-01 masks there. What the masker masked before C-1 is still
+    masked (it is carried over): ``0199`` does not survive."""
+    sample = f"q@r.test123456five{ZWSP}x@y.test876123456{ZWJ}0199/"
+    masked = strict(sample)
+    assert "0199" not in masked and "@" not in masked, masked
+    assert _units_left(masked) <= _units_left(_leak01_on_the_original(sample))
+    assert _units_left(masked) <= _units_left(_leak01_on_the_raw(sample))
+
+
+def test_the_strict_masker_is_never_weaker_than_leak01_on_raw_text_with_e_mails() -> None:
+    """C-1 property: the N-7 property over an alphabet that holds e-mail addresses, also glued to
+    one another and to digits by zero-width space, soft hyphen, word joiner and zero-width joiner.
+    For every string: no ``@`` that LEAK-01 masks in the RAW text survives (the strict output
+    holds no more ``@`` than LEAK-01's output on the raw text), no digit and no digit word that
+    LEAK-01 masks in the raw text survives, and masking the output changes nothing."""
+    rng = random.Random(69)  # noqa: S311 (a seeded test generator, not a secret)
+    atoms = [
+        *("x@y.test", "x@y.test876123456", "a1@b2.test", "jo@mail-leak.test"),
+        *("q@r.test123456", "m@n.test5"),
+        *("876", "555", "0199", "5", "55", "1", "123456", "+1", "-", "hello"),
+        *("eight", "seven", "five", "zero"),
+        *("2026-12-01", "1999-01-31"),
+        *(ZWSP, SHY, WJ, ZWJ, BOM, FWDASH, ENDASH),
+    ]
+    gaps = ["", "", "", " ", " ", "-", ZWSP, ZWSP, SHY, WJ, ZWJ, "/", "\n", ".", "_", ",", ":"]
+    glued = 0
+    for _ in range(6000):
+        sample = "".join(rng.choice(atoms) + rng.choice(gaps) for _ in range(rng.randint(1, 12)))
+        masked = strict(sample)
+        raw_out = _leak01_on_the_raw(sample)
+        assert masked.count("@") <= raw_out.count("@"), (sample, masked)
+        raw_digits, raw_words = _split_units(raw_out)
+        digits, words = _split_units(masked)
+        assert digits <= raw_digits and words <= raw_words, (sample, masked)
+        assert strict(masked) == masked, sample  # idempotent
+        glued += raw_out.count(EMAIL) > _leak01_on_the_original(sample).count(EMAIL)
+    assert glued > 50  # the generator reaches inputs where the raw text holds extra addresses
+
+
 # --- structured masking: JSON tool results ---
 
 

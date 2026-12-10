@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from typing import Any, ClassVar
 
 import frappe
+from frappe import app as frappe_app
 from frappe.app import init_request, make_form_dict
 from frappe.flow.api import api as flow_api
 from frappe.tests.utils import FrappeTestCase
@@ -129,6 +131,48 @@ class TestTurn00ExposureOfTurnArguments(FrappeTestCase):
 		self.assertEqual(view["message"], MESSAGE)
 		self.assertTrue(_probe(view)["message_readable"])
 
+	def test_run_v2_path_with_a_form_encoded_body_sees_the_same_arguments(self) -> None:
+		"""C-2 (Opus review of PR #69): the v2 route with a form-encoded body, which carries attachments as JSON text."""
+		view = _guard_view(_form_request("/api/v2/method/frappe.flow.api.api.run", {
+			"session": SESSION,
+			"message": MESSAGE,
+			"attachments": json.dumps(ATTACHMENTS),
+		}))
+		self.assertEqual(view["message"], MESSAGE)
+		self.assertEqual(json.loads(view["attachments"]), ATTACHMENTS)
+		self.assertTrue(_probe(view)["message_readable"])
+		self.assertTrue(_probe(view)["attachments_readable"])
+
+	def test_run_through_cmd_sees_the_same_arguments_in_every_body_form(self) -> None:
+		"""C-2: ``cmd`` dispatches the method on any path (the form-encoded and the JSON body, on a path that is not an API
+		route), and the guard reads the same ``form_dict`` fields; the dict carries ``cmd`` beside them."""
+		method = "frappe.flow.api.api.run"
+		view = _guard_view(_form_request("/", {
+			"cmd": method,
+			"session": SESSION,
+			"message": MESSAGE,
+			"attachments": json.dumps(ATTACHMENTS),
+		}))
+		self.assertEqual(view["cmd"], method)
+		self.assertEqual(view["message"], MESSAGE)
+		self.assertEqual(json.loads(view["attachments"]), ATTACHMENTS)
+		view = _guard_view(_json_request("/", {
+			"cmd": method,
+			"session": SESSION,
+			"message": MESSAGE,
+			"attachments": ATTACHMENTS,
+		}))
+		self.assertEqual(view["cmd"], method)
+		self.assertEqual(view["message"], MESSAGE)
+		self.assertEqual(view["attachments"], ATTACHMENTS)
+		for path in ("/api/method/frappe.flow.api.api.compact", "/api/v2/method/frappe.flow.api.api.compact"):
+			view = _guard_view(_form_request(path, {
+				"cmd": method,
+				"session": SESSION,
+				"message": MESSAGE,
+			}))
+			self.assertEqual((view["cmd"], view["message"]), (method, MESSAGE), path)  # a cmd beside another route's path
+
 	def test_resume_exposes_the_approval_answers(self) -> None:
 		view = _guard_view(_json_request("/api/method/frappe.flow.api.api.resume", {
 			"session": SESSION,
@@ -153,6 +197,48 @@ class TestTurn00ExposureOfTurnArguments(FrappeTestCase):
 		)
 		self.assertNotIn("message", view)
 		self.assertNotIn("attachments", view)
+
+
+class TestTurn00HookOrder(FrappeTestCase):
+	"""C-2 (Opus review of PR #69, #68 condition 1c): between ``make_form_dict`` and the turn guard nothing rewrites
+	``form_dict``, and nothing after the guard rewrites it before the method runs. Pinned Frappe 16.65.0: ``application`` runs
+	``init_request`` (``make_form_dict``, then the ``before_request`` hooks) and only then ``validate_auth`` (the ``auth_hooks``,
+	``boundary.enforce`` among them, which runs the guard). The only code between ``boundary.enforce`` and the dispatch is the
+	``auth_hooks`` entries after it."""
+
+	WRITES = re.compile(
+		r"form_dict\s*(?:=(?!=)|\[[^\]]*\]\s*=(?!=)|\.(?:update|pop|popitem|setdefault|clear)\b)|del\s+[\w.]*form_dict"
+	)
+
+	def test_validate_auth_runs_after_init_request_in_application(self) -> None:
+		# The module source from ``def application``: the decorated function is a WSGI wrapper, so its own source is not read.
+		module = inspect.getsource(frappe_app)
+		source = module[module.index("def application(") :]
+		self.assertLess(source.index("init_request(request)"), source.index("validate_auth()"))
+
+	def test_the_guard_is_an_auth_hook_and_the_hooks_after_it_never_write_the_form_dict(self) -> None:
+		hooks = list(frappe.get_hooks("auth_hooks"))
+		guard = "ai_call_center.boundary.enforce"
+		self.assertIn(guard, hooks)
+		after = hooks[hooks.index(guard) + 1 :]
+		self.assertIn("ai_call_center.api.automation.confine_principal", after)
+		self.assertIn("ai_call_center.upload_guard.refuse_v2_static_upload_route", after)
+		for name in after:
+			with self.subTest(hook=name):
+				source = inspect.getsource(frappe.get_attr(name))
+				self.assertIsNone(self.WRITES.search(source), name)
+
+	def test_the_write_pattern_catches_what_it_is_meant_to_catch(self) -> None:
+		for text in (
+			"frappe.local.form_dict = {}",
+			"frappe.form_dict['message'] = 'x'",
+			"frappe.form_dict.update(a=1)",
+			"frappe.form_dict.pop('message')",
+			"del frappe.form_dict",
+		):
+			self.assertIsNotNone(self.WRITES.search(text), text)
+		for text in ("frappe.form_dict.get('cmd')", "if frappe.form_dict == {}:", "x = frappe.local.form_dict.message"):
+			self.assertIsNone(self.WRITES.search(text), text)
 
 
 class TestTurn00EveryDeclaredField(FrappeTestCase):
