@@ -339,6 +339,7 @@ Responses of covered methods on the served routes that the boundary handles in i
 | `ai_call_center.api.ticket.assign_ticket` | yes (kind `ticket.assign_ticket`) | exactly one `ticket.assigned` | KB-TKT (policy-owned routing; approved management execution: NOD-02) |
 | `ai_call_center.api.calls.log_call` | yes (kind `calls.log_call`) | — | CALL-01: `AI Trusted Runtime` only, bound `X-AI-Session` this runtime started (`owner`); one `TP Call Log` per session (§2.3) |
 | `ai_call_center.api.handoff.request_grant` | no | — | HANDOFF-01: staff roles `Agent`/`Agent Manager` under their own credential, no AI session; issues a hash-stored single-use grant (§1.10) |
+| `ai_call_center.api.handoff.release` | no | — | P2 staff join: staff roles `Agent`/`Agent Manager` under their own credential, no AI session; revokes the caller's OWN pending grants for a ticket so another eligible staff user can claim the call (§1.10) |
 | `ai_call_center.api.handoff.list_pending` | no | — | HANDOFF-01: `AI Trusted Runtime` only, bound `X-AI-Session` (§1.10) |
 | `ai_call_center.api.handoff.validate` | no | — | HANDOFF-01: `AI Trusted Runtime` only, bound `X-AI-Session`; non-consuming (§1.10) |
 | `ai_call_center.api.handoff.complete` | yes (kind `handoff.complete`) | — | HANDOFF-01: `AI Trusted Runtime` only, bound `X-AI-Session`; the only writer of `ai_handoff_status` `transferred` (§1.10) |
