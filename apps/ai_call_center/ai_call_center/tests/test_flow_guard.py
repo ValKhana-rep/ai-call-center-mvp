@@ -2150,7 +2150,7 @@ class TestAdmissionFindings(_Audited):
 class TestAdmissionOfTurnsOnExistingSessions(_Audited):
 	"""PR #45 review R3 (Sol 1 / Opus R3-1): ``frappe.flow.api.api.run``, ``resume``, ``screen_result`` and ``compact``
 	send content to the daemon, and so to the provider, for a session that already exists, with no callback and no insert.
-	``gate()`` (the ``before_request`` hook) refuses them for a session that would not pass admission today."""
+	``gate()`` (run by the ``auth_hooks`` entry ``boundary.enforce``) refuses them for a session that would not pass admission today."""
 
 	TURN_METHODS = ("run", "resume", "screen_result", "compact")
 	NOT_ADMITTED = "flow_session_not_admitted"
@@ -2285,6 +2285,47 @@ class TestAdmissionOfTurnsOnExistingSessions(_Audited):
 		):
 			with self.subTest(**{"route": kwargs["path"]}):
 				self.assert_refused(**kwargs)
+
+	@staticmethod
+	def decoy_mcp_call(method: str = "frappe.ping") -> dict[str, Any]:
+		return {
+			"method": "tools/call",
+			"params": {"name": "call_method", "arguments": {"method": method, "args": {}}},
+		}
+
+	def test_a_cmd_sent_on_the_mcp_path_is_checked_with_the_arguments_frappe_gives_it(self) -> None:
+		"""R4-1 (Opus, Neon): Frappe v16.65 dispatches a truthy ``cmd`` before it routes on the path
+		(``frappe/app.py:121-135``), so a ``cmd`` on ``/api/v2/mcp`` runs with the TOP-LEVEL ``session`` and never reaches
+		the MCP handler. A decoy ``call_method`` call in the same body must not hide that session."""
+		for method in self.TURN_METHODS:
+			with self.subTest(method=method):
+				form = {
+					"cmd": f"frappe.flow.api.api.{method}",
+					"session": "FS-OLD",
+					**self.decoy_mcp_call(),
+				}
+				self.assert_refused(method=method, path="/api/v2/mcp", form=form)
+				self.assertEqual(self.lookups[-1], "FS-OLD")
+
+	def test_the_caller_check_also_holds_on_a_cmd_sent_on_the_mcp_path(self) -> None:
+		pilot_allowed(self)
+		for method in self.TURN_METHODS:
+			form = {"cmd": f"frappe.flow.api.api.{method}", "session": "FS-OLD", **self.decoy_mcp_call()}
+			with self.subTest(method=method):
+				# the pilot, on its own session, is served
+				self.turn(method=method, path="/api/v2/mcp", form=form)
+				self.assert_refused(
+					method=method, path="/api/v2/mcp", form=form, caller="shared@example.test"
+				)
+
+	def test_an_mcp_call_that_names_a_turn_method_is_not_the_one_a_cmd_runs(self) -> None:
+		"""With a ``cmd`` present Frappe runs only the ``cmd``: an unrelated ``cmd`` beside an MCP ``call_method`` of ``run``
+		runs no turn, so the MCP call's (decoy) arguments are not read and no lookup is made."""
+		form = {"cmd": "frappe.ping", **self.decoy_mcp_call("frappe.flow.api.api.run")}
+		form["params"]["arguments"]["args"] = {"session": "FS-OLD"}
+		self.turn(path="/api/v2/mcp", form=form)
+		self.assertEqual(self.lookups, [])
+		self.log_action.assert_not_called()
 
 	def test_a_function_that_resolves_to_a_turn_method_under_another_flow_name_is_checked(self) -> None:
 		def run() -> None:

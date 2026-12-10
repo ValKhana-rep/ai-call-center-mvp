@@ -252,8 +252,11 @@ def test_the_guarantee_is_scoped_to_what_the_code_enforces() -> None:
     assert "this does **not** say that no typed turn can exist" in section
     assert (
         "**The guarantee holds only while the cutover precondition holds: "
-        "`flow_sessions_not_admitted` is empty "
-        "and every Flow Session that pre-dates this guard has been deleted**"
+        "`flow_sessions_not_admitted` is empty, "
+        "every Flow Session that pre-dates this guard has been deleted, "
+        "and the embedding model `Flow Knowledge Settings.embedding_model` is empty "
+        "with no Flow Knowledge Source rows "
+        "(`flow_model_configuration` and `flow_knowledge_sources` empty)**"
     ) in section
     assert (
         "**`flow_sessions_not_admitted` empty is a precondition of the guarantee above" in section
@@ -264,6 +267,22 @@ def test_the_guarantee_is_scoped_to_what_the_code_enforces() -> None:
     assert "no Flow session, tool call, trigger or typed turn can exist" not in doc
     assert "**What is enforced is exactly this**" in doc
     assert "must be empty (a cutover precondition)" in doc
+
+
+def test_the_turn_check_states_that_a_cmd_wins_on_every_route_and_the_runbook_order() -> None:
+    """PR #45 review R4 (R4-1, Neon N1): a `cmd` is dispatched before the path, on the MCP path too;
+    the knowledge sources are deleted before the embedding model is cleared."""
+    section = _section()
+    assert (
+        "Frappe dispatches a truthy `cmd` before it routes on the path, even on `/api/v2/mcp`"
+        in section
+    )
+    assert "the session checked is the one in the top-level request body" in section
+    sources = "delete every `Flow Knowledge Source` row (`flow_knowledge_sources`)"
+    model = "**before** clearing the embedding model `Flow Knowledge Settings.embedding_model`"
+    assert sources in section and model in section
+    assert section.index(sources) < section.index(model)
+    assert "`flow_knowledge_settings.py:49-62`" in section
 
 
 def test_the_contract_states_the_turn_check_on_existing_sessions_and_its_source() -> None:

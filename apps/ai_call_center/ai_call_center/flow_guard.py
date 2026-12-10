@@ -52,8 +52,8 @@ This module does not import Flow, so it works on Frappe 16.56 with no Flow app i
   dispatches it. The allowed set starts empty, so Flow is unusable until PR #52 adds the pilot agent (see the constant's
   comment). **What is enforced is exactly this**: a new session, a tool callback, and those four API methods. An in-flight
   run, server-side code that calls ``FlowSession.chat`` directly, the daemon-side tools an old session started with, and a
-  row written with raw SQL are NOT covered: ``flow_sessions_not_admitted`` must be empty (a cutover precondition) and every
-  pre-existing session ended before the pilot opens. Other residuals (docs/12 §2.7): text the pilot types or attaches, and a
+  row written with raw SQL are NOT covered: ``flow_sessions_not_admitted`` must be empty (a cutover precondition), every
+  pre-existing session ended before the pilot opens, and the embedding model empty with no knowledge sources. Other residuals (docs/12 §2.7): text the pilot types or attaches, and a
   later model switch inside a pilot session. Knowledge ingestion has no session: :func:`refuse_flow_knowledge_source` and
   :func:`refuse_flow_embedding_model` default-deny new sources and embedding models; existing ones are cutover items.
 * :func:`audit_report_read`: one names-only success row for a report served to a Flow tool run.
@@ -361,7 +361,13 @@ def _flow_turn_method() -> str | None:
 
 def _turn_arguments(form: Any) -> Any:
 	"""The arguments the dispatched method receives: ``form_dict``, or for MCP ``call_method`` the call's own ``args``
-	(Frappe swaps them into ``form_dict`` for the call: ``frappe/mcp/tools/methods.py:call_method``)."""
+	(Frappe swaps them into ``form_dict`` for the call: ``frappe/mcp/tools/methods.py:call_method``).
+
+	A truthy ``cmd`` wins on every path (``frappe/app.py:121-135`` dispatches it before the API router, so even a request
+	to ``/api/v2/mcp`` never reaches the MCP handler): the method then receives the top-level ``form_dict``, whatever MCP
+	call the body also carries (R4-1)."""
+	if isinstance(form, dict) and isinstance(form.get("cmd"), str) and form["cmd"]:
+		return form
 	path = _request_path(getattr(frappe.local, "request", None))
 	if path in (boundary.MCP_PATH, f"{boundary.MCP_PATH}/"):
 		call = boundary.mcp_call(form)
