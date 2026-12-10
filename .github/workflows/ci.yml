@@ -319,6 +319,12 @@ jobs:
           ~/frappe-bench/env/bin/pip install --no-cache-dir --no-deps -e ~/frappe-bench/apps/ai_call_center
           python3 -c 'from pathlib import Path; p = Path.home() / "frappe-bench/sites/apps.txt"; apps = [a.strip() for a in p.read_text().splitlines() if a.strip()]; "ai_call_center" not in apps and apps.append("ai_call_center"); p.write_text("\n".join(apps) + "\n")'
 
+      - name: Install hash-locked Flow packages on the test bench (as the image does)
+        run: |
+          set -euo pipefail
+          ~/frappe-bench/env/bin/pip install --no-cache-dir --require-hashes --no-deps --force-reinstall -r "${GITHUB_WORKSPACE}/deploy/requirements-flow.txt"
+          ~/frappe-bench/env/bin/pip show frappe-flow litellm
+
       - name: Create test site, install apps, migrate and verify seed (FND-01 CI install evidence)
         run: |
           set -euo pipefail
