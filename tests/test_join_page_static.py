@@ -38,3 +38,21 @@ def test_leave_releases_the_grant_even_if_disconnect_throws() -> None:
 def test_the_page_sets_a_csp_header_and_a_meta_tag() -> None:
     assert 'http-equiv="Content-Security-Policy"' in HTML and "{{ csp }}" in HTML
     assert "Content-Security-Policy" in PY and "join_csp" in PY
+
+
+def test_escalate_is_the_function_the_ai_method_decorator_registers() -> None:
+    """A helper between ``@ai_method(...)`` and ``def escalate`` once registered the helper and left
+    the tool undecorated, so every escalate call answered 404 not_found."""
+    import ast
+
+    tree = ast.parse((APP / "api" / "ticket.py").read_text(encoding="utf-8"))
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+    def decorated(node: ast.FunctionDef) -> bool:
+        return any(
+            isinstance(d, ast.Call) and getattr(d.func, "id", None) == "ai_method"
+            for d in node.decorator_list
+        )
+
+    assert decorated(functions["escalate"])
+    assert not decorated(functions["_notify_warm_transfer"])

@@ -299,6 +299,16 @@ def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 	return rows[0]
 
 
+def _notify_warm_transfer(ticket: str, request_type: str, summary: str) -> None:
+	"""P2 staff join: a warm_transfer escalation notifies the eligible staff (after commit, handoff enabled
+	in site config). Imported here because ``ai_call_center.handoff`` imports this module."""
+	if request_type != "warm_transfer":
+		return
+	from ai_call_center import handoff as staff_handoff
+
+	staff_handoff.notify_escalation(ticket=ticket, summary=summary)
+
+
 @ai_method(
 	roles=(AI_RECEPTIONIST,),
 	methods=("POST",),
@@ -310,16 +320,6 @@ def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 	keyed=True,
 	session=sessions.REQUIRED,  # INTEGRATION: bound X-AI-Session (anonymous allowed), as booking.*
 )
-def _notify_warm_transfer(ticket: str, request_type: str, summary: str) -> None:
-	"""P2 staff join: a warm_transfer escalation notifies the eligible staff (after commit, handoff enabled
-	in site config). Imported here because ``ai_call_center.handoff`` imports this module."""
-	if request_type != "warm_transfer":
-		return
-	from ai_call_center import handoff as staff_handoff
-
-	staff_handoff.notify_escalation(ticket=ticket, summary=summary)
-
-
 def escalate(request_type: str, summary: str, existing_ticket_id: str | None) -> Outcome:
 	"""Request human assistance. Without ``existing_ticket_id``: a new assistance ticket (unlinked for an
 	anonymous caller). With it: verified, current caller and own ticket only (OC-23). The handoff status is
