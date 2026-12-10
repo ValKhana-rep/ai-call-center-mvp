@@ -180,6 +180,8 @@ bash -n refresh.sh
 
 Re-running a refresh whose services already run the target release on their intended images skips the configurator and app-service recreate, still restarts `frontend` and runs its health check. A re-run after a partial failure past step d warns that the live backend already mounts the target: its new `.before` snapshot names the target, so use the snapshot from the run that first changed the overlay. Tests for the script are `tests/test_deploy_refresh.py` (static checks, and behavioural checks with stubbed docker, compose, curl and python; no Docker needed).
 
+**Before a migration that changes the Frappe version:** expire approved-but-unexecuted management proposals so none can be executed afterwards (owner decision 13). Run as Administrator with traffic stopped and the scheduler paused: `bench --site <site> execute ai_call_center.management.expire_approved_before_migrate` is a dry run that lists the proposals; add `--kwargs "{'confirm': True}"` to expire them. Each one moves from `approved` to `expired` (never deleted, never executed) and gets one `AI Action Log` row (`management.proposal_lapsed`, reason `expired_before_migrate`); `executed`, `rejected`, `proposed` and `revoked` proposals are untouched. It is a bench-only action, not an HTTP method; re-run the dry run afterwards to confirm the list is empty.
+
 ### Acceptance fixtures and the session-day manifest (A-10)
 
 `--with-fixtures` runs `refresh/fixtures.py` inside the backend container. It refuses unless the demo marker is set, is idempotent, and creates only synthetic `@example.test` users, teams, tickets, customers and appointments. Since A-10 it also does the following:

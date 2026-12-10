@@ -1035,3 +1035,63 @@ def sweep_proposals() -> list[str]:
 				f"proposal sweep failed\n{boundary.sanitized_traceback(exc)}"
 			)
 	return changed
+
+
+# --- operator action: expire approved-but-unexecuted proposals before a migration ------------------------
+
+
+EXPIRED_BEFORE_MIGRATE = "expired_before_migrate"
+
+
+def expire_approved_before_migrate(confirm: bool = False) -> dict[str, Any]:
+	"""Expire every ``approved``, not yet executed proposal, ahead of a ``bench migrate`` (owner decision 13).
+
+	Operator action, run only from the CLI as Administrator (not whitelisted, so no HTTP route reaches it)::
+
+	    bench --site <site> execute ai_call_center.management.expire_approved_before_migrate
+	    bench --site <site> execute ai_call_center.management.expire_approved_before_migrate --kwargs "{'confirm': True}"
+
+	Default is a dry run: it lists the proposals that would expire and changes nothing. With ``confirm`` exactly
+	``True`` each one moves to ``expired`` (the same status ``sweep_proposals`` sets for a lapsed approval), one
+	transaction per proposal under its row lock, and writes one ``management.proposal_lapsed`` ``AI Action Log``
+	row with reason ``expired_before_migrate``. Nothing is deleted or executed; ``executed``, ``rejected``,
+	``revoked``, ``expired`` and ``proposed`` rows are never touched. Returns proposal names only."""
+	if frappe.session.user != "Administrator":
+		raise frappe.PermissionError(
+			"expire_approved_before_migrate runs only as Administrator (bench execute)"
+		)
+	names = frappe.get_all(
+		PROPOSAL,
+		filters={"status": "approved", "consumed_at": ["is", "not set"]},
+		pluck="name",
+		order_by="name",
+	)
+	result: dict[str, Any] = {"dry_run": confirm is not True, "approved": names, "expired": [], "failed": []}
+	if confirm is not True:
+		return result
+	for name in names:
+		frappe.db.rollback()
+		try:
+			row = _lock_proposal(name)
+			if row is None or row.status != "approved":
+				frappe.db.rollback()  # changed since the listing (e.g. executed): leave it alone
+				continue
+			_update_proposal(name, {"status": "expired"})
+			boundary.log_action(
+				action="management.proposal_lapsed",
+				result_code="expired",
+				outcome="success",
+				reason=EXPIRED_BEFORE_MIGRATE,
+				target_doctype=PROPOSAL,
+				target_name=name,
+				details={"requested_by": row.principal_id, "approved_by": row.approved_by},
+			)
+			frappe.db.commit()
+			result["expired"].append(name)
+		except Exception as exc:
+			frappe.db.rollback()
+			frappe.logger("ai_call_center.management", allow_site=True).error(
+				f"expire before migrate failed\n{boundary.sanitized_traceback(exc)}"
+			)
+			result["failed"].append(name)
+	return result
