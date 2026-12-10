@@ -63,14 +63,16 @@ class QueryDocMethodSiteTests(ManagementTestCase):
 		frappe.db.commit()
 		return str(row.name)
 
-	def _assert_refused_and_audited(self, response: object, correlation: dict[str, str], name: str) -> None:
+	def _assert_refused_and_audited(
+		self, response: object, correlation: dict[str, str], name: str, *, doctype: str = "AI Action Log"
+	) -> None:
 		self.assertEqual(getattr(response, "status", None), 403, getattr(response, "body", None))
 		rows = self.residue.audit_by_correlation(correlation["X-Correlation-ID"])
 		self.assertEqual(len(rows), 1, rows)
 		row = rows[0]
 		self.assertEqual(
 			(row.action, row.outcome, row.target_doctype, row.target_name),
-			("native_request", "denied", "AI Action Log", name),
+			("native_request", "denied", doctype, name),
 		)
 
 	def test_run_doc_method_with_the_document_key_on_a_protected_doctype_is_refused_and_audited(self) -> None:
@@ -333,15 +335,53 @@ class QueryDocMethodSiteTests(ManagementTestCase):
 			)
 		):
 			with self.subTest(verb=verb, path=path):
-				_response, correlation = self._run(
+				response, correlation = self._run(
 					verb,
 					path,
 					label=f"unprot-{index}",
 					json_body=kwargs.get("json_body"),
 					query=kwargs.get("query"),  # type: ignore[arg-type]
 				)
-				# Frappe answers (the record does not exist); the boundary refused nothing, so it wrote no audit row.
+				# Frappe answers (the record does not exist); the boundary refused nothing. ToDo is not an audited
+				# DocType, so a wrong refusal would leave no audit row either: the status must not be the 403 as well.
+				self.assertNotEqual(getattr(response, "status", None), 403, getattr(response, "body", None))
 				self.assertEqual(self.residue.audit_by_correlation(correlation["X-Correlation-ID"]), [])
+
+	def test_a_json_string_document_naming_a_protected_single_is_refused_and_audited(self) -> None:
+		"""Opus R3 H-1: ``frappe.parse_json('"AI Settings"')`` is the str ``AI Settings`` and ``frappe.get_doc`` loads that
+		Single (v1 ``docs``, ``handler.py:310-311``; v2 ``document``, ``api/v2.py:253-254``). A System Manager reads it, so
+		the method ran with no refusal and no audit row."""
+		self._setup_caller("pr49-r6-single")
+		cases = (
+			("QUERY", "/api/method/run_doc_method", "docs", "AI Settings", "AI Settings"),
+			(
+				"POST",
+				"/api/method/run_doc_method",
+				"docs",
+				"AI Automation Settings",
+				"AI Automation Settings",
+			),
+			("GET", "/api/method/run_doc_method", "docs", "ai settings ", "AI Settings"),
+			("QUERY", "/api/v2/method/run_doc_method", "document", "AI Settings", "AI Settings"),
+			(
+				"GET",
+				"/api/v2/method/run_doc_method",
+				"document",
+				"AI Automation Settings",
+				"AI Automation Settings",
+			),
+		)
+		for index, (verb, path, key, spelled, canonical) in enumerate(cases):
+			with self.subTest(verb=verb, path=path, key=key, doctype=spelled):
+				payload = {"method": "add_comment", key: json.dumps(spelled)}
+				response, correlation = self._run(
+					verb,
+					path,
+					label=f"single-{index}",
+					json_body=None if verb == "GET" else payload,
+					query=payload if verb == "GET" else None,
+				)
+				self._assert_refused_and_audited(response, correlation, canonical, doctype=canonical)
 
 	def test_protected_document_target_collects_every_candidate(self) -> None:
 		protected = {"doctype": "AI Action Log", "name": "AAL-1"}
@@ -378,6 +418,33 @@ class QueryDocMethodSiteTests(ManagementTestCase):
 			("/api/method/run_doc_method", {"docs": {"doctype": "Contact", "name": "C"}}, None),
 			("/api/method/run_doc_method", {"docs": "not json", "document": 5, "doc": [1, 2]}, None),
 			("/api/resource/ToDo/x", {}, None),
+			# A JSON string literal is a Single named by it (`frappe.parse_json` then `get_doc(str)`), under every key.
+			(
+				"/api/method/run_doc_method",
+				{"docs": json.dumps("AI Settings")},
+				("AI Settings", "AI Settings"),
+			),
+			(
+				"/api/v2/method/run_doc_method",
+				{"document": json.dumps("AI Settings")},
+				("AI Settings", "AI Settings"),
+			),
+			(
+				"/api/method/run_doc_method",
+				{"doc": json.dumps("AI Automation Settings")},
+				("AI Automation Settings",) * 2,
+			),
+			(
+				"/api/method/run_doc_method",
+				{"data": json.dumps(" ai settings ")},
+				("AI Settings", "AI Settings"),
+			),
+			("/api/method/run_doc_method", {"docs": json.dumps("Contact")}, None),
+			# Not valid JSON: Frappe's `orjson.loads` raises before `get_doc`, so it is not a candidate; a string of a
+			# string, or a list of strings, is not a document either.
+			("/api/method/run_doc_method", {"docs": "AI Settings"}, None),
+			("/api/method/run_doc_method", {"docs": json.dumps(json.dumps("AI Settings"))}, None),
+			("/api/method/run_doc_method", {"docs": json.dumps(["AI Settings"])}, None),
 		]
 		for path, form, expected in cases:
 			with self.subTest(path=path, form=str(form)[:80]):
@@ -394,6 +461,12 @@ class QueryDocMethodSiteTests(ManagementTestCase):
 			frappe, "override_whitelisted_method", return_value="frappe.handler.run_doc_method"
 		):
 			self.assertTrue(boundary._is_run_doc_method_alias("frappe.ping"))
+		# ...to the handler's shorthand too (a bare name is resolved from the handler's globals), and only to the runner.
+		with mock.patch.object(frappe, "override_whitelisted_method", return_value="run_doc_method"):
+			self.assertTrue(boundary._is_run_doc_method_alias("frappe.ping"))
+			self.assertTrue(boundary._is_run_doc_method_alias("ping"))
+		with mock.patch.object(frappe, "override_whitelisted_method", return_value="login"):
+			self.assertFalse(boundary._is_run_doc_method_alias("ping"))
 
 
 class QueryCsrfSiteTests(ManagementTestCase):
@@ -476,6 +549,10 @@ class QueryCsrfSiteTests(ManagementTestCase):
 			with self.subTest(path=path, query=sorted(query)):
 				response = http("QUERY", path, headers=cookie_only, query=query)
 				self.assertEqual(response.status, 403, response.body)
+				# Positive control: the same request with the session CSRF token passes the check (the missing ToDo is
+				# Frappe's own answer, not a 403).
+				with_token = http("QUERY", path, headers={**desk, **ACCEPT}, query=query)
+				self.assertNotEqual(with_token.status, 403, with_token.body)
 
 	def test_cookie_session_without_the_csrf_token_is_refused(self) -> None:
 		with self.assertRaises(frappe.PermissionError):

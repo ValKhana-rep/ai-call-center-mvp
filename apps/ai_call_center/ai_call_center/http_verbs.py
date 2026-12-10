@@ -63,11 +63,12 @@ Alias = Callable[[str], bool]
 
 
 def _is_run_doc_method(name: Any, alias: Alias | None) -> bool:
-	"""``name`` is the runner: a known spelling or, through ``alias``, a dotted name that resolves to the same function.
+	"""``name`` is the runner: a known spelling or, through ``alias``, a name (dotted or bare: an ``override_whitelisted_methods``
+	entry can map either to the runner) that resolves to the same function.
 	A name that is not a string cannot be resolved: fail closed."""
 	if not isinstance(name, str):
 		return True
-	return name in RUN_DOC_METHOD_NAMES or (alias is not None and "." in name and alias(name))
+	return name in RUN_DOC_METHOD_NAMES or (alias is not None and alias(name))
 
 
 def rpc_names(path: str | None, form_dict: Mapping[str, Any] | None = None) -> tuple[Any, ...]:

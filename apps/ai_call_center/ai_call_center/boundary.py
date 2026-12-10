@@ -685,14 +685,17 @@ def _resolve(method: str) -> tuple[Callable[..., Any], MethodSpec]:
 
 
 def _is_run_doc_method_alias(name: str) -> bool:
-	"""Whether a dotted RPC name resolves, the way Frappe resolves it (``override_whitelisted_methods`` first, then
+	"""Whether an RPC name resolves, the way Frappe resolves it (``override_whitelisted_methods`` first, then
 	``frappe.get_attr``; ``handler.py:59-66``), to the document-method runner: the v1 handler function or the v2 route
 	function. Catches a re-export of the function under another name that the known spellings do not list. A name that
 	does not resolve is not an alias (Frappe fails it too). The app is checked first: ``frappe.get_attr`` of a name of an
 	uninstalled app would leave a message in the request."""
 	try:
 		target = frappe.override_whitelisted_method(name)
-		if "." not in target or target.split(".", 1)[0] not in frappe.get_installed_apps():
+		if "." not in target:
+			# The handler resolves a bare name from its own globals (`handler.py:get_attr`): only the runner's spellings.
+			return target in http_verbs.RUN_DOC_METHOD_NAMES
+		if target.split(".", 1)[0] not in frappe.get_installed_apps():
 			return False
 		resolved = frappe.get_attr(target)
 		handler = importlib.import_module("frappe.handler")
@@ -749,11 +752,30 @@ def _protected_document_target(path: str, form_dict: Any) -> tuple[str, str | No
 	of either, MCP arguments), as ``(canonical doctype, name)``, else None. A protected child row reports its parent."""
 	candidates = _path_targets(path)
 	candidates.extend(_form_targets(form_dict))
+	candidates.extend(_single_targets(form_dict))
 	for doctype, name in candidates:
 		canonical = _protected_name(doctype)
 		if canonical:
 			return _parent_target(canonical, name)
 	return None
+
+
+def _single_targets(form_dict: Any) -> list[tuple[str | None, str | None]]:
+	"""A document argument that is a JSON STRING literal names a Single DocType: ``frappe.parse_json('"AI Settings"')`` is
+	the str ``AI Settings``, and ``frappe.get_doc("AI Settings")`` loads that Single (v1 ``run_doc_method`` ``docs``,
+	``handler.py:310-311``; v2 ``document``, ``api/v2.py:253-254``). A string that is not valid JSON never reaches
+	``get_doc`` (``orjson.loads`` raises), so it is not a candidate. Every key a document can arrive under is read, as in
+	``_form_targets``. Only a protected name matters here (a Single's name is its DocType), reported canonically."""
+	if not isinstance(form_dict, dict):
+		return []
+	targets: list[tuple[str | None, str | None]] = []
+	for key in ("doc", "document", "docs", "data"):
+		value = form_dict.get(key)
+		if isinstance(value, str):
+			value = _json_value(value)
+			if isinstance(value, str) and (canonical := _protected_name(value)):
+				targets.append((canonical, canonical))
+	return targets
 
 
 def _protected_name(doctype: Any) -> str | None:

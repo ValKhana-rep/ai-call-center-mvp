@@ -244,9 +244,11 @@ class ResolvedMethodTests(unittest.TestCase):
 			http_verbs.runs_doc_method("QUERY", "/", {"cmd": "some_app.reexport.run_doc_method"}, alias=alias)
 		)
 		self.assertFalse(http_verbs.runs_doc_method("QUERY", "/api/method/frappe.ping", alias=alias))
-		# Only dotted names are resolved (the shorthand is the handler's own global), and known spellings need no lookup.
+		# A bare name is resolved too (an `override_whitelisted_methods` key can be one); known spellings need no lookup.
 		seen.clear()
 		self.assertFalse(http_verbs.runs_doc_method("QUERY", "/api/method/ping", alias=alias))
+		self.assertEqual(seen, ["ping"])
+		seen.clear()
 		self.assertTrue(http_verbs.runs_doc_method("QUERY", "/api/method/run_doc_method", alias=alias))
 		self.assertEqual(seen, [])
 
