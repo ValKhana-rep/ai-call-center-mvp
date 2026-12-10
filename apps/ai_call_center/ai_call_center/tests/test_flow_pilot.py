@@ -811,22 +811,23 @@ class TestPilotGateWiring(_Audited):
 			self.assertIs(frappe.local.form_dict["args"]["args"]["ignore_prepared_report"], True)
 		import frappe.desk.query_report as query_report
 
-		self.assertIn("ignore_prepared_report", inspect.getsource(query_report))
+		source = inspect.getsource(query_report)
+		self.assertRegex(
+			source, r"not\s+sbool\(ignore_prepared_report\)"
+		)  # the flag is what skips the cached path
 
 	def test_the_cached_subject_cannot_reach_flow_when_prepared_reports_are_enabled(self) -> None:
 		"""Cached prepared rows carry the subject (the report's ``execute`` never ran for them). The Flow route therefore
 		refuses the prepared report; with it off the live ``execute`` serves the placeholder and no subject."""
 		subject = "Call Jane Q. Planted about the fence"
-		cached = {"result": [{"ticket": "HD-1", "subject": subject}]}
 		call = {"method": nod_mcp.QUERY_REPORT, "args": {"report_name": "AI Team Queue"}}
 		with (
 			_pilot_world(prepared=("AI Team Queue",)),
-			self.assertRaises(flow_guard.FlowToolRefused),
+			self.assertRaises(flow_guard.FlowToolRefused) as raised,
 		):
-			_callback(
-				call
-			)  # refused before dispatch: the cached rows (``cached``) are never returned to Flow
-		self.assertIn(subject, str(cached))
+			_callback(call)  # refused before dispatch: the cached rows are never returned to Flow
+		self.assertEqual(str(raised.exception), "flow_pilot_prepared_report_refused")
+		self.assertNotIn(subject, str(raised.exception))
 		with flow_origin({"callback_type": "tool"}):
 			_columns, rows, message = _team_queue_execute(
 				[{"ticket": "HD-1", "subject": subject, "priority": "High", "team": "Ops"}]

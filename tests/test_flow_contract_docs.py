@@ -343,7 +343,7 @@ def test_round_4_pilot_controls_are_documented_and_pinned_in_code() -> None:
         "Helper and embedding models must be empty; Extra Params are refused",
         "Daemon route kept consistent by refusing mutation, not by synchronisation",
         "Reports are live-only; prepared reports and background dispatch are refused",
-        "Team queue scope: superseding owner decision",
+        "Team queue scope (orchestrator ruling, Council confirmation pending)",
         "Residual: identity administration",
         "reset the password of an allowlisted pilot account",
         "#52 must rebase onto #63",

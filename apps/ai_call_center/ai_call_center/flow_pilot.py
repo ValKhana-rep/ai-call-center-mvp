@@ -316,7 +316,8 @@ def prepared_report_refusal(tool: Any, args: Any) -> str | None:
 def validate_flow_model(doc: Any, method: str | None = None) -> None:
 	"""``validate`` doc_event on Flow Model (hooks.py): a model that carries an approved pilot model id may not be saved
 	with Extra Params outside the allowlist (empty), for a new model and an edited one alike (``before_validate`` is
-	not used: Flow's own ``validate`` parses the JSON, this runs first on the raw value)."""
+	not used: Frappe runs the controller's ``validate`` first, so Flow's own normalisation and JSON parsing have run
+	when this hook sees the prefixed model id and the parsed Extra Params)."""
 	if doc.get("model_id") not in flow_pilot_policy.APPROVED_MODEL_IDS:
 		return
 	reason = flow_pilot_policy.extra_params_refusal(doc.get("extra_params"))
