@@ -10,6 +10,7 @@ from __future__ import annotations
 import itertools
 import json
 from typing import Any
+from unittest import mock
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
@@ -248,3 +249,148 @@ class TestDirectHasRoleWrites(BoundaryTestCase):
 				created = self.post(version, self.principals["administrator"], agent, "Stock User")
 				self.assertEqual(created.status, 200, created.body)
 				self.assertEqual(self.roles(agent), {"Agent", "Stock User"})
+
+	# -- canonical metadata ------------------------------------------------------------------------------------
+	#
+	# Frappe resolves a user's roles with ``parenttype = 'User' AND parent = <user>`` and MariaDB compares those text
+	# columns case-insensitively, so a row whose ``parenttype`` is ``user`` grants roles like ``User``. The hook matches
+	# the metadata the same way and writes the canonical form.
+
+	VARIANTS = ("user", "USER", " User", "User  ", "uSeR ")
+
+	def insert_row(self, user: str, role: str, **overrides: Any) -> Any:
+		metadata = {"parent": user, "parenttype": "User", "parentfield": "roles", "role": role} | overrides
+		return frappe.new_doc("Has Role", **metadata).insert()
+
+	def test_a_variant_case_parenttype_cannot_grant_a_forbidden_combination(self) -> None:
+		frappe.set_user("Administrator")
+		for parenttype, (user, role) in itertools.product(
+			self.VARIANTS,
+			((self.ai.user, "Agent"), (self.ai.user, "Agent Manager"), (self.agent.user, "AI Receptionist")),
+		):
+			with self.subTest(parenttype=parenttype, user=user, role=role), self.assertRaisesRegex(
+				frappe.PermissionError, REFUSAL
+			):
+				self.insert_row(user, role, parenttype=parenttype)
+		self.assertEqual(self.roles(self.ai.user), {"AI Receptionist"})
+		self.assertEqual(self.roles(self.agent.user), {"Agent"})
+
+	def test_a_variant_case_parent_user_name_and_parentfield_are_resolved_too(self) -> None:
+		frappe.set_user("Administrator")
+		with self.assertRaisesRegex(frappe.PermissionError, REFUSAL):
+			self.insert_row(self.ai.user.upper(), "Agent", parenttype="user", parentfield="Roles")
+		# a User parent in another table is ambiguous and refused
+		with self.assertRaises(frappe.PermissionError):
+			self.insert_row(self.ai.user, "Sales User", parentfield="block_modules")
+		self.assertEqual(self.roles(self.ai.user), {"AI Receptionist"})
+
+	def test_a_harmless_variant_row_is_stored_in_canonical_form(self) -> None:
+		frappe.set_user("Administrator")
+		for parenttype in self.VARIANTS:
+			with self.subTest(parenttype=parenttype):
+				user = self.fresh("hr-ai-canon", "AI Receptionist")
+				row = self.insert_row(
+					user.upper(), "Sales User", parenttype=parenttype, parentfield="Roles"
+				)
+				frappe.db.commit()
+				stored = frappe.db.sql(
+					"SELECT parenttype, parentfield, parent FROM `tabHas Role` WHERE name = %s", (row.name,)
+				)[0]
+				self.assertEqual(tuple(stored), ("User", "roles", user))
+				self.assertEqual(self.roles(user), {"AI Receptionist", "Sales User"})
+
+	def test_a_role_profile_row_and_an_ordinary_role_row_still_work(self) -> None:
+		"""Positive control: rows of other parents are untouched, and an ordinary ``User`` row is accepted."""
+		frappe.set_user("Administrator")
+		name = f"{PREFIX}-profile-{frappe.generate_hash(length=8)}"
+		profile = frappe.get_doc(
+			{"doctype": "Role Profile", "role_profile": name, "roles": [{"role": "Sales User"}, {"role": "Agent"}]}
+		).insert()
+		try:
+			rows = frappe.get_all("Has Role", filters={"parent": profile.name}, fields=["parenttype", "role"])
+			self.assertEqual({(row.parenttype, row.role) for row in rows}, {("Role Profile", "Sales User"), ("Role Profile", "Agent")})
+			user = self.fresh("hr-ai-profile", "AI Receptionist")
+			plain = self.insert_row(user, "Stock User")
+			self.assertEqual((plain.parenttype, plain.parentfield), ("User", "roles"))
+			self.assertEqual(self.roles(user), {"AI Receptionist", "Stock User"})
+		finally:
+			frappe.delete_doc("Role Profile", profile.name, ignore_permissions=True, force=True)
+			frappe.db.commit()
+
+	# -- serialised decisions ----------------------------------------------------------------------------------
+	#
+	# True concurrency (two database connections racing) cannot be driven from this harness, which runs one
+	# connection per test. The race is proven through the two things that make it safe: the order of the lock and the
+	# read, and a grant that commits while the writer waits for the lock.
+
+	def watch_db(self) -> list[tuple[str, str]]:
+		"""Record ``(kind, user)`` for the user lock and the guard's locking stored-role read, in call order, passing both
+		through to the database."""
+		calls: list[tuple[str, str]] = []
+		get_value, sql = frappe.db.get_value, frappe.db.sql
+
+		def locking_get_value(*args: Any, **kwargs: Any) -> Any:
+			if args[:1] == ("User",) and kwargs.get("for_update") and args[2:3] == ("name",):
+				calls.append(("lock", args[1]))
+			return get_value(*args, **kwargs)
+
+		def reading_sql(query: Any, values: Any = None, *args: Any, **kwargs: Any) -> Any:
+			if "`tabHas Role`" in str(query) and "FOR UPDATE" in str(query) and isinstance(values, tuple | list):
+				calls.append(("read", values[0]))
+			return sql(query, values, *args, **kwargs)
+
+		for name, wrapper in (("get_value", locking_get_value), ("sql", reading_sql)):
+			patcher = mock.patch.object(frappe.db, name, wrapper)
+			patcher.start()
+			self.addCleanup(patcher.stop)
+		return calls
+
+	def test_the_user_is_locked_before_the_stored_roles_are_read(self) -> None:
+		frappe.set_user("Administrator")
+		calls = self.watch_db()
+		first, second = self.fresh("hr-ai-lock-a", "AI Receptionist"), self.fresh("hr-ai-lock-b", "AI Receptionist")
+		calls.clear()
+		self.insert_row(first, "Sales User")
+		self.insert_row(second, "Stock User")
+		for user in (first, second):
+			mine = [call for call in calls if call[1] == user]
+			self.assertEqual(mine, [("lock", user), ("read", user)], calls)
+		# a User save takes the same lock before it reads the roles; the two users never share a lock
+		doc = frappe.get_doc("User", first)
+		doc.append("roles", {"role": "Stock User"})
+		calls.clear()
+		doc.save(ignore_permissions=True)
+		mine = [call for call in calls if call[1] == first]
+		self.assertEqual(mine[:2], [("lock", first), ("read", first)], calls)
+		self.assertFalse([call for call in calls if call[1] == second], calls)
+
+	def compete(self, user: str, role: str) -> None:
+		"""Make ``role`` land on ``user`` (committed) while the next writer is acquiring the user lock."""
+		get_value = frappe.db.get_value
+		landed: list[bool] = []
+
+		def lock_then_land(*args: Any, **kwargs: Any) -> Any:
+			result = get_value(*args, **kwargs)
+			if args[:1] == ("User",) and kwargs.get("for_update") and args[2:3] == ("name",) and not landed:
+				landed.append(True)
+				frappe.get_doc(
+					{"doctype": "Has Role", "parent": user, "parenttype": "User", "parentfield": "roles", "role": role}
+				).db_insert()
+				frappe.db.commit()
+			return result
+
+		patcher = mock.patch.object(frappe.db, "get_value", lock_then_land)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+
+	def test_two_grants_that_are_valid_alone_but_forbidden_together_do_not_both_commit(self) -> None:
+		"""Each grant passes against the roles the writer first saw. The competing grant commits while the writer waits
+		for the lock; the decision is made after the lock, on a current read, so it sees that grant and refuses."""
+		frappe.set_user("Administrator")
+		user = self.fresh("hr-race-row", "Sales User")
+		self.compete(user, "Agent")
+		with self.assertRaisesRegex(frappe.PermissionError, REFUSAL):
+			self.insert_row(user, "AI Receptionist")
+		self.assertEqual(self.roles(user), {"Sales User", "Agent"})
+		committed = self.roles(user)
+		self.assertFalse(committed & guard.AI_PRINCIPAL_ROLES and committed & guard.DESK_ROLES)

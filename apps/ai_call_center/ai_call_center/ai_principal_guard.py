@@ -59,18 +59,18 @@ def staff_role_conflict(roles: Iterable[str], before: Iterable[str] = ()) -> fro
 
 def refuse_staff_role_on_ai_principal(doc: Any, method: str | None = None) -> None:
 	"""User ``validate`` hook: refuse a save that would give an AI principal a staff or manager role. Read-only on the
-	document; it raises and never changes roles or ``block_modules``. ``Administrator`` is skipped."""
-	import frappe
+	document; it raises and never changes roles or ``block_modules``. ``Administrator`` is skipped.
 
+	The decision is serialised on the user: the ``User`` row is locked first and the stored roles are read after the
+	lock (a current read), so a role row committed by another request while this save waited is seen."""
 	if doc.name == "Administrator":
 		return
 	before = doc.get_doc_before_save()
-	_refuse_conflict(
-		staff_role_conflict(
-			(row.role for row in doc.get("roles") or []),
-			(row.role for row in (before.get("roles") if before else None) or []),
-		)
-	)
+	stored: Iterable[str] = [row.role for row in (before.get("roles") if before else None) or []]
+	locked = _lock_user(doc.name)
+	if locked:
+		stored = [role for _name, role in _locked_role_rows(locked)]
+	_refuse_conflict(staff_role_conflict((row.role for row in doc.get("roles") or []), stored))
 
 
 def refuse_staff_role_on_ai_principal_row(doc: Any, method: str | None = None) -> None:
@@ -81,16 +81,77 @@ def refuse_staff_role_on_ai_principal_row(doc: Any, method: str | None = None) -
 	writes the row before it re-saves the user, so the user's own guard would then see the new role as already stored.
 	This hook computes the user's resulting role set from the stored rows plus this row and refuses the same
 	conflicts. A save through the user (form, role profile, ``add_roles``, Helpdesk agent) does not run child hooks, so
-	it is guarded once, by the user hook. Rows of other parents and ``Administrator`` are skipped; read-only on the row."""
+	it is guarded once, by the user hook. Rows of other parents and ``Administrator`` are skipped.
+
+	Canonical metadata. Frappe resolves a user's effective roles with ``parenttype = 'User' AND parent = <user>``, and
+	MariaDB compares those text columns case-insensitively (and ignores trailing spaces). A caller-supplied
+	``parenttype`` of ``user`` or ``USER `` therefore grants roles exactly like ``User``. The hook matches the metadata
+	the same way (case-insensitive, whitespace-trimmed), rewrites a matching row to the exact ``User`` / ``roles`` (and
+	to the user's stored name) before it is written, and refuses a row that names a ``User`` parent in any other
+	``parentfield`` (ambiguous: it would grant roles outside the ``roles`` table). Rewriting, not only refusing, keeps a
+	legitimate writer working and leaves stored rows in the form Frappe's own predicates expect.
+
+	Serialised decision: the ``User`` row is locked first and the stored rows are read after the lock (a current read),
+	so two concurrent grants to one user decide one after the other. Writes to different users lock different rows."""
+	if not is_user_role_row(doc):
+		return
+	if normalise(doc.get("parentfield")) not in ("", ROLES_FIELD):
+		_refuse("A role row for a user must be in the roles table.")
+	doc.parenttype, doc.parentfield = USER_DOCTYPE, ROLES_FIELD
+	parent = doc.get("parent")
+	if not parent:
+		return
+	name = _lock_user(parent)
+	if not name:
+		return
+	doc.parent = name
+	if name == "Administrator":
+		return
+	rows = _locked_role_rows(name)
+	stored = {role for _row, role in rows}
+	held = {role for row, role in rows if doc.is_new() or row != doc.name} | {doc.get("role")}
+	_refuse_conflict(staff_role_conflict(held, stored))
+
+
+USER_DOCTYPE = "User"
+ROLES_FIELD = "roles"
+
+
+def normalise(value: Any) -> str:
+	"""Metadata the way the database compares it: trimmed and case-folded. Pure."""
+	return str(value or "").strip().casefold()
+
+
+def is_user_role_row(doc: Any) -> bool:
+	"""True when a ``Has Role`` row's ``parenttype`` names ``User`` the way Frappe's role predicate matches it (any
+	case, surrounding whitespace ignored). Pure; the one place the role-change side effects classify a row."""
+	return normalise(doc.get("parenttype")) == normalise(USER_DOCTYPE)
+
+
+def _lock_user(user: str) -> str | None:
+	"""Lock the ``User`` row for the rest of the transaction and return its stored name (``None`` when there is none).
+	Every decision on a user's roles takes this lock first, so decisions on one user run one after the other and
+	decisions on different users never wait on each other."""
 	import frappe
 
-	parent = doc.get("parent")
-	if doc.get("parenttype") != "User" or not parent or parent == "Administrator":
-		return
-	rows = frappe.get_all("Has Role", filters={"parenttype": "User", "parent": parent}, fields=["name", "role"])
-	stored = {row.role for row in rows}
-	held = {row.role for row in rows if doc.is_new() or row.name != doc.name} | {doc.get("role")}
-	_refuse_conflict(staff_role_conflict(held, stored))
+	return frappe.db.get_value("User", user, "name", for_update=True)
+
+
+def _locked_role_rows(user: str) -> list[tuple[str, str]]:
+	"""The user's stored ``(row name, role)`` pairs as a current, locking read. Call it only after ``_lock_user``: a
+	plain read can come from an older snapshot, a locking read sees what other transactions have committed."""
+	import frappe
+
+	rows = frappe.db.sql(
+		"SELECT name, role FROM `tabHas Role` WHERE parenttype = 'User' AND parent = %s FOR UPDATE", (user,)
+	)
+	return [(row[0], row[1]) for row in rows]
+
+
+def _refuse(message: str) -> None:
+	import frappe
+
+	frappe.throw(message, frappe.PermissionError)
 
 
 def _refuse_conflict(conflict: frozenset[str]) -> None:

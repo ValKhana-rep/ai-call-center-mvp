@@ -134,86 +134,117 @@ def test_has_role_hooks_are_registered() -> None:
     assert f'"validate": "{row_hook}"' in block
 
 
-class _Row(dict[str, Any]):
-    __getattr__ = dict.__getitem__
-
-
 class _Doc(dict[str, Any]):
     __getattr__ = dict.get
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        self[key] = value
 
     def is_new(self) -> bool:
         return self.get("name") is None
 
 
+class _Refused(Exception):
+    pass
+
+
 def _run_row_hook(
-    monkeypatch: pytest.MonkeyPatch, stored: list[tuple[str, str]], doc: dict[str, Any]
-) -> str | None:
-    """Run the Has Role row hook against a fake ``frappe`` whose ``get_all`` returns ``stored``."""
+    monkeypatch: pytest.MonkeyPatch,
+    stored: list[tuple[str, str]],
+    doc: dict[str, Any],
+    users: tuple[str, ...] = ("u", "Administrator"),
+) -> tuple[str | None, _Doc, list[str]]:
+    """Run the Has Role row hook against a fake ``frappe``.
+
+    ``db.get_value`` resolves a user case-insensitively (as MariaDB does).
+    ``db.sql`` returns ``stored``.
+    Returns (refusal, the document after the hook, call log)."""
     import sys
     import types
 
-    class PermissionError_(Exception):
-        pass
-
-    thrown: list[str] = []
+    log: list[str] = []
 
     def throw(message: str, exc: type[Exception] = Exception) -> None:
-        thrown.append(message)
         raise exc(message)
 
+    def get_value(doctype: str, name: str, field: str, for_update: bool = False) -> str | None:
+        log.append(f"lock:{name}" if for_update else f"read:{name}")
+        return next((u for u in users if u.casefold() == str(name).strip().casefold()), None)
+
+    def sql(query: str, values: Any = None) -> list[tuple[str, str]]:
+        assert "FOR UPDATE" in query, "the stored roles must be a current (locking) read"
+        log.append(f"rows:{values[0]}")
+        return list(stored)
+
     fake = types.ModuleType("frappe")
-    fake.PermissionError = PermissionError_  # type: ignore[attr-defined]
+    fake.PermissionError = _Refused  # type: ignore[attr-defined]
     fake.throw = throw  # type: ignore[attr-defined]
-    fake.get_all = lambda *a, **k: [_Row(name=n, role=r) for n, r in stored]  # type: ignore[attr-defined]
+    fake.db = types.SimpleNamespace(get_value=get_value, sql=sql)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "frappe", fake)
+    row = _Doc(doc)
     try:
-        guard.refuse_staff_role_on_ai_principal_row(_Doc(doc))
-    except PermissionError_:
-        return thrown[0]
-    return None
+        guard.refuse_staff_role_on_ai_principal_row(row)
+    except _Refused as exc:
+        return str(exc), row, log
+    return None, row, log
+
+
+_U = {"parent": "u", "parenttype": "User", "parentfield": "roles"}
 
 
 @pytest.mark.parametrize(
     ("stored", "doc", "refused"),
     [
         # insert: an AI principal given a desk role, and a desk holder given an AI role
-        ([("r1", "AI Receptionist")], {"parent": "u", "parenttype": "User", "role": STAFF}, True),
-        ([("r1", MANAGER)], {"parent": "u", "parenttype": "User", "role": "AI Automation"}, True),
+        ([("r1", "AI Receptionist")], {**_U, "role": STAFF}, True),
+        ([("r1", MANAGER)], {**_U, "role": "AI Automation"}, True),
         # insert: unrelated roles, and a role the user already holds
-        (
-            [("r1", "AI Receptionist")],
-            {"parent": "u", "parenttype": "User", "role": "Sales User"},
-            False,
-        ),
-        ([("r1", STAFF)], {"parent": "u", "parenttype": "User", "role": "Sales User"}, False),
-        ([("r1", MANAGER)], {"parent": "u", "parenttype": "User", "role": MANAGER}, False),
+        ([("r1", "AI Receptionist")], {**_U, "role": "Sales User"}, False),
+        ([("r1", STAFF)], {**_U, "role": "Sales User"}, False),
+        ([("r1", MANAGER)], {**_U, "role": MANAGER}, False),
         # update: the stored row is re-pointed at a desk role (the PUT bypass), or left as it is
         (
             [("r1", "AI Receptionist"), ("r2", "Sales User")],
-            {"name": "r2", "parent": "u", "parenttype": "User", "role": STAFF},
+            {**_U, "name": "r2", "role": STAFF},
             True,
         ),
         (
             [("r1", "AI Receptionist"), ("r2", "Sales User")],
-            {"name": "r2", "parent": "u", "parenttype": "User", "role": "Sales User"},
+            {**_U, "name": "r2", "role": "Sales User"},
             False,
         ),
         # legacy user with both roles: re-saving a row without changing it is not refused
-        (
-            [("r1", "AI Receptionist"), ("r2", STAFF)],
-            {"name": "r2", "parent": "u", "parenttype": "User", "role": STAFF},
-            False,
-        ),
+        ([("r1", "AI Receptionist"), ("r2", STAFF)], {**_U, "name": "r2", "role": STAFF}, False),
         # other parents and Administrator are skipped
         (
             [("r1", "AI Receptionist")],
             {"parent": "u", "parenttype": "Role Profile", "role": STAFF},
             False,
         ),
+        ([("r1", "AI Receptionist")], {**_U, "parent": "Administrator", "role": STAFF}, False),
+        # variant-case or padded metadata is the same row for the database: still refused
+        ([("r1", "AI Receptionist")], {**_U, "parenttype": "user", "role": STAFF}, True),
         (
             [("r1", "AI Receptionist")],
-            {"parent": "Administrator", "parenttype": "User", "role": STAFF},
-            False,
+            {**_U, "parenttype": "USER ", "parentfield": "Roles", "role": STAFF},
+            True,
+        ),
+        (
+            [("r1", "AI Receptionist")],
+            {**_U, "parenttype": " uSeR", "parentfield": "", "role": MANAGER},
+            True,
+        ),
+        ([("r1", MANAGER)], {**_U, "parenttype": "uSER", "role": "AI Trusted Runtime"}, True),
+        # the parent is resolved by its stored name, so a differently cased parent is the same user
+        ([("r1", "AI Receptionist")], {**_U, "parent": "U", "role": STAFF}, True),
+        ([("r1", "AI Receptionist")], {**_U, "parent": "ADMINISTRATOR", "role": STAFF}, False),
+        # positive controls on a variant row: a harmless role is accepted
+        ([("r1", "AI Receptionist")], {**_U, "parenttype": "USER", "role": "Sales User"}, False),
+        # a User parent in some other table is ambiguous: refused with its own message
+        (
+            [("r1", "AI Receptionist")],
+            {**_U, "parentfield": "block_modules", "role": "Sales User"},
+            True,
         ),
     ],
 )
@@ -223,7 +254,72 @@ def test_has_role_row_hook_applies_the_same_rule(
     doc: dict[str, Any],
     refused: bool,
 ) -> None:
-    message = _run_row_hook(monkeypatch, stored, doc)
-    assert (message is not None) is refused
-    if refused:
-        assert message is not None and "An AI principal cannot also hold a staff role" in message
+    refusal, _row, _log = _run_row_hook(monkeypatch, stored, doc)
+    assert (refusal is not None) is refused
+
+
+def test_has_role_row_hook_refuses_with_the_guard_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    message, _row, _log = _run_row_hook(
+        monkeypatch, [("r1", "AI Receptionist")], {**_U, "role": STAFF}
+    )
+    assert message is not None and "An AI principal cannot also hold a staff role" in message
+
+
+@pytest.mark.parametrize("parenttype", ["user", "USER", " User ", "uSeR  "])
+def test_has_role_row_hook_canonicalises_matching_metadata(
+    monkeypatch: pytest.MonkeyPatch, parenttype: str
+) -> None:
+    message, row, _log = _run_row_hook(
+        monkeypatch,
+        [("r1", "AI Receptionist")],
+        {
+            **_U,
+            "parent": "U",
+            "parenttype": parenttype,
+            "parentfield": "ROLES",
+            "role": "Sales User",
+        },
+    )
+    assert message is None
+    assert (row["parenttype"], row["parentfield"], row["parent"]) == ("User", "roles", "u")
+
+
+def test_has_role_row_hook_leaves_other_parents_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
+    message, row, log = _run_row_hook(
+        monkeypatch,
+        [],
+        {"parent": "rp", "parenttype": "Role Profile", "parentfield": "roles", "role": STAFF},
+    )
+    assert message is None and log == []
+    assert (row["parenttype"], row["parentfield"], row["parent"]) == ("Role Profile", "roles", "rp")
+
+
+def test_has_role_row_hook_locks_the_user_before_it_reads_the_roles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _message, _row, log = _run_row_hook(
+        monkeypatch, [("r1", "AI Receptionist")], {**_U, "role": "Sales User"}
+    )
+    assert log == ["lock:u", "rows:u"]
+    # writes to a different user lock a different row and never the first one
+    _message, _row, log = _run_row_hook(
+        monkeypatch, [], {**_U, "parent": "v", "role": "Sales User"}, users=("u", "v")
+    )
+    assert log == ["lock:v", "rows:v"]
+
+
+@pytest.mark.parametrize(
+    "module", ["staff_sessions.py", "booking_guard.py"], ids=["staff-sessions", "booking-guard"]
+)
+def test_role_change_side_effects_classify_rows_with_the_shared_matcher(module: str) -> None:
+    source = (PACKAGE / module).read_text(encoding="utf-8")
+    assert "is_user_role_row" in source
+    assert 'get("parenttype") == "User"' not in source
+    assert 'get("parenttype") != "User"' not in source
+
+
+def test_row_matcher_is_case_and_whitespace_insensitive() -> None:
+    for value in ("User", "user", "USER", " User", "User  "):
+        assert guard.is_user_role_row({"parenttype": value}), value
+    for other in ("Role Profile", "Users", "", None):
+        assert not guard.is_user_role_row({"parenttype": other}), other
