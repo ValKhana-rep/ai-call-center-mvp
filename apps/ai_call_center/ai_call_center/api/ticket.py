@@ -310,6 +310,16 @@ def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 	keyed=True,
 	session=sessions.REQUIRED,  # INTEGRATION: bound X-AI-Session (anonymous allowed), as booking.*
 )
+def _notify_warm_transfer(ticket: str, request_type: str, summary: str) -> None:
+	"""P2 staff join: a warm_transfer escalation notifies the eligible staff (after commit, handoff enabled
+	in site config). Imported here because ``ai_call_center.handoff`` imports this module."""
+	if request_type != "warm_transfer":
+		return
+	from ai_call_center import handoff as staff_handoff
+
+	staff_handoff.notify_escalation(ticket=ticket, summary=summary)
+
+
 def escalate(request_type: str, summary: str, existing_ticket_id: str | None) -> Outcome:
 	"""Request human assistance. Without ``existing_ticket_id``: a new assistance ticket (unlinked for an
 	anonymous caller). With it: verified, current caller and own ticket only (OC-23). The handoff status is
@@ -340,6 +350,7 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 			handoff=handoff,
 			handoff_type=request_type,
 		)
+		_notify_warm_transfer(name, request_type, summary)
 		return _created(name, decision, caller, result(op, name))
 
 	def execute_existing(op: Any) -> journal.DomainResult:
@@ -359,6 +370,7 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 					"ai_handoff_type": request_type,
 				},
 			)
+		_notify_warm_transfer(str(row.name), request_type, summary)
 		return journal.DomainResult(
 			data=result(op, str(row.name)),
 			target_doctype=TICKET,

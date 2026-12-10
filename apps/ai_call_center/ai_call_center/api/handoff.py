@@ -99,6 +99,36 @@ def request_grant(ticket_id: str) -> dict[str, Any]:
 
 
 @ai_method(
+	roles=handoff.STAFF_ROLES,
+	methods=("POST",),
+	fields={"ticket_id": text(1, 140)},
+)
+def release(ticket_id: str) -> dict[str, Any]:
+	"""Revoke the calling staff user's OWN pending grants for ``ticket_id`` (they left or declined), so
+	another eligible staff user can claim the call. Same gates as ``request_grant``: a caller who is not an
+	eligible agent is 403; a ticket they cannot see is one 404. Never affects the AI or another user's grant."""
+	req = current_request()
+	user = frappe.session.user
+	if handoff.staff_refusal(user, fresh=False):
+		raise Forbidden(handoff.STAFF_NOT_AUTHORIZED)
+	if not handoff.ticket_permitted(user, ticket_id):
+		raise NotFound("ticket_not_visible")
+	revoked = handoff.release(ticket_id)
+	log_action(
+		action=req.method if req else "",
+		role=req.role if req else "",
+		result_code="ok",
+		outcome="success",
+		reason="grant_released" if revoked else "nothing_to_release",
+		target_doctype=TICKET,
+		target_name=ticket_id,
+		correlation_id=req.correlation_id if req else None,
+		allowed_diff={"grants_revoked": [None, revoked]},
+	)
+	return {"ticket_id": ticket_id, "released": revoked}
+
+
+@ai_method(
 	roles=(AI_TRUSTED_RUNTIME,),
 	methods=("GET",),
 	session=sessions.REQUIRED,

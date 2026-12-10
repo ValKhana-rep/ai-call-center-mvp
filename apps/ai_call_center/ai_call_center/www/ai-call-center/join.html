@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Join AI call</title>
+<style>
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 46rem; margin: 1.5rem auto; padding: 0 1rem; color: #1b1b1b; background: #fff; }
+  .notice { border: 1px solid #d4a72c; background: #fff3cd; padding: .6rem .8rem; border-radius: 6px; }
+  .notice[hidden] { display: none; }
+  fieldset { border: 1px solid #ccc; border-radius: 6px; margin: 1rem 0; padding: .6rem .9rem .9rem; }
+  legend { font-weight: 600; padding: 0 .3rem; }
+  button { font: inherit; padding: .35rem .8rem; margin: .4rem .4rem 0 0; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem .8rem; margin: .4rem 0; }
+  dt { font-weight: 600; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  ul { padding-left: 1.2rem; }
+  a { color: #0b5394; }
+</style>
+</head>
+<body>
+<h1 style="font-size:1.25rem">Join AI call</h1>
+
+<div id="insecure" class="notice" hidden>
+  The microphone needs a secure connection. Open this page over <strong>https://</strong> (or on localhost), then try again.
+</div>
+<div id="unavailable" class="notice" hidden>
+  This call is not available to you. It may have been taken, finished, or it may not be assigned to you.
+</div>
+<div id="unconfigured" class="notice" hidden>
+  The call join is not configured on this site. Ask an administrator to set the handoff settings.
+</div>
+
+<fieldset id="ticket-panel" hidden>
+  <legend>Ticket</legend>
+  <dl>
+    <dt>Ticket</dt><dd id="t-id"></dd>
+    <dt>Subject</dt><dd id="t-subject"></dd>
+    <dt>Status</dt><dd id="t-status"></dd>
+    <dt>Priority</dt><dd id="t-priority"></dd>
+    <dt>Team</dt><dd id="t-team"></dd>
+    <dt>Customer</dt><dd id="t-customer"></dd>
+  </dl>
+  <p>Notes and ticket updates are made on the Helpdesk ticket: <a id="t-link" href="#" target="_blank" rel="noopener">open in Helpdesk</a>.</p>
+</fieldset>
+
+<fieldset id="call-panel" hidden>
+  <legend>Call</legend>
+  <button id="join" type="button">Join with my microphone</button>
+  <button id="mute" type="button" disabled>Mute</button>
+  <button id="leave" type="button" disabled>Leave</button>
+  <button id="start-audio" type="button" hidden>Enable call audio</button>
+  <dl>
+    <dt>Request</dt><dd id="grant-state">not requested</dd>
+    <dt>Connection</dt><dd id="conn-state">disconnected</dd>
+    <dt>Microphone</dt><dd id="mic-state">off</dd>
+    <dt>Error</dt><dd id="error">none</dd>
+  </dl>
+  <p>People in the call:</p>
+  <ul id="participants"><li>nobody yet</li></ul>
+  <p>Leaving before the handoff completes returns the caller to the AI receptionist. The handoff completes only when the
+    server records it; this page cannot see that record, so check the ticket in Helpdesk.</p>
+</fieldset>
+
+<script type="application/json" id="join-state">{{ join_state | tojson }}</script>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js"
+        integrity="sha384-GpoGEkJlx2sLomFuCCD/fOOaQojhrcwfW03ncXAYsWGWrC3G72awbt2c21WDrOvH"
+        crossorigin="anonymous"></script>
+<script src="/assets/ai_call_center/js/staff_join.js"></script>
+</body>
+</html>

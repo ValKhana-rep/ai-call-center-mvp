@@ -26,14 +26,15 @@ from __future__ import annotations
 import hashlib
 import secrets
 from typing import Any
+from urllib.parse import quote
 
 import frappe
 from frappe.model.document import Document
-from frappe.utils import add_to_date, get_datetime, now_datetime
+from frappe.utils import add_to_date, get_datetime, get_url, now_datetime
 
-from ai_call_center import boundary, journal, sessions
+from ai_call_center import boundary, call_redaction, journal, sessions
 from ai_call_center.api.ticket import CLOSED_CATEGORY
-from ai_call_center.boundary import InProgress, NotFound, PolicyRefused, trusted_write
+from ai_call_center.boundary import Conflict, InProgress, NotFound, PolicyRefused, trusted_write
 
 DOCTYPE = "AI Handoff Grant"
 TICKET = "HD Ticket"
@@ -58,6 +59,22 @@ ALREADY_TRANSFERRED = "handoff_already_transferred"
 STAFF_NOT_AUTHORIZED = "staff_not_authorized"
 PARTICIPANT_MISMATCH = "participant_mismatch"
 TOKEN_IN_QUERY = "secret_in_query_string"  # audited reason of boundary ``body_only`` fields (the token)
+CLAIMED_BY_OTHER = "handoff_already_claimed"  # another staff user holds a live grant for this ticket
+
+# Realtime escalation notice (P2, staff join widget). ACC-namespaced: never Telephony's ``exotel_call``.
+CALL_ESCALATION_EVENT = "acc_call_escalation"
+HANDOFF_ENABLED_CONF = "ai_call_center_handoff_enabled"  # site config: the browser handoff is on
+HANDOFF_ENDPOINT_CONF = "ai_call_center_handoff_endpoint"  # worker room-token endpoint (http(s), private)
+LIVEKIT_URL_CONF = "ai_call_center_livekit_url"  # the LiveKit server URL the join page connects to (wss)
+JOIN_PAGE = "/ai-call-center/join"
+SUMMARY_MAX = 140
+
+
+class HandoffClaimed(Conflict):
+	"""The ticket's call is already claimed by another staff user's live grant (HTTP 409, audited)."""
+
+	code = "handoff_claimed"
+	outcome = "conflict"
 
 
 def token_hash(handoff_token: str) -> str:
@@ -213,6 +230,10 @@ def issue(*, session_id: str, ticket: str, escalation_operation: str) -> tuple[D
 		raise NotFound(NO_PENDING_HANDOFF)  # completed, closed or replaced since the unlocked read
 	if pending[2] not in LIVE_TRANSFER_TYPES:
 		raise PolicyRefused(NOT_LIVE_TRANSFER)
+	# The claim: one live grant per call. Runs under the session lock (serialized with every other
+	# issuer of this call), so exactly one staff user can hold a grant; a second one is refused (409).
+	if _live_grant_of_other_user(ticket, user):
+		raise HandoffClaimed(CLAIMED_BY_OTHER)
 	handoff_token = secrets.token_urlsafe(TOKEN_BYTES)
 	doc = frappe.get_doc(
 		{
@@ -300,3 +321,126 @@ def pending_grants(session_id: str) -> list[Document]:
 
 def display_name(user: str) -> str:
 	return str(frappe.db.get_value("User", user, "full_name") or user)
+
+
+# --- one claim per call; release; realtime escalation notice; join page view ----------------------
+
+
+def _live_grant_of_other_user(ticket: str, user: str) -> bool:
+	"""Whether another staff user holds a pending, unexpired grant for ``ticket``. Read under the session
+	lock taken by :func:`issue` (every issuer of one call is serialized there), so the answer is current."""
+	return bool(
+		frappe.db.exists(
+			DOCTYPE,
+			{
+				"ticket": ticket,
+				"status": "pending",
+				"staff_user": ["!=", user],
+				"expires_at": [">", now_datetime()],
+			},
+		)
+	)
+
+
+def release(ticket: str) -> int:
+	"""Revoke the CALLING staff user's own pending grants for ``ticket`` (they left or declined before the
+	human was admitted), so another eligible staff user can claim the call. Never touches the AI, the
+	ticket or another user's grant. Returns the number revoked (``handoff.release``)."""
+	user = frappe.session.user
+	frappe.db.rollback()  # nothing has been written in this request yet
+	pending = pending_handoff(ticket)
+	if pending is None:
+		return 0  # no pending handoff: nothing of this user's can be live on it
+	session_id = pending[0]
+	if not _lock_row("SELECT name FROM `tabAI Session` WHERE name = %s FOR UPDATE", session_id):
+		raise NotFound("session_not_active")
+	revoked = 0
+	for name in frappe.get_all(
+		DOCTYPE,
+		filters={"ticket": ticket, "staff_user": user, "status": "pending", "session": session_id},
+		pluck="name",
+	):
+		doc = _locked_get(name)
+		if doc.status == "pending":
+			_revoke(doc, "released")
+			revoked += 1
+	return revoked
+
+
+def escalation_recipients(ticket: str) -> list[str]:
+	"""The staff users who may see a pending call on ``ticket``: members of the ticket's team (``HD Team
+	Member``) who pass the SAME gates as ``handoff.request_grant`` (staff role, active Helpdesk agent,
+	native write on the ticket). Sorted; never the AI principals."""
+	team = frappe.db.get_value(TICKET, ticket, "agent_group")
+	if not team:
+		return []
+	members = sorted(
+		{
+			str(user)
+			for user in frappe.get_all("HD Team Member", filters={"parent": team}, pluck="user")
+			if user
+		}
+	)
+	return [user for user in members if staff_refusal(user, fresh=False) is None and ticket_permitted(user, ticket)]
+
+
+def masked_summary(text: str) -> str:
+	"""The caller summary as staff may see it in the notice: phone numbers, e-mail addresses and secrets
+	masked by the CALL-01/LEAK-01 redaction, then capped. No name, number or contact field is sent."""
+	masked = call_redaction.redact(call_redaction.redact_contact(text)[0])[0]
+	return masked[:SUMMARY_MAX]
+
+
+def join_url(ticket: str) -> str:
+	return get_url(f"{JOIN_PAGE}?ticket={quote(ticket, safe='')}")
+
+
+def notify_escalation(*, ticket: str, summary: str) -> list[str]:
+	"""Publish one ``acc_call_escalation`` notice per eligible staff user, when the browser handoff is
+	enabled in site config. Delivered only after the escalation commits (``after_commit``), so a rolled-back
+	escalation notifies nobody. Payload: ticket id, masked summary, join URL. Returns the recipients."""
+	if not frappe.conf.get(HANDOFF_ENABLED_CONF):
+		return []
+	recipients = escalation_recipients(ticket)
+	payload = {"ticket_id": ticket, "summary": masked_summary(summary), "join_url": join_url(ticket)}
+	for user in recipients:
+		frappe.publish_realtime(CALL_ESCALATION_EVENT, payload, user=user, after_commit=True)
+	return recipients
+
+
+def join_config() -> dict[str, str] | None:
+	"""Non-secret join-page settings from site config, or ``None`` when either is missing or malformed.
+	The endpoint must be an http(s) address (private or loopback in practice; the worker has no TLS) and
+	the LiveKit URL must be ``wss://``."""
+	endpoint = str(frappe.conf.get(HANDOFF_ENDPOINT_CONF) or "").strip()
+	livekit = str(frappe.conf.get(LIVEKIT_URL_CONF) or "").strip()
+	if not endpoint.startswith(("http://", "https://")) or not livekit.startswith("wss://"):
+		return None
+	return {"endpoint": endpoint, "livekit_url": livekit}
+
+
+def join_view(ticket: str) -> dict[str, Any] | None:
+	"""What the join page shows for ``ticket``: read-only ticket context through the caller's OWN
+	permissions (native ``read`` on the ticket and, for the customer, on ``HD Customer``). ``None`` for every
+	case the caller may not see (not staff, not permitted, no pending call): one identical answer."""
+	user = frappe.session.user
+	if not user or user == "Guest" or staff_refusal(user, fresh=False) or not ticket_permitted(user, ticket):
+		return None
+	pending = pending_handoff(ticket)
+	if pending is None or pending[2] not in LIVE_TRANSFER_TYPES:
+		return None
+	doc = frappe.get_doc(TICKET, ticket)
+	doc.check_permission("read")
+	customer = None
+	if doc.get("customer") and frappe.has_permission("HD Customer", "read", doc=doc.customer, user=user):
+		customer = frappe.db.get_value("HD Customer", doc.customer, "customer_name") or doc.customer
+	return {
+		"ticket_id": ticket,
+		"subject": str(doc.subject or ""),
+		"status": str(doc.status or ""),
+		"priority": str(doc.priority or ""),
+		"team": str(doc.agent_group or ""),
+		"customer": str(customer or ""),
+		"helpdesk_url": get_url(f"/helpdesk/tickets/{quote(ticket, safe='')}"),
+		"display_name": display_name(user),
+	}

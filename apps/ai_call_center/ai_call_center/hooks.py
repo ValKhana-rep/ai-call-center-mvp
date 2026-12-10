@@ -96,6 +96,9 @@ after_request = ["ai_call_center.boundary.after_request"]
 # G3: the Desk notification counter for Event calls the native get_events in Python (not interceptable by name).
 notification_config = "ai_call_center.desk_guard.get_notification_config"
 
+# P2 staff join: a "Join AI call" button on the Desk HD Ticket form while a warm transfer is pending.
+doctype_js = {"HD Ticket": "public/js/hd_ticket_join.js"}
+
 # Setup wizard guard (Frappe upstream gap, docs/12 §1.11): the setup wizard's whitelisted writers and the signup
 # reader are refused for every session user except Administrator, on every transport. Upstream Telephony's
 # Twilio application list is refused for every session user except System Manager and Administrator (upstream_guard).
