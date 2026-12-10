@@ -21,7 +21,7 @@ from unittest.mock import patch
 import frappe
 from frappe.installer import update_site_config
 
-from ai_call_center import boundary, flow_guard, management, nod_access, nod_mcp
+from ai_call_center import boundary, flow_guard, flow_pilot_policy, management, nod_access, nod_mcp
 from ai_call_center.api import management as api_management
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 
@@ -123,11 +123,20 @@ def mask_available(test: Any) -> None:
 	test.addCleanup(patcher.stop)
 
 
-def pilot_allowed(test: Any, agents: tuple[str, ...] = (AGENT,)) -> None:
-	"""Simulate PR #52 adding the pilot agent to ``flow_guard.FLOW_ALLOWED_AGENTS`` (empty in PR #45), restored after."""
+def pilot_allowed(
+	test: Any, agents: tuple[str, ...] = (AGENT,), accounts: tuple[str, ...] | None = (OWNER,)
+) -> None:
+	"""Simulate PR #52 adding the pilot agent to ``flow_guard.FLOW_ALLOWED_AGENTS`` (empty in PR #45), restored after.
+
+	Also names ``accounts`` on the pilot-account allowlist (site config, round 3 self-grant control): ``OWNER`` by default,
+	``None`` leaves the list unset."""
 	patcher = patch.object(flow_guard, "FLOW_ALLOWED_AGENTS", frozenset(agents))
 	patcher.start()
 	test.addCleanup(patcher.stop)
+	if accounts is not None:
+		conf = patch.dict(frappe.conf, {flow_pilot_policy.PILOT_ACCOUNTS_KEY: list(accounts)})
+		conf.start()
+		test.addCleanup(conf.stop)
 
 
 class _Audited(BoundaryTestCase):
@@ -1349,6 +1358,8 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				return ["TRG-B", "TRG-A"]
 			if doctype == "Flow Agent":
 				return ["Guest Helper"]
+			if doctype == "Has Role" and filters and filters.get("role") == "System Manager":
+				return ["a@example.test", "unrelated.admin@example.test"]
 			if doctype == "Has Role" and filters and filters.get("role") == flow_guard.FLOW_PILOT_ROLE:
 				return ["a@example.test"]
 			if doctype == "Flow Knowledge Source":
@@ -1395,6 +1406,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				"flow_sessions_not_admitted": ["b@example.test on Assistant"],
 				"flow_agents_outside_allowed_set": ["Assistant"],
 				"flow_user_holders_without_pilot_role": ["b@example.test"],
+				"flow_system_manager_pilot_holders": ["a@example.test"],
 				"flow_model_configuration": ["Flow Settings.small_model: helper"],
 				"flow_models_outside_approved_set": ["Spare Model"],
 				"flow_knowledge_sources": ["KS-1", "KS-2"],
@@ -1413,6 +1425,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 		self.assertIn("flow_sessions_not_admitted: b@example.test on Assistant", message)
 		self.assertIn("flow_agents_outside_allowed_set: Assistant", message)
 		self.assertIn("flow_user_holders_without_pilot_role: b@example.test", message)
+		self.assertIn("flow_system_manager_pilot_holders: a@example.test", message)
 		self.assertIn("flow_model_configuration: Flow Settings.small_model: helper", message)
 		self.assertIn("flow_models_outside_approved_set: Spare Model", message)
 		self.assertIn("flow_knowledge_sources: KS-1, KS-2", message)
@@ -1804,11 +1817,43 @@ class TestPilotOnlyAdmission(_Audited):
 			with self.subTest(roles=roles):
 				self.refused(OWNER, AGENT, roles)
 
-	def test_a_system_manager_who_holds_the_pilot_role_is_the_pilot(self) -> None:
-		"""The role, not the title, decides: there is no System Manager bypass in either direction."""
-		pilot_allowed(self)
-		self.admit(OWNER, AGENT, ["System Manager", "Flow User", MANAGER])
+	def test_a_system_manager_who_grants_themself_the_pilot_role_is_refused_even_when_allowlisted(
+		self,
+	) -> None:
+		"""Round 3 (docs/12 §2.7): the role alone does not bind a System Manager, who can grant it to themself. The
+		allowlisted owner here holds the pilot role AND System Manager: refused."""
+		pilot_allowed(self)  # OWNER is on the allowlist
+		self.refused(OWNER, AGENT, ["System Manager", "Flow User", MANAGER])
+		self.refused(OWNER, AGENT, [MANAGER, "System Manager"])
+
+	def test_an_allowlisted_plain_pilot_is_admitted(self) -> None:
+		"""Positive control: the allowlist admits, it does not refuse everything."""
+		pilot_allowed(self, accounts=(OWNER, "second.pilot@example.test"))
+		self.admit(OWNER, AGENT, ["Flow User", MANAGER])
+		self.admit("second.pilot@example.test", AGENT, [MANAGER])
 		self.log_action.assert_not_called()
+
+	def test_a_pilot_who_is_not_on_the_allowlist_is_refused(self) -> None:
+		pilot_allowed(self, accounts=("someone.else@example.test",))
+		self.refused(OWNER, AGENT, ["Flow User", MANAGER])
+		self.assertNotIn("someone.else", str(self.log_action.call_args.kwargs))
+
+	def test_administrator_is_refused_even_when_allowlisted(self) -> None:
+		pilot_allowed(self, accounts=("Administrator", "Guest", OWNER))
+		for owner in ("Administrator", "Guest"):
+			with self.subTest(owner=owner):
+				self.refused(owner, AGENT, [MANAGER, "System Manager"])
+
+	def test_an_empty_or_missing_allowlist_admits_nobody(self) -> None:
+		for accounts in ((), None):
+			with self.subTest(accounts=accounts):
+				pilot_allowed(self, accounts=accounts)
+				for value in ([], "", "  ", None):
+					with patch.dict(frappe.conf, {flow_pilot_policy.PILOT_ACCOUNTS_KEY: value}):
+						self.refused(OWNER, AGENT, [MANAGER])
+		with patch.dict(frappe.conf):
+			frappe.conf.pop(flow_pilot_policy.PILOT_ACCOUNTS_KEY, None)
+			self.refused(OWNER, AGENT, [MANAGER])
 
 	def test_a_non_pilot_agent_is_refused_for_the_pilot_role(self) -> None:
 		pilot_allowed(self)
@@ -2023,6 +2068,32 @@ class TestAdmissionFindings(_Audited):
 			)
 		with patch.object(frappe, "get_all", return_value=[]):
 			self.assertEqual(flow_guard._flow_user_holders_without_pilot_role(), [])
+
+	def test_system_manager_holders_of_the_pilot_role_or_flow_user_are_listed_by_name_only(self) -> None:
+		holders = {
+			"System Manager": ["sm.pilot@example.test", "sm.flow@example.test", "sm.plain@example.test"],
+			flow_guard.FLOW_PILOT_ROLE: ["sm.pilot@example.test", "pilot@example.test"],
+			flow_guard.FLOW_USER_ROLE: [
+				"sm.flow@example.test",
+				"sm.flow@example.test",
+				"flow.only@example.test",
+			],
+		}
+		seen: list[dict[str, Any]] = []
+
+		def get_all(doctype: str, filters: dict[str, Any] | None = None, **kwargs: Any) -> list[str]:
+			seen.append({"doctype": doctype, **(filters or {}), **kwargs})
+			return holders.get((filters or {}).get("role"), [])
+
+		with patch.object(frappe, "get_all", side_effect=get_all):
+			found = flow_guard._system_manager_pilot_holders()
+		self.assertEqual(
+			found, ["sm.flow@example.test", "sm.pilot@example.test"]
+		)  # names only, sorted, no plain SM
+		self.assertTrue(all(call["doctype"] == "Has Role" and call["pluck"] == "parent" for call in seen))
+		holders["System Manager"] = []
+		with patch.object(frappe, "get_all", side_effect=get_all):
+			self.assertEqual(flow_guard._system_manager_pilot_holders(), [])
 
 	def test_the_helper_and_embedding_models_are_compared_by_provider_model_id_not_by_document_name(
 		self,

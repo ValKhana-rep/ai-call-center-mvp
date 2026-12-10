@@ -377,3 +377,104 @@ def test_the_pilot_installer_has_no_local_inference_and_never_activates_the_assi
     assert "Inserted disabled: FlowModel.after_insert" in source
     assert source.index('{**values, "enabled": 0}') < source.index("doc.enabled = 1")
     assert "ASSISTANT_AGENT" in source
+
+
+# --- round 3: System Manager self-grant control (docs/12 §2.7) ---
+PILOT = "pilot.one@example.test"
+PILOT_ROLES = ["AI Operations Manager", "Flow User"]
+
+
+def test_the_allowlist_parses_a_list_or_a_comma_string_and_fails_closed() -> None:
+    assert policy.pilot_accounts([PILOT, " b@example.test ", "", None, 7]) == {
+        PILOT,
+        "b@example.test",
+    }
+    assert policy.pilot_accounts(f"{PILOT}, b@example.test,,") == {PILOT, "b@example.test"}
+    raws: tuple[object, ...] = (None, "", "  ,  ", [], (), {}, 5, True, {PILOT: 1})
+    for raw in raws:
+        assert policy.pilot_accounts(raw) == frozenset(), raw
+
+
+def test_an_allowlisted_plain_pilot_is_admitted() -> None:
+    """Positive control: the rule is not a blanket refusal."""
+    allow = policy.pilot_accounts([PILOT])
+    assert policy.account_refusal(PILOT, PILOT_ROLES, allow) is False
+    assert policy.account_refusal(PILOT, [], allow) is False  # roles are the caller's other check
+
+
+def test_a_pilot_who_is_not_allowlisted_is_refused() -> None:
+    allow = policy.pilot_accounts([PILOT])
+    assert policy.account_refusal("other@example.test", PILOT_ROLES, allow) is True
+    assert policy.account_refusal(PILOT.upper(), PILOT_ROLES, allow) is True  # exact names only
+
+
+def test_an_allowlisted_system_manager_is_refused() -> None:
+    allow = policy.pilot_accounts([PILOT])
+    assert policy.account_refusal(PILOT, [*PILOT_ROLES, "System Manager"], allow) is True
+    assert policy.account_refusal(PILOT, ["System Manager"], allow) is True
+
+
+def test_administrator_and_guest_are_refused_even_when_allowlisted_and_holding_every_role() -> None:
+    allow = policy.pilot_accounts(["Administrator", "Guest"])
+    for owner in ("Administrator", "Guest"):
+        assert policy.account_refusal(owner, PILOT_ROLES, allow) is True
+    assert (
+        policy.account_refusal(
+            PILOT, [*PILOT_ROLES, "Administrator"], policy.pilot_accounts([PILOT])
+        )
+        is True
+    )
+
+
+def test_an_empty_allowlist_refuses_everyone() -> None:
+    for owner in (PILOT, "Administrator", "x@example.test", "", None):
+        assert policy.account_refusal(owner, PILOT_ROLES, frozenset()) is True
+    assert policy.account_refusal(PILOT, PILOT_ROLES, policy.pilot_accounts(None)) is True
+
+
+def test_the_guard_applies_the_allowlist_and_lists_system_manager_holders() -> None:
+    source = (MODULE_PATH.parent / "flow_guard.py").read_text(encoding="utf-8")
+    assert "flow_pilot_policy.account_refusal(owner, held, allowlist)" in source
+    assert "flow_pilot_policy.PILOT_ACCOUNTS_KEY" in source
+    assert '"flow_system_manager_pilot_holders": _system_manager_pilot_holders()' in source
+    assert policy.PILOT_ACCOUNTS_KEY == "ai_call_center_flow_pilot_accounts"
+
+
+# --- round 3: ticket subject placeholder (Council C-2) ---
+def test_the_subject_is_withheld_and_the_input_is_untouched() -> None:
+    rows = [
+        {"ticket": "T-1", "subject": "Call back Jane Doe about her fence", "priority": "High"},
+        {"ticket": "T-2", "subject": "", "priority": "Low"},
+        {"ticket": "T-3", "priority": "Low"},  # no readable subject: nothing is added
+    ]
+    before = [dict(row) for row in rows]
+    out = policy.withhold_subjects(rows)
+    assert [r.get("subject") for r in out] == [
+        policy.SUBJECT_PLACEHOLDER,
+        policy.SUBJECT_PLACEHOLDER,
+        None,
+    ]
+    assert "subject" not in out[2]
+    assert "Jane Doe" not in str(out)
+    assert [r["ticket"] for r in out] == ["T-1", "T-2", "T-3"] and out[0]["priority"] == "High"
+    assert rows == before
+    assert policy.withhold_subjects([]) == [] and policy.withhold_subjects(None) == []
+
+
+def test_the_report_withholds_subjects_only_for_a_flow_origin_call() -> None:
+    source = (
+        MODULE_PATH.parent / "ai_call_center" / "report" / "ai_team_queue" / "ai_team_queue.py"
+    ).read_text(encoding="utf-8")
+    flow_branch = "if flow_guard.is_flow_origin():\n\t\t# Council C-2"
+    assert flow_branch in source
+    assert "rows = flow_pilot_policy.withhold_subjects(rows)" in source
+    # the withholding sits in execute (the served result), after queue_rows, before the return
+    execute = source.split("def execute(", 1)[1].split("\n\n\n", 1)[0]
+    assert (
+        execute.index("queue_rows(")
+        < execute.index("is_flow_origin")
+        < execute.index("return columns")
+    )
+    assert (
+        "withhold_subjects" not in source.split("def execute(", 1)[0].split("def queue_rows(", 1)[1]
+    )

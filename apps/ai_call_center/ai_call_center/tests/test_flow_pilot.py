@@ -33,7 +33,13 @@ from ai_call_center import (
 	nod_access,
 	nod_mcp,
 )
-from ai_call_center.tests.test_flow_guard import GENUINE_TOOLS, _Audited, flow_origin
+from ai_call_center.tests.test_flow_guard import (
+	GENUINE_TOOLS,
+	_Audited,
+	flow_background_job,
+	flow_origin,
+	request_at,
+)
 
 AGENT_TITLE = "ACC Management Assistant"
 TITLES = (AGENT_TITLE,)
@@ -86,9 +92,12 @@ def _pilot_world(
 	approval_mode: str = "Ask",
 	agent: str = AGENT_TITLE,
 	caller: str = OWNER,
+	accounts: list[str] | None = None,
+	roles: list[str] | None = None,
 ) -> Iterator[SimpleNamespace]:
 	"""The state a pilot session runs in, with no Flow app and no network: the switch, the stored key, the masking
-	hook, the model row (``facts``) and the session's mode and model. Yields the audit mock and the model lookups."""
+	hook, the model row (``facts``) and the session's mode and model. ``accounts`` is the pilot-account allowlist (default:
+	the one owner) and ``roles`` the owner's roles (default: the pilot role). Yields the audit mock and the model lookups."""
 	lookups: list[Any] = []
 
 	def model_facts(name: Any) -> dict[str, Any] | None:
@@ -96,7 +105,14 @@ def _pilot_world(
 		return dict(facts if facts is not None else GOOD_FACTS)
 
 	with ExitStack() as stack:
-		stack.enter_context(_set_conf(**{flow_pilot.ENABLED_KEY: flag}))
+		stack.enter_context(
+			_set_conf(
+				**{
+					flow_pilot.ENABLED_KEY: flag,
+					flow_pilot_policy.PILOT_ACCOUNTS_KEY: [OWNER] if accounts is None else accounts,
+				}
+			)
+		)
 		audit = stack.enter_context(patch.object(boundary, "log_action"))
 		stack.enter_context(
 			patch.object(boundary, "_commit_audit", side_effect=lambda write: (write(), True)[1])
@@ -110,7 +126,9 @@ def _pilot_world(
 		)
 		stack.enter_context(patch.object(flow_guard, "_agent_violations", return_value=[]))
 		stack.enter_context(patch.object(flow_guard, "_agent_tool_rows", return_value=GENUINE_TOOLS))
-		stack.enter_context(patch.object(frappe, "get_roles", return_value=[nod_access.MANAGER_ROLE]))
+		stack.enter_context(
+			patch.object(frappe, "get_roles", return_value=roles or [nod_access.MANAGER_ROLE])
+		)
 		stack.enter_context(patch.dict(frappe.local.session, {"user": caller}))
 		stack.callback(setattr, frappe.local, "flow_report_read", None)
 		yield SimpleNamespace(audit=audit, lookups=lookups)
@@ -359,6 +377,42 @@ class TestPilotGateWiring(_Audited):
 		self.assertEqual(str(raised.exception), "flow_session_not_admitted")
 		self.assertEqual(world.lookups, [])
 
+	def test_the_callback_is_served_only_for_an_allowlisted_plain_pilot(self) -> None:
+		"""Round 3 self-grant control: the allowlisted pilot is served (positive control); a pilot who is not on the list,
+		an allowlisted System Manager and an empty list are refused at the callback, before any pilot check or model read."""
+		with _pilot_world() as world:
+			_callback(KPI_CALL)  # allowlisted, plain pilot role: reaches the pilot checks and passes
+		world.audit.assert_not_called()
+		for kind, args in (
+			("not allowlisted", {"accounts": ["someone.else@example.test"]}),
+			("empty list", {"accounts": []}),
+			("allowlisted system manager", {"roles": [nod_access.MANAGER_ROLE, "System Manager"]}),
+			("allowlisted administrator role", {"roles": [nod_access.MANAGER_ROLE, "Administrator"]}),
+		):
+			with (
+				self.subTest(kind=kind),
+				_pilot_world(**args) as world,
+				self.assertRaises(flow_guard.FlowToolRefused) as raised,
+			):
+				_callback(KPI_CALL)
+			self.assertEqual(str(raised.exception), "flow_session_not_admitted")
+			self.assertEqual(world.lookups, [])
+
+	def test_a_new_session_of_a_system_manager_on_the_allowlist_is_refused_and_the_audit_names_no_account_list(
+		self,
+	) -> None:
+		with (
+			_pilot_world(
+				roles=[nod_access.MANAGER_ROLE, "System Manager"], accounts=[OWNER, "x@example.test"]
+			),
+			patch.object(boundary, "log_action") as audit,
+			self.assertRaises(flow_guard.FlowSessionRefused) as raised,
+		):
+			flow_guard.admit_flow_session(frappe._dict({"agent": AGENT_TITLE, "owner": OWNER}))
+		self.assertEqual(str(raised.exception), "flow_session_not_admitted")
+		self.assertEqual(audit.call_args.kwargs["details"], {"refusal": "flow_session_not_admitted"})
+		self.assertNotIn("x@example.test", str(audit.call_args.kwargs))
+
 	def test_the_team_queue_filters_stay_the_nod_ones(self) -> None:
 		"""The guard's report and filter allowlist is unchanged: a filter outside it is refused for the pilot too."""
 		bad = {"report_name": "AI Team Queue", "filters": {"raised_by": "x"}}
@@ -516,6 +570,68 @@ class TestPilotGateWiring(_Audited):
 			self._insert(agent="Some Other Agent")
 		self.assertEqual(world.lookups, [])
 		world.audit.assert_not_called()
+
+
+class TestTeamQueueSubjectPlaceholder(FrappeTestCase):
+	"""Council condition C-2: a Flow-served ``AI Team Queue`` result never carries the free-text ticket subject."""
+
+	SUBJECT = "Call Jane Q. Planted about the fence"
+
+	def _rows(self) -> list[dict[str, Any]]:
+		return [
+			{"ticket": "HD-1", "subject": self.SUBJECT, "priority": "High", "team": "Ops"},
+			{"ticket": "HD-2", "subject": "Refund for Jane Q. Planted", "priority": "Low", "team": "Ops"},
+		]
+
+	def _execute(self, rows: list[dict[str, Any]]) -> tuple[list, list, str]:
+		from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
+
+		context = {
+			"fields": ["name", "subject", "priority", "agent_group"],
+			"teams": ["Ops"],
+			"selected": ["Ops"],
+			"status_category": "Open",
+			"as_of": "now",
+			"truncated": False,
+			"by_team": {"Ops": len(rows)},
+			"by_priority": {"High": 1},
+		}
+		with (
+			patch.object(ai_team_queue, "require_caller", return_value="mgr@example.test"),
+			patch.object(ai_team_queue, "queue_rows", return_value=(rows, context)),
+		):
+			return ai_team_queue.execute({})
+
+	def test_the_flow_served_result_has_the_placeholder_and_no_planted_name(self) -> None:
+		with flow_origin({"callback_type": "tool"}):
+			_columns, rows, message = self._execute(self._rows())
+		self.assertEqual({row["subject"] for row in rows}, {flow_pilot_policy.SUBJECT_PLACEHOLDER})
+		self.assertNotIn("Planted", str((rows, message)))
+		self.assertEqual([row["ticket"] for row in rows], ["HD-1", "HD-2"])  # the other columns are untouched
+		self.assertEqual([row["priority"] for row in rows], ["High", "Low"])
+
+	def test_the_flow_background_tool_job_also_gets_the_placeholder(self) -> None:
+		with flow_background_job():
+			_columns, rows, _message = self._execute(self._rows())
+		self.assertEqual({row["subject"] for row in rows}, {flow_pilot_policy.SUBJECT_PLACEHOLDER})
+
+	def test_the_desk_and_native_report_output_is_unchanged(self) -> None:
+		"""Not a Flow origin (a Desk request, or no request at all): the subject column keeps its value."""
+		expected = self._rows()
+		_columns, rows, _message = self._execute(self._rows())
+		self.assertEqual(rows, expected)
+		with request_at("/api/method/frappe.desk.query_report.run", {}, {}):
+			_columns, rows, _message = self._execute(self._rows())
+		self.assertEqual(rows, expected)
+		self.assertEqual(rows[0]["subject"], self.SUBJECT)
+
+	def test_the_subject_column_is_still_declared_so_the_desk_layout_is_unchanged(self) -> None:
+		from ai_call_center.ai_call_center.report.ai_team_queue import ai_team_queue
+
+		with flow_origin({"callback_type": "tool"}):
+			columns, _rows, _message = self._execute(self._rows())
+		self.assertIn("subject", [column["fieldname"] for column in columns])
+		self.assertEqual(columns, ai_team_queue.columns(["name", "subject", "priority", "agent_group"]))
 
 
 class _FakeDoc:

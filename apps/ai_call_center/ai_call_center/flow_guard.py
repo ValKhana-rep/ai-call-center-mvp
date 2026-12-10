@@ -1102,11 +1102,13 @@ def admission_refusal(owner: Any, agent: Any, roles: Iterable[str] | None = None
 	would NOT be admitted today, else None. Used by :func:`admit_flow_session` (a new session) and by :func:`gate` (the
 	callback of a session that may pre-date the guard), so both ask the same question.
 
-	Admitted only when ALL hold (every owner, System Managers included; no exemption):
+	Admitted only when ALL hold (every owner, System Managers included; no exemption, and an allowlisted System Manager is still refused):
 
 	* the owner is a named user, never ``Administrator`` or ``Guest`` (:data:`FLOW_NEVER_ADMITTED_OWNERS`);
 	* the agent is in :data:`FLOW_ALLOWED_AGENTS` (the one pilot agent);
 	* the owner holds :data:`FLOW_PILOT_ROLE`;
+	* the owner is on the pilot-account allowlist (site config ``ai_call_center_flow_pilot_accounts``; empty admits
+	  nobody) and holds neither ``System Manager`` nor ``Administrator`` (:func:`flow_pilot_policy.account_refusal`);
 	* the agent enables no daemon-side tool, Server tool or sub-agent (:func:`_agent_violations`, kept from round 1).
 
 	Reasons: :data:`FLOW_SESSION_NOT_ADMITTED` for the first three, :data:`FLOW_AGENT_SCOPE_REFUSAL` (with the number of
@@ -1115,7 +1117,12 @@ def admission_refusal(owner: Any, agent: Any, roles: Iterable[str] | None = None
 		return FLOW_SESSION_NOT_ADMITTED, 0
 	if not isinstance(agent, str) or agent not in FLOW_ALLOWED_AGENTS:
 		return FLOW_SESSION_NOT_ADMITTED, 0
-	if FLOW_PILOT_ROLE not in set(frappe.get_roles(owner) if roles is None else roles):
+	held = set(frappe.get_roles(owner) if roles is None else roles)
+	if FLOW_PILOT_ROLE not in held:
+		return FLOW_SESSION_NOT_ADMITTED, 0
+	# Self-grant control (docs/12 §2.7): the role alone does not bind a System Manager, who can grant it to themself.
+	allowlist = flow_pilot_policy.pilot_accounts(frappe.conf.get(flow_pilot_policy.PILOT_ACCOUNTS_KEY))
+	if flow_pilot_policy.account_refusal(owner, held, allowlist):
 		return FLOW_SESSION_NOT_ADMITTED, 0
 	violations = _agent_violations(agent)
 	if violations:
@@ -1280,6 +1287,8 @@ def assert_flow_controls() -> dict[str, list[str]]:
 	* ``flow_agents_outside_allowed_set``: every enabled Flow Agent not in :data:`FLOW_ALLOWED_AGENTS`, which includes
 	  Flow's own built-in Assistant while the set is empty.
 	* ``flow_user_holders_without_pilot_role``: users holding ``Flow User`` without :data:`FLOW_PILOT_ROLE`.
+	* ``flow_system_manager_pilot_holders``: users holding ``System Manager`` together with :data:`FLOW_PILOT_ROLE` or
+	  ``Flow User``, by user name only. They are never admitted (the self-grant control), so each is a role grant to remove.
 	* ``flow_model_configuration``: ``Flow Settings.small_model`` (the helper model, which receives chat content for
 	  titles) and ``Flow Knowledge Settings.embedding_model`` when the Flow Model it names has a provider model id outside
 	  :data:`FLOW_APPROVED_MODELS` (the id is read from the Flow Model document, whose name is its title).
@@ -1311,6 +1320,7 @@ def assert_flow_controls() -> dict[str, list[str]]:
 		"flow_sessions_not_admitted": _sessions_not_admitted(),
 		"flow_agents_outside_allowed_set": _agents_outside_allowed_set(),
 		"flow_user_holders_without_pilot_role": _flow_user_holders_without_pilot_role(),
+		"flow_system_manager_pilot_holders": _system_manager_pilot_holders(),
 		"flow_model_configuration": _unapproved_model_configuration(),
 		"flow_models_outside_approved_set": _models_outside_approved_set(),
 		"flow_knowledge_sources": sorted(frappe.get_all("Flow Knowledge Source", pluck="name")),
@@ -1404,6 +1414,18 @@ def _flow_user_holders_without_pilot_role() -> list[str]:
 		frappe.get_all("Has Role", filters={"role": FLOW_PILOT_ROLE, "parenttype": "User"}, pluck="parent")
 	)
 	return sorted(holders - pilots)
+
+
+def _system_manager_pilot_holders() -> list[str]:
+	"""The users holding ``System Manager`` together with :data:`FLOW_PILOT_ROLE` or ``Flow User``. Sorted user names only."""
+
+	def holders(role: str) -> set[str]:
+		return set(frappe.get_all("Has Role", filters={"role": role, "parenttype": "User"}, pluck="parent"))
+
+	managers = holders("System Manager")
+	if not managers:
+		return []
+	return sorted(managers & (holders(FLOW_PILOT_ROLE) | holders(FLOW_USER_ROLE)))
 
 
 def _unapproved_model_configuration() -> list[str]:

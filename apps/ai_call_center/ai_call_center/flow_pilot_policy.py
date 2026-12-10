@@ -131,3 +131,55 @@ def model_refusal(facts: Mapping[str, Any] | None) -> str | None:
 	):
 		return ENDPOINT_NOT_PINNED
 	return None
+
+
+# --- pilot-account allowlist (System Manager self-grant control, owner rule docs/12 §2.7) -----------------------------
+# Admission by role alone does not bind a System Manager: they can grant themselves the pilot role. Admission therefore
+# also needs the session owner on a named allowlist that lives in the site config (``site_config.json``, edited with
+# bench, not through the Desk), the same place as the pilot's other deployment switches (``flow_pilot.ENABLED_KEY``,
+# ``MODEL_KEY``). Empty or missing means nothing is admitted. A System Manager or Administrator is refused even when
+# named: the allowlist is for plain pilot accounts (synthetic accounts, owner decision 8).
+PILOT_ACCOUNTS_KEY = "ai_call_center_flow_pilot_accounts"  # list of user names, or one comma-separated string
+FORBIDDEN_OWNER_ROLES = frozenset({"System Manager", "Administrator"})
+FORBIDDEN_OWNERS = frozenset({"Administrator", "Guest"})
+
+
+def pilot_accounts(raw: Any) -> frozenset[str]:
+	"""The allowlisted user names in the site config value ``raw`` (a list/tuple/set of names, or one comma-separated
+	string). Anything else, and every blank or non-text entry, yields nothing: the list fails closed."""
+	if isinstance(raw, str):
+		items: Any = raw.split(",")
+	elif isinstance(raw, (list, tuple, set, frozenset)):
+		items = raw
+	else:
+		return frozenset()
+	return frozenset(item.strip() for item in items if isinstance(item, str) and item.strip())
+
+
+def account_refusal(owner: Any, roles: Any, allowlist: frozenset[str]) -> bool:
+	"""True when the session owner is NOT admitted by the account rules: not on ``allowlist`` (empty refuses all), or
+	``Administrator``/``Guest``, or holding ``System Manager`` or ``Administrator`` as a role (even when allowlisted)."""
+	if not isinstance(owner, str) or not owner or owner in FORBIDDEN_OWNERS or owner not in allowlist:
+		return True
+	return bool(FORBIDDEN_OWNER_ROLES & set(roles or ()))
+
+
+# --- ticket subject placeholder (Council condition C-2, unanimous) ---------------------------------------------------
+# The ticket ``subject`` is free text a customer can fill with a name or other identity data, and name-shaped text has no
+# reliable mask. A report served to Flow therefore never carries it: the value is replaced here, where the report result
+# is produced (``ai_team_queue.execute``), before the callback response is masked. The Desk and Nod views are unchanged.
+SUBJECT_PLACEHOLDER = "[subject withheld]"
+SUBJECT_FIELD = "subject"
+
+
+def withhold_subjects(rows: Any) -> list[Any]:
+	"""A copy of the report ``rows`` with every row's ``subject`` value replaced by :data:`SUBJECT_PLACEHOLDER`.
+
+	Only a row that has the key is changed (a caller without read access to the field has no such key: nothing is added).
+	The input list and its rows are never modified."""
+	out: list[Any] = []
+	for row in rows or ():
+		if isinstance(row, Mapping) and SUBJECT_FIELD in row:
+			row = {**row, SUBJECT_FIELD: SUBJECT_PLACEHOLDER}
+		out.append(row)
+	return out
