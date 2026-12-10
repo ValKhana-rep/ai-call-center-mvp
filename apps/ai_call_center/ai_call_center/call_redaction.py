@@ -74,55 +74,84 @@ def redact(text: str) -> tuple[str, int]:
 #
 # * email - a dedicated whole-address matcher (NOT ``RULES[0]``, which stays as it is for call summaries): the local
 #   part may hold RFC-ish punctuation (``!#$%&'*+/=?^_`{|}~.-``) and Unicode letters; every domain label may be
-#   Unicode or punycode (``xn--p1ai``); the whole address is replaced.
-# * phone - FAILS CLOSED. Standalone REAL calendar dates (``YYYY-MM-DD``, year 19xx/20xx, validated with
-#   ``datetime.date``: ``2026-02-29`` and ``2026-04-31`` are not dates) are found first and act as DELIMITERS (kept as
-#   they are, never merged into a phone run), EXCEPT when a run of 1-6 digits touches the date through the run
-#   separators (``1990-12-12 34 56``: the date is then the head of a longer number and is masked with it; a clock time
-#   such as ``2026-12-01 10:30`` is not such a run). In the text between them, every digit run (optional leading
-#   ``+``/``(``; any whitespace except a line break, ``.``, ``(``, ``)`` and ASCII or Unicode hyphens and dashes
-#   U+2010-U+2015 allowed between digits, so no-break spaces and en dashes join a number) holding 7 or MORE digit
-#   units is masked. A unit is a digit or an English digit word (``zero`` ... ``nine``, whole word, any case).
-#   There is no upper bound and no exemption: a run that begins with a 4-6 digit ticket ID is masked whole
-#   (``5550 (199)``). Runs under 7 digits (a standalone ticket ID such as ``0032``, "4 pm", 4-6 digit numbers) stay.
-#   Two runs separated only by a line break, ``/``, ``,`` or ``_`` (``876/555/0142``, ``876 555<LF>0142``) are joined
-#   when neither is a complete number of 10+ digits on its own (each one is masked separately) and each holds at
-#   least two digits (a column of single digits or a list ``1, 2, 3, 4, 5, 6, 7`` is not a number). A date shape that is not a
-#   calendar date (``2026-99-99``, ``2026-02-29``) is just digits and is masked as a run; a date glued to digits by a
-#   hyphen or more digits (``2026-12-018765550199``, ``876-555-2026-12-01``) is not a standalone date and is masked
-#   with its run.
+#   Unicode or punycode (``xn--p1ai``); the domain needs no dot (``jo@localhost``); the whole address is replaced.
+# * phone - FAILS CLOSED. A unit is a digit or an English digit word (``zero`` ... ``nine``: a whole word, any case, no
+#   letter attached; a numeral may touch it, ``876five550142``). A RUN is units joined by horizontal whitespace, ``.``,
+#   ``(``, ``)`` and ASCII or Unicode hyphens and dashes U+2010-U+2015 (so no-break spaces and en dashes join a number),
+#   with an optional leading ``+``/``(``. A run, or a group of runs (below), holding 7 or MORE units is masked. There is
+#   no upper bound and no exemption: a run that begins with a 4-6 digit ticket ID is masked whole (``5550 (199)``). Runs
+#   under 7 units (a standalone ticket ID such as ``0032``, "4 pm", 4-6 digit numbers) stay.
+# * grouping - two runs apart by only a GAP (any of whitespace including line breaks, ``.``, ``(``, ``)``, ``/``, ``,``,
+#   ``_``, the dashes), at least one of them whitespace, ``/``, ``,`` or ``_``, are one number (``876/555/0142``,
+#   ``876 555<LF>0142``, ``eight, seven, six, ...``) when both hold 2-9 units, or one is a single digit word. A single
+#   digit between two such runs is bridged (``876/5/550142``). A run of 10+ units is a complete number by itself
+#   and joins nothing (two phone numbers on two lines are masked one by one), except that an international-looking
+#   run (leading ``+`` or ``00``, or 11+ units) of up to 14 units takes a following 2-9 unit run up to 15 units
+#   (``+44 7911 1234<LF>56``). A column of single digits or a list ``1, 2, 3, 4, 5, 6, 7`` is not a number.
+# * dates - standalone REAL calendar dates (``YYYY-MM-DD``, year 19xx/20xx, validated with ``datetime.date``;
+#   ``2026-02-29`` and ``2026-04-31`` are not dates; not directly after ``+``) are found first and act as DELIMITERS
+#   (kept as they are, never merged into a phone run), EXCEPT when a run of 1-6 units touches the date through a gap
+#   (``1990-12-12 34 56``, ``1990-12-12<LF>34 56``, ``34/56/1990-12-12``): the date is then the head or tail of a longer
+#   number and is masked with it. Through a gap that holds a line break, ``/``, ``,`` or ``_`` the touching run needs 2
+#   units (or a single digit followed by such a run), like any join; a lone digit word never touches; a clock time
+#   (``2026-12-01 10:30``) is no run. A 7+ unit neighbour is masked alone and the date stays. A date shape that is not
+#   a calendar date (``2026-99-99``) is just digits and is masked as a run; a date glued to digits by a hyphen or more
+#   digits (``2026-12-018765550199``, ``876-555-2026-12-01``) is not a standalone date and is masked with its run.
 #   Known false positives accepted (safe direction): any 7+ digit run, e.g. an IPv4 address ``192.168.100.200``,
 #   a 16-digit number, a ticket ID directly followed by a phone number, two 4-digit ticket IDs joined by a comma
-#   (``tickets 0032, 0033``), a date followed by another number (``2026-12-01 5 tickets``), a ``dd/mm/yyyy`` date, or
-#   seven English digit words in a row. Documented limits (not masked): ``oh`` for zero, ``double``/``triple``, other
-#   languages and homophones.
+#   (``tickets 0032, 0033``), ``pages 12, 34, 56, 78``, a ``dd/mm/yyyy`` date, a date next to another number
+#   (``2026-12-01 5 tickets``, ``0032<LF>2026-12-01``), a ``+`` number or 11-digit number followed by a 2-9 digit
+#   number after a gap (``+1 876 555 0199, 15 minutes``), seven or more digit words in a row or in a list.
+#   Known limits (NOT masked; a requester who sets out to leak a number can still do it): ``oh`` for zero,
+#   ``double``/``triple``, other languages and homophones; the separators ``;`` ``|`` ``~`` ``*``, and a zero-width
+#   space (U+200B), soft hyphen (U+00AD) or other format character inside a number; ``:`` (kept for clock times);
+#   a full-width ``@`` in an e-mail address and ``jo (at) corp``; a lone digit left over after a line break
+#   (``876 555 014<LF>2``) or dropped next to the country code (``+1/876/555/0142``); two or more single digits in a row
+#   inside one number (``876/5/5/50142``); a plain 10-digit number followed on the next line by a 2-9 digit group
+#   (``876 555 0199<LF>12``: it is taken for a second number).
 #
-# Idempotent: the placeholders contain no digits or ``@``, so masking masked text changes nothing.
+# Run time: the phone matching is linear in the length of the text (no repeated group has two branches that match the
+# same character; gaps are one flat character class; a date looks only at its neighbouring runs).
+# ``tests/test_leak01_masking_residuals.py`` runs worst-case inputs under a time bound. The e-mail matcher
+# (unchanged apart from the dotless domain) is quadratic in the length of ONE unbroken token of local-part characters
+# (``a`` x 10000 takes about 0.1 s, as on ``main``); a reason is capped at 500 characters, where this is microseconds.
+#
+# Idempotent: the placeholders contain no digits or ``@`` and no digit word, so masking masked text changes nothing.
 
 _LOCAL = r"[\w!#$%&'*+/=?^`{|}~.-]+"
 _LABEL = r"\w(?:[\w-]*\w)?"
 _EMAIL = re.compile(rf"{_LOCAL}@{_LABEL}(?:\.{_LABEL})*")  # the domain needs no dot: ``jo@localhost``
 CONTACT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (("email", _EMAIL),)
-# a standalone ISO date candidate: not glued to more digits (or to digits by a hyphen) on either side; the year is
-# 19xx/20xx and ``_real_date`` additionally requires a real calendar date
+# a standalone ISO date candidate: not glued to more digits (or to digits by a hyphen, or to a ``+``) on either side;
+# the year is 19xx/20xx and ``_real_date`` additionally requires a real calendar date
 # A date is a delimiter only when no digit is attached on either side, directly or through ANY dash the phone
 # matcher accepts (ASCII "-" and U+2010-U+2015): otherwise it is part of a connected digit run (Sol PR41 R3).
 _DATE = re.compile(
-	r"(?<!\d)(?<!\d[\u2010-\u2015-])((?:19|20)\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)(?![\u2010-\u2015-]\d)"
+	r"(?<![\d+])(?<!\d[\u2010-\u2015-])((?:19|20)\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)(?![\u2010-\u2015-]\d)"
 )
 _HSPACE = r"[^\S\r\n\v\f\x85\u2028\u2029]"  # any whitespace except a line break
 _SEP = rf"(?:{_HSPACE}|[.()\u2010-\u2015-])"  # plus ASCII and Unicode hyphens/dashes
-# a digit unit: a digit or an English digit word (whole word, any case); ``one`` inside ``someone`` is not a unit
-_UNIT = re.compile(r"\d|(?<![^\W_])(?i:zero|one|two|three|four|five|six|seven|eight|nine)(?![^\W_])")
+# a digit unit: a digit or an English digit word (whole word, any case, no letter attached; a numeral may touch it);
+# ``one`` inside ``someone`` or ``phone`` is not a unit
+_UNIT = re.compile(r"\d|(?<![^\W\d_])(?i:zero|one|two|three|four|five|six|seven|eight|nine)(?![^\W\d_])")
 _RUN = re.compile(rf"[+(]{{0,2}}(?:{_UNIT.pattern})(?:{_SEP}*(?:{_UNIT.pattern}))*")
-# the gap between two runs that joins them when it holds a line break, ``/``, ``,`` or ``_`` (see ``_mask_runs``)
-_GAP = re.compile(rf"(?:{_SEP}|[\s/,_])+")
+_WORD = re.compile(r"[^\W\d_]")  # a run of one unit is a digit word if it holds a letter
+# the characters between two runs: ONE flat class (an alternation of overlapping branches would backtrack
+# exponentially); it holds a break (``_GAP_BREAK``) when it joins two runs, and ``_BREAK`` is a real line break or ``/,_``
+_GAP_CHARS = r"\s.()/,_\u2010-\u2015-"
+_GAP = re.compile(rf"[{_GAP_CHARS}]+")
+_GAP_ANY = re.compile(rf"[{_GAP_CHARS}]*")
 _GAP_BREAK = re.compile(r"[\s/,_]")
-# a digit run that touches a date through the run separators, on its right and on its left
-_TOUCH_RIGHT = re.compile(rf"{_SEP}*(\d(?:{_SEP}*\d)*)")
-_TOUCH_LEFT = re.compile(rf"(\d(?:{_SEP}*\d)*){_SEP}*$")
+_BREAK = re.compile(r"[\r\n\v\f\x85\u2028\u2029/,_]")
+# a clock time: ``:`` next to digits; a digit run that was masked (``10:[redacted:phone]``) still counts, so that
+# masking twice changes nothing
+_COLON_DIGIT = re.compile(r":(?:\d|\[redacted:phone\])")
+_DIGITS_THEN_COLON = re.compile(r"(?:\d|\[redacted:phone\]):\Z")
+_INTERNATIONAL = re.compile(r"\(?(?:\+|00)")
 PHONE_MIN_DIGITS = 7
-_WHOLE_NUMBER_UNITS = 10  # a run this long is a complete number by itself: it is never joined to its neighbour
+# a run this long is a complete number by itself: it is never joined to its neighbour
+_WHOLE_NUMBER_UNITS = 10
+_MAX_NUMBER_UNITS = 15  # E.164: an international number is never longer
 _PHONE = PLACEHOLDER.format(kind="phone")
 
 
@@ -135,42 +164,107 @@ def _real_date(match: re.Match[str]) -> bool:
 	return True
 
 
-def _joins_short_run(text: str, date: re.Match[str], lower: int, upper: int) -> bool:
-	"""True if a run of 1-6 digits touches ``date`` (through the run separators, within ``lower``..``upper``): the
-	date is then the head or tail of a longer number (``1990-12-12 34 56``) and is not a delimiter. A run that is a
-	7+ digit number on its own is masked by itself and leaves the date alone; a clock time (``10:30``) is no run."""
-	right = _TOUCH_RIGHT.match(text, date.end(), upper)
-	if right and 0 < len(re.findall(r"\d", right.group(1))) < PHONE_MIN_DIGITS:
-		if not re.match(r":\d", text[right.end(1) :]):
-			return True
-	left = _TOUCH_LEFT.search(text, lower, date.start())
-	if left and 0 < len(re.findall(r"\d", left.group(1))) < PHONE_MIN_DIGITS:
-		start = left.start(1)
-		if not (start >= 2 and text[start - 1] == ":" and text[start - 2].isdigit()):
-			return True
+def _units(run: re.Match[str]) -> int:
+	return len(_UNIT.findall(run.group(0)))
+
+
+def _joins(gap: str) -> bool:
+	"""True if ``gap`` may hold two runs together: gap characters only, at least one of them whitespace, ``/ , _``."""
+	return bool(_GAP.fullmatch(gap) and _GAP_BREAK.search(gap))
+
+
+def _run_kind(text: str, units: int) -> str:
+	"""``M`` 2-9 units; ``W`` / ``S`` a single digit word / digit; ``O`` a 10-14 unit run that may continue after a gap
+	(a ``+`` or ``00`` prefix, or 11+ units); ``L`` a complete number of 10+ units."""
+	if units >= _WHOLE_NUMBER_UNITS:
+		if units < _MAX_NUMBER_UNITS and (units > _WHOLE_NUMBER_UNITS or _INTERNATIONAL.match(text)):
+			return "O"
+		return "L"
+	if units >= 2:
+		return "M"
+	return "W" if _WORD.search(text) else "S"
+
+
+def _touches(units: int, word: bool, gap: str) -> bool:
+	"""True if a run of ``units`` units, separated from a date by ``gap``, makes the date part of a longer number."""
+	if not 0 < units < PHONE_MIN_DIGITS:
+		return False
+	if _BREAK.search(gap):
+		return units >= 2
+	return not (units == 1 and word)
+
+
+def _bridges(text: str, position: int, upper: int) -> bool:
+	"""True if, behind the lone digit that ends at ``position``, a 2-6 unit run follows through a joining gap."""
+	nxt = _RUN.match(text, _GAP_ANY.match(text, position, upper).end(), upper)
+	return bool(nxt and _joins(text[position : nxt.start()]) and 2 <= _units(nxt) < PHONE_MIN_DIGITS)
+
+
+def _touches_right(text: str, date: re.Match[str], upper: int) -> bool:
+	end = date.end()
+	run = _RUN.match(text, _GAP_ANY.match(text, end, upper).end(), upper)
+	if not run or _COLON_DIGIT.match(text, run.end()):  # a clock time (``2026-12-01 10:30``) is no run
+		return False
+	units, word, gap = _units(run), bool(_WORD.search(run.group(0))), text[end : run.start()]
+	if _touches(units, word, gap):
+		return True
+	return units == 1 and not word and bool(_BREAK.search(gap)) and _bridges(text, run.end(), upper)
+
+
+def _touches_left(text: str, date: re.Match[str], lower: int) -> bool:
+	start = date.start()
+	before = last = None
+	for run in _RUN.finditer(text, lower, start):
+		before, last = last, run
+	if last is None or not _GAP_ANY.fullmatch(text, last.end(), start):
+		return False
+	if _DIGITS_THEN_COLON.search(text, max(0, last.start() - 18), last.start()):
+		return False  # the tail of a clock time (``10:30 2026-12-01``)
+	units, word, gap = _units(last), bool(_WORD.search(last.group(0))), text[last.end() : start]
+	if _touches(units, word, gap):
+		return True
+	if units == 1 and not word and _BREAK.search(gap) and before is not None:
+		return _joins(text[before.end() : last.start()]) and 2 <= _units(before) < PHONE_MIN_DIGITS
 	return False
 
 
-def _mask_runs(segment: str) -> tuple[str, int]:
-	"""Mask every run of 7+ digit units in text that holds no date. No exemptions: fail closed.
+def _joins_short_run(text: str, date: re.Match[str], lower: int, upper: int) -> bool:
+	"""True if a short run (1-6 units) touches ``date`` through a gap, within ``lower``..``upper``: the date is then the
+	head or tail of a longer number (``1990-12-12 34 56``, ``34/56/1990-12-12``) and is not a delimiter. A run that is a
+	7+ digit number on its own is masked by itself and leaves the date alone; a clock time (``10:30``) is no run."""
+	return _touches_right(text, date, upper) or _touches_left(text, date, lower)
 
-	Two runs apart by only a line break, ``/``, ``,`` or ``_`` (plus run separators) are one number when neither is
-	10+ units alone and each holds at least two (``876/555/0142``, ``876 555<LF>0142``)."""
-	groups: list[list[int]] = []  # [start, end, units]
+
+def _mask_runs(segment: str) -> tuple[str, int]:
+	"""Mask every run, or group of joined runs, of 7+ units in text that holds no date. No exemptions: fail closed.
+
+	Runs apart by a gap that holds whitespace, ``/``, ``,`` or ``_`` are one number when each holds 2-9 units or is a
+	digit word, or when one lone digit sits between two such runs (``876/5/550142``); a 10+ unit run joins nothing,
+	except that a 10-14 unit international-looking run takes a following 2-9 unit run (``+44 7911 1234<LF>56``)."""
+	runs: list[tuple[int, int, int, str]] = []  # (start, end, units, kind)
 	for match in _RUN.finditer(segment):
-		units = len(_UNIT.findall(match.group(0)))
-		if groups:
-			last = groups[-1]
-			gap = segment[last[1] : match.start()]
-			if (
-				2 <= last[2] < _WHOLE_NUMBER_UNITS
-				and 2 <= units < _WHOLE_NUMBER_UNITS
-				and _GAP.fullmatch(gap)
-				and _GAP_BREAK.search(gap)
-			):
-				last[1:] = [match.end(), last[2] + units]
+		units = _units(match)
+		runs.append((match.start(), match.end(), units, _run_kind(match.group(0), units)))
+	groups: list[list[int]] = []  # [start, end, units]
+	state = ""  # kind of the last run of the current group; ``B`` for a bridged single digit
+	for index, (start, end, units, kind) in enumerate(runs):
+		if groups and _joins(segment[groups[-1][1] : start]):
+			group = groups[-1]
+			if kind in ("M", "W") and state in ("M", "W", "B"):
+				join = True
+			elif kind == "M" and state == "O":
+				join = group[2] + units <= _MAX_NUMBER_UNITS
+			elif kind == "S" and state == "M" and index + 1 < len(runs):
+				after = runs[index + 1]
+				join = after[3] == "M" and _joins(segment[end : after[0]])
+			else:
+				join = False
+			if join:
+				group[1:] = [end, group[2] + units]
+				state = "B" if kind == "S" else kind
 				continue
-		groups.append([match.start(), match.end(), units])
+		groups.append([start, end, units])
+		state = kind
 	out: list[str] = []
 	last_end = 0
 	count = 0
