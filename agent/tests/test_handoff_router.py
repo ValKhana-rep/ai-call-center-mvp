@@ -1,0 +1,1066 @@
+"""Multi-call handoff (option A): one endpoint per worker process serves every active call and
+routes a single-use grant to the call that owns it. Hermetic: fake site, fake rooms and minters; no
+socket is opened (the listener's start and stop are replaced by recorders)."""
+
+from __future__ import annotations
+
+import _socket
+import asyncio
+import contextlib
+import json
+import socket
+import sys
+import threading
+from collections.abc import Iterator
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from livekit.agents import JobExecutorType, room_io
+
+from receptionist import agent as agent_module
+from receptionist import handoff_endpoint
+from receptionist.config import ApiCredential, HandoffSettings
+from receptionist.handoff import RoomGrant
+from receptionist.handoff_endpoint import (
+    MAX_PROBES,
+    ROUTE_MAX_REQUESTS,
+    HandoffEndpoint,
+    HandoffRouter,
+    acquire_handoff_endpoint,
+    hold_handoff_port,
+)
+from receptionist.secrets import Secret
+from receptionist.session_policy import room_options
+from tests.contract_fake import FakeSite
+from tests.handoff_support import (
+    COMPLETE,
+    OTHER_STAFF,
+    ROOM_NAME,
+    STAFF_USER,
+    Harness,
+    handoff_call,
+    live_mic,
+    request_grant,
+)
+from tests.test_handoff import count, done
+
+ROOM_B = "room-synthetic-0002"
+ORIGIN = "http://127.0.0.1:5173"
+JSON = "application/json"
+VALIDATE = "handoff.validate"
+
+
+def settings(port: int = 8787) -> HandoffSettings:
+    return HandoffSettings(
+        host="127.0.0.1",
+        port=port,
+        staff_origin=ORIGIN,
+        livekit_api_key=Secret("MARKER-livekit-key"),
+        livekit_api_secret=Secret("MARKER-livekit-secret-synthetic-0123456789"),
+    )
+
+
+def post(token: str, ticket: str | None = None) -> bytes:
+    body = (
+        {"handoff_token": token}
+        if ticket is None
+        else {"handoff_token": token, "ticket_id": ticket}
+    )
+    return json.dumps(body).encode()
+
+
+@pytest.fixture(autouse=True)
+def held_ports(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, socket.socket]]:
+    """Ports a test holds with ``hold_handoff_port`` are released when it ends."""
+    held: dict[Any, socket.socket] = {}
+    monkeypatch.setattr(handoff_endpoint, "_held", held)
+    yield held
+    for sock in held.values():
+        sock.close()
+
+
+def free_port() -> int:
+    """A port inside the configurable range (>= 1024) that nothing holds right now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = int(probe.getsockname()[1])
+    assert 1024 <= port <= 65535
+    return port
+
+
+def can_bind(port: int) -> bool:
+    """Whether a second worker could take the port now (bound as the worker itself binds it)."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if sys.platform != "win32":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def router_for(*harnesses: Harness) -> HandoffRouter:
+    router = HandoffRouter()
+    for harness in harnesses:
+        router.register(harness.handoff)
+    return router
+
+
+async def two_calls(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> Any:
+    """Two concurrent calls, each with an escalated ticket and its own staff grant."""
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        yield a, b
+
+
+# --- routing and isolation ---------------------------------------------------------------------
+
+
+async def test_each_grant_reaches_only_its_own_call_and_room(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        token_a = await request_grant(site, await a.escalate())
+        token_b = await request_grant(site, await b.escalate())
+        endpoint = HandoffEndpoint(router_for(a, b), settings())
+        for token in (token_b, token_a):  # the join page posts to ONE url, in any order
+            reply = await endpoint.process(origin=ORIGIN, content_type=JSON, body=post(token))
+            assert reply.status == 200
+        assert [m["room"] for m in a.minter.minted] == [ROOM_NAME]
+        assert [m["room"] for m in b.minter.minted] == [ROOM_B]
+
+
+async def test_a_grant_for_one_room_never_mints_for_another(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        token_a = await request_grant(site, await a.escalate())
+        await b.escalate()  # B is waiting too, but holds no grant of its own
+        router = router_for(b)  # only B is registered: A's grant has no owner here
+        assert await router.present(token_a) is None
+        assert b.minter.minted == [] and a.minter.minted == []
+        # The refusal did not spend B's own presentation cap.
+        token_b = await request_grant(site, await b.escalate())
+        assert await router.present(token_b) is not None
+        assert [m["room"] for m in b.minter.minted] == [ROOM_B]
+
+
+async def test_a_join_in_one_call_leaves_the_other_call_untouched(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        token_a = await request_grant(site, await a.escalate())
+        await b.escalate()
+        router = router_for(a, b)
+        assert await router.present(token_a) is not None
+        a.room.join(STAFF_USER, live_mic())
+        await done(a)
+        assert a.transfers == ["transferred"] and a.handoff.transferred
+        # B: still a live AI call, never held, never transferred, nobody removed.
+        assert b.transfers == [] and not b.handoff.transferred
+        assert b.holds == [] and b.removed == [] and b.notes == []
+        assert b.call.runtime.state == "active"
+        assert count(site, COMPLETE) == 1
+
+
+async def test_a_failed_join_keeps_the_caller_and_never_touches_the_other_call(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        token_a = await request_grant(site, await a.escalate())
+        await b.escalate()
+        router = router_for(a, b)
+        assert await router.present(token_a) is not None
+        a.room.join(STAFF_USER)  # joins but never publishes audio
+        await a.settle()
+        assert not a.handoff.transferred and a.transfers == [] and a.holds == []
+        assert a.call.runtime.state == "active"  # the AI still holds the call; the caller stays
+        a.room.leave(STAFF_USER)
+        await a.settle()
+        assert not a.handoff.transferred and a.transfers == []
+        assert b.holds == [] and b.removed == [] and b.call.runtime.state == "active"
+        # Garbage or unknown tokens: constant refusal, nothing minted, nobody removed.
+        assert await router.present("unknown-token") is None
+        assert len(a.minter.minted) == 1 and b.minter.minted == []
+
+
+async def test_concurrent_joins_in_both_calls_each_complete_their_own_handoff(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        token_a = await request_grant(site, await a.escalate())
+        token_b = await request_grant(site, await b.escalate())
+        router = router_for(a, b)
+        grants = await asyncio.gather(router.present(token_a), router.present(token_b))
+        assert all(g is not None for g in grants)
+        a.room.join(STAFF_USER, live_mic())
+        await done(a)
+        assert not b.handoff.transferred  # B's human has not joined yet
+        b.room.join(STAFF_USER, live_mic())
+        await done(b)
+        assert a.transfers == ["transferred"] and b.transfers == ["transferred"]
+        assert site.transfers == 2
+
+
+async def test_only_calls_that_escalated_a_live_transfer_are_asked(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        token_a = await request_grant(site, await a.escalate())
+        router = router_for(b, a)  # B (nothing escalated) is first in line
+        assert not b.handoff.accepting() and a.handoff.accepting()
+        assert await router.present(token_a) is not None
+        asked = [r for r in site.requests if r.path.endswith(VALIDATE)]
+        assert len(asked) == 1  # B was skipped without a server round trip
+
+
+async def test_the_router_caps_requests_per_window() -> None:
+    now = [0.0]
+    router = HandoffRouter(clock=lambda: now[0])
+    for _ in range(ROUTE_MAX_REQUESTS):
+        assert await router.present("t") is None
+    assert router._admit() is None  # the window is full: refused before any call is asked
+    now[0] += 61.0
+    assert router._admit() == []  # a new window
+
+
+async def test_a_runtime_on_another_event_loop_is_driven_on_its_own_loop(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with handoff_call(site, credential, trusted_credential) as h:
+        token = await request_grant(site, await h.escalate())
+        router = router_for(h)  # registered from THIS loop
+
+        def from_listener_thread() -> Any:  # the listener's own loop, as in the worker
+            return asyncio.run(router.present(token))
+
+        grant = await asyncio.to_thread(from_listener_thread)
+        assert grant is not None and grant.identity == STAFF_USER
+        assert [m["room"] for m in h.minter.minted] == [ROOM_NAME]
+
+
+# --- the process's one listener ----------------------------------------------------------------
+
+
+@pytest.fixture
+def listener(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Replace the socket work: record starts and stops; ``bind`` toggles a taken port."""
+    state: dict[str, Any] = {"starts": 0, "stops": 0, "bind": True}
+
+    async def start(self: HandoffEndpoint) -> bool:
+        state["starts"] += 1
+        return bool(state["bind"])
+
+    async def aclose(self: HandoffEndpoint) -> None:
+        state["stops"] += 1
+
+    monkeypatch.setattr(HandoffEndpoint, "start", start)
+    monkeypatch.setattr(HandoffEndpoint, "aclose", aclose)
+    monkeypatch.setattr(handoff_endpoint, "_hosts", {})
+    return state
+
+
+async def test_calls_share_one_listener_that_stops_with_the_last_call(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    listener: dict[str, Any],
+) -> None:
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        first, second = await asyncio.gather(
+            acquire_handoff_endpoint(a.handoff, settings()),
+            acquire_handoff_endpoint(b.handoff, settings()),
+        )
+        assert first is not None and second is not None
+        assert listener["starts"] == 1  # one listener, one port, two calls
+        await first.aclose()
+        await first.aclose()  # idempotent
+        assert listener["stops"] == 0  # the other call is still using it
+        await second.aclose()
+        assert listener["stops"] == 1
+        third = await acquire_handoff_endpoint(a.handoff, settings())  # a later call starts anew
+        assert third is not None and listener["starts"] == 2
+        await third.aclose()
+
+
+async def test_a_taken_port_means_no_handoff_for_the_call_but_not_a_crash(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    listener: dict[str, Any],
+) -> None:
+    listener["bind"] = False
+    async with handoff_call(site, credential, trusted_credential) as h:
+        assert await acquire_handoff_endpoint(h.handoff, settings()) is None
+        assert handoff_endpoint._hosts == {}  # nothing half-registered
+        listener["bind"] = True  # the port frees up: the next call can use it
+        registration = await acquire_handoff_endpoint(h.handoff, settings())
+        assert registration is not None
+        await registration.aclose()
+
+
+# --- worker wiring and the AI leaving the room -------------------------------------------------
+
+
+def test_the_thread_job_executor_is_selected_only_when_the_endpoint_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chosen: list[Any] = []
+    monkeypatch.setattr(
+        agent_module.server, "update_options", lambda **kw: chosen.append(kw["job_executor_type"])
+    )
+    agent_module.select_job_executor({})
+    agent_module.select_job_executor({"HANDOFF_ENDPOINT_ENABLED": "false"})
+    assert chosen == []
+    agent_module.select_job_executor({"HANDOFF_ENDPOINT_ENABLED": " TRUE "})
+    assert chosen == [JobExecutorType.THREAD]
+
+
+def test_closing_the_ai_session_never_deletes_the_room_the_caller_stays_in() -> None:
+    """The AI leaves after a committed handoff by closing its session; if the SDK also deleted the
+    room on close (``delete_room_on_close``), the caller and the staff member would be dropped."""
+    assert room_options().delete_room_on_close is False
+    assert room_io.RoomOptions().delete_room_on_close is False
+
+
+# --- Hydrogen follow-ups: tokens through the router and endpoint ------------------------------
+
+
+async def test_replay_and_expiry_are_refused_through_the_router_and_endpoint(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with handoff_call(
+        site, credential, trusted_credential, ref=ROOM_NAME, close_on_transfer=False
+    ) as a:
+        token = await request_grant(site, await a.escalate())
+        endpoint = HandoffEndpoint(router_for(a), settings())
+        site.now += timedelta(minutes=6)  # expired before first use
+        late = await endpoint.process(origin=ORIGIN, content_type=JSON, body=post(token))
+        assert late.status == 403 and late.body == b'{"result":"refused"}'
+        site.now -= timedelta(minutes=6)
+        assert a.minter.minted == []
+        first = await endpoint.process(origin=ORIGIN, content_type=JSON, body=post(token))
+        assert first.status == 200
+        a.room.join(STAFF_USER, live_mic())
+        await done(a)
+        replay = await endpoint.process(origin=ORIGIN, content_type=JSON, body=post(token))
+        assert replay.status == 403 and replay.body == b'{"result":"refused"}'
+        assert len(a.minter.minted) == 1  # the replay minted nothing
+
+
+class _Faulty:
+    """A registered call whose runtime misbehaves, to prove the others are unaffected."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+
+    def accepting(self, ticket_id: str | None = None) -> bool:
+        return True
+
+    async def present(self, token: str, **_: Any) -> RoomGrant | None:
+        if self.mode == "raise":
+            raise RuntimeError("MARKER-boom")
+        await asyncio.sleep(3600)  # "stall"
+        return None
+
+
+def _register_fake(router: HandoffRouter, fake: Any, loop: asyncio.AbstractEventLoop) -> None:
+    router._entries.append(handoff_endpoint._Entry(fake, loop))
+
+
+async def test_one_calls_failure_never_blocks_the_call_that_owns_the_token(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handoff_endpoint, "PROBE_TIMEOUT", 0.3)
+    async with handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a:
+        token = await request_grant(site, await a.escalate())
+        router = HandoffRouter()
+        loop = asyncio.get_running_loop()
+        closed = asyncio.new_event_loop()
+        closed.close()
+        _register_fake(router, _Faulty("raise"), loop)  # its present() raises
+        _register_fake(router, _Faulty("raise"), closed)  # its event loop is closed
+        _register_fake(router, _Faulty("stall"), loop)  # validation stalls past the timeout
+        router.register(a.handoff)  # the owner is last in line
+        started = loop.time()
+        grant = await router.present(token)
+        assert grant is not None and [m["room"] for m in a.minter.minted] == [ROOM_NAME]
+        assert loop.time() - started < 5  # the stalled call did not delay the owner's grant
+
+
+async def test_a_stalled_call_times_out_without_a_grant(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(handoff_endpoint, "PROBE_TIMEOUT", 0.2)
+    router = HandoffRouter()
+    _register_fake(router, _Faulty("stall"), asyncio.get_running_loop())
+    assert await router.present("t") is None
+
+
+async def test_the_request_cap_scales_with_registered_calls_but_stays_bounded() -> None:
+    now = [0.0]
+    router = HandoffRouter(clock=lambda: now[0])
+    loop = asyncio.get_running_loop()
+    for _ in range(3):
+        _register_fake(router, _Faulty("raise"), loop)
+    for _ in range(3 * ROUTE_MAX_REQUESTS):
+        assert router._admit() is not None
+    assert router._admit() is None  # three calls: three times the base, then refused
+    many = HandoffRouter(clock=lambda: now[0])
+    for _ in range(50):
+        _register_fake(many, _Faulty("raise"), loop)
+    for _ in range(handoff_endpoint.ROUTE_MAX_CALLS * ROUTE_MAX_REQUESTS):
+        assert many._admit() is not None
+    assert many._admit() is None  # the anti-abuse ceiling holds however many calls register
+
+
+async def test_the_endpoint_on_the_host_thread_reaches_the_runtime_on_the_call_loop(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    listener: dict[str, Any],
+) -> None:
+    async with handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a:
+        token = await request_grant(site, await a.escalate())
+        registration = await acquire_handoff_endpoint(a.handoff, settings())
+        assert registration is not None
+        host = handoff_endpoint._hosts[handoff_endpoint._key(settings())]
+        assert host._loop is not None
+        seen: list[tuple[str, bool]] = []
+        call_loop = asyncio.get_running_loop()
+        real = a.handoff.present
+
+        async def spy(t: str, **kwargs: Any) -> RoomGrant | None:
+            seen.append((threading.current_thread().name, asyncio.get_running_loop() is call_loop))
+            return await real(t, **kwargs)
+
+        a.handoff.present = spy  # type: ignore[assignment]
+        reply = await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(
+                host._endpoint.process(origin=ORIGIN, content_type=JSON, body=post(token)),
+                host._loop,
+            )
+        )
+        assert reply.status == 200 and json.loads(reply.body)["identity"] == STAFF_USER
+        assert seen == [(threading.current_thread().name, True)]  # ran on the call's own loop
+        assert [m["room"] for m in a.minter.minted] == [ROOM_NAME]
+        await registration.aclose()
+
+
+# --- release/acquire handover race --------------------------------------------------------------
+
+
+async def test_a_new_call_waits_for_the_previous_listener_to_close_before_binding(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state: dict[str, Any] = {"open": False, "starts": 0, "clash": 0}
+    closing = asyncio.Event()
+
+    async def start(self: HandoffEndpoint) -> bool:
+        state["starts"] += 1
+        if state["open"]:  # the old socket is still bound: EADDRINUSE
+            state["clash"] += 1
+            return False
+        state["open"] = True
+        return True
+
+    async def aclose(self: HandoffEndpoint) -> None:
+        closing.set()
+        await asyncio.sleep(0.2)  # the listener takes a while to release the socket
+        state["open"] = False
+
+    monkeypatch.setattr(HandoffEndpoint, "start", start)
+    monkeypatch.setattr(HandoffEndpoint, "aclose", aclose)
+    monkeypatch.setattr(handoff_endpoint, "_hosts", {})
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        first = await acquire_handoff_endpoint(a.handoff, settings())
+        assert first is not None
+        releasing = asyncio.create_task(first.aclose())
+        await closing.wait()  # the last call left; the socket is still being closed
+        second = await acquire_handoff_endpoint(b.handoff, settings())
+        await releasing
+        assert state["clash"] == 0 and state["starts"] == 2
+        assert second is not None  # the new call got its listener, never EADDRINUSE
+        await second.aclose()
+        assert handoff_endpoint._hosts == {}
+
+
+# --- multi-process: fail loudly ----------------------------------------------------------------
+
+
+def _env(port: int) -> dict[str, str]:
+    return {
+        "HANDOFF_ENDPOINT_ENABLED": "true",
+        "HANDOFF_ENDPOINT_PORT": str(port),
+        "HANDOFF_STAFF_ORIGIN": ORIGIN,
+        "LIVEKIT_API_KEY": "synthetic",
+        "LIVEKIT_API_SECRET": "synthetic",
+    }
+
+
+def test_a_worker_refuses_to_start_when_another_process_holds_the_handoff_port() -> None:
+    port = free_port()  # always inside the configurable range: this test never skips
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.bind(("127.0.0.1", port))
+        holder.listen()
+        with pytest.raises(handoff_endpoint.HandoffPortInUse, match="another worker process"):
+            agent_module.check_handoff_port(_env(port))
+    agent_module.check_handoff_port(_env(port))  # the port is free again: this worker holds it
+    agent_module.check_handoff_port({})  # endpoint disabled: nothing is checked
+    agent_module.check_handoff_port(
+        {"HANDOFF_ENDPOINT_ENABLED": "true"}
+    )  # invalid config: no probe
+
+
+# --- PR #53 fix round 1 -------------------------------------------------------------------------
+
+
+@pytest.fixture
+def gated_listener(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """A fake listener whose start waits for ``gate`` AFTER it has bound (the window in which the
+    caller can be cancelled), and whose stop is slow. ``bound`` is True while it is up."""
+    state: dict[str, Any] = {
+        "starts": 0,
+        "stops": 0,
+        "bound": False,
+        "gate": threading.Event(),
+        "stop_delay": 0.0,
+    }
+
+    async def start(self: HandoffEndpoint) -> bool:
+        state["starts"] += 1
+        state["bound"] = True
+        while not state["gate"].is_set():
+            await asyncio.sleep(0.005)
+        return True
+
+    async def aclose(self: HandoffEndpoint) -> None:
+        state["stops"] += 1
+        await asyncio.sleep(state["stop_delay"])
+        state["bound"] = False
+
+    monkeypatch.setattr(HandoffEndpoint, "start", start)
+    monkeypatch.setattr(HandoffEndpoint, "aclose", aclose)
+    monkeypatch.setattr(handoff_endpoint, "_hosts", {})
+    return state
+
+
+async def test_cancelling_one_waiting_call_never_cancels_the_listener_start_for_the_others(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    gated_listener: dict[str, Any],
+) -> None:
+    async with (
+        contextlib.AsyncExitStack() as stack,
+    ):
+        a, b, c = [
+            await stack.enter_async_context(
+                handoff_call(site, credential, trusted_credential, ref=f"room-synthetic-{n}")
+            )
+            for n in range(3)
+        ]
+        owner = asyncio.ensure_future(acquire_handoff_endpoint(a.handoff, settings()))
+        await asyncio.sleep(0.1)  # the owner is starting the listener
+        cancelled = asyncio.ensure_future(acquire_handoff_endpoint(b.handoff, settings()))
+        waiting = asyncio.ensure_future(acquire_handoff_endpoint(c.handoff, settings()))
+        await asyncio.sleep(0.05)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        gated_listener["gate"].set()
+        first, third = await asyncio.wait_for(asyncio.gather(owner, waiting), 5)
+        assert first is not None and third is not None  # the cancelled waiter hurt nobody
+        host = handoff_endpoint._hosts[handoff_endpoint._key(settings())]
+        assert host.started.result() is True  # the shared result was published, not cancelled
+        again = await acquire_handoff_endpoint(b.handoff, settings())  # still accepts calls
+        assert again is not None and len(host.router) == 3
+        for registration in (first, third, again):
+            await registration.aclose()
+        assert gated_listener["stops"] == 1 and not gated_listener["bound"]
+
+
+async def test_cancelling_one_call_waiting_for_a_closing_listener_never_stops_the_others(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    gated_listener: dict[str, Any],
+) -> None:
+    gated_listener["gate"].set()
+    gated_listener["stop_delay"] = 0.3  # the old listener takes a while to close
+    async with contextlib.AsyncExitStack() as stack:
+        a, b, c = [
+            await stack.enter_async_context(
+                handoff_call(site, credential, trusted_credential, ref=f"room-synthetic-{n}")
+            )
+            for n in range(3)
+        ]
+        first = await acquire_handoff_endpoint(a.handoff, settings())
+        assert first is not None
+        releasing = asyncio.ensure_future(first.aclose())
+        await asyncio.sleep(0.1)  # the last call left: the socket is still closing
+        cancelled = asyncio.ensure_future(acquire_handoff_endpoint(b.handoff, settings()))
+        waiting = asyncio.ensure_future(acquire_handoff_endpoint(c.handoff, settings()))
+        await asyncio.sleep(0.05)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        await asyncio.wait_for(releasing, 5)  # the close publishes its result without failing
+        third = await asyncio.wait_for(waiting, 5)
+        assert third is not None and gated_listener["starts"] == 2
+        await third.aclose()
+
+
+async def test_a_cancelled_first_call_never_leaves_a_bound_listener_behind(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    gated_listener: dict[str, Any],
+) -> None:
+    async with handoff_call(site, credential, trusted_credential) as a:
+        owner = asyncio.ensure_future(acquire_handoff_endpoint(a.handoff, settings()))
+        await asyncio.sleep(0.1)
+        assert gated_listener["bound"]  # bound, and the result has not reached the call yet
+        owner.cancel()
+        await asyncio.sleep(0.05)
+        gated_listener["gate"].set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(owner, 5)
+        assert handoff_endpoint._hosts == {}  # the registry is settled ...
+        assert gated_listener["stops"] == 1 and not gated_listener["bound"]  # ... and port freed
+        gated_listener["gate"].set()
+        later = await acquire_handoff_endpoint(a.handoff, settings())  # the next call binds anew
+        assert later is not None
+        await later.aclose()
+
+
+async def test_a_cancelled_first_call_leaves_the_listener_to_the_calls_that_joined(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    gated_listener: dict[str, Any],
+) -> None:
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        owner = asyncio.ensure_future(acquire_handoff_endpoint(a.handoff, settings()))
+        await asyncio.sleep(0.1)
+        joiner = asyncio.ensure_future(acquire_handoff_endpoint(b.handoff, settings()))
+        await asyncio.sleep(0.05)
+        owner.cancel()
+        gated_listener["gate"].set()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        registration = await asyncio.wait_for(joiner, 5)
+        assert registration is not None  # the waiting call got a working listener regardless
+        host_count = len(handoff_endpoint._hosts[handoff_endpoint._key(settings())].router)
+        assert host_count == 1
+        await registration.aclose()
+        assert not gated_listener["bound"]
+
+
+async def test_a_call_that_ends_while_it_registers_never_leaves_an_entry_behind(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    gated_listener: dict[str, Any],
+) -> None:
+    async with handoff_call(site, credential, trusted_credential) as a:
+        shutting_down = [False]
+        pending = asyncio.ensure_future(
+            acquire_handoff_endpoint(a.handoff, settings(), closed=lambda: shutting_down[0])
+        )
+        await asyncio.sleep(0.1)  # the first listener is still starting
+        shutting_down[0] = True  # the call's shutdown ran while it was registering
+        gated_listener["gate"].set()
+        assert await asyncio.wait_for(pending, 5) is None
+        assert handoff_endpoint._hosts == {}  # no registration, and nobody keeps the listener up
+        assert gated_listener["stops"] == 1 and not gated_listener["bound"]
+
+
+async def test_a_call_that_ends_while_it_waits_for_a_closing_listener_never_registers(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    gated_listener: dict[str, Any],
+) -> None:
+    gated_listener["gate"].set()
+    gated_listener["stop_delay"] = 0.3
+    async with (
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a,
+        handoff_call(site, credential, trusted_credential, ref=ROOM_B) as b,
+    ):
+        first = await acquire_handoff_endpoint(a.handoff, settings())
+        assert first is not None
+        releasing = asyncio.ensure_future(first.aclose())
+        await asyncio.sleep(0.1)
+        shutting_down = [False]
+        pending = asyncio.ensure_future(
+            acquire_handoff_endpoint(b.handoff, settings(), closed=lambda: shutting_down[0])
+        )
+        await asyncio.sleep(0.05)
+        shutting_down[0] = True
+        await releasing
+        assert await asyncio.wait_for(pending, 5) is None
+        assert handoff_endpoint._hosts == {} and not gated_listener["bound"]
+
+
+def test_the_entrypoint_stops_registering_once_the_call_is_shutting_down() -> None:
+    import inspect
+
+    source = inspect.getsource(agent_module.receptionist_session)
+    assert "closed=lambda: shutting_down" in source
+    assert "shutting_down = True" in source
+
+
+# --- a cancelled candidate never aborts another call's valid join ---------------------------------
+
+
+class _CancelledCall:
+    """A registered call whose own validation is cancelled (its job ended mid-check)."""
+
+    def accepting(self, ticket_id: str | None = None) -> bool:
+        return True
+
+    async def present(self, token: str, **_: Any) -> RoomGrant | None:
+        raise asyncio.CancelledError
+
+
+async def test_a_call_whose_validation_is_cancelled_never_aborts_another_calls_valid_join(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a:
+        token = await request_grant(site, await a.escalate())
+        router = HandoffRouter()
+        loop = asyncio.get_running_loop()
+        _register_fake(router, _CancelledCall(), loop)  # settles first: it cancels at once
+        router.register(a.handoff)  # the owner is slower: it validates against the server
+        grant = await router.present(token)
+        assert grant is not None and [m["room"] for m in a.minter.minted] == [ROOM_NAME]
+        # The same through a call on ANOTHER event loop, the way the worker's calls run.
+        other = HandoffRouter()
+        _register_fake(other, _CancelledCall(), loop)
+        other.register(a.handoff)
+
+        def from_listener_thread() -> Any:
+            return asyncio.run(other.present(token))
+
+        assert await asyncio.to_thread(from_listener_thread) is None  # replay: refused, not aborted
+
+
+async def test_a_cancelled_probe_task_is_a_failed_candidate_not_an_error(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a:
+        token = await request_grant(site, await a.escalate())
+        router = HandoffRouter()
+        loop = asyncio.get_running_loop()
+        decoy = _Faulty("raise")
+        _register_fake(router, decoy, loop)
+        entry = router.register(a.handoff)
+        real = HandoffRouter._probe
+
+        async def probe(self: HandoffRouter, e: Any, *args: Any) -> RoomGrant | None:
+            if e.runtime is decoy:
+                raise asyncio.CancelledError  # the child task ends cancelled
+            return await real(self, e, *args)
+
+        monkeypatch.setattr(HandoffRouter, "_probe", probe)
+        grant = await router.present(token)
+        assert grant is not None and entry.runtime is a.handoff
+
+
+async def test_cancelling_the_request_still_cancels_its_probes(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    router = HandoffRouter()
+    loop = asyncio.get_running_loop()
+    fake = _Faulty("stall")
+    _register_fake(router, fake, loop)
+    request = asyncio.ensure_future(router.present("t"))
+    await asyncio.sleep(0.05)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(request, 5)
+    assert all(task.done() for task in asyncio.all_tasks() if task is not asyncio.current_task())
+
+
+# --- backend work is bounded per request, whatever the number of calls ----------------------------
+
+
+async def _many_calls(
+    stack: contextlib.AsyncExitStack,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    count: int,
+) -> list[tuple[Harness, str, str]]:
+    calls: list[tuple[Harness, str, str]] = []
+    for n in range(count):
+        h = await stack.enter_async_context(
+            handoff_call(site, credential, trusted_credential, ref=f"room-synthetic-{n:04d}")
+        )
+        ticket = await h.escalate()
+        calls.append((h, ticket, await request_grant(site, ticket)))
+    return calls
+
+
+def _validations(site: FakeSite) -> int:
+    return len([r for r in site.requests if r.path.endswith(VALIDATE)])
+
+
+async def test_a_join_asks_the_server_only_through_the_call_that_owns_the_ticket(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        calls = await _many_calls(stack, site, credential, trusted_credential, 6)
+        router = HandoffRouter()
+        for h, _ticket, _token in calls:
+            router.register(h.handoff)
+        endpoint = HandoffEndpoint(router, settings())
+        for index in (5, 0, 3):  # any call, whatever its place in the registry
+            h, ticket, token = calls[index]
+            before = _validations(site)
+            reply = await endpoint.process(
+                origin=ORIGIN, content_type=JSON, body=post(token, ticket)
+            )
+            assert reply.status == 200
+            assert _validations(site) - before == 1  # one validation, by the owning call alone
+            assert [m["room"] for m in h.minter.minted] == [h.handoff._room_name]
+        # No other call was asked, so none of them saw a wrong-session probe.
+        assert sum(len(h.minter.minted) for h, _t, _k in calls) == 3
+
+
+async def test_a_refused_presentation_costs_the_backend_at_most_one_validation(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        calls = await _many_calls(stack, site, credential, trusted_credential, 6)
+        router = HandoffRouter()
+        for h, _ticket, _token in calls:
+            router.register(h.handoff)
+        endpoint = HandoffEndpoint(router, settings())
+        _h, ticket, _token = calls[2]
+        before = _validations(site)
+        for _ in range(5):  # a guesser who knows a waiting call's ticket
+            reply = await endpoint.process(
+                origin=ORIGIN, content_type=JSON, body=post("guess-token", ticket)
+            )
+            assert reply.status == 403
+        assert _validations(site) - before == 5  # one per request, never one per waiting call
+        before = _validations(site)
+        for _ in range(5):  # ... and one who knows no ticket at all costs the backend nothing
+            reply = await endpoint.process(
+                origin=ORIGIN, content_type=JSON, body=post("guess-token", "HD-TICKET-UNKNOWN")
+            )
+            assert reply.status == 403
+        assert _validations(site) == before
+
+
+async def test_a_request_without_a_ticket_is_offered_to_a_small_constant_number_of_calls(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        calls = await _many_calls(stack, site, credential, trusted_credential, 6)
+        router = HandoffRouter()
+        for h, _ticket, _token in calls:
+            router.register(h.handoff)
+        before = _validations(site)
+        assert await router.present("guess-token") is None
+        assert _validations(site) - before == MAX_PROBES  # not 6: the budget caps the fan-out
+        # The window still admits at most ROUTE_MAX_REQUESTS * calls requests per minute, so the
+        # backend work of a minute is bounded by that times MAX_PROBES, not by the call count.
+
+
+async def test_the_request_may_carry_only_a_token_and_a_ticket() -> None:
+    seen: list[Any] = []
+
+    class Spy:
+        async def present(self, token: str, *, ticket_id: str | None = None) -> None:
+            seen.append((token, ticket_id))
+
+    endpoint = HandoffEndpoint(Spy(), settings())
+    shapes = {
+        "both": (b'{"handoff_token":"t","ticket_id":"HD-1"}', 403),
+        "token only": (b'{"handoff_token":"t"}', 403),
+        "ticket not a string": (b'{"handoff_token":"t","ticket_id":1}', 403),
+        "ticket empty": (b'{"handoff_token":"t","ticket_id":""}', 403),
+        "ticket too long": (b'{"handoff_token":"t","ticket_id":"' + b"x" * 141 + b'"}', 403),
+        "extra field": (b'{"handoff_token":"t","ticket_id":"HD-1","room":"r"}', 403),
+        "ticket without token": (b'{"ticket_id":"HD-1"}', 403),
+    }
+    for name, (body, status) in shapes.items():
+        reply = await endpoint.process(origin=ORIGIN, content_type=JSON, body=body)
+        assert reply.status == status and reply.body == b'{"result":"refused"}', name
+    assert seen == [("t", "HD-1"), ("t", None)]  # only the two valid shapes reach the router
+
+
+# --- the admission outcome is final once committed ------------------------------------------------
+
+
+async def test_the_probe_timeout_never_cancels_a_call_that_has_admitted_the_staff_member(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handoff_endpoint, "PROBE_TIMEOUT", 0.3)
+    async with handoff_call(
+        site, credential, trusted_credential, ref=ROOM_NAME, close_on_transfer=False
+    ) as a:
+        ticket = await a.escalate()
+        first = await request_grant(site, ticket)
+        router = router_for(a)
+        assert await router.present(first, ticket_id=ticket) is not None
+        a.room.join(STAFF_USER)  # in the room, without audio: not completed, can be replaced
+        await a.settle()
+        removal_finished: list[str] = []
+
+        async def slow_remove(identity: str) -> None:
+            await asyncio.sleep(0.8)  # far beyond the probe timeout
+            removal_finished.append(identity)
+
+        a.handoff._remove = slow_remove
+        second = await request_grant(site, ticket, OTHER_STAFF)
+        grant = await router.present(second, ticket_id=ticket)  # replaces the first person
+        assert grant is not None and grant.identity == OTHER_STAFF  # answered, not 403
+        assert removal_finished == [STAFF_USER]  # the removal ran to its end, uncancelled
+        assert a.handoff._admission is not None and a.handoff._admission.staff_user == OTHER_STAFF
+
+
+async def test_a_stalled_validation_before_any_admission_still_times_out(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handoff_endpoint, "PROBE_TIMEOUT", 0.2)
+    async with handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a:
+        ticket = await a.escalate()
+        token = await request_grant(site, ticket)
+
+        async def stall(*_: Any, **__: Any) -> Any:
+            await asyncio.sleep(3600)
+
+        a.handoff._trusted.call = stall  # type: ignore[method-assign]
+        router = router_for(a)
+        started = asyncio.get_running_loop().time()
+        assert await router.present(token, ticket_id=ticket) is None
+        assert asyncio.get_running_loop().time() - started < 3
+        assert not a.handoff._lock.locked()  # the stalled work was cancelled, not left running
+
+
+# --- the port is held from startup, also while no call is active -------------------------------
+
+
+def test_two_idle_workers_cannot_both_start(held_ports: dict[Any, socket.socket]) -> None:
+    port = free_port()
+    env = _env(port)
+    agent_module.check_handoff_port(env)  # worker A: idle, no call yet
+    assert not can_bind(port)  # the port is held already, not merely probed
+    # Worker B is another process, which has its own `_held`: only the OS can refuse it.
+    held_ports_a = dict(held_ports)
+    held_ports.clear()
+    with pytest.raises(handoff_endpoint.HandoffPortInUse, match="another worker process"):
+        agent_module.check_handoff_port(env)
+    held_ports.update(held_ports_a)
+
+
+def test_one_process_cannot_hold_the_same_port_twice() -> None:
+    port = free_port()
+    agent_module.check_handoff_port(_env(port))
+    with pytest.raises(handoff_endpoint.HandoffPortInUse):
+        agent_module.check_handoff_port(_env(port))
+
+
+def allow_loopback_port(monkeypatch: pytest.MonkeyPatch, port: int) -> None:
+    """Let this test connect to its own held listener on 127.0.0.1:<port> and nothing else.
+
+    The suite blocks every IP connect (conftest `_no_network`); the selector event loop (Linux)
+    reaches it through `socket.connect`, the Windows proactor loop does not, so this test passed
+    locally and failed in CI. Narrow exemption: any other address still hits the guard."""
+    guarded = socket.socket.connect
+
+    def connect(self: socket.socket, address: Any) -> None:
+        if address == ("127.0.0.1", port):
+            _socket.socket.connect(self, address)  # the C original, below the guard
+        else:
+            guarded(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+
+
+async def test_the_held_port_serves_calls_and_stays_held_between_them(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handoff_endpoint, "_hosts", {})
+    port = free_port()
+    config = settings(port)
+    hold_handoff_port(config)
+    allow_loopback_port(monkeypatch, port)
+    assert not can_bind(port)  # idle, before any call
+
+    async def preflight() -> bytes:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(
+            b"OPTIONS /handoff/room-token HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+            b"Origin: " + ORIGIN.encode() + b"\r\nContent-Length: 0\r\n\r\n"
+        )
+        await writer.drain()
+        reply = await asyncio.wait_for(reader.read(), 5)
+        writer.close()
+        return reply
+
+    async with handoff_call(site, credential, trusted_credential) as a:
+        for _ in range(2):  # a call, then the gap after the last call, then the next call
+            registration = await acquire_handoff_endpoint(a.handoff, config)
+            assert registration is not None
+            assert (await preflight()).startswith(b"HTTP/1.1 204")  # served from the held socket
+            await registration.aclose()
+            assert not can_bind(port)  # idle again: the port is still ours, no worker can take it
+        host = handoff_endpoint._hosts[handoff_endpoint._key(config)]
+        assert len(host.router) == 0 and host._loop is not None  # the listener stayed up, empty
+        await host.stop()  # test cleanup: the worker itself never stops it

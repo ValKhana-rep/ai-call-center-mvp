@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal
 
 from dotenv import load_dotenv
@@ -30,6 +31,7 @@ from livekit.agents import (
     AgentServer,
     AgentSession,
     JobContext,
+    JobExecutorType,
     cli,
     function_tool,
     llm,
@@ -45,7 +47,7 @@ from receptionist.caller_channel import (
     pin_first_identity,
     pin_when_linked,
 )
-from receptionist.config import load_settings
+from receptionist.config import ConfigError, load_handoff_settings, load_settings
 from receptionist.contract import (
     BookingAction,
     EscalationRequestType,
@@ -60,7 +62,12 @@ from receptionist.handoff import (
     guard_notify,
     livekit_minter,
 )
-from receptionist.handoff_endpoint import HandoffEndpoint
+from receptionist.handoff_endpoint import (
+    HandoffPortInUse,
+    HandoffRegistration,
+    acquire_handoff_endpoint,
+    hold_handoff_port,
+)
 from receptionist.log_redaction import install_log_redaction
 from receptionist.session_policy import (
     CloseWatch,
@@ -590,7 +597,7 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
 
     handoff: HandoffRuntime | None = None
-    endpoint: HandoffEndpoint | None = None
+    endpoint: HandoffRegistration | None = None
 
     # INF-01: one speech-to-speech Gemini Live model (default) or the STT + LLM + TTS pipeline;
     # the agent's tools, instructions, runtime and RPC channel are identical on both. Building
@@ -606,10 +613,13 @@ async def receptionist_session(ctx: JobContext) -> None:
     session.on("close", on_voice_closed)
 
     closing = CloseWatch()
+    shutting_down = False  # set when the call is ending: nothing may register after it
 
     async def shutdown() -> None:
         # Shutdown callbacks run concurrently: end the session before closing the clients. After
         # a completed handoff the runtime is already closed and this changes nothing.
+        nonlocal shutting_down
+        shutting_down = True
         try:
             usage.emit(session.usage)  # one secret-free usage line per call (INF-01)
         except Exception as exc:  # measurement never blocks the call log or end_session
@@ -704,14 +714,44 @@ async def receptionist_session(ctx: JobContext) -> None:
             caller_present=caller_present,
         )
         handoff.attach(ctx.room)
-        endpoint = HandoffEndpoint(handoff, settings.handoff)
-        if not await endpoint.start():
+        # One listener per worker process serves every call; this call only registers with it.
+        endpoint = await acquire_handoff_endpoint(
+            handoff, settings.handoff, closed=lambda: shutting_down
+        )
+        if endpoint is None:
             logger.warning("handoff endpoint not available; the call continues without it")
+
+
+def select_job_executor(env: Mapping[str, str]) -> None:
+    """The shared handoff endpoint keeps its registry of calls in one process, so every call of the
+    worker must run in that process: with the endpoint enabled the thread job executor is
+    required (the Linux default is one process per call, which would give each call its own
+    registry behind one port)."""
+    if env.get("HANDOFF_ENDPOINT_ENABLED", "").strip().lower() == "true":
+        server.update_options(job_executor_type=JobExecutorType.THREAD)
+
+
+def check_handoff_port(env: Mapping[str, str]) -> None:
+    """With the endpoint enabled, bind and hold the handoff port for the life of this worker, and
+    refuse to start when another process already holds it (raises :class:`HandoffPortInUse`);
+    never a worker that silently has no handoff. An invalid handoff configuration is reported by
+    the first call as before."""
+    try:
+        settings = load_handoff_settings(env)
+    except ConfigError:
+        return
+    if settings is not None:
+        hold_handoff_port(settings)
 
 
 def main() -> None:
     install_log_redaction()  # worker, console and dev entry: provider error text is never logged
     load_dotenv(".env.local")
+    select_job_executor(os.environ)
+    try:
+        check_handoff_port(os.environ)
+    except HandoffPortInUse as exc:
+        raise SystemExit(f"error: {exc}") from None
     cli.run_app(server)
 
 

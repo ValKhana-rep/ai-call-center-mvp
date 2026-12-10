@@ -39,7 +39,7 @@ on `main` via HANDOFF-01 (PR #37, `895d2b7`)
 | `src/receptionist/session_runtime.py` | `SessionRuntime` (trusted-runtime principal; not a model tool): `start_session` with lost-response replay, `log_call` and `end_session` with an evidence-derived outcome |
 | `src/receptionist/verification.py` | `verify_customer`/`check_verification` tool logic and the non-LLM code entry (`VerificationEntry`: simulated delivery, `complete_verification`, rotated-credential adoption) |
 | `src/receptionist/handoff.py` | Browser human handoff, agent side (HANDOFF-01; trusted runtime, not a tool): grant validation, the staff member's room token, the live-audio room watcher, `handoff.complete` with one key per grant, and the handover cleanup |
-| `src/receptionist/handoff_endpoint.py` | The opt-in, single-route room-token listener inside the worker process (loopback by default, one origin, 1 KiB, constant refusal) |
+| `src/receptionist/handoff_endpoint.py` | The opt-in, single-route room-token listener inside the worker process, ONE per process for every concurrent call (loopback by default, one origin, 1 KiB, constant refusal); a router hands each single-use grant to the call that owns it |
 | `src/receptionist/caller_channel.py` | The caller's runtime-only RPC channel (R10): simulated code delivery, code entry and booking confirm/decline from the caller's browser, bypassing the LLM |
 | `src/receptionist/booking.py` | Booking tool logic (`find_slots`, `propose_booking`, `book`, `reschedule`, `cancel`) and the runtime confirmation component (`RuntimeConfirmation`, trusted-runtime principal; not a model tool) |
 | `src/receptionist/frappe_client.py` | Typed async client for the docs/12 §2.1 envelope |
@@ -521,8 +521,8 @@ holder of the LiveKit secret (the worker) and the worker has no other channel to
 route lives **inside the existing worker job process**, is off unless enabled, binds one address,
 allows one browser origin, reads at most 1 KiB, caps presentations per call and answers every
 refusal identically (`403 {"result":"refused"}`). It has no TLS: keep it on loopback, or on a
-private tailnet address by explicit setting. A fixed port means one call at a time: a second
-concurrent call's job cannot bind it and simply has no browser handoff.
+private tailnet address by explicit setting. One worker process serves every concurrent
+call on that one port (see below).
 
 **Prerequisites.**
 
@@ -535,6 +535,20 @@ concurrent call's job cannot bind it and simply has no browser handoff.
   `HANDOFF_ENDPOINT_ENABLED=true`, `HANDOFF_ENDPOINT_PORT=8787`,
   `HANDOFF_STAFF_ORIGIN=http://127.0.0.1:5173` (the origin that serves `staff.html`, exactly; never
   `*`). `HANDOFF_ENDPOINT_HOST` defaults to `127.0.0.1`; a wildcard address is refused.
+  **Multiple concurrent calls:** the worker runs one listener on this one port for all calls; each call
+  registers with it, and the staff page needs no port or room knowledge. The page posts the grant
+  token and, as an optional routing hint, the `ticket_id` its grant was issued for (the page already
+  has it from `handoff.request_grant`); the request goes only to the call that escalated that ticket,
+  so the server validates it once, in the owning call's session. A request without `ticket_id` is
+  offered to at most 3 waiting calls. A grant reaches only the call whose AI session it belongs to
+  (the server validates it per session), and that call alone mints the room token for its own room.
+  With the endpoint enabled `agent.main` selects the thread job executor so every call lives in the
+  one process that holds the registry. **All concurrent calls share that one process, so a crash or
+  out-of-memory error of the worker ends every call at once.** Several worker processes are not
+  supported and refused loudly: a worker started with the endpoint enabled binds and holds the port
+  from startup (also while no call is active); a second worker that finds it held exits at startup
+  with a clear error (`HandoffPortInUse`), so calls never run silently without browser handoff. Run
+  exactly one worker process per handoff port.
 
 **Staff steps** (call in progress; the caller asked for a person, e.g. "I'd like to speak to a
 person", so the model used `escalate`):

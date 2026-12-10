@@ -308,13 +308,52 @@ class HandoffRuntime:
 
     # --- 1. presentation ---------------------------------------------------------------------
 
-    async def present(self, handoff_token: str) -> RoomGrant | None:
+    def accepting(self, ticket_id: str | None = None) -> bool:
+        """Whether this call could admit a human now: its session is live, it has escalated a
+        ticket as ``warm_transfer`` and nothing has settled yet. With ``ticket_id``, only when that
+        ticket is one of this call's own. The shared endpoint
+        (:class:`~receptionist.handoff_endpoint.HandoffRouter`) asks only calls that say yes."""
+        tickets = self._warm_tickets()
+        return (
+            not self._closed
+            and not self.transferred
+            and not self._completing
+            and self._runtime.state == "active"
+            and self._presentations < self._max
+            and bool(tickets)
+            and (ticket_id is None or ticket_id in tickets)
+        )
+
+    async def present(
+        self,
+        handoff_token: str,
+        *,
+        routed: bool = False,
+        ticket_id: str | None = None,
+        on_admitted: Callable[[], None] | None = None,
+    ) -> RoomGrant | None:
         """Validate a presented token and mint the staff member's room token; ``None`` for every
-        refusal (unknown, wrong session, expired, consumed, capped, session ended, ...)."""
+        refusal (unknown, wrong session, expired, consumed, capped, session ended, ...).
+
+        ``routed``: the shared endpoint offers the token to several calls in turn; the server
+        validates it against THIS call's session only, so a token that belongs to another call
+        is refused here without using up this call's presentation cap. The cap is spent only by
+        tokens this call's session actually owns.
+
+        ``ticket_id``: the ticket the grant was issued for, as the staff page reports it. A call
+        that did not escalate that ticket refuses without asking the server. It is a routing hint
+        only: the server still validates the grant's session, owner and ticket.
+
+        ``on_admitted`` is called once, synchronously, the moment this call has recorded the
+        admission (before any removal of a replaced person). From there the outcome is final, and
+        the caller stops timing this method."""
         async with self._lock:
             if self._presentations >= self._max:
                 return None
-            self._presentations += 1
+            if ticket_id is not None and ticket_id not in self._warm_tickets():
+                return None
+            if not routed:
+                self._presentations += 1
             if (
                 self._closed
                 or self.transferred
@@ -328,6 +367,8 @@ class HandoffRuntime:
             outcome = await self._trusted.call(VALIDATE_METHOD, {"handoff_token": handoff_token})
             if outcome.status != "ok":
                 return None
+            if routed:
+                self._presentations += 1  # a token this session owns: it counts against the cap
             if (
                 self._closed
                 or self.transferred
@@ -377,6 +418,8 @@ class HandoffRuntime:
                 grant_id, ticket_id, staff_user, name, expires_at, Secret(handoff_token)
             )
             self._admit(admission)
+            if on_admitted is not None:
+                on_admitted()
             if (
                 previous is not None
                 and previous.grant_id != grant_id
