@@ -16,7 +16,7 @@ repository or PR change had been made beyond putting PRs #8/#9/#10 on hold; per 
 ## 1. Revised architecture
 
 ```
- Customer (browser demo; PSTN later)          Manager / CEO / Supervisor
+ Customer (browser demo; PSTN: out of scope)  Manager / CEO / Supervisor
         │ WebRTC                                     │ Nod desktop app (one per person)
         ▼                                            ▼ MCP / HTTP tools, own Frappe API key
  LiveKit Cloud (Build tier)  ◄──►  agent/  LiveKit Agents worker (from agent-starter-python)
@@ -57,7 +57,7 @@ AI never self-authorizes, every AI write passes a server-side policy boundary an
 | frappe/erpnext | **v16.55.0** (2026-11-12) | GPL-3.0 | requires frappe ≥16.55 |
 | frappe/crm | **v16.0.3** (2026-11-12), branch version-16 | AGPL-3.0 | latest v16.5.0 is <2 wks |
 | frappe/helpdesk | **v16.1.0** (2026-11-04), branch version-16 | AGPL-3.0 | requires telephony; never `develop` (targets v17) |
-| frappe/telephony | **develop @ commit SHA ≤ 2026-11-14** (no releases exist) | AGPL-3.0 | Twilio/Exotel only; we use `TP Call Log` |
+| frappe/telephony | **develop @ commit SHA ≤ 2026-11-14** (no releases exist) | AGPL-3.0 | Twilio/Exotel only (Out of current scope (owner 2026-12-10); not implemented); we use `TP Call Log` |
 | frappe/whatsapp | **not installed in MVP** (v1.4.0 exists) | MIT | released CRM hooks a different (community) WhatsApp app |
 | frappe/frappe_docker | **v4.2.0** (2026-10-30) | MIT | custom image via `apps.json`; MariaDB (apps untested on Postgres) |
 | livekit/agents | **livekit-agents 1.8.12** (2026-11-13) | Apache-2.0 | OpenRouter via `openai.LLM.with_openrouter` |
@@ -80,7 +80,7 @@ actual install, not assumed.
 | MIS dashboards | Report Builder, Query/Script reports, Dashboard Charts, Number Cards | config + 1–2 Script Reports |
 | DSS staffing suggestion | — | small deterministic Script Report |
 | Notifications / reminders | Frappe Notification, Auto Repeat, Assignment Rules | config; no real outbound (simulated) |
-| Voice pipeline, turn-taking, transfer | LiveKit Agents (+ WarmTransferTask, SIP REFER) | agent from starter |
+| Voice pipeline, turn-taking, transfer | LiveKit Agents. Current transfer path: custom browser staff handoff (`agent/src/receptionist/handoff.py`, `ConversationHold`). Out of current scope (owner 2026-12-10), not implemented: SDK WarmTransferTask, SIP REFER, SIP and call hold | agent from starter |
 | LLM inference | OpenRouter (free models with tool support) | provider config |
 | Cross-system automation, specialised agents | n8n (ERPNext node, Webhook, AI Agent, MCP) | a few workflows |
 | Manager assistant | Nod (MCP/HTTP tools, OpenRouter) | per-manager install + tool config |
