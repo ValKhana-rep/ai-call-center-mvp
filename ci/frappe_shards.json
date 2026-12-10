@@ -187,6 +187,10 @@
       "tests": 26,
       "seconds": 28.3
     },
+    "ai_call_center.tests.test_prompt_injection_deterministic": {
+      "tests": 18,
+      "seconds": 1
+    },
     "ai_call_center.tests.test_role_rename_guard": {
       "tests": 6,
       "seconds": 4.8
