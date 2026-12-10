@@ -78,7 +78,11 @@ class ApprovalDrainSiteTests(ManagementTestCase):
 
 	def test_drained_approval_writes_one_audit_row_per_proposal(self) -> None:
 		s = self.approved()
-		management.drain_outstanding_approvals()
+		# The web server committed the approval after this connection's snapshot began, so a fresh snapshot is needed
+		# to see it (a real before_migrate run starts in its own transaction).
+		frappe.db.rollback()
+		drained = management.drain_outstanding_approvals()
+		self.assertIn(s["proposal"], drained)
 		frappe.db.rollback()  # fresh snapshot: the drain committed in its own transactions
 		rows = frappe.db.get_all(
 			"AI Action Log",
@@ -132,12 +136,14 @@ class QueryDocMethodSiteTests(ManagementTestCase):
 			"i6b-sysman", ["System Manager"]
 		)  # token auth: no cookie CSRF involved
 		# A real protected record, so the POST is judged on the refusal and not on a missing document (404).
+		# log_action takes the correlation ID itself, not the header dict.
+		seed_correlation = self.residue.correlation("seed")["X-Correlation-ID"]
 		row = boundary.log_action(
 			action="i6b.seed",
 			result_code="ok",
 			outcome="success",
 			actor=admin_like.user,
-			correlation_id=self.residue.correlation("seed"),
+			correlation_id=seed_correlation,
 		)
 		frappe.db.commit()
 		path = f"/api/v2/document/AI Action Log/{row.name}/method/get_rows/"
