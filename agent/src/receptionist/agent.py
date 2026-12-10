@@ -58,6 +58,7 @@ from receptionist.frappe_client import FrappeClient
 from receptionist.handoff import (
     ConversationHold,
     HandoffRuntime,
+    WarmTickets,
     finish_handover,
     guard_notify,
     livekit_minter,
@@ -263,7 +264,7 @@ class Receptionist(Agent):
         self._keys = tools.KeyLedger()
         # Tickets this session escalated as `warm_transfer` (from the trusted tool result): the
         # only tickets a staff grant may admit a human for (HandoffRuntime, defence in depth).
-        self._warm_tickets: set[str] = set()
+        self._warm_tickets: set[str] = WarmTickets()
         # `trusted` is the trusted-runtime principal's client (same session); it is used only by
         # the confirmation component below, never by a function tool.
         self._booking = BookingRuntime(

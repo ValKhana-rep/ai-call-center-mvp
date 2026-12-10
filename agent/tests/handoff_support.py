@@ -14,7 +14,7 @@ import httpx2
 from livekit import rtc
 
 from receptionist.config import ApiCredential
-from receptionist.handoff import HandoffRuntime
+from receptionist.handoff import HandoffRuntime, WarmTickets
 from receptionist.secrets import Secret
 from tests.conftest import BASE_URL, ROOM_TOKEN_MARKER
 from tests.contract_fake import FakeSite
@@ -192,7 +192,7 @@ async def handoff_call(
         holds: list[bool] = []
         timeline: list[tuple[Any, ...]] = []
         done = asyncio.Event()
-        warm: set[str] = set()
+        warm: set[str] = WarmTickets()
 
         async def on_transferred() -> None:
             transfers.append("transferred")

@@ -990,6 +990,139 @@ async def test_a_stalled_validation_before_any_admission_still_times_out(
         assert not a.handoff._lock.locked()  # the stalled work was cancelled, not left running
 
 
+async def test_a_timeout_while_the_call_is_minting_leaves_no_admission_to_block_the_retry(
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The listener (its own loop) gives up while the call's loop is still inside the synchronous
+    mint. The call must then not record an admission after the refusal was sent."""
+    monkeypatch.setattr(handoff_endpoint, "PROBE_TIMEOUT", 0.2)
+    async with handoff_call(site, credential, trusted_credential, ref=ROOM_NAME) as a:
+        ticket = await a.escalate()
+        token = await request_grant(site, ticket)
+        endpoint = HandoffEndpoint(router_for(a), settings())
+        real_mint = a.minter.mint
+        release = threading.Event()
+        first_mint = [True]
+
+        def slow_mint(**kwargs: Any) -> Secret:
+            if first_mint[0]:
+                first_mint[0] = False
+                threading.Timer(0.8, release.set).start()
+                release.wait(10)  # the call's loop is blocked past the listener's timeout
+            return real_mint(**kwargs)
+
+        a.minter.mint = slow_mint  # type: ignore[method-assign]
+
+        def from_listener_thread() -> Any:  # the listener's own loop, as in the worker
+            body = post(token, ticket)
+            return asyncio.run(endpoint.process(origin=ORIGIN, content_type=JSON, body=body))
+
+        refused = await asyncio.to_thread(from_listener_thread)
+        assert refused.status == 403  # the listener gave up first
+        await a.settle()  # the call's loop resumes and finishes its (now abandoned) presentation
+        assert a.handoff._admission is None  # ... and recorded nothing behind the refusal
+        retry = await asyncio.to_thread(from_listener_thread)
+        assert retry.status == 200  # the same grant is still presentable
+        assert a.handoff._admission is not None and a.handoff._admission.staff_user == STAFF_USER
+        again = await asyncio.to_thread(from_listener_thread)
+        assert again.status == 403  # and once admitted, replay is refused as before
+
+
+def test_the_listener_and_the_call_settle_an_admission_exactly_once() -> None:
+    won_by_call = handoff_endpoint._Decision()
+    assert won_by_call.admit() and not won_by_call.abandon()  # admitted: the listener collects
+    won_by_listener = handoff_endpoint._Decision()
+    assert won_by_listener.abandon() and not won_by_listener.admit()  # gave up: nothing recorded
+
+
+# --- a ticket several live calls still list goes to the call of its latest escalation -----------
+
+
+async def _reused_ticket(
+    stack: contextlib.AsyncExitStack,
+    site: FakeSite,
+    credential: ApiCredential,
+    trusted_credential: ApiCredential,
+    *,
+    stale: int,
+    stale_is_newer: bool,
+) -> tuple[Harness, list[Harness], str, str, HandoffRouter]:
+    """``stale`` live calls that still list the owner's ticket. Frappe gives the grant to the
+    session of the ticket's latest committed escalation (the owner). Normally the owner's
+    escalation is also the latest this worker saw; ``stale_is_newer`` flips that (commits
+    recorded in the other order). The owner registers last."""
+    others = [
+        await stack.enter_async_context(
+            handoff_call(site, credential, trusted_credential, ref=f"room-synthetic-{n:04d}")
+        )
+        for n in range(11, 11 + stale)
+    ]
+    owner = await stack.enter_async_context(
+        handoff_call(site, credential, trusted_credential, ref=ROOM_NAME)
+    )
+    ticket = await owner.escalate()
+    token = await request_grant(site, ticket)
+    if stale_is_newer:
+        for other in others:
+            other.warm.add(ticket)
+    else:
+        for other in others:
+            other.warm.add(ticket)
+        owner.warm.add(ticket)  # the owner escalated it again: the latest escalation
+    router = HandoffRouter()
+    for h in (*others, owner):
+        router.register(h.handoff)
+    return owner, others, ticket, token, router
+
+
+async def test_a_reused_ticket_is_validated_once_by_the_call_that_owns_the_latest_grant(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        owner, others, ticket, token, router = await _reused_ticket(
+            stack, site, credential, trusted_credential, stale=4, stale_is_newer=False
+        )
+        assert all(h.handoff.accepting(ticket) for h in (*others, owner))  # all look eligible
+        before = _validations(site)
+        endpoint = HandoffEndpoint(router, settings())
+        reply = await endpoint.process(origin=ORIGIN, content_type=JSON, body=post(token, ticket))
+        assert reply.status == 200
+        assert _validations(site) - before == 1  # no stale call was asked first
+        assert [m["room"] for m in owner.minter.minted] == [ROOM_NAME]
+        assert all(h.minter.minted == [] for h in others)
+        assert all(h.handoff._presentations == 0 for h in others)  # no wrong-session denial
+
+
+async def test_a_reused_ticket_whose_newest_call_refuses_falls_back_within_the_budget(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        owner, others, ticket, token, router = await _reused_ticket(
+            stack, site, credential, trusted_credential, stale=1, stale_is_newer=True
+        )
+        before = _validations(site)
+        grant = await router.present(token, ticket_id=ticket)
+        assert grant is not None and [m["room"] for m in owner.minter.minted] == [ROOM_NAME]
+        assert _validations(site) - before == 2  # the newer call refused, then the owner
+        assert others[0].minter.minted == []
+
+
+async def test_stale_calls_never_raise_the_backend_cost_of_a_request_above_the_budget(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        owner, _others, ticket, token, router = await _reused_ticket(
+            stack, site, credential, trusted_credential, stale=5, stale_is_newer=True
+        )
+        before = _validations(site)
+        assert await router.present(token, ticket_id=ticket) is None
+        assert _validations(site) - before == MAX_PROBES  # bounded, and the server still decides
+        assert owner.minter.minted == []
+
+
 # --- the port is held from startup, also while no call is active -------------------------------
 
 
