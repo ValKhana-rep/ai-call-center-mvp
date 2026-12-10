@@ -153,10 +153,25 @@ def test_strict_counts_each_replacement() -> None:
     )
 
 
-def test_the_leak01_rules_are_unchanged() -> None:
-    # LEAK-01 proposal reasons keep their stored hashes: the narrow matcher still reads "/" as text.
-    assert call_redaction.redact_contact("876/555/0199") == ("876/555/0199", 0)
+def test_the_strict_masker_is_never_weaker_than_leak01() -> None:
+    # PR #61 widened LEAK-01 (slash, comma and underscore now join digit runs; digit words count).
+    # ``redact_contact_strict`` runs its own separators first, then ``redact_contact``, so nothing
+    # LEAK-01 would mask is left in the strict output.
     assert call_redaction.redact_contact("876 555 0199") == (PHONE, 1)
+    samples = [
+        "876/555/0199",
+        "876 555 0199",
+        "eight seven six five five five zero one nine nine",
+        "1990-12-12 34 56",
+        "34/56/1990-12-12",
+        "+44 7911 1234\n56",
+        "jo@localhost and jo@mail-leak.test",
+        "876_555_0199, call me",
+    ]
+    for sample in samples:
+        masked, _count = call_redaction.redact_contact_strict(sample)
+        assert call_redaction.redact_contact(masked) == (masked, 0), sample
+        assert masked != sample, sample
 
 
 # --- structured masking: JSON tool results ---

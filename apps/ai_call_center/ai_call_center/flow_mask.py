@@ -100,7 +100,7 @@ def _mask_message(message: dict[str, Any]) -> tuple[dict[str, Any], int]:
 	total = 0
 	out: dict[str, Any] = {}
 	for key, value in message.items():
-		masked, count = mask_content(value) if key == "content" else mask_value(value)
+		masked, count = mask_content(value) if key == "content" else _keyed_value(key, value)
 		out[key] = masked
 		total += count
 	return out, total
