@@ -183,6 +183,46 @@ INSTRUCTIONS: Final = textwrap.dedent(
     """
 )
 
+# With handoff disabled (`settings.handoff is None`) no person can join a call, so the model must
+# not offer a live connection. These pairs are the only text that differs; each enabled text must
+# occur exactly once in INSTRUCTIONS (tests/test_handoff_instructions.py pins this).
+_PERSON_REQUEST_ENABLED: Final = (
+    "- When the caller asks to speak to or be connected with a person on this call, use escalate\n"
+    "  with request_type warm_transfer; use callback or message only when they ask for a call\n"
+    "  back or to leave a message. Never choose transfer_simulated.\n"
+)
+_PERSON_REQUEST_DISABLED: Final = (
+    "- When the caller asks to speak to or be connected with a person on this call, say plainly\n"
+    "  that a person cannot join this call right now. Offer a callback, or to leave a message for\n"
+    "  the team, and use escalate with request_type callback or message as the caller chooses.\n"
+    "  Do not offer a live connection. Never choose warm_transfer or transfer_simulated.\n"
+)
+_PROFILE_OFFER_ENABLED: Final = (
+    "  change email addresses, phone numbers or other fields; offer a person or ticket instead.\n"
+)
+_PROFILE_OFFER_DISABLED: Final = (
+    "  change email addresses, phone numbers or other fields; offer a ticket or a callback"
+    " instead.\n"
+)
+
+
+def instructions_for(*, handoff_enabled: bool) -> str:
+    """The receptionist's standing instructions for this session's handoff mode.
+
+    Enabled returns ``INSTRUCTIONS`` unchanged. Disabled swaps the two rules that would otherwise
+    offer a live connection to a person."""
+    if handoff_enabled:
+        return INSTRUCTIONS
+    text = INSTRUCTIONS
+    for enabled, disabled in (
+        (_PERSON_REQUEST_ENABLED, _PERSON_REQUEST_DISABLED),
+        (_PROFILE_OFFER_ENABLED, _PROFILE_OFFER_DISABLED),
+    ):
+        if text.count(enabled) != 1:
+            raise RuntimeError("INSTRUCTIONS no longer contains the rule to vary by handoff mode")
+        text = text.replace(enabled, disabled)
+    return text
+
 
 class Receptionist(Agent):
     def __init__(
@@ -197,7 +237,11 @@ class Receptionist(Agent):
     ) -> None:
         # The date section is built here, once per call session, from the clock: never at import
         # or worker startup (a worker that stays up overnight must state each call's own date).
-        instructions = INSTRUCTIONS + "\n" + date_instructions(clock(), business_timezone)
+        instructions = (
+            instructions_for(handoff_enabled=handoff_enabled)
+            + "\n"
+            + date_instructions(clock(), business_timezone)
+        )
         if model is None:
             super().__init__(instructions=instructions)
         else:
