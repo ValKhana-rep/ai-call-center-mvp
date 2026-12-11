@@ -187,7 +187,9 @@ def test_the_contract_states_pilot_only_admission_its_backstop_and_the_source_it
     section = _section()
     assert "Pilot-only session admission, default deny, for every owner" in section
     assert "`flow_guard.FLOW_ALLOWED_AGENTS`" in section
-    assert "`flow_guard.FLOW_PILOT_ROLE` (`AI Operations Manager`)" in section
+    assert "`flow_guard.FLOW_PILOT_ROLES` (`AI Team Supervisor` or `AI Operations Manager`" in (
+        section
+    )
     assert "**The allowed set starts empty in PR #45**" in section
     assert "`flow_session_not_admitted`" in section
     assert "`Administrator` (refused outright" in section
