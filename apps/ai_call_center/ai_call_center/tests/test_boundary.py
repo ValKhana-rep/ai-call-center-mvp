@@ -592,6 +592,11 @@ class TestRouteAliases(BoundaryTestCase):
 					"kind": None,
 					"events": (),
 				},
+				"ai_call_center.api.management_read.ticket_context": {
+					"keyed": False,
+					"kind": None,
+					"events": (),
+				},
 				"ai_call_center.api.testonly.journal_probe": {
 					"keyed": True,
 					"kind": "test.journal_probe",
