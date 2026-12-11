@@ -25,6 +25,7 @@ import frappe
 from ai_call_center import boundary
 
 TICKET_DETAIL = "ai_call_center.api.management_read.ticket_detail"
+TICKET_CONTEXT = "ai_call_center.api.management_read.ticket_context"  # FLOW-PARITY §2.1; route flow only
 QUERY_REPORT = "frappe.desk.query_report.run"
 MAX_TICKET_IDS = 50
 # HD Ticket autoname is ".####": zero-padded 0001..9999, then 10000 and up. Four to six digits covers the demo with
@@ -65,6 +66,8 @@ def _kind(req: boundary.AIRequest) -> str | None:
 	"""``ticket_detail`` (any route, its method ran) or an allowlisted MIS report run over the Nod MCP gate."""
 	if req.method == TICKET_DETAIL and req.spec is not None:
 		return "ticket_detail"
+	if req.method == TICKET_CONTEXT and req.route == "flow" and req.authorized and req.spec is not None:
+		return "ticket_context"
 	from ai_call_center import nod_mcp
 
 	if req.route == "mcp" and req.authorized and req.method == QUERY_REPORT:
@@ -99,7 +102,7 @@ def audit_success(req: boundary.AIRequest, response: Any) -> None:
 		kind = _kind(req)
 		if kind is None:
 			return
-		if kind == "ticket_detail":
+		if kind in ("ticket_detail", "ticket_context"):
 			summary = req.read_audit or {}
 		else:
 			summary = report_summary(response, req.extra.get("report"))

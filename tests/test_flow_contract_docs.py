@@ -50,10 +50,13 @@ def test_the_module_docstring_says_the_same() -> None:
     assert "Every other built-in tool is refused" not in doc
 
 
-def test_the_flow_assistant_is_documented_as_reports_only() -> None:
+def test_the_flow_assistant_is_documented_with_its_three_targets() -> None:
     section = _section()
-    assert "reports-only" in section
-    assert "`ticket_detail` and `request_action` are not Flow targets" in section
+    assert "reports-only" in section  # the end-state sentence
+    assert "`ticket_detail` and `request_action` are Flow targets" in section
+    assert "`execute_action` and `approve_action` are not in it" in section
+    assert "`flow_result_shape`" in section
+    assert "`flow_args_fp`" in section
 
 
 def test_the_contract_holds_the_pilot_until_masking_is_merged() -> None:

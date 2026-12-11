@@ -28,16 +28,17 @@ on every migrate:
   and enabled afterwards: Flow's ``FlowModel.after_insert`` creates the built-in Assistant (every built-in tool, no
   roles) for the first enabled chat model, and this pilot must not activate it. The built-in Assistant is also switched
   off if it is enabled (it is refused at admission regardless: ``flow_guard.FLOW_ALLOWED_AGENTS`` does not list it);
-* one Flow Agent, ``ACC Management Assistant``: not Public, enabled, the one ACC role ``AI Operations Manager``, tools
+* one Flow Agent, ``ACC Management Assistant``: not Public, enabled, the two Nod roles (``AI Team Supervisor`` and
+  ``AI Operations Manager``, FLOW-PARITY T10; each Flow Model and Agent role list is exactly these two), tools
   ``frappe/call_api`` and ``frappe/run_report`` only, no knowledge base, skills or sub-agents, and no Flow Trigger.
 
 There is one agent and no agent-to-agent routing. Ask-only is not stored on the agent (Approval Mode is a Flow Session
 field). It is enforced at the gate by :mod:`ai_call_center.flow_pilot_policy`. The fixed tool set, the roles and the
 reports (the team queue and the two MIS reports) are enforced there too (C14).
 
-**Pilot: temporary restrictions** — ticket detail, propose action, customer and booking reads arrive in the Flow parity
-PR; Nod remains until replacement acceptance. This agent is not a Nod replacement yet, and reports-only is not the end
-state (owner directive 2026-12-10).
+**Pilot: temporary restrictions** — the Flow parity PR adds ticket detail, propose action and the customer and booking
+context (``ticket_context``) to the three reports; the pilot stays synthetic-data only and Nod remains until replacement
+acceptance. Reports-only was never the end state (owner directive 2026-12-10).
 """
 
 from __future__ import annotations
@@ -65,20 +66,27 @@ PILOT_TOOLS = ("frappe/call_api", "frappe/run_report")  # frappe.flow.tools.buil
 MAX_ITERATIONS = 8
 ASSISTANT_AGENT = "frappe/Flow"  # frappe.flow.assistant.ASSISTANT_AGENT_NAME: Flow's built-in Assistant
 
-AGENTS: dict[str, dict[str, str]] = {
+AGENTS: dict[str, dict[str, Any]] = {
 	flow_pilot_policy.MANAGEMENT_AGENT: {
-		"role": flow_pilot_policy.PILOT_AGENTS[flow_pilot_policy.MANAGEMENT_AGENT]["role"],
+		"roles": flow_pilot_policy.PILOT_AGENTS[flow_pilot_policy.MANAGEMENT_AGENT]["roles"],
 		"description": (
 			"Pilot (Council D2): management assistant for operations management. Pilot: temporary restrictions - "
-			"ticket detail, propose action, customer and booking reads arrive in the Flow parity PR; Nod remains "
-			"until replacement acceptance."
+			"synthetic data only; ticket detail, propose action and customer and booking context run on the Flow "
+			"parity transport; Nod remains until replacement acceptance."
 		),
 		"instructions": (
-			"You answer questions for operations management using only three reports: AI Team Queue (the open "
-			"tickets of the requesting user's own teams), AI Operations KPIs and AI Staffing Suggestion. "
-			"Pilot: temporary restrictions. You cannot read ticket details, customer or booking records, and you "
-			"cannot propose, approve or execute actions; those arrive in a later release and Nod remains until "
-			"then. Say so when a question needs them."
+			"You answer questions for operations management with three reports: AI Team Queue (the open tickets "
+			"of the requesting user's own teams), AI Operations KPIs and AI Staffing Suggestion, and with the "
+			"ticket detail of one ticket the user may read (ai_call_center.api.management_read.ticket_detail, "
+			"argument ticket_id). A supervisor may ask you to propose reassigning a ticket or requesting a "
+			"customer callback (ai_call_center.api.management.request_action, with an idempotency_key of your "
+			"own, the ticket's version as expected_version and a reason without phone numbers or e-mail "
+			"addresses). A proposal only asks a manager to decide: you cannot approve or execute anything. "
+			"For one ticket you may also read its customer and booking context "
+			"(ai_call_center.api.management_read.ticket_context, argument ticket_id): whether a customer is on file, "
+			"the contact preference, the last ticket activity date and the next appointment, and nothing else. "
+			"Pilot: temporary restrictions. Typed contact details and customer names are refused before they reach "
+			"you, and Nod remains until replacement acceptance. Refer to tickets by id, never by customer name."
 		),
 	},
 }
@@ -172,7 +180,7 @@ def _upsert_model(model: str) -> None:
 		"base_url": OPENROUTER_BASE_URL,
 		"extra_params": None,  # (a JSON column rejects "") no extra parameter can re-route the request (flow_pilot_policy.ALLOWED_EXTRA_PARAMS)
 	}
-	roles = [{"role": AGENTS[title]["role"]} for title in AGENTS]
+	roles = [{"role": role} for role in dict.fromkeys(r for title in AGENTS for r in AGENTS[title]["roles"])]
 	if frappe.db.exists("Flow Model", MODEL_TITLE):
 		doc = frappe.get_doc("Flow Model", MODEL_TITLE)
 		wanted = {**values, "enabled": 1}
@@ -201,7 +209,7 @@ def _switch_off_assistant() -> None:
 		frappe.db.set_value("Flow Agent", ASSISTANT_AGENT, "enabled", 0)
 
 
-def _upsert_agent(title: str, spec: dict[str, str]) -> None:
+def _upsert_agent(title: str, spec: dict[str, Any]) -> None:
 	"""The pilot agent, set to the fixed configuration. Nothing outside this list is kept (tools, roles, the rest)."""
 	if frappe.db.exists("Flow Agent", title):
 		doc = frappe.get_doc("Flow Agent", title)
@@ -218,7 +226,7 @@ def _upsert_agent(title: str, spec: dict[str, str]) -> None:
 		}
 	)
 	doc.set("tools", [{"tool": tool} for tool in PILOT_TOOLS])  # C14: fixed tool set
-	doc.set("roles", [{"role": spec["role"]}])  # one ACC role, and no Flow grant (C12)
+	doc.set("roles", [{"role": role} for role in spec["roles"]])  # the two Nod roles, and no Flow grant (C12)
 	doc.set("knowledge_bases", [])  # no knowledge base in the pilot
 	doc.set("skills", [])
 	doc.set("sub_agents", [])

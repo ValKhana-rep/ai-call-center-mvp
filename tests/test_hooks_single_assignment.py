@@ -190,6 +190,7 @@ def test_nod02b_handlers_are_registered() -> None:
     assert handlers[("DocShare", "validate")] == [
         "ai_call_center.nod_access.refuse_assignment_share",
         "ai_call_center.booking_guard.refuse_booking_share",
+        "ai_call_center.flow_guard.refuse_pilot_session_share",
     ]
 
     has_permission = _mapping("has_permission")

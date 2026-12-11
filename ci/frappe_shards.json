@@ -1,7 +1,7 @@
 {
   "version": 1,
   "shards": 6,
-  "source": "measured per-module mean (of 8 observations: 4 green main runs x 2 passes) from CI runs 48646110211 (5fb675c2), 48630870073 (27ba52a8), 48624752396 (ca6ac620), 48618540678 (0e11db05), frappe-tests shards on hosted runners, dated 2026-12-10; source log analysis in E:acc-work\frappe-upgradeCI-MODULE-TIMINGS.md; every module on main has a measurement; test counts are the number of test methods in each module (test_kb_tkt2_guard 30 and test_nod_mcp_allowlist 65 corrected 2026-12-10 from 16 and 64); ai_call_center.tests.test_flow_masking (I10 Flow masking, 31 tests, 2026-12-10, from main #55) has an estimated, not profiled, duration until the next profile run. Layer #56: ai_call_center.tests.test_ai_principal_guard (AI principal desk-role guard, 21 tests, 2026-12-10) is measured: mean of 29 s and 28 s from PR #56 CI run 48641519537 (2 passes). Layer #57: ai_call_center.tests.test_insights_guard (3 tests, 6 s) and ai_call_center.tests.test_insights_security (15 tests, 2 s) are measured: means of 2 passes from PR #57 CI run 48617887312. Layer #66: ai_call_center.tests.test_insights_row_read (6 tests, 8 s) is measured (one pass, PR #66 CI run 48656167702); ai_call_center.tests.test_insights_row_doc_methods (9 tests, 15 s) is estimated, not profiled, until the next profile run.",
+  "source": "measured per-module mean (of 8 observations: 4 green main runs x 2 passes) from CI runs 48646110211 (5fb675c2), 48630870073 (27ba52a8), 48624752396 (ca6ac620), 48618540678 (0e11db05), frappe-tests shards on hosted runners, dated 2026-12-10; source log analysis in E:acc-work\frappe-upgradeCI-MODULE-TIMINGS.md; every module on main has a measurement; test counts are the number of test methods in each module (test_kb_tkt2_guard 30 and test_nod_mcp_allowlist 65 corrected 2026-12-10 from 16 and 64); ai_call_center.tests.test_flow_masking (I10 Flow masking, 31 tests, 2026-12-10, from main #55) has an estimated, not profiled, duration until the next profile run. Layer #56: ai_call_center.tests.test_ai_principal_guard (AI principal desk-role guard, 21 tests, 2026-12-10) is measured: mean of 29 s and 28 s from PR #56 CI run 48641519537 (2 passes). Layer #57: ai_call_center.tests.test_insights_guard (3 tests, 6 s) and ai_call_center.tests.test_insights_security (15 tests, 2 s) are measured: means of 2 passes from PR #57 CI run 48617887312. Layer #66: ai_call_center.tests.test_insights_row_read (6 tests, 8 s) is measured (one pass, PR #66 CI run 48656167702); ai_call_center.tests.test_insights_row_doc_methods (9 tests, 15 s) is estimated, not profiled, until the next profile run. PR #69 (Flow parity, branch feat/flow-parity-int): six Flow modules added (test_flow_ticket_context, test_flow_transport_boundary, test_flow_transport_gate, test_flow_turn_exposure, test_flow_turn_guard, test_sec42_nod_mcp_execute), priced as on the PR head and not yet CI-measured; test_flow_guard (207 tests, fix round) and test_prompt_injection_deterministic (19 tests, fix round) priced at the #69 values; test_flow_masking keeps main 25.0 s (main estimate).",
   "modules": {
     "ai_call_center.tests.test_ai_principal_guard": {
       "tests": 21,
@@ -76,8 +76,8 @@
       "seconds": 83.4
     },
     "ai_call_center.tests.test_flow_guard": {
-      "tests": 204,
-      "seconds": 10.5
+      "tests": 207,
+      "seconds": 10.77
     },
     "ai_call_center.tests.test_flow_install": {
       "tests": 3,
@@ -85,11 +85,31 @@
     },
     "ai_call_center.tests.test_flow_masking": {
       "tests": 31,
-      "seconds": 25.0
+      "seconds": 25
     },
     "ai_call_center.tests.test_flow_pilot": {
       "tests": 73,
       "seconds": 6.5
+    },
+    "ai_call_center.tests.test_flow_ticket_context": {
+      "tests": 29,
+      "seconds": 3.61
+    },
+    "ai_call_center.tests.test_flow_transport_boundary": {
+      "tests": 44,
+      "seconds": 4.96
+    },
+    "ai_call_center.tests.test_flow_transport_gate": {
+      "tests": 44,
+      "seconds": 4.96
+    },
+    "ai_call_center.tests.test_flow_turn_exposure": {
+      "tests": 15,
+      "seconds": 6.66
+    },
+    "ai_call_center.tests.test_flow_turn_guard": {
+      "tests": 53,
+      "seconds": 5.77
     },
     "ai_call_center.tests.test_handoff01_server": {
       "tests": 34,
@@ -128,7 +148,7 @@
       "seconds": 6
     },
     "ai_call_center.tests.test_insights_row_doc_methods": {
-      "tests": 9,
+      "tests": 10,
       "seconds": 15
     },
     "ai_call_center.tests.test_insights_row_read": {
@@ -188,7 +208,7 @@
       "seconds": 28.3
     },
     "ai_call_center.tests.test_prompt_injection_deterministic": {
-      "tests": 18,
+      "tests": 19,
       "seconds": 1
     },
     "ai_call_center.tests.test_role_rename_guard": {
@@ -230,6 +250,10 @@
     "ai_call_center.tests.test_sec02h_request_gate": {
       "tests": 2,
       "seconds": 8.1
+    },
+    "ai_call_center.tests.test_sec42_nod_mcp_execute": {
+      "tests": 5,
+      "seconds": 10
     },
     "ai_call_center.tests.test_setup_wizard_guard": {
       "tests": 7,

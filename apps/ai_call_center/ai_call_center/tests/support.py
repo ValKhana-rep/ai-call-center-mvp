@@ -32,6 +32,7 @@ PUBLISHED_METHODS = {
 	"ai_call_center.api.kb.search_kb": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.operations.get_operation": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.management_read.ticket_detail": {"keyed": False, "kind": None, "events": ()},
+	"ai_call_center.api.management_read.ticket_context": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.testonly.journal_probe": {
 		"keyed": True,
 		"kind": "test.journal_probe",
@@ -151,6 +152,7 @@ def reset_ai_request_state() -> None:
 	by a later test as its own. Test bases call this in ``setUp`` and again as a cleanup."""
 	frappe.local.ai_request = None
 	frappe.local.ai_protected_denial = None
+	frappe.local.flow_correlation_id = None  # one Flow callback's id (flow_guard.gate resets it per request)
 
 
 class HttpTimeout(RuntimeError):

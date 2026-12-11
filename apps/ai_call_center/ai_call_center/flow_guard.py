@@ -44,7 +44,7 @@ This module does not import Flow, so it works on Frappe 16.56 with no Flow app i
 * **Pilot-only admission, default deny (owner directive 2026-12-10).** No unmasked customer data may reach an external AI
   provider, and that includes a Flow user without an ACC role (a System Manager, any Flow User). So **every** Flow Session
   of **every** owner is refused unless its agent is in :data:`FLOW_ALLOWED_AGENTS` and its owner holds
-  :data:`FLOW_PILOT_ROLE` (:func:`admission_refusal`). :func:`admit_flow_session` (``before_insert``) applies it to a new
+  one of :data:`FLOW_PILOT_ROLES` (:func:`admission_refusal`). :func:`admit_flow_session` (``before_insert``) applies it to a new
   session, before any daemon session or model turn; :func:`gate` applies it again to the callback of an existing session
   (``flow_session_not_admitted``), which covers the tool callbacks of sessions created before the guard, and
   :func:`refuse_flow_session_turn` applies it to a typed turn, an approval answer, a browser screen result or a compaction
@@ -73,7 +73,16 @@ import frappe
 from frappe.rate_limiter import rate_limit
 from frappe.utils import get_datetime
 
-from ai_call_center import boundary, flow_mask, flow_pilot_policy, nod_access, nod_mcp
+from ai_call_center import (
+    boundary,
+    flow_mask,
+    flow_names,
+    flow_pilot_policy,
+    flow_transport,
+    flow_turn,
+    nod_access,
+    nod_mcp,
+)
 
 FLOW_CALLBACK_METHOD = "frappe.flow.daemon.callback.callback"  # frappe/flow/daemon/lifecycle.py:136-138
 FLOW_CALLBACK_MODULE = "frappe.flow.daemon.callback"
@@ -121,13 +130,22 @@ ACC_ROLES = frozenset(
 		"AI Automation",
 	}
 )
-# The one method a Flow ``call_api`` may reach: the ACC report runner. The earlier targets ``ticket_detail`` and
-# ``request_action`` are removed (PR #45 review R1): Flow's ``call_api`` runs a covered ACC method inside the callback
-# request, where the boundary has no authorized request for it (``boundary._authorized_request`` refuses it with
-# ``route_not_authorized``), so they could never run. Until a Flow transport exists (the Flow parity PR) the Flow assistant
-# reaches reports only: a temporary restriction, not the end state (owner directive 2026-12-10). execute_action is a TARGET for
-# MCP only, and approve_action is not a target at all: neither is reachable from Flow, with the execute policy on or off.
-FLOW_ACC_TARGETS = frozenset({nod_mcp.QUERY_REPORT})
+# The methods a Flow ``call_api`` may reach (FLOW-PARITY T2): the ACC report runner, ``ticket_detail`` and ``request_action``.
+# Flow keeps its OWN target table, separate from ``nod_mcp.TARGETS`` (so nothing here widens MCP), but each row IS Nod's row
+# (same verb, roles, keyed and report flags), so the two cannot drift. Flow's ``call_api`` runs a covered ACC method inside the
+# callback request, where the boundary has no authorized request for it (``boundary._authorized_request`` refuses it with
+# ``route_not_authorized``) unless :func:`gate` minted a ``flow`` route authorization for exactly this call (T5, T6, T7).
+# ``execute_action`` is a TARGET for MCP only, and ``approve_action`` is not a target at all: neither is in this table, so neither
+# is reachable from Flow, with the execute policy on or off. ``ticket_context`` is a Flow-ONLY target (T2, SEC-40): its row is
+# the supervisor read row of ``ticket_detail`` and it is NOT in ``nod_mcp.TARGETS``, so Nod MCP can neither list nor call it.
+FLOW_TARGETS: dict[str, nod_mcp.Target] = {
+	**{
+		target: nod_mcp.TARGETS[target]
+		for target in (nod_mcp.QUERY_REPORT, nod_mcp.TICKET_DETAIL, nod_mcp.REQUEST_ACTION)
+	},
+	flow_transport.TICKET_CONTEXT: nod_mcp.Target("GET", (nod_access.SUPERVISOR_ROLE,)),
+}
+FLOW_ACC_TARGETS = frozenset(FLOW_TARGETS)
 FLOW_ACC_REPORT_TOOL = "run_report"
 FLOW_CALL_TOOL = "call_api"
 # The Flow built-ins an ACC principal may use, with the import path of the genuine tool (``_ensure_tool``:
@@ -189,11 +207,11 @@ FLOW_MASKING_FUNCTION = "mask_callback_body"
 MASKING_UNAVAILABLE = "masking_unavailable"
 # Pilot-only session admission, default deny (owner directive 2026-12-10: no unmasked customer data reaches an external
 # AI provider; MASKING-AND-FLOW-EGRESS-PLAN part 2). A Flow Session is admitted only when its agent is in
-# ``FLOW_ALLOWED_AGENTS`` AND its owner holds ``FLOW_PILOT_ROLE``. Both sets were EMPTY in PR #45 (no Flow session admitted
+# ``FLOW_ALLOWED_AGENTS`` AND its owner holds one of ``FLOW_PILOT_ROLES``. Both sets were EMPTY in PR #45 (no Flow session admitted
 # for anyone, System Managers included); PR #52 adds the one pilot agent and its approved models, and nothing else in this
 # module's admission changes. They are code constants on purpose: a site setting could be edited by the same
 # administrators the control is meant to bind. Literal strings, equal to ``flow_pilot_policy`` (a root test pins that).
-FLOW_PILOT_ROLE = nod_access.MANAGER_ROLE
+FLOW_PILOT_ROLES: tuple[str, ...] = nod_access.NOD_RECORD_ROLES  # the two Nod roles (FLOW-PARITY T11, C-1)
 FLOW_ALLOWED_AGENTS: frozenset[str] = frozenset({"ACC Management Assistant"})
 # The provider MODEL IDs (``Flow Model.model_id``: Flow stores ``custom_openai/<OpenRouter id>``) the owner approved, never
 # the Flow Model's document name (its title: ``flow_model.json`` ``autoname: field:title``). Checked by
@@ -215,13 +233,22 @@ FLOW_TURN_METHODS: frozenset[str] = frozenset({"run", "resume", "screen_result",
 # config push) and ``rewind`` (the daemon transcript changes its effective model). The daemon route is held consistent
 # with the database by refusing mutation, not by synchronising it (docs/12 §2.7).
 FLOW_PILOT_FROZEN_METHODS: frozenset[str] = frozenset({"set_model", "rewind"})
+# T20 (FLOW-PARITY-DESIGN §1.2b): the two no-text methods that are not frozen. On a PILOT session they pass the same admission
+# checks as a turn, then the method table; on any other session they are left alone, as ``set_model`` and ``rewind`` are.
+FLOW_PILOT_GUARDED_METHODS: frozenset[str] = frozenset({"abort", "cancel_pending"})
+_ADMISSION_METHODS: frozenset[str] = FLOW_TURN_METHODS | FLOW_PILOT_FROZEN_METHODS | FLOW_PILOT_GUARDED_METHODS
 FLOW_KNOWLEDGE_AUDIT_ACTION = "flow.knowledge_refused"
 FLOW_KNOWLEDGE_SOURCE_REFUSAL = "flow_knowledge_source_refused"
 FLOW_EMBEDDING_MODEL_REFUSAL = "flow_embedding_model_refused"
 # ``frappe.get_roles("Administrator")`` returns every role, so the role check would admit it. The pilot is a named
 # manager, never Administrator or Guest: both are refused whatever the roles say.
 FLOW_NEVER_ADMITTED_OWNERS = frozenset({"Administrator", "Guest"})
+# A tuple constant: the root suite parses this module under Python 3.12, which has no ``except A, B``.
+_FINGERPRINT_ERRORS = (TypeError, ValueError, RecursionError)
 FLOW_SESSION_NOT_ADMITTED = "flow_session_not_admitted"
+FLOW_SHARED_SESSION_REFUSAL = (
+	"flow_shared_session_refused"  # T12: a turn on the assistant's session by a non-owner
+)
 FLOW_AGENT_SCOPE_REFUSAL = "flow_agent_scope_refused"
 
 
@@ -419,6 +446,118 @@ def _turn_arguments(form: Any) -> Any:
 	return form
 
 
+def _flow_api_method() -> str | None:
+	"""T20: the Flow API method (``frappe/flow/api/api.py``) the current request dispatches, by any route (path, version
+	alias, ``cmd`` or MCP ``call_method``), as its function name; None when the request dispatches no function of that
+	module, :data:`flow_turn.AMBIGUOUS` when it dispatches two different ones. A winning ``cmd`` is classified alone, as in
+	:func:`_flow_turn_method`. By name, and for any other Flow-namespaced name by the function it resolves to."""
+	found: set[str] = set()
+	for name in _winning_cmd_names() or dispatched_names():
+		if name.startswith(FLOW_API_PREFIX):
+			found.add(name[len(FLOW_API_PREFIX) :])
+		elif name.startswith("frappe.flow."):
+			try:
+				fn = frappe.get_attr(name)
+			except Exception:
+				continue
+			if getattr(fn, "__module__", "") == FLOW_API_MODULE:
+				found.add(str(getattr(fn, "__name__", "")))
+	if not found:
+		return None
+	return next(iter(found)) if len(found) == 1 else flow_turn.AMBIGUOUS
+
+
+def _pinned_model_name() -> str:
+	"""The one Flow Model a pilot session may use (``flow_pilot.MODEL_TITLE``): ``set_model`` and ``create_session`` refuse any
+	other (T20). Imported late, as ``flow_pilot`` imports this module."""
+	from ai_call_center import flow_pilot
+
+	return str(flow_pilot.MODEL_TITLE)
+
+
+def _turn_row_refusal(method: str, form: Any, caller: str, *, verified: bool) -> str | None:
+	"""T20, then T18, then T19, for ``method`` on a pilot session: the row rule of :mod:`ai_call_center.flow_turn` (readable
+	declared fields, no-text methods, ``screen_result``, feedback comment, model), then contact data in the typed text, then the
+	caller's own customer and contact names. The first refusal wins. None when the turn may go on to Flow."""
+	verdict = flow_turn.turn_verdict(
+		method, form if isinstance(form, dict) else {}, pinned_model=_pinned_model_name(), verified=verified
+	)
+	if verdict.reason is not None:
+		return verdict.reason
+	if not verdict.texts:
+		return None
+	return flow_turn.contact_refusal(verdict.texts) or flow_names.name_refusal(verdict.texts, caller)
+
+
+def _flow_run_session(run_name: str) -> str | None:
+	"""The session a Flow Run belongs to, or None when Flow or the run is absent (Flow refuses those itself)."""
+	if not frappe.db.exists("DocType", "Flow Run"):
+		return None
+	value = frappe.db.get_value("Flow Run", run_name.strip(), "session")
+	return value if isinstance(value, str) and value else None
+
+
+def _run_pilot_scope(session_id: Any, agent: Any = None) -> bool | None:
+	"""Whether the session ``session_id`` is a pilot-agent session: True or False, or None when it is not a known session.
+	``agent`` names an agent instead (``create_session``); it is compared without case or padding, as the database does."""
+	if isinstance(agent, str):
+		wanted = agent.strip().casefold()
+		return any(wanted == pilot.casefold() for pilot in flow_pilot_policy.PILOT_AGENTS)
+	if not isinstance(session_id, str) or not session_id.strip():
+		return None
+	session = _session(session_id.strip())
+	return None if session is None else _is_pilot_agent(session[2])
+
+
+def _unwatched_scope(row: flow_turn.Row | None, form: Any) -> bool | None:
+	"""T20: whether a method outside the admission set addresses a pilot session (or, for ``create_session``, a pilot
+	agent): True, False, or None when it cannot be told. Read only from fields the method itself resolves."""
+	if not isinstance(form, dict):
+		return None
+	if row is not None and row.scope == flow_turn.SCOPE_NONE:
+		return False
+	if row is not None and row.scope == flow_turn.SCOPE_AGENT:
+		agent = form.get("agent")
+		return _run_pilot_scope(None, agent) if isinstance(agent, str) and agent.strip() else False
+	if row is not None and row.scope == flow_turn.SCOPE_RUN:
+		run_name = form.get("run_name")
+		if not isinstance(run_name, str) or not run_name.strip():
+			return None
+		return _run_pilot_scope(_flow_run_session(run_name))
+	known = _run_pilot_scope(form.get("session"))
+	if known is not None or row is not None:
+		return known
+	agent = form.get("agent")  # an unlisted method: any hint of a pilot session or agent counts
+	if isinstance(agent, str) and agent.strip() and _run_pilot_scope(None, agent):
+		return True
+	run_name = form.get("run_name")
+	if isinstance(run_name, str) and run_name.strip():
+		return _run_pilot_scope(_flow_run_session(run_name))
+	return None
+
+
+def _refuse_unwatched_method(method: str, form: Any, caller: str) -> None:
+	"""T20 for a Flow API method outside the admission set (:data:`FLOW_TURN_METHODS`, the frozen and the guarded two): read
+	endpoints, ``create_session``, ``submit_feedback``, ``attach_file``, ... A listed method that has no rule to check is
+	admitted without any lookup. An unlisted or ambiguous one is refused ``flow_turn_unreadable`` unless it addresses a known
+	non-pilot session; a listed one is checked only on a pilot session or pilot agent."""
+	row = flow_turn.TABLE.get(method)
+	if row is not None and not row.checked:
+		return
+	pilot = _unwatched_scope(row, form)
+	if row is None:
+		if pilot is False:
+			return  # a known session of another agent: left to Flow, as before
+		reason: str | None = flow_turn.UNREADABLE
+	else:
+		if pilot is not True:
+			return  # not a pilot session or pilot agent (or unknown: Flow refuses it itself)
+		reason = _turn_row_refusal(method, form, caller, verified=True)
+	if reason is None:
+		return
+	_refuse_turn(reason, method, caller)
+
+
 def refuse_flow_session_turn() -> None:
 	"""Round 4 (PR #45 review R3, Sol 1 / Opus R3-1): refuse a typed turn, an approval answer, a browser screen result or a
 	compaction on a Flow Session that would not pass admission today, before Flow dispatches it.
@@ -431,6 +570,14 @@ def refuse_flow_session_turn() -> None:
 	methods, the session it names is refused unless its owner AND the caller both pass :func:`admission_refusal` for its
 	agent, and a Trigger session is always refused. Audited as ``flow.session_refused`` (reason, method label and violation count only).
 
+	T20 (FLOW-PARITY-DESIGN Revision 3.5, :mod:`ai_call_center.flow_turn`): on a session of the pilot agent every Flow API
+	method (``frappe/flow/api/api.py``) is also checked against one closed per-method table, after the checks above: the
+	declared input fields must be readable, ``screen_result``, a non-empty feedback comment and a model other than the pinned
+	one are refused, an unlisted or ambiguous method is ``flow_turn_unreadable``, and the typed text (the ``run`` message, every
+	string leaf of the ``resume`` answers) goes through T18 (contact data and attachments) and T19 (the caller's own customer
+	and contact names). Methods outside the admission set (reads, ``create_session``, ``submit_feedback``, ...) are looked up
+	only when their row has a rule to check. Each refusal is the same names-only audit row, before Flow dispatches anything.
+
 	Not covered (docs/12 §2.7): server-side Python that calls ``FlowSession.chat`` directly (in Flow v16.65 the guest
 	API, which is refused at the boundary; ``new_session`` and the code-defined ``Agent.run`` helper, which insert a new
 	session first; and the server-side ``FlowAgent.run(session=...)`` continuation helper, ``flow_agent.py:408-433``,
@@ -438,19 +585,30 @@ def refuse_flow_session_turn() -> None:
 	continues; its tool callbacks and next turn are refused only while it fails admission)."""
 	method = _flow_turn_method()
 	caller = frappe.session.user
-	if method is None or not caller or caller == "Guest":
+	if not caller or caller == "Guest":
 		return  # Frappe itself refuses a Guest call to a method that is not allow_guest
+	table_method = _flow_api_method()  # T20: every Flow API method, not only the watched ones
+	ambiguous = table_method == flow_turn.AMBIGUOUS
+	if method is None:
+		method = table_method
+	if method is None:
+		return
 	form = _turn_arguments(getattr(frappe.local, "form_dict", None))
+	if method not in _ADMISSION_METHODS:
+		_refuse_unwatched_method(method, form, caller)
+		return
 	session_id = form.get("session") if isinstance(form, dict) else None
 	if not isinstance(session_id, str) or not session_id.strip():
 		return  # Flow refuses a missing or non-text session itself, before any daemon call
 	session = _session(session_id.strip())
 	if session is None:
+		if method == "compact":  # T20: a compaction on a session the guard cannot classify is never admitted
+			_refuse_turn(flow_turn.UNREADABLE, method, caller)
 		return  # an unknown session: Flow refuses it itself
 	owner, source, agent = session
 	frozen = method in FLOW_PILOT_FROZEN_METHODS
-	if frozen and not _is_pilot_agent(agent):
-		return  # set_model / rewind are refused for pilot sessions only; other agents are left to admission as before
+	if (frozen or method in FLOW_PILOT_GUARDED_METHODS) and not _is_pilot_agent(agent):
+		return  # set_model / rewind / abort / cancel_pending: pilot sessions only; other agents are left alone as before
 	reason: str | None = FLOW_TRIGGER_REFUSAL if source == FLOW_TRIGGER_SOURCE else None
 	count = 0
 	if reason is None and frozen:
@@ -463,16 +621,36 @@ def refuse_flow_session_turn() -> None:
 			refusal = admission_refusal(caller, agent)
 		if refusal is not None:
 			reason, count = refusal
+		elif shared_session_refusal(owner, caller, agent):
+			reason = FLOW_SHARED_SESSION_REFUSAL  # T12 (parity part A): one localized statement; the turn table is part B's
 	if reason is None:
 		reason = _pilot_turn_refusal(
 			session_id.strip(), agent
 		)  # Council D2 pilot: on, unheld, model route pinned and unchanged since the session started
+	if reason is None and _is_pilot_agent(agent):
+		# T20, T18, T19 (Revision 3.5): the session is a verified pilot session here, so the method table applies. A request
+		# that dispatches two different Flow methods cannot be classified and is refused.
+		reason = (
+			flow_turn.UNREADABLE if ambiguous else _turn_row_refusal(method, form, caller, verified=True)
+		)
 	if reason is None:
 		return
-	details: dict[str, Any] = {"refusal": reason, "method": method}
+	_refuse_turn(reason, method, caller, count)
+
+
+def _refuse_turn(reason: str, method: str, caller: str, count: int = 0) -> None:
+	"""Audit (reason, method label and violation count only; never an argument) and refuse a session turn."""
+	details: dict[str, Any] = {"refusal": reason, "method": flow_turn.label(method)}
 	if count:
 		details["count"] = count
 	_refuse(FlowSessionRefused, FLOW_SESSION_AUDIT_ACTION, actor=caller, details=details, result_code=reason)
+
+
+def shared_session_refusal(owner: Any, caller: Any, agent: Any) -> bool:
+	"""T12: whether a turn on a session of a pilot agent comes from someone other than the session owner. A shared session of
+	the assistant is refused outright (SEC-34): the callback cannot see the caller (it runs as the owner), so the rule sits at
+	the turn, and it is stricter than "non-report targets only" because the tool the model will pick is unknown at turn time."""
+	return _is_pilot_agent(agent) and caller != owner
 
 
 def _canonical_callback_route() -> bool:
@@ -629,18 +807,36 @@ def refusal_for(roles: Iterable[str], tool: Any, args: Any) -> str | None:
 		return "flow_tool_not_allowed"  # default-deny: every other built-in and external tool
 	if not isinstance(args, dict):
 		return "flow_arguments_invalid"
+	if set(args) - {"method", "args"}:
+		return "flow_arguments_invalid"  # T3: the outer shape is exactly {method, args}; an outer idempotency_key is refused
 	method = args.get("method")
 	if not isinstance(method, str) or not _FUNCTION_PATH.fullmatch(method) or method not in FLOW_ACC_TARGETS:
-		return (
-			"flow_target_not_allowed"  # approve, execute, ticket_detail, a record method, or any other method
-		)
+		return "flow_target_not_allowed"  # approve, execute, a record method, or any other method
 	inner = args.get("args")
 	if inner is None:
 		inner = {}  # no arguments at all; anything present but not an object is refused below
 	if not isinstance(inner, dict):
 		return "flow_arguments_invalid"
-	refusal = nod_mcp.report_refusal(inner)  # the same report and filter rules as the MCP gate
-	return refusal["reason"] if refusal else None
+	if FLOW_TARGETS[method].report:
+		refusal = nod_mcp.report_refusal(inner)  # the same report and filter rules as the MCP gate
+		return refusal["reason"] if refusal else None
+	fields = _target_fields(method)
+	if fields is None:
+		return "flow_target_replaced"  # the target does not resolve to its registered ACC method
+	allowed = set(fields) | ({flow_transport.IDEMPOTENCY_KEY} if FLOW_TARGETS[method].keyed else set())
+	if set(inner) - allowed:
+		return "flow_arguments_invalid"  # default deny: an unknown key, or a key on an unkeyed read
+	return None
+
+
+def _target_fields(target: str) -> frozenset[str] | None:
+	"""The declared argument names of a non-report Flow target (its ``boundary.REGISTRY`` spec, T3), or None when the name does
+	not resolve to the registered method of that name. No database and no request."""
+	try:
+		spec = boundary.REGISTRY.get(frappe.get_attr(target))
+	except Exception:
+		return None
+	return frozenset(spec.fields) if spec is not None and spec.name == target else None
 
 
 def _call_name(flow_tool_name: str) -> str:
@@ -681,8 +877,10 @@ def resolved_target_refusal(target: str) -> str | None:
 
 	The same collision checks the Nod MCP gate makes (``nod_mcp._authorize_call``): an ``override_whitelisted_methods``
 	replacement, an API Server Script of the same name (Flow's ``_call_api`` checks both before it dispatches:
-	``frappe/flow/tools/builtins.py:1079-1093``), or a name that resolves to a different function. Only the ACC report
-	runner :data:`nod_mcp.QUERY_REPORT` is a Flow target, so that is the function it must be."""
+	``frappe/flow/tools/builtins.py:1079-1093``), or a name that resolves to a different function. The report runner
+	:data:`nod_mcp.QUERY_REPORT` must be ``frappe.desk.query_report.run``; any other :data:`FLOW_TARGETS` member must be a
+	``boundary.REGISTRY`` key whose ``spec.name`` equals the target (T4), so a function with another body under that
+	name, or a non-ACC function, is refused."""
 	try:
 		if str(frappe.override_whitelisted_method(target)) != target:
 			return "flow_target_replaced"
@@ -693,6 +891,9 @@ def resolved_target_refusal(target: str) -> str | None:
 			from frappe.desk import query_report
 
 			return None if fn is query_report.run else "flow_target_replaced"
+		if target in FLOW_TARGETS:
+			spec = boundary.REGISTRY.get(fn)
+			return None if spec is not None and spec.name == target else "flow_target_replaced"
 	except Exception:
 		return "flow_target_replaced"  # fail closed: a target that cannot be resolved is not the expected one
 	return "flow_target_replaced"
@@ -713,16 +914,26 @@ def _agent_tool_rows(agent: str) -> list[dict[str, Any]]:
 	)
 
 
-def execution_refusal(agent: Any, tool: str) -> str | None:
+def validated_target(tool: Any, args: Any) -> str:
+	"""The ACC target a tool call :func:`refusal_for` allowed reaches: the ``call_api`` method, else the report runner
+	(``run_report``). Read from the same parsed arguments ``refusal_for`` validated, never from a second read of
+	``form_dict`` (T4b)."""
+	if tool == FLOW_CALL_TOOL and isinstance(args, dict) and isinstance(args.get("method"), str):
+		return str(args["method"])
+	return nod_mcp.QUERY_REPORT
+
+
+def execution_refusal(agent: Any, tool: str, target: str = nod_mcp.QUERY_REPORT) -> str | None:
 	"""The database-backed checks for a tool :func:`refusal_for` allowed: it is the genuine Flow built-in of its name
-	(:func:`tool_identity_refusal`), and the report runner it reaches is the function Frappe would execute
-	(:func:`resolved_target_refusal`). Both Flow built-ins end in the ACC report runner."""
+	(:func:`tool_identity_refusal`), and the target it reaches is the function Frappe would execute
+	(:func:`resolved_target_refusal`). ``target`` is the validated target (:func:`validated_target`); a report tool reaches
+	the ACC report runner."""
 	if not isinstance(agent, str) or not agent:
 		return "flow_tool_identity_refused"
 	refusal = tool_identity_refusal(_agent_tool_rows(agent), tool)
 	if refusal is not None:
 		return refusal
-	return resolved_target_refusal(nod_mcp.QUERY_REPORT)
+	return resolved_target_refusal(target)
 
 
 def _session(session_id: Any) -> tuple[str, str | None, str | None] | None:
@@ -797,8 +1008,8 @@ def _force_live_report(tool: str, args: Any) -> None:
 	report runner (``frappe.desk.query_report.run`` otherwise serves a cached Prepared Report without calling the report's
 	``execute``, so the subject placeholder would not run). The built-in ``run_report`` already passes it. Belt and braces
 	with the pilot's refusal of prepared reports (:func:`ai_call_center.flow_pilot.prepared_report_refusal`)."""
-	if tool != FLOW_CALL_TOOL or not isinstance(args, dict):
-		return
+	if tool != FLOW_CALL_TOOL or not isinstance(args, dict) or args.get("method") != nod_mcp.QUERY_REPORT:
+		return  # only the report runner takes the flag: another target's arguments are bound to its own field set (T3, T7)
 	inner = args.get("args")
 	if isinstance(inner, dict):
 		inner["ignore_prepared_report"] = True
@@ -826,6 +1037,7 @@ def gate() -> None:
 	then the tool policy. Nothing about a claimed session is read or recorded until the request has proven it is the
 	harness."""
 	frappe.local.flow_report_read = None
+	frappe.local.flow_correlation_id = None  # one correlation id per request (AUD-04), made on first use
 	if not boundary._has_request():
 		return
 	refuse_flow_session_turn()  # round 4: a turn on an existing session (run, resume, screen_result, compact)
@@ -873,7 +1085,7 @@ def gate() -> None:
 		_refuse_tool("flow_subagent_refused", owner=owner, tool=tool, method=None)
 	reason = refusal_for(roles, tool, args)
 	if reason is None:
-		reason = execution_refusal(agent, str(tool))
+		reason = execution_refusal(agent, str(tool), validated_target(tool, args))
 	if reason is None:
 		# Council D2 pilot (flow_pilot, flow_pilot_policy): the pilot is on and unheld, its model route is pinned to
 		# OpenRouter, and the call is Ask-only, fixed targets, the pilot's reports. A no-op for any other agent.
@@ -882,13 +1094,94 @@ def gate() -> None:
 		# Every call that reaches this point serves an ACC report (``run_report`` or ``call_api`` to the report runner),
 		# and its rows go to the harness and the inference provider. Unmasked is never allowed (PR #45 review R2, Sol 1).
 		reason = MASKING_UNAVAILABLE
+	if reason is None:
+		# T5: principal rules for every ACC tool call, and for a ``call_api`` to a non-report target the Nod target rules and
+		# a single-use authorization bound to the validated arguments. Last, so a call refused above keeps its own reason.
+		reason = _authorize_flow_call(owner, roles, tool, args, payload.get("mode"))
 	if reason is not None:
 		_refuse_tool(reason, owner=owner, tool=tool, method=method)
 	_clamp_report_limit(str(tool), args)
 	_force_live_report(str(tool), args)
-	# ``mode = confirm`` only builds the approval prompt: no data is served, so no read is expected.
-	if payload.get("mode") in (None, "execute"):
+	# ``mode = confirm`` only builds the approval prompt: no data is served, so no read is expected. Only a report tool
+	# marks a read for the ``flow.report_read`` row; ``ticket_detail`` and ``request_action`` write their own rows (T15).
+	if payload.get("mode") in (None, "execute") and _is_report_call(tool, args):
 		frappe.local.flow_report_read = _report_read_intent(owner, str(tool), args)
+
+
+def flow_correlation_id() -> str:
+	"""The one correlation id of the current Flow callback request (AUD-04): the same value on the gate refusal row, the
+	minted ``AIRequest`` (and so the method's audit row) and the code-only error body. Made on first use per request."""
+	value = getattr(frappe.local, "flow_correlation_id", None)
+	if not isinstance(value, str) or not value:
+		value = boundary._correlation_id()
+		frappe.local.flow_correlation_id = value
+	return value
+
+
+def _is_report_call(tool: Any, args: Any) -> bool:
+	"""``run_report``, or ``call_api`` to the ACC report runner: the calls that serve a report."""
+	return tool == FLOW_ACC_REPORT_TOOL or (
+		tool == FLOW_CALL_TOOL and isinstance(args, dict) and args.get("method") == nod_mcp.QUERY_REPORT
+	)
+
+
+def _authorize_flow_call(owner: str, roles: Iterable[str], tool: Any, args: Any, mode: Any) -> str | None:
+	"""T5: the Flow equivalent of ``nod_mcp._authorize_call``. Runs for every ACC tool call that passed the checks above.
+	Returns a refusal reason, or None (with ``frappe.local.ai_request`` set when an authorization was minted).
+
+	(a) The principal rules of Nod (Administrator, AI roles, ``Agent`` / ``Agent Manager`` holders, protected-field readers,
+	a disabled account) run for EVERY ACC tool call, the two report forms and a ``confirm`` included.
+	(b) For a ``call_api`` to a non-report target: ``resolve_target``, ``target_refusal`` (static consistency, role, key) and
+	``boundary.authorize`` on the :data:`FLOW_TARGETS` row and the validated inner arguments, with Nod's refusal codes.
+	An authorization is minted only for an explicit ``execute`` callback, or for an UNKEYED read whose ``mode`` is absent
+	(Flow's own ``tool_callback`` treats an absent ``mode`` as ``execute``). A keyed target (``request_action``) with no
+	``mode`` is refused ``flow_pilot_ask_required`` (R3-2): a proposal needs an explicit ``execute`` in an Ask session. A
+	``confirm`` or any other ``mode`` mints nothing. This function never counts the rate limit (R2-3)."""
+	reason = nod_mcp.principal_refusal(owner, set(roles), check_enabled=True)
+	if reason is not None:
+		return reason
+	if tool != FLOW_CALL_TOOL or not isinstance(args, dict):
+		return None
+	target = args.get("method")
+	if not isinstance(target, str) or target not in FLOW_TARGETS or FLOW_TARGETS[target].report:
+		return None  # reports run on the native report permission, after the principal rules above
+	row = FLOW_TARGETS[target]
+	inner = args.get("args") if args.get("args") is not None else {}
+	resolved = nod_mcp.resolve_target(target)
+	if isinstance(resolved, nod_mcp.TargetRefusal):
+		return "flow_target_replaced"
+	_fn, spec = resolved
+	checked = nod_mcp.target_refusal(row, spec, owner, inner)
+	if isinstance(checked, nod_mcp.TargetRefusal):
+		return checked.reason
+	_role, _report, key = checked
+	if spec is None:
+		return "flow_target_replaced"
+	try:
+		role = boundary.authorize(owner, spec)  # the method's own role check and state rules
+	except boundary.BoundaryError as error:
+		return error.reason
+	if row.keyed and mode is None:
+		return "flow_pilot_ask_required"  # R3-2: no authorization without an explicit execute
+	if mode != "execute" and not (mode is None and not row.keyed):
+		return None  # ``confirm`` and any other mode mint nothing (SEC-20, SEC-26)
+	try:
+		fingerprint = boundary.flow_args_fp(inner)
+	except _FINGERPRINT_ERRORS:
+		return "flow_arguments_invalid"
+	frappe.local.ai_request = boundary.AIRequest(
+		method=target,
+		route="flow",
+		canonical=True,
+		correlation_id=flow_correlation_id(),
+		principal=owner,
+		role=role,
+		spec=spec,
+		authorized=True,
+		idempotency_key=key,
+		extra={"tool": FLOW_CALL_TOOL, "target": target, "args_fp": fingerprint},
+	)
+	return None
 
 
 def flow_rate_limit() -> int:
@@ -942,6 +1235,22 @@ def _callback_error_code(response: Any, parsed: Any) -> str | None:
 	return code if isinstance(code, str) else flow_mask.DEFAULT_ERROR_CODE
 
 
+def _result_shape_failed(parsed: Any) -> bool:
+	"""T17: whether a successful ``run`` of an ACC tool in this callback is NOT the published field set of its producer
+	(:mod:`ai_call_center.flow_transport`, §2.2). A key allowlist check, no rewriting. Only a tool callback in execute mode
+	(Flow's default when ``mode`` is absent) is checked: a ``confirm`` prompt carries only the model's own arguments, and every
+	other callback type carries no tool result. Fail closed: any error while checking is a shape failure."""
+	try:
+		form = getattr(frappe.local, "form_dict", None)
+		if not isinstance(form, dict) or form.get("callback_type") != "tool":
+			return False
+		if form.get("mode") not in (None, "execute"):
+			return False
+		return flow_transport.result_shape_refusal(parsed, form.get("tool"), form.get("args"))
+	except Exception:
+		return True
+
+
 def mask_callback_response(response: Any) -> None:
 	"""I10 / G-49 and B-2: what a Flow harness callback response carries when it leaves the server, and so what reaches the
 	model provider. Run from ``boundary.after_request`` for every request; acts only on the Flow callback.
@@ -960,8 +1269,12 @@ def mask_callback_response(response: Any) -> None:
 		except Exception:
 			parsed = None  # not JSON: the masker below fails closed on it
 		code = _callback_error_code(response, parsed)
+		if code is None and _result_shape_failed(parsed):
+			code = flow_transport.ERROR_RESULT_SHAPE  # T17
 		if code is not None:
-			correlation_id = getattr(boundary.current_request(), "correlation_id", None) or boundary._correlation_id()
+			correlation_id = (
+				getattr(boundary.current_request(), "correlation_id", None) or flow_correlation_id()
+			)
 			response.set_data(flow_mask.error_body(code, correlation_id))
 			return
 		masked, _count = flow_mask.mask_callback_body(body)
@@ -1012,14 +1325,22 @@ def _refuse_tool(
 	The tool label is recorded only when it is one of Flow's own built-in names, the method only when it is an ACC
 	target; anything else is ``(unknown)``/None (a model- or caller-chosen string is never persisted). ``owner`` is
 	the session owner of a session already resolved after the harness token was checked, or None."""
-	known_method = isinstance(method, str) and method in nod_mcp.TARGETS
+	# A fixed ACC target name only: Nod's rows and Flow's own (``ticket_context`` is Flow-only, so it is not in ``nod_mcp.TARGETS``).
+	known_method = isinstance(method, str) and (method in nod_mcp.TARGETS or method in FLOW_TARGETS)
 	details = {
 		"tool": tool if isinstance(tool, str) and tool in FLOW_BUILTIN_TOOL_NAMES else UNKNOWN_NAME,
 		"method": method if known_method else None,
 		"refusal": reason,
 	}
 	actor = owner or frappe.session.user or "Guest"
-	_refuse(error, FLOW_AUDIT_ACTION, actor=actor, details=details, result_code=reason)
+	_refuse(
+		error,
+		FLOW_AUDIT_ACTION,
+		actor=actor,
+		details=details,
+		result_code=reason,
+		correlation_id=flow_correlation_id(),
+	)
 
 
 def _refuse(
@@ -1029,8 +1350,11 @@ def _refuse(
 	actor: str,
 	details: dict[str, Any],
 	result_code: str,
+	correlation_id: str | None = None,
 ) -> None:
-	"""Write the refusal's audit row in its own transaction, then raise ``error`` with the same stable reason code."""
+	"""Write the refusal's audit row in its own transaction, then raise ``error`` with the same stable reason code. A
+	``correlation_id`` (the tool refusals pass the request's, AUD-04) is recorded on the row when given."""
+	extra: dict[str, Any] = {} if correlation_id is None else {"correlation_id": correlation_id}
 	boundary._commit_audit(
 		lambda: boundary.log_action(
 			action=action,
@@ -1039,6 +1363,7 @@ def _refuse(
 			outcome="denied",
 			reason=result_code,
 			details=details,
+			**extra,
 		)
 	)
 	raise error(result_code)
@@ -1248,10 +1573,13 @@ def admission_refusal(owner: Any, agent: Any, roles: Iterable[str] | None = None
 
 	* the owner is a named user, never ``Administrator`` or ``Guest`` (:data:`FLOW_NEVER_ADMITTED_OWNERS`);
 	* the agent is in :data:`FLOW_ALLOWED_AGENTS` (the one pilot agent);
-	* the owner holds :data:`FLOW_PILOT_ROLE`;
+	* the owner holds one of :data:`FLOW_PILOT_ROLES` (the two Nod roles);
 	* the owner is on the pilot-account allowlist (site config ``ai_call_center_flow_pilot_accounts``; empty admits
 	  nobody) and holds neither ``System Manager`` nor ``Administrator`` (:func:`flow_pilot_policy.account_refusal`);
 	* the agent enables no daemon-side tool, Server tool or sub-agent (:func:`_agent_violations`, kept from round 1).
+
+	* the owner is a Nod principal in the sense of :func:`ai_call_center.nod_mcp.principal_refusal` (T11; its reason code is
+	  returned as it is).
 
 	Reasons: :data:`FLOW_SESSION_NOT_ADMITTED` for the first three, :data:`FLOW_AGENT_SCOPE_REFUSAL` (with the number of
 	violations, never their names) for the last. ``roles`` may supply the owner's roles when the caller already read them."""
@@ -1260,12 +1588,18 @@ def admission_refusal(owner: Any, agent: Any, roles: Iterable[str] | None = None
 	if not isinstance(agent, str) or agent not in FLOW_ALLOWED_AGENTS:
 		return FLOW_SESSION_NOT_ADMITTED, 0
 	held = set(frappe.get_roles(owner) if roles is None else roles)
-	if FLOW_PILOT_ROLE not in held:
+	if not held & set(FLOW_PILOT_ROLES):
 		return FLOW_SESSION_NOT_ADMITTED, 0
 	# Self-grant control (docs/12 §2.7): the role alone does not bind a System Manager, who can grant it to themself.
 	allowlist = flow_pilot_policy.pilot_accounts(frappe.conf.get(flow_pilot_policy.PILOT_ACCOUNTS_KEY))
 	if flow_pilot_policy.account_refusal(owner, held, allowlist):
 		return FLOW_SESSION_NOT_ADMITTED, 0
+	# T11: the same principal rules as Nod (Administrator, AI roles, ``Agent`` / ``Agent Manager``, protected-field readers,
+	# a disabled account), with Nod's reason codes. Applied at the session start, at every turn (owner and caller) and in the
+	# callback backstop, so a role change mid-session refuses the next turn and the next callback.
+	principal = nod_mcp.principal_refusal(owner, held, check_enabled=True)
+	if principal is not None:
+		return principal, 0
 	violations = _agent_violations(agent)
 	if violations:
 		return FLOW_AGENT_SCOPE_REFUSAL, len(violations)
@@ -1277,7 +1611,7 @@ def admit_flow_session(doc: Any, method: str | None = None) -> None:
 	deny for every owner** (owner directive 2026-12-10: no unmasked customer data reaches an external AI provider).
 
 	A session is admitted only when :func:`admission_refusal` finds nothing: its agent is in :data:`FLOW_ALLOWED_AGENTS`,
-	its owner holds :data:`FLOW_PILOT_ROLE`, and the agent enables no daemon-side tool or sub-agent. Every other session
+	its owner holds one of :data:`FLOW_PILOT_ROLES`, and the agent enables no daemon-side tool or sub-agent. Every other session
 	(a System Manager, a Flow User without the pilot role, Guest, Administrator, any other agent) raises
 	:class:`FlowSessionRefused` with a ``flow.session_refused`` audit row (names only). The allowed set is the one pilot agent (PR #52); the pilot is further pinned by :func:`ai_call_center.flow_pilot.pin_session`.
 
@@ -1317,6 +1651,106 @@ def admit_flow_session(doc: Any, method: str | None = None) -> None:
 		details=details,
 		result_code=reason,
 	)
+
+
+# --- Flow Session and Flow Run: owner-only for a pilot session (T16, SEC-30) ---------------------------------------
+# Verified against Frappe v16.65.0 (``frappe/flow/permissions.py``, the DocPerms of Flow Session and Flow Run): Flow User
+# reads sessions through ``has_session_permission`` / ``session_query_conditions`` (owner only), but three paths are wider:
+# an owner may open a session to every Flow user (``general_access = "Everyone"``), may share it with a user (a DocShare,
+# which grants read past every ``has_permission`` hook), and a System Manager reads Trigger and Guest sessions. A pilot
+# session holds ticket metadata in its transcript and its Flow Run rows, so for a session of a pilot agent ONLY the owner
+# (and Administrator) may read it. A Flow Session Message is a child row of its session and needs no row of its own.
+FLOW_SESSION_DOCTYPES = ("Flow Session", "Flow Run")
+PILOT_SESSION_SHARE_REFUSAL = "flow_pilot_session_share_refused"
+
+
+def _pilot_session_facts(doc: Any) -> tuple[str | None, str | None]:
+	"""``(agent, owner)`` of the Flow Session a Flow Session or Flow Run document belongs to, or ``(None, None)``."""
+	doctype = getattr(doc, "doctype", None)
+	if doctype == "Flow Session":
+		return doc.get("agent"), doc.get("owner")
+	if doctype == "Flow Run" and doc.get("session"):
+		session = _session(doc.get("session"))
+		return (session[2], session[0]) if session else (None, None)
+	return None, None
+
+
+def pilot_session_has_permission(
+	doc: Any, ptype: str | None = None, user: str | None = None, **_ignored: Any
+) -> bool:
+	"""``has_permission`` hook of Flow Session and Flow Run (hooks.py; it can only deny, and Frappe treats any falsy hook
+	result as a denial, so it returns True for everything it does not restrict). A document of a pilot agent's session is
+	allowed only for its owner and Administrator, whatever Flow's own rule says (Everyone access, Trigger and Guest rules)."""
+	agent, owner = _pilot_session_facts(doc)
+	if not _is_pilot_agent(agent) or not owner:
+		return True  # not a pilot session; or a new document with no owner yet (admission, not this hook, decides a start)
+	user = user or frappe.session.user
+	return user == "Administrator" or user == owner
+
+
+def pilot_session_query_conditions(user: str | None = None, doctype: str | None = None) -> str:
+	"""``permission_query_conditions`` hook of Flow Session and Flow Run (ANDed with Flow's own): the rows of a pilot agent's
+	sessions are listed only for their owner. Administrator is unrestricted."""
+	user = user or frappe.session.user
+	if user == "Administrator":
+		return ""
+	agents = ", ".join(frappe.db.escape(name) for name in sorted(flow_pilot_policy.PILOT_AGENTS))
+	me = frappe.db.escape(user)
+	if doctype == "Flow Run":
+		return (
+			"`tabFlow Run`.`session` not in (select `name` from `tabFlow Session` "
+			f"where `agent` in ({agents}) and `owner` != {me})"
+		)
+	return f"(`tabFlow Session`.`agent` not in ({agents}) or `tabFlow Session`.`owner` = {me})"
+
+
+def refuse_pilot_session_share(doc: Any, method: str | None = None) -> None:
+	"""``DocShare`` ``validate`` hook: a DocShare grants read past every ``has_permission`` hook, so a share of a pilot
+	agent's Flow Session (to a user or to everyone) is refused when it is created. Revoking one (no right granted) goes
+	through. Shares that already exist are listed by :func:`assert_flow_controls` (``flow_pilot_session_shares``)."""
+	if doc.get("share_doctype") != "Flow Session":
+		return
+	if not any(frappe.utils.cint(doc.get(right)) for right in ("read", "write", "share", "submit")):
+		return
+	agent = frappe.db.get_value("Flow Session", doc.get("share_name"), "agent")
+	if _is_pilot_agent(agent):
+		_refuse(
+			FlowSessionRefused,
+			FLOW_SESSION_AUDIT_ACTION,
+			actor=frappe.session.user or "Guest",
+			details={"refusal": PILOT_SESSION_SHARE_REFUSAL},
+			result_code=PILOT_SESSION_SHARE_REFUSAL,
+		)
+
+
+def _pilot_session_shares() -> list[str]:
+	"""Existing shares of a pilot agent's Flow Sessions, as sorted ``"<owner> on <agent> -> <user or everyone>"``."""
+	agents = sorted(flow_pilot_policy.PILOT_AGENTS)
+	sessions = {
+		row.name: row
+		for row in frappe.get_all(
+			"Flow Session", filters={"agent": ["in", agents]}, fields=["name", "owner", "agent"]
+		)
+	}
+	if not sessions:
+		return []
+	shares = frappe.get_all(
+		"DocShare",
+		filters={"share_doctype": "Flow Session", "share_name": ["in", sorted(sessions)]},
+		fields=["share_name", "user", "everyone"],
+	)
+	found = {
+		f"{sessions[row.share_name].owner} on {sessions[row.share_name].agent} -> "
+		f"{'everyone' if row.everyone else row.user}"
+		for row in shares
+	}
+	everyone = frappe.get_all(
+		"Flow Session",
+		filters={"agent": ["in", agents], "general_access": "Everyone"},
+		fields=["owner", "agent"],
+	)
+	found |= {f"{row.owner} on {row.agent} -> everyone (general access)" for row in everyone}
+	return sorted(found)
 
 
 def flow_model_extra_params_violations() -> list[str]:
@@ -1423,8 +1857,8 @@ def assert_flow_controls() -> dict[str, list[str]]:
 	  for an operator. **An empty list is a precondition of the pilot-only guarantee**, not an optional runbook step.
 	* ``flow_agents_outside_allowed_set``: every enabled Flow Agent not in :data:`FLOW_ALLOWED_AGENTS`, which includes
 	  Flow's own built-in Assistant while the set is empty.
-	* ``flow_user_holders_without_pilot_role``: users holding ``Flow User`` without :data:`FLOW_PILOT_ROLE`.
-	* ``flow_system_manager_pilot_holders``: users holding ``System Manager`` together with :data:`FLOW_PILOT_ROLE` or
+	* ``flow_user_holders_without_pilot_role``: users holding ``Flow User`` without any of :data:`FLOW_PILOT_ROLES`.
+	* ``flow_system_manager_pilot_holders``: users holding ``System Manager`` together with a :data:`FLOW_PILOT_ROLES` role or
 	  ``Flow User``, by user name only. They are never admitted (the self-grant control), so each is a role grant to remove.
 	* ``flow_model_configuration``: ``Flow Settings.small_model`` (the helper model: titles, suggested replies over the whole
 	  transcript, the Auto reviewer) and ``Flow Knowledge Settings.embedding_model`` when EITHER is set at all. The pilot
@@ -1434,6 +1868,9 @@ def assert_flow_controls() -> dict[str, list[str]]:
 	* ``flow_models_outside_approved_set``: every **enabled** Flow Model whose provider model id is outside
 	  :data:`FLOW_APPROVED_MODELS`, as its document name (the models a pilot session could still pick: ``set_model``).
 	* ``flow_knowledge_sources``: every ``Flow Knowledge Source`` row (its content is embedded by the embedding provider).
+	* ``flow_pilot_session_shares`` (T16): every DocShare, and every ``Everyone`` general access, of a pilot agent's Flow
+	  Session. New ones are refused (:func:`refuse_pilot_session_share`) and reads are owner-only
+	  (:func:`pilot_session_has_permission`), so a finding is a share to remove, not a live exposure.
 
 	Does nothing when Flow is not installed on the site.
 	"""
@@ -1464,6 +1901,7 @@ def assert_flow_controls() -> dict[str, list[str]]:
 		"flow_model_extra_params": flow_model_extra_params_violations(),
 		"flow_models_outside_approved_set": _models_outside_approved_set(),
 		"flow_knowledge_sources": sorted(frappe.get_all("Flow Knowledge Source", pluck="name")),
+		"flow_pilot_session_shares": _pilot_session_shares(),
 		"flow_tools_shadowing_builtins": shadowing_tool_violations(
 			frappe.get_all("Flow Tool", fields=["name", "type", "import_path", "is_system_generated"])
 		),
@@ -1544,20 +1982,22 @@ def _agents_outside_allowed_set() -> list[str]:
 
 
 def _flow_user_holders_without_pilot_role() -> list[str]:
-	"""The users that hold ``Flow User`` but not :data:`FLOW_PILOT_ROLE`. Sorted names."""
+	"""The users that hold ``Flow User`` but none of :data:`FLOW_PILOT_ROLES`. Sorted names."""
 	holders = set(
 		frappe.get_all("Has Role", filters={"role": FLOW_USER_ROLE, "parenttype": "User"}, pluck="parent")
 	)
 	if not holders:
 		return []
-	pilots = set(
-		frappe.get_all("Has Role", filters={"role": FLOW_PILOT_ROLE, "parenttype": "User"}, pluck="parent")
-	)
+	pilots: set[str] = set()
+	for role in FLOW_PILOT_ROLES:
+		pilots |= set(
+			frappe.get_all("Has Role", filters={"role": role, "parenttype": "User"}, pluck="parent")
+		)
 	return sorted(holders - pilots)
 
 
 def _system_manager_pilot_holders() -> list[str]:
-	"""The users holding ``System Manager`` together with :data:`FLOW_PILOT_ROLE` or ``Flow User``. Sorted user names only."""
+	"""The users holding ``System Manager`` together with a :data:`FLOW_PILOT_ROLES` role or ``Flow User``. Sorted user names only."""
 
 	def holders(role: str) -> set[str]:
 		return set(frappe.get_all("Has Role", filters={"role": role, "parenttype": "User"}, pluck="parent"))
@@ -1565,7 +2005,10 @@ def _system_manager_pilot_holders() -> list[str]:
 	managers = holders("System Manager")
 	if not managers:
 		return []
-	return sorted(managers & (holders(FLOW_PILOT_ROLE) | holders(FLOW_USER_ROLE)))
+	pilot_holders: set[str] = set()
+	for role in FLOW_PILOT_ROLES:
+		pilot_holders |= holders(role)
+	return sorted(managers & (pilot_holders | holders(FLOW_USER_ROLE)))
 
 
 def _unapproved_model_configuration() -> list[str]:

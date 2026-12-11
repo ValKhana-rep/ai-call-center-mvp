@@ -35,6 +35,7 @@ REQUEST_ACTION = "ai_call_center.api.management.request_action"
 EXECUTE_ACTION = "ai_call_center.api.management.execute_action"
 APPROVE_ACTION = "ai_call_center.api.management.approve_action"
 TICKET_DETAIL = "ai_call_center.api.management_read.ticket_detail"
+TICKET_CONTEXT = "ai_call_center.api.management_read.ticket_context"
 QUERY_REPORT = "frappe.desk.query_report.run"
 POLICY_FLAG = management.EXECUTE_POLICY_FLAG
 MCP_FLAG = nod_mcp.EXECUTE_FLAG
@@ -163,6 +164,14 @@ class _Audited(BoundaryTestCase):
 		commit = patch.object(boundary, "_commit_audit", side_effect=lambda write: (write(), True)[1])
 		self.commit_audit = commit.start()
 		self.addCleanup(commit.stop)
+		# T11: admission runs the Nod principal rules, which read the owner's enabled flag. The synthetic owners of these
+		# tests are not User rows, so the state is the (patched) roles with an enabled account; tests that exercise a
+		# disabled owner patch this again.
+		state = patch.object(
+			boundary, "_user_state", side_effect=lambda user, fresh=False: (True, set(frappe.get_roles(user)))
+		)
+		state.start()
+		self.addCleanup(state.stop)
 
 
 class TestDetection(BoundaryTestCase):
@@ -477,22 +486,42 @@ class TestC1PureAllowlist(BoundaryTestCase):
 			self.refusal("call_api", {"method": EXECUTE_ACTION, "args": {}}), "flow_target_not_allowed"
 		)
 
-	def test_the_flow_assistant_is_reports_only(self) -> None:
-		"""PR #45 review R1 (Sol 2, Opus N1): ``ticket_detail`` and ``request_action`` could never run through Flow's
-		``call_api`` (the boundary has no authorized request for them there), so they are not allowlisted. The only
-		target is the ACC report runner."""
-		self.assertEqual(flow_guard.FLOW_ACC_TARGETS, frozenset({QUERY_REPORT}))
-		for method in (TICKET_DETAIL, REQUEST_ACTION):
-			with self.subTest(method=method):
-				self.assertNotIn(method, flow_guard.FLOW_ACC_TARGETS)
-				self.assertEqual(
-					self.refusal("call_api", {"method": method, "args": {"ticket_id": "0001"}}),
-					"flow_target_not_allowed",
-				)
-				self.assertEqual(
-					self.refusal("call_api", {"method": method, "args": {}}, roles=(MANAGER,)),
-					"flow_target_not_allowed",
-				)
+	def test_the_flow_targets_are_the_report_runner_ticket_detail_ticket_context_and_request_action(self) -> None:
+		"""T2/T3: Flow's own target table (``FLOW_TARGETS``) holds Nod's rows for three targets and the Flow-only
+		``ticket_context`` row (the supervisor read row, not in ``nod_mcp.TARGETS``); ``execute_action`` and ``approve_action``
+		are not in it. The shape of each call is checked here (the roles at the gate, T5)."""
+		self.assertEqual(
+			flow_guard.FLOW_ACC_TARGETS,
+			frozenset({QUERY_REPORT, TICKET_DETAIL, TICKET_CONTEXT, REQUEST_ACTION}),
+		)
+		for target, row in flow_guard.FLOW_TARGETS.items():
+			if target == TICKET_CONTEXT:
+				self.assertNotIn(target, nod_mcp.TARGETS)  # SEC-40: Nod MCP can neither list nor call it
+				self.assertEqual(row, nod_mcp.TARGETS[TICKET_DETAIL])
+			else:
+				self.assertEqual(row, nod_mcp.TARGETS[target], target)
+		self.assertIsNone(self.refusal("call_api", {"method": TICKET_DETAIL, "args": {"ticket_id": "0001"}}))
+		self.assertIsNone(self.refusal("call_api", {"method": TICKET_CONTEXT, "args": {"ticket_id": "0001"}}))
+		self.assertEqual(
+			self.refusal("call_api", {"method": TICKET_CONTEXT, "args": {"ticket_id": "0001", "customer": "C"}}),
+			"flow_arguments_invalid",
+		)
+		self.assertEqual(
+			self.refusal(
+				"call_api", {"method": TICKET_CONTEXT, "args": {"ticket_id": "0001", "idempotency_key": "k"}}
+			),
+			"flow_arguments_invalid",
+		)
+		self.assertIsNone(
+			self.refusal(
+				"call_api",
+				{"method": REQUEST_ACTION, "args": {"action": "request_callback", "idempotency_key": "k-1"}},
+			)
+		)
+		for method in (EXECUTE_ACTION, APPROVE_ACTION):
+			self.assertEqual(
+				self.refusal("call_api", {"method": method, "args": {}}), "flow_target_not_allowed"
+			)
 
 	def test_run_action_is_refused_for_acc_principals(self) -> None:
 		"""C14: run_action (on a record, or naming a method) is not a fixed ACC tool, so it is refused."""
@@ -693,10 +722,20 @@ class TestToolIdentityAndTarget(BoundaryTestCase):
 		with patch.object(frappe, "get_attr", side_effect=AttributeError("gone")):
 			self.assertEqual(flow_guard.resolved_target_refusal(QUERY_REPORT), "flow_target_replaced")
 
-	def test_only_the_report_runner_can_pass(self) -> None:
-		for target in (TICKET_DETAIL, REQUEST_ACTION, EXECUTE_ACTION, "frappe.client.get_list"):
+	def test_only_the_flow_targets_can_pass(self) -> None:
+		"""T4: the report runner, ``ticket_detail``, ``ticket_context`` and ``request_action`` resolve; every other name is
+		refused."""
+		for target in (QUERY_REPORT, TICKET_DETAIL, TICKET_CONTEXT, REQUEST_ACTION):
+			with self.subTest(target=target):
+				self.assertIsNone(flow_guard.resolved_target_refusal(target))
+		for target in (EXECUTE_ACTION, APPROVE_ACTION, "frappe.client.get_list"):
 			with self.subTest(target=target):
 				self.assertEqual(flow_guard.resolved_target_refusal(target), "flow_target_replaced")
+
+	def test_an_acc_target_that_resolves_to_an_unregistered_function_is_refused(self) -> None:
+		"""T4: a function that is not the ``boundary.REGISTRY`` method of that name is replaced, whatever it returns."""
+		with patch.object(frappe, "get_attr", return_value=lambda *a, **k: None):
+			self.assertEqual(flow_guard.resolved_target_refusal(TICKET_DETAIL), "flow_target_replaced")
 
 	def test_the_server_script_names_are_the_mcp_gates(self) -> None:
 		with patch.object(nod_mcp, "_server_script_names", return_value=frozenset({"x"})):
@@ -769,21 +808,22 @@ class TestC1GateOnTheCallback(_Audited):
 			self.callback("call_api", {"method": EXECUTE_ACTION, "args": {"proposal_id": "P-1"}})
 		self.assertEqual(self.log_action.call_args.kwargs["details"]["method"], EXECUTE_ACTION)
 
-	def test_ticket_detail_and_request_action_are_refused_at_the_gate(self) -> None:
-		"""PR #45 review R1 (Sol 2, Opus N1): the assistant is reports-only. Both targets were advertised, and neither
-		could run through ``call_api``; now both are refused at the gate, for every ACC role."""
-		for method in (TICKET_DETAIL, REQUEST_ACTION):
-			for roles in ([MANAGER], [SUPERVISOR, MANAGER]):
-				with (
-					self.subTest(method=method, roles=roles),
-					patch.object(frappe, "get_roles", return_value=roles),
-				):
-					self.log_action.reset_mock()
-					with self.assertRaises(flow_guard.FlowToolRefused):
-						self.callback("call_api", {"method": method, "args": {"ticket_id": "0001"}})
-					kwargs = self.log_action.call_args.kwargs
-					self.assertEqual(kwargs["result_code"], "flow_target_not_allowed")
-					self.assertEqual(kwargs["details"]["method"], method)
+	def test_ticket_detail_context_and_request_action_are_refused_for_a_manager_at_the_gate(self) -> None:
+		"""T5: these targets are Flow targets with the supervisor row: a manager-only owner holds no supervisor role, so the
+		refusal is ``role_missing`` (the same code as Nod), audited with the method name."""
+		for method, args in (
+			(TICKET_DETAIL, {"ticket_id": "0001"}),
+			(TICKET_CONTEXT, {"ticket_id": "0001"}),
+			(REQUEST_ACTION, {"action": "request_callback", "idempotency_key": "k-1"}),
+		):
+			with self.subTest(method=method), patch.object(frappe, "get_roles", return_value=[MANAGER]):
+				self.log_action.reset_mock()
+				with self.assertRaises(flow_guard.FlowToolRefused):
+					self.callback("call_api", {"method": method, "args": args}, mode="execute")
+				kwargs = self.log_action.call_args.kwargs
+				self.assertEqual(kwargs["result_code"], "role_missing")
+				self.assertEqual(kwargs["details"]["method"], method)
+				self.assertIsNone(getattr(frappe.local, "ai_request", None))
 
 	def test_the_acc_report_through_call_api_passes_and_marks_the_read(self) -> None:
 		self.callback("call_api", self.report_call(team="A"))
@@ -873,8 +913,9 @@ class TestC1GateOnTheCallback(_Audited):
 
 	def test_a_non_pilot_owner_is_refused_at_the_gate_too(self) -> None:
 		"""PR #45 review R3 (owner directive 2026-12-10): an owner without the pilot role is no longer left to Frappe's
-		permissions. A System Manager and a Flow User are refused whatever tool they call."""
-		for roles in (["System Manager"], ["System Manager", "Flow User"], ["Flow User"], [SUPERVISOR], []):
+		permissions. A System Manager and a Flow User are refused whatever tool they call. (T11: ``AI Team Supervisor`` is a
+		pilot role since parity commit 1, so a supervisor-only owner is no longer in this list; it is admitted below.)"""
+		for roles in (["System Manager"], ["System Manager", "Flow User"], ["Flow User"], []):
 			for tool, args in (("execute", {"code": "x"}), ("run_report", {"report_name": "AI Team Queue"})):
 				with (
 					self.subTest(roles=roles, tool=tool),
@@ -888,6 +929,17 @@ class TestC1GateOnTheCallback(_Audited):
 					self.assertEqual(kwargs["action"], "flow.tool_refused")
 					self.assertEqual(kwargs["actor"], OWNER)
 					self.assertEqual(kwargs["details"]["refusal"], "flow_session_not_admitted")
+
+	def test_a_supervisor_only_owner_is_admitted_at_the_gate_but_keeps_the_tool_allowlist(self) -> None:
+		"""T11: the pilot roles are the two Nod roles, so an owner who holds only ``AI Team Supervisor`` is admitted: the
+		allowlisted report runs, and a tool outside the allowlist is still ``flow_tool_not_allowed``."""
+		with patch.object(frappe, "get_roles", return_value=[SUPERVISOR]):
+			self.log_action.reset_mock()
+			self.callback("run_report", {"report_name": "AI Team Queue"})
+			self.log_action.assert_not_called()
+			with self.assertRaises(flow_guard.FlowToolRefused) as caught:
+				self.callback("execute", {"code": "x"})
+			self.assertEqual(caught.exception.reason, "flow_tool_not_allowed")
 
 	def test_a_flow_trigger_run_is_refused_whatever_the_owner_holds(self) -> None:
 		"""C13 at run time: Flow Triggers are not used while ACC is installed, with or without ACC roles."""
@@ -1359,6 +1411,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 					"flow_model_extra_params",
 					"flow_models_outside_approved_set",
 					"flow_knowledge_sources",
+					"flow_pilot_session_shares",
 					"flow_tools_shadowing_builtins",
 				},
 			)
@@ -1375,7 +1428,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				return ["Guest Helper"]
 			if doctype == "Has Role" and filters and filters.get("role") == "System Manager":
 				return ["a@example.test", "unrelated.admin@example.test"]
-			if doctype == "Has Role" and filters and filters.get("role") == flow_guard.FLOW_PILOT_ROLE:
+			if doctype == "Has Role" and filters and filters.get("role") in flow_guard.FLOW_PILOT_ROLES:
 				return ["a@example.test"]
 			if doctype == "Flow Knowledge Source":
 				return ["KS-2", "KS-1"]
@@ -1427,6 +1480,7 @@ class TestC12C13ConfigurationChecks(BoundaryTestCase):
 				"flow_model_extra_params": ["Edited Model"],
 				"flow_models_outside_approved_set": ["Spare Model"],
 				"flow_knowledge_sources": ["KS-1", "KS-2"],
+				"flow_pilot_session_shares": [],  # T16: nothing shared in this fake site
 				"flow_tools_shadowing_builtins": ["run_report"],
 			},
 		)
@@ -1608,6 +1662,9 @@ class TestDaemonSideToolControls(_Audited):
 		with (
 			patch.object(frappe, "get_roles", return_value=roles),
 			patch.object(frappe, "get_all", side_effect=get_all),
+			# T11: admission also runs ``reads_protected_fields``, which reads the HD Ticket Custom DocPerm rows. This fake
+			# ``get_all`` answers every doctype with names, so no row is protected here (the principal rules have their own tests).
+			patch.object(nod_access, "_custom_perm_rows", return_value=[]),
 			patch.object(flow_guard, "_tool_types", return_value=tool_types),
 		):
 			flow_guard.admit_flow_session(doc)
@@ -1810,7 +1867,7 @@ class TestPilotOnlyAdmission(_Audited):
 			flow_guard.FLOW_APPROVED_MODELS,
 			frozenset({"custom_openai/anthropic/claude-haiku-5.5", "custom_openai/openai/gpt-oss-120b"}),
 		)
-		self.assertEqual(flow_guard.FLOW_PILOT_ROLE, MANAGER)
+		self.assertEqual(flow_guard.FLOW_PILOT_ROLES, (SUPERVISOR, MANAGER))  # T11: the two Nod roles
 
 	def test_an_empty_allowed_set_refuses_everyone(self) -> None:
 		with patch.object(flow_guard, "FLOW_ALLOWED_AGENTS", frozenset()):
@@ -1829,11 +1886,18 @@ class TestPilotOnlyAdmission(_Audited):
 			["System Manager", "Flow User"],
 			["System Manager", "Flow User", SUPERVISOR],
 			["Flow User"],
-			[SUPERVISOR],
 			[],
 		):
 			with self.subTest(roles=roles):
 				self.refused(OWNER, AGENT, roles)
+
+	def test_a_supervisor_only_owner_is_admitted_t11(self) -> None:
+		"""T11: ``AI Team Supervisor`` is one of the two pilot roles (``FLOW_PILOT_ROLES``); a supervisor-only pilot on the
+		allowlist is admitted, one who also holds ``System Manager`` is not (the self-grant control still binds)."""
+		pilot_allowed(self)
+		self.admit(OWNER, AGENT, [SUPERVISOR])
+		self.log_action.assert_not_called()
+		self.refused(OWNER, AGENT, [SUPERVISOR, "System Manager"])
 
 	def test_a_system_manager_who_grants_themself_the_pilot_role_is_refused_even_when_allowlisted(
 		self,
@@ -2028,6 +2092,14 @@ class TestAdmissionBackstopAtTheCallback(_Audited):
 class TestAdmissionFindings(_Audited):
 	"""PR #45 review R3: ``assert_flow_controls`` flags (never changes) what pilot-only admission leaves behind."""
 
+	def setUp(self) -> None:
+		super().setUp()
+		# T11: the finding applies ``admission_refusal``, which runs ``reads_protected_fields`` (HD Ticket Custom DocPerm
+		# rows). These tests fake ``frappe.get_all`` for the sessions, so the permission rows are faked as "none protected".
+		rows = patch.object(nod_access, "_custom_perm_rows", return_value=[])
+		rows.start()
+		self.addCleanup(rows.stop)
+
 	def test_stray_sessions_are_the_pairs_that_would_not_be_admitted(self) -> None:
 		pilot_allowed(self)
 		rows = [
@@ -2076,7 +2148,7 @@ class TestAdmissionFindings(_Audited):
 			role = (filters or {}).get("role")
 			if role == flow_guard.FLOW_USER_ROLE:
 				return ["pilot@example.test", "b@example.test", "a@example.test", "a@example.test"]
-			if role == flow_guard.FLOW_PILOT_ROLE:
+			if role == MANAGER:
 				return ["pilot@example.test", "other-manager@example.test"]
 			return []
 
@@ -2090,7 +2162,7 @@ class TestAdmissionFindings(_Audited):
 	def test_system_manager_holders_of_the_pilot_role_or_flow_user_are_listed_by_name_only(self) -> None:
 		holders = {
 			"System Manager": ["sm.pilot@example.test", "sm.flow@example.test", "sm.plain@example.test"],
-			flow_guard.FLOW_PILOT_ROLE: ["sm.pilot@example.test", "pilot@example.test"],
+			MANAGER: ["sm.pilot@example.test", "pilot@example.test"],
 			flow_guard.FLOW_USER_ROLE: [
 				"sm.flow@example.test",
 				"sm.flow@example.test",
@@ -2457,11 +2529,9 @@ class TestAdmissionOfTurnsOnExistingSessions(_Audited):
 
 	def test_other_flow_methods_and_other_requests_are_left_alone(self) -> None:
 		for path in (
-			"/api/method/frappe.flow.api.api.abort",
 			"/api/method/frappe.flow.api.api.session",
 			"/api/method/frappe.flow.api.api.set_title",
 			"/api/method/frappe.flow.api.api.entries",
-			"/api/method/frappe.flow.api.api.run_extra",
 			"/api/method/frappe.flow.api.apix.run",
 			"/api/method/frappe.auth.get_logged_user",
 			"/api/resource/HD Ticket",

@@ -29,6 +29,7 @@ from frappe.utils import get_datetime
 from ai_call_center import (
 	boundary,
 	flow_guard,
+	flow_names,
 	flow_pilot,
 	flow_pilot_policy,
 	hooks,
@@ -175,12 +176,18 @@ def _pilot_world(
 		yield SimpleNamespace(audit=audit, lookups=lookups)
 
 
-def _callback(args: dict[str, Any], tool: str = "call_api") -> None:
+def _callback(args: dict[str, Any], tool: str = "call_api", **extra: Any) -> None:
 	"""Run the callback gate for a tool call of a pilot session (``_pilot_world`` supplies the session)."""
 	# A deep copy: the gate sets ``ignore_prepared_report`` in the request's own nested arguments (``_force_live_report``),
 	# so a shared module-level payload such as ``KPI_CALL`` would carry the flag into every later test and be refused by the
 	# report-argument allowlist (``report_argument_not_allowed``). Each real callback is a fresh request.
-	form = {"callback_type": "tool", "session_id": "FS-PILOT", "tool": tool, "args": copy.deepcopy(args)}
+	form = {
+		"callback_type": "tool",
+		"session_id": "FS-PILOT",
+		"tool": tool,
+		"args": copy.deepcopy(args),
+		**extra,
+	}
 	with flow_origin(form):
 		flow_guard.gate()
 
@@ -188,8 +195,9 @@ def _callback(args: dict[str, Any], tool: str = "call_api") -> None:
 def _turn(session: str = "FS-PILOT") -> None:
 	"""Run the session-turn check for a typed turn on ``session`` (``frappe.flow.api.api.run``)."""
 	with (
-		flow_origin({"session": session}),
+		flow_origin({"session": session, "message": "show the queue"}),
 		patch.object(flow_guard, "_flow_turn_method", return_value="run"),
+		patch.object(flow_names, "name_refusal", return_value=None),  # T19 has its own tests (test_flow_turn_guard)
 	):
 		flow_guard.refuse_flow_session_turn()
 
@@ -219,7 +227,9 @@ class TestPilotNamesAndConfigStatic(FrappeTestCase):
 		self.assertIn("AI Team Queue", spec["instructions"])
 		self.assertIn("ticket detail", spec["description"])
 		self.assertIn("propose action", spec["description"])
-		self.assertIn("customer and booking reads arrive in the Flow parity PR", spec["description"])
+		self.assertIn("customer and booking context run on the Flow parity transport", " ".join(spec["description"].split()))
+		self.assertIn("ticket_context", spec["instructions"])
+		self.assertNotIn("You cannot read customer or booking records", spec["instructions"])
 		for text in (spec["description"], spec["instructions"]):
 			self.assertNotIn("aggregate-only", text)
 			self.assertNotIn("reports-only", text)
@@ -237,12 +247,18 @@ class TestPilotNamesAndConfigStatic(FrappeTestCase):
 			flow_guard.FLOW_APPROVED_MODELS,
 			{"custom_openai/anthropic/claude-haiku-5.5", "custom_openai/openai/gpt-oss-120b"},
 		)
-		self.assertEqual(flow_guard.FLOW_PILOT_ROLE, flow_pilot.AGENTS[AGENT_TITLE]["role"])
+		self.assertEqual(
+			flow_guard.FLOW_PILOT_ROLES, tuple(flow_pilot.AGENTS[AGENT_TITLE]["roles"])
+		)  # T10/T11: the two Nod roles
 
 	def test_the_pilot_role_is_an_acc_role_and_never_flow_user(self) -> None:
 		for title, spec in flow_pilot.AGENTS.items():
-			self.assertIn(spec["role"], flow_guard.ACC_ROLES, title)
-			self.assertNotEqual(spec["role"], flow_guard.FLOW_USER_ROLE)  # C12
+			self.assertEqual(
+				tuple(spec["roles"]), nod_access.NOD_RECORD_ROLES, title
+			)  # T10: exactly the two roles
+			for role in spec["roles"]:
+				self.assertIn(role, flow_guard.ACC_ROLES, title)
+				self.assertNotEqual(role, flow_guard.FLOW_USER_ROLE)  # C12
 
 	def test_the_tools_are_the_two_flow_builtins_only(self) -> None:
 		# C14: frappe/call_api and frappe/run_report are the only tools the agent receives (frappe.flow builtin_name).
@@ -358,9 +374,22 @@ class TestPilotGateWiring(_Audited):
 		self.assert_refused("flow_pilot_ask_required", world)
 		self.assertEqual(world.audit.call_args.kwargs["details"]["tool"], "call_api")
 
-	def test_the_gate_refuses_ticket_level_tools_even_in_ask(self) -> None:
-		"""The removed Supervisor tools stay unreachable: ticket_detail and request_action are not Flow targets."""
-		for method in (nod_mcp.TICKET_DETAIL, nod_mcp.REQUEST_ACTION):
+	def test_the_gate_applies_nods_role_rows_to_ticket_level_tools_in_ask(self) -> None:
+		"""T5/T10: ``ticket_detail``, ``ticket_context`` and ``request_action`` are Flow targets with the supervisor row. A
+		manager-only owner is refused ``role_missing`` even in Ask; ``approve_action`` and ``execute_action`` stay outside."""
+		for method, args in (
+			(nod_mcp.TICKET_DETAIL, {"ticket_id": "0001"}),
+			(flow_pilot_policy.TICKET_CONTEXT, {"ticket_id": "0001"}),
+			(nod_mcp.REQUEST_ACTION, {"action": "request_callback", "idempotency_key": "k-1"}),
+		):
+			with _pilot_world() as world, self.assertRaises(flow_guard.FlowToolRefused) as raised:
+				_callback({"method": method, "args": args}, mode="execute")
+			self.assertEqual(str(raised.exception), "role_missing", method)
+			self.assert_refused("role_missing", world)
+		for method in (
+			"ai_call_center.api.management.approve_action",
+			"ai_call_center.api.management.execute_action",
+		):
 			with _pilot_world() as world, self.assertRaises(flow_guard.FlowToolRefused) as raised:
 				_callback({"method": method})
 			self.assertEqual(str(raised.exception), "flow_target_not_allowed", method)
@@ -414,7 +443,7 @@ class TestPilotGateWiring(_Audited):
 		self.assertEqual(world.lookups, [])
 		with (
 			_pilot_world() as world,
-			patch.object(frappe, "get_roles", return_value=["AI Team Supervisor"]),
+			patch.object(frappe, "get_roles", return_value=["Flow User"]),  # T11: AI Team Supervisor is a pilot role now
 			self.assertRaises(flow_guard.FlowToolRefused) as raised,
 		):
 			_callback(queue)
@@ -1058,8 +1087,8 @@ class _InstallerChecks:
 			self.assertEqual(len(agent.skills), 0, title)
 			self.assertEqual(len(agent.sub_agents), 0, title)  # no agent-to-agent routing
 			self.assertEqual(
-				[row.role for row in agent.roles], [flow_pilot.AGENTS[title]["role"]], title
-			)  # C12/C14
+				sorted(row.role for row in agent.roles), sorted(flow_pilot.AGENTS[title]["roles"]), title
+			)  # C12/C14, T10: exactly the two Nod roles
 
 	def test_install_points_the_provider_at_openrouter_and_writes_no_key(self) -> None:
 		flow_pilot.ensure_pilot_config()  # creates the provider row; the operator has not entered a key
@@ -1092,7 +1121,9 @@ class _InstallerChecks:
 		self.assertFalse(model.get_password("api_key", raise_exception=False))  # no key of its own
 		self.assertEqual(model.enabled, 1)
 		self.assertEqual(model.embedding, 0)
-		self.assertEqual([row.role for row in model.roles], ["AI Operations Manager"])
+		self.assertEqual(  # T10: the two Nod roles, the same set as the pilot agent
+			sorted(row.role for row in model.roles), sorted(flow_pilot.AGENTS[AGENT_TITLE]["roles"])
+		)
 		self.assertIsNone(
 			flow_pilot.model_refusal(flow_pilot.MODEL_TITLE, AGENT_TITLE)
 		)  # the installed route passes

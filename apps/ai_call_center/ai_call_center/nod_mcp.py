@@ -33,7 +33,7 @@ import functools
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, NoReturn
+from typing import Any, NamedTuple, NoReturn
 
 import frappe
 from frappe.mcp import protocol
@@ -407,8 +407,9 @@ def server_script_names() -> frozenset[str]:
 
 def report_refusal(args: dict[str, Any]) -> dict[str, Any] | None:
 	"""The refusal for a report run's arguments, or None when they pass. Pure (no framing, no audit): shared by the
-	MCP gate (:func:`_validate_report`) and the Flow-origin gate (:mod:`ai_call_center.flow_guard`). A refusal is a
-	dict of ``reason``, ``code``, ``status`` and, when the report is allowlisted, ``report``."""
+	MCP gate (:func:`_gate`, through :func:`target_refusal`) and the Flow-origin gate
+	(:mod:`ai_call_center.flow_guard`). A refusal is a dict of ``reason``, ``code``, ``status`` and, when the report is
+	allowlisted, ``report``."""
 	if set(args) - REPORT_ARGUMENTS:
 		return {"reason": "report_argument_not_allowed", "code": "invalid_request", "status": 400}
 	report = args.get("report_name")
@@ -425,12 +426,96 @@ def report_refusal(args: dict[str, Any]) -> dict[str, Any] | None:
 	return None
 
 
-def _validate_report(args: dict[str, Any]) -> str:
-	"""Validate a report run's arguments; returns the report name. Refuses anything outside the allowlist."""
-	refusal = report_refusal(args)
-	if refusal is not None:
-		_refuse_call(refusal.pop("reason"), target=QUERY_REPORT, **refusal)
-	return args["report_name"]
+# --- shared target rules (FLOW-PARITY T1) -----------------------------------------------------------------------------
+# Helpers that hold no execute logic and no HTTP-verb derivation, so the Flow gate (``flow_guard``) can run the same
+# principal, target and role rules without sharing the MCP allowlist or the MCP execute policy. ``_authorize_call`` keeps,
+# inline and in its current order, its TARGETS lookup, the derived HTTP-verb checks and the conditional EXECUTE_ACTION
+# refusal; the refusal this module's MCP transport raises for each helper result is unchanged.
+
+
+class TargetRefusal(NamedTuple):
+	"""A refusal returned by the shared helpers: ``reason``, the envelope ``code``, the HTTP ``status`` and, for a report
+	run, the allowlisted ``report`` name. Each transport raises it through its own refusal function."""
+
+	reason: str
+	code: str = "policy_refused"
+	status: int = 403
+	report: str | None = None
+
+
+def principal_refusal(
+	user: str, roles: set[str] | frozenset[str], *, check_enabled: bool = False
+) -> str | None:
+	"""The reason a principal is never a Nod or Flow principal, or None: ``Administrator``, an AI service role, a mixed
+	Nod and ``Agent`` / ``Agent Manager`` holder, or a holder of a protected-field role (the order of ``_gate``). With
+	``check_enabled`` a disabled account is refused last (``user_disabled``); MCP checks that inside
+	:func:`target_refusal`, after its credential checks, so :func:`_gate` leaves it off."""
+	if user == "Administrator":
+		return "administrator_refused"
+	if roles & boundary.AI_ROLES:
+		return "ai_role_refused"
+	if roles & MIXED_ROLES:
+		return "mixed_role_refused"
+	if nod_access.reads_protected_fields(user):
+		return "nod_principal_reads_protected_fields"
+	if check_enabled and not boundary._user_state(user, False)[0]:
+		return "user_disabled"
+	return None
+
+
+def resolve_target(target: str) -> tuple[Any, boundary.MethodSpec | None] | TargetRefusal:
+	"""The effective function and its ``REGISTRY`` spec (None for a native report runner) of an allowlisted ``target``:
+	Frappe's override and Server Script substitution are not allowed, and the name must resolve."""
+	if str(frappe.override_whitelisted_method(target)) != target:
+		return TargetRefusal("override_rejected")
+	if target in _server_script_names():
+		return TargetRefusal("server_script_rejected")
+	try:
+		fn = frappe.get_attr(target)
+	except Exception:
+		return TargetRefusal("target_not_allowed")
+	return fn, boundary.REGISTRY.get(fn)
+
+
+def target_refusal(
+	row: Target, spec: boundary.MethodSpec | None, user: str, args: dict[str, Any]
+) -> tuple[str, str | None, str | None] | TargetRefusal:
+	"""The static and per-principal rules of one target row, in the order ``_authorize_call`` applies them: the row and
+	spec consistency (``row.verb in spec.http_methods`` and ``(spec is None) == row.report``; static, no HTTP verb is
+	derived), no session-bound method, an enabled user, a held role, the report arguments for a report row and the
+	idempotency key for a keyed row. Returns ``(role, report, key)`` or the refusal."""
+	if spec is not None and row.verb not in spec.http_methods:
+		return TargetRefusal("verb_drift", "method_not_allowed", 405)
+	if (spec is None) != row.report:
+		return TargetRefusal("verb_drift", "method_not_allowed", 405)
+	# A session-bound method is never reached over MCP or Flow: its session binding would run outside the boundary's own
+	# request path (council 2026-12-07, O-N1). Checked before boundary.authorize.
+	if spec is not None and spec.session is not None:
+		return TargetRefusal("session_bound_not_allowed")
+	enabled, held = boundary._user_state(user, False)
+	if not enabled:
+		return TargetRefusal("user_disabled", "unauthenticated", 401)
+	if not held & set(row.roles):
+		return TargetRefusal("role_missing")
+	role = next(r for r in row.roles if r in held)
+
+	report: str | None = None
+	if row.report:
+		refusal = report_refusal(args)
+		if refusal is not None:
+			return TargetRefusal(refusal["reason"], refusal["code"], refusal["status"], refusal.get("report"))
+		report = args["report_name"]  # refusals name the report, never its filter values
+
+	key: str | None = None
+	if row.keyed:
+		raw = args.get("idempotency_key")
+		if raw is None or raw == "":
+			return TargetRefusal("idempotency_key_required", "invalid_request", 400)
+		try:
+			key = journal.validate_idempotency_key(raw)
+		except BoundaryError:
+			return TargetRefusal("idempotency_key_invalid", "invalid_request", 400)
+	return role, report, key
 
 
 # --- the gate ------------------------------------------------------------------------------------
@@ -522,14 +607,8 @@ def _gate(user: str, roles: set[str]) -> None:
 	except frappe.RateLimitExceededError:
 		_refuse("rate_limited", user=user, code="rate_limited", status=429, throttle=True)
 
-	if user == "Administrator":
-		_refuse("administrator_refused", user=user)
-	if roles & boundary.AI_ROLES:
-		_refuse("ai_role_refused", user=user)
-	if roles & MIXED_ROLES:
-		_refuse("mixed_role_refused", user=user)
-	if nod_access.reads_protected_fields(user):
-		_refuse("nod_principal_reads_protected_fields", user=user)
+	if (reason := principal_refusal(user, roles)) is not None:
+		_refuse(reason, user=user)
 
 	authorization = frappe.get_request_header("Authorization", "").split(" ")
 	if not (len(authorization) == 2 and authorization[0].lower() == "bearer"):
@@ -592,49 +671,27 @@ def _authorize_call(user: str, payload: dict[str, Any]) -> None:
 	row = TARGETS[target]
 
 	# The effective target (Frappe's override and Server Script substitution are not allowed) and its verb.
-	if str(frappe.override_whitelisted_method(target)) != target:
-		_refuse_call("override_rejected", user=user, target=target)
-	if target in _server_script_names():
-		_refuse_call("server_script_rejected", user=user, target=target)
-	try:
-		fn = frappe.get_attr(target)
-	except Exception:
-		_refuse_call("target_not_allowed", user=user, target=target)
+	resolved = resolve_target(target)
+	if isinstance(resolved, TargetRefusal):
+		_refuse_call(resolved.reason, user=user, code=resolved.code, status=resolved.status, target=target)
+	fn, spec = resolved
 	verb = derived_verb(fn)
-	spec = boundary.REGISTRY.get(fn)
 	if spec is not None and verb not in spec.http_methods:
 		_refuse_call("verb_drift", user=user, code="method_not_allowed", status=405, target=target)
 	if verb != row.verb or (spec is None) != row.report:
 		_refuse_call("verb_drift", user=user, code="method_not_allowed", status=405, target=target)
-	# A session-bound method is never reached over MCP: its session binding would run outside the boundary's own
-	# request path (council 2026-12-07, O-N1). Checked before boundary.authorize.
-	if spec is not None and spec.session is not None:
-		_refuse_call("session_bound_not_allowed", user=user, target=target)
 
-	enabled, held = boundary._user_state(user, False)
-	if not enabled:
-		_refuse_call("user_disabled", user=user, code="unauthenticated", status=401, target=target)
-	if not held & set(row.roles):
-		_refuse_call("role_missing", user=user, target=target)
-	role = next(r for r in row.roles if r in held)
-
-	report: str | None = None
-	if row.report:
-		report = _validate_report(args)  # refusals name the report, never its filter values
-
-	key: str | None = None
-	if row.keyed:
-		raw = args.get("idempotency_key")
-		if raw is None or raw == "":
-			_refuse_call(
-				"idempotency_key_required", user=user, code="invalid_request", status=400, target=target
-			)
-		try:
-			key = journal.validate_idempotency_key(raw)
-		except BoundaryError:
-			_refuse_call(
-				"idempotency_key_invalid", user=user, code="invalid_request", status=400, target=target
-			)
+	checked = target_refusal(row, spec, user, args)
+	if isinstance(checked, TargetRefusal):
+		_refuse_call(
+			checked.reason,
+			user=user,
+			code=checked.code,
+			status=checked.status,
+			target=target,
+			report=checked.report,
+		)
+	role, report, key = checked
 
 	# After the role and key checks (so those refusals keep their own codes), before the method's own authorization.
 	if target == EXECUTE_ACTION and not execute_over_mcp_allowed():

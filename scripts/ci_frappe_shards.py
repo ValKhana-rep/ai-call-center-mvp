@@ -157,7 +157,10 @@ def verify(manifest: Manifest, discovered: Iterable[str]) -> None:
 
 
 def assign(modules: Mapping[str, ModuleInfo], shards: int) -> list[list[str]]:
-    """Longest-processing-time-first partition; deterministic, complete and disjoint."""
+    """Longest-processing-time-first partition, then a deterministic local improvement.
+
+    The improvement moves or swaps modules out of the heaviest shard while that lowers the peak. The
+    result is complete and disjoint; no randomness, clock or filesystem order."""
     if shards < 1:
         raise ShardError("shard count must be at least 1")
     order = sorted(modules, key=lambda m: (-modules[m].weight, m))
@@ -167,7 +170,49 @@ def assign(modules: Mapping[str, ModuleInfo], shards: int) -> list[list[str]]:
         target = min(range(shards), key=lambda i: (loads[i], i))
         parts[target].append(name)
         loads[target] += modules[name].weight
+    _improve(parts, loads, modules)
     return [sorted(p) for p in parts]
+
+
+def _improve(parts: list[list[str]], loads: list[float], modules: Mapping[str, ModuleInfo]) -> None:
+    """In place: repeat the best move or swap out of the heaviest shard (lowest index on ties).
+
+    Only a step that strictly lowers the peak load is taken, so the loop ends. A candidate is ranked
+    by (new peak, sum of squared loads, other shard, module names)."""
+    epsilon = 1e-9
+    while True:
+        heavy = max(range(len(parts)), key=lambda i: (loads[i], -i))
+        peak_now = loads[heavy]
+        best: tuple[float, float, int, str, str] | None = None
+        best_move: tuple[int, str, str | None] | None = None
+        for other in range(len(parts)):
+            if other == heavy:
+                continue
+            for a in sorted(parts[heavy]):
+                for b in (None, *sorted(parts[other])):
+                    delta = modules[a].weight - (modules[b].weight if b else 0.0)
+                    if delta <= epsilon:
+                        continue  # the heavy shard must lose weight
+                    trial = list(loads)
+                    trial[heavy] -= delta
+                    trial[other] += delta
+                    peak = max(trial)
+                    if peak >= peak_now - epsilon:
+                        continue
+                    key = (peak, sum(x * x for x in trial), other, a, b or "")
+                    if best is None or key < best:
+                        best, best_move = key, (other, a, b)
+        if best_move is None:
+            return
+        other, a, b = best_move
+        delta = modules[a].weight - (modules[b].weight if b else 0.0)
+        parts[heavy].remove(a)
+        parts[other].append(a)
+        if b:
+            parts[other].remove(b)
+            parts[heavy].append(b)
+        loads[heavy] -= delta
+        loads[other] += delta
 
 
 def shard_summary(manifest: Manifest) -> list[ShardPlan]:
