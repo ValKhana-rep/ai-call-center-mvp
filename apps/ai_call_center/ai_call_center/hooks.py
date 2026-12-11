@@ -368,6 +368,8 @@ doc_events = {
 	},
 	"Flow Knowledge Settings": {"before_validate": "ai_call_center.flow_guard.refuse_flow_embedding_model"},
 	"User": {
+		# Write-time guard (security): refuse, never edit, a save that gives an AI principal a staff or manager role.
+		"validate": "ai_call_center.ai_principal_guard.refuse_staff_role_on_ai_principal",
 		# F-EVT (S2): a role change that makes the user booking-blind purges its booking-record shares (never raises).
 		"on_update": [
 			"ai_call_center.staff_sessions.on_user_change",
@@ -376,6 +378,11 @@ doc_events = {
 		"on_trash": "ai_call_center.staff_sessions.on_user_change",
 	},
 	"Has Role": {
+		# Write-time guard (security): a role row written directly (REST insert or update of a ``Has Role`` row) skips
+		# ``User.validate``, so the same refusal runs on the row (ai_principal_guard). A save through the user does not
+		# run child hooks, so the user hook above and this one never both run for one change.
+		"before_insert": "ai_call_center.ai_principal_guard.refuse_staff_role_on_ai_principal_row",
+		"validate": "ai_call_center.ai_principal_guard.refuse_staff_role_on_ai_principal_row",
 		"after_insert": [
 			"ai_call_center.staff_sessions.on_has_role_change",
 			"ai_call_center.booking_guard.on_booking_blind_role_change",

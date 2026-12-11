@@ -545,7 +545,7 @@ class TestApprovalProtection(KBTestCase):
 		name, marker = self.article()
 		holders = (
 			self.residue.user("aistaff", [AI_RECEPTIONIST, "System Manager"]),
-			self.residue.user("rtstaff", [AI_TRUSTED_RUNTIME, "Agent Manager"]),
+			self.residue.user("rtstaff", [AI_TRUSTED_RUNTIME, "Agent Manager"], ai_with_desk_role=True),
 		)
 		expected = {
 			"doctype": ARTICLE,

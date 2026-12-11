@@ -51,6 +51,7 @@ from frappe.sessions import clear_sessions
 from frappe.utils import add_to_date, now_datetime
 
 from ai_call_center import boundary
+from ai_call_center.ai_principal_guard import is_user_role_row
 from ai_call_center.session_ids import stored_sid
 
 ACTION = "staff_session_revocation"
@@ -406,7 +407,7 @@ def _has_role_change(doc: Any, method: str | None) -> None:
 		return
 	users = []
 	for source in (before, doc):
-		if source is not None and source.get("parenttype") == "User" and source.get("parent"):
+		if source is not None and is_user_role_row(source) and source.get("parent"):
 			if source.get("parent") not in users:
 				users.append(source.get("parent"))
 	for user in users:

@@ -638,7 +638,7 @@ class TestAssignTicket(TicketToolTestCase):
 		ordinary agent of the team is accepted."""
 		agent = self.tickets.agent()
 		disabled = self.tickets.agent("disabled")
-		ai_holder = self.residue.user("ai-holder", ["Agent", AI_RECEPTIONIST])
+		ai_holder = self.residue.user("ai-holder", ["Agent", AI_RECEPTIONIST], ai_with_desk_role=True)
 		frappe.get_doc(
 			{"doctype": "HD Agent", "user": ai_holder.user, "agent_name": "ai-holder", "is_active": 1}
 		).insert(ignore_permissions=True)

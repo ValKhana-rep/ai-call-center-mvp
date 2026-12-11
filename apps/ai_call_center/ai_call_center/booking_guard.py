@@ -38,6 +38,7 @@ from erpnext.crm.doctype.appointment.appointment import Appointment
 from frappe.utils import cint
 
 from ai_call_center import boundary
+from ai_call_center.ai_principal_guard import is_user_role_row
 from ai_call_center.booking_setup import AGENT_ROLE, AI_APPOINTMENT_FIELDS, APPOINTMENT
 from ai_call_center.contact_guard import AI_ROLES
 
@@ -464,7 +465,7 @@ def on_booking_blind_role_change(doc: Any, method: str | None = None, *args: Any
 		if doc.doctype != "Has Role":
 			_purge_blind_shares_of(doc.get("name"))
 			return
-		if doc.get("parenttype") != "User":
+		if not is_user_role_row(doc):
 			return
 		_purge_blind_shares_of(doc.get("parent"))
 		if method == "on_update":
