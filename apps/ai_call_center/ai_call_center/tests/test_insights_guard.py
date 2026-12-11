@@ -29,6 +29,7 @@ from ai_call_center import hooks, upload_guard, upstream_guard
 from ai_call_center.reexports import REEXPORTS
 from ai_call_center.tests.support import error_type, http
 from ai_call_center.tests.test_boundary import BoundaryTestCase
+from ai_call_center.tests.test_insights_row_read import ROW_WRAPPERS
 from ai_call_center.tests.test_setup_wizard_guard import ACCEPT, returned, routes
 
 WRAPPERS = "ai_call_center.upstream_guard."
@@ -160,8 +161,12 @@ class InsightsGuardTest(BoundaryTestCase):
 
 	def test_hooks_wire_each_insights_guard_and_each_reexport_name(self) -> None:
 		guards = {**DOWNLOAD_GUARDS, **AI_GUARDS}
+		# The Option C-M row-read wrappers (``test_insights_row_read``) are also ``insights.*`` natives; they are wired and
+		# counted there, so this test accounts for every other Insights guard exactly.
 		registered = {
-			k: v for k, v in upstream_guard.GUARDED_UPSTREAM_CALLS.items() if k.startswith("insights.")
+			k: v
+			for k, v in upstream_guard.GUARDED_UPSTREAM_CALLS.items()
+			if k.startswith("insights.") and k not in ROW_WRAPPERS
 		}
 		self.assertEqual(registered, {native: wrapper for native, (wrapper, _v, _p) in guards.items()})
 		for native, (wrapper, verbs, _payload) in guards.items():
@@ -179,7 +184,7 @@ class InsightsGuardTest(BoundaryTestCase):
 			alias: wrapper
 			for wrapper, aliases in REEXPORTS.items()
 			for alias in aliases
-			if alias.startswith("insights.")
+			if alias.startswith("insights.") and wrapper.rsplit(".", 1)[1] not in ROW_WRAPPERS.values()
 		}
 		self.assertEqual(listed, {alias: guards[native][0] for alias, native in ALIASES.items()})
 		for alias, wrapper in listed.items():

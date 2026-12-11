@@ -731,6 +731,9 @@ def refuse_query_doc_methods(req: AIRequest | None) -> None:
 			protected[0], protected[1], result_code="permission_denied", reason="native_permission_layer"
 		)
 		raise frappe.PermissionError("Not permitted")
+	refuse_insights_row_doc_methods(
+		path, form_dict
+	)  # Option C-M: Insights row methods run as document methods
 	if (method or "").upper() != http_verbs.QUERY_VERB:
 		return
 	# Decided from the session, not from the header: Frappe ignores an ``Authorization`` value that is not
@@ -745,6 +748,36 @@ def refuse_query_doc_methods(req: AIRequest | None) -> None:
 	# Bytes, not str: compare_digest raises on non-ASCII str, and the header is client-supplied.
 	if not expected or not hmac.compare_digest(expected.encode(), presented.encode()):
 		raise frappe.PermissionError("Not permitted")
+
+
+def _document_method_names(path: str, form_dict: Any) -> list[Any]:
+	"""EVERY method name a document-method request carries, raw: the form ``method`` (v1 and v2 ``run_doc_method``,
+	``runserverobj``) and ``run_method`` (the resource routes, ``api/v1.py:75``, ``api/v2.py:225``), and the segment of a
+	v2 ``/document/<dt>/<dn>/method/<m>`` path, raw and percent-decoded. A key that is present with an unusable value is kept
+	(the caller fails closed on it); an absent key is not a name."""
+	names: list[Any] = []
+	if isinstance(form_dict, dict):
+		names.extend(form_dict[key] for key in ("method", "run_method") if key in form_dict)
+	if http_verbs.V2_DOCUMENT_METHOD_ROUTE_RE.fullmatch(path):
+		segment = path.rstrip("/").rsplit("/method/", 1)[-1]
+		names.extend((segment, unquote(segment)))
+	return names
+
+
+def refuse_insights_row_doc_methods(path: str, form_dict: Any) -> None:
+	"""Option C-M (PR #66 review round 1, F1): ``Insights Query v3.execute`` and the other row-returning controller
+	methods of the Insights DocTypes are document methods, which Frappe resolves without ``override_whitelisted_methods``.
+	Called only for a request that runs a document method (:func:`refuse_query_doc_methods`). Every candidate DocType of the
+	request is looked at, as for the protected DocTypes, so a decoy key cannot hide the real one; nothing is imported unless
+	an Insights DocType is named (``upstream_guard.check_insights_doc_methods``)."""
+	candidates = _path_targets(path)
+	candidates.extend(_form_targets(form_dict))
+	doctypes = [doctype for doctype, _name in candidates]
+	# A list, not a generator: a generator over ``doctypes`` would read the items ``extend`` appends to it, and never end.
+	doctypes.extend([unquote(doctype) for doctype in doctypes if isinstance(doctype, str)])
+	from ai_call_center import upstream_guard
+
+	upstream_guard.check_insights_doc_methods(doctypes, _document_method_names(path, form_dict))
 
 
 def _protected_document_target(path: str, form_dict: Any) -> tuple[str, str | None] | None:
@@ -1397,7 +1430,9 @@ def _after_request(response: Any, request: Any) -> None:
 		# compact ACC envelope (HTTP 200 and the JSON-RPC framing are kept).
 		_envelope_tool_result(response, req.error)
 	if response.status_code < 400 and req.error is None:
-		_audit_nod_read(req, response)  # X-08: a successful Nod read writes one row; a non-read success writes none
+		_audit_nod_read(
+			req, response
+		)  # X-08: a successful Nod read writes one row; a non-read success writes none
 		return
 	if req.error is None and response.status_code >= 500 and response.status_code != 503:
 		req.error = InternalError("unhandled_exception")

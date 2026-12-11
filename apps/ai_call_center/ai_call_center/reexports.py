@@ -105,4 +105,50 @@ REEXPORTS: dict[str, tuple[str, ...]] = {
 	"ai_call_center.upstream_guard.insights_verify_workbook": (
 		"insights.tests.test_agent_verify.verify_workbook",
 	),
+	# Option C-M: module-level imports of the row natives in Insights' test modules (the imported name is the alias).
+	"ai_call_center.upstream_guard.insights_chart_data": (
+		"insights.tests.test_authoring_api.get_view_data",
+		"insights.tests.test_card_filter_values.get_chart_data",
+		"insights.tests.test_dashboard_image.get_chart_data",
+		"insights.tests.test_drill_api.get_chart_data",
+		"insights.tests.test_not_permitted.get_chart_data",
+		"insights.tests.test_number_card_comparison_rows.get_chart_data",
+		"insights.tests.test_run_as_owner.get_chart_data",
+		"insights.tests.test_standard_read_rules.get_chart_data",
+	),
+	"ai_call_center.upstream_guard.insights_drill_data": (
+		"insights.tests.test_drill_api.get_drill_data",
+		"insights.tests.test_number_card_comparison_rows.get_drill_data",
+	),
+	"ai_call_center.upstream_guard.insights_drill_rows_values": (
+		"insights.tests.test_drill_api.get_drill_rows_values",
+	),
+	"ai_call_center.upstream_guard.insights_drill_rows_range": (
+		"insights.tests.test_drill_api.get_drill_rows_range",
+	),
+	"ai_call_center.upstream_guard.insights_card_values": (
+		"insights.tests.test_card_filter_values.get_card_values",
+	),
+	"ai_call_center.upstream_guard.insights_card_range": (
+		"insights.tests.test_card_filter_values.get_card_range",
+	),
+	"ai_call_center.upstream_guard.insights_authoring_chart_data": (
+		"insights.tests.test_authoring_api.get_authoring_data",
+		"insights.tests.test_drill_api.get_authoring_chart_data",
+		"insights.tests.test_number_card_comparison_rows.get_authoring_chart_data",
+	),
+	"ai_call_center.upstream_guard.insights_authoring_chart_count": (
+		"insights.tests.test_authoring_api.get_authoring_count",
+	),
+	"ai_call_center.upstream_guard.insights_authoring_drill_data": (
+		"insights.tests.test_authoring_api.get_authoring_drill",
+		"insights.tests.test_drill_api.get_authoring_drill_data",
+	),
+	"ai_call_center.upstream_guard.insights_authoring_drill_rows_values": (
+		"insights.tests.test_authoring_api.get_authoring_drill_rows_values",
+		"insights.tests.test_drill_api.get_authoring_drill_rows_values",
+	),
+	"ai_call_center.upstream_guard.insights_authoring_drill_rows_range": (
+		"insights.tests.test_drill_api.get_authoring_drill_rows_range",
+	),
 }
