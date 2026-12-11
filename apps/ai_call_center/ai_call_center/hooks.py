@@ -51,7 +51,8 @@ after_migrate = [
 	# Council D2 pilot agent (flow_pilot.py): off unless the site enables it, the masking hook exists and an OpenRouter key is set.
 	"ai_call_center.flow_pilot.ensure_pilot_config",
 	# D3 (deploy/README.md 5.1): fails the migrate when Insights content breaks one of the five security settings.
-	# Insights is installed before this app (create-site.sh order), so its shipped-content imports have already run.
+	# It first commits allow_download = 0, deletes the unstored AI Action Log table rows Insights lists on its own
+	# (final OMEN rehearsal F-1: Insights installed AFTER this app, as on the Hub), then throws on what is left.
 	"ai_call_center.insights_security.assert_compliant",
 ]
 
@@ -378,6 +379,12 @@ doc_events = {
 	# X-03: Frappe's Version stores User.api_key (a plain Data field) in plaintext on every change; the
 	# guard masks it before the row is inserted (version_guard.py). Only ONE "Version" key may exist here.
 	"Version": {"before_insert": "ai_call_center.version_guard.mask_user_version"},
+	# Insights (README 5.1 setting 2, final OMEN rehearsal F-1): Insights lists every site table, tabAI Action Log included, in
+	# Insights Data Source v3 on_update (update_table_list, also run by sync_fixtures on every migrate). The doc event runs
+	# right after that controller method in the same transaction and deletes the unstored AI Action Log listing; the
+	# Insights Table v3 validate event refuses a document insert or save of such a row. Only ONE key per DocType here.
+	"Insights Data Source v3": {"on_update": "ai_call_center.insights_security.purge_action_log_tables"},
+	"Insights Table v3": {"validate": "ai_call_center.insights_security.refuse_action_log_table"},
 	# I2b (docs/12 §2.7): daemon-side Flow tools and sub-agents never pass the callback gate, so they are controlled by
 	# configuration. A Flow Agent that ACC principals can use may not enable them (refused at save), and a session of
 	# such an agent is refused at its start for an ACC principal. Only ONE "Flow Agent" and ONE "Flow Session" key here.

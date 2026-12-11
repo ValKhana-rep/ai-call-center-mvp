@@ -119,6 +119,23 @@ def test_event_hooks_are_registered_in_doc_events() -> None:
     assert "ai_call_center.profile.on_contact_update" in handlers[("Contact", "on_update")]
 
 
+def test_the_insights_action_log_listing_doc_events_are_registered() -> None:
+    # Final OMEN rehearsal F-1: Insights lists tabAI Action Log on every data-source save.
+    # The doc event deletes the listing right after Insights' own on_update; the validate
+    # event refuses a document write of such a row.
+    (value,) = _assignments()["doc_events"]
+    assert isinstance(value, ast.Dict)
+    handlers = _handlers(value)
+    assert handlers[("Insights Data Source v3", "on_update")] == [
+        "ai_call_center.insights_security.purge_action_log_tables"
+    ]
+    assert handlers[("Insights Table v3", "validate")] == [
+        "ai_call_center.insights_security.refuse_action_log_table"
+    ]
+    (after_migrate,) = _assignments()["after_migrate"]
+    assert "ai_call_center.insights_security.assert_compliant" in _strings(after_migrate)
+
+
 def test_doc_event_handlers_of_the_booking_guards_are_registered() -> None:
     events = _mapping("doc_events")
     assert {"Event", "Email Queue"} <= set(events)

@@ -24,6 +24,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(insights): remediate the AI Action Log table listing so the migrate after `install-app insights` passes (cutover blocker, final OMEN rehearsal F-1)
+
+- On a site where `ai_call_center` is already installed (the Hub), `install-app insights` followed by `bench migrate` failed in `insights_security.assert_compliant` ("Setting 2: Insights table ... reads AI Action Log"): Insights lists every site table, `tabAI Action Log` included, and every migrate re-creates the row (`sync_fixtures` -> `Insights Data Source v3.on_update` -> `update_table_list`) before any `after_migrate` hook. The throw also rolled back `enforce_download_off()`, so `allow_download` stayed 1. CI passed only because `create-site.sh` installs Insights before `ai_call_center`.
+- `assert_compliant` now writes `allow_download = 0` and commits, deletes the unstored AI Action Log listing rows and commits, re-reads the site, and throws on what is still non-compliant (stored copies, queries, charts and dashboards that name the log, and every other setting). New doc events: `purge_action_log_tables` (`Insights Data Source v3` `on_update`) and `refuse_action_log_table` (`Insights Table v3` `validate`).
+- Tests: 12 added to `ai_call_center.tests.test_insights_security` (manifest 15 to 27; `ci/frappe_min_tests.txt` 1684 to 1696), 5 to the root `tests/test_insights_policy.py`, 1 hook pin to `tests/test_hooks_single_assignment.py`. Docs: `deploy/README.md` 5.1, `docs/12` section 1.11.
+
 ## Unreleased: feat(flow): Flow parity commit 1 (transport, turn guards and verified context; replaces Nod)
 
 - Integration of commit 0 (characterization), part A (T1-T17), part B (T18-T20) and the `ticket_context` commit on `main` at `391f9cc` (which includes #55). `ticket_context` is a Flow-only target of `flow_guard.FLOW_TARGETS` (not in `nod_mcp.TARGETS`) and of the pilot policy; the pilot agent's instructions describe it; the own-scope name refusal and `ticket_context` share `flow_verified` (NAME-17, both halves tested).

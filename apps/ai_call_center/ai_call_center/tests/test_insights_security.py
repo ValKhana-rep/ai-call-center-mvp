@@ -3,7 +3,10 @@
 * ``insights_security.violations``: each of settings 1 to 7 is refused on a snapshot that breaks it,
   and a compliant snapshot passes. These tests need no Insights content and no Frappe data.
 * ``assert_compliant`` (the after_migrate entry point) is run over a fake site state: it does nothing without
-  Insights, writes ``allow_download`` = 0 first, and fails the migrate on content that breaks another setting.
+  Insights, writes ``allow_download`` = 0 first and commits it, deletes the unstored AI Action Log table rows that
+  Insights lists on its own (final OMEN rehearsal F-1: Insights installed after this app, as on the Hub), and fails
+  the migrate on content that is still non-compliant. The two doc events (``purge_action_log_tables`` on an Insights
+  Data Source save, ``refuse_action_log_table`` on an Insights Table write) are run over the same kind of fake.
   The CI site does not install Insights and the CI gate refuses skipped tests, so there is no live-site test here;
   the live checks are OMEN rehearsal probes R-1 and R-11 (deploy/README.md 5.1).
 
@@ -128,27 +131,55 @@ class InsightsSecurityRulesTests(FrappeTestCase):
 class FakeInsightsSite:
 	"""Stands in for a site where Insights is installed. The CI site does not install Insights (ci.yml), and the CI gate
 	refuses any skipped test, so ``assert_compliant`` is driven over a fake site state instead of a live one.
-	Only ``Insights Settings.allow_download`` is mutable, as in the real code (``set_single_value``)."""
+	``Insights Settings.allow_download`` and the ``Insights Table v3`` rows are mutable, as in the real code
+	(``set_single_value``, ``db.delete``). ``events`` records the order of writes and commits; ``committed_download`` is
+	``allow_download`` as of the last commit, which is what survives a throw (Frappe rolls the open transaction back).
+	``delete_works`` False models a remediation that cannot remove the row."""
 
-	def __init__(self, *, installed: bool, allow_download: bool, **content) -> None:
+	def __init__(
+		self, *, installed: bool, allow_download: bool, delete_works: bool = True, **content
+	) -> None:
 		self.installed = installed
 		self.allow_download = allow_download
+		self.committed_download = allow_download
+		self.delete_works = delete_works
+		self.tables: list[sec.TableRow] = list(content.pop("tables", ()))
 		self.content = content
 		self.writes: list[tuple[str, str, int]] = []
+		self.events: list[tuple] = []
 
 	def set_single_value(self, doctype, field, value, *args, **kwargs):
 		self.writes.append((doctype, field, value))
+		self.events.append(("set", doctype, field, value))
 		if (doctype, field) == ("Insights Settings", "allow_download"):
 			self.allow_download = bool(value)
 
+	def commit(self):
+		self.events.append(("commit",))
+		self.committed_download = self.allow_download
+
+	def delete(self, doctype, filters):
+		self.events.append(("delete", doctype, tuple(filters["name"][1])))
+		if self.delete_works:
+			gone = set(filters["name"][1])
+			self.tables = [row for row in self.tables if row.name not in gone]
+
 	def snapshot(self) -> sec.Snapshot:
-		return snap(allow_download=self.allow_download, **self.content)
+		return snap(allow_download=self.allow_download, tables=tuple(self.tables), **self.content)
 
 	def patched(self):
 		stack = ExitStack()
 		stack.enter_context(patch.object(sec, "insights_installed", lambda: self.installed))
 		stack.enter_context(patch.object(sec, "read_snapshot", self.snapshot))
-		stack.enter_context(patch.object(frappe, "db", SimpleNamespace(set_single_value=self.set_single_value)))
+		stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					set_single_value=self.set_single_value, commit=self.commit, delete=self.delete
+				),
+			)
+		)
 		return stack
 
 
@@ -180,8 +211,169 @@ class InsightsAssertCompliantTests(FrappeTestCase):
 		)
 		with site.patched(), self.assertRaises(frappe.ValidationError) as caught:
 			sec.assert_compliant()
-		self.assertFalse(site.allow_download)  # setting 6 is written first, so it is never one of the reported problems
+		self.assertFalse(
+			site.allow_download
+		)  # setting 6 is written first, so it is never one of the reported problems
 		message = str(caught.exception)
 		self.assertIn("Setting 3", message)
 		self.assertIn("Setting 7", message)
 		self.assertNotIn("Setting 6", message)
+
+	def test_hub_order_the_action_log_listing_is_removed_and_the_migrate_passes(self):
+		"""Final OMEN rehearsal F-1: ai_call_center first, ``install-app insights`` second. Insights lists every site
+		table, ``tabAI Action Log`` included, and ships ``allow_download`` on. The migrate after the install must pass."""
+		site = FakeInsightsSite(
+			installed=True,
+			allow_download=True,
+			tables=(
+				sec.TableRow("caf7403814", "tabAI Action Log", False),
+				sec.TableRow(
+					"s2", "tabAI Session", False
+				),  # other AI tables are listed, not removed (no setting forbids it)
+				sec.TableRow("s3", "tabItem", False),
+			),
+		)
+		with site.patched():
+			sec.assert_compliant()  # does not raise
+		self.assertEqual([row.name for row in site.tables], ["s2", "s3"])
+		self.assertFalse(site.allow_download)
+		self.assertFalse(site.committed_download)
+		self.assertEqual(site.writes, [("Insights Settings", "allow_download", 0)])
+		self.assertEqual(
+			site.events,
+			[
+				("set", "Insights Settings", "allow_download", 0),
+				("commit",),  # setting 6 is durable before anything can throw
+				("delete", "Insights Table v3", ("caf7403814",)),
+				("commit",),
+			],
+		)
+		self.assertEqual(sec.violations(site.snapshot()), [])
+
+	def test_both_spellings_of_the_action_log_listing_are_removed(self):
+		site = FakeInsightsSite(
+			installed=True,
+			allow_download=False,
+			tables=(sec.TableRow("a", "tabAI Action Log", False), sec.TableRow("b", "AI Action Log", False)),
+		)
+		with site.patched():
+			sec.assert_compliant()
+		self.assertEqual(site.tables, [])
+
+	def test_a_compliant_site_with_no_action_log_listing_deletes_nothing(self):
+		site = FakeInsightsSite(
+			installed=True, allow_download=False, tables=(sec.TableRow("s3", "tabItem", False),)
+		)
+		with site.patched():
+			sec.assert_compliant()
+		self.assertEqual([event[0] for event in site.events], ["set", "commit"])
+
+	def test_a_stored_action_log_copy_is_never_deleted_and_fails_the_migrate(self):
+		"""Fails closed: a Data Store copy of the log is data, not a listing. Download is still off and committed."""
+		site = FakeInsightsSite(
+			installed=True,
+			allow_download=True,
+			tables=(sec.TableRow("caf7403814", "tabAI Action Log", True),),
+		)
+		with site.patched(), self.assertRaises(frappe.ValidationError) as caught:
+			sec.assert_compliant()
+		message = str(caught.exception)
+		self.assertIn("Setting 1", message)
+		self.assertIn("Setting 2", message)
+		self.assertEqual([row.name for row in site.tables], ["caf7403814"])
+		self.assertFalse(site.committed_download)
+		self.assertNotIn("delete", [event[0] for event in site.events])
+
+	def test_a_remediation_that_cannot_remove_the_listing_fails_the_migrate(self):
+		"""Fails closed: the rows are re-read after the delete, so a delete that did nothing is still reported."""
+		site = FakeInsightsSite(
+			installed=True,
+			allow_download=True,
+			delete_works=False,
+			tables=(sec.TableRow("caf7403814", "tabAI Action Log", False),),
+		)
+		with site.patched(), self.assertRaises(frappe.ValidationError) as caught:
+			sec.assert_compliant()
+		self.assertIn("Setting 2: Insights table caf7403814 reads AI Action Log", str(caught.exception))
+		self.assertIn(("delete", "Insights Table v3", ("caf7403814",)), site.events)
+		self.assertFalse(site.committed_download)  # still off and durable although the migrate failed
+
+	def test_the_listing_is_removed_even_when_another_setting_still_fails_the_migrate(self):
+		site = FakeInsightsSite(
+			installed=True,
+			allow_download=True,
+			tables=(sec.TableRow("caf7403814", "tabAI Action Log", False),),
+			dashboards=(sec.DashboardRow("D", "Public", "[]"),),
+		)
+		with site.patched(), self.assertRaises(frappe.ValidationError) as caught:
+			sec.assert_compliant()
+		message = str(caught.exception)
+		self.assertIn("Setting 3", message)
+		self.assertNotIn("Setting 2", message)
+		self.assertEqual(site.tables, [])
+		self.assertFalse(site.committed_download)
+
+	def test_a_query_that_names_the_action_log_is_not_remediated(self):
+		site = FakeInsightsSite(
+			installed=True,
+			allow_download=False,
+			queries=(sec.QueryRow("Q", "Administrator", False, False, '{"table": "AI Action Log"}'),),
+		)
+		with site.patched(), self.assertRaises(frappe.ValidationError) as caught:
+			sec.assert_compliant()
+		self.assertIn("Setting 2: Insights query Q", str(caught.exception))
+		self.assertNotIn("delete", [event[0] for event in site.events])
+
+	def test_removable_action_log_tables_lists_only_unstored_action_log_rows(self):
+		snapshot = snap(
+			tables=(
+				sec.TableRow("a", "tabAI Action Log", False),
+				sec.TableRow("b", "AI Action Log", False),
+				sec.TableRow("c", "tabAI Action Log", True),
+				sec.TableRow("d", "tabAI Session", False),
+				sec.TableRow("e", "tabItem", False),
+			)
+		)
+		self.assertEqual(sec.removable_action_log_tables(snapshot), ("a", "b"))
+
+
+class InsightsDocEventTests(FrappeTestCase):
+	"""The two doc events that keep the AI Action Log listing from coming back at run time (hooks.py ``doc_events``)."""
+
+	def test_a_data_source_save_deletes_the_unstored_action_log_listing(self):
+		site = FakeInsightsSite(
+			installed=True,
+			allow_download=False,
+			tables=(sec.TableRow("a", "tabAI Action Log", False), sec.TableRow("e", "tabItem", False)),
+		)
+
+		def get_all(doctype, filters=None, pluck=None, **kwargs):
+			self.assertEqual(doctype, "Insights Table v3")
+			self.assertEqual(pluck, "name")
+			self.assertEqual(filters["stored"], 0)
+			spellings = set(filters["table"][1])
+			self.assertEqual(spellings, {"AI Action Log", "tabAI Action Log"})
+			return [row.name for row in site.tables if row.table in spellings and not row.stored]
+
+		with site.patched(), patch.object(frappe, "get_all", get_all):
+			sec.purge_action_log_tables(SimpleNamespace(), "on_update")
+		self.assertEqual([row.name for row in site.tables], ["e"])
+		self.assertEqual(site.events, [("delete", "Insights Table v3", ("a",))])
+
+	def test_a_data_source_save_with_nothing_to_remove_deletes_nothing(self):
+		site = FakeInsightsSite(
+			installed=True, allow_download=False, tables=(sec.TableRow("e", "tabItem", False),)
+		)
+		with site.patched(), patch.object(frappe, "get_all", lambda *args, **kwargs: []):
+			sec.purge_action_log_tables()
+		self.assertEqual(site.events, [])
+
+	def test_a_document_write_of_an_action_log_table_row_is_refused(self):
+		for table in ("tabAI Action Log", "AI Action Log"):
+			with self.subTest(table=table), self.assertRaises(frappe.PermissionError):
+				sec.refuse_action_log_table(SimpleNamespace(table=table), "validate")
+
+	def test_a_document_write_of_any_other_table_row_is_allowed(self):
+		for table in ("tabItem", "tabAI Session", "tabHD Ticket", "", None):
+			with self.subTest(table=table):
+				sec.refuse_action_log_table(SimpleNamespace(table=table), "validate")  # does not raise

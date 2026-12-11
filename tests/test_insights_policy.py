@@ -88,3 +88,140 @@ def test_setting_7_allows_an_insights_grant_on_insights_doctypes_only() -> None:
         "Insights Workbook",
     )
     assert sec.violations(_snap(insights_grants=grants)) == []
+
+
+# Final OMEN rehearsal F-1: the migrate after `install-app insights` on a site that already has
+# ai_call_center. `assert_compliant` is run here over a stand-in `frappe` (the same fake as the
+# bench test), so the order of the writes and commits is checked without a bench.
+
+
+class _Boom(Exception):
+    pass
+
+
+class _FakeSite:
+    def __init__(self, tables: list[Any], *, delete_works: bool = True) -> None:
+        self.tables = tables
+        self.delete_works = delete_works
+        self.allow_download = True
+        self.committed_download = True
+        self.events: list[tuple[Any, ...]] = []
+
+    def set_single_value(self, doctype: str, field: str, value: int) -> None:
+        self.events.append(("set", doctype, field, value))
+        self.allow_download = bool(value)
+
+    def commit(self) -> None:
+        self.events.append(("commit",))
+        self.committed_download = self.allow_download
+
+    def delete(self, doctype: str, filters: dict[str, Any]) -> None:
+        names = set(filters["name"][1])
+        self.events.append(("delete", doctype, tuple(sorted(names))))
+        if self.delete_works:
+            self.tables = [row for row in self.tables if row.name not in names]
+
+    def install(self, monkeypatch: Any) -> None:
+        import types
+
+        def throw(message: str, exc: type = _Boom) -> None:
+            raise exc(message)
+
+        logger = types.SimpleNamespace(info=lambda *args, **kwargs: None)
+        fake = types.SimpleNamespace(
+            ValidationError=ValueError,
+            PermissionError=PermissionError,
+            throw=throw,
+            logger=lambda name: logger,
+            db=types.SimpleNamespace(
+                set_single_value=self.set_single_value, commit=self.commit, delete=self.delete
+            ),
+        )
+        monkeypatch.setitem(sys.modules, "frappe", fake)
+        monkeypatch.setattr(sec, "insights_installed", lambda: True)
+        monkeypatch.setattr(
+            sec,
+            "read_snapshot",
+            lambda: _snap(tables=tuple(self.tables), allow_download=self.allow_download),
+        )
+
+
+def test_hub_order_the_action_log_listing_is_removed_after_download_is_committed(
+    monkeypatch: Any,
+) -> None:
+    site = _FakeSite(
+        [
+            sec.TableRow("caf7403814", "tabAI Action Log", False),
+            sec.TableRow("s2", "tabAI Session", False),
+            sec.TableRow("s3", "tabItem", False),
+        ]
+    )
+    site.install(monkeypatch)
+    sec.assert_compliant()  # does not raise
+    assert [row.name for row in site.tables] == ["s2", "s3"]
+    assert site.allow_download is False and site.committed_download is False
+    assert site.events == [
+        ("set", "Insights Settings", "allow_download", 0),
+        ("commit",),
+        ("delete", "Insights Table v3", ("caf7403814",)),
+        ("commit",),
+    ]
+
+
+def test_a_stored_action_log_copy_fails_closed_with_download_committed_off(
+    monkeypatch: Any,
+) -> None:
+    site = _FakeSite([sec.TableRow("caf7403814", "tabAI Action Log", True)])
+    site.install(monkeypatch)
+    try:
+        sec.assert_compliant()
+    except ValueError as error:
+        assert "Setting 2" in str(error) and "Setting 1" in str(error)
+    else:
+        raise AssertionError("a stored AI Action Log copy must fail the migrate")
+    assert [row.name for row in site.tables] == ["caf7403814"]
+    assert site.committed_download is False
+    assert all(event[0] != "delete" for event in site.events)
+
+
+def test_a_remediation_that_cannot_remove_the_listing_fails_closed(monkeypatch: Any) -> None:
+    site = _FakeSite([sec.TableRow("caf7403814", "tabAI Action Log", False)], delete_works=False)
+    site.install(monkeypatch)
+    try:
+        sec.assert_compliant()
+    except ValueError as error:
+        assert "Setting 2: Insights table caf7403814 reads AI Action Log" in str(error)
+    else:
+        raise AssertionError("a listing that could not be removed must fail the migrate")
+    assert site.committed_download is False
+
+
+def test_removable_action_log_tables_lists_only_unstored_action_log_rows() -> None:
+    snapshot = _snap(
+        tables=(
+            sec.TableRow("a", "tabAI Action Log", False),
+            sec.TableRow("b", "AI Action Log", False),
+            sec.TableRow("c", "tabAI Action Log", True),
+            sec.TableRow("d", "tabAI Session", False),
+        )
+    )
+    assert sec.removable_action_log_tables(snapshot) == ("a", "b")
+
+
+def test_a_document_write_of_an_action_log_table_row_is_refused(monkeypatch: Any) -> None:
+    import types
+
+    def throw(message: str, exc: type = _Boom) -> None:
+        raise exc(message)
+
+    monkeypatch.setitem(
+        sys.modules, "frappe", types.SimpleNamespace(PermissionError=PermissionError, throw=throw)
+    )
+    for table in ("tabAI Action Log", "AI Action Log"):
+        try:
+            sec.refuse_action_log_table(types.SimpleNamespace(table=table), "validate")
+        except PermissionError:
+            continue
+        raise AssertionError(table)
+    for other in ("tabItem", "tabAI Session", "", None):
+        sec.refuse_action_log_table(types.SimpleNamespace(table=other), "validate")

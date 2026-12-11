@@ -4,13 +4,27 @@ Council D3 (COUNCIL-STRATEGY-RECONCILED.md): the settings are enforced by tests 
 assertion. ``assert_compliant`` is that assertion. When Insights is installed and its stored content
 breaks a setting, the migrate fails, so a non-compliant site cannot be left running quietly.
 
+One breach is remediated before it is judged: an ``Insights Table v3`` row for ``tabAI Action Log`` that is not
+stored. Insights lists every site table on install and on every ``Insights Data Source v3`` save, so on a site
+where this app is already installed (the Hub) the row appears by itself, and a hook that only threw would make the
+migrate after ``install-app insights`` fail and roll ``allow_download`` back to 1 (final OMEN rehearsal F-1,
+2026-12-11). ``assert_compliant`` therefore (1) writes ``allow_download`` = 0 and COMMITS it, (2) deletes those
+rows and commits, (3) re-reads the site and throws on whatever is still non-compliant, a stored copy of the log
+and any query, chart or dashboard that names it included. ``purge_action_log_tables`` (an ``Insights Data Source
+v3`` ``on_update`` doc event) deletes the same rows the moment Insights re-lists the tables, and
+``refuse_action_log_table`` (an ``Insights Table v3`` ``validate`` doc event) refuses a document insert or save of
+such a row. Insights' own ``update_table_list`` writes with ``frappe.db.bulk_insert``, which fires no document
+event, so a row created by the Insights "Update Tables" call lives until the next data-source save or migrate.
+
 The rules are a pure function of a snapshot (``violations``), so they are unit-tested without a site.
 ``read_snapshot`` is the only Frappe-bound part. Frappe is imported lazily so this module loads
 without a bench.
 
 Settings (section 5.1):
 1. No stored (Data Store) copy of a protected table.
-2. AI Action Log is excluded from every Insights table, query, chart and dashboard.
+2. AI Action Log is excluded from every Insights table, query, chart and dashboard. A listed (not stored) table
+   row is deleted by the remediation above; a stored copy, or a query, chart or dashboard that names the log,
+   fails the migrate.
 3. No public dashboards or charts (visibility is Private or Roles only).
 4. ``run_as_owner`` is off on every chart.
 5. Native SQL, scripts and stored-procedure data sources are admin-only: a native or script query
@@ -266,15 +280,76 @@ def enforce_download_off() -> None:
 	frappe.db.set_single_value("Insights Settings", "allow_download", 0)
 
 
+def removable_action_log_tables(snapshot: Snapshot) -> tuple[str, ...]:
+	"""Names of the ``Insights Table v3`` rows that name AI Action Log and may simply be deleted: a listing only. A
+	stored row (a Data Store copy of the log) is never deleted here; it fails the migrate instead."""
+	return tuple(
+		row.name for row in snapshot.tables if _table_name(row.table) == AI_ACTION_LOG and not row.stored
+	)
+
+
+def delete_table_rows(names: list[str] | tuple[str, ...]) -> None:
+	"""Delete the given ``Insights Table v3`` rows (the listing only; the table itself is not touched)."""
+	import frappe
+
+	if not names:
+		return
+	frappe.db.delete(INSIGHTS_TABLE_DOCTYPE, {"name": ["in", list(names)]})
+	frappe.logger("ai_call_center").info(
+		"insights_security: removed %d %s row(s) that list %s",
+		len(names),
+		INSIGHTS_TABLE_DOCTYPE,
+		AI_ACTION_LOG,
+	)
+
+
+def purge_action_log_tables(doc: Any = None, method: str | None = None) -> None:
+	"""``Insights Data Source v3`` ``on_update`` doc event. Insights lists every table of the site database in its own
+	``on_update`` (``update_table_list``), including ``tabAI Action Log``; Frappe runs the doc events after the
+	controller method, in the same transaction, so the row is gone before ``sync_fixtures`` returns and before any
+	``after_migrate`` hook. Deletes only unstored listing rows; never raises on an empty result."""
+	import frappe
+
+	names = frappe.get_all(
+		INSIGHTS_TABLE_DOCTYPE,
+		filters={"table": ["in", [AI_ACTION_LOG, f"tab{AI_ACTION_LOG}"]], "stored": 0},
+		pluck="name",
+	)
+	delete_table_rows(tuple(names))
+
+
+def refuse_action_log_table(doc: Any, method: str | None = None) -> None:
+	"""``Insights Table v3`` ``validate`` doc event (insert and save): a document write of a row for AI Action Log is
+	refused. Setting 2: the log is excluded from every Insights table."""
+	import frappe
+
+	if _table_name(str(getattr(doc, "table", "") or "")) == AI_ACTION_LOG:
+		frappe.throw(
+			f"{AI_ACTION_LOG} is excluded from every Insights table (deploy/README.md section 5.1, setting 2).",
+			frappe.PermissionError,
+		)
+
+
 def assert_compliant() -> None:
-	"""``after_migrate`` entry point. Does nothing when Insights is not installed."""
+	"""``after_migrate`` entry point. Does nothing when Insights is not installed.
+
+	Order matters. ``allow_download`` is written and committed FIRST, so the throw below can never roll it back to
+	Insights' shipped 1. The unstored AI Action Log table rows are then deleted and committed, the site is read again,
+	and the migrate fails on whatever is still non-compliant, so a remediation that did nothing fails closed."""
 	import frappe
 
 	if not insights_installed():
 		return
 
 	enforce_download_off()
-	problems = violations(read_snapshot())
+	frappe.db.commit()  # durable before any later setting can fail the migrate
+	snapshot = read_snapshot()
+	removable = removable_action_log_tables(snapshot)
+	if removable:
+		delete_table_rows(removable)
+		frappe.db.commit()
+		snapshot = read_snapshot()
+	problems = violations(snapshot)
 	if problems:
 		frappe.throw(
 			"Insights breaks the required security settings (deploy/README.md section 5.1). Fix these before migrating:\n"
