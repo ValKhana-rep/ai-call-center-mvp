@@ -38,6 +38,7 @@ from unittest.mock import MagicMock, patch
 import frappe
 
 from ai_call_center import boundary, upstream_guard
+from ai_call_center.tests.auto02_support import ERROR_LOG_QUEUE, RaceErrorLogs
 from ai_call_center.tests.support import error_type, http
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 from ai_call_center.tests.test_setup_wizard_guard import ACCEPT
@@ -179,9 +180,39 @@ def our_refusal(response: Any) -> bool:
 
 
 class InsightsRowDocMethodTest(BoundaryTestCase):
+	def setUp(self) -> None:
+		super().setUp()
+		# A call that passes the gate (an administrator, a row reader on a Dashboard method, a method that is not gated) reaches
+		# Frappe, which answers HTTP 500 for an Insights DocType that the site does not have (CI does not install Insights).
+		# Frappe queues an Error Log snapshot of every 500 on Redis, and nothing flushes that queue at the end of a shard
+		# that has no flushing module, so the residue check counts it. Remove exactly the entries queued by this test's own
+		# request threads (by exact identity: never a predicate, never a flush), as ``test_sec02f_profile`` does.
+		self.error_logs = RaceErrorLogs()
+		self.addCleanup(self.error_logs.drop)  # runs after the capture below has ended
+		self.enterContext(self.error_logs.capture())
+
 	def call(self, user: Any, route: tuple[str, str, dict[str, Any]]) -> Any:
 		method, path, kwargs = route
-		return http(method, path, headers={**user.auth, **ACCEPT}, **kwargs)
+		return http(method, path, headers={**user.auth, **ACCEPT}, on_worker=self.error_logs.adopt, **kwargs)
+
+	def queued_error_logs(self) -> set[str]:
+		return {bytes(entry).decode() for entry in frappe.cache.lrange(ERROR_LOG_QUEUE, 0, -1)}
+
+	def test_the_error_logs_of_the_requests_that_reach_frappe_are_removed_by_exact_identity(self) -> None:
+		admin = self.residue.user("docerrlog", ["System Manager"])
+		bystander = json.dumps({"method": "insights row doc methods bystander", "error": "keep"})
+		frappe.cache.rpush(ERROR_LOG_QUEUE, bystander)
+		self.addCleanup(frappe.cache.lrem, frappe.cache.make_key(ERROR_LOG_QUEUE), 1, bystander)
+		with fake_permissions(admin.user):
+			for route in doc_method_routes(QUERY, "execute"):
+				self.assert_not_refused_by_the_gate(self.call(admin, route), route[:2])
+		# Whether or not the site has Insights, whatever these requests queued is dropped, and only that.
+		recorded = {record["raw"] for record in self.error_logs.records}
+		self.assertFalse(recorded - self.queued_error_logs(), "every recorded snapshot was queued")
+		self.error_logs.drop()
+		queued = self.queued_error_logs()
+		self.assertFalse(recorded & queued, "the requests' own snapshots are gone")
+		self.assertIn(bystander, queued, "an unrelated queue entry is untouched")
 
 	def assert_refused(self, response: Any, context: Any) -> None:
 		self.assertEqual(response.status, 403, (context, response.body))
