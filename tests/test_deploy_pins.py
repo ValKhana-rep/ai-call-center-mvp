@@ -48,10 +48,14 @@ def test_repository_pins_are_valid_and_match_containerfile_frontend() -> None:
     data = pins.load()
     pins.check_containerfile(data, CONTAINERFILE)
     names = [s["name"] for s in data["sources"]]
-    assert names == ["frappe", "erpnext", "crm", "telephony", "helpdesk"]
+    assert names == ["frappe", "erpnext", "crm", "telephony", "helpdesk", "insights"]
     assert pins.get_value(data, "sources.frappe.commit_sha") == (
         "314dec450f578db4f4cd1987b152563648b32010"
     )
+    assert pins.get_value(data, "sources.insights.commit_sha") == (
+        "5e46a016035d55d70739a6eb7f0cc97f8bee4341"
+    )
+    assert pins.get_value(data, "sources.insights.version") == "3.51.2"
     assert pins.get_value(data, "image.tag") == "ai-call-center-frappe:v16.65.0"
     assert pins.get_value(data, "bench.version") == "5.31.1"
     requirements = (REPO_ROOT / data["bench"]["requirements"]).read_text(encoding="utf-8")
@@ -140,6 +144,7 @@ def test_cli_versions_and_get(capsys: pytest.CaptureFixture[str]) -> None:
     assert pins.main(["versions"]) == 0
     versions = json.loads(capsys.readouterr().out)
     assert versions["frappe"] == "16.65.0"
+    assert versions["insights"] == "3.51.2"
     assert pins.main(["get", "frappe_docker.commit_sha"]) == 0
     assert capsys.readouterr().out.strip() == "61d35da827ebc04d01b64c9e78385597ccebc9d8"
     assert pins.main(["get", "sources.nope.commit_sha"]) == 1
@@ -167,3 +172,31 @@ def test_flow_package_is_hash_locked_and_asserted_in_build() -> None:
         .read_text(encoding="utf-8")
         .startswith("MIT License")
     )
+
+
+def test_insights_is_installed_after_its_frappe_floor_with_security_section() -> None:
+    # Insights' Desk embedding needs Frappe >= v16.60.0 (R3-INSIGHTS.md); the pin must meet it.
+    data = pins.load()
+    version = pins.get_value(data, "sources.frappe.version")
+    assert tuple(int(p) for p in version.split(".")) >= (16, 60, 0)
+
+    script = (REPO_ROOT / "deploy" / "create-site.sh").read_text(encoding="utf-8")
+    line = next(ln for ln in script.splitlines() if ln.startswith("APPS_IN_ORDER=("))
+    apps = line[len("APPS_IN_ORDER=(") : -1].split()
+    assert "insights" in apps
+    assert apps.index("insights") > apps.index("helpdesk")
+    assert apps[-1] == "ai_call_center"
+
+    readme = (REPO_ROOT / "deploy" / "README.md").read_text(encoding="utf-8")
+    assert "### 5.1 Insights security settings (required)" in readme
+    heading = "### 5.1 Insights security settings (required)"
+    section = readme.split(heading, 1)[1].split("\n## ", 1)[0]
+    required_terms = (
+        "stored = 1",
+        "AI Action Log",
+        "public dashboards",
+        "Run as owner",
+        "Insights Admin",
+    )
+    for required in required_terms:
+        assert required in section, required

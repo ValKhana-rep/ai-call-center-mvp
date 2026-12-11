@@ -60,6 +60,20 @@ X-11b addendum (assessment items A22, A12, A14):
   is their only gate): refused unless the caller holds Workspace Manager or System Manager (A12, A14). The native's own
   developer-mode check still runs after the role check.
 
+Insights controls (owner decisions 3 and 4, 2026-12-10; ``deploy/README.md`` §5.1; Insights 3.51.2 ``5e46a016``):
+
+* ``insights.api.view.get_dashboard_image`` and ``get_dashboard_preview`` draw or serve a dashboard as a JPEG and never
+  call Insights' ``can_export``, so ``Insights Settings.allow_download = 0`` (setting 6) does not cover them. Both are
+  refused unless the caller passes Insights' own ``insights.permissions.can_download`` (Administrator, an Insights admin-team
+  member and every System Manager keep access, per Insights 3.51.2 ``is_admin``; nobody else does while ``allow_download`` is 0), then run the native unchanged. Same HTTP
+  verbs as the natives (POST for the image, GET for the preview).
+* ``insights.api.ai.*`` (``search_content``, ``search_columns``, ``describe_query``, ``verify_workbook``) are whitelisted
+  to ``Insights User`` and no Insights screen calls them. They are refused for every caller, System Manager and
+  Administrator included: AI access comes only from the separately authorized Flow role (setting 7).
+* Insights is not imported here. The natives are named by dotted path and resolved by ``frappe.call`` when a caller
+  passes the check, so a site without a working Insights import still loads this module and the other guards.
+* The re-exports of these natives in Insights' own test modules are in ``reexports.py``.
+
 Each guard is a whitelisted wrapper (:func:`guard_native`) or a whitelisted controller subclass method. The wrapper
 holds the native function in a closure and calls it directly, so no module attribute of this module is a native
 function (the upload handler resolves names with ``frappe.get_attr``; see upload_guard).
@@ -120,6 +134,10 @@ ERPNEXT_CRM_SETTINGS_MODULE = "crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm
 CRM_INTEGRATIONS_API = "crm.integrations.api"
 FRAPPE_SIDEBAR = "frappe.desk.doctype.sidebar.sidebar"
 FRAPPE_DOCK = "frappe.desk.doctype.dock.dock"
+INSIGHTS_VIEW = "insights.api.view"
+INSIGHTS_AI_SEARCH = "insights.api.ai.search"
+INSIGHTS_AI_LINEAGE = "insights.api.ai.lineage"
+INSIGHTS_AI_VERIFY = "insights.api.ai.verify"
 
 
 def _holds(*roles: str) -> bool:
@@ -138,12 +156,13 @@ def refuse_unless_settings_manager() -> None:
 
 
 def guarded_call(
-	native: Callable[..., Any],
+	native: Callable[..., Any] | str,
 	check: Callable[..., None],
 	after: Callable[..., Any] | None = None,
 ) -> Callable[..., Any]:
 	"""The plain (not whitelisted) guard: ``check(**kwargs)`` first, then ``native`` with the same keyword arguments.
 	``native`` is held by the closure only. Tests build stand-in guards with it, so no probe is ever whitelisted.
+	``native`` may be a dotted path: ``frappe.call`` resolves it only after ``check`` passes (the Insights guards).
 	``after(result, **kwargs)``, when given, filters what the native returned (X-11b A22); it runs only after a native call."""
 
 	def wrapper(**kwargs: Any) -> Any:
@@ -156,19 +175,23 @@ def guarded_call(
 
 def guard_native(
 	name: str,
-	native: Callable[..., Any],
+	native: Callable[..., Any] | str,
 	check: Callable[..., None],
 	owner_module: str = OWNER,
 	after: Callable[..., Any] | None = None,
+	methods: list[str] | None = None,
 ) -> Callable[..., Any]:
 	"""Whitelist :func:`guarded_call` as ``owner_module.name``. The wrapper keeps the native function's HTTP verbs; it
-	takes keyword arguments only, as Frappe passes them."""
+	takes keyword arguments only, as Frappe passes them. A native named by dotted path is not imported here, so its
+	verbs cannot be read: pass ``methods`` (the native's own verbs, or ``None`` for Frappe's default)."""
 	wrapper = guarded_call(native, check, after)
 	wrapper.__name__ = wrapper.__qualname__ = name
 	wrapper.__module__ = owner_module
-	wrapper.__doc__ = native.__doc__
-	methods = frappe.allowed_http_methods_for_whitelisted_func.get(native)
-	return frappe.whitelist(methods=list(methods) if methods else None)(wrapper)
+	if not isinstance(native, str):
+		wrapper.__doc__ = native.__doc__
+		native_methods = frappe.allowed_http_methods_for_whitelisted_func.get(native)
+		methods = list(native_methods) if native_methods else None
+	return frappe.whitelist(methods=methods)(wrapper)
 
 
 # PR #26: Telephony's Twilio application list (zero-argument; also in upload_guard.UPLOAD_FILE_GUARDS).
@@ -272,6 +295,20 @@ def check_crm_contact_lookup(**_: Any) -> None:
 def check_workspace_manager(**_: Any) -> None:
 	if not _holds(WORKSPACE_MANAGER, SYSTEM_MANAGER):
 		_refuse("This method is available only to Workspace Manager and System Manager.")
+
+
+def check_insights_download(**_: Any) -> None:
+	"""Refuse unless Insights' own download rule lets the session user download. Insights is imported only here, when a
+	caller reaches the check."""
+	from insights.permissions import can_download
+
+	if not can_download():
+		_refuse("Downloading dashboard data as an image is not available to your account.")
+
+
+def check_insights_ai_off(**_: Any) -> None:
+	"""Refuse every caller: AI access comes only from the separately authorized Flow role (owner decision 4)."""
+	_refuse("The Insights AI endpoints are not enabled on this site.")
 
 
 def _can_read(doctype: str, name: str | None) -> bool:
@@ -500,6 +537,37 @@ dock_unmark_as_standard = guard_native(
 	"dock_unmark_as_standard", frappe_dock.unmark_as_standard, check_workspace_manager
 )
 
+# Insights (owner decisions 3 and 4). The natives are dotted paths, so Insights is not imported when this module loads;
+# `methods` repeats each native's own verbs (Insights 3.51.2: the image is POST, the preview GET, `verify_workbook` POST,
+# the other three AI endpoints take Frappe's default verbs).
+insights_dashboard_image = guard_native(
+	"insights_dashboard_image",
+	f"{INSIGHTS_VIEW}.get_dashboard_image",
+	check_insights_download,
+	methods=["POST"],
+)
+insights_dashboard_preview = guard_native(
+	"insights_dashboard_preview",
+	f"{INSIGHTS_VIEW}.get_dashboard_preview",
+	check_insights_download,
+	methods=["GET"],
+)
+insights_search_content = guard_native(
+	"insights_search_content", f"{INSIGHTS_AI_SEARCH}.search_content", check_insights_ai_off
+)
+insights_search_columns = guard_native(
+	"insights_search_columns", f"{INSIGHTS_AI_SEARCH}.search_columns", check_insights_ai_off
+)
+insights_describe_query = guard_native(
+	"insights_describe_query", f"{INSIGHTS_AI_LINEAGE}.describe_query", check_insights_ai_off
+)
+insights_verify_workbook = guard_native(
+	"insights_verify_workbook",
+	f"{INSIGHTS_AI_VERIFY}.verify_workbook",
+	check_insights_ai_off,
+	methods=["POST"],
+)
+
 prefill_quotation_items = guard_native(
 	"prefill_quotation_items",
 	crm_erpnext_crm_settings.prefill_quotation_items,
@@ -632,6 +700,13 @@ GUARDED_UPSTREAM_CALLS = {
 	f"{FRAPPE_SIDEBAR}.reset_app_sidebar": f"{OWNER}.reset_app_sidebar",
 	f"{FRAPPE_SIDEBAR}.unmark_as_standard": f"{OWNER}.sidebar_unmark_as_standard",
 	f"{FRAPPE_DOCK}.unmark_as_standard": f"{OWNER}.dock_unmark_as_standard",
+	# Insights (owner decisions 3 and 4). Each native takes a required argument (`dashboard`, `term`, `query`, `workbook`).
+	f"{INSIGHTS_VIEW}.get_dashboard_image": f"{OWNER}.insights_dashboard_image",
+	f"{INSIGHTS_VIEW}.get_dashboard_preview": f"{OWNER}.insights_dashboard_preview",
+	f"{INSIGHTS_AI_SEARCH}.search_content": f"{OWNER}.insights_search_content",
+	f"{INSIGHTS_AI_SEARCH}.search_columns": f"{OWNER}.insights_search_columns",
+	f"{INSIGHTS_AI_LINEAGE}.describe_query": f"{OWNER}.insights_describe_query",
+	f"{INSIGHTS_AI_VERIFY}.verify_workbook": f"{OWNER}.insights_verify_workbook",
 }
 
 # Upstream DocType -> controller class (hooks.py `override_doctype_class` lists exactly these).

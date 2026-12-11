@@ -50,6 +50,9 @@ after_migrate = [
 	"ai_call_center.automation_guard.flag_automation_rows",
 	# Council D2 pilot agent (flow_pilot.py): off unless the site enables it, the masking hook exists and an OpenRouter key is set.
 	"ai_call_center.flow_pilot.ensure_pilot_config",
+	# D3 (deploy/README.md 5.1): fails the migrate when Insights content breaks one of the five security settings.
+	# Insights is installed before this app (create-site.sh order), so its shipped-content imports have already run.
+	"ai_call_center.insights_security.assert_compliant",
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
@@ -160,6 +163,15 @@ override_whitelisted_methods = {
 		"ai_call_center.upstream_guard.sidebar_unmark_as_standard"
 	),
 	"frappe.desk.doctype.dock.dock.unmark_as_standard": "ai_call_center.upstream_guard.dock_unmark_as_standard",
+	# Insights (owner decisions 3 and 4; upstream_guard.GUARDED_UPSTREAM_CALLS): the dashboard image and preview need
+	# Insights' own `can_download`; the four `api/ai/*` endpoints are refused for every caller. The test modules that
+	# re-export these natives are listed in reexports.py.
+	"insights.api.view.get_dashboard_image": "ai_call_center.upstream_guard.insights_dashboard_image",
+	"insights.api.view.get_dashboard_preview": "ai_call_center.upstream_guard.insights_dashboard_preview",
+	"insights.api.ai.search.search_content": "ai_call_center.upstream_guard.insights_search_content",
+	"insights.api.ai.search.search_columns": "ai_call_center.upstream_guard.insights_search_columns",
+	"insights.api.ai.lineage.describe_query": "ai_call_center.upstream_guard.insights_describe_query",
+	"insights.api.ai.verify.verify_workbook": "ai_call_center.upstream_guard.insights_verify_workbook",
 	# Upload route guard (upload_guard, docs/12 §1.11): frappe.handler.upload_file resolves a form ``method`` without the
 	# override map, so the override sits on the dispatch of every name (legacy cmd, v1, v2, MCP call_method; the dotted
 	# aliases are frappe.handler.upload_file, frappe.api.v2.upload_file and helpdesk.extends.data_import.upload_file), and

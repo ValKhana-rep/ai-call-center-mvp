@@ -1033,7 +1033,7 @@ class UpstreamX11bLookupGuardTest(BoundaryTestCase):
 			fn = native_function(dotted)
 			native_to_wrapper[id(fn)] = (fn, wrapper)
 		installed_apps = set(frappe.get_installed_apps())
-		walk_apps = installed_apps & {"crm", "telephony", "helpdesk", "frappe", "erpnext"}
+		walk_apps = installed_apps & {"crm", "telephony", "helpdesk", "frappe", "erpnext", "insights"}
 
 		def _skip_module(mod_name: str) -> bool:
 			parts = mod_name.split(".")
