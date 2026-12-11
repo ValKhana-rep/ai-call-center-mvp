@@ -75,6 +75,13 @@ Insights row reads (owner ruling 2026-12-10 ~15:20 EST, Option C-M; ``INSIGHTS-O
   ``get_filter_column_range`` (row readers within the same windows). :func:`check_insights_doc_methods` closes them in
   ``boundary.refuse_query_doc_methods`` on every document-method route.
 
+Insights table listing (final OMEN rehearsal F-1, PR #71): ``insights.api.data_sources.update_data_source_tables`` (POST;
+the "Update Tables" button) lists every site table with ``frappe.db.bulk_insert``, which fires no document event, so
+``tabAI Action Log`` would come back as an ``Insights Table v3`` row that the next Desk-side read could queue a Data
+Store import of. :data:`insights_update_data_source_tables` runs the native unchanged (its own permission check
+included) and then ``insights_security.purge_action_log_tables``; a native that raises is not followed by the purge
+and Frappe rolls the request back.
+
 Insights controls (owner decisions 3 and 4, 2026-12-10; ``deploy/README.md`` §5.1; Insights 3.51.2 ``5e46a016``):
 
 * ``insights.api.view.get_dashboard_image`` and ``get_dashboard_preview`` draw or serve a dashboard as a JPEG and never
@@ -133,6 +140,7 @@ from telephony import api as telephony_api
 from telephony.twilio import api as telephony_twilio_api
 from telephony.utils import parse_phone_number as telephony_parse_phone_number
 
+from ai_call_center import insights_security
 from ai_call_center.setup_guard import ADMINISTRATOR, guard_method
 from ai_call_center.upstream_compat import optional_module
 
@@ -156,6 +164,7 @@ INSIGHTS_AI_SEARCH = "insights.api.ai.search"
 INSIGHTS_AI_LINEAGE = "insights.api.ai.lineage"
 INSIGHTS_AI_VERIFY = "insights.api.ai.verify"
 INSIGHTS_AUTHORING = "insights.api.authoring"
+INSIGHTS_DATA_SOURCES = "insights.api.data_sources"
 # Option C-M (owner ruling 2026-12-10): the row-reader role, the page cap for every reader, and the per-user budget of
 # a row reader who is not an administrator. Tests patch these module constants; the counters read them at each call.
 INSIGHTS_ROW_READ_ROLES = ("AI Operations Manager",)
@@ -763,6 +772,27 @@ insights_authoring_drill_rows_range = guard_native(
 	check_insights_authoring_rows,
 )
 
+
+def purge_action_log_after_update_tables(result: Any, **_: Any) -> Any:
+	"""``after`` of :data:`insights_update_data_source_tables`: Insights' "Update Tables" call has just listed every site
+	table with ``frappe.db.bulk_insert`` (no document event), so the unstored ``tabAI Action Log`` listing is deleted in
+	the same request, before the response. The native's own result is returned unchanged. ``insights_security`` is looked
+	up at call time (the tests patch the purge); it does not import Insights."""
+	insights_security.purge_action_log_tables()
+	return result
+
+
+# Final OMEN rehearsal F-1 (PR #71 review B-1): the one Insights entry point that lists the site tables outside a
+# data-source save. The native runs first and keeps its own permission check (so ``check_native_permission_only``), then
+# the AI Action Log listing is purged. Native verbs: POST (Insights 3.51.2 ``api/data_sources.py``).
+insights_update_data_source_tables = guard_native(
+	"insights_update_data_source_tables",
+	f"{INSIGHTS_DATA_SOURCES}.update_data_source_tables",
+	check_native_permission_only,
+	after=purge_action_log_after_update_tables,
+	methods=["POST"],
+)
+
 prefill_quotation_items = guard_native(
 	"prefill_quotation_items",
 	crm_erpnext_crm_settings.prefill_quotation_items,
@@ -917,6 +947,8 @@ GUARDED_UPSTREAM_CALLS = {
 	f"{INSIGHTS_AUTHORING}.get_drill_data": f"{OWNER}.insights_authoring_drill_data",
 	f"{INSIGHTS_AUTHORING}.get_drill_rows_values": f"{OWNER}.insights_authoring_drill_rows_values",
 	f"{INSIGHTS_AUTHORING}.get_drill_rows_range": f"{OWNER}.insights_authoring_drill_rows_range",
+	# F-1 (PR #71 review B-1): "Update Tables" re-lists the site tables with bulk_insert; the wrapper purges after it.
+	f"{INSIGHTS_DATA_SOURCES}.update_data_source_tables": f"{OWNER}.insights_update_data_source_tables",
 }
 
 # Upstream DocType -> controller class (hooks.py `override_doctype_class` lists exactly these).

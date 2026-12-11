@@ -189,6 +189,11 @@ override_whitelisted_methods = {
 	"insights.api.authoring.get_drill_data": "ai_call_center.upstream_guard.insights_authoring_drill_data",
 	"insights.api.authoring.get_drill_rows_values": "ai_call_center.upstream_guard.insights_authoring_drill_rows_values",
 	"insights.api.authoring.get_drill_rows_range": "ai_call_center.upstream_guard.insights_authoring_drill_rows_range",
+	# F-1 (PR #71 review B-1; upstream_guard.insights_update_data_source_tables): "Update Tables" re-lists the site tables
+	# with bulk_insert (no document event), so the wrapper runs the native, then purges the AI Action Log listing.
+	"insights.api.data_sources.update_data_source_tables": (
+		"ai_call_center.upstream_guard.insights_update_data_source_tables"
+	),
 	# Upload route guard (upload_guard, docs/12 §1.11): frappe.handler.upload_file resolves a form ``method`` without the
 	# override map, so the override sits on the dispatch of every name (legacy cmd, v1, v2, MCP call_method; the dotted
 	# aliases are frappe.handler.upload_file, frappe.api.v2.upload_file and helpdesk.extends.data_import.upload_file), and

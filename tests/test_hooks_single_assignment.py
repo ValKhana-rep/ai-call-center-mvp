@@ -263,3 +263,13 @@ def test_f_evt_appointment_list_and_blind_share_handlers_are_registered() -> Non
         names = _strings(hook_value)
         cleanup = "ai_call_center.booking_guard.apply_blind_share_cleanup"
         assert names.index(cleanup) > names.index("ai_call_center.nod_access.apply"), hook_name
+
+
+def test_the_insights_update_tables_call_is_overridden() -> None:
+    # PR #71 review B-1: "Update Tables" lists the site tables with bulk_insert (no document
+    # event). The wrapper runs the native, then purges the AI Action Log listing
+    # (upstream_guard.insights_update_data_source_tables).
+    methods = _mapping("override_whitelisted_methods")
+    assert _string(methods["insights.api.data_sources.update_data_source_tables"]) == (
+        "ai_call_center.upstream_guard.insights_update_data_source_tables"
+    )

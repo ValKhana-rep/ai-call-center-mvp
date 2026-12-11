@@ -12,9 +12,16 @@ migrate after ``install-app insights`` fail and roll ``allow_download`` back to 
 rows and commits, (3) re-reads the site and throws on whatever is still non-compliant, a stored copy of the log
 and any query, chart or dashboard that names it included. ``purge_action_log_tables`` (an ``Insights Data Source
 v3`` ``on_update`` doc event) deletes the same rows the moment Insights re-lists the tables, and
-``refuse_action_log_table`` (an ``Insights Table v3`` ``validate`` doc event) refuses a document insert or save of
-such a row. Insights' own ``update_table_list`` writes with ``frappe.db.bulk_insert``, which fires no document
-event, so a row created by the Insights "Update Tables" call lives until the next data-source save or migrate.
+``refuse_action_log_table`` (an ``Insights Table v3`` ``validate`` doc event) refuses a document INSERT of such a
+row. Insights' own ``update_table_list`` writes with ``frappe.db.bulk_insert``, which fires no document event, so
+``upstream_guard.insights_update_data_source_tables`` wraps Insights' "Update Tables" call
+(``insights.api.data_sources.update_data_source_tables``, the only entry point that reaches ``update_table_list``
+outside a data-source save) and runs ``purge_action_log_tables`` right after the native, in the same request. The
+refusal covers a NEW row only. Insights' own import ends with a save of the existing row that sets ``stored = 1``
+(``WarehouseTableImporter.update_insights_table``); refusing that save would leave a Data Store copy of the log
+whose row never says ``stored``, so no check would see it (PR #71 review B-1). ``violations`` also treats any
+``Insights Table Import Log`` entry for AI Action Log, of any status, as a breach of settings 1 and 2: a copy is
+caught whatever left it behind.
 
 The rules are a pure function of a snapshot (``violations``), so they are unit-tested without a site.
 ``read_snapshot`` is the only Frappe-bound part. Frappe is imported lazily so this module loads
@@ -23,8 +30,8 @@ without a bench.
 Settings (section 5.1):
 1. No stored (Data Store) copy of a protected table.
 2. AI Action Log is excluded from every Insights table, query, chart and dashboard. A listed (not stored) table
-   row is deleted by the remediation above; a stored copy, or a query, chart or dashboard that names the log,
-   fails the migrate.
+   row is deleted by the remediation above; a stored copy, an ``Insights Table Import Log`` entry for the log, or
+   a query, chart or dashboard that names the log, fails the migrate.
 3. No public dashboards or charts (visibility is Private or Roles only).
 4. ``run_as_owner`` is off on every chart.
 5. Native SQL, scripts and stored-procedure data sources are admin-only: a native or script query
@@ -68,6 +75,15 @@ class TableRow:
 
 
 @dataclass(frozen=True)
+class ImportLogRow:
+	"""One ``Insights Table Import Log`` entry: Insights' record of a Data Store import of ``table`` (any status)."""
+
+	name: str
+	table: str
+	status: str = ""
+
+
+@dataclass(frozen=True)
 class ChartRow:
 	name: str
 	visibility: str
@@ -104,6 +120,8 @@ class Snapshot:
 	allow_download: bool = False
 	# Setting 7: DocTypes on which an Insights role holds any permission (DocPerm or Custom DocPerm).
 	insights_grants: tuple[str, ...] = ()
+	# Settings 1 and 2: Data Store import logs. A log for AI Action Log means a copy was imported (PR #71 review B-1).
+	import_logs: tuple[ImportLogRow, ...] = ()
 
 
 def is_ai_access_role(role: str) -> bool:
@@ -140,6 +158,13 @@ def violations(snapshot: Snapshot) -> list[str]:
 			)
 		if _table_name(row.table) == AI_ACTION_LOG:
 			problems.append(f"Setting 2: Insights table {row.name} reads {AI_ACTION_LOG}")
+
+	for log in snapshot.import_logs:
+		if _table_name(log.table) == AI_ACTION_LOG:
+			problems.append(
+				f"Setting 1 and 2: Insights Table Import Log {log.name} ({log.status or 'no status'}) records a "
+				f"Data Store import of {AI_ACTION_LOG}; a copy may exist in the Data Store. Remove the copy and the log"
+			)
 
 	for query in snapshot.queries:
 		if _mentions_action_log(query.text):
@@ -210,6 +235,14 @@ def read_snapshot() -> Snapshot:
 		TableRow(cstr(r.name), cstr(r.table), bool(r.stored))
 		for r in rows("Insights Table v3", ["name", "table", "stored"])
 	)
+	import_logs = tuple(
+		ImportLogRow(cstr(r.name), cstr(r.table_name), cstr(r.status))
+		for r in frappe.get_all(
+			"Insights Table Import Log",
+			filters={"table_name": ["in", [AI_ACTION_LOG, f"tab{AI_ACTION_LOG}"]]},
+			fields=["name", "table_name", "status"],
+		)
+	)
 	charts = tuple(
 		ChartRow(cstr(r.name), cstr(r.visibility), bool(r.run_as_owner), cstr(r.config))
 		for r in rows("Insights Chart v3", ["name", "visibility", "run_as_owner", "config"])
@@ -264,6 +297,7 @@ def read_snapshot() -> Snapshot:
 		protected_tables=frozenset(AUDITED_DOCTYPES),
 		allow_download=allow_download,
 		insights_grants=grants,
+		import_logs=import_logs,
 	)
 
 
@@ -307,7 +341,9 @@ def purge_action_log_tables(doc: Any = None, method: str | None = None) -> None:
 	"""``Insights Data Source v3`` ``on_update`` doc event. Insights lists every table of the site database in its own
 	``on_update`` (``update_table_list``), including ``tabAI Action Log``; Frappe runs the doc events after the
 	controller method, in the same transaction, so the row is gone before ``sync_fixtures`` returns and before any
-	``after_migrate`` hook. Deletes only unstored listing rows; never raises on an empty result."""
+	``after_migrate`` hook. Also called by ``upstream_guard.insights_update_data_source_tables`` right after Insights'
+	"Update Tables" call. It deletes an unstored AI Action Log listing from any data source (an external source never
+	lists a site table, so nothing else is lost). Deletes only unstored listing rows; never raises on an empty result."""
 	import frappe
 
 	names = frappe.get_all(
@@ -319,11 +355,12 @@ def purge_action_log_tables(doc: Any = None, method: str | None = None) -> None:
 
 
 def refuse_action_log_table(doc: Any, method: str | None = None) -> None:
-	"""``Insights Table v3`` ``validate`` doc event (insert and save): a document write of a row for AI Action Log is
-	refused. Setting 2: the log is excluded from every Insights table."""
+	"""``Insights Table v3`` ``validate`` doc event: a NEW row for AI Action Log is refused. Setting 2: the log is
+	excluded from every Insights table. An existing row is never refused: Insights' own import saves it with
+	``stored = 1`` when a copy lands, and refusing that save would hide the copy from every check (PR #71 review B-1)."""
 	import frappe
 
-	if _table_name(str(getattr(doc, "table", "") or "")) == AI_ACTION_LOG:
+	if doc.is_new() and _table_name(str(getattr(doc, "table", "") or "")) == AI_ACTION_LOG:
 		frappe.throw(
 			f"{AI_ACTION_LOG} is excluded from every Insights table (deploy/README.md section 5.1, setting 2).",
 			frappe.PermissionError,

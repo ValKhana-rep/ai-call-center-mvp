@@ -368,12 +368,55 @@ class InsightsDocEventTests(FrappeTestCase):
 			sec.purge_action_log_tables()
 		self.assertEqual(site.events, [])
 
-	def test_a_document_write_of_an_action_log_table_row_is_refused(self):
+	def test_a_new_action_log_table_row_is_refused(self):
 		for table in ("tabAI Action Log", "AI Action Log"):
 			with self.subTest(table=table), self.assertRaises(frappe.PermissionError):
-				sec.refuse_action_log_table(SimpleNamespace(table=table), "validate")
+				sec.refuse_action_log_table(SimpleNamespace(table=table, is_new=lambda: True), "validate")
 
-	def test_a_document_write_of_any_other_table_row_is_allowed(self):
+	def test_a_save_of_an_existing_action_log_row_is_never_refused(self):
+		"""PR #71 review B-1: Insights' own import ends with a save of the existing row (``stored = 1``). Refusing it
+		would orphan a Data Store copy with no ``stored`` flag; the migrate must see the row and fail on settings 1 and 2."""
+		for table in ("tabAI Action Log", "AI Action Log"):
+			for stored in (0, 1):
+				with self.subTest(table=table, stored=stored):
+					doc = SimpleNamespace(table=table, stored=stored, is_new=lambda: False)
+					sec.refuse_action_log_table(doc, "validate")  # does not raise
+		problems = sec.violations(snap(tables=(sec.TableRow("caf7403814", "tabAI Action Log", True),)))
+		self.assertTrue(any(p.startswith("Setting 1:") for p in problems), problems)
+		self.assertTrue(any(p.startswith("Setting 2:") for p in problems), problems)
+
+	def test_a_new_row_for_any_other_table_is_allowed(self):
 		for table in ("tabItem", "tabAI Session", "tabHD Ticket", "", None):
 			with self.subTest(table=table):
-				sec.refuse_action_log_table(SimpleNamespace(table=table), "validate")  # does not raise
+				doc = SimpleNamespace(table=table, is_new=lambda: True)
+				sec.refuse_action_log_table(doc, "validate")  # does not raise
+
+
+class InsightsImportLogTests(FrappeTestCase):
+	"""PR #71 review B-1 (c): an ``Insights Table Import Log`` entry for AI Action Log, of any status, is a breach of
+	settings 1 and 2, so an orphaned Data Store copy is caught whatever left it behind."""
+
+	def test_an_import_log_for_the_action_log_is_a_violation_of_any_status(self):
+		for table in ("tabAI Action Log", "AI Action Log"):
+			for status in ("Failed", "Completed", "In Progress", ""):
+				with self.subTest(table=table, status=status):
+					problems = sec.violations(snap(import_logs=(sec.ImportLogRow("log1", table, status),)))
+					self.assertEqual(len(problems), 1, problems)
+					self.assertTrue(problems[0].startswith("Setting 1 and 2:"), problems)
+					self.assertIn("log1", problems[0])
+
+	def test_an_import_log_for_another_table_is_not_a_violation(self):
+		logs = (sec.ImportLogRow("a", "tabItem", "Completed"), sec.ImportLogRow("b", "tabAI Session", ""))
+		self.assertEqual(sec.violations(snap(import_logs=logs)), [])
+
+	def test_an_import_log_for_the_action_log_fails_the_migrate_even_with_no_table_row(self):
+		site = FakeInsightsSite(
+			installed=True,
+			allow_download=True,
+			tables=(sec.TableRow("s3", "tabItem", False),),
+			import_logs=(sec.ImportLogRow("log1", "tabAI Action Log", "Failed"),),
+		)
+		with site.patched(), self.assertRaises(frappe.ValidationError) as caught:
+			sec.assert_compliant()
+		self.assertIn("Setting 1 and 2: Insights Table Import Log log1", str(caught.exception))
+		self.assertFalse(site.committed_download)
