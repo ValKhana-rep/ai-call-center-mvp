@@ -26,6 +26,7 @@ from unittest.mock import patch
 import frappe
 
 from ai_call_center import hooks, upload_guard, upstream_guard
+from ai_call_center import insights_security as insights_security_module
 from ai_call_center.reexports import REEXPORTS
 from ai_call_center.tests.support import error_type, http
 from ai_call_center.tests.test_boundary import BoundaryTestCase
@@ -39,6 +40,7 @@ SEARCH_CONTENT = "insights.api.ai.search.search_content"
 SEARCH_COLUMNS = "insights.api.ai.search.search_columns"
 DESCRIBE_QUERY = "insights.api.ai.lineage.describe_query"
 VERIFY_WORKBOOK = "insights.api.ai.verify.verify_workbook"
+UPDATE_TABLES = "insights.api.data_sources.update_data_source_tables"
 
 # native -> (wrapper, the natives' own HTTP verbs as frappe.whitelist stores them, a request payload)
 DEFAULT_VERBS = ("GET", "POST", "PUT", "DELETE", "QUERY")
@@ -51,6 +53,10 @@ AI_GUARDS = {
 	SEARCH_COLUMNS: (f"{WRAPPERS}insights_search_columns", DEFAULT_VERBS, {"term": "x"}),
 	DESCRIBE_QUERY: (f"{WRAPPERS}insights_describe_query", DEFAULT_VERBS, {"query": "INS-QRY-1"}),
 	VERIFY_WORKBOOK: (f"{WRAPPERS}insights_verify_workbook", ("POST",), {"workbook": "INS-WB-1"}),
+}
+# F-1 (PR #71 review B-1): the "Update Tables" call, wrapped so the AI Action Log listing is purged right after it.
+TABLE_SYNC_GUARDS = {
+	UPDATE_TABLES: (f"{WRAPPERS}insights_update_data_source_tables", ("POST",), {"data_source": "INS-DS-1"}),
 }
 # Insights' own test modules re-export the natives; Frappe applies an override to the requested name only.
 ALIASES = {
@@ -111,6 +117,12 @@ class FakeInsights:
 			self.calls.append(("describe_query", {"query": query}))
 			return {"stub": "describe_query"}
 
+		def update_data_source_tables(data_source: str) -> dict[str, str]:
+			self.calls.append(("update_tables", {"data_source": data_source}))
+			if data_source == "INS-DS-FAIL":
+				raise frappe.ValidationError("the native failed")
+			return {"stub": "update_tables"}
+
 		def verify_workbook(workbook: str, filters: dict | None = None) -> dict[str, str]:
 			self.calls.append(("verify_workbook", {"workbook": workbook}))
 			return {"stub": "verify_workbook"}
@@ -122,6 +134,7 @@ class FakeInsights:
 			SEARCH_COLUMNS: search_columns,
 			DESCRIBE_QUERY: describe_query,
 			VERIFY_WORKBOOK: verify_workbook,
+			UPDATE_TABLES: update_data_source_tables,
 		}
 
 
@@ -160,7 +173,7 @@ class InsightsGuardTest(BoundaryTestCase):
 		self.assertEqual(error_type(response.body), "PermissionError", (label, response.body))
 
 	def test_hooks_wire_each_insights_guard_and_each_reexport_name(self) -> None:
-		guards = {**DOWNLOAD_GUARDS, **AI_GUARDS}
+		guards = {**DOWNLOAD_GUARDS, **AI_GUARDS, **TABLE_SYNC_GUARDS}
 		# The Option C-M row-read wrappers (``test_insights_row_read``) are also ``insights.*`` natives; they are wired and
 		# counted there, so this test accounts for every other Insights guard exactly.
 		registered = {
@@ -214,6 +227,30 @@ class InsightsGuardTest(BoundaryTestCase):
 				fake.calls, [("image", {"dashboard": "INS-DASH-1"}), ("preview", {"dashboard": "INS-DASH-1"})]
 			)
 			self.assertIn(allowed.user, fake.checked_for)
+
+	def test_update_tables_runs_the_native_then_purges_the_action_log_listing_on_every_route(self) -> None:
+		"""PR #71 review B-1 (a): the native lists the site tables with ``bulk_insert`` (no document event), so the purge
+		runs after it, in the same request, and the native's own result is returned unchanged. A native that raises is
+		not followed by the purge (Frappe rolls the request back)."""
+		caller = self.residue.user("insupd", [])
+		_wrapper, _verbs, payload = TABLE_SYNC_GUARDS[UPDATE_TABLES]
+		with fake_insights(caller.user) as fake:
+
+			def purge() -> None:
+				fake.calls.append(("purge", {}))
+
+			with patch.object(insights_security_module, "purge_action_log_tables", purge):
+				for method, path, kwargs in routes(UPDATE_TABLES, payload):
+					fake.calls.clear()
+					response = http(method, path, headers={**caller.auth, **ACCEPT}, **kwargs)
+					self.assertEqual(response.status, 200, (path, response.body))
+					self.assertEqual(returned(path, response), {"stub": "update_tables"}, path)
+					self.assertEqual(fake.calls, [("update_tables", payload), ("purge", {})], path)
+				for method, path, kwargs in routes(UPDATE_TABLES, {"data_source": "INS-DS-FAIL"}):
+					fake.calls.clear()
+					response = http(method, path, headers={**caller.auth, **ACCEPT}, **kwargs)
+					self.assertNotEqual(response.status, 200, (path, response.body))
+					self.assertEqual(fake.calls, [("update_tables", {"data_source": "INS-DS-FAIL"})], path)
 
 	def test_insights_ai_endpoints_refuse_every_caller_and_run_no_native(self) -> None:
 		ordinary = self.residue.user("insaiord", [])

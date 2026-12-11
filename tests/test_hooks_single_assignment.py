@@ -119,6 +119,23 @@ def test_event_hooks_are_registered_in_doc_events() -> None:
     assert "ai_call_center.profile.on_contact_update" in handlers[("Contact", "on_update")]
 
 
+def test_the_insights_action_log_listing_doc_events_are_registered() -> None:
+    # Final OMEN rehearsal F-1: Insights lists tabAI Action Log on every data-source save.
+    # The doc event deletes the listing right after Insights' own on_update; the validate
+    # event refuses a document write of such a row.
+    (value,) = _assignments()["doc_events"]
+    assert isinstance(value, ast.Dict)
+    handlers = _handlers(value)
+    assert handlers[("Insights Data Source v3", "on_update")] == [
+        "ai_call_center.insights_security.purge_action_log_tables"
+    ]
+    assert handlers[("Insights Table v3", "validate")] == [
+        "ai_call_center.insights_security.refuse_action_log_table"
+    ]
+    (after_migrate,) = _assignments()["after_migrate"]
+    assert "ai_call_center.insights_security.assert_compliant" in _strings(after_migrate)
+
+
 def test_doc_event_handlers_of_the_booking_guards_are_registered() -> None:
     events = _mapping("doc_events")
     assert {"Event", "Email Queue"} <= set(events)
@@ -246,3 +263,13 @@ def test_f_evt_appointment_list_and_blind_share_handlers_are_registered() -> Non
         names = _strings(hook_value)
         cleanup = "ai_call_center.booking_guard.apply_blind_share_cleanup"
         assert names.index(cleanup) > names.index("ai_call_center.nod_access.apply"), hook_name
+
+
+def test_the_insights_update_tables_call_is_overridden() -> None:
+    # PR #71 review B-1: "Update Tables" lists the site tables with bulk_insert (no document
+    # event). The wrapper runs the native, then purges the AI Action Log listing
+    # (upstream_guard.insights_update_data_source_tables).
+    methods = _mapping("override_whitelisted_methods")
+    assert _string(methods["insights.api.data_sources.update_data_source_tables"]) == (
+        "ai_call_center.upstream_guard.insights_update_data_source_tables"
+    )

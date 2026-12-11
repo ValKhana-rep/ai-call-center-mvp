@@ -1,7 +1,7 @@
 {
   "version": 1,
   "shards": 6,
-  "source": "measured per-module mean (of 8 observations: 4 green main runs x 2 passes) from CI runs 48646110211 (5fb675c2), 48630870073 (27ba52a8), 48624752396 (ca6ac620), 48618540678 (0e11db05), frappe-tests shards on hosted runners, dated 2026-12-10; source log analysis in E:acc-work\frappe-upgradeCI-MODULE-TIMINGS.md; every module on main has a measurement; test counts are the number of test methods in each module (test_kb_tkt2_guard 30 and test_nod_mcp_allowlist 65 corrected 2026-12-10 from 16 and 64); ai_call_center.tests.test_flow_masking (I10 Flow masking, 31 tests, 2026-12-10, from main #55) has an estimated, not profiled, duration until the next profile run. Layer #56: ai_call_center.tests.test_ai_principal_guard (AI principal desk-role guard, 21 tests, 2026-12-10) is measured: mean of 29 s and 28 s from PR #56 CI run 48641519537 (2 passes). Layer #57: ai_call_center.tests.test_insights_guard (3 tests, 6 s) and ai_call_center.tests.test_insights_security (15 tests, 2 s) are measured: means of 2 passes from PR #57 CI run 48617887312. Layer #66: ai_call_center.tests.test_insights_row_read (6 tests, 8 s) is measured (one pass, PR #66 CI run 48656167702); ai_call_center.tests.test_insights_row_doc_methods (10 tests, 15 s) is estimated, not profiled, until the next profile run. PR #69 (Flow parity, branch feat/flow-parity-int): six Flow modules added (test_flow_ticket_context, test_flow_transport_boundary, test_flow_transport_gate, test_flow_turn_exposure, test_flow_turn_guard, test_sec42_nod_mcp_execute), priced as on the PR head and not yet CI-measured; test_flow_guard (207 tests, fix round) and test_prompt_injection_deterministic (19 tests, fix round) priced at the #69 values; test_flow_masking keeps main 25.0 s (main estimate).",
+  "source": "measured per-module mean (of 8 observations: 4 green main runs x 2 passes) from CI runs 48646110211 (5fb675c2), 48630870073 (27ba52a8), 48624752396 (ca6ac620), 48618540678 (0e11db05), frappe-tests shards on hosted runners, dated 2026-12-10; source log analysis in E:acc-work\frappe-upgradeCI-MODULE-TIMINGS.md; every module on main has a measurement; test counts are the number of test methods in each module (test_kb_tkt2_guard 30 and test_nod_mcp_allowlist 65 corrected 2026-12-10 from 16 and 64); ai_call_center.tests.test_flow_masking (I10 Flow masking, 31 tests, 2026-12-10, from main #55) has an estimated, not profiled, duration until the next profile run. Layer #56: ai_call_center.tests.test_ai_principal_guard (AI principal desk-role guard, 21 tests, 2026-12-10) is measured: mean of 29 s and 28 s from PR #56 CI run 48641519537 (2 passes). Layer #57: ai_call_center.tests.test_insights_guard (3 tests, 6 s) and ai_call_center.tests.test_insights_security (15 tests, 2 s) are measured: means of 2 passes from PR #57 CI run 48617887312. Layer #66: ai_call_center.tests.test_insights_row_read (6 tests, 8 s) is measured (one pass, PR #66 CI run 48656167702); ai_call_center.tests.test_insights_row_doc_methods (10 tests, 15 s) is estimated, not profiled, until the next profile run. PR #69 (Flow parity, branch feat/flow-parity-int): six Flow modules added (test_flow_ticket_context, test_flow_transport_boundary, test_flow_transport_gate, test_flow_turn_exposure, test_flow_turn_guard, test_sec42_nod_mcp_execute), priced as on the PR head and not yet CI-measured; test_flow_guard (207 tests, fix round) and test_prompt_injection_deterministic (19 tests, fix round) priced at the #69 values; test_flow_masking keeps main 25.0 s (main estimate). Fix fix/insights-protected-table-sync (final OMEN rehearsal F-1): ai_call_center.tests.test_insights_security grows from 15 to 31 tests (16 added: Hub-order remediation, fail-closed cases, doc events, new-row-only refusal, import-log detection) and ai_call_center.tests.test_insights_guard from 3 to 4 tests (the Update Tables wrapper, review round 1); both keep their measured or estimated seconds and are not re-profiled until the next profile run.",
   "modules": {
     "ai_call_center.tests.test_ai_principal_guard": {
       "tests": 21,
@@ -144,7 +144,7 @@
       "seconds": 32
     },
     "ai_call_center.tests.test_insights_guard": {
-      "tests": 3,
+      "tests": 4,
       "seconds": 6
     },
     "ai_call_center.tests.test_insights_row_doc_methods": {
@@ -156,8 +156,8 @@
       "seconds": 8
     },
     "ai_call_center.tests.test_insights_security": {
-      "tests": 15,
-      "seconds": 2
+      "tests": 31,
+      "seconds": 3
     },
     "ai_call_center.tests.test_journal": {
       "tests": 18,
