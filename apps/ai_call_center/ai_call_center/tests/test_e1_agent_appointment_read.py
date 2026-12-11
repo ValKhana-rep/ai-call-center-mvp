@@ -105,7 +105,9 @@ class TestAgentAppointmentRead(BookingToolsTestCase):
 		super().setUp()
 		self.addCleanup(frappe.set_user, "Administrator")
 		self.agent = self.residue.user("e1-agent", [AGENT])
-		self.ai_with_agent = self.residue.user("e1-aiagent", [AGENT, boundary.AI_RECEPTIONIST])
+		self.ai_with_agent = self.residue.user(
+			"e1-aiagent", [AGENT, boundary.AI_RECEPTIONIST], ai_with_desk_role=True
+		)
 		self.agent_employee = self.residue.user("e1-agemp", [AGENT])  # Agent plus owner-scoped staff rights
 		self.grant_employee_role(self.agent_employee.user)
 		self.supervisor = self.residue.user("e1-sup", [SUPERVISOR_ROLE])  # Nod-only

@@ -50,6 +50,9 @@ after_migrate = [
 	"ai_call_center.automation_guard.flag_automation_rows",
 	# Council D2 pilot agent (flow_pilot.py): off unless the site enables it, the masking hook exists and an OpenRouter key is set.
 	"ai_call_center.flow_pilot.ensure_pilot_config",
+	# D3 (deploy/README.md 5.1): fails the migrate when Insights content breaks one of the five security settings.
+	# Insights is installed before this app (create-site.sh order), so its shipped-content imports have already run.
+	"ai_call_center.insights_security.assert_compliant",
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
@@ -160,6 +163,31 @@ override_whitelisted_methods = {
 		"ai_call_center.upstream_guard.sidebar_unmark_as_standard"
 	),
 	"frappe.desk.doctype.dock.dock.unmark_as_standard": "ai_call_center.upstream_guard.dock_unmark_as_standard",
+	# Insights (owner decisions 3 and 4; upstream_guard.GUARDED_UPSTREAM_CALLS): the dashboard image and preview need
+	# Insights' own `can_download`; the four `api/ai/*` endpoints are refused for every caller. The test modules that
+	# re-export these natives are listed in reexports.py.
+	"insights.api.view.get_dashboard_image": "ai_call_center.upstream_guard.insights_dashboard_image",
+	"insights.api.view.get_dashboard_preview": "ai_call_center.upstream_guard.insights_dashboard_preview",
+	"insights.api.ai.search.search_content": "ai_call_center.upstream_guard.insights_search_content",
+	"insights.api.ai.search.search_columns": "ai_call_center.upstream_guard.insights_search_columns",
+	"insights.api.ai.lineage.describe_query": "ai_call_center.upstream_guard.insights_describe_query",
+	"insights.api.ai.verify.verify_workbook": "ai_call_center.upstream_guard.insights_verify_workbook",
+	# Option C-M row reads (owner ruling 2026-12-10; upstream_guard.INSIGHTS_ROW_READ_ROLES, INSIGHTS_MAX_PAGE and the
+	# per-user counters). Each row-level native is wrapped; the Builder's authoring twins are administrator-only.
+	"insights.api.view.get_chart_data": "ai_call_center.upstream_guard.insights_chart_data",
+	"insights.api.view.get_chart_count": "ai_call_center.upstream_guard.insights_chart_count",
+	"insights.api.view.get_drill_data": "ai_call_center.upstream_guard.insights_drill_data",
+	"insights.api.view.get_drill_rows_values": "ai_call_center.upstream_guard.insights_drill_rows_values",
+	"insights.api.view.get_drill_rows_range": "ai_call_center.upstream_guard.insights_drill_rows_range",
+	"insights.api.view.get_filter_values": "ai_call_center.upstream_guard.insights_filter_values",
+	"insights.api.view.get_filter_range": "ai_call_center.upstream_guard.insights_filter_range",
+	"insights.api.view.get_card_values": "ai_call_center.upstream_guard.insights_card_values",
+	"insights.api.view.get_card_range": "ai_call_center.upstream_guard.insights_card_range",
+	"insights.api.authoring.get_chart_data": "ai_call_center.upstream_guard.insights_authoring_chart_data",
+	"insights.api.authoring.get_chart_count": "ai_call_center.upstream_guard.insights_authoring_chart_count",
+	"insights.api.authoring.get_drill_data": "ai_call_center.upstream_guard.insights_authoring_drill_data",
+	"insights.api.authoring.get_drill_rows_values": "ai_call_center.upstream_guard.insights_authoring_drill_rows_values",
+	"insights.api.authoring.get_drill_rows_range": "ai_call_center.upstream_guard.insights_authoring_drill_rows_range",
 	# Upload route guard (upload_guard, docs/12 §1.11): frappe.handler.upload_file resolves a form ``method`` without the
 	# override map, so the override sits on the dispatch of every name (legacy cmd, v1, v2, MCP call_method; the dotted
 	# aliases are frappe.handler.upload_file, frappe.api.v2.upload_file and helpdesk.extends.data_import.upload_file), and
@@ -374,6 +402,8 @@ doc_events = {
 	},
 	"Flow Knowledge Settings": {"before_validate": "ai_call_center.flow_guard.refuse_flow_embedding_model"},
 	"User": {
+		# Write-time guard (security): refuse, never edit, a save that gives an AI principal a staff or manager role.
+		"validate": "ai_call_center.ai_principal_guard.refuse_staff_role_on_ai_principal",
 		# F-EVT (S2): a role change that makes the user booking-blind purges its booking-record shares (never raises).
 		"on_update": [
 			"ai_call_center.staff_sessions.on_user_change",
@@ -382,6 +412,11 @@ doc_events = {
 		"on_trash": "ai_call_center.staff_sessions.on_user_change",
 	},
 	"Has Role": {
+		# Write-time guard (security): a role row written directly (REST insert or update of a ``Has Role`` row) skips
+		# ``User.validate``, so the same refusal runs on the row (ai_principal_guard). A save through the user does not
+		# run child hooks, so the user hook above and this one never both run for one change.
+		"before_insert": "ai_call_center.ai_principal_guard.refuse_staff_role_on_ai_principal_row",
+		"validate": "ai_call_center.ai_principal_guard.refuse_staff_role_on_ai_principal_row",
 		"after_insert": [
 			"ai_call_center.staff_sessions.on_has_role_change",
 			"ai_call_center.booking_guard.on_booking_blind_role_change",

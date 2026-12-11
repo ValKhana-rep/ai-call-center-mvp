@@ -656,11 +656,11 @@ class TestRequestGrantRefusals(HandoffTestCase):
 			self.staff(manager, {"ticket_id": ticket}), 403, "forbidden", "role_missing", manager.user
 		)
 		# Agent role plus an AI principal role, or plus the trusted-runtime role: refused in the method.
-		dual_ai = self.residue.user("dualai", ["Agent", AI_RECEPTIONIST])
+		dual_ai = self.residue.user("dualai", ["Agent", AI_RECEPTIONIST], ai_with_desk_role=True)
 		self.refused(
 			self.staff(dual_ai, {"ticket_id": ticket}), 403, "forbidden", "staff_not_authorized", dual_ai.user
 		)
-		dual_rt = self.residue.user("dualrt", ["Agent", TRUSTED_ROLE])
+		dual_rt = self.residue.user("dualrt", ["Agent", TRUSTED_ROLE], ai_with_desk_role=True)
 		self.refused(
 			self.staff(dual_rt, {"ticket_id": ticket}), 403, "forbidden", "staff_not_authorized", dual_rt.user
 		)
@@ -717,7 +717,7 @@ class TestRequestGrantRefusals(HandoffTestCase):
 	def test_an_agent_who_also_holds_the_ai_automation_role_is_refused_a_grant(self) -> None:
 		session = self.new_session()
 		ticket = self.escalate(session)
-		dual = self.residue.user("dualauto", ["Agent", AI_AUTOMATION])
+		dual = self.residue.user("dualauto", ["Agent", AI_AUTOMATION], ai_with_desk_role=True)
 		self.refused(
 			self.staff(dual, {"ticket_id": ticket}), 403, "forbidden", "staff_not_authorized", dual.user
 		)

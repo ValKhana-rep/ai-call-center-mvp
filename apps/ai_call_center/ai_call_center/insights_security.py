@@ -1,0 +1,283 @@
+"""The five Insights security settings of deploy/README.md section 5.1, checked on every migrate.
+
+Council D3 (COUNCIL-STRATEGY-RECONCILED.md): the settings are enforced by tests or an ``after_migrate``
+assertion. ``assert_compliant`` is that assertion. When Insights is installed and its stored content
+breaks a setting, the migrate fails, so a non-compliant site cannot be left running quietly.
+
+The rules are a pure function of a snapshot (``violations``), so they are unit-tested without a site.
+``read_snapshot`` is the only Frappe-bound part. Frappe is imported lazily so this module loads
+without a bench.
+
+Settings (section 5.1):
+1. No stored (Data Store) copy of a protected table.
+2. AI Action Log is excluded from every Insights table, query, chart and dashboard.
+3. No public dashboards or charts (visibility is Private or Roles only).
+4. ``run_as_owner`` is off on every chart.
+5. Native SQL, scripts and stored-procedure data sources are admin-only: a native or script query
+   has an Insights Admin owner, and at most two named Insights Admins exist (Administrator aside).
+6. Data download is off (owner decision 3, 2026-12-10): ``Insights Settings.allow_download`` is 0.
+   Insights 3.51.2 reads it in ``permissions.can_download`` for every user. ``assert_compliant`` sets it to 0
+   on each migrate, so only users that Insights treats as admins (``is_admin``) can download.
+7. No AI-assistant or Flow access through Insights (owner decision 4, 2026-12-10): no Insights role is an
+   AI or Flow access role, and no Insights role holds any permission on an AI, protected or native protected
+   DocType. AI access comes only from the separately authorized Flow role (ACC Flow Pilot, PR #48 and #52).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+INSIGHTS_TABLE_DOCTYPE = "Insights Table v3"
+ROLE_ADMIN = "Insights Admin"
+ADMIN_OWNER = "Administrator"
+MAX_NAMED_ADMINS = 2
+AI_ACTION_LOG = "AI Action Log"
+PUBLIC_VISIBILITY = frozenset({"Public", "Everyone"})
+INSIGHTS_ROLES = ("Insights User", "Insights Admin")
+
+# Protected tables: the ACC protected and audited DocTypes (boundary.AUDITED_DOCTYPES), plus the
+# native tables that hold call, appointment, ticket and contact data. Any "AI " table is protected too.
+NATIVE_PROTECTED_TABLES = frozenset({"TP Call Log", "HD Ticket", "Appointment", "Contact"})
+
+# Roles that open AI-assistant or Flow access. Owner decision 4 (2026-12-10): an Insights role never
+# grants them. AI access comes only from the separately authorized Flow role.
+AI_ACCESS_ROLES = frozenset({"ACC Flow Pilot", "Flow User"})
+AI_ROLE_PREFIXES = ("AI ", "Flow ")
+
+
+@dataclass(frozen=True)
+class TableRow:
+	name: str
+	table: str
+	stored: bool
+
+
+@dataclass(frozen=True)
+class ChartRow:
+	name: str
+	visibility: str
+	run_as_owner: bool
+	text: str = ""
+
+
+@dataclass(frozen=True)
+class DashboardRow:
+	name: str
+	visibility: str
+	text: str = ""
+
+
+@dataclass(frozen=True)
+class QueryRow:
+	name: str
+	owner: str
+	is_native_query: bool
+	is_script_query: bool
+	text: str = ""
+
+
+@dataclass(frozen=True)
+class Snapshot:
+	tables: tuple[TableRow, ...] = ()
+	charts: tuple[ChartRow, ...] = ()
+	dashboards: tuple[DashboardRow, ...] = ()
+	queries: tuple[QueryRow, ...] = ()
+	admins: tuple[str, ...] = ()
+	stored_procedure_sources: tuple[str, ...] = ()
+	protected_tables: frozenset[str] = field(default_factory=frozenset)
+	# Setting 6: the site's ``Insights Settings.allow_download``. False is the compliant value.
+	allow_download: bool = False
+	# Setting 7: DocTypes on which an Insights role holds any permission (DocPerm or Custom DocPerm).
+	insights_grants: tuple[str, ...] = ()
+
+
+def is_ai_access_role(role: str) -> bool:
+	"""Whether ``role`` opens AI-assistant or Flow access. An Insights role must never be one."""
+	return role in AI_ACCESS_ROLES or role.startswith(AI_ROLE_PREFIXES) or "MCP" in role.upper()
+
+
+def _table_name(table: str) -> str:
+	"""``tabAI Session`` and ``AI Session`` name the same DocType."""
+	if table.startswith("tab") and len(table) > 3 and table[3].isupper():
+		return table[3:]
+	return table
+
+
+def _is_protected(table: str, protected: frozenset[str]) -> bool:
+	name = _table_name(table)
+	return name in protected or name in NATIVE_PROTECTED_TABLES or name.startswith("AI ") or not name
+
+
+def _mentions_action_log(text: str) -> bool:
+	lowered = text.lower()
+	return AI_ACTION_LOG.lower() in lowered or "ai_action_log" in lowered
+
+
+def violations(snapshot: Snapshot) -> list[str]:
+	"""Every breach of the five settings in ``snapshot``. Empty means compliant."""
+	problems: list[str] = []
+	protected = snapshot.protected_tables
+
+	for row in snapshot.tables:
+		if row.stored and _is_protected(row.table, protected):
+			problems.append(
+				f"Setting 1: Insights table {row.name} stores {row.table} (stored = 1); Data Store copies ignore Desk permissions"
+			)
+		if _table_name(row.table) == AI_ACTION_LOG:
+			problems.append(f"Setting 2: Insights table {row.name} reads {AI_ACTION_LOG}")
+
+	for query in snapshot.queries:
+		if _mentions_action_log(query.text):
+			problems.append(f"Setting 2: Insights query {query.name} refers to {AI_ACTION_LOG}")
+
+	for chart in snapshot.charts:
+		if _mentions_action_log(chart.text):
+			problems.append(f"Setting 2: Insights chart {chart.name} refers to {AI_ACTION_LOG}")
+		if chart.visibility in PUBLIC_VISIBILITY:
+			problems.append(f"Setting 3: Insights chart {chart.name} is {chart.visibility}")
+		if chart.run_as_owner:
+			problems.append(f"Setting 4: Insights chart {chart.name} has Run as owner on")
+
+	for dashboard in snapshot.dashboards:
+		if _mentions_action_log(dashboard.text):
+			problems.append(f"Setting 2: Insights dashboard {dashboard.name} refers to {AI_ACTION_LOG}")
+		if dashboard.visibility in PUBLIC_VISIBILITY:
+			problems.append(f"Setting 3: Insights dashboard {dashboard.name} is {dashboard.visibility}")
+
+	allowed_owners = set(snapshot.admins) | {ADMIN_OWNER}
+	for query in snapshot.queries:
+		if (query.is_native_query or query.is_script_query) and query.owner not in allowed_owners:
+			problems.append(
+				f"Setting 5: {'native SQL' if query.is_native_query else 'script'} query {query.name} "
+				f"is owned by {query.owner}, who is not an Insights Admin"
+			)
+
+	for source in snapshot.stored_procedure_sources:
+		problems.append(f"Setting 5: data source {source} allows stored-procedure execution")
+
+	named = [admin for admin in snapshot.admins if admin not in (ADMIN_OWNER, "Guest")]
+	if len(named) > MAX_NAMED_ADMINS:
+		problems.append(
+			f"Setting 5: {len(named)} named Insights Admins; at most {MAX_NAMED_ADMINS} are allowed"
+		)
+
+	if snapshot.allow_download:
+		problems.append(
+			"Setting 6: Insights Settings.allow_download is on; ordinary Insights users can download rows "
+			"(Insights 3.51.2 permissions.can_download). Turn it off"
+		)
+
+	for role in INSIGHTS_ROLES:
+		if is_ai_access_role(role):
+			problems.append(
+				f"Setting 7: {role} is an AI or Flow access role; an Insights role must not grant AI access"
+			)
+	for doctype in sorted(set(snapshot.insights_grants)):
+		if _is_protected(doctype, protected):
+			problems.append(
+				f"Setting 7: an Insights role holds a permission on {doctype}; Insights roles reach no AI or protected DocType"
+			)
+
+	return problems
+
+
+def read_snapshot() -> Snapshot:
+	"""The live Insights content of this site. Frappe permissions are not applied (``get_all``)."""
+	import frappe
+	from frappe.utils import cstr
+
+	from ai_call_center.boundary import AUDITED_DOCTYPES
+
+	def rows(doctype: str, fields: list[str]) -> list[dict[str, Any]]:
+		return frappe.get_all(doctype, fields=fields)
+
+	tables = tuple(
+		TableRow(cstr(r.name), cstr(r.table), bool(r.stored))
+		for r in rows("Insights Table v3", ["name", "table", "stored"])
+	)
+	charts = tuple(
+		ChartRow(cstr(r.name), cstr(r.visibility), bool(r.run_as_owner), cstr(r.config))
+		for r in rows("Insights Chart v3", ["name", "visibility", "run_as_owner", "config"])
+	)
+	dashboards = tuple(
+		DashboardRow(cstr(r.name), cstr(r.visibility), cstr(r.items))
+		for r in rows("Insights Dashboard v3", ["name", "visibility", "items"])
+	)
+	queries = tuple(
+		QueryRow(
+			cstr(r.name),
+			cstr(r.owner),
+			bool(r.is_native_query),
+			bool(r.is_script_query),
+			cstr(r.operations),
+		)
+		for r in rows(
+			"Insights Query v3", ["name", "owner", "is_native_query", "is_script_query", "operations"]
+		)
+	)
+	admins = tuple(
+		sorted(
+			set(
+				frappe.get_all("Has Role", filters={"role": ROLE_ADMIN, "parenttype": "User"}, pluck="parent")
+			)
+		)
+	)
+	sources = tuple(
+		cstr(r.name)
+		for r in rows("Insights Data Source v3", ["name", "enable_stored_procedure_execution"])
+		if r.enable_stored_procedure_execution
+	)
+	allow_download = bool(frappe.db.get_single_value("Insights Settings", "allow_download"))
+	grant_params = (tuple(INSIGHTS_ROLES),)
+	grants = tuple(
+		sorted(
+			set(frappe.db.sql_list("select distinct parent from `tabDocPerm` where role in %s", grant_params))
+			| set(
+				frappe.db.sql_list(
+					"select distinct parent from `tabCustom DocPerm` where role in %s", grant_params
+				)
+			)
+		)
+	)
+	return Snapshot(
+		tables=tables,
+		charts=charts,
+		dashboards=dashboards,
+		queries=queries,
+		admins=admins,
+		stored_procedure_sources=sources,
+		protected_tables=frozenset(AUDITED_DOCTYPES),
+		allow_download=allow_download,
+		insights_grants=grants,
+	)
+
+
+def insights_installed() -> bool:
+	import frappe
+
+	return bool(frappe.db.exists("DocType", INSIGHTS_TABLE_DOCTYPE))
+
+
+def enforce_download_off() -> None:
+	"""Setting 6: write ``allow_download`` = 0 (owner decision 3). Insights Admin does not bypass it; is_admin users do."""
+	import frappe
+
+	frappe.db.set_single_value("Insights Settings", "allow_download", 0)
+
+
+def assert_compliant() -> None:
+	"""``after_migrate`` entry point. Does nothing when Insights is not installed."""
+	import frappe
+
+	if not insights_installed():
+		return
+
+	enforce_download_off()
+	problems = violations(read_snapshot())
+	if problems:
+		frappe.throw(
+			"Insights breaks the required security settings (deploy/README.md section 5.1). Fix these before migrating:\n"
+			+ "\n".join(problems),
+			frappe.ValidationError,
+		)

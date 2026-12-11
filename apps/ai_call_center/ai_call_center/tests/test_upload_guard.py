@@ -304,6 +304,8 @@ def overridden_natives() -> dict[str, str]:
 		**staff_sessions.WRAPPED,
 		**setup_guard.GUARDED,
 		**upstream_guard.GUARDED_UPSTREAM,
+		# The Insights guards (the scan reads an app's source only when that app is installed on the site).
+		**{k: v for k, v in upstream_guard.GUARDED_UPSTREAM_CALLS.items() if k.startswith("insights.")},
 		"frappe.handler.upload_file": upload_guard.OVERRIDE_TARGET,
 		upload_guard.BULK_INSERT_KEY: upload_guard.BULK_INSERT_TARGET,
 	}
@@ -958,7 +960,14 @@ class UploadGuardTest(BoundaryTestCase):
 		natives = overridden_natives()
 		found = installed_app_aliases(set(natives))
 		self.assertIn(CRM_ASSIGN, found)
-		expected = {alias: wrapper for wrapper, aliases in REEXPORTS.items() for alias in aliases}
+		# Insights names are scanned only where Insights is installed.
+		installed = set(frappe.get_installed_apps())
+		expected = {
+			alias: wrapper
+			for wrapper, aliases in REEXPORTS.items()
+			for alias in aliases
+			if alias.partition(".")[0] in installed
+		}
 		expected |= {k: upload_guard.OVERRIDE_TARGET for k in upload_guard.OVERRIDE_KEYS[2:]}
 		self.assertEqual({alias: natives[native] for alias, native in found.items()}, expected)
 		for alias, wrapper in expected.items():

@@ -84,4 +84,71 @@ REEXPORTS: dict[str, tuple[str, ...]] = {
 	"ai_call_center.staff_sessions.clear_user_permissions": (
 		"frappe.tests.test_permissions.clear_user_permissions",
 	),
+	# Insights test modules (Insights 3.51.2, deploy/pins.json) that import the guarded natives of
+	# upstream_guard.GUARDED_UPSTREAM_CALLS. They ship with the app, so their names resolve on a site where Insights is
+	# installed. The static scan in tests/test_upload_guard.py checks them for apps installed on the site only.
+	"ai_call_center.upstream_guard.insights_dashboard_image": (
+		"insights.tests.test_dashboard_image.get_dashboard_image",
+	),
+	"ai_call_center.upstream_guard.insights_dashboard_preview": (
+		"insights.tests.test_dashboard_preview.get_dashboard_preview",
+	),
+	"ai_call_center.upstream_guard.insights_search_content": (
+		"insights.tests.test_agent_search.search_content",
+	),
+	"ai_call_center.upstream_guard.insights_search_columns": (
+		"insights.tests.test_agent_search.search_columns",
+	),
+	"ai_call_center.upstream_guard.insights_describe_query": (
+		"insights.tests.test_agent_lineage.describe_query",
+	),
+	"ai_call_center.upstream_guard.insights_verify_workbook": (
+		"insights.tests.test_agent_verify.verify_workbook",
+	),
+	# Option C-M: module-level imports of the row natives in Insights' test modules (the imported name is the alias).
+	"ai_call_center.upstream_guard.insights_chart_data": (
+		"insights.tests.test_authoring_api.get_view_data",
+		"insights.tests.test_card_filter_values.get_chart_data",
+		"insights.tests.test_dashboard_image.get_chart_data",
+		"insights.tests.test_drill_api.get_chart_data",
+		"insights.tests.test_not_permitted.get_chart_data",
+		"insights.tests.test_number_card_comparison_rows.get_chart_data",
+		"insights.tests.test_run_as_owner.get_chart_data",
+		"insights.tests.test_standard_read_rules.get_chart_data",
+	),
+	"ai_call_center.upstream_guard.insights_drill_data": (
+		"insights.tests.test_drill_api.get_drill_data",
+		"insights.tests.test_number_card_comparison_rows.get_drill_data",
+	),
+	"ai_call_center.upstream_guard.insights_drill_rows_values": (
+		"insights.tests.test_drill_api.get_drill_rows_values",
+	),
+	"ai_call_center.upstream_guard.insights_drill_rows_range": (
+		"insights.tests.test_drill_api.get_drill_rows_range",
+	),
+	"ai_call_center.upstream_guard.insights_card_values": (
+		"insights.tests.test_card_filter_values.get_card_values",
+	),
+	"ai_call_center.upstream_guard.insights_card_range": (
+		"insights.tests.test_card_filter_values.get_card_range",
+	),
+	"ai_call_center.upstream_guard.insights_authoring_chart_data": (
+		"insights.tests.test_authoring_api.get_authoring_data",
+		"insights.tests.test_drill_api.get_authoring_chart_data",
+		"insights.tests.test_number_card_comparison_rows.get_authoring_chart_data",
+	),
+	"ai_call_center.upstream_guard.insights_authoring_chart_count": (
+		"insights.tests.test_authoring_api.get_authoring_count",
+	),
+	"ai_call_center.upstream_guard.insights_authoring_drill_data": (
+		"insights.tests.test_authoring_api.get_authoring_drill",
+		"insights.tests.test_drill_api.get_authoring_drill_data",
+	),
+	"ai_call_center.upstream_guard.insights_authoring_drill_rows_values": (
+		"insights.tests.test_authoring_api.get_authoring_drill_rows_values",
+		"insights.tests.test_drill_api.get_authoring_drill_rows_values",
+	),
+	"ai_call_center.upstream_guard.insights_authoring_drill_rows_range": (
+		"insights.tests.test_drill_api.get_authoring_drill_rows_range",
+	),
 }
