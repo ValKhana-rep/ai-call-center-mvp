@@ -52,8 +52,12 @@ SPDX-FileCopyrightText = "Copyright (c) 2026 Jovaughn Bennett (ValKhana project)
 SPDX-License-Identifier = "AGPL-3.0-or-later"
 
 # 3. AGPL: the image recipe (builds an image containing the AGPL app). Derived MIT lines from frappe_docker.
+#    The same applies to the image entrypoint, derived from frappe_docker resources/core/main-entrypoint.sh.
 [[annotations]]
-path = ["deploy/compose/Containerfile.ai-call-center"]
+path = [
+  "deploy/compose/Containerfile.ai-call-center",
+  "deploy/compose/acc-main-entrypoint.sh",
+]
 precedence = "closest"
 SPDX-FileCopyrightText = [
   "Copyright (c) 2026 Jovaughn Bennett (ValKhana project)",
@@ -67,7 +71,6 @@ path = [
   "deploy/compose/Containerfile.ai-call-center.dockerignore",
   "deploy/compose/nginx-acc-logging.conf",
   "deploy/compose/acc-nginx-entrypoint.sh",
-  "deploy/compose/acc-main-entrypoint.sh",
   "deploy/build-image.sh",
   "deploy/lib/pins.py",
   "deploy/pins.json",
