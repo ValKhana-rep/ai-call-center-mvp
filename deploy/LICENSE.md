@@ -3,7 +3,7 @@
 Mixed licence. Per-file licences are declared in [`../REUSE.toml`](../REUSE.toml).
 
 - **AGPL-3.0-or-later**, text in [`../LICENSES/AGPL-3.0-or-later.txt`](../LICENSES/AGPL-3.0-or-later.txt):
-  - the image recipe and the build inputs of the image it builds, which contains the AGPL app and AGPL/GPL upstream software: `compose/Containerfile.ai-call-center` (partly derived from frappe_docker, MIT, notice in `compose/LICENSE.frappe_docker`; `AGPL-3.0-or-later AND MIT`), `compose/Containerfile.ai-call-center.dockerignore`, `compose/nginx-acc-logging.conf`, `build-image.sh`, `lib/pins.py`, `pins.json`, `requirements-bench.txt`;
+  - the image recipe and the build inputs of the image it builds, which contains the AGPL app and AGPL/GPL upstream software: `compose/Containerfile.ai-call-center` (partly derived from frappe_docker, MIT, notice in `compose/LICENSE.frappe_docker`; `AGPL-3.0-or-later AND MIT`), `compose/Containerfile.ai-call-center.dockerignore`, `compose/nginx-acc-logging.conf`, `compose/acc-nginx-entrypoint.sh`, `compose/acc-main-entrypoint.sh`, `build-image.sh`, `lib/pins.py`, `pins.json`, `requirements-bench.txt`;
   - `create-site.sh`, which installs the AGPL app on a site through the bench CLI.
   - `compose/compose.noproxy-local.yaml` (overlay of the `frontend` service, which runs the app image) and `compose/.env.example` (environment template for the app stack: `CUSTOM_IMAGE`, `CUSTOM_TAG`, site name, Gunicorn settings).
 

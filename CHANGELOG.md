@@ -24,6 +24,14 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(deploy): startup DNS wait for the frontend and idempotent asset link for backend and scheduler (rootless Docker restore race)
+
+- **Observed after the 2026-12-16 host reboot.** Rootless Docker restored the containers in parallel and ignored `depends_on`. The frontend's nginx exited with `[emerg] host not found in upstream "websocket:9000"` (the websocket container joined the network about 90 ms later) and the restart policy recovered it. The scheduler failed with `ln: failed to create symbolic link '/home/frappe/frappe-bench/sites/assets/assets': File exists` because it raced the backend's asset link on the shared `sites` volume.
+- **Frontend.** `deploy/compose/acc-nginx-entrypoint.sh` is now `/usr/local/bin/nginx-entrypoint.sh`, the frontend's command. It polls `getent hosts` for `backend` and `websocket` until both resolve, bounded by `ACC_DNS_WAIT_SECONDS` (default 120), then execs the unchanged upstream script, kept as `nginx-entrypoint.upstream.sh`. On the deadline it exits 1 with a message so the restart policy still applies. The nginx template is not changed.
+- **Backend, queue and scheduler.** `deploy/compose/acc-main-entrypoint.sh` replaces the frappe_docker `main-entrypoint.sh` as the image entrypoint. It keeps the upstream behaviour but links `sites/assets` with `ln -sfn` (a real directory is still removed first), and it accepts the same end state when another container wins the race.
+- Tests: `tests/test_startup_wait_and_assets.py` (bash, stubbed `getent`, temporary directories; static checks of the Containerfile wiring). No image was built and no container was touched.
+- Deploy: the frontend and scheduler containers must be recreated in both stacks. `acc-preview` keeps using `compose.image-pin.yaml`.
+
 ## Unreleased: fix(insights): remediate the AI Action Log table listing so the migrate after `install-app insights` passes (cutover blocker, final OMEN rehearsal F-1)
 
 - On a site where `ai_call_center` is already installed (the Hub), `install-app insights` followed by `bench migrate` failed in `insights_security.assert_compliant` ("Setting 2: Insights table ... reads AI Action Log"): Insights lists every site table, `tabAI Action Log` included, and every migrate re-creates the row (`sync_fixtures` -> `Insights Data Source v3.on_update` -> `update_table_list`) before any `after_migrate` hook. The throw also rolled back `enforce_download_off()`, so `allow_download` stayed 1. CI passed only because `create-site.sh` installs Insights before `ai_call_center`.

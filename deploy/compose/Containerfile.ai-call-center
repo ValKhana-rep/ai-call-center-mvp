@@ -21,6 +21,10 @@
 #   * frappe_docker runtime resources come from the named build context `frappe_docker`, a
 #     `git archive` of the pinned commit made by deploy/build-image.sh.
 #   * One multi-stage build (no separate custom-base image); assets built once at the end.
+#   * Two entrypoints are repo-owned (deploy/compose/acc-*.sh), not copied from frappe_docker: the frontend
+#     wrapper waits for backend/websocket DNS names before nginx starts, and the backend entrypoint links
+#     sites/assets idempotently (backend and scheduler race on it). The upstream frontend script is kept
+#     unchanged as nginx-entrypoint.upstream.sh and is exec'd by the wrapper.
 # Every pin is passed in by deploy/build-image.sh from deploy/pins.json; the ARGs have no defaults
 # so a build that bypasses the script fails. Build ONLY via `bash deploy/build-image.sh`.
 
@@ -28,7 +32,10 @@ ARG PYTHON_BASE
 FROM ${PYTHON_BASE} AS base
 
 COPY --from=frappe_docker resources/core/nginx/nginx-template.conf /templates/nginx/frappe.conf.template
-COPY --from=frappe_docker resources/core/nginx/nginx-entrypoint.sh /usr/local/bin/nginx-entrypoint.sh
+# Frontend: the upstream script is kept unchanged under another name; the repo-owned wrapper waits for the
+# backend and websocket names to resolve (startup race after a host reboot), then execs it.
+COPY --from=frappe_docker resources/core/nginx/nginx-entrypoint.sh /usr/local/bin/nginx-entrypoint.upstream.sh
+COPY deploy/compose/acc-nginx-entrypoint.sh /usr/local/bin/nginx-entrypoint.sh
 COPY --from=frappe_docker resources/core/nginx/security_headers.conf /etc/nginx/snippets/security_headers.conf
 COPY deploy/compose/nginx-acc-logging.conf /etc/nginx/snippets/acc_logging.conf
 COPY deploy/compose/LICENSE.frappe_docker /usr/share/doc/frappe_docker/LICENSE
@@ -110,7 +117,7 @@ RUN set -eux; \
     touch /run/nginx.pid; \
     chgrp -R 0 /home/frappe /etc/nginx /var/log/nginx /var/lib/nginx /run; \
     chmod -R g=u /home/frappe /etc/nginx /var/log/nginx /var/lib/nginx /run; \
-    chmod 755 /usr/local/bin/nginx-entrypoint.sh; \
+    chmod 755 /usr/local/bin/nginx-entrypoint.upstream.sh /usr/local/bin/nginx-entrypoint.sh; \
     chmod 644 /templates/nginx/frappe.conf.template
 
 
@@ -182,7 +189,9 @@ VOLUME [ \
 ]
 
 USER root
-COPY --from=frappe_docker resources/core/main-entrypoint.sh /usr/local/bin/entrypoint.sh
+# Repo-owned (same as upstream main-entrypoint.sh, but the asset link is idempotent): backend and scheduler
+# start in parallel on the shared sites volume.
+COPY deploy/compose/acc-main-entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 755 /usr/local/bin/entrypoint.sh
 
 COPY --from=frappe_docker resources/core/start.sh /usr/local/bin/start.sh

@@ -16,7 +16,7 @@ This file lists third-party code that is vendored or derived in this repository,
 
 ## 2. Included in the image built from `deploy/compose/Containerfile.ai-call-center`
 
-The image contains the AGPL app (`apps/ai_call_center`) together with the components below. This repository provides the recipe to build the image and does not publish it. Anyone who publishes, pushes or otherwise distributes a built image distributes these components too. The build inputs copied into the image (`deploy/compose/nginx-acc-logging.conf`, `deploy/lib/pins.py`, `deploy/pins.json`, `deploy/requirements-bench.txt`) and the build driver `deploy/build-image.sh` are AGPL-3.0-or-later, so the image carries its Corresponding Source under one licence. Their licences apply to their own code. The source of each is the pinned upstream commit in `deploy/pins.json`.
+The image contains the AGPL app (`apps/ai_call_center`) together with the components below. This repository provides the recipe to build the image and does not publish it. Anyone who publishes, pushes or otherwise distributes a built image distributes these components too. The build inputs copied into the image (`deploy/compose/nginx-acc-logging.conf`, `deploy/compose/acc-nginx-entrypoint.sh`, `deploy/compose/acc-main-entrypoint.sh`, `deploy/lib/pins.py`, `deploy/pins.json`, `deploy/requirements-bench.txt`) and the build driver `deploy/build-image.sh` are AGPL-3.0-or-later, so the image carries its Corresponding Source under one licence. Their licences apply to their own code. The source of each is the pinned upstream commit in `deploy/pins.json`.
 
 | Component | Version / pin | Licence | Notice and obligation |
 |---|---|---|---|
@@ -26,7 +26,7 @@ The image contains the AGPL app (`apps/ai_call_center`) together with the compon
 | Frappe CRM | v16.0.3 (`e113ab9`) | AGPL-3.0 | As Helpdesk. |
 | Telephony | `develop` @ `9447577` | AGPL-3.0 | As Helpdesk. Pinned to a `develop` commit. |
 | frappe-bench (bench CLI) | 5.31.1 (PyPI, hash-locked in `deploy/requirements-bench.txt`) | GPL-3.0-only | Corresponding source for distributed object code. |
-| frappe_docker runtime resources (nginx templates, entrypoint scripts) | v4.2.0 (`61d35da`), copied from the pinned commit | MIT | Copyright (c) 2017 Frappe Technologies Pvt. Ltd. Copy of the licence in `/usr/share/doc/frappe_docker/LICENSE` inside the image. |
+| frappe_docker runtime resources (nginx templates, entrypoint scripts) | v4.2.0 (`61d35da`), copied from the pinned commit; the backend entrypoint and the frontend entrypoint wrapper are repo-owned (`deploy/compose/acc-*.sh`), the upstream frontend script is kept unchanged | MIT | Copyright (c) 2017 Frappe Technologies Pvt. Ltd. Copy of the licence in `/usr/share/doc/frappe_docker/LICENSE` inside the image. |
 | wkhtmltopdf | 0.12.6.1-3 (sha256-verified `.deb`) | LGPL-3.0 | LGPL notice and source offer for distributed object code. |
 | Node.js | 24.22.3 (sha256-verified tarball) | MIT (and bundled third-party licences) | Notice travels with the runtime. |
 | Yarn | 1.22.22 (sha512-verified npm tarball) | BSD-2-Clause | Notice travels with the runtime. |
