@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import http.client
 import json
 import threading
@@ -545,6 +546,15 @@ def _apply_gate_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 def test_c01_happy_and_negative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _apply_gate_env(monkeypatch, tmp_path)
+    # main() takes no clock and the slot must be in the future: pin "now" before the slot date.
+    monkeypatch.setattr(
+        acc_c01,
+        "run_occupied_slot_check",
+        functools.partial(
+            acc_c01.run_occupied_slot_check,
+            now_fn=lambda: datetime.datetime(2026, 12, 10, 12, 0, 0),
+        ),
+    )
     site = _GateFakeTransport(occupied_slots={"slot-20261214-1000"})
     rc = acc_c01.main(
         ["--run-id", "c01-pass", "--date", "2026-12-14", "--time", "10:00"],
