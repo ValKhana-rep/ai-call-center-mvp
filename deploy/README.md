@@ -111,7 +111,7 @@ Store key and secret only in the receptionist runtime's secret store; rotate eve
 The target demo host (`target demo host`, 2 cores / 4 threads) is **below the recommended 4 vCPU / 16 GB** in the architecture specification. Mitigations:
 
 - Reduce Gunicorn concurrency (`GUNICORN_WORKERS=2`, `GUNICORN_THREADS=2` in [`compose/.env.example`](compose/.env.example); drop to `GUNICORN_WORKERS=1` if RAM is tight).
-- `frappe/insights` is installed **only with the security settings in the next subsection** (owner directive 2026-12-10). No other analytics app is allowed on the demo host. Insights adds in-process Python dependencies to every Gunicorn worker that serves its pages, so its RAM cost must be measured on OMEN staging before it reaches the demo host.
+- `frappe/insights` is a required app (owner directive 2026-12-10). `create-site.sh` installs it and then runs `bench migrate`; the Hub's ACC Demo site has had Insights 3.51.2 installed since 2026-12-11 (after PR #71, `20dec03`). It is configured **only with the security settings in the next subsection**. No other analytics app is allowed on the demo host. Insights adds in-process Python dependencies to every Gunicorn worker that serves its pages, so its RAM cost must be measured on OMEN staging before it reaches the demo host.
 - Keep n8n on SQLite ([`compose/compose.n8n.yaml`](compose/compose.n8n.yaml)) rather than adding a second database container.
 - Keep LiveKit media on LiveKit Cloud rather than self-hosting LiveKit Server + TURN.
 - Limit Frappe background workers to one short/default queue worker if memory pressure occurs.
