@@ -21,10 +21,11 @@
 #   * frappe_docker runtime resources come from the named build context `frappe_docker`, a
 #     `git archive` of the pinned commit made by deploy/build-image.sh.
 #   * One multi-stage build (no separate custom-base image); assets built once at the end.
-#   * Two entrypoints are repo-owned (deploy/compose/acc-*.sh), not copied from frappe_docker: the frontend
-#     wrapper waits for backend/websocket DNS names before nginx starts, and the backend entrypoint links
-#     sites/assets idempotently (backend and scheduler race on it). The upstream frontend script is kept
-#     unchanged as nginx-entrypoint.upstream.sh and is exec'd by the wrapper.
+#   * Two entrypoints are repo-owned (deploy/compose/acc-*.sh), not copied from frappe_docker. The frontend
+#     wrapper (the frontend's command) waits for the host names in BACKEND and SOCKETIO to resolve before
+#     nginx starts; the upstream frontend script is kept unchanged as nginx-entrypoint.upstream.sh and is
+#     exec'd by the wrapper. The image ENTRYPOINT links sites/assets idempotently: backend, queue-short,
+#     queue-long, scheduler, websocket and frontend all run it, in parallel, on the shared sites volume.
 # Every pin is passed in by deploy/build-image.sh from deploy/pins.json; the ARGs have no defaults
 # so a build that bypasses the script fails. Build ONLY via `bash deploy/build-image.sh`.
 
@@ -32,8 +33,9 @@ ARG PYTHON_BASE
 FROM ${PYTHON_BASE} AS base
 
 COPY --from=frappe_docker resources/core/nginx/nginx-template.conf /templates/nginx/frappe.conf.template
-# Frontend: the upstream script is kept unchanged under another name; the repo-owned wrapper waits for the
-# backend and websocket names to resolve (startup race after a host reboot), then execs it.
+# Frontend only (its compose command): the upstream script is kept unchanged under another name; the
+# repo-owned wrapper waits for the BACKEND and SOCKETIO host names to resolve (startup race after a host
+# reboot), then execs it.
 COPY --from=frappe_docker resources/core/nginx/nginx-entrypoint.sh /usr/local/bin/nginx-entrypoint.upstream.sh
 COPY deploy/compose/acc-nginx-entrypoint.sh /usr/local/bin/nginx-entrypoint.sh
 COPY --from=frappe_docker resources/core/nginx/security_headers.conf /etc/nginx/snippets/security_headers.conf
@@ -189,8 +191,9 @@ VOLUME [ \
 ]
 
 USER root
-# Repo-owned (same as upstream main-entrypoint.sh, but the asset link is idempotent): backend and scheduler
-# start in parallel on the shared sites volume.
+# Image ENTRYPOINT, repo-owned (same as upstream main-entrypoint.sh, but the asset link is idempotent). All
+# six long-running services run it (backend, queue-short, queue-long, scheduler, websocket, and frontend
+# before nginx-entrypoint.sh), in parallel on the shared sites volume.
 COPY deploy/compose/acc-main-entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 755 /usr/local/bin/entrypoint.sh
 
