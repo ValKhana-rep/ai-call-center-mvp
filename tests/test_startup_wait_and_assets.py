@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -211,13 +212,51 @@ def test_nginx_wrapper_checks_both_names_before_exec(stubs: dict[str, Path]) -> 
 
 
 def test_nginx_wrapper_deadline_is_shared_and_bounded(stubs: dict[str, Path]) -> None:
-    # Real 1-second polls against a 1-second deadline: fails after about one poll, not after
-    # one deadline per host.
-    result = _run_nginx_wrapper(stubs, deadline="1", poll="1")
+    # backend resolves late (third lookup, after two 1-second polls), websocket never. A shared
+    # 3-second deadline fails after about 3 s; a deadline per host would take about 5 to 6 s.
+    started = time.monotonic()
+    result = _run_nginx_wrapper(stubs, late="backend", deadline="3", poll="1")
+    elapsed = time.monotonic() - started
 
     assert result.returncode == 1
-    assert "'backend' did not resolve within 1s" in result.stderr
-    assert "websocket" not in _lookups(stubs)
+    assert "'backend' resolves" in result.stdout
+    assert "'websocket' did not resolve within 3s" in result.stderr
+    assert elapsed < 4.5
+    assert not stubs["mark"].exists()
+
+
+@pytest.mark.parametrize(
+    ("backend", "socketio", "waited"),
+    [
+        ("10.0.0.5:8000", "ws-svc:9000", "ws-svc"),
+        (None, "ws-svc:9000", "ws-svc"),
+        ("api-svc:8000", None, "api-svc"),
+    ],
+)
+def test_nginx_wrapper_waits_for_the_only_waitable_name(
+    stubs: dict[str, Path], backend: str | None, socketio: str | None, waited: str
+) -> None:
+    result = _run_nginx_wrapper(stubs, ok=waited, backend=backend, socketio=socketio, deadline="0")
+
+    assert result.returncode == 0, result.stderr
+    assert _lookups(stubs) == [waited]
+    assert stubs["mark"].exists()
+
+
+def test_nginx_wrapper_prints_waiting_line_once(stubs: dict[str, Path]) -> None:
+    result = _run_nginx_wrapper(stubs, ok="backend", late="websocket")
+
+    assert result.returncode == 0, result.stderr
+    assert _lookups(stubs).count("websocket") >= 3
+    assert result.stderr.count("waiting up to") == 1
+    assert "nginx-entrypoint: waiting up to 30s for: backend websocket\n" in result.stderr
+
+
+def test_nginx_wrapper_prints_no_waiting_line_without_names(stubs: dict[str, Path]) -> None:
+    result = _run_nginx_wrapper(stubs, backend=None, socketio=None)
+
+    assert result.returncode == 0, result.stderr
+    assert "waiting up to" not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("variable", ["ACC_DNS_WAIT_SECONDS", "ACC_DNS_POLL_SECONDS"])
@@ -385,12 +424,16 @@ def test_asset_link_survives_other_container_linking_just_before_ln(
     # and its own ln. The upstream `ln -s` then nests a link inside the baked directory.
     assets, baked = layout
     bin_dir = _ln_stub(
-        tmp_path, '"$REAL_LN" -s "$ACC_BAKED_PATH" "$ACC_ASSETS_PATH"\nexec "$REAL_LN" "$@"\n'
+        tmp_path,
+        'echo "$@" >> "$(dirname "$0")/ln.log"\n'
+        '"$REAL_LN" -s "$ACC_BAKED_PATH" "$ACC_ASSETS_PATH"\nexec "$REAL_LN" "$@"\n',
     )
 
     result = _run_main(tmp_path, assets, baked, bin_dir=bin_dir)
 
     assert result.returncode == 0, result.stderr
+    # The stub, not the real ln, served the script's call.
+    assert (bin_dir / "ln.log").read_text(encoding="utf-8").split()[0] == "-sfnT"
     _assert_correct_link(assets, baked)
 
 

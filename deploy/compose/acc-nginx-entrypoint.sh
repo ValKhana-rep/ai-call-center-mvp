@@ -20,7 +20,8 @@
 # Environment (all optional):
 #   BACKEND, SOCKETIO              read only, as the upstream script uses them (host:port, [ipv6]:port)
 #   ACC_DNS_WAIT_SECONDS           deadline for all names together, non-negative integer (default 120)
-#   ACC_DNS_POLL_SECONDS           poll interval, non-negative integer (default 1)
+#   ACC_DNS_POLL_SECONDS           poll interval, non-negative integer (default 1; 0 polls without
+#                                  delay and is meant for tests)
 #   ACC_NGINX_UPSTREAM_ENTRYPOINT  original entrypoint path (default /usr/local/bin/nginx-entrypoint.upstream.sh)
 set -eu
 
@@ -28,13 +29,14 @@ UPSTREAM_ENTRYPOINT="${ACC_NGINX_UPSTREAM_ENTRYPOINT:-/usr/local/bin/nginx-entry
 DEFAULT_WAIT_SECONDS=120
 DEFAULT_POLL_SECONDS=1
 
-# Print a validated non-negative integer: the value of variable $1, or default $2 with a warning.
+# Print a validated non-negative integer: the value of variable $1. Unset or empty means default $2;
+# only a non-empty invalid value also produces a warning (and default $2).
 # At most 9 digits, so the arithmetic below cannot overflow; 10# keeps a leading zero from meaning octal.
 seconds_setting() {
   local name="$1" default="$2" value
   value="${!name:-$default}"
   case "$value" in
-    '' | *[!0-9]*)
+    *[!0-9]*)
       echo "nginx-entrypoint: warning: $name='$value' is not a non-negative integer; using $default" >&2
       value="$default"
       ;;
@@ -91,6 +93,7 @@ if [ "${#wait_hosts[@]}" -eq 0 ]; then
   exec "$UPSTREAM_ENTRYPOINT" "$@"
 fi
 
+echo "nginx-entrypoint: waiting up to ${WAIT_SECONDS}s for: ${wait_hosts[*]}" >&2
 deadline=$(($(date +%s) + WAIT_SECONDS))
 for host in "${wait_hosts[@]}"; do
   until getent ahosts "$host" >/dev/null 2>&1; do
