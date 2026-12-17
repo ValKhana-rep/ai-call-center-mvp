@@ -87,8 +87,7 @@ def test_the_policy_labels_the_pilot_restrictions_as_temporary() -> None:
     doc = " ".join((policy.__doc__ or "").split())
     assert "Pilot: temporary restrictions" in doc
     assert (
-        "ticket detail, propose action, customer and booking reads run on the Flow transport"
-        in doc
+        "ticket detail, propose action, customer and booking reads run on the Flow transport" in doc
     )
     assert "the Nod client was retired on 2026-12-10 and this assistant replaces it" in doc
     assert "NOT the target end state" in doc
