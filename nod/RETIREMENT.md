@@ -1,6 +1,6 @@
 # Nod retirement record
 
-**Status: retirement decided (owner, 2026-12-10); removal held.** Nod has been removed from Gate A acceptance, but **Gate A GO alone does not retire it**. Nothing here is removed from the Hub yet, and no Nod code or test is deleted by this change.
+**Status: retirement executed (owner, 2026-12-10); code removal not decided.** On 2026-12-10 the Nod server stack was removed from the Hub and all four Nod Frappe credentials were revoked. The Flow management assistant replaces it. Nod code and tests remain in the repository; removing them is a separate owner decision. Which later steps are done is recorded in the decommission plan, not in this summary.
 
 The governing procedure is the decommission plan `D-NOD-DECOMMISSION-PLAN.md`, kept with the Frappe-upgrade acceptance evidence (the `frappe-upgrade` evidence folder, outside the repo). This file is the in-repo summary. **Where the two differ, the plan governs**, and the step numbers below are the plan's. Each plan step carries its own rollback.
 

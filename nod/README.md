@@ -1,5 +1,7 @@
 # Nod: remote-mode deployment and configuration
 
+> **Retired 2026-12-10.** The Nod client is no longer installed and its Frappe credentials are revoked. The Flow management assistant replaces it. See [RETIREMENT.md](RETIREMENT.md). The procedure below is kept as a record only.
+
 Nod is the manager assistant (n8n's desktop app, vendor repo `n8n-io/nod`). This is the **remote-mode** procedure, the only one used for acceptance. The Nod server runs on the Hub, with the workspace and browser network-isolated. Nod Desktop v0.9.8 runs on the owner's `Jovau` Windows account on the OMEN in **remote mode only**, and connects to that server. The server-side ACC boundary (`apps/ai_call_center`: roles, scope, approval, single execution, audit) is the real security boundary. The MCP allowlist below is a second layer on top of it.
 
 The per-user local install is superseded. Owner decisions 2026-12-06 and 2026-12-07 are the basis. The NodAcc fallback is in the last section.

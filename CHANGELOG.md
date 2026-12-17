@@ -24,6 +24,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: docs: retire the Nod client wording in the operator docs (slice 1 of the Nod text removal)
+
+- Nod was retired on 2026-12-10 and Flow is the management assistant. The README, `apps/ai_call_center/README.md`, `docs/02`, `docs/13`, `docs/15` and the `nod/` retirement notes now say so, and no longer direct an operator to install or use a Nod desktop instance.
+- Wording only. No code, permission check, gate, test, hook, role or config key changes. Stored audit values and historical CHANGELOG entries are kept.
+
 ## Unreleased: fix(insights): refuse Data Store imports of protected tables at run time (README 5.1 setting 1)
 
 - Found on a live site: a chart over a protected table (`HD Ticket`) made Insights import the whole table into its Data Store, which ignores Desk permissions. The next migrate then failed on setting 1, so one click could break the next upgrade. Nothing stopped the copy at run time.
