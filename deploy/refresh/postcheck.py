@@ -4,9 +4,11 @@ Runs inside the backend container with the bench interpreter. refresh.sh drives 
 Environment:
   SITE          site name (demo-clinic.localhost)
   MODE          capture          pre-refresh state: flags, names, revision marker, app versions
-                verify           post-migrate and post-deploy checks (structure, time zone, scheduler, mail, flags)
+                verify           post-migrate and post-deploy checks (structure, time zone, scheduler, mail, flags, realtime)
                 verify-fixtures  verify plus the C' fixture assertions (run after fixtures.py)
   EXPECT_SHA    the target revision the mounted REVISION marker must equal (verify modes)
+  PUBLIC_HTTP_PORT  the frontend's published HTTP port as refresh.sh found it; empty when unknown (verify modes,
+                deploy/README.md section 11)
 Output: one line "@@JSON@@{...}". Names, flags, counts, versions and the revision marker only. Never secrets,
 never API keys, never password hashes, never personal data (the demo is synthetic). Each check group runs under its
 own guard: an exception is a failed check, never a pass, and it does not hide the groups after it.
@@ -53,6 +55,16 @@ OUT_OF_TEAM = "demo-fx-out-of-team-1"
 FX_CUSTOMER_PREFIX = "Demo FX Patient"
 FX_APPT_PREFIX = "Demo FX"
 WEEKDAYS = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday"}
+# Realtime (socket.io) settings, deploy/README.md section 11. Keep in sync with deploy/lib/realtime_conf.py.
+REALTIME_WEBSERVER_HOST = "backend"
+REALTIME_WEBSERVER_PORT = 8000
+REALTIME_LISTEN_PORT = 9000  # the websocket's own port: nginx sends /socket.io to websocket:9000
+DEFAULT_HTTP_PORTS = (80, 443)
+CHECK_RT_WEBSERVER = "realtime: common webserver_host is backend and webserver_port is 8000"
+CHECK_RT_LISTEN = "realtime: common socketio_port is absent or 9000 (the websocket's listen port)"
+CHECK_RT_SITE = "realtime: site socketio_port equals the published HTTP port"
+CHECK_RT_SITE_UNKNOWN = "realtime: site socketio_port not checked (published HTTP port unknown)"
+CHECK_RT_SITE_DEFAULT = "realtime: site socketio_port not needed (published HTTP port 80 or 443)"
 
 CHECKS = []
 
@@ -289,6 +301,42 @@ def booking_checks():
     )
 
 
+# ---- verify: realtime (socket.io) settings ---------------------------------------------------------------------------
+def port_text(value):
+    """A port for check details: the number, "absent" or "not a number"; never any other configuration value."""
+    if value is None:
+        return "absent"
+    text = str(value).strip()
+    return text if text.isdigit() else "not a number"
+
+
+def realtime_checks():
+    """deploy/README.md section 11. webserver_* and the listen port are read from the common config only (as the
+    websocket reads them); the pages' socketio_port from merged frappe.conf (as their boot reads it)."""
+    common = frappe.get_common_site_config()
+    host_ok = common.get("webserver_host") == REALTIME_WEBSERVER_HOST
+    port = port_text(common.get("webserver_port"))
+    check(
+        CHECK_RT_WEBSERVER,
+        host_ok and port == str(REALTIME_WEBSERVER_PORT),
+        f"webserver_host_ok={host_ok} webserver_port={port}",
+    )
+    listen = common.get("socketio_port")
+    check(
+        CHECK_RT_LISTEN,
+        listen is None or port_text(listen) == str(REALTIME_LISTEN_PORT),
+        f"socketio_port={port_text(listen)}",
+    )
+    public = os.environ.get("PUBLIC_HTTP_PORT", "").strip()
+    site_port = port_text(frappe.conf.get("socketio_port"))
+    if not public:
+        check(CHECK_RT_SITE_UNKNOWN, True, f"socketio_port={site_port}")
+    elif public.isdigit() and int(public) in DEFAULT_HTTP_PORTS:
+        check(CHECK_RT_SITE_DEFAULT, True, f"socketio_port={site_port} published={public}")
+    else:
+        check(CHECK_RT_SITE, site_port == public, f"socketio_port={site_port} published={port_text(public)}")
+
+
 # ---- verify-fixtures: C' assertions ------------------------------------------------------------------------------------
 def active_hd_agents(user):
     """Enabled HD Agent records for the user. Supervisors must have none: fixtures.py never makes one."""
@@ -406,6 +454,7 @@ def main():
     guarded("structure checks", structure_checks, state)
     guarded("runtime checks", runtime_checks, state)
     guarded("booking checks", booking_checks)
+    guarded("realtime checks", realtime_checks)
     if MODE == "verify-fixtures":
         guarded("supervisor checks", fx_supervisors)
         guarded("team and ticket checks", fx_teams_and_tickets)
