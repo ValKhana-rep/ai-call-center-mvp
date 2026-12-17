@@ -32,8 +32,7 @@ queue it: ``insights.api.data_store.import_table``, ``Insights Table v3.import_t
 v3.refresh_stored_tables``, the scheduled ``insights.api.data_store.sync_tables``, and a query run with
 ``use_live_connection`` = 0 (``WarehouseTable.get_ibis_table``; the DocType default is 0). Frappe runs ``before_job``
 hooks before the job method and a raise ends the job (``frappe/utils/background_jobs.py`` ``_execute_job``), so one
-hook covers all five. ``enable_data_store`` is read only by the Insights UI; it is written to 0 on each migrate as a
-second layer, not as the control.
+hook covers all five.
 
 Settings (section 5.1):
 1. No stored (Data Store) copy of a protected table. The import job for one is refused at run time
@@ -326,14 +325,6 @@ def enforce_download_off() -> None:
 	frappe.db.set_single_value("Insights Settings", "allow_download", 0)
 
 
-def enforce_data_store_off() -> None:
-	"""Write ``Insights Settings.enable_data_store`` = 0. Insights ships 1. The field is read only in the Insights UI
-	(the Data Store page and the per-query switch), so this is a second layer, not the control."""
-	import frappe
-
-	frappe.db.set_single_value("Insights Settings", "enable_data_store", 0)
-
-
 def _import_table(table: Any) -> str:
 	"""Mirrors Insights' ``insights_table_v3.strip_schema_prefix``: ``public.tabHD Ticket`` -> ``tabHD Ticket``."""
 	name = str(table or "")
@@ -437,16 +428,15 @@ def refuse_action_log_table(doc: Any, method: str | None = None) -> None:
 def assert_compliant() -> None:
 	"""``after_migrate`` entry point. Does nothing when Insights is not installed.
 
-	Order matters. ``allow_download`` and ``enable_data_store`` are written and committed FIRST, so the throw below
-	can never roll ``allow_download`` back to Insights' shipped 1, or ``enable_data_store`` back to 1. The unstored AI Action Log table rows are then
-	deleted and committed, the site is read again, and the migrate fails on whatever is still non-compliant, so a remediation that did nothing fails closed."""
+	Order matters. ``allow_download`` is written and committed FIRST, so the throw below can never roll it back to
+	Insights' shipped 1. The unstored AI Action Log table rows are then deleted and committed, the site is read again,
+	and the migrate fails on whatever is still non-compliant, so a remediation that did nothing fails closed."""
 	import frappe
 
 	if not insights_installed():
 		return
 
 	enforce_download_off()
-	enforce_data_store_off()
 	frappe.db.commit()  # durable before any later setting can fail the migrate
 	snapshot = read_snapshot()
 	removable = removable_action_log_tables(snapshot)

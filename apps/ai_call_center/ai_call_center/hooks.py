@@ -51,7 +51,7 @@ after_migrate = [
 	# Council D2 pilot agent (flow_pilot.py): off unless the site enables it, the masking hook exists and an OpenRouter key is set.
 	"ai_call_center.flow_pilot.ensure_pilot_config",
 	# D3 (deploy/README.md 5.1): fails the migrate when Insights content breaks one of the five security settings.
-	# It first commits allow_download = 0 and enable_data_store = 0, deletes the unstored AI Action Log table rows Insights lists on its own
+	# It first commits allow_download = 0, deletes the unstored AI Action Log table rows Insights lists on its own
 	# (final OMEN rehearsal F-1: Insights installed AFTER this app, as on the Hub), then throws on what is left.
 	"ai_call_center.insights_security.assert_compliant",
 ]

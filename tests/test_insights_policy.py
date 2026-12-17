@@ -6,7 +6,7 @@
   ``insights_security`` (no AI access role on an Insights role, no Insights grant on an AI or
   protected DocType).
 * Setting 1 at run time: the ``before_job`` hook refuses Insights' Data Store import job for a
-  protected table, and ``assert_compliant`` writes ``enable_data_store`` = 0 as a second layer.
+  protected table.
 
 Dashboards are deferred until the owner approves the MIS/DSS requirements, so nothing here depends
 on a dashboard definition. ``insights_security`` is loaded by path, so the app package (which needs
@@ -112,8 +112,7 @@ class _FakeSite:
 
     def set_single_value(self, doctype: str, field: str, value: int) -> None:
         self.events.append(("set", doctype, field, value))
-        if field == "allow_download":
-            self.allow_download = bool(value)
+        self.allow_download = bool(value)
 
     def commit(self) -> None:
         self.events.append(("commit",))
@@ -170,7 +169,6 @@ def test_hub_order_the_action_log_listing_is_removed_after_download_is_committed
     assert site.allow_download is False and site.committed_download is False
     assert site.events == [
         ("set", "Insights Settings", "allow_download", 0),
-        ("set", "Insights Settings", "enable_data_store", 0),
         ("commit",),
         ("delete", "Insights Table v3", ("caf7403814",)),
         ("commit",),

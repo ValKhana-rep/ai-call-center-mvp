@@ -202,10 +202,7 @@ class InsightsAssertCompliantTests(FrappeTestCase):
 		site = FakeInsightsSite(installed=True, allow_download=True)  # Insights ships allow_download on
 		with site.patched():
 			sec.assert_compliant()
-		self.assertEqual(
-			site.writes,
-			[("Insights Settings", "allow_download", 0), ("Insights Settings", "enable_data_store", 0)],
-		)
+		self.assertEqual(site.writes, [("Insights Settings", "allow_download", 0)])
 		self.assertFalse(site.allow_download)
 		self.assertEqual(sec.violations(site.snapshot()), [])
 
@@ -245,15 +242,11 @@ class InsightsAssertCompliantTests(FrappeTestCase):
 		self.assertEqual([row.name for row in site.tables], ["s2", "s3"])
 		self.assertFalse(site.allow_download)
 		self.assertFalse(site.committed_download)
-		self.assertEqual(
-			site.writes,
-			[("Insights Settings", "allow_download", 0), ("Insights Settings", "enable_data_store", 0)],
-		)
+		self.assertEqual(site.writes, [("Insights Settings", "allow_download", 0)])
 		self.assertEqual(
 			site.events,
 			[
 				("set", "Insights Settings", "allow_download", 0),
-				("set", "Insights Settings", "enable_data_store", 0),
 				("commit",),  # setting 6 is durable before anything can throw
 				("delete", "Insights Table v3", ("caf7403814",)),
 				("commit",),
@@ -277,7 +270,7 @@ class InsightsAssertCompliantTests(FrappeTestCase):
 		)
 		with site.patched():
 			sec.assert_compliant()
-		self.assertEqual([event[0] for event in site.events], ["set", "set", "commit"])
+		self.assertEqual([event[0] for event in site.events], ["set", "commit"])
 
 	def test_a_stored_action_log_copy_is_never_deleted_and_fails_the_migrate(self):
 		"""Fails closed: a Data Store copy of the log is data, not a listing. Download is still off and committed."""
