@@ -295,6 +295,15 @@ class TestPilotNamesAndConfigStatic(FrappeTestCase):
 		for name in ("approve_action", "execute_action"):
 			self.assertNotIn(name, text)
 
+	def test_the_instructions_assign_by_alias_only(self) -> None:
+		"""Option B: the assignee is an agent alias from ``assignable``, never a user id, a name or an e-mail address."""
+		text = flow_pilot.AGENTS[AGENT_TITLE]["instructions"]
+		flat = " ".join(text.split())
+		self.assertIn("one agent alias from the assignable list that ticket_detail returned", flat)
+		self.assertIn("agent- followed by ten letters", flat)
+		self.assertNotIn("user id of the Helpdesk agent", flat)
+		self.assertNotIn("shows assignees masked", flat)
+
 	def test_there_is_exactly_one_pilot_agent_and_the_installer_and_policy_agree(self) -> None:
 		self.assertEqual(set(flow_pilot.AGENTS), set(flow_pilot_policy.PILOT_AGENTS))
 		self.assertEqual(set(flow_pilot.AGENTS), set(TITLES))

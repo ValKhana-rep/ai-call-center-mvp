@@ -149,7 +149,8 @@ def _envelope(data: dict[str, Any], **extra: Any) -> dict[str, Any]:
 
 
 def _ticket_detail() -> dict[str, Any]:
-    return dict.fromkeys(ft.FLOW_RESULT_FIELDS[TICKET_DETAIL], "x")
+    fields = dict.fromkeys(ft.FLOW_RESULT_FIELDS[TICKET_DETAIL], "x")
+    return {**fields, "assigned_to": [], "assignable": []}
 
 
 def _call_api_method(target: str, data: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -324,3 +325,30 @@ def test_only_the_two_acc_builtins_are_checked_here() -> None:
     assert refused(
         {}, "run_report", "not-a-dict"
     )  # fail closed on a call the gate cannot have allowed
+
+
+def test_agent_alias_pattern() -> None:
+    assert ft.is_agent_alias("agent-bcdfghjkmn")
+    for bad in (
+        "agent-bcdfghjkm",  # 9 letters
+        "agent-bcdfghjkmnp",  # 11 letters
+        "agent-abcdfghjkm",  # a vowel
+        "agent-bcdfghjkm1",  # a digit
+        "Agent-bcdfghjkmn",  # uppercase prefix
+        "agent-bcdfghjkmn\n",  # trailing newline
+        "",
+        None,
+        "x@example.test",
+    ):
+        assert not ft.is_agent_alias(bad), bad
+
+
+def test_ticket_detail_alias_lists_must_hold_aliases_only() -> None:
+    args = {"method": TICKET_DETAIL, "args": {"ticket_id": "0001"}}
+    alias = "agent-bcdfghjkmn"
+    ok = {**_ticket_detail(), "assigned_to": [alias], "assignable": [alias]}
+    assert not refused(_call_api_method(TICKET_DETAIL, ok), "call_api", args)
+    for field in ("assigned_to", "assignable"):
+        for bad in (["a@example.test"], ["user-1"], "agent-bcdfghjkmn", None):
+            data = {**_ticket_detail(), field: bad}
+            assert refused(_call_api_method(TICKET_DETAIL, data), "call_api", args), (field, bad)

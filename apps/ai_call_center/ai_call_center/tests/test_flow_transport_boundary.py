@@ -376,6 +376,8 @@ TICKET_DATA = {
 	**dict.fromkeys(flow_transport.FLOW_RESULT_FIELDS[TICKET_DETAIL], "x"),
 	"subject": flow_mask.SUBJECT_WITHHELD,
 	"version": "2026-12-10 10:00:00",
+	"assigned_to": [],
+	"assignable": [],
 }
 PROPOSAL_DATA = dict.fromkeys(flow_transport.FLOW_RESULT_FIELDS[REQUEST_ACTION], "x")
 # A served ``ticket_context`` (FA-16, FA-17): values the masker leaves alone, so a passing result compares equal.
@@ -452,6 +454,17 @@ class TestResultShapeOnTheCallback(BoundaryTestCase):
 				parsed = json.loads(self.context_call(data, mode="execute").data)
 				self.assertFalse(parsed["message"]["is_error"])
 				self.assertEqual(json.loads(parsed["message"]["content"])["result"]["data"], data)
+
+	def test_a_ticket_detail_alias_list_with_a_user_id_is_replaced_by_the_error_body(self) -> None:
+		"""Option B, T17: ``assigned_to`` and ``assignable`` hold agent aliases only; a user id or an e-mail address, or a
+		value that is not a list, is replaced by the code-only error body."""
+		for label, data in (
+			("e-mail in assigned_to", {**TICKET_DATA, "assigned_to": ["a@example.test"]}),
+			("string instead of list", {**TICKET_DATA, "assignable": "agent-bcdfghjkmn"}),
+			("user id in assignable", {**TICKET_DATA, "assignable": ["user-1"]}),
+		):
+			with self.subTest(label=label):
+				self.assert_shape_error(self.ticket_call(data, mode="execute"))
 
 	def test_a_ticket_context_with_another_shape_is_replaced_by_the_error_body(self) -> None:
 		"""CTX-11, EGR-06: a producer that adds a list, a presence flag, a name or a nested key (or drops one) gets
@@ -543,7 +556,7 @@ class TestPublishedFieldSets(BoundaryTestCase):
 
 	def test_ticket_detail_returns_exactly_the_published_keys(self) -> None:
 		returned = {"team" if name == "agent_group" else name for name in management_read.DETAIL_FIELDS}
-		returned |= {"ticket_id", "assigned_to", "created", "version", "as_of"}
+		returned |= {"ticket_id", "assigned_to", "assignable", "created", "version", "as_of"}
 		self.assertEqual(returned, set(flow_transport.FLOW_RESULT_FIELDS[TICKET_DETAIL]))
 
 	def test_ticket_context_publishes_exactly_the_producers_fixed_key_set(self) -> None:
