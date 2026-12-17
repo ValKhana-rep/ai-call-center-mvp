@@ -1498,9 +1498,8 @@ def _after_request(response: Any, request: Any) -> None:
 		# Flow (T9, B-2): the method was dispatched and never completed, whatever HTTP status Flow answered with.
 		req.error = InternalError("flow_call_not_completed")
 	if response.status_code < 400 and req.error is None:
-		_audit_nod_read(
-			req, response
-		)  # X-08: a successful Nod read writes one row; a non-read success writes none
+		# X-08: a successful Nod read writes one row; a non-read success writes none
+		_audit_nod_read(req, response)
 		return
 	if req.error is None and response.status_code >= 500 and response.status_code != 503:
 		req.error = InternalError("unhandled_exception")

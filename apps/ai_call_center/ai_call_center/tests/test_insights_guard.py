@@ -5,7 +5,8 @@
 * The four ``insights.api.ai.*`` endpoints are refused for every caller, System Manager and Administrator included.
 
 Insights is not installed on the CI test site (ci.yml installs ``erpnext crm telephony helpdesk ai_call_center``), so these
-tests put stand-in ``insights.api.*`` and ``insights.permissions`` modules in ``sys.modules`` for the duration of a test (only those keys are restored afterwards).
+tests serve stand-in ``insights.api.*`` natives through a patched ``frappe.get_attr`` and put one stand-in module,
+``insights.permissions``, in ``sys.modules`` for the duration of a test (``fake_insights``; only that one key is restored afterwards).
 They prove the wiring (override map, wrapper names, verbs, re-export names, which user the check is made for, that the
 native does not run for a refused caller). They do not prove what the real ``can_download`` answers; that needs a site where
 Insights is installed (README 5.1).

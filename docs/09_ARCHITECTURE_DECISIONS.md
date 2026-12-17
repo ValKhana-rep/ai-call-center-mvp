@@ -62,5 +62,5 @@
 - **WhatsApp (D3):** when a released Frappe CRM integrates frappe/whatsapp and the owner approves outbound messaging.
 - **Self-hosted LiveKit:** only if LiveKit Cloud Build limits block the demo.
 - **Extra RAG framework:** only after published-article search fails accuracy/scale tests.
-- **New dashboards/BI server (e.g. Frappe Insights):** only if native reports cannot meet actual MIS/DSS needs.
+- **Additional dashboards/BI tooling beyond Frappe Insights:** only if native reports and Insights cannot meet actual MIS/DSS needs. Frappe Insights itself is a required app (owner decision 2026-12-10); see deploy/README.md §5.
 - **Multi-business and telephony:** only in separately authorized future phase, after demo acceptance.
