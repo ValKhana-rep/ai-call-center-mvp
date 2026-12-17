@@ -471,6 +471,14 @@ class TestResultShapeOnTheCallback(BoundaryTestCase):
 		patcher = patch.object(flow_guard, "flow_correlation_id", return_value=self.correlation)
 		patcher.start()
 		self.addCleanup(patcher.stop)
+		# A shape failure with no request in flight is a withheld report, and its row is committed (T17, S-2).
+		# Capture it here, as in ``FlowBoundaryCase``, so that no test leaves an ``AI Action Log`` row behind.
+		audit = patch.object(boundary, "log_action")
+		self.log_action = audit.start()
+		self.addCleanup(audit.stop)
+		commit = patch.object(boundary, "_commit_audit", side_effect=lambda write: (write(), True)[1])
+		commit.start()
+		self.addCleanup(commit.stop)
 		frappe.local.ai_request = None
 
 	def serve(
