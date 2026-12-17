@@ -155,7 +155,7 @@ Routing/priority uses deterministic rules in `ai_call_center` (baseline). An opt
 
 Confidence fields are never sufficient for authorization. Record model/version/latency and rule outcome; on timeout (3 s), quota exhaustion or invalid schema, use the deterministic result. Adoption gate: document 12 §5.
 
-## Restricted management assistant tools (formerly Flow)
+## Restricted management assistant tools (Flow; formerly Nod)
 
 Each Flow session runs under its owner's own Frappe login; Frappe permissions provide role scoping (D6). Flow is configured with an allowlist of these tools only:
 

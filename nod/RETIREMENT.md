@@ -103,7 +103,7 @@ Name and retire, **per user across every OAuth client** (see "Why this is a per-
 - its **refresh grants** (the active bearer rows that carry them) and any **outstanding OAuth Authorization Codes**;
 - the SUP-A bearer tokens and codes;
 - the **feasibility API key and secret** (C5), cleared through the SEC-02d path;
-- the **local OMEN token file** (C6), deleted, and the Connect MCP entries in Nod Desktop (C7).
+- the **local desktop token file** (C6), deleted, and the Connect MCP entries in Nod Desktop (C7).
 
 Procedure:
 
