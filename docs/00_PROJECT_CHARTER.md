@@ -2,13 +2,13 @@
 
 ## Project statement
 
-Build a **functional single-business AI call-center MVP** with an AI receptionist as the customer channel and one Frappe v16 site (ERPNext + Frappe CRM + Helpdesk + Telephony) as the sole employee business application and system of record. The receptionist is a LiveKit Agents worker (LiveKit Cloud media; Gemini 3.8 Live as the approved voice model, planned; see document 02 "Inference configuration") whose business tools call only the whitelisted methods of our Frappe app `ai_call_center`, which enforces policy, journals operations and audits every AI write. n8n runs follow-ups only where native Frappe automation is insufficient, OpenRouter is retained as an alternative text provider, and Nod is a role-scoped personal manager/CEO/supervisor assistant. Architecture and sources of truth are governed by document 14. The project's implementation will be used to exercise the current ValKhana PR workflow with real changes.
+Build a **functional single-business AI call-center MVP** with an AI receptionist as the customer channel and one Frappe v16 site (ERPNext + Frappe CRM + Helpdesk + Telephony) as the sole employee business application and system of record. The receptionist is a LiveKit Agents worker (LiveKit Cloud media; Gemini 3.8 Live as the approved voice model, planned; see document 02 "Inference configuration") whose business tools call only the whitelisted methods of our Frappe app `ai_call_center`, which enforces policy, journals operations and audits every AI write. n8n runs follow-ups only where native Frappe automation is insufficient, OpenRouter is retained as an alternative text provider, and Flow is a role-scoped personal manager/CEO/supervisor assistant. Architecture and sources of truth are governed by document 14. The project's implementation will be used to exercise the current ValKhana PR workflow with real changes.
 
 ## Desired outcomes
 
 - Customers: get correct answers from approved business knowledge, book/reschedule/cancel appointments, check or update authorized customer details, and request a human response.
 - Employees: work in **one Frappe workspace** (Desk, `/helpdesk`, `/crm`, single login) with customer profile, prior activity, active tickets, appointments and AI handoff summaries.
-- Supervisors/managers/CEO: interact through **Nod** to query MIS/DSS results and perform actions within individual permissions.
+- Supervisors/managers/CEO: interact through **Flow** to query MIS/DSS results and perform actions within individual permissions.
 - Operations: retain reliable transaction status, actionable ticket histories, event logs, notification delivery state and auditable decisions.
 - Development: deliver small, independently reviewed PRs and demonstrate CI, reviewer independence, fresh re-review after revisions and permitted merge modes.
 
@@ -18,8 +18,8 @@ Build a **functional single-business AI call-center MVP** with an AI receptionis
 |---|---|---|
 | Simulated customer | Browser WebRTC demo of the LiveKit receptionist | Anonymous: published FAQs, free-slot availability (no customer data) and an unlinked assistance ticket; everything touching their own account (profile, booking proposals and changes, linked tickets) requires verification (document 12 §1) |
 | Support employee | Frappe site (Helpdesk agent UI, Desk) | Own/assigned customer tickets and authorized appointments |
-| Supervisor | Nod, with the Frappe site when detailed review is necessary | Team queues, assignment, permitted escalation/approval |
-| Manager/CEO | Own Nod desktop instance with own Frappe API key | Aggregated reports and approved administrative commands |
+| Supervisor | Flow, with the Frappe site when detailed review is necessary | Team queues, assignment, permitted escalation/approval |
+| Manager/CEO | Own Flow assistant login (Frappe site) | Aggregated reports and approved administrative commands |
 | System administrator | Frappe System Manager (restricted use) | Configure apps, roles and connectors; not routine customer support |
 | Background automation | n8n with a scoped Frappe API user; Frappe background jobs | Explicitly scoped notifications and delivery-status callbacks |
 | AI receptionist | `ai_call_center` service user (minimal roles) | Only the `ai_call_center` whitelisted methods |
@@ -32,7 +32,7 @@ Build a **functional single-business AI call-center MVP** with an AI receptionis
 4. Support: create/assign/update tickets, escalation, callback request and summarization handoff; call records in Telephony `TP Call Log`.
 5. Decisions: deterministic routing rules; optional model routing advice is disabled in the approved inference configuration (document 02 "Inference configuration", 2026-12-02).
 6. Automations: n8n follow-up/notification workflow (from Frappe Webhooks) with durable delivery status and retries; simulated delivery only.
-7. Management: Nod connects with each manager's own Frappe credential to a narrow tool allowlist — read-only reports first, then gated write actions.
+7. Management: Flow connects with each manager's own Frappe credential to a narrow tool allowlist — read-only reports first, then gated write actions.
 8. MIS/DSS: useful operational KPI views (native Frappe reports/dashboards) and a simple, explicitly explained rule/forecast recommendation.
 9. Security: role-based access, synthetic data, audit trail, credentials isolation and testable failures.
 10. PR workflow: docs-only, code, tests, and dependency change PRs, each under independent reviews/CI.
@@ -70,7 +70,7 @@ Use a **fictional service business** (e.g., "Harbour Service Centre") with two e
 - Upstream Frappe app behaviour (Helpdesk↔ERPNext Customer sync with CRM installed, Appointment↔Event and double-booking behaviour, TP Call Log links/visibility) may differ from the research: FND-01 proves CI install/migrate/fixture/skeleton-test evidence only, while each cross-app interoperability outcome is proven on the pinned CI site by the owning slice that first depends on it (KB-TKT, BOOK-03, CALL-01 respectively; product-host reruns deferred under D1).
 - Frappe v16 requires Python 3.14; image build and CI must be proven (WF-02, FND-01).
 - OpenRouter free endpoints, quotas, tool support and model names can change: use configurable provider settings and deterministic fallback.
-- Nod is a research preview without native role scoping; scoping relies on each manager's own Frappe permissions (D6, ADR-027).
+- Nod (retired 2026-12-10) was a research preview without native role scoping; scoping relies on each manager's own Frappe permissions (D6, ADR-027).
 - The product host (owner's product host, operationally the "product host", D1) is not yet ready; its capacity is measured when the owner confirms it, and the product is never hosted on AWS VMs.
 
 ## Definition of done
@@ -78,4 +78,4 @@ Use a **fictional service business** (e.g., "Harbour Service Centre") with two e
 All requirements marked P0/P1 in `01_PRODUCT_REQUIREMENTS.md` have tests/evidence; no unreviewed business data access or authorization gap; core demo works with synthetic data; architecture and deployment instructions match observed implementation; PR governance is followed. "Specified" is never synonymous with "built" or "tested".
 
 ## v1.1 acceptance clarification
-Both native merge modes must be observed on eligible, non-critical PRs. A blocked gate is a successful negative test only when the expected denial is evidenced; it does not authorize merge. All P0 and P1 requirements remain in scope, including actual receptionist tool integration, n8n, Nod, MIS and DSS. No P1 requirement may be silently dropped to meet a deadline. See documents 11–14 for traceability, implementation decisions and the v1.3 architecture.
+Both native merge modes must be observed on eligible, non-critical PRs. A blocked gate is a successful negative test only when the expected denial is evidenced; it does not authorize merge. All P0 and P1 requirements remain in scope, including actual receptionist tool integration, n8n, Flow, MIS and DSS. No P1 requirement may be silently dropped to meet a deadline. See documents 11–14 for traceability, implementation decisions and the v1.3 architecture.

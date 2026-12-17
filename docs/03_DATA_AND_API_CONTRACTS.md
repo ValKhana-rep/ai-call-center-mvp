@@ -64,7 +64,7 @@ Document 12 §2 lists every method with exact fields. Key semantics:
 
 | Tool (method) | Essential input | Must return | Authorization |
 |---|---|---|---|
-| `search_kb` | query | current approved revision excerpts of published articles with revision refs | The receptionist service user (any session state, including anonymous customers behind it) and authorized staff/Nod principals; not `ai-automation`. Only the current approved revision of a published `HD Article` may be returned (revoking approval or changing the text invalidates earlier content; proof is a KB-TKT merge precondition, OC-14) |
+| `search_kb` | query | current approved revision excerpts of published articles with revision refs | The receptionist service user (any session state, including anonymous customers behind it) and authorized staff principals (not Flow: `search_kb` is not a Flow target); not `ai-automation`. Only the current approved revision of a published `HD Article` may be returned (revoking approval or changing the text invalidates earlier content; proof is a KB-TKT merge precondition, OC-14) |
 | `verify_customer` / `complete_verification` | contact_ref / challenge_id + verification_token (the one-time code; key name matched by Frappe's native mask) | challenge / verified session | `verify_customer`: active customer session. `complete_verification`: requires the `AI Trusted Runtime` role; the receptionist (conversational model) credentials are refused; verification codes and attestation stay inside the trusted-runtime boundary and are never exposed to the conversational model (document 12 §1, §2) |
 | `get_my_profile` | — (from verified session) | allowed fields, Contact/Customer IDs, version | Verified self |
 | `update_profile_field` | field ∈ {display_name, contact_preference}, value, expected_version | new value, version | Verified self |
@@ -155,9 +155,9 @@ Routing/priority uses deterministic rules in `ai_call_center` (baseline). An opt
 
 Confidence fields are never sufficient for authorization. Record model/version/latency and rule outcome; on timeout (3 s), quota exhaustion or invalid schema, use the deterministic result. Adoption gate: document 12 §5.
 
-## Restricted Nod tools
+## Restricted management assistant tools (Flow; formerly Nod)
 
-Each Nod instance uses its owner's own Frappe API key; Frappe permissions provide role scoping (D6). Nod is configured with an allowlist of these tools only:
+Each Flow session runs under its owner's own Frappe login; Frappe permissions provide role scoping (D6). The table lists the management capabilities under their original Nod tool names. Flow reaches them only through its two tools, `run_report` (the three reports below) and `call_api` (`ticket_detail`, `ticket_context` and `request_action`), the complete set in `flow_guard.FLOW_TARGETS` (document 12 §2.7.1). Approval and execution happen in Desk; Flow cannot call `approve_action` or `execute_action`:
 
 | Tool | Role | Backing call | Posture |
 |---|---|---|---|
@@ -169,11 +169,11 @@ Each Nod instance uses its owner's own Frappe API key; Frappe permissions provid
 | `request_callback` | `AI Team Supervisor` requests; `Agent Manager` approves in Desk | `management.request_action` (PR #24, merged) | **Proposal only**; same approval flow |
 | `change_business_policy` | — | — | Not exposed in pilot |
 
-**Nod role model C′ (owner decision 2026-12-03).** `AI Team Supervisor` is the Nod requester and reader, limited to its own team; `Agent Manager` approves in Desk only and is never used as a Nod key (a caller that holds a protected-field role is refused by the read tools). The read tools are NOD-02b (this document's reads, document 12 §2.4); the supervisor-requests / manager-approves flow depends on PR #24, where the NOD-02c requester changes land. A Nod-only supervisor never writes a ticket or an assignment natively (document 12 §2.4 (b)).
+**Flow role model C′ (owner decision 2026-12-03).** `AI Team Supervisor` is the Flow requester and reader, limited to its own team; `Agent Manager` approves in Desk only and is never used as a Flow account (a caller that holds a protected-field role is refused by the read tools). The read tools are NOD-02b (this document's reads, document 12 §2.4); the supervisor-requests / manager-approves flow depends on PR #24, where the NOD-02c requester changes land. A Flow-only supervisor never writes a ticket or an assignment natively (document 12 §2.4 (b)).
 
-AI-originated mutations (including approval-bound actions) and customer-channel operations go only through `ai_call_center` methods. Read-only Nod tools (reports and record reads such as `ticket_detail`) run under the human's own API key and Frappe permissions; whether a given read uses Frappe's native report/read API or a sanitizing read wrapper is decided and tested in NOD-02 (OC-18). No other native path is permitted to AI principals (document 12 §2). Never configure Nod with generic tools such as `run_sql`, `execute_shell`, `http_fetch_any_url` or generic `/api/resource` write access (`update_any_record`).
+AI-originated mutations (including approval-bound actions) and customer-channel operations go only through `ai_call_center` methods. Read-only Flow tools (reports and record reads such as `ticket_detail`) run under the human's own Frappe login and permissions; whether a given read uses Frappe's native report/read API or a sanitizing read wrapper is decided and tested in NOD-02 (OC-18). No other native path is permitted to AI principals (document 12 §2). Never configure Flow with generic tools such as `run_sql`, `execute_shell`, `http_fetch_any_url` or generic `/api/resource` write access (`update_any_record`).
 
-n8n may orchestrate approved Nod-initiated workflows, but the protected action is always authorized, executed and audited by `ai_call_center` under the initiating human's own identity and permissions (approval consumed there); n8n's automation identity never executes a protected write on its own authority.
+n8n may orchestrate approved Flow-initiated workflows, but the protected action is always authorized, executed and audited by `ai_call_center` under the initiating human's own identity and permissions (approval consumed there); n8n's automation identity never executes a protected write on its own authority.
 
 ## Contract test minimum
 

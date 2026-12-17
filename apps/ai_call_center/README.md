@@ -23,7 +23,7 @@ The numbered files in `ai_call_center/seed/` are the **only** seed source. `ai_c
 | File | Content |
 |---|---|
 | `01_role.json` | Roles `AI Receptionist`, `AI Trusted Runtime` (no Desk access) and `AI Operations Manager` (MIS-02, Desk access) |
-| `02_user.json` | 4 synthetic System Users @`example.test`, no passwords, `send_welcome_email = 0`: `reception.staff`, `clinic.manager` and `agent.one` with role `Sales User`, and `mis.mgr` with `AI Operations Manager` only (the MIS/Nod read-check principal; split from `clinic.manager` on 2026-12-08, which keeps `Sales User` only). Also `ai-receptionist@example.test` (role `AI Receptionist` only) and `ai-trusted-runtime@example.test` (role `AI Trusted Runtime` only), both Website Users seeded without API keys. Fresh sites only: an existing user is never modified. |
+| `02_user.json` | 4 synthetic System Users @`example.test`, no passwords, `send_welcome_email = 0`: `reception.staff`, `clinic.manager` and `agent.one` with role `Sales User`, and `mis.mgr` with `AI Operations Manager` only (the MIS read-check principal; split from `clinic.manager` on 2026-12-08, which keeps `Sales User` only). Also `ai-receptionist@example.test` (role `AI Receptionist` only) and `ai-trusted-runtime@example.test` (role `AI Trusted Runtime` only), both Website Users seeded without API keys. Fresh sites only: an existing user is never modified. |
 | `03_appointment_booking_settings.json` | Mon–Fri 09:00–17:00, 30-min slots, 14 days advance, one agent (`agent.one@example.test`) → capacity 1 per slot |
 | `04_customer.json` | 3 synthetic Demo Clinic customers |
 | `05_contact.json` | 4 synthetic contacts (`example.test` emails, `555-01xx` numbers) linked to the customers |
@@ -36,9 +36,9 @@ The `Demo Clinic Holidays` Holiday List is generated, not a static file: `ensure
 
 Native Frappe records in the `AI Call Center` module, synced by `bench migrate` (no custom UI): Script Reports `AI Operations KPIs` and `AI Staffing Suggestion` (roles `System Manager`, `AI Operations Manager`), three Number Cards, two Report-type Dashboard Charts and the `AI Operations` dashboard. Both reports are read-only, read every source with the caller's permissions (`ai_call_center/mis.py`), and report a missing or unreadable source as null with a reason. Definitions, the closed acceptance list and OC-19 are in [document 12 §3](../../docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md).
 
-## Nod read tools (NOD-02b)
+## Management read tools (NOD-02b; the Nod client is retired)
 
-Script Report `AI Team Queue` (Nod tool `team_queue_summary`; roles `AI Team Supervisor`, `AI Operations Manager`) and the covered read `ai_call_center.api.management_read.ticket_detail`. `ai_call_center/nod_access.py` (run after the seed on install and migrate) creates the role `AI Team Supervisor`, moves `HD Ticket.raised_by`/`contact`/`customer` to permission level 9 (Property Setters, level-9 Custom DocPerm rows for every role that reads level 7) and locks native HD Ticket reads of Nod-only supervisors to the two tools. Contract and closed acceptance list: [document 12 §2.2](../../docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md).
+Script Report `AI Team Queue` (management tool `team_queue_summary`; roles `AI Team Supervisor`, `AI Operations Manager`) and the covered read `ai_call_center.api.management_read.ticket_detail`. `ai_call_center/nod_access.py` (run after the seed on install and migrate) creates the role `AI Team Supervisor`, moves `HD Ticket.raised_by`/`contact`/`customer` to permission level 9 (Property Setters, level-9 Custom DocPerm rows for every role that reads level 7) and locks native HD Ticket reads of Nod-only supervisors to the two tools. Contract and closed acceptance list: [document 12 §2.2](../../docs/12_IMPLEMENTATION_CONTRACT_DETAILS.md).
 
 ## Tests
 

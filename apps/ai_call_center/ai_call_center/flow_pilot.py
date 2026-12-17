@@ -37,8 +37,8 @@ field). It is enforced at the gate by :mod:`ai_call_center.flow_pilot_policy`. T
 reports (the team queue and the two MIS reports) are enforced there too (C14).
 
 **Pilot: temporary restrictions** — the Flow parity PR adds ticket detail, propose action and the customer and booking
-context (``ticket_context``) to the three reports; the pilot stays synthetic-data only and Nod remains until replacement
-acceptance. Reports-only was never the end state (owner directive 2026-12-10).
+context (``ticket_context``) to the three reports; the pilot stays synthetic-data only and the Nod client was retired on
+2026-12-10 and this assistant replaces it. Reports-only was never the end state (owner directive 2026-12-10).
 """
 
 from __future__ import annotations
@@ -72,7 +72,8 @@ AGENTS: dict[str, dict[str, Any]] = {
 		"description": (
 			"Pilot (Council D2): management assistant for operations management. Pilot: temporary restrictions - "
 			"synthetic data only; ticket detail, propose action and customer and booking context run on the Flow "
-			"parity transport; Nod remains until replacement acceptance."
+			"parity transport; the Nod client was retired on 2026-12-10 "
+			"and this assistant replaces it."
 		),
 		"instructions": (
 			"You answer questions for operations management with three reports: AI Team Queue (the open tickets "
@@ -108,7 +109,8 @@ AGENTS: dict[str, dict[str, Any]] = {
 			"eligible agent is available and do not call request_action. If the user names a person instead of an "
 			"alias, say that you can assign only by alias and list the aliases in assignable.\n"
 			"Pilot: temporary restrictions. Typed contact details and customer names are refused before they reach "
-			"you, and Nod remains until replacement acceptance. Refer to tickets by id, never by customer name."
+			"you, and the Nod client was retired on 2026-12-10 and this assistant replaces it. "
+			"Refer to tickets by id, never by customer name."
 		),
 	},
 }
