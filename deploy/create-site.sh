@@ -150,8 +150,9 @@ if [ -n "${common_plan}" ]; then
     exit 1
   fi
   # The websocket reads common_site_config.json only at its start, and nginx resolves the websocket
-  # only at its own start, so restart the websocket first, then the frontend. This runs right after
-  # the write, before anything else can fail: a retry finds nothing to change and would not restart.
+  # only at its own start, so restart the websocket first, then the frontend. Only the re-read above
+  # runs between the write and the restart. If the script stops in between, a retry finds nothing to
+  # change and does not restart: then restart websocket and frontend by hand.
   "${FRAPPE_COMPOSE[@]}" restart websocket
   "${FRAPPE_COMPOSE[@]}" restart frontend
 fi
