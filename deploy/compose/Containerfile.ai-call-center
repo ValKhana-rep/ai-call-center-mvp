@@ -115,6 +115,13 @@ RUN set -eux; \
     test "$(grep -c 'access_log' /etc/nginx/nginx.conf)" = 0; \
     test "$(grep -c '^error_log /var/log/nginx/error.log;$' /etc/nginx/nginx.conf)" = 1; \
     sed -i 's|^error_log /var/log/nginx/error.log;$|error_log /var/log/nginx/error.log error;|' /etc/nginx/nginx.conf; \
+    # socket.io opened by IP address or another name (deploy/README.md section 11): in `location /socket.io` \
+    # only, send Host = the site name, the name nginx already sends as Origin, so Frappe's Host/Origin check \
+    # passes. Fail the build unless the stock Origin line is found once and @webserver keeps Host $host. \
+    test "$(grep -c '^[[:space:]]*proxy_set_header Origin \$proxy_x_forwarded_proto://\${FRAPPE_SITE_NAME_HEADER};$' /templates/nginx/frappe.conf.template)" = 1; \
+    sed -i '/^[[:space:]]*proxy_set_header Origin \$proxy_x_forwarded_proto:\/\/\${FRAPPE_SITE_NAME_HEADER};$/{n;s|^\([[:space:]]*\)proxy_set_header Host \$host;$|\1proxy_set_header Host ${FRAPPE_SITE_NAME_HEADER};|}' /templates/nginx/frappe.conf.template; \
+    test "$(grep -c '^[[:space:]]*proxy_set_header Host \${FRAPPE_SITE_NAME_HEADER};$' /templates/nginx/frappe.conf.template)" = 1; \
+    test "$(grep -c '^[[:space:]]*proxy_set_header Host \$host;$' /templates/nginx/frappe.conf.template)" = 1; \
     ln -sf /dev/stdout /var/log/nginx/access.log && ln -sf /dev/stderr /var/log/nginx/error.log; \
     touch /run/nginx.pid; \
     chgrp -R 0 /home/frappe /etc/nginx /var/log/nginx /var/lib/nginx /run; \
