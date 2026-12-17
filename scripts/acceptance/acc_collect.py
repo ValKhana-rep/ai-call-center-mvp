@@ -18,7 +18,8 @@ It never reads site configuration files: ``bench show-config`` can expose secret
 ``allow_tests``,
 ``mute_emails`` and the scheduler state are therefore NOT collected here; they are evidenced by the
 same-run host refresh postcheck (the operator's evidence of that run), and the row lists them as not
-proven. Nod and n8n versions are not pinned in ``deploy/pins.json``, so they are not recorded.
+proven. n8n and LiveKit agent versions are not pinned in ``deploy/pins.json``, so they are not
+recorded.
 
 Before any credential is sent the site must prove it is the marked, allowlisted demo site (see
 ``acc_docker.require_demo_site``).
@@ -291,8 +292,8 @@ def build_records(manifest: dict[str, object], location: str) -> list[EvidenceRe
                 "developer_mode, allow_tests, mute_emails and the scheduler are not read here: "
                 "bench get-config does not exist on pinned Frappe 16.56.0 and bench show-config "
                 "can expose secrets. They are evidenced by the same-run host refresh postcheck. "
-                "Nod and n8n are not pinned in the repo. Local checkout HEAD is not the deployed "
-                "revision."
+                "n8n and LiveKit agents are not pinned in the repo. Local checkout HEAD is not "
+                "the deployed revision."
             ),
             label=LABEL_LIVE,
             tier=TIER,
