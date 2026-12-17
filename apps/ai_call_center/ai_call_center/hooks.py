@@ -64,6 +64,8 @@ before_job = [
 	"ai_call_center.upstream_guard.install_identity_filters",
 	# I2b C3 (docs/12 §2.7): marks a Flow background tool job, so the in-process ACC path refuses it.
 	"ai_call_center.flow_guard.mark_flow_background_job",
+	# README 5.1 setting 1 at run time: refuses Insights' Data Store import job for a protected table, before it reads a row.
+	"ai_call_center.insights_security.refuse_protected_import_job",
 ]
 
 scheduler_events = {

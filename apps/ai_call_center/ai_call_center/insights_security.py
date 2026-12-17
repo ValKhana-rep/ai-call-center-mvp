@@ -27,8 +27,16 @@ The rules are a pure function of a snapshot (``violations``), so they are unit-t
 ``read_snapshot`` is the only Frappe-bound part. Frappe is imported lazily so this module loads
 without a bench.
 
+Insights 3.51.2 copies a table into the Data Store in one job only (``DATA_STORE_IMPORT_JOB``). Five entry points
+queue it: ``insights.api.data_store.import_table``, ``Insights Table v3.import_to_warehouse``, ``Insights Query
+v3.refresh_stored_tables``, the scheduled ``insights.api.data_store.sync_tables``, and a query run with
+``use_live_connection`` = 0 (``WarehouseTable.get_ibis_table``; the DocType default is 0). Frappe runs ``before_job``
+hooks before the job method and a raise ends the job (``frappe/utils/background_jobs.py`` ``_execute_job``), so one
+hook covers all five.
+
 Settings (section 5.1):
-1. No stored (Data Store) copy of a protected table.
+1. No stored (Data Store) copy of a protected table. The import job for one is refused at run time
+   (``refuse_protected_import_job``); a copy that exists anyway fails the migrate.
 2. AI Action Log is excluded from every Insights table, query, chart and dashboard. A listed (not stored) table
    row is deleted by the remediation above; a stored copy, an ``Insights Table Import Log`` entry for the log, or
    a query, chart or dashboard that names the log, fails the migrate.
@@ -54,6 +62,9 @@ ROLE_ADMIN = "Insights Admin"
 ADMIN_OWNER = "Administrator"
 MAX_NAMED_ADMINS = 2
 AI_ACTION_LOG = "AI Action Log"
+DATA_STORE_IMPORT_JOB = (
+	"insights.insights.doctype.insights_data_source_v3.data_warehouse.execute_warehouse_table_import"
+)
 PUBLIC_VISIBILITY = frozenset({"Public", "Everyone"})
 INSIGHTS_ROLES = ("Insights User", "Insights Admin")
 
@@ -312,6 +323,53 @@ def enforce_download_off() -> None:
 	import frappe
 
 	frappe.db.set_single_value("Insights Settings", "allow_download", 0)
+
+
+def _import_table(table: Any) -> str:
+	"""Mirrors Insights' ``insights_table_v3.strip_schema_prefix``: ``public.tabHD Ticket`` -> ``tabHD Ticket``."""
+	name = str(table or "")
+	_schema, separator, rest = name.partition(".")
+	return rest if separator and rest.startswith("tab") else name
+
+
+def is_protected_import_job(method: Any, kwargs: Any, protected: frozenset[str]) -> bool:
+	"""Pure. Whether the background job ``method(**kwargs)`` is Insights' Data Store import of a protected table, by
+	the same rule as setting 1 in ``violations``. A job without a usable ``table_name`` counts as protected (fails
+	closed). Keyed on the table name only, like setting 1, whatever the data source."""
+	if method != DATA_STORE_IMPORT_JOB:
+		return False
+	table = kwargs.get("table_name") if isinstance(kwargs, dict) else None
+	return _is_protected(_import_table(table), protected)
+
+
+def acc_protected_tables() -> frozenset[str]:
+	"""The set ``read_snapshot`` gives ``violations``: the ACC protected and audited DocTypes."""
+	from ai_call_center.boundary import AUDITED_DOCTYPES
+
+	return frozenset(AUDITED_DOCTYPES)
+
+
+def refuse_protected_import_job(
+	method: str | None = None, kwargs: dict[str, Any] | None = None, **_ignored: Any
+) -> None:
+	"""``before_job`` hook (setting 1 at run time). Frappe calls it as ``frappe.call(hook, method=<job method name>,
+	kwargs=<job kwargs>, transaction_type="job")``; the import job's kwargs are ``data_source`` and ``table_name``.
+	Raises before Insights reads a row, so a refused job writes no copy and no import log. Returns at once for any
+	other job, without loading the protected set."""
+	if method != DATA_STORE_IMPORT_JOB:
+		return
+	if not is_protected_import_job(method, kwargs, acc_protected_tables()):
+		return
+	import frappe
+
+	table = str(kwargs.get("table_name") or "") if isinstance(kwargs, dict) else ""
+	label = table or "a table with no name"
+	frappe.logger("ai_call_center").warning("insights_security: refused the Data Store import of %s", label)
+	frappe.throw(
+		f"Insights may not copy {label} into its Data Store: it is a protected table "
+		"(deploy/README.md section 5.1, setting 1). Run the query on the live connection instead.",
+		frappe.PermissionError,
+	)
 
 
 def removable_action_log_tables(snapshot: Snapshot) -> tuple[str, ...]:
