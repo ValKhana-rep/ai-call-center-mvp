@@ -416,7 +416,7 @@ def _snap_dir(sandbox: Sandbox) -> Path:
 
 
 def _rt(body: str) -> str:
-    """Point the sourced script at the repository's helper (deployments copy it to ACC_REFRESH_DIR)."""
+    """Point the sourced script at the repo helper (deployments copy it to ACC_REFRESH_DIR)."""
     return f'REALTIME_CONF="{REALTIME_CONF.as_posix()}"\n' + body
 
 
@@ -1015,7 +1015,7 @@ def test_realtime_site_port_already_set_is_left_alone(sandbox: Sandbox, stored: 
 
 
 @needs_bash
-@pytest.mark.parametrize("published", ["0.0.0.0:80", "[::]:443"])  # noqa: S104
+@pytest.mark.parametrize("published", ["0.0.0.0:80", "[::]:443"])
 def test_realtime_site_port_not_needed_on_80_or_443(sandbox: Sandbox, published: str) -> None:
     sandbox.write_site({})
     result = sandbox.run(_rt("apply_realtime_site\n"), FAKE_PORT=published)
