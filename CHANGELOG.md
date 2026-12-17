@@ -24,6 +24,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(insights): refuse Data Store imports of protected tables at run time (README 5.1 setting 1)
+
+- Found on a live site: a chart over a protected table (`HD Ticket`) made Insights import the whole table into its Data Store, which ignores Desk permissions. The next migrate then failed on setting 1, so one click could break the next upgrade. Nothing stopped the copy at run time.
+- Fix: a `before_job` hook, `insights_security.refuse_protected_import_job`, refuses the Insights Data Store import job (`execute_warehouse_table_import`) for a protected table before it reads a row, with the same table rule as setting 1. `assert_compliant` also writes `enable_data_store = 0` on each migrate as a UI layer; it is not the control. The eight other AI DocTypes stay listed on purpose and are now recorded as intended.
+- Tests and manifest: 4 Frappe tests added to `ai_call_center.tests.test_insights_security` (manifest 31 to 35, `ci/frappe_min_tests.txt` 1701 to 1705); 5 root tests in `tests/test_insights_policy.py` and 1 hook pin in `tests/test_hooks_single_assignment.py`.
+
 ## Unreleased: fix(insights): remediate the AI Action Log table listing so the migrate after `install-app insights` passes (cutover blocker, final OMEN rehearsal F-1)
 
 - On a site where `ai_call_center` is already installed (the Hub), `install-app insights` followed by `bench migrate` failed in `insights_security.assert_compliant` ("Setting 2: Insights table ... reads AI Action Log"): Insights lists every site table, `tabAI Action Log` included, and every migrate re-creates the row (`sync_fixtures` -> `Insights Data Source v3.on_update` -> `update_table_list`) before any `after_migrate` hook. The throw also rolled back `enforce_download_off()`, so `allow_download` stayed 1. CI passed only because `create-site.sh` installs Insights before `ai_call_center`.

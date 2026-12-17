@@ -9,6 +9,9 @@
   Data Source save, ``refuse_action_log_table`` on an Insights Table write) are run over the same kind of fake.
   The CI site does not install Insights and the CI gate refuses skipped tests, so there is no live-site test here;
   the live checks are OMEN rehearsal probes R-1 and R-11 (deploy/README.md 5.1).
+* ``refuse_protected_import_job`` (``before_job`` hook, setting 1 at run time): Insights' Data Store import job is
+  refused for a protected table and passes for any other table or job; a test pins that Frappe runs the hook before
+  the job method, so the import never starts.
 
 Synthetic names only.
 """
@@ -21,6 +24,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
+from frappe.utils import background_jobs
 
 from ai_call_center import insights_security as sec
 from ai_call_center.boundary import AUDITED_DOCTYPES
@@ -198,7 +202,10 @@ class InsightsAssertCompliantTests(FrappeTestCase):
 		site = FakeInsightsSite(installed=True, allow_download=True)  # Insights ships allow_download on
 		with site.patched():
 			sec.assert_compliant()
-		self.assertEqual(site.writes, [("Insights Settings", "allow_download", 0)])
+		self.assertEqual(
+			site.writes,
+			[("Insights Settings", "allow_download", 0), ("Insights Settings", "enable_data_store", 0)],
+		)
 		self.assertFalse(site.allow_download)
 		self.assertEqual(sec.violations(site.snapshot()), [])
 
@@ -238,11 +245,15 @@ class InsightsAssertCompliantTests(FrappeTestCase):
 		self.assertEqual([row.name for row in site.tables], ["s2", "s3"])
 		self.assertFalse(site.allow_download)
 		self.assertFalse(site.committed_download)
-		self.assertEqual(site.writes, [("Insights Settings", "allow_download", 0)])
+		self.assertEqual(
+			site.writes,
+			[("Insights Settings", "allow_download", 0), ("Insights Settings", "enable_data_store", 0)],
+		)
 		self.assertEqual(
 			site.events,
 			[
 				("set", "Insights Settings", "allow_download", 0),
+				("set", "Insights Settings", "enable_data_store", 0),
 				("commit",),  # setting 6 is durable before anything can throw
 				("delete", "Insights Table v3", ("caf7403814",)),
 				("commit",),
@@ -266,7 +277,7 @@ class InsightsAssertCompliantTests(FrappeTestCase):
 		)
 		with site.patched():
 			sec.assert_compliant()
-		self.assertEqual([event[0] for event in site.events], ["set", "commit"])
+		self.assertEqual([event[0] for event in site.events], ["set", "set", "commit"])
 
 	def test_a_stored_action_log_copy_is_never_deleted_and_fails_the_migrate(self):
 		"""Fails closed: a Data Store copy of the log is data, not a listing. Download is still off and committed."""
@@ -420,3 +431,89 @@ class InsightsImportLogTests(FrappeTestCase):
 			sec.assert_compliant()
 		self.assertIn("Setting 1 and 2: Insights Table Import Log log1", str(caught.exception))
 		self.assertFalse(site.committed_download)
+
+
+class InsightsDataStoreImportGuardTests(FrappeTestCase):
+	"""Setting 1 at run time: the ``before_job`` hook refuses Insights' Data Store import job for a protected table."""
+
+	HOOK = "ai_call_center.insights_security.refuse_protected_import_job"
+	OTHER_AI_TABLES = (
+		"tabAI Confirmation",
+		"tabAI Event Delivery",
+		"tabAI Handoff Grant",
+		"tabAI Management Proposal",
+		"tabAI Operation",
+		"tabAI Operation Event",
+		"tabAI Session",
+		"tabAI Verification Challenge",
+	)
+
+	def run_hook(self, method, kwargs):
+		return frappe.call(self.HOOK, method=method, kwargs=kwargs, transaction_type="job")
+
+	def test_the_guard_is_a_before_job_hook(self):
+		self.assertIn(self.HOOK, frappe.get_hooks("before_job"))
+		self.assertEqual(sec.acc_protected_tables(), frozenset(AUDITED_DOCTYPES))
+
+	def test_a_data_store_import_of_a_protected_table_is_refused(self):
+		tables = (
+			"tabHD Ticket",
+			"HD Ticket",
+			"tabAppointment",
+			"tabContact",
+			"tabTP Call Log",
+			"tabHD Article",
+			"tabAI Action Log",
+			*self.OTHER_AI_TABLES,
+			"public.tabHD Ticket",
+			"",
+			None,
+		)
+		for table in tables:
+			with self.subTest(table=table):
+				with self.assertRaises(frappe.PermissionError) as caught:
+					self.run_hook(
+						sec.DATA_STORE_IMPORT_JOB, {"data_source": "Site DB", "table_name": table}
+					)
+				self.assertIn("setting 1", str(caught.exception))
+		for kwargs in ({}, {"data_source": "Site DB"}, None):
+			with self.subTest(kwargs=kwargs):
+				with self.assertRaises(frappe.PermissionError):
+					self.run_hook(sec.DATA_STORE_IMPORT_JOB, kwargs)
+
+	def test_other_tables_and_other_jobs_are_not_refused(self):
+		for table in ("tabItem", "Item", "tabSales Invoice", "tabInsights Query v3"):
+			with self.subTest(table=table):
+				self.run_hook(sec.DATA_STORE_IMPORT_JOB, {"data_source": "Site DB", "table_name": table})
+		protected = {"data_source": "Site DB", "table_name": "tabHD Ticket"}
+		for method in (
+			"frappe.sessions.clear_expired_sessions",
+			"insights.api.data_store.sync_tables",
+			"insights.insights.doctype.insights_table_import_job.insights_table_import_job.execute_table_import_job",
+			"",
+			None,
+		):
+			with self.subTest(method=method):
+				self.run_hook(method, protected)
+
+	def test_frappe_runs_the_guard_before_the_import_job_and_the_import_never_starts(self):
+		"""Pins the Frappe 16.65 ordering the guard depends on: ``before_job`` hooks run before the job method."""
+		ran: list[dict] = []
+
+		def execute_warehouse_table_import(data_source, table_name):
+			ran.append({"data_source": data_source, "table_name": table_name})
+
+		module, _dot, name = sec.DATA_STORE_IMPORT_JOB.rpartition(".")
+		execute_warehouse_table_import.__module__ = module
+		execute_warehouse_table_import.__qualname__ = name
+		with self.assertRaises(frappe.PermissionError):
+			background_jobs.execute_job(
+				frappe.local.site,
+				execute_warehouse_table_import,
+				None,
+				None,
+				{"data_source": "Site DB", "table_name": "tabHD Ticket"},
+				user=frappe.session.user,
+				is_async=False,
+			)
+		self.assertEqual(ran, [])

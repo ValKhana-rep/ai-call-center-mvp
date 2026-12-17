@@ -5,6 +5,8 @@
 * Decision 4: an Insights role gives no AI-assistant or Flow access. Setting 7 of
   ``insights_security`` (no AI access role on an Insights role, no Insights grant on an AI or
   protected DocType).
+* Setting 1 at run time: the ``before_job`` hook refuses Insights' Data Store import job for a
+  protected table, and ``assert_compliant`` writes ``enable_data_store`` = 0 as a second layer.
 
 Dashboards are deferred until the owner approves the MIS/DSS requirements, so nothing here depends
 on a dashboard definition. ``insights_security`` is loaded by path, so the app package (which needs
@@ -110,7 +112,8 @@ class _FakeSite:
 
     def set_single_value(self, doctype: str, field: str, value: int) -> None:
         self.events.append(("set", doctype, field, value))
-        self.allow_download = bool(value)
+        if field == "allow_download":
+            self.allow_download = bool(value)
 
     def commit(self) -> None:
         self.events.append(("commit",))
@@ -167,6 +170,7 @@ def test_hub_order_the_action_log_listing_is_removed_after_download_is_committed
     assert site.allow_download is False and site.committed_download is False
     assert site.events == [
         ("set", "Insights Settings", "allow_download", 0),
+        ("set", "Insights Settings", "enable_data_store", 0),
         ("commit",),
         ("delete", "Insights Table v3", ("caf7403814",)),
         ("commit",),
@@ -225,8 +229,13 @@ def _frappe_that_throws(monkeypatch: Any) -> None:
     def throw(message: str, exc: type = _Boom) -> None:
         raise exc(message)
 
+    logger = types.SimpleNamespace(warning=lambda *args, **kwargs: None)
     monkeypatch.setitem(
-        sys.modules, "frappe", types.SimpleNamespace(PermissionError=PermissionError, throw=throw)
+        sys.modules,
+        "frappe",
+        types.SimpleNamespace(
+            PermissionError=PermissionError, throw=throw, logger=lambda name: logger
+        ),
     )
 
 
@@ -381,3 +390,118 @@ def test_update_tables_wrapper_is_wired_in_the_registry_the_hooks_and_the_guard_
     assert 'methods=["POST"]' in block
     # hooks.py maps the dotted native to the wrapper (override_whitelisted_methods).
     assert f'"{native}": (\n\t\t"{wrapper}"\n\t)' in hooks or f'"{native}": "{wrapper}"' in hooks
+
+
+# Setting 1 at run time (Insights 3.51.2 Data Store import job, refused by a before_job hook).
+
+IMPORT_JOB = sec.DATA_STORE_IMPORT_JOB
+
+
+def test_the_import_job_guard_refuses_exactly_what_setting_1_forbids() -> None:
+    for table in (
+        "tabHD Ticket",
+        "HD Ticket",
+        "tabAppointment",
+        "tabContact",
+        "tabTP Call Log",
+        "tabAI Session",
+        "tabAI Action Log",
+    ):
+        assert sec.is_protected_import_job(IMPORT_JOB, {"table_name": table}, PROTECTED), table
+        found = sec.violations(_snap(tables=(sec.TableRow("T", table, True),)))
+        assert any(p.startswith("Setting 1:") for p in found), (table, found)
+    for table in ("tabItem", "Item"):
+        assert not sec.is_protected_import_job(IMPORT_JOB, {"table_name": table}, PROTECTED)
+        found = sec.violations(_snap(tables=(sec.TableRow("T", table, True),)))
+        assert not any(p.startswith("Setting 1") for p in found), (table, found)
+
+
+def test_the_import_job_guard_fails_closed_on_no_table_name() -> None:
+    for kwargs in ({}, None, "not a dict", {"table_name": ""}, {"table_name": None}):
+        assert sec.is_protected_import_job(IMPORT_JOB, kwargs, PROTECTED), kwargs
+    assert sec.is_protected_import_job(IMPORT_JOB, {"table_name": "public.tabHD Ticket"}, PROTECTED)
+    assert not sec.is_protected_import_job(IMPORT_JOB, {"table_name": "public.tabItem"}, PROTECTED)
+
+
+def test_the_import_job_guard_ignores_every_other_job() -> None:
+    assert sec.DATA_STORE_IMPORT_JOB == (
+        "insights.insights.doctype.insights_data_source_v3."
+        "data_warehouse.execute_warehouse_table_import"
+    )
+    protected = {"table_name": "tabHD Ticket"}
+    for method in (
+        "frappe.sessions.clear_expired_sessions",
+        "insights.api.data_store.sync_tables",
+        "insights.insights.doctype.insights_table_import_job."
+        "insights_table_import_job.execute_table_import_job",
+        "",
+        None,
+    ):
+        assert not sec.is_protected_import_job(method, protected, PROTECTED), method
+
+
+def test_the_before_job_hook_raises_for_a_protected_import_and_returns_for_the_rest(
+    monkeypatch: Any,
+) -> None:
+    _frappe_that_throws(monkeypatch)
+    monkeypatch.setattr(sec, "acc_protected_tables", lambda: PROTECTED)
+    try:
+        sec.refuse_protected_import_job(
+            method=IMPORT_JOB,
+            kwargs={"data_source": "Site DB", "table_name": "tabHD Ticket"},
+            transaction_type="job",
+        )
+    except PermissionError as error:
+        assert "tabHD Ticket" in str(error) and "setting 1" in str(error)
+    else:
+        raise AssertionError("a protected Data Store import must be refused")
+    assert (
+        sec.refuse_protected_import_job(
+            method=IMPORT_JOB,
+            kwargs={"data_source": "Site DB", "table_name": "tabItem"},
+            transaction_type="job",
+        )
+        is None
+    )
+
+    def unloaded() -> frozenset[str]:
+        raise AssertionError("another job must not load the protected set")
+
+    monkeypatch.setattr(sec, "acc_protected_tables", unloaded)
+    assert (
+        sec.refuse_protected_import_job(
+            method="frappe.sessions.clear_expired_sessions",
+            kwargs={"table_name": "tabHD Ticket"},
+            transaction_type="job",
+        )
+        is None
+    )
+
+
+def test_the_other_ai_doctypes_stay_listed_and_only_a_stored_copy_is_a_breach(
+    monkeypatch: Any,
+) -> None:
+    names = (
+        "AI Confirmation",
+        "AI Event Delivery",
+        "AI Handoff Grant",
+        "AI Management Proposal",
+        "AI Operation",
+        "AI Operation Event",
+        "AI Session",
+        "AI Verification Challenge",
+    )
+    unstored = tuple(sec.TableRow(f"u{i}", f"tab{name}", False) for i, name in enumerate(names))
+    snapshot = _snap(tables=unstored)
+    assert sec.violations(snapshot) == []
+    assert sec.removable_action_log_tables(snapshot) == ()
+    site = _FakeSite(list(unstored))
+    site.install(monkeypatch)
+    sec.assert_compliant()  # listing is not a breach: no delete, no failure
+    assert [row.name for row in site.tables] == [row.name for row in unstored]
+    assert all(event[0] != "delete" for event in site.events)
+    for i, name in enumerate(names):
+        stored = sec.TableRow(f"s{i}", f"tab{name}", True)
+        found = sec.violations(_snap(tables=(stored,)))
+        assert len(found) == 1 and found[0].startswith("Setting 1:"), (name, found)
+        assert sec.is_protected_import_job(IMPORT_JOB, {"table_name": f"tab{name}"}, PROTECTED)

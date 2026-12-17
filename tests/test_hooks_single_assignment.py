@@ -273,3 +273,10 @@ def test_the_insights_update_tables_call_is_overridden() -> None:
     assert _string(methods["insights.api.data_sources.update_data_source_tables"]) == (
         "ai_call_center.upstream_guard.insights_update_data_source_tables"
     )
+
+
+def test_the_insights_data_store_import_guard_is_a_before_job_hook() -> None:
+    # README 5.1 setting 1 at run time. Frappe runs before_job hooks before the job method, and a
+    # raise ends the job (frappe/utils/background_jobs.py _execute_job).
+    (before_job,) = _assignments()["before_job"]
+    assert "ai_call_center.insights_security.refuse_protected_import_job" in _strings(before_job)
