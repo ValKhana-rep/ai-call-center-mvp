@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,16 @@ def test_repository_pins_are_valid_and_match_containerfile_frontend() -> None:
     requirements = (REPO_ROOT / data["bench"]["requirements"]).read_text(encoding="utf-8")
     assert f"frappe-bench=={data['bench']['version']}" in requirements
     assert "--hash=sha256:" in requirements
+
+
+def test_redis_cache_image_is_redis_8_with_a_digest() -> None:
+    # Helpdesk's KB index (FT.CREATE) runs on redis_cache; Redis 7.4 has no RediSearch.
+    text = (REPO_ROOT / "deploy" / "compose" / "compose.pins.yaml").read_text(encoding="utf-8")
+    match = re.search(r"^  redis-cache:\n(?:    .*\n)*?    image: (\S+)$", text, re.MULTILINE)
+    assert match is not None
+    assert match.group(1) == (
+        "redis:8.6.8-alpine@sha256:91c71f9ea78fa3fe268ff832a985c48e592244f707993773f8b3e1b244ac1137"
+    )
 
 
 UPPER_SHA = "8E10A348DAAA93853DE8C36DC55EC789A440C219"
