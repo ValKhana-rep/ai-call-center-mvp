@@ -2,6 +2,8 @@ services:
   db:
     image: mariadb:11.8.8@sha256:24e76fcec8c003a0362d0dd53f4806e7e79458d7fdeaf47437760e19496f5a9c
   redis-cache:
-    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    # Redis 8 bundles the RediSearch module (FT.* commands) that Helpdesk's knowledge-base index needs.
+    # redis:8.6.8-alpine multi-arch index digest (Docker Hub, 2026-10-26 release; >=2wk). amd64 and arm64 only.
+    image: redis:8.6.8-alpine@sha256:91c71f9ea78fa3fe268ff832a985c48e592244f707993773f8b3e1b244ac1137
   redis-queue:
     image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
