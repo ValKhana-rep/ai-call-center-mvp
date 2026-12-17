@@ -78,7 +78,7 @@ NOT_COLLECTED = (
     "enable_frappe_logger",
     "server_script_enabled",
 )
-NOT_PINNED = ("n8n", "Nod (per instance)", "LiveKit agents (agent/ uv lock)")
+NOT_PINNED = ("n8n", "LiveKit agents (agent/ uv lock)")
 PINNED_NAMES = ("frappe", "erpnext", "helpdesk", "crm", "telephony")
 # The ``System Settings`` fields this script requests. Only these are kept from the answer: an
 # unexpected extra field (a misconfigured read identity, a changed endpoint) is never recorded.

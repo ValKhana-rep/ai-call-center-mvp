@@ -1,4 +1,4 @@
-"""A-10 acceptance fixtures: due dates, free slots, manifest, identities, SUP-A, Nod map, reruns.
+"""A-10 acceptance fixtures: due dates, free slots, manifest, identities, SUP-A readiness, reruns.
 
 Covers deploy/refresh/fixtures.py. That file runs inside the Hub's backend container, where frappe
 is importable. Here it is loaded with a stub `frappe` module. The stub is a small in-memory site, so
@@ -252,7 +252,7 @@ def site(fx: Any, monkeypatch: pytest.MonkeyPatch) -> FakeSite:
     fx.REPORT.clear()
     fx.FAILURES.clear()
     fx.TEAM_NAMES.clear()
-    fx.NOD_STATE["ready"] = False
+    fx.SUP_A_STATE["ready"] = False
     return fake_site
 
 
@@ -370,25 +370,10 @@ def test_booking_duration_comes_from_settings_and_falls_back_to_30_minutes(
     assert fx.booking_duration() == 30
 
 
-def test_nod_test_map_names_only_fixtures_that_exist_and_uses_sup_a(fx: Any) -> None:
-    subjects = {subject for subject, _t, _a, _k in fx.TICKETS}
-    seen = set()
-    for entry in fx.NOD_TEST_MAP:
-        seen.add(entry["nod_test"])
-        assert entry["principal"] == fx.SUP_A == "nod-feasibility-sup@example.test", entry[
-            "nod_test"
-        ]
-        for key in ("ticket", "own_team_ticket", "out_of_team_ticket"):
-            if key in entry:
-                assert entry[key] in subjects, (entry["nod_test"], entry[key])
-    assert {"TKT-01", "FRP-01", "FRP-02", "PRM-01", "TKT-03", "TKT-05"} == seen
-
-
 def test_sup_a_is_never_created_or_keyed_by_the_fixtures(fx: Any) -> None:
     assert fx.SUP_A not in [email for email, _f, _l, _r in fx.USERS]
     for members in fx.TEAMS.values():
         assert fx.SUP_A not in members
-    assert "ai.supervisor@example.test" not in {p["principal"] for p in fx.NOD_TEST_MAP}
 
 
 def test_sup_a_with_the_role_is_a_membership_only_change_and_gets_no_hd_agent(
@@ -400,7 +385,7 @@ def test_sup_a_with_the_role_is_a_membership_only_change_and_gets_no_hd_agent(
     assert site.users[fx.SUP_A]["roles"] == [SUP_ROLE]  # roles untouched
     assert site.hd_agents == [] and site.hd_agent_inserts == []  # never an HD Agent
     assert fx.SUP_A in site.teams["HD-TEAM-A"]["users"]
-    assert fx.NOD_STATE["ready"] is True
+    assert fx.SUP_A_STATE["ready"] is True
     assert fx.FAILURES == []
 
 
@@ -410,12 +395,12 @@ def test_sup_a_ignores_automatic_roles_but_not_any_other_extra_role(
     site.add_user(fx.SUP_A, [SUP_ROLE, "Desk User"])  # Frappe-added, not a fixture grant
     _with_team_a(site, fx)
     fx.ensure_sup_a(fx.SUP_A)
-    assert fx.NOD_STATE["ready"] is True
+    assert fx.SUP_A_STATE["ready"] is True
     site.add_user(fx.SUP_A, [SUP_ROLE, "Agent"])
-    fx.NOD_STATE["ready"] = False
+    fx.SUP_A_STATE["ready"] = False
     fx.ensure_sup_a(fx.SUP_A)
     assert fx.REPORT[-1] == "SUP-A missing or wrong role: skipped"
-    assert fx.NOD_STATE["ready"] is False
+    assert fx.SUP_A_STATE["ready"] is False
 
 
 def test_sup_a_missing_is_skipped_not_created_and_marks_the_map_not_ready(
@@ -426,7 +411,7 @@ def test_sup_a_missing_is_skipped_not_created_and_marks_the_map_not_ready(
     assert fx.SUP_A not in site.users
     assert fx.SUP_A not in site.teams["HD-TEAM-A"]["users"]
     assert fx.REPORT == ["SUP-A missing or wrong role: skipped"]
-    assert fx.NOD_STATE["ready"] is False
+    assert fx.SUP_A_STATE["ready"] is False
     assert fx.FAILURES == []
 
 
@@ -440,7 +425,7 @@ def test_sup_a_without_the_supervisor_role_is_skipped_and_roles_are_kept(
     assert site.hd_agent_inserts == []
     assert fx.SUP_A not in site.teams["HD-TEAM-A"]["users"]
     assert fx.REPORT == ["SUP-A missing or wrong role: skipped"]
-    assert fx.NOD_STATE["ready"] is False
+    assert fx.SUP_A_STATE["ready"] is False
 
 
 def test_sup_a_disabled_is_skipped_and_the_map_is_not_ready(fx: Any, site: FakeSite) -> None:
@@ -453,7 +438,7 @@ def test_sup_a_disabled_is_skipped_and_the_map_is_not_ready(fx: Any, site: FakeS
     assert site.hd_agent_inserts == []
     assert fx.SUP_A not in site.teams["HD-TEAM-A"]["users"]
     assert fx.REPORT == ["SUP-A disabled: skipped"]
-    assert fx.NOD_STATE["ready"] is False
+    assert fx.SUP_A_STATE["ready"] is False
     assert fx.FAILURES == []
 
 
@@ -463,7 +448,7 @@ def test_sup_a_already_a_member_is_a_no_op(fx: Any, site: FakeSite) -> None:
     fx.ensure_sup_a(fx.SUP_A)
     assert fx.REPORT == []
     assert site.teams["HD-TEAM-A"]["users"] == [fx.SUP_A]
-    assert fx.NOD_STATE["ready"] is True
+    assert fx.SUP_A_STATE["ready"] is True
 
 
 def test_sup_a_with_an_active_hd_agent_is_not_usable_and_not_ready(fx: Any, site: FakeSite) -> None:
@@ -476,11 +461,11 @@ def test_sup_a_with_an_active_hd_agent_is_not_usable_and_not_ready(fx: Any, site
     # no membership change while the record is active
     assert fx.SUP_A not in site.teams["HD-TEAM-A"]["users"]
     assert fx.REPORT == ["SUP-A active HD Agent: skipped (deactivate it by hand, see README)"]
-    assert fx.NOD_STATE["ready"] is False
+    assert fx.SUP_A_STATE["ready"] is False
     assert site.users[fx.SUP_A]["roles"] == [SUP_ROLE]  # roles untouched
     # record neither deleted nor changed
     assert len(site.hd_agents) == 1 and site.hd_agents[0]["is_active"] == 1
-    assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is False
+    assert fx.collect_manifest(NOW, DAYS)["sup_a_ready"] is False
     assert fx.FAILURES == []
 
 
@@ -490,9 +475,9 @@ def test_sup_a_becoming_active_after_its_membership_step_makes_the_map_not_ready
     site.add_user(fx.SUP_A, [SUP_ROLE])
     _with_team_a(site, fx)
     fx.ensure_sup_a(fx.SUP_A)
-    assert fx.NOD_STATE["ready"] is True
+    assert fx.SUP_A_STATE["ready"] is True
     site.hd_agents.append({"user": fx.SUP_A, "is_active": 1})  # appears later in the run
-    assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is False
+    assert fx.collect_manifest(NOW, DAYS)["sup_a_ready"] is False
 
 
 def test_sup_a_with_an_inactive_hd_agent_is_still_usable(fx: Any, site: FakeSite) -> None:
@@ -501,7 +486,7 @@ def test_sup_a_with_an_inactive_hd_agent_is_still_usable(fx: Any, site: FakeSite
     _with_team_a(site, fx)
     assert fx.sup_a_usable(fx.SUP_A) is True
     fx.ensure_sup_a(fx.SUP_A)
-    assert fx.NOD_STATE["ready"] is True
+    assert fx.SUP_A_STATE["ready"] is True
 
 
 def test_hd_agent_insert_adds_the_agent_role_as_helpdesk_does(fx: Any, site: FakeSite) -> None:
@@ -615,7 +600,7 @@ def test_manifest_identities_block_and_overdue_lists_are_separate(fx: Any) -> No
         slots=[],
         customers=[],
         identities=identities,
-        nod_ready=False,
+        sup_a_ready=False,
     )
     assert set(manifest["identities"]) == {
         "SUP-A",
@@ -636,8 +621,7 @@ def test_manifest_identities_block_and_overdue_lists_are_separate(fx: Any) -> No
     }
     assert "response-only" in manifest["overdue_definition"]["overdue_response"]
     assert manifest["overdue_definition"]["listed_separately"] is True
-    assert manifest["nod_test_map_ready"] is False
-    assert manifest["nod_test_map_principal"] == fx.SUP_A
+    assert manifest["sup_a_ready"] is False
     dumped = json.dumps(manifest, sort_keys=True).lower()
     for forbidden in ("password", "api_key", "api_secret", "token", "secret", "+1-876"):
         assert forbidden not in dumped, forbidden
@@ -667,10 +651,10 @@ def test_manifest_user_rows_use_the_key_user_not_email(fx: Any) -> None:
     assert all("email" not in row for row in manifest["identities"].values())
 
 
-def test_nod_ready_flag_follows_sup_a_state(fx: Any) -> None:
+def test_sup_a_ready_flag_follows_sup_a_state(fx: Any) -> None:
     args: list[Any] = ["t", [], [], [], [], [], [], []]
-    assert fx.build_manifest(*args, nod_ready=True)["nod_test_map_ready"] is True
-    assert fx.build_manifest(*args)["nod_test_map_ready"] is False
+    assert fx.build_manifest(*args, sup_a_ready=True)["sup_a_ready"] is True
+    assert fx.build_manifest(*args)["sup_a_ready"] is False
 
 
 def test_collected_manifest_is_ready_only_while_sup_a_roles_are_exact(
@@ -679,16 +663,16 @@ def test_collected_manifest_is_ready_only_while_sup_a_roles_are_exact(
     site.add_user(fx.SUP_A, [SUP_ROLE])
     _with_team_a(site, fx)
     fx.ensure_sup_a(fx.SUP_A)
-    assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is True
+    assert fx.collect_manifest(NOW, DAYS)["sup_a_ready"] is True
     site.users[fx.SUP_A]["roles"].append("Agent")  # changed after the membership step
-    assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is False
+    assert fx.collect_manifest(NOW, DAYS)["sup_a_ready"] is False
     assert fx.FAILURES == []
 
 
 def test_collected_manifest_is_not_ready_when_sup_a_is_absent(fx: Any, site: FakeSite) -> None:
     _with_team_a(site, fx)
     fx.ensure_sup_a(fx.SUP_A)
-    assert fx.collect_manifest(NOW, DAYS)["nod_test_map_ready"] is False
+    assert fx.collect_manifest(NOW, DAYS)["sup_a_ready"] is False
 
 
 def test_manifest_bookings_carry_no_contact_fields(fx: Any, site: FakeSite) -> None:

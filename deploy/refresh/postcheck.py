@@ -383,7 +383,7 @@ def fx_supervisors():
             f"memberships={len(team_memberships(SUP_A))}",
         )
     else:
-        check("supervisor SUP-A: absent on this site (no role or membership check; Nod map not ready)", True)
+        check("supervisor SUP-A: absent on this site (no role or membership check; SUP-A not ready)", True)
 
 
 def fx_teams_and_tickets():

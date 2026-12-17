@@ -30,6 +30,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - Desk text: the `AI Management Proposal` DocType description drops "Nod" and its `modified` stamp is bumped so migrate resyncs it; the AI Team Queue refusal message no longer says "not a Nod record reader". `docs/12` section 2.7.1 carries the same wording.
 - Tests: the two pinned assertions (`tests/test_flow_pilot_policy.py`, Frappe `test_flow_pilot`) now check the new wording; no test is removed. Frappe test count unchanged.
 
+## Unreleased: chore(deploy): drop the unused Nod test map from the fixtures manifest (slice 4 of the Nod text removal)
+
+- The fixtures writer printed a table of retired Nod test IDs (`nod_test_map*` keys). No repo code reads it. Removed with its test; the manifest schema is 5 and the keys `nod_test_map_ready`, `nod_test_map_principal` and `nod_test_map` are replaced by `sup_a_ready`.
+- The SUP-A readiness signal is kept under a neutral name (`SUP_A_STATE`, the manifest key `sup_a_ready`). The about 13 assertions that check the SUP-A accept or skip decision use it unchanged, so they are not weakened. The postcheck label reads "SUP-A not ready".
+- Removed from the acceptance collector list of not-pinned items and the operator README; the SUP-A identity, its membership step and all postchecks are unchanged.
+- Tests: one root test removed (it only checked the removed table), and one assertion on the removed table dropped. No Frappe test count changes.
+
 ## Unreleased: docs: record the Nod client retirement in the requirement, decision and register docs (slice 2 of the Nod text removal)
 
 - Requirements, contracts, test strategy, charter and security docs (`docs/00`, `01`, `03`, `04`, `05`) name the Flow management assistant where they named the retired Nod client; the requirement IDs, method contracts and test IDs are unchanged.
