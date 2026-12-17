@@ -46,6 +46,7 @@ from ai_call_center import (
 	boundary,
 	call_redaction,
 	flow_guard,
+	flow_transport,
 	journal,
 	nod_access,
 	nod_mcp,
@@ -591,6 +592,55 @@ def _check_action(action: str, args: dict[str, Any], ticket: Any, requester: str
 			raise PolicyRefused("already_assigned")
 
 
+# --- Flow agent aliases (option B, Council 2026-12-17) ----------------------------------------------------
+ALIAS_PURPOSE = "flow.agent_alias"
+ALIAS_REQUIRED = "assignee_alias_required"
+
+
+def agent_alias(requester: str, user: str) -> str:
+	"""The opaque, stable alias of staff ``user`` as seen by ``requester``: HMAC(pepper) mapped to consonants."""
+	digest = hmac.new(_pepper(), f"{ALIAS_PURPOSE}\x00{requester}\x00{user}".encode(), hashlib.sha256).digest()
+	number = int.from_bytes(digest[:16], "big")
+	letters = []
+	alphabet = flow_transport.AGENT_ALIAS_ALPHABET
+	for _ in range(flow_transport.AGENT_ALIAS_LENGTH):
+		number, index = divmod(number, len(alphabet))
+		letters.append(alphabet[index])
+	return flow_transport.AGENT_ALIAS_PREFIX + "".join(letters)
+
+
+def _team_members(team: str | None) -> list[str]:
+	if not team:
+		return []
+	users = frappe.get_all("HD Team Member", filters={"parent": team, "parenttype": "HD Team"}, pluck="user")
+	return sorted({str(u) for u in users if u})
+
+
+def assignable_aliases(ticket: Any, requester: str) -> list[str]:
+	"""Aliases of the ticket team's members that ``_assignee_eligible`` accepts and that are not open assignees."""
+	current = {row.allocated_to for row in _open_assignees(ticket.name)}
+	return sorted(
+		agent_alias(requester, user)
+		for user in _team_members(ticket.agent_group)
+		if user not in current and _assignee_eligible(user, ticket.agent_group, requester)
+	)
+
+
+def resolve_agent_alias(alias: Any, ticket: Any, requester: str) -> str:
+	"""The one team member whose alias for ``requester`` is ``alias``. Eligibility is left to ``_check_action``."""
+	if not flow_transport.is_agent_alias(alias):
+		raise PolicyRefused(ALIAS_REQUIRED)
+	matches = [u for u in _team_members(ticket.agent_group) if hmac.compare_digest(agent_alias(requester, u), alias)]
+	if len(matches) != 1:
+		raise PolicyRefused("assignee_not_eligible")
+	return matches[0]
+
+
+def _flow_route() -> bool:
+	req = boundary.current_request()
+	return req is not None and req.route == "flow"
+
+
 def validate_args(action: str, args: Any) -> dict[str, Any]:
 	if action not in ACTIONS:
 		raise InvalidRequest("unknown_action")
@@ -696,9 +746,11 @@ def request_action(
 	user = frappe.session.user
 	refuse_machine_principal(user)
 	args = validate_args(action, args)
+	alias_route = _flow_route()
 	# LEAK-01: mask contact details in the reason BEFORE the payload (journal request fingerprint), the stored row
 	# and the action hash are built, so all three agree and approve/execute still bind the stored text. ``args`` is
-	# not masked: ``assignee`` is an e-mail by design and ``validate_args`` allows no other free-text value.
+	# not masked: ``assignee`` is a user id (Nod/REST) or an agent alias (Flow route) by design, and ``validate_args``
+	# allows no other free-text value.
 	reason = mask_reason(reason)
 	payload = {
 		"action": action,
@@ -720,7 +772,10 @@ def request_action(
 			raise NotFound("target_not_found")  # out of scope is indistinguishable from missing
 		if not _same_version(expected_version, ticket.modified):
 			raise VersionConflict("version_mismatch")
-		_check_action(action, args, ticket, user)
+		stored_args = args
+		if alias_route and action == "reassign_ticket":
+			stored_args = {"assignee": resolve_agent_alias(args["assignee"], ticket, user)}
+		_check_action(action, stored_args, ticket, user)
 		# council S2: concurrent requests by one requester serialize on the cap count below
 		_lock_requester(user)
 		if _open_proposal_count(user) >= OPEN_PROPOSAL_CAP:
@@ -736,7 +791,7 @@ def request_action(
 				"status": "proposed",
 				"target_doctype": TICKET,
 				"target_name": target_id,
-				"args_json": json.dumps(args, sort_keys=True),
+				"args_json": json.dumps(stored_args, sort_keys=True),
 				"reason": reason,
 				"expected_version": expected_version,
 				"assignment_fingerprint": fingerprint,
@@ -745,7 +800,7 @@ def request_action(
 					action=action,
 					target_doctype=TICKET,
 					target_name=target_id,
-					args=args,
+					args=stored_args,
 					reason=reason,
 					expected_version=expected_version,
 					assignment_fingerprint=fingerprint,

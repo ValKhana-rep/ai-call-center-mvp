@@ -18,12 +18,16 @@ For ``run_report`` the text is ``{"columns": [{fieldname, label}], "row_count", 
 1098``), and ``result`` is what the method returned: ``query_report.run``'s dict for the report runner, and the boundary's
 ``{"status", "correlation_id", "operation_id"?, "data"}`` envelope (``boundary.ai_method``) for an ACC method, whose ``data``
 is the producer's fixed field set.
+
+On the Flow route the ``ticket_detail`` assignee lists (``assigned_to``, ``assignable``) hold only opaque agent aliases
+(option B), never a user id or an e-mail address; :func:`method_content_refusal` enforces that at egress (T17).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Collection, Mapping
 from typing import Any
 
@@ -41,6 +45,15 @@ OPERATIONS_KPIS = "AI Operations KPIs"
 STAFFING = "AI Staffing Suggestion"
 
 IDEMPOTENCY_KEY = "idempotency_key"
+
+AGENT_ALIAS_PREFIX = "agent-"
+AGENT_ALIAS_ALPHABET = "bcdfghjkmnpqrstvwxz"  # no vowels (no digit word), no digits (no masker match)
+AGENT_ALIAS_LENGTH = 10
+AGENT_ALIAS_PATTERN = re.compile(r"agent-[bcdfghjkmnpqrstvwxz]{10}")
+
+
+def is_agent_alias(value: Any) -> bool:
+	return isinstance(value, str) and AGENT_ALIAS_PATTERN.fullmatch(value) is not None
 
 
 # --- the argument fingerprint (§1.2a) ---------------------------------------------------------------------------------
@@ -80,6 +93,7 @@ FLOW_RESULT_FIELDS: dict[str, frozenset[str]] = {
 			"first_responded_on",
 			"resolution_date",
 			"assigned_to",
+			"assignable",
 			"created",
 			"version",
 			"as_of",
@@ -101,6 +115,8 @@ FLOW_RESULT_FIELDS: dict[str, frozenset[str]] = {
 FLOW_NESTED_FIELDS: dict[tuple[str, str], frozenset[str]] = {
 	(TICKET_CONTEXT, "next_appointment"): NEXT_APPOINTMENT_FIELDS,
 }
+# Result keys whose value must be a list of agent aliases (option B): never a user id or an e-mail address.
+FLOW_ALIAS_LIST_FIELDS: dict[str, frozenset[str]] = {TICKET_DETAIL: frozenset({"assigned_to", "assignable"})}
 # The keys of the boundary envelope an ACC method returns (``boundary.ai_method``): ``data`` is the producer's fields.
 ENVELOPE_KEYS = frozenset({"status", "correlation_id", "operation_id", "data"})
 REQUIRED_ENVELOPE_KEYS = frozenset({"status", "correlation_id", "data"})
@@ -243,6 +259,10 @@ def method_content_refusal(content: Any, target: str) -> bool:
 			and nested is not None
 			and (not _is_dict(nested) or set(nested) != nested_fields)
 		):
+			return True
+	for key in FLOW_ALIAS_LIST_FIELDS.get(target, frozenset()):
+		value = data.get(key)
+		if not isinstance(value, list) or not all(is_agent_alias(item) for item in value):
 			return True
 	return False
 

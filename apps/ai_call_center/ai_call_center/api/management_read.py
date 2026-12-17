@@ -10,7 +10,8 @@ HD Ticket fields (a working Helpdesk role, see ``nod_access``) is refused: its k
 fields on native paths, so it is not a Nod record reader. A ticket that does not exist and one outside
 the caller's scope give the same ``not_found``: a supervisor reads only a ticket of one of their own
 enabled teams, with no ``User Permission`` of any doctype (fail closed); an ``AI Operations Manager``
-reads no individual ticket. The read needs no Helpdesk agent record (X-07): the scope is the explicit
+reads no individual ticket. On the Flow route the assignees are returned as opaque agent aliases, with the
+eligible own-team agents in ``assignable`` (option B); the Nod and REST views are unchanged. The read needs no Helpdesk agent record (X-07): the scope is the explicit
 ``nod_access.ticket_in_nod_scope`` check and an unrestricted doctype-level read of HD Ticket
 (``nod_access.has_unrestricted_ticket_read``, no document, so no per-document controller hook runs). The scope is
 enforced here, so an explicit DocShare never widens it. Only the allow-listed fields below
@@ -115,9 +116,15 @@ def ticket_detail(ticket_id: str) -> dict[str, Any]:
 			rfc3339(value) if fieldname in DATETIME_FIELDS else value
 		)
 	if flow_route:
-		# Council C-2 (T13): the free-text subject never reaches Flow, whatever it holds. The Nod and REST views are unchanged.
+		from ai_call_center import management  # lazy: keeps the Nod path's import graph unchanged
+
+		# Council C-2 (T13): the free-text subject never reaches Flow, whatever it holds.
+		# Option B: staff appear only as opaque aliases (management.agent_alias).
 		data["subject"] = flow_pilot_policy.SUBJECT_PLACEHOLDER
-	data["assigned_to"] = _assignees(doc.get("_assign"))
+		data["assigned_to"] = sorted(management.agent_alias(user, a) for a in _assignees(doc.get("_assign")))
+		data["assignable"] = management.assignable_aliases(doc, user)
+	else:
+		data["assigned_to"] = _assignees(doc.get("_assign"))
 	data["created"] = rfc3339(doc.creation)
 	data["version"] = str(doc.modified)
 	data["as_of"] = rfc3339(now_datetime())

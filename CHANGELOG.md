@@ -24,6 +24,19 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(flow): reassign by opaque agent alias (option B)
+
+- **Design (Council 2026-12-17).** Flow no longer sees staff user ids or e-mail addresses in ticket assignments. An agent alias is `agent-` followed by ten consonants, derived as HMAC-SHA256 of the pepper over the purpose, the requester and the user (`management.agent_alias`), so each supervisor sees a different alias for the same person and the alias cannot be reversed without the pepper (D1). The alias uses consonants only, so it never trips the contact masker, the digit-word rule or the turn guard, and a lowercase alias never matches the name matcher.
+- **Flow reads (D2).** `ticket_detail` on the Flow route returns `assigned_to` as aliases and a new `assignable` list (sorted aliases of the eligible own-team agents, without current assignees). Nod and REST output is unchanged, and no target, DocPerm, role or MCP entry is added.
+- **Flow writes (D3, D4).** On the Flow route, `request_action` resolves the alias inside the keyed operation, after the requester, scope and version checks and before the unchanged `_check_action`, to the one matching member of the ticket's team. The proposal stores the real user id, so the Desk approver sees the actual assignee; the summary to Flow shows the alias. A non-alias assignee on that route is refused with `assignee_alias_required`, and an alias that matches no member, or more than one, with `assignee_not_eligible`. Nod and REST still take user ids.
+- **Egress check (D5).** `flow_transport.method_content_refusal` refuses a `ticket_detail` result unless `assigned_to` and `assignable` are lists of alias-shaped strings, so a producer bug that leaks a user id becomes the code-only `flow_result_shape` error.
+- **Unchanged.** The approval boundary, execute-off, `require_requester_now`, `_check_action`, roles, `FLOW_TARGETS` and the pilot agent list. Refusals still write exactly one boundary denial row with no arguments in the audit.
+- **Instructions.** The Flow pilot instructions tell the model to assign only by an alias from `assignable`. The text is written at `bench migrate`; start a new Flow session after the migrate.
+- **Out of scope.** A human-readable alias-to-name mapping for supervisors is a separate Council decision (a Desk-only script report, not in the pilot report set).
+- **Tests.** New module `ai_call_center.tests.test_flow_agent_alias` (12 tests, estimated); `test_flow_transport_boundary` 44 to 45 and `test_flow_pilot` 75 to 76. Root suite: alias pattern and alias-list egress tests in `tests/test_flow_transport.py`.
+- **Floor.** `ci/frappe_min_tests.txt` 1710 to 1724, equal to the `ci/frappe_shards.json` module sum.
+- **Deploy.** Run `bench migrate` (it writes the new Flow instructions), then start a new Flow session. Nothing else is needed; the alias key is the existing `AI Settings` pepper.
+
 ## Unreleased: fix(flow): the assistant and Desk text no longer say Nod remains in service (slice 3 of the Nod text removal)
 
 - The Flow assistant's description and instructions (sent to the model at migrate) and the pilot docstrings said "Nod remains until replacement acceptance", which was false after the 2026-12-10 retirement. They now say the Nod client was retired and this assistant replaces it. The "arrive in the Flow parity PR" wording is now "run on the Flow transport".
