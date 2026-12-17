@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import copy
 import inspect
+import re
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
@@ -32,7 +33,9 @@ from ai_call_center import (
 	flow_names,
 	flow_pilot,
 	flow_pilot_policy,
+	flow_transport,
 	hooks,
+	management,
 	nod_access,
 	nod_mcp,
 )
@@ -233,6 +236,64 @@ class TestPilotNamesAndConfigStatic(FrappeTestCase):
 		for text in (spec["description"], spec["instructions"]):
 			self.assertNotIn("aggregate-only", text)
 			self.assertNotIn("reports-only", text)
+
+	def test_the_instructions_state_the_argument_names_the_gate_and_the_methods_accept(self) -> None:
+		"""Live pilot finding: a request_action call with guessed argument names was refused ``flow_arguments_invalid``.
+		The instructions state the exact argument names of the run_report tool, of every Flow target, of every report's
+		filters and of every proposal action, and they must equal the names the validators accept, so a new, removed or
+		renamed argument fails here until the instructions are updated."""
+		text = flow_pilot.AGENTS[AGENT_TITLE]["instructions"]
+		calls = re.findall(
+			r"(?:Call|Use the) ([a-z_]+(?:\.[a-z_]+)*)(?: tool)? with exactly these arguments: "
+			r"([a-z_]+(?:, [a-z_]+)*)\.",
+			text,
+		)
+		# run_report: the keys flow_guard.refusal_for allows (nod_mcp.REPORT_ARGUMENTS plus "limit").
+		expected_calls: dict[str, set[str]] = {
+			flow_guard.FLOW_ACC_REPORT_TOOL: set(nod_mcp.REPORT_ARGUMENTS) | {"limit"}
+		}
+		for target, row in flow_guard.FLOW_TARGETS.items():
+			if row.report:
+				expected_calls[target] = set(nod_mcp.REPORT_ARGUMENTS)
+				continue
+			spec = boundary.REGISTRY[frappe.get_attr(target)]
+			expected_calls[target] = set(spec.fields) | (
+				{flow_transport.IDEMPOTENCY_KEY} if row.keyed else set()
+			)
+		self.assertEqual(len(calls), len(expected_calls), calls)
+		self.assertEqual({name: set(names.split(", ")) for name, names in calls}, expected_calls)
+
+		filters = re.findall(r"Filters of (AI [A-Za-z ]+?): ([a-z_]+(?:, [a-z_]+)*)\.", text)
+		self.assertEqual(len(filters), len(nod_mcp.REPORT_FILTERS), filters)
+		self.assertEqual(
+			{report: set(names.split(", ")) for report, names in filters},
+			{report: set(names) for report, names in nod_mcp.REPORT_FILTERS.items()},
+		)
+
+		actions = re.findall(
+			r"Action ([a-z_]+): args has exactly these keys: (none|[a-z_]+(?:, [a-z_]+)*)\.", text
+		)
+		self.assertEqual(len(actions), len(management.ACTIONS), actions)
+		self.assertEqual(
+			{action: set() if keys == "none" else set(keys.split(", ")) for action, keys in actions},
+			{action: set(management.ACTION_ARGS[action]) for action in management.ACTIONS},
+		)
+
+	def test_the_instructions_say_where_the_proposal_values_come_from_and_have_no_template_syntax(self) -> None:
+		"""Flow renders the instructions as a Jinja template (``FlowAgent.render_instructions``), so they hold no brace at
+		all. They say where expected_version and idempotency_key come from, that request_callback takes an empty args,
+		that an assignee is never guessed, and they never name approve_action or execute_action."""
+		text = flow_pilot.AGENTS[AGENT_TITLE]["instructions"]
+		self.assertNotIn("{", text)
+		self.assertNotIn("}", text)
+		flat = " ".join(text.split())
+		self.assertIn(nod_mcp.REQUEST_ACTION, flat)
+		self.assertIn("expected_version is the version value that ticket_detail returned for that ticket", flat)
+		self.assertIn("idempotency_key is a new short unique key of your own", flat)
+		self.assertIn("For request_callback, args is an empty object.", flat)
+		self.assertIn("never guess or invent an assignee", flat)
+		for name in ("approve_action", "execute_action"):
+			self.assertNotIn(name, text)
 
 	def test_there_is_exactly_one_pilot_agent_and_the_installer_and_policy_agree(self) -> None:
 		self.assertEqual(set(flow_pilot.AGENTS), set(flow_pilot_policy.PILOT_AGENTS))

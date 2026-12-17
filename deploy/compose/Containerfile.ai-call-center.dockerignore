@@ -7,4 +7,6 @@
 !deploy/requirements-flow.txt
 !deploy/compose/LICENSE.frappe_docker
 !deploy/compose/nginx-acc-logging.conf
+!deploy/compose/acc-nginx-entrypoint.sh
+!deploy/compose/acc-main-entrypoint.sh
 apps/ai_call_center/**/__pycache__

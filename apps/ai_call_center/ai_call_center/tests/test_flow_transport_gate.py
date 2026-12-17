@@ -52,6 +52,10 @@ PROPOSAL = {
 	"expected_version": "2026-12-10 10:00:00",
 }
 
+# The request_callback proposal exactly as the pilot instructions describe it (flow_pilot.AGENTS): every request_action
+# field, with an empty args object.
+CALLBACK_PROPOSAL = {**PROPOSAL, "args": {}}
+
 
 class GateCase(_Audited):
 	"""A pilot-admitted owner holding the supervisor role, a genuine tool set, masking present: every case below changes
@@ -301,6 +305,63 @@ class TestArgumentRules(GateCase):
 		self.assertNotEqual(base, boundary.flow_args_fp({"ticket_id": "0002"}))
 		self.assertNotEqual(base, boundary.flow_args_fp({"ticket_id": "0001", "x": None}))
 		self.assertEqual(base, boundary.flow_args_fp({"ticket_id": "0001", "cmd": "anything"}))
+
+
+class TestRequestCallbackContract(GateCase):
+	"""The request_callback proposal as the pilot instructions describe it: the gate mints one proposal authorization for
+	the instructed shape and refuses guessed argument names before any authorization; the method's own validator
+	(``management.validate_args``) refuses any args key and any other action name."""
+
+	def test_the_instructed_request_callback_shape_mints_one_proposal_authorization(self) -> None:
+		spec = boundary.REGISTRY[frappe.get_attr(REQUEST_ACTION)]
+		inner = {**CALLBACK_PROPOSAL, "idempotency_key": KEY}
+		self.assertEqual(set(inner), set(spec.fields) | {flow_transport.IDEMPOTENCY_KEY})
+		self.call_api(REQUEST_ACTION, inner, mode="execute")
+		req = self.minted()
+		self.assertEqual((req.route, req.method, req.idempotency_key), ("flow", REQUEST_ACTION, KEY))
+		self.assertTrue(req.authorized)
+		self.assertIs(req.spec, spec)
+		self.assertEqual(req.extra["args_fp"], boundary.flow_args_fp(CALLBACK_PROPOSAL))
+		self.log_action.assert_not_called()
+
+	def test_guessed_request_callback_shapes_are_refused_before_any_authorization(self) -> None:
+		cases = (
+			("flow_arguments_invalid", {**CALLBACK_PROPOSAL, "idempotency_key": KEY, "ticket_id": "0001"}),
+			("flow_arguments_invalid", {"action": "request_callback", "ticket": "0001", "idempotency_key": KEY}),
+			("flow_arguments_invalid", {**CALLBACK_PROPOSAL, "idempotency_key": KEY, "callback": True}),
+			("idempotency_key_required", dict(CALLBACK_PROPOSAL)),
+		)
+		for reason, inner in cases:
+			with self.subTest(reason=reason, keys=sorted(inner)):
+				self.refused(reason, "call_api", {"method": REQUEST_ACTION, "args": inner}, mode="execute")
+		self.refused(
+			"flow_arguments_invalid",
+			"call_api",
+			{"method": REQUEST_ACTION, "args": dict(CALLBACK_PROPOSAL), "idempotency_key": KEY},
+			mode="execute",
+		)
+
+	def test_the_method_validator_refuses_any_other_args_or_action_name(self) -> None:
+		self.assertEqual(management.validate_args("request_callback", {}), {})
+		self.assertEqual(
+			management.validate_args("reassign_ticket", {"assignee": "agent-one"}), {"assignee": "agent-one"}
+		)
+		cases = (
+			("request_callback", {"assignee": "agent-one"}, "invalid_args"),
+			("request_callback", {"when": "today"}, "invalid_args"),
+			("request_callback", None, "invalid_args"),
+			("request_callback", [], "invalid_args"),
+			("request_callback", "{}", "invalid_args"),
+			("reassign_ticket", {}, "invalid_args"),
+			("reassign_ticket", {"target_user": "agent-one"}, "invalid_args"),
+			("reassign", {"assignee": "agent-one"}, "unknown_action"),
+			("callback", {}, "unknown_action"),
+		)
+		for action, args, reason in cases:
+			with self.subTest(action=action, args=args):
+				with self.assertRaises(boundary.InvalidRequest) as caught:
+					management.validate_args(action, args)
+				self.assertEqual(caught.exception.reason, reason)
 
 
 class TestPrincipalRules(GateCase):
