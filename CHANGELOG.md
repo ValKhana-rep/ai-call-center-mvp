@@ -24,6 +24,16 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(deploy): Redis 8 for the cache so Helpdesk's article index can be built (FT.CREATE error)
+
+- Observed on the deployed stack: Helpdesk's scheduled job `helpdesk.search.build_index_if_not_exists` (scheduler event `all`) failed with an `FT.CREATE` "unknown command" error on every tick. The job builds the knowledge-base index with RediSearch on `redis_cache`, and the pinned `redis:7.4.12-alpine` has no RediSearch module. Without the index, article search returns nothing.
+- `deploy/compose/compose.pins.yaml`: `redis-cache` is now `redis:8.6.8-alpine@sha256:91c71f9e…` (Redis 8 bundles the Query Engine; the image's entrypoint loads it for the default `redis-server` command). Same family as frappe_docker v4.2.0's `overrides/compose.redis.yaml` (`redis:8.6-alpine`). `redis-queue` stays on `redis:7.4.12-alpine`, so queued jobs and their volume are unchanged. No command, config or volume change.
+- `deploy/README.md` §3 documents the choice, the licence (Redis 8 is tri-licensed RSALv2 / SSPLv1 / AGPLv3), the cache-recreate effect (sessions and the article index are lost until rebuilt; no database change) and the rebuild and verification commands.
+- `docs/10_UPSTREAM_AND_LICENSE_REGISTER.md`: the Redis row names both images (cache 8.6.8, queue 7.4.12) and the Redis 8 licence.
+- Tests: 1 test added to `tests/test_deploy_pins.py` (`test_redis_cache_image_is_redis_8_with_a_digest`) checking that the `redis-cache` image in the pins file is the pinned Redis 8 digest.
+- Deploy: the Hub recreates `redis-cache` only (`up -d --no-deps --force-recreate redis-cache`), then rebuilds the Helpdesk index. Users sign in again. Rollback is the previous pin with the same recreate. Full steps are in the owner's apply note, not in this repository.
+- Not changed: `.github/workflows/ci.yml` still runs Redis 7.4 (CI Helpdesk tests use a fake index).
+
 ## Unreleased: feat(flow): reassign by opaque agent alias (option B)
 
 - **Design (Council 2026-12-17).** Flow no longer sees staff user ids or e-mail addresses in ticket assignments. An agent alias is `agent-` followed by ten consonants, derived as HMAC-SHA256 of the pepper over the purpose, the requester and the user (`management.agent_alias`), so each supervisor sees a different alias for the same person and the alias cannot be reversed without the pepper (D1). The alias uses consonants only, so it never trips the contact masker, the digit-word rule or the turn guard, and a lowercase alias never matches the name matcher.
