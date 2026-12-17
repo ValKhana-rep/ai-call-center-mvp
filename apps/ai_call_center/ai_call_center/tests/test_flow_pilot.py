@@ -226,7 +226,7 @@ class TestPilotNamesAndConfigStatic(FrappeTestCase):
 		spec = flow_pilot.AGENTS[AGENT_TITLE]
 		for text in (spec["description"], spec["instructions"]):
 			self.assertIn("Pilot: temporary restrictions", text)
-			self.assertIn("Nod remains until", text)
+			self.assertIn("the Nod client was retired on 2026-12-10", text)
 		self.assertIn("AI Team Queue", spec["instructions"])
 		self.assertIn("ticket detail", spec["description"])
 		self.assertIn("propose action", spec["description"])

@@ -12,8 +12,8 @@ pass. Each rule is enforced at the server, whatever the agent's configuration sa
   knowledge search and sub-agents are refused. The pilot's roles are the two Nod record roles (C-1).
 * **One assistant.** There is one agent: no agent-to-agent routing or handoff exists.
 
-**Pilot: temporary restrictions** — ticket detail, propose action, customer and booking reads arrive in the Flow parity
-PR; Nod remains until replacement acceptance. A reports-only assistant is NOT the target end state (owner directive
+**Pilot: temporary restrictions** — ticket detail, propose action, customer and booking reads run on the Flow transport;
+the Nod client was retired on 2026-12-10 and this assistant replaces it. A reports-only assistant is NOT the target end state (owner directive
 2026-12-10). Ticket detail, propose action and the customer and booking context (``ticket_context``) run on the Flow
 transport of the parity PR (``flow_guard`` T1 to T17); the pilot stays synthetic-data only. Execute and approve stay refused
 for Flow by design.

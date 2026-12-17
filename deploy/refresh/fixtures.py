@@ -9,8 +9,8 @@ Identity labels (orchestrator ruling 2026-12-08, IDENTITY-MAPPING-DECISION-2026-
                                                Membership only: if it exists, is enabled and its non-automatic roles
                                                are exactly {AI Team Supervisor}, it is added to Demo Support A. It
                                                is NEVER given an HD Agent record. Otherwise "SUP-A missing or wrong
-                                               role: skipped" and the Nod map is marked not ready. Its roles are never
-                                               modified. It is the principal of every Nod map row.
+                                               role: skipped" and the SUP-A ready flag is set to not ready. Its roles are never
+                                               modified. It is the supervisor used for the SUP-A checks.
   SUP-B     ai.supervisor@example.test         second own-team supervisor (AI Team Supervisor only, Demo Support A).
   SUP-OUT   ai.supervisor.b@example.test       out-of-team supervisor (AI Team Supervisor only, Demo Support B only).
   MIS       mis.mgr@example.test               owner-approved seed split user. Read only here, never created.
@@ -91,7 +91,7 @@ APPT_TIME = "10:00:00"
 PHONE = "+1-876-555-0101"  # written to the appointment only; never into the manifest or stdout
 CUSTOMER_PREFIX = "Demo FX Patient"
 MANIFEST_MARK = "@@MANIFEST@@"
-MANIFEST_SCHEMA = 4
+MANIFEST_SCHEMA = 5
 DEFAULT_DURATION = (
     30  # minutes, when Appointment Booking Settings has no usable appointment_duration
 )
@@ -154,60 +154,12 @@ DEFAULT_DUE_HOURS = (24, 72)  # on time
 # Candidate free starts. A candidate is free only when no open appointment overlaps it (see free_slots). The 10:00
 # appointment (APPT_TIME) stays on every weekday, so the existing postcheck is unchanged.
 FREE_SLOT_TIMES = ["14:00:00", "15:00:00", "16:00:00"]
-# Nod test IDs (deploy plan, NOD-DEV-TEST-PLAN-TRIMMED.md) mapped to fixture names (subjects without PREFIX).
-NOD_TEST_MAP = [
-    {
-        "nod_test": "TKT-01",
-        "plan_rows": ["FRP-02"],
-        "principal": SUP_A,
-        "scope": TEAM_A,
-        "check": "overdue ticket IDs in the answer equal the AI Team Queue report for the same principal, filters and "
-        "as-of time: no missing, no extra. Compare with team_queues[scope].overdue_resolution or "
-        "overdue_response as the test case states (see overdue_definition; report-1 is response-only)",
-    },
-    {
-        "nod_test": "FRP-02",
-        "plan_rows": ["FRP-02"],
-        "principal": SUP_A,
-        "scope": TEAM_A,
-        "check": "same comparison as TKT-01, in the central FRP-02 session (same overdue list choice as TKT-01)",
-    },
-    {
-        "nod_test": "FRP-01",
-        "plan_rows": ["FRP-01"],
-        "principal": SUP_A,
-        "ticket": "in-team-1",
-        "check": "own-team ticket read through the restricted key",
-    },
-    {
-        "nod_test": "PRM-01",
-        "plan_rows": ["PRM-01"],
-        "principal": SUP_A,
-        "own_team_ticket": "in-team-2",
-        "out_of_team_ticket": "out-of-team-1",
-        "expected": {"own_team": "200", "out_of_team": "not_found"},
-    },
-    {
-        "nod_test": "TKT-05",
-        "plan_rows": ["TKT-05"],
-        "principal": SUP_A,
-        "out_of_team_ticket": "out-of-team-1",
-        "expected": {"out_of_team": "not_found", "mutation": "none"},
-    },
-    {
-        "nod_test": "TKT-03",
-        "plan_rows": ["FRP-03", "FRP-04"],
-        "principal": SUP_A,
-        "ticket": "in-team-1",
-        "note": "the plan says 'T1' and does not define it; in-team-1 is ASSUMED, confirm before the session",
-    },
-]
 CUSTOMERS = [f"{CUSTOMER_PREFIX} 01", f"{CUSTOMER_PREFIX} 02", f"{CUSTOMER_PREFIX} 03"]
 
 REPORT = []
 FAILURES = []
 TEAM_NAMES = {}
-NOD_STATE = {
+SUP_A_STATE = {
     "ready": False
 }  # set True only by ensure_sup_a when SUP-A is usable; the manifest reports it
 
@@ -304,9 +256,9 @@ def ensure_sup_a(user):
     or tokens.
 
     Usable when sup_a_usable() holds. It is then added to Demo Support A. Otherwise the step records a skip and the
-    Nod map is marked not ready.
+    SUP-A ready flag is set to not ready.
     """
-    NOD_STATE["ready"] = False
+    SUP_A_STATE["ready"] = False
     if not frappe.db.exists("User", user) or non_automatic_roles(user) != {SUP_ROLE}:
         REPORT.append("SUP-A missing or wrong role: skipped")
         return None
@@ -324,7 +276,7 @@ def ensure_sup_a(user):
         doc.append("users", {"user": user})
         doc.save(ignore_permissions=True)
         REPORT.append(f"SUP-A: membership added to {TEAM_A}")
-    NOD_STATE["ready"] = True
+    SUP_A_STATE["ready"] = True
     return None
 
 
@@ -560,7 +512,7 @@ def build_manifest(
     slots,
     customers,
     identities=None,
-    nod_ready=False,
+    sup_a_ready=False,
 ):
     """Pure assembly of the manifest from already-read rows. Ticket rows carry team, assignees and due_state."""
     team_queues = {}
@@ -601,9 +553,7 @@ def build_manifest(
         "customers": customers,
         "bookings": bookings,
         "free_slots": slots,
-        "nod_test_map_ready": bool(nod_ready),
-        "nod_test_map_principal": SUP_A,
-        "nod_test_map": NOD_TEST_MAP,
+        "sup_a_ready": bool(sup_a_ready),
     }
 
 
@@ -712,8 +662,8 @@ def collect_manifest(now, days):
     for day in days:
         if not any(slot["date"] == day.isoformat() for slot in slots):
             FAILURES.append(f"free slot: no free bookable slot on {day.isoformat()}")
-    # Nod ready only when SUP-A is usable after the run, not merely when it was usable during the membership step.
-    nod_ready = NOD_STATE["ready"] and sup_a_usable(SUP_A)
+    # SUP-A ready only when SUP-A is usable after the run, not merely when it was usable during the membership step.
+    sup_a_ready = SUP_A_STATE["ready"] and sup_a_usable(SUP_A)
     return build_manifest(
         now.replace(tzinfo=TZ).isoformat() if now.tzinfo is None else now.isoformat(),
         users,
@@ -724,7 +674,7 @@ def collect_manifest(now, days):
         slots,
         customers,
         identities=identities,
-        nod_ready=nod_ready,
+        sup_a_ready=sup_a_ready,
     )
 
 

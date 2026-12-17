@@ -24,6 +24,31 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(flow): the assistant and Desk text no longer say Nod remains in service (slice 3 of the Nod text removal)
+
+- The Flow assistant's description and instructions (sent to the model at migrate) and the pilot docstrings said "Nod remains until replacement acceptance", which was false after the 2026-12-10 retirement. They now say the Nod client was retired and this assistant replaces it. The "arrive in the Flow parity PR" wording is now "run on the Flow transport".
+- Desk text: the `AI Management Proposal` DocType description drops "Nod" and its `modified` stamp is bumped so migrate resyncs it; the AI Team Queue refusal message no longer says "not a Nod record reader". `docs/12` section 2.7.1 carries the same wording.
+- Tests: the two pinned assertions (`tests/test_flow_pilot_policy.py`, Frappe `test_flow_pilot`) now check the new wording; no test is removed. Frappe test count unchanged.
+
+## Unreleased: chore(deploy): drop the unused Nod test map from the fixtures manifest (slice 4 of the Nod text removal)
+
+- The fixtures writer printed a table of retired Nod test IDs (`nod_test_map*` keys). No repo code reads it. Removed with its test; the manifest schema is 5 and the keys `nod_test_map_ready`, `nod_test_map_principal` and `nod_test_map` are replaced by `sup_a_ready`.
+- The SUP-A readiness signal is kept under a neutral name (`SUP_A_STATE`, the manifest key `sup_a_ready`). The about 13 assertions that check the SUP-A accept or skip decision use it unchanged, so they are not weakened. The postcheck label reads "SUP-A not ready".
+- Removed from the acceptance collector list of not-pinned items and the operator README; the SUP-A identity, its membership step and all postchecks are unchanged.
+- Tests: one root test removed (it only checked the removed table), and one assertion on the removed table dropped. No Frappe test count changes.
+
+## Unreleased: docs: record the Nod client retirement in the requirement, decision and register docs (slice 2 of the Nod text removal)
+
+- Requirements, contracts, test strategy, charter and security docs (`docs/00`, `01`, `03`, `04`, `05`) name the Flow management assistant where they named the retired Nod client; the requirement IDs, method contracts and test IDs are unchanged.
+- Decisions (`docs/09`: ADR-005, 012, 027, 032) and the register (`docs/10`, `THIRD_PARTY_NOTICES.md`) carry "superseded by Flow" or "retired" notes; no decision row is rewritten. `docs/14` and the `docs/research` record are kept as they were.
+- `templates/REVIEW_EVIDENCE.md` scenario label updated. No code, test or config changes.
+- Review fix: doc 03 and doc 04 no longer give Flow an API key or a `search_kb` tool; doc 03 names Flow's real tool set (`flow_guard.FLOW_TARGETS`). The evidence template says "Flow scenarios". `nod/RETIREMENT.md` no longer names the removed test map or says Nod stays in service.
+
+## Unreleased: docs: retire the Nod client wording in the operator docs (slice 1 of the Nod text removal)
+
+- Nod was retired on 2026-12-10 and Flow is the management assistant. The README, `apps/ai_call_center/README.md`, `docs/02`, `docs/13`, `docs/15` and the `nod/` retirement notes now say so, and no longer direct an operator to install or use a Nod desktop instance.
+- Wording only. No code, permission check, gate, test, hook, role or config key changes. Stored audit values and historical CHANGELOG entries are kept.
+
 ## Unreleased: fix(deploy): nginx `/socket.io` sends the site name as Host (live updates on a site opened by IP address or another name)
 
 - Observed on the demo site: a socket from a URL whose host is not the site name (an IP address, another name) was refused by Frappe with `Invalid origin`, because the `/socket.io` location sent `Origin` = the site name but `Host` = the browser's host name. Until now the fix was a hand-mounted copy of the nginx template, which a rebuilt image or a fresh deployment did not have.
