@@ -88,7 +88,7 @@
       "seconds": 25
     },
     "ai_call_center.tests.test_flow_pilot": {
-      "tests": 73,
+      "tests": 75,
       "seconds": 6.5
     },
     "ai_call_center.tests.test_flow_ticket_context": {
@@ -100,7 +100,7 @@
       "seconds": 4.96
     },
     "ai_call_center.tests.test_flow_transport_gate": {
-      "tests": 44,
+      "tests": 47,
       "seconds": 4.96
     },
     "ai_call_center.tests.test_flow_turn_exposure": {

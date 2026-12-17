@@ -27,6 +27,10 @@
 # configurator (one-shot), app services, websocket, then frontend, bounded frontend health, e) migrate, f) reset keys,
 # g) mounts, image IDs, tree checksum, scheduler and verify, h) fixtures, i) n8n, j) final gate (verify or verify-fixtures,
 # then service health), k) baseline backup, l) evidence file.
+# Realtime (socket.io) settings (deploy/README.md section 11), in step d after the recreate and before
+# migrate: common_site_config.json webserver_host/webserver_port (a change recreates websocket, then
+# frontend), then the site's socketio_port = the port compose publishes for the frontend (migrate then
+# clears the cached boot info). Needs realtime_conf.py (deploy/lib) next to postcheck.py.
 #
 # Never runs `down`, never removes volumes, never touches frappe-* or acc-preview-* containers, never edits
 # ~/acc-demo/app, never prints or writes secret values. Every run takes a NEW backup; backups are never reused.
@@ -39,6 +43,7 @@ SITE=demo-clinic.localhost
 DC="$ACC/dc.sh"
 COMPOSE_FILE="$ACC/compose.acc-demo.yaml"
 N8N_OVERRIDE="$REFRESH_DIR/compose.n8n.override.yaml"
+REALTIME_CONF="$REFRESH_DIR/realtime_conf.py"  # copy of deploy/lib/realtime_conf.py (deploy/README.md section 8)
 SECRETS="$ACC/secrets"
 EVIDENCE_DIR="$ACC/evidence"
 LIVE_SHA_DEFAULT=8e873d4ab1b799e82e78947aa5e62c26d0919fc2
@@ -108,6 +113,7 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 SNAP="$ACC/snapshots/pre-refresh-$TS"
 FULL=""; LIVE_FULL=""; PRE_BASE=""; LAST_BASE=""; BASELINE_DIR=""; BASELINE_BASE=""; FINAL_OUT=""
 NEW_SRC=""; REL=""; PREV_SRC=""
+PUBLIC_HTTP_PORT=""  # the frontend's published host port, found in step d; passed to postcheck.py
 FINAL_MODE=verify
 if [ "$WITH_FIXTURES" = 1 ]; then FINAL_MODE=verify-fixtures; fi
 
@@ -136,7 +142,7 @@ health_gate() {  # health_gate <service>...: returns 1 when any service is not r
 }
 
 run_py() {  # run_py <MODE>: postcheck.py inside the backend container (read-only); prints its output
-  "$DC" exec -T -i -e SITE="$SITE" -e MODE="$1" -e EXPECT_SHA="$FULL" backend \
+  "$DC" exec -T -i -e SITE="$SITE" -e MODE="$1" -e EXPECT_SHA="$FULL" -e PUBLIC_HTTP_PORT="$PUBLIC_HTTP_PORT" backend \
     bash -c 'cd /home/frappe/frappe-bench/sites && exec /home/frappe/frappe-bench/env/bin/python -I -' \
     < "$REFRESH_DIR/postcheck.py"
 }
@@ -385,6 +391,67 @@ converge_app_services() {  # step d: recreate the app stack unless every check s
   # so a partial earlier run cannot leave it on stale upstream addresses
   act "$DC" up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed"
   frontend_health_gate || fail_changed "frontend health check failed after the $FRONT_SERVICE recreate: /login or /api/method/ping is not 200 through the frontend"
+}
+
+realtime_plan() {  # realtime_plan common|site: settings that differ (deploy/README.md section 11), one "<scope> <key> <value>" line each; read-only
+  if [ "$1" = common ]; then
+    "$DC" exec -T backend cat /home/frappe/frappe-bench/sites/common_site_config.json | python3 -I "$REALTIME_CONF" plan-common
+  else
+    "$DC" exec -T backend cat "/home/frappe/frappe-bench/sites/$SITE/site_config.json" | python3 -I "$REALTIME_CONF" plan-site "$PUBLIC_HTTP_PORT"
+  fi
+}
+
+apply_realtime_common() {  # step d, after the recreate: common webserver_host/webserver_port; a change recreates websocket, then frontend
+  local plan scope key value
+  if [ "$DRY" = 1 ] && [ ! -r "$REALTIME_CONF" ]; then
+    printf '  [dry-run] realtime settings not planned: %s is missing\n' "$REALTIME_CONF"
+    return 0
+  fi
+  plan=$(realtime_plan common) || fail_changed "cannot read common_site_config.json for the realtime settings"
+  if [ -z "$plan" ]; then
+    say "   realtime: common webserver_host and webserver_port already set"
+    return 0
+  fi
+  while read -r scope key value; do
+    case "$scope $key" in
+      "common webserver_host") act "$DC" exec -T backend bench set-config -g "$key" "$value" || fail_changed "bench set-config -g $key failed" ;;
+      "common webserver_port") act "$DC" exec -T backend bench set-config -gp "$key" "$value" || fail_changed "bench set-config -gp $key failed" ;;
+      *) fail_changed "unexpected realtime setting: $scope $key" ;;
+    esac
+  done <<< "$plan"
+  say "   realtime: common webserver_host and webserver_port written; recreating websocket (it reads them only at its start), then $FRONT_SERVICE"
+  act "$DC" up -d --no-deps --force-recreate --wait websocket || fail_changed "websocket recreate failed after the realtime settings"
+  act "$DC" up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed after the realtime settings"
+  frontend_health_gate || fail_changed "frontend health check failed after the realtime settings"
+}
+
+public_http_port() {  # the host port compose publishes for the frontend's port 8080; fails (prints nothing) when unknown
+  local hp
+  hp=$(timeout "$FRONT_DISCOVERY_MAX_TIME" "$DC" port "$FRONT_SERVICE" 8080 2>/dev/null | head -n 1 | tr -d '\r') || true
+  [ -n "$hp" ] || return 1
+  printf '%s\n' "${hp##*:}"
+}
+
+apply_realtime_site() {  # step d, after apply_realtime_common, before migrate (it clears the cached boot info): the site's socketio_port
+  local plan scope key value
+  if [ "$DRY" = 1 ] && [ ! -r "$REALTIME_CONF" ]; then
+    printf '  [dry-run] realtime settings not planned: %s is missing\n' "$REALTIME_CONF"
+    return 0
+  fi
+  PUBLIC_HTTP_PORT=$(public_http_port) || PUBLIC_HTTP_PORT=""
+  if [ -z "$PUBLIC_HTTP_PORT" ]; then
+    warn "cannot find the port compose publishes for $FRONT_SERVICE; the site's socketio_port is not managed (deploy/README.md section 11)"
+    return 0
+  fi
+  plan=$(realtime_plan site) || fail_changed "cannot plan the site's socketio_port for the published port '$PUBLIC_HTTP_PORT'"
+  if [ -z "$plan" ]; then
+    say "   realtime: site socketio_port already right for the published port $PUBLIC_HTTP_PORT (none is needed on 80 or 443)"
+    return 0
+  fi
+  read -r scope key value <<< "$plan"
+  [ "$scope $key" = "site socketio_port" ] || fail_changed "unexpected realtime setting: $scope $key"
+  act "$DC" exec -T backend bench --site "$SITE" set-config -p socketio_port "$value" || fail_changed "bench set-config socketio_port failed"
+  say "   realtime: site socketio_port set to $value (the published HTTP port); the migrate below clears the cached boot info"
 }
 
 verdict() {  # verdict <postcheck output>: 0 when the @@JSON@@ line says ok; prints the failing checks
@@ -643,6 +710,7 @@ LIVE_APP="${PREV_SRC:-$ACC/app/ai_call_center}"
 
 say "0) preflights (read-only; nothing changes before the gates pass)"
 check_health_settings || gate "invalid FRONT_HEALTH_* setting (see above); nothing was changed"
+[ -r "$REALTIME_CONF" ] || gate "missing $REALTIME_CONF: copy deploy/lib/realtime_conf.py next to postcheck.py (deploy/README.md section 8); nothing was changed"
 MEM_AVAIL=$(mem_mib MemAvailable)
 SWAP_TOTAL=$(mem_mib SwapTotal)
 SWAP_FREE=$(mem_mib SwapFree)
@@ -730,6 +798,8 @@ say "d) repoint overlay ${PREV_SRC:-(current app source of the overlay)} -> $NEW
 repoint_overlay
 act "$DC" config -q || fail_changed "compose config validation failed after repointing $COMPOSE_FILE"
 converge_app_services
+apply_realtime_common
+apply_realtime_site
 
 # ---- e) migrate ---------------------------------------------------------------------------------------------------
 say "e) bench migrate (log: $SNAP/migrate.log)"
