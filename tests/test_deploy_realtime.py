@@ -298,6 +298,17 @@ def test_create_site_rechecks_the_settings_after_writing() -> None:
     assert 'set-config -gp "${key}" "${value}"' in text, "webserver_port is stored as a number"
 
 
+def test_create_site_restarts_websocket_before_the_site_setting() -> None:
+    # A failure after the common write must not leave a stale websocket behind a retry.
+    text = CREATE_SITE.read_text(encoding="utf-8")
+    common_write = text.index('set-config -gp "${key}" "${value}"')
+    common_check = text.index("common_after=")
+    websocket = text.index('"${FRAPPE_COMPOSE[@]}" restart websocket')
+    site_plan = text.index('"${REALTIME[@]}" plan-site')
+    site_write = text.index('set-config -p socketio_port "${value}"')
+    assert common_write < common_check < websocket < site_plan < site_write
+
+
 @pytest.mark.parametrize("script", [CREATE_SITE, REFRESH], ids=["create-site", "refresh"])
 def test_socketio_port_is_set_per_site_and_never_globally(script: Path) -> None:
     text = script.read_text(encoding="utf-8")

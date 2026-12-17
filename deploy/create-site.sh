@@ -133,7 +133,6 @@ REALTIME=(python3 "${REPO_ROOT}/deploy/lib/realtime_conf.py")
 HTTP_PUBLISH_PORT="$("${ENVFILE[@]}" get "${ENV_FILE}" HTTP_PUBLISH_PORT 2>/dev/null || true)"
 HTTP_PUBLISH_PORT="${HTTP_PUBLISH_PORT:-8080}" # the default of compose/compose.noproxy-local.yaml
 common_plan="$(backend cat sites/common_site_config.json | "${REALTIME[@]}" plan-common)"
-site_plan="$(backend cat "sites/${SITE_NAME}/site_config.json" | "${REALTIME[@]}" plan-site "${HTTP_PUBLISH_PORT}")"
 if [ -n "${common_plan}" ]; then
   while read -r scope key value; do
     case "${scope} ${key}" in
@@ -145,7 +144,18 @@ if [ -n "${common_plan}" ]; then
         ;;
     esac
   done <<<"${common_plan}"
+  common_after="$(backend cat sites/common_site_config.json | "${REALTIME[@]}" plan-common)"
+  if [ -n "${common_after}" ]; then
+    echo "Error: realtime settings did not persist (deploy/README.md section 11)" >&2
+    exit 1
+  fi
+  # The websocket reads common_site_config.json only at its start, and nginx resolves the websocket
+  # only at its own start, so restart the websocket first, then the frontend. This runs right after
+  # the write, before anything else can fail: a retry finds nothing to change and would not restart.
+  "${FRAPPE_COMPOSE[@]}" restart websocket
+  "${FRAPPE_COMPOSE[@]}" restart frontend
 fi
+site_plan="$(backend cat "sites/${SITE_NAME}/site_config.json" | "${REALTIME[@]}" plan-site "${HTTP_PUBLISH_PORT}")"
 if [ -n "${site_plan}" ]; then
   read -r scope key value <<<"${site_plan}"
   if [ "${scope} ${key}" != "site socketio_port" ]; then
@@ -154,17 +164,10 @@ if [ -n "${site_plan}" ]; then
   fi
   backend bench --site "${SITE_NAME}" set-config -p socketio_port "${value}"
 fi
-common_after="$(backend cat sites/common_site_config.json | "${REALTIME[@]}" plan-common)"
 site_after="$(backend cat "sites/${SITE_NAME}/site_config.json" | "${REALTIME[@]}" plan-site "${HTTP_PUBLISH_PORT}")"
-if [ -n "${common_after}" ] || [ -n "${site_after}" ]; then
+if [ -n "${site_after}" ]; then
   echo "Error: realtime settings did not persist (deploy/README.md section 11)" >&2
   exit 1
-fi
-if [ -n "${common_plan}" ]; then
-  # The websocket reads common_site_config.json only at its start, and nginx resolves the websocket
-  # only at its own start, so restart the websocket first, then the frontend.
-  "${FRAPPE_COMPOSE[@]}" restart websocket
-  "${FRAPPE_COMPOSE[@]}" restart frontend
 fi
 if [ -n "${common_plan}" ]; then rt_common_state=updated; else rt_common_state=unchanged; fi
 if [ -n "${site_plan}" ]; then rt_site_state=updated; else rt_site_state=unchanged; fi
