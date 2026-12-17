@@ -53,7 +53,7 @@ def require_caller() -> str:
 		require_record_reader(user)
 	except frappe.PermissionError:
 		frappe.throw(
-			_("Your user is not a Nod record reader (protected ticket fields or an AI service role)."),
+			_("Your user may not read this report (protected ticket fields or an AI service role)."),
 			frappe.PermissionError,
 		)
 	return user

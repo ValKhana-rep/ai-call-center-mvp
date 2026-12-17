@@ -24,6 +24,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(flow): the assistant and Desk text no longer say Nod remains in service (slice 3 of the Nod text removal)
+
+- The Flow assistant's description and instructions (sent to the model at migrate) and the pilot docstrings said "Nod remains until replacement acceptance", which was false after the 2026-12-10 retirement. They now say the Nod client was retired and this assistant replaces it. The "arrive in the Flow parity PR" wording is now "run on the Flow transport".
+- Desk text: the `AI Management Proposal` DocType description drops "Nod" and its `modified` stamp is bumped so migrate resyncs it; the AI Team Queue refusal message no longer says "not a Nod record reader". `docs/12` section 2.7.1 carries the same wording.
+- Tests: the two pinned assertions (`tests/test_flow_pilot_policy.py`, Frappe `test_flow_pilot`) now check the new wording; no test is removed. Frappe test count unchanged.
+
 ## Unreleased: docs: record the Nod client retirement in the requirement, decision and register docs (slice 2 of the Nod text removal)
 
 - Requirements, contracts, test strategy, charter and security docs (`docs/00`, `01`, `03`, `04`, `05`) name the Flow management assistant where they named the retired Nod client; the requirement IDs, method contracts and test IDs are unchanged.

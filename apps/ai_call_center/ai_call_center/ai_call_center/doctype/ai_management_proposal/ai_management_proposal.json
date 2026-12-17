@@ -2,7 +2,7 @@
  "actions": [],
  "autoname": "hash",
  "creation": "2026-12-01 12:00:00.000000",
- "description": "Nod management proposal -> Desk approval -> single execution (docs/12 §2, §3 \"NOD-02c\"). Written only by ai_call_center.",
+ "description": "Management proposal -> Desk approval -> single execution (docs/12 §2, §3 \"NOD-02c\"). Written only by ai_call_center.",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -182,7 +182,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-04 12:00:00.000000",
+ "modified": "2026-12-17 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "AI Call Center",
  "name": "AI Management Proposal",
