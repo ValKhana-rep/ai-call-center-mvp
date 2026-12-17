@@ -24,6 +24,14 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(deploy): nginx `/socket.io` sends the site name as Host (live updates on a site opened by IP address or another name)
+
+- Observed on the demo site: a socket from a URL whose host is not the site name (an IP address, another name) was refused by Frappe with `Invalid origin`, because the `/socket.io` location sent `Origin` = the site name but `Host` = the browser's host name. Until now the fix was a hand-mounted copy of the nginx template, which a rebuilt image or a fresh deployment did not have.
+- `deploy/compose/Containerfile.ai-call-center` now rewrites the `Host` line in `location /socket.io` of `/templates/nginx/frappe.conf.template` to `${FRAPPE_SITE_NAME_HEADER}` at build time (the line directly after the stock Origin line; `location @webserver` keeps `Host $host`). The build fails unless the stock Origin line is found exactly once and exactly one `Host $host` line remains. With `FRAPPE_SITE_NAME_HEADER` unset (the compose default) the rendered line is the stock `Host $host`, so a site reached by its own name is unchanged.
+- `deploy/README.md` section 11 no longer calls this a follow-up or a bind-mounted workaround; the table row and the requirement paragraph now describe the image change.
+- Tests: 1 static test added to `tests/test_startup_wait_and_assets.py` (`test_containerfile_sets_socketio_host_header_with_build_guards`) pinning the substitution and its grep guards. No Frappe tests change; `ci/frappe_shards.json` and `ci/frappe_min_tests.txt` are unchanged.
+- Deploy: the change takes effect in a rebuilt image, recreated with the other app-image services. The live demo's bind-mounted template can be retired after that rebuild (owner decision).
+
 ## Unreleased: fix(insights): refuse Data Store imports of protected tables at run time (README 5.1 setting 1)
 
 - Found on a live site: a chart over a protected table (`HD Ticket`) made Insights import the whole table into its Data Store, which ignores Desk permissions. The next migrate then failed on setting 1, so one click could break the next upgrade. Nothing stopped the copy at run time.
