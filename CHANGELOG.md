@@ -24,6 +24,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
+
+- **Finding (S-2, PR #81 review triage).** When the T17 egress shape check replaced a completed Flow tool result with `flow_result_shape`, the request had no error set, so `boundary.after_request` wrote the X-08 success row for a result the model never received.
+- **Fix.** The T17 replacement now sets a `FlowResultShapeRefused` error (code `flow_result_shape`) on the current Flow request, so the boundary writes one denied refusal row with that code and no success row. The provider-facing body is unchanged (the code-only error body), and no other guard changes.
+- **Tests.** `test_flow_transport_boundary` 45 to 46 (`test_a_result_withheld_by_the_shape_check_is_audited_as_a_refusal`).
+- **Floor.** `ci/frappe_min_tests.txt` 1724 to 1725, equal to the `ci/frappe_shards.json` module sum.
+
 ## Unreleased: feat(flow): reassign by opaque agent alias (option B)
 
 - **Design (Council 2026-12-17).** Flow no longer sees staff user ids or e-mail addresses in ticket assignments. An agent alias is `agent-` followed by ten consonants, derived as HMAC-SHA256 of the pepper over the purpose, the requester and the user (`management.agent_alias`), so each supervisor sees a different alias for the same person and the alias cannot be reversed without the pepper (D1). The alias uses consonants only, so it never trips the contact masker, the digit-word rule or the turn guard, and a lowercase alias never matches the name matcher.

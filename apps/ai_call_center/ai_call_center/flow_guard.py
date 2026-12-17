@@ -297,6 +297,13 @@ class FlowKnowledgeRefused(boundary.Forbidden):
 	code = "flow_knowledge_refused"
 
 
+class FlowResultShapeRefused(boundary.Forbidden):
+	"""A successful Flow tool result that the T17 shape check withheld: the callback answers the code-only error body, and
+	the audit row is a refusal, never the X-08 success row of a read (S-2)."""
+
+	code = flow_transport.ERROR_RESULT_SHAPE
+
+
 # --- detection (C3, C11) --------------------------------------------------------------------------------
 
 
@@ -1271,6 +1278,8 @@ def mask_callback_response(response: Any) -> None:
 		code = _callback_error_code(response, parsed)
 		if code is None and _result_shape_failed(parsed):
 			code = flow_transport.ERROR_RESULT_SHAPE  # T17
+			if (current := boundary.current_request()) is not None:
+				current.error = FlowResultShapeRefused()  # after_request audits a refusal, not a success
 		if code is not None:
 			correlation_id = (
 				getattr(boundary.current_request(), "correlation_id", None) or flow_correlation_id()

@@ -313,6 +313,30 @@ class TestAuditRows(FlowBoundaryCase):
 		response.set_data.assert_not_called()
 		response.get_data.assert_not_called()
 
+	def test_a_result_withheld_by_the_shape_check_is_audited_as_a_refusal(self) -> None:
+		"""T17 (S-2): a result the shape check replaces is one refusal row, ``flow_result_shape``, never an X-08 read."""
+		req = self.mint(self.plain, {"title": "a"})
+		args = {"method": TICKET_DETAIL, "args": {"ticket_id": "1"}}
+		form = {
+			"callback_type": "tool",
+			"session_id": "FS-TEST",
+			"tool": "call_api",
+			"args": args,
+			"mode": "execute",
+		}
+		response = FakeResponse(wire(call_api_result({**TICKET_DATA, "customer_email": "x"})))
+		response.headers = {}
+		with flow_origin(form):
+			boundary.after_request(response, frappe.local.request)
+		self.assertEqual(
+			response.data, flow_mask.error_body(flow_transport.ERROR_RESULT_SHAPE, req.correlation_id)
+		)
+		self.log_action.assert_called_once()
+		kwargs = self.log_action.call_args.kwargs
+		self.assertEqual(kwargs["result_code"], flow_transport.ERROR_RESULT_SHAPE)
+		self.assertEqual(kwargs["outcome"], "denied")
+		boundary._audit_nod_read.assert_not_called()
+
 	def test_a_flow_private_name_set_covers_exactly_the_three_transport_keys(self) -> None:
 		self.assertEqual(boundary.FLOW_PRIVATE_EXTRA, frozenset({"args_fp", "dispatched", "completed"}))
 
