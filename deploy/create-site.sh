@@ -118,5 +118,57 @@ for app in "${APPS_IN_ORDER[@]}"; do
   fi
 done
 
+# Realtime (socket.io) settings, idempotent (deploy/README.md section 11). deploy/lib/realtime_conf.py
+# prints only the settings that differ (nothing when current); the config files are piped to it and
+# are never written to the host.
+#   common_site_config.json: webserver_host=backend, webserver_port=8000. The websocket service
+#     authenticates each socket by calling the backend; without them it calls the Origin, which
+#     nginx sets to the site name, and that name does not reach the backend from inside it.
+#   the site's site_config.json: socketio_port = HTTP_PUBLISH_PORT. frappe-ui pages opened on a URL
+#     with a port dial that port; the websocket keeps listening on 9000, because it reads
+#     socketio_port from the common config only. Not set for 80 or 443. Written before
+#     `bench migrate`, which clears the cached boot info.
+echo "=== Realtime (socket.io) settings ==="
+REALTIME=(python3 "${REPO_ROOT}/deploy/lib/realtime_conf.py")
+HTTP_PUBLISH_PORT="$("${ENVFILE[@]}" get "${ENV_FILE}" HTTP_PUBLISH_PORT 2>/dev/null || true)"
+HTTP_PUBLISH_PORT="${HTTP_PUBLISH_PORT:-8080}" # the default of compose/compose.noproxy-local.yaml
+common_plan="$(backend cat sites/common_site_config.json | "${REALTIME[@]}" plan-common)"
+site_plan="$(backend cat "sites/${SITE_NAME}/site_config.json" | "${REALTIME[@]}" plan-site "${HTTP_PUBLISH_PORT}")"
+if [ -n "${common_plan}" ]; then
+  while read -r scope key value; do
+    case "${scope} ${key}" in
+      "common webserver_host") backend bench set-config -g "${key}" "${value}" ;;
+      "common webserver_port") backend bench set-config -gp "${key}" "${value}" ;;
+      *)
+        echo "Error: unexpected realtime setting ${scope} ${key}" >&2
+        exit 1
+        ;;
+    esac
+  done <<<"${common_plan}"
+fi
+if [ -n "${site_plan}" ]; then
+  read -r scope key value <<<"${site_plan}"
+  if [ "${scope} ${key}" != "site socketio_port" ]; then
+    echo "Error: unexpected realtime setting ${scope} ${key}" >&2
+    exit 1
+  fi
+  backend bench --site "${SITE_NAME}" set-config -p socketio_port "${value}"
+fi
+common_after="$(backend cat sites/common_site_config.json | "${REALTIME[@]}" plan-common)"
+site_after="$(backend cat "sites/${SITE_NAME}/site_config.json" | "${REALTIME[@]}" plan-site "${HTTP_PUBLISH_PORT}")"
+if [ -n "${common_after}" ] || [ -n "${site_after}" ]; then
+  echo "Error: realtime settings did not persist (deploy/README.md section 11)" >&2
+  exit 1
+fi
+if [ -n "${common_plan}" ]; then
+  # The websocket reads common_site_config.json only at its start, and nginx resolves the websocket
+  # only at its own start, so restart the websocket first, then the frontend.
+  "${FRAPPE_COMPOSE[@]}" restart websocket
+  "${FRAPPE_COMPOSE[@]}" restart frontend
+fi
+if [ -n "${common_plan}" ]; then rt_common_state=updated; else rt_common_state=unchanged; fi
+if [ -n "${site_plan}" ]; then rt_site_state=updated; else rt_site_state=unchanged; fi
+echo "Realtime settings: common ${rt_common_state}, site socketio_port ${rt_site_state}"
+
 backend bench --site "${SITE_NAME}" migrate
 backend bench --site "${SITE_NAME}" version

@@ -8,6 +8,7 @@ when bash is WSL, whose paths differ.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -19,6 +20,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "deploy" / "refresh.sh"
+REALTIME_CONF = REPO_ROOT / "deploy" / "lib" / "realtime_conf.py"
 TEXT = SCRIPT.read_text(encoding="utf-8")
 
 SHA = "9315479e370b4eb8c769ef97040fe3520fc1417d"
@@ -230,6 +232,12 @@ dc_stub() {
       if [ $((n + 1)) -le "${FAKE_PORT_FAILS:-0}" ]; then return 0; fi
       echo "${FAKE_PORT:-127.0.0.1:8090}"
       ;;
+    exec)
+      case "$*" in
+        *common_site_config.json*) cat "$STATE/common.json" ;;
+        */site_config.json*) cat "$STATE/site.json" ;;
+      esac
+      ;;
   esac
   return 0
 }
@@ -315,6 +323,10 @@ class Sandbox:
         for svc in STATE_SERVICES:
             self.set_state(svc, "running")
         self.set_state("configurator", "exited 0")
+        self.write_common(
+            {"socketio_port": 9000, "webserver_host": "backend", "webserver_port": 8000}
+        )
+        self.write_site({"socketio_port": 8090})
 
     def release_dir(self, sha: str) -> str:
         return (self.acc / "releases" / sha / "apps" / "ai_call_center").as_posix()
@@ -335,6 +347,14 @@ class Sandbox:
     def set_state(self, svc: str, text: str) -> None:
         """Container state as docker reports it: 'running', or 'exited <code>' for a stopped one."""
         (self.state / f"state-{svc}").write_text(text, encoding="utf-8")
+
+    def write_common(self, conf: dict[str, object]) -> None:
+        """The backend's sites/common_site_config.json, as `exec ... cat` returns it."""
+        (self.state / "common.json").write_text(json.dumps(conf), encoding="utf-8")
+
+    def write_site(self, conf: dict[str, object]) -> None:
+        """The site's site_config.json, as `exec ... cat` returns it."""
+        (self.state / "site.json").write_text(json.dumps(conf), encoding="utf-8")
 
     def make_current(self) -> None:
         """Every check that decides 'already current' passes: the release is mounted, images
@@ -393,6 +413,11 @@ def _new_src(sandbox: Sandbox) -> str:
 
 def _snap_dir(sandbox: Sandbox) -> Path:
     return sandbox.acc / "snapshots" / "pre-refresh-test"
+
+
+def _rt(body: str) -> str:
+    """Point the sourced script at the repository's helper (deployments copy it to ACC_REFRESH_DIR)."""
+    return f'REALTIME_CONF="{REALTIME_CONF.as_posix()}"\n' + body
 
 
 @needs_bash
@@ -915,3 +940,105 @@ def test_no_warning_when_the_live_backend_runs_an_earlier_release(sandbox: Sandb
 def test_helper_python_files_compile(name: str) -> None:
     source = (REPO_ROOT / "deploy" / "refresh" / name).read_text(encoding="utf-8")
     compile(source, name, "exec")
+
+
+# ---- realtime (socket.io) settings, deploy/README.md section 11
+
+
+def test_realtime_steps_run_after_the_recreate_and_before_migrate() -> None:
+    main_part = TEXT.split("# ---- d) repoint the overlay", 1)[1].split("# ---- e) migrate", 1)[0]
+    converge = main_part.index("\nconverge_app_services\n")
+    common = main_part.index("\napply_realtime_common\n")
+    site = main_part.index("\napply_realtime_site\n")
+    assert converge < common < site
+
+
+def test_postcheck_gets_the_published_port() -> None:
+    assert '-e PUBLIC_HTTP_PORT="$PUBLIC_HTTP_PORT"' in _function("run_py")
+    assert re.search(r'^PUBLIC_HTTP_PORT=""', TEXT, re.M)
+
+
+def test_missing_realtime_helper_is_refused_at_preflight() -> None:
+    assert 'REALTIME_CONF="$REFRESH_DIR/realtime_conf.py"' in TEXT
+    gate_at = TEXT.index('[ -r "$REALTIME_CONF" ] || gate')
+    assert gate_at < TEXT.index("# ---- a) the target must be on origin/main")
+    assert gate_at > TEXT.index("# ---- 0. preflights")
+
+
+@needs_bash
+def test_realtime_common_already_set_changes_nothing(sandbox: Sandbox) -> None:
+    result = sandbox.run(_rt("apply_realtime_common\n"))
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "already set" in result.stdout
+    calls = sandbox.calls()
+    assert not any("set-config" in c for c in calls), calls
+    assert not any("--force-recreate" in c for c in calls), calls
+    assert sandbox.curls() == []
+
+
+@needs_bash
+def test_realtime_common_written_then_websocket_then_frontend_recreated(
+    sandbox: Sandbox,
+) -> None:
+    sandbox.write_common({"socketio_port": 9000})
+    result = sandbox.run(_rt("apply_realtime_common\n"))
+    assert result.returncode == 0, result.stderr + result.stdout
+    calls = sandbox.calls()
+    host_at = _index(calls, "exec -T backend bench set-config -g webserver_host backend")
+    port_at = _index(calls, "exec -T backend bench set-config -gp webserver_port 8000")
+    websocket_at = _index(calls, "--force-recreate --wait websocket")
+    frontend_at = _index(calls, "--force-recreate --wait frontend")
+    assert host_at < port_at < websocket_at < frontend_at
+    assert len(sandbox.curls()) == 2, "the frontend health check runs after the recreate"
+    assert not any("socketio_port" in c for c in calls if "set-config" in c)
+
+
+@needs_bash
+def test_realtime_site_port_set_to_the_published_port(sandbox: Sandbox) -> None:
+    sandbox.write_site({})
+    result = sandbox.run(_rt('apply_realtime_site\necho "public=$PUBLIC_HTTP_PORT"\n'))
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "public=8090" in result.stdout
+    _index(
+        sandbox.calls(),
+        "exec -T backend bench --site demo-clinic.localhost set-config -p socketio_port 8090",
+    )
+
+
+@needs_bash
+@pytest.mark.parametrize("stored", [8090, "8090"])
+def test_realtime_site_port_already_set_is_left_alone(sandbox: Sandbox, stored: object) -> None:
+    sandbox.write_site({"socketio_port": stored})
+    result = sandbox.run(_rt("apply_realtime_site\n"))
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert not any("set-config" in c for c in sandbox.calls())
+
+
+@needs_bash
+@pytest.mark.parametrize("published", ["0.0.0.0:80", "[::]:443"])  # noqa: S104
+def test_realtime_site_port_not_needed_on_80_or_443(sandbox: Sandbox, published: str) -> None:
+    sandbox.write_site({})
+    result = sandbox.run(_rt("apply_realtime_site\n"), FAKE_PORT=published)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert not any("set-config" in c for c in sandbox.calls())
+
+
+@needs_bash
+def test_realtime_site_port_unknown_published_port_warns(sandbox: Sandbox) -> None:
+    sandbox.write_site({})
+    body = 'apply_realtime_site\necho "public=[$PUBLIC_HTTP_PORT]"\n'
+    result = sandbox.run(_rt(body), FAKE_PORT_FAILS="1")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "socketio_port is not managed" in result.stderr
+    assert "public=[]" in result.stdout
+    assert not any("set-config" in c for c in sandbox.calls())
+
+
+@needs_bash
+def test_realtime_site_port_invalid_published_port_fails_with_rollback(sandbox: Sandbox) -> None:
+    sandbox.write_site({})
+    result = sandbox.run(_rt("apply_realtime_site\n"), FAKE_PORT="127.0.0.1:http")
+    assert result.returncode != 0
+    assert "cannot plan the site's socketio_port" in result.stderr
+    assert "Pre-refresh snapshot" in result.stdout, "the rollback procedure is printed"
+    assert not any("set-config" in c for c in sandbox.calls())

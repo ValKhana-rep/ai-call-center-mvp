@@ -215,6 +215,7 @@ cp -p postcheck.py "postcheck.py.bak-$TS"
 cp -p fixtures.py "fixtures.py.bak-$TS"
 cp /path/to/checkout/deploy/refresh.sh refresh.sh && chmod 755 refresh.sh
 cp /path/to/checkout/deploy/refresh/postcheck.py /path/to/checkout/deploy/refresh/fixtures.py .
+cp /path/to/checkout/deploy/lib/realtime_conf.py .
 bash -n refresh.sh
 ```
 
@@ -323,3 +324,27 @@ rehearsed on the OMEN). A restore returns proposals to their pre-drain state, wh
 **Verification status.** The pure policy, binding and verb tests (`test_i6b_http_verbs`, `test_i6b_approval_drain`,
 `test_i6b_automation_policy`) run without a bench. The Frappe-site tests (`test_i6b_site_hardening`) need a bench and run
 in the hosted `frappe-tests` shards.
+
+## 11. Realtime (socket.io) settings
+
+Live updates (Desk realtime, the Flow chat stream, the CRM and Insights pages) go through the `websocket` service, reached through nginx's `/socket.io` location. When the site is opened by an IP address or by a name other than the site name, or on a URL with a port, three settings decide whether they work. A socket refused by any of them is silent: the `/socket.io` polling handshake still answers 200, and the failure shows only when the page connects to the site's namespace.
+
+| Setting | Where | Why | Applied by |
+|---|---|---|---|
+| `webserver_host` = `backend`, `webserver_port` = `8000` | `sites/common_site_config.json` | The websocket service authenticates each socket by calling Frappe (`frappe.realtime.get_user_info`). Without these keys it calls the request's Origin, which the nginx template sets to `FRAPPE_SITE_NAME_HEADER`; inside the websocket container that name does not reach the backend, so every socket fails with `Unauthorized: TypeError: fetch failed`. With them it calls `http://backend:8000` and names the site in `X-Frappe-Site-Name`. | `create-site.sh` (then restarts `websocket`, then `frontend`); `refresh.sh` step d (then recreates `websocket`, then `frontend`, and re-runs the frontend health check) |
+| `socketio_port` = the published HTTP port | the site's `site_config.json` only | frappe-ui pages (Flow chat, CRM, Insights) connect to `host:<socketio_port>` whenever the page URL has a port, and take the number from the site configuration, which otherwise inherits the websocket's internal `9000` (not published). Never set it in `common_site_config.json`: the websocket server reads its listen port from there and must keep `9000`, where nginx sends `/socket.io`. Not set when the published port is 80 or 443: the page URL then has no port and the pages use the page origin. | `create-site.sh`, from `HTTP_PUBLISH_PORT` in `deploy/compose/.env` (default `8080`, as in `compose/compose.noproxy-local.yaml`); `refresh.sh` step d, from the host port compose publishes for the frontend's port 8080 |
+| `/socket.io` sends `Host` = `${FRAPPE_SITE_NAME_HEADER}` | nginx template, `location /socket.io` | See "nginx `/socket.io` Host header" below. | not yet in the image (requirement below) |
+
+Both scripts compare first and write only what differs, so a re-run changes nothing. [`lib/realtime_conf.py`](lib/realtime_conf.py) makes that decision: the config file is piped to it (never written to the host), and it prints only the settings above, never another key or value. The site setting is written before `bench migrate`, which clears the cached Desk boot info; open pages pick it up on their next reload. For a site reached by its own name on 80 or 443, the common keys change only the websocket's internal route to the backend (the `webserver_host` / `webserver_port` override in Frappe's `realtime/utils.js`), and the page URL has no port, so `socketio_port` is not used. `refresh.sh` needs `realtime_conf.py` in its directory (section 8) and refuses at preflight without it. A refresh rollback does not undo these keys; they are harmless for the earlier release.
+
+**Checks.** `refresh/postcheck.py` (verify and verify-fixtures) adds three checks: the common `webserver_host` and `webserver_port`; the common `socketio_port` absent or `9000`; and the site's effective `socketio_port` equal to the published port that `refresh.sh` passes as `PUBLIC_HTTP_PORT`. That last check is recorded as not needed on 80 or 443, and as not checked when `refresh.sh` could not find the published port (it then warns and leaves `socketio_port` alone). `create-site.sh` re-reads both files after writing and stops if a setting did not persist.
+
+**nginx `/socket.io` Host header (requirement, not yet in the image).** The nginx template comes from the pinned frappe_docker commit: `Containerfile.ai-call-center` copies `resources/core/nginx/nginx-template.conf` to `/templates/nginx/frappe.conf.template`, and the frontend's entrypoint renders it at start. Its `location /socket.io` sends `Origin` = `<scheme>://${FRAPPE_SITE_NAME_HEADER}` but `Host` = `$host`, the host in the browser's URL. Frappe's socket.io server refuses a socket whose Host and Origin host names differ (`Invalid origin`), so with `FRAPPE_SITE_NAME_HEADER` set to the site name, every socket from a URL with another host (an IP address, another name) is refused, Desk realtime included. That location must send `proxy_set_header Host ${FRAPPE_SITE_NAME_HEADER};` instead (only there; `location @webserver` keeps `Host $host`). With the compose default (`FRAPPE_SITE_NAME_HEADER` unset, which compose turns into `$host`) the line renders as the stock `Host $host`, so a site reached by its own name is unchanged. The image does not make this change yet: it will be a guarded edit of the template in `Containerfile.ai-call-center`, after the open change to that file is merged. Until then, a deployment opened by IP address or another name mounts a copy of that template with this one line changed over `/templates/nginx/frappe.conf.template` in its `frontend` service.
+
+**Known limitations.**
+
+- Helpdesk's pages take the socket.io port from their bundle, compiled at image build time, not from the site configuration, so `socketio_port` does not reach them: on a URL with a port other than 80 or 443, Helpdesk live updates stay unavailable. Not fixed here.
+- If browsers reach the site through a proxy on a different explicit port than the published one, set the site's `socketio_port` to that port by hand (`bench --site <site> set-config -p socketio_port <port>`, then `bench --site <site> clear-cache`). A later `create-site.sh` or `refresh.sh` run sets it back to the published port.
+- An existing `webserver_host` or `webserver_port` with another value is replaced by `backend` and `8000`.
+
+Tests: `tests/test_deploy_realtime.py` (the helper, the postcheck realtime checks with a stub `frappe`, and static checks of `create-site.sh`, the README and the env template) and the realtime cases in `tests/test_deploy_refresh.py` (behavioural, stubbed docker and compose). No Docker, site or Frappe test is involved.
