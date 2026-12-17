@@ -368,6 +368,15 @@ class TestAuditRows(FlowBoundaryCase):
 		)
 		self.assertIsNone(frappe.local.flow_report_read)
 		boundary._audit_nod_read.assert_not_called()
+		# An audit failure changes neither the body nor the status (Sol r1).
+		frappe.local.flow_report_read = flow_guard._report_read_intent(OWNER, "run_report", args)
+		boundary._commit_audit.side_effect = RuntimeError("audit down")
+		failed = FakeResponse(wire(body))
+		failed.headers = {}
+		with flow_origin(form):
+			boundary.after_request(failed, frappe.local.request)
+		self.assertEqual((failed.data, failed.status_code), (response.data, 200))
+		self.log_action.assert_called_once()
 
 	def test_a_flow_private_name_set_covers_exactly_the_three_transport_keys(self) -> None:
 		self.assertEqual(boundary.FLOW_PRIVATE_EXTRA, frozenset({"args_fp", "dispatched", "completed"}))
