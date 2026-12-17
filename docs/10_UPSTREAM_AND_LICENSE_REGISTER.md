@@ -88,7 +88,7 @@ These were Phase 0 or v1.2 candidates for the FastAPI gateway era. Status: **ret
 - Can configuration, a fixture custom field, a Script Report or a small `ai_call_center` method provide the missing behavior?
 - Is an outside repo *complementary* (different responsibility) or does it introduce a competing UI/master record?
 - Are we reimplementing a mature upstream feature? If yes, explain evidence that upstream cannot meet the need.
-- Does integration preserve the single Frappe workspace and per-manager scoping (Nod, retired 2026-12-10)?
+- Does integration preserve the single Frappe workspace and per-manager scoping of the Flow management assistant (Nod was retired 2026-12-10)?
 - Are migration/upgrade and security review impacts documented?
 
 ## Upgrade policy

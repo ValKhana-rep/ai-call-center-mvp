@@ -42,6 +42,7 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - Requirements, contracts, test strategy, charter and security docs (`docs/00`, `01`, `03`, `04`, `05`) name the Flow management assistant where they named the retired Nod client; the requirement IDs, method contracts and test IDs are unchanged.
 - Decisions (`docs/09`: ADR-005, 012, 027, 032) and the register (`docs/10`, `THIRD_PARTY_NOTICES.md`) carry "superseded by Flow" or "retired" notes; no decision row is rewritten. `docs/14` and the `docs/research` record are kept as they were.
 - `templates/REVIEW_EVIDENCE.md` scenario label updated. No code, test or config changes.
+- Review fix: doc 03 and doc 04 no longer give Flow an API key or a `search_kb` tool; doc 03 names Flow's real tool set (`flow_guard.FLOW_TARGETS`). The evidence template says "Flow scenarios". `nod/RETIREMENT.md` no longer names the removed test map or says Nod stays in service.
 
 ## Unreleased: docs: retire the Nod client wording in the operator docs (slice 1 of the Nod text removal)
 

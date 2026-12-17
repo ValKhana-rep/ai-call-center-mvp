@@ -8,7 +8,7 @@ The governing procedure is the decommission plan `D-NOD-DECOMMISSION-PLAN.md`, k
 
 The whole procedure below starts only when **all three** hold: (1) **Flow has passed replacement acceptance**; (2) **security verification** is complete; (3) the **owner has approved cutover**. A Gate A GO does not satisfy any of them. Until then nothing on the Hub changes, and this plan is not executed.
 
-Merging this document has no runtime effect; Nod stays in service until these conditions are met.
+Merging this document had no runtime effect. These preconditions are kept as the historical cutover criteria: the owner retired Nod on 2026-12-10 (status above).
 
 ## Current posture (read this first)
 
@@ -27,14 +27,14 @@ Nothing at runtime. It records the decision so a reader of `nod/` knows that `RE
 - **The native MCP gate** (`apps/ai_call_center/ai_call_center/nod_mcp.py`) stays until native MCP is closed site-wide **and that closure is verified** (step 6). It is the control in place while MCP is enabled. Removing it earlier would reopen the endpoint. Its removal is a separate, later PR (step 7), after `enable_mcp = 0` is verified.
 - **Server-side policy and shared role set** stay: `nod_access.py`, `nod_read_audit.py`, `api/management.py`, `api/management_read.py`, `management.py`, and the ACC trusted boundary (`boundary.py`, protected doctypes, approval workflow, audit log). `NOD_RECORD_ROLES` is shared policy: the AI Team Queue report, `api/management_read.py` and the record policy in `nod_access.py` depend on it. It is **not** removed. At step 7 it is kept, or renamed together with every caller and its tests.
 - **Roles** stay. `AI Team Supervisor` and `AI Operations Manager` are product roles used by the team queue, the MIS reports and the seed users, not only by Nod.
-- **Tests and fixtures** stay until the entry preconditions are met and step 7 is approved: they are the regression suite for the server gate, and the Hub refresh reads the Nod test map (`NOD_TEST_MAP`, `deploy/refresh/fixtures.py`).
+- **Tests and fixtures** stay until the entry preconditions are met and step 7 is approved: they are the regression suite for the server gate. (The unused Nod test map, `NOD_TEST_MAP`, was removed from `deploy/refresh/fixtures.py` on 2026-12-17, manifest schema 5; no repo code read it.)
 - **Audit rows** are never deleted (see Audit preservation).
 
 ## Other Nod dependencies (inventory)
 
 - **Hub Nod server v0.9.8** (remote mode) and its **two instances**: the supervisor instance (SUP-A) and the MIS instance (`mis.mgr`). Runbook details live outside the repo.
 - **NodAcc fallback** (local per-user v0.9.0 install, described at the end of `nod/README.md`). Its procedure is archived with `nod/README.md`; the owner decides whether to keep an archived note.
-- **Refresh fixtures and postcheck:** `deploy/refresh/fixtures.py` (`SUP_A`, `NOD_TEST_MAP`, `ensure_sup_a`) and `deploy/refresh/postcheck.py` (`SUP_A` and its supervisor-role check, around `:310`). The postcheck and SUP-A fixture change ships at step 5 (identity transition), before the SUP-A role is removed, so the postcheck does not fail in between; the remaining Nod fixtures go at step 7.
+- **Refresh fixtures and postcheck:** `deploy/refresh/fixtures.py` (`SUP_A`, `ensure_sup_a`) and `deploy/refresh/postcheck.py` (`SUP_A` and its supervisor-role check, around `:310`). The postcheck and SUP-A fixture change ships at step 5 (identity transition), before the SUP-A role is removed, so the postcheck does not fail in between; the remaining Nod fixtures go at step 7.
 - **Acceptance scripts:** `scripts/acceptance/acc_frappe_boundary.py` (native-MCP probe), `acc_collect.py`, `acc_voice_records.py`. The probe is **kept until closure is verified**, and after gate removal.
 - **`boundary.py` call sites** of `nod_mcp` (the gate, `shape_tools_list` and the refusal framing). Gate removal changes these together.
 - **Docs:** archiving `nod/README.md` belongs to step 8 of the execution order and stays under the execution hold until step 8 is reached. The #42 merge alone does not clear it, even though #42 edited that file. It is a later docs step, not part of this PR. `docs/research/nod-n8n.md` **stays as research**, pending a separate owner decision. Docs that cite Nod are reworded in one later docs PR.
@@ -137,7 +137,7 @@ The refresh postcheck currently asserts that SUP-A holds `AI Team Supervisor` wh
 
 ### Step 7 coordination
 
-Gate removal changes together: the `boundary.py` call sites of `nod_mcp`, the remaining Nod fixtures (`NOD_TEST_MAP`) and the Nod tests. The postcheck and SUP-A fixture change is **already done at step 5**. `NOD_RECORD_ROLES` and the tests for the team queue, management reads and record policy are kept (or renamed with their callers).
+Gate removal changes together: the `boundary.py` call sites of `nod_mcp`, the remaining Nod fixtures and the Nod tests. The postcheck and SUP-A fixture change is **already done at step 5**. `NOD_RECORD_ROLES` and the tests for the team queue, management reads and record policy are kept (or renamed with their callers).
 
 ## Audit preservation
 
