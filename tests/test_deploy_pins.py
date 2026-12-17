@@ -70,8 +70,7 @@ def test_redis_cache_image_is_redis_8_with_a_digest() -> None:
     match = re.search(r"^  redis-cache:\n(?:    .*\n)*?    image: (\S+)$", text, re.MULTILINE)
     assert match is not None
     assert match.group(1) == (
-        "redis:8.6.8-alpine@"
-        "sha256:91c71f9ea78fa3fe268ff832a985c48e592244f707993773f8b3e1b244ac1137"
+        "redis:8.6.8-alpine@sha256:91c71f9ea78fa3fe268ff832a985c48e592244f707993773f8b3e1b244ac1137"
     )
 
 
