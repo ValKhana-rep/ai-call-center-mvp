@@ -12,7 +12,8 @@ set -euo pipefail
 #   3. Inside the build: frappe and every app are fetched BY COMMIT SHA and `rev-parse HEAD` is
 #      asserted before any of their code runs, then re-asserted in apps/<app> before `.git` removal.
 #   4. Bench (hash-locked), Node, Yarn and wkhtmltopdf are checksum-verified inside the build.
-#   5. Smoke test: `bench --version`, `bench version` app versions, node and yarn versions.
+#   5. Smoke test: `bench --version`, `bench version` app versions, node and yarn versions, `bash -n` on
+#      both repo-owned entrypoints, and `getent hosts localhost` (the resolver the frontend wait uses).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -91,6 +92,15 @@ yarn_v="$(docker run --rm --entrypoint yarn "${IMAGE_TAG}" --version)"
 echo "node ${node_v}, yarn ${yarn_v}"
 [[ "${node_v}" == "v$(pin image.node_version)" ]] || { echo "Error: node ${node_v}" >&2; exit 1; }
 [[ "${yarn_v}" == "$(pin image.yarn_version)" ]] || { echo "Error: yarn ${yarn_v}" >&2; exit 1; }
+# The smoke runs above bypass the image entrypoint, so check the two repo-owned entrypoints parse and that
+# getent (used by the frontend DNS wait) works inside the image.
+docker run --rm --entrypoint bash "${IMAGE_TAG}" -c \
+  'bash -n /usr/local/bin/entrypoint.sh && bash -n /usr/local/bin/nginx-entrypoint.sh' \
+  || { echo "Error: an entrypoint script in the image does not parse" >&2; exit 1; }
+echo "bash -n entrypoint.sh, nginx-entrypoint.sh -> ok"
+getent_out="$(docker run --rm --entrypoint getent "${IMAGE_TAG}" hosts localhost)" \
+  || { echo "Error: getent hosts localhost failed inside the image" >&2; exit 1; }
+echo "getent hosts localhost -> ${getent_out}"
 # Hash-locked Flow package (deploy/requirements-flow.txt, Council D1). Flow is not started here: only its version is checked.
 FLOW_VERSION="0.1.30"
 flow_v="$(docker run --rm --entrypoint /home/frappe/frappe-bench/env/bin/python "${IMAGE_TAG}" -c 'import importlib.metadata as m; print(m.version("frappe-flow"))')"

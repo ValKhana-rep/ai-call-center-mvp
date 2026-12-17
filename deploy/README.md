@@ -111,7 +111,7 @@ Store key and secret only in the receptionist runtime's secret store; rotate eve
 The target demo host (`target demo host`, 2 cores / 4 threads) is **below the recommended 4 vCPU / 16 GB** in the architecture specification. Mitigations:
 
 - Reduce Gunicorn concurrency (`GUNICORN_WORKERS=2`, `GUNICORN_THREADS=2` in [`compose/.env.example`](compose/.env.example); drop to `GUNICORN_WORKERS=1` if RAM is tight).
-- `frappe/insights` is installed **only with the security settings in the next subsection** (owner directive 2026-12-10). No other analytics app is allowed on the demo host. Insights adds in-process Python dependencies to every Gunicorn worker that serves its pages, so its RAM cost must be measured on OMEN staging before it reaches the demo host.
+- `frappe/insights` is a required app (owner decision 2026-12-10). `create-site.sh` installs it (it is in `APPS_IN_ORDER`) and then runs `bench migrate`. It is configured **only with the security settings in the next subsection**. No other analytics app is allowed on the demo host. Insights adds in-process Python dependencies to every Gunicorn worker that serves its pages, so its RAM cost must be measured on OMEN staging before it reaches the demo host.
 - Keep n8n on SQLite ([`compose/compose.n8n.yaml`](compose/compose.n8n.yaml)) rather than adding a second database container.
 - Keep LiveKit media on LiveKit Cloud rather than self-hosting LiveKit Server + TURN.
 - Limit Frappe background workers to one short/default queue worker if memory pressure occurs.
@@ -188,7 +188,7 @@ What the recreate step does, in order (all with `--no-deps`):
 1. The overlay's single ACC app source line is rewritten to `releases/<SHA>/apps/ai_call_center`. Both the legacy `app/ai_call_center` line and a previous release-tree line are accepted; anything else refuses.
 2. `configurator` is recreated as a one-shot. The script waits (bounded) for it to exit and requires exit status 0. It is never waited on as healthy.
 3. `backend`, `queue-short`, `queue-long`, `scheduler` and `websocket` are recreated together.
-4. `frontend` is recreated after them. nginx resolves `backend:8000` and `websocket:9000` once, when it starts, so a backend recreate without a frontend recreate leaves 502s.
+4. `frontend` is recreated after them. nginx resolves `backend:8000` and `websocket:9000` once, when it starts, so a backend recreate without a frontend recreate leaves 502s. The frontend entrypoint (`deploy/compose/acc-nginx-entrypoint.sh`) waits up to `ACC_DNS_WAIT_SECONDS` (default 120; it needs a compose overlay `environment:` entry to reach the container, `.env` alone has no effect) for the hosts named in `BACKEND` and `SOCKETIO` to resolve (`getent ahosts`) before nginx starts, skipping unset or empty values, `0.0.0.0`, `localhost` and IP literals, and not waiting at all if none is left. It polls every `ACC_DNS_POLL_SECONDS` (default 1), the deadline is shared by all names, and both settings need the compose overlay entry; the recreate order stays as written.
 5. `/login` and `/api/method/ping` must both return 200 through the frontend, within at most six attempts (about 60 s). Otherwise the script exits non-zero and prints the rollback procedure.
 6. After migrate, every app-image service (the seven above) must run the image ID its configured image reference resolves to. A stale image fails the run.
 
