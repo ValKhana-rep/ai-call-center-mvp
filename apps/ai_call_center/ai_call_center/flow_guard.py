@@ -297,6 +297,13 @@ class FlowKnowledgeRefused(boundary.Forbidden):
 	code = "flow_knowledge_refused"
 
 
+class FlowResultShapeRefused(boundary.Forbidden):
+	"""A successful Flow tool result that the T17 shape check withheld: the callback answers the code-only error body, and
+	the audit row is a refusal, never the X-08 success row of a read (S-2)."""
+
+	code = flow_transport.ERROR_RESULT_SHAPE
+
+
 # --- detection (C3, C11) --------------------------------------------------------------------------------
 
 
@@ -1269,13 +1276,22 @@ def mask_callback_response(response: Any) -> None:
 		except Exception:
 			parsed = None  # not JSON: the masker below fails closed on it
 		code = _callback_error_code(response, parsed)
+		report_withheld = False
 		if code is None and _result_shape_failed(parsed):
 			code = flow_transport.ERROR_RESULT_SHAPE  # T17
+			if (current := boundary.current_request()) is not None:
+				current.error = FlowResultShapeRefused()  # after_request audits a refusal, not a success
+			else:
+				report_withheld = True
 		if code is not None:
 			correlation_id = (
 				getattr(boundary.current_request(), "correlation_id", None) or flow_correlation_id()
 			)
 			response.set_data(flow_mask.error_body(code, correlation_id))
+			if report_withheld:
+				# A report mints no request, so its row is written here, after the body:
+				# a failed audit cannot change the body.
+				_audit_withheld_report(correlation_id)
 			return
 		masked, _count = flow_mask.mask_callback_body(body)
 		response.set_data(masked)
@@ -1299,6 +1315,37 @@ def _report_read_intent(owner: str, tool: str, args: dict[str, Any]) -> dict[str
 		if isinstance(filters, dict)
 		else [],
 	}
+
+
+def _audit_withheld_report(correlation_id: str) -> None:
+	"""T17 on a report (S-2): ``_authorize_flow_call`` mints no request for a report, so ``after_request`` has no error to
+	audit. This writes the one ``flow_result_shape`` refusal row in its own transaction, names only (tool and report), and
+	drops the pending report-read intent, so no read row is written for a result that was never served.
+	Never raises."""
+	intent = getattr(frappe.local, "flow_report_read", None) or {}
+	frappe.local.flow_report_read = None
+	details = {
+		"tool": intent.get("tool", UNKNOWN_NAME),
+		"report": intent.get("report", UNKNOWN_NAME),
+		"refusal": flow_transport.ERROR_RESULT_SHAPE,
+	}
+	try:
+		boundary._commit_audit(
+			lambda: boundary.log_action(
+				action=FLOW_AUDIT_ACTION,
+				actor=intent.get("owner") or frappe.session.user or "Guest",
+				result_code=flow_transport.ERROR_RESULT_SHAPE,
+				outcome="denied",
+				reason=flow_transport.ERROR_RESULT_SHAPE,
+				details=details,
+				correlation_id=correlation_id,
+			)
+		)
+	except Exception as exc:
+		# Type + frames only (E2E-21); the response is already built and an audit failure does not change it.
+		frappe.logger("ai_call_center.boundary").error(
+			f"flow withheld report audit failed\n{boundary.sanitized_traceback(exc)}"
+		)
 
 
 def _refuse_callback(reason: str) -> None:

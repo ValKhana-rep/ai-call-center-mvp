@@ -313,6 +313,71 @@ class TestAuditRows(FlowBoundaryCase):
 		response.set_data.assert_not_called()
 		response.get_data.assert_not_called()
 
+	def test_a_result_withheld_by_the_shape_check_is_audited_as_a_refusal(self) -> None:
+		"""T17 (S-2): a result the shape check replaces is one refusal row, ``flow_result_shape``, never an X-08 read."""
+		req = self.mint(self.plain, {"title": "a"})
+		args = {"method": TICKET_DETAIL, "args": {"ticket_id": "1"}}
+		form = {
+			"callback_type": "tool",
+			"session_id": "FS-TEST",
+			"tool": "call_api",
+			"args": args,
+			"mode": "execute",
+		}
+		response = FakeResponse(wire(call_api_result({**TICKET_DATA, "customer_email": "x"})))
+		response.headers = {}
+		with flow_origin(form):
+			boundary.after_request(response, frappe.local.request)
+		self.assertEqual(
+			response.data, flow_mask.error_body(flow_transport.ERROR_RESULT_SHAPE, req.correlation_id)
+		)
+		self.log_action.assert_called_once()
+		kwargs = self.log_action.call_args.kwargs
+		self.assertEqual(kwargs["result_code"], flow_transport.ERROR_RESULT_SHAPE)
+		self.assertEqual(kwargs["outcome"], "denied")
+		boundary._audit_nod_read.assert_not_called()
+
+	def test_a_report_result_withheld_by_the_shape_check_is_one_refusal_row(self) -> None:
+		"""T17 (S-2, review r1): a report the shape check withholds mints no request, and leaves exactly one
+		``flow_result_shape`` refusal row (names only), never the report read row."""
+		args = {"report_name": "AI Team Queue", "filters": {"team": "A"}}
+		frappe.local.ai_request = None
+		frappe.local.flow_report_read = flow_guard._report_read_intent(OWNER, "run_report", args)
+		rows = [{"ticket": "0001", "customer": "x"}]
+		body = {"columns": QUEUE_REPORT["columns"], "row_count": 1, "rows": rows}
+		response = FakeResponse(wire(body))
+		response.headers = {}
+		form = {
+			"callback_type": "tool",
+			"session_id": "FS-TEST",
+			"tool": "run_report",
+			"args": args,
+			"mode": "execute",
+		}
+		with flow_origin(form):
+			boundary.after_request(response, frappe.local.request)
+		self.log_action.assert_called_once()
+		kwargs = self.log_action.call_args.kwargs
+		self.assertEqual(kwargs["action"], flow_guard.FLOW_AUDIT_ACTION)
+		self.assertEqual(kwargs["result_code"], flow_transport.ERROR_RESULT_SHAPE)
+		self.assertEqual(kwargs["outcome"], "denied")
+		self.assertEqual(kwargs["actor"], OWNER)
+		self.assertEqual(kwargs["details"]["report"], "AI Team Queue")
+		self.assertEqual(
+			response.data, flow_mask.error_body(flow_transport.ERROR_RESULT_SHAPE, kwargs["correlation_id"])
+		)
+		self.assertIsNone(frappe.local.flow_report_read)
+		boundary._audit_nod_read.assert_not_called()
+		# An audit failure changes neither the body nor the status (Sol r1).
+		frappe.local.flow_report_read = flow_guard._report_read_intent(OWNER, "run_report", args)
+		boundary._commit_audit.side_effect = RuntimeError("audit down")
+		failed = FakeResponse(wire(body))
+		failed.headers = {}
+		with flow_origin(form):
+			boundary.after_request(failed, frappe.local.request)
+		self.assertEqual((failed.data, failed.status_code), (response.data, 200))
+		self.log_action.assert_called_once()
+
 	def test_a_flow_private_name_set_covers_exactly_the_three_transport_keys(self) -> None:
 		self.assertEqual(boundary.FLOW_PRIVATE_EXTRA, frozenset({"args_fp", "dispatched", "completed"}))
 
@@ -406,6 +471,14 @@ class TestResultShapeOnTheCallback(BoundaryTestCase):
 		patcher = patch.object(flow_guard, "flow_correlation_id", return_value=self.correlation)
 		patcher.start()
 		self.addCleanup(patcher.stop)
+		# A shape failure with no request in flight is a withheld report, and its row is committed (T17, S-2).
+		# Capture it here, as in ``FlowBoundaryCase``, so that no test leaves an ``AI Action Log`` row behind.
+		audit = patch.object(boundary, "log_action")
+		self.log_action = audit.start()
+		self.addCleanup(audit.stop)
+		commit = patch.object(boundary, "_commit_audit", side_effect=lambda write: (write(), True)[1])
+		commit.start()
+		self.addCleanup(commit.stop)
 		frappe.local.ai_request = None
 
 	def serve(
