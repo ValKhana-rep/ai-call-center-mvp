@@ -65,7 +65,7 @@ def test_repository_pins_are_valid_and_match_containerfile_frontend() -> None:
 
 
 def test_redis_cache_image_is_redis_8_with_a_digest() -> None:
-    # Helpdesk's knowledge-base index (FT.CREATE) runs on redis_cache, and Redis 7.4 has no RediSearch.
+    # Helpdesk's KB index (FT.CREATE) runs on redis_cache; Redis 7.4 has no RediSearch.
     text = (REPO_ROOT / "deploy" / "compose" / "compose.pins.yaml").read_text(encoding="utf-8")
     match = re.search(r"^  redis-cache:\n(?:    .*\n)*?    image: (\S+)$", text, re.MULTILINE)
     assert match is not None
