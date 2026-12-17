@@ -10,13 +10,13 @@ This file lists third-party code that is vendored or derived in this repository,
 
 | Component | Version / source | Licence | Where in this repository | Notice |
 |---|---|---|---|---|
-| frappe_docker (Containerfile partly adapted from it) | v4.2.0 (`61d35da`) | MIT | `deploy/compose/Containerfile.ai-call-center` (derived); `deploy/compose/LICENSE.frappe_docker` | Copyright (c) 2017 Frappe Technologies Pvt. Ltd. Full text in `deploy/compose/LICENSE.frappe_docker`. |
+| frappe_docker (Containerfile and image entrypoint partly derived from it) | v4.2.0 (`61d35da`) | MIT | `deploy/compose/Containerfile.ai-call-center` (derived); `deploy/compose/acc-main-entrypoint.sh` (derived from `resources/core/main-entrypoint.sh`); `deploy/compose/LICENSE.frappe_docker` | Copyright (c) 2017 Frappe Technologies Pvt. Ltd. Full text in `deploy/compose/LICENSE.frappe_docker`. |
 | agent-starter-python (LiveKit examples) | `main` @ `381ac11` | MIT | `agent/src/receptionist/agent.py` (derived header; original starter lines); subsets of `agent/.env.example` and `agent/.gitignore`; the uv/pytest layout of `agent/pyproject.toml`. These four files are `MIT AND PolyForm-Noncommercial-1.0.0` (see `REUSE.toml`) | Copyright (c) 2025 LiveKit, Inc. Full text in `agent/LICENSE-agent-starter`. |
 | livekit/agents `tests/fake_llm.py` (vendored; header changed only) | tag `livekit-agents@1.8.12` (`3e51568`) | Apache-2.0 | `agent/tests/fake_llm.py` | Copyright 2023 LiveKit, Inc. Licence text and the upstream NOTICE are in `agent/tests/LICENSE-livekit-agents-tests`. |
 
 ## 2. Included in the image built from `deploy/compose/Containerfile.ai-call-center`
 
-The image contains the AGPL app (`apps/ai_call_center`) together with the components below. This repository provides the recipe to build the image and does not publish it. Anyone who publishes, pushes or otherwise distributes a built image distributes these components too. The build inputs copied into the image (`deploy/compose/nginx-acc-logging.conf`, `deploy/lib/pins.py`, `deploy/pins.json`, `deploy/requirements-bench.txt`) and the build driver `deploy/build-image.sh` are AGPL-3.0-or-later, so the image carries its Corresponding Source under one licence. Their licences apply to their own code. The source of each is the pinned upstream commit in `deploy/pins.json`.
+The image contains the AGPL app (`apps/ai_call_center`) together with the components below. This repository provides the recipe to build the image and does not publish it. Anyone who publishes, pushes or otherwise distributes a built image distributes these components too. The build inputs copied into the image (`deploy/compose/nginx-acc-logging.conf`, `deploy/compose/acc-nginx-entrypoint.sh`, `deploy/compose/acc-main-entrypoint.sh`, `deploy/lib/pins.py`, `deploy/pins.json`, `deploy/requirements-bench.txt`) and the build driver `deploy/build-image.sh` are AGPL-3.0-or-later (`deploy/compose/acc-main-entrypoint.sh` is `AGPL-3.0-or-later AND MIT`), so the image carries its Corresponding Source. Their licences apply to their own code. The source of each is the pinned upstream commit in `deploy/pins.json`.
 
 | Component | Version / pin | Licence | Notice and obligation |
 |---|---|---|---|
@@ -26,7 +26,7 @@ The image contains the AGPL app (`apps/ai_call_center`) together with the compon
 | Frappe CRM | v16.0.3 (`e113ab9`) | AGPL-3.0 | As Helpdesk. |
 | Telephony | `develop` @ `9447577` | AGPL-3.0 | As Helpdesk. Pinned to a `develop` commit. |
 | frappe-bench (bench CLI) | 5.31.1 (PyPI, hash-locked in `deploy/requirements-bench.txt`) | GPL-3.0-only | Corresponding source for distributed object code. |
-| frappe_docker runtime resources (nginx templates, entrypoint scripts) | v4.2.0 (`61d35da`), copied from the pinned commit | MIT | Copyright (c) 2017 Frappe Technologies Pvt. Ltd. Copy of the licence in `/usr/share/doc/frappe_docker/LICENSE` inside the image. |
+| frappe_docker runtime resources (nginx templates, entrypoint scripts) | v4.2.0 (`61d35da`), copied from the pinned commit; the image entrypoint `deploy/compose/acc-main-entrypoint.sh` is derived from `resources/core/main-entrypoint.sh`; `deploy/compose/acc-nginx-entrypoint.sh` is a repo-owned wrapper around the upstream nginx entrypoint, which is kept unchanged | MIT | Copyright (c) 2017 Frappe Technologies Pvt. Ltd. Copy of the licence in `/usr/share/doc/frappe_docker/LICENSE` inside the image. |
 | wkhtmltopdf | 0.12.6.1-3 (sha256-verified `.deb`) | LGPL-3.0 | LGPL notice and source offer for distributed object code. |
 | Node.js | 24.22.3 (sha256-verified tarball) | MIT (and bundled third-party licences) | Notice travels with the runtime. |
 | Yarn | 1.22.22 (sha512-verified npm tarball) | BSD-2-Clause | Notice travels with the runtime. |
