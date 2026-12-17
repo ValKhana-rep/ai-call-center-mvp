@@ -595,6 +595,7 @@ def test_c01_happy_and_negative_paths(tmp_path: Path, monkeypatch: pytest.Monkey
     offgrid_bundle = json.loads((tmp_path / "c01-offgrid" / "c01.records.json").read_text())
     assert offgrid_bundle["records"][0]["status"] == STATUS_PARTIAL
     assert "INDETERMINATE" in offgrid_bundle["records"][0]["missing"][0]
+    assert "time=10:10 is off-grid for Monday (30m)" in offgrid_bundle["records"][0]["missing"][0]
 
     # Negative: occupied slot unexpectedly allowed to propose
     bad_site = _GateFakeTransport(
@@ -607,6 +608,10 @@ def test_c01_happy_and_negative_paths(tmp_path: Path, monkeypatch: pytest.Monkey
             runner=make_docker().runner,
         )
         == 1
+    )
+    assert (
+        json.loads((tmp_path / "c01-fail" / "c01.records.json").read_text())["records"][0]["status"]
+        == STATUS_FAIL
     )
 
 
@@ -1081,7 +1086,7 @@ def test_sol_blocker_negative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     hol_site = _GateFakeTransport(
         occupied_slots={"slot-20261214-1000"},
-        holidays=[{"holiday_date": "2026-12-14"}],
+        holidays=[{"holiday_date": "2026-12-14", "is_half_day": 0}],
     )
     hol_out = acc_c01.run_occupied_slot_check(
         AcceptanceClient(settings.base_url, transport=hol_site),
@@ -1090,9 +1095,12 @@ def test_sol_blocker_negative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         local_date="2026-12-14",
         time_hhmm="10:00",
         run_id="c01-hol",
+        now_fn=lambda: datetime.datetime(2026, 12, 10, 12, 0, 0),
     )
     assert not hol_out.passed
     assert acc_c01.build_records(hol_out, "loc", "rev")[0].status == STATUS_PARTIAL
+    assert "in_future=True, in_window=True" in hol_out.precondition_detail
+    assert "is_holiday=True" in hol_out.precondition_detail
 
     win_site = _GateFakeTransport(
         occupied_slots={"slot-20261214-1000"},
@@ -1105,9 +1113,12 @@ def test_sol_blocker_negative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         local_date="2026-12-14",
         time_hhmm="10:00",
         run_id="c01-win",
+        now_fn=lambda: datetime.datetime(2026, 12, 10, 12, 0, 0),
     )
     assert not win_out.passed
     assert acc_c01.build_records(win_out, "loc", "rev")[0].status == STATUS_PARTIAL
+    assert "in_future=True, in_window=False (days_ahead=4, max=1)" in win_out.precondition_detail
+    assert "is_holiday=False" in win_out.precondition_detail
 
     # B4: pre-occupied slot => FAIL; pool capacity != 1 => C-07 INDETERMINATE (STATUS_PARTIAL)
     rc_busy = acc_c02_c07.main(
