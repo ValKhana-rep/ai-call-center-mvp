@@ -157,6 +157,17 @@ def test_manifest_is_validated_strictly(tmp_path: Path) -> None:
         shards.load_manifest(tmp_path / "missing.json")
 
 
+def test_manifest_source_note_is_plain_text() -> None:
+    # The note is free text that no code reads. A pasted Windows path once left a JSON ``\f``
+    # escape (a form feed) in it, so keep it printable and free of backslashes.
+    data = json.loads((REPO / "ci" / "frappe_shards.json").read_text(encoding="utf-8"))
+    source = data["source"]
+    assert isinstance(source, str)
+    bad = [hex(ord(c)) for c in source if not c.isprintable()]
+    assert source.isprintable(), f"non-printable code points in source: {bad}"
+    assert "\\" not in source
+
+
 def test_select_rejects_out_of_range_shards() -> None:
     for bad in (0, 7, -1):
         with pytest.raises(shards.ShardError):
