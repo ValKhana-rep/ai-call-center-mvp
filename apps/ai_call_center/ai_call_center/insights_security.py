@@ -438,7 +438,7 @@ def assert_compliant() -> None:
 	"""``after_migrate`` entry point. Does nothing when Insights is not installed.
 
 	Order matters. ``allow_download`` and ``enable_data_store`` are written and committed FIRST, so the throw below
-	can never roll ``allow_download`` back to Insights' shipped 1. The unstored AI Action Log table rows are then
+	can never roll ``allow_download`` back to Insights' shipped 1, or ``enable_data_store`` back to 1. The unstored AI Action Log table rows are then
 	deleted and committed, the site is read again, and the migrate fails on whatever is still non-compliant, so a remediation that did nothing fails closed."""
 	import frappe
 
