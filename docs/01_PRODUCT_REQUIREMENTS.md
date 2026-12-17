@@ -33,10 +33,10 @@ This document defines the **business functionality** of the MVP. The LiveKit rec
 | FR-15 | P1 | Send follow-up through n8n with reliable status | Success, retry or terminal failure visible |
 | FR-16 | P1 | Optional model routing advice (disabled in the approved configuration, document 02) | Structured schema validated if ever enabled; fallback to rules |
 | FR-17 | P1 | Sensitive actions obey deterministic policies | Model suggestion never overrides policy |
-| FR-18 | P1 | Supervisor uses own Nod assistant to query assigned team queue | Return only authorized tickets |
-| FR-19 | P1 | Manager/CEO uses Nod to request KPI report and explanation | Numbers trace to actual journal/Frappe data |
-| FR-20 | P1 | Nod can propose an authorized action, with approval when required | Approval and actor recorded; denied changes not executed |
-| FR-21 | P1 | Display operational MIS metrics in existing workspace or Nod | No mandatory separate employee reporting UI |
+| FR-18 | P1 | Supervisor uses own Flow assistant to query assigned team queue | Return only authorized tickets |
+| FR-19 | P1 | Manager/CEO uses Flow to request KPI report and explanation | Numbers trace to actual journal/Frappe data |
+| FR-20 | P1 | Flow can propose an authorized action, with approval when required | Approval and actor recorded; denied changes not executed |
+| FR-21 | P1 | Display operational MIS metrics in existing workspace or Flow | No mandatory separate employee reporting UI |
 | FR-22 | P1 | Produce simple DSS recommendation using disclosed method | Inputs, assumptions and recommendation visible |
 | FR-23 | P1 | Role-based access for employee, supervisor, manager and service | Negative permission tests pass |
 | FR-24 | P1 | Use synthetic/demo-only customer data for initial release | No real contacts, carrier charges or sensitive calls |
@@ -58,9 +58,9 @@ This document defines the **business functionality** of the MVP. The LiveKit rec
 
 **US-E1 — Employee:** As an agent, I open one Helpdesk ticket and see customer context, related appointments, conversation summary, priority, owner, and authorized actions.
 
-**US-S1 — Supervisor/Nod:** As a supervisor, I ask Nod for unresolved high-priority tickets in my team and reassign one if my role permits it.
+**US-S1 — Supervisor/Flow:** As a supervisor, I ask Flow for unresolved high-priority tickets in my team and reassign one if my role permits it.
 
-**US-M1 — CEO/Nod:** As a manager/CEO, I ask for weekly interactions, resolution rate, escalation trend and a simple staffing recommendation, with source traceability.
+**US-M1 — CEO/Flow:** As a manager/CEO, I ask for weekly interactions, resolution rate, escalation trend and a simple staffing recommendation, with source traceability.
 
 ## Nonfunctional requirements
 
@@ -71,7 +71,7 @@ This document defines the **business functionality** of the MVP. The LiveKit rec
 | NFR-03 | Reliability | Idempotent writes, explicit timeouts, retry strategy for non-transactional notifications |
 | NFR-04 | Traceability | Correlation IDs and redacted audit events for important actions |
 | NFR-05 | Maintainability | Method/DocType schemas versioned; CI tests and change log accompany behavior changes |
-| NFR-06 | UX | One primary employee workspace: the Frappe site; Nod is a separate managerial assistant |
+| NFR-06 | UX | One primary employee workspace: the Frappe site; Flow is a separate managerial assistant |
 | NFR-07 | Model resilience | Model outages do not block deterministic safety-critical business operations |
 | NFR-08 | Performance | Measure voice-to-tool latency during pilot; apply the provisional targets in document 12 and record actual results |
 | NFR-09 | Environment | Run with synthetic local/demo data; product host per D1, capacity measured when ready |

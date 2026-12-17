@@ -39,7 +39,7 @@ The image contains the AGPL app (`apps/ai_call_center`) together with the compon
 | MariaDB server | 11.8.8 (digest pinned in `deploy/compose/compose.pins.yaml`) | GPL-2.0-only | Site database. Pulled, not vendored. |
 | Redis | 7.4.12-alpine (digest pinned in `deploy/compose/compose.pins.yaml`) | RSALv2 or SSPLv1 (not OSI-approved) | Cache and queue. Pulled, not vendored. |
 | n8n | 2.48.4 (digest pinned in `deploy/compose/compose.n8n.yaml`) | Sustainable Use License (not OSI-approved; internal or non-commercial use) | Optional workflow automation. Pulled, not vendored. Commercial hosting needs separate advice. |
-| Nod (`n8n-io/nod`) | not yet pinned | Apache-2.0 with NOTICE (Copyright 2026 n8n GmbH) | If a build is pinned later, its NOTICE must be carried with it. |
+| Nod (`n8n-io/nod`; retired 2026-12-10, not installed) | not yet pinned | Apache-2.0 with NOTICE (Copyright 2026 n8n GmbH) | If a build is pinned later, its NOTICE must be carried with it. |
 
 ## 4. Build and CI tooling
 

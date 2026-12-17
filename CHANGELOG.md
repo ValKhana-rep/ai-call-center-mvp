@@ -24,6 +24,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: docs: record the Nod client retirement in the requirement, decision and register docs (slice 2 of the Nod text removal)
+
+- Requirements, contracts, test strategy, charter and security docs (`docs/00`, `01`, `03`, `04`, `05`) name the Flow management assistant where they named the retired Nod client; the requirement IDs, method contracts and test IDs are unchanged.
+- Decisions (`docs/09`: ADR-005, 012, 027, 032) and the register (`docs/10`, `THIRD_PARTY_NOTICES.md`) carry "superseded by Flow" or "retired" notes; no decision row is rewritten. `docs/14` and the `docs/research` record are kept as they were.
+- `templates/REVIEW_EVIDENCE.md` scenario label updated. No code, test or config changes.
+
 ## Unreleased: docs: retire the Nod client wording in the operator docs (slice 1 of the Nod text removal)
 
 - Nod was retired on 2026-12-10 and Flow is the management assistant. The README, `apps/ai_call_center/README.md`, `docs/02`, `docs/13`, `docs/15` and the `nod/` retirement notes now say so, and no longer direct an operator to install or use a Nod desktop instance.
