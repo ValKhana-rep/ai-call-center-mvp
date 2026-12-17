@@ -320,6 +320,21 @@ def test_upstream_frontend_script_is_kept_by_containerfile() -> None:
     assert "resources/core/nginx/nginx-template.conf /templates/nginx/frappe.conf.template" in text
 
 
+def test_containerfile_sets_socketio_host_header_with_build_guards() -> None:
+    text = CONTAINERFILE.read_text(encoding="utf-8")
+    # /socket.io sends Host = the site name (deploy/README.md section 11); the build fails unless
+    # the stock Origin line is found once, the Host line after it is rewritten, and the template
+    # keeps exactly one `Host $host` line (the @webserver location).
+    template = "/templates/nginx/frappe.conf.template"
+    assert r"\1proxy_set_header Host ${FRAPPE_SITE_NAME_HEADER};|}'" in text
+    origin = r"^[[:space:]]*proxy_set_header Origin \$proxy_x_forwarded_proto://"
+    assert f"grep -c '{origin}\\${{FRAPPE_SITE_NAME_HEADER}};$' {template})\" = 1" in text
+    site_host = r"^[[:space:]]*proxy_set_header Host \${FRAPPE_SITE_NAME_HEADER};$"
+    assert f"grep -c '{site_host}' {template})\" = 1" in text
+    stock_host = r"^[[:space:]]*proxy_set_header Host \$host;$"
+    assert f"grep -c '{stock_host}' {template})\" = 1" in text
+
+
 def test_backend_entrypoint_is_repo_owned_in_containerfile() -> None:
     text = CONTAINERFILE.read_text(encoding="utf-8")
     assert "resources/core/main-entrypoint.sh" not in text
