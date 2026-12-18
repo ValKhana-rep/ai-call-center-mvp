@@ -93,7 +93,8 @@ _DEFAULT_STORE: dict[str, MemoryJtiStore] = {}
 
 @pytest.fixture(autouse=True)
 def fresh_jti_store() -> Iterator[None]:
-    """Each test gets one store shared by its arrivals and consumes, as the worker wires one store per call."""
+    """Each test gets one store shared by its arrivals and consumes, as the worker wires one store
+per call."""
     _DEFAULT_STORE["store"] = MemoryJtiStore(clock=lambda: NOW)
     yield
     _DEFAULT_STORE.clear()
@@ -114,7 +115,8 @@ def arrive(
     key: Secret = KEY,
     store: MemoryJtiStore | None = None,
 ) -> Claims:
-    """The arrival check only: the claims the supervisor would queue. The jti is reserved, not consumed."""
+    """The arrival check only: the claims the supervisor would queue. The jti is reserved, not
+consumed."""
     return verify(
         token,
         key=key,
@@ -158,7 +160,8 @@ def check(
     revocation: float | None = None,
     key: Secret = KEY,
 ) -> Any:
-    """Arrival check, then the consume-time recheck and jti consumption, at the same clock and one store."""
+    """Arrival check, then the consume-time recheck and jti consumption, at the same clock and one
+store."""
     claims = arrive(
         token, now=now, live=live, revoked=revoked, revocation=revocation, key=key, store=store
     )
@@ -333,8 +336,10 @@ def test_action_outside_the_contract_enum_is_malformed() -> None:
 
 
 def test_action_table_is_decided_after_the_queue_not_on_arrival() -> None:
-    """The action table (C01, action_not_allowed) is decided by the supervisor at consume time, so the verifier
-    reports every contract action and does not refuse one the live state does not allow (I12 moved to consume)."""
+    """The action table (C01, action_not_allowed) is decided by the supervisor at consume time, so
+the verifier
+    reports every contract action and does not refuse one the live state does not allow (I12 moved
+to consume)."""
     assert check(mint(payload(action="resume", jti="r" * 22)), live=LIVE).action == "resume"
     assert check(mint(payload(action="hang_up", jti="h" * 22)), live=LIVE).action == "hang_up"
     both = with_allowed(frozenset({"hold", "resume", "return_to_ai"}))
@@ -475,8 +480,10 @@ def live_with(**changes: Any) -> LiveBinding:
 
 
 def test_arrival_reserves_the_jti_and_consume_marks_it_used() -> None:
-    """Arrival reserves the jti as its last check: a second arrival of the same token is refused as replayed
-    (409), and consume marks the reserved use consumed, so a second consume of the same claims is replayed too."""
+    """Arrival reserves the jti as its last check: a second arrival of the same token is refused as
+replayed
+    (409), and consume marks the reserved use consumed, so a second consume of the same claims is
+replayed too."""
     store = MemoryJtiStore(clock=lambda: NOW)
     token = mint(payload())
     first = arrive(token, store=store)
@@ -490,8 +497,10 @@ def test_arrival_reserves_the_jti_and_consume_marks_it_used() -> None:
 
 
 def test_refused_at_consume_then_posted_again_is_replayed() -> None:
-    """A Hold refused at consume time (G09: the staff connection dropped) cannot be posted again within its
-    60 s: the second arrival is capability_replayed, because the first arrival already reserved the jti."""
+    """A Hold refused at consume time (G09: the staff connection dropped) cannot be posted again
+within its
+    60 s: the second arrival is capability_replayed, because the first arrival already reserved the
+jti."""
     store = MemoryJtiStore(clock=lambda: NOW)
     token = mint(payload())
     queued = arrive(token, store=store)
@@ -503,7 +512,8 @@ def test_refused_at_consume_then_posted_again_is_replayed() -> None:
 
 
 def test_binding_is_refused_before_a_stale_epoch_or_action() -> None:
-    """Arrival order: another call's capability is 403 (binding_mismatch) even though its epoch and its action
+    """Arrival order: another call's capability is 403 (binding_mismatch) even though its epoch and
+its action
     would also be refused later, at consume time."""
     token = mint(payload(room=OTHER_ROOM, call_key=OTHER_ROOM, epoch=2, action="resume"))
     assert refused_reason(token) == "binding_mismatch"

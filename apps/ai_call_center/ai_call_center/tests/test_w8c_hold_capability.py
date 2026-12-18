@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import frappe
 import jwt
+from frappe.installer import update_site_config
 from frappe.utils import cint
 
 from ai_call_center import boundary, handoff, hold_capability, hold_capability_contract as contract, sessions
@@ -32,6 +33,7 @@ from ai_call_center.tests.test_handoff01_server import HandoffTestCase
 SETTINGS = contract.SETTINGS_DOCTYPE
 PATH = "/api/method/ai_call_center.api.call_panel.issue_capability"
 KEY_BYTES = b"k" * 40  # the test key; 40 bytes is above the 32-byte floor
+MISSING = object()  # sentinel: the site config key was absent
 
 
 class TestHoldCapability(HandoffTestCase):
@@ -62,16 +64,32 @@ class TestHoldCapability(HandoffTestCase):
 		frappe.db.commit()
 
 	def key_conf(self, content: bytes = KEY_BYTES) -> str:
-		"""Point site config at a temporary key file for the duration of the test."""
+		"""Write a temporary key file and point site config at it for the duration of the test."""
 		directory = tempfile.mkdtemp(prefix="acc-hold-test-")
 		self.addCleanup(shutil.rmtree, directory, True)
 		path = os.path.join(directory, "hold.key")
 		with open(path, "wb") as handle:
 			handle.write(content)
-		patcher = patch.dict(frappe.conf, {contract.KEY_FILE_CONF: path})
-		patcher.start()
-		self.addCleanup(patcher.stop)
+		self.point_key_file(path)
 		return path
+
+	def point_key_file(self, path: str) -> None:
+		"""Persist the key-file path in site config, as test_flow_guard does. The issuer runs each request in a fresh
+		thread and context, rebuilding conf from site config, so a patch of ``frappe.conf`` never reaches it. Restored
+		at cleanup: the persisted value, or ``"None"`` (removed) when it was absent."""
+		persisted = frappe.get_site_config().get(contract.KEY_FILE_CONF, MISSING)
+		in_memory = frappe.local.conf.get(contract.KEY_FILE_CONF, MISSING)
+		update_site_config(contract.KEY_FILE_CONF, path)
+		frappe.local.conf[contract.KEY_FILE_CONF] = path
+
+		def restore() -> None:
+			update_site_config(contract.KEY_FILE_CONF, "None" if persisted is MISSING else persisted)
+			if in_memory is MISSING:
+				frappe.local.conf.pop(contract.KEY_FILE_CONF, None)
+			else:
+				frappe.local.conf[contract.KEY_FILE_CONF] = in_memory
+
+		self.addCleanup(restore)
 
 	def room_name(self) -> str:
 		"""A fresh LiveKit room name in the contract form (``acc-call-<26 lower-case hex>``)."""
@@ -187,7 +205,7 @@ class TestHoldCapability(HandoffTestCase):
 		self.assertNotIn("capability", json.dumps(anonymous.body))
 
 		self.assertError(self.issue(ticket, principal=self.ai, label="ai"), 403, "forbidden")
-		mixed = self.residue.user("mixed", ["Agent", AI_AUTOMATION])
+		mixed = self.residue.user("mixed", ["Agent", AI_AUTOMATION], ai_with_desk_role=True)
 		self.assertError(self.issue(ticket, principal=mixed, label="mixed"), 403, "forbidden")
 
 	def test_csrf_cookie_post(self) -> None:
@@ -397,8 +415,8 @@ class TestHoldCapability(HandoffTestCase):
 		_session, ticket, _grant = self.transferred()
 
 		missing = os.path.join(tempfile.gettempdir(), "acc-hold-does-not-exist.key")
-		with patch.dict(frappe.conf, {contract.KEY_FILE_CONF: missing}):
-			response = self.issue(ticket, label="no-key")
+		self.point_key_file(missing)
+		response = self.issue(ticket, label="no-key")
 		self.assertError(response, 500, "internal_error")
 		self.assertNotIn("capability", response.message.get("data", {}))
 		self.assertNotIn(missing, json.dumps(response.body))
