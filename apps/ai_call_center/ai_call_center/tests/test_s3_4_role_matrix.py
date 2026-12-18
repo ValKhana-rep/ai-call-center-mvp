@@ -411,7 +411,7 @@ class TestRoleMatrixBooking(BookingToolsTestCase):
 		self.fixture.names.update(appointment=appointment, event=str(event), todo=str(todo))
 
 	def test_booking_cells(self) -> None:
-		"""Appointment, Event (Private) and ToDo for a guest, D-05, a staff user outside the team and AI principals."""
+		"""Appointment, Event (Public, a gap cell) and ToDo for a guest, D-05, a staff user outside the team and AI principals."""
 		cells = [cell for cell in rm.all_cells() if group_of(cell) == "booking"]
 		self.assertTrue(cells)
 		evaluate(self, cells, self.fixture)
