@@ -62,6 +62,9 @@ ROLE_ADMIN = "Insights Admin"
 ADMIN_OWNER = "Administrator"
 MAX_NAMED_ADMINS = 2
 AI_ACTION_LOG = "AI Action Log"
+AI_CALL_TRANSCRIPT = "AI Call Transcript"  # S1-8 (W9): excluded from Insights like the action log
+EXCLUDED_TABLES = frozenset({AI_ACTION_LOG, AI_CALL_TRANSCRIPT})
+EXCLUDED_TABLE_NAMES = sorted(EXCLUDED_TABLES) + [f"tab{name}" for name in sorted(EXCLUDED_TABLES)]
 DATA_STORE_IMPORT_JOB = (
 	"insights.insights.doctype.insights_data_source_v3.data_warehouse.execute_warehouse_table_import"
 )
@@ -153,8 +156,9 @@ def _is_protected(table: str, protected: frozenset[str]) -> bool:
 
 
 def _mentions_action_log(text: str) -> bool:
+	"""Whether an Insights query, chart or dashboard names an excluded table (by DocType name or table name)."""
 	lowered = text.lower()
-	return AI_ACTION_LOG.lower() in lowered or "ai_action_log" in lowered
+	return any(name.lower() in lowered or name.lower().replace(" ", "_") in lowered for name in EXCLUDED_TABLES)
 
 
 def violations(snapshot: Snapshot) -> list[str]:
@@ -167,14 +171,14 @@ def violations(snapshot: Snapshot) -> list[str]:
 			problems.append(
 				f"Setting 1: Insights table {row.name} stores {row.table} (stored = 1); Data Store copies ignore Desk permissions"
 			)
-		if _table_name(row.table) == AI_ACTION_LOG:
-			problems.append(f"Setting 2: Insights table {row.name} reads {AI_ACTION_LOG}")
+		if _table_name(row.table) in EXCLUDED_TABLES:
+			problems.append(f"Setting 2: Insights table {row.name} reads {_table_name(row.table)}")
 
 	for log in snapshot.import_logs:
-		if _table_name(log.table) == AI_ACTION_LOG:
+		if _table_name(log.table) in EXCLUDED_TABLES:
 			problems.append(
 				f"Setting 1 and 2: Insights Table Import Log {log.name} ({log.status or 'no status'}) records a "
-				f"Data Store import of {AI_ACTION_LOG}; a copy may exist in the Data Store. Remove the copy and the log"
+				f"Data Store import of {_table_name(log.table)}; a copy may exist in the Data Store. Remove the copy and the log"
 			)
 
 	for query in snapshot.queries:
@@ -250,7 +254,7 @@ def read_snapshot() -> Snapshot:
 		ImportLogRow(cstr(r.name), cstr(r.table_name), cstr(r.status))
 		for r in frappe.get_all(
 			"Insights Table Import Log",
-			filters={"table_name": ["in", [AI_ACTION_LOG, f"tab{AI_ACTION_LOG}"]]},
+			filters={"table_name": ["in", EXCLUDED_TABLE_NAMES]},
 			fields=["name", "table_name", "status"],
 		)
 	)
@@ -376,7 +380,7 @@ def removable_action_log_tables(snapshot: Snapshot) -> tuple[str, ...]:
 	"""Names of the ``Insights Table v3`` rows that name AI Action Log and may simply be deleted: a listing only. A
 	stored row (a Data Store copy of the log) is never deleted here; it fails the migrate instead."""
 	return tuple(
-		row.name for row in snapshot.tables if _table_name(row.table) == AI_ACTION_LOG and not row.stored
+		row.name for row in snapshot.tables if _table_name(row.table) in EXCLUDED_TABLES and not row.stored
 	)
 
 
@@ -406,7 +410,7 @@ def purge_action_log_tables(doc: Any = None, method: str | None = None) -> None:
 
 	names = frappe.get_all(
 		INSIGHTS_TABLE_DOCTYPE,
-		filters={"table": ["in", [AI_ACTION_LOG, f"tab{AI_ACTION_LOG}"]], "stored": 0},
+		filters={"table": ["in", EXCLUDED_TABLE_NAMES], "stored": 0},
 		pluck="name",
 	)
 	delete_table_rows(tuple(names))
@@ -418,7 +422,7 @@ def refuse_action_log_table(doc: Any, method: str | None = None) -> None:
 	``stored = 1`` when a copy lands, and refusing that save would hide the copy from every check (PR #71 review B-1)."""
 	import frappe
 
-	if doc.is_new() and _table_name(str(getattr(doc, "table", "") or "")) == AI_ACTION_LOG:
+	if doc.is_new() and _table_name(str(getattr(doc, "table", "") or "")) in EXCLUDED_TABLES:
 		frappe.throw(
 			f"{AI_ACTION_LOG} is excluded from every Insights table (deploy/README.md section 5.1, setting 2).",
 			frappe.PermissionError,

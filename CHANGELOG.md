@@ -872,3 +872,4 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Review fixes: the `bench` fallback runs the demo-site assertion and must list the same newest AI Sessions (name and creation, read-only, nothing written) as the HTTP read-back before its values count (round 2); unreadable holiday rows are INDETERMINATE; evidence never carries exception messages, unexpected Event names or unmasked Appointment names.
 - `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
 - Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.
+- S1-8 (W9): protected `AI Call Transcript` DocType, `transcripts.record_transcript` (runtime-only, keyed, one per session), deny-first read predicate, 30-day retention, redaction (`call_redaction.redact_transcript`); Insights excludes the table.

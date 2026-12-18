@@ -431,6 +431,7 @@ class InsightsDataStoreImportGuardTests(FrappeTestCase):
 
 	HOOK = "ai_call_center.insights_security.refuse_protected_import_job"
 	OTHER_AI_TABLES = (
+		"tabAI Call Transcript",
 		"tabAI Confirmation",
 		"tabAI Event Delivery",
 		"tabAI Handoff Grant",
