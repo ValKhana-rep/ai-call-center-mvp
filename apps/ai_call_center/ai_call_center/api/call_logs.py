@@ -231,8 +231,6 @@ def write_start(
 	except (frappe.DuplicateEntryError, frappe.UniqueValidationError):
 		frappe.clear_messages()
 		raise PolicyRefused(CALL_ALREADY_LOGGED) from None
-	# Twilio pattern (call-logs.md §3): the rows are committed at connect, before any later callback.
-	frappe.db.commit()  # nosemgrep
 	return journal.DomainResult(
 		data={"call_log_id": tp_name(session_id), "crm_call_log_id": crm_name(session_id)},
 		target_doctype=CALL_LOG,
@@ -336,13 +334,18 @@ def start_call_log(direction: str, started_at: datetime) -> Outcome:
 	session_id = req.session_id
 	_require_idempotency("start", _call_key(session_id))
 	runtime_user = frappe.session.user
-	return journal.run_keyed(
+	outcome = journal.run_keyed(
 		kind=START_KIND,
 		payload={"direction": direction, "started_at": started_at.isoformat()},
 		target=(CALL_LOG, tp_name(session_id)),
 		execute=lambda _op: write_start(session_id, started_at, runtime_user=runtime_user),
 		events=EVENTS,
 	)
+	# Twilio pattern (call-logs.md §3): committed at connect, before the method returns and before any later
+	# callback. The commit follows the journal claim and finalize, so the claim, both rows and the stored result
+	# land together; a failure rolls all of them back, leaving no claim pending without rows.
+	frappe.db.commit()  # nosemgrep
+	return outcome
 
 
 @ai_method(
