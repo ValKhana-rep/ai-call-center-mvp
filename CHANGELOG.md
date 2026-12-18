@@ -1049,3 +1049,7 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - `calls.record_call_event` (trusted runtime, unkeyed, deduped on call key and `seq`) writes one `AI Action Log` row per lifecycle event (`action` `call.lifecycle`). No `AI Event Delivery` or `AI Operation Event` rows, no personal data, append-only, permanent retention.
 - MIS-02: `ai_actions_audited` excludes `call.lifecycle`; new call-lifecycle KPIs (time to staff join, hold time, recovery, abandon, unanswered, escalated-and-joined and escalated-and-unanswered); `call_logs` counts TP Call Log only.
 - Council C5: `interaction.completed` removed from the `AI Event Delivery` and `AI Operation Event` Select options.
+## Unreleased: feat(acc): back-office round check functions (S3-7)
+
+- `scripts/acceptance/acc_backoffice_checks.py`: pure check functions for KPI ground truth, n8n delivery rows, scheduled-job runs, transcript deny (Flow, Insights, n8n), Email Queue rows, and preflight P-18 and P-19. Offline tests in `tests/test_acceptance_backoffice_checks.py`. The collector and preflight wiring are separate tasks.
+- Lint (CI root-checks): `STATUS_PASS` carries `# noqa: S105` as a row status, not a password (same as `acc_evidence.py`); the test fixture builds its KPI dict with `dict.fromkeys` (ruff C420). No behaviour change.
