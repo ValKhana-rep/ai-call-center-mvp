@@ -130,6 +130,22 @@ class Timers:
         self.calls.pop()[1]()
 
 
+def make_unbound_guard() -> tuple[CallSpendGuard, FakeSession, list[str], Timers]:
+    stops: list[str] = []
+    timers = Timers()
+    guard = CallSpendGuard(
+        spend_settings(),
+        "room-1",
+        end_call=stops.append,
+        clock=lambda: 0.0,
+        schedule=timers,
+    )
+    session = FakeSession()
+    session.current_agent = SimpleNamespace(realtime_llm_session=None)
+    guard.attach(session)
+    return guard, session, stops, timers
+
+
 def make_guard(
     settings: SpendSettings | None = None,
 ) -> tuple[CallSpendGuard, FakeSession, list[str], Timers]:
@@ -618,3 +634,57 @@ def test_the_agent_refuses_a_missing_guard_setting_before_any_session() -> None:
     # The job-level refusal is in agent.py (ctx.shutdown); here the settings error it relies on.
     with pytest.raises(ConfigError):
         load_spend_settings("gemini-live", dict(GEMINI_ENV))
+
+
+def test_the_greeting_in_production_order_is_armed_once_and_metered() -> None:
+    # Production order (agent_activity.py:1897-1900): on_enter's generate_reply emits
+    # speech_created(user_initiated=True) before the model is asked and before bind_current().
+    guard, session, stops, timers = make_unbound_guard()
+    late = FakeRealtime()
+    session.current_agent = SimpleNamespace(realtime_llm_session=late)
+    session.emit("speech_created", SimpleNamespace(source="generate_reply", user_initiated=True))
+    assert timers.delays() == [630.0]  # bound, not armed
+    assert guard.bound
+    late.emit("generation_created", SimpleNamespace(user_initiated=True))
+    assert timers.delays() == [630.0, 10.0]  # armed exactly once
+    session.emit("metrics_collected", usage_event(100, 10, request_id="greeting"))
+    for _, fn in timers.calls:
+        fn()
+    assert stops == []
+    guard.close()
+    assert guard.summary()["unmetered_generations"] == 0
+
+
+def test_a_tool_round_trip_opens_two_generations_each_matched_by_its_own_usage() -> None:
+    # The plugin marks the generation done after a tool call and opens a new one for the reply
+    # (realtime_api.py:1918-1934); each stamps its usage with its own response id.
+    guard, session, stops, timers = make_guard()
+    start_generation(session)  # the tool-call generation
+    start_generation(session)  # the post-tool reply
+    session.emit("metrics_collected", usage_event(100, 10, request_id="tool"))
+    session.emit("metrics_collected", usage_event(100, 10, request_id="reply"))
+    for _, fn in timers.calls:
+        fn()
+    assert stops == []
+    assert guard.summary()["unmetered_generations"] == 0
+
+
+def test_a_tool_generation_without_usage_is_cleared_by_the_reply_id_repeat() -> None:
+    # Gemini repeats usage_metadata on later messages of the turn, all stamped with the current
+    # generation's id: the first reply usage retires the tool generation, the repeat the reply.
+    guard, session, stops, timers = make_guard()
+    start_generation(session)
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="reply"))
+    session.emit("metrics_collected", usage_event(100, 10, request_id="reply"))
+    for _, fn in timers.calls:
+        fn()
+    assert stops == []
+    assert guard.summary()["unmetered_generations"] == 0
+
+
+def test_stop_is_a_no_op_after_close() -> None:
+    guard, _, stops, _ = make_guard()
+    guard.close()
+    guard.stop("max-duration")
+    assert stops == []

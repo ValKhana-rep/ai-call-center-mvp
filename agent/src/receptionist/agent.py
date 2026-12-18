@@ -646,6 +646,12 @@ async def receptionist_session(ctx: JobContext) -> None:
         nonlocal shutting_down
         shutting_down = True
         if guard is not None:
+            # Close the model session first: a generation that starts while it is still open
+            # would be neither metered nor charged once the guard is closed.
+            try:
+                await session.aclose()
+            except Exception as exc:  # the guard closes and the line is written regardless
+                logger.warning("session not closed before the usage line (%s)", type(exc).__name__)
             guard.close()  # timers off, outstanding unmetered turns charged, before the final line
         try:
             usage.emit(session.usage)  # one secret-free usage line per call (INF-01)
@@ -677,7 +683,7 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
     # No recording, traces, logs or transcript; audio-only room input (see session_policy).
     await start_session(session, receptionist, ctx.room)
-    if guard is not None and not guard.bind_current():
+    if guard is not None and not guard.bind_current() and not guard.bound:
         logger.warning("spend guard not bound to a realtime session yet; binds on first speech")
 
     linked_identity = linked_identity_of(session)
