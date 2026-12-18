@@ -1075,3 +1075,9 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 
 - `scripts/acceptance/acc_backoffice_checks.py`: pure check functions for KPI ground truth, n8n delivery rows, scheduled-job runs, transcript deny (Flow, Insights, n8n), Email Queue rows, and preflight P-18 and P-19. Offline tests in `tests/test_acceptance_backoffice_checks.py`. The collector and preflight wiring are separate tasks.
 - Lint (CI root-checks): `STATUS_PASS` carries `# noqa: S105` as a row status, not a password (same as `acc_evidence.py`); the test fixture builds its KPI dict with `dict.fromkeys` (ruff C420). No behaviour change.
+## Unreleased: test(acceptance): Hub role probe for preflight P-17 (S3-5)
+
+- `scripts/acceptance/acc_role_probe.py`: read-only password-session probe per role account on Preview; ALLOW/REFUSE/INDETERMINATE per `/app`, `/helpdesk`, `/crm`, `/insights`, `/flow`, `/help` and the AI Operations KPIs, AI Staffing Suggestion and AI Team Queue reports, compared with `scripts/acceptance/role_probe_expected.json` (derived from the S3-4 matrix; council keys as parameters). P-17 identity checks through the System Manager session: D-05 exact roles, one team, no API key; guests portal-only; System Manager holders vs the owner list (counts only); routed teams have an active member. `p17_summary()` is the S2-9 preflight hook. Names and counts only.
+- `acc_client.py`: `cookie_session_opener()` / `cookie_session_transport()` (in-memory cookie jar, no proxy, no redirects).
+- `acc_frappe_boundary.py`: usage docstring uses a `<probe-host>` placeholder.
+- Tests: `tests/test_acceptance_role_probe.py` (offline fake site). No Frappe test methods added; `ci/frappe_shards.json` and `ci/frappe_min_tests.txt` unchanged. Not run against any site.

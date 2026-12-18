@@ -19,7 +19,7 @@ leave ``AI Action Log`` audit rows, so this script is not strictly zero-write):
 Usage::
 
     python scripts/acceptance/acc_frappe_boundary.py --run-id fb-run \\
-        --probe-host 100.100.156.33 --ingress-port 8090 --mcp-mode nod-allowlist --dry-run
+        --probe-host <probe-host> --ingress-port 8090 --mcp-mode nod-allowlist --dry-run
 """
 
 from __future__ import annotations

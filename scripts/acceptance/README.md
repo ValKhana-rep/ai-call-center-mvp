@@ -59,7 +59,10 @@ as a full pass while elements are missing. What each row can reach:
 | `acc_c02_c07.py` | C-02 / C-07 N-way barrier-synchronized concurrent booking race on a free slot (`--time`, default `15:00`; covers C-07 at pool capacity 1; requires client request window overlap and 409 `slot_no_longer_available`) | yes (live) |
 | `acc_c05.py` | C-05 AI reschedule/cancel (`E2E-29`) plus separate labelled staff visibility, native PUT reschedule/cancel, exact `modified_by`, and record-retention sub-check (post-reschedule `find_slots` expectation assumes pool capacity 1) | yes (live) |
 | `acc_c12.py` | C-12 2-way barrier-synchronized race: staff native reschedule vs AI `booking.book` (requires client window overlap, native 417 `Time slot is not available` / 409 `slot_no_longer_available`, Event sync, `+1` Event) | yes (live) |
+| `acc_role_probe.py` | Native login and logout `Activity Log` and session rows, and `AI Action Log` audit rows for refused requests. No document is created, edited or deleted |
 | `acc_frappe_boundary.py` | Frappe-boundary probes (`FB-NET-01..05`, `FB-ISO-01`, `FB-AUTH-01`; requires explicit `--probe-host`, `--ingress-port`, and `--mcp-mode {disabled,nod-allowlist}`; binds probe target to `base_url` + live-target control; all HTTP probes use direct no-proxy HTTP; HTTP probes leave `AI Action Log` audit rows so not strictly zero-write). **Note:** real `G-48` (`NET-01..05`, `ISO-03`, `AUTH-06`) is the Nod isolation probe set run on the Hub via the Hub/operator script `isolation-probes.sh` (not in this repo: `OWNER_SUDO_WINDOW=1 isolation-probes.sh <group|all> <out_dir>`). | yes (non-destructive; leaves audit rows) |
+| `acc_role_probe.py` | Hub role and permission probe for preflight P-17 (S3-5): one password session per role account on Preview; ALLOW/REFUSE/INDETERMINATE per `/app`, `/helpdesk`, `/crm`, `/insights`, `/flow`, `/help` and three ACC Script Reports against `role_probe_expected.json`; D-05 exact roles, one team, no API key; guests portal-only; System Manager holders against the owner list (counts only); routed teams have an active member. Names and counts only | yes (read-only; login/logout and refusal audit rows) |
+| `role_probe_expected.json` | Expectation table for `acc_role_probe.py` (derived from the S3-4 matrix; calibrated on Preview; the script reads it, the app never does) | no |
 
 Tests: `tests/test_acceptance_*.py` (root pytest). Run `uv run pytest`.
 
@@ -126,6 +129,8 @@ loaded value (in any encoded form) or a token-shaped string appears in the outpu
 | `ACC_FRONTEND_CONTAINER` | The web tier for `container-restart --target frontend`. Expected service `ACC_FRONTEND_SERVICE` (default `frontend`) |
 | `ACC_WORKER_CONTAINER` | The agent worker (the only caller of the model): the `model-outage` fault target. Expected service `ACC_WORKER_SERVICE` (**no default**; required). `ACC_WORKER_SERVICE` is refused when it is any other Compose service the deployment defines (`acc_config.NON_WORKER_SERVICES`: `backend`, `frontend`, `websocket`, `queue-short`, `queue-long`, `scheduler`, `configurator`, `create-site`, `db`, `redis-cache`, `redis-queue`, `n8n`) or the configured backend or frontend service; beyond that list the value is **operator-trusted configuration** |
 | `ACC_DEPLOYED_MAIN_SHA`, `ACC_AGENT_SHA` | Revisions the operator reads from the product host (recorded, not inferred) |
+| `ACC_PROBE_<PRINCIPAL>_USER` / `ACC_PROBE_<PRINCIPAL>_PASSWORD` | Role account login for `acc_role_probe.py`, for `GUEST_A`, `GUEST_B`, `D05`, `AGENT_OTHER`, `AGENT_MANAGER`, `SUPERVISOR`, `MIS_MGR`, `SALES` and `SYSMGR`. Passwords must be at least 12 characters. Values come from the owner through the secret popup and are never printed |
+| `ACC_PROBE_SM_HOLDERS` | The owner's comma-separated list of System Manager usernames, excluding Administrator. It is compared as a set; only counts are recorded |
 
 `ACC_MODEL_OUTAGE_ON_CMD` / `_OFF_CMD` no longer exist: no script runs an operator-supplied command.
 
@@ -190,7 +195,9 @@ uv run python scripts/acceptance/acc_c01.py --run-id c01-a --date 2026-12-14 --t
 uv run python scripts/acceptance/acc_c02_c07.py --run-id c02-a --date 2026-12-14 --time 15:00 --dry-run
 uv run python scripts/acceptance/acc_c05.py --run-id c05-a --date 2026-12-14 --time 16:00 --dry-run
 uv run python scripts/acceptance/acc_c12.py --run-id c12-a --date 2026-12-14 --dry-run
-uv run python scripts/acceptance/acc_frappe_boundary.py --run-id fb-a --probe-host 100.100.156.33 --ingress-port 8090 --mcp-mode nod-allowlist --dry-run
+uv run python scripts/acceptance/acc_frappe_boundary.py --run-id fb-a --probe-host <hub-tailnet-address> --ingress-port 8090 --mcp-mode nod-allowlist --dry-run
+# P-17 role probe (Preview only; the owner sets the ACC_PROBE_* names first)
+python scripts/acceptance/acc_role_probe.py --run-id p17-run --dry-run
 
 # Live, on the product host only, after owner approval
 uv run python scripts/acceptance/acc_e2e08.py --run-id e2e08-a --date 2026-12-14 --slot-index 0
@@ -198,18 +205,19 @@ uv run python scripts/acceptance/acc_e2e15.py --run-id e15-a [--worker-policy-te
 uv run python scripts/acceptance/acc_outage.py container-restart --run-id rst-a --target backend --confirm-disruption
 uv run python scripts/acceptance/acc_outage.py model-outage --run-id out-a --owner-present --confirm-disruption --fault stop-container --include-routing
 uv run python scripts/acceptance/acc_collect.py --run-id 20261214-a
+python scripts/acceptance/acc_role_probe.py --run-id p17-run --base-url https://<preview-host> --skip-docker
 
 # Gate A Batch C drivers on Hub: system python3 (stdlib only; uv is not installed there).
-# Env file ~/acc-demo/secrets/gate-a-drivers.env, base URL http://100.100.156.33:8090. Slots: see *Hub slot plan*.
+# Env file ~/acc-demo/secrets/gate-a-drivers.env, base URL http://<hub-tailnet-address>:8090. Slots: see *Hub slot plan*.
 # Run C-02/C-07 before C-01. Use a run id that has no evidence bundle yet.
 # Note: Hub uses --mcp-mode nod-allowlist because Hub-hosted remote Nod uses /api/v2/mcp with the Nod allowlist (docs/12 §2.5; enable_mcp == 1). Use --mcp-mode disabled when verifying docs/15 MCP-off hardening.
-export ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=100.100.156.33
-HUB_ARGS="--base-url http://100.100.156.33:8090 --env-file $HOME/acc-demo/secrets/gate-a-drivers.env"
+export ACC_ALLOW_HTTP=1 ACC_EXPECTED_HOST=<hub-tailnet-address>
+HUB_ARGS="--base-url http://<hub-tailnet-address>:8090 --env-file $HOME/acc-demo/secrets/gate-a-drivers.env"
 python3 scripts/acceptance/acc_c02_c07.py --run-id gateA-C2-c02-c07 --date 2026-12-15 --time 15:00 --concurrency 4 $HUB_ARGS
 python3 scripts/acceptance/acc_c01.py --run-id gateA-C2-c01 --date 2026-12-15 --time 15:00 $HUB_ARGS
 python3 scripts/acceptance/acc_c05.py --run-id gateA-C2-c05 --date 2026-12-15 --time 13:00 --reschedule-time 13:30 $HUB_ARGS
 python3 scripts/acceptance/acc_c12.py --run-id gateA-C2-c12 --date 2026-12-15 --source-time 14:00 --target-time 14:30 $HUB_ARGS
-python3 scripts/acceptance/acc_frappe_boundary.py --run-id gateA-C2-fb --probe-host 100.100.156.33 --ingress-port 8090 --mcp-mode nod-allowlist --vantage hub $HUB_ARGS
+python3 scripts/acceptance/acc_frappe_boundary.py --run-id gateA-C2-fb --probe-host <hub-tailnet-address> --ingress-port 8090 --mcp-mode nod-allowlist --vantage hub $HUB_ARGS
 ```
 
 ### Hub slot plan
@@ -408,6 +416,22 @@ through a dropped connection, which is the only protection against those.
   the **same-run product host refresh postcheck** (the operator's evidence of that run), and the row says so. The
   `--read-site-config` and `--bench-dir` flags were removed.
 
+### P-17 role probe (`acc_role_probe.py`)
+
+Preflight P-17 checks that each role account reaches only the surfaces the S3-4 matrix allows. The driver logs in with a password session, one account at a time, and records a verdict per surface:
+
+- `ALLOW` or `REFUSE`. A surface gate method, when one is configured, decides by its HTTP status (200 allows; 401, 403 and 3xx refuse). Otherwise, for an app surface with an apps-screen route, `frappe.apps.get_apps` decides: a listed route is ALLOW, an unlisted one REFUSE. Otherwise the route status decides: 3xx, 401 and 403 refuse, and 200 is ALLOW only where the table says a 200 means allow, because SPA shells answer 200 to every session.
+- `INDETERMINATE` for any other status, including 0 (unreachable), 404 and 5xx. It is never a pass.
+- Each expectation in `role_probe_expected.json` is `allow`, `refuse`, `skip` (observed and recorded, never asserted) or `council:<key>` (allow when `council[key]` is true, refuse when false).
+
+The System Manager session then reads back the identity facts: D-05 has exactly the roles in `d05_roles_exact`, sits in exactly the `d05_teams_exact` team and has no API key; Guest A and Guest B are portal-only Website Users with no extra role and no API key; the System Manager holders equal the owner's list (`ACC_PROBE_SM_HOLDERS`, counts only); every routed team has at least one active member. The evidence records role and team names and counts only, never a username, password, cookie or response body.
+
+**Calibration (in the table, not in code).** The surface gates (`apps_screen_route`, `gate_method`, `route_200_means_allow`) are unverified on the pinned Frappe 16.65, Helpdesk 16.3.0, CRM, Insights and Flow. The first Part A dress rehearsal on Preview confirms them; that run is an owner or Opus step. Corrections change only `role_probe_expected.json`.
+
+The S3-4 CI matrix (PR #98) is the source; this table is derived from it and its council defaults. A council decision changes `council_defaults` in the table, or is passed with `--council KEY=true|false` for one run.
+
+`p17_summary()` returns `{check, status, failures, partial, counts}` for the S2-9 preflight runner.
+
 ## Endpoint trust (limitation)
 
 The scripts check that the host of `ACC_BASE_URL` equals `ACC_SITE` (or `ACC_EXPECTED_HOST`) and that the
@@ -581,6 +605,8 @@ These are not automated and are marked in the plans and in the evidence limitati
    demo-site marker is checked for that site name.
 
 ## Tests
+
+`tests/test_acceptance_role_probe.py` covers the P-17 role probe with a `FakeRoleSite` (password sessions, the System Manager read-back and the report scripts) and no network.
 
 `uv run pytest tests/test_acceptance_*.py` uses a fake site (`FakeSite`) that applies the boundary rules these
 checks depend on (principals, role refusal before validation, keyed methods refused without a key, stored
