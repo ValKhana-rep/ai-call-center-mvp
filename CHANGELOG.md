@@ -24,6 +24,15 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(voice): s3-pro anchor renderer writes to the evidence directory (S2-7b)
+
+- **Output.** `wavs/gen_wavs.mjs --render --out-dir <absolute path>` writes the three caller anchors and their own `manifest.json` to an evidence directory outside the repository and refuses a path inside it. Rendered clips are never committed; the committed `wavs/manifest.json` and the 37 committed WAVs are unchanged. `.gitignore` also ignores `agent/tests/voice/wavs/ah_anchor_*.wav`.
+- **Format.** Requests `pcm` (default) or `mp3`, never `wav`. The PCM sample rate comes from the response content-type or `--pcm-rate` (they must agree), and the clip is wrapped and resampled to 16 kHz mono 16-bit.
+- **No paid route.** Every request sends `provider.allow_fallbacks: false`. A JSON cost above zero on a `:free` slug, or a rise in the key's usage figure across the render, fails the run before anything is written. The Gemini TTS fallback stays a refusal stub.
+- **Manifest.** The existing schema plus `model`, `voice` (a 12-hex hash, never the raw id), `rendered_on`, `source_format` and `source_sample_rate`, with the SHA-256 pinned.
+- **Rate limits.** 15 requests a minute by default (at most 19), two bounded 429 retries (5 s, 15 s, Retry-After capped at 60 s), and anchors whose clip already matches the manifest are skipped (render once per campaign; `--force` re-renders).
+- **Tests.** Mock fetch, fake clock and fake ffmpeg only; no live request. CI runs them through the existing harness Node suite (`tests/test_harness_node_suite.py`).
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.
