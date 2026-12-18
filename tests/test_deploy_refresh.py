@@ -1174,8 +1174,6 @@ FLOW_IMAGE_SERVICES = (
     "websocket",
     "frontend",
 )
-# the live source before the refresh (string only)
-FLOW_OLD_SRC = "/opt/previous-release/apps/ai_call_center"
 
 FLOW_FAKE_WRAPPER = (
     r"""#!/usr/bin/env bash
@@ -1347,6 +1345,8 @@ class FlowRefreshStack:
         self.log.write_text("", encoding="utf-8")
         self.target = self._make_repo()
         self.new_src = (self.acc / "releases" / self.target / "apps" / "ai_call_center").as_posix()
+        # The previously live source, a release tree: the overlay gets exactly one ACC source line.
+        self.old_src = (self.acc / "releases" / OLD_SHA / "apps" / "ai_call_center").as_posix()
         self.wrapper = self.acc / "dc.sh"
         _exec_file(self.wrapper, FLOW_FAKE_WRAPPER)
         _exec_file(self.bin / "docker", FLOW_FAKE_DOCKER)
@@ -1354,7 +1354,7 @@ class FlowRefreshStack:
         _exec_file(self.bin / "flock", FLOW_FAKE_FLOCK)
         interp = sys.executable.replace("\\", "/")
         _exec_file(self.bin / "python3", FLOW_SHIM_PYTHON3.format(interp=interp))
-        (self.acc / "compose.acc-demo.yaml").write_text(_overlay(FLOW_OLD_SRC), encoding="utf-8")
+        (self.acc / "compose.acc-demo.yaml").write_text(_overlay(self.old_src), encoding="utf-8")
         shutil.copy(REALTIME_CONF, self.refresh_dir / "realtime_conf.py")
         shutil.copy(
             REPO_ROOT / "deploy" / "lib" / "flow_cutover.sh",
@@ -1490,7 +1490,7 @@ class FlowRefreshStack:
         put("status-backend", f"flow server running on /x/flow.sock · sites: {FLOW_SITE}\n")
         for svc in services:
             put(f"state-{svc}", "running\n")
-            put(f"mnt-src-{svc}", FLOW_OLD_SRC + "\n")
+            put(f"mnt-src-{svc}", self.old_src + "\n")
         put("state-configurator", "exited 0\n")
         put("img-backend", "sha256:aa\n")
 
