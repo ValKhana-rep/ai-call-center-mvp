@@ -10,9 +10,9 @@ import {
   CampaignStopAndReport, CampaignHardStop, RoundSubCapReached, CallCapReached, CanaryRequired, ContextWindowUnconfirmed,
   reserveCallRecord, readCounter, haltPathFor, FAILED_STOP, DONE, IN_PROGRESS, HALTED, CampaignHalted,
   recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost,
-  writeHaltMarker, admitAhProjection, UnreconciledEntry, durableHaltReason, sharedCostBound,
+  writeHaltMarker, admitAhProjection, UnreconciledEntry, durableHaltReason, sharedCostBound, recordAhProviderStopRetrying,
 } from "../lib/counter.mjs";
-import { parseCallUsageLine, measuredCallUsd, createCallUsageWatcher } from "../lib/usage.mjs";
+import { parseCallUsageLine, measuredCallUsd, createCallUsageWatcher, partialCallUsd, summarizeUsageEvidence } from "../lib/usage.mjs";
 import { AH_CAMPAIGN, AH_SPEND, LEGACY_CAMPAIGN_ID, roundUsd, reservedCallUsd, turnUsd, cutReserveUsd, breachAllowanceUsd } from "../lib/campaigns.mjs";
 import { armHardClose, hardCloseBrowser, createBrowserShutdown, startTeardownNow, SHUTDOWN_GRACE } from "../lib/teardown.mjs";
 import { gateBeforeMint, dispatchGuarded } from "../lib/gate.mjs";
@@ -916,7 +916,7 @@ test("spend stop and call-log watcher (spec 3.1, 3.2): a stop for another room i
 
 // ---- Constants and admission (spec 1, 4.1 items 2 and 4) -------------------------------------------------------------------
 const reserve = (path, opts) => reserveAhCall(path, opts);
-const EV = { maxPrompt: 1000, generations: 2, events: 2, budgetSeen: true, foreignRecords: 0 };
+const EV = { maxPrompt: 1000, generations: 2, events: 2, budgetSeen: true, foreignRecords: 0, harnessCumUsd: 0.01, finalTokenUsd: 0.01, guardCumUsd: 0.01, llmIn: 1000 };
 
 test("constants: R = US$1.56 (C + Wren reserve), A = 2 x full-window turn at the assumed 131,072 tokens, stop line admits est < 4.94", () => {
   assert.equal(reservedCallUsd(), 1.56);
@@ -1765,10 +1765,12 @@ test("F2: a shared reservation needs an enforceable bound; the free TTS model st
   assert.throws(() => reserveAhSharedCost(path, { kind: "tts-lines", usd: 0.1, contextTokens: CTX }), /maxUsd/);
   assert.throws(() => reserveAhSharedCost(path, { kind: "wren-extra", maxUsd: 0.1, contextTokens: CTX }), /maxTokens/);
   assert.throws(() => reserveAhSharedCost(path, { kind: "wren-extra", maxTokens: 1000, contextTokens: CTX }), /OpenRouter rate/);
-  // wren-extra: max tokens x rate (0.005), capped by the default Wren reserve (0.02) or a passed bound.
+  // wren-extra (Opus r1 blocking 1): the bound is the real worst case, max tokens x rate, NEVER clamped; a maxUsd below it refuses.
+  // (This replaces the old clamp assertions, which encoded the unsafe behaviour.)
   assert.equal(sharedCostBound({ kind: "wren-extra", maxTokens: 1000, ratePerMillionUsd: 5 }), 0.005);
-  assert.equal(sharedCostBound({ kind: "wren-extra", maxTokens: 100000, ratePerMillionUsd: 5 }), AH_SPEND.wrenReservePerRunUsd);
-  assert.equal(sharedCostBound({ kind: "wren-extra", maxTokens: 100000, ratePerMillionUsd: 5, maxUsd: 0.1 }), 0.1);
+  assert.equal(sharedCostBound({ kind: "wren-extra", maxTokens: 100000, ratePerMillionUsd: 5 }), 0.5);
+  assert.equal(sharedCostBound({ kind: "wren-extra", maxTokens: 100000, ratePerMillionUsd: 5, maxUsd: 0.5 }), 0.5);
+  assert.throws(() => sharedCostBound({ kind: "wren-extra", maxTokens: 100000, ratePerMillionUsd: 5, maxUsd: 0.1 }), /exceeds maxUsd/);
   const r = reserveAhSharedCost(path, { kind: "tts-lines", maxUsd: 0.1, contextTokens: CTX });
   assert.equal(r.boundUsd, 0.1, "the caller receives the bound it must enforce on the work");
   assert.equal(readCounter(path).shared_costs[0].bound_usd, 0.1);
@@ -1894,22 +1896,185 @@ test("F5: a breach that coincides with an overrun still writes the breach marker
   assert.equal(JSON.parse(readFileSync(haltPathFor(path), "utf8")).reason, "ceiling-breach");
 });
 
-test("F1 (harness): the canary needs positive usage evidence; an all-zero final, zero turn events or no budget line fail it", () => {
-  const cases = [
-    ["all-zero measured usage", { measuredUsd: 0, evidence: EV }],
-    ["zero turn events", { measuredUsd: 0.01, evidence: { ...EV, events: 0 } }],
-    ["zero generations", { measuredUsd: 0.01, evidence: { ...EV, generations: 0 } }],
-    ["no budget line", { measuredUsd: 0.01, evidence: { ...EV, budgetSeen: false } }],
-  ];
-  for (const [name, opts] of cases) {
-    const path = ahLedger();
-    const { out } = runCall(path, { callId: "AH-01", ...opts });
-    assert.equal(readCounter(path).canary.passed, false, `${name}: canary not passed`);
-    assert.equal(readCounter(path).canary.rerun_pending, false, `${name}: not re-runnable`);
-    assert.equal(out.halt, "canary-failed", name);
-    assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+// Builds the canary evidence the way run-call does: through the watcher, measuredCallUsd and summarizeUsageEvidence.
+const R1 = "acc-ah-r1";
+const BUDGET_LINE = `2026-12-18 05:00:00,000 - INFO receptionist.spend - call budget: room=${R1} guard=on ceiling_usd=1.54 reserve_usd=0.147456 context_trigger_tokens=10000 context_cap_tokens=16384 max_output_tokens=2048 model_context_tokens=131072 max_turns=40 max_call_s=630`;
+const turnLine = (n, { prompt = 1000, cum = 0.01, eventUsd = 0.01, audio = 1000, out = 100 } = {}) => `2026-12-18 05:00:0${n % 10},000 - INFO receptionist.spend - call usage turn: room=${R1} n=${n} gen=${n} prompt=${prompt} in_audio=${audio} in_text=0 in_cached=0 in_other=0 out_audio=${out} out_text=0 out_other=0 out_reasoning=0 event_usd=${eventUsd} cum_usd=${cum}`;
+const finalLine = ({ llmIn = 1000, llmOut = 100, guard = 0.01, gens = 1 } = {}) => `2026-12-18 05:01:00,000 - INFO receptionist.usage - call usage: room=${R1} provider=gemini-live model=m duration_s=60.00 replies=1 llm_in=${llmIn} llm_in_audio=${llmIn} llm_in_text=0 llm_out=${llmOut} errors=none guard_cum_usd=${guard} guard_events=1 generations=${gens} max_prompt=1000`;
+const watcherFrom = (lines) => { const w = createCallUsageWatcher(); w.bindRoom(R1); for (const l of lines) w.record(l); return w; };
+const canaryFromWatcher = (path, w, minutes = 5) => {
+  const r = reserve(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  const evd = w.evidence;
+  const measuredUsd = measuredCallUsd(evd, minutes);
+  const out = settleAhRun(path, r.reservationId, { logComplete: true, minutes, measuredUsd, partialUsd: partialCallUsd(evd), evidence: summarizeUsageEvidence(evd) });
+  return { out, measuredUsd };
+};
+
+test("F1 (harness, Opus r1 blocking 2): zero-token evidence with minutes > 0 does NOT pass the canary, even though measuredUsd > 0 via the minute floor", () => {
+  const zero = watcherFrom([BUDGET_LINE, turnLine(1, { prompt: 0, cum: 0, eventUsd: 0, audio: 0, out: 0 }), finalLine({ llmIn: 0, llmOut: 0, guard: 0 })]);
+  const path = ahLedger();
+  const { out, measuredUsd } = canaryFromWatcher(path, zero);
+  assert.ok(measuredUsd > 0, "the minute floor makes measuredUsd positive (the old vacuous check)");
+  assert.equal(zero.evidence.harnessCum, 0);
+  assert.equal(readCounter(path).canary.passed, false);
+  assert.equal(readCounter(path).canary.rerun_pending, false);
+  assert.equal(out.halt, "canary-failed");
+  assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  // Each token-based leg is needed on its own.
+  const legs = {
+    "no positive harness turn cost": [BUDGET_LINE, turnLine(1, { prompt: 0, cum: 0, eventUsd: 0, audio: 0, out: 0 }), finalLine()],
+    "no final token cost and no guard total": [BUDGET_LINE, turnLine(1), finalLine({ llmIn: 0, llmOut: 0, guard: 0 })],
+    "no positive llm_in": [BUDGET_LINE, turnLine(1), finalLine({ llmIn: 0, llmOut: 100 })],
+    "no budget line": [turnLine(1), finalLine()],
+    "no generation": [BUDGET_LINE, turnLine(1), finalLine({ gens: 0 })],
+  };
+  for (const [name, lines] of Object.entries(legs)) {
+    const p = ahLedger();
+    canaryFromWatcher(p, watcherFrom(lines));
+    assert.equal(readCounter(p).canary.passed, false, name);
   }
   const ok = ahLedger();
-  runCall(ok, { callId: "AH-01", measuredUsd: 0.01 });
-  assert.equal(readCounter(ok).canary.passed, true, "positive evidence passes");
+  canaryFromWatcher(ok, watcherFrom([BUDGET_LINE, turnLine(1), finalLine()]));
+  assert.equal(readCounter(ok).canary.passed, true, "positive token evidence passes");
 });
+
+// ---- Opus r1 (PR #120 at 5a2d6c8) ---------------------------------------------------------------------------------------
+test("Opus r1 blocking 1: wren-extra is reserved at tokens x rate and refused (never clamped) when above maxUsd; shared work keeps the breach margin", () => {
+  const path = ahLedger({ canary: { passed: true }, est_cost_usd: 6.4 });
+  // 200k tokens x 10 = US$2.00 worst case: the old code admitted US$0.02; now it is refused.
+  assert.throws(() => reserveAhSharedCost(path, { kind: "wren-extra", maxUsd: 0.02, maxTokens: 200000, ratePerMillionUsd: 10, contextTokens: CTX }), /exceeds maxUsd/);
+  assert.throws(() => reserveAhSharedCost(path, { kind: "wren-extra", maxTokens: 200000, ratePerMillionUsd: 10, contextTokens: CTX }), CampaignHardStop);
+  assert.equal(readCounter(path).shared_costs, undefined, "nothing reserved");
+  // est + bound + A <= 7.50 and est + bound < 6.50 are both required.
+  const p3 = ahLedger({ canary: { passed: true }, est_cost_usd: 6.0 });
+  assert.throws(() => reserveAhSharedCost(p3, { kind: "tts-lines", maxUsd: 0.6, contextTokens: CTX }), CampaignStopAndReport, "est + bound = 6.6 is not < 6.50");
+  const p5 = ahLedger({ canary: { passed: true }, est_cost_usd: 6.2 });
+  assert.throws(() => reserveAhSharedCost(p5, { kind: "tts-lines", maxUsd: 0.5, contextTokens: CTX }), CampaignHardStop, "6.7 + A = 7.54 > 7.50");
+  const p6 = ahLedger({ canary: { passed: true }, est_cost_usd: 6.0 });
+  assert.equal(reserveAhSharedCost(p6, { kind: "tts-lines", maxUsd: 0.4, contextTokens: CTX }).boundUsd, 0.4, "6.4 < 6.50 and 6.4 + A <= 7.50");
+  const p4 = ahLedger({ canary: { passed: true }, est_cost_usd: 5.0 });
+  const r = reserveAhSharedCost(p4, { kind: "wren-extra", maxTokens: 100000, ratePerMillionUsd: 5, contextTokens: CTX });
+  assert.equal(r.boundUsd, 0.5, "reserved at the full product");
+});
+
+test("Opus r1 blocking 3: no final line charges max(R, turn sums) plus shared, halts ceiling-breach and writes the marker", () => {
+  const path = ahLedger();
+  const w = watcherFrom([BUDGET_LINE, turnLine(1, { cum: 1.2, eventUsd: 1.2, audio: 100000, out: 100000 }), turnLine(2, { cum: 2.3, eventUsd: 1.1, audio: 100000, out: 100000 })]);
+  const evd = w.evidence;
+  assert.equal(measuredCallUsd(evd, 5), null, "no final line");
+  assert.ok(evd.harnessCum > 1.56, "the harness turn sum is above R");
+  const r = reserve(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  const out = settleAhRun(path, r.reservationId, { logComplete: true, minutes: 5, measuredUsd: null, partialUsd: partialCallUsd(evd), evidence: summarizeUsageEvidence(evd) });
+  const s = readCounter(path);
+  const charged = roundUsd(Math.max(evd.harnessCum, evd.workerCum) + (reservedCallUsd() - AH_SPEND.perCallCeilingUsd));
+  assert.equal(s.est_cost_usd, charged, "charged the partial evidence plus shared, not R");
+  assert.ok(s.est_cost_usd > 1.56);
+  assert.equal(out.halt, "ceiling-breach");
+  assert.equal(JSON.parse(readFileSync(haltPathFor(path), "utf8")).reason, "ceiling-breach");
+  assert.ok(s.campaign_halt.also.includes("usage-missing"), "the other cause is recorded too");
+  // Unproven coverage (logComplete false): same.
+  const p2 = ahLedger();
+  const r2 = reserve(p2, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  const out2 = settleAhRun(p2, r2.reservationId, { logComplete: false, minutes: 5, measuredUsd: measuredCallUsd(evd, 5), partialUsd: partialCallUsd(evd), evidence: summarizeUsageEvidence(evd) });
+  assert.ok(readCounter(p2).est_cost_usd > 1.56);
+  assert.equal(existsSync(haltPathFor(p2)), true);
+  assert.ok(out2.halted);
+  // Pre-work, usage-missing: also charged the partial and breach-halted.
+  const p3 = ahLedger();
+  const r3 = reserve(p3, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(p3, r3.reservationId, { logComplete: true, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false }, measuredUsd: null, partialUsd: partialCallUsd(evd), evidence: summarizeUsageEvidence(evd) });
+  assert.ok(readCounter(p3).est_cost_usd > 1.56);
+  assert.equal(readCounter(p3).campaign_halt.kind, "ceiling-breach");
+  // Small partial: still R.
+  const p4 = ahLedger();
+  const r4 = reserve(p4, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(p4, r4.reservationId, { logComplete: true, minutes: 5, measuredUsd: null, partialUsd: 0.2, evidence: null });
+  assert.equal(readCounter(p4).est_cost_usd, 1.56);
+  // The worker stop's total is a candidate of measuredCallUsd.
+  assert.equal(measuredCallUsd(ev({ llmIn: 0, llmOut: 0 }, { workerStop: { reason: "spend-ceiling", cumUsd: 1.7 } })), 1.7);
+});
+
+test("Opus r1 blocking 4: resolving an older breach marker never releases a newer provider stop; each needs its own clear", () => {
+  const path = ahLedger({ canary: { passed: true } });
+  const r = reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(path, r.reservationId, { logComplete: true, minutes: 1, measuredUsd: 1.6, evidence: EV });
+  assert.equal(readCounter(path).campaign_halt.kind, "ceiling-breach");
+  // A run started during the halt sees a provider stop; its marker is kept as a sidecar behind the breach marker.
+  assert.equal(writeHaltMarker(path, { reason: "provider-stop", rule: "quota" }), true);
+  recordAhProviderStop(path, { rule: "quota" });
+  let s = readCounter(path);
+  assert.equal(s.campaign_halt.kind, "provider-stop");
+  assert.equal(s.pending_halts.length, 1, "the unresolved breach halt is kept, not dropped");
+  resolveHaltMarker(path, "owner reviewed the breach and the stop markers");
+  clearAhCampaignHalt(path, "owner reviewed the provider stop only");
+  assert.throws(() => reserve(path, { callId: "AH-03", round: 1, worstCaseSeconds: 360 }), CampaignHalted, "the breach is still unresolved");
+  s = readCounter(path);
+  assert.equal(s.campaign_halt.kind, "ceiling-breach");
+  assert.notEqual(durableHaltReason(path), null);
+  clearAhCampaignHalt(path, "owner reviewed the ceiling breach as well");
+  assert.equal(reserve(path, { callId: "AH-03", round: 1, worstCaseSeconds: 360 }).calls, 2);
+});
+
+test("Opus r1 halts: a clear naming another halt id is refused; a second marker stop is kept as a sidecar and resolved with the first", () => {
+  const path = ahLedger({ canary: { passed: true } });
+  recordAhProviderStop(path, { rule: "quota" });
+  assert.throws(() => clearAhCampaignHalt(path, "owner reviewed this stop", { haltId: "some-other-id" }), /not some-other-id/);
+  const p2 = ahLedger({ canary: { passed: true } });
+  assert.equal(writeHaltMarker(p2, { reason: "ceiling-breach" }), true);
+  assert.equal(writeHaltMarker(p2, { reason: "provider-stop", rule: "rate-limit" }), true, "the second stop is not dropped");
+  resolveHaltMarker(p2, "owner reviewed both markers");
+  const s = readCounter(p2);
+  assert.equal(s.campaign_halt.kind, "ceiling-breach");
+  assert.deepEqual(s.pending_halts.map((h) => h.kind), ["provider-stop"]);
+  const first = clearAhCampaignHalt(p2, "owner reviewed the breach marker");
+  assert.equal(first.promoted.kind, "provider-stop");
+  assert.throws(() => reserve(p2, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  clearAhCampaignHalt(p2, "owner reviewed the rate limit stop");
+  assert.equal(reserve(p2, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }).calls, 1);
+});
+
+test("Opus r1 polish: acceptCanary promotes an unresolved stop that the canary-failed halt displaced instead of releasing it", () => {
+  const p2 = ahLedger();
+  const r = reserve(p2, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  recordAhProviderStop(p2, { rule: "quota" }); // another process records a stop while the canary is in progress
+  settleAhRun(p2, r.reservationId, { logComplete: true, minutes: 1, measuredUsd: 0.01, evidence: { ...EV, llmIn: 0 } });
+  let s = readCounter(p2);
+  assert.equal(s.campaign_halt.kind, "canary-failed");
+  assert.equal(s.pending_halts[0].kind, "provider-stop");
+  acceptCanary(p2, "owner accepts the canary after Council review");
+  s = readCounter(p2);
+  assert.equal(s.campaign_halt.kind, "provider-stop", "the unresolved stop survives the acceptance");
+  assert.throws(() => reserve(p2, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+});
+
+test("Opus r1 polish: every applicable halt cause is recorded (also), including a 6.50 crossing behind another primary halt", () => {
+  const path = ahLedger({ canary: { passed: true }, est_cost_usd: 5.0, calls: 1,
+    history: [{ call: "AH-02", reservation_id: "res1", status: IN_PROGRESS, round: 1, worst_case_seconds: 360, worst_case_minutes: 6, worst_case_usd: 1.56, shared_reserve_usd: 0.02 }] });
+  const out = finalizeAhReservation(path, "res1", { status: DONE, minutes: 1, measuredUsd: 1.6, evidence: EV, spendStop: "spend-ceiling" });
+  assert.equal(out.halt, "ceiling-breach");
+  assert.deepEqual(readCounter(path).campaign_halt.also, ["spend-stop", "stop-and-report"]);
+});
+
+test("Opus r1 polish: settling a shared cost without a measured value is refused and leaves the reservation open", () => {
+  const path = ahLedger({ canary: { passed: true } });
+  const r = reserveAhSharedCost(path, { kind: "tts-lines", maxUsd: 0.1, contextTokens: CTX });
+  assert.throws(() => settleAhSharedCost(path, r.id), /measured cost/);
+  assert.equal(readCounter(path).shared_costs[0].status, IN_PROGRESS);
+  assert.equal(settleAhSharedCost(path, r.id, { measuredUsd: 0.05 }).charged, 0.05);
+});
+
+test("Opus r1 polish: recordAhProviderStop is retried 3 times, 250 ms apart", async () => {
+  const path = ahLedger();
+  const waits = [];
+  const lock = `${path}.lock`;
+  writeFileSync(lock, "x"); // a held lock makes an attempt throw
+  let n = 0;
+  const sleep = async (ms) => { waits.push(ms); n += 1; if (n === 2) unlinkSync(lock); };
+  const res = await recordAhProviderStopRetrying(path, { rule: "quota" }, { sleep });
+  assert.equal(res.recorded, true);
+  assert.deepEqual(waits, [250, 250]);
+  const p2 = ahLedger();
+  writeFileSync(`${p2}.lock`, "x");
+  await assert.rejects(recordAhProviderStopRetrying(p2, { rule: "quota" }, { sleep: async () => {} }));
+});
+

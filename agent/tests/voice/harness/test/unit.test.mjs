@@ -1926,7 +1926,7 @@ test("run-call wiring (finding 1): the reserved interval is the scenario cap plu
   assert.match(src, /if \(browserClosed && hardTimer\) clearTimeout\(hardTimer\);/);
   // The settlement uses the real elapsed time: no clamp to the reservation.
   assert.doesNotMatch(src, /Math\.min\(\(Date\.now\(\) - reservedAtMs\)/);
-  assert.match(src, /minutes: elapsedMin, measuredUsd: measuredUsdNow, spendStop, evidence: evidenceSummary \}/);
+  assert.match(src, /minutes: elapsedMin, measuredUsd: measuredUsdNow, partialUsd: partialUsdNow, spendStop, evidence: evidenceSummary \}/);
   // Shutdown is not cut short: the hard timer is cleared only after the browser closes, on every path.
   const finallyAt = src.indexOf("} finally {");
   const closeAt = src.indexOf("shutdown.run()", finallyAt);
@@ -2187,7 +2187,11 @@ test("run-call wiring (spend): endCallSpend records spend:<reason>, runs the sha
   assert.ok(body, "endCallSpend is defined");
   assert.match(body[0], /aborted = `spend:\$\{reason\}`/);
   assert.match(body[0], /shutdown\.run\(\)/);
-  assert.match(body[0], /deleteRoom\(\{ room: spendRoom,[\s\S]*?timeoutMs: 10000 \}\)/);
+  assert.match(body[0], /deleteSpendRoom\(\)/);
+  assert.match(src, /function deleteSpendRoom\(\) \{[\s\S]*?deleteRoom\(\{ room: spendRoom,[\s\S]*?timeoutMs: 10000 \}\)/, "the shared helper deletes the room, bounded 10 s");
+  // Opus r1 polish: the deadline and the hard close delete the room too.
+  assert.match(src, /aborted = "deadline"; deleteSpendRoom\(\)/);
+  assert.match(src, /log\.event\("hard_close"[\s\S]*?deleteSpendRoom\(\)/);
   assert.match(body[0], /if \(spendEnded\) return;/, "a second spend end is a no-op");
 });
 

@@ -20,9 +20,9 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying } from "./lib/counter.mjs";
 import { AH_CAMPAIGN, AH_SPEND, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
-import { createCallUsageWatcher, measuredCallUsd } from "./lib/usage.mjs";
+import { createCallUsageWatcher, measuredCallUsd, partialCallUsd, summarizeUsageEvidence } from "./lib/usage.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
 import { createCallClock } from "./lib/callclock.mjs";
 import { createContainerLogReader } from "./lib/container-log.mjs";
@@ -58,7 +58,7 @@ const MASKED = ["#token", "#code", "#delivered-code"];
 
 function parseArgs(argv) {
   // No --counter: the ledger is ACC_VOICE_CALL_COUNTER only (lib/counter.mjs resolveLedgerPath).
-  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null, clearHalt: null, operator: null };
+  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null, clearHalt: null, haltId: null, operator: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--offline") out.offline = true;
@@ -79,8 +79,10 @@ function parseArgs(argv) {
       const id = argv[++i] ?? "";
       const next = argv[i + 1];
       const usd = next !== undefined && !next.startsWith("--") ? Number(argv[++i]) : null;
+      if (usd === null || !Number.isFinite(usd) || usd < 0) throw new Error("--settle-shared-cost <id> <measuredUsd> needs the measured cost; refusing");
       out.operator = { kind: "settle-shared", id, usd };
     }
+    else if (a === "--halt-id") out.haltId = argv[++i] ?? ""; // with --clear-campaign-halt: clear only the halt with this id
     else if (a === "--check-only") out.checkOnly = true;
     else if (a === "--scenario") out.scenario = argv[++i];
     else if (a === "--run-root") out.runRoot = argv[++i];
@@ -134,8 +136,8 @@ async function main(args) {
   }
   if (args.clearHalt !== null) {
     // Operator clear of a campaign_halt (Sol r11 finding 1). Sets owner_resolution in the ledger; charges no call; runs nothing.
-    const cleared = clearAhCampaignHalt(resolveLedgerPath(process.env), args.clearHalt);
-    console.log(cleared.cleared ? `campaign halt cleared (${cleared.halt.kind}); the next reservation may proceed` : "no campaign halt in the ledger; nothing to clear");
+    const cleared = clearAhCampaignHalt(resolveLedgerPath(process.env), args.clearHalt, { haltId: args.haltId });
+    console.log(cleared.cleared ? `campaign halt cleared (${cleared.halt.kind}); the next reservation may proceed${cleared.promoted ? `; ANOTHER unresolved halt (${cleared.promoted.kind}) is now current and needs its own clear` : ""}` : "no campaign halt in the ledger; nothing to clear");
     return 0;
   }
   const scenario = loadScenario(resolve(HERE, args.scenario), WAV_DIR);
@@ -237,7 +239,7 @@ async function main(args) {
   const armDeadline = (startMs) => {
     deadline = startMs + scenario.max_seconds * 1000;
     const wait = Math.max(0, deadline - Date.now());
-    deadlineTimer = setTimeout(() => { aborted = "deadline"; }, wait);
+    deadlineTimer = setTimeout(() => { aborted = "deadline"; deleteSpendRoom(); }, wait);
     // The hard close does not depend on the graceful close: it is bounded, and it force-terminates the browser process
     // when the graceful close rejects or hangs. Its timer is cleared only after a confirmed shutdown (see finally).
     hard = armHardClose({
@@ -246,6 +248,7 @@ async function main(args) {
       onFire: () => {
         aborted = "deadline";
         log.event("hard_close", { after_s: scenario.max_seconds });
+        deleteSpendRoom();
       },
     });
     hardTimer = hard.timer;
@@ -287,6 +290,14 @@ async function main(args) {
   let spendRoom = null; // the dispatched room, bound before any reservation
   let spendReason = null; // the harness-side reason that ended the call (spend:<reason>)
   let spendEnded = false;
+  // Deletes the dispatched room so the agent disconnects even if the worker ignores its room-empty timeout. Used by the spend
+  // stop, the deadline and the hard close alike (Opus r1 polish). Idempotent; AH live runs only (spendRoom is bound then).
+  let roomDeleted = false;
+  function deleteSpendRoom() {
+    if (!spendRoom || roomDeleted || campaignId !== AH_CAMPAIGN.id) return;
+    roomDeleted = true;
+    deleteRoom({ room: spendRoom, env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET }, timeoutMs: 10000 }).catch(() => {});
+  }
   const endCallSpend = (reason) => {
     if (spendEnded) return;
     spendEnded = true;
@@ -296,9 +307,7 @@ async function main(args) {
     saveRemoteAudio().finally(() => {
       shutdown.run().catch(() => {});
     });
-    if (spendRoom) {
-      deleteRoom({ room: spendRoom, env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET }, timeoutMs: 10000 }).catch(() => {});
-    }
+    deleteSpendRoom();
   };
   const spendHalt = (reason) => {
     if (campaignId === AH_CAMPAIGN.id) endCallSpend(reason);
@@ -765,11 +774,10 @@ async function main(args) {
     const measuredUsdNow = campaignId === AH_CAMPAIGN.id && usageEvidence ? measuredCallUsd(usageEvidence, elapsedMin) : null;
     const spendStop = spendReason ?? (usageEvidence && usageEvidence.workerStop ? usageEvidence.workerStop.reason : null);
     if (spendStop) verdict.spend_stop = redact(String(spendStop)).slice(0, 40);
-    const evidenceSummary = usageEvidence
-      ? { maxPrompt: usageEvidence.maxPrompt, generations: usageEvidence.final ? usageEvidence.final.generations : null, events: usageEvidence.turns, budgetSeen: Boolean(usageEvidence.budget), foreignRecords: usageEvidence.foreignCount }
-      : null;
+    const evidenceSummary = summarizeUsageEvidence(usageEvidence);
+    const partialUsdNow = campaignId === AH_CAMPAIGN.id && usageEvidence ? partialCallUsd(usageEvidence) : null;
     const fin = campaignId === AH_CAMPAIGN.id
-      ? settleAhRun(ledgerPath, reservation.reservationId, { stopRule, logComplete, failure: preWorkFailure, minutes: elapsedMin, measuredUsd: measuredUsdNow, spendStop, evidence: evidenceSummary })
+      ? settleAhRun(ledgerPath, reservation.reservationId, { stopRule, logComplete, failure: preWorkFailure, minutes: elapsedMin, measuredUsd: measuredUsdNow, partialUsd: partialUsdNow, spendStop, evidence: evidenceSummary })
       : settleRun(ledgerPath, reservation.reservationId, { stopRule, logComplete });
     verdict.ledger = redact(fin.ledgerMessage); // ledger error text can name the file: path-scrubbed like every other write
     if (fin.halt) verdict.failures.push({ step: "ledger", reason: "campaign HALTED in the ledger; owner review required before any further reservation" });
@@ -783,7 +791,7 @@ async function main(args) {
     // invocation refuses before Connect. Offline runs have no ledger and never observe a stop.
     if (ledgerPath && campaignId === AH_CAMPAIGN.id) {
       try {
-        recordAhProviderStop(ledgerPath, { rule: stopRule });
+        await recordAhProviderStopRetrying(ledgerPath, { rule: stopRule });
         verdict.ledger = "no call reserved before the stop; provider stop recorded as campaign_halt (no call slot charged); clear with --clear-campaign-halt";
       } catch (err) {
         verdict.failures.push({ step: "ledger", reason: "provider stop before reservation not recorded in the ledger; no call is refused on the next run" });

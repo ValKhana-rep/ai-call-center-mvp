@@ -12,8 +12,8 @@
 // It stays in progress (and blocks every other reservation) until finalizeReservation() names that id and
 // sets DONE or FAILED-STOP. A finalize that cannot be written leaves the entry IN_PROGRESS and writes a
 // durable halt marker next to the ledger (`<ledger>.halt`). Reservation refuses while a halt marker exists.
-import { existsSync, readFileSync, renameSync, writeFileSync, openSync, closeSync, unlinkSync, statSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { existsSync, readFileSync, renameSync, writeFileSync, openSync, closeSync, unlinkSync, statSync, readdirSync } from "node:fs";
+import { isAbsolute, dirname, basename, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { STOP_RULE_NAMES } from "./stoprules.mjs";
 import { AH_CAMPAIGN, AH_COST_EPSILON, AH_SPEND, LEGACY_CAMPAIGN_ID, roundUsd, roundMinutes, reservedCallUsd, sharedReserveUsd, breachAllowanceUsd } from "./campaigns.mjs";
@@ -84,13 +84,28 @@ export function assertLedgerShape(state) {
 
 // Writes the halt marker with exclusive create. Returns true when the marker is in place (created now or
 // already present), false when it could not be written. Never throws.
+// A second stop that finds the marker already in place is NOT dropped (Opus r1 halts): it is written to a unique sidecar file
+// (`<ledger>.halt.extra-<uuid>`) that resolveHaltMarker folds into the ledger together with the marker.
 export function writeHaltMarker(path, info) {
   const halt = haltPathFor(path);
+  const body = JSON.stringify({ ...info, halted_at: new Date().toISOString() }, null, 2) + "\n";
   try {
-    writeFileSync(halt, JSON.stringify({ ...info, halted_at: new Date().toISOString() }, null, 2) + "\n", { flag: "wx" });
+    writeFileSync(halt, body, { flag: "wx" });
     return true;
   } catch (err) {
-    return Boolean(err && err.code === "EEXIST");
+    if (!(err && err.code === "EEXIST")) return false;
+    try { writeFileSync(`${halt}.extra-${randomUUID()}`, body, { flag: "wx" }); } catch { /* the marker itself still blocks */ }
+    return true;
+  }
+}
+
+// The sidecar markers next to the halt marker (second stops that arrived while a marker existed).
+function haltSidecars(path) {
+  const halt = haltPathFor(path);
+  try {
+    return readdirSync(dirname(halt)).filter((n) => n.startsWith(`${basename(halt)}.extra-`)).map((n) => join(dirname(halt), n)).sort();
+  } catch {
+    return [];
   }
 }
 
@@ -315,17 +330,37 @@ const isRerunEligible = (h) =>
   && h.held_for_review !== true && !h.rerun_by;
 // An owner resolution counts only for the halt it resolved (F3): clearAhCampaignHalt binds it to the halt's id, and a resolution
 // bound to another halt is never current. A hand-written resolution without a binding (the README allows it) still counts.
-const ownerResolved = (state) => typeof state.owner_resolution === "string" && state.owner_resolution.trim().length > 0
+const currentResolved = (state) => typeof state.owner_resolution === "string" && state.owner_resolution.trim().length > 0
   && (state.owner_resolution_for === undefined || (Boolean(state.campaign_halt) && state.owner_resolution_for === state.campaign_halt.id));
+// Every other unresolved halt waits in pending_halts (never dropped). The campaign is released only when the current halt is
+// resolved AND no halt is pending: a clear resolves one halt and promotes the next pending one as a fresh halt.
+const pendingHalts = (state) => (Array.isArray(state.pending_halts) ? state.pending_halts : []);
+const ownerResolved = (state) => currentResolved(state) && pendingHalts(state).length === 0;
 // Installs a FRESH halt on `next`: it replaces any older halt (resolved or not) and drops every trace of an older owner resolution,
 // so the new stop needs its own --clear-campaign-halt. The old halt is kept in superseded_halts as history.
+// An older halt that is still UNRESOLVED is never dropped: it moves to pending_halts and needs its own clear.
 function setFreshHalt(next, halt) {
-  if (next.campaign_halt) next.superseded_halts = [...(Array.isArray(next.superseded_halts) ? next.superseded_halts : []), next.campaign_halt];
+  if (next.campaign_halt) {
+    if (currentResolved(next)) next.superseded_halts = [...(Array.isArray(next.superseded_halts) ? next.superseded_halts : []), next.campaign_halt];
+    else next.pending_halts = [...pendingHalts(next), { ...next.campaign_halt, id: next.campaign_halt.id ?? randomUUID() }];
+  }
   next.campaign_halt = { ...halt, id: randomUUID() };
   delete next.owner_resolution;
   delete next.owner_resolution_at;
   delete next.owner_resolution_for;
   return next;
+}
+
+// Records a halt that must not displace the current one: when the current halt is unresolved, the new one is queued in
+// pending_halts (skipped when the same kind and rule is already current or pending); otherwise it becomes the current halt.
+function queueOrInstallHalt(next, halt) {
+  const same = (h) => h && h.kind === halt.kind && (h.rule ?? null) === (halt.rule ?? null);
+  if (next.campaign_halt && !currentResolved(next)) {
+    if (same(next.campaign_halt) || pendingHalts(next).some(same)) return next;
+    next.pending_halts = [...pendingHalts(next), { ...halt, id: randomUUID() }];
+    return next;
+  }
+  return setFreshHalt(next, halt);
 }
 
 const AH_RATE = AH_CAMPAIGN.usdPerActiveMinute;
@@ -408,6 +443,7 @@ export function summarizeAhLedger(path) {
     stop_and_report_usd_remaining: roundUsd(AH_CAMPAIGN.stopAndReportUsd - state.est_cost_usd),
     canary_passed: state.canary?.passed === true,
     campaign_halt: state.campaign_halt ?? null,
+    pending_halts: pendingHalts(state).length,
     owner_resolution: ownerResolved(state) ? state.owner_resolution : null,
     // A FAILED-STOP that a re-run has superseded (rerun_by set) no longer halts the campaign.
     halted: haltActive || state.history.some((h) => h && (h.status === IN_PROGRESS || (h.status === FAILED_STOP && !h.rerun_by))),
@@ -432,9 +468,23 @@ export function recordAhProviderStop(path, { rule, when = new Date().toISOString
   });
 }
 
+// The same, retried: 3 attempts 250 ms apart (spec), because the ledger lock may be held briefly by another process.
+export async function recordAhProviderStopRetrying(path, args, { attempts = 3, delayMs = 250, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return recordAhProviderStop(path, args);
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) await sleep(delayMs);
+    }
+  }
+  throw lastErr;
+}
+
 // The explicit operator clear: sets owner_resolution on an existing campaign_halt. Refused when the halt marker file exists
 // (that marker needs resolveHaltMarker first) and when a reservation is in progress. Never charges a call.
-export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOString() } = {}) {
+export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOString(), haltId = null } = {}) {
   if (typeof resolution !== "string" || resolution.trim().length < 8) {
     throw new Error("owner resolution must be a sentence of at least 8 characters; refusing to clear the halt");
   }
@@ -444,8 +494,22 @@ export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOS
     assertAhReconciled(state);
     if (!state.campaign_halt) return { cleared: false, halt: null };
     if (state.campaign_halt.id === undefined) state = { ...state, campaign_halt: { ...state.campaign_halt, id: randomUUID() } }; // legacy halt: bind it now
+    // A clear resolves only the halt it names (haltId), or the current halt; it never releases another unresolved halt.
+    if (haltId !== null && haltId !== state.campaign_halt.id) throw new Error(`the current halt is ${state.campaign_halt.id}, not ${haltId}; refusing to clear`);
+    const resolved = state.campaign_halt;
+    const queue = pendingHalts(state);
+    if (queue.length > 0) {
+      // Resolve this halt, then promote the next pending one as a FRESH halt: the campaign stays halted until it is cleared too.
+      const [promoted, ...rest] = queue;
+      const next = { ...state, superseded_halts: [...(Array.isArray(state.superseded_halts) ? state.superseded_halts : []), { ...resolved, resolution: resolution.trim(), resolved_at: when }], pending_halts: rest, campaign_halt: { ...promoted, id: randomUUID() } };
+      delete next.owner_resolution;
+      delete next.owner_resolution_at;
+      delete next.owner_resolution_for;
+      writeLedger(path, next);
+      return { cleared: true, halt: resolved, promoted: next.campaign_halt, remaining: rest.length };
+    }
     writeLedger(path, { ...state, owner_resolution: resolution.trim(), owner_resolution_at: when, owner_resolution_for: state.campaign_halt.id ?? null });
-    return { cleared: true, halt: state.campaign_halt };
+    return { cleared: true, halt: resolved };
   });
 }
 
@@ -457,18 +521,25 @@ export function resolveHaltMarker(path, note, { when = new Date().toISOString() 
   const halt = haltPathFor(path);
   if (!existsSync(halt)) return { resolved: false, marker: null };
   return withAhLedger(path, { refuseHalt: false }, (state) => {
-    const marker = JSON.parse(readFileSync(halt, "utf8"));
-    const history = [...(Array.isArray(state.halt_marker_history) ? state.halt_marker_history : []), { ...marker, resolution: note.trim(), resolved_at: when }];
+    const sidecars = haltSidecars(path);
+    const markers = [JSON.parse(readFileSync(halt, "utf8")), ...sidecars.map((p) => JSON.parse(readFileSync(p, "utf8")))];
+    const marker = markers[0];
+    const history = [...(Array.isArray(state.halt_marker_history) ? state.halt_marker_history : []), ...markers.map((m) => ({ ...m, resolution: note.trim(), resolved_at: when }))];
     const next = { ...state, halt_marker_history: history };
     // F3: the marker is a NEWER stop than any halt already in the ledger. It replaces a resolved halt (dropping its resolution) or
     // an unresolved halt of another kind, so the new stop needs its own --clear-campaign-halt. Only an unresolved halt of the same
     // kind and rule is kept (the same stop, recorded twice).
-    const markerHalt = { kind: String(marker.reason ?? "halt-marker"), reason: `halt marker resolved into the ledger (${String(marker.reason ?? "unknown")})`, rule: marker.rule ?? null, at: when };
-    const existing = state.campaign_halt;
-    const sameUnresolved = existing && !ownerResolved(state) && existing.kind === markerHalt.kind && (existing.rule ?? null) === markerHalt.rule;
-    if (!sameUnresolved) setFreshHalt(next, markerHalt);
+    // The marker is NOT assumed newer than the ledger's halt (Opus r1 halts): an UNRESOLVED halt already in the ledger stays primary
+    // and the marker's halt is queued in pending_halts (or skipped when the same kind and rule is already there), so resolving
+    // an older marker never releases a newer unreviewed stop. A resolved or absent halt is replaced by the marker's fresh halt.
+    for (const m of markers) {
+      const markerHalt = { kind: String(m.reason ?? "halt-marker"), reason: `halt marker resolved into the ledger (${String(m.reason ?? "unknown")})`, rule: m.rule ?? null, at: when };
+      queueOrInstallHalt(next, markerHalt);
+    }
     writeLedger(path, next);
-    renameSync(halt, `${halt}.resolved-${when.replace(/[^0-9A-Za-z]/g, "")}`);
+    const stamp = when.replace(/[^0-9A-Za-z]/g, "");
+    renameSync(halt, `${halt}.resolved-${stamp}`);
+    sidecars.forEach((p, i) => { try { renameSync(p, `${halt}.resolved-${stamp}-extra${i}`); } catch { /* idempotent on a re-run */ } });
     return { resolved: true, marker };
   });
 }
@@ -483,10 +554,13 @@ export function acceptCanary(path, note, { when = new Date().toISOString() } = {
     if (state.history.some((h) => h && h.status === IN_PROGRESS)) throw new Error("a reservation is in progress; refusing to accept the canary");
     const next = { ...state, canary: { ...state.canary, passed: true, owner_acceptance: { note: note.trim(), at: when } } };
     if (state.campaign_halt?.kind === "canary-failed") {
+      // Only the canary-failed halt is removed. An unresolved halt it displaced (kept in pending_halts) is promoted, never released.
+      const [promoted, ...rest] = pendingHalts(state);
       delete next.campaign_halt;
       delete next.owner_resolution;
       delete next.owner_resolution_at;
       delete next.owner_resolution_for;
+      if (promoted) { next.campaign_halt = { ...promoted, id: randomUUID() }; next.pending_halts = rest; }
     }
     writeLedger(path, next);
     return { accepted: true, canary: next.canary };
@@ -499,8 +573,8 @@ export const SHARED_COST_KINDS = Object.freeze(new Set(["tts-lines", "wren-extra
 // F2: a shared reservation needs an ENFORCEABLE upper bound, computed from the work's own hard limits, and the caller must pass
 // the returned boundUsd to the work so the work stops at it.
 //   tts-lines : the free TTS model costs 0, but the reservation still needs an explicit `maxUsd` bound (the reserved amount).
-//   wren-extra: `maxTokens` x the configured OpenRouter rate (`ratePerMillionUsd`), capped by `maxUsd` or, without it, by
-//               AH_SPEND.wrenReservePerRunUsd.
+//   wren-extra: `maxTokens` x the configured OpenRouter rate (`ratePerMillionUsd`), the work's real worst case. It is never
+//               clamped; `maxUsd`, when given, must not be below it (otherwise the reservation is refused).
 // A call without a positive bound is refused. Returns { id, usd, boundUsd } (usd === boundUsd).
 export function sharedCostBound({ kind, maxUsd = null, maxTokens = null, ratePerMillionUsd = null }) {
   if (kind === "tts-lines") {
@@ -510,9 +584,14 @@ export function sharedCostBound({ kind, maxUsd = null, maxTokens = null, ratePer
   if (kind === "wren-extra") {
     if (!Number.isInteger(maxTokens) || maxTokens <= 0) throw new Error("wren-extra needs maxTokens (the work's hard token limit); refusing");
     if (!Number.isFinite(ratePerMillionUsd) || ratePerMillionUsd <= 0) throw new Error("wren-extra needs the configured OpenRouter rate (ratePerMillionUsd); refusing");
-    const cap = maxUsd !== null && maxUsd !== undefined ? maxUsd : AH_SPEND.wrenReservePerRunUsd;
-    if (!Number.isFinite(cap) || cap <= 0) throw new Error("wren-extra bound must be positive; refusing");
-    return roundUsd(Math.min((maxTokens * ratePerMillionUsd) / 1e6, cap));
+    // The bound is the work's ACTUAL worst case, tokens x rate; it is never clamped to a smaller figure (a smaller figure would not
+    // be enforced by anything). A maxUsd below that worst case refuses.
+    const worst = (maxTokens * ratePerMillionUsd) / 1e6;
+    if (maxUsd !== null && maxUsd !== undefined) {
+      if (!Number.isFinite(maxUsd) || maxUsd <= 0) throw new Error("wren-extra maxUsd must be positive; refusing");
+      if (worst > maxUsd + AH_COST_EPSILON) throw new Error(`wren-extra worst case US$${roundUsd(worst)} (maxTokens x rate) exceeds maxUsd US$${maxUsd}; lower maxTokens or raise maxUsd; refusing`);
+    }
+    return roundUsd(Math.max(worst, 1e-6));
   }
   throw new Error("unknown shared cost kind; refusing");
 }
@@ -554,7 +633,9 @@ export function settleAhSharedCost(path, id, { measuredUsd = null, when = new Da
     if (idx < 0) throw new Error("shared cost id not found; refusing to settle");
     const held = list[idx];
     if (held.status !== IN_PROGRESS) throw new Error("shared cost is not in progress; refusing to settle again");
-    const charge = measuredUsd !== null && Number.isFinite(measuredUsd) && measuredUsd >= 0 ? roundUsd(measuredUsd) : held.usd;
+    // No measured value: refused (the reservation stays open). Silently charging the reserve would under-record a real overrun.
+    if (measuredUsd === null || !Number.isFinite(measuredUsd) || measuredUsd < 0) throw new Error("a measured cost (US$, non-negative) is required to settle a shared cost; refusing");
+    const charge = roundUsd(measuredUsd);
     const overrun = charge > held.usd + AH_COST_EPSILON;
     const est = roundUsd(state.est_cost_usd + charge);
     const next = {
@@ -564,9 +645,11 @@ export function settleAhSharedCost(path, id, { measuredUsd = null, when = new Da
     };
     const base = { shared_cost_id: id, at: when };
     const crossing = crossingHalt(est, base);
-    let halt = null;
-    if (overrun) halt = { kind: "shared-overrun", reason: `shared cost ${held.kind} measured US$${charge} above its reserved bound US$${held.usd}; the campaign is halted for review`, ...base };
-    else if (crossing) halt = crossing;
+    // Every applicable cause is recorded: the first is primary, the rest are listed in `also`.
+    const causes = [];
+    if (overrun) causes.push({ kind: "shared-overrun", reason: `shared cost ${held.kind} measured US$${charge} above its reserved bound US$${held.usd}; the campaign is halted for review`, ...base });
+    if (crossing) causes.push(crossing);
+    const halt = causes.length > 0 ? { ...causes[0], ...(causes.length > 1 ? { also: causes.slice(1).map((c) => c.kind) } : {}) } : null;
     if (halt) setFreshHalt(next, halt);
     writeLedger(path, next);
     const markerReasons = [overrun ? "shared-overrun" : null, crossing && crossing.kind === "hard-cap-exceeded" ? "hard-cap-exceeded" : null].filter(Boolean);
@@ -699,12 +782,15 @@ function canaryOutcome({ call, round, status, rule, hasUsage, measuredUsd, breac
   if (call !== AH_CAMPAIGN.canaryCallId || round !== 1) return null;
   // F1 (harness half): positive usage evidence is required. At least one Gemini generation and one turn event, a measured usage
   // above zero, and the room's budget line. An all-zero final or zero turn events never passes. F5: a ceiling breach never passes.
-  const positiveEvidence = hasUsage && measuredUsd > 0 && (evidence?.events ?? 0) >= 1 && (evidence?.generations ?? 0) >= 1 && evidence?.budgetSeen === true;
+  // The evidence is TOKEN based (Opus r1): measuredUsd always includes the audio-minute floor, so it proves nothing. The harness's own
+  // turn-token cost must be positive, the final line's token cost or the guard total must be positive, and llm_in must be positive.
+  const positiveEvidence = hasUsage && (evidence?.events ?? 0) >= 1 && (evidence?.generations ?? 0) >= 1 && evidence?.budgetSeen === true
+    && (evidence?.harnessCumUsd ?? 0) > 0 && ((evidence?.finalTokenUsd ?? 0) > 0 || (evidence?.guardCumUsd ?? 0) > 0) && (evidence?.llmIn ?? 0) > 0;
   const passed = status === DONE && !rule && positiveEvidence && !breach && !spendStop && !overrun && !unproven
     && (evidence?.maxPrompt ?? Infinity) <= AH_SPEND.contextCapTokens
     && (evidence?.generations ?? Infinity) <= AH_SPEND.maxModelTurns;
   const rerunnable = status === FAILED_STOP && !rule && failure !== null && RERUN_REASONS.has(failure.reason)
-    && failure.scenarioWorkStarted === false && !heldForReview;
+    && failure.scenarioWorkStarted === false && !heldForReview && !breach;
   return { passed, rerunnable };
 }
 
@@ -715,7 +801,7 @@ function canaryOutcome({ call, round, status, rule, hasUsage, measuredUsd, breac
 // Halts recorded in the same write, first that applies: HALTED (overrun or unproven), ceiling-breach (call charge above C),
 // usage-missing (no usage evidence, for a run that started scenario work), spend-stop, canary-failed, stop-and-report (total at or
 // above 6.50). A FAILED-STOP keeps the call counted. `failure: { reason, scenarioWorkStarted, heldForReview }` accompanies a FAILED-STOP.
-export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, failure = null, overrunHalt = false, haltReason = null, measuredUsd = null, spendStop = null, evidence = null, when = new Date().toISOString() }) {
+export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, failure = null, overrunHalt = false, haltReason = null, measuredUsd = null, partialUsd = null, spendStop = null, evidence = null, when = new Date().toISOString() }) {
   if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
   if (status !== DONE && status !== FAILED_STOP) throw new Error("unknown reservation status; refusing to finalize");
   if (failure !== null && (typeof failure !== "object" || typeof failure.reason !== "string" || failure.reason.length === 0
@@ -744,11 +830,14 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
     const m = roundMinutes(unproven && !overrun ? held.worst_case_minutes : measured);
     const sharedUsd = held.shared_reserve_usd ?? sharedReserveUsd();
     const hasUsage = measuredUsd !== null;
+    // Without a whole-call measurement the call is charged the larger of R and the partial room-bound evidence (turn sums, worker
+    // totals) plus the shared reserve, and a partial above C is a ceiling breach all the same.
+    const partial = !hasUsage && Number.isFinite(partialUsd) && partialUsd > 0 ? roundUsd(partialUsd) : 0;
     const callUsd = hasUsage ? roundUsd(Math.max(measuredUsd, m * AH_RATE)) : null;
-    const usd = hasUsage ? roundUsd(callUsd + sharedUsd) : held.worst_case_usd;
+    const usd = hasUsage ? roundUsd(callUsd + sharedUsd) : roundUsd(Math.max(held.worst_case_usd, partial > 0 ? partial + sharedUsd : 0));
     const usageMissing = !hasUsage;
     const heldForReview = failure?.heldForReview === true;
-    const usageStamp = { usage_reconciled: true, ...(hasUsage ? { measured_usd: callUsd } : {}), ...(usageMissing ? { usage_missing: true } : {}) };
+    const usageStamp = { usage_reconciled: true, ...(hasUsage ? { measured_usd: callUsd } : {}), ...(usageMissing ? { usage_missing: true } : {}), ...(partial > 0 ? { partial_usd: partial } : {}) };
     const evidenceStamp = evidence ? {
       evidence: {
         max_prompt: evidence.maxPrompt ?? null,
@@ -759,12 +848,13 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
         worker_stop: spendStop ?? null,
       },
     } : {};
-    let halt = null;
+    // Every applicable halt cause is collected in order; the first is primary and the others are listed in halt.also.
+    const causes = [];
     let entry;
     if (overrun) {
       const reason = `measured ${m} min exceeds the reserved ${held.worst_case_minutes} min; the call ran past its reservation`;
       entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason, ...(rule ? { stop_rule: rule } : {}), ...usageStamp, ...evidenceStamp };
-      halt = { kind: HALTED, reason, call: held.call, reservation_id: reservationId, at: when };
+      causes.push({ kind: HALTED, reason, call: held.call, reservation_id: reservationId, at: when });
     } else {
       entry = {
         ...held,
@@ -785,21 +875,22 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
         ...usageStamp,
         ...evidenceStamp,
       };
-      if (unproven) halt = { kind: HALTED, reason: haltReason, call: held.call, reservation_id: reservationId, at: when };
+      if (unproven) causes.push({ kind: HALTED, reason: haltReason, call: held.call, reservation_id: reservationId, at: when });
     }
     // F5: the breach is computed on its own; it is the primary halt only when nothing else halted, but its marker is always written.
-    const breach = hasUsage && callUsd > AH_SPEND.perCallCeilingUsd + AH_COST_EPSILON;
-    if (!halt && breach) {
-      halt = { kind: "ceiling-breach", reason: `measured call cost US$${callUsd} is above the per-call ceiling US$${AH_SPEND.perCallCeilingUsd}; the campaign is halted for review`, call: held.call, reservation_id: reservationId, at: when };
+    const breachUsd = hasUsage ? callUsd : partial;
+    const breach = breachUsd > AH_SPEND.perCallCeilingUsd + AH_COST_EPSILON;
+    if (breach) {
+      causes.push({ kind: "ceiling-breach", reason: `measured call cost US$${breachUsd} is above the per-call ceiling US$${AH_SPEND.perCallCeilingUsd}; the campaign is halted for review`, call: held.call, reservation_id: reservationId, at: when });
     }
     // Missing usage halts a run that started scenario work. A pre-work failure that never reached the model is charged R but is
     // not halted, so its authorized re-run stays possible (README: a deliberate deviation for Council review).
     const scenarioStarted = failure === null || failure.scenarioWorkStarted !== false;
-    if (!halt && usageMissing && scenarioStarted) {
-      halt = { kind: "usage-missing", reason: `no measured usage for ${held.call}; the reserved worst case is charged and the campaign is halted for review`, call: held.call, reservation_id: reservationId, at: when };
+    if (usageMissing && scenarioStarted) {
+      causes.push({ kind: "usage-missing", reason: `no measured usage for ${held.call}; the reserved worst case is charged and the campaign is halted for review`, call: held.call, reservation_id: reservationId, at: when });
     }
-    if (!halt && spendStop) {
-      halt = { kind: "spend-stop", reason: `the worker's spend guard stopped ${held.call} (${spendStop}); stop and report`, call: held.call, reservation_id: reservationId, at: when };
+    if (spendStop) {
+      causes.push({ kind: "spend-stop", reason: `the worker's spend guard stopped ${held.call} (${spendStop}); stop and report`, call: held.call, reservation_id: reservationId, at: when });
     }
     const newEst = roundUsd(state.est_cost_usd + usd);
     const next = {
@@ -820,13 +911,14 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
         rerun_pending: !outcome.passed && outcome.rerunnable,
         at: when,
       };
-      if (!outcome.passed && !outcome.rerunnable && !halt) {
-        halt = { kind: "canary-failed", reason: `the round-1 ${AH_CAMPAIGN.canaryCallId} canary did not pass; owner acceptance (--accept-canary) is required`, call: held.call, reservation_id: reservationId, at: when };
+      if (!outcome.passed && !outcome.rerunnable) {
+        causes.push({ kind: "canary-failed", reason: `the round-1 ${AH_CAMPAIGN.canaryCallId} canary did not pass; owner acceptance (--accept-canary) is required`, call: held.call, reservation_id: reservationId, at: when });
       }
     }
     // F2c: a total at the stop line or above the hard cap persists a FRESH halt, replacing any older (even resolved) halt.
     const crossing = crossingHalt(newEst, { call: held.call, reservation_id: reservationId, at: when });
-    if (!halt && crossing) halt = crossing;
+    if (crossing) causes.push(crossing);
+    const halt = causes.length > 0 ? { ...causes[0], ...(causes.length > 1 ? { also: causes.slice(1).map((c) => c.kind) } : {}) } : null;
     if (halt) setFreshHalt(next, halt);
     writeLedger(path, next);
     // Spec 3.4 and F5: every breach (a ceiling breach, or a total above the hard cap) also writes the halt marker, after the
@@ -840,7 +932,7 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
 // Charges the held reservation at its worst case, marks it, and persists campaign_halt, so an unresolved call is never
 // under-counted and the campaign cannot continue. Best effort: returns false when the ledger cannot be written.
 // A measured overrun (more minutes than the reservation) is charged in full, never clamped to the worst case (finding 1).
-function chargeWorstCaseBestEffort(path, reservationId, reason, measuredMinutes = null) {
+function chargeWorstCaseBestEffort(path, reservationId, reason, measuredMinutes = null, partialUsd = null) {
   try {
     return withAhLedger(path, { refuseHalt: false }, (state) => {
       const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
@@ -853,7 +945,7 @@ function chargeWorstCaseBestEffort(path, reservationId, reason, measuredMinutes 
         ...state,
         history: state.history.map((h, i) => (i === idx ? entry : h)),
         minutes_used: roundMinutes(state.minutes_used + m),
-        est_cost_usd: roundUsd(state.est_cost_usd + held.worst_case_usd),
+        est_cost_usd: roundUsd(state.est_cost_usd + Math.max(held.worst_case_usd, Number.isFinite(partialUsd) && partialUsd > 0 ? partialUsd + (held.shared_reserve_usd ?? sharedReserveUsd()) : 0)),
       }, halt));
       return true;
     });
@@ -867,7 +959,7 @@ function chargeWorstCaseBestEffort(path, reservationId, reason, measuredMinutes 
 // charges the worst case and records campaign_halt. A ledger that cannot be written holds the reservation at worst case and
 // writes the halt marker. Never throws. `measuredUsd` is the room-bound measured usage (null when none) and `spendStop` the
 // worker guard's stop reason, both from lib/usage.mjs.
-export function settleAhRun(path, reservationId, { stopRule = null, logComplete, minutes, failure = null, measuredUsd = null, spendStop = null, evidence = null, when = new Date().toISOString() }) {
+export function settleAhRun(path, reservationId, { stopRule = null, logComplete, minutes, failure = null, measuredUsd = null, partialUsd = null, spendStop = null, evidence = null, when = new Date().toISOString() }) {
   const preWorkFailure = !stopRule && failure !== null;
   const status = stopRule || preWorkFailure ? FAILED_STOP : (logComplete ? DONE : null);
   const heldForReview = preWorkFailure && logComplete !== true;
@@ -886,6 +978,7 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
       overrunHalt: true,
       haltReason: unprovenOutcome ? haltText : null,
       measuredUsd: heldForReview || unprovenOutcome ? null : measuredUsd,
+      partialUsd,
       spendStop,
       evidence,
       when,
@@ -899,7 +992,7 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
     };
   } catch (err) {
     const msg = String(err && err.message ? err.message : err).slice(0, 160);
-    const charged = chargeWorstCaseBestEffort(path, reservationId, `shutdown or log coverage not proven (${status ?? "no outcome"})`, minutes);
+    const charged = chargeWorstCaseBestEffort(path, reservationId, `shutdown or log coverage not proven (${status ?? "no outcome"})`, minutes, partialUsd);
     const halted = writeHaltMarker(path, { reason: "finalize failed", reservation_id: reservationId, outcome: status ?? "HELD", stop_rule: stopRule });
     return {
       recorded: false,

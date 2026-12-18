@@ -288,7 +288,35 @@ export function measuredCallUsd(evidence, harnessMinutes = 0) {
     f.guardCumUsd ?? 0,
     evidence.harnessCum ?? 0,
     evidence.workerCum ?? 0,
+    Number.isFinite(evidence.workerStop?.cumUsd) ? evidence.workerStop.cumUsd : 0,
     minutes * AH_CAMPAIGN.usdPerActiveMinute,
   ];
   return roundUsd(Math.max(...candidates));
+}
+
+// The token-based spend the room-bound evidence shows WITHOUT the minute floor and without needing the final line: the largest of the
+// harness's own turn sum, the worker's maximum running total and the worker stop's total. Used as a lower bound on true spend when the
+// whole-call line is missing or coverage is unproven (charged as max(R, this + shared); a value above C is a ceiling breach).
+export function partialCallUsd(evidence) {
+  if (!evidence) return 0;
+  const stop = Number.isFinite(evidence.workerStop?.cumUsd) ? evidence.workerStop.cumUsd : 0;
+  return roundUsd(Math.max(evidence.harnessCum ?? 0, evidence.workerCum ?? 0, stop));
+}
+
+// The evidence summary the ledger settlement takes (run-call.mjs passes exactly this). The canary needs TOKEN-based evidence
+// from it: harnessCumUsd, finalTokenUsd or guardCumUsd, and llmIn, never the minute floor.
+export function summarizeUsageEvidence(evidence) {
+  if (!evidence) return null;
+  const f = evidence.final ?? null;
+  return {
+    maxPrompt: evidence.maxPrompt,
+    generations: f ? f.generations : null,
+    events: evidence.turns,
+    budgetSeen: Boolean(evidence.budget),
+    foreignRecords: evidence.foreignCount,
+    harnessCumUsd: evidence.harnessCum ?? 0,
+    finalTokenUsd: f ? finalTokenUsd(f) : 0,
+    guardCumUsd: f ? (f.guardCumUsd ?? 0) : 0,
+    llmIn: f ? f.llmIn : 0,
+  };
 }
