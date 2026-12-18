@@ -14,9 +14,16 @@ from typing import Any
 import frappe
 from frappe.utils import get_datetime
 
-from ai_call_center import sessions, verification
+from ai_call_center import sessions
 from ai_call_center.boundary import AI_RECEPTIONIST
-from ai_call_center.tests.support import Principal, Residue, Response, http, unique
+from ai_call_center.tests.support import (
+	Principal,
+	Residue,
+	Response,
+	http,
+	shorten_verification_idle,
+	unique,
+)
 from ai_call_center.tests.test_boundary import BoundaryTestCase
 from ai_call_center.tests.test_sec02b_session import (
 	TRUSTED_ROLE,
@@ -105,15 +112,15 @@ class TestSessionVerificationState(SessionTestCase):
 		self.assertIsNone(data["verification_expires_at"])
 
 	def test_idle_verification_lapses_on_read(self) -> None:
+		quiet = shorten_verification_idle(self)
 		session_id, token = self.started()
 		now = sessions.utcnow()
-		idle = verification.budget().idle + timedelta(minutes=1)
 		self.set_session(
 			session_id,
 			state="verified",
 			verified_at=now - timedelta(minutes=5),
 			verification_expires_at=now + timedelta(minutes=10),
-			last_activity_at=now - idle,
+			last_activity_at=now - timedelta(minutes=quiet),
 		)
 		data = self.verification_state(self.runtime, header(token)).message["data"]
 		self.assertIs(data["verified"], False)
