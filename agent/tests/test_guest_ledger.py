@@ -178,9 +178,7 @@ def test_a_failed_insert_rolls_back_the_jti(tmp_path: Path) -> None:
         raise RuntimeError("injected crash")
 
     with pytest.raises(RuntimeError, match="injected crash"):
-        ledger.reserve(
-            claims, campaign=CAMPAIGN, max_concurrent=10, now=clock(), new_id=broken_id
-        )
+        ledger.reserve(claims, campaign=CAMPAIGN, max_concurrent=10, now=clock(), new_id=broken_id)
     conn = sqlite3.connect(ledger._path)
     try:
         assert conn.execute("SELECT COUNT(*) FROM admission_jti").fetchone()[0] == 0
@@ -450,9 +448,7 @@ def test_two_sessions_sum_into_one_settle(tmp_path: Path) -> None:
     assert usage is not None and usage.input_tokens == 3000
     assert ledger.settle(reservation.id, usage, now=clock.now + 10) is True
     cost = reservation_rows(ledger)[0]["actual_cost_micros"]
-    other = MeasuredUsage.from_fields(
-        {key: "999999" for key in summed}, model_sessions=1
-    )
+    other = MeasuredUsage.from_fields({key: "999999" for key in summed}, model_sessions=1)
     assert other is not None
     assert ledger.settle(reservation.id, other, now=clock.now + 9999) is True  # first wins
     assert reservation_rows(ledger)[0]["actual_cost_micros"] == cost

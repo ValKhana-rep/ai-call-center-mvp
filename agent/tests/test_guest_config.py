@@ -144,7 +144,5 @@ def test_a_bad_admission_key_names_the_variable_not_the_value(tmp_path: object, 
 
 def test_the_admission_key_must_differ_from_the_livekit_secret(tmp_path: object) -> None:
     with pytest.raises(ConfigError, match="must be its own key") as info:
-        load_guest_token_settings(
-            base_env(tmp_path, LIVEKIT_API_SECRET=ADMISSION_KEY_TEXT)
-        )
+        load_guest_token_settings(base_env(tmp_path, LIVEKIT_API_SECRET=ADMISSION_KEY_TEXT))
     assert ADMISSION_KEY_TEXT not in str(info.value)

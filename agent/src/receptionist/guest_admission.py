@@ -189,8 +189,10 @@ def verify_admission(token: str, key: bytes, *, now: float, campaign: str) -> Ad
     jti, run = claims["jti"], claims["run"]
     if not isinstance(jti, str) or _JTI.fullmatch(jti) is None:
         raise AdmissionInvalid("jti")
-    if not isinstance(run, str) or _RUN.fullmatch(run) is None or not run.startswith(
-        campaign + "-r"
+    if (
+        not isinstance(run, str)
+        or _RUN.fullmatch(run) is None
+        or not run.startswith(campaign + "-r")
     ):
         raise AdmissionInvalid("run")
 

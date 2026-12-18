@@ -34,12 +34,12 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol
 from aiohttp import web
 
 from receptionist.config import GuestTokenSettings, HandoffSettings
-from receptionist.guest_context import ContextStore, build_context_block
 from receptionist.guest_admission import (
     AdmissionInvalid,
     admission_key_bytes,
     verify_admission,
 )
+from receptionist.guest_context import ContextStore, build_context_block
 from receptionist.guest_contract import (
     ADMISSION_MAX,
     ADMISSION_MIN,
