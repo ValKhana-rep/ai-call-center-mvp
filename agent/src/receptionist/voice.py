@@ -25,8 +25,10 @@ from receptionist.config import (
     CONTEXT_TRIGGER_TOKENS,
     DEFAULT_GEMINI_API_VERSION,
     DEFAULT_GEMINI_LIVE_MODEL,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     AgentSettings,
     ConfigError,
+    SpendSettings,
     ThinkingLevel,
     VoiceInfo,
     VoiceSettings,
@@ -64,14 +66,17 @@ def _thinking_config(model: str, level: ThinkingLevel | None) -> Any:
 
 def _context_compression(trigger_tokens: int) -> genai_types.ContextWindowCompressionConfig:
     # Without compression the Live session ends at the provider's time limit; the sliding window
-    # keeps a call alive past it. The trigger is the context size, in tokens, that starts it.
+    # keeps a call alive past it. The trigger is the context size, in tokens, that starts it, and
+    # the window keeps half of it (S2-7 spend cap, spec 2.2).
     return genai_types.ContextWindowCompressionConfig(
-        sliding_window=genai_types.SlidingWindow(),
+        sliding_window=genai_types.SlidingWindow(target_tokens=trigger_tokens // 2),
         trigger_tokens=trigger_tokens,
     )
 
 
-def _realtime_model(voice: VoiceSettings) -> google.realtime.RealtimeModel:
+def _realtime_model(
+    voice: VoiceSettings, spend: SpendSettings | None = None
+) -> google.realtime.RealtimeModel:
     if voice.google_api_key is None or voice.model is None or voice.voice_name is None:
         raise ConfigError("missing required setting GOOGLE_API_KEY")
     return google.realtime.RealtimeModel(
@@ -91,18 +96,24 @@ def _realtime_model(voice: VoiceSettings) -> google.realtime.RealtimeModel:
             if voice.tool_behavior == "blocking"
             else genai_types.Behavior.NON_BLOCKING
         ),
-        context_window_compression=_context_compression(CONTEXT_TRIGGER_TOKENS),
+        # S2-7 spend cap (spec 2.2): compression at the trigger and the reply cap, from the
+        # worker's own CALL_* settings. Plugin names from livekit-plugins-google 1.8.12
+        # (realtime_api.py:265, :276).
+        context_window_compression=_context_compression(
+            spend.context_trigger_tokens if spend else CONTEXT_TRIGGER_TOKENS
+        ),
+        max_output_tokens=spend.max_output_tokens if spend else DEFAULT_MAX_OUTPUT_TOKENS,
     )
 
 
-def build_voice(settings: AgentSettings) -> VoiceStack:
+def build_voice(settings: AgentSettings, spend: SpendSettings | None = None) -> VoiceStack:
     voice = settings.voice
     info = voice_info(voice, settings.llm)
     if voice.provider == "gemini-live":
-        first = _realtime_model(voice)  # validates the key, model and voice; no network call
+        first = _realtime_model(voice, spend)  # validates the key, model and voice; no network call
 
         def new_realtime() -> Any:
-            return _realtime_model(voice)
+            return _realtime_model(voice, spend)
 
         return VoiceStack(
             info=info,

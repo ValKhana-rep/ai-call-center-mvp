@@ -531,3 +531,101 @@ def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | No
         ledger_path=ledger_path,
         livekit_url=livekit_url,
     )
+
+
+# Per-call spend guard (S2-7 Sol r12; spec section 2.1).
+# The ceiling comes from this worker's environment, never from dispatch metadata, and is
+# announced in the budget line the harness verifies. ``CALL_MODEL_CONTEXT_TOKENS`` has no
+# default: it must be the model's documented input window (gemini-3.8-live: 131,072, AI Studio
+# models page; cited in the harness campaigns.mjs).
+DEFAULT_CALL_SPEND_CEILING_USD = 1.54
+DEFAULT_CONTEXT_TRIGGER_TOKENS = 10000
+DEFAULT_CONTEXT_CAP_TOKENS = 16384
+DEFAULT_MAX_OUTPUT_TOKENS = 2048
+DEFAULT_MAX_MODEL_TURNS = 40
+DEFAULT_MAX_CALL_SECONDS = 630
+DEFAULT_USAGE_WATCHDOG_S = 10.0
+SPEND_GUARD_MODES = ("required", "off")
+
+
+@dataclass(frozen=True)
+class SpendSettings:
+    """The worker's own per-call cost guard, bounds-checked at startup (fail closed)."""
+
+    mode: str
+    ceiling_usd: float
+    context_trigger_tokens: int
+    context_cap_tokens: int
+    max_output_tokens: int
+    model_context_tokens: int | None
+    max_model_turns: int
+    max_call_seconds: int
+    usage_watchdog_s: float
+
+
+def _spend_int(env: Mapping[str, str], name: str, default: int | None, low: int, high: int) -> int:
+    raw = env.get(name, "").strip()
+    if not raw:
+        if default is None:
+            raise ConfigError(f"missing required setting {name}")
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer") from None
+    if not low <= value <= high:
+        raise ConfigError(f"{name} must be between {low} and {high}")
+    return value
+
+
+def load_spend_settings(
+    provider: str, env: Mapping[str, str] | None = None
+) -> SpendSettings | None:
+    """``CALL_SPEND_*`` and ``CALL_*`` limits for the Gemini Live provider.
+
+    Returns None for a provider that has no guard (``CALL_SPEND_GUARD=off`` is allowed only
+    there). Raises ConfigError, naming variables and never values, when any bound fails.
+    """
+    env = os.environ if env is None else env
+    mode = env.get("CALL_SPEND_GUARD", "").strip() or "required"
+    if mode not in SPEND_GUARD_MODES:
+        raise ConfigError("CALL_SPEND_GUARD must be required or off")
+    if mode == "off":
+        if provider == "gemini-live":
+            raise ConfigError("CALL_SPEND_GUARD=off is not allowed with gemini-live")
+        return None
+    if provider != "gemini-live":
+        return None
+    raw_ceiling = env.get("CALL_SPEND_CEILING_USD", "").strip()
+    try:
+        ceiling = float(raw_ceiling) if raw_ceiling else DEFAULT_CALL_SPEND_CEILING_USD
+    except ValueError:
+        raise ConfigError("CALL_SPEND_CEILING_USD must be a number") from None
+    if not 0 < ceiling <= DEFAULT_CALL_SPEND_CEILING_USD:
+        raise ConfigError("CALL_SPEND_CEILING_USD must be above 0 and at most 1.54")
+    trigger = _spend_int(
+        env, "CALL_CONTEXT_TRIGGER_TOKENS", DEFAULT_CONTEXT_TRIGGER_TOKENS, 1000, 16384
+    )
+    cap = _spend_int(env, "CALL_CONTEXT_CAP_TOKENS", DEFAULT_CONTEXT_CAP_TOKENS, trigger, 32768)
+    max_output = _spend_int(env, "CALL_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS, 256, 8192)
+    model_context = _spend_int(env, "CALL_MODEL_CONTEXT_TOKENS", None, cap + 1, 10_000_000)
+    turns = _spend_int(env, "CALL_MAX_MODEL_TURNS", DEFAULT_MAX_MODEL_TURNS, 1, 40)
+    seconds = _spend_int(env, "CALL_MAX_SECONDS", DEFAULT_MAX_CALL_SECONDS, 60, 630)
+    raw_watchdog = env.get("CALL_USAGE_WATCHDOG_S", "").strip()
+    try:
+        watchdog = float(raw_watchdog) if raw_watchdog else DEFAULT_USAGE_WATCHDOG_S
+    except ValueError:
+        raise ConfigError("CALL_USAGE_WATCHDOG_S must be a number") from None
+    if not 2 <= watchdog <= 30:
+        raise ConfigError("CALL_USAGE_WATCHDOG_S must be between 2 and 30")
+    return SpendSettings(
+        mode=mode,
+        ceiling_usd=ceiling,
+        context_trigger_tokens=trigger,
+        context_cap_tokens=cap,
+        max_output_tokens=max_output,
+        model_context_tokens=model_context,
+        max_model_turns=turns,
+        max_call_seconds=seconds,
+        usage_watchdog_s=watchdog,
+    )
