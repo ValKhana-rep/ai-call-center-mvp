@@ -12,6 +12,7 @@
 // - a CRM Lead or an Email Queue row is expected (O2, no e-mail), or a call log's receiver or Contact link
 //   does not follow the staff join and the verification fixture;
 // - a scenario names a claim rule that is not defined.
+// - the never-connected records are not all zero, or its vectors do not end through never-connected rows.
 //
 // Usage: node docs/receptionist/contracts/tools/check-expected-records.mjs
 // Node 20+ only, no dependencies. A reference check of the contract, not product code: S2-8 loads the same
@@ -121,6 +122,34 @@ for (const sc of doc.scenarios) {
   }
   if (sc.records["TP Call Log"].ticket_links !== t.count) fail(where, "TP Call Log links the call's ticket");
   if (sc.fixture.request_kind === "room_stay" && sc.records.Appointment.new !== 0) fail(where, "a room stay creates no Appointment (C2)");
+}
+
+// Never-connected calls (call-state rows T02-T05): no call log, no transcript, no ticket or notification.
+const nc = doc.never_connected;
+if (!nc) fail("never_connected", "section missing");
+else {
+  for (const t of doc.record_types) if (!(t in nc.records)) fail("never_connected", `record type ${t} missing`);
+  for (const t of doc.record_types) {
+    if (t === "AI Session") continue;
+    const r = nc.records[t] || {};
+    if (Object.values(r).some((n) => typeof n === "number" && n !== 0)) fail("never_connected", `${t} must be 0`);
+  }
+  const reasons = new Set();
+  for (const id of nc.call_vectors) {
+    const v = vectors.get(id);
+    if (!v) { fail("never_connected", `call vector ${id} not in call-state.vectors.json`); continue; }
+    const last = v.steps.filter((st) => rows.get(st.expect?.rule)?.to === "ended").pop();
+    const row = last && rows.get(last.expect.rule);
+    if (!row || !row.never_connected) fail("never_connected", `vector ${id} does not end through a never-connected row`);
+    else reasons.add(row.end_reason);
+    if (v.steps.some((st) => st.expect?.rule === "T01")) fail("never_connected", `vector ${id} connects`);
+  }
+  for (const r of nc.end_reasons) if (!reasons.has(r)) fail("never_connected", `end reason ${r} has no vector`);
+  for (const row of cs.transitions.filter((r) => r.never_connected)) {
+    if (!nc.end_reasons.includes(row.end_reason)) fail("never_connected", `row ${row.id} end reason ${row.end_reason} not listed`);
+    const audit = row.audit.filter((e) => recorded.has(e));
+    for (const e of audit) if (!(e in nc.lifecycle_events.session_started)) fail("never_connected", `row ${row.id} records ${e}, not in the matrix`);
+  }
 }
 
 const ids = doc.scenarios.map((s) => s.id).join(",");

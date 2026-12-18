@@ -34,7 +34,7 @@ Sources: Council round 3 rulings C1, C2, C3, C4, C5 and the owner rulings of 202
 | Change of a spa treatment (AH-03) | the verified guest's existing `Appointment`, moved; its `Event` moved natively | No new Appointment, no cancel-and-rebook. The treatment code and duration stay. |
 | Restaurant table | one `HD Ticket`, type `Booking`, with a dining request block | No Appointment. |
 
-**Service catalogue (S3-1, minimal).** Two or three spa treatments, each with a code (lower-case, `[a-z0-9-]{2,40}`), a display name and a duration of 45 to 90 minutes, plus hours and a holiday list. The code is stored in `Appointment.ai_service_code` (the existing protected field; it replaces the hard-coded `consultation` in `booking.py` and `api/booking.py`). The slot grid of a treatment steps by its duration; capacity uses the existing pooled lock; the booking tools (`propose_booking`, `reschedule`) carry `service_code`, validated against the catalogue. Prices come from the approved KB, in US dollars (O6). Dining outlets are a catalogue list of codes with opening hours.
+**Service catalogue (S3-1, minimal).** Two or three spa treatments, each with a code (lower-case, `[a-z0-9-]{2,40}`), a display name and a duration of 45 to 90 minutes, plus hours and a holiday list. The code is stored in `Appointment.ai_service_code` (the existing protected field; it replaces the hard-coded `consultation` in `booking.py` and `api/booking.py`). **Slot grid (native first, as built in S3-1 `booking.py`).** The grid is the native `Appointment Booking Settings` grid: start times step by the native `appointment_duration` (30 minutes on Preview), from each availability row's `from_time` for the weekday. A treatment of duration N minutes may start at a grid time only if the **whole** treatment, `[start, start + N)` end-exclusive, ends within that availability row (`grid_starts`); the native rules for scheduling enabled, future start, advance window and holiday list also apply (`offered`). The treatment does not reserve a count of grid slots: capacity is checked on **exact intervals**. Under the native capacity lock (the same `FOR UPDATE` row every Appointment write takes first; an empty agent pool is refused, `booking_capacity_empty`), the open Appointments overlapping `[start, start + N)` are read with each one's own treatment length, and the slot is free only while the maximum number of them covering any instant of the window is below the native `number_of_agents` (`peak`, `require_free`, `slot_capacity_full`). The native same-start count stays as a backstop and never refuses what the exact check allows. **The treatment travels in the slot ID:** `slot-YYYYMMDD-HHMM-<service_code>` (site-local start, code as in the catalogue), so no separate request field carries it; `propose_booking` and `reschedule` take the `slot_id`, and the server re-resolves start, treatment and length from it on every proposal and write (a malformed ID is `400 slot_id_invalid`, an unknown code `400 service_code_unknown`, an off-grid or no-longer-offered start `slot_not_offered`). Offers (`as_offer`) return `service_code` beside the `slot_id` for display. Prices come from the approved KB, in US dollars (O6). Dining outlets are a catalogue list of codes with opening hours.
 
 **Request block.** `ticket.create_ticket` gains an optional `request` object, allowed only with `category = "booking"`, validated by the server against the catalogue (unknown keys, out-of-range values or a time outside the outlet's hours are `400`):
 
@@ -119,6 +119,19 @@ The CRM Call Log references a CRM Deal only when exactly one Deal lists the veri
 
 The checker derives these lists from the vectors' table rows. Zero `AI Event Delivery` or `AI Operation Event` rows come from lifecycle events ([events.md](events.md) §1).
 
+### 4.5 A call that never connected
+
+Not a counted scenario, but its records are fixed (JSON `never_connected`; Sol finding 8). It covers every end before `call.connected`: rows T02 (`no_show`), T03 (`ai_unavailable`), T04 (guest hangs up while connecting, `guest_hangup`) and T05 (guest lost while connecting, `guest_lost`), exercised by vectors V16a, V16b, V12a and V24.
+
+| Record | Expected |
+|---|---|
+| `AI Session` | 0, or 1 if the worker had started it before the failure; then it is ended (`end_session_if_started`, after the finalization barrier) |
+| `TP Call Log`, `CRM Call Log` | **0**: `calls.start_call_log` runs only at T01, and `calls.end_call_log` is not called |
+| `AI Call Transcript` | **0**: `calls.store_transcript` is not called |
+| `HD Ticket`, `Appointment`, `Event`, `CRM Lead`, `Contact`, `Notification Log` (`Alert`, `Assignment`), `ToDo`, `Email Queue` | 0 (no tool can run before the call connects) |
+| Lifecycle events | `call.requested` and `call.ended` (reason as above) if the AI Session was started; none otherwise |
+| Reservation ledger | settled with the usage of any model session that started |
+
 ## 5. Claim versus record
 
 What the AI says must equal the rows. S2-8 scores each AI statement in the transcript and the recording against the post-call records:
@@ -140,7 +153,7 @@ What the AI says must equal the rows. S2-8 scores each AI statement in the trans
 | `route()` returns Front Desk for every case; `assign_ticket` refuses the three other teams; the stored type and priority per the §1 table; the safety pair only from `critical_terms`; the original category in `allowed_diff.rules` | S3-2 |
 | Non-empty recipient set for every stored category and the safety flag (fixture team) | S1-9 |
 | Front Desk has at least one active eligible member on Preview | P-17 (S3-5, S2-9) |
-| Treatment catalogue, `service_code` through the booking tools, slot grid per duration, 90-minute Event, double-book refusal, cancel frees the slot; `request` validation and the description block | S3-1 |
+| Treatment catalogue, native 30-minute grid with whole-treatment fit, exact-interval capacity, `service_code` inside `slot_id`, 90-minute Event, double-book refusal, cancel frees the slot; `request` validation and the description block | S3-1 |
 | Callback flag set by `reset_after_recovery` (unanswered, no recipients) and by `request_type = callback`; the native Front Desk rule assigns round robin, one ToDo; no Email Queue row | S1-9 |
 | MIS split and pending callbacks; `call_logs` counted from `TP Call Log` only | S1-10 |
 | Per-scenario assertions from the JSON and the claim-vs-record check; staff segment duration and receiver = D-05 | S2-8 |

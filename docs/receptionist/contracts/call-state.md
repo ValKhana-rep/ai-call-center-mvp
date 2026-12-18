@@ -3,7 +3,7 @@
 The voice worker's resident supervisor (B′, SYNTHESIS §3) owns one state machine per call. It is the only writer of call state. Frappe, the Desk panel, the Wren call panel and the harness read the state from room metadata ([room-metadata.md](room-metadata.md)) and never compute it.
 
 - **Machine-readable source:** [call-state.vectors.json](call-state.vectors.json) holds the state list, the production settings, the full transition table and the fake-clock vectors. The table below is generated from it; if the two ever differ, the JSON wins.
-- **Reference check:** `node docs/receptionist/contracts/tools/check-call-state.mjs` replays every vector against the table, fails on any unlisted timer, unmatched row or wrong effect, and fails if a row, a hang-up of either role in any state, or a required race has no vector. S1-4 ports the same table to Python and runs the same JSON vectors in CI.
+- **Reference check:** `node docs/receptionist/contracts/tools/check-call-state.mjs` replays every vector against the table, fails on any unlisted timer, unmatched row or wrong effect, and fails if a row, a hang-up of either role in any state, or a required race has no vector. It also checks three static rules: staff publishing is granted only into a staff floor and never in `staff_hold`; an end from `connecting` writes no call log and no transcript; every other end confirms its final writes before `end_session` (§4 "Finalization"). S1-4 ports the same table to Python and runs the same JSON vectors in CI.
 - **Sources:** SEAT-OPUS §2.2 (table), SYNTHESIS §3 (timers, B′), R2-SYNTHESIS §1 items 1, 4, 5, 14, 15 and §6, Sol's round-1 race list, W0-SPIKE §1 as corrected in the PR #85 review.
 
 ## 1. States
@@ -14,12 +14,12 @@ The voice worker's resident supervisor (B′, SYNTHESIS §3) owns one state mach
 | `ai_active` | The AI receptionist talks with the guest. | `ai` | `live` | the AI |
 | `escalation_requested` | A live (`warm_transfer`) escalation committed with at least one eligible recipient; the AI plays the pre-rendered transition line (bounded). | `ai` | `live` | transition line |
 | `initial_hold` | Guest on hold waiting for any team member to claim the call. The model session is held (silent and deaf, `ConversationHold`). | `none` | `held` | client hold music, reassurance every 30 s |
-| `staff_admitting` | One staff member claimed the call and is being admitted (grant validated, staff connected, completion pending). | `none`, then `staff` once the AI is verified silent | `held` | hold music until the staff speaks |
+| `staff_admitting` | One staff member claimed the call and is being admitted (grant validated, staff connected with publishing disabled, completion pending). | `none`, then `staff` once the AI is verified silent and the worker has granted the staff microphone (T40) | `held` | hold music until the staff speaks |
 | `transferred` | `handoff.complete` committed. The model session is closed (no AI audio, no Gemini spend). | `staff` | `off` | the staff member |
 | `staff_hold` | Staff put the guest on hold. Staff publishing is revoked server-side. | `none` | `off` | client hold music |
 | `ai_recovery` | The AI takes the call back without a staff request (unanswered, staff left, hold limit). | `none`, then `ai` | `held` (pre-transfer) or `starting` (post-transfer) | short silence, then the AI |
 | `returned_to_ai` | Same mechanics as `ai_recovery`, started by the staff **Return to AI** action. | `none`, then `ai` | `starting` | short silence, then the AI |
-| `ended` | Terminal. Final logs written; the room is deleted after `end_flush_ms`. | `none` | `off` | "Call ended" |
+| `ended` | Terminal. Final logs written (none for a call that never connected); the room is deleted after `end_flush_ms`. | `none` | `off` | "Call ended" |
 
 **Mapping to the packet names.** The packet lists `staff_invited` and `initial_hold` as two states. Both start at `escalation_requested` and their timers overlap (SYNTHESIS §3), so this contract has one waiting state, `initial_hold`, with the invite attempt (`1` or `2`) in room metadata. "Staff invited" survives as the lifecycle event `staff.invited`. The packet's "admission (`ConversationHold`)" phase is the named state `staff_admitting`. `connecting` is added because the supervisor exists before the guest joins.
 
@@ -62,11 +62,11 @@ Every input is one event. The supervisor processes inputs one at a time (a singl
 | `staff.token_request` | `POST /handoff/room-token` reached the worker | `identity` (from `handoff.validate`) |
 | `staff.claimed` | a staff participant with an admitted identity connected to the room | `sid`, `identity` |
 | `staff.released` | the staff member's page called `handoff.release` or left before completion | - |
-| `floor.verified` | the previous floor holder is confirmed silent (§5) | `party` (`ai` or `staff`) |
+| `floor.verified` | the previous floor holder is confirmed silent ([floor-control.md](floor-control.md) §3) | `party` (`ai` or `staff`), `check` (the stamp of the silence check it answers; a result for a cancelled or replaced check is stale, row G10) |
 | `admission.completed` / `admission.refused` | `handoff.complete` committed / the existing completion cycles gave up (`MAX_COMPLETION_CYCLES`) | - |
 | `staff.disconnected` / `guest.disconnected` | LiveKit `ParticipantDisconnected` | `sid`, `reason`: `client_initiated`, `connection_timeout`, `signal_close`, `duplicate_identity`, `unknown` |
 | `staff.reconnected` / `guest.reconnected` | the same identity is present again | `sid`, `identity` |
-| `cap.hold`, `cap.resume`, `cap.return_to_ai`, `cap.hang_up` | a verified hold capability ([hold-capability.md](hold-capability.md)) | `epoch` (the epoch the staff panel acted on) |
+| `cap.hold`, `cap.resume`, `cap.return_to_ai`, `cap.hang_up` | a verified hold capability ([hold-capability.md](hold-capability.md)) | `epoch` (the epoch the staff panel acted on) and the verified claims (`sub`, `identity`, `claim_gen`, `iat`, `jti`); the supervisor rechecks them when it consumes the input (row G09, [hold-capability.md](hold-capability.md) §4) |
 | `recovery.ready` / `recovery.failed` | the recovery session started (or the held session was released) / failed to start | - |
 | `job.request` | LiveKit offered another job for this room | - |
 
@@ -76,7 +76,7 @@ Every input is one event. The supervisor processes inputs one at a time (a singl
 
 ## 4. Effects vocabulary
 
-Effects run in the listed order. An effect that calls Frappe never blocks the state change: the state is already written and the call is retried with the same idempotency key (S1-7, S1-9). Effects that touch the floor are awaited before the floor is granted to anyone (§5).
+Effects run in the listed order. An effect that calls Frappe never blocks the state change: the state is already written and the call is retried with the same idempotency key (S1-7, S1-9). Effects that touch the floor are awaited before the floor is granted to anyone (§5). The one exception to "never blocks" is `worker.await_finalization` in an `ended` row ("Finalization" below).
 
 | Effect | Meaning |
 |---|---|
@@ -88,25 +88,33 @@ Effects run in the listed order. An effect that calls Frappe never blocks the st
 | `ai.interrupt_if_live` | interrupt AI speech while the guest is away; `user_away_timeout` is suppressed during holds and graces |
 | `ai.tool_refuse:escalation_cap` | the escalation tool returns a fixed refusal to the model before calling Frappe; the model offers a ticket or callback |
 | `lk.revoke_publish:staff` | `RoomService.update_participant(UpdateParticipantRequest(room=<room>, identity=<staff identity>, permission=ParticipantPermission(can_publish=False, can_subscribe=True, can_publish_sources=[], can_publish_data=False)))`; the enforcing step ([floor-control.md](floor-control.md) §2, full-object rule) |
-| `lk.restore_publish:staff:microphone` | `RoomService.update_participant(UpdateParticipantRequest(room=<room>, identity=<staff identity>, permission=ParticipantPermission(can_publish=True, can_subscribe=True, can_publish_sources=[TrackSource.MICROPHONE], can_publish_data=False)))` ([floor-control.md](floor-control.md) §2) |
+| `lk.grant_publish:staff:microphone` | `RoomService.update_participant(UpdateParticipantRequest(room=<room>, identity=<staff identity>, permission=ParticipantPermission(can_publish=True, can_subscribe=True, can_publish_sources=[TrackSource.MICROPHONE], can_publish_data=False)))` ([floor-control.md](floor-control.md) §2). **The only way staff ever get to publish**: staff tokens carry no publish right ([tokens.md](tokens.md) §3). Used in exactly three rows: T40 (after the AI is verified silent), T56 (a rejoin in `transferred`, where no model session exists) and T70 (Resume). Never in a row that leaves the call in `staff_hold`. The floor is published as `staff` only after the call returns; a failed grant after its retries is fed back as `staff.released` (T44) in `staff_admitting`, and as `staff.disconnected` with reason `client_initiated` (T54) in `transferred`. |
 | `lk.remove_participant:staff` | `remove_participant` with `revoke_token_ts` set to now ([tokens.md](tokens.md) §5) |
-| `lk.mint_staff_token`, `lk.mint_staff_rejoin_token` | worker mints the staff room token ([tokens.md](tokens.md) §3) |
+| `lk.mint_staff_token:no_publish`, `lk.mint_staff_rejoin_token:no_publish` | worker mints the staff room token with publishing **disabled** (`can_publish=false`, no publish sources; [tokens.md](tokens.md) §3) |
 | `lk.delete_room` | `delete_room`; ends every participant connection |
-| `floor.verify_silent:<party>` | start the silence check of [floor-control.md](floor-control.md) §3; its result is the `floor.verified` input or the `timer.floor_verify` timeout |
+| `floor.verify_silent:<party>` | start the silence check of [floor-control.md](floor-control.md) §3 and stamp it with a new check number; its result is the `floor.verified` input carrying that stamp, or the `timer.floor_verify` timeout. Starting a new check or cancelling the `floor_verify` timer (T40, T43-T45, T60, T61, T70, T79) invalidates the previous stamp: a later result for it is ignored (G10) |
 | `worker.refuse_admissions` | from now on `POST /handoff/room-token` is refused (`admission_closed`) for this call |
 | `worker.refuse_completion` | a completion is not attested while the floor is not the staff member's |
 | `worker.reply:<status>` | reply to the capability or token request that caused the row |
 | `job.reject_terminate` | `on_request` → `reject(terminate=True)` |
-| `job.shutdown` | `ctx.shutdown()` after the room is deleted |
+| `job.shutdown` | `ctx.shutdown()` after the room is deleted **and** the finalization of the `ended` row has finished (`end_session` included); the job stays connected to nothing until then |
 | `frappe.call_log_start`, `frappe.call_log_end` | [call-logs.md](call-logs.md) |
 | `frappe.call_live_set`, `frappe.call_live_clear` | `acc_call_live` ([notifications.md](notifications.md) §6) |
 | `frappe.renotify`, `frappe.mark_unanswered`, `frappe.mark_unanswered_if_pending` | [notifications.md](notifications.md) |
 | `frappe.reset_after_recovery:<reason>` | `handoff.reset_after_recovery` ([desk-methods.md](desk-methods.md) §4): revokes pending grants, releases the claim and resets `ai_handoff_status`; for `unanswered` and `no_recipients` it flags a Front Desk callback instead (Council C4, [expected-records.md](expected-records.md) §3) |
 | `frappe.handoff_validate` | `handoff.validate` (existing) |
 | `frappe.store_transcript`, `frappe.end_session` | [transcripts.md](transcripts.md); `session.end_session` (existing) |
+| `frappe.end_session_if_started` | never-connected end only: `session.end_session` if the call's AI Session was started, else nothing |
+| `worker.await_finalization` | wait until every Frappe write of the call that needs the bound AI Session is confirmed or has exhausted its retries ("Finalization" below) |
 | `ledger.settle` | settle the call's reservation with the **one usage aggregate** of the call: the sum of the finalized usage of every model session it started (A-2, [call-token-api.md](call-token-api.md) §6) |
 
-**`ended` entry order** (every row into `ended`): cancel all timers; refuse admissions; close the model session; remove the staff participant (with `revoke_token_ts`); mark the notification unanswered when an escalation was pending and nobody completed admission; clear `acc_call_live`; final TP and CRM call log update; store the transcript; `end_session`; write the final metadata (state `ended`, end reason); settle the ledger; after `end_flush_ms`, `delete_room` and `ctx.shutdown()`. Each lifecycle event in the row's audit list is recorded ([events.md](events.md)).
+**`ended` entry order** (every row into `ended`): cancel all timers; write the final metadata (state `ended`, end reason) as part of the transition, so clients see the end at once; refuse admissions; close the model session; remove the staff participant (with `revoke_token_ts`); mark the notification unanswered when an escalation was pending and nobody completed admission; clear `acc_call_live`; final TP and CRM call log update; store the transcript; settle the ledger; record the row's lifecycle events ([events.md](events.md)); **finalization barrier**; `end_session` last. After `end_flush_ms`, `delete_room`; `ctx.shutdown()` once `end_session` has run.
+
+**Finalization (Sol finding 5).** Every runtime method that writes the call's records (`calls.end_call_log`, `calls.store_transcript`, `calls.record_call_event`, `call_notify.mark_unanswered`, `calls.set_call_live`) is bound to the call's AI Session, and an ended session's credential is refused (docs/12 §1.5, `ai_session_ended`). So `end_session` must not run while any of them can still be retried. `worker.await_finalization` waits until each such write of the call (the final call-log end, the transcript, `call.ended` and any earlier lifecycle event still queued, the unanswered mark and the `acc_call_live` clear) is **confirmed**, or has **exhausted** its retries; the retry window for all of them is the existing one of [events.md](events.md) §3: at most 10 minutes after the end instant. A write that exhausts its window is logged as lost (names only). Only then does `frappe.end_session` run (with its own retries inside the same window). The AI Session's idle limit (15 min) and absolute limit (60 min) are not reached by a 15-minute call plus the 10-minute window; if the worker dies inside the barrier, the server-side expiry closes the session, as for any runtime that never calls back (docs/12 §1.5).
+
+*Why ordering and not a post-close grant.* A narrowly scoped "finalize after close" permission would be a new session mode in the boundary (a credential that is refused for every method but four, for ten minutes), with its own tests and a new way for an ended session to write. Ordering needs no boundary change: the methods already accept the open session, and keeping it open up to 10 minutes longer opens nothing, because the worker refuses admissions and capabilities from the moment the row runs (`worker.refuse_admissions`, E02, E03) and `handoff.validate` is only called by the worker.
+
+**Never connected (Sol finding 8).** Rows T02, T03, T04 and T05 end a call that never reached `call.connected` (`never_connected: true` in the JSON). There is no call-log row to end (`calls.start_call_log` runs only at T01) and no transcript (nothing was said), so these rows run no `frappe.call_log_end`, `frappe.store_transcript`, `frappe.mark_unanswered_if_pending` or `frappe.call_live_clear` (no escalation is possible before T01). They settle the ledger and close the AI Session only if one was started (`frappe.end_session_if_started`, after the same barrier for `call.ended`). Expected records: [expected-records.md](expected-records.md) §4.5.
 
 ## 5. Invariants
 
@@ -118,40 +126,47 @@ Effects run in the listed order. An effect that calls Frappe never blocks the st
 6. **Monotonic epoch.** Every change of the published metadata increments `epoch` by exactly 1; nothing else does ([room-metadata.md](room-metadata.md) §3). Vector V19 pins the numbers.
 7. **Single dispatch.** Any further job request for a room that already has a supervisor, or whose call has ended, is rejected with `terminate=True` (V14).
 8. **Mint-time pinning.** The model's input is always the guest identity recorded at mint time; staff are never pinned (`pin_caller` is removed, S1-4).
+9. **No staff publish before the grant.** Staff join with publishing disabled (admission and rejoin tokens, [tokens.md](tokens.md) §3). Publishing is granted only by `lk.grant_publish:staff:microphone`, server-side, after the AI is verified silent (T40), on a rejoin in `transferred` (T56) or on Resume (T70); never while the call is in `staff_hold`.
+10. **Stamped silence checks.** A `floor.verified` result counts only for the check it answers; once that check is cancelled or replaced it is ignored (G10). Resume (T70) cancels a pending hold check and its timer, so no `floor_verify` timer outlives the hold.
+11. **Capabilities are rechecked at consume time.** A queued `cap.*` input is refused (G09) if, when the supervisor takes it, its claims no longer match the current admission, the staff connection or the revocation instant, before the epoch check (G01).
 
 ## 6. Transition table
 
 Rows are tried in order; the first row whose state, event and guard match wins. "any but ended" rows (G, C, Z) apply to every state except `ended`. A target field `(same)` means unchanged.
 
-**Guards:** `cap_epoch_stale` (capability epoch ≠ current epoch); `sid_stale` (connection is not the current one of that identity); `duplicate_identity`, `client_initiated`, `transient` (disconnect reason, §3); `live_with_recipients`, `live_no_recipients`, `at_cap`, `not_live` (escalation request vs `max_escalations`); `verify_ai`, `verify_staff_post`, `verify_staff_pre`, `verify_staff_hold`, `verify_done`, `verify_pending` (which silence check is open); `floor_staff`, `floor_not_staff`; `hold_window_ok`, `hold_window_exhausted` (remaining window, §2); `retry_left`, `no_retry_left` (recovery attempts); `rejoin_allowed` (same staff identity, absent, staff grace running, fewer than 2 rejoins).
+**Guards:** `cap_claims_stale` (the consume-time recheck of [hold-capability.md](hold-capability.md) §4 failed: admission, connection, revocation or replay); `verify_stale` (no silence check is open, or the result's `check` stamp is not the open check's); `cap_epoch_stale` (capability epoch ≠ current epoch); `sid_stale` (connection is not the current one of that identity); `duplicate_identity`, `client_initiated`, `transient` (disconnect reason, §3); `live_with_recipients`, `live_no_recipients`, `at_cap`, `not_live` (escalation request vs `max_escalations`); `verify_ai`, `verify_staff_post`, `verify_staff_pre`, `verify_staff_hold`, `verify_done`, `verify_pending` (which silence check is open); `floor_staff`, `floor_not_staff`; `hold_window_ok`, `hold_window_exhausted` (remaining window, §2); `retry_left`, `no_retry_left` (recovery attempts); `rejoin_allowed` (same staff identity, absent, staff grace running, fewer than 2 rejoins).
 
 <!-- generated from call-state.vectors.json -->
 | ID | From | Event | Guard | To | Floor | Timers (start / cancel) | Effects (in order) | Audit names |
 |---|---|---|---|---|---|---|---|---|
+| G09 | any but ended | `cap` | cap_claims_stale | (same) | (same) |  | `worker.reply:403 capability_mismatch` | `capability.refused` |
 | G01 | any but ended | `cap` | cap_epoch_stale | (same) | (same) |  | `worker.reply:409 stale_epoch` | `capability.refused` |
 | G02 | any but ended | `guest.disconnected` | sid_stale | (same) | (same) |  |  | `late_event.ignored` |
 | G03 | any but ended | `staff.disconnected` | sid_stale | (same) | (same) |  |  | `late_event.ignored` |
 | G04 | any but ended | `staff.disconnected` | duplicate_identity | (same) | (same) |  |  | `late_event.ignored` |
+| G10 | any but ended | `floor.verified` | verify_stale | (same) | (same) |  |  | `late_event.ignored` |
 | G05 | any but ended | `job.request` |  | (same) | (same) |  | `job.reject_terminate` | `dispatch.duplicate_rejected` |
-| G06 | any but ended | `timer.floor_verify` |  | ended (floor_unverifiable, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `frappe.end_session`, `ledger.settle` | `call.ended` |
-| A01 | escalation_requested, initial_hold | `staff.token_request` |  | (same) | (same) |  | `frappe.handoff_validate`, `lk.mint_staff_token` | `admission.token_issued` |
-| A02 | transferred, staff_hold | `staff.token_request` | rejoin_allowed | (same) | (same) |  | `lk.mint_staff_rejoin_token` | `admission.rejoin_token_issued` |
+| G06 | any but ended | `timer.floor_verify` |  | ended (floor_unverifiable, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `call.ended` |
+| A01 | escalation_requested, initial_hold | `staff.token_request` |  | (same) | (same) |  | `frappe.handoff_validate`, `lk.mint_staff_token:no_publish` | `admission.token_issued` |
+| A02 | transferred, staff_hold | `staff.token_request` | rejoin_allowed | (same) | (same) |  | `lk.mint_staff_rejoin_token:no_publish` | `admission.rejoin_token_issued` |
 | G07 | any but ended | `staff.token_request` |  | (same) | (same) |  | `worker.reply:refused admission_closed` | `admission.refused` |
 | T01 | connecting | `call.connected` |  | ai_active | ai | max_call / connect_timeout | `frappe.call_log_start` | `call.connected` |
-| T02 | connecting | `timer.connect_timeout` |  | ended (no_show, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `frappe.end_session`, `ledger.settle` | `call.ended` |
-| T03 | connecting | `session.failed` |  | ended (ai_unavailable, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `frappe.end_session`, `ledger.settle` | `call.ended` |
+| T02 | connecting | `timer.connect_timeout` |  | ended (no_show, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session_if_started` | `call.ended` |
+| T03 | connecting | `session.failed` |  | ended (ai_unavailable, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session_if_started` | `call.ended` |
+| T04 | connecting | `guest.disconnected` | client_initiated | ended (guest_hangup, by guest) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session_if_started` | `call.ended` |
+| T05 | connecting | `timer.guest_grace` |  | ended (guest_lost, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session_if_started` | `call.ended` |
 | T10 | ai_active | `ai.escalate` | live_with_recipients | escalation_requested | ai | transition_line, invite_renotify, initial_hold_max / - | `frappe.call_live_set`, `ai.say:transition` | `escalation.requested`, `staff.invited` |
 | T11 | ai_active | `ai.escalate` | live_no_recipients | ai_active | ai |  | `frappe.reset_after_recovery:no_recipients`, `ai.say:no_recipients` | `escalation.requested`, `escalation.unanswered`, `ai.recovered` |
 | T12 | ai_active | `ai.escalate` | at_cap | ai_active | ai |  | `ai.tool_refuse:escalation_cap` | `escalation.capped` |
 | T13 | ai_active | `ai.escalate` | not_live | ai_active | ai |  |  |  |
 | T20 | escalation_requested | `timer.transition_line` |  | initial_hold | none |  | `ai.hold` | `hold.started` |
 | T21 | escalation_requested | `ai.line_done` |  | initial_hold | none | - / transition_line | `ai.hold` | `hold.started` |
-| T22 | escalation_requested | `staff.claimed` |  | staff_admitting | none | floor_verify / transition_line | `ai.say_cut`, `ai.hold`, `floor.verify_silent:ai` | `hold.started`, `admission.started` |
+| T22 | escalation_requested | `staff.claimed` |  | staff_admitting | none | floor_verify / transition_line | `lk.revoke_publish:staff`, `ai.say_cut`, `ai.hold`, `floor.verify_silent:ai` | `hold.started`, `admission.started` |
 | T30 | initial_hold | `timer.invite_renotify` |  | initial_hold | none |  | `frappe.renotify` | `staff.invited` |
 | T31 | initial_hold | `timer.initial_hold_max` |  | ai_recovery (unanswered, pre) | none | - / invite_renotify | `worker.refuse_admissions`, `frappe.reset_after_recovery:unanswered`, `frappe.mark_unanswered`, `ai.release_hold` | `escalation.unanswered` |
-| T32 | initial_hold | `staff.claimed` |  | staff_admitting | none | floor_verify / - | `floor.verify_silent:ai` | `admission.started` |
+| T32 | initial_hold | `staff.claimed` |  | staff_admitting | none | floor_verify / - | `lk.revoke_publish:staff`, `floor.verify_silent:ai` | `admission.started` |
 | T33 | initial_hold | `staff.released` |  | (same) | (same) |  |  | `admission.released` |
-| T40 | staff_admitting | `floor.verified` | verify_ai | (same) | staff | - / floor_verify |  | `floor.granted` |
+| T40 | staff_admitting | `floor.verified` | verify_ai | (same) | staff | - / floor_verify | `lk.grant_publish:staff:microphone` | `floor.granted` |
 | T41 | staff_admitting | `admission.completed` | floor_staff | transferred | staff | - / invite_renotify, initial_hold_max | `ai.session_close` | `hold.ended`, `staff.joined` |
 | T42 | staff_admitting | `admission.completed` | floor_not_staff | (same) | (same) |  | `worker.refuse_completion` | `admission.refused` |
 | T43 | staff_admitting | `admission.refused` |  | initial_hold | none | - / floor_verify | `lk.remove_participant:staff` | `admission.refused` |
@@ -162,14 +177,14 @@ Rows are tried in order; the first row whose state, event and guard match wins. 
 | T50 | transferred | `cap.hold` | hold_window_ok | staff_hold | none | staff_hold_soft, staff_hold_hard, floor_verify / - | `lk.revoke_publish:staff`, `floor.verify_silent:staff`, `worker.reply:200` | `hold.started` |
 | T51 | transferred | `cap.hold` | hold_window_exhausted | (same) | (same) |  | `worker.reply:409 hold_window_exhausted` | `capability.refused` |
 | T52 | transferred | `cap.return_to_ai` |  | returned_to_ai (staff_return, post) | none | floor_verify / staff_grace | `worker.reply:200`, `worker.refuse_admissions`, `lk.revoke_publish:staff`, `lk.remove_participant:staff`, `frappe.reset_after_recovery:returned_to_ai`, `floor.verify_silent:staff` | `returned_to_ai` |
-| T53 | transferred | `cap.hang_up` |  | ended (staff_hangup, by staff) | none | end_flush / * | `worker.reply:200`, `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `frappe.end_session`, `ledger.settle` | `call.ended` |
+| T53 | transferred | `cap.hang_up` |  | ended (staff_hangup, by staff) | none | end_flush / * | `worker.reply:200`, `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `call.ended` |
 | T54 | transferred | `staff.disconnected` | client_initiated | ai_recovery (staff_left, post) | none | floor_verify / staff_grace | `worker.refuse_admissions`, `lk.remove_participant:staff`, `frappe.reset_after_recovery:staff_left`, `floor.verify_silent:staff` | `staff.left` |
 | T55 | transferred | `staff.disconnected` | transient | (same) | staff | staff_grace / - |  | `staff.reconnecting` |
-| T56 | transferred | `staff.reconnected` |  | (same) | staff | - / staff_grace |  | `staff.reconnected` |
+| T56 | transferred | `staff.reconnected` |  | (same) | staff | - / staff_grace | `lk.grant_publish:staff:microphone` | `staff.reconnected` |
 | T57 | transferred | `timer.staff_grace` |  | ai_recovery (staff_left, post) | none | floor_verify / - | `worker.refuse_admissions`, `lk.remove_participant:staff`, `frappe.reset_after_recovery:staff_left`, `floor.verify_silent:staff` | `staff.left` |
-| T70 | staff_hold | `cap.resume` |  | transferred | staff | - / staff_hold_soft, staff_hold_hard | `lk.restore_publish:staff:microphone`, `worker.reply:200` | `hold.ended` |
+| T70 | staff_hold | `cap.resume` |  | transferred | staff | - / staff_hold_soft, staff_hold_hard, floor_verify | `lk.grant_publish:staff:microphone`, `worker.reply:200` | `hold.ended` |
 | T71 | staff_hold | `cap.return_to_ai` |  | returned_to_ai (staff_return, post) | none | floor_verify / staff_hold_soft, staff_hold_hard, staff_grace | `worker.reply:200`, `worker.refuse_admissions`, `lk.remove_participant:staff`, `frappe.reset_after_recovery:returned_to_ai`, `floor.verify_silent:staff` | `hold.ended`, `returned_to_ai` |
-| T72 | staff_hold | `cap.hang_up` |  | ended (staff_hangup, by staff) | none | end_flush / * | `worker.reply:200`, `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `frappe.end_session`, `ledger.settle` | `hold.ended`, `call.ended` |
+| T72 | staff_hold | `cap.hang_up` |  | ended (staff_hangup, by staff) | none | end_flush / * | `worker.reply:200`, `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `hold.ended`, `call.ended` |
 | T79 | staff_hold | `floor.verified` | verify_staff_hold | (same) | none | - / floor_verify |  | `floor.revoked_verified` |
 | T73 | staff_hold | `timer.staff_hold_soft` |  | (same) | none |  |  | `hold.warned` |
 | T74 | staff_hold | `timer.staff_hold_hard` |  | ai_recovery (hold_limit, post) | none | floor_verify / staff_hold_soft, staff_grace | `worker.refuse_admissions`, `lk.remove_participant:staff`, `frappe.reset_after_recovery:hold_limit`, `floor.verify_silent:staff` | `hold.ended` |
@@ -182,16 +197,16 @@ Rows are tried in order; the first row whose state, event and guard match wins. 
 | T62 | ai_recovery, returned_to_ai | `recovery.ready` | verify_done | ai_active | ai | - / recovery_start | `ai.say:recovery` | `ai.recovered` |
 | T63 | ai_recovery, returned_to_ai | `recovery.ready` | verify_pending | (same) | (same) |  | `ai.session_close` | `recovery.refused_unverified` |
 | T64 | ai_recovery, returned_to_ai | `recovery.failed` | retry_left | (same) | none | recovery_start / - | `ai.session_start:seeded` | `recovery.retry` |
-| T65 | ai_recovery, returned_to_ai | `recovery.failed` | no_retry_left | ended (recovery_failed, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `frappe.end_session`, `ledger.settle` | `recovery.failed`, `call.ended` |
+| T65 | ai_recovery, returned_to_ai | `recovery.failed` | no_retry_left | ended (recovery_failed, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `recovery.failed`, `call.ended` |
 | T66 | ai_recovery, returned_to_ai | `timer.recovery_start` | retry_left | (same) | none | recovery_start / - | `ai.session_close`, `ai.session_start:seeded` | `recovery.retry` |
-| T67 | ai_recovery, returned_to_ai | `timer.recovery_start` | no_retry_left | ended (recovery_failed, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `frappe.end_session`, `ledger.settle` | `recovery.failed`, `call.ended` |
+| T67 | ai_recovery, returned_to_ai | `timer.recovery_start` | no_retry_left | ended (recovery_failed, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `recovery.failed`, `call.ended` |
 | G08 | any but ended | `staff.claimed` |  | (same) | (same) |  | `lk.remove_participant:staff` | `admission.refused` |
 | C01 | any but ended | `cap` |  | (same) | (same) |  | `worker.reply:409 action_not_allowed` | `capability.refused` |
-| C10 | any but ended | `guest.disconnected` | client_initiated | ended (guest_hangup, by guest) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `frappe.end_session`, `ledger.settle` | `call.ended` |
+| C10 | any but ended | `guest.disconnected` | client_initiated | ended (guest_hangup, by guest) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `call.ended` |
 | C11 | any but ended | `guest.disconnected` | transient | (same) | (same) | guest_grace / - | `ai.interrupt_if_live` | `guest.reconnecting` |
 | C12 | any but ended | `guest.reconnected` |  | (same) | (same) | - / guest_grace |  | `guest.reconnected` |
-| C13 | any but ended | `timer.guest_grace` |  | ended (guest_lost, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `frappe.end_session`, `ledger.settle` | `call.ended` |
-| C14 | any but ended | `timer.max_call` |  | ended (max_duration, by system) | none | end_flush / * | `ai.say_if_floor:max_duration`, `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `frappe.end_session`, `ledger.settle` | `call.ended` |
+| C13 | any but ended | `timer.guest_grace` |  | ended (guest_lost, by system) | none | end_flush / * | `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `call.ended` |
+| C14 | any but ended | `timer.max_call` |  | ended (max_duration, by system) | none | end_flush / * | `ai.say_if_floor:max_duration`, `worker.refuse_admissions`, `ai.session_close`, `lk.remove_participant:staff`, `frappe.mark_unanswered_if_pending`, `frappe.call_live_clear`, `frappe.call_log_end`, `frappe.store_transcript`, `ledger.settle`, `worker.await_finalization`, `frappe.end_session` | `call.ended` |
 | E01 | ended | `timer.end_flush` |  | (same) | (same) |  | `lk.delete_room`, `job.shutdown` |  |
 | E02 | ended | `cap` |  | (same) | (same) |  | `worker.reply:409 call_ended` | `capability.refused` |
 | E03 | ended | `staff.token_request` |  | (same) | (same) |  | `worker.reply:refused admission_closed` | `admission.refused` |
@@ -201,14 +216,17 @@ Rows are tried in order; the first row whose state, event and guard match wins. 
 
 ## 7. Vectors
 
-Each vector starts in `connecting` at time 0 with epoch 1 and the production settings (a vector may override settings). Each step has an absolute time on the fake clock, an input and the expected result: the matching row, and optionally the state, floor, epoch, notice, hold, escalation count, end reason, effects (an ordered subsequence of the row's effects), audit names, armed timer deadlines and cancelled timers. A step named `timer.<name>` asserts that the timer is armed for exactly that instant. Capability steps carry `epoch: "current"` or `"stale"`.
+Each vector starts in `connecting` at time 0 with epoch 1 and the production settings (a vector may override settings). Each step has an absolute time on the fake clock, an input and the expected result: the matching row, and optionally the state, floor, epoch, notice, hold, escalation count, end reason, effects (an ordered subsequence of the row's effects), audit names, armed timer deadlines and cancelled timers. A step named `timer.<name>` asserts that the timer is armed for exactly that instant. Capability steps carry `epoch: "current"` or `"stale"`, and `claims: "stale"` when the consume-time recheck fails (default `"current"`). A `floor.verified` step may carry `check: "stale"` (a result for a cancelled or replaced check; default `"current"`).
 
 | Group | Vectors |
 |---|---|
 | Main paths | V01 happy path, V02 nobody answers, V03 no recipients and escalation cap, V04 hold limits, V05 test cap and hold window, V09 Return to AI twice |
 | Hang-ups | V01, V10, V11, V12a-V12h: a guest hang-up and a staff hang-up attempt in every non-ended state |
-| Sol's races | `delayed_disconnect` V06, V15; `duplicate_dispatch` V14; `pending_invite` V02; `reconnect_race` V06, V08, V15, V18; `staff_drop_on_hold` V06; `failed_recovery` V07, V08 |
+| Sol's races | `delayed_disconnect` V06, V15; `duplicate_dispatch` V14; `pending_invite` V02; `reconnect_race` V06, V08, V15, V18, V22; `staff_drop_on_hold` V06; `failed_recovery` V07, V08; `immediate_resume` V21 (after Hold), V22 (after a rejoin on hold); `revoke_while_queued` V23 |
 | Admission edges | V13, V17, V18 |
+| Publish grant | V01, V21 (T40 grant after the AI is silent, T70 on Resume), V22 (no grant on a rejoin on hold), V23 (T56 grant on a rejoin in `transferred`) |
+| Finalization order | V01, V05, V21, V22, V23 (final writes, then `worker.await_finalization`, then `end_session`) |
+| Never connected | V12a, V16a, V16b, V24 |
 | Fail closed | V16a, V16b, V17 |
 | Epoch | V19 |
 | Expected records ([expected-records.md](expected-records.md)) | AH-A (AH-01..AH-04), AH-05, AH-06, AH-07, AH-08 |
@@ -231,3 +249,5 @@ The S1-4 Python test loads the same JSON, drives the supervisor with a virtual c
 | Pre-rendered `say(audio=...)` on the real Gemini output path | UNVERIFIED | S1-5 CI with FakeLLM; first counted hold call (R2 §1a) |
 | Long-session behaviour of `gemini-3.8-live` past 10 minutes | UNVERIFIED | S1-5 |
 | `recipients` count in the `ticket.escalate` result | new field | S1-9 |
+| LiveKit refuses a staff publish before T40 and throughout `staff_hold` (token without publish rights, then the full-object grant) | test | S1-4 against the fake room; the first live staff-join call ([floor-control.md](floor-control.md) §6) |
+| A transient Frappe failure during the `ended` finalization is retried and `end_session` runs only afterwards; exhaustion after 10 minutes logs the loss | test | S1-4 with S1-7 and S1-8 (fake clock, failing then recovering fake Frappe) |

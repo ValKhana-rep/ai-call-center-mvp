@@ -26,9 +26,9 @@ These documents fix the shapes both build swarms share (Swarm 1: worker, Frappe 
 ## Checks
 
 ```sh
-node docs/receptionist/contracts/tools/check-call-state.mjs        # 33 vectors, every table row, every hang-up, Sol's races
+node docs/receptionist/contracts/tools/check-call-state.mjs        # 37 vectors, every table row, every hang-up, Sol's races, publish/finalization/never-connected rules
 node docs/receptionist/contracts/tools/check-chat-context.mjs      # 15 chat-context vectors
-node docs/receptionist/contracts/tools/check-expected-records.mjs  # AH-01..AH-08 matrix against the vectors and events.md
+node docs/receptionist/contracts/tools/check-expected-records.mjs  # AH-01..AH-08 and never-connected records against the vectors and events.md
 ```
 
 Both are dependency-free reference models (Node 20+) of the contract, not product code. The Python implementations (S1-3, S1-4) load the same JSON vectors in their own CI tests and must pass them unchanged.
@@ -48,7 +48,8 @@ Every item that still needs evidence is marked **UNVERIFIED** in its document, w
 | Item | Proof owner |
 |---|---|
 | Second `AgentSession` after `aclose()` in one job (B′; else Option B) | S1-4 (first CI probe) |
-| `update_participant` publish revoke and restore without a forced reconnect; silence thresholds | S1-4, then the first live staff-join call |
+| `update_participant` publish revoke and grant without a forced reconnect; silence thresholds | S1-4, then the first live staff-join call |
+| LiveKit refuses a staff publish before the T40 grant and throughout `staff_hold` (publish-disabled staff tokens) | S1-4, then the first live staff-join call |
 | `revoke_token_ts` honoured on rejoin by the Cloud project | S1-4, first live staff-join call |
 | Room timeouts, `max_participants` and the room-metadata size limit on the Cloud project | S1-3 |
 | Gemini Live accepts the seeded context; sessions past 10 minutes on `gemini-3.8-live` | S1-5 |
@@ -71,3 +72,4 @@ Every item that still needs evidence is marked **UNVERIFIED** in its document, w
 
 - `acc-receptionist/1` (T0-2): first version.
 - `acc-receptionist/1` (T0-2 amendment, before merge and before any implementation, so no version change): Council round 3 and the owner rulings of 2026-12-18. New expected-records matrix (A-4) with vectors `AH-A` and `AH-05`..`AH-08` and its checker; Front Desk as the only routing target and `ticket_type` as the stored category with the Safety + Urgent flag (C1, A-5); room stay, spa and dining record contracts and the service catalogue (C2); callback ownership through the native Front Desk assignment rule (C4) and the MIS split (A-6, `n` on `staff.joined` and `escalation.unanswered`); `interaction.completed` removal with its pre-check (C5); System Manager and Administrator as explicit transcript readers (O7); `ACC Flow Pilot` retired from the contracts (C3); conservative reservation (A-1), one usage aggregate per call (A-2) and the behavioural `lk.transcription` proof (A-3); stale Nod names and pins in docs/04 and docs/12.
+- `acc-receptionist/1` (T0-2 amendment 2, Sol's review of 460eaf5, still before merge and before any contract-version release, so no version change; code already built on task branches must follow): staff admission and rejoin tokens cannot publish; the microphone is granted only server-side (`lk.grant_publish:staff:microphone`, renamed from `lk.restore_publish`) at T40, T56 and T70, never in `staff_hold`; T22/T32 pin the deny object. Silence checks are stamped; Resume (T70) cancels a pending check and its timer; new row G10 ignores stale results. Capabilities carry their verified claims and are rechecked at consume time (new row G09, `403 capability_mismatch`). The `ended` rows confirm their final writes (`worker.await_finalization`) before `end_session`. Never-connected ends (T02-T05, new T04/T05) write no call log and no transcript (expected records §4.5); `calls.end_call_log` requires `started_at`. The actionable escalation ping moves to `calls.set_call_live` after the worker commits T10; `join_view` gains phase `preparing`. Transcripts: metadata-only default print format, second-copy Jinja print residual with canary T2c, zero-DocShare prerequisite enforced at migrate. Expected records §2: the native 30-minute slot grid with exact-interval capacity and `service_code` inside `slot_id`, as built in S3-1. Table 74 rows, 37 vectors.

@@ -46,12 +46,12 @@ Prefix `acc-call-`. Rendered inside the HD Ticket Desk form (`doctype_js`), visi
 | `data-testid` | Element | Contract |
 |---|---|---|
 | `acc-call-panel` | section | panel root with the §1.3 attributes |
-| `acc-call-join` | button | `handoff.request_grant` then the room-token request; shown in `initial_hold` and `escalation_requested` |
+| `acc-call-join` | button | `handoff.request_grant` then the room-token request; shown in `initial_hold` and `escalation_requested`; **disabled** while `join_view` reports `call.phase = "preparing"` (escalation committed, worker not yet at T10; [notifications.md](notifications.md) §2) |
 | `acc-call-leave` | button | leave before admission completes (`handoff.release`) |
 | `acc-call-state` | text | state label, `aria-live="polite"` |
 | `acc-call-notice` | text, `role="status"` | notices, including the hold soft warning |
 | `acc-call-timer` | text | call timer |
-| `acc-call-mute` | button | local mute (UX only; the server floor is authoritative) |
+| `acc-call-mute` | button | local mute (UX only; the server floor is authoritative). The panel joins with publishing disabled ([tokens.md](tokens.md) §3): it publishes the microphone, and enables this button, only after `ParticipantPermissionsChanged` reports `canPublish` (the T40, T56 or T70 grant); it is disabled again on hold |
 | `acc-call-hold` | button | requests a `hold` capability; shown in `transferred` |
 | `acc-call-resume` | button | `resume`; shown in `staff_hold` |
 | `acc-call-return-to-ai` | button | `return_to_ai`; shown in `transferred` and `staff_hold` |

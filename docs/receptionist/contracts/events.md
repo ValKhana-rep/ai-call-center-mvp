@@ -64,7 +64,7 @@ Row written (one per event):
 | `result_code`, `outcome` | `ok`, `success` |
 | `details` | `{"v":1,"event":<name>,"call_key":<call_key>,"seq":<seq>,"at":<at>,"ticket":<HD Ticket name or null>,"data":{...}}` |
 
-**Idempotency.** Under the `AI Session` row lock, a row with `action = "call.lifecycle"` and the same `correlation_id` means the event is already recorded: the method returns `ok` with `recorded: false` and writes nothing. The worker retries failed writes with the same `seq`, at most for 10 minutes after `call.ended`, then logs the loss (names only).
+**Idempotency.** Under the `AI Session` row lock, a row with `action = "call.lifecycle"` and the same `correlation_id` means the event is already recorded: the method returns `ok` with `recorded: false` and writes nothing. The worker retries failed writes with the same `seq`, at most for 10 minutes after `call.ended`, then logs the loss (names only). Because the method is bound to the AI Session, the worker calls `end_session` only after every queued event of the call (`call.ended` included) is recorded or has exhausted this window ([call-state.md](call-state.md) §4 "Finalization"). A call that never connected records `call.requested` and `call.ended` only if its AI Session was started; otherwise it has no Frappe events (worker log only).
 
 **What the method never does:** call `events.record_event`, `delivery.enqueue_delivery` or anything in `delivery.py`; write `AI Operation`, `AI Operation Event` or `AI Event Delivery`; write any other DocType.
 

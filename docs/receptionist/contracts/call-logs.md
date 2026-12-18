@@ -44,18 +44,18 @@ Both rows are inserted in one transaction inside `trusted_write()` and committed
 
 ## 4. At the true end: `calls.end_call_log`
 
-Called once in the `ended` entry order ([call-state.md](call-state.md) §4), after every segment. Keyed, key `end-<call_key>`. Request: `ended_at`, `status` (`Completed` \| `Failed`), `outcome` (existing `sessions.OUTCOMES`), `summary` (the CALL-01 fixed structured text, 1-2000 characters), `ticket_id` (optional), `staff_user` (optional).
+Called once in the `ended` entry order ([call-state.md](call-state.md) §4), after every segment and **before `end_session`** (the finalization barrier keeps the AI Session open until this write is confirmed or has exhausted its retries). Called only for a call that reached `call.connected`. Keyed, key `end-<call_key>`. Request: `started_at` (RFC3339 with offset, **required**: the `call.connected` time, used to repair a lost start), `ended_at`, `status` (`Completed` \| `Failed`), `outcome` (existing `sessions.OUTCOMES`), `summary` (the CALL-01 fixed structured text, 1-2000 characters), `ticket_id` (optional), `staff_user` (optional).
 
 | Field | Rule (both rows unless stated) |
 |---|---|
-| `status` | `Completed` for end reasons `guest_hangup`, `staff_hangup`, `max_duration`; `Failed` for `guest_lost`, `recovery_failed`, `floor_unverifiable`. A call that never connected (`no_show`, `ai_unavailable`) has no row and no end update. |
+| `status` | `Completed` for end reasons `guest_hangup`, `staff_hangup`, `max_duration`; `Failed` for `guest_lost`, `recovery_failed`, `floor_unverifiable`. A call that never reached `call.connected` (rows T02-T05: `no_show`, `ai_unavailable`, or `guest_hangup` / `guest_lost` before connect) has no row and no end update ([call-state.md](call-state.md) §4 "Never connected"). |
 | `end_time`, `duration` | end time; `duration` = end - connect in whole seconds, staff segment and holds included |
 | `receiver` | `staff_user` if given: it must be the `staff_user` of a grant this session consumed (`handoff.complete`), else 403 `policy_refused` (`receiver_not_admitted`); else unchanged |
 | `links` | add the session's verified Contact (if it exists now) and every HD Ticket of this session that `ticket_id` names under the CALL-01 ticket-scope rule (`_ticket_in_session`) |
 | `CRM Call Log.reference_doctype` / `reference_docname` | `CRM Deal` and its name **only** when exactly one CRM Deal lists the verified Contact in its `contacts` table (`CRM Contacts`); otherwise empty. Never a CRM Lead, and never a match by phone or e-mail. |
 | `recording_url` | stays empty |
 
-**Monotonic.** Status moves `In Progress` → `Completed` \| `Failed` once. A second end under another key is `policy_refused` (`call_already_ended`); a replay returns the stored result. A lost start is repaired: if the rows do not exist, the end method creates them with the connect time from the request (`started_at` becomes required in that case) and the final values, so there is still exactly one row per call. Concurrent writers: retry once on `TimestampMismatchError`, else `db_set` the final fields.
+**Monotonic.** Status moves `In Progress` → `Completed` \| `Failed` once. A second end under another key is `policy_refused` (`call_already_ended`); a replay returns the stored result. A lost start is repaired: if the rows do not exist, the end method creates them with the connect time from the request's `started_at` and the final values, so there is still exactly one row per call. Concurrent writers: retry once on `TimestampMismatchError`, else `db_set` the final fields.
 
 **Comments.**
 - The CALL-01 summary `Info` comment (fixed structured text, redacted and escaped) is written once at the end, on the `TP Call Log`, the linked HD Ticket and the linked Contact, as today (docs/12 §2.3).
@@ -82,7 +82,8 @@ Both DocTypes are added to the harness `hub-snapshot` diff, the synthetic-data r
 
 | Item | Owner |
 |---|---|
-| Start at connect commits before any other write; end is monotonic and idempotent; lost-start repair | S1-7 |
+| Start at connect commits before any other write; end is monotonic and idempotent; lost-start repair from the request's `started_at`; a request without `started_at` is 400 | S1-7 |
+| A transient failure of `end_call_log` during the `ended` finalization is retried with the same key and `end_session` runs only afterwards; a never-connected call writes no row | S1-4 with S1-7 |
 | CRM `Phone` placeholders pass validation; no Contact resolved from them; `Incoming` gives no CRM reply credit | S1-7 (UNVERIFIED until run on the pinned CRM) |
 | CRM Deal reference only from the verified Contact | S1-7 |
 | New CRM Call Log guard and `upstream_guard` coverage | S1-7 |

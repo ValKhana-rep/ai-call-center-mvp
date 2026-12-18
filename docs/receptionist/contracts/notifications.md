@@ -28,11 +28,13 @@ Inserted synchronously, in the escalation's transaction (so a rolled-back escala
 
 **Dedupe.** One row per (call, escalation, recipient). Under the `AI Session` row lock, an existing row with the same `for_user`, `source_name` and `email_header` means the recipient is already notified for this escalation: no second row. Frappe ignores a preset `name` for this DocType (`naming.py:158-159`), so the key lives in a field.
 
-**Realtime.** After commit, `publish_realtime("acc_call_escalation", {"ticket_id", "status": "waiting", "epoch"}, user=<recipient>)`, as today minus `join_url` (the link is in the row).
+**Realtime (Sol finding 7).** The escalation transaction writes the durable rows only and sends **no** actionable ping: it commits before the worker has processed `ai.escalate`, so a ping sent then could reach a staff member while the call is still `ai_active`, and a Join would be refused (G07). The actionable ping is sent later, by Frappe, inside the published trusted-runtime method `calls.set_call_live(ticket, live=true, n, epoch)` ([desk-methods.md](desk-methods.md) §4), which the worker calls as effect `frappe.call_live_set` of row T10 **after** the T10 state and its metadata epoch are committed ([call-state.md](call-state.md) §4: effects run after the state is written). After its own commit that method sets `acc_call_live` and sends, for each recipient that has a row of this escalation, `publish_realtime("acc_call_escalation", {"ticket_id", "status": "waiting", "epoch"}, user=<recipient>)` (as today minus `join_url`; the link is in the row), plus the content-free `acc_call_state` doc ping of §5. `epoch` is the T10 metadata epoch from the request. Retries reuse the key `live-<call_key>-<n>-on`; a replay re-sends nothing.
+
+**The commit-to-T10 gap.** Between the escalation commit and the `set_call_live` commit (normally well under a second; longer only when the worker is slow or Frappe retries), a recipient can already see the bell row. If they open the ticket, `call_panel.join_view` reports `call.phase = "preparing"` (a committed live escalation, `acc_call_live` not yet set): the Desk panel shows "Preparing the call..." with Join **disabled**, re-reads `join_view` on the `acc_call_state` ping and, as a fallback, every 2 s for at most 30 s, then shows `waiting` with Join enabled. No toast is shown before the actionable ping. If the worker never reaches T10 (T11 no recipients, a refused or failed call), the escalation's rows are marked unanswered as in §4 and the phase becomes `none`.
 
 ## 3. Re-notify (once, at 30 s): `call_notify.renotify`
 
-T30. For each **current** eligible recipient: an existing row for this escalation is set back to unread (`read = 0`) and the realtime ping is sent again; a recipient who became eligible since gets a new row. No recipient gets a second row for the same escalation. If someone is already admitting (T46), no re-notify is sent.
+T30. For each **current** eligible recipient: an existing row for this escalation is set back to unread (`read = 0`) and the realtime ping is sent again with the epoch from the request (the call is already past T10, so this ping is actionable); a recipient who became eligible since gets a new row. No recipient gets a second row for the same escalation. If someone is already admitting (T46), no re-notify is sent.
 
 ## 4. Unanswered: `call_notify.mark_unanswered`
 
@@ -53,7 +55,7 @@ When the escalation ends without a completed admission (T31, T47, or the guest l
 | `acc_call_live_since` | Datetime, read-only | set with it |
 
 - Added by ACC setup as custom fields and to `ticket_setup.AI_TICKET_FIELDS`, so `ticket_guard` refuses every change from every user outside `ticket_guard.ai_ticket_write()` (the existing pattern for `ai_handoff_status`).
-- Set by `calls.set_call_live(ticket, true)` on T10 (`frappe.call_live_set`); cleared by `calls.set_call_live(ticket, false)` in the `ended` entry and after a recovery (`reset_after_recovery` clears it in the same transaction).
+- Set by `calls.set_call_live(ticket, true, n, epoch)` on T10 (`frappe.call_live_set`), which also sends the actionable ping (§2); cleared by `calls.set_call_live(ticket, false)` in the `ended` entry and after a recovery (`reset_after_recovery` clears it in the same transaction).
 - **Stale clearing:** a scheduled job every 5 minutes clears `acc_call_live` on any ticket whose `acc_call_live_since` is older than `max_call_ms` + 5 minutes, or whose call session has ended; each clear writes one `AI Action Log` row (`reason = call_live_stale_cleared`).
 - Shown as the Desk form headline and the Desk list indicator (`doctype_list_js` `get_indicator`, works while HD Ticket has no Document States; render-tested, S2-3). The Helpdesk SPA lists are not modified (O-5).
 
@@ -66,6 +68,8 @@ No e-mail (the `Alert` type plus an Email Queue backstop test asserting **no Ema
 | Item | Owner |
 |---|---|
 | Inserted row has the §2 shape; Helpdesk hook did not rewrite `link`; no Email Queue row | S1-9 |
+| The escalation transaction sends no `acc_call_escalation` ping; `set_call_live(live=true)` sends exactly one `waiting` ping per recipient with the request's epoch, after its commit, and none on a replay; `join_view` reports `preparing` between the two commits and `waiting` after | S1-9 |
+| Desk panel in the gap: Join disabled on `preparing`, enabled on the `acc_call_state` ping or the 2 s re-read; toast only on the actionable ping | S2-2, S2-3 |
 | Desk bell click opens the Desk form on the pinned versions | S1-9 (gate) |
 | SPA bell behaviour with an `Alert` row and empty document fields | UNVERIFIED, S2-3 (documented as observed) |
 | `email_header` not rendered by the Desk bell or the SPA | UNVERIFIED, S1-9 |

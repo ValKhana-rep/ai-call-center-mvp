@@ -5,7 +5,9 @@
 // when a step reaches a different row, state, floor, metadata epoch, side effect or audit event
 // than the vector expects, when a timer fires that the vector did not list, or when a listed
 // timer is not armed for that instant. It also fails when a table row is covered by no vector,
-// or when a hang-up of either role is missing for some state.
+// or when a hang-up of either role is missing for some state. Static rules: staff publishing is granted
+// only into a staff floor and never into staff_hold; a never-connected end writes no call log and no
+// transcript; every other end confirms its final writes (worker.await_finalization) before end_session.
 //
 // Usage: node docs/receptionist/contracts/tools/check-call-state.mjs [path/to/vectors.json]
 // Node 20+ only, no dependencies. This is a reference model for the contract, not product code:
@@ -42,6 +44,8 @@ function remainingWindow(ctx, s, now) {
 }
 
 const GUARDS = {
+  cap_claims_stale: (c, e) => e.claims === "stale",
+  verify_stale: (c, e) => c.verify === "none" || e.check !== c.verify_seq,
   cap_epoch_stale: (c, e) => e.epoch !== c.epoch,
   sid_stale: (c, e, name) => {
     const party = name.startsWith("guest") ? c.guest : c.staff;
@@ -117,7 +121,10 @@ function applyCtx(op, ctx, e) {
   else if (op === "answered=true") ctx.answered = true;
   else if (op === "recovery_attempt=0") ctx.recovery_attempt = 0;
   else if (op === "recovery_attempt+1") ctx.recovery_attempt += 1;
-  else if (op.startsWith("verify=")) ctx.verify = op.split("=")[1];
+  else if (op.startsWith("verify=")) {
+    ctx.verify = op.split("=")[1];
+    if (ctx.verify !== "none") ctx.verify_seq += 1; // each silence check gets a new stamp
+  }
   else if (op === "connected_at=now") ctx.connected_at = ctx.now;
   else if (op === "rejoins+1") ctx.rejoins += 1;
   else if (op === "guest_present") { ctx.guest.present = true; if (e.sid) ctx.guest.sid = e.sid; }
@@ -170,7 +177,7 @@ function runVector(v) {
   const ctx = {
     now: 0, state: "connecting", floor: "none", hold: null, agent_phase: "starting", notice: null,
     epoch: 1, escalations: 0, invite_attempt: 0, answered: false, recovery_reason: null,
-    recovery_origin: null, recovery_attempt: 0, verify: "none", end_reason: null, end_by: null,
+    recovery_origin: null, recovery_attempt: 0, verify: "none", verify_seq: 0, end_reason: null, end_by: null,
     connected_at: 0, rejoins: 0,
     guest: { present: false, sid: null }, staff: { present: false, sid: null, identity: null },
     timers: { connect_timeout: s.connect_timeout_ms },
@@ -195,6 +202,11 @@ function runVector(v) {
     if (input.event.startsWith("cap.")) {
       if (input.epoch === "current") input.epoch = ctx.epoch;
       else if (input.epoch === "stale") input.epoch = ctx.epoch - 1;
+      if (input.claims === undefined) input.claims = "current";
+    }
+    if (input.event === "floor.verified") {
+      // A silence-check result carries the stamp of the check it answers: "current" or "stale".
+      input.check = input.check === "stale" ? ctx.verify_seq - 1 : ctx.verify_seq;
     }
     const row = step(ctx, s, input, where);
     if (!row) return;
@@ -219,6 +231,33 @@ function runVector(v) {
 }
 
 doc.vectors.forEach(runVector);
+
+// Static rules on the table.
+const GRANT = "lk.grant_publish:staff:microphone";
+const FINAL_WRITES = ["frappe.call_log_end", "frappe.store_transcript"];
+for (const row of doc.transitions) {
+  const where = `row ${row.id}`;
+  if (row.effects.includes(GRANT)) {
+    if (row.floor !== "staff") fail(where, "grants staff publishing without giving the floor to staff");
+    if (row.to === "staff_hold" || (row.to === "=" && row.from.includes?.("staff_hold"))) fail(where, "grants staff publishing during staff_hold");
+  }
+  if (row.to !== "ended") continue;
+  if (row.never_connected) {
+    if (!Array.isArray(row.from) || row.from.join() !== "connecting") fail(where, "never_connected applies only from connecting");
+    for (const e of [...FINAL_WRITES, "frappe.call_log_start", "frappe.end_session"]) if (row.effects.includes(e)) fail(where, `never-connected end must not run ${e}`);
+    if (!row.effects.includes("frappe.end_session_if_started")) fail(where, "never-connected end must close an AI Session that was started");
+  } else {
+    const at = (e) => row.effects.indexOf(e);
+    for (const e of FINAL_WRITES) if (at(e) < 0 || at(e) > at("worker.await_finalization")) fail(where, `${e} must run before worker.await_finalization`);
+    if (at("worker.await_finalization") < 0 || at("frappe.end_session") !== row.effects.length - 1 || at("worker.await_finalization") !== row.effects.length - 2) {
+      fail(where, "end_session must be the last effect, right after worker.await_finalization");
+    }
+  }
+}
+for (const row of doc.transitions) {
+  if (row.from === "*" || !row.from.includes("connecting") || row.to !== "ended") continue;
+  if (!row.never_connected) fail(`row ${row.id}`, "an end from connecting is a never-connected end");
+}
 
 for (const row of doc.transitions) if (!covered.has(row.id)) fail("coverage", `row ${row.id} is not exercised by any vector`);
 const states = doc.states.filter((st) => st !== "ended");

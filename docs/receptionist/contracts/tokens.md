@@ -31,21 +31,22 @@ All tokens are minted by the worker (livekit-api 1.2.3 `AccessToken`; W0 §3). F
 
 ## 3. Staff tokens
 
-**Admission token** (minted when `POST /handoff/room-token` passes `handoff.validate`, rows A01):
+**Admission token** (minted when `POST /handoff/room-token` passes `handoff.validate`, row A01, effect `lk.mint_staff_token:no_publish`). **Publishing is disabled in the token** (Sol finding 1): a staff member can join, subscribe and hear the hold, but cannot publish anything until the worker grants the microphone server-side with the full `ParticipantPermission` after the AI is verified silent (T40, `lk.grant_publish:staff:microphone`, [floor-control.md](floor-control.md) §2). Before this change the token carried `can_publish=true`, so staff could speak over the AI between connecting and the floor check.
 
 | Claim | Value |
 |---|---|
 | `identity` / `name` | staff user / display name from `handoff.validate` |
 | `ttl` | 120 s |
 | `video.room_join`, `video.room` | `true`, the call key |
-| `video.can_publish`, `video.can_publish_sources` | `true`, `["microphone"]` |
+| `video.can_publish` | `false` (set explicitly) |
+| `video.can_publish_sources` | `[]` (set explicitly: no publish source) |
 | `video.can_subscribe` | `true` |
 | `video.can_publish_data` | `false` |
 | `video.can_update_own_metadata` | `false` |
 | every other grant listed for the guest | `false` |
 | `room_config` | none (a staff token never creates or configures a room) |
 
-**Rejoin token** (row A02): only in `transferred` or `staff_hold`, only for the identity of the current admission, only while that identity is absent and the staff grace is running, at most 2 per admission, presented with the same handoff token the admission used (the worker keeps its hash for the admission; `handoff.validate` is not called again because the grant is consumed). Same claims as the admission token, `ttl` 30 s. A rejoin in `staff_hold` is revoked again on connect (T77).
+**Rejoin token** (row A02): only in `transferred` or `staff_hold`, only for the identity of the current admission, only while that identity is absent and the staff grace is running, at most 2 per admission, presented with the same handoff token the admission used (the worker keeps its hash for the admission; `handoff.validate` is not called again because the grant is consumed). Effect `lk.mint_staff_rejoin_token:no_publish`. Same claims as the admission token (**publishing disabled**), `ttl` 30 s. A rejoin in `transferred` is granted the microphone on connect (T56: the floor is the staff member's and no model session exists). A rejoin in `staff_hold` stays without publishing: T77 re-sends the full deny object (defensive, in case a token with publish rights was ever minted) and re-verifies silence; the microphone comes back only on Resume (T70).
 
 ## 4. Room configuration (in the guest token)
 
@@ -86,7 +87,8 @@ All tokens are minted by the worker (livekit-api 1.2.3 `AccessToken`; W0 §3). F
 
 | Item | Owner |
 |---|---|
-| Decoded guest and staff tokens equal §2 and §3 exactly, every grant explicit | S1-3 (guest), S1-4 (staff, rejoin) |
+| Decoded guest and staff tokens equal §2 and §3 exactly, every grant explicit; the admission and rejoin tokens decode to `can_publish=false` and `can_publish_sources=[]` | S1-3 (guest), S1-4 (staff, rejoin) |
+| **LiveKit refuses a staff publish before the grant and throughout hold:** a staff client connected with the admission token tries to publish a microphone track before T40 and is refused (no track published); after T40 it publishes; after T50 (Hold) and after a T77 rejoin on hold every publish attempt is refused until T70 (Resume) | S1-4 against the fake room (asserting the exact permission objects), then the first live staff-join call on the Cloud project |
 | `room_config` present only in the guest token; `JRP_NEVER` set | S1-3 |
 | `max_participants`, `empty_timeout`, `departure_timeout` semantics on the Cloud project | UNVERIFIED, S1-3 documentation check plus the first live call |
 | A token for an existing room does not re-dispatch | S1-3 race test (duplicate-dispatch vector V14 covers the supervisor side) |

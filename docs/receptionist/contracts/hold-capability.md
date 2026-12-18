@@ -9,7 +9,7 @@ Staff tokens keep `can_publish_data=False`, and the worker cannot see a Frappe s
 | Action | Allowed in | Table row |
 |---|---|---|
 | `hold` | `transferred` | T50 (T51 when the hold window is used up) |
-| `resume` | `staff_hold` | T70 |
+| `resume` | `staff_hold` | T70 (also right after Hold or a rejoin, before the silence check finished: the pending check and its timer are cancelled, [floor-control.md](floor-control.md) §3) |
 | `return_to_ai` | `transferred`, `staff_hold` | T52, T71 |
 | `hang_up` | `transferred`, `staff_hold` | T53, T72 |
 
@@ -45,15 +45,25 @@ Endpoint `POST /handoff/call-action` on the worker (same-origin path through the
 | 3 | `identity == sub`; `identity` is the identity of the **current** admission and `claim_gen` is that admission's grant; the staff participant is connected | `403 capability_mismatch` |
 | 4 | `iat` is not earlier than the call's capability revocation instant (§5) | `403 capability_mismatch` |
 | 5 | `jti` not seen before for this call (stored until `exp` + 10 s) | `409 capability_replayed` |
-| 6 | enqueue `cap.<action>` with `epoch` into the supervisor's serial queue | the table decides: `409 stale_epoch` (G01), `409 action_not_allowed` (C01), `409 hold_window_exhausted` (T51), `409 call_ended` (E02), else `200` |
+| 6 | enqueue `cap.<action>` into the supervisor's serial queue **with the verified claims** (`sub`, `identity`, `claim_gen`, `iat`, `jti`, `epoch`) | the consume-time recheck below, then the table decides: `403 capability_mismatch` (G09), `409 stale_epoch` (G01), `409 action_not_allowed` (C01), `409 hold_window_exhausted` (T51), `409 call_ended` (E02), else `200` |
 
 The `jti` is recorded at step 5 **before** the action runs, so a capability is used at most once even when the action is refused. The response body is `{}` on success and `{"error": "<code>"}` otherwise ([call-token.error.schema.json](call-token.error.schema.json)).
+
+**Consume-time recheck (Sol finding 6).** Checks 2-5 run when the request arrives; the action runs later, when the supervisor takes the input from its queue, and the admission may have changed in between (staff left, recovery, Return to AI, a new admission, a dropped connection). So the supervisor, in the same serial step that applies the action, checks again against its **current** state, in this order, and the first failure wins:
+
+1. **Admission:** the queued `identity` is the identity of the current admission and `claim_gen` is its grant.
+2. **Connection:** a participant with that identity is connected now (not in the staff grace).
+3. **Revocation:** `iat` is not earlier than the call's current revocation instant (§5), which may have moved while the input was queued.
+4. **Epoch:** the queued `epoch` equals the current epoch (row G01, `409 stale_epoch`).
+5. **Replay:** the `jti` record of check 5 is still bound to this queued input and not yet consumed; consuming it marks it consumed in the same step. (Check 5 already records the `jti` before the input is queued, so this can only fail through a worker defect; the input is then dropped with `409 capability_replayed`.)
+
+A failure of 1-3 is row G09 (`403 capability_mismatch`, audit `capability.refused`), evaluated before G01. Vector V23 (revoke while queued) covers a queued Hold consumed while the staff connection is lost and a queued Return to AI consumed after the staff member left.
 
 **Epoch serialisation.** The supervisor processes one input at a time. A capability carries the epoch the staff member saw; if room metadata changed since (for example the hold limit fired), the action is refused as stale and the panel re-renders from the new metadata. Two clicks in a row cannot both apply.
 
 ## 5. Revocation
 
-Every capability of a call is revoked, by recording the call's revocation instant (the worker's wall clock, compared with `iat` in check 4), when:
+Every capability of a call is revoked, by recording the call's revocation instant (the worker's wall clock, compared with `iat` in check 4 and again at consume time, §4), when:
 
 - the admission changes or ends: recovery, Return to AI, staff left, hold hard limit, `handoff.release` of the admitted grant;
 - the call ends (any reason);
@@ -80,3 +90,6 @@ Capabilities are also bounded by their own 60 s `exp` and are independent of the
 | H12 | any action after the call ended | 409 `call_ended` |
 | H13 | issuance: non-agent, AI role, Administrator, no ticket write, ticket not `transferred`, caller not the admitted staff member, missing CSRF token on a login session, rate limit | refused by Frappe (403 / 404 / 429), one audit row each |
 | H14 | capability key unreadable at worker start | the worker refuses every call action (503) and logs the key **name** only |
+| H15 | revoke while queued: a capability passes checks 1-5, then the admission is revoked (staff left, recovery, Return to AI) before the supervisor consumes it | 403 `capability_mismatch` (G09); the action does not run (V23) |
+| H16 | a capability passes checks 1-5, then the staff connection drops (staff grace) before it is consumed | 403 `capability_mismatch` (G09), even though the epoch check would also refuse it (V23) |
+| H17 | `resume` right after `hold`, before the hold silence check finished | 200; the pending check and its `floor_verify` timer are cancelled, a late result is ignored (T70, G10, V21, V22) |

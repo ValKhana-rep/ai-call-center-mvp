@@ -547,6 +547,75 @@
       ]
     }
   ],
+  "never_connected": {
+    "description": "A call that never reached call.connected (call-state rows T02-T05, never_connected: true). Not a counted scenario; S1-7, S1-8 and S2-8 assert these records when a call fails before connect.",
+    "call_vectors": [
+      "V12a",
+      "V16a",
+      "V16b",
+      "V24"
+    ],
+    "end_reasons": [
+      "guest_hangup",
+      "no_show",
+      "ai_unavailable",
+      "guest_lost"
+    ],
+    "records": {
+      "AI Session": {
+        "count": "0 or 1",
+        "rule": "1 only if the worker started it before the failure; then it is ended by end_session_if_started after the finalization barrier"
+      },
+      "HD Ticket": {
+        "count": 0
+      },
+      "Appointment": {
+        "new": 0,
+        "modified": 0,
+        "cancelled": 0
+      },
+      "Event": {
+        "new": 0,
+        "moved": 0
+      },
+      "CRM Lead": {
+        "count": 0
+      },
+      "Contact": {
+        "new": 0,
+        "modified": 0
+      },
+      "TP Call Log": {
+        "count": 0
+      },
+      "CRM Call Log": {
+        "count": 0
+      },
+      "AI Call Transcript": {
+        "count": 0
+      },
+      "Notification Log (Alert)": {
+        "count": 0
+      },
+      "Notification Log (Assignment)": {
+        "count": 0
+      },
+      "ToDo (HD Ticket)": {
+        "count": 0
+      },
+      "Email Queue": {
+        "count": 0
+      }
+    },
+    "lifecycle_events": {
+      "session_started": {
+        "call.requested": 1,
+        "call.ended": 1
+      },
+      "session_not_started": {}
+    },
+    "ledger": "the reservation is settled with the usage of any model session that started (often zero)"
+  },
   "claim_rules": {
     "availability_deferral": "The AI never states that a room, table or treatment slot is available unless a booking tool returned that slot in this call. Room and table availability has no source: the AI says it cannot confirm availability, gives the published facts, and offers a request ticket or a callback.",
     "prices_match_kb_usd": "Every price the AI states equals an approved KB article price, in US dollars.",
