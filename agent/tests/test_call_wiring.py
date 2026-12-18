@@ -96,6 +96,9 @@ async def test_the_gate_capped_submits_the_escalation_that_reaches_the_cap_row()
     await _connected(sup, ports)
     gate = SupervisorEscalationGate(sup, ports)
     assert gate.at_cap() is False
+    # The call has used every live escalation: the next one is the cap row (T12, guard at_cap).
+    sup.machine.ctx.escalations = sup.machine.settings.max_escalations
+    assert gate.at_cap() is True
     await gate.capped()
     await settle()
     # T12: the refusal is an effect the adapter turns into the tool-refusal flag.
