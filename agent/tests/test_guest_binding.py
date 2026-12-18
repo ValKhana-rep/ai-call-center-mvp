@@ -1,0 +1,118 @@
+"""The call binder over S1-3's reservation ledger (S1-4b, C-2): a claimed row binds, anything else
+refuses, and the settle runs once. Nothing logged names the identity or the room."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from receptionist import guest_token
+from receptionist.call_binding import CallBinding, admit_call
+from receptionist.guest_binding import GuestLedgerBinder
+from receptionist.guest_contract import AGENT_NAME, GLOBAL_MAX_CALL_S, RESERVATION_REF_PREFIX
+from receptionist.guest_ledger import CLAIMED
+from receptionist.usage import UsageAggregate
+from tests.guest_support import CAMPAIGN, Clock, endpoint_for, ledger_at
+
+OTHER_ROOM = "acc-call-" + "1" * 26
+
+
+def _metadata(reservation_id: str, context_ref: str | None = None) -> str:
+    return json.dumps(
+        {"v": 1, "reservation": RESERVATION_REF_PREFIX + reservation_id, "ctx": context_ref},
+        separators=(",", ":"),
+    )
+
+
+def _reserve(ledger: Any, clock: Clock, secret: str) -> Any:
+    return ledger.reserve(secret, campaign=CAMPAIGN, max_concurrent=1, now=clock())
+
+
+@pytest.fixture
+def claimed_call(tmp_path: Path) -> Any:
+    from tests.guest_support import admit
+
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    secret = admit(ledger, tmp_path, name="bind.txt")
+    reservation = _reserve(ledger, clock, secret)
+    assert ledger.claim(
+        reservation.id, room=reservation.room, agent_name=AGENT_NAME, job_id="job-1", now=clock()
+    )
+    endpoint = endpoint_for(ledger, clock)
+    guest_token.activate(endpoint)
+    try:
+        yield reservation, ledger, clock
+    finally:
+        guest_token.activate(None)
+
+
+async def test_a_claimed_reservation_binds_to_its_room_and_identity(claimed_call: Any) -> None:
+    reservation, _ledger, clock = claimed_call
+    binding = await GuestLedgerBinder(clock=clock).bind(reservation.room, _metadata(reservation.id))
+    assert isinstance(binding, CallBinding)
+    assert binding.call_key == reservation.room
+    assert binding.guest_identity == reservation.identity
+    assert binding.reservation_id == reservation.id
+    assert binding.limit_s == float(min(reservation.reserved_minutes * 60, GLOBAL_MAX_CALL_S))
+    assert binding.admission_kind == "none"
+    assert binding.minted_at is not None
+    assert admit_call(reservation.room, binding) is binding
+
+
+async def test_an_unclaimed_reservation_is_refused(tmp_path: Path) -> None:
+    from tests.guest_support import admit
+
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    reservation = _reserve(ledger, clock, admit(ledger, tmp_path, name="unclaimed.txt"))
+    guest_token.activate(endpoint_for(ledger, clock))
+    try:
+        binder = GuestLedgerBinder(clock=clock)
+        # RESERVED, not CLAIMED: nothing is bound, whatever the room says.
+        assert await binder.bind(reservation.room, _metadata(reservation.id)) is None
+    finally:
+        guest_token.activate(None)
+
+
+async def test_another_room_unknown_id_bad_metadata_or_no_endpoint_give_none(
+    claimed_call: Any,
+) -> None:
+    reservation, _ledger, clock = claimed_call
+    binder = GuestLedgerBinder(clock=clock)
+    assert await binder.bind(OTHER_ROOM, _metadata(reservation.id)) is None
+    assert await binder.bind(reservation.room, _metadata("0" * 26)) is None
+    assert await binder.bind(reservation.room, "{not json") is None
+    guest_token.activate(None)
+    assert await binder.bind(reservation.room, _metadata(reservation.id)) is None
+
+
+async def test_settle_finishes_the_reservation_once(
+    claimed_call: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reservation, _ledger, clock = claimed_call
+    calls: list[str] = []
+
+    async def finish(reservation_id: str) -> None:
+        calls.append(reservation_id)
+
+    monkeypatch.setattr(guest_token, "finish_guest", finish)
+    await GuestLedgerBinder(clock=clock).settle(reservation.id, UsageAggregate())
+    assert calls == [reservation.id]
+
+
+async def test_nothing_logged_names_the_identity_or_the_room(
+    claimed_call: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    reservation, _ledger, clock = claimed_call
+    caplog.set_level(logging.DEBUG)
+    binder = GuestLedgerBinder(clock=clock)
+    await binder.bind(OTHER_ROOM, _metadata(reservation.id))
+    await binder.bind(reservation.room, _metadata("0" * 26))
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert reservation.identity not in text
+    assert reservation.room not in text

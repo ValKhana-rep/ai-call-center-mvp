@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final
 
-from livekit import rtc
 from livekit.agents import llm
+from livekit.protocol import models as proto_models
 
 from receptionist import call_contract as cc
 from receptionist.booking import utc_now
@@ -188,9 +188,14 @@ def _effect_heads(result: Transition) -> set[str]:
 
 
 def _disconnect_name(participant: Any) -> str:
+    """The LiveKit disconnect reason's enum name. An unknown value, or none (the SDK reports
+    UNKNOWN_REASON as None), is UNKNOWN_REASON."""
+    value = participant.disconnect_reason
+    if value is None:
+        return "UNKNOWN_REASON"
     try:
-        return rtc.DisconnectReason.Name(participant.disconnect_reason)
-    except ValueError:
+        return str(proto_models.DisconnectReason.Name(value))
+    except (ValueError, TypeError):
         return "UNKNOWN_REASON"
 
 

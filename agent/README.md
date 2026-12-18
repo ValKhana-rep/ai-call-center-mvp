@@ -652,3 +652,27 @@ fallback because no pre-rendered line audio exists yet. The only log line for th
 `recovery.seeded`, with the origin, the reason, the turn count, presence flags for the goal,
 booking and staff marker, the verification status and the seed length in bytes. No turn, goal,
 summary or seed text is logged.
+
+## Call wiring (S1-4b)
+
+The entrypoint (`receptionist_session`) binds the room to a claimed reservation first (`call_binder.bind`), then connects, then starts the first model session. The supervisor's effects are handled in `call_wiring.build_effects`:
+
+| Effect head | Handler |
+|---|---|
+| `ai.hold`, `ai.release_hold` | the conversation hold (no keep-alive: L-5) |
+| `ai.say*` | the recovery line speaker (S1-5) |
+| `ai.interrupt_if_live` | interrupt the current model session |
+| `ledger.settle` | flush the metadata, emit one usage line, settle the reservation once |
+| `frappe.session_keepalive` | replay `call.requested` (same seq and data) |
+| `frappe.end_session`, `frappe.end_session_if_started` | flush the lifecycle events, then close the runtime |
+| `frappe.handoff_validate`, `lk.mint_staff_token`, `lk.mint_staff_rejoin_token` | no-op: `HandoffRuntime.present` validates and mints around `admit_staff` |
+
+Not registered, so the adapter audits `effect.unhandled` (follow-up S1-4c, needs each server method on main first): `frappe.call_log_start`/`end` (S1-7), `frappe.store_transcript` (S1-8), `frappe.call_live_set`/`clear`, `frappe.mark_unanswered*`, `frappe.renotify`, `frappe.reset_after_recovery:*` (S1-9), and the `cap.*` route (S1-6).
+
+Stated limitations of this wiring (L-n):
+
+- **L-1** Settlement charges the full reserved amount: nothing prices the measured aggregate yet. The aggregate is logged once (`usage.aggregate`).
+- **L-2** `admission_kind` is always `none` until S1-3a records the campaign token's kind.
+- **L-3** `ticket.escalate` does not return `live_recipients` on this base; an unknown count is recorded as 1, matching the machine's guard.
+- **L-4** No transition row covers a model-session failure after `call.connected`: the job shuts down, as on main. Council question.
+- **L-5** The silence keep-alive is not wired: the SDK's live realtime session has no verified public accessor on the pinned version.

@@ -24,6 +24,10 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(receptionist): receptionist call wiring (S1-4b)
+
+- **Call wiring (S1-4b).** The entrypoint now runs on the call supervisor and its floor and room ports: a fresh model session per start (`ModelSessionFactory`), the call binder over the S1-3 reservation ledger (`GuestLedgerBinder`; the call key is the room name, C-1), one usage settle through the binder (C-2), the S1-5 recovery sessions and seed, the S1-10 lifecycle events recorded before `end_session`, and the escalation and admission gates (a warm transfer past the live cap makes no Frappe call; a staff member is admitted only through the supervisor's A01). An unbound call touches nothing. Effects with no worker client yet (S1-6 to S1-9 clients) are audited as unhandled. The silence keep-alive is not wired (L-5). Limitations are listed in `agent/README.md`.
+
 ## Unreleased: feat(receptionist): recovery session (S1-5, W8b)
 
 - **Recovery session (S1-5).** The AI takes the call back in a fresh model session seeded with a redacted summary and the last turns: one fenced `user` item (Wren chat block when set, `CALL_SO_FAR` block, 8 KB cap), the caller's verification read from the server (`session.verification_state`, read-only, trusted runtime, bound session; anything but verified clears the local verification), the transition line before the hold and the recovery line on return (`ai.say*` handler, `generate_reply` fallback, never blocks on playout), late recovery sessions closed and never reported ready, and the `expect_context_used` harness step (content-free `recovery.seeded` line). Raw turn text, goal, summary and seed are never logged. Not in this change: the entrypoint wiring of the supervisor (S1-4 knock-on absent on `air/s1-4-supervisor`), and the Wren block source (S1-3).
