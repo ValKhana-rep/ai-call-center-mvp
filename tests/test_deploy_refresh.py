@@ -1698,6 +1698,8 @@ def _compose_calls(sandbox: Sandbox) -> list[str]:
 
 def test_header_overlay_block_is_identical_in_refresh_and_create_site() -> None:
     assert _hdr_block(TEXT) == _hdr_block(CREATE_SITE_TEXT)
+    flow_cutover = (REPO_ROOT / "deploy" / "flow-cutover.sh").read_text(encoding="utf-8")
+    assert _hdr_block(TEXT) == _hdr_block(flow_cutover)
 
 
 def test_compose_calls_all_go_through_the_overlay_wrapper() -> None:

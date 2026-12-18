@@ -289,6 +289,9 @@ class Stack:
 
     def env(self, **extra: str) -> dict[str, str]:
         env = dict(os.environ)
+        home = self.root / "home"
+        home.mkdir(exist_ok=True)
+        env["HOME"] = home.as_posix()
         env["PATH"] = f"{self.bin}{os.pathsep}{env.get('PATH', '')}"
         env.update(
             {

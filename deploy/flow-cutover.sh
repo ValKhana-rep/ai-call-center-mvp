@@ -36,8 +36,23 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "$DC" ] && [ -x "$DC" ] || die "--dc must name an executable compose wrapper"
-# The standalone script carries no Hub header overlay (refresh.sh does); the shared helpers call compose through dc_run.
+# BEGIN hub-https header overlay (identical block in deploy/refresh.sh and deploy/create-site.sh; the tests compare them)
+# The nginx header overlay (deploy/hub-https/RUNBOOK.md, section 3a(b)). When the file exists, every compose call
+# includes it, so a frontend recreate keeps the header mount. The marker file is written by the HTTPS apply step and
+# says the deployment requires the overlay: with the marker present and the file missing, the script refuses at
+# startup, before any change. Only file names are printed.
+HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
+HDR_REQUIRED="$HOME/acc-hub-https/header-overlay.required"
 HDR_OVERLAY_ARGS=()
+if [ -f "$HDR_OVERLAY" ]; then
+  HDR_OVERLAY_ARGS=(-f "$HDR_OVERLAY")
+  printf 'hub-https header overlay present (compose.nginx-header.yaml): included in every compose call\n'
+elif [ -e "$HDR_REQUIRED" ]; then
+  printf 'REFUSED: the Hub HTTPS deployment requires the header overlay (compose.nginx-header.yaml), which is missing. Nothing was changed.\n' >&2
+  exit 1
+fi
+# END hub-https header overlay
+# Every compose call goes through this wrapper, so the overlay (when present) is always in the file list.
 dc_run() { "$DC" "${HDR_OVERLAY_ARGS[@]}" "$@"; }
 [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "--project must match ^[a-z0-9][a-z0-9_-]*$"
 [[ "$SITE" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "--site must be a site name (letters, digits, dots and dashes)"
