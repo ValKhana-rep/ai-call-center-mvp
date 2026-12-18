@@ -18,7 +18,8 @@
     "administrator": "Administrator",
     "ai_receptionist": "AI Receptionist",
     "ai_runtime": "AI Trusted Runtime",
-    "ai_automation": "AI Automation (n8n)"
+    "ai_automation": "AI Automation (n8n)",
+    "sysmgr_ai": "System Manager with AI Automation (mixed role, transcripts.md rule 3)"
   },
   "cells": [
     {"principal":"guest_a","surface":"HD Ticket","target":"ticket_a","action":"read","expect":"allow","status":"enforced","council_key":null,"gap_task":null,"note":""},
@@ -66,7 +67,7 @@
     {"principal":"agent_other","surface":"ToDo","target":"todo","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":"booking ToDo is Front Desk work (plan: no bell or indicator outside Front Desk)"},
     {"principal":"agent_other","surface":"Appointment","target":"appointment","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":"plan: Front Desk reads appointments; other teams do not"},
     {"principal":"agent_manager","surface":"HD Ticket","target":"ticket_a","action":"join_call","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":"C3 (2026-12-18): Agent Manager does not join calls (handoff.STAFF_ROLES)"},
-    {"principal":"agent_manager","surface":"Flow Pilot","target":"flow_pilot","action":"flow_role_eligible","expect":"council","status":"council","council_key":"mixed_manager_flow_refused","gap_task":null,"note":""},
+    {"principal":"agent_manager","surface":"Flow Pilot","target":"flow_pilot","action":"flow_role_eligible","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":"C3(c), 2026-12-18: mixed Flow and Desk approval refused"},
     {"principal":"agent_manager","surface":"AI Management Proposal","target":"any","action":"read","expect":"allow","status":"enforced","council_key":null,"gap_task":null,"note":""},
     {"principal":"supervisor","surface":"HD Ticket","target":"ticket_a","action":"read","expect":"deny","status":"gap","council_key":null,"gap_task":"S1-7","note":"plan target allow via Flow sanctioned read; native Desk read is refused (nod_access.ticket_has_permission)"},
     {"principal":"supervisor","surface":"HD Ticket","target":"ticket_other","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":""},
@@ -94,7 +95,7 @@
     {"principal":"sysmgr","surface":"Event","target":"event","action":"read","expect":"allow","status":"enforced","council_key":null,"gap_task":null,"note":""},
     {"principal":"sysmgr","surface":"ToDo","target":"todo","action":"read","expect":"allow","status":"enforced","council_key":null,"gap_task":null,"note":""},
     {"principal":"sysmgr","surface":"Flow Pilot","target":"flow_pilot","action":"flow_role_eligible","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":""},
-    {"principal":"sysmgr","surface":"Role","target":"acc_flow_pilot_role","action":"role_exists","expect":"council","status":"council","council_key":"acc_flow_pilot_role_exists","gap_task":null,"note":""},
+    {"principal":"sysmgr","surface":"Role","target":"acc_flow_pilot_role","action":"role_exists","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":"C3(d), 2026-12-18: ACC Flow Pilot is retired and never seeded"},
     {"principal":"ai_receptionist","surface":"HD Ticket","target":"ticket_a","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":""},
     {"principal":"ai_receptionist","surface":"HD Ticket","target":"ticket_a","action":"list","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":""},
     {"principal":"ai_receptionist","surface":"Comment","target":"comment_a","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":""},

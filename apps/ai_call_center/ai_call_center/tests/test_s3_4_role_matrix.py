@@ -17,6 +17,7 @@ never made an HD Customer Manager and no ticket is made by a guest). The session
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -55,7 +56,22 @@ GROUP_SURFACES: dict[str, frozenset[str]] = {
 MATRIX = rm.load_matrix()
 DEFAULTS = MATRIX["council_defaults"]
 PRINCIPALS = MATRIX["principals"]
-DOC_PATH = Path(__file__).resolve().parents[4] / "docs" / "generated" / "ROLE_MATRIX.md"
+
+
+def _doc_path() -> Path:
+	"""The committed markdown view. CI copies the app into the bench, so ``$GITHUB_WORKSPACE`` comes first."""
+	roots: list[Path] = []
+	if os.environ.get("GITHUB_WORKSPACE"):
+		roots.append(Path(os.environ["GITHUB_WORKSPACE"]))
+	roots.append(Path(__file__).resolve().parents[4])
+	for root in roots:
+		candidate = root / "docs" / "generated" / "ROLE_MATRIX.md"
+		if candidate.is_file():
+			return candidate
+	return roots[-1] / "docs" / "generated" / "ROLE_MATRIX.md"
+
+
+DOC_PATH = _doc_path()
 # Plan rows that cannot be cells yet (BUSINESS-ACCEPTANCE-PLAN.md section 3); each must appear in the deferral list.
 REQUIRED_DEFERRALS = (
 	"place a call",
@@ -124,7 +140,7 @@ def actual_allowed(cell: dict, fixture: Fixture) -> bool:
 	name = None if cell["target"] == rm.ANY else fixture.names.get(cell["target"])
 	with as_user(user):
 		if action in NATIVE_PTYPES:
-			return bool(frappe.has_permission(cell["surface"], action, doc=name, user=user, print_logs=False))
+			return bool(frappe.has_permission(cell["surface"], action, doc=name, user=user))
 		if action == "list":
 			return listed(cell["surface"], str(name), user)
 		if action == "escalation_recipient":
@@ -272,6 +288,7 @@ def build_fixture(test: BoundaryTestCase) -> Fixture:
 	users["ai_receptionist"] = residue.user("ai-receptionist", [boundary.AI_RECEPTIONIST]).user
 	users["ai_runtime"] = residue.user("ai-runtime", [boundary.AI_TRUSTED_RUNTIME]).user
 	users["ai_automation"] = residue.user("ai-automation", [boundary.AI_AUTOMATION]).user
+	users["sysmgr_ai"] = residue.user("sysmgr-ai", ["System Manager", boundary.AI_AUTOMATION]).user
 	fd = tickets.team([users["d05"], users["agent_manager"], users["supervisor"]])  # Front Desk
 	other = tickets.team([users["agent_other"]])
 	contact_a = guest_contact(tickets, users["guest_a"])
@@ -368,6 +385,11 @@ class TestRoleMatrix(BoundaryTestCase):
 		"""S1-8 hook (A-7): once the AI Call Transcript DocType exists its rows must exist and must pass."""
 		if frappe.db.exists("DocType", rm.TRANSCRIPT_DOCTYPE):
 			self.assertTrue(rm.TRANSCRIPT_ROWS, "AI Call Transcript exists but TRANSCRIPT_ROWS is empty (S1-8)")
+			missing = sorted(
+				{cell["target"] for cell in self.cells("transcript") if cell["target"] != rm.ANY}
+				- set(self.fixture.names)
+			)
+			self.assertEqual(missing, [], "S1-8 must create the records these targets name")
 			evaluate(self, self.cells("transcript"), self.fixture)
 
 
@@ -379,6 +401,7 @@ class TestRoleMatrixBooking(BookingToolsTestCase):
 		self.fixture = build_fixture(self)
 		booked = self.book_ok(self.verified_session(), next(self.slots))
 		appointment = str(booked["appointment_id"])
+		frappe.db.rollback()  # end the snapshot begun before the booking committed; the lookups below read it fresh
 		event = frappe.db.get_value("Appointment", appointment, "calendar_event")
 		todo = frappe.db.get_value(
 			"ToDo", {"reference_type": "Appointment", "reference_name": appointment}, "name"

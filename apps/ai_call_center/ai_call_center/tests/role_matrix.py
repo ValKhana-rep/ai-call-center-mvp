@@ -50,9 +50,10 @@ CELL_KEYS = frozenset(
 INVERTED_COUNCIL_KEYS = frozenset({"mixed_manager_flow_refused"})
 
 TRANSCRIPT_DOCTYPE = "AI Call Transcript"
-# O7 (owner ruling 2026-12-18): System Manager and Administrator MAY read transcript content; every other principal
-# is denied. The rows are the S1-8 hook (A-7): they are evaluated only once the DocType exists.
-TRANSCRIPT_READERS = frozenset({"sysmgr", "administrator"})
+# O7 (owner ruling 2026-12-18): Administrator, System Manager and Agent Manager (active HD Agent) MAY read
+# transcript content; an Agent reads one only with write on its ticket; every other principal is denied.
+# The rows are the S1-8 hook (A-7): they are evaluated only once the DocType exists.
+TRANSCRIPT_READERS = frozenset({"agent_manager", "sysmgr", "administrator"})
 TRANSCRIPT_PRINCIPALS = (
 	"guest_a",
 	"guest_b",
@@ -67,20 +68,31 @@ TRANSCRIPT_PRINCIPALS = (
 	"ai_receptionist",
 	"ai_runtime",
 	"ai_automation",
+	"sysmgr_ai",
 )
+# Per-record cells (the Agent rule): an Agent reads a transcript only with write on its ticket.
+# TRANSCRIPT_RECORD is the transcript of ticket_a, created by S1-8; the test requires that fixture record
+# before these rows are evaluated.
+TRANSCRIPT_RECORD = "transcript_a"
+TRANSCRIPT_EXPECT: dict[str, tuple[str, str]] = {
+	principal: (ANY, ALLOW if principal in TRANSCRIPT_READERS else DENY)
+	for principal in TRANSCRIPT_PRINCIPALS
+}
+TRANSCRIPT_EXPECT["d05"] = (TRANSCRIPT_RECORD, ALLOW)  # Front Desk agent with write on ticket_a
+TRANSCRIPT_EXPECT["agent_other"] = (TRANSCRIPT_RECORD, DENY)  # no write on ticket_a
 TRANSCRIPT_ROWS: list[dict] = [
 	{
 		"principal": principal,
 		"surface": TRANSCRIPT_DOCTYPE,
-		"target": ANY,
+		"target": target,
 		"action": "read",
-		"expect": ALLOW if principal in TRANSCRIPT_READERS else DENY,
+		"expect": expect,
 		"status": GAP,
 		"council_key": None,
 		"gap_task": "S1-8",
-		"note": "O7: transcript read for System Manager and Administrator only; S1-8 creates the DocType",
+		"note": "O7 and transcripts.md rules 3 and 5: S1-8 creates the DocType and the predicate",
 	}
-	for principal in TRANSCRIPT_PRINCIPALS
+	for principal, (target, expect) in TRANSCRIPT_EXPECT.items()
 ]
 
 

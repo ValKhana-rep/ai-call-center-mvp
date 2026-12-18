@@ -24,6 +24,15 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: test(acc): executable role and permission matrix (S3-4)
+
+- **Matrix (CI).** `tests/data/role_matrix.json` is one table (principal x surface x target x action) evaluated with `frappe.has_permission`, `get_list` and the ACC gates for fixture users: the two-guest portal isolation, D-05 and an Agent outside the team, Agent Manager, supervisor, `mis.mgr`, Sales, System Manager, the AI principals and a mixed System Manager + AI Automation principal. `docs/generated/ROLE_MATRIX.md` is the rendered view (`node scripts/render_role_matrix.mjs --check`). Gap cells (S1-7, S1-8) assert today's behaviour as a ratchet.
+- **C3 handoff change (Council, 2026-12-18).** `handoff.staff_refusal` refuses an Agent Manager outright (`handoff.NON_JOIN_ROLES`), even when Helpdesk also grants `Agent` to an active HD Agent, so a manager neither joins a call nor receives an escalation notice. Contract delta: `desk-methods.md` (lines 20, 68), `hold-capability.md` (line 22) and `transcripts.md` (rule 5 wording) in the approved contracts still name `Agent Manager` as a join role; they need the owner-approved contract update. docs/12 is updated here.
+- **ACC Flow Pilot.** The retired `ACC Flow Pilot` string is removed from `insights_security`, `role_guard`, `ai_principal_guard`, the root tests and docs/12; no code path depends on the role. The Hub binding check is a names-only follow-up (S3-5 / P-17). The two Flow Pilot cells are enforced (deny).
+- **Transcript rows (S1-8 hook).** Readers per owner ruling O7: Administrator, System Manager and Agent Manager; an Agent reads a transcript only with write on its ticket; rule 3 denies every other principal, mixed-role users included. The rows stay gap cells until S1-8 creates the DocType and the fixture record.
+- **Fixes.** The `frappe.has_permission` call no longer passes `print_logs`; the markdown drift check finds `docs/generated/ROLE_MATRIX.md` through `GITHUB_WORKSPACE` on CI; the booking fixture rolls back its snapshot before the Event and ToDo lookups.
+- **Test counts and floor.** `ai_call_center.tests.test_s3_4_role_matrix` has 12 test methods (`ci/frappe_shards.json`); `ci/frappe_min_tests.txt` 1726 to 1738, the sum of all shard counts.
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.

@@ -49,7 +49,7 @@ Generated from role_matrix.json; do not edit. Regenerate with `node scripts/rend
 | Agent outside the team (Agent, team OTHER) | ToDo | todo | read | deny | enforced |
 | Agent outside the team (Agent, team OTHER) | Appointment | appointment | read | deny | enforced |
 | Agent Manager (team FD) | HD Ticket | ticket_a | join_call | deny | enforced |
-| Agent Manager (team FD) | Flow Pilot | flow_pilot | flow_role_eligible | deny (pending Council: mixed_manager_flow_refused) | council |
+| Agent Manager (team FD) | Flow Pilot | flow_pilot | flow_role_eligible | deny | enforced |
 | Agent Manager (team FD) | AI Management Proposal | any | read | allow | enforced |
 | AI Team Supervisor (Nod-only, team FD) | HD Ticket | ticket_a | read | deny (gap: S1-7) | gap |
 | AI Team Supervisor (Nod-only, team FD) | HD Ticket | ticket_other | read | deny | enforced |
@@ -77,7 +77,7 @@ Generated from role_matrix.json; do not edit. Regenerate with `node scripts/rend
 | System Manager | Event | event | read | allow | enforced |
 | System Manager | ToDo | todo | read | allow | enforced |
 | System Manager | Flow Pilot | flow_pilot | flow_role_eligible | deny | enforced |
-| System Manager | Role | acc_flow_pilot_role | role_exists | deny (pending Council: acc_flow_pilot_role_exists) | council |
+| System Manager | Role | acc_flow_pilot_role | role_exists | deny | enforced |
 | AI Receptionist | HD Ticket | ticket_a | read | deny | enforced |
 | AI Receptionist | HD Ticket | ticket_a | list | deny | enforced |
 | AI Receptionist | Comment | comment_a | read | deny | enforced |
