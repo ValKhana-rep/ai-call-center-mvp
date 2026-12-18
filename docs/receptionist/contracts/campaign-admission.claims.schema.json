@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "acc-receptionist/1/campaign-admission.claims.schema.json",
+  "title": "Campaign admission JWT claims (HS256)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "iss",
+    "aud",
+    "iat",
+    "nbf",
+    "exp",
+    "jti",
+    "run",
+    "round",
+    "scenario",
+    "kind",
+    "max_call_s"
+  ],
+  "properties": {
+    "iss": {
+      "const": "acc-harness"
+    },
+    "aud": {
+      "const": "acc-call-admission"
+    },
+    "iat": {
+      "type": "integer"
+    },
+    "nbf": {
+      "type": "integer"
+    },
+    "exp": {
+      "type": "integer",
+      "description": "<= iat + 300"
+    },
+    "jti": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{22,64}$"
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^acc-ah-protocol-r[1-4]-[0-9]{8}$"
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4,
+      "description": "0 = canary/preflight dispatch"
+    },
+    "scenario": {
+      "enum": [
+        "AH-01",
+        "AH-02",
+        "AH-03",
+        "AH-04",
+        "AH-05",
+        "AH-06",
+        "AH-07",
+        "AH-08",
+        "canary"
+      ]
+    },
+    "kind": {
+      "enum": [
+        "protocol",
+        "rerun",
+        "canary"
+      ]
+    },
+    "max_call_s": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 600
+    }
+  }
+}
