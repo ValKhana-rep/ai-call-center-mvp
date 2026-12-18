@@ -42,6 +42,7 @@ TRUSTED_ROLE = "AI Trusted Runtime"
 TICKET = "HD Ticket"
 GRANT = "AI Handoff Grant"
 PATH = "/api/method/ai_call_center.api.handoff."
+RUNTIME_PATH = "/api/method/ai_call_center.api."
 LOG_CALL = "/api/method/ai_call_center.api.calls.log_call"
 END = "/api/method/ai_call_center.api.session.end_session"
 HEADER = sessions.SESSION_HEADER
@@ -118,7 +119,9 @@ class HandoffTestCase(BoundaryTestCase):
 		frappe.db.rollback()
 		key = frappe.db.get_value(TICKET, ticket, "acc_handoff_key") or ""
 		call_key, _, number = str(key).rpartition(":")
-		return {"call_key": call_key, "n": int(number or 0)}
+		# A ticket with no recorded escalation (e.g. a callback) still sends a well-formed escalation, so the
+		# server reaches its own refusal instead of rejecting the request body.
+		return {"call_key": call_key or "no-escalation", "n": int(number or 1)}
 
 	def ticket_status(self, ticket: str) -> str | None:
 		frappe.db.rollback()
@@ -154,11 +157,12 @@ class HandoffTestCase(BoundaryTestCase):
 		label: str = "rt",
 	) -> Any:
 		headers = {**(principal or self.runtime).auth, **session, **self.residue.correlation(label)}
+		path = RUNTIME_PATH if "." in method else PATH  # a dotted name is a method of another api module
 		if keyed:
 			headers["Idempotency-Key"] = key or unique("key")
 		if http_method == "GET":
-			return http("GET", f"{PATH}{method}", headers=headers, query=body)
-		return http("POST", f"{PATH}{method}", headers=headers, json_body=body or {})
+			return http("GET", f"{path}{method}", headers=headers, query=body)
+		return http("POST", f"{path}{method}", headers=headers, json_body=body or {})
 
 	def validate(self, token: str, session: dict[str, str], **kwargs: Any) -> Any:
 		return self.runtime_call("validate", {"handoff_token": token}, session=session, **kwargs)
@@ -341,12 +345,18 @@ class TestHappyPath(HandoffTestCase):
 		headers = {**self.agent.auth, **self.residue.correlation("race-1")}
 		with patch.object(handoff_api, "rfc3339", park_first_issuer):
 			first_thread, first_box = start_http(
-				"POST", f"{PATH}request_grant", headers=headers, json_body={"ticket_id": ticket, **self.escalation_of(ticket)}
+				"POST",
+				f"{PATH}request_grant",
+				headers=headers,
+				json_body={"ticket_id": ticket, **self.escalation_of(ticket)},
 			)
 			self.assertTrue(reached.wait(60), "the first issuer never reached its parking point")
 			second_headers = {**self.agent.auth, **self.residue.correlation("race-2")}
 			second_thread, second_box = start_http(
-				"POST", f"{PATH}request_grant", headers=second_headers, json_body={"ticket_id": ticket, **self.escalation_of(ticket)}
+				"POST",
+				f"{PATH}request_grant",
+				headers=second_headers,
+				json_body={"ticket_id": ticket, **self.escalation_of(ticket)},
 			)
 			wait_for_lock_waiter("%tabAI Session%FOR UPDATE%")  # the second one waits for the first
 			release.set()

@@ -165,6 +165,8 @@ def ensure_callback_rule() -> None:
 			rule.users = []
 			for user in members:
 				rule.append("users", {"user": user})
+			if rule.last_user not in members:
+				rule.last_user = None  # the round-robin pointer may name a removed or deleted user (link check)
 			rule.save(ignore_permissions=True)
 		return
 	rule = frappe.new_doc("Assignment Rule")
