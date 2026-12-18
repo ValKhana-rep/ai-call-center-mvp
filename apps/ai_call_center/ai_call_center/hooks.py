@@ -79,7 +79,11 @@ scheduler_events = {
 	"cron": {
 		"* * * * *": ["ai_call_center.delivery.run_scheduled", "ai_call_center.staff_sessions.retry_pending"],
 		# S1-9 (notifications.md §6): clear stale "customer on the line" flags (acc_call_live) every 5 minutes.
-		"*/5 * * * *": ["ai_call_center.api.calls.clear_stale_live"],
+		# S1-14: Flow daemon health alarm (flow_watchdog.py). Starts nothing; never raises.
+		"*/5 * * * *": [
+			"ai_call_center.api.calls.clear_stale_live",
+			"ai_call_center.flow_watchdog.check_flow_daemon",
+		],
 	},
 }
 

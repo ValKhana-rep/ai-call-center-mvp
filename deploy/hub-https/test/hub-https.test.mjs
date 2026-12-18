@@ -1345,6 +1345,7 @@ test("round 3 item 4: replaying the printed refresh rollback with the overlay en
 
 test("round 3 item 1 (both scripts): create-site.sh and refresh.sh carry one identical overlay block", () => {
   assert.equal(overlayBlock(REFRESH_SH), overlayBlock(CREATE_SITE_SH));
+  assert.equal(overlayBlock(REFRESH_SH), overlayBlock(join(REPO_ROOT, "deploy", "flow-cutover.sh")));
 });
 
 // ---- round 4 (Sol): marker must be verified before Compose, mount batch stops at the first failure, journal probe

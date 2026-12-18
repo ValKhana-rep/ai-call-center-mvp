@@ -52,6 +52,12 @@ SCHEDULED_JOBS: Final[tuple[ScheduledJob, ...]] = (
         interval_seconds=300,
         purpose="S1-9: clear stale customer-on-the-line flags (acc_call_live).",
     ),
+    ScheduledJob(
+        path="ai_call_center.flow_watchdog.check_flow_daemon",
+        frequency="*/5 * * * *",
+        interval_seconds=300,
+        purpose="S1-14: Flow daemon health alarm; starts nothing and never raises.",
+    ),
 )
 
 
