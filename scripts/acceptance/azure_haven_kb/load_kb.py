@@ -1,35 +1,46 @@
 """Azure Haven knowledge-base loader for Helpdesk (HD Article) on a Frappe site.
 
 Reads ``articles.USD.json`` (71 articles, every price labelled ``US$<amount>``), checks the approved
-digest (``approved_kb.sha256``, see ``kb.py``) and then, as Administrator through supported APIs only:
+digest (``approved_kb.sha256``, see ``kb.py``) and then, as Administrator through supported
+APIs only:
 
   1. creates the "Azure Haven: <category>" HD Article Categories,
-  2. creates or updates the resort articles as Published, keyed by the stable article id (the HD Article
+  2. creates or updates the resort articles as Published, keyed by the stable article id
+     (the HD Article
      ``name`` IS the id, e.g. ``AH-KB-013``, as the app's own seed does with ``flags.in_import``),
   3. approves them for the AI receptionist (see APPROVAL below),
-  4. unpublishes (status -> Draft, never deletes) every other HD Article that is Published, recording it
+  4. unpublishes (status -> Draft, never deletes) every other HD Article that is
+     Published, recording it
      by name in the report.
 
 Articles listed in ``kb.HELD`` are not loaded (their open decisions are recorded there).
 
-It is idempotent (a second run changes nothing) and has a read-only dry run. It never touches protected AI
+It is idempotent (a second run changes nothing) and has a read-only dry run. It never
+touches protected AI
 doctypes directly and never writes secrets; the report lists names only.
 
 APPROVAL. ``ai_call_center.kb_approval`` lets only holders of ``System Manager``/``Agent Manager``
-approve on the native save path and always refuses Administrator (``is_approver``). Two modes, chosen
+approve on the native save path and always refuses Administrator (``is_approver``). Two
+modes, chosen
 with ``--approver``:
 
-  --approver Administrator   (default) the same three approval fields that ``kb_approval.seed_approvals``
-                             writes (hash from ``kb_approval.content_hash``, approved_by "Administrator"),
+  --approver Administrator   (default) the same three approval fields that
+                             ``kb_approval.seed_approvals`` writes (hash from
+                             ``kb_approval.content_hash``, approved_by "Administrator"),
                              plus one ``AI Action Log`` row written through ``boundary.log_action``
-                             (action ``kb.article_approved``), because ``seed_approvals`` writes none.
-  --approver <user>          The native path: switch to that user, tick ``ai_kb_approve`` and save; the
-                             app enforces the policy and writes its own audit row. The user must hold
+                             (action ``kb.article_approved``), because
+                             ``seed_approvals`` writes none.
+  --approver <user>          The native path: switch to that user, tick
+                             ``ai_kb_approve`` and save; the
+                             app enforces the policy and writes its own audit row. The user
+                             must hold
                              System Manager or Agent Manager and must not be Administrator.
 
-Live run (inside the bench, with this directory on PYTHONPATH; see README.md for the exact command)::
+Live run (inside the bench, with this directory on PYTHONPATH; see README.md for the exact
+command)::
 
-    bench --site <SITE> execute azure_haven_kb.load_kb.run --kwargs "{'apply': True, 'report_dir': '<DIR>'}"
+    bench --site <SITE> execute azure_haven_kb.load_kb.run \
+        --kwargs "{'apply': True, 'report_dir': '<DIR>'}"
 
 Offline plan, no Frappe, against a simulated site with legacy clinic articles::
 
@@ -67,7 +78,9 @@ def now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def select_articles(data: dict[str, Any], extra_holds: dict[str, str]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+def select_articles(
+    data: dict[str, Any], extra_holds: dict[str, str]
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Articles to load and the held ones (with their reasons), in dataset order."""
     holds = {**kb.HELD, **extra_holds}
     keep: list[dict[str, Any]] = []
@@ -80,17 +93,20 @@ def select_articles(data: dict[str, Any], extra_holds: dict[str, str]) -> tuple[
     return keep, skipped
 
 
-def check_names_and_titles(data: dict[str, Any]) -> None:
-    """Refuse any article whose name (id) or title contains ':'.
+def check_names(data: dict[str, Any]) -> None:
+    """Refuse any article whose name (id) contains ':'.
 
-    Helpdesk's search index keys documents as ``doctype:name`` and splits them on ':' (``search.py``),
-    so a colon in a name breaks the lookup; titles are refused under the same rule. Nothing is written when
-    this raises. Only the ids are listed in the error (titles are not echoed)."""
-    bad = [a["id"] for a in data["articles"] if ":" in a["id"] or ":" in a["title"]]
+    Helpdesk's search index keys documents as ``doctype:name`` and splits them on ':'
+    (``search.py``), so a colon in a name breaks the lookup. HD Article and HD Article Category
+    use ``autoname: hash``, so the Frappe name is not derived from the title. The title is only
+    stored as the indexed ``subject`` field, so a colon in a title is accepted and kept unchanged
+    (the approved digest covers it). Nothing is written when this raises. Only ids are listed."""
+    bad = [a["id"] for a in data["articles"] if ":" in a["id"]]
     if bad:
         raise LoaderError(
-            f"{len(bad)} article(s) have ':' in the name or title, which is not allowed "
-            f"(helpdesk search splits ids on ':'); nothing was written. Affected: {', '.join(bad)}"
+            f"{len(bad)} article name(s) contain ':', which is not allowed "
+            "(helpdesk search splits document ids on ':'); nothing was written. "
+            f"Affected: {', '.join(bad)}"
         )
 
 
@@ -104,7 +120,7 @@ def run_load(
     legacy_status: str = "Draft",
 ) -> dict[str, Any]:
     """Apply (or with dry_run only plan) the load on backend ``be``. Returns the report."""
-    check_names_and_titles(data)
+    check_names(data)
     wanted, skipped = select_articles(data, extra_holds or {})
     ours = {a["id"] for a in data["articles"]}
     wanted_ids = {a["id"] for a in wanted}
@@ -173,7 +189,11 @@ def run_load(
                     if len(report["articles"]["created"]) == 1:
                         be.commit()  # the first insert is proven (name kept) before the rest
                 continue
-            diff = [f for f in ("title", "content", "category", "status") if not be.same_value(f, row.get(f), fields[f])]
+            diff = [
+                f
+                for f in ("title", "content", "category", "status")
+                if not be.same_value(f, row.get(f), fields[f])
+            ]
             if diff:
                 # previous_status lets rollback_kb.py restore the status (not title or content)
                 report["articles"]["updated"].append(
@@ -187,7 +207,9 @@ def run_load(
             be.commit()
 
         # 3. approvals
-        touched = set(report["articles"]["created"]) | {u["name"] for u in report["articles"]["updated"]}
+        touched = set(report["articles"]["created"]) | {
+            u["name"] for u in report["articles"]["updated"]
+        }
         for a in wanted:
             name = a["id"]
             if dry_run:
@@ -200,7 +222,9 @@ def run_load(
                 report["approval_already_current"].append(name)
                 continue
             if approver == ADMIN and not dry_run and be.was_revoked(name):
-                report["approval_skipped"].append({"name": name, "reason": "revoked by staff earlier; not re-approved"})
+                report["approval_skipped"].append(
+                    {"name": name, "reason": "revoked by staff earlier; not re-approved"}
+                )
                 continue
             if dry_run:
                 report["approved"].append({"name": name, "approver": approver, "planned": True})
@@ -233,7 +257,7 @@ def run_load(
 
         # 5. verification: what the receptionist's search can now see
         report["verification"] = verify(be, sorted(wanted_ids), dry_run)
-    except Exception as exc:  # noqa: BLE001 - report it, roll back the open phase, return a failed report
+    except Exception as exc:  # noqa: BLE001 - report, roll back the open phase, return failed
         report["errors"].append(f"{type(exc).__name__}: {exc}")
         try:
             be.rollback()
@@ -255,9 +279,12 @@ def run_load(
 
 
 def verify(be: Any, wanted_ids: list[str], dry_run: bool) -> dict[str, Any]:
-    """Names of the articles the AI search predicate (Published AND approved hash current) returns."""
+    """Names the AI search predicate returns (Published AND approved hash current)."""
     if dry_run:
-        return {"note": "dry run: nothing written, so nothing to verify; planned approvals are in 'approved'"}
+        return {
+            "note": "dry run: nothing written, so nothing to verify; "
+            "planned approvals are in 'approved'"
+        }
     visible = be.ai_visible()
     return {
         "ai_visible_count": len(visible),
@@ -267,7 +294,7 @@ def verify(be: Any, wanted_ids: list[str], dry_run: bool) -> dict[str, Any]:
     }
 
 
-# --------------------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------------------
 # Frappe backend (imported only when running inside a bench)
 
 
@@ -302,33 +329,57 @@ class FrappeBackend:
             raise LoaderError("must run as Administrator")
         for fieldname in (ka.APPROVED_HASH, ka.APPROVED_BY, ka.APPROVED_ON, ka.APPROVE, ka.REVOKE):
             if not f.get_meta(ARTICLE).has_field(fieldname):
-                raise LoaderError(f"HD Article has no field {fieldname}: the KB approval custom fields are missing")
+                raise LoaderError(
+                    f"HD Article has no field {fieldname}: "
+                    "the KB approval custom fields are missing"
+                )
         if not f.get_meta(ARTICLE).has_field("category"):
             raise LoaderError("HD Article has no 'category' field")
         if not f.get_meta(CATEGORY).has_field("category_name"):
             raise LoaderError("HD Article Category has no 'category_name' field")
         layout = {"Section Break", "Column Break", "Tab Break", "HTML", "Button"}
-        for dt, given in ((CATEGORY, {"category_name"}), (ARTICLE, {"title", "content", "status", "category"})):
+        for dt, given in (
+            (CATEGORY, {"category_name"}),
+            (ARTICLE, {"title", "content", "status", "category"}),
+        ):
             extra = [
                 d.fieldname
                 for d in f.get_meta(dt).fields
-                if d.reqd and d.fieldname not in given and d.fieldtype not in layout and not d.default
+                if (
+                    d.reqd
+                    and d.fieldname not in given
+                    and d.fieldtype not in layout
+                    and not d.default
+                )
             ]
             if extra:
-                warnings.append(f"{dt} has other mandatory field(s) without a default: {extra} (insert may fail)")
+                warnings.append(
+                    f"{dt} has other mandatory field(s) without a default: {extra} "
+                    "(insert may fail)"
+                )
         if approver != ADMIN:
             if not f.db.exists("User", approver) or not f.db.get_value("User", approver, "enabled"):
                 raise LoaderError(f"approver {approver!r} does not exist or is disabled")
             if not ka.is_approver(approver):
                 raise LoaderError(
-                    f"{approver!r} is not an authorized KB approver (needs System Manager or Agent Manager; "
+                    f"{approver!r} is not an authorized KB approver "
+                    "(needs System Manager or Agent Manager; "
                     "Administrator and AI principals are always refused)"
                 )
         return {"site": f.local.site, "warnings": warnings}
 
     def _fields(self) -> list[str]:
         ka = self.ka
-        return ["name", "title", "content", "status", "category", ka.APPROVED_HASH, ka.APPROVED_BY, ka.APPROVED_ON]
+        return [
+            "name",
+            "title",
+            "content",
+            "status",
+            "category",
+            ka.APPROVED_HASH,
+            ka.APPROVED_BY,
+            ka.APPROVED_ON,
+        ]
 
     def _norm(self, r: Any) -> dict[str, Any]:
         ka = self.ka
@@ -351,7 +402,8 @@ class FrappeBackend:
     def same_value(self, field: str, stored: Any, wanted: Any) -> bool:
         if (stored or "") == wanted:
             return True
-        if field in ("title", "content"):  # Text Editor content is sanitized on save; compare the sanitized form
+        # Text Editor content is sanitized on save; compare the sanitized form
+        if field in ("title", "content"):
             try:
                 from frappe.utils.html_utils import sanitize_html  # noqa: PLC0415
 
@@ -378,7 +430,8 @@ class FrappeBackend:
 
     def ai_visible(self) -> list[str]:
         rows = self.frappe.db.sql(
-            f"SELECT `name` FROM `tab{ARTICLE}` WHERE `status` = %s AND `{self.ka.APPROVED_HASH}` = {self.ka.SQL_CONTENT_HASH}",
+            f"SELECT `name` FROM `tab{ARTICLE}` "
+            f"WHERE `status` = %s AND `{self.ka.APPROVED_HASH}` = {self.ka.SQL_CONTENT_HASH}",
             (PUBLISHED,),
         )
         return sorted(r[0] for r in rows)
@@ -387,7 +440,10 @@ class FrappeBackend:
         try:
             from ai_call_center.api.kb import search_articles  # noqa: PLC0415
 
-            return {q: len(search_articles(q, 100, 0)) for q in ("Azure Haven", "check-in", "spa", "boardroom")}
+            return {
+                q: len(search_articles(q, 100, 0))
+                for q in ("Azure Haven", "check-in", "spa", "boardroom")
+            }
         except Exception as exc:  # noqa: BLE001 - a probe failure must not hide the load result
             return {"error": f"{type(exc).__name__}: {exc}"}
 
@@ -400,26 +456,35 @@ class FrappeBackend:
 
     def create_category(self, label: str) -> str:
         self._w()
-        doc = self.frappe.get_doc({"doctype": CATEGORY, "category_name": label}).insert(ignore_permissions=True)
+        doc = self.frappe.get_doc(
+            {"doctype": CATEGORY, "category_name": label}
+        ).insert(ignore_permissions=True)
         return str(doc.name)
 
     def create_article(self, name: str, fields: dict[str, Any]) -> None:
         self._w()
         f = self.frappe
         saved = f.flags.in_import, f.flags.mute_emails
-        f.flags.in_import = f.flags.mute_emails = True  # in_import keeps the committed name (as seeding.py does)
+        # in_import keeps the committed name (as seeding.py does)
+        f.flags.in_import = f.flags.mute_emails = True
         try:
-            doc = f.get_doc({"doctype": ARTICLE, "name": name, **fields}).insert(ignore_permissions=True)
+            doc = f.get_doc({"doctype": ARTICLE, "name": name, **fields}).insert(
+                ignore_permissions=True
+            )
         finally:
             f.flags.in_import, f.flags.mute_emails = saved
         if doc.name != name:
-            raise LoaderError(f"HD Article naming ignored the explicit name {name!r} (got {doc.name!r}); aborting")
+            raise LoaderError(
+                f"HD Article naming ignored the explicit name {name!r} "
+                f"(got {doc.name!r}); aborting"
+            )
 
     def update_article(self, name: str, fields: dict[str, Any]) -> None:
         self._w()
         doc = self.frappe.get_doc(ARTICLE, name)
         doc.update(fields)
-        doc.save(ignore_permissions=True)  # a changed title or content clears the approval and the app logs why
+        # a changed title or content clears the approval and the app logs why
+        doc.save(ignore_permissions=True)
 
     def set_status(self, name: str, status: str) -> None:
         self.update_article(name, {"status": status})
@@ -445,15 +510,22 @@ class FrappeBackend:
 
     def _approve_admin(self, name: str, reason: str) -> dict[str, Any]:
         f, ka = self.frappe, self.ka
-        row = f.db.get_value(ARTICLE, name, ["status", "title", "content", ka.APPROVED_HASH], as_dict=True)
+        row = f.db.get_value(
+            ARTICLE, name, ["status", "title", "content", ka.APPROVED_HASH], as_dict=True
+        )
         if not row or row.status != PUBLISHED:
             raise LoaderError(f"{name}: only a Published article can be approved")
         new_hash = ka.content_hash(row.title, row.content)
-        # the same write as kb_approval.seed_approvals (approval fields only, modified stamp untouched)
+        # the same write as kb_approval.seed_approvals
+        # (approval fields only, modified stamp untouched)
         f.db.set_value(
             ARTICLE,
             name,
-            {ka.APPROVED_HASH: new_hash, ka.APPROVED_BY: ADMIN, ka.APPROVED_ON: f.utils.now_datetime()},
+            {
+                ka.APPROVED_HASH: new_hash,
+                ka.APPROVED_BY: ADMIN,
+                ka.APPROVED_ON: f.utils.now_datetime(),
+            },
             update_modified=False,
         )
         from ai_call_center import boundary  # noqa: PLC0415
@@ -479,12 +551,15 @@ class FrappeBackend:
         )
 
 
-# --------------------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------------------
 # In-memory backend: the offline plan and the unit tests (same interface as FrappeBackend)
 
 
 class MemoryBackend:
-    """Simulates the parts of Helpdesk and kb_approval the loader uses. It is not a Frappe emulation."""
+    """Simulates the parts of Helpdesk and kb_approval the loader uses.
+
+    It is not a Frappe emulation.
+    """
 
     def __init__(self, seed_legacy: bool = True) -> None:
         self.readonly = True
@@ -531,7 +606,10 @@ class MemoryBackend:
     def preflight(self, approver: str) -> dict[str, Any]:
         if approver != ADMIN:
             raise LoaderError(f"approver {approver!r} is not used by the offline simulation")
-        return {"site": "memory", "warnings": ["offline simulation (no Frappe): planned against a legacy clinic seed"]}
+        return {
+            "site": "memory",
+            "warnings": ["offline simulation (no Frappe): planned against a legacy clinic seed"],
+        }
 
     def list_articles(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self.articles.values()]
@@ -588,9 +666,9 @@ class MemoryBackend:
     def update_article(self, name: str, fields: dict[str, Any]) -> None:
         self._w()
         r = self.articles[name]
-        changed = any(r[k] != v for k, v in fields.items() if k in ("title", "content")) or fields.get(
-            "status", PUBLISHED
-        ) != PUBLISHED
+        content_changed = any(r[k] != v for k, v in fields.items() if k in ("title", "content"))
+        status_changed = fields.get("status", PUBLISHED) != PUBLISHED
+        changed = content_changed or status_changed
         r.update(fields)
         if changed and r["approved_hash"]:
             r["approved_hash"] = r["approved_by"] = r["approved_on"] = None
@@ -609,7 +687,7 @@ class MemoryBackend:
         return {"mode": "administrator", "audit_row": f"LOG-{len(self.audit)}"}
 
 
-# --------------------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------------------
 # CLI and entry points
 
 
@@ -644,10 +722,10 @@ def run(
     report_dir: str | None = None,
     offline: bool = False,
 ) -> dict[str, Any]:
-    """Entry point for ``bench execute azure_haven_kb.load_kb.run --kwargs "{...}"`` and for main().
+    """Entry point for ``bench execute azure_haven_kb.load_kb.run`` and for main().
 
-    Without ``apply=True`` (or with ``dry_run=True``) nothing is written. Refuses to run when the dataset
-    does not match the committed approved digest."""
+    Without ``apply=True`` (or with ``dry_run=True``) nothing is written. Refuses to run when
+    the dataset does not match the committed approved digest."""
     if legacy_status not in LEGACY_STATUSES:
         raise LoaderError(f"legacy_status must be one of {LEGACY_STATUSES}")
     live = bool(apply) and not dry_run
@@ -673,13 +751,24 @@ def run(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="azure_haven_kb.load_kb", description=__doc__.split("\n")[0] if __doc__ else "")
+    p = argparse.ArgumentParser(
+        prog="azure_haven_kb.load_kb",
+        description=__doc__.split("\n")[0] if __doc__ else "",
+    )
     p.add_argument("--data", default=str(kb.DATASET))
     p.add_argument("--site", default="", help="Frappe site name (required unless --offline)")
     p.add_argument("--dry-run", action="store_true", help="read-only plan (the default)")
     p.add_argument("--apply", action="store_true", help="write the changes")
-    p.add_argument("--offline", action="store_true", help="no Frappe: plan against a simulated legacy clinic site")
-    p.add_argument("--approver", default=ADMIN, help="Administrator (default) or a KB approver user (native path)")
+    p.add_argument(
+        "--offline",
+        action="store_true",
+        help="no Frappe: plan against a simulated legacy clinic site",
+    )
+    p.add_argument(
+        "--approver",
+        default=ADMIN,
+        help="Administrator (default) or a KB approver user (native path)",
+    )
     p.add_argument("--exclude", default="", help="comma list of extra article ids to hold back")
     p.add_argument("--legacy-status", default="Draft", choices=list(LEGACY_STATUSES))
     p.add_argument("--report-dir", default=None, help="write the JSON report into this directory")

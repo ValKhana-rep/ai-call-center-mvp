@@ -5,7 +5,8 @@ Pure Python with no Frappe import, so the repository suite and the Hub preflight
 * ``articles.USD.json`` is the reviewed dataset (71 articles, every price labelled ``US$<amount>``).
 * ``price_snapshot.json`` is a committed copy of the website price table (content/site-data.mjs).
   The tests read the snapshot, never the website repository.
-* ``approved_kb.sha256`` holds the digest of the articles the loader loads (:func:`approved_digest`).
+* ``approved_kb.sha256`` holds the digest of the articles the loader loads
+  (:func:`approved_digest`).
   The loader refuses to run when the dataset no longer matches it, and preflight can run
   ``python -m azure_haven_kb.kb --verify`` for the same check.
 
@@ -42,12 +43,18 @@ HELD: dict[str, str] = {
     "AH-KB-005": (
         "placeholder number +1 (876) 000-0000 (WI-12) and mutually exclusive with AH-KB-070 (HY-08)"
     ),
-    "AH-KB-067": "owner decision on how the agent describes the website chat Wren (WI-14); chat untested",
+    "AH-KB-067": (
+        "owner decision on how the agent describes the website chat Wren (WI-14); chat untested"
+    ),
     "AH-KB-068": "synthetic cancellation rule for non-stay items; owner decision D-03 pending",
     "AH-KB-070": (
-        "fictional front-desk number not yet decided (D-02); the website publishes a different number"
+        "fictional front-desk number not yet decided (D-02); "
+        "the website publishes a different number"
     ),
-    "AH-KB-071": "synthetic safety steps; owner approval and the paired safety-routing change (D-05) pending",
+    "AH-KB-071": (
+        "synthetic safety steps; owner approval and the paired safety-routing change "
+        "(D-05) pending"
+    ),
 }
 
 CLINIC_WORDS = re.compile(r"clinic", re.IGNORECASE)
@@ -59,7 +66,10 @@ class DatasetError(Exception):
 
 
 def excerpt_length(body: str) -> int:
-    """Length of the text kb.search_kb returns as the excerpt source (tags stripped, spaces collapsed)."""
+    """Length of the text kb.search_kb returns as the excerpt source.
+
+    Tags are stripped and spaces are collapsed.
+    """
     return len(" ".join(re.sub(r"<[^>]*>", "", body).split()))
 
 
@@ -105,8 +115,12 @@ def loaded_articles(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def approved_digest(articles: list[dict[str, Any]]) -> str:
-    """Digest of the approved content: one ``id<TAB>content_hash`` line per article, sorted by id."""
-    lines = [f"{a['id']}\t{content_hash(a['title'], a['body'])}\n" for a in sorted(articles, key=lambda a: a["id"])]
+    """Digest of the approved content: one ``id<TAB>content_hash`` line per article,
+    sorted by id."""
+    lines = [
+        f"{a['id']}\t{content_hash(a['title'], a['body'])}\n"
+        for a in sorted(articles, key=lambda a: a["id"])
+    ]
     return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
 
 
@@ -178,7 +192,10 @@ def check_price_parity(data: dict[str, Any], snapshot: dict[str, Any]) -> list[s
 
 
 def boardroom_capacities(text: str) -> list[int]:
-    """Numbers stated as the boardroom-day headcount in ``text`` (e.g. "20 people for a boardroom")."""
+    """Numbers stated as the boardroom-day headcount in ``text``.
+
+    Example: "20 people for a boardroom".
+    """
     return [int(m) for m in re.findall(r"(\d+) (?:people |guests )?for a boardroom", text)]
 
 
@@ -191,7 +208,10 @@ def check_content_rules(data: dict[str, Any]) -> list[str]:
             problems.append(f"{a['id']}: mentions a clinic (not an Azure Haven article)")
         for capacity in boardroom_capacities(text):
             if capacity != BOARDROOM_CAPACITY:
-                problems.append(f"{a['id']}: boardroom capacity {capacity}, owner ruling is {BOARDROOM_CAPACITY}")
+                problems.append(
+                    f"{a['id']}: boardroom capacity {capacity}, "
+                    f"owner ruling is {BOARDROOM_CAPACITY}"
+                )
     return problems
 
 

@@ -1,7 +1,7 @@
 """Azure Haven KB load rollback: restores what the loader's report recorded (in-memory backend).
 
-Offline. No Frappe, no network, no credentials. The loader runs first (on a colon-free copy of the
-dataset, see ``test_azure_haven_kb.py``), then the rollback is planned and applied on the same site.
+Offline. No Frappe, no network, no credentials. The loader runs first (on the committed
+dataset), then the rollback is planned and applied on the same site.
 """
 
 from __future__ import annotations
@@ -23,16 +23,9 @@ def data() -> dict[str, Any]:
     return kb.load_dataset()
 
 
-def _colonless(data: dict[str, Any]) -> dict[str, Any]:
-    changed = copy.deepcopy(data)
-    for article in changed["articles"]:
-        article["title"] = article["title"].replace(":", " -")
-    return changed
-
-
 def _loaded(data: dict[str, Any]) -> tuple[load_kb.MemoryBackend, dict[str, Any]]:
     backend = load_kb.MemoryBackend()
-    report = load_kb.run_load(backend, _colonless(data), dry_run=False)
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
     assert not report.get("failed"), report["errors"]
     return backend, report
 
@@ -123,7 +116,7 @@ def test_a_title_or_content_change_is_reported_not_reverted(data: dict[str, Any]
         "approved_by": None,
         "approved_on": None,
     }
-    report = load_kb.run_load(backend, _colonless(data), dry_run=False)
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
     updated = {u["name"]: u for u in report["articles"]["updated"]}
     assert updated["AH-KB-001"]["previous_status"] == "Draft"
     result = rollback_kb.run_rollback(backend, report, dry_run=False)
@@ -136,7 +129,7 @@ def test_a_title_or_content_change_is_reported_not_reverted(data: dict[str, Any]
 
 def test_a_dry_run_load_report_is_refused(data: dict[str, Any]) -> None:
     backend = load_kb.MemoryBackend()
-    report = load_kb.run_load(backend, _colonless(data), dry_run=True)
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=True)
     with pytest.raises(load_kb.LoaderError, match="not an applied load"):
         rollback_kb.run_rollback(backend, report, dry_run=False)
     assert backend.writes == 0
