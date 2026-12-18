@@ -7,7 +7,9 @@
 // timer is not armed for that instant. It also fails when a table row is covered by no vector,
 // or when a hang-up of either role is missing for some state. Static rules: staff publishing is granted
 // only into a staff floor and never into staff_hold; a never-connected end writes no call log and no
-// transcript; every other end confirms its final writes (worker.await_finalization) before end_session.
+// transcript; every other end confirms its final writes (worker.await_finalization) before end_session;
+// job.shutdown runs only once the room is deleted and the finalization is done. A vector step may mark a
+// timer input `queued: true` (it fired before the previous input was consumed and carries a stale stamp).
 //
 // Usage: node docs/receptionist/contracts/tools/check-call-state.mjs [path/to/vectors.json]
 // Node 20+ only, no dependencies. This is a reference model for the contract, not product code:
@@ -44,7 +46,12 @@ function remainingWindow(ctx, s, now) {
 }
 
 const GUARDS = {
+  cap_expired: (c, e) => e.claims === "expired",
   cap_claims_stale: (c, e) => e.claims === "stale",
+  finalized: (c) => c.finalized,
+  not_finalized: (c) => !c.finalized,
+  room_deleted: (c) => c.room_deleted,
+  room_not_deleted: (c) => !c.room_deleted,
   verify_stale: (c, e) => c.verify === "none" || e.check !== c.verify_seq,
   cap_epoch_stale: (c, e) => e.epoch !== c.epoch,
   sid_stale: (c, e, name) => {
@@ -127,6 +134,8 @@ function applyCtx(op, ctx, e) {
   }
   else if (op === "connected_at=now") ctx.connected_at = ctx.now;
   else if (op === "rejoins+1") ctx.rejoins += 1;
+  else if (op === "room_deleted") ctx.room_deleted = true;
+  else if (op === "finalized") ctx.finalized = true;
   else if (op === "guest_present") { ctx.guest.present = true; if (e.sid) ctx.guest.sid = e.sid; }
   else if (op === "guest_absent") ctx.guest.present = false;
   else if (op === "staff_present") {
@@ -155,8 +164,8 @@ function step(ctx, s, ev, where) {
   if (row.end_reason) { ctx.end_reason = row.end_reason; ctx.end_by = row.end_by; }
   for (const op of row.ctx || []) applyCtx(op, ctx, ev);
   for (const t of row.timers?.cancel || []) {
-    if (t === "*") ctx.timers = {};
-    else delete ctx.timers[t];
+    if (t === "*") { Object.assign(ctx.cancelled, ctx.timers); ctx.timers = {}; }
+    else { if (ctx.timers[t] !== undefined) ctx.cancelled[t] = ctx.timers[t]; delete ctx.timers[t]; }
   }
   for (const t of row.timers?.start || []) {
     const at = timerDeadline(t, ctx, s, ctx.now);
@@ -178,7 +187,7 @@ function runVector(v) {
     now: 0, state: "connecting", floor: "none", hold: null, agent_phase: "starting", notice: null,
     epoch: 1, escalations: 0, invite_attempt: 0, answered: false, recovery_reason: null,
     recovery_origin: null, recovery_attempt: 0, verify: "none", verify_seq: 0, end_reason: null, end_by: null,
-    connected_at: 0, rejoins: 0,
+    connected_at: 0, rejoins: 0, finalized: false, room_deleted: false, cancelled: {},
     guest: { present: false, sid: null }, staff: { present: false, sid: null, identity: null },
     timers: { connect_timeout: s.connect_timeout_ms },
   };
@@ -192,7 +201,14 @@ function runVector(v) {
     if (st.at < ctx.now) fail(where, "time goes backwards");
     const due = Object.entries(ctx.timers).filter(([, at]) => at < st.at).map(([n]) => n);
     if (due.length) fail(where, `unlisted timer(s) would fire first: ${due.join(", ")}`);
-    if (st.event.startsWith("timer.")) {
+    if (st.event.startsWith("timer.") && st.queued) {
+      // A timer input that fired and was queued before the previous input was consumed: its timer was
+      // cancelled by that input, at or after its deadline. It must carry a stale stamp.
+      const t = st.event.slice("timer.".length);
+      if (ctx.cancelled[t] === undefined || ctx.cancelled[t] > st.at) fail(where, `queued timer ${t} was not cancelled at or after its deadline`);
+      if (st.check !== "stale") fail(where, "a queued timer input behind its cancellation must be stale");
+      delete ctx.cancelled[t];
+    } else if (st.event.startsWith("timer.")) {
       const t = st.event.slice("timer.".length);
       if (ctx.timers[t] !== st.at) fail(where, `timer ${t} armed for ${ctx.timers[t]}, vector says ${st.at}`);
       delete ctx.timers[t];
@@ -204,7 +220,7 @@ function runVector(v) {
       else if (input.epoch === "stale") input.epoch = ctx.epoch - 1;
       if (input.claims === undefined) input.claims = "current";
     }
-    if (input.event === "floor.verified") {
+    if (input.event === "floor.verified" || input.event === "timer.floor_verify") {
       // A silence-check result carries the stamp of the check it answers: "current" or "stale".
       input.check = input.check === "stale" ? ctx.verify_seq - 1 : ctx.verify_seq;
     }
@@ -252,6 +268,11 @@ for (const row of doc.transitions) {
     if (at("worker.await_finalization") < 0 || at("frappe.end_session") !== row.effects.length - 1 || at("worker.await_finalization") !== row.effects.length - 2) {
       fail(where, "end_session must be the last effect, right after worker.await_finalization");
     }
+  }
+}
+for (const row of doc.transitions) {
+  if (row.effects.includes("job.shutdown") && !["finalized", "room_deleted"].includes(row.guard)) {
+    fail(`row ${row.id}`, "job.shutdown only after both the room deletion and the finalization");
   }
 }
 for (const row of doc.transitions) {
