@@ -102,6 +102,14 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Fix.** `session_policy.room_options()` sets `text_output=False` beside `text_input=False`. It is the only place `RoomOptions` is built for the receptionist's `AgentSession`, and `start_session` passes it. No other behaviour changes.
 - **Tests.** `agent/tests/test_session_policy.py`: `test_the_room_text_output_is_off_so_transcripts_are_not_published_to_the_room` (the options passed to `session.start` and `room_options()` have text output off) and `test_only_the_session_policy_builds_room_options_for_the_agent_session` (a new room-options construction site anywhere in `agent/src` fails until it goes through the policy).
 
+## Unreleased: feat(acceptance): S3-12 Azure Haven synthetic data loader and P-07 baseline check
+
+- **Loader.** `scripts/acceptance/azure_haven_synthetic.py` loads the synthetic Azure Haven demo set (25 guests, 12 CRM Leads, 30 HD Tickets, 20 spa Appointments on the S3-1 treatment codes) onto native doctypes of one named site. Dry-run by default; `--apply` needs `--confirm-site`, and the site must carry the site-config flag `azure_haven_synthetic_site`.
+- **Safety.** Preflight is fail-closed and writes nothing for a legacy load (tagged records without a ref tag), a site loaded for another window start, or appointments that are no longer in the future. A load commits only when every step succeeds. Appointments are inserted inside the native booking write guard (`ai_booking_write`).
+- **Baseline.** `--check-baseline` runs the P-07 checks: tagged counts, future appointments, and US$ (no JMD) labels.
+- **Docs.** `scripts/acceptance/README.md` gives the backup-before-apply and restore-as-rollback steps.
+- **Tests.** `tests/test_azure_haven_synthetic.py` (InMemoryBackend, no Frappe).
+
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
 - **Finding (S-2, PR #81 review triage).** When the T17 egress shape check replaced a completed Flow tool result with `flow_result_shape`, the request had no error set, so `boundary.after_request` wrote the X-08 success row for a result the model never received.

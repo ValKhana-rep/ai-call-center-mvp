@@ -41,6 +41,7 @@ as a full pass while elements are missing. What each row can reach:
 
 | File | Purpose | Calls the network |
 |---|---|---|
+| `azure_haven_synthetic.py` | Azure Haven synthetic demo data loader and P-07 baseline check (S3-12). Dry-run by default; `--apply` needs `--confirm-site`; preflight refuses legacy or re-windowed loads | only inside a bench context (`frappe`) |
 | `acc_envelope.py` | Parse envelopes and counts, mask Appointment names, classify refusals (pure) | no |
 | `acc_config.py` | Read names, load env file and env vars, endpoint/scheme/contact/Docker-name guards, hide secrets | no |
 | `acc_client.py` | Stdlib HTTP client; percent-encodes resource paths (`resource_path`); enforces the contract (keyed methods always send an `Idempotency-Key`; the HTTP verb is the contract's); **never follows a redirect** (any 3xx is a failure) | only when not dry-run |
@@ -60,6 +61,34 @@ as a full pass while elements are missing. What each row can reach:
 | `acc_frappe_boundary.py` | Frappe-boundary probes (`FB-NET-01..05`, `FB-ISO-01`, `FB-AUTH-01`; requires explicit `--probe-host`, `--ingress-port`, and `--mcp-mode {disabled,nod-allowlist}`; binds probe target to `base_url` + live-target control; all HTTP probes use direct no-proxy HTTP; HTTP probes leave `AI Action Log` audit rows so not strictly zero-write). **Note:** real `G-48` (`NET-01..05`, `ISO-03`, `AUTH-06`) is the Nod isolation probe set run on the Hub via the Hub/operator script `isolation-probes.sh` (not in this repo: `OWNER_SUDO_WINDOW=1 isolation-probes.sh <group|all> <out_dir>`). | yes (non-destructive; leaves audit rows) |
 
 Tests: `tests/test_acceptance_*.py` (root pytest). Run `uv run pytest`.
+
+## Azure Haven synthetic data (S3-12)
+
+`azure_haven_synthetic.py` loads the synthetic Azure Haven demo set (25 guests with Customer and Contact,
+12 historic CRM Leads, 30 Helpdesk tickets routed to Front Desk, 20 spa Appointments with their Events) onto
+one named site, then runs the P-07 baseline check. Every record is tagged `azure-haven-synthetic` and
+`azure-haven-synthetic:<ref>`. It never deletes anything.
+
+- **Target site.** Name it with `--site`. The site must also carry the site-config flag
+  `azure_haven_synthetic_site`, which the operator sets on that one site and no other:
+  `bench --site <site> set-config azure_haven_synthetic_site 1`. A site without the flag is refused with no
+  writes, dry-run included.
+- **Backup before `--apply`.** Take a backup with files first:
+  `bench --site <site> backup --with-files`. The loader does not delete, so this backup is the rollback.
+- **Apply.** `--apply` writes only when `--confirm-site` repeats `--site`. A load is committed only when every
+  step succeeds. A failed step rolls the whole run back.
+- **Re-runs.** A re-run with the same window start creates nothing that exists. Preflight refuses, before any
+  write, a site with a tagged record that has no ref tag (a legacy load), a site loaded for another window start,
+  and existing synthetic appointments that are no longer in the future. There is no in-place refresh.
+- **Rollback and re-window.** Restore the pre-load backup with `bench --site <site> restore` (see the bench
+  documentation for the file arguments), then load again with the new `--window-start`.
+- **Output.** Counts, refs and check names only. No guest names, e-mails or phone numbers.
+
+```
+python3 scripts/acceptance/azure_haven_synthetic.py --site <site> --window-start YYYY-MM-DD
+python3 scripts/acceptance/azure_haven_synthetic.py --site <site> --confirm-site <site> --window-start YYYY-MM-DD --apply
+python3 scripts/acceptance/azure_haven_synthetic.py --site <site> --window-start YYYY-MM-DD --check-baseline
+```
 
 ## Prerequisites
 
