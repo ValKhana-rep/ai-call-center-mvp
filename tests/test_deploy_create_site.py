@@ -1,6 +1,9 @@
-"""Static tests for deploy/create-site.sh: the compose project parameter and the Flow preflight (S1-14, section 12).
+"""Static tests for deploy/create-site.sh.
 
-create-site.sh has no test hook, so these read the script. The realtime ordering tests stay in test_deploy_realtime.py.
+Covers the compose project parameter and the Flow preflight (S1-14, section 12).
+
+create-site.sh has no test hook, so these read the script. The realtime ordering tests stay in
+test_deploy_realtime.py.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ def test_no_literal_frappe_project_remains() -> None:
 
 def test_compose_project_defaults_to_frappe_and_is_validated() -> None:
     assert 'COMPOSE_PROJECT="${COMPOSE_PROJECT:-frappe}"' in TEXT
-    assert '^[a-z0-9][a-z0-9_-]*$' in TEXT
+    assert "^[a-z0-9][a-z0-9_-]*$" in TEXT
     assert "COMPOSE_PROJECT must match" in TEXT
     validation = TEXT.index('if ! [[ "${COMPOSE_PROJECT}" =~')
     assert validation < TEXT.index("FRAPPE_COMPOSE=(")
@@ -38,8 +41,11 @@ def test_preflight_requires_a_running_backend_in_the_named_project() -> None:
 
 
 def test_a_local_running_daemon_is_refused_with_a_pointer_to_the_cutover() -> None:
-    assert "a local Flow daemon is running; run deploy/flow-cutover.sh (deploy/README.md section 12) instead" in TEXT
-    assert 'bench flow-server status' in TEXT
+    assert (
+        "a local Flow daemon is running; run deploy/flow-cutover.sh "
+        "(deploy/README.md section 12) instead"
+    ) in TEXT
+    assert "bench flow-server status" in TEXT
     assert '[[ "${flow_status_out}" == "flow server running on "* ]]' in TEXT
 
 
@@ -49,8 +55,14 @@ def test_a_backend_without_the_flow_runtime_mount_is_refused() -> None:
 
 
 def test_flow_settings_are_written_only_when_they_differ() -> None:
-    assert 'if [ "${flow_manager}" != supervisor ]; then backend bench set-config -g flow_server_manager supervisor; fi' in TEXT
-    assert 'if [ "${flow_url}" != "http://backend:8000" ]; then backend bench set-config -g flow_server_url http://backend:8000; fi' in TEXT
+    assert (
+        'if [ "${flow_manager}" != supervisor ]; then '
+        "backend bench set-config -g flow_server_manager supervisor; fi"
+    ) in TEXT
+    assert (
+        'if [ "${flow_url}" != "http://backend:8000" ]; then '
+        "backend bench set-config -g flow_server_url http://backend:8000; fi"
+    ) in TEXT
 
 
 def test_flow_server_starts_after_the_settings_and_before_the_migrate() -> None:
@@ -62,13 +74,15 @@ def test_flow_server_starts_after_the_settings_and_before_the_migrate() -> None:
 
 
 def test_no_unconditional_flow_write_remains() -> None:
-    # The old script set both keys on every run, with no preflight. Each write now sits behind a comparison.
+    # The old script set both keys on every run, with no preflight.
+    # Each write now sits behind a comparison.
     lines = [line for line in TEXT.splitlines() if "set-config -g flow_server" in line]
     assert lines, "the settings are still written when they differ"
     assert all(line.strip().startswith("if ") for line in lines), lines
 
 
-# ---- behavioural: the Flow block of create-site.sh, run on its own against stubs (POSIX only; CI runs it on Linux)
+# ---- behavioural: the Flow block of create-site.sh, run on its own against stubs
+# (POSIX only; CI runs it on Linux)
 
 FLOW_BLOCK_STUB = r"""set -euo pipefail
 LOG="$1"; COMMON="$2"
@@ -101,8 +115,16 @@ def _flow_block() -> str:
 @pytest.mark.parametrize(
     ("common", "expect_writes"),
     [
-        ({"redis_queue": "redis://redis-queue:6379"}, True),  # both Flow keys unset: must not exit under set -e
-        ({"redis_queue": "x", "flow_server_manager": "supervisor", "flow_server_url": "http://backend:8000"}, False),
+        # both Flow keys unset: must not exit under set -e
+        ({"redis_queue": "redis://redis-queue:6379"}, True),
+        (
+            {
+                "redis_queue": "x",
+                "flow_server_manager": "supervisor",
+                "flow_server_url": "http://backend:8000",
+            },
+            False,
+        ),
     ],
     ids=["keys-unset", "keys-already-set"],
 )
@@ -116,8 +138,16 @@ def test_the_flow_block_survives_unset_keys_and_writes_only_what_differs(
     script = tmp_path / "flow-block.sh"
     script.write_text(FLOW_BLOCK_STUB + _flow_block(), encoding="utf-8", newline="\n")
     result = subprocess.run(  # noqa: S603
-        ["bash", script.as_posix(), log.as_posix(), conf.as_posix()],
-        capture_output=True, text=True, timeout=60, check=False,
+        [  # noqa: S607 (bash from PATH: this test runs on the Linux CI runner)
+            "bash",
+            script.as_posix(),
+            log.as_posix(),
+            conf.as_posix(),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     calls = log.read_text(encoding="utf-8").splitlines()

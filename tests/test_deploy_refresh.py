@@ -65,7 +65,9 @@ def _bash() -> str | None:
     found = shutil.which("bash")
     if not found:
         return None
-    probe = subprocess.run([found, "-c", "uname -s"], capture_output=True, text=True, check=False)  # noqa: S603
+    probe = subprocess.run(  # noqa: S603
+        [found, "-c", "uname -s"], capture_output=True, text=True, check=False
+    )
     if probe.returncode != 0:
         return None
     if sys.platform == "win32" and "Linux" in probe.stdout:
@@ -201,7 +203,8 @@ def test_script_has_no_host_specific_or_secret_material() -> None:
 def test_helper_files_are_shipped_under_deploy_refresh() -> None:
     for name in ("postcheck.py", "fixtures.py"):
         assert (REPO_ROOT / "deploy" / "refresh" / name).is_file(), name
-    # The Flow library is copied next to postcheck.py like realtime_conf.py (deploy/README.md section 8).
+    # The Flow library is copied next to postcheck.py like realtime_conf.py
+    # (deploy/README.md section 8).
     assert (REPO_ROOT / "deploy" / "lib" / "flow_cutover.sh").is_file()
     assert 'FLOW_LIB="$REFRESH_DIR/flow_cutover.sh"' in TEXT
     assert "cp /path/to/checkout/deploy/lib/flow_cutover.sh ." in (
@@ -213,7 +216,9 @@ def test_helper_files_are_shipped_under_deploy_refresh() -> None:
 
 
 def test_flow_library_is_sourced_in_preflight_and_its_project_must_be_acc_demo() -> None:
-    assert TEXT.index('source "$FLOW_LIB"') < TEXT.index("# ---- a) the target must be on origin/main")
+    assert TEXT.index('source "$FLOW_LIB"') < TEXT.index(
+        "# ---- a) the target must be on origin/main"
+    )
     assert 'PROJECT" = acc-demo ]' in TEXT
     assert "flow_layer_present" in TEXT
 
@@ -221,7 +226,8 @@ def test_flow_library_is_sourced_in_preflight_and_its_project_must_be_acc_demo()
 def test_no_unconditional_flow_ownership_write_remains() -> None:
     assert "apply_flow_common" not in TEXT
     assert "set-config -g flow_server_manager supervisor" not in TEXT, (
-        "the supervisor write is only in the library, behind the layer gate and the pre-cutover stop"
+        "the supervisor write is only in the library, "
+        "behind the layer gate and the pre-cutover stop"
     )
     assert 'if [ "$FLOW_LAYER" = 1 ]; then flow_apply_settings; fi' in TEXT
 
@@ -257,7 +263,11 @@ def test_flow_steps_run_in_the_documented_order() -> None:
 
 
 def test_the_flow_snapshot_is_written_after_the_backup_and_before_the_pause() -> None:
-    assert TEXT.index('take_backup "$SNAP"') < TEXT.index('flow_save flow-pre.txt') < TEXT.index("  flow_pause\n")
+    assert (
+        TEXT.index('take_backup "$SNAP"')
+        < TEXT.index("flow_save flow-pre.txt")
+        < TEXT.index("  flow_pause\n")
+    )
 
 
 def test_converge_forces_the_recreate_when_a_flow_mount_is_missing() -> None:
@@ -271,7 +281,9 @@ def test_converge_forces_the_recreate_when_a_flow_mount_is_missing() -> None:
 def test_flow_server_image_is_asserted_only_when_the_layer_is_in_use() -> None:
     step_g = _body("# ---- g) mounts")
     assert 'service_image_ok "$FLOW_SERVICE"' in step_g
-    assert step_g.index('if [ "$FLOW_LAYER" = 1 ]') < step_g.index('service_image_ok "$FLOW_SERVICE"')
+    assert step_g.index('if [ "$FLOW_LAYER" = 1 ]') < step_g.index(
+        'service_image_ok "$FLOW_SERVICE"'
+    )
     assert "flow-server" not in _array("IMAGE_SERVICES"), "the seven-service set is unchanged"
 
 
@@ -1142,19 +1154,31 @@ def test_realtime_site_port_invalid_published_port_fails_with_rollback(sandbox: 
     assert not any("set-config" in c for c in sandbox.calls())
 
 
-# ---- behavioural: full runs of refresh.sh with the Flow layer (S1-14, deploy/README.md section 8 and 12)
+# ---- behavioural: full runs of refresh.sh with the Flow layer
+# (S1-14, deploy/README.md section 8 and 12)
 #
-# Real refresh.sh, real git (a temporary repository is the source), real python3 (the test interpreter), and fake
-# compose wrapper, docker, curl and flock on PATH. Every call is logged; the state directory answers the wrapper.
+# Real refresh.sh, real git (a temporary repository is the source), real python3 (the test
+# interpreter), and fake compose wrapper, docker, curl and flock on PATH.
+# Every call is logged; the state directory answers the wrapper.
 
 FLOW_SITE = "demo-clinic.localhost"
 FLOW_PROJECT = "acc-demo"
 FLOW_REDIS_URL = "redis://redis-queue:6379"
 FLOW_REDIS_HASH = hashlib.sha256(("FLOW_REDIS_URL=" + FLOW_REDIS_URL).encode()).hexdigest()
-FLOW_IMAGE_SERVICES = ("configurator", "backend", "queue-short", "queue-long", "scheduler", "websocket", "frontend")
-FLOW_OLD_SRC = "/opt/previous-release/apps/ai_call_center"  # the live source before the refresh (string only)
+FLOW_IMAGE_SERVICES = (
+    "configurator",
+    "backend",
+    "queue-short",
+    "queue-long",
+    "scheduler",
+    "websocket",
+    "frontend",
+)
+# the live source before the refresh (string only)
+FLOW_OLD_SRC = "/opt/previous-release/apps/ai_call_center"
 
-FLOW_FAKE_WRAPPER = r"""#!/usr/bin/env bash
+FLOW_FAKE_WRAPPER = (
+    r"""#!/usr/bin/env bash
 # Test double for the compose wrapper (dc.sh) of acc-demo. Logs every call; answers from $STATE.
 S="$STATE"
 echo "dc $*" >> "$STUB_LOG"
@@ -1204,7 +1228,8 @@ case "$cmd" in
     for a in "$@"; do
       if [ "$found" = 0 ]; then
         case "$a" in
-          backend|configurator|flow-server|queue-short|queue-long|scheduler|websocket|frontend|redis-queue) svc="$a"; found=1 ;;
+          backend|configurator|flow-server|queue-short|queue-long|scheduler|websocket|"""
+    r"""frontend|redis-queue) svc="$a"; found=1 ;;
         esac
       else
         rest+=("$a")
@@ -1221,33 +1246,41 @@ case "$cmd" in
         esac
         exit 0 ;;
       *common_site_config.json*)
-        printf '{"redis_queue": "%s", "webserver_host": "backend", "webserver_port": 8000, "flow_server_manager": "%s", "flow_server_url": "%s"}\n' \
+        printf '{"redis_queue": "%s", "webserver_host": "backend","""
+    r""" "webserver_port": 8000, "flow_server_manager": "%s","""
+    r""" "flow_server_url": "%s"}\n' \
           "$REDIS_URL" "$(cat "$S/mgr")" "$(cat "$S/url")"
         exit 0 ;;
       *site_config.json*) echo '{"socketio_port": 8090}'; exit 0 ;;
-      *env/bin/python*) echo '@@JSON@@{"ok": true, "mode": "verify", "checks": [], "state": {}}'; exit 0 ;;
+      *env/bin/python*) echo '@@JSON@@{"ok": true, "mode": "verify", "checks": [], "state": {}}';"""
+    r""" exit 0 ;;
       *"execute"*"activity"*) cat "$S/activity.json"; exit 0 ;;
       *"execute"*"migrate"*)
-        # Modelled on flow_cutover.migrate (see the cutover test): inventory refuses nothing; apply checks the URL and
+        # Modelled on flow_cutover.migrate (see the cutover test): inventory refuses nothing;"""
+    r""" apply checks the URL and
         # the daemon in the real order, then rewrites the loopback callback once.
         if [[ "$args" == *True* ]]; then
           if url_loopback; then echo '{"status": "not_configured"}'
           elif daemon_up; then echo '{"status": "refused", "reason": "daemon_running"}'
-          elif [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-apply.json"; echo migrated > "$S/callback"
+          elif [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-apply.json";"""
+    r""" echo migrated > "$S/callback"
           else echo '{"status": "nothing_to_do"}'; fi
         else
-          if [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-dry.json"; else cat "$S/inv-migrated.json"; fi
+          if [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-dry.json";"""
+    r""" else cat "$S/inv-migrated.json"; fi
         fi
         exit 0 ;;
       *"execute"*"verify_sessions"*) cat "$S/verify.json"; exit 0 ;;
-      *"flow-server status"*) cat "$S/status-$svc" 2>/dev/null || echo "flow server not running"; exit 0 ;;
+      *"flow-server status"*) cat "$S/status-$svc" 2>/dev/null ||"""
+    r""" echo "flow server not running"; exit 0 ;;
       *"flow-server stop"*)
         if [ ! -e "$S/stuck-$svc" ]; then echo "flow server not running" > "$S/status-$svc"; fi
         exit 0 ;;
       *daemon.pid*) echo 4242; exit 0 ;;
       *sha256sum*) cat "$S/redis-daemon-hash"; exit 0 ;;
       *scheduler\ status*) echo "Scheduler is enabled for site $(cat "$S/site")"; exit 0 ;;
-      *database.sql.gz*) echo "/home/frappe/frappe-bench/sites/$(cat "$S/site")/private/backups/20261218T000000Z-database.sql.gz"; exit 0 ;;
+      *database.sql.gz*) echo "/home/frappe/frappe-bench/sites/$(cat "$S/site")/"""
+    r"""private/backups/20261218T000000Z-database.sql.gz"; exit 0 ;;
       *bench\ --site*migrate*)
         if [ -e "$S/migrate-fail" ]; then echo "migrate failed (test)" >&2; exit 1; fi
         exit 0 ;;
@@ -1256,6 +1289,7 @@ case "$cmd" in
   *) exit 0 ;;
 esac
 """
+)
 
 FLOW_FAKE_DOCKER = r"""#!/usr/bin/env bash
 # Test double for docker: inspect, cp, wait and image inspect, answered from $STATE.
@@ -1295,7 +1329,10 @@ def _exec_file(path: Path, text: str) -> None:
 
 
 class FlowRefreshStack:
-    """A temporary acc-demo: dc.sh, the overlay, the refresh directory, a git repository as origin, and state."""
+    """A temporary acc-demo.
+
+    Contains dc.sh, the overlay, the refresh directory, a git repository as origin, and state.
+    """
 
     def __init__(self, root: Path, *, layer: bool = True, manager: str = "local") -> None:
         self.root = root
@@ -1315,18 +1352,36 @@ class FlowRefreshStack:
         _exec_file(self.bin / "docker", FLOW_FAKE_DOCKER)
         _exec_file(self.bin / "curl", FLOW_FAKE_CURL)
         _exec_file(self.bin / "flock", FLOW_FAKE_FLOCK)
-        _exec_file(self.bin / "python3", FLOW_SHIM_PYTHON3.format(interp=sys.executable.replace("\\", "/")))
+        interp = sys.executable.replace("\\", "/")
+        _exec_file(self.bin / "python3", FLOW_SHIM_PYTHON3.format(interp=interp))
         (self.acc / "compose.acc-demo.yaml").write_text(_overlay(FLOW_OLD_SRC), encoding="utf-8")
         shutil.copy(REALTIME_CONF, self.refresh_dir / "realtime_conf.py")
-        shutil.copy(REPO_ROOT / "deploy" / "lib" / "flow_cutover.sh", self.refresh_dir / "flow_cutover.sh")
-        shutil.copy(REPO_ROOT / "deploy" / "refresh" / "postcheck.py", self.refresh_dir / "postcheck.py")
+        shutil.copy(
+            REPO_ROOT / "deploy" / "lib" / "flow_cutover.sh",
+            self.refresh_dir / "flow_cutover.sh",
+        )
+        shutil.copy(
+            REPO_ROOT / "deploy" / "refresh" / "postcheck.py",
+            self.refresh_dir / "postcheck.py",
+        )
         self._write_state(layer=layer, manager=manager)
 
     def _make_repo(self) -> str:
         def git(*args: str) -> str:
             return subprocess.run(  # noqa: S603
-                ["git", "-c", "user.name=test", "-c", "user.email=test@example.test", "-C", self.repo.as_posix(), *args],
-                capture_output=True, text=True, check=True,
+                [  # noqa: S607 (git from PATH: the test needs the system git)
+                    "git",
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.test",
+                    "-C",
+                    self.repo.as_posix(),
+                    *args,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
             ).stdout.strip()
 
         git("init", "-q")
@@ -1342,14 +1397,23 @@ class FlowRefreshStack:
         def put(name: str, text: str) -> None:
             (self.state / name).write_text(text, encoding="utf-8")
 
-        services = ["backend", "queue-short", "queue-long", "scheduler", "websocket", "frontend", "configurator", "db"]
+        services = [
+            "backend",
+            "queue-short",
+            "queue-long",
+            "scheduler",
+            "websocket",
+            "frontend",
+            "configurator",
+            "db",
+        ]
         if layer:
             services.append("flow-server")
             put("flow-layer", "1\n")
         put("services", "\n".join(services) + "\n")
         image = {"image": "ai-call-center-frappe:v16.56.0"}
-        put("config.json", json.dumps({"name": FLOW_PROJECT, "services": {
-            svc: image for svc in (*FLOW_IMAGE_SERVICES, "flow-server")}}) + "\n")
+        service_map = dict.fromkeys((*FLOW_IMAGE_SERVICES, "flow-server"), image)
+        put("config.json", json.dumps({"name": FLOW_PROJECT, "services": service_map}) + "\n")
         put("project", FLOW_PROJECT + "\n")
         put("site", FLOW_SITE + "\n")
         put("new-src", self.new_src + "\n")
@@ -1367,12 +1431,21 @@ class FlowRefreshStack:
         put("migrate-apply.json", json.dumps({
             "status": "applied", "counts": {"rewritten": 1}, "sids": ["S0"],
             "backup": "private/backups/flow-callback-migration-20261218T000000Z",
-            "manifest": "private/backups/flow-callback-migration-20261218T000000Z/manifest.json"}) + "\n")
+            "manifest": "private/backups/flow-callback-migration-20261218T000000Z/"
+            "manifest.json"}) + "\n")
         put("verify.json", json.dumps({"status": "checked", "sessions": {
             "S0": {"load": "loaded", "callback_host": "backend:8000", "sync": "synced"}}}) + "\n")
         put("callback", "loopback\n")
-        put("inv-migrated.json", json.dumps({"status": "dry_run", "target_host": "backend:8000", "to_rewrite": [],
-                                             "current": ["S0"], "other_host": [], "no_callback": [], "unreadable": []}) + "\n")
+        inv_migrated = {
+            "status": "dry_run",
+            "target_host": "backend:8000",
+            "to_rewrite": [],
+            "current": ["S0"],
+            "other_host": [],
+            "no_callback": [],
+            "unreadable": [],
+        }
+        put("inv-migrated.json", json.dumps(inv_migrated) + "\n")
         put("status-backend", f"flow server running on /x/flow.sock · sites: {FLOW_SITE}\n")
         for svc in services:
             put(f"state-{svc}", "running\n")
@@ -1381,7 +1454,14 @@ class FlowRefreshStack:
         put("img-backend", "sha256:aa\n")
 
     def set_activity(self, **fields: object) -> None:
-        data = {"running": 0, "paused": 0, "daemon": "down", "pilot": True, "paused_runs": [], "running_runs": []}
+        data = {
+            "running": 0,
+            "paused": 0,
+            "daemon": "down",
+            "pilot": True,
+            "paused_runs": [],
+            "running_runs": [],
+        }
         data.update(fields)
         (self.state / "activity.json").write_text(json.dumps(data) + "\n", encoding="utf-8")
 
@@ -1390,19 +1470,35 @@ class FlowRefreshStack:
         environ = dict(os.environ)
         environ["PATH"] = f"{self.bin.as_posix()}{os.pathsep}{environ.get('PATH', '')}"
         environ.update({
-            "STATE": self.state.as_posix(), "STUB_LOG": self.log.as_posix(), "REDIS_URL": FLOW_REDIS_URL,
-            "ACC_DEMO_DIR": self.acc.as_posix(), "ACC_REPO_DIR": self.repo.as_posix(),
-            "ACC_REFRESH_DIR": self.refresh_dir.as_posix(), "ACC_FRONTEND_URL": "http://127.0.0.1:8090",
-            "FRONT_HEALTH_INTERVAL": "0", "FLOW_DRAIN_INTERVAL": "0", "FLOW_DRAIN_MAX_SECONDS": "5",
+            "STATE": self.state.as_posix(),
+            "STUB_LOG": self.log.as_posix(),
+            "REDIS_URL": FLOW_REDIS_URL,
+            "ACC_DEMO_DIR": self.acc.as_posix(),
+            "ACC_REPO_DIR": self.repo.as_posix(),
+            "ACC_REFRESH_DIR": self.refresh_dir.as_posix(),
+            "ACC_FRONTEND_URL": "http://127.0.0.1:8090",
+            "FRONT_HEALTH_INTERVAL": "0",
+            "FLOW_DRAIN_INTERVAL": "0",
+            "FLOW_DRAIN_MAX_SECONDS": "5",
         })
         environ.update(env)
         return subprocess.run(  # noqa: S603
-            [BASH, SCRIPT.as_posix(), self.target, "--live-sha", self.target, "--mem-floor-mib", "1", *extra],
+            [
+                BASH,
+                SCRIPT.as_posix(),
+                self.target,
+                "--live-sha",
+                self.target,
+                "--mem-floor-mib",
+                "1",
+                *extra,
+            ],
             env=environ, capture_output=True, text=True, timeout=300, check=False,
         )
 
     def calls(self) -> list[str]:
-        return [line for line in self.log.read_text(encoding="utf-8").splitlines() if line.startswith("dc ")]
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        return [line for line in lines if line.startswith("dc ")]
 
     def index(self, fragment: str) -> int:
         matches = [i for i, call in enumerate(self.calls()) if fragment in call]
@@ -1418,7 +1514,9 @@ def flow_stack(tmp_path: Path) -> FlowRefreshStack:
     return FlowRefreshStack(tmp_path)
 
 
-needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is needed for the source repository")
+needs_git = pytest.mark.skipif(
+    shutil.which("git") is None, reason="git is needed for the source repository"
+)
 
 
 @needs_bash
@@ -1428,12 +1526,15 @@ def test_no_layer_refresh_runs_without_any_flow_step(tmp_path: Path) -> None:
     result = stack.run()
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Flow layer absent: Flow ownership unchanged (manager=local)" in result.stdout
-    flow_calls = [c for c in stack.calls() if "flow-server" in c or "flow_server" in c or "flow_cutover" in c]
+    flow_calls = [
+        c for c in stack.calls() if "flow-server" in c or "flow_server" in c or "flow_cutover" in c
+    ]
     assert flow_calls == [], flow_calls
     assert stack.mgr() == "local"
     evidence = sorted((stack.acc / "evidence").glob("refresh-*.txt"))
     assert evidence, "the evidence file is written"
-    assert "flow: layer absent, unchanged (manager=local)" in evidence[-1].read_text(encoding="utf-8")
+    evidence_text = evidence[-1].read_text(encoding="utf-8")
+    assert "flow: layer absent, unchanged (manager=local)" in evidence_text
 
 
 @needs_bash
@@ -1449,7 +1550,9 @@ def test_supervisor_without_the_layer_is_refused_before_any_change(tmp_path: Pat
 
 @needs_bash
 @needs_git
-def test_flow_steps_run_in_the_documented_order_with_the_layer(flow_stack: FlowRefreshStack) -> None:
+def test_flow_steps_run_in_the_documented_order_with_the_layer(
+    flow_stack: FlowRefreshStack,
+) -> None:
     result = flow_stack.run()
     assert result.returncode == 0, result.stdout + result.stderr
     order = [
@@ -1472,7 +1575,9 @@ def test_flow_steps_run_in_the_documented_order_with_the_layer(flow_stack: FlowR
 
 @needs_bash
 @needs_git
-def test_drain_timeout_names_the_running_runs_and_leaves_the_pilot_off(flow_stack: FlowRefreshStack) -> None:
+def test_drain_timeout_names_the_running_runs_and_leaves_the_pilot_off(
+    flow_stack: FlowRefreshStack,
+) -> None:
     flow_stack.set_activity(running=1, daemon="answering", running_runs=["RUN-7"])
     result = flow_stack.run(FLOW_DRAIN_MAX_SECONDS="0")
     combined = result.stdout + result.stderr
@@ -1482,13 +1587,17 @@ def test_drain_timeout_names_the_running_runs_and_leaves_the_pilot_off(flow_stac
     calls = flow_stack.calls()
     assert any("set-config ai_call_center_flow_pilot_enabled 0" in c for c in calls)
     assert not any("set-config ai_call_center_flow_pilot_enabled 1" in c for c in calls)
-    assert not any("flow-server stop" in c or " up " in c for c in calls), "nothing changes after a drain timeout"
+    assert not any("flow-server stop" in c or " up " in c for c in calls), (
+        "nothing changes after a drain timeout"
+    )
     assert flow_stack.mgr() == "local"
 
 
 @needs_bash
 @needs_git
-def test_a_failure_after_the_change_prints_the_flow_rollback_first(flow_stack: FlowRefreshStack) -> None:
+def test_a_failure_after_the_change_prints_the_flow_rollback_first(
+    flow_stack: FlowRefreshStack,
+) -> None:
     (flow_stack.state / "migrate-fail").write_text("", encoding="utf-8")
     result = flow_stack.run()
     assert result.returncode != 0

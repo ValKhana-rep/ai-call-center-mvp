@@ -1,9 +1,13 @@
-"""Tests for deploy/flow-cutover.sh and its library deploy/lib/flow_cutover.sh (S1-14, deploy/README.md section 12).
+"""Tests for deploy/flow-cutover.sh and its library deploy/lib/flow_cutover.sh.
 
-Behavioural tests run the real script against a fake compose wrapper (a bash file that logs every call and answers
-from a state directory), a fake `docker`, and small shims for `python3` (the test interpreter) and `curl`. No Docker,
-no Frappe. They need a POSIX environment and are skipped on Windows; CI runs them on Linux.
-Static tests read the scripts and check for host-specific text, destructive verbs and the rollback order.
+S1-14, deploy/README.md section 12.
+
+Behavioural tests run the real script against a fake compose wrapper (a bash file that logs
+every call and answers from a state directory), a fake `docker`, and small shims for `python3`
+(the test interpreter) and `curl`. No Docker, no Frappe. They need a POSIX environment and are
+skipped on Windows; CI runs them on Linux.
+Static tests read the scripts and check for host-specific text, destructive verbs and the
+rollback order.
 """
 
 from __future__ import annotations
@@ -27,7 +31,8 @@ REDIS_URL = "redis://redis-queue:6379"
 EXPECTED_REDIS_HASH = hashlib.sha256(("FLOW_REDIS_URL=" + REDIS_URL).encode()).hexdigest()
 MANIFEST_REL = "private/backups/flow-callback-migration-20261218T000000Z/manifest.json"
 
-FAKE_WRAPPER = r"""#!/usr/bin/env bash
+FAKE_WRAPPER = (
+    r"""#!/usr/bin/env bash
 # Test double for the compose wrapper. Logs every call; answers from $STATE.
 S="$STATE"
 echo "dc $*" >> "$STUB_LOG"
@@ -81,19 +86,23 @@ case "$cmd" in
       "test -d"*) [ ! -e "$S/no-site" ]; exit $? ;;
       *"execute"*"activity"*) cat "$S/activity.json"; exit 0 ;;
       *"execute"*"migrate"*)
-        # Modelled on flow_cutover.migrate: the inventory (apply False) refuses nothing; apply checks the URL and the
+        # Modelled on flow_cutover.migrate: the inventory (apply False) refuses nothing;"""
+    r""" apply checks the URL and the
         # daemon in the same order as the real code, then rewrites the loopback callback once.
         if [[ "$*" == *True* ]]; then
           if url_loopback; then echo '{"status": "not_configured"}'
           elif daemon_up; then echo '{"status": "refused", "reason": "daemon_running"}'
-          elif [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-apply.json"; echo migrated > "$S/callback"
+          elif [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-apply.json";"""
+    r""" echo migrated > "$S/callback"
           else echo '{"status": "nothing_to_do"}'; fi
         else
-          if [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-dry.json"; else cat "$S/inv-migrated.json"; fi
+          if [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-dry.json";"""
+    r""" else cat "$S/inv-migrated.json"; fi
         fi
         exit 0 ;;
       *"execute"*"verify_sessions"*) cat "$S/verify.json"; exit 0 ;;
-      *"flow-server status"*) cat "$S/status-$svc" 2>/dev/null || echo "flow server not running"; exit 0 ;;
+      *"flow-server status"*) cat "$S/status-$svc" 2>/dev/null ||"""
+    r""" echo "flow server not running"; exit 0 ;;
       *"flow-server stop"*)
         if [ ! -e "$S/stuck-$svc" ]; then echo "flow server not running" > "$S/status-$svc"; fi
         exit 0 ;;
@@ -105,9 +114,12 @@ case "$cmd" in
   *) exit 0 ;;
 esac
 """
+)
 
-FAKE_DOCKER = r"""#!/usr/bin/env bash
-# Test double for docker: only `docker inspect CID --format FMT`, answered from $STATE by the format's content.
+FAKE_DOCKER = (
+    r"""#!/usr/bin/env bash
+# Test double for docker: only `docker inspect CID --format FMT`, answered from $STATE"""
+    r""" by the format's content.
 S="$STATE"
 echo "docker $*" >> "$STUB_LOG"
 [ "$1" = inspect ] || exit 0
@@ -126,11 +138,14 @@ case "$fmt" in
 esac
 exit 0
 """
+)
 
-FAKE_CURL = "#!/usr/bin/env bash\necho 200\nexit 0\n"
+FAKE_CURL ="#!/usr/bin/env bash\necho 200\nexit 0\n"
 SHIM_PYTHON3 = '#!/bin/sh\nexec "{interp}" "$@"\n'
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="behavioural tests run on POSIX (CI)")
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="behavioural tests run on POSIX (CI)"
+)
 
 
 def _write_exec(path: Path, text: str) -> None:
@@ -139,7 +154,10 @@ def _write_exec(path: Path, text: str) -> None:
 
 
 class Stack:
-    """A fake stack: state files under <root>/state, fakes under <root>/bin, every compose call in calls.log."""
+    """A fake stack: state files under <root>/state, fakes under <root>/bin.
+
+    Every compose call is recorded in calls.log.
+    """
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -153,15 +171,22 @@ class Stack:
         _write_exec(self.wrapper, FAKE_WRAPPER)
         _write_exec(self.bin / "docker", FAKE_DOCKER)
         _write_exec(self.bin / "curl", FAKE_CURL)
-        _write_exec(self.bin / "python3", SHIM_PYTHON3.format(interp=sys.executable.replace("\\", "/")))
+        interp = sys.executable.replace("\\", "/")
+        _write_exec(self.bin / "python3", SHIM_PYTHON3.format(interp=interp))
         self.set_state_defaults()
 
     def put(self, name: str, text: str) -> None:
         (self.state / name).write_text(text, encoding="utf-8")
 
     def set_state_defaults(self) -> None:
-        """A pre-cutover stack: local daemon answering in backend, pilot on, no flow-server, no flow mounts."""
-        self.put("services", "backend\nflow-server\nqueue-short\nqueue-long\nscheduler\nfrontend\nredis-queue\n")
+        """A pre-cutover stack.
+
+        Local daemon answering in backend, pilot on, no flow-server, no flow mounts.
+        """
+        self.put(
+            "services",
+            "backend\nflow-server\nqueue-short\nqueue-long\nscheduler\nfrontend\nredis-queue\n",
+        )
         self.put("project", PROJECT + "\n")
         self.put("site", SITE + "\n")
         self.put("mgr", "local\n")
@@ -181,14 +206,17 @@ class Stack:
             "backup": "private/backups/flow-callback-migration-20261218T000000Z",
             "manifest": MANIFEST_REL,
         }) + "\n")
-        self.put("callback", "loopback\n")  # the session meta still holds the loopback callback until the apply
+        # the session meta still holds the loopback callback until the apply
+        self.put("callback", "loopback\n")
         self.put("inv-migrated.json", json.dumps({
             "status": "dry_run", "target_host": "backend:8000", "to_rewrite": [],
             "current": ["S0"], "other_host": [], "no_callback": [], "unreadable": [],
         }) + "\n")
         self.put("verify.json", json.dumps({
             "status": "checked",
-            "sessions": {"S0": {"load": "loaded", "callback_host": "backend:8000", "sync": "synced"}},
+            "sessions": {
+                "S0": {"load": "loaded", "callback_host": "backend:8000", "sync": "synced"}
+            },
         }) + "\n")
         self.put("state-backend", "running\n")
         self.put("state-redis-queue", "running\n")
@@ -200,7 +228,10 @@ class Stack:
         self.put("status-backend", f"flow server running on /x/flow.sock · sites: {SITE}\n")
 
     def make_cut_over(self) -> None:
-        """The state after a successful cutover: supervisor, flow-server healthy, every mount in place."""
+        """The state after a successful cutover.
+
+        Supervisor, flow-server healthy, every mount in place.
+        """
         self.put("mgr", "supervisor\n")
         self.put("url", "http://backend:8000\n")
         self.put("callback", "migrated\n")
@@ -225,17 +256,35 @@ class Stack:
         env.update(extra)
         return env
 
-    def run(self, *args: str, state_dir: str = "state-out", **extra: str) -> subprocess.CompletedProcess[str]:
+    def run(
+        self, *args: str, state_dir: str = "state-out", **extra: str
+    ) -> subprocess.CompletedProcess[str]:
         cmd = [
-            "bash", SCRIPT.as_posix(), "--dc", self.wrapper.as_posix(), "--project", PROJECT,
-            "--site", SITE, "--state-dir", (self.root / state_dir).as_posix(), *args,
+            "bash",
+            SCRIPT.as_posix(),
+            "--dc",
+            self.wrapper.as_posix(),
+            "--project",
+            PROJECT,
+            "--site",
+            SITE,
+            "--state-dir",
+            (self.root / state_dir).as_posix(),
+            *args,
         ]
         return subprocess.run(  # noqa: S603
-            cmd, env=self.env(**extra), capture_output=True, text=True, timeout=120, check=False, cwd=self.root
+            cmd,
+            env=self.env(**extra),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            cwd=self.root,
         )
 
     def calls(self) -> list[str]:
-        return [line for line in self.log.read_text(encoding="utf-8").splitlines() if line.startswith("dc ")]
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        return [line for line in lines if line.startswith("dc ")]
 
     def index(self, fragment: str) -> int:
         matches = [i for i, call in enumerate(self.calls()) if fragment in call]
@@ -248,11 +297,12 @@ def stack(tmp_path: Path) -> Stack:
     return Stack(tmp_path)
 
 
-# ---- behaviour: the cutover script ---------------------------------------------------------------------------------
+# ---- behaviour: the cutover script ----
 
 
 def test_a_project_mismatch_refuses_before_any_change(stack: Stack) -> None:
-    stack.put("project", "acc-preview\n")  # the wrapper renders another project than --project acc-demo
+    # the wrapper renders another project than --project acc-demo
+    stack.put("project", "acc-preview\n")
     refused = stack.run("--apply")
     assert refused.returncode != 0
     assert "compose project" in refused.stderr
@@ -267,11 +317,15 @@ def test_dry_run_is_the_default_and_changes_nothing(stack: Stack) -> None:
     assert not any("set-config" in call for call in calls)
     assert not any("flow-server stop" in call for call in calls)
     assert not any(" up " in call for call in calls)
-    assert not any("True" in call for call in calls), "the migration apply is printed, never executed"
+    assert not any("True" in call for call in calls), (
+        "the migration apply is printed, never executed"
+    )
     assert "would rewrite: S0" in result.stdout, "the dry run lists the sessions it would rewrite"
     saved = (stack.root / "state-out" / "migrate-dry-run.json").read_text(encoding="utf-8")
     assert "S0" in saved, "the inventory is saved in dry-run mode"
-    assert not any("verify_sessions" in call for call in calls), "a dry run never calls verify_sessions (it saves rows)"
+    assert not any("verify_sessions" in call for call in calls), (
+        "a dry run never calls verify_sessions (it saves rows)"
+    )
     assert "would verify sessions: S0" in result.stdout
     assert (stack.state / "mgr").read_text(encoding="utf-8").strip() == "local"
     assert (stack.state / "pilot").read_text(encoding="utf-8").strip() == "1"
@@ -303,11 +357,14 @@ def test_an_already_cut_over_stack_runs_only_the_checks(stack: Stack) -> None:
     calls = stack.calls()
     assert not any("set-config" in call for call in calls)
     assert not any(" up " in call or "flow-server stop" in call for call in calls)
-    assert any("verify_sessions" in call and "S0" in call for call in calls), "the session check runs on S0"
+    assert any("verify_sessions" in call and "S0" in call for call in calls), (
+        "the session check runs on S0"
+    )
 
 
 def test_the_redis_check_prints_only_same_or_differ(stack: Stack) -> None:
-    stack.put("redis-daemon-hash", hashlib.sha256(b"FLOW_REDIS_URL=redis://elsewhere:6379").hexdigest() + "\n")
+    other = hashlib.sha256(b"FLOW_REDIS_URL=redis://elsewhere:6379").hexdigest()
+    stack.put("redis-daemon-hash", other + "\n")
     result = stack.run("--apply")
     assert result.returncode != 0
     combined = result.stdout + result.stderr
@@ -318,20 +375,22 @@ def test_the_redis_check_prints_only_same_or_differ(stack: Stack) -> None:
 
 
 def test_a_drain_timeout_leaves_the_pilot_off(stack: Stack) -> None:
-    stack.put("activity.json", json.dumps(
-        {"running": 1, "paused": 0, "daemon": "answering", "pilot": True, "paused_runs": []}) + "\n")
+    busy = {"running": 1, "paused": 0, "daemon": "answering", "pilot": True, "paused_runs": []}
+    stack.put("activity.json", json.dumps(busy) + "\n")
     result = stack.run("--apply", FLOW_DRAIN_MAX_SECONDS="0")
     assert result.returncode != 0
     assert "drain timed out" in result.stdout + result.stderr
     calls = stack.calls()
     assert any("set-config ai_call_center_flow_pilot_enabled 0" in call for call in calls)
     assert not any("set-config ai_call_center_flow_pilot_enabled 1" in call for call in calls)
-    assert not any("flow-server stop" in call for call in calls), "nothing is stopped after a drain timeout"
+    assert not any("flow-server stop" in call for call in calls), (
+        "nothing is stopped after a drain timeout"
+    )
 
 
 def test_paused_flow_runs_refuse_at_preflight(stack: Stack) -> None:
-    stack.put("activity.json", json.dumps(
-        {"running": 0, "paused": 2, "daemon": "down", "pilot": True, "paused_runs": ["a", "b"]}) + "\n")
+    paused = {"running": 0, "paused": 2, "daemon": "down", "pilot": True, "paused_runs": ["a", "b"]}
+    stack.put("activity.json", json.dumps(paused) + "\n")
     result = stack.run("--apply")
     assert result.returncode != 0
     assert "Paused" in result.stderr
@@ -343,13 +402,19 @@ def test_a_local_daemon_that_does_not_stop_blocks_the_settings(stack: Stack) -> 
     result = stack.run("--apply")
     assert result.returncode != 0
     assert "did not stop" in result.stdout + result.stderr
-    assert not any("flow_server_manager" in call for call in stack.calls()), "settings are never written"
+    assert not any("flow_server_manager" in call for call in stack.calls()), (
+        "settings are never written"
+    )
 
 
-# ---- static: the scripts ------------------------------------------------------------------------------------------
+# ---- static: the scripts ----
 
-DESTRUCTIVE_COMPOSE = re.compile(r"(\$DC\"?|docker compose|compose)\b.*(\s(down|rm)\b.*\s-v\b|\bdown\b|--volumes\b)")
-HOST_TEXT = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|t3code|/home/(?!frappe/)|C:[/\\]|E:[/\\]|\\Users\\")
+DESTRUCTIVE_COMPOSE = re.compile(
+    r"(\$DC\"?|docker compose|compose)\b.*(\s(down|rm)\b.*\s-v\b|\bdown\b|--volumes\b)"
+)
+HOST_TEXT = re.compile(
+    r"\b\d{1,3}(?:\.\d{1,3}){3}\b|t3code|/home/(?!frappe/)|C:[/\\]|E:[/\\]|\\Users\\"
+)
 
 
 def test_the_scripts_have_no_destructive_compose_verbs_and_no_kill() -> None:
@@ -365,7 +430,8 @@ def test_the_scripts_have_no_destructive_compose_verbs_and_no_kill() -> None:
 def test_the_scripts_contain_no_host_specific_text() -> None:
     for path in (SCRIPT, LIB):
         found = [m.group(0) for m in HOST_TEXT.finditer(path.read_text(encoding="utf-8"))]
-        allowed = {"127.0.0.1", "0.0.0.0"}  # loopback literals only: the frontend port rewrite and the callback host
+        # loopback literals only: the frontend port rewrite and the callback host
+        allowed = {"127.0.0.1", "0.0.0.0"}  # noqa: S104 (a text check, not a socket bind)
         assert [f for f in found if f not in allowed] == [], path.name
 
 
@@ -376,19 +442,33 @@ def test_the_script_is_a_dry_run_unless_apply_is_given() -> None:
 
 
 def test_the_library_has_no_top_level_side_effects_and_uses_a_fixed_query_table() -> None:
-    # Sourcing with set -u and no DC defined must succeed and print nothing: no top-level command runs.
+    # Sourcing with set -u and no DC defined must succeed and print nothing:
+    # no top-level command runs.
     sourced = subprocess.run(  # noqa: S603
-        ["bash", "-c", 'set -u; source "$1"; echo sourced', "bash", LIB.as_posix()],
-        capture_output=True, text=True, timeout=60, check=False,
+        [  # noqa: S607 (bash from PATH: this test runs on the Linux CI runner)
+            "bash",
+            "-c",
+            'set -u; source "$1"; echo sourced',
+            "bash",
+            LIB.as_posix(),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
     )
     assert sourced.returncode == 0, sourced.stderr
     assert sourced.stdout.strip() == "sourced"
-    code = [line.split("  #")[0] for line in LIB.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
-    assert not any(re.search(r"\beval\b", line) for line in code), "no eval: queries are selected by name"
+    lines = LIB.read_text(encoding="utf-8").splitlines()
+    code = [line.split("  #")[0] for line in lines if not line.startswith("#")]
+    assert not any(re.search(r"\beval\b", line) for line in code), (
+        "no eval: queries are selected by name"
+    )
 
 
 def test_the_rollback_text_stops_the_container_before_the_layer_is_removed() -> None:
     text = LIB.read_text(encoding="utf-8")
     assert 'rm -s -f $FLOW_SERVICE' in text
     assert text.index("rm -s -f $FLOW_SERVICE") < text.index("ai_call_center.flow_cutover.revert")
-    assert "plain" in text and "up -d" in text  # the warning about a plain up with the layer present
+    # the warning about a plain up with the layer present
+    assert "plain" in text and "up -d" in text
