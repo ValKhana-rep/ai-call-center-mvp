@@ -17,6 +17,8 @@ from ai_call_center.ticket_rules import CRITICAL_TICKET_TYPE, TEAMS
 
 # Set only by the ai_call_center ticket tools (ticket_guard refuses every other change, every user).
 AI_TICKET_FIELDS = ("ai_operation", "ai_session", "ai_last_operation", "ai_handoff_status", "ai_handoff_type")
+# Native HD Ticket Types this app ensures (Safety is the critical-decision type, ticket_rules).
+AI_TICKET_TYPES = ("Booking", "Complaint", "Privacy", CRITICAL_TICKET_TYPE)
 
 
 def custom_fields() -> dict[str, list[dict]]:
@@ -65,13 +67,15 @@ def ensure_teams() -> None:
 
 
 def ensure_ticket_types() -> None:
-	# HD Ticket.ticket_type is a Link to HD Ticket Type; the Safety type is ours, not a Helpdesk
-	# default. Created as a plain, enabled type, like the Helpdesk defaults (is_system stays 0).
-	if frappe.db.exists("HD Ticket Type", CRITICAL_TICKET_TYPE):
-		return
-	doc = frappe.new_doc("HD Ticket Type")
-	doc.name = CRITICAL_TICKET_TYPE
-	doc.insert(ignore_permissions=True, ignore_mandatory=True)
+	# HD Ticket.ticket_type is a Link to HD Ticket Type. These four are ours, not Helpdesk defaults
+	# (contract acc-receptionist/1, expected-records.md section 1). Created as plain, enabled types
+	# like the Helpdesk defaults (is_system stays 0).
+	for ticket_type in AI_TICKET_TYPES:
+		if frappe.db.exists("HD Ticket Type", ticket_type):
+			continue
+		doc = frappe.new_doc("HD Ticket Type")
+		doc.name = ticket_type
+		doc.insert(ignore_permissions=True, ignore_mandatory=True)
 
 
 def setup() -> None:
