@@ -39,7 +39,7 @@ done
 ALLOWED_KEYS=(
   HUB_TAILNET_NAME ACC_HTTPS_PORT ACC_HTTPS_ORIGIN T3_HTTPS_PORT PLAIN_HTTP_PORTS WORKER_LOOPBACK_PORTS
   HTTP_SERVICES SAME_ORIGIN_PATHS SECURE_CONTEXT_ORIGIN SERVE_BEFORE_JSON OFF_TAILNET_RESULT
-  UNAUTH_TAILNET_RESULT SPOOF_FORWARD_RESULT CERT_MIN_DAYS
+  UNAUTH_TAILNET_RESULT SPOOF_FORWARD_RESULT CERT_MIN_DAYS NGINX_LIVE_CONF_FILE
   SITE_NAME PREVIEW_DESK_TARGET AZURE_HAVEN_PATH AZURE_HAVEN_TARGET
   WORKER_HANDOFF_PATH WORKER_HANDOFF_TARGET WORKER_HOLD_PATH WORKER_HOLD_TARGET
   WORKER_TOKEN_PATH WORKER_TOKEN_TARGET
@@ -90,6 +90,7 @@ OFF_TAILNET="$(cfg OFF_TAILNET_RESULT not-run)"
 UNAUTH_TAILNET="$(cfg UNAUTH_TAILNET_RESULT not-run)"
 SPOOF="$(cfg SPOOF_FORWARD_RESULT not-run)"
 CERT_MIN="$(cfg CERT_MIN_DAYS 14)"
+NGINX_CONF="$(cfg NGINX_LIVE_CONF_FILE)"
 
 # ---- report plumbing (every detail is a boolean, number or fixed code) ------------------------------
 CHECKS=()
@@ -121,46 +122,73 @@ is_loopback_addr() {
   esac
 }
 
+# True when the ACC HTTPS port is configured and something is listening on it.
+acc_origin_active() {
+  [[ -n "$ACC_PORT" ]] && is_port "$ACC_PORT" && [[ -n "$(listen_addrs_for_port "$ACC_PORT")" ]]
+}
+
+# Before the change (and on rollback verification) the ACC origin is expected to be absent, so the
+# origin-dependent checks are skipped there. The after phase always runs them.
+skip_if_acc_inactive() { # skip_if_acc_inactive <check name>; returns 0 when the check was recorded as skipped
+  local name="$1"
+  if [[ "$PHASE" == "before" ]] && ! acc_origin_active; then
+    add_check "$name" true '{"skipped":true,"phase":"before"}'
+    return 0
+  fi
+  return 1
+}
+
+# san_has_dns <openssl SAN text> <host>: exact DNS entry match, so "DNS:host.evil" never matches "host".
+san_has_dns() {
+  printf '%s' "$1" | tr ', ' '\n\n' | grep -xF "DNS:$2" >/dev/null
+}
+
 # Listener checks
 check_listeners() {
+  # `first` is shared by all three sections so a comma is written only between two emitted fields.
   local p ok=true details="{" first=1 port
   if [[ -z "$ACC_PORT" && "$PHASE" == "after" ]]; then ok=false; fi
   if [[ -n "$ACC_PORT" ]]; then
     is_port "$ACC_PORT" || { add_check listeners false '{"acc_port_valid":false}'; return; }
     if [[ -n "$(listen_addrs_for_port "$ACC_PORT")" ]]; then
-      details+="\"acc_https_listening\":true"; first=0
+      details+="\"acc_https_listening\":true"
     else
-      details+="\"acc_https_listening\":false"; first=0
+      details+="\"acc_https_listening\":false"
       [[ "$PHASE" == "before" ]] || ok=false
     fi
+    first=0
   fi
   if [[ -n "$PLAIN_PORTS" ]]; then
     IFS=',' read -r -a plist <<< "$PLAIN_PORTS"
-    local i=0
+    local i=0 field
     for port in "${plist[@]}"; do
       is_port "$port" || { ok=false; continue; }
       i=$((i + 1))
       if [[ -n "$(listen_addrs_for_port "$port")" ]]; then
-        details+=",\"plain_http_${i}_listening\":true"
+        field="\"plain_http_${i}_listening\":true"
       else
-        details+=",\"plain_http_${i}_listening\":false"; ok=false
+        field="\"plain_http_${i}_listening\":false"; ok=false
       fi
+      (( first )) || details+=","
+      details+="$field"; first=0
     done
   fi
   if [[ -n "$WORKER_PORTS" ]]; then
     IFS=',' read -r -a wlist <<< "$WORKER_PORTS"
-    local j=0 addr all_loop
+    local j=0 addr all_loop any
     for port in "${wlist[@]}"; do
       is_port "$port" || { ok=false; continue; }
       j=$((j + 1))
       all_loop=true
-      local any=false
+      any=false
       while IFS= read -r addr; do
         [[ -n "$addr" ]] || continue
         any=true
         is_loopback_addr "$addr" || all_loop=false
       done < <(listen_addrs_for_port "$port")
-      details+=",\"worker_${j}_listening\":${any},\"worker_${j}_loopback_only\":$([[ "$any" == true && "$all_loop" == true ]] && echo true || echo false)"
+      (( first )) || details+=","
+      details+="\"worker_${j}_listening\":${any},\"worker_${j}_loopback_only\":$([[ "$any" == true && "$all_loop" == true ]] && echo true || echo false)"
+      first=0
       # A worker port must never be exposed beyond loopback.
       [[ "$all_loop" == true ]] || ok=false
     done
@@ -216,14 +244,17 @@ check_serve_and_funnel() {
   local funnel_ok="$funnel_off"
 
   local t3_ok=true
-  if [[ "$PHASE" == "after" && -n "$SERVE_BEFORE" ]]; then
-    if [[ -r "$SERVE_BEFORE" ]]; then
+  if [[ "$PHASE" == "after" ]]; then
+    # The after phase cannot prove the 443 handler is unchanged without the before snapshot, so a missing or
+    # unreadable snapshot is a failure, not a pass.
+    if [[ -n "$SERVE_BEFORE" && -r "$SERVE_BEFORE" ]]; then
       local before_summary before_digest
       before_summary="$(serve_summary "$T3_PORT" "" < "$SERVE_BEFORE" 2>/dev/null || true)"
       before_digest="$(printf '%s' "$before_summary" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).t3Digest)}catch{process.stdout.write("")}})')"
       if [[ -n "$before_digest" && "$before_digest" == "$digest_now" ]]; then t3_match=true; else t3_ok=false; fi
     else
       t3_ok=false
+      t3_match="missing-before-snapshot"
     fi
   else
     t3_match="n/a-before"
@@ -241,6 +272,7 @@ check_serve_and_funnel() {
 
 # Certificate expiry on the HTTPS origin (name only, never the certificate text)
 check_certificate() {
+  skip_if_acc_inactive certificate && return 0
   [[ -n "$ACC_ORIGIN" && -n "$ACC_PORT" ]] || { add_check certificate false '{"configured":false}'; return; }
   local host="${ACC_ORIGIN#https://}"
   host="${host%%/*}"
@@ -256,7 +288,7 @@ check_certificate() {
     local san
     san="$(printf '%s\n' "$cert" | openssl x509 -noout -ext subjectAltName 2>/dev/null || true)"
     dns_count="$(printf '%s' "$san" | grep -o 'DNS:' | wc -l | tr -d ' ')"
-    if printf '%s' "$san" | grep -qF "DNS:${host}"; then covers=true; fi
+    if san_has_dns "$san" "$host"; then covers=true; fi
   fi
   local ok=false
   if (( days >= CERT_MIN )) && [[ "$covers" == true && "$dns_count" == "1" ]]; then ok=true; fi
@@ -286,6 +318,7 @@ check_services() {
 
 # Same-origin proxy paths reach the worker, not 404 or gateway errors
 check_same_origin_paths() {
+  skip_if_acc_inactive same_origin_paths && return 0
   [[ -n "$SAME_PATHS" && -n "$ACC_ORIGIN" ]] || { [[ "$PHASE" == "before" ]] && add_check same_origin_paths true '{"configured":false}' || add_check same_origin_paths false '{"configured":false}'; return; }
   IFS=',' read -r -a paths <<< "$SAME_PATHS"
   local p code ok=true details="{" first=1 i=0
@@ -296,8 +329,9 @@ check_same_origin_paths() {
     (( first )) || details+=","
     first=0
     details+="\"path_${i}\":${code}"
+    # Any gateway or server error fails, as in check_services.
     case "$code" in
-      000|404|502|503|504) ok=false ;;
+      000|404|5[0-9][0-9]) ok=false ;;
     esac
   done
   details+="}"
@@ -306,7 +340,8 @@ check_same_origin_paths() {
 
 # socket.io realtime handshake over the HTTPS origin (EIO=4 polling; body is never printed)
 check_socketio() {
-  [[ -n "$ACC_ORIGIN" ]] || { add_check socketio_https false '{"configured":false}'; return; }
+  skip_if_acc_inactive socketio_https && return 0
+  [[ -n "$ACC_ORIGIN" ]] ||{ add_check socketio_https false '{"configured":false}'; return; }
   local body ok=false
   body="$(curl -sS --max-time 10 "${ACC_ORIGIN}/socket.io/?EIO=4&transport=polling" 2>/dev/null || true)"
   if [[ "$body" == 0\{* && "$body" == *'"sid"'* && "$body" == *'"pingInterval"'* ]]; then ok=true; fi
@@ -335,6 +370,29 @@ check_secure_context() {
   add_check secure_context_browser "$ok" "{\"ran\":true,\"isSecureContext\":${sec},\"getUserMedia\":${gum},\"exit_code_zero\":$([[ "$rc" == "0" ]] && echo true || echo false)}"
 }
 
+# Static read of a live nginx config dump (owner saves it with `cat`, read-only). Frappe auth trusts the first
+# X-Forwarded-For value, so nginx must overwrite it with $remote_addr and must never append the client's value.
+# This is a necessary condition only; the spoofed-forwarding probe in RUNBOOK.md section 6 is the runtime proof.
+check_nginx_forwarded_for() {
+  if [[ -z "$NGINX_CONF" ]]; then
+    # Not configured: informational before the change, a failure after it.
+    local skip_ok=false
+    [[ "$PHASE" == "before" ]] && skip_ok=true
+    add_check nginx_forwarded_for "$skip_ok" '{"configured":false}'
+    return
+  fi
+  local readable=false overwrites=false appends=false ok=false
+  if [[ -r "$NGINX_CONF" ]]; then
+    readable=true
+    grep -Eq '^[[:space:]]*proxy_set_header[[:space:]]+X-Forwarded-For[[:space:]]+\$remote_addr[[:space:]]*;' "$NGINX_CONF" && overwrites=true
+    grep -Eq 'proxy_set_header[[:space:]]+X-Forwarded-For[[:space:]]+\$proxy_add_x_forwarded_for' "$NGINX_CONF" && appends=true
+  fi
+  if [[ "$readable" == true && "$overwrites" == true && "$appends" == false ]]; then ok=true; fi
+  # Before the change the live config is expected to still append, so the before phase only records the state.
+  if [[ "$PHASE" == "before" ]]; then ok=true; fi
+  add_check nginx_forwarded_for "$ok" "{\"readable\":${readable},\"overwrites_forwarded_for\":${overwrites},\"appends_forwarded_for\":${appends}}"
+}
+
 # Owner-run probes: the script records them and fails the after phase unless they pass.
 check_owner_probe() { # check_owner_probe <name> <value>
   local name="$1" value="$2" ok=false
@@ -360,6 +418,7 @@ check_services
 check_same_origin_paths
 check_socketio
 check_secure_context
+check_nginx_forwarded_for
 check_owner_probe off_tailnet_probe "$OFF_TAILNET"
 check_owner_probe unauthorised_tailnet_probe "$UNAUTH_TAILNET"
 check_owner_probe spoofed_forwarding_probe "$SPOOF"

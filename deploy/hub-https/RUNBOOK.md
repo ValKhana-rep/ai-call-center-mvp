@@ -89,6 +89,15 @@ The following are live-only on the Hub and are not in the repository: `site_conf
 
 **Open:** the W1 change set does not decide these values. The owner decides them in the change record.
 
+**Client IP header (required before the after-check):** Frappe's auth code trusts the **first** `X-Forwarded-For` value. So every nginx `location` that proxies to Frappe must overwrite the header with the connecting address, and must not append to it:
+- Required: `proxy_set_header X-Forwarded-For $remote_addr;`
+- Forbidden: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. It keeps any value the client sent in front, so a client can forge the first entry.
+
+Check it against the snapshot, read-only:
+1. Dump the live frontend config and lock it down: `"${FRAPPE_COMPOSE[@]}" exec -T frontend cat /etc/nginx/conf.d/default.conf > "$SNAP_DIR/nginx-live.conf"` then `chmod 600 "$SNAP_DIR/nginx-live.conf"`.
+2. Diff it against `nginx-default.before.conf` from step 1. If the live file still appends (`$proxy_add_x_forwarded_for`), change the line to the required form, record the old line from the snapshot, restart `frontend` only, and dump again.
+3. Set `NGINX_LIVE_CONF_FILE` in the env file to the dump. `check.sh` then requires the overwrite line and no append line. This is a static necessary condition; the probe in section 6.2 is the runtime proof.
+
 **Identity headers and client IP (open before the path is shared beyond acceptance):** Serve forwards tailnet identity headers, which are personal data. nginx must strip them before Frappe and must not log them. Per-client limits need trusted `real_ip` from the Serve hop only. Header names are **unverified**, and this runbook does not apply these settings. They are reviewed separately.
 
 ## 6. After-check
@@ -97,11 +106,15 @@ The following are live-only on the Hub and are not in the repository: `site_conf
    ```bash
    bash deploy/hub-https/check.sh --phase after --env "$ENV_FILE" --out "$SNAP_DIR/check-after.json"
    ```
-   The report covers listeners, service HTTP status, the certificate (days remaining and name only), Funnel off, the 443 handler matching the before snapshot, the same-origin paths, the socket.io handshake over HTTPS, and the secure-context browser check (`secure-context.mjs`, which needs `npm install` in `deploy/hub-https/` first).
+   The report covers listeners, service HTTP status, the certificate (days remaining and name only), Funnel off, the 443 handler matching the before snapshot (a missing `SERVE_BEFORE_JSON` fails), the same-origin paths, the socket.io handshake over HTTPS, the nginx `X-Forwarded-For` overwrite (from `NGINX_LIVE_CONF_FILE`), and the secure-context browser check (`secure-context.mjs`, which needs `npm install` in `deploy/hub-https/` first). In the before phase the origin-dependent checks report `skipped` because the ACC origin is not up yet.
 2. Run the three owner-only probes and record each result in the env file as `pass` or `fail`, then re-run step 6.1:
    - **Off-tailnet:** from a device outside the tailnet, the ACC HTTPS origin must fail to connect.
    - **Unauthorised tailnet device:** from a tailnet device not in the ACL, the origin must be refused.
-   - **Spoofed forwarding:** a request carrying forged identity or forwarding headers must not be trusted (headers stripped, no identity from the client).
+   - **Spoofed forwarding:** from a tailnet device that is allowed, send a request to a Frappe path that needs a session (so an unauthenticated response is expected) with a forged header, and check that the header is not trusted:
+     ```bash
+     curl -sS -o /dev/null -w '%{http_code}\n' -H "X-Forwarded-For: <forged-address>" "$ACC_HTTPS_ORIGIN/<session-required-path>"
+     ```
+     Use a forged address that is not this device's address and record it in the change record. The probe passes only if the status is the same as an unforged request, no session or identity is granted by the forged header, and the frontend access log for that request shows the connecting address and not the forged value.
    These are `OFF_TAILNET_RESULT`, `UNAUTH_TAILNET_RESULT` and `SPOOF_FORWARD_RESULT`.
 3. Compare the reports:
    ```bash
