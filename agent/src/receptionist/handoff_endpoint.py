@@ -241,8 +241,10 @@ class HandoffEndpoint:
             held = _held.get((self._settings.host, self._settings.port))
             if held is not None:
                 # The worker bound this port at startup (:func:`hold_handoff_port`): serve from
-                # that very socket, so the port is never released between calls.
-                site: web.BaseSite = web.SockSite(runner, held)
+                # that very socket, so the port is never released between calls. The site gets
+                # a duplicate handle: stopping the listener closes only its own handle, never the
+                # held socket object the worker owns (closing that one left the server with fd -1).
+                site: web.BaseSite = web.SockSite(runner, held.dup())
             else:
                 site = web.TCPSite(runner, self._settings.host, self._settings.port)
             await site.start()

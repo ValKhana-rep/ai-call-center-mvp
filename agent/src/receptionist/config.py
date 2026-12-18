@@ -151,8 +151,7 @@ class HandoffSettings:
 
     def __repr__(self) -> str:
         return (
-            f"HandoffSettings(host={self.host!r}, port={self.port}, "
-            f"origins={self.staff_origins!r})"
+            f"HandoffSettings(host={self.host!r}, port={self.port}, origins={self.staff_origins!r})"
         )
 
 

@@ -1,5 +1,7 @@
 # Voice worker for the AI receptionist on the Hub (S1-2). A rootless Compose service: run it with a
-# rootless engine (rootless Docker or Podman). It uses no host network.
+# rootless Docker Engine 28+ and Docker Compose 2.33.1+ (required for gw_priority). Podman is
+# unsupported for this file until the same ingress and isolation checks (deploy/README.md section
+# 12) pass there. It uses no host network.
 #
 #   bash deploy/build-receptionist.sh                       # builds RECEPTIONIST_IMAGE (see the script)
 #   docker compose -f deploy/compose/compose.receptionist.yaml --env-file <uncommitted .env> up -d
@@ -51,6 +53,8 @@ services:
       receptionist:
         ipv4_address: ${RECEPTIONIST_LISTEN_ADDRESS:?a fixed address inside RECEPTIONIST_SUBNET}
         # Explicit ingress: the published handoff port is forwarded to this network's address.
+        # gw_priority needs Docker Engine 28+ and Docker Compose 2.33.1+; check both before `up`
+        # (deploy/README.md section 12).
         gw_priority: 100
       frappe:
         gw_priority: 0
