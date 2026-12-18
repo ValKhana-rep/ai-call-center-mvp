@@ -38,12 +38,16 @@ def room_options(participant_identity: str) -> room_io.RoomOptions:
     participant the SDK links). The default ``lk.chat`` text input and the text output
     (transcription) are off (B-20, A-3). ``close_on_disconnect=False``: the supervisor owns the
     guest's grace period, so a disconnect never closes the session by itself. The same identity
-    rejoining is linked again automatically."""
+    rejoining is linked again automatically. ``delete_room_on_close=False`` is pinned explicitly
+    (the SDK default is the same): closing an AI session must never delete the room the caller
+    and staff stay in. A handoff closes session 1 while the call goes on, so this is not optional.
+    """
     return room_io.RoomOptions(
         text_input=False,
         text_output=False,
         participant_identity=participant_identity,
         close_on_disconnect=False,
+        delete_room_on_close=False,
     )
 
 

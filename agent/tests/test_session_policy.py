@@ -200,3 +200,10 @@ def test_the_worker_installs_its_caller_pin_after_the_sdk_listeners_and_before_c
     # The guest identity is read before the session starts (it pins the room options), and the
     # session starts before the room connects.
     assert pin < start < connect < untraced < register
+
+
+def test_the_room_options_pin_delete_room_on_close_off_explicitly() -> None:
+    """S1-4b (c): the AI's session closes on every handoff while the call goes on, so the room
+    must never be deleted by a session close. The value is written out, not left to the SDK."""
+    assert room_options(GUEST).delete_room_on_close is False
+    assert "delete_room_on_close=False" in inspect.getsource(room_options)
