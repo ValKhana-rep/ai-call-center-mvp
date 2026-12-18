@@ -33,9 +33,11 @@ class AICallTranscript(ProtectedDocument):
 		super().validate_share(docshare)
 
 	def before_print(self, *args: Any, **kwargs: Any) -> None:  # noqa: ARG002 - Frappe calls this for every print
-		"""Empties the body on the in-memory document only (never saved), so no print path renders the transcript
-		text: the default format is metadata-only, and a custom format never sees the body of this document."""
-		self.body = ""
+		"""Empties both body fields (chat_context and segments) on the in-memory document only.
+		No print path renders the transcript text: the default format is metadata-only, and a
+		custom format never sees the body of this document."""
+		self.chat_context = ""
+		self.segments = ""
 
 	@staticmethod
 	def clear_old_logs(days: int = RETENTION_DAYS) -> None:

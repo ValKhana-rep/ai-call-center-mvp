@@ -144,7 +144,8 @@ def _chat_context() -> Field:
 			raise InvalidRequest("chat_context_too_large")
 		return value
 
-	return Field(parse, required=True)
+	# Optional: empty or absent means a call without Wren chat (contract section 4).
+	return Field(parse, default="")
 
 
 def _redaction_counts() -> Field:
@@ -358,13 +359,13 @@ def _write(
 	keyed=True,
 	session=sessions.REQUIRED,
 	runtime_only=True,
-	body_only=("segments",),
+	body_only=("chat_context", "segments"),
 )
 def store_transcript(
 	call_key: str,
 	started_at: Any,
 	ended_at: Any,
-	chat_context: str,
+	chat_context: str | None,
 	segments: list[dict[str, Any]],
 	redaction_counts: dict[str, int] | None = None,
 ) -> Outcome:
@@ -373,6 +374,7 @@ def store_transcript(
 	if req is None or not req.session_id:
 		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
 	session_id = req.session_id
+	chat_context = chat_context or ""  # absent or null: no Wren chat (the field default is "")
 	if ended_at < started_at:
 		raise InvalidRequest("invalid_range")
 	request_bytes = len(chat_context.encode("utf-8")) + sum(

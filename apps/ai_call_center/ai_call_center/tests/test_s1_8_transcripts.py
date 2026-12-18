@@ -18,8 +18,9 @@ from typing import Any
 from unittest.mock import patch
 
 import frappe
+from frappe.core.doctype.user.user import generate_keys
 from frappe.tests.utils import FrappeTestCase
-from frappe.utils import add_to_date, now_datetime
+from frappe.utils import add_to_date, now_datetime, print_format
 
 from ai_call_center import boundary, insights_security
 from ai_call_center.api import transcripts
@@ -130,6 +131,28 @@ class TranscriptTestCase(CallTestCase):
 		)
 		frappe.db.commit()
 
+	def admin_auth(self) -> dict[str, str]:
+		"""Token credentials for Administrator (REST reads), removed again in cleanup."""
+		secret = generate_keys("Administrator")["api_secret"]
+		key = frappe.db.get_value("User", "Administrator", "api_key")
+		frappe.db.commit()
+
+		def revoke() -> None:
+			frappe.db.rollback()
+			frappe.db.set_value("User", "Administrator", "api_key", None)
+			frappe.db.delete(
+				"__Auth", {"doctype": "User", "name": "Administrator", "fieldname": "api_secret"}
+			)
+			frappe.db.commit()
+
+		self.addCleanup(revoke)
+		return {"Authorization": f"token {key}:{secret}"}
+
+	def pdf_bytes(self, name: str, print_format_name: str | None = None) -> bytes:
+		"""``download_pdf`` as the current user; returns the PDF bytes the response carries."""
+		print_format.download_pdf(DOCTYPE, name, print_format_name)
+		return bytes(frappe.local.response.filecontent)
+
 
 class TestTranscriptRecord(TranscriptTestCase):
 	def test_store_once_per_session(self) -> None:
@@ -179,6 +202,13 @@ class TestTranscriptRecord(TranscriptTestCase):
 		for label, changes in bodies.items():
 			with self.subTest(label):
 				self.assertEqual(self.record(session, **changes).status, 400)
+
+	def test_absent_or_null_chat_context_stores_as_empty(self) -> None:
+		# No Wren chat (contract section 4): null counts as missing, so the default "" applies.
+		session_id, session = self.session()
+		self.recorded(session, chat_context=None)
+		frappe.db.commit()
+		self.assertEqual(self.transcript_of(session_id).chat_context, "")
 
 	def test_staff_marker_and_segment_shape_stored(self) -> None:
 		session_id, session = self.session()
@@ -361,25 +391,48 @@ class TestTranscriptReaders(TranscriptTestCase):
 
 	def test_explicit_readers_read_the_body_through_form_load_and_client_get(self) -> None:
 		name = self.stored()
-		system = self.residue.user("sm3", ["System Manager"]).user
-		agent_only = self.residue.user("ag3", ["Agent"]).user
+		system_reader = self.residue.user("sm3", ["System Manager"])
+		agent_reader = self.residue.user("ag3", ["Agent"])
+		system = system_reader.user
+		agent_only = agent_reader.user
+		admin = self.admin_auth()
 		frappe.db.rollback()
-		frappe.set_user(system)
-		try:
-			frappe.response.docs = []
-			frappe.desk.form.load.getdoc(DOCTYPE, name)  # the form load route
-			docs = [doc for doc in frappe.response.get("docs", []) if doc.get("name") == name]
-			self.assertTrue(docs)
-			self.assertIn("hi", docs[0].get("segments") or "")
-			self.assertIn("hi", frappe.client.get(DOCTYPE, name).get("segments") or "")  # frappe.client.get
-		finally:
-			frappe.set_user("Administrator")
+		routes = (f"/api/resource/{DOCTYPE}/{name}", f"/api/v2/document/{DOCTYPE}/{name}")
+		for reader in (system, "Administrator"):
+			frappe.set_user(reader)
+			try:
+				frappe.response.docs = []
+				frappe.desk.form.load.getdoc(DOCTYPE, name)  # the form load route
+				docs = [doc for doc in frappe.response.get("docs", []) if doc.get("name") == name]
+				self.assertTrue(docs)
+				self.assertIn("hi", docs[0].get("segments") or "")
+				# frappe.client.get
+				self.assertIn("hi", frappe.client.get(DOCTYPE, name).get("segments") or "")
+				# Export residual (contract "Known residuals"): a System Manager export of the body
+				# succeeds natively. Recorded so a Frappe change that closes it is noticed.
+				self.assertTrue(frappe.permissions.can_export(DOCTYPE))
+				rows = frappe.get_list(DOCTYPE, filters={"name": name}, fields=["segments"])
+				self.assertIn("hi", rows[0].segments or "")
+			finally:
+				frappe.set_user("Administrator")
 		frappe.set_user(agent_only)
 		try:
 			with self.assertRaises(frappe.PermissionError):
 				frappe.client.get(DOCTYPE, name)
 		finally:
 			frappe.set_user("Administrator")
+		# REST resource routes, v1 and v2, through the HTTP layer (each reader with its own token).
+		for route in routes:
+			with self.subTest(route=route, reader=system):
+				response = http("GET", route, headers=system_reader.auth)
+				self.assertEqual(response.status, 200, response.body)
+				self.assertIn("hi", str(response.body["data"].get("segments") or ""))
+			with self.subTest(route=route, reader=agent_only):
+				self.assertEqual(http("GET", route, headers=agent_reader.auth).status, 403)
+			with self.subTest(route=route, reader="Administrator"):
+				response = http("GET", route, headers=admin)
+				self.assertEqual(response.status, 200, response.body)
+				self.assertIn("hi", str(response.body["data"].get("segments") or ""))
 
 	def test_explicit_reader_cannot_email_or_share(self) -> None:
 		name = self.stored()
@@ -458,9 +511,13 @@ class TestTranscriptPrint(TranscriptTestCase):
 				frappe.set_user(user)
 				try:
 					html = frappe.get_print(DOCTYPE, name)
+					# download_pdf without a format: the default metadata-only format
+					pdf = self.pdf_bytes(name)
 				finally:
 					frappe.set_user("Administrator")
 				self.assertNotIn(marker, html)
+				# Raw bytes: a compressed stream can hide text, so this check is one-sided.
+				self.assertNotIn(marker.encode(), pdf)
 
 	def test_custom_format_with_both_body_fields_renders_no_body(self) -> None:
 		marker = "quokkacustombody"
@@ -472,9 +529,11 @@ class TestTranscriptPrint(TranscriptTestCase):
 				frappe.set_user(user)
 				try:
 					html = frappe.get_print(DOCTYPE, name, print_format=fmt)
+					pdf = self.pdf_bytes(name, fmt)
 				finally:
 					frappe.set_user("Administrator")
 				self.assertNotIn(marker, html)
+				self.assertNotIn(marker.encode(), pdf)
 
 	def custom_format(self, template: str) -> str:
 		frappe.set_user("Administrator")
