@@ -947,3 +947,44 @@ def test_the_ledger_closes_the_guard_and_writes_one_call_usage_line_over_all_ses
     assert finals[0].startswith("call usage: room=room-1 ")
     assert "unmetered_generations=1" in finals[0]
     assert "unarmed_usage=0" in finals[0]
+
+
+def make_live_then_late_closed() -> tuple[
+    CallSpendGuard, FakeSession, FakeSession, list[str], VirtualLoop
+]:
+    guard, live, stops, loop = make_timed_guard()
+    live.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    late = FakeSession()
+    guard.attach(late)  # the slow recovery attaches after the live session went live
+    guard.bind_current()  # and binds its own realtime model
+    guard.session_closed(late)  # the supervisor discards it
+    return guard, live, late, stops, loop
+
+
+def test_generations_after_a_discarded_late_session_belong_to_the_live_session() -> None:
+    guard, live, _late, stops, loop = make_live_then_late_closed()
+    live.rt.emit("generation_created", SimpleNamespace(user_initiated=False))  # a new live turn
+    guard.session_closed(live)  # staff admitted: both live generations are retired
+    assert guard.summary()["unmetered_generations"] == 2
+    loop.advance(200.0)  # past the 70 s backstop
+    assert stops == []
+
+
+def test_a_stop_after_a_discarded_late_session_interrupts_only_the_live_session() -> None:
+    guard, live, late, stops, _loop = make_live_then_late_closed()
+    guard.stop("spend-ceiling")
+    assert stops == ["spend-ceiling"]
+    assert (live.interrupts, late.interrupts) == (1, 0)
+
+
+def test_a_realtime_model_bound_after_the_late_close_is_owned_by_the_live_session() -> None:
+    guard, live, late, stops, loop = make_live_then_late_closed()
+    rebuilt = FakeRealtime()  # the live agent swaps its realtime model (handoff)
+    live.current_agent = SimpleNamespace(realtime_llm_session=rebuilt)
+    live.emit("speech_created", SimpleNamespace(source="generate_reply", user_initiated=True))
+    rebuilt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    guard.session_closed(live)
+    assert guard.summary()["unmetered_generations"] == 2
+    loop.advance(200.0)
+    assert stops == []
+    assert late.interrupts == 0
