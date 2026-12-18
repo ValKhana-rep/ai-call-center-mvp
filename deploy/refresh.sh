@@ -44,6 +44,7 @@ DC="$ACC/dc.sh"
 COMPOSE_FILE="$ACC/compose.acc-demo.yaml"
 N8N_OVERRIDE="$REFRESH_DIR/compose.n8n.override.yaml"
 REALTIME_CONF="$REFRESH_DIR/realtime_conf.py"  # copy of deploy/lib/realtime_conf.py (deploy/README.md section 8)
+FLOW_LIB="$REFRESH_DIR/flow_cutover.sh"  # copy of deploy/lib/flow_cutover.sh (deploy/README.md sections 8 and 14)
 SECRETS="$ACC/secrets"
 EVIDENCE_DIR="$ACC/evidence"
 LIVE_SHA_DEFAULT=8e873d4ab1b799e82e78947aa5e62c26d0919fc2
@@ -131,6 +132,7 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 SNAP="$ACC/snapshots/pre-refresh-$TS"
 FULL=""; LIVE_FULL=""; PRE_BASE=""; LAST_BASE=""; BASELINE_DIR=""; BASELINE_BASE=""; FINAL_OUT=""
 NEW_SRC=""; REL=""; PREV_SRC=""
+FLOW_LAYER=0  # 1 when dc.sh renders the flow-server service; set in preflight (deploy/README.md section 14)
 PUBLIC_HTTP_PORT=""  # the frontend's published host port, found in step d; passed to postcheck.py
 FINAL_MODE=verify
 if [ "$WITH_FIXTURES" = 1 ]; then FINAL_MODE=verify-fixtures; fi
@@ -398,6 +400,11 @@ converge_app_services() {  # step d: recreate the app stack unless every check s
   local all_current=1 svc
   for svc in "${MOUNT_SERVICES[@]}"; do mount_ok "$svc" || all_current=0; done
   for svc in "${IMAGE_SERVICES[@]}"; do service_image_ok "$svc" || all_current=0; done
+  if [ "${FLOW_LAYER:-0}" = 1 ]; then  # a missing flow-runtime mount forces the recreate (Flow, deploy/README.md section 14)
+    for svc in "${FLOW_APP_SERVICES[@]}"; do
+      [ "$(flow_mount_volume "$svc" "$FLOW_MOUNT")" = "${PROJECT}_flow-runtime" ] || all_current=0
+    done
+  fi
   configurator_exited_zero || all_current=0
   for svc in "${APP_SERVICES[@]}"; do svc_running "$svc" || all_current=0; done
   if [ "$DRY" = 1 ] || [ "$all_current" = 0 ]; then
@@ -589,10 +596,14 @@ rollback_help() {
   dcq=$(printf "%q" "$DC")
   nq=$(printf "%q" "$N8N_OVERRIDE")
   if [ "${#HDR_OVERLAY_ARGS[@]}" -gt 0 ]; then for a in "${HDR_OVERLAY_ARGS[@]}"; do hq+="$(printf "%q " "$a")"; done; fi
+  printf '\n================ ROLLBACK (not run; step 2 needs owner approval) ================\n'
+  printf 'Pre-refresh snapshot: %s   (baseline: %s)\n' "$SNAP" "${BASELINE_DIR:-not taken yet}"
+  # The Flow steps come first, while dc.sh still has the flow-server layer (only when the layer is in use).
+  if [ "${FLOW_LAYER:-0}" = 1 ]; then
+    flow_rollback_text
+    printf 'OVERLAY steps (after the Flow steps):\n'
+  fi
   cat <<EOF
-
-================ ROLLBACK (not run; step 2 needs owner approval) ================
-Pre-refresh snapshot: $SNAP   (baseline: ${BASELINE_DIR:-not taken yet})
 1. Repoint the overlay to the previously live app source and recreate the same services. Paste it as ONE block: the subshell stops at the first failed step, so no service starts before the configurator has exited 0.
      (
        set -euo pipefail
@@ -715,6 +726,7 @@ add("  the Group E acceptance itself, and any change to delivery enabled")
 pathlib.Path(ev).write_text("\n".join(out) + "\n", encoding="utf-8")
 print("evidence written: " + ev)
 PY
+  printf "Flow\n  %s\n" "${FLOW_EVIDENCE:-flow: not evaluated}" >> "$ev"
   chmod 600 "$ev"
 }
 
@@ -734,6 +746,9 @@ LIVE_APP="${PREV_SRC:-$ACC/app/ai_call_center}"
 say "0) preflights (read-only; nothing changes before the gates pass)"
 check_health_settings || gate "invalid FRONT_HEALTH_* setting (see above); nothing was changed"
 [ -r "$REALTIME_CONF" ] || gate "missing $REALTIME_CONF: copy deploy/lib/realtime_conf.py next to postcheck.py (deploy/README.md section 8); nothing was changed"
+[ -r "$FLOW_LIB" ] || die "missing $FLOW_LIB: copy deploy/lib/flow_cutover.sh next to postcheck.py (deploy/README.md section 8); nothing was changed"
+# shellcheck source=/dev/null
+source "$FLOW_LIB"
 MEM_AVAIL=$(mem_mib MemAvailable)
 SWAP_TOTAL=$(mem_mib SwapTotal)
 SWAP_FREE=$(mem_mib SwapFree)
@@ -746,6 +761,25 @@ say "   health before any change (warn only):"
 health_gate "${HEALTH_SERVICES[@]}" || warn "a service is not running or not healthy before the refresh (see above)"
 agent_tz_parity
 if [ "$WITH_N8N" = 1 ]; then n8n_preflight; fi
+
+# Flow (deploy/README.md section 14): everything is gated on the rendered compose config. Read-only here.
+PROJECT=$(flow_project_name 2>/dev/null) || PROJECT=""
+[ "$PROJECT" = acc-demo ] || gate "compose project is '${PROJECT:-unknown}', expected acc-demo (dc.sh); nothing was changed"
+if flow_layer_present; then FLOW_LAYER=1; else FLOW_LAYER=0; fi
+flow_read_conf || gate "cannot read the Flow settings from common_site_config.json; nothing was changed"
+PRE_FLOW_MANAGER="$FLOW_CONF_MANAGER"
+PRE_FLOW_URL="$FLOW_CONF_URL"
+if [ "$FLOW_LAYER" = 1 ]; then
+  flow_activity || gate "cannot read the Flow activity; nothing was changed"
+  [ "$(flow_json_field "$FLOW_ACTIVITY" paused)" = 0 ] || gate "Flow run(s) are Paused: answer or cancel them in Desk first; nothing was changed"
+  say "   Flow: flow-server layer present; manager=$PRE_FLOW_MANAGER url=$PRE_FLOW_URL"
+else
+  if [ "$PRE_FLOW_MANAGER" = supervisor ]; then
+    gate "common_site_config says supervisor but dc.sh has no flow-server layer; no daemon would run; nothing was changed"
+  fi
+  say "   Flow layer absent: Flow ownership unchanged (manager=$PRE_FLOW_MANAGER)"
+  FLOW_EVIDENCE="flow: layer absent, unchanged (manager=$PRE_FLOW_MANAGER)"
+fi
 
 # ---- a) the target must be on origin/main --------------------------------------------------------------------------
 say "a) verify target is on origin/main"
@@ -815,14 +849,35 @@ else
   run_py capture | sed -n 's/^@@JSON@@//p' > "$SNAP/pre_state.json"
   say "   pre-state captured: $SNAP/pre_state.json"
 fi
+# Flow (FLOW_LAYER=1 only): the pre-state, the pilot switch off, the drain, and every local daemon stopped. This runs
+# before the app services are recreated and before the manager becomes supervisor (deploy/README.md section 14).
+if [ "$FLOW_LAYER" = 1 ]; then
+  FLOW_STATE_DIR="$SNAP"
+  flow_read_pilot || fail_changed "cannot read the Flow pilot switch before the change"
+  flow_save flow-pre.txt "$(flow_pre_text)"
+  say "c2) Flow: pilot switch off, drain Running runs, stop every local daemon"
+  flow_pause
+  flow_drain
+  flow_stop_old_daemons
+else
+  say "c2) Flow layer absent: no Flow step"
+fi
 
 # ---- d) repoint the overlay and recreate the app services ---------------------------------------------------------
 say "d) repoint overlay ${PREV_SRC:-(current app source of the overlay)} -> $NEW_SRC; recreate $CONFIG_SERVICE (one-shot), ${APP_SERVICES[*]}, then $FRONT_SERVICE"
 repoint_overlay
 act dc_run config -q || fail_changed "compose config validation failed after repointing $COMPOSE_FILE"
 converge_app_services
+if [ "$FLOW_LAYER" = 1 ]; then flow_apply_settings; fi
 apply_realtime_common
 apply_realtime_site
+if [ "$FLOW_LAYER" = 1 ]; then
+  # The callback migration needs the stopped daemon and the new callback host; flow-server starts before bench migrate,
+  # because after_migrate's sync_server_tools needs the daemon.
+  say "d) Flow: callback migration of pre-cutover sessions, then flow-server"
+  flow_migrate
+  flow_start
+fi
 
 # ---- e) migrate ---------------------------------------------------------------------------------------------------
 say "e) bench migrate (log: $SNAP/migrate.log)"
@@ -850,6 +905,7 @@ say "g) mounts, tree checksum, scheduler, verify"
 if [ "$DRY" = 1 ]; then
   printf '  [dry-run] check the mount source of %s is %s\n' "${MOUNT_SERVICES[*]}" "$NEW_SRC"
   printf '  [dry-run] check the image ID of %s against its configured image\n' "${IMAGE_SERVICES[*]}"
+  if [ "$FLOW_LAYER" = 1 ]; then printf '  [dry-run] check the image ID of %s against its configured image\n' "$FLOW_SERVICE"; fi
   printf '  [dry-run] sha256 check of the mounted tree against %s/MANIFEST.sha256\n' "$REL"
   scheduler_check
   printf '  [dry-run] postcheck MODE=verify (REVISION == target, roles, report, permlevel 9, doctypes, time zone, scheduler, mail, synthetic recipients, flags, booking)\n'
@@ -863,6 +919,10 @@ else
   say "   all app-mounting services mount $NEW_SRC"
   if ! assert_images; then fail_changed "image check failed: a service is not on its configured image (see the warnings above)"; fi
   say "   every app-image service runs its intended image"
+  if [ "$FLOW_LAYER" = 1 ]; then
+    service_image_ok "$FLOW_SERVICE" || fail_changed "$FLOW_SERVICE is not on its configured image"
+    say "   $FLOW_SERVICE runs its intended image"
+  fi
   if ! dc_run exec -T -i backend bash -c "cd $MOUNT_TARGET && sha256sum --check --quiet -" < "$REL/MANIFEST.sha256"; then
     fail_changed "mounted tree does not match the manifest"
   fi
@@ -911,7 +971,8 @@ fi
 say "j) final gate: postcheck $FINAL_MODE, scheduler, then service health"
 if [ "$DRY" = 1 ]; then
   printf '  [dry-run] postcheck MODE=%s (EXPECT_SHA=%s)\n' "$FINAL_MODE" "$FULL"
-  printf '  [dry-run] scheduler status must report running; health gate on %s%s\n' "${HEALTH_SERVICES[*]}" "$([ "$WITH_N8N" = 1 ] && echo ' n8n' || true)"
+  printf '  [dry-run] scheduler status must report running; health gate on %s%s%s\n' "${HEALTH_SERVICES[*]}" "$([ "$WITH_N8N" = 1 ] && echo ' n8n' || true)" "$([ "$FLOW_LAYER" = 1 ] && echo ' flow-server' || true)"
+  if [ "$FLOW_LAYER" = 1 ]; then printf '  [dry-run] Flow checks, then the pilot switch back to its previous value\n'; fi
 else
   FINAL_OUT="$SNAP/postcheck-final.out"
   run_py "$FINAL_MODE" > "$FINAL_OUT" || true
@@ -920,8 +981,15 @@ else
   if ! scheduler_check; then fail_changed "scheduler is not ON and running at the final gate"; fi
   GATE=("${HEALTH_SERVICES[@]}")
   if [ "$WITH_N8N" = 1 ]; then GATE+=(n8n); fi
+  if [ "$FLOW_LAYER" = 1 ]; then GATE+=("$FLOW_SERVICE"); fi
   if ! health_gate "${GATE[@]}"; then fail_changed "service health gate failed"; fi
   say "   all services running and healthy"
+  if [ "$FLOW_LAYER" = 1 ]; then
+    # Flow checks (deploy/README.md section 14, verification), then the pilot switch back on. The pilot stays off on any failure.
+    flow_checks || fail_changed "Flow checks failed (see the warnings above)"
+    flow_resume
+    FLOW_EVIDENCE="flow: layer present; manager $PRE_FLOW_MANAGER -> supervisor; url $FLOW_URL; callback migration and checks passed; pilot restored"
+  fi
   dc_run ps --format '{{.Service}} {{.State}} {{.Status}}' > "$SNAP/ps-final.txt" 2>/dev/null || true
 fi
 
