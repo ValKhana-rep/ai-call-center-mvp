@@ -40,6 +40,7 @@ from receptionist.guest_token import (
     guest_call_limit_s,
     reservation_id_from_metadata,
 )
+from receptionist.ids import is_ulid
 from tests.guest_support import (
     CAMPAIGN,
     Clock,
@@ -210,7 +211,7 @@ def test_reservation_ids_and_rooms_are_random_and_bound(tmp_path: Path) -> None:
     ledger = ledger_at(tmp_path, clock)
     first = reserve(ledger, admit(ledger, tmp_path, run="a", name="u1.txt"), clock)
     second = reserve(ledger, admit(ledger, tmp_path, run="b", name="u2.txt"), clock)
-    assert first.id != second.id and len(first.id) == 32
+    assert first.id != second.id and is_ulid(first.id) and is_ulid(second.id)
     assert first.room == ROOM_PREFIX + first.id
     assert first.identity.startswith("guest-") and len(first.identity) == len("guest-") + 16
     assert first.claim_deadline == clock.now + 120 + 10
@@ -327,7 +328,7 @@ async def test_every_other_job_shape_is_rejected_with_terminate(
     metadata: str | None = metadata_for(reservation.id)
     agent = AGENT_NAME
     if case == "room_mismatch":
-        room = FakeRoom(ROOM_PREFIX + "0" * 32)
+        room = FakeRoom(ROOM_PREFIX + "0" * 26)
     elif case == "no_metadata":
         metadata = None
     elif case == "garbage_metadata":
@@ -337,7 +338,7 @@ async def test_every_other_job_shape_is_rejected_with_terminate(
     elif case == "agent_name":
         agent = "someone-else"
     else:
-        metadata = metadata_for("f" * 32)
+        metadata = metadata_for("f" * 26)
     request = FakeRequest(FakeJob(metadata), room, agent_name=agent)
     await admit_job(request)  # type: ignore[arg-type]
     assert request.rejected == [True] and not request.accepted
@@ -355,10 +356,12 @@ async def test_an_expired_reservation_is_rejected_and_never_billed(active_endpoi
 
 
 def test_reservation_id_metadata_is_strict() -> None:
-    good = "a" * 32
+    good = "a" * 26
     assert reservation_id_from_metadata(json.dumps({"v": 1, "reservation_id": good})) == good
     assert reservation_id_from_metadata(json.dumps({"v": True, "reservation_id": good})) is None
-    assert reservation_id_from_metadata(json.dumps({"v": 1, "reservation_id": "A" * 32})) is None
+    assert reservation_id_from_metadata(json.dumps({"v": 1, "reservation_id": "A" * 26})) is None
+    assert reservation_id_from_metadata(json.dumps({"v": 1, "reservation_id": "i" * 26})) is None
+    assert reservation_id_from_metadata(json.dumps({"v": 1, "reservation_id": "a" * 25})) is None
     assert reservation_id_from_metadata(json.dumps({"v": 1, "x": good})) is None
     assert reservation_id_from_metadata(None) is None
 

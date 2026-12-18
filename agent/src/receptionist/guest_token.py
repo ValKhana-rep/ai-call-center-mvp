@@ -51,6 +51,7 @@ from receptionist.guest_contract import (
 )
 from receptionist.guest_ledger import Ledger, Refused, Reservation
 from receptionist.handoff import livekit_minter
+from receptionist.ids import is_ulid
 from receptionist.secrets import Secret
 
 if TYPE_CHECKING:  # the worker's job types, for annotations only
@@ -66,7 +67,6 @@ _REQUEST_KEYS: Final = frozenset({"admission", "history"})
 _TURN_KEYS: Final = frozenset({"role", "text"})
 _ROLES: Final = frozenset({ROLE_GUEST, ROLE_WREN})
 _JOB_KEYS: Final = frozenset({"v", "reservation_id"})
-_RESERVATION_ID_LEN: Final = 32
 
 
 class Untrusted(Exception):
@@ -181,9 +181,7 @@ def reservation_id_from_metadata(metadata: object) -> str | None:
     ):
         return None
     rid = data["reservation_id"]
-    if not isinstance(rid, str) or len(rid) != _RESERVATION_ID_LEN:
-        return None
-    if any(ch not in "0123456789abcdef" for ch in rid):
+    if not is_ulid(rid):
         return None
     return rid
 

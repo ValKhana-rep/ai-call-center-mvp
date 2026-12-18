@@ -55,6 +55,7 @@ from receptionist.guest_contract import (
     SCENARIO_CAP_MINUTES,
     TOKEN_TTL_S,
 )
+from receptionist.ids import new_ulid
 
 RESERVED: Final = "RESERVED"
 CLAIMED: Final = "CLAIMED"
@@ -239,7 +240,7 @@ class Ledger:
         campaign: str,
         max_concurrent: int,
         now: float,
-        new_id: Callable[[], str] = lambda: secrets.token_hex(16),
+        new_id: Callable[[], str] = new_ulid,
     ) -> Reservation:
         """Reserve one call. Every check and the insert share one transaction: a refusal rolls
         back everything, so a refused request reserves nothing and consumes no admission."""
