@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -68,6 +70,30 @@ async def test_the_room_text_input_is_off_so_chat_text_cannot_reach_the_model() 
     assert options.text_input is False
     assert options.get_text_input_options() is None
     assert room_options().get_text_input_options() is None
+
+
+async def test_the_room_text_output_is_off_so_transcripts_are_not_published_to_the_room() -> None:
+    """B-20: with text output on, the SDK publishes agent and user transcripts on
+    ``lk.transcription`` to every room subscriber, including staff browsers."""
+    session = RecordingSession()
+    await start_session(session, Agent(instructions="x"), object())  # type: ignore[arg-type]
+    for options in (session.kwargs["room_options"], room_options()):
+        assert options.text_output is False
+        assert options.get_text_output_options() is None
+
+
+def test_only_the_session_policy_builds_room_options_for_the_agent_session() -> None:
+    """Every ``AgentSession`` in the receptionist gets its room options from ``room_options()``
+    (text output off). A new construction site elsewhere in ``src`` fails this test until it is
+    routed through the policy."""
+    src = Path(__file__).resolve().parents[1] / "src"
+    builder = re.compile(r"Room(?:Input|Output)?Options\(|room_options\s*=")
+    sites = {
+        path.relative_to(src).as_posix()
+        for path in src.rglob("*.py")
+        if builder.search(path.read_text(encoding="utf-8"))
+    }
+    assert sites == {"receptionist/session_policy.py"}
 
 
 def room_with_participant() -> tuple[rtc.Room, rtc.LocalParticipant]:
