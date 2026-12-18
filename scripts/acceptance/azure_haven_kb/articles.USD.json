@@ -1,0 +1,1337 @@
+{
+ "status": "USD DRAFT for load (owner ruling 2026-12-17: US dollars). Derived from the UNAPPROVED DRAFT fixture; only the changes in usd_transform differ. Articles are approved in Desk before agent use (the loader approves them as Administrator with an audit row).",
+ "generated_from": "azure-haven-website-facts.DRAFT.json",
+ "articles": [
+  {
+   "id": "AH-KB-001",
+   "title": "About Azure Haven: boutique coastal retreat in Negril",
+   "category": "About",
+   "body": "<p>Azure Haven is a boutique coastal hotel and wellness retreat in Negril, Jamaica, with 31 suites and villas, the Bath House spa, and a plant-forward kitchen on the water's edge.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-001",
+    "F-003",
+    "F-004",
+    "F-005"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Marketing wording ('boutique', 'salt-water spa') is not externally verified. Owner to approve.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-002",
+   "title": "Location: address in Negril and distance from Montego Bay airport",
+   "category": "Location",
+   "body": "<p>Azure Haven is on Norman Manley Boulevard, Negril, Jamaica. The website says the drive from Montego Bay (MBJ) airport takes about thirty-five minutes.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-008",
+    "F-009"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Street number and postcode are not on the website (WI-25). Owner to supply if callers need them.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-003",
+   "title": "About the family and the Haven's history",
+   "category": "About",
+   "body": "<p>Azure Haven began as a family house on a stretch of Negril coast too rocky for the crowds. It is still run by the same family, with 31 suites, a spa built into an old cistern and a kitchen.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "CAT:ID-09"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "History copy is not externally verified. Owner to approve or drop.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-004",
+   "title": "Front desk hours: open 24 hours",
+   "category": "Hours and contact",
+   "body": "<p>The Azure Haven front desk is open 24 hours a day.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-015"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "None.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-005",
+   "title": "Front desk phone number",
+   "category": "Hours and contact",
+   "body": "<p>The front desk phone number on the website is +1 (876) 000-0000.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-010"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "PLACEHOLDER-LIKE (WI-12): all zeros. Do not import or publish until the owner confirms a real number or approves the synthetic alternative (AH-KB synthetic phone article). MUTUALLY EXCLUSIVE with AH-KB-070: import exactly one of AH-KB-005 / AH-KB-070 (both answer 'phone' queries). [HY-08]",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-006",
+   "title": "Email address for written enquiries",
+   "category": "Hours and contact",
+   "body": "<p>For written enquiries, email stay@azurehaven.example. The website says a person replies, usually the same day.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-011",
+    "F-014"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "'.example' domain is a placeholder (WI-12). The response-time claim is unverified (WI-11).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-007",
+   "title": "Contact form: what it is for",
+   "category": "Hours and contact",
+   "body": "<p>The contact form asks for your name, email and message. The website says it is for weddings, retreats, boardroom days, transfers, or anything the concierge could not answer.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-013"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Form was not submitted during research. Owner to confirm where messages are routed.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-008",
+   "title": "Check-in and check-out times",
+   "category": "Policies",
+   "body": "<p>Check-in is from 3:00 pm and check-out is by 11:00 am.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-018",
+    "F-019"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "None.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-009",
+   "title": "Early arrival and late departure",
+   "category": "Policies",
+   "body": "<p>Early arrival and late departure can usually be arranged. The website asks you to write to the concierge the day before you travel. No fee is stated.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-050"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "'usually' is not a policy (WI-08). Owner to state whether staff confirm, and any fee or condition.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-010",
+   "title": "Holiday packages season: 12 December to 6 January",
+   "category": "Packages",
+   "body": "<p>Holiday packages run from 12 December to 6 January.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-020"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "The year is not stated (WI-16). Owner to confirm the season dates and year.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-011",
+   "title": "Room prices per night overview",
+   "category": "Rooms",
+   "body": "<p>Room prices per night: Driftwood Studio US$420 (1 guest); Sea Grape Suite US$680 (2 guests); Mango Walk Villa US$1,240 (5 guests); Blue Mahoe House US$1,960 (8 guests).</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-021",
+    "F-022",
+    "F-023",
+    "F-024"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09). Duplicates the per-room articles on purpose, for price questions. Re-approve all if the currency decision changes.",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "body: rewritten (owner ruling 2026-12-17)",
+    "body: relabelled 4 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-012",
+   "title": "Rooms overview: four room types, 31 suites and villas",
+   "category": "Rooms",
+   "body": "<p>Azure Haven has 31 suites and villas. The website shows four room types: Driftwood Studio, Sea Grape Suite, Mango Walk Villa and Blue Mahoe House. It does not say how many of each type there are.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-005",
+    "F-021",
+    "F-022",
+    "F-023",
+    "F-024"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Count per type is unknown (WI-17). Owner to supply, or keep the 'not stated' sentence.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-013",
+   "title": "Driftwood Studio: price, size and guests",
+   "category": "Rooms",
+   "body": "<p>Driftwood Studio is a quiet studio for one guest, 38 m², at US$420 per night. It has a writing desk, a record player and a garden shower.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-021",
+    "F-025",
+    "F-029",
+    "CAT:RM-01"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09; see currency article). Price kept exactly as shown; never converted. Occupancy basis not stated (WI-10).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "body: rewritten (owner ruling 2026-12-17)",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-014",
+   "title": "Sea Grape Suite: price, size and guests",
+   "category": "Rooms",
+   "body": "<p>Sea Grape Suite is an oceanfront king suite for two guests, 62 m², at US$680 per night. It has a private terrace and an outdoor rain shower.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-022",
+    "F-026",
+    "F-029",
+    "CAT:RM-02"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09). Bed configuration is not stated beyond 'king'.",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "body: rewritten (owner ruling 2026-12-17)",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-015",
+   "title": "Mango Walk Villa: price, size and guests",
+   "category": "Rooms",
+   "body": "<p>Mango Walk Villa has two bedrooms, sleeps up to five guests and is 110 m². It costs US$1,240 per night. It has a plunge pool and is steps from the family beach.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-023",
+    "F-027",
+    "F-029",
+    "CAT:RM-03"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09). Extra-guest charges not stated (WI-10).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "body: rewritten (owner ruling 2026-12-17)",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-016",
+   "title": "Blue Mahoe House: price, size and guests",
+   "category": "Rooms",
+   "body": "<p>Blue Mahoe House is a private residence for up to eight guests, 180 m², at US$1,960 per night. It has a boardroom, fibre connection and a chef on request.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-024",
+    "F-028",
+    "F-029",
+    "CAT:RM-04"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09). Also used for events; see the events article.",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "body: rewritten (owner ruling 2026-12-17)",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-017",
+   "title": "Room rates: what the website does not say",
+   "category": "Rooms",
+   "body": "<p>The website does not say whether room rates include taxes, service charges, extra-guest charges or breakfast. Please ask the front desk before you book.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-021",
+    "F-022",
+    "F-023",
+    "F-024"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Absence verified against the site (WI-10, WI-19). The handoff sentence is proposed wording.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-018",
+   "title": "Holiday packages: what every package includes",
+   "category": "Packages",
+   "body": "<p>Holiday packages are priced for two guests unless the package says otherwise. Every package includes breakfast on the terrace. The website shows four packages.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-034",
+    "F-020"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "'From' prices are not per-person or per-room confirmed (WI-07).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-019",
+   "title": "New Year on the Terrace: 2 nights for two, price from US$1,680",
+   "category": "Packages",
+   "body": "<p>New Year on the Terrace is 2 nights for two, from US$1,680. Its description mentions a terrace dinner, a live mento band and a midnight swim to open the year.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-030"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09). The 'Two nights only' badge is mapped by page order and is not used (WI-07).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-020",
+   "title": "Twelve Days of Haven: 3 nights for two, price from US$2,140",
+   "category": "Packages",
+   "body": "<p>Twelve Days of Haven is a 3-night package for two, from US$2,140. It includes a twilight couples' massage and a cocoa, sorrel and Blue Mountain coffee tasting.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-031"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Name says twelve days but the stay is three nights (WI-07). Owner to decide whether to keep the name. Badge 'Save 15%' not used (base price not shown).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-021",
+   "title": "The Solstice Wellness Package: 5 nights for two, price from US$2,950",
+   "category": "Packages",
+   "body": "<p>The Solstice Wellness Package is 5 nights for two, from US$2,950. It features a daily ritual at the Bath House and sunrise yoga on the upper deck.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-032"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09). Sunrise yoga has no price or time (WI-24). Badge 'Save 20%' not used.",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-022",
+   "title": "Festive Family Escape: 4 nights in a family villa, price from US$4,180",
+   "category": "Packages",
+   "body": "<p>Festive Family Escape is 4 nights in a family villa, from US$4,180. It features a two-bedroom villa, the Little Turtle programme each morning and Christmas Eve dinner under the almond trees.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-033"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Guest count not stated (WI-07). Little Turtle times not stated (WI-24). Currency unlabelled.",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-023",
+   "title": "Spa treatment prices overview (massage, scrub, wrap): price and length",
+   "category": "Spa",
+   "body": "<p>Spa and massage prices: Sunrise Sound Bath US$90 (45 min); Coffee Scrub US$120 (60); Sea Moss Wrap US$140 (60); Bamboo Deep Tissue massage US$160 (75); Salt and Cedar US$185 (90); Twilight Couples' Massage US$340 (90).</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-035",
+    "F-036",
+    "F-037",
+    "F-038",
+    "F-039",
+    "F-040"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Excerpt check: if the last treatment is outside the 280-character excerpt, split into two articles. Per-person or per-couple basis for the massage unknown (WI-10).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "body: rewritten (owner ruling 2026-12-17)",
+    "body: relabelled 6 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-024",
+   "title": "Bath House spa: hours and day guests",
+   "category": "Spa",
+   "body": "<p>The Bath House spa is open from 8:00 am to 8:00 pm. Day guests are welcome by appointment, subject to availability. In holiday season, book at least a day ahead.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-016",
+    "F-041"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Website gives daily hours without days of the week; owner to confirm the spa opens every day.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-025",
+   "title": "Bath House spa: six treatment rooms and outdoor soaking pool",
+   "category": "Spa",
+   "body": "<p>The Bath House has six treatment rooms behind louvered shutters and an outdoor soaking pool. Treatments use sea moss, Blue Mountain coffee, cedar and salt.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-007"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Do not repeat '12 spa rituals' (WI-01); it conflicts with the six treatments listed.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-026",
+   "title": "Sunrise Sound Bath: 45 minutes, price US$90",
+   "category": "Spa",
+   "body": "<p>Sunrise Sound Bath is a 45-minute treatment at US$90. Bowls and chimes on the upper deck as the light comes up.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-035",
+    "CAT:SP-01"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-027",
+   "title": "Blue Mountain Coffee Scrub: 60 minutes, price US$120",
+   "category": "Spa",
+   "body": "<p>Blue Mountain Coffee Scrub is a 60-minute treatment at US$120. Island-grown coffee grounds, cane sugar and coconut oil to wake the skin.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-036",
+    "CAT:SP-02"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-028",
+   "title": "Sea Moss Body Wrap: 60 minutes, price US$140",
+   "category": "Spa",
+   "body": "<p>Sea Moss Body Wrap is a 60-minute treatment at US$140. Sea moss, aloe and cool linen. The website calls it the island's oldest remedy.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-037",
+    "CAT:SP-03"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-029",
+   "title": "Bamboo Deep Tissue: 75 minutes, price US$160",
+   "category": "Spa",
+   "body": "<p>Bamboo Deep Tissue is a 75-minute treatment at US$160. Warm bamboo rolling and firm pressure for travel-tired shoulders.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-038",
+    "CAT:SP-04"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-030",
+   "title": "Salt and Cedar Ritual: 90 minutes, price US$185",
+   "category": "Spa",
+   "body": "<p>Salt and Cedar Ritual is a 90-minute treatment at US$185. Warm salt poultice, cedar steam and a slow full-body massage.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-039",
+    "CAT:SP-05"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Website writes 'Salt & Cedar'; 'and' is used because '&' becomes an HTML entity in stored content. Owner to confirm the name.",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-031",
+   "title": "Twilight Couples' Massage: 90 minutes, price US$340",
+   "category": "Spa",
+   "body": "<p>Twilight Couples' Massage is a 90-minute treatment at US$340. Two therapists, louvered shadows and the sound of the sea. The website does not say whether the price is per person or per couple.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-040",
+    "CAT:SP-06"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Per-person or per-couple basis unknown (WI-10). Currency unlabelled (WI-09).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-032",
+   "title": "How to book a spa treatment",
+   "category": "Spa",
+   "body": "<p>To request a spa treatment, the receptionist can take your request for the team to confirm. Guests staying at Azure Haven can also book at reception, according to the website. Day guests book by appointment, at least a day ahead in holiday season.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-051"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Contradictory website (WI-02): treatment cards say Book, spa copy says reception. NOW: request ticket (HD Ticket, category booking, Front Desk). AFTER PR-D (S1b, owner D-04): replace the first sentence with 'the receptionist can book a spa appointment for you after you confirm it' and re-approve. [fix round 1 HY-09]",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-033",
+   "title": "Dining overview: plant-forward, alcohol-free restaurants",
+   "category": "Dining",
+   "body": "<p>The Azure Haven restaurants are plant-forward and alcohol-free. Fruit is picked that morning, ground provisions come from Negril's small farms, and fish is landed at first light.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-045"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "'Five-star dining' heading not repeated (WI-11).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-034",
+   "title": "Sorrel and Sea Moss restaurant: open all day, price from US$45",
+   "category": "Dining",
+   "body": "<p>Sorrel and Sea Moss is open all day, from US$45. Cold-pressed sorrel, soursop, golden apple and coconut water, plus sea moss smoothies. Nothing stronger than ginger.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-042"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Exact opening hours not stated (WI-06). The 4.9 rating (168 reviews) is not repeated (WI-11).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-035",
+   "title": "The Cascade restaurant: seven-course dinner, price from US$145",
+   "category": "Dining",
+   "body": "<p>The Cascade serves a seven-course dinner from 6:00 pm to 10:30 pm, from US$145. It features Jamaican farm and sea dishes, such as ackee and callaloo and pimento-smoked snapper.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-043",
+    "F-017"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Per-person or per-table basis not stated (WI-10). Currency unlabelled (WI-09).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-036",
+   "title": "Firefly Beach Kitchen: lunch on the sand, price from US$85",
+   "category": "Dining",
+   "body": "<p>Firefly Beach Kitchen serves lunch on the sand, from US$85. Grilled snapper with coconut rice, roast breadfruit, and mango and pineapple cut to order. No shoes required.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-044"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Opening hours not stated (WI-06). Currency unlabelled (WI-09).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-037",
+   "title": "Restaurant table requests: how to reserve",
+   "category": "Dining",
+   "body": "<p>The Reserve a table buttons on the website lead to the contact form. There is no table booking form. A receptionist can take your table request, and staff confirm it.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "CAT:RS-02",
+    "WI-02"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Proposed flow: receptionist captures the request as an HD Ticket (category booking, Front Desk). Owner to approve the flow and who confirms.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-038",
+   "title": "Blue Hole and Falls: half day, price US$165",
+   "category": "Experiences",
+   "body": "<p>Blue Hole and Falls is a half-day guided morning at the falls, with a picnic packed by the kitchen. The website shows US$165, and the website does not say whether this is per person or per booking.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-046",
+    "CAT:EX-01"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Pick-up point and transport not stated. Currency unlabelled (WI-09). Price basis (per person / per booking) not stated on the website (WI-10); do not state one. [fix round 1 HY-02: removed invented 'per booking']",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: rewritten (owner ruling 2026-12-17)",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-039",
+   "title": "Sunrise Catamaran: 3 hours, price US$145",
+   "category": "Experiences",
+   "body": "<p>Sunrise Catamaran is a 3-hour trip at US$145. Leave at first light for the reef, and be back in time for breakfast.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-047",
+    "CAT:EX-02"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Departure times and pick-up not stated (WI-06). Currency unlabelled (WI-09).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-040",
+   "title": "Yard Cooking Class with Chef Orville: 5 hours, price US$110",
+   "category": "Experiences",
+   "body": "<p>The Yard Cooking Class with Chef Orville lasts 5 hours and costs US$110. The website says: market at eight, cook at eleven, eat at one.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-048",
+    "CAT:EX-03"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Currency unlabelled (WI-09).",
+   "quote_condition": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "price_decision": "Owner ruling 2026-12-17: prices are in US dollars (USD). Quote them exactly as shown; never convert.",
+   "usd_transform": [
+    "title: rewritten (owner ruling 2026-12-17)",
+    "title: relabelled 1 price(s) to US$ (amount unchanged)",
+    "body: rewritten (owner ruling 2026-12-17)",
+    "body: removed '(shown as $, currency not stated)' x1",
+    "body: relabelled 1 price(s) to US$ (amount unchanged)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)",
+    "quote_condition replaced (currency decided: USD)"
+   ]
+  },
+  {
+   "id": "AH-KB-041",
+   "title": "Guest experiences: how to book",
+   "category": "Experiences",
+   "body": "<p>The experiences section says Arrange with the concierge, but each experience has a Book button. The website does not give pick-up points or departure times.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "WI-22",
+    "CAT:EX-01"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Contradictory (WI-22). Owner to choose the request flow.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-042",
+   "title": "Events, business functions and weddings at Blue Mahoe House",
+   "category": "Events",
+   "body": "<p>Blue Mahoe House holds 20 people for a boardroom day and 60 for a reception, for business functions and weddings. To ask for the events pack, write to events@azurehaven.example.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-055",
+    "F-012"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Events mailbox is a placeholder domain (WI-12). Events pricing not stated (see events pricing article).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-043",
+   "title": "Children and family stays",
+   "category": "Family",
+   "body": "<p>Children and kids are very welcome. The Little Turtle programme runs every morning in holiday season, and family villas sleep up to five guests.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-052",
+    "F-027"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Little Turtle times not stated (WI-24).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-044",
+   "title": "Wi-Fi, internet and working on site",
+   "category": "Amenities",
+   "body": "<p>Fibre Wi-Fi (wifi, internet) is available throughout. There is a quiet library, and two desks in Blue Mahoe House for guests who need to take a call.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-056"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Synonyms 'wifi' and 'internet' added in the text because the site writes 'Wi-Fi' and the search does plain substring matching.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-045",
+   "title": "What to pack and bring for your stay",
+   "category": "Guest information",
+   "body": "<p>The website suggests linen, sandals and one collared shirt for dinner. Towels, reef-safe sunscreen and hats are kept at the pool.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "CAT:FQ-08"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "None.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-046",
+   "title": "Airport transfers from Montego Bay (MBJ)",
+   "category": "Transport",
+   "body": "<p>Azure Haven meets guests at Montego Bay (MBJ) airport and drives them to the Haven, about 35 minutes. Add a transfer when you book, or ask the concierge.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-053",
+    "F-009"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "No transfer option is visible on the booking cards (WI-18). Owner to confirm the booking route.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-047",
+   "title": "Cancellation policy for stays: free up to seven days",
+   "category": "Policies",
+   "body": "<p>Free cancellation up to seven days before arrival. Inside seven days, the first night is retained.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-049",
+    "CAT:FQ-05"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Verified from the FAQ text in the site JS bundle; on-screen render not confirmed. Scope read as stays (erratum). Hero says 'to 7 days' (WI-21).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-048",
+   "title": "Cancellation for packages, spa, dining and experiences: not stated",
+   "category": "Policies",
+   "body": "<p>The website does not state cancellation terms for packages, spa treatments, dining or experiences. Please ask our staff before you change or cancel one of these bookings.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-061",
+    "CAT:CX-03"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Absence verified (WI-04). See the proposed synthetic cancellation article; it needs owner approval before use.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-049",
+   "title": "Booking: is a guest account needed?",
+   "category": "Booking",
+   "body": "<p>The website says every booking is held against a guest account and asks for a name, an email and a phone number. It does not say clearly whether an account is needed to book.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-051",
+    "F-060"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "WI-03: owner to decide whether booking needs an account. The agent does not create or use accounts.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-050",
+   "title": "Booking: how rooms, treatments and packages are requested",
+   "category": "Booking",
+   "body": "<p>Rooms, treatments and packages are booked from their own card on the website. The Reserve buttons lead to the contact form. A receptionist can take your request, and staff confirm it.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-051",
+    "CAT:RS-02"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Contradictory (WI-02). Proposed flow: HD Ticket (category booking). Owner to approve.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-051",
+   "title": "Taxes, fees and service charges: not stated",
+   "category": "Policies",
+   "body": "<p>The website does not state taxes, service charges, resort fees or extra-guest fees. Please ask the front desk for fee details before you book.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "WI-19",
+    "WI-10"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Absence verified (WI-19).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-052",
+   "title": "Deposits, payment methods and refunds: not stated",
+   "category": "Policies",
+   "body": "<p>The website does not state deposits, payment methods, when payment is taken, or refund timing. Please ask the front desk, and staff will confirm these details.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "WI-19",
+    "CAT:CX-05"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Absence verified (RS-03, CX-05).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-053",
+   "title": "Price currency: US dollars (USD)",
+   "category": "Pricing",
+   "body": "<p>Prices are shown in US dollars (USD). Amounts are never converted.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-063"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Owner decision (currency): see the proposed synthetic currency article. Every price article changes if the owner chooses a currency, so re-approval follows.",
+   "usd_transform": [
+    "title: rewritten (owner ruling 2026-12-17)",
+    "body: rewritten (owner ruling 2026-12-17)",
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-054",
+   "title": "Ratings and reviews: source not named",
+   "category": "Reviews",
+   "body": "<p>The website shows guest ratings and reviews, but it does not name the review source, so Azure Haven cannot confirm them. Please ask the front desk about guest feedback.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-057"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Do not repeat '5.0 from 525 guest reviews' (WI-11: 525 is the sum of the three restaurant counts).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-055",
+   "title": "Children: age limits, cots and child prices not stated",
+   "category": "Not available",
+   "body": "<p>The website welcomes children but does not state age limits, cot availability or child prices. Please ask the front desk before you book.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-052"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "WI-19 (child policy).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-056",
+   "title": "Pets: policy not stated",
+   "category": "Not available",
+   "body": "<p>The website does not state a pet policy. Please ask the front desk before you bring a pet.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "WI-19"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "WI-19.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-057",
+   "title": "Accessibility: no statement on the website",
+   "category": "Not available",
+   "body": "<p>The website has no accessibility statement. Please ask the front desk about accessibility needs for your stay.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "WI-05"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "WI-05: the footer Accessibility link points to the contact section.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-058",
+   "title": "Privacy, terms and sign-in: not stated",
+   "category": "Not available",
+   "body": "<p>The website has no visible privacy notice or terms page. Guests can sign in with an email address or with Google. Please ask staff about data questions.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-060",
+    "WI-26"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "Owner to supply privacy and terms text before the agent answers data questions (WI-19, WI-26).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-059",
+   "title": "Room counts and live availability: not stated",
+   "category": "Not available",
+   "body": "<p>The website says 31 suites and villas but does not show how many of each type. It does not show live availability. Please ask the front desk for your dates.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-005",
+    "WI-17"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "WI-17. Live availability is out of scope for the read-only phase.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-060",
+   "title": "Directions, parking and street number: not stated",
+   "category": "Not available",
+   "body": "<p>The website gives the address as Norman Manley Boulevard, Negril, but no street number, postcode, map or parking details. Please ask the front desk for directions.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-008",
+    "WI-25"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "WI-25. Owner supplies the full address if callers need it.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-061",
+   "title": "Opening hours not stated: Firefly, Sorrel and Sea Moss, Little Turtle",
+   "category": "Not available",
+   "body": "<p>The website does not state opening hours for Firefly Beach Kitchen or Sorrel and Sea Moss, or times for the Little Turtle programme and the guest experiences. Please ask the front desk.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "WI-06"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "WI-06, WI-24.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-062",
+   "title": "Dress code and dietary needs: not stated",
+   "category": "Not available",
+   "body": "<p>The website does not state a dress code, or a dietary or allergen policy. Please ask the front desk about dietary needs.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "WI-19"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "WI-19. Firefly's 'No shoes required' is a separate article.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-063",
+   "title": "Company and legal details: not stated",
+   "category": "Not available",
+   "body": "<p>The website does not give the legal company name, registration number, tax number or an official star rating. Please ask the front desk for official company details.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "CAT:ID-13",
+    "CAT:ID-14"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "ID-13, ID-14. Do not invent registration numbers.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-064",
+   "title": "Complaints and after-hours help: route not stated",
+   "category": "Not available",
+   "body": "<p>The front desk is open 24 hours. The website does not name a complaints route, or an after-hours contact for spa, dining or experience questions.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "WI-20"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "WI-20. Owner to supply the complaints route and escalation contact.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-065",
+   "title": "Events pricing: not stated",
+   "category": "Not available",
+   "body": "<p>The website does not give prices for events, business functions or weddings. Please ask the events team by email or through the contact form.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "CAT:EV-03"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "EV-03. Owner to supply events pricing or keep 'not stated'.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-066",
+   "title": "Airport transfer price and vehicle: not stated",
+   "category": "Not available",
+   "body": "<p>The website does not state the price or vehicle capacity for airport transfers. Please ask the front desk to confirm the price before you book a transfer.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "CAT:TR-03",
+    "CAT:TR-05"
+   ],
+   "source_urls": [],
+   "provenance": "website-verified",
+   "needs_owner_decision": "TR-03, TR-05 (WI-18).",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-067",
+   "title": "Website chat assistant Wren",
+   "category": "Website tools",
+   "body": "<p>The website has an on-site chat assistant called Wren. If it cannot answer, the website says to email stay@azurehaven.example and the team will answer directly.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [
+    "F-058",
+    "F-059"
+   ],
+   "source_urls": [],
+   "provenance": "website-ambiguous",
+   "needs_owner_decision": "Owner to approve how the agent describes Wren, which is a different assistant from this phone line (WI-14, AI disclosure). Chat was not tested.",
+   "publish_hold": true,
+   "publish_hold_reason": "Unverified Wren behaviour (chat not tested, WI-14) and a placeholder email domain (WI-12); individual owner decision on whether the agent may describe Wren at all.",
+   "usd_transform": [
+    "source_urls removed (hostname rule; kept in the DRAFT fixture)"
+   ]
+  },
+  {
+   "id": "AH-KB-068",
+   "title": "Cancellation for packages, spa, dining and experiences",
+   "category": "Policies",
+   "body": "<p>Packages follow the stay rule: free cancellation up to seven days before arrival. Spa treatments, dining and experiences: cancel at least 24 hours before for no charge.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [],
+   "source_urls": [],
+   "provenance": "synthetic-proposed",
+   "needs_owner_decision": "SYNTHETIC PROPOSAL. Owner must approve or replace before import. Also needs a decision that the agent may quote it; no code enforces it (CL and notice-rule note in ACC-CURRENT-STATE §5). Notice period is quotable as policy for staff follow-up; the agent must never claim the system enforces it. [HY-07]",
+   "review_note": "Title marker \"(proposed)\" removed from title. Status: synthetic-proposed, owner approval required before import.",
+   "publish_hold": true,
+   "publish_hold_reason": "Synthetic draft rule (24-hour non-stay cancellation); no system enforcement; needs an owner decision (D-03) before it may be published or quoted."
+  },
+  {
+   "id": "AH-KB-069",
+   "title": "Price currency: US dollars",
+   "category": "Pricing",
+   "body": "<p>All prices quoted are in US dollars (USD) unless stated otherwise.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [],
+   "source_urls": [],
+   "provenance": "synthetic-proposed",
+   "needs_owner_decision": "SYNTHETIC PROPOSAL. Owner chooses the currency (USD, JMD or other). Prices are never converted; if chosen, every price article is re-approved.",
+   "review_note": "Title marker \"(proposed)\" removed from title. Status: synthetic-proposed, owner approval required before import.",
+   "publish_hold": true,
+   "publish_hold_reason": "Synthetic currency (USD) that overrides website ambiguity; held until D-01 is individually decided by the owner.",
+   "publish_hold_resolution": "Owner ruling 2026-12-17: US dollars (USD) decided for all prices. Prices are never converted.",
+   "usd_transform": [
+    "publish_hold resolved for the USD currency article only"
+   ]
+  },
+  {
+   "id": "AH-KB-070",
+   "title": "Front desk phone number",
+   "category": "Hours and contact",
+   "body": "<p>The Azure Haven front desk can be reached on +1 (876) 555-0100.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [],
+   "source_urls": [],
+   "provenance": "synthetic-proposed",
+   "needs_owner_decision": "SYNTHETIC PROPOSAL in the 555 fictional range. Replaces the website placeholder article only if the owner approves. Title must stay clean for production. MUTUALLY EXCLUSIVE with AH-KB-005: import exactly one. [HY-08]",
+   "review_note": "Title marker \"(synthetic demo number)\" removed from title. Status: synthetic-proposed, owner approval required before import.",
+   "publish_hold": true,
+   "publish_hold_reason": "Fictional front-desk phone number; held until D-02 is decided and mutual exclusion with AH-KB-005 is resolved."
+  },
+  {
+   "id": "AH-KB-071",
+   "title": "Emergency and safety on property",
+   "category": "Safety",
+   "body": "<p>For a medical or safety emergency, contact local emergency services first and alert the nearest staff member; staff are notified. The front desk is open 24 hours.</p>",
+   "excerpt_first_280_chars_ok": true,
+   "source_fact_ids": [],
+   "source_urls": [],
+   "provenance": "synthetic-proposed",
+   "needs_owner_decision": "SYNTHETIC PROPOSAL. Owner to approve resort steps (drowning, pool, fire, spa injury). No phone numbers belong in safety instructions (fictional numbers are never used here). Paired CODE item (M-05): the existing medical CRITICAL_TERMS in ticket_rules.py are EXTENDED, never replaced, with owner-approved resort phrases matched by phrase/context (negative controls: fire pit, fireworks, on fire idioms) routed to Safety & Security. Not on the website. publish_hold until decided.",
+   "publish_hold": true,
+   "publish_hold_reason": "Synthetic safety instructions; held until the owner approves the resort steps and the paired safety-routing change (D-05); contains no phone numbers by design."
+  }
+ ],
+ "price_rule": "R5/D-01: until the owner approves D-01 (currency and basis) the agent does NOT quote ambiguous \"$\" figures; it uses the N-06 refusal and offers staff follow-up or the website. After D-01 it quotes with the approved currency, never converting. Price-bearing articles are therefore not approved/published for agent use before D-01 (keep them Draft).",
+ "seed_policy": "Seeds land as Draft. A named approver (owner or group lead, D-14) approves in Desk; no resort seed is auto-approved. publish_hold:true articles (AH-KB-067..071) must not be published or approved until their individual decisions are recorded. Portal exposure begins at Published, independent of the agent approval hash gate.",
+ "revision_log_fix_round_2": "R5: publish_hold on AH-KB-067..071; price_rule + quote_condition on 22 price-bearing articles; seed_policy; AH-KB-071 body/notes aligned (emergency services + staff notification, no numbers).",
+ "currency": "USD",
+ "price_label_form": "US$<amount>",
+ "prices_relabelled": 46
+}
