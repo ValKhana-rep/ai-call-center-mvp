@@ -16,6 +16,12 @@ The Twilio pattern of the pinned Telephony and CRM sources, one logical call per
   e-mail) is stored on either row. The CALL-01 summary comment is written as before.
 * A lost start is repaired by the end: rows that do not exist are created with the connect time from the request
   (``started_at`` is then required).
+* Ticket timeline fallback (call-logs.md §4): until the TP row's Dynamic Link visibility on the ticket is
+  proven in Desk and the SPA, a linked ticket also gets one content-free ``Info`` note naming the call log
+  (:func:`timeline_pointer`).
+* Flow (A-7): no call-log field reaches a Flow result. ``events.py`` uses an allowlist
+  (``ENTITY_ID_PASS_THROUGH``, only ``HD Ticket``) and hashes every other entity type, which meets A-7's
+  deny-list intent.
 """
 
 from __future__ import annotations
@@ -66,6 +72,11 @@ CALL_ALREADY_ENDED = "call_already_ended"
 
 def tp_name(session_id: str) -> str:
 	return f"{TP_PREFIX}{session_id}"
+
+
+def timeline_pointer(call_log_id: str) -> str:
+	"""The content-free ticket timeline note that names the call log (call-logs.md §4 fallback)."""
+	return f"AI call log {call_log_id} recorded for this call."
 
 
 def crm_name(session_id: str) -> str:
@@ -304,6 +315,9 @@ def write_end(
 	targets = ((CALL_LOG, tp_id), *((link["link_doctype"], link["link_name"]) for link in links))
 	for doctype, name in targets:
 		_comment(doctype, name, content)
+	if ticket_id:
+		# Ticket timeline fallback (call-logs.md §4): content-free, names the call log only.
+		_comment(TICKET, ticket_id, timeline_pointer(tp_id))
 	return journal.DomainResult(
 		data={"call_log_id": tp_id, "crm_call_log_id": crm_id, "status": status},
 		target_doctype=CALL_LOG,
