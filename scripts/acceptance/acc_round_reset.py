@@ -611,8 +611,8 @@ def build_plan(
     skipped: list[dict[str, str]] = []
     for dt, name in sorted(set(round_links)):
         if dt not in doctypes:
-            reason: str | None = "retained" if dt in RETAINED else "not_a_reset_doctype"
-            skipped.append({"doctype": dt, "name": name, "reason": reason})
+            why = "retained" if dt in RETAINED else "not_a_reset_doctype"
+            skipped.append({"doctype": dt, "name": name, "reason": why})
             continue
         row = state.get((dt, name))
         if row is None:
