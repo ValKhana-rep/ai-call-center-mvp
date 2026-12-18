@@ -133,11 +133,13 @@ class CallUsage:
         }
         counts: Counter[str] = Counter()
         seconds: dict[str, float] = {"stt_audio_s": 0.0, "tts_audio_s": 0.0}
+        llm_seen = False
         for session_usage in usages:
             if session_usage is None:
                 continue
             for item in session_usage.model_usage:
                 if isinstance(item, LLMModelUsage):
+                    llm_seen = True
                     counts["llm_in"] += item.input_tokens
                     counts["llm_in_audio"] += item.input_audio_tokens
                     counts["llm_in_text"] += item.input_text_tokens
@@ -150,12 +152,15 @@ class CallUsage:
                 elif isinstance(item, TTSModelUsage):
                     seconds["tts_audio_s"] += item.audio_duration
                     counts["tts_chars"] += item.characters_count
+        # No provider usage (none reported, or any session's usage missing) is "unavailable",
+        # never a zero: a zero would settle as a measured zero and under-count the spend cap.
+        measured = llm_seen and all(u is not None for u in usages)
         for key in _LLM_KEYS:
-            out[key] = str(counts[key])
+            out[key] = str(counts[key]) if measured else "unavailable"
         if self._info.provider == "livekit-inference":
-            out["stt_audio_s"] = _num(seconds["stt_audio_s"])
-            out["tts_audio_s"] = _num(seconds["tts_audio_s"])
-            out["tts_chars"] = str(counts["tts_chars"])
+            out["stt_audio_s"] = _num(seconds["stt_audio_s"]) if measured else "unavailable"
+            out["tts_audio_s"] = _num(seconds["tts_audio_s"]) if measured else "unavailable"
+            out["tts_chars"] = str(counts["tts_chars"]) if measured else "unavailable"
         out["errors"] = (
             ",".join(f"{name}:{count}" for name, count in sorted(self._errors.items())) or "none"
         )
