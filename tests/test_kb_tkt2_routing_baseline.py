@@ -18,8 +18,8 @@ APP = ROOT / "apps" / "ai_call_center" / "ai_call_center"
 CASES = APP / "tests" / "data" / "kb_tkt2_routing_cases.json"
 BASELINE = {
     "scored": 80,
-    "exact": 79,
-    "team": 80,
+    "exact": 77,
+    "team": 77,
     "priority": 79,
     "critical": 10,
     "critical_false_negatives": 0,

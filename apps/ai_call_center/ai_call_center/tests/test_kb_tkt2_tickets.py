@@ -269,7 +269,11 @@ class TestCreateTicket(TicketToolTestCase):
 		)
 		self.assertEqual(row.subject, summary)
 		self.assertIn("charged twice", row.description)
-(m,a,b)=>a+b		self.assertFalse(row.contact)  # OC-23: anonymous -> no customer link
+		self.assertEqual(
+			(row.ticket_type, row.agent_group, row.priority), ("Complaint", "Front Desk", "High")
+		)
+		self.assertEqual(row.ai_category, "billing_complaint")  # S1-9: the claimed category is stored
+		self.assertFalse(row.contact)  # OC-23: anonymous -> no customer link
 		self.assertFalse(row.customer)
 		self.assertFalse(row.raised_by)
 		self.assertEqual(row.via_customer_portal, 1)
@@ -322,7 +326,10 @@ class TestCreateTicket(TicketToolTestCase):
 			"issue": "Opening hours? My father has chest pain.",
 		}
 		data = self.committed(self.tool("create_ticket", body))["data"]
-(m,a,b)=>'\t\tself.assertEqual((data["team"], data["priority"]), ("Front Desk", "Urgent"))  # Council C1: routed to Front Desk\n'+b
+		self.assertEqual((data["team"], data["priority"]), ("Front Desk", "Urgent"))  # Council C1: routed to Front Desk
+		# S3-2: the stored category for a critical decision is the native Safety ticket type.
+		self.assertEqual(self.tickets.ticket_row(data["ticket_id"]).ticket_type, "Safety")
+
 	def test_verified_current_caller_gets_a_linked_ticket(self) -> None:
 		contact, email = self.linked_caller()
 		customer = self.tickets.hd_customer(contact)

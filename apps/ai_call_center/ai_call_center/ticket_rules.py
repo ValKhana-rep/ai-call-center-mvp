@@ -234,8 +234,6 @@ class Decision:
 	rules: tuple[str, ...]  # ids of the rules that matched, in evaluation order
 	category: str = ""  # the claimed category (or ESCALATION), stored on the ticket as ai_category
 	native_team: str = ""  # the team the category rules would pick (baseline metric only, never routed)
-	category: str = ""  # the claimed category (or ESCALATION), stored on the ticket as ai_category
-	native_team: str = ""  # the team the category rules would pick (baseline metric only, never routed)
 
 
 def normalize(text: str) -> str:
