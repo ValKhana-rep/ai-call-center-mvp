@@ -80,6 +80,20 @@ def select_articles(data: dict[str, Any], extra_holds: dict[str, str]) -> tuple[
     return keep, skipped
 
 
+def check_names_and_titles(data: dict[str, Any]) -> None:
+    """Refuse any article whose name (id) or title contains ':'.
+
+    Helpdesk's search index keys documents as ``doctype:name`` and splits them on ':' (``search.py``),
+    so a colon in a name breaks the lookup; titles are refused under the same rule. Nothing is written when
+    this raises. Only the ids are listed in the error (titles are not echoed)."""
+    bad = [a["id"] for a in data["articles"] if ":" in a["id"] or ":" in a["title"]]
+    if bad:
+        raise LoaderError(
+            f"{len(bad)} article(s) have ':' in the name or title, which is not allowed "
+            f"(helpdesk search splits ids on ':'); nothing was written. Affected: {', '.join(bad)}"
+        )
+
+
 def run_load(
     be: Any,
     data: dict[str, Any],
@@ -90,6 +104,7 @@ def run_load(
     legacy_status: str = "Draft",
 ) -> dict[str, Any]:
     """Apply (or with dry_run only plan) the load on backend ``be``. Returns the report."""
+    check_names_and_titles(data)
     wanted, skipped = select_articles(data, extra_holds or {})
     ours = {a["id"] for a in data["articles"]}
     wanted_ids = {a["id"] for a in wanted}
@@ -160,7 +175,10 @@ def run_load(
                 continue
             diff = [f for f in ("title", "content", "category", "status") if not be.same_value(f, row.get(f), fields[f])]
             if diff:
-                report["articles"]["updated"].append({"name": name, "fields": diff})
+                # previous_status lets rollback_kb.py restore the status (not title or content)
+                report["articles"]["updated"].append(
+                    {"name": name, "fields": diff, "previous_status": row["status"]}
+                )
                 if not dry_run:
                     be.update_article(name, {f: fields[f] for f in diff})
             else:

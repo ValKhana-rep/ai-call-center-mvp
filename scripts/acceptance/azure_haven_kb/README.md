@@ -16,6 +16,7 @@ receptionist, which is an AI assistant and has no persona name.
 | `approved_kb.sha256` | Digest of the articles the loader publishes (see below). |
 | `kb.py` | Pure Python checks: dataset rules, price parity, boardroom and clinic rules, the digest. No Frappe import. |
 | `load_kb.py` | Frappe loader (HD Article and category, approval, unpublish of everything else) with an in-memory backend for offline plans. |
+| `rollback_kb.py` | Restores the statuses and approvals recorded in a load report (dry run by default). |
 | `__init__.py` | Package marker. |
 
 Tests: `tests/test_azure_haven_kb.py` (runs offline in the repository suite).
@@ -63,8 +64,27 @@ PYTHONPATH=<RELEASE_TREE>/scripts/acceptance bench --site <SITE> execute azure_h
 
 The report lists names and counts only. It records the previous status of every article it unpublishes.
 
-Open before the live reload: this directory has no rollback script (the older loader's rollback was not
-ported). The report's `unpublished` list is the record to restore from.
+## Rollback
+
+`rollback_kb.py` undoes an applied load from the `kb-load-*.json` report. It restores the previous status
+of every article the load unpublished or updated, puts the articles it created back to Draft, and approves
+again (as Administrator) the Published articles that were approved before. It never deletes. It refuses a
+dry-run or failed report, leaves an article alone when its status changed since the load, and names
+Administrator as its principal. Title and content changes made by the load are reported, not reverted.
+Dry run is the default; `--apply` writes; a second apply changes nothing.
+
+```
+cd scripts/acceptance
+python -m azure_haven_kb.rollback_kb --site <SITE> --report <LOAD_REPORT>            # plan
+python -m azure_haven_kb.rollback_kb --site <SITE> --report <LOAD_REPORT> --apply    # write
+```
+
+## Names and titles
+
+Article names and titles must not contain `:` (Helpdesk search splits ids on `:`). The loader refuses
+the whole dataset while any name or title has one. The committed titles still use `Topic: detail` in 55
+articles, so the live load is blocked until the owner approves retitled text (a change to the approved
+digest, not made here).
 
 ## Not covered here
 
