@@ -461,8 +461,9 @@ class CallSpendGuard:
         admitted, and a recovery session may follow). A generation still open at that moment
         would otherwise reach its deadline and stop the call (usage-missing) during the staff
         part of it. Charge each one at the full-window worst case, as close() does, retire its
-        deadline and let the call go on; the max-duration timer keeps running. A session that is
-        no longer the current one (a discarded late recovery) changes nothing.
+        deadline and let the call go on; the max-duration timer keeps running. Only the session
+        the guard was last attached to counts as current (a session attached earlier changes
+        nothing); a late recovery attached and then discarded is the known gap (POLISH P-55).
         """
         if self._closed or session is not self._session or not self._unmetered:
             return
