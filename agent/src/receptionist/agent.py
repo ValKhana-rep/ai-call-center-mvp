@@ -17,19 +17,19 @@ avatar example and keyterm options.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
 import textwrap
+import time
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal
 
 from dotenv import load_dotenv
-from livekit import api
 from livekit.agents import (
     Agent,
     AgentServer,
-    AgentSession,
     JobContext,
     JobExecutorType,
     cli,
@@ -38,16 +38,39 @@ from livekit.agents import (
 )
 from livekit.agents.voice.events import CloseEvent
 
+from receptionist import call_contract as cc
 from receptionist import tools
 from receptionist.booking import BookingRuntime, Clock, RuntimeConfirmation, utc_now
 from receptionist.business_time import DEFAULT_BUSINESS_TIMEZONE, date_instructions
+from receptionist.call_binding import CallBinder, admit_call
+from receptionist.call_events import RECORD_METHOD, CallEventRecorder
+from receptionist.call_state import CallStateSettings, Event, Transition
+from receptionist.call_wiring import (
+    CallShutdown,
+    CurrentSession,
+    LateRef,
+    LifecycleEvents,
+    SupervisorEscalationGate,
+    agent_session_of,
+    build_effects,
+    build_first_seed,
+    route_joined,
+    route_left,
+    spawn_tracked,
+)
 from receptionist.caller_channel import (
     CallerChannel,
     Notify,
     pin_first_identity,
     pin_when_linked,
 )
-from receptionist.config import ConfigError, load_handoff_settings, load_settings
+from receptionist.config import (
+    ConfigError,
+    load_guest_token_settings,
+    load_handoff_settings,
+    load_settings,
+    load_spend_settings,
+)
 from receptionist.contract import (
     BookingAction,
     EscalationRequestType,
@@ -55,11 +78,13 @@ from receptionist.contract import (
     TicketCategory,
 )
 from receptionist.frappe_client import FrappeClient
+from receptionist.guest_binding import GuestLedgerBinder
+from receptionist.guest_contract import AGENT_NAME
+from receptionist.guest_token import admit_job, build_guest_endpoint, take_guest_context
 from receptionist.handoff import (
     ConversationHold,
     HandoffRuntime,
     WarmTickets,
-    finish_handover,
     guard_notify,
     livekit_minter,
 )
@@ -67,35 +92,58 @@ from receptionist.handoff_endpoint import (
     HandoffPortInUse,
     HandoffRegistration,
     acquire_handoff_endpoint,
-    hold_handoff_port,
+    start_worker_listener,
 )
+from receptionist.keepalive import SilenceKeepalive
 from receptionist.log_redaction import install_log_redaction
+from receptionist.model_session import ModelSessionFactory
+from receptionist.recovery import RecoveryContext, RecoveryStarter
+from receptionist.room_adapter import LiveKitSupervisorPorts
+from receptionist.say_lines import LineSpeaker
+from receptionist.secrets import Secret
 from receptionist.session_policy import (
     CloseWatch,
     bind_input_to_caller,
     keep_rpc_untraced,
-    start_session,
 )
 from receptionist.session_runtime import EXTERNAL_REF_MAX, SessionRuntime
-from receptionist.usage import CallUsage
+from receptionist.spend import CallSpendGuard
+from receptionist.supervisor import CallSupervisor
+from receptionist.transcript import STORE_METHOD, CallTranscript, IssuedCodes, TranscriptWriter
+from receptionist.usage import CallUsage, CallUsageLedger, UsageAggregate
 from receptionist.verification import VerificationEntry, VerificationRuntime
 from receptionist.voice import VoiceStack, build_voice
 
 logger = logging.getLogger("agent")
 
 GREETING_INSTRUCTIONS: Final = (
-    "Greet the caller warmly, say you are the virtual receptionist, and offer to help."
+    "Greet the caller warmly, say you are the Azure Haven AI receptionist and that you are an AI "
+    "assistant, not a person, and offer to help."
 )
 
 INSTRUCTIONS: Final = textwrap.dedent(
     """\
-    You are the virtual receptionist of a small business. All data is synthetic.
+    You are the AI receptionist for Azure Haven, a boutique coastal retreat in Negril, Jamaica.
+    You are an AI assistant, not a person. All data is synthetic.
 
     # Language
 
     - Speak English. Never switch language on your own: not because the audio is unclear, a
       transcript looks like another language, another voice is heard or a colleague joins. Every
       sentence you speak, including any short closing remark, is in English.
+
+    # Emergencies
+
+    - If the caller reports a fire, smoke, a gas leak, drowning, someone not breathing or
+      unconscious, a lost or missing child, a serious injury, an assault or any other emergency at
+      the resort, handle it before anything else. In your next reply, say briefly and calmly that
+      they must call their local emergency services now, and give the resort front desk phone
+      number from the search_kb results (never invent a number). Ask them to stay on the line.
+    - Then call escalate at once with request_type warm_transfer, even if the caller has not
+      asked for a person. Say you are alerting the front desk urgently, and report the escalate
+      result as its handoff_status says.
+    - Give no medical, first-aid or safety advice. Do not discuss bookings, prices or anything
+      else until the emergency has been handed on.
 
     # Output rules
 
@@ -107,7 +155,7 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - Introduce yourself only in your opening greeting. After it, do not introduce yourself again
       unprompted; if the caller says hello, reply briefly and ask how you can help.
     - If the caller asks who or what you are, or whether you are a person or an AI, always answer
-      honestly that you are an AI virtual receptionist.
+      honestly that you are the Azure Haven AI receptionist, an AI assistant and not a person.
 
     # Tools
 
@@ -141,8 +189,16 @@ INSTRUCTIONS: Final = textwrap.dedent(
 
     # Appointments
 
-    - Use find_slots to look up free times. If only one service is offered, do not ask which
-      service. Anyone may hear available times; proposing, booking, changing or cancelling needs a
+    - Use find_slots to look up free times for one treatment. Ask which treatment the caller
+      wants if they did not say. If only one service is offered, do not ask which service.
+      Pass its code exactly as listed here:
+      sunrise-sound-bath: Sunrise Sound Bath (45 minutes)
+      blue-mountain-coffee-scrub: Blue Mountain Coffee Scrub (60 minutes)
+      sea-moss-body-wrap: Sea Moss Body Wrap (60 minutes)
+      bamboo-deep-tissue: Bamboo Deep Tissue (75 minutes)
+      salt-and-cedar-ritual: Salt & Cedar Ritual (90 minutes)
+      twilight-couples-massage: Twilight Couples\u2019 Massage (90 minutes)
+      Anyone may hear available times; proposing, booking, changing or cancelling needs a
       verified caller. If the tool says verification is needed, tell the caller so.
     - To reschedule or cancel an existing appointment, verify the caller, call
       get_my_appointments (with the date if the caller named a day), and pick the appointment
@@ -160,6 +216,25 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - Never say an appointment is booked, changed or cancelled unless the tool result status is
       committed. If a result says the time or the appointment changed, tell the caller and check
       again; it was not done.
+
+    # Dining
+
+    - To request a table, collect the outlet (Sorrel & Sea Moss, The Cascade or Firefly Beach
+      Kitchen), the day, the time and the number of guests (1 to 12), then call request_table.
+      For a larger party, offer a ticket instead.
+    - A table request is not a reservation. The team confirms it later, so never say a table is
+      booked, reserved or confirmed.
+    - The Cascade takes requests only from 6 pm to 10:30 pm. If the caller asks for another time
+      there, say so and offer a time within those hours.
+
+    # Room stays
+
+    - To request a room, collect the room, the check-in day, the number of nights (1 to 30) and
+      the number of guests, then call request_room_stay. The rooms are Driftwood Studio (1 guest),
+      Sea Grape Suite (2 guests), Mango Walk Villa (up to 5 guests) and Blue Mahoe House (up to 8
+      guests). If no room fits the group, offer a ticket instead.
+    - A room request is not a reservation and not an availability check. The front desk confirms
+      it later, so never say a room is available, booked, reserved or confirmed.
 
     # Verification
 
@@ -215,19 +290,31 @@ _PROFILE_OFFER_DISABLED: Final = (
     "  change email addresses, phone numbers or other fields; offer a ticket or a callback"
     " instead.\n"
 )
+_EMERGENCY_ESCALATE_ENABLED: Final = (
+    "- Then call escalate at once with request_type warm_transfer, even if the caller has not\n"
+    "  asked for a person. Say you are alerting the front desk urgently, and report the escalate\n"
+    "  result as its handoff_status says.\n"
+)
+_EMERGENCY_ESCALATE_DISABLED: Final = (
+    "- Then call escalate at once with request_type message, even if the caller has not asked\n"
+    "  for a person, so the front desk is alerted urgently. Say you are alerting the front desk\n"
+    "  urgently and that a person cannot join this call right now. Report the escalate result\n"
+    "  as its handoff_status says.\n"
+)
 
 
 def instructions_for(*, handoff_enabled: bool) -> str:
     """The receptionist's standing instructions for this session's handoff mode.
 
-    Enabled returns ``INSTRUCTIONS`` unchanged. Disabled swaps the two rules that would otherwise
-    offer a live connection to a person."""
+    Enabled returns ``INSTRUCTIONS`` unchanged. Disabled swaps the rules that would otherwise
+    offer a live connection to a person, including the emergency escalation."""
     if handoff_enabled:
         return INSTRUCTIONS
     text = INSTRUCTIONS
     for enabled, disabled in (
         (_PERSON_REQUEST_ENABLED, _PERSON_REQUEST_DISABLED),
         (_PROFILE_OFFER_ENABLED, _PROFILE_OFFER_DISABLED),
+        (_EMERGENCY_ESCALATE_ENABLED, _EMERGENCY_ESCALATE_DISABLED),
     ):
         if text.count(enabled) != 1:
             raise RuntimeError("INSTRUCTIONS no longer contains the rule to vary by handoff mode")
@@ -245,6 +332,13 @@ class Receptionist(Agent):
         clock: Clock = utc_now,
         business_timezone: str = DEFAULT_BUSINESS_TIMEZONE,
         handoff_enabled: bool = True,
+        chat_ctx: llm.ChatContext | None = None,
+        extra_instructions: str = "",
+        greet: bool = True,
+        on_escalation: Callable[[str, str, str | None], None] | None = None,
+        gate: tools.EscalationGate | None = None,
+        warm_tickets: WarmTickets | None = None,
+        on_code: Callable[[Secret], None] | None = None,
     ) -> None:
         # The date section is built here, once per call session, from the clock: never at import
         # or worker startup (a worker that stays up overnight must state each call's own date).
@@ -253,25 +347,37 @@ class Receptionist(Agent):
             + "\n"
             + date_instructions(clock(), business_timezone)
         )
+        if extra_instructions:
+            instructions += "\n" + extra_instructions
         if model is None:
-            super().__init__(instructions=instructions)
-        else:
+            if chat_ctx is None:
+                super().__init__(instructions=instructions)
+            else:
+                super().__init__(instructions=instructions, chat_ctx=chat_ctx)
+        elif chat_ctx is None:
             super().__init__(instructions=instructions, llm=model)
+        else:
+            super().__init__(instructions=instructions, llm=model, chat_ctx=chat_ctx)
+        self._greet = greet
+        self._on_escalation = on_escalation
+        self._gate = gate
         self._frappe = frappe
         self._clock = clock
+        self._business_timezone = business_timezone
         self._handoff_enabled = handoff_enabled
         # Runtime-held, per session: one idempotency key per logical keyed call (docs/12 §2).
         self._keys = tools.KeyLedger()
         # Tickets this session escalated as `warm_transfer` (from the trusted tool result): the
         # only tickets a staff grant may admit a human for (HandoffRuntime, defence in depth).
-        self._warm_tickets: set[str] = WarmTickets()
+        # Shared across the call's model sessions: a session's escalation is what admits a human.
+        self._warm_tickets: set[str] = warm_tickets if warm_tickets is not None else WarmTickets()
         # `trusted` is the trusted-runtime principal's client (same session); it is used only by
         # the confirmation component below, never by a function tool.
         self._booking = BookingRuntime(
             frappe, self._keys, trusted, clock=clock, business_timezone=business_timezone
         )
         # The code entry (keypad/form) uses `trusted` too; it is never a function tool.
-        self._verification = VerificationRuntime(frappe, trusted, clock=clock)
+        self._verification = VerificationRuntime(frappe, trusted, clock=clock, on_code=on_code)
         if not handoff_enabled:
             # The tool guidance must agree with the disabled prompt: swap the registered
             # `escalate` for one whose schema never offers warm_transfer. The runtime guard in
@@ -314,7 +420,9 @@ class Receptionist(Agent):
         return CallerChannel(entry, confirmation, caller_identity, notify=notify)
 
     async def on_enter(self) -> None:
-        self.session.generate_reply(instructions=GREETING_INSTRUCTIONS)
+        # A recovery session does not greet again: its ai.say:recovery line speaks instead.
+        if self._greet:
+            self.session.generate_reply(instructions=GREETING_INSTRUCTIONS)
 
     @function_tool
     async def search_kb(self, query: str) -> str:
@@ -344,6 +452,7 @@ class Receptionist(Agent):
         request_type: EscalationRequestType,
         summary: str,
         existing_ticket_id: str | None = None,
+        category: TicketCategory = "ambiguous",
     ) -> str:
         """Ask for a person to help the caller.
 
@@ -355,8 +464,15 @@ class Receptionist(Agent):
             summary: A brief neutral summary of what the caller needs.
             existing_ticket_id: Only when the caller refers to one of their own existing
                 tickets; leave empty otherwise.
+            category: What the request is about: faq, booking, billing_complaint, ambiguous
+                or sensitive. Use ambiguous when none fits.
         """
-        return await tools.escalate(
+        if request_type == "warm_transfer" and self._gate is not None and self._gate.at_cap():
+            # T12: past the call's live-escalation cap no Frappe call is made at all.
+            await self._gate.capped()
+            return tools.ESCALATION_CAP_RESULT
+        committed: list[int | None] = []
+        result = await tools.escalate(
             self._frappe,
             self._keys,
             request_type,
@@ -364,30 +480,43 @@ class Receptionist(Agent):
             existing_ticket_id,
             warm_tickets=self._warm_tickets,
             handoff_enabled=self._handoff_enabled,
+            category=category,
+            on_warm_committed=committed.append,
         )
+        if committed and self._gate is not None:
+            try:
+                await self._gate.escalated(committed[0])
+            except Exception as exc:  # the tool result is returned unchanged
+                logger.warning("escalation gate not updated (%s)", type(exc).__name__)
+        self._note_escalation(str(request_type), summary)
+        return result
 
     async def _escalate_without_handoff(
         self,
         request_type: EscalationRequestTypeNoHandoff,
         summary: str,
         existing_ticket_id: str | None = None,
+        category: TicketCategory = "ambiguous",
     ) -> str:
         """Ask for a person to follow up for the caller. Nobody can join this call right now.
 
-        Call this only after the caller has explicitly chosen a callback or a message.
+        Call this only after the caller has explicitly chosen a callback or a message, or at
+        once with message for an emergency.
 
         Args:
             request_type: callback for a call back later; message to leave a message for staff.
-                Use one only after the caller has explicitly chosen it. When the caller asks
-                for a person, explain that nobody can join this call and offer these two
-                choices; do not call this tool until the caller chooses. Never
-                transfer_simulated: it exists only for synthetic test scenarios and cannot
-                connect a person.
+                Use one only after the caller has explicitly chosen it, or at once with message
+                for an emergency. When the caller asks for a person, explain that nobody can
+                join this call and offer these two choices; do not call this tool until the
+                caller chooses, except for an emergency. Never transfer_simulated: it exists
+                only for synthetic test scenarios and cannot connect a person.
             summary: A brief neutral summary of what the caller needs.
             existing_ticket_id: Only when the caller refers to one of their own existing
                 tickets; leave empty otherwise.
+            category: What the request is about: faq, booking, billing_complaint, ambiguous
+                or sensitive. Use ambiguous when none fits.
         """
-        return await tools.escalate(
+        result = await tools.escalate(
             self._frappe,
             self._keys,
             request_type,
@@ -395,7 +524,25 @@ class Receptionist(Agent):
             existing_ticket_id,
             warm_tickets=self._warm_tickets,
             handoff_enabled=False,
+            category=category,
         )
+        self._note_escalation(str(request_type), summary)
+        return result
+
+    def _note_escalation(self, request_type: str, summary: str) -> None:
+        """Tell the recovery context about an escalation (S1-5). Never changes the tool result."""
+        if self._on_escalation is None:
+            return
+        try:
+            booking_action: str | None = None
+            confirmation = self.customer_confirmation
+            if confirmation is not None:
+                view = confirmation.pending()
+                if view is not None:
+                    booking_action = str(view.action)
+            self._on_escalation(request_type, summary, booking_action)
+        except Exception as exc:
+            logger.warning("escalation note failed (%s)", type(exc).__name__)
 
     @function_tool
     async def verify_customer(self, contact_ref: str) -> str:
@@ -419,11 +566,70 @@ class Receptionist(Agent):
         """Look up free appointment times for a service on one day. Returns availability only.
 
         Args:
-            service_code: The service the caller wants, for example consultation.
+            service_code: The treatment code the caller wants, exactly as listed in the
+                instructions, for example sunrise-sound-bath.
             local_date: The day in YYYY-MM-DD format, in the business's local time.
             resource_id: Only when the caller asks for a specific room; leave empty otherwise.
         """
         return await self._booking.tools.find_slots(service_code, local_date, resource_id)
+
+    @function_tool
+    async def request_table(
+        self,
+        outlet_code: str,
+        local_date: str,
+        local_time: str,
+        party_size: int,
+        notes: str | None = None,
+    ) -> str:
+        """Send a restaurant table request to staff. It is a request, not a reservation:
+        nothing is booked by this call, and staff confirm it later.
+
+        Args:
+            outlet_code: sorrel-and-sea-moss for Sorrel & Sea Moss, the-cascade for The Cascade,
+                or firefly-beach-kitchen for Firefly Beach Kitchen.
+            local_date: The day in YYYY-MM-DD format, in the business's local time.
+            local_time: The time in 24-hour HH:MM format, in the business's local time.
+            party_size: The number of guests, from 1 to 12.
+            notes: Optional requests the caller makes, such as a window seat; leave empty
+                otherwise.
+        """
+        return await tools.request_table(
+            self._frappe,
+            self._keys,
+            outlet_code,
+            local_date,
+            local_time,
+            party_size,
+            notes,
+            business_timezone=self._business_timezone,
+        )
+
+    @function_tool
+    async def request_room_stay(
+        self,
+        room_code: str,
+        check_in: str,
+        nights: int,
+        guests: int,
+        notes: str | None = None,
+    ) -> str:
+        """Send a room-stay reservation request to the front desk. It is a request, not a
+        reservation: nothing is booked by this call, and the front desk confirms it later.
+
+        Args:
+            room_code: driftwood-studio for Driftwood Studio, sea-grape-suite for Sea Grape
+                Suite, mango-walk-villa for Mango Walk Villa, or blue-mahoe-house for Blue Mahoe
+                House.
+            check_in: The check-in day in YYYY-MM-DD format, in the business's local time.
+            nights: The number of nights, from 1 to 30.
+            guests: The number of guests, from 1 up to the room's capacity (Driftwood Studio 1,
+                Sea Grape Suite 2, Mango Walk Villa 5, Blue Mahoe House 8).
+            notes: Optional requests the caller makes; leave empty otherwise.
+        """
+        return await tools.request_room_stay(
+            self._frappe, self._keys, room_code, check_in, nights, guests, notes
+        )
 
     @function_tool
     async def get_my_appointments(self, date: str | None = None) -> str:
@@ -571,12 +777,33 @@ def pin_caller(
 server = AgentServer()
 
 
-@server.rtc_session(agent_name="ai-receptionist")
+call_binder: CallBinder = GuestLedgerBinder()
+
+
+def _audit_line(name: str) -> None:
+    logger.info("call audit %s", name)
+
+
+@server.rtc_session(agent_name=AGENT_NAME, on_request=admit_job)
 async def receptionist_session(ctx: JobContext) -> None:
     install_log_redaction()  # job processes start here (dev/start); idempotent
     ctx.log_context_fields = {"room": ctx.room.name}
+    # I6: an unbound call touches nothing. No connect, no session, no port, no Frappe client.
+    binding = admit_call(ctx.room.name, await call_binder.bind(ctx.room.name, ctx.job.metadata))
+    if binding is None:
+        logger.error("job refused: no guest reservation")
+        return
     settings = load_settings()
-    voice = build_voice(settings)  # no network call; the provider connects at session start
+    # S2-7 spend guard (spec 2.5): a required guard with invalid settings refuses the job.
+    try:
+        spend = load_spend_settings(settings.voice.provider)
+    except ConfigError as exc:
+        logger.error("spend guard not configured (%s)", exc)
+        # S1-3: a refused job still settles its reservation (no session ran: an empty aggregate)
+        await call_binder.settle(binding.reservation_id, UsageAggregate())
+        ctx.shutdown(reason="spend guard not configured")
+        return
+    voice = build_voice(settings, spend)  # no network call; the provider connects at session start
     frappe = FrappeClient(
         settings.frappe_base_url,
         settings.receptionist,
@@ -590,137 +817,299 @@ async def receptionist_session(ctx: JobContext) -> None:
         session=frappe.session,
         timeout_seconds=settings.frappe_timeout_seconds,
     )
-    # Not a tool: the trusted runtime starts the AI Session, binds its credential to the shared
-    # session context and, on shutdown, writes the call log and ends the session with an
-    # evidence-derived outcome.
+    # C-1: the call key is the room name, 35 characters, never hashed.
     runtime = SessionRuntime(
-        frappe, trusted, external_session_ref=external_ref(ctx.room.name), voice=voice.info
+        frappe, trusted, external_session_ref=external_ref(binding.call_key), voice=voice.info
+    )
+    call_settings = CallStateSettings.from_mapping({"max_call_ms": int(binding.limit_s * 1000)})
+    # The worker's own cost guard (S2-7): one per logical call, so the cumulative cost, the ceiling
+    # and the max-duration timer cover every model session the supervisor starts. It is attached
+    # to each session before that session starts (attach_meters) and bound to each session's
+    # realtime model after it starts (bind_guard). It ends the call through ctx.shutdown; the
+    # usage ledger closes it once, after the last session is closed, before the final usage line.
+    guard: CallSpendGuard | None = None
+    if spend is not None:
+        guard = CallSpendGuard(
+            spend,
+            ctx.room.name,
+            end_call=lambda reason: ctx.shutdown(reason=f"spend guard: {reason}"),
+        )
+    usage = CallUsage(voice.info, room=ctx.room.name, guard=guard)
+    usage_ledger = CallUsageLedger(usage)
+
+    def attach_meters(session: Any) -> None:
+        usage.attach(session)
+        if guard is not None:
+            guard.attach(session)
+            # Open generations of a closed session are charged, not left to stop the call.
+            session.on("close", lambda _e, s=session, g=guard: g.session_closed(s))
+
+    def bind_guard(started: Any) -> None:
+        del started
+        if guard is not None and not guard.bind_current() and not guard.bound:
+            logger.warning("spend guard not bound to a realtime session yet; binds on speech")
+
+    recovery = RecoveryContext(now_ms=lambda: int(time.monotonic() * 1000))
+    # S1-5 L-d: the guest's chat is handed out once; S1-3 marks the record consumed.
+    recovery.wren_block = (
+        take_guest_context(binding.reservation_id, binding.context_ref, binding.call_key) or ""
     )
 
+    # Late references: the effect handlers are built before the supervisor they serve.
+    supervisor_ref = LateRef()
+    # S1-8w: the call transcript. The codes come from the code entry; the history comes from the
+    # same snapshots as the recovery; the writer stores it once, before end_session.
+    codes = IssuedCodes()
+    transcript = CallTranscript(machine=lambda: supervisor_ref.machine)
+    transcript_writer = TranscriptWriter(
+        transcript,
+        call_key=binding.call_key,
+        codes=codes,
+        chat_context=lambda: recovery.wren_block,
+        # One attempt per send: the transcript finalizer owns the retries (a keyed client would
+        # otherwise retry a timeout and see the session expire inside the same send).
+        send=lambda params, key: trusted.call(
+            STORE_METHOD, dict(params), idempotency_key=key, max_attempts=1
+        ),
+        session_started=lambda: runtime.state != "new",
+        audit=_audit_line,
+    )
     handoff: HandoffRuntime | None = None
     endpoint: HandoffRegistration | None = None
-
-    # INF-01: one speech-to-speech Gemini Live model (default) or the STT + LLM + TTS pipeline;
-    # the agent's tools, instructions, runtime and RPC channel are identical on both. Building
-    # the session makes no network call.
-    session: AgentSession[None] = AgentSession(**voice.session_options)
-    usage = CallUsage(voice.info)
-    usage.attach(session)
-
-    def on_voice_closed(event: CloseEvent) -> None:
-        if log_voice_error(voice, event):
-            ctx.shutdown(reason="voice provider error")
-
-    session.on("close", on_voice_closed)
-
     closing = CloseWatch()
-    shutting_down = False  # set when the call is ending: nothing may register after it
+    tasks: set[asyncio.Task[Any]] = set()
 
-    async def shutdown() -> None:
-        # Shutdown callbacks run concurrently: end the session before closing the clients. After
-        # a completed handoff the runtime is already closed and this changes nothing.
-        nonlocal shutting_down
-        shutting_down = True
-        try:
-            usage.emit(session.usage)  # one secret-free usage line per call (INF-01)
-        except Exception as exc:  # measurement never blocks the call log or end_session
-            logger.warning("usage line not written (%s)", type(exc).__name__)
-        if handoff is not None:
-            handoff.finalize_evidence()  # an unknown completion outcome reaches the call log
-        try:
-            await runtime.close(disconnected=closing.disconnected)
-        finally:
-            if handoff is not None:
-                await handoff.aclose()
-            if endpoint is not None:
-                await endpoint.aclose()
-            await trusted.aclose()
-            await frappe.aclose()
+    def current_agent_session() -> Any:
+        return agent_session_of(supervisor_ref.ai_session)
 
-    ctx.add_shutdown_callback(shutdown)
-    if not await runtime.start():
-        logger.warning("ai session could not be started; session-bound tools are disabled")
-
-    session.on("close", closing)
-    receptionist = Receptionist(
-        frappe,
-        model=voice.model,
-        trusted=trusted,
-        business_timezone=settings.business_timezone,
-        handoff_enabled=settings.handoff is not None,
-    )
-    # No recording, traces, logs or transcript; audio-only room input (see session_policy).
-    await start_session(session, receptionist, ctx.room)
-
-    linked_identity = linked_identity_of(session)
-    # The first participant the SDK links is the caller for the whole call; the audio input is
-    # bound to that identity at the moment it is pinned (registered after the SDK's room
-    # listeners, before the room connects).
-    caller_identity = pin_caller(session, ctx.room, linked_identity)
-    await ctx.connect()
-    # The code travels in room RPCs: keep the SDK's RPC tracing off before any handler exists.
-    keep_rpc_untraced(ctx.room)
-
-    # R10: the caller's browser enters the code and answers the proposal over room RPC methods
-    # handled here, never through the conversation (the model hears fixed status only).
-
-    hold = ConversationHold(session)
+    current = CurrentSession(current_agent_session)
+    hold = ConversationHold(current)
+    silence = SilenceKeepalive()  # the silence frames that keep a held realtime session open
 
     def say_status(instructions: str) -> None:
-        session.generate_reply(instructions=instructions)
+        current.generate_reply(instructions=instructions)
 
     # No audible model turn from a caller-side event while a handoff holds the conversation.
     notify = guard_notify(hold, say_status)
+    warm = WarmTickets()
+    lifecycle = LifecycleEvents(
+        recorder=CallEventRecorder(lambda params: trusted.call(RECORD_METHOD, dict(params))),
+        send=lambda params: trusted.call(RECORD_METHOD, dict(params)),
+        binding=binding,
+        machine=lambda: supervisor_ref.machine,
+        model_sessions=lambda: factory.starts,
+        audit=_audit_line,
+    )
+    speaker = LineSpeaker(
+        current_ai=current_agent_session,
+        submit_line_done=lambda: supervisor_ref.submit(supervisor_ref.event(cc.EVENT_AI_LINE_DONE)),
+        reason_of=lambda: supervisor_ref.machine.ctx.recovery_reason,
+        floor_is_ai=lambda: supervisor_ref.machine.ctx.floor == cc.FLOOR_AI,
+        audit=_audit_line,
+    )
 
-    channel = receptionist.caller_channel(caller_identity, notify=notify)
-    if channel is not None:
-        channel.register(ctx.room.local_participant)
+    def close_handler(event: CloseEvent) -> None:
+        closing(event)
+        silence.stop()  # the session that was holding is closing
+        if not log_voice_error(voice, event):
+            return
+        if supervisor_ref.machine.state == cc.STATE_CONNECTING:
+            failed = supervisor_ref.event(cc.EVENT_SESSION_FAILED)
+            spawn_tracked(tasks, supervisor_ref.submit(failed))
+            return
+        current_ai = supervisor_ref.ai_session
+        if current_ai is not None and not getattr(current_ai, "closed", True):
+            ctx.shutdown(reason="voice provider error")  # L-4: no row covers a mid-call loss
+
+    def make_agent(model: Any, seed: Any) -> Receptionist:
+        first = factory.starts == 0
+        silence.stop()
+        if hold.held:
+            hold.release()  # a new session starts un-held
+        agent = Receptionist(
+            frappe,
+            model=model,
+            trusted=trusted,
+            business_timezone=settings.business_timezone,
+            handoff_enabled=settings.handoff is not None,
+            chat_ctx=seed,
+            greet=first,
+            extra_instructions="" if first else starter.pending_instructions(),
+            on_escalation=recovery.note_escalation,
+            gate=gate if settings.handoff is not None else None,
+            warm_tickets=warm,
+            on_code=codes.add,
+        )
+        if first:
+            first_agents.append(agent)
+        return agent
+
+    first_agents: list[Receptionist] = []
+
+    def capture_history(history: llm.ChatContext) -> None:
+        recovery.capture(history)
+        transcript.capture(history)
+
+    factory = ModelSessionFactory(
+        room=ctx.room,
+        guest_identity=binding.guest_identity,
+        new_model=voice.new_model,
+        make_agent=make_agent,
+        session_options=voice.session_options,
+        attach_usage=attach_meters,
+        on_close=close_handler,
+        usage_sink=usage_ledger.add,
+        history_sink=capture_history,
+    )
+    starter = RecoveryStarter(
+        factory=factory,
+        trusted=trusted,
+        context=recovery,
+        reason_of=lambda: supervisor_ref.machine.ctx.recovery_reason,
+        origin_of=lambda: supervisor_ref.machine.ctx.recovery_origin,
+        on_started=bind_guard,
+    )
+
+    async def revoke_grants() -> None:
+        if handoff is not None:
+            await handoff.withdraw_pending()
+
+    ports = LiveKitSupervisorPorts(
+        ctx.api,
+        ctx.room.name,
+        ctx.room,
+        start_session=starter.start,
+        effects=build_effects(
+            hold=hold,
+            speaker=speaker,
+            current=current,
+            supervisor=supervisor_ref,
+            usage_ledger=usage_ledger,
+            binder=call_binder,
+            binding=binding,
+            lifecycle=lifecycle,
+            runtime=runtime,
+            closing=closing,
+            end_flush_ms=call_settings.end_flush_ms,
+            audit=_audit_line,
+            silence=silence,
+            transcript=transcript_writer,
+        ),
+        revoke_grants=revoke_grants,
+        audit=_audit_line,
+    )
+
+    def observe_transition(event: Event, result: Transition) -> None:
+        transcript.observe(event, result)
+        lifecycle.observe(event, result)
+        if handoff is not None and (
+            "ai.recovered" in result.audit or "returned_to_ai" in result.audit
+        ):
+            handoff.reopen()
+
+    supervisor = CallSupervisor(
+        ports,
+        call_key=binding.call_key,
+        guest_identity=binding.guest_identity,
+        settings=call_settings,
+        on_transition=observe_transition,
+    )
+    supervisor_ref.set(supervisor)
+    gate = SupervisorEscalationGate(supervisor, ports)
+    shutdown = CallShutdown(
+        supervisor=supervisor,
+        usage_ledger=usage_ledger,
+        binder=call_binder,
+        binding=binding,
+        lifecycle=lifecycle,
+        runtime=runtime,
+        closing_watch=closing,
+        trusted=trusted,
+        frappe=frappe,
+        handoff=lambda: handoff,
+        endpoint=lambda: endpoint,
+        silence=silence,
+        transcript=transcript_writer,
+    )
+    ctx.add_shutdown_callback(shutdown)
+    if not await runtime.start():
+        logger.warning("ai session could not be started; session-bound tools are disabled")
+    if runtime.state == "active":
+        lifecycle.requested()
+        supervisor.start_keepalive()
+
+    await ctx.connect()
+    keep_rpc_untraced(ctx.room)
+
+    def on_participant_connected(participant: Any) -> None:
+        spawn_tracked(
+            tasks,
+            route_joined(supervisor, ports, binding.guest_identity, participant),
+        )
+
+    def on_participant_disconnected(participant: Any) -> None:
+        spawn_tracked(
+            tasks,
+            route_left(supervisor, ports, binding.guest_identity, participant),
+        )
+
+    ctx.room.on("participant_connected", on_participant_connected)
+    ctx.room.on("participant_disconnected", on_participant_disconnected)
+    # A participant who joined before the agent fires no event: route each as a join.
+    for participant in list(ctx.room.remote_participants.values()):
+        on_participant_connected(participant)
+
+    try:
+        first = await factory.start(build_first_seed(recovery.wren_block))
+    except Exception as exc:
+        logger.warning("ai session could not be started (%s)", type(exc).__name__)
+        await supervisor.submit(supervisor.event(cc.EVENT_SESSION_FAILED))
+    else:
+        bind_guard(first)
+        supervisor.attach_ai_session(first)
+
+    if first_agents:
+        channel = first_agents[0].caller_channel(lambda: binding.guest_identity, notify=notify)
+        if channel is not None:
+            channel.register(ctx.room.local_participant)
 
     # HANDOFF-01: opt-in browser human handoff. Without HANDOFF_ENDPOINT_ENABLED there is no
     # listener and nothing below runs. The runtime validates a staff member's grant, admits only
-    # that identity and completes the handoff once that human's audio is live (docs/12 §1.10).
+    # that identity (through the supervisor) and completes the handoff once that human's audio is
+    # live (docs/12 section 1.10).
     if settings.handoff is not None and runtime.state == "active":
 
         async def remove_participant(identity: str) -> None:
-            await ctx.api.room.remove_participant(
-                api.RoomParticipantIdentity(room=ctx.room.name, identity=identity)
-            )
+            await ports.remove_participant(identity, 0)
 
-        def caller_present() -> bool:
-            try:  # the pinned caller is still the linked one; false once the caller left
-                live = linked_identity()
-                return live is not None and live == caller_identity()
-            except RuntimeError:  # the AI session closed
-                return False
-
-        async def handed_over() -> None:
-            await finish_handover(
-                session,
-                runtime,
-                leave=lambda: ctx.shutdown(reason="human handoff completed"),
-                # A speech-to-speech model cannot speak scripted text (see finish_handover).
-                fixed_line=voice.can_speak_fixed_text,
-            )
+        async def handoff_committed() -> None:
+            await supervisor.submit(supervisor.event(cc.EVENT_ADMISSION_COMPLETED))
 
         handoff = HandoffRuntime(
             trusted,
             runtime,
-            room_name=ctx.room.name,
+            room_name=binding.call_key,
             minter=livekit_minter(settings.handoff),
-            on_transferred=handed_over,
+            on_transferred=handoff_committed,
             remove_participant=remove_participant,
             notify=notify,
             on_hold=hold,
-            warm_transfer_tickets=lambda: receptionist.warm_transfer_tickets,
-            caller_present=caller_present,
+            warm_transfer_tickets=lambda: warm,
+            caller_present=lambda: binding.guest_identity in ctx.room.remote_participants,
+            admitting=supervisor.admitting,
+            admit=supervisor.admit_staff,
+            may_complete=lambda: supervisor.machine.ctx.floor == cc.FLOOR_STAFF,
         )
         handoff.attach(ctx.room)
         # One listener per worker process serves every call; this call only registers with it.
         endpoint = await acquire_handoff_endpoint(
-            handoff, settings.handoff, closed=lambda: shutting_down
+            handoff, settings.handoff, closed=lambda: shutdown.closing
         )
         if endpoint is None:
             logger.warning("handoff endpoint not available; the call continues without it")
+
+    await supervisor.done.wait()
+    ctx.shutdown(reason="call ended")
 
 
 def select_job_executor(env: Mapping[str, str]) -> None:
@@ -733,16 +1122,17 @@ def select_job_executor(env: Mapping[str, str]) -> None:
 
 
 def check_handoff_port(env: Mapping[str, str]) -> None:
-    """With the endpoint enabled, bind and hold the handoff port for the life of this worker, and
-    refuse to start when another process already holds it (raises :class:`HandoffPortInUse`);
-    never a worker that silently has no handoff. An invalid handoff configuration is reported by
-    the first call as before."""
-    try:
-        settings = load_handoff_settings(env)
-    except ConfigError:
-        return
+    """With the endpoint enabled, bind and hold the handoff port for the life of this worker and
+    start its listener now, before any call, so it is always on (S1-2). Refuses to start when
+    another process already holds the port or the listener cannot start (raises
+    :class:`HandoffPortInUse`), and when the handoff configuration is invalid (raises
+    :class:`ConfigError`, which names variables only). Either way :func:`main` exits before the
+    worker registers with LiveKit: a worker never runs with the endpoint enabled and not served."""
+    settings = load_handoff_settings(env)  # raises ConfigError: never swallowed
+    guest = load_guest_token_settings(env)  # S1-3; raises ConfigError (needs the handoff listener)
     if settings is not None:
-        hold_handoff_port(settings)
+        endpoint = build_guest_endpoint(guest, settings) if guest is not None else None
+        start_worker_listener(settings, endpoint)
 
 
 def main() -> None:
@@ -751,7 +1141,9 @@ def main() -> None:
     select_job_executor(os.environ)
     try:
         check_handoff_port(os.environ)
-    except HandoffPortInUse as exc:
+    except (HandoffPortInUse, ConfigError) as exc:
+        # Before cli.run_app: nothing has registered with LiveKit yet. The message names variables.
+        logger.error("handoff endpoint enabled but not started: %s", exc)
         raise SystemExit(f"error: {exc}") from None
     cli.run_app(server)
 

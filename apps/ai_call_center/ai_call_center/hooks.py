@@ -54,6 +54,8 @@ after_migrate = [
 	# It first commits allow_download = 0, deletes the unstored AI Action Log table rows Insights lists on its own
 	# (final OMEN rehearsal F-1: Insights installed AFTER this app, as on the Hub), then throws on what is left.
 	"ai_call_center.insights_security.assert_compliant",
+	# S1-8 (transcripts.md section 2): fails the migrate on any transcript DocShare (count only, never deletes).
+	"ai_call_center.api.transcripts.audit_transcript_shares",
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
@@ -75,7 +77,13 @@ scheduler_events = {
 	# AUTO-02 (docs/12 §4.1): lease expiry, 2-minute reconcile and due retries of outbound events.
 	# SEC-02d: repeat a staff-session revocation that did not complete (staff_sessions.PENDING_KEY).
 	"cron": {
-		"* * * * *": ["ai_call_center.delivery.run_scheduled", "ai_call_center.staff_sessions.retry_pending"]
+		"* * * * *": ["ai_call_center.delivery.run_scheduled", "ai_call_center.staff_sessions.retry_pending"],
+		# S1-9 (notifications.md §6): clear stale "customer on the line" flags (acc_call_live) every 5 minutes.
+		# S1-14: Flow daemon health alarm (flow_watchdog.py). Starts nothing; never raises.
+		"*/5 * * * *": [
+			"ai_call_center.api.calls.clear_stale_live",
+			"ai_call_center.flow_watchdog.check_flow_daemon",
+		],
 	},
 }
 
@@ -114,6 +122,12 @@ notification_config = "ai_call_center.desk_guard.get_notification_config"
 
 # P2 staff join: a "Join AI call" button on the Desk HD Ticket form while a warm transfer is pending.
 doctype_js = {"HD Ticket": "public/js/hd_ticket_join.js"}
+
+# W7 staff notice (Desk only): a realtime toast for an escalated call that needs a human, a form headline and a
+# Desk list "On the line" indicator. The list file is the only place that reads the protected acc_call_live field
+# for display; Helpdesk SPA lists are not changed.
+app_include_js = ["/assets/ai_call_center/js/acc_call_notify.js"]
+doctype_list_js = {"HD Ticket": "public/js/hd_ticket_list.js"}
 
 # Setup wizard guard (Frappe upstream gap, docs/12 §1.11): the setup wizard's whitelisted writers and the signup
 # reader are refused for every session user except Administrator, on every transport. Upstream Telephony's
@@ -288,6 +302,8 @@ has_permission = {
 	# FLOW-PARITY T16: a pilot agent's Flow Session and Flow Run are readable only by their owner (deny-only).
 	"Flow Session": "ai_call_center.flow_guard.pilot_session_has_permission",
 	"Flow Run": "ai_call_center.flow_guard.pilot_session_has_permission",
+	# S1-8 (W9, owner ruling T2): deny first; read through the form only.
+	"AI Call Transcript": "ai_call_center.api.transcripts.transcript_has_permission",
 }
 permission_query_conditions = {
 	# NOD-02b (deny-only, ANDed with the KB-TKT condition below): Nod-only supervisors see only their own teams' tickets.
@@ -312,6 +328,7 @@ permission_query_conditions = {
 	# FLOW-PARITY T16: a pilot agent's Flow Session and Flow Run rows are listed only for their owner (deny-only, ANDed).
 	"Flow Session": "ai_call_center.flow_guard.pilot_session_query_conditions",
 	"Flow Run": "ai_call_center.flow_guard.pilot_session_query_conditions",
+	"AI Call Transcript": "ai_call_center.api.transcripts.transcript_query_conditions",
 }
 # SEC-02 contracts: Contact field protection (SEC-02c, docs/12 §1.6; direct child-row writes never
 # run the parent's validate, so its sensitive child DocTypes are hooked too and the handlers ignore
@@ -333,6 +350,9 @@ doc_events = {
 	# second "HD Ticket" key in this literal would silently replace this one. No event is on both sides.
 	"HD Ticket": {
 		"on_update": "ai_call_center.events.on_ticket_update",
+		# S3-9b: the per-guest idempotency key of the reserve form (acc_request_ref) is scoped at insert and fixed after it.
+		"before_insert": "ai_call_center.ticket_request_ref.scope_request_ref",
+		"before_save": "ai_call_center.ticket_request_ref.keep_request_ref",
 		"before_validate": "ai_call_center.ticket_guard.ticket_before_validate",
 		"validate": "ai_call_center.ticket_guard.ticket_validate",
 		"on_trash": "ai_call_center.ticket_guard.ticket_on_trash",
@@ -376,6 +396,12 @@ doc_events = {
 		"before_validate": "ai_call_center.call_guard.guard_call_log_write",
 		"on_trash": "ai_call_center.call_guard.guard_call_log_write",
 		"before_rename": "ai_call_center.call_guard.guard_call_log_write",
+	},
+	# S1-7 (call-logs.md §5): native CRM Call Log of an AI call; AI principals write it only through call_logs.
+	"CRM Call Log": {
+		"before_validate": "ai_call_center.call_guard.guard_crm_call_log_write",
+		"on_trash": "ai_call_center.call_guard.guard_crm_call_log_write",
+		"before_rename": "ai_call_center.call_guard.guard_crm_call_log_write",
 	},
 	# X-11b F-5 (docs/12 §1.11): an Agent Manager may not mint an Agent Manager or System Manager by invitation (Helpdesk
 	# allowed_roles), on insert or on a subsequent edit. Refused unless System Manager.
@@ -503,12 +529,20 @@ doc_events = {
 	# (supervisors and AI Operations Managers).
 	# F-EVT: a share of a booking record to a booking-blind principal (or to everyone) is refused at creation.
 	"DocShare": {
+		# S1-8 (owner ruling T2, transcripts.md section 2): a transcript share is refused before insert, so a share
+		# written with ignore_permissions is refused too. The migrate audit below catches a share written by SQL.
+		"before_insert": "ai_call_center.api.transcripts.refuse_transcript_share",
 		"validate": [
 			"ai_call_center.nod_access.refuse_assignment_share",
 			"ai_call_center.booking_guard.refuse_booking_share",
 			"ai_call_center.flow_guard.refuse_pilot_session_share",
 		],
 	},
+	# S1-8 (W9): a Webhook, Notification or Assignment Rule that names the transcript DocType is refused at
+	# configuration (the Webhook path was not verified to honour permlevel or permission queries).
+	"Webhook": {"validate": "ai_call_center.api.transcripts.refuse_transcript_automation"},
+	"Notification": {"validate": "ai_call_center.api.transcripts.refuse_transcript_automation"},
+	"Assignment Rule": {"validate": "ai_call_center.api.transcripts.refuse_transcript_automation"},
 }
 
 # ERPNext's Appointment controller, unchanged except that a failed native permission check is recorded
@@ -530,3 +564,6 @@ override_doctype_class = {
 # Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): Nod-only principals
 # (supervisors and AI Operations Managers) are never picked by HD Ticket assignment rules (mixin, composes with Helpdesk's Assignment Rule override).
 extend_doctype_class = {"Assignment Rule": ["ai_call_center.nod_access.TicketAssignmentRule"]}
+
+# S1-8 (W9): 30-day retention of AI Call Transcript rows (log_settings; the DocType's static clear_old_logs).
+default_log_clearing_doctypes = {"AI Call Transcript": 30}

@@ -19,7 +19,7 @@ from tests.contract_fake import FakeSite
 from tests.session_support import CALLER_EMAIL, Call, open_call, seed_contacts
 
 KB_PARAMS = {"query": "parking"}
-PROPOSE_PARAMS = {"action": "book", "slot_id": "slot-20261202-1400"}
+PROPOSE_PARAMS = {"action": "book", "slot_id": "slot-20261202-1400-sunrise-sound-bath"}
 
 
 async def verify_with_key(call: Call, key: str) -> str:

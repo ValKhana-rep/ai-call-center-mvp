@@ -106,6 +106,7 @@ def test_replay_uses_the_same_key_and_body_as_the_original() -> None:
 def test_event_filter_matches_the_slot_start_main_uses() -> None:
     assert slot_start("slot-20261214-0900") == "2026-12-14 09:00:00"
     assert slot_start("nonsense") is None
+    assert slot_start("slot-20261214-0900-bamboo-deep-tissue") == "2026-12-14 09:00:00"
     scope = event_scope("slot-20261214-1000")
     assert scope["starts_on"] == "2026-12-14 10:00:00"
     assert scope["subject"] == ["like", "Appointment with %"]

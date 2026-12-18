@@ -192,6 +192,10 @@ RUN chmod g=u /home/frappe/frappe-bench && \
   cp -r /home/frappe/frappe-bench/sites/assets /home/frappe/frappe-bench/assets && \
   rm -rf /home/frappe/frappe-bench/sites/assets
 
+# Mount point of the flow-runtime named volume (compose.flow-server.yaml). A new named volume copies the image
+# directory's owner and mode, so creating it here as frappe makes the volume writable by the frappe user.
+RUN mkdir -p /home/frappe/frappe-bench/flow-server
+
 VOLUME [ \
   "/home/frappe/frappe-bench/sites", \
   "/home/frappe/frappe-bench/logs" \

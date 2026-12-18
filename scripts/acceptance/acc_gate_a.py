@@ -37,25 +37,26 @@ from acc_evidence import (
 from acc_flow import BOOK, Outcome, confirm, propose, verified_session
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
-_SLOT_RE = re.compile(r"^slot-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})$")
+DEFAULT_SERVICE_CODE = "sunrise-sound-bath"  # S3-1 catalogue (service_catalogue.SPA_SERVICES)
+_SLOT_RE = re.compile(r"^slot-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})-([a-z0-9]+(?:-[a-z0-9]+)*)$")
 
 
-def slot_id_for_local(local_date: str, hhmm: str) -> str:
-    """Build ``slot-YYYYMMDD-HHMM`` from a validated ISO date and ``HH:MM`` local time."""
+def slot_id_for_local(local_date: str, hhmm: str, service: str = DEFAULT_SERVICE_CODE) -> str:
+    """Build ``slot-YYYYMMDD-HHMM-<service>`` from an ISO date and ``HH:MM``."""
     day = datetime.date.fromisoformat(local_date)
     match = _HHMM_RE.fullmatch(hhmm.strip())
     if not match:
         raise ValueError("time must be HH:MM (24-hour)")
     hour, minute = match.groups()
-    return f"slot-{day:%Y%m%d}-{hour}{minute}"
+    return f"slot-{day:%Y%m%d}-{hour}{minute}-{service}"
 
 
 def scheduled_time_for_slot(slot_id: str) -> str:
-    """Convert ``slot-YYYYMMDD-HHMM`` into Frappe's naive ``YYYY-MM-DD HH:MM:00`` string."""
+    """Convert ``slot-YYYYMMDD-HHMM-<service>`` to Frappe's naive ``YYYY-MM-DD HH:MM:00``."""
     match = _SLOT_RE.fullmatch(slot_id)
     if not match:
-        raise ValueError("slot_id must match slot-YYYYMMDD-HHMM")
-    year, month, day, hour, minute = match.groups()
+        raise ValueError("slot_id must match slot-YYYYMMDD-HHMM-<service_code>")
+    year, month, day, hour, minute = match.groups()[:5]
     return f"{year}-{month}-{day} {hour}:{minute}:00"
 
 

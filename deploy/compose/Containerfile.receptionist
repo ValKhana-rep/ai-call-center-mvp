@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1.28.0@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b
+# Voice worker image for the AI receptionist (agent/, LiveKit Agents). It runs the worker as a
+# non-root user and carries no secrets: credentials are read at start from read-only files under
+# /run/secrets (deploy/compose/acc-receptionist-entrypoint.sh), never baked in.
+#
+# Build ONLY via `bash deploy/build-receptionist.sh`, which passes every ARG from deploy/pins.json.
+# The ARGs have no defaults, so a build that bypasses the script fails.
+#
+# The build context is the repository root with the allowlist in
+# Containerfile.receptionist.dockerignore: only agent/ (pyproject, uv.lock, README, LICENSE files and
+# src/) and the two repo-owned shell helpers are sent. agent/tests, agent/demo and agent/.env* never
+# enter the image.
+
+ARG PYTHON_BASE
+
+FROM ${PYTHON_BASE} AS base
+
+ARG UV_VERSION
+ARG UV_SHA256_LINUX_X64
+ARG UV_SHA256_LINUX_ARM64
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# uv is the exact version agent/pyproject.toml requires, fetched from its GitHub release and checked
+# against the pinned SHA-256 before it runs. curl is removed again after use.
+RUN set -eux; \
+    for v in UV_VERSION UV_SHA256_LINUX_X64 UV_SHA256_LINUX_ARM64; do \
+      if [ -z "${!v}" ]; then echo "build arg $v is required (use deploy/build-receptionist.sh)" >&2; exit 1; fi; \
+    done; \
+    apt-get update; \
+    apt-get install --no-install-recommends -y ca-certificates curl; \
+    case "$(uname -m)" in \
+      x86_64) UV_TRIPLE=x86_64-unknown-linux-gnu; UV_SHA="${UV_SHA256_LINUX_X64}" ;; \
+      aarch64) UV_TRIPLE=aarch64-unknown-linux-gnu; UV_SHA="${UV_SHA256_LINUX_ARM64}" ;; \
+      *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /tmp/uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_TRIPLE}.tar.gz"; \
+    echo "${UV_SHA}  /tmp/uv.tar.gz" | sha256sum -c -; \
+    mkdir -p /tmp/uv-unpack; \
+    tar -xzf /tmp/uv.tar.gz -C /tmp/uv-unpack --strip-components=1; \
+    install -m 0755 /tmp/uv-unpack/uv /usr/local/bin/uv; \
+    rm -rf /tmp/uv.tar.gz /tmp/uv-unpack; \
+    test "$(uv --version | awk '{print $2}')" = "${UV_VERSION}"; \
+    apt-get purge -y curl; \
+    apt-get autoremove -y; \
+    rm -rf /var/lib/apt/lists/*
+
+# Unprivileged user with a fixed UID (rootless engines map it to the host user namespace).
+RUN useradd --uid 10001 --gid 0 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin receptionist
+
+ENV UV_PROJECT_ENVIRONMENT=/opt/receptionist-venv \
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1 \
+    UV_PYTHON_DOWNLOADS=never \
+    PYTHONUNBUFFERED=1 \
+    PATH=/opt/receptionist-venv/bin:${PATH}
+
+WORKDIR /app/agent
+
+# Dependencies first (cached until the lock changes): the exact lock, runtime groups only.
+COPY agent/pyproject.toml agent/uv.lock agent/README.md ./
+RUN uv sync --locked --no-dev --no-install-project
+
+COPY agent/src ./src
+COPY agent/LICENSE.md agent/LICENSE-agent-starter /usr/share/doc/ai-call-center-agent/
+COPY deploy/compose/acc-receptionist-entrypoint.sh deploy/compose/acc-receptionist-healthcheck.sh /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/acc-receptionist-entrypoint.sh /usr/local/bin/acc-receptionist-healthcheck.sh
+
+ENV PYTHONPATH=/app/agent/src
+
+USER 10001:0
+
+ENTRYPOINT ["/usr/local/bin/acc-receptionist-entrypoint.sh"]
+CMD ["python", "-m", "receptionist.agent", "start"]

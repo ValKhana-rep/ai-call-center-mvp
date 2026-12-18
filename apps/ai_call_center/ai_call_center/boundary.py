@@ -128,6 +128,7 @@ PROTECTED_DOCTYPES = frozenset(
 		"AI Automation Settings",
 		"AI Confirmation",
 		"AI Handoff Grant",  # HANDOFF-01 (docs/12 §1.10): written only by ai_call_center.handoff
+		"AI Call Transcript",  # S1-8 (W9, owner ruling T2): written only by ai_call_center.api.transcripts
 	}
 )
 # Native (upstream) DocTypes whose protected FIELDS are guarded by ai_call_center validation hooks
@@ -393,11 +394,25 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.ticket.escalate",
 		"ai_call_center.api.ticket.assign_ticket",
 		"ai_call_center.api.calls.log_call",  # CALL-01
+		"ai_call_center.api.transcripts.store_transcript",  # S1-8 (W9, runtime only, keyed)
+		"ai_call_center.api.calls.start_call_log",  # S1-7 (call-logs.md §3, keyed)
+		"ai_call_center.api.calls.end_call_log",  # S1-7 (call-logs.md §4, keyed)
+		"ai_call_center.api.calls.record_call_event",  # S1-10 (events.md §3; unkeyed, runtime only)
 		"ai_call_center.api.handoff.request_grant",  # HANDOFF-01 (staff user, own credential)
 		"ai_call_center.api.handoff.release",  # P2 staff join (staff user, own credential)
 		"ai_call_center.api.handoff.list_pending",  # HANDOFF-01 (trusted runtime)
+		"ai_call_center.api.session.verification_state",  # S1-5 (trusted runtime)
 		"ai_call_center.api.handoff.validate",  # HANDOFF-01 (trusted runtime)
 		"ai_call_center.api.handoff.complete",  # HANDOFF-01 (trusted runtime, keyed)
+		"ai_call_center.api.call_panel.issue_capability",  # W8c
+		# S1-9 (notifications.md, desk-methods.md)
+		"ai_call_center.api.call_panel.join_view",  # S1-9 Desk call panel (staff user, own session; GET)
+		"ai_call_center.api.call_panel.join_config",  # S1-9 Desk call panel (staff user, own session; GET)
+		"ai_call_center.api.call_notify.renotify",  # S1-9 (trusted runtime, bound session, keyed)
+		"ai_call_center.api.call_notify.mark_unanswered",  # S1-9 (trusted runtime, bound session, keyed)
+		"ai_call_center.api.calls.set_call_live",  # S1-9 (trusted runtime, bound session, keyed)
+		"ai_call_center.api.handoff.reset_after_recovery",  # S1-9 (trusted runtime, bound session, keyed)
+		"ai_call_center.api.ticket_ref.find_my_ticket",  # S3-9b (HD Customer portal role, GET, unkeyed)
 	}
 )
 

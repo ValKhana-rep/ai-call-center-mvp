@@ -50,6 +50,8 @@ VOICE_TOOL_ALLOWLIST = frozenset(
         "book",
         "reschedule",
         "cancel",
+        "request_table",
+        "request_room_stay",
         "get_my_profile",
         "update_profile_field",
     }
@@ -72,6 +74,9 @@ FORBIDDEN_TOOLS = frozenset(
 IDENTITY_PARAMETERS = frozenset(
     {"contact_id", "customer_id", "contact", "customer", "owner", "user"}
 )
+
+
+SLOT_1400 = "slot-20261202-1400-sunrise-sound-bath"
 
 
 def registered_tools(agent: Receptionist) -> dict[str, Any]:
@@ -150,7 +155,7 @@ def test_no_registered_tool_takes_a_customer_or_contact_identity_from_the_model(
 # --- DC-A02: cross-account reads and writes -------------------------------------------------
 
 OTHER_VERSION = "2026-11-30 09:30:00.000000"
-NEW_SLOT = "slot-20261202-1400"  # free; the caller's own appointment holds slot-20261203-1000
+NEW_SLOT = SLOT_1400  # free; the caller's own appointment holds slot-20261203-1000
 
 
 def parse(result: str) -> dict[str, Any]:

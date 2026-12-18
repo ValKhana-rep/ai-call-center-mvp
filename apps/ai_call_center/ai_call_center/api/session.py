@@ -21,6 +21,7 @@ from collections.abc import Iterable
 from typing import Any
 
 import frappe
+from frappe.utils import get_datetime
 
 from ai_call_center import journal, sessions
 from ai_call_center.boundary import (
@@ -116,3 +117,39 @@ def end_session(outcome: str) -> dict[str, Any]:
 		details={"outcome": outcome},
 	)
 	return {"session_id": session.name, "ended_at": sessions.iso_utc(session.ended_at)}
+
+
+@ai_method(
+	roles=(sessions.AI_TRUSTED_RUNTIME,),
+	methods=("GET",),
+	session=sessions.REQUIRED,
+	runtime_only=True,
+)
+def verification_state() -> dict[str, Any]:
+	"""The bound session's verification as the server holds it now (S1-5, chat-context.md §6): read after
+	binding, which already ended an idle verification (sessions.end_idle_verification). No contact, no
+	customer, no secret."""
+	req = current_request()
+	if req is None or not req.session_id:
+		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
+	row = frappe.db.get_value(
+		sessions.SESSION_DOCTYPE,
+		req.session_id,
+		["state", "verified_at", "verification_expires_at"],
+		as_dict=True,
+	)
+	if row is None:
+		raise InternalError("session_not_bound")  # unreachable: the bound session exists
+	now = sessions.utcnow()
+	verified = (
+		row.state == "verified"
+		and bool(row.verification_expires_at)
+		and now < get_datetime(row.verification_expires_at)
+	)
+	return {
+		"session_id": req.session_id,
+		"verified": verified,
+		"was_verified": bool(row.verified_at),
+		"verification_expires_at": sessions.iso_utc(row.verification_expires_at) if verified else None,
+		"as_of": sessions.iso_utc(now),
+	}

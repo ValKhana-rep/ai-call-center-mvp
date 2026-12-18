@@ -30,6 +30,10 @@ from tests.wire_support import Hold, held_clients
 TICKET = "/api/method/ai_call_center.api.ticket.create_ticket"
 
 
+SLOT_1400 = "slot-20261202-1400-sunrise-sound-bath"
+SLOT_1500 = "slot-20261202-1500-sunrise-sound-bath"
+
+
 def loads(text: str) -> dict[str, Any]:
     result: dict[str, Any] = json.loads(text)
     return result
@@ -117,15 +121,13 @@ async def test_a_stale_propose_reply_settles_its_own_key(
         seed_booking(site)
         verify(client, site)
         runtime = BookingRuntime(client, KeyLedger(), trusted, clock=lambda: site.now)
-        first = asyncio.create_task(
-            runtime.tools.propose_booking("book", slot_id="slot-20261202-1400")
-        )
+        first = asyncio.create_task(runtime.tools.propose_booking("book", slot_id=SLOT_1400))
         await hold.entered.wait()  # the fake committed it under K1
-        other = loads(await runtime.tools.propose_booking("book", slot_id="slot-20261202-1500"))
+        other = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1500))
         assert other["status"] == "committed"  # a newer proposal: the first reply is now stale
         hold.release()
         assert loads(await first)["status"] == "unknown"  # never published
-        again = loads(await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400"))
+        again = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1400))
         assert again["status"] == "committed"
         keys = [r.headers["idempotency-key"] for r in site.requests if r.path == PROPOSE]
         assert keys[0] != keys[2]  # K1 settled by its own reply: a new proposal gets a new key

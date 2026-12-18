@@ -15,13 +15,14 @@ import time
 from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any
+from unittest import mock
 
 import pytest
-from livekit.agents import JobExecutorType, room_io
+from livekit.agents import JobExecutorType, cli, room_io
 
 from receptionist import agent as agent_module
 from receptionist import handoff_endpoint
-from receptionist.config import ApiCredential, HandoffSettings
+from receptionist.config import ApiCredential, ConfigError, HandoffSettings
 from receptionist.handoff import RoomGrant, WarmTickets
 from receptionist.handoff_endpoint import (
     MAX_PROBES,
@@ -52,11 +53,11 @@ JSON = "application/json"
 VALIDATE = "handoff.validate"
 
 
-def settings(port: int = 8787) -> HandoffSettings:
+def settings(port: int = 8787, staff_origins: tuple[str, ...] = (ORIGIN,)) -> HandoffSettings:
     return HandoffSettings(
         host="127.0.0.1",
         port=port,
-        staff_origin=ORIGIN,
+        staff_origins=staff_origins,
         livekit_api_key=Secret("MARKER-livekit-key"),
         livekit_api_secret=Secret("MARKER-livekit-secret-synthetic-0123456789"),
     )
@@ -349,7 +350,7 @@ def test_the_thread_job_executor_is_selected_only_when_the_endpoint_is_enabled(
 def test_closing_the_ai_session_never_deletes_the_room_the_caller_stays_in() -> None:
     """The AI leaves after a committed handoff by closing its session; if the SDK also deleted the
     room on close (``delete_room_on_close``), the caller and the staff member would be dropped."""
-    assert room_options().delete_room_on_close is False
+    assert room_options("guest-test").delete_room_on_close is False
     assert room_io.RoomOptions().delete_room_on_close is False
 
 
@@ -543,10 +544,61 @@ def test_a_worker_refuses_to_start_when_another_process_holds_the_handoff_port()
         with pytest.raises(handoff_endpoint.HandoffPortInUse, match="another worker process"):
             agent_module.check_handoff_port(_env(port))
     agent_module.check_handoff_port(_env(port))  # the port is free again: this worker holds it
+    stop_worker_listeners()
     agent_module.check_handoff_port({})  # endpoint disabled: nothing is checked
-    agent_module.check_handoff_port(
-        {"HANDOFF_ENDPOINT_ENABLED": "true"}
-    )  # invalid config: no probe
+    # Enabled with invalid config: refused loudly, never a silent skip (main() exits on it).
+    with pytest.raises(ConfigError, match="HANDOFF_ENDPOINT_PORT"):
+        agent_module.check_handoff_port({"HANDOFF_ENDPOINT_ENABLED": "true"})
+
+
+_HANDOFF_NAMES = (
+    "HANDOFF_ENDPOINT_ENABLED",
+    "HANDOFF_ENDPOINT_PORT",
+    "HANDOFF_ENDPOINT_HOST",
+    "HANDOFF_STAFF_ORIGIN",
+    "HANDOFF_STAFF_ORIGINS",
+    "LIVEKIT_API_KEY",
+    "LIVEKIT_API_SECRET",
+)
+
+
+@pytest.mark.parametrize(
+    ("changes", "named"),
+    [
+        ({"HANDOFF_STAFF_ORIGIN": None}, "HANDOFF_STAFF_ORIGIN"),
+        (
+            {"HANDOFF_STAFF_ORIGIN": None, "HANDOFF_STAFF_ORIGINS": "http://staff.example/desk"},
+            "HANDOFF_STAFF_ORIGINS",
+        ),
+        ({"HANDOFF_ENDPOINT_PORT": "80"}, "HANDOFF_ENDPOINT_PORT"),
+        ({"HANDOFF_ENDPOINT_HOST": "0.0.0.0"}, "HANDOFF_ENDPOINT_HOST"),  # noqa: S104 - refused
+        ({"LIVEKIT_API_SECRET": None}, "LIVEKIT_API_SECRET"),
+    ],
+)
+def test_an_enabled_endpoint_with_invalid_config_stops_the_worker_before_it_registers(
+    monkeypatch: pytest.MonkeyPatch, changes: dict[str, str | None], named: str
+) -> None:
+    """HANDOFF_ENDPOINT_ENABLED=true with invalid handoff settings: the worker exits non-zero in
+    `main()` before LiveKit registration (`cli.run_app` never runs), the message names the
+    variable only, and no port is held and no listener exists."""
+    registered: list[str] = []
+    monkeypatch.setattr(cli, "run_app", lambda *a, **k: registered.append("run_app"))
+    monkeypatch.setattr(agent_module, "install_log_redaction", lambda: None)
+    monkeypatch.setattr(agent_module, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(agent_module.server, "update_options", lambda **kw: None)
+    env: dict[str, str | None] = {**_env(free_port()), **changes}
+    for name in _HANDOFF_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit) as exit_info:
+        agent_module.main()
+    assert exit_info.value.code  # a non-zero exit with a message
+    assert named in str(exit_info.value.code)
+    assert "synthetic" not in str(exit_info.value.code)  # no value is echoed
+    assert registered == []
+    assert not handoff_endpoint._held and not handoff_endpoint._hosts
 
 
 # --- PR #53 fix round 1 -------------------------------------------------------------------------
@@ -746,9 +798,12 @@ async def test_a_call_that_ends_while_it_waits_for_a_closing_listener_never_regi
 def test_the_entrypoint_stops_registering_once_the_call_is_shutting_down() -> None:
     import inspect
 
+    from receptionist import call_wiring
+
     source = inspect.getsource(agent_module.receptionist_session)
-    assert "closed=lambda: shutting_down" in source
-    assert "shutting_down = True" in source
+    assert "closed=lambda: shutdown.closing" in source
+    # The flag lives on the shutdown object, which sets it before anything else runs.
+    assert "self.closing = True" in inspect.getsource(call_wiring.CallShutdown.__call__)
 
 
 # --- a cancelled candidate never aborts another call's valid join ---------------------------------
@@ -1367,3 +1422,121 @@ async def test_the_held_port_serves_calls_and_stays_held_between_them(
         host = handoff_endpoint._hosts[handoff_endpoint._key(config)]
         assert len(host.router) == 0 and host._loop is not None  # the listener stayed up, empty
         await host.stop()  # test cleanup: the worker itself never stops it
+
+
+# --- S1-2: the listener is always on from worker start, with zero calls ------------------------
+
+ORIGIN_WEBSITE = "https://website.example"
+
+
+def stop_worker_listeners() -> None:
+    """Stops every listener a test started with :func:`handoff_endpoint.start_worker_listener`."""
+    hosts = list(handoff_endpoint._hosts.values())
+    handoff_endpoint._hosts.clear()
+    for host in hosts:
+        asyncio.run(host.stop())
+
+
+def send(port: int, method: str, origin: str | None, body: bytes | None = None) -> tuple[int, str]:
+    """One real HTTP request to the listener over a raw socket (the listener runs on its own
+    thread, so a blocking call is fine). Returns the status and the ``Access-Control-Allow-Origin``
+    echo.
+
+    A numeric address and a raw socket, not ``urllib``: urllib resolves the host through
+    ``socket.getaddrinfo``, which the hermetic suite blocks even for loopback. Each test that calls
+    this takes :func:`allow_loopback_port` for its own port first."""
+    payload = body or b""
+    head = [
+        f"{method} {handoff_endpoint.ROUTE} HTTP/1.1",
+        f"Host: 127.0.0.1:{port}",
+        "Connection: close",
+        f"Content-Type: {JSON}",
+        f"Content-Length: {len(payload)}",
+    ]
+    if origin is not None:
+        head.append(f"Origin: {origin}")
+    request = ("\r\n".join(head) + "\r\n\r\n").encode() + payload
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+        conn.settimeout(5)
+        conn.connect(("127.0.0.1", port))
+        conn.sendall(request)
+        reply = b""
+        while chunk := conn.recv(65536):
+            reply += chunk
+    lines = reply.partition(b"\r\n\r\n")[0].decode("latin-1").split("\r\n")
+    status = int(lines[0].split()[1])
+    allow = ""
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        if name.strip().lower() == "access-control-allow-origin":
+            allow = value.strip()
+    return status, allow
+
+
+def test_the_listener_starts_with_the_worker_and_serves_refusals_before_any_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = free_port()
+    allow_loopback_port(monkeypatch, port)
+    s = settings(port, (ORIGIN, ORIGIN_WEBSITE))
+    try:
+        handoff_endpoint.start_worker_listener(s)
+        assert not can_bind(port)  # held and listening before any call exists
+        assert len(handoff_endpoint._hosts[handoff_endpoint._key(s)].router) == 0
+        assert send(port, "POST", ORIGIN, post("never-issued")) == (403, ORIGIN)
+        assert send(port, "OPTIONS", ORIGIN) == (204, ORIGIN)
+    finally:
+        stop_worker_listeners()
+
+
+def test_the_listener_stays_up_after_a_call_registers_and_leaves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = free_port()
+    allow_loopback_port(monkeypatch, port)
+    s = settings(port)
+    try:
+        handoff_endpoint.start_worker_listener(s)
+        host = handoff_endpoint._hosts[handoff_endpoint._key(s)]
+        asyncio.run(_register_then_leave(host))  # the call left; nothing is registered
+        assert not can_bind(port)  # the worker still holds the port
+        assert send(port, "POST", ORIGIN, post("never-issued")) == (403, ORIGIN)
+    finally:
+        stop_worker_listeners()
+
+
+async def _register_then_leave(host: Any) -> None:
+    """A call registers on the always-on listener, then withdraws; the listener stays up."""
+    entry = host.router.register(mock.Mock())
+    await host.release(entry)
+    assert len(host.router) == 0 and not host.closing
+
+
+def test_multi_origin_exact_match_and_unknown_origins_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = free_port()
+    allow_loopback_port(monkeypatch, port)
+    s = settings(port, (ORIGIN, ORIGIN_WEBSITE))
+    try:
+        handoff_endpoint.start_worker_listener(s)
+        body = post("never-issued")
+        assert send(port, "POST", ORIGIN, body) == (403, ORIGIN)
+        assert send(port, "POST", ORIGIN_WEBSITE, body) == (403, ORIGIN_WEBSITE)
+        assert send(port, "OPTIONS", ORIGIN_WEBSITE) == (204, ORIGIN_WEBSITE)
+        for origin in (None, "https://evil.example", "https://website.example.evil", "*", "null"):
+            status, echoed = send(port, "POST", origin, body)
+            assert (status, echoed) == (403, "")
+            assert send(port, "OPTIONS", origin) == (403, "")
+    finally:
+        stop_worker_listeners()
+
+
+def test_the_listener_is_not_started_unless_the_endpoint_is_enabled() -> None:
+    try:
+        agent_module.check_handoff_port({"HANDOFF_STAFF_ORIGINS": ORIGIN})  # flag absent
+        agent_module.check_handoff_port({"HANDOFF_ENDPOINT_ENABLED": "false"})
+        assert not handoff_endpoint._hosts
+        assert not handoff_endpoint._held
+    finally:
+        stop_worker_listeners()

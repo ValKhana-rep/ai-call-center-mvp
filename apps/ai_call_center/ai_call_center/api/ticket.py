@@ -30,19 +30,23 @@ Helpdesk 16.1.0 facts the writes are built around (pinned source, ``helpdesk@e32
 
 from __future__ import annotations
 
+import datetime
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import frappe
 from frappe.utils import escape_html, get_datetime, nowdate
 
 from ai_call_center import (
+	booking,
 	boundary,
 	journal,
 	management,
 	nod_access,
 	profile,
+	service_catalogue,
 	sessions,
 	ticket_guard,
 	ticket_rules,
@@ -191,7 +195,16 @@ def _insert_ticket(
 	caller: Caller,
 	handoff: str = "",
 	handoff_type: str = "",
+	block: tuple[str, ...] = (),
+	callback: bool = False,
 ) -> str:
+	# S1-9 / Council C1: every AI ticket routes to Front Desk (decision.team); the claimed category and the
+	# safety flag are stored on the ticket for routing reports. ``callback`` flags the owed callback (C4).
+	ai_fields = {
+		"ai_category": decision.category,
+		"ai_critical": 1 if decision.critical else 0,
+		"ai_callback": 1 if callback else 0,
+	}
 	doc = frappe.get_doc(
 		{
 			"doctype": TICKET,
@@ -203,6 +216,7 @@ def _insert_ticket(
 			"ai_last_operation": op.name,
 			"ai_handoff_status": handoff,
 			"ai_handoff_type": handoff_type,
+			**ai_fields,
 		}
 	)
 	# Insert unlinked (raised_by="" clears CustomerEditController's session-user default so
@@ -221,18 +235,46 @@ def _insert_ticket(
 		"ai_last_operation": op.name,
 		"ai_handoff_status": handoff,
 		"ai_handoff_type": handoff_type,
+		**ai_fields,
 	}
+	# A request block (room stay or dining) is written first, one escaped ``Label: value`` line per field, above
+	# the issue text (expected-records.md §2): it is the record the claim-vs-record check reads.
+	description = f"<p>{escape_html(issue)}</p>"
+	if block:
+		rows = "<br>".join(escape_html(line) for line in block)
+		description = f"<p>{rows}</p>{description}"
 	with ticket_guard.ai_ticket_write():
 		doc.insert(ignore_permissions=True)
 		doc.db_set(
 			{
-				"description": f"<p>{escape_html(issue)}</p>",
+				"description": description,
 				"agent_group": decision.team,
 				**_requester_links(caller),
 			},
 			update_modified=False,
 		)
+	if callback:
+		_assign_callback(str(doc.name))
 	return str(doc.name)
+
+
+def _assign_callback(name: str) -> None:
+	"""Council C4: the native Front Desk callback rule (``ticket_setup.CALLBACK_RULE``) assigns the callback
+	(round robin, with a ToDo). An assignment rule runs on a save, and the AI write path sets the team after
+	the insert, so the rule is applied here once the ticket is complete. It runs as Administrator (a system
+	action of the callback flag): the runtime has no native write on the ticket, and the rule is the only
+	assigner. The ToDo write is allowed only inside ``ai_assignment_write``. The assignee's ``Assignment`` notice
+	stays in-app: its e-mail is refused in this scope (``ticket_guard.ai_callback_assignment_write``), so the
+	callback neither queues mail nor aborts when outgoing e-mail is configured."""
+	from frappe.automation.doctype.assignment_rule.assignment_rule import apply as apply_assignment_rules
+
+	previous = frappe.session.user
+	frappe.set_user("Administrator")
+	try:
+		with ticket_guard.ai_callback_assignment_write():
+			apply_assignment_rules(doc=frappe.get_doc(TICKET, name))
+	finally:
+		frappe.set_user(previous)
 
 
 def _created(
@@ -251,6 +293,109 @@ def _created(
 	)
 
 
+# ===== request block (S3-1, expected-records.md §2) ===============================================
+# ``ticket.create_ticket`` takes an optional ``request`` object, allowed only with category ``booking``. The server
+# validates it against the catalogue (unknown or missing keys, out-of-range values and a dining time outside the
+# outlet's hours are 400) and writes the subject and the description block itself. Validation runs
+# before the journal claim, so a refused request leaves no operation row.
+
+ROOM_STAY_KEYS = frozenset({"kind", "room_type", "check_in", "nights", "guests"})
+DINING_KEYS = frozenset({"kind", "outlet", "time", "party_size"})
+REQUEST_SUBJECT = {"room_stay": "Room stay request", "dining": "Dining request"}
+
+
+def _site_now() -> datetime.datetime:
+	"""Now in the calendar timezone (the site's system timezone, ``booking.timezone``)."""
+	return datetime.datetime.now(ZoneInfo(booking.timezone()))
+
+
+def _whole(value: Any, low: int, high: int) -> int:
+	if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+		raise InvalidRequest("request_value_invalid")
+	return value
+
+
+def _exact_keys(value: dict[str, Any], keys: frozenset[str]) -> None:
+	if set(value) != keys:
+		raise InvalidRequest("request_fields_invalid")
+
+
+def _room_stay(value: dict[str, Any]) -> dict[str, Any]:
+	_exact_keys(value, ROOM_STAY_KEYS)
+	room = value["room_type"]
+	if not isinstance(room, str) or room not in service_catalogue.ROOM_CODES:
+		raise InvalidRequest("room_type_invalid")
+	check_in = booking.parse_local_date(value["check_in"])
+	if check_in < _site_now().date():
+		raise InvalidRequest("check_in_in_past")
+	return {
+		"kind": "room_stay",
+		"room_type": room,
+		"check_in": check_in.isoformat(),
+		"nights": _whole(value["nights"], 1, service_catalogue.ROOM_MAX_NIGHTS),
+		# the guest count is limited by the room's own capacity
+		"guests": _whole(value["guests"], 1, service_catalogue.ROOM_CAPACITY[room]),
+	}
+
+
+def _dining(value: dict[str, Any]) -> dict[str, Any]:
+	_exact_keys(value, DINING_KEYS)
+	outlet_code = value["outlet"]
+	if not isinstance(outlet_code, str) or outlet_code not in service_catalogue.OUTLET_BY_CODE:
+		raise InvalidRequest("outlet_invalid")
+	outlet = service_catalogue.OUTLET_BY_CODE[outlet_code]
+	raw = value["time"]
+	if not isinstance(raw, str) or len(raw) > 64:
+		raise InvalidRequest("time_invalid")
+	try:
+		moment = datetime.datetime.fromisoformat(raw)
+	except ValueError:
+		raise InvalidRequest("time_invalid") from None
+	if moment.tzinfo is None or moment.utcoffset() is None:  # RFC3339 with an offset is required
+		raise InvalidRequest("time_invalid")
+	local = moment.astimezone(ZoneInfo(booking.timezone()))
+	if local < _site_now():
+		raise InvalidRequest("requested_time_in_past")
+	if outlet.hours is not None and not outlet.hours[0] <= local.time() < outlet.hours[1]:
+		raise InvalidRequest("outside_outlet_hours")
+	return {
+		"kind": "dining",
+		"outlet": outlet_code,
+		"time": local.isoformat(timespec="seconds"),
+		"party_size": _whole(value["party_size"], 1, service_catalogue.DINING_MAX_PARTY_SIZE),
+	}
+
+
+def _request_field() -> Field:
+	def parse(value: Any) -> dict[str, Any]:
+		if not isinstance(value, dict):
+			raise InvalidRequest("field_type")
+		kind = value.get("kind")
+		if kind == "room_stay":
+			return _room_stay(value)
+		if kind == "dining":
+			return _dining(value)
+		raise InvalidRequest("request_kind_invalid")
+
+	return Field(parse, required=False)
+
+
+def _request_block(request: dict[str, Any]) -> tuple[str, ...]:
+	"""The fixed ``Label: value`` lines of a validated request, in the order staff read them."""
+	if request["kind"] == "room_stay":
+		return (
+			f"Room type: {request['room_type']}",
+			f"Check-in: {request['check_in']}",
+			f"Nights: {request['nights']}",
+			f"Guests: {request['guests']}",
+		)
+	return (
+		f"Outlet: {request['outlet']}",
+		f"Time: {request['time']}",
+		f"Party size: {request['party_size']}",
+	)
+
+
 @ai_method(
 	roles=(AI_RECEPTIONIST,),
 	methods=("POST",),
@@ -258,23 +403,36 @@ def _created(
 		"category": choice(ticket_rules.CATEGORIES),
 		"issue": text(1, 2000),
 		"summary": text(1, 140),
+		"request": _request_field(),
 	},
 	keyed=True,
 	session=sessions.REQUIRED,  # INTEGRATION: bound X-AI-Session (anonymous allowed), as booking.*
 )
-def create_ticket(category: str, issue: str, summary: str) -> Outcome:
+def create_ticket(
+	category: str, issue: str, summary: str, request: dict[str, Any] | None = None
+) -> Outcome:
 	"""Create one HD Ticket routed by the deterministic rules; linked to the caller's contact only when the
-	caller is verified and current, otherwise unlinked (docs/12 §2, OC-23)."""
+	caller is verified and current, otherwise unlinked (docs/12 §2, OC-23). With a ``request`` block (booking
+	category only) the subject is the fixed request subject and the block leads the description (S3-1)."""
+	if request is not None and category != service_catalogue.REQUEST_CATEGORY:
+		raise InvalidRequest("request_requires_booking")
 	caller = current_caller()
+	block = _request_block(request) if request is not None else ()
 
 	def execute(op: Any) -> journal.DomainResult:
 		decision = ticket_rules.route(category, f"{summary}\n{issue}")
-		name = _insert_ticket(op, subject=summary, issue=issue, decision=decision, caller=caller)
+		subject = REQUEST_SUBJECT[request["kind"]] if request is not None else summary
+		name = _insert_ticket(
+			op, subject=subject, issue=issue, decision=decision, caller=caller, block=block
+		)
 		return _created(name, decision, caller, _ticket_data(name))
 
+	payload: dict[str, Any] = {"category": category, "issue": issue, "summary": summary}
+	if request is not None:
+		payload["request"] = request
 	return journal.run_keyed(
 		kind=KIND_CREATE,
-		payload={"category": category, "issue": issue, "summary": summary},
+		payload=payload,
 		execute=execute,
 		events=EVENTS_CREATE,
 	)
@@ -289,7 +447,8 @@ def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 	if not caller.verification_current:
 		raise PolicyRefused("verification_expired")
 	rows = frappe.db.sql(
-		f"""SELECT name, status, status_category, priority, contact, ai_handoff_status, modified
+		f"""SELECT name, status, status_category, priority, ticket_type, contact,
+		ai_handoff_status, modified
 		FROM `tabHD Ticket` WHERE name = %s {"FOR UPDATE" if lock else ""}""",
 		(ticket_id,),
 		as_dict=True,
@@ -299,14 +458,22 @@ def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 	return rows[0]
 
 
-def _notify_warm_transfer(ticket: str, request_type: str) -> None:
-	"""P2 staff join: a warm_transfer escalation notifies the eligible staff (after commit, handoff enabled
-	in site config). Imported here because ``ai_call_center.handoff`` imports this module."""
+def _own_warm_transfer(op: Any, ticket: str, request_type: str, *, session_id: str) -> int | None:
+	"""S1-9, warm_transfer only: take the ticket for escalation ``n`` of this call (desk-methods.md §1) and write the
+	Front Desk Alert rows in this escalation's transaction (a rolled-back escalation notifies nobody). ``n`` is the
+	call's count of committed live transfers plus this one, on any ticket of the call; it is returned (``None`` for
+	other request types). No realtime ping is sent here: ``calls.set_call_live`` sends the ``waiting`` pings after the
+	worker's own commit (notifications.md §2). Imported here because ``ai_call_center.handoff`` imports this module."""
+	op.request_type = request_type  # read back by handoff.escalation_number (the call's count)
 	if request_type != "warm_transfer":
-		return
+		return None
 	from ai_call_center import handoff as staff_handoff
 
-	staff_handoff.notify_escalation(ticket=ticket)
+	n = staff_handoff.escalation_number(session_id) + 1  # this operation is not committed yet
+	call_key = staff_handoff.call_key_of(session_id)
+	staff_handoff.take_ownership(ticket, call_key, n)
+	staff_handoff.notify_escalation(ticket=ticket, session_id=session_id, call_key=call_key, n=n)
+	return n
 
 
 @ai_method(
@@ -316,31 +483,47 @@ def _notify_warm_transfer(ticket: str, request_type: str) -> None:
 		"request_type": choice(REQUEST_TYPES),
 		"summary": text(1, 140),
 		"existing_ticket_id": text(1, 140, required=False),
+		"category": choice(ticket_rules.CATEGORIES, required=False),
 	},
 	keyed=True,
 	session=sessions.REQUIRED,  # INTEGRATION: bound X-AI-Session (anonymous allowed), as booking.*
 )
-def escalate(request_type: str, summary: str, existing_ticket_id: str | None) -> Outcome:
+def escalate(
+	request_type: str, summary: str, existing_ticket_id: str | None, category: str | None
+) -> Outcome:
 	"""Request human assistance. Without ``existing_ticket_id``: a new assistance ticket (unlinked for an
 	anonymous caller). With it: verified, current caller and own ticket only (OC-23). The handoff status is
-	``requested`` or ``queued``, never ``transferred``."""
+	``requested`` or ``queued``, never ``transferred``. ``category`` (default ``ambiguous``) sets the stored
+	type of a new ticket; on an existing ticket the type changes only to ``Safety`` (critical terms)."""
 	caller = current_caller()
 	handoff = HANDOFF_STATUS[request_type]
-	payload = {"request_type": request_type, "summary": summary, "existing_ticket_id": existing_ticket_id}
+	claimed = category or ticket_rules.DEFAULT_ESCALATION_CATEGORY
+	payload = {
+		"request_type": request_type,
+		"summary": summary,
+		"existing_ticket_id": existing_ticket_id,
+		"category": claimed,
+	}
 
-	def result(op: Any, name: str) -> dict[str, Any]:
+	def result(op: Any, name: str, n: int | None) -> dict[str, Any]:
 		data: dict[str, Any] = {"ticket_id": name, "handoff_status": handoff}
 		if request_type == "warm_transfer":
 			# The operation's creation time with its name (returned as ``operation_id``) is the order the
 			# handoff picks a ticket's latest escalation by, so a worker holding several calls can rank them
 			# by the server's order, not by when it processed each response.
 			data["operation_creation"] = get_datetime(op.creation).strftime("%Y-%m-%d %H:%M:%S.%f")
+			data["n"] = n  # the call's escalation number: the worker builds every key of this escalation from it
 		if request_type == "callback":
 			data["callback_ref"] = f"CB-{op.name}"
+		if request_type == "warm_transfer":
+			# Integer count only, never names (desk-methods.md §1): the worker recovers at once when it is 0 (S1-9).
+			from ai_call_center import handoff as staff_handoff
+
+			data["live_recipients"] = len(staff_handoff.escalation_recipients(name))
 		return data
 
 	def execute_new(op: Any) -> journal.DomainResult:
-		decision = ticket_rules.route(ticket_rules.ESCALATION, summary)
+		decision = ticket_rules.route_escalation(claimed, summary)
 		name = _insert_ticket(
 			op,
 			subject=summary,
@@ -349,36 +532,49 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 			caller=caller,
 			handoff=handoff,
 			handoff_type=request_type,
+			callback=request_type == "callback",
 		)
-		_notify_warm_transfer(name, request_type)
-		return _created(name, decision, caller, result(op, name))
+		n = _own_warm_transfer(op, name, request_type, session_id=caller.session_id)
+		return _created(name, decision, caller, result(op, name, n))
 
 	def execute_existing(op: Any) -> journal.DomainResult:
 		row = _scoped_ticket(caller, str(existing_ticket_id), lock=True)
 		if row.status_category == CLOSED_CATEGORY:
 			raise PolicyRefused("ticket_not_open")
-		decision = ticket_rules.route(ticket_rules.ESCALATION, summary)
+		decision = ticket_rules.route_escalation(claimed, summary)
 		priority = ticket_rules.max_priority(row.priority or "Low", decision.priority)
+		# Council C1: an escalated ticket is owned by Front Desk; a callback is flagged for its native rule (C4).
+		team_before = frappe.db.get_value(TICKET, row.name, "agent_group")
+		fields: dict[str, Any] = {
+			"priority": priority,
+			"agent_group": ticket_rules.FRONT_DESK,
+			"ai_last_operation": op.name,
+			"ai_handoff_status": handoff,
+			"ai_handoff_type": request_type,
+		}
+		diff: dict[str, Any] = {
+			"priority": [row.priority, priority],
+			"agent_group": [team_before, ticket_rules.FRONT_DESK],
+			"ai_handoff_status": [row.ai_handoff_status, handoff],
+			"rules": [ticket_rules.RULES_VERSION, *decision.rules],
+		}
+		# The safety flag is the pair Safety + Urgent (expected-records.md section 1); never lowered.
+		if decision.critical:
+			fields["ticket_type"] = ticket_rules.CRITICAL_TICKET_TYPE
+			fields["ai_critical"] = 1
+			diff["ticket_type"] = [row.ticket_type, ticket_rules.CRITICAL_TICKET_TYPE]
+		if request_type == "callback":
+			fields["ai_callback"] = 1
 		with ticket_guard.ai_ticket_write():
-			frappe.db.set_value(
-				TICKET,
-				row.name,
-				{
-					"priority": priority,
-					"ai_last_operation": op.name,
-					"ai_handoff_status": handoff,
-					"ai_handoff_type": request_type,
-				},
-			)
-		_notify_warm_transfer(str(row.name), request_type)
+			frappe.db.set_value(TICKET, row.name, fields)
+		if request_type == "callback":
+			_assign_callback(str(row.name))
+		n = _own_warm_transfer(op, str(row.name), request_type, session_id=caller.session_id)
 		return journal.DomainResult(
-			data=result(op, str(row.name)),
+			data=result(op, str(row.name), n),
 			target_doctype=TICKET,
 			target_name=str(row.name),
-			allowed_diff={
-				"priority": [row.priority, priority],
-				"ai_handoff_status": [row.ai_handoff_status, handoff],
-			},
+			allowed_diff=diff,
 		)
 
 	if existing_ticket_id and caller.verified_contact:
@@ -471,6 +667,9 @@ def assign_ticket(
 		row = _routed_ticket(caller, ticket_id, lock=True)
 		if str(row.modified) != expected_version:
 			raise VersionConflict("version_mismatch")
+		# C1 (expected-records.md section 1): these native teams are never a routing target.
+		if team in ticket_rules.NON_ROUTABLE_TEAMS:
+			raise PolicyRefused("team_not_routable")
 		if team != row.agent_group:
 			raise PolicyRefused("team_not_routed")
 		if not _eligible_assignee(assignee, team):

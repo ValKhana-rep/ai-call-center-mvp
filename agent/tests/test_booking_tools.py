@@ -46,6 +46,12 @@ from tests.conftest import BASE_URL, CONFIRMATION_MARKER, SESSION_TOKEN
 from tests.contract_fake import FakeAppointment, FakeSessionState, FakeSite
 from tests.wire_support import Hold, held_clients
 
+SLOT_1400 = "slot-20261202-1400-sunrise-sound-bath"
+SLOT_0900 = "slot-20261202-0900-sunrise-sound-bath"
+SLOT_1500 = "slot-20261202-1500-sunrise-sound-bath"
+SLOT_DEC3_1000 = "slot-20261203-1000-sunrise-sound-bath"
+SLOT_DEC3_1100 = "slot-20261203-1100-sunrise-sound-bath"
+
 
 @pytest.fixture
 def runtime(site: FakeSite, client: FrappeClient, trusted: FrappeClient) -> BookingRuntime:
@@ -98,9 +104,9 @@ async def test_anonymous_find_slots_returns_availability_only(
     assert result["message"] == UNVERIFIED_SLOTS_MESSAGE
     assert result["data"]["timezone"] == "America/Jamaica"
     assert [s["slot_id"] for s in result["data"]["slots"]] == [
-        "slot-20261202-0900",
-        "slot-20261202-1400",
-        "slot-20261202-1500",
+        SLOT_0900,
+        SLOT_1400,
+        SLOT_1500,
     ]
     for item in result["data"]["slots"]:
         assert set(item) == {"slot_id", "starts_at", "ends_at", "resource_id"}
@@ -142,7 +148,7 @@ async def test_find_slots_filters_and_full_slots(
     assert len(result["data"]["slots"]) == 3
     unknown = await client.call(
         "booking.find_slots",
-        {"service_code": SERVICE, "local_date": DAY, "resource_id": "consultation-room-9"},
+        {"service_code": SERVICE, "local_date": DAY, "resource_id": "room-9"},
     )
     assert (unknown.http_status, unknown.code) == (400, "invalid_request")
     site.booking_capacity = 0  # B3: empty capacity is never offered
@@ -168,13 +174,11 @@ async def test_find_slots_invalid_arguments_are_not_sent(
 async def test_anonymous_propose_is_never_sent_and_refused_by_the_fake(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
-    result = loads(await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400"))
+    result = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1400))
     assert result == refusal("booking_verification_required")
     assert site.requests == []
     assert runtime.confirmation is not None and runtime.confirmation.pending() is None
-    outcome = await client.call(
-        "booking.propose_booking", {"action": "book", "slot_id": "slot-20261202-1400"}
-    )
+    outcome = await client.call("booking.propose_booking", {"action": "book", "slot_id": SLOT_1400})
     assert (outcome.http_status, outcome.code) == (403, "policy_refused")
     assert site.confirmations == {}
     assert site.denials == [("booking.propose_booking", "unverified")]
@@ -189,17 +193,17 @@ async def test_book_without_a_runtime_confirmation_sends_nothing(
 ) -> None:
     verify(client, site)
     # "Yes, book it" in the conversation: the model calls book, nothing is sent.
-    assert loads(await runtime.tools.book("slot-20261202-1400")) == refusal("confirmation_required")
+    assert loads(await runtime.tools.book(SLOT_1400)) == refusal("confirmation_required")
     assert site.requests == []
     # Proposed but not confirmed through the runtime path: still nothing is sent.
-    await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400")
-    assert loads(await runtime.tools.book("slot-20261202-1400")) == refusal("confirmation_required")
+    await runtime.tools.propose_booking("book", slot_id=SLOT_1400)
+    assert loads(await runtime.tools.book(SLOT_1400)) == refusal("confirmation_required")
     assert paths(site) == [PROPOSE]
     assert site.appointments.keys() == {OWN_APPOINTMENT, OTHER_APPOINTMENT}
     # The fake also refuses a book with an unconfirmed confirmation.
     outcome = await client.call(
         "booking.book",
-        {"slot_id": "slot-20261202-1400", "confirmation_token": only_confirmation(site)},
+        {"slot_id": SLOT_1400, "confirmation_token": only_confirmation(site)},
     )
     assert (outcome.http_status, outcome.code) == (403, "policy_refused")
     assert len(site.appointments) == 2
@@ -209,12 +213,12 @@ async def test_verified_booking_end_to_end(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient, trusted: FrappeClient
 ) -> None:
     verify(client, site)
-    proposal = loads(await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400"))
+    proposal = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1400))
     assert proposal == {
         "status": "committed",
         "data": {
             "action": "book",
-            "summary": "Book consultation 2026-12-02 14:00-14:30 (America/Jamaica)",
+            "summary": "Book sunrise-sound-bath 2026-12-02 14:00-14:30 (America/Jamaica)",
             "expires_at": "2026-12-01T10:05:00-05:00",
         },
         "message": PROPOSAL_MESSAGE,
@@ -226,7 +230,7 @@ async def test_verified_booking_end_to_end(
     assert CONFIRMATION_MARKER not in repr(view)
     assert await confirmation.record(view.ref, approved=True) == "confirmed"
     assert confirmation.pending() is None
-    booked = loads(await runtime.tools.book("slot-20261202-1400"))
+    booked = loads(await runtime.tools.book(SLOT_1400))
     assert booked == {
         "status": "committed",
         "data": {
@@ -248,7 +252,7 @@ async def test_verified_booking_end_to_end(
     assert principals[1] != principals[0] == principals[2]
     assert {r.headers["x-ai-session"] for r in site.requests} == {SESSION_TOKEN}
     # Consumed: a second "book it" sends nothing.
-    assert loads(await runtime.tools.book("slot-20261202-1400")) == refusal("confirmation_required")
+    assert loads(await runtime.tools.book(SLOT_1400)) == refusal("confirmation_required")
     assert len(site.requests) == 3
     assert trusted.principal == "ai-trusted-runtime"
 
@@ -257,13 +261,13 @@ async def test_declined_choice_drops_the_proposal_without_a_request(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400")
+    await runtime.tools.propose_booking("book", slot_id=SLOT_1400)
     assert runtime.confirmation is not None
     view = runtime.confirmation.pending()
     assert view is not None
     assert await runtime.confirmation.record(view.ref, approved=False) == "declined"
     assert runtime.confirmation.pending() is None
-    assert loads(await runtime.tools.book("slot-20261202-1400")) == refusal("confirmation_required")
+    assert loads(await runtime.tools.book(SLOT_1400)) == refusal("confirmation_required")
     assert paths(site) == [PROPOSE]
 
 
@@ -271,19 +275,19 @@ async def test_confirmation_for_slot_a_cannot_book_slot_b(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
-    assert loads(await runtime.tools.book("slot-20261202-0900")) == refusal("confirmation_required")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
+    assert loads(await runtime.tools.book(SLOT_0900)) == refusal("confirmation_required")
     assert paths(site) == [PROPOSE, CONFIRM]
     # Sent anyway (bypassing the tool layer): the fake checks the binding (E2E-34).
     outcome = await client.call(
         "booking.book",
-        {"slot_id": "slot-20261202-0900", "confirmation_token": only_confirmation(site)},
+        {"slot_id": SLOT_0900, "confirmation_token": only_confirmation(site)},
     )
     assert (outcome.http_status, outcome.code) == (403, "policy_refused")
     assert ("booking.book", "confirmation") in site.denials
     assert len(site.appointments) == 2
     # The confirmation is still good for exactly slot A.
-    assert loads(await runtime.tools.book("slot-20261202-1400"))["status"] == "committed"
+    assert loads(await runtime.tools.book(SLOT_1400))["status"] == "committed"
 
 
 async def test_changed_choice_needs_a_new_proposal_and_confirmation(
@@ -292,34 +296,34 @@ async def test_changed_choice_needs_a_new_proposal_and_confirmation(
     verify(client, site)
     confirmation = runtime.confirmation
     assert confirmation is not None
-    await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400")
+    await runtime.tools.propose_booking("book", slot_id=SLOT_1400)
     view_a = confirmation.pending()
     assert view_a is not None
     assert await confirmation.record(view_a.ref, approved=True) == "confirmed"
     # The caller changes their mind: the new proposal supersedes the confirmed one.
-    await runtime.tools.propose_booking("book", slot_id="slot-20261202-0900")
+    await runtime.tools.propose_booking("book", slot_id=SLOT_0900)
     view_b = confirmation.pending()
     assert view_b is not None and view_b.ref != view_a.ref
     assert "09:00" in view_b.display_summary
     # A stale UI answer cannot confirm the new proposal.
     assert await confirmation.record(view_a.ref, approved=True) == "superseded"
-    assert loads(await runtime.tools.book("slot-20261202-1400")) == refusal("confirmation_required")
-    assert loads(await runtime.tools.book("slot-20261202-0900")) == refusal("confirmation_required")
+    assert loads(await runtime.tools.book(SLOT_1400)) == refusal("confirmation_required")
+    assert loads(await runtime.tools.book(SLOT_0900)) == refusal("confirmation_required")
     assert await confirmation.record(view_b.ref, approved=True) == "confirmed"
-    assert loads(await runtime.tools.book("slot-20261202-0900"))["status"] == "committed"
+    assert loads(await runtime.tools.book(SLOT_0900))["status"] == "committed"
     assert paths(site) == [PROPOSE, CONFIRM, PROPOSE, CONFIRM, BOOK]
-    assert [a.slot_id for a in site.appointments.values()][-1] == "slot-20261202-0900"
+    assert [a.slot_id for a in site.appointments.values()][-1] == SLOT_0900
 
 
 async def test_a_failed_new_proposal_still_drops_the_earlier_choice(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     site.booking_capacity = 0
-    result = loads(await runtime.tools.propose_booking("book", slot_id="slot-20261202-0900"))
+    result = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_0900))
     assert result == refusal("policy_refused")  # B3: booking_capacity_empty
-    assert loads(await runtime.tools.book("slot-20261202-1400")) == refusal("confirmation_required")
+    assert loads(await runtime.tools.book(SLOT_1400)) == refusal("confirmation_required")
     assert paths(site) == [PROPOSE, CONFIRM, PROPOSE]
 
 
@@ -327,13 +331,13 @@ async def test_expired_confirmation_is_refused(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     site.now += timedelta(minutes=5)
-    assert loads(await runtime.tools.book("slot-20261202-1400")) == refusal("confirmation_required")
+    assert loads(await runtime.tools.book(SLOT_1400)) == refusal("confirmation_required")
     assert paths(site) == [PROPOSE, CONFIRM]
     outcome = await client.call(
         "booking.book",
-        {"slot_id": "slot-20261202-1400", "confirmation_token": only_confirmation(site)},
+        {"slot_id": SLOT_1400, "confirmation_token": only_confirmation(site)},
     )
     assert (outcome.http_status, outcome.code) == (403, "policy_refused")
     assert len(site.appointments) == 2
@@ -343,7 +347,7 @@ async def test_proposal_expired_before_the_customer_answered(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient, trusted: FrappeClient
 ) -> None:
     verify(client, site)
-    await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400")
+    await runtime.tools.propose_booking("book", slot_id=SLOT_1400)
     assert runtime.confirmation is not None
     view = runtime.confirmation.pending()
     assert view is not None
@@ -364,22 +368,22 @@ async def test_consumed_confirmation_is_refused_by_the_fake(
 ) -> None:
     verify(client, site)
     site.booking_capacity = 2
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1500")
-    assert loads(await runtime.tools.book("slot-20261202-1500"))["status"] == "committed"
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1500)
+    assert loads(await runtime.tools.book(SLOT_1500))["status"] == "committed"
     # Same confirmation, new key: single use, even though the slot still has room.
     outcome = await client.call(
         "booking.book",
-        {"slot_id": "slot-20261202-1500", "confirmation_token": only_confirmation(site)},
+        {"slot_id": SLOT_1500, "confirmation_token": only_confirmation(site)},
     )
     assert (outcome.http_status, outcome.code) == (403, "policy_refused")
-    assert sum(a.slot_id == "slot-20261202-1500" for a in site.appointments.values()) == 1
+    assert sum(a.slot_id == SLOT_1500 for a in site.appointments.values()) == 1
 
 
 async def test_confirmation_with_the_conversational_credential_is_refused(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400")
+    await runtime.tools.propose_booking("book", slot_id=SLOT_1400)
     confirmation_token = only_confirmation(site)
     outcome = await client.call(
         "booking.confirm_booking_choice",
@@ -388,7 +392,7 @@ async def test_confirmation_with_the_conversational_credential_is_refused(
     assert (outcome.http_status, outcome.code) == (403, "forbidden")
     assert site.confirmations[confirmation_token].confirmed_at is None
     outcome = await client.call(
-        "booking.book", {"slot_id": "slot-20261202-1400", "confirmation_token": confirmation_token}
+        "booking.book", {"slot_id": SLOT_1400, "confirmation_token": confirmation_token}
     )
     assert (outcome.http_status, outcome.code) == (403, "policy_refused")
     # The component itself refuses the conversational principal.
@@ -402,8 +406,8 @@ async def test_trusted_runtime_cannot_propose_or_book(
 ) -> None:
     verify(client, site)
     for method, params in (
-        ("booking.propose_booking", {"action": "book", "slot_id": "slot-20261202-1400"}),
-        ("booking.book", {"slot_id": "slot-20261202-1400", "confirmation_token": "x"}),
+        ("booking.propose_booking", {"action": "book", "slot_id": SLOT_1400}),
+        ("booking.book", {"slot_id": SLOT_1400, "confirmation_token": "x"}),
         ("booking.find_slots", {"service_code": SERVICE, "local_date": DAY}),
     ):
         outcome = await trusted.call(method, params)
@@ -427,7 +431,7 @@ async def test_confirmation_is_bound_to_session_and_contact(
     trusted_credential: ApiCredential,
 ) -> None:
     verify(client, site)
-    await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400")
+    await runtime.tools.propose_booking("book", slot_id=SLOT_1400)
     confirmation_token = only_confirmation(site)
     other_session = SessionContext()
     async with (
@@ -453,7 +457,7 @@ async def test_confirmation_is_bound_to_session_and_contact(
         assert await runtime.confirmation.record(view.ref, approved=True) == "confirmed"
         outcome = await other.call(
             "booking.book",
-            {"slot_id": "slot-20261202-1400", "confirmation_token": confirmation_token},
+            {"slot_id": SLOT_1400, "confirmation_token": confirmation_token},
         )
         assert (outcome.http_status, outcome.code) == (403, "policy_refused")
     assert len(site.appointments) == 2
@@ -463,10 +467,10 @@ async def test_confirmation_is_bound_to_session_and_contact(
     "args",
     [
         {"action": "book"},
-        {"action": "book", "slot_id": "slot-20261202-1400", "appointment_id": OWN_APPOINTMENT},
+        {"action": "book", "slot_id": SLOT_1400, "appointment_id": OWN_APPOINTMENT},
         {
             "action": "reschedule",
-            "slot_id": "slot-20261202-1400",
+            "slot_id": SLOT_1400,
             "appointment_id": OWN_APPOINTMENT,
         },
         {"action": "cancel", "appointment_id": OWN_APPOINTMENT, "expected_version": OWN_VERSION},
@@ -499,35 +503,31 @@ async def test_stale_version_on_reschedule_is_a_conflict_never_success(
     await propose_and_confirm(
         runtime,
         action="reschedule",
-        slot_id="slot-20261202-1400",
+        slot_id=SLOT_1400,
         appointment_id=OWN_APPOINTMENT,
         expected_version=OWN_VERSION,
     )
     site.staff_edit(OWN_APPOINTMENT)  # changed by staff after the caller confirmed
-    result = loads(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, "slot-20261202-1400", OWN_VERSION)
-    )
+    result = loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, OWN_VERSION))
     assert result == refusal("version_conflict")
     assert "offer to start again" in result["message"]
     appointment = site.appointments[OWN_APPOINTMENT]
-    assert (appointment.slot_id, appointment.status) == ("slot-20261203-1000", "Open")
+    assert (appointment.slot_id, appointment.status) == (SLOT_DEC3_1000, "Open")
     # The stale proposal is gone: retrying needs a new proposal and confirmation.
     assert loads(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, "slot-20261202-1400", OWN_VERSION)
+        await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, OWN_VERSION)
     ) == refusal("confirmation_required")
     assert paths(site) == [PROPOSE, CONFIRM, RESCHEDULE]
     new_version = site.appointments[OWN_APPOINTMENT].version
     await propose_and_confirm(
         runtime,
         action="reschedule",
-        slot_id="slot-20261202-1400",
+        slot_id=SLOT_1400,
         appointment_id=OWN_APPOINTMENT,
         expected_version=new_version,
     )
     assert (
-        loads(await runtime.tools.reschedule(OWN_APPOINTMENT, "slot-20261202-1400", new_version))[
-            "status"
-        ]
+        loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, new_version))["status"]
         == "committed"
     )
 
@@ -566,23 +566,19 @@ async def test_reschedule_to_a_full_slot_keeps_the_original(
     await propose_and_confirm(
         runtime,
         action="reschedule",
-        slot_id="slot-20261202-1400",
+        slot_id=SLOT_1400,
         appointment_id=OWN_APPOINTMENT,
         expected_version=OWN_VERSION,
     )
-    site.appointments["APP-TAKEN"] = FakeAppointment(
-        "APP-TAKEN", "slot-20261202-1400", OTHER_CONTACT, "v"
-    )
-    result = loads(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, "slot-20261202-1400", OWN_VERSION)
-    )
+    site.appointments["APP-TAKEN"] = FakeAppointment("APP-TAKEN", SLOT_1400, OTHER_CONTACT, "v")
+    result = loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, OWN_VERSION))
     assert result == refusal("slot_no_longer_available")
     assert "find_slots" in result["message"]
     alternatives = loads(await runtime.tools.find_slots(SERVICE, DAY))
     assert alternatives["status"] == "ok"
-    assert any(slot["slot_id"] == "slot-20261202-0900" for slot in alternatives["data"]["slots"])
+    assert any(slot["slot_id"] == SLOT_0900 for slot in alternatives["data"]["slots"])
     appointment = site.appointments[OWN_APPOINTMENT]
-    assert (appointment.slot_id, appointment.version) == ("slot-20261203-1000", OWN_VERSION)
+    assert (appointment.slot_id, appointment.version) == (SLOT_DEC3_1000, OWN_VERSION)
 
 
 async def test_cancel_confirmation_does_not_bind_reason(
@@ -617,13 +613,11 @@ async def test_reschedule_and_cancel_with_confirmation(
     await propose_and_confirm(
         runtime,
         action="reschedule",
-        slot_id="slot-20261202-1400",
+        slot_id=SLOT_1400,
         appointment_id=OWN_APPOINTMENT,
         expected_version=OWN_VERSION,
     )
-    moved = loads(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, "slot-20261202-1400", OWN_VERSION)
-    )
+    moved = loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, OWN_VERSION))
     assert moved == {
         "status": "committed",
         "data": {
@@ -678,12 +672,12 @@ async def test_two_sessions_racing_for_the_last_place_book_exactly_once(
             )
             verify(conversational, site, token=f"synthetic-race-session-{number}", contact=contact)
             runtime = BookingRuntime(conversational, KeyLedger(), trusted, clock=lambda: site.now)
-            await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+            await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
             runtimes.append(runtime)
-        results = await asyncio.gather(*(r.tools.book("slot-20261202-1400") for r in runtimes))
+        results = await asyncio.gather(*(r.tools.book(SLOT_1400) for r in runtimes))
     statuses = sorted(loads(r).get("code", loads(r)["status"]) for r in results)
     assert statuses == ["committed", "slot_no_longer_available", "slot_no_longer_available"]
-    assert sum(a.slot_id == "slot-20261202-1400" for a in site.appointments.values()) == 1
+    assert sum(a.slot_id == SLOT_1400 for a in site.appointments.values()) == 1
 
 
 async def test_pooled_capacity_is_never_overbooked(
@@ -705,9 +699,7 @@ async def test_pooled_capacity_is_never_overbooked(
             )
             verify(conversational, site, token=f"synthetic-pool-{number}", contact=f"C-{number}")
             runtime = BookingRuntime(conversational, KeyLedger(), trusted, clock=lambda: site.now)
-            proposed = loads(
-                await runtime.tools.propose_booking("book", slot_id="slot-20261202-0900")
-            )
+            proposed = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_0900))
             if proposed["status"] != "committed":
                 outcomes.append(proposed["code"])
                 continue
@@ -715,9 +707,9 @@ async def test_pooled_capacity_is_never_overbooked(
             view = runtime.confirmation.pending()
             assert view is not None
             await runtime.confirmation.record(view.ref, approved=True)
-            outcomes.append(loads(await runtime.tools.book("slot-20261202-0900"))["status"])
+            outcomes.append(loads(await runtime.tools.book(SLOT_0900))["status"])
     assert outcomes == ["committed", "committed", "slot_no_longer_available"]
-    assert sum(a.slot_id == "slot-20261202-0900" for a in site.appointments.values()) == 2
+    assert sum(a.slot_id == SLOT_0900 for a in site.appointments.values()) == 2
 
 
 # --- (d) uncertain outcomes, retries and replay -------------------------------------------------
@@ -727,9 +719,9 @@ async def test_unknown_booking_is_not_confirmed_and_the_retry_reuses_the_key(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     site.write_status = "unknown"
-    first = loads(await runtime.tools.book("slot-20261202-1400"))
+    first = loads(await runtime.tools.book(SLOT_1400))
     assert first == {
         "status": "unknown",
         "message": UNCERTAIN_MESSAGE,
@@ -737,43 +729,43 @@ async def test_unknown_booking_is_not_confirmed_and_the_retry_reuses_the_key(
     }
     site.write_status = "committed"
     site.now += timedelta(minutes=6)  # past the local expiry: the in-flight retry still goes out
-    again = loads(await runtime.tools.book("slot-20261202-1400"))
+    again = loads(await runtime.tools.book(SLOT_1400))
     assert again["status"] == "unknown"  # server replays the still-open operation
     site.finalize_operations()
-    final = loads(await runtime.tools.book("slot-20261202-1400"))
+    final = loads(await runtime.tools.book(SLOT_1400))
     assert final["status"] == "committed"
     assert final["data"]["appointment_id"] == "APP-00003"
     book_keys = {r.headers["idempotency-key"] for r in site.requests if r.path == BOOK}
     assert len(book_keys) == 1
-    assert sum(a.slot_id == "slot-20261202-1400" for a in site.appointments.values()) == 1
+    assert sum(a.slot_id == SLOT_1400 for a in site.appointments.values()) == 1
     # Settled: further calls need a new proposal.
-    assert loads(await runtime.tools.book("slot-20261202-1400")) == refusal("confirmation_required")
+    assert loads(await runtime.tools.book(SLOT_1400)) == refusal("confirmation_required")
 
 
 async def test_lost_responses_end_unknown_and_the_retry_replays_without_double_booking(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     site.fail_after.extend([httpx2.ReadTimeout("lost"), httpx2.ReadTimeout("lost")])
-    first = loads(await runtime.tools.book("slot-20261202-1400"))
+    first = loads(await runtime.tools.book(SLOT_1400))
     assert first == {"status": "unknown", "message": UNCERTAIN_MESSAGE}
-    final = loads(await runtime.tools.book("slot-20261202-1400"))
+    final = loads(await runtime.tools.book(SLOT_1400))
     assert final["status"] == "committed"
     book_keys = {r.headers["idempotency-key"] for r in site.requests if r.path == BOOK}
     assert len(book_keys) == 1
-    assert sum(a.slot_id == "slot-20261202-1400" for a in site.appointments.values()) == 1
+    assert sum(a.slot_id == SLOT_1400 for a in site.appointments.values()) == 1
 
 
 async def test_replay_after_verification_is_lost_returns_no_stored_result(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     site.write_status = "unknown"
-    await runtime.tools.book("slot-20261202-1400")
+    await runtime.tools.book(SLOT_1400)
     site.sessions[SESSION_TOKEN] = FakeSessionState(contact=CONTACT, verified=False)
-    retry = loads(await runtime.tools.book("slot-20261202-1400"))
+    retry = loads(await runtime.tools.book(SLOT_1400))
     assert retry == refusal("policy_refused")  # `_verified_session` before the journal
     assert "operation_id" not in retry and "data" not in retry
 
@@ -782,23 +774,23 @@ async def test_same_key_with_a_changed_slot_is_a_conflict(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     confirmation_token = only_confirmation(site)
     first = await client.call(
         "booking.book",
-        {"slot_id": "slot-20261202-1400", "confirmation_token": confirmation_token},
+        {"slot_id": SLOT_1400, "confirmation_token": confirmation_token},
         idempotency_key="synthetic-book-key",
     )
     assert first.status == "committed"
     replay = await client.call(
         "booking.book",
-        {"slot_id": "slot-20261202-1400", "confirmation_token": confirmation_token},
+        {"slot_id": SLOT_1400, "confirmation_token": confirmation_token},
         idempotency_key="synthetic-book-key",
     )
     assert (replay.status, replay.data) == ("committed", first.data)  # no second confirmation
     changed = await client.call(
         "booking.book",
-        {"slot_id": "slot-20261202-0900", "confirmation_token": confirmation_token},
+        {"slot_id": SLOT_0900, "confirmation_token": confirmation_token},
         idempotency_key="synthetic-book-key",
     )
     assert (changed.http_status, changed.code) == (409, "idempotency_conflict")
@@ -815,15 +807,15 @@ async def test_the_fake_rejects_reserved_booking_fields(
     for method, params in (
         (
             "booking.propose_booking",
-            {"action": "book", "slot_id": "slot-20261202-1400", "customer": "x"},
+            {"action": "book", "slot_id": SLOT_1400, "customer": "x"},
         ),
         (
             "booking.book",
-            {"slot_id": "slot-20261202-1400", "confirmation_token": "c", "status": "Open"},
+            {"slot_id": SLOT_1400, "confirmation_token": "c", "status": "Open"},
         ),
         (
             "booking.book",
-            {"slot_id": "slot-20261202-1400", "confirmation_token": "c", "assigned_to": "x"},
+            {"slot_id": SLOT_1400, "confirmation_token": "c", "assigned_to": "x"},
         ),
         ("booking.confirm_booking_choice", {"confirmation_token": "c", "approved": "yes"}),
     ):
@@ -836,7 +828,7 @@ async def test_proposal_replay_reissues_secret_and_confirmation_is_unkeyed(
     site: FakeSite, client: FrappeClient, runtime: BookingRuntime
 ) -> None:
     verify(client, site)
-    params = {"action": "book", "slot_id": "slot-20261202-1400"}
+    params = {"action": "book", "slot_id": SLOT_1400}
     first = await client.call("booking.propose_booking", params, idempotency_key="same-proposal")
     second = await client.call("booking.propose_booking", params, idempotency_key="same-proposal")
     first_token = first.data["confirmation_token"]
@@ -863,22 +855,22 @@ async def test_proposal_action_mismatch_is_uncertain_and_never_confirmable(
         return replace(outcome, data={**outcome.data, "action": "cancel"})
 
     monkeypatch.setattr(client, "call", wrong_action)
-    result = loads(await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400"))
+    result = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1400))
     assert result["status"] == "unknown"
     assert result["message"] == UNCERTAIN_MESSAGE
     assert runtime.confirmation is not None
     assert runtime.confirmation.pending() is None
-    assert loads(await runtime.tools.book("slot-20261202-1400"))["code"] == "confirmation_required"
+    assert loads(await runtime.tools.book(SLOT_1400))["code"] == "confirmation_required"
 
 
 async def test_pending_booking_reuses_key_and_never_claims_success(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     site.write_status = "pending"
-    first = loads(await runtime.tools.book("slot-20261202-1400"))
-    second = loads(await runtime.tools.book("slot-20261202-1400"))
+    first = loads(await runtime.tools.book(SLOT_1400))
+    second = loads(await runtime.tools.book(SLOT_1400))
     for result in (first, second):
         assert result["status"] == "pending"
         assert result["message"] == UNCERTAIN_MESSAGE
@@ -899,7 +891,8 @@ async def test_unknown_service_code_is_invalid_request(
     )
     assert (outcome.http_status, outcome.code) == (400, "invalid_request")
     result = loads(await runtime.tools.find_slots("physiotherapy", DAY))
-    assert (result["status"], result["code"]) == ("rejected", "invalid_request")
+    # S3-1: the agent refuses a code outside its catalogue before any round trip.
+    assert (result["status"], result["code"]) == ("rejected", "invalid_arguments")
 
 
 async def test_slot_offers_expire_with_the_confirmation_ttl(
@@ -957,7 +950,7 @@ async def test_past_appointment_is_refused_at_proposal_for_cancel_and_reschedule
     )
     reschedule = await runtime.tools.propose_booking(
         "reschedule",
-        slot_id="slot-20261202-1400",
+        slot_id=SLOT_1400,
         appointment_id=OWN_APPOINTMENT,
         expected_version=OWN_VERSION,
     )
@@ -992,23 +985,21 @@ async def test_cancel_refused_at_execution_once_the_appointment_has_started(
 async def test_reschedule_refused_at_execution_once_the_appointment_has_started(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
-    site.slots["slot-20261203-1100"] = booking_slot("slot-20261203-1100", "2026-12-03", 11)
+    site.slots[SLOT_DEC3_1100] = booking_slot(SLOT_DEC3_1100, "2026-12-03", 11)
     site.now = at("2026-12-03", 9, 58)  # confirmed while the appointment is still ahead
     verify(client, site)
     await propose_and_confirm(
         runtime,
         action="reschedule",
-        slot_id="slot-20261203-1100",
+        slot_id=SLOT_DEC3_1100,
         appointment_id=OWN_APPOINTMENT,
         expected_version=OWN_VERSION,
     )
     site.now = at("2026-12-03", 10, 0)  # the appointment starts now: it is past
     verify(client, site)  # the verification window is client-side: renew it at the new time
-    result = loads(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, "slot-20261203-1100", OWN_VERSION)
-    )
+    result = loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_DEC3_1100, OWN_VERSION))
     assert result == refusal("appointment_in_past")
-    assert site.appointments[OWN_APPOINTMENT].slot_id == "slot-20261203-1000"
+    assert site.appointments[OWN_APPOINTMENT].slot_id == SLOT_DEC3_1000
     assert paths(site)[-1] == RESCHEDULE
 
 
@@ -1025,10 +1016,10 @@ async def test_empty_pool_is_refused_before_the_confirmation_is_checked(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     site.booking_capacity = 0
     # `api/booking.py` book: `lock_capacity()` first -> 403 policy_refused (B3).
-    assert loads(await runtime.tools.book("slot-20261202-1400")) == refusal("policy_refused")
+    assert loads(await runtime.tools.book(SLOT_1400)) == refusal("policy_refused")
     assert site.confirmations[only_confirmation(site)].consumed_at is None
 
 
@@ -1039,7 +1030,7 @@ async def test_reschedule_to_the_same_slot_is_policy_refused(
     result = loads(
         await runtime.tools.propose_booking(
             "reschedule",
-            slot_id="slot-20261203-1000",
+            slot_id=SLOT_DEC3_1000,
             appointment_id=OWN_APPOINTMENT,
             expected_version=OWN_VERSION,
         )
@@ -1099,7 +1090,7 @@ async def test_lost_verification_revokes_outstanding_confirmations(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     token = only_confirmation(site)
     state = site.sessions[SESSION_TOKEN]
     state.state, state.verified = "verified", False
@@ -1107,7 +1098,7 @@ async def test_lost_verification_revokes_outstanding_confirmations(
     assert refused.succeeded  # availability needs no verification
     outcome = await client.call(
         "booking.book",
-        {"slot_id": "slot-20261202-1400", "confirmation_token": token},
+        {"slot_id": SLOT_1400, "confirmation_token": token},
         idempotency_key="k-lost",
     )
     assert (outcome.http_status, outcome.code) == (403, "policy_refused")
@@ -1115,7 +1106,7 @@ async def test_lost_verification_revokes_outstanding_confirmations(
     state.verified = True  # re-verified: the revoked confirmation stays unusable
     outcome = await client.call(
         "booking.book",
-        {"slot_id": "slot-20261202-1400", "confirmation_token": token},
+        {"slot_id": SLOT_1400, "confirmation_token": token},
         idempotency_key="k-lost-2",
     )
     assert (outcome.http_status, outcome.code) == (403, "policy_refused")
@@ -1126,7 +1117,7 @@ async def test_concurrent_decline_and_approve_are_serialized_per_proposal(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient, trusted: FrappeClient
 ) -> None:
     verify(client, site)
-    await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400")
+    await runtime.tools.propose_booking("book", slot_id=SLOT_1400)
     confirmation = runtime.confirmation
     assert confirmation is not None
     view = confirmation.pending()
@@ -1149,29 +1140,29 @@ async def test_concurrent_decline_and_approve_are_serialized_per_proposal(
     # One order only: the approval took effect, the later decline cannot undo or contradict it.
     assert [await approve, await decline] == ["confirmed", "confirmed"]
     assert sum(r.path == CONFIRM for r in site.requests) == 1
-    assert loads(await runtime.tools.book("slot-20261202-1400"))["status"] == "committed"
+    assert loads(await runtime.tools.book(SLOT_1400))["status"] == "committed"
 
 
 async def test_a_new_proposal_never_replaces_one_whose_execution_is_unknown(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     site.write_status = "unknown"
-    assert loads(await runtime.tools.book("slot-20261202-1400"))["status"] == "unknown"
+    assert loads(await runtime.tools.book(SLOT_1400))["status"] == "unknown"
     sent = len(site.requests)
     # Another proposal while the book outcome is open: no server call, the stored one stays.
-    result = loads(await runtime.tools.propose_booking("book", slot_id="slot-20261202-1500"))
+    result = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1500))
     assert result["status"] == "unknown"
     assert result["message"] == UNCERTAIN_MESSAGE
     assert len(site.requests) == sent
     # The original request and key can still be replayed to a final outcome.
     site.write_status = "committed"
     site.finalize_operations()
-    final = loads(await runtime.tools.book("slot-20261202-1400"))
+    final = loads(await runtime.tools.book(SLOT_1400))
     assert final["status"] == "committed"
     assert len({r.headers["idempotency-key"] for r in site.requests if r.path == BOOK}) == 1
-    assert sum(a.slot_id == "slot-20261202-1500" for a in site.appointments.values()) == 0
+    assert sum(a.slot_id == SLOT_1500 for a in site.appointments.values()) == 0
 
 
 async def test_a_pending_first_booking_response_reserves_the_proposal_request_and_key(
@@ -1185,21 +1176,21 @@ async def test_a_pending_first_booking_response_reserves_the_proposal_request_an
     ):
         runtime = BookingRuntime(client, KeyLedger(), trusted, clock=lambda: site.now)
         verify(client, site)
-        await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
-        first = asyncio.create_task(runtime.tools.book("slot-20261202-1400"))
+        await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
+        first = asyncio.create_task(runtime.tools.book(SLOT_1400))
         await hold.entered.wait()
         sent = len(site.requests)
-        again = await asyncio.wait_for(runtime.tools.book("slot-20261202-1400"), 2)
+        again = await asyncio.wait_for(runtime.tools.book(SLOT_1400), 2)
         assert loads(again)["status"] == "unknown"
         replacement = await asyncio.wait_for(
-            runtime.tools.propose_booking("book", slot_id="slot-20261202-1500"), 2
+            runtime.tools.propose_booking("book", slot_id=SLOT_1500), 2
         )
         assert loads(replacement)["status"] == "unknown"
         assert len(site.requests) == sent
         hold.release()
         assert loads(await first)["status"] == "committed"
         assert len({r.headers["idempotency-key"] for r in site.requests if r.path == BOOK}) == 1
-        assert sum(a.slot_id == "slot-20261202-1500" for a in site.appointments.values()) == 0
+        assert sum(a.slot_id == SLOT_1500 for a in site.appointments.values()) == 0
 
 
 async def test_a_lost_first_booking_response_is_replayed_with_the_same_request_and_key(
@@ -1213,15 +1204,15 @@ async def test_a_lost_first_booking_response_is_replayed_with_the_same_request_a
     ):
         runtime = BookingRuntime(client, KeyLedger(), trusted, clock=lambda: site.now)
         verify(client, site)
-        await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+        await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
         site.write_status = "unknown"
-        first = asyncio.create_task(runtime.tools.book("slot-20261202-1400"))
+        first = asyncio.create_task(runtime.tools.book(SLOT_1400))
         await hold.entered.wait()
         hold.release()
         assert loads(await first)["status"] == "unknown"
         site.write_status = "committed"
         site.finalize_operations()
-        final = loads(await runtime.tools.book("slot-20261202-1400"))
+        final = loads(await runtime.tools.book(SLOT_1400))
         assert final["status"] == "committed"  # not `confirmation_required`
         assert len({r.headers["idempotency-key"] for r in site.requests if r.path == BOOK}) == 1
 
@@ -1237,21 +1228,19 @@ async def test_a_proposal_replaced_while_its_approval_was_in_flight_is_supersede
     ):
         runtime = BookingRuntime(client, KeyLedger(), trusted, clock=lambda: site.now)
         verify(client, site)
-        await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400")
+        await runtime.tools.propose_booking("book", slot_id=SLOT_1400)
         confirmation = runtime.confirmation
         assert confirmation is not None
         view = confirmation.pending()
         assert view is not None
         approve = asyncio.create_task(confirmation.record(view.ref, approved=True))
         await hold.entered.wait()
-        await runtime.tools.propose_booking("book", slot_id="slot-20261202-1500")  # replaces it
+        await runtime.tools.propose_booking("book", slot_id=SLOT_1500)  # replaces it
         hold.release()
         assert await approve == "superseded"  # never reported as confirmed
         current = confirmation.pending()
         assert current is not None and current.ref != view.ref
-        assert loads(await runtime.tools.book("slot-20261202-1500")) == refusal(
-            "confirmation_required"
-        )
+        assert loads(await runtime.tools.book(SLOT_1500)) == refusal("confirmation_required")
 
 
 def envelope(http_status: int, status: str, code: str, retryable: bool) -> httpx2.Response:
@@ -1286,36 +1275,36 @@ async def test_a_non_settling_refusal_of_a_retry_never_releases_an_unknown_booki
     retryable: bool,
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     site.write_status = "unknown"
-    assert loads(await runtime.tools.book("slot-20261202-1400"))["status"] == "unknown"
+    assert loads(await runtime.tools.book(SLOT_1400))["status"] == "unknown"
     site.raw_response = envelope(http_status, status, code, retryable)
-    refused = loads(await runtime.tools.book("slot-20261202-1400"))
+    refused = loads(await runtime.tools.book(SLOT_1400))
     assert refused["status"] == status and refused["code"] == code
     site.raw_response = None
     sent = len(site.requests)
     # Still reserved: no replacement proposal, and no new request for one.
-    other = loads(await runtime.tools.propose_booking("book", slot_id="slot-20261202-1500"))
+    other = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1500))
     assert other["status"] == "unknown" and len(site.requests) == sent
     # The retry replays the original request with the original key to one booking.
     site.write_status = "committed"
     site.finalize_operations()
-    final = loads(await runtime.tools.book("slot-20261202-1400"))
+    final = loads(await runtime.tools.book(SLOT_1400))
     assert final["status"] == "committed"
     assert len({r.headers["idempotency-key"] for r in site.requests if r.path == BOOK}) == 1
-    assert sum(a.slot_id == "slot-20261202-1500" for a in site.appointments.values()) == 0
+    assert sum(a.slot_id == SLOT_1500 for a in site.appointments.values()) == 0
 
 
 async def test_a_retryable_refusal_of_the_first_send_still_releases_the_proposal(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
     verify(client, site)
-    await propose_and_confirm(runtime, action="book", slot_id="slot-20261202-1400")
+    await propose_and_confirm(runtime, action="book", slot_id=SLOT_1400)
     site.raw_response = envelope(429, "rejected", "rate_limited", True)
-    assert loads(await runtime.tools.book("slot-20261202-1400"))["code"] == "rate_limited"
+    assert loads(await runtime.tools.book(SLOT_1400))["code"] == "rate_limited"
     site.raw_response = None
     # Nothing executed: a new proposal is accepted.
-    other = loads(await runtime.tools.propose_booking("book", slot_id="slot-20261202-1500"))
+    other = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1500))
     assert other["status"] == "committed"
 
 
@@ -1330,11 +1319,9 @@ async def test_a_stale_proposal_response_never_replaces_a_newer_proposal(
     ):
         runtime = BookingRuntime(client, KeyLedger(), trusted, clock=lambda: site.now)
         verify(client, site)
-        first = asyncio.create_task(
-            runtime.tools.propose_booking("book", slot_id="slot-20261202-1400")
-        )
+        first = asyncio.create_task(runtime.tools.propose_booking("book", slot_id=SLOT_1400))
         await hold.entered.wait()
-        newer = loads(await runtime.tools.propose_booking("book", slot_id="slot-20261202-1500"))
+        newer = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1500))
         assert newer["status"] == "committed"
         hold.release()
         assert loads(await first)["status"] == "unknown"  # not published
@@ -1342,7 +1329,7 @@ async def test_a_stale_proposal_response_never_replaces_a_newer_proposal(
         view = runtime.confirmation.pending()
         assert view is not None
         assert await runtime.confirmation.record(view.ref, approved=True) == "confirmed"
-        assert loads(await runtime.tools.book("slot-20261202-1500"))["status"] == "committed"
+        assert loads(await runtime.tools.book(SLOT_1500))["status"] == "committed"
 
 
 # --- get_my_appointments --------------------------------------------------------------------
@@ -1356,7 +1343,7 @@ def test_appointments_data_projection_and_redaction() -> None:
             {
                 "appointment_id": "APMT-1",
                 "starts_at": "2026-12-09T14:30:00-05:00",
-                "service_code": "consultation",
+                "service_code": "sunrise-sound-bath",
                 "version": "2026-12-08 10:00:00.000000",
                 "customer_id": "CUST-SECRET",
                 "contact_id": "CONT-SECRET",
@@ -1372,7 +1359,7 @@ def test_appointments_data_projection_and_redaction() -> None:
             {
                 "appointment_id": "APMT-1",
                 "starts_at": "2026-12-09T14:30:00-05:00",
-                "service_code": "consultation",
+                "service_code": "sunrise-sound-bath",
                 "version": "2026-12-08 10:00:00.000000",
             }
         ],
@@ -1387,7 +1374,7 @@ def test_appointments_data_projection_and_redaction() -> None:
                     {
                         "appointment_id": "APMT-1",
                         "starts_at": "not-a-timestamp",
-                        "service_code": "consultation",
+                        "service_code": "sunrise-sound-bath",
                         "version": "v1",
                     }
                 ],
@@ -1400,7 +1387,7 @@ def test_appointments_data_projection_and_redaction() -> None:
         {
             "appointment_id": f"APMT-{i}",
             "starts_at": "2026-12-09T14:30:00-05:00",
-            "service_code": "consultation",
+            "service_code": "sunrise-sound-bath",
             "version": "v1",
         }
         for i in range(APPOINTMENT_LIST_LIMIT + 1)
@@ -1429,6 +1416,25 @@ async def test_get_my_appointments_invalid_date_not_sent(
     assert paths(site) == []
 
 
+async def test_get_my_appointments_lists_desk_made_appointment_with_null_service_code(
+    runtime: BookingRuntime, site: FakeSite, client: FrappeClient
+) -> None:
+    verify(client, site)
+    desk_slot = booking_slot(SLOT_DEC3_1100, "2026-12-03", 11)
+    site.slots[desk_slot.slot_id] = desk_slot
+    site.appointments["APP-DESK"] = FakeAppointment(
+        "APP-DESK", desk_slot.slot_id, CONTACT, OWN_VERSION, desk_made=True
+    )
+
+    result = loads(await runtime.tools.get_my_appointments())
+    assert result["status"] == "ok"
+    assert result.get("code") is None
+    by_id = {a["appointment_id"]: a for a in result["data"]["appointments"]}
+    assert by_id["APP-DESK"]["service_code"] is None
+    assert by_id["APP-DESK"]["version"] == OWN_VERSION
+    assert by_id[OWN_APPOINTMENT]["service_code"] == SERVICE
+
+
 async def test_get_my_appointments_own_open_future_date_filter_and_reschedule(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
@@ -1437,18 +1443,18 @@ async def test_get_my_appointments_own_open_future_date_filter_and_reschedule(
 
     verify(client, site)
     # Add a closed appointment and a past appointment for the same caller; both must be excluded.
-    past_slot = slot("slot-20261101-0900", "2026-11-01", 9)
+    past_slot = slot("slot-20261101-0900-sunrise-sound-bath", "2026-11-01", 9)
     site.slots[past_slot.slot_id] = past_slot
     site.appointments["APP-PAST"] = FakeAppointment(
         "APP-PAST", past_slot.slot_id, CONTACT, "2026-10-30 09:00:00.000000"
     )
-    closed_slot = slot("slot-20261203-1100", "2026-12-03", 11)
+    closed_slot = slot(SLOT_DEC3_1100, "2026-12-03", 11)
     site.slots[closed_slot.slot_id] = closed_slot
     site.appointments["APP-CLOSED"] = FakeAppointment(
         "APP-CLOSED", closed_slot.slot_id, CONTACT, "2026-11-30 09:00:00.000000", status="Closed"
     )
     # Another future open appointment earlier than OWN_APPOINTMENT to verify ascending order.
-    earlier_slot = slot("slot-20261202-0900", DAY, 9)
+    earlier_slot = slot(SLOT_0900, DAY, 9)
     site.appointments["APP-EARLIER"] = FakeAppointment(
         "APP-EARLIER", earlier_slot.slot_id, CONTACT, "2026-11-30 08:00:00.000000"
     )
@@ -1476,7 +1482,7 @@ async def test_get_my_appointments_own_open_future_date_filter_and_reschedule(
     proposed = loads(
         await runtime.tools.propose_booking(
             "reschedule",
-            slot_id="slot-20261202-1400",
+            slot_id=SLOT_1400,
             appointment_id=item["appointment_id"],
             expected_version=item["version"],
         )

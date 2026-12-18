@@ -67,6 +67,7 @@ export function createContainerLogReader({
   dockerBin = "docker",
   onError = () => {},
   commitWatcher = null, // call-log commit evidence: held per poll, accepted only when that poll's child exits 0
+  contextWatcher = null, // S1-5 seeded-context records: record(line) for every whole record, parsed in memory only
 }) {
   // Validate the name and the start value before any process exists (fail closed at creation).
   containerLogArgs({ container, since: startIso });
@@ -107,6 +108,7 @@ export function createContainerLogReader({
     const matchRecord = (rec) => {
       if (stopped || !rec) return;
       watcher.record(rec);
+      if (contextWatcher) contextWatcher.record(rec);
       if (commitWatcher && commitWatcher.matches(rec)) commitRecords.push(rec);
     };
     inFlight = new Promise((resolve) => {
@@ -147,7 +149,9 @@ export function createContainerLogReader({
         running = false;
         // Each stream's unterminated tail is its own final record, matched NOW, before the poll resolves: a stop in a tail
         // latches before any gate awaiting this read continues. Tails are matched even when the poll already settled (a
-        // timed-out or abandoned child), so a stop is never lost; their commit part is dropped with that poll.
+        // timed-out or abandoned child), so a stop record is never lost while its read is still being matched. Once a
+        // timed-out final read has set `stopped`, late tails are intentionally dropped (matchRecord returns early): the
+        // stop has already latched and acted, so nothing later is read. Their commit part is dropped with that poll.
         for (const rec of [...outRecords.end(), ...errRecords.end()]) matchRecord(rec);
         if (settled) return;
         // A child the harness abandoned at a read's own deadline (see settledRead) exits by our kill: not a failure.

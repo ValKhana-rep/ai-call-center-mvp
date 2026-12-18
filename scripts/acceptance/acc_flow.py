@@ -35,7 +35,7 @@ BOOK = API + "booking.book"
 PING = API + "ping"
 CREATE_TICKET = API + "ticket.create_ticket"
 
-SERVICE_CODE = "consultation"  # apps/ai_call_center/ai_call_center/booking.py
+SERVICE_CODE = "sunrise-sound-bath"  # S3-1 catalogue (service_catalogue.py)
 RESOURCE_ID = "agent-pool"
 DEFAULT_CONTACT = "jordan.lee@example.test"  # synthetic seed contact (docs/08 seed scenario)
 EVENT_SUBJECT_LIKE = "Appointment with %"  # Event subject ERPNext writes (main test_book03_3_tools)
@@ -336,9 +336,9 @@ def confirmation_consumed(
 
 
 def slot_start(slot_id: str) -> str | None:
-    """``slot-YYYYMMDD-HHMM`` -> the Event ``starts_on`` value, or ``None`` if not that shape."""
-    parts = slot_id.split("-")
-    if len(parts) != 3 or parts[0] != "slot":
+    """``slot-YYYYMMDD-HHMM[-<service>]`` -> the Event ``starts_on``, or ``None`` otherwise."""
+    parts = slot_id.split("-", 3)  # a service code after the time may itself contain hyphens
+    if len(parts) < 3 or parts[0] != "slot":
         return None
     try:
         start = datetime.datetime.strptime(parts[1] + parts[2], "%Y%m%d%H%M")

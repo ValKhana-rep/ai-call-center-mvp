@@ -25,6 +25,7 @@ on `main` via HANDOFF-01 (PR #37, `895d2b7`)
   `scenarios.yaml` (LiveKit Cloud simulations), `taskfile.yaml`, `AGENTS.md`/`CLAUDE.md`,
   `Dockerfile`/`.dockerignore` (no image build in this chunk), the ai-coustics noise-cancellation
   plugin, expressive mode, keyterm options and the avatar example.
+- `tests/fake_io.py`, `fake_realtime.py`, `fake_session.py`, `fake_stt.py`, `fake_tts.py`, `fake_vad.py` and `virtual_time.py` are vendored from the same tag with the same header and unmodified bodies (S1-4). `tests/room_fakes.py` is three upstream test doubles copied from `test_room_io.py` at that tag (Apache-2.0, same licence file).
 - `tests/fake_llm.py` is vendored unmodified (header added) from
   [livekit/agents](https://github.com/livekit/agents) `tests/fake_llm.py` at tag
   `livekit-agents@1.8.12` (`3e5156882414f4f5919437c1834a4261bdd9ce2a`), Apache-2.0 — licence and
@@ -51,6 +52,8 @@ on `main` via HANDOFF-01 (PR #37, `895d2b7`)
 | `src/receptionist/usage.py` | INF-01: the one secret-free usage line per call (duration, tokens by modality, latency, error classes) |
 | `tests/contract_fake.py` | In-process fake (`httpx2.MockTransport`) of the FND-02 methods that exist on main plus the agent's reading of the server contract that was **not on main when it was written**: ticket, booking, HANDOFF-01 grant, verification, profile and call-log rows (verification and profile have since merged with PR #20), and the session rows as read from SEC-02b, all with `X-AI-Session` binding |
 | `tests/fake_llm.py` | Vendored scripted LLM for text-mode tests |
+| `tests/fake_{io,realtime,session,stt,tts,vad}.py`, `tests/virtual_time.py` | Vendored upstream doubles and the virtual-time loop (S1-4), unmodified bodies |
+| `tests/room_fakes.py` | Upstream `_FakeRoom`, `_FakeWriter` and `_fake_remote` from `test_room_io.py` (S1-4) |
 
 ## Checks (own environment)
 
@@ -233,6 +236,7 @@ Evidence is the installed `livekit-agents` 1.8.12 / `livekit-plugins-google` 1.8
   (`realtime_api.py:334-336`), so user and agent text exist in the session's
   in-memory chat history only; the worker logs no transcript, tool argument or result, and the
   call log is built from structured evidence (`session_runtime.py`), never from transcripts. The
+  Call transcript (S1-8w): the guest and receptionist text of the in-memory history is stored only through `transcripts.store_transcript` (the contract name is `calls.store_transcript`), once, before `end_session`. The text is redacted first (the exact issued code in digit, separated and spoken forms, then e-mail, secret, token, booking, card and digit runs; `receptionist/transcript.py`), and it is never logged. A never-connected call sends nothing, and a session-expiry refusal is terminal. Limitations: (L-a) marker and staff-segment times use the processing-time clock, at most the serial-queue delay; (L-b) the server's `truncated` flag reflects only its own 256 KiB cap, not the worker's trimming; (L-c) speech the provider adds after its session's close snapshot is not in the transcript.
   model never sees a verification code, token or credential: codes and confirmations travel only
   on the caller RPC channel and the trusted-runtime client. As on the pipeline, if a caller
   *speaks* digits aloud the provider hears them; the instructions forbid asking for or repeating
@@ -440,11 +444,11 @@ the microphone. The agent appears as *Agent: … (listening)* once dispatched an
 - KB search: "What are your opening hours?" (answered from a published article; unpublished
   drafts are never used).
 - Ticket: "My last invoice looks wrong, please open a ticket." (`create_ticket`).
-- Verification: "I'd like to book a consultation; my email is <the synthetic contact's email on
+- Verification: "I'd like to book a Sunrise Sound Bath; my email is <the synthetic contact's email on
   the demo site>." The *Verification code* panel appears: press *Receive code on this device*
   (simulated delivery, `receptionist.verification.deliver`), type the code into the field and press
   *Submit code* (`receptionist.verification.submit` → `verified`). Never say the code aloud.
-- Booking: "Which consultation times are free on <a weekday>?" then "Please book the 10 o'clock."
+- Booking: "Which Sunrise Sound Bath times are free on <a weekday>?" then "Please book the 10 o'clock."
   The agent proposes it; the *Confirm the proposed booking* panel shows action, summary and expiry:
   press *Confirm* (`receptionist.confirmation.answer` → `confirmed`, then the agent books it) or
   *Decline* (nothing is booked). Saying "yes, book it" is never a confirmation.
@@ -633,3 +637,42 @@ automated browser or LiveKit test. A basic voice call is not proof of a handoff:
 talking to the AI, or a person merely present in the room, proves nothing. Only a committed
 `handoff.complete` after the live-audio condition above sets `transferred`. Nothing in this slice
 was run against LiveKit, a browser or a Frappe site.
+
+## Recovery session (S1-5)
+
+When the AI takes the call back after a staff segment, the supervisor starts a new model session
+seeded from the call so far. The seed is one fenced `user` item (never a system, developer or
+assistant item) made of: the preamble, the Wren chat block when one is set (empty until S1-3 sets
+it), and a `CALL_SO_FAR` block with the escalation goal, the escalation reason, the booking under
+discussion (not confirmed), the last eight turns and the staff segment length. The block is
+sanitised and redacted, and capped at 8 KB. Verification is read from the server
+(`session.verification_state`) before the seed is built; anything but `verified` clears the
+runtime's local verification. The caller hears a fixed line before the hold (`ai.say:transition`)
+and a recovery line on the way back (`ai.say:recovery`); both use the agent's `generate_reply`
+fallback because no pre-rendered line audio exists yet. The only log line for the seed is
+`recovery.seeded`, with the origin, the reason, the turn count, presence flags for the goal,
+booking and staff marker, the verification status and the seed length in bytes. No turn, goal,
+summary or seed text is logged.
+
+## Call wiring (S1-4b)
+
+The entrypoint (`receptionist_session`) binds the room to a claimed reservation first (`call_binder.bind`), then connects, then starts the first model session. The supervisor's effects are handled in `call_wiring.build_effects`:
+
+| Effect head | Handler |
+|---|---|
+| `ai.hold`, `ai.release_hold` | the conversation hold; the silence keep-alive runs on the realtime session while held (`Agent.realtime_llm_session.push_audio`), stopped on release, on session close and at shutdown |
+| `ai.say*` | the recovery line speaker (S1-5) |
+| `ai.interrupt_if_live` | interrupt the current model session |
+| `ledger.settle` | flush the metadata, emit one usage line, settle the reservation once |
+| `frappe.session_keepalive` | replay `call.requested` (same seq and data) |
+| `frappe.end_session`, `frappe.end_session_if_started` | flush the lifecycle events, then close the runtime |
+| `frappe.handoff_validate`, `lk.mint_staff_token`, `lk.mint_staff_rejoin_token` | no-op: `HandoffRuntime.present` validates and mints around `admit_staff` |
+
+Not registered, so the adapter audits `effect.unhandled` (follow-up S1-4c, needs each server method on main first): `frappe.call_log_start`/`end` (S1-7), `frappe.call_live_set`/`clear`, `frappe.mark_unanswered*`, `frappe.renotify`, `frappe.reset_after_recovery:*` (S1-9), and the `cap.*` route (S1-6).
+
+Stated limitations of this wiring (L-n):
+
+- **L-1** Settlement charges the full reserved amount: nothing prices the measured aggregate yet. The aggregate is logged once (`usage.aggregate`).
+- **L-2** (closed by S1-3a) `admission_kind` is the admission JWT's recorded `kind`, and the call limit is the lowest of its `max_call_s`, its reserved minutes and the global cap.
+- **L-3** `ticket.escalate` does not return `live_recipients` on this base; an unknown count is recorded as 1, matching the machine's guard.
+- **L-4** No transition row covers a model-session failure after `call.connected`: the job shuts down, as on main. Council question.

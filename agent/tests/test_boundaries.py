@@ -36,6 +36,10 @@ SERVER_TEXT_MARKER = "MARKER-server-error-text"
 CORRELATION_MARKER = "MARKER-correlation-id"
 
 
+SLOT_1400 = "slot-20261202-1400-sunrise-sound-bath"
+SLOT_0900 = "slot-20261202-0900-sunrise-sound-bath"
+
+
 def assert_no_marker(text: str) -> None:
     for marker in MARKERS:
         assert marker not in text
@@ -93,7 +97,7 @@ async def test_same_key_different_payload_is_an_idempotency_conflict(
 TOOL_ARGUMENTS = {
     "search_kb": ["query"],
     "create_ticket": ["category", "issue", "summary"],
-    "escalate": ["existing_ticket_id", "request_type", "summary"],
+    "escalate": ["category", "existing_ticket_id", "request_type", "summary"],
     # Booking (docs/12 §2): the confirmation token, the session and the customer are runtime- or
     # server-owned; `confirm_booking_choice` is not a model tool at all.
     "find_slots": ["local_date", "resource_id", "service_code"],
@@ -102,6 +106,10 @@ TOOL_ARGUMENTS = {
     "book": ["slot_id"],
     "reschedule": ["appointment_id", "expected_version", "new_slot_id"],
     "cancel": ["appointment_id", "expected_version", "reason"],
+    # Dining (S3-1): a table request, never an Appointment; no customer or ticket reference.
+    "request_table": ["local_date", "local_time", "notes", "outlet_code", "party_size"],
+    # Rooms (S3-1): a room-stay request, never an Appointment; no customer or ticket reference.
+    "request_room_stay": ["check_in", "guests", "nights", "notes", "room_code"],
     # Verification (docs/12 §1.5): only the caller's contact reference. The challenge ID, the code,
     # `read_verification_token`, `complete_verification` and the session methods are runtime-only.
     "verify_customer": ["contact_ref"],
@@ -217,7 +225,12 @@ async def test_model_cannot_set_reserved_ticket_fields_or_runtime_headers(
     assert sorted(json.dumps(r.params, sort_keys=True) for r in site.requests) == sorted(
         [
             json.dumps({"category": "faq", "issue": "i", "summary": "s"}, sort_keys=True),
-            json.dumps({"request_type": "callback", "summary": "s"}, sort_keys=True),
+            # escalate always sends its category; the model's default "ambiguous" is the value
+            # sent when the model supplies none (the reserved fields are still dropped).
+            json.dumps(
+                {"request_type": "callback", "summary": "s", "category": "ambiguous"},
+                sort_keys=True,
+            ),
         ]
     )
     for sent in site.requests:
@@ -375,9 +388,9 @@ async def test_markers_never_appear_in_logs_schemas_results_or_exceptions(
     runtime = BookingRuntime(client, KeyLedger(), trusted, clock=lambda: site.now)
     assert runtime.confirmation is not None
     booking_results: list[str] = [
-        await runtime.tools.find_slots("consultation", "2026-12-02"),
-        await runtime.tools.book("slot-20261202-1400"),
-        await runtime.tools.propose_booking("book", slot_id="slot-20261202-1400"),
+        await runtime.tools.find_slots("sunrise-sound-bath", "2026-12-02"),
+        await runtime.tools.book(SLOT_1400),
+        await runtime.tools.propose_booking("book", slot_id=SLOT_1400),
     ]
     view = runtime.confirmation.pending()
     assert view is not None
@@ -385,16 +398,16 @@ async def test_markers_never_appear_in_logs_schemas_results_or_exceptions(
     seen.append(await runtime.confirmation.record(view.ref, approved=True))
     seen.extend([repr(runtime.store), repr(runtime.confirmation.pending())])
     site.write_status = "unknown"
-    booking_results.append(await runtime.tools.book("slot-20261202-1400"))
+    booking_results.append(await runtime.tools.book(SLOT_1400))
     site.write_status = "committed"
-    booking_results.append(await runtime.tools.book("slot-20261202-1400"))
+    booking_results.append(await runtime.tools.book(SLOT_1400))
     # A new proposal waits for the open write: settle it first (the replay commits).
     site.finalize_operations()
-    booking_results.append(await runtime.tools.book("slot-20261202-1400"))
+    booking_results.append(await runtime.tools.book(SLOT_1400))
     booking_results.append(
         await runtime.tools.propose_booking(
             "reschedule",
-            slot_id="slot-20261202-0900",
+            slot_id=SLOT_0900,
             appointment_id=OWN_APPOINTMENT,
             expected_version=OWN_VERSION,
         )
@@ -403,9 +416,7 @@ async def test_markers_never_appear_in_logs_schemas_results_or_exceptions(
     assert view is not None
     seen.append(await runtime.confirmation.record(view.ref, approved=True))
     site.staff_edit(OWN_APPOINTMENT)
-    booking_results.append(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, "slot-20261202-0900", OWN_VERSION)
-    )
+    booking_results.append(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_0900, OWN_VERSION))
     # A broken server echoing the confirmation token or server text in odd places.
     for http_status, body in (
         (
@@ -452,15 +463,13 @@ async def test_markers_never_appear_in_logs_schemas_results_or_exceptions(
         ),
     ):
         site.raw_response = httpx2.Response(http_status, json={"message": body})
-        booking_results.append(await runtime.tools.find_slots("consultation", "2026-12-02"))
-        booking_results.append(
-            await runtime.tools.propose_booking("book", slot_id="slot-20261202-0900")
-        )
+        booking_results.append(await runtime.tools.find_slots("sunrise-sound-bath", "2026-12-02"))
+        booking_results.append(await runtime.tools.propose_booking("book", slot_id=SLOT_0900))
     site.raw_response = None
     view = runtime.confirmation.pending()
     if view is not None:
         seen.append(await runtime.confirmation.record(view.ref, approved=True))
-    booking_results.append(await runtime.tools.book("slot-20261202-0900"))
+    booking_results.append(await runtime.tools.book(SLOT_0900))
     for text in booking_results:
         assert SERVER_TEXT_MARKER not in text
         assert CORRELATION_MARKER not in text

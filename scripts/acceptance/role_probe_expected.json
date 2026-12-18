@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "source": "BUSINESS-ACCEPTANCE-PLAN 2026-12-18 section 3 and P-17; S3-4 role_matrix.json council_defaults",
+  "council_defaults": {"agent_reaches_crm": false},
+  "automatic_roles": ["All", "Guest", "Desk User"],
+  "d05_roles_exact": ["Agent"],
+  "d05_teams_exact": ["Front Desk"],
+  "guest_allowed_roles": [],
+  "routed_teams": ["Front Desk"],
+  "surfaces": {
+    "desk":     {"kind": "app", "route": "/app",       "apps_screen_route": "/app",       "gate_method": null, "route_200_means_allow": true},
+    "helpdesk": {"kind": "app", "route": "/helpdesk",  "apps_screen_route": "/helpdesk",  "gate_method": null, "route_200_means_allow": false},
+    "crm":      {"kind": "app", "route": "/crm",       "apps_screen_route": "/crm",       "gate_method": null, "route_200_means_allow": false},
+    "insights": {"kind": "app", "route": "/insights",  "apps_screen_route": "/insights",  "gate_method": null, "route_200_means_allow": false},
+    "flow":     {"kind": "app", "route": "/flow",      "apps_screen_route": "/flow",      "gate_method": null, "route_200_means_allow": false},
+    "help":     {"kind": "app", "route": "/help",      "apps_screen_route": null,         "gate_method": null, "route_200_means_allow": true},
+    "rpt_kpis":       {"kind": "report", "report": "AI Operations KPIs"},
+    "rpt_staffing":   {"kind": "report", "report": "AI Staffing Suggestion"},
+    "rpt_team_queue": {"kind": "report", "report": "AI Team Queue"}
+  },
+  "principals": {
+    "anonymous":     {"label": "Anonymous visitor", "login": false, "expect": {"desk": "refuse", "helpdesk": "refuse", "crm": "refuse", "insights": "refuse", "flow": "refuse", "help": "skip", "rpt_kpis": "refuse", "rpt_staffing": "refuse", "rpt_team_queue": "refuse"}},
+    "guest_a":       {"label": "Guest A (portal, HD Customer)", "login": true, "expect": {"desk": "refuse", "helpdesk": "skip", "crm": "refuse", "insights": "refuse", "flow": "refuse", "help": "allow", "rpt_kpis": "refuse", "rpt_staffing": "refuse", "rpt_team_queue": "refuse"}},
+    "guest_b":       {"label": "Guest B (portal, HD Customer)", "login": true, "expect": {"desk": "refuse", "helpdesk": "skip", "crm": "refuse", "insights": "refuse", "flow": "refuse", "help": "allow", "rpt_kpis": "refuse", "rpt_staffing": "refuse", "rpt_team_queue": "refuse"}},
+    "d05":           {"label": "D-05 Front Desk Agent", "login": true, "expect": {"desk": "allow", "helpdesk": "allow", "crm": "council:agent_reaches_crm", "insights": "refuse", "flow": "refuse", "help": "skip", "rpt_kpis": "refuse", "rpt_staffing": "refuse", "rpt_team_queue": "refuse"}},
+    "agent_other":   {"label": "Agent outside Front Desk", "login": true, "expect": {"desk": "allow", "helpdesk": "allow", "crm": "council:agent_reaches_crm", "insights": "refuse", "flow": "refuse", "help": "skip", "rpt_kpis": "refuse", "rpt_staffing": "refuse", "rpt_team_queue": "refuse"}},
+    "agent_manager": {"label": "Agent Manager", "login": true, "expect": {"desk": "allow", "helpdesk": "allow", "crm": "skip", "insights": "skip", "flow": "refuse", "help": "skip", "rpt_kpis": "skip", "rpt_staffing": "skip", "rpt_team_queue": "skip"}},
+    "supervisor":    {"label": "AI Team Supervisor", "login": true, "expect": {"desk": "allow", "helpdesk": "skip", "crm": "skip", "insights": "skip", "flow": "allow", "help": "skip", "rpt_kpis": "refuse", "rpt_staffing": "refuse", "rpt_team_queue": "allow"}},
+    "mis_mgr":       {"label": "AI Operations Manager (mis.mgr)", "login": true, "expect": {"desk": "allow", "helpdesk": "skip", "crm": "skip", "insights": "allow", "flow": "allow", "help": "skip", "rpt_kpis": "allow", "rpt_staffing": "allow", "rpt_team_queue": "refuse"}},
+    "sales":         {"label": "Sales User", "login": true, "expect": {"desk": "allow", "helpdesk": "skip", "crm": "allow", "insights": "skip", "flow": "skip", "help": "skip", "rpt_kpis": "refuse", "rpt_staffing": "refuse", "rpt_team_queue": "refuse"}},
+    "sysmgr":        {"label": "System Manager", "login": true, "expect": {"desk": "allow", "helpdesk": "allow", "crm": "allow", "insights": "allow", "flow": "skip", "help": "skip", "rpt_kpis": "allow", "rpt_staffing": "allow", "rpt_team_queue": "skip"}}
+  }
+}

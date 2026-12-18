@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
@@ -62,6 +62,9 @@ UNAVAILABLE = dump_tool_result(
 )
 
 
+SLOT_1400 = "slot-20261202-1400-sunrise-sound-bath"
+
+
 def view(state: str) -> str:
     status = "pending" if state == "pending_check" else "ok"
     return dump_tool_result(
@@ -77,12 +80,16 @@ async def verifying_call(
     *,
     ref: str = "room-synthetic-0001",
     client_transport: httpx2.AsyncBaseTransport | None = None,
+    on_code: Callable[[Secret], None] | None = None,
 ) -> AsyncIterator[tuple[Call, VerificationRuntime]]:
     seed_contacts(site)
     async with open_call(
         site, credential, trusted_credential, ref=ref, client_transport=client_transport
     ) as call:
-        yield call, VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
+        runtime = VerificationRuntime(
+            call.client, call.trusted, clock=lambda: site.now, on_code=on_code
+        )
+        yield call, runtime
 
 
 def entry_of(runtime: VerificationRuntime) -> VerificationEntry:
@@ -123,7 +130,7 @@ async def test_caller_verifies_and_the_rotated_credential_replaces_the_old_one(
         # Every later request uses the rotated credential; the old one is never sent again.
         seed_booking(site)
         booking = BookingRuntime(call.client, KeyLedger(), call.trusted, clock=lambda: site.now)
-        await booking.tools.propose_booking("book", slot_id="slot-20261202-1400")
+        await booking.tools.propose_booking("book", slot_id=SLOT_1400)
         await call.runtime.close()
     verify_request, read_request, complete_request = site.requests[1:4]
     assert verify_request.path == VERIFY and verify_request.headers["x-ai-session"] == original
@@ -421,14 +428,14 @@ async def test_verification_is_lost_when_the_session_ends(
             await call.runtime.close()
         else:
             site.now += timedelta(minutes=61)  # absolute session expiry (60 minutes)
-            first = json.loads(await booking.tools.find_slots("consultation", "2026-12-02"))
+            first = json.loads(await booking.tools.find_slots("sunrise-sound-bath", "2026-12-02"))
             assert first["code"] == "session_expired"
         assert call.client.session.ended and not call.client.session.is_verified(site.now)
         sent = len(site.requests)
         ended = CLIENT_CODES["session_ended"]
         for result in (
-            await booking.tools.propose_booking("book", slot_id="slot-20261202-1400"),
-            await booking.tools.book("slot-20261202-1400"),
+            await booking.tools.propose_booking("book", slot_id=SLOT_1400),
+            await booking.tools.book(SLOT_1400),
             await escalate(call.client, KeyLedger(), "callback", "Synthetic", "HD-00001"),
             await runtime.tools.verify_customer(CALLER_EMAIL),
             runtime.tools.check_verification(),
@@ -442,7 +449,7 @@ async def test_verification_is_lost_when_the_session_ends(
             BASE_URL, credential, session=SessionContext(Secret(token)), transport=site.transport()
         ) as stale:
             outcome = await stale.call(
-                "booking.propose_booking", {"action": "book", "slot_id": "slot-20261202-1400"}
+                "booking.propose_booking", {"action": "book", "slot_id": SLOT_1400}
             )
         assert (outcome.http_status, outcome.code) == (401, "session_expired")
     assert [r.path for r in site.requests].count(
@@ -460,13 +467,11 @@ async def test_verification_expiry_is_enforced_client_side_and_by_the_fake(
         site.now += timedelta(minutes=31)  # verification lasts 30 minutes; the session 60
         booking = BookingRuntime(call.client, KeyLedger(), call.trusted, clock=lambda: site.now)
         sent = len(site.requests)
-        result = json.loads(
-            await booking.tools.propose_booking("book", slot_id="slot-20261202-1400")
-        )
+        result = json.loads(await booking.tools.propose_booking("book", slot_id=SLOT_1400))
         assert result["code"] == "booking_verification_required"
         assert len(site.requests) == sent
         outcome = await call.client.call(
-            "booking.propose_booking", {"action": "book", "slot_id": "slot-20261202-1400"}
+            "booking.propose_booking", {"action": "book", "slot_id": SLOT_1400}
         )
         assert (outcome.http_status, outcome.code) == (403, "policy_refused")
 
@@ -710,3 +715,34 @@ async def test_a_session_expired_completion_ends_the_local_session_context(
         assert await entry_of(runtime).submit(code) == "session_ended"
         assert call.trusted.session.ended  # the headerless call could not end it by itself
         assert entry_of(runtime).pending() is None
+
+
+async def test_the_delivered_and_entered_codes_reach_on_code(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    seen: list[Secret] = []
+    async with verifying_call(site, credential, trusted_credential, on_code=seen.append) as (
+        _,
+        runtime,
+    ):
+        await runtime.tools.verify_customer(CALLER_EMAIL)
+        code = await deliver(runtime)
+        assert await entry_of(runtime).submit(code) == "verified"
+    assert [entry.reveal() for entry in seen] == [code, code]
+
+
+async def test_a_failing_on_code_hook_never_changes_the_result(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    def broken(code: Secret) -> None:
+        del code
+        raise RuntimeError("hook failed")
+
+    async with verifying_call(site, credential, trusted_credential, on_code=broken) as (
+        _,
+        runtime,
+    ):
+        await runtime.tools.verify_customer(CALLER_EMAIL)
+        code = await deliver(runtime)
+        assert await entry_of(runtime).submit(wrong(code)) == "rejected"
+        assert await entry_of(runtime).submit(code) == "verified"

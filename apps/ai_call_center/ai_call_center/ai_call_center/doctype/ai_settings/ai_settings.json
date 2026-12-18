@@ -18,6 +18,17 @@
   "challenge_failure_window_minutes",
   "challenge_lock_minutes",
   "confirmation_ttl_minutes",
+  "call_hold_section",
+  "call_invite_timeout_seconds",
+  "call_initial_hold_max_seconds",
+  "call_staff_hold_soft_seconds",
+  "call_staff_hold_hard_seconds",
+  "call_staff_grace_seconds",
+  "call_guest_grace_seconds",
+  "call_max_escalations",
+  "call_max_minutes",
+  "hold_capability_ttl_seconds",
+  "call_hold_recovery_enabled",
   "secrets_section",
   "pepper_secret"
  ],
@@ -108,6 +119,90 @@
    "fieldtype": "Int",
    "label": "Confirmation TTL Minutes",
    "non_negative": 1
+  },
+  {
+   "fieldname": "call_hold_section",
+   "fieldtype": "Section Break",
+   "label": "Call hold and recovery"
+  },
+  {
+   "default": "30",
+   "description": "Seconds an escalated call waits for a staff member before one re-notify (10-120).",
+   "fieldname": "call_invite_timeout_seconds",
+   "fieldtype": "Int",
+   "label": "Call Invite Timeout Seconds",
+   "non_negative": 1
+  },
+  {
+   "default": "120",
+   "description": "Seconds the guest waits on the initial hold before AI recovery. Must exceed the invite timeout (30-300).",
+   "fieldname": "call_initial_hold_max_seconds",
+   "fieldtype": "Int",
+   "label": "Call Initial Hold Max Seconds",
+   "non_negative": 1
+  },
+  {
+   "default": "180",
+   "description": "Seconds of staff hold before the staff warning. Must be below the hard limit (30-600).",
+   "fieldname": "call_staff_hold_soft_seconds",
+   "fieldtype": "Int",
+   "label": "Call Staff Hold Soft Seconds",
+   "non_negative": 1
+  },
+  {
+   "default": "300",
+   "description": "Seconds of staff hold before AI recovery. Must be below the maximum call length (60-900).",
+   "fieldname": "call_staff_hold_hard_seconds",
+   "fieldtype": "Int",
+   "label": "Call Staff Hold Hard Seconds",
+   "non_negative": 1
+  },
+  {
+   "default": "15",
+   "description": "Seconds allowed for a dropped staff connection to return (5-60).",
+   "fieldname": "call_staff_grace_seconds",
+   "fieldtype": "Int",
+   "label": "Call Staff Grace Seconds",
+   "non_negative": 1
+  },
+  {
+   "default": "20",
+   "description": "Seconds allowed for a dropped guest connection to return (5-60).",
+   "fieldname": "call_guest_grace_seconds",
+   "fieldtype": "Int",
+   "label": "Call Guest Grace Seconds",
+   "non_negative": 1
+  },
+  {
+   "default": "2",
+   "description": "Live escalation requests allowed per call (1-3).",
+   "fieldname": "call_max_escalations",
+   "fieldtype": "Int",
+   "label": "Call Max Escalations",
+   "non_negative": 1
+  },
+  {
+   "default": "15",
+   "description": "Maximum call length in minutes (5-30).",
+   "fieldname": "call_max_minutes",
+   "fieldtype": "Int",
+   "label": "Call Max Minutes",
+   "non_negative": 1
+  },
+  {
+   "default": "60",
+   "description": "Lifetime of a hold, resume or return-to-AI capability (15-120).",
+   "fieldname": "hold_capability_ttl_seconds",
+   "fieldtype": "Int",
+   "label": "Hold Capability TTL Seconds",
+   "non_negative": 1
+  },
+  {
+   "default": "0",
+   "description": "Rollback flag. Off keeps the call hold and recovery actions refused.",
+   "fieldname": "call_hold_recovery_enabled",
+   "fieldtype": "Check",
+   "label": "Call Hold Recovery Enabled"
   },
   {
    "fieldname": "secrets_section",

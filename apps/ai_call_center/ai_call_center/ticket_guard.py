@@ -49,6 +49,7 @@ from ai_call_center.ticket_setup import AI_TICKET_FIELDS
 TICKET = "HD Ticket"
 TICKET_FLAG = "ai_ticket_write"
 ASSIGN_FLAG = "ai_assignment_write"
+NOTICE_FLAG = "ai_callback_assignment_notice"
 STAFF_ROLES = frozenset({"System Manager"})  # plus Helpdesk agents (helpdesk.utils.is_agent)
 # Native endpoints that write a ToDo directly: an Assignment Rule never runs through them.
 DIRECT_WRITE_METHODS = frozenset(
@@ -90,6 +91,16 @@ def ai_ticket_write() -> Iterator[None]:
 def ai_assignment_write() -> Iterator[None]:
 	"""The ``ToDo`` write of ``ticket.assign_ticket`` (implies :func:`ai_ticket_write`)."""
 	with _flag(ASSIGN_FLAG), _flag(TICKET_FLAG):
+		yield
+
+
+@contextmanager
+def ai_callback_assignment_write() -> Iterator[None]:
+	"""The native Front Desk assignment of a callback (``api.ticket._assign_callback``): an assignment write whose
+	assignee notice stays in-app. Frappe queues the ``Assignment`` e-mail from the Notification Log ``after_insert``
+	and catches only ``OutgoingEmailError``; :func:`refuse_outbound_during_ai_write` raises exactly that inside this
+	scope, so no Email Queue row is written and the callback is not aborted."""
+	with _flag(NOTICE_FLAG), ai_assignment_write():
 		yield
 
 
@@ -335,5 +346,10 @@ def comment_permission_query_conditions(user: str | None = None, doctype: str | 
 def refuse_outbound_during_ai_write(doc: Any, method: str | None = None) -> None:
 	"""``Email Queue`` ``before_insert``: ``frappe.sendmail`` always inserts a queue row (muting only stops
 	sending, ``frappe/email/doctype/email_queue/email_queue.py:176-183``), so the row itself is refused."""
+	if _active(NOTICE_FLAG):
+		# The callback's assignee notice is an in-app row only. OutgoingEmailError is the error Frappe's Notification
+		# Log after_insert already handles as "failed to send" (booking_guard.refuse_outbound_for_ai uses it the same
+		# way), so no Email Queue row is written and the assignment completes.
+		raise frappe.OutgoingEmailError("Outbound e-mail is disabled for AI operations.")
 	if _active(TICKET_FLAG) or _active(ASSIGN_FLAG):
 		raise boundary.PolicyRefused("outbound_message_blocked")

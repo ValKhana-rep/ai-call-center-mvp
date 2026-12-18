@@ -165,7 +165,7 @@ class TestProposalReplayAfterDurationChange(BookingToolsTestCase):
 		frappe.db.commit()
 		frappe.clear_document_cache(SETTINGS, SETTINGS)
 
-	def test_a_replay_after_the_duration_changed_is_refused_and_issues_nothing(self) -> None:
+	def test_a_replay_after_the_grid_step_changed_is_served_unchanged(self) -> None:
 		original = cint(frappe.db.get_single_value(SETTINGS, "appointment_duration"))
 		self.addCleanup(self.set_duration, original)
 		session = self.verified_session()
@@ -173,15 +173,11 @@ class TestProposalReplayAfterDurationChange(BookingToolsTestCase):
 		body = {"action": "book", "slot_id": slot_id(start)}
 		key = unique("key")
 		self.assertEqual(self.call("propose_booking", session, body, key=key).status, 200)
-		before = self.confirmation_rows(session)
 		self.set_duration(original * 2)
 		replay = self.call("propose_booking", session, body, key=key)
-		self.assertRefused(replay, 403, "policy_refused", "proposal_not_recoverable")
-		after = self.confirmation_rows(session)
-		self.assertEqual([r.name for r in after], [r.name for r in before])
-		self.assertEqual([r.status for r in after], [r.status for r in before])
+		self.assertEqual(replay.status, 200, replay.body)  # S3-1: the grid step does not change the treatment end
 
-	def test_a_cancel_replay_is_served_unchanged_and_refused_after_the_duration_changed(self) -> None:
+	def test_a_cancel_replay_is_served_unchanged_after_the_grid_step_changed(self) -> None:
 		original = cint(frappe.db.get_single_value(SETTINGS, "appointment_duration"))
 		self.addCleanup(self.set_duration, original)
 		session = self.verified_session()
@@ -201,10 +197,6 @@ class TestProposalReplayAfterDurationChange(BookingToolsTestCase):
 		self.assertNotEqual(
 			again.message["data"]["confirmation_token"], first.message["data"]["confirmation_token"]
 		)
-		before = self.confirmation_rows(session)
 		self.set_duration(original * 2)
 		replay = self.call("propose_booking", session, body, key=key)
-		self.assertRefused(replay, 403, "policy_refused", "proposal_not_recoverable")
-		after = self.confirmation_rows(session)
-		self.assertEqual([r.name for r in after], [r.name for r in before])
-		self.assertEqual([r.status for r in after], [r.status for r in before])  # none revoked by the refusal
+		self.assertEqual(replay.status, 200, replay.body)  # S3-1: the grid step does not change the treatment end

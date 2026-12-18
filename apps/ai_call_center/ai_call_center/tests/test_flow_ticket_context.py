@@ -228,7 +228,7 @@ class _ContextCase(FrappeTestCase):
 				"party": ERP,
 				"status": "Open",
 				"scheduled_time": add_to_date(self.now, days=2, hours=1, seconds=30),
-				"ai_service_code": "consultation",
+				"ai_service_code": "sunrise-sound-bath",
 			}
 		)
 		site.appointments.append(
@@ -237,7 +237,7 @@ class _ContextCase(FrappeTestCase):
 				"party": ERP,
 				"status": "Open",
 				"scheduled_time": add_to_date(self.now, days=5),
-				"ai_service_code": "consultation",
+				"ai_service_code": "sunrise-sound-bath",
 			}
 		)
 		# CTX-09: an unrelated ERPNext Customer whose name equals the HD Customer name as text, with a sooner booking.
@@ -248,7 +248,7 @@ class _ContextCase(FrappeTestCase):
 				"party": CUSTOMER,
 				"status": "Open",
 				"scheduled_time": add_to_date(self.now, days=1),
-				"ai_service_code": "consultation",
+				"ai_service_code": "sunrise-sound-bath",
 			}
 		)
 
@@ -297,14 +297,14 @@ class TestTicketContextRead(_ContextCase):
 		self.assertEqual(
 			starts, add_to_date(self.now, days=2, hours=1, seconds=30).strftime("%Y-%m-%dT%H:%M") + starts[-6:]
 		)
-		self.assertEqual(data["next_appointment"]["service_code"], "consultation")
+		self.assertEqual(data["next_appointment"]["service_code"], "sunrise-sound-bath")
 		self.assertNotIn("appointment_id", str(data))
 
 	def test_next_appointment_carries_only_the_starts_at_and_the_service_code(self) -> None:
 		# FA-17: no id, version, party or presence flag in the booking part.
 		appointment = self._read()["next_appointment"]
 		self.assertEqual(set(appointment), set(flow_context.NEXT_APPOINTMENT_KEYS))
-		self.assertEqual(appointment["service_code"], booking.SERVICE_CODE)
+		self.assertEqual(appointment["service_code"], "sunrise-sound-bath")
 
 	def test_only_the_anchor_is_read_from_hd_ticket(self) -> None:
 		# CTX-11 / R34-1: after the scope check, one HD Ticket read by name, and no HD Ticket query by customer.
@@ -391,7 +391,7 @@ class TestTicketContextRead(_ContextCase):
 		self.assertEqual(self.site.reads_of(booking.APPOINTMENT), [])
 
 	def test_other_service_code_is_returned_as_null(self) -> None:
-		# CTX-10: only booking.SERVICE_CODE is returned.
+		# CTX-10: an uncatalogued service code is returned as null.
 		self.site.appointments[0]["ai_service_code"] = "followup"
 		data = self._read()
 		self.assertEqual(data["next_appointment"]["service_code"], None)
@@ -412,11 +412,14 @@ class TestTicketContextRead(_ContextCase):
 				"party": ERP,
 				"status": "Open",
 				"scheduled_time": add_to_date(self.now, days=-1),
-				"ai_service_code": "consultation",
+				"ai_service_code": "sunrise-sound-bath",
 			}
 		)
 		starts = self._read()["next_appointment"]["starts_at"]
-		self.assertTrue(starts.startswith(add_to_date(self.now, days=2).strftime("%Y-%m-%d")))
+		# The seeded future booking (now + 2 days 1 h), not the past one; compared to the minute so a run
+		# late in the day does not roll the date over (the fixture adds an hour).
+		expected = add_to_date(self.now, days=2, hours=1, seconds=30).strftime("%Y-%m-%dT%H:%M")
+		self.assertEqual(starts, expected + starts[-6:])
 
 	def test_canaries_never_reach_the_result_the_audit_or_an_unrelated_read(self) -> None:
 		# CTX-07 / EGR-05 (context rows) / FA-16: planted names, contacts and addresses stay out of the output and the audit.

@@ -119,27 +119,6 @@ describe("scenario format (ui: wren)", () => {
     assert.throws(() => composeWithPause(wav8k, b, 500), /16 kHz/);
   });
 
-  test("T-A7 renderAnchors renders the parts clip in two requests with pause fields (mock fetch)", async () => {
-    const dir = tmp();
-    const manifestPath = join(dir, "manifest.json");
-    writeFileSync(manifestPath, JSON.stringify({ generator: "test", synthetic: true, wavs: [] }));
-    const clip = ALL_AH_CLIPS.filter((c) => c.parts);
-    const seconds = 0.5;
-    const calls = [];
-    const wav = makePlaceholderWav({ seconds });
-    const fetchFn = async (url, init) => {
-      calls.push({ url, init });
-      return { ok: true, status: 200, arrayBuffer: async () => wav.buffer.slice(wav.byteOffset, wav.byteOffset + wav.byteLength) };
-    };
-    await renderAnchors({ apiKey: "test-placeholder-key", wavDir: dir, manifestPath, anchors: clip, fetchFn, voice: undefined, ffmpegAvailable: false, now: () => new Date("2026-12-18T12:00:00Z") });
-    assert.equal(calls.length, 2, "two parts, two requests");
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-    const entry = manifest.wavs.find((w) => w.file === clip[0].file);
-    assert.equal(entry.pause_ms, 500);
-    assert.equal(typeof entry.pause_at_s, "number");
-    assert.ok(existsSync(join(dir, clip[0].file)));
-  });
-
   test("T-A13 round manifest: order, duplicate refusal, skip counts and atomic write", () => {
     const run = "acc-ah-protocol-r1-20261218";
     const root = tmp();

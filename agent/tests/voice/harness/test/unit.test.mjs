@@ -9,6 +9,7 @@ import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { parseDotenv, loadNamedKeys } from "../lib/env.mjs";
 import { makeRedactor } from "../lib/redact.mjs";
+import { AH_CAMPAIGN } from "../lib/campaigns.mjs";
 import { parseAgentState, parseRpcResult } from "../lib/state.mjs";
 import { reserveCall, CallCapReached, readCounter, resolveLedgerPath, LEDGER_ENV, CAMPAIGN_ID, DEFAULT_CALL_CAP, upgradeCap } from "../lib/counter.mjs";
 import { debugRefusal } from "../lib/guard.mjs";
@@ -1670,6 +1671,7 @@ test("worker call log watcher: tails synthetic log for committed calls.log_call 
   let stopped = null;
   const stopWatcher = createStopWatcher((r) => { stopped = r; });
   const callLogWatcher = createCallLogWatcher();
+  callLogWatcher.bindRoom("r1"); // S2-7 Sol r12 finding 3: the commit must name the bound room
   const tail = createLogTail(log, createMultiWatcher(stopWatcher, callLogWatcher), { intervalMs: 60000 });
   try {
     // No committed line appended yet -> times out false.
@@ -1679,7 +1681,7 @@ test("worker call log watcher: tails synthetic log for committed calls.log_call 
 
     // Append a committed line asynchronously, as the worker does ~20 s after disconnect.
     setTimeout(() => {
-      appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.log_call", "status": "committed", "session": "s1"}\n');
+      appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.log_call", "status": "committed", "session": "s1", "room": "r1"}\n');
     }, 15);
     const seen = await waitForCallLog(tail, callLogWatcher, { timeoutMs: 1000, pollMs: 5 });
     assert.equal(seen, true);
@@ -1886,6 +1888,7 @@ test("waitForCallLog exits early when shouldStop becomes true", async () => {
   let stopped = null;
   const stopWatcher = createStopWatcher((r) => { stopped = r; });
   const callLogWatcher = createCallLogWatcher();
+  callLogWatcher.bindRoom("r1"); // S2-7 Sol r12 finding 3: the commit must name the bound room
   const tail = createLogTail(log, createMultiWatcher(stopWatcher, callLogWatcher), { intervalMs: 60000 });
   try {
     appendFileSync(log, "RESOURCE_EXHAUSTED\n");
@@ -1924,7 +1927,7 @@ test("run-call wiring (finding 1): the reserved interval is the scenario cap plu
   assert.match(src, /if \(browserClosed && hardTimer\) clearTimeout\(hardTimer\);/);
   // The settlement uses the real elapsed time: no clamp to the reservation.
   assert.doesNotMatch(src, /Math\.min\(\(Date\.now\(\) - reservedAtMs\)/);
-  assert.match(src, /minutes: \(Date\.now\(\) - reservedAtMs\) \/ 60000 \}/);
+  assert.match(src, /minutes: elapsedMin, measuredUsd: measuredUsdNow, partialUsd: partialUsdNow, spendStop, evidence: evidenceSummary \}/);
   // Shutdown is not cut short: the hard timer is cleared only after the browser closes, on every path.
   const finallyAt = src.indexOf("} finally {");
   const closeAt = src.indexOf("shutdown.run()", finallyAt);
@@ -1934,7 +1937,7 @@ test("run-call wiring (finding 1): the reserved interval is the scenario cap plu
   // Disarm only after a confirmed shutdown: a failed close leaves the hard timer armed.
   assert.match(src, /if \(browserClosed && hardTimer\) clearTimeout\(hardTimer\);/);
   // The reservation carries the margin, and a HALTED settlement is a ledger failure for the verdict.
-  assert.match(src, /halt === HALTED/);
+  assert.match(src, /if \(fin\.halt\) verdict\.failures\.push/);
 });
 
 test("run-call wiring (finding 5): no raw worker output file, no ledger path in the AH reservation event", () => {
@@ -2174,7 +2177,40 @@ test("file URL with an apostrophe and a space is masked whole in double quotes, 
 // Round 8, item 2 (wiring): docker mode keeps stop lines immediate and commit evidence buffered per poll.
 test("run-call wiring: docker mode passes commit evidence as a separate buffered watcher", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
-  assert.match(src, /watcher: stopLineWatcher,\s*commitWatcher: callLogWatcher,/);
+  assert.match(src, /watcher: stopLineWatcher,\s*commitWatcher: dockerCommitWatcher,/);
+  assert.match(src, /dockerCommitWatcher = args\.offline \? null : \{[\s\S]*?callLogWatcher\.matches\(line\) \|\| callUsageWatcher\.matches\(line\)/);
+});
+
+// S2-7 Sol r12 spec 4.3 and 4.2: the harness-side spend stop, the budget-line deadline and the exit-4 path are wired as the spec states.
+test("run-call wiring (spend): endCallSpend records spend:<reason>, runs the shared shutdown and deletes the room (bounded 10 s)", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  const body = src.match(/const endCallSpend = \(reason\) => \{[\s\S]*?\n  \};/);
+  assert.ok(body, "endCallSpend is defined");
+  assert.match(body[0], /aborted = `spend:\$\{reason\}`/);
+  assert.match(body[0], /shutdown\.run\(\)/);
+  assert.match(body[0], /deleteSpendRoom\(\)/);
+  assert.match(src, /function deleteSpendRoom\(\) \{[\s\S]*?deleteRoom\(\{ room: spendRoom,[\s\S]*?timeoutMs: 10000 \}\)/, "the shared helper deletes the room, bounded 10 s");
+  // Opus r1 polish: the deadline and the hard close delete the room too.
+  assert.match(src, /aborted = "deadline"; deleteSpendRoom\(\)/);
+  assert.match(src, /log\.event\("hard_close"[\s\S]*?deleteSpendRoom\(\)/);
+  assert.match(body[0], /if \(spendEnded\) return;/, "a second spend end is a no-op");
+});
+
+test("run-call wiring (spend): the budget line must arrive within AH_SPEND.budgetLineSeconds, else the call ends budget-unverified", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /Date\.now\(\) \+ AH_SPEND\.budgetLineSeconds \* 1000/);
+  assert.match(src, /if \(!callUsageWatcher\.evidence\.budget && !aborted\) endCallSpend\("budget-unverified"\);/);
+});
+
+test("run-call wiring (spend): a provider stop writes the halt marker before any other side effect, and a failed write exits 4", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  const onStop = src.match(/const onStop = \(rule\) => \{[\s\S]*?aborted = `stop-rule:\$\{rule\}`;/);
+  assert.ok(onStop, "onStop is defined");
+  const marker = onStop[0].indexOf("writeHaltMarker(ledgerPath");
+  const abort = onStop[0].indexOf("aborted = ");
+  assert.ok(marker > 0 && abort > marker, "the marker is written before aborted is set");
+  assert.match(src, /if \(!persisted\) haltMarkerFailed = true;/);
+  assert.match(src, /if \(haltMarkerFailed\) ledgerFailure = \{ ledgerMessage: "provider stop NOT persisted to the halt marker; do not run again until the ledger is checked"/);
 });
 
 // Round 9, item 3: a single-quoted file URL is masked to the end of the line (over-masking). Its apostrophes do not matter.
@@ -2194,4 +2230,20 @@ test("run-call wiring: the reservation and dispatch gates both receive the stop 
   // Legacy dispatch and gateBeforeMint, plus the ui: wren connect (S2-8): three gates, each with the stop predicate.
   assert.equal((src.match(/stopped: stopObserved,/g) || []).length, 3);
   assert.match(src, /const stopObserved = \(\) => Boolean\(stopRule \|\| aborted\);/);
+});
+
+test("Opus r3 halts 2: --show-halts lists the marker and every sidecar with its reason, and an unparseable sidecar as unreadable", () => {
+  const dir = tmp();
+  const ledger = join(dir, "call-counter.json");
+  writeFileSync(ledger, JSON.stringify({ campaign: AH_CAMPAIGN.id, cap: AH_CAMPAIGN.hardCalls, calls: 0, history: [], minutes_used: 0, est_cost_usd: 0 }, null, 2) + "\n");
+  writeFileSync(`${ledger}.halt`, JSON.stringify({ reason: "provider-stop", rule: "quota" }) + "\n");
+  writeFileSync(`${ledger}.halt.extra-1111`, JSON.stringify({ reason: "ceiling-breach" }) + "\n");
+  writeFileSync(`${ledger}.halt.extra-2222`, "{not json");
+  const out = runNode(["run-call.mjs", "--show-halts"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, new RegExp(`halt file: ${ledger.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.halt reason provider-stop rule quota`));
+  assert.match(out.stdout, /halt file: .*\.halt\.extra-1111 reason ceiling-breach/);
+  assert.match(out.stdout, /halt file: .*\.halt\.extra-2222 unreadable/);
+  assert.match(out.stdout, /halt files present: 3/);
+  assert.match(out.stdout, /current halt: none/);
 });

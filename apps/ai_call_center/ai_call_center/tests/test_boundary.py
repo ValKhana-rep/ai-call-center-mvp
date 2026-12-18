@@ -31,10 +31,13 @@ from ai_call_center.api import (  # operations: registers get_operation
 )
 from ai_call_center.api import booking as booking_api  # registers the BOOK-03 methods
 from ai_call_center.api import calls as calls_api  # registers the CALL-01 method
+from ai_call_center.api import call_notify as call_notify_api  # registers the S1-9 notification methods
+from ai_call_center.api import call_panel as call_panel_api  # registers the W8c and S1-9 methods
 from ai_call_center.api import customer as customer_api  # registers the SEC-02f methods
 from ai_call_center.api import handoff as handoff_api  # registers the HANDOFF-01 methods
 from ai_call_center.api import management as management_api  # registers the NOD-02c methods
 from ai_call_center.api import session as session_api  # imported: registers the SEC-02b methods
+from ai_call_center.api import ticket_ref as ticket_ref_api  # registers the S3-9b find_my_ticket method
 from ai_call_center.api import verification as verification_api  # registers the SEC-02e methods
 from ai_call_center.boundary import AI_RECEPTIONIST
 from ai_call_center.reexports import REEXPORTS
@@ -439,6 +442,16 @@ class TestRouteAliases(BoundaryTestCase):
 			self.assertError(http("GET", path, headers=corr), 401, "unauthenticated")
 			self.assertOneDenialRow(corr["X-Correlation-ID"], actor="Guest")
 
+	def test_call_log_methods_resolve_under_their_calls_contract_names_only(self) -> None:
+		"""S1-7 (call-logs.md §3-§4): the two call-log methods are the registered covered methods of
+		``ai_call_center.api.calls``; the module they were first written in serves no dispatch name."""
+		for name in ("start_call_log", "end_call_log"):
+			method = frappe.get_attr(f"ai_call_center.api.calls.{name}")
+			self.assertIn(method, boundary.REGISTRY)
+			self.assertEqual(boundary.REGISTRY[method].name, f"ai_call_center.api.calls.{name}")
+			with self.assertRaises(AttributeError):
+				frappe.get_attr(f"ai_call_center.api.call_logs.{name}")
+
 	def test_unauthorized_route_never_runs_a_covered_body(self) -> None:
 		"""Fail closed for routes the boundary did not authorize (MCP tool calls, server scripts, ...)."""
 		frappe.set_user("Administrator")
@@ -575,6 +588,7 @@ class TestRouteAliases(BoundaryTestCase):
 		self.assertTrue(automation.delivery_callback)
 		# NOD-02b: management_read is imported at module level (ticket_detail is a covered method).
 		self.assertEqual(management_read.ticket_detail.__module__, "ai_call_center.api.management_read")
+		self.assertIn(call_panel_api.issue_capability, boundary.REGISTRY)  # W8c (S1-6)
 		self.assertEqual({spec.name for spec in boundary.REGISTRY.values()}, boundary.PUBLISHED_METHODS)
 		self.assertEqual(boundary.PUBLISHED_METHODS, set(PUBLISHED_METHODS))
 
@@ -700,16 +714,57 @@ class TestRouteAliases(BoundaryTestCase):
 					"kind": "ticket.assign_ticket",
 					"events": ("ticket.assigned",),
 				},
+				"ai_call_center.api.transcripts.store_transcript": {
+					"keyed": True,
+					"kind": "transcripts.store",
+					"events": (),
+				},
 				"ai_call_center.api.calls.log_call": {"keyed": True, "kind": "calls.log_call", "events": ()},
+				"ai_call_center.api.calls.start_call_log": {
+					"keyed": True,
+					"kind": "calls.start_call_log",
+					"events": (),
+				},
+				"ai_call_center.api.calls.end_call_log": {
+					"keyed": True,
+					"kind": "calls.end_call_log",
+					"events": (),
+				},
+				"ai_call_center.api.calls.record_call_event": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.handoff.request_grant": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.handoff.release": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.handoff.list_pending": {"keyed": False, "kind": None, "events": ()},
+				"ai_call_center.api.session.verification_state": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.handoff.validate": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.handoff.complete": {
 					"keyed": True,
 					"kind": "handoff.complete",
 					"events": (),
 				},
+				"ai_call_center.api.call_panel.issue_capability": {"keyed": False, "kind": None, "events": ()},  # W8c
+				"ai_call_center.api.call_panel.join_view": {"keyed": False, "kind": None, "events": ()},
+				"ai_call_center.api.call_panel.join_config": {"keyed": False, "kind": None, "events": ()},
+				"ai_call_center.api.call_notify.renotify": {
+					"keyed": True,
+					"kind": "call_notify.renotify",
+					"events": (),
+				},
+				"ai_call_center.api.call_notify.mark_unanswered": {
+					"keyed": True,
+					"kind": "call_notify.unanswered",
+					"events": (),
+				},
+				"ai_call_center.api.calls.set_call_live": {
+					"keyed": True,
+					"kind": "calls.set_call_live",
+					"events": (),
+				},
+				"ai_call_center.api.handoff.reset_after_recovery": {
+					"keyed": True,
+					"kind": "handoff.reset",
+					"events": (),
+				},
+				"ai_call_center.api.ticket_ref.find_my_ticket": {"keyed": False, "kind": None, "events": ()},
 			},
 		)
 		self.assertIn(session_api.start_session, boundary.REGISTRY)  # SEC-02b module registered
@@ -718,6 +773,7 @@ class TestRouteAliases(BoundaryTestCase):
 		self.assertIn(booking_api.book, boundary.REGISTRY)  # BOOK-03
 		self.assertIn(calls_api.log_call, boundary.REGISTRY)  # CALL-01
 		self.assertIn(handoff_api.complete, boundary.REGISTRY)  # HANDOFF-01
+		self.assertIn(ticket_ref_api.find_my_ticket, boundary.REGISTRY)  # S3-9b
 		covered = {spec.name: spec for spec in boundary.REGISTRY.values()}
 		self.assertEqual(
 			{n: s.keyed for n, s in covered.items()}, {n: m["keyed"] for n, m in PUBLISHED_METHODS.items()}

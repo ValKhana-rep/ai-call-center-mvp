@@ -97,12 +97,23 @@ class GuardTestCase(BoundaryTestCase):
 
 
 class TestSetup(GuardTestCase):
+	def test_ticket_types_exist_have_no_priority_and_a_rerun_changes_nothing(self) -> None:
+		ticket_types = ("Booking", "Complaint", "Privacy", "Safety")
+		for ticket_type in ticket_types:
+			self.assertTrue(frappe.db.exists("HD Ticket Type", ticket_type), ticket_type)
+			self.assertFalse(frappe.db.get_value("HD Ticket Type", ticket_type, "priority"), ticket_type)
+		before = frappe.get_all("HD Ticket Type", fields=["name", "modified"], order_by="name")
+		ticket_setup.ensure_ticket_types()
+		after = frappe.get_all("HD Ticket Type", fields=["name", "modified"], order_by="name")
+		self.assertEqual(after, before)
+
 	def test_custom_fields_teams_and_hooks(self) -> None:
 		meta = frappe.get_meta("HD Ticket")
 		for fieldname in ticket_setup.AI_TICKET_FIELDS:
 			field = meta.get_field(fieldname)
 			self.assertIsNotNone(field, fieldname)
-			self.assertEqual((field.fieldtype, field.read_only, field.no_copy), ("Data", 1, 1))
+			# S1-9 adds Check and Datetime protected fields as well: protected means read-only and never copied.
+			self.assertEqual((field.read_only, field.no_copy), (1, 1))
 		for team in ticket_rules.TEAMS:
 			self.assertTrue(frappe.db.exists("HD Team", team), team)
 		# BOOK-03 registers its AI-blind guard on ToDo as well, so the hook lists hold more than the ticket
@@ -157,6 +168,8 @@ class TestSetup(GuardTestCase):
 				# FLOW-PARITY T16 (deny-only): a pilot agent's session and run are readable by their owner alone.
 				"Flow Session": ["ai_call_center.flow_guard.pilot_session_has_permission"],
 				"Flow Run": ["ai_call_center.flow_guard.pilot_session_has_permission"],
+				# S1-8 (W9, owner ruling T2): deny first; read through the form only.
+				"AI Call Transcript": ["ai_call_center.api.transcripts.transcript_has_permission"],
 			},
 		)
 		self.assertEqual(
@@ -180,6 +193,7 @@ class TestSetup(GuardTestCase):
 				# FLOW-PARITY T16 (deny-only, ANDed with Frappe's own conditions).
 				"Flow Session": ["ai_call_center.flow_guard.pilot_session_query_conditions"],
 				"Flow Run": ["ai_call_center.flow_guard.pilot_session_query_conditions"],
+				"AI Call Transcript": ["ai_call_center.api.transcripts.transcript_query_conditions"],
 			},
 		)
 		doc_events = frappe.get_hooks("doc_events", app_name="ai_call_center")

@@ -98,18 +98,21 @@ def text(min_len: int, max_len: int, *, required: bool = True) -> FakeField:
 
 def slot_id_field(*, required: bool = True) -> FakeField:
     def parse(value: Any) -> str:
-        if not isinstance(value, str) or not re.fullmatch(r"slot-\d{8}-\d{4}", value):
+        # S3-1 grammar: slot-YYYYMMDD-HHMM-<service_code>; the old grammar (no code) is refused.
+        if not isinstance(value, str) or not re.fullmatch(r"slot-\d{8}-\d{4}-[a-z0-9-]+", value):
             raise Refusal("invalid_request")
         try:
-            datetime.strptime(value, "slot-%Y%m%d-%H%M")
+            datetime.strptime(value[:18], "slot-%Y%m%d-%H%M")  # "slot-" + 8 + "-" + 4 characters
         except ValueError:
             raise Refusal("invalid_request") from None
+        if value[19:] not in SERVICE_CODES:
+            raise Refusal("invalid_request")  # service_code_unknown
         return value
 
     return FakeField(parse, required=required)
 
 
-def choice(*values: str, strip: bool = False) -> FakeField:
+def choice(*values: str, strip: bool = False, required: bool = True) -> FakeField:
     def parse(value: Any) -> str:
         # kb-tkt-2 `api/ticket.py` `choice` strips before matching (`strip=True`).
         if strip and isinstance(value, str):
@@ -118,7 +121,7 @@ def choice(*values: str, strip: bool = False) -> FakeField:
             raise Refusal("invalid_request")
         return str(value)
 
-    return FakeField(parse, required=True)
+    return FakeField(parse, required=required)
 
 
 def integer(low: int, high: int, default: int) -> FakeField:
@@ -375,16 +378,17 @@ def _journal_probe(call: Call) -> Result:
 # --- tickets (docs/12 §2 `ticket.create_ticket` / `ticket.escalate`, OC-23) ----------------------
 
 # kb-tkt-2 `ticket_rules.py` CATEGORIES and CATEGORY_DEFAULTS (tier 3: category -> team, priority).
-# The keyword tiers (critical / sensitive / repeat terms) are not modelled. The caller never chooses
-# priority or team.
+# Every decision routes to Front Desk (expected-records.md section 1, C1).
+# The keyword tiers (critical / sensitive / repeat terms) are not modelled.
+# The caller never chooses priority or team.
 TICKET_CATEGORIES = ("faq", "booking", "billing_complaint", "ambiguous", "sensitive")
 ESCALATION = "escalation"  # internal category of a new `ticket.escalate` ticket
 CATEGORY_DEFAULTS = {
     "faq": ("Front Desk", "Low"),
     "booking": ("Front Desk", "Medium"),
-    "billing_complaint": ("Billing", "Medium"),
+    "billing_complaint": ("Front Desk", "Medium"),
     "ambiguous": ("Front Desk", "Medium"),
-    "sensitive": ("Privacy Review", "High"),
+    "sensitive": ("Front Desk", "High"),
     ESCALATION: ("Front Desk", "High"),
 }
 PRIORITIES = ("Low", "Medium", "High", "Urgent")
@@ -426,11 +430,73 @@ def _new_ticket(
     return ticket
 
 
+# --- request block (S3-1, `api/ticket.py` `request`; expected-records.md §2):
+# `ticket.create_ticket` with a `request` object, category `booking` only. The server's outlet hours
+# and today-or-later checks are not modelled here; the shape, catalogue codes and ranges are.
+OUTLET_CODES = ("sorrel-and-sea-moss", "the-cascade", "firefly-beach-kitchen")
+ROOM_CAPACITY = {
+    "driftwood-studio": 1,
+    "sea-grape-suite": 2,
+    "mango-walk-villa": 5,
+    "blue-mahoe-house": 8,
+}
+ROOM_CODES = tuple(ROOM_CAPACITY)
+DINING_MAX_PARTY_SIZE = 12
+ROOM_MAX_NIGHTS = 30
+OFFSET_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})")
+DINING_KEYS = frozenset({"kind", "outlet", "time", "party_size"})
+ROOM_STAY_KEYS = frozenset({"kind", "room_type", "check_in", "nights", "guests"})
+
+
+def _whole(value: Any, low: int, high: int) -> int:
+    if type(value) is not int or not low <= value <= high:  # bool is refused too
+        raise Refusal("invalid_request")
+    return value
+
+
+def _request_block(value: Any) -> tuple[str, tuple[str, ...]]:
+    """The fixed subject and the ``Label: value`` lines the server writes for a request."""
+    if not isinstance(value, dict):
+        raise Refusal("invalid_request")
+    if value.get("kind") == "dining" and set(value) == DINING_KEYS:
+        stamp = value["time"]
+        if value["outlet"] not in OUTLET_CODES or not isinstance(stamp, str):
+            raise Refusal("invalid_request")
+        if not OFFSET_TIME_RE.fullmatch(stamp):
+            raise Refusal("invalid_request")  # RFC3339 with an offset is required
+        party = _whole(value["party_size"], 1, DINING_MAX_PARTY_SIZE)
+        lines = (f"Outlet: {value['outlet']}", f"Time: {stamp}", f"Party size: {party}")
+        return "Dining request", lines
+    if value.get("kind") == "room_stay" and set(value) == ROOM_STAY_KEYS:
+        room = value["room_type"]
+        if room not in ROOM_CODES:
+            raise Refusal("invalid_request")
+        check_in = local_date().parse(value["check_in"])
+        nights = _whole(value["nights"], 1, ROOM_MAX_NIGHTS)
+        guests = _whole(value["guests"], 1, ROOM_CAPACITY[room])
+        return "Room stay request", (
+            f"Room type: {room}",
+            f"Check-in: {check_in:%Y-%m-%d}",
+            f"Nights: {nights}",
+            f"Guests: {guests}",
+        )
+    raise Refusal("invalid_request")
+
+
+def _request_field() -> FakeField:
+    return FakeField(_request_block, required=False)
+
+
 def _create_ticket(call: Call) -> Result:
     state = _session(call)
-    ticket = _new_ticket(
-        call, state, call.fields["category"], call.fields["issue"], call.fields["summary"]
-    )
+    request = call.fields.get("request")
+    category, issue, summary = call.fields["category"], call.fields["issue"], call.fields["summary"]
+    if request is not None:
+        if category != "booking":
+            raise Refusal("invalid_request")  # a request block is booking-category only
+        summary, block = request
+        issue = "\n".join((*block, issue))  # the block leads the description
+    ticket = _new_ticket(call, state, category, issue, summary)
     data: dict[str, Any] = {
         "ticket_id": ticket.ticket_id,
         "status": ticket.status,
@@ -507,7 +573,18 @@ def _escalate(call: Call) -> Result:
 TIMEZONE = "America/Jamaica"
 LOCAL_TZ = timezone(timedelta(hours=-5), TIMEZONE)  # Jamaica keeps UTC-05:00 all year
 CONFIRMATION_TTL = timedelta(minutes=5)  # docs/12 §2: confirmation tokens expire after 5 minutes
-SERVICE_CODE = "consultation"  # `booking.SERVICE_CODE`: the one bookable service
+# S3-1 treatment codes (the server's `service_catalogue.SPA_SERVICES`, mirrored in receptionist)
+SERVICE_CODES = frozenset(
+    {
+        "sunrise-sound-bath",
+        "blue-mountain-coffee-scrub",
+        "sea-moss-body-wrap",
+        "bamboo-deep-tissue",
+        "salt-and-cedar-ritual",
+        "twilight-couples-massage",
+    }
+)
+SERVICE_CODE = "sunrise-sound-bath"  # the treatment the synthetic fixtures book by default
 RESOURCE_ID = "agent-pool"  # `booking.RESOURCE_ID`: the pooled resource (B1)
 # Synthetic confirmation tokens carry a marker so leak tests can search for them.
 CONFIRMATION_PREFIX = "MARKER-confirmation-"
@@ -540,6 +617,7 @@ class FakeAppointment:
     cancel_reason: str | None = None
     calendar_event_id: str | None = None
     assigned_to: str | None = None  # agent/staff assignment: never set from request input
+    desk_made: bool = False  # made in Desk without a treatment code: service_code is null
 
 
 @dataclass
@@ -704,14 +782,14 @@ def _summary(action: str, slot: FakeSlot) -> str:
         "cancel": "Cancel the appointment on",
     }
     start, end = slot.starts_at.astimezone(LOCAL_TZ), slot.ends_at.astimezone(LOCAL_TZ)
-    return f"{verb[action]} {SERVICE_CODE} {start:%Y-%m-%d %H:%M}-{end:%H:%M} ({TIMEZONE})"
+    return f"{verb[action]} {slot.service_code} {start:%Y-%m-%d %H:%M}-{end:%H:%M} ({TIMEZONE})"
 
 
 def _find_slots(call: Call) -> Result:
     site = call.site
     _session(call)  # any active session, anonymous included (OC-21)
     fields = call.fields
-    if fields["service_code"] != SERVICE_CODE:
+    if fields["service_code"] not in SERVICE_CODES:
         raise Refusal("invalid_request")  # service_code_unknown
     if fields["resource_id"] not in (None, RESOURCE_ID):
         raise Refusal("invalid_request")  # resource_id_unknown
@@ -719,6 +797,7 @@ def _find_slots(call: Call) -> Result:
         slot
         for slot in site.slots.values()
         if slot.starts_at.astimezone(LOCAL_TZ).date() == fields["local_date"]
+        and slot.service_code == fields["service_code"]
         and site.booking_capacity >= 1
         and slot.starts_at > site.now
         and _free(site, slot) >= 1
@@ -729,7 +808,7 @@ def _find_slots(call: Call) -> Result:
     items = [
         {
             "slot_id": slot.slot_id,
-            "service_code": SERVICE_CODE,
+            "service_code": slot.service_code,
             "resource_id": RESOURCE_ID,
             "starts_at": rfc3339(slot.starts_at),
             "ends_at": rfc3339(slot.ends_at),
@@ -761,7 +840,7 @@ def _get_my_appointments(call: Call) -> Result:
         {
             "appointment_id": appointment.appointment_id,
             "starts_at": rfc3339(slot.starts_at),
-            "service_code": slot.service_code,
+            "service_code": None if appointment.desk_made else slot.service_code,
             "version": appointment.version,
         }
         for _starts, appointment, slot in rows[:20]
@@ -1088,6 +1167,24 @@ def _end_session(call: Call) -> Result:
     return Result("ok", {"session_id": call.session_name, "ended_at": rfc3339(state.ended_at)})
 
 
+def _verification_state(call: Call) -> Result:
+    """`session.verification_state` (S1-5): the bound session's verification as the server holds it
+    now. Read only; no contact, no customer, no secret."""
+    state = _session(call)
+    verified = verification_is_current(call.site, state)
+    expires = state.verification_expires_at if verified else None
+    return Result(
+        "ok",
+        {
+            "session_id": call.session_name,
+            "verified": verified,
+            "was_verified": state.verified_at is not None,
+            "verification_expires_at": rfc3339(expires) if expires is not None else None,
+            "as_of": rfc3339(call.site.now),
+        },
+    )
+
+
 # --- browser human handoff (HANDOFF-01; `handoff-01-server` api/handoff.py, docs/12 §1.10) -------
 
 HANDOFF_TOKEN_PREFIX = "MARKER-handoff-"  # every grant secret the fake issues
@@ -1316,6 +1413,31 @@ def _log_call_checks(call: Call) -> None:
         raise Refusal("policy_refused")
 
 
+def object_field() -> FakeField:
+    """A JSON object (the event data is a closed table, checked by the server rules)."""
+
+    def parse(value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise Refusal("invalid_request")
+        return value
+
+    return FakeField(parse, required=True)
+
+
+def _record_call_event(call: Call) -> Result:
+    """`calls.record_call_event` (events.md section 3): runtime only, session-bound, unkeyed. The
+    first write of a seq is recorded; any replay of it answers `recorded: false`."""
+    site, fields = call.site, call.fields
+    state = _session(call)
+    assert call.session_name is not None
+    del state
+    key = (call.session_name, fields["seq"])
+    if key in site.call_events:
+        return Result("ok", {"recorded": False})
+    site.call_events[key] = fields["event"]
+    return Result("ok", {"recorded": True})
+
+
 def _log_call(call: Call) -> Result:
     """`AI Trusted Runtime` only (role check in METHODS; owner decision C-09)."""
     site, fields = call.site, call.fields
@@ -1340,6 +1462,122 @@ def _log_call(call: Call) -> Result:
     site.call_logs[call.session_name] = log
     site.writes += 1
     return Result("committed", {"call_log_id": log.call_log_id})
+
+
+# --- call transcript (S1-8; transcripts.md sections 3-4; PR #95 `api/transcripts.py`) ------------
+
+TRANSCRIPT_CALL_PREFIX = "acc-call-"
+TRANSCRIPT_MAX_SEGMENTS = 2000
+TRANSCRIPT_CHAT_BYTES = 20480
+TRANSCRIPT_MAX_T_MS = 86_400_000
+TRANSCRIPT_MAX_COUNT = 1_000_000
+TRANSCRIPT_MARKER = re.compile(
+    r"\[(?:call on hold|returned to AI|AI recovery: [a-z_]{1,40}|call ended: [a-z_]{1,40})\]"
+)
+TRANSCRIPT_STAFF_TEXTS = ("", "[staff segment not transcribed]")
+TRANSCRIPT_REDACTION_KINDS = frozenset(
+    {"code", "email", "secret", "token", "booking", "card", "number"}
+)
+TRANSCRIPT_SEGMENT_KEYS: dict[str, frozenset[str]] = {
+    "guest": frozenset({"kind", "t_ms", "text"}),
+    "ai": frozenset({"kind", "t_ms", "text", "interrupted"}),
+    "staff_segment": frozenset({"kind", "t_start_ms", "t_end_ms", "text"}),
+    "marker": frozenset({"kind", "t_ms", "text"}),
+}
+
+
+def _offset_ok(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return 0 <= value <= TRANSCRIPT_MAX_T_MS
+
+
+def _check_segment(value: Any) -> dict[str, Any]:
+    """One segment with the exact key set of its kind (transcripts.md section 3)."""
+    if not isinstance(value, dict):
+        raise Refusal("invalid_request")
+    kind = value.get("kind")
+    if not isinstance(kind, str) or set(value) != TRANSCRIPT_SEGMENT_KEYS.get(kind, frozenset()):
+        raise Refusal("invalid_request")
+    text = value["text"]
+    if not isinstance(text, str):
+        raise Refusal("invalid_request")
+    if kind == "marker":
+        if TRANSCRIPT_MARKER.fullmatch(text) is None or not _offset_ok(value["t_ms"]):
+            raise Refusal("invalid_request")
+    elif kind == "staff_segment":
+        if text not in TRANSCRIPT_STAFF_TEXTS or not (
+            _offset_ok(value["t_start_ms"]) and _offset_ok(value["t_end_ms"])
+        ):
+            raise Refusal("invalid_request")
+    elif not _offset_ok(value["t_ms"]) or (
+        kind == "ai" and not isinstance(value["interrupted"], bool)
+    ):
+        raise Refusal("invalid_request")
+    return value
+
+
+def _call_key_field() -> FakeField:
+    def parse(value: Any) -> str:
+        if not isinstance(value, str) or not 1 <= len(value) <= 140:
+            raise Refusal("invalid_request")
+        if not value.startswith(TRANSCRIPT_CALL_PREFIX):
+            raise Refusal("invalid_request")  # invalid_call_key
+        return value
+
+    return FakeField(parse, required=True)
+
+
+def _chat_context_field() -> FakeField:
+    def parse(value: Any) -> str:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > TRANSCRIPT_CHAT_BYTES:
+            raise Refusal("invalid_request")
+        return value
+
+    return FakeField(parse, required=False, default="")
+
+
+def _segments_field() -> FakeField:
+    def parse(value: Any) -> list[dict[str, Any]]:
+        if not isinstance(value, list) or len(value) > TRANSCRIPT_MAX_SEGMENTS:
+            raise Refusal("invalid_request")
+        return [_check_segment(item) for item in value]
+
+    return FakeField(parse, required=True)
+
+
+def _counts_field() -> FakeField:
+    def parse(value: Any) -> dict[str, int]:
+        if not isinstance(value, dict):
+            raise Refusal("invalid_request")
+        for kind, count in value.items():
+            if kind not in TRANSCRIPT_REDACTION_KINDS or not isinstance(count, int):
+                raise Refusal("invalid_request")
+            if isinstance(count, bool) or not 0 <= count <= TRANSCRIPT_MAX_COUNT:
+                raise Refusal("invalid_request")
+        return value
+
+    return FakeField(parse, required=False, default={})
+
+
+def _store_transcript(call: Call) -> Result:
+    """`transcripts.store_transcript` (contract name `calls.store_transcript`): trusted runtime
+    only, bound to the session, keyed `transcript-<call_key>`. One transcript per session: a
+    second store (another key) is refused."""
+    site, fields = call.site, call.fields
+    _session(call)
+    assert call.session_name is not None
+    if call.session_name in site.transcripts:
+        site.denials.append(("transcripts.store_transcript", "transcript_already_stored"))
+        raise Refusal("policy_refused")
+    site.transcripts[call.session_name] = {
+        "call_key": fields["call_key"],
+        "segments": fields["segments"],
+        "chat_context": fields["chat_context"],
+        "redaction_counts": fields["redaction_counts"],
+    }
+    site.writes += 1
+    return Result("committed", {"transcript_id": f"AICT-{call.session_name}"})
 
 
 # --- verification (SEC-02e; docs/12 §1.5) -------------------------------------------------------
@@ -1655,6 +1893,7 @@ METHODS: dict[str, FakeMethod] = {
             "category": choice(*TICKET_CATEGORIES, strip=True),
             "issue": text(1, 2000),
             "summary": text(1, 140),
+            "request": _request_field(),
         },
         _create_ticket,
         keyed=True,
@@ -1667,6 +1906,7 @@ METHODS: dict[str, FakeMethod] = {
             "request_type": choice(*HANDOFF_BY_REQUEST_TYPE, strip=True),
             "summary": text(1, 140),
             "existing_ticket_id": text(1, 140, required=False),
+            "category": choice(*TICKET_CATEGORIES, strip=True, required=False),
         },
         _escalate,
         keyed=True,
@@ -1816,10 +2056,42 @@ METHODS: dict[str, FakeMethod] = {
         kind="calls.log_call",
         recheck=_log_call_checks,
     ),
+    # S1-10 row (`calls.record_call_event`): trusted runtime only, unkeyed, session-bound.
+    "ai_call_center.api.calls.record_call_event": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {
+            "event": text(1, 40),
+            "seq": integer(1, 10_000, 1),
+            "at": timestamp_field(),
+            "data": object_field(),
+        },
+        _record_call_event,
+    ),
+    # S1-8 row (`transcripts.store_transcript`; contract name calls.store_transcript): trusted
+    # runtime only, keyed (`transcript-<call_key>`), session-bound.
+    "ai_call_center.api.transcripts.store_transcript": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {
+            "call_key": _call_key_field(),
+            "started_at": timestamp_field(),
+            "ended_at": timestamp_field(),
+            "chat_context": _chat_context_field(),
+            "segments": _segments_field(),
+            "redaction_counts": _counts_field(),
+        },
+        _store_transcript,
+        keyed=True,
+        kind="transcripts.store",
+    ),
     # HANDOFF-01 rows (`api/handoff.py`): the staff method has no AI session; the three runtime
     # methods are `AI Trusted Runtime` only (never the receptionist) and session-bound.
     "ai_call_center.api.handoff.request_grant": FakeMethod(
         "POST", STAFF_ROLES, {"ticket_id": text(1, 140)}, _request_grant, session=UNBOUND
+    ),
+    "ai_call_center.api.session.verification_state": FakeMethod(
+        "GET", (AI_TRUSTED_RUNTIME,), {}, _verification_state
     ),
     "ai_call_center.api.handoff.list_pending": FakeMethod(
         "GET", (AI_TRUSTED_RUNTIME,), {}, _list_pending
@@ -1888,6 +2160,10 @@ class FakeSite:
     sessions: dict[str, FakeSessionState] = field(default_factory=dict)
     tickets: list[FakeTicket] = field(default_factory=list)
     denials: list[tuple[str, str]] = field(default_factory=list)  # durable denial rows
+    # calls.record_call_event (S1-10): one row per (session, seq); a replay is recorded: false.
+    call_events: dict[tuple[str, int], str] = field(default_factory=dict)
+    # S1-8 (transcripts.store_transcript): one stored transcript per session.
+    transcripts: dict[str, dict[str, Any]] = field(default_factory=dict)
     ticket_versions: int = 0
     operations_created: int = 0
     # Booking state (BOOK-03) and the site clock (confirmation and slot expiry).

@@ -1,0 +1,12 @@
+# Build-context allowlist for Containerfile.receptionist (BuildKit reads <Containerfile>.dockerignore).
+# Only the agent package (lock, metadata, licence texts and src) and the two repo-owned helpers are sent.
+*
+!agent/pyproject.toml
+!agent/uv.lock
+!agent/README.md
+!agent/LICENSE.md
+!agent/LICENSE-agent-starter
+!agent/src
+!deploy/compose/acc-receptionist-entrypoint.sh
+!deploy/compose/acc-receptionist-healthcheck.sh
+**/__pycache__
