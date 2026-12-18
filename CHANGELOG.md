@@ -24,6 +24,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
+
+- **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.
+- **Per-scenario caps.** Scenarios that name `campaign: acc-ah-protocol` take 360-600 seconds (6-10 minutes); legacy scenarios keep 1-180 seconds.
+- **Call-relative clock.** Events carry `T+mm:ss.mmm` and `t_rel_ms` from one `performance.now()` anchor at run start; the site clock stays as `epoch_ms`.
+- **Hub portability.** `ACC_CHROME_PATH` (unset uses Playwright's managed Chromium); a POSIX 700/600 permission step replaces the Windows `icacls` call (a logged no-op on Windows); optional container-log reader (`ACC_WORKER_CONTAINER`) that appends `docker logs` output to a per-run file; `ACC_ALLOWED_ORIGINS` for the network allow-list.
+- **Caller voice.** `wavs/gen_wavs.mjs` renders the three fixed anchor lines with `fish-audio/s3-pro:free` only, writes the existing manifest schema with SHA-256 pins, and refuses any other model, any paid fallback, and the Gemini TTS fallback (a refusal stub). `fish-audio/transcribe-2-pro:free` is the only caller STT model. Tests use a mocked fetch only.
 ## Unreleased: feat(call): shared ACC call core (S2-1, W4)
 
 - **Added.** `apps/ai_call_center/ai_call_center/public/js/call/acc-call-core.js` (IIFE, `window.AccCall`) and `acc-call-core.mjs` (ESM entry). The core renders no DOM. It holds the Frappe CSRF call, the worker room-token request, one LiveKit room per join with `startAudio` called before the token is awaited, mute, hang up, a drift-free mm:ss timer, 30 fps level meters (`createAudioAnalyser`), a state mapping (connecting, connected, AI speaking or listening, on-hold, reconnecting, ended), agent RPC with the single-agent guard, and teardown.

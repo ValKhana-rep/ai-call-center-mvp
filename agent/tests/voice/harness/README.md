@@ -29,7 +29,7 @@ variable), and offline output goes to `out-offline/` inside this folder (git-ign
 | Remote audio | `lib/inject.mjs` (`remoteRecorder`) | One MediaRecorder per `<audio>` in `#audio-sink`, started on `playing` (Phase 0 found capture before playback returns no tracks). |
 | Turn-taking | `run-call.mjs` | Before each utterance, waits until `#agent-state` shows `(listening)` for 800 ms. Parses `lk.agent.state` from the page text; the page's own code is not changed. |
 | Baseline | `run-call.mjs` + `lib/gate.mjs` + `lib/baseline.mjs` | Live mode resolves `ACC_VOICE_BASELINE` (the Q14 baseline snapshot) before anything else, then reads the pre-run record snapshot that the Hub wrote (`ACC_VOICE_PRERUN_SNAPSHOT`; this machine runs no snapshot program). The snapshot is accepted only if the file is complete and fresh (`taken_at` strictly less than 30 minutes old; a stamp up to 60 s ahead of this clock is allowed for skew, more is refused): every required count is a non-negative integer, each name list has exactly `count` entries, and the counts equal the baseline. Anything else aborts before any reservation or token. |
-| Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. Default cap is **8** (`DEFAULT_CALL_CAP = 8`). The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting, with a unique `reservation_id` and status `IN_PROGRESS`. An `IN_PROGRESS` entry blocks every other reservation (a second runner included) until `finalizeReservation` names that id and sets `DONE` or `FAILED-STOP`. A finalize that cannot be written leaves the entry `IN_PROGRESS` and writes a halt marker beside the ledger (`<ledger>.halt`); reservation refuses while that marker exists, and only the owner removes it. An existing cap-3 ledger must be explicitly upgraded once with `node upgrade-cap.mjs` (or `upgradeCap(path, 8)`) before calls 2–8 can be reserved; `upgradeCap` only raises the cap, never lowers it or resets `calls`/`history`, and records the upgrade in `cap_history`. The ledger path is recorded in `verdict.json` and `events.jsonl`. A ninth call is refused. |
+| Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. Default cap is **8** (`DEFAULT_CALL_CAP = 8`). The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting, with a unique `reservation_id` and status `IN_PROGRESS`. An `IN_PROGRESS` entry blocks every other reservation (a second runner included) until `finalizeReservation` names that id and sets `DONE` or `FAILED-STOP`. A finalize that cannot be written leaves the entry `IN_PROGRESS` and writes a halt marker beside the ledger (`<ledger>.halt`); reservation refuses while that marker exists, and only the owner removes it. An existing cap-3 ledger must be explicitly upgraded once with `node upgrade-cap.mjs` (or `upgradeCap(path, 8)`) before calls 2–8 can be reserved; `upgradeCap` only raises the cap, never lowers it or resets `calls`/`history`, and records the upgrade in `cap_history`. The evidence records only `counter_ledger_used: true|false`; the ledger path itself is never written into the bundle (`verdict.json`, `events.jsonl`, `transcript.txt`, `ordering-capture.json`), and every path the harness knows about is hidden there by value. A ninth call is refused. |
 | Token | `lib/mint.mjs` | `lk token create --join --room --identity --valid-for 15m --agent ai-receptionist --token-only`. Local JWT signing. The token goes straight into the page field and is never printed or written. |
 | Deadline | `run-call.mjs` | Hard limit per call, never above 180 s; the browser is closed 10 s after the limit. |
 | Network | `run-call.mjs` | Only `127.0.0.1:5173`, the pinned SDK URL (`livekit-client@2.24.1`, SRI in `caller.html`), and the LiveKit host in live mode. Everything else is aborted and counted by host. |
@@ -149,7 +149,7 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 
 ```powershell
 npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 127 hermetic unit tests
+npm test                                                   # 284 hermetic tests
 node ordering-dry-run.mjs scenarios\call2.yaml            # synthetic capture, no browser, no network (X-10)
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
@@ -203,7 +203,8 @@ printed.**
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs` (127 tests, including the ordering-proof tests and the calls 4-8 check): env parsing, redaction and the leak check, leak
+`npm test` runs `node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs`
+(284 tests: 155 unit, 85 campaign, 23 portable, 21 WAV generation). The unit file covers the ordering-proof tests and the calls 4-8 check: env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
@@ -217,7 +218,9 @@ operator exit codes (the ledger failure takes precedence over the leak refusal),
 ignored, a late 429 caught by the drain, multi-byte split reads, an unreadable path refused, a file replaced by a
 larger one or removed), the provider scoping of HTTP status lines, the rejected-handshake records, the reason-only
 report, the booking window of the step 9 WAV (1 to 14 days ahead, in the harness zone), and the strict pre-run
-freshness. No network, browser or site is used.
+freshness. The campaign and portable files cover the acc-ah-protocol ledger, the dispatch gates and the docker log
+reader's record model (one record per line per stream, stream tails as final records, no merging across streams or
+polls, commit evidence only from a poll that exits 0). No network, browser or site is used.
 
 ## Ordering proof (council X-10)
 
@@ -345,3 +348,10 @@ A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize wri
    Keep the entry in the history, and record the reason and your name in its `note`.
 4. Delete `<ledger>.halt` only after step 3, and only if the ledger now shows no `IN_PROGRESS` entry.
 5. Record the action in the run's evidence folder.
+
+## acc-ah-protocol ledger: stop-and-report and owner resolution (2026-12-18)
+
+- **Stop lines persist.** A reservation whose projected spend reaches US$6.50 (or passes US$7.50), or whose projected Gemini minutes pass 300, is refused, and the ledger gets a `campaign_halt` object (`kind: stop-and-report`, `reason`, `call`, `at`) under the ledger lock. Every later reservation is refused while `campaign_halt` is present.
+- **Overruns and unproven shutdowns persist too.** A call whose real elapsed time passes its reservation is recorded `HALTED` with its real minutes charged. A call whose shutdown or log coverage cannot be proven charges the worst case, stays `IN_PROGRESS`, and gets `campaign_halt` (`kind: HALTED`). A pre-work failure without positive log coverage is recorded `FAILED-STOP` with `held_for_review: true` and can never be re-run.
+- **Owner resolution is by hand.** The harness has no command for it. To resume after a reviewed halt, the owner edits the ledger file and sets `owner_resolution` to a non-empty note, for example `"owner reviewed the stop report 2026-12-19; proceed"`. The `campaign_halt` record stays in the file as history. A new halt clears `owner_resolution`, so each halt needs its own resolution.
+- **Halt marker.** `<ledger>.halt` still refuses reservations until the owner removes it (see above). Owner resolution does not remove it.
