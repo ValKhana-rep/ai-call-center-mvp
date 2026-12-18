@@ -139,6 +139,8 @@ class StaffLoopTestCase(BoundaryTestCase):
 		for category, issue, priority in cases:
 			with self.subTest(priority=priority):
 				name = self.ai_ticket(category, issue)["ticket_id"]
+				# The tool commits on its own connection; end this connection's read snapshot first.
+				frappe.db.rollback()
 				row = frappe.db.get_value(
 					TICKET, name, ["priority", "sla", "response_by", "resolution_by"], as_dict=True
 				)
