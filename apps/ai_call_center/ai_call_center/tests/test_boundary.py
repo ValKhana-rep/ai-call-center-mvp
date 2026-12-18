@@ -35,6 +35,7 @@ from ai_call_center.api import customer as customer_api  # registers the SEC-02f
 from ai_call_center.api import handoff as handoff_api  # registers the HANDOFF-01 methods
 from ai_call_center.api import management as management_api  # registers the NOD-02c methods
 from ai_call_center.api import session as session_api  # imported: registers the SEC-02b methods
+from ai_call_center.api import ticket_ref as ticket_ref_api  # registers the S3-9b find_my_ticket method
 from ai_call_center.api import verification as verification_api  # registers the SEC-02e methods
 from ai_call_center.boundary import AI_RECEPTIONIST
 from ai_call_center.reexports import REEXPORTS
@@ -710,6 +711,7 @@ class TestRouteAliases(BoundaryTestCase):
 					"kind": "handoff.complete",
 					"events": (),
 				},
+				"ai_call_center.api.ticket_ref.find_my_ticket": {"keyed": False, "kind": None, "events": ()},
 			},
 		)
 		self.assertIn(session_api.start_session, boundary.REGISTRY)  # SEC-02b module registered
@@ -718,6 +720,7 @@ class TestRouteAliases(BoundaryTestCase):
 		self.assertIn(booking_api.book, boundary.REGISTRY)  # BOOK-03
 		self.assertIn(calls_api.log_call, boundary.REGISTRY)  # CALL-01
 		self.assertIn(handoff_api.complete, boundary.REGISTRY)  # HANDOFF-01
+		self.assertIn(ticket_ref_api.find_my_ticket, boundary.REGISTRY)  # S3-9b
 		covered = {spec.name: spec for spec in boundary.REGISTRY.values()}
 		self.assertEqual(
 			{n: s.keyed for n, s in covered.items()}, {n: m["keyed"] for n, m in PUBLISHED_METHODS.items()}
