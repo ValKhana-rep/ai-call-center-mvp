@@ -512,9 +512,7 @@ def test_a_thinking_level_still_reaches_the_extended_thinking_model(
     RecordingRealtimeModel.calls = []
     monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
     settings = load_settings({**GEMINI_ENV, "AGENT_VOICE_TOOL_BEHAVIOR": "non-blocking"})
-    voice = replace(
-        settings.voice, model=GEMINI_LIVE_EXTENDED_THINKING_MODEL, thinking_level="low"
-    )
+    voice = replace(settings.voice, model=GEMINI_LIVE_EXTENDED_THINKING_MODEL, thinking_level="low")
     build_voice(replace(settings, voice=voice))
     (kwargs,) = RecordingRealtimeModel.calls
     assert kwargs["thinking_config"].thinking_level == genai_types.ThinkingLevel.LOW
