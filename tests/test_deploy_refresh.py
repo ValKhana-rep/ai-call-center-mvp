@@ -567,7 +567,7 @@ def test_recreate_order_is_configurator_then_app_services_then_frontend(sandbox:
 def test_every_app_service_recreate_failure_is_guarded() -> None:
     # Each recreate call must carry its own fail_changed, so a failed `up` prints the rollback.
     recreate = _function("recreate_app_services")
-    ups = [line for line in recreate.splitlines() if 'act dc_run up' in line]
+    ups = [line for line in recreate.splitlines() if "act dc_run up" in line]
     assert len(ups) == 3
     assert all("|| fail_changed" in line for line in ups), ups
 
@@ -871,7 +871,7 @@ def test_step_d_compose_config_failure_after_the_repoint_goes_through_fail_chang
 ) -> None:
     # Sol other 2: a failing config -q after the repoint must print the rollback, not exit silently.
     sandbox.write_overlay(sandbox.release_dir(OLD_SHA))
-    step_d = re.search(r'^act dc_run config -q \|\| fail_changed .*$', TEXT, re.M)
+    step_d = re.search(r"^act dc_run config -q \|\| fail_changed .*$", TEXT, re.M)
     assert step_d, "step d validates the overlay through fail_changed"
     result = sandbox.run("repoint_overlay\n" + step_d.group(0) + "\n", FAKE_CONFIG_FAIL="1")
     assert result.returncode != 0
