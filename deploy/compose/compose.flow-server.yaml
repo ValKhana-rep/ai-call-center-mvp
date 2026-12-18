@@ -1,0 +1,48 @@
+# Flow daemon as its own Compose service (deploy/README.md section 12).
+#
+# Layer it after compose.pins.yaml, in every Compose call that runs the stack:
+#   docker compose -p frappe --env-file .env -f compose.yaml ... -f compose/compose.pins.yaml \
+#     -f compose/compose.flow-server.yaml ...
+#
+# The daemon runs only here (FLOW_SERVER_MANAGER=supervisor: frappe.flow.daemon.lifecycle never spawns one).
+# Its Unix socket lives in the named volume flow-runtime, which only the Frappe app services mount:
+# backend, queue-short, queue-long and scheduler. nginx (frontend), websocket and configurator do not.
+# The socket is the only channel; no port is published.
+services:
+  flow-server:
+    image: ${CUSTOM_IMAGE:?set CUSTOM_IMAGE in the env file}:${CUSTOM_TAG:?set CUSTOM_TAG in the env file}
+    pull_policy: ${PULL_POLICY:-missing}
+    command: ["bench", "flow-server", "serve"]
+    environment:
+      FLOW_SERVER_MANAGER: supervisor
+    restart: unless-stopped
+    depends_on:
+      - redis-queue
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - flow-runtime:/home/frappe/frappe-bench/flow-server
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /home/frappe/frappe-bench/flow-server/flow.sock"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  backend:
+    volumes:
+      - flow-runtime:/home/frappe/frappe-bench/flow-server
+
+  queue-short:
+    volumes:
+      - flow-runtime:/home/frappe/frappe-bench/flow-server
+
+  queue-long:
+    volumes:
+      - flow-runtime:/home/frappe/frappe-bench/flow-server
+
+  scheduler:
+    volumes:
+      - flow-runtime:/home/frappe/frappe-bench/flow-server
+
+volumes:
+  flow-runtime:

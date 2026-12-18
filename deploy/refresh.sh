@@ -432,6 +432,11 @@ public_http_port() {  # the host port compose publishes for the frontend's port 
   printf '%s\n' "${hp##*:}"
 }
 
+apply_flow_common() {  # step d: common flow_server_manager/flow_server_url (deploy/README.md section 12); idempotent, set every run
+  act "$DC" exec -T backend bench set-config -g flow_server_manager supervisor || fail_changed "bench set-config -g flow_server_manager failed"
+  act "$DC" exec -T backend bench set-config -g flow_server_url http://backend:8000 || fail_changed "bench set-config -g flow_server_url failed"
+}
+
 apply_realtime_site() {  # step d, after apply_realtime_common, before migrate (it clears the cached boot info): the site's socketio_port
   local plan scope key value
   if [ "$DRY" = 1 ] && [ ! -r "$REALTIME_CONF" ]; then
@@ -798,6 +803,7 @@ say "d) repoint overlay ${PREV_SRC:-(current app source of the overlay)} -> $NEW
 repoint_overlay
 act "$DC" config -q || fail_changed "compose config validation failed after repointing $COMPOSE_FILE"
 converge_app_services
+apply_flow_common
 apply_realtime_common
 apply_realtime_site
 

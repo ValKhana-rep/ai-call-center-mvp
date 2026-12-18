@@ -46,6 +46,7 @@ Upstream frappe_docker v4.2.0 Compose files are combined at runtime with local o
 - Redis: [`overrides/compose.redis.yaml`](https://github.com/frappe/frappe_docker/blob/v4.2.0/overrides/compose.redis.yaml)
 - Digest pins for MariaDB and Redis: [`compose/compose.pins.yaml`](compose/compose.pins.yaml). `redis-cache` runs `redis:8.6.8-alpine`, not Redis 7, because Helpdesk's knowledge-base search builds its index with `FT.CREATE` (RediSearch) on `redis_cache`; Redis 8 bundles that module, and upstream frappe_docker v4.2.0 uses Redis 8 too. `redis-queue` stays on `redis:7.4.12-alpine`: its volume holds queued jobs, and the search index does not need it. Redis 8 is tri-licensed (RSALv2, SSPLv1 or AGPLv3). Without RediSearch, Helpdesk's scheduled job `helpdesk.search.build_index_if_not_exists` fails on every tick and article search returns nothing. Moving `redis-cache` between these two images (`up -d --no-deps --force-recreate redis-cache`) starts it with an empty cache in both directions: the 7.4 image declares an anonymous `/data` volume, the 8.6.8 image does not, and Compose does not carry the data across. Unexpired sign-ins continue, because Frappe reloads sessions from MariaDB. Afterwards restart `backend`, `queue-short`, `queue-long` and `scheduler` (Frappe's in-process cache does not recover when Redis is replaced), then `frontend`, and rebuild the article index with `bench --site <site> execute helpdesk.search.build_index_if_not_exists`. Verify with `redis-cli FT._LIST` (one entry ending in `helpdesk_idx`). Rollback is the previous pin with the same recreate.
 - Loopback-only HTTP publish (`127.0.0.1:8080`, replacing upstream `overrides/compose.noproxy.yaml` which binds `0.0.0.0`): [`compose/compose.noproxy-local.yaml`](compose/compose.noproxy-local.yaml)
+- Flow daemon service and its shared socket volume (section 12): [`compose/compose.flow-server.yaml`](compose/compose.flow-server.yaml), layered after `compose.pins.yaml`
 
 ### Environment file contract (shared by Compose and `create-site.sh`)
 
@@ -198,7 +199,7 @@ What the recreate step does, in order (all with `--no-deps`):
 5. `/login` and `/api/method/ping` must both return 200 through the frontend, within at most six attempts (about 60 s). Otherwise the script exits non-zero and prints the rollback procedure.
 6. After migrate, every app-image service (the seven above) must run the image ID its configured image reference resolves to. A stale image fails the run.
 
-The Flow daemon is not restarted by these steps. When the Flow pilot is enabled, the `ai_call_center` scheduler watchdog (`ai_call_center.flow_watchdog`, every 5 minutes) starts it again within 5 minutes of a backend recreate.
+These steps do not restart the Flow daemon. It runs in the `flow-server` service, which a backend recreate does not touch (section 12). The scheduler watchdog (`ai_call_center.flow_watchdog`, every 5 minutes) only raises an Error Log row when the daemon does not answer; it never starts it.
 
 The rollback copy `snapshots/pre-refresh-<ts>/compose.acc-demo.yaml.before` is saved before the overlay changes and names the previously live app source, even when the overlay was repointed by hand earlier.
 
@@ -355,3 +356,54 @@ Both scripts compare first and write only what differs, so a re-run changes noth
 - An existing `webserver_host` or `webserver_port` with another value is replaced by `backend` and `8000`.
 
 Tests: `tests/test_deploy_realtime.py` (the helper, the postcheck realtime checks with a stub `frappe`, and static checks of `create-site.sh`, the README and the env template) and the realtime cases in `tests/test_deploy_refresh.py` (behavioural, stubbed docker and compose). No Docker, site or Frappe test is involved.
+
+## 12. Flow daemon: the `flow-server` service
+
+The Flow daemon (`bench flow-server serve`) runs in its own Compose service, `flow-server`, from the same image as `backend`. Upstream's supervised mode is used (`flow_server_manager` = `supervisor`, see the upstream Flow README): the daemon is never started from another container, so no second daemon can appear. Docker's `restart: unless-stopped` plays the part of Supervisor's autorestart.
+
+**Why a separate service.** The daemon's only channel is a Unix socket at `<bench>/flow-server/flow.sock` (mode 0600, bearer secret per site). The `flow-runtime` named volume mounts at `/home/frappe/frappe-bench/flow-server` in `flow-server`, `backend`, `queue-short`, `queue-long` and `scheduler` only. Workers and the scheduler call the daemon too, so they need the socket. `frontend` (nginx), `websocket` and `configurator` do not mount it, and no port is published. The image creates that directory owned by `frappe` (`Containerfile.ai-call-center`, backend stage), so a new named volume starts owned by `frappe`.
+
+**Settings.** `create-site.sh` and `refresh.sh` set, in common_site_config.json: `flow_server_manager` = `supervisor` and `flow_server_url` = `http://backend:8000` (the daemon's callback to Frappe; `backend` is the only host name). `flow-server` also writes `supervisor` itself at start (`FLOW_SERVER_MANAGER=supervisor`).
+
+**Layering.** Every Compose call that runs the stack adds the override after the pins:
+
+```
+docker compose -p frappe --env-file <env file> \
+  -f <frappe_docker>/compose.yaml -f <frappe_docker>/overrides/compose.mariadb.yaml -f <frappe_docker>/overrides/compose.redis.yaml \
+  -f deploy/compose/compose.pins.yaml -f deploy/compose/compose.flow-server.yaml \
+  -f deploy/compose/compose.noproxy-local.yaml <command>
+```
+
+`create-site.sh` already has this list (`FRAPPE_COMPOSE`). The Demo stack's Compose file is outside this repository (`compose.acc-demo.yaml`, called through `dc.sh`), so its owner must add `-f <repo>/deploy/compose/compose.flow-server.yaml` to that call, using the same image variables (`CUSTOM_IMAGE`, `CUSTOM_TAG`) as the other app services. Until that is done, `refresh.sh` does not start the daemon.
+
+**Rollout on Preview.**
+
+1. `bash deploy/create-site.sh` (or the Preview stack's usual run): applies the layering and the two settings.
+2. Start the daemon first: `docker compose ... up -d --wait flow-server`.
+3. Recreate the four app services so they mount the volume: `docker compose ... up -d --no-deps --force-recreate backend queue-short queue-long scheduler`.
+4. Check with the verification steps below.
+
+**Rollout on Demo.** Edit the Demo `dc.sh` layering as above, then run `refresh.sh`. It recreates the app services (so they mount the volume) and sets the two settings. Then run `docker compose ... up -d --wait flow-server` and check. Between the refresh and that start, the backend's Flow calls find no daemon. Pilot traffic should be paused for that window.
+
+**After an image update.** Recreate the daemon explicitly, because a plain `up` does not pick up a new image for a running container: `docker compose ... up -d --force-recreate flow-server`. A backend recreate does not touch the daemon. Add `--no-deps` if you want to leave `redis-queue` alone.
+
+**Verification (run after every rollout and after an image update).**
+
+1. Recreate the backend, then check the daemon was not restarted: `docker compose ... up -d --force-recreate backend`, then `docker inspect -f '{{.State.StartedAt}} {{.State.Health.Status}}' <flow-server container>`. The start time must be the same as before the recreate, and the health must be `healthy`.
+2. From the backend: `docker compose ... exec backend bench flow-server status` prints `flow server running on .../flow-server/flow.sock · sites: <site>`.
+3. From a worker: `docker compose ... exec queue-short bench flow-server status` prints the same line. This proves the socket is shared.
+4. In the backend and in `queue-short`: `ls -l /home/frappe/frappe-bench/flow-server/flow.sock` shows a socket (`s`), mode `srwx------`, owner `frappe`.
+5. A Flow session starts, and a background tool call that runs in a worker returns. The callback to `http://backend:8000` works after the backend came back.
+
+Rehearse on a test site first; the upstream `bench flow-server` behaviour in this image has not been run on a host yet.
+
+**Health alarm.** `ai_call_center.flow_watchdog` (every 5 minutes) writes one Error Log row per hour while Flow is enabled and the socket does not answer. It starts nothing. A missing alarm means the daemon answered, or Flow is not enabled.
+
+**Rollback (keeps all volume data).**
+
+1. Stop the daemon while the override is still layered: `docker compose ... stop flow-server`. Do not run `down -v`, and do not remove the `flow-runtime` or `sites` volumes.
+2. Set the daemon back to local ownership: `docker compose ... exec backend bench set-config -g flow_server_manager local`. Leave `flow_server_url` as it is: the backend resolves its own service name, so a local daemon in the backend still calls back.
+3. Remove the `-f deploy/compose/compose.flow-server.yaml` layer from `create-site.sh` and from the Demo `dc.sh`, then recreate the app services: `docker compose ... up -d --no-deps --force-recreate backend queue-short queue-long scheduler`. The volume mounts go away with the recreate.
+4. Optional, to free the container: `docker compose ... rm -f flow-server` (no `-v`).
+
+After rollback the daemon is started by hand or after migrate, as before this change, and the watchdog keeps raising its alarm while Flow is enabled. To leave Flow off, turn the pilot switch off.

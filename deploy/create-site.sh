@@ -40,6 +40,7 @@ FRAPPE_COMPOSE=(
   -f "${FRAPPE_DOCKER_DIR}/overrides/compose.mariadb.yaml"
   -f "${FRAPPE_DOCKER_DIR}/overrides/compose.redis.yaml"
   -f "${REPO_ROOT}/deploy/compose/compose.pins.yaml"
+  -f "${REPO_ROOT}/deploy/compose/compose.flow-server.yaml"
   -f "${REPO_ROOT}/deploy/compose/compose.noproxy-local.yaml"
 )
 backend() { "${FRAPPE_COMPOSE[@]}" exec -T backend "$@"; }
@@ -173,6 +174,12 @@ fi
 if [ -n "${common_plan}" ]; then rt_common_state=updated; else rt_common_state=unchanged; fi
 if [ -n "${site_plan}" ]; then rt_site_state=updated; else rt_site_state=unchanged; fi
 echo "Realtime settings: common ${rt_common_state}, site socketio_port ${rt_site_state}"
+
+# Flow daemon settings (deploy/README.md section 12). The daemon runs in the flow-server service only, so every
+# other container must treat it as supervised (no local start). Its callback goes to the backend service.
+echo "=== Flow daemon settings (flow-server service) ==="
+backend bench set-config -g flow_server_manager supervisor
+backend bench set-config -g flow_server_url http://backend:8000
 
 backend bench --site "${SITE_NAME}" migrate
 backend bench --site "${SITE_NAME}" version
