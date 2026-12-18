@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from livekit.plugins import google
 
 from receptionist import voice as voice_module
 from receptionist.config import (
@@ -620,7 +621,7 @@ def test_voice_passes_the_context_compression_and_the_output_cap(
         recorded.update(kwargs)
         return object()
 
-    monkeypatch.setattr(voice_module.google.realtime, "RealtimeModel", recorder)
+    monkeypatch.setattr(google.realtime, "RealtimeModel", recorder)
     env = {**GEMINI_ENV, "CALL_MODEL_CONTEXT_TOKENS": "131072"}
     spend = load_spend_settings("gemini-live", env)
     voice_module.build_voice(load_settings(env), spend)
