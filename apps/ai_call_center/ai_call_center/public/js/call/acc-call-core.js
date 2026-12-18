@@ -192,9 +192,14 @@
     const clearIntervalFn = options.clearInterval || ((id) => root.clearInterval(id));
     const emitter = createEmitter();
     if (typeof options.onChange === "function") emitter.on("state", options.onChange);
+    if (typeof LK.setLogLevel !== "function") throw new Error("the audio library cannot silence its logs; reload the page");
 
     let room = null;
     let joining = false;
+    // Bumped by every join attempt and by every teardown (hang up, finish, page hide, destroy). An attempt
+    // that finds the value changed is stale: it frees its own room and leaves all shared state alone.
+    let attemptSeq = 0;
+    let remoteMeterSid = null; // the agent audio track SID the remote meter is bound to
     let ended = false;
     let connection = "disconnected";
     let reconnecting = false;
@@ -212,6 +217,7 @@
     const elements = new Map(); // remote track sid -> audio elements
     const pageHideHandler = () => {
       // The page is going away: free the room (disconnectOnPageLeave does the same) and the caller's grant.
+      attemptSeq += 1;
       if (room) Promise.resolve(room.disconnect()).catch(() => {});
       if (connectedOnce || joining) notifyLeave();
     };
@@ -330,6 +336,7 @@
     }
 
     function stopLevel(key) {
+      if (key === "remote") remoteMeterSid = null;
       const entry = levels.get(key);
       if (!entry) return;
       levels.delete(key);
@@ -341,6 +348,27 @@
 
     function stopAllLevels() {
       for (const key of [...levels.keys()]) stopLevel(key);
+    }
+
+    // The one removal path for remote audio (TrackUnsubscribed, a re-subscribe, call end, destroy).
+    // The core's own record is the source of truth: the SDK detaches a track before it emits
+    // TrackUnsubscribed, so track.detach() returns [] by then and cannot be used.
+    function removeRemoteElement(sid) {
+      if (!elements.has(sid)) return;
+      const element = elements.get(sid);
+      elements.delete(sid);
+      if (element) element.remove?.();
+      if (element && typeof options.onAudioElementRemoved === "function") {
+        try {
+          options.onAudioElementRemoved(element);
+        } catch {
+          // a failing sink must not break teardown
+        }
+      }
+    }
+
+    function removeAllRemoteElements() {
+      for (const sid of [...elements.keys()]) removeRemoteElement(sid);
     }
 
     function wire(r) {
@@ -394,20 +422,20 @@
       });
       r.on(E.TrackSubscribed, (track, _publication, participant) => {
         if (room !== r || track.kind !== LK.Track.Kind.Audio) return;
+        removeRemoteElement(track.sid); // a re-subscribe must not orphan the earlier element
         const attached = track.attach();
         elements.set(track.sid, attached);
         if (typeof options.onAudioElement === "function") options.onAudioElement(attached, { remote: true });
-        if (participant && participant.kind === LK.ParticipantKind.AGENT) startLevel("remote", track);
+        if (participant && participant.kind === LK.ParticipantKind.AGENT) {
+          startLevel("remote", track);
+          remoteMeterSid = track.sid;
+        }
       });
       r.on(E.TrackUnsubscribed, (track) => {
         if (room !== r) return;
-        stopLevel("remote");
-        const detached = track.detach();
-        for (const element of detached) {
-          if (typeof options.onAudioElementRemoved === "function") options.onAudioElementRemoved(element);
-          element.remove?.();
-        }
-        elements.delete(track.sid);
+        removeRemoteElement(track.sid);
+        // Only the agent track the meter is bound to stops it; any other track leaves it running.
+        if (remoteMeterSid !== null && remoteMeterSid === track.sid) stopLevel("remote");
       });
       r.on(E.AudioPlaybackStatusChanged, () => {
         if (room === r) emitter.emit("audio", { canPlayback: r.canPlaybackAudio === true });
@@ -417,6 +445,8 @@
     // Disconnected (remote drop, hang up, or failed join): one place that frees everything.
     function finish(r, reason) {
       if (room !== r) return;
+      attemptSeq += 1;
+      removeAllRemoteElements();
       room = null;
       ended = true;
       connection = "disconnected";
@@ -425,10 +455,6 @@
       agentState = undefined;
       stopTimer();
       stopAllLevels();
-      for (const [sid, list] of elements) {
-        for (const element of [].concat(list)) element.remove?.();
-        elements.delete(sid);
-      }
       emitter.emit("participants", []);
       emitter.emit("ended", { reason });
       recompute();
@@ -436,6 +462,9 @@
 
     function ensureRoom() {
       if (room) return room;
+      // Before any Room exists: the SDK logs at info by default and can print SDP (ICE credentials,
+      // addresses) and participant identities. 'silent' with no logger name covers every SDK logger.
+      LK.setLogLevel("silent");
       const r = new LK.Room({
         reconnectPolicy: options.reconnectPolicy || DEFAULT_RECONNECT_POLICY,
         disconnectOnPageLeave: options.disconnectOnPageLeave !== false,
@@ -472,9 +501,14 @@
       if (joining || (room && connection !== "disconnected")) throw new Error("already in a call");
       resetForJoin();
       joining = true;
+      // Each await below re-checks this attempt. Teardown bumps attemptSeq before it runs, so a stale
+      // attempt can never enable the mic or change the state of a newer call.
+      const attempt = (attemptSeq += 1);
+      const isCurrent = () => attempt === attemptSeq && !destroyed;
       recompute();
       const r = ensureRoom();
       // Synchronous on purpose: browsers only allow audio playback inside the user's gesture.
+      // Not awaited: startAudio only unlocks playback and never touches the microphone.
       let unlocked;
       try {
         unlocked = r.startAudio();
@@ -482,19 +516,32 @@
         unlocked = Promise.reject(err);
       }
       Promise.resolve(unlocked).catch(() => {});
+      // A stale attempt frees its own room and returns the current snapshot; it touches nothing else.
+      const discardStale = async () => {
+        try {
+          await r.disconnect();
+        } catch {
+          // the room is abandoned
+        }
+        return snapshot();
+      };
       let credentials;
       try {
         credentials = await getToken();
+        if (!isCurrent()) return discardStale();
         await r.connect(credentials.url, credentials.token);
+        if (!isCurrent()) return discardStale();
         // RoomMetadataChanged does not fire for metadata already set at connect time, so apply it now.
         applyMetadata(r.metadata);
         await r.localParticipant.setMicrophoneEnabled(true);
+        if (!isCurrent()) return discardStale();
         joining = false;
         refreshAgent();
         emitter.emit("audio", { canPlayback: r.canPlaybackAudio === true });
         recompute();
         return snapshot();
       } catch (err) {
+        if (!isCurrent()) return discardStale();
         if (room === r) {
           try {
             await r.disconnect();
@@ -528,6 +575,7 @@
     }
 
     async function hangUp() {
+      attemptSeq += 1;
       const r = room;
       try {
         if (r) await r.disconnect();
@@ -559,9 +607,11 @@
     function destroy() {
       if (destroyed) return;
       destroyed = true;
+      attemptSeq += 1;
       if (target && typeof target.removeEventListener === "function") target.removeEventListener("pagehide", pageHideHandler);
       stopTimer();
       stopAllLevels();
+      removeAllRemoteElements(); // before the room is dropped, so the sink still sees a live call
       const r = room;
       room = null;
       if (r) Promise.resolve(r.disconnect()).catch(() => {});

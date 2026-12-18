@@ -108,7 +108,18 @@ function fakeAgent(identity, state) {
 
 function makeLK() {
   const lk = {
-    Room: FakeRoom,
+    order: [],
+    logLevels: [],
+    setLogLevel(level, loggerName) {
+      lk.order.push("setLogLevel");
+      lk.logLevels.push({ level, loggerName });
+    },
+    Room: class extends FakeRoom {
+      constructor(options) {
+        lk.order.push("new Room");
+        super(options);
+      }
+    },
     RoomEvent: EVENTS,
     ParticipantKind: { STANDARD: "standard", AGENT: "agent" },
     Track: { Kind: { Audio: "audio" }, Source: { Microphone: "microphone" } },
@@ -314,10 +325,86 @@ test("startAudio is invoked synchronously in join, before the token is awaited",
   assert.deepEqual(ctx.room().calls[1], ["connect", "wss://lk.example.invalid", "t-2"]);
 });
 
+test("the SDK log level is silenced before the first Room is constructed", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  assert.deepEqual(ctx.LK.order.slice(0, 2), ["setLogLevel", "new Room"]);
+  assert.deepEqual(ctx.LK.logLevels, [{ level: "silent", loggerName: undefined }]);
+});
+
+test("createCall refuses a library that cannot silence its logs", () => {
+  const LK = makeLK();
+  delete LK.setLogLevel;
+  assert.throws(() => createCall({ LK, isSecureContext: true, target: null }), /cannot silence its logs/);
+});
+
 test("join refuses an insecure context before any room is created", async () => {
   const ctx = setup({ isSecureContext: false });
   await assert.rejects(() => ctx.call.join(async () => ({ url: "x", token: "y" })), /https:\/\/ or localhost/);
   assert.equal(FakeRoom.instances.length, 0);
+});
+
+test("a token that arrives after hang up never enables the mic and the call stays ended", async () => {
+  const ctx = setup();
+  let resolveToken;
+  const joined = ctx.call.join(() => new Promise((resolve) => (resolveToken = resolve)));
+  const room = ctx.room();
+  await ctx.call.hangUp();
+  resolveToken({ url: "wss://lk.example.invalid", token: "late" });
+  const snap = await joined;
+  assert.equal(room.localParticipant.isMicrophoneEnabled, false);
+  assert.equal(room.calls.some((c) => c[0] === "connect"), false);
+  assert.equal(room.calls.some((c) => c[0] === "disconnect"), true);
+  assert.equal(snap.state, STATES.ENDED);
+  assert.equal(ctx.call.state, STATES.ENDED);
+  assert.equal(ctx.call.room, null);
+  assert.equal(ctx.seen.ended.length, 1);
+});
+
+test("a connect that resolves after hang up never enables the mic", async () => {
+  const ctx = setup();
+  let resolveConnect;
+  const LKRoomConnect = FakeRoom.prototype.connect;
+  FakeRoom.prototype.connect = function slowConnect(url, token) {
+    this.calls.push(["connect", url, token]);
+    return new Promise((resolve) => (resolveConnect = resolve));
+  };
+  try {
+    const joined = ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-3" }));
+    const room = ctx.room();
+    await new Promise((resolve) => setImmediate(resolve)); // the connect call is now pending
+    await ctx.call.hangUp();
+    resolveConnect();
+    await joined;
+    assert.equal(room.localParticipant.isMicrophoneEnabled, false);
+    assert.equal(room.calls.some((c) => c[0] === "disconnect"), true);
+    assert.equal(ctx.call.state, STATES.ENDED);
+  } finally {
+    FakeRoom.prototype.connect = LKRoomConnect;
+  }
+});
+
+test("an old attempt that resolves after a new join began leaves the new call alone", async () => {
+  const ctx = setup();
+  let resolveOld;
+  const oldJoin = ctx.call.join(() => new Promise((resolve) => (resolveOld = resolve)));
+  const oldRoom = ctx.room();
+  await ctx.call.hangUp();
+  await ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-new" }));
+  const newRoom = ctx.room();
+  assert.notEqual(newRoom, oldRoom);
+  assert.equal(ctx.call.state, STATES.CONNECTED);
+  resolveOld({ url: "wss://lk.example.invalid", token: "t-old" });
+  const snap = await oldJoin;
+  assert.equal(snap.state, STATES.CONNECTED);
+  assert.equal(ctx.call.room, newRoom);
+  assert.equal(ctx.call.state, STATES.CONNECTED);
+  assert.equal(ctx.call.snapshot().micOn, true);
+  assert.equal(newRoom.localParticipant.isMicrophoneEnabled, true);
+  assert.equal(newRoom.calls.some((c) => c[0] === "disconnect"), false);
+  assert.equal(oldRoom.calls.some((c) => c[0] === "connect"), false);
+  assert.equal(oldRoom.calls.some((c) => c[0] === "disconnect"), true);
+  assert.equal(ctx.seen.ended.length, 1);
 });
 
 test("prepare warms the connection with the URL only", async () => {
@@ -454,6 +541,66 @@ test("remote audio is attached through the caller's sink and removed on unsubscr
   ctx.room().emit(EVENTS.TrackUnsubscribed, track);
   assert.deepEqual(ctx.seen.removed, [element]);
   assert.equal(element.removed, 1);
+});
+
+test("an unsubscribe removes the element once; a second unsubscribe and hang up do not remove it again", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  const element = { removed: 0, remove() { this.removed += 1; } };
+  const track = { kind: "audio", sid: "TR_6", attach: () => element, detach: () => [] };
+  ctx.room().emit(EVENTS.TrackSubscribed, track, {}, { kind: "standard" });
+  ctx.room().emit(EVENTS.TrackUnsubscribed, track);
+  ctx.room().emit(EVENTS.TrackUnsubscribed, track);
+  await ctx.call.hangUp();
+  assert.equal(element.removed, 1);
+  assert.deepEqual(ctx.seen.removed, [element]);
+});
+
+test("hang up removes remote audio the SDK no longer reports as attached", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  const element = { removed: 0, remove() { this.removed += 1; } };
+  // detach() returns [] here, as it does in the SDK after it has detached the track.
+  const track = { kind: "audio", sid: "TR_7", attach: () => element, detach: () => [] };
+  ctx.room().emit(EVENTS.TrackSubscribed, track, {}, { kind: "standard" });
+  await ctx.call.hangUp();
+  assert.equal(element.removed, 1);
+  assert.deepEqual(ctx.seen.removed, [element]);
+});
+
+test("destroy removes remote audio through the sink while the room is still set", async () => {
+  const removedWithRoom = [];
+  const ctx = setup({
+    onAudioElementRemoved: (el) => removedWithRoom.push({ el, roomAlive: ctx.call.room !== null }),
+  });
+  await joinCall(ctx);
+  const element = { removed: 0, remove() { this.removed += 1; } };
+  const track = { kind: "audio", sid: "TR_8", attach: () => element, detach: () => [] };
+  ctx.room().emit(EVENTS.TrackSubscribed, track, {}, { kind: "standard" });
+  ctx.call.destroy();
+  assert.equal(element.removed, 1);
+  assert.equal(removedWithRoom.length, 1);
+  assert.equal(removedWithRoom[0].el, element);
+  assert.equal(removedWithRoom[0].roomAlive, true);
+  assert.equal(ctx.call.room, null);
+});
+
+test("an unrelated track unsubscribing leaves the agent meter running", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  const agentTrack = { kind: "audio", sid: "TR_AGENT", mediaStreamTrack: {}, attach: () => ({ remove() {} }), detach: () => [] };
+  const guestTrack = { kind: "audio", sid: "TR_GUEST", mediaStreamTrack: {}, attach: () => ({ remove() {} }), detach: () => [] };
+  ctx.room().emit(EVENTS.TrackSubscribed, agentTrack, {}, { kind: "agent" });
+  ctx.room().emit(EVENTS.TrackSubscribed, guestTrack, {}, { kind: "standard" });
+  ctx.room().emit(EVENTS.TrackUnsubscribed, guestTrack);
+  ctx.clock.advance(101);
+  assert.equal(ctx.seen.levels.length, 3);
+  assert.equal(ctx.LK.cleanups, 0);
+  ctx.room().emit(EVENTS.TrackUnsubscribed, agentTrack);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctx.LK.cleanups, 1);
+  ctx.clock.advance(200);
+  assert.equal(ctx.seen.levels.length, 3);
 });
 
 test("the agent audio track starts a 30 fps level meter with the RMS settings", async () => {
