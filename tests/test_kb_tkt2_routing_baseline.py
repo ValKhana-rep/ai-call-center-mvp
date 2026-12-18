@@ -67,7 +67,8 @@ def test_hundred_case_baseline() -> None:
     metrics = dict.fromkeys(BASELINE, 0)
     for case in cases():
         decision = RULES.route(case["category"], case["text"])
-        assert decision.team == RULES.FRONT_DESK, case["id"]  # Council C1: every AI ticket routes there
+        # Council C1: every AI ticket routes there
+        assert decision.team == RULES.FRONT_DESK, case["id"]
         expected = case["expected"]
         got = (decision.native_team, decision.priority, decision.critical)
         want = (expected["team"], expected["priority"], expected["critical"])
