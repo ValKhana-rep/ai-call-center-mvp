@@ -661,6 +661,11 @@ async def test_a_long_digit_run_split_across_turns_is_not_stored() -> None:
         # A valid card (4111111111111111) split 13+3 after an unrelated "12".
         (["room 12", "4111 1111 1111 1", "111"], ["room 12", "4111 1111 1111 1", "111"]),
         (["the ref is two three four five", "six seven"], ["two three four five", "six seven"]),
+        # Punctuation at the break does not stop the join (P2), in either direction.
+        (["card 4111 1111 1111 1,", "111"], ["4111 1111 1111 1", "111"]),
+        (["is it 1234?", "56"], ["1234", "56"]),
+        (["my ref is 12;", "34!"], ["my ref is 12", "34!"]),
+        (["ref 1234:", "- 56"], ["1234", "56"]),
     ],
 )
 async def test_a_number_split_across_turns_leaves_no_fragment_in_the_stored_body(
@@ -673,6 +678,36 @@ async def test_a_number_split_across_turns_leaves_no_fragment_in_the_stored_body
     for fragment in fragments:
         assert fragment not in body
     assert "[redacted:" in body
+
+
+async def test_a_guest_split_with_an_ai_turn_between_the_halves_is_not_stored() -> None:
+    # The guest says the halves of a reference, and the receptionist speaks in between (P3).
+    buffer, clock = _transcript_of(
+        [
+            user("my ref is 56", BASE),
+            assistant("Go on.", BASE + timedelta(seconds=1)),
+            user("78", BASE + timedelta(seconds=2)),
+        ]
+    )
+    body = await _stored_body(buffer, clock, IssuedCodes())
+    assert "my ref is 56" not in body and "78" not in body
+    assert '"text": "my ref is [redacted:number]"' in body
+    assert '"text": "[redacted:number]"' in body
+
+
+async def test_a_receptionist_split_with_a_guest_turn_between_the_halves_is_not_stored() -> None:
+    # The receptionist reads a reference in two turns, and the guest speaks in between (P3).
+    buffer, clock = _transcript_of(
+        [
+            assistant("the ref is 56", BASE),
+            user("thanks", BASE + timedelta(seconds=1)),
+            assistant("78 is noted", BASE + timedelta(seconds=2)),
+        ]
+    )
+    body = await _stored_body(buffer, clock, IssuedCodes())
+    assert "the ref is 56" not in body and "78 is noted" not in body
+    assert '"text": "the ref is [redacted:number]"' in body
+    assert '"text": "[redacted:number] is noted"' in body
 
 
 async def test_a_five_and_three_split_read_back_by_the_ai_is_not_stored() -> None:

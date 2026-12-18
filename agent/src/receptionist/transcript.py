@@ -86,13 +86,18 @@ _SPOKEN: Final[dict[str, tuple[str, ...]]] = {
 }
 _SEPARATOR: Final = r"[\s,.\-]*"
 # The joined speech of adjacent turns: a turn can carry part of a code, of a card or of a digit
-# run. A turn break separates like a space.
+# run. A turn break separates like a space. The punctuation and whitespace at the edge of a turn
+# ("4111 1111 1,", "is it 1234?") are not part of the joined speech: they are left out of the join
+# and kept in the stored text.
 _TURN_JOIN: Final = "\n"
-_DIGIT: Final = re.compile(r"\d")
+_TURN_EDGE: Final = " \t\r\n\f\v,.:;?!-"
+_DIGIT: Final = re.compile(r"[0-9]")
 # The characters a card or a digit run may have between its digits.
 _RUN_GAP: Final = re.compile(r"[\s().-]*")
 # When matches overlap, the kind that ranks highest is kept.
 _KIND_RANK: Final[dict[str, int]] = {"code": 3, "card": 2, "number": 1}
+# The rules of the cross-turn pass (the issued codes are matched in the joined text as well).
+_CROSS_RULES: Final = frozenset({"code", "card", "number"})
 
 WriterState = Literal["pending", "stored", "skipped", "lost", "refused"]
 
@@ -230,8 +235,8 @@ def _crosses(start: int, end: int, joins: list[int]) -> bool:
     return index < len(joins) and joins[index] < end
 
 
-def _card_windows(joined: str, joins: list[int], *, crossing_only: bool) -> list[tuple[int, int]]:
-    """Every Luhn-valid 13-19 digit window of the joined digit runs.
+def _card_windows(joined: str, joins: list[int]) -> list[tuple[int, int]]:
+    """Every Luhn-valid 13-19 digit window of the joined digit runs that crosses a turn break.
 
     A run is digits separated only by ``_RUN_GAP``. Each window is tested on its own, so a greedy
     run that fails Luhn as a whole (a previous turn's "12" in front of a card) does not hide the
@@ -249,7 +254,7 @@ def _card_windows(joined: str, joins: list[int], *, crossing_only: bool) -> list
         for first in range(len(run)):
             for last in range(first + 12, min(first + 19, len(run))):
                 start, end = run[first], run[last] + 1
-                if crossing_only and not _crosses(start, end, joins):
+                if not _crosses(start, end, joins):
                     continue
                 digits = "".join(joined[position] for position in run[first : last + 1])
                 if luhn_valid(digits):
@@ -275,54 +280,58 @@ def redact_across(
     texts: list[str],
     codes: IssuedCodes,
     rules: frozenset[str],
-    *,
-    crossing_only: bool = False,
 ) -> tuple[list[str], dict[str, int]]:
     """Redact the sensitive runs that span adjacent turns (the speech of one call, in order).
 
-    The turns are joined with a turn break and matched with the ``rules`` ("code", "card",
-    "number": the issued codes, the Luhn-valid cards, the digit and spoken digit runs). Each
-    matched piece is replaced in the turn it falls in, and each match is counted once. With
-    ``crossing_only`` the card and number matches are kept only when they contain a turn break:
-    a match inside one turn is left to ``redact_text``, which sees the whole turn. Pure.
+    Each turn is taken without its edge punctuation and whitespace (``_TURN_EDGE``); the bodies
+    are joined with a turn break and matched with the ``rules`` ("code", "card", "number": the
+    issued codes, the Luhn-valid cards, the digit and spoken digit runs). A card or number match
+    is kept only when it contains a turn break: a match inside one turn is left to ``redact_text``,
+    which sees the whole turn. Each kept match is replaced in the turn body it falls in, the edge
+    punctuation stays, and each match is counted once. Pure.
     """
+    bodies = [text.strip(_TURN_EDGE) for text in texts]
+    leads = [len(text) - len(text.lstrip(_TURN_EDGE)) for text in texts]
     starts: list[int] = []
     position = 0
-    for text in texts:
+    for body in bodies:
         starts.append(position)
-        position += len(text) + len(_TURN_JOIN)
-    joined = _TURN_JOIN.join(texts)
+        position += len(body) + len(_TURN_JOIN)
+    joined = _TURN_JOIN.join(bodies)
     joins = [start - len(_TURN_JOIN) for start in starts[1:]]
     spans: list[tuple[int, int, str]] = []
     if "code" in rules:
         for pattern in codes.patterns():
             spans.extend((m.start(), m.end(), "code") for m in pattern.finditer(joined))
     if "card" in rules:
-        windows = _card_windows(joined, joins, crossing_only=crossing_only)
+        windows = _card_windows(joined, joins)
         spans.extend((start, end, "card") for start, end in windows)
     if "number" in rules:
         for pattern in (NUMBER, SPOKEN_RUN):
             for match in pattern.finditer(joined):
-                if not crossing_only or _crosses(match.start(), match.end(), joins):
+                if _crosses(match.start(), match.end(), joins):
                     spans.append((match.start(), match.end(), "number"))
     merged = _merge_spans(spans)
     counts: dict[str, int] = {}
     for _, _, kind in merged:
         counts[kind] = counts.get(kind, 0) + 1
     redacted: list[str] = []
-    for text, start in zip(texts, starts, strict=True):
-        end = start + len(text)
+    for text, body, lead, start in zip(texts, bodies, leads, starts, strict=True):
+        if not body:
+            redacted.append(text)
+            continue
+        end = start + len(body)
         pieces: list[str] = []
         cursor = 0
         for span_start, span_end, kind in merged:
             lo, hi = max(span_start, start), min(span_end, end)
             if lo >= hi:
                 continue
-            pieces.append(text[cursor : lo - start])
+            pieces.append(body[cursor : lo - start])
             pieces.append(PLACEHOLDER.format(kind=kind))
             cursor = hi - start
-        pieces.append(text[cursor:])
-        redacted.append("".join(pieces))
+        pieces.append(body[cursor:])
+        redacted.append(text[:lead] + "".join(pieces) + text[lead + len(body) :])
     return redacted, counts
 
 
@@ -450,17 +459,22 @@ class CallTranscript:
             segments.append(segment)
         # The speech turns in call order (markers and staff intervals are not speech and do not
         # separate them). A sensitive run can be split across turns, so the issued codes, the
-        # cards and the digit runs that cross a turn break are matched over the raw joined turns
-        # first. Then each turn is redacted on its own. Masking inside a turn only adds
-        # placeholders, which are not digits, so no digit run can newly cross a break.
+        # cards and the digit runs that cross a turn break are matched over the joined turns
+        # first: all of them, then the guest's turns alone and the receptionist's turns alone (a
+        # turn of the other speaker between two halves does not stop the join). Then each turn is
+        # redacted on its own. Masking inside a turn only adds placeholders, which are not digits,
+        # so no digit run can newly cross a break.
         texts = [segments[index]["text"] for index in speech]
-        texts, found = redact_across(
-            texts,
-            codes,
-            frozenset({"code", "card", "number"}),
-            crossing_only=True,
-        )
+        kinds = [segments[index]["kind"] for index in speech]
+        texts, found = redact_across(texts, codes, _CROSS_RULES)
         _add_counts(counts, found)
+        for kind in ("guest", "ai"):
+            where = [position for position, name in enumerate(kinds) if name == kind]
+            speech_part = [texts[position] for position in where]
+            part, found = redact_across(speech_part, codes, _CROSS_RULES)
+            _add_counts(counts, found)
+            for position, text in zip(where, part, strict=True):
+                texts[position] = text
         for position, text in enumerate(texts):
             redacted, found = redact_text(text, codes)
             texts[position] = redacted
