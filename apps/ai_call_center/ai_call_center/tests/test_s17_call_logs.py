@@ -124,7 +124,11 @@ class CallLogTestCase(CallTestCase):
 
 	def deal_listing(self, contact: str) -> str:
 		"""A CRM Deal whose ``contacts`` table lists ``contact``; left uncommitted, so the cleanup rolls it back."""
-		statuses = frappe.get_all("CRM Deal Status", pluck="name", limit=1)
+		statuses = frappe.get_all("CRM Deal Status", filters={"type": "Open"}, pluck="name", limit=1)
+		if not statuses:  # no Open status here: any non-Lost one (a Lost deal needs a lost_reason)
+			statuses = frappe.get_all(
+				"CRM Deal Status", filters={"type": ["!=", "Lost"]}, pluck="name", limit=1
+			)
 		deal = frappe.get_doc(
 			{
 				"doctype": CRM_DEAL,
@@ -135,21 +139,24 @@ class CallLogTestCase(CallTestCase):
 		return str(deal.name)
 
 	def grant(self, session_id: str, ticket: str, staff_user: str, status: str = "consumed") -> None:
-		"""An AI Handoff Grant of this session (``consumed``: what ``handoff.complete`` leaves)."""
+		"""An AI Handoff Grant of this session (``consumed``: what ``handoff.complete`` leaves).
+
+		``AIHandoffGrant.before_insert`` stamps the inserting user as grantee and ``pending``, so the fixture
+		inserts the row and then sets the grantee and terminal status as ``request_grant`` and ``consume`` do."""
 		values = {
 			"doctype": GRANT,
 			"session": session_id,
 			"ticket": ticket,
-			"staff_user": staff_user,
 			"token_hash": unique("grant"),
 			"expires_at": now_datetime() + timedelta(hours=1),
-			"status": status,
-			"consumed_at": now_datetime() if status == "consumed" else None,
 		}
 		with trusted_write():
-			frappe.get_doc(values).insert(ignore_permissions=True)
-
-
+			doc = frappe.get_doc(values).insert(ignore_permissions=True)
+		terminal: dict[str, Any] = {"staff_user": staff_user, "status": status}
+		if status == "consumed":
+			terminal["consumed_at"] = now_datetime()
+		frappe.db.set_value(GRANT, doc.name, terminal, update_modified=False)
+		frappe.db.commit()
 
 
 class TestCallLogStart(CallLogTestCase):
@@ -575,7 +582,6 @@ class TestCallLogKeyedHttp(CallLogTestCase):
 		self.assertEqual((int(tp.duration), int(crm.duration)), (180, 180))
 		self.assertEqual(tp.receiver, self.runtime.user)  # no staff joined: the runtime user stays
 
-
 	def test_an_end_without_started_at_is_refused_and_writes_nothing(self) -> None:
 		"""started_at is required (400 without it): a never-connected call has no connect time and no rows."""
 		session_id, session = self.session()
@@ -595,6 +601,7 @@ class TestCallLogKeyedHttp(CallLogTestCase):
 			)
 		)
 		expired_at = sessions.utcnow() - timedelta(hours=1)
+		frappe.db.rollback()  # fresh snapshot: the start was committed by the HTTP request (MariaDB 1020 otherwise)
 		frappe.db.set_value(sessions.SESSION_DOCTYPE, session_id, "expires_at", expired_at)
 		frappe.db.commit()
 		refused = self.keyed(
