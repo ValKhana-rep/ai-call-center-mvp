@@ -328,6 +328,22 @@ test("CLI: no evidence exits 1, writes the report, prints no key value", () => {
   assert.equal(report.rows.length, P_ROWS.length + 6);
 });
 
+test("runPreflight: a probe error yields exactly one P-10 row, FAIL, carrying the error", () => {
+  const d = dir();
+  const report = runPreflight({ evidenceDir: d, evidence: fullEvidence(d), budget: goodBudget(), ledgerPath: freshLedger(), env: {}, cm: brainCm, probeSeconds: -1 });
+  const p10 = report.rows.filter((r) => r.id === "P-10");
+  assert.equal(p10.length, 1);
+  assert.equal(p10[0].status, "FAIL");
+  assert.match(p10[0].detail, /probe error/);
+  assert.equal(report.dispatch_allowed, false);
+});
+
+test("CLI: a --budget path that does not exist is refused with exit 2", () => {
+  const d = dir();
+  const res = spawnSync(process.execPath, [CLI, "--evidence-dir", d, "--ledger", freshLedger(), "--budget", join(dir(), "absent.json")], { encoding: "utf8" });
+  assert.equal(res.status, 2);
+});
+
 test("CLI: relative paths are refused with exit 2", () => {
   const res = spawnSync(process.execPath, [CLI, "--evidence-dir", "relative"], { encoding: "utf8" });
   assert.equal(res.status, 2);
