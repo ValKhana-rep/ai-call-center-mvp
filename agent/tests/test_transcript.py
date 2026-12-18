@@ -508,7 +508,7 @@ def test_terminal_codes_are_the_contract_expiry_codes_plus_the_local_one() -> No
         "ai_session_ended",
         "session_ended",
     }
-    assert TERMINAL == expected
+    assert expected == TERMINAL
 
 
 def test_the_transcript_reprs_show_counts_only() -> None:
