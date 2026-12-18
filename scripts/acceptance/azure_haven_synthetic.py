@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime as dt
+import importlib
 import json
 import re
 import sys
@@ -304,7 +305,8 @@ def missing_reference_records(backend: Backend) -> list[str]:
 
 
 def load_fixtures(path: Path = FIXTURES_PATH) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return data
 
 
 # ---------------------------------------------------------------------------------------- loader
@@ -601,7 +603,7 @@ class InMemoryBackend:
         self.writes = 0
         self.commits = 0
         self._seq = 0
-        self._snapshots: list[tuple[dict, dict]] = []
+        self._snapshots: list[tuple[Any, Any]] = []
         self.statuses = {s: {"category": s} for s in TICKET_STATUSES}
 
     # reference data
@@ -629,7 +631,10 @@ class InMemoryBackend:
             raise RuntimeError("injected failure")
         self._seq += 1
         prefix = doctype.replace(" ", "")[:6].upper()
-        name = values["customer_name"] if doctype == "Customer" else f"{prefix}-{self._seq:04d}"
+        if doctype == "Customer":
+            name: str = values["customer_name"]
+        else:
+            name = f"{prefix}-{self._seq:04d}"
         if name in self.records[doctype]:
             raise DuplicateNameError(name)
         row = copy.deepcopy(values)
@@ -700,12 +705,11 @@ class FrappeBackend:
     """
 
     def __init__(self, site: str) -> None:
-        import frappe
-
-        self.frappe = frappe
-        frappe.init(site=site)
-        frappe.connect()
-        frappe.set_user("Administrator")
+        # importlib, not an import statement: mypy strict has no frappe stubs in this env.
+        self.frappe: Any = importlib.import_module("frappe")
+        self.frappe.init(site=site)
+        self.frappe.connect()
+        self.frappe.set_user("Administrator")
 
     def exists(self, doctype: str, name: str) -> bool:
         return bool(self.frappe.db.exists(doctype, name))
@@ -714,7 +718,7 @@ class FrappeBackend:
         return self.frappe.db.get_value(doctype, name, field)
 
     def find_ref(self, doctype: str, ref: str) -> str | None:
-        rows = self.frappe.get_all(
+        rows: list[str] = self.frappe.get_all(
             "Tag Link",
             filters={"document_type": doctype, "tag": ref_tag(ref)},
             pluck="document_name",
@@ -723,7 +727,7 @@ class FrappeBackend:
         return rows[0] if rows else None
 
     def _tag(self, doctype: str, name: str, ref: str) -> None:
-        from frappe.desk.doctype.tag.tag import add_tag
+        add_tag = importlib.import_module("frappe.desk.doctype.tag.tag").add_tag
 
         add_tag(TAG, doctype, name)
         add_tag(ref_tag(ref), doctype, name)
@@ -736,8 +740,9 @@ class FrappeBackend:
             for row in values.get(key, []):
                 doc.append(key, row)
         doc.insert(ignore_permissions=True)
-        self._tag(doctype, doc.name, ref)
-        return doc.name
+        name: str = doc.name
+        self._tag(doctype, name, ref)
+        return name
 
     def save_doc(self, doctype: str, name: str, values: dict[str, Any]) -> None:
         doc = self.frappe.get_doc(doctype, name)
@@ -748,17 +753,21 @@ class FrappeBackend:
         self.frappe.db.set_value(doctype, name, values, update_modified=False)
 
     def hd_customer_for(self, customer_name: str) -> str | None:
-        return self.frappe.db.get_value("HD Customer", {"erpnext_customer": customer_name}, "name")
+        found: str | None = self.frappe.db.get_value(
+            "HD Customer", {"erpnext_customer": customer_name}, "name"
+        )
+        return found
 
     def tag(self, doctype: str, name: str, ref: str) -> None:
         self._tag(doctype, name, ref)
 
     def _tagged_names(self, doctype: str) -> list[str]:
-        return self.frappe.get_all(
+        names: list[str] = self.frappe.get_all(
             "Tag Link",
             filters={"document_type": doctype, "tag": TAG},
             pluck="document_name",
         )
+        return names
 
     def count_tagged(self, doctype: str) -> int:
         return len(self._tagged_names(doctype))
@@ -767,7 +776,10 @@ class FrappeBackend:
         names = self._tagged_names(doctype)
         if not names:
             return []
-        return self.frappe.get_all(doctype, filters={"name": ["in", names]}, fields=["*"])
+        rows: list[dict[str, Any]] = self.frappe.get_all(
+            doctype, filters={"name": ["in", names]}, fields=["*"]
+        )
+        return rows
 
     def savepoint(self) -> None:
         self.frappe.db.savepoint("azh_step")
