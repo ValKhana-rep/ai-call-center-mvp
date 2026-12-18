@@ -399,6 +399,25 @@ test("hold comes from room metadata and drives on-hold", async () => {
   assert.equal(ctx.call.state, STATES.AI_SPEAKING);
 });
 
+test("metadata already on hold at connect time applies immediately after join", async () => {
+  const ctx = setup();
+  const LKRoomConnect = FakeRoom.prototype.connect;
+  FakeRoom.prototype.connect = async function connectWithHold(url, token) {
+    this.calls.push(["connect", url, token]);
+    this.metadata = '{"epoch":3,"hold":true}';
+    this.emit(EVENTS.ConnectionStateChanged, "connected");
+  };
+  try {
+    await joinCall(ctx);
+  } finally {
+    FakeRoom.prototype.connect = LKRoomConnect;
+  }
+  assert.equal(ctx.call.hold, true);
+  assert.equal(ctx.call.epoch, 3);
+  assert.equal(ctx.call.state, STATES.ON_HOLD);
+  assert.deepEqual(ctx.seen.hold, [{ hold: true, epoch: 3 }]);
+});
+
 test("stale epochs and unusable metadata are ignored", async () => {
   const ctx = setup();
   await joinCall(ctx);

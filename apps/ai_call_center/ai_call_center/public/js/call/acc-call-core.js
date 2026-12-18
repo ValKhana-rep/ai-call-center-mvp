@@ -486,6 +486,8 @@
       try {
         credentials = await getToken();
         await r.connect(credentials.url, credentials.token);
+        // RoomMetadataChanged does not fire for metadata already set at connect time, so apply it now.
+        applyMetadata(r.metadata);
         await r.localParticipant.setMicrophoneEnabled(true);
         joining = false;
         refreshAgent();
