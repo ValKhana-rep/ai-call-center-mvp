@@ -90,7 +90,7 @@ def test_only_the_session_policy_builds_room_options_for_the_agent_session() -> 
     sites = {
         path.relative_to(src).as_posix()
         for path in src.rglob("*.py")
-        if re.search(r"RoomOptions\(|room_options\s*=", path.read_text(encoding="utf-8"))
+        if re.search(r"Room(?:Input|Output)?Options\(|room_options\s*=", path.read_text(encoding="utf-8"))
     }
     assert sites == {"receptionist/session_policy.py"}
 
