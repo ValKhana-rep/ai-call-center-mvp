@@ -214,9 +214,8 @@ def verify_admission(token: str, key: bytes, *, now: float, campaign: str) -> Ad
     ):
         raise AdmissionInvalid("claims")
     # schema: round 0 is the canary (preflight) dispatch, and only it
-    if (rnd == 0) != (kind == KIND_CANARY) or (
-        scenario == SCENARIO_CANARY and kind != KIND_CANARY
-    ):
+    is_canary = kind == KIND_CANARY
+    if (rnd == 0) != is_canary or (scenario == SCENARIO_CANARY and not is_canary):
         raise AdmissionInvalid("kind")
 
     return AdmissionClaims(

@@ -179,10 +179,8 @@ class Reservation:
     max_call_s: int
 
     def __repr__(self) -> str:
-        return (
-            f"Reservation(kind={self.kind!r}, round={self.round}, "
-            f"minutes={self.reserved_minutes})"
-        )
+        shown = f"kind={self.kind!r}, round={self.round}, minutes={self.reserved_minutes}"
+        return f"Reservation({shown})"
 
 
 @dataclass(frozen=True, repr=False)
@@ -198,10 +196,8 @@ class CallView:
     max_call_s: int
 
     def __repr__(self) -> str:
-        return (
-            f"CallView(state={self.state!r}, minutes={self.reserved_minutes}, "
-            f"kind={self.kind!r})"
-        )
+        shown = f"state={self.state!r}, minutes={self.reserved_minutes}, kind={self.kind!r}"
+        return f"CallView({shown})"
 
 
 @dataclass(frozen=True, repr=False)
@@ -775,7 +771,7 @@ def _admit(args: argparse.Namespace) -> int:
     """Mint one campaign admission JWT into a new mode-600 file. Prints no token, jti or key."""
     try:
         key = admission_key_bytes(Path(args.key_file).read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
+    except OSError, ValueError:
         print("refused: key", file=sys.stderr)
         return 2
     if not 1 <= args.lifetime_s <= ADMISSION_MAX_LIFETIME_S:

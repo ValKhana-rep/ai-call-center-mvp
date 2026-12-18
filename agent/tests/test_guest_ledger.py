@@ -454,7 +454,7 @@ def test_two_sessions_sum_into_one_settle(tmp_path: Path) -> None:
     assert usage is not None and usage.input_tokens == 3000
     assert ledger.settle(reservation.id, usage, now=clock.now + 10) is True
     cost = reservation_rows(ledger)[0]["actual_cost_micros"]
-    other = MeasuredUsage.from_fields({key: "999999" for key in summed}, model_sessions=1)
+    other = MeasuredUsage.from_fields(dict.fromkeys(summed, "999999"), model_sessions=1)
     assert other is not None
     assert ledger.settle(reservation.id, other, now=clock.now + 9999) is True  # first wins
     assert reservation_rows(ledger)[0]["actual_cost_micros"] == cost
@@ -482,8 +482,8 @@ def test_unmeasurable_usage_settles_the_full_reservation(
     )
     usage: MeasuredUsage | None = None
     if fields is not None:
-        base = {key: "10" for key in ("llm_in", "llm_in_audio", "llm_in_text")}
-        base.update({key: "10" for key in ("llm_out", "llm_out_audio", "llm_out_text")})
+        base = dict.fromkeys(("llm_in", "llm_in_audio", "llm_in_text"), "10")
+        base.update(dict.fromkeys(("llm_out", "llm_out_audio", "llm_out_text"), "10"))
         base["llm_out_reasoning"] = "10"
         if fields == "unavailable":
             base["llm_in"] = "unavailable"
