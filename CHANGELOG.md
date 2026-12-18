@@ -980,3 +980,7 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Maximum call duration: the room is deleted at the scenario cap or the global maximum, whichever is shorter.
 - Live harness runs refuse before any reservation: "live tokens come from the worker call-token endpoint".
 - S1-8 (W9): protected `AI Call Transcript` DocType, `transcripts.store_transcript` (runtime-only, keyed, one per session), deny-first read predicate, 30-day retention, redaction (`call_redaction.redact_transcript`); Insights excludes the table.
+## Unreleased: feat(acceptance): tagged round reset (S3-6)
+
+- S3-6 tagged round reset: `scripts/acceptance/acc_round_reset.py` (dry run, confirmed apply, attribution by `tag`, compare with P-07). Default mode deletes nothing and writes no RETAINED doctype; hard delete is behind `--hard-delete` and a fresh backup marker and needs owner OK.
+- S3-6 review fixes (Sol, PR #99): a Contact is never hard-deleted (its on_trash hook writes protected rows); an Appointment action is refused when its linked Event is out of this run's scope, and the Event is planned and revalidated; attribution needs trusted call-to-round evidence and synthetic provenance on every record; the engine refuses unless the backend is the allowlisted demo site, and the confirmation hash binds the site; both apply modes need a fresh site-matched backup marker, checked in the inner engine.
