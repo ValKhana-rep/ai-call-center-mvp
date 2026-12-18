@@ -15,7 +15,7 @@ from receptionist.tools import search_kb
 from tests.contract_fake import FakeSite
 from tests.fake_llm import FakeLLM, FakeLLMResponse
 
-GREETING = "Hello, you have reached the virtual receptionist. How can I help?"
+GREETING = "Hello, you have reached the Azure Haven AI receptionist. How can I help?"
 QUESTION = "When are you open?"
 ANSWER = "We are open Monday to Friday from nine to five."
 
