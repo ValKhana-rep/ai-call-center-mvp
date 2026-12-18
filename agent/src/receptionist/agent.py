@@ -47,7 +47,12 @@ from receptionist.caller_channel import (
     pin_first_identity,
     pin_when_linked,
 )
-from receptionist.config import ConfigError, load_handoff_settings, load_settings
+from receptionist.config import (
+    ConfigError,
+    load_handoff_settings,
+    load_settings,
+    load_spend_settings,
+)
 from receptionist.contract import (
     BookingAction,
     EscalationRequestType,
@@ -77,6 +82,7 @@ from receptionist.session_policy import (
     start_session,
 )
 from receptionist.session_runtime import EXTERNAL_REF_MAX, SessionRuntime
+from receptionist.spend import CallSpendGuard
 from receptionist.usage import CallUsage
 from receptionist.verification import VerificationEntry, VerificationRuntime
 from receptionist.voice import VoiceStack, build_voice
@@ -578,7 +584,14 @@ async def receptionist_session(ctx: JobContext) -> None:
     install_log_redaction()  # job processes start here (dev/start); idempotent
     ctx.log_context_fields = {"room": ctx.room.name}
     settings = load_settings()
-    voice = build_voice(settings)  # no network call; the provider connects at session start
+    # S2-7 spend guard (spec 2.5): a required guard with invalid settings refuses the job.
+    try:
+        spend = load_spend_settings(settings.voice.provider)
+    except ConfigError as exc:
+        logger.error("spend guard not configured (%s)", exc)
+        ctx.shutdown(reason="spend guard not configured")
+        return
+    voice = build_voice(settings, spend)  # no network call; the provider connects at session start
     frappe = FrappeClient(
         settings.frappe_base_url,
         settings.receptionist,
@@ -606,8 +619,19 @@ async def receptionist_session(ctx: JobContext) -> None:
     # the agent's tools, instructions, runtime and RPC channel are identical on both. Building
     # the session makes no network call.
     session: AgentSession[None] = AgentSession(**voice.session_options)
-    usage = CallUsage(voice.info)
+    # The worker's own cost guard (S2-7): attached before the session starts, so it sees every
+    # usage event. It ends the call through ctx.shutdown; the harness checks the budget line.
+    guard: CallSpendGuard | None = None
+    if spend is not None:
+        guard = CallSpendGuard(
+            spend,
+            ctx.room.name,
+            end_call=lambda reason: ctx.shutdown(reason=f"spend guard: {reason}"),
+        )
+    usage = CallUsage(voice.info, room=ctx.room.name, guard=guard)
     usage.attach(session)
+    if guard is not None:
+        guard.attach(session)
 
     def on_voice_closed(event: CloseEvent) -> None:
         if log_voice_error(voice, event):
@@ -623,6 +647,14 @@ async def receptionist_session(ctx: JobContext) -> None:
         # a completed handoff the runtime is already closed and this changes nothing.
         nonlocal shutting_down
         shutting_down = True
+        if guard is not None:
+            # Close the model session first: a generation that starts while it is still open
+            # would be neither metered nor charged once the guard is closed.
+            try:
+                await session.aclose()
+            except Exception as exc:  # the guard closes and the line is written regardless
+                logger.warning("session not closed before the usage line (%s)", type(exc).__name__)
+            guard.close()  # timers off, outstanding unmetered turns charged, before the final line
         try:
             usage.emit(session.usage)  # one secret-free usage line per call (INF-01)
         except Exception as exc:  # measurement never blocks the call log or end_session
@@ -653,6 +685,8 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
     # No recording, traces, logs or transcript; audio-only room input (see session_policy).
     await start_session(session, receptionist, ctx.room)
+    if guard is not None and not guard.bind_current() and not guard.bound:
+        logger.warning("spend guard not bound to a realtime session yet; binds on first speech")
 
     linked_identity = linked_identity_of(session)
     # The first participant the SDK links is the caller for the whole call; the audio input is

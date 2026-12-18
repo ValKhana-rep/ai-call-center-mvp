@@ -22,9 +22,12 @@ from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import google
 
 from receptionist.config import (
+    DEFAULT_CONTEXT_TRIGGER_TOKENS,
     DEFAULT_GEMINI_API_VERSION,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     AgentSettings,
     ConfigError,
+    SpendSettings,
     VoiceInfo,
     voice_info,
 )
@@ -47,7 +50,7 @@ class VoiceStack:
     failure_hint: str
 
 
-def build_voice(settings: AgentSettings) -> VoiceStack:
+def build_voice(settings: AgentSettings, spend: SpendSettings | None = None) -> VoiceStack:
     voice = settings.voice
     info = voice_info(voice, settings.llm)
     if voice.provider == "gemini-live":
@@ -60,6 +63,8 @@ def build_voice(settings: AgentSettings) -> VoiceStack:
             if voice.thinking_level
             else NOT_GIVEN  # the provider's default; reasoning is never switched off
         )
+        trigger = spend.context_trigger_tokens if spend else DEFAULT_CONTEXT_TRIGGER_TOKENS
+        max_output = spend.max_output_tokens if spend else DEFAULT_MAX_OUTPUT_TOKENS
         realtime = google.realtime.RealtimeModel(
             model=voice.model,
             voice=voice.voice_name,
@@ -67,6 +72,13 @@ def build_voice(settings: AgentSettings) -> VoiceStack:
             vertexai=False,  # the Gemini API only; GOOGLE_GENAI_USE_VERTEXAI is not honoured
             thinking_config=thinking,
             api_version=voice.api_version or DEFAULT_GEMINI_API_VERSION,
+            # S2-7 spend cap (spec 2.2): sliding-window compression at the trigger, and the reply
+            # cap. Plugin names from livekit-plugins-google 1.8.12 (realtime_api.py:265, :276).
+            context_window_compression=genai_types.ContextWindowCompressionConfig(
+                trigger_tokens=trigger,
+                sliding_window=genai_types.SlidingWindow(target_tokens=trigger // 2),
+            ),
+            max_output_tokens=max_output,
             # The plugin sends it as speech_config.language_code (realtime_api.py:1506); not given
             # = no code is sent. The instructions pin English either way.
             language=voice.language or NOT_GIVEN,

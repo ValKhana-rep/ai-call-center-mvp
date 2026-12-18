@@ -1,3 +1,18 @@
+## Unreleased: harness spend cap (S2-7 Sol r12, PR #120)
+
+- Spend cap for the acc-ah-protocol call campaign: fixed per-call ceiling C, reservation R = C + shared, admission on the 6.50 stop line and the 7.50 hard cap with breach allowance A. A stays null until the model's input window is cited, so nothing is admitted yet.
+- Settlement in one locked write: charge = max(room-bound measured usage, minutes x rate) + shared reserve; missing evidence charges R.
+- Canary gate until round-1 AH-01 passes; `--accept-canary` for an owner-accepted failed canary.
+- Room binding for usage, budget, spend-stop and call-log records; provider-stop halt marker written at observation; `--resolve-halt-marker`.
+- Redaction: the first unquoted path masks to the end of the line, URLs included.
+- Worker spend guard (`agent/src/receptionist/spend.py`, `CallSpendGuard`): meters each Gemini usage event, costs it at the conservative rates, and ends the call on `context-breach`, `spend-ceiling`, `max-turns`, `usage-missing` or `max-duration`. It logs a room-bound `call budget:` line at attach and `call usage turn:` lines per event, and `call spend stop:` once on stop. Its end calls `ctx.shutdown`, not the harness.
+- Settings: `CALL_SPEND_GUARD` (`required` by default; `off` only for a non-gemini-live provider) and the `CALL_*` bounds in `config.py` (`CALL_SPEND_CEILING_USD`, `CALL_CONTEXT_TRIGGER_TOKENS`, `CALL_CONTEXT_CAP_TOKENS`, `CALL_MAX_OUTPUT_TOKENS`, `CALL_MODEL_CONTEXT_TOKENS` (no default), `CALL_MAX_MODEL_TURNS`, `CALL_MAX_SECONDS`, `CALL_USAGE_WATCHDOG_S`). Out-of-bounds values refuse the job before any session starts.
+- Gemini Live now receives context-window compression (trigger `CALL_CONTEXT_TRIGGER_TOKENS`, sliding window at half of it) and `max_output_tokens` (`CALL_MAX_OUTPUT_TOKENS`, default 2,048). Very long calls may forget early details, and replies are capped near 80 s of speech.
+- `AH_SPEND.modelContextTokens` = 131072, cited from the AI Studio gemini-3.8-live page ("Input token limit"). Re-check the live page before any live call.
+- Usage line: `call usage:` now starts with `room=` and adds the guard totals (`guard_cum_usd`, `guard_events`, `generations`, `max_prompt`).
+- Accepted by the orchestrator: a pre-work failure with no usage evidence still charges R (the reserved worst case). It may be re-run once under the authorised re-run allowance, and the entry records `usage_missing: true`.
+- Not run locally: the Python tests (`agent/tests/test_spend_guard.py`) and ruff/mypy run in CI only. The harness suite (`npm test`) passes: 286 tests.
+
 # Changelog — v1.3 (2026-11-29)
 
 Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026-11-29 (document 14). MVP functional scope and business requirements are unchanged; requirement and scenario IDs preserved; scenario text re-expressed for v1.3 components or the Slim ARCH-01 decision where noted (e.g. E2E-09, E2E-26, E2E-33, E2E-35); component choices are replaced. Security requirements are unchanged **except one recorded deviation**: the v1.2 rule that machine credentials expire within 60 minutes cannot be met natively because Frappe API keys do not expire; this is accepted as residual risk with a rotation cadence and a revisit trigger before real data (ADR-032, docs 04 and 12).
@@ -24,6 +39,15 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(voice): call-campaign harness follow-ups from Sol review r11 (S2-7)
+
+- **Provider stop before reservation is kept.** A quota, rate-limit, permission, model-access or auth stop seen before the reservation is now written to the `acc-ah-protocol` ledger as `campaign_halt` (`kind: provider-stop`) with no call slot charged. Later invocations refuse at reservation, before any Connect, until the owner runs `node run-call.mjs --clear-campaign-halt "<note>"` (documented in the harness README; runs nothing else).
+- **Measured per-call bound for the spend gate.** After the counted canary (`AH-01`) is DONE, its worker `call usage` line (minutes and whole-call token totals) is costed and stored once as `measured_bound`. The cost is the larger of the token cost and the audio-minute cost. Tokens are costed by modality from the usage line at the rates in `LIVE_TOKEN_RATES` (PRICING-2026-12-18.md lines 11-12: audio US$3.00 in / US$12.00 out, text US$0.75 / US$4.50 per 1M); unsplit tokens are costed at the audio rate. Every later reservation is costed at the larger of the planning rate and that bound, so a reservation that would reach US$6.50 or pass US$7.50 is refused. With no bound recorded, a call after the canary is refused.
+- **Redaction: a path token with an embedded URL is masked from the path start to the end of the line** (`error opening /tmp/foo-http://...` becomes `error opening [PATH]`). Standalone URLs keep their handling.
+- **Docker close handler comment** qualifies "a stop is never lost": late tails after a timed-out final read are intentionally dropped once `stopped` is set.
+- **Every settled call is reconciled to its measured cost.** The ledger total becomes max(reserved amount, cost from the call's usage line), never lower. A settled call with no usage line halts the campaign (kind `usage-missing`) until an operator clear; the reservation is kept and counted. A reconciled total that reaches US$6.50 persists `campaign_halt`, and the 6.50 / 7.50 / 300-minute / 34-dispatch gates then run on the reconciled total.
+- **Crash-safe reconciliation (Hydrogen r2).** Every finalize writes an unreconciled marker and keeps the measured usage as evidence in the same write. Reservation and clear refuse while any finalized AH entry is unreconciled, naming the entry. `node run-call.mjs --reconcile <reservation_id>` recovers it: from the saved evidence, or conservatively to the reserved worst case with the campaign halted. Legacy entries count as unreconciled.
+- Tests: 317 harness tests pass under `npm test` (node only); new cases cover the stop persistence and clear, the bound gate and its 6.50 / 7.50 refusals, usage parsing and modality costing, per-call reconciliation (including the canary at US$3.00 admitting AH-02 and refusing AH-03), and the usage-missing halt.
 ## Unreleased: feat(kb): Azure Haven AI receptionist persona and USD knowledge base (S3-3)
 
 - **Persona.** The voice agent is the Azure Haven AI receptionist for the synthetic Azure Haven retreat in Negril. It introduces itself as an AI assistant, not a person, in the greeting and in its instructions (`agent/src/receptionist/agent.py`). It has no persona name; "Wren" remains the website chat only. The instructions snapshot in `agent/tests/test_handoff_instructions.py` is updated to the new persona text.
