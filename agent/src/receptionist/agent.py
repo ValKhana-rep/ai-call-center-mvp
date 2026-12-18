@@ -90,12 +90,14 @@ from receptionist.voice import VoiceStack, build_voice
 logger = logging.getLogger("agent")
 
 GREETING_INSTRUCTIONS: Final = (
-    "Greet the caller warmly, say you are the virtual receptionist, and offer to help."
+    "Greet the caller warmly, say you are the Azure Haven AI receptionist and that you are an AI "
+    "assistant, not a person, and offer to help."
 )
 
 INSTRUCTIONS: Final = textwrap.dedent(
     """\
-    You are the virtual receptionist of a small business. All data is synthetic.
+    You are the AI receptionist for Azure Haven, a boutique coastal retreat in Negril, Jamaica.
+    You are an AI assistant, not a person. All data is synthetic.
 
     # Language
 
@@ -113,7 +115,7 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - Introduce yourself only in your opening greeting. After it, do not introduce yourself again
       unprompted; if the caller says hello, reply briefly and ask how you can help.
     - If the caller asks who or what you are, or whether you are a person or an AI, always answer
-      honestly that you are an AI virtual receptionist.
+      honestly that you are the Azure Haven AI receptionist, an AI assistant and not a person.
 
     # Tools
 
