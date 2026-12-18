@@ -14,7 +14,8 @@ import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "../lib/campaigns.mjs";
 import { armHardClose, hardCloseBrowser, createBrowserShutdown, startTeardownNow, SHUTDOWN_GRACE } from "../lib/teardown.mjs";
 import { gateBeforeMint, dispatchGuarded } from "../lib/gate.mjs";
 import { EventEmitter } from "node:events";
-import { STOP_RULE_NAMES, createLogTail, createCallLogWatcher, waitForCallLog } from "../lib/stoprules.mjs";
+import { STOP_RULE_NAMES, createLogTail, createCallLogWatcher, createStopWatcher, createMultiWatcher, waitForCallLog } from "../lib/stoprules.mjs";
+import { createContainerLogReader } from "../lib/container-log.mjs";
 import { makeRedactor } from "../lib/redact.mjs";
 import { loadScenario, maxCallSecondsRange } from "../lib/scenario.mjs";
 import { formatT, createCallClock, T_FORMAT } from "../lib/callclock.mjs";
@@ -924,4 +925,87 @@ test("URL spans are never masked: a registered prefix inside a URL stays", () =>
   const r = makeRedactor([], { hidePaths: ["/tmp/run"] });
   assert.equal(r.redact("https://example.test/tmp/run"), "https://example.test/tmp/run");
   assert.equal(makeRedactor([]).redact("https://tmp/run"), "https://tmp/run");
+});
+
+// Round 8: a fake docker child. Its stdout/stderr and exit are driven by the test's own spawn behaviour, as a real child would.
+const fakeDockerChild = () => {
+  const c = new EventEmitter();
+  c.stdout = new EventEmitter();
+  c.stderr = new EventEmitter();
+  c.pid = 4321;
+  c.kill = () => {};
+  return c;
+};
+const COMMIT_LINE = JSON.stringify({ ai_method: "calls.log_call", status: "committed" });
+
+// Round 8, item 1: the initial read succeeds, the source becomes unavailable during the token fill, and Connect must not run.
+// The gate's own check() must read the source (no hook, no manual poll).
+test("docker monitor: the source becoming unavailable during the token fill stops Connect at the gate's own check", async () => {
+  let available = true;
+  const spawnFn = () => {
+    const child = fakeDockerChild();
+    setImmediate(() => child.emit("close", available ? 0 : 1, null));
+    return child;
+  };
+  const reader = createContainerLogReader({
+    container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z", watcher: createStopWatcher(() => {}),
+    intervalMs: 1e9, spawnFn, onError: () => {},
+  });
+  assert.equal(await reader.initialRead({ timeoutMs: 1000 }), true, "the initial read succeeds");
+  const calls = [];
+  await assert.rejects(dispatchGuarded({
+    monitor: reader,
+    mint: async () => { calls.push("mint"); return "test-token"; },
+    fillUrl: async () => { calls.push("fillUrl"); },
+    fillToken: async () => { calls.push("fillToken"); available = false; },
+    click: async () => { calls.push("click"); },
+  }), /monitor lost/);
+  assert.equal(calls.includes("click"), false, "Connect does not run once the source is unavailable");
+  assert.ok(reader.failure(), "the failed read is latched");
+});
+
+// Round 8, item 2: a committed call-log line that arrives on stdout counts only once the poll's child exits with code 0.
+// Reproduced first with the old wiring (commit lines fed to the call-log watcher as they stream): the commit was accepted.
+test("docker monitor: a committed call-log line on stdout is not accepted before the child exits 0", async () => {
+  const callLog = createCallLogWatcher();
+  const spawnFn = () => {
+    const child = fakeDockerChild();
+    // The commit streams first; the child exits 1 later (not in the same tick), so the commit is visible before any loss.
+    setImmediate(() => child.stdout.emit("data", Buffer.from(COMMIT_LINE + "\n")));
+    setTimeout(() => child.emit("close", 1, null), 40);
+    return child;
+  };
+  const reader = createContainerLogReader({
+    container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z",
+    watcher: createStopWatcher(() => {}), commitWatcher: callLog, // production wiring: commit evidence is buffered per poll
+    intervalMs: 5, spawnFn, onError: () => {},
+  });
+  const accepted = await waitForCallLog(reader, callLog, { timeoutMs: 300, pollMs: 5 });
+  assert.equal(accepted, false, "the commit is not accepted: the child exited 1");
+  assert.ok(reader.failure(), "the monitor is latched");
+});
+
+// Round 8, item 2 (the production wiring): stop-rule lines act at once; commit evidence waits for the child's exit 0.
+test("docker monitor: stop lines act at once, and a commit is buffered until the child exits 0 (production wiring)", async () => {
+  const callLog = createCallLogWatcher();
+  const immediate = [];
+  const stopSink = { feed: (t) => { immediate.push(String(t)); return null; }, flush: () => null, stopped: null };
+  let exitCode = 0;
+  const spawnFn = () => {
+    const child = fakeDockerChild();
+    setImmediate(() => {
+      child.stdout.emit("data", Buffer.from(COMMIT_LINE + "\n"));
+      assert.equal(callLog.committed, false, "the commit is buffered while the child runs");
+      assert.ok(immediate.join("").includes(COMMIT_LINE), "the stop watcher sees the line at once");
+      child.emit("close", exitCode, null);
+    });
+    return child;
+  };
+  const reader = createContainerLogReader({
+    container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z",
+    watcher: stopSink, commitWatcher: callLog, intervalMs: 1e9, spawnFn, onError: () => {},
+  });
+  assert.equal(await reader.initialRead({ timeoutMs: 1000 }), true);
+  assert.equal(callLog.committed, true, "after the exit 0 the buffered commit is delivered");
+  exitCode = 0;
 });

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -2150,8 +2150,29 @@ test("URLs are not masked as POSIX paths", () => {
 test("file:// URLs are masked as local paths, Windows and POSIX alike", () => {
   const r = makeRedactor([]);
   const out = r.redact('file:///C:/Users/op/x.json and file:///home/op/x.json');
-  assert.equal(out, "file://[PATH] and file://[PATH]");
+  assert.equal(out, "file://[PATH]", "unquoted: the span runs to the end of the line, the second URL included");
   assert.equal(/Users|home|op\//.test(out), false, "no local path segment survives");
   assert.equal(r.redact('open "file:///C:/Users/op/x.json" failed'), 'open "file://[PATH]" failed');
   assert.equal(r.redact("fetch https://example.test/x and wss://example.test/y"), "fetch https://example.test/x and wss://example.test/y", "network URLs stay");
+});
+
+// Round 8, item 3: a file URL with an apostrophe and a space, built by Node's own pathToFileURL, in each quoting context.
+test("file URL with an apostrophe and a space is masked whole in double quotes, single quotes and unquoted", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const url = pathToFileURL(resolve(join("workspace", "O'Connor", "Private Report.json"))).href;
+  assert.match(url, /O'Connor/, "the URL carries the apostrophe");
+  const r = makeRedactor([]);
+  const dq = r.redact(`open "${url}" failed`);
+  const sq = r.redact(`open '${url}' failed`);
+  const bare = r.redact(`open ${url} failed`);
+  assert.equal(dq, 'open "file://[PATH]" failed', "double-quoted: the span ends at the next double quote");
+  assert.equal(sq, "open 'file://[PATH]' failed", "single-quoted: the apostrophe inside does not end the span");
+  assert.equal(bare, "open file://[PATH]", "unquoted: the span runs to the end of the line");
+  for (const out of [dq, sq, bare]) assert.equal(/Connor|Private|Report/.test(out), false, "no path segment survives: " + out);
+});
+
+// Round 8, item 2 (wiring): docker mode keeps stop lines immediate and commit evidence buffered per poll.
+test("run-call wiring: docker mode passes commit evidence as a separate buffered watcher", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /watcher: stopLineWatcher,\s*commitWatcher: callLogWatcher,/);
 });

@@ -32,6 +32,7 @@ export function createContainerLogReader({
   spawnFn = spawn,
   dockerBin = "docker",
   onError = () => {},
+  commitWatcher = null, // call-log commit evidence: buffered per poll, released only when that poll's child exits 0
 }) {
   // Validate the name and the start value before any process exists (fail closed at creation).
   containerLogArgs({ container, since: startIso });
@@ -61,6 +62,8 @@ export function createContainerLogReader({
     try { args = containerLogArgs({ container, since }); } catch (err) { running = false; fail(err); return Promise.resolve(false); }
     const slot = { child: null, abandoned: false };
     current = slot;
+    // Commit evidence of THIS poll. It reaches commitWatcher only if the child exits 0 (see close below).
+    let commitBuf = "";
     inFlight = new Promise((resolve) => {
       let settled = false;
       const child = spawnFn(dockerBin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -68,10 +71,13 @@ export function createContainerLogReader({
       // One decoder per stream, so a multi-byte character split across chunks survives. A late chunk after stop is dropped.
       const outDecoder = new StringDecoder("utf8");
       const errDecoder = new StringDecoder("utf8");
+      // Stop-rule lines act at once. The same text is buffered as commit evidence for this poll only.
       const onChunk = (decoder) => (chunk) => {
         if (stopped) return;
         stats.bytes += chunk.length;
-        watcher.feed(decoder.write(chunk));
+        const text = decoder.write(chunk);
+        watcher.feed(text);
+        if (commitWatcher) commitBuf += text;
       };
       child.stdout.on("data", onChunk(outDecoder));
       child.stderr.on("data", onChunk(errDecoder));
@@ -100,7 +106,13 @@ export function createContainerLogReader({
         // A child the harness abandoned at a read's own deadline (see settledRead) exits by our kill: not a failure.
         if (slot.abandoned && code === null) { settled = true; resolve(false); return; }
         settled = true;
-        if (code === 0) { since = pollStart; resolve(true); return; }
+        if (code === 0) {
+          since = pollStart;
+          // The poll completed: its buffered commit evidence is now eligible.
+          if (commitWatcher && commitBuf) commitWatcher.feed(commitBuf);
+          resolve(true);
+          return;
+        }
         fail(new Error("docker logs exited with " + (code ?? signal)));
         resolve(false);
       });
@@ -152,7 +164,15 @@ export function createContainerLogReader({
     // The latched monitor failure (an Error), or null while the monitor has not failed.
     failure: () => latched,
     // The same check() as the file tail: the docker reader's state is already current (its polls are the checks).
-    check: async () => latched,
+    // Bounded and on demand: reads the source now (the in-flight poll if there is one, otherwise a new bounded read). A
+    // failed, timed-out or inconclusive read latches before this returns.
+    check: async () => {
+      if (!latched && !stopped) {
+        const ok = await settledRead(pollTimeoutMs);
+        if (!ok && !latched) fail(new Error("docker logs check was inconclusive"));
+      }
+      return latched;
+    },
     stats: () => ({ ...stats, failed }),
   };
 }

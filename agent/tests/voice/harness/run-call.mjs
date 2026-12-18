@@ -217,14 +217,17 @@ async function main(args) {
     startTeardownNow(shutdown, saveRemoteAudio).catch(() => {});
   };
   const callLogWatcher = args.offline ? null : createCallLogWatcher();
-  const lineWatcher = args.offline ? null : createMultiWatcher(createStopWatcher(onStop), callLogWatcher);
+  const stopLineWatcher = args.offline ? null : createStopWatcher(onStop);
+  const lineWatcher = args.offline ? null : createMultiWatcher(stopLineWatcher, callLogWatcher);
   // Container mode: docker output is parsed in memory and never copied into the bundle (finding 5). File mode: the
   // operator's ACC_WORKER_LOG is tailed in place and never copied.
   let stopWatch = null;
   if (!args.offline && workerContainer) {
     containerReader = createContainerLogReader({
       container: workerContainer,
-      watcher: lineWatcher,
+      // Stop-rule lines act at once. Call-log commit lines are buffered per docker poll and count only after that poll exits 0.
+      watcher: stopLineWatcher,
+      commitWatcher: callLogWatcher,
       startIso: new Date().toISOString(),
       pollTimeoutMs: 10000, // every docker poll is bounded from spawn; a timeout fails coverage at once
       onError: () => { containerReadFailed = true; endCallMonitorLost(); },
