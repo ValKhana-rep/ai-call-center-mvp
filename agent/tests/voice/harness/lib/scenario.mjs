@@ -2,18 +2,30 @@ import { createHash } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import YAML from "yaml";
+import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID, LEGACY_MAX_CALL_SECONDS } from "./campaigns.mjs";
 
 export const ALLOWED_ACTIONS = new Set(["wait_agent", "speak", "verify_code", "click", "expect_visible", "expect_rpc", "snapshot", "hangup"]);
 export const ALLOWED_CLICKS = new Set(["#confirm", "#decline", "#disconnect", "#start-audio"]);
-export const MAX_CALL_SECONDS = 180;
+// Legacy (acc-voice-phase1) ceiling. Kept for the archived campaign and its tests.
+export const MAX_CALL_SECONDS = LEGACY_MAX_CALL_SECONDS;
+
+// Per-scenario call cap range (seconds). A scenario that names campaign acc-ah-protocol carries its own
+// 6-10 minute cap (PACKET section 3.2); every other scenario keeps the legacy 1-180 second range.
+export function maxCallSecondsRange(doc) {
+  if (doc && doc.campaign === AH_CAMPAIGN.id) return [AH_CAMPAIGN.minCallSeconds, AH_CAMPAIGN.maxCallSeconds];
+  return [1, MAX_CALL_SECONDS];
+}
 
 // Loads and validates one scenario. Every speak step must name a WAV listed in wavs/manifest.json.
 export function loadScenario(path, wavDir) {
   const doc = YAML.parse(readFileSync(path, "utf8"));
   const errors = [];
   if (!doc || typeof doc.id !== "string") errors.push("id missing");
-  if (!Number.isFinite(doc?.max_seconds) || doc.max_seconds <= 0 || doc.max_seconds > MAX_CALL_SECONDS) {
-    errors.push(`max_seconds must be 1..${MAX_CALL_SECONDS}`);
+  const campaigns = new Set([LEGACY_CAMPAIGN_ID, AH_CAMPAIGN.id]);
+  if (doc?.campaign !== undefined && !campaigns.has(doc.campaign)) errors.push(`campaign ${doc.campaign} is not a known campaign`);
+  const [minSeconds, maxSeconds] = maxCallSecondsRange(doc);
+  if (!Number.isInteger(doc?.max_seconds) || doc.max_seconds < minSeconds || doc.max_seconds > maxSeconds) {
+    errors.push(`max_seconds must be ${minSeconds}..${maxSeconds}`);
   }
   if (!Array.isArray(doc?.steps) || doc.steps.length === 0) errors.push("steps missing");
   const manifest = JSON.parse(readFileSync(join(wavDir, "manifest.json"), "utf8").replace(/^﻿/, ""));
