@@ -69,3 +69,27 @@ def setup() -> None:
 	create_custom_fields(custom_fields(), ignore_validate=True)
 	ensure_teams()
 	frappe.db.commit()
+
+
+def preflight_enabled_slas() -> list[dict]:
+	"""Preflight row (S3-11): every enabled ``HD Service Level Agreement`` with its default flag and the
+	priorities it covers. Read-only: nothing is seeded, Helpdesk's own install creates the default SLA."""
+	rows = frappe.get_all(
+		"HD Service Level Agreement",
+		filters={"enabled": 1},
+		fields=["name", "document_type", "default_sla"],
+		order_by="name asc",
+	)
+	return [
+		{
+			"name": row.name,
+			"document_type": row.document_type,
+			"default_sla": bool(row.default_sla),
+			"priorities": sorted(
+				frappe.get_all(
+					"HD Service Level Priority", filters={"parent": row.name}, pluck="priority"
+				)
+			),
+		}
+		for row in rows
+	]
