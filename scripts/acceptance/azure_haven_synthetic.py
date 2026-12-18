@@ -11,14 +11,21 @@ Loads the synthetic Azure Haven demo set onto native doctypes of ONE explicitly 
 Rules:
   * Dry-run is the default. Records are written only with --apply, and only when --confirm-site
     repeats --site.
-  * The target site must be named explicitly and match SITE_RE. Any site name containing "clinic"
-    is refused.
+  * The target site must be named explicitly and carry the site-config flag
+    ``azure_haven_synthetic_site`` (set by the operator on that one site). No site name is assumed.
   * Every date is computed from --window-start (a Jamaica-local date). No calendar date is fixed.
   * Every record carries the tag ``azure-haven-synthetic`` and a per-record tag
     ``azure-haven-synthetic:<ref>``. The ref tag is the idempotency key, so a re-run creates nothing
     that already exists.
+  * Preflight is fail-closed and writes nothing when a tagged record has no ref tag (a legacy load),
+    when an existing tagged record was loaded for another window start, or when an existing tagged
+    appointment is not in the future. There is no in-place refresh: restore the pre-load backup
+    (see scripts/acceptance/README.md), then load.
+  * Writes are committed only when the whole load succeeds. A step failure rolls everything back.
   * An untagged record that clashes with a fixture name is never adopted. The step fails and is
     reported.
+  * Appointments are inserted inside the native booking write guard (ai_call_center.booking_guard
+    ai_booking_write), because the AI fields are refused on every other write.
   * Never deletes. Never touches AI doctypes, roles, users, API keys, settings or delivery config.
   * Failures are reported as the step label and the exception TYPE NAME only, never the message.
   * Output holds counts, refs and check names only: no guest names, e-mails or phone numbers.
@@ -38,7 +45,8 @@ import json
 import re
 import sys
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -46,8 +54,18 @@ HERE = Path(__file__).resolve().parent
 FIXTURES_PATH = HERE / "azure_haven_synthetic_fixtures.json"
 
 TAG = "azure-haven-synthetic"
-SITE_RE = re.compile(r"^azure-haven[a-z0-9-]*(\.[a-z0-9-]+)+$")
-REFUSED_SITE_WORD = "clinic"
+# A lower-case site name (Frappe site directory). The site is accepted only with MARKER_KEY set.
+SITE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*(\.[a-z0-9-]+)+$")
+MARKER_KEY = "azure_haven_synthetic_site"
+# Mirrors AI_APPOINTMENT_FIELDS in apps/ai_call_center/ai_call_center/booking_setup.py (tested).
+AI_APPOINTMENT_FIELDS = (
+    "ai_service_code",
+    "ai_resource",
+    "ai_operation",
+    "ai_last_operation",
+    "ai_cancelled_at",
+    "ai_cancel_reason",
+)
 EMAIL_RE = re.compile(r"^[a-z0-9._+-]+@example\.test$")
 PHONE_RE = re.compile(r"^\+1-876-555-01\d\d$")
 # Jamaica keeps UTC-5 all year (no DST), so a fixed offset avoids the OS timezone database.
@@ -68,39 +86,40 @@ SPA_CLOSE = dt.time(20, 0)
 SLOT_MINUTES = 90
 APPOINTMENT_DAYS = 13  # day offsets 1..13 from the window start, inside the 14-day advance window
 
-# S3-1 treatment codes. Names, minutes and US$ prices mirror content/site-data.mjs (treatments).
+# S3-1 treatment codes (service_catalogue.SPA_SERVICES, PR #108). Names and minutes match it.
+# The US$ prices and units mirror content/site-data.mjs (treatments).
 TREATMENTS: dict[str, dict[str, Any]] = {
-    "spa-sound-bath": {
+    "sunrise-sound-bath": {
         "name": "Sunrise Sound Bath",
         "minutes": 45,
         "price_usd": 90,
         "unit": "per guest",
     },
-    "spa-coffee-scrub": {
+    "blue-mountain-coffee-scrub": {
         "name": "Blue Mountain Coffee Scrub",
         "minutes": 60,
         "price_usd": 120,
         "unit": None,
     },
-    "spa-sea-moss-wrap": {
+    "sea-moss-body-wrap": {
         "name": "Sea Moss Body Wrap",
         "minutes": 60,
         "price_usd": 140,
         "unit": None,
     },
-    "spa-deep-tissue": {
+    "bamboo-deep-tissue": {
         "name": "Bamboo Deep Tissue",
         "minutes": 75,
         "price_usd": 160,
         "unit": None,
     },
-    "spa-salt-cedar": {
+    "salt-and-cedar-ritual": {
         "name": "Salt & Cedar Ritual",
         "minutes": 90,
         "price_usd": 185,
         "unit": None,
     },
-    "spa-couples": {
+    "twilight-couples-massage": {
         "name": "Twilight Couples\u2019 Massage",
         "minutes": 90,
         "price_usd": 340,
@@ -142,9 +161,15 @@ class DuplicateNameError(Exception):
     """Stands in for Frappe's duplicate-name error."""
 
 
+class ProtectedFieldError(Exception):
+    """Stands in for the booking guard refusal of an AI field written outside ai_booking_write()."""
+
+
 class Backend(Protocol):
     """The narrow surface the loader needs. FrappeBackend and InMemoryBackend implement it."""
 
+    def site_marker(self) -> bool: ...
+    def booking_write(self) -> AbstractContextManager[None]: ...
     def exists(self, doctype: str, name: str) -> bool: ...
     def get_value(self, doctype: str, name: str, field: str) -> Any: ...
     def find_ref(self, doctype: str, ref: str) -> str | None: ...
@@ -155,6 +180,7 @@ class Backend(Protocol):
     def tag(self, doctype: str, name: str, ref: str) -> None: ...
     def count_tagged(self, doctype: str) -> int: ...
     def tagged_values(self, doctype: str) -> list[dict[str, Any]]: ...
+    def tagged_rows(self, doctype: str) -> list[tuple[str | None, dict[str, Any]]]: ...
     def savepoint(self) -> None: ...
     def rollback_to_savepoint(self) -> None: ...
     def commit(self) -> None: ...
@@ -199,10 +225,8 @@ def check_site(site: str, confirm_site: str, apply: bool) -> str | None:
     """Return a refusal message, or None when the site may be used."""
     if not site:
         return "no site named: pass --site explicitly"
-    if not SITE_RE.match(site):
-        return "site name does not match the Azure Haven pattern"
-    if REFUSED_SITE_WORD in site:
-        return "refused: not an Azure Haven site"
+    if not SITE_NAME_RE.match(site):
+        return "site name is not a lower-case site name"
     if apply and confirm_site != site:
         return "apply needs --confirm-site with the same site name"
     return None
@@ -415,9 +439,7 @@ class Loader:
     def _ticket(self, index: int, t: dict[str, Any]) -> None:
         ref = t["ref"]
         exists = self.be.find_ref("HD Ticket", ref) is not None
-        outcome = self._outcome(
-            exists, "HD Ticket", ref, lambda: self._insert_ticket(index, t)
-        )
+        outcome = self._outcome(exists, "HD Ticket", ref, lambda: self._insert_ticket(index, t))
         self._tally("HD Ticket", outcome)
 
     def _insert_ticket(self, index: int, t: dict[str, Any]) -> None:
@@ -479,21 +501,24 @@ class Loader:
             f"{treatment['name']} ({treatment['minutes']} min), "
             f"US${treatment['price_usd']}{unit}. Synthetic demo booking."
         )
-        name = be.insert(
-            "Appointment",
-            {
-                "scheduled_time": start,
-                "status": "Open",
-                "customer_name": guest["customer_name"],
-                "customer_email": guest["email"],
-                "customer_phone_number": guest["phone"],
-                "customer_details": details,
-                "appointment_with": "Customer",
-                "party": party,
-                "ai_service_code": a["treatment_code"],
-            },
-            a["ref"],
-        )
+        # The AI fields (ai_service_code) are refused on every write outside the native booking
+        # guard, Administrator included (booking_guard.appointment_validate).
+        with be.booking_write():
+            name = be.insert(
+                "Appointment",
+                {
+                    "scheduled_time": start,
+                    "status": "Open",
+                    "customer_name": guest["customer_name"],
+                    "customer_email": guest["email"],
+                    "customer_phone_number": guest["phone"],
+                    "customer_details": details,
+                    "appointment_with": "Customer",
+                    "party": party,
+                    "ai_service_code": a["treatment_code"],
+                },
+                a["ref"],
+            )
         event = be.get_value("Appointment", name, "calendar_event")
         if event:
             be.update(
@@ -518,6 +543,34 @@ class Loader:
             self._appointment(index, a)
 
 
+def preflight(
+    backend: Backend, fx: dict[str, Any], *, window_start: dt.date, now: dt.datetime
+) -> list[str]:
+    """Fail-closed checks on records an earlier load already tagged. Reads only; an empty list means
+    no existing tagged record blocks this load. Messages carry counts and labels, never values."""
+    problems: list[str] = []
+    for doctype in (*EXPECTED, "Event"):
+        legacy = sum(1 for ref, _ in backend.tagged_rows(doctype) if ref is None)
+        if legacy:
+            problems.append(f"{legacy} {doctype} record(s) tagged {TAG} without a ref tag")
+    start_by_ref = {
+        a["ref"]: appointment_start(i, window_start) for i, a in enumerate(fx["appointments"])
+    }
+    opened_by_ref = {t["ref"]: ticket_opened(i, window_start) for i, t in enumerate(fx["tickets"])}
+    appts = [(r, v) for r, v in backend.tagged_rows("Appointment") if r in start_by_ref]
+    if any(v.get("scheduled_time") != start_by_ref[r] for r, v in appts):
+        problems.append("existing synthetic appointments were loaded for another window start")
+    for _, v in appts:
+        when = v.get("scheduled_time")
+        if when is None or when <= now:
+            problems.append("existing synthetic appointments are not in the future")
+            break
+    tickets = [(r, v) for r, v in backend.tagged_rows("HD Ticket") if r in opened_by_ref]
+    if any(v.get("creation") != opened_by_ref[r] for r, v in tickets):
+        problems.append("existing synthetic tickets were loaded for another window start")
+    return problems
+
+
 def run_load(
     backend: Backend,
     fx: dict[str, Any],
@@ -529,6 +582,7 @@ def run_load(
     problems = validate_fixtures(fx) + window_problems(window_start, now, len(fx["appointments"]))
     missing = missing_reference_records(backend)
     problems += [f"missing reference record: {label}" for label in missing]
+    problems += preflight(backend, fx, window_start=window_start, now=now)
     report: dict[str, Any] = {
         "mode": "apply" if apply else "dry-run",
         "window_start": window_start.isoformat(),
@@ -594,17 +648,32 @@ class InMemoryBackend:
         hd_sync: bool = True,
         fail_refs: frozenset[tuple[str, str]] = frozenset(),
         missing_reference: frozenset[tuple[str, str]] = frozenset(),
+        marker: bool = True,
     ) -> None:
         self.records: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
         self.tags: dict[tuple[str, str], set[str]] = defaultdict(set)
         self.hd_sync = hd_sync
         self.fail_refs = fail_refs
         self.missing_reference = missing_reference
+        self.marker = marker
         self.writes = 0
         self.commits = 0
         self._seq = 0
+        self._booking_depth = 0
         self._snapshots: list[tuple[Any, Any]] = []
         self.statuses = {s: {"category": s} for s in TICKET_STATUSES}
+
+    def site_marker(self) -> bool:
+        return self.marker
+
+    @contextmanager
+    def booking_write(self) -> Iterator[None]:
+        """Models ai_booking_write(): the AI fields may be written inside this block only."""
+        self._booking_depth += 1
+        try:
+            yield
+        finally:
+            self._booking_depth -= 1
 
     # reference data
     def exists(self, doctype: str, name: str) -> bool:
@@ -629,6 +698,10 @@ class InMemoryBackend:
     def insert(self, doctype: str, values: dict[str, Any], ref: str) -> str:
         if (doctype, ref) in self.fail_refs:
             raise RuntimeError("injected failure")
+        if doctype == "Appointment" and not self._booking_depth:
+            # booking_guard.appointment_validate: an AI field outside ai_booking_write is refused.
+            if any(values.get(f) for f in AI_APPOINTMENT_FIELDS):
+                raise ProtectedFieldError("protected_field_insert")
         self._seq += 1
         prefix = doctype.replace(" ", "")[:6].upper()
         if doctype == "Customer":
@@ -675,10 +748,18 @@ class InMemoryBackend:
 
     def tagged_values(self, doctype: str) -> list[dict[str, Any]]:
         return [
-            row
-            for name, row in self.records[doctype].items()
-            if TAG in self.tags[(doctype, name)]
+            row for name, row in self.records[doctype].items() if TAG in self.tags[(doctype, name)]
         ]
+
+    def tagged_rows(self, doctype: str) -> list[tuple[str | None, dict[str, Any]]]:
+        rows: list[tuple[str | None, dict[str, Any]]] = []
+        for name, row in self.records[doctype].items():
+            tags = self.tags[(doctype, name)]
+            if TAG not in tags:
+                continue
+            refs = [t[len(TAG) + 1 :] for t in tags if t.startswith(f"{TAG}:")]
+            rows.append((refs[0] if refs else None, row))
+        return rows
 
     # transaction control
     def savepoint(self) -> None:
@@ -710,6 +791,15 @@ class FrappeBackend:
         self.frappe.init(site=site)
         self.frappe.connect()
         self.frappe.set_user("Administrator")
+
+    def site_marker(self) -> bool:
+        # Set once by the operator on the one target site: bench --site <site> set-config <key> 1
+        return bool(self.frappe.conf.get(MARKER_KEY))
+
+    def booking_write(self) -> AbstractContextManager[None]:
+        guard = importlib.import_module("ai_call_center.booking_guard")
+        cm: AbstractContextManager[None] = guard.ai_booking_write()
+        return cm
 
     def exists(self, doctype: str, name: str) -> bool:
         return bool(self.frappe.db.exists(doctype, name))
@@ -781,6 +871,21 @@ class FrappeBackend:
         )
         return rows
 
+    def tagged_rows(self, doctype: str) -> list[tuple[str | None, dict[str, Any]]]:
+        names = self._tagged_names(doctype)
+        if not names:
+            return []
+        refs: dict[str, str] = {}
+        links: list[dict[str, Any]] = self.frappe.get_all(
+            "Tag Link",
+            filters={"document_type": doctype, "tag": ["like", f"{TAG}:%"]},
+            fields=["document_name", "tag"],
+        )
+        for link in links:
+            refs.setdefault(link["document_name"], link["tag"][len(TAG) + 1 :])
+        values = self.tagged_values(doctype)
+        return [(refs.get(row["name"]), row) for row in values]
+
     def savepoint(self) -> None:
         self.frappe.db.savepoint("azh_step")
 
@@ -833,6 +938,11 @@ def main(
         return 2
     now = clock()
     backend = (backend_factory or FrappeBackend)(args.site)
+    if not backend.site_marker():
+        backend.rollback()
+        refused = f"site is not marked with {MARKER_KEY}; the operator sets it on the target site"
+        print(json.dumps({"ok": False, "refused": refused}, sort_keys=True))
+        return 2
     if args.check_baseline:
         report = baseline_check(backend, now=now)
         backend.rollback()
@@ -845,8 +955,8 @@ def main(
         now=now,
         apply=args.apply,
     )
-    if args.apply and not report["problems"]:
-        backend.commit()
+    if args.apply and report["ok"]:
+        backend.commit()  # only a clean load (no problems, no step failures) is kept
     else:
         backend.rollback()
     print(json.dumps(report, sort_keys=True))

@@ -548,102 +548,102 @@
     {
       "ref": "SPA-SYN-001",
       "guest_ref": "G-008",
-      "treatment_code": "spa-sound-bath"
+      "treatment_code": "sunrise-sound-bath"
     },
     {
       "ref": "SPA-SYN-002",
       "guest_ref": "G-014",
-      "treatment_code": "spa-coffee-scrub"
+      "treatment_code": "blue-mountain-coffee-scrub"
     },
     {
       "ref": "SPA-SYN-003",
       "guest_ref": "G-024",
-      "treatment_code": "spa-sea-moss-wrap"
+      "treatment_code": "sea-moss-body-wrap"
     },
     {
       "ref": "SPA-SYN-004",
       "guest_ref": "G-001",
-      "treatment_code": "spa-deep-tissue"
+      "treatment_code": "bamboo-deep-tissue"
     },
     {
       "ref": "SPA-SYN-005",
       "guest_ref": "G-005",
-      "treatment_code": "spa-salt-cedar"
+      "treatment_code": "salt-and-cedar-ritual"
     },
     {
       "ref": "SPA-SYN-006",
       "guest_ref": "G-010",
-      "treatment_code": "spa-couples"
+      "treatment_code": "twilight-couples-massage"
     },
     {
       "ref": "SPA-SYN-007",
       "guest_ref": "G-018",
-      "treatment_code": "spa-sound-bath"
+      "treatment_code": "sunrise-sound-bath"
     },
     {
       "ref": "SPA-SYN-008",
       "guest_ref": "G-021",
-      "treatment_code": "spa-coffee-scrub"
+      "treatment_code": "blue-mountain-coffee-scrub"
     },
     {
       "ref": "SPA-SYN-009",
       "guest_ref": "G-023",
-      "treatment_code": "spa-sea-moss-wrap"
+      "treatment_code": "sea-moss-body-wrap"
     },
     {
       "ref": "SPA-SYN-010",
       "guest_ref": "G-013",
-      "treatment_code": "spa-deep-tissue"
+      "treatment_code": "bamboo-deep-tissue"
     },
     {
       "ref": "SPA-SYN-011",
       "guest_ref": "G-002",
-      "treatment_code": "spa-salt-cedar"
+      "treatment_code": "salt-and-cedar-ritual"
     },
     {
       "ref": "SPA-SYN-012",
       "guest_ref": "G-006",
-      "treatment_code": "spa-couples"
+      "treatment_code": "twilight-couples-massage"
     },
     {
       "ref": "SPA-SYN-013",
       "guest_ref": "G-019",
-      "treatment_code": "spa-sound-bath"
+      "treatment_code": "sunrise-sound-bath"
     },
     {
       "ref": "SPA-SYN-014",
       "guest_ref": "G-003",
-      "treatment_code": "spa-coffee-scrub"
+      "treatment_code": "blue-mountain-coffee-scrub"
     },
     {
       "ref": "SPA-SYN-015",
       "guest_ref": "G-021",
-      "treatment_code": "spa-sea-moss-wrap"
+      "treatment_code": "sea-moss-body-wrap"
     },
     {
       "ref": "SPA-SYN-016",
       "guest_ref": "G-020",
-      "treatment_code": "spa-deep-tissue"
+      "treatment_code": "bamboo-deep-tissue"
     },
     {
       "ref": "SPA-SYN-017",
       "guest_ref": "G-012",
-      "treatment_code": "spa-salt-cedar"
+      "treatment_code": "salt-and-cedar-ritual"
     },
     {
       "ref": "SPA-SYN-018",
       "guest_ref": "G-025",
-      "treatment_code": "spa-couples"
+      "treatment_code": "twilight-couples-massage"
     },
     {
       "ref": "SPA-SYN-019",
       "guest_ref": "G-009",
-      "treatment_code": "spa-sound-bath"
+      "treatment_code": "sunrise-sound-bath"
     },
     {
       "ref": "SPA-SYN-020",
       "guest_ref": "G-007",
-      "treatment_code": "spa-coffee-scrub"
+      "treatment_code": "blue-mountain-coffee-scrub"
     }
   ]
 }

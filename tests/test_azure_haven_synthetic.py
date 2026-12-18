@@ -6,9 +6,11 @@ network or site is touched. The clock is fixed, so the tests do not depend on th
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import json
 import re
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ from azure_haven_synthetic import (
     EXPECTED,
     TREATMENTS,
     InMemoryBackend,
+    ProtectedFieldError,
     baseline_check,
     check_site,
     load_fixtures,
@@ -66,16 +69,45 @@ def test_fixture_file_has_the_expected_shape(fx: dict[str, Any]) -> None:
     assert len(fx["appointments"]) == EXPECTED["Appointment"] == 20
 
 
-def test_treatment_codes_mirror_the_site_catalogue() -> None:
-    # Minutes, US$ prices and units as published in the website content (currency USD).
-    assert {code: (t["minutes"], t["price_usd"], t["unit"]) for code, t in TREATMENTS.items()} == {
-        "spa-sound-bath": (45, 90, "per guest"),
-        "spa-coffee-scrub": (60, 120, None),
-        "spa-sea-moss-wrap": (60, 140, None),
-        "spa-deep-tissue": (75, 160, None),
-        "spa-salt-cedar": (90, 185, None),
-        "spa-couples": (90, 340, None),
+# The S3-1 service catalogue (apps/ai_call_center/ai_call_center/service_catalogue.py, SPA_SERVICES,
+# PR #108): code, display name and minutes. The loader writes these codes to ai_service_code.
+S3_1_SPA_SERVICES = (
+    ("sunrise-sound-bath", "Sunrise Sound Bath", 45),
+    ("blue-mountain-coffee-scrub", "Blue Mountain Coffee Scrub", 60),
+    ("sea-moss-body-wrap", "Sea Moss Body Wrap", 60),
+    ("bamboo-deep-tissue", "Bamboo Deep Tissue", 75),
+    ("salt-and-cedar-ritual", "Salt & Cedar Ritual", 90),
+    ("twilight-couples-massage", "Twilight Couples\u2019 Massage", 90),
+)
+
+
+def test_treatment_codes_mirror_the_s3_1_catalogue() -> None:
+    assert [(c, t["name"], t["minutes"]) for c, t in TREATMENTS.items()] == list(S3_1_SPA_SERVICES)
+
+
+def test_treatment_prices_mirror_the_site_content() -> None:
+    # US$ prices and units as published in the website content (currency USD).
+    assert {code: (t["price_usd"], t["unit"]) for code, t in TREATMENTS.items()} == {
+        "sunrise-sound-bath": (90, "per guest"),
+        "blue-mountain-coffee-scrub": (120, None),
+        "sea-moss-body-wrap": (140, None),
+        "bamboo-deep-tissue": (160, None),
+        "salt-and-cedar-ritual": (185, None),
+        "twilight-couples-massage": (340, None),
     }
+
+
+def test_loader_ai_fields_mirror_booking_setup() -> None:
+    source = (REPO_ROOT / "apps/ai_call_center/ai_call_center/booking_setup.py").read_text(
+        encoding="utf-8"
+    )
+    found = [
+        ast.literal_eval(node.value)
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "AI_APPOINTMENT_FIELDS" for t in node.targets)
+    ]
+    assert found == [azs.AI_APPOINTMENT_FIELDS]
 
 
 def test_appointment_slots_are_unique_on_the_grid_and_inside_the_spa_day(
@@ -111,10 +143,9 @@ def test_validation_catches_a_non_fictional_contact(fx: dict[str, Any]) -> None:
     ("site", "confirm", "apply", "refused"),
     [
         ("", "", False, True),  # no site named
-        ("demo-clinic.localhost", "", False, True),  # not an Azure Haven site
-        ("azure-haven-clinic.localhost", "", False, True),  # contains the refused word
-        ("AZURE-HAVEN-PREVIEW.localhost", "", False, True),  # pattern is lower case
-        ("example.test", "", False, True),  # not Azure Haven
+        ("AZURE-HAVEN-PREVIEW.localhost", "", False, True),  # not a lower-case site name
+        ("bad name.localhost", "", False, True),  # not a site name
+        ("demo-clinic.localhost", "", False, False),  # named explicitly; the site marker decides
         (SITE, "", True, True),  # apply without a confirmation
         (SITE, "azure-haven-other.localhost", True, True),  # confirmation names another site
         (SITE, "", False, False),  # dry-run on the named site
@@ -362,3 +393,81 @@ def test_a_guest_whose_customer_failed_gets_no_appointment(fx: dict[str, Any]) -
     parties = {a["party"] for a in be.tagged_values("Appointment")}
     assert fx["guests"][7]["customer_name"] not in parties
     assert any(line.startswith("Appointment SPA-SYN") for line in report["failures"])
+
+
+# ------------------------------------------------------- site marker, preflight and commit
+@pytest.mark.parametrize("site", [SITE, "demo-clinic.localhost"])
+@pytest.mark.parametrize("extra", [[], ["--apply", "--confirm-site"]])
+def test_unmarked_site_is_refused_with_no_writes(
+    site: str, extra: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    be = InMemoryBackend(marker=False)
+    args = ["--site", site, "--window-start", WINDOW.isoformat(), *extra]
+    if "--confirm-site" in extra:
+        args.append(site)
+    code = main(args, backend_factory=lambda s: be, clock=lambda: NOW)
+    assert code == 2 and be.writes == 0 and be.commits == 0
+    assert "azure_haven_synthetic_site" in json.loads(capsys.readouterr().out)["refused"]
+
+
+def test_legacy_tagged_site_is_refused_with_no_writes(fx: dict[str, Any]) -> None:
+    # The 12-11 load: the load tag only, no per-record ref tag, same guest names.
+    be = InMemoryBackend()
+    clash = fx["guests"][0]["customer_name"]
+    be.records["Customer"][clash] = {"customer_name": clash, "customer_type": "Individual"}
+    be.tags[("Customer", clash)] = {azs.TAG}
+    report = run_load(be, fx, window_start=WINDOW, now=NOW, apply=True)
+    assert report["ok"] is False and be.writes == 0
+    assert any("without a ref tag" in p for p in report["problems"])
+    assert report["counts"] == {}
+
+
+def test_a_site_loaded_for_another_window_is_refused_not_shifted(fx: dict[str, Any]) -> None:
+    be, first = _applied(fx, WINDOW)
+    assert first["ok"] is True
+    writes = be.writes
+    later = run_load(be, fx, window_start=WINDOW + dt.timedelta(days=7), now=NOW, apply=True)
+    assert later["ok"] is False and be.writes == writes
+    assert any("another window start" in p for p in later["problems"])
+
+
+def test_existing_synthetic_appointments_in_the_past_are_refused(fx: dict[str, Any]) -> None:
+    be, _ = _applied(fx)
+    writes = be.writes
+    late = dt.datetime(2026, 12, 25, 9, 0)  # same window; some of its appointments have started
+    report = run_load(be, fx, window_start=WINDOW, now=late, apply=True)
+    assert report["ok"] is False and be.writes == writes
+    assert any("not in the future" in p for p in report["problems"])
+
+
+def test_a_failed_step_commits_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    be = InMemoryBackend(fail_refs=frozenset({("Contact", "G-003")}))
+    code = main(
+        ["--site", SITE, "--confirm-site", SITE, "--window-start", WINDOW.isoformat(), "--apply"],
+        backend_factory=lambda s: be,
+        clock=lambda: NOW,
+    )
+    assert code == 1 and be.commits == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_appointment_insert_outside_the_booking_guard_is_refused() -> None:
+    be = InMemoryBackend()
+    values = {"scheduled_time": NOW, "ai_service_code": "sunrise-sound-bath"}
+    with pytest.raises(ProtectedFieldError):
+        be.insert("Appointment", values, "SPA-SYN-901")
+    assert be.count_tagged("Appointment") == 0
+    with be.booking_write():
+        name = be.insert("Appointment", values, "SPA-SYN-901")
+    assert be.records["Appointment"][name]["ai_service_code"] == "sunrise-sound-bath"
+
+
+def test_without_the_booking_guard_every_appointment_fails(
+    fx: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(InMemoryBackend, "booking_write", lambda self: nullcontext())
+    be = InMemoryBackend()
+    report = run_load(be, fx, window_start=WINDOW, now=NOW, apply=True)
+    refused = [f for f in report["failures"] if f.endswith(": ProtectedFieldError")]
+    assert len(refused) == EXPECTED["Appointment"] and report["ok"] is False
+    assert be.count_tagged("Appointment") == 0
