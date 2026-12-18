@@ -97,7 +97,7 @@ async def test_same_key_different_payload_is_an_idempotency_conflict(
 TOOL_ARGUMENTS = {
     "search_kb": ["query"],
     "create_ticket": ["category", "issue", "summary"],
-    "escalate": ["existing_ticket_id", "request_type", "summary"],
+    "escalate": ["category", "existing_ticket_id", "request_type", "summary"],
     # Booking (docs/12 §2): the confirmation token, the session and the customer are runtime- or
     # server-owned; `confirm_booking_choice` is not a model tool at all.
     "find_slots": ["local_date", "resource_id", "service_code"],
@@ -225,7 +225,12 @@ async def test_model_cannot_set_reserved_ticket_fields_or_runtime_headers(
     assert sorted(json.dumps(r.params, sort_keys=True) for r in site.requests) == sorted(
         [
             json.dumps({"category": "faq", "issue": "i", "summary": "s"}, sort_keys=True),
-            json.dumps({"request_type": "callback", "summary": "s"}, sort_keys=True),
+            # escalate always sends its category; the model's default "ambiguous" is the value
+            # sent when the model supplies none (the reserved fields are still dropped).
+            json.dumps(
+                {"request_type": "callback", "summary": "s", "category": "ambiguous"},
+                sort_keys=True,
+            ),
         ]
     )
     for sent in site.requests:

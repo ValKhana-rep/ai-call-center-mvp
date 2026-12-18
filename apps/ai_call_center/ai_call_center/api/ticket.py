@@ -447,7 +447,8 @@ def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 	if not caller.verification_current:
 		raise PolicyRefused("verification_expired")
 	rows = frappe.db.sql(
-		f"""SELECT name, status, status_category, priority, contact, ai_handoff_status, modified
+		f"""SELECT name, status, status_category, priority, ticket_type, contact,
+		ai_handoff_status, modified
 		FROM `tabHD Ticket` WHERE name = %s {"FOR UPDATE" if lock else ""}""",
 		(ticket_id,),
 		as_dict=True,
@@ -482,17 +483,27 @@ def _own_warm_transfer(op: Any, ticket: str, request_type: str, *, session_id: s
 		"request_type": choice(REQUEST_TYPES),
 		"summary": text(1, 140),
 		"existing_ticket_id": text(1, 140, required=False),
+		"category": choice(ticket_rules.CATEGORIES, required=False),
 	},
 	keyed=True,
 	session=sessions.REQUIRED,  # INTEGRATION: bound X-AI-Session (anonymous allowed), as booking.*
 )
-def escalate(request_type: str, summary: str, existing_ticket_id: str | None) -> Outcome:
+def escalate(
+	request_type: str, summary: str, existing_ticket_id: str | None, category: str | None
+) -> Outcome:
 	"""Request human assistance. Without ``existing_ticket_id``: a new assistance ticket (unlinked for an
 	anonymous caller). With it: verified, current caller and own ticket only (OC-23). The handoff status is
-	``requested`` or ``queued``, never ``transferred``."""
+	``requested`` or ``queued``, never ``transferred``. ``category`` (default ``ambiguous``) sets the stored
+	type of a new ticket; on an existing ticket the type changes only to ``Safety`` (critical terms)."""
 	caller = current_caller()
 	handoff = HANDOFF_STATUS[request_type]
-	payload = {"request_type": request_type, "summary": summary, "existing_ticket_id": existing_ticket_id}
+	claimed = category or ticket_rules.DEFAULT_ESCALATION_CATEGORY
+	payload = {
+		"request_type": request_type,
+		"summary": summary,
+		"existing_ticket_id": existing_ticket_id,
+		"category": claimed,
+	}
 
 	def result(op: Any, name: str, n: int | None) -> dict[str, Any]:
 		data: dict[str, Any] = {"ticket_id": name, "handoff_status": handoff}
@@ -512,7 +523,7 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 		return data
 
 	def execute_new(op: Any) -> journal.DomainResult:
-		decision = ticket_rules.route(ticket_rules.ESCALATION, summary)
+		decision = ticket_rules.route_escalation(claimed, summary)
 		name = _insert_ticket(
 			op,
 			subject=summary,
@@ -530,17 +541,28 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 		row = _scoped_ticket(caller, str(existing_ticket_id), lock=True)
 		if row.status_category == CLOSED_CATEGORY:
 			raise PolicyRefused("ticket_not_open")
-		decision = ticket_rules.route(ticket_rules.ESCALATION, summary)
+		decision = ticket_rules.route_escalation(claimed, summary)
 		priority = ticket_rules.max_priority(row.priority or "Low", decision.priority)
 		# Council C1: an escalated ticket is owned by Front Desk; a callback is flagged for its native rule (C4).
 		team_before = frappe.db.get_value(TICKET, row.name, "agent_group")
-		fields = {
+		fields: dict[str, Any] = {
 			"priority": priority,
 			"agent_group": ticket_rules.FRONT_DESK,
 			"ai_last_operation": op.name,
 			"ai_handoff_status": handoff,
 			"ai_handoff_type": request_type,
 		}
+		diff: dict[str, Any] = {
+			"priority": [row.priority, priority],
+			"agent_group": [team_before, ticket_rules.FRONT_DESK],
+			"ai_handoff_status": [row.ai_handoff_status, handoff],
+			"rules": [ticket_rules.RULES_VERSION, *decision.rules],
+		}
+		# The safety flag is the pair Safety + Urgent (expected-records.md section 1); never lowered.
+		if decision.critical:
+			fields["ticket_type"] = ticket_rules.CRITICAL_TICKET_TYPE
+			fields["ai_critical"] = 1
+			diff["ticket_type"] = [row.ticket_type, ticket_rules.CRITICAL_TICKET_TYPE]
 		if request_type == "callback":
 			fields["ai_callback"] = 1
 		with ticket_guard.ai_ticket_write():
@@ -552,11 +574,7 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 			data=result(op, str(row.name), n),
 			target_doctype=TICKET,
 			target_name=str(row.name),
-			allowed_diff={
-				"priority": [row.priority, priority],
-				"agent_group": [team_before, ticket_rules.FRONT_DESK],
-				"ai_handoff_status": [row.ai_handoff_status, handoff],
-			},
+			allowed_diff=diff,
 		)
 
 	if existing_ticket_id and caller.verified_contact:
@@ -649,6 +667,9 @@ def assign_ticket(
 		row = _routed_ticket(caller, ticket_id, lock=True)
 		if str(row.modified) != expected_version:
 			raise VersionConflict("version_mismatch")
+		# C1 (expected-records.md section 1): these native teams are never a routing target.
+		if team in ticket_rules.NON_ROUTABLE_TEAMS:
+			raise PolicyRefused("team_not_routable")
 		if team != row.agent_group:
 			raise PolicyRefused("team_not_routed")
 		if not _eligible_assignee(assignee, team):

@@ -59,6 +59,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Agent mirror.** `DINING_MAX_PARTY_SIZE` is 12 in `receptionist/service_catalogue.py`, `contract_fake.py` and the prompt's dining rule. The business time zone comes from the agent's `business_timezone` setting.
 - **Not changed here.** The stored `HD Ticket Type` for booking tickets (still `Question`; the contract's `Booking` type belongs to S3-2). Agent audio under `agent/tests/voice/wavs` is untouched.
 - **Verification status:** agent and Frappe suites were not run in this change; they run in CI on the pinned bench and with `uv`.
+## Unreleased: feat(routing): resort safety terms, emergency script and stored ticket types (S3-2)
+
+- **One routing target (C1).** `ticket_rules.route()` returns Front Desk for every category and every rule; `Billing`, `Clinical Escalations` and `Privacy Review` stay native teams that no decision routes to. `ticket.assign_ticket` refuses them with `team_not_routable`. The 100-case baseline's expected team stays the native team label, scored on `Decision.native_team`; pinned metrics are now scored exact 77/80, team 77, priority 79, 10 critical, 0 critical false negatives. Tests: `tests/test_kb_tkt2_routing_baseline.py`, `test_kb_tkt2_rules.py`, `test_kb_tkt2_tickets.py` (`test_native_teams_no_decision_routes_to_are_not_routable`).
+- **Stored ticket types.** `ticket.escalate` takes an optional `category` (default `ambiguous`) and stores its type on a new ticket. An existing ticket's type changes only to `Safety` for critical terms (the Safety + Urgent pair); the category is recorded as `category:<cat>` in `allowed_diff.rules`. The agent `escalate` tool takes the same argument. Tests: `test_escalation_category_sets_the_stored_type_and_the_safety_flag`, `test_escalate_category_is_sent_and_an_unknown_one_is_refused_before_sending`.
+- **Docs.** `docs/12` tier table and KB-TKT paragraph and the `ticket_rules` module docstring describe the Front Desk routing and the escalate category.
+- **Test floor.** `ai_call_center.tests.test_kb_tkt2_tickets` grows from 27 to 29 test methods; `ci/frappe_min_tests.txt` moves from 1954 to 1957 (the sum of all shard counts).
+
 ## Unreleased: feat(transcripts): owner O7 readers, metadata default print, DocShare guards, call-log pointers (S1-8 knock-on)
 
 - **Explicit readers (O7).** `AI Call Transcript` is readable by `System Manager` and `Agent Manager` (every row in lists), with `Administrator` native; AI, Flow and management role holders stay denied even beside those roles. E-mail and share stay refused.

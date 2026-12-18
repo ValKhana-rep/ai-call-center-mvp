@@ -14,6 +14,8 @@ from typing import Any
 
 from receptionist import tools
 from receptionist.agent import (
+    _EMERGENCY_ESCALATE_DISABLED,
+    _EMERGENCY_ESCALATE_ENABLED,
     _PERSON_REQUEST_DISABLED,
     _PERSON_REQUEST_ENABLED,
     _PROFILE_OFFER_DISABLED,
@@ -28,7 +30,7 @@ from receptionist.tools import HANDOFF_DISABLED_MESSAGE, HANDOFF_MESSAGES, KeyLe
 from tests.contract_fake import FakeSite
 
 # sha256 of the enabled INSTRUCTIONS text (UTF-8). Changing it is a deliberate prompt change.
-ENABLED_INSTRUCTIONS_SHA256 = "b193c25a680724a3e374dece5668920e6c72941581920754f330286375eedc2a"
+ENABLED_INSTRUCTIONS_SHA256 = "2aeb19873c05040a82fec4a14f6be4cd41657491cdbc7ce5bf8f27d2ab5f4401"
 FIXED_CLOCK = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
 
 # Phrases that would offer, promise or imply a live connection to a person on this call.
@@ -101,11 +103,13 @@ def test_the_disabled_instructions_keep_the_date_section() -> None:
     )
 
 
-def test_the_disabled_text_differs_from_the_enabled_text_only_in_the_two_rules() -> None:
+def test_the_disabled_text_differs_from_the_enabled_text_only_in_the_three_rules() -> None:
     disabled = instructions_for(handoff_enabled=False)
     assert disabled != INSTRUCTIONS
-    restored = disabled.replace(_PERSON_REQUEST_DISABLED, _PERSON_REQUEST_ENABLED).replace(
-        _PROFILE_OFFER_DISABLED, _PROFILE_OFFER_ENABLED
+    restored = (
+        disabled.replace(_PERSON_REQUEST_DISABLED, _PERSON_REQUEST_ENABLED)
+        .replace(_PROFILE_OFFER_DISABLED, _PROFILE_OFFER_ENABLED)
+        .replace(_EMERGENCY_ESCALATE_DISABLED, _EMERGENCY_ESCALATE_ENABLED)
     )
     assert restored == INSTRUCTIONS
 
@@ -113,6 +117,13 @@ def test_the_disabled_text_differs_from_the_enabled_text_only_in_the_two_rules()
 def test_each_enabled_rule_occurs_exactly_once_in_the_instructions() -> None:
     assert INSTRUCTIONS.count(_PERSON_REQUEST_ENABLED) == 1
     assert INSTRUCTIONS.count(_PROFILE_OFFER_ENABLED) == 1
+    assert INSTRUCTIONS.count(_EMERGENCY_ESCALATE_ENABLED) == 1
+
+
+def test_the_emergency_escalation_is_immediate_warm_transfer_when_enabled() -> None:
+    text = _flat(INSTRUCTIONS)
+    assert "escalate at once with request_type warm_transfer, even if the caller" in text
+    assert "(see the rule under Tools)" not in text
 
 
 async def test_a_warm_transfer_result_is_still_mapped_when_handoff_is_disabled(
@@ -205,5 +216,6 @@ def test_the_disabled_escalate_tool_requires_an_explicit_callback_or_message_cho
     for name, text in _disabled_text_variants().items():
         assert "only after the caller has explicitly chosen a callback or a message" in text, name
         assert "do not call this tool until the caller chooses" in text, name
+        assert "or at once with message for an emergency" in text, name
         assert "when the caller asks to speak to a person" not in text, name
         assert "when the caller asks for a person, explain that nobody can join" in text, name

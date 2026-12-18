@@ -19,7 +19,7 @@ import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 from ai_call_center.ticket_request_ref import REF_FIELD
-from ai_call_center.ticket_rules import FRONT_DESK, TEAMS
+from ai_call_center.ticket_rules import CRITICAL_TICKET_TYPE, FRONT_DESK, TEAMS
 
 # Set only by the ai_call_center ticket tools (ticket_guard refuses every other change, every user).
 AI_TICKET_FIELDS = (
@@ -36,6 +36,8 @@ AI_TICKET_FIELDS = (
 	"acc_call_live_key",  # <call_key>:<n> of the live escalation (notifications.md §6)
 	"acc_handoff_key",  # <call_key>:<n> of the escalation that owns the handoff (desk-methods.md §4)
 )
+# Native HD Ticket Types this app ensures (Safety is the critical-decision type, ticket_rules).
+AI_TICKET_TYPES = ("Booking", "Complaint", "Privacy", CRITICAL_TICKET_TYPE)
 CALLBACK_RULE = "Front Desk - Callbacks"  # native Assignment Rule name; created once, never deleted
 ASSIGNMENT_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 CALLBACK_CONDITION = f"status_category == 'Open' and agent_group == '{FRONT_DESK}' and ai_callback == 1"
@@ -162,6 +164,18 @@ def ensure_teams() -> None:
 		doc.insert(ignore_permissions=True, ignore_mandatory=True)
 
 
+def ensure_ticket_types() -> None:
+	# HD Ticket.ticket_type is a Link to HD Ticket Type. These four are ours, not Helpdesk defaults
+	# (contract acc-receptionist/1, expected-records.md section 1). Created as plain, enabled types
+	# like the Helpdesk defaults (is_system stays 0).
+	for ticket_type in AI_TICKET_TYPES:
+		if frappe.db.exists("HD Ticket Type", ticket_type):
+			continue
+		doc = frappe.new_doc("HD Ticket Type")
+		doc.name = ticket_type
+		doc.insert(ignore_permissions=True, ignore_mandatory=True)
+
+
 def _front_desk_members() -> list[str]:
 	return sorted(
 		{str(user) for user in frappe.get_all("HD Team Member", filters={"parent": FRONT_DESK}, pluck="user") if user}
@@ -202,6 +216,7 @@ def setup() -> None:
 	"""after_install / after_migrate."""
 	create_custom_fields(custom_fields(), ignore_validate=True)
 	ensure_teams()
+	ensure_ticket_types()
 	ensure_callback_rule()
 	frappe.db.commit()
 
