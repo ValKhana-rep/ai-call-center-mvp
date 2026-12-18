@@ -24,6 +24,16 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(transcripts): owner O7 readers, metadata default print, DocShare guards, call-log pointers (S1-8 knock-on)
+
+- **Explicit readers (O7).** `AI Call Transcript` is readable by `System Manager` and `Agent Manager` (every row in lists), with `Administrator` native; AI, Flow and management role holders stay denied even beside those roles. E-mail and share stay refused.
+- **Metadata-only default print.** The DocType defaults to the standard `AI Call Transcript Metadata` print format; `before_print` now empties the body on the in-memory copy (no longer throws), so no print path renders transcript text.
+- **No transcript shares.** `DocShare` `before_insert` refuses a transcript share even with `ignore_permissions`; the `after_migrate` audit fails the migrate on any transcript DocShare (count only, never deletes); `transcript_share_count()` is the P-17 count.
+- **Pointers.** Content-free Info comments `Call transcript stored with restricted access: AI Call Transcript <name>.` go on the TP Call Log and the CRM Call Log only (none on the HD Ticket or the Contact).
+- **Contract conformance (review round 1).** The write is `store_transcript` (contract `calls.store_transcript`, keyed `transcript-<call_key>`): request `call_key`, `started_at`, `ended_at`, `chat_context`, `segments` (kinds `guest`, `ai`, `staff_segment`, `marker`), `redaction_counts`; DocType fields and name `AICT-<session>` per transcripts.md section 1; plain text (no HTML escaping); server truncation at 256 KiB; the staff marker is `[staff segment not transcribed]`.
+- **Active agents only (review round 1).** `Agent Manager` and `Agent` readers also need `helpdesk.utils.is_agent`, in the predicate and the query condition; a deactivated HD Agent with `Agent Manager` is denied.
+- **Review round 2 (blocking fixes).** `chat_context` is optional (default empty), so a call without Wren chat stores; `before_print` empties both body fields (`chat_context` and `segments`), so a custom print layout cannot render them. T2b now also covers REST v1 and v2 reads (System Manager and Administrator read, Agent is refused), Administrator form load, the System Manager export residual, and `download_pdf` for both roles. Shard manifest `test_s1_8_transcripts` is 33 (adds the null chat-context case); `ci/frappe_min_tests.txt` is 1769.
+- **Tests.** Shard manifest `test_s1_8_transcripts` is 33 (adds the T1 shape, the request-shape refusals, truncation, the T2b explicit-reader form load and `frappe.client.get`, the deactivated agent and the T3 native re-grant by SQL share). `ci/frappe_min_tests.txt` is 1769. Canary T2c (custom Jinja format reading a second transcript) is recorded as a native residual. The worker finalization (agent side) is not part of this change.
 ## Unreleased: feat(kb): Azure Haven AI receptionist persona and USD knowledge base (S3-3)
 
 - **Persona.** The voice agent is the Azure Haven AI receptionist for the synthetic Azure Haven retreat in Negril. It introduces itself as an AI assistant, not a person, in the greeting and in its instructions (`agent/src/receptionist/agent.py`). It has no persona name; "Wren" remains the website chat only. The instructions snapshot in `agent/tests/test_handoff_instructions.py` is updated to the new persona text.
@@ -951,3 +961,4 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Chat context (`receptionist/guest_context.py`) is sanitised, redacted, capped at 16 KB (fence lines included) and fenced; it is held server-side under the reservation and never put in a token. Injection into the model's instructions is not wired yet.
 - Maximum call duration: the room is deleted at the scenario cap or the global maximum, whichever is shorter.
 - Live harness runs refuse before any reservation: "live tokens come from the worker call-token endpoint".
+- S1-8 (W9): protected `AI Call Transcript` DocType, `transcripts.store_transcript` (runtime-only, keyed, one per session), deny-first read predicate, 30-day retention, redaction (`call_redaction.redact_transcript`); Insights excludes the table.

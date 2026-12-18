@@ -54,6 +54,8 @@ after_migrate = [
 	# It first commits allow_download = 0, deletes the unstored AI Action Log table rows Insights lists on its own
 	# (final OMEN rehearsal F-1: Insights installed AFTER this app, as on the Hub), then throws on what is left.
 	"ai_call_center.insights_security.assert_compliant",
+	# S1-8 (transcripts.md section 2): fails the migrate on any transcript DocShare (count only, never deletes).
+	"ai_call_center.api.transcripts.audit_transcript_shares",
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
@@ -288,6 +290,8 @@ has_permission = {
 	# FLOW-PARITY T16: a pilot agent's Flow Session and Flow Run are readable only by their owner (deny-only).
 	"Flow Session": "ai_call_center.flow_guard.pilot_session_has_permission",
 	"Flow Run": "ai_call_center.flow_guard.pilot_session_has_permission",
+	# S1-8 (W9, owner ruling T2): deny first; read through the form only.
+	"AI Call Transcript": "ai_call_center.api.transcripts.transcript_has_permission",
 }
 permission_query_conditions = {
 	# NOD-02b (deny-only, ANDed with the KB-TKT condition below): Nod-only supervisors see only their own teams' tickets.
@@ -312,6 +316,7 @@ permission_query_conditions = {
 	# FLOW-PARITY T16: a pilot agent's Flow Session and Flow Run rows are listed only for their owner (deny-only, ANDed).
 	"Flow Session": "ai_call_center.flow_guard.pilot_session_query_conditions",
 	"Flow Run": "ai_call_center.flow_guard.pilot_session_query_conditions",
+	"AI Call Transcript": "ai_call_center.api.transcripts.transcript_query_conditions",
 }
 # SEC-02 contracts: Contact field protection (SEC-02c, docs/12 §1.6; direct child-row writes never
 # run the parent's validate, so its sensitive child DocTypes are hooked too and the handlers ignore
@@ -503,12 +508,20 @@ doc_events = {
 	# (supervisors and AI Operations Managers).
 	# F-EVT: a share of a booking record to a booking-blind principal (or to everyone) is refused at creation.
 	"DocShare": {
+		# S1-8 (owner ruling T2, transcripts.md section 2): a transcript share is refused before insert, so a share
+		# written with ignore_permissions is refused too. The migrate audit below catches a share written by SQL.
+		"before_insert": "ai_call_center.api.transcripts.refuse_transcript_share",
 		"validate": [
 			"ai_call_center.nod_access.refuse_assignment_share",
 			"ai_call_center.booking_guard.refuse_booking_share",
 			"ai_call_center.flow_guard.refuse_pilot_session_share",
 		],
 	},
+	# S1-8 (W9): a Webhook, Notification or Assignment Rule that names the transcript DocType is refused at
+	# configuration (the Webhook path was not verified to honour permlevel or permission queries).
+	"Webhook": {"validate": "ai_call_center.api.transcripts.refuse_transcript_automation"},
+	"Notification": {"validate": "ai_call_center.api.transcripts.refuse_transcript_automation"},
+	"Assignment Rule": {"validate": "ai_call_center.api.transcripts.refuse_transcript_automation"},
 }
 
 # ERPNext's Appointment controller, unchanged except that a failed native permission check is recorded
@@ -530,3 +543,6 @@ override_doctype_class = {
 # Owner decision 2026-12-01 (docs/12 §2.2/§2.3 "Automatic assignment and sharing"): Nod-only principals
 # (supervisors and AI Operations Managers) are never picked by HD Ticket assignment rules (mixin, composes with Helpdesk's Assignment Rule override).
 extend_doctype_class = {"Assignment Rule": ["ai_call_center.nod_access.TicketAssignmentRule"]}
+
+# S1-8 (W9): 30-day retention of AI Call Transcript rows (log_settings; the DocType's static clear_old_logs).
+default_log_clearing_doctypes = {"AI Call Transcript": 30}

@@ -128,6 +128,7 @@ PROTECTED_DOCTYPES = frozenset(
 		"AI Automation Settings",
 		"AI Confirmation",
 		"AI Handoff Grant",  # HANDOFF-01 (docs/12 §1.10): written only by ai_call_center.handoff
+		"AI Call Transcript",  # S1-8 (W9, owner ruling T2): written only by ai_call_center.api.transcripts
 	}
 )
 # Native (upstream) DocTypes whose protected FIELDS are guarded by ai_call_center validation hooks
@@ -393,6 +394,7 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.ticket.escalate",
 		"ai_call_center.api.ticket.assign_ticket",
 		"ai_call_center.api.calls.log_call",  # CALL-01
+		"ai_call_center.api.transcripts.store_transcript",  # S1-8 (W9, runtime only, keyed)
 		"ai_call_center.api.handoff.request_grant",  # HANDOFF-01 (staff user, own credential)
 		"ai_call_center.api.handoff.release",  # P2 staff join (staff user, own credential)
 		"ai_call_center.api.handoff.list_pending",  # HANDOFF-01 (trusted runtime)

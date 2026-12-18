@@ -1,0 +1,16 @@
+{
+ "absolute_value": 0,
+ "align_labels_right": 0,
+ "custom_format": 1,
+ "default_print_language": null,
+ "disabled": 0,
+ "doc_type": "AI Call Transcript",
+ "doctype": "Print Format",
+ "font": "Default",
+ "line_breaks": 0,
+ "module": "AI Call Center",
+ "name": "AI Call Transcript Metadata",
+ "print_format_type": "Jinja",
+ "show_section_headings": 0,
+ "standard": "Yes"
+}
