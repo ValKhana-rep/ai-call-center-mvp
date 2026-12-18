@@ -561,7 +561,7 @@ async def test_the_contract_fake_stores_one_transcript_per_session(
 # --- redaction across turns (a sensitive run split over adjacent turns) ---------------------------
 
 
-def _transcript_of(turns: list[llm.ChatMessage]) -> tuple[CallTranscript, FakeClock]:
+def _transcript_of(turns: list[Any]) -> tuple[CallTranscript, FakeClock]:
     clock = FakeClock()
     machine = Machine()
     buffer = CallTranscript(machine=lambda: machine, clock=clock)
@@ -650,6 +650,42 @@ async def test_a_long_digit_run_split_across_turns_is_not_stored() -> None:
     body = await _stored_body(buffer, clock, IssuedCodes())
     assert '"text": "ref [redacted:number]"' in body
     assert '"text": "[redacted:number]"' in body
+
+
+@pytest.mark.parametrize(
+    ("turns", "fragments"),
+    [
+        (["reference 1234", "56"], ["reference 1234", "56"]),
+        (["one two three four", "five six"], ["one two three four", "five six"]),
+        (["my account number is 12345", "678"], ["my account number is 12345", "678"]),
+        # A valid card (4111111111111111) split 13+3 after an unrelated "12".
+        (["room 12", "4111 1111 1111 1", "111"], ["room 12", "4111 1111 1111 1", "111"]),
+        (["the ref is two three four five", "six seven"], ["two three four five", "six seven"]),
+    ],
+)
+async def test_a_number_split_across_turns_leaves_no_fragment_in_the_stored_body(
+    turns: list[str], fragments: list[str]
+) -> None:
+    buffer, clock = _transcript_of(
+        [user(text, BASE + timedelta(seconds=n)) for n, text in enumerate(turns)]
+    )
+    body = await _stored_body(buffer, clock, IssuedCodes())
+    for fragment in fragments:
+        assert fragment not in body
+    assert "[redacted:" in body
+
+
+async def test_a_five_and_three_split_read_back_by_the_ai_is_not_stored() -> None:
+    buffer, clock = _transcript_of(
+        [
+            user("my reference is 12345", BASE),
+            user("678", BASE + timedelta(seconds=1)),
+            assistant("Thanks, I have 12345 678 noted.", BASE + timedelta(seconds=2)),
+        ]
+    )
+    body = await _stored_body(buffer, clock, IssuedCodes())
+    for fragment in ("12345", "678", "12345 678"):
+        assert fragment not in body
 
 
 async def test_a_session_that_times_out_then_expires_is_terminal_through_the_real_client(
