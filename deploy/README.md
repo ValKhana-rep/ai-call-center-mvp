@@ -353,3 +353,14 @@ Both scripts compare first and write only what differs, so a re-run changes noth
 - An existing `webserver_host` or `webserver_port` with another value is replaced by `backend` and `8000`.
 
 Tests: `tests/test_deploy_realtime.py` (the helper, the postcheck realtime checks with a stub `frappe`, and static checks of `create-site.sh`, the README and the env template) and the realtime cases in `tests/test_deploy_refresh.py` (behavioural, stubbed docker and compose). No Docker, site or Frappe test is involved.
+
+## 12. Demo Wren sidecar (S1-13)
+
+The Demo Wren sidecar ([`wren-sidecar/`](wren-sidecar/README.md), started by [`compose/compose.wren-demo.yaml`](compose/compose.wren-demo.yaml)) answers the connected website's Wren chat from the published facts file only. It serves `POST /azure-haven/api/wren`, `GET /healthz` and `GET /usage`, and nothing else. It has no Frappe access, holds no chat history and writes only `wren-spend.json`. Limits are global: US$1.00 per UTC day, 30 requests per minute and 1000 per day. Any refusal is a non-200 JSON reply, so the website falls back to its local answer.
+
+- **Key.** A separate Demo key named `WREN_DEMO_ANTHROPIC_API_KEY`. The owner supplies it through `request_secret` into a host file owned by uid 1000 with mode 400 (`chown 1000` and `chmod 400`), and `WREN_DEMO_ANTHROPIC_API_KEY_FILE` in `compose/.env` points at that file. The Preview key is never reused or rotated.
+- **Knowledge.** The connected build's `assets/data/wren-knowledge.json`, at most 128 KiB, mounted read-only at `WREN_DEMO_KNOWLEDGE_FILE`.
+- **Start.** `docker compose -f compose.wren-demo.yaml --env-file .env up -d --build`, from `deploy/compose/`, after the Frappe stack is up. The Demo stack's network name is `WREN_DEMO_FRAPPE_NETWORK` (default `frappe_default`); confirm it on the host.
+- **Ingress.** Add [`compose/nginx-wren-demo.location.conf`](compose/nginx-wren-demo.location.conf) to the Demo ingress server block by hand. It proxies only the exact POST path. If the ingress already defines a `resolver`, keep that one and drop the snippet's `resolver` line. Nothing in the repository applies it automatically.
+- **Usage (P-16).** `curl -s http://127.0.0.1:8787/usage` returns the day, spend, reserved amount, request count and locked flag. It returns names and counts only.
+- **Unlock.** If the ledger locks (`"locked": true`, `/healthz` returns 503), the file is unreadable or a write failed. Stop the service, inspect the state volume, remove `wren-spend.json` only after the owner agrees the day's spend, then start the service again. A locked ledger refuses every chat request until this is done.

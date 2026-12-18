@@ -24,6 +24,14 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(deploy): Demo Wren sidecar with a US$1/day cap (S1-13, S3-17)
+
+- **Added.** `deploy/wren-sidecar` (Node 22 or later, official Anthropic SDK only) serving `POST /azure-haven/api/wren` for the connected website's Wren chat: answers only from the published facts file, fixed source links, guest text treated as untrusted, off-topic and PII-echo guard, no Frappe access and no chat history.
+- **Limits.** US$1.00 per UTC day (worst-case reservation before every call, integer micro-USD ledger on a state volume, fails closed if unreadable), 30 requests per minute and 1000 per day (global), 4 in flight, 4 KiB bodies. Any refusal is a non-200 JSON reply, so the website falls back to its local answer.
+- **Deploy.** `deploy/compose/compose.wren-demo.yaml` (read-only root, all capabilities dropped, no-new-privileges, uid 1000, loopback publish, digest-pinned base) and `deploy/compose/nginx-wren-demo.location.conf` (POST only, cookies stripped), applied on the product host by hand. The separate Demo Anthropic key is named `WREN_DEMO_ANTHROPIC_API_KEY` and is mounted as a file secret; only its file path variable is in `.env.example`.
+- **Usage.** `GET /usage` on the loopback port and one JSON log line per request (status, cost, day totals; never the question or answer) for the P-16 preflight and the shared ledger (A-1).
+- **Tests.** `npm test` in `deploy/wren-sidecar` with a stub upstream (including the S3-17 contract tests: injection, off-topic, PII echo, long question, cap exhausted), run in CI through `tests/test_wren_sidecar_node_suite.py`; static compose, Dockerfile and nginx checks in `tests/test_wren_sidecar_deploy.py`.
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.
