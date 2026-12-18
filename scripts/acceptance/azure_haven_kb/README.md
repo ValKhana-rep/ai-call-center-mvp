@@ -93,9 +93,11 @@ partial or failed: only the phases in its `journal` are undone, in reverse order
 - `articles`: each article the load created goes to Draft; each updated article goes back to its previous
   status. Title, content and category changes are reported, not reverted.
 - `categories`: the categories stay (listed under `categories_left_in_place`).
-- `approvals`: the load's approvals have no revoke path here. An article still Published and still approved
-  afterwards is listed under `approval_left_in_place`; a Published article whose approval staff revoked
-  after the load is listed under `approval_already_revoked`.
+- `approvals`: the load's approvals have no revoke path here. For each Published article the CURRENT
+  approval record decides, not the status. It is `approval_left_in_place` only when it is still the loader's
+  own approval (same approver and hash, still valid). Otherwise the latest approval audit row says why:
+  `approval_invalidated_by_edit` (a content edit cleared it), `approval_revoked_by_staff`, or
+  `approval_replaced_by_staff` (a staff approval stands now). Anything else is `approval_other`.
 
 Nothing is deleted. An article whose status changed since the load is left alone (`skipped_changed`), and
 an approval that staff revoked after the load is not re-approved. Administrator is the named principal.

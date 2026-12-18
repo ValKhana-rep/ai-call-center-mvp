@@ -13,17 +13,22 @@ undone, in reverse order. As Administrator (the principal, named in the rollback
   3. ``articles``: each article the load created goes to Draft (it had no earlier state),
   4. ``articles``: each article the load updated goes back to its previous status,
   5. ``categories``: the categories stay (listed under ``categories_left_in_place``),
-  6. ``approvals``: the approvals the load gave have no revoke path here; an article that is still
-     Published and still approved afterwards is listed under ``approval_left_in_place``; a Published
-     article whose approval staff revoked after the load is listed under
-     ``approval_already_revoked``.
+  6. ``approvals``: the approvals the load gave have no revoke path here. For each article still
+     Published afterwards, the CURRENT approval record decides (not the status): it is the loader's
+     approval only when it is still valid and carries the approver and hash the load recorded, and
+     then the article is listed under ``approval_left_in_place``. Otherwise the latest approval
+     audit row says why: ``approval_invalidated_by_edit`` (a content edit cleared it),
+     ``approval_revoked_by_staff``, or ``approval_replaced_by_staff`` (a staff approval now stands
+     in its place). Anything else is listed under ``approval_other``.
 
 Rules:
 
 - Nothing is deleted. Articles and categories stay; the backend interface has no delete call.
 - An article whose status is no longer the one the load set (changed since) is left alone and
   listed under ``skipped_changed``.
-- An article whose title or content changed since the load is never written (see step 2).
+- The no-write rule for title or content changes applies to the prior-approval check in the
+  unpublish phase (step 2) only: an article whose current title or content no longer matches the
+  approved hash recorded before the load is not written at all.
 - Title, content and category changes made by the load are NOT reverted; they are a warning.
 - An approval that staff revoked after the load is not re-approved.
 - Dry run is the default. ``--apply`` writes. A second apply changes nothing.
@@ -106,20 +111,50 @@ def _restore_status(
         report["skipped_changed"].append({"name": name, "status_now": now, "load_set": expected})
 
 
-def _approval_still_current(
+def _approval_outcome(
     be: Any,
     name: str,
+    approved: dict[str, Any],
     rows: dict[str, dict[str, Any]],
     status_after: dict[str, str],
     *,
     dry_run: bool,
-) -> bool:
-    """Whether the article is still approved after this rollback (a dry run plans the status)."""
-    if dry_run:
-        row = {**rows[name], "status": status_after[name]}
-    else:
-        row = be.get_article(name)
-    return bool(be.approval_current(row))
+) -> str:
+    """Classify the approval of a Published article after this rollback.
+
+    ``left``: the current record is the loader's own approval (same approver and hash, still
+    valid). ``replaced``: a different approval stands now. Without a current approval, the latest
+    audit row decides: ``revoked`` (staff revoked it), ``invalidated_by_edit`` (a content edit
+    cleared it), or ``other``. A dry run plans the status; approvals are read as they are."""
+    row = {**rows[name], "status": status_after[name]} if dry_run else be.get_article(name)
+    if row.get("approved_hash"):
+        is_loader = (
+            approved.get("approved_hash") is not None
+            and row.get("approved_hash") == approved["approved_hash"]
+            and row.get("approved_by") == approved.get("approver")
+        )
+        if is_loader and be.approval_current(row):
+            return "left"
+        if not is_loader:
+            return "replaced"
+        return "other"
+    events = be.approval_events(name)
+    last = events[-1] if events else {}
+    if last.get("kind") == "revoked":
+        return "revoked"
+    if last.get("kind") == "invalidated" and last.get("reason") == "content_changed":
+        return "invalidated_by_edit"
+    return "other"
+
+
+# the report key of each outcome of _approval_outcome
+OUTCOME_KEYS = {
+    "left": "approval_left_in_place",
+    "replaced": "approval_replaced_by_staff",
+    "revoked": "approval_revoked_by_staff",
+    "invalidated_by_edit": "approval_invalidated_by_edit",
+    "other": "approval_other",
+}
 
 
 def _approval_gate(
@@ -272,7 +307,10 @@ def run_rollback(be: Any, source: dict[str, Any], *, dry_run: bool) -> dict[str,
         "approval_already_current": [],
         "approval_skipped": [],
         "approval_left_in_place": [],
-        "approval_already_revoked": [],
+        "approval_replaced_by_staff": [],
+        "approval_revoked_by_staff": [],
+        "approval_invalidated_by_edit": [],
+        "approval_other": [],
         "categories_left_in_place": [],
         "warnings": [],
         "errors": [],
@@ -290,20 +328,20 @@ def run_rollback(be: Any, source: dict[str, Any], *, dry_run: bool) -> dict[str,
                 be.commit()
             report["undone_phases"].append({"seq": entry.get("seq"), "phase": entry["phase"]})
 
-        approved = [
-            a["name"]
+        approved = {
+            a["name"]: a
             for entry in source["journal"]
             if entry["phase"] == "approvals"
             for a in entry.get("approved", [])
-        ]
-        published = sorted({n for n in approved if status_after.get(n) == PUBLISHED})
-        left = [
-            n
-            for n in published
-            if _approval_still_current(be, n, rows, status_after, dry_run=dry_run)
-        ]
-        report["approval_left_in_place"] = left
-        report["approval_already_revoked"] = [n for n in published if n not in left]
+        }
+        for name in sorted(approved):
+            if status_after.get(name) != PUBLISHED:
+                continue
+            outcome = _approval_outcome(
+                be, name, approved[name], rows, status_after, dry_run=dry_run
+            )
+            report[OUTCOME_KEYS[outcome]].append(name)
+        left = report["approval_left_in_place"]
         if left:
             report["warnings"].append(
                 "approval given by the load is still in place for Published articles "

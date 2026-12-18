@@ -356,7 +356,9 @@ def test_a_still_approved_article_is_listed_as_left_in_place(data: dict[str, Any
     backend, report = _pre_published_article_loaded(data)
     result = rollback_kb.run_rollback(backend, report, dry_run=False)
     assert result["approval_left_in_place"] == ["AH-KB-001"]
-    assert result["approval_already_revoked"] == []
+    assert result["approval_revoked_by_staff"] == []
+    assert result["approval_invalidated_by_edit"] == []
+    assert result["approval_replaced_by_staff"] == []
 
 
 def test_an_approval_staff_revoked_after_the_load_is_not_reported_as_left_in_place(
@@ -370,9 +372,47 @@ def test_an_approval_staff_revoked_after_the_load_is_not_reported_as_left_in_pla
     result = rollback_kb.run_rollback(backend, report, dry_run=False)
     assert not result.get("failed"), result["errors"]
     assert result["approval_left_in_place"] == []
-    assert result["approval_already_revoked"] == ["AH-KB-001"]
+    assert result["approval_revoked_by_staff"] == ["AH-KB-001"]
     assert backend.articles["AH-KB-001"]["status"] == "Published"
     assert "AH-KB-001" not in backend.ai_visible()
+
+
+def test_a_content_edit_that_clears_the_approval_is_reported_as_invalidated_by_edit(
+    data: dict[str, Any],
+) -> None:
+    backend, report = _pre_published_article_loaded(data)
+    # the staff edit goes through the same path as the app: the approval is cleared, audited
+    backend.update_article("AH-KB-001", {"content": "<p>staff edit after the load</p>"})
+    assert backend.articles["AH-KB-001"]["approved_hash"] is None
+    result = rollback_kb.run_rollback(backend, report, dry_run=False)
+    assert not result.get("failed"), result["errors"]
+    assert result["approval_invalidated_by_edit"] == ["AH-KB-001"]
+    assert result["approval_left_in_place"] == []
+    assert result["approval_replaced_by_staff"] == []
+    assert result["approval_revoked_by_staff"] == []
+    assert backend.articles["AH-KB-001"]["status"] == "Published"
+    assert backend.articles["AH-KB-001"]["content"] == "<p>staff edit after the load</p>"
+    assert "AH-KB-001" not in backend.ai_visible()
+
+
+def test_a_staff_approval_of_the_edited_article_is_reported_as_replaced_by_staff(
+    data: dict[str, Any],
+) -> None:
+    backend, report = _pre_published_article_loaded(data)
+    backend.update_article("AH-KB-001", {"content": "<p>staff edit after the load</p>"})
+    backend.approve("AH-KB-001", "staff.user", "approved_by_staff")
+    row = backend.articles["AH-KB-001"]
+    assert row["approved_by"] == "staff.user"
+    assert backend.approval_current(row)
+    result = rollback_kb.run_rollback(backend, report, dry_run=False)
+    assert not result.get("failed"), result["errors"]
+    assert result["approval_replaced_by_staff"] == ["AH-KB-001"]
+    assert result["approval_left_in_place"] == []
+    assert result["approval_invalidated_by_edit"] == []
+    # the staff approval stands: rollback does not touch it
+    assert backend.articles["AH-KB-001"]["approved_by"] == "staff.user"
+    assert backend.approval_current(backend.articles["AH-KB-001"])
+    assert "AH-KB-001" in backend.ai_visible()
 
 
 # --- the loader's recovery journal: refused without one, stops when a write fails ----------
@@ -409,6 +449,30 @@ def test_an_unwritable_journal_at_the_start_gives_no_writes(
     assert backend.articles == before
     with pytest.raises(load_kb.LoaderError, match="before the load"):
         load_kb.run(apply=True, offline=True, report_dir=str(blocker))
+
+
+def test_a_persistent_journal_failure_keeps_the_load_error_through_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_write = load_kb.write_report_file
+    writes: list[Path] = []
+
+    def first_write_only(report: dict[str, Any], path: Path) -> None:
+        writes.append(path)
+        if len(writes) > 1:
+            raise OSError("disk full (test)")  # every write after the initial state fails
+        real_write(report, path)
+
+    monkeypatch.setattr(load_kb, "write_report_file", first_write_only)
+    with pytest.raises(SystemExit) as info:
+        load_kb.run(apply=True, offline=True, report_dir=str(tmp_path))
+    message = str(info.value)
+    assert "'categories' commit" in message
+    assert "last journaled phase: none (initial state only)" in message
+    assert "disk full (test)" in message
+    assert "final journal write" not in message
+    # the initial state, then the failed categories checkpoint; run() does not write again
+    assert len(writes) == 2
 
 
 def test_a_journal_write_failure_stops_the_load_at_once(data: dict[str, Any]) -> None:

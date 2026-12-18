@@ -236,6 +236,10 @@ def test_verify_digest_refuses_a_mismatch(data: dict[str, Any]) -> None:
 # --- loader plan (in-memory backend) --------------------------------------------------------------
 
 
+def _no_journal(report: dict[str, Any]) -> None:
+    """A checkpoint that writes nothing: a live in-memory load needs a journal to run."""
+
+
 def test_offline_dry_run_plans_68_approvals_and_writes_nothing(data: dict[str, Any]) -> None:
     backend = load_kb.MemoryBackend()
     report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=True)
@@ -250,7 +254,7 @@ def test_offline_dry_run_plans_68_approvals_and_writes_nothing(data: dict[str, A
 
 def test_offline_apply_publishes_only_azure_haven(data: dict[str, Any]) -> None:
     backend = load_kb.MemoryBackend()
-    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False, checkpoint=_no_journal)
     assert not report.get("failed"), report["errors"]
     visible = backend.ai_visible()
     assert len(visible) == 68
@@ -267,8 +271,8 @@ def test_offline_apply_publishes_only_azure_haven(data: dict[str, Any]) -> None:
 
 def test_offline_second_apply_changes_nothing(data: dict[str, Any]) -> None:
     backend = load_kb.MemoryBackend()
-    load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
-    again = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
+    load_kb.run_load(backend, copy.deepcopy(data), dry_run=False, checkpoint=_no_journal)
+    again = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False, checkpoint=_no_journal)
     assert not again.get("failed"), again["errors"]
     assert again["articles"]["created"] == []
     assert again["approved"] == []
@@ -304,7 +308,7 @@ def test_loader_accepts_a_colon_in_a_title(data: dict[str, Any]) -> None:
     changed = copy.deepcopy(data)
     changed["articles"][0]["title"] = "Boutique: coastal retreat"
     backend = load_kb.MemoryBackend()
-    report = load_kb.run_load(backend, changed, dry_run=False)
+    report = load_kb.run_load(backend, changed, dry_run=False, checkpoint=_no_journal)
     assert not report.get("failed"), report["errors"]
     assert backend.articles["AH-KB-001"]["title"] == "Boutique: coastal retreat"
 
@@ -322,7 +326,7 @@ def test_loader_refuses_a_colon_in_an_article_name(data: dict[str, Any]) -> None
     bad["articles"][0]["id"] = "AH-KB-001:draft"
     backend = load_kb.MemoryBackend()
     with pytest.raises(load_kb.LoaderError, match="AH-KB-001:draft"):
-        load_kb.run_load(backend, bad, dry_run=False)
+        load_kb.run_load(backend, bad, dry_run=False, checkpoint=_no_journal)
     assert backend.writes == 0
     assert "AH-KB-001:draft" not in backend.articles
 

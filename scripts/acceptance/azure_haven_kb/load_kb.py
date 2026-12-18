@@ -202,7 +202,7 @@ def run_load(
         if dry_run:
             return
         be.commit()
-        last = report["journal"][-1]["phase"] if report["journal"] else "none"
+        last = report["journal"][-1]["phase"] if report["journal"] else "none (initial state only)"
         report["journal"].append(
             {"seq": len(report["journal"]) + 1, "phase": phase, "committed_at": now_iso(), **items}
         )
@@ -210,6 +210,8 @@ def run_load(
             try:
                 checkpoint(report)
             except Exception as exc:  # noqa: BLE001 - stop: no later phase may run unjournaled
+                # run() reads this flag and does not write the journal again
+                report["journal_error"] = {"phase": phase, "last_journaled_phase": last}
                 raise LoaderError(
                     f"recovery journal write failed after the '{phase}' commit "
                     f"({type(exc).__name__}: {exc}); last journaled phase: {last}; "
@@ -313,7 +315,10 @@ def run_load(
             else:
                 result = be.approve(name, approver, REASON_LOAD)
                 report["approved"].append({"name": name, "approver": approver, **result})
-                approved_now.append({"name": name, "approver": approver})
+                # the hash the loader approved: rollback identifies the loader's approval by it
+                approved_now.append(
+                    {"name": name, "approver": approver, "approved_hash": result["approved_hash"]}
+                )
         commit("approvals", approved=approved_now)
 
         # 4. unpublish everything else (reversible; names recorded)
@@ -589,9 +594,14 @@ class FrappeBackend:
             doc.save()  # native path: permissions enforced; the app writes its own audit row
         finally:
             f.set_user(ADMIN)
-        if not self.approval_current(self.get_article(name)):
+        row = self.get_article(name)
+        if not self.approval_current(row):
             raise LoaderError(f"native approval of {name} did not take effect")
-        return {"mode": "native", "audit_row": self._audit_name(name, ka.ACTION_APPROVED)}
+        return {
+            "mode": "native",
+            "audit_row": self._audit_name(name, ka.ACTION_APPROVED),
+            "approved_hash": row["approved_hash"],
+        }
 
     def _approve_admin(self, name: str, reason: str) -> dict[str, Any]:
         f, ka = self.frappe, self.ka
@@ -625,7 +635,32 @@ class FrappeBackend:
             allowed_diff={ka.APPROVED_HASH: [row.get(ka.APPROVED_HASH), new_hash]},
             details={"status": PUBLISHED, "loader": "azure_haven_kb_load", "approved_by": ADMIN},
         )
-        return {"mode": "administrator", "audit_row": getattr(log, "name", None)}
+        return {
+            "mode": "administrator",
+            "audit_row": getattr(log, "name", None),
+            "approved_hash": new_hash,
+        }
+
+    def approval_events(self, name: str) -> list[dict[str, str]]:
+        """The KB approval audit rows of one article, oldest first, as rollback reads them."""
+        ka = self.ka
+        rows = self.frappe.get_all(
+            "AI Action Log",
+            filters={
+                "target_doctype": ARTICLE,
+                "target_name": name,
+                "action": ["in", list(ka.ACTIONS)],
+            },
+            fields=["action", "reason"],
+            order_by="creation asc, name asc",
+            limit_page_length=0,
+        )
+        kinds = {
+            ka.ACTION_APPROVED: "approved",
+            ka.ACTION_REVOKED: "revoked",
+            ka.ACTION_INVALIDATED: "invalidated",
+        }
+        return [{"kind": kinds[r.action], "reason": r.reason or ""} for r in rows]
 
     def _audit_name(self, name: str, action: str) -> Any:
         return self.frappe.db.get_value(
@@ -757,7 +792,9 @@ class MemoryBackend:
         r.update(fields)
         if changed and r["approved_hash"]:
             r["approved_hash"] = r["approved_by"] = r["approved_on"] = None
-            self.audit.append({"name": name, "action": "invalidated"})
+            # the same reasons kb_approval.apply gives: an edit first, then a status change
+            reason = "content_changed" if content_changed else "status_not_published"
+            self.audit.append({"name": name, "action": "invalidated", "reason": reason})
 
     def set_status(self, name: str, status: str) -> None:
         self.update_article(name, {"status": status})
@@ -769,7 +806,19 @@ class MemoryBackend:
             raise LoaderError(f"{name}: only a Published article can be approved")
         self._set_hash(name, approver)
         self.audit.append({"name": name, "action": "approved", "reason": reason, "by": approver})
-        return {"mode": "administrator", "audit_row": f"LOG-{len(self.audit)}"}
+        return {
+            "mode": "administrator",
+            "audit_row": f"LOG-{len(self.audit)}",
+            "approved_hash": r["approved_hash"],
+        }
+
+    def approval_events(self, name: str) -> list[dict[str, str]]:
+        """The approval audit rows of one article, oldest first (same kinds as FrappeBackend)."""
+        return [
+            {"kind": a["action"], "reason": a.get("reason", "")}
+            for a in self.audit
+            if a["name"] == name
+        ]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -860,8 +909,17 @@ def run(
     )
     path = journal.path_for(report)
     report["report_file"] = str(path) if path is not None else None
-    if path is not None:
-        journal(report)  # the final state; the phase checkpoints above already wrote the journal
+    # the final state. Not written when a checkpoint already failed: the journal is known to be
+    # failing, and a second write would raise and hide the recorded load error.
+    if path is not None and "journal_error" not in report:
+        try:
+            journal(report)
+        except Exception as exc:  # noqa: BLE001
+            if not report.get("failed"):
+                raise LoaderError(
+                    f"final journal write failed ({type(exc).__name__}: {exc})"
+                ) from exc
+            report["errors"].append(f"final journal write also failed: {type(exc).__name__}: {exc}")
     print(json.dumps(report, indent=1, ensure_ascii=False))
     if report.get("failed"):
         raise SystemExit(f"LOAD FAILED: {report['errors']}")
