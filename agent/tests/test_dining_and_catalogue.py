@@ -14,7 +14,7 @@ import pytest
 
 from receptionist.agent import INSTRUCTIONS
 from receptionist.booking import BookingRuntime
-from receptionist.contract import CallOutcome, PUBLISHED_METHODS
+from receptionist.contract import PUBLISHED_METHODS, CallOutcome
 from receptionist.frappe_client import FrappeClient
 from receptionist.service_catalogue import (
     DINING_MAX_PARTY_SIZE,
@@ -26,15 +26,15 @@ from receptionist.service_catalogue import (
 )
 from receptionist.session_runtime import SessionEvidence
 from receptionist.tools import KeyLedger, request_room_stay, request_table
+from tests.contract_fake import SERVICE_CODES, FakeSite
 from tests.contract_fake import DINING_MAX_PARTY_SIZE as FAKE_DINING_MAX_PARTY_SIZE
 from tests.contract_fake import OUTLET_CODES as FAKE_OUTLET_CODES
 from tests.contract_fake import ROOM_CAPACITY as FAKE_ROOM_CAPACITY
-from tests.contract_fake import SERVICE_CODES, FakeSite
 
 
 def test_agent_catalogue_matches_the_server_catalogue_copy() -> None:
     assert TREATMENT_CODES == SERVICE_CODES
-    assert OUTLET_CODES == frozenset(FAKE_OUTLET_CODES)
+    assert frozenset(FAKE_OUTLET_CODES) == OUTLET_CODES
     assert DINING_MAX_PARTY_SIZE == FAKE_DINING_MAX_PARTY_SIZE == 12
     assert ROOM_CAPACITY == FAKE_ROOM_CAPACITY
     assert ROOM_CAPACITY == {
@@ -43,7 +43,7 @@ def test_agent_catalogue_matches_the_server_catalogue_copy() -> None:
         "mango-walk-villa": 5,
         "blue-mahoe-house": 8,
     }
-    assert ROOM_CODES == frozenset(ROOM_CAPACITY)
+    assert frozenset(ROOM_CAPACITY) == ROOM_CODES
 
 
 def test_the_dining_method_is_gone_and_a_table_request_is_a_create_ticket() -> None:

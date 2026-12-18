@@ -46,7 +46,6 @@ from tests.conftest import BASE_URL, CONFIRMATION_MARKER, SESSION_TOKEN
 from tests.contract_fake import FakeAppointment, FakeSessionState, FakeSite
 from tests.wire_support import Hold, held_clients
 
-
 SLOT_1400 = "slot-20261202-1400-sunrise-sound-bath"
 SLOT_0900 = "slot-20261202-0900-sunrise-sound-bath"
 SLOT_1500 = "slot-20261202-1500-sunrise-sound-bath"

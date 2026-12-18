@@ -35,7 +35,7 @@ BOOK = API + "booking.book"
 PING = API + "ping"
 CREATE_TICKET = API + "ticket.create_ticket"
 
-SERVICE_CODE = "sunrise-sound-bath"  # apps/ai_call_center/ai_call_center/service_catalogue.py (S3-1)
+SERVICE_CODE = "sunrise-sound-bath"  # S3-1 catalogue (service_catalogue.py)
 RESOURCE_ID = "agent-pool"
 DEFAULT_CONTACT = "jordan.lee@example.test"  # synthetic seed contact (docs/08 seed scenario)
 EVENT_SUBJECT_LIKE = "Appointment with %"  # Event subject ERPNext writes (main test_book03_3_tools)

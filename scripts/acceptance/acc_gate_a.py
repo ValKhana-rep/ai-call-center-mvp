@@ -42,7 +42,7 @@ _SLOT_RE = re.compile(r"^slot-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})-([a-z0-9]+(?:
 
 
 def slot_id_for_local(local_date: str, hhmm: str, service: str = DEFAULT_SERVICE_CODE) -> str:
-    """Build ``slot-YYYYMMDD-HHMM-<service>`` from a validated ISO date, ``HH:MM`` and a catalogue code."""
+    """Build ``slot-YYYYMMDD-HHMM-<service>`` from an ISO date and ``HH:MM``."""
     day = datetime.date.fromisoformat(local_date)
     match = _HHMM_RE.fullmatch(hhmm.strip())
     if not match:
@@ -52,7 +52,7 @@ def slot_id_for_local(local_date: str, hhmm: str, service: str = DEFAULT_SERVICE
 
 
 def scheduled_time_for_slot(slot_id: str) -> str:
-    """Convert ``slot-YYYYMMDD-HHMM-<service>`` into Frappe's naive ``YYYY-MM-DD HH:MM:00`` string."""
+    """Convert ``slot-YYYYMMDD-HHMM-<service>`` to Frappe's naive ``YYYY-MM-DD HH:MM:00``."""
     match = _SLOT_RE.fullmatch(slot_id)
     if not match:
         raise ValueError("slot_id must match slot-YYYYMMDD-HHMM-<service_code>")

@@ -38,7 +38,7 @@ CATALOGUE = [
 ]
 # Last start on the 30-minute grid whose whole treatment ends by 20:00 (the availability row).
 LAST_START = {
-	"sunrise-sound-bath": (19, 15),
+	"sunrise-sound-bath": (19, 0),
 	"blue-mountain-coffee-scrub": (19, 0),
 	"sea-moss-body-wrap": (19, 0),
 	"bamboo-deep-tissue": (18, 30),

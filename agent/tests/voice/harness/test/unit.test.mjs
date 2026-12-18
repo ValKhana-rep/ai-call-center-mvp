@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -442,6 +442,26 @@ test("leaking bundle file is deleted and only its name and rule are reported", (
   assert.equal(JSON.stringify(leaks).includes(token), false);
 });
 
+test("leak scanner covers every bundle file, including .log (finding 5)", () => {
+  const dir = tmp();
+  const leakingLog = join(dir, "worker-container.log");
+  writeFileSync(leakingLog, `{"secret":"sup3rSecretValue"}\n`);
+  const tokenLog = join(dir, "other.log");
+  writeFileSync(tokenLog, "token aaaaaaaaaaaa.bbbbbbbbbbbb.cccccccccccc\n");
+  const cleanBin = join(dir, "capture.bin");
+  writeFileSync(cleanBin, "plain bytes");
+  const { assertClean } = makeRedactor(["sup3rSecretValue"]);
+  const leaks = purgeLeaks([leakingLog, tokenLog, cleanBin], dir, assertClean);
+  assert.deepEqual(leaks, [
+    { file: "worker-container.log", rule: "secret value" },
+    { file: "other.log", rule: "token-shaped string" },
+  ]);
+  assert.equal(existsSync(leakingLog), false, "a leaking .log is deleted");
+  assert.equal(existsSync(tokenLog), false, "a token-shaped .log is deleted");
+  assert.equal(existsSync(cleanBin), true, "a clean file is kept");
+  assert.equal(JSON.stringify(leaks).includes("sup3rSecretValue"), false);
+});
+
 test("counter fails closed on a malformed calls field", () => {
   const cases = {
     missing: {},
@@ -762,7 +782,7 @@ test("log tail: an unreadable worker log is refused before any reservation (miss
 
 test("log tail: the run's stop watcher starts at the end of the file recorded before the gate", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
-  const tailAt = src.indexOf("createLogTail(workerLogPath");
+  const tailAt = src.indexOf("createLogTail(workerLogFile");
   const reserveAt = src.indexOf("reserveCallRecord(ledgerPath");
   assert.ok(tailAt > 0 && reserveAt > tailAt, "the tail is created before the first reservation");
   assert.match(src, /if \(stopWatch\) logComplete = stopWatch\.drain\(\)\.complete;/, "the drain sets log coverage");
@@ -1315,7 +1335,7 @@ test("teardown: a browser close that rejects or never settles is not a clean fin
 
 test("run-call wiring: a browser close failure marks coverage not established; a stop is logged before run_end", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
-  assert.match(src, /const browserClosed = await closeBrowserForCoverage\(browser, 10000\);/);
+  assert.match(src, /const browserShutdown = await shutdown\.run\(\);/);
   assert.match(src, /if \(!browserClosed\) logComplete = false;/);
   const runEnd = src.indexOf('log.event("run_end"');
   assert.ok(runEnd > src.indexOf("stopWatch.drain()"), "run_end is written after the drain");
@@ -1887,10 +1907,290 @@ test("waitForCallLog exits early when shouldStop becomes true", async () => {
 test("run-call wiring: onStop and finally save remote audio before browser close, and waitForCallLog checks shouldStop", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.match(src, /const saveRemoteAudio = createRemoteAudioSaver\(/);
-  assert.match(src, /saveRemoteAudio\(\)\.finally\(\(\) => \{\s*if \(browser\) browser\.close\(\)\.catch\(\(\) => \{\}\);\s*\}\);/);
-  assert.match(src, /waitForCallLog\(stopWatch, callLogWatcher, \{ timeoutMs: CALL_LOG_WAIT_MS, shouldStop: \(\) => Boolean\(stopRule\) \}\)/);
+  assert.match(src, /saveRemoteAudio\(\)\.finally\(\(\) => \{\s*shutdown\.run\(\)\.catch\(\(\) => \{\}\);\s*\}\);/);
+  assert.match(src, /waitForCallLog\(stopWatch, callLogWatcher, \{ timeoutMs: Math\.max\(0, Math\.min\(CALL_LOG_WAIT_MS, deadline - Date\.now\(\)\)\), shouldStop: \(\) => Boolean\(stopRule\) \|\| Boolean\(stopWatch && stopWatch\.failure\(\)\) \}\)/);
   const finallyIdx = src.indexOf("} finally {");
   const saveInFinally = src.indexOf("await saveRemoteAudio();", finallyIdx);
-  const closeInFinally = src.indexOf("closeBrowserForCoverage(browser", finallyIdx);
+  const closeInFinally = src.indexOf("shutdown.run()", finallyIdx);
   assert.ok(saveInFinally > finallyIdx && closeInFinally > saveInFinally, "finally saves remote audio before closing browser");
+});
+
+test("run-call wiring (finding 1): the reserved interval is the scenario cap plus the shutdown margin, and the hard close is at the cap", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  // The hard close is at the end of the scenario cap, not 10 s after it.
+  assert.doesNotMatch(src, /deadlineMs \+ 10000/);
+  assert.doesNotMatch(src, /setTimeout\(\(\) => \{ aborted = "deadline"; browser\.close/);
+  assert.match(src, /hard = armHardClose\(\{[\s\S]*?aborted = "deadline";\s*log\.event\("hard_close"/);
+  assert.match(src, /if \(browserClosed && hardTimer\) clearTimeout\(hardTimer\);/);
+  // The settlement uses the real elapsed time: no clamp to the reservation.
+  assert.doesNotMatch(src, /Math\.min\(\(Date\.now\(\) - reservedAtMs\)/);
+  assert.match(src, /minutes: \(Date\.now\(\) - reservedAtMs\) \/ 60000 \}/);
+  // Shutdown is not cut short: the hard timer is cleared only after the browser closes, on every path.
+  const finallyAt = src.indexOf("} finally {");
+  const closeAt = src.indexOf("shutdown.run()", finallyAt);
+  const clearAt = src.indexOf("if (browserClosed && hardTimer) clearTimeout(hardTimer);", finallyAt);
+  assert.ok(closeAt > finallyAt && clearAt > closeAt, "the hard timer is cleared only after the browser close, not before it");
+  assert.doesNotMatch(src.slice(finallyAt, closeAt), /clearTimeout\(hardTimer\)/, "no clear before the shutdown runs");
+  // Disarm only after a confirmed shutdown: a failed close leaves the hard timer armed.
+  assert.match(src, /if \(browserClosed && hardTimer\) clearTimeout\(hardTimer\);/);
+  // The reservation carries the margin, and a HALTED settlement is a ledger failure for the verdict.
+  assert.match(src, /halt === HALTED/);
+});
+
+test("run-call wiring (finding 5): no raw worker output file, no ledger path in the AH reservation event", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.doesNotMatch(src, /worker-container\.log/, "docker output is never written to the bundle");
+  assert.doesNotMatch(src, /createContainerLogReader\(\{[\s\S]*?outFile/, "the container reader takes no output file");
+  const ahEvent = src.match(/log\.event\("call_reserved", \{ calls_used: reservation\.calls, cap: AH_CAMPAIGN\.hardCalls[^\n]*\}\);/);
+  assert.ok(ahEvent, "the AH reservation event exists");
+  assert.doesNotMatch(ahEvent[0], /ledger/, "the AH reservation event carries no ledger path");
+});
+
+test("run-call --rerun-of: refuses a malformed id, an offline run, and a non-AH scenario before any reservation", () => {
+  const ledger = join(tmp(), "call-counter.json");
+  writeLedger(ledger);
+  const UUID = "3f2a9c10-7b1e-4d2a-9c8e-0a1b2c3d4e5f";
+  const bad = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--rerun-of", "not-an-id"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /--rerun-of must name one reservation id/);
+  const missing = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--rerun-of"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /--rerun-of must name one reservation id/);
+  const offline = runNode(["run-call.mjs", "--offline", "--scenario", "scenarios/call1.yaml", "--rerun-of", UUID]);
+  assert.equal(offline.status, 2);
+  assert.match(offline.stderr, /live only/);
+  // call1 is the archived legacy campaign: a re-run of it is refused, and the ledger is untouched.
+  const legacy = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--rerun-of", UUID], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(legacy.status, 2);
+  assert.match(legacy.stderr, /--rerun-of applies to acc-ah-protocol only/);
+  assert.equal(readCounter(ledger).calls, 1, "no reservation for a refused re-run");
+});
+
+test("run-call wiring: --rerun-of reaches the AH reservation, a pre-work failure is passed to the settle, and scenario work is marked", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /const reservedSeconds = scenario\.max_seconds \+ AH_CAMPAIGN\.shutdownMarginSeconds;/);
+  assert.match(src, /worstCaseSeconds: reservedSeconds, rerunOf: args\.rerunOf \}/);
+  assert.match(src, /settleAhRun\(ledgerPath, reservation\.reservationId, \{ stopRule, logComplete, failure: preWorkFailure,/);
+  assert.match(src, /scenarioWorkStarted = true;\n\s+for \(const step of scenario\.steps\)/);
+  assert.match(src, /if \(reservation && !scenarioWorkStarted\) preWorkFailure = \{ reason: preWorkReason, scenarioWorkStarted: false \};/);
+});
+
+test("evidence carries no operator path: the ledger path and the install folders are hidden in verdict, events and transcript", () => {
+  const marker = "LEDGERMARK-7f3a9c2e";
+  const ledgerPath = join(tmp(), marker, "call-counter.json");
+  const runDir = join(tmp(), marker, "run-folder");
+  const { redact, redactObject } = makeRedactor([], { hidePaths: [ledgerPath, runDir, HARNESS] });
+  // The shapes run-call.mjs writes: verdict.json and events.jsonl are redacted by value, then serialised; transcript.txt is text.
+  const verdict = {
+    scenario: "call1",
+    counter_ledger_used: true,
+    ledger: `ledger NOT updated: EPERM: rename '${ledgerPath}.tmp'`,
+    failures: [{ step: "ledger", reason: `could not open ${ledgerPath}` }],
+  };
+  const events = [{ kind: "call_reserved", calls_used: 2, cap: 8 }, { kind: "run_start", note: `run folder ${runDir}` }];
+  const verdictText = JSON.stringify(redactObject(verdict), null, 2) + "\n";
+  const eventsText = events.map((e) => JSON.stringify(redactObject(e))).join("\n");
+  const transcriptText = redact(`[+0.00s] ledger at ${ledgerPath}\n`);
+  for (const text of [verdictText, eventsText, transcriptText]) assert.equal(text.includes(marker), false, "the ledger marker never reaches evidence");
+  assert.equal(JSON.parse(verdictText).counter_ledger_used, true, "the verdict records only that the ledger was used");
+  // Paths the hidden list does not name are still masked by shape (drive-letter and POSIX absolute paths).
+  const shaped = redact(`see C:\\Users\\op\\${marker}\\ledger.json\nalso /home/op/${marker}/ledger.json\nhttps://example.test/x stays`);
+  assert.equal(shaped.includes(marker), false);
+  assert.equal(shaped, "see [PATH]\nalso [PATH]\nhttps://example.test/x stays", "URLs are not mistaken for drive paths");
+});
+
+// Finding 4: redaction works on string values (walking the object), so JSON stays valid and paths with spaces are masked.
+test("redactor masks a Windows path with spaces in full, registered or by shape", () => {
+  const chrome = "C:\\Program Files\\Chromium\\chrome.exe";
+  assert.equal(makeRedactor([], { hidePaths: [chrome] }).redact(`launch ${chrome} now`), "launch [PATH]", "registered path: the unquoted span runs to end of line");
+  assert.equal(makeRedactor([]).redact(`launch ${chrome} now`), "launch [PATH]", "masked by shape when not registered");
+});
+
+test("redactor keeps JSON valid after a path followed by an escaped quote, and masks path values by value", () => {
+  const r = makeRedactor([], { hidePaths: ["C:\\Users\\op\\run"] });
+  const obj = {
+    reason: 'open "C:\\Users\\op\\ledger.json" failed',
+    path: "C:\\Users\\op\\run\\x.json",
+    nested: [{ msg: 'say "hi" at C:\\Program Files\\Chromium\\chrome.exe' }],
+  };
+  const back = JSON.parse(JSON.stringify(r.redactObject(obj), null, 2));
+  assert.equal(back.reason, 'open "[PATH]" failed');
+  assert.equal(back.path, "[PATH]");
+  assert.equal(back.nested[0].msg, 'say "hi" at [PATH]');
+});
+
+test("redactor walks the object: secrets in values and keys are masked, and objects with toJSON serialise as before", () => {
+  const r = makeRedactor(["sup3rSecretValue"]);
+  const back = JSON.parse(JSON.stringify(r.redactObject({ "key sup3rSecretValue": { v: "x sup3rSecretValue" }, when: new Date(0), n: 3, ok: true, none: null })));
+  assert.deepEqual(back, { "key [REDACTED]": { v: "x [REDACTED]" }, when: "1970-01-01T00:00:00.000Z", n: 3, ok: true, none: null });
+});
+
+test("redactJsonText applies the same policy to a copied JSON snapshot, and redacts non-JSON text as plain text", () => {
+  const r = makeRedactor(["sup3rSecretValue"], { hidePaths: ["C:\\Program Files\\Chromium\\chrome.exe"] });
+  const text = JSON.stringify({ note: 'run C:\\Program Files\\Chromium\\chrome.exe "quoted" sup3rSecretValue' });
+  assert.equal(JSON.parse(r.redactJsonText(text)).note, "run [PATH]");
+  assert.equal(r.redactJsonText("not json C:\\Users\\op\\a.json"), "not json [PATH]");
+});
+
+test("run-call wiring: the Chromium path is registered, structured files are redacted by value, and the snapshot copy uses the same policy", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /hiddenPaths = \[[^\]]*args\.chrome/, "the Chromium executable is a hidden path");
+  assert.match(src, /JSON\.stringify\(redactObject\(verdict\), null, 2\)/);
+  assert.match(src, /log\.events\.map\(\(e\) => JSON\.stringify\(redactObject\(e\)\)\)/);
+  assert.match(src, /JSON\.stringify\(redactObject\(capture\), null, 2\)/);
+  assert.match(src, /checkPrerunSnapshot\(runDir, log, verdict, baselineCounts, runId, redactJsonText\)/);
+  assert.match(src, /writeFileSync\(join\(outDir, "pre-run\.json"\), redactCopy\(text\)\)/);
+});
+
+// Finding 1: the browser process handle comes from BrowserServer (launchServer), checked against playwright-core's typings.
+test("browser kill handle: launchServer returns a BrowserServer with close, kill and process; the Browser type has no process()", async () => {
+  const { chromium } = await import("playwright-core");
+  assert.equal(typeof chromium.launchServer, "function");
+  assert.equal(typeof chromium.connect, "function");
+  const types = readFileSync(join(HARNESS, "node_modules", "playwright-core", "types", "types.d.ts"), "utf8");
+  const declaration = (name) => {
+    const start = types.indexOf(`export interface ${name} {`);
+    assert.ok(start >= 0, `${name} is declared`);
+    return types.slice(start, types.indexOf("\n}\n", start));
+  };
+  const server = declaration("BrowserServer");
+  assert.match(server, /close\(\): Promise<void>;/);
+  assert.match(server, /kill\(\): Promise<void>;/);
+  assert.match(server, /process\(\): ChildProcess;/);
+  assert.match(server, /wsEndpoint\(\): string;/);
+  assert.doesNotMatch(declaration("Browser"), /process\(\)/, "the Browser from chromium.launch or connect has no process handle");
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /browserServer = await chromium\.launchServer\(\{/);
+  assert.match(src, /browser = await chromium\.connect\(browserServer\.wsEndpoint\(\)\)/);
+  assert.doesNotMatch(src, /chromium\.launch\(/, "no launch() without a kill handle");
+  assert.match(src, /createBrowserShutdown\(\(\) => browserServer, SHUTDOWN_GRACE\)/);
+});
+
+// Finding 2 (wiring): every docker read reports a lost monitor to the call, which ends it.
+test("run-call wiring: a lost container log monitor ends the active call", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /pollTimeoutMs: 10000/);
+  assert.match(src, /onError: \(\) => \{ containerReadFailed = true; endCallMonitorLost\(\); \}/);
+  assert.match(src, /if \(!aborted\) aborted = "worker-log-monitor-lost";/);
+  assert.match(src, /startTeardownNow\(shutdown, saveRemoteAudio\)\.catch/);
+});
+
+// Round 4, item 4: wholly-path values, quoted paths, spaced filenames, Program Files (x86) and JSON validity.
+test("redactor masks a value that is wholly a Windows path, including spaced filenames", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact("C:\\Users\\op\\Private Project Notes.txt"), "[PATH]");
+  assert.equal(r.redact("file C:\\Users\\op\\Private Project Notes.txt; next"), "file [PATH]", "unquoted span runs to end of line");
+  assert.equal(r.redact("launch C:\\Program Files (x86)\\App\\x.exe, ok"), "launch [PATH]", "commas are path punctuation");
+});
+
+test("redactor masks quoted paths from the drive letter to the closing quote, including Program Files (x86)", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact('open "C:\\Users\\op\\Private Project Notes.txt" failed'), 'open "[PATH]" failed');
+  assert.equal(r.redact('run "C:\\Program Files (x86)\\App\\x.exe" now'), 'run "[PATH]" now');
+  assert.equal(r.redact("run 'C:\\Program Files (x86)\\App\\x.exe' now"), "run '[PATH]", "single-quoted: masked to the end of the line (round 10)");
+});
+
+test("redactor keeps JSON valid for spaced, quoted and parenthesised paths in values", () => {
+  const r = makeRedactor(["sup3rSecretValue"]);
+  const obj = {
+    msg: 'open "C:\\Users\\op\\Private Project Notes.txt" failed',
+    exe: "C:\\Program Files (x86)\\App\\x.exe",
+    list: ['said "C:\\a b\\c.txt" and sup3rSecretValue'],
+  };
+  const back = JSON.parse(JSON.stringify(r.redactObject(obj), null, 2));
+  assert.equal(back.msg, 'open "[PATH]" failed');
+  assert.equal(back.exe, "[PATH]");
+  assert.equal(back.list[0], 'said "[PATH]" and [REDACTED]');
+});
+
+test("run-call wiring: a monitor failure is checked before the reservation and in the dispatch sequence, and stops the call-log wait", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /gateBeforeMint\(\{\s*snapshot: \(\) => checkPrerunSnapshot\([^)]*\),\s*monitor: stopWatch,/);
+  assert.match(src, /await dispatchGuarded\(\{\s*monitor: stopWatch,/);
+  assert.match(src, /click: \(\) => page\.click\("#connect"\)/);
+  assert.match(src, /shouldStop: \(\) => Boolean\(stopRule\) \|\| Boolean\(stopWatch && stopWatch\.failure\(\)\)/);
+  assert.match(src, /const shutdown = createBrowserShutdown\(\(\) => browserServer/);
+});
+
+// Round 5, item 4: complete path spans are matched first, then the registered prefixes are applied to what is left.
+test("registered prefix does not split a quoted path: the whole span is masked to the closing quote", () => {
+  const r = makeRedactor([], { hidePaths: ["C:\\run\\dir"] });
+  assert.equal(r.redact('open "C:\\run\\dir\\Private Folder\\Private Report.json" failed'), 'open "[PATH]" failed');
+});
+
+test("an unquoted path with a comma is masked to the end of the line, comma included", () => {
+  const r = makeRedactor([], { hidePaths: ["C:\\run\\dir"] });
+  assert.equal(r.redact("file C:\\run\\dir\\a, b.txt ok"), "file [PATH]");
+  assert.equal(makeRedactor([]).redact("file C:\\run\\dir\\a, b.txt ok"), "file [PATH]", "same without registration");
+});
+
+// Round 6, item 2: complete POSIX spans are matched first, like Windows spans, and the registered prefixes come after.
+test("registered POSIX prefix does not leak the suffix: the quoted span is masked to the closing quote", () => {
+  const r = makeRedactor([], { hidePaths: ["/tmp/run"] });
+  assert.equal(r.redact('open "/tmp/run/Private Report.json" failed'), 'open "[PATH]" failed');
+});
+
+test("a registered POSIX path with spaces and punctuation is masked whole, unquoted", () => {
+  const r = makeRedactor([], { hidePaths: ["/tmp/run dir"] });
+  assert.equal(r.redact("see /tmp/run dir/a (b), c.txt now"), "see [PATH]");
+});
+
+test("an unquoted POSIX path with a comma is masked to the end of the line, comma included", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact("file /tmp/run/a, b.txt ok"), "file [PATH]");
+});
+
+test("URLs are not masked as POSIX paths", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact("fetch https://example.test/x now"), "fetch https://example.test/x now");
+  assert.equal(r.redact('open "https://example.test/x/y" ok'), 'open "https://example.test/x/y" ok');
+});
+
+// file:// carries a local path: everything after file:// is masked. Only network schemes (http, https, ws, wss) stay.
+test("file:// URLs are masked as local paths, Windows and POSIX alike", () => {
+  const r = makeRedactor([]);
+  const out = r.redact('file:///C:/Users/op/x.json and file:///home/op/x.json');
+  assert.equal(out, "file://[PATH]", "unquoted: the span runs to the end of the line, the second URL included");
+  assert.equal(/Users|home|op\//.test(out), false, "no local path segment survives");
+  assert.equal(r.redact('open "file:///C:/Users/op/x.json" failed'), 'open "file://[PATH]" failed');
+  assert.equal(r.redact("fetch https://example.test/x and wss://example.test/y"), "fetch https://example.test/x and wss://example.test/y", "network URLs stay");
+});
+
+// Round 8, item 3: a file URL with an apostrophe and a space, built by Node's own pathToFileURL, in each quoting context.
+test("file URL with an apostrophe and a space is masked whole in double quotes, single quotes and unquoted", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const url = pathToFileURL(resolve(join("workspace", "O'Connor", "Private Report.json"))).href;
+  assert.match(url, /O'Connor/, "the URL carries the apostrophe");
+  const r = makeRedactor([]);
+  const dq = r.redact(`open "${url}" failed`);
+  const sq = r.redact(`open '${url}' failed`);
+  const bare = r.redact(`open ${url} failed`);
+  assert.equal(dq, 'open "file://[PATH]" failed', "double-quoted: the span ends at the next double quote");
+  assert.equal(sq, "open 'file://[PATH]", "single-quoted: masked to the end of the line (over-masking is accepted)");
+  assert.equal(bare, "open file://[PATH]", "unquoted: the span runs to the end of the line");
+  for (const out of [dq, sq, bare]) assert.equal(/Connor|Private|Report/.test(out), false, "no path segment survives: " + out);
+});
+
+// Round 8, item 2 (wiring): docker mode keeps stop lines immediate and commit evidence buffered per poll.
+test("run-call wiring: docker mode passes commit evidence as a separate buffered watcher", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /watcher: stopLineWatcher,\s*commitWatcher: callLogWatcher,/);
+});
+
+// Round 9, item 3: a single-quoted file URL is masked to the end of the line (over-masking). Its apostrophes do not matter.
+test("single-quoted file URLs whose names carry ',' or '.' after an apostrophe leak no name segment", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const r = makeRedactor([]);
+  for (const name of ["Bob',Notes.txt", "Bob'.Notes.txt"]) {
+    const url = pathToFileURL(resolve(join("workspace", name))).href;
+    const out = r.redact(`open '${url}' failed`);
+    assert.equal(/Bob|Notes/.test(out), false, `no name segment survives for ${name}: ${out}`);
+  }
+});
+
+// Round 9, item 1 (wiring): both gates refuse on an observed stop, not only on a monitor failure.
+test("run-call wiring: the reservation and dispatch gates both receive the stop predicate", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.equal((src.match(/stopped: stopObserved,/g) || []).length, 2);
+  assert.match(src, /const stopObserved = \(\) => Boolean\(stopRule \|\| aborted\);/);
 });

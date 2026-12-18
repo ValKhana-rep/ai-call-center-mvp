@@ -72,7 +72,10 @@ def test_served_result_carries_the_anchor_context() -> None:
         "customer_on_file": True,
         "contact_preference": "Phone",
         "last_ticket_activity_on": "2026-12-01",
-        "next_appointment": {"starts_at": "2026-12-14T10:30+00:00", "service_code": "sunrise-sound-bath"},
+        "next_appointment": {
+            "starts_at": "2026-12-14T10:30+00:00",
+            "service_code": "sunrise-sound-bath",
+        },
         "as_of": AS_OF,
     }
 
