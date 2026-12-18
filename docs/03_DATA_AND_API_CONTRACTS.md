@@ -15,7 +15,7 @@ Per document 14 §1 (one owner per entity):
 | Knowledge article | Helpdesk `HD Article` (for the AI: only the current approved revision of a published article) | — | — |
 | Staff users, roles, teams | Frappe `User`, `Role`, User Permissions; Helpdesk `HD Team` | — | — |
 | Booking / availability | ERPNext `Appointment` (+ linked `Event`), Appointment Booking Settings, `AI Booking Resource` | `ai_operation` field | Any separate booking store |
-| Call record | Telephony `TP Call Log` (written by `ai_call_center` per AI call) | Links to Contact / HD Ticket | ERPNext `Call Log`, `CRM Call Log` |
+| Call record | Telephony `TP Call Log` (written by `ai_call_center` per AI call); a `CRM Call Log` is written with it for every AI receptionist call (owner approval 2026-12-18; [receptionist/contracts/call-logs.md](receptionist/contracts/call-logs.md)) | Links to Contact / HD Ticket; the `CRM Call Log` references a CRM Deal only through the verified Contact | ERPNext `Call Log` |
 | Customer interaction/session | `AI Session` | Session ref on HD Ticket | — |
 | Operation, audit, approval, confirmation | `AI Operation`, `AI Action Log`, `AI Management Proposal`, `AI Confirmation`, `AI Handoff Grant` + Frappe Version log | — | — |
 | Model recommendation | Recorded in `AI Action Log` (sanitized) | Optional sanitized ticket note | — |
@@ -146,7 +146,7 @@ Event types: `ticket.created`, `ticket.updated`, `ticket.assigned`, `ticket.esca
 
 ## Decision adapter
 
-Routing/priority uses deterministic rules in `ai_call_center` (baseline). An optional model recommendation can be supplied behind the same interface, but it is **disabled** in the approved inference configuration (document 02 "Inference configuration", 2026-12-02); the rest of this section applies only if the owner enables it. Its request contains bounded, sanitized context and explicit candidate actions; its response must validate against an enumerated schema:
+Routing/priority uses deterministic rules in `ai_call_center` (baseline). **Every AI ticket, escalation, transfer and callback goes to the HD Team Front Desk** (Council C1, 2026-12-18); the category is stored in the native `HD Ticket.ticket_type` and the safety flag as `ticket_type` Safety with priority Urgent; `Billing`, `Clinical Escalations` and `Privacy Review` are never routing targets ([receptionist/contracts/expected-records.md](receptionist/contracts/expected-records.md) §1). An optional model recommendation can be supplied behind the same interface, but it is **disabled** in the approved inference configuration (document 02 "Inference configuration", 2026-12-02); the rest of this section applies only if the owner enables it. Its request contains bounded, sanitized context and explicit candidate actions; its response must validate against an enumerated schema:
 
 ```json
 {"intent": "billing_issue", "priority": "high", "recommended_action": "escalate_to_human",

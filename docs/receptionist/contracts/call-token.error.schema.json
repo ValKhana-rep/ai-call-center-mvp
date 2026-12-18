@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "acc-receptionist/1/call-token.error.schema.json",
+  "title": "Error body for the call-token and handoff call-action endpoints",
+  "description": "Code only; never echoes input, never names a limit value, a key or a host.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "error"
+  ],
+  "properties": {
+    "error": {
+      "enum": [
+        "invalid_request",
+        "unknown_field",
+        "query_not_allowed",
+        "body_too_large",
+        "unsupported_media_type",
+        "method_not_allowed",
+        "origin_refused",
+        "admission_required",
+        "admission_invalid",
+        "admission_used",
+        "rate_limited",
+        "capacity",
+        "budget_stop",
+        "budget_exhausted",
+        "reconciliation_pending",
+        "unavailable",
+        "invalid_capability",
+        "capability_mismatch",
+        "capability_replayed",
+        "stale_epoch",
+        "action_not_allowed",
+        "hold_window_exhausted",
+        "call_ended"
+      ]
+    }
+  }
+}
