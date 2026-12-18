@@ -88,6 +88,8 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         # (kind `handoff.complete`) and the only path that sets a ticket's handoff status to
         # `transferred`. `handoff.request_grant` is a STAFF method under the staff member's own
         # Frappe credential: the agent never calls it, so it is deliberately not published here.
+        # S1-5 (`session.verification_state`): the bound session's verification as the server holds it.
+        MethodSpec("session.verification_state", "GET", keyed=False),
         MethodSpec("handoff.list_pending", "GET", keyed=False),
         MethodSpec("handoff.validate", "POST", keyed=False),
         MethodSpec("handoff.complete", "POST", keyed=True),
@@ -100,6 +102,7 @@ RUNTIME_ONLY_METHODS: Final = frozenset(
     {
         "session.start_session",
         "session.end_session",
+        "session.verification_state",
         "verification.read_verification_token",
         "verification.complete_verification",
         "booking.confirm_booking_choice",
