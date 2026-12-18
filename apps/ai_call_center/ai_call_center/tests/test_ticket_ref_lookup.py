@@ -21,7 +21,7 @@ from ai_call_center.ticket_request_ref import REF_FIELD, guest_scoped_value
 FIND = "ai_call_center.api.ticket_ref.find_my_ticket"  # docs/12 literal
 FIND_PATH = f"/api/method/{FIND}"
 PORTAL = "HD Customer"  # the help-portal customer role (Helpdesk); the connected site's portal accounts hold it
-REF = "AH-7K3M9Q"
+USE_OWN_REF = object()  # find() default: look up the test's own reference (self.ref)
 SUCCESS_KEYS = {"status", "correlation_id", "data"}
 ERROR_KEYS = {"status", "code", "correlation_id", "retryable"}
 
@@ -29,6 +29,8 @@ ERROR_KEYS = {"status", "code", "correlation_id", "retryable"}
 class TestFindMyTicket(BoundaryTestCase):
 	def setUp(self) -> None:
 		super().setUp()
+		# a reference no other test or leftover row uses; users are unique per test via Residue
+		self.ref = f"AH-{frappe.generate_hash(length=8).upper()}"
 		self.alice = self.residue.user("ref-alice", [PORTAL])
 		self.bob = self.residue.user("ref-bob", [PORTAL])
 
@@ -73,25 +75,27 @@ class TestFindMyTicket(BoundaryTestCase):
 		self.addCleanup(remove)
 		return name
 
-	def find(self, who, ref=REF, label: str = "find"):
+	def find(self, who, ref=USE_OWN_REF, label: str = "find"):
+		if ref is USE_OWN_REF:
+			ref = self.ref
 		corr = self.residue.correlation(label)
 		query = {"ref": ref} if ref is not None else None
 		headers = {**(who.auth if who is not None else {}), **corr}
 		return http("GET", FIND_PATH, headers=headers, query=query), corr["X-Correlation-ID"]
 
 	def test_the_owner_gets_their_own_ticket(self) -> None:
-		name = self._ticket(self.alice.user, REF)
+		name = self._ticket(self.alice.user, self.ref)
 		response, _corr = self.find(self.alice)
 		self.assert_ok_envelope(response, name)  # not 404 unknown_method any more
 
 	def test_another_users_ticket_for_the_same_reference_is_not_returned(self) -> None:
-		self._ticket(self.alice.user, REF)
+		self._ticket(self.alice.user, self.ref)
 		response, _corr = self.find(self.bob)
 		self.assert_ok_envelope(response, None)
 
 	def test_the_reference_is_normalised_before_the_lookup(self) -> None:
-		name = self._ticket(self.alice.user, REF)
-		response, _corr = self.find(self.alice, ref="  ah-7k3m9q ")
+		name = self._ticket(self.alice.user, self.ref)
+		response, _corr = self.find(self.alice, ref=f"  {self.ref.lower()} ")
 		self.assert_ok_envelope(response, name)
 
 	def test_a_reference_with_no_ticket_returns_null(self) -> None:
@@ -99,21 +103,21 @@ class TestFindMyTicket(BoundaryTestCase):
 		self.assert_ok_envelope(response, None)
 
 	def test_the_lookup_works_after_the_subject_is_edited(self) -> None:
-		name = self._ticket(self.alice.user, REF, subject="before edit")
+		name = self._ticket(self.alice.user, self.ref, subject="before edit")
 		frappe.db.set_value("HD Ticket", name, "subject", "after edit", update_modified=False)
 		frappe.db.commit()
 		response, _corr = self.find(self.alice)
 		self.assert_ok_envelope(response, name)
 
 	def test_a_guest_is_refused_by_the_boundary(self) -> None:
-		self._ticket(self.alice.user, REF)
+		self._ticket(self.alice.user, self.ref)
 		response, corr = self.find(None, label="guest")
 		self.assertError(response, 401, "unauthenticated")
 		self.assert_error_envelope(response, 401, "unauthenticated")
 		self.assertOneDenialRow(corr, actor="Guest", action=FIND, reason="no_credentials", outcome="denied")
 
 	def test_a_user_without_the_portal_role_is_refused_by_the_boundary(self) -> None:
-		self._ticket(self.alice.user, REF)
+		self._ticket(self.alice.user, self.ref)
 		for label, roles in (("staff", ["Agent", "System Manager"]), ("bare", [])):
 			with self.subTest(user=label):
 				who = self.residue.user(f"ref-{label}", roles)
