@@ -15,10 +15,11 @@ Subcommands (host side; each runs one fixed inner step inside the backend contai
            Recomputes the plan, refuses a hash mismatch, then applies, writes post-reset.json and
            reset-result.json, and compares with the baseline.
   tag      --run R --site S --calls FILE --out DIR [--confirm-plan HASH --operator ROLE]
-           The only attribution path: tags the records a call touched (AI Session, AI Operation,
-           Appointment, Event, HD Ticket, and the verified Contact of the session) with the run tag.
-           The call logs (TP Call Log, CRM Call Log) are evidence: they are named in the output,
-           never tagged. Dry run first, then confirm.
+           The only attribution path: tags the business records a call touched (Appointment, Event,
+           HD Ticket, and the verified Contact of the session) with the run tag. The protected and
+           append-only rows (AI Session, AI Operation, AI Action Log call.lifecycle rows, TP Call
+           Log, CRM Call Log) are evidence: found by the call key, named in the output and the
+           snapshots, never written. Dry run first, then confirm.
   compare  --baseline P07.json --post post-reset.json --run R
            Host-only, reads files. Writes nothing.
 
@@ -116,8 +117,6 @@ NEVER_DELETE = (
 TRANSCRIPT_DOCTYPE = "AI Call Transcript"  # S1-8; may not exist yet: reported as absent
 BACKUP_MAX_AGE_H = 6
 TAG_DOCTYPES = (
-    "AI Session",
-    "AI Operation",
     "Appointment",
     "Event",
     "HD Ticket",
@@ -125,6 +124,31 @@ TAG_DOCTYPES = (
 )
 # Call logs are evidence (RETAINED): attribution names them in the output and never tags them.
 CALL_LOG_DOCTYPES = ("TP Call Log", "CRM Call Log")
+# Protected and append-only audit doctypes: the tag step never writes a Tag Link row, or any other
+# change, onto them. A round's rows in these doctypes are identified by the keys the contracts
+# record (call key = AI Session.external_session_ref; AI Operation.session_id; AI Action Log rows
+# with action call.lifecycle and details.call_key; call logs by name) and only named as evidence.
+# Mirrors boundary.PROTECTED_DOCTYPES (a test checks the mirror) plus the append-only audit rows.
+PROTECTED_NO_WRITE = frozenset(
+    {
+        "AI Operation",
+        "AI Operation Event",
+        "AI Action Log",
+        "AI Settings",
+        "AI Session",
+        "AI Verification Challenge",
+        "AI Management Proposal",
+        "AI Event Delivery",
+        "AI Automation Settings",
+        "AI Confirmation",
+        "AI Handoff Grant",
+        "TP Call Log",
+        "CRM Call Log",
+    }
+)
+LIFECYCLE_ACTION = "call.lifecycle"
+# Evidence doctypes that the tag step names (never tags): protected rows identified by key.
+EVIDENCE_DOCTYPES = ("AI Session", "AI Operation", "AI Action Log", *CALL_LOG_DOCTYPES)
 # A refused delete (Frappe LinkExistsError) is reported as a blocked row, never forced.
 LINK_BLOCK_CODES = frozenset({"link_exists", "LinkExistsError"})
 SNAPSHOT_DOCTYPES = tuple(
@@ -164,6 +188,7 @@ class Backend(Protocol):
     def handoff_tickets(self, session: str) -> list[str]: ...
     def session_contact(self, session: str) -> str | None: ...
     def call_logs_for_session(self, session: str) -> list[tuple[str, str]]: ...
+    def lifecycle_rows(self, call_key: str) -> list[str]: ...
     def add_tag(self, doctype: str, name: str, tag: str) -> None: ...
     def set_field(self, doctype: str, name: str, field: str, value: str) -> None: ...
     def close_assignments(self, doctype: str, name: str) -> None: ...
@@ -520,12 +545,13 @@ def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) 
             skipped.append({"index": index, "reason": "session_not_unique", "matches": matches})
             continue
         session = sessions[0]
-        found.append(("AI Session", session))
+        # Protected rows of the call are identified by their key and named as evidence only.
+        evidence.add(("AI Session", session))
         contact = backend.session_contact(session)  # the verified caller, if any
         if contact:
             found.append(("Contact", contact))
         for op_name, target_dt, target_name in backend.operations_for_session(session):
-            found.append(("AI Operation", op_name))
+            evidence.add(("AI Operation", op_name))
             if target_dt == "Appointment":
                 found.append(("Appointment", target_name))
                 event = backend.appointment_event(target_name)
@@ -534,14 +560,15 @@ def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) 
             elif target_dt == "HD Ticket":
                 found.append(("HD Ticket", target_name))
         found.extend(("HD Ticket", ticket) for ticket in backend.handoff_tickets(session))
-        # Evidence (RETAINED): named in the output for the reviewer, never tagged.
         for dt, name in backend.call_logs_for_session(session):
             if dt in CALL_LOG_DOCTYPES:
                 evidence.add((dt, name))
+        for name in backend.lifecycle_rows(call["call_key"]):
+            evidence.add(("AI Action Log", name))
     actions: list[dict[str, str]] = []
     tag_cache: dict[str, dict[str, set[str]]] = {}
     for dt, name in sorted(set(found)):
-        if dt not in TAG_DOCTYPES:
+        if dt in PROTECTED_NO_WRITE or dt not in TAG_DOCTYPES:
             skipped.append({"doctype": dt, "name": name, "reason": "not_a_tag_doctype"})
             continue
         if not backend.exists(dt, name):
@@ -583,6 +610,8 @@ def tag_apply(
     plan = tag_plan(backend, run=run, calls=calls)
     if plan["plan_hash"] != confirm_hash:
         raise RoundResetRefused("hash_mismatch")
+    if any(action["doctype"] in PROTECTED_NO_WRITE for action in plan["actions"]):
+        raise RoundResetRefused("protected_no_write")  # before the first write, not per row
     applied = 0
     errors: list[dict[str, str]] = []
     for index, action in enumerate(plan["actions"]):
@@ -793,8 +822,30 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
         names = (("TP Call Log", f"AI-CALL-{session}"), ("CRM Call Log", f"AI-CRM-CALL-{session}"))
         return [(dt, name) for dt, name in names if self._f.db.exists(dt, name)]
 
+    def lifecycle_rows(self, call_key: str) -> list[str]:
+        # Contract events.md: call.lifecycle rows carry details.call_key. Read-only.
+        rows = self._f.get_all(
+            "AI Action Log",
+            filters={"action": LIFECYCLE_ACTION},
+            fields=["name", "details"],
+            limit_page_length=0,
+            ignore_permissions=True,
+        )
+        out: list[str] = []
+        for row in rows:
+            raw = row.get("details")
+            try:
+                details = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+            except ValueError:
+                continue
+            if isinstance(details, dict) and details.get("call_key") == call_key:
+                out.append(str(row["name"]))
+        return out
+
     def add_tag(self, doctype: str, name: str, tag: str) -> None:
         self._write()
+        if doctype in PROTECTED_NO_WRITE:
+            raise RoundResetRefused("protected_no_write")
         from frappe.desk.doctype.tag.tag import add_tag
 
         add_tag(tag, doctype, name)

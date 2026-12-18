@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -40,6 +42,7 @@ class FakeBackend:
         self.events: dict[str, str] = {}
         self.handoffs: dict[str, list[str]] = {}
         self.call_logs: dict[str, list[tuple[str, str]]] = {}
+        self.lifecycle: dict[str, list[str]] = {}  # call key -> AI Action Log call.lifecycle names
         self.verified: dict[str, str] = {}  # AI Session name -> verified Contact name
         self.link_blocked: set[str] = set()  # rows Frappe refuses to delete (LinkExistsError)
         self.deleted_documents: list[tuple[str, str]] = []
@@ -116,6 +119,9 @@ class FakeBackend:
 
     def call_logs_for_session(self, session: str) -> list[tuple[str, str]]:
         return self.call_logs.get(session, [])
+
+    def lifecycle_rows(self, call_key: str) -> list[str]:
+        return self.lifecycle.get(call_key, [])
 
     # --- writes (logged)
     def add_tag(self, doctype: str, name: str, tag: str) -> None:
@@ -368,22 +374,29 @@ def test_tag_attribution_via_session_operation_event() -> None:
     b.operations.append(("AOP-X", "AI-SESSION-X", "Appointment", "APMT-X"))
     b.events["APMT-X"] = "EVT-X"
     b.handoffs["AI-SESSION-X"] = ["TKT-H"]
+    b.lifecycle[CALL_KEY] = ["AI-ACTION-LC-1"]
+    b.add("AI Action Log", "AI-ACTION-LC-1")
     calls = [{"scenario": "AH-01", "call_key": CALL_KEY}]
     plan = rr.tag_plan(b, run=RUN, calls=calls)
     tagged = {(a["doctype"], a["name"]) for a in plan["actions"]}
     assert tagged == {
-        ("AI Session", "AI-SESSION-X"),
-        ("AI Operation", "AOP-X"),
         ("Appointment", "APMT-X"),
         ("Event", "EVT-X"),
         ("HD Ticket", "TKT-H"),
     }
     assert ("AI Operation Event", "AOE-X") not in tagged
+    # Protected rows of the call are named as evidence, found by the call key, never tagged.
+    assert {"doctype": "AI Session", "name": "AI-SESSION-X"} in plan["evidence"]
+    assert {"doctype": "AI Operation", "name": "AOP-X"} in plan["evidence"]
+    assert {"doctype": "AI Action Log", "name": "AI-ACTION-LC-1"} in plan["evidence"]
     result = rr.tag_apply(b, run=RUN, calls=calls, confirm_hash=plan["plan_hash"], operator="ops")
     assert result["status"] == "PASS"
     assert RUN in b.docs[("Event", "EVT-X")]["tags"]
     assert RUN not in b.docs[("AI Operation Event", "AOE-X")]["tags"]
+    assert RUN not in b.docs[("AI Session", "AI-SESSION-X")]["tags"]
+    assert RUN not in b.docs[("AI Operation", "AOP-X")]["tags"]
     assert all(w[0] == "add_tag" for w in b.writes())
+    assert not [w for w in b.writes() if w[1] in rr.PROTECTED_NO_WRITE]
 
 
 def _rules(res: dict[str, Any]) -> set[str]:
@@ -641,3 +654,78 @@ def test_handoff_filter_uses_the_verified_field_name() -> None:
     # AI Handoff Grant links its session as `session` (apps/.../ai_handoff_grant.json).
     source = inspect.getsource(rr.FrappeBackend.handoff_tickets)
     assert 'filters={"session": session}' in source
+
+
+# --- S3-6c: the tag step and every mode never write a protected or append-only audit doctype ---
+
+BOUNDARY_PY = Path(__file__).resolve().parents[1] / "apps/ai_call_center/ai_call_center/boundary.py"
+
+
+def _boundary_protected() -> set[str]:
+    text = BOUNDARY_PY.read_text(encoding="utf-8")
+    block = re.search(r"PROTECTED_DOCTYPES = frozenset\(\s*\{(.*?)\}\s*\)", text, re.S)
+    assert block is not None, "boundary.PROTECTED_DOCTYPES not found"
+    body = re.sub(r"#[^\n]*", "", block.group(1))  # drop comments, which quote other names
+    return set(re.findall(r'"([^"]+)"', body))
+
+
+def test_protected_mirror_covers_boundary() -> None:
+    assert _boundary_protected() <= set(rr.PROTECTED_NO_WRITE)
+    for dt in ("AI Action Log", "AI Operation Event", "AI Event Delivery", "TP Call Log"):
+        assert dt in rr.PROTECTED_NO_WRITE
+    assert "Contact" not in rr.PROTECTED_NO_WRITE  # a business row, not an audit row
+
+
+def _protected_backend() -> FakeBackend:
+    b = standard_backend()
+    b.add("AI Session", "AI-SESSION-R1", tags=(RUN,))
+    b.add("AI Operation", "AOP-R1", tags=(RUN,))
+    b.add("AI Action Log", "AI-ACTION-R1")
+    b.add("AI Event Delivery", "AED-R1")
+    b.add("AI Confirmation", "CONF-R1")
+    b.add("AI Handoff Grant", "HG-R1")
+    b.add("CRM Call Log", "AI-CRM-CALL-AI-SESSION-R1")
+    b.sessions.append(("AI-SESSION-R1", CALL_KEY))
+    b.operations.append(("AOP-R1", "AI-SESSION-R1", "Appointment", "APMT-R1"))
+    b.call_logs["AI-SESSION-R1"] = [("CRM Call Log", "AI-CRM-CALL-AI-SESSION-R1")]
+    b.lifecycle[CALL_KEY] = ["AI-ACTION-R1"]
+    return b
+
+
+def test_zero_protected_writes_in_every_mode() -> None:
+    calls = [{"scenario": "AH-01", "call_key": CALL_KEY}]
+    # plan and default apply
+    b = _protected_backend()
+    _plan, _ = plan_default(b)
+    assert b.writes() == []
+    confirm = plan_default(b)[0]["plan_hash"]
+    apply_default(b, confirm)
+    assert not [w for w in b.writes() if w[1] in rr.PROTECTED_NO_WRITE]
+    # hard apply, with a fresh marker
+    b = _protected_backend()
+    confirm = plan_default(b)[0]["plan_hash"]
+    apply_hard(b, confirm)
+    assert not [w for w in b.writes() if w[1] in rr.PROTECTED_NO_WRITE]
+    # tag: dry run, then confirm
+    b = _protected_backend()
+    tag_plan = rr.tag_plan(b, run=RUN, calls=calls)
+    assert b.writes() == []
+    rr.tag_apply(b, run=RUN, calls=calls, confirm_hash=tag_plan["plan_hash"], operator="ops")
+    assert not [w for w in b.writes() if w[1] in rr.PROTECTED_NO_WRITE]
+    for dt, name in (("AI Session", "AI-SESSION-R1"), ("AI Action Log", "AI-ACTION-R1")):
+        assert RUN not in b.docs[(dt, name)]["tags"]
+
+
+def test_tag_apply_refuses_a_protected_action_before_any_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    b = _protected_backend()
+    calls = [{"scenario": "AH-01", "call_key": CALL_KEY}]
+    plan = rr.tag_plan(b, run=RUN, calls=calls)
+    action = {"doctype": "AI Session", "name": "AI-SESSION-R1", "op": "tag"}
+    forged = {**plan, "actions": [action]}
+    monkeypatch.setattr(rr, "tag_plan", lambda *_a, **_k: forged)
+    with pytest.raises(RoundResetRefused) as err:
+        rr.tag_apply(b, run=RUN, calls=calls, confirm_hash=plan["plan_hash"], operator="ops")
+    assert err.value.code == "protected_no_write"
+    assert b.writes() == []
