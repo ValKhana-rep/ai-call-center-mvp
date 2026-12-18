@@ -155,7 +155,7 @@ class CurrentSession:
             return None
         try:
             push: Callable[[Any], None] = session.current_agent.realtime_llm_session.push_audio
-        except (AttributeError, RuntimeError):
+        except AttributeError, RuntimeError:
             return None
         return push
 
@@ -207,7 +207,7 @@ def _disconnect_name(participant: Any) -> str:
         return "UNKNOWN_REASON"
     try:
         return str(proto_models.DisconnectReason.Name(value))
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return "UNKNOWN_REASON"
 
 

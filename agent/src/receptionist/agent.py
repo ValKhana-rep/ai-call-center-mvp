@@ -27,7 +27,6 @@ from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal
 
 from dotenv import load_dotenv
-from livekit import api
 from livekit.agents import (
     Agent,
     AgentServer,
