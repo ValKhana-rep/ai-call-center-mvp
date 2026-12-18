@@ -136,6 +136,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Manifest.** The existing schema plus `model`, `voice` (a 12-hex hash, never the raw id), `rendered_on`, `source_format` and `source_sample_rate`, with the SHA-256 pinned.
 - **Rate limits.** 15 requests a minute by default (at most 19), two bounded 429 retries (5 s, 15 s, Retry-After capped at 60 s), and anchors whose clip already matches the manifest are skipped (render once per campaign; `--force` re-renders).
 - **Tests.** Mock fetch, fake clock and fake ffmpeg only; no live request. CI runs them through the existing harness Node suite (`tests/test_harness_node_suite.py`).
+## Unreleased: test(web): web-journey and staff-day suite (S3-8)
+
+- New `agent/tests/voice/harness/journeys/` suite (WJ-01..WJ-06) for Preview, two or more Playwright contexts (guest A, guest B, D-05 staff), native Helpdesk portal and REST only, no paid calls: call-token, grant and worker paths are aborted and any attempt fails the journey; at most one live Wren request per run.
+- `--offline` (default) prints the plan only; `--live` needs `ACC_JOURNEY_TARGET=preview`, a round run tag, and credentials from named environment variables. Session cookies stay in memory; evidence is names, counts and masked screenshots, sealed by the existing leak guard.
+- Journey tickets carry the `synthetic` tag and the round run tag (never the baseline tag), so S3-6 can reset them.
+- WJ-05 checks the insecure-context fallback; the mic-denied path is reported not reachable without a call. WJ-06 waits for the Flow panel selectors (open question).
+- Harness unit tests: `test/journeys.test.mjs` (run in CI once S3-13 adds the harness tests to the agent job).
 
 ## Unreleased: docs(receptionist): T0-2 contracts for the AI receptionist integration (`acc-receptionist/1`)
 

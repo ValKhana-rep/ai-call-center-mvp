@@ -355,3 +355,7 @@ A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize wri
 - **Overruns and unproven shutdowns persist too.** A call whose real elapsed time passes its reservation is recorded `HALTED` with its real minutes charged. A call whose shutdown or log coverage cannot be proven charges the worst case, stays `IN_PROGRESS`, and gets `campaign_halt` (`kind: HALTED`). A pre-work failure without positive log coverage is recorded `FAILED-STOP` with `held_for_review: true` and can never be re-run.
 - **Owner resolution is by hand.** The harness has no command for it. To resume after a reviewed halt, the owner edits the ledger file and sets `owner_resolution` to a non-empty note, for example `"owner reviewed the stop report 2026-12-19; proceed"`. The `campaign_halt` record stays in the file as history. A new halt clears `owner_resolution`, so each halt needs its own resolution.
 - **Halt marker.** `<ledger>.halt` still refuses reservations until the owner removes it (see above). Owner resolution does not remove it.
+
+## Web journeys (S3-8)
+
+The web-journey and staff-day suite (WJ-01..WJ-06) lives in `journeys/`. It drives the Helpdesk portal, the staff Desk and two guest browser contexts on Preview, with native REST only and no paid call. Its default run is an offline plan (`npm run journeys:plan`), which launches no browser. See `journeys/README.md` for the journeys, the environment key names, the guards and the exit codes.
