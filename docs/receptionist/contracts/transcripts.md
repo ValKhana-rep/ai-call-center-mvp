@@ -19,19 +19,19 @@ Module `AI Call Center`, controller `ProtectedDocument` (written only by the app
 | `truncated` | Check | 0 | oldest segments dropped to fit the cap |
 | `redaction_counts` | JSON | 0 | counts per redaction kind, no values |
 | `retention_until` | Datetime | 0 | creation + 30 days |
-| `chat_context` | Long Text | **1** | the fenced Wren chat block ([chat-context.md](chat-context.md) §4) |
-| `segments` | Long Text (JSON) | **1** | ordered segments (§3) |
+| `chat_context` | Long Text, `print_hide = 1` | **1** | the fenced Wren chat block ([chat-context.md](chat-context.md) §4) |
+| `segments` | Long Text (JSON), `print_hide = 1` | **1** | ordered segments (§3) |
 
 DocType settings: `track_changes = 0` (no `Version` rows), `track_views = 0`, `allow_import = 0`, `allow_rename = 0`, `in_create = 1`, `read_only = 1`, `max_attachments = 0`, no web view, no portal, no global-search fields, no title field shown in links, `search_fields` empty.
 
-**DocPerm** (permlevel 0 and 1): `Agent Manager` read; `Agent` read; `System Manager` read (owner ruling O7, 2026-12-18). Nothing else for any role: no create, write, delete, report, export, print, e-mail, share, import, submit. Body fields at permlevel 1 are dropped natively from list, report, filter, sort, group-by and print for anyone without level 1 (`database/query.py:1096-1122`).
+**DocPerm** (permlevel 0 and 1): `Agent Manager` read; `Agent` read; `System Manager` read (owner ruling O7, 2026-12-18). Nothing else for any role: no create, write, delete, report, export, print, e-mail, share, import, submit. Body fields at permlevel 1 are dropped natively from list, report, filter, sort, group-by and print for anyone without level 1 (`database/query.py:1096-1122`, `www/printview.py:816`). For a level-1 reader, `print_hide` and the `before_print` guard keep the body out of print (§2 "Print").
 
 ## 2. Access: one deny-first predicate
 
 `transcript_access(user, doc, ptype)` is used by the `has_permission` hook, and the matching `permission_query_conditions` (PQC) is used for every list, report, link search, autocomplete and count. **Deny rules run before any allow rule**, except rule 0:
 
-0. User `Administrator` → allow `read` (owner ruling O7). Frappe returns `True` for `Administrator` before any permission hook runs, so this rule records the native outcome; rules 1-3 cannot narrow it (see the residual below).
-1. `ptype` is not `read` → deny (blocks print, export, e-mail, share, report even where a DocPerm would pass: print passes on read alone, `printview.py:612-626`).
+0. User `Administrator` → allow `read` (owner ruling O7). Frappe returns `True` for `Administrator` before any permission hook runs, so this rule records the native outcome; rules 1-3 cannot narrow it (see "Known residuals" below).
+1. `ptype` is not `read` → deny. This blocks every check that reaches the hook with another `ptype` (e-mail through `communication/email.py:99`, share, report, write). On Frappe 16.65.0 it does **not** block print or `System Manager` export, because neither asks the hook for that `ptype`: `validate_print_permission` passes on `read` alone, so any reader can open printview (`www/printview.py:612-618`), and `can_export` returns `True` for `System Manager` unconditionally (`permissions.py:663-665`). See "Print" and "Known residuals" below.
 2. User is `Guest`, disabled, a Website User or holds an HD Customer portal identity → deny.
 3. User holds **any** of `AI Receptionist`, `AI Automation`, `AI Trusted Runtime` (`boundary.AI_ROLES`), `Flow User`, or a management principal role used by Flow (`AI Team Supervisor`, `AI Operations Manager`; the former "Nod" roles) → deny, **even when the user also holds `Agent`, `Agent Manager` or `System Manager`** (mixed-role users). The retired `ACC Flow Pilot` string is not a role on any site (Council C3); S3-4 removes it from code after its check for callers and bindings, and this rule does not depend on it.
 4. Allow `System Manager` (owner ruling O7).
@@ -41,9 +41,20 @@ DocType settings: `track_changes = 0` (no `Version` rows), `track_views = 0`, `a
 
 PQC: `1=0` for every user except `Administrator`, an allowed `System Manager` and an allowed `Agent Manager` (all rows). Agents never list transcripts; they open one from the pointer, where rule 6 applies.
 
-**Explicit readers (owner ruling O7, 2026-12-18; the owner overrode the Council's unanimous recommendation).** `System Manager` and `Administrator` **may** read transcript content. Every other role stays deny-first. Readers: `Administrator`, `System Manager`, `Agent Manager` (active HD Agent), `Agent` with write on the transcript's ticket. A `System Manager` gets `read` only: print, export, e-mail and share stay denied by rule 1, and a `System Manager` who also holds an AI, Flow or management role is denied by rule 3. Preflight P-17 lists the `System Manager` holders, which must equal the owner's list.
+**Explicit readers (owner ruling O7, 2026-12-18; the owner overrode the Council's unanimous recommendation).** `System Manager` and `Administrator` **may** read transcript content. Every other role stays deny-first. Readers: `Administrator`, `System Manager`, `Agent Manager` (active HD Agent), `Agent` with write on the transcript's ticket. A `System Manager` gets `read`. E-mail and share stay denied (rule 1, `validate_share`); print renders no transcript content ("Print" below); export is a native residual ("Known residuals" below). A `System Manager` who also holds an AI, Flow or management role is denied by rule 3. Preflight P-17 lists the `System Manager` holders, which must equal the owner's list.
 
-**Known residual.** `Administrator` bypasses permission hooks in Frappe, so it can also print and export a transcript; it is not a staff or agent login and is excluded from every product path (docs/12 §1.10). Direct SQL, `frappe.get_all`, `frappe.db.get_value` and Insights raw SQL bypass hooks: no ACC code path reads this DocType except the retention job and the S1-8 tests.
+**Print: the body is unprintable by design.** Any reader can open `/printview` for a transcript, because print passes on `read` (`www/printview.py:612-618`). Two layers keep the body out of every rendered print and PDF:
+
+- `chat_context` and `segments` carry `print_hide = 1` and permlevel 1, so the standard print layout drops them for every user (`is_visible`, `www/printview.py:811-819`).
+- **ACC guard (native hook, no fork):** the controller defines `before_print(self, settings=None)`, which empties `chat_context` and `segments` on the in-memory document (never saved). Frappe calls it before any template renders (`www/printview.py:260`, and `run_before_print` at `:635-640` for the print-format generator), the same pattern as `desk/doctype/note/note.py:41`. It also covers a custom print format, whose layout resets `print_hide` to 0 (`www/printview.py:749`), and a Jinja format that reads `doc.segments` directly.
+
+A printed transcript shows only the permlevel 0 metadata of §1 (keys, times, counts).
+
+**Known residuals.**
+
+- **`System Manager` export (native).** `can_export` returns `True` for any user holding `System Manager` (`permissions.py:663-665`), and the export runs the list query, where rule 4 and the PQC allow all rows and the user has level-1 read. A `System Manager` can therefore export the body fields through Report view export (`desk/reportview.py:558`), Data Export and the Data Import template exporter. The `has_permission` hook is never asked for `export` and the PQC hook receives no `ptype`, so no ACC guard exists through native hooks without forking. Accepted: the owner allowed `System Manager` to read transcripts (O7), and export copies only what that role can already read. P-17 keeps the holder list equal to the owner's list.
+- **`Administrator`.** It bypasses permission hooks in Frappe, so it can also export a transcript (print still renders no body, by the guard above); it is not a staff or agent login and is excluded from every product path (docs/12 §1.10).
+- Direct SQL, `frappe.get_all`, `frappe.db.get_value` and Insights raw SQL bypass hooks: no ACC code path reads this DocType except the retention job and the S1-8 tests.
 
 **Sharing and assignment.** The controller's `validate_share` throws for every share (DocShare calls it, `docshare.py:39`, and `permissions.py:179-211` would otherwise re-grant access after a hook denial). No Share DocPerm. `assign_to` is never used on transcripts. Before reads are enabled, S1-8 audits and deletes any existing `DocShare` rows for the DocType.
 
@@ -98,9 +109,9 @@ Names cannot be redacted reliably: a documented limitation, acceptable on synthe
 
 | # | Obligation |
 |---|---|
-| T1 | DocType JSON matches §1 (fields, permlevels, DocPerms, `track_changes = 0`). |
+| T1 | DocType JSON matches §1 (fields, permlevels, `print_hide` on both body fields, DocPerms, `track_changes = 0`); the controller defines `before_print` (§2 "Print"). |
 | T2 | The predicate denies every role in rule 3 alone **and combined** with `Agent` + ticket write, `Agent Manager` or `System Manager`, and `Agent` without ticket write; allows `Administrator`, `System Manager`, `Agent Manager` and `Agent` with write. Same result on every entry point of §2. |
-| T2b | **Explicit readers (O7):** `System Manager` and `Administrator` read the body fields (permlevel 1) through form load, `frappe.client.get` and the REST v1 and v2 resource routes, and list all rows; `System Manager` print, export, e-mail and share are refused. The test names both roles, so removing either reader fails it. |
+| T2b | **Explicit readers (O7):** `System Manager` and `Administrator` read the body fields (permlevel 1) through form load, `frappe.client.get` and the REST v1 and v2 resource routes, and list all rows; `System Manager` e-mail and share are refused. **Print:** for both roles, `/printview` and `download_pdf` of a transcript render no transcript content, with the standard format and with a custom format whose layout includes both body fields (a canary string in the fixture body is absent from the HTML and the PDF text). **Export:** the test records the native residual (`System Manager` export of the body succeeds), so a Frappe change that closes it is noticed. The test names both roles, so removing either reader fails it. |
 | T3 | `validate_share` throws; a pre-existing DocShare grants nothing; no Share DocPerm. |
 | T4 | Server re-redaction catches every class of §5 from a raw-text request; the worker's exact-code rule is tested in the agent suite. |
 | T5 | Body never in `Error Log`, logs, `AI Action Log`, `Version`, `Deleted Document`, events or notifications (canary scan). |

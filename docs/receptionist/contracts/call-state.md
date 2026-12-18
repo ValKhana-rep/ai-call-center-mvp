@@ -87,8 +87,8 @@ Effects run in the listed order. An effect that calls Frappe never blocks the st
 | `ai.session_start:seeded` | start a new `AgentSession` in the same job: `RoomOptions(participant_identity=<mint-time guest identity>, close_on_disconnect=False, text_input=False, text_output=False)`, seeded per [chat-context.md](chat-context.md) §6; register a shutdown callback that closes this session (W0 §1.a) |
 | `ai.interrupt_if_live` | interrupt AI speech while the guest is away; `user_away_timeout` is suppressed during holds and graces |
 | `ai.tool_refuse:escalation_cap` | the escalation tool returns a fixed refusal to the model before calling Frappe; the model offers a ticket or callback |
-| `lk.revoke_publish:staff` | `update_participant(identity, permission.can_publish=False)`; the enforcing step ([floor-control.md](floor-control.md)) |
-| `lk.restore_publish:staff:microphone` | `update_participant(... can_publish=True, can_publish_sources=["microphone"], can_publish_data=False)` |
+| `lk.revoke_publish:staff` | `RoomService.update_participant(UpdateParticipantRequest(room=<room>, identity=<staff identity>, permission=ParticipantPermission(can_publish=False, can_subscribe=True, can_publish_sources=[], can_publish_data=False)))`; the enforcing step ([floor-control.md](floor-control.md) §2, full-object rule) |
+| `lk.restore_publish:staff:microphone` | `RoomService.update_participant(UpdateParticipantRequest(room=<room>, identity=<staff identity>, permission=ParticipantPermission(can_publish=True, can_subscribe=True, can_publish_sources=[TrackSource.MICROPHONE], can_publish_data=False)))` ([floor-control.md](floor-control.md) §2) |
 | `lk.remove_participant:staff` | `remove_participant` with `revoke_token_ts` set to now ([tokens.md](tokens.md) §5) |
 | `lk.mint_staff_token`, `lk.mint_staff_rejoin_token` | worker mints the staff room token ([tokens.md](tokens.md) §3) |
 | `lk.delete_room` | `delete_room`; ends every participant connection |

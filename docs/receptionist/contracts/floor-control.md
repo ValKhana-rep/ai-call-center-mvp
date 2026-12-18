@@ -16,12 +16,16 @@ The call has one floor owner besides the guest: `ai`, `staff` or `none`. The gue
 
 | Party | Enforcing step (server-side) | UX only |
 |---|---|---|
-| Staff | `RoomService.update_participant(room, identity, permission=ParticipantPermission(can_publish=False, can_subscribe=True, can_publish_data=False))` (livekit-api `room_service.py:190`). The server unpublishes the participant's tracks. | the Desk panel shows "On hold" and disables its mute toggle; `mute_published_track` is never relied on |
-| Staff, Resume | `update_participant(... can_publish=True, can_publish_sources=["microphone"], can_publish_data=False)`. Only the microphone is restored; never camera or screen share. | the panel republishes the microphone after `ParticipantPermissionsChanged` |
+| Staff, revoke (hold, and every revoke before the floor moves) | `RoomService.update_participant(UpdateParticipantRequest(room=<room>, identity=<staff identity>, permission=ParticipantPermission(can_publish=False, can_subscribe=True, can_publish_sources=[], can_publish_data=False)))` (python-sdks livekit-api `room_service.py:286`). The server unpublishes the participant's tracks; staff keep hearing the call. | the Desk panel shows "On hold" and disables its mute toggle; `mute_published_track` is never relied on |
+| Staff, restore (Resume, and the grant when the floor moves to staff after a revoke) | `RoomService.update_participant(UpdateParticipantRequest(room=<room>, identity=<staff identity>, permission=ParticipantPermission(can_publish=True, can_subscribe=True, can_publish_sources=[TrackSource.MICROPHONE], can_publish_data=False)))`. Only the microphone is restored; never camera or screen share. | the panel republishes the microphone after `ParticipantPermissionsChanged` |
 | Staff, leaving the call (recovery, Return to AI, end) | `remove_participant(room, identity)` with `revoke_token_ts` = now, so the same token cannot rejoin ([tokens.md](tokens.md) §5) | panel shows the reason |
 | AI | the model session is held (`ConversationHold`: output interrupted and disabled, input unlinked) or closed (`aclose()`, which unpublishes the agent audio track). The supervisor itself publishes no audio track at any time. | none |
 
 `mute_published_track` relies on a cooperative client and cannot satisfy a server-enforced assertion (RESEARCH-native-reuse A-12, B-03), so it is never the enforcing step.
+
+**Full-object rule.** Every `update_participant` call in these contracts (revoke, restore, hold and every re-revoke) sends the complete `ParticipantPermission` written out above, never a partial one. The update replaces the participant's whole permission, and proto3 reads an unset bool as `False`: a restore without `can_subscribe=True` would deafen the staff member, and one without `can_publish_data=False` written out leaves that intent implicit. The fields not listed (`hidden`, `recorder`, `can_update_metadata`, `agent`, `can_subscribe_metrics`, `can_manage_agent_session`) stay `False`, which matches the staff token ([tokens.md](tokens.md)). A test asserts the exact request object for each call.
+
+**Enum spelling.** `ParticipantPermission.can_publish_sources` is a repeated protobuf enum: use `TrackSource.MICROPHONE` (uppercase, from `livekit.protocol.models`). The token's `VideoGrants.can_publish_sources` is a list of lowercase strings (`["microphone"]`, [tokens.md](tokens.md)). Passing the string form to `ParticipantPermission` is wrong.
 
 ## 3. Verify silent before grant
 
@@ -59,7 +63,7 @@ S2-8 asserts the same at the browser level in the offline fake-LiveKit run: no `
 
 | Item | Status | Owner |
 |---|---|---|
-| `update_participant(can_publish=False)` unpublishes immediately without a forced reconnect; restore works | UNVERIFIED (docs only) | S1-4 tests against the fake room, then the first live staff-join call |
+| The revoke `update_participant` (full object, §2) unpublishes immediately without a forced reconnect and staff still hear the call; the restore object brings back the microphone only | UNVERIFIED (docs only) | S1-4 tests against the fake room, then the first live staff-join call |
 | Revoke, restore, reconnect and fail-closed behaviour | to prove before live acceptance (R2 item 4) | S1-4 |
 | Silence detection thresholds (§3) | to fix | S1-4 |
 | Zero transcription events to guest and staff (config test) | test | S1-0, S1-4 |
