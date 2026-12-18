@@ -146,8 +146,10 @@ def test_the_first_seed_is_one_user_item_with_the_preamble_then_the_block() -> N
     assert isinstance(seed, llm.ChatContext)
     items = list(seed.items)
     assert len(items) == 1
-    assert items[0].role == "user"
-    assert items[0].text_content == f"{FIRST_SEED_PREAMBLE}\n[chat block]"
+    item = items[0]
+    assert isinstance(item, llm.ChatMessage)
+    assert item.role == "user"
+    assert item.text_content == f"{FIRST_SEED_PREAMBLE}\n[chat block]"
 
 
 async def test_the_current_session_proxy_is_a_no_op_without_a_session() -> None:
