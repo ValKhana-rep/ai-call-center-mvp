@@ -16,20 +16,24 @@ Subcommands (host side; each runs one fixed inner step inside the backend contai
            reset-result.json, and compares with the baseline.
   tag      --run R --site S --calls FILE --out DIR [--confirm-plan HASH --operator ROLE]
            The only attribution path: tags the records a call touched (AI Session, AI Operation,
-           Appointment, Event, HD Ticket) with the run tag. Dry run first, then confirm.
+           Appointment, Event, HD Ticket, and the verified Contact of the session) with the run tag.
+           The call logs (TP Call Log, CRM Call Log) are evidence: they are named in the output,
+           never tagged. Dry run first, then confirm.
   compare  --baseline P07.json --post post-reset.json --run R
            Host-only, reads files. Writes nothing.
 
 HARD DELETE NEEDS OWNER OK. ``--hard-delete`` deletes run-tagged rows of HARD_DELETABLE, needs a
 fresh backup marker and is refused for rows that carry the baseline tag, that are in the
-baseline, or that are Contacts or Leads created before the run date. This tool does not grant
-that approval.
+baseline, or that are Contacts created before the run date. Deletes are normal Frappe deletes
+(never ``force``): a row that Frappe refuses because it is still linked is reported as blocked and
+left in place. A round that has any run-tagged CRM Lead is refused (owner ruling O2: no Leads).
+This tool does not grant that approval.
 
 Exit codes: 0 PASS (or a dry run), 1 FAIL or refused, 2 usage.
 
 Residuals (see the README): Frappe's delete_doc rewinds the series counter of the newest HD Ticket
-or Event; default mode keeps created Contacts and Leads, so the next round's CRM de-duplication
-will match them. Output prints counts, names of doctypes and error classes only, never values.
+or Event; default mode keeps created Contacts, so the next round's CRM de-duplication will match
+them. Output prints counts, names of doctypes and error classes only, never values.
 
 Inside the container this file is piped on stdin (``python -I - inner <op> ...``), so only the
 standard library is imported at top level. acc_docker and acc_config are imported on the host only.
@@ -74,8 +78,10 @@ NEUTRAL: dict[str, tuple[str, str]] = {
     "Appointment": ("status", "Closed"),
     "Event": ("status", "Cancelled"),
     "HD Ticket": ("status", "Closed"),
-    "CRM Lead": ("status", "Junk"),  # CRM rule pending owner Q7 (S3-10)
 }
+# Owner ruling O2 (2026-12-18): no CRM Lead is created. A round-tagged Lead is a FAIL, not a row
+# to neutralise: build_plan refuses and compare reports it.
+LEAD_DOCTYPE = "CRM Lead"
 TAG_ONLY = ("Contact", "CRM Deal")  # tagged superseded, never edited
 RETAINED = (
     "AI Operation Event",
@@ -96,7 +102,6 @@ HARD_DELETABLE = (
     "HD Ticket",
     "AI Call Transcript",
     "FCRM Note",
-    "CRM Lead",
     "Contact",
 )  # delete order, dependants first
 NEVER_DELETE = (
@@ -116,10 +121,15 @@ TAG_DOCTYPES = (
     "Appointment",
     "Event",
     "HD Ticket",
-    "TP Call Log",
-    "CRM Call Log",
+    "Contact",  # only a verified caller created on or after the run date (see tag_plan)
 )
-SNAPSHOT_DOCTYPES = tuple(dict.fromkeys((*NEUTRAL, *TAG_ONLY, *RETAINED, *HARD_DELETABLE)))
+# Call logs are evidence (RETAINED): attribution names them in the output and never tags them.
+CALL_LOG_DOCTYPES = ("TP Call Log", "CRM Call Log")
+# A refused delete (Frappe LinkExistsError) is reported as a blocked row, never forced.
+LINK_BLOCK_CODES = frozenset({"link_exists", "LinkExistsError"})
+SNAPSHOT_DOCTYPES = tuple(
+    dict.fromkeys((*NEUTRAL, *TAG_ONLY, *RETAINED, *HARD_DELETABLE, LEAD_DOCTYPE))
+)
 ORDER = tuple(dict.fromkeys((*HARD_DELETABLE, *NEUTRAL, *TAG_ONLY)))
 OPS = ("neutralise", "close_assignments", "tag_superseded", "delete")
 USAGE_CODES = frozenset({"run_malformed", "operator", "call_key", "scenario", "calls_malformed"})
@@ -146,11 +156,13 @@ class Backend(Protocol):
     def tag_map(self, doctype: str) -> dict[str, set[str]]: ...
     def tag_links_for_run(self, run: str) -> list[tuple[str, str]]: ...
     def exists(self, doctype: str, name: str) -> bool: ...
+    def creation_of(self, doctype: str, name: str) -> str: ...
     def open_assignments(self, doctype: str, name: str) -> int: ...
     def sessions_by_ref(self, call_key: str) -> list[str]: ...
     def operations_for_session(self, session: str) -> list[tuple[str, str, str]]: ...
     def appointment_event(self, appointment: str) -> str | None: ...
     def handoff_tickets(self, session: str) -> list[str]: ...
+    def session_contact(self, session: str) -> str | None: ...
     def call_logs_for_session(self, session: str) -> list[tuple[str, str]]: ...
     def add_tag(self, doctype: str, name: str, tag: str) -> None: ...
     def set_field(self, doctype: str, name: str, field: str, value: str) -> None: ...
@@ -312,7 +324,7 @@ def _row_ops(
 ) -> tuple[list[str], str | None]:
     """The operations for one tagged row, or a skip reason."""
     if hard and dt in HARD_DELETABLE:
-        if dt in ("Contact", "CRM Lead") and str(row["creation"])[:10] < day:
+        if dt == "Contact" and str(row["creation"])[:10] < day:
             return [], "created_before_run"
         return ["delete"], None
     ops: list[str] = []
@@ -342,6 +354,8 @@ def build_plan(
         problem = check_marker(marker, site, now)
         if problem is not None:
             raise RoundResetRefused(problem)
+    if any(dt == LEAD_DOCTYPE for dt, _name in backend.tag_links_for_run(run)):
+        raise RoundResetRefused("round_lead_present")  # O2: no Leads; a FAIL, nothing is planned
     taken = utc_text(now)
     pre = take_snapshot(backend, label="pre-reset", run=run, taken_at=taken)
     doctypes = reset_doctypes(hard)
@@ -402,6 +416,7 @@ def _execute(backend: Backend, actions: Sequence[Mapping[str, str]]) -> dict[str
     applied: Counter[str] = Counter()
     gone = 0
     errors: list[dict[str, str]] = []
+    blocked: list[dict[str, str]] = []
     for index, action in enumerate(actions):
         dt, name, op = action["doctype"], action["name"], action["op"]
         savepoint = f"rr_{index}"
@@ -433,11 +448,15 @@ def _execute(backend: Backend, actions: Sequence[Mapping[str, str]]) -> dict[str
         except Exception as exc:
             backend.rollback(savepoint)
             error_class = exc.code if isinstance(exc, RoundResetRefused) else type(exc).__name__
-            errors.append({"doctype": dt, "op": op, "error_class": error_class})
+            if error_class in LINK_BLOCK_CODES:
+                blocked.append({"doctype": dt, "op": op, "error_class": error_class})
+            else:
+                errors.append({"doctype": dt, "op": op, "error_class": error_class})
     return {
         "applied": {op: applied.get(op, 0) for op in OPS},
         "already_gone": gone,
         "errors": errors,
+        "blocked": blocked,
     }
 
 
@@ -473,7 +492,7 @@ def apply_reset(
     executed = _execute(backend, plan["actions"])
     backend.commit()
     post = take_snapshot(backend, label="post-reset", run=run, taken_at=utc_text(now))
-    status = "PASS" if not executed["errors"] else "FAIL"
+    status = "PASS" if not executed["errors"] and not executed["blocked"] else "FAIL"
     result = {
         "schema": RESULT_SCHEMA,
         "status": status,
@@ -490,7 +509,9 @@ def apply_reset(
 def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) -> dict[str, Any]:
     """Attribution: which records a call's session touched. Reads only."""
     run = validate_run(run)
+    day = run_day(run)
     found: list[tuple[str, str]] = []
+    evidence: set[tuple[str, str]] = set()
     skipped: list[dict[str, Any]] = []
     for index, call in enumerate(calls):
         sessions = backend.sessions_by_ref(call["call_key"])
@@ -500,6 +521,9 @@ def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) 
             continue
         session = sessions[0]
         found.append(("AI Session", session))
+        contact = backend.session_contact(session)  # the verified caller, if any
+        if contact:
+            found.append(("Contact", contact))
         for op_name, target_dt, target_name in backend.operations_for_session(session):
             found.append(("AI Operation", op_name))
             if target_dt == "Appointment":
@@ -510,7 +534,10 @@ def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) 
             elif target_dt == "HD Ticket":
                 found.append(("HD Ticket", target_name))
         found.extend(("HD Ticket", ticket) for ticket in backend.handoff_tickets(session))
-        found.extend(backend.call_logs_for_session(session))  # reporting only
+        # Evidence (RETAINED): named in the output for the reviewer, never tagged.
+        for dt, name in backend.call_logs_for_session(session):
+            if dt in CALL_LOG_DOCTYPES:
+                evidence.add((dt, name))
     actions: list[dict[str, str]] = []
     tag_cache: dict[str, dict[str, set[str]]] = {}
     for dt, name in sorted(set(found)):
@@ -519,6 +546,10 @@ def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) 
             continue
         if not backend.exists(dt, name):
             skipped.append({"doctype": dt, "name": name, "reason": "row_missing"})
+            continue
+        if dt == "Contact" and backend.creation_of(dt, name)[:10] < day:
+            # A verified caller created before the run is not the round's row: never tagged.
+            skipped.append({"doctype": dt, "name": name, "reason": "created_before_run"})
             continue
         if dt not in tag_cache:
             tag_cache[dt] = backend.tag_map(dt)
@@ -531,6 +562,7 @@ def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) 
         "mode": "tag",
         "actions": actions,
         "skipped": skipped,
+        "evidence": [{"doctype": dt, "name": name} for dt, name in sorted(evidence)],
         "plan_hash": plan_hash(run, "tag", actions),
     }
 
@@ -572,6 +604,7 @@ def tag_apply(
         "applied": applied,
         "errors": errors,
         "skipped": plan["skipped"],
+        "evidence": plan["evidence"],
     }
 
 
@@ -585,6 +618,9 @@ def compare(baseline: Mapping[str, Any], post: Mapping[str, Any], run: str) -> d
     post_rows: Mapping[str, list[dict[str, Any]]] = post["rows"]
     if post.get("run") != run:
         reasons.append({"rule": "run_mismatch"})
+    leads = sum(1 for row in post_rows.get(LEAD_DOCTYPE, []) if run in row.get("tags", []))
+    if leads:
+        reasons.append({"rule": "round_lead_present", "count": leads})
 
     def open_names(rows: Mapping[str, list[dict[str, Any]]], dt: str) -> set[str]:
         return {r["name"] for r in rows.get(dt, []) if r.get("state") != "Closed"}
@@ -702,6 +738,10 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
     def exists(self, doctype: str, name: str) -> bool:
         return bool(self._f.db.exists(doctype, name))
 
+    def creation_of(self, doctype: str, name: str) -> str:
+        value = self._f.db.get_value(doctype, name, "creation")
+        return str(value) if value else ""
+
     def open_assignments(self, doctype: str, name: str) -> int:
         return int(
             self._f.db.count(
@@ -737,16 +777,21 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
     def handoff_tickets(self, session: str) -> list[str]:
         rows = self._f.get_all(
             "AI Handoff Grant",
-            filters={"session_id": session},
+            filters={"session": session},
             fields=["ticket"],
             limit_page_length=0,
             ignore_permissions=True,
         )
         return [r["ticket"] for r in rows if r["ticket"]]
 
+    def session_contact(self, session: str) -> str | None:
+        value = self._f.db.get_value("AI Session", session, "verified_contact")
+        return str(value) if value else None
+
     def call_logs_for_session(self, session: str) -> list[tuple[str, str]]:
-        name = f"AI-CALL-{session}"
-        return [("TP Call Log", name)] if self._f.db.exists("TP Call Log", name) else []
+        # Names per docs/receptionist/contracts/call-logs.md section 2.
+        names = (("TP Call Log", f"AI-CALL-{session}"), ("CRM Call Log", f"AI-CRM-CALL-{session}"))
+        return [(dt, name) for dt, name in names if self._f.db.exists(dt, name)]
 
     def add_tag(self, doctype: str, name: str, tag: str) -> None:
         self._write()
@@ -768,13 +813,17 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
 
     def delete(self, doctype: str, name: str, *, permanently: bool) -> None:
         self._write()
-        self._f.delete_doc(
-            doctype,
-            name,
-            force=True,
-            ignore_permissions=True,
-            delete_permanently=permanently,
-        )
+        try:
+            # Normal delete: Frappe checks links and refuses a linked row (never force).
+            self._f.delete_doc(
+                doctype,
+                name,
+                force=False,
+                ignore_permissions=True,
+                delete_permanently=permanently,
+            )
+        except self._f.LinkExistsError:
+            raise RoundResetRefused("link_exists") from None
 
     def delete_versions(self, doctype: str, name: str) -> None:
         self._write()
@@ -965,6 +1014,8 @@ def cmd_apply(args: argparse.Namespace) -> int:  # pragma: no cover - host trans
                 "run": args.run,
                 "applied": result["applied"],
                 "already_gone": result["already_gone"],
+                "blocked": len(result["blocked"]),
+                "blocked_classes": sorted({b["error_class"] for b in result["blocked"]}),
                 "error_classes": sorted({e["error_class"] for e in result["errors"]}),
                 "compare": comparison["status"],
                 "compare_rules": sorted({r["rule"] for r in comparison["reasons"]}),

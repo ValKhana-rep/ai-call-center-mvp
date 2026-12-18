@@ -7,6 +7,7 @@ RETAINED doctypes and evidence rows are never written, and no write carries an a
 
 from __future__ import annotations
 
+import inspect
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -39,6 +40,8 @@ class FakeBackend:
         self.events: dict[str, str] = {}
         self.handoffs: dict[str, list[str]] = {}
         self.call_logs: dict[str, list[tuple[str, str]]] = {}
+        self.verified: dict[str, str] = {}  # AI Session name -> verified Contact name
+        self.link_blocked: set[str] = set()  # rows Frappe refuses to delete (LinkExistsError)
         self.deleted_documents: list[tuple[str, str]] = []
         self.versions: list[tuple[str, str]] = []
         self.fail_on: set[str] = set()
@@ -90,6 +93,12 @@ class FakeBackend:
     def exists(self, doctype: str, name: str) -> bool:
         return (doctype, name) in self.docs
 
+    def creation_of(self, doctype: str, name: str) -> str:
+        return str(self._row(doctype, name)["creation"])
+
+    def session_contact(self, session: str) -> str | None:
+        return self.verified.get(session)
+
     def open_assignments(self, doctype: str, name: str) -> int:
         return self.todos.get((doctype, name), 0)
 
@@ -124,6 +133,8 @@ class FakeBackend:
         self.todos[(doctype, name)] = 0
 
     def delete(self, doctype: str, name: str, *, permanently: bool) -> None:
+        if name in self.link_blocked:
+            raise RoundResetRefused("link_exists")  # as FrappeBackend raises on LinkExistsError
         self.log.append(("delete", doctype, name, permanently))
         del self.docs[(doctype, name)]
         if not permanently:
@@ -526,3 +537,107 @@ def test_baseline_pairs_skip_retained_only_doctypes() -> None:
     assert ("Appointment", "APMT-BASE") in pairs
     assert ("Contact", "CON-BASE") in pairs
     assert ("AI Operation Event", "AOE-BASE") not in pairs
+
+
+def test_verified_contact_created_this_round_is_tagged_and_neutralised() -> None:
+    b = standard_backend()
+    b.add("Contact", "CON-NEW", creation=ROUND_DAY_CREATED)
+    b.verified["AI-SESSION-R1"] = "CON-NEW"
+    calls = [{"scenario": "AH-02", "call_key": CALL_KEY}]
+    tag_plan = rr.tag_plan(b, run=RUN, calls=calls)
+    assert ("Contact", "CON-NEW") in {(a["doctype"], a["name"]) for a in tag_plan["actions"]}
+    tagged = rr.tag_apply(
+        b, run=RUN, calls=calls, confirm_hash=tag_plan["plan_hash"], operator="ops"
+    )
+    assert tagged["status"] == "PASS"
+    assert RUN in b.docs[("Contact", "CON-NEW")]["tags"]
+    plan, _ = plan_default(b)
+    assert {"doctype": "Contact", "name": "CON-NEW", "op": "tag_superseded"} in plan["actions"]
+    result = apply_default(b, plan["plan_hash"])
+    assert result["result"]["status"] == "PASS"
+    assert rr.SUPERSEDED_TAG in b.docs[("Contact", "CON-NEW")]["tags"]
+    post = rr.take_snapshot(b, label="post", run=RUN, taken_at="2026-12-18T13:00:00Z")
+    assert rr.compare(baseline_snapshot(), post, RUN) == {"status": "PASS", "reasons": []}
+
+
+def test_verified_contact_created_before_run_is_not_tagged() -> None:
+    b = standard_backend()
+    b.add("Contact", "CON-RETURNING", creation=CREATED)
+    b.verified["AI-SESSION-R1"] = "CON-RETURNING"
+    plan = rr.tag_plan(b, run=RUN, calls=[{"scenario": "AH-02", "call_key": CALL_KEY}])
+    assert ("Contact", "CON-RETURNING") not in {(a["doctype"], a["name"]) for a in plan["actions"]}
+    assert {
+        "doctype": "Contact",
+        "name": "CON-RETURNING",
+        "reason": "created_before_run",
+    } in plan["skipped"]
+
+
+def test_call_logs_are_evidence_and_never_tagged() -> None:
+    b = standard_backend()
+    b.add("TP Call Log", "AI-CALL-AI-SESSION-R1", tags=())
+    b.add("CRM Call Log", "AI-CRM-CALL-AI-SESSION-R1", tags=())
+    b.call_logs["AI-SESSION-R1"] = [
+        ("TP Call Log", "AI-CALL-AI-SESSION-R1"),
+        ("CRM Call Log", "AI-CRM-CALL-AI-SESSION-R1"),
+    ]
+    calls = [{"scenario": "AH-01", "call_key": CALL_KEY}]
+    plan = rr.tag_plan(b, run=RUN, calls=calls)
+    assert {"doctype": "TP Call Log", "name": "AI-CALL-AI-SESSION-R1"} in plan["evidence"]
+    assert {"doctype": "CRM Call Log", "name": "AI-CRM-CALL-AI-SESSION-R1"} in plan["evidence"]
+    assert not {a["doctype"] for a in plan["actions"]} & set(rr.CALL_LOG_DOCTYPES)
+    result = rr.tag_apply(b, run=RUN, calls=calls, confirm_hash=plan["plan_hash"], operator="ops")
+    assert result["status"] == "PASS"
+    assert {"doctype": "TP Call Log", "name": "AI-CALL-AI-SESSION-R1"} in result["evidence"]
+    assert not [w for w in b.writes() if w[1] in rr.CALL_LOG_DOCTYPES]
+    assert RUN not in b.docs[("TP Call Log", "AI-CALL-AI-SESSION-R1")]["tags"]
+
+
+def test_round_lead_refuses_the_plan() -> None:
+    b = standard_backend()
+    b.add("CRM Lead", "CRM-LEAD-R1", tags=(RUN,))
+    with pytest.raises(RoundResetRefused) as exc:
+        plan_default(b)
+    assert exc.value.code == "round_lead_present"
+    assert b.writes() == []
+
+
+def test_round_lead_fails_compare() -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    apply_default(b, plan["plan_hash"])
+    b.add("CRM Lead", "CRM-LEAD-R1", tags=(RUN,))
+    post = rr.take_snapshot(b, label="post", run=RUN, taken_at="2026-12-18T13:00:00Z")
+    res = rr.compare(baseline_snapshot(), post, RUN)
+    assert res["status"] == "FAIL"
+    assert "round_lead_present" in _rules(res)
+
+
+def test_link_refused_delete_is_blocked_not_forced() -> None:
+    b = standard_backend()
+    b.link_blocked = {"TKT-R1"}
+    pairs = rr.baseline_pairs(baseline_snapshot())
+    plan, _ = rr.build_plan(
+        b, run=RUN, hard=True, baseline_set=pairs, marker=FRESH_MARKER, site=SITE, now=NOW
+    )
+    result = apply_hard(b, plan["plan_hash"])
+    assert result["result"]["status"] == "FAIL"
+    assert result["result"]["errors"] == []
+    assert {"doctype": "HD Ticket", "op": "delete", "error_class": "link_exists"} in result[
+        "result"
+    ]["blocked"]
+    assert ("HD Ticket", "TKT-R1") in b.docs
+    assert ("Event", "EVT-R1") not in b.docs  # the unblocked rows still went
+    assert ("delete", "HD Ticket", "TKT-R1", False) not in b.writes()
+
+
+def test_frappe_delete_never_forces() -> None:
+    source = inspect.getsource(rr.FrappeBackend.delete)
+    assert "force=False" in source
+    assert "force=True" not in source
+
+
+def test_handoff_filter_uses_the_verified_field_name() -> None:
+    # AI Handoff Grant links its session as `session` (apps/.../ai_handoff_grant.json).
+    source = inspect.getsource(rr.FrappeBackend.handoff_tickets)
+    assert 'filters={"session": session}' in source
