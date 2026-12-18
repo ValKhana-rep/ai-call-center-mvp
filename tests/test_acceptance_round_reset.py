@@ -27,6 +27,7 @@ ROUND_DAY_CREATED = "2026-12-18 09:00:00"
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
 FRESH_MARKER = {"site": SITE, "taken_at": "2026-12-18T10:00:00Z"}
 CALL_KEY = "acc-call-" + "0" * 26
+SYN = rr.SYNTHETIC_TAG
 
 
 class FakeBackend:
@@ -35,6 +36,12 @@ class FakeBackend:
     def __init__(self, *, user: str = "Administrator", absent: tuple[str, ...] = ()) -> None:
         self.user_name = user
         self.absent = set(absent)
+        # The site the backend is connected to, and its config: the demo marker and allowlist.
+        self.site = SITE
+        self.conf: dict[str, Any] = {
+            rr.DEMO_MARKER_KEY: rr.DEMO_MARKER_VALUE,
+            rr.DEMO_RESET_SITES_KEY: [SITE],
+        }
         self.docs: dict[tuple[str, str], dict[str, Any]] = {}
         self.todos: dict[tuple[str, str], int] = {}
         self.sessions: list[tuple[str, str]] = []  # (session name, external ref)
@@ -74,6 +81,12 @@ class FakeBackend:
     # --- reads
     def user(self) -> str:
         return self.user_name
+
+    def site_name(self) -> str:
+        return self.site
+
+    def site_config(self) -> dict[str, Any]:
+        return self.conf
 
     def has_table(self, doctype: str) -> bool:
         return doctype not in self.absent
@@ -186,15 +199,17 @@ def standard_backend(**kwargs: Any) -> FakeBackend:
     b = baseline_backend()
     b.user_name = kwargs.get("user", "Administrator")
     b.absent = set(kwargs.get("absent", ()))
-    b.add("Appointment", "APMT-R1", status="Open", tags=(RUN,))
+    b.add("Appointment", "APMT-R1", status="Open", tags=(RUN, SYN))
     b.todos[("Appointment", "APMT-R1")] = 1
-    b.add("Event", "EVT-R1", status="Open", tags=(RUN,))
+    b.add("Event", "EVT-R1", status="Open", tags=(RUN, SYN))
     b.events["APMT-R1"] = "EVT-R1"
-    b.add("HD Ticket", "TKT-R1", status="Open", tags=(RUN,))
-    b.add("Contact", "CON-R1", creation=ROUND_DAY_CREATED, tags=(RUN,))
-    b.add("AI Operation Event", "AOE-R1", tags=(RUN,))
-    b.add("AI Operation", "AOP-R1", tags=(RUN,))
-    b.add("TP Call Log", "AI-CALL-R1", tags=(RUN,))
+    b.add("HD Ticket", "TKT-R1", status="Open", tags=(RUN, SYN))
+    b.add("Contact", "CON-R1", creation=ROUND_DAY_CREATED, tags=(RUN, SYN))
+    b.add("AI Operation Event", "AOE-R1", tags=(RUN, SYN))
+    b.add("AI Operation", "AOP-R1", tags=(RUN, SYN))
+    b.add("TP Call Log", "AI-CALL-R1", tags=(RUN, SYN))
+    # The round's own protected record names the call: the trusted call-to-round evidence.
+    b.add("AI Session", "AI-SESSION-R1", tags=(RUN, SYN))
     b.sessions.append(("AI-SESSION-R1", CALL_KEY))
     b.operations.append(("AOP-R1", "AI-SESSION-R1", "Appointment", "APMT-R1"))
     return b
@@ -212,13 +227,15 @@ def plan_default(b: FakeBackend) -> tuple[dict[str, Any], dict[str, Any]]:
     )
 
 
-def apply_default(b: FakeBackend, confirm: str, operator: str = "round-operator") -> dict[str, Any]:
+def apply_default(
+    b: FakeBackend, confirm: str, operator: str = "round-operator", marker: Any = FRESH_MARKER
+) -> dict[str, Any]:
     return rr.apply_reset(
         b,
         run=RUN,
         hard=False,
         baseline_set=rr.baseline_pairs(baseline_snapshot()),
-        marker=None,
+        marker=marker,
         site=SITE,
         now=NOW,
         confirm_hash=confirm,
@@ -247,7 +264,7 @@ def test_plan_is_read_only() -> None:
     assert b.commits == 0
     assert b.savepoints == []
     assert pre["schema"] == rr.SNAPSHOT_SCHEMA
-    assert plan["plan_hash"] == rr.plan_hash(RUN, "default", plan["actions"])
+    assert plan["plan_hash"] == rr.plan_hash(RUN, SITE, "default", plan["actions"])
 
 
 def test_default_apply_deletes_nothing() -> None:
@@ -279,7 +296,7 @@ def test_other_run_and_baseline_rows_untouched() -> None:
     b = standard_backend()
     b.add("HD Ticket", "TKT-OTHER-RUN", status="Open", tags=(OTHER_RUN,))
     # A row tagged with this run but named in the baseline is skipped, not touched.
-    b.add("Appointment", "APMT-EDGE", status="Open", tags=(RUN,))
+    b.add("Appointment", "APMT-EDGE", status="Open", tags=(RUN, SYN))
     pairs = rr.baseline_pairs(baseline_snapshot()) | {("Appointment", "APMT-EDGE")}
     plan, _ = rr.build_plan(
         b, run=RUN, hard=False, baseline_set=pairs, marker=None, site=SITE, now=NOW
@@ -364,9 +381,9 @@ def test_absent_doctype_reported() -> None:
 
 def test_tag_attribution_via_session_operation_event() -> None:
     b = FakeBackend()
-    b.add("Appointment", "APMT-X", status="Open")
-    b.add("Event", "EVT-X", status="Open")
-    b.add("HD Ticket", "TKT-H", status="Open")
+    b.add("Appointment", "APMT-X", status="Open", tags=(SYN,))
+    b.add("Event", "EVT-X", status="Open", tags=(SYN,))
+    b.add("HD Ticket", "TKT-H", status="Open", tags=(SYN,))
     b.add("AI Operation Event", "AOE-X")  # evidence row: never tagged by attribution
     b.add("AI Operation", "AOP-X")
     b.add("AI Session", "AI-SESSION-X")
@@ -375,9 +392,9 @@ def test_tag_attribution_via_session_operation_event() -> None:
     b.events["APMT-X"] = "EVT-X"
     b.handoffs["AI-SESSION-X"] = ["TKT-H"]
     b.lifecycle[CALL_KEY] = ["AI-ACTION-LC-1"]
-    b.add("AI Action Log", "AI-ACTION-LC-1")
+    b.add("AI Action Log", "AI-ACTION-LC-1", tags=(RUN,))  # the round's lifecycle row
     calls = [{"scenario": "AH-01", "call_key": CALL_KEY}]
-    plan = rr.tag_plan(b, run=RUN, calls=calls)
+    plan = rr.tag_plan(b, run=RUN, site=SITE, calls=calls)
     tagged = {(a["doctype"], a["name"]) for a in plan["actions"]}
     assert tagged == {
         ("Appointment", "APMT-X"),
@@ -389,7 +406,9 @@ def test_tag_attribution_via_session_operation_event() -> None:
     assert {"doctype": "AI Session", "name": "AI-SESSION-X"} in plan["evidence"]
     assert {"doctype": "AI Operation", "name": "AOP-X"} in plan["evidence"]
     assert {"doctype": "AI Action Log", "name": "AI-ACTION-LC-1"} in plan["evidence"]
-    result = rr.tag_apply(b, run=RUN, calls=calls, confirm_hash=plan["plan_hash"], operator="ops")
+    result = rr.tag_apply(
+        b, run=RUN, site=SITE, calls=calls, confirm_hash=plan["plan_hash"], operator="ops"
+    )
     assert result["status"] == "PASS"
     assert RUN in b.docs[("Event", "EVT-X")]["tags"]
     assert RUN not in b.docs[("AI Operation Event", "AOE-X")]["tags"]
@@ -452,7 +471,7 @@ def test_hard_delete_only_tagged_deletable() -> None:
         b, run=RUN, hard=True, baseline_set=pairs, marker=FRESH_MARKER, site=SITE, now=NOW
     )
     deleted = {a["name"] for a in plan["actions"] if a["op"] == "delete"}
-    assert deleted == {"APMT-R1", "EVT-R1", "TKT-R1", "CON-R1"}
+    assert deleted == {"APMT-R1", "EVT-R1", "TKT-R1"}  # a Contact is never deleted (see below)
     assert "APMT-UNTAGGED" not in deleted
     assert "AOE-R1" not in deleted
     result = apply_hard(b, plan["plan_hash"])
@@ -478,7 +497,7 @@ def test_hard_delete_never_evidence() -> None:
 
 def test_transcript_leaves_no_deleted_document() -> None:
     b = standard_backend()
-    b.add("AI Call Transcript", "TR-R1", tags=(RUN,))
+    b.add("AI Call Transcript", "TR-R1", tags=(RUN, SYN))
     b.versions.append(("AI Call Transcript", "TR-R1"))
     pairs = rr.baseline_pairs(baseline_snapshot())
     plan, _ = rr.build_plan(
@@ -494,7 +513,7 @@ def test_transcript_leaves_no_deleted_document() -> None:
 
 def test_contact_created_before_run_refused() -> None:
     b = standard_backend()
-    b.add("Contact", "CON-OLD", creation=CREATED, tags=(RUN,))
+    b.add("Contact", "CON-OLD", creation=CREATED, tags=(RUN, SYN))
     pairs = rr.baseline_pairs(baseline_snapshot())
     plan, _ = rr.build_plan(
         b, run=RUN, hard=True, baseline_set=pairs, marker=FRESH_MARKER, site=SITE, now=NOW
@@ -554,13 +573,13 @@ def test_baseline_pairs_skip_retained_only_doctypes() -> None:
 
 def test_verified_contact_created_this_round_is_tagged_and_neutralised() -> None:
     b = standard_backend()
-    b.add("Contact", "CON-NEW", creation=ROUND_DAY_CREATED)
+    b.add("Contact", "CON-NEW", creation=ROUND_DAY_CREATED, tags=(SYN,))
     b.verified["AI-SESSION-R1"] = "CON-NEW"
     calls = [{"scenario": "AH-02", "call_key": CALL_KEY}]
-    tag_plan = rr.tag_plan(b, run=RUN, calls=calls)
+    tag_plan = rr.tag_plan(b, run=RUN, site=SITE, calls=calls)
     assert ("Contact", "CON-NEW") in {(a["doctype"], a["name"]) for a in tag_plan["actions"]}
     tagged = rr.tag_apply(
-        b, run=RUN, calls=calls, confirm_hash=tag_plan["plan_hash"], operator="ops"
+        b, run=RUN, site=SITE, calls=calls, confirm_hash=tag_plan["plan_hash"], operator="ops"
     )
     assert tagged["status"] == "PASS"
     assert RUN in b.docs[("Contact", "CON-NEW")]["tags"]
@@ -577,7 +596,7 @@ def test_verified_contact_created_before_run_is_not_tagged() -> None:
     b = standard_backend()
     b.add("Contact", "CON-RETURNING", creation=CREATED)
     b.verified["AI-SESSION-R1"] = "CON-RETURNING"
-    plan = rr.tag_plan(b, run=RUN, calls=[{"scenario": "AH-02", "call_key": CALL_KEY}])
+    plan = rr.tag_plan(b, run=RUN, site=SITE, calls=[{"scenario": "AH-02", "call_key": CALL_KEY}])
     assert ("Contact", "CON-RETURNING") not in {(a["doctype"], a["name"]) for a in plan["actions"]}
     assert {
         "doctype": "Contact",
@@ -595,11 +614,13 @@ def test_call_logs_are_evidence_and_never_tagged() -> None:
         ("CRM Call Log", "AI-CRM-CALL-AI-SESSION-R1"),
     ]
     calls = [{"scenario": "AH-01", "call_key": CALL_KEY}]
-    plan = rr.tag_plan(b, run=RUN, calls=calls)
+    plan = rr.tag_plan(b, run=RUN, site=SITE, calls=calls)
     assert {"doctype": "TP Call Log", "name": "AI-CALL-AI-SESSION-R1"} in plan["evidence"]
     assert {"doctype": "CRM Call Log", "name": "AI-CRM-CALL-AI-SESSION-R1"} in plan["evidence"]
     assert not {a["doctype"] for a in plan["actions"]} & set(rr.CALL_LOG_DOCTYPES)
-    result = rr.tag_apply(b, run=RUN, calls=calls, confirm_hash=plan["plan_hash"], operator="ops")
+    result = rr.tag_apply(
+        b, run=RUN, site=SITE, calls=calls, confirm_hash=plan["plan_hash"], operator="ops"
+    )
     assert result["status"] == "PASS"
     assert {"doctype": "TP Call Log", "name": "AI-CALL-AI-SESSION-R1"} in result["evidence"]
     assert not [w for w in b.writes() if w[1] in rr.CALL_LOG_DOCTYPES]
@@ -608,7 +629,7 @@ def test_call_logs_are_evidence_and_never_tagged() -> None:
 
 def test_round_lead_refuses_the_plan() -> None:
     b = standard_backend()
-    b.add("CRM Lead", "CRM-LEAD-R1", tags=(RUN,))
+    b.add("CRM Lead", "CRM-LEAD-R1", tags=(RUN, SYN))
     with pytest.raises(RoundResetRefused) as exc:
         plan_default(b)
     assert exc.value.code == "round_lead_present"
@@ -619,7 +640,7 @@ def test_round_lead_fails_compare() -> None:
     b = standard_backend()
     plan, _ = plan_default(b)
     apply_default(b, plan["plan_hash"])
-    b.add("CRM Lead", "CRM-LEAD-R1", tags=(RUN,))
+    b.add("CRM Lead", "CRM-LEAD-R1", tags=(RUN, SYN))
     post = rr.take_snapshot(b, label="post", run=RUN, taken_at="2026-12-18T13:00:00Z")
     res = rr.compare(baseline_snapshot(), post, RUN)
     assert res["status"] == "FAIL"
@@ -678,8 +699,8 @@ def test_protected_mirror_covers_boundary() -> None:
 
 def _protected_backend() -> FakeBackend:
     b = standard_backend()
-    b.add("AI Session", "AI-SESSION-R1", tags=(RUN,))
-    b.add("AI Operation", "AOP-R1", tags=(RUN,))
+    b.add("AI Session", "AI-SESSION-R1", tags=(RUN, SYN))
+    b.add("AI Operation", "AOP-R1", tags=(RUN, SYN))
     b.add("AI Action Log", "AI-ACTION-R1")
     b.add("AI Event Delivery", "AED-R1")
     b.add("AI Confirmation", "CONF-R1")
@@ -716,12 +737,16 @@ def test_zero_protected_writes_in_every_mode() -> None:
     assert not [w for w in b.writes() if w[1] in rr.PROTECTED_NO_WRITE]
     # tag: dry run, then confirm
     b = _protected_backend()
-    tag_plan = rr.tag_plan(b, run=RUN, calls=calls)
+    tag_plan = rr.tag_plan(b, run=RUN, site=SITE, calls=calls)
     assert b.writes() == []
-    rr.tag_apply(b, run=RUN, calls=calls, confirm_hash=tag_plan["plan_hash"], operator="ops")
+    rr.tag_apply(
+        b, run=RUN, site=SITE, calls=calls, confirm_hash=tag_plan["plan_hash"], operator="ops"
+    )
     assert not [w for w in b.writes() if w[1] in rr.PROTECTED_NO_WRITE]
-    for dt, name in (("AI Session", "AI-SESSION-R1"), ("AI Action Log", "AI-ACTION-R1")):
-        assert RUN not in b.docs[(dt, name)]["tags"]
+    # The round's AI Session carries the run tag from the harness (the trusted evidence). The tag
+    # step must leave it exactly as it was, and never add a tag to the lifecycle row.
+    assert b.docs[("AI Session", "AI-SESSION-R1")]["tags"] == {RUN, SYN}
+    assert RUN not in b.docs[("AI Action Log", "AI-ACTION-R1")]["tags"]
 
 
 def test_tag_apply_refuses_a_protected_action_before_any_write(
@@ -729,12 +754,14 @@ def test_tag_apply_refuses_a_protected_action_before_any_write(
 ) -> None:
     b = _protected_backend()
     calls = [{"scenario": "AH-01", "call_key": CALL_KEY}]
-    plan = rr.tag_plan(b, run=RUN, calls=calls)
+    plan = rr.tag_plan(b, run=RUN, site=SITE, calls=calls)
     action = {"doctype": "AI Session", "name": "AI-SESSION-R1", "op": "tag"}
     forged = {**plan, "actions": [action]}
     monkeypatch.setattr(rr, "tag_plan", lambda *_a, **_k: forged)
     with pytest.raises(RoundResetRefused) as err:
-        rr.tag_apply(b, run=RUN, calls=calls, confirm_hash=plan["plan_hash"], operator="ops")
+        rr.tag_apply(
+            b, run=RUN, site=SITE, calls=calls, confirm_hash=plan["plan_hash"], operator="ops"
+        )
     assert err.value.code == "protected_no_write"
     assert b.writes() == []
 
@@ -765,3 +792,259 @@ def test_frappe_delete_refuses_a_protected_doctype(doctype: str) -> None:
     with pytest.raises(RoundResetRefused) as err:
         _frappe_without_bench().delete(doctype, "X-1", permanently=False)
     assert err.value.code == "protected_no_write"
+
+
+# --- S3-6 review fixes (Sol, PR #99): Contact, linked Events, round binding, demo site, marker ---
+
+CALL_KEY_OTHER = "acc-call-" + "1" * 26
+
+
+def test_contact_is_never_hard_deleted() -> None:
+    # A Contact's on_trash hook writes protected rows (profile.py), so it is not deletable at all.
+    assert "Contact" not in rr.HARD_DELETABLE
+    b = standard_backend()
+    pairs = rr.baseline_pairs(baseline_snapshot())
+    plan, _ = rr.build_plan(
+        b, run=RUN, hard=True, baseline_set=pairs, marker=FRESH_MARKER, site=SITE, now=NOW
+    )
+    assert "delete" not in {a["op"] for a in plan["actions"] if a["doctype"] == "Contact"}
+    result = apply_hard(b, plan["plan_hash"])
+    assert result["result"]["status"] == "PASS"
+    assert ("Contact", "CON-R1") in b.docs
+    assert not [w for w in b.writes() if w[0] == "delete" and w[1] == "Contact"]
+
+
+def test_execute_refuses_a_forged_contact_delete() -> None:
+    b = standard_backend()
+    result = rr._execute(b, [{"doctype": "Contact", "name": "CON-R1", "op": "delete"}])
+    assert result["errors"] == [
+        {"doctype": "Contact", "op": "delete", "error_class": "delete_refused"}
+    ]
+    assert b.writes() == []
+    assert ("Contact", "CON-R1") in b.docs
+
+
+@pytest.mark.parametrize(
+    ("event_tags", "event_status"),
+    [((), "Open"), ((rr.BASELINE_TAG,), "Open"), ((RUN,), "Open")],
+    ids=["untagged", "baseline", "no-provenance"],
+)
+def test_appointment_refused_when_linked_event_is_out_of_scope(
+    event_tags: tuple[str, ...], event_status: str
+) -> None:
+    b = standard_backend()
+    b.add("Event", "EVT-OUT", status=event_status, tags=event_tags)
+    b.events["APMT-R1"] = "EVT-OUT"
+    plan, _ = plan_default(b)
+    assert {
+        "doctype": "Appointment",
+        "name": "APMT-R1",
+        "reason": "linked_event_out_of_scope",
+    } in plan["skipped"]
+    assert not [a for a in plan["actions"] if a["name"] in ("APMT-R1", "EVT-OUT")]
+    result = apply_default(b, plan["plan_hash"])
+    assert result["result"]["status"] == "PASS"
+    assert b.docs[("Appointment", "APMT-R1")]["status"] == "Open"
+    assert b.docs[("Event", "EVT-OUT")]["status"] == event_status
+    assert not [w for w in b.writes() if w[2] in ("APMT-R1", "EVT-OUT")]
+
+
+def test_hard_appointment_refused_when_linked_event_is_out_of_scope() -> None:
+    b = standard_backend()
+    b.add("Event", "EVT-OUT", status="Open")
+    b.events["APMT-R1"] = "EVT-OUT"
+    pairs = rr.baseline_pairs(baseline_snapshot())
+    plan, _ = rr.build_plan(
+        b, run=RUN, hard=True, baseline_set=pairs, marker=FRESH_MARKER, site=SITE, now=NOW
+    )
+    assert {
+        "doctype": "Appointment",
+        "name": "APMT-R1",
+        "reason": "linked_event_out_of_scope",
+    } in plan["skipped"]
+    assert ("Appointment", "APMT-R1") not in {(a["doctype"], a["name"]) for a in plan["actions"]}
+    apply_hard(b, plan["plan_hash"])
+    assert ("Appointment", "APMT-R1") in b.docs
+    assert ("Event", "EVT-OUT") in b.docs
+
+
+def test_appointment_and_its_in_scope_event_are_both_planned() -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    planned = {(a["doctype"], a["name"], a["op"]) for a in plan["actions"]}
+    assert ("Appointment", "APMT-R1", "neutralise") in planned
+    assert ("Appointment", "APMT-R1", "close_assignments") in planned
+    assert ("Event", "EVT-R1", "neutralise") in planned
+    apply_default(b, plan["plan_hash"])
+    assert b.docs[("Event", "EVT-R1")]["status"] == "Cancelled"
+
+
+def test_linked_event_is_revalidated_at_apply() -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    b.docs[("Event", "EVT-R1")]["tags"].discard(RUN)  # out of scope after the dry run
+    with pytest.raises(RoundResetRefused) as exc:
+        apply_default(b, plan["plan_hash"])
+    assert exc.value.code == "hash_mismatch"
+    assert b.writes() == []
+
+
+def test_call_key_from_another_round_is_not_attributed() -> None:
+    b = standard_backend()
+    b.add("AI Session", "AI-SESSION-R2", tags=(OTHER_RUN, SYN))
+    b.sessions.append(("AI-SESSION-R2", CALL_KEY_OTHER))
+    b.add("Appointment", "APMT-R2", status="Open", tags=(SYN,))
+    b.operations.append(("AOP-R2", "AI-SESSION-R2", "Appointment", "APMT-R2"))
+    calls = [{"scenario": "AH-03", "call_key": CALL_KEY_OTHER}]
+    plan = rr.tag_plan(b, run=RUN, site=SITE, calls=calls)
+    assert plan["actions"] == []
+    assert plan["evidence"] == []
+    assert {"index": 0, "reason": "call_not_in_round"} in plan["skipped"]
+    result = rr.tag_apply(
+        b, run=RUN, site=SITE, calls=calls, confirm_hash=plan["plan_hash"], operator="ops"
+    )
+    assert result["applied"] == 0
+    assert b.writes() == []
+
+
+def test_other_rounds_contact_is_not_tagged_even_on_the_run_day() -> None:
+    b = standard_backend()
+    b.add("Contact", "CON-R2", creation=ROUND_DAY_CREATED, tags=(OTHER_RUN, SYN))
+    b.verified["AI-SESSION-R1"] = "CON-R2"  # the round's session, a Contact from another round
+    plan = rr.tag_plan(b, run=RUN, site=SITE, calls=[{"scenario": "AH-02", "call_key": CALL_KEY}])
+    assert ("Contact", "CON-R2") not in {(a["doctype"], a["name"]) for a in plan["actions"]}
+    assert {"doctype": "Contact", "name": "CON-R2", "reason": "other_round_tag"} in plan["skipped"]
+
+
+def test_unmarked_record_is_not_tagged() -> None:
+    b = standard_backend()
+    b.add("Appointment", "APMT-PLAIN", status="Open")
+    b.operations.append(("AOP-PLAIN", "AI-SESSION-R1", "Appointment", "APMT-PLAIN"))
+    plan = rr.tag_plan(b, run=RUN, site=SITE, calls=[{"scenario": "AH-01", "call_key": CALL_KEY}])
+    assert {"doctype": "Appointment", "name": "APMT-PLAIN", "reason": "not_synthetic"} in plan[
+        "skipped"
+    ]
+    assert not [a for a in plan["actions"] if a["name"] == "APMT-PLAIN"]
+
+
+def test_baseline_record_is_not_tagged_by_attribution() -> None:
+    b = standard_backend()
+    b.operations.append(("AOP-BASE", "AI-SESSION-R1", "Appointment", "APMT-BASE"))
+    plan = rr.tag_plan(b, run=RUN, site=SITE, calls=[{"scenario": "AH-01", "call_key": CALL_KEY}])
+    assert {"doctype": "Appointment", "name": "APMT-BASE", "reason": "baseline_row"} in plan[
+        "skipped"
+    ]
+    assert not [a for a in plan["actions"] if a["name"] == "APMT-BASE"]
+
+
+def test_reset_skips_a_round_row_without_synthetic_provenance() -> None:
+    b = standard_backend()
+    b.add("HD Ticket", "TKT-PLAIN", status="Open", tags=(RUN,))
+    plan, _ = plan_default(b)
+    assert {"doctype": "HD Ticket", "name": "TKT-PLAIN", "reason": "not_synthetic"} in plan[
+        "skipped"
+    ]
+    apply_default(b, plan["plan_hash"])
+    assert b.docs[("HD Ticket", "TKT-PLAIN")]["status"] == "Open"
+
+
+@pytest.mark.parametrize(
+    "conf",
+    [
+        {rr.DEMO_RESET_SITES_KEY: [SITE]},
+        {rr.DEMO_MARKER_KEY: "prod", rr.DEMO_RESET_SITES_KEY: [SITE]},
+        {rr.DEMO_MARKER_KEY: rr.DEMO_MARKER_VALUE},
+        {
+            rr.DEMO_MARKER_KEY: rr.DEMO_MARKER_VALUE,
+            rr.DEMO_RESET_SITES_KEY: ["other-site.test"],
+        },
+        {rr.DEMO_MARKER_KEY: rr.DEMO_MARKER_VALUE, rr.DEMO_RESET_SITES_KEY: SITE},
+    ],
+    ids=["no-marker", "wrong-marker", "no-allowlist", "not-listed", "allowlist-not-a-list"],
+)
+def test_every_entry_point_refuses_a_site_that_is_not_the_allowlisted_demo(
+    conf: dict[str, Any],
+) -> None:
+    b = standard_backend()
+    b.conf = conf
+    calls = [{"scenario": "AH-01", "call_key": CALL_KEY}]
+    with pytest.raises(RoundResetRefused) as exc:
+        plan_default(b)
+    code = exc.value.code
+    assert code in {"demo_marker", "demo_site_not_allowed"}
+    with pytest.raises(RoundResetRefused) as exc:
+        rr.tag_plan(b, run=RUN, site=SITE, calls=calls)
+    assert exc.value.code == code
+    with pytest.raises(RoundResetRefused) as exc:
+        apply_default(b, "0" * 64)
+    assert exc.value.code == code
+    with pytest.raises(RoundResetRefused) as exc:
+        rr.tag_apply(b, run=RUN, site=SITE, calls=calls, confirm_hash="0" * 64, operator="ops")
+    assert exc.value.code == code
+    assert b.writes() == []
+    assert b.commits == 0
+
+
+def test_engine_refuses_a_backend_connected_to_another_site() -> None:
+    b = standard_backend()
+    b.site = "other-site.test"
+    b.conf[rr.DEMO_RESET_SITES_KEY] = [SITE, "other-site.test"]
+    with pytest.raises(RoundResetRefused) as exc:
+        plan_default(b)
+    assert exc.value.code == "site_mismatch"
+    assert b.writes() == []
+
+
+def test_site_name_must_be_a_plain_name() -> None:
+    b = standard_backend()
+    with pytest.raises(RoundResetRefused) as exc:
+        rr.build_plan(
+            b, run=RUN, hard=False, baseline_set=set(), marker=None, site="demo site; x", now=NOW
+        )
+    assert exc.value.code == "site_name"
+    assert b.writes() == []
+
+
+def test_inner_entry_point_validates_the_site_before_opening_it(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = rr.main(["inner", "plan", "--site", "bad site", "--run", RUN])
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert code == rr.EXIT_FAIL
+    assert out == {"code": "site_name", "ok": False}
+
+
+def test_confirmation_hash_is_bound_to_the_site() -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    assert plan["plan_hash"] == rr.plan_hash(RUN, SITE, "default", plan["actions"])
+    other = rr.plan_hash(RUN, "other-site.test", "default", plan["actions"])
+    assert plan["plan_hash"] != other
+    with pytest.raises(RoundResetRefused) as exc:
+        apply_default(b, other)
+    assert exc.value.code == "hash_mismatch"
+    assert b.writes() == []
+
+
+@pytest.mark.parametrize(
+    ("marker", "code"),
+    [
+        (None, "marker_missing"),
+        ({"site": SITE, "taken_at": "2026-12-17T00:00:00Z"}, "marker_stale"),
+        ({"site": "other-site.test", "taken_at": "2026-12-18T10:00:00Z"}, "marker_site"),
+    ],
+)
+def test_both_apply_modes_need_a_fresh_site_marker(marker: Any, code: str) -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    with pytest.raises(RoundResetRefused) as exc:
+        apply_default(b, plan["plan_hash"], marker=marker)
+    assert exc.value.code == code
+    hard_plan, _ = rr.build_plan(
+        b, run=RUN, hard=True, baseline_set=set(), marker=FRESH_MARKER, site=SITE, now=NOW
+    )
+    with pytest.raises(RoundResetRefused) as exc:
+        apply_hard(b, hard_plan["plan_hash"], marker=marker)
+    assert exc.value.code == code
+    assert b.writes() == []
+    assert b.commits == 0

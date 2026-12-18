@@ -601,10 +601,20 @@ python scripts/acceptance/acc_round_reset.py compare --baseline P07.json --post 
   transcripts or any other RETAINED doctype, and never sets an `ai_*` field.
 
 **Hard delete needs owner OK.** `--hard-delete --backup-marker FILE` deletes run-tagged rows of
-Appointment, Event, HD Ticket, AI Call Transcript, FCRM Note and Contact, in that order. It
-refuses without a marker `{site, taken_at}` that is for this site and no more than 6 hours old. It
-refuses a row that carries the baseline tag or is in the baseline, and a Contact created before the
-run date. A transcript is deleted with `delete_permanently` and its Version rows; no Deleted
+Appointment, Event, HD Ticket, AI Call Transcript and FCRM Note, in that order. A Contact is never
+deleted (its on_trash hook writes protected audit rows): it is only tagged superseded or left alone.
+Every apply, default or hard, refuses without a marker `{site, taken_at}` that is for this site and
+no more than 6 hours old. The engine also refuses unless the backend is the site named on the
+command line and that site is the allowlisted demo site (`ai_call_center_site_marker = "demo"` and
+the site name in `ai_call_center_reset_allowed_sites`); the confirmation hash binds that site. An
+Appointment action is refused when its linked Event is not in this run's scope (run-tagged, carries
+synthetic provenance, not baseline). It refuses a row that carries the baseline tag or is in the
+baseline, and a Contact created before the run date.
+
+Attribution (`tag`) needs trusted call-to-round evidence: the call's AI Session, or one of its
+`call.lifecycle` rows, must be tagged with this run. A row must carry synthetic provenance (the
+`synthetic` tag, or the `azure-haven-synthetic` marker) before it is tagged or reset, and a row
+already tagged with another round's run id is never tagged. A transcript is deleted with `delete_permanently` and its Version rows; no Deleted
 Document copy is left. Every other row keeps Frappe's Deleted Document restore trail. This tool does not
 grant that approval.
 

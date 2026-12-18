@@ -23,9 +23,12 @@ Subcommands (host side; each runs one fixed inner step inside the backend contai
   compare  --baseline P07.json --post post-reset.json --run R
            Host-only, reads files. Writes nothing.
 
-HARD DELETE NEEDS OWNER OK. ``--hard-delete`` deletes run-tagged rows of HARD_DELETABLE, needs a
-fresh backup marker and is refused for rows that carry the baseline tag, that are in the
-baseline, or that are Contacts created before the run date. Deletes are normal Frappe deletes
+HARD DELETE NEEDS OWNER OK. ``--hard-delete`` deletes run-tagged rows of HARD_DELETABLE (never a
+Contact: its on_trash hook writes protected rows), needs a fresh backup marker, and is refused for
+rows that carry the baseline tag, that are in the baseline, or that are Contacts created before the
+run date. Every apply, default or hard, needs a fresh marker for the site. The engine refuses
+unless the site is the allowlisted demo site, and it refuses an Appointment action whose linked
+Event is out of this run's scope. Deletes are normal Frappe deletes
 (never ``force``): a row that Frappe refuses because it is still linked is reported as blocked and
 left in place. A round that has any run-tagged CRM Lead is refused (owner ruling O2: no Leads).
 This tool does not grant that approval.
@@ -74,6 +77,14 @@ _TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,139}$")
 
 SUPERSEDED_TAG = "ah-protocol-superseded"
 BASELINE_TAG = "azure-haven-synthetic"
+# Record-level synthetic provenance: a row is tagged or reset only if it carries one of these (the
+# data loader writes BASELINE_TAG; round records carry SYNTHETIC_TAG).
+SYNTHETIC_TAG = "synthetic"
+SYNTHETIC_MARKERS = frozenset({SYNTHETIC_TAG, BASELINE_TAG})
+# The demo-site allowlist, checked inside the backend (mirrors seeding.assert_demo_site).
+DEMO_MARKER_KEY = "ai_call_center_site_marker"
+DEMO_MARKER_VALUE = "demo"
+DEMO_RESET_SITES_KEY = "ai_call_center_reset_allowed_sites"
 # doctype -> (state field, neutral value). Rows already in the neutral state are skipped.
 NEUTRAL: dict[str, tuple[str, str]] = {
     "Appointment": ("status", "Closed"),
@@ -103,8 +114,8 @@ HARD_DELETABLE = (
     "HD Ticket",
     "AI Call Transcript",
     "FCRM Note",
-    "Contact",
-)  # delete order, dependants first
+)  # delete order, dependants first. Contact is not here: its on_trash hook writes protected rows
+# (profile.py), so a Contact is only tagged superseded or left alone, in every mode.
 NEVER_DELETE = (
     "AI Operation Event",
     "AI Operation",
@@ -175,6 +186,8 @@ class Backend(Protocol):
     """Everything the engine reads or writes. The Frappe backend and the test fake implement it."""
 
     def user(self) -> str: ...
+    def site_name(self) -> str: ...
+    def site_config(self) -> Mapping[str, Any]: ...
     def has_table(self, doctype: str) -> bool: ...
     def rows(self, doctype: str, field: str | None) -> list[tuple[str, str | None, str]]: ...
     def tag_map(self, doctype: str) -> dict[str, set[str]]: ...
@@ -262,13 +275,38 @@ def validate_calls(calls: object) -> list[dict[str, str]]:
     return out
 
 
-def plan_hash(run: str, mode: str, actions: Sequence[Mapping[str, str]]) -> str:
+def require_demo_site(backend: Backend, site: str) -> None:
+    """Refuse before any planning or write unless the backend IS this site and the site config
+    marks it as the allowlisted demo site. Runs inside the backend, not only on the host."""
+    if not isinstance(site, str) or not _TARGET_RE.fullmatch(site):
+        raise RoundResetRefused("site_name")
+    if backend.site_name() != site:
+        raise RoundResetRefused("site_mismatch")
+    conf = backend.site_config()
+    if conf.get(DEMO_MARKER_KEY) != DEMO_MARKER_VALUE:
+        raise RoundResetRefused("demo_marker")
+    allowed = conf.get(DEMO_RESET_SITES_KEY)
+    if not isinstance(allowed, list) or site not in allowed:
+        raise RoundResetRefused("demo_site_not_allowed")
+
+
+def plan_hash(run: str, site: str, mode: str, actions: Sequence[Mapping[str, str]]) -> str:
+    """Binds the confirmation to the validated site as well as the run, mode and actions."""
     body = json.dumps(
-        {"run": run, "mode": mode, "actions": list(actions)},
+        {"run": run, "site": site, "mode": mode, "actions": list(actions)},
         sort_keys=True,
         separators=(",", ":"),
     )
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def has_synthetic_provenance(tags: Iterable[str]) -> bool:
+    return bool(SYNTHETIC_MARKERS & set(tags))
+
+
+def other_round_tagged(tags: Iterable[str], run: str) -> bool:
+    """True when the row carries the run tag of a different round."""
+    return any(RUN_RE.fullmatch(tag) and tag != run for tag in tags)
 
 
 def snapshot_problem(snap: object) -> str | None:
@@ -348,9 +386,9 @@ def _row_ops(
     backend: Backend, dt: str, name: str, row: Mapping[str, Any], *, hard: bool, day: str
 ) -> tuple[list[str], str | None]:
     """The operations for one tagged row, or a skip reason."""
+    if dt == "Contact" and str(row["creation"])[:10] < day:
+        return [], "created_before_run"
     if hard and dt in HARD_DELETABLE:
-        if dt == "Contact" and str(row["creation"])[:10] < day:
-            return [], "created_before_run"
         return ["delete"], None
     ops: list[str] = []
     if dt in NEUTRAL:
@@ -361,6 +399,31 @@ def _row_ops(
     if SUPERSEDED_TAG not in row["tags"]:
         ops.append("tag_superseded")
     return ops, None
+
+
+def _linked_event_problem(
+    backend: Backend,
+    appointment: str,
+    state: Mapping[tuple[str, str], Mapping[str, Any]],
+    run: str,
+    baseline_set: set[tuple[str, str]],
+) -> str | None:
+    """None when the Appointment's linked Event is in this run's scope; otherwise the refusal.
+    The Event must be run-tagged, carry synthetic provenance, and be neither baseline nor
+    baseline-named. Its own row then goes into the plan (and is revalidated on apply)."""
+    event = backend.appointment_event(appointment)
+    if not event:
+        return None
+    row = state.get(("Event", event))
+    if (
+        row is None
+        or run not in row["tags"]
+        or BASELINE_TAG in row["tags"]
+        or ("Event", event) in baseline_set
+        or not has_synthetic_provenance(row["tags"])
+    ):
+        return "linked_event_out_of_scope"
+    return None
 
 
 def build_plan(
@@ -374,6 +437,7 @@ def build_plan(
     now: datetime,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Dry run: returns (plan, pre-snapshot). Reads only; the write methods are never called."""
+    require_demo_site(backend, site)
     run = validate_run(run)
     if hard:
         problem = check_marker(marker, site, now)
@@ -415,7 +479,14 @@ def build_plan(
         if BASELINE_TAG in row["tags"] or (dt, name) in baseline_set:
             skipped.append({"doctype": dt, "name": name, "reason": "baseline_row"})
             continue
+        if not has_synthetic_provenance(row["tags"]):
+            skipped.append({"doctype": dt, "name": name, "reason": "not_synthetic"})
+            continue
         ops, reason = _row_ops(backend, dt, name, row, hard=hard, day=run_day(run))
+        if reason is None and dt == "Appointment" and any(op != "tag_superseded" for op in ops):
+            # Closing or deleting an Appointment fires ERPNext hooks on its linked Event. The Event
+            # is planned through its own run-tagged row, so it is in this plan too.
+            reason = _linked_event_problem(backend, name, state, run, baseline_set)
         if reason is not None:
             skipped.append({"doctype": dt, "name": name, "reason": reason})
             continue
@@ -432,7 +503,7 @@ def build_plan(
         "actions": actions,
         "skipped": skipped,
         "absent": absent,
-        "plan_hash": plan_hash(run, mode, actions),
+        "plan_hash": plan_hash(run, site, mode, actions),
     }
     return plan, pre
 
@@ -497,12 +568,17 @@ def apply_reset(
     confirm_hash: str,
     operator: str,
 ) -> dict[str, Any]:
-    """Confirmed run: recompute the plan, refuse a mismatch, apply, commit, post-snapshot."""
+    """Confirmed run: recompute the plan, refuse a mismatch, apply, commit, post-snapshot.
+    Both modes need a fresh backup marker for this site, checked here before any write."""
+    require_demo_site(backend, site)
     run = validate_run(run)
     if not isinstance(operator, str) or not _NAME_RE.fullmatch(operator):
         raise RoundResetRefused("operator")
     if backend.user() != PRINCIPAL:
         raise RoundResetRefused("principal")
+    problem = check_marker(marker, site, now)
+    if problem is not None:
+        raise RoundResetRefused(problem)
     plan, _pre = build_plan(
         backend,
         run=run,
@@ -531,10 +607,14 @@ def apply_reset(
     return {"result": result, "post": post}
 
 
-def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) -> dict[str, Any]:
+def tag_plan(
+    backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]], site: str
+) -> dict[str, Any]:
     """Attribution: which records a call's session touched. Reads only."""
+    require_demo_site(backend, site)
     run = validate_run(run)
     day = run_day(run)
+    round_tagged = set(backend.tag_links_for_run(run))
     found: list[tuple[str, str]] = []
     evidence: set[tuple[str, str]] = set()
     skipped: list[dict[str, Any]] = []
@@ -545,6 +625,16 @@ def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) 
             skipped.append({"index": index, "reason": "session_not_unique", "matches": matches})
             continue
         session = sessions[0]
+        lifecycle = backend.lifecycle_rows(call["call_key"])
+        # Trusted call-to-round evidence: this round's own records name the call, i.e. the AI
+        # Session or one of the call's lifecycle rows is tagged with this run. A call key from
+        # another round, or one with no round record, is never attributed.
+        in_round = ("AI Session", session) in round_tagged or any(
+            ("AI Action Log", name) in round_tagged for name in lifecycle
+        )
+        if not in_round:
+            skipped.append({"index": index, "reason": "call_not_in_round"})
+            continue
         # Protected rows of the call are identified by their key and named as evidence only.
         evidence.add(("AI Session", session))
         contact = backend.session_contact(session)  # the verified caller, if any
@@ -563,7 +653,7 @@ def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) 
         for dt, name in backend.call_logs_for_session(session):
             if dt in CALL_LOG_DOCTYPES:
                 evidence.add((dt, name))
-        for name in backend.lifecycle_rows(call["call_key"]):
+        for name in lifecycle:
             evidence.add(("AI Action Log", name))
     actions: list[dict[str, str]] = []
     tag_cache: dict[str, dict[str, set[str]]] = {}
@@ -580,7 +670,19 @@ def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) 
             continue
         if dt not in tag_cache:
             tag_cache[dt] = backend.tag_map(dt)
-        if run in tag_cache[dt].get(name, set()):
+        tags = tag_cache[dt].get(name, set())
+        if run in tags:
+            continue
+        # Record-level checks before any tag: never a baseline row, always synthetic provenance,
+        # and never a row that already belongs to another round.
+        if BASELINE_TAG in tags:
+            skipped.append({"doctype": dt, "name": name, "reason": "baseline_row"})
+            continue
+        if not has_synthetic_provenance(tags):
+            skipped.append({"doctype": dt, "name": name, "reason": "not_synthetic"})
+            continue
+        if other_round_tagged(tags, run):
+            skipped.append({"doctype": dt, "name": name, "reason": "other_round_tag"})
             continue
         actions.append({"doctype": dt, "name": name, "op": "tag"})
     return {
@@ -590,7 +692,7 @@ def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) 
         "actions": actions,
         "skipped": skipped,
         "evidence": [{"doctype": dt, "name": name} for dt, name in sorted(evidence)],
-        "plan_hash": plan_hash(run, "tag", actions),
+        "plan_hash": plan_hash(run, site, "tag", actions),
     }
 
 
@@ -601,13 +703,15 @@ def tag_apply(
     calls: Sequence[Mapping[str, str]],
     confirm_hash: str,
     operator: str,
+    site: str,
 ) -> dict[str, Any]:
+    require_demo_site(backend, site)
     run = validate_run(run)
     if not isinstance(operator, str) or not _NAME_RE.fullmatch(operator):
         raise RoundResetRefused("operator")
     if backend.user() != PRINCIPAL:
         raise RoundResetRefused("principal")
-    plan = tag_plan(backend, run=run, calls=calls)
+    plan = tag_plan(backend, run=run, calls=calls, site=site)
     if plan["plan_hash"] != confirm_hash:
         raise RoundResetRefused("hash_mismatch")
     if any(action["doctype"] in PROTECTED_NO_WRITE for action in plan["actions"]):
@@ -728,6 +832,12 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
 
     def user(self) -> str:
         return str(self._f.session.user)
+
+    def site_name(self) -> str:
+        return str(self._f.local.site)
+
+    def site_config(self) -> Mapping[str, Any]:
+        return dict(self._f.local.conf or {})
 
     def has_table(self, doctype: str) -> bool:
         return bool(self._f.db.has_table(doctype))
@@ -988,7 +1098,10 @@ def _inner_call(  # pragma: no cover - needs docker and the Hub
         json.dumps(list(calls or [])),
     ]
     if hard:
-        argv += ["--hard-delete", "--marker-json", json.dumps(dict(marker or {}))]
+        argv += ["--hard-delete"]
+    if marker is not None:
+        # Both apply modes need the marker; the inner engine checks it, not only the host.
+        argv += ["--marker-json", json.dumps(dict(marker))]
     if confirm:
         argv += ["--confirm-plan", confirm, "--operator", operator]
     if len(" ".join(argv)) > MAX_ARG_CHARS:
@@ -1046,7 +1159,8 @@ def cmd_plan(args: argparse.Namespace) -> int:  # pragma: no cover - host transp
 def cmd_apply(args: argparse.Namespace) -> int:  # pragma: no cover - host transport
     now = datetime.now(UTC)
     baseline = load_snapshot(args.baseline)
-    marker = _read_marker(args.backup_marker, args.site, now) if args.hard_delete else None
+    # Default and hard apply both need a fresh marker (the inner engine refuses without one).
+    marker = _read_marker(args.backup_marker, args.site, now)
     res = _inner_call(
         args.site,
         "apply",
@@ -1126,7 +1240,10 @@ def _parser() -> argparse.ArgumentParser:
             help="DELETE run-tagged rows. NEEDS OWNER OK; this flag does not grant it. "
             "Also needs a fresh --backup-marker.",
         )
-        p.add_argument("--backup-marker", help="JSON {site, taken_at} from a backup, <= 6 h old")
+        p.add_argument(
+            "--backup-marker",
+            help="JSON {site, taken_at} from a backup, <= 6 h old; apply needs it in both modes",
+        )
 
     plan = sub.add_parser("plan", help="dry run: snapshot and plan, writes nothing to the site")
     plan.add_argument("--run", required=True)
@@ -1177,9 +1294,13 @@ def _inner_main(argv: Sequence[str]) -> int:  # pragma: no cover - runs inside t
     args = ap.parse_args(list(argv))
     backend = None
     try:
+        if not _TARGET_RE.fullmatch(args.site):
+            raise RoundResetRefused("site_name")
         now = datetime.now(UTC)
         marker = json.loads(args.marker_json) if args.marker_json else None
         pairs = pairs_from_json(args.baseline_pairs_json)
+        # Opens only the site named here; the demo marker and allowlist are checked in the engine
+        # (require_demo_site) before any planning or write, and the confirmation binds this site.
         backend = FrappeBackend(args.site, read_only=args.op in ("plan", "tag-plan"))
         if args.op == "plan":
             plan, pre = build_plan(
@@ -1206,7 +1327,7 @@ def _inner_main(argv: Sequence[str]) -> int:  # pragma: no cover - runs inside t
             )
         elif args.op == "tag-plan":
             calls = validate_calls(json.loads(args.calls_json))
-            payload = {"plan": tag_plan(backend, run=args.run, calls=calls)}
+            payload = {"plan": tag_plan(backend, run=args.run, calls=calls, site=args.site)}
         else:
             calls = validate_calls(json.loads(args.calls_json))
             payload = {
@@ -1216,6 +1337,7 @@ def _inner_main(argv: Sequence[str]) -> int:  # pragma: no cover - runs inside t
                     calls=calls,
                     confirm_hash=args.confirm_plan,
                     operator=args.operator,
+                    site=args.site,
                 )
             }
         print(json.dumps({"ok": True, "result": payload}, sort_keys=True))

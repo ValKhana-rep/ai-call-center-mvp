@@ -876,3 +876,4 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 ## Unreleased: feat(acceptance): tagged round reset (S3-6)
 
 - S3-6 tagged round reset: `scripts/acceptance/acc_round_reset.py` (dry run, confirmed apply, attribution by `tag`, compare with P-07). Default mode deletes nothing and writes no RETAINED doctype; hard delete is behind `--hard-delete` and a fresh backup marker and needs owner OK.
+- S3-6 review fixes (Sol, PR #99): a Contact is never hard-deleted (its on_trash hook writes protected rows); an Appointment action is refused when its linked Event is out of this run's scope, and the Event is planned and revalidated; attribution needs trusted call-to-round evidence and synthetic provenance on every record; the engine refuses unless the backend is the allowlisted demo site, and the confirmation hash binds the site; both apply modes need a fresh site-matched backup marker, checked in the inner engine.
