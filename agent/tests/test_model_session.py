@@ -80,6 +80,9 @@ def factory(rec: Recorder, *, session_options: dict[str, Any] | None = None) -> 
     def on_close(event: Any) -> None:
         return None
 
+    def usage_sink(usage: Any) -> None:
+        rec.usage.append(usage)
+
     return ModelSessionFactory(
         room=cast(rtc.Room, object()),
         guest_identity=GUEST,
@@ -88,7 +91,7 @@ def factory(rec: Recorder, *, session_options: dict[str, Any] | None = None) -> 
         session_options=session_options or {},
         attach_usage=attach,
         on_close=on_close,
-        usage_sink=rec.usage.append,
+        usage_sink=usage_sink,
     )
 
 
