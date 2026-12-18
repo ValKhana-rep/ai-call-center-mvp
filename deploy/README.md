@@ -46,6 +46,7 @@ Upstream frappe_docker v4.2.0 Compose files are combined at runtime with local o
 - Redis: [`overrides/compose.redis.yaml`](https://github.com/frappe/frappe_docker/blob/v4.2.0/overrides/compose.redis.yaml)
 - Digest pins for MariaDB and Redis: [`compose/compose.pins.yaml`](compose/compose.pins.yaml). `redis-cache` runs `redis:8.6.8-alpine`, not Redis 7, because Helpdesk's knowledge-base search builds its index with `FT.CREATE` (RediSearch) on `redis_cache`; Redis 8 bundles that module, and upstream frappe_docker v4.2.0 uses Redis 8 too. `redis-queue` stays on `redis:7.4.12-alpine`: its volume holds queued jobs, and the search index does not need it. Redis 8 is tri-licensed (RSALv2, SSPLv1 or AGPLv3). Without RediSearch, Helpdesk's scheduled job `helpdesk.search.build_index_if_not_exists` fails on every tick and article search returns nothing. Moving `redis-cache` between these two images (`up -d --no-deps --force-recreate redis-cache`) starts it with an empty cache in both directions: the 7.4 image declares an anonymous `/data` volume, the 8.6.8 image does not, and Compose does not carry the data across. Unexpired sign-ins continue, because Frappe reloads sessions from MariaDB. Afterwards restart `backend`, `queue-short`, `queue-long` and `scheduler` (Frappe's in-process cache does not recover when Redis is replaced), then `frontend`, and rebuild the article index with `bench --site <site> execute helpdesk.search.build_index_if_not_exists`. Verify with `redis-cli FT._LIST` (one entry ending in `helpdesk_idx`). Rollback is the previous pin with the same recreate.
 - Loopback-only HTTP publish (`127.0.0.1:8080`, replacing upstream `overrides/compose.noproxy.yaml` which binds `0.0.0.0`): [`compose/compose.noproxy-local.yaml`](compose/compose.noproxy-local.yaml)
+- Flow daemon service and its shared socket volume (section 14): [`compose/compose.flow-server.yaml`](compose/compose.flow-server.yaml), layered after `compose.pins.yaml`
 
 ### Environment file contract (shared by Compose and `create-site.sh`)
 
@@ -198,6 +199,8 @@ What the recreate step does, in order (all with `--no-deps`):
 5. `/login` and `/api/method/ping` must both return 200 through the frontend, within at most six attempts (about 60 s). Otherwise the script exits non-zero and prints the rollback procedure.
 6. After migrate, every app-image service (the seven above) must run the image ID its configured image reference resolves to. A stale image fails the run.
 
+**Flow (only when `dc.sh` renders the `flow-server` service; section 14).** The refresh reads the Flow state in its preflight and refuses while any Flow run is Paused. With the layer present it switches the Flow pilot off, waits for Running runs to finish (it never aborts one), stops every local daemon, writes `flow_server_manager` = `supervisor` and `flow_server_url` = `http://backend:8000` only where they differ, recreates the app services (they must mount `<project>_flow-runtime`), runs the callback migration (dry run, then apply), starts `flow-server` before `bench migrate`, runs the Flow checks, and restores the pilot switch only after the final health gate. Without the layer it leaves Flow ownership unchanged and skips these steps; a layer-less `dc.sh` with `flow_server_manager` = `supervisor` is refused. The Flow step needs `flow_cutover.sh` next to `postcheck.py` and refuses without it. When the layer is in use, the rollback text starts with the Flow steps. The scheduler watchdog (`ai_call_center.flow_watchdog`, every 5 minutes) only raises an Error Log row when the daemon does not answer; it never starts it.
+
 The rollback copy `snapshots/pre-refresh-<ts>/compose.acc-demo.yaml.before` is saved before the overlay changes and names the previously live app source, even when the overlay was repointed by hand earlier.
 
 Environment (all optional):
@@ -222,8 +225,11 @@ cp -p fixtures.py "fixtures.py.bak-$TS"
 cp /path/to/checkout/deploy/refresh.sh refresh.sh && chmod 755 refresh.sh
 cp /path/to/checkout/deploy/refresh/postcheck.py /path/to/checkout/deploy/refresh/fixtures.py .
 cp /path/to/checkout/deploy/lib/realtime_conf.py .
-bash -n refresh.sh
+cp /path/to/checkout/deploy/lib/flow_cutover.sh .
+bash -n refresh.sh && bash -n flow_cutover.sh
 ```
+
+Before the first refresh after the Flow cutover change, copy `deploy/lib/flow_cutover.sh` into the Hub refresh directory (`cp <checkout dir>/deploy/lib/flow_cutover.sh <hub refresh dir>/`); the refresh refuses at preflight without it.
 
 Re-running a refresh whose services already run the target release on their intended images skips the configurator and app-service recreate, still restarts `frontend` and runs its health check. A re-run after a partial failure past step d warns that the live backend already mounts the target: its new `.before` snapshot names the target, so use the snapshot from the run that first changed the overlay. Tests for the script are `tests/test_deploy_refresh.py` (static checks, and behavioural checks with stubbed docker, compose, curl and python; no Docker needed).
 
@@ -415,3 +421,77 @@ The Demo Wren sidecar ([`wren-sidecar/`](wren-sidecar/README.md), started by [`c
 - **Ingress.** Add [`compose/nginx-wren-demo.location.conf`](compose/nginx-wren-demo.location.conf) to the Demo ingress server block by hand. It proxies only the exact POST path. If the ingress already defines a `resolver`, keep that one and drop the snippet's `resolver` line. Nothing in the repository applies it automatically.
 - **Usage (P-16).** `curl -s http://127.0.0.1:8787/usage` returns the day, spend, reserved amount, request count and locked flag. It returns names and counts only.
 - **Unlock.** If the ledger locks (`"locked": true`, `/healthz` returns 503), the file is unreadable or a write failed. Stop the service, inspect the state volume, remove `wren-spend.json` only after the owner agrees the day's spend, then start the service again. A locked ledger refuses every chat request until this is done.
+
+## 14. Flow daemon: the `flow-server` service
+
+The Flow daemon (`bench flow-server serve`) runs in its own Compose service, `flow-server`, from the same image as `backend`. Upstream's supervised mode is used (`flow_server_manager` = `supervisor`): the daemon is never started from another container, so a second daemon cannot appear. Docker's `restart: unless-stopped` plays the part of Supervisor's autorestart. The daemon calls back to `http://backend:8000`, which is the only callback host it accepts: upstream takes the allowlist from `flow_server_url`.
+
+**Why a separate service.** The daemon's only channel is a Unix socket at `<bench>/flow-server/flow.sock` (mode 0600, bearer secret per site). The `flow-runtime` named volume mounts at `/home/frappe/frappe-bench/flow-server` in `flow-server`, `backend`, `queue-short`, `queue-long` and `scheduler` only, so the workers and the scheduler can call the daemon. `frontend` (nginx), `websocket` and `configurator` do not mount it, and no port is published. The volume is named per project: `<project>_flow-runtime`.
+
+**Layering.** Every Compose call that runs the stack adds the override after the pins, with the stack's own project name:
+
+```
+docker compose -p <project> --env-file <env file> \
+  -f <frappe_docker>/compose.yaml -f <frappe_docker>/overrides/compose.mariadb.yaml -f <frappe_docker>/overrides/compose.redis.yaml \
+  -f deploy/compose/compose.pins.yaml -f deploy/compose/compose.flow-server.yaml \
+  -f deploy/compose/compose.noproxy-local.yaml <command>
+```
+
+`create-site.sh` takes the project from `COMPOSE_PROJECT` (default `frappe`, validated against `^[a-z0-9][a-z0-9_-]*$`). The Demo and Preview stacks run as `acc-demo` and `acc-preview` through their own wrappers (`dc.sh`), which live outside this repository. Their owner adds `-f <repo>/deploy/compose/compose.flow-server.yaml` after `compose.pins.yaml` and before the overlay. If that overlay sets the backend's image, it sets the same `image:` for `flow-server`. Check the result with `dc.sh config -q`.
+
+**Settings come from the cutover.** `deploy/flow-cutover.sh` and `refresh.sh` read `flow_server_manager` and `flow_server_url` first and write only the keys that differ: `supervisor` and `http://backend:8000`. `create-site.sh` does the same, and it refuses in two cases: a local daemon answers in the backend (run the cutover instead), or the backend does not mount `<project>_flow-runtime` (recreate the app services with the layer first). `flow-server` also writes `supervisor` itself when it starts.
+
+**Cutover (Preview, then Demo).** `deploy/flow-cutover.sh --dc <wrapper> --project <project> --site <site> [--apply] [--state-dir <dir>]` is a dry run unless `--apply` is given. It refuses unless the wrapper runs the project, the layer is rendered, the backend and `redis-queue` are running, the configurator exited 0, and no Flow run is Paused. It then runs, in order: pilot switch off; drain (waits while a run is Running, never aborts one; a timeout leaves the pilot off); stop every local daemon (before the manager changes, because `bench flow-server stop` refuses in supervisor mode); settings; recreate of the app services so they mount `flow-runtime`; callback migration; start of `flow-server`; checks; pilot restored. Any failure after the first change prints the rollback below and exits non-zero. It never runs `down`, never removes a volume, never edits a compose file and never kills a process. Outputs go to the state directory (`pre.txt`, the migration JSON, `post.txt`).
+
+Preview first (rehearsal, project `acc-preview`):
+
+1. Read the facts that the wrapper must reproduce: `docker inspect <preview backend container> --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}'`, and the same with `com.docker.compose.project.environment_file`.
+2. The owner creates `<preview dir>/dc.sh`, outside the repository: `exec docker compose -p acc-preview --env-file <environment file> -f <each recorded file> -f <repo>/deploy/compose/compose.flow-server.yaml "$@"`. Check `dc.sh config -q`, and that the environment file defines `CUSTOM_IMAGE` and `CUSTOM_TAG` for the image the backend runs.
+3. A new backup: `dc.sh exec -T backend bench --site <preview site> backup --with-files`. The private files include `private/flow`.
+4. One synthetic pilot session S0 with one finished turn, before the cutover.
+5. `bash deploy/flow-cutover.sh --dc <preview dir>/dc.sh --project acc-preview --site <preview site>` (dry run). S0 must be listed in `to_rewrite`.
+6. The same command with `--apply`.
+7. Verification:
+   - (a) After the cutover, `verify_sessions(["S0"])` reports `loaded` at `backend:8000` and `synced`. Then one more synthetic turn on S0 that uses a client tool, under the existing pilot authorization. Its Flow Run must end Success, which proves the callback reaches `backend`.
+   - (b) Event delivery, during that turn: `timeout 120 <preview dir>/dc.sh exec -T redis-queue redis-cli PSUBSCRIBE 'harness:<preview site>:*' | wc -l`. The count must be above 3 (the subscribe lines and at least one message). Only the count is printed.
+   - (c) Backend recreate: note flow-server's `State.StartedAt`, then `dc.sh up -d --no-deps --force-recreate backend` and `dc.sh up -d --no-deps --force-recreate --wait frontend`. `StartedAt` must be unchanged, the health `healthy`, and `dc.sh exec -T backend bench flow-server status` must say running.
+   - (d) Kill test: `dc.sh kill flow-server`. Docker restarts it, and it is healthy again within 90 s.
+   - (e) Cold start: `dc.sh stop flow-server`, then `dc.sh up -d --wait flow-server`. The configurator runs or is already complete, the service becomes healthy, and check 6 below reports `same`.
+
+Demo (project `acc-demo`, site `demo-clinic.localhost`), only after Preview passes:
+
+1. The owner adds the layer to `<demo dir>/dc.sh` as above, and checks `dc.sh config -q`.
+2. Either `refresh.sh <SHA>` (section 8, which runs the same steps), or, when no release change is due, `deploy/flow-cutover.sh --dc <demo dir>/dc.sh --project acc-demo --site demo-clinic.localhost`: a dry run first, then `--apply`.
+3. No model turn on Demo. Run checks (c) and (d) from Preview, and `verify_sessions` for every migrated session (the checks in the cutover run already do this).
+
+**Callback migration.** A session meta written before the cutover stores the loopback callback (`http://127.0.0.1:8000/...` or `localhost`). Once the allowlist is `backend:8000`, upstream refuses that session, and no supported API rewrites a stored callback. `ai_call_center.flow_cutover.migrate` (run by the cutover) changes exactly one key, `callback_url`, and only for the exact loopback URLs on port 8000 or the webserver port. It takes upstream's `flow_server` lock, refuses while the daemon answers, and is a dry run unless `apply` is `True`. Before any write it copies every affected meta byte for byte and writes a manifest (sha256 before and after) under `<site>/private/backups/flow-callback-migration-<UTC time>/`, with mode 0600 files. A second run returns `nothing_to_do` and creates no backup. The backups hold the same callback tokens as the originals: they stay in the private site directory and are never copied out. Metas that point at another host or cannot be read are listed and left untouched; log them as an L-entry in the polish backlog. `bench execute --kwargs` evaluates a Python literal, so write `True`, not `true`.
+
+Revert (before any daemon starts): `bench --site <site> execute ai_call_center.flow_cutover.revert --kwargs '{"manifest": "<container path of manifest.json>", "apply": True}'`. It restores only files that still hold the migrated bytes. A file edited since is reported as `changed_since` and left alone.
+
+**Verification.** The cutover runs these checks, read-only, after every rollout and after an image update:
+
+1. `flow-server` is `running healthy`.
+2. `backend` and `queue-short` answer `bench flow-server status` for the site.
+3. `backend`, `queue-short`, `queue-long`, `scheduler` and `flow-server` mount `<project>_flow-runtime`, and `flow-server` shares the backend's sites volume.
+4. `flow-server` runs the same image ID as `backend`.
+5. The site config reads `flow_server_manager` = `supervisor` and `flow_server_url` = `http://backend:8000`.
+6. The daemon's `FLOW_REDIS_URL` matches `redis_queue`. Both sides are hashed and only `same` or `differ` is printed.
+7. Every session that the migration touched or found current loads at `backend:8000` (`verify_sessions`, no model call).
+
+After an image update, recreate the daemon explicitly: `dc.sh up -d --force-recreate flow-server`. A plain `up` does not replace a running container. A backend recreate does not touch the daemon.
+
+**Cold start.** `flow-server` depends on `configurator` (`service_completed_successfully`) and on `redis-queue`. Because `depends_on` does not apply to `--no-deps` starts or to restart-policy restarts after a host reboot, the command also refuses to start the daemon until `redis_queue` is in `common_site_config.json`, and `restart: unless-stopped` retries until it is. `flow_redis_url` is not set: `redis_queue` stays the single source.
+
+**Rollback (keeps all volume data; never `down -v`).**
+
+1. Flow stays paused until the last step. The `flow-server` container is removed while the layer is still in `dc.sh`: `docker compose ... rm -s -f flow-server` (no `-v`). The `flow-runtime` and `sites` volumes stay.
+2. Set the manager back: `docker compose ... exec backend bench set-config -g flow_server_manager local` (or `unset`, as it was before). Keep `flow_server_url` = `http://backend:8000`: a local daemon in the backend calls back to itself under that name, and the migrated sessions stay valid. Only if the owner wants the loopback callback back, revert the migration (above), then set `flow_server_url` back to its earlier value.
+3. Remove the layer from `create-site.sh`'s list and from the `dc.sh` wrapper, then recreate the app services: `docker compose ... up -d --no-deps --force-recreate backend queue-short queue-long scheduler`. The volume mounts go away with the recreate.
+4. If the previous manager was `local`: `docker compose ... exec backend bench flow-server start` (or the later migrate, as before this change).
+5. Restore the pilot switch to its previous value.
+
+Do not run a plain `up -d` while the layer is still in the wrapper after a rollback to local mode: `flow-server` would write `supervisor` again. To leave Flow off, turn the pilot switch off.
+
+**Health alarm.** `ai_call_center.flow_watchdog` (every 5 minutes) writes one Error Log row per hour while Flow is enabled and the socket does not answer. It starts nothing. A missing alarm means the daemon answered, or Flow is not enabled.
+
+**Status.** The cutover path, the callback migration and the compose changes are not yet run on Preview or Demo. The checks above are the acceptance evidence to collect there.
