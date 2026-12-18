@@ -8,13 +8,19 @@ backend container is recreated, so Flow pilot sessions stop answering until some
   (:data:`ai_call_center.flow_pilot.ENABLED_KEY`). Otherwise the call does nothing.
 * A supervised daemon (``flow_server_manager`` = ``supervisor``) is restarted by its process manager,
   so the call leaves it.
-* The status check and the start run under a short Redis lock (``SET NX EX``, :data:`LOCK_TTL_SECONDS`).
-  A call that finds the lock held does nothing, so two workers that run at once start the daemon once.
+* The health check and the restart are :func:`frappe.flow.daemon.lifecycle.ensure_running`, which holds its
+  own file lock and restarts a daemon that does not answer. The call returns True only when it started one.
+* The whole call runs under a short Redis lock (``SET NX EX``, :data:`LOCK_TTL_SECONDS`) that holds a
+  unique owner value. A call that finds the lock held does nothing, so two workers that run at once
+  check the daemon once. The lock is released only by the call that took it (compare-and-delete).
 * A restart writes one ``AI Action Log`` row (:data:`RESTART_ACTION`, names only). A failure is written to
   ``Error Log`` with a sanitized traceback and is never raised, so the scheduler keeps running.
+* A start that finds a daemon already answering (a race with another starter) is not a failure.
 """
 
 from __future__ import annotations
+
+import uuid
 
 import frappe
 from frappe.flow.daemon import lifecycle
@@ -26,7 +32,14 @@ RESTART_ACTION = "flow_daemon_restart"
 LOCK_KEY = "ai_call_center:flow_watchdog:lock"
 # Shorter than the 5-minute schedule. The lock is also released at the end of each call.
 LOCK_TTL_SECONDS = 120
-RUNNING_PREFIX = "flow server running"
+ALREADY_ANSWERS = "already answers"
+# Delete the lock only while it still holds this call's owner value (compare-and-delete, one atomic step).
+_RELEASE_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+	return redis.call('del', KEYS[1])
+end
+return 0
+"""
 
 
 def ensure_flow_daemon() -> str:
@@ -36,27 +49,41 @@ def ensure_flow_daemon() -> str:
 	try:
 		if not nod_mcp.flag_enabled(flow_pilot.ENABLED_KEY):
 			return "idle"
-		if not _acquire():
+		owner = _acquire()
+		if owner is None:
 			return "locked"
 		try:
 			return _ensure_locked()
 		finally:
-			frappe.cache.delete(LOCK_KEY)
+			_release(owner)
 	except Exception as exc:
 		_log_failure(exc)
 		return "failed"
 
 
-def _acquire() -> bool:
-	return bool(frappe.cache.set(LOCK_KEY, 1, nx=True, ex=LOCK_TTL_SECONDS))
+def _acquire() -> str | None:
+	"""A fresh owner value when this call takes the lock, else None."""
+	owner = uuid.uuid4().hex
+	if frappe.cache.set(LOCK_KEY, owner, nx=True, ex=LOCK_TTL_SECONDS):
+		return owner
+	return None
+
+
+def _release(owner: str) -> None:
+	frappe.cache.eval(_RELEASE_SCRIPT, 1, LOCK_KEY, owner)
 
 
 def _ensure_locked() -> str:
-	if lifecycle.status().startswith(RUNNING_PREFIX):
-		return "running"
 	if lifecycle.supervised():
 		return "supervised"
-	lifecycle.start()
+	try:
+		restarted = lifecycle.ensure_running()
+	except RuntimeError as exc:
+		if ALREADY_ANSWERS in str(exc):
+			return "running"
+		raise
+	if not restarted:
+		return "running"
 	boundary.log_action(action=RESTART_ACTION, result_code="restarted", outcome="success")
 	frappe.db.commit()
 	return "started"

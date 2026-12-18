@@ -27,9 +27,9 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 ## Unreleased: fix(flow): restart the Flow daemon from a scheduler watchdog (S1-14)
 
 - **Finding.** `frappe.flow.daemon.lifecycle` is started by hand or after migrate, so a recreated backend left Flow pilot sessions silently stopped on Demo and Preview.
-- **Fix.** `ai_call_center.flow_watchdog.ensure_flow_daemon` runs every 5 minutes (`scheduler_events` cron). When the Flow pilot switch is on and the daemon is not running (and not supervised), it starts it under a 120 s Redis lock and writes one AI Action Log row (`flow_daemon_restart`). It never raises; a failure goes to Error Log.
-- **Tests.** `test_flow_watchdog` 7 tests (running, stopped, not enabled, lock held, two calls, supervised, exception).
-- **Floor.** `ci/frappe_min_tests.txt` 1726 to 1733, equal to the `ci/frappe_shards.json` module sum.
+- **Fix.** `ai_call_center.flow_watchdog.ensure_flow_daemon` runs every 5 minutes (`scheduler_events` cron). When the Flow pilot switch is on and the daemon is not running (and not supervised), `lifecycle.ensure_running()` restarts it under a 120 s Redis lock with a unique owner value, released by compare-and-delete; one AI Action Log row (`flow_daemon_restart`) is written only when a restart happened. A start that finds a daemon already answering is not a failure. It never raises; a failure goes to Error Log.
+- **Tests.** `test_flow_watchdog` 11 tests (running, stopped, not enabled, lock taken with SET NX EX, lock held, owner-checked release, new owner per call, two calls, supervised, already answering, exception).
+- **Floor.** `ci/frappe_min_tests.txt` 1726 to 1737, equal to the `ci/frappe_shards.json` module sum.
 
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
