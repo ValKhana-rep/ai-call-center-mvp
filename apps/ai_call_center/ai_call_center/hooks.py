@@ -118,7 +118,7 @@ doctype_js = {"HD Ticket": "public/js/hd_ticket_join.js"}
 # W7 staff notice (Desk only): a realtime toast for an escalated call that needs a human, a form headline and a
 # Desk list "On the line" indicator. The list file is the only place that reads the protected acc_call_live field
 # for display; Helpdesk SPA lists are not changed.
-app_include_js = ["public/js/acc_call_notify.js"]
+app_include_js = ["/assets/ai_call_center/js/acc_call_notify.js"]
 doctype_list_js = {"HD Ticket": "public/js/hd_ticket_list.js"}
 
 # Setup wizard guard (Frappe upstream gap, docs/12 §1.11): the setup wizard's whitelisted writers and the signup

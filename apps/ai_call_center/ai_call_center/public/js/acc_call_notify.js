@@ -1,29 +1,30 @@
 // ACC W7 staff notice (Desk only; loaded through app_include_js).
 //
-// 1. Realtime toast: when a call needs a human, a persistent actionable toast opens on the staff member's
-//    Desk (frappe.ui.toast, duration 0, same id per ticket so a re-notify updates it in place). Its button opens
-//    the HD Ticket Desk form. A resolved event dismisses it.
+// 1. Realtime toast: on acc_call_escalation with status "waiting", a persistent actionable toast opens on the
+//    staff member's Desk (frappe.ui.toast, duration 0, same id per ticket so a re-notify updates it in place).
+//    Its button opens the HD Ticket Desk form. Status "answered" or "unanswered" dismisses that ticket's toast
+//    (notifications.md section 4). Any other status is ignored.
 // 2. Form headline: while the protected acc_call_live field is set, the HD Ticket form shows "Customer on the
 //    line". The field is read-only for every user; only the trusted runtime writes it.
 //
-// Text is written through frappe.ui.toast (HTML-escaped) and never taken from the payload: the caller-facing
-// notice text is fixed on the client, so a payload cannot inject markup or change the wording. The Desk
-// route is built with frappe.set_route, not a URL from the payload.
+// Text is written through frappe.ui.toast (HTML-escaped) and never taken from the payload: the notice wording is
+// fixed on the client, so a payload cannot inject markup or change the wording. The Desk route is built with
+// frappe.set_route, not a URL from the payload.
 //
-// Event names and payload fields are the W7 contract assumptions listed in the commit message; confirm them
-// against S1-9 before merge.
+// Event and payload names follow acc-receptionist/1 (docs/receptionist/contracts/notifications.md).
 (function () {
 	"use strict";
 
 	const root = typeof window !== "undefined" ? window : globalThis;
 
-	const ESCALATION_EVENT = "acc_call_escalation"; // user-targeted; payload {ticket_id, state?, message?, join_url?}
-	const RESOLVED_EVENT = "acc_call_resolved"; // user-targeted; payload {ticket_id}
+	const ESCALATION_EVENT = "acc_call_escalation"; // user-targeted; payload {ticket_id, status, epoch}
+	const STATUS_WAITING = "waiting";
+	const STATUS_ANSWERED = "answered";
+	const STATUS_UNANSWERED = "unanswered";
 	const LIVE_FIELD = "acc_call_live";
 	const DOCTYPE = "HD Ticket";
 	const TOAST_PREFIX = "acc-call-";
 	const TICKET_ID_PATTERN = /^[A-Za-z0-9._-]{1,140}$/;
-	const UNANSWERED = "unanswered";
 
 	const handles = new Map(); // ticket id -> toast handle, for dismissal
 
@@ -39,15 +40,14 @@
 		frappe.set_route("Form", DOCTYPE, ticketId);
 	}
 
-	function toastOptions(ticketId, unanswered) {
+	// Desk copy for the waiting state (dom-contract.md section 4, Desk panel).
+	function toastOptions(ticketId) {
 		return {
 			id: TOAST_PREFIX + ticketId,
 			duration: 0,
 			closable: true,
-			type: unanswered ? "error" : "warning",
-			message: unanswered
-				? translate("Caller is still waiting. Nobody has joined the call.")
-				: translate("A caller is waiting for a human."),
+			type: "warning",
+			message: translate("Caller waiting. Join to take the call."),
 			description: `${translate("Ticket")} ${ticketId}`,
 			action: {
 				label: translate("Open ticket"),
@@ -57,23 +57,29 @@
 	}
 
 	// Re-notify with the same id updates the one toast in place (frappe.ui.toast contract).
-	function showEscalation(payload) {
-		const ticketId = ticketIdOf(payload);
-		if (!ticketId) return null;
-		const unanswered = payload.state === UNANSWERED;
-		const handle = frappe.ui.toast(toastOptions(ticketId, unanswered));
+	function showWaiting(ticketId) {
+		const handle = frappe.ui.toast(toastOptions(ticketId));
 		handles.set(ticketId, handle);
 		return handle;
 	}
 
-	function resolve(payload) {
-		const ticketId = ticketIdOf(payload);
-		if (!ticketId) return false;
+	function dismiss(ticketId) {
 		const handle = handles.get(ticketId);
 		if (!handle) return false;
 		handles.delete(ticketId);
 		handle.dismiss();
 		return true;
+	}
+
+	// Handles acc_call_escalation. Returns the toast handle for "waiting", otherwise null.
+	function handleEscalation(payload) {
+		const ticketId = ticketIdOf(payload);
+		if (!ticketId) return null;
+		if (payload.status === STATUS_WAITING) return showWaiting(ticketId);
+		if (payload.status === STATUS_ANSWERED || payload.status === STATUS_UNANSWERED) {
+			dismiss(ticketId);
+		}
+		return null;
 	}
 
 	function isLive(doc) {
@@ -97,8 +103,7 @@
 		if (typeof frappe === "undefined") return false;
 		if (frappe.realtime && !root.__accCallNotifyListening) {
 			root.__accCallNotifyListening = true;
-			frappe.realtime.on(ESCALATION_EVENT, showEscalation);
-			frappe.realtime.on(RESOLVED_EVENT, resolve);
+			frappe.realtime.on(ESCALATION_EVENT, handleEscalation);
 		}
 		if (frappe.ui && frappe.ui.form && !root.__accCallNotifyForm) {
 			root.__accCallNotifyForm = true;
@@ -111,13 +116,12 @@
 
 	root.AccNotify = {
 		ESCALATION_EVENT,
-		RESOLVED_EVENT,
 		LIVE_FIELD,
 		DOCTYPE,
 		ticketIdOf,
 		toastOptions,
-		showEscalation,
-		resolve,
+		handleEscalation,
+		dismiss,
 		isLive,
 		applyHeadline,
 		register,

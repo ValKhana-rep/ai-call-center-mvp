@@ -2,8 +2,9 @@
 //
 // A ticket whose protected acc_call_live field is set shows an "On the line" pill with a filter that lists
 // only live calls. Other tickets keep the indicator they had: the previous get_indicator if one is registered,
-// otherwise Frappe's default. The field is added to add_fields so the list query loads it. Helpdesk SPA lists
-// are not changed.
+// otherwise undefined, so Frappe falls back to its default. Do not call frappe.get_indicator here: it calls
+// listview_settings.get_indicator again, which recurses. The field is added to add_fields so the list query
+// loads it. Helpdesk SPA lists are not changed.
 (function () {
 	"use strict";
 
@@ -27,7 +28,7 @@
 					return [translate("On the line"), "orange", `${LIVE_FIELD},=,1`];
 				}
 				if (typeof previous === "function") return previous.call(this, doc);
-				return fr.get_indicator(doc, DOCTYPE);
+				return undefined;
 			},
 		});
 		return fr.listview_settings[DOCTYPE];
