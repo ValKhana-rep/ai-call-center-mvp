@@ -2230,6 +2230,13 @@ test("run-call wiring: the reservation and dispatch gates both receive the stop 
   // Legacy dispatch and gateBeforeMint, plus the ui: wren connect (S2-8): three gates, each with the stop predicate.
   assert.equal((src.match(/stopped: stopObserved,/g) || []).length, 3);
   assert.match(src, /const stopObserved = \(\) => Boolean\(stopRule \|\| aborted\);/);
+  // The Wren dispatchGuarded call also gets the durable halt check, and the Wren path binds the call key, not room_prefix.
+  const wrenGate = src.slice(src.indexOf("const connectWren"), src.indexOf("if (wren) await connectWren()"));
+  assert.match(wrenGate, /durableHalt: campaignId === AH_CAMPAIGN\.id && !fake \? \(\) => durableHaltReason\(ledgerPath\) : null,/);
+  assert.match(wrenGate, /endCallSpend\("budget-unverified"\)/);
+  assert.match(src, /onCapture: bindWrenRoom/);
+  assert.match(src, /const bindWrenRoom = \(callKey\) => \{\n {4}spendRoom = callKey;\n {4}if \(callUsageWatcher\) callUsageWatcher\.bindRoom\(callKey\);\n {4}if \(callLogWatcher\) callLogWatcher\.bindRoom\(callKey\);/);
+  assert.match(src, /const room = wren \? null : `\$\{scenario\.room_prefix\}/);
 });
 
 test("Opus r3 halts 2: --show-halts lists the marker and every sidecar with its reason, and an unparseable sidecar as unreadable", () => {

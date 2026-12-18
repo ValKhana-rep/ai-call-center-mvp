@@ -306,6 +306,12 @@ async function main(args) {
   let page = null;
   // ui: wren state (S2-8). The call-token route, the guest panel monitor, the staff context and the step cursors.
   let tokenRoute = null;
+  // ui: wren: the room is the call key from the call-token reply; bound at capture, before the page gets the token.
+  const bindWrenRoom = (callKey) => {
+    spendRoom = callKey;
+    if (callUsageWatcher) callUsageWatcher.bindRoom(callKey);
+    if (callLogWatcher) callLogWatcher.bindRoom(callKey);
+  };
   let guestMonitor = null;
   let staffCtx = null;
   const cursors = { guest: 0, staff: 0 };
@@ -500,7 +506,7 @@ async function main(args) {
 
     if (wren) {
       // ui: wren: the call-token route is installed before the page loads, so the one token request is the one we arm.
-      tokenRoute = installTokenRoute(page, { expectedHost, log });
+      tokenRoute = installTokenRoute(page, { expectedHost, log, onCapture: bindWrenRoom });
       const wrenPage = fake ? `${fakeSite.origin}/wren.html` : process.env.ACC_WREN_URL;
       await page.goto(wrenPage, { waitUntil: "domcontentloaded", timeout: 30000 });
       await page.locator(tid(WREN.start)).waitFor({ state: "visible", timeout: 30000 });
@@ -695,10 +701,13 @@ async function main(args) {
         throw new Error("worker container log: initial read failed before dispatch; no call reserved");
       }
       // S2-7 Sol r12 finding 3: the room is bound before any reservation; every usage and call-log record must name it.
-      const room = `${scenario.room_prefix}-${stamp.toLowerCase()}`;
-      spendRoom = room;
-      if (callUsageWatcher) callUsageWatcher.bindRoom(room);
-      if (callLogWatcher) callLogWatcher.bindRoom(room);
+      // ui: wren binds at call-token capture instead (the room is the returned call key; room_prefix is refused for wren).
+      const room = wren ? null : `${scenario.room_prefix}-${stamp.toLowerCase()}`;
+      if (!wren) {
+        spendRoom = room;
+        if (callUsageWatcher) callUsageWatcher.bindRoom(room);
+        if (callLogWatcher) callLogWatcher.bindRoom(room);
+      }
       callsUsed = await gateBeforeMint({
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId, redactJsonText),
         monitor: stopWatch, // the active monitor (docker reader or file tail): a latched failure stops the call before the reservation
@@ -792,6 +801,7 @@ async function main(args) {
       await dispatchGuarded({
         monitor: stopWatch,
         stopped: stopObserved,
+        durableHalt: campaignId === AH_CAMPAIGN.id && !fake ? () => durableHaltReason(ledgerPath) : null,
         mint: async () => mintAdmission({
           key: fake ? fakeSite.admissionKey : admissionKey,
           run,
@@ -819,6 +829,12 @@ async function main(args) {
       }
       wrenConnected = true;
       verdict.connected = true;
+      // S2-7 spend cap: the worker budget line for this call must arrive, or the call ends (live AH only).
+      if (campaignId === AH_CAMPAIGN.id && callUsageWatcher) {
+        const budgetDeadline = Date.now() + AH_SPEND.budgetLineSeconds * 1000;
+        while (!callUsageWatcher.evidence.budget && !aborted && Date.now() < budgetDeadline) await sleep(250);
+        if (!callUsageWatcher.evidence.budget && !aborted) endCallSpend("budget-unverified");
+      }
       if ((await elState(page, tid(WREN.enableAudio))).visible) await page.click(tid(WREN.enableAudio));
       await waitFor(async () => (await elState(page, tid(WREN.mute))).enabled, 15, "guest microphone control");
       preWorkReason = "harness";

@@ -50,7 +50,7 @@ export function parseTokenReply(status, bodyText, expectedHost) {
 }
 
 // Installs the single-use route on a Playwright page. Returns arm(admission), result(timeoutMs) and failure().
-export function installTokenRoute(page, { expectedHost, log }) {
+export function installTokenRoute(page, { expectedHost, log, onCapture = null }) {
   let armed = null;
   let used = false;
   const failures = [];
@@ -76,6 +76,8 @@ export function installTokenRoute(page, { expectedHost, log }) {
       const resp = await route.fetch({ postData });
       const text = await resp.text();
       const parsed = parseTokenReply(resp.status(), text, expectedHost);
+      // The call key is bound before the page receives the token, so no worker record can arrive unbound.
+      if (parsed.ok && onCapture) onCapture(parsed.callKey);
       await route.fulfill({ response: resp, body: text });
       if (parsed.ok) {
         log.event("call_key_captured", { call_key: parsed.callKey });
