@@ -114,7 +114,8 @@ class StaffLoopTestCase(BoundaryTestCase):
 	# --- tests ----------------------------------------------------------------------------------
 
 	def test_ticket_types_the_routing_uses_exist(self) -> None:
-		types = {kind for _team, _priority, kind in ticket_rules.CATEGORY_DEFAULTS.values()}
+		types = {kind for _priority, kind in ticket_rules.CATEGORY_DEFAULTS.values()}
+		types.add(ticket_rules.CRITICAL_TICKET_TYPE)
 		self.assertTrue(types)
 		missing = sorted(t for t in types if not frappe.db.exists("HD Ticket Type", t))
 		self.assertEqual(missing, [])
