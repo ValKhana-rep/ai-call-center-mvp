@@ -65,16 +65,35 @@ PYTHONPATH=<RELEASE_TREE>/scripts/acceptance bench --site <SITE> execute azure_h
 PYTHONPATH=<RELEASE_TREE>/scripts/acceptance bench --site <SITE> execute azure_haven_kb.load_kb.run --kwargs "{'apply': True, 'report_dir': '<REPORT_DIR>'}"
 ```
 
-The report lists names and counts only. It records the previous status of every article it unpublishes.
+The report lists names and counts only. It records the previous status of every article it unpublishes,
+and for each article that had an approval, the approved content hash (`prior_approved_hash`) and whether
+it matched the pre-load title and content (`prior_approval_matched`); a mismatch is also a warning.
+
+The report is a recovery journal. Each phase the loader commits (`categories`, `articles`, `approvals`,
+`unpublish`; the articles phase commits twice) appends one entry to `journal`, and the report file is
+rewritten (temp file, flush, fsync, replace) right after each commit. A load that fails part-way therefore
+leaves a report that lists exactly the committed phases. A crash in the instant between a commit and its
+journal write leaves that one step unrecorded; check the site before rolling back an interrupted load.
 
 ## Rollback
 
-`rollback_kb.py` undoes an applied load from the `kb-load-*.json` report. It restores the previous status
-of every article the load unpublished or updated, puts the articles it created back to Draft, and approves
-again (as Administrator) the Published articles that were approved before. It never deletes. It refuses a
-dry-run or failed report, leaves an article alone when its status changed since the load, and names
-Administrator as its principal. Title and content changes made by the load are reported, not reverted.
-Dry run is the default; `--apply` writes; a second apply changes nothing.
+`rollback_kb.py` undoes an applied load from its `kb-load-*.json` report. The report may be complete,
+partial or failed: only the phases in its `journal` are undone, in reverse order (`unpublish`, `approvals`,
+`articles`, `categories`). A report without a journal (written before journaling existed) is refused.
+
+- `unpublish`: each article goes back to its previous status. An article that was Published and approved
+  by Administrator before the load gets the approval back only when its current title and content still
+  hash to the recorded `prior_approved_hash` and that hash matched at load time. Otherwise the article is
+  left unpublished and unapproved and is listed under `content_changed` with the reason.
+- `articles`: each article the load created goes to Draft; each updated article goes back to its previous
+  status. Title, content and category changes are reported, not reverted.
+- `categories`: the categories stay (listed under `categories_left_in_place`).
+- `approvals`: the load's approvals have no revoke path here. An article still Published afterwards is
+  listed under `approval_left_in_place`.
+
+Nothing is deleted. An article whose status changed since the load is left alone (`skipped_changed`), and
+an approval that staff revoked after the load is not re-approved. Administrator is the named principal.
+Dry run is the default; `--apply` writes and commits each undone phase; a second apply changes nothing.
 
 ```
 cd scripts/acceptance
@@ -84,10 +103,11 @@ python -m azure_haven_kb.rollback_kb --site <SITE> --report <LOAD_REPORT> --appl
 
 ## Names and titles
 
-Article names and titles must not contain `:` (Helpdesk search splits ids on `:`). The loader refuses
-the whole dataset while any name or title has one. The committed titles still use `Topic: detail` in 55
-articles, so the live load is blocked until the owner approves retitled text (a change to the approved
-digest, not made here).
+Only `:` in an article name (its id, such as `AH-KB-013`) is refused. The loader refuses the whole
+dataset while an id contains one, and writes nothing. Helpdesk's search index keys each document as
+`HD Article:<name>` and splits on `:` (`search.py`), and HD Article autonames by hash, so the id is
+what must be colon-free. Titles may contain `:` (the committed titles do, in 55 articles); the title is
+kept unchanged in the indexed `subject` field and covered by the approved digest.
 
 ## Not covered here
 

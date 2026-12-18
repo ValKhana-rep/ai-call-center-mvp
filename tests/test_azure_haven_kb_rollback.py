@@ -140,10 +140,136 @@ def test_a_non_load_report_is_refused() -> None:
         rollback_kb.check_source_report({"kind": "rollback", "mode": "apply"})
 
 
-def test_a_failed_load_report_is_refused() -> None:
-    source = {"kind": "load", "mode": "apply", "failed": True, "unpublished": [], "articles": {}}
-    with pytest.raises(load_kb.LoaderError, match="failed part-way"):
+def test_a_report_without_a_journal_is_refused() -> None:
+    source = {"kind": "load", "mode": "apply", "unpublished": [], "articles": {}}
+    with pytest.raises(load_kb.LoaderError, match="no recovery journal"):
         rollback_kb.check_source_report(source)
+
+
+def test_a_journal_entry_with_an_unknown_phase_is_refused() -> None:
+    source = {"kind": "load", "mode": "apply", "journal": [{"seq": 1, "phase": "publish"}]}
+    with pytest.raises(load_kb.LoaderError, match="unknown phase"):
+        rollback_kb.check_source_report(source)
+
+
+def test_a_complete_load_is_undone_phase_by_phase_in_reverse(data: dict[str, Any]) -> None:
+    backend, report = _loaded(data)
+    result = rollback_kb.run_rollback(backend, report, dry_run=True)
+    assert [p["phase"] for p in result["undone_phases"]] == [
+        e["phase"] for e in reversed(report["journal"])
+    ]
+
+
+def test_the_command_line_is_a_dry_run_by_default() -> None:
+    args = rollback_kb.build_parser().parse_args(["--site", "example", "--report", "load.json"])
+    assert args.apply is False
+
+
+# --- the approval gate: an approval comes back only for the content it was given for ------
+
+
+def test_the_load_report_records_the_prior_approval_of_each_unpublished_article(
+    data: dict[str, Any],
+) -> None:
+    _, report = _loaded(data)
+    entries = {u["name"]: u for u in report["unpublished"]}
+    for name in CLINIC_PUBLISHED:
+        assert entries[name]["prior_approval_matched"] is True
+        assert entries[name]["prior_approved_hash"] == kb.content_hash(name, f"<p>{name}</p>")
+
+
+def test_an_article_edited_after_the_load_is_not_re_approved(data: dict[str, Any]) -> None:
+    backend, report = _loaded(data)
+    backend.articles["Clinic: Hours and Location"]["content"] = "<p>edited after the load</p>"
+    result = rollback_kb.run_rollback(backend, report, dry_run=False)
+    assert not result.get("failed"), result["errors"]
+    assert [c["name"] for c in result["content_changed"]] == ["Clinic: Hours and Location"]
+    assert "changed since the load" in result["content_changed"][0]["reason"]
+    row = backend.articles["Clinic: Hours and Location"]
+    assert row["status"] == "Draft"
+    assert not backend.approval_current(row)
+    assert "Clinic: Hours and Location" not in backend.ai_visible()
+    assert backend.articles["Clinic: Appointment Policy"]["status"] == "Published"
+    assert "Clinic: Appointment Policy" in backend.ai_visible()
+
+
+def test_an_approval_that_did_not_match_before_the_load_is_not_restored(
+    data: dict[str, Any],
+) -> None:
+    backend = load_kb.MemoryBackend()
+    backend.articles["Clinic: Hours and Location"]["approved_hash"] = "stale"
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
+    assert not report.get("failed"), report["errors"]
+    entry = next(u for u in report["unpublished"] if u["name"] == "Clinic: Hours and Location")
+    assert entry["prior_approval_matched"] is False
+    assert any("Clinic: Hours and Location" in w for w in report["warnings"])
+    result = rollback_kb.run_rollback(backend, report, dry_run=False)
+    assert [c["name"] for c in result["content_changed"]] == ["Clinic: Hours and Location"]
+    assert "did not match" in result["content_changed"][0]["reason"]
+    assert backend.articles["Clinic: Hours and Location"]["status"] == "Draft"
+    assert "Clinic: Hours and Location" not in backend.ai_visible()
+
+
+# --- the recovery journal: partial and failed loads -------------------------------------------
+
+
+class ApprovalFails(load_kb.MemoryBackend):
+    """Commits the categories and the publish phase, then refuses every approval."""
+
+    def approve(self, name: str, approver: str, reason: str) -> dict[str, Any]:
+        raise load_kb.LoaderError(f"approval refused for {name} (test)")
+
+
+def test_the_report_is_checkpointed_after_every_phase_commit(data: dict[str, Any]) -> None:
+    snapshots: list[list[dict[str, Any]]] = []
+    report = load_kb.run_load(
+        load_kb.MemoryBackend(),
+        copy.deepcopy(data),
+        dry_run=False,
+        checkpoint=lambda r: snapshots.append(json.loads(json.dumps(r["journal"]))),
+    )
+    assert not report.get("failed"), report["errors"]
+    phases = [e["phase"] for e in report["journal"]]
+    assert phases == ["categories", "articles", "articles", "approvals", "unpublish"]
+    assert [len(s) for s in snapshots] == [1, 2, 3, 4, 5]
+    assert snapshots[-1] == json.loads(json.dumps(report["journal"]))
+
+
+def test_run_writes_the_journal_file_after_the_load(tmp_path: Path) -> None:
+    result = load_kb.run(apply=True, offline=True, report_dir=str(tmp_path))
+    path = Path(result["report_file"])
+    assert path.parent == tmp_path
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["journal"] == json.loads(json.dumps(result["journal"]))
+    assert stored["report_file"] == str(path)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_an_approval_failure_after_the_publish_phase_is_rolled_back(data: dict[str, Any]) -> None:
+    backend = ApprovalFails()
+    before_status = {n: r["status"] for n, r in backend.articles.items()}
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
+    assert report["failed"] is True
+    assert [e["phase"] for e in report["journal"]] == ["categories", "articles", "articles"]
+
+    state_before_plan = copy.deepcopy(backend.articles)
+    plan = rollback_kb.run_rollback(backend, report, dry_run=True)
+    assert not plan.get("failed"), plan["errors"]
+    assert backend.articles == state_before_plan
+
+    result = rollback_kb.run_rollback(backend, report, dry_run=False)
+    assert not result.get("failed"), result["errors"]
+    assert [p["phase"] for p in result["undone_phases"]] == ["articles", "articles", "categories"]
+    assert result["undone_phases"] == plan["undone_phases"]
+    after_status = {n: r["status"] for n, r in backend.articles.items()}
+    assert {n: after_status[n] for n in before_status} == before_status
+    azure = [n for n in backend.articles if n.startswith("AH-KB-")]
+    assert len(azure) == 68
+    assert all(backend.articles[n]["status"] == "Draft" for n in azure)
+    assert backend.ai_visible() == sorted(CLINIC_PUBLISHED)
+    created_categories = [c["name"] for c in report["journal"][0]["created"]]
+    assert created_categories
+    assert result["categories_left_in_place"] == created_categories
 
 
 def test_the_rollback_module_has_no_delete_call() -> None:

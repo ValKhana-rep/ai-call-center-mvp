@@ -1,13 +1,19 @@
-"""Roll back an applied KB load: restore the statuses and approvals recorded in the loader's report.
+"""Roll back an applied KB load: undo the phases the loader committed, as its journal records them.
 
-Reads the ``kb-load-*.json`` report that ``load_kb.py --apply`` wrote and, as Administrator (the
-principal, named in the rollback report), does only this:
+Reads the ``kb-load-*.json`` report that ``load_kb.py --apply`` wrote. The report may be complete,
+partial or failed: its ``journal`` lists every phase the loader committed, and only those phases are
+undone, in reverse order. As Administrator (the principal, named in the rollback report):
 
-  1. each article the load unpublished goes back to its previous status (any of the three),
-  2. each article the load updated goes back to its previous status (``previous_status``),
-  3. each article the load created goes to Draft (it had no earlier state),
-  4. an unpublished article that was Published and approved by Administrator before the load is
-     approved again by Administrator (one audit row, written by the same path the loader uses).
+  1. ``unpublish``: each article the load unpublished goes back to its previous status,
+  2. ``unpublish``: an article that was Published and approved by Administrator before the load gets
+     that approval back only when its CURRENT title and content still hash to the approved hash
+     recorded before the load, and that hash matched the pre-load content. Otherwise it is left
+     unpublished and unapproved and listed under ``content_changed``,
+  3. ``articles``: each article the load created goes to Draft (it had no earlier state),
+  4. ``articles``: each article the load updated goes back to its previous status,
+  5. ``categories``: the categories stay (listed under ``categories_left_in_place``),
+  6. ``approvals``: the approvals the load gave have no revoke path here; an article that is still
+     Published afterwards is listed under ``approval_left_in_place``.
 
 Rules:
 
@@ -41,6 +47,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from azure_haven_kb import kb
 from azure_haven_kb import load_kb as lk
 from azure_haven_kb.load_kb import ADMIN, PUBLISHED, LoaderError
 
@@ -49,17 +56,189 @@ REASON_ROLLBACK = "approved_by_administrator_kb_rollback"
 
 
 def check_source_report(source: Any) -> None:
-    """Refuse anything that is not the report of an applied, successful load."""
+    """Refuse anything that is not a load report from an applied run, or has no journal.
+
+    A failed or partial report is accepted: its journal holds exactly the phases that were
+    committed, and only those are undone."""
     if not isinstance(source, dict) or source.get("kind") != "load":
         raise LoaderError("source is not a KB load report (kind must be 'load')")
     if source.get("mode") != "apply":
         raise LoaderError("source is not an applied load (mode must be 'apply')")
-    if source.get("failed"):
+    journal = source.get("journal")
+    if not isinstance(journal, list):
         raise LoaderError(
-            "source load failed part-way; roll it back by hand from its report"
+            "source load report has no recovery journal (written before journaling existed); "
+            "roll it back by hand"
         )
-    if "unpublished" not in source or not isinstance(source.get("articles"), dict):
-        raise LoaderError("source load report is missing the 'unpublished' or 'articles' lists")
+    for entry in journal:
+        if not isinstance(entry, dict) or entry.get("phase") not in lk.PHASES:
+            raise LoaderError("source load report has a journal entry with an unknown phase")
+
+
+def _restore_status(
+    be: Any,
+    name: str,
+    expected: str,
+    target: str,
+    rows: dict[str, dict[str, Any]],
+    status_after: dict[str, str],
+    report: dict[str, Any],
+    *,
+    dry_run: bool,
+) -> None:
+    """Move ``name`` from ``expected`` to ``target``, unless its status changed since the load."""
+    if name not in rows:
+        report["warnings"].append(f"{name}: no longer exists; nothing restored")
+        return
+    now = status_after[name]
+    if now == target:
+        report["already_current"].append(name)
+    elif now == expected:
+        report["restored_status"].append({"name": name, "from": expected, "to": target})
+        status_after[name] = target
+        if not dry_run:
+            be.set_status(name, target)
+    else:
+        report["skipped_changed"].append({"name": name, "status_now": now, "load_set": expected})
+
+
+def _approval_gate(
+    be: Any, u: dict[str, Any], rows: dict[str, dict[str, Any]], *, dry_run: bool
+) -> str | None:
+    """None when the approval from before the load may come back; otherwise why it may not."""
+    stored = u.get("prior_approved_hash")
+    if not stored or not u.get("prior_approval_matched"):
+        return "the approval did not match the article's content at load time"
+    current = rows[u["name"]] if dry_run else be.get_article(u["name"])
+    if kb.content_hash(current.get("title"), current.get("content")) != stored:
+        return "the title or content changed since the load"
+    return None
+
+
+def _restore_approval(
+    be: Any,
+    name: str,
+    rows: dict[str, dict[str, Any]],
+    report: dict[str, Any],
+    *,
+    dry_run: bool,
+) -> None:
+    # in a dry run, rows still show the pre-rollback status, so a restored status is not current
+    current = be.approval_current(rows[name] if dry_run else be.get_article(name))
+    if current:
+        report["approval_already_current"].append(name)
+    elif dry_run:
+        report["approval_restored"].append({"name": name, "approved_by": ADMIN, "planned": True})
+    else:
+        done = be.approve(name, ADMIN, REASON_ROLLBACK)
+        report["approval_restored"].append({"name": name, "approved_by": ADMIN, **done})
+
+
+def _undo_unpublish(
+    be: Any,
+    items: list[dict[str, Any]],
+    rows: dict[str, dict[str, Any]],
+    status_after: dict[str, str],
+    report: dict[str, Any],
+    *,
+    dry_run: bool,
+) -> None:
+    for u in items:
+        name = u["name"]
+        if name not in rows:
+            report["warnings"].append(f"{name}: no longer exists; nothing restored")
+            continue
+        target = u["previous_status"]
+        approved_before = target == PUBLISHED and bool(u.get("previous_approved"))
+        if approved_before and u.get("previous_approved_by") == ADMIN:
+            reason = _approval_gate(be, u, rows, dry_run=dry_run)
+            if reason is not None:
+                # the approval is not restored, so the article stays unpublished
+                report["content_changed"].append({"name": name, "reason": reason})
+                _restore_status(
+                    be,
+                    name,
+                    PUBLISHED,
+                    u["new_status"],
+                    rows,
+                    status_after,
+                    report,
+                    dry_run=dry_run,
+                )
+                continue
+        _restore_status(
+            be, name, u["new_status"], target, rows, status_after, report, dry_run=dry_run
+        )
+        if not approved_before or status_after[name] != PUBLISHED:
+            continue
+        if u.get("previous_approved_by") != ADMIN:
+            by = u.get("previous_approved_by")
+            report["approval_skipped"].append(
+                {"name": name, "reason": f"approved before the load by {by!r}; not restored"}
+            )
+            continue
+        if be.was_revoked(name):
+            report["approval_skipped"].append(
+                {"name": name, "reason": "revoked by staff since the load; not re-approved"}
+            )
+            continue
+        _restore_approval(be, name, rows, report, dry_run=dry_run)
+
+
+def _undo_articles(
+    be: Any,
+    entry: dict[str, Any],
+    rows: dict[str, dict[str, Any]],
+    status_after: dict[str, str],
+    report: dict[str, Any],
+    *,
+    dry_run: bool,
+) -> None:
+    for name in entry.get("created", []):
+        if name not in rows:
+            report["warnings"].append(f"{name}: no longer exists; nothing changed")
+        elif status_after[name] == PUBLISHED:
+            report["created_to_draft"].append(name)
+            status_after[name] = DRAFT
+            if not dry_run:
+                be.set_status(name, DRAFT)
+        else:
+            report["already_current"].append(name)
+    for u in entry.get("updated", []):
+        if "previous_status" not in u:
+            report["warnings"].append(f"{u['name']}: no previous_status; not restored")
+            continue
+        _restore_status(
+            be,
+            u["name"],
+            PUBLISHED,
+            u["previous_status"],
+            rows,
+            status_after,
+            report,
+            dry_run=dry_run,
+        )
+
+
+def _undo(
+    be: Any,
+    entry: dict[str, Any],
+    rows: dict[str, dict[str, Any]],
+    status_after: dict[str, str],
+    report: dict[str, Any],
+    *,
+    dry_run: bool,
+) -> None:
+    """Undo one committed journal entry. Approvals have no inverse here: see the final check."""
+    phase = entry["phase"]
+    if phase == "unpublish":
+        _undo_unpublish(
+            be, entry.get("unpublished", []), rows, status_after, report, dry_run=dry_run
+        )
+    elif phase == "articles":
+        _undo_articles(be, entry, rows, status_after, report, dry_run=dry_run)
+    elif phase == "categories":
+        report["categories_left_in_place"].extend(c["name"] for c in entry.get("created", []))
 
 
 def run_rollback(be: Any, source: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
@@ -72,13 +251,18 @@ def run_rollback(be: Any, source: dict[str, Any], *, dry_run: bool) -> dict[str,
         "started": lk.now_iso(),
         "principal": ADMIN,
         "source_report": source.get("run_id"),
+        "source_failed": bool(source.get("failed")),
+        "undone_phases": [],
         "restored_status": [],
         "already_current": [],
         "skipped_changed": [],
         "created_to_draft": [],
+        "content_changed": [],
         "approval_restored": [],
         "approval_already_current": [],
         "approval_skipped": [],
+        "approval_left_in_place": [],
+        "categories_left_in_place": [],
         "warnings": [],
         "errors": [],
     }
@@ -88,100 +272,46 @@ def run_rollback(be: Any, source: dict[str, Any], *, dry_run: bool) -> dict[str,
         report["site"] = info.get("site")
         report["warnings"] += info.get("warnings", [])
         rows = {r["name"]: r for r in be.list_articles()}
-        updated = source["articles"].get("updated", [])
-        created = source["articles"].get("created", [])
-
-        # 1-2. statuses back to what they were before the load (expected = what the load set)
-        restores: list[tuple[str, str, str]] = [
-            (u["name"], u["new_status"], u["previous_status"]) for u in source["unpublished"]
-        ]
-        for u in updated:
-            if "previous_status" not in u:
-                report["warnings"].append(f"{u['name']}: no previous_status; not restored")
-                continue
-            restores.append((u["name"], PUBLISHED, u["previous_status"]))
-        for name, expected, target in restores:
-            row = rows.get(name)
-            if row is None:
-                report["warnings"].append(f"{name}: no longer exists; nothing restored")
-            elif row["status"] == target:
-                report["already_current"].append(name)
-            elif row["status"] == expected:
-                report["restored_status"].append({"name": name, "from": expected, "to": target})
-                if not dry_run:
-                    be.set_status(name, target)
-            else:
-                report["skipped_changed"].append(
-                    {"name": name, "status_now": row["status"], "load_set": expected}
-                )
-
-        # 3. articles the load created: Draft (never deleted)
-        for name in created:
-            row = rows.get(name)
-            if row is None:
-                report["warnings"].append(f"{name}: no longer exists; nothing changed")
-            elif row["status"] == PUBLISHED:
-                report["created_to_draft"].append(name)
-                if not dry_run:
-                    be.set_status(name, DRAFT)
-            else:
-                report["already_current"].append(name)
-        if not dry_run:
-            be.commit()
-
-        # 4. approvals of articles that were Published and approved by Administrator before the load
-        changed = {r["name"] for r in report["restored_status"]}
         status_after = {name: row["status"] for name, row in rows.items()}
-        for r in report["restored_status"]:
-            status_after[r["name"]] = r["to"]
-        for name in report["created_to_draft"]:
-            status_after[name] = DRAFT
-        for u in source["unpublished"]:
-            name = u["name"]
-            was_approved = bool(u.get("previous_approved"))
-            if name not in rows or u["previous_status"] != PUBLISHED or not was_approved:
-                continue
-            if status_after.get(name) != PUBLISHED:
-                continue
-            if u.get("previous_approved_by") != ADMIN:
-                by = u.get("previous_approved_by")
-                report["approval_skipped"].append(
-                    {"name": name, "reason": f"approved before the load by {by!r}; not restored"}
-                )
-                continue
-            if be.was_revoked(name):
-                report["approval_skipped"].append(
-                    {"name": name, "reason": "revoked by staff since the load; not re-approved"}
-                )
-                continue
-            if dry_run:
-                current = name not in changed and be.approval_current(rows[name])
-            else:
-                current = be.approval_current(be.get_article(name))
-            if current:
-                report["approval_already_current"].append(name)
-                continue
-            if dry_run:
-                entry = {"name": name, "approved_by": ADMIN, "planned": True}
-                report["approval_restored"].append(entry)
-            else:
-                done = be.approve(name, ADMIN, REASON_ROLLBACK)
-                report["approval_restored"].append({"name": name, "approved_by": ADMIN, **done})
-        if not dry_run:
-            be.commit()
+        for entry in reversed(source["journal"]):
+            _undo(be, entry, rows, status_after, report, dry_run=dry_run)
+            if not dry_run:
+                be.commit()
+            report["undone_phases"].append({"seq": entry.get("seq"), "phase": entry["phase"]})
 
-        reverted = sorted(u["name"] for u in updated if set(u.get("fields", [])) - {"status"})
-        if reverted:
+        approved = [
+            a["name"]
+            for entry in source["journal"]
+            if entry["phase"] == "approvals"
+            for a in entry.get("approved", [])
+        ]
+        left = sorted({n for n in approved if status_after.get(n) == PUBLISHED})
+        report["approval_left_in_place"] = left
+        if left:
+            report["warnings"].append(
+                "approval given by the load is still in place for Published articles "
+                "(no revoke path here): " + ", ".join(left)
+            )
+        updated = sorted(
+            {
+                u["name"]
+                for entry in source["journal"]
+                if entry["phase"] == "articles"
+                for u in entry.get("updated", [])
+                if set(u.get("fields", [])) - {"status"}
+            }
+        )
+        if updated:
             report["warnings"].append(
                 "title, content or category changes made by the load are NOT reverted for: "
-                + ", ".join(reverted)
+                + ", ".join(updated)
             )
         if dry_run:
             report["verification"] = {"note": "dry run: nothing written"}
         else:
             visible = be.ai_visible()
             report["verification"] = {"ai_visible_count": len(visible), "ai_visible": visible}
-    except Exception as exc:  # report it, roll back the open phase, mark failed
+    except Exception as exc:  # report it, roll back the open step, mark failed
         report["errors"].append(f"{type(exc).__name__}: {exc}")
         with contextlib.suppress(Exception):
             be.rollback()
@@ -210,7 +340,7 @@ def run(
 ) -> dict[str, Any]:
     """Entry point for ``bench execute azure_haven_kb.rollback_kb.run`` and for main().
 
-    Dry run unless ``apply=True`` (and not ``dry_run=True``). Refuses a non-applied source."""
+    Dry run unless ``apply=True`` (and not ``dry_run=True``). Refuses a source without a journal."""
     if not report:
         raise LoaderError("--report is required: the kb-load-*.json written by load_kb --apply")
     source = json.loads(Path(report).read_text(encoding="utf-8"))

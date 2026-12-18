@@ -51,9 +51,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -68,6 +70,8 @@ PUBLISHED = "Published"
 ADMIN = "Administrator"
 REASON_LOAD = "approved_by_administrator_kb_load"
 LEGACY_STATUSES = ("Draft", "Archived")
+# the commit phases of run_load, in the order it commits them (rollback undoes them in reverse)
+PHASES = ("categories", "articles", "approvals", "unpublish")
 
 
 class LoaderError(Exception):
@@ -110,6 +114,27 @@ def check_names(data: dict[str, Any]) -> None:
         )
 
 
+def prior_approval(row: dict[str, Any]) -> dict[str, Any]:
+    """The approval an article had before the load, checked against its pre-load content.
+
+    ``prior_approved_hash`` is the approved content hash as stored (the same ``content_hash`` as
+    ``kb.py``). ``prior_approval_matched`` says that hash is the hash of the pre-load title and
+    content, which is what the approval covered. Rollback restores an approval only when both
+    hold and the article's content still hashes to ``prior_approved_hash``."""
+    stored = row.get("approved_hash") or None
+    matched = bool(stored) and stored == kb.content_hash(row.get("title"), row.get("content"))
+    return {"prior_approved_hash": stored, "prior_approval_matched": matched}
+
+
+def note_prior(report: dict[str, Any], name: str, prior: dict[str, Any]) -> None:
+    """Warn at load time when an approval did not match the content it was stored for."""
+    if prior["prior_approved_hash"] and not prior["prior_approval_matched"]:
+        report["warnings"].append(
+            f"{name}: its approval before the load did not match its pre-load content; "
+            "rollback will not restore that approval"
+        )
+
+
 def run_load(
     be: Any,
     data: dict[str, Any],
@@ -118,8 +143,13 @@ def run_load(
     approver: str = ADMIN,
     extra_holds: dict[str, str] | None = None,
     legacy_status: str = "Draft",
+    checkpoint: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Apply (or with dry_run only plan) the load on backend ``be``. Returns the report."""
+    """Apply (or with dry_run only plan) the load on backend ``be``. Returns the report.
+
+    Each commit appends one entry to ``report["journal"]`` (what that commit made durable), and
+    ``checkpoint(report)`` is called right after it, so a report written then lists exactly the
+    committed phases. A dry run commits nothing and writes no journal."""
     check_names(data)
     wanted, skipped = select_articles(data, extra_holds or {})
     ours = {a["id"] for a in data["articles"]}
@@ -147,8 +177,28 @@ def run_load(
         "already_not_published": [],
         "warnings": [],
         "errors": [],
+        "journal": [],
     }
     be.readonly = dry_run
+    # created and updated articles of the articles phase, not yet committed
+    pending: dict[str, list[Any]] = {"created": [], "updated": []}
+
+    def commit(phase: str, **items: Any) -> None:
+        """Commit one phase step (not in a dry run) and journal what it made durable."""
+        if dry_run:
+            return
+        be.commit()
+        report["journal"].append(
+            {"seq": len(report["journal"]) + 1, "phase": phase, "committed_at": now_iso(), **items}
+        )
+        if checkpoint is not None:
+            checkpoint(report)
+
+    def commit_articles() -> None:
+        commit("articles", created=list(pending["created"]), updated=list(pending["updated"]))
+        pending["created"].clear()
+        pending["updated"].clear()
+
     try:
         info = be.preflight(approver)
         report["site"] = info.get("site")
@@ -160,6 +210,7 @@ def run_load(
         # 1. categories
         labels = sorted({a["category"] for a in wanted})
         catname: dict[str, str] = {}
+        cat_created: list[dict[str, str]] = []
         for label in labels:
             full = CATEGORY_PREFIX + label
             found = be.find_category(full)
@@ -169,8 +220,8 @@ def run_load(
             else:
                 report["categories"]["created"].append(full)
                 catname[label] = full if dry_run else be.create_category(full)
-        if not dry_run:
-            be.commit()
+                cat_created.append({"label": full, "name": catname[label]})
+        commit("categories", created=cat_created)
 
         # 2. articles
         for a in wanted:
@@ -186,8 +237,10 @@ def run_load(
                 report["articles"]["created"].append(name)
                 if not dry_run:
                     be.create_article(name, fields)
+                    pending["created"].append(name)
                     if len(report["articles"]["created"]) == 1:
-                        be.commit()  # the first insert is proven (name kept) before the rest
+                        # the first insert is proven (name kept) before the rest
+                        commit_articles()
                 continue
             diff = [
                 f
@@ -196,20 +249,27 @@ def run_load(
             ]
             if diff:
                 # previous_status lets rollback_kb.py restore the status (not title or content)
-                report["articles"]["updated"].append(
-                    {"name": name, "fields": diff, "previous_status": row["status"]}
-                )
+                prior = prior_approval(row)
+                note_prior(report, name, prior)
+                entry = {
+                    "name": name,
+                    "fields": diff,
+                    "previous_status": row["status"],
+                    **prior,
+                }
+                report["articles"]["updated"].append(entry)
                 if not dry_run:
                     be.update_article(name, {f: fields[f] for f in diff})
+                    pending["updated"].append(entry)
             else:
                 report["articles"]["unchanged"].append(name)
-        if not dry_run:
-            be.commit()
+        commit_articles()
 
         # 3. approvals
         touched = set(report["articles"]["created"]) | {
             u["name"] for u in report["articles"]["updated"]
         }
+        approved_now: list[dict[str, str]] = []
         for a in wanted:
             name = a["id"]
             if dry_run:
@@ -231,10 +291,11 @@ def run_load(
             else:
                 result = be.approve(name, approver, REASON_LOAD)
                 report["approved"].append({"name": name, "approver": approver, **result})
-        if not dry_run:
-            be.commit()
+                approved_now.append({"name": name, "approver": approver})
+        commit("approvals", approved=approved_now)
 
         # 4. unpublish everything else (reversible; names recorded)
+        unpublished_now: list[dict[str, Any]] = []
         for name, row in sorted(existing.items()):
             if name in wanted_ids:
                 continue
@@ -246,14 +307,16 @@ def run_load(
                 "previous_status": row["status"],
                 "previous_approved": bool(row.get("approved_hash")),
                 "previous_approved_by": row.get("approved_by"),
+                **prior_approval(row),
                 "new_status": legacy_status,
                 "reason": "held resort article" if name in ours else "not an Azure Haven article",
             }
+            note_prior(report, name, entry)
             report["unpublished"].append(entry)
             if not dry_run:
                 be.set_status(name, legacy_status)
-        if not dry_run:
-            be.commit()
+                unpublished_now.append(entry)
+        commit("unpublish", unpublished=unpublished_now)
 
         # 5. verification: what the receptionist's search can now see
         report["verification"] = verify(be, sorted(wanted_ids), dry_run)
@@ -691,15 +754,36 @@ class MemoryBackend:
 # CLI and entry points
 
 
-def write_report(report: dict[str, Any], report_dir: str | None) -> str | None:
-    if not report_dir:
-        return None
-    d = Path(report_dir)
-    d.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    p = d / f"kb-load-{stamp}-{report['run_id']}.json"
-    p.write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    return str(p)
+def write_report_file(report: dict[str, Any], path: Path) -> None:
+    """Write the report atomically: temp file, flush, fsync, then replace the old one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps(report, indent=1, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+class ReportJournal:
+    """The load report file: one path, rewritten after every phase commit (``checkpoint``)."""
+
+    def __init__(self, report_dir: str | None) -> None:
+        self.report_dir = report_dir
+        self._path: Path | None = None
+
+    def path_for(self, report: dict[str, Any]) -> Path | None:
+        if not self.report_dir:
+            return None
+        if self._path is None:
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            self._path = Path(self.report_dir) / f"kb-load-{stamp}-{report['run_id']}.json"
+        return self._path
+
+    def __call__(self, report: dict[str, Any]) -> None:
+        path = self.path_for(report)
+        if path is not None:
+            write_report_file(report, path)
 
 
 def parse_extra_holds(text: str) -> dict[str, str]:
@@ -735,6 +819,7 @@ def run(
     except kb.DatasetError as exc:
         raise LoaderError(str(exc)) from exc
     be: Any = MemoryBackend() if offline else FrappeBackend(site)
+    journal = ReportJournal(report_dir)
     report = run_load(
         be,
         dataset,
@@ -742,8 +827,11 @@ def run(
         approver=approver,
         extra_holds=parse_extra_holds(exclude),
         legacy_status=legacy_status,
+        checkpoint=journal,
     )
-    report["report_file"] = write_report(report, report_dir)
+    path = journal.path_for(report)
+    report["report_file"] = str(path) if path is not None else None
+    journal(report)  # the final state; the phase checkpoints above already wrote the journal
     print(json.dumps(report, indent=1, ensure_ascii=False))
     if report.get("failed"):
         raise SystemExit(f"LOAD FAILED: {report['errors']}")
