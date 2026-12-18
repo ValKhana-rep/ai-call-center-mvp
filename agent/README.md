@@ -636,3 +636,19 @@ automated browser or LiveKit test. A basic voice call is not proof of a handoff:
 talking to the AI, or a person merely present in the room, proves nothing. Only a committed
 `handoff.complete` after the live-audio condition above sets `transferred`. Nothing in this slice
 was run against LiveKit, a browser or a Frappe site.
+
+## Recovery session (S1-5)
+
+When the AI takes the call back after a staff segment, the supervisor starts a new model session
+seeded from the call so far. The seed is one fenced `user` item (never a system, developer or
+assistant item) made of: the preamble, the Wren chat block when one is set (empty until S1-3 sets
+it), and a `CALL_SO_FAR` block with the escalation goal, the escalation reason, the booking under
+discussion (not confirmed), the last eight turns and the staff segment length. The block is
+sanitised and redacted, and capped at 8 KB. Verification is read from the server
+(`session.verification_state`) before the seed is built; anything but `verified` clears the
+runtime's local verification. The caller hears a fixed line before the hold (`ai.say:transition`)
+and a recovery line on the way back (`ai.say:recovery`); both use the agent's `generate_reply`
+fallback because no pre-rendered line audio exists yet. The only log line for the seed is
+`recovery.seeded`, with the origin, the reason, the turn count, presence flags for the goal,
+booking and staff marker, the verification status and the seed length in bytes. No turn, goal,
+summary or seed text is logged.
