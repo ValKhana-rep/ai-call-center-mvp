@@ -330,16 +330,19 @@ def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 	return rows[0]
 
 
-def _notify_warm_transfer(ticket: str, request_type: str, *, session_id: str, operation: str) -> None:
-	"""P2 staff join: a warm_transfer escalation notifies the eligible Front Desk staff. The Notification Log rows
-	are written in this escalation's transaction (a rolled-back escalation notifies nobody); the realtime
-	toast is sent after commit (notifications.md §2). Imported here because ``ai_call_center.handoff`` imports
-	this module."""
+def _own_warm_transfer(ticket: str, request_type: str, *, session_id: str) -> None:
+	"""S1-9, warm_transfer only: take the ticket for escalation ``n`` of this call (desk-methods.md §1) and write the
+	Front Desk Alert rows in this escalation's transaction (a rolled-back escalation notifies nobody). No realtime
+	ping is sent here: ``calls.set_call_live`` sends the ``waiting`` pings after the worker's own commit
+	(notifications.md §2). Imported here because ``ai_call_center.handoff`` imports this module."""
 	if request_type != "warm_transfer":
 		return
 	from ai_call_center import handoff as staff_handoff
 
-	staff_handoff.notify_escalation(ticket=ticket, session_id=session_id, operation=operation)
+	n = staff_handoff.escalation_number(session_id, ticket) + 1  # this operation is not committed yet
+	call_key = staff_handoff.call_key_of(session_id)
+	staff_handoff.take_ownership(ticket, call_key, n)
+	staff_handoff.notify_escalation(ticket=ticket, session_id=session_id, call_key=call_key, n=n)
 
 
 @ai_method(
@@ -389,7 +392,7 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 			handoff_type=request_type,
 			callback=request_type == "callback",
 		)
-		_notify_warm_transfer(name, request_type, session_id=caller.session_id, operation=op.name)
+		_own_warm_transfer(name, request_type, session_id=caller.session_id)
 		return _created(name, decision, caller, result(op, name))
 
 	def execute_existing(op: Any) -> journal.DomainResult:
@@ -413,7 +416,7 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 			frappe.db.set_value(TICKET, row.name, fields)
 		if request_type == "callback":
 			_assign_callback(str(row.name))
-		_notify_warm_transfer(str(row.name), request_type, session_id=caller.session_id, operation=op.name)
+		_own_warm_transfer(str(row.name), request_type, session_id=caller.session_id)
 		return journal.DomainResult(
 			data=result(op, str(row.name)),
 			target_doctype=TICKET,

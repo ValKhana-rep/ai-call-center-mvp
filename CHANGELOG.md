@@ -24,6 +24,14 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(receptionist): S1-9 escalation notices keyed by call and escalation (T0-2 knock-on, rounds 4-9)
+
+- **Activation, not escalation, sends the ping.** `ticket.escalate` (warm_transfer) takes ownership of the ticket for `(call_key, n)` (`acc_handoff_key`) and writes the Front Desk Alert rows only. `calls.set_call_live(ticket, live, n, epoch)` activates escalation `n` under the ticket row lock, with the activation guard (escalation closed, or superseded by another escalation), and sends the `waiting` pings after its own commit. A refused or replayed activation sends nothing.
+- **One join predicate.** `join_eligible(ticket, call_key, n)` gates `call_panel.join_view` (new `preparing` phase; `call_key` and `n` in the answer), `handoff.request_grant` (client-supplied `call_key` and `n`, 409 `call_not_live`), `handoff.validate` and `complete` (403 `grant_superseded`), `handoff.list_pending`, `call_notify.renotify` and every `waiting` publish.
+- **Escalation-scoped writes.** `reset_after_recovery`, `renotify`, `mark_unanswered`, `set_call_live(false)`, the stale-clear job and the grant claim act only on their own `(call_key, n)`. A late retry of escalation 1 after escalation 2 changes none of escalation 2's fields, grants, rows or toasts. New protected fields `acc_call_live_key` and `acc_handoff_key`; grants record `call_key` and `escalation`.
+- **Every realtime payload names its escalation** (`call_key`, `n`).
+- **Tests.** `test_s1_9_desk_notify` has 40 test methods; the shard manifest and `ci/frappe_min_tests.txt` are set to the module sum (1766). Not run locally (no Python on the authoring machine); CI is the proof.
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.

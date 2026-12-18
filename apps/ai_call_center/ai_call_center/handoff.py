@@ -32,9 +32,18 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import add_to_date, get_datetime, get_url, now_datetime
 
-from ai_call_center import boundary, journal, nod_mcp, sessions
+from ai_call_center import boundary, journal, nod_mcp, sessions, ticket_guard
 from ai_call_center.api.ticket import CLOSED_CATEGORY
-from ai_call_center.boundary import Conflict, InProgress, NotFound, PolicyRefused, trusted_write
+from ai_call_center.boundary import (
+	Conflict,
+	Field,
+	InProgress,
+	InvalidRequest,
+	NotFound,
+	PolicyRefused,
+	log_action,
+	trusted_write,
+)
 
 DOCTYPE = "AI Handoff Grant"
 TICKET = "HD Ticket"
@@ -59,7 +68,9 @@ ALREADY_TRANSFERRED = "handoff_already_transferred"
 STAFF_NOT_AUTHORIZED = "staff_not_authorized"
 PARTICIPANT_MISMATCH = "participant_mismatch"
 TOKEN_IN_QUERY = "secret_in_query_string"  # audited reason of boundary ``body_only`` fields (the token)
-CLAIMED_BY_OTHER = "handoff_already_claimed"  # another staff user holds a live grant for this ticket
+CLAIMED_BY_OTHER = "handoff_already_claimed"  # another staff user holds a live grant for this escalation
+CALL_NOT_LIVE = "call_not_live"  # request_grant: the escalation is not join-eligible (409 conflict)
+GRANT_SUPERSEDED = "grant_superseded"  # validate/complete: the grant's escalation is no longer the live one (403)
 
 # Realtime escalation notice (P2, staff join widget). ACC-namespaced: never Telephony's ``exotel_call``.
 CALL_ESCALATION_EVENT = "acc_call_escalation"
@@ -68,6 +79,13 @@ HANDOFF_ENABLED_CONF = "ai_call_center_handoff_enabled"  # site config: the brow
 HANDOFF_ENDPOINT_CONF = "ai_call_center_handoff_endpoint"  # worker room-token endpoint (http(s), private)
 LIVEKIT_URL_CONF = "ai_call_center_livekit_url"  # the LiveKit server URL the join page connects to (wss)
 NOTICE_TEXT = "A caller is waiting for a human. Open the ticket to join the call."  # fixed, caller-independent
+
+
+class CallNotLive(Conflict):
+	"""The escalation is not join-eligible right now (HTTP 409 `conflict`, desk-methods.md §1)."""
+
+	code = "conflict"
+	outcome = "conflict"
 
 
 class HandoffClaimed(Conflict):
@@ -160,6 +178,101 @@ def pending_handoff(ticket: str, *, lock: bool = False) -> tuple[str, str, str] 
 	return str(ops[0].session_id), str(ops[0].name), str(rows[0].ai_handoff_type or "")
 
 
+# --- escalation keys and the join predicate (notifications.md §6; desk-methods.md §4) -------------
+
+SESSION = "AI Session"
+KEY_SEP = ":"
+
+
+def escalation_key_of(call_key: str, n: int) -> str:
+	"""``<call_key>:<n>``: the value of ``acc_handoff_key`` and ``acc_call_live_key`` for one escalation."""
+	return f"{call_key}{KEY_SEP}{n}"
+
+
+def parse_escalation_key(value: Any) -> tuple[str, int] | None:
+	"""``(call_key, n)`` of a stored escalation key, or ``None`` when it is empty or malformed."""
+	if not value or not isinstance(value, str):
+		return None
+	call_key, _, number = value.rpartition(KEY_SEP)
+	if not call_key or not number.isdigit():
+		return None
+	return call_key, int(number)
+
+
+def call_key_of(session_id: str) -> str:
+	"""The call key of an AI session: its ``external_session_ref`` (the LiveKit room name, acc-call-<ULID>)."""
+	return str(frappe.db.get_value(SESSION, session_id, "external_session_ref") or "")
+
+
+def active_session_of_call(call_key: str) -> str | None:
+	"""The active AI session whose ``external_session_ref`` is ``call_key``, or ``None``."""
+	if not call_key:
+		return None
+	for name in frappe.get_all(
+		SESSION, filters={"external_session_ref": call_key}, pluck="name", order_by="creation desc, name desc"
+	):
+		if sessions.session_is_active(str(name)):
+			return str(name)
+	return None
+
+
+def lock_ticket_row(ticket: str) -> None:
+	"""The HD Ticket row lock (desk-methods.md §4 "Scoped writes"): every escalation-scoped writer takes it first."""
+	_lock_row("SELECT name FROM `tabHD Ticket` WHERE name = %s FOR UPDATE", ticket)
+
+
+def join_eligible(ticket: str, call_key: str, n: int) -> bool:
+	"""desk-methods.md §4 "One predicate": whether ``(call_key, n)`` may be joined on ``ticket`` right now.
+
+	True exactly when the ticket is owned by that escalation (``acc_handoff_key``), it is activated
+	(``acc_call_live`` and ``acc_call_live_key``), the call's session is active, and the ticket's pending
+	handoff is that session's live transfer for escalation ``n``. Callers that act on the answer take the
+	ticket row lock first (:func:`lock_ticket_row`); ``join_view`` reads it advisory."""
+	if not call_key or n < 1:
+		return False
+	key = escalation_key_of(call_key, n)
+	row = frappe.db.get_value(TICKET, ticket, ["acc_handoff_key", "acc_call_live", "acc_call_live_key"], as_dict=True)
+	if row is None or row.acc_handoff_key != key or not row.acc_call_live or row.acc_call_live_key != key:
+		return False
+	session_id = active_session_of_call(call_key)
+	if session_id is None:
+		return False
+	pending = pending_handoff(ticket)
+	if pending is None or pending[0] != session_id or pending[2] not in LIVE_TRANSFER_TYPES:
+		return False
+	return escalation_number(session_id, ticket) == n
+
+
+def escalation_closed(call_key: str, n: int) -> bool:
+	"""Whether a committed operation of escalation ``n`` closed it: ``live-<ck>-<n>-off``, ``reset-<ck>-<n>`` or
+	``unanswered-<ck>-<n>`` (the activation guard (c) of notifications.md §6)."""
+	keys = [f"live-{call_key}-{n}-off", f"reset-{call_key}-{n}", f"unanswered-{call_key}-{n}"]
+	return bool(
+		frappe.get_all(
+			"AI Operation",
+			filters={"idempotency_key": ["in", keys], "status": "committed"},
+			pluck="name",
+			limit=1,
+		)
+	)
+
+
+def revoke_escalation(call_key: str, n: int, *, reason: str, session_id: str | None = None) -> int:
+	"""Revoke the pending grants of ONE escalation ``(call_key, n)`` (desk-methods.md §4). A later escalation's
+	grants survive. Returns the count."""
+	filters: dict[str, Any] = {"call_key": call_key, "escalation": n, "status": "pending"}
+	if session_id is not None:
+		filters["session"] = session_id
+	revoked = 0
+	for name in frappe.get_all(DOCTYPE, filters=filters, pluck="name"):
+		doc = _locked_get(str(name))
+		if doc.status != "pending":
+			continue  # consumed or revoked concurrently: terminal, left as is
+		_revoke(doc, reason[:140])
+		revoked += 1
+	return revoked
+
+
 # --- grants ---------------------------------------------------------------------------------------
 
 
@@ -193,7 +306,9 @@ def _lock_row(sql: str, name: str) -> list[Any]:
 		raise InProgress(LOCKED) from None
 
 
-def issue(*, session_id: str, ticket: str, escalation_operation: str) -> tuple[Document, str]:
+def issue(
+	*, session_id: str, ticket: str, escalation_operation: str, call_key: str, escalation: int
+) -> tuple[Document, str]:
 	"""A pending grant for the CURRENT user (the staff user), session and ticket, plus the raw token
 	(returned once, never stored). Earlier pending grants of this user for this ticket are revoked
 	("a new request replaces the old one", docs/12 §1.10).
@@ -230,9 +345,12 @@ def issue(*, session_id: str, ticket: str, escalation_operation: str) -> tuple[D
 		raise NotFound(NO_PENDING_HANDOFF)  # completed, closed or replaced since the unlocked read
 	if pending[2] not in LIVE_TRANSFER_TYPES:
 		raise PolicyRefused(NOT_LIVE_TRANSFER)
-	# The claim: one live grant per call. Runs under the session lock (serialized with every other
-	# issuer of this call), so exactly one staff user can hold a grant; a second one is refused (409).
-	if _live_grant_of_other_user(user, session_id):
+	# desk-methods.md §1 (Sol round 9): the escalation the client named must be join-eligible, under the lock.
+	if not join_eligible(ticket, call_key, escalation):
+		raise CallNotLive(CALL_NOT_LIVE)
+	# The claim: one live grant per escalation (Sol round 5). Runs under the session lock (serialized with every
+	# other issuer of this call), so exactly one staff user can hold a grant; a second one is refused (409).
+	if _live_grant_of_other_user(user, session_id, call_key, escalation):
 		raise HandoffClaimed(CLAIMED_BY_OTHER)
 	handoff_token = secrets.token_urlsafe(TOKEN_BYTES)
 	doc = frappe.get_doc(
@@ -241,6 +359,8 @@ def issue(*, session_id: str, ticket: str, escalation_operation: str) -> tuple[D
 			"session": session_id,
 			"ticket": ticket,
 			"escalation_operation": escalation_operation,
+			"call_key": call_key,
+			"escalation": escalation,
 			"token_hash": token_hash(handoff_token),
 			"expires_at": add_to_date(now_datetime(), minutes=GRANT_TTL_MINUTES),
 		}
@@ -260,10 +380,12 @@ def find(handoff_token: Any, *, lock: bool = False) -> Document | None:
 	return _locked_get(str(name)) if lock else frappe.get_doc(DOCTYPE, name)
 
 
-def check(grant: Document | None, session_id: str, *, lock_ticket: bool = False) -> None:
+def check(grant: Document | None, session_id: str) -> None:
 	"""Refuse unless ``grant`` is usable NOW by the runtime bound to ``session_id`` (validate and
 	complete): same session, pending, unexpired, the ticket's handoff still pending in that session and
-	of a live-transfer type, and the staff user still authorized (fresh reads). Nothing is written."""
+	of a live-transfer type, the grant's escalation still join-eligible and still the pending handoff
+	operation (else 403 `grant_superseded`), and the staff user still authorized (fresh reads). Takes the
+	ticket row lock (desk-methods.md §4). Nothing is written."""
 	if grant is None or grant.session != session_id:
 		raise PolicyRefused(GRANT_NOT_FOUND)  # another session's grant looks like an unknown one
 	if grant.status == "consumed":
@@ -272,7 +394,8 @@ def check(grant: Document | None, session_id: str, *, lock_ticket: bool = False)
 		raise PolicyRefused(GRANT_REVOKED)
 	if not grant.expires_at or get_datetime(grant.expires_at) <= now_datetime():
 		raise PolicyRefused(GRANT_EXPIRED)
-	pending = pending_handoff(grant.ticket, lock=lock_ticket)
+	lock_ticket_row(grant.ticket)
+	pending = pending_handoff(grant.ticket)
 	if pending is None:
 		status = frappe.db.get_value(TICKET, grant.ticket, "ai_handoff_status")
 		raise PolicyRefused(ALREADY_TRANSFERRED if status == TRANSFERRED else NO_PENDING_HANDOFF)
@@ -280,6 +403,10 @@ def check(grant: Document | None, session_id: str, *, lock_ticket: bool = False)
 		raise PolicyRefused(NO_PENDING_HANDOFF)  # the ticket's handoff now belongs to another call
 	if pending[2] not in LIVE_TRANSFER_TYPES:
 		raise PolicyRefused(NOT_LIVE_TRANSFER)  # e.g. a later callback request replaced the transfer request
+	if pending[1] != grant.escalation_operation or not join_eligible(
+		grant.ticket, str(grant.call_key or ""), int(grant.escalation or 0)
+	):
+		raise PolicyRefused(GRANT_SUPERSEDED)  # the grant's escalation was replaced, retired or closed
 	if staff_refusal(grant.staff_user, fresh=True) or not ticket_permitted(grant.staff_user, grant.ticket):
 		raise PolicyRefused(STAFF_NOT_AUTHORIZED)
 
@@ -319,6 +446,22 @@ def pending_grants(session_id: str) -> list[Document]:
 	]
 
 
+def integer_field(low: int, high: int, *, required: bool = True) -> Field:
+	"""A request integer in [low, high]; a bool is never an integer here (desk-methods.md §4)."""
+
+	def parse(value: Any) -> int:
+		if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+			raise InvalidRequest("field_type")
+		return value
+
+	return Field(parse, required=required)
+
+
+def escalation_index() -> Field:
+	"""The escalation number n of a call (desk-methods.md §4): a required integer."""
+	return integer_field(1, 1_000_000)
+
+
 def display_name(user: str) -> str:
 	return str(frappe.db.get_value("User", user, "full_name") or user)
 
@@ -326,7 +469,7 @@ def display_name(user: str) -> str:
 # --- one claim per call; release; realtime escalation notice; join page view ----------------------
 
 
-def _live_grant_of_other_user(user: str, session_id: str) -> bool:
+def _live_grant_of_other_user(user: str, session_id: str, call_key: str, escalation: int) -> bool:
 	"""Whether another staff user holds a pending, unexpired grant for THIS CALL (``session_id``), on ANY of its
 	tickets: the claim is one live grant per call (docs/12 section 1.10), so a second ticket escalated by the
 	same call cannot give a second staff user a second grant into the same room. A grant of an EARLIER call on a
@@ -338,6 +481,8 @@ def _live_grant_of_other_user(user: str, session_id: str) -> bool:
 			DOCTYPE,
 			{
 				"session": session_id,
+				"call_key": call_key,
+				"escalation": escalation,
 				"status": "pending",
 				"staff_user": ["!=", user],
 				"expires_at": [">", now_datetime()],
@@ -425,25 +570,43 @@ UNANSWERED_SUBJECT = {
 STATUS_WAITING, STATUS_UNANSWERED, STATUS_ANSWERED = "waiting", "unanswered", "answered"
 
 
-def escalation_key(session_id: str, operation: str) -> str:
+def escalation_key(call_key: str, n: int) -> str:
 	"""The dedupe key of one escalation (one row per call, escalation and recipient): stored in
-	``email_header``, because Frappe ignores a preset name for Notification Log."""
-	return f"acc-call:{session_id}:{operation}"
+	``email_header``, because Frappe ignores a preset name for Notification Log (notifications.md §2)."""
+	return f"acc-call:{call_key}:{n}"
 
 
-def latest_escalation(ticket: str) -> tuple[str, str] | None:
-	"""``(session_id, operation)`` of the latest committed ``ticket.escalate`` that targets ``ticket``: the
-	escalation a call notice, a re-notice or an unanswered state is bound to (notifications.md §4)."""
-	rows = frappe.get_all(
-		"AI Operation",
-		filters={"kind": "ticket.escalate", "target_doctype": TICKET, "target_name": ticket, "status": "committed"},
-		fields=["name", "session_id"],
-		order_by="creation desc, name desc",
-		limit=1,
-	)
-	if not rows:
-		return None
-	return str(rows[0].session_id), str(rows[0].name)
+def take_ownership(ticket: str, call_key: str, n: int) -> None:
+	"""``ticket.escalate`` (warm_transfer), desk-methods.md §1: take ownership of ``ticket`` for ``(call_key, n)`` in the
+	caller's transaction, under the ticket row lock. A live key that names anything else (an earlier escalation
+	whose reset is delayed, or another call) is retired in the same transaction: the live fields are cleared,
+	that escalation's pending grants are revoked (``superseded``) and one audit row (``call_live_retired``) is written.
+	A committed replay never reaches here (the journal returns the stored result)."""
+	lock_ticket_row(ticket)
+	key = escalation_key_of(call_key, n)
+	row = frappe.db.get_value(TICKET, ticket, ["acc_call_live", "acc_call_live_key"], as_dict=True)
+	old = str(row.acc_call_live_key or "") if row else ""
+	if old and old != key:
+		parsed = parse_escalation_key(old)
+		revoked = revoke_escalation(parsed[0], parsed[1], reason="superseded") if parsed else 0
+		with ticket_guard.ai_ticket_write():
+			frappe.db.set_value(
+				TICKET,
+				ticket,
+				{"acc_call_live": 0, "acc_call_live_since": None, "acc_call_live_key": ""},
+				update_modified=False,
+			)
+		log_action(
+			action=ESCALATE_KIND,
+			result_code="ok",
+			outcome="success",
+			reason="call_live_retired",
+			target_doctype=TICKET,
+			target_name=ticket,
+			allowed_diff={"acc_call_live_key": [old, key], "grants_revoked": [None, revoked]},
+		)
+	with ticket_guard.ai_ticket_write():
+		frappe.db.set_value(TICKET, ticket, {"acc_handoff_key": key}, update_modified=False)
 
 
 def escalation_number(session_id: str, ticket: str) -> int:
@@ -476,20 +639,23 @@ def escalation_logs(ticket: str, key: str) -> list[dict[str, Any]]:
 	)
 
 
-def publish_call_state(ticket: str, epoch: int) -> None:
+def publish_call_state(ticket: str, epoch: int, call_key: str, n: int) -> None:
 	"""notifications.md §5: one content-free ping to the ticket's Desk form room, after commit, so an open form
-	re-reads ``call_panel.join_view``. Only the ticket id and the epoch: no caller text."""
-	frappe.realtime.publish_to_doc(TICKET, ticket, CALL_STATE_EVENT, {"epoch": epoch}, after_commit=True)
+	re-reads ``call_panel.join_view``. The ticket id is the room; the payload is the call key, the escalation
+	number and the epoch (no caller text)."""
+	frappe.realtime.publish_to_doc(
+		TICKET, ticket, CALL_STATE_EVENT, {"call_key": call_key, "n": n, "epoch": epoch}, after_commit=True
+	)
 
 
-def publish_status(ticket: str, status: str, users: list[str], epoch: int) -> None:
+def publish_status(ticket: str, status: str, users: list[str], epoch: int, call_key: str, n: int) -> None:
 	"""One ``acc_call_escalation`` realtime event per user, after commit, and the Desk form ping (waiting, answered,
-	unanswered). Content-free apart from the ticket id, the status word and the epoch (no caller text, no link:
-	the Notification Log row carries the link)."""
-	payload = {"ticket_id": ticket, "status": status, "epoch": epoch}
+	unanswered). Every payload names its escalation (``call_key``, ``n``; Sol round 7). Content-free apart from the
+	ticket id, the status word and the epoch (no caller text, no link: the Notification Log row carries the link)."""
+	payload = {"ticket_id": ticket, "call_key": call_key, "n": n, "status": status, "epoch": epoch}
 	for user in users:
 		frappe.publish_realtime(CALL_ESCALATION_EVENT, payload, user=user, after_commit=True)
-	publish_call_state(ticket, epoch)
+	publish_call_state(ticket, epoch, call_key, n)
 
 
 def insert_notice(user: str, ticket: str, key: str) -> None:
@@ -514,31 +680,21 @@ def insert_notice(user: str, ticket: str, key: str) -> None:
 	).insert(ignore_permissions=True)
 
 
-def notify_escalation(*, ticket: str, session_id: str | None = None, operation: str | None = None) -> list[str]:
-	"""Notify the eligible Front Desk staff of a waiting call on ``ticket``: one Alert Notification Log row per
-	recipient (deduplicated per escalation, notifications.md §2), then one realtime ``waiting`` event per
-	recipient after commit. Only when the browser handoff is enabled in site config (as before S1-9). The
-	rows are written in the escalation's transaction; the events only after it commits. NO caller free text
-	(summary, name, number or e-mail) is sent or stored: masking cannot recognise a personal name.
-	``session_id``/``operation`` default to the latest committed escalation of the ticket. Returns the recipients."""
+def notify_escalation(*, ticket: str, session_id: str, call_key: str, n: int) -> list[str]:
+	"""Write the Front Desk Alert rows of escalation ``n`` of ``call_key`` on ``ticket``: one Notification Log row per
+	eligible recipient, deduplicated per escalation (notifications.md §2). Rows only: the escalation transaction
+	sends NO realtime ping (it commits before the worker has activated the call; ``calls.set_call_live`` sends the
+	``waiting`` pings after its own commit). Only when the browser handoff is enabled in site config (as before
+	S1-9). No caller free text is stored. Returns the recipients."""
 	if not nod_mcp.flag_enabled(HANDOFF_ENABLED_CONF):
 		return []
-	if session_id is None or operation is None:
-		latest = latest_escalation(ticket)
-		if latest is None:
-			return []
-		session_id, operation = latest
 	lock_session(session_id)  # notifications.md §2: the dedupe read and the inserts run under the call's row lock
 	recipients = escalation_recipients(ticket)
-	key = escalation_key(session_id, operation)
+	key = escalation_key(call_key, n)
 	notified = {row["for_user"] for row in escalation_logs(ticket, key)}  # dedupe: one row per recipient
 	for user in recipients:
 		if user not in notified:
 			insert_notice(user, ticket, key)
-	# Called from ``ticket.escalate`` before that operation commits: it is the next escalation, so it counts too.
-	pending = frappe.db.get_value("AI Operation", operation, "status") == "pending"
-	epoch = escalation_number(session_id, ticket) + (1 if pending else 0)
-	publish_status(ticket, STATUS_WAITING, recipients, epoch)
 	return recipients
 
 

@@ -245,14 +245,17 @@ def log_call(
 
 
 # ===== S1-9: the "customer on the line" indicator (notifications.md §6) ==========================
-# ``calls.set_call_live``: the trusted runtime marks a ticket while a live escalation of this call targets it
-# (``live`` true at T10) and clears it (``live`` false) when the escalation ends. ``clear_stale_live`` is the
-# scheduled backstop. Both write the protected ``acc_call_live`` fields only inside ``ticket_guard.ai_ticket_write``.
+# ``calls.set_call_live``: the trusted runtime marks a ticket while escalation ``n`` of this call is live (``live``
+# true at T10) and clears it (``live`` false) when that escalation ends. ``clear_stale_live`` is the scheduled
+# backstop. All writes to the protected fields happen inside ``ticket_guard.ai_ticket_write`` under the HD Ticket
+# row lock, and only for the escalation's own key ``<call_key>:<n>``.
 
 LIVE_KIND = "calls.set_call_live"
 LIVE_EVENTS: tuple[str, ...] = ()  # no §4 event: the indicator is a Desk field, not a lifecycle row
 STALE_AFTER = timedelta(minutes=20)  # max_call_ms (15 min, call-state.md) + 5 min
 LIVE_STALE_REASON = "call_live_stale_cleared"
+ACTIVATION_CLOSED = "escalation_closed"  # guard (a)-(c): the call, the escalation or its closure says no
+ACTIVATION_SUPERSEDED = "superseded"  # guard (d): the ticket's handoff belongs to another escalation
 
 
 def _boolean() -> Field:
@@ -264,51 +267,119 @@ def _boolean() -> Field:
 	return Field(parse, required=True)
 
 
+def _integer(low: int, high: int, *, required: bool = True) -> Field:
+	def parse(value: Any) -> int:
+		if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+			raise InvalidRequest("field_type")
+		return value
+
+	return Field(parse, required=required)
+
+
+def _activation_refusal(session_id: str, ticket_id: str, call_key: str, n: int, handoff_key: Any) -> str | None:
+	"""notifications.md §6 "Activation guard": why escalation ``n`` may not be activated now, or ``None``.
+
+	(a) the bound session (its call key) is active, (b) escalation ``n`` is committed on this ticket, and (c) no
+	committed operation closed it (``live-<ck>-<n>-off``, ``reset-<ck>-<n>``, ``unanswered-<ck>-<n>``): refused as
+	``escalation_closed``. (d) the ticket's ``acc_handoff_key`` is ``<ck>:<n>``: refused as ``superseded``."""
+	from ai_call_center import handoff  # local: handoff imports api.ticket (module cycle)
+
+	if handoff.escalation_number(session_id, ticket_id) < n or handoff.escalation_closed(call_key, n):
+		return ACTIVATION_CLOSED
+	if str(handoff_key or "") != handoff.escalation_key_of(call_key, n):
+		return ACTIVATION_SUPERSEDED
+	return None
+
+
 @ai_method(
 	roles=(sessions.AI_TRUSTED_RUNTIME,),
 	methods=("POST",),
-	fields={"ticket_id": text(1, 140), "live": _boolean()},
+	fields={
+		"ticket_id": text(1, 140),
+		"live": _boolean(),
+		"n": _integer(1, 1_000_000),
+		"epoch": _integer(1, 1_000_000, required=False),
+	},
 	keyed=True,
 	session=sessions.REQUIRED,
 	runtime_only=True,
 )
-def set_call_live(ticket_id: str, live: bool) -> Outcome:
-	"""Set or clear ``acc_call_live`` on a ticket of this session (keyed; a ticket outside the session is
-	refused as ``ticket_out_of_scope``, identically for a missing one)."""
+def set_call_live(ticket_id: str, live: bool, n: int, epoch: int | None = None) -> Outcome:
+	"""Activate (``live`` true, needs ``epoch``) or clear escalation ``n`` of this call on a ticket of this session.
+
+	Keyed (``live-<call_key>-<n>-<on|off>``); a ticket outside the session is refused as ``ticket_out_of_scope``.
+	Activation sends the ``waiting`` pings of notifications.md §2 after its own commit, only when
+	``handoff.join_eligible`` holds for the escalation; a refused activation is a committed no-op with no ping."""
+	from ai_call_center import handoff  # local: handoff imports api.ticket (module cycle)
+
 	req = current_request()
 	if req is None or not req.session_id:
 		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
 	session_id = req.session_id
 	if not _ticket_in_session(session_id, ticket_id):
 		raise PolicyRefused("ticket_out_of_scope")
+	if live and epoch is None:
+		raise InvalidRequest("epoch_required")
+	call_key = handoff.call_key_of(session_id)
+	key = handoff.escalation_key_of(call_key, n)
+	epoch_value = int(epoch or 0)
 
 	def execute(op: Any) -> journal.DomainResult:
-		previous = frappe.db.get_value(TICKET, ticket_id, "acc_call_live") or 0
-		with ticket_guard.ai_ticket_write():
-			frappe.db.set_value(
-				TICKET,
-				ticket_id,
-				{
-					"acc_call_live": 1 if live else 0,
-					"acc_call_live_since": now_datetime() if live else None,
-					"ai_last_operation": op.name,  # names the call session that owns the flag (clear_stale_live)
-				},
-				update_modified=False,
-			)
-		from ai_call_center import handoff  # local: handoff imports api.ticket (module cycle)
-
-		epoch = handoff.escalation_number(session_id, ticket_id)
-		handoff.publish_call_state(ticket_id, epoch)  # notifications.md §5: the Desk form ping
+		handoff.lock_ticket_row(ticket_id)
+		row = frappe.db.get_value(
+			TICKET, ticket_id, ["acc_handoff_key", "acc_call_live", "acc_call_live_key"], as_dict=True
+		)
+		previous = int(row.acc_call_live or 0) if row else 0
+		if live:
+			refusal = _activation_refusal(session_id, ticket_id, call_key, n, row.acc_handoff_key if row else None)
+			if refusal is not None:
+				return journal.DomainResult(
+					data={"ticket_id": ticket_id, "live": bool(previous), "changed": False, "reason": refusal},
+					target_doctype=TICKET,
+					target_name=ticket_id,
+					allowed_diff={"reason": [None, refusal]},
+				)
+			with ticket_guard.ai_ticket_write():
+				frappe.db.set_value(
+					TICKET,
+					ticket_id,
+					{
+						"acc_call_live": 1,
+						"acc_call_live_since": now_datetime(),
+						"acc_call_live_key": key,
+						"ai_last_operation": op.name,  # names the call session that owns the flag (clear_stale_live)
+					},
+					update_modified=False,
+				)
+			if handoff.join_eligible(ticket_id, call_key, n):  # evaluated after its own write, before the ping
+				users = sorted(
+					{row_["for_user"] for row_ in handoff.escalation_logs(ticket_id, handoff.escalation_key(call_key, n))}
+				)
+				handoff.publish_status(ticket_id, handoff.STATUS_WAITING, users, epoch_value, call_key, n)
+			changed = True
+		else:
+			changed = bool(row) and str(row.acc_call_live_key or "") == key
+			if changed:
+				with ticket_guard.ai_ticket_write():
+					frappe.db.set_value(
+						TICKET,
+						ticket_id,
+						{"acc_call_live": 0, "acc_call_live_since": None, "acc_call_live_key": ""},
+						update_modified=False,
+					)
+				handoff.publish_call_state(
+					ticket_id, handoff.escalation_number(session_id, ticket_id), call_key, n
+				)
 		return journal.DomainResult(
-			data={"ticket_id": ticket_id, "live": bool(live)},
+			data={"ticket_id": ticket_id, "live": bool(live), "changed": changed, "n": n},
 			target_doctype=TICKET,
 			target_name=ticket_id,
-			allowed_diff={"acc_call_live": [int(previous), 1 if live else 0]},
+			allowed_diff={"acc_call_live": [previous, (1 if live else 0) if changed else previous]},
 		)
 
 	return journal.run_keyed(
 		kind=LIVE_KIND,
-		payload={"ticket_id": ticket_id, "live": live},
+		payload={"ticket_id": ticket_id, "live": live, "n": n, "epoch": epoch},
 		execute=execute,
 		target=(TICKET, ticket_id),
 		events=LIVE_EVENTS,
@@ -316,24 +387,34 @@ def set_call_live(ticket_id: str, live: bool) -> Outcome:
 
 
 def clear_stale_live() -> int:
-	"""Scheduled every 5 minutes: clear ``acc_call_live`` where the flag is older than :data:`STALE_AFTER` or the
-	call session that set it has ended. One ``AI Action Log`` row per clear (names and counts only).
+	"""Scheduled every 5 minutes: clear the live escalation where the flag is older than :data:`STALE_AFTER` or the
+	call session its key names has ended or expired. Locks each ticket and re-reads the key before clearing, so a
+	newer escalation activated meanwhile is left alone. One ``AI Action Log`` row per clear (names and counts only).
 	Returns the number of tickets cleared."""
+	from ai_call_center import handoff  # local: handoff imports api.ticket (module cycle)
+
 	cutoff = now_datetime() - STALE_AFTER
 	cleared = 0
 	for row in frappe.get_all(
 		TICKET,
 		filters={"acc_call_live": 1},
-		fields=["name", "acc_call_live_since", "ai_last_operation"],
+		fields=["name", "acc_call_live_since", "acc_call_live_key"],
 	):
-		owner = frappe.db.get_value("AI Operation", row.ai_last_operation, "session_id") if row.ai_last_operation else None
+		parsed = handoff.parse_escalation_key(row.acc_call_live_key)
 		stale = not row.acc_call_live_since or row.acc_call_live_since < cutoff
-		ended = not owner or not sessions.session_is_active(str(owner))
+		ended = parsed is None or handoff.active_session_of_call(parsed[0]) is None
 		if not (stale or ended):
 			continue
+		handoff.lock_ticket_row(row.name)
+		current = str(frappe.db.get_value(TICKET, row.name, "acc_call_live_key") or "")
+		if current != str(row.acc_call_live_key or ""):
+			continue  # a newer escalation was activated (or this one cleared) meanwhile: left alone
 		with ticket_guard.ai_ticket_write():
 			frappe.db.set_value(
-				TICKET, row.name, {"acc_call_live": 0, "acc_call_live_since": None}, update_modified=False
+				TICKET,
+				row.name,
+				{"acc_call_live": 0, "acc_call_live_since": None, "acc_call_live_key": ""},
+				update_modified=False,
 			)
 		log_action(
 			action=LIVE_KIND,
@@ -342,7 +423,7 @@ def clear_stale_live() -> int:
 			reason=LIVE_STALE_REASON,
 			target_doctype=TICKET,
 			target_name=row.name,
-			allowed_diff={"acc_call_live": [1, 0]},
+			allowed_diff={"acc_call_live": [1, 0], "acc_call_live_key": [current, ""]},
 		)
 		cleared += 1
 	return cleared

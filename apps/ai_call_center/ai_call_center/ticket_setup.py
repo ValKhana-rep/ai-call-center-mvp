@@ -32,6 +32,8 @@ AI_TICKET_FIELDS = (
 	"ai_callback",  # callback flag: owned by the native Front Desk callback rule (Council C4, A-5)
 	"acc_call_live",  # a live escalation of an open call targets this ticket (notifications.md §6)
 	"acc_call_live_since",
+	"acc_call_live_key",  # <call_key>:<n> of the live escalation (notifications.md §6)
+	"acc_handoff_key",  # <call_key>:<n> of the escalation that owns the handoff (desk-methods.md §4)
 )
 CALLBACK_RULE = "Front Desk - Callbacks"  # native Assignment Rule name; created once, never deleted
 ASSIGNMENT_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -115,6 +117,24 @@ def custom_fields() -> dict[str, list[dict]]:
 				"fieldname": "acc_call_live_since",
 				"label": "Customer On The Line Since",
 				"insert_after": "acc_call_live",
+			},
+			{
+				"fieldtype": "Data",
+				"read_only": 1,
+				"no_copy": 1,
+				"fieldname": "acc_call_live_key",
+				"label": "Live Escalation Key",
+				"insert_after": "acc_call_live_since",
+				"description": "<call_key>:<n> of the live escalation (empty when not live)",
+			},
+			{
+				"fieldtype": "Data",
+				"read_only": 1,
+				"no_copy": 1,
+				"fieldname": "acc_handoff_key",
+				"label": "Handoff Escalation Key",
+				"insert_after": "acc_call_live_key",
+				"description": "<call_key>:<n> of the escalation that owns the handoff",
 			},
 		]
 	}

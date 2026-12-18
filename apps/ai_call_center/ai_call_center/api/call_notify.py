@@ -2,16 +2,18 @@
 
 Both are trusted-runtime methods (``AI Trusted Runtime``, bound ``X-AI-Session`` this runtime started), keyed,
 and scoped to a ticket that a committed AI Operation of the same session targets (``calls._ticket_in_session``;
-any other ticket is 403 ``policy_refused`` ``ticket_out_of_scope``). The escalation they act on is the latest
-committed ``ticket.escalate`` of the session against that ticket, so the Notification Log rows they change are
-the rows of that one escalation (the dedupe key in ``email_header``), never another call's.
+any other ticket is 403 ``policy_refused`` ``ticket_out_of_scope``). Both act on ONE escalation, named by its
+number ``n`` and the session's call key (``<call_key>:<n>``), so a late retry of an earlier escalation never
+touches a newer one (Sol rounds 8-9).
 
-* ``renotify``: at T30 an unanswered-yet escalation is re-announced. Existing rows are set back to unread and
-  every eligible recipient gets the ``waiting`` event again; a recipient who became eligible gets one new row.
-  Skipped (``notified`` 0) while someone holds a live grant for the ticket (somebody is admitting).
-* ``mark_unanswered``: the escalation ended without a completed admission. Every row of the escalation gets the
-  missed-call subject and is set unread, and each recipient gets an ``unanswered`` event that dismisses the
-  open toasts. ``reason`` is ``unanswered`` or ``guest_left``.
+* ``renotify``: at T30 an unanswered-yet escalation is re-announced, under the ticket lock, only while
+  ``handoff.join_eligible`` holds for ``(call_key, n)``; otherwise a committed no-op ``not_live`` with no row change
+  and no ping. Existing rows are set back to unread and every eligible recipient gets the ``waiting`` event again
+  with the request's ``epoch``; a recipient who became eligible gets one new row. Skipped while someone holds a
+  pending grant of this escalation (somebody is admitting).
+* ``mark_unanswered``: the escalation ended without a completed admission. Every row of THIS escalation gets the
+  missed-call subject and is set unread, and each recipient gets an ``unanswered`` event (with ``call_key`` and
+  ``n``) that dismisses the matching open toasts. ``reason`` is ``unanswered`` or ``guest_left``.
 """
 
 from __future__ import annotations
@@ -38,47 +40,47 @@ def _bound_session() -> str:
 	return str(req.session_id)
 
 
-def _scoped_escalation(session_id: str, ticket_id: str) -> str:
-	"""The latest committed ``ticket.escalate`` of this session against ``ticket_id``: refused as one identical
-	``ticket_out_of_scope`` when the ticket is not of this session or the call never escalated it."""
+def _in_scope(session_id: str, ticket_id: str) -> None:
+	"""The ticket must be one this call's committed AI operations target, else one identical refusal."""
 	if not _ticket_in_session(session_id, ticket_id):
 		raise PolicyRefused("ticket_out_of_scope")
-	rows = frappe.get_all(
-		"AI Operation",
-		filters={
-			"kind": "ticket.escalate",
-			"session_id": session_id,
-			"target_doctype": TICKET,
-			"target_name": ticket_id,
-			"status": "committed",
-		},
-		fields=["name"],
-		order_by="creation desc, name desc",
-		limit=1,
-	)
-	if not rows:
-		raise PolicyRefused("ticket_out_of_scope")
-	return str(rows[0].name)
 
 
 @ai_method(
 	roles=(sessions.AI_TRUSTED_RUNTIME,),
 	methods=("POST",),
-	fields={"ticket_id": text(1, 140)},
+	fields={
+		"ticket_id": text(1, 140),
+		"n": handoff.escalation_index(),
+		"epoch": handoff.integer_field(1, 1_000_000),
+	},
 	keyed=True,
 	session=sessions.REQUIRED,
 	runtime_only=True,
 )
-def renotify(ticket_id: str) -> Outcome:
-	"""Re-announce the waiting escalation to every eligible recipient (keyed; once per escalation)."""
+def renotify(ticket_id: str, n: int, epoch: int) -> Outcome:
+	"""Re-announce escalation ``n`` to every eligible recipient (keyed; once per escalation)."""
 	session_id = _bound_session()
-	escalation = _scoped_escalation(session_id, ticket_id)
+	_in_scope(session_id, ticket_id)
+	call_key = handoff.call_key_of(session_id)
 
 	def execute(_op: Any) -> journal.DomainResult:
 		handoff.lock_session(session_id)  # notifications.md §2: row reads and writes run under the call's lock
-		admitting = any(grant.ticket == ticket_id for grant in handoff.pending_grants(session_id))
+		handoff.lock_ticket_row(ticket_id)
+		if not handoff.join_eligible(ticket_id, call_key, n):
+			# notifications.md §3: a committed no-op, no row change and no ping
+			return journal.DomainResult(
+				data={"ticket_id": ticket_id, "notified": 0, "changed": False, "reason": "not_live"},
+				target_doctype=TICKET,
+				target_name=ticket_id,
+				allowed_diff={"notified": [None, 0]},
+			)
+		admitting = any(
+			grant.ticket == ticket_id and grant.call_key == call_key and grant.escalation == n
+			for grant in handoff.pending_grants(session_id)
+		)
 		recipients = handoff.escalation_recipients(ticket_id)
-		key = handoff.escalation_key(session_id, escalation)
+		key = handoff.escalation_key(call_key, n)
 		notified = 0
 		if not admitting:
 			existing = handoff.escalation_logs(ticket_id, key)
@@ -89,10 +91,9 @@ def renotify(ticket_id: str) -> Outcome:
 				if user not in known:
 					handoff.insert_notice(user, ticket_id, key)
 			notified = len(recipients)
-			epoch = handoff.escalation_number(session_id, ticket_id)
-			handoff.publish_status(ticket_id, handoff.STATUS_WAITING, recipients, epoch)
+			handoff.publish_status(ticket_id, handoff.STATUS_WAITING, recipients, epoch, call_key, n)
 		return journal.DomainResult(
-			data={"ticket_id": ticket_id, "notified": notified, "admitting": admitting},
+			data={"ticket_id": ticket_id, "notified": notified, "admitting": admitting, "changed": True},
 			target_doctype=TICKET,
 			target_name=ticket_id,
 			allowed_diff={"notified": [None, notified]},
@@ -100,7 +101,7 @@ def renotify(ticket_id: str) -> Outcome:
 
 	return journal.run_keyed(
 		kind=RENOTIFY_KIND,
-		payload={"ticket_id": ticket_id},
+		payload={"ticket_id": ticket_id, "n": n, "epoch": epoch},
 		execute=execute,
 		target=(TICKET, ticket_id),
 		events=EVENTS,
@@ -110,28 +111,39 @@ def renotify(ticket_id: str) -> Outcome:
 @ai_method(
 	roles=(sessions.AI_TRUSTED_RUNTIME,),
 	methods=("POST",),
-	fields={"ticket_id": text(1, 140), "reason": choice(UNANSWERED_REASONS)},
+	fields={
+		"ticket_id": text(1, 140),
+		"reason": choice(UNANSWERED_REASONS),
+		"n": handoff.integer_field(1, 1_000_000, required=False),
+	},
 	keyed=True,
 	session=sessions.REQUIRED,
 	runtime_only=True,
 )
-def mark_unanswered(ticket_id: str, reason: str) -> Outcome:
-	"""Mark the escalation unanswered: every row of this escalation gets the missed-call subject and is unread;
-	each recipient's open toast is dismissed by an ``unanswered`` event (keyed; once per escalation)."""
+def mark_unanswered(ticket_id: str, reason: str, n: int | None = None) -> Outcome:
+	"""Mark escalation ``n`` unanswered: its rows get the missed-call subject and are unread; each recipient's
+	open toast is dismissed by an ``unanswered`` event carrying ``call_key`` and ``n`` (keyed; once per escalation).
+	``n`` defaults to the call's latest committed escalation of the ticket. Changes no ticket field."""
 	session_id = _bound_session()
-	escalation = _scoped_escalation(session_id, ticket_id)
+	_in_scope(session_id, ticket_id)
+	call_key = handoff.call_key_of(session_id)
+	latest = handoff.escalation_number(session_id, ticket_id)
+	number = latest if n is None else n
+	if not 1 <= number <= latest:
+		raise PolicyRefused("ticket_out_of_scope")  # an escalation this call never made on this ticket
 
 	def execute(_op: Any) -> journal.DomainResult:
-		key = handoff.escalation_key(session_id, escalation)
+		handoff.lock_session(session_id)
+		handoff.lock_ticket_row(ticket_id)
+		key = handoff.escalation_key(call_key, number)
 		rows = handoff.escalation_logs(ticket_id, key)
 		subject = handoff.UNANSWERED_SUBJECT[reason].format(ticket=ticket_id)
 		for row in rows:
 			frappe.db.set_value(handoff.NOTIFICATION_LOG, row["name"], {"subject": subject, "read": 0})
 		users = sorted({row["for_user"] for row in rows})
-		epoch = handoff.escalation_number(session_id, ticket_id)
-		handoff.publish_status(ticket_id, handoff.STATUS_UNANSWERED, users, epoch)
+		handoff.publish_status(ticket_id, handoff.STATUS_UNANSWERED, users, latest, call_key, number)
 		return journal.DomainResult(
-			data={"ticket_id": ticket_id, "updated": len(rows), "reason": reason},
+			data={"ticket_id": ticket_id, "updated": len(rows), "reason": reason, "n": number},
 			target_doctype=TICKET,
 			target_name=ticket_id,
 			allowed_diff={"notifications_updated": [None, len(rows)], "reason": [None, reason]},
@@ -139,7 +151,7 @@ def mark_unanswered(ticket_id: str, reason: str) -> Outcome:
 
 	return journal.run_keyed(
 		kind=UNANSWERED_KIND,
-		payload={"ticket_id": ticket_id, "reason": reason},
+		payload={"ticket_id": ticket_id, "reason": reason, "n": number},
 		execute=execute,
 		target=(TICKET, ticket_id),
 		events=EVENTS,

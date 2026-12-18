@@ -96,7 +96,29 @@ class HandoffTestCase(BoundaryTestCase):
 		data = response.message["data"]
 		self.assertIn(data["handoff_status"], ("requested", "queued"))
 		self.tickets.tickets.add(str(data["ticket_id"]))
+		if request_type == "warm_transfer":
+			# S1-9: a warm transfer is joinable only once the worker activates it (desk-methods.md §4); the
+			# fixture plays the worker's T10 step for escalation 1 so the grant tests start from a live call.
+			self.activate(session, str(data["ticket_id"]), 1)
 		return str(data["ticket_id"])
+
+	def activate(self, session: dict[str, str], ticket: str, n: int) -> None:
+		"""The trusted runtime's T10 activation of escalation ``n`` (calls.set_call_live, keyed)."""
+		response = self.runtime_call(
+			"calls.set_call_live",
+			{"ticket_id": ticket, "live": True, "n": n, "epoch": 1},
+			session=session,
+			keyed=True,
+		)
+		self.assertEqual(response.status, 200, response.body)
+
+	def escalation_of(self, ticket: str) -> dict[str, Any]:
+		"""Test helper: the ``call_key`` and ``n`` the ticket's handoff names (the client sends these; the server never
+		derives them)."""
+		frappe.db.rollback()
+		key = frappe.db.get_value(TICKET, ticket, "acc_handoff_key") or ""
+		call_key, _, number = str(key).rpartition(":")
+		return {"call_key": call_key, "n": int(number or 0)}
 
 	def ticket_status(self, ticket: str) -> str | None:
 		frappe.db.rollback()
@@ -108,6 +130,8 @@ class HandoffTestCase(BoundaryTestCase):
 
 	def staff(self, principal: Principal, body: dict[str, Any], *, label: str = "staff") -> Any:
 		headers = {**principal.auth, **self.residue.correlation(label)}
+		if "ticket_id" in body and "call_key" not in body:
+			body = {**body, **self.escalation_of(str(body["ticket_id"]))}
 		return http("POST", f"{PATH}request_grant", headers=headers, json_body=body)
 
 	def request_grant(self, ticket: str, principal: Principal | None = None) -> dict[str, Any]:
@@ -317,12 +341,12 @@ class TestHappyPath(HandoffTestCase):
 		headers = {**self.agent.auth, **self.residue.correlation("race-1")}
 		with patch.object(handoff_api, "rfc3339", park_first_issuer):
 			first_thread, first_box = start_http(
-				"POST", f"{PATH}request_grant", headers=headers, json_body={"ticket_id": ticket}
+				"POST", f"{PATH}request_grant", headers=headers, json_body={"ticket_id": ticket, **self.escalation_of(ticket)}
 			)
 			self.assertTrue(reached.wait(60), "the first issuer never reached its parking point")
 			second_headers = {**self.agent.auth, **self.residue.correlation("race-2")}
 			second_thread, second_box = start_http(
-				"POST", f"{PATH}request_grant", headers=second_headers, json_body={"ticket_id": ticket}
+				"POST", f"{PATH}request_grant", headers=second_headers, json_body={"ticket_id": ticket, **self.escalation_of(ticket)}
 			)
 			wait_for_lock_waiter("%tabAI Session%FOR UPDATE%")  # the second one waits for the first
 			release.set()

@@ -91,7 +91,9 @@ class EscalationNoticeTests(HandoffTestCase):
 			patch.object(handoff, "escalation_recipients", return_value=[self.agent.user]),
 			patch("frappe.publish_realtime") as publish,
 		):
-			self.escalate_with_summary(session, summary, request_type)
+			ticket = self.escalate_with_summary(session, summary, request_type)
+			if request_type == "warm_transfer":
+				self.activate(session, ticket, 1)  # S1-9: the waiting pings are sent by the worker's activation
 		return escalation_notices(publish), seen
 
 	def test_the_notice_reaches_only_eligible_team_members(self) -> None:
@@ -121,7 +123,8 @@ class EscalationNoticeTests(HandoffTestCase):
 			patch.object(handoff, "escalation_recipients", return_value=[self.agent.user]),
 			patch("frappe.publish_realtime") as publish,
 		):
-			self.escalate_with_summary(session, summary, "warm_transfer")
+			ticket = self.escalate_with_summary(session, summary, "warm_transfer")
+			self.activate(session, ticket, 1)  # S1-9: the waiting pings are sent by the worker's activation
 		events = [call.args[0] for call in publish.call_args_list]
 		self.assertNotIn("exotel_call", events)
 		notices = escalation_notices(publish)
@@ -140,7 +143,11 @@ class EscalationNoticeTests(HandoffTestCase):
 		frappe.db.set_value("HD Ticket", ticket, "agent_group", team)
 		frappe.db.commit()
 		with patch.dict(frappe.conf, ENABLED), patch("frappe.publish_realtime") as publish:
-			recipients = handoff.notify_escalation(ticket=ticket)
+			call_key = handoff.call_key_of(self.session_name(session))
+			recipients = handoff.notify_escalation(
+				ticket=ticket, session_id=self.session_name(session), call_key=call_key, n=1
+			)
+			self.activate(session, ticket, 1)  # the waiting pings are sent by the activation (after its commit)
 		self.assertEqual(recipients, [agent.user])
 		self.assertEqual(publish.call_count, 1)
 		args, kwargs = publish.call_args
@@ -148,9 +155,10 @@ class EscalationNoticeTests(HandoffTestCase):
 		self.assertEqual(kwargs, {"user": agent.user, "after_commit": True})
 		payload = args[1]
 		# S1-9 (notifications.md §2): ticket id, status word and epoch only; the link lives in the Notification Log row.
-		self.assertEqual(set(payload), {"ticket_id", "status", "epoch"})
+		self.assertEqual(set(payload), {"ticket_id", "call_key", "n", "status", "epoch"})  # Sol round 7
 		self.assertEqual(payload["ticket_id"], ticket)
 		self.assertEqual(payload["status"], "waiting")
+		self.assertEqual(payload["n"], 1)
 		# No caller free text of any kind: not the name, the number, the e-mail or the secret.
 		rendered = repr(payload)
 		for leaked in ("Zebediah", "Quillfeather", "7946", "@", "jane.doe", "hunter2x9"):
@@ -350,14 +358,14 @@ class AtomicClaimTests(HandoffTestCase):
 				"POST",
 				f"{PATH}request_grant",
 				headers={**self.agent.auth, **self.residue.correlation("claim-1")},
-				json_body={"ticket_id": ticket},
+				json_body={"ticket_id": ticket, **self.escalation_of(ticket)},
 			)
 			self.assertTrue(reached.wait(60), "the first claim never reached its parking point")
 			second_thread, second_box = start_http(
 				"POST",
 				f"{PATH}request_grant",
 				headers={**self.second.auth, **self.residue.correlation("claim-2")},
-				json_body={"ticket_id": ticket},
+				json_body={"ticket_id": ticket, **self.escalation_of(ticket)},
 			)
 			wait_for_lock_waiter("%tabAI Session%FOR UPDATE%")
 			release.set()

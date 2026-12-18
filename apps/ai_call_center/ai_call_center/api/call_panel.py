@@ -30,6 +30,7 @@ ROOM_TOKEN_SUFFIX = "/handoff/room-token"
 CALL_ACTION_SUFFIX = "/handoff/call-action"
 PHASE_WAITING = "waiting"
 PHASE_TRANSFERRED = "transferred"
+PHASE_PREPARING = "preparing"  # owned and pending, activation not yet committed (notifications.md §2)
 
 
 def _staff_user() -> str:
@@ -39,17 +40,25 @@ def _staff_user() -> str:
 	return user
 
 
-def _phase(ticket: str) -> str | None:
-	"""``waiting`` while a live escalation is pending, ``transferred`` after an admission, else ``None``."""
-	row = frappe.db.get_value(TICKET, ticket, ["ai_handoff_status"], as_dict=True)
+def _call(ticket: str) -> tuple[str, str, int] | None:
+	"""``(phase, call_key, n)`` of the escalation that owns the ticket's handoff (desk-methods.md §2), or ``None``:
+	``transferred`` once its admission completed; ``waiting`` while it is join-eligible (the one predicate);
+	``preparing`` while its live transfer is pending but not yet activated; else ``None``."""
+	row = frappe.db.get_value(TICKET, ticket, ["ai_handoff_status", "acc_handoff_key"], as_dict=True)
 	if row is None:
 		return None
+	owned = handoff.parse_escalation_key(row.acc_handoff_key)
+	if owned is None:
+		return None
+	call_key, n = owned
 	if row.ai_handoff_status == handoff.TRANSFERRED:
-		return PHASE_TRANSFERRED
+		return PHASE_TRANSFERRED, call_key, n
 	pending = handoff.pending_handoff(ticket)
-	if pending is not None and pending[2] in handoff.LIVE_TRANSFER_TYPES:
-		return PHASE_WAITING
-	return None
+	if pending is None or pending[2] not in handoff.LIVE_TRANSFER_TYPES:
+		return None
+	if handoff.join_eligible(ticket, call_key, n):
+		return PHASE_WAITING, call_key, n
+	return PHASE_PREPARING, call_key, n
 
 
 def _admitted(ticket: str, user: str) -> bool:
@@ -70,9 +79,10 @@ def join_view(ticket_id: str) -> dict[str, Any]:
 	user = _staff_user()
 	if not handoff.ticket_permitted(user, ticket_id):
 		raise NotFound("ticket_not_visible")
-	phase = _phase(ticket_id)
-	if phase is None:
+	found = _call(ticket_id)
+	if found is None:
 		raise NotFound("no_call")
+	phase, call_key, n = found
 	doc = frappe.get_doc(TICKET, ticket_id)
 	doc.check_permission("read")
 	customer = ""
@@ -86,7 +96,12 @@ def join_view(ticket_id: str) -> dict[str, Any]:
 		"team": str(doc.agent_group or ""),
 		"customer": customer,
 		"display_name": handoff.display_name(user),
-		"call": {"phase": phase, "admitted": phase == PHASE_TRANSFERRED and _admitted(ticket_id, user)},
+		"call": {
+			"phase": phase,
+			"call_key": call_key,
+			"n": n,
+			"admitted": phase == PHASE_TRANSFERRED and _admitted(ticket_id, user),
+		},
 	}
 
 
