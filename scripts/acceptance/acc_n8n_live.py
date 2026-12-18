@@ -475,7 +475,10 @@ def _run_check(args: argparse.Namespace) -> int:
         write_bundle(
             Path(args.run_dir),
             {
-                "group-e-check.json": json.dumps(result, indent=2, sort_keys=True) + "\n",
+                "group-e-check.json": json.dumps(
+                    {"schema": CHECK_SCHEMA, **result}, indent=2, sort_keys=True
+                )
+                + "\n",
                 "group-e-evidence.md": render_markdown(records, title="S3-14 Group E acceptance"),
             },
         )
