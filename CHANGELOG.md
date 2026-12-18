@@ -872,3 +872,8 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Review fixes: the `bench` fallback runs the demo-site assertion and must list the same newest AI Sessions (name and creation, read-only, nothing written) as the HTTP read-back before its values count (round 2); unreadable holiday rows are INDETERMINATE; evidence never carries exception messages, unexpected Event names or unmasked Appointment names.
 - `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
 - Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.
+
+## Unreleased: feat(receptionist): S1-7 TP and CRM call logs (`acc-receptionist/1`)
+
+- `calls.start_call_log` (keyed `start-<call_key>`) creates the native `TP Call Log` and `CRM Call Log` at connect (`In Progress`, committed); `calls.end_call_log` (keyed `end-<call_key>`) finalises both once: status, full duration, receiver = the consumed-grant staff user, a Deal reference only from the verified Contact. Rows are `AI-CALL-<session_id>` and `AI-CRM-CALL-<session_id>`; the CRM row uses the `0` placeholder numbers and no CRM Lead is created.
+- `CRM Call Log` write guard (`guard_crm_call_log_write`, audited as `ai_crm_call_log_*`); CRM Call Log added to the Insights protected tables.

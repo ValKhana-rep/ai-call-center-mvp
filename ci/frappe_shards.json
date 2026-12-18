@@ -219,6 +219,10 @@
       "tests": 6,
       "seconds": 4.8
     },
+    "ai_call_center.tests.test_s17_call_logs": {
+      "tests": 20,
+      "seconds": 12
+    },
     "ai_call_center.tests.test_sec02a_contracts": {
       "tests": 14,
       "seconds": 15.6

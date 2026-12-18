@@ -70,7 +70,9 @@ INSIGHTS_ROLES = ("Insights User", "Insights Admin")
 
 # Protected tables: the ACC protected and audited DocTypes (boundary.AUDITED_DOCTYPES), plus the
 # native tables that hold call, appointment, ticket and contact data. Any "AI " table is protected too.
-NATIVE_PROTECTED_TABLES = frozenset({"TP Call Log", "HD Ticket", "Appointment", "Contact"})
+NATIVE_PROTECTED_TABLES = frozenset(
+	{"TP Call Log", "CRM Call Log", "HD Ticket", "Appointment", "Contact"}
+)
 
 # Roles that open AI-assistant or Flow access. Owner decision 4 (2026-12-10): an Insights role never
 # grants them. AI access comes only from the separately authorized Flow role.

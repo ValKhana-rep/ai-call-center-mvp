@@ -55,7 +55,7 @@ MEDIUM = "AI Receptionist"
 OUTCOMES = sessions.OUTCOMES
 
 
-def _timestamp() -> Field:
+def _timestamp(*, required: bool = True) -> Field:
 	"""RFC3339 with an offset, normalized to UTC (naive timestamps are refused)."""
 
 	def parse(value: Any) -> datetime:
@@ -72,7 +72,7 @@ def _timestamp() -> Field:
 		except OverflowError, ValueError:
 			raise InvalidRequest("invalid_timestamp") from None  # e.g. 0001-01-01T00:00:00+14:00
 
-	return Field(parse, required=True)
+	return Field(parse, required=required)
 
 
 def _check_interval(started_at: datetime, ended_at: datetime) -> None:
