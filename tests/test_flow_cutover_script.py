@@ -140,7 +140,7 @@ exit 0
 """
 )
 
-FAKE_CURL ="#!/usr/bin/env bash\necho 200\nexit 0\n"
+FAKE_CURL = "#!/usr/bin/env bash\necho 200\nexit 0\n"
 SHIM_PYTHON3 = '#!/bin/sh\nexec "{interp}" "$@"\n'
 
 pytestmark = pytest.mark.skipif(
@@ -193,31 +193,77 @@ class Stack:
         self.put("url", "http://127.0.0.1:8000\n")
         self.put("pilot", "1\n")
         self.put("redis-daemon-hash", EXPECTED_REDIS_HASH + "\n")
-        self.put("activity.json", json.dumps(
-            {"running": 0, "paused": 0, "daemon": "down", "pilot": True, "paused_runs": []}) + "\n")
-        self.put("migrate-dry.json", json.dumps({
-            "status": "dry_run", "target_host": "backend:8000",
-            "to_rewrite": [{"sid": "S0", "rel": "private/flow/sessions/p/S0.meta.json",
-                            "old_host": "127.0.0.1:8000", "new_host": "backend:8000"}],
-            "current": [], "other_host": [], "no_callback": [], "unreadable": [],
-        }) + "\n")
-        self.put("migrate-apply.json", json.dumps({
-            "status": "applied", "counts": {"rewritten": 1}, "sids": ["S0"],
-            "backup": "private/backups/flow-callback-migration-20261218T000000Z",
-            "manifest": MANIFEST_REL,
-        }) + "\n")
+        self.put(
+            "activity.json",
+            json.dumps(
+                {"running": 0, "paused": 0, "daemon": "down", "pilot": True, "paused_runs": []}
+            )
+            + "\n",
+        )
+        self.put(
+            "migrate-dry.json",
+            json.dumps(
+                {
+                    "status": "dry_run",
+                    "target_host": "backend:8000",
+                    "to_rewrite": [
+                        {
+                            "sid": "S0",
+                            "rel": "private/flow/sessions/p/S0.meta.json",
+                            "old_host": "127.0.0.1:8000",
+                            "new_host": "backend:8000",
+                        }
+                    ],
+                    "current": [],
+                    "other_host": [],
+                    "no_callback": [],
+                    "unreadable": [],
+                }
+            )
+            + "\n",
+        )
+        self.put(
+            "migrate-apply.json",
+            json.dumps(
+                {
+                    "status": "applied",
+                    "counts": {"rewritten": 1},
+                    "sids": ["S0"],
+                    "backup": "private/backups/flow-callback-migration-20261218T000000Z",
+                    "manifest": MANIFEST_REL,
+                }
+            )
+            + "\n",
+        )
         # the session meta still holds the loopback callback until the apply
         self.put("callback", "loopback\n")
-        self.put("inv-migrated.json", json.dumps({
-            "status": "dry_run", "target_host": "backend:8000", "to_rewrite": [],
-            "current": ["S0"], "other_host": [], "no_callback": [], "unreadable": [],
-        }) + "\n")
-        self.put("verify.json", json.dumps({
-            "status": "checked",
-            "sessions": {
-                "S0": {"load": "loaded", "callback_host": "backend:8000", "sync": "synced"}
-            },
-        }) + "\n")
+        self.put(
+            "inv-migrated.json",
+            json.dumps(
+                {
+                    "status": "dry_run",
+                    "target_host": "backend:8000",
+                    "to_rewrite": [],
+                    "current": ["S0"],
+                    "other_host": [],
+                    "no_callback": [],
+                    "unreadable": [],
+                }
+            )
+            + "\n",
+        )
+        self.put(
+            "verify.json",
+            json.dumps(
+                {
+                    "status": "checked",
+                    "sessions": {
+                        "S0": {"load": "loaded", "callback_host": "backend:8000", "sync": "synced"}
+                    },
+                }
+            )
+            + "\n",
+        )
         self.put("state-backend", "running\n")
         self.put("state-redis-queue", "running\n")
         self.put("state-configurator", "exited 0\n")
@@ -468,7 +514,7 @@ def test_the_library_has_no_top_level_side_effects_and_uses_a_fixed_query_table(
 
 def test_the_rollback_text_stops_the_container_before_the_layer_is_removed() -> None:
     text = LIB.read_text(encoding="utf-8")
-    assert 'rm -s -f $FLOW_SERVICE' in text
+    assert "rm -s -f $FLOW_SERVICE" in text
     assert text.index("rm -s -f $FLOW_SERVICE") < text.index("ai_call_center.flow_cutover.revert")
     # the warning about a plain up with the layer present
     assert "plain" in text and "up -d" in text

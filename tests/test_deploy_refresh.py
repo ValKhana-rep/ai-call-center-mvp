@@ -250,7 +250,7 @@ def test_flow_steps_run_in_the_documented_order() -> None:
         "\n  flow_drain\n",
         "\n  flow_stop_old_daemons\n",
         "\nconverge_app_services\n",
-        "\nif [ \"$FLOW_LAYER\" = 1 ]; then flow_apply_settings; fi\n",
+        '\nif [ "$FLOW_LAYER" = 1 ]; then flow_apply_settings; fi\n',
         "\napply_realtime_common\n",
         "\n  flow_migrate\n",
         "\n  flow_start\n",
@@ -1421,20 +1421,61 @@ class FlowRefreshStack:
         put("url", "http://127.0.0.1:8000\n")
         put("pilot", "1\n")
         put("redis-daemon-hash", FLOW_REDIS_HASH + "\n")
-        put("activity.json", json.dumps(
-            {"running": 0, "paused": 0, "daemon": "down", "pilot": True, "paused_runs": []}) + "\n")
-        put("migrate-dry.json", json.dumps({
-            "status": "dry_run", "target_host": "backend:8000",
-            "to_rewrite": [{"sid": "S0", "rel": "private/flow/sessions/p/S0.meta.json",
-                            "old_host": "127.0.0.1:8000", "new_host": "backend:8000"}],
-            "current": [], "other_host": [], "no_callback": [], "unreadable": []}) + "\n")
-        put("migrate-apply.json", json.dumps({
-            "status": "applied", "counts": {"rewritten": 1}, "sids": ["S0"],
-            "backup": "private/backups/flow-callback-migration-20261218T000000Z",
-            "manifest": "private/backups/flow-callback-migration-20261218T000000Z/"
-            "manifest.json"}) + "\n")
-        put("verify.json", json.dumps({"status": "checked", "sessions": {
-            "S0": {"load": "loaded", "callback_host": "backend:8000", "sync": "synced"}}}) + "\n")
+        put(
+            "activity.json",
+            json.dumps(
+                {"running": 0, "paused": 0, "daemon": "down", "pilot": True, "paused_runs": []}
+            )
+            + "\n",
+        )
+        put(
+            "migrate-dry.json",
+            json.dumps(
+                {
+                    "status": "dry_run",
+                    "target_host": "backend:8000",
+                    "to_rewrite": [
+                        {
+                            "sid": "S0",
+                            "rel": "private/flow/sessions/p/S0.meta.json",
+                            "old_host": "127.0.0.1:8000",
+                            "new_host": "backend:8000",
+                        }
+                    ],
+                    "current": [],
+                    "other_host": [],
+                    "no_callback": [],
+                    "unreadable": [],
+                }
+            )
+            + "\n",
+        )
+        put(
+            "migrate-apply.json",
+            json.dumps(
+                {
+                    "status": "applied",
+                    "counts": {"rewritten": 1},
+                    "sids": ["S0"],
+                    "backup": "private/backups/flow-callback-migration-20261218T000000Z",
+                    "manifest": "private/backups/flow-callback-migration-20261218T000000Z/"
+                    "manifest.json",
+                }
+            )
+            + "\n",
+        )
+        put(
+            "verify.json",
+            json.dumps(
+                {
+                    "status": "checked",
+                    "sessions": {
+                        "S0": {"load": "loaded", "callback_host": "backend:8000", "sync": "synced"}
+                    },
+                }
+            )
+            + "\n",
+        )
         put("callback", "loopback\n")
         inv_migrated = {
             "status": "dry_run",
@@ -1469,18 +1510,20 @@ class FlowRefreshStack:
         assert BASH is not None
         environ = dict(os.environ)
         environ["PATH"] = f"{self.bin.as_posix()}{os.pathsep}{environ.get('PATH', '')}"
-        environ.update({
-            "STATE": self.state.as_posix(),
-            "STUB_LOG": self.log.as_posix(),
-            "REDIS_URL": FLOW_REDIS_URL,
-            "ACC_DEMO_DIR": self.acc.as_posix(),
-            "ACC_REPO_DIR": self.repo.as_posix(),
-            "ACC_REFRESH_DIR": self.refresh_dir.as_posix(),
-            "ACC_FRONTEND_URL": "http://127.0.0.1:8090",
-            "FRONT_HEALTH_INTERVAL": "0",
-            "FLOW_DRAIN_INTERVAL": "0",
-            "FLOW_DRAIN_MAX_SECONDS": "5",
-        })
+        environ.update(
+            {
+                "STATE": self.state.as_posix(),
+                "STUB_LOG": self.log.as_posix(),
+                "REDIS_URL": FLOW_REDIS_URL,
+                "ACC_DEMO_DIR": self.acc.as_posix(),
+                "ACC_REPO_DIR": self.repo.as_posix(),
+                "ACC_REFRESH_DIR": self.refresh_dir.as_posix(),
+                "ACC_FRONTEND_URL": "http://127.0.0.1:8090",
+                "FRONT_HEALTH_INTERVAL": "0",
+                "FLOW_DRAIN_INTERVAL": "0",
+                "FLOW_DRAIN_MAX_SECONDS": "5",
+            }
+        )
         environ.update(env)
         return subprocess.run(  # noqa: S603
             [
@@ -1493,7 +1536,11 @@ class FlowRefreshStack:
                 "1",
                 *extra,
             ],
-            env=environ, capture_output=True, text=True, timeout=300, check=False,
+            env=environ,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
         )
 
     def calls(self) -> list[str]:

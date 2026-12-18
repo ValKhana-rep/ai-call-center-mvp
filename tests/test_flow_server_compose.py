@@ -59,8 +59,7 @@ def test_flow_server_command_refuses_to_start_before_redis_queue_is_configured()
     body = _services()["flow-server"]
     assert "command:\n      - bash\n      - -c\n" in body
     assert (
-        "grep -q '\"redis_queue\"' "
-        "/home/frappe/frappe-bench/sites/common_site_config.json"
+        "grep -q '\"redis_queue\"' /home/frappe/frappe-bench/sites/common_site_config.json"
     ) in body
     assert "exec bench flow-server serve" in body
     assert "- redis-queue" not in body
