@@ -213,7 +213,9 @@ def test_reservation_ids_and_rooms_are_random_and_bound(tmp_path: Path) -> None:
     second = reserve(ledger, admit(ledger, tmp_path, run="b", name="u2.txt"), clock)
     assert first.id != second.id and is_ulid(first.id) and is_ulid(second.id)
     assert first.room == ROOM_PREFIX + first.id
-    assert first.identity.startswith("guest-") and len(first.identity) == len("guest-") + 16
+    identity_id = first.identity[len("guest-") :]
+    assert first.identity.startswith("guest-") and is_ulid(identity_id)
+    assert identity_id != first.id and is_ulid(second.identity[len("guest-") :])
     assert first.claim_deadline == clock.now + 120 + 10
 
 

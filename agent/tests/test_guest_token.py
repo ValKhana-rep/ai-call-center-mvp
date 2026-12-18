@@ -26,6 +26,7 @@ from receptionist.guest_contract import (
     ROOM_PREFIX,
 )
 from receptionist.guest_ledger import RESERVED
+from receptionist.ids import is_ulid
 from receptionist.guest_token import RateLimiter, RealIpResolver, Untrusted
 from receptionist.handoff import LiveKitTokenMinter
 from receptionist.secrets import Secret
@@ -83,7 +84,8 @@ async def test_token_claims_shape(tmp_path: Path) -> None:
     assert video.can_update_own_metadata is False
     assert not video.hidden
     assert not (video.room_admin or video.room_create or video.room_list or video.room_record)
-    assert claims.identity.startswith("guest-") and claims.name == "Guest"
+    assert claims.identity.startswith("guest-") and is_ulid(claims.identity[len("guest-") :])
+    assert claims.name == "Guest"
     assert claims.attributes == ROLE_ATTR
     raw = jwt.decode(payload["token"], options={"verify_signature": False})
     assert raw["exp"] - raw["nbf"] <= 120
@@ -91,6 +93,7 @@ async def test_token_claims_shape(tmp_path: Path) -> None:
     room_config = claims.room_config
     assert room_config is not None
     assert room_config.max_participants == 2
+    assert room_config.departure_timeout == 660  # finalize_window_ms + 60 s (tokens.md section 4)
     assert len(room_config.agents) == 1
     dispatch = room_config.agents[0]
     assert dispatch.agent_name == AGENT_NAME
@@ -123,7 +126,7 @@ async def test_each_call_gets_its_own_room_and_identity(tmp_path: Path) -> None:
     assert first.identity != second.identity
 
 
-def test_staff_token_unchanged(tmp_path: Path) -> None:
+def test_staff_token_cannot_publish_before_the_grant(tmp_path: Path) -> None:
     minter = LiveKitTokenMinter(Secret(LIVEKIT_KEY), Secret(LIVEKIT_SECRET))
     token = minter.mint(
         identity="staff-synthetic",
@@ -133,6 +136,7 @@ def test_staff_token_unchanged(tmp_path: Path) -> None:
     )
     claims = verifier().verify(token.reveal())
     assert claims.video is not None
+    assert claims.video.can_publish is False and claims.video.can_publish_sources == []
     assert claims.video.can_publish_data is False  # the caller channel RPCs stay closed to staff
     assert claims.video.can_update_own_metadata is False
     assert claims.room_config is None and not claims.attributes

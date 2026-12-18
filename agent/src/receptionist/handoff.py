@@ -206,8 +206,8 @@ class LiveKitTokenMinter:
     """Signs a LiveKit access token with the worker's own key and secret
     (``livekit.api.AccessToken``, livekit-api 1.2.3 ``access_token.py``).
 
-    The token joins ONE room as ONE identity and may only publish a microphone track; it is not
-    hidden, not an admin, and cannot publish data (so it cannot call the caller channel's RPCs)."""
+    Staff tokens (this method) join ONE room as ONE identity and cannot publish: the worker grants
+    the microphone server-side after the floor check. Not hidden, not an admin, no data publish."""
 
     def __init__(self, api_key: Secret, api_secret: Secret) -> None:
         self._key = api_key
@@ -217,10 +217,10 @@ class LiveKitTokenMinter:
         grants = api.VideoGrants(
             room_join=True,
             room=room,
-            can_publish=True,
+            can_publish=False,  # the worker grants the microphone later (tokens.md section 3)
             can_subscribe=True,
             can_publish_data=False,
-            can_publish_sources=["microphone"],
+            can_publish_sources=[],
             can_update_own_metadata=False,  # explicit (S1-3, W0 spike section 3)
         )
         token = (

@@ -24,7 +24,8 @@ TOKEN_TTL_S: Final = 120
 CLAIM_GRACE_S: Final = 10  # a reservation can be claimed until TTL + this (addendum A-1)
 MAX_PARTICIPANTS: Final = 2  # the guest and the agent; the agent is not counted by LiveKit
 EMPTY_TIMEOUT_S: Final = 60  # what these two timeouts do is UNVERIFIED (see the W0 spike)
-DEPARTURE_TIMEOUT_S: Final = 30
+# finalize_window_ms (600 s) + 60 s, mandatory (tokens.md section 4)
+DEPARTURE_TIMEOUT_S: Final = 660
 
 # --- size limits --------------------------------------------------------------------------------
 CONTEXT_CAP_BYTES: Final = 16384  # the whole fenced block, fence lines included

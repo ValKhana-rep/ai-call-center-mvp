@@ -241,6 +241,7 @@ class Ledger:
         max_concurrent: int,
         now: float,
         new_id: Callable[[], str] = new_ulid,
+        new_identity_id: Callable[[], str] = new_ulid,
     ) -> Reservation:
         """Reserve one call. Every check and the insert share one transaction: a refusal rolls
         back everything, so a refused request reserves nothing and consumes no admission."""
@@ -309,7 +310,8 @@ class Ledger:
             )
             reservation_id = new_id()
             room = ROOM_PREFIX + reservation_id
-            identity = IDENTITY_PREFIX + secrets.token_hex(8)
+            # a second, independent ULID (tokens.md section 1)
+            identity = IDENTITY_PREFIX + new_identity_id()
             deadline = now + TOKEN_TTL_S + CLAIM_GRACE_S
             conn.execute(
                 "INSERT INTO reservation (id, campaign, run, scenario, state, room, identity,"

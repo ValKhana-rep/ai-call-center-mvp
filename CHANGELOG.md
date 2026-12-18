@@ -24,6 +24,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(receptionist): T0-2 contract knock-on for the guest call-token endpoint (S1-3)
+
+- **Guest identity.** The guest identity is `guest-<26-character ULID>`, minted from its own ULID independent of the reservation id, per `call-token.response.schema.json` (was `guest-` plus 16 hex characters).
+- **Staff tokens cannot publish.** The shared staff minter (`LiveKitTokenMinter.mint`) sets `can_publish=false` and `can_publish_sources=[]`. The worker grants the microphone server-side after the floor check (`tokens.md` section 3).
+- **Room departure timeout.** The guest token's `room_config.departure_timeout` is 660 s (`finalize_window_ms` + 60 s, mandatory per `tokens.md` section 4), was 30 s.
+- **Tests.** Identity is asserted as a ULID; the decoded guest token asserts `departure_timeout == 660`; the staff token tests assert no publish and no publish sources.
+
 ## Unreleased: feat(receptionist): voice worker container and always-on handoff listener
 
 - **Worker container (S1-2).** `deploy/compose/Containerfile.receptionist` runs `agent/` as a non-root, read-only, rootless compose service with pinned uv (`deploy/pins.json` `receptionist`, read through `deploy/lib/pins.py`), no secrets in the image (read-only files under `/run/secrets`), a healthcheck and `compose down` as rollback. `deploy/build-receptionist.sh` builds it. Nothing is deployed.
