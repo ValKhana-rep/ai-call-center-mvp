@@ -233,3 +233,14 @@ def test_the_room_options_pin_delete_room_on_close_off_explicitly() -> None:
     must never be deleted by a session close. The value is written out, not left to the SDK."""
     assert room_options(GUEST).delete_room_on_close is False
     assert "delete_room_on_close=False" in inspect.getsource(room_options)
+
+
+def test_room_options_for_recovery_contract() -> None:
+    """S1-5: a recovery session joins the same room as the first one, with the same policy: no close on
+    disconnect, no text input or output, the pinned guest identity, and the room is never deleted."""
+    options = room_options(GUEST)
+    assert options.close_on_disconnect is False
+    assert options.text_input is False
+    assert options.text_output is False
+    assert options.participant_identity == GUEST
+    assert options.delete_room_on_close is False

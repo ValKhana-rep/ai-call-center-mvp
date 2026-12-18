@@ -33,6 +33,7 @@ class TestSessionVerificationState(SessionTestCase):
 	@classmethod
 	def setUpClass(cls) -> None:
 		super().setUpClass()
+		frappe.set_user("Administrator")
 		cls.shared = Residue()
 		cls.ai = cls.shared.user("ai", [AI_RECEPTIONIST])
 		cls.runtime = cls.shared.user("rt", [TRUSTED_ROLE])

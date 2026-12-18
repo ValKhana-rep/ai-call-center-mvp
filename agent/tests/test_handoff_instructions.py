@@ -12,6 +12,8 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
+import pytest
+
 from receptionist import tools
 from receptionist.agent import (
     _PERSON_REQUEST_DISABLED,
@@ -207,3 +209,89 @@ def test_the_disabled_escalate_tool_requires_an_explicit_callback_or_message_cho
         assert "do not call this tool until the caller chooses" in text, name
         assert "when the caller asks to speak to a person" not in text, name
         assert "when the caller asks for a person, explain that nobody can join" in text, name
+
+
+def _disabled_escalate(agent: Receptionist) -> Any:
+    from livekit.agents import llm
+
+    return next(
+        t for t in agent.tools if isinstance(t, llm.FunctionTool) and t.info.name == "escalate"
+    )
+
+
+class _FakeSession:
+    def __init__(self) -> None:
+        self.replies: list[dict[str, Any]] = []
+
+    def generate_reply(self, **kwargs: Any) -> None:
+        self.replies.append(kwargs)
+
+
+async def test_greet_false_skips_greeting(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeSession()
+    monkeypatch.setattr(Receptionist, "session", property(lambda self: fake))
+    greeting = _receptionist(handoff_enabled=True)
+    await greeting.on_enter()
+    assert len(fake.replies) == 1
+    recovery_agent = Receptionist(
+        FrappeClient.__new__(FrappeClient),
+        clock=lambda: FIXED_CLOCK,
+        greet=False,
+    )
+    await recovery_agent.on_enter()
+    assert len(fake.replies) == 1  # a recovery session never greets again
+
+
+def test_extra_instructions_appended_after_the_date_section() -> None:
+    agent = Receptionist(
+        FrappeClient.__new__(FrappeClient),
+        clock=lambda: FIXED_CLOCK,
+        extra_instructions="EXTRA-LINE-FOR-RECOVERY",
+    )
+    text = str(agent.instructions)
+    assert text.endswith("\nEXTRA-LINE-FOR-RECOVERY")
+    assert text.index("EXTRA-LINE-FOR-RECOVERY") > text.index(
+        date_instructions(FIXED_CLOCK, DEFAULT_BUSINESS_TIMEZONE)
+    )
+
+
+async def test_chat_ctx_seed_kept_when_handoff_disabled(client: FrappeClient) -> None:
+    from livekit.agents import llm
+
+    seed = llm.ChatContext.empty()
+    seed.add_message(role="user", content="SEED-ITEM-TEXT")
+    agent = Receptionist(
+        client, clock=lambda: FIXED_CLOCK, handoff_enabled=False, chat_ctx=seed
+    )
+    assert "SEED-ITEM-TEXT" in [
+        item.text_content for item in agent.chat_ctx.items if isinstance(item, llm.ChatMessage)
+    ]
+    assert _disabled_escalate(agent) is not None  # the swap still happened
+
+
+async def test_on_escalation_called_with_type_summary_and_booking_action(
+    client: FrappeClient,
+) -> None:
+    calls: list[tuple[str, str, str | None]] = []
+    agent = Receptionist(
+        client,
+        clock=lambda: FIXED_CLOCK,
+        handoff_enabled=False,
+        on_escalation=lambda request_type, summary, action: calls.append(
+            (request_type, summary, action)
+        ),
+    )
+    await _disabled_escalate(agent)(request_type="callback", summary="Wants a callback")
+    assert calls == [("callback", "Wants a callback", None)]
+
+
+async def test_on_escalation_failure_does_not_change_tool_result(client: FrappeClient) -> None:
+    def broken(request_type: str, summary: str, action: str | None) -> None:
+        raise RuntimeError("MARKER-escalation-hook")
+
+    agent = Receptionist(
+        client, clock=lambda: FIXED_CLOCK, handoff_enabled=False, on_escalation=broken
+    )
+    result = await _disabled_escalate(agent)(request_type="message", summary="Leave a note")
+    assert isinstance(result, str)
+    assert "MARKER" not in result
