@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "acc-receptionist/1/hold-capability.claims.schema.json",
+  "title": "Hold capability JWT claims (HS256, issued by Frappe, verified by the worker)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "iss",
+    "aud",
+    "iat",
+    "nbf",
+    "exp",
+    "jti",
+    "kid",
+    "sub",
+    "ticket",
+    "session",
+    "call_key",
+    "room",
+    "identity",
+    "claim_gen",
+    "action",
+    "epoch"
+  ],
+  "properties": {
+    "iss": {
+      "const": "acc-frappe"
+    },
+    "aud": {
+      "const": "acc-receptionist-call-action"
+    },
+    "iat": {
+      "type": "integer"
+    },
+    "nbf": {
+      "type": "integer"
+    },
+    "exp": {
+      "type": "integer",
+      "description": "iat + 60"
+    },
+    "jti": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{22,64}$"
+    },
+    "kid": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]{1,32}$"
+    },
+    "sub": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 140,
+      "description": "Frappe staff user"
+    },
+    "ticket": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 140
+    },
+    "session": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 140,
+      "description": "AI Session name"
+    },
+    "call_key": {
+      "type": "string",
+      "pattern": "^acc-call-[0-9a-hjkmnp-tv-z]{26}$"
+    },
+    "room": {
+      "type": "string",
+      "pattern": "^acc-call-[0-9a-hjkmnp-tv-z]{26}$"
+    },
+    "identity": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 140,
+      "description": "Admitted LiveKit identity; equals sub"
+    },
+    "claim_gen": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 140,
+      "description": "Name of the consumed AI Handoff Grant of the current admission"
+    },
+    "action": {
+      "enum": [
+        "hold",
+        "resume",
+        "return_to_ai",
+        "hang_up"
+      ]
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}
