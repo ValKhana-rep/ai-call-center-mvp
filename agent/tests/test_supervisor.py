@@ -21,10 +21,27 @@ from receptionist.supervisor import CallSupervisor, disconnect_reason
 
 GUEST = "guest-1"
 STAFF = "staff-1"
+CALL_KEY = "acc-call-01jf3x8q2v7m4k9n6p5r3t2w1y"
 SECOND = 1_000
 PUBLISHED_KEYS = {
-    "state", "floor", "hold", "agent_phase", "notice", "escalations",
-    "invite_attempt", "recovery_reason", "end", "grace", "staff_present",
+    "state",
+    "floor",
+    "hold",
+    "agent_phase",
+    "notice",
+    "escalations",
+    "invite_attempt",
+    "recovery_reason",
+    "end",
+    "grace",
+    "staff_present",
+}
+CLOCK_KEYS = {
+    "call_elapsed_ms",
+    "hold_elapsed_ms",
+    "hold_warn_in_ms",
+    "hold_limit_in_ms",
+    "max_call_in_ms",
 }
 
 
@@ -68,6 +85,9 @@ class FakePorts:
         self.start_errors: list[BaseException] = []
         self.rooms_deleted = 0
         self.unpublished = 0
+        self.raw: list[bytes] = []
+        self.frappe_down_until = 0
+        self.effect_attempts: list[str] = []
 
     def now_ms(self) -> int:
         return self.now
@@ -94,10 +114,32 @@ class FakePorts:
         self.rooms_deleted += 1
 
     async def write_metadata(self, payload: bytes) -> None:
+        self.raw.append(payload)
         self.metadata.append(json.loads(payload))
 
     async def effect(self, name: str) -> None:
+        if name.startswith("frappe.") and self.now < self.frappe_down_until:
+            self.effect_attempts.append(name)
+            raise RuntimeError("frappe unavailable")
         self.effects.append(name)
+
+    async def sleep_ms(self, ms: int) -> None:
+        self.now += ms  # the fake clock moves on while a retry waits
+
+
+def _assert_published_shape(raw: bytes) -> None:
+    """The room-metadata.schema.json rules this suite can check without a JSON-schema library:
+    the exact key set, the enums, the clock bounds, the compact form and the 1024-byte cap."""
+    assert len(raw) <= 1024
+    doc = json.loads(raw)
+    assert json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("utf-8") == raw
+    assert set(doc) == {"v", "epoch", "call_key", "clock", *PUBLISHED_KEYS}
+    assert doc["v"] == 1 and doc["call_key"] == CALL_KEY and 1 <= doc["epoch"] <= 1_000_000
+    assert doc["state"] in cc.STATES and doc["floor"] in cc.FLOORS
+    assert set(doc["escalations"]) == {"count", "max"}
+    assert set(doc["clock"]) == CLOCK_KEYS
+    for value in doc["clock"].values():
+        assert value is None or (isinstance(value, int) and 0 <= value <= 3_600_000)
 
 
 async def settle() -> None:
@@ -108,6 +150,7 @@ async def settle() -> None:
 def _supervisor(ports: FakePorts, **settings: int) -> CallSupervisor:
     return CallSupervisor(
         ports,
+        call_key=CALL_KEY,
         guest_identity=GUEST,
         settings=CallStateSettings.from_mapping(settings),
     )
@@ -118,6 +161,12 @@ async def _connected(sup: CallSupervisor, ports: FakePorts) -> None:
     await sup.submit(Event(cc.EVENT_CALL_CONNECTED, 1 * SECOND, sid="g1"))
 
 
+async def _staff_joins(sup: CallSupervisor) -> None:
+    """The admission path: handoff.validate returned STAFF (A01), then STAFF joins the room."""
+    await sup.staff_token_request(STAFF)
+    await sup.staff_joined(STAFF, "s1")
+
+
 async def _transferred(sup: CallSupervisor, ports: FakePorts) -> None:
     await _connected(sup, ports)
     ports.now = 10 * SECOND
@@ -125,7 +174,7 @@ async def _transferred(sup: CallSupervisor, ports: FakePorts) -> None:
     ports.now = 13 * SECOND
     await sup.submit(Event(cc.EVENT_AI_LINE_DONE, 13 * SECOND))
     ports.now = 20 * SECOND
-    await sup.submit(Event(cc.EVENT_STAFF_CLAIMED, 20 * SECOND, sid="s1", identity=STAFF))
+    await _staff_joins(sup)
     await settle()
     ports.now = 22 * SECOND
     await sup.submit(Event(cc.EVENT_ADMISSION_COMPLETED, 22 * SECOND))
@@ -171,7 +220,7 @@ async def test_a_floor_verification_that_times_out_removes_the_staff_and_ends_th
     ports.now = 13 * SECOND
     await sup.submit(Event(cc.EVENT_AI_LINE_DONE, 13 * SECOND))
     ports.now = 20 * SECOND
-    await sup.submit(Event(cc.EVENT_STAFF_CLAIMED, 20 * SECOND, sid="s1", identity=STAFF))
+    await _staff_joins(sup)
     await settle()
     ports.now = 20 * SECOND + 100  # past the 50 ms verification deadline
     await sup.submit(None)
@@ -249,10 +298,9 @@ async def test_room_metadata_is_monotonic_and_names_no_identity() -> None:
     epochs = [doc["epoch"] for doc in ports.metadata]
     assert epochs == sorted(epochs) and len(set(epochs)) == len(epochs)
     assert epochs and epochs[-1] == sup.machine.ctx.epoch
-    for doc in ports.metadata:
-        assert doc["v"] == cc.METADATA_VERSION
-        assert set(doc) <= {"v", "epoch", *PUBLISHED_KEYS}
-        assert GUEST not in json.dumps(doc)
+    for raw in ports.raw:
+        _assert_published_shape(raw)
+        assert GUEST not in raw.decode("utf-8") and STAFF not in raw.decode("utf-8")
 
 
 async def test_the_fifteen_minute_maximum_ends_and_the_room_goes_after_finalization() -> None:
@@ -281,7 +329,7 @@ async def test_a_floor_result_for_an_older_silence_check_changes_nothing() -> No
     ports.now = 13 * SECOND
     await sup.submit(Event(cc.EVENT_AI_LINE_DONE, 13 * SECOND))
     ports.now = 20 * SECOND
-    await sup.submit(Event(cc.EVENT_STAFF_CLAIMED, 20 * SECOND, sid="s1", identity=STAFF))
+    await _staff_joins(sup)
     before = (sup.machine.state, sup.machine.ctx.floor, sup.machine.ctx.epoch)
     old_check = sup.machine.ctx.verify_seq - 1
     stale = await sup.submit(
@@ -323,3 +371,93 @@ def test_disconnect_reasons_map_to_the_contract_vocabulary() -> None:
     assert disconnect_reason("DUPLICATE_IDENTITY") == cc.REASON_DUPLICATE_IDENTITY
     assert disconnect_reason("SIGNAL_CLOSE") == cc.REASON_TRANSIENT
     assert disconnect_reason("ROOM_DELETED") == cc.REASON_REMOVED
+
+
+async def test_the_first_staff_join_with_a_validated_token_claims_the_escalation() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    await _connected(sup, ports)
+    ports.now = 10 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_ESCALATE, 10 * SECOND, live=True, recipients=2))
+    ports.now = 13 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_LINE_DONE, 13 * SECOND))
+    ports.now = 20 * SECOND
+    await sup.staff_token_request(STAFF)
+    await sup.staff_joined(STAFF, "s1")
+    await settle()
+    assert sup.machine.state == cc.STATE_STAFF_ADMITTING
+    assert sup.machine.ctx.staff.identity == STAFF and sup.machine.ctx.staff.present
+    assert ports.removed == []
+
+
+async def test_a_join_without_a_validated_token_or_by_another_identity_is_removed() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    await _connected(sup, ports)
+    ports.now = 10 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_ESCALATE, 10 * SECOND, live=True, recipients=2))
+    await sup.staff_joined(STAFF, "s1")  # no token was validated yet
+    assert ports.removed[-1][0] == STAFF
+    await sup.staff_token_request(STAFF)
+    await sup.staff_joined("intruder", "s2")
+    assert ports.removed[-1][0] == "intruder"
+    assert sup.machine.ctx.staff.identity is None
+
+
+async def test_a_transferred_staff_member_who_reconnects_is_readmitted() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    await _transferred(sup, ports)
+    ports.now = 30 * SECOND
+    await sup.staff_left(STAFF, "s1", "SIGNAL_CLOSE")
+    assert cc.TIMER_STAFF_GRACE in sup.machine.ctx.timers
+    ports.now = 35 * SECOND
+    await sup.staff_joined(STAFF, "s2")
+    assert sup.machine.state == cc.STATE_TRANSFERRED and sup.machine.ctx.staff.present
+    assert cc.TIMER_STAFF_GRACE not in sup.machine.ctx.timers
+    assert ports.removed == []
+
+
+async def test_every_metadata_write_matches_the_published_shape() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    await _transferred(sup, ports)
+    ports.now = 30 * SECOND
+    await sup.staff_left(STAFF, "s1", "CLIENT_INITIATED")
+    await settle()
+    assert len(ports.raw) >= 3
+    for raw in ports.raw:
+        _assert_published_shape(raw)
+
+
+async def test_final_writes_are_retried_through_a_three_minute_frappe_outage() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports, finalize_window_ms=600_000)
+    await _connected(sup, ports)
+    ports.frappe_down_until = 181 * SECOND
+    ports.now = 2 * SECOND
+    await sup.guest_left("g1", "CLIENT_INITIATED")
+    await settle()
+    assert sup.machine.ended and sup.machine.ctx.finalized
+    assert ports.effects.index("frappe.call_log_end") < ports.effects.index("frappe.end_session")
+    assert "frappe.store_transcript" in ports.effects
+    assert "finalization.retry" in ports.audits and "finalization.write_lost" not in ports.audits
+
+
+async def test_final_writes_that_outlast_the_finalize_window_are_logged_by_name_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    ports = FakePorts()
+    sup = _supervisor(ports, finalize_window_ms=600_000)
+    await _connected(sup, ports)
+    ports.frappe_down_until = 661 * SECOND  # down for 11 minutes
+    ports.now = 2 * SECOND
+    await sup.guest_left("g1", "CLIENT_INITIATED")
+    await settle()
+    assert sup.machine.ctx.finalized  # the end still reports done once the window closes
+    assert ports.audits.count("finalization.write_lost") == 5
+    assert "frappe.end_session" in ports.effect_attempts
+    assert "frappe.end_session" not in ports.effects
+    assert ports.now <= 2 * SECOND + 600_000 + SECOND
+    assert "frappe unavailable" not in caplog.text

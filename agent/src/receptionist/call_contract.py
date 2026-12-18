@@ -31,6 +31,9 @@ STATES: Final[tuple[str, ...]] = (
 STATE_CONNECTING: Final = "connecting"
 STATE_AI_ACTIVE: Final = "ai_active"
 STATE_TRANSFERRED: Final = "transferred"
+STATE_ESCALATION_REQUESTED: Final = "escalation_requested"
+STATE_INITIAL_HOLD: Final = "initial_hold"
+STATE_STAFF_ADMITTING: Final = "staff_admitting"
 TERMINAL_STATE: Final = "ended"
 PRE_ADMISSION_STATES: Final[frozenset[str]] = frozenset(
     {"escalation_requested", "initial_hold", "staff_admitting"}
@@ -50,7 +53,7 @@ EVENT_CALL_CONNECTED: Final = "call.connected"
 EVENT_SESSION_FAILED: Final = "session.failed"
 EVENT_AI_ESCALATE: Final = "ai.escalate"
 EVENT_AI_LINE_DONE: Final = "ai.line_done"
-EVENT_STAFF_TOKEN_REQUEST: Final = "staff.token_request"
+EVENT_STAFF_TOKEN_REQUEST: Final = "staff.token_request"  # noqa: S105
 EVENT_STAFF_CLAIMED: Final = "staff.claimed"
 EVENT_STAFF_RELEASED: Final = "staff.released"
 EVENT_STAFF_DISCONNECTED: Final = "staff.disconnected"
@@ -110,6 +113,8 @@ TIMER_FINALIZE_WINDOW: Final = "finalize_window"
 # added by the supervisor; the rest come from :meth:`CallStateMachine.metadata`.
 META_V: Final = "v"
 META_EPOCH: Final = "epoch"
+META_CALL_KEY: Final = "call_key"
+META_CLOCK: Final = "clock"
 META_STATE: Final = "state"
 META_FLOOR: Final = "floor"
 META_HOLD: Final = "hold"
