@@ -194,11 +194,20 @@ COMMAND_TIMEOUT = 600.0
 
 
 class RoundResetRefused(ValueError):
-    """A refusal carrying a fixed code (never a value)."""
+    """A refusal carrying a fixed code (never a value) and an optional fixed hint."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, hint: str = "") -> None:
         super().__init__(code)
         self.code = code
+        self.hint = hint
+
+
+# A call key must be the exact external_session_ref the S2-7 voice harness persists (the LiveKit
+# room name the worker stores). Printed on a refusal; it names a format, never a value.
+KEY_FORMAT_HINT = (
+    "expected call key acc-call-<26-character ULID>: the exact AI Session external_session_ref "
+    "that the S2-7 voice harness persists (its room name)"
+)
 
 
 class Backend(Protocol):
@@ -288,8 +297,10 @@ def validate_call_keys(keys: object) -> list[str]:
         raise RoundResetRefused("manifest_malformed")
     seen: set[str] = set()
     for key in keys:
-        if not isinstance(key, str) or not CALL_KEY_RE.fullmatch(key) or key in seen:
+        if not isinstance(key, str) or key in seen:
             raise RoundResetRefused("manifest_malformed")
+        if not CALL_KEY_RE.fullmatch(key):
+            raise RoundResetRefused("manifest_malformed", KEY_FORMAT_HINT)
         seen.add(key)
     return list(keys)
 
@@ -369,11 +380,17 @@ class RoundOwnership:
     round's. A record is the round's when it carries the synthetic marker, or when a round session
     CREATED it: the ``ai_session`` of an HD Ticket, else the session of the first create or book AI
     Operation on the record (oldest first). A later operation, such as a reschedule, never grants
-    ownership. An Event is owned only through its one Appointment. Reads only."""
+    ownership. An Event is owned only through exactly one parent Appointment, and that parent must
+    pass every check itself (not baseline, no other-round tag, owned by this round). The Event's
+    own synthetic tag does not bypass the parent rule. Reads only."""
 
-    def __init__(self, backend: Backend, own_sessions: set[str]) -> None:
+    def __init__(
+        self, backend: Backend, own_sessions: set[str], run: str, baseline_set: set[tuple[str, str]]
+    ) -> None:
         self._backend = backend
         self._own = own_sessions
+        self._run = run
+        self._baseline = baseline_set
         self._tags: dict[str, dict[str, set[str]]] = {}
 
     def tags(self, doctype: str, name: str) -> set[str]:
@@ -399,13 +416,10 @@ class RoundOwnership:
 
     def provenance(self, doctype: str, name: str) -> str | None:
         """None when the record is this round's; otherwise a refusal reason (a fixed code)."""
+        if doctype == "Event":
+            return self._event_problem(name)
         if has_synthetic_provenance(self.tags(doctype, name)):
             return None
-        if doctype == "Event":
-            appointments = self._backend.appointments_for_event(name)
-            if len(appointments) != 1:
-                return "event_appointment_unidentified"
-            return self.provenance("Appointment", appointments[0])
         session, conflict = self.creator(doctype, name)
         if conflict:
             return "creator_conflict"
@@ -414,6 +428,21 @@ class RoundOwnership:
         if session not in self._own:
             return "creator_not_round"
         return None
+
+    def _event_problem(self, event: str) -> str | None:
+        """An Event is owned only through exactly one parent Appointment, whatever its own tags,
+        and that parent must pass the checks itself: not baseline (marker or P-07 membership), no
+        other round's tag, and owned by this round through its creation."""
+        parents = self._backend.appointments_for_event(event)
+        if len(parents) != 1:
+            return "event_parent_ambiguous"
+        parent = parents[0]
+        tags = self.tags("Appointment", parent)
+        if BASELINE_TAG in tags or ("Appointment", parent) in self._baseline:
+            return "parent_baseline"
+        if other_round_tagged(tags, self._run):
+            return "parent_other_round_tag"
+        return self.provenance("Appointment", parent)
 
 
 def snapshot_problem(snap: object) -> str | None:
@@ -560,7 +589,9 @@ def build_plan(
     if any(dt == LEAD_DOCTYPE for dt, _name in round_links):
         raise RoundResetRefused("round_lead_present")  # O2: no Leads; a FAIL, nothing is planned
     resolved = resolve_call_sessions(backend, call_keys, run)
-    owner = RoundOwnership(backend, {s for s in resolved.values() if s is not None})
+    owner = RoundOwnership(
+        backend, {s for s in resolved.values() if s is not None}, run, baseline_set
+    )
     taken = utc_text(now)
     pre = take_snapshot(backend, label="pre-reset", run=run, taken_at=taken)
     doctypes = reset_doctypes(hard)
@@ -711,6 +742,9 @@ def apply_reset(
         now=now,
         call_keys=call_keys,
     )
+    if plan["calls_without_session"]:
+        # A manifest call with no round session: refused before any action, as tag apply does.
+        raise RoundResetRefused("call_evidence_missing", KEY_FORMAT_HINT)
     if plan["plan_hash"] != confirm_hash:
         raise RoundResetRefused("hash_mismatch")
     executed = _execute(backend, plan["actions"])
@@ -744,7 +778,9 @@ def tag_plan(
     run = validate_run(run)
     day = run_day(run)
     resolved = resolve_call_sessions(backend, calls, run)
-    owner = RoundOwnership(backend, {s for s in resolved.values() if s is not None})
+    owner = RoundOwnership(
+        backend, {s for s in resolved.values() if s is not None}, run, baseline_set
+    )
     found: list[tuple[str, str]] = []
     evidence: set[tuple[str, str]] = set()
     skipped: list[dict[str, Any]] = []
@@ -838,7 +874,7 @@ def tag_apply(
     plan = tag_plan(backend, run=run, calls=calls, site=site, baseline_set=baseline_set)
     if plan["calls_without_session"]:
         # A requested call with no round session is a FAIL, never a PASS with zero writes.
-        raise RoundResetRefused("call_evidence_missing")
+        raise RoundResetRefused("call_evidence_missing", KEY_FORMAT_HINT)
     if plan["plan_hash"] != confirm_hash:
         raise RoundResetRefused("hash_mismatch")
     if any(action["doctype"] in PROTECTED_NO_WRITE for action in plan["actions"]):
@@ -1291,7 +1327,9 @@ def _inner_call(  # pragma: no cover - needs docker and the Hub
     except ValueError:
         payload = {}
     if proc.returncode != 0 or not payload.get("ok"):
-        raise RoundResetRefused(str(payload.get("code") or "backend_error"))
+        raise RoundResetRefused(
+            str(payload.get("code") or "backend_error"), str(payload.get("hint") or "")
+        )
     return dict(payload["result"])
 
 
@@ -1547,7 +1585,7 @@ def _inner_main(argv: Sequence[str]) -> int:  # pragma: no cover - runs inside t
         print(json.dumps({"ok": True, "result": payload}, sort_keys=True))
         return EXIT_PASS
     except RoundResetRefused as exc:
-        print(json.dumps({"ok": False, "code": exc.code}, sort_keys=True))
+        print(json.dumps({"ok": False, "code": exc.code, "hint": exc.hint}, sort_keys=True))
         return EXIT_FAIL
     except Exception as exc:
         print(json.dumps({"ok": False, "code": type(exc).__name__}, sort_keys=True))
@@ -1565,7 +1603,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except RoundResetRefused as exc:
-        print(json.dumps({"status": "REFUSED", "code": exc.code}, sort_keys=True))
+        out = {"status": "REFUSED", "code": exc.code, "hint": exc.hint}
+        print(json.dumps(out, sort_keys=True))
         return EXIT_USAGE if exc.code in USAGE_CODES else EXIT_FAIL
     except Exception as exc:
         print(json.dumps({"status": "FAIL", "error_class": type(exc).__name__}, sort_keys=True))

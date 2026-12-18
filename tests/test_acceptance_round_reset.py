@@ -1203,7 +1203,7 @@ def test_inner_entry_point_validates_the_site_before_opening_it(
     code = rr.main(["inner", "plan", "--site", "bad site", "--run", RUN])
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert code == rr.EXIT_FAIL
-    assert out == {"code": "site_name", "ok": False}
+    assert out == {"code": "site_name", "hint": "", "ok": False}
 
 
 def test_confirmation_hash_is_bound_to_the_site() -> None:
@@ -1407,3 +1407,91 @@ def test_manifest_file_for_another_site_is_refused_at_load(tmp_path: Path) -> No
     assert exc.value.code == "manifest_mismatch"
     path.write_text(json.dumps(_manifest()), encoding="utf-8")
     assert rr.load_manifest(str(path), run=RUN, site=SITE) == [CALL_KEY]
+
+
+# --- Round 3 review fixes (Sol, PR #99): Event parent rule, reset refusal, ref format ---
+
+
+def test_event_under_a_baseline_parent_is_untouched() -> None:  # finding 1
+    b = standard_backend()
+    b.add("Event", "EVT-PB", status="Open", tags=(RUN, SYN))
+    b.events["APMT-BASE"] = "EVT-PB"  # the Event's only parent is a baseline row (marker)
+    plan, _ = plan_default(b)
+    assert {"doctype": "Event", "name": "EVT-PB", "reason": "parent_baseline"} in plan["skipped"]
+    assert "EVT-PB" not in {a["name"] for a in plan["actions"]}
+    apply_default(b, plan["plan_hash"])
+    assert b.docs[("Event", "EVT-PB")]["status"] == "Open"
+    assert not [w for w in b.writes() if w[2] == "EVT-PB"]
+
+
+def test_event_under_a_snapshot_listed_parent_is_untouched() -> None:  # finding 1
+    b = standard_backend()
+    b.add("Appointment", "APMT-SNAP3", status="Open", tags=(SYN,))  # P-07 lists it, no marker
+    b.add("Event", "EVT-SNAP3", status="Open", tags=(RUN, SYN))
+    b.events["APMT-SNAP3"] = "EVT-SNAP3"
+    b.add_op("AOP-SNAP3", "AI-SESSION-R1", "Appointment", "APMT-SNAP3")
+    snap = BASE | {("Appointment", "APMT-SNAP3")}
+    plan, _ = rr.build_plan(
+        b, run=RUN, hard=False, baseline_set=snap, marker=None, site=SITE, now=NOW,
+        call_keys=ROUND,
+    )
+    skip = {"doctype": "Event", "name": "EVT-SNAP3", "reason": "parent_baseline"}
+    assert skip in plan["skipped"]
+    assert not [a for a in plan["actions"] if a["name"] in ("EVT-SNAP3", "APMT-SNAP3")]
+    tag = rr.tag_plan(b, run=RUN, site=SITE, baseline_set=snap, calls=ROUND)
+    assert not [a for a in tag["actions"] if a["name"] in ("EVT-SNAP3", "APMT-SNAP3")]
+    assert {"doctype": "Appointment", "name": "APMT-SNAP3", "reason": "baseline_row"} in tag[
+        "skipped"
+    ]
+
+
+def test_synthetic_event_without_a_unique_parent_is_refused() -> None:  # finding 1
+    b = standard_backend()
+    b.add("Event", "EVT-NOPARENT", status="Open", tags=(RUN, SYN))  # no Appointment names it
+    b.add("Appointment", "APMT-TWIN-A", status="Open", tags=(SYN,))
+    b.add("Appointment", "APMT-TWIN-B", status="Open", tags=(SYN,))
+    b.add("Event", "EVT-TWIN", status="Open", tags=(RUN, SYN))
+    b.events["APMT-TWIN-A"] = "EVT-TWIN"
+    b.events["APMT-TWIN-B"] = "EVT-TWIN"  # two parents
+    plan, _ = plan_default(b)
+    for name in ("EVT-NOPARENT", "EVT-TWIN"):
+        ambiguous = {"doctype": "Event", "name": name, "reason": "event_parent_ambiguous"}
+        assert ambiguous in plan["skipped"]
+    assert not [a for a in plan["actions"] if a["name"] in ("EVT-NOPARENT", "EVT-TWIN")]
+    apply_default(b, plan["plan_hash"])
+    assert b.docs[("Event", "EVT-NOPARENT")]["status"] == "Open"
+    assert b.docs[("Event", "EVT-TWIN")]["status"] == "Open"
+
+
+def test_reset_apply_refuses_a_missing_call_before_any_action() -> None:  # finding 3
+    b = standard_backend()
+    missing = "acc-call-" + "4" * 26
+    keys = [CALL_KEY, missing]  # one resolved call with real work, one missing call
+    plan, _ = rr.build_plan(
+        b, run=RUN, hard=False, baseline_set=BASE, marker=None, site=SITE, now=NOW,
+        call_keys=keys,
+    )
+    assert plan["calls_without_session"] == 1  # the dry run reports the gap
+    assert plan["actions"]
+    with pytest.raises(RoundResetRefused) as exc:
+        rr.apply_reset(
+            b, run=RUN, hard=False, baseline_set=BASE, marker=FRESH_MARKER, site=SITE, now=NOW,
+            confirm_hash=plan["plan_hash"], operator="round-operator", call_keys=keys,
+        )
+    assert exc.value.code == "call_evidence_missing"
+    assert "acc-call-<26-character ULID>" in exc.value.hint
+    assert b.writes() == []
+    assert b.savepoints == []
+    assert b.commits == 0
+
+
+def test_bad_ref_refusal_names_the_expected_format() -> None:  # finding 2
+    with pytest.raises(RoundResetRefused) as exc:
+        rr.validate_call_keys(["acc-p1-c1-20261218-120000"])  # the retired room-name form
+    assert exc.value.code == "manifest_malformed"
+    assert "acc-call-<26-character ULID>" in exc.value.hint
+    assert "S2-7" in exc.value.hint
+    with pytest.raises(RoundResetRefused) as exc:
+        rr.validate_call_keys([CALL_KEY, CALL_KEY])  # a duplicate is a shape error, no hint
+    assert exc.value.code == "manifest_malformed"
+    assert exc.value.hint == ""

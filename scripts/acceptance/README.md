@@ -623,10 +623,16 @@ round, listing the calls of that run and nothing else:
 ```
 
 Exactly these three keys; `call_keys` are distinct and each matches `acc-call-<26-character ULID>`.
-Each key is the `external_session_ref` of the call's AI Session. A manifest for another run or site
-is refused (`manifest_mismatch`); any other shape problem is `manifest_malformed`. The harness must
-write the file before the first `plan`, and the file is the only evidence of a call's membership: a
-run tag on an AI Session or on a `call.lifecycle` row is not evidence.
+Each key is the exact `external_session_ref` of the call's AI Session, which is the room name the
+worker stores. **Producer:** the S2-7 voice harness (branch `air/s2-7-harness-core`, PR #90) writes
+the manifest from the real room names of the calls it placed in the round. Its token comes from S1-3,
+which mints `acc-call-<ULID>` rooms. The older `run-call.mjs` (`acc-p1-c1-<stamp>` rooms) is being
+replaced and is not a producer. A key that does not match is refused as `manifest_malformed` with a
+hint naming the expected format; a key with no matching session is `call_evidence_missing`, with the
+same hint. A manifest for another run or site is refused (`manifest_mismatch`); any other shape
+problem is `manifest_malformed`. The harness must write the file before the first `plan`, and the
+file is the only evidence of a call's membership: a run tag on an AI Session or on a `call.lifecycle`
+row is not evidence.
 
 **Ownership rule (one resolver, `RoundOwnership`, for `tag` and reset).**
 1. A call key belongs to the round when exactly one AI Session carries it as `external_session_ref`
@@ -640,14 +646,19 @@ run tag on an AI Session or on a `call.lifecycle` row is not evidence.
    by this round, never grants ownership: an earlier round's Appointment stays refused
    (`creator_not_round`). An unknown creator is `creator_unknown`. An HD Ticket whose `ai_session`
    and first create operation name different sessions is `creator_conflict`.
-3. An Event is the round's only through its one Appointment (`event_appointment_unidentified`
-   otherwise). An Appointment whose linked Event is out of scope is refused
+3. An Event is the round's only through exactly one parent Appointment (`event_parent_ambiguous`
+   for zero or several parents). The Event's own `synthetic` tag does not bypass this rule. That
+   parent must pass every check itself: not baseline (marker or P-07 membership, `parent_baseline`),
+   no other round's tag (`parent_other_round_tag`), and owned by this round through rule 2. An
+   Appointment whose linked Event is out of scope is refused
    (`linked_event_out_of_scope`, or `other_round_tag` when the Event carries another round's tag).
 4. A record carrying another round's run tag is refused (`other_round_tag`), whether or not it also
    carries this run's tag, in both tag and reset. A run tag alone is never ownership.
 5. A baseline row (the baseline tag, or named in the P-07 snapshot) is never tagged or reset. The
    snapshot membership is passed to `plan` and `tag`; `tag` refuses any baseline write before its
-   first write (`baseline_row`).
+   first write (`baseline_row`). `azure-haven-synthetic` is a baseline exclusion, not a round
+   marker: a Contact carrying it is preserved, gets no run tag from `tag`, and is not reset. The
+   `synthetic` tag is what marks a round's own rows, and the baseline check runs before it.
 
 Consequence: `tag` writes the run tag only to records that pass rule 2, so the run tag on a row
 always means the round created or verified it. Reset then accepts a row that carries the run tag and
@@ -673,9 +684,10 @@ Residuals:
   tag. The AI's profile update (`customer.update_profile`) is not a create kind, so a Contact created
   that way without the synthetic tag is refused (`creator_unknown`). UNVERIFIED: needs a live check on
   the Hub.
-- Call key format: the tool accepts only `acc-call-<ULID>` keys (`CALL_KEY_RE`). The LiveKit room
-  names the voice harness uses (`acc-p1-c1-<stamp>`) are not in that form. The manifest must carry the
-  AI Session's real `external_session_ref`, so the harness and this regex must agree. UNRESOLVED.
+- Call key format: the tool accepts only `acc-call-<ULID>` keys (`CALL_KEY_RE`), and the manifest
+  producer is the S2-7 harness writing the real room names (see the manifest section). The retired
+  `run-call.mjs` room names (`acc-p1-c1-<stamp>`) are refused. The cross test between the S2-7
+  harness and this tool comes with the harness change. UNVERIFIED until then.
 - A callback owner that must survive the reset is one constant (`close_assignments`). The
   `interaction.completed` ruling does not change the RETAINED list: AI Event Delivery stays retained.
 
