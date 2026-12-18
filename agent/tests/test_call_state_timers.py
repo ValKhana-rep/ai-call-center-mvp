@@ -8,21 +8,24 @@ min(5 min, remaining window), staff grace 15 s, guest grace 20 s, at most two es
 
 from __future__ import annotations
 
+from typing import TypeVar, cast
+
 import pytest
 
 from receptionist import call_contract as cc
 from receptionist.call_state import CallStateMachine, CallStateSettings, Event, Refused, load_table
 
 SECOND = 1_000
+_T = TypeVar("_T")
 
 
 def _machine() -> CallStateMachine:
     return CallStateMachine(table=load_table())
 
 
-def _ok(result: object) -> object:
+def _ok(result: _T | Refused) -> _T:
     assert not isinstance(result, Refused), result
-    return result
+    return cast(_T, result)
 
 
 def _connected(machine: CallStateMachine, at: int = 0) -> None:

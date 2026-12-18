@@ -37,7 +37,7 @@ from receptionist.supervisor import AISession
 logger = logging.getLogger(__name__)
 
 # The only source the floor grants. Keys are the floor's source names.
-_TRACK_SOURCES: Final[Mapping[str, int]] = {
+_TRACK_SOURCES: Final[Mapping[str, TrackSource]] = {
     MICROPHONE: TrackSource.MICROPHONE,
 }
 
@@ -47,7 +47,7 @@ EffectHandler = Callable[[str], Awaitable[None]]
 def proto_permission(permission: Permission) -> ParticipantPermission:
     """The full LiveKit permission object for a floor permission. Every field is set, so a
     later update can never leave an earlier value behind."""
-    sources: list[int] = []
+    sources: list[TrackSource] = []
     for name in permission.can_publish_sources:
         source = _TRACK_SOURCES.get(name)
         if source is None:

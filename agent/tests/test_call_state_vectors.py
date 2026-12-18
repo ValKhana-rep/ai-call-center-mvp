@@ -31,7 +31,8 @@ DOCS_VECTORS = DOCS_PATH / "call-state.vectors.json"
 
 
 def _table() -> dict[str, Any]:
-    return json.loads(TABLE_PATH.read_text(encoding="utf-8"))
+    table: dict[str, Any] = json.loads(TABLE_PATH.read_text(encoding="utf-8"))
+    return table
 
 
 def _is_subsequence(expected: list[str], actual: tuple[str, ...]) -> bool:
