@@ -40,6 +40,15 @@ Every `AgentSession` the worker starts (the first one and every recovery session
 
 Test (S1-0, S1-4): a fake room subscriber in the guest role and one in the staff role receive zero `lk.transcription` text streams and zero transcription segments from an initial and a recovery session.
 
+**Behavioural proof of B-20 (A-3).** The config-level test above (shipped in #87) is not enough. S1-4 vendors the upstream fake set of the pinned `livekit-agents` (fake room, fake participants, fake I/O) and adds a behavioural test:
+
+1. Build the session exactly as the worker does, through the pinned `RoomIO` with the `RoomOptions` above, for an initial and a recovery session.
+2. Inject **user** transcript events (the guest's `user_input_transcribed`, interim and final) and **agent** transcript events (assistant speech with synchronized transcription) through that `RoomIO`.
+3. Assert **zero** `lk.transcription` text-stream deliveries and zero transcription segments at a subscriber in the guest role and one in the staff role.
+4. **Enabled control:** the same injection with `text_output` left at its default (enabled) must deliver at least one `lk.transcription` stream to each subscriber. If the control sees nothing, the test fails: it proves the test can detect a delivery.
+
+S2-8 asserts the same at the browser level in the offline fake-LiveKit run: no `lk.transcription` text stream reaches the Wren call panel or the Desk panel.
+
 ## 5. Data channel
 
 - Guest: `can_publish_data=True`, used only for the four caller-channel RPCs (`receptionist.state`, `receptionist.verification.deliver`, `receptionist.verification.submit`, `receptionist.confirmation.answer`; `caller_channel.py:42-46`). The worker registers no other RPC method and no data or text-stream handler; `text_input=False` disables the SDK chat input. Every RPC checks that the caller identity is the mint-time guest identity and the room is this call's room.
@@ -53,5 +62,6 @@ Test (S1-0, S1-4): a fake room subscriber in the guest role and one in the staff
 | `update_participant(can_publish=False)` unpublishes immediately without a forced reconnect; restore works | UNVERIFIED (docs only) | S1-4 tests against the fake room, then the first live staff-join call |
 | Revoke, restore, reconnect and fail-closed behaviour | to prove before live acceptance (R2 item 4) | S1-4 |
 | Silence detection thresholds (§3) | to fix | S1-4 |
-| Zero transcription events to guest and staff | test | S1-0, S1-4 |
+| Zero transcription events to guest and staff (config test) | test | S1-0, S1-4 |
+| Behavioural B-20 proof with injected user and agent transcripts through the pinned `RoomIO`, plus the enabled control (A-3) | test | S1-4 (vendors the upstream fakes), S2-8 (browser level) |
 | Guest RPC works with `can_publish_data=True` and the worker rejects any other data | test | S1-3 |

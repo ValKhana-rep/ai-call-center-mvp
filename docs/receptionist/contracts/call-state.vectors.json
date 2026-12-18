@@ -5075,6 +5075,486 @@
           }
         }
       ]
+    },
+    {
+      "id": "AH-A",
+      "title": "Expected records AH-01..AH-04: the AI handles the call, no escalation, the guest hangs up",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 300000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended",
+            "end_reason": "guest_hangup",
+            "audit": [
+              "call.ended"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "AH-05",
+      "title": "Expected records AH-05: complaint escalated, staff joins, Return to AI, the guest hangs up",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 60000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested",
+            "escalations": 1,
+            "audit": [
+              "escalation.requested",
+              "staff.invited"
+            ]
+          }
+        },
+        {
+          "at": 64000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none",
+            "hold": "initial",
+            "audit": [
+              "hold.started"
+            ]
+          }
+        },
+        {
+          "at": 75000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 75500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 76500,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff",
+            "effects": [
+              "ai.session_close"
+            ],
+            "audit": [
+              "hold.ended",
+              "staff.joined"
+            ]
+          }
+        },
+        {
+          "at": 180000,
+          "event": "cap.return_to_ai",
+          "epoch": "current",
+          "expect": {
+            "rule": "T52",
+            "state": "returned_to_ai",
+            "effects": [
+              "frappe.reset_after_recovery:returned_to_ai"
+            ],
+            "audit": [
+              "returned_to_ai"
+            ]
+          }
+        },
+        {
+          "at": 180400,
+          "event": "floor.verified",
+          "party": "staff",
+          "expect": {
+            "rule": "T60"
+          }
+        },
+        {
+          "at": 182000,
+          "event": "recovery.ready",
+          "expect": {
+            "rule": "T62",
+            "state": "ai_active",
+            "floor": "ai",
+            "audit": [
+              "ai.recovered"
+            ]
+          }
+        },
+        {
+          "at": 300000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended",
+            "end_reason": "guest_hangup",
+            "audit": [
+              "call.ended"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "AH-06",
+      "title": "Expected records AH-06: staff joins, holds, resumes and hangs up",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 60000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested",
+            "escalations": 1,
+            "audit": [
+              "escalation.requested",
+              "staff.invited"
+            ]
+          }
+        },
+        {
+          "at": 64000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none",
+            "hold": "initial",
+            "audit": [
+              "hold.started"
+            ]
+          }
+        },
+        {
+          "at": 75000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 75500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 76500,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff",
+            "effects": [
+              "ai.session_close"
+            ],
+            "audit": [
+              "hold.ended",
+              "staff.joined"
+            ]
+          }
+        },
+        {
+          "at": 150000,
+          "event": "cap.hold",
+          "epoch": "current",
+          "expect": {
+            "rule": "T50",
+            "state": "staff_hold",
+            "floor": "none",
+            "hold": "staff",
+            "audit": [
+              "hold.started"
+            ]
+          }
+        },
+        {
+          "at": 150300,
+          "event": "floor.verified",
+          "party": "staff",
+          "expect": {
+            "rule": "T79"
+          }
+        },
+        {
+          "at": 200000,
+          "event": "cap.resume",
+          "epoch": "current",
+          "expect": {
+            "rule": "T70",
+            "state": "transferred",
+            "floor": "staff",
+            "audit": [
+              "hold.ended"
+            ]
+          }
+        },
+        {
+          "at": 280000,
+          "event": "cap.hang_up",
+          "epoch": "current",
+          "expect": {
+            "rule": "T53",
+            "state": "ended",
+            "end_reason": "staff_hangup",
+            "audit": [
+              "call.ended"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "AH-07",
+      "title": "Expected records AH-07: nobody joins, one re-notify, AI recovery with a callback, the guest hangs up",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 60000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested",
+            "escalations": 1,
+            "audit": [
+              "escalation.requested",
+              "staff.invited"
+            ]
+          }
+        },
+        {
+          "at": 64000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none",
+            "hold": "initial",
+            "audit": [
+              "hold.started"
+            ]
+          }
+        },
+        {
+          "at": 90000,
+          "event": "timer.invite_renotify",
+          "expect": {
+            "rule": "T30",
+            "state": "initial_hold",
+            "effects": [
+              "frappe.renotify"
+            ],
+            "audit": [
+              "staff.invited"
+            ]
+          }
+        },
+        {
+          "at": 180000,
+          "event": "timer.initial_hold_max",
+          "expect": {
+            "rule": "T31",
+            "state": "ai_recovery",
+            "notice": "unanswered",
+            "effects": [
+              "frappe.reset_after_recovery:unanswered",
+              "frappe.mark_unanswered"
+            ],
+            "audit": [
+              "escalation.unanswered"
+            ]
+          }
+        },
+        {
+          "at": 180500,
+          "event": "recovery.ready",
+          "expect": {
+            "rule": "T62",
+            "state": "ai_active",
+            "floor": "ai",
+            "audit": [
+              "ai.recovered"
+            ]
+          }
+        },
+        {
+          "at": 300000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended",
+            "end_reason": "guest_hangup",
+            "audit": [
+              "call.ended"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "AH-08",
+      "title": "Expected records AH-08: urgent safety, immediate escalation, staff joins and hangs up",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested",
+            "escalations": 1,
+            "audit": [
+              "escalation.requested",
+              "staff.invited"
+            ]
+          }
+        },
+        {
+          "at": 24000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none",
+            "hold": "initial",
+            "audit": [
+              "hold.started"
+            ]
+          }
+        },
+        {
+          "at": 30000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 30500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 31500,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff",
+            "effects": [
+              "ai.session_close"
+            ],
+            "audit": [
+              "hold.ended",
+              "staff.joined"
+            ]
+          }
+        },
+        {
+          "at": 200000,
+          "event": "cap.hang_up",
+          "epoch": "current",
+          "expect": {
+            "rule": "T53",
+            "state": "ended",
+            "end_reason": "staff_hangup",
+            "audit": [
+              "call.ended"
+            ]
+          }
+        }
+      ]
     }
   ]
 }

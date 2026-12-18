@@ -76,16 +76,39 @@ The worker's ledger is the authority; the harness ledger mirrors it and never gr
 
 **Caps** (owner rulings 2026-12-18, O-B and O-C): 34 dispatches absolute (32 protocol calls plus at most 2 re-runs); 300 Gemini-active minutes; US$7.50 hard cap; stop-and-report at US$6.50. Every dispatch counts, including billed failures; recovery sessions belong to the same logical call but each provider start is counted in the measured usage.
 
-**Reservation amount:** worst case for the call = `max_call_s / 60` Gemini-active minutes at **US$0.023 per minute** (W0 §7), plus a fixed text allowance (S1-3 sets it from the first measured canary; until then US$0.02 per call). A reservation that the remainder cannot cover is refused with `budget_exhausted`: stop and report, never skip a scenario.
+**Reservation amount (A-1): a conservative worst case, reserved before the first billable activity.** The amount is fixed at mint, in step 3, before any token exists, so nothing billable (Gemini audio or text, re-billed context, Wren chat for the run, any TTS) can start without it. Rates are the paid rates captured in W0 §7 (PRICING-2026-12-18) for `gemini-3.8-live`; with `m = max_call_s / 60` (the scenario cap, or 15 in production):
+
+| Term | Formula | Covers |
+|---|---|---|
+| Audio | `m` × (US$0.005 in + US$0.018 out) = `m` × US$0.023 | caller audio in and model audio out for the whole cap, as if the model spoke the whole time |
+| Re-billed context | `max_model_turns` × `context_trigger_tokens` × US$3.00 per 1M | prior context re-processed on every turn, all of it priced at the audio input rate (the highest input rate, also applied to text) |
+| Text output | `max_model_turns` × 500 tokens × US$4.50 per 1M | tool calls and any text the model emits |
+| Wren chat | `wren_reserve_per_run` (campaign admissions only) | the run's Wren chat before the call, from the sidecar's per-request token cap × the script's chat turns × the published rate (S2-7 sets it; default US$0.02) |
+| Fallback TTS | 0 unless a separate TTS provider is configured, then lines × per-line cost | the fallback line path; the `generate_reply` fallback is Gemini audio, already in Audio |
+
+| Setting (worker, bounds-checked) | Initial value | Rule |
+|---|---|---|
+| `max_model_turns` | `min(40, ceil(4 × m))` | model responses started across **all** model sessions of the call, interrupted ones included |
+| `context_trigger_tokens` | 10000 | Gemini context-window compression **on** (sliding window) with this trigger, so retained context per turn stays at or below it |
+
+For a 10-minute cap: 0.23 + 1.20 + 0.09 + 0.02 = **US$1.54**. The pre-rendered line assets (S1-5) are a separate one-time ledger line, reserved before they are generated and settled to the measured cost.
+
+**Enforced at run time.** The worker meters usage after every turn. When the turn count reaches `max_model_turns`, or the measured cost plus one more worst-case turn would pass the reservation, the supervisor receives `timer.max_call` (row C14: end with `max_duration`, the fixed line if the AI has the floor), so a call never spends past its reservation.
+
+**Reconciled, not set, by round-1 AH-01.** The settings above are fixed before the first counted call. AH-01 of round 1 compares the measured per-turn context, turns and cost with them: if any measured value exceeds its assumption, stop and report, and raise the setting through the Council before the next call. A lower measured value never lowers the reservation during the campaign.
+
+A reservation that the remainder cannot cover is refused with `budget_exhausted`: stop and report, never skip a scenario.
 
 | Reservation state | Entered when | Next |
 |---|---|---|
 | `reserved` | step 3 of the mint | `dispatched` (job accepted), `expired` |
 | `dispatched` | `on_request` accepts the job: reservation exists, is `reserved`, its room equals the job's room; the job is claimed in the same transaction | `active`, `settled` |
 | `active` | `call.connected` | `settled` |
-| `settled` | `ledger.settle` at call end with measured Gemini-active minutes (summed `session.usage` across every model session of the call) and cost | terminal |
+| `settled` | `ledger.settle` at call end with the call's **one usage aggregate** (below) | terminal |
 | `expired` | no job claimed the reservation within token TTL + 60 s (room never created or guest never joined); the amount is released, the dispatch counter is **not** incremented | terminal |
 | `ambiguous` | on worker start, any reservation found in `reserved` (within its TTL window), `dispatched` or `active` without settlement | `settled` by reconciliation |
+
+**Usage aggregation (A-2).** A logical call may run several model sessions (the first, and one per post-transfer recovery). When a session closes (`ai.session_close`), the worker reads its finalized usage (audio seconds in and out, text and cached tokens in and out, model) and appends it to the call's usage list; a later session never replaces an earlier entry. After the **last** session is closed, in the `ended` entry, the worker computes **one** aggregate (the sum over the list, plus `model_sessions` = the list length), writes it once to the worker log as `usage.aggregate` (counts and dollars only), and settles the reservation with it in one `ledger.settle`; the harness usage log mirrors the same aggregate. No per-session settle exists. Under the Option B fallback the long-lived process keeps the list. Test (W8a, S1-4): an initial session and a recovery session with fake usage produce one aggregate equal to their sum, both contribute, `model_sessions = 2`, one settle.
 
 **Fail closed.** While any reservation is `ambiguous`, every mint is `503 reconciliation_pending`. Reconciliation (operator-run command, S1-3) lists the LiveKit rooms for the call keys, deletes any still-open room, reads the usage it can measure, and settles the reservation counting the **full reserved amount** when usage cannot be measured.
 
@@ -103,14 +126,19 @@ The worker's ledger is the authority; the harness ledger mirrors it and never gr
 | R8 | remaining dollars below the worst case of the next call | `503 budget_exhausted`; no reservation |
 | R9 | stop line reached by settled spend | `503 budget_stop` |
 | R10 | second mint while one reservation is `reserved` or later | `503 capacity` |
+| R11 | campaign admission for a scenario whose conservative reservation (all five terms) exceeds the remainder, although its audio term alone fits | `503 budget_exhausted`; no reservation |
+| R12 | fake usage reaches `max_model_turns`, or the reservation minus one worst-case turn | supervisor gets `timer.max_call`; the call ends `max_duration`; settled cost ≤ reserved |
 
-S1-3 implements R1-R10 as deterministic tests with a fake LiveKit job source.
+S1-3 implements R1-R12 as deterministic tests with a fake LiveKit job source (R12 together with S1-4).
 
 ## 7. Proof obligations
 
 | Item | Owner |
 |---|---|
-| R1-R10 and every row of §1 and §2 as CI tests | S1-3 |
+| R1-R12 and every row of §1 and §2 as CI tests | S1-3 (R12 with S1-4) |
+| The reservation formula and settings of §6, compression on with the trigger in every model session config, the per-turn meter | S1-3, S1-5 |
+| One usage aggregate across all model sessions, both sessions contributing (W8a) | S1-4, S1-5 |
+| Compression keeps re-billed context at or below `context_trigger_tokens` on `gemini-3.8-live`; the per-turn re-billing assumption | UNVERIFIED: S1-5 (fake), reconciled on round-1 AH-01 |
 | Mint, reserve, dispatch claim and settle survive a crash at every step without double-spending (failure injection) | S1-3 |
 | Harness ledger mirrors the worker ledger and refuses to start a call the worker would refuse | S2-7 |
 | Trustworthy per-client address from Serve (else global-only limit) | S1-11 |

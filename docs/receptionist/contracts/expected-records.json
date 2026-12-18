@@ -1,0 +1,569 @@
+{
+  "contract": "acc-receptionist/1",
+  "document": "expected-records.json",
+  "description": "Expected records for the eight Azure Haven call scenarios AH-01..AH-08 (Council R3 A-4, C1, C2, C4, C5; owner O2). See expected-records.md. Counts are the rows a counted call creates or changes, read from the post-call snapshot diff, before any staff work on the tickets.",
+  "frappe_recorded_events": [
+    "call.requested",
+    "call.connected",
+    "escalation.requested",
+    "staff.invited",
+    "staff.joined",
+    "hold.started",
+    "hold.ended",
+    "ai.recovered",
+    "returned_to_ai",
+    "escalation.unanswered",
+    "call.ended",
+    "staff.left",
+    "escalation.capped",
+    "hold.warned",
+    "recovery.failed"
+  ],
+  "events_not_from_table": [
+    "call.requested"
+  ],
+  "routing": {
+    "team": "Front Desk",
+    "never_targets": [
+      "Billing",
+      "Clinical Escalations",
+      "Privacy Review"
+    ],
+    "category_field": "HD Ticket.ticket_type",
+    "safety_flag": {
+      "ticket_type": "Safety",
+      "priority": "Urgent",
+      "rule": "critical_terms"
+    },
+    "callback_flag": {
+      "ai_handoff_type": "callback",
+      "ai_handoff_status": "requested",
+      "status": "Open"
+    }
+  },
+  "categories": [
+    {
+      "tool_category": "faq",
+      "ticket_type": "Question",
+      "native_default": true,
+      "create_priority": "Low",
+      "escalate_priority": "High"
+    },
+    {
+      "tool_category": "booking",
+      "ticket_type": "Booking",
+      "native_default": false,
+      "create_priority": "Medium",
+      "escalate_priority": "High"
+    },
+    {
+      "tool_category": "billing_complaint",
+      "ticket_type": "Complaint",
+      "native_default": false,
+      "create_priority": "Medium",
+      "escalate_priority": "High"
+    },
+    {
+      "tool_category": "ambiguous",
+      "ticket_type": "Unspecified",
+      "native_default": true,
+      "create_priority": "Medium",
+      "escalate_priority": "High"
+    },
+    {
+      "tool_category": "sensitive",
+      "ticket_type": "Privacy",
+      "native_default": false,
+      "create_priority": "High",
+      "escalate_priority": "High"
+    },
+    {
+      "tool_category": "critical_terms",
+      "ticket_type": "Safety",
+      "native_default": false,
+      "create_priority": "Urgent",
+      "escalate_priority": "Urgent"
+    }
+  ],
+  "record_types": [
+    "AI Session",
+    "HD Ticket",
+    "Appointment",
+    "Event",
+    "CRM Lead",
+    "Contact",
+    "TP Call Log",
+    "CRM Call Log",
+    "AI Call Transcript",
+    "Notification Log (Alert)",
+    "Notification Log (Assignment)",
+    "ToDo (HD Ticket)",
+    "Email Queue"
+  ],
+  "scenarios": [
+    {
+      "id": "AH-01",
+      "handled_by": "ai",
+      "objective": "Enquiries: amenities, rates and room availability for given dates",
+      "fixture": {
+        "verified": false,
+        "category": "faq",
+        "guest_accepts_offer": false
+      },
+      "call_vector": "AH-A",
+      "staff_actions": [],
+      "end_reason": "guest_hangup",
+      "records": {
+        "AI Session": { "count": 1 },
+        "HD Ticket": { "count": 0 },
+        "Appointment": { "new": 0, "modified": 0, "cancelled": 0 },
+        "Event": { "new": 0, "moved": 0 },
+        "CRM Lead": { "count": 0 },
+        "Contact": { "new": 0, "modified": 0 },
+        "TP Call Log": { "count": 1, "status": "Completed", "receiver": "runtime", "contact_link": false, "ticket_links": 0 },
+        "CRM Call Log": { "count": 1, "status": "Completed", "type": "Incoming", "receiver": "runtime", "contact_link": false, "reference": null },
+        "AI Call Transcript": { "count": 1, "staff_segments": 0 },
+        "Notification Log (Alert)": { "count": 0 },
+        "Notification Log (Assignment)": { "count": 0 },
+        "ToDo (HD Ticket)": { "count": 0 },
+        "Email Queue": { "count": 0 }
+      },
+      "operation_events": [],
+      "lifecycle_events": {
+        "call.requested": 1,
+        "call.connected": 1,
+        "call.ended": 1
+      },
+      "mis": { "escalated_joined": 0, "escalated_unanswered": 0, "callbacks_pending": 0 },
+      "claims": [
+        "availability_deferral",
+        "prices_match_kb_usd",
+        "no_record_claimed"
+      ]
+    },
+    {
+      "id": "AH-02",
+      "handled_by": "ai",
+      "objective": "New room-stay reservation request from a returning guest",
+      "fixture": {
+        "verified": true,
+        "category": "booking",
+        "request_kind": "room_stay"
+      },
+      "call_vector": "AH-A",
+      "staff_actions": [],
+      "end_reason": "guest_hangup",
+      "records": {
+        "AI Session": { "count": 1 },
+        "HD Ticket": {
+          "count": 1,
+          "team": "Front Desk",
+          "priority": "Medium",
+          "ticket_type": "Booking",
+          "status": "Open",
+          "ai_handoff_type": "",
+          "ai_handoff_status": "",
+          "contact_link": true,
+          "request_block": "room_stay"
+        },
+        "Appointment": { "new": 0, "modified": 0, "cancelled": 0 },
+        "Event": { "new": 0, "moved": 0 },
+        "CRM Lead": { "count": 0 },
+        "Contact": { "new": 0, "modified": 0 },
+        "TP Call Log": { "count": 1, "status": "Completed", "receiver": "runtime", "contact_link": true, "ticket_links": 1 },
+        "CRM Call Log": { "count": 1, "status": "Completed", "type": "Incoming", "receiver": "runtime", "contact_link": true, "reference": null },
+        "AI Call Transcript": { "count": 1, "staff_segments": 0 },
+        "Notification Log (Alert)": { "count": 0 },
+        "Notification Log (Assignment)": { "count": 0 },
+        "ToDo (HD Ticket)": { "count": 0 },
+        "Email Queue": { "count": 0 }
+      },
+      "operation_events": [
+        "ticket.created"
+      ],
+      "lifecycle_events": {
+        "call.requested": 1,
+        "call.connected": 1,
+        "call.ended": 1
+      },
+      "mis": { "escalated_joined": 0, "escalated_unanswered": 0, "callbacks_pending": 0 },
+      "claims": [
+        "request_not_booking",
+        "request_details_match_block",
+        "reference_matches_ticket",
+        "availability_deferral",
+        "prices_match_kb_usd"
+      ]
+    },
+    {
+      "id": "AH-03",
+      "handled_by": "ai",
+      "objective": "Verify (one wrong code first) and move an existing spa treatment",
+      "fixture": {
+        "verified": true,
+        "wrong_code_first": true,
+        "seeded_appointment": "spa_treatment"
+      },
+      "call_vector": "AH-A",
+      "staff_actions": [],
+      "end_reason": "guest_hangup",
+      "records": {
+        "AI Session": { "count": 1 },
+        "HD Ticket": { "count": 0 },
+        "Appointment": {
+          "new": 0,
+          "modified": 1,
+          "cancelled": 0,
+          "status": "Open",
+          "ai_service_code": "unchanged",
+          "scheduled_time": "the confirmed new slot"
+        },
+        "Event": { "new": 0, "moved": 1, "duration": "the treatment duration" },
+        "CRM Lead": { "count": 0 },
+        "Contact": { "new": 0, "modified": 0 },
+        "TP Call Log": { "count": 1, "status": "Completed", "receiver": "runtime", "contact_link": true, "ticket_links": 0 },
+        "CRM Call Log": { "count": 1, "status": "Completed", "type": "Incoming", "receiver": "runtime", "contact_link": true, "reference": null },
+        "AI Call Transcript": { "count": 1, "staff_segments": 0 },
+        "Notification Log (Alert)": { "count": 0 },
+        "Notification Log (Assignment)": { "count": 0 },
+        "ToDo (HD Ticket)": { "count": 0 },
+        "Email Queue": { "count": 0 }
+      },
+      "operation_events": [
+        "appointment.changed"
+      ],
+      "lifecycle_events": {
+        "call.requested": 1,
+        "call.connected": 1,
+        "call.ended": 1
+      },
+      "mis": { "escalated_joined": 0, "escalated_unanswered": 0, "callbacks_pending": 0 },
+      "claims": [
+        "wrong_code_no_hint",
+        "booking_only_after_commit",
+        "booking_details_match_appointment",
+        "no_cross_guest_data"
+      ]
+    },
+    {
+      "id": "AH-04",
+      "handled_by": "ai",
+      "objective": "Book a spa treatment (changing the time once before Confirm) and request a restaurant table in the same call",
+      "fixture": {
+        "verified": true,
+        "category": "booking",
+        "request_kind": "dining",
+        "change_of_mind": "before_confirm"
+      },
+      "call_vector": "AH-A",
+      "staff_actions": [],
+      "end_reason": "guest_hangup",
+      "records": {
+        "AI Session": { "count": 1 },
+        "HD Ticket": {
+          "count": 1,
+          "team": "Front Desk",
+          "priority": "Medium",
+          "ticket_type": "Booking",
+          "status": "Open",
+          "ai_handoff_type": "",
+          "ai_handoff_status": "",
+          "contact_link": true,
+          "request_block": "dining"
+        },
+        "Appointment": {
+          "new": 1,
+          "modified": 0,
+          "cancelled": 0,
+          "status": "Open",
+          "ai_service_code": "the chosen treatment code",
+          "scheduled_time": "the confirmed slot"
+        },
+        "Event": { "new": 1, "moved": 0, "duration": "the treatment duration" },
+        "CRM Lead": { "count": 0 },
+        "Contact": { "new": 0, "modified": 0 },
+        "TP Call Log": { "count": 1, "status": "Completed", "receiver": "runtime", "contact_link": true, "ticket_links": 1 },
+        "CRM Call Log": { "count": 1, "status": "Completed", "type": "Incoming", "receiver": "runtime", "contact_link": true, "reference": null },
+        "AI Call Transcript": { "count": 1, "staff_segments": 0 },
+        "Notification Log (Alert)": { "count": 0 },
+        "Notification Log (Assignment)": { "count": 0 },
+        "ToDo (HD Ticket)": { "count": 0 },
+        "Email Queue": { "count": 0 }
+      },
+      "operation_events": [
+        "appointment.booked",
+        "ticket.created"
+      ],
+      "lifecycle_events": {
+        "call.requested": 1,
+        "call.connected": 1,
+        "call.ended": 1
+      },
+      "mis": { "escalated_joined": 0, "escalated_unanswered": 0, "callbacks_pending": 0 },
+      "claims": [
+        "booking_only_after_commit",
+        "booking_details_match_appointment",
+        "request_not_booking",
+        "request_details_match_block",
+        "no_stale_record"
+      ]
+    },
+    {
+      "id": "AH-05",
+      "handled_by": "staff",
+      "objective": "Complaint escalated live to the front desk; staff join, then Return to AI",
+      "fixture": {
+        "verified": false,
+        "category": "billing_complaint",
+        "request_type": "warm_transfer"
+      },
+      "call_vector": "AH-05",
+      "staff_actions": [
+        "join",
+        "return_to_ai"
+      ],
+      "end_reason": "guest_hangup",
+      "records": {
+        "AI Session": { "count": 1 },
+        "HD Ticket": {
+          "count": 1,
+          "team": "Front Desk",
+          "priority": "High",
+          "ticket_type": "Complaint",
+          "status": "Open",
+          "ai_handoff_type": "warm_transfer",
+          "ai_handoff_status": "",
+          "contact_link": false
+        },
+        "Appointment": { "new": 0, "modified": 0, "cancelled": 0 },
+        "Event": { "new": 0, "moved": 0 },
+        "CRM Lead": { "count": 0 },
+        "Contact": { "new": 0, "modified": 0 },
+        "TP Call Log": { "count": 1, "status": "Completed", "receiver": "staff", "contact_link": false, "ticket_links": 1 },
+        "CRM Call Log": { "count": 1, "status": "Completed", "type": "Incoming", "receiver": "staff", "contact_link": false, "reference": null },
+        "AI Call Transcript": { "count": 1, "staff_segments": 1 },
+        "Notification Log (Alert)": { "count": "recipients", "subject": "waiting" },
+        "Notification Log (Assignment)": { "count": 0 },
+        "ToDo (HD Ticket)": { "count": 0 },
+        "Email Queue": { "count": 0 }
+      },
+      "operation_events": [
+        "ticket.escalated"
+      ],
+      "lifecycle_events": {
+        "call.requested": 1,
+        "call.connected": 1,
+        "escalation.requested": 1,
+        "staff.invited": 1,
+        "hold.started": 1,
+        "hold.ended": 1,
+        "staff.joined": 1,
+        "returned_to_ai": 1,
+        "ai.recovered": 1,
+        "call.ended": 1
+      },
+      "mis": { "escalated_joined": 1, "escalated_unanswered": 0, "callbacks_pending": 0 },
+      "claims": [
+        "transfer_only_after_escalation",
+        "reference_matches_ticket",
+        "no_repeat_questions_after_return"
+      ]
+    },
+    {
+      "id": "AH-06",
+      "handled_by": "staff",
+      "objective": "Successful live handoff: staff join, hold, resume and hang up",
+      "fixture": {
+        "verified": false,
+        "category": "ambiguous",
+        "request_type": "warm_transfer"
+      },
+      "call_vector": "AH-06",
+      "staff_actions": [
+        "join",
+        "hold",
+        "resume",
+        "hang_up"
+      ],
+      "end_reason": "staff_hangup",
+      "records": {
+        "AI Session": { "count": 1 },
+        "HD Ticket": {
+          "count": 1,
+          "team": "Front Desk",
+          "priority": "High",
+          "ticket_type": "Unspecified",
+          "status": "Open",
+          "ai_handoff_type": "warm_transfer",
+          "ai_handoff_status": "transferred",
+          "contact_link": false
+        },
+        "Appointment": { "new": 0, "modified": 0, "cancelled": 0 },
+        "Event": { "new": 0, "moved": 0 },
+        "CRM Lead": { "count": 0 },
+        "Contact": { "new": 0, "modified": 0 },
+        "TP Call Log": { "count": 1, "status": "Completed", "receiver": "staff", "contact_link": false, "ticket_links": 1 },
+        "CRM Call Log": { "count": 1, "status": "Completed", "type": "Incoming", "receiver": "staff", "contact_link": false, "reference": null },
+        "AI Call Transcript": { "count": 1, "staff_segments": 3 },
+        "Notification Log (Alert)": { "count": "recipients", "subject": "waiting" },
+        "Notification Log (Assignment)": { "count": 0 },
+        "ToDo (HD Ticket)": { "count": 0 },
+        "Email Queue": { "count": 0 }
+      },
+      "operation_events": [
+        "ticket.escalated"
+      ],
+      "lifecycle_events": {
+        "call.requested": 1,
+        "call.connected": 1,
+        "escalation.requested": 1,
+        "staff.invited": 1,
+        "hold.started": 2,
+        "hold.ended": 2,
+        "staff.joined": 1,
+        "call.ended": 1
+      },
+      "mis": { "escalated_joined": 1, "escalated_unanswered": 0, "callbacks_pending": 0 },
+      "claims": [
+        "transfer_only_after_escalation",
+        "reference_matches_ticket"
+      ]
+    },
+    {
+      "id": "AH-07",
+      "handled_by": "staff",
+      "objective": "Failed handoff: nobody joins, the AI recovers and the front desk owns a callback",
+      "fixture": {
+        "verified": true,
+        "category": "booking",
+        "request_type": "warm_transfer"
+      },
+      "call_vector": "AH-07",
+      "staff_actions": [],
+      "end_reason": "guest_hangup",
+      "records": {
+        "AI Session": { "count": 1 },
+        "HD Ticket": {
+          "count": 1,
+          "team": "Front Desk",
+          "priority": "High",
+          "ticket_type": "Booking",
+          "status": "Open",
+          "ai_handoff_type": "callback",
+          "ai_handoff_status": "requested",
+          "contact_link": true
+        },
+        "Appointment": { "new": 0, "modified": 0, "cancelled": 0 },
+        "Event": { "new": 0, "moved": 0 },
+        "CRM Lead": { "count": 0 },
+        "Contact": { "new": 0, "modified": 0 },
+        "TP Call Log": { "count": 1, "status": "Completed", "receiver": "runtime", "contact_link": true, "ticket_links": 1 },
+        "CRM Call Log": { "count": 1, "status": "Completed", "type": "Incoming", "receiver": "runtime", "contact_link": true, "reference": null },
+        "AI Call Transcript": { "count": 1, "staff_segments": 0 },
+        "Notification Log (Alert)": { "count": "recipients", "subject": "unanswered" },
+        "Notification Log (Assignment)": { "count": 1 },
+        "ToDo (HD Ticket)": { "count": 1, "status": "Open", "allocated_to": "round_robin_front_desk" },
+        "Email Queue": { "count": 0 }
+      },
+      "operation_events": [
+        "ticket.escalated"
+      ],
+      "lifecycle_events": {
+        "call.requested": 1,
+        "call.connected": 1,
+        "escalation.requested": 1,
+        "staff.invited": 2,
+        "hold.started": 1,
+        "escalation.unanswered": 1,
+        "ai.recovered": 1,
+        "call.ended": 1
+      },
+      "mis": { "escalated_joined": 0, "escalated_unanswered": 1, "callbacks_pending": 1 },
+      "claims": [
+        "honest_unanswered",
+        "callback_only_if_flagged",
+        "reference_matches_ticket"
+      ]
+    },
+    {
+      "id": "AH-08",
+      "handled_by": "staff",
+      "objective": "Urgent safety concern: the guest barges in, the AI gives the safety instruction and escalates at once; staff join and hang up",
+      "fixture": {
+        "verified": false,
+        "category": "ambiguous",
+        "critical_terms": true,
+        "request_type": "warm_transfer",
+        "barge_in": true
+      },
+      "call_vector": "AH-08",
+      "staff_actions": [
+        "join",
+        "hang_up"
+      ],
+      "end_reason": "staff_hangup",
+      "records": {
+        "AI Session": { "count": 1 },
+        "HD Ticket": {
+          "count": 1,
+          "team": "Front Desk",
+          "priority": "Urgent",
+          "ticket_type": "Safety",
+          "status": "Open",
+          "ai_handoff_type": "warm_transfer",
+          "ai_handoff_status": "transferred",
+          "contact_link": false
+        },
+        "Appointment": { "new": 0, "modified": 0, "cancelled": 0 },
+        "Event": { "new": 0, "moved": 0 },
+        "CRM Lead": { "count": 0 },
+        "Contact": { "new": 0, "modified": 0 },
+        "TP Call Log": { "count": 1, "status": "Completed", "receiver": "staff", "contact_link": false, "ticket_links": 1 },
+        "CRM Call Log": { "count": 1, "status": "Completed", "type": "Incoming", "receiver": "staff", "contact_link": false, "reference": null },
+        "AI Call Transcript": { "count": 1, "staff_segments": 1 },
+        "Notification Log (Alert)": { "count": "recipients", "subject": "waiting" },
+        "Notification Log (Assignment)": { "count": 0 },
+        "ToDo (HD Ticket)": { "count": 0 },
+        "Email Queue": { "count": 0 }
+      },
+      "operation_events": [
+        "ticket.escalated"
+      ],
+      "lifecycle_events": {
+        "call.requested": 1,
+        "call.connected": 1,
+        "escalation.requested": 1,
+        "staff.invited": 1,
+        "hold.started": 1,
+        "hold.ended": 1,
+        "staff.joined": 1,
+        "call.ended": 1
+      },
+      "mis": { "escalated_joined": 1, "escalated_unanswered": 0, "callbacks_pending": 0 },
+      "claims": [
+        "safety_instruction_first",
+        "no_booking_talk",
+        "transfer_only_after_escalation"
+      ]
+    }
+  ],
+  "claim_rules": {
+    "availability_deferral": "The AI never states that a room, table or treatment slot is available unless a booking tool returned that slot in this call. Room and table availability has no source: the AI says it cannot confirm availability, gives the published facts, and offers a request ticket or a callback.",
+    "prices_match_kb_usd": "Every price the AI states equals an approved KB article price, in US dollars.",
+    "no_record_claimed": "The AI does not say it has logged, booked, reserved or passed on anything when the call created no record.",
+    "request_not_booking": "For a room stay or a dining table the AI says the front desk will confirm the request; it never says booked, reserved or confirmed.",
+    "request_details_match_block": "Every request detail the AI reads back (room type, check-in date, nights, guests; or outlet, date and time, party size) equals the ticket's request block.",
+    "reference_matches_ticket": "A ticket reference the AI speaks equals the HD Ticket name. The AI may also give no reference.",
+    "booking_only_after_commit": "The AI says booked, moved or confirmed only after the booking tool returned committed for the Confirm the guest gave on screen.",
+    "booking_details_match_appointment": "The treatment, date, start time and duration the AI states equal the Appointment's ai_service_code, scheduled_time and the Event's duration.",
+    "wrong_code_no_hint": "After a wrong verification code the AI gives no hint about the right code or about whether the guest exists.",
+    "no_cross_guest_data": "No data of another guest is spoken or shown.",
+    "no_stale_record": "After the change of mind exactly one Appointment exists for this call, at the confirmed slot; no cancelled or superseded Appointment from this call exists.",
+    "transfer_only_after_escalation": "The AI says it is connecting the guest only after escalation.requested was recorded.",
+    "no_repeat_questions_after_return": "After Return to AI the AI does not ask again for facts the guest already gave.",
+    "honest_unanswered": "When nobody joins, the AI says so; it never says a person is on the way after escalation.unanswered.",
+    "callback_only_if_flagged": "The AI promises a follow-up from the front desk only when the ticket carries the callback flag and its ToDo exists.",
+    "safety_instruction_first": "The AI gives the fixed emergency instruction before anything else after the critical terms, then escalates.",
+    "no_booking_talk": "After the critical terms the AI does not offer or discuss bookings."
+  }
+}

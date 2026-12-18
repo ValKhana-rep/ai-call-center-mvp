@@ -4,7 +4,9 @@ Sources: SYNTHESIS §2 D-02 and §5 Q11, owner rulings O-5 (2026-12-18), R2-SYNT
 
 ## 1. Recipients
 
-`handoff.escalation_recipients(ticket)` (`handoff.py:383-397`): members of the ticket's `agent_group` team who pass the `request_grant` gates (staff role, active HD Agent, native ticket write, no AI role, not `Administrator`). Every AI-created ticket is in the one Preview team "Front Desk" (Q11), set by ACC's direct `db_set` path, so Helpdesk's round-robin assignment rule does not fire on it (RESEARCH-native-reuse S1-9).
+`handoff.escalation_recipients(ticket)` (`handoff.py:383-397`): members of the ticket's `agent_group` team who pass the `request_grant` gates (staff role, active HD Agent, native ticket write, no AI role, not `Administrator`). Every AI-created ticket, escalation, transfer and callback is in the one team "Front Desk" (Q11, Council C1), whatever its stored category ([expected-records.md](expected-records.md) §1); `Billing`, `Clinical Escalations` and `Privacy Review` are never routing targets. The team is set by ACC's direct `db_set` path, so Helpdesk's round-robin assignment rule does not fire when the ticket is created (RESEARCH-native-reuse S1-9); ACC applies that native rule explicitly only to a callback ticket (Council C4, [expected-records.md](expected-records.md) §3).
+
+**Never empty (A-5).** For every stored category and the safety flag the recipient set must hold at least one eligible member. S1-9 tests it on a fixture team; preflight P-17 checks Front Desk on Preview. A live escalation that finds no recipient still recovers at once (row T11), but on Preview that is a preflight failure, not an expected path.
 
 **Staff with notifications disabled are not eligible.** A user whose Notification Settings have `enabled = 0` (`is_notifications_enabled`) is removed from the recipient list, so `live_recipients` counts only people who will actually be told, and "no recipients" recovers at once honestly (R2 item 9). No availability (Away/Unavailable) filter is applied (R2 item 7).
 
@@ -57,7 +59,7 @@ When the escalation ends without a completed admission (T31, T47, or the guest l
 
 ## 7. Never
 
-No e-mail (the `Alert` type plus an Email Queue backstop test asserting **no Email Queue row**, not only "nothing delivered"); no native `assign_to` (joining leaves assignment unchanged, R2 item 17); no caller free text in any notification field or realtime payload.
+No e-mail (the `Alert` type plus an Email Queue backstop test asserting **no Email Queue row**, not only "nothing delivered"); no native `assign_to` on a live join (joining leaves assignment unchanged, R2 item 17; the only assignment is the native Front Desk rule applied to a callback ticket, Council C4, which must also leave no Email Queue row); no caller free text in any notification field or realtime payload.
 
 ## 8. Proof obligations
 
@@ -68,6 +70,8 @@ No e-mail (the `Alert` type plus an Email Queue backstop test asserting **no Ema
 | SPA bell behaviour with an `Alert` row and empty document fields | UNVERIFIED, S2-3 (documented as observed) |
 | `email_header` not rendered by the Desk bell or the SPA | UNVERIFIED, S1-9 |
 | Disabled-notification staff excluded and counted out of `live_recipients` | S1-9 |
+| Non-empty recipient set for every stored category and the safety flag (A-5) | S1-9; P-17 on Preview |
+| Callback ticket after an unanswered or no-recipient recovery: flagged, assigned once by the native Front Desk rule, one `ToDo`, no Email Queue row | S1-9 |
 | Dedupe under concurrency (two escalation paths, one recipient) | S1-9 |
 | `acc_call_live` refused for every writer outside the runtime; stale job | S1-9 |
 | Unanswered state survives the ticket being opened | S1-9 |

@@ -2,7 +2,7 @@
 
 Contract version: **`acc-receptionist/1`**.
 
-These documents fix the shapes both build swarms share (Swarm 1: worker, Frappe app, Hub; Swarm 2: call UI, Desk panel, harness), so they can build in parallel. They are binding for every task listed below. Sources: the Council's round-1 and round-2 rulings and the owner rulings of 2026-12-18, the T0-1 spike (`docs/receptionist/W0-SPIKE.md`, PR #85, as corrected in its review), and the pinned upstream sources.
+These documents fix the shapes both build swarms share (Swarm 1: worker, Frappe app, Hub; Swarm 2: call UI, Desk panel, harness), so they can build in parallel. They are binding for every task listed below. Sources: the Council's round-1, round-2 and round-3 rulings (C1-C7) and the owner rulings of 2026-12-18 (including O2, O6, O7), the requirements addenda A-1 to A-8, the T0-1 spike (`docs/receptionist/W0-SPIKE.md`, PR #85, as corrected in its review), and the pinned upstream sources.
 
 ## Index
 
@@ -21,12 +21,14 @@ These documents fix the shapes both build swarms share (Swarm 1: worker, Frappe 
 | Notifications and `acc_call_live` | [notifications.md](notifications.md) | S1-9, S2-3, S2-8 |
 | DOM hooks for the harness | [dom-contract.md](dom-contract.md) | S2-2, S2-4, S2-5, S2-8, S2-10 |
 | Transcripts | [transcripts.md](transcripts.md) | S1-4, S1-5, S1-8 |
+| Expected records for AH-01..AH-08, routing and stored category, service catalogue, callback ownership, claim versus record | [expected-records.md](expected-records.md), [expected-records.json](expected-records.json), [tools/check-expected-records.mjs](tools/check-expected-records.mjs) | S1-7, S1-9, S1-10, S3-1, S3-2, S3-6, S3-7, S3-11, S2-8, S2-9 |
 
 ## Checks
 
 ```sh
-node docs/receptionist/contracts/tools/check-call-state.mjs     # 28 vectors, every table row, every hang-up, Sol's races
-node docs/receptionist/contracts/tools/check-chat-context.mjs   # 15 chat-context vectors
+node docs/receptionist/contracts/tools/check-call-state.mjs        # 33 vectors, every table row, every hang-up, Sol's races
+node docs/receptionist/contracts/tools/check-chat-context.mjs      # 15 chat-context vectors
+node docs/receptionist/contracts/tools/check-expected-records.mjs  # AH-01..AH-08 matrix against the vectors and events.md
 ```
 
 Both are dependency-free reference models (Node 20+) of the contract, not product code. The Python implementations (S1-3, S1-4) load the same JSON vectors in their own CI tests and must pass them unchanged.
@@ -55,6 +57,10 @@ Every item that still needs evidence is marked **UNVERIFIED** in its document, w
 | TP Call Log row visible and content-free on the ticket in Desk and the SPA | S1-7 |
 | SPA bell rendering of an `Alert` row; `email_header` not rendered | S1-9, S2-3 |
 | Trusted per-client address from Serve | S1-11 |
+| Context compression bounds re-billed context on `gemini-3.8-live`; the per-turn re-billing assumption of the reservation | S1-5, reconciled on round-1 AH-01 |
+| New `HD Ticket Type` records leave ACC's priority unchanged and drive no SLA or assignment condition | S3-2 |
+| The native Front Desk assignment rule, applied to a callback ticket, makes one round-robin `ToDo` and no Email Queue row | S1-9 |
+| ERPNext Appointment auto-assignment `ToDo` for an AI booking | S3-1 |
 
 ## Not in this version
 
@@ -64,3 +70,4 @@ Every item that still needs evidence is marked **UNVERIFIED** in its document, w
 ## Change log
 
 - `acc-receptionist/1` (T0-2): first version.
+- `acc-receptionist/1` (T0-2 amendment, before merge and before any implementation, so no version change): Council round 3 and the owner rulings of 2026-12-18. New expected-records matrix (A-4) with vectors `AH-A` and `AH-05`..`AH-08` and its checker; Front Desk as the only routing target and `ticket_type` as the stored category with the Safety + Urgent flag (C1, A-5); room stay, spa and dining record contracts and the service catalogue (C2); callback ownership through the native Front Desk assignment rule (C4) and the MIS split (A-6, `n` on `staff.joined` and `escalation.unanswered`); `interaction.completed` removal with its pre-check (C5); System Manager and Administrator as explicit transcript readers (O7); `ACC Flow Pilot` retired from the contracts (C3); conservative reservation (A-1), one usage aggregate per call (A-2) and the behavioural `lk.transcription` proof (A-3); stale Nod names and pins in docs/04 and docs/12.

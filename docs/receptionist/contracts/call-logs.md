@@ -68,6 +68,7 @@ Called once in the `ended` entry order ([call-state.md](call-state.md) §4), aft
 - `CRM Call Log`: a new guard of the same shape (S1-7): `before_validate`, `on_trash`, `before_rename` refuse `AI Receptionist` and `AI Trusted Runtime` writes outside `trusted_write()`, audited as `ai_crm_call_log_insert|update|delete|rename`.
 - The `upstream_guard` identity filters on CRM call-log formatting (`crm_call_log.get_call_log`, docs/12:226) must hold for these rows; with placeholder numbers CRM's exact-match contact lookup must resolve no Contact (test, S1-7).
 - Neither row carries chat, transcript, code, phone number or e-mail content.
+- **No CRM Lead** (owner ruling O2, 2026-12-18): no call and no web path creates a `CRM Lead` or `CRM Deal`. The CRM side of a call is exactly one `CRM Call Log`, linked to a Contact only after a verified match in the session ([expected-records.md](expected-records.md) §4).
 
 ## 6. Retention (decided)
 
@@ -75,7 +76,7 @@ Neither DocType has a native log cleaner (`telephony/hooks.py:241-244`). Both ro
 
 ## 7. Snapshot, reset and acceptance
 
-Both DocTypes are added to the harness `hub-snapshot` diff, the synthetic-data reset and `acc_voice_records.py` assertions (S2-8): exactly one TP and one CRM row per counted call, status and duration as above, receiver = the D-05 staff user when staff joined, no `recording_url`.
+Both DocTypes are added to the harness `hub-snapshot` diff, the synthetic-data reset and `acc_voice_records.py` assertions (S2-8): exactly one TP and one CRM row per counted call, status and duration as above, receiver = the D-05 staff user when staff joined, no `recording_url`; the per-scenario links and receivers are in [expected-records.md](expected-records.md) §4.3. MIS counts calls from `TP Call Log` only ([events.md](events.md) §5).
 
 ## 8. Proof obligations
 

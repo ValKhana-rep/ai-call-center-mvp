@@ -146,7 +146,7 @@ Event types: `ticket.created`, `ticket.updated`, `ticket.assigned`, `ticket.esca
 
 ## Decision adapter
 
-Routing/priority uses deterministic rules in `ai_call_center` (baseline). An optional model recommendation can be supplied behind the same interface, but it is **disabled** in the approved inference configuration (document 02 "Inference configuration", 2026-12-02); the rest of this section applies only if the owner enables it. Its request contains bounded, sanitized context and explicit candidate actions; its response must validate against an enumerated schema:
+Routing/priority uses deterministic rules in `ai_call_center` (baseline). **Every AI ticket, escalation, transfer and callback goes to the HD Team Front Desk** (Council C1, 2026-12-18); the category is stored in the native `HD Ticket.ticket_type` and the safety flag as `ticket_type` Safety with priority Urgent; `Billing`, `Clinical Escalations` and `Privacy Review` are never routing targets ([receptionist/contracts/expected-records.md](receptionist/contracts/expected-records.md) §1). An optional model recommendation can be supplied behind the same interface, but it is **disabled** in the approved inference configuration (document 02 "Inference configuration", 2026-12-02); the rest of this section applies only if the owner enables it. Its request contains bounded, sanitized context and explicit candidate actions; its response must validate against an enumerated schema:
 
 ```json
 {"intent": "billing_issue", "priority": "high", "recommended_action": "escalate_to_human",

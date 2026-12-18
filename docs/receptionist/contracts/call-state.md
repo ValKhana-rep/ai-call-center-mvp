@@ -27,7 +27,7 @@ The voice worker's resident supervisor (B′, SYNTHESIS §3) owns one state mach
 
 ## 2. Settings (D-04, production defaults)
 
-Stored in `AI Settings` with bounds validation (S1-6). The worker reads them at call start; a change applies to the next call only.
+Stored in `AI Settings` with bounds validation (S1-6). The worker reads them at call start; a change applies to the next call only. The spend bounds (`max_model_turns`, the context-compression trigger) are reservation settings, not timers, and are specified in [call-token-api.md](call-token-api.md) §6; reaching `max_model_turns` or the call's reserved amount is fed to the supervisor as `timer.max_call` (row C14).
 
 | Setting | Default | Rule |
 |---|---|---|
@@ -83,7 +83,7 @@ Effects run in the listed order. An effect that calls Frappe never blocks the st
 | `ai.say:<line>` | play a pre-rendered receptionist line with `say(audio=..., add_to_chat_ctx=False, allow_interruptions=False)` (R2 item 2). Lines: `transition`, `no_recipients`, `recovery` (per recovery reason), `max_duration`. Fallback if the asset or playback fails: a fixed `generate_reply(instructions=...)`. Emergency transitions never wait for playout. |
 | `ai.say_cut` | stop the transition line at once |
 | `ai.hold` / `ai.release_hold` | engage / release `ConversationHold` on the live session (silent and deaf) |
-| `ai.session_close` | `aclose()` the model session; `RoomIO` detaches; the job stays connected |
+| `ai.session_close` | `aclose()` the model session; `RoomIO` detaches; the job stays connected. The session's finalized usage is read after `aclose()` and kept in the call's usage list before any next session starts (A-2) |
 | `ai.session_start:seeded` | start a new `AgentSession` in the same job: `RoomOptions(participant_identity=<mint-time guest identity>, close_on_disconnect=False, text_input=False, text_output=False)`, seeded per [chat-context.md](chat-context.md) §6; register a shutdown callback that closes this session (W0 §1.a) |
 | `ai.interrupt_if_live` | interrupt AI speech while the guest is away; `user_away_timeout` is suppressed during holds and graces |
 | `ai.tool_refuse:escalation_cap` | the escalation tool returns a fixed refusal to the model before calling Frappe; the model offers a ticket or callback |
@@ -101,10 +101,10 @@ Effects run in the listed order. An effect that calls Frappe never blocks the st
 | `frappe.call_log_start`, `frappe.call_log_end` | [call-logs.md](call-logs.md) |
 | `frappe.call_live_set`, `frappe.call_live_clear` | `acc_call_live` ([notifications.md](notifications.md) §6) |
 | `frappe.renotify`, `frappe.mark_unanswered`, `frappe.mark_unanswered_if_pending` | [notifications.md](notifications.md) |
-| `frappe.reset_after_recovery:<reason>` | `handoff.reset_after_recovery` ([desk-methods.md](desk-methods.md) §4): revokes pending grants, releases the claim and resets `ai_handoff_status` |
+| `frappe.reset_after_recovery:<reason>` | `handoff.reset_after_recovery` ([desk-methods.md](desk-methods.md) §4): revokes pending grants, releases the claim and resets `ai_handoff_status`; for `unanswered` and `no_recipients` it flags a Front Desk callback instead (Council C4, [expected-records.md](expected-records.md) §3) |
 | `frappe.handoff_validate` | `handoff.validate` (existing) |
 | `frappe.store_transcript`, `frappe.end_session` | [transcripts.md](transcripts.md); `session.end_session` (existing) |
-| `ledger.settle` | settle the call's reservation with measured minutes and cost ([call-token-api.md](call-token-api.md) §6) |
+| `ledger.settle` | settle the call's reservation with the **one usage aggregate** of the call: the sum of the finalized usage of every model session it started (A-2, [call-token-api.md](call-token-api.md) §6) |
 
 **`ended` entry order** (every row into `ended`): cancel all timers; refuse admissions; close the model session; remove the staff participant (with `revoke_token_ts`); mark the notification unanswered when an escalation was pending and nobody completed admission; clear `acc_call_live`; final TP and CRM call log update; store the transcript; `end_session`; write the final metadata (state `ended`, end reason); settle the ledger; after `end_flush_ms`, `delete_room` and `ctx.shutdown()`. Each lifecycle event in the row's audit list is recorded ([events.md](events.md)).
 
@@ -211,6 +211,7 @@ Each vector starts in `connecting` at time 0 with epoch 1 and the production set
 | Admission edges | V13, V17, V18 |
 | Fail closed | V16a, V16b, V17 |
 | Epoch | V19 |
+| Expected records ([expected-records.md](expected-records.md)) | AH-A (AH-01..AH-04), AH-05, AH-06, AH-07, AH-08 |
 
 The S1-4 Python test loads the same JSON, drives the supervisor with a virtual clock (upstream `virtual_time.py`, RESEARCH-native-reuse S1-4) and fake rooms, and asserts the same expectations. The reservation side of a duplicate dispatch (the `on_request` check before any supervisor exists) is specified in [call-token-api.md](call-token-api.md) §6.
 

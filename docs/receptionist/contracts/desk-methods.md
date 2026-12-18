@@ -9,7 +9,9 @@ Every method here goes through `@ai_method(roles, methods, fields, ...)` and the
 | `handoff.request_grant(ticket_id)` | staff Join from the Desk panel |
 | `handoff.release(ticket_id, grant_id)` | staff leaves before admission (panel Leave, failed join, `pagehide`) |
 | `handoff.list_pending`, `handoff.validate`, `handoff.complete` | worker admission (docs/12 §1.10) |
-| `ticket.escalate` | model tool; its committed result **gains** `live_recipients` (integer count, no names) for `warm_transfer` requests so the worker can recover at once when it is 0 (S1-9) |
+| `ticket.escalate` | model tool; its committed result **gains** `live_recipients` (integer count, no names) for `warm_transfer` requests so the worker can recover at once when it is 0 (S1-9). It **gains** an optional `category` (the stored ticket type, [expected-records.md](expected-records.md) §1; S3-2). Every ticket it creates goes to Front Desk (Council C1). |
+| `ticket.create_ticket` | model tool; **gains** an optional `request` object (room stay or dining, [expected-records.md](expected-records.md) §2; S3-1). Every ticket goes to Front Desk. |
+| `ticket.assign_ticket` | refuses `Billing`, `Clinical Escalations` and `Privacy Review` (`policy_refused`, `team_not_routable`; S3-2) |
 | `calls.log_call` | kept; refuses with `call_already_logged` once `calls.start_call_log` created the session's row |
 | `session.end_session` | unchanged; revokes pending grants (`session_ended`) |
 
@@ -40,7 +42,7 @@ Role `AI Trusted Runtime` only, `runtime_only=True`, bound `X-AI-Session` this r
 
 | Method | Keyed (kind) | Request | Effect | Called by (call-state effect) |
 |---|---|---|---|---|
-| `handoff.reset_after_recovery` | yes (`handoff.reset`), key `reset-<call_key>-<escalation n>` | `ticket_id`, `reason` (`no_recipients` \| `unanswered` \| `staff_left` \| `hold_limit` \| `returned_to_ai`) | in one transaction: revoke the session's pending grants (`revoke_for_session`, reason `recovery`), set `HD Ticket.ai_handoff_status` to empty (no pending live handoff) and `ai_last_operation` inside `ticket_guard.ai_ticket_write()`; audit `allowed_diff = {ai_handoff_status: [previous, ""], reason}`. A ticket whose status is already empty is a committed no-op (`changed: false`). A ticket not of this session is 403 `policy_refused` (`ticket_out_of_scope`). No §4 event. | `frappe.reset_after_recovery:<reason>` |
+| `handoff.reset_after_recovery` | yes (`handoff.reset`), key `reset-<call_key>-<escalation n>` | `ticket_id`, `reason` (`no_recipients` \| `unanswered` \| `staff_left` \| `hold_limit` \| `returned_to_ai`) | in one transaction: revoke the session's pending grants (`revoke_for_session`, reason `recovery`) and, inside `ticket_guard.ai_ticket_write()`, set `ai_last_operation` and the handoff fields by reason. **`unanswered`, `no_recipients`** (a failed live handoff, Council C4): flag the callback, `ai_handoff_type = "callback"`, `ai_handoff_status = "requested"` (status stays `Open`), then apply the Front Desk team's native assignment rule once (round robin, one native `ToDo`; [expected-records.md](expected-records.md) §3). **`staff_left`, `hold_limit`, `returned_to_ai`**: set `ai_handoff_status` to empty (no pending live handoff). Audit `allowed_diff = {ai_handoff_status: [previous, new], ai_handoff_type: [previous, new], reason}`. A ticket already in the target state is a committed no-op (`changed: false`); a callback ticket that already has an open `ToDo` is not assigned again. A ticket not of this session is 403 `policy_refused` (`ticket_out_of_scope`). No §4 event. | `frappe.reset_after_recovery:<reason>` |
 | `call_notify.renotify` | yes (`call_notify.renotify`), key `renotify-<call_key>-<escalation n>` | `ticket_id` | [notifications.md](notifications.md) §3 | `frappe.renotify` |
 | `call_notify.mark_unanswered` | yes (`call_notify.unanswered`), key `unanswered-<call_key>-<escalation n>` | `ticket_id`, `reason` (`unanswered` \| `guest_left`) | [notifications.md](notifications.md) §4 | `frappe.mark_unanswered`, `frappe.mark_unanswered_if_pending` |
 | `calls.set_call_live` | yes (`calls.set_call_live`), key `live-<call_key>-<escalation n>-<on\|off>` | `ticket_id`, `live` (bool) | [notifications.md](notifications.md) §6 | `frappe.call_live_set`, `frappe.call_live_clear` |
@@ -60,13 +62,13 @@ Role `AI Trusted Runtime` only, `runtime_only=True`, bound `X-AI-Session` this r
 | Staff (`Agent`, `Agent Manager`, active HD Agent, ticket write, no AI role, not `Administrator`) | §2, `handoff.request_grant`, `handoff.release` |
 | `AI Trusted Runtime` (worker) | §4, the existing runtime methods |
 | `AI Receptionist` (the model's credential) | `ticket.escalate` and the other existing model tools only; never §2 or §4 |
-| `ACC Flow Pilot`, `Flow User`, `AI Automation`, MCP and Nod principals, website users, guests | none of these methods |
+| `Flow User`, the management roles (`AI Team Supervisor`, `AI Operations Manager`), `AI Automation`, MCP principals, website users, guests | none of these methods |
 
 ## 6. Proof obligations
 
 | Item | Owner |
 |---|---|
 | §2 methods: role, `staff_refusal`, `ticket_permitted`, identical 404, AI-role request gate, CSRF on a login session | S1-9 (`join_view`, `join_config`), S1-6 (`issue_capability`) |
-| `reset_after_recovery`: grants revoked in the same transaction, status reset audited, idempotent replay, ticket scope | S1-4 server part with S1-9 |
+| `reset_after_recovery`: grants revoked in the same transaction, status reset or callback flag audited, native assignment applied once for a callback, idempotent replay, ticket scope | S1-4 server part with S1-9 |
 | Method table, `PUBLISHED_METHODS` and `support.py` updated together | each implementing PR |
 | `live_recipients` in the `ticket.escalate` result | S1-9 |
