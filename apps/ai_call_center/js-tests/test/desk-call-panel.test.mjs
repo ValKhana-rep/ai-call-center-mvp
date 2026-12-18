@@ -1,5 +1,6 @@
-// Node tests for the Desk ticket call panel (S2-2, W6). Fake LiveKit namespace, fake DOM, fake Frappe call,
-// fake fetch, manual clock and fake timers. No network, no DOM, no Frappe. Synthetic data only.
+// Node tests for the Desk ticket call panel (S2-2, W6; contract acc-receptionist/1). Fake LiveKit namespace,
+// fake DOM, fake Frappe call, fake fetch, manual clock and fake timers. No network, no DOM, no Frappe.
+// Synthetic data only.
 //
 // The panel and the call core are loaded the way a classic script tag loads them: a vm context whose
 // global is the browser stand-in, so the UMD wrappers set window.AccCall and window.AccDeskCallPanel.
@@ -15,12 +16,24 @@ const PUBLIC_JS = join(HERE, "..", "..", "ai_call_center", "public", "js");
 const CALL_JS = join(PUBLIC_JS, "call", "acc-call-core.js");
 const PANEL_JS = join(PUBLIC_JS, "desk_call_panel.js");
 const HD_TICKET_JS = join(PUBLIC_JS, "hd_ticket_join.js");
+const PANEL_CSS = join(PUBLIC_JS, "..", "css", "desk_call_panel.css");
 
 const CSRF = "synthetic-csrf-token";
-const ENDPOINT = "https://worker.invalid";
 const LIVEKIT = "wss://livekit.invalid";
 const TICKET = "HD-SYN-0001";
-const METHOD = "ai_call_center.api.handoff.";
+const ROOM_TOKEN_PATH = "/acc-worker/handoff/room-token";
+const CALL_ACTION_PATH = "/acc-worker/handoff/call-action";
+
+// The method names are the contract's (desk-methods.md §1-§2), written out so a rename breaks a test.
+const P = "ai_call_center.api.call_panel.";
+const H = "ai_call_center.api.handoff.";
+const M = {
+  JOIN_VIEW: `${P}join_view`,
+  JOIN_CONFIG: `${P}join_config`,
+  ISSUE: `${P}issue_capability`,
+  GRANT: `${H}request_grant`,
+  RELEASE: `${H}release`,
+};
 
 // ---- fake clock and timers ---------------------------------------------------------------------
 
@@ -91,18 +104,11 @@ class FakeElement {
     this.children.push(child);
     return child;
   }
-  append(...nodes) {
-    for (const node of nodes) this.appendChild(node);
-  }
   replaceChildren(...nodes) {
     for (const child of this.children) child.parent = null;
     this.children = [];
     this._text = "";
     for (const node of nodes) this.appendChild(node);
-  }
-  remove() {
-    if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this);
-    this.parent = null;
   }
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
@@ -202,6 +208,7 @@ class FakeRoom {
 
 function fakeLK() {
   return {
+    setLogLevel() {},
     Room: FakeRoom,
     RoomEvent: EVENTS,
     ParticipantKind: { AGENT: "agent", STANDARD: "standard" },
@@ -221,6 +228,21 @@ function loadScripts(globalExtras) {
 
 // ---- the harness -----------------------------------------------------------------------------------
 
+const DEFAULT_CONFIG = { room_token_path: ROOM_TOKEN_PATH, call_action_path: CALL_ACTION_PATH, livekit_url: LIVEKIT };
+
+function viewData(phase) {
+  return {
+    ticket_id: TICKET,
+    subject: "Synthetic subject",
+    status: "open",
+    priority: "Medium",
+    team: "Synthetic team",
+    customer: "",
+    display_name: "Synthetic",
+    call: { phase, admitted: false },
+  };
+}
+
 function setup(overrides = {}) {
   FakeRoom.instances = [];
   const clock = makeClock();
@@ -232,11 +254,16 @@ function setup(overrides = {}) {
       if (!windowListeners.has(type)) windowListeners.set(type, []);
       windowListeners.get(type).push(fn);
     },
+    removeEventListener(type, fn) {
+      windowListeners.set(type, (windowListeners.get(type) || []).filter((f) => f !== fn));
+    },
     dispatch(type) {
-      for (const fn of windowListeners.get(type) || []) fn({ type });
+      for (const fn of [...(windowListeners.get(type) || [])]) fn({ type });
+    },
+    listenerCount(type) {
+      return (windowListeners.get(type) || []).length;
     },
   };
-  const timers = clock;
 
   const sandbox = loadScripts({
     URL,
@@ -245,52 +272,48 @@ function setup(overrides = {}) {
     clearInterval: clock.clearInterval,
   });
 
-  // routes: method name (after the prefix) -> handler returning a boundary envelope or throwing
+  // routes: contract method key -> handler returning a boundary envelope
   const routes = {
-    join_config: () => ({ status: "ok", data: { endpoint: ENDPOINT, livekit_url: LIVEKIT } }),
-    join_view: () => ({ status: "ok", data: { ticket_id: TICKET, subject: "Synthetic subject", status: "transferred", priority: "Medium", team: "Synthetic team", customer: "", helpdesk_url: "/helpdesk/tickets/x", display_name: "Synthetic" } }),
-    request_grant: () => ({ status: "ok", data: { grant_id: "GRANT-1", ticket_id: TICKET, handoff_token: "HANDOFF-SYN-1", expires_at: "2026-12-18T00:05:00Z" } }),
-    release: () => ({ status: "ok", data: { ticket_id: TICKET, released: 1 } }),
-    hold_capability: () => ({ status: "ok", data: { capability: "CAP-SYN-1" } }),
+    JOIN_CONFIG: () => ({ status: "ok", data: DEFAULT_CONFIG }),
+    JOIN_VIEW: () => ({ status: "ok", data: viewData("waiting") }),
+    GRANT: () => ({ status: "ok", data: { grant_id: "GRANT-1", ticket_id: TICKET, handoff_token: "HANDOFF-SYN-1", expires_at: "2026-12-18T00:05:00Z" } }),
+    RELEASE: () => ({ status: "ok", data: { ticket_id: TICKET, released: 1 } }),
+    ISSUE: () => ({ status: "ok", data: { capability: "CAP-SYN-1", expires_at: "2026-12-18T00:01:00Z", action: "hold" } }),
     ...(overrides.routes || {}),
   };
 
   const frappeCalls = [];
-  const frappeCall = async (method, args) => {
-    frappeCalls.push({ method, args: JSON.parse(JSON.stringify(args ?? null)) });
-    const name = method.slice(METHOD.length);
-    const handler = routes[name];
-    if (!handler) throw new Error(`no route ${name}`);
-    return handler(args);
+  const frappeCall = async (method, args, httpMethod) => {
+    frappeCalls.push({ method, args: JSON.parse(JSON.stringify(args ?? null)), httpMethod });
+    const key = Object.keys(M).find((k) => M[k] === method);
+    if (!key) throw new Error(`unknown method ${method}`);
+    return routes[key](args);
   };
 
-  const workerReplies = { room: { result: "ok", room_token: "ROOM-TOKEN-SYN" }, hold: { result: "ok" }, ...(overrides.workerReplies || {}) };
+  const workerReplies = {
+    room: { result: "ok", room_token: "ROOM-TOKEN-SYN" },
+    action: { status: 200, body: {} },
+    hangToken: false,
+    ...(overrides.workerReplies || {}),
+  };
   const fetchCalls = [];
   const fetch = async (url, init) => {
     fetchCalls.push({ url, init });
-    if (String(url).endsWith("/handoff/room-token")) {
-      if (workerReplies.roomFails) throw new Error("network");
-      return { ok: workerReplies.room.result === "ok", json: async () => workerReplies.room };
+    if (String(url).endsWith(ROOM_TOKEN_PATH)) {
+      if (workerReplies.hangToken) return new Promise(() => {});
+      const reply = workerReplies.room;
+      return { ok: reply.result === "ok", status: reply.result === "ok" ? 200 : 409, json: async () => reply };
     }
-    if (String(url).endsWith("/handoff/hold")) {
-      const reply = workerReplies.hold;
-      if (reply === "network") throw new Error("network");
-      return { ok: reply.result === "ok", json: async () => reply };
+    if (String(url).endsWith(CALL_ACTION_PATH)) {
+      const reply = workerReplies.action;
+      return { ok: reply.status === 200, status: reply.status, json: async () => reply.body };
     }
-    if (String(url).includes(`${METHOD}release`)) return { ok: true, json: async () => ({}) };
+    if (String(url).includes(`/api/method/${M.RELEASE}`)) return { ok: true, status: 200, json: async () => ({}) };
     throw new Error(`unexpected fetch ${url}`);
   };
 
-  const confirmAnswers = overrides.confirmAnswers || [];
-  const confirms = [];
-  const confirm = async (text) => {
-    confirms.push(text);
-    return confirmAnswers.length ? confirmAnswers.shift() : false;
-  };
-
   const visibility = [];
-  const panelModule = sandbox.AccDeskCallPanel;
-  const panel = panelModule.createDeskCallPanel({
+  const panel = sandbox.AccDeskCallPanel.createDeskCallPanel({
     AccCall: sandbox.AccCall,
     document: fakeDocument(),
     window: win,
@@ -298,233 +321,344 @@ function setup(overrides = {}) {
     frappeCall,
     csrfToken: () => CSRF,
     fetch,
-    confirm,
+    now: clock.now,
     LK,
     onVisibility: (v) => visibility.push(v),
   });
 
-  return { sandbox, panel, win, LK, timers, clock, frappeCalls, fetchCalls, confirms, visibility, routes, workerReplies };
+  return { sandbox, panel, win, LK, clock, frappeCalls, fetchCalls, visibility, routes, workerReplies };
 }
 
 const lastRoom = () => FakeRoom.instances[FakeRoom.instances.length - 1];
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const callsTo = (ctx, method) => ctx.frappeCalls.filter((c) => c.method === method);
+const postsTo = (ctx, path) => ctx.fetchCalls.filter((c) => String(c.url).endsWith(path));
+
+// Writes a room-metadata document (contract room-metadata.md §2) and emits the change event.
+function setMeta(ctx, fields) {
+  const doc = {
+    v: 1,
+    epoch: 1,
+    call_key: "acc-call-01SYNTHETIC",
+    state: "transferred",
+    floor: "staff",
+    agent_phase: "live",
+    hold: null,
+    notice: null,
+    escalations: { count: 0, max: 2 },
+    invite_attempt: null,
+    recovery_reason: null,
+    grace: [],
+    staff_present: true,
+    end: null,
+    clock: { call_elapsed_ms: 0, hold_elapsed_ms: 0, hold_warn_in_ms: 180000, hold_limit_in_ms: 300000, max_call_in_ms: 872000 },
+    ...fields,
+  };
+  lastRoom().metadata = JSON.stringify(doc);
+  lastRoom().emit(EVENTS.RoomMetadataChanged);
+}
 
 async function mountWithView(ctx) {
   await ctx.panel.refresh();
   return ctx.panel.element;
 }
 
-async function joinCall(ctx) {
+// Joins, then gives the room a metadata document (the state the staff panel sees after admission).
+async function joinCall(ctx, meta = {}) {
   const root = await mountWithView(ctx);
-  await byTestId(root, "desk-call-join").click();
+  await byTestId(root, "acc-call-join").click();
+  setMeta(ctx, meta);
   return root;
 }
 
-// ---- tests -----------------------------------------------------------------------------------------
+// ---- tests: visibility and the view -------------------------------------------------------------------
 
-test("the panel stays hidden and reports not visible when the server shows no live call", async () => {
-  const ctx = setup({ routes: { join_view: () => ({ status: "refused", data: null }) } });
+test("join_view phase none keeps the panel hidden and reports not visible", async () => {
+  const ctx = setup({ routes: { JOIN_VIEW: () => ({ status: "ok", data: viewData("none") }) } });
   await ctx.panel.refresh();
   assert.equal(ctx.panel.element.hidden, true);
   assert.deepEqual(ctx.visibility, [false]);
 });
 
-test("a live call shows the panel with the ticket context as text", async () => {
+test("a waiting call shows the panel with Join only; hold, resume, return, hang up and mute stay hidden", async () => {
   const ctx = setup();
   const root = await mountWithView(ctx);
   assert.equal(root.hidden, false);
   assert.deepEqual(ctx.visibility, [true]);
-  const ticket = byTestId(root, "desk-call-ticket");
-  assert.equal(ticket.text(), `${TICKET} · Synthetic subject · transferred`);
-  assert.equal(byTestId(root, "desk-call-state").text(), "Not in the call");
-  assert.equal(byTestId(root, "desk-call-join").disabled, false);
-  assert.equal(byTestId(root, "desk-call-hold").disabled, true);
+  assert.equal(byTestId(root, "acc-call-ticket").text(), `${TICKET} · Synthetic subject · open`);
+  assert.equal(byTestId(root, "acc-call-join").hidden, false);
+  assert.equal(byTestId(root, "acc-call-join").disabled, false);
+  for (const id of ["acc-call-hold", "acc-call-resume", "acc-call-return-to-ai", "acc-call-hangup", "acc-call-mute"]) {
+    assert.equal(byTestId(root, id).hidden, true, `${id} is hidden before the call`);
+  }
+  assert.equal(byTestId(root, "acc-call-state").text(), "Not in the call");
+  assert.equal(root.getAttribute("data-call-state"), "none");
+  assert.equal(root.getAttribute("data-hold"), "none");
+});
+
+test("the view and config methods are read with GET, the grant and release with POST, the capability with POST", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  await byTestId(root, "acc-call-hold").click();
+  assert.deepEqual(callsTo(ctx, M.JOIN_CONFIG).map((c) => c.httpMethod), ["GET"]);
+  assert.deepEqual(callsTo(ctx, M.JOIN_VIEW).map((c) => c.httpMethod), ["GET"]);
+  assert.deepEqual(callsTo(ctx, M.JOIN_VIEW)[0].args, { ticket_id: TICKET });
+  assert.deepEqual(callsTo(ctx, M.GRANT).map((c) => c.httpMethod), ["POST"]);
+  assert.deepEqual(callsTo(ctx, M.ISSUE).map((c) => c.httpMethod), ["POST"]);
+  assert.equal(ctx.frappeCalls.some((c) => /handoff\.(join_view|join_config|hold_capability)/.test(c.method)), false, "no old method names");
+});
+
+test("config must carry same-origin paths and a wss URL; without it Join is disabled and the notice shows", async () => {
+  const ctx = setup({ routes: { JOIN_CONFIG: () => ({ status: "ok", data: { ...DEFAULT_CONFIG, room_token_path: "https://elsewhere.invalid/room" } }) } });
+  const root = await mountWithView(ctx);
+  assert.equal(byTestId(root, "acc-call-join").disabled, true);
+  assert.equal(byTestId(root, "acc-call-unavailable").hidden, false);
+  await byTestId(root, "acc-call-join").click();
+  assert.equal(callsTo(ctx, M.GRANT).length, 0, "no grant without a usable config");
 });
 
 test("the secure-context guard blocks the join with the core message and never asks for a grant", async () => {
   const ctx = setup({ isSecureContext: false });
   const root = await mountWithView(ctx);
-  assert.equal(byTestId(root, "desk-call-secure").hidden, false);
-  assert.match(byTestId(root, "desk-call-secure").text(), /https:\/\/ or localhost/);
-  assert.equal(byTestId(root, "desk-call-join").disabled, true);
-  await byTestId(root, "desk-call-join").click();
-  assert.equal(ctx.frappeCalls.some((c) => c.method.endsWith("request_grant")), false);
-  assert.match(byTestId(root, "desk-call-error").text(), /https:\/\/ or localhost/);
+  assert.equal(byTestId(root, "acc-call-secure").hidden, false);
+  assert.match(byTestId(root, "acc-call-secure").text(), /https:\/\/ or localhost/);
+  assert.equal(byTestId(root, "acc-call-join").disabled, true);
+  await byTestId(root, "acc-call-join").click();
+  assert.equal(callsTo(ctx, M.GRANT).length, 0);
+  assert.match(byTestId(root, "acc-call-error").text(), /https:\/\/ or localhost/);
 });
 
-test("join asks for a grant over frappe, exchanges it once for a room token and connects", async () => {
+// ---- tests: join and the call -------------------------------------------------------------------------
+
+test("join asks for a grant, exchanges it once for a room token and connects", async () => {
   const ctx = setup();
-  const root = await joinCall(ctx);
-  const grantCall = ctx.frappeCalls.find((c) => c.method === `${METHOD}request_grant`);
-  assert.deepEqual(grantCall.args, { ticket_id: TICKET });
-  const tokenCall = ctx.fetchCalls.find((c) => c.url.endsWith("/handoff/room-token"));
-  assert.equal(tokenCall.url, `${ENDPOINT}/handoff/room-token`);
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  assert.deepEqual(callsTo(ctx, M.GRANT)[0].args, { ticket_id: TICKET });
+  const tokenCall = postsTo(ctx, ROOM_TOKEN_PATH)[0];
+  assert.equal(tokenCall.url, ROOM_TOKEN_PATH, "the room token goes to the same-origin path from join_config");
   assert.deepEqual(JSON.parse(tokenCall.init.body), { handoff_token: "HANDOFF-SYN-1", ticket_id: TICKET });
   assert.equal(tokenCall.init.credentials, "omit");
   assert.deepEqual(lastRoom().calls.find((c) => c[0] === "connect"), ["connect", LIVEKIT, "ROOM-TOKEN-SYN"]);
   assert.equal(lastRoom().localParticipant.isMicrophoneEnabled, true);
-  assert.equal(byTestId(root, "desk-call-state").text(), "Connected");
-  assert.equal(byTestId(root, "desk-call-join").disabled, true);
-  assert.equal(byTestId(root, "desk-call-mute").disabled, false);
-  assert.equal(byTestId(root, "desk-call-hangup").disabled, false);
+  assert.equal(byTestId(root, "acc-call-state").text(), "Connected");
+  assert.equal(byTestId(root, "acc-call-join").hidden, true);
+  assert.equal(byTestId(root, "acc-call-mute").hidden, false);
+  assert.equal(byTestId(root, "acc-call-hold").hidden, true, "Hold waits for the transferred metadata");
 });
 
-test("the timer follows the call clock and shows mm:ss", async () => {
+test("the timer follows the call clock, is not a live region, and has an accessible name", async () => {
   const ctx = setup();
   const root = await joinCall(ctx);
   ctx.clock.t = 65250;
-  for (const timer of [...ctx.timers.timers.values()]) timer.fn();
-  assert.equal(byTestId(root, "desk-call-timer").text(), "01:05");
+  for (const timer of [...ctx.clock.timers.values()]) timer.fn();
+  const timer = byTestId(root, "acc-call-timer");
+  assert.equal(timer.text(), "01:05");
+  assert.equal(timer.getAttribute("aria-hidden"), "false");
+  assert.equal(timer.getAttribute("aria-label"), "Call time");
+  assert.equal(timer.getAttribute("aria-live"), null);
 });
 
-test("mute toggles the microphone and the label follows the real state", async () => {
+test("mute toggles the microphone, the label follows the real state, and it is disabled on hold", async () => {
   const ctx = setup();
   const root = await joinCall(ctx);
-  await byTestId(root, "desk-call-mute").click();
+  await byTestId(root, "acc-call-mute").click();
   assert.equal(lastRoom().localParticipant.isMicrophoneEnabled, false);
-  assert.equal(byTestId(root, "desk-call-mute").text(), "Unmute");
+  assert.equal(byTestId(root, "acc-call-mute").text(), "Unmute");
+  await byTestId(root, "acc-call-mute").click();
+  setMeta(ctx, { epoch: 2, state: "staff_hold", hold: "staff" });
+  assert.equal(byTestId(root, "acc-call-mute").disabled, true, "the server revoked the staff microphone on hold");
 });
 
-test("Hold asks the server for a capability and posts it to the worker, and the label follows room metadata only", async () => {
-  const ctx = setup();
-  const root = await joinCall(ctx);
-  await byTestId(root, "desk-call-hold").click();
-  const cap = ctx.frappeCalls.find((c) => c.method === `${METHOD}hold_capability`);
-  assert.deepEqual(cap.args, { ticket_id: TICKET, grant_id: "GRANT-1", action: "hold" });
-  const post = ctx.fetchCalls.find((c) => c.url.endsWith("/handoff/hold"));
-  assert.equal(post.url, `${ENDPOINT}/handoff/hold`);
-  assert.deepEqual(JSON.parse(post.init.body), { capability: "CAP-SYN-1", action: "hold" });
-  // the server accepted, but the label does not change until the room metadata says so
-  assert.equal(byTestId(root, "desk-call-hold").text(), "Hold");
-  lastRoom().metadata = JSON.stringify({ epoch: 1, hold: true });
-  lastRoom().emit(EVENTS.RoomMetadataChanged);
-  assert.equal(byTestId(root, "desk-call-hold").text(), "Resume");
-  assert.equal(byTestId(root, "desk-call-state").text(), "Caller on hold");
-  assert.equal(root.classList.contains("is-hold"), true);
-  await byTestId(root, "desk-call-hold").click();
-  const resume = ctx.frappeCalls.filter((c) => c.method === `${METHOD}hold_capability`)[1];
-  assert.equal(resume.args.action, "resume");
-});
-
-test("on hold the mute toggle is disabled, because the server has revoked the staff microphone", async () => {
-  const ctx = setup();
-  const root = await joinCall(ctx);
-  assert.equal(byTestId(root, "desk-call-mute").disabled, false);
-  lastRoom().metadata = JSON.stringify({ epoch: 1, hold: true });
-  lastRoom().emit(EVENTS.RoomMetadataChanged);
-  assert.equal(byTestId(root, "desk-call-mute").disabled, true);
-  assert.equal(byTestId(root, "desk-call-hold").disabled, false);
-});
-
-test("the stylesheet is loaded on demand and turns off motion for reduced-motion users", () => {
-  const css = readFileSync(join(PUBLIC_JS, "..", "css", "desk_call_panel.css"), "utf8");
-  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
-  assert.match(css, /\.acc-desk-call-panel\.is-speaking/);
-  const source = readFileSync(HD_TICKET_JS, "utf8");
-  assert.match(source, /\/assets\/ai_call_center\/css\/desk_call_panel\.css/);
-});
-
-test("a refused hold capability leaves the call and the label untouched", async () => {
-  const ctx = setup({ routes: { hold_capability: () => ({ status: "refused", data: null }) } });
-  const root = await joinCall(ctx);
-  await byTestId(root, "desk-call-hold").click();
-  assert.match(byTestId(root, "desk-call-error").text(), /Not available/);
-  assert.equal(byTestId(root, "desk-call-hold").text(), "Hold");
-  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), false);
-  assert.equal(byTestId(root, "desk-call-hold").disabled, false);
-});
-
-test("Return to AI is separate from Hang up: it posts return_to_ai and leaves only after the server accepts", async () => {
-  const ctx = setup();
-  const root = await joinCall(ctx);
-  await byTestId(root, "desk-call-return-to-ai").click();
-  const cap = ctx.frappeCalls.filter((c) => c.method === `${METHOD}hold_capability`);
-  assert.equal(cap.length, 1);
-  assert.equal(cap[0].args.action, "return_to_ai");
-  assert.deepEqual(JSON.parse(ctx.fetchCalls.find((c) => c.url.endsWith("/handoff/hold")).init.body), { capability: "CAP-SYN-1", action: "return_to_ai" });
-  assert.equal(ctx.confirms.length, 0, "Return to AI needs no hang-up confirmation");
-  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
-  const releases = ctx.frappeCalls.filter((c) => c.method === `${METHOD}release`);
-  assert.equal(releases.length, 1);
-  assert.deepEqual(releases[0].args, { ticket_id: TICKET, grant_id: "GRANT-1" });
-  assert.equal(byTestId(root, "desk-call-state").text(), "You left the call.");
-});
-
-test("a refused Return to AI keeps the staff member connected and holds the grant", async () => {
-  const ctx = setup({ workerReplies: { hold: { result: "refused" } } });
-  const root = await joinCall(ctx);
-  await byTestId(root, "desk-call-return-to-ai").click();
-  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), false);
-  assert.equal(ctx.frappeCalls.some((c) => c.method === `${METHOD}release`), false);
-  assert.equal(ctx.panel.grantHeld, true);
-  assert.match(byTestId(root, "desk-call-error").text(), /audio server refused/);
-});
-
-test("Hang up asks for confirmation first, posts hang_up, then disconnects and releases the grant", async () => {
-  const ctx = setup({ confirmAnswers: [true] });
-  const root = await joinCall(ctx);
-  await byTestId(root, "desk-call-hangup").click();
-  assert.equal(ctx.confirms.length, 1);
-  const cap = ctx.frappeCalls.filter((c) => c.method === `${METHOD}hold_capability`);
-  assert.equal(cap[0].args.action, "hang_up");
-  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
-  assert.equal(ctx.frappeCalls.filter((c) => c.method === `${METHOD}release`).length, 1);
-  assert.equal(ctx.panel.grantHeld, false);
-});
-
-test("declining the Hang up confirmation changes nothing", async () => {
-  const ctx = setup({ confirmAnswers: [false] });
-  const root = await joinCall(ctx);
-  await byTestId(root, "desk-call-hangup").click();
-  assert.equal(ctx.frappeCalls.some((c) => c.method === `${METHOD}hold_capability`), false);
-  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), false);
-  assert.equal(byTestId(root, "desk-call-state").text(), "Connected");
-});
-
-test("Hang up still ends the staff side when the server refuses the hang_up capability", async () => {
-  const ctx = setup({ confirmAnswers: [true], routes: { hold_capability: () => ({ status: "refused", data: null }) } });
-  const root = await joinCall(ctx);
-  await byTestId(root, "desk-call-hangup").click();
-  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
-  assert.equal(byTestId(root, "desk-call-state").text(), "You left the call.");
+test("a refused grant from the server shows one message and never connects", async () => {
+  const ctx = setup({ routes: { GRANT: () => ({ status: "refused", data: null }) } });
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  assert.match(byTestId(root, "acc-call-error").text(), /Not available/);
+  assert.equal(FakeRoom.instances.length, 0, "no room is created before the server grants the call");
 });
 
 test("a refused room token releases the grant and re-enables Join", async () => {
   const ctx = setup({ workerReplies: { room: { result: "refused" } } });
-  const root = await joinCall(ctx);
-  assert.match(byTestId(root, "desk-call-error").text(), /join failed: .*audio server refused/);
-  assert.equal(ctx.frappeCalls.filter((c) => c.method === `${METHOD}release`).length, 1);
-  assert.equal(ctx.panel.grantHeld, false);
-  assert.equal(byTestId(root, "desk-call-join").disabled, false);
-});
-
-test("a refused grant from the server shows one message and never opens a room", async () => {
-  const ctx = setup({ routes: { request_grant: () => ({ status: "refused", data: null }) } });
   const root = await mountWithView(ctx);
-  await byTestId(root, "desk-call-join").click();
-  assert.match(byTestId(root, "desk-call-error").text(), /Not available/);
-  assert.equal(FakeRoom.instances.length, 0, "no room is created before the server grants the call");
+  await byTestId(root, "acc-call-join").click();
+  assert.match(byTestId(root, "acc-call-error").text(), /join failed: .*audio server refused/);
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1);
+  assert.equal(ctx.panel.grantHeld, false);
+  assert.equal(byTestId(root, "acc-call-join").disabled, false);
 });
 
-test("pagehide releases the grant with a keepalive fetch that carries the CSRF header and no body secrets", async () => {
+test("Leave before admission: while the room token is pending, Leave releases the grant and never connects", async () => {
+  const ctx = setup({ workerReplies: { hangToken: true } });
+  const root = await mountWithView(ctx);
+  const joining = byTestId(root, "acc-call-join").click();
+  await flush();
+  assert.equal(byTestId(root, "acc-call-leave").hidden, false, "Leave is offered while the grant is held and connecting");
+  await byTestId(root, "acc-call-leave").click();
+  // the core cancels the attempt; the pending token request never settles, so the join is not awaited
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1, "released exactly once");
+  assert.equal(ctx.panel.grantHeld, false);
+  assert.equal(lastRoom().calls.some((c) => c[0] === "connect"), false);
+  assert.equal(byTestId(root, "acc-call-ended").text(), "You left the call.");
+});
+
+// ---- tests: hold, resume and the capability (desk-methods §2, hold-capability §2-§4) ----------------------
+
+test("Hold asks for an epoch-bound capability, posts it to the call action path, and the labels follow room metadata only", async () => {
   const ctx = setup();
-  await joinCall(ctx);
-  ctx.win.dispatch("pagehide");
-  const keepalive = ctx.fetchCalls.find((c) => c.init && c.init.keepalive === true);
-  assert.ok(keepalive, "a keepalive release was sent");
-  assert.equal(keepalive.url, `/api/method/${METHOD}release`);
-  assert.equal(keepalive.init.headers["X-Frappe-CSRF-Token"], CSRF);
-  assert.deepEqual(JSON.parse(keepalive.init.body), { ticket_id: TICKET, grant_id: "GRANT-1" });
-  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
-  assert.equal(ctx.fetchCalls.filter((c) => c.init && c.init.keepalive === true).length, 1, "released exactly once");
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  assert.equal(byTestId(root, "acc-call-hold").hidden, false, "Hold is shown in transferred");
+  await byTestId(root, "acc-call-hold").click();
+  assert.deepEqual(callsTo(ctx, M.ISSUE)[0].args, { ticket_id: TICKET, action: "hold", epoch: 1 });
+  const post = postsTo(ctx, CALL_ACTION_PATH)[0];
+  assert.equal(post.init.credentials, "same-origin");
+  assert.deepEqual(JSON.parse(post.init.body), { capability: "CAP-SYN-1" });
+  // the server accepted, but the panel does not change the labels from its own click
+  assert.equal(byTestId(root, "acc-call-hold").hidden, false);
+  setMeta(ctx, { epoch: 2, state: "staff_hold", hold: "staff" });
+  assert.equal(byTestId(root, "acc-call-hold").hidden, true);
+  assert.equal(byTestId(root, "acc-call-resume").hidden, false, "Resume is shown in staff_hold");
+  assert.equal(byTestId(root, "acc-call-state").text(), "Caller on hold");
+  assert.equal(root.getAttribute("data-hold"), "staff");
+  assert.equal(root.getAttribute("data-call-state"), "staff_hold");
+  assert.equal(root.getAttribute("data-epoch"), "2");
+  assert.equal(root.classList.contains("is-hold"), true);
+  await byTestId(root, "acc-call-resume").click();
+  assert.deepEqual(callsTo(ctx, M.ISSUE)[1].args, { ticket_id: TICKET, action: "resume", epoch: 2 });
 });
 
-test("a remote drop ends the call locally and releases the grant", async () => {
+test("the capability carries the epoch from room metadata", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 5, state: "transferred" });
+  await byTestId(root, "acc-call-hold").click();
+  assert.equal(callsTo(ctx, M.ISSUE)[0].args.epoch, 5);
+  assert.equal(root.getAttribute("data-epoch"), "5");
+});
+
+test("a stale epoch refusal at the call action shows the stale copy and leaves the call up", async () => {
+  const ctx = setup({ workerReplies: { action: { status: 409, body: { error: "stale_epoch" } } } });
+  const root = await joinCall(ctx, { epoch: 3, state: "transferred" });
+  await byTestId(root, "acc-call-hold").click();
+  assert.match(byTestId(root, "acc-call-error").text(), /changed just now/);
+  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), false);
+});
+
+test("a refused capability (issue_capability) shows Not available and posts nothing to the worker", async () => {
+  const ctx = setup({ routes: { ISSUE: () => ({ status: "refused", data: null }) } });
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  await byTestId(root, "acc-call-hold").click();
+  assert.match(byTestId(root, "acc-call-error").text(), /Not available/);
+  assert.equal(postsTo(ctx, CALL_ACTION_PATH).length, 0);
+  assert.equal(byTestId(root, "acc-call-hold").hidden, false);
+  assert.equal(byTestId(root, "acc-call-hold").disabled, false);
+});
+
+test("no capability is requested before the room metadata has an epoch", async () => {
+  const ctx = setup();
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  assert.equal(root.getAttribute("data-epoch"), "0", "no metadata document has been applied");
+  assert.equal(byTestId(root, "acc-call-hold").hidden, true, "no metadata yet: Hold is hidden");
+  await ctx.panel.refresh();
+  assert.equal(callsTo(ctx, M.ISSUE).length, 0);
+});
+
+test("Return to AI is separate from Hang up: it posts return_to_ai and leaves only after the server accepts", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  await byTestId(root, "acc-call-return-to-ai").click();
+  assert.equal(callsTo(ctx, M.ISSUE)[0].args.action, "return_to_ai");
+  assert.equal(byTestId(root, "acc-call-hangup-confirm").hidden, true, "Return to AI needs no hang-up confirmation");
+  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
+  const releases = callsTo(ctx, M.RELEASE);
+  assert.equal(releases.length, 1);
+  assert.deepEqual(releases[0].args, { ticket_id: TICKET, grant_id: "GRANT-1" });
+  assert.equal(byTestId(root, "acc-call-ended").text(), "You left the call.");
+});
+
+test("a refused Return to AI keeps the staff member connected and holds the grant", async () => {
+  const ctx = setup({ workerReplies: { action: { status: 409, body: { error: "action_not_allowed" } } } });
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  await byTestId(root, "acc-call-return-to-ai").click();
+  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), false);
+  assert.equal(callsTo(ctx, M.RELEASE).length, 0);
+  assert.equal(ctx.panel.grantHeld, true);
+  assert.match(byTestId(root, "acc-call-error").text(), /not available now/);
+});
+
+test("Hang up opens an in-panel confirmation; No changes nothing; Yes posts hang_up, disconnects and releases once", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  const dialog = byTestId(root, "acc-call-hangup-confirm");
+  assert.equal(dialog.getAttribute("role"), "alertdialog");
+  await byTestId(root, "acc-call-hangup").click();
+  assert.equal(dialog.hidden, false, "the confirmation is shown");
+  assert.equal(callsTo(ctx, M.ISSUE).length, 0, "nothing is requested before confirming");
+  await byTestId(root, "acc-call-hangup-confirm-no").click();
+  assert.equal(dialog.hidden, true);
+  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), false);
+  await byTestId(root, "acc-call-hangup").click();
+  await byTestId(root, "acc-call-hangup-confirm-yes").click();
+  assert.equal(dialog.hidden, true);
+  assert.equal(callsTo(ctx, M.ISSUE)[0].args.action, "hang_up");
+  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1);
+  assert.equal(ctx.panel.grantHeld, false);
+});
+
+test("Hang up still ends the staff side when the server refuses the hang_up capability", async () => {
+  const ctx = setup({ routes: { ISSUE: () => ({ status: "refused", data: null }) } });
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  await byTestId(root, "acc-call-hangup").click();
+  await byTestId(root, "acc-call-hangup-confirm-yes").click();
+  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
+  assert.equal(byTestId(root, "acc-call-ended").text(), "You left the call.");
+});
+
+test("the hold timer shows the hold elapsed and the time left before the AI takes the call back", async () => {
   const ctx = setup();
   const root = await joinCall(ctx);
-  lastRoom().emit(EVENTS.Disconnected, "server");
-  assert.equal(ctx.frappeCalls.filter((c) => c.method === `${METHOD}release`).length, 1);
-  assert.equal(byTestId(root, "desk-call-state").text(), "Call ended");
-  assert.equal(byTestId(root, "desk-call-join").disabled, false);
+  ctx.clock.t = 0;
+  setMeta(ctx, { epoch: 2, state: "staff_hold", hold: "staff", clock: { call_elapsed_ms: 60000, hold_elapsed_ms: 60000, hold_warn_in_ms: 120000, hold_limit_in_ms: 300000, max_call_in_ms: 872000 } });
+  assert.equal(byTestId(root, "acc-call-hold-timer").hidden, false);
+  ctx.clock.t = 5000;
+  for (const timer of [...ctx.clock.timers.values()]) timer.fn();
+  assert.equal(byTestId(root, "acc-call-hold-timer").text(), "On hold 01:05 · AI takes the call back in 03:55");
+});
+
+test("notices come from fixed Desk copy keyed by the metadata notice, and the notice is a status region", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  setMeta(ctx, { epoch: 2, state: "staff_hold", hold: "staff", notice: "hold_soft_warning" });
+  const notice = byTestId(root, "acc-call-notice");
+  assert.equal(notice.text(), "The caller has been on hold for 3 minutes.");
+  assert.equal(notice.getAttribute("role"), "status");
+  setMeta(ctx, { epoch: 3, state: "staff_hold", hold: "staff", notice: "<img src=x onerror=alert(1)>" });
+  assert.equal(notice.text(), "Caller on hold.", "an unknown notice key never shows server text");
+});
+
+// ---- tests: state attributes and the DOM contract ------------------------------------------------------
+
+test("the DOM contract attributes and live regions are present", async () => {
+  const ctx = setup();
+  const root = await mountWithView(ctx);
+  assert.equal(byTestId(root, "acc-call-state").getAttribute("aria-live"), "polite");
+  assert.equal(byTestId(root, "acc-call-ended").getAttribute("aria-live"), "assertive");
+  assert.equal(byTestId(root, "acc-call-notice").getAttribute("role"), "status");
+  assert.equal(byTestId(root, "acc-call-voice").getAttribute("aria-hidden"), "true");
+  assert.equal(byTestId(root, "acc-call-timer").getAttribute("aria-hidden"), "false");
+  for (const attr of ["data-call-state", "data-floor", "data-hold", "data-epoch"]) {
+    assert.notEqual(root.getAttribute(attr), null, `${attr} is set on the panel root`);
+  }
+});
+
+test("data-floor and data-call-state follow the metadata document", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 4, state: "transferred", floor: "staff" });
+  assert.equal(root.getAttribute("data-call-state"), "transferred");
+  assert.equal(root.getAttribute("data-floor"), "staff");
+  assert.equal(root.getAttribute("data-hold"), "none");
+  assert.equal(root.getAttribute("data-epoch"), "4");
 });
 
 test("the agent is shown by role, never by a name it sends", async () => {
@@ -532,7 +666,7 @@ test("the agent is shown by role, never by a name it sends", async () => {
   const root = await joinCall(ctx);
   lastRoom().remoteParticipants.set("agent-x", { identity: "agent-x", name: "<img src=x onerror=alert(1)>", kind: "agent", isMicrophoneEnabled: true, attributes: {} });
   lastRoom().emit(EVENTS.ParticipantConnected);
-  const items = byTestId(root, "desk-call-participants").walk().filter((n) => n.tagName === "li").map((n) => n.text());
+  const items = byTestId(root, "acc-call-participants").walk().filter((n) => n.tagName === "li").map((n) => n.text());
   assert.ok(items.some((t) => t.startsWith("AI receptionist")));
   assert.ok(items.every((t) => !t.includes("<img")), "participant names are text, never markup");
 });
@@ -542,27 +676,54 @@ test("audio the browser blocked shows Enable audio, and the click unlocks it", a
   const root = await joinCall(ctx);
   lastRoom().canPlaybackAudio = false;
   lastRoom().emit(EVENTS.AudioPlaybackStatusChanged);
-  assert.equal(byTestId(root, "desk-call-start-audio").hidden, false);
-  await byTestId(root, "desk-call-start-audio").click();
+  assert.equal(byTestId(root, "acc-call-start-audio").hidden, false);
+  await byTestId(root, "acc-call-start-audio").click();
   assert.equal(lastRoom().calls.some((c) => c[0] === "startAudio"), true);
 });
 
-test("destroy disconnects the room and releases the grant once", async () => {
+test("a remote drop ends the call locally, shows the assertive end message and releases the grant", async () => {
   const ctx = setup();
-  await joinCall(ctx);
-  ctx.panel.destroy();
-  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
-  assert.equal(ctx.frappeCalls.filter((c) => c.method === `${METHOD}release`).length, 1);
-  ctx.panel.destroy();
-  assert.equal(ctx.frappeCalls.filter((c) => c.method === `${METHOD}release`).length, 1);
+  const root = await joinCall(ctx);
+  lastRoom().emit(EVENTS.Disconnected, "server");
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1);
+  assert.equal(byTestId(root, "acc-call-state").text(), "Call ended");
+  assert.equal(byTestId(root, "acc-call-ended").text(), "Call ended.");
+  assert.equal(byTestId(root, "acc-call-join").hidden, false, "a new join is offered while the call is still waiting");
 });
 
-test("every data-testid hook is present after mount", async () => {
+test("pagehide releases the grant with a keepalive fetch that carries the CSRF header and no body secrets", async () => {
+  const ctx = setup();
+  await joinCall(ctx, { epoch: 1, state: "transferred" });
+  ctx.win.dispatch("pagehide");
+  const keepalive = ctx.fetchCalls.filter((c) => c.init && c.init.keepalive === true);
+  assert.equal(keepalive.length, 1, "released exactly once");
+  assert.equal(keepalive[0].url, `/api/method/${M.RELEASE}`);
+  assert.equal(keepalive[0].init.headers["X-Frappe-CSRF-Token"], CSRF);
+  assert.deepEqual(JSON.parse(keepalive[0].init.body), { ticket_id: TICKET, grant_id: "GRANT-1" });
+  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
+});
+
+test("destroy hangs up, releases the grant once, and removes the pagehide listeners it added", async () => {
+  const ctx = setup();
+  await joinCall(ctx, { epoch: 1, state: "transferred" });
+  assert.ok(ctx.win.listenerCount("pagehide") >= 1, "the panel and the core listen for pagehide while in a call");
+  ctx.panel.destroy();
+  assert.equal(lastRoom().calls.some((c) => c[0] === "disconnect"), true);
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1);
+  assert.equal(ctx.win.listenerCount("pagehide"), 0, "no pagehide listener is left behind");
+  ctx.win.dispatch("pagehide");
+  assert.equal(ctx.fetchCalls.filter((c) => c.init && c.init.keepalive === true).length, 0, "no keepalive after destroy");
+  ctx.panel.destroy();
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1);
+});
+
+test("every data-testid hook is present after mount and follows the acc-call- prefix", async () => {
   const ctx = setup();
   const root = await mountWithView(ctx);
   const present = new Set(root.walk().map((n) => n.getAttribute("data-testid")).filter(Boolean));
   for (const testid of Object.values(ctx.panel.TESTID)) {
     assert.ok(present.has(testid), `missing ${testid}`);
+    assert.match(testid, /^acc-call-/, `${testid} follows the prefix`);
   }
 });
 
@@ -571,14 +732,14 @@ test("a missing call core makes the panel fail loudly without a room", () => {
   const panel = sandbox.AccDeskCallPanel.createDeskCallPanel({
     AccCall: sandbox.AccCall,
     document: fakeDocument(),
-    window: { isSecureContext: true, addEventListener() {} },
+    window: { isSecureContext: true, addEventListener() {}, removeEventListener() {} },
     ticketId: TICKET,
     frappeCall: async () => ({ status: "ok", data: null }),
     csrfToken: () => CSRF,
     fetch: async () => ({ ok: false, json: async () => ({}) }),
     LK: undefined,
   });
-  assert.match(panel.element.children.find((c) => c.getAttribute("data-testid") === "desk-call-error").text(), /audio library did not load/);
+  assert.match(panel.element.children.find((c) => c.getAttribute("data-testid") === "acc-call-error").text(), /audio library did not load/);
 });
 
 test("the panel source uses textContent only and no inline HTML sinks", () => {
@@ -586,10 +747,39 @@ test("the panel source uses textContent only and no inline HTML sinks", () => {
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(source), false);
 });
 
-test("the Desk bootstrap uses frappe.call, the Desk CSRF token and no HTML sinks", () => {
+test("the stylesheet uses the acc-call state id and turns off motion for reduced-motion users", () => {
+  const css = readFileSync(PANEL_CSS, "utf8");
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(css, /\.acc-desk-call-panel\.is-speaking/);
+  assert.match(css, /data-testid="acc-call-state"/);
+  assert.equal(css.includes("desk-call-state"), false);
+  const source = readFileSync(HD_TICKET_JS, "utf8");
+  assert.match(source, /\/assets\/ai_call_center\/css\/desk_call_panel\.css/);
+});
+
+// ---- tests: the Desk bootstrap (hd_ticket_join.js) -----------------------------------------------------
+
+test("the Desk bootstrap uses frappe.call with the GET or POST type, the Desk CSRF token and no HTML sinks", () => {
   const source = readFileSync(HD_TICKET_JS, "utf8");
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(source), false);
   assert.match(source, /frappe\.call\(/);
+  assert.match(source, /type: type \|\| "POST"/);
   assert.match(source, /frappe\.csrf_token/);
   assert.match(source, /warm_transfer/);
+});
+
+test("the Desk bootstrap keeps the section visibility in the hide-control toggle, never a hidden flag", () => {
+  const source = readFileSync(HD_TICKET_JS, "utf8");
+  assert.match(source, /add_section\("", SECTION_LABEL, "custom", false\)/);
+  assert.equal(/add_section\([^)]*, true\)/.test(source), false, "hidden=true is never passed");
+  assert.match(source, /toggleClass\("hide-control", !visible\)/);
+});
+
+test("the Desk bootstrap guards SPA navigation away from a live call with frappe.router, a confirmation and destroy", () => {
+  const source = readFileSync(HD_TICKET_JS, "utf8");
+  assert.match(source, /frappe\.router\.on\("change", onRouteChange\)/);
+  assert.match(source, /frappe\.confirm\(\s*LEAVE_TEXT/);
+  assert.match(source, /destroyPanel\(current\.panelState\)/);
+  assert.match(source, /if \(!panel\.inCall\)/);
+  assert.match(source, /frappe\.set_route\("Form", "HD Ticket", current\.name\)/);
 });

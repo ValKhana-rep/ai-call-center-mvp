@@ -1,25 +1,20 @@
-// Desk ticket call panel (S2-2, W6). Builds the in-form call panel for an HD Ticket that has a live
-// warm-transfer call. It renders NO page of its own: hd_ticket_join.js (doctype_js) mounts the element.
+// Desk ticket call panel (S2-2, W6; contract acc-receptionist/1: desk-methods.md, hold-capability.md,
+// dom-contract.md §3). Builds the in-form call panel for an HD Ticket that has a live warm-transfer call.
+// It renders NO page of its own: hd_ticket_join.js (doctype_js) mounts the element.
 //
 // Native reuse: the Room, microphone, timer, level meters, hold state and teardown come from the shared
-// call core (window.AccCall, S2-1). The join flow, the CSRF-protected server calls, the grant release and
-// the pagehide keepalive are adapted from public/js/staff_join.js (reuse map, S2-1 and S2-2 rows).
+// call core (window.AccCall). The grant release and the pagehide keepalive follow public/js/staff_join.js.
 //
 // Rules this file keeps:
-// - Hold state is read ONLY from the call core (room metadata). The panel never sets hold locally; the
-//   Hold/Resume button waits for the server (capability request, then worker), then the metadata decides.
-// - Hang up (confirmed by the caller) and Return to AI are separate actions. Return to AI keeps the call
-//   alive until the server accepts it, then leaves the room.
-// - Every server reply is read as data and rendered with textContent only. Nothing is stored: the grant
-//   id is held in memory for this tab, and the handoff and hold capability tokens live in local variables
-//   that are cleared after one use.
-// - The grant is released on leave, on call end and on pagehide (keepalive fetch, CSRF header).
-// - Microphone use needs a secure context; the guard message is the call core's own text.
-//
-// Server contract assumptions (see the commit message): the methods live under
-// ai_call_center.api.handoff.* and are mocked in tests until S1-6 / S1-9 land. Hold, Resume, Return to AI and
-// Hang up each ask the server for a one-use capability (action names from call-state.vectors.json, cap.*),
-// then post it to the worker at HOLD_ROUTE.
+// - Hold, phase and state come ONLY from room metadata (through the call core and the metadata document
+//   for the epoch). The panel never sets hold locally; Hold, Resume, Return to AI and Hang up ask the
+//   server for a one-use capability, then post it to the worker, and the metadata decides what shows.
+// - Visibility of Join follows join_view (phase "waiting"); the rest of the panel follows the live call.
+// - Hang up has its own confirmation dialog inside the panel. Return to AI keeps the call alive until the
+//   server accepts it, then leaves the room.
+// - Every server reply is read as data and rendered with textContent only. The grant id is held in memory
+//   for this tab; the room token and capability live in local variables cleared after one use.
+// - The grant is released on leave, on call end, on destroy and on pagehide (keepalive fetch).
 "use strict";
 
 (function (root, factory) {
@@ -27,14 +22,13 @@
   if (typeof module === "object" && module && module.exports) module.exports = api;
   root.AccDeskCallPanel = api;
 })(typeof globalThis !== "undefined" ? globalThis : this, function (root) {
-  // ---- constants (one block; contract names live here) ----------------------------------------
-  const METHOD_PREFIX = "ai_call_center.api.handoff.";
+  // ---- constants (contract names live here) -----------------------------------------------------
   const METHODS = Object.freeze({
-    JOIN_VIEW: "join_view",
-    JOIN_CONFIG: "join_config",
-    REQUEST_GRANT: "request_grant",
-    RELEASE: "release",
-    HOLD_CAPABILITY: "hold_capability",
+    JOIN_VIEW: "ai_call_center.api.call_panel.join_view",
+    JOIN_CONFIG: "ai_call_center.api.call_panel.join_config",
+    ISSUE_CAPABILITY: "ai_call_center.api.call_panel.issue_capability",
+    REQUEST_GRANT: "ai_call_center.api.handoff.request_grant",
+    RELEASE: "ai_call_center.api.handoff.release",
   });
   const ACTIONS = Object.freeze({
     HOLD: "hold",
@@ -42,25 +36,31 @@
     RETURN_TO_AI: "return_to_ai",
     HANG_UP: "hang_up",
   });
-  const HOLD_ROUTE = "/handoff/hold";
-  const ROOM_TOKEN_ROUTE = "/handoff/room-token";
   const TESTID = Object.freeze({
-    root: "desk-call-panel",
-    ticket: "desk-call-ticket",
-    unavailable: "desk-call-unavailable",
-    secure: "desk-call-secure",
-    state: "desk-call-state",
-    timer: "desk-call-timer",
-    level: "desk-call-agent-level",
-    participants: "desk-call-participants",
-    error: "desk-call-error",
-    join: "desk-call-join",
-    startAudio: "desk-call-start-audio",
-    mute: "desk-call-mute",
-    hold: "desk-call-hold",
-    returnToAi: "desk-call-return-to-ai",
-    hangUp: "desk-call-hangup",
-    audioSink: "desk-call-audio-sink",
+    root: "acc-call-panel",
+    ticket: "acc-call-ticket",
+    unavailable: "acc-call-unavailable",
+    secure: "acc-call-secure",
+    join: "acc-call-join",
+    leave: "acc-call-leave",
+    startAudio: "acc-call-start-audio",
+    state: "acc-call-state",
+    notice: "acc-call-notice",
+    timer: "acc-call-timer",
+    holdTimer: "acc-call-hold-timer",
+    mute: "acc-call-mute",
+    hold: "acc-call-hold",
+    resume: "acc-call-resume",
+    returnToAi: "acc-call-return-to-ai",
+    hangUp: "acc-call-hangup",
+    hangUpConfirm: "acc-call-hangup-confirm",
+    hangUpConfirmYes: "acc-call-hangup-confirm-yes",
+    hangUpConfirmNo: "acc-call-hangup-confirm-no",
+    voice: "acc-call-voice",
+    audioSink: "acc-call-audio-sink",
+    ended: "acc-call-ended",
+    participants: "acc-call-participants",
+    error: "acc-call-error",
   });
   const STATE_TEXT = Object.freeze({
     idle: "Not in the call",
@@ -72,25 +72,62 @@
     reconnecting: "Reconnecting",
     ended: "Call ended",
   });
+  // Fixed Desk copy, keyed by the room-metadata notice (dom-contract.md §4). Unknown keys show nothing.
+  const DESK_NOTICE = Object.freeze({
+    escalation_requested: "Caller waiting. Join to take the call.",
+    initial_hold: "Caller waiting. Join to take the call.",
+    staff_admitting: "Joining...",
+    staff_joined: "You are connected.",
+    hold_soft_warning: "The caller has been on hold for 3 minutes.",
+    staff_reconnecting: "Reconnecting...",
+    unanswered: "Missed: the caller was returned to the AI receptionist.",
+    staff_left: "The call went back to the AI receptionist.",
+    hold_limit: "The call went back to the AI receptionist.",
+    returning_to_ai: "Handed back to the AI receptionist.",
+  });
   const TEXT = Object.freeze({
     join: "Join call",
+    leave: "Leave",
     mute: "Mute",
     unmute: "Unmute",
     hold: "Hold",
     resume: "Resume",
     returnToAi: "Return to AI",
     hangUp: "Hang up",
-    startAudio: "Enable audio",
     hangUpConfirm: "End the call for everyone? The caller's call ends and the AI receptionist does not take it back.",
+    hangUpYes: "End the call",
+    hangUpNo: "Keep the call",
+    startAudio: "Enable audio",
+    holdElapsed: "On hold",
+    holdLeft: "AI takes the call back in",
+    callerOnHold: "Caller on hold.",
     noConfig: "The call's audio service is not configured. Ask an administrator.",
     unreachable: "The server could not be reached.",
     notAvailable: "Not available: the call may have been taken or may not be assigned to you.",
     relay: "The audio server refused or could not be reached. Request the call again.",
+    stale: "The call changed just now. Try again.",
+    notAllowed: "That action is not available now.",
     left: "You left the call.",
+    ended: "Call ended.",
   });
+  const LIVE_STATES = Object.freeze(["connecting", "connected", "ai-speaking", "ai-listening", "on-hold", "reconnecting"]);
 
   const isObject = (value) => value !== null && typeof value === "object";
   const errText = (err) => String((err && err.message) || "failed").slice(0, 200);
+  const isPath = (value) => typeof value === "string" && value.startsWith("/") && !value.startsWith("//");
+
+  function formatMs(ms) {
+    const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+  }
+
+  // Server config from join_config: same-origin paths and a wss:// LiveKit URL, or null.
+  function validConfig(data) {
+    if (!isObject(data)) return null;
+    if (!isPath(data.room_token_path) || !isPath(data.call_action_path)) return null;
+    if (typeof data.livekit_url !== "string" || !data.livekit_url.startsWith("wss://")) return null;
+    return { roomTokenPath: data.room_token_path, callActionPath: data.call_action_path, livekitUrl: data.livekit_url };
+  }
 
   // ---- factory ----------------------------------------------------------------------------------
   // options:
@@ -98,11 +135,11 @@
   //   document       DOM document (required)
   //   window         the window (defaults to root): pagehide and isSecureContext
   //   ticketId       HD Ticket name (required)
-  //   frappeCall     (method, args) -> Promise<message> where message is the Frappe reply's "message"
+  //   frappeCall     (method, args, httpMethod) -> Promise<message>, message is the Frappe reply's "message"
   //                  (the boundary envelope {status, data}); the Desk passes frappe.call through
   //   csrfToken      () -> string, read at call time (the Desk's frappe.csrf_token)
   //   fetch          fetch for the worker calls (defaults to window.fetch)
-  //   confirm        (text) -> Promise<boolean>, the Hang up confirmation (Desk passes frappe.confirm)
+  //   now            () -> ms, the clock for the hold timer (defaults to window.performance.now)
   //   LK             optional livekit namespace for the call core (defaults to window.LivekitClient)
   //   onVisibility   (visible: boolean) -> void, so the host section can show or hide
   function createDeskCallPanel(options) {
@@ -111,22 +148,25 @@
     const win = options.window || root;
     const ticketId = String(options.ticketId || "");
     const doFetch = options.fetch || (win && win.fetch && win.fetch.bind(win));
+    const now = options.now || (() => win.performance.now());
     if (!AC || !doc || !ticketId) throw new Error("the desk call panel needs the call core, a document and a ticket");
 
-    let config = null; // { endpoint, livekit_url } from join_config, or null
-    let view = null; // read-only ticket context from join_view, or null when the server shows no call
+    let config = null; // validConfig(join_config), or null
+    let view = null; // join_view data, or null when the server shows no call
     let grantId = null; // the one grant this tab holds; release is bound to it
     let pageHiding = false;
-    let inCall = false;
     let busy = false;
     let destroyed = false;
-    let notice = null; // a one-line status that outlives re-renders (for example "You left the call.")
+    let endText = null; // "You left the call." / "Call ended.", the assertive end message
+    let metaCache = null; // { epoch, parsed, receivedAt } for the metadata document of the applied epoch
+    let call = null;
     const secureError = AC.secureContextError({ isSecureContext: win.isSecureContext });
 
-    // Registered BEFORE the call core's own pagehide listener, so the release below knows the page is leaving.
-    win.addEventListener("pagehide", () => {
+    // Registered BEFORE the call core's own pagehide listener, so the release knows the page is leaving.
+    const onPageHide = () => {
       pageHiding = true;
-    });
+    };
+    win.addEventListener("pagehide", onPageHide);
 
     // ---- DOM ------------------------------------------------------------------------------------
     const refs = {};
@@ -143,10 +183,15 @@
       return node;
     }
     function build() {
-      const root_ = el("div");
-      root_.setAttribute("data-testid", TESTID.root);
-      root_.setAttribute("class", "acc-desk-call-panel");
-      root_.hidden = true;
+      const panel = el("div");
+      panel.setAttribute("data-testid", TESTID.root);
+      panel.setAttribute("class", "acc-desk-call-panel");
+      panel.setAttribute("data-call-state", "none");
+      panel.setAttribute("data-floor", "none");
+      panel.setAttribute("data-hold", "none");
+      panel.setAttribute("data-epoch", "0");
+      panel.hidden = true;
+
       refs.ticket = el("p", TESTID.ticket, "");
       refs.unavailable = el("p", TESTID.unavailable, TEXT.noConfig);
       refs.unavailable.hidden = true;
@@ -154,38 +199,77 @@
       refs.secure.hidden = !secureError;
       refs.state = el("p", TESTID.state, STATE_TEXT.idle);
       refs.state.setAttribute("aria-live", "polite");
+      refs.notice = el("p", TESTID.notice, "");
+      refs.notice.setAttribute("role", "status");
       refs.timer = el("span", TESTID.timer, "00:00");
-      refs.level = el("div", TESTID.level, "");
+      refs.timer.setAttribute("aria-hidden", "false");
+      refs.timer.setAttribute("aria-label", "Call time");
+      refs.holdTimer = el("p", TESTID.holdTimer, "");
+      refs.holdTimer.hidden = true;
+      refs.level = el("div", TESTID.voice, "");
       refs.level.setAttribute("class", "acc-desk-call-level");
+      refs.level.setAttribute("aria-hidden", "true");
       refs.participants = el("ul", TESTID.participants, "");
       refs.error = el("p", TESTID.error, "");
       refs.error.setAttribute("role", "alert");
       refs.error.hidden = true;
+      refs.ended = el("p", TESTID.ended, "");
+      refs.ended.setAttribute("aria-live", "assertive");
       refs.sink = el("div", TESTID.audioSink, "");
       refs.sink.hidden = true;
+
       refs.join = button(TESTID.join, TEXT.join, () => join());
+      refs.leave = button(TESTID.leave, TEXT.leave, () => leave());
       refs.startAudio = button(TESTID.startAudio, TEXT.startAudio, () => unlockAudio());
       refs.startAudio.hidden = true;
       refs.mute = button(TESTID.mute, TEXT.mute, () => toggleMute());
-      refs.hold = button(TESTID.hold, TEXT.hold, () => toggleHold());
+      refs.hold = button(TESTID.hold, TEXT.hold, () => runAction(ACTIONS.HOLD));
+      refs.resume = button(TESTID.resume, TEXT.resume, () => runAction(ACTIONS.RESUME));
       refs.returnToAi = button(TESTID.returnToAi, TEXT.returnToAi, () => returnToAi());
-      refs.hangUp = button(TESTID.hangUp, TEXT.hangUp, () => hangUp());
+      refs.hangUp = button(TESTID.hangUp, TEXT.hangUp, () => openHangUpConfirm());
       const controls = el("div", null, "");
-      for (const node of [refs.join, refs.startAudio, refs.mute, refs.hold, refs.returnToAi, refs.hangUp]) {
+      for (const node of [refs.join, refs.leave, refs.startAudio, refs.mute, refs.hold, refs.resume, refs.returnToAi, refs.hangUp]) {
         controls.appendChild(node);
       }
-      for (const node of [refs.ticket, refs.unavailable, refs.secure, refs.state, refs.timer, refs.level, refs.participants, controls, refs.error, refs.sink]) {
-        root_.appendChild(node);
+
+      refs.hangUpConfirm = el("section", TESTID.hangUpConfirm, "");
+      refs.hangUpConfirm.setAttribute("role", "alertdialog");
+      refs.hangUpConfirm.setAttribute("aria-label", TEXT.hangUp);
+      refs.hangUpConfirm.hidden = true;
+      const question = el("p", null, TEXT.hangUpConfirm);
+      refs.hangUpYes = button(TESTID.hangUpConfirmYes, TEXT.hangUpYes, () => confirmHangUp());
+      refs.hangUpNo = button(TESTID.hangUpConfirmNo, TEXT.hangUpNo, () => closeHangUpConfirm());
+      refs.hangUpConfirm.appendChild(question);
+      refs.hangUpConfirm.appendChild(refs.hangUpYes);
+      refs.hangUpConfirm.appendChild(refs.hangUpNo);
+
+      for (const node of [
+        refs.ticket,
+        refs.unavailable,
+        refs.secure,
+        refs.state,
+        refs.notice,
+        refs.timer,
+        refs.holdTimer,
+        refs.level,
+        refs.participants,
+        controls,
+        refs.hangUpConfirm,
+        refs.error,
+        refs.ended,
+        refs.sink,
+      ]) {
+        panel.appendChild(node);
       }
-      return root_;
+      return panel;
     }
     refs.element = build();
 
     // ---- server calls -----------------------------------------------------------------------------
-    async function serverCall(name, args) {
+    async function serverCall(method, args, httpMethod) {
       let message;
       try {
-        message = await options.frappeCall(METHOD_PREFIX + name, args || {});
+        message = await options.frappeCall(method, args || {}, httpMethod || "POST");
       } catch {
         throw new Error(TEXT.unreachable);
       }
@@ -193,14 +277,14 @@
       return message.data;
     }
 
-    // Worker calls. Plain fetch, no cookies: the capability and the room token are the credentials.
-    async function postToWorker(base, route, body, failure) {
+    // Worker calls. Same-origin paths from join_config. Returns the status and the parsed body; only a
+    // network failure throws. The caller decides what a refusal means.
+    async function postWorker(path, body, credentials, failure) {
       let response;
       try {
-        response = await doFetch(new URL(route, new URL(base).origin).toString(), {
+        response = await doFetch(path, {
           method: "POST",
-          mode: "cors",
-          credentials: "omit",
+          credentials,
           cache: "no-store",
           referrerPolicy: "no-referrer",
           headers: { "Content-Type": "application/json" },
@@ -215,8 +299,61 @@
       } catch {
         reply = null;
       }
-      if (!response.ok || !isObject(reply) || reply.result !== "ok") throw new Error(failure);
-      return reply;
+      return { ok: response.ok === true, status: response.status, body: reply };
+    }
+
+    async function postRoomToken(handoffToken) {
+      // Plain request, no cookies: the handoff grant is the credential for the room token.
+      const r = await postWorker(config.roomTokenPath, { handoff_token: handoffToken, ticket_id: ticketId }, "omit", TEXT.relay);
+      if (!r.ok || !isObject(r.body) || r.body.result !== "ok" || typeof r.body.room_token !== "string") throw new Error(TEXT.relay);
+      return r.body;
+    }
+
+    // The call action: success is HTTP 200 with an empty object. Any other body is a refusal with an error code.
+    async function postCallAction(token) {
+      const r = await postWorker(config.callActionPath, { capability: token }, "same-origin", TEXT.relay);
+      if (r.status === 200 && isObject(r.body) && Object.keys(r.body).length === 0) return;
+      const code = isObject(r.body) && typeof r.body.error === "string" ? r.body.error : "";
+      if (code === "stale_epoch") throw new Error(TEXT.stale);
+      if (code === "action_not_allowed" || code === "hold_window_exhausted" || code === "call_ended") throw new Error(TEXT.notAllowed);
+      throw new Error(TEXT.relay);
+    }
+
+    // ---- metadata (the epoch and the clock come from the document of the applied epoch only) -----
+    function live() {
+      return call !== null && LIVE_STATES.includes(call.state);
+    }
+    function currentMeta() {
+      if (!call || !Number.isInteger(call.epoch)) return null;
+      if (metaCache && metaCache.epoch === call.epoch) return metaCache.parsed;
+      let parsed = null;
+      try {
+        const doc = JSON.parse(call.room ? call.room.metadata : "");
+        if (isObject(doc) && doc.v === 1 && doc.epoch === call.epoch) parsed = doc;
+      } catch {
+        parsed = null;
+      }
+      metaCache = { epoch: call.epoch, parsed, receivedAt: now() };
+      return parsed;
+    }
+    function holdText(meta, holdKind) {
+      if (!meta || holdKind === null || !isObject(meta.clock) || !metaCache) return "";
+      const clock = meta.clock;
+      const base = Number(clock.hold_elapsed_ms);
+      const limit = Number(clock.hold_limit_in_ms);
+      if (!Number.isFinite(base) || !Number.isFinite(limit)) return "";
+      const elapsed = base + Math.max(0, now() - metaCache.receivedAt);
+      const left = Math.max(0, limit - elapsed);
+      return `${TEXT.holdElapsed} ${formatMs(elapsed)} · ${TEXT.holdLeft} ${formatMs(left)}`;
+    }
+    function noticeText(meta, holdKind) {
+      const key = meta && typeof meta.notice === "string" ? meta.notice : null;
+      if (key && Object.prototype.hasOwnProperty.call(DESK_NOTICE, key)) return DESK_NOTICE[key];
+      if (holdKind === "staff") return TEXT.callerOnHold;
+      return "";
+    }
+    function callVisible() {
+      return isObject(view) && isObject(view.call) && view.call.phase !== "none";
     }
 
     // ---- state rendering ------------------------------------------------------------------------
@@ -227,57 +364,84 @@
     function renderParticipants(list) {
       refs.participants.replaceChildren();
       if (!list || list.length === 0) {
-        const item = el("li", null, "nobody yet");
-        refs.participants.appendChild(item);
+        refs.participants.appendChild(el("li", null, "nobody yet"));
         return;
       }
       for (const p of list) {
         const who = p.isAgent ? "AI receptionist" : String(p.name || "participant");
         const suffix = p.isLocal ? " (you)" : "";
-        const item = el("li", null, who + suffix + (p.micOn ? "" : ", muted"));
-        refs.participants.appendChild(item);
+        refs.participants.appendChild(el("li", null, who + suffix + (p.micOn ? "" : ", muted")));
       }
     }
-    // Always reads the core's current snapshot, so labels follow the real state (mute and hold included).
+    // Always reads the core's current snapshot and the metadata of the applied epoch.
     function render() {
       if (destroyed) return;
-      const current = call ? call.snapshot() : { state: "idle", hold: false, micOn: false, elapsed: "00:00" };
-      const live = current.state !== "idle" && current.state !== "ended";
-      inCall = live;
-      refs.state.textContent = notice || STATE_TEXT[current.state] || STATE_TEXT.idle;
-      refs.state.setAttribute("data-state", current.state);
-      refs.timer.textContent = current.elapsed || "00:00";
-      refs.mute.textContent = current.micOn ? TEXT.mute : TEXT.unmute;
-      refs.hold.textContent = current.hold ? TEXT.resume : TEXT.hold;
-      refs.join.disabled = live || busy || Boolean(secureError) || !config || !view;
-      // On hold the server has already revoked the staff microphone (floor-control.md), so mute is disabled.
-      refs.mute.disabled = !live || busy || current.hold === true;
-      refs.hold.disabled = !live || busy;
-      refs.returnToAi.disabled = !live || busy;
-      refs.hangUp.disabled = !live || busy;
-      refs.element.classList.toggle("is-speaking", current.state === "ai-speaking");
-      refs.element.classList.toggle("is-hold", current.state === "on-hold" || current.hold === true);
-      refs.element.hidden = !(view || live);
-      refs.unavailable.hidden = !(view && !config);
+      const snap = call ? call.snapshot() : null;
+      const coreState = snap ? snap.state : "idle";
+      const isLive = live();
+      const holdKind = call ? call.holdKind : null;
+      const meta = currentMeta();
+      const metaState = meta ? meta.state : null;
+      const waiting = callVisible() && view.call.phase === "waiting";
+      const admitted = isLive && metaState === "transferred";
+      const onStaffHold = isLive && metaState === "staff_hold";
+      const inAdmission = admitted || onStaffHold;
+
+      refs.element.setAttribute("data-call-state", metaState || "none");
+      refs.element.setAttribute("data-floor", meta ? String(meta.floor) : "none");
+      refs.element.setAttribute("data-hold", holdKind || "none");
+      refs.element.setAttribute("data-epoch", call && Number.isInteger(call.epoch) ? String(call.epoch) : "0");
+      refs.element.classList.toggle("is-speaking", coreState === "ai-speaking");
+      refs.element.classList.toggle("is-hold", holdKind !== null);
+
+      refs.state.textContent = STATE_TEXT[coreState] || STATE_TEXT.idle;
+      refs.state.setAttribute("data-state", coreState);
+      refs.notice.textContent = noticeText(meta, holdKind);
+      refs.ended.textContent = endText || "";
+      refs.timer.textContent = snap ? snap.elapsed : "00:00";
+      refs.holdTimer.textContent = holdText(meta, holdKind);
+      refs.holdTimer.hidden = !(isLive && refs.holdTimer.textContent);
+
+      refs.join.hidden = isLive || !waiting;
+      refs.join.disabled = busy || Boolean(secureError) || !config;
+      refs.leave.hidden = !(grantId !== null && (!isLive || coreState === "connecting"));
+      refs.leave.disabled = false;
+      refs.mute.hidden = !isLive;
+      refs.mute.textContent = snap && snap.micOn ? TEXT.mute : TEXT.unmute;
+      // On hold the server has already revoked the staff microphone (floor-control.md).
+      refs.mute.disabled = busy || holdKind !== null;
+      refs.hold.hidden = !admitted;
+      refs.hold.disabled = busy;
+      refs.resume.hidden = !onStaffHold;
+      refs.resume.disabled = busy;
+      refs.returnToAi.hidden = !inAdmission;
+      refs.returnToAi.disabled = busy;
+      refs.hangUp.hidden = !inAdmission;
+      refs.hangUp.disabled = busy;
+      if (!inAdmission) refs.hangUpConfirm.hidden = true;
+
+      refs.element.hidden = !(callVisible() || isLive);
+      refs.unavailable.hidden = !(callVisible() && !config);
     }
 
     // ---- view and config ------------------------------------------------------------------------
     async function refresh() {
       if (destroyed) return;
       try {
-        config = await serverCall(METHODS.JOIN_CONFIG, {});
+        config = validConfig(await serverCall(METHODS.JOIN_CONFIG, {}, "GET"));
       } catch {
         config = null;
       }
       try {
-        view = await serverCall(METHODS.JOIN_VIEW, { ticket_id: ticketId });
+        view = await serverCall(METHODS.JOIN_VIEW, { ticket_id: ticketId }, "GET");
       } catch {
         view = null; // not visible, not staff, or no live call: one identical answer, the panel hides
       }
-      if (isObject(view)) {
+      if (!isObject(view)) view = null;
+      if (view) {
         refs.ticket.textContent = `${String(view.ticket_id || ticketId)} · ${String(view.subject || "")} · ${String(view.status || "")}`;
       }
-      if (typeof options.onVisibility === "function") options.onVisibility(Boolean(view || inCall));
+      if (typeof options.onVisibility === "function") options.onVisibility(callVisible() || live());
       render();
     }
 
@@ -289,7 +453,7 @@
       if (pageHiding) {
         // Keepalive survives the unload (the grant expires in five minutes anyway).
         try {
-          doFetch(`/api/method/${METHOD_PREFIX}${METHODS.RELEASE}`, {
+          doFetch(`/api/method/${METHODS.RELEASE}`, {
             method: "POST",
             keepalive: true,
             credentials: "same-origin",
@@ -307,14 +471,13 @@
         return;
       }
       try {
-        await serverCall(METHODS.RELEASE, { ticket_id: ticketId, grant_id: id });
+        await serverCall(METHODS.RELEASE, { ticket_id: ticketId, grant_id: id }, "POST");
       } catch {
         // Nothing to release, or the grant already expired: the grant expires in five minutes anyway.
       }
     }
 
     // ---- the call core --------------------------------------------------------------------------
-    let call = null;
     try {
       call = AC.createCall({
         LK: options.LK || win.LivekitClient,
@@ -338,9 +501,9 @@
     }
     if (call) {
       call.on("state", () => render());
-      call.on("tick", (text) => {
-        refs.timer.textContent = text;
-      });
+      call.on("hold", () => render());
+      call.on("metadata", () => render());
+      call.on("tick", () => render());
       call.on("participants", (list) => renderParticipants(list));
       call.on("level", (event) => {
         if (event && event.key === "remote") refs.level.style.setProperty("--level", String(Math.min(1, Math.max(0, event.volume))));
@@ -350,7 +513,9 @@
       });
       call.on("ended", () => {
         releaseGrant();
+        endText = TEXT.ended;
         setError(null);
+        render();
       });
     }
 
@@ -365,25 +530,42 @@
         setError(TEXT.noConfig);
         return;
       }
-      notice = null;
+      endText = null;
       busy = true;
       render();
       let handoffToken = null;
       try {
-        const grant = await serverCall(METHODS.REQUEST_GRANT, { ticket_id: ticketId });
+        const grant = await serverCall(METHODS.REQUEST_GRANT, { ticket_id: ticketId }, "POST");
+        if (!isObject(grant) || typeof grant.grant_id !== "string" || typeof grant.handoff_token !== "string") {
+          throw new Error(TEXT.notAvailable);
+        }
         grantId = grant.grant_id;
         handoffToken = grant.handoff_token;
+        // If the staff member leaves during this call, the core returns without throwing; nothing more to do.
         await call.join(async () => {
-          const reply = await postToWorker(config.endpoint, ROOM_TOKEN_ROUTE, { handoff_token: handoffToken, ticket_id: ticketId }, TEXT.relay);
-          return { url: config.livekit_url, token: reply.room_token };
+          const reply = await postRoomToken(handoffToken);
+          return { url: config.livekitUrl, token: reply.room_token };
         });
-        inCall = true;
       } catch (err) {
         setError(`join failed: ${errText(err)}`);
         await releaseGrant();
       } finally {
         handoffToken = null;
         busy = false;
+        render();
+      }
+    }
+
+    // Leave before admission completes, or after it: the core hangs up locally and the grant is released.
+    async function leave() {
+      try {
+        if (call) await call.hangUp();
+      } catch {
+        // the room is abandoned either way
+      } finally {
+        await releaseGrant();
+        endText = TEXT.left;
+        setError(null);
         render();
       }
     }
@@ -399,7 +581,7 @@
     }
 
     async function toggleMute() {
-      if (!call || !inCall) return;
+      if (!call || !live()) return;
       try {
         await call.toggleMute();
       } catch (err) {
@@ -408,22 +590,24 @@
       render();
     }
 
-    // One capability per request: asked for by action, posted once, then dropped. Resolves on success.
+    // One capability per request: issued for the action and the epoch the panel last applied, posted once,
+    // then dropped. The server decides; the room metadata (not this click) changes the labels.
     async function requestCapability(action) {
-      const capability = await serverCall(METHODS.HOLD_CAPABILITY, { ticket_id: ticketId, grant_id: grantId, action });
-      const token = isObject(capability) ? capability.capability : null;
+      if (!Number.isInteger(call.epoch)) throw new Error(TEXT.notAvailable);
+      const data = await serverCall(METHODS.ISSUE_CAPABILITY, { ticket_id: ticketId, action, epoch: call.epoch }, "POST");
+      let token = isObject(data) ? data.capability : null;
       if (typeof token !== "string" || token === "") throw new Error(TEXT.notAvailable);
       try {
-        await postToWorker(config.endpoint, HOLD_ROUTE, { capability: token, action }, TEXT.relay);
+        await postCallAction(token);
       } finally {
-        capability.capability = null;
+        token = null;
+        data.capability = null;
       }
     }
 
     async function runAction(action) {
       setError(null);
-      notice = null;
-      if (!config || !grantId) {
+      if (!config || !call) {
         setError(TEXT.notAvailable);
         return false;
       }
@@ -441,57 +625,34 @@
       }
     }
 
-    // Hold and Resume: the button text follows the room metadata, never this click.
-    async function toggleHold() {
-      if (!call || !inCall) return;
-      const action = call.hold ? ACTIONS.RESUME : ACTIONS.HOLD;
-      await runAction(action);
-    }
-
     // Return to AI: the server must accept before the staff member leaves the room.
     async function returnToAi() {
-      if (!call || !inCall) return;
+      if (!live()) return;
       const accepted = await runAction(ACTIONS.RETURN_TO_AI);
       if (accepted) await leave();
     }
 
-    async function hangUp() {
-      if (!call || !inCall) return;
-      let confirmed = false;
-      try {
-        confirmed = typeof options.confirm === "function" ? await options.confirm(TEXT.hangUpConfirm) : false;
-      } catch {
-        confirmed = false;
-      }
-      if (!confirmed) return;
-      // The server is told first, best effort: a refusal must not keep the staff member in the call.
-      if (grantId) {
-        try {
-          await runAction(ACTIONS.HANG_UP);
-        } catch {
-          // ignored on purpose: the disconnect below still ends the staff side
-        }
-      }
-      await leave();
+    function openHangUpConfirm() {
+      if (!live()) return;
+      refs.hangUpConfirm.hidden = false;
     }
 
-    async function leave() {
-      try {
-        await call.hangUp();
-      } catch {
-        // the room is abandoned either way
-      } finally {
-        await releaseGrant();
-        inCall = false;
-        setError(null);
-        notice = TEXT.left;
-        render();
-      }
+    function closeHangUpConfirm() {
+      refs.hangUpConfirm.hidden = true;
+    }
+
+    // Hang up: the server is told first (best effort), then the staff side leaves the room.
+    async function confirmHangUp() {
+      closeHangUpConfirm();
+      if (!live()) return;
+      await runAction(ACTIONS.HANG_UP);
+      await leave();
     }
 
     function destroy() {
       if (destroyed) return;
       destroyed = true;
+      if (typeof win.removeEventListener === "function") win.removeEventListener("pagehide", onPageHide);
       if (call) call.destroy();
       releaseGrant();
     }
@@ -502,7 +663,7 @@
       refresh,
       destroy,
       get inCall() {
-        return inCall;
+        return live();
       },
       get grantHeld() {
         return grantId !== null;
@@ -515,7 +676,6 @@
     createDeskCallPanel,
     METHODS,
     ACTIONS,
-    HOLD_ROUTE,
     TESTID,
     STATE_TEXT,
   });

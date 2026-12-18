@@ -310,6 +310,9 @@
         emitter.emit("hold", { hold: holdKind !== null, holdKind, epoch: lastEpoch });
       }
       recompute();
+      // Every applied document, including one that changes only other fields (state, floor, notice), so a
+      // skin that shows those fields can redraw. Read the document through snapshot() or room.metadata.
+      emitter.emit("metadata", { epoch: lastEpoch });
     }
 
     function agentParticipantsOf(r) {

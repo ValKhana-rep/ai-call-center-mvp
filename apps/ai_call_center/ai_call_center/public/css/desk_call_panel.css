@@ -28,7 +28,7 @@
 	box-shadow: 0 0 0.5rem var(--primary, #2563eb);
 }
 
-.acc-desk-call-panel.is-hold [data-testid="desk-call-state"] {
+.acc-desk-call-panel.is-hold [data-testid="acc-call-state"] {
 	font-weight: 600;
 }
 
