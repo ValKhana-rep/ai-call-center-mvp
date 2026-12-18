@@ -24,6 +24,14 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(receptionist): S3-11 staff ticket loop and SLA preflight
+
+- **Staff loop test.** `test_s3_11_staff_loop` walks an AI-created ticket through the Front Desk agent path with Helpdesk natives only: list the team queue, self-assign (ToDo), reply through `reply_via_agent`, resolve by saving the status. It asserts one native `ticket.resolved` event and an unchanged `Email Queue`.
+- **Email-off is the deployed state.** The reply test no longer forces `HD Settings.skip_email_workflow`; it asserts the K3 state (`enable_reply_email_via_agent == 0`, no enabled outgoing Email Account) and expects the reply to be recorded as an `Email` communication.
+- **SLA preflight.** `ticket_setup.preflight_enabled_slas()` returns each enabled `HD Service Level Agreement` with its default flag and priorities. It reads only native fields (`document_type` is not a column on the pinned Helpdesk v16.3.0 SLA). The SLA ordering test checks strict response and resolution targets per priority.
+- **Cleanup.** The Front Desk membership is removed with `ignore_mandatory` so the native team sync still clears the Assignment Rule when the team has no users.
+- **CI floor.** `ci/frappe_min_tests.txt` follows the shard manifest total (1730).
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.

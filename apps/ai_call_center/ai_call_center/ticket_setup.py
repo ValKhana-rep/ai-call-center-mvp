@@ -77,13 +77,12 @@ def preflight_enabled_slas() -> list[dict]:
 	rows = frappe.get_all(
 		"HD Service Level Agreement",
 		filters={"enabled": 1},
-		fields=["name", "document_type", "default_sla"],
+		fields=["name", "default_sla"],
 		order_by="name asc",
 	)
 	return [
 		{
 			"name": row.name,
-			"document_type": row.document_type,
 			"default_sla": bool(row.default_sla),
 			"priorities": sorted(
 				frappe.get_all(

@@ -6,13 +6,13 @@ tickets, self-assigns through ``frappe.desk.form.assign_to.add``, replies throug
 ``HD Ticket.reply_via_agent`` and resolves by saving the status.
 
 Asserted: the ``ticket.resolved`` native event is recorded once, no ``Email Queue`` row is written
-during the loop (outgoing e-mail disabled through Helpdesk's ``skip_email_workflow``), SLA dates
-follow the priority, the ticket types the routing uses exist, and the preflight row lists the
-enabled SLAs.
+during the loop, with outgoing e-mail off in the deployed state (K3: ``enable_reply_email_via_agent``
+is 0 and no outgoing Email Account is enabled), SLA dates follow the priority, the ticket types the
+routing uses exist, and the preflight row lists the enabled SLAs.
 
 Nothing is seeded: the default SLA and the ticket types come from the pinned Helpdesk install
-(``setup/install.py``). The Front Desk membership and the HD Settings switch are restored in
-cleanup. Committing fixtures are tracked by ``TicketResidue`` and the FND-02 ``Residue``.
+(``setup/install.py``). The Front Desk membership is restored in cleanup. Committing fixtures are
+tracked by ``TicketResidue`` and the FND-02 ``Residue``.
 """
 
 from __future__ import annotations
@@ -40,9 +40,11 @@ def email_queue_count() -> int:
 	return frappe.db.count("Email Queue")
 
 
-def set_skip_email_workflow(value: int) -> None:
-	frappe.db.set_single_value("HD Settings", "skip_email_workflow", value)
-	frappe.db.commit()
+def assert_outbound_email_off(test: BoundaryTestCase) -> None:
+	"""The deployed email-off state (K3): the agent reply switch is 0 and no outgoing Email Account
+	is enabled, so the reply is only recorded in the ticket, never queued for e-mail."""
+	test.assertEqual(frappe.db.get_single_value("HD Settings", "enable_reply_email_via_agent"), 0)
+	test.assertEqual(frappe.db.count("Email Account", {"enable_outgoing": 1}), 0)
 
 
 class StaffLoopTestCase(BoundaryTestCase):
@@ -97,6 +99,9 @@ class StaffLoopTestCase(BoundaryTestCase):
 	def leave_front_desk(self, user: str) -> None:
 		team = frappe.get_doc("HD Team", ticket_rules.FRONT_DESK)
 		team.set("users", [row for row in team.users if row.user != user])
+		# An empty users table fails Helpdesk's mandatory check; the native team sync still runs
+		# on save and clears the Assignment Rule for the departed agent.
+		team.flags.ignore_mandatory = True
 		team.save(ignore_permissions=True)
 		frappe.db.commit()
 
@@ -119,7 +124,6 @@ class StaffLoopTestCase(BoundaryTestCase):
 		self.assertTrue(all(isinstance(row["priorities"], list) for row in rows))
 		default = [row for row in rows if row["default_sla"]]
 		self.assertEqual(len(default), 1, rows)
-		self.assertEqual(default[0]["document_type"], TICKET)
 		self.assertTrue(set(ROUTING_PRIORITIES).issubset(default[0]["priorities"]), default[0])
 
 	def test_ai_created_tickets_get_sla_dates_per_priority(self) -> None:
@@ -161,10 +165,8 @@ class StaffLoopTestCase(BoundaryTestCase):
 		group = frappe.db.get_value(TICKET, ticket_name, "agent_group")
 		self.assertEqual(group, ticket_rules.FRONT_DESK)
 
-		old_skip = frappe.db.get_single_value("HD Settings", "skip_email_workflow")
-		self.addCleanup(set_skip_email_workflow, int(old_skip or 0))
-		# outgoing e-mail disabled: Helpdesk skips its e-mail workflow entirely
-		set_skip_email_workflow(1)
+		# outgoing e-mail off as deployed (K3), not by skipping Helpdesk's e-mail workflow
+		assert_outbound_email_off(self)
 		resolved_status = frappe.db.get_value("HD Ticket Status", {"category": RESOLVED}, "name")
 		self.assertTrue(resolved_status, "a Resolved ticket status must exist")
 		emails_before = email_queue_count()
@@ -206,7 +208,7 @@ class StaffLoopTestCase(BoundaryTestCase):
 			)
 			self.assertEqual((reply.reference_doctype, reply.reference_name), (TICKET, ticket_name))
 			self.assertEqual(reply.sent_or_received, "Sent")
-			self.assertFalse(reply.communication_medium)
+			self.assertEqual(reply.communication_medium, "Email")
 
 			# 4. resolve by saving the status
 			doc = frappe.get_doc(TICKET, ticket_name)
