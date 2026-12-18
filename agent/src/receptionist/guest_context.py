@@ -1,11 +1,11 @@
 """Guest chat context: sanitise, redact, cap, fence (S1-3, PACKET 2.2; T0-2 chat-context reference).
 
 The block is built in the worker, held server-side under the reservation id and never put in a
-token. The steps and their order follow ``docs/receptionist/contracts/tools/check-chat-context.mjs``
-(the T0-2 reference): sanitise, redact, render, cap and shorten, fence. Deliberate differences, each
-named in the S1-3 commit message: the 16 KB cap applies to the WHOLE block, fence lines included
-(the brief's rule), and spoken digit runs are masked in addition to the four ``call_redaction``
-rules.
+token. The steps, their order and their output follow the T0-2 reference,
+``docs/receptionist/contracts/tools/check-chat-context.mjs`` (chat-context.md section 4): sanitise,
+redact, render, cap and shorten, fence. The 16 KB cap applies to the body (the lines between the
+fence lines), as the reference does. There are no deliberate differences: the vendored vectors
+(``chat-context.vectors.json``, CV01-CV11) must pass byte for byte.
 
 The redaction rules are ported from ``apps/ai_call_center/ai_call_center/call_redaction.py``
 (``RULES`` and ``redact``, lines 91-125): the worker cannot import the Frappe app.
@@ -40,15 +40,16 @@ ROLE_MARKER: Final = re.compile(
     r"^([ \t]*)(system|assistant|user|developer|model|tool|human|ai)([ \t]*:)",
     re.IGNORECASE | re.MULTILINE,
 )
-PROMPT_TOKENS: Final = re.compile(r"\[/?INST\]|#{3,}", re.IGNORECASE)
 FENCE_CHARS: Final = re.compile(r"`{3,}")
 
-# call_redaction.RULES, ported in order: email, secret, token, number. [0-9] stands for \d so the
-# patterns match the reference (JavaScript) exactly.
+# call_redaction.RULES, ported in order: email, secret, token, number. [0-9] stands for \d and the
+# explicit lookarounds stand for \b, so the patterns match the reference (JavaScript, ASCII word
+# characters) exactly.
 EMAIL: Final = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 SECRET: Final = re.compile(
-    r"\b(password|passcode|passwd|pwd|pin|otp|code|token|secret|api[ _-]?key|cvv|cvc|ssn|account)\b"
-    r"(\s*(?:(?:is|was)\b|:|=)\s*|\s+)"
+    r"(?<![A-Za-z0-9_])(password|passcode|passwd|pwd|pin|otp|code|token|secret|api[ _-]?key"
+    r"|cvv|cvc|ssn|account)(?![A-Za-z0-9_])"
+    r"(\s*(?:(?:is|was)(?![A-Za-z0-9_])|:|=)\s*|\s+)"
     r"(?!\[redacted:)(\S*[^\s.,;:!?](?:[\s-]+(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]+)*)",
     re.IGNORECASE,
 )
@@ -56,17 +57,14 @@ TOKEN: Final = re.compile(
     r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{12,}"
 )
 NUMBER: Final = re.compile(r"\+?[0-9](?:[\s().-]*[0-9]){3,}")
-# Added for the chat context: a run of four or more spoken digits ("four two one one"), as the
-# guest reads a number aloud. "oh" is left alone; it is also an everyday word.
-SPOKEN_DIGIT: Final = r"(?:zero|one|two|three|four|five|six|seven|eight|nine)"
-SPOKEN_RUN: Final = re.compile(rf"\b{SPOKEN_DIGIT}(?:[ -]+{SPOKEN_DIGIT}){{3,}}\b", re.IGNORECASE)
-
 ROLE_LABELS: Final[dict[str, str]] = {ROLE_GUEST: "Guest", ROLE_WREN: "Wren"}
-_STRIPPED_CATEGORIES: Final = ("Cc", "Cf", "Co")
+# Control and format characters are removed (newlines are kept). Private-use characters are kept,
+# as the reference keeps them.
+_STRIPPED_CATEGORIES: Final = ("Cc", "Cf")
 
 
 def sanitise(text: str) -> str:
-    s = unicodedata.normalize("NFKC", text)
+    s = unicodedata.normalize("NFC", text)
     s = s.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
     s = "".join(
         ch for ch in s if ch == "\n" or unicodedata.category(ch) not in _STRIPPED_CATEGORIES
@@ -75,7 +73,6 @@ def sanitise(text: str) -> str:
     s = s.replace("<", "\u2039").replace(">", "\u203a")
     s = FENCE_CHARS.sub(lambda m: "'" * len(m.group(0)), s)
     s = ROLE_MARKER.sub(lambda m: f"{m.group(1)}[quoted] {m.group(2)}{m.group(3)}", s)
-    s = PROMPT_TOKENS.sub(lambda m: "[quoted]" if m.group(0)[0] == "[" else "#", s)
     s = re.sub(r"[ ]{2,}", " ", s)
     s = "\n".join(line.strip() for line in s.split("\n"))
     s = re.sub(r"\n{2,}", "\n", s)
@@ -83,7 +80,7 @@ def sanitise(text: str) -> str:
 
 
 def redact(text: str) -> tuple[str, int]:
-    """The ported ``call_redaction.redact`` plus spoken digits. Returns (text, replacements)."""
+    """The ported ``call_redaction.redact`` (four rules, in order). Returns (text, replacements)."""
     total = 0
 
     def sub(pattern: re.Pattern[str], repl: Callable[[re.Match[str]], str], value: str) -> str:
@@ -104,7 +101,6 @@ def redact(text: str) -> tuple[str, int]:
     )
     s = sub(TOKEN, lambda m: PLACEHOLDER.format(kind="token"), s)
     s = sub(NUMBER, lambda m: PLACEHOLDER.format(kind="number"), s)
-    s = sub(SPOKEN_RUN, lambda m: PLACEHOLDER.format(kind="number"), s)
     return s, total
 
 
@@ -131,15 +127,18 @@ def _block(body: str) -> str:
     return f"{CHAT_HEADER}\n{body}\n{CHAT_FOOTER}"
 
 
-def build_context_block(history: Sequence[Mapping[str, str]]) -> str:
-    """The fenced chat block for one guest call, or ``""`` when no turn has content.
+def build_context_block(
+    history: Sequence[Mapping[str, str]], dropped_turns: int = 0
+) -> str:
+    """The fenced chat block for one guest call, or ``""`` when the block would be empty.
 
     ``history`` items are ``{"role": "guest" | "wren", "text": str}`` and must already be validated
-    (the endpoint checks the shape and the size limits). The block, fence lines included, is at most
-    CONTEXT_CAP_BYTES bytes: the oldest Wren turns are omitted and the oldest
-    guest turns are shortened
-    first, then the oldest lines are dropped. The marker says how many were changed. No model is
-    called, so the result is deterministic."""
+    (the endpoint checks the shape and the size limits). ``dropped_turns`` counts turns the website
+    did not send; the marker reports them as omitted. The body (the lines between the fence lines)
+    is at most CONTEXT_CAP_BYTES bytes: the oldest Wren turns are omitted and the oldest guest turns
+    are shortened first, then the oldest lines are dropped. The marker says how many were changed,
+    and a marker alone is still a block. No model is called, so the result is deterministic.
+    Matches tools/check-chat-context.mjs (chat-context.md section 4)."""
     turns: list[dict[str, str]] = []
     for item in history:
         clean = sanitise(item["text"])
@@ -147,8 +146,6 @@ def build_context_block(history: Sequence[Mapping[str, str]]) -> str:
             continue
         redacted, _count = redact(clean)
         turns.append({"role": item["role"], "text": redacted})
-    if not turns:
-        return ""
 
     lines = [_Line(t["role"], t["text"], _render(t["role"], t["text"])) for t in turns]
     shortened = 0
@@ -156,18 +153,18 @@ def build_context_block(history: Sequence[Mapping[str, str]]) -> str:
 
     def body() -> str:
         parts: list[str] = []
-        if shortened + omitted > 0:
+        if shortened + omitted + dropped_turns > 0:
             parts.append(
                 f"[Earlier chat shortened: {shortened} guest turns shortened, "
-                f"{omitted} turns omitted]"
+                f"{omitted + dropped_turns} turns omitted]"
             )
         parts.extend(line.line for line in lines if line.kept)
         return "\n".join(parts)
 
     def size() -> int:
-        return len(_block(body()).encode("utf-8"))
+        return len(body().encode("utf-8"))
 
-    # Phase 1: oldest first, omit Wren turns and shorten long guest turns until the block fits.
+    # Phase 1: oldest first, omit Wren turns and shorten long guest turns until the body fits.
     for line in lines:
         if size() <= CONTEXT_CAP_BYTES:
             break
@@ -187,9 +184,10 @@ def build_context_block(history: Sequence[Mapping[str, str]]) -> str:
         omitted += 1
         if line.line.startswith("Guest (earlier, shortened)"):
             shortened -= 1
-    if not any(line.kept for line in lines) and shortened + omitted == 0:
+    text = body()
+    if not text:
         return ""
-    return _block(body())
+    return _block(text)
 
 
 class _Item(NamedTuple):
