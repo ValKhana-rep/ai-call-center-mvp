@@ -28,7 +28,11 @@ for k in HUB_TAILNET_NAME ACC_HTTPS_PORT ACC_HTTPS_ORIGIN SITE_NAME \
   if v="$(envget "$k")"; then printf -v "$k" '%s' "$v"; else echo "STOP: $k is missing or invalid (value not shown)"; PREFLIGHT_OK=0; fi
 done
 ACC_JOURNAL="$SNAP_DIR/acc-mounts-added.txt"
-touch "$ACC_JOURNAL" && chmod 600 "$ACC_JOURNAL"       # creates the journal only; it is appended to, never truncated
+# The journal must be writable BEFORE any Serve change: create it, set mode 600, and test-write it (an empty append
+# changes no content). It is appended to, never truncated.
+if ! { touch "$ACC_JOURNAL" && chmod 600 "$ACC_JOURNAL" && printf '' >> "$ACC_JOURNAL"; } 2>/dev/null; then
+  echo "STOP: the journal is not writable (path not shown)"; PREFLIGHT_OK=0
+fi
 [ "$PREFLIGHT_OK" = 1 ] || echo "STOP: PREFLIGHT_OK is 0. Run no tailscale serve command until it is 1."
 ```
 
@@ -40,7 +44,7 @@ Mount helpers. Load this block into the shell after preflight. Its only external
 
 ```bash
 acc_port_ok() { # the ACC port: numeric, in range, never 443 (the T3 Code listener)
-  [[ "$ACC_HTTPS_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$ACC_HTTPS_PORT >= 1 && 10#$ACC_HTTPS_PORT <= 65535 && 10#$ACC_HTTPS_PORT != 443 ))
+  [[ "$ACC_HTTPS_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$ACC_HTTPS_PORT <= 65535 && 10#$ACC_HTTPS_PORT != 443 ))
 }
 acc_path_ok() { # "/" (Preview Desk root) or /segment[/segment]*, no trailing slash, no empty or dot segments
   [[ "$1" == "/" ]] && return 0
@@ -48,7 +52,7 @@ acc_path_ok() { # "/" (Preview Desk root) or /segment[/segment]*, no trailing sl
   [[ "$1/" != *"/./"* && "$1/" != *"/../"* ]]
 }
 acc_target_ok() { # loopback only
-  [[ "$1" =~ ^http://(127\.0\.0\.1|localhost):([0-9]{1,5})/?$ ]] && (( 10#${BASH_REMATCH[2]} >= 1 && 10#${BASH_REMATCH[2]} <= 65535 ))
+  [[ "$1" =~ ^http://(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})/?$ ]] && (( 10#${BASH_REMATCH[2]} <= 65535 ))
 }
 acc_mount_state() { # prints present, absent or unknown for <path> on ACC_HTTPS_PORT (any hostname); prints no status text
   # The path is passed without its leading slash: Git Bash rewrites a slash-led environment value into a Windows path.
@@ -71,7 +75,17 @@ acc_add_mount() { # acc_add_mount <path> <target>: validates first; records the 
   acc_port_ok || { echo "refused: ACC_HTTPS_PORT is not a valid port other than 443" >&2; return 1; }
   acc_path_ok "$1" || { echo "refused: mount path is invalid (value not shown)" >&2; return 1; }
   acc_target_ok "$2" || { echo "refused: target is not a loopback address (value not shown)" >&2; return 1; }
-  tailscale serve --bg --https="$ACC_HTTPS_PORT" --set-path "$1" "$2" && printf '%s\n' "$1" >> "$ACC_JOURNAL"
+  tailscale serve --bg --https="$ACC_HTTPS_PORT" --set-path "$1" "$2" || return 1
+  # Serve accepted the mount. If the journal append fails, undo this exact mount at once; if the undo fails too, stop.
+  if ! printf '%s\n' "$1" >> "$ACC_JOURNAL"; then
+    echo "stop: the journal write failed after Serve accepted the mount; undoing that mount" >&2
+    if tailscale serve --https="$ACC_HTTPS_PORT" --set-path "$1" off; then
+      echo "undone: the mount was removed again and nothing is recorded; no further helper may run until the journal is fixed" >&2
+      return 1
+    fi
+    echo "STOP: the undo also failed. Mount $1 may still exist on ACC_HTTPS_PORT and is NOT in the journal. Run no further helper. Remove it by hand with tailscale serve --https=ACC_HTTPS_PORT --set-path $1 off, then compare with serve-before.json before continuing." >&2
+    return 1
+  fi
 }
 acc_remove_mounts() { # rolls back only the journal's paths that Serve still has on ACC_HTTPS_PORT; blank lines skipped
   [[ "$PREFLIGHT_OK" = 1 ]] || { echo "refused: preflight did not pass" >&2; return 1; }
@@ -172,9 +186,11 @@ Frappe's auth code trusts the **first** `X-Forwarded-For` value, and Serve forwa
        volumes:
          - ${HOME}/acc-hub-https/nginx/frappe.conf.template:/templates/nginx/frappe.conf.template:ro
    ```
-   Save it as `$HOME/acc-hub-https/compose.nginx-header.yaml`, then add it to the compose file list for this runbook:
+   Save it as `$HOME/acc-hub-https/compose.nginx-header.yaml`. Then record that the deployment requires it (the marker makes `refresh.sh` and `create-site.sh` refuse to run while the file is missing), add it to the compose file list for this runbook, and recreate the frontend:
    ```bash
    HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
+   HDR_REQUIRED="$HOME/acc-hub-https/header-overlay.required"
+   umask 077; : > "$HDR_REQUIRED"          # marker: the overlay is required (names only; no content)
    FRAPPE_COMPOSE+=(-f "$HDR_OVERLAY")
    "${FRAPPE_COMPOSE[@]}" up -d --no-deps frontend
    ```
@@ -278,12 +294,18 @@ If the helper stops, or the journal is missing, stop. Do not guess. Compare `tai
    "${FRAPPE_COMPOSE[@]}" cp "$SNAP_DIR/common_site_config.before.json" backend:/home/frappe/frappe-bench/sites/common_site_config.json
    "${FRAPPE_COMPOSE[@]}" restart backend websocket frontend
    ```
-   The restored template is the image's own content, so the frontend renders the original config again. Keep the overlay mounted, so the restore goes through the same source. Remove it only with a recreate without `$HDR_OVERLAY`: `"${FRAPPE_COMPOSE[@]}"` with `-f "$HDR_OVERLAY"` left out, then `up -d --no-deps frontend`. Confirm the container paths with the `ls` in step 1 before copying. If the snapshot and the current file are identical, skip the copy.
-3. Re-run the read-only check and compare with the before report:
+   The restored template is the image's own content, so the frontend renders the original config again. Keep the overlay mounted, so the restore goes through the same source. Remove the overlay only with these steps, in this order: clear the marker first, then rename the file so no script discovers it, then recreate the frontend. Open a new shell first, so the `FRAPPE_COMPOSE` array of this shell no longer lists the overlay (rebuild it from `deploy/README.md` §3). Confirm the container paths with the `ls` in step 1 before copying. If the snapshot and the current file are identical, skip the copy.
+   ```bash
+   rm -f "$HOME/acc-hub-https/header-overlay.required"
+   if [ -e "$HOME/acc-hub-https/compose.nginx-header.yaml" ]; then mv "$HOME/acc-hub-https/compose.nginx-header.yaml" "$HOME/acc-hub-https/compose.nginx-header.yaml.removed"; fi
+   "${FRAPPE_COMPOSE[@]}" up -d --no-deps --force-recreate frontend
+   ```
+3. Re-run the read-only check and compare with the before report. The two reports differ in `generated_at` on every run, so compare with `--compare`, which ignores only that field and prints `same` or `different`:
    ```bash
    bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$SNAP_DIR/check-rollback.json"
-   diff "$SNAP_DIR/check-before.json" "$SNAP_DIR/check-rollback.json"
+   bash deploy/hub-https/check.sh --compare "$SNAP_DIR/check-before.json" "$SNAP_DIR/check-rollback.json"
    ```
+   The compare must print `same`. A `different` result means the rollback did not restore the before state; stop and investigate.
    The ACC listener must be gone, the ACC port must have no Serve handler, and the 443 handler and plain-HTTP ports must match the before report.
 
 Rollback is complete when the rollback report matches the before report, and the T3 Code 443 handler is unchanged.

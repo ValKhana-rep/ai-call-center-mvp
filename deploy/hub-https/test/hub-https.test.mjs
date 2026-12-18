@@ -4,7 +4,7 @@
 // Tailscale. check.sh runs against a fake `tailscale` and a fake `ss` placed first on PATH; they return fixtures.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -397,12 +397,13 @@ function runbookHelperBlock() {
 
 // Runs `script` after the helper block, with a fake tailscale that logs its arguments.
 //   status: what `tailscale serve status --json` prints. tsFail: a path whose `off` fails.
-function helperRun(script, { port = "59871", preflight = "1", journal = "", status = "{}", tsFail = "", noJournal = false } = {}) {
+// badJournal: the journal sits in a directory that does not exist, so every append fails.
+function helperRun(script, { port = "59871", preflight = "1", journal = "", status = "{}", tsFail = "", noJournal = false, badJournal = false } = {}) {
   const dir = envDir();
   const helpers = join(dir, "helpers.sh");
   writeFileSync(helpers, runbookHelperBlock());
-  const journalFile = join(dir, "journal.txt");
-  if (!noJournal) writeFileSync(journalFile, journal);
+  const journalFile = badJournal ? join(dir, "no-such-dir", "journal.txt") : join(dir, "journal.txt");
+  if (!noJournal && !badJournal) writeFileSync(journalFile, journal);
   const statusFile = join(dir, "status.json");
   writeFileSync(statusFile, status);
   const logFile = join(dir, "ts.log");
@@ -1092,4 +1093,255 @@ test("check.sh runs secure-context for BOTH the Desk URL and the connected websi
   assert.equal(sc.details.website.ran, true, "the website URL must be run");
   assert.equal(sc.details.desk.isSecureContext, false);
   assert.equal(sc.details.desk.route_ok, false);
+});
+
+// ---- round 3 (Sol): marker-gated header overlay, writable journal, canonical ports, compare mode, quoted rollback
+
+const REFRESH_SH = join(HERE, "..", "..", "refresh.sh");
+const CREATE_SITE_SH = join(HERE, "..", "..", "create-site.sh");
+const REPO_ROOT = join(HERE, "..", "..", "..");
+const SHA_FOR_REPLAY = "9315479e370b4eb8c769ef97040fe3520fc1417d";
+
+// The shared overlay block (BEGIN..END markers) of one deploy script, with its END line.
+function overlayBlock(file) {
+  const text = readFileSync(file, "utf8");
+  const start = text.indexOf("# BEGIN hub-https header overlay");
+  const end = text.indexOf("# END hub-https header overlay");
+  assert.ok(start > 0 && end > start, `${file}: overlay block markers`);
+  return text.slice(start, end) + "# END hub-https header overlay\n";
+}
+
+// Runs the overlay block with $HOME set to `home`; prints ARGS=<count> when the block does not exit.
+function runOverlayBlock(file, home) {
+  return spawnSync(BASH, ["-c", overlayBlock(file) + 'echo "ARGS=${#HDR_OVERLAY_ARGS[@]}"\n'], {
+    encoding: "utf8",
+    timeout: 30000,
+    env: { ...process.env, HOME: toBashPath(home) },
+  });
+}
+
+// A home directory whose name contains a space, so quoting mistakes show up.
+function spacedHome() {
+  return mkdtempSync(join(tmpdir(), "hub-https home "));
+}
+
+function writeMarker(home) {
+  mkdirSync(join(home, "acc-hub-https"), { recursive: true });
+  writeFileSync(join(home, "acc-hub-https", "header-overlay.required"), "");
+}
+
+function writeOverlay(home) {
+  mkdirSync(join(home, "acc-hub-https"), { recursive: true });
+  writeFileSync(join(home, "acc-hub-https", "compose.nginx-header.yaml"), "services: {}\n");
+}
+
+test("round 3 item 1: an unconfigured deployment (no marker, no overlay) proceeds without the overlay, in both scripts", () => {
+  for (const file of [REFRESH_SH, CREATE_SITE_SH]) {
+    const r = runOverlayBlock(file, spacedHome());
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /ARGS=0/);
+    assert.doesNotMatch(r.stdout + r.stderr, /REFUSED/);
+  }
+});
+
+test("round 3 item 1: an active deployment (marker present) with the overlay missing refuses before any change, in both scripts", () => {
+  for (const file of [REFRESH_SH, CREATE_SITE_SH]) {
+    const home = spacedHome();
+    writeMarker(home);
+    const r = runOverlayBlock(file, home);
+    assert.notEqual(r.status, 0, `${file} must refuse`);
+    assert.match(r.stderr, /REFUSED: the Hub HTTPS deployment requires the header overlay/);
+    assert.doesNotMatch(r.stdout, /ARGS=/, "the script stops in the block, before any compose call");
+  }
+});
+
+test("round 3 item 1: with the overlay present the block includes it and prints only the file name", () => {
+  const home = spacedHome();
+  writeMarker(home);
+  writeOverlay(home);
+  const r = runOverlayBlock(REFRESH_SH, home);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /ARGS=2/);
+  assert.match(r.stdout, /compose\.nginx-header\.yaml/);
+  assert.ok(!r.stdout.includes(toBashPath(home)) && !r.stdout.includes(home), "no path is printed");
+});
+
+test("round 3 item 1: the documented rollback clears the marker and renames the overlay, then the block proceeds without it", () => {
+  const md = readFileSync(RUNBOOK, "utf8");
+  const blocks = [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const rollback = blocks.find((b) => b.includes("header-overlay.required") && b.includes("mv "));
+  assert.ok(rollback, "the runbook documents the overlay removal");
+  // Only the file steps run here; the recreate line needs the owner's compose array and is not run by the test.
+  const fileSteps = rollback.split("\n").filter((l) => !l.includes("FRAPPE_COMPOSE")).join("\n");
+  const home = spacedHome();
+  writeMarker(home);
+  writeOverlay(home);
+  const before = runOverlayBlock(REFRESH_SH, home);
+  assert.equal(before.status, 0, before.stderr);
+  assert.match(before.stdout, /ARGS=2/, "before the rollback the overlay is in use");
+  const r = spawnSync(BASH, ["-c", fileSteps], { encoding: "utf8", timeout: 30000, env: { ...process.env, HOME: toBashPath(home) } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(existsSync(join(home, "acc-hub-https", "compose.nginx-header.yaml.removed")), "the overlay is renamed");
+  const after = runOverlayBlock(REFRESH_SH, home);
+  assert.equal(after.status, 0, after.stderr);
+  assert.match(after.stdout, /ARGS=0/, "no script discovers the overlay any more");
+});
+
+test("round 3 item 2: the preflight refuses when the journal is not writable, before any Serve change", () => {
+  const md = readFileSync(RUNBOOK, "utf8");
+  const block = [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]).find((b) => b.includes("envget()"));
+  assert.ok(block, "preflight block found");
+  const dir = envDir();
+  const envFile = join(dir, "hub-https.env");
+  writeFileSync(envFile, [...ACC_ENTRIES, ["SITE_NAME", "demo-clinic.localhost"]].map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+  const snap = join(dir, "snap");
+  mkdirSync(snap);
+  mkdirSync(join(snap, "acc-mounts-added.txt")); // the journal path is a directory, so the test-write fails
+  const script = block
+    .replace(/^export ENV_FILE=.*$/m, `export ENV_FILE=${shq(envFile)}`)
+    .replace(/^export SNAP_DIR=.*$/m, `export SNAP_DIR=${shq(snap)}`)
+    + '\necho "PREFLIGHT_OK=$PREFLIGHT_OK"\n';
+  const r = spawnSync(BASH, ["-c", script], { encoding: "utf8", cwd: REPO_ROOT, timeout: 60000, env: shimEnv(makeShim()) });
+  assert.match(r.stdout, /PREFLIGHT_OK=0/, r.stderr);
+  assert.match(r.stdout, /journal is not writable/);
+});
+
+test("round 3 item 2: a failed journal append after a Serve add undoes that exact mount and records nothing", () => {
+  const h = helperRun("acc_add_mount /new http://127.0.0.1:8102", { badJournal: true });
+  assert.notEqual(h.r.status, 0);
+  const lines = h.log().trim().split("\n");
+  assert.equal(lines[0], "serve --bg --https=59871 --set-path /new http://127.0.0.1:8102");
+  assert.equal(lines[1], "serve --https=59871 --set-path /new off", "the same mount is undone at once");
+  assert.match(h.r.stderr, /undone:/);
+  assert.equal(h.journal(), null, "nothing is recorded");
+});
+
+test("round 3 item 2: when the undo also fails, the helper stops with recovery instructions and runs nothing more", () => {
+  const h = helperRun("acc_add_mount /new http://127.0.0.1:8102 && acc_add_mount /later http://127.0.0.1:8103", {
+    badJournal: true,
+    tsFail: "/new",
+  });
+  assert.notEqual(h.r.status, 0);
+  assert.match(h.r.stderr, /STOP: the undo also failed/);
+  assert.doesNotMatch(h.log(), /\/later/, "no further mount is attempted");
+});
+
+test("round 3 item 3: a leading-zero port such as 08443 is refused by the helpers, check.sh and --print-key", () => {
+  const h = helperRun("acc_add_mount /ok http://127.0.0.1:8101", { port: "08443" });
+  assert.notEqual(h.r.status, 0);
+  assert.equal(h.log(), "", "08443 never reaches tailscale");
+  const dir = envDir();
+  const env = writeEnv(dir, [["ACC_HTTPS_PORT", "08443"]]);
+  const occupied = makeShim({ ss: "LISTEN 0 128 127.0.0.1:8443 0.0.0.0:*\n" });
+  const run = runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", env], { shimDir: occupied });
+  assert.equal(run.status, 2, "an occupied 08443 is refused, not checked as 8443");
+  assert.equal(run.stdout, "", "no report is written");
+  const key = runBash([toBashPath(CHECK_SH), "--env", env, "--print-key", "ACC_HTTPS_PORT"]);
+  assert.equal(key.status, 2);
+  assert.equal(key.stdout, "");
+  const worker = writeEnv(dir, [["WORKER_HANDOFF_TARGET", "http://127.0.0.1:08095"]], "worker.env");
+  const wk = runBash([toBashPath(CHECK_SH), "--env", worker, "--print-key", "WORKER_HANDOFF_TARGET"]);
+  assert.equal(wk.status, 2, "a leading-zero loopback port is refused too");
+});
+
+test("round 3 item 3: the rollback finds and removes a present mount on the canonical port 8443", () => {
+  const status = JSON.stringify({
+    TCP: { 8443: { HTTPS: true } },
+    Web: { "localhost:8443": { Handlers: { "/new": { Proxy: "http://127.0.0.1:8102" } } } },
+  });
+  const h = helperRun("acc_remove_mounts", { port: "8443", journal: "/new\n", status });
+  assert.equal(h.r.status, 0, h.r.stderr);
+  assert.match(h.log(), /^serve --https=8443 --set-path \/new off$/m);
+  const refused = helperRun("acc_remove_mounts", { port: "08443", journal: "/new\n", status });
+  assert.notEqual(refused.r.status, 0);
+  assert.equal(refused.log(), "");
+});
+
+test("round 3 item 5: check.sh --compare treats reports that differ only in generated_at as the same", () => {
+  const dir = envDir();
+  const base = { phase: "before", overall_ok: true, failed_checks: 0, checks: { x: { ok: true } } };
+  const a = join(dir, "a.json");
+  const b = join(dir, "b.json");
+  writeFileSync(a, JSON.stringify({ phase: base.phase, generated_at: "2026-12-17T09:00:00Z", ...base }) + "\n");
+  writeFileSync(b, JSON.stringify({ phase: base.phase, generated_at: "2026-12-17T10:30:00Z", ...base }) + "\n");
+  const same = runBash([toBashPath(CHECK_SH), "--compare", toBashPath(a), toBashPath(b)]);
+  assert.equal(same.status, 0, same.stderr);
+  assert.equal(same.stdout.trim(), "same");
+  const changed = join(dir, "c.json");
+  writeFileSync(changed, JSON.stringify({ phase: base.phase, generated_at: "2026-12-17T10:30:00Z", ...base, overall_ok: false }) + "\n");
+  const diff = runBash([toBashPath(CHECK_SH), "--compare", toBashPath(a), toBashPath(changed)]);
+  assert.equal(diff.status, 1);
+  assert.equal(diff.stdout.trim(), "different");
+  const missing = runBash([toBashPath(CHECK_SH), "--compare", toBashPath(a), toBashPath(join(dir, "none.json"))]);
+  assert.equal(missing.status, 2);
+});
+
+test("round 3 item 5: the runbook rollback compares its two reports with --compare, not diff", () => {
+  const md = readFileSync(RUNBOOK, "utf8");
+  assert.match(md, /check\.sh --compare "\$SNAP_DIR\/check-before\.json" "\$SNAP_DIR\/check-rollback\.json"/);
+  assert.doesNotMatch(md, /diff "\$SNAP_DIR\/check-before\.json" "\$SNAP_DIR\/check-rollback\.json"/);
+});
+
+test("round 3 item 4: the deploy scripts print no unquoted overlay argument or FRAPPE_COMPOSE list", () => {
+  const refresh = readFileSync(REFRESH_SH, "utf8");
+  const rollback = refresh.split("rollback_help() {")[1].split("\n}\n")[0].replace(/"\$\{HDR_OVERLAY_ARGS\[@\]\}"/g, "");
+  assert.doesNotMatch(rollback, /\$\{HDR_OVERLAY_ARGS\[@\]\}/, "printed commands quote the overlay with printf %q");
+  const createSite = readFileSync(CREATE_SITE_SH, "utf8");
+  assert.doesNotMatch(createSite, /\$\{FRAPPE_COMPOSE\[\*\]\}/, "printed commands quote every argument");
+});
+
+test("round 3 item 4: replaying the printed refresh rollback with the overlay enabled and a spaced HOME runs every argument intact", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hub-https-rb-"));
+  const home = join(tmp, "my home");
+  writeOverlay(home);
+  const acc = join(tmp, "acc demo");
+  const snap = join(acc, "snapshots", "pre-refresh-test");
+  mkdirSync(snap, { recursive: true });
+  writeFileSync(join(snap, "compose.acc-demo.yaml.before"), "services: {}\n");
+  writeFileSync(join(acc, "compose.acc-demo.yaml"), "services: {}\n");
+  const log = join(tmp, "dc.log");
+  // A stand-in dc.sh: logs every argument in brackets, skips a leading -f pair, and answers the few queries used.
+  const dc = join(acc, "dc.sh");
+  writeFileSync(dc, [
+    "#!/usr/bin/env bash",
+    `{ for a in "$@"; do printf '[%s]' "$a"; done; printf '\\n'; } >> ${shq(log)}`,
+    'if [ "$1" = -f ]; then shift 2; fi',
+    'case "$1" in',
+    "  ps) echo cfg-1 ;;",
+    "  port) echo 127.0.0.1:8090 ;;",
+    "esac",
+    "exit 0",
+    "",
+  ].join("\n"), { mode: 0o755 });
+  const env = { ...process.env, HOME: toBashPath(home), ACC_DEMO_DIR: toBashPath(acc), ACC_REFRESH_SOURCE_ONLY: "1" };
+  const printed = spawnSync(BASH, ["-c", `source ${shq(REFRESH_SH)} ${SHA_FOR_REPLAY}\nSNAP=${shq(toBashPath(snap))}\nPRE_BASE=pre\nrollback_help\n`], {
+    encoding: "utf8",
+    timeout: 60000,
+    env,
+  });
+  assert.equal(printed.status, 0, printed.stderr);
+  const lines = printed.stdout.split("\n");
+  const start = lines.indexOf("     (");
+  const end = lines.indexOf("     )", start);
+  assert.ok(start > 0 && end > start, "the printed step 1 subshell is found");
+  const steps = lines.slice(start, end + 1).join("\n");
+  const replay = [
+    "timeout() { shift; \"$@\"; }",
+    "docker() { echo 0; }",
+    "curl() { printf 200; }",
+    steps,
+    "",
+  ].join("\n");
+  const r = spawnSync(BASH, ["-c", replay], { encoding: "utf8", timeout: 60000, env });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const calls = readFileSync(log, "utf8").trim().split("\n");
+  // Git Bash reports the spaced HOME under /tmp, so the overlay is matched by its suffix; it must still be ONE argument.
+  const overlayArg = /\[[^\]]*\/my home\/acc-hub-https\/compose\.nginx-header\.yaml\]/;
+  assert.ok(calls.some((c) => c.startsWith("[-f]") && overlayArg.test(c) && c.includes("[config][-q]")), calls.join("\n"));
+  assert.equal(calls.filter((c) => overlayArg.test(c)).length, calls.length, "every compose call carries the overlay as one argument");
+  assert.ok(!calls.some((c) => c.includes("[my]")), "the spaced path is never split");
+});
+
+test("round 3 item 1 (both scripts): create-site.sh and refresh.sh carry one identical overlay block", () => {
+  assert.equal(overlayBlock(REFRESH_SH), overlayBlock(CREATE_SITE_SH));
 });

@@ -110,12 +110,18 @@ act() { if [ "$DRY" = 1 ]; then printf '  [dry-run] %s\n' "$*"; else "$@"; fi; }
 gate() { if [ "$DRY" = 1 ]; then warn "dry-run: the real run would refuse: $*"; else die "$*"; fi; }
 # BEGIN hub-https header overlay (identical block in deploy/refresh.sh and deploy/create-site.sh; the tests compare them)
 # The nginx header overlay (deploy/hub-https/RUNBOOK.md, section 3a(b)). When the file exists, every compose call
-# includes it, so a frontend recreate keeps the header mount. Only the file name is printed.
+# includes it, so a frontend recreate keeps the header mount. The marker file is written by the HTTPS apply step and
+# says the deployment requires the overlay: with the marker present and the file missing, the script refuses at
+# startup, before any change. Only file names are printed.
 HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
+HDR_REQUIRED="$HOME/acc-hub-https/header-overlay.required"
 HDR_OVERLAY_ARGS=()
 if [ -f "$HDR_OVERLAY" ]; then
   HDR_OVERLAY_ARGS=(-f "$HDR_OVERLAY")
   printf 'hub-https header overlay present (compose.nginx-header.yaml): included in every compose call\n'
+elif [ -e "$HDR_REQUIRED" ]; then
+  printf 'REFUSED: the Hub HTTPS deployment requires the header overlay (compose.nginx-header.yaml), which is missing. Nothing was changed.\n' >&2
+  exit 1
 fi
 # END hub-https header overlay
 # Every compose call goes through this wrapper, so the overlay (when present) is always in the file list.
@@ -578,6 +584,11 @@ take_backup() {  # take_backup <dest-dir>: a NEW bench backup with files, copied
 }
 
 rollback_help() {
+  # Every argument is shell-quoted with printf %q, so the printed commands survive spaces in paths.
+  local dcq hq="" nq a
+  dcq=$(printf "%q" "$DC")
+  nq=$(printf "%q" "$N8N_OVERRIDE")
+  if [ "${#HDR_OVERLAY_ARGS[@]}" -gt 0 ]; then for a in "${HDR_OVERLAY_ARGS[@]}"; do hq+="$(printf "%q " "$a")"; done; fi
   cat <<EOF
 
 ================ ROLLBACK (not run; step 2 needs owner approval) ================
@@ -586,15 +597,15 @@ Pre-refresh snapshot: $SNAP   (baseline: ${BASELINE_DIR:-not taken yet})
      (
        set -euo pipefail
        cp -p "$SNAP/compose.acc-demo.yaml.before" "$COMPOSE_FILE"
-       "$DC" ${HDR_OVERLAY_ARGS[@]} config -q
-       "$DC" ${HDR_OVERLAY_ARGS[@]} up -d --no-deps --force-recreate $CONFIG_SERVICE
-       CFG=\$("$DC" ${HDR_OVERLAY_ARGS[@]} ps -a -q $CONFIG_SERVICE | head -n 1)
+       $dcq $hq config -q
+       $dcq $hq up -d --no-deps --force-recreate $CONFIG_SERVICE
+       CFG=\$($dcq $hq ps -a -q $CONFIG_SERVICE | head -n 1)
        [ -n "\$CFG" ]
        CODE=\$(timeout 300 docker wait "\$CFG")   # the one-shot configurator must exit 0 within 300 s
        [ "\$CODE" = 0 ]
-       "$DC" ${HDR_OVERLAY_ARGS[@]} up -d --no-deps --force-recreate --wait ${APP_SERVICES[*]}
-       "$DC" ${HDR_OVERLAY_ARGS[@]} up -d --no-deps --force-recreate --wait $FRONT_SERVICE
-       BASE=\$(timeout 30 "$DC" ${HDR_OVERLAY_ARGS[@]} port $FRONT_SERVICE 8080 | head -n 1 | tr -d '\r' | sed 's#^0\.0\.0\.0#127.0.0.1#; s#^#http://#')
+       $dcq $hq up -d --no-deps --force-recreate --wait ${APP_SERVICES[*]}
+       $dcq $hq up -d --no-deps --force-recreate --wait $FRONT_SERVICE
+       BASE=\$(timeout 30 $dcq $hq port $FRONT_SERVICE 8080 | head -n 1 | tr -d '\r' | sed 's#^0\.0\.0\.0#127.0.0.1#; s#^#http://#')
        [ -n "\$BASE" ]
        CODE=\$(curl -s -o /dev/null -w '%{http_code}' --max-time $FRONT_HEALTH_MAX_TIME "\$BASE/login")   # expect 200
        [ "\$CODE" = 200 ]
@@ -603,14 +614,14 @@ Pre-refresh snapshot: $SNAP   (baseline: ${BASELINE_DIR:-not taken yet})
      )
    The previous app source ${PREV_SRC:-(not recorded)} is never modified by this script.
 2. Only if migrate ran and the data must go back (DESTRUCTIVE: overwrites the site database and removes the fixtures):
-     CID=\$("$DC" ${HDR_OVERLAY_ARGS[@]} ps -q backend)
+     CID=\$($dcq $hq ps -q backend)
      docker cp "$SNAP/$PRE_BASE-database.sql.gz" "\$CID:$BENCH_BACKUPS/"
      docker cp "$SNAP/$PRE_BASE-files.tar" "\$CID:$BENCH_BACKUPS/"
      docker cp "$SNAP/$PRE_BASE-private-files.tar" "\$CID:$BENCH_BACKUPS/"
-     "$DC" ${HDR_OVERLAY_ARGS[@]} exec -T backend bench --site $SITE restore $BENCH_BACKUPS/$PRE_BASE-database.sql.gz \\
+     $dcq $hq exec -T backend bench --site $SITE restore $BENCH_BACKUPS/$PRE_BASE-database.sql.gz \\
        --with-public-files $BENCH_BACKUPS/$PRE_BASE-files.tar --with-private-files $BENCH_BACKUPS/$PRE_BASE-private-files.tar --force
      then repeat step 1.
-3. n8n only (its data volume is kept): "$DC" ${HDR_OVERLAY_ARGS[@]} -f "$N8N_OVERRIDE" stop n8n
+3. n8n only (its data volume is kept): $dcq $hq -f $nq stop n8n
 Never run: "$DC" down -v, or any command that removes volumes.
 ==============================================================================
 EOF

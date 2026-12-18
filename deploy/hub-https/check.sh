@@ -25,6 +25,7 @@ usage() {
   cat <<'USAGE'
 Usage: check.sh --phase before|after --env <file> [--out <report.json>]
        check.sh --env <file> --print-key NAME
+       check.sh --compare <report-a.json> <report-b.json>
 USAGE
 }
 
@@ -34,16 +35,27 @@ PHASE=""
 ENV_FILE=""
 OUT=""
 PRINT_KEY=""
+COMPARE=0; COMPARE_A=""; COMPARE_B=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --phase) PHASE="${2:-}"; shift 2 ;;
     --env) ENV_FILE="${2:-}"; shift 2 ;;
     --out) OUT="${2:-}"; shift 2 ;;
     --print-key) PRINT_KEY="${2:-}"; shift 2 ;;
+    --compare) [[ $# -ge 3 ]] || die "--compare needs two report files"; COMPARE=1; COMPARE_A="$2"; COMPARE_B="$3"; shift 3 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "check.sh: unknown argument" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if (( COMPARE == 1 )); then
+  [[ -r "$COMPARE_A" && -r "$COMPARE_B" ]] || die "--compare needs two readable report files"
+  # Only generated_at differs between two runs of the same state. Every other byte must match.
+  cmp_a="$(sed 's/"generated_at":"[^"]*",//' "$COMPARE_A")"
+  cmp_b="$(sed 's/"generated_at":"[^"]*",//' "$COMPARE_B")"
+  if [[ "$cmp_a" == "$cmp_b" ]]; then echo "same"; exit 0; fi
+  echo "different"; exit 1
+fi
 
 if [[ -z "$PRINT_KEY" ]]; then
   [[ "$PHASE" == "before" || "$PHASE" == "after" ]] || { echo "check.sh: --phase must be before or after" >&2; exit 2; }
@@ -93,7 +105,9 @@ cfg() { # cfg KEY default
 }
 
 # ---- validators (shared by --print-key and the checks) ------------------------------------------------
-is_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+# is_port: canonical decimal only (no sign, no leading zero), 1-65535. Ports are compared as strings with Serve keys,
+# so "08443" is refused rather than normalised.
+is_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 )); }
 is_code() { [[ "$1" =~ ^[0-9]{3}$ ]]; }
 
 # valid_mount_path <path>: "/" or /segment[/segment]*, no trailing slash, no empty or dot segments.
@@ -106,7 +120,7 @@ valid_mount_path() {
 
 # valid_loopback_target <url>: http://127.0.0.1:PORT or http://localhost:PORT, optional trailing slash.
 valid_loopback_target() {
-  local re='^http://(127\.0\.0\.1|localhost):([0-9]{1,5})/?$'
+  local re='^http://(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})/?$'
   [[ "$1" =~ $re ]] || return 1
   is_port "${BASH_REMATCH[2]}"
 }
