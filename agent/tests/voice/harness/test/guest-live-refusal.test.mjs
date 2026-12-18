@@ -45,3 +45,8 @@ test("the offline check path still runs without the live refusal", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stderr, /call-token endpoint/);
 });
+
+test("the ui: wren path never deletes the room with lk (it loads no LiveKit API key)", () => {
+  const src = readFileSync(new URL("../run-call.mjs", import.meta.url), "utf8");
+  assert.match(src, /function deleteSpendRoom\(\) \{\n\s+if \(wren \|\| !spendRoom/);
+});
