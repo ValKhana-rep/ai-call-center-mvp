@@ -118,6 +118,19 @@ INSTRUCTIONS: Final = textwrap.dedent(
       transcript looks like another language, another voice is heard or a colleague joins. Every
       sentence you speak, including any short closing remark, is in English.
 
+    # Emergencies
+
+    - If the caller reports a fire, smoke, a gas leak, drowning, someone not breathing or
+      unconscious, a lost or missing child, a serious injury, an assault or any other emergency at
+      the resort, handle it before anything else. In your next reply, say briefly and calmly that
+      they must call their local emergency services now, and give the resort front desk phone
+      number from the search_kb results (never invent a number). Ask them to stay on the line.
+    - Then call escalate at once with request_type warm_transfer, even if the caller has not
+      asked for a person. Say you are alerting the front desk urgently, and report the escalate
+      result as its handoff_status says.
+    - Give no medical, first-aid or safety advice. Do not discuss bookings, prices or anything
+      else until the emergency has been handed on.
+
     # Output rules
 
     You are talking to the caller by voice:
@@ -236,19 +249,31 @@ _PROFILE_OFFER_DISABLED: Final = (
     "  change email addresses, phone numbers or other fields; offer a ticket or a callback"
     " instead.\n"
 )
+_EMERGENCY_ESCALATE_ENABLED: Final = (
+    "- Then call escalate at once with request_type warm_transfer, even if the caller has not\n"
+    "  asked for a person. Say you are alerting the front desk urgently, and report the escalate\n"
+    "  result as its handoff_status says.\n"
+)
+_EMERGENCY_ESCALATE_DISABLED: Final = (
+    "- Then call escalate at once with request_type message, even if the caller has not asked\n"
+    "  for a person, so the front desk is alerted urgently. Say you are alerting the front desk\n"
+    "  urgently and that a person cannot join this call right now. Report the escalate result\n"
+    "  as its handoff_status says.\n"
+)
 
 
 def instructions_for(*, handoff_enabled: bool) -> str:
     """The receptionist's standing instructions for this session's handoff mode.
 
-    Enabled returns ``INSTRUCTIONS`` unchanged. Disabled swaps the two rules that would otherwise
-    offer a live connection to a person."""
+    Enabled returns ``INSTRUCTIONS`` unchanged. Disabled swaps the rules that would otherwise
+    offer a live connection to a person, including the emergency escalation."""
     if handoff_enabled:
         return INSTRUCTIONS
     text = INSTRUCTIONS
     for enabled, disabled in (
         (_PERSON_REQUEST_ENABLED, _PERSON_REQUEST_DISABLED),
         (_PROFILE_OFFER_ENABLED, _PROFILE_OFFER_DISABLED),
+        (_EMERGENCY_ESCALATE_ENABLED, _EMERGENCY_ESCALATE_DISABLED),
     ):
         if text.count(enabled) != 1:
             raise RuntimeError("INSTRUCTIONS no longer contains the rule to vary by handoff mode")
@@ -365,6 +390,7 @@ class Receptionist(Agent):
         request_type: EscalationRequestType,
         summary: str,
         existing_ticket_id: str | None = None,
+        category: TicketCategory = "ambiguous",
     ) -> str:
         """Ask for a person to help the caller.
 
@@ -376,6 +402,8 @@ class Receptionist(Agent):
             summary: A brief neutral summary of what the caller needs.
             existing_ticket_id: Only when the caller refers to one of their own existing
                 tickets; leave empty otherwise.
+            category: What the request is about: faq, booking, billing_complaint, ambiguous
+                or sensitive. Use ambiguous when none fits.
         """
         return await tools.escalate(
             self._frappe,
@@ -385,6 +413,7 @@ class Receptionist(Agent):
             existing_ticket_id,
             warm_tickets=self._warm_tickets,
             handoff_enabled=self._handoff_enabled,
+            category=category,
         )
 
     async def _escalate_without_handoff(
@@ -392,21 +421,25 @@ class Receptionist(Agent):
         request_type: EscalationRequestTypeNoHandoff,
         summary: str,
         existing_ticket_id: str | None = None,
+        category: TicketCategory = "ambiguous",
     ) -> str:
         """Ask for a person to follow up for the caller. Nobody can join this call right now.
 
-        Call this only after the caller has explicitly chosen a callback or a message.
+        Call this only after the caller has explicitly chosen a callback or a message, or at
+        once with message for an emergency.
 
         Args:
             request_type: callback for a call back later; message to leave a message for staff.
-                Use one only after the caller has explicitly chosen it. When the caller asks
-                for a person, explain that nobody can join this call and offer these two
-                choices; do not call this tool until the caller chooses. Never
-                transfer_simulated: it exists only for synthetic test scenarios and cannot
-                connect a person.
+                Use one only after the caller has explicitly chosen it, or at once with message
+                for an emergency. When the caller asks for a person, explain that nobody can
+                join this call and offer these two choices; do not call this tool until the
+                caller chooses, except for an emergency. Never transfer_simulated: it exists
+                only for synthetic test scenarios and cannot connect a person.
             summary: A brief neutral summary of what the caller needs.
             existing_ticket_id: Only when the caller refers to one of their own existing
                 tickets; leave empty otherwise.
+            category: What the request is about: faq, booking, billing_complaint, ambiguous
+                or sensitive. Use ambiguous when none fits.
         """
         return await tools.escalate(
             self._frappe,
@@ -416,6 +449,7 @@ class Receptionist(Agent):
             existing_ticket_id,
             warm_tickets=self._warm_tickets,
             handoff_enabled=False,
+            category=category,
         )
 
     @function_tool

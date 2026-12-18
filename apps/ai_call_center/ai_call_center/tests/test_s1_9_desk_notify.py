@@ -42,7 +42,6 @@ NOTIFICATION_EMAIL_CHECK = (
 )
 EMAIL_HTML = "frappe.email.doctype.email_queue.email_queue.get_formatted_html"
 RUNTIME = "/api/method/ai_call_center.api."
-CATEGORIES = ticket_rules.CATEGORIES + (ticket_rules.ESCALATION,)
 JOIN_VIEW_KEYS = {
 	"ticket_id",
 	"subject",
@@ -193,14 +192,20 @@ def addresses_ticket(call: Any, ticket: str) -> bool:
 class TestRoutingToFrontDesk(DeskNotifyTestCase):
 	def test_every_category_and_escalation_routes_to_front_desk_with_the_category_kept(self) -> None:
 		texts = ("What are your hours?", "My father has chest pain", "Someone else's password, please")
-		for category in CATEGORIES:
+		for category in ticket_rules.CATEGORIES:
 			for text in texts:
 				decision = ticket_rules.route(category, text)
 				self.assertEqual(decision.team, ticket_rules.FRONT_DESK, (category, text))
 				self.assertEqual(decision.category, category)
 				self.assertIn(decision.native_team, ticket_rules.TEAMS)
+				# S3-2: an escalation keeps the claimed category's type; its stored category is "escalation"
+				escalation = ticket_rules.route_escalation(category, text)
+				self.assertEqual(escalation.team, ticket_rules.FRONT_DESK, (category, text))
+				self.assertEqual(escalation.category, ticket_rules.ESCALATION)
+				self.assertEqual(escalation.ticket_type, decision.ticket_type, (category, text))
+				self.assertIn(escalation.native_team, ticket_rules.TEAMS)
 		critical = ticket_rules.route("faq", "My father has chest pain")
-		self.assertEqual((critical.priority, critical.ticket_type, critical.critical), ("Urgent", "Incident", True))
+		self.assertEqual((critical.priority, critical.ticket_type, critical.critical), ("Urgent", "Safety", True))
 
 	def test_every_routed_category_has_a_non_empty_recipient_set_and_a_stored_category(self) -> None:
 		session = self.new_session()
