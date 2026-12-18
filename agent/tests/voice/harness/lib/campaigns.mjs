@@ -24,11 +24,6 @@ export const AH_CAMPAIGN = Object.freeze({
   stopAndReportUsd: 6.5,    // reservations that would reach this line are refused: stop and report
   hardStopUsd: 7.5,         // absolute ceiling; never reached through a reservation
   usdPerActiveMinute: 0.023,
-  // Text token rates from PRICING-2026-12-18.md (paid tier, per 1M tokens). Used only for the MEASURED per-call bound
-  // (lib/usage.mjs): every input and output token of the canary is charged at these rates, audio tokens included. The doc
-  // quotes no separate audio-token rate, so this is an assumption the owner must confirm (see the pricing doc, item 1).
-  usdPerMillionInputTokens: 0.75,
-  usdPerMillionOutputTokens: 4.5,
   // The counted canary (round 1). Its recorded usage is the only source of the measured per-call bound; every later call
   // is refused until that bound is in the ledger.
   canaryCallId: "AH-01",
@@ -38,6 +33,19 @@ export const AH_CAMPAIGN = Object.freeze({
   // hard-closes the room and browser at the end of the scenario cap, so the margin is left for shutdown only.
   // The reserved interval is therefore at most maxCallSeconds + shutdownMarginSeconds (630 s).
   shutdownMarginSeconds: 30,
+});
+
+// Live-model rates, paid tier, USD per 1M tokens, from docs/receptionist/PRICING-2026-12-18.md (the "Paid Tier, per 1M tokens"
+// table, lines 11-12): input "$0.75 (text)" and "$3.00 or $0.005/min (audio)"; output "$4.50 (text)" and
+// "$12.00 or $0.018/min (audio)". Used only by the MEASURED per-call bound (lib/usage.mjs). The worker's usage line splits
+// tokens by modality (llm_in_audio / llm_in_text, llm_out_audio / llm_out_text); a split the line does not give is costed at
+// the AUDIO rate (the higher one). Reasoning tokens are costed at the audio output rate on top (conservative: the line does
+// not say whether llm_out already includes them).
+export const LIVE_TOKEN_RATES = Object.freeze({
+  inputAudioPerMillion: 3.0,
+  inputTextPerMillion: 0.75,
+  outputAudioPerMillion: 12.0,
+  outputTextPerMillion: 4.5,
 });
 
 export const AH_COST_EPSILON = 1e-9;

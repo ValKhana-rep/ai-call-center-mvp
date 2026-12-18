@@ -1368,17 +1368,47 @@ test("measured bound under US$6.50 is accepted (no false stop)", () => {
 // Usage telemetry for the measured bound (lib/usage.mjs).
 const USAGE = "2026-12-18 05:00:00,000 - INFO receptionist.usage - call usage: provider=gemini-live model=gemini-3.8-live duration_s=60.00 replies=2 llm_in=1000000 llm_in_audio=900000 llm_in_text=100000 llm_out=0 errors=none cost_usd=unavailable";
 
-test("usage line: parses the whole-call token totals and duration; other lines are not usage", () => {
-  assert.deepEqual(parseCallUsageLine(USAGE), { llmIn: 1000000, llmOut: 0, durationS: 60 });
+test("usage line: parses the whole-call totals, the modality split and the duration; other lines are not usage", () => {
+  assert.deepEqual(parseCallUsageLine(USAGE), { llmIn: 1000000, llmOut: 0, durationS: 60, llmInAudio: 900000, llmInText: 100000, llmOutAudio: null, llmOutText: null, llmOutReasoning: null });
   assert.equal(parseCallUsageLine("2026-12-18 INFO receptionist.worker - call usage is not this line"), null);
   assert.equal(parseCallUsageLine(USAGE.replace("llm_out=0", "llm_out=abc")), null, "a malformed field is not a usage line");
 });
 
-test("measured call cost: audio minutes at the audio rate plus every token at the text rates", () => {
-  // 1 minute at US$0.023, 1,000,000 input tokens at US$0.75 per 1M, no output tokens.
-  assert.equal(measuredCallUsd({ llmIn: 1000000, llmOut: 0, durationS: 60 }), 0.773);
-  // The harness's own elapsed time is used when it is longer than the worker's duration.
-  assert.equal(measuredCallUsd({ llmIn: 0, llmOut: 0, durationS: 60 }, 2), 0.046);
+// Rates (PRICING-2026-12-18.md lines 11-12): input US$0.75 text / US$3.00 audio, output US$4.50 text / US$12.00 audio per 1M.
+const tokenLine = (fields) => ({ llmIn: 0, llmOut: 0, durationS: 0, llmInAudio: null, llmInText: null, llmOutAudio: null, llmOutText: null, llmOutReasoning: null, ...fields });
+
+test("measured cost, text-only usage: text tokens at the text rates", () => {
+  // 1M text in at US$0.75 plus 1M text out at US$4.50.
+  assert.equal(measuredCallUsd(tokenLine({ llmIn: 1e6, llmInAudio: 0, llmInText: 1e6, llmOut: 1e6, llmOutAudio: 0, llmOutText: 1e6 })), 5.25);
+});
+
+test("measured cost, audio-only usage: audio tokens at the audio rates", () => {
+  // 1M audio in at US$3.00 plus 1M audio out at US$12.00.
+  assert.equal(measuredCallUsd(tokenLine({ llmIn: 1e6, llmInAudio: 1e6, llmInText: 0, llmOut: 1e6, llmOutAudio: 1e6, llmOutText: 0 })), 15);
+});
+
+test("measured cost, mixed usage: each modality at its own rate, the unaccounted remainder at the audio rate", () => {
+  // In: 500k audio (1.50) + 500k text (0.375). Out: 1M text (4.50) plus 200k unaccounted at the audio rate (2.40).
+  assert.equal(measuredCallUsd(tokenLine({ llmIn: 1e6, llmInAudio: 5e5, llmInText: 5e5, llmOut: 1.2e6, llmOutAudio: 0, llmOutText: 1e6 })), 8.775);
+});
+
+test("measured cost, unsplit usage: every input and output token at the audio rates (conservative)", () => {
+  // The line carries no modality split: 1M in at US$3.00 and 1M out at US$12.00.
+  assert.equal(measuredCallUsd(tokenLine({ llmIn: 1e6, llmOut: 1e6 })), 15);
+});
+
+test("measured cost: reasoning tokens are added at the audio output rate", () => {
+  // 1M output tokens unaccounted by the split (US\$12 at the audio rate) plus 1M reasoning tokens (US\$12).
+  assert.equal(measuredCallUsd(tokenLine({ llmIn: 0, llmOut: 1e6, llmOutAudio: 0, llmOutText: 0, llmOutReasoning: 1e6 })), 24);
+});
+
+test("measured cost: the larger of the token cost and the audio-minute cost is taken, never their sum", () => {
+  // Tokens are tiny (US$0.00075); 10 minutes at US$0.023 a minute (US$0.23) is the larger.
+  assert.equal(measuredCallUsd(tokenLine({ llmIn: 1000, llmOut: 0, llmInAudio: 0, llmInText: 1000, durationS: 600 })), 0.23);
+  // Tokens dominate: 1M audio input (US$3.00) against a 1-minute minute cost (US$0.023).
+  assert.equal(measuredCallUsd(tokenLine({ llmIn: 1e6, llmInAudio: 1e6, llmInText: 0, durationS: 60 })), 3);
+  // The harness elapsed time counts when it is longer than the worker duration.
+  assert.equal(measuredCallUsd(tokenLine({ durationS: 60 }), 2), 0.046);
 });
 
 test("usage watcher: keeps the last usage line across chunks and never stops a run", () => {
@@ -1388,4 +1418,10 @@ test("usage watcher: keeps the last usage line across chunks and never stops a r
   assert.equal(w.feed(USAGE.slice(40) + "\n"), null);
   assert.equal(w.usage.llmIn, 1000000);
   assert.equal(w.stopped, null);
+});
+
+// The canary id is the real AH scenario id format (S2-8 spec: AH-01..AH-08 equal the expected-records scenario id).
+test("canary id matches the AH scenario id format (S2-8: AH-01..AH-08)", () => {
+  assert.match(AH_CAMPAIGN.canaryCallId, /^AH-0[1-8]$/);
+  assert.equal(AH_CAMPAIGN.canaryCallId, "AH-01");
 });
