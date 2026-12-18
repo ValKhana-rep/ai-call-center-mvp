@@ -1,4 +1,5 @@
-"""KB-TKT site setup: ``HD Ticket`` AI custom fields and the routing teams (docs/12 §3 "KB-TKT tickets").
+"""KB-TKT site setup: ``HD Ticket`` AI custom fields, the routing teams and the callback assignment rule
+(docs/12 §3 "KB-TKT tickets"; receptionist S1-9, Council C1 and C4).
 
 Idempotent; runs on ``after_install`` and ``after_migrate`` after :func:`ai_call_center.seeding.seed`.
 Custom fields use Frappe's own ``create_custom_fields`` (the pattern Helpdesk 16.1.0 uses for its
@@ -6,6 +7,10 @@ fields, ``helpdesk/setup/install.py:19``), so no fork and no ``fixtures`` hook. 
 the way Helpdesk creates its own default teams (``helpdesk/setup/install.py:168-174``): ``HD Team``
 with no members (``ignore_mandatory``), so the team's native Assignment Rule has no users and never
 auto-assigns. An existing team is never modified (staff may add members natively).
+
+Callback ownership (Council C4): one native HD Ticket Assignment Rule, :data:`CALLBACK_RULE`, on Front Desk.
+It round-robins every open Front Desk ticket flagged ``ai_callback`` to a Front Desk member and creates the
+ToDo (native ``assign_to``). It is created once and never deleted; its users follow the Front Desk members.
 """
 
 from __future__ import annotations
@@ -13,10 +18,29 @@ from __future__ import annotations
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
-from ai_call_center.ticket_rules import TEAMS
+from ai_call_center.ticket_rules import FRONT_DESK, TEAMS
 
 # Set only by the ai_call_center ticket tools (ticket_guard refuses every other change, every user).
-AI_TICKET_FIELDS = ("ai_operation", "ai_session", "ai_last_operation", "ai_handoff_status", "ai_handoff_type")
+AI_TICKET_FIELDS = (
+	"ai_operation",
+	"ai_session",
+	"ai_last_operation",
+	"ai_handoff_status",
+	"ai_handoff_type",
+	"ai_category",  # the claimed category (or escalation) the ticket was routed for (Council C1)
+	"ai_critical",  # the CRITICAL_TERMS safety flag
+	"ai_callback",  # callback flag: owned by the native Front Desk callback rule (Council C4, A-5)
+	"acc_call_live",  # a live escalation of an open call targets this ticket (notifications.md §6)
+	"acc_call_live_since",
+	"acc_call_live_key",  # <call_key>:<n> of the live escalation (notifications.md §6)
+	"acc_handoff_key",  # <call_key>:<n> of the escalation that owns the handoff (desk-methods.md §4)
+)
+CALLBACK_RULE = "Front Desk - Callbacks"  # native Assignment Rule name; created once, never deleted
+ASSIGNMENT_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+CALLBACK_CONDITION = f"status_category == 'Open' and agent_group == '{FRONT_DESK}' and ai_callback == 1"
+CALLBACK_UNASSIGN = f"agent_group != '{FRONT_DESK}'"
+# The defined staff queue (A-5): AI callbacks and messages are open Front Desk tickets, listed by these filters.
+STAFF_QUEUE_FILTERS = {"agent_group": FRONT_DESK, "status_category": "Open"}
 
 
 def custom_fields() -> dict[str, list[dict]]:
@@ -51,6 +75,67 @@ def custom_fields() -> dict[str, list[dict]]:
 				"insert_after": "ai_handoff_status",
 				"description": "request_type of the latest ticket.escalate (live-transfer scope of handoff grants)",
 			},
+			{
+				**common,
+				"fieldname": "ai_category",
+				"label": "AI Category",
+				"insert_after": "ai_handoff_type",
+				"description": "Category the AI claimed for this ticket (faq, booking, billing_complaint, ambiguous, "
+				"sensitive, escalation); stored for routing reports, the team is always Front Desk",
+			},
+			{
+				"fieldtype": "Check",
+				"read_only": 1,
+				"no_copy": 1,
+				"fieldname": "ai_critical",
+				"label": "AI Critical Flag",
+				"insert_after": "ai_category",
+				"description": "Safety terms matched in the caller's words (critical priority and type)",
+			},
+			{
+				"fieldtype": "Check",
+				"read_only": 1,
+				"no_copy": 1,
+				"fieldname": "ai_callback",
+				"label": "AI Callback",
+				"insert_after": "ai_critical",
+				"description": "Callback owed to the caller: assigned round-robin on Front Desk",
+			},
+			{
+				"fieldtype": "Check",
+				"read_only": 1,
+				"no_copy": 1,
+				"fieldname": "acc_call_live",
+				"label": "Customer On The Line",
+				"insert_after": "ai_callback",
+				"description": "A live escalation of an open AI call targets this ticket",
+			},
+			{
+				"fieldtype": "Datetime",
+				"read_only": 1,
+				"no_copy": 1,
+				"fieldname": "acc_call_live_since",
+				"label": "Customer On The Line Since",
+				"insert_after": "acc_call_live",
+			},
+			{
+				"fieldtype": "Data",
+				"read_only": 1,
+				"no_copy": 1,
+				"fieldname": "acc_call_live_key",
+				"label": "Live Escalation Key",
+				"insert_after": "acc_call_live_since",
+				"description": "<call_key>:<n> of the live escalation (empty when not live)",
+			},
+			{
+				"fieldtype": "Data",
+				"read_only": 1,
+				"no_copy": 1,
+				"fieldname": "acc_handoff_key",
+				"label": "Handoff Escalation Key",
+				"insert_after": "acc_call_live_key",
+				"description": "<call_key>:<n> of the escalation that owns the handoff",
+			},
 		]
 	}
 
@@ -64,8 +149,45 @@ def ensure_teams() -> None:
 		doc.insert(ignore_permissions=True, ignore_mandatory=True)
 
 
+def _front_desk_members() -> list[str]:
+	return sorted(
+		{str(user) for user in frappe.get_all("HD Team Member", filters={"parent": FRONT_DESK}, pluck="user") if user}
+	)
+
+
+def ensure_callback_rule() -> None:
+	"""Create the native round-robin callback rule on Front Desk once (C4). Later runs only keep its users
+	equal to the current Front Desk members; the rule itself is never deleted or re-created."""
+	members = _front_desk_members()
+	if frappe.db.exists("Assignment Rule", CALLBACK_RULE):
+		rule = frappe.get_doc("Assignment Rule", CALLBACK_RULE)
+		if sorted(row.user for row in rule.users) != members:
+			rule.users = []
+			for user in members:
+				rule.append("users", {"user": user})
+			if rule.last_user not in members:
+				rule.last_user = None  # the round-robin pointer may name a removed or deleted user (link check)
+			rule.save(ignore_permissions=True)
+		return
+	rule = frappe.new_doc("Assignment Rule")
+	rule.name = CALLBACK_RULE  # autoname Prompt keeps a preset name (as Helpdesk HD Team does)
+	rule.document_type = "HD Ticket"
+	rule.description = "Front Desk callbacks: round robin to a Front Desk member, with a ToDo"
+	rule.rule = "Round Robin"
+	rule.priority = 2  # above the team's own Support Rotation rule (priority 1)
+	rule.assign_condition = CALLBACK_CONDITION
+	rule.unassign_condition = CALLBACK_UNASSIGN
+	rule.disabled = 0
+	for day in ASSIGNMENT_DAYS:
+		rule.append("assignment_days", {"day": day})
+	for user in members:
+		rule.append("users", {"user": user})
+	rule.insert(ignore_permissions=True, ignore_mandatory=True)
+
+
 def setup() -> None:
 	"""after_install / after_migrate."""
 	create_custom_fields(custom_fields(), ignore_validate=True)
 	ensure_teams()
+	ensure_callback_rule()
 	frappe.db.commit()

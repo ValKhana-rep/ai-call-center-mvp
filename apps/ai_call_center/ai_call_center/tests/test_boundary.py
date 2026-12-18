@@ -30,8 +30,9 @@ from ai_call_center.api import (  # operations: registers get_operation
 	ticket,
 )
 from ai_call_center.api import booking as booking_api  # registers the BOOK-03 methods
-from ai_call_center.api import call_panel as call_panel_api  # registers the W8c method
 from ai_call_center.api import calls as calls_api  # registers the CALL-01 method
+from ai_call_center.api import call_notify as call_notify_api  # registers the S1-9 notification methods
+from ai_call_center.api import call_panel as call_panel_api  # registers the W8c and S1-9 methods
 from ai_call_center.api import customer as customer_api  # registers the SEC-02f methods
 from ai_call_center.api import handoff as handoff_api  # registers the HANDOFF-01 methods
 from ai_call_center.api import management as management_api  # registers the NOD-02c methods
@@ -738,6 +739,28 @@ class TestRouteAliases(BoundaryTestCase):
 					"events": (),
 				},
 				"ai_call_center.api.call_panel.issue_capability": {"keyed": False, "kind": None, "events": ()},  # W8c
+				"ai_call_center.api.call_panel.join_view": {"keyed": False, "kind": None, "events": ()},
+				"ai_call_center.api.call_panel.join_config": {"keyed": False, "kind": None, "events": ()},
+				"ai_call_center.api.call_notify.renotify": {
+					"keyed": True,
+					"kind": "call_notify.renotify",
+					"events": (),
+				},
+				"ai_call_center.api.call_notify.mark_unanswered": {
+					"keyed": True,
+					"kind": "call_notify.unanswered",
+					"events": (),
+				},
+				"ai_call_center.api.calls.set_call_live": {
+					"keyed": True,
+					"kind": "calls.set_call_live",
+					"events": (),
+				},
+				"ai_call_center.api.handoff.reset_after_recovery": {
+					"keyed": True,
+					"kind": "handoff.reset",
+					"events": (),
+				},
 			},
 		)
 		self.assertIn(session_api.start_session, boundary.REGISTRY)  # SEC-02b module registered

@@ -53,6 +53,7 @@ DASHBOARD = "AI Operations"
 # `creation`/`modified`/`name`); every other row-level field is permlevel 1 (System Manager only).
 HIDDEN_OPERATION_FIELDS = {
 	"principal_id",
+	"request_type",  # S1-9: escalation request metadata, not read by any MIS report
 	"session_id",
 	"idempotency_key",
 	"identity_key",

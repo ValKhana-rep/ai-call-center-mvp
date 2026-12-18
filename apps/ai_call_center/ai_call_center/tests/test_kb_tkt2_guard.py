@@ -102,7 +102,8 @@ class TestSetup(GuardTestCase):
 		for fieldname in ticket_setup.AI_TICKET_FIELDS:
 			field = meta.get_field(fieldname)
 			self.assertIsNotNone(field, fieldname)
-			self.assertEqual((field.fieldtype, field.read_only, field.no_copy), ("Data", 1, 1))
+			# S1-9 adds Check and Datetime protected fields as well: protected means read-only and never copied.
+			self.assertEqual((field.read_only, field.no_copy), (1, 1))
 		for team in ticket_rules.TEAMS:
 			self.assertTrue(frappe.db.exists("HD Team", team), team)
 		# BOOK-03 registers its AI-blind guard on ToDo as well, so the hook lists hold more than the ticket

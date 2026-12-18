@@ -231,6 +231,10 @@
       "tests": 33,
       "seconds": 40
     },
+    "ai_call_center.tests.test_s1_9_desk_notify": {
+      "tests": 53,
+      "seconds": 60
+    },
     "ai_call_center.tests.test_s3_4_role_matrix": {
       "tests": 12,
       "seconds": 120
