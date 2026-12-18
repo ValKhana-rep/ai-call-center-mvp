@@ -319,12 +319,21 @@
       if (startedAt !== null && frozenMs === null) frozenMs = now() - startedAt;
     }
 
-    function applyMetadata(raw) {
+    // Accepts a metadata document by the epoch rule and emits 'metadata' with the parsed document. Returns null when
+    // the document is not applied (no usable document, or an epoch that is not greater).
+    function acceptMetadata(raw) {
       const parsed = parseRoomMetadata(raw);
-      if (parsed === null) return; // no usable document: keep the last known hold state
+      if (parsed === null) return null; // no usable document: keep the last known state
       // The contract applies only a greater epoch; an equal one is a duplicate (connect plus event).
-      if (lastEpoch !== null && parsed.epoch <= lastEpoch) return;
+      if (lastEpoch !== null && parsed.epoch <= lastEpoch) return null;
       lastEpoch = parsed.epoch;
+      emitter.emit("metadata", JSON.parse(raw));
+      return parsed;
+    }
+
+    function applyMetadata(raw) {
+      const parsed = acceptMetadata(raw);
+      if (parsed === null) return;
       if (parsed.hold !== holdKind) {
         holdKind = parsed.hold;
         emitter.emit("hold", { hold: holdKind !== null, holdKind, epoch: lastEpoch });
@@ -506,6 +515,8 @@
     // Disconnected (remote drop, hang up, or failed join): one place that frees everything.
     function finish(r, reason) {
       if (room !== r) return;
+      // Capture the last metadata (end.reason included) while the room still exists: the ended render reads it.
+      acceptMetadata(r.metadata);
       attemptSeq += 1;
       removeAllRemoteElements();
       room = null;

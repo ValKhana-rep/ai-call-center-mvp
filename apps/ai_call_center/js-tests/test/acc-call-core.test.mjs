@@ -736,6 +736,36 @@ test("stale and duplicate epochs and unusable metadata are ignored", async () =>
   assert.equal(ctx.call.epoch, 5);
 });
 
+test("a metadata event carries each accepted document once: stale, duplicate and unusable ones emit nothing", async () => {
+  const ctx = setup();
+  const docs = [];
+  ctx.call.on("metadata", (doc) => docs.push(doc));
+  await joinCall(ctx);
+  setMetadata(ctx, '{"v":1,"epoch":5,"hold":"staff"}');
+  setMetadata(ctx, '{"v":1,"epoch":4,"hold":null}'); // stale
+  setMetadata(ctx, '{"v":1,"epoch":5,"hold":null}'); // duplicate
+  setMetadata(ctx, "garbage");
+  setMetadata(ctx, '{"v":1,"epoch":6,"hold":null}');
+  assert.deepEqual(docs, [
+    { v: 1, epoch: 5, hold: "staff" },
+    { v: 1, epoch: 6, hold: null },
+  ]);
+});
+
+test("finish keeps the last metadata: a newer document that arrived without an event is captured on hang up", async () => {
+  const ctx = setup();
+  const docs = [];
+  ctx.call.on("metadata", (doc) => docs.push(doc));
+  await joinCall(ctx);
+  setMetadata(ctx, '{"v":1,"epoch":3,"hold":null}');
+  // The room changes its metadata with no RoomMetadataChanged event before the call ends.
+  ctx.room().metadata = '{"v":1,"epoch":4,"hold":null,"end":{"reason":"agent_done"}}';
+  await ctx.call.hangUp();
+  assert.equal(docs.length, 2);
+  assert.equal(docs.at(-1).epoch, 4);
+  assert.equal(docs.at(-1).end.reason, "agent_done");
+});
+
 test("participant attributes never change hold, even when they say hold", async () => {
   const ctx = setup();
   await joinCall(ctx, "listening");

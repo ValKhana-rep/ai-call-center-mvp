@@ -31,6 +31,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Call-relative clock.** Events carry `T+mm:ss.mmm` and `t_rel_ms` from one `performance.now()` anchor at run start; the site clock stays as `epoch_ms`.
 - **Hub portability.** `ACC_CHROME_PATH` (unset uses Playwright's managed Chromium); a POSIX 700/600 permission step replaces the Windows `icacls` call (a logged no-op on Windows); optional container-log reader (`ACC_WORKER_CONTAINER`) that appends `docker logs` output to a per-run file; `ACC_ALLOWED_ORIGINS` for the network allow-list.
 - **Caller voice.** `wavs/gen_wavs.mjs` renders the three fixed anchor lines with `fish-audio/s3-pro:free` only, writes the existing manifest schema with SHA-256 pins, and refuses any other model, any paid fallback, and the Gemini TTS fallback (a refusal stub). `fish-audio/transcribe-2-pro:free` is the only caller STT model. Tests use a mocked fetch only.
+## Unreleased: feat(call): port the website S2-4 metadata change into the shared call core (S2-1 knock-on)
+
+- **Metadata event.** `acceptMetadata()` emits a `metadata` event with the parsed document on every accepted (higher-epoch) room metadata update. Stale, duplicate and unusable documents emit nothing.
+- **Last metadata kept.** `finish()` captures the last metadata (for example `end.reason`) while the room still exists, before it is cleared.
+- **Same bytes as the website.** `acc-call-core.js` is byte-identical to the website's vendored copy (SHA-256 `568f0ef8c1a3e463fb813c02406edbdbfaab7f21c21e40a35dfccfa5b6dc4006`), so both pins match.
+- **Tests.** Two new Node tests cover the `metadata` event (each accepted document once) and the last-metadata capture on hang up.
+
 ## Unreleased: feat(call): shared ACC call core (S2-1, W4)
 
 - **Added.** `apps/ai_call_center/ai_call_center/public/js/call/acc-call-core.js` (IIFE, `window.AccCall`) and `acc-call-core.mjs` (ESM entry). The core renders no DOM. It holds the Frappe CSRF call, the worker room-token request, one LiveKit room per join with `startAudio` called before the token is awaited, mute, hang up, a drift-free mm:ss timer, 30 fps level meters (`createAudioAnalyser`), a state mapping (connecting, connected, AI speaking or listening, on-hold, reconnecting, ended), agent RPC with the single-agent guard, and teardown.
