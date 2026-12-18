@@ -131,6 +131,21 @@ class Reservation:
     claim_deadline: float
 
 
+@dataclass(frozen=True)
+class CallView:
+    """What the call binder reads from a reservation (S1-4b). The repr names the state and the cap
+    only: never the identity or the room."""
+
+    room: str
+    identity: str
+    reserved_minutes: int
+    created_at: float
+    state: str
+
+    def __repr__(self) -> str:  # never the identity or the room
+        return f"CallView(state={self.state}, minutes={self.reserved_minutes})"
+
+
 def secret_hash(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
@@ -432,6 +447,25 @@ class Ledger:
                 "SELECT reserved_minutes FROM reservation WHERE id = ?", (reservation_id,)
             ).fetchone()
         return None if row is None else int(row["reserved_minutes"])
+
+    def call_view(self, reservation_id: str) -> CallView | None:
+        """The reservation's room, guest identity, cap and mint time; ``None`` when unknown. Read
+        only: nothing is written."""
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT room, identity, reserved_minutes, created_at, state FROM reservation"
+                " WHERE id = ?",
+                (reservation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return CallView(
+            room=str(row["room"]),
+            identity=str(row["identity"]),
+            reserved_minutes=int(row["reserved_minutes"]),
+            created_at=float(row["created_at"]),
+            state=str(row["state"]),
+        )
 
     # --- reconciliation -----------------------------------------------------------------------
 
