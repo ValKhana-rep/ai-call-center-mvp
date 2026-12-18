@@ -217,7 +217,12 @@ async def test_model_cannot_set_reserved_ticket_fields_or_runtime_headers(
     assert sorted(json.dumps(r.params, sort_keys=True) for r in site.requests) == sorted(
         [
             json.dumps({"category": "faq", "issue": "i", "summary": "s"}, sort_keys=True),
-            json.dumps({"request_type": "callback", "summary": "s"}, sort_keys=True),
+            # escalate always sends its category; the model's default "ambiguous" is the value
+            # sent when the model supplies none (the reserved fields are still dropped).
+            json.dumps(
+                {"request_type": "callback", "summary": "s", "category": "ambiguous"},
+                sort_keys=True,
+            ),
         ]
     )
     for sent in site.requests:
