@@ -672,7 +672,7 @@ Not registered, so the adapter audits `effect.unhandled` (follow-up S1-4c, needs
 
 Stated limitations of this wiring (L-n):
 
-- **L-1** Settlement charges the full reserved amount: nothing prices the measured aggregate yet. The aggregate is logged once (`usage.aggregate`).
+- **L-1** (closed) Settlement prices the measured aggregate (`MeasuredUsage.from_fields`); an aggregate with a missing or unavailable count settles on the full reservation (fail closed).
 - **L-2** (closed by S1-3a) `admission_kind` is the admission JWT's recorded `kind`, and the call limit is the lowest of its `max_call_s`, its reserved minutes and the global cap.
 - **L-3** `ticket.escalate` does not return `live_recipients` on this base; an unknown count is recorded as 1, matching the machine's guard.
 - **L-4** No transition row covers a model-session failure after `call.connected`: the job shuts down, as on main. Council question.

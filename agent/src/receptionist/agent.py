@@ -47,6 +47,7 @@ from receptionist.call_events import RECORD_METHOD, CallEventRecorder
 from receptionist.call_state import CallStateSettings, Event, Transition
 from receptionist.call_wiring import (
     CallShutdown,
+    ConnectedOnce,
     CurrentSession,
     LateRef,
     LifecycleEvents,
@@ -999,9 +1000,14 @@ async def receptionist_session(ctx: JobContext) -> None:
         audit=_audit_line,
     )
 
+    connected_once = ConnectedOnce(
+        binder=call_binder, reservation_id=binding.reservation_id, tasks=tasks
+    )
+
     def observe_transition(event: Event, result: Transition) -> None:
         transcript.observe(event, result)
         lifecycle.observe(event, result)
+        connected_once.observe(result)
         if handoff is not None and (
             "ai.recovered" in result.audit or "returned_to_ai" in result.audit
         ):

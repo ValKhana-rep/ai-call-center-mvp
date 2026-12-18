@@ -558,6 +558,29 @@ def _as_handler(fn: Callable[[], Awaitable[None]]) -> EffectHandler:
     return handler
 
 
+class ConnectedOnce:
+    """Tells the binder once that the guest's call connected (``call.connected``), as a tracked
+    task: it never blocks the supervisor and a failure is logged by class name only."""
+
+    def __init__(self, *, binder: Any, reservation_id: str, tasks: set[asyncio.Task[Any]]) -> None:
+        self._binder = binder
+        self._reservation_id = reservation_id
+        self._tasks = tasks
+        self._done = False
+
+    def observe(self, result: Transition) -> None:
+        if self._done or "call.connected" not in result.audit:
+            return
+        self._done = True
+        spawn_tracked(self._tasks, self._notify())
+
+    async def _notify(self) -> None:
+        try:
+            await self._binder.connected(self._reservation_id)
+        except Exception as exc:
+            logger.warning("call connection not recorded (%s)", type(exc).__name__)
+
+
 class CallShutdown:
     """The call's shutdown, registered once with ``add_shutdown_callback``. Idempotent; each step
     runs on its own, and a failure is logged by class name only. ``closing`` is read by the

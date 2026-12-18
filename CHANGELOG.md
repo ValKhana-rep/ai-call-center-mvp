@@ -12,6 +12,7 @@
 - Usage line: `call usage:` now starts with `room=` and adds the guard totals (`guard_cum_usd`, `guard_events`, `generations`, `max_prompt`).
 - Accepted by the orchestrator: a pre-work failure with no usage evidence still charges R (the reserved worst case). It may be re-run once under the authorised re-run allowance, and the entry records `usage_missing: true`.
 - Not run locally: the Python tests (`agent/tests/test_spend_guard.py`) and ruff/mypy run in CI only. The harness suite (`npm test`) passes: 286 tests.
+- Worker call wiring: settlement now prices the measured usage aggregate (closes limitation L-1; a missing count still settles on the full reservation), and `call.connected` moves the reservation DISPATCHED -> ACTIVE once through the new `CallBinder.connected` (P-67).
 
 # Changelog — v1.3 (2026-11-29)
 
