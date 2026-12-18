@@ -1,0 +1,1136 @@
+"""Tagged round reset for the Azure Haven protocol rounds (S3-6). Non-destructive by default.
+
+A round writes rows tagged with its run id (``acc-ah-protocol-r<N>-<YYYYMMDD>``). This tool puts the
+site back to the baseline for the next round: it neutralises the round's bookings, appointments and
+tickets (so capacity is free again), cancels their open assignments and tags every touched row
+``ah-protocol-superseded``. It deletes nothing in default mode. Rows that carry no exact run tag,
+rows that carry the baseline tag or are named in the baseline, and every RETAINED doctype (AI
+Operation Event and other C-09 evidence, call logs, transcripts in default mode) are never written.
+
+Subcommands (host side; each runs one fixed inner step inside the backend container):
+  plan     --run R --site S --baseline P07.json --out DIR [--hard-delete --backup-marker F]
+           Dry run. Writes pre-reset.json and reset-plan.json. Writes nothing to the site.
+  apply    --run R --site S --baseline P07.json --confirm-plan HASH --operator ROLE --out DIR
+           [--hard-delete --backup-marker F]
+           Recomputes the plan, refuses a hash mismatch, then applies, writes post-reset.json and
+           reset-result.json, and compares with the baseline.
+  tag      --run R --site S --calls FILE --out DIR [--confirm-plan HASH --operator ROLE]
+           The only attribution path: tags the records a call touched (AI Session, AI Operation,
+           Appointment, Event, HD Ticket) with the run tag. Dry run first, then confirm.
+  compare  --baseline P07.json --post post-reset.json --run R
+           Host-only, reads files. Writes nothing.
+
+HARD DELETE NEEDS OWNER OK. ``--hard-delete`` deletes run-tagged rows of HARD_DELETABLE, needs a
+fresh backup marker and is refused for rows that carry the baseline tag, that are in the
+baseline, or that are Contacts or Leads created before the run date. This tool does not grant that approval.
+
+Exit codes: 0 PASS (or a dry run), 1 FAIL or refused, 2 usage.
+
+Residuals (see the README): Frappe's delete_doc rewinds the series counter of the newest HD Ticket
+or Event; default mode keeps created Contacts and Leads, so the next round's CRM de-duplication
+will match them. Output prints counts, names of doctypes and error classes only, never values.
+
+Inside the container this file is piped on stdin (``python -I - inner <op> ...``), so only the
+standard library is imported at top level. acc_docker and acc_config are imported on the host only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Protocol
+
+SNAPSHOT_SCHEMA = "acc-round-reset-snapshot/1"
+PLAN_SCHEMA = "acc-round-reset-plan/1"
+TAG_PLAN_SCHEMA = "acc-round-tag-plan/1"
+RESULT_SCHEMA = "acc-round-reset-result/1"
+PRINCIPAL = "Administrator"
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
+
+# RUN_RE: the protocol run id; T0-2 campaign-admission.claims.schema.json "run".
+RUN_RE = re.compile(r"^acc-ah-protocol-r[1-4]-[0-9]{8}$")
+CALL_KEY_RE = re.compile(r"^acc-call-[0-9a-hjkmnp-tv-z]{26}$")
+SCENARIO_RE = re.compile(r"^AH-0[1-8]$")
+_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,140}$")
+# A site or container name passed to bench or docker: never starts with '-'.
+_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,139}$")
+
+SUPERSEDED_TAG = "ah-protocol-superseded"
+BASELINE_TAG = "azure-haven-synthetic"
+# doctype -> (state field, neutral value). Rows already in the neutral state are skipped.
+NEUTRAL: dict[str, tuple[str, str]] = {
+    "Appointment": ("status", "Closed"),
+    "Event": ("status", "Cancelled"),
+    "HD Ticket": ("status", "Closed"),
+    "CRM Lead": ("status", "Junk"),  # CRM rule pending owner Q7 (S3-10)
+}
+TAG_ONLY = ("Contact", "CRM Deal")  # tagged superseded, never edited
+RETAINED = (
+    "AI Operation Event",
+    "AI Operation",
+    "AI Action Log",
+    "AI Session",
+    "AI Event Delivery",
+    "AI Confirmation",
+    "AI Handoff Grant",
+    "AI Verification Challenge",
+    "TP Call Log",
+    "CRM Call Log",
+    "AI Call Transcript",
+)  # never written in default mode
+HARD_DELETABLE = (
+    "Appointment",
+    "Event",
+    "HD Ticket",
+    "AI Call Transcript",
+    "FCRM Note",
+    "CRM Lead",
+    "Contact",
+)  # delete order, dependants first
+NEVER_DELETE = (
+    "AI Operation Event",
+    "AI Operation",
+    "AI Action Log",
+    "TP Call Log",
+    "CRM Call Log",
+    "Deleted Document",
+    "Version",
+)  # C-09 evidence. Version rows of a transcript are removed by the transcript step only.
+TRANSCRIPT_DOCTYPE = "AI Call Transcript"  # S1-8; may not exist yet: reported as absent
+BACKUP_MAX_AGE_H = 6
+TAG_DOCTYPES = (
+    "AI Session",
+    "AI Operation",
+    "Appointment",
+    "Event",
+    "HD Ticket",
+    "TP Call Log",
+    "CRM Call Log",
+)
+SNAPSHOT_DOCTYPES = tuple(dict.fromkeys((*NEUTRAL, *TAG_ONLY, *RETAINED, *HARD_DELETABLE)))
+ORDER = tuple(dict.fromkeys((*HARD_DELETABLE, *NEUTRAL, *TAG_ONLY)))
+OPS = ("neutralise", "close_assignments", "tag_superseded", "delete")
+USAGE_CODES = frozenset({"run_malformed", "operator", "call_key", "scenario", "calls_malformed"})
+BENCH_SITES_DIR = "/home/frappe/frappe-bench/sites"
+BENCH_PYTHON = "../env/bin/python"
+MAX_ARG_CHARS = 20000
+COMMAND_TIMEOUT = 600.0
+
+
+class RoundResetRefused(ValueError):
+    """A refusal carrying a fixed code (never a value)."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class Backend(Protocol):
+    """Everything the engine reads or writes. The Frappe backend and the test fake implement it."""
+
+    def user(self) -> str: ...
+    def has_table(self, doctype: str) -> bool: ...
+    def rows(self, doctype: str, field: str | None) -> list[tuple[str, str | None, str]]: ...
+    def tag_map(self, doctype: str) -> dict[str, set[str]]: ...
+    def tag_links_for_run(self, run: str) -> list[tuple[str, str]]: ...
+    def exists(self, doctype: str, name: str) -> bool: ...
+    def open_assignments(self, doctype: str, name: str) -> int: ...
+    def sessions_by_ref(self, call_key: str) -> list[str]: ...
+    def operations_for_session(self, session: str) -> list[tuple[str, str, str]]: ...
+    def appointment_event(self, appointment: str) -> str | None: ...
+    def handoff_tickets(self, session: str) -> list[str]: ...
+    def call_logs_for_session(self, session: str) -> list[tuple[str, str]]: ...
+    def add_tag(self, doctype: str, name: str, tag: str) -> None: ...
+    def set_field(self, doctype: str, name: str, field: str, value: str) -> None: ...
+    def close_assignments(self, doctype: str, name: str) -> None: ...
+    def delete(self, doctype: str, name: str, *, permanently: bool) -> None: ...
+    def delete_versions(self, doctype: str, name: str) -> None: ...
+    def deleted_document_count(self, doctype: str, name: str) -> int: ...
+    def savepoint(self, name: str) -> None: ...
+    def rollback(self, name: str) -> None: ...
+    def commit(self) -> None: ...
+
+
+# --- pure helpers -----------------------------------------------------------------------------
+
+
+def validate_run(run: object) -> str:
+    if not isinstance(run, str) or not RUN_RE.fullmatch(run):
+        raise RoundResetRefused("run_malformed")
+    try:
+        datetime.strptime(run[-8:], "%Y%m%d")
+    except ValueError:
+        raise RoundResetRefused("run_malformed") from None
+    return run
+
+
+def run_day(run: str) -> str:
+    """The run date as ISO text, from the run id's YYYYMMDD suffix."""
+    return f"{run[-8:-4]}-{run[-4:-2]}-{run[-2:]}"
+
+
+def utc_text(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def check_marker(marker: object, site: str, now: datetime) -> str | None:
+    """None when the backup marker is fresh and for this site; otherwise a refusal code."""
+    if marker is None:
+        return "marker_missing"
+    if not isinstance(marker, dict):
+        return "marker_format"
+    if marker.get("site") != site:
+        return "marker_site"
+    taken = marker.get("taken_at")
+    if not isinstance(taken, str) or not _UTC_RE.fullmatch(taken):
+        return "marker_format"
+    try:
+        moment = datetime.strptime(taken, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return "marker_format"
+    age = now - moment
+    if age < timedelta(0):
+        return "marker_future"
+    if age > timedelta(hours=BACKUP_MAX_AGE_H):
+        return "marker_stale"
+    return None
+
+
+def validate_calls(calls: object) -> list[dict[str, str]]:
+    if not isinstance(calls, list):
+        raise RoundResetRefused("calls_malformed")
+    out: list[dict[str, str]] = []
+    for call in calls:
+        if not isinstance(call, dict):
+            raise RoundResetRefused("calls_malformed")
+        scenario = call.get("scenario")
+        key = call.get("call_key")
+        if not isinstance(scenario, str) or not SCENARIO_RE.fullmatch(scenario):
+            raise RoundResetRefused("scenario")
+        if not isinstance(key, str) or not CALL_KEY_RE.fullmatch(key):
+            raise RoundResetRefused("call_key")
+        out.append({"scenario": scenario, "call_key": key})
+    return out
+
+
+def plan_hash(run: str, mode: str, actions: Sequence[Mapping[str, str]]) -> str:
+    body = json.dumps(
+        {"run": run, "mode": mode, "actions": list(actions)},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def snapshot_problem(snap: object) -> str | None:
+    if not isinstance(snap, dict) or snap.get("schema") != SNAPSHOT_SCHEMA:
+        return "snapshot_schema"
+    rows = snap.get("rows")
+    if not isinstance(rows, dict):
+        return "snapshot_rows"
+    for items in rows.values():
+        if not isinstance(items, list):
+            return "snapshot_rows"
+        for row in items:
+            if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+                return "snapshot_rows"
+    return None
+
+
+def baseline_pairs(snap: Mapping[str, Any]) -> set[tuple[str, str]]:
+    """Every (doctype, name) in a snapshot. Used so that baseline rows are never touched."""
+    return {(dt, row["name"]) for dt, items in snap["rows"].items() for row in items}
+
+
+def pairs_to_json(pairs: Iterable[tuple[str, str]]) -> str:
+    return json.dumps(sorted([dt, name] for dt, name in pairs))
+
+
+def pairs_from_json(text: str) -> set[tuple[str, str]]:
+    data = json.loads(text)
+    if not isinstance(data, list):
+        raise RoundResetRefused("baseline_malformed")
+    return {(str(item[0]), str(item[1])) for item in data}
+
+
+def reset_doctypes(hard: bool) -> tuple[str, ...]:
+    base = (*NEUTRAL, *TAG_ONLY)
+    if hard:
+        base = (*base, *HARD_DELETABLE)
+    return tuple(dict.fromkeys(base))
+
+
+def take_snapshot(backend: Backend, *, label: str, run: str, taken_at: str) -> dict[str, Any]:
+    """Names, states and tag names only. Never a personal field or a Deleted Document body."""
+    rows: dict[str, list[dict[str, Any]]] = {}
+    counts: dict[str, int] = {}
+    absent: list[str] = []
+    for dt in SNAPSHOT_DOCTYPES:
+        if not backend.has_table(dt):
+            absent.append(dt)
+            continue
+        field = NEUTRAL[dt][0] if dt in NEUTRAL else None
+        tags = backend.tag_map(dt)
+        items = [
+            {"name": name, "state": state, "tags": sorted(tags.get(name, set()))}
+            for name, state, _creation in backend.rows(dt, field)
+        ]
+        items.sort(key=lambda row: row["name"])
+        rows[dt] = items
+        counts[dt] = len(items)
+    return {
+        "schema": SNAPSHOT_SCHEMA,
+        "label": label,
+        "run": run,
+        "taken_at": taken_at,
+        "principal": backend.user(),
+        "rows": rows,
+        "counts": counts,
+        "absent": absent,
+    }
+
+
+def _row_ops(
+    backend: Backend, dt: str, name: str, row: Mapping[str, Any], *, hard: bool, day: str
+) -> tuple[list[str], str | None]:
+    """The operations for one tagged row, or a skip reason."""
+    if hard and dt in HARD_DELETABLE:
+        if dt in ("Contact", "CRM Lead") and str(row["creation"])[:10] < day:
+            return [], "created_before_run"
+        return ["delete"], None
+    ops: list[str] = []
+    if dt in NEUTRAL:
+        if row["state"] != NEUTRAL[dt][1]:
+            ops.append("neutralise")
+        if backend.open_assignments(dt, name) > 0:
+            ops.append("close_assignments")
+    if SUPERSEDED_TAG not in row["tags"]:
+        ops.append("tag_superseded")
+    return ops, None
+
+
+def build_plan(
+    backend: Backend,
+    *,
+    run: str,
+    hard: bool,
+    baseline_set: set[tuple[str, str]],
+    marker: object,
+    site: str,
+    now: datetime,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Dry run: returns (plan, pre-snapshot). Reads only; the write methods are never called."""
+    run = validate_run(run)
+    if hard:
+        problem = check_marker(marker, site, now)
+        if problem is not None:
+            raise RoundResetRefused(problem)
+    taken = utc_text(now)
+    pre = take_snapshot(backend, label="pre-reset", run=run, taken_at=taken)
+    doctypes = reset_doctypes(hard)
+    absent = sorted({dt for dt in doctypes if not backend.has_table(dt)})
+    state: dict[tuple[str, str], dict[str, Any]] = {}
+    tag_cache: dict[str, dict[str, set[str]]] = {}
+    for dt in doctypes:
+        if dt in absent:
+            continue
+        field = NEUTRAL[dt][0] if dt in NEUTRAL else None
+        tag_cache[dt] = backend.tag_map(dt)
+        for name, value, creation in backend.rows(dt, field):
+            state[(dt, name)] = {
+                "state": value,
+                "creation": creation,
+                "tags": tag_cache[dt].get(name, set()),
+            }
+    actions: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    for dt, name in sorted(set(backend.tag_links_for_run(run))):
+        if dt not in doctypes:
+            reason = "retained" if dt in RETAINED else "not_a_reset_doctype"
+            skipped.append({"doctype": dt, "name": name, "reason": reason})
+            continue
+        row = state.get((dt, name))
+        if row is None:
+            skipped.append({"doctype": dt, "name": name, "reason": "row_missing"})
+            continue
+        if run not in row["tags"]:
+            skipped.append({"doctype": dt, "name": name, "reason": "run_tag_missing"})
+            continue
+        if BASELINE_TAG in row["tags"] or (dt, name) in baseline_set:
+            skipped.append({"doctype": dt, "name": name, "reason": "baseline_row"})
+            continue
+        ops, reason = _row_ops(backend, dt, name, row, hard=hard, day=run_day(run))
+        if reason is not None:
+            skipped.append({"doctype": dt, "name": name, "reason": reason})
+            continue
+        actions.extend({"doctype": dt, "name": name, "op": op} for op in ops)
+    rank = {dt: index for index, dt in enumerate(ORDER)}
+    actions.sort(key=lambda a: (rank[a["doctype"]], a["name"], OPS.index(a["op"])))
+    skipped.sort(key=lambda s: (s["reason"], s["doctype"], s["name"]))
+    mode = "hard-delete" if hard else "default"
+    plan = {
+        "schema": PLAN_SCHEMA,
+        "run": run,
+        "mode": mode,
+        "principal": backend.user(),
+        "actions": actions,
+        "skipped": skipped,
+        "absent": absent,
+        "plan_hash": plan_hash(run, mode, actions),
+    }
+    return plan, pre
+
+
+def _execute(backend: Backend, actions: Sequence[Mapping[str, str]]) -> dict[str, Any]:
+    applied: Counter[str] = Counter()
+    gone = 0
+    errors: list[dict[str, str]] = []
+    for index, action in enumerate(actions):
+        dt, name, op = action["doctype"], action["name"], action["op"]
+        savepoint = f"rr_{index}"
+        if op == "delete" and (dt in NEVER_DELETE or dt not in HARD_DELETABLE):
+            errors.append({"doctype": dt, "op": op, "error_class": "delete_refused"})
+            continue
+        backend.savepoint(savepoint)
+        try:
+            if op == "delete":
+                if not backend.exists(dt, name):
+                    gone += 1  # e.g. an Event removed with its Appointment
+                    continue
+                permanent = dt == TRANSCRIPT_DOCTYPE
+                backend.delete(dt, name, permanently=permanent)
+                if permanent:
+                    backend.delete_versions(dt, name)
+                    if backend.deleted_document_count(dt, name) != 0:
+                        raise RoundResetRefused("deleted_document_left")
+            elif op == "neutralise":
+                field, value = NEUTRAL[dt]
+                backend.set_field(dt, name, field, value)
+            elif op == "close_assignments":
+                backend.close_assignments(dt, name)
+            elif op == "tag_superseded":
+                backend.add_tag(dt, name, SUPERSEDED_TAG)
+            else:
+                raise RoundResetRefused("unknown_op")
+            applied[op] += 1
+        except Exception as exc:
+            backend.rollback(savepoint)
+            error_class = exc.code if isinstance(exc, RoundResetRefused) else type(exc).__name__
+            errors.append({"doctype": dt, "op": op, "error_class": error_class})
+    return {
+        "applied": {op: applied.get(op, 0) for op in OPS},
+        "already_gone": gone,
+        "errors": errors,
+    }
+
+
+def apply_reset(
+    backend: Backend,
+    *,
+    run: str,
+    hard: bool,
+    baseline_set: set[tuple[str, str]],
+    marker: object,
+    site: str,
+    now: datetime,
+    confirm_hash: str,
+    operator: str,
+) -> dict[str, Any]:
+    """Confirmed run: recompute the plan, refuse a mismatch, apply, commit, post-snapshot."""
+    run = validate_run(run)
+    if not isinstance(operator, str) or not _NAME_RE.fullmatch(operator):
+        raise RoundResetRefused("operator")
+    if backend.user() != PRINCIPAL:
+        raise RoundResetRefused("principal")
+    plan, _pre = build_plan(
+        backend,
+        run=run,
+        hard=hard,
+        baseline_set=baseline_set,
+        marker=marker,
+        site=site,
+        now=now,
+    )
+    if plan["plan_hash"] != confirm_hash:
+        raise RoundResetRefused("hash_mismatch")
+    executed = _execute(backend, plan["actions"])
+    backend.commit()
+    post = take_snapshot(backend, label="post-reset", run=run, taken_at=utc_text(now))
+    status = "PASS" if not executed["errors"] else "FAIL"
+    result = {
+        "schema": RESULT_SCHEMA,
+        "status": status,
+        "run": run,
+        "mode": plan["mode"],
+        "principal": backend.user(),
+        "operator": operator,
+        "plan_hash": plan["plan_hash"],
+        **executed,
+    }
+    return {"result": result, "post": post}
+
+
+def tag_plan(backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]]) -> dict[str, Any]:
+    """Attribution: which records a call's session touched. Reads only."""
+    run = validate_run(run)
+    found: list[tuple[str, str]] = []
+    skipped: list[dict[str, Any]] = []
+    for index, call in enumerate(calls):
+        sessions = backend.sessions_by_ref(call["call_key"])
+        if len(sessions) != 1:
+            matches = len(sessions)
+            skipped.append({"index": index, "reason": "session_not_unique", "matches": matches})
+            continue
+        session = sessions[0]
+        found.append(("AI Session", session))
+        for op_name, target_dt, target_name in backend.operations_for_session(session):
+            found.append(("AI Operation", op_name))
+            if target_dt == "Appointment":
+                found.append(("Appointment", target_name))
+                event = backend.appointment_event(target_name)
+                if event:
+                    found.append(("Event", event))
+            elif target_dt == "HD Ticket":
+                found.append(("HD Ticket", target_name))
+        found.extend(("HD Ticket", ticket) for ticket in backend.handoff_tickets(session))
+        found.extend(backend.call_logs_for_session(session))  # reporting only
+    actions: list[dict[str, str]] = []
+    tag_cache: dict[str, dict[str, set[str]]] = {}
+    for dt, name in sorted(set(found)):
+        if dt not in TAG_DOCTYPES:
+            skipped.append({"doctype": dt, "name": name, "reason": "not_a_tag_doctype"})
+            continue
+        if not backend.exists(dt, name):
+            skipped.append({"doctype": dt, "name": name, "reason": "row_missing"})
+            continue
+        if dt not in tag_cache:
+            tag_cache[dt] = backend.tag_map(dt)
+        if run in tag_cache[dt].get(name, set()):
+            continue
+        actions.append({"doctype": dt, "name": name, "op": "tag"})
+    return {
+        "schema": TAG_PLAN_SCHEMA,
+        "run": run,
+        "mode": "tag",
+        "actions": actions,
+        "skipped": skipped,
+        "plan_hash": plan_hash(run, "tag", actions),
+    }
+
+
+def tag_apply(
+    backend: Backend,
+    *,
+    run: str,
+    calls: Sequence[Mapping[str, str]],
+    confirm_hash: str,
+    operator: str,
+) -> dict[str, Any]:
+    run = validate_run(run)
+    if not isinstance(operator, str) or not _NAME_RE.fullmatch(operator):
+        raise RoundResetRefused("operator")
+    if backend.user() != PRINCIPAL:
+        raise RoundResetRefused("principal")
+    plan = tag_plan(backend, run=run, calls=calls)
+    if plan["plan_hash"] != confirm_hash:
+        raise RoundResetRefused("hash_mismatch")
+    applied = 0
+    errors: list[dict[str, str]] = []
+    for index, action in enumerate(plan["actions"]):
+        savepoint = f"tag_{index}"
+        backend.savepoint(savepoint)
+        try:
+            backend.add_tag(action["doctype"], action["name"], run)
+            applied += 1
+        except Exception as exc:
+            backend.rollback(savepoint)
+            errors.append({"doctype": action["doctype"], "error_class": type(exc).__name__})
+    backend.commit()
+    return {
+        "schema": RESULT_SCHEMA,
+        "status": "PASS" if not errors else "FAIL",
+        "run": run,
+        "operator": operator,
+        "plan_hash": plan["plan_hash"],
+        "applied": applied,
+        "errors": errors,
+        "skipped": plan["skipped"],
+    }
+
+
+def compare(baseline: Mapping[str, Any], post: Mapping[str, Any], run: str) -> dict[str, Any]:
+    """PASS iff the post-reset state matches the baseline on the rules in the plan (section 8)."""
+    reasons: list[dict[str, Any]] = []
+    for which, snap in (("baseline", baseline), ("post", post)):
+        if snapshot_problem(snap) is not None:
+            return {"status": "FAIL", "reasons": [{"rule": "snapshot_unusable", "which": which}]}
+    base_rows: Mapping[str, list[dict[str, Any]]] = baseline["rows"]
+    post_rows: Mapping[str, list[dict[str, Any]]] = post["rows"]
+    if post.get("run") != run:
+        reasons.append({"rule": "run_mismatch"})
+
+    def open_names(rows: Mapping[str, list[dict[str, Any]]], dt: str) -> set[str]:
+        return {r["name"] for r in rows.get(dt, []) if r.get("state") != "Closed"}
+
+    base_appt = open_names(base_rows, "Appointment")
+    post_appt = open_names(post_rows, "Appointment")
+    if base_appt != post_appt:
+        reasons.append(
+            {"rule": "open_appointments_differ", "baseline": len(base_appt), "post": len(post_appt)}
+        )
+    base_tix = open_names(base_rows, "HD Ticket")
+    post_tix = open_names(post_rows, "HD Ticket")
+    if base_tix != post_tix:
+        reasons.append(
+            {"rule": "open_tickets_differ", "baseline": len(base_tix), "post": len(post_tix)}
+        )
+    untagged = 0
+    for dt in reset_doctypes(hard=False):
+        known = {r["name"] for r in base_rows.get(dt, [])}
+        for row in post_rows.get(dt, []):
+            if row["name"] in known:
+                continue
+            tags = set(row.get("tags", []))
+            if run not in tags or SUPERSEDED_TAG not in tags:
+                untagged += 1
+    if untagged:
+        reasons.append({"rule": "untagged_extra_rows", "count": untagged})
+    for dt in RETAINED:
+        base_names = {r["name"] for r in base_rows.get(dt, [])}
+        post_names = {r["name"] for r in post_rows.get(dt, [])}
+        missing = len(base_names - post_names)
+        if missing:
+            reasons.append({"rule": "retained_rows_missing", "doctype": dt, "count": missing})
+    return {"status": "FAIL" if reasons else "PASS", "reasons": reasons}
+
+
+def summary(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Counts and doctype names only. Never names of records or values."""
+    by_op = Counter(a["op"] for a in plan["actions"])
+    by_reason = Counter(s["reason"] for s in plan["skipped"])
+    return {
+        "run": plan["run"],
+        "mode": plan["mode"],
+        "principal": plan["principal"],
+        "plan_hash": plan["plan_hash"],
+        "actions": dict(sorted(by_op.items())),
+        "skipped": dict(sorted(by_reason.items())),
+        "absent": list(plan["absent"]),
+    }
+
+
+# --- Frappe backend (runs inside the backend container, on the Hub) ---------------------------
+
+
+class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on the Hub only
+    """Reads and writes through Frappe as Administrator. Writes refuse in read-only mode."""
+
+    def __init__(self, site: str, *, read_only: bool) -> None:
+        import frappe
+
+        frappe.init(site=site)
+        frappe.connect()
+        if frappe.local.site != site:
+            frappe.destroy()
+            raise RoundResetRefused("site_mismatch")
+        frappe.flags.mute_emails = True
+        self._f = frappe
+        self._read_only = read_only
+
+    def close(self) -> None:
+        self._f.destroy()
+
+    def _write(self) -> None:
+        if self._read_only:
+            raise RoundResetRefused("read_only")
+
+    def user(self) -> str:
+        return str(self._f.session.user)
+
+    def has_table(self, doctype: str) -> bool:
+        return bool(self._f.db.has_table(doctype))
+
+    def rows(self, doctype: str, field: str | None) -> list[tuple[str, str | None, str]]:
+        cols = ["name", "creation", *([field] if field else [])]
+        items = self._f.get_all(
+            doctype, fields=cols, limit_page_length=0, ignore_permissions=True
+        )
+        return [
+            (r["name"], r.get(field) if field else None, str(r["creation"])) for r in items
+        ]
+
+    def tag_map(self, doctype: str) -> dict[str, set[str]]:
+        out: dict[str, set[str]] = {}
+        links = self._f.get_all(
+            "Tag Link",
+            filters={"document_type": doctype},
+            fields=["document_name", "tag"],
+            limit_page_length=0,
+            ignore_permissions=True,
+        )
+        for link in links:
+            out.setdefault(link["document_name"], set()).add(link["tag"])
+        return out
+
+    def tag_links_for_run(self, run: str) -> list[tuple[str, str]]:
+        links = self._f.get_all(
+            "Tag Link",
+            filters={"tag": run},
+            fields=["document_type", "document_name"],
+            limit_page_length=0,
+            ignore_permissions=True,
+        )
+        return [(link["document_type"], link["document_name"]) for link in links]
+
+    def exists(self, doctype: str, name: str) -> bool:
+        return bool(self._f.db.exists(doctype, name))
+
+    def open_assignments(self, doctype: str, name: str) -> int:
+        return int(
+            self._f.db.count(
+                "ToDo",
+                {"reference_type": doctype, "reference_name": name, "status": "Open"},
+            )
+        )
+
+    def sessions_by_ref(self, call_key: str) -> list[str]:
+        rows = self._f.get_all(
+            "AI Session",
+            filters={"external_session_ref": call_key},
+            fields=["name"],
+            limit_page_length=0,
+            ignore_permissions=True,
+        )
+        return [r["name"] for r in rows]
+
+    def operations_for_session(self, session: str) -> list[tuple[str, str, str]]:
+        rows = self._f.get_all(
+            "AI Operation",
+            filters={"session_id": session},
+            fields=["name", "target_doctype", "target_name"],
+            limit_page_length=0,
+            ignore_permissions=True,
+        )
+        return [(r["name"], r["target_doctype"] or "", r["target_name"] or "") for r in rows]
+
+    def appointment_event(self, appointment: str) -> str | None:
+        value = self._f.db.get_value("Appointment", appointment, "calendar_event")
+        return str(value) if value else None
+
+    def handoff_tickets(self, session: str) -> list[str]:
+        rows = self._f.get_all(
+            "AI Handoff Grant",
+            filters={"session_id": session},
+            fields=["ticket"],
+            limit_page_length=0,
+            ignore_permissions=True,
+        )
+        return [r["ticket"] for r in rows if r["ticket"]]
+
+    def call_logs_for_session(self, session: str) -> list[tuple[str, str]]:
+        name = f"AI-CALL-{session}"
+        return [("TP Call Log", name)] if self._f.db.exists("TP Call Log", name) else []
+
+    def add_tag(self, doctype: str, name: str, tag: str) -> None:
+        self._write()
+        from frappe.desk.doctype.tag.tag import add_tag
+
+        add_tag(tag, doctype, name)
+
+    def set_field(self, doctype: str, name: str, field: str, value: str) -> None:
+        self._write()
+        doc = self._f.get_doc(doctype, name)
+        setattr(doc, field, value)
+        doc.save(ignore_permissions=True)
+
+    def close_assignments(self, doctype: str, name: str) -> None:
+        self._write()
+        from frappe.desk.form.assign_to import close_all_assignments
+
+        close_all_assignments(doctype, name, ignore_permissions=True)
+
+    def delete(self, doctype: str, name: str, *, permanently: bool) -> None:
+        self._write()
+        self._f.delete_doc(
+            doctype,
+            name,
+            force=True,
+            ignore_permissions=True,
+            delete_permanently=permanently,
+        )
+
+    def delete_versions(self, doctype: str, name: str) -> None:
+        self._write()
+        self._f.db.delete("Version", {"ref_doctype": doctype, "docname": name})
+
+    def deleted_document_count(self, doctype: str, name: str) -> int:
+        return int(
+            self._f.db.count(
+                "Deleted Document", {"deleted_doctype": doctype, "deleted_name": name}
+            )
+        )
+
+    def savepoint(self, name: str) -> None:
+        self._write()
+        self._f.db.savepoint(name)
+
+    def rollback(self, name: str) -> None:
+        self._f.db.rollback(save_point=name)
+
+    def commit(self) -> None:
+        self._write()
+        self._f.db.commit()
+
+
+# --- host side: transport, files and the command line -----------------------------------------
+
+
+def load_snapshot(path: str) -> dict[str, Any]:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise RoundResetRefused("snapshot_unreadable") from None
+    if snapshot_problem(data) is not None:
+        raise RoundResetRefused("snapshot_unusable")
+    return data
+
+
+def _settings(site: str) -> Any:  # pragma: no cover - reads the host environment
+    import os
+
+    import acc_config
+
+    if not _TARGET_RE.fullmatch(site):
+        raise RoundResetRefused("site_name")
+    env_path = os.environ.get("ACC_ENV_FILE")
+    env_text = Path(env_path).read_text(encoding="utf-8") if env_path else None
+    settings = acc_config.load_settings(dict(os.environ), env_file_text=env_text, roles=())
+    if settings.site != site:
+        raise RoundResetRefused("site_mismatch")
+    return settings
+
+
+def _read_marker(path: str | None, site: str, now: datetime) -> dict[str, Any] | None:
+    if not path:
+        return None
+    marker_path = Path(path)
+    if not marker_path.is_file():
+        raise RoundResetRefused("marker_missing")
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise RoundResetRefused("marker_format") from None
+    problem = check_marker(marker, site, now)
+    if problem is not None:
+        raise RoundResetRefused(problem)
+    return marker
+
+
+def _inner_call(  # pragma: no cover - needs docker and the Hub
+    site: str,
+    op: str,
+    *,
+    run: str,
+    hard: bool = False,
+    marker: Mapping[str, Any] | None = None,
+    pairs: set[tuple[str, str]] | None = None,
+    calls: Sequence[Mapping[str, str]] | None = None,
+    confirm: str = "",
+    operator: str = "",
+) -> dict[str, Any]:
+    import acc_docker
+
+    settings = _settings(site)
+    container_id, _site = acc_docker.require_demo_site(acc_docker.default_runner, settings)
+    argv = [
+        "docker",
+        "exec",
+        "-i",
+        "-w",
+        BENCH_SITES_DIR,
+        "--",
+        container_id,
+        BENCH_PYTHON,
+        "-I",
+        "-",
+        "inner",
+        op,
+        "--site",
+        site,
+        "--run",
+        run,
+        "--baseline-pairs-json",
+        pairs_to_json(pairs or set()),
+        "--calls-json",
+        json.dumps(list(calls or [])),
+    ]
+    if hard:
+        argv += ["--hard-delete", "--marker-json", json.dumps(dict(marker or {}))]
+    if confirm:
+        argv += ["--confirm-plan", confirm, "--operator", operator]
+    if len(" ".join(argv)) > MAX_ARG_CHARS:
+        raise RoundResetRefused("transport_too_large")
+    script = Path(__file__).read_bytes()
+    proc = subprocess.run(  # noqa: S603 - fixed argv list, no shell; the script goes on stdin
+        argv, input=script, capture_output=True, timeout=COMMAND_TIMEOUT, check=False
+    )
+    lines = proc.stdout.decode("utf-8", "replace").strip().splitlines()
+    try:
+        payload = json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        payload = {}
+    if proc.returncode != 0 or not payload.get("ok"):
+        raise RoundResetRefused(str(payload.get("code") or "backend_error"))
+    return dict(payload["result"])
+
+
+def _out_dir(path: str) -> Path:
+    out = Path(path)
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _write_json(path: Path, data: object) -> None:
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _load_json_file(path: str) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise RoundResetRefused("calls_unreadable") from None
+
+
+def cmd_plan(args: argparse.Namespace) -> int:  # pragma: no cover - host transport
+    now = datetime.now(UTC)
+    baseline = load_snapshot(args.baseline)
+    marker = _read_marker(args.backup_marker, args.site, now) if args.hard_delete else None
+    res = _inner_call(
+        args.site,
+        "plan",
+        run=args.run,
+        hard=args.hard_delete,
+        marker=marker,
+        pairs=baseline_pairs(baseline),
+    )
+    out = _out_dir(args.out)
+    _write_json(out / "pre-reset.json", res["pre"])
+    _write_json(out / "reset-plan.json", res["plan"])
+    print(json.dumps({"status": "PLAN", **summary(res["plan"])}, sort_keys=True))
+    return EXIT_PASS
+
+
+def cmd_apply(args: argparse.Namespace) -> int:  # pragma: no cover - host transport
+    now = datetime.now(UTC)
+    baseline = load_snapshot(args.baseline)
+    marker = _read_marker(args.backup_marker, args.site, now) if args.hard_delete else None
+    res = _inner_call(
+        args.site,
+        "apply",
+        run=args.run,
+        hard=args.hard_delete,
+        marker=marker,
+        pairs=baseline_pairs(baseline),
+        confirm=args.confirm_plan,
+        operator=args.operator,
+    )
+    comparison = compare(baseline, res["post"], args.run)
+    result = res["result"]
+    status = "PASS" if result["status"] == "PASS" and comparison["status"] == "PASS" else "FAIL"
+    out = _out_dir(args.out)
+    _write_json(out / "post-reset.json", res["post"])
+    report = {"status": status, "result": result, "compare": comparison}
+    _write_json(out / "reset-result.json", report)
+    print(
+        json.dumps(
+            {
+                "status": status,
+                "run": args.run,
+                "applied": result["applied"],
+                "already_gone": result["already_gone"],
+                "error_classes": sorted({e["error_class"] for e in result["errors"]}),
+                "compare": comparison["status"],
+                "compare_rules": sorted({r["rule"] for r in comparison["reasons"]}),
+            },
+            sort_keys=True,
+        )
+    )
+    return EXIT_PASS if status == "PASS" else EXIT_FAIL
+
+
+def cmd_tag(args: argparse.Namespace) -> int:  # pragma: no cover - host transport
+    data = _load_json_file(args.calls)
+    if not isinstance(data, dict) or data.get("run") != args.run:
+        raise RoundResetRefused("run_mismatch")
+    calls = validate_calls(data.get("calls"))
+    out = _out_dir(args.out)
+    if not args.confirm_plan:
+        res = _inner_call(args.site, "tag-plan", run=args.run, calls=calls)
+        _write_json(out / "tag-plan.json", res["plan"])
+        print(json.dumps({"status": "TAG-PLAN", "actions": len(res["plan"]["actions"])}))
+        return EXIT_PASS
+    res = _inner_call(
+        args.site,
+        "tag-apply",
+        run=args.run,
+        calls=calls,
+        confirm=args.confirm_plan,
+        operator=args.operator,
+    )
+    _write_json(out / "tag-result.json", res["result"])
+    print(json.dumps({"status": res["result"]["status"], "applied": res["result"]["applied"]}))
+    return EXIT_PASS if res["result"]["status"] == "PASS" else EXIT_FAIL
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    baseline = load_snapshot(args.baseline)
+    post = load_snapshot(args.post)
+    result = compare(baseline, post, validate_run(args.run))
+    print(json.dumps(result, sort_keys=True))
+    return EXIT_PASS if result["status"] == "PASS" else EXIT_FAIL
+
+
+def _parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Tagged round reset (S3-6). Default deletes nothing.")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    def hard_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--hard-delete",
+            action="store_true",
+            help="DELETE run-tagged rows. NEEDS OWNER OK; this flag does not grant it. "
+            "Also needs a fresh --backup-marker.",
+        )
+        p.add_argument("--backup-marker", help="JSON {site, taken_at} from a backup, <= 6 h old")
+
+    plan = sub.add_parser("plan", help="dry run: snapshot and plan, writes nothing to the site")
+    plan.add_argument("--run", required=True)
+    plan.add_argument("--site", required=True)
+    plan.add_argument("--baseline", required=True, help="baseline snapshot (P-07)")
+    plan.add_argument("--out", required=True)
+    hard_args(plan)
+    plan.set_defaults(func=cmd_plan)
+
+    apply = sub.add_parser("apply", help="confirmed run: needs the plan hash from the dry run")
+    apply.add_argument("--run", required=True)
+    apply.add_argument("--site", required=True)
+    apply.add_argument("--baseline", required=True)
+    apply.add_argument("--confirm-plan", required=True, help="plan_hash from the dry run")
+    apply.add_argument("--operator", required=True, help="role label, never a personal name")
+    apply.add_argument("--out", required=True)
+    hard_args(apply)
+    apply.set_defaults(func=cmd_apply)
+
+    tag = sub.add_parser("tag", help="attribute a run to the records its calls touched")
+    tag.add_argument("--run", required=True)
+    tag.add_argument("--site", required=True)
+    tag.add_argument("--calls", required=True, help="JSON {run, calls:[{scenario, call_key}]}")
+    tag.add_argument("--out", required=True)
+    tag.add_argument("--confirm-plan")
+    tag.add_argument("--operator", default="")
+    tag.set_defaults(func=cmd_tag)
+
+    comp = sub.add_parser("compare", help="compare a post snapshot with the baseline (no site)")
+    comp.add_argument("--baseline", required=True)
+    comp.add_argument("--post", required=True)
+    comp.add_argument("--run", required=True)
+    comp.set_defaults(func=cmd_compare)
+    return ap
+
+
+def _inner_main(argv: Sequence[str]) -> int:  # pragma: no cover - runs inside the container
+    ap = argparse.ArgumentParser(prog="acc_round_reset inner")
+    ap.add_argument("op", choices=("plan", "apply", "tag-plan", "tag-apply"))
+    ap.add_argument("--site", required=True)
+    ap.add_argument("--run", required=True)
+    ap.add_argument("--hard-delete", action="store_true")
+    ap.add_argument("--marker-json", default="")
+    ap.add_argument("--baseline-pairs-json", default="[]")
+    ap.add_argument("--calls-json", default="[]")
+    ap.add_argument("--confirm-plan", default="")
+    ap.add_argument("--operator", default="")
+    args = ap.parse_args(list(argv))
+    backend = None
+    try:
+        now = datetime.now(UTC)
+        marker = json.loads(args.marker_json) if args.marker_json else None
+        pairs = pairs_from_json(args.baseline_pairs_json)
+        backend = FrappeBackend(args.site, read_only=args.op in ("plan", "tag-plan"))
+        if args.op == "plan":
+            plan, pre = build_plan(
+                backend,
+                run=args.run,
+                hard=args.hard_delete,
+                baseline_set=pairs,
+                marker=marker,
+                site=args.site,
+                now=now,
+            )
+            payload: dict[str, Any] = {"plan": plan, "pre": pre}
+        elif args.op == "apply":
+            payload = apply_reset(
+                backend,
+                run=args.run,
+                hard=args.hard_delete,
+                baseline_set=pairs,
+                marker=marker,
+                site=args.site,
+                now=now,
+                confirm_hash=args.confirm_plan,
+                operator=args.operator,
+            )
+        elif args.op == "tag-plan":
+            calls = validate_calls(json.loads(args.calls_json))
+            payload = {"plan": tag_plan(backend, run=args.run, calls=calls)}
+        else:
+            calls = validate_calls(json.loads(args.calls_json))
+            payload = {
+                "result": tag_apply(
+                    backend,
+                    run=args.run,
+                    calls=calls,
+                    confirm_hash=args.confirm_plan,
+                    operator=args.operator,
+                )
+            }
+        print(json.dumps({"ok": True, "result": payload}, sort_keys=True))
+        return EXIT_PASS
+    except RoundResetRefused as exc:
+        print(json.dumps({"ok": False, "code": exc.code}, sort_keys=True))
+        return EXIT_FAIL
+    except Exception as exc:
+        print(json.dumps({"ok": False, "code": type(exc).__name__}, sort_keys=True))
+        return EXIT_FAIL
+    finally:
+        if backend is not None:
+            backend.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list[:1] == ["inner"]:
+        return _inner_main(args_list[1:])
+    args = _parser().parse_args(args_list)
+    try:
+        return int(args.func(args))
+    except RoundResetRefused as exc:
+        print(json.dumps({"status": "REFUSED", "code": exc.code}, sort_keys=True))
+        return EXIT_USAGE if exc.code in USAGE_CODES else EXIT_FAIL
+    except Exception as exc:
+        print(json.dumps({"status": "FAIL", "error_class": type(exc).__name__}, sort_keys=True))
+        return EXIT_FAIL
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

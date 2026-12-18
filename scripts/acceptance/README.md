@@ -570,3 +570,51 @@ confirmation, every accepted code), the readiness budget, the routing audit read
 mismatched, unreadable, a response without a ticket id), a commit that never consumed the confirmation, a
 replay that touches the confirmation, a forced 502 on one E2E-15 probe, a redirect on every call shape, the encoded and escaped leak scan (including a JSON-escaped verification-token field
 with a 6-digit value), symlink and permission refusals, and the NFR-09 failure and `PARTIAL` reporting.
+
+## Round reset (S3-6): `acc_round_reset.py`
+
+Puts the site back to the baseline between Azure Haven protocol rounds. Default mode deletes nothing.
+It takes a snapshot (names, states and tag names only), neutralises the round's run-tagged rows so the
+next round starts with capacity free, tags every touched row `ah-protocol-superseded`, takes a second
+snapshot and compares it with the baseline (P-07).
+
+```
+python scripts/acceptance/acc_round_reset.py plan    --run R --site S --baseline P07.json --out DIR
+python scripts/acceptance/acc_round_reset.py apply   --run R --site S --baseline P07.json --out DIR \
+       --confirm-plan HASH --operator ROLE
+python scripts/acceptance/acc_round_reset.py tag     --run R --site S --calls FILE --out DIR [--confirm-plan HASH --operator ROLE]
+python scripts/acceptance/acc_round_reset.py compare --baseline P07.json --post DIR/post-reset.json --run R
+```
+
+- `plan` is the dry run. It writes `pre-reset.json` and `reset-plan.json` and writes nothing to the site.
+  It prints the plan hash and counts; `apply` refuses any other hash.
+- `apply` recomputes the plan, refuses a hash mismatch, runs as `Administrator` only, commits, and
+  writes `post-reset.json` and `reset-result.json` (with the compare result).
+- `tag` attributes the run to the records its calls touched (AI Session, its AI Operations, the
+  Appointment and Event, and the HD Tickets from handoff grants). It is the only attribution path.
+  Calls come from a JSON file `{run, calls:[{scenario, call_key}]}`.
+- Exit codes: 0 PASS (or a dry run), 1 FAIL or refused, 2 usage.
+- Default mode writes only Tag Link, `status` on Appointment, Event, HD Ticket and CRM Lead, open
+  ToDos (cancelled, not deleted) and the superseded tag. It never writes AI Operation Event, call logs,
+  transcripts or any other RETAINED doctype, and never sets an `ai_*` field.
+
+**Hard delete needs owner OK.** `--hard-delete --backup-marker FILE` deletes run-tagged rows of
+Appointment, Event, HD Ticket, AI Call Transcript, FCRM Note, CRM Lead and Contact, in that order. It
+refuses without a marker `{site, taken_at}` that is for this site and no more than 6 hours old. It
+refuses a row that carries the baseline tag or is in the baseline, and a Contact or Lead created before
+the run date. A transcript is deleted with `delete_permanently` and its Version rows; no Deleted
+Document copy is left. Every other row keeps Frappe's Deleted Document restore trail. This tool does not
+grant that approval.
+
+Residuals:
+- Frappe's `delete_doc` rewinds the series counter of the newest HD Ticket or Event (RECORD-CHECKS-AND-CLEANUP.md section 2.4).
+- Default mode keeps created Contacts and Leads. The next round's CRM de-duplication will match them.
+- A CRM Lead's neutral status (`Junk`) is pending owner Q7 (S3-10). A callback owner that must survive
+  the reset is one constant (`close_assignments`). The `interaction.completed` ruling does not change
+  the RETAINED list: AI Event Delivery stays retained.
+
+Transport: the file is piped on stdin into the backend container
+(`docker exec -i -w <sites dir> -- <container> ../env/bin/python -I - inner ...`). Nothing is left in the
+container. `require_demo_site` runs before any inner step.
+
+Tests: `tests/test_acceptance_round_reset.py` (offline, in-memory backend; no site).

@@ -1,0 +1,521 @@
+"""Tagged round reset (S3-6): offline tests with an in-memory backend. No site, no network.
+
+The fake implements the same Backend protocol as the Frappe backend. Every write is logged, so the
+invariants can be asserted directly: a plan writes nothing, a default apply deletes nothing,
+RETAINED doctypes and evidence rows are never written, and no write carries an ai_* key.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+import acc_round_reset as rr
+from acc_round_reset import RoundResetRefused
+
+RUN = "acc-ah-protocol-r1-20261218"
+OTHER_RUN = "acc-ah-protocol-r2-20261218"
+SITE = "demo-site.test"
+CREATED = "2026-12-01 09:00:00"
+ROUND_DAY_CREATED = "2026-12-18 09:00:00"
+NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+FRESH_MARKER = {"site": SITE, "taken_at": "2026-12-18T10:00:00Z"}
+CALL_KEY = "acc-call-" + "0" * 26
+
+
+class FakeBackend:
+    """In-memory site. ``log`` holds every write as a tuple; ``commits`` counts commits."""
+
+    def __init__(self, *, user: str = "Administrator", absent: tuple[str, ...] = ()) -> None:
+        self.user_name = user
+        self.absent = set(absent)
+        self.docs: dict[tuple[str, str], dict[str, Any]] = {}
+        self.todos: dict[tuple[str, str], int] = {}
+        self.sessions: list[tuple[str, str]] = []  # (session name, external ref)
+        self.operations: list[tuple[str, str, str, str]] = []  # (op, session, target dt, name)
+        self.events: dict[str, str] = {}
+        self.handoffs: dict[str, list[str]] = {}
+        self.call_logs: dict[str, list[tuple[str, str]]] = {}
+        self.deleted_documents: list[tuple[str, str]] = []
+        self.versions: list[tuple[str, str]] = []
+        self.fail_on: set[str] = set()
+        self.log: list[tuple[Any, ...]] = []
+        self.savepoints: list[str] = []
+        self.rolled_back: list[str] = []
+        self.commits = 0
+
+    def add(
+        self,
+        doctype: str,
+        name: str,
+        *,
+        status: str | None = None,
+        creation: str = CREATED,
+        tags: tuple[str, ...] = (),
+    ) -> None:
+        self.docs[(doctype, name)] = {"status": status, "creation": creation, "tags": set(tags)}
+
+    def _row(self, doctype: str, name: str) -> dict[str, Any]:
+        return self.docs[(doctype, name)]
+
+    def _maybe_fail(self, name: str) -> None:
+        if name in self.fail_on:
+            raise RuntimeError("injected")
+
+    # --- reads
+    def user(self) -> str:
+        return self.user_name
+
+    def has_table(self, doctype: str) -> bool:
+        return doctype not in self.absent
+
+    def rows(self, doctype: str, field: str | None) -> list[tuple[str, str | None, str]]:
+        out = []
+        for (dt, name), doc in sorted(self.docs.items()):
+            if dt == doctype:
+                out.append((name, doc["status"] if field else None, doc["creation"]))
+        return out
+
+    def tag_map(self, doctype: str) -> dict[str, set[str]]:
+        return {
+            name: set(doc["tags"]) for (dt, name), doc in self.docs.items() if dt == doctype
+        }
+
+    def tag_links_for_run(self, run: str) -> list[tuple[str, str]]:
+        return [key for key, doc in self.docs.items() if run in doc["tags"]]
+
+    def exists(self, doctype: str, name: str) -> bool:
+        return (doctype, name) in self.docs
+
+    def open_assignments(self, doctype: str, name: str) -> int:
+        return self.todos.get((doctype, name), 0)
+
+    def sessions_by_ref(self, call_key: str) -> list[str]:
+        return [name for name, ref in self.sessions if ref == call_key]
+
+    def operations_for_session(self, session: str) -> list[tuple[str, str, str]]:
+        return [(op, dt, name) for op, s, dt, name in self.operations if s == session]
+
+    def appointment_event(self, appointment: str) -> str | None:
+        return self.events.get(appointment)
+
+    def handoff_tickets(self, session: str) -> list[str]:
+        return self.handoffs.get(session, [])
+
+    def call_logs_for_session(self, session: str) -> list[tuple[str, str]]:
+        return self.call_logs.get(session, [])
+
+    # --- writes (logged)
+    def add_tag(self, doctype: str, name: str, tag: str) -> None:
+        self._maybe_fail(name)
+        self.log.append(("add_tag", doctype, name, tag))
+        self._row(doctype, name)["tags"].add(tag)
+
+    def set_field(self, doctype: str, name: str, field: str, value: str) -> None:
+        self._maybe_fail(name)
+        self.log.append(("set_field", doctype, name, field, value))
+        self._row(doctype, name)["status"] = value
+
+    def close_assignments(self, doctype: str, name: str) -> None:
+        self.log.append(("close_assignments", doctype, name))
+        self.todos[(doctype, name)] = 0
+
+    def delete(self, doctype: str, name: str, *, permanently: bool) -> None:
+        self.log.append(("delete", doctype, name, permanently))
+        del self.docs[(doctype, name)]
+        if not permanently:
+            self.deleted_documents.append((doctype, name))
+
+    def delete_versions(self, doctype: str, name: str) -> None:
+        self.log.append(("delete_versions", doctype, name))
+        self.versions = [v for v in self.versions if v != (doctype, name)]
+
+    def deleted_document_count(self, doctype: str, name: str) -> int:
+        return sum(1 for d in self.deleted_documents if d == (doctype, name))
+
+    def savepoint(self, name: str) -> None:
+        self.savepoints.append(name)
+
+    def rollback(self, name: str) -> None:
+        self.rolled_back.append(name)
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def writes(self) -> list[tuple[Any, ...]]:
+        return list(self.log)
+
+
+def baseline_backend() -> FakeBackend:
+    b = FakeBackend()
+    b.add("Appointment", "APMT-BASE", status="Open", tags=(rr.BASELINE_TAG,))
+    b.add("HD Ticket", "TKT-BASE", status="Closed", tags=(rr.BASELINE_TAG,))
+    b.add("Contact", "CON-BASE", tags=(rr.BASELINE_TAG,))
+    b.add("AI Operation Event", "AOE-BASE")
+    return b
+
+
+def baseline_snapshot() -> dict[str, Any]:
+    return rr.take_snapshot(
+        baseline_backend(), label="P07", run=RUN, taken_at="2026-12-17T09:00:00Z"
+    )
+
+
+def standard_backend(**kwargs: Any) -> FakeBackend:
+    """Baseline rows plus one round's rows (run-tagged) and one other run's row."""
+    b = baseline_backend()
+    b.user_name = kwargs.get("user", "Administrator")
+    b.absent = set(kwargs.get("absent", ()))
+    b.add("Appointment", "APMT-R1", status="Open", tags=(RUN,))
+    b.todos[("Appointment", "APMT-R1")] = 1
+    b.add("Event", "EVT-R1", status="Open", tags=(RUN,))
+    b.events["APMT-R1"] = "EVT-R1"
+    b.add("HD Ticket", "TKT-R1", status="Open", tags=(RUN,))
+    b.add("Contact", "CON-R1", creation=ROUND_DAY_CREATED, tags=(RUN,))
+    b.add("AI Operation Event", "AOE-R1", tags=(RUN,))
+    b.add("AI Operation", "AOP-R1", tags=(RUN,))
+    b.add("TP Call Log", "AI-CALL-R1", tags=(RUN,))
+    b.sessions.append(("AI-SESSION-R1", CALL_KEY))
+    b.operations.append(("AOP-R1", "AI-SESSION-R1", "Appointment", "APMT-R1"))
+    return b
+
+
+def plan_default(b: FakeBackend) -> tuple[dict[str, Any], dict[str, Any]]:
+    return rr.build_plan(
+        b,
+        run=RUN,
+        hard=False,
+        baseline_set=rr.baseline_pairs(baseline_snapshot()),
+        marker=None,
+        site=SITE,
+        now=NOW,
+    )
+
+
+def apply_default(b: FakeBackend, confirm: str, operator: str = "round-operator") -> dict[str, Any]:
+    return rr.apply_reset(
+        b,
+        run=RUN,
+        hard=False,
+        baseline_set=rr.baseline_pairs(baseline_snapshot()),
+        marker=None,
+        site=SITE,
+        now=NOW,
+        confirm_hash=confirm,
+        operator=operator,
+    )
+
+
+def apply_hard(b: FakeBackend, confirm: str, marker: Any = FRESH_MARKER) -> dict[str, Any]:
+    return rr.apply_reset(
+        b,
+        run=RUN,
+        hard=True,
+        baseline_set=rr.baseline_pairs(baseline_snapshot()),
+        marker=marker,
+        site=SITE,
+        now=NOW,
+        confirm_hash=confirm,
+        operator="round-operator",
+    )
+
+
+def test_plan_is_read_only() -> None:
+    b = standard_backend()
+    plan, pre = plan_default(b)
+    assert b.writes() == []
+    assert b.commits == 0
+    assert b.savepoints == []
+    assert pre["schema"] == rr.SNAPSHOT_SCHEMA
+    assert plan["plan_hash"] == rr.plan_hash(RUN, "default", plan["actions"])
+
+
+def test_default_apply_deletes_nothing() -> None:
+    b = standard_backend()
+    before = rr.take_snapshot(b, label="pre", run=RUN, taken_at="2026-12-18T11:00:00Z")
+    plan, _ = plan_default(b)
+    result = apply_default(b, plan["plan_hash"])
+    assert [w for w in b.writes() if w[0] == "delete"] == []
+    assert b.deleted_documents == []
+    after = result["post"]
+    for dt, count in before["counts"].items():
+        assert after["counts"][dt] >= count
+    assert result["result"]["status"] == "PASS"
+    assert b.commits == 1
+
+
+def test_neutralises_only_exact_run_tag() -> None:
+    b = standard_backend()
+    b.add("HD Ticket", "TKT-OTHER-RUN", status="Open", tags=(OTHER_RUN,))
+    b.add("HD Ticket", "TKT-UNTAGGED", status="Open")
+    plan, _ = plan_default(b)
+    apply_default(b, plan["plan_hash"])
+    assert b.docs[("HD Ticket", "TKT-R1")]["status"] == "Closed"
+    assert b.docs[("HD Ticket", "TKT-OTHER-RUN")]["status"] == "Open"
+    assert b.docs[("HD Ticket", "TKT-UNTAGGED")]["status"] == "Open"
+
+
+def test_other_run_and_baseline_rows_untouched() -> None:
+    b = standard_backend()
+    b.add("HD Ticket", "TKT-OTHER-RUN", status="Open", tags=(OTHER_RUN,))
+    # A row tagged with this run but named in the baseline is skipped, not touched.
+    b.add("Appointment", "APMT-EDGE", status="Open", tags=(RUN,))
+    pairs = rr.baseline_pairs(baseline_snapshot()) | {("Appointment", "APMT-EDGE")}
+    plan, _ = rr.build_plan(
+        b, run=RUN, hard=False, baseline_set=pairs, marker=None, site=SITE, now=NOW
+    )
+    touched = {w[2] for w in b.writes()} | {a["name"] for a in plan["actions"]}
+    assert "TKT-OTHER-RUN" not in touched
+    assert "APMT-BASE" not in touched
+    assert "TKT-BASE" not in touched
+    assert "CON-BASE" not in touched
+    assert "APMT-EDGE" not in touched
+    assert {"doctype": "Appointment", "name": "APMT-EDGE", "reason": "baseline_row"} in plan[
+        "skipped"
+    ]
+
+
+def test_retained_doctypes_never_written() -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    result = apply_default(b, plan["plan_hash"])
+    written = {w[1] for w in b.writes()}
+    assert not written & set(rr.RETAINED)
+    assert result["result"]["errors"] == []
+    retained_skips = {s["name"] for s in plan["skipped"] if s["reason"] == "retained"}
+    assert {"AOE-R1", "AOP-R1", "AI-CALL-R1"} <= retained_skips
+
+
+def test_no_ai_fields_in_writes() -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    apply_default(b, plan["plan_hash"])
+    for write in b.writes():
+        if write[0] == "set_field":
+            assert not write[3].startswith("ai_")
+            assert write[3] == "status"
+    assert any(w[0] == "set_field" for w in b.writes())
+
+
+def test_apply_idempotent() -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    apply_default(b, plan["plan_hash"])
+    second_plan, _ = plan_default(b)
+    assert second_plan["actions"] == []
+    writes_before = len(b.writes())
+    apply_default(b, second_plan["plan_hash"])
+    assert len(b.writes()) == writes_before
+    for (dt, _name), doc in b.docs.items():
+        if dt in rr.NEUTRAL and RUN in doc["tags"]:
+            assert doc["status"] == rr.NEUTRAL[dt][1]
+            assert rr.SUPERSEDED_TAG in doc["tags"]
+
+
+def test_confirm_hash_mismatch_refused() -> None:
+    b = standard_backend()
+    with pytest.raises(RoundResetRefused) as exc:
+        apply_default(b, "0" * 64)
+    assert exc.value.code == "hash_mismatch"
+    assert b.writes() == []
+    assert b.commits == 0
+
+
+def test_principal_recorded_and_enforced() -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    assert plan["principal"] == "Administrator"
+    guest = standard_backend(user="Guest")
+    with pytest.raises(RoundResetRefused) as exc:
+        apply_default(guest, plan["plan_hash"])
+    assert exc.value.code == "principal"
+    assert guest.writes() == []
+
+
+def test_absent_doctype_reported() -> None:
+    b = standard_backend(absent=("AI Call Transcript",))
+    plan, pre = plan_default(b)
+    assert "AI Call Transcript" in pre["absent"]
+    assert "AI Call Transcript" not in pre["rows"]
+    assert plan["absent"] == []
+    result = apply_default(b, plan["plan_hash"])
+    assert result["result"]["status"] == "PASS"
+
+
+def test_tag_attribution_via_session_operation_event() -> None:
+    b = FakeBackend()
+    b.add("Appointment", "APMT-X", status="Open")
+    b.add("Event", "EVT-X", status="Open")
+    b.add("HD Ticket", "TKT-H", status="Open")
+    b.add("AI Operation Event", "AOE-X")  # evidence row: never tagged by attribution
+    b.add("AI Operation", "AOP-X")
+    b.add("AI Session", "AI-SESSION-X")
+    b.sessions.append(("AI-SESSION-X", CALL_KEY))
+    b.operations.append(("AOP-X", "AI-SESSION-X", "Appointment", "APMT-X"))
+    b.events["APMT-X"] = "EVT-X"
+    b.handoffs["AI-SESSION-X"] = ["TKT-H"]
+    calls = [{"scenario": "AH-01", "call_key": CALL_KEY}]
+    plan = rr.tag_plan(b, run=RUN, calls=calls)
+    tagged = {(a["doctype"], a["name"]) for a in plan["actions"]}
+    assert tagged == {
+        ("AI Session", "AI-SESSION-X"),
+        ("AI Operation", "AOP-X"),
+        ("Appointment", "APMT-X"),
+        ("Event", "EVT-X"),
+        ("HD Ticket", "TKT-H"),
+    }
+    assert ("AI Operation Event", "AOE-X") not in tagged
+    result = rr.tag_apply(b, run=RUN, calls=calls, confirm_hash=plan["plan_hash"], operator="ops")
+    assert result["status"] == "PASS"
+    assert RUN in b.docs[("Event", "EVT-X")]["tags"]
+    assert RUN not in b.docs[("AI Operation Event", "AOE-X")]["tags"]
+    assert all(w[0] == "add_tag" for w in b.writes())
+
+
+def _rules(res: dict[str, Any]) -> set[str]:
+    return {r["rule"] for r in res["reasons"]}
+
+
+def test_compare_pass_and_each_fail_reason() -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    apply_default(b, plan["plan_hash"])
+    post = rr.take_snapshot(b, label="post", run=RUN, taken_at="2026-12-18T13:00:00Z")
+    assert rr.compare(baseline_snapshot(), post, RUN) == {"status": "PASS", "reasons": []}
+
+    extra_open = rr.take_snapshot(b, label="post", run=RUN, taken_at="2026-12-18T13:00:00Z")
+    extra_open["rows"]["Appointment"].append(
+        {"name": "APMT-STRAY", "state": "Open", "tags": []}
+    )
+    res = rr.compare(baseline_snapshot(), extra_open, RUN)
+    assert res["status"] == "FAIL"
+    assert {"open_appointments_differ", "untagged_extra_rows"} <= _rules(res)
+
+    lost_retained = rr.take_snapshot(b, label="post", run=RUN, taken_at="2026-12-18T13:00:00Z")
+    lost_retained["rows"]["AI Operation Event"] = []
+    assert "retained_rows_missing" in _rules(rr.compare(baseline_snapshot(), lost_retained, RUN))
+
+    bad = {"schema": "other", "rows": {}}
+    bad_res = rr.compare(baseline_snapshot(), bad, RUN)
+    assert bad_res["status"] == "FAIL"
+    assert _rules(bad_res) == {"snapshot_unusable"}
+    assert "run_mismatch" in _rules(rr.compare(baseline_snapshot(), post, OTHER_RUN))
+
+
+def test_hard_delete_refused_without_fresh_marker() -> None:
+    b = standard_backend()
+    pairs = rr.baseline_pairs(baseline_snapshot())
+    stale = {"site": SITE, "taken_at": "2026-12-17T00:00:00Z"}
+    wrong_site = {"site": "other-site.test", "taken_at": "2026-12-18T10:00:00Z"}
+    cases = ((None, "marker_missing"), (stale, "marker_stale"), (wrong_site, "marker_site"))
+    for marker, code in cases:
+        with pytest.raises(RoundResetRefused) as exc:
+            rr.build_plan(
+                b, run=RUN, hard=True, baseline_set=pairs, marker=marker, site=SITE, now=NOW
+            )
+        assert exc.value.code == code
+    assert b.writes() == []
+
+
+def test_hard_delete_only_tagged_deletable() -> None:
+    b = standard_backend()
+    b.add("Appointment", "APMT-UNTAGGED", status="Open")
+    pairs = rr.baseline_pairs(baseline_snapshot())
+    plan, _ = rr.build_plan(
+        b, run=RUN, hard=True, baseline_set=pairs, marker=FRESH_MARKER, site=SITE, now=NOW
+    )
+    deleted = {a["name"] for a in plan["actions"] if a["op"] == "delete"}
+    assert deleted == {"APMT-R1", "EVT-R1", "TKT-R1", "CON-R1"}
+    assert "APMT-UNTAGGED" not in deleted
+    assert "AOE-R1" not in deleted
+    result = apply_hard(b, plan["plan_hash"])
+    assert result["result"]["status"] == "PASS"
+    assert ("Appointment", "APMT-UNTAGGED") in b.docs
+    assert ("AI Operation Event", "AOE-R1") in b.docs
+    assert ("Appointment", "APMT-BASE") in b.docs
+
+
+def test_hard_delete_never_evidence() -> None:
+    b = standard_backend()
+    pairs = rr.baseline_pairs(baseline_snapshot())
+    plan, _ = rr.build_plan(
+        b, run=RUN, hard=True, baseline_set=pairs, marker=FRESH_MARKER, site=SITE, now=NOW
+    )
+    assert all(a["doctype"] not in rr.NEVER_DELETE for a in plan["actions"] if a["op"] == "delete")
+    assert "AI Operation" not in {a["doctype"] for a in plan["actions"]}
+    result = apply_hard(b, plan["plan_hash"])
+    deleted_dts = {w[1] for w in b.writes() if w[0] == "delete"}
+    assert not deleted_dts & set(rr.NEVER_DELETE)
+    assert result["result"]["errors"] == []
+
+
+def test_transcript_leaves_no_deleted_document() -> None:
+    b = standard_backend()
+    b.add("AI Call Transcript", "TR-R1", tags=(RUN,))
+    b.versions.append(("AI Call Transcript", "TR-R1"))
+    pairs = rr.baseline_pairs(baseline_snapshot())
+    plan, _ = rr.build_plan(
+        b, run=RUN, hard=True, baseline_set=pairs, marker=FRESH_MARKER, site=SITE, now=NOW
+    )
+    assert {"doctype": "AI Call Transcript", "name": "TR-R1", "op": "delete"} in plan["actions"]
+    result = apply_hard(b, plan["plan_hash"])
+    assert result["result"]["errors"] == []
+    assert ("delete", "AI Call Transcript", "TR-R1", True) in b.writes()
+    assert b.deleted_document_count("AI Call Transcript", "TR-R1") == 0
+    assert ("AI Call Transcript", "TR-R1") not in b.versions
+
+
+def test_contact_created_before_run_refused() -> None:
+    b = standard_backend()
+    b.add("Contact", "CON-OLD", creation=CREATED, tags=(RUN,))
+    pairs = rr.baseline_pairs(baseline_snapshot())
+    plan, _ = rr.build_plan(
+        b, run=RUN, hard=True, baseline_set=pairs, marker=FRESH_MARKER, site=SITE, now=NOW
+    )
+    assert not [a for a in plan["actions"] if a["name"] == "CON-OLD" and a["op"] == "delete"]
+    assert {"doctype": "Contact", "name": "CON-OLD", "reason": "created_before_run"} in plan[
+        "skipped"
+    ]
+
+
+def test_failed_row_is_rolled_back_and_reported() -> None:
+    b = standard_backend()
+    b.fail_on = {"TKT-R1"}
+    plan, _ = plan_default(b)
+    result = apply_default(b, plan["plan_hash"])
+    assert result["result"]["status"] == "FAIL"
+    assert {"doctype": "HD Ticket", "op": "neutralise", "error_class": "RuntimeError"} in result[
+        "result"
+    ]["errors"]
+    assert b.rolled_back
+    assert b.docs[("Appointment", "APMT-R1")]["status"] == "Closed"
+
+
+def test_run_id_and_refusal_codes() -> None:
+    assert rr.validate_run(RUN) == RUN
+    for bad in ("acc-ah-protocol-r9-20261218", "acc-ah-protocol-r1-20261340", 7):
+        with pytest.raises(RoundResetRefused) as exc:
+            rr.validate_run(bad)
+        assert exc.value.code == "run_malformed"
+    assert rr.check_marker(FRESH_MARKER, SITE, NOW) is None
+
+
+def test_output_has_no_values() -> None:
+    b = standard_backend()
+    plan, _ = plan_default(b)
+    text = json.dumps(rr.summary(plan), sort_keys=True)
+    for name in ("APMT-R1", "TKT-R1", "CON-R1", "APMT-BASE", "AI-SESSION-R1"):
+        assert name not in text
+    assert plan["plan_hash"] in text
+    assert set(json.loads(text)) == {
+        "run",
+        "mode",
+        "principal",
+        "plan_hash",
+        "actions",
+        "skipped",
+        "absent",
+    }

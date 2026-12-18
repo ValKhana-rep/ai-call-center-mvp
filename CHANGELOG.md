@@ -872,3 +872,7 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Review fixes: the `bench` fallback runs the demo-site assertion and must list the same newest AI Sessions (name and creation, read-only, nothing written) as the HTTP read-back before its values count (round 2); unreadable holiday rows are INDETERMINATE; evidence never carries exception messages, unexpected Event names or unmasked Appointment names.
 - `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
 - Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.
+
+## Unreleased: feat(acceptance): tagged round reset (S3-6)
+
+- S3-6 tagged round reset: `scripts/acceptance/acc_round_reset.py` (dry run, confirmed apply, attribution by `tag`, compare with P-07). Default mode deletes nothing and writes no RETAINED doctype; hard delete is behind `--hard-delete` and a fresh backup marker and needs owner OK.
