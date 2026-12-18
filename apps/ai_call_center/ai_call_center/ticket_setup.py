@@ -18,6 +18,7 @@ from __future__ import annotations
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
+from ai_call_center.ticket_request_ref import REF_FIELD
 from ai_call_center.ticket_rules import FRONT_DESK, TEAMS
 
 # Set only by the ai_call_center ticket tools (ticket_guard refuses every other change, every user).
@@ -135,6 +136,18 @@ def custom_fields() -> dict[str, list[dict]]:
 				"label": "Handoff Escalation Key",
 				"insert_after": "acc_call_live_key",
 				"description": "<call_key>:<n> of the escalation that owns the handoff",
+			},
+			{
+				# Writable at permlevel 0 so Helpdesk's customer insert keeps it: Helpdesk's reset_read_only_fields
+				# (customer_edit_controller.py) empties every read_only field before ACC's before_insert hook runs.
+				# Hidden in Desk; immutable after insert through ticket_request_ref.keep_request_ref (before_save).
+				**{**common, "read_only": 0},
+				"fieldname": REF_FIELD,
+				"label": "ACC Request Ref",
+				"insert_after": "ai_handoff_type",
+				"hidden": 1,
+				"unique": 1,
+				"description": "Reserve-form idempotency key, scoped to the creating guest (set at insert)",
 			},
 		]
 	}

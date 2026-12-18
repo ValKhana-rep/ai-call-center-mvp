@@ -411,6 +411,7 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.call_notify.mark_unanswered",  # S1-9 (trusted runtime, bound session, keyed)
 		"ai_call_center.api.calls.set_call_live",  # S1-9 (trusted runtime, bound session, keyed)
 		"ai_call_center.api.handoff.reset_after_recovery",  # S1-9 (trusted runtime, bound session, keyed)
+		"ai_call_center.api.ticket_ref.find_my_ticket",  # S3-9b (HD Customer portal role, GET, unkeyed)
 	}
 )
 

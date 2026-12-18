@@ -130,6 +130,7 @@ PUBLISHED_METHODS = {
 	},
 	"ai_call_center.api.calls.set_call_live": {"keyed": True, "kind": "calls.set_call_live", "events": ()},
 	"ai_call_center.api.handoff.reset_after_recovery": {"keyed": True, "kind": "handoff.reset", "events": ()},
+	"ai_call_center.api.ticket_ref.find_my_ticket": {"keyed": False, "kind": None, "events": ()},
 }
 
 
