@@ -11,7 +11,7 @@ creates in ``self.tickets``, and deletes exactly those rows as Administrator in 
 The two portal users are fixed and created once per class: per-test users trip Frappe's
 per-hour user-creation throttle when CI runs the module twice, and the per-test reference
 already keeps the stored values apart. ``tearDownClass`` deletes the audit rows that
-the users' role changes write (``staff_session_revocation``, since a DB-clock mark in
+the users' role changes write (``staff_session_revocation``, since an app-clock mark in
 ``setUpClass``), so CI's end-of-shard residue check passes.
 """
 
