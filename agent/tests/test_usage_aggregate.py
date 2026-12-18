@@ -46,6 +46,9 @@ class RecordingBinder:
     async def settle(self, reservation_id: str, aggregate: UsageAggregate) -> None:
         self.settled.append((reservation_id, aggregate))
 
+    async def connected(self, reservation_id: str) -> None:
+        return None
+
 
 def test_the_aggregate_sums_every_session() -> None:
     ledger = _ledger()
