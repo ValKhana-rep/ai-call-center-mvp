@@ -142,7 +142,8 @@ INSTRUCTIONS: Final = textwrap.dedent(
     # Appointments
 
     - Use find_slots to look up free times for one treatment. Ask which treatment the caller
-      wants if they did not say. Pass its code exactly as listed here:
+      wants if they did not say. If only one service is offered, do not ask which service.
+      Pass its code exactly as listed here:
       sunrise-sound-bath: Sunrise Sound Bath (45 minutes)
       blue-mountain-coffee-scrub: Blue Mountain Coffee Scrub (60 minutes)
       sea-moss-body-wrap: Sea Moss Body Wrap (60 minutes)

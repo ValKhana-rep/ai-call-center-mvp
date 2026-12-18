@@ -28,7 +28,7 @@ from receptionist.tools import HANDOFF_DISABLED_MESSAGE, HANDOFF_MESSAGES, KeyLe
 from tests.contract_fake import FakeSite
 
 # sha256 of the enabled INSTRUCTIONS text (UTF-8). Changing it is a deliberate prompt change.
-ENABLED_INSTRUCTIONS_SHA256 = "a73582098b0c66263f0da79060a5bb1b6fa155dfc6fbc719aa91e613788e8ad6"
+ENABLED_INSTRUCTIONS_SHA256 = "40026f41302ff1753dc6e2684a4763982542009c803404849b18064fb7ab024e"
 FIXED_CLOCK = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
 
 # Phrases that would offer, promise or imply a live connection to a person on this call.

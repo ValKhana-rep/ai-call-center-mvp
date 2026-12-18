@@ -336,9 +336,9 @@ def confirmation_consumed(
 
 
 def slot_start(slot_id: str) -> str | None:
-    """``slot-YYYYMMDD-HHMM`` -> the Event ``starts_on`` value, or ``None`` if not that shape."""
-    parts = slot_id.split("-")
-    if len(parts) != 3 or parts[0] != "slot":
+    """``slot-YYYYMMDD-HHMM[-<service>]`` -> the Event ``starts_on``, or ``None`` otherwise."""
+    parts = slot_id.split("-", 3)  # a service code after the time may itself contain hyphens
+    if len(parts) < 3 or parts[0] != "slot":
         return None
     try:
         start = datetime.datetime.strptime(parts[1] + parts[2], "%Y%m%d%H%M")

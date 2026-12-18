@@ -891,7 +891,8 @@ async def test_unknown_service_code_is_invalid_request(
     )
     assert (outcome.http_status, outcome.code) == (400, "invalid_request")
     result = loads(await runtime.tools.find_slots("physiotherapy", DAY))
-    assert (result["status"], result["code"]) == ("rejected", "invalid_request")
+    # S3-1: the agent refuses a code outside its catalogue before any round trip.
+    assert (result["status"], result["code"]) == ("rejected", "invalid_arguments")
 
 
 async def test_slot_offers_expire_with_the_confirmation_ttl(
