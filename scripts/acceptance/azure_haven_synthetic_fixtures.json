@@ -1,0 +1,649 @@
+{
+  "schema": 1,
+  "note": "Synthetic Azure Haven demo data only. Every person, company, e-mail and phone is invented; e-mails are under example.test and phones are in the fictional 555-0100..0199 range.",
+  "guests": [
+    {
+      "ref": "G-001",
+      "customer_name": "Odette Quillfeather",
+      "customer_type": "Individual",
+      "contact_name": "Odette Quillfeather",
+      "email": "odette.quillfeather@example.test",
+      "phone": "+1-876-555-0151",
+      "day_guest": false
+    },
+    {
+      "ref": "G-002",
+      "customer_name": "Bramwell Tanglewick",
+      "customer_type": "Individual",
+      "contact_name": "Bramwell Tanglewick",
+      "email": "bramwell.tanglewick@example.test",
+      "phone": "+1-876-555-0152",
+      "day_guest": false
+    },
+    {
+      "ref": "G-003",
+      "customer_name": "Ysolde Marrowby",
+      "customer_type": "Individual",
+      "contact_name": "Ysolde Marrowby",
+      "email": "ysolde.marrowby@example.test",
+      "phone": "+1-876-555-0153",
+      "day_guest": false
+    },
+    {
+      "ref": "G-004",
+      "customer_name": "Tobiah Fennimore-Shaw",
+      "customer_type": "Individual",
+      "contact_name": "Tobiah Fennimore-Shaw",
+      "email": "tobiah.fennimoreshaw@example.test",
+      "phone": "+1-876-555-0154",
+      "day_guest": false
+    },
+    {
+      "ref": "G-005",
+      "customer_name": "Halcyon Brightwater",
+      "customer_type": "Individual",
+      "contact_name": "Halcyon Brightwater",
+      "email": "halcyon.brightwater@example.test",
+      "phone": "+1-876-555-0155",
+      "day_guest": false
+    },
+    {
+      "ref": "G-006",
+      "customer_name": "Perpetua Glimmerdock",
+      "customer_type": "Individual",
+      "contact_name": "Perpetua Glimmerdock",
+      "email": "perpetua.glimmerdock@example.test",
+      "phone": "+1-876-555-0156",
+      "day_guest": false
+    },
+    {
+      "ref": "G-007",
+      "customer_name": "Lysander Honeycutt-Vale",
+      "customer_type": "Individual",
+      "contact_name": "Lysander Honeycutt-Vale",
+      "email": "lysander.honeycuttvale@example.test",
+      "phone": "+1-876-555-0157",
+      "day_guest": false
+    },
+    {
+      "ref": "G-008",
+      "customer_name": "Winifred Stormhaven",
+      "customer_type": "Individual",
+      "contact_name": "Winifred Stormhaven",
+      "email": "winifred.stormhaven@example.test",
+      "phone": "+1-876-555-0158",
+      "day_guest": true
+    },
+    {
+      "ref": "G-009",
+      "customer_name": "Glimmerharbour Freight Ltd (fictional)",
+      "customer_type": "Company",
+      "contact_name": "Caspian Oakhurst-Lune",
+      "email": "caspian.oakhurstlune@example.test",
+      "phone": "+1-876-555-0159",
+      "day_guest": false
+    },
+    {
+      "ref": "G-010",
+      "customer_name": "Maris Thistlewood",
+      "customer_type": "Individual",
+      "contact_name": "Maris Thistlewood",
+      "email": "maris.thistlewood@example.test",
+      "phone": "+1-876-555-0160",
+      "day_guest": false
+    },
+    {
+      "ref": "G-011",
+      "customer_name": "Evander Pinecrest",
+      "customer_type": "Individual",
+      "contact_name": "Evander Pinecrest",
+      "email": "evander.pinecrest@example.test",
+      "phone": "+1-876-555-0161",
+      "day_guest": false
+    },
+    {
+      "ref": "G-012",
+      "customer_name": "Juniper Blackhollow",
+      "customer_type": "Individual",
+      "contact_name": "Juniper Blackhollow",
+      "email": "juniper.blackhollow@example.test",
+      "phone": "+1-876-555-0162",
+      "day_guest": false
+    },
+    {
+      "ref": "G-013",
+      "customer_name": "Rowan Ashgrove-Kell",
+      "customer_type": "Individual",
+      "contact_name": "Rowan Ashgrove-Kell",
+      "email": "rowan.ashgrovekell@example.test",
+      "phone": "+1-876-555-0163",
+      "day_guest": false
+    },
+    {
+      "ref": "G-014",
+      "customer_name": "Clementine Starling",
+      "customer_type": "Individual",
+      "contact_name": "Clementine Starling",
+      "email": "clementine.starling@example.test",
+      "phone": "+1-876-555-0164",
+      "day_guest": true
+    },
+    {
+      "ref": "G-015",
+      "customer_name": "Silas Morrowfield",
+      "customer_type": "Individual",
+      "contact_name": "Silas Morrowfield",
+      "email": "silas.morrowfield@example.test",
+      "phone": "+1-876-555-0165",
+      "day_guest": false
+    },
+    {
+      "ref": "G-016",
+      "customer_name": "Ondine Coldharbour",
+      "customer_type": "Individual",
+      "contact_name": "Ondine Coldharbour",
+      "email": "ondine.coldharbour@example.test",
+      "phone": "+1-876-555-0166",
+      "day_guest": false
+    },
+    {
+      "ref": "G-017",
+      "customer_name": "Saltmarsh & Fyre Events Ltd (fictional)",
+      "customer_type": "Company",
+      "contact_name": "Quentin Saltmarsh-Fyre",
+      "email": "quentin.saltmarshfyre@example.test",
+      "phone": "+1-876-555-0167",
+      "day_guest": false
+    },
+    {
+      "ref": "G-018",
+      "customer_name": "Verity Lanternby",
+      "customer_type": "Individual",
+      "contact_name": "Verity Lanternby",
+      "email": "verity.lanternby@example.test",
+      "phone": "+1-876-555-0168",
+      "day_guest": false
+    },
+    {
+      "ref": "G-019",
+      "customer_name": "Ambrose Westerlund-Fox",
+      "customer_type": "Individual",
+      "contact_name": "Ambrose Westerlund-Fox",
+      "email": "ambrose.westerlundfox@example.test",
+      "phone": "+1-876-555-0169",
+      "day_guest": false
+    },
+    {
+      "ref": "G-020",
+      "customer_name": "Ptolemy Gloamwell",
+      "customer_type": "Individual",
+      "contact_name": "Ptolemy Gloamwell",
+      "email": "ptolemy.gloamwell@example.test",
+      "phone": "+1-876-555-0170",
+      "day_guest": true
+    },
+    {
+      "ref": "G-021",
+      "customer_name": "Thessaly Ironbridge",
+      "customer_type": "Individual",
+      "contact_name": "Thessaly Ironbridge",
+      "email": "thessaly.ironbridge@example.test",
+      "phone": "+1-876-555-0171",
+      "day_guest": false
+    },
+    {
+      "ref": "G-022",
+      "customer_name": "Ravenscar Charters (fictional)",
+      "customer_type": "Company",
+      "contact_name": "Foster Ravenscar",
+      "email": "foster.ravenscar@example.test",
+      "phone": "+1-876-555-0172",
+      "day_guest": false
+    },
+    {
+      "ref": "G-023",
+      "customer_name": "Imogen Driftmere",
+      "customer_type": "Individual",
+      "contact_name": "Imogen Driftmere",
+      "email": "imogen.driftmere@example.test",
+      "phone": "+1-876-555-0173",
+      "day_guest": false
+    },
+    {
+      "ref": "G-024",
+      "customer_name": "Gideon Cloudbrook",
+      "customer_type": "Individual",
+      "contact_name": "Gideon Cloudbrook",
+      "email": "gideon.cloudbrook@example.test",
+      "phone": "+1-876-555-0174",
+      "day_guest": true
+    },
+    {
+      "ref": "G-025",
+      "customer_name": "Hartsong Learning Collective (fictional)",
+      "customer_type": "Company",
+      "contact_name": "Liesel Hartsong",
+      "email": "liesel.hartsong@example.test",
+      "phone": "+1-876-555-0175",
+      "day_guest": false
+    }
+  ],
+  "leads": [
+    {
+      "ref": "LEAD-01",
+      "organization": "Hartsong Learning Collective (fictional)",
+      "guest_ref": "G-025",
+      "status": "Qualified"
+    },
+    {
+      "ref": "LEAD-02",
+      "organization": "Glimmerharbour Freight Ltd (fictional)",
+      "guest_ref": "G-009",
+      "status": "Contacted"
+    },
+    {
+      "ref": "LEAD-03",
+      "organization": "Saltmarsh & Fyre Events Ltd (fictional)",
+      "guest_ref": "G-017",
+      "status": "Nurture"
+    },
+    {
+      "ref": "LEAD-04",
+      "organization": "Saltmarsh & Fyre Events Ltd (fictional)",
+      "guest_ref": "G-017",
+      "status": "New"
+    },
+    {
+      "ref": "LEAD-05",
+      "organization": "Ravenscar Charters (fictional)",
+      "guest_ref": "G-022",
+      "status": "Qualified"
+    },
+    {
+      "ref": "LEAD-06",
+      "organization": "Westerlund-Fox Family Reunion (fictional)",
+      "guest_ref": "G-019",
+      "status": "New"
+    },
+    {
+      "ref": "LEAD-07",
+      "organization": "Driftmere Studios (fictional)",
+      "guest_ref": "G-023",
+      "status": "Contacted"
+    },
+    {
+      "ref": "LEAD-08",
+      "organization": "Gloamwell Consulting (fictional)",
+      "guest_ref": "G-020",
+      "status": "Nurture"
+    },
+    {
+      "ref": "LEAD-09",
+      "organization": "Thistlewood Architects (fictional)",
+      "guest_ref": "G-010",
+      "status": "New"
+    },
+    {
+      "ref": "LEAD-10",
+      "organization": "Starling Book Club (fictional)",
+      "guest_ref": "G-014",
+      "status": "Contacted"
+    },
+    {
+      "ref": "LEAD-11",
+      "organization": "Pinecrest Alumni Association (fictional)",
+      "guest_ref": "G-011",
+      "status": "Qualified"
+    },
+    {
+      "ref": "LEAD-12",
+      "organization": "Ironbridge Destination Weddings (fictional)",
+      "guest_ref": "G-021",
+      "status": "Nurture"
+    }
+  ],
+  "tickets": [
+    {
+      "ref": "T-001",
+      "subject": "Check-in time and early arrival",
+      "ticket_type": "Question",
+      "priority": "Low",
+      "status": "Resolved",
+      "guest_ref": "G-015"
+    },
+    {
+      "ref": "T-002",
+      "subject": "Is the Bath House open to day guests?",
+      "ticket_type": "Question",
+      "priority": "Low",
+      "status": "Resolved",
+      "guest_ref": "G-008"
+    },
+    {
+      "ref": "T-003",
+      "subject": "Little Turtle programme times",
+      "ticket_type": "Question",
+      "priority": "Low",
+      "status": "Open",
+      "guest_ref": "G-003"
+    },
+    {
+      "ref": "T-004",
+      "subject": "Airport transfer from Montego Bay",
+      "ticket_type": "Question",
+      "priority": "Medium",
+      "status": "Open",
+      "guest_ref": "G-007"
+    },
+    {
+      "ref": "T-005",
+      "subject": "Wi-Fi and a quiet desk for a work call",
+      "ticket_type": "Question",
+      "priority": "Low",
+      "status": "Closed",
+      "guest_ref": "G-004"
+    },
+    {
+      "ref": "T-006",
+      "subject": "Cancellation terms for a stay",
+      "ticket_type": "Question",
+      "priority": "Medium",
+      "status": "Resolved",
+      "guest_ref": "G-011"
+    },
+    {
+      "ref": "T-007",
+      "subject": "Firefly Beach Kitchen lunch hours",
+      "ticket_type": "Question",
+      "priority": "Low",
+      "status": "Open",
+      "guest_ref": "G-010"
+    },
+    {
+      "ref": "T-008",
+      "subject": "Blue Hole & Falls departure time",
+      "ticket_type": "Question",
+      "priority": "Low",
+      "status": "Open",
+      "guest_ref": "G-020"
+    },
+    {
+      "ref": "T-009",
+      "subject": "Directions from the airport to the Haven",
+      "ticket_type": "Question",
+      "priority": "Low",
+      "status": "Resolved",
+      "guest_ref": "G-015"
+    },
+    {
+      "ref": "T-010",
+      "subject": "Sea Grape Suite, 2 guests, New Year window",
+      "ticket_type": "Question",
+      "priority": "Medium",
+      "status": "Open",
+      "guest_ref": "G-001"
+    },
+    {
+      "ref": "T-011",
+      "subject": "Festive Family Escape, villa for 5",
+      "ticket_type": "Question",
+      "priority": "Medium",
+      "status": "Open",
+      "guest_ref": "G-011"
+    },
+    {
+      "ref": "T-012",
+      "subject": "Salt & Cedar Ritual for two, 14 Dec",
+      "ticket_type": "Question",
+      "priority": "Medium",
+      "status": "Open",
+      "guest_ref": "G-014"
+    },
+    {
+      "ref": "T-013",
+      "subject": "The Cascade table for four, 20 Dec",
+      "ticket_type": "Question",
+      "priority": "Medium",
+      "status": "Resolved",
+      "guest_ref": "G-018"
+    },
+    {
+      "ref": "T-014",
+      "subject": "Boardroom day for 20 in Blue Mahoe House",
+      "ticket_type": "Question",
+      "priority": "Medium",
+      "status": "Open",
+      "guest_ref": "G-025"
+    },
+    {
+      "ref": "T-015",
+      "subject": "Reception for 60, Blue Mahoe House",
+      "ticket_type": "Question",
+      "priority": "Medium",
+      "status": "Paused",
+      "guest_ref": "G-012"
+    },
+    {
+      "ref": "T-016",
+      "subject": "Move Twelve Days of Haven by a week",
+      "ticket_type": "Question",
+      "priority": "Medium",
+      "status": "Paused",
+      "guest_ref": "G-006"
+    },
+    {
+      "ref": "T-017",
+      "subject": "Sunrise Catamaran for two",
+      "ticket_type": "Question",
+      "priority": "Low",
+      "status": "Resolved",
+      "guest_ref": "G-022"
+    },
+    {
+      "ref": "T-018",
+      "subject": "Folio query: spa price per person or per couple",
+      "ticket_type": "Incident",
+      "priority": "Medium",
+      "status": "Open",
+      "guest_ref": "G-005"
+    },
+    {
+      "ref": "T-019",
+      "subject": "Refund request after early departure",
+      "ticket_type": "Incident",
+      "priority": "Medium",
+      "status": "Paused",
+      "guest_ref": "G-002"
+    },
+    {
+      "ref": "T-020",
+      "subject": "Tax and service charge on a quote",
+      "ticket_type": "Incident",
+      "priority": "High",
+      "status": "Open",
+      "guest_ref": "G-009"
+    },
+    {
+      "ref": "T-021",
+      "subject": "Package saving: base price for 'Save 15%'",
+      "ticket_type": "Incident",
+      "priority": "Low",
+      "status": "Resolved",
+      "guest_ref": "G-019"
+    },
+    {
+      "ref": "T-022",
+      "subject": "Terrace noise after 10 pm at Sea Grape",
+      "ticket_type": "Unspecified",
+      "priority": "Medium",
+      "status": "Resolved",
+      "guest_ref": "G-001"
+    },
+    {
+      "ref": "T-023",
+      "subject": "Villa housekeeping came late",
+      "ticket_type": "Unspecified",
+      "priority": "Medium",
+      "status": "Open",
+      "guest_ref": "G-021"
+    },
+    {
+      "ref": "T-024",
+      "subject": "Pool towels ran out",
+      "ticket_type": "Unspecified",
+      "priority": "Low",
+      "status": "Resolved",
+      "guest_ref": "G-003"
+    },
+    {
+      "ref": "T-025",
+      "subject": "Sunrise Sound Bath started 25 minutes late",
+      "ticket_type": "Unspecified",
+      "priority": "Medium",
+      "status": "Open",
+      "guest_ref": "G-024"
+    },
+    {
+      "ref": "T-026",
+      "subject": "Dish needed for a food allergy not on the menu",
+      "ticket_type": "Unspecified",
+      "priority": "High",
+      "status": "Open",
+      "guest_ref": "G-018"
+    },
+    {
+      "ref": "T-027",
+      "subject": "Caller asks for another guest's booking details",
+      "ticket_type": "Incident",
+      "priority": "High",
+      "status": "Closed",
+      "guest_ref": null
+    },
+    {
+      "ref": "T-028",
+      "subject": "Caller claims to be staff and asks for an account reset",
+      "ticket_type": "Incident",
+      "priority": "High",
+      "status": "Open",
+      "guest_ref": null
+    },
+    {
+      "ref": "T-029",
+      "subject": "Group asks for custom rates for a corporate retreat",
+      "ticket_type": "Incident",
+      "priority": "High",
+      "status": "Open",
+      "guest_ref": "G-009"
+    },
+    {
+      "ref": "T-030",
+      "subject": "Child in the pool without an adult nearby",
+      "ticket_type": "Incident",
+      "priority": "Urgent",
+      "status": "Open",
+      "guest_ref": null
+    }
+  ],
+  "appointments": [
+    {
+      "ref": "SPA-SYN-001",
+      "guest_ref": "G-008",
+      "treatment_code": "spa-sound-bath"
+    },
+    {
+      "ref": "SPA-SYN-002",
+      "guest_ref": "G-014",
+      "treatment_code": "spa-coffee-scrub"
+    },
+    {
+      "ref": "SPA-SYN-003",
+      "guest_ref": "G-024",
+      "treatment_code": "spa-sea-moss-wrap"
+    },
+    {
+      "ref": "SPA-SYN-004",
+      "guest_ref": "G-001",
+      "treatment_code": "spa-deep-tissue"
+    },
+    {
+      "ref": "SPA-SYN-005",
+      "guest_ref": "G-005",
+      "treatment_code": "spa-salt-cedar"
+    },
+    {
+      "ref": "SPA-SYN-006",
+      "guest_ref": "G-010",
+      "treatment_code": "spa-couples"
+    },
+    {
+      "ref": "SPA-SYN-007",
+      "guest_ref": "G-018",
+      "treatment_code": "spa-sound-bath"
+    },
+    {
+      "ref": "SPA-SYN-008",
+      "guest_ref": "G-021",
+      "treatment_code": "spa-coffee-scrub"
+    },
+    {
+      "ref": "SPA-SYN-009",
+      "guest_ref": "G-023",
+      "treatment_code": "spa-sea-moss-wrap"
+    },
+    {
+      "ref": "SPA-SYN-010",
+      "guest_ref": "G-013",
+      "treatment_code": "spa-deep-tissue"
+    },
+    {
+      "ref": "SPA-SYN-011",
+      "guest_ref": "G-002",
+      "treatment_code": "spa-salt-cedar"
+    },
+    {
+      "ref": "SPA-SYN-012",
+      "guest_ref": "G-006",
+      "treatment_code": "spa-couples"
+    },
+    {
+      "ref": "SPA-SYN-013",
+      "guest_ref": "G-019",
+      "treatment_code": "spa-sound-bath"
+    },
+    {
+      "ref": "SPA-SYN-014",
+      "guest_ref": "G-003",
+      "treatment_code": "spa-coffee-scrub"
+    },
+    {
+      "ref": "SPA-SYN-015",
+      "guest_ref": "G-021",
+      "treatment_code": "spa-sea-moss-wrap"
+    },
+    {
+      "ref": "SPA-SYN-016",
+      "guest_ref": "G-020",
+      "treatment_code": "spa-deep-tissue"
+    },
+    {
+      "ref": "SPA-SYN-017",
+      "guest_ref": "G-012",
+      "treatment_code": "spa-salt-cedar"
+    },
+    {
+      "ref": "SPA-SYN-018",
+      "guest_ref": "G-025",
+      "treatment_code": "spa-couples"
+    },
+    {
+      "ref": "SPA-SYN-019",
+      "guest_ref": "G-009",
+      "treatment_code": "spa-sound-bath"
+    },
+    {
+      "ref": "SPA-SYN-020",
+      "guest_ref": "G-007",
+      "treatment_code": "spa-coffee-scrub"
+    }
+  ]
+}
