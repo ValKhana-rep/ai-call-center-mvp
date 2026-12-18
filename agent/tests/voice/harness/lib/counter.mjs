@@ -771,18 +771,20 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
 
 // Charges the held reservation at its worst case, marks it, and persists campaign_halt, so an unresolved call is never
 // under-counted and the campaign cannot continue. Best effort: returns false when the ledger cannot be written.
-function chargeWorstCaseBestEffort(path, reservationId, reason) {
+// A measured overrun (more minutes than the reservation) is charged in full, never clamped to the worst case (finding 1).
+function chargeWorstCaseBestEffort(path, reservationId, reason, measuredMinutes = null) {
   try {
     return withAhLedger(path, { refuseHalt: false }, (state) => {
       const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
       if (idx < 0 || state.history[idx].status !== IN_PROGRESS || state.history[idx].charged_worst_case === true) return false;
       const held = state.history[idx];
-      const entry = { ...held, charged_worst_case: true, usage_reconciled: true, usage_missing: true };
+      const m = roundMinutes(Math.max(held.worst_case_minutes, Number.isFinite(measuredMinutes) ? measuredMinutes : 0));
+      const entry = { ...held, minutes: m, charged_worst_case: true, usage_reconciled: true, usage_missing: true };
       const halt = { kind: HALTED, reason, call: held.call, reservation_id: reservationId, at: new Date().toISOString() };
       writeLedger(path, {
         ...state,
         history: state.history.map((h, i) => (i === idx ? entry : h)),
-        minutes_used: roundMinutes(state.minutes_used + held.worst_case_minutes),
+        minutes_used: roundMinutes(state.minutes_used + m),
         est_cost_usd: roundUsd(state.est_cost_usd + held.worst_case_usd),
         campaign_halt: halt,
       });
@@ -811,8 +813,8 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
     const fin = finalizeAhReservation(path, reservationId, {
       status,
       rule: stopRule,
-      // Held for review and an unproven stop: the worst case is charged, not the minutes of an unproven run.
-      minutes: heldForReview ? null : (minutes ?? null),
+      // An unproven run is charged its worst case (finalize does that); a measured overrun is still charged in full (finding 1).
+      minutes: minutes ?? null,
       failure: preWorkFailure ? { ...failure, heldForReview } : null,
       overrunHalt: true,
       haltReason: unprovenOutcome ? haltText : null,
@@ -830,7 +832,7 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
     };
   } catch (err) {
     const msg = String(err && err.message ? err.message : err).slice(0, 160);
-    const charged = chargeWorstCaseBestEffort(path, reservationId, `shutdown or log coverage not proven (${status ?? "no outcome"})`);
+    const charged = chargeWorstCaseBestEffort(path, reservationId, `shutdown or log coverage not proven (${status ?? "no outcome"})`, minutes);
     const halted = writeHaltMarker(path, { reason: "finalize failed", reservation_id: reservationId, outcome: status ?? "HELD", stop_rule: stopRule });
     return {
       recorded: false,
