@@ -20,7 +20,7 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason } from "./lib/counter.mjs";
 import { AH_CAMPAIGN, AH_SPEND, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
 import { createCallUsageWatcher, measuredCallUsd } from "./lib/usage.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
@@ -66,7 +66,15 @@ function parseArgs(argv) {
     // Operator commands (S2-7 Sol r12): each runs alone and charges no call.
     else if (a === "--resolve-halt-marker") out.operator = { kind: "resolve-marker", note: argv[++i] ?? "" };
     else if (a === "--accept-canary") out.operator = { kind: "accept-canary", note: argv[++i] ?? "" };
-    else if (a === "--reserve-shared-cost") out.operator = { kind: "reserve-shared", sharedKind: argv[++i] ?? "", usd: Number(argv[++i]) };
+    else if (a === "--reserve-shared-cost") {
+      // --reserve-shared-cost <kind> <maxUsd> [<maxTokens> <ratePerMillionUsd>]: the bound is REQUIRED (F2); wren-extra adds tokens x rate.
+      const sharedKind = argv[++i] ?? "";
+      const maxUsd = Number(argv[++i]);
+      const more = argv[i + 1] !== undefined && !String(argv[i + 1]).startsWith("--");
+      const maxTokens = more ? Number(argv[++i]) : null;
+      const ratePerMillionUsd = more ? Number(argv[++i]) : null;
+      out.operator = { kind: "reserve-shared", sharedKind, maxUsd, maxTokens, ratePerMillionUsd };
+    }
     else if (a === "--settle-shared-cost") {
       const id = argv[++i] ?? "";
       const next = argv[i + 1];
@@ -116,8 +124,8 @@ async function main(args) {
       return 0;
     }
     if (op.kind === "reserve-shared") {
-      const r = reserveAhSharedCost(path, { kind: op.sharedKind, usd: op.usd });
-      console.log(`shared cost reserved: ${r.id} (US$${r.usd})`);
+      const r = reserveAhSharedCost(path, { kind: op.sharedKind, maxUsd: Number.isFinite(op.maxUsd) ? op.maxUsd : null, maxTokens: op.maxTokens, ratePerMillionUsd: op.ratePerMillionUsd });
+      console.log(`shared cost reserved: ${r.id} (US$${r.usd}); the work MUST be bounded to US$${r.boundUsd} (a measured cost above it halts the campaign)`);
       return 0;
     }
     const r = settleAhSharedCost(path, op.id, { measuredUsd: op.usd });
@@ -563,6 +571,8 @@ async function main(args) {
       await dispatchGuarded({
         monitor: stopWatch,
         stopped: stopObserved,
+        // F4: the durable halt state (marker file, ledger campaign_halt) is checked at every post-reservation gate.
+        durableHalt: campaignId === AH_CAMPAIGN.id ? () => durableHaltReason(ledgerPath) : null,
         mint: async () => {
           const token = await mintParticipantToken({
             room,
@@ -756,7 +766,7 @@ async function main(args) {
     const spendStop = spendReason ?? (usageEvidence && usageEvidence.workerStop ? usageEvidence.workerStop.reason : null);
     if (spendStop) verdict.spend_stop = redact(String(spendStop)).slice(0, 40);
     const evidenceSummary = usageEvidence
-      ? { maxPrompt: usageEvidence.maxPrompt, generations: usageEvidence.final ? usageEvidence.final.generations : null, events: usageEvidence.turns, foreignRecords: usageEvidence.foreignCount }
+      ? { maxPrompt: usageEvidence.maxPrompt, generations: usageEvidence.final ? usageEvidence.final.generations : null, events: usageEvidence.turns, budgetSeen: Boolean(usageEvidence.budget), foreignRecords: usageEvidence.foreignCount }
       : null;
     const fin = campaignId === AH_CAMPAIGN.id
       ? settleAhRun(ledgerPath, reservation.reservationId, { stopRule, logComplete, failure: preWorkFailure, minutes: elapsedMin, measuredUsd: measuredUsdNow, spendStop, evidence: evidenceSummary })

@@ -10,7 +10,7 @@ import {
   CampaignStopAndReport, CampaignHardStop, RoundSubCapReached, CallCapReached, CanaryRequired, ContextWindowUnconfirmed,
   reserveCallRecord, readCounter, haltPathFor, FAILED_STOP, DONE, IN_PROGRESS, HALTED, CampaignHalted,
   recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost,
-  writeHaltMarker, admitAhProjection, UnreconciledEntry,
+  writeHaltMarker, admitAhProjection, UnreconciledEntry, durableHaltReason, sharedCostBound,
 } from "../lib/counter.mjs";
 import { parseCallUsageLine, measuredCallUsd, createCallUsageWatcher } from "../lib/usage.mjs";
 import { AH_CAMPAIGN, AH_SPEND, LEGACY_CAMPAIGN_ID, roundUsd, reservedCallUsd, turnUsd, cutReserveUsd, breachAllowanceUsd } from "../lib/campaigns.mjs";
@@ -916,7 +916,7 @@ test("spend stop and call-log watcher (spec 3.1, 3.2): a stop for another room i
 
 // ---- Constants and admission (spec 1, 4.1 items 2 and 4) -------------------------------------------------------------------
 const reserve = (path, opts) => reserveAhCall(path, opts);
-const EV = { maxPrompt: 1000, generations: 2, events: 2, foreignRecords: 0 };
+const EV = { maxPrompt: 1000, generations: 2, events: 2, budgetSeen: true, foreignRecords: 0 };
 
 test("constants: R = US$1.56 (C + Wren reserve), A = 2 x full-window turn at the assumed 131,072 tokens, stop line admits est < 4.94", () => {
   assert.equal(reservedCallUsd(), 1.56);
@@ -1089,7 +1089,7 @@ test("AH stop line: a projection of exactly US$6.50 is refused (reaches, not onl
 
 test("shared cost (spec 3.5): an open shared reservation blocks a call and raises the projection; settling charges the measured cost", () => {
   const path = ahLedger({ canary: { passed: true } });
-  const shared = reserveAhSharedCost(path, { kind: "tts-lines", usd: 0.5, contextTokens: CTX });
+  const shared = reserveAhSharedCost(path, { kind: "tts-lines", maxUsd: 0.5, contextTokens: CTX });
   assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), /shared cost/);
   assert.equal(settleAhSharedCost(path, shared.id, { measuredUsd: 0.3 }).estCostUsd, 0.3);
   assert.equal(reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }).calls, 1);
@@ -1749,4 +1749,167 @@ test("legacy entry with no reconciliation marker refuses (UnreconciledEntry); a 
   assert.throws(() => reserve(legacy, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), UnreconciledEntry);
   const shown = ahLedger({ canary: { passed: true }, calls: 1, est_cost_usd: 0.03, history: [{ call: "AH-01", reservation_id: "legacy-2", round: 1, status: DONE, minutes: 0, usd: 0.03, worst_case_usd: 1.56, usage_reconciled: true }] });
   assert.equal(reserve(shown, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }).calls, 2);
+});
+
+// ---- Sol round 2 (PR #120, findings 1 harness half, 2, 3, 4, 5) --------------------------------------------------------
+const seededResolvedHalt = (extra = {}) => ahLedger({
+  canary: { passed: true },
+  campaign_halt: { kind: "provider-stop", reason: "older provider stop", id: "old-halt", at: "2026-12-18T00:00:00Z" },
+  owner_resolution: "owner reviewed the older stop and proceeds",
+  owner_resolution_for: "old-halt",
+  ...extra,
+});
+
+test("F2: a shared reservation needs an enforceable bound; the free TTS model still needs an explicit maxUsd", () => {
+  const path = ahLedger({ canary: { passed: true } });
+  assert.throws(() => reserveAhSharedCost(path, { kind: "tts-lines", usd: 0.1, contextTokens: CTX }), /maxUsd/);
+  assert.throws(() => reserveAhSharedCost(path, { kind: "wren-extra", maxUsd: 0.1, contextTokens: CTX }), /maxTokens/);
+  assert.throws(() => reserveAhSharedCost(path, { kind: "wren-extra", maxTokens: 1000, contextTokens: CTX }), /OpenRouter rate/);
+  // wren-extra: max tokens x rate (0.005), capped by the default Wren reserve (0.02) or a passed bound.
+  assert.equal(sharedCostBound({ kind: "wren-extra", maxTokens: 1000, ratePerMillionUsd: 5 }), 0.005);
+  assert.equal(sharedCostBound({ kind: "wren-extra", maxTokens: 100000, ratePerMillionUsd: 5 }), AH_SPEND.wrenReservePerRunUsd);
+  assert.equal(sharedCostBound({ kind: "wren-extra", maxTokens: 100000, ratePerMillionUsd: 5, maxUsd: 0.1 }), 0.1);
+  const r = reserveAhSharedCost(path, { kind: "tts-lines", maxUsd: 0.1, contextTokens: CTX });
+  assert.equal(r.boundUsd, 0.1, "the caller receives the bound it must enforce on the work");
+  assert.equal(readCounter(path).shared_costs[0].bound_usd, 0.1);
+});
+
+test("F2: a US$0.10 shared reservation settled at US$8.00 halts (shared-overrun), writes the marker and refuses the next call", () => {
+  const path = ahLedger({ canary: { passed: true } });
+  const r = reserveAhSharedCost(path, { kind: "tts-lines", maxUsd: 0.1, contextTokens: CTX });
+  const out = settleAhSharedCost(path, r.id, { measuredUsd: 8 });
+  assert.equal(out.halt, "shared-overrun");
+  assert.equal(out.charged, 8, "the measured amount is charged, never clamped");
+  const s = readCounter(path);
+  assert.equal(s.campaign_halt.kind, "shared-overrun");
+  assert.equal(existsSync(haltPathFor(path)), true, "the breach writes the halt marker");
+  assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  assert.throws(() => clearAhCampaignHalt(path, "owner reviewed the shared overrun"), /halt marker/);
+});
+
+test("F2c: an older resolved halt does not hide a settlement that crosses US$6.50; the fresh halt drops the old resolution", () => {
+  const sharedPath = seededResolvedHalt({ est_cost_usd: 6.48, shared_costs: [{ id: "sh1", kind: "tts-lines", usd: 0.05, status: IN_PROGRESS }] });
+  const out = settleAhSharedCost(sharedPath, "sh1", { measuredUsd: 0.05 });
+  assert.equal(out.halt, "stop-and-report");
+  let s = readCounter(sharedPath);
+  assert.equal(s.campaign_halt.kind, "stop-and-report");
+  assert.equal(s.owner_resolution, undefined, "the old resolution is deleted");
+  assert.equal(s.superseded_halts.length, 1);
+  assert.throws(() => reserve(sharedPath, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  // The same through a call finalize.
+  const callPath = seededResolvedHalt({
+    est_cost_usd: 5.0, calls: 1,
+    history: [{ call: "AH-02", reservation_id: "res1", status: IN_PROGRESS, round: 1, worst_case_seconds: 360, worst_case_minutes: 6, worst_case_usd: 1.56, shared_reserve_usd: 0.02 }],
+  });
+  const fin = finalizeAhReservation(callPath, "res1", { status: DONE, minutes: 1, measuredUsd: 1.5, evidence: EV });
+  assert.equal(fin.halt, "stop-and-report");
+  s = readCounter(callPath);
+  assert.equal(s.campaign_halt.kind, "stop-and-report");
+  assert.equal(s.owner_resolution, undefined);
+  assert.throws(() => reserve(callPath, { callId: "AH-03", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+});
+
+test("F2c: a total above US$7.50 persists a fresh hard-cap halt and writes the marker", () => {
+  const path = seededResolvedHalt({ est_cost_usd: 7.45, shared_costs: [{ id: "sh2", kind: "tts-lines", usd: 0.1, status: IN_PROGRESS }] });
+  const out = settleAhSharedCost(path, "sh2", { measuredUsd: 0.1 });
+  assert.equal(out.halt, "hard-cap-exceeded");
+  assert.equal(existsSync(haltPathFor(path)), true);
+  assert.equal(readCounter(path).owner_resolution, undefined);
+});
+
+test("F3: a resolved old provider halt plus a newly resolved marker still refuses AH-01 until its own --clear-campaign-halt", () => {
+  const path = ahLedger();
+  recordAhProviderStop(path, { rule: "quota" });
+  clearAhCampaignHalt(path, "owner reviewed the first provider stop");
+  assert.equal(reserve(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 }).calls, 1, "the cleared halt lets the canary reserve");
+  // Reset to an empty ledger holding the cleared halt, then a runner that died before the ledger write leaves only a marker.
+  const path2 = ahLedger();
+  recordAhProviderStop(path2, { rule: "quota" });
+  clearAhCampaignHalt(path2, "owner reviewed the first provider stop");
+  assert.equal(writeHaltMarker(path2, { reason: "provider-stop", rule: "rate-limit" }), true);
+  resolveHaltMarker(path2, "owner reviewed the marker and recorded it");
+  const s = readCounter(path2);
+  assert.equal(s.campaign_halt.rule, "rate-limit", "the marker's halt replaced the resolved one");
+  assert.equal(s.owner_resolution, undefined, "the prior resolution is deleted");
+  assert.throws(() => reserve(path2, { callId: "AH-01", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  clearAhCampaignHalt(path2, "owner reviewed the second provider stop");
+  assert.equal(reserve(path2, { callId: "AH-01", round: 1, worstCaseSeconds: 360 }).calls, 1);
+});
+
+test("F3: a resolution bound to an older halt is not current for a newer halt", () => {
+  const path = seededResolvedHalt({ campaign_halt: { kind: "stop-and-report", reason: "newer", id: "new-halt", at: "2026-12-18T01:00:00Z" } });
+  assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  assert.equal(summarizeAhLedger(path).halted, true);
+});
+
+test("F4: a halt marker written after the reservation stops the token mint and Connect; the durable check also sees a ledger halt", async () => {
+  const path = ahLedger();
+  const r = reserve(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  assert.equal(durableHaltReason(path), null);
+  assert.equal(writeHaltMarker(path, { reason: "provider-stop", rule: "quota", by: "another runner" }), true);
+  const calls = [];
+  await assert.rejects(dispatchGuarded({
+    stopped: () => false,
+    durableHalt: () => durableHaltReason(path),
+    mint: async () => { calls.push("mint"); return "t"; },
+    fillUrl: async () => calls.push("url"),
+    fillToken: async () => calls.push("token"),
+    click: async () => calls.push("click"),
+  }), /halt marker present/);
+  assert.deepEqual(calls, [], "no mint and no Connect");
+  // The reservation is finalized as not dispatched (a pre-work failure, no scenario work).
+  const fin = settleAhRun(path, r.reservationId, { logComplete: true, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false }, measuredUsd: null, evidence: null });
+  assert.equal(fin.recorded, true);
+  assert.equal(readCounter(path).history[0].scenario_work_started, false);
+  // A ledger campaign_halt written after the reservation is seen too, but a resolved one is not.
+  const p2 = ahLedger();
+  reserve(p2, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  const st = readCounter(p2);
+  writeFileSync(p2, JSON.stringify({ ...st, campaign_halt: { kind: "provider-stop", id: "h1", at: "x" } }));
+  assert.match(durableHaltReason(p2), /campaign_halt/);
+  writeFileSync(p2, JSON.stringify({ ...st, campaign_halt: { kind: "provider-stop", id: "h1", at: "x" }, owner_resolution: "owner reviewed it all", owner_resolution_for: "h1" }));
+  assert.equal(durableHaltReason(p2), null);
+});
+
+test("F5: AH-01 settled at US$1.60 does not pass the canary; AH-02 stays refused after the halt is cleared until --accept-canary", () => {
+  const path = ahLedger();
+  const { out } = runCall(path, { callId: "AH-01", measuredUsd: 1.6 });
+  assert.equal(out.halt, "ceiling-breach");
+  const s = readCounter(path);
+  assert.equal(s.canary.passed, false);
+  assert.equal(existsSync(haltPathFor(path)), true, "the breach marker is written");
+  resolveHaltMarker(path, "owner reviewed the ceiling breach marker");
+  clearAhCampaignHalt(path, "owner reviewed the ceiling breach and proceeds");
+  assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CanaryRequired);
+  acceptCanary(path, "owner accepts the canary after Council review");
+  assert.equal(reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }).calls, 2);
+});
+
+test("F5: a breach that coincides with an overrun still writes the breach marker", () => {
+  const path = ahLedger({ canary: { passed: true } });
+  const r = reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 });
+  const out = settleAhRun(path, r.reservationId, { logComplete: true, minutes: 99, measuredUsd: 1.6, evidence: EV });
+  assert.equal(out.halt, HALTED, "the overrun stays the primary halt");
+  assert.equal(existsSync(haltPathFor(path)), true, "the breach marker is written anyway");
+  assert.equal(JSON.parse(readFileSync(haltPathFor(path), "utf8")).reason, "ceiling-breach");
+});
+
+test("F1 (harness): the canary needs positive usage evidence; an all-zero final, zero turn events or no budget line fail it", () => {
+  const cases = [
+    ["all-zero measured usage", { measuredUsd: 0, evidence: EV }],
+    ["zero turn events", { measuredUsd: 0.01, evidence: { ...EV, events: 0 } }],
+    ["zero generations", { measuredUsd: 0.01, evidence: { ...EV, generations: 0 } }],
+    ["no budget line", { measuredUsd: 0.01, evidence: { ...EV, budgetSeen: false } }],
+  ];
+  for (const [name, opts] of cases) {
+    const path = ahLedger();
+    const { out } = runCall(path, { callId: "AH-01", ...opts });
+    assert.equal(readCounter(path).canary.passed, false, `${name}: canary not passed`);
+    assert.equal(readCounter(path).canary.rerun_pending, false, `${name}: not re-runnable`);
+    assert.equal(out.halt, "canary-failed", name);
+    assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  }
+  const ok = ahLedger();
+  runCall(ok, { callId: "AH-01", measuredUsd: 0.01 });
+  assert.equal(readCounter(ok).canary.passed, true, "positive evidence passes");
 });
