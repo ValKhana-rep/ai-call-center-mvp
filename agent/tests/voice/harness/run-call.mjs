@@ -20,7 +20,7 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, recordAhMeasuredBound } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, recordAhMeasuredBound, reconcileAhUsage, haltAhUsageMissing } from "./lib/counter.mjs";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
 import { createCallUsageWatcher, measuredCallUsd } from "./lib/usage.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
@@ -680,23 +680,30 @@ async function main(args) {
       ledgerFailure = fin;
       verdict.failures.push({ step: "ledger", reason: "reservation not finalized; campaign halted for operator review" });
     }
-    // Sol r11 finding 2: the DONE canary's recorded usage becomes the measured per-call bound. Without it, every later
-    // reservation is refused (lib/counter.mjs measuredExtraUsd). Written once; a missing usage line leaves it unset.
-    if (campaignId === AH_CAMPAIGN.id && scenario.id === AH_CAMPAIGN.canaryCallId && fin.recorded && !fin.halted && !fin.halt) {
-      const canaryUsage = callUsageWatcher ? callUsageWatcher.usage : null;
-      if (canaryUsage === null) {
-        verdict.failures.push({ step: "ledger", reason: "canary usage line not captured; no measured per-call bound, later calls refused" });
-      } else {
-        try {
-          const bound = recordAhMeasuredBound(ledgerPath, reservation.reservationId, {
-            callId: AH_CAMPAIGN.canaryCallId,
-            usd: measuredCallUsd(canaryUsage, (Date.now() - reservedAtMs) / 60000),
-            reservedMinutes: (scenario.max_seconds + AH_CAMPAIGN.shutdownMarginSeconds) / 60,
-          });
-          log.event("measured_bound", { recorded: bound.recorded, usd: bound.usd });
-        } catch (err) {
-          verdict.failures.push({ step: "ledger", reason: `measured per-call bound not recorded (${redact(String(err && err.message ? err.message : "unknown")).slice(0, 120)}); later calls refused` });
+    // Every settled AH call is reconciled to its MEASURED cost (Hydrogen r1, owner): the ledger total becomes the larger of the
+    // reserved amount and the usage-line cost, so it never stays below what the call really cost. A missing usage line halts
+    // the campaign until an operator clear (fail closed). The DONE canary (AH-01) also records the measured per-call bound.
+    if (campaignId === AH_CAMPAIGN.id && ledgerPath && fin.recorded) {
+      const usage = callUsageWatcher ? callUsageWatcher.usage : null;
+      try {
+        if (usage === null) {
+          haltAhUsageMissing(ledgerPath, reservation.reservationId);
+          verdict.failures.push({ step: "ledger", reason: "no measured usage line for this call; reserved cost kept, campaign halted until an operator clear" });
+        } else {
+          const measuredUsd = measuredCallUsd(usage, (Date.now() - reservedAtMs) / 60000);
+          const rec = reconcileAhUsage(ledgerPath, reservation.reservationId, { measuredUsd });
+          log.event("usage_reconciled", { reconciled: rec.reconciled, usd: rec.usd });
+          if (scenario.id === AH_CAMPAIGN.canaryCallId && !fin.halted && !fin.halt) {
+            const bound = recordAhMeasuredBound(ledgerPath, reservation.reservationId, {
+              callId: AH_CAMPAIGN.canaryCallId,
+              usd: measuredUsd,
+              reservedMinutes: (scenario.max_seconds + AH_CAMPAIGN.shutdownMarginSeconds) / 60,
+            });
+            log.event("measured_bound", { recorded: bound.recorded, usd: bound.usd });
+          }
         }
+      } catch (err) {
+        verdict.failures.push({ step: "ledger", reason: `usage not reconciled into the ledger (${redact(String(err && err.message ? err.message : "unknown")).slice(0, 120)}); later calls refused` });
       }
     }
   } else if (stopRule) {

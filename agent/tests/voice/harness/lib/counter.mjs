@@ -266,7 +266,8 @@ export function settleRun(path, reservationId, { stopRule = null, logComplete })
 // Stop lines (finding 4). A reservation whose projected spend reaches US$6.50 (or passes US$7.50), or whose projected
 // Gemini-active minutes pass 300, is refused, and the refusal is PERSISTED as `campaign_halt` under the ledger lock.
 // Every later reservation is refused while campaign_halt is present and `owner_resolution` is not a non-empty string.
-// The owner sets `owner_resolution` by editing the ledger file. The harness has no command for it.
+// The owner sets `owner_resolution` with `node run-call.mjs --clear-campaign-halt "<note>"` (clearAhCampaignHalt), or by
+// editing the ledger file by hand.
 //
 // Settlement (findings 1 and 3). The measured minutes are the real elapsed time from the reservation to settlement and
 // are never clamped to the reservation. Elapsed time beyond the reserved interval is HALTED: the real minutes are charged
@@ -379,6 +380,60 @@ export function summarizeAhLedger(path) {
     // A FAILED-STOP that a re-run has superseded (rerun_by set) no longer halts the campaign.
     halted: haltActive || state.history.some((h) => h && (h.status === IN_PROGRESS || (h.status === FAILED_STOP && !h.rerun_by))),
   };
+}
+
+// Reconciles one finalized AH call to its MEASURED cost (Hydrogen r1 blocker). The call's cost becomes
+// max(reserved/charged amount, measuredUsd): the ledger total is raised by any excess and never lowered. Applies to every
+// settled call, the canary included. Writes the entry's measured_usd and usd in the same locked write, and marks it
+// usage_reconciled so a second reconciliation of the same call changes nothing. When the reconciled total reaches the
+// stop line or passes the hard cap, campaign_halt is recorded, so no later call is admitted on the old total.
+export function reconcileAhUsage(path, reservationId, { measuredUsd, when = new Date().toISOString() }) {
+  if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
+  if (!Number.isFinite(measuredUsd) || measuredUsd < 0) throw new Error("measured cost must be a non-negative number; refusing");
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
+    if (idx < 0) throw new Error("reservation id not found; refusing to reconcile");
+    const held = state.history[idx];
+    if (held.status === IN_PROGRESS) throw new Error("reservation is not finalized; refusing to reconcile");
+    if (held.usage_reconciled === true) return { reconciled: false, usd: held.usd, estCostUsd: state.est_cost_usd };
+    const charged = held.usd ?? 0;
+    const target = roundUsd(Math.max(charged, measuredUsd));
+    const delta = roundUsd(target - charged);
+    const entry = { ...held, usd: target, measured_usd: roundUsd(measuredUsd), usage_reconciled: true };
+    const next = { ...state, history: state.history.map((h, i) => (i === idx ? entry : h)), est_cost_usd: roundUsd(state.est_cost_usd + delta) };
+    if (next.est_cost_usd >= AH_CAMPAIGN.stopAndReportUsd - AH_COST_EPSILON && !next.campaign_halt) {
+      next.campaign_halt = {
+        kind: "stop-and-report",
+        reason: `reconciled cost US$${next.est_cost_usd} reaches the US$${AH_CAMPAIGN.stopAndReportUsd} stop line after measured usage of ${held.call}`,
+        call: held.call,
+        at: when,
+      };
+      delete next.owner_resolution;
+    }
+    writeLedger(path, next);
+    return { reconciled: true, usd: target, delta, estCostUsd: next.est_cost_usd };
+  });
+}
+
+// Fail closed (Hydrogen r1 / owner): a settled AH call whose usage line is missing keeps its reservation as finalized, charges
+// what was reserved, and records campaign_halt (kind usage-missing). Every later reservation is refused until an operator clear.
+export function haltAhUsageMissing(path, reservationId, { when = new Date().toISOString() } = {}) {
+  if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
+    if (idx < 0) throw new Error("reservation id not found; refusing to halt");
+    const held = state.history[idx];
+    if (held.usage_reconciled === true) return { halted: false };
+    const entry = { ...held, usage_missing: true };
+    const next = {
+      ...state,
+      history: state.history.map((h, i) => (i === idx ? entry : h)),
+      campaign_halt: { kind: "usage-missing", reason: `no measured usage line for ${held.call}; cost is the reserved amount, the campaign is halted until an operator clear`, call: held.call, reservation_id: reservationId, at: when },
+    };
+    delete next.owner_resolution;
+    writeLedger(path, next);
+    return { halted: true };
+  });
 }
 
 // Refused because a call after the canary has no measured per-call bound in the ledger (Sol r11 finding 2).

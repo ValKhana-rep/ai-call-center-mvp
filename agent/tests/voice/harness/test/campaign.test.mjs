@@ -9,7 +9,7 @@ import {
   reserveAhCall, finalizeAhReservation, settleAhRun, summarizeAhLedger, ahWorstCase, assertAhLedgerShape,
   CampaignStopAndReport, CampaignHardStop, RoundSubCapReached, CallCapReached,
   reserveCallRecord, readCounter, haltPathFor, FAILED_STOP, DONE, IN_PROGRESS, HALTED, CampaignHalted,
-  recordAhProviderStop, clearAhCampaignHalt, recordAhMeasuredBound, NoMeasuredBound,
+  recordAhProviderStop, clearAhCampaignHalt, recordAhMeasuredBound, NoMeasuredBound, reconcileAhUsage, haltAhUsageMissing,
 } from "../lib/counter.mjs";
 import { parseCallUsageLine, measuredCallUsd, createCallUsageWatcher } from "../lib/usage.mjs";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "../lib/campaigns.mjs";
@@ -1424,4 +1424,72 @@ test("usage watcher: keeps the last usage line across chunks and never stops a r
 test("canary id matches the AH scenario id format (S2-8: AH-01..AH-08)", () => {
   assert.match(AH_CAMPAIGN.canaryCallId, /^AH-0[1-8]$/);
   assert.equal(AH_CAMPAIGN.canaryCallId, "AH-01");
+});
+
+
+// Hydrogen r1 blocker: the measured cost of EVERY settled call is reconciled into the ledger total (max of reserved and measured).
+const readEst = (path) => readCounter(path).est_cost_usd;
+test("Hydrogen r1: canary measured at US$3.00 is reconciled into the total; AH-02 admitted (3.00 + 3.00 < 6.50), AH-03 refused", () => {
+  const path = ahLedger();
+  const canary = canaryWithoutBound(path); // planned at US$0.138, charged 0 minutes
+  assert.equal(reconcileAhUsage(path, canary.reservationId, { measuredUsd: 3.0 }).usd, 3);
+  assert.equal(readEst(path), 3, "the total is raised to the measured canary cost");
+  recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 3.0, reservedMinutes: 6.5 });
+  const ah2 = reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }); // projected 3.00 + 3.00 = 6.00 < 6.50
+  assert.equal(ah2.worst.usd, 3);
+  finalizeAhReservation(path, ah2.reservationId, { status: DONE, minutes: 0 });
+  // AH-02 was charged its bound-derived extra (2.862) at finalize, so reconciling to 3.00 adds only 0.138.
+  assert.equal(reconcileAhUsage(path, ah2.reservationId, { measuredUsd: 3.0 }).delta, 0.138);
+  assert.equal(readEst(path), 6, "AH-02 measured at 3.00 brings the total to 6.00");
+  assert.throws(() => reserveAhCall(path, { callId: "AH-03", round: 1, worstCaseSeconds: 360 }), CampaignHardStop, "6.00 + 3.00 = 9.00 passes the 7.50 hard cap (and so the 6.50 stop line)");
+  assert.equal(readCounter(path).calls, 2, "AH-03 is refused, not dispatched or counted");
+});
+
+test("a later call whose measured cost exceeds its reservation raises the total; a lower measure never lowers it", () => {
+  const path = ahLedger();
+  runOne(path, { callId: "AH-01", seconds: 360, minutes: 6 }); // charged 0.138 (6 min at the planning rate)
+  const ah2 = reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 });
+  finalizeAhReservation(path, ah2.reservationId, { status: DONE, minutes: 6 }); // charged 0.138
+  assert.equal(readEst(path), 0.276);
+  assert.equal(reconcileAhUsage(path, ah2.reservationId, { measuredUsd: 2.0 }).delta, 1.862);
+  assert.equal(readEst(path), 2.138, "the total rises to the measured 2.00 for AH-02");
+  assert.equal(readCounter(path).history.at(-1).usd, 2, "the entry records the reconciled cost");
+  assert.deepEqual(reconcileAhUsage(path, ah2.reservationId, { measuredUsd: 9 }), { reconciled: false, usd: 2, estCostUsd: 2.138 }, "a second reconciliation changes nothing");
+});
+
+test("reconciliation never lowers the total below the reserved amount", () => {
+  const path = ahLedger();
+  runOne(path, { callId: "AH-01", seconds: 360, minutes: 6 });
+  const before = readEst(path);
+  const r = reconcileAhUsage(path, readCounter(path).history[0].reservation_id, { measuredUsd: 0.01 });
+  assert.equal(r.usd, 0.138);
+  assert.equal(readEst(path), before);
+});
+
+test("reconciliation refuses an entry that is not finalized", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  assert.throws(() => reconcileAhUsage(path, r.reservationId, { measuredUsd: 1 }), /not finalized/);
+});
+
+test("a reconciled total that reaches the stop line persists campaign_halt, so the next call is refused", () => {
+  const path = ahLedger();
+  const canary = canaryWithoutBound(path);
+  reconcileAhUsage(path, canary.reservationId, { measuredUsd: 6.6 });
+  assert.equal(readCounter(path).campaign_halt.kind, "stop-and-report");
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+});
+
+test("a settled call with a missing usage line halts the campaign: the reservation is kept and charged, and only an operator clear resumes", () => {
+  const path = ahLedger();
+  const canary = canaryWithoutBound(path);
+  assert.deepEqual(haltAhUsageMissing(path, canary.reservationId), { halted: true });
+  const state = readCounter(path);
+  assert.equal(state.calls, 1, "the reservation is kept and counted");
+  assert.equal(state.history[0].status, DONE);
+  assert.equal(state.campaign_halt.kind, "usage-missing");
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  clearAhCampaignHalt(path, "owner reviewed the missing usage line and accepts the reserved cost");
+  recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 0.138, reservedMinutes: 6.5 });
+  assert.equal(reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }).calls, 2);
 });
