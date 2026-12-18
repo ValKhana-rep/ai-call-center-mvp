@@ -161,17 +161,19 @@
     },
   });
 
+  // Events are delivered in emit order to every listener. An emit made while a dispatch is running (a
+  // listener that hangs up, or a teardown inside a state listener) is queued and delivered after the
+  // current dispatch finishes, so no listener sees a later event before an earlier one. One queue covers
+  // every event name, so the order across names holds too.
   function createEmitter() {
     const listeners = new Map();
-    return {
-      on(name, fn) {
-        if (!listeners.has(name)) listeners.set(name, new Set());
-        listeners.get(name).add(fn);
-        return () => listeners.get(name).delete(fn);
-      },
-      emit(name, payload) {
+    const queue = [];
+    let dispatching = false;
+    function drain() {
+      while (queue.length > 0) {
+        const { name, payload } = queue.shift();
         const set = listeners.get(name);
-        if (!set) return;
+        if (!set) continue;
         for (const fn of [...set]) {
           try {
             fn(payload);
@@ -179,8 +181,26 @@
             // a failing skin must not stop the call core
           }
         }
+      }
+    }
+    return {
+      on(name, fn) {
+        if (!listeners.has(name)) listeners.set(name, new Set());
+        listeners.get(name).add(fn);
+        return () => listeners.get(name).delete(fn);
+      },
+      emit(name, payload) {
+        queue.push({ name, payload });
+        if (dispatching) return;
+        dispatching = true;
+        try {
+          drain();
+        } finally {
+          dispatching = false;
+        }
       },
       clear() {
+        queue.length = 0;
         listeners.clear();
       },
     };
@@ -414,6 +434,9 @@
       r.on(E.Reconnected, () => {
         if (room !== r) return;
         reconnecting = false;
+        // Contract acc-receptionist/1: after a reconnect the client re-reads room.metadata and applies it by
+        // the epoch rule. Metadata may have changed while the signal was down, with no metadata event.
+        applyMetadata(r.metadata);
         recompute();
       });
       r.on(E.Disconnected, (reason) => {
