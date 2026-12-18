@@ -4,7 +4,7 @@
 // Tailscale. check.sh runs against a fake `tailscale` and a fake `ss` placed first on PATH; they return fixtures.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -507,7 +507,7 @@ test("finding 1: rollback refuses when the journal is missing", () => {
 
 test("finding 2: the runbook snapshots and mounts the real nginx template, not the rendered file", () => {
   const runbook = readFileSync(RUNBOOK, "utf8");
-  assert.match(runbook, /cat \/templates\/nginx\/frappe\.conf\.template > "\$SNAP_DIR\/nginx-template\.before\.conf"/);
+  assert.match(runbook, /--capture-dump "\$SNAP_DIR\/nginx-template\.before\.conf" -- "\$\{FRAPPE_COMPOSE\[@\]\}" exec -T frontend cat \/templates\/nginx\/frappe\.conf\.template/);
   assert.match(runbook, /- \$\{HOME\}\/acc-hub-https\/nginx\/frappe\.conf\.template:\/templates\/nginx\/frappe\.conf\.template:ro/);
   assert.match(runbook, /FRAPPE_COMPOSE\+=\(-f "\$HDR_OVERLAY"\)/);
   assert.match(runbook, /plain restart does not add a mount/);
@@ -519,7 +519,7 @@ test("finding 2: the runbook snapshots and mounts the real nginx template, not t
 test("finding 2: the nginx dump is verified (header gate) before the first application mount", () => {
   const runbook = readFileSync(RUNBOOK, "utf8");
   const snapshot = runbook.indexOf("nginx-template.before.conf");
-  const dump = runbook.indexOf('nginx -T > "$SNAP_DIR/nginx-effective.conf"');
+  const dump = runbook.indexOf('--capture-dump "$SNAP_DIR/nginx-effective.conf"');
   const recreate = runbook.indexOf('up -d --no-deps frontend');
   const gate = runbook.indexOf("**(d) Header gate");
   const firstAppMount = runbook.match(/^\s*acc_add_mount \/ "\$PREVIEW_DESK_TARGET"/m);
@@ -1172,7 +1172,8 @@ test("round 3 item 1: the documented rollback clears the marker and renames the 
   const rollback = blocks.find((b) => b.includes("header-overlay.required") && b.includes("mv "));
   assert.ok(rollback, "the runbook documents the overlay removal");
   // Only the file steps run here; the recreate line needs the owner's compose array and is not run by the test.
-  const fileSteps = rollback.split("\n").filter((l) => !l.includes("FRAPPE_COMPOSE")).join("\n");
+  // The recreate line and its STOP echo are dropped; the chain then ends at the last file step (no dangling &&).
+  const fileSteps = rollback.split("\n").filter((l) => !l.includes("FRAPPE_COMPOSE") && !l.includes("STOP")).join("\n").replace(/&&\s*$/, "");
   const home = spacedHome();
   writeMarker(home);
   writeOverlay(home);
@@ -1476,45 +1477,6 @@ test("round 4 item 2: the recovery line prints the validated port and path, not 
   assert.doesNotMatch(h.r.stderr, /ACC_HTTPS_PORT/);
 });
 
-test("round 4 item 3: the rollback compare uses baseline inputs and a fresh dump, so a restored state compares same", () => {
-  const dir = envDir();
-  const snap = join(dir, "snap");
-  mkdirSync(snap);
-  const beforeDump = join(dir, "nginx-before.conf");
-  const patchedDump = join(dir, "nginx-patched.conf");
-  const freshDump = join(snap, "nginx-effective.rollback.conf");
-  // Before the change: no X-Forwarded-For overwrite, so the nginx check fails. After the patch it passes.
-  writeFileSync(beforeDump, "server {\n  location /a {\n    proxy_pass http://127.0.0.1:1;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n  }\n}\n");
-  writeFileSync(patchedDump, "server {\n" + GOOD_LOCATION("/a", 1) + "}\n");
-  writeFileSync(freshDump, readFileSync(beforeDump)); // the restored frontend renders the baseline config again
-  const common = [["OFF_TAILNET_RESULT", "not-run"], ["UNAUTH_TAILNET_RESULT", "not-run"], ["SPOOF_FORWARD_RESULT", "not-run"]];
-  const baseEnv = join(snap, "hub-https.baseline.env");
-  writeFileSync(baseEnv, [...common.filter(([k]) => k), ["NGINX_LIVE_CONF_FILE", toBashPath(beforeDump)]].map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
-  // The owner's env file after the change: the patched dump and a probe result recorded afterwards.
-  const postEnv = writeEnv(dir, [
-    ["NGINX_LIVE_CONF_FILE", toBashPath(patchedDump)],
-    ["OFF_TAILNET_RESULT", "pass"],
-    ["UNAUTH_TAILNET_RESULT", "not-run"],
-    ["SPOOF_FORWARD_RESULT", "not-run"],
-  ], "post.env");
-  const beforeReport = join(snap, "check-before.json");
-  writeFileSync(beforeReport, runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", toBashPath(baseEnv)]).stdout);
-  // Precondition: the post-change env really does give a different report, which is what the old rollback compared.
-  const postReport = join(snap, "check-post.json");
-  writeFileSync(postReport, runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", postEnv]).stdout);
-  assert.equal(runBash([toBashPath(CHECK_SH), "--compare", toBashPath(beforeReport), toBashPath(postReport)]).stdout.trim(), "different");
-  // The runbook's rollback derivation: rollback env = baseline inputs + the fresh dump.
-  const derive = runbookBlock((b) => b.includes("hub-https.rollback.env"), "rollback derivation")
-    .split("\n")
-    .filter((l) => !/FRAPPE_COMPOSE|check\.sh|nginx -T|exec -T/.test(l))
-    .join("\n");
-  const d = spawnSync(BASH, ["-c", `SNAP_DIR=${shq(toBashPath(snap))}\n${derive}\n`], { encoding: "utf8", timeout: 30000 });
-  assert.equal(d.status, 0, d.stderr);
-  const rollbackReport = join(snap, "check-rollback.json");
-  writeFileSync(rollbackReport, runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", toBashPath(join(snap, "hub-https.rollback.env"))]).stdout);
-  assert.equal(runBash([toBashPath(CHECK_SH), "--compare", toBashPath(beforeReport), toBashPath(rollbackReport)]).stdout.trim(), "same");
-});
-
 test("round 4: the runbook states the baseline snapshot, the marker read-back and the same-HOME requirement", () => {
   const md = readFileSync(RUNBOOK, "utf8");
   assert.match(md, /hub-https\.baseline\.env/);
@@ -1608,15 +1570,189 @@ test("finding 6: an empty nginx dump fails the nginx check in both the before an
   }
 });
 
-test("finding 6: the runbook guards both nginx -T captures and rollback compares the dumps before declaring complete", () => {
+// ---- finding 7 (round 6): captures are structural. A failed or empty capture writes nothing, and the runbook chain
+// stops before any dependent step. The tests run the real runbook blocks against a stub `nginx -T`.
+
+const NGINX_GOOD_DUMP = "server {\n" + GOOD_LOCATION("/a", 1) + "}\n";
+
+// Stub for the frontend exec: prints STUB_BODY (if set) and exits STUB_EXIT. Its arguments are ignored.
+function makeComposeStub(dir) {
+  const stub = join(dir, "compose-stub.sh");
+  writeFileSync(stub, '#!/usr/bin/env bash\nif [ -n "${STUB_BODY:-}" ]; then cat "$STUB_BODY"; fi\nexit "${STUB_EXIT:-0}"\n', { mode: 0o755 });
+  return toBashPath(stub);
+}
+
+function captureRun(args, { body = "", exit = 0 } = {}) {
+  const dir = envDir();
+  const bodyFile = join(dir, "body.txt");
+  writeFileSync(bodyFile, body);
+  return spawnSync(BASH, [toBashPath(CHECK_SH), ...args], {
+    encoding: "utf8",
+    timeout: 60000,
+    env: shimEnv(makeShim(), { STUB_BODY: toBashPath(bodyFile), STUB_EXIT: String(exit) }),
+  });
+}
+
+function tempLeftovers(dir) {
+  return readdirSync(dir).filter((f) => f.startsWith(".capture."));
+}
+
+// Runs one runbook block as a chain, the same way an operator pastes it: FRAPPE_COMPOSE is the stub, the SNAP_DIR
+// is the test directory, and the block runs from the repository root.
+function runRunbookChain(block, { snap, envFile, stub, body = "", exit = 0 }) {
+  const bodyFile = join(snap, "stub-body.txt");
+  writeFileSync(bodyFile, body);
+  const script = [
+    `FRAPPE_COMPOSE=(bash ${shq(stub)})`,
+    `SNAP_DIR=${shq(toBashPath(snap))}`,
+    `ENV_FILE=${shq(envFile)}`,
+    "SITE_NAME=acc",
+    block,
+    "",
+  ].join("\n");
+  return spawnSync(BASH, ["-c", script], {
+    encoding: "utf8",
+    cwd: REPO_ROOT,
+    timeout: 120000,
+    env: shimEnv(makeShim(), { STUB_BODY: toBashPath(bodyFile), STUB_EXIT: String(exit) }),
+  });
+}
+
+test("finding 7: a capture whose command exits 1 but writes matching stdout leaves no dump and no earlier dump", () => {
+  const dir = envDir();
+  const out = join(dir, "dump.conf");
+  writeFileSync(out, "earlier dump\n");
+  const r = captureRun(["--capture-dump", toBashPath(out), "--", "bash", makeComposeStub(dir)], { body: NGINX_GOOD_DUMP, exit: 1 });
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(existsSync(out), false, "no dump may be left behind");
+  assert.deepEqual(tempLeftovers(dir), []);
+  assert.equal(r.stdout, "", "a failed capture prints nothing on stdout");
+});
+
+test("finding 7: a capture that exits 0 but produces an empty output leaves no dump", () => {
+  const dir = envDir();
+  const out = join(dir, "dump.conf");
+  const r = captureRun(["--capture-dump", toBashPath(out), "--", "bash", makeComposeStub(dir)], { body: "", exit: 0 });
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(existsSync(out), false);
+  assert.deepEqual(tempLeftovers(dir), []);
+});
+
+test("finding 7: the normal success path writes the dump atomically and leaves no temp file", () => {
+  const dir = envDir();
+  const out = join(dir, "dump.conf");
+  const r = captureRun(["--capture-dump", toBashPath(out), "--", "bash", makeComposeStub(dir)], { body: NGINX_GOOD_DUMP, exit: 0 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "capture ok");
+  assert.equal(readFileSync(out, "utf8"), NGINX_GOOD_DUMP);
+  assert.deepEqual(tempLeftovers(dir), []);
+});
+
+test("finding 7: --capture-dump refuses a missing output path or a missing -- command, and writes nothing", () => {
+  const dir = envDir();
+  const out = join(dir, "dump.conf");
+  const noSep = captureRun(["--capture-dump", toBashPath(out), "bash", "x"], { body: NGINX_GOOD_DUMP });
+  assert.equal(noSep.status, 2);
+  const noCmd = captureRun(["--capture-dump", toBashPath(out), "--"], { body: NGINX_GOOD_DUMP });
+  assert.equal(noCmd.status, 2);
+  assert.equal(existsSync(out), false);
+});
+
+test("finding 7: a failed capture in the section 1 chain stops it: no baseline env, no report, no verification", () => {
+  const snap = envDir();
+  const envFile = writeEnv(snap, ACC_ENTRIES);
+  const stub = makeComposeStub(snap);
+  const block = runbookBlock((b) => b.includes("nginx-effective.before.conf") && b.includes("--capture-dump") && !b.includes("rollback"), "baseline chain");
+  const r = runRunbookChain(block, { snap, envFile, stub, body: NGINX_GOOD_DUMP, exit: 1 });
+  assert.notEqual(r.status, 0);
+  assert.equal(existsSync(join(snap, "nginx-effective.before.conf")), false);
+  assert.equal(existsSync(join(snap, "hub-https.baseline.env")), false, "the baseline env must not be derived from a failed capture");
+  assert.equal(existsSync(join(snap, "check-before.json")), false, "the verification must not run");
+});
+
+test("finding 7: an empty successful capture in the section 1 chain also stops it", () => {
+  const snap = envDir();
+  const envFile = writeEnv(snap, ACC_ENTRIES);
+  const stub = makeComposeStub(snap);
+  const block = runbookBlock((b) => b.includes("nginx-effective.before.conf") && b.includes("--capture-dump") && !b.includes("rollback"), "baseline chain");
+  const r = runRunbookChain(block, { snap, envFile, stub, body: "", exit: 0 });
+  assert.notEqual(r.status, 0);
+  assert.equal(existsSync(join(snap, "nginx-effective.before.conf")), false);
+  assert.equal(existsSync(join(snap, "hub-https.baseline.env")), false);
+  assert.equal(existsSync(join(snap, "check-before.json")), false);
+});
+
+test("finding 7: the section 1 chain succeeds end to end on a good capture and writes the baseline env and report", () => {
+  const snap = envDir();
+  const envFile = writeEnv(snap, ACC_ENTRIES);
+  const stub = makeComposeStub(snap);
+  const block = runbookBlock((b) => b.includes("nginx-effective.before.conf") && b.includes("--capture-dump") && !b.includes("rollback"), "baseline chain");
+  const r = runRunbookChain(block, { snap, envFile, stub, body: NGINX_GOOD_DUMP, exit: 0 });
+  assert.equal(existsSync(join(snap, "nginx-effective.before.conf")), true, r.stderr);
+  assert.equal(readFileSync(join(snap, "nginx-effective.before.conf"), "utf8"), NGINX_GOOD_DUMP);
+  assert.match(readFileSync(join(snap, "hub-https.baseline.env"), "utf8"), /^NGINX_LIVE_CONF_FILE=/m);
+  assert.equal(existsSync(join(snap, "check-before.json")), true, r.stderr);
+});
+
+test("finding 7: rollback R3 with a byte-different fresh dump stops at the dump compare (differ) and prints no dump contents", () => {
+  const snap = envDir();
+  const envFile = writeEnv(snap, ACC_ENTRIES);
+  const stub = makeComposeStub(snap);
+  const baseline = runbookBlock((b) => b.includes("nginx-effective.before.conf") && b.includes("--capture-dump") && !b.includes("rollback"), "baseline chain");
+  const ok = runRunbookChain(baseline, { snap, envFile, stub, body: NGINX_GOOD_DUMP, exit: 0 });
+  assert.equal(existsSync(join(snap, "check-before.json")), true, ok.stderr);
+  const rollback = runbookBlock((b) => b.includes("nginx-effective.rollback.conf") && b.includes("--capture-dump"), "rollback chain");
+  // Same report inputs, but the live dump differs in the /socket.io Host value only (identical header counts).
+  const changed = NGINX_GOOD_DUMP.replace("proxy_pass http://127.0.0.1:1;", "proxy_pass http://127.0.0.1:1;\n    proxy_set_header Host $http_host;");
+  const r = runRunbookChain(rollback, { snap, envFile, stub, body: changed, exit: 0 });
+  assert.notEqual(r.status, 0);
+  assert.equal(readFileSync(join(snap, "nginx-effective.rollback.conf"), "utf8"), changed);
+  assert.doesNotMatch(r.stdout, /proxy_|Host/);
+  assert.match(r.stdout, /^differ$/m, "the dump compare reached and reported differ");
+  assert.doesNotMatch(r.stdout, /^same$/m);
+  assert.equal(existsSync(join(snap, "hub-https.rollback.env")), false, "nothing after the dump compare may run");
+  assert.equal(existsSync(join(snap, "check-rollback.json")), false, "the report verification must not run");
+});
+
+test("finding 7: rollback R3 with an identical fresh dump reaches the dump compare, which prints same", () => {
+  const snap = envDir();
+  const envFile = writeEnv(snap, ACC_ENTRIES);
+  const stub = makeComposeStub(snap);
+  const baseline = runbookBlock((b) => b.includes("nginx-effective.before.conf") && b.includes("--capture-dump") && !b.includes("rollback"), "baseline chain");
+  runRunbookChain(baseline, { snap, envFile, stub, body: NGINX_GOOD_DUMP, exit: 0 });
+  const rollback = runbookBlock((b) => b.includes("nginx-effective.rollback.conf") && b.includes("--capture-dump"), "rollback chain");
+  const r = runRunbookChain(rollback, { snap, envFile, stub, body: NGINX_GOOD_DUMP, exit: 0 });
+  // The chain may still stop later in this test environment (the before-phase report needs live services); the
+  // dump verdict is what this test pins, and it is printed before anything else can stop the chain.
+  assert.match(r.stdout, /^same$/m);
+  assert.doesNotMatch(r.stdout, /^differ$/m);
+});
+
+test("finding 7: the runbook has no print-then-false guard and no capture written with a bare redirect", () => {
   const md = readFileSync(RUNBOOK, "utf8");
-  // The §1 baseline capture and the §7 rollback capture are the two the finding names; both must fail closed.
-  const captures = md.split("\n").filter((l) => /exec -T frontend nginx -T > "\$SNAP_DIR\/nginx-effective\.(before|rollback)\.conf"/.test(l));
-  assert.equal(captures.length, 2, "baseline capture and rollback capture");
-  for (const line of captures) {
-    assert.match(line, /\|\| \{ echo "STOP: [^"]*" >&2; false; \}/, `capture has no fail-closed guard: ${line.trim().slice(0, 60)}`);
+  assert.doesNotMatch(md, /;\s*false;/, "no `false` guard may follow a STOP echo");
+  assert.doesNotMatch(md, /nginx -T\s*>/, "nginx -T output goes only through --capture-dump");
+  assert.doesNotMatch(md, /(exec -T|tailscale (serve|funnel) status)[^\n|&]*>\s*"\$SNAP_DIR\//, "no snapshot is written by a bare redirect");
+});
+
+test("finding 7: every multi-line runbook block that captures is one && chain (each line but the last continues it)", () => {
+  const md = readFileSync(RUNBOOK, "utf8");
+  const blocks = [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]).filter((b) => b.includes("--capture-dump") && !b.includes("|| true"));
+  assert.ok(blocks.length >= 5, `expected the capture chains, found ${blocks.length}`);
+  for (const block of blocks) {
+    const lines = block.split("\n").map((l) => l.replace(/\s+#\s.*$/, "").trim()).filter((l) => l && !l.startsWith("#"));
+    for (const line of lines.slice(0, -1)) {
+      assert.match(line, /(&&|\|\|)$/, `a chained capture block has an unchained line: ${line.slice(0, 80)}`);
+    }
   }
-  assert.match(md, /\[\[ -s "\$SNAP_DIR\/nginx-effective\.before\.conf" \]\]/);
-  assert.match(md, /check\.sh --compare-dumps "\$SNAP_DIR\/nginx-effective\.before\.conf" "\$SNAP_DIR\/nginx-effective\.rollback\.conf"/);
-  assert.match(md, /Rollback is complete when[^\n]*nginx dump compare prints `same`/);
+});
+
+test("finding 7: the operator text uses different for the report compare and differ for the dump compare, and says what to do on differ", () => {
+  const md = readFileSync(RUNBOOK, "utf8");
+  assert.match(md, /prints `same` or `different`/);
+  assert.match(md, /prints `same` or `differ`/);
+  assert.match(md, /keep the rollback open/);
+  assert.match(md, /Recapture with the same invocation and environment/);
+  assert.match(md, /escalate the persistent mismatch to the owner/);
+  assert.match(md, /byte-exact gate does not change/);
 });

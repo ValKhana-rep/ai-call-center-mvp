@@ -119,28 +119,29 @@ acc_remove_mounts() { # rolls back only the journal's paths that Serve still has
 ## 1. Before-snapshot (no change yet)
 
 1. Freeze the baseline inputs, then run the read-only check on them and keep the report. Every later comparison uses these copies, never the owner's env file, because the change edits that file. The baseline env is the env file with `NGINX_LIVE_CONF_FILE` pointing at the pre-change nginx dump:
+   One chain: each step runs only if the step before it succeeded. The capture writes the dump only when `nginx -T` exits 0 with output. If it fails, no dump, no baseline env and no report are written.
    ```bash
-   "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.before.conf" 2>/dev/null || { echo "STOP: baseline nginx -T failed" >&2; false; }
-   chmod 600 "$SNAP_DIR/nginx-effective.before.conf"
-   [[ -s "$SNAP_DIR/nginx-effective.before.conf" ]] || { echo "STOP: baseline nginx dump is empty" >&2; false; }
-   { grep -v '^NGINX_LIVE_CONF_FILE=' "$ENV_FILE"; printf 'NGINX_LIVE_CONF_FILE=%s\n' "$SNAP_DIR/nginx-effective.before.conf"; } > "$SNAP_DIR/hub-https.baseline.env"
-   chmod 600 "$SNAP_DIR/hub-https.baseline.env"
-   bash deploy/hub-https/check.sh --phase before --env "$SNAP_DIR/hub-https.baseline.env" --out "$SNAP_DIR/check-before.json"
+   bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.before.conf" -- "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T &&
+     { grep -v '^NGINX_LIVE_CONF_FILE=' "$ENV_FILE"; printf 'NGINX_LIVE_CONF_FILE=%s\n' "$SNAP_DIR/nginx-effective.before.conf"; } > "$SNAP_DIR/hub-https.baseline.env" &&
+     chmod 600 "$SNAP_DIR/hub-https.baseline.env" &&
+     bash deploy/hub-https/check.sh --phase before --env "$SNAP_DIR/hub-https.baseline.env" --out "$SNAP_DIR/check-before.json"
    ```
    **Gate.** Continue only if the report shows: `acc_plan` ok; `listeners` ok (`socket_table_readable` true); `acc_https_listening` false; `acc_serve_handlers` ok with `acc_port_handlers` 0 and `foreground_on_acc_port` 0; `t3_443_unchanged` ok (the 443 handler exists). Stop on any other failure you did not expect. Sections 3a and later may not start until this gate passes.
 2. Save the Serve config. This is the baseline for the 443 handler and for rollback:
    ```bash
-   tailscale serve status --json > "$SNAP_DIR/serve-before.json"
-   tailscale funnel status > "$SNAP_DIR/funnel-before.txt" || true
+   bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/serve-before.json" -- tailscale serve status --json
+   bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/funnel-before.txt" -- tailscale funnel status || true
    ```
+   The Serve capture is required: the later steps use it. Stop unless it prints `capture ok`. The Funnel capture is informational only (`check.sh` does not read it), so its line is separate and may fail without stopping.
 3. Snapshot the live-only Hub settings and the frontend's nginx **source**. The frontend's entrypoint renders its nginx config from a template at every start, so the template is the source to snapshot and to change. The rendered file is only a result. Confirm the paths first, then snapshot:
+   One chain. Every capture is written only on success (exit 0 and nonempty), so a failed read can never leave an empty snapshot for the rollback to restore.
    ```bash
-   "${FRAPPE_COMPOSE[@]}" exec -T frontend ls /templates/nginx /etc/nginx/conf.d
-   "${FRAPPE_COMPOSE[@]}" exec -T backend cat "sites/${SITE_NAME}/site_config.json" > "$SNAP_DIR/site_config.before.json"
-   "${FRAPPE_COMPOSE[@]}" exec -T backend cat sites/common_site_config.json > "$SNAP_DIR/common_site_config.before.json"
-   "${FRAPPE_COMPOSE[@]}" exec -T frontend cat /templates/nginx/frappe.conf.template > "$SNAP_DIR/nginx-template.before.conf"
-   "${FRAPPE_COMPOSE[@]}" exec -T frontend cat /etc/nginx/conf.d/frappe.conf > "$SNAP_DIR/nginx-rendered.before.conf"
-   chmod 600 "$SNAP_DIR"/*
+   "${FRAPPE_COMPOSE[@]}" exec -T frontend ls /templates/nginx /etc/nginx/conf.d &&
+     bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/site_config.before.json" -- "${FRAPPE_COMPOSE[@]}" exec -T backend cat "sites/${SITE_NAME}/site_config.json" &&
+     bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/common_site_config.before.json" -- "${FRAPPE_COMPOSE[@]}" exec -T backend cat sites/common_site_config.json &&
+     bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-template.before.conf" -- "${FRAPPE_COMPOSE[@]}" exec -T frontend cat /templates/nginx/frappe.conf.template &&
+     bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-rendered.before.conf" -- "${FRAPPE_COMPOSE[@]}" exec -T frontend cat /etc/nginx/conf.d/frappe.conf &&
+     chmod 600 "$SNAP_DIR"/*
    ```
    `FRAPPE_COMPOSE` is the array defined in `deploy/README.md` §3. Only a path may differ from these examples. Do not print these files.
 
@@ -206,20 +207,20 @@ Frappe's auth code trusts the **first** `X-Forwarded-For` value, and Serve forwa
    HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
    HDR_REQUIRED="$HOME/acc-hub-https/header-overlay.required"
    umask 077
-   # The marker is a hard prerequisite: write it, read it back, and only then recreate the frontend.
-   if printf 'required\n' > "$HDR_REQUIRED" && [ "$(cat "$HDR_REQUIRED")" = required ]; then
-     FRAPPE_COMPOSE+=(-f "$HDR_OVERLAY")
+   # One chain. The marker is a hard prerequisite: write it, read it back, and only then recreate the frontend.
+   # If the marker is not written or does not read back, nothing after it runs.
+   printf 'required\n' > "$HDR_REQUIRED" &&
+     [ "$(cat "$HDR_REQUIRED")" = required ] &&
+     FRAPPE_COMPOSE+=(-f "$HDR_OVERLAY") &&
      "${FRAPPE_COMPOSE[@]}" up -d --no-deps frontend
-   else
-     echo "STOP: the header marker was not written and read back. No frontend recreate and no Serve change may follow." >&2
-   fi
    ```
+   Do not run any Serve change (section 4) unless this chain ended with the frontend recreate succeeding.
    The recreate is needed once, because a plain restart does not add a mount. The frontend entrypoint then renders the mounted template.
 4. Dump the effective config (read-only) and point `NGINX_LIVE_CONF_FILE` at it in the env file:
    ```bash
-   "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.conf" 2>/dev/null
-   chmod 600 "$SNAP_DIR/nginx-effective.conf"
+   bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.conf" -- "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T
    ```
+   Point `NGINX_LIVE_CONF_FILE` at that file only after the capture prints `capture ok`. The file is written only when `nginx -T` exits 0 with output.
    If `check.sh` reports `identity_headers_logged` true, the offending line is in the logging include that the image builds in (`/etc/nginx/snippets/acc_logging.conf`). That is an image change, not a runbook change: stop and report it.
 
 **Note (the deploy scripts honour the overlay).** `deploy/refresh.sh` and `deploy/create-site.sh` add `$HDR_OVERLAY` to every compose call whenever `$HOME/acc-hub-https/compose.nginx-header.yaml` exists, so a frontend recreate through either script keeps the header mount. Each prints one line naming the file (the name only, never a value). The apply step, `refresh.sh` and `create-site.sh` must run under the same operator `HOME`, because the marker and the overlay both live under `$HOME/acc-hub-https`. The Hub has one operator account, and this runbook relies on it.
@@ -250,8 +251,7 @@ Each helper call adds one handler on `ACC_HTTPS_PORT`, validates it first, and r
   acc_add_mount "$WORKER_HANDOFF_PATH" "$WORKER_HANDOFF_TARGET" &&         # same-origin proxy to the worker (no direct exposure)
   acc_add_mount "$WORKER_HOLD_PATH" "$WORKER_HOLD_TARGET" &&
   acc_add_mount "$WORKER_TOKEN_PATH" "$WORKER_TOKEN_TARGET" &&
-  tailscale serve status --json > "$SNAP_DIR/serve-after.json" ||
-  echo "STOP: the batch stopped at its first failed step (marker or mount). Nothing after that step ran." >&2
+  bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/serve-after.json" -- tailscale serve status --json
 ```
 
 - If any `acc_add_mount` fails, stop and run `acc_remove_mounts` (section 7) for the mounts recorded so far.
@@ -303,40 +303,55 @@ The following are live-only on the Hub and are not in the repository: `site_conf
 
 **Never run `tailscale serve reset`, and never run a port-wide `off`** (a `--https=PORT off` without `--set-path` removes every handler on that port). The helper removes only the mounts this runbook recorded in `$SNAP_DIR/acc-mounts-added.txt`, and only where Serve still has them. Each path gets its own `--set-path` off command. The journal is never truncated.
 
+Each block below is one `&&` chain. Paste a whole block at once. A block that fails stops inside the chain, and you then run no later block until the cause is fixed. Run the blocks in order.
+
+**Block R1: remove the mounts, check Serve against the snapshot, restore the nginx source and the Hub settings, restart.**
+
 ```bash
-acc_remove_mounts
+acc_remove_mounts &&
+  bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/serve-rollback.json" -- tailscale serve status --json &&
+  cmp -s "$SNAP_DIR/serve-before.json" "$SNAP_DIR/serve-rollback.json" &&
+  cp "$SNAP_DIR/nginx-template.before.conf" "$HOME/acc-hub-https/nginx/frappe.conf.template" &&
+  "${FRAPPE_COMPOSE[@]}" cp "$SNAP_DIR/site_config.before.json" "backend:/home/frappe/frappe-bench/sites/${SITE_NAME}/site_config.json" &&
+  "${FRAPPE_COMPOSE[@]}" cp "$SNAP_DIR/common_site_config.before.json" backend:/home/frappe/frappe-bench/sites/common_site_config.json &&
+  "${FRAPPE_COMPOSE[@]}" restart backend websocket frontend
 ```
 
-If the helper stops, or the journal is missing, stop. Do not guess. Compare `tailscale serve status --json` with `serve-before.json` and remove only ACC-port paths that are absent from the before snapshot, one `--set-path` off at a time. Then:
+`cmp` prints nothing on a mismatch. If R1 stops right after the Serve capture, `serve-rollback.json` differs from `serve-before.json`: do not restore until that is resolved.
 
-1. `tailscale serve status --json` must equal `serve-before.json`. The ACC port was unused in the before snapshot, so the whole file must match.
-2. Restore the nginx **source** and the live-only Hub settings from the snapshot, then restart the services that read them:
-   ```bash
-   cp "$SNAP_DIR/nginx-template.before.conf" "$HOME/acc-hub-https/nginx/frappe.conf.template"
-   "${FRAPPE_COMPOSE[@]}" cp "$SNAP_DIR/site_config.before.json" "backend:/home/frappe/frappe-bench/sites/${SITE_NAME}/site_config.json"
-   "${FRAPPE_COMPOSE[@]}" cp "$SNAP_DIR/common_site_config.before.json" backend:/home/frappe/frappe-bench/sites/common_site_config.json
-   "${FRAPPE_COMPOSE[@]}" restart backend websocket frontend
-   ```
-   The restored template is the image's own content, so the frontend renders the original config again. Keep the overlay mounted, so the restore goes through the same source. Remove the overlay only with these steps, in this order: clear the marker first, then rename the file so no script discovers it, then recreate the frontend. Open a new shell first, so the `FRAPPE_COMPOSE` array of this shell no longer lists the overlay (rebuild it from `deploy/README.md` §3). Confirm the container paths with the `ls` in step 1 before copying. If the snapshot and the current file are identical, skip the copy.
-   ```bash
-   rm -f "$HOME/acc-hub-https/header-overlay.required"
-   if [ -e "$HOME/acc-hub-https/compose.nginx-header.yaml" ]; then mv "$HOME/acc-hub-https/compose.nginx-header.yaml" "$HOME/acc-hub-https/compose.nginx-header.yaml.removed"; fi
-   "${FRAPPE_COMPOSE[@]}" up -d --no-deps --force-recreate frontend
-   ```
-3. Check the restored state with the baseline inputs and a FRESH nginx dump, then compare with the before report. The rollback env is the baseline env with only the nginx dump replaced, so the owner's post-change env file never reaches the rollback check. The two reports differ in `generated_at` on every run, so compare with `--compare`, which ignores only that field and prints `same` or `different`:
-   ```bash
-   "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.rollback.conf" 2>/dev/null || { echo "STOP: rollback nginx -T failed" >&2; false; }
-   chmod 600 "$SNAP_DIR/nginx-effective.rollback.conf"
-   { grep -v '^NGINX_LIVE_CONF_FILE=' "$SNAP_DIR/hub-https.baseline.env"; printf 'NGINX_LIVE_CONF_FILE=%s\n' "$SNAP_DIR/nginx-effective.rollback.conf"; } > "$SNAP_DIR/hub-https.rollback.env"
-   chmod 600 "$SNAP_DIR/hub-https.rollback.env"
-   bash deploy/hub-https/check.sh --phase before --env "$SNAP_DIR/hub-https.rollback.env" --out "$SNAP_DIR/check-rollback.json"
-   bash deploy/hub-https/check.sh --compare "$SNAP_DIR/check-before.json" "$SNAP_DIR/check-rollback.json"
-   bash deploy/hub-https/check.sh --compare-dumps "$SNAP_DIR/nginx-effective.before.conf" "$SNAP_DIR/nginx-effective.rollback.conf"
-   ```
-   The report compare must print `same`. The dump compare compares the baseline dump from §1 with the fresh dump byte for byte. It prints only `same` or `differ` and the two sha256 hashes, never the dump contents. It must print `same`. Both dumps must be non-empty: `check.sh` exits 2 on an empty or missing dump, and that is a stop, not a pass. A `differ` from either compare means the rollback did not restore the before state; stop and investigate.
-   The ACC listener must be gone, the ACC port must have no Serve handler, and the 443 handler and plain-HTTP ports must match the before report.
+If `acc_remove_mounts` stops, or the journal is missing, the chain does not start. Do not guess. Compare `tailscale serve status --json` with `serve-before.json` and remove only ACC-port paths that are absent from the before snapshot, one `--set-path` off at a time. Then continue with R1 only when `serve-before.json` matches the live status.
 
-Rollback is complete when the rollback report matches the before report, the nginx dump compare prints `same`, and the T3 Code 443 handler is unchanged.
+The restored template is the image's own content, so the frontend renders the original config again. Keep the overlay mounted during R1, so the restore goes through the same source. The copies in R1 overwrite the current file with the snapshot even when the two are identical; that is harmless.
+
+**Block R2: remove the header overlay (run only in a new shell).** Open a new shell before R2, so the `FRAPPE_COMPOSE` array of that shell no longer lists the overlay. Rebuild the array from `deploy/README.md` §3 without the overlay. Clear the marker first, then rename the overlay so no script discovers it, then recreate the frontend. Confirm the container paths with the `ls` in section 1 before R1.
+
+```bash
+rm -f "$HOME/acc-hub-https/header-overlay.required" &&
+  { [ ! -e "$HOME/acc-hub-https/compose.nginx-header.yaml" ] || mv "$HOME/acc-hub-https/compose.nginx-header.yaml" "$HOME/acc-hub-https/compose.nginx-header.yaml.removed"; } &&
+  "${FRAPPE_COMPOSE[@]}" up -d --no-deps --force-recreate frontend
+```
+
+**Block R3: fresh nginx dump, compare with the baseline, compare the reports.** The rollback env is the baseline env with only the nginx dump replaced, so the owner's post-change env file never reaches the rollback check. The two reports differ in `generated_at` on every run, so they are compared with `--compare`, which ignores only that field. The two nginx dumps are compared byte for byte with `--compare-dumps`.
+
+```bash
+bash deploy/hub-https/check.sh --capture-dump "$SNAP_DIR/nginx-effective.rollback.conf" -- "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T &&
+  bash deploy/hub-https/check.sh --compare-dumps "$SNAP_DIR/nginx-effective.before.conf" "$SNAP_DIR/nginx-effective.rollback.conf" &&
+  { grep -v '^NGINX_LIVE_CONF_FILE=' "$SNAP_DIR/hub-https.baseline.env"; printf 'NGINX_LIVE_CONF_FILE=%s\n' "$SNAP_DIR/nginx-effective.rollback.conf"; } > "$SNAP_DIR/hub-https.rollback.env" &&
+  chmod 600 "$SNAP_DIR/hub-https.rollback.env" &&
+  bash deploy/hub-https/check.sh --phase before --env "$SNAP_DIR/hub-https.rollback.env" --out "$SNAP_DIR/check-rollback.json" &&
+  bash deploy/hub-https/check.sh --compare "$SNAP_DIR/check-before.json" "$SNAP_DIR/check-rollback.json"
+```
+
+- The dump compare runs first, right after the capture, so an unrelated failure in the report check can never skip it.
+- The report compare prints `same` or `different`. `different` means the rollback report does not match the before report. Stop.
+- The dump compare prints `same` or `differ`, then the two sha256 hashes. It never prints the dump contents. A missing or empty dump exits 2 (no verdict), which is a stop, not a pass.
+
+**If the dump compare prints `differ`:** keep the rollback open and do not declare it complete. Keep `nginx-effective.before.conf`, the fresh rollback dump and the baseline env, and do not delete or overwrite them. Recapture with the same invocation and environment (the same operator `HOME`, the same `FRAPPE_COMPOSE`, the same `SNAP_DIR`), using only the R3 capture line and the compare line that follows it. Inspect the two protected dumps locally on the Hub, and never paste them into chat, an issue or a change record. If a recapture still prints `differ`, escalate the persistent mismatch to the owner. The byte-exact gate does not change: rollback is complete only when the dump compare prints `same`.
+
+The ACC listener must be gone, the ACC port must have no Serve handler, and the 443 handler and plain-HTTP ports must match the before report.
+
+Rollback is complete when the report compare prints `same`, the dump compare prints `same`, and the T3 Code 443 handler is unchanged.
+
 
 ## 8. Files in this directory
 

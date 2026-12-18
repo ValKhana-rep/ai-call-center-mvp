@@ -4,8 +4,8 @@
 #   bash deploy/hub-https/check.sh --phase before|after --env <file outside the repo> [--out <report.json>]
 #   bash deploy/hub-https/check.sh --env <file outside the repo> --print-key NAME
 #
-# Never modifies anything: no tailscale, nginx, Frappe, Docker or service change. The only write is the
-# optional --out report file. The report contains booleans, numbers, fixed codes and ordinal keys only. It
+# Never modifies anything: no tailscale, nginx, Frappe, Docker or service change. The only writes are the
+# optional --out report file and the --capture-dump output file. The report contains booleans, numbers, fixed codes and ordinal keys only. It
 # never prints env values, hostnames, URLs, certificate contents or response bodies.
 #
 # --print-key prints the value of ONE allowed key, after validating it, so the runbook can read config without
@@ -27,6 +27,7 @@ Usage: check.sh --phase before|after --env <file> [--out <report.json>]
        check.sh --env <file> --print-key NAME
        check.sh --compare <report-a.json> <report-b.json>
        check.sh --compare-dumps <nginx-dump-a> <nginx-dump-b>
+       check.sh --capture-dump <out-file> -- <command> [args...]
 USAGE
 }
 
@@ -38,6 +39,7 @@ OUT=""
 PRINT_KEY=""
 COMPARE=0; COMPARE_A=""; COMPARE_B=""
 DUMPS=0; DUMP_A=""; DUMP_B=""
+CAPTURE=0; CAPTURE_OUT=""; CAPTURE_CMD=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --phase) PHASE="${2:-}"; shift 2 ;;
@@ -46,10 +48,37 @@ while [[ $# -gt 0 ]]; do
     --print-key) PRINT_KEY="${2:-}"; shift 2 ;;
     --compare) [[ $# -ge 3 ]] || die "--compare needs two report files"; COMPARE=1; COMPARE_A="$2"; COMPARE_B="$3"; shift 3 ;;
     --compare-dumps) [[ $# -ge 3 ]] || die "--compare-dumps needs two nginx dump files"; DUMPS=1; DUMP_A="$2"; DUMP_B="$3"; shift 3 ;;
+    --capture-dump)
+      # Everything after the output path is the command: --capture-dump <out> -- <command> [args...]
+      CAPTURE=1; CAPTURE_OUT="${2:-}"
+      if [[ $# -ge 2 ]]; then shift 2; else shift; fi
+      CAPTURE_CMD=("$@"); break ;;
     -h|--help) usage; exit 0 ;;
     *) echo "check.sh: unknown argument" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if (( CAPTURE == 1 )); then
+  # Runs one read-only capture (for example nginx -T in the frontend container) and writes its stdout to <out>.
+  # The output goes to a temp file in the same directory and is renamed into place only when the command exits 0
+  # and the output is nonempty. Any other outcome removes the temp file and any earlier <out>, prints no output
+  # and exits 2, so a dependent step can never read a partial or empty capture.
+  [[ -n "$CAPTURE_OUT" ]] || die "--capture-dump needs an output path"
+  [[ "${CAPTURE_CMD[0]:-}" == "--" && ${#CAPTURE_CMD[@]} -ge 2 ]] || die "--capture-dump needs -- followed by a command"
+  CAPTURE_CMD=("${CAPTURE_CMD[@]:1}")
+  capture_dir="$(dirname -- "$CAPTURE_OUT")"
+  [[ -d "$capture_dir" && -w "$capture_dir" ]] || die "--capture-dump output directory is not writable"
+  umask 077
+  capture_tmp="$(mktemp "${capture_dir}/.capture.XXXXXX")" || die "--capture-dump could not create a temp file"
+  capture_rc=0
+  "${CAPTURE_CMD[@]}" > "$capture_tmp" 2>/dev/null || capture_rc=$?
+  if (( capture_rc == 0 )) && [[ -s "$capture_tmp" ]]; then
+    if mv -f "$capture_tmp" "$CAPTURE_OUT"; then echo "capture ok"; exit 0; fi
+  fi
+  rm -f "$capture_tmp" "$CAPTURE_OUT"
+  echo "check.sh: capture failed or empty; no dump written" >&2
+  exit 2
+fi
 
 if (( COMPARE == 1 )); then
   [[ -r "$COMPARE_A" && -r "$COMPARE_B" ]] || die "--compare needs two readable report files"
