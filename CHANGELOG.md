@@ -24,6 +24,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(voice): the receptionist's room no longer publishes live transcripts to browsers (B-20)
+
+- **Finding (B-20).** livekit-agents 1.8.12 defaults `RoomOptions.text_output` to on, and the receptionist's room options set only `text_input=False`. The SDK therefore published agent and user transcripts on `lk.transcription` to every room subscriber, including staff browsers, against the rule that transcripts live only in the restricted store (Council Q18 and O-3).
+- **Fix.** `session_policy.room_options()` sets `text_output=False` beside `text_input=False`. It is the only place `RoomOptions` is built for the receptionist's `AgentSession`, and `start_session` passes it. No other behaviour changes.
+- **Tests.** `agent/tests/test_session_policy.py`: `test_the_room_text_output_is_off_so_transcripts_are_not_published_to_the_room` (the options passed to `session.start` and `room_options()` have text output off) and `test_only_the_session_policy_builds_room_options_for_the_agent_session` (a new room-options construction site anywhere in `agent/src` fails until it goes through the policy).
+
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
 - **Finding (S-2, PR #81 review triage).** When the T17 egress shape check replaced a completed Flow tool result with `flow_result_shape`, the request had no error set, so `boundary.after_request` wrote the X-08 success row for a result the model never received.
