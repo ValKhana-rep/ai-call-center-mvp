@@ -8,8 +8,9 @@ micro-dollars; no float is stored or compared.
 
 States: RESERVED (token may be used, nothing billed) -> CLAIMED (job accepted, billable) -> ENDED
 (settled with measured minutes and cost). RESERVED past its claim deadline -> RELEASED (never
-claimed, so provably unbilled). CLAIMED at worker start -> ORPHANED (charged the full reservation,
-campaign halted until ``reconcile --reservation``). Rows are never deleted.
+claimed, so provably unbilled). CLAIMED, or RESERVED inside its window, at worker start -> ORPHANED
+(charged the full reservation, campaign halted until an operator settles it). Rows are never
+deleted.
 
 Command line (no secret is ever printed):
 
@@ -41,6 +42,7 @@ from typing import Any, Final
 
 from receptionist.guest_contract import (
     AGENT_NAME,
+    AUDIO_MICROS_PER_MIN,
     CAMPAIGN_DEFAULT,
     CAMPAIGN_HARD_CAP_MICROS,
     CAMPAIGN_MAX_CALLS,
@@ -48,12 +50,16 @@ from receptionist.guest_contract import (
     CAMPAIGN_MAX_MINUTES,
     CAMPAIGN_STOP_REPORT_MICROS,
     CLAIM_GRACE_S,
-    FIXED_OVERHEAD_MICROS,
+    CONTEXT_MICROS_PER_TOKEN,
+    CONTEXT_TRIGGER_TOKENS,
     IDENTITY_PREFIX,
-    RATE_MICROS_PER_MIN,
+    MAX_TURNS_CAP,
+    MAX_TURNS_PER_MINUTE,
     ROOM_PREFIX,
     SCENARIO_CAP_MINUTES,
+    TEXT_OUT_MICROS_PER_TURN,
     TOKEN_TTL_S,
+    WREN_RESERVE_MICROS,
 )
 from receptionist.ids import new_ulid
 
@@ -129,17 +135,27 @@ def secret_hash(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
+def max_model_turns(minutes: int) -> int:
+    """max_model_turns of call-token-api.md section 6: min(40, ceil(4 x minutes))."""
+    return min(MAX_TURNS_CAP, MAX_TURNS_PER_MINUTE * minutes)
+
+
 def scenario_cost_micros(minutes: int) -> int:
-    """The conservative charge for a scenario cap: minutes at the rate, plus the fixed overhead."""
-    return minutes * RATE_MICROS_PER_MIN + FIXED_OVERHEAD_MICROS
+    """The conservative worst case reserved before any token exists (call-token-api.md section 6,
+    addendum A-1): audio for the whole cap, re-billed context, text output and the Wren chat."""
+    turns = max_model_turns(minutes)
+    audio = minutes * AUDIO_MICROS_PER_MIN
+    context = turns * CONTEXT_TRIGGER_TOKENS * CONTEXT_MICROS_PER_TOKEN
+    text_out = turns * TEXT_OUT_MICROS_PER_TURN
+    return audio + context + text_out + WREN_RESERVE_MICROS
 
 
 def settled_charge(elapsed_s: float, reserved_cost_micros: int) -> tuple[int, int]:
-    """Actual minutes (elapsed time rounded up) and cost (minutes at the rate plus overhead,
-    capped at
-    the reserved amount)."""
+    """Actual minutes (elapsed time rounded up) and cost, capped at the reserved amount. The cost
+    is audio for those minutes plus the Wren reserve. Settlement from the measured usage aggregate
+    is a later task (call-token-api.md section 6, A-2); this never charges more than reserved."""
     minutes = math.ceil(max(0.0, elapsed_s) / 60)
-    cost = min(minutes * RATE_MICROS_PER_MIN + FIXED_OVERHEAD_MICROS, reserved_cost_micros)
+    cost = min(minutes * AUDIO_MICROS_PER_MIN + WREN_RESERVE_MICROS, reserved_cost_micros)
     return minutes, cost
 
 
@@ -260,8 +276,10 @@ class Ledger:
             ).fetchone()
             if adm is None or not hmac.compare_digest(adm["secret_hash"], digest):
                 raise Refused("admission")
-            if adm["campaign"] != campaign or adm["consumed_at"] is not None:
+            if adm["campaign"] != campaign:
                 raise Refused("admission")
+            if adm["consumed_at"] is not None:
+                raise Refused("admission_used")
             if now >= adm["expires_at"]:
                 raise Refused("admission")
             active = conn.execute(
@@ -300,9 +318,13 @@ class Ledger:
                 raise Refused("cap_calls_per_run")
             if used_minutes + minutes > camp["max_minutes"]:
                 raise Refused("cap_minutes")
-            # Stop-and-report and the hard cap: the lower of the two governs admissions.
-            limit_micros = min(camp["stop_report_micros"], camp["hard_cap_micros"])
-            if used_cost + cost > limit_micros:
+            # Stop-and-report and the hard cap: the lower of the two governs admissions. A line
+            # already reached by settled spend stops admissions ("cap_stop", the wire budget_stop);
+            # a reservation the remaining dollars cannot cover is "cap_cost" (budget_exhausted).
+            stop_micros = min(camp["stop_report_micros"], camp["hard_cap_micros"])
+            if used_cost >= stop_micros:
+                raise Refused("cap_stop")
+            if used_cost + cost > stop_micros:
                 raise Refused("cap_cost")
 
             conn.execute(
@@ -415,9 +437,10 @@ class Ledger:
 
     def reconcile(self, *, now: float, startup: bool) -> dict[str, int]:
         """RESERVED past its claim deadline -> RELEASED (unbilled: the claim commits before
-        accept and
-        is refused after the deadline, in the same serialised transaction). At worker start every
-        CLAIMED row is ORPHANED and its campaign is halted: it was billable and never settled."""
+        accept and is refused after the deadline, in the same serialised transaction). At worker
+        start every CLAIMED row, and every RESERVED row still inside its window (a token may have
+        reached a room the worker can no longer see), is ORPHANED and its campaign is halted until
+        an operator settles it (call-token-api.md section 6: fail closed)."""
         counts = {"released": 0, "orphaned": 0}
         with self._tx() as conn:
             cur = conn.execute(
@@ -427,10 +450,12 @@ class Ledger:
             counts["released"] = cur.rowcount
             if startup:
                 orphans = conn.execute(
-                    "SELECT DISTINCT campaign FROM reservation WHERE state = ?", (CLAIMED,)
+                    "SELECT DISTINCT campaign FROM reservation WHERE state IN (?, ?)",
+                    (CLAIMED, RESERVED),
                 ).fetchall()
                 counts["orphaned"] = conn.execute(
-                    "UPDATE reservation SET state = ? WHERE state = ?", (ORPHANED, CLAIMED)
+                    "UPDATE reservation SET state = ? WHERE state IN (?, ?)",
+                    (ORPHANED, CLAIMED, RESERVED),
                 ).rowcount
                 for row in orphans:
                     conn.execute(

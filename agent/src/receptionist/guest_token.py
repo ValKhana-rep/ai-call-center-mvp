@@ -1,17 +1,18 @@
-"""The guest call-token endpoint (S1-3, PACKET W3 and 2.2).
+"""The guest call-token endpoint (S1-3, call-token-api.md sections 1 to 4 and 6).
 
 ``POST /azure-haven/api/call-token`` on the worker's always-on handoff listener mints ONE guest
-token for ONE reserved call. The order of work is fixed: every cheap refusal first (flag, method,
-query, origin, content type, body size, JSON), then the real client address and the rate limits,
-then the campaign admission and the reservation in one ``BEGIN IMMEDIATE`` transaction, and only
-then the token. A reservation exists before any usable token does (addendum A-1). A guest token
-can start billable work only through :func:`admit_job`, the ``on_request`` hook of the worker: a job
-is accepted only when its reservation is RESERVED, its room matches and its claim deadline has not
-passed, and the claim is committed before ``accept()``.
+token for ONE reserved call. The order of work is fixed: every cheap refusal first (method, query,
+origin, content type, body size), then the real client address and the rate limits, then the body
+and its schema, then the campaign admission and the reservation in one ``BEGIN IMMEDIATE``
+transaction, and only then the token. A reservation exists before any usable token does (addendum
+A-1). A guest token can start billable work only through :func:`admit_job`, the ``on_request`` hook
+of the worker: a job is accepted only when its reservation is RESERVED, its room matches, its claim
+deadline has not passed and its context reference (if any) is bound to that reservation and room;
+the claim is committed before ``accept()``.
 
-Every refusal is the same ``403 {"result":"refused"}`` with ``Cache-Control: no-store``. Nothing
-here logs a path, a query, a header value, a token, an admission secret, chat text or environment
-values; refusal reasons are fixed codes.
+Every refusal is ``{"error": "<code>"}`` with ``Cache-Control: no-store``, and the code is one of
+the contract's fixed codes (call-token.error.schema.json). Nothing here logs a path, a query, a
+header value, a token, an admission secret, chat text or environment values.
 """
 
 from __future__ import annotations
@@ -21,13 +22,14 @@ import inspect
 import ipaddress
 import json
 import logging
+import re
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol
 
 from aiohttp import web
 
@@ -35,14 +37,18 @@ from receptionist.config import GuestTokenSettings, HandoffSettings
 from receptionist.guest_context import ContextStore, build_context_block
 from receptionist.guest_contract import (
     ADMISSION_MAX,
+    ADMISSION_MIN,
     AGENT_NAME,
+    CONTRACT_NAME,
     DISPATCH_META_VERSION,
     GLOBAL_LIMITS,
     GLOBAL_MAX_CALL_S,
     GUEST_BODY_MAX,
     GUEST_ROUTE,
     HISTORY_MAX_TURNS,
+    PAGE_MAX,
     PER_KEY_LIMITS,
+    RESERVATION_REF_PREFIX,
     ROLE_GUEST,
     ROLE_WREN,
     TOKEN_TTL_S,
@@ -59,23 +65,60 @@ if TYPE_CHECKING:  # the worker's job types, for annotations only
 
 logger = logging.getLogger("receptionist.guest")
 
-REFUSED_BODY: Final = b'{"result":"refused"}'
 JSON_TYPE: Final = "application/json"
 READ_TIMEOUT: Final = 5.0
 PREFLIGHT_MAX_AGE: Final = "60"
-_REQUEST_KEYS: Final = frozenset({"admission", "history"})
+RETRY_AFTER_S: Final = 60  # the length of the per-client and global minute windows
+REQUEST_VERSION: Final = 1
+MAX_CHAT_DROPPED: Final = 100_000
+_REQUEST_KEYS: Final = frozenset({"v", "admission", "chat", "page"})
+_CHAT_KEYS: Final = frozenset({"v", "turns", "dropped_turns"})
 _TURN_KEYS: Final = frozenset({"role", "text"})
+_JOB_KEYS: Final = frozenset({"v", "reservation", "ctx"})
 _ROLES: Final = frozenset({ROLE_GUEST, ROLE_WREN})
-_JOB_KEYS: Final = frozenset({"v", "reservation_id"})
+_PAGE: Final = re.compile(r"/[A-Za-z0-9/_.-]*")
+_CONTEXT_REF: Final = re.compile(r"ctx-[A-Za-z0-9_-]{22}")
+_CHARSETS: Final = frozenset({"utf-8", "utf8"})
+
+# Ledger refusal reason -> (HTTP status, error code). An unknown reason is unavailable.
+_LEDGER_REFUSALS: Final[dict[str, tuple[int, str]]] = {
+    "admission": (403, "admission_invalid"),
+    "admission_used": (403, "admission_used"),
+    "campaign_halted": (503, "reconciliation_pending"),
+    "orphan_pending": (503, "reconciliation_pending"),
+    "concurrency": (503, "capacity"),
+    "cap_calls": (503, "budget_exhausted"),
+    "cap_calls_per_run": (503, "budget_exhausted"),
+    "cap_minutes": (503, "budget_exhausted"),
+    "cap_cost": (503, "budget_exhausted"),
+    "cap_stop": (503, "budget_stop"),
+}
 
 
 class Untrusted(Exception):
     """The request came from a peer that may not set a client address, or the header is invalid."""
 
 
+class Reject(Exception):
+    """One refused request: the HTTP status, the contract error code and, for 429, the wait."""
+
+    def __init__(self, status: int, code: str, *, retry_after: int | None = None) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.retry_after = retry_after
+
+
 class GuestTokenMinter(Protocol):
     def mint_guest(
-        self, *, identity: str, room: str, reservation_id: str, ttl: timedelta, agent_name: str
+        self,
+        *,
+        identity: str,
+        room: str,
+        reservation_ref: str,
+        context_ref: str | None,
+        ttl: timedelta,
+        agent_name: str,
     ) -> Secret: ...
 
 
@@ -144,46 +187,91 @@ class RateLimiter:
         )
 
 
-def parse_request(data: object) -> tuple[str, list[dict[str, str]]] | None:
-    """The exact request shape: ``admission`` and ``history``, nothing else; else ``None``."""
-    if not isinstance(data, dict) or set(data) != _REQUEST_KEYS:
-        return None
-    admission = data["admission"]
-    if not isinstance(admission, str) or not 1 <= len(admission) <= ADMISSION_MAX:
-        return None
-    history = data["history"]
-    if not isinstance(history, list) or len(history) > HISTORY_MAX_TURNS:
-        return None
-    turns: list[dict[str, str]] = []
-    for item in history:
+def _chat_turns(chat: Any) -> list[dict[str, str]]:
+    """The turns of a ``chat`` snapshot (chat-history.schema.json): exact keys, the role and size
+    limits. Anything else is ``invalid_request``."""
+    if not isinstance(chat, dict) or set(chat) != _CHAT_KEYS:
+        raise Reject(400, "invalid_request")
+    dropped = chat["dropped_turns"]
+    if type(chat["v"]) is not int or chat["v"] != REQUEST_VERSION:
+        raise Reject(400, "invalid_request")
+    if type(dropped) is not int or not 0 <= dropped <= MAX_CHAT_DROPPED:
+        raise Reject(400, "invalid_request")
+    turns = chat["turns"]
+    if not isinstance(turns, list) or len(turns) > HISTORY_MAX_TURNS:
+        raise Reject(400, "invalid_request")
+    out: list[dict[str, str]] = []
+    for item in turns:
         if not isinstance(item, dict) or set(item) != _TURN_KEYS:
-            return None
+            raise Reject(400, "invalid_request")
         role, text = item["role"], item["text"]
-        if role not in _ROLES or not isinstance(text, str) or len(text) > TURN_MAX_CHARS:
-            return None
-        turns.append({"role": role, "text": text})
+        if (
+            not isinstance(role, str)
+            or role not in _ROLES
+            or not isinstance(text, str)
+            or len(text) > TURN_MAX_CHARS
+        ):
+            raise Reject(400, "invalid_request")
+        out.append({"role": role, "text": text})
+    return out
+
+
+def parse_request(data: object) -> tuple[str, list[dict[str, str]]]:
+    """The request body (call-token.request.schema.json): ``v`` 1, ``admission`` (required, since
+    the admission mode is ``required``), an optional ``chat`` snapshot and an optional ``page``.
+    Any other field is ``unknown_field``. Returns the admission and the chat turns (empty when
+    there is no chat). Raises :class:`Reject`."""
+    if not isinstance(data, dict):
+        raise Reject(400, "invalid_request")
+    if set(data) - _REQUEST_KEYS:
+        raise Reject(400, "unknown_field")
+    if type(data.get("v")) is not int or data.get("v") != REQUEST_VERSION:
+        raise Reject(400, "invalid_request")
+    if "admission" not in data:
+        raise Reject(403, "admission_required")
+    admission = data["admission"]
+    if not isinstance(admission, str) or not ADMISSION_MIN <= len(admission) <= ADMISSION_MAX:
+        raise Reject(400, "invalid_request")
+    if "page" in data:
+        page = data["page"]
+        if not isinstance(page, str) or len(page) > PAGE_MAX or _PAGE.fullmatch(page) is None:
+            raise Reject(400, "invalid_request")
+    turns = _chat_turns(data["chat"]) if "chat" in data else []
     return admission, turns
 
 
-def reservation_id_from_metadata(metadata: object) -> str | None:
-    """The reservation id in a job's metadata, or ``None``. Exactly ``v`` 1 and the id."""
+class GuestJob(NamedTuple):
+    """The references in a job's dispatch metadata, strictly parsed."""
+
+    reservation_id: str
+    context_ref: str | None
+
+
+def guest_job_from_metadata(metadata: object) -> GuestJob | None:
+    """The dispatch metadata ``{"v":1,"reservation":"res-<ulid>","ctx":"ctx-<22>"|null}``, or
+    ``None`` for anything else (tokens.md section 4). The metadata is untrusted input."""
     if not isinstance(metadata, str):
         return None
     try:
         data = json.loads(metadata)
     except ValueError, RecursionError:
         return None
-    if (
-        not isinstance(data, dict)
-        or set(data) != _JOB_KEYS
-        or type(data["v"]) is not int
-        or data["v"] != DISPATCH_META_VERSION
+    if not isinstance(data, dict) or set(data) != _JOB_KEYS:
+        return None
+    if type(data["v"]) is not int or data["v"] != DISPATCH_META_VERSION:
+        return None
+    reference = data["reservation"]
+    if not isinstance(reference, str) or not reference.startswith(RESERVATION_REF_PREFIX):
+        return None
+    reservation_id = reference[len(RESERVATION_REF_PREFIX) :]
+    if not is_ulid(reservation_id):
+        return None
+    context_ref = data["ctx"]
+    if context_ref is not None and (
+        not isinstance(context_ref, str) or _CONTEXT_REF.fullmatch(context_ref) is None
     ):
         return None
-    rid = data["reservation_id"]
-    if not is_ulid(rid):
-        return None
-    return rid
+    return GuestJob(reservation_id, context_ref)
 
 
 class MaxDuration:
@@ -261,20 +349,12 @@ class GuestTokenEndpoint:
         self._limiter = limiter or RateLimiter()
 
     def __repr__(self) -> str:
-        return "GuestTokenEndpoint()"  # never the origin, the path or any value
+        return "GuestTokenEndpoint()"  # never the origins, the path or any value
 
     def add_routes(self, app: web.Application) -> None:
         app.router.add_route("*", GUEST_ROUTE, self.handle)
 
     # --- responses -----------------------------------------------------------------------------
-
-    def _refused(self, origin: str | None, reason: str) -> web.Response:
-        logger.debug("guest call-token refused (%s)", reason)
-        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
-        if origin == self._settings.origin:
-            headers["Access-Control-Allow-Origin"] = origin
-            headers["Vary"] = "Origin"
-        return web.Response(status=403, body=REFUSED_BODY, content_type=JSON_TYPE, headers=headers)
 
     def _cors(self, origin: str) -> dict[str, str]:
         return {
@@ -284,85 +364,140 @@ class GuestTokenEndpoint:
             "Vary": "Origin",
         }
 
+    def _error(
+        self, status: int, code: str, origin: str | None, retry_after: int | None = None
+    ) -> web.Response:
+        logger.debug("guest call-token refused (%s)", code)
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if origin is not None and origin in self._settings.origins:
+            headers.update(self._cors(origin))
+        if retry_after is not None:
+            headers["Retry-After"] = str(retry_after)
+        body = json.dumps({"error": code}, separators=(",", ":")).encode()
+        return web.Response(status=status, body=body, content_type=JSON_TYPE, headers=headers)
+
     # --- the request ---------------------------------------------------------------------------
 
     async def handle(self, request: web.Request) -> web.Response:
         if not self._enabled:
             return web.Response(status=404)
         origin = request.headers.get("Origin")
-        if request.method == "OPTIONS":
-            if origin != self._settings.origin:
-                return self._refused(origin, "preflight")
-            return web.Response(
-                status=204,
-                headers={
-                    **self._cors(origin),
-                    "Access-Control-Allow-Methods": "POST",
-                    "Access-Control-Allow-Headers": "Content-Type",
-                    "Access-Control-Max-Age": PREFLIGHT_MAX_AGE,
-                },
-            )
-        if request.method != "POST":
-            return self._refused(origin, "method")
-        if request.query_string:
-            return self._refused(origin, "query")
-        if origin != self._settings.origin:
-            return self._refused(origin, "origin")
-        content_type = (request.headers.get("Content-Type") or "").split(";", 1)[0]
-        if content_type.strip().lower() != JSON_TYPE:
-            return self._refused(origin, "content_type")
-        if request.content_length is not None and request.content_length > GUEST_BODY_MAX:
-            return self._refused(origin, "body_size")
+        allowed = origin is not None and origin in self._settings.origins
         try:
-            raw = await asyncio.wait_for(request.read(), READ_TIMEOUT)
-        except Exception:  # too large, unreadable or slow: one constant refusal
-            return self._refused(origin, "body_read")
-        if len(raw) > GUEST_BODY_MAX:
-            return self._refused(origin, "body_size")
-        try:
-            data = json.loads(raw)
-        except ValueError, RecursionError:
-            return self._refused(origin, "json")
+            if request.method == "OPTIONS":
+                if not allowed or origin is None:
+                    raise Reject(403, "origin_refused")
+                return web.Response(
+                    status=204,
+                    headers={
+                        **self._cors(origin),
+                        "Access-Control-Allow-Methods": "POST",
+                        "Access-Control-Allow-Headers": "Content-Type",
+                        "Access-Control-Max-Age": PREFLIGHT_MAX_AGE,
+                    },
+                )
+            if request.method != "POST":
+                raise Reject(405, "method_not_allowed")
+            if request.query_string:
+                raise Reject(400, "query_not_allowed")
+            if not allowed or origin is None:
+                raise Reject(403, "origin_refused")
+            self._check_content_type(request)
+            if request.content_length is not None and request.content_length > GUEST_BODY_MAX:
+                raise Reject(413, "body_too_large")
+            key = self._client_key(request)
+            if not self._limiter.allow(key):
+                raise Reject(429, "rate_limited", retry_after=RETRY_AFTER_S)
+            data = await self._read_json(request)
+            admission, history = parse_request(data)
+            block = self._context_block(history)
+            reservation = await self._reserve_or_refuse(admission)
+            return await self._mint_response(origin, reservation, block)
+        except Reject as exc:
+            return self._error(exc.status, exc.code, origin, exc.retry_after)
 
+    @staticmethod
+    def _check_content_type(request: web.Request) -> None:
+        header = request.headers.get("Content-Type") or ""
+        media, *params = (part.strip() for part in header.split(";"))
+        if media.lower() != JSON_TYPE:
+            raise Reject(415, "unsupported_media_type")
+        for param in params:
+            name, _, value = param.partition("=")
+            if name.strip().lower() == "charset" and (
+                value.strip().strip('"').lower() not in _CHARSETS
+            ):
+                raise Reject(415, "unsupported_media_type")
+
+    def _client_key(self, request: web.Request) -> str:
         try:
-            key = self._resolver.resolve(
+            return self._resolver.resolve(
                 request.remote, request.headers.getall(self._settings.real_ip_header or "", [])
             )
         except Untrusted:
-            return self._refused(origin, "peer")
-        if not self._limiter.allow(key):
-            return self._refused(origin, "rate")
+            raise Reject(400, "invalid_request") from None
 
-        parsed = parse_request(data)
-        if parsed is None:
-            return self._refused(origin, "shape")
-        admission, history = parsed
-        # The block is built before anything is written to the ledger.
-        block = build_context_block(history)
+    @staticmethod
+    async def _read_json(request: web.Request) -> object:
         try:
-            reservation = await asyncio.to_thread(self._reserve, admission)
+            raw = await asyncio.wait_for(request.read(), READ_TIMEOUT)
+        except web.HTTPRequestEntityTooLarge:
+            raise Reject(413, "body_too_large") from None
+        except Exception:  # unreadable or slow: a malformed request
+            raise Reject(400, "invalid_request") from None
+        if len(raw) > GUEST_BODY_MAX:
+            raise Reject(413, "body_too_large")
+        try:
+            return json.loads(raw)
+        except ValueError, RecursionError:
+            raise Reject(400, "invalid_request") from None
+
+    def _context_block(self, history: list[dict[str, str]]) -> str:
+        """The fenced chat block. A failure drops the context and the call proceeds without it
+        (call-token-api.md section 4, step 4)."""
+        if not history:
+            return ""
+        try:
+            return build_context_block(history)
+        except Exception as exc:
+            logger.error("guest chat context dropped (%s)", type(exc).__name__)
+            return ""
+
+    async def _reserve_or_refuse(self, admission: str) -> Reservation:
+        try:
+            return await asyncio.to_thread(self._reserve, admission)
         except Refused as exc:
-            return self._refused(origin, str(exc))
+            status, code = _LEDGER_REFUSALS.get(str(exc), (503, "unavailable"))
+            raise Reject(status, code) from None
         except Exception as exc:  # the ledger is unavailable: fail closed
             logger.error("guest reservation failed (%s)", type(exc).__name__)
-            return self._refused(origin, "ledger")
+            raise Reject(503, "unavailable") from None
 
+    async def _mint_response(
+        self, origin: str, reservation: Reservation, block: str
+    ) -> web.Response:
+        context_ref = self.store.put(reservation.id, reservation.room, block) if block else None
         try:
-            token = await asyncio.to_thread(self._mint, reservation)
+            token = await asyncio.to_thread(self._mint, reservation, context_ref)
         except Exception as exc:
             logger.error("guest token not minted (%s)", type(exc).__name__)
             await self._release(reservation.id)
-            return self._refused(origin, "mint")
-        if block:
-            self.store.put(reservation.id, block)
-        body = json.dumps(
-            {"url": self._settings.livekit_url, "token": token.reveal()}, separators=(",", ":")
-        ).encode()
+            raise Reject(503, "unavailable") from None
+        body = {
+            "server_url": self._settings.livekit_url,
+            "participant_token": token.reveal(),
+            "room_name": reservation.room,
+            "participant_identity": reservation.identity,
+            "call_key": reservation.room,
+            "expires_in_s": TOKEN_TTL_S,
+            "max_call_s": min(reservation.reserved_minutes * 60, GLOBAL_MAX_CALL_S),
+            "contract": CONTRACT_NAME,
+        }
         return web.Response(
-            status=200,
-            body=body,
+            status=201,
+            body=json.dumps(body, separators=(",", ":")).encode(),
             content_type=JSON_TYPE,
-            headers=self._cors(origin or ""),
+            headers=self._cors(origin),
         )
 
     def _reserve(self, admission: str) -> Reservation:
@@ -375,11 +510,12 @@ class GuestTokenEndpoint:
             now=now,
         )
 
-    def _mint(self, reservation: Reservation) -> Secret:
+    def _mint(self, reservation: Reservation, context_ref: str | None) -> Secret:
         return self._minter.mint_guest(
             identity=reservation.identity,
             room=reservation.room,
-            reservation_id=reservation.id,
+            reservation_ref=RESERVATION_REF_PREFIX + reservation.id,
+            context_ref=context_ref,
             ttl=timedelta(seconds=TOKEN_TTL_S),
             agent_name=AGENT_NAME,
         )
@@ -407,18 +543,23 @@ def active() -> GuestTokenEndpoint | None:
 
 async def admit_job(req: JobRequest) -> None:
     """``on_request`` hook: the only way to start billable work. Accepts a job only for a RESERVED
-    reservation whose room, agent and claim deadline match; every other case, and every error,
-    rejects with ``terminate=True``."""
+    reservation whose room and agent match, whose claim deadline has not passed and whose context
+    reference (when present) is bound to that reservation and room; every other case, and every
+    error, rejects with ``terminate=True``."""
     endpoint = _ACTIVE
     admitted = False
     if endpoint is not None:
         try:
-            rid = reservation_id_from_metadata(req.job.metadata)
-            if rid is not None:
+            job = guest_job_from_metadata(req.job.metadata)
+            room = req.room.name
+            if job is not None and (
+                job.context_ref is None
+                or endpoint.store.bound(job.context_ref, job.reservation_id, room)
+            ):
                 admitted = await asyncio.to_thread(
                     endpoint.ledger.claim,
-                    rid,
-                    room=req.room.name,
+                    job.reservation_id,
+                    room=room,
                     agent_name=req.agent_name,
                     job_id=req.id,
                     now=endpoint.clock(),
@@ -443,9 +584,12 @@ async def finish_guest(reservation_id: str) -> None:
         logger.error("guest reservation not settled (%s)", type(exc).__name__)
 
 
-def take_guest_context(reservation_id: str) -> str | None:
+def take_guest_context(reservation_id: str, context_ref: str | None, room: str) -> str | None:
+    """The chat block of an admitted job, handed out once; ``None`` without a bound reference."""
     endpoint = _ACTIVE
-    return None if endpoint is None else endpoint.store.take(reservation_id)
+    if endpoint is None or context_ref is None:
+        return None
+    return endpoint.store.take(context_ref, reservation_id, room)
 
 
 async def guest_call_limit_s(reservation_id: str) -> float | None:
@@ -465,8 +609,9 @@ def build_guest_endpoint(
     *,
     clock: Callable[[], float] = time.time,
 ) -> GuestTokenEndpoint:
-    """Open the ledger, reconcile it at worker start (CLAIMED becomes ORPHANED), and make this the
-    active endpoint. Called before the listener starts, so no request is served before it."""
+    """Open the ledger, reconcile it at worker start (CLAIMED and in-window RESERVED rows become
+    ORPHANED), and make this the active endpoint. Called before the listener starts, so no request
+    is served before it."""
     path = Path(settings.ledger_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ledger = Ledger(path, clock=clock)

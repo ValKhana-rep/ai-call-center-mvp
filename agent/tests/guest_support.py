@@ -50,7 +50,7 @@ class Clock:
 
 def make_settings(**overrides: Any) -> GuestTokenSettings:
     fields: dict[str, Any] = {
-        "origin": ORIGIN,
+        "origins": (ORIGIN,),
         "trusted_proxies": ("127.0.0.1/32", "::1/128"),
         "real_ip_header": None,
         "max_concurrent": 1,
@@ -110,7 +110,11 @@ def real_minter() -> LiveKitTokenMinter:
 
 
 def body_of(admission: str, history: list[dict[str, str]] | None = None) -> bytes:
-    return json.dumps({"admission": admission, "history": history or []}).encode()
+    """A contract request (call-token.request.schema.json); ``chat`` only when history is given."""
+    data: dict[str, Any] = {"v": 1, "admission": admission}
+    if history is not None:
+        data["chat"] = {"v": 1, "turns": history, "dropped_turns": 0}
+    return json.dumps(data).encode()
 
 
 def post(

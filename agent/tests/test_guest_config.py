@@ -14,7 +14,7 @@ def base_env(tmp_path: object, **extra: str) -> dict[str, str]:
     env = {
         "GUEST_TOKEN_ENABLED": "true",
         "HANDOFF_ENDPOINT_ENABLED": "true",
-        "GUEST_TOKEN_ORIGIN": ORIGIN,
+        "ACC_CALL_ALLOWED_ORIGINS": ORIGIN,
         "GUEST_LEDGER_PATH": str(tmp_path / "ledger" / "guest.sqlite3"),  # type: ignore[operator]
         "LIVEKIT_URL": "wss://livekit.example.test",
         "LIVEKIT_API_SECRET": SECRET_VALUE,
@@ -39,25 +39,40 @@ def test_enabling_the_guest_endpoint_without_the_handoff_listener_is_refused(
 
 
 @pytest.mark.parametrize(
-    "origin",
+    "origins",
     [
         "*",
-        "https://a.example.test,https://b.example.test",
         "https://*.example.test",
         "ftp://x.example.test",
+        "https://a.example.test/path",
+        "https://a.example.test,",
+        ",".join(f"https://o{index}.example.test" for index in range(9)),
     ],
 )
-def test_wildcard_and_multiple_origins_are_refused(tmp_path: object, origin: str) -> None:
+def test_wildcard_and_unlisted_origins_are_refused(tmp_path: object, origins: str) -> None:
     with pytest.raises(ConfigError) as info:
-        load_guest_token_settings(base_env(tmp_path, GUEST_TOKEN_ORIGIN=origin))
-    assert "GUEST_TOKEN_ORIGIN" in str(info.value)
-    assert origin not in str(info.value)  # names the variable, never the value
+        load_guest_token_settings(base_env(tmp_path, ACC_CALL_ALLOWED_ORIGINS=origins))
+    assert "ACC_CALL_ALLOWED_ORIGINS" in str(info.value)
+    assert origins not in str(info.value)  # names the variable, never the value
+
+
+def test_the_origin_list_is_exact_and_deduplicated(tmp_path: object) -> None:
+    settings = load_guest_token_settings(
+        base_env(
+            tmp_path,
+            ACC_CALL_ALLOWED_ORIGINS=f"{ORIGIN}, https://b.example.test,{ORIGIN}",
+        )
+    )
+    assert settings is not None
+    assert settings.origins == (ORIGIN, "https://b.example.test")
+    with pytest.raises(ConfigError, match="ACC_CALL_ALLOWED_ORIGINS is required"):
+        load_guest_token_settings(base_env(tmp_path, ACC_CALL_ALLOWED_ORIGINS=""))
 
 
 def test_a_valid_configuration_loads_with_safe_defaults(tmp_path: object) -> None:
     settings = load_guest_token_settings(base_env(tmp_path))
     assert isinstance(settings, GuestTokenSettings)
-    assert settings.origin == ORIGIN
+    assert settings.origins == (ORIGIN,)
     assert settings.trusted_proxies == ("127.0.0.1/32", "::1/128")
     assert settings.real_ip_header is None and settings.max_concurrent == 1
     assert settings.campaign == "acc-ah-protocol"

@@ -238,7 +238,8 @@ class LiveKitTokenMinter:
         *,
         identity: str,
         room: str,
-        reservation_id: str,
+        reservation_ref: str,
+        context_ref: str | None,
         ttl: timedelta,
         agent_name: str = AGENT_NAME,
         empty_timeout_s: int = EMPTY_TIMEOUT_S,
@@ -246,11 +247,11 @@ class LiveKitTokenMinter:
         max_participants: int = MAX_PARTICIPANTS,
     ) -> Secret:
         """The guest's token (S1-3). It joins ONE room, publishes only the microphone, may send
-        data,
-        cannot update its own metadata, is not hidden and holds no admin, recorder or create grant.
-        The token carries the room configuration: exactly one agent dispatch, JRP_NEVER, so a
-        dispatch is never repeated, and a participant cap. The reservation id is the only metadata;
-        the chat context never goes in the token."""
+        data, cannot update its own metadata, is not hidden and holds no admin, recorder or create
+        grant. The token carries the room configuration (tokens.md section 4): the room name, one
+        agent dispatch with JRP_NEVER so a dispatch is never repeated, a participant cap and the
+        empty and departure timeouts. The dispatch metadata holds references only, the reservation
+        and the context reference (or null), never chat text."""
         grants = api.VideoGrants(
             room_join=True,
             room=room,
@@ -264,12 +265,13 @@ class LiveKitTokenMinter:
         dispatch = RoomAgentDispatch(
             agent_name=agent_name,
             metadata=json.dumps(
-                {"v": DISPATCH_META_VERSION, "reservation_id": reservation_id},
+                {"v": DISPATCH_META_VERSION, "reservation": reservation_ref, "ctx": context_ref},
                 separators=(",", ":"),
             ),
             restart_policy=JRP_NEVER,
         )
         room_config = RoomConfiguration(
+            name=room,
             empty_timeout=empty_timeout_s,
             departure_timeout=departure_timeout_s,
             max_participants=max_participants,

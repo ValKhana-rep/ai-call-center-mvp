@@ -17,20 +17,27 @@ ROLE_ATTR: Final[dict[str, str]] = {"acc.role": "guest"}
 ROLE_GUEST: Final = "guest"
 ROLE_WREN: Final = "wren"
 DISPATCH_META_VERSION: Final = 1
+CONTRACT_NAME: Final = "acc-receptionist/1"
+RESERVATION_REF_PREFIX: Final = "res-"  # the reservation in dispatch metadata (tokens.md 4)
+CONTEXT_REF_PREFIX: Final = "ctx-"
+CONTEXT_REF_BYTES: Final = 16  # random bytes behind a ctx reference: 22 base64url characters
 CAMPAIGN_DEFAULT: Final = "acc-ah-protocol"
 
 # --- token and room ------------------------------------------------------------------------------
 TOKEN_TTL_S: Final = 120
-CLAIM_GRACE_S: Final = 10  # a reservation can be claimed until TTL + this (addendum A-1)
-MAX_PARTICIPANTS: Final = 2  # the guest and the agent; the agent is not counted by LiveKit
-EMPTY_TIMEOUT_S: Final = 60  # what these two timeouts do is UNVERIFIED (see the W0 spike)
+# A reservation can be claimed until TTL + 60 s, then it is released unbilled (call-token-api 6).
+CLAIM_GRACE_S: Final = 60
+MAX_PARTICIPANTS: Final = 3  # guest, staff and one rejoin overlap (tokens.md section 4)
+EMPTY_TIMEOUT_S: Final = 30  # a room nobody joined closes soon after the 120 s window
 # finalize_window_ms (600 s) + 60 s, mandatory (tokens.md section 4)
 DEPARTURE_TIMEOUT_S: Final = 660
 
 # --- size limits --------------------------------------------------------------------------------
 CONTEXT_CAP_BYTES: Final = 16384  # the whole fenced block, fence lines included
 GUEST_BODY_MAX: Final = 65536  # request body; the shared handoff route keeps its own 1 KB check
-ADMISSION_MAX: Final = 256
+ADMISSION_MIN: Final = 16
+ADMISSION_MAX: Final = 2048
+PAGE_MAX: Final = 200
 HISTORY_MAX_TURNS: Final = 200
 TURN_MAX_CHARS: Final = 4000
 SHORTEN_CHARS: Final = 120
@@ -54,8 +61,15 @@ SCENARIO_CAP_MINUTES: Final[dict[str, int]] = {
     "CANARY": 1,
 }
 GLOBAL_MAX_CALL_S: Final = 900  # production maximum; tests lower it explicitly
-RATE_MICROS_PER_MIN: Final = 25_000  # US$0.025 a minute: above the spike's US$0.023
-FIXED_OVERHEAD_MICROS: Final = 20_000  # per call: Wren chat, pre-rendered and fallback TTS (A-1)
+# Reservation terms of call-token-api.md section 6 (integer micro-dollars; US$1 = 1,000,000).
+AUDIO_MICROS_PER_MIN: Final = 23_000  # US$0.005 in + US$0.018 out, as if the model spoke all along
+CONTEXT_MICROS_PER_TOKEN: Final = 3  # re-billed context at the audio input rate, US$3.00 per 1M
+TEXT_OUT_MICROS_PER_TURN: Final = 2_250  # 500 output tokens at US$4.50 per 1M
+TEXT_OUT_TOKENS_PER_TURN: Final = 500
+MAX_TURNS_CAP: Final = 40  # max_model_turns = min(40, ceil(4 x minutes))
+MAX_TURNS_PER_MINUTE: Final = 4
+CONTEXT_TRIGGER_TOKENS: Final = 10_000  # Gemini context-window compression trigger
+WREN_RESERVE_MICROS: Final = 20_000  # wren_reserve_per_run, campaign admissions (default US$0.02)
 
 # --- campaign defaults (acc-ah-protocol) --------------------------------------------------------
 CAMPAIGN_HARD_CAP_MICROS: Final = 7_500_000  # US$7.50

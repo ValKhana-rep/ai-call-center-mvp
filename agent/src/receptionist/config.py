@@ -424,7 +424,7 @@ class GuestTokenSettings:
     ``real_ip_header``); any other peer is refused. With no header every request shares one
     "unattributed" rate bucket (fail closed)."""
 
-    origin: str
+    origins: tuple[str, ...]
     trusted_proxies: tuple[str, ...]
     real_ip_header: str | None
     max_concurrent: int
@@ -434,9 +434,36 @@ class GuestTokenSettings:
 
     def __repr__(self) -> str:
         return (
-            f"GuestTokenSettings(origin={self.origin!r}, campaign={self.campaign!r}, "
+            f"GuestTokenSettings(origins={len(self.origins)}, campaign={self.campaign!r}, "
             f"max_concurrent={self.max_concurrent}, proxies={len(self.trusted_proxies)})"
         )
+
+
+def _call_origins(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The exact origins allowed to call the guest endpoint (call-token-api.md section 1): the
+    connected Wren origin on the HTTPS port, from ``ACC_CALL_ALLOWED_ORIGINS``. A comma-separated
+    list, at most ``HANDOFF_MAX_ORIGINS`` entries, each one exact origin, no wildcard, no path.
+    Messages name the variable, never a value."""
+    raw = env.get("ACC_CALL_ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        raise ConfigError("ACC_CALL_ALLOWED_ORIGINS is required when the guest endpoint is on")
+    entries = [item.strip() for item in raw.split(",")]
+    if not all(entries):
+        raise ConfigError("ACC_CALL_ALLOWED_ORIGINS must not contain empty entries")
+    origins: list[str] = []
+    for entry in entries:
+        try:
+            origin = _staff_origin(entry)
+        except ConfigError:
+            raise ConfigError(
+                "ACC_CALL_ALLOWED_ORIGINS entries must each be one exact origin "
+                "(scheme, host and port, no path)"
+            ) from None
+        if origin not in origins:
+            origins.append(origin)
+    if len(origins) > HANDOFF_MAX_ORIGINS:
+        raise ConfigError(f"ACC_CALL_ALLOWED_ORIGINS allows at most {HANDOFF_MAX_ORIGINS} origins")
+    return tuple(origins)
 
 
 def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | None:
@@ -452,15 +479,7 @@ def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | No
             "GUEST_TOKEN_ENABLED=true requires HANDOFF_ENDPOINT_ENABLED=true "
             "(the guest endpoint shares that listener)"
         )
-    raw_origin = _required(env, "GUEST_TOKEN_ORIGIN").strip()
-    if "," in raw_origin or any(ch.isspace() for ch in raw_origin):
-        raise ConfigError("GUEST_TOKEN_ORIGIN must be exactly one origin")
-    try:
-        origin = _staff_origin(raw_origin)
-    except ConfigError:
-        raise ConfigError(
-            "GUEST_TOKEN_ORIGIN must be one exact origin (scheme, host and port, no path)"
-        ) from None
+    origins = _call_origins(env)
 
     raw_proxies = env.get("GUEST_TRUSTED_PROXIES", "").strip()
     proxies: list[str] = []
@@ -500,7 +519,7 @@ def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | No
         raise ConfigError("LIVEKIT_URL must be a ws or wss URL")
 
     return GuestTokenSettings(
-        origin=origin,
+        origins=origins,
         trusted_proxies=tuple(proxies),
         real_ip_header=header,
         max_concurrent=int(raw_concurrent),
