@@ -785,7 +785,8 @@ function canaryOutcome({ call, round, status, rule, hasUsage, measuredUsd, breac
   // The evidence is TOKEN based (Opus r1): measuredUsd always includes the audio-minute floor, so it proves nothing. The harness's own
   // turn-token cost must be positive, the final line's token cost or the guard total must be positive, and llm_in must be positive.
   const positiveEvidence = hasUsage && (evidence?.events ?? 0) >= 1 && (evidence?.generations ?? 0) >= 1 && evidence?.budgetSeen === true
-    && (evidence?.harnessCumUsd ?? 0) > 0 && ((evidence?.finalTokenUsd ?? 0) > 0 || (evidence?.guardCumUsd ?? 0) > 0) && (evidence?.llmIn ?? 0) > 0;
+    && (evidence?.harnessCumUsd ?? 0) > 0 && ((evidence?.finalTokenUsd ?? 0) > 0 || (evidence?.guardCumUsd ?? 0) > 0) && (evidence?.llmIn ?? 0) > 0
+    && (evidence?.unmeteredGenerations ?? 0) === 0;
   const passed = status === DONE && !rule && positiveEvidence && !breach && !spendStop && !overrun && !unproven
     && (evidence?.maxPrompt ?? Infinity) <= AH_SPEND.contextCapTokens
     && (evidence?.generations ?? Infinity) <= AH_SPEND.maxModelTurns;
@@ -888,6 +889,11 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
     const scenarioStarted = failure === null || failure.scenarioWorkStarted !== false;
     if (usageMissing && scenarioStarted) {
       causes.push({ kind: "usage-missing", reason: `no measured usage for ${held.call}; the reserved worst case is charged and the campaign is halted for review`, call: held.call, reservation_id: reservationId, at: when });
+    }
+    // A call that ended with generations still unmetered had usage the worker never saw: charged at the full window by the
+    // worker, but the metering failed, so the campaign halts for review (and the canary cannot pass).
+    if ((evidence?.unmeteredGenerations ?? 0) > 0) {
+      causes.push({ kind: "usage-missing", reason: `${held.call} ended with ${evidence.unmeteredGenerations} unmetered generation(s); halted for review`, call: held.call, reservation_id: reservationId, at: when });
     }
     if (spendStop) {
       causes.push({ kind: "spend-stop", reason: `the worker's spend guard stopped ${held.call} (${spendStop}); stop and report`, call: held.call, reservation_id: reservationId, at: when });

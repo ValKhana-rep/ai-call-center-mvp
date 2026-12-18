@@ -76,6 +76,7 @@ export function parseCallUsageLine(line) {
     guardCumUsd: numField(f, "guard_cum_usd"),
     guardEvents: numField(f, "guard_events"),
     generations: numField(f, "generations"),
+    unmeteredGenerations: numField(f, "unmetered_generations"),
     maxPrompt: numField(f, "max_prompt"),
   };
 }
@@ -318,5 +319,7 @@ export function summarizeUsageEvidence(evidence) {
     finalTokenUsd: f ? finalTokenUsd(f) : 0,
     guardCumUsd: f ? (f.guardCumUsd ?? 0) : 0,
     llmIn: f ? f.llmIn : 0,
+    // The worker's close() count of generations that never reported usage (charged at the full window in guard_cum_usd).
+    unmeteredGenerations: f ? (f.unmeteredGenerations ?? 0) : 0,
   };
 }

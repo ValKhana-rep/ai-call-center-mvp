@@ -753,7 +753,7 @@ const USAGE = "2026-12-18 05:00:00,000 - INFO receptionist.usage - call usage: r
 test("usage line: parses the whole-call totals, the room and the modality split; other lines are not usage", () => {
   assert.deepEqual(parseCallUsageLine(USAGE), {
     room: "acc-ah-r1", jsonRoom: null, llmIn: 1000000, llmOut: 0, durationS: 60, llmInAudio: 900000, llmInText: 100000,
-    llmOutAudio: null, llmOutText: null, llmOutReasoning: null, guardCumUsd: null, guardEvents: null, generations: null, maxPrompt: null,
+    llmOutAudio: null, llmOutText: null, llmOutReasoning: null, guardCumUsd: null, guardEvents: null, generations: null, unmeteredGenerations: null, maxPrompt: null,
   });
   assert.equal(parseCallUsageLine("2026-12-18 INFO receptionist.worker - call usage is not this line"), null);
   assert.equal(parseCallUsageLine(USAGE.replace("llm_out=0", "llm_out=abc")), null, "a malformed field is not a usage line");
@@ -2078,3 +2078,13 @@ test("Opus r1 polish: recordAhProviderStop is retried 3 times, 250 ms apart", as
   await assert.rejects(recordAhProviderStopRetrying(p2, { rule: "quota" }, { sleep: async () => {} }));
 });
 
+
+test("a call that ended with unmetered generations halts for review (usage-missing) and cannot pass the canary", () => {
+  const path = ahLedger();
+  const canary = reserve(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  const out = finalizeAhReservation(path, canary.reservationId, { status: DONE, minutes: 1, measuredUsd: 0.3, evidence: { ...EV, unmeteredGenerations: 1 } });
+  assert.equal(out.halt, "usage-missing");
+  const s = readCounter(path);
+  assert.notEqual(s.canary?.passed, true, "unmetered generations never pass the canary");
+  assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+});
