@@ -39,6 +39,9 @@
 				args,
 				type: type || "POST",
 				freeze: false,
+				// silent: Frappe would otherwise show a red msgprint for the expected 404 (no call) and 403 replies
+				// before the error callback runs. The callers handle every reply themselves.
+				silent: true,
 				callback: (r) => resolve(r && r.message),
 				error: (err) => reject(err),
 			});

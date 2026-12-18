@@ -791,6 +791,30 @@ test("publish: connected without publishing, a grant that lacks canPublish keeps
   assert.equal(lastRoom().localParticipant.isMicrophoneEnabled, false, "a repeated grant does not publish again");
 });
 
+test("publish: a Hold revoke unpublishes the track and the Resume grant publishes the microphone again", async () => {
+  const ctx = setup();
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  const local = lastRoom().localParticipant;
+  const micCalls = [];
+  const original = local.setMicrophoneEnabled.bind(local);
+  local.setMicrophoneEnabled = async (on) => {
+    micCalls.push(on);
+    return original(on);
+  };
+  grantPublish(ctx, true);
+  await flush();
+  assert.deepEqual(micCalls, [true], "the first grant publishes the microphone");
+  grantPublish(ctx, false);
+  await flush();
+  assert.deepEqual(micCalls, [true], "a revoke does not touch the microphone");
+  grantPublish(ctx, true);
+  await flush();
+  assert.deepEqual(micCalls, [true, true], "the Resume grant publishes the microphone a second time");
+  assert.equal(local.isMicrophoneEnabled, true);
+  assert.equal(byTestId(root, "acc-call-mute").disabled, false);
+});
+
 test("preparing: Join is shown disabled with the preparing copy, join_view is re-read every 2 s for at most 30 s, then the poll stops", async () => {
   const ctx = setup({ routes: { JOIN_VIEW: () => ({ status: "ok", data: viewData("preparing") }) } });
   const root = await mountWithView(ctx);
@@ -875,6 +899,7 @@ test("the Desk bootstrap uses frappe.call with the GET or POST type, the Desk CS
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(source), false);
   assert.match(source, /frappe\.call\(/);
   assert.match(source, /type: type \|\| "POST"/);
+  assert.match(source, /silent: true/, "expected 404 and 403 replies must not show Frappe's red msgprint");
   assert.match(source, /frappe\.csrf_token/);
   assert.match(source, /warm_transfer/);
   assert.equal(/confirmAction/.test(source), false, "the unused confirmAction helper is removed");

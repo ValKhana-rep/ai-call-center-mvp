@@ -463,7 +463,13 @@
         if (room !== r || !participant) return;
         if (participant !== r.localParticipant && participant.isLocal !== true) return;
         emitter.emit("permissions", { canPublish: canPublishNow(r) });
-        if (options.publishOnGrant !== true || micRequested || !canPublishNow(r)) return;
+        if (options.publishOnGrant !== true) return;
+        // A revoke (Hold) makes the server unpublish the track, so the next grant (Resume) must publish again.
+        if (!canPublishNow(r)) {
+          micRequested = false;
+          return;
+        }
+        if (micRequested) return;
         const refresh = () => {
           if (room === r) {
             emitter.emit("participants", participants());

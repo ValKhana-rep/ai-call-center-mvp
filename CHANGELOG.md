@@ -31,6 +31,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Call-relative clock.** Events carry `T+mm:ss.mmm` and `t_rel_ms` from one `performance.now()` anchor at run start; the site clock stays as `epoch_ms`.
 - **Hub portability.** `ACC_CHROME_PATH` (unset uses Playwright's managed Chromium); a POSIX 700/600 permission step replaces the Windows `icacls` call (a logged no-op on Windows); optional container-log reader (`ACC_WORKER_CONTAINER`) that appends `docker logs` output to a per-run file; `ACC_ALLOWED_ORIGINS` for the network allow-list.
 - **Caller voice.** `wavs/gen_wavs.mjs` renders the three fixed anchor lines with `fish-audio/s3-pro:free` only, writes the existing manifest schema with SHA-256 pins, and refuses any other model, any paid fallback, and the Gemini TTS fallback (a refusal stub). `fish-audio/transcribe-2-pro:free` is the only caller STT model. Tests use a mocked fetch only.
+## Unreleased: fix(desk): call panel republishes the microphone after Resume and stays quiet on expected 404 and 403 replies (S2-2 review round 1)
+
+- **Microphone after Resume.** Hold revokes publish and the server unpublishes the staff track; the next publish grant (Resume) now publishes the microphone again. The publish-once guard clears when the grant is revoked, and a test covers grant, revoke, grant.
+- **No red error dialog.** The Desk ticket bootstrap calls `frappe.call` with `silent: true`, so an expected 404 (no live call) or 403 (non-staff user) no longer shows Frappe's red msgprint. The panel still handles every reply through its callbacks.
+
 ## Unreleased: feat(desk): Desk call panel follows the T0-2 contracts (S2-2)
 
 - **Publish grant.** The Desk panel connects without publishing. The shared call core takes a `publishOnGrant` option: the microphone is turned on once per join, after `ParticipantPermissionsChanged` reports `canPublish` (the core emits a `permissions` event). Mute is disabled until the grant and on hold.
