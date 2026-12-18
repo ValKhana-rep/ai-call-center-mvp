@@ -97,6 +97,16 @@ class GuardTestCase(BoundaryTestCase):
 
 
 class TestSetup(GuardTestCase):
+	def test_ticket_types_exist_have_no_priority_and_a_rerun_changes_nothing(self) -> None:
+		ticket_types = ("Booking", "Complaint", "Privacy", "Safety")
+		for ticket_type in ticket_types:
+			self.assertTrue(frappe.db.exists("HD Ticket Type", ticket_type), ticket_type)
+			self.assertFalse(frappe.db.get_value("HD Ticket Type", ticket_type, "priority"), ticket_type)
+		before = frappe.get_all("HD Ticket Type", fields=["name", "modified"], order_by="name")
+		ticket_setup.ensure_ticket_types()
+		after = frappe.get_all("HD Ticket Type", fields=["name", "modified"], order_by="name")
+		self.assertEqual(after, before)
+
 	def test_custom_fields_teams_and_hooks(self) -> None:
 		meta = frappe.get_meta("HD Ticket")
 		for fieldname in ticket_setup.AI_TICKET_FIELDS:

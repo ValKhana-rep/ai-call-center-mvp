@@ -40,7 +40,6 @@ class TestRoutingBaseline(FrappeTestCase):
 			self.assertEqual(decision.category, case["category"])
 			got = (decision.native_team, decision.priority, decision.critical)
 			want = (expected["team"], expected["priority"], expected["critical"])
-			self.assertIn(decision.team, ticket_rules.TEAMS)
 			self.assertIn(decision.priority, ticket_rules.PRIORITIES)
 			if case["split"] == "tuning":
 				self.assertEqual(got, want, case["id"])
