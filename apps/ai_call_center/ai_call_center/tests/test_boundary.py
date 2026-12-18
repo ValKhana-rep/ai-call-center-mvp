@@ -712,6 +712,28 @@ class TestRouteAliases(BoundaryTestCase):
 					"kind": "handoff.complete",
 					"events": (),
 				},
+				"ai_call_center.api.call_panel.join_view": {"keyed": False, "kind": None, "events": ()},
+				"ai_call_center.api.call_panel.join_config": {"keyed": False, "kind": None, "events": ()},
+				"ai_call_center.api.call_notify.renotify": {
+					"keyed": True,
+					"kind": "call_notify.renotify",
+					"events": (),
+				},
+				"ai_call_center.api.call_notify.mark_unanswered": {
+					"keyed": True,
+					"kind": "call_notify.unanswered",
+					"events": (),
+				},
+				"ai_call_center.api.calls.set_call_live": {
+					"keyed": True,
+					"kind": "calls.set_call_live",
+					"events": (),
+				},
+				"ai_call_center.api.handoff.reset_after_recovery": {
+					"keyed": True,
+					"kind": "handoff.reset",
+					"events": (),
+				},
 			},
 		)
 		self.assertIn(session_api.start_session, boundary.REGISTRY)  # SEC-02b module registered

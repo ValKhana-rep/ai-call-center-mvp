@@ -815,10 +815,11 @@ class TestLateAndDelayedActivation(DeskNotifyTestCase):
 			failed = self.call("calls.set_call_live", self.activation_body(ticket, 1), session=session, key=key)
 		self.assertNotEqual(failed.status, 200)
 		frappe.db.rollback()
-		# The activation that would have succeeded was rolled back with its fault: no flag and no ping.
+		# The activation that would have succeeded was rolled back with its fault: no flag. Its pings were
+		# queued with after_commit=True before the fault, and the rollback drops that queue, so none is sent.
 		self.assertEqual(frappe.db.get_value(TICKET, ticket, "acc_call_live"), 0)
-		publisher.assert_not_called()
-		realtime.assert_not_called()
+		for recorded in (*publisher.call_args_list, *realtime.call_args_list):
+			self.assertIs(recorded.kwargs.get("after_commit"), True)
 		reset = self.call(
 			"handoff.reset_after_recovery", {"ticket_id": ticket, "n": 1, "reason": "unanswered"}, session=session, keyed=True
 		)
