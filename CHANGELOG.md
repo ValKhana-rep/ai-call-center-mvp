@@ -80,6 +80,27 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Review round 2 (matrix cells).** `agent_other` / Appointment / read is now `allow` (US-E1: Agent reads every Appointment, business-wide, documented limitation), matching the `booking_setup.ensure_agent_appointment_read` grant. `d05` / ToDo / read is now `deny`: a booking ToDo is visible only to its assignee, its assigner and System Manager (native ToDo rule), and the fixture assignee is the pool user. `docs/generated/ROLE_MATRIX.md` regenerated.
 - **Review round 3 (matrix cells).** `guest_a` / Event / read is a gap cell (`allow`, gap task S1-7 proposed for the orchestrator to confirm): ERPNext books each booking Event as Public, so the `All` role reads it and no ACC hook denies a portal guest. Cross-guest exposure of booking Events is open until that gap closes; the cell ratchets today's behaviour.
 - **Test counts and floor.** `ai_call_center.tests.test_s3_4_role_matrix` has 12 test methods (`ci/frappe_shards.json`); `ci/frappe_min_tests.txt` 1726 to 1738, the sum of all shard counts.
+## Unreleased: feat(notify): caller-waiting toast per escalation, join_view confirmed (S2-3)
+
+- **Contract.** Implements the per-key toast state machine of `docs/receptionist/contracts/notifications.md` section 5 (acc-receptionist/1, PR #91 round 13): `none | pending | open | tombstoned` with a per-key request sequence, one join_view request in flight per key, and a client timeout of 20 s.
+- **Waiting.** A `waiting` ping (with its epoch) only starts a check: a toast keyed `acc-call-<ticket>-<call_key>-<n>` opens only when `call_panel.join_view` answers phase `waiting` for the same call_key and n. A no-op activation sends no ping and shows nothing.
+- **Open toasts** re-check join_view every 15 s and close at the first negative answer (another phase or escalation, 403, 404). Errors (network, timeout, 401, 5xx) change nothing except a pending request falling back to none.
+- **Terminal events** (`answered`, `unanswered`) and user closes tombstone the key for the page session; a tombstoned key never reopens and is never evicted. A terminal event before a `waiting` leaves no toast in either order.
+- **Stale answers** are dropped unless they belong to the request in flight; a negative answer always applies.
+- **Tests.** `apps/ai_call_center/ai_call_center/tests/js/acc_notify.test.mjs` (node:test, fake clock and fake frappe.call) covers the state table rows, coalescing, the 15 s poll, the timeout window, the slow-response bound, the no-eviction case, and the terminal-before-waiting case. Run: `node --test apps/ai_call_center/ai_call_center/tests/js/acc_notify.test.mjs`.
+- **Not verified on a Desk.** The server method name `ai_call_center.call_panel.join_view` and the error shape of `frappe.call` (HTTP status on failure) are UNVERIFIED until S1-9 and S2-2 land on the Hub; the toast close callback (`onClose`) is UNVERIFIED against the pinned Frappe toast.
+
+## Unreleased: fix(notify): review round 1 for the caller-waiting toast (S2-3)
+
+- **join_view path.** The client calls `ai_call_center.api.call_panel.join_view` (the contract name, `desk-methods.md` section 2). The old `ai_call_center.call_panel.join_view` did not resolve, so no toast could open.
+- **Envelope and status.** join_view is an `@ai_method`, so the body is the boundary envelope. The client unwraps `message.data` when `status` is `ok` and treats any other body as an error. The read is a same-origin `fetch` GET to `/api/method/...`, so 403 and 404 reach the client with their HTTP status; the pinned `frappe.call` error handlers drop the status and show dialogs for 404 and 403. Network failures, 401, 5xx and non-ok envelopes are errors.
+- **Close button.** The pinned `frappe.ui.toast` has no `onClose` option. The notice binds a click handler to `.es-toast__close` after every toast render (create and same-id update), so a user close tombstones the key and a user-closed toast does not reopen.
+- **Tests.** The fake `fetch` returns the envelope; the fake toast re-renders its close button on each update and runs the handlers bound to it. New cases: network error, non-ok envelope, 401, and a close after a re-check update.
+
+## Unreleased: fix(notify): review round 2 for the caller-waiting toast (S2-3)
+
+- **Realtime subscription.** The notice script loads before `frappe.realtime.init()`, and `RealTimeClient.on()` ignores a listener while no socket exists, so the old load-time subscription never took effect and no toast could open in Desk. The listener now subscribes only when `frappe.realtime.socket` exists, and otherwise waits for `app_ready`, which Desk startup fires after `init()`. The subscribed flag is set only after a real subscription.
+- **Tests.** The fake realtime ignores `on()` until `init()` creates a socket. New case: the script loads before init, `app_ready` before init subscribes nothing, then init plus `app_ready` subscribes once and a waiting ping issues one join_view request and opens the toast.
 
 ## Unreleased: docs(receptionist): T0-2 contracts for the AI receptionist integration (`acc-receptionist/1`)
 

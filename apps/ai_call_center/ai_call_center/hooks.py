@@ -117,6 +117,12 @@ notification_config = "ai_call_center.desk_guard.get_notification_config"
 # P2 staff join: a "Join AI call" button on the Desk HD Ticket form while a warm transfer is pending.
 doctype_js = {"HD Ticket": "public/js/hd_ticket_join.js"}
 
+# W7 staff notice (Desk only): a realtime toast for an escalated call that needs a human, a form headline and a
+# Desk list "On the line" indicator. The list file is the only place that reads the protected acc_call_live field
+# for display; Helpdesk SPA lists are not changed.
+app_include_js = ["/assets/ai_call_center/js/acc_call_notify.js"]
+doctype_list_js = {"HD Ticket": "public/js/hd_ticket_list.js"}
+
 # Setup wizard guard (Frappe upstream gap, docs/12 §1.11): the setup wizard's whitelisted writers and the signup
 # reader are refused for every session user except Administrator, on every transport. Upstream Telephony's
 # Twilio application list is refused for every session user except System Manager and Administrator (upstream_guard).
