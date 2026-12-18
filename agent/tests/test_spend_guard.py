@@ -904,6 +904,21 @@ def test_closing_a_session_that_is_not_the_current_one_changes_nothing() -> None
     assert stops == ["usage-missing"]
 
 
+def test_a_discarded_late_session_closing_leaves_the_live_sessions_generation_alone() -> None:
+    # P-55: factory.start attaches a late recovery before the supervisor discards it.
+    guard, live, stops, loop = make_timed_guard()
+    live.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    late = FakeSession()
+    guard.attach(late)  # the newest attach is the session the guard binds and interrupts
+    guard.bind_current()
+    guard.session_closed(late)  # discarded: it started nothing
+    assert guard.summary()["unmetered_generations"] == 1
+    guard.session_closed(live)  # staff admitted: the live AI session closes mid-reply
+    loop.advance(200.0)
+    assert stops == []
+    assert guard.summary()["unmetered_generations"] == 1
+
+
 def test_max_duration_still_runs_after_a_session_closes() -> None:
     guard, session, stops, loop = make_timed_guard()
     guard.session_closed(session)  # nothing open: a no-op
