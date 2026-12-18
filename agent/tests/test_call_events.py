@@ -1,6 +1,6 @@
 """S1-10 worker client for the call lifecycle events (receptionist/call_events.py; events.md §3).
 
-Synthetic data only. The transport is a scripted fake; the clock advances only through the injected sleep.
+Synthetic data only. The transport is a scripted fake; the clock moves only through injected sleep.
 """
 
 from __future__ import annotations
@@ -133,3 +133,16 @@ async def test_the_lost_list_holds_names_only_never_payload_values() -> None:
     await events.flush()
     assert events.lost == ["hold.ended"]
     assert all(isinstance(name, str) and "4321" not in name for name in events.lost)
+
+
+async def test_the_retry_window_is_shared_by_every_event_of_the_call() -> None:
+    clock = FakeClock()
+    script = Script(uncertain())
+    events = recorder(script, clock)
+    events.record("call.requested", {"admission_kind": "protocol", "max_call_s": 600})
+    events.record("call.connected", {})
+    events.record("call.ended", {"reason": "guest_hangup", "by": "guest"})
+    assert await events.flush() == ["call.requested", "call.connected", "call.ended"]
+    assert events.lost == ["call.requested", "call.connected", "call.ended"]
+    assert clock.now - START <= RETRY_WINDOW + timedelta(seconds=2.0)
+    assert {r["seq"] for r in script.requests} == {1}  # the later events were never sent
