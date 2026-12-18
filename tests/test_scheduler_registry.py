@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 import pytest
+
 from acc_scheduler_registry import SCHEDULED_JOBS, ScheduledJob, scheduled_job_paths
 
 HOOKS = Path(__file__).resolve().parents[1] / "apps/ai_call_center/ai_call_center/hooks.py"
