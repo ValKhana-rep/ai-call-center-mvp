@@ -33,6 +33,7 @@ Command line (same flags)::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 import uuid
@@ -180,12 +181,10 @@ def run_rollback(be: Any, source: dict[str, Any], *, dry_run: bool) -> dict[str,
         else:
             visible = be.ai_visible()
             report["verification"] = {"ai_visible_count": len(visible), "ai_visible": visible}
-    except Exception as exc:  # noqa: BLE001 - report it, roll back the open phase, mark failed
+    except Exception as exc:  # report it, roll back the open phase, mark failed
         report["errors"].append(f"{type(exc).__name__}: {exc}")
-        try:
+        with contextlib.suppress(Exception):
             be.rollback()
-        except Exception:  # noqa: BLE001
-            pass
         report["failed"] = True
     report["finished"] = lk.now_iso()
     return report
