@@ -58,6 +58,7 @@ def usage_event(
         in_details = None
         out_details = None
     return SimpleNamespace(
+        type="realtime_model_metrics",
         input_tokens=prompt,
         output_tokens=reply,
         total_tokens=prompt + reply if total is None else total,
@@ -139,6 +140,7 @@ def test_audio_input_and_output_are_costed_at_the_audio_rates() -> None:
 
 def test_text_input_is_costed_at_the_text_rate() -> None:
     metrics = SimpleNamespace(
+        type="realtime_model_metrics",
         input_tokens=1000,
         output_tokens=0,
         total_tokens=1000,
@@ -200,28 +202,129 @@ def test_max_duration_timer_is_armed_at_attach_and_ends_the_call() -> None:
     assert stops == ["max-duration"]
 
 
-def test_usage_unobserved_fires_when_no_usage_event_follows_an_assistant_reply() -> None:
+def start_generation(session: FakeSession, source: str = "generate_reply") -> None:
+    """A generation start as the session reports it: a speech handle was created."""
+    session.emit("speech_created", SimpleNamespace(source=source, user_initiated=False))
+
+
+def test_a_tool_only_generation_with_no_usage_ends_the_call_after_the_watchdog() -> None:
+    # No assistant message is ever committed: the start of the generation arms the watchdog.
     _, session, stops, timers = make_guard()
-    item = SimpleNamespace(type="message", role="assistant")
-    session.emit("conversation_item_added", SimpleNamespace(item=item))
+    start_generation(session)
     assert timers.delays() == [630.0, 10.0]
-    timers.run_last()  # the watchdog (last armed)
-    assert stops == ["usage-unobserved"]
+    timers.run_last()  # the watchdog
+    assert stops == ["usage-missing"]
 
 
-def test_usage_unobserved_does_not_fire_once_the_event_arrived() -> None:
+def test_matched_usage_clears_the_generation_and_the_watchdog_is_then_inert() -> None:
     _, session, stops, timers = make_guard()
-    item = SimpleNamespace(type="message", role="assistant")
-    session.emit("conversation_item_added", SimpleNamespace(item=item))
-    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    start_generation(session)
+    metrics = SimpleNamespace(metrics=usage_event(100, 10, request_id="r1"))
+    session.emit("metrics_collected", metrics)
     timers.run_last()
+    assert stops == []
+    start_generation(session)  # the next generation starts cleanly
+    assert stops == []
+    assert timers.delays() == [630.0, 10.0]
+
+
+@pytest.mark.parametrize("kind", ["stt_metrics", "tts_metrics", "eou_metrics", "vad_metrics"])
+def test_a_non_gemini_metric_does_not_satisfy_the_watchdog(kind: str) -> None:
+    guard, session, stops, timers = make_guard()
+    start_generation(session)
+    other = SimpleNamespace(type=kind, request_id="x1", input_tokens=5, output_tokens=5)
+    session.emit("metrics_collected", SimpleNamespace(metrics=other))
+    assert guard.summary()["events"] == 0  # it is not costed or counted either
+    timers.run_last()
+    assert stops == ["usage-missing"]
+
+
+def test_a_barge_in_second_generation_while_the_first_is_unmetered_continues() -> None:
+    _, session, stops, timers = make_guard()
+    start_generation(session)
+    start_generation(session)
+    assert stops == []
+    assert timers.delays() == [630.0, 10.0, 10.0]
+
+
+def test_a_third_outstanding_generation_ends_the_call() -> None:
+    _, session, stops, _ = make_guard()
+    start_generation(session)
+    start_generation(session)
+    start_generation(session)
+    assert stops == ["usage-missing"]
+
+
+def test_usage_clears_the_oldest_generation_first_and_frees_a_slot() -> None:
+    _, session, stops, _ = make_guard()
+    start_generation(session)
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    start_generation(session)  # two outstanding again, not three
+    assert stops == []
+    start_generation(session)
+    assert stops == ["usage-missing"]
+
+
+def test_each_outstanding_generation_has_its_own_watchdog() -> None:
+    _, session, stops, timers = make_guard()
+    start_generation(session)
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))  # clears the first
+    first_timer = timers.calls[1][1]
+    second_timer = timers.calls[2][1]
+    first_timer()  # the first was metered: inert
+    assert stops == []
+    second_timer()  # the second is still unmetered
+    assert stops == ["usage-missing"]
+
+
+def test_the_ceiling_cut_counts_outstanding_generations() -> None:
+    # turn = 0.073728. cum 1.40: two turns = 1.547 would cut; use cum 1.37 -> 1.517 (< 1.54).
+    guard, session, stops, _ = make_guard()
+    session.emit("metrics_collected", usage_event(0, 114_167, request_id="a"))  # ~1.37 USD
+    assert stops == []
+    start_generation(session)  # one outstanding: max(2, 2) turns, still below the ceiling
+    assert stops == []
+    start_generation(session)  # two outstanding: three turns, 1.37 + 0.2212 >= 1.54
+    assert stops == ["spend-ceiling"]
+    assert guard.summary()["cum_usd"] == pytest.approx(1.370004)
+
+
+def test_a_say_speech_is_not_a_gemini_generation() -> None:
+    _, session, stops, timers = make_guard()
+    start_generation(session, source="say")
+    assert timers.delays() == [630.0]
     assert stops == []
 
 
-def test_a_user_item_does_not_arm_the_watchdog() -> None:
+def test_usage_is_matched_to_the_outstanding_generation_by_a_new_request_id() -> None:
+    _, session, stops, _ = make_guard()
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    # A repeated usage event for the same response does not clear the next generation.
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    start_generation(session)
+    assert stops == ["usage-missing"]
+
+
+def test_each_metered_generation_adds_to_the_cumulative_cost_and_the_ceiling_still_cuts() -> None:
+    guard, session, stops, _ = make_guard()
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(0, 100_000, request_id="a"))  # 1.2 USD
+    assert stops == []
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(0, 100_000, request_id="b"))  # 2.4 USD
+    assert stops == ["spend-ceiling"]
+    assert guard.summary()["cum_usd"] == pytest.approx(2.4)
+
+
+def test_a_user_item_or_assistant_item_alone_does_not_arm_the_watchdog() -> None:
     _, session, _, timers = make_guard()
-    user_item = SimpleNamespace(type="message", role="user")
-    session.emit("conversation_item_added", SimpleNamespace(item=user_item))
+    for role in ("user", "assistant"):
+        item = SimpleNamespace(type="message", role=role)
+        session.emit("conversation_item_added", SimpleNamespace(item=item))
     assert timers.delays() == [630.0]
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -27,6 +28,12 @@ RATE_IN_TEXT = 0.75
 RATE_OUT_AUDIO = 12.00
 RATE_OUT_TEXT = 4.50
 RATE_REASONING = 12.00
+
+# `RealtimeModelMetrics.type` (livekit-agents 1.8.12, metrics/base.py:187).
+REALTIME_METRICS_TYPE = "realtime_model_metrics"
+
+# Generations that may be awaiting their usage event at once (a barge-in overlaps two).
+MAX_UNMETERED = 2
 
 Scheduler = Callable[[float, Callable[[], None]], None]
 
@@ -114,6 +121,8 @@ class CallSpendGuard:
         self._events = 0
         self._generations = 0
         self._seen_requests: set[str] = set()
+        self._unmetered: deque[int] = deque()
+        self._serial = 0
         self._max_prompt = 0
         self._stopped = False
         self._started = clock()
@@ -146,7 +155,7 @@ class CallSpendGuard:
             s.max_call_seconds,
         )
         session.on("metrics_collected", self._on_metrics)
-        session.on("conversation_item_added", self._on_item)
+        session.on("speech_created", self._on_speech)
         session.on("agent_state_changed", self._on_state)
         schedule = self._schedule_fn or _call_later
         schedule(float(s.max_call_seconds), lambda: self.stop("max-duration"))
@@ -158,27 +167,48 @@ class CallSpendGuard:
         # Subscribed so the guard sees agent state; no decision reads it yet.
         del event
 
-    def _on_item(self, event: Any) -> None:
-        item = getattr(event, "item", None)
-        if getattr(item, "type", None) == "message" and getattr(item, "role", None) == "assistant":
-            self._arm_watchdog()
+    def _on_speech(self, event: Any) -> None:
+        # Every realtime generation (spoken or tool-call-only) creates a speech handle and this
+        # event; `say` is TTS text, not a Gemini generation.
+        if getattr(event, "source", "generate_reply") != "say":
+            self._generation_started()
 
-    def _arm_watchdog(self) -> None:
-        seen_at = self._events
+    def _generation_started(self) -> None:
+        """A Gemini generation began; it keeps its own watchdog until its usage arrives.
+
+        A guest barge-in can start a generation before the previous one reports usage, so up to
+        two may be outstanding (the breach allowance covers two full-window turns). A third ends
+        the call.
+        """
+        if self._stopped:
+            return
+        if len(self._unmetered) >= MAX_UNMETERED:
+            self.stop("usage-missing")
+            return
+        self._serial += 1
+        serial = self._serial
+        self._unmetered.append(serial)
+        if self._cum + self._cut_reserve() >= self._settings.ceiling_usd:
+            self.stop("spend-ceiling")
+            return
         schedule = self._schedule_fn or _call_later
         schedule(
             float(self._settings.usage_watchdog_s),
-            lambda: self._check_watchdog(seen_at),
+            lambda: self._check_watchdog(serial),
         )
 
-    def _check_watchdog(self, seen_at: int) -> None:
-        # No usage event arrived since the reply was added: the cost is unobserved, so end the call.
-        if not self._stopped and self._events == seen_at:
-            self.stop("usage-unobserved")
+    def _check_watchdog(self, serial: int) -> None:
+        # The generation is still unmetered after the watchdog: its cost is unobserved.
+        if not self._stopped and serial in self._unmetered:
+            self.stop("usage-missing")
 
     def observe(self, metrics: Any) -> None:
-        """Cost one usage event, log it and run the stop checks in order."""
-        if self._stopped:
+        """Cost one Gemini usage event, log it and run the stop checks in order.
+
+        Only a realtime-model metric counts: STT, TTS, VAD and turn-detection metrics arrive on
+        the same session event and are not usage of the Gemini generation.
+        """
+        if self._stopped or getattr(metrics, "type", None) != REALTIME_METRICS_TYPE:
             return
         usd, split = event_usd(metrics)
         self._cum += usd
@@ -188,8 +218,10 @@ class CallSpendGuard:
             if request not in self._seen_requests:
                 self._seen_requests.add(request)
                 self._generations += 1
+                self._match_generation()
         else:
             self._generations += 1
+            self._match_generation()
         self._max_prompt = max(self._max_prompt, split["prompt"])
         s = self._settings
         logger.info(
@@ -214,10 +246,20 @@ class CallSpendGuard:
         )
         if split["prompt"] > s.context_cap_tokens:
             self.stop("context-breach")
-        elif self._cum + self.reserve_usd >= s.ceiling_usd:
+        elif self._cum + self._cut_reserve() >= s.ceiling_usd:
             self.stop("spend-ceiling")
         elif self._generations >= s.max_model_turns:
             self.stop("max-turns")
+
+    def _cut_reserve(self) -> float:
+        """max(2, outstanding + 1) worst-case turns: the unmetered work plus the next turn."""
+        turns = max(2, len(self._unmetered) + 1)
+        return turns * self.reserve_usd / 2
+
+    def _match_generation(self) -> None:
+        """A new response id (or an id-less event) is the usage of the oldest open generation."""
+        if self._unmetered:
+            self._unmetered.popleft()
 
     def stop(self, reason: str) -> None:
         """End the call once. The session stops generating audio first (best effort)."""
