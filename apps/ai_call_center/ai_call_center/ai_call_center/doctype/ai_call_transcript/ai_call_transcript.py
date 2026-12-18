@@ -7,6 +7,8 @@ print, share, assignment and automation paths are refused here or by the hooks i
 
 from __future__ import annotations
 
+from typing import Any
+
 import frappe
 from frappe import _
 from frappe.utils import add_days, cint, now_datetime
@@ -30,8 +32,10 @@ class AICallTranscript(ProtectedDocument):
 		# Delegates to the base refusal so every refused share is recorded for the durable audit (P9).
 		super().validate_share(docshare)
 
-	def before_print(self, *args, **kwargs) -> None:  # noqa: ARG002 - printview.py calls this for every print
-		frappe.throw(frappe._("AI Call Transcript records cannot be printed."), frappe.PermissionError)
+	def before_print(self, *args: Any, **kwargs: Any) -> None:  # noqa: ARG002 - Frappe calls this for every print
+		"""Empties the body on the in-memory document only (never saved), so no print path renders the transcript
+		text: the default format is metadata-only, and a custom format never sees the body of this document."""
+		self.body = ""
 
 	@staticmethod
 	def clear_old_logs(days: int = RETENTION_DAYS) -> None:

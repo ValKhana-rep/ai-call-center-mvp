@@ -24,6 +24,14 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(transcripts): owner O7 readers, metadata default print, DocShare guards, call-log pointers (S1-8 knock-on)
+
+- **Explicit readers (O7).** `AI Call Transcript` is readable by `System Manager` and `Agent Manager` (every row in lists), with `Administrator` native; AI, Flow and management role holders stay denied even beside those roles. E-mail and share stay refused.
+- **Metadata-only default print.** The DocType defaults to the standard `AI Call Transcript Metadata` print format; `before_print` now empties the body on the in-memory copy (no longer throws), so no print path renders transcript text.
+- **No transcript shares.** `DocShare` `before_insert` refuses a transcript share even with `ignore_permissions`; the `after_migrate` audit fails the migrate on any transcript DocShare (count only, never deletes); `transcript_share_count()` is the P-17 count.
+- **Pointers.** Content-free Info comments `Call transcript stored with restricted access: AI Call Transcript <name>.` go on the TP Call Log and the CRM Call Log only (none on the HD Ticket or the Contact).
+- **Tests.** Shard manifest adds `test_s1_8_transcripts` (24) and `test_s1_8_redaction` (10); `ci/frappe_min_tests.txt` is 1760. Canary T2c (custom Jinja format reading a second transcript) is recorded as a native residual.
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.

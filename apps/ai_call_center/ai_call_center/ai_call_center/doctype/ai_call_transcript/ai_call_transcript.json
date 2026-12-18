@@ -2,7 +2,7 @@
  "actions": [],
  "autoname": "hash",
  "creation": "2026-12-18 09:00:00.000000",
- "description": "Restricted AI call transcript (S1-8, owner ruling T2). Written only by ai_call_center.api.transcripts inside boundary.trusted_write(); readable through the form by Agent Manager and by Agent with write access to the ticket. Redacted before storage; retained 30 days.",
+ "description": "Restricted AI call transcript (S1-8, owner ruling T2). Written only by ai_call_center.api.transcripts inside boundary.trusted_write(); readable through the form by System Manager and Agent Manager (owner ruling O7) and by Agent with write access to the ticket. Redacted before storage; retained 30 days.",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -134,8 +134,29 @@
    "email": 0,
    "share": 0,
    "role": "Agent"
+  },
+  {
+   "permlevel": 0,
+   "read": 1,
+   "report": 0,
+   "export": 0,
+   "print": 0,
+   "email": 0,
+   "share": 0,
+   "role": "System Manager"
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
+   "report": 0,
+   "export": 0,
+   "print": 0,
+   "email": 0,
+   "share": 0,
+   "role": "System Manager"
   }
  ],
+ "default_print_format": "AI Call Transcript Metadata",
  "sort_field": "modified",
  "sort_order": "DESC",
  "states": [],

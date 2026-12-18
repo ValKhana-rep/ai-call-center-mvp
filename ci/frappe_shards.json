@@ -219,6 +219,14 @@
       "tests": 6,
       "seconds": 4.8
     },
+    "ai_call_center.tests.test_s1_8_redaction": {
+      "tests": 10,
+      "seconds": 4
+    },
+    "ai_call_center.tests.test_s1_8_transcripts": {
+      "tests": 24,
+      "seconds": 40
+    },
     "ai_call_center.tests.test_sec02a_contracts": {
       "tests": 14,
       "seconds": 15.6

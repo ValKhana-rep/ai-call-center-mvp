@@ -26,8 +26,11 @@ from ai_call_center.tests.test_sec02b_session import TRUSTED_ROLE, header
 METHOD = "ai_call_center.api.transcripts.record_transcript"  # docs/12 §2 row (S1-8)
 METHOD_PATH = f"/api/method/{METHOD}"
 DOCTYPE = "AI Call Transcript"
-POINTER = "AI call transcript recorded (restricted access): "
+POINTER = "Call transcript stored with restricted access: AI Call Transcript "
+TP_CALL_LOG = "TP Call Log"
 STAFF_MARKER = "[staff speech not transcribed]"
+CANARY_OTHER = "canaryotherbodyt2c"  # the body of a second transcript, read by a format that loads it (T2c)
+FORMAT = "AI Call Transcript T2c Canary"
 CARD = "4111 1111 1111 1111"
 NOT_LUHN = "4111 1111 1111 1112"
 PHONE = "+1 876 555 0142"
@@ -87,6 +90,13 @@ class TranscriptTestCase(CallTestCase):
 		frappe.db.rollback()
 		name = frappe.db.get_value(DOCTYPE, {"session": session_id}, "name")
 		return frappe.db.get_value(DOCTYPE, name, "*", as_dict=True) if name else None
+
+	def stored_with(self, text: str) -> str:
+		"""Records one transcript whose only caller line is ``text``; returns its name."""
+		session_id, session = self.session()
+		self.recorded(session, segments=self.segments(("caller", text)))
+		frappe.db.commit()
+		return frappe.db.get_value(DOCTYPE, {"session": session_id}, "name")
 
 
 class TestTranscriptRecord(TranscriptTestCase):
@@ -182,26 +192,35 @@ class TestTranscriptRecord(TranscriptTestCase):
 		self.assertNotIn(marker, frappe.as_json(audit))
 		self.assertNowhere(marker)
 
-	def test_pointer_content_free_and_not_on_contact(self) -> None:
+	def test_pointer_on_tp_call_log_only_and_content_free(self) -> None:
 		session_id, session = self.session()
 		ticket = self.session_ticket(session_id)
-		self.recorded(session, segments=self.segments(("caller", "quokkaplan")), ticket_id=ticket)
+		call_id = f"{transcripts.CALL_LOG_PREFIX}{session_id}"
+		self.logged(session)  # the TP Call Log of this session (S1-7 row; log_call writes it)
+		segments = self.segments(("caller", "quokkaplan"))
+		self.recorded(session, segments=segments, ticket_id=ticket, call_log_id=call_id)
+		name = frappe.db.get_value(DOCTYPE, {"session": session_id}, "name")
 		frappe.db.rollback()
-		pointers = frappe.get_all(
-			"Comment",
-			filters={"comment_type": "Info", "reference_doctype": "HD Ticket", "reference_name": ticket},
-			pluck="content",
-		)
-		self.assertEqual(len([p for p in pointers if POINTER in p]), 1)
-		self.assertNotIn("quokkaplan", frappe.as_json(pointers))
-		self.assertFalse(frappe.get_all("Comment", filters={"reference_doctype": "Contact", "content": ["like", f"%{POINTER}%"]}))
+		tp_pointers = [c for c in self.info_comments(TP_CALL_LOG, call_id) if POINTER in c]
+		self.assertEqual(tp_pointers, [f"{POINTER}{name}."])
+		self.assertNotIn("quokkaplan", frappe.as_json(tp_pointers))
+		ticket_pointers = [c for c in self.info_comments("HD Ticket", ticket) if POINTER in c]
+		self.assertEqual(ticket_pointers, [])
+		contact_filters = {"reference_doctype": "Contact", "content": ["like", f"%{POINTER}%"]}
+		self.assertFalse(frappe.get_all("Comment", filters=contact_filters))
+
+	def test_no_crm_pointer_while_the_crm_call_log_does_not_exist(self) -> None:
+		session_id, session = self.session()
+		self.recorded(session, segments=self.segments(("caller", "hi")))
+		frappe.db.rollback()
+		self.assertFalse(frappe.db.exists("CRM Call Log", f"{transcripts.CRM_CALL_PREFIX}{session_id}"))
+		info_filters = {"comment_type": "Info", "content": ["like", f"%{POINTER}%"]}
+		self.assertEqual(frappe.get_all("Comment", filters=info_filters, pluck="name"), [])
 
 
 class TestTranscriptReaders(TranscriptTestCase):
 	def stored(self) -> str:
-		session_id, session = self.session()
-		self.recorded(session, segments=self.segments(("caller", "hi")))
-		return frappe.db.get_value(DOCTYPE, {"session": session_id}, "name")
+		return self.stored_with("hi")
 
 	def test_readers(self) -> None:
 		name = self.stored()
@@ -211,39 +230,133 @@ class TestTranscriptReaders(TranscriptTestCase):
 		frappe.db.rollback()
 		self.assertTrue(transcripts.transcript_has_permission(name, "read", manager))
 		self.assertFalse(transcripts.transcript_has_permission(name, "read", agent_only))  # no ticket: denied
-		self.assertFalse(transcripts.transcript_has_permission(name, "read", system))  # System Manager alone
+		self.assertTrue(transcripts.transcript_has_permission(name, "read", system))  # explicit reader (O7)
 		self.assertFalse(transcripts.transcript_has_permission(name, "write", manager))
 		self.assertFalse(transcripts.transcript_has_permission(name, "print", manager))
+		self.assertFalse(transcripts.transcript_has_permission(name, "print", system))
+		self.assertFalse(transcripts.transcript_has_permission(name, "share", system))
 		self.assertFalse(transcripts.transcript_has_permission(name, "share", manager))
 
 	def test_mixed_roles_denied(self) -> None:
 		name = self.stored()
-		for role in (boundary.AI_RECEPTIONIST, boundary.AI_AUTOMATION, boundary.AI_TRUSTED_RUNTIME, "ACC Flow Pilot", "Flow User"):
-			with self.subTest(role=role):
-				mixed = self.residue.user("mx", ["Agent Manager", role], ai_with_desk_role=True).user
-				frappe.db.rollback()
-				self.assertFalse(transcripts.transcript_has_permission(name, "read", mixed))
+		roles = (boundary.AI_RECEPTIONIST, boundary.AI_AUTOMATION, boundary.AI_TRUSTED_RUNTIME, "Flow User")
+		for reader in ("Agent Manager", "System Manager"):
+			for role in roles:
+				with self.subTest(reader=reader, role=role):
+					mixed = self.residue.user("mx", [reader, role], ai_with_desk_role=True).user
+					frappe.db.rollback()
+					self.assertFalse(transcripts.transcript_has_permission(name, "read", mixed))
+					self.assertEqual(transcripts.transcript_query_conditions(mixed), "1=0")
 
-	def test_list_report_export_search_denied_for_reader(self) -> None:
+	def test_lists_show_every_row_only_to_explicit_readers(self) -> None:
 		name = self.stored()
-		manager = self.residue.user("am2", ["Agent Manager", "System Manager"]).user
+		manager = self.residue.user("am2", ["Agent Manager"]).user
+		system = self.residue.user("sm2", ["System Manager"]).user
+		agent_only = self.residue.user("ag2", ["Agent"]).user
 		frappe.db.rollback()
-		frappe.set_user(manager)
-		try:
-			self.assertEqual(frappe.get_list(DOCTYPE, fields=["name"]), [])
-			self.assertEqual(frappe.get_list(DOCTYPE, filters={"name": name}, fields=["name"]), [])
-			self.assertEqual(transcripts.transcript_query_conditions(manager), "1=0")
-		finally:
-			frappe.set_user("Administrator")
+		self.assertIsNone(transcripts.transcript_query_conditions(manager))
+		self.assertIsNone(transcripts.transcript_query_conditions(system))
+		self.assertEqual(transcripts.transcript_query_conditions(agent_only), "1=0")
+		for user, expected in ((manager, True), (system, True), (agent_only, False)):
+			with self.subTest(user=user):
+				frappe.set_user(user)
+				try:
+					names = frappe.get_list(DOCTYPE, pluck="name")
+				finally:
+					frappe.set_user("Administrator")
+				self.assertEqual(name in names, expected)
 
-	def test_share_and_print_refused(self) -> None:
+	def test_share_refused_and_print_body_emptied(self) -> None:
 		name = self.stored()
 		doc = frappe.get_doc(DOCTYPE, name)
 		with self.assertRaises(frappe.PermissionError):
 			doc.validate_share(None)
-		with self.assertRaises(frappe.PermissionError):
-			doc.before_print()
+		doc.before_print()
+		self.assertEqual(doc.body, "")  # the in-memory copy only
+		frappe.db.rollback()
+		self.assertIn("Caller: hi", frappe.db.get_value(DOCTYPE, name, "body"))
 		self.assertFalse(frappe.db.exists("DocShare", {"share_doctype": DOCTYPE, "share_name": name}))
+
+	def test_docshare_refused_before_insert_even_with_ignore_permissions(self) -> None:
+		name = self.stored()
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc(
+				{"doctype": "DocShare", "share_doctype": DOCTYPE, "share_name": name, "user": "Administrator", "read": 1}
+			).insert(ignore_permissions=True)
+		frappe.db.rollback()
+		self.assertFalse(frappe.db.exists("DocShare", {"share_doctype": DOCTYPE, "share_name": name}))
+
+	def test_migrate_audit_fails_on_a_transcript_share_and_deletes_nothing(self) -> None:
+		name = self.stored()
+		frappe.db.sql(
+			"INSERT INTO `tabDocShare` (name, owner, creation, modified, modified_by, docstatus, share_doctype, "
+			"share_name, user, `read`, `write`, `share`, `everyone`) VALUES (%s, 'Administrator', NOW(), NOW(), "
+			"'Administrator', 0, %s, %s, 'Administrator', 1, 0, 0, 0)",
+			(unique("ds"), DOCTYPE, name),
+		)
+		frappe.db.commit()
+		self.addCleanup(self.remove_shares)
+		self.assertEqual(transcripts.transcript_share_count(), 1)
+		with self.assertRaises(frappe.ValidationError):
+			transcripts.audit_transcript_shares()
+		self.assertEqual(transcripts.transcript_share_count(), 1)  # the audit never deletes
+
+	def remove_shares(self) -> None:
+		frappe.db.rollback()
+		frappe.db.sql("DELETE FROM `tabDocShare` WHERE share_doctype = %s", (DOCTYPE,))
+		frappe.db.commit()
+
+	def test_migrate_audit_passes_without_shares(self) -> None:
+		self.stored()
+		self.assertEqual(transcripts.transcript_share_count(), 0)
+		transcripts.audit_transcript_shares()
+
+
+class TestTranscriptPrint(TranscriptTestCase):
+	"""Print: the default format is metadata-only, and a custom format cannot read a body it may not read (T2c)."""
+
+	def test_default_format_renders_no_body(self) -> None:
+		marker = "quokkadefaultbody"
+		name = self.stored_with(marker)
+		frappe.set_user("Administrator")
+		html = frappe.get_print(DOCTYPE, name)
+		self.assertNotIn(marker, html)
+
+	def test_second_copy_canary_t2c(self) -> None:
+		other = self.stored_with(CANARY_OTHER)
+		mine = self.stored_with("ordinary words")
+		frappe.set_user("Administrator")
+		fmt = frappe.get_doc(
+			{
+				"doctype": "Print Format",
+				"name": FORMAT,
+				"doc_type": DOCTYPE,
+				"module": "AI Call Center",
+				"custom_format": 1,
+				"print_format_type": "Jinja",
+				"html": '{%% set other = frappe.get_doc("%s", "%s") %%}{{ other.body }}' % (DOCTYPE, other),
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.addCleanup(self.remove_format, fmt.name)
+		agent = self.residue.user("ag3", ["Agent"]).user  # no ticket write: a non-reader of `other`
+		frappe.db.rollback()
+		frappe.set_user(agent)
+		try:
+			html = frappe.get_print(DOCTYPE, other, print_format=FORMAT)
+		except frappe.PermissionError:
+			html = ""
+		finally:
+			frappe.set_user("Administrator")
+		self.assertNotIn(CANARY_OTHER, html)
+		# Residual, recorded (transcripts.md section 2, T2c): a reader of `mine` gets the body of `other` through the
+		# format, because Frappe's print sandbox loads a second copy with no permission check. Closing it needs a fork.
+		self.assertIn(CANARY_OTHER, frappe.get_print(DOCTYPE, mine, print_format=FORMAT))
+
+	def remove_format(self, name: str) -> None:
+		frappe.db.rollback()
+		frappe.delete_doc("Print Format", name, force=True, ignore_permissions=True)
+		frappe.db.commit()
 
 	def test_webhook_notification_assignment_rule_refused(self) -> None:
 		doc = frappe.get_doc({"doctype": "Webhook", "webhook_doctype": DOCTYPE})
@@ -305,6 +418,7 @@ class TestTranscriptHygiene(FrappeTestCase):
 			"call_redaction.py",
 			"ai_call_center/doctype/ai_call_transcript/ai_call_transcript.py",
 			"ai_call_center/doctype/ai_call_transcript/ai_call_transcript.json",
+			"ai_call_center/print_format/ai_call_transcript_metadata/ai_call_transcript_metadata.json",
 		}
 	)
 

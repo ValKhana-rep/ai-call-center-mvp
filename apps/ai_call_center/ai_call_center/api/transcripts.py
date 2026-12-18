@@ -11,8 +11,9 @@
 * One transcript per session (a second key is 403 ``transcript_already_recorded``). The journal stores only a
   digest of the body; no text reaches the operation, the action log, an exception message or a log line.
 * Reads: only through the form. :func:`transcript_has_permission` denies first and allows second; the query
-  condition hides every row from list, report, export and search. The pointer is an Info comment with no text
-  on the HD Ticket (and the TP Call Log), never on the Contact.
+  condition hides every row from list, report, export and search, except for the explicit readers (owner ruling
+  O7: ``System Manager`` and ``Agent Manager``; ``Administrator`` is native). The pointers are two content-free
+  Info comments, one on the TP Call Log and one on the CRM Call Log, never on the ticket or the Contact.
 
 Access predicates and the automation refusal are here too, so every rule about the DocType sits in one module.
 """
@@ -27,7 +28,6 @@ from typing import Any
 import frappe
 from frappe import _
 from frappe.utils import escape_html
-from frappe.utils.data import get_absolute_url
 
 from ai_call_center import call_redaction, insights_security, journal, sessions, verification
 from ai_call_center.api import calls
@@ -44,7 +44,10 @@ from ai_call_center.boundary import (
 	trusted_write,
 )
 from ai_call_center.transcripts import (
+	AGENT_MANAGER,
 	CALL_LOG_PREFIX,
+	CRM_CALL_LOG,
+	CRM_CALL_PREFIX,
 	DOCTYPE,
 	EXACT_REFERENCE_DOCTYPES,
 	KIND,
@@ -57,6 +60,7 @@ from ai_call_center.transcripts import (
 	SPEAKER_LABELS,
 	SPEAKERS,
 	STAFF_MARKER,
+	SYSTEM_MANAGER,
 )
 
 EVENTS: tuple[str, ...] = ()  # transcripts emit no §4 event row (as calls.log_call)
@@ -168,15 +172,14 @@ def _render(
 
 
 def pointer_comment(doctype: str, name: str, transcript: str) -> None:
-	"""Content-free pointer: an Info comment with a link to the restricted record (no text, session or caller data)."""
-	link = f'<a href="{get_absolute_url(DOCTYPE, transcript)}">{escape_html(transcript)}</a>'
+	"""Content-free pointer: an Info comment naming the restricted record (no text, session or caller data)."""
 	frappe.get_doc(
 		{
 			"doctype": "Comment",
 			"comment_type": "Info",
 			"reference_doctype": doctype,
 			"reference_name": name,
-			"content": escape_html(POINTER_PREFIX) + link,
+			"content": escape_html(f"{POINTER_PREFIX}{transcript}."),
 		}
 	).insert(ignore_permissions=True)
 
@@ -217,13 +220,16 @@ def _write(
 	except frappe.DuplicateEntryError, frappe.UniqueValidationError:
 		frappe.clear_messages()
 		raise PolicyRefused("transcript_already_recorded") from None
+	# Pointers only on the TP Call Log and the CRM Call Log of this session (call-logs.md section 4). None on the
+	# ticket or the Contact; a log that does not exist yet gets no pointer.
 	linked: list[str] = []
-	if ticket_id:
-		pointer_comment("HD Ticket", ticket_id, doc.name)
-		linked.append("HD Ticket")
 	if call_log_id and frappe.db.exists(calls.CALL_LOG, call_log_id):
 		pointer_comment(calls.CALL_LOG, call_log_id, doc.name)
 		linked.append(calls.CALL_LOG)
+	crm_log = f"{CRM_CALL_PREFIX}{session_id}"
+	if frappe.db.exists(CRM_CALL_LOG, crm_log):
+		pointer_comment(CRM_CALL_LOG, crm_log, doc.name)
+		linked.append(CRM_CALL_LOG)
 	return journal.DomainResult(
 		data={"transcript_id": doc.name},
 		target_doctype=DOCTYPE,
@@ -295,7 +301,6 @@ def record_transcript(
 
 # --- read predicates, query conditions, automation refusal (hooks.py) -----------------------------------------------
 
-_AGENT_MANAGER = "Agent Manager"
 _AGENT = "Agent"
 
 
@@ -305,6 +310,25 @@ def _ticket_of(doc: Any) -> str | None:
 	return doc.get("ticket")
 
 
+def _is_system_user(user: str) -> bool:
+	return frappe.get_cached_value("User", user, "user_type") == "System User"
+
+
+def _mixed_ai_role(roles: set[str]) -> bool:
+	"""Rule 3: any AI, Flow or management principal role denies, even beside an explicit reader role."""
+	return bool(roles & AI_ROLES) or any(insights_security.is_ai_access_role(role) for role in roles)
+
+
+def _reads_every_row(user: str) -> bool:
+	"""Explicit readers of every row (owner ruling O7): System Manager and Agent Manager, unless rule 3 applies."""
+	if not _is_system_user(user):
+		return False
+	roles = set(frappe.get_roles(user))
+	if _mixed_ai_role(roles):
+		return False
+	return bool(roles & {SYSTEM_MANAGER, AGENT_MANAGER})
+
+
 def transcript_has_permission(doc: Any, ptype: str = "read", user: str | None = None, debug: bool = False) -> bool:
 	"""Deny first, allow second. Only ``read`` through the form is ever allowed: select, print, export, share,
 	email, report and write are refused for everyone (Administrator is the documented residual: Frappe grants it
@@ -312,12 +336,12 @@ def transcript_has_permission(doc: Any, ptype: str = "read", user: str | None = 
 	user = user or frappe.session.user
 	if ptype != "read":
 		return False
-	if frappe.get_cached_value("User", user, "user_type") != "System User":
+	if not _is_system_user(user):
 		return False
 	roles = set(frappe.get_roles(user))
-	if roles & AI_ROLES or any(insights_security.is_ai_access_role(role) for role in roles):
+	if _mixed_ai_role(roles):
 		return False
-	if _AGENT_MANAGER in roles:
+	if roles & {SYSTEM_MANAGER, AGENT_MANAGER}:
 		return True
 	if _AGENT in roles:
 		ticket = _ticket_of(doc)
@@ -328,11 +352,33 @@ def transcript_has_permission(doc: Any, ptype: str = "read", user: str | None = 
 
 
 def transcript_query_conditions(user: str | None = None, doctype: str | None = None) -> str | None:
-	"""Every list, report, export, search and linked-document path sees no row. Reads go through the form only."""
+	"""Lists, reports, exports and searches: every row for Administrator and the explicit readers, none for anyone
+	else (agents open a transcript from its pointer, never from a list)."""
 	user = user or frappe.session.user
-	if user == "Administrator":
+	if user == "Administrator" or _reads_every_row(user):
 		return None
 	return "1=0"
+
+
+def refuse_transcript_share(doc: Any, method: str | None = None) -> None:
+	"""``DocShare`` ``before_insert`` (hooks.py): a share of a transcript is refused even when it skips the
+	controller (``ignore_permissions``). The refusal names no record and no user."""
+	if doc.get("share_doctype") == DOCTYPE:
+		frappe.throw(_("AI Call Transcript records cannot be shared."), frappe.PermissionError)
+
+
+def transcript_share_count() -> int:
+	"""Every ``DocShare`` row of a transcript, ``everyone`` rows included. Migrate audit and preflight P-17."""
+	return int(frappe.db.count("DocShare", {"share_doctype": DOCTYPE}))
+
+
+def audit_transcript_shares() -> None:
+	"""``after_migrate`` (hooks.py): fails the migrate when any transcript DocShare exists. It names the count only
+	and never deletes a share: a row is a security incident to investigate and remove by hand."""
+	count = transcript_share_count()
+	if count:
+		message = _("AI Call Transcript has {0} DocShare row(s). Remove them by hand; the migrate cannot finish.")
+		frappe.throw(message.format(count), frappe.ValidationError)
 
 
 def refuse_transcript_automation(doc: Any, method: str | None = None) -> None:

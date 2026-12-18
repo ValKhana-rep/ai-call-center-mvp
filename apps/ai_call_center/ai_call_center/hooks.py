@@ -54,6 +54,8 @@ after_migrate = [
 	# It first commits allow_download = 0, deletes the unstored AI Action Log table rows Insights lists on its own
 	# (final OMEN rehearsal F-1: Insights installed AFTER this app, as on the Hub), then throws on what is left.
 	"ai_call_center.insights_security.assert_compliant",
+	# S1-8 (transcripts.md section 2): fails the migrate on any transcript DocShare (count only, never deletes).
+	"ai_call_center.api.transcripts.audit_transcript_shares",
 ]
 
 # US-E1: before a Document Follow digest job, drop the Appointment follows of users who may not e-mail the booking.
@@ -506,6 +508,9 @@ doc_events = {
 	# (supervisors and AI Operations Managers).
 	# F-EVT: a share of a booking record to a booking-blind principal (or to everyone) is refused at creation.
 	"DocShare": {
+		# S1-8 (owner ruling T2, transcripts.md section 2): a transcript share is refused before insert, so a share
+		# written with ignore_permissions is refused too. The migrate audit below catches a share written by SQL.
+		"before_insert": "ai_call_center.api.transcripts.refuse_transcript_share",
 		"validate": [
 			"ai_call_center.nod_access.refuse_assignment_share",
 			"ai_call_center.booking_guard.refuse_booking_share",

@@ -20,9 +20,13 @@ MAX_TOTAL_CHARS = 100_000
 MAX_OFFSET_SECONDS = 86_400.0
 RETENTION_DAYS = 30
 RETENTION_CHUNK = 500
-POINTER_PREFIX = "AI call transcript recorded (restricted access): "
+POINTER_PREFIX = "Call transcript stored with restricted access: AI Call Transcript "
 SEGMENT_KEYS = frozenset({"speaker", "offset_s", "text", "interrupted"})
 CALL_LOG_PREFIX = "AI-CALL-"  # the TP Call Log id of a session (api/calls.py CALL_ID_PREFIX)
+CRM_CALL_LOG = "CRM Call Log"  # one per AI call (call-logs.md section 2); the S1-7 row owns its guard
+CRM_CALL_PREFIX = "AI-CRM-CALL-"
+SYSTEM_MANAGER = "System Manager"  # explicit reader (owner ruling O7, 2026-12-18)
+AGENT_MANAGER = "Agent Manager"
 EXACT_REFERENCE_DOCTYPES = ("Appointment", "AI Confirmation")
 
 CONTRACT = MappingProxyType(
