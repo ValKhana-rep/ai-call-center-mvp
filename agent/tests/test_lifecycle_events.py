@@ -132,6 +132,7 @@ def _lifecycle(sent: _Sent, *, machine: Any = None) -> LifecycleEvents:
         floor="ai",
         hold=None,
     )
+
     def fallback() -> Any:
         return SimpleNamespace(ctx=ctx)
 

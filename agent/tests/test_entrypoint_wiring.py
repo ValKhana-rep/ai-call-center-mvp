@@ -162,7 +162,7 @@ async def test_a_refused_call_touches_nothing(
 ) -> None:
     monkeypatch.setattr(agent, "call_binder", _Binder(binding))
     ctx = _Ctx(room_name, probe.events)
-    await agent.receptionist_session(ctx)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
     assert probe.events == []  # no connect, no runtime start, no session
     assert probe.clients == []  # no Frappe client
     assert probe.runtimes == []
@@ -175,7 +175,7 @@ async def test_a_bound_call_starts_the_runtime_then_connects_listens_then_the_mo
 ) -> None:
     monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
     ctx = _Ctx(CALL_KEY, probe.events)
-    await agent.receptionist_session(ctx)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
     assert probe.events == [
         "runtime.start",
         "keepalive",
