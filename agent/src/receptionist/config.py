@@ -409,3 +409,125 @@ def load_settings(env: Mapping[str, str] | None = None) -> AgentSettings:
         handoff=load_handoff_settings(env),
         business_timezone=load_business_timezone(env),
     )
+
+
+# --- S1-3: the guest call-token endpoint (PACKET W3). Off unless GUEST_TOKEN_ENABLED=true. ------
+
+GUEST_CAMPAIGN_DEFAULT = "acc-ah-protocol"
+GUEST_TRUSTED_PROXIES_DEFAULT = ("127.0.0.1/32", "::1/128")
+_GUEST_CAMPAIGN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+@dataclass(frozen=True, repr=False)
+class GuestTokenSettings:
+    """The guest call-token endpoint. It shares the worker's handoff listener and LiveKit key pair,
+    so it is present only together with ``HANDOFF_ENDPOINT_ENABLED=true``.
+
+    ``trusted_proxies`` are the peers whose forwarding header is believed (the rightmost value of
+    ``real_ip_header``); any other peer is refused. With no header every request shares one
+    "unattributed" rate bucket (fail closed)."""
+
+    origins: tuple[str, ...]
+    trusted_proxies: tuple[str, ...]
+    real_ip_header: str | None
+    max_concurrent: int
+    campaign: str
+    ledger_path: str
+    livekit_url: str
+
+    def __repr__(self) -> str:
+        return (
+            f"GuestTokenSettings(origins={len(self.origins)}, campaign={self.campaign!r}, "
+            f"max_concurrent={self.max_concurrent}, proxies={len(self.trusted_proxies)})"
+        )
+
+
+def _call_origins(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The exact origins allowed to call the guest endpoint (call-token-api.md section 1): the
+    connected Wren origin on the HTTPS port, from ``ACC_CALL_ALLOWED_ORIGINS``. A comma-separated
+    list, at most ``HANDOFF_MAX_ORIGINS`` entries, each one exact origin, no wildcard, no path.
+    Messages name the variable, never a value."""
+    raw = env.get("ACC_CALL_ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        raise ConfigError("ACC_CALL_ALLOWED_ORIGINS is required when the guest endpoint is on")
+    entries = [item.strip() for item in raw.split(",")]
+    if not all(entries):
+        raise ConfigError("ACC_CALL_ALLOWED_ORIGINS must not contain empty entries")
+    origins: list[str] = []
+    for entry in entries:
+        try:
+            origin = _staff_origin(entry)
+        except ConfigError:
+            raise ConfigError(
+                "ACC_CALL_ALLOWED_ORIGINS entries must each be one exact origin "
+                "(scheme, host and port, no path)"
+            ) from None
+        if origin not in origins:
+            origins.append(origin)
+    if len(origins) > HANDOFF_MAX_ORIGINS:
+        raise ConfigError(f"ACC_CALL_ALLOWED_ORIGINS allows at most {HANDOFF_MAX_ORIGINS} origins")
+    return tuple(origins)
+
+
+def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | None:
+    """``None`` unless ``GUEST_TOKEN_ENABLED=true``. When enabled, everything is required or
+    validated, and the handoff listener must be enabled too. Messages name variables only."""
+    flag = env.get("GUEST_TOKEN_ENABLED", "").strip().lower()
+    if flag in ("", "false", "0", "no"):
+        return None
+    if flag != "true":
+        raise ConfigError("GUEST_TOKEN_ENABLED must be true or false")
+    if env.get("HANDOFF_ENDPOINT_ENABLED", "").strip().lower() != "true":
+        raise ConfigError(
+            "GUEST_TOKEN_ENABLED=true requires HANDOFF_ENDPOINT_ENABLED=true "
+            "(the guest endpoint shares that listener)"
+        )
+    origins = _call_origins(env)
+
+    raw_proxies = env.get("GUEST_TRUSTED_PROXIES", "").strip()
+    proxies: list[str] = []
+    if raw_proxies:
+        entries = [entry.strip() for entry in raw_proxies.split(",")]
+    else:
+        entries = list(GUEST_TRUSTED_PROXIES_DEFAULT)
+    for entry in entries:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            raise ConfigError(
+                "GUEST_TRUSTED_PROXIES must be a comma-separated list of CIDR networks"
+            ) from None
+        if network.prefixlen == 0:
+            raise ConfigError("GUEST_TRUSTED_PROXIES must not trust every address")
+        proxies.append(str(network))
+
+    header = env.get("GUEST_REAL_IP_HEADER", "").strip() or None
+    if header is not None and not _HEADER_NAME.fullmatch(header):
+        raise ConfigError("GUEST_REAL_IP_HEADER must be a plain header name")
+
+    raw_concurrent = env.get("GUEST_MAX_CONCURRENT", "").strip() or "1"
+    if not raw_concurrent.isdecimal() or not 1 <= int(raw_concurrent) <= 10:
+        raise ConfigError("GUEST_MAX_CONCURRENT must be from 1 to 10")
+
+    campaign = env.get("GUEST_CAMPAIGN", "").strip() or GUEST_CAMPAIGN_DEFAULT
+    if not _GUEST_CAMPAIGN.fullmatch(campaign):
+        raise ConfigError("GUEST_CAMPAIGN must be a lower-case campaign slug")
+
+    ledger_path = _required(env, "GUEST_LEDGER_PATH").strip()
+    if not os.path.isabs(ledger_path):
+        raise ConfigError("GUEST_LEDGER_PATH must be an absolute path")
+
+    livekit_url = _required(env, "LIVEKIT_URL").strip()
+    if not livekit_url.startswith(("wss://", "ws://", "https://", "http://")):
+        raise ConfigError("LIVEKIT_URL must be a ws or wss URL")
+
+    return GuestTokenSettings(
+        origins=origins,
+        trusted_proxies=tuple(proxies),
+        real_ip_header=header,
+        max_concurrent=int(raw_concurrent),
+        campaign=campaign,
+        ledger_path=ledger_path,
+        livekit_url=livekit_url,
+    )

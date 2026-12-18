@@ -36,6 +36,9 @@ services:
     environment:
       # Off by default in the worker (receptionist.config): the listener, and the port hold, start only on true.
       HANDOFF_ENDPOINT_ENABLED: ${HANDOFF_ENDPOINT_ENABLED:-false}
+      # S1-3: the guest endpoint is enabled by GUEST_TOKEN_ENABLED in the env file (off by default; not
+      # set here, so the file wins). Its ledger sits on a named volume and survives a restart.
+      GUEST_LEDGER_PATH: /var/lib/acc-receptionist/guest-ledger.sqlite3
     ports:
       - "127.0.0.1:${RECEPTIONIST_HANDOFF_PORT:?the same port as HANDOFF_ENDPOINT_PORT}:${RECEPTIONIST_HANDOFF_PORT}"
     volumes:
@@ -43,6 +46,9 @@ services:
         source: ${RECEPTIONIST_SECRETS_DIR:?path to the host directory holding one file per secret}
         target: /run/secrets
         read_only: true
+      - type: volume
+        source: receptionist-ledger
+        target: /var/lib/acc-receptionist
     networks:
       receptionist:
         ipv4_address: ${RECEPTIONIST_LISTEN_ADDRESS:?a fixed address inside RECEPTIONIST_SUBNET}
@@ -70,6 +76,10 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  # The guest reservation ledger (S1-3). Owned by the worker user (UID 10001) inside the volume.
+  receptionist-ledger:
 
 networks:
   receptionist:

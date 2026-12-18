@@ -482,12 +482,12 @@ def test_the_n2_docs_say_no_spoken_line_after_takeover() -> None:
 
 
 def test_audio_grants_let_caller_and_staff_hear_each_other() -> None:
-    """Nothing restricts subscriptions to the agent: the staff token publishes the microphone and
-    subscribes (``handoff.LiveKitTokenMinter``, ``can_publish_sources=["microphone"]``,
-    ``can_subscribe=True``); the caller's demo token is the documented ``lk token create --join``
-    one with no restricting flag, and the SDK grant defaults (``livekit/api/access_token.py:47-48``)
-    are publish and subscribe true, so the caller subscribes to the staff microphone and the staff
-    token subscribes to the caller microphone."""
+    """Nothing restricts subscriptions to the agent: the staff token subscribes
+    (``handoff.LiveKitTokenMinter``: ``can_publish=False``, ``can_subscribe=True``; the worker
+    grants the microphone later). The caller's demo token is the documented
+    ``lk token create --join`` one with no restricting flag, and the SDK grant defaults
+    (``livekit/api/access_token.py:47-48``) are publish and subscribe true, so the caller
+    subscribes to the staff microphone and the staff token subscribes to the caller microphone."""
     from livekit import api
 
     from receptionist.handoff import LiveKitTokenMinter
@@ -496,8 +496,8 @@ def test_audio_grants_let_caller_and_staff_hear_each_other() -> None:
     staff = minter.mint(identity=STAFF_USER, name="Sam", room="room-x", ttl=timedelta(minutes=1))
     claims = api.TokenVerifier(LIVEKIT_KEY, LIVEKIT_SECRET).verify(staff.reveal())
     assert claims.video is not None
-    assert claims.video.can_subscribe is True and claims.video.can_publish is True
-    assert claims.video.can_publish_sources == ["microphone"]
+    assert claims.video.can_subscribe is True and claims.video.can_publish is False
+    assert claims.video.can_publish_sources == []
     # The caller side: a join-only grant carries the SDK defaults, and the documented command adds
     # no restriction (no source list, no subscribe flag, no hidden participant).
     default = api.VideoGrants(room_join=True, room="room-x")
