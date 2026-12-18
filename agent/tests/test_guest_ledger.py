@@ -86,9 +86,11 @@ def states(ledger: Ledger) -> dict[str, int]:
 
 def test_costs_are_integer_micros_and_the_settlement_is_capped() -> None:
     assert isinstance(scenario_cost_micros(6), int)
-    assert settled_charge(61, 170_000) == (2, 2 * 23_000 + 20_000)
-    assert settled_charge(3600, 170_000) == (60, 170_000)  # capped at the reservation
-    assert settled_charge(0, 170_000) == (0, 20_000)
+    # Minutes are the elapsed time rounded up; the cost is the full reservation (contract section
+    # 6): elapsed time does not measure the re-billed context or the text output.
+    assert settled_charge(61, 170_000) == (2, 170_000)
+    assert settled_charge(3600, 170_000) == (60, 170_000)
+    assert settled_charge(0, 170_000) == (0, 170_000)
 
 
 def test_the_reservation_formula_is_the_contract_worst_case() -> None:
@@ -487,21 +489,24 @@ def test_finalize_is_idempotent_and_never_bills_more_than_the_reservation(tmp_pa
     status = ledger.status(CAMPAIGN)
     assert status["states"] == {ENDED: 1}
     assert status["minutes_committed_or_reserved"] == 2
-    assert status["cost_micros_committed_or_reserved"] == 2 * 23_000 + 20_000
+    assert status["cost_micros_committed_or_reserved"] == reservation.reserved_cost_micros
 
 
-def test_finalize_caps_the_cost_at_the_reserved_amount(tmp_path: Path) -> None:
+def test_finalize_settles_the_full_reservation_for_a_short_call(tmp_path: Path) -> None:
+    # A 5-minute call on a 10-minute scenario: the settled cost is the reservation, not audio only,
+    # so the campaign spend is not understated (contract section 6).
     clock = Clock()
     ledger = ledger_at(tmp_path, clock)
-    reservation = reserve(ledger, admit(ledger, tmp_path, name="f2.txt"), clock)
+    secret = admit(ledger, tmp_path, scenario="AH-06", name="f2.txt")
+    reservation = reserve(ledger, secret, clock)
     ledger.claim(
         reservation.id, room=reservation.room, agent_name=AGENT_NAME, job_id="j", now=clock()
     )
-    ledger.finalize(reservation.id, now=clock.now + 3600)
-    assert (
-        ledger.status(CAMPAIGN)["cost_micros_committed_or_reserved"]
-        == reservation.reserved_cost_micros
-    )
+    ledger.finalize(reservation.id, now=clock.now + 5 * 60)
+    status = ledger.status(CAMPAIGN)
+    cost = status["cost_micros_committed_or_reserved"]
+    assert status["minutes_committed_or_reserved"] == 5
+    assert cost == reservation.reserved_cost_micros == 1_540_000
 
 
 # --- the watchdog --------------------------------------------------------------------------------

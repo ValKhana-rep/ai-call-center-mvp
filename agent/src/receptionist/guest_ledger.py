@@ -151,12 +151,12 @@ def scenario_cost_micros(minutes: int) -> int:
 
 
 def settled_charge(elapsed_s: float, reserved_cost_micros: int) -> tuple[int, int]:
-    """Actual minutes (elapsed time rounded up) and cost, capped at the reserved amount. The cost
-    is audio for those minutes plus the Wren reserve. Settlement from the measured usage aggregate
-    is a later task (call-token-api.md section 6, A-2); this never charges more than reserved."""
+    """Actual minutes (elapsed time rounded up, for the minutes cap) and the settled cost. Until the
+    measured usage aggregate is wired in (call-token-api.md section 6, A-2), the cost is the full
+    reserved amount: the worst case includes re-billed context and text output that elapsed time
+    does not measure, so a shorter estimate would understate spend (contract section 6)."""
     minutes = math.ceil(max(0.0, elapsed_s) / 60)
-    cost = min(minutes * AUDIO_MICROS_PER_MIN + WREN_RESERVE_MICROS, reserved_cost_micros)
-    return minutes, cost
+    return minutes, reserved_cost_micros
 
 
 class Ledger:
