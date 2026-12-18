@@ -25,16 +25,19 @@ Tests: `tests/test_azure_haven_kb.py` (runs offline in the repository suite).
 
 `kb.HELD` lists the articles the loader does not publish, with the open decision that holds each one:
 
-- AH-KB-005: placeholder phone number, mutually exclusive with AH-KB-070.
+- AH-KB-005: placeholder phone number +1 (876) 000-0000 (WI-12). Stays held; it is mutually exclusive with
+  AH-KB-070, so only AH-KB-070 answers the phone question.
 - AH-KB-067: how the agent describes the website chat (Wren). Owner decision open.
 - AH-KB-068: synthetic cancellation rule for non-stay items. Owner decision D-03 open.
-- AH-KB-070: fictional front-desk number. Owner decision D-02 open.
-- AH-KB-071: synthetic safety steps. Owner approval and the safety-routing change (D-05) open.
 
 AH-KB-069 (currency) is loaded: the owner's USD ruling resolves its hold.
+AH-KB-070 (front desk number +1 (876) 555-0100, synthetic; D-02) and AH-KB-071 (emergency and safety on
+property) are loaded: the owner approved both on 2026-12-18 (owner ruling 2026-12-18, emergency number),
+recorded as `publish_hold_resolution` in the dataset. The paired safety-routing change (D-05) is code and
+is not covered by this approval.
 
-Result: 66 articles are loaded and approved. Until D-02 is decided the agent has no phone answer, so it
-offers a ticket or the website.
+Result: 68 articles are loaded and approved. The agent answers the front desk number from AH-KB-070 and
+the emergency steps from AH-KB-071.
 
 ## Checks
 

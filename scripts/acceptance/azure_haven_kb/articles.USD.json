@@ -1312,7 +1312,8 @@
    "needs_owner_decision": "SYNTHETIC PROPOSAL in the 555 fictional range. Replaces the website placeholder article only if the owner approves. Title must stay clean for production. MUTUALLY EXCLUSIVE with AH-KB-005: import exactly one. [HY-08]",
    "review_note": "Title marker \"(synthetic demo number)\" removed from title. Status: synthetic-proposed, owner approval required before import.",
    "publish_hold": true,
-   "publish_hold_reason": "Fictional front-desk phone number; held until D-02 is decided and mutual exclusion with AH-KB-005 is resolved."
+   "publish_hold_reason": "Fictional front-desk phone number; held until D-02 is decided and mutual exclusion with AH-KB-005 is resolved.",
+   "publish_hold_resolution": "Approved by owner 2026-12-18. Reference: owner ruling 2026-12-18 (emergency number). AH-KB-005 stays held (placeholder number, WI-12), so exactly one phone article is loaded."
   },
   {
    "id": "AH-KB-071",
@@ -1325,7 +1326,8 @@
    "provenance": "synthetic-proposed",
    "needs_owner_decision": "SYNTHETIC PROPOSAL. Owner to approve resort steps (drowning, pool, fire, spa injury). No phone numbers belong in safety instructions (fictional numbers are never used here). Paired CODE item (M-05): the existing medical CRITICAL_TERMS in ticket_rules.py are EXTENDED, never replaced, with owner-approved resort phrases matched by phrase/context (negative controls: fire pit, fireworks, on fire idioms) routed to Safety & Security. Not on the website. publish_hold until decided.",
    "publish_hold": true,
-   "publish_hold_reason": "Synthetic safety instructions; held until the owner approves the resort steps and the paired safety-routing change (D-05); contains no phone numbers by design."
+   "publish_hold_reason": "Synthetic safety instructions; held until the owner approves the resort steps and the paired safety-routing change (D-05); contains no phone numbers by design.",
+   "publish_hold_resolution": "Approved by owner 2026-12-18. Reference: owner ruling 2026-12-18 (emergency number). The paired safety-routing change (D-05) is code and is not part of this approval."
   }
  ],
  "price_rule": "R5/D-01: until the owner approves D-01 (currency and basis) the agent does NOT quote ambiguous \"$\" figures; it uses the N-06 refusal and offers staff follow-up or the website. After D-01 it quotes with the approved currency, never converting. Price-bearing articles are therefore not approved/published for agent use before D-01 (keep them Draft).",

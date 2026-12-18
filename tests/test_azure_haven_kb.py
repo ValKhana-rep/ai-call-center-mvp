@@ -157,8 +157,42 @@ def test_content_rules_pass(data: dict[str, Any]) -> None:
 def test_held_articles_are_not_loaded(data: dict[str, Any]) -> None:
     loaded = {a["id"] for a in kb.loaded_articles(data)}
     assert not (loaded & set(kb.HELD))
-    assert len(loaded) == 66
+    assert len(loaded) == 68
     assert "AH-KB-069" in loaded  # the currency article: decided by the owner ruling (USD)
+
+
+def test_owner_approved_emergency_and_phone_articles_are_loaded(data: dict[str, Any]) -> None:
+    loaded = {a["id"]: a for a in kb.loaded_articles(data)}
+    assert {"AH-KB-070", "AH-KB-071"} <= set(loaded)
+    assert set(kb.HELD) == {"AH-KB-005", "AH-KB-067", "AH-KB-068"}
+    by_id = {a["id"]: a for a in data["articles"]}
+    for article_id in ("AH-KB-070", "AH-KB-071"):
+        resolution = by_id[article_id]["publish_hold_resolution"]
+        assert "Approved by owner 2026-12-18" in resolution
+        assert "owner ruling 2026-12-18 (emergency number)" in resolution
+        assert ":" not in article_id
+        assert ":" not in loaded[article_id]["title"]
+    assert "+1 (876) 555-0100" in loaded["AH-KB-070"]["body"]
+
+
+def _token_hits(data: dict[str, Any], query: str) -> list[str]:
+    """Offline mirror of the search_kb token rule: any query token as a substring of title or
+    content, best first by the number of distinct tokens matched. The Frappe search itself runs
+    in CI only."""
+    tokens = re.findall(r"[^\W_]+", query.lower())
+    scored = []
+    for article in kb.loaded_articles(data):
+        text = (article["title"] + " " + article["body"]).lower()
+        matched = sum(1 for token in set(tokens) if token in text)
+        if matched:
+            scored.append((-matched, article["id"]))
+    return [article_id for _, article_id in sorted(scored)]
+
+
+def test_emergency_query_returns_the_front_desk_number(data: dict[str, Any]) -> None:
+    hits = _token_hits(data, "emergency phone number")
+    assert "AH-KB-070" in hits  # carries the front desk number
+    assert "AH-KB-071" in hits  # emergency steps
 
 
 def test_every_publish_hold_is_held_or_resolved(data: dict[str, Any]) -> None:
@@ -190,7 +224,7 @@ def test_digest_changes_when_approved_text_changes(data: dict[str, Any]) -> None
 
 
 def test_digest_ignores_held_articles(data: dict[str, Any]) -> None:
-    changed = _mutated(data, "AH-KB-071", "body", "emergency", "emergencies")
+    changed = _mutated(data, "AH-KB-068", "body", "Spa treatments", "Spa treatment")
     assert kb.approved_digest(kb.loaded_articles(changed)) == kb.read_expected_digest()
 
 
@@ -202,12 +236,12 @@ def test_verify_digest_refuses_a_mismatch(data: dict[str, Any]) -> None:
 # --- loader plan (in-memory backend) --------------------------------------------------------------
 
 
-def test_offline_dry_run_plans_66_approvals_and_writes_nothing(data: dict[str, Any]) -> None:
+def test_offline_dry_run_plans_68_approvals_and_writes_nothing(data: dict[str, Any]) -> None:
     backend = load_kb.MemoryBackend()
     report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=True)
     assert not report.get("failed"), report["errors"]
     assert backend.writes == 0
-    assert len(report["approved"]) == 66
+    assert len(report["approved"]) == 68
     assert {u["name"] for u in report["unpublished"]} == {
         "Clinic: Hours and Location",
         "Clinic: Appointment Policy",
@@ -219,7 +253,7 @@ def test_offline_apply_publishes_only_azure_haven(data: dict[str, Any]) -> None:
     report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
     assert not report.get("failed"), report["errors"]
     visible = backend.ai_visible()
-    assert len(visible) == 66
+    assert len(visible) == 68
     assert all(name.startswith("AH-KB-") for name in visible)
     clinic_published = [
         n
@@ -238,7 +272,7 @@ def test_offline_second_apply_changes_nothing(data: dict[str, Any]) -> None:
     assert not again.get("failed"), again["errors"]
     assert again["articles"]["created"] == []
     assert again["approved"] == []
-    assert len(again["approval_already_current"]) == 66
+    assert len(again["approval_already_current"]) == 68
 
 
 def test_loader_refuses_a_dataset_that_does_not_match_the_digest(
@@ -280,7 +314,7 @@ def test_loader_accepts_the_committed_titles_with_colons(data: dict[str, Any]) -
     assert all(":" not in a["id"] for a in data["articles"])
     report = load_kb.run_load(load_kb.MemoryBackend(), data, dry_run=True)
     assert not report.get("failed"), report["errors"]
-    assert len(report["approved"]) == 66
+    assert len(report["approved"]) == 68
 
 
 def test_loader_refuses_a_colon_in_an_article_name(data: dict[str, Any]) -> None:

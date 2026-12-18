@@ -47,15 +47,10 @@ HELD: dict[str, str] = {
         "owner decision on how the agent describes the website chat Wren (WI-14); chat untested"
     ),
     "AH-KB-068": "synthetic cancellation rule for non-stay items; owner decision D-03 pending",
-    "AH-KB-070": (
-        "fictional front-desk number not yet decided (D-02); "
-        "the website publishes a different number"
-    ),
-    "AH-KB-071": (
-        "synthetic safety steps; owner approval and the paired safety-routing change "
-        "(D-05) pending"
-    ),
 }
+# AH-KB-070 (front desk number, D-02) and AH-KB-071 (emergency and safety) were approved by the
+# owner on 2026-12-18 (owner ruling 2026-12-18, emergency number); the approval is recorded as
+# publish_hold_resolution in the dataset.
 
 CLINIC_WORDS = re.compile(r"clinic", re.IGNORECASE)
 FORBIDDEN_CURRENCY = re.compile(r"JMD|Jamaican dollar|J\$", re.IGNORECASE)

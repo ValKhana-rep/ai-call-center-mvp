@@ -40,7 +40,7 @@ def test_dry_run_plans_the_restore_and_writes_nothing(data: dict[str, Any]) -> N
     assert backend.writes == writes
     assert backend.articles == before
     assert {r["name"] for r in plan["restored_status"]} == set(CLINIC_PUBLISHED)
-    assert len(plan["created_to_draft"]) == 66
+    assert len(plan["created_to_draft"]) == 68
     assert sorted(a["name"] for a in plan["approval_restored"]) == sorted(CLINIC_PUBLISHED)
 
 
@@ -63,9 +63,9 @@ def test_apply_moves_the_loaded_articles_to_draft_and_deletes_nothing(data: dict
     result = rollback_kb.run_rollback(backend, report, dry_run=False)
     assert set(backend.articles) == names_before
     azure = [n for n in backend.articles if n.startswith("AH-KB-")]
-    assert len(azure) == 66
+    assert len(azure) == 68
     assert all(backend.articles[n]["status"] == "Draft" for n in azure)
-    assert len(result["created_to_draft"]) == 66
+    assert len(result["created_to_draft"]) == 68
 
 
 def test_second_apply_changes_nothing(data: dict[str, Any]) -> None:
