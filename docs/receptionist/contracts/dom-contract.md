@@ -46,7 +46,7 @@ Prefix `acc-call-`. Rendered inside the HD Ticket Desk form (`doctype_js`), visi
 | `data-testid` | Element | Contract |
 |---|---|---|
 | `acc-call-panel` | section | panel root with the §1.3 attributes |
-| `acc-call-join` | button | `handoff.request_grant` then the room-token request; shown in `initial_hold` and `escalation_requested`; **disabled** while `join_view` reports `call.phase = "preparing"` (escalation committed, worker not yet at T10; [notifications.md](notifications.md) §2) |
+| `acc-call-join` | button | `handoff.request_grant(ticket, call_key, n)` with the `call_key` and `n` of the last `join_view` response, then the room-token request; enabled only while that response is `waiting`; on `409 call_not_live` or a refused room token it re-reads `join_view` and re-renders instead of retrying; shown in `initial_hold` and `escalation_requested`; **disabled** while `join_view` reports `call.phase = "preparing"` (escalation committed, worker not yet at T10; [notifications.md](notifications.md) §2) |
 | `acc-call-leave` | button | leave before admission completes (`handoff.release`) |
 | `acc-call-state` | text | state label, `aria-live="polite"` |
 | `acc-call-notice` | text, `role="status"` | notices, including the hold soft warning |

@@ -26,7 +26,7 @@ Sources: PACKET W10, SYNTHESIS §5 Q17 (internal only, no `AI Event Delivery` ro
 | `call.requested` | first model session's `start_session` (the reservation's mint time is `at`) | `admission_kind` (`protocol`, `rerun`, `canary`, `none`), `max_call_s` |
 | `call.connected` | T01 | - |
 | `escalation.requested` | T10, T11 | `n` (1 or 2), `live_recipients` |
-| `staff.invited` | T10 (attempt 1), T30 (attempt 2) | `attempt` |
+| `staff.invited` | T10 (attempt 1), T30 (attempt 2: records that the supervisor attempted the re-notify; when Frappe answers `not_live` nothing is delivered and the worker log also has `renotify.skipped`) | `attempt` |
 | `staff.joined` | T41 | `n` (the escalation it answers), `wait_ms` (from `escalation.requested`), `attempt` |
 | `hold.started` | T20, T21, T22 (kind `initial`), T50 (kind `staff`) | `kind` |
 | `hold.ended` | T41 (`initial`, how `joined`), T70 (`resume`), T71 (`return_to_ai`), T72 (`hang_up`), T74 (`limit`), T75 and T78 (`staff_left`) | `kind`, `how`, `duration_ms` |
