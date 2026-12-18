@@ -2,40 +2,57 @@
 const JWT = /[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
 const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 
-// Absolute paths never reach evidence: the operator's ledger, run root, env file, worker log and install folders are
-// hidden by exact value (hidePaths), and any drive-letter or common POSIX absolute path left in text is masked as well.
-const ABS_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/][^\s"'`,;()<>]+/g;
+// Absolute paths never reach evidence: the operator's ledger, run root, env file, worker log, install folders and the
+// Chromium executable are hidden by exact value (hidePaths), and any drive-letter or common POSIX absolute path left in
+// text is masked as well. A Windows drive path may contain spaces in its directory segments ("C:\Program Files\...");
+// its last segment ends at whitespace or a quote, so prose after a path is kept.
+const ABS_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/](?:[^\\/\r\n"'`<>|?*:,;()]+[\\/])*[^\s\\/"'`<>|?*:,;()]+/g;
 const ABS_POSIX = /(?<![\w.])\/(?:home|Users|root|tmp|var|mnt|opt|srv|etc)\/[^\s"'`,;()<>]+/g;
 
 export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
   const secrets = [...new Set(secretValues.filter((s) => typeof s === "string" && s.length >= 6))]
     .sort((a, b) => b.length - a.length);
-  // Each path is hidden as given and as it appears inside JSON text (backslashes doubled), since verdict.json is redacted as JSON.
-  const paths = [...new Set(hidePaths.filter((p) => typeof p === "string" && p.length >= 2)
-    .flatMap((p) => [p, JSON.stringify(p).slice(1, -1)]))]
+  // Paths are registered as raw values. Redaction walks the object and works on string VALUES, so no JSON escaping
+  // is involved: a path with backslashes or a quote inside a value can never break the serialised JSON.
+  const paths = [...new Set(hidePaths.filter((p) => typeof p === "string" && p.length >= 2))]
     .sort((a, b) => b.length - a.length);
   let replacements = 0;
-  const redact = (text) => {
+  const replaceAll = (text, needle, mask) => {
+    const parts = text.split(needle);
+    if (parts.length === 1) return text;
+    replacements += parts.length - 1;
+    return parts.join(mask);
+  };
+  const redactString = (text) => {
     let out = String(text);
-    for (const s of secrets) {
-      const parts = out.split(s);
-      if (parts.length > 1) {
-        replacements += parts.length - 1;
-        out = parts.join("[REDACTED]");
-      }
-    }
-    for (const p of paths) {
-      const parts = out.split(p);
-      if (parts.length > 1) {
-        replacements += parts.length - 1;
-        out = parts.join("[PATH]");
-      }
-    }
+    for (const s of secrets) out = replaceAll(out, s, "[REDACTED]");
+    for (const p of paths) out = replaceAll(out, p, "[PATH]");
     out = out.replace(ABS_WIN, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(ABS_POSIX, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(JWT, () => { replacements += 1; return "[JWT-REDACTED]"; });
     out = out.replace(EMAIL, () => { replacements += 1; return "[EMAIL]"; });
     return out;
+  };
+  // Walks a value and redacts every string in it (keys too). Objects with toJSON (for example Date) are reduced to their
+  // JSON form first, so the result serialises exactly as the original would.
+  const redactValue = (value) => {
+    if (typeof value === "string") return redactString(value);
+    if (value === null || typeof value !== "object") return value;
+    if (typeof value.toJSON === "function") return redactValue(value.toJSON());
+    if (Array.isArray(value)) return value.map(redactValue);
+    const out = {};
+    for (const [key, v] of Object.entries(value)) out[redactString(key)] = redactValue(v);
+    return out;
+  };
+  // Plain text (transcripts, error messages). Structured data goes through redactObject or redactJsonText.
+  const redact = (text) => (typeof text === "string" ? redactString(text) : redactValue(text));
+  // Redacted copy of a structured value, ready for JSON.stringify.
+  const redactObject = (value) => redactValue(value);
+  // Redacts a JSON document by value. Text that does not parse as JSON is redacted as plain text.
+  const redactJsonText = (text) => {
+    let parsed;
+    try { parsed = JSON.parse(String(text)); } catch { return redactString(text); }
+    return JSON.stringify(redactValue(parsed), null, 2) + "\n";
   };
   // Throws if any secret value (or a token-shaped string) survives. Used before a bundle is sealed.
   const assertClean = (text, label) => {
@@ -48,5 +65,5 @@ export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
     }
     JWT.lastIndex = 0;
   };
-  return { redact, assertClean, stats: () => ({ secretValues: secrets.length, replacements }) };
+  return { redact, redactObject, redactJsonText, assertClean, stats: () => ({ secretValues: secrets.length, replacements }) };
 }

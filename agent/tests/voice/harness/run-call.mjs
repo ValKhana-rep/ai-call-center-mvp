@@ -141,8 +141,8 @@ async function main(args) {
   }
   // Operator paths never enter evidence: the ledger, run root and run folder, env file, worker log, baseline and snapshot
   // files, and the install folders are hidden by value in every file the harness writes (lib/redact.mjs).
-  const hiddenPaths = [ledgerPath, runRoot, runDir, args.envFile, workerLogFile, process.env.ACC_VOICE_BASELINE, process.env.ACC_VOICE_PRERUN_SNAPSHOT, process.env.ACC_OPENROUTER_KEY_FILE, HERE, DEMO_DIR, WAV_DIR];
-  const { redact, assertClean, stats } = makeRedactor(Object.values(secrets), { hidePaths: hiddenPaths });
+  const hiddenPaths = [ledgerPath, runRoot, runDir, args.envFile, workerLogFile, process.env.ACC_VOICE_BASELINE, process.env.ACC_VOICE_PRERUN_SNAPSHOT, process.env.ACC_OPENROUTER_KEY_FILE, args.chrome, HERE, DEMO_DIR, WAV_DIR];
+  const { redact, redactObject, redactJsonText, assertClean, stats } = makeRedactor(Object.values(secrets), { hidePaths: hiddenPaths });
   const liveKitHost = args.offline ? null : new URL(secrets.LIVEKIT_URL).hostname;
   // Extra origins from ACC_ALLOWED_ORIGINS (https only, bare origins); refused before any browser starts.
   const extraOrigins = args.offline ? new Set() : parseAllowedOrigins(process.env.ACC_ALLOWED_ORIGINS);
@@ -160,7 +160,8 @@ async function main(args) {
 
   const verdict = { scenario: scenario.id, mode, run_id: runId, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger_used: ledgerPath !== null };
   let server = null;
-  let browser = null;
+  let browser = null; // connected Browser (contexts and pages)
+  let browserServer = null; // BrowserServer from chromium.launchServer(): the kill handle (close, kill, process)
   let page = null;
   let callsUsed = null;
   let reservation = null; // { calls, reservationId }: the one IN_PROGRESS entry this run owns
@@ -180,7 +181,7 @@ async function main(args) {
     // The hard close does not depend on the graceful close: it is bounded, and it force-terminates the browser process
     // when the graceful close rejects or hangs. Its timer is cleared only after a confirmed shutdown (see finally).
     hard = armHardClose({
-      browser,
+      server: browserServer,
       delayMs: wait,
       closeGraceMs: 5000,
       killGraceMs: 5000,
@@ -201,11 +202,20 @@ async function main(args) {
     aborted = `stop-rule:${rule}`;
     log.event("stop_rule", { rule });
     saveRemoteAudio().finally(() => {
-      if (browser) browser.close().catch(() => {});
+      if (browserServer) browserServer.close().catch(() => {});
     });
   };
   // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
   // Reuses the same log tail for both stop rules and the post-hangup calls.log_call shutdown write.
+  // Losing the worker log monitor ends the active call (finding 2): the run is aborted and the browser closes now, so no
+  // call runs unobserved. Coverage is then not established, so the reservation is never finalized as DONE.
+  const endCallMonitorLost = () => {
+    log.event("log_monitor_lost", { reason: "worker container log read failed" });
+    if (!aborted) aborted = "worker-log-monitor-lost";
+    saveRemoteAudio().finally(() => {
+      if (browserServer) browserServer.close().catch(() => {});
+    });
+  };
   const callLogWatcher = args.offline ? null : createCallLogWatcher();
   const lineWatcher = args.offline ? null : createMultiWatcher(createStopWatcher(onStop), callLogWatcher);
   // Container mode: docker output is parsed in memory and never copied into the bundle (finding 5). File mode: the
@@ -216,7 +226,8 @@ async function main(args) {
       container: workerContainer,
       watcher: lineWatcher,
       startIso: new Date().toISOString(),
-      onError: () => { containerReadFailed = true; },
+      pollTimeoutMs: 10000, // every docker poll is bounded from spawn; a timeout fails coverage at once
+      onError: () => { containerReadFailed = true; endCallMonitorLost(); },
     });
     stopWatch = containerReader;
   } else if (!args.offline) {
@@ -238,11 +249,14 @@ async function main(args) {
     server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
     log.event("server_up", { origin: `http://127.0.0.1:${PORT}` });
 
-    browser = await chromium.launch({
+    // A BrowserServer is the kill handle: launchServer() owns the browser process (process(), kill(), close()). The
+    // Browser for pages is then connected to that server's endpoint. The plain browser launch returns no process handle.
+    browserServer = await chromium.launchServer({
       executablePath: args.chrome ?? undefined, // unset: Playwright's managed Chromium
       headless: true,
       args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--autoplay-policy=no-user-gesture-required", "--disable-background-networking", "--no-first-run"],
     });
+    browser = await chromium.connect(browserServer.wsEndpoint());
     const context = await browser.newContext({ permissions: ["microphone"], timezoneId: "America/Jamaica", locale: "en-US", serviceWorkers: "block", viewport: { width: 1000, height: 800 } });
     await context.grantPermissions(["microphone"], { origin: `http://127.0.0.1:${PORT}` });
     for (const script of INIT_SCRIPTS) await context.addInitScript({ content: script });
@@ -425,7 +439,7 @@ async function main(args) {
         throw new Error("worker container log: initial read failed before dispatch; no call reserved");
       }
       callsUsed = await gateBeforeMint({
-        snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId),
+        snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId, redactJsonText),
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
           if (campaignId === AH_CAMPAIGN.id) {
@@ -597,8 +611,8 @@ async function main(args) {
     if (hard && hard.state.result) {
       browserClosed = (await hard.state.result).closed;
     } else {
-      browserClosed = await closeBrowserForCoverage(browser, 10000);
-      if (!browserClosed) await forceTerminateBrowser(browser, 5000);
+      browserClosed = await closeBrowserForCoverage(browserServer, 10000);
+      if (!browserClosed) await forceTerminateBrowser(browserServer, 5000);
     }
     // The hard timer is disarmed only after a confirmed shutdown; otherwise it stays armed and forces termination at the cap.
     if (browserClosed && hardTimer) clearTimeout(hardTimer);
@@ -663,10 +677,11 @@ async function main(args) {
     : "FAIL";
   if (stopRule) verdict.status = "FAILED-STOP";
   verdict.failures = verdict.failures.map((f) => ({ ...f, reason: redact(f.reason) }));
-  writeFileSync(join(runDir, "verdict.json"), redact(JSON.stringify(verdict, null, 2) + "\n"));
-  writeFileSync(join(runDir, "events.jsonl"), redact(log.eventsText()));
+  // Structured files are redacted by value before serialisation (lib/redact.mjs), never as serialised text.
+  writeFileSync(join(runDir, "verdict.json"), JSON.stringify(redactObject(verdict), null, 2) + "\n");
+  writeFileSync(join(runDir, "events.jsonl"), log.events.map((e) => JSON.stringify(redactObject(e))).join("\n") + "\n");
   writeFileSync(join(runDir, "transcript.txt"), redact(readFileSync(log.path, "utf8")));
-  writeFileSync(join(runDir, "ordering-capture.json"), redact(JSON.stringify(capture, null, 2) + "\n"));
+  writeFileSync(join(runDir, "ordering-capture.json"), JSON.stringify(redactObject(capture), null, 2) + "\n");
   writeFileSync(join(runDir, "redaction.json"), JSON.stringify({
     secret_values_loaded: stats().secretValues,
     replacements_applied: stats().replacements,
@@ -797,7 +812,7 @@ async function shot(page, runDir, label, log) {
 // The harness only reads the finished file named by ACC_VOICE_PRERUN_SNAPSHOT: it must be complete, match
 // the Q14 baseline and be fresh (taken_at within the freshness window). Returns true only if all hold.
 // Fixed reasons only; the file path is never echoed.
-function checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId) {
+function checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId, redactCopy) {
   const raw = process.env.ACC_VOICE_PRERUN_SNAPSHOT;
   let problem = null;
   let text = null;
@@ -819,7 +834,7 @@ function checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId) {
   if (valid) {
     const outDir = join(runDir, "record-snapshots");
     mkdirSync(outDir, { recursive: true });
-    writeFileSync(join(outDir, "pre-run.json"), text);
+    writeFileSync(join(outDir, "pre-run.json"), redactCopy(text));
   }
   log.event("record_snapshot", { label: "pre-run", source: "hub", valid });
   verdict.checks.push({ name: "record_snapshot_pre-run", ok: valid, detail: valid ? "Hub pre-run snapshot complete, matches baseline, fresh" : problem });

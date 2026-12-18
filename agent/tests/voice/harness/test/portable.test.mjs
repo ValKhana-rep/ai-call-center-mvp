@@ -293,3 +293,30 @@ test("container log reader: a signal the harness did not send is a read failure;
   calls2[0].child.emit("close", null, "SIGTERM"); // the harness's own kill at stop
   assert.equal(errors2.length, 0, "the kill at stop is not reported as a read failure");
 });
+
+// Finding 2: a hung docker poll is bounded from spawn. The timeout fails coverage at once and signals the caller, the
+// hung child is killed, and no further poll starts until that child has exited.
+test("container log reader: a hung poll fails at once, is killed, and blocks the next poll until the child exits", async () => {
+  const calls = [];
+  const errors = [];
+  const reader = createContainerLogReader({
+    container: "acc-worker", watcher: recordingWatcher(), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9,
+    pollTimeoutMs: 15, spawnFn: fakeSpawn(calls), onError: (e) => errors.push(e),
+  });
+  const kills = [];
+  const first = reader.tick();
+  calls[0].child.kill = () => { kills.push("kill"); };
+  assert.equal(await first, false, "the timed-out poll resolves false");
+  assert.equal(errors.length, 1, "the timeout is recorded at once, not at teardown");
+  assert.match(errors[0].message, /timed out after 15 ms/);
+  assert.deepEqual(kills, ["kill"], "the hung docker child is killed");
+  assert.equal(await reader.tick(), false, "no poll starts while the killed child has not exited");
+  assert.equal(calls.length, 1);
+  calls[0].child.emit("close", null, "SIGKILL");
+  const next = reader.tick();
+  assert.equal(calls.length, 2, "the next poll starts once the child has exited");
+  calls[1].child.emit("close", 0);
+  assert.equal(await next, true);
+  assert.equal((await reader.finalRead({ timeoutMs: 20 })).complete, false, "a run with a timed-out poll is never covered");
+  assert.equal(errors.length, 2, "the timed-out final read is reported as well");
+});

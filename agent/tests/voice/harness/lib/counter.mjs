@@ -495,7 +495,7 @@ export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd 
 // counted and halts the campaign. `failure: { reason, scenarioWorkStarted, heldForReview }` may accompany a FAILED-STOP:
 // only reason `infra` or `harness`, scenarioWorkStarted === false and not heldForReview makes the call re-runnable.
 // A pre-work failure with no stop rule is the one FAILED-STOP that has no rule. Any other FAILED-STOP needs a rule.
-export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, failure = null, overrunHalt = false, when = new Date().toISOString() }) {
+export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, failure = null, overrunHalt = false, haltReason = null, when = new Date().toISOString() }) {
   if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
   if (status !== DONE && status !== FAILED_STOP) throw new Error("unknown reservation status; refusing to finalize");
   if (failure !== null && (typeof failure !== "object" || typeof failure.reason !== "string" || failure.reason.length === 0
@@ -541,7 +541,9 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
       }
       : { finished_at: when };
     const entry = { ...held, status, minutes: m, usd, ...stamp };
-    const next = nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd });
+    // A halt reason records campaign_halt in the same locked write; the stop rule stays on the entry.
+    const halt = haltReason ? { kind: HALTED, reason: haltReason, call: held.call, reservation_id: reservationId, at: when } : null;
+    const next = nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd, halt });
     writeLedger(path, next);
     return { call: entry.call, minutes: m, usd, status, minutesUsed: next.minutes_used, estCostUsd: next.est_cost_usd };
   });
@@ -608,15 +610,19 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
   const preWorkFailure = !stopRule && failure !== null;
   const status = stopRule || preWorkFailure ? FAILED_STOP : (logComplete ? DONE : null);
   const heldForReview = preWorkFailure && logComplete !== true;
+  // A stop rule with unproven shutdown or log coverage (logComplete is not true) charges the worst case and records
+  // campaign_halt; the stop rule stays on the entry. A proven stop keeps the measured minutes and records no halt.
+  const stopUnproven = Boolean(stopRule) && logComplete !== true;
   try {
     if (status === null) throw new Error("worker log coverage not established");
     const fin = finalizeAhReservation(path, reservationId, {
       status,
       rule: stopRule,
-      // Held for review: the worst case is charged, not the measured minutes of an unproven run.
-      minutes: heldForReview ? null : (minutes ?? null),
+      // Held for review and an unproven stop: the worst case is charged, not the measured minutes of an unproven run.
+      minutes: heldForReview || stopUnproven ? null : (minutes ?? null),
       failure: preWorkFailure ? { ...failure, heldForReview } : null,
       overrunHalt: true,
+      haltReason: stopUnproven ? `stop rule ${stopRule} fired and shutdown or log coverage was not proven; worst case charged` : null,
       when,
     });
     if (fin.status === HALTED) {
@@ -627,7 +633,7 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
       halted: status === FAILED_STOP,
       halt: null,
       haltMarker: null,
-      ledgerMessage: `${status} recorded (${fin.minutes} min, US$${fin.usd})${heldForReview ? "; held_for_review, not re-runnable" : ""}`,
+      ledgerMessage: `${status} recorded (${fin.minutes} min, US$${fin.usd})${heldForReview ? "; held_for_review, not re-runnable" : ""}${stopUnproven ? "; worst case charged, campaign_halt recorded" : ""}`,
     };
   } catch (err) {
     const msg = String(err && err.message ? err.message : err).slice(0, 160);

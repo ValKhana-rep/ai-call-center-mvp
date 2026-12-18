@@ -18,6 +18,9 @@ export function containerLogArgs({ container, since }) {
 // Starts the reader. `watcher` is any object with feed(text) and flush() (lib/stoprules.mjs). `spawnFn` is injectable.
 // Each poll runs one docker logs call with --since set to the last SUCCESSFUL poll's start (the first poll uses the run
 // start), so output written between polls is not skipped. Output is fed to the watcher as it arrives and is never stored.
+// Every poll is bounded from spawn by pollTimeoutMs. A poll that times out, exits non-zero or fails to spawn is a failed
+// read: it is counted, coverage is lost for the run, and onError is signalled AT ONCE (the caller ends the call). A timed
+// out child is killed, and no further poll starts until that child has exited.
 // Coverage is established only by all of: a successful initial read before dispatch (initialRead), no failed poll
 // during the run, and a successful bounded final read after teardown (finalRead). Counts only are kept, for the event log.
 export function createContainerLogReader({
@@ -25,6 +28,7 @@ export function createContainerLogReader({
   startIso,
   watcher,
   intervalMs = 1000,
+  pollTimeoutMs = 10000,
   spawnFn = spawn,
   dockerBin = "docker",
   onError = () => {},
@@ -36,24 +40,30 @@ export function createContainerLogReader({
   }
   let since = startIso;
   let timer = null;
-  let running = false;
+  let running = false; // true from spawn until the child has exited (a killed child still holds the slot until it exits)
   let inFlight = null;
+  let current = null; // { child, abandoned } of the poll in flight
   let stopped = false;
-  let child = null;
   let failed = false;
   let initialOk = false;
   const stats = { polls: 0, failed_polls: 0, bytes: 0 };
+  // Monitoring is lost: recorded at once, and the caller is told so it can end the active call.
   const fail = (err) => { failed = true; stats.failed_polls++; onError(err); };
-  // One docker logs call. Resolves true only when it exits 0 (its output has been fed and `since` moved forward).
-  const poll = () => {
+  // One docker logs call, bounded by timeoutMs. Resolves true only when it exits 0 (its output has been fed and `since`
+  // moved forward). Resolves false at once on a timeout, without waiting for the killed child to exit.
+  const poll = (timeoutMs = pollTimeoutMs) => {
     if (stopped || running) return Promise.resolve(false); // never overlap polls, never poll after stop
     running = true;
     stats.polls++;
     const pollStart = new Date().toISOString();
     let args;
     try { args = containerLogArgs({ container, since }); } catch (err) { running = false; fail(err); return Promise.resolve(false); }
+    const slot = { child: null, abandoned: false };
+    current = slot;
     inFlight = new Promise((resolve) => {
-      child = spawnFn(dockerBin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      let settled = false;
+      const child = spawnFn(dockerBin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      slot.child = child;
       // One decoder per stream, so a multi-byte character split across chunks survives. A late chunk after stop is dropped.
       const outDecoder = new StringDecoder("utf8");
       const errDecoder = new StringDecoder("utf8");
@@ -64,36 +74,55 @@ export function createContainerLogReader({
       };
       child.stdout.on("data", onChunk(outDecoder));
       child.stderr.on("data", onChunk(errDecoder));
-      child.on("error", (err) => { running = false; fail(err); resolve(false); });
-      // Exit 0 completes the poll and moves `since` forward. A non-zero exit, or a signal the harness did not send
-      // (stop() kills an in-flight poll and its exit is then expected), is a read failure: `since` stays put and the
-      // failure is reported, so the run cannot finalise as covered.
+      const pollTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        fail(new Error(`docker logs poll timed out after ${timeoutMs} ms`));
+        try { if (typeof child.kill === "function") child.kill(); } catch { /* already exited */ }
+        resolve(false);
+      }, timeoutMs);
+      child.on("error", (err) => {
+        clearTimeout(pollTimer);
+        // A spawn that never produced a process frees the slot now; otherwise the child's close event does.
+        if (child.pid === undefined) running = false;
+        if (settled) return;
+        settled = true;
+        fail(err);
+        resolve(false);
+      });
+      // Exit 0 completes the poll and moves `since` forward. Any other exit is a read failure, so the run cannot finalise as
+      // covered. The slot is released only here, so a killed child keeps it until it has really exited.
       child.on("close", (code, signal) => {
+        clearTimeout(pollTimer);
         running = false;
+        if (settled) return;
+        // A child the harness abandoned at a read's own deadline (see settledRead) exits by our kill: not a failure.
+        if (slot.abandoned && code === null) { settled = true; resolve(false); return; }
+        settled = true;
         if (code === 0) { since = pollStart; resolve(true); return; }
-        if (code === null && stopped) { resolve(false); return; } // our own kill at stop()
         fail(new Error("docker logs exited with " + (code ?? signal)));
         resolve(false);
       });
     });
     return inFlight;
   };
-  // A read that does not finish in time: its docker child is killed and the read counts as failed.
-  const bounded = (promise, timeoutMs) => new Promise((resolve) => {
-    const t = setTimeout(() => {
-      if (child && typeof child.kill === "function") { try { child.kill(); } catch { /* already exited */ } }
-      resolve(false);
-    }, timeoutMs);
-    promise.then((ok) => { clearTimeout(t); resolve(ok); });
-  });
-  // One read that runs to completion: an in-flight timer poll is waited out first, so two reads never overlap.
+  // A read: an in-flight timer poll is waited out first (itself bounded), so two reads never overlap.
+  // The wait for an in-flight poll is bounded by the caller's timeout. A poll still running after that is abandoned: its
+  // child is killed by the harness, and the read reports false (coverage not established).
   const settledRead = async (timeoutMs) => {
-    if (running && inFlight) await bounded(inFlight, timeoutMs);
+    if (running && inFlight) {
+      let wait;
+      await Promise.race([inFlight, new Promise((resolve) => { wait = setTimeout(resolve, timeoutMs); })]);
+      clearTimeout(wait);
+      if (running && current && current.child && !current.abandoned) {
+        current.abandoned = true;
+        try { if (typeof current.child.kill === "function") current.child.kill(); } catch { /* already exited */ }
+      }
+    }
     if (running) return false;
-    return bounded(poll(), timeoutMs);
+    return poll(timeoutMs);
   };
   timer = setInterval(() => { poll(); }, intervalMs);
-  timer.unref?.();
   return {
     // Before dispatch: one successful read from the run start. A false result means the caller must not reserve or mint.
     async initialRead({ timeoutMs = 10000 } = {}) {
@@ -115,7 +144,7 @@ export function createContainerLogReader({
     // The timer polls. poll() is a no-op here, so a caller that polls in a wait loop does not spawn docker each time.
     poll: () => true,
     // One read now, without waiting for the timer (tests use it).
-    tick: poll,
+    tick: (timeoutMs) => poll(timeoutMs),
     stats: () => ({ ...stats, failed }),
   };
 }

@@ -502,7 +502,9 @@ test("AH pre-work failure: a stop rule wins, so no failure reason is recorded an
   const e = readCounter(path).history[0];
   assert.equal(e.stop_rule, STOP_RULE_NAMES[0]);
   assert.equal(e.failure_reason, undefined, "a provider stop is never recorded as an infra failure");
-  assert.throws(() => reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId }), /not an infra\/harness failure/);
+  assert.equal(e.minutes, e.worst_case_minutes, "an unproven stop charges the worst case");
+  assert.equal(readCounter(path).campaign_halt.kind, "HALTED", "an unproven stop records campaign_halt");
+  assert.throws(() => reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId }), /halt|not an infra\/harness failure/);
 });
 
 test("AH pre-work failure: only infra or harness with scenario work not started may finalize without a stop rule", () => {
@@ -576,14 +578,20 @@ const fakeBrowserProcess = () => {
   return child;
 };
 const waitFor = async (pred) => { while (!pred()) await new Promise((r) => setTimeout(r, 2)); };
+// A BrowserServer as chromium.launchServer() returns it: close(), kill() and process(). kill() ends the child.
+const fakeBrowserServer = (child, { close }) => ({
+  close,
+  kill: () => { child.kill("SIGKILL"); return new Promise((resolve) => child.once("exit", resolve)); },
+  process: () => child,
+});
 
 test("hard close: a graceful close that hangs is force-terminated by the deadline timer, and the ledger halts", async () => {
   const child = fakeBrowserProcess();
-  const browser = { close: () => new Promise(() => {}), process: () => child };
+  const server = fakeBrowserServer(child, { close: () => new Promise(() => {}) });
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 390 });
   let fired = false;
-  const hard = armHardClose({ browser, delayMs: 5, closeGraceMs: 20, killGraceMs: 500, onFire: () => { fired = true; } });
+  const hard = armHardClose({ server, delayMs: 5, closeGraceMs: 20, killGraceMs: 500, onFire: () => { fired = true; } });
   await waitFor(() => hard.state.result !== null);
   const outcome = await hard.state.result;
   assert.equal(fired, true, "the deadline timer fired");
@@ -598,13 +606,39 @@ test("hard close: a graceful close that hangs is force-terminated by the deadlin
 
 test("hard close: a graceful close that rejects is force-terminated, and a clean graceful close is the only confirmed shutdown", async () => {
   const child = fakeBrowserProcess();
-  const rejecting = { close: () => Promise.reject(new Error("close refused")), process: () => child };
+  const rejecting = fakeBrowserServer(child, { close: () => Promise.reject(new Error("close refused")) });
   const outcome = await hardCloseBrowser(rejecting, { closeGraceMs: 50, killGraceMs: 500 });
   assert.deepEqual(outcome, { closed: false, killed: true });
   assert.deepEqual(child.killed, ["SIGKILL"]);
 
   const cleanChild = fakeBrowserProcess();
-  const clean = { close: () => Promise.resolve(), process: () => cleanChild };
+  const clean = fakeBrowserServer(cleanChild, { close: () => Promise.resolve() });
   assert.deepEqual(await hardCloseBrowser(clean, { closeGraceMs: 50, killGraceMs: 500 }), { closed: true, killed: false });
   assert.deepEqual(cleanChild.killed, [], "a confirmed graceful close is not killed");
+});
+
+// Finding 3: a stop rule whose shutdown or log coverage is unproven charges the worst case and records campaign_halt.
+test("AH stop rule with unproven shutdown or coverage: worst case charged, campaign_halt recorded, stop reason kept", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  const out = settleAhRun(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: false, minutes: 1 });
+  const s = readCounter(path);
+  const e = s.history[0];
+  assert.equal(e.status, "FAILED-STOP");
+  assert.equal(e.stop_rule, STOP_RULE_NAMES[0], "the stop reason is kept");
+  assert.equal(e.minutes, e.worst_case_minutes, "the sampled minutes are not charged; the worst case is");
+  assert.equal(e.usd, e.worst_case_usd);
+  assert.equal(s.campaign_halt.kind, "HALTED", "campaign_halt is persisted in the same locked write");
+  assert.match(s.campaign_halt.reason, new RegExp(STOP_RULE_NAMES[0]));
+  assert.equal(out.halted, true);
+});
+
+test("AH stop rule with proven shutdown and coverage keeps the measured minutes and records no halt", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: true, minutes: 1 });
+  const s = readCounter(path);
+  assert.equal(s.history[0].stop_rule, STOP_RULE_NAMES[0]);
+  assert.ok(s.history[0].minutes < s.history[0].worst_case_minutes, "the measured minutes are charged");
+  assert.equal(s.campaign_halt, undefined);
 });
