@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import httpx2
 import pytest
 from livekit.agents import llm
 
@@ -22,6 +23,7 @@ from receptionist.call_state import Event, Transition
 from receptionist.call_wiring import FIRST_SEED_PREAMBLE
 from receptionist.config import ApiCredential
 from receptionist.contract import CallOutcome, EnvelopeStatus
+from receptionist.frappe_client import FrappeClient, SessionContext
 from receptionist.recovery import RECOVERY_PREAMBLE
 from receptionist.secrets import Secret
 from receptionist.transcript import (
@@ -39,6 +41,7 @@ from receptionist.transcript import (
     TranscriptWriter,
     redact_text,
 )
+from tests.conftest import BASE_URL, SESSION_TOKEN
 from tests.contract_fake import FakeSite
 from tests.session_support import open_call
 
@@ -498,13 +501,14 @@ async def test_store_at_shutdown_makes_one_attempt_inside_the_window_only() -> N
 
 
 def test_terminal_codes_are_the_contract_expiry_codes_plus_the_local_one() -> None:
-    assert TERMINAL == {
+    expected = {
         "session_expired",
         "ai_session_idle",
         "ai_session_expired",
         "ai_session_ended",
         "session_ended",
     }
+    assert TERMINAL == expected
 
 
 def test_the_transcript_reprs_show_counts_only() -> None:
@@ -551,4 +555,193 @@ async def test_the_contract_fake_stores_one_transcript_per_session(
         await second.store()
         assert second.state == "refused"
     assert "transcript.refused" in audits
-    assert list(site.transcripts.values())[0]["call_key"] == CALL_KEY
+    assert next(iter(site.transcripts.values()))["call_key"] == CALL_KEY
+
+
+# --- redaction across turns (a sensitive run split over adjacent turns) ---------------------------
+
+
+def _transcript_of(turns: list[llm.ChatMessage]) -> tuple[CallTranscript, FakeClock]:
+    clock = FakeClock()
+    machine = Machine()
+    buffer = CallTranscript(machine=lambda: machine, clock=clock)
+    connected(buffer, machine)
+    buffer.capture(llm.ChatContext(items=turns))
+    machine.state = cc.TERMINAL_STATE
+    buffer.observe(event(), transition("call.ended"))
+    return buffer, clock
+
+
+async def _stored_body(buffer: CallTranscript, clock: FakeClock, codes: IssuedCodes) -> str:
+    """The request body the server would store, as text (every field, in the sent order)."""
+    script = Script(outcome("committed"))
+    await writer_for(buffer, script, codes=codes, clock=clock).store()
+    return json.dumps(script.params[-1], sort_keys=True, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("four eight one", "five one six"),
+        ("4 8 1", "5 1 6"),
+        ("my code is four eight", "one five one six"),
+    ],
+)
+async def test_an_issued_code_split_across_adjacent_turns_is_not_stored(
+    first: str, second: str
+) -> None:
+    buffer, clock = _transcript_of([user(first, BASE), user(second, BASE + timedelta(seconds=1))])
+    body = await _stored_body(buffer, clock, issued())
+    assert CODE not in body
+    assert first not in body and second not in body
+    assert "[redacted:code]" in body
+
+
+async def test_an_issued_code_read_back_by_the_ai_across_turns_is_not_stored() -> None:
+    # The code is said in two guest turns, and the AI's turn reads the whole code back.
+    buffer, clock = _transcript_of(
+        [
+            user("it is four eight one", BASE),
+            user("five one six", BASE + timedelta(seconds=1)),
+            assistant("Thanks, that is four eight one five one six.", BASE + timedelta(seconds=2)),
+        ]
+    )
+    body = await _stored_body(buffer, clock, issued())
+    assert "four eight one" not in body and "five one six" not in body
+    assert "481516" not in body
+
+
+async def test_a_card_split_into_short_turns_is_not_stored() -> None:
+    card = "4111111111111111"  # a Luhn-valid test number
+    chunks = [card[index : index + 3] for index in range(0, len(card), 3)]
+    turns = [user(f"my card number is {chunks[0]}", BASE)]
+    turns += [user(chunk, BASE + timedelta(seconds=n)) for n, chunk in enumerate(chunks[1:], 1)]
+    buffer, clock = _transcript_of(turns)
+    body = await _stored_body(buffer, clock, IssuedCodes())
+    assert card not in body
+    assert "411111111" not in body and "11111111" not in body
+    assert "[redacted:card]" in body
+
+
+async def test_a_card_split_into_four_digit_turns_is_not_stored() -> None:
+    card = "4111111111111111"
+    chunks = [card[index : index + 4] for index in range(0, len(card), 4)]
+    buffer, clock = _transcript_of(
+        [user(chunk, BASE + timedelta(seconds=n)) for n, chunk in enumerate(chunks)]
+    )
+    body = await _stored_body(buffer, clock, IssuedCodes())
+    assert card not in body
+    assert "[redacted:card]" in body
+
+
+async def test_a_non_sensitive_number_split_across_turns_is_kept() -> None:
+    # Two digits in total are not a sensitive run: the rules keep them, in both turns.
+    buffer, clock = _transcript_of(
+        [user("Party of 1", BASE), user("2 children", BASE + timedelta(seconds=1))]
+    )
+    body = await _stored_body(buffer, clock, IssuedCodes())
+    assert "Party of 1" in body and "2 children" in body
+    assert "[redacted" not in body
+
+
+async def test_a_long_digit_run_split_across_turns_is_not_stored() -> None:
+    # Two short turns, each below the digit-run rule alone: together they are four digits.
+    buffer, clock = _transcript_of([user("ref 12", BASE), user("34", BASE + timedelta(seconds=1))])
+    body = await _stored_body(buffer, clock, IssuedCodes())
+    assert '"text": "ref [redacted:number]"' in body
+    assert '"text": "[redacted:number]"' in body
+
+
+async def test_a_session_that_times_out_then_expires_is_terminal_through_the_real_client(
+    credential: ApiCredential,
+) -> None:
+    clock = FakeClock()
+    machine = Machine()
+    buffer = CallTranscript(machine=lambda: machine, clock=clock)
+    connected(buffer, machine)
+    machine.state = cc.TERMINAL_STATE
+    buffer.observe(event(), transition("call.ended"))
+    sent: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        if len(sent) == 1:
+            raise httpx2.ReadTimeout("synthetic timeout")
+        expired = {"status": "rejected", "code": "session_expired", "retryable": False}
+        return httpx2.Response(401, json={"message": expired})
+
+    audits: list[str] = []
+    async with FrappeClient(
+        BASE_URL,
+        credential,
+        session=SessionContext(Secret(SESSION_TOKEN)),
+        transport=httpx2.MockTransport(handler),
+    ) as frappe:
+        writer = TranscriptWriter(
+            buffer,
+            call_key=CALL_KEY,
+            codes=IssuedCodes(),
+            chat_context=lambda: "",
+            send=lambda params, key: frappe.call(
+                STORE_METHOD, dict(params), idempotency_key=key, max_attempts=1
+            ),
+            session_started=lambda: True,
+            audit=audits.append,
+            clock=clock,
+        )
+        with pytest.raises(TranscriptNotConfirmed):
+            await writer.store()
+        assert len(sent) == 1  # the client made one attempt: the finalizer owns the retry
+        await writer.store()
+        await writer.store_at_shutdown()
+    assert writer.state == "lost"
+    assert len(sent) == 2
+    assert "transcript.session_gone" in audits
+
+
+async def test_a_retryable_503_is_retried_by_the_writer_with_the_same_key(
+    credential: ApiCredential,
+) -> None:
+    clock = FakeClock()
+    machine = Machine()
+    buffer = CallTranscript(machine=lambda: machine, clock=clock)
+    connected(buffer, machine)
+    machine.state = cc.TERMINAL_STATE
+    buffer.observe(event(), transition("call.ended"))
+    unavailable = {"status": "failed", "code": "unavailable", "retryable": True}
+    committed = {"status": "committed", "data": {"transcript_id": "AICT-x"}}
+    replies = [
+        httpx2.Response(503, json={"message": unavailable}),
+        httpx2.Response(200, json={"message": committed}),
+    ]
+    sent: list[httpx2.Request] = []
+    audits: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        return replies[len(sent) - 1]
+
+    async with FrappeClient(
+        BASE_URL,
+        credential,
+        session=SessionContext(Secret(SESSION_TOKEN)),
+        transport=httpx2.MockTransport(handler),
+    ) as frappe:
+        writer = TranscriptWriter(
+            buffer,
+            call_key=CALL_KEY,
+            codes=IssuedCodes(),
+            chat_context=lambda: "",
+            send=lambda params, key: frappe.call(
+                STORE_METHOD, dict(params), idempotency_key=key, max_attempts=1
+            ),
+            session_started=lambda: True,
+            audit=audits.append,
+            clock=clock,
+        )
+        with pytest.raises(TranscriptNotConfirmed):
+            await writer.store()
+        await writer.store()
+    assert writer.state == "stored"
+    assert len(sent) == 2
+    assert sent[0].headers["Idempotency-Key"] == sent[1].headers["Idempotency-Key"]

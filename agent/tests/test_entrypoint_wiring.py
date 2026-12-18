@@ -5,6 +5,7 @@ starts the model session, and the session uses the binding's identity and the ca
 from __future__ import annotations
 
 import asyncio
+import inspect
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any

@@ -84,6 +84,10 @@ _SPOKEN: Final[dict[str, tuple[str, ...]]] = {
     "9": ("nine",),
 }
 _SEPARATOR: Final = r"[\s,.\-]*"
+# The rules that also run over the joined speech of adjacent turns: a turn can carry part of a
+# code, of a card or of a digit run. A turn break separates like a space.
+_TURN_JOIN: Final = "\n"
+CROSS_CARD: Final = re.compile(r"(?<!\d)\d(?:[\s().-]*\d){12,18}(?!\d)")
 
 WriterState = Literal["pending", "stored", "skipped", "lost", "refused"]
 
@@ -215,6 +219,71 @@ def redact_text(text: str, codes: IssuedCodes) -> tuple[str, dict[str, int]]:
     return s, counts
 
 
+def _merge_spans(spans: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """Overlapping matches become one span (the first kind wins), in order."""
+    merged: list[tuple[int, int, str]] = []
+    for start, end, kind in sorted(spans):
+        if merged and start < merged[-1][1]:
+            last_start, last_end, last_kind = merged[-1]
+            merged[-1] = (last_start, max(last_end, end), last_kind)
+        else:
+            merged.append((start, end, kind))
+    return merged
+
+
+def redact_across(
+    texts: list[str], codes: IssuedCodes, rules: frozenset[str]
+) -> tuple[list[str], dict[str, int]]:
+    """Redact the sensitive runs that span adjacent turns (the speech of one call, in order).
+
+    The turns are joined with a turn break and matched with the ``rules`` ("code", "card",
+    "number": the issued codes, the Luhn-valid cards, the digit and spoken digit runs). Each
+    matched piece is replaced in the turn it falls in, and each match is counted once. Pure.
+    """
+    starts: list[int] = []
+    position = 0
+    for text in texts:
+        starts.append(position)
+        position += len(text) + len(_TURN_JOIN)
+    joined = _TURN_JOIN.join(texts)
+    spans: list[tuple[int, int, str]] = []
+    if "code" in rules:
+        for pattern in codes.patterns():
+            spans.extend((m.start(), m.end(), "code") for m in pattern.finditer(joined))
+    if "card" in rules:
+        for match in CROSS_CARD.finditer(joined):
+            digits = re.sub(r"\D", "", match.group(0))
+            if 13 <= len(digits) <= 19 and luhn_valid(digits):
+                spans.append((match.start(), match.end(), "card"))
+    if "number" in rules:
+        spans.extend((m.start(), m.end(), "number") for m in NUMBER.finditer(joined))
+        spans.extend((m.start(), m.end(), "number") for m in SPOKEN_RUN.finditer(joined))
+    merged = _merge_spans(spans)
+    counts: dict[str, int] = {}
+    for _, _, kind in merged:
+        counts[kind] = counts.get(kind, 0) + 1
+    redacted: list[str] = []
+    for text, start in zip(texts, starts, strict=True):
+        end = start + len(text)
+        pieces: list[str] = []
+        cursor = 0
+        for span_start, span_end, kind in merged:
+            lo, hi = max(span_start, start), min(span_end, end)
+            if lo >= hi:
+                continue
+            pieces.append(text[cursor : lo - start])
+            pieces.append(PLACEHOLDER.format(kind=kind))
+            cursor = hi - start
+        pieces.append(text[cursor:])
+        redacted.append("".join(pieces))
+    return redacted, counts
+
+
+def _add_counts(total: dict[str, int], found: Mapping[str, int]) -> None:
+    for kind, number in found.items():
+        total[kind] = min(total.get(kind, 0) + number, MAX_COUNT)
+
+
 class CallTranscript:
     """The call's transcript buffer (one per call). Filled from the state transitions and the
     history snapshots, read once by the writer. Nothing here is logged."""
@@ -327,13 +396,26 @@ class CallTranscript:
         ordered = sorted([*self._chat, *marks], key=lambda entry: (entry[0], entry[1]))
         segments: list[dict[str, Any]] = []
         counts: dict[str, int] = {}
+        speech: list[int] = []
         for _, _, segment in ordered:
             if segment["kind"] in ("guest", "ai"):
-                redacted, found = redact_text(segment["text"], codes)
-                segment = {**segment, "text": redacted}
-                for kind, number in found.items():
-                    counts[kind] = min(counts.get(kind, 0) + number, MAX_COUNT)
+                speech.append(len(segments))
             segments.append(segment)
+        # The speech turns in call order (markers and staff intervals are not speech and do not
+        # separate them). A sensitive run can be split across turns, so the issued codes and the
+        # cards are matched over the joined turns first, then each turn is redacted on its own,
+        # then the digit runs are matched over the joined turns again (a run of two short turns).
+        texts = [segments[index]["text"] for index in speech]
+        texts, found = redact_across(texts, codes, frozenset({"code", "card"}))
+        _add_counts(counts, found)
+        for position, text in enumerate(texts):
+            redacted, found = redact_text(text, codes)
+            texts[position] = redacted
+            _add_counts(counts, found)
+        texts, found = redact_across(texts, codes, frozenset({"number"}))
+        _add_counts(counts, found)
+        for index, text in zip(speech, texts, strict=True):
+            segments[index] = {**segments[index], "text": text}
         return segments, counts
 
     def __repr__(self) -> str:

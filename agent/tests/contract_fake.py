@@ -1431,9 +1431,9 @@ def _check_segment(value: Any) -> dict[str, Any]:
             _offset_ok(value["t_start_ms"]) and _offset_ok(value["t_end_ms"])
         ):
             raise Refusal("invalid_request")
-    elif not _offset_ok(value["t_ms"]):
-        raise Refusal("invalid_request")
-    elif kind == "ai" and not isinstance(value["interrupted"], bool):
+    elif not _offset_ok(value["t_ms"]) or (
+        kind == "ai" and not isinstance(value["interrupted"], bool)
+    ):
         raise Refusal("invalid_request")
     return value
 

@@ -708,7 +708,11 @@ async def receptionist_session(ctx: JobContext) -> None:
         call_key=binding.call_key,
         codes=codes,
         chat_context=lambda: recovery.wren_block,
-        send=lambda params, key: trusted.call(STORE_METHOD, dict(params), idempotency_key=key),
+        # One attempt per send: the transcript finalizer owns the retries (a keyed client would
+        # otherwise retry a timeout and see the session expire inside the same send).
+        send=lambda params, key: trusted.call(
+            STORE_METHOD, dict(params), idempotency_key=key, max_attempts=1
+        ),
         session_started=lambda: runtime.state != "new",
         audit=_audit_line,
     )
@@ -783,6 +787,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         return agent
 
     first_agents: list[Receptionist] = []
+
     def capture_history(history: llm.ChatContext) -> None:
         recovery.capture(history)
         transcript.capture(history)
