@@ -11,7 +11,7 @@ from livekit.agents import llm
 from livekit.protocol import models as proto_models
 
 from receptionist import call_contract as cc
-from receptionist.call_state import Event
+from receptionist.call_state import Event, Refused
 from receptionist.call_wiring import (
     FIRST_SEED_PREAMBLE,
     RECORDED_EVENTS,
@@ -119,9 +119,19 @@ async def test_the_gate_records_each_recipient_count_on_the_right_row() -> None:
 
 async def test_a_refused_gate_escalation_audits_by_name_and_does_not_raise() -> None:
     ports = FakePorts()
-    sup = _supervisor(ports)  # not connected: no row takes ai.escalate
+    sup = _supervisor(ports)  # not connected: the catch-all row ignores ai.escalate (Z01)
     await SupervisorEscalationGate(sup, ports).escalated(2)
-    assert "escalation.not_live" in ports.audits
+    assert "event.ignored" in ports.audits
+    assert "escalation.requested" not in ports.audits
+
+    # A refusal from the machine itself (no row, time backwards) is audited by name.
+    class Refusing:
+        async def escalate(self, *, live: bool, recipients: int | None) -> Refused:
+            return Refused("no_row")
+
+    refused_ports = FakePorts()
+    await SupervisorEscalationGate(Refusing(), refused_ports).escalated(2)
+    assert "escalation.not_live" in refused_ports.audits
 
 
 async def test_the_gate_at_cap_follows_the_machine_and_the_refusal_flag() -> None:

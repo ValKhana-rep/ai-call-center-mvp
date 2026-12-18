@@ -126,6 +126,11 @@ class FakePorts:
     async def sleep_ms(self, ms: int) -> None:
         self.now += ms  # the fake clock moves on while a retry waits
 
+    def tool_refused(self, tool: str) -> bool:
+        """The adapter turns `ai.tool_refuse:<tool>` into a refusal flag; the fake reads it back
+        from the recorded effects."""
+        return f"ai.tool_refuse:{tool}" in self.effects
+
 
 def _assert_published_shape(raw: bytes) -> None:
     """The room-metadata.schema.json rules this suite can check without a JSON-schema library:
@@ -438,7 +443,9 @@ async def test_recovery_session_after_end_closed() -> None:
     await settle()
     assert "recovery.late_session_closed" in ports.audits
     assert sup.ai_session is None  # never adopted, never spoken
-    assert ports.log.count("session.close") == 1
+    # At 901 s the recovery retry (due at 40 s) is also due, so a second start runs and is closed
+    # with the call, and the late first start closes on arrival: both sessions are closed.
+    assert ports.log.count("session.close") == len(ports.starts) == 2
 
 
 async def test_stale_failure_not_submitted() -> None:
