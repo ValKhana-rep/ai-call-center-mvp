@@ -6,6 +6,7 @@ clock by its duration and yields once; the frames carry the virtual time they we
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Callable
 
 import pytest
@@ -68,7 +69,7 @@ async def test_frames_arrive_at_the_interval_while_running() -> None:
     assert keepalive.running
     await until(lambda: len(clock.times("live")) >= 6)
     times = clock.times("live")
-    gaps = [later - earlier for earlier, later in zip(times, times[1:], strict=False)]
+    gaps = [later - earlier for earlier, later in itertools.pairwise(times)]
     assert times[0] == KEEPALIVE_INTERVAL_S
     assert gaps and all(gap == KEEPALIVE_INTERVAL_S for gap in gaps)
     assert max(gaps) < INACTIVITY_LIMIT_S
@@ -97,7 +98,7 @@ async def test_the_gap_stays_under_the_limit_across_a_long_hold() -> None:
     await until(lambda: clock.now >= hold_seconds)
     keepalive.stop()
     times = [0.0, *clock.times("live")]
-    gaps = [later - earlier for earlier, later in zip(times, times[1:], strict=False)]
+    gaps = [later - earlier for earlier, later in itertools.pairwise(times)]
     assert max(gaps) < INACTIVITY_LIMIT_S
     await keepalive.aclose()
 

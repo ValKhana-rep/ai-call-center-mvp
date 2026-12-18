@@ -36,15 +36,17 @@ RECORD_POLICY: Final[RecordingOptions] = {
 }
 
 
-def room_options(participant_identity: str) -> room_io.RoomOptions:
-    """Audio only, for the guest identity given by the mint-identity ledger (never the first
-    participant the SDK links). The default ``lk.chat`` text input and the text output
-    (transcription) are off (B-20, A-3). ``close_on_disconnect=False``: the supervisor owns the
-    guest's grace period, so a disconnect never closes the session by itself. The same identity
-    rejoining is linked again automatically. ``delete_room_on_close=False`` is pinned explicitly
-    (the SDK default is the same): closing an AI session must never delete the room the caller
-    and staff stay in. A handoff closes session 1 while the call goes on, so this is not optional.
+def room_options(participant_identity: str | None = None) -> room_io.RoomOptions:
+    """Audio only. The default ``lk.chat`` text input and the text output (transcription) are
+    off (B-20, A-3). With no ``participant_identity`` the caller is pinned at the link, as before
+    the supervisor is wired (see agent.receptionist_session). With one, the mint-identity options
+    apply: ``close_on_disconnect=False`` (the supervisor owns the guest's grace period), the same
+    identity rejoining is linked again, and ``delete_room_on_close=False`` pinned explicitly (the
+    SDK default is the same): closing an AI session must never delete the room the caller and
+    staff stay in. A handoff closes session 1 while the call goes on, so this is not optional.
     """
+    if participant_identity is None:
+        return room_io.RoomOptions(text_input=False, text_output=False)
     return room_io.RoomOptions(
         text_input=False,
         text_output=False,
@@ -93,12 +95,12 @@ def keep_rpc_untraced(room: rtc.Room) -> None:
 
 
 async def start_session(
-    session: AgentSession[None], agent: Agent, room: rtc.Room, *, guest_identity: str
+    session: AgentSession[None], agent: Agent, room: rtc.Room, *, guest_identity: str | None = None
 ) -> None:
-    """Start ``session`` with the recording policy, the audio-only room options pinned to
-    ``guest_identity``, no SDK RPC tracing and no remote session host (``session_host=False``: a
-    room participant could otherwise drive and observe the session over the
-    ``lk.agent.session`` byte stream)."""
+    """Start ``session`` with the recording policy, the audio-only room options (pinned to
+    ``guest_identity`` when one is given), no SDK RPC tracing and no remote session host
+    (``session_host=False``: a room participant could otherwise drive and observe the session
+    over the ``lk.agent.session`` byte stream)."""
     disable_sdk_rpc_tracing()
     await session.start(
         agent=agent,

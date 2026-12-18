@@ -108,7 +108,11 @@ def test_a_hold_requested_after_the_window_is_refused_without_change() -> None:
 def test_staff_grace_is_fifteen_seconds_and_a_rejoin_cancels_it() -> None:
     machine = _machine()
     _to_transferred(machine)
-    _ok(machine.step(Event(cc.EVENT_STAFF_DISCONNECTED, 50 * SECOND, sid="s1", reason="connection_timeout")))
+    _ok(
+        machine.step(
+            Event(cc.EVENT_STAFF_DISCONNECTED, 50 * SECOND, sid="s1", reason="connection_timeout")
+        )
+    )
     assert machine.ctx.timers[cc.TIMER_STAFF_GRACE] == 65 * SECOND
     _ok(machine.step(Event(cc.EVENT_STAFF_RECONNECTED, 55 * SECOND, sid="s2", identity="staff-1")))
     assert cc.TIMER_STAFF_GRACE not in machine.ctx.timers and machine.state == "transferred"
@@ -117,7 +121,11 @@ def test_staff_grace_is_fifteen_seconds_and_a_rejoin_cancels_it() -> None:
 def test_an_unrejoined_staff_grace_moves_the_call_to_recovery() -> None:
     machine = _machine()
     _to_transferred(machine)
-    _ok(machine.step(Event(cc.EVENT_STAFF_DISCONNECTED, 50 * SECOND, sid="s1", reason="signal_close")))
+    _ok(
+        machine.step(
+            Event(cc.EVENT_STAFF_DISCONNECTED, 50 * SECOND, sid="s1", reason="signal_close")
+        )
+    )
     transition = _ok(machine.step(Event("timer.staff_grace", 65 * SECOND)))
     assert transition.row_id == "T57" and machine.state == "ai_recovery"
     assert machine.ctx.recovery_reason == "staff_left"
@@ -126,7 +134,11 @@ def test_an_unrejoined_staff_grace_moves_the_call_to_recovery() -> None:
 def test_guest_grace_is_twenty_seconds_and_expires_into_guest_lost() -> None:
     machine = _machine()
     _connected(machine)
-    _ok(machine.step(Event(cc.EVENT_GUEST_DISCONNECTED, 5 * SECOND, sid="g1", reason="signal_close")))
+    _ok(
+        machine.step(
+            Event(cc.EVENT_GUEST_DISCONNECTED, 5 * SECOND, sid="g1", reason="signal_close")
+        )
+    )
     assert machine.ctx.timers[cc.TIMER_GUEST_GRACE] == 25 * SECOND
     transition = _ok(machine.step(Event("timer.guest_grace", 25 * SECOND)))
     assert transition.row_id == "C13" and machine.ctx.end_reason == "guest_lost"
@@ -136,7 +148,9 @@ def test_a_guest_client_initiated_leave_ends_the_call_at_once() -> None:
     machine = _machine()
     _connected(machine)
     transition = _ok(
-        machine.step(Event(cc.EVENT_GUEST_DISCONNECTED, 5 * SECOND, sid="g1", reason="client_initiated"))
+        machine.step(
+            Event(cc.EVENT_GUEST_DISCONNECTED, 5 * SECOND, sid="g1", reason="client_initiated")
+        )
     )
     assert transition.row_id == "C10" and machine.state == cc.TERMINAL_STATE
     assert machine.ctx.end_reason == "guest_hangup" and machine.ctx.end_by == "guest"
@@ -147,7 +161,9 @@ def test_a_staff_client_initiated_leave_recovers_the_guest_instead_of_ending() -
     machine = _machine()
     _to_transferred(machine)
     transition = _ok(
-        machine.step(Event(cc.EVENT_STAFF_DISCONNECTED, 40 * SECOND, sid="s1", reason="client_initiated"))
+        machine.step(
+            Event(cc.EVENT_STAFF_DISCONNECTED, 40 * SECOND, sid="s1", reason="client_initiated")
+        )
     )
     assert transition.row_id == "T54" and machine.state == "ai_recovery"
 
@@ -223,7 +239,9 @@ def test_an_expired_capability_is_refused_401_and_a_mismatched_one_403() -> None
     machine = _machine()
     _to_transferred(machine)
     epoch = machine.ctx.epoch
-    expired = _ok(machine.step(Event(cc.EVENT_CAP_HOLD, 30 * SECOND, epoch=epoch, claims="expired")))
+    expired = _ok(
+        machine.step(Event(cc.EVENT_CAP_HOLD, 30 * SECOND, epoch=epoch, claims="expired"))
+    )
     assert expired.row_id == "G12" and "worker.reply:401 invalid_capability" in expired.effects
     stale = _ok(machine.step(Event(cc.EVENT_CAP_HOLD, 31 * SECOND, epoch=epoch, claims="stale")))
     assert stale.row_id == "G09" and "worker.reply:403 capability_mismatch" in stale.effects

@@ -17,7 +17,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Coroutine
-from typing import Any, Final, Protocol
+from typing import Any, Protocol
 
 from receptionist import call_contract as cc
 from receptionist.call_state import (
@@ -30,6 +30,11 @@ from receptionist.call_state import (
 from receptionist.floor import FloorController, FloorPorts
 
 logger = logging.getLogger(__name__)
+
+# Finalization write retries: the first pause, doubling up to the cap (call-state.md section 4).
+FINALIZE_RETRY_FIRST_MS = 1_000
+FINALIZE_RETRY_MAX_MS = 30_000
+CLOCK_MAX_MS = 3_600_000
 
 
 class AISession(Protocol):
@@ -60,6 +65,8 @@ class SupervisorPorts(Protocol):
 
     async def effect(self, name: str) -> None: ...
 
+    async def sleep_ms(self, ms: int) -> None: ...
+
 
 def disconnect_reason(livekit_name: str) -> str:
     """The state machine's reason for a LiveKit disconnect reason name."""
@@ -71,11 +78,16 @@ class CallSupervisor:
         self,
         ports: SupervisorPorts,
         *,
+        call_key: str,
         guest_identity: str,
         settings: CallStateSettings | None = None,
     ) -> None:
         self._ports = ports
+        self._call_key = call_key
         self._guest_identity = guest_identity
+        # The staff identity handoff.validate returned, with the escalation number it is for.
+        self._admitted: tuple[int, str] | None = None
+        self._hold_since: int | None = None
         self._machine = CallStateMachine(settings)
         self._floor = FloorController(ports.floor, self._identity_for)
         self._lock = asyncio.Lock()
@@ -122,6 +134,12 @@ class CallSupervisor:
             and ctx.state == cc.STATE_AI_ACTIVE
             and ctx.escalations < self._machine.settings.max_escalations
         )
+
+    def _admitted_identity(self) -> str | None:
+        """The staff identity the handoff returned for the current escalation, or None."""
+        if self._admitted is None or self._admitted[0] != self._machine.ctx.escalations:
+            return None
+        return self._admitted[1]
 
     def _identity_for(self, role: str) -> str | None:
         if role == cc.ROLE_GUEST:
@@ -190,21 +208,39 @@ class CallSupervisor:
             return result
         for name in result.audit:
             self._ports.audit(name)
-        for index, effect in enumerate(result.effects):
-            if effect == cc.EFFECT_AWAIT_FINALIZATION:
-                # The finalization task runs the effects that follow (the end session last)
-                # outside this serial queue, then reports finalization.done. Nothing after it
-                # runs here.
-                self._start_finalization(result.effects[index + 1 :])
-                break
-            try:
-                await self._run_effect(effect)
-            except Exception as exc:  # one failed effect never stops the rest of the call
-                logger.warning("call effect failed (%s)", type(exc).__name__)
-                self._ports.audit("effect.failed")
+        self._track_hold()
+        effects = result.effects
+        if cc.EFFECT_AWAIT_FINALIZATION in effects:
+            # The finalization task runs the Frappe writes listed before the barrier and the
+            # effects after it (the end session last), outside this serial queue, retrying each
+            # until it is confirmed or the finalize window closes (call-state.md section 4). Nothing
+            # after the barrier runs here.
+            cut = effects.index(cc.EFFECT_AWAIT_FINALIZATION)
+            for effect in effects[:cut]:
+                if not effect.startswith("frappe."):
+                    await self._run_guarded(effect)
+            deferred = tuple(effect for effect in effects[:cut] if effect.startswith("frappe."))
+            self._start_finalization(deferred + effects[cut + 1 :])
+        else:
+            for effect in effects:
+                await self._run_guarded(effect)
         if result.epoch_changed:
             self._publish(result)
         return result
+
+    async def _run_guarded(self, effect: str) -> None:
+        try:
+            await self._run_effect(effect)
+        except Exception as exc:  # one failed effect never stops the rest of the call
+            logger.warning("call effect failed (%s)", type(exc).__name__)
+            self._ports.audit("effect.failed")
+
+    def _track_hold(self) -> None:
+        """Note when the current hold began, for the clock in the room metadata."""
+        if self._machine.ctx.hold is None:
+            self._hold_since = None
+        elif self._hold_since is None:
+            self._hold_since = self._machine.ctx.now
 
     async def _run_effect(self, effect: str) -> None:
         head, _, arg = effect.partition(":")
@@ -252,18 +288,35 @@ class CallSupervisor:
         # On timeout nothing is sent: the floor_verify timer ends the call (fail closed).
 
     def _start_finalization(self, rest: tuple[str, ...]) -> None:
-        self._finalizer = self._spawn(self._finalize(rest))
+        deadline = self._ports.now_ms() + self._machine.settings.finalize_window_ms
+        self._finalizer = self._spawn(self._finalize(rest, deadline))
 
-    async def _finalize(self, rest: tuple[str, ...]) -> None:
-        """Run the effects after worker.await_finalization (the end session last), then report
-        finalization.done. A write that exhausts its retries is logged by name only."""
-        try:
-            for effect in rest:
-                await self._ports.effect(effect)
-        except Exception as exc:
-            logger.warning("finalization failed (%s)", type(exc).__name__)
-            self._ports.audit("finalization.failed")
+    async def _finalize(self, rest: tuple[str, ...], deadline: int) -> None:
+        """Run the final writes and the end session in order, each retried until it is confirmed
+        or the finalize window closes, then report finalization.done. A write that is not
+        confirmed is logged and audited by name only."""
+        for effect in rest:
+            if not await self._write_until_confirmed(effect, deadline):
+                logger.warning("final call write not confirmed (%s)", effect.partition(":")[0])
+                self._ports.audit("finalization.write_lost")
         await self.submit(self._event(cc.EVENT_FINALIZATION_DONE))
+
+    async def _write_until_confirmed(self, effect: str, deadline: int) -> bool:
+        """Try the effect; while the window is open, try again after a growing pause. Every
+        attempt is the same effect, so it carries the same idempotency key. At least one attempt
+        is always made."""
+        delay = FINALIZE_RETRY_FIRST_MS
+        while True:
+            try:
+                await self._ports.effect(effect)
+                return True
+            except Exception as exc:
+                logger.warning("final call write failed (%s)", type(exc).__name__)
+                self._ports.audit("finalization.retry")
+            if self._ports.now_ms() + delay >= deadline:
+                return False
+            await self._ports.sleep_ms(delay)
+            delay = min(delay * 2, FINALIZE_RETRY_MAX_MS)
 
     def start_keepalive(self) -> None:
         """Start the session-bound keep-alive. The worker calls it once the AI Session starts."""
@@ -347,16 +400,27 @@ class CallSupervisor:
             )
         )
 
+    async def staff_token_request(self, identity: str) -> Transition | Refused | None:
+        """A staff member asked for a room token and handoff.validate returned ``identity`` (A01).
+        Only a request the state machine takes as A01 records the identity, for the current
+        escalation; a later join is admitted against that record (see :meth:`staff_joined`)."""
+        result = await self.submit(self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity))
+        if isinstance(result, Transition) and result.row_id == "A01":
+            self._admitted = (self._machine.ctx.escalations, identity)
+        return result
+
     async def staff_joined(self, identity: str, sid: str) -> None:
-        admitted = self._machine.ctx.staff.identity
+        admitted = self._admitted_identity()
         if self._admissions_closed or admitted is None or identity != admitted:
             # A late or unadmitted join: the supervisor refuses it (fail closed).
             self._ports.audit("participant.refused")
             await self.unknown_participant(identity)
             return
-        await self.submit(
-            self._event(cc.EVENT_STAFF_RECONNECTED, sid=sid, identity=identity)
-        )
+        # The first join of the admitted identity claims the escalation (T22, T32); after a claim
+        # the same identity is a reconnect of a transferred or held call (T56, T77).
+        claiming = self._machine.state in (cc.STATE_ESCALATION_REQUESTED, cc.STATE_INITIAL_HOLD)
+        name = cc.EVENT_STAFF_CLAIMED if claiming else cc.EVENT_STAFF_RECONNECTED
+        await self.submit(self._event(name, sid=sid, identity=identity))
 
     async def staff_left(self, identity: str, sid: str, livekit_reason: str) -> None:
         if identity != self._machine.ctx.staff.identity:
@@ -380,8 +444,47 @@ class CallSupervisor:
 
     # -- metadata ------------------------------------------------------------------------------
 
+    def _clock(self) -> dict[str, int | None]:
+        """Durations at this write, from the call's own clock (room-metadata.md). Clients add
+        their own elapsed time since the write arrived."""
+        ctx = self._machine.ctx
+        now = ctx.now
+        timers = ctx.timers
+
+        def ahead(name: str) -> int | None:
+            return None if name not in timers else timers[name] - now
+
+        def bounded(value: int | None) -> int | None:
+            return None if value is None else min(max(value, 0), CLOCK_MAX_MS)
+
+        limit = cc.TIMER_STAFF_HOLD_HARD
+        if limit not in timers:
+            limit = cc.TIMER_INITIAL_HOLD_MAX
+        return {
+            "call_elapsed_ms": bounded(
+                None if ctx.state == cc.STATE_CONNECTING else now - ctx.connected_at
+            ),
+            "hold_elapsed_ms": bounded(
+                None if self._hold_since is None else now - self._hold_since
+            ),
+            "hold_warn_in_ms": bounded(ahead(cc.TIMER_STAFF_HOLD_SOFT)),
+            "hold_limit_in_ms": bounded(ahead(limit)),
+            "max_call_in_ms": bounded(ahead(cc.TIMER_MAX_CALL)),
+        }
+
     def _publish(self, result: Transition) -> None:
-        doc = {cc.META_V: cc.METADATA_VERSION, cc.META_EPOCH: result.epoch, **result.metadata}
+        meta: dict[str, Any] = dict(result.metadata)
+        meta[cc.META_ESCALATIONS] = {
+            "count": meta[cc.META_ESCALATIONS],
+            "max": self._machine.settings.max_escalations,
+        }
+        doc: dict[str, Any] = {
+            cc.META_V: cc.METADATA_VERSION,
+            cc.META_EPOCH: result.epoch,
+            cc.META_CALL_KEY: self._call_key,
+            **meta,
+            cc.META_CLOCK: self._clock(),
+        }
         payload = json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("utf-8")
         latest = self._meta_latest
         if latest is None or result.epoch > latest[0]:

@@ -276,7 +276,9 @@ def metadata_of(ctx: CallContext) -> dict[str, Any]:
         cc.META_AGENT_PHASE: ctx.agent_phase,
         cc.META_NOTICE: ctx.notice,
         cc.META_ESCALATIONS: ctx.escalations,
-        cc.META_INVITE_ATTEMPT: ctx.invite_attempt if ctx.state in cc.PRE_ADMISSION_STATES else None,
+        cc.META_INVITE_ATTEMPT: (
+            ctx.invite_attempt if ctx.state in cc.PRE_ADMISSION_STATES else None
+        ),
         cc.META_RECOVERY_REASON: ctx.recovery_reason if ctx.state in cc.RECOVERY_STATES else None,
         cc.META_END: {"reason": ctx.end_reason, "by": ctx.end_by} if ended else None,
         cc.META_GRACE: grace,
@@ -340,7 +342,9 @@ class CallStateMachine:
         self._settings = settings or CallStateSettings()
         self._table: Mapping[str, Any] = table if table is not None else load_table()
         self._rows: tuple[Mapping[str, Any], ...] = tuple(self._table["transitions"])
-        self._ctx = CallContext(timers={cc.TIMER_CONNECT_TIMEOUT: self._settings.connect_timeout_ms})
+        self._ctx = CallContext(
+            timers={cc.TIMER_CONNECT_TIMEOUT: self._settings.connect_timeout_ms}
+        )
 
     @property
     def ctx(self) -> CallContext:

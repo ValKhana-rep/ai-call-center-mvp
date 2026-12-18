@@ -68,7 +68,8 @@ async def test_the_session_starts_with_no_recording_and_redaction_on() -> None:
 
 async def test_the_room_text_input_is_off_so_chat_text_cannot_reach_the_model() -> None:
     session = RecordingSession()
-    await start_session(session, Agent(instructions="x"), object(), guest_identity=GUEST)  # type: ignore[arg-type]
+    agent = Agent(instructions="x")
+    await start_session(session, agent, object(), guest_identity=GUEST)  # type: ignore[arg-type]
     options = session.kwargs["room_options"]
     assert options.text_input is False
     assert options.get_text_input_options() is None
@@ -81,7 +82,8 @@ async def test_the_room_text_output_is_off_so_transcripts_are_not_published_to_t
     """B-20: with text output on, the SDK publishes agent and user transcripts on
     ``lk.transcription`` to every room subscriber, including staff browsers."""
     session = RecordingSession()
-    await start_session(session, Agent(instructions="x"), object())  # type: ignore[arg-type]
+    agent = Agent(instructions="x")
+    await start_session(session, agent, object(), guest_identity=GUEST)  # type: ignore[arg-type]
     for options in (session.kwargs["room_options"], room_options(GUEST)):
         assert options.text_output is False
         assert options.get_text_output_options() is None
@@ -187,7 +189,8 @@ def test_the_sdk_calls_install_through_the_module_so_neutralizing_it_covers_both
 
 async def test_starting_the_session_neutralizes_installer_and_disables_session_host() -> None:
     session = RecordingSession()
-    await start_session(session, Agent(instructions="x"), object(), guest_identity=GUEST)  # type: ignore[arg-type]
+    agent = Agent(instructions="x")
+    await start_session(session, agent, object(), guest_identity=GUEST)  # type: ignore[arg-type]
     participant = local_participant()
     assert rpc_tracing.install(participant) is False
     assert participant._rpc_interceptors == []
@@ -217,15 +220,14 @@ def test_the_worker_installs_its_caller_pin_after_the_sdk_listeners_and_before_c
         source.index(marker)
         for marker in (
             "await start_session(",
-            "guest_identity_for_room(",
+            "pin_caller(",
             "await ctx.connect()",
             "keep_rpc_untraced(",
             "channel.register(",
         )
     )
-    # The guest identity is read before the session starts (it pins the room options), and the
-    # session starts before the room connects.
-    assert pin < start < connect < untraced < register
+    # The session starts, the caller is pinned at the link, and only then does the room connect.
+    assert start < pin < connect < untraced < register
 
 
 def test_the_room_options_pin_delete_room_on_close_off_explicitly() -> None:
