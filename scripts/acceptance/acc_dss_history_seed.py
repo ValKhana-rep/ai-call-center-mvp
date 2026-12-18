@@ -334,7 +334,7 @@ def staffing_from_rows(
 
 
 def _minutes(row: Mapping[str, Any]) -> float:
-    return (row["ended_at"] - row["started_at"]).total_seconds() / 60.0
+    return float((row["ended_at"] - row["started_at"]).total_seconds()) / 60.0
 
 
 # --- row comparison ---------------------------------------------------------------------------
