@@ -43,3 +43,14 @@ export function decodeClaims(token) {
     has_agent_dispatch: Array.isArray(payload.roomConfig?.agents) && payload.roomConfig.agents.length > 0,
   };
 }
+
+// Deletes a room with the installed `lk` CLI (S2-7 Sol r12, spec 3.3). The spend guard uses it so a room the worker ignores is
+// disconnected. Bounded by timeoutMs. Output is discarded: stderr may name the room or a key, so it is never echoed.
+export function deleteRoom({ room, env, lkBin = "lk", timeoutMs = 10000 }) {
+  return new Promise((resolve) => {
+    const child = spawn(lkBin, ["room", "delete", room], { env, windowsHide: true, stdio: ["ignore", "ignore", "ignore"] });
+    const timer = setTimeout(() => { child.kill(); resolve({ deleted: false, reason: "timeout" }); }, timeoutMs);
+    child.on("error", () => { clearTimeout(timer); resolve({ deleted: false, reason: "not-runnable" }); });
+    child.on("close", (code) => { clearTimeout(timer); resolve({ deleted: code === 0, reason: code === 0 ? null : "exit" }); });
+  });
+}

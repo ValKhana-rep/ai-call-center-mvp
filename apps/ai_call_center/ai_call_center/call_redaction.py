@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import bisect
 import datetime
+import hashlib
+import hmac
 import re
 import unicodedata
 from typing import Protocol
@@ -632,5 +634,163 @@ def redact_contact_strict(text: str) -> tuple[str, int]:
 		text, count, widened = _strict_pass(text)
 		total += count
 		if not widened:
+			break
+	return text, total
+
+
+# --- S1-8: call transcript redaction (owner ruling T2; ``redact`` and ``redact_contact`` stay unchanged) ---------
+#
+# ``redact_transcript`` is applied to every transcript line before storage, in this order (each step is a fixed
+# placeholder ``[redacted:<kind>]`` that holds no digit, no ``@`` and no digit word, so the result is idempotent):
+#
+# 1. code - any 6-unit window of a digit or digit-word run, normalised to digits, whose HMAC equals an issued
+#    verification code's stored ``code_hash`` (``code_secrets``: ``(code_salt, code_hash)`` pairs, ``pepper`` as the
+#    HMAC key; the message format is ``verification.code_hash``'s, pinned by a test). The plain code is never stored.
+# 2. booking - the exact references of this session (``exact_refs``, case-insensitive), then the booking pattern.
+# 3. card - a 13-19 digit run (single space or dash separators) that passes the Luhn check.
+# 4. floor - ``redact()``'s rules (e-mail, secret keyword values, tokens, 4+ digit runs), then ``redact_contact``.
+# 5. number - any remaining run of 4 or more digit-word units.
+TRANSCRIPT_CODE_WINDOW = 6  # units: an issued verification code has CODE_DIGITS (6) digits
+TRANSCRIPT_NUMBER_UNITS = 4
+TRANSCRIPT_FLOOR_PASSES = 8
+_CODE_MESSAGE = "ai-verification-code:v1:{salt}:{code}"  # verification.code_hash's message (pinned by a test)
+_BOOKING_REF = re.compile(r"\b[A-Z]{2,6}(?:-[A-Z0-9]{2,6})*-\d{3,}\b")
+_CARD_RUN = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
+_WORD_DIGITS = {
+	"zero": "0",
+	"one": "1",
+	"two": "2",
+	"three": "3",
+	"four": "4",
+	"five": "5",
+	"six": "6",
+	"seven": "7",
+	"eight": "8",
+	"nine": "9",
+}
+
+
+def code_digest(code: str, salt: str, pepper: bytes) -> str:
+	"""HMAC-SHA256 of a candidate code: the same value ``verification.code_hash`` stores for a real code."""
+	message = _CODE_MESSAGE.format(salt=salt, code=code).encode()
+	return hmac.new(pepper, message, hashlib.sha256).hexdigest()
+
+
+def _unit_digit(token: str) -> str:
+	word = _WORD_DIGITS.get(token.lower())
+	return word if word is not None else str(int(token))
+
+
+def luhn_valid(digits: str) -> bool:
+	"""Luhn (mod 10) check of a digit string."""
+	total = 0
+	for position, char in enumerate(reversed(digits)):
+		value = int(char)
+		if position % 2:
+			value *= 2
+			if value > 9:
+				value -= 9
+		total += value
+	return total % 10 == 0
+
+
+def _splice(text: str, spans: list[tuple[int, int]], placeholder: str) -> tuple[str, int]:
+	"""Replace the merged ``spans`` of ``text`` by ``placeholder``; returns ``(text, merged span count)``."""
+	if not spans:
+		return text, 0
+	merged: list[list[int]] = []
+	for start, end in sorted(spans):
+		if merged and start <= merged[-1][1]:
+			merged[-1][1] = max(merged[-1][1], end)
+		else:
+			merged.append([start, end])
+	pieces: list[str] = []
+	cursor = 0
+	for start, end in merged:
+		pieces.append(text[cursor:start])
+		pieces.append(placeholder)
+		cursor = end
+	pieces.append(text[cursor:])
+	return "".join(pieces), len(merged)
+
+
+def _code_spans(text: str, secrets: tuple[tuple[str, str], ...], pepper: bytes) -> list[tuple[int, int]]:
+	spans: list[tuple[int, int]] = []
+	for run in _RUN.finditer(text):
+		units = [
+			(run.start() + unit.start(), run.start() + unit.end(), _unit_digit(unit.group(0)))
+			for unit in _UNIT.finditer(run.group(0))
+		]
+		for index in range(len(units) - TRANSCRIPT_CODE_WINDOW + 1):
+			window = units[index : index + TRANSCRIPT_CODE_WINDOW]
+			candidate = "".join(unit[2] for unit in window)
+			if any(
+				hmac.compare_digest(code_digest(candidate, salt, pepper), digest) for salt, digest in secrets
+			):
+				spans.append((window[0][0], window[-1][1]))
+	return spans
+
+
+def _mask_cards(text: str) -> tuple[str, int]:
+	count = 0
+
+	def replace(match: re.Match[str]) -> str:
+		nonlocal count
+		digits = re.sub(r"\D", "", match.group(0))
+		if 13 <= len(digits) <= 19 and luhn_valid(digits):
+			count += 1
+			return PLACEHOLDER.format(kind="card")
+		return match.group(0)
+
+	return _CARD_RUN.sub(replace, text), count
+
+
+def _mask_digit_word_runs(text: str) -> tuple[str, int]:
+	count = 0
+
+	def replace(match: re.Match[str]) -> str:
+		nonlocal count
+		if len(list(_UNIT.finditer(match.group(0)))) >= TRANSCRIPT_NUMBER_UNITS:
+			count += 1
+			return PLACEHOLDER.format(kind="number")
+		return match.group(0)
+
+	return _RUN.sub(replace, text), count
+
+
+def redact_transcript(
+	text: str,
+	*,
+	code_secrets: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
+	exact_refs: tuple[str, ...] | list[str] = (),
+	pepper: bytes = b"",
+) -> tuple[str, int]:
+	"""Redact one transcript line: ``(redacted text, number of replacements)``. Linear in ``len(text)`` (the code step is bounded by
+	the number of 6-unit windows); see the section comment for the order."""
+	total = 0
+	secrets = tuple((str(salt), str(digest)) for salt, digest in code_secrets)
+	if secrets:
+		text, count = _splice(text, _code_spans(text, secrets, pepper), PLACEHOLDER.format(kind="code"))
+		total += count
+	refs = sorted({ref for ref in exact_refs if ref}, key=len, reverse=True)
+	if refs:
+		pattern = re.compile("|".join(re.escape(ref) for ref in refs), re.IGNORECASE)
+		text, count = pattern.subn(PLACEHOLDER.format(kind="booking"), text)
+		total += count
+	text, count = _BOOKING_REF.subn(PLACEHOLDER.format(kind="booking"), text)
+	total += count
+	text, count = _mask_cards(text)
+	total += count
+	# The floor runs to a fixed point: the secret rule can match a placeholder left by an earlier pass
+	# ("password is [redacted:secret]"), so one pass is not idempotent. Bounded, and every pass only replaces text.
+	for _ in range(TRANSCRIPT_FLOOR_PASSES):
+		previous = text
+		text, count = redact(text)
+		total += count
+		text, count = redact_contact(text)
+		total += count
+		text, count = _mask_digit_word_runs(text)
+		total += count
+		if text == previous:
 			break
 	return text, total

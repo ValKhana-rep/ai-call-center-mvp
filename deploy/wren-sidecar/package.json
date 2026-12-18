@@ -1,0 +1,17 @@
+{
+  "name": "acc-wren-sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Demo Wren sidecar (S1-13): answers website chat questions from published facts through the Anthropic API with a daily spend cap. Synthetic data only.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test test/config.test.mjs test/ledger.test.mjs test/limits.test.mjs test/wren.test.mjs test/app.test.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.22.0"
+  }
+}

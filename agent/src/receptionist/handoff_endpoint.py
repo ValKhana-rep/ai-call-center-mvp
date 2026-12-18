@@ -39,7 +39,8 @@ run silently without a browser handoff.
 
 It is off unless ``HANDOFF_ENDPOINT_ENABLED=true`` (see
 :func:`receptionist.config.load_handoff_settings`), binds one concrete address (loopback by
-default, a wildcard address is refused), allows exactly one browser origin (never ``*``), reads at
+default, a wildcard address is refused), allows only its configured exact browser origins (never
+``*``; see :func:`receptionist.config.load_handoff_settings`), reads at
 most :data:`BODY_MAX` bytes, and attempts are capped per call by
 :class:`~receptionist.handoff.HandoffRuntime`. The ``Origin`` check stops other web pages from
 using the endpoint through a visitor's browser; the single-use handoff token (not the origin) is
@@ -64,6 +65,7 @@ from typing import Final, Protocol
 from aiohttp import web
 
 from receptionist.config import HandoffSettings
+from receptionist.guest_contract import GUEST_BODY_MAX
 from receptionist.handoff import HandoffRuntime, Rank, RoomGrant
 
 logger = logging.getLogger("receptionist.handoff.endpoint")
@@ -86,6 +88,12 @@ ROUTE_DEADLINE: Final = 10.0  # the whole of one request's routing, however many
 START_TIMEOUT: Final = 5.0
 
 
+class GuestRoutes(Protocol):
+    """The S1-3 guest endpoint: it adds its own route to the same listener (guest_token)."""
+
+    def add_routes(self, app: web.Application) -> None: ...
+
+
 class Presenter(Protocol):
     """What :class:`HandoffEndpoint` needs: a call's runtime, or the router in front of many."""
 
@@ -105,15 +113,22 @@ class Reply:
 class HandoffEndpoint:
     """Request logic (transport independent) plus the aiohttp adapter."""
 
-    def __init__(self, handoff: Presenter, settings: HandoffSettings) -> None:
+    def __init__(
+        self,
+        handoff: Presenter,
+        settings: HandoffSettings,
+        guest: GuestRoutes | None = None,
+    ) -> None:
         self._handoff = handoff
         self._settings = settings
+        self._guest = guest
         self._runner: web.AppRunner | None = None
 
     # --- logic ---------------------------------------------------------------------------------
 
     def _origin_ok(self, origin: str | None) -> bool:
-        return origin is not None and origin == self._settings.staff_origin
+        # Exact string membership: the configured origins are exact, lower-case and never wildcards.
+        return origin is not None and origin in self._settings.staff_origins
 
     def _refuse(self, origin: str | None) -> Reply:
         allowed = origin if self._origin_ok(origin) else None
@@ -206,9 +221,14 @@ class HandoffEndpoint:
         return self._response(self.preflight(request.headers.get("Origin")))
 
     def app(self) -> web.Application:
-        app = web.Application(client_max_size=BODY_MAX)
+        # The shared app takes the larger body limit; the handoff route keeps its own 1 KB check
+        # (process), so a large guest body never widens a handoff request.
+        limit = max(BODY_MAX, GUEST_BODY_MAX) if self._guest is not None else BODY_MAX
+        app = web.Application(client_max_size=limit)
         app.router.add_post(ROUTE, self._post)
         app.router.add_options(ROUTE, self._options)
+        if self._guest is not None:
+            self._guest.add_routes(app)
         return app
 
     async def start(self) -> bool:
@@ -221,8 +241,10 @@ class HandoffEndpoint:
             held = _held.get((self._settings.host, self._settings.port))
             if held is not None:
                 # The worker bound this port at startup (:func:`hold_handoff_port`): serve from
-                # that very socket, so the port is never released between calls.
-                site: web.BaseSite = web.SockSite(runner, held)
+                # that very socket, so the port is never released between calls. The site gets
+                # a duplicate handle: stopping the listener closes only its own handle, never the
+                # held socket object the worker owns (closing that one left the server with fd -1).
+                site: web.BaseSite = web.SockSite(runner, held.dup())
             else:
                 site = web.TCPSite(runner, self._settings.host, self._settings.port)
             await site.start()
@@ -516,10 +538,10 @@ class _Host:
     call's loop), the router, and a count of registered calls. Stops with the last call, unless the
     worker holds the port (:func:`hold_handoff_port`): then it stays up for the worker's life."""
 
-    def __init__(self, settings: HandoffSettings) -> None:
+    def __init__(self, settings: HandoffSettings, guest: GuestRoutes | None = None) -> None:
         self.settings = settings
         self.router = HandoffRouter()
-        self._endpoint = HandoffEndpoint(self.router, settings)
+        self._endpoint = HandoffEndpoint(self.router, settings, guest)
         self._loop: asyncio.AbstractEventLoop | None = None
         # Resolved once by the call that starts the host; calls that arrive meanwhile await it.
         self.started: concurrent.futures.Future[bool] = concurrent.futures.Future()
@@ -602,7 +624,7 @@ _hosts_lock = threading.Lock()
 
 
 def _key(settings: HandoffSettings) -> tuple[str, int, str]:
-    return (settings.host, settings.port, settings.staff_origin)
+    return (settings.host, settings.port, ",".join(settings.staff_origins))
 
 
 async def _start_host(host: _Host, key: tuple[str, int, str]) -> bool:
@@ -711,3 +733,32 @@ def hold_handoff_port(settings: HandoffSettings) -> None:
             "worker process per handoff port, or disable the endpoint."
         ) from None
     _held[key] = sock
+
+
+def start_worker_listener(settings: HandoffSettings, guest: GuestRoutes | None = None) -> None:
+    """Start the handoff listener when the worker starts, before any call exists (S1-2).
+
+    The port is held and the listener is bound here, so it is always on and every request is
+    refused until a call registers (the router has no entries). This reuses the same host, request
+    handling and registration as the first-call path (:func:`acquire_handoff_endpoint`); the only
+    change is when the listener starts. Because the port is held, the listener stays up when the
+    last call leaves.
+
+    Raises :class:`HandoffPortInUse` when the port is held by another process or the listener cannot
+    start, so a worker never runs without its always-on listener. Not for use inside a running event
+    loop: it runs its own short-lived loop, and the listener runs on its own thread."""
+    hold_handoff_port(settings)  # raises HandoffPortInUse
+    key = _key(settings)
+    host = _Host(settings, guest)
+    with _hosts_lock:
+        _hosts[key] = host
+    started = asyncio.run(_start_host(host, key))
+    if not started:
+        with _hosts_lock:
+            sock = _held.pop((settings.host, settings.port), None)
+        if sock is not None:
+            sock.close()
+        raise HandoffPortInUse(
+            f"the handoff listener could not start on {settings.host}:{settings.port}"
+        )
+    logger.info("handoff listener started with the worker (no calls registered)")

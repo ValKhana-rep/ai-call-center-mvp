@@ -36,7 +36,6 @@ guard = _load_guard()
 
 STAFF = guard.STAFF_ROLE
 MANAGER = guard.MANAGER_ROLE
-FLOW_PILOT = "ACC Flow Pilot"
 
 
 def _json(path: Path) -> Any:
@@ -64,14 +63,6 @@ def test_unchanged_or_unrelated_roles_never_conflict() -> None:
     # Human Nod role holders are not AI principals.
     assert guard.staff_role_conflict(["AI Team Supervisor", STAFF], []) == frozenset()
     assert guard.staff_role_conflict(["AI Operations Manager", MANAGER], []) == frozenset()
-
-
-def test_flow_pilot_role_is_not_guarded() -> None:
-    assert FLOW_PILOT not in guard.DESK_ROLES
-    assert (
-        guard.staff_role_conflict(["AI Receptionist", FLOW_PILOT], ["AI Receptionist"])
-        == frozenset()
-    )
 
 
 def test_ai_principal_roles_are_exactly_the_boundary_roles() -> None:

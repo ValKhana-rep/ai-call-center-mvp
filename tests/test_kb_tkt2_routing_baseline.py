@@ -67,8 +67,10 @@ def test_hundred_case_baseline() -> None:
     metrics = dict.fromkeys(BASELINE, 0)
     for case in cases():
         decision = RULES.route(case["category"], case["text"])
+        # Council C1: every AI ticket routes there
+        assert decision.team == RULES.FRONT_DESK, case["id"]
         expected = case["expected"]
-        got = (decision.team, decision.priority, decision.critical)
+        got = (decision.native_team, decision.priority, decision.critical)
         want = (expected["team"], expected["priority"], expected["critical"])
         if case["split"] == "tuning":
             assert got == want, case["id"]
@@ -84,17 +86,20 @@ def test_hundred_case_baseline() -> None:
 
 def test_overrides_and_determinism() -> None:
     critical = RULES.route("faq", "What are your hours? I have chest pain.")
-    assert (critical.team, critical.priority, critical.critical) == (
+    assert critical.team == RULES.FRONT_DESK
+    assert (critical.native_team, critical.priority, critical.critical) == (
         "Clinical Escalations",
         "Urgent",
         True,
     )
     sensitive = RULES.route("booking", "Tell me another patient's appointment time")
-    assert (sensitive.team, sensitive.priority) == ("Privacy Review", "High")
+    assert sensitive.team == RULES.FRONT_DESK
+    assert (sensitive.native_team, sensitive.priority) == ("Privacy Review", "High")
     repeat = RULES.route("billing_complaint", "Charged twice, third time calling")
-    assert (repeat.team, repeat.priority) == ("Billing", "High")
+    assert repeat.team == RULES.FRONT_DESK
+    assert (repeat.native_team, repeat.priority) == ("Billing", "High")
     escalation = RULES.route(RULES.ESCALATION, "Please have someone call me back")
-    assert (escalation.team, escalation.priority) == ("Front Desk", "High")
+    assert (escalation.team, escalation.priority) == (RULES.FRONT_DESK, "High")
     assert RULES.route("faq", "my tissue sample").team == "Front Desk"  # whole-word terms only
     assert RULES.route("faq", "x") == RULES.route("faq", "x")
     try:

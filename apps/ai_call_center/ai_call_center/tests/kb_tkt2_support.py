@@ -121,6 +121,8 @@ class TicketResidue:
 				"ai_last_operation",
 				"ai_handoff_status",
 				"ai_handoff_type",
+				"ai_category",
+				"ai_critical",
 				"_assign",
 				"modified",
 			],

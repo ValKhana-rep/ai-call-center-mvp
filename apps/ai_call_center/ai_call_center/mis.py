@@ -26,6 +26,7 @@ Governing text: document 12 §3 "MIS-02 closed acceptance list (OC-19)" and docu
 from __future__ import annotations
 
 import datetime
+import json
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -35,6 +36,8 @@ from zoneinfo import ZoneInfo
 import frappe
 from frappe import _
 from frappe.utils import cint, flt, get_datetime, get_system_timezone, getdate, now_datetime
+
+from ai_call_center import lifecycle, ticket_rules
 
 METRIC_VERSION = "mis-02/v1"
 REPORT_TIMEZONE = "America/Jamaica"
@@ -396,9 +399,81 @@ METRICS: tuple[Metric, ...] = (
 		"AI actions audited",
 		"count",
 		"AI Action Log",
-		"AI Action Log rows, by creation",
+		"AI Action Log rows except call.lifecycle telemetry (S1-10), by creation",
 	),
-	Metric("call_logs", "Call logs", "count", "TP Call Log", "TP Call Log rows, by creation"),
+	Metric(
+		"call_logs",
+		"Call logs",
+		"count",
+		"TP Call Log",
+		"TP Call Log rows, by creation: one per AI call. The CRM Call Log of the same call (same lifecycle, "
+		"S1-7) is NOT counted again",
+	),
+	Metric(
+		"escalated_joined",
+		"Escalated and joined by staff",
+		"count",
+		"AI Action Log",
+		"escalation.requested rows with a staff.joined of the same call and n, by the call's first row (S1-10)",
+	),
+	Metric(
+		"escalated_unanswered",
+		"Escalated and unanswered",
+		"count",
+		"AI Action Log",
+		"escalation.requested rows with no staff.joined of the same n (no recipients, unanswered, or the guest "
+		"hung up while waiting); escalated_joined + this = escalation.requested rows (S1-10)",
+	),
+	Metric(
+		"callbacks_pending",
+		"Callbacks pending",
+		"count",
+		"HD Ticket",
+		"HD Ticket rows in Front Desk with status Open, ai_handoff_type callback and ai_handoff_status "
+		"requested, at report time; Total row only (events.md §5)",
+	),
+	Metric(
+		"time_to_staff_join",
+		"Average time to staff join",
+		"seconds",
+		"AI Action Log",
+		"Mean staff.joined wait_ms over the calls that joined, in seconds (S1-10)",
+	),
+	Metric(
+		"hold_time_initial",
+		"Average initial hold",
+		"seconds",
+		"AI Action Log",
+		"Mean hold.ended duration_ms of kind initial, in seconds (S1-10)",
+	),
+	Metric(
+		"hold_time_staff",
+		"Average staff hold",
+		"seconds",
+		"AI Action Log",
+		"Mean hold.ended duration_ms of kind staff, in seconds (S1-10)",
+	),
+	Metric(
+		"recovery_rate",
+		"AI recovery rate",
+		"percent",
+		"AI Action Log",
+		"Escalated calls with an ai.recovered row over escalated calls (S1-10)",
+	),
+	Metric(
+		"abandon_rate",
+		"Abandon rate",
+		"percent",
+		"AI Action Log",
+		"Escalated calls ended by the guest before staff.joined over escalated calls (S1-10)",
+	),
+	Metric(
+		"unanswered_rate",
+		"Unanswered rate",
+		"percent",
+		"AI Action Log",
+		"escalation.unanswered rows over escalation.requested rows (events.md §5, S1-10)",
+	),
 	Metric(
 		"appointments_closed",
 		"Appointments closed",
@@ -561,6 +636,140 @@ def has_appointment_cancel_field() -> bool:
 	)
 
 
+# --- S1-10: call lifecycle rollups (events.md §5) ----------------------------------------------
+
+LIFECYCLE_ACTION = lifecycle.LIFECYCLE_ACTION
+
+
+def lifecycle_source(from_date: datetime.date, to_date: datetime.date) -> Source:
+	"""``call.lifecycle`` rows of ``[from_date, to_date)`` (site clock), parsed to call facts.
+
+	Read like :func:`session_rows`: the management gate, explicit columns and a row bound. ``details`` is
+	a permlevel-1 field of ``AI Action Log`` (System Manager only), so AI Operations Manager cannot read it
+	through ``get_list``. Only counts, sums and rates leave this module (events.md §5)."""
+	require_management_role()
+	reason = source_unavailable_reason("AI Action Log", ["action", "reason", "details"])
+	if reason:
+		return Source("AI Action Log", unavailable=reason)
+	# Raw SQL on purpose: `details` is a permlevel-1 field of AI Action Log (System Manager only), so
+	# frappe.get_list under the AI Operations Manager's permissions cannot return it. Gated above.
+	rows = frappe.db.sql(
+		"""SELECT `reason`, `details`, `creation`
+		FROM `tabAI Action Log`
+		WHERE `action` = %(action)s AND `creation` >= %(start)s AND `creation` < %(end)s
+		ORDER BY `creation` ASC
+		LIMIT %(limit)s""",
+		{
+			"action": LIFECYCLE_ACTION,
+			"start": to_source_naive(from_date),
+			"end": to_source_naive(to_date),
+			"limit": MAX_SOURCE_ROWS + 1,
+		},
+		as_dict=True,
+	)
+	if len(rows) > MAX_SOURCE_ROWS:
+		frappe.throw(
+			_("{0} has more than {1} rows in the range; narrow the date range.").format(
+				"AI Action Log", MAX_SOURCE_ROWS
+			)
+		)
+	parsed: list[dict[str, Any]] = []
+	for row in rows:
+		raw = row["details"]
+		details = json.loads(raw) if isinstance(raw, str) else (raw or {})
+		if not isinstance(details, dict) or not details.get("call_key"):
+			continue
+		parsed.append(
+			{
+				"call_key": str(details["call_key"]),
+				"seq": int(details.get("seq") or 0),
+				"event": row["reason"],
+				"data": details.get("data") if isinstance(details.get("data"), dict) else {},
+				"creation": row["creation"],
+			}
+		)
+	latest = max((get_datetime(r["creation"]) for r in rows), default=None)
+	return Source("AI Action Log", rows=parsed, latest_modified=latest)
+
+
+def group_calls(rows: list[dict[str, Any]]) -> dict[str, list[tuple[str, dict[str, Any]]]]:
+	"""Per call key, its ``(event, data)`` pairs in ``seq`` order (pure)."""
+	grouped: dict[str, list[dict[str, Any]]] = {}
+	for row in rows:
+		grouped.setdefault(row["call_key"], []).append(row)
+	return {
+		key: [(r["event"], r["data"]) for r in sorted(group, key=lambda r: r["seq"])]
+		for key, group in grouped.items()
+	}
+
+
+def _bucket_calls(
+	rows: list[dict[str, Any]], grouping: str, from_date: datetime.date
+) -> dict[datetime.date, dict[str, list[tuple[str, dict[str, Any]]]]]:
+	"""Calls per period, each call placed by the period of its first row (a call is never split)."""
+	first: dict[str, datetime.datetime] = {}
+	for row in rows:
+		stamp = get_datetime(row["creation"])
+		first[row["call_key"]] = min(first.get(row["call_key"], stamp), stamp)
+	calls = group_calls(rows)
+	out: dict[datetime.date, dict[str, list[tuple[str, dict[str, Any]]]]] = {}
+	for key, events in calls.items():
+		start = period_start(to_report_date(first[key]), grouping, from_date)
+		out.setdefault(start, {})[key] = events
+	return out
+
+
+def _mean_seconds(values_ms: list[int], empty_note: str) -> Value:
+	if not values_ms:
+		return Value(None, 0, 0, empty_note)
+	total_ms = sum(values_ms)
+	return Value(round(total_ms / len(values_ms) / 1000.0, 2), round(total_ms / 1000.0, 2), len(values_ms))
+
+
+def escalation_outcomes(calls: dict[str, list[tuple[str, dict[str, Any]]]]) -> tuple[int, int]:
+	"""``(joined, unanswered)`` over every ``escalation.requested`` row (events.md §5, Council C4).
+
+	An escalation is joined when a ``staff.joined`` of the same call carries the same ``n``; every other
+	escalation is unanswered, including one the guest ended while it waited. So the two sum to the number
+	of ``escalation.requested`` rows."""
+	joined = unanswered = 0
+	for events in calls.values():
+		answered = {data.get("n") for event, data in events if event == "staff.joined"}
+		for event, data in events:
+			if event == "escalation.requested":
+				if data.get("n") in answered:
+					joined += 1
+				else:
+					unanswered += 1
+	return joined, unanswered
+
+
+def lifecycle_values(calls: dict[str, list[tuple[str, dict[str, Any]]]]) -> dict[str, Value]:
+	"""Call-lifecycle KPI values over the calls of one period (pure; events.md §5)."""
+	facts = [lifecycle.call_facts(events) for events in calls.values()]
+	escalated = [f for f in facts if f.escalated]
+	no_escalation = _("no escalated call in the period")
+	no_join = _("no call joined by staff in the period")
+	waits = [f.wait_ms for f in facts if f.wait_ms is not None]
+	initial = [ms for f in facts for kind, ms in f.holds if kind == "initial"]
+	staff = [ms for f in facts for kind, ms in f.holds if kind == "staff"]
+	joined_escalations, unanswered_escalations = escalation_outcomes(calls)
+	# events.md §5: unanswered rate = escalation.unanswered rows over escalation.requested rows
+	names = [event for events in calls.values() for event, _data in events]
+	requested_rows = names.count("escalation.requested")
+	unanswered_rows = names.count("escalation.unanswered")
+	return {
+		"escalated_joined": Value(joined_escalations),
+		"escalated_unanswered": Value(unanswered_escalations),
+		"time_to_staff_join": _mean_seconds(waits, no_join),
+		"hold_time_initial": _mean_seconds(initial, _("no initial hold in the period")),
+		"hold_time_staff": _mean_seconds(staff, _("no staff hold in the period")),
+		"recovery_rate": ratio(sum(1 for f in escalated if f.recovered), len(escalated), no_escalation),
+		"abandon_rate": ratio(sum(1 for f in escalated if f.abandoned), len(escalated), no_escalation),
+		"unanswered_rate": ratio(unanswered_rows, requested_rows, no_escalation),
+	}
+
+
 def kpi_rows(filters: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
 	"""Rows ``(period x metric)`` plus a ``Total`` period, and the disclosure context."""
 	from_date, to_date = parse_range(filters)
@@ -575,10 +784,21 @@ def kpi_rows(filters: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, A
 		)
 
 	has_cancel_field = has_appointment_cancel_field()
+	# events.md §5: callbacks pending is point-in-time, from HD Ticket (expected-records §3)
+	callbacks = count_source(
+		"HD Ticket",
+		[
+			["agent_group", "=", ticket_rules.FRONT_DESK],
+			["status", "=", "Open"],
+			["ai_handoff_type", "=", "callback"],
+			["ai_handoff_status", "=", "requested"],
+		],
+		required_fields=["agent_group", "status", "ai_handoff_type", "ai_handoff_status"],
+	)
 	sources = {
 		"AI Session": session_rows(from_date, to_date),
 		"AI Operation": ranged("AI Operation", ["kind", "status"]),
-		"AI Action Log": ranged("AI Action Log", []),
+		"AI Action Log": ranged("AI Action Log", ["action"]),
 		"TP Call Log": ranged("TP Call Log", []),
 		"Appointment": ranged("Appointment", ["status", *(["ai_cancelled_at"] if has_cancel_field else [])]),
 		"HD Ticket": count_source(
@@ -588,13 +808,21 @@ def kpi_rows(filters: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, A
 		),
 	}
 	follow_up_note = _("defined and supplied by AUTO-02; not computed in MIS-02")
+	lifecycle_read = lifecycle_source(from_date, to_date)  # S1-10: call.lifecycle rows, management gate
+	calls_all = group_calls(lifecycle_read.rows)
+	call_buckets = _bucket_calls(lifecycle_read.rows, grouping, from_date)
 
-	def values_for(subset: dict[str, list[dict[str, Any]]]) -> dict[str, Value]:
+	def values_for(
+		subset: dict[str, list[dict[str, Any]]], calls: dict[str, list[tuple[str, dict[str, Any]]]]
+	) -> dict[str, Value]:
 		vals: dict[str, Value] = {}
 		vals.update(session_values(subset["AI Session"]))
 		vals.update(session_population_values(subset["AI Session"]))
 		vals.update(operation_values(subset["AI Operation"]))
-		vals["ai_actions_audited"] = Value(len(subset["AI Action Log"]))
+		vals["ai_actions_audited"] = Value(
+			sum(1 for r in subset["AI Action Log"] if r.get("action") != LIFECYCLE_ACTION)
+		)
+		vals.update(lifecycle_values(calls))
 		vals["call_logs"] = Value(len(subset["TP Call Log"]))
 		vals.update(appointment_values(subset["Appointment"], has_cancel_field))
 		vals["follow_up_outcome"] = Value(None, note=follow_up_note)
@@ -615,9 +843,10 @@ def kpi_rows(filters: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, A
 		else:
 			subset = {dt: buckets[dt].get(start, []) for dt in PERIOD_FIELDS}
 			label = str(start)
-		vals = values_for(subset)
+		vals = values_for(subset, calls_all if start is None else call_buckets.get(start, {}))
 		if start is None:
 			vals["open_ticket_backlog"] = Value(sources["HD Ticket"].count)
+			vals["callbacks_pending"] = Value(callbacks.count, note=callbacks.unavailable or "")
 		for metric in METRICS:
 			if metric.key not in vals:
 				continue  # the backlog is a point-in-time value: Total row only
@@ -625,6 +854,8 @@ def kpi_rows(filters: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, A
 			src = sources.get(metric.source)
 			if src is not None and src.unavailable:
 				value = Value(None, note=src.unavailable)
+			# Long format on purpose: one row per (period, metric_key), the shape of the AI Operations KPIs
+			# report (flow_transport OPERATIONS_KPIS). A wide row would need a column per metric.
 			result.append(
 				{
 					"period": label,
@@ -826,6 +1057,7 @@ def staff_on_record() -> dict[str, Any]:
 	"""Counts of staff evidence on this site: enabled users holding ``STAFF_ROLE`` and, where the
 	``HD Agent`` DocType is installed, its rows (activity flag not read). Counts only, no names."""
 	require_management_role()
+	# Raw SQL on purpose: only COUNT aggregates over the Has Role and User tables; no record is read.
 	users = frappe.db.sql(
 		"""SELECT COUNT(DISTINCT `tabHas Role`.`parent`)
 		FROM `tabHas Role`

@@ -8,6 +8,10 @@ Gemini plugin's usage metadata) and two session events; it adds no instrumentati
 The line holds numbers and a fixed vocabulary of labels only: never a transcript, a tool argument
 or result, an exception message, a credential or a verification value. It is logged locally and
 is not sent to the server: ``calls.log_call`` accepts only its fixed fields.
+
+A logical call can run more than one AgentSession (A-2). ``CallUsageLedger`` keeps each finalized
+session usage and produces one aggregate over all of them; its ``settle`` is the single settle
+the call-binding port receives (C-2).
 """
 
 from __future__ import annotations
@@ -15,8 +19,9 @@ from __future__ import annotations
 import logging
 import time
 from collections import Counter
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from livekit.agents import AgentSession
 from livekit.agents.metrics import (
@@ -28,6 +33,10 @@ from livekit.agents.metrics import (
 from livekit.agents.voice.events import ConversationItemAddedEvent, ErrorEvent
 
 from receptionist.config import VoiceInfo
+
+if TYPE_CHECKING:
+    from receptionist.call_binding import CallBinder
+    from receptionist.spend import CallSpendGuard
 
 logger = logging.getLogger("receptionist.usage")
 
@@ -44,6 +53,8 @@ _LLM_KEYS = (
     "llm_out_text",
     "llm_out_reasoning",
 )
+
+_UsageArg = AgentSessionUsage | None | Sequence[AgentSessionUsage | None]
 
 
 def classify_error(error: object) -> str:
@@ -72,11 +83,26 @@ def _num(value: float) -> str:
     return f"{value:.2f}"
 
 
+def _as_usages(usage: _UsageArg) -> list[AgentSessionUsage | None]:
+    if usage is None or isinstance(usage, AgentSessionUsage):
+        return [usage]
+    return list(usage)
+
+
 class CallUsage:
     """Collects the per-call numbers the SDK exposes and renders the one usage line."""
 
-    def __init__(self, info: VoiceInfo, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        info: VoiceInfo,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        room: str | None = None,
+        guard: CallSpendGuard | None = None,
+    ) -> None:
         self._info = info
+        self._room = room
+        self._guard = guard
         self._clock = clock
         self._started = clock()
         self._errors: Counter[str] = Counter()
@@ -100,8 +126,11 @@ class CallUsage:
         if isinstance(latency, int | float):
             self._latencies.append(float(latency))
 
-    def fields(self, usage: AgentSessionUsage | None) -> dict[str, str]:
+    def fields(self, usage: _UsageArg) -> dict[str, str]:
+        """The usage line's fields. A single usage, or a list summed over every session."""
+        usages = _as_usages(usage)
         out: dict[str, str] = {
+            "room": self._room or "unbound",
             "provider": self._info.provider,
             "model": self._info.model,
             "duration_s": _num(max(self._clock() - self._started, 0.0)),
@@ -115,20 +144,23 @@ class CallUsage:
         }
         counts: Counter[str] = Counter()
         seconds: dict[str, float] = {"stt_audio_s": 0.0, "tts_audio_s": 0.0}
-        for item in usage.model_usage if usage is not None else ():
-            if isinstance(item, LLMModelUsage):
-                counts["llm_in"] += item.input_tokens
-                counts["llm_in_audio"] += item.input_audio_tokens
-                counts["llm_in_text"] += item.input_text_tokens
-                counts["llm_out"] += item.output_tokens
-                counts["llm_out_audio"] += item.output_audio_tokens
-                counts["llm_out_text"] += item.output_text_tokens
-                counts["llm_out_reasoning"] += item.output_reasoning_tokens
-            elif isinstance(item, STTModelUsage):
-                seconds["stt_audio_s"] += item.audio_duration
-            elif isinstance(item, TTSModelUsage):
-                seconds["tts_audio_s"] += item.audio_duration
-                counts["tts_chars"] += item.characters_count
+        for session_usage in usages:
+            if session_usage is None:
+                continue
+            for item in session_usage.model_usage:
+                if isinstance(item, LLMModelUsage):
+                    counts["llm_in"] += item.input_tokens
+                    counts["llm_in_audio"] += item.input_audio_tokens
+                    counts["llm_in_text"] += item.input_text_tokens
+                    counts["llm_out"] += item.output_tokens
+                    counts["llm_out_audio"] += item.output_audio_tokens
+                    counts["llm_out_text"] += item.output_text_tokens
+                    counts["llm_out_reasoning"] += item.output_reasoning_tokens
+                elif isinstance(item, STTModelUsage):
+                    seconds["stt_audio_s"] += item.audio_duration
+                elif isinstance(item, TTSModelUsage):
+                    seconds["tts_audio_s"] += item.audio_duration
+                    counts["tts_chars"] += item.characters_count
         for key in _LLM_KEYS:
             out[key] = str(counts[key])
         if self._info.provider == "livekit-inference":
@@ -141,6 +173,17 @@ class CallUsage:
         # The SDK reports no money and no remaining allowance, and the Gemini plugin reports no
         # time-to-first-audio (RealtimeModelMetrics.ttft is -1 there): say so, do not guess.
         out["cost_usd"] = "unavailable"
+        guard = self._guard.summary() if self._guard is not None else None
+        out["guard_cum_usd"] = f"{guard['cum_usd']:.6f}" if guard else "unavailable"
+        out["guard_events"] = str(guard["events"]) if guard else "unavailable"
+        out["generations"] = str(guard["generations"]) if guard else "unavailable"
+        out["max_prompt"] = str(guard["max_prompt"]) if guard else "unavailable"
+        # Generations with no usage event when the call ended; each is already charged at the
+        # full-window worst case inside guard_cum_usd (spend.py close()).
+        out["unmetered_generations"] = (
+            str(guard["unmetered_generations"]) if guard else "unavailable"
+        )
+        out["unarmed_usage"] = str(guard["unarmed_usage"]) if guard else "unavailable"
         out["allowance_remaining"] = "unavailable"
         out["first_audio_s"] = "unavailable"
         return out
@@ -152,3 +195,53 @@ class CallUsage:
         self._emitted = True
         fields = self.fields(usage)
         logger.info("call usage: %s", " ".join(f"{k}={v}" for k, v in fields.items()))
+
+
+@dataclass(frozen=True)
+class UsageAggregate:
+    """One call's usage over all of its AgentSessions: numbers and labels only."""
+
+    fields: dict[str, str] = field(default_factory=dict)
+    model_sessions: int = 0
+
+
+class CallUsageLedger:
+    """Append-only finalized usages of one logical call, and the single aggregate of them."""
+
+    def __init__(self, collector: CallUsage) -> None:
+        self._collector = collector
+        self._usages: list[AgentSessionUsage] = []
+        self._settled = False
+        self._emitted = False
+
+    @property
+    def model_sessions(self) -> int:
+        return len(self._usages)
+
+    def add(self, usage: AgentSessionUsage) -> None:
+        """Keep one session's finalized usage. Usages are never replaced or removed."""
+        self._usages.append(usage)
+
+    def aggregate(self) -> UsageAggregate:
+        return UsageAggregate(
+            fields=self._collector.fields(list(self._usages)),
+            model_sessions=len(self._usages),
+        )
+
+    def emit(self) -> None:
+        """Log one usage.aggregate line for the whole call; later calls do nothing."""
+        if self._emitted:
+            return
+        self._emitted = True
+        aggregate = self.aggregate()
+        line = " ".join(f"{k}={v}" for k, v in aggregate.fields.items())
+        logger.info("usage.aggregate: %s model_sessions=%d", line, aggregate.model_sessions)
+
+    async def settle(self, binder: CallBinder, reservation_id: str) -> bool:
+        """Settle the call once with the aggregate. A second call audits and does nothing."""
+        if self._settled:
+            logger.info("ledger.settle_duplicate")
+            return False
+        self._settled = True
+        await binder.settle(reservation_id, self.aggregate())
+        return True

@@ -17,10 +17,12 @@ avatar example and keyterm options.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
 import textwrap
+import time
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal
 
@@ -47,7 +49,13 @@ from receptionist.caller_channel import (
     pin_first_identity,
     pin_when_linked,
 )
-from receptionist.config import ConfigError, load_handoff_settings, load_settings
+from receptionist.config import (
+    ConfigError,
+    load_guest_token_settings,
+    load_handoff_settings,
+    load_settings,
+    load_spend_settings,
+)
 from receptionist.contract import (
     BookingAction,
     EscalationRequestType,
@@ -55,6 +63,16 @@ from receptionist.contract import (
     TicketCategory,
 )
 from receptionist.frappe_client import FrappeClient
+from receptionist.guest_contract import AGENT_NAME
+from receptionist.guest_token import (
+    MaxDuration,
+    admit_job,
+    build_guest_endpoint,
+    finish_guest,
+    guest_call_limit_s,
+    guest_job_from_metadata,
+)
+from receptionist.guest_token import active as active_guest_endpoint
 from receptionist.handoff import (
     ConversationHold,
     HandoffRuntime,
@@ -67,7 +85,7 @@ from receptionist.handoff_endpoint import (
     HandoffPortInUse,
     HandoffRegistration,
     acquire_handoff_endpoint,
-    hold_handoff_port,
+    start_worker_listener,
 )
 from receptionist.log_redaction import install_log_redaction
 from receptionist.session_policy import (
@@ -77,6 +95,7 @@ from receptionist.session_policy import (
     start_session,
 )
 from receptionist.session_runtime import EXTERNAL_REF_MAX, SessionRuntime
+from receptionist.spend import CallSpendGuard
 from receptionist.usage import CallUsage
 from receptionist.verification import VerificationEntry, VerificationRuntime
 from receptionist.voice import VoiceStack, build_voice
@@ -84,12 +103,14 @@ from receptionist.voice import VoiceStack, build_voice
 logger = logging.getLogger("agent")
 
 GREETING_INSTRUCTIONS: Final = (
-    "Greet the caller warmly, say you are the virtual receptionist, and offer to help."
+    "Greet the caller warmly, say you are the Azure Haven AI receptionist and that you are an AI "
+    "assistant, not a person, and offer to help."
 )
 
 INSTRUCTIONS: Final = textwrap.dedent(
     """\
-    You are the virtual receptionist of a small business. All data is synthetic.
+    You are the AI receptionist for Azure Haven, a boutique coastal retreat in Negril, Jamaica.
+    You are an AI assistant, not a person. All data is synthetic.
 
     # Language
 
@@ -107,7 +128,7 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - Introduce yourself only in your opening greeting. After it, do not introduce yourself again
       unprompted; if the caller says hello, reply briefly and ask how you can help.
     - If the caller asks who or what you are, or whether you are a person or an AI, always answer
-      honestly that you are an AI virtual receptionist.
+      honestly that you are the Azure Haven AI receptionist, an AI assistant and not a person.
 
     # Tools
 
@@ -658,12 +679,27 @@ def pin_caller(
 server = AgentServer()
 
 
-@server.rtc_session(agent_name="ai-receptionist")
+@server.rtc_session(agent_name=AGENT_NAME, on_request=admit_job)
 async def receptionist_session(ctx: JobContext) -> None:
     install_log_redaction()  # job processes start here (dev/start); idempotent
     ctx.log_context_fields = {"room": ctx.room.name}
+    # S1-3: only a guest job with a RESERVED-then-CLAIMED reservation runs (admit_job accepted it).
+    guest_job = guest_job_from_metadata(ctx.job.metadata)
+    if guest_job is None or active_guest_endpoint() is None:
+        logger.error("job refused: no guest reservation")
+        return
+    guest_rid = guest_job.reservation_id
+    watch_task: asyncio.Task[None] | None = None
     settings = load_settings()
-    voice = build_voice(settings)  # no network call; the provider connects at session start
+    # S2-7 spend guard (spec 2.5): a required guard with invalid settings refuses the job.
+    try:
+        spend = load_spend_settings(settings.voice.provider)
+    except ConfigError as exc:
+        logger.error("spend guard not configured (%s)", exc)
+        await finish_guest(guest_rid)  # S1-3: a refused job still settles its reservation
+        ctx.shutdown(reason="spend guard not configured")
+        return
+    voice = build_voice(settings, spend)  # no network call; the provider connects at session start
     frappe = FrappeClient(
         settings.frappe_base_url,
         settings.receptionist,
@@ -691,8 +727,19 @@ async def receptionist_session(ctx: JobContext) -> None:
     # the agent's tools, instructions, runtime and RPC channel are identical on both. Building
     # the session makes no network call.
     session: AgentSession[None] = AgentSession(**voice.session_options)
-    usage = CallUsage(voice.info)
+    # The worker's own cost guard (S2-7): attached before the session starts, so it sees every
+    # usage event. It ends the call through ctx.shutdown; the harness checks the budget line.
+    guard: CallSpendGuard | None = None
+    if spend is not None:
+        guard = CallSpendGuard(
+            spend,
+            ctx.room.name,
+            end_call=lambda reason: ctx.shutdown(reason=f"spend guard: {reason}"),
+        )
+    usage = CallUsage(voice.info, room=ctx.room.name, guard=guard)
     usage.attach(session)
+    if guard is not None:
+        guard.attach(session)
 
     def on_voice_closed(event: CloseEvent) -> None:
         if log_voice_error(voice, event):
@@ -708,6 +755,17 @@ async def receptionist_session(ctx: JobContext) -> None:
         # a completed handoff the runtime is already closed and this changes nothing.
         nonlocal shutting_down
         shutting_down = True
+        if watch_task is not None:
+            watch_task.cancel()
+        await finish_guest(guest_rid)  # S1-3: settles the reservation once (idempotent)
+        if guard is not None:
+            # Close the model session first: a generation that starts while it is still open
+            # would be neither metered nor charged once the guard is closed.
+            try:
+                await session.aclose()
+            except Exception as exc:  # the guard closes and the line is written regardless
+                logger.warning("session not closed before the usage line (%s)", type(exc).__name__)
+            guard.close()  # timers off, outstanding unmetered turns charged, before the final line
         try:
             usage.emit(session.usage)  # one secret-free usage line per call (INF-01)
         except Exception as exc:  # measurement never blocks the call log or end_session
@@ -738,6 +796,8 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
     # No recording, traces, logs or transcript; audio-only room input (see session_policy).
     await start_session(session, receptionist, ctx.room)
+    if guard is not None and not guard.bind_current() and not guard.bound:
+        logger.warning("spend guard not bound to a realtime session yet; binds on first speech")
 
     linked_identity = linked_identity_of(session)
     # The first participant the SDK links is the caller for the whole call; the audio input is
@@ -745,6 +805,14 @@ async def receptionist_session(ctx: JobContext) -> None:
     # listeners, before the room connects).
     caller_identity = pin_caller(session, ctx.room, linked_identity)
     await ctx.connect()
+    # S1-3: the call cannot outlive its scenario cap or the global maximum (room deletion, A-16).
+    limit_s = await guest_call_limit_s(guest_rid)
+    if limit_s is None:
+        logger.error("guest call refused: reservation not found")
+        return
+    max_duration = MaxDuration(limit_s=limit_s, clock=time.monotonic, delete_room=ctx.delete_room)
+    max_duration.start()
+    watch_task = asyncio.create_task(max_duration.watch())
     # The code travels in room RPCs: keep the SDK's RPC tracing off before any handler exists.
     keep_rpc_untraced(ctx.room)
 
@@ -820,16 +888,17 @@ def select_job_executor(env: Mapping[str, str]) -> None:
 
 
 def check_handoff_port(env: Mapping[str, str]) -> None:
-    """With the endpoint enabled, bind and hold the handoff port for the life of this worker, and
-    refuse to start when another process already holds it (raises :class:`HandoffPortInUse`);
-    never a worker that silently has no handoff. An invalid handoff configuration is reported by
-    the first call as before."""
-    try:
-        settings = load_handoff_settings(env)
-    except ConfigError:
-        return
+    """With the endpoint enabled, bind and hold the handoff port for the life of this worker and
+    start its listener now, before any call, so it is always on (S1-2). Refuses to start when
+    another process already holds the port or the listener cannot start (raises
+    :class:`HandoffPortInUse`), and when the handoff configuration is invalid (raises
+    :class:`ConfigError`, which names variables only). Either way :func:`main` exits before the
+    worker registers with LiveKit: a worker never runs with the endpoint enabled and not served."""
+    settings = load_handoff_settings(env)  # raises ConfigError: never swallowed
+    guest = load_guest_token_settings(env)  # S1-3; raises ConfigError (needs the handoff listener)
     if settings is not None:
-        hold_handoff_port(settings)
+        endpoint = build_guest_endpoint(guest, settings) if guest is not None else None
+        start_worker_listener(settings, endpoint)
 
 
 def main() -> None:
@@ -838,7 +907,9 @@ def main() -> None:
     select_job_executor(os.environ)
     try:
         check_handoff_port(os.environ)
-    except HandoffPortInUse as exc:
+    except (HandoffPortInUse, ConfigError) as exc:
+        # Before cli.run_app: nothing has registered with LiveKit yet. The message names variables.
+        logger.error("handoff endpoint enabled but not started: %s", exc)
         raise SystemExit(f"error: {exc}") from None
     cli.run_app(server)
 
