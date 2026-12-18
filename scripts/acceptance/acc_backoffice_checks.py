@@ -205,12 +205,12 @@ def check_scheduled_jobs(
         by_name[name] = job
     ran = 0
     for name in expected_jobs:
-        job = by_name.get(name)
-        if job is None:
+        entry = by_name.get(name)
+        if entry is None:
             failures.append(f"job_missing:{name}")
             continue
-        last = job.get("last_execution")
-        interval = job.get("interval_seconds")
+        last = entry.get("last_execution")
+        interval = entry.get("interval_seconds")
         if last is None:
             failures.append(f"never_ran:{name}")
             continue
