@@ -320,3 +320,20 @@ test("container log reader: a hung poll fails at once, is killed, and blocks the
   assert.equal((await reader.finalRead({ timeoutMs: 20 })).complete, false, "a run with a timed-out poll is never covered");
   assert.equal(errors.length, 2, "the timed-out final read is reported as well");
 });
+
+// Round 4, item 2: a latched monitor failure is sticky. initialRead() cannot clear it, and no poll starts after it.
+test("container log monitor failure latches: initialRead cannot clear it, and no poll starts", async () => {
+  const calls = [];
+  const reader = createContainerLogReader({
+    container: "acc-worker", watcher: recordingWatcher(), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9,
+    pollTimeoutMs: 15, spawnFn: fakeSpawn(calls),
+  });
+  const first = reader.tick();
+  calls[0].child.emit("close", 2);
+  assert.equal(await first, false);
+  assert.ok(reader.failure(), "the failure is latched");
+  const before = calls.length;
+  assert.equal(await reader.initialRead({ timeoutMs: 1000 }), false, "a latched monitor is never initially read ok");
+  assert.equal(calls.length, before, "a latched monitor starts no poll");
+  assert.ok(reader.failure(), "the latch survives a later read");
+});

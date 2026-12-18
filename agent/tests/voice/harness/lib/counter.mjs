@@ -524,7 +524,8 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
     if (overrun) {
       // Finding 1: elapsed time past the reserved interval is charged as measured (not clamped) and halts the campaign.
       const reason = `measured ${m} min exceeds the reserved ${held.worst_case_minutes} min; the call ran past its reservation`;
-      const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason };
+      // The provider stop (rule) stays on the entry: the ledger then shows both the stop and the overrun.
+      const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason, ...(rule ? { stop_rule: rule } : {}) };
       const halt = { kind: "HALTED", reason, call: held.call, reservation_id: reservationId, at: when };
       writeLedger(path, nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd, halt }));
       return { call: held.call, minutes: m, usd, status: HALTED, minutesUsed: roundMinutes(state.minutes_used + m), estCostUsd: roundUsd(state.est_cost_usd + usd) };
@@ -571,7 +572,7 @@ function chargeWorstCaseBestEffort(path, reservationId, reason) {
 // Records a measured overrun on the held reservation, whatever the coverage outcome: the real minutes are charged (never
 // clamped to the reservation) and campaign_halt is written. Returns the HALTED result, or null when the reservation is not
 // held in progress or the measured minutes do not pass its worst case (nothing is written then).
-export function recordAhOverrun(path, reservationId, { minutes, when = new Date().toISOString() }) {
+export function recordAhOverrun(path, reservationId, { minutes, stopRule = null, when = new Date().toISOString() }) {
   if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
   if (!Number.isFinite(minutes) || minutes < 0) throw new Error("measured minutes must be a non-negative number; refusing");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
@@ -583,7 +584,7 @@ export function recordAhOverrun(path, reservationId, { minutes, when = new Date(
     if (!(m > held.worst_case_minutes + AH_COST_EPSILON)) return null;
     const usd = roundUsd(m * AH_RATE + held.extra_usd);
     const reason = `measured ${m} min exceeds the reserved ${held.worst_case_minutes} min; the call ran past its reservation`;
-    const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason };
+    const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason, ...(stopRule ? { stop_rule: stopRule } : {}) };
     const halt = { kind: "HALTED", reason, call: held.call, reservation_id: reservationId, at: when };
     writeLedger(path, nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd, halt }));
     return { call: held.call, minutes: m, usd, status: HALTED, minutesUsed: roundMinutes(state.minutes_used + m), estCostUsd: roundUsd(state.est_cost_usd + usd) };
@@ -602,7 +603,7 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
   // normal path below, which fails the same way and takes the worst-case hold.
   if (Number.isFinite(minutes)) {
     let overrun = null;
-    try { overrun = recordAhOverrun(path, reservationId, { minutes, when }); } catch { overrun = null; }
+    try { overrun = recordAhOverrun(path, reservationId, { minutes, stopRule, when }); } catch { overrun = null; }
     if (overrun) {
       return { recorded: true, halted: true, halt: HALTED, haltMarker: null, ledgerMessage: `HALTED: ${overrun.minutes} min measured against the reservation; campaign_halt recorded (US$${overrun.usd})` };
     }
@@ -631,7 +632,7 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
     return {
       recorded: true,
       halted: status === FAILED_STOP,
-      halt: null,
+      halt: stopUnproven ? HALTED : null,
       haltMarker: null,
       ledgerMessage: `${status} recorded (${fin.minutes} min, US$${fin.usd})${heldForReview ? "; held_for_review, not re-runnable" : ""}${stopUnproven ? "; worst case charged, campaign_halt recorded" : ""}`,
     };

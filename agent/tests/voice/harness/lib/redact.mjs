@@ -4,9 +4,14 @@ const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 
 // Absolute paths never reach evidence: the operator's ledger, run root, env file, worker log, install folders and the
 // Chromium executable are hidden by exact value (hidePaths), and any drive-letter or common POSIX absolute path left in
-// text is masked as well. A Windows drive path may contain spaces in its directory segments ("C:\Program Files\...");
-// its last segment ends at whitespace or a quote, so prose after a path is kept.
-const ABS_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/](?:[^\\/\r\n"'`<>|?*:,;()]+[\\/])*[^\s\\/"'`<>|?*:,;()]+/g;
+// text is masked as well. Windows paths may hold spaces and parentheses ("Program Files (x86)", "Private Project Notes.txt"):
+//   - a string VALUE that is wholly a drive path is masked whole;
+//   - a quoted drive path is masked from the drive letter to its closing quote (the quotes stay);
+//   - otherwise the path is masked to the end of the line or the next ';' or ',' (over-masking is accepted).
+const WHOLE_WIN = /^[A-Za-z]:[\\/][^\r\n]*$/;
+const ABS_WIN_DQ = /(?<=")[A-Za-z]:[\\/][^"\r\n]*(?=")/g;
+const ABS_WIN_SQ = /(?<=')[A-Za-z]:[\\/][^'\r\n]*(?=')/g;
+const ABS_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/][^\r\n;,]*/g;
 const ABS_POSIX = /(?<![\w.])\/(?:home|Users|root|tmp|var|mnt|opt|srv|etc)\/[^\s"'`,;()<>]+/g;
 
 export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
@@ -26,7 +31,10 @@ export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
   const redactString = (text) => {
     let out = String(text);
     for (const s of secrets) out = replaceAll(out, s, "[REDACTED]");
+    if (WHOLE_WIN.test(out)) { replacements += 1; return "[PATH]"; }
     for (const p of paths) out = replaceAll(out, p, "[PATH]");
+    out = out.replace(ABS_WIN_DQ, () => { replacements += 1; return "[PATH]"; });
+    out = out.replace(ABS_WIN_SQ, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(ABS_WIN, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(ABS_POSIX, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(JWT, () => { replacements += 1; return "[JWT-REDACTED]"; });

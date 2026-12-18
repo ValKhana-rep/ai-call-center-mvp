@@ -45,10 +45,11 @@ export function createContainerLogReader({
   let current = null; // { child, abandoned } of the poll in flight
   let stopped = false;
   let failed = false;
+  let latched = null; // the first monitor failure. Sticky: nothing later clears it.
   let initialOk = false;
   const stats = { polls: 0, failed_polls: 0, bytes: 0 };
   // Monitoring is lost: recorded at once, and the caller is told so it can end the active call.
-  const fail = (err) => { failed = true; stats.failed_polls++; onError(err); };
+  const fail = (err) => { failed = true; if (!latched) latched = err; stats.failed_polls++; onError(err); };
   // One docker logs call, bounded by timeoutMs. Resolves true only when it exits 0 (its output has been fed and `since`
   // moved forward). Resolves false at once on a timeout, without waiting for the killed child to exit.
   const poll = (timeoutMs = pollTimeoutMs) => {
@@ -123,9 +124,12 @@ export function createContainerLogReader({
     return poll(timeoutMs);
   };
   timer = setInterval(() => { poll(); }, intervalMs);
+  timer.unref?.(); // the periodic timer never keeps the process alive by itself
   return {
     // Before dispatch: one successful read from the run start. A false result means the caller must not reserve or mint.
     async initialRead({ timeoutMs = 10000 } = {}) {
+      // A latched failure is never cleared by a later read: a monitor that has failed cannot start a call.
+      if (failed) return false;
       initialOk = await settledRead(timeoutMs);
       return initialOk;
     },
@@ -145,6 +149,8 @@ export function createContainerLogReader({
     poll: () => true,
     // One read now, without waiting for the timer (tests use it).
     tick: (timeoutMs) => poll(timeoutMs),
+    // The latched monitor failure (an Error), or null while the monitor has not failed.
+    failure: () => latched,
     stats: () => ({ ...stats, failed }),
   };
 }

@@ -11,7 +11,8 @@ import {
   reserveCallRecord, readCounter, haltPathFor, FAILED_STOP, DONE, IN_PROGRESS, HALTED, CampaignHalted,
 } from "../lib/counter.mjs";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "../lib/campaigns.mjs";
-import { armHardClose, hardCloseBrowser } from "../lib/teardown.mjs";
+import { armHardClose, hardCloseBrowser, createBrowserShutdown } from "../lib/teardown.mjs";
+import { gateBeforeMint, dispatchGuarded } from "../lib/gate.mjs";
 import { EventEmitter } from "node:events";
 import { STOP_RULE_NAMES } from "../lib/stoprules.mjs";
 import { loadScenario, maxCallSecondsRange } from "../lib/scenario.mjs";
@@ -591,7 +592,7 @@ test("hard close: a graceful close that hangs is force-terminated by the deadlin
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 390 });
   let fired = false;
-  const hard = armHardClose({ server, delayMs: 5, closeGraceMs: 20, killGraceMs: 500, onFire: () => { fired = true; } });
+  const hard = armHardClose({ shutdown: createBrowserShutdown(server, { closeGraceMs: 20, killGraceMs: 500 }), delayMs: 5, onFire: () => { fired = true; } });
   await waitFor(() => hard.state.result !== null);
   const outcome = await hard.state.result;
   assert.equal(fired, true, "the deadline timer fired");
@@ -612,7 +613,8 @@ test("hard close: a graceful close that rejects is force-terminated, and a clean
   assert.deepEqual(child.killed, ["SIGKILL"]);
 
   const cleanChild = fakeBrowserProcess();
-  const clean = fakeBrowserServer(cleanChild, { close: () => Promise.resolve() });
+  // A clean shutdown is a graceful close followed by the process exiting on its own (no kill).
+  const clean = fakeBrowserServer(cleanChild, { close: () => { setImmediate(() => { cleanChild.exitCode = 0; cleanChild.emit("exit", 0, null); }); return Promise.resolve(); } });
   assert.deepEqual(await hardCloseBrowser(clean, { closeGraceMs: 50, killGraceMs: 500 }), { closed: true, killed: false });
   assert.deepEqual(cleanChild.killed, [], "a confirmed graceful close is not killed");
 });
@@ -642,3 +644,108 @@ test("AH stop rule with proven shutdown and coverage keeps the measured minutes 
   assert.ok(s.history[0].minutes < s.history[0].worst_case_minutes, "the measured minutes are charged");
   assert.equal(s.campaign_halt, undefined);
 });
+
+// Round 4, item 1: one shutdown per browser. A stop that started close() and a deadline that calls again share one result.
+test("shared shutdown: a stop that started close() and a deadline that calls again share one close, and a forced kill is unproven", async () => {
+  const child = fakeBrowserProcess();
+  let closes = 0;
+  const server = fakeBrowserServer(child, { close: () => { closes++; return new Promise(() => {}); } });
+  const shutdown = createBrowserShutdown(server, { closeGraceMs: 20, killGraceMs: 500 });
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 390 });
+  const fromStop = shutdown.run();
+  let fired = false;
+  const hard = armHardClose({ shutdown, delayMs: 5, onFire: () => { fired = true; } });
+  await waitFor(() => hard.state.result !== null);
+  const fromDeadline = await hard.state.result;
+  assert.equal(await fromStop, fromDeadline, "both callers await the same shutdown");
+  assert.equal(fired, true, "the deadline timer fired");
+  assert.equal(closes, 1, "server.close() is called once");
+  assert.equal(fromDeadline.closed, false, "a forced kill is never a clean shutdown");
+  assert.equal(fromDeadline.killed, true);
+  assert.deepEqual(child.killed, ["SIGKILL"]);
+  // run-call.mjs: the unproven shutdown takes the worst-case charge and campaign_halt, and keeps the stop reason.
+  const fin = settleAhRun(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: fromDeadline.closed, minutes: 1 });
+  assert.equal(fin.halt, HALTED);
+  const s = readCounter(path);
+  assert.equal(s.history[0].stop_rule, STOP_RULE_NAMES[0]);
+  assert.equal(s.history[0].minutes, s.history[0].worst_case_minutes);
+  assert.equal(s.campaign_halt.kind, "HALTED");
+});
+
+test("shared shutdown: a graceful close followed by an exit on its own is the only clean shutdown, and close is called once", async () => {
+  const child = fakeBrowserProcess();
+  let closes = 0;
+  const server = fakeBrowserServer(child, { close: () => { closes++; setImmediate(() => { child.exitCode = 0; child.emit("exit", 0, null); }); return Promise.resolve(); } });
+  const shutdown = createBrowserShutdown(server, { closeGraceMs: 50, killGraceMs: 500 });
+  const a = shutdown.run();
+  const b = shutdown.run();
+  assert.deepEqual(await a, { closed: true, killed: false });
+  assert.equal(await b, await a);
+  assert.equal(closes, 1);
+  assert.deepEqual(child.killed, [], "no kill on a clean exit");
+});
+
+test("shared shutdown: a process that stays alive after a resolved close is force-killed and unproven", async () => {
+  const child = fakeBrowserProcess(); // exits only when killed
+  const server = fakeBrowserServer(child, { close: () => Promise.resolve() });
+  const outcome = await createBrowserShutdown(server, { closeGraceMs: 50, killGraceMs: 500 }).run();
+  assert.deepEqual(outcome, { closed: false, killed: true });
+  assert.deepEqual(child.killed, ["SIGKILL"]);
+});
+
+// Round 4, item 2: a latched monitor failure stops the call before the reservation and before the Connect click.
+test("monitor failure before reservation reserves nothing", async () => {
+  const path = ahLedger();
+  const monitor = { failure: () => new Error("docker logs exited with 1") };
+  let reserved = 0;
+  await assert.rejects(gateBeforeMint({ snapshot: async () => true, monitor, reserve: () => { reserved++; return reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 }); } }), /monitor lost/);
+  assert.equal(reserved, 0);
+  assert.equal(readCounter(path).history.length, 0, "the ledger holds no reservation");
+});
+
+test("monitor failure between reserve and dispatch never clicks Connect, and the reservation settles at worst case", async () => {
+  const path = ahLedger();
+  const monitor = { err: null, failure() { return this.err; } };
+  let minted = 0;
+  let clicked = 0;
+  const r = await gateBeforeMint({
+    snapshot: async () => true,
+    monitor,
+    reserve: () => {
+      const reservation = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+      monitor.err = new Error("docker logs exited with 1"); // the monitor fails after the reservation
+      return reservation;
+    },
+  });
+  await assert.rejects(dispatchGuarded({
+    monitor,
+    mint: async () => { minted++; return "test-token"; },
+    fillToken: async () => {},
+    click: async () => { clicked++; },
+  }), /monitor lost/);
+  assert.equal(minted, 0, "no token is minted");
+  assert.equal(clicked, 0, "Connect is never clicked");
+  // run-call.mjs: the pre-work failure is settled with the reservation held at worst case.
+  settleAhRun(path, r.reservationId, { logComplete: false, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
+  const e = readCounter(path).history[0];
+  assert.equal(e.status, "FAILED-STOP");
+  assert.equal(e.held_for_review, true);
+  assert.equal(e.minutes, e.worst_case_minutes, "the worst case is charged");
+});
+
+// Round 4, item 3: an overrun keeps the provider stop in the same locked write.
+for (const logComplete of [true, false]) {
+  test("AH overrun with a provider stop keeps the stop rule and the overrun in one ledger write (logComplete " + logComplete + ")", () => {
+    const path = ahLedger();
+    const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+    settleAhRun(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete, minutes: 9 });
+    const s = readCounter(path);
+    const e = s.history[0];
+    assert.equal(e.status, "HALTED", "the overrun halts the entry");
+    assert.equal(e.stop_rule, STOP_RULE_NAMES[0], "the provider stop is kept on the same entry");
+    assert.match(e.halt_reason, /exceeds the reserved/);
+    assert.equal(s.campaign_halt.kind, "HALTED");
+    assert.equal(s.campaign_halt.call, e.call);
+  });
+}

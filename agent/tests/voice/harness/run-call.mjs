@@ -26,14 +26,14 @@ import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib
 import { createCallClock } from "./lib/callclock.mjs";
 import { createContainerLogReader } from "./lib/container-log.mjs";
 import { debugRefusal } from "./lib/guard.mjs";
-import { gateBeforeMint } from "./lib/gate.mjs";
+import { gateBeforeMint, dispatchGuarded } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
 import {
   createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail,
   waitForCallLog, CALL_LOG_WAIT_MS, assertReadableLogFile, scanText,
 } from "./lib/stoprules.mjs";
-import { closeBrowserForCoverage, createRemoteAudioSaver, armHardClose, forceTerminateBrowser } from "./lib/teardown.mjs";
+import { createBrowserShutdown, createRemoteAudioSaver, armHardClose } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
@@ -162,6 +162,9 @@ async function main(args) {
   let server = null;
   let browser = null; // connected Browser (contexts and pages)
   let browserServer = null; // BrowserServer from chromium.launchServer(): the kill handle (close, kill, process)
+  // The ONE shutdown of the browser. Stop handler, monitor loss, deadline and normal teardown all call run(), which is
+  // memoised: server.close() is called once, and a forced kill anywhere makes the shutdown unproven.
+  const shutdown = createBrowserShutdown(() => browserServer, { closeGraceMs: 5000, killGraceMs: 5000 });
   let page = null;
   let callsUsed = null;
   let reservation = null; // { calls, reservationId }: the one IN_PROGRESS entry this run owns
@@ -181,10 +184,8 @@ async function main(args) {
     // The hard close does not depend on the graceful close: it is bounded, and it force-terminates the browser process
     // when the graceful close rejects or hangs. Its timer is cleared only after a confirmed shutdown (see finally).
     hard = armHardClose({
-      server: browserServer,
+      shutdown,
       delayMs: wait,
-      closeGraceMs: 5000,
-      killGraceMs: 5000,
       onFire: () => {
         aborted = "deadline";
         log.event("hard_close", { after_s: scenario.max_seconds });
@@ -202,7 +203,7 @@ async function main(args) {
     aborted = `stop-rule:${rule}`;
     log.event("stop_rule", { rule });
     saveRemoteAudio().finally(() => {
-      if (browserServer) browserServer.close().catch(() => {});
+      shutdown.run().catch(() => {});
     });
   };
   // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
@@ -213,7 +214,7 @@ async function main(args) {
     log.event("log_monitor_lost", { reason: "worker container log read failed" });
     if (!aborted) aborted = "worker-log-monitor-lost";
     saveRemoteAudio().finally(() => {
-      if (browserServer) browserServer.close().catch(() => {});
+      shutdown.run().catch(() => {});
     });
   };
   const callLogWatcher = args.offline ? null : createCallLogWatcher();
@@ -440,6 +441,7 @@ async function main(args) {
       }
       callsUsed = await gateBeforeMint({
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId, redactJsonText),
+        monitor: containerReader, // a latched monitor failure stops the call before the reservation
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
           if (campaignId === AH_CAMPAIGN.id) {
@@ -462,22 +464,30 @@ async function main(args) {
       // Live connect. The token is minted in this process and handed straight to the page.
       preWorkReason = "infra"; // connect stage: token, room, join and dispatch
       const room = `${scenario.room_prefix}-${stamp.toLowerCase()}`;
-      let token = await mintParticipantToken({
-        room,
-        identity: scenario.identity,
-        validFor: "15m",
-        agent: "ai-receptionist",
-        env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET },
+      // The monitor is rechecked before the mint, before the token fill and immediately before the Connect click (lib/gate.mjs).
+      await dispatchGuarded({
+        monitor: containerReader,
+        mint: async () => {
+          const token = await mintParticipantToken({
+            room,
+            identity: scenario.identity,
+            validFor: "15m",
+            agent: "ai-receptionist",
+            env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET },
+          });
+          const claims = decodeClaims(token);
+          log.event("token_claims", { room: claims.room, room_join: claims.roomJoin, ttl_seconds: claims.ttl_seconds, has_agent_dispatch: claims.has_agent_dispatch });
+          if (claims.room !== room || !claims.roomJoin || claims.ttl_seconds > 900 || !claims.has_agent_dispatch) {
+            throw new Error("token claims unexpected");
+          }
+          return token;
+        },
+        fillToken: async (token) => {
+          await page.fill("#url", secrets.LIVEKIT_URL);
+          await page.fill("#token", token);
+        },
+        click: () => page.click("#connect"), // caller.js clears its own token field on Connect
       });
-      const claims = decodeClaims(token);
-      log.event("token_claims", { room: claims.room, room_join: claims.roomJoin, ttl_seconds: claims.ttl_seconds, has_agent_dispatch: claims.has_agent_dispatch });
-      if (claims.room !== room || !claims.roomJoin || claims.ttl_seconds > 900 || !claims.has_agent_dispatch) {
-        throw new Error("token claims unexpected");
-      }
-      await page.fill("#url", secrets.LIVEKIT_URL);
-      await page.fill("#token", token);
-      token = null; // caller.js clears its own field on Connect
-      await page.click("#connect");
       await waitFor(() => snap.conn === "connected", 30, "connected");
       await waitFor(() => snap.agentPresent, 60, "agent dispatched");
       await waitFor(() => (snap.mic || "").startsWith("on"), 15, "microphone publishing");
@@ -568,7 +578,7 @@ async function main(args) {
         callLogMsg = `call log wait skipped (stop rule fired: ${stopRule})`;
       } else {
         // The post-hangup wait is part of the reserved interval: it is bounded by the call deadline, never beyond it.
-        callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: Math.max(0, Math.min(CALL_LOG_WAIT_MS, deadline - Date.now())), shouldStop: () => Boolean(stopRule) });
+        callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: Math.max(0, Math.min(CALL_LOG_WAIT_MS, deadline - Date.now())), shouldStop: () => Boolean(stopRule) || Boolean(containerReader && containerReader.failure()) });
         callLogMsg = callLogWritten ? "call log written; safe to stop the worker" : "call log NOT seen; do not stop the worker yet";
       }
       verdict.checks.push({ name: "worker_call_log_written", ok: callLogWritten, detail: callLogMsg });
@@ -607,13 +617,9 @@ async function main(args) {
     // A browser close that rejects or times out is not a clean finish: coverage is then not established (below).
     // Shutdown: the deadline hard close's outcome when it has run, otherwise a graceful close, and a forced termination
     // when that fails. A forced termination is never a confirmed shutdown, so the run is not covered.
-    let browserClosed;
-    if (hard && hard.state.result) {
-      browserClosed = (await hard.state.result).closed;
-    } else {
-      browserClosed = await closeBrowserForCoverage(browserServer, 10000);
-      if (!browserClosed) await forceTerminateBrowser(browserServer, 5000);
-    }
+    // The same shared shutdown: a run that already started it (stop, monitor loss, deadline) awaits that one result.
+    const browserShutdown = await shutdown.run();
+    const browserClosed = browserShutdown.closed;
     // The hard timer is disarmed only after a confirmed shutdown; otherwise it stays armed and forces termination at the cap.
     if (browserClosed && hardTimer) clearTimeout(hardTimer);
     if (deadlineTimer) clearTimeout(deadlineTimer);

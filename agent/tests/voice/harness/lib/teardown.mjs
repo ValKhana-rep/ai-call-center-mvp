@@ -68,8 +68,12 @@ export function createRemoteAudioSaver({
 // Browser teardown works on a BrowserServer (chromium.launchServer()), the only Playwright object with a process handle:
 // server.close() is the graceful close, server.kill() terminates the process and waits for it, and server.process() is the
 // child process. A Browser from chromium.connect() has none of these, so it is never passed here.
-// A graceful close that rejects, or does not settle in time, means the run cannot prove it has finished, so the caller
-// must treat log coverage as NOT established (never DONE). Returns true only for a close that resolved in time.
+//
+// ONE shutdown per browser: createBrowserShutdown returns an object whose run() is memoised. The stop handler, the deadline
+// hard close and the normal teardown all call the same run(), so server.close() is called once, never a second time.
+// A shutdown is clean ONLY when the graceful close resolves AND the process then exits by itself, with no kill. Any forced
+// kill, a close that rejects or hangs, or a process still alive after the close is UNPROVEN (closed: false). The caller then
+// takes the worst-case charge and campaign_halt, and never marks coverage as covered.
 
 // Bounded forced termination. Resolves true only when the browser process has exited within graceMs (awaited, so the
 // caller's verdict is sealed after the exit). A server without a process handle cannot be terminated here: resolves false.
@@ -89,30 +93,6 @@ export async function forceTerminateBrowser(server, graceMs) {
   }
 }
 
-// Shutdown of one browser server, bounded: a graceful close within closeGraceMs, then a forced termination within killGraceMs.
-// `closed` is true ONLY for a graceful close that resolved (a confirmed shutdown). A forced kill is never a confirmed
-// shutdown, so `closed` stays false and the caller must treat coverage as not established.
-export async function hardCloseBrowser(server, { closeGraceMs = 5000, killGraceMs = 5000 } = {}) {
-  if (!server) return { closed: true, killed: false };
-  const closed = await closeBrowserForCoverage(server, closeGraceMs);
-  if (closed) return { closed: true, killed: false };
-  const killed = await forceTerminateBrowser(server, killGraceMs);
-  return { closed: false, killed };
-}
-
-// Arms the deadline hard close. When `delayMs` elapses the hard close runs (onFire first), whatever the state of the
-// graceful close. The timer is the caller's to clear, and it must be cleared only after a confirmed shutdown: state.result
-// holds the hard close's outcome once it has run.
-export function armHardClose({ server, delayMs, closeGraceMs, killGraceMs, onFire = () => {} }) {
-  const state = { fired: false, result: null };
-  const timer = setTimeout(() => {
-    state.fired = true;
-    onFire();
-    state.result = hardCloseBrowser(server, { closeGraceMs, killGraceMs });
-  }, delayMs);
-  return { timer, state };
-}
-
 // Graceful close of the browser server, bounded. Resolves true only when it settled in time.
 export async function closeBrowserForCoverage(server, timeoutMs) {
   if (!server) return true;
@@ -128,4 +108,62 @@ export async function closeBrowserForCoverage(server, timeoutMs) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+// True only when the process is gone without any kill from the harness: it exited on its own within graceMs.
+async function exitedWithoutKill(server, graceMs) {
+  const child = server && typeof server.process === "function" ? server.process() : null;
+  if (!child) return false; // no handle: the exit cannot be proven
+  if (child.exitCode !== null || child.signalCode !== null) return true;
+  let timer;
+  const bound = new Promise((resolve) => { timer = setTimeout(() => resolve(false), graceMs); });
+  const exited = new Promise((resolve) => { child.once("exit", () => resolve(true)); });
+  try {
+    return await Promise.race([exited, bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The one shutdown of a browser. `getServer` returns the BrowserServer (or null before launch). Clean ONLY for a graceful
+// close that resolved followed by an exit by itself; anything else is forced or unproven and returns closed: false.
+async function performShutdown(server, { closeGraceMs, killGraceMs }) {
+  const closed = await closeBrowserForCoverage(server, closeGraceMs);
+  if (closed && await exitedWithoutKill(server, killGraceMs)) return { closed: true, killed: false };
+  // The close rejected or hung, or the process stayed alive after it: force the process down, which is never a clean shutdown.
+  const killed = await forceTerminateBrowser(server, killGraceMs);
+  return { closed: false, killed };
+}
+
+export function createBrowserShutdown(getServer, { closeGraceMs = 5000, killGraceMs = 5000 } = {}) {
+  const read = typeof getServer === "function" ? getServer : () => getServer;
+  let pending = null;
+  return {
+    // Memoised: every caller awaits the same promise, so the close and any kill happen exactly once.
+    run() {
+      const server = read();
+      // Before launch there is nothing to shut down. Not memoised, so the later teardown still shuts the browser down.
+      if (!server) return Promise.resolve({ closed: true, killed: false });
+      if (!pending) pending = performShutdown(server, { closeGraceMs, killGraceMs });
+      return pending;
+    },
+  };
+}
+
+// Shutdown of one browser (kept for callers that need a single result). Same rules as createBrowserShutdown.
+export function hardCloseBrowser(server, opts = {}) {
+  return createBrowserShutdown(server, opts).run();
+}
+
+// Arms the deadline hard close. When `delayMs` elapses the shared shutdown runs (onFire first), whatever the state of a
+// graceful close already in progress. The timer is the caller's to clear, and it must be cleared only after a confirmed
+// shutdown: state.result holds the shutdown's outcome once it has run.
+export function armHardClose({ shutdown, delayMs, onFire = () => {} }) {
+  const state = { fired: false, result: null };
+  const timer = setTimeout(() => {
+    state.fired = true;
+    onFire();
+    state.result = shutdown.run();
+  }, delayMs);
+  return { timer, state };
 }
