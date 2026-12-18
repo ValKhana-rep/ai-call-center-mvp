@@ -6,8 +6,11 @@ a Guest session, a malformed reference and a change after insert are refused. Th
 the guest-scoped value, never the reference.
 
 Isolation: Helpdesk's ``api.new`` commits, so the transaction rollback cannot undo the tickets these
-tests create. Every test therefore uses its own users and its own reference, tracks the tickets it
+tests create. Every test therefore uses its own reference, tracks the tickets it
 creates in ``self.tickets``, and deletes exactly those rows as Administrator in ``tearDown``.
+The two portal users are fixed and created once per class: per-test users trip Frappe's
+per-hour user-creation throttle when CI runs the module twice, and the per-test reference
+already keeps the stored values apart.
 """
 
 from __future__ import annotations
@@ -60,15 +63,24 @@ def _portal_user(stem: str) -> str:
 
 
 class TestTicketRequestRef(FrappeTestCase):
+	alice: str
+	bob: str
+
+	@classmethod
+	def setUpClass(cls) -> None:
+		super().setUpClass()
+		frappe.set_user("Administrator")
+		# Portal customers, not bare Website Users: Helpdesk's after_insert opens a Communication as the session user
+		cls.alice = _portal_user("ref-alice-s3-9b")
+		cls.bob = _portal_user("ref-bob-s3-9b")
+		frappe.db.commit()
+
 	def setUp(self) -> None:
 		super().setUp()
 		frappe.set_user("Administrator")
 		self.tickets: list[str] = []
 		self.ref = _unique_ref()
 		self.other_ref = _unique_ref()
-		# Portal customers, not bare Website Users: Helpdesk's after_insert opens a Communication as the session user
-		self.alice = _portal_user(f"ref-alice-{frappe.generate_hash(length=8)}")
-		self.bob = _portal_user(f"ref-bob-{frappe.generate_hash(length=8)}")
 
 	def tearDown(self) -> None:
 		frappe.set_user("Administrator")
