@@ -1,0 +1,239 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "acc-receptionist/1/room-metadata.schema.json",
+  "title": "Room metadata written by the receptionist supervisor (contract acc-receptionist/1)",
+  "description": "The only call-state source for every client. Serialized as compact JSON (no insignificant whitespace), UTF-8, at most 1024 bytes. See room-metadata.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "epoch",
+    "call_key",
+    "state",
+    "floor",
+    "agent_phase",
+    "hold",
+    "notice",
+    "escalations",
+    "invite_attempt",
+    "recovery_reason",
+    "grace",
+    "staff_present",
+    "end",
+    "clock"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000,
+      "description": "Monotonic; +1 per content change."
+    },
+    "call_key": {
+      "type": "string",
+      "pattern": "^acc-call-[0-9a-hjkmnp-tv-z]{26}$",
+      "description": "Logical call key = room name."
+    },
+    "state": {
+      "enum": [
+        "connecting",
+        "ai_active",
+        "escalation_requested",
+        "initial_hold",
+        "staff_admitting",
+        "transferred",
+        "staff_hold",
+        "ai_recovery",
+        "returned_to_ai",
+        "ended"
+      ]
+    },
+    "floor": {
+      "enum": [
+        "ai",
+        "staff",
+        "none"
+      ]
+    },
+    "agent_phase": {
+      "enum": [
+        "starting",
+        "live",
+        "held",
+        "off"
+      ],
+      "description": "Supervisor-owned model-session phase; separate from lk.agent.state."
+    },
+    "hold": {
+      "enum": [
+        null,
+        "initial",
+        "staff"
+      ]
+    },
+    "notice": {
+      "enum": [
+        null,
+        "no_recipients",
+        "unanswered",
+        "staff_joined",
+        "staff_reconnecting",
+        "staff_left",
+        "returning_to_ai",
+        "hold_soft_warning",
+        "hold_limit",
+        "guest_hangup",
+        "staff_hangup",
+        "guest_lost",
+        "max_duration",
+        "no_show",
+        "ai_unavailable",
+        "recovery_failed",
+        "floor_unverifiable"
+      ]
+    },
+    "escalations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "count",
+        "max"
+      ],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    },
+    "invite_attempt": {
+      "enum": [
+        null,
+        1,
+        2
+      ]
+    },
+    "recovery_reason": {
+      "enum": [
+        null,
+        "unanswered",
+        "staff_left",
+        "hold_limit",
+        "staff_return"
+      ]
+    },
+    "grace": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 2,
+      "items": {
+        "enum": [
+          "guest",
+          "staff"
+        ]
+      }
+    },
+    "staff_present": {
+      "type": "boolean"
+    },
+    "end": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reason",
+            "by"
+          ],
+          "properties": {
+            "reason": {
+              "enum": [
+                "guest_hangup",
+                "staff_hangup",
+                "guest_lost",
+                "max_duration",
+                "no_show",
+                "ai_unavailable",
+                "recovery_failed",
+                "floor_unverifiable"
+              ]
+            },
+            "by": {
+              "enum": [
+                "guest",
+                "staff",
+                "system"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "clock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "call_elapsed_ms",
+        "hold_elapsed_ms",
+        "hold_warn_in_ms",
+        "hold_limit_in_ms",
+        "max_call_in_ms"
+      ],
+      "description": "Durations at the moment of the write, from the worker's monotonic clock. Clients add their own elapsed time since the metadata arrived; wall-clock times are never sent.",
+      "properties": {
+        "call_elapsed_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 3600000
+        },
+        "hold_elapsed_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 3600000
+        },
+        "hold_warn_in_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 3600000
+        },
+        "hold_limit_in_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 3600000
+        },
+        "max_call_in_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 3600000
+        }
+      }
+    }
+  }
+}
