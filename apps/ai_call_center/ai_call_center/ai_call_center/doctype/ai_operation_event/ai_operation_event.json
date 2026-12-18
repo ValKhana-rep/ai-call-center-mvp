@@ -32,7 +32,7 @@
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "Event Type",
-   "options": "ticket.created\nticket.updated\nticket.assigned\nticket.escalated\nticket.resolved\nappointment.booked\nappointment.changed\nappointment.cancelled\ncustomer.updated\ninteraction.completed\ncallback.requested\nfollowup.requested",
+   "options": "ticket.created\nticket.updated\nticket.assigned\nticket.escalated\nticket.resolved\nappointment.booked\nappointment.changed\nappointment.cancelled\ncustomer.updated\ncallback.requested\nfollowup.requested",
    "permlevel": 1,
    "read_only": 1,
    "reqd": 1

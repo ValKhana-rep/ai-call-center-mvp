@@ -41,7 +41,16 @@ line-length = 100
 target-version = "py314"
 src = ["src", "tests"]
 # Vendored upstream test double (Apache-2.0), kept byte-identical below its header.
-extend-exclude = ["tests/fake_llm.py"]
+extend-exclude = [
+  "tests/fake_llm.py",
+  "tests/fake_io.py",
+  "tests/fake_realtime.py",
+  "tests/fake_session.py",
+  "tests/fake_stt.py",
+  "tests/fake_tts.py",
+  "tests/fake_vad.py",
+  "tests/virtual_time.py",
+]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "S", "C4", "SIM", "RUF"]
@@ -53,11 +62,20 @@ select = ["E", "W", "F", "I", "B", "UP", "S", "C4", "SIM", "RUF"]
 strict = true
 python_version = "3.14"
 files = ["src", "tests"]
-exclude = ["^tests/fake_llm\\.py$"]
+exclude = ["^tests/(fake_llm|fake_io|fake_realtime|fake_session|fake_stt|fake_tts|fake_vad|virtual_time)\\.py$"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["tests.fake_llm"]
+module = [
+  "tests.fake_llm",
+  "tests.fake_io",
+  "tests.fake_realtime",
+  "tests.fake_session",
+  "tests.fake_stt",
+  "tests.fake_tts",
+  "tests.fake_vad",
+  "tests.virtual_time",
+]
 follow_imports = "skip"
 
 [tool.pytest.ini_options]

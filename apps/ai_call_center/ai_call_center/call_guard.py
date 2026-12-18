@@ -40,3 +40,26 @@ def guard_call_log_write(doc: Any, method: str | None = None, *args: Any, **kwar
 	raise ProtectedRecordError(
 		"An AI principal writes TP Call Log only through ai_call_center.api.calls.log_call."
 	)
+
+
+CRM_CALL_LOG = "CRM Call Log"  # the CRM Call Log of the AI call (call-logs.md §5, S1-7); one per AI session
+
+
+def guard_crm_call_log_write(doc: Any, method: str | None = None, *args: Any, **kwargs: Any) -> None:
+	"""The same shape as :func:`guard_call_log_write` for the CRM Call Log of an AI call: AI principals write it
+	only inside ``trusted_write()`` (``ai_call_center.api.call_logs``); audited as ``ai_crm_call_log_*``."""
+	if cint(frappe.flags.get("ai_trusted_write")) > 0:
+		return  # ai_call_center.api.call_logs (boundary.trusted_write)
+	user = frappe.session.user or "Guest"
+	if user == "Administrator" or not (AI_CALL_ROLES & set(frappe.get_roles(user))):
+		return  # native staff behaviour is unchanged
+	operation = _OPERATIONS.get(method or "") or ("insert" if doc.is_new() else "update")
+	record_denial(
+		CRM_CALL_LOG,
+		doc.get("name"),
+		result_code="protected_record",
+		reason=f"ai_crm_call_log_{operation}",
+	)
+	raise ProtectedRecordError(
+		"An AI principal writes CRM Call Log only through ai_call_center.api.call_logs."
+	)

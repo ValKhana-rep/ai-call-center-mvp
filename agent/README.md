@@ -25,6 +25,7 @@ on `main` via HANDOFF-01 (PR #37, `895d2b7`)
   `scenarios.yaml` (LiveKit Cloud simulations), `taskfile.yaml`, `AGENTS.md`/`CLAUDE.md`,
   `Dockerfile`/`.dockerignore` (no image build in this chunk), the ai-coustics noise-cancellation
   plugin, expressive mode, keyterm options and the avatar example.
+- `tests/fake_io.py`, `fake_realtime.py`, `fake_session.py`, `fake_stt.py`, `fake_tts.py`, `fake_vad.py` and `virtual_time.py` are vendored from the same tag with the same header and unmodified bodies (S1-4). `tests/room_fakes.py` is three upstream test doubles copied from `test_room_io.py` at that tag (Apache-2.0, same licence file).
 - `tests/fake_llm.py` is vendored unmodified (header added) from
   [livekit/agents](https://github.com/livekit/agents) `tests/fake_llm.py` at tag
   `livekit-agents@1.8.12` (`3e5156882414f4f5919437c1834a4261bdd9ce2a`), Apache-2.0 — licence and
@@ -51,6 +52,8 @@ on `main` via HANDOFF-01 (PR #37, `895d2b7`)
 | `src/receptionist/usage.py` | INF-01: the one secret-free usage line per call (duration, tokens by modality, latency, error classes) |
 | `tests/contract_fake.py` | In-process fake (`httpx2.MockTransport`) of the FND-02 methods that exist on main plus the agent's reading of the server contract that was **not on main when it was written**: ticket, booking, HANDOFF-01 grant, verification, profile and call-log rows (verification and profile have since merged with PR #20), and the session rows as read from SEC-02b, all with `X-AI-Session` binding |
 | `tests/fake_llm.py` | Vendored scripted LLM for text-mode tests |
+| `tests/fake_{io,realtime,session,stt,tts,vad}.py`, `tests/virtual_time.py` | Vendored upstream doubles and the virtual-time loop (S1-4), unmodified bodies |
+| `tests/room_fakes.py` | Upstream `_FakeRoom`, `_FakeWriter` and `_fake_remote` from `test_room_io.py` (S1-4) |
 
 ## Checks (own environment)
 

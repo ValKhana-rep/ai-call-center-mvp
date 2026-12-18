@@ -1,0 +1,43 @@
+/* Desk HD Ticket call panel (S2-2). Loaded on demand by hd_ticket_join.js through frappe.require.
+ * The speaking indicator and the level meter only animate while the call is live, and every motion
+ * is switched off for users who ask for reduced motion. */
+
+.acc-desk-call-panel {
+	display: grid;
+	gap: 0.5rem;
+}
+
+.acc-desk-call-level {
+	height: 0.375rem;
+	border-radius: 999px;
+	background: var(--gray-200, #e5e7eb);
+	overflow: hidden;
+	position: relative;
+}
+
+.acc-desk-call-level::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	width: calc(var(--level, 0) * 100%);
+	background: var(--primary, #2563eb);
+	transition: width 120ms linear;
+}
+
+.acc-desk-call-panel.is-speaking .acc-desk-call-level::after {
+	box-shadow: 0 0 0.5rem var(--primary, #2563eb);
+}
+
+.acc-desk-call-panel.is-hold [data-testid="acc-call-state"] {
+	font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.acc-desk-call-level::after {
+		transition: none;
+	}
+
+	.acc-desk-call-panel.is-speaking .acc-desk-call-level::after {
+		box-shadow: none;
+	}
+}

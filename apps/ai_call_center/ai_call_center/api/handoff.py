@@ -24,7 +24,9 @@ import frappe
 from frappe.utils import now_datetime
 
 from ai_call_center import handoff, journal, sessions, ticket_guard
+from ai_call_center.api.calls import _ticket_in_session
 from ai_call_center.api.kb import rfc3339
+from ai_call_center.api.ticket import _assign_callback, choice
 from ai_call_center.boundary import (
 	Forbidden,
 	InternalError,
@@ -53,14 +55,16 @@ def _bound_session() -> str:
 @ai_method(
 	roles=handoff.STAFF_ROLES,
 	methods=("POST",),
-	fields={"ticket_id": text(1, 140)},
+	fields={"ticket_id": text(1, 140), "call_key": text(1, 140), "n": handoff.escalation_index()},
 )
-def request_grant(ticket_id: str) -> dict[str, Any]:
-	"""Issue a grant for the calling staff user to join the call behind ``ticket_id``'s pending handoff.
+def request_grant(ticket_id: str, call_key: str, n: int) -> dict[str, Any]:
+	"""Issue a grant for the calling staff user to join escalation ``n`` of ``call_key`` on ``ticket_id``.
 
-	A ticket the user cannot natively write, a missing ticket, a ticket without a pending handoff and an
-	ended or expired AI session are one identical 404 ``not_found`` (the audited reason differs, the
-	response never does); a caller who is not an eligible Helpdesk agent is 403 ``forbidden``."""
+	The client names the escalation it is joining (from ``call_panel.join_view``); the server never derives it
+	(desk-methods.md §1, Sol round 9). Under the ticket lock the escalation must be join-eligible, else 409
+	``call_not_live``. A ticket the user cannot natively write, a missing ticket, a ticket without a pending
+	handoff and an ended or expired AI session are one identical 404 ``not_found`` (the audited reason differs,
+	the response never does); a caller who is not an eligible Helpdesk agent is 403 ``forbidden``."""
 	req = current_request()
 	user = frappe.session.user
 	if handoff.staff_refusal(user, fresh=False):
@@ -76,7 +80,11 @@ def request_grant(ticket_id: str) -> dict[str, Any]:
 	if request_type not in handoff.LIVE_TRANSFER_TYPES:
 		raise PolicyRefused(handoff.NOT_LIVE_TRANSFER)  # callback/message/transfer_simulated: no grant, no join
 	grant, handoff_token = handoff.issue(
-		session_id=session_id, ticket=ticket_id, escalation_operation=escalation_operation
+		session_id=session_id,
+		ticket=ticket_id,
+		escalation_operation=escalation_operation,
+		call_key=call_key,
+		escalation=n,
 	)
 	log_action(
 		action=req.method if req else "",
@@ -149,6 +157,8 @@ def list_pending() -> dict[str, Any]:
 			"expires_at": rfc3339(grant.expires_at),
 		}
 		for grant in handoff.pending_grants(session_id)
+		# desk-methods.md §4: only grants whose escalation is still join-eligible (the one predicate)
+		if handoff.join_eligible(grant.ticket, str(grant.call_key or ""), int(grant.escalation or 0))
 	]
 	return {"items": items, "as_of": rfc3339(now_datetime())}
 
@@ -211,7 +221,7 @@ def complete(handoff_token: str, participant_identity: str) -> Outcome:
 
 	def execute(op: Any) -> journal.DomainResult:
 		grant = handoff.find(handoff_token, lock=True)
-		handoff.check(grant, session_id, lock_ticket=True)
+		handoff.check(grant, session_id)
 		assert grant is not None  # check() refuses None
 		if participant_identity != grant.staff_user:
 			raise PolicyRefused(handoff.PARTICIPANT_MISMATCH)
@@ -224,6 +234,15 @@ def complete(handoff_token: str, participant_identity: str) -> Outcome:
 				{"ai_handoff_status": handoff.TRANSFERRED, "ai_last_operation": op.name},
 			)
 		handoff.revoke_for_session(session_id, reason="handoff_completed")
+		# notifications.md §4: an admission dismisses the open toasts of this escalation (rows are left as they are).
+		handoff.publish_status(
+			grant.ticket,
+			handoff.STATUS_ANSWERED,
+			handoff.escalation_recipients(grant.ticket),
+			handoff.escalation_number(session_id),
+			str(grant.call_key or ""),
+			int(grant.escalation or 0),
+		)
 		completed_at = rfc3339(grant.consumed_at)
 		return journal.DomainResult(
 			data={
@@ -249,4 +268,117 @@ def complete(handoff_token: str, participant_identity: str) -> Outcome:
 		events=EVENTS_COMPLETE,
 		# No explicit session_id: the journal takes the bound session from the request and chains its
 		# replay re-check (ended/expired/rotated -> refused, activity touched), as calls.log_call does.
+	)
+
+
+# ===== S1-9: recovery back to the AI receptionist (desk-methods.md §4) ==========================
+RESET_KIND = "handoff.reset"
+RECOVERY_REASONS = ("no_recipients", "unanswered", "staff_left", "hold_limit", "returned_to_ai")
+CALLBACK_RECOVERY_REASONS = ("no_recipients", "unanswered")  # a failed live handoff: the guest is still owed a callback
+
+
+@ai_method(
+	roles=(AI_TRUSTED_RUNTIME,),
+	methods=("POST",),
+	fields={"ticket_id": text(1, 140), "n": handoff.escalation_index(), "reason": choice(RECOVERY_REASONS)},
+	keyed=True,
+	session=sessions.REQUIRED,
+	runtime_only=True,
+)
+def reset_after_recovery(ticket_id: str, n: int, reason: str) -> Outcome:
+	"""The call went back to the AI receptionist, for escalation ``n`` only (desk-methods.md §4, Sol round 4).
+
+	In one transaction, under the session lock then the ticket row lock: (1) the committed operation of this key
+	is the closure record of ``n`` (``reset-<call_key>-<n>``); (2) only the pending grants of ``(call_key, n)``
+	are revoked (reason ``recovery``), a later escalation's grant survives; (3) the ticket fields change only while
+	``acc_handoff_key`` names ``<call_key>:<n>`` and the live key is empty or names it, else the reply is
+	``changed`` false, ``superseded``. A ticket with no pending status is a committed no-op (``changed`` false).
+	Keyed; a ticket outside the session is ``ticket_out_of_scope``."""
+	session_id = _bound_session()
+	if not _ticket_in_session(session_id, ticket_id):
+		raise PolicyRefused("ticket_out_of_scope")
+
+	callback = reason in CALLBACK_RECOVERY_REASONS
+	call_key = handoff.call_key_of(session_id)
+	key = handoff.escalation_key_of(call_key, n)
+
+	def execute(op: Any) -> journal.DomainResult:
+		handoff.lock_session(session_id)  # session lock first, then the grants, then the ticket (issue() order)
+		revoked = handoff.revoke_escalation(call_key, n, reason="recovery", session_id=session_id)
+		handoff.lock_ticket_row(ticket_id)
+		row = frappe.db.get_value(
+			TICKET,
+			ticket_id,
+			[
+				"ai_handoff_status",
+				"ai_handoff_type",
+				"ai_callback",
+				"acc_handoff_key",
+				"acc_call_live_key",
+			],
+			as_dict=True,
+		)
+		previous = str(row.ai_handoff_status or "")
+		if str(row.acc_handoff_key or "") != key or str(row.acc_call_live_key or "") not in ("", key):
+			return journal.DomainResult(
+				data={"ticket_id": ticket_id, "changed": False, "reason": "superseded", "handoff_status": previous},
+				target_doctype=TICKET,
+				target_name=ticket_id,
+				allowed_diff={"grants_revoked": [None, revoked], "reason": [None, reason]},
+			)
+		previous_type = str(row.ai_handoff_type or "")
+		previous_callback = int(row.ai_callback or 0)
+		if callback:
+			target_status, target_type, target_callback = "requested", "callback", 1
+		else:
+			target_status, target_type, target_callback = "", previous_type, previous_callback
+		unchanged = (previous, previous_type, previous_callback) == (target_status, target_type, target_callback)
+		if unchanged and not row.acc_call_live_key:
+			return journal.DomainResult(
+				data={"ticket_id": ticket_id, "changed": False, "handoff_status": previous},
+				target_doctype=TICKET,
+				target_name=ticket_id,
+				allowed_diff={"grants_revoked": [None, revoked], "reason": [None, reason]},
+			)
+		with ticket_guard.ai_ticket_write():
+			frappe.db.set_value(
+				TICKET,
+				ticket_id,
+				{
+					"ai_handoff_status": target_status,
+					"ai_handoff_type": target_type,
+					"ai_callback": target_callback,
+					"ai_last_operation": op.name,
+					"acc_call_live": 0,
+					"acc_call_live_since": None,
+					"acc_call_live_key": "",
+				},
+				update_modified=False,
+			)
+		open_todo = frappe.db.exists(
+			"ToDo", {"reference_type": TICKET, "reference_name": ticket_id, "status": "Open"}
+		)
+		if callback and not open_todo:
+			_assign_callback(ticket_id)  # Council C4: the native Front Desk rule, applied once (one ToDo)
+		epoch = handoff.escalation_number(session_id)
+		handoff.publish_call_state(ticket_id, epoch, call_key, n)  # notifications.md §5: the Desk form ping
+		return journal.DomainResult(
+			data={"ticket_id": ticket_id, "changed": True, "handoff_status": target_status},
+			target_doctype=TICKET,
+			target_name=ticket_id,
+			allowed_diff={
+				"ai_handoff_status": [previous, target_status],
+				"ai_handoff_type": [previous_type, target_type],
+				"ai_callback": [previous_callback, target_callback],
+				"grants_revoked": [None, revoked],
+				"reason": [None, reason],
+			},
+		)
+
+	return journal.run_keyed(
+		kind=RESET_KIND,
+		payload={"ticket_id": ticket_id, "n": n, "reason": reason},
+		execute=execute,
+		target=(TICKET, ticket_id),
+		events=(),
 	)

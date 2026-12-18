@@ -110,6 +110,22 @@ def validate(data: Any) -> None:
     for key in ("yarn_sha512_base64", "wkhtmltopdf_version", "wkhtmltopdf_distro", "tag"):
         _require(isinstance(image.get(key), str) and image[key] != "", f"image.{key} required")
 
+    receptionist = data.get("receptionist")
+    _require(isinstance(receptionist, dict), "pins.json: receptionist required")
+    _require(
+        bool(VERSION_RE.fullmatch(str(receptionist.get("uv_version", "")))),
+        "receptionist.uv_version must be X.Y.Z",
+    )
+    for key in ("uv_sha256_linux_x64", "uv_sha256_linux_arm64"):
+        _require(
+            bool(HEX64_RE.fullmatch(str(receptionist.get(key, "")))),
+            f"receptionist.{key} must be 64 hex",
+        )
+    _require(
+        isinstance(receptionist.get("tag"), str) and receptionist["tag"] != "",
+        "receptionist.tag required",
+    )
+
 
 def check_containerfile(data: dict[str, Any], containerfile: Path) -> None:
     """The `# syntax=` frontend cannot come from a build arg, so pin it here against pins.json."""

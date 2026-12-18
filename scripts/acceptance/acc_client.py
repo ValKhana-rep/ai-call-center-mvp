@@ -15,6 +15,7 @@ envelopes. Tests inject a ``Transport`` so the client is exercised with no netwo
 from __future__ import annotations
 
 import copy
+import http.cookiejar
 import json
 import urllib.error
 import urllib.parse
@@ -151,6 +152,22 @@ urllib_transport: Transport = transport_for_opener(urllib.request.build_opener(_
 urllib_no_proxy_transport: Transport = transport_for_opener(
     urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 )
+
+
+def cookie_session_opener() -> urllib.request.OpenerDirector:
+    """A fresh opener with its own in-memory cookie jar, no proxy and no redirect following.
+
+    For password-session probes (acc_role_probe). The jar lives only in memory and is never saved.
+    """
+    jar = http.cookiejar.CookieJar()
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar), _NoRedirect
+    )
+
+
+def cookie_session_transport() -> Transport:
+    """``transport_for_opener`` over a fresh :func:`cookie_session_opener`."""
+    return transport_for_opener(cookie_session_opener())
 
 
 @dataclass(frozen=True)

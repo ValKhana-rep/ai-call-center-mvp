@@ -20,12 +20,13 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED } from "./lib/counter.mjs";
-import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying, summarizeAhLedger, haltBrief, haltFileReport, haltClearSteps, assignLegacyHaltIds } from "./lib/counter.mjs";
+import { AH_CAMPAIGN, AH_SPEND, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
+import { createCallUsageWatcher, measuredCallUsd, partialCallUsd, summarizeUsageEvidence } from "./lib/usage.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
 import { createCallClock } from "./lib/callclock.mjs";
 import { createContainerLogReader } from "./lib/container-log.mjs";
-import { debugRefusal } from "./lib/guard.mjs";
+import { debugRefusal, liveTokenRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint, dispatchGuarded } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
@@ -35,7 +36,7 @@ import {
 } from "./lib/stoprules.mjs";
 import { createBrowserShutdown, createRemoteAudioSaver, armHardClose, startTeardownNow, SHUTDOWN_GRACE } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
-import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
+import { mintParticipantToken, decodeClaims, deleteRoom } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
 import { describeWav, peakOf16 } from "./lib/wavs.mjs";
@@ -57,10 +58,32 @@ const MASKED = ["#token", "#code", "#delivered-code"];
 
 function parseArgs(argv) {
   // No --counter: the ledger is ACC_VOICE_CALL_COUNTER only (lib/counter.mjs resolveLedgerPath).
-  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null };
+  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null, clearHalt: null, haltId: null, operator: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--offline") out.offline = true;
+    else if (a === "--clear-campaign-halt") out.clearHalt = argv[++i] ?? ""; // operator clear only; runs nothing (see README)
+    // Operator commands (S2-7 Sol r12): each runs alone and charges no call.
+    else if (a === "--resolve-halt-marker") out.operator = { kind: "resolve-marker", note: argv[++i] ?? "" };
+    else if (a === "--show-halts") out.operator = { kind: "show-halts" };
+    else if (a === "--accept-canary") out.operator = { kind: "accept-canary", note: argv[++i] ?? "" };
+    else if (a === "--reserve-shared-cost") {
+      // --reserve-shared-cost <kind> <maxUsd> [<maxTokens> <ratePerMillionUsd>]: the bound is REQUIRED (F2); wren-extra adds tokens x rate.
+      const sharedKind = argv[++i] ?? "";
+      const maxUsd = Number(argv[++i]);
+      const more = argv[i + 1] !== undefined && !String(argv[i + 1]).startsWith("--");
+      const maxTokens = more ? Number(argv[++i]) : null;
+      const ratePerMillionUsd = more ? Number(argv[++i]) : null;
+      out.operator = { kind: "reserve-shared", sharedKind, maxUsd, maxTokens, ratePerMillionUsd };
+    }
+    else if (a === "--settle-shared-cost") {
+      const id = argv[++i] ?? "";
+      const next = argv[i + 1];
+      const usd = next !== undefined && !next.startsWith("--") ? Number(argv[++i]) : null;
+      if (usd === null || !Number.isFinite(usd) || usd < 0) throw new Error("--settle-shared-cost <id> <measuredUsd> needs the measured cost; refusing");
+      out.operator = { kind: "settle-shared", id, usd };
+    }
+    else if (a === "--halt-id") out.haltId = argv[++i] ?? ""; // with --clear-campaign-halt: clear only the halt with this id
     else if (a === "--check-only") out.checkOnly = true;
     else if (a === "--scenario") out.scenario = argv[++i];
     else if (a === "--run-root") out.runRoot = argv[++i];
@@ -70,6 +93,14 @@ function parseArgs(argv) {
     else throw new Error(`unknown argument ${a}`);
   }
   if (out.chrome && !isAbsolute(out.chrome)) throw new Error("--chrome must be an absolute path");
+  if (out.operator !== null) {
+    if (out.scenario || out.offline || out.rerunOf !== null || out.checkOnly || out.clearHalt !== null) throw new Error("operator commands run alone: no scenario, offline, check, re-run or clear");
+    return out;
+  }
+  if (out.clearHalt !== null) {
+    if (out.scenario || out.offline || out.rerunOf !== null || out.checkOnly) throw new Error("--clear-campaign-halt runs alone: no scenario, offline, check or re-run");
+    return out;
+  }
   if (!out.scenario) throw new Error("--scenario is required");
   if (out.rerunOf !== null) {
     if (!RESERVATION_ID_RE.test(out.rerunOf)) throw new Error("--rerun-of must name one reservation id (a UUID)");
@@ -78,9 +109,57 @@ function parseArgs(argv) {
   return out;
 }
 
+// Prints the current halt and the queued ones with their ids, so --clear-campaign-halt --halt-id <id> can name the one reviewed.
+function printHalts(current, pending) {
+  const line = (h) => `id ${h.id ?? "none"} kind ${h.kind ?? "?"}${h.rule ? ` rule ${h.rule}` : ""}`;
+  console.log(current ? `current halt: ${line(haltBrief(current))}` : "current halt: none");
+  for (const h of pending ?? []) console.log(`pending halt: ${line(haltBrief(h))}`);
+}
+
 async function main(args) {
   const refusal = debugRefusal(process.env);
   if (refusal) throw new Error(refusal);
+  if (args.operator !== null) {
+    // Operator commands (S2-7 Sol r12). Each charges no call and runs nothing else.
+    const path = resolveLedgerPath(process.env);
+    const op = args.operator;
+    if (op.kind === "resolve-marker") {
+      const r = resolveHaltMarker(path, op.note);
+      console.log(r.resolved ? "halt marker moved into the ledger as campaign_halt; clear it with --clear-campaign-halt after review" : "no halt marker present; nothing to resolve");
+      if (r.resolved) printHalts(r.halt, r.pending);
+      return 0;
+    }
+    if (op.kind === "show-halts") {
+      // Legacy halts get their ids persisted first (Opus r3 halts 3). A locked ledger (a run in progress) does not stop the read.
+      try { assignLegacyHaltIds(path); } catch (err) { console.log(`legacy halt ids not assigned (${redact(String(err && err.message ? err.message : "unknown"))}); run --show-halts again when the ledger is free`); }
+      // Halt files beside the ledger: the marker and every sidecar (Opus r3 halts 2). Any of them blocks reservation.
+      const files = haltFileReport(path);
+      for (const f of files) console.log(`halt file: ${f.file} ${f.unreadable ? "unreadable" : `reason ${f.reason}${f.rule ? ` rule ${f.rule}` : ""}`}`);
+      if (files.length > 0) console.log(`halt files present: ${files.length}; resolve them first with --resolve-halt-marker "<note>"`);
+      const sum = summarizeAhLedger(path);
+      printHalts(sum.campaign_halt_brief, sum.pending_halt_list);
+      return 0;
+    }
+    if (op.kind === "accept-canary") {
+      acceptCanary(path, op.note);
+      console.log("canary accepted by the owner; reservations may proceed");
+      return 0;
+    }
+    if (op.kind === "reserve-shared") {
+      const r = reserveAhSharedCost(path, { kind: op.sharedKind, maxUsd: Number.isFinite(op.maxUsd) ? op.maxUsd : null, maxTokens: op.maxTokens, ratePerMillionUsd: op.ratePerMillionUsd });
+      console.log(`shared cost reserved: ${r.id} (US$${r.usd}); the work MUST be bounded to US$${r.boundUsd} (a measured cost above it halts the campaign)`);
+      return 0;
+    }
+    const r = settleAhSharedCost(path, op.id, { measuredUsd: op.usd });
+    console.log(`shared cost settled: US$${r.charged}; total US$${r.estCostUsd}`);
+    return 0;
+  }
+  if (args.clearHalt !== null) {
+    // Operator clear of a campaign_halt (Sol r11 finding 1). Sets owner_resolution in the ledger; charges no call; runs nothing.
+    const cleared = clearAhCampaignHalt(resolveLedgerPath(process.env), args.clearHalt, { haltId: args.haltId });
+    console.log(cleared.cleared ? `campaign halt cleared (${cleared.halt.kind}, id ${cleared.halt.id ?? "none"}); the next reservation may proceed${cleared.promoted ? `; ANOTHER unresolved halt (${cleared.promoted.kind}, id ${cleared.promoted.id}) is now current and needs its own clear (--halt-id ${cleared.promoted.id})` : ""}` : "no campaign halt in the ledger; nothing to clear");
+    return 0;
+  }
   const scenario = loadScenario(resolve(HERE, args.scenario), WAV_DIR);
   if (args.checkOnly) { console.log(`scenario ${scenario.id}: ${scenario.steps.length} steps, valid`); return 0; }
   // Campaign of this scenario: the archived Phase 1 ledger, or the acc-ah-protocol ledger (lib/campaigns.mjs).
@@ -121,6 +200,10 @@ async function main(args) {
     throw new Error("live mode needs ACC_VOICE_RUN_ID (1-140 characters: letters, digits, dot, underscore, hyphen)");
   }
 
+  // S1-3: after every input check above and before any folder, clock sample, reservation or token. A live
+  // call token comes only from the worker call-token endpoint (guest_token.py); the lk-CLI mint is offline.
+  const tokenRefusal = liveTokenRefusal(args);
+  if (tokenRefusal) throw new Error(tokenRefusal);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const mode = args.offline ? "offline" : "live";
   const runRoot = runRootInput;
@@ -180,7 +263,7 @@ async function main(args) {
   const armDeadline = (startMs) => {
     deadline = startMs + scenario.max_seconds * 1000;
     const wait = Math.max(0, deadline - Date.now());
-    deadlineTimer = setTimeout(() => { aborted = "deadline"; }, wait);
+    deadlineTimer = setTimeout(() => { aborted = "deadline"; deleteSpendRoom(); }, wait);
     // The hard close does not depend on the graceful close: it is bounded, and it force-terminates the browser process
     // when the graceful close rejects or hangs. Its timer is cleared only after a confirmed shutdown (see finally).
     hard = armHardClose({
@@ -189,6 +272,7 @@ async function main(args) {
       onFire: () => {
         aborted = "deadline";
         log.event("hard_close", { after_s: scenario.max_seconds });
+        deleteSpendRoom();
       },
     });
     hardTimer = hard.timer;
@@ -197,9 +281,16 @@ async function main(args) {
   const saveRemoteAudio = createRemoteAudioSaver({ getPage: () => page, runDir, log });
   // Stop rule: the first quota / rate-limit / model-access line ends the run. No retry, no fallback model.
   let stopRule = null;
+  let haltMarkerFailed = false; // a provider stop the halt marker could not record (exit 4)
   // Any stop observed by the run (a stop rule, or the run aborted): the dispatch gates refuse to go on (lib/gate.mjs).
   const stopObserved = () => Boolean(stopRule || aborted);
   const onStop = (rule) => {
+    // S2-7 Sol r12 finding 4: for an AH live run the marker is written FIRST, before any other side effect (exclusive create,
+    // no lock). The reservation re-checks it inside the lock. A marker that cannot be written makes the run exit 4.
+    if (ledgerPath && campaignId === AH_CAMPAIGN.id) {
+      const persisted = writeHaltMarker(ledgerPath, { reason: "provider-stop", rule, reservation_id: reservation?.reservationId ?? null, room: spendRoom, observed_at: new Date().toISOString() });
+      if (!persisted) haltMarkerFailed = true;
+    }
     if (stopRule) return;
     stopRule = rule;
     aborted = `stop-rule:${rule}`;
@@ -218,9 +309,43 @@ async function main(args) {
     // The shared shutdown starts directly; audio capture is started but not awaited (lib/teardown.mjs startTeardownNow).
     startTeardownNow(shutdown, saveRemoteAudio).catch(() => {});
   };
+  // S2-7 Sol r12 spec 3.3: the harness ends a call whose room-bound records breach the spend cap, and deletes its room so the
+  // agent disconnects even if the worker ignores its room-empty timeout. Only the AH campaign has the spend guard.
+  let spendRoom = null; // the dispatched room, bound before any reservation
+  let spendReason = null; // the harness-side reason that ended the call (spend:<reason>)
+  let spendEnded = false;
+  // Deletes the dispatched room so the agent disconnects even if the worker ignores its room-empty timeout. Used by the spend
+  // stop, the deadline and the hard close alike (Opus r1 polish). Idempotent; AH live runs only (spendRoom is bound then).
+  let roomDeleted = false;
+  function deleteSpendRoom() {
+    if (!spendRoom || roomDeleted || campaignId !== AH_CAMPAIGN.id) return;
+    roomDeleted = true;
+    deleteRoom({ room: spendRoom, env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET }, timeoutMs: 10000 }).catch(() => {});
+  }
+  const endCallSpend = (reason) => {
+    if (spendEnded) return;
+    spendEnded = true;
+    spendReason = reason;
+    if (!aborted) aborted = `spend:${reason}`;
+    log.event("spend_guard", { reason });
+    saveRemoteAudio().finally(() => {
+      shutdown.run().catch(() => {});
+    });
+    deleteSpendRoom();
+  };
+  const spendHalt = (reason) => {
+    if (campaignId === AH_CAMPAIGN.id) endCallSpend(reason);
+  };
   const callLogWatcher = args.offline ? null : createCallLogWatcher();
   const stopLineWatcher = args.offline ? null : createStopWatcher(onStop);
-  const lineWatcher = args.offline ? null : createMultiWatcher(stopLineWatcher, callLogWatcher);
+  // The call's usage telemetry (Sol r11 finding 2): the measured per-call bound is taken from the canary's line.
+  const callUsageWatcher = args.offline ? null : createCallUsageWatcher({ onCeiling: (reason) => spendHalt(reason), onBudgetProblem: (reason) => spendHalt(reason) });
+  const lineWatcher = args.offline ? null : createMultiWatcher(stopLineWatcher, callLogWatcher, callUsageWatcher);
+  // Docker commit records: the call-log line and the usage line are both accepted only after a clean poll (lib/container-log.mjs).
+  const dockerCommitWatcher = args.offline ? null : {
+    matches: (line) => callLogWatcher.matches(line) || callUsageWatcher.matches(line),
+    record(line) { callLogWatcher.record(line); callUsageWatcher.record(line); return null; },
+  };
   // Container mode: docker output is parsed in memory and never copied into the bundle (finding 5). File mode: the
   // operator's ACC_WORKER_LOG is tailed in place and never copied.
   let stopWatch = null;
@@ -230,7 +355,7 @@ async function main(args) {
       // Record model (lib/container-log.mjs): each docker poll yields whole records, one line of one stream (a stream's
       // unterminated tail is its own final record). A stop record acts at once; a commit record counts only after its poll exits 0.
       watcher: stopLineWatcher,
-      commitWatcher: callLogWatcher,
+      commitWatcher: dockerCommitWatcher,
       startIso: new Date().toISOString(),
       pollTimeoutMs: 10000, // every docker poll is bounded from spawn; a timeout fails coverage at once
       onError: () => { containerReadFailed = true; endCallMonitorLost(); },
@@ -445,6 +570,11 @@ async function main(args) {
       if (containerReader && !(await containerReader.initialRead({ timeoutMs: 10000 }))) {
         throw new Error("worker container log: initial read failed before dispatch; no call reserved");
       }
+      // S2-7 Sol r12 finding 3: the room is bound before any reservation; every usage and call-log record must name it.
+      const room = `${scenario.room_prefix}-${stamp.toLowerCase()}`;
+      spendRoom = room;
+      if (callUsageWatcher) callUsageWatcher.bindRoom(room);
+      if (callLogWatcher) callLogWatcher.bindRoom(room);
       callsUsed = await gateBeforeMint({
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId, redactJsonText),
         monitor: stopWatch, // the active monitor (docker reader or file tail): a latched failure stops the call before the reservation
@@ -470,11 +600,12 @@ async function main(args) {
       });
       // Live connect. The token is minted in this process and handed straight to the page.
       preWorkReason = "infra"; // connect stage: token, room, join and dispatch
-      const room = `${scenario.room_prefix}-${stamp.toLowerCase()}`;
       // The monitor is rechecked before the mint, before the token fill and immediately before the Connect click (lib/gate.mjs).
       await dispatchGuarded({
         monitor: stopWatch,
         stopped: stopObserved,
+        // F4: the durable halt state (marker file, ledger campaign_halt) is checked at every post-reservation gate.
+        durableHalt: campaignId === AH_CAMPAIGN.id ? () => durableHaltReason(ledgerPath) : null,
         mint: async () => {
           const token = await mintParticipantToken({
             room,
@@ -496,6 +627,12 @@ async function main(args) {
       });
       await waitFor(() => snap.conn === "connected", 30, "connected");
       await waitFor(() => snap.agentPresent, 60, "agent dispatched");
+      // S2-7 Sol r12 spec 3.3: the worker's budget line for this room must arrive within the deadline, or the call ends.
+      if (campaignId === AH_CAMPAIGN.id && callUsageWatcher) {
+        const budgetDeadline = Date.now() + AH_SPEND.budgetLineSeconds * 1000;
+        while (!callUsageWatcher.evidence.budget && !aborted && Date.now() < budgetDeadline) await sleep(250);
+        if (!callUsageWatcher.evidence.budget && !aborted) endCallSpend("budget-unverified");
+      }
       await waitFor(() => (snap.mic || "").startsWith("on"), 15, "microphone publishing");
       log.event("connected", { agent_present: true });
       preWorkReason = "harness";
@@ -649,20 +786,44 @@ async function main(args) {
   // The reservation is settled by its id: DONE only with log coverage and no stop; a stop is FAILED-STOP; otherwise
   // it is held IN_PROGRESS behind a halt marker. A ledger that cannot be written exits 4 (see operatorExit).
   let ledgerFailure = null;
+  if (haltMarkerFailed) ledgerFailure = { ledgerMessage: "provider stop NOT persisted to the halt marker; do not run again until the ledger is checked", halted: false, haltMarker: null };
   if (reservation) {
     // AH: minutes = time since the reservation, capped at the reserved worst case (never an under-count).
     // The minutes are the real elapsed time, never clamped to the reservation: an overrun is HALTED by the ledger (finding 1).
+    // The room-bound measured usage is charged in the SAME locked write that finalizes the entry (lib/counter.mjs settleAhRun).
+    // S2-7 Sol r12: one locked write per outcome. The charge is the larger of the room-bound measured usage and the minutes, plus
+    // the shared reserve; missing evidence charges the reserved worst case (lib/counter.mjs settleAhRun).
+    const usageEvidence = callUsageWatcher ? callUsageWatcher.evidence : null;
+    const elapsedMin = (Date.now() - reservedAtMs) / 60000;
+    const measuredUsdNow = campaignId === AH_CAMPAIGN.id && usageEvidence ? measuredCallUsd(usageEvidence, elapsedMin) : null;
+    const spendStop = spendReason ?? (usageEvidence && usageEvidence.workerStop ? usageEvidence.workerStop.reason : null);
+    if (spendStop) verdict.spend_stop = redact(String(spendStop)).slice(0, 40);
+    const evidenceSummary = summarizeUsageEvidence(usageEvidence);
+    const partialUsdNow = campaignId === AH_CAMPAIGN.id && usageEvidence ? partialCallUsd(usageEvidence) : null;
     const fin = campaignId === AH_CAMPAIGN.id
-      ? settleAhRun(ledgerPath, reservation.reservationId, { stopRule, logComplete, failure: preWorkFailure, minutes: (Date.now() - reservedAtMs) / 60000 })
+      ? settleAhRun(ledgerPath, reservation.reservationId, { stopRule, logComplete, failure: preWorkFailure, minutes: elapsedMin, measuredUsd: measuredUsdNow, partialUsd: partialUsdNow, spendStop, evidence: evidenceSummary })
       : settleRun(ledgerPath, reservation.reservationId, { stopRule, logComplete });
     verdict.ledger = redact(fin.ledgerMessage); // ledger error text can name the file: path-scrubbed like every other write
-    if (fin.halt === HALTED) verdict.failures.push({ step: "ledger", reason: "campaign HALTED in the ledger; owner review required before any further reservation" });
+    if (fin.halt) verdict.failures.push({ step: "ledger", reason: "campaign HALTED in the ledger; owner review required before any further reservation" });
     if (!fin.recorded) {
       ledgerFailure = fin;
       verdict.failures.push({ step: "ledger", reason: "reservation not finalized; campaign halted for operator review" });
     }
+    if (usageEvidence) log.event("usage_settled", { foreign_usage_records: usageEvidence.foreignCount });
   } else if (stopRule) {
-    verdict.ledger = "no call reserved before the stop; ledger unchanged";
+    // Sol r11 finding 1: a stop before any reservation is persisted as campaign_halt with no call slot charged, so a later
+    // invocation refuses before Connect. Offline runs have no ledger and never observe a stop.
+    if (ledgerPath && campaignId === AH_CAMPAIGN.id) {
+      try {
+        const rec = await recordAhProviderStopRetrying(ledgerPath, { rule: stopRule });
+        verdict.ledger = `no call reserved before the stop; provider stop recorded as campaign_halt id ${rec.haltId} (no call slot charged); ${haltClearSteps(rec.haltId)}`;
+      } catch (err) {
+        verdict.failures.push({ step: "ledger", reason: "provider stop before reservation not recorded in the ledger; no call is refused on the next run" });
+        verdict.ledger = `no call reserved before the stop; provider stop NOT recorded (${redact(String(err && err.message ? err.message : "unknown")).slice(0, 120)})`;
+      }
+    } else {
+      verdict.ledger = "no call reserved before the stop; ledger unchanged";
+    }
   }
   if (stopRule) verdict.stop_rule = stopRule;
 

@@ -42,6 +42,23 @@ FRAPPE_COMPOSE=(
   -f "${REPO_ROOT}/deploy/compose/compose.pins.yaml"
   -f "${REPO_ROOT}/deploy/compose/compose.noproxy-local.yaml"
 )
+# BEGIN hub-https header overlay (identical block in deploy/refresh.sh and deploy/create-site.sh; the tests compare them)
+# The nginx header overlay (deploy/hub-https/RUNBOOK.md, section 3a(b)). When the file exists, every compose call
+# includes it, so a frontend recreate keeps the header mount. The marker file is written by the HTTPS apply step and
+# says the deployment requires the overlay: with the marker present and the file missing, the script refuses at
+# startup, before any change. Only file names are printed.
+HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
+HDR_REQUIRED="$HOME/acc-hub-https/header-overlay.required"
+HDR_OVERLAY_ARGS=()
+if [ -f "$HDR_OVERLAY" ]; then
+  HDR_OVERLAY_ARGS=(-f "$HDR_OVERLAY")
+  printf 'hub-https header overlay present (compose.nginx-header.yaml): included in every compose call\n'
+elif [ -e "$HDR_REQUIRED" ]; then
+  printf 'REFUSED: the Hub HTTPS deployment requires the header overlay (compose.nginx-header.yaml), which is missing. Nothing was changed.\n' >&2
+  exit 1
+fi
+# END hub-https header overlay
+FRAPPE_COMPOSE+=("${HDR_OVERLAY_ARGS[@]}")
 backend() { "${FRAPPE_COMPOSE[@]}" exec -T backend "$@"; }
 
 echo "=== Preflight: common_site_config.json must not pre-answer new-site prompts ==="
@@ -87,10 +104,10 @@ case "${state}" in
 Error: sites/${SITE_NAME} exists but the site is not bootstrapped (missing site_config.json or
 \`bench --site ${SITE_NAME} list-apps\` cannot connect). This script never deletes a site.
 Safe recovery (deploy/README.md §4):
-  1. Inspect: ${FRAPPE_COMPOSE[*]} exec backend ls -la sites/${SITE_NAME}
+  1. Inspect: $(printf "%q " "${FRAPPE_COMPOSE[@]}") exec backend ls -la sites/${SITE_NAME}
      and the db_name in sites/${SITE_NAME}/site_config.json (if present).
   2. If it is a failed first creation with no data to keep, drop it explicitly:
-     ${FRAPPE_COMPOSE[*]} exec backend bench drop-site ${SITE_NAME} --no-backup --force
+     $(printf "%q " "${FRAPPE_COMPOSE[@]}") exec backend bench drop-site ${SITE_NAME} --no-backup --force
      (prompts for the MariaDB root password), or move sites/${SITE_NAME} aside and drop its
      database manually.
   3. Re-run this script.

@@ -1,0 +1,485 @@
+"""The call supervisor (B-prime): a resident job-level driver for one receptionist call.
+
+The job stays in the room for the whole call. The AI model is one ``AgentSession`` that the
+supervisor opens and closes; between sessions the job holds the room, the guest's identity and
+the state machine (:mod:`receptionist.call_state`). Every input (a participant join or leave, a
+capability request, a floor verification, a timer) is processed one at a time under a lock: the
+state machine steps, then the transition's effects run in their listed order.
+
+The supervisor never reads a secret and never logs a value: audit and log lines name events and
+exception classes only. Room metadata is written only by the worker, only when the epoch changes,
+latest value wins, and the epoch never goes down.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Coroutine
+from typing import Any, Protocol
+
+from receptionist import call_contract as cc
+from receptionist.call_state import (
+    CallStateMachine,
+    CallStateSettings,
+    Event,
+    Refused,
+    Transition,
+)
+from receptionist.floor import FloorController, FloorPorts
+
+logger = logging.getLogger(__name__)
+
+# Finalization write retries: the first pause, doubling up to the cap (call-state.md section 4).
+FINALIZE_RETRY_FIRST_MS = 1_000
+FINALIZE_RETRY_MAX_MS = 30_000
+CLOCK_MAX_MS = 3_600_000
+
+
+class AISession(Protocol):
+    async def aclose(self) -> None: ...
+
+
+class SupervisorPorts(Protocol):
+    """Everything the supervisor does to the outside world. The worker's adapter implements it;
+    tests implement it with fakes. Names here are the only room calls the supervisor makes."""
+
+    @property
+    def floor(self) -> FloorPorts: ...
+
+    def now_ms(self) -> int: ...
+
+    def audit(self, name: str) -> None: ...
+
+    async def start_ai_session(self) -> AISession: ...
+
+    async def unpublish_ai_audio(self) -> None: ...
+
+    async def revoke_pending_grants(self) -> None: ...
+
+    async def remove_participant(self, identity: str, revoke_token_ts_ms: int) -> None: ...
+
+    async def delete_room(self) -> None: ...
+
+    async def write_metadata(self, payload: bytes) -> None: ...
+
+    async def effect(self, name: str) -> None: ...
+
+    async def sleep_ms(self, ms: int) -> None: ...
+
+
+def disconnect_reason(livekit_name: str) -> str:
+    """The state machine's reason for a LiveKit disconnect reason name."""
+    return cc.DISCONNECT_REASONS.get(livekit_name, cc.REASON_REMOVED)
+
+
+class CallSupervisor:
+    def __init__(
+        self,
+        ports: SupervisorPorts,
+        *,
+        call_key: str,
+        guest_identity: str,
+        settings: CallStateSettings | None = None,
+    ) -> None:
+        self._ports = ports
+        self._call_key = call_key
+        self._guest_identity = guest_identity
+        # The staff identity handoff.validate returned, with the escalation number it is for.
+        self._admitted: tuple[int, str] | None = None
+        self._hold_since: int | None = None
+        self._machine = CallStateMachine(settings)
+        self._floor = FloorController(ports.floor, self._identity_for)
+        self._lock = asyncio.Lock()
+        self._ai: AISession | None = None
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._timer: asyncio.TimerHandle | None = None
+        # The escalation count at which the worker refused admissions (recovery or return to AI).
+        self._admissions_closed_at: int | None = None
+        self._meta_latest: tuple[int, bytes] | None = None
+        self._meta_written = 0
+        self._meta_task: asyncio.Task[None] | None = None
+        self._finalizer: asyncio.Task[None] | None = None
+        self._keepalive: asyncio.Task[None] | None = None
+        self._done = asyncio.Event()
+
+    # -- read-only views -----------------------------------------------------------------------
+
+    @property
+    def machine(self) -> CallStateMachine:
+        return self._machine
+
+    @property
+    def done(self) -> asyncio.Event:
+        """Set when the call has ended (the end flush has run). The entrypoint awaits it."""
+        return self._done
+
+    @property
+    def guest_identity(self) -> str:
+        return self._guest_identity
+
+    def admitting(self) -> bool:
+        """Whether a human may still be admitted. False once recovery or an end has begun; the
+        handoff runtime ANDs this into its own admission check."""
+        if self._machine.ended:
+            return False
+        # Closed for one escalation only: a recovery closes admissions at the current count, and
+        # the next escalation (which raises the count) reopens them (V09).
+        return self._admissions_closed_at != self._machine.ctx.escalations
+
+    def escalation_allowed(self) -> bool:
+        ctx = self._machine.ctx
+        return (
+            not self._machine.ended
+            and ctx.state == cc.STATE_AI_ACTIVE
+            and ctx.escalations < self._machine.settings.max_escalations
+        )
+
+    def _admitted_identity(self) -> str | None:
+        """The staff identity the handoff returned for the current escalation, or None."""
+        if self._admitted is None or self._admitted[0] != self._machine.ctx.escalations:
+            return None
+        return self._admitted[1]
+
+    def _identity_for(self, role: str) -> str | None:
+        if role == cc.ROLE_GUEST:
+            return self._guest_identity
+        if role == cc.ROLE_STAFF:
+            return self._machine.ctx.staff.identity
+        return None
+
+    # -- inputs --------------------------------------------------------------------------------
+
+    def _event(self, name: str, **fields: Any) -> Event:
+        return Event(name=name, at_ms=self._ports.now_ms(), **fields)
+
+    async def submit(self, event: Event | None = None) -> Transition | Refused | None:
+        """Process one input (``None`` only advances the clock to now). Safe to call from any
+        task; the lock keeps one transition at a time."""
+        async with self._lock:
+            now = event.at_ms if event is not None else self._ports.now_ms()
+            await self._advance_timers(now)
+            result: Transition | Refused | None = None
+            if event is not None:
+                result = await self._dispatch(event)
+            self._rearm()
+            return result
+
+    def _spawn(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task = asyncio.ensure_future(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    # -- timers --------------------------------------------------------------------------------
+
+    def _rearm(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        nxt = self._machine.next_deadline()
+        if nxt is None:
+            return
+        at, _name = nxt
+        loop = asyncio.get_running_loop()
+        delay = max(0, at - self._ports.now_ms()) / 1000
+        self._timer = loop.call_at(loop.time() + delay, self._on_timer_handle)
+
+    def _on_timer_handle(self) -> None:
+        self._timer = None
+        self._spawn(self.submit(None))
+
+    async def _advance_timers(self, now: int) -> None:
+        while True:
+            nxt = self._machine.next_deadline()
+            if nxt is None or nxt[0] > now:
+                return
+            at, name = nxt
+            # A silence-check timer carries the stamp of the check it belongs to (row G11).
+            check = self._machine.ctx.verify_seq if name == cc.TIMER_FLOOR_VERIFY else None
+            await self._dispatch(Event(f"{cc.TIMER_EVENT_PREFIX}{name}", at_ms=at, check=check))
+
+    # -- transitions ---------------------------------------------------------------------------
+
+    async def _dispatch(self, event: Event) -> Transition | Refused:
+        result = self._machine.step(event)
+        if isinstance(result, Refused):
+            self._ports.audit("event.refused")
+            return result
+        for name in result.audit:
+            self._ports.audit(name)
+        self._track_hold()
+        effects = result.effects
+        if cc.EFFECT_AWAIT_FINALIZATION in effects:
+            # The finalization task runs the Frappe writes listed before the barrier and the
+            # effects after it (the end session last), outside this serial queue, retrying each
+            # until it is confirmed or the finalize window closes (call-state.md section 4). Nothing
+            # after the barrier runs here.
+            cut = effects.index(cc.EFFECT_AWAIT_FINALIZATION)
+            for effect in effects[:cut]:
+                if not effect.startswith("frappe."):
+                    await self._run_guarded(effect)
+            deferred = tuple(effect for effect in effects[:cut] if effect.startswith("frappe."))
+            self._start_finalization(deferred + effects[cut + 1 :])
+        else:
+            for effect in effects:
+                await self._run_guarded(effect)
+        if result.epoch_changed:
+            self._publish(result)
+        return result
+
+    async def _run_guarded(self, effect: str) -> None:
+        try:
+            await self._run_effect(effect)
+        except Exception as exc:  # one failed effect never stops the rest of the call
+            logger.warning("call effect failed (%s)", type(exc).__name__)
+            self._ports.audit("effect.failed")
+
+    def _track_hold(self) -> None:
+        """Note when the current hold began, for the clock in the room metadata."""
+        if self._machine.ctx.hold is None:
+            self._hold_since = None
+        elif self._hold_since is None:
+            self._hold_since = self._machine.ctx.now
+
+    async def _run_effect(self, effect: str) -> None:
+        head, _, arg = effect.partition(":")
+        if head == "ai.session_close":
+            await self._close_ai_session()
+        elif head == "ai.session_start":
+            self._spawn(self._start_recovery_session())
+        elif head == "floor.verify_silent":
+            self._spawn(self._verify_floor(arg, self._machine.ctx.verify_seq))
+        elif head == "lk.revoke_publish":
+            await self._floor.revoke(arg)
+        elif head == "lk.grant_publish":
+            # Only the microphone, only server-side, only into the staff floor (T40, T56, T70).
+            await self._floor.restore(arg.partition(":")[0])
+        elif head == "lk.remove_participant":
+            identity = self._identity_for(arg)
+            if identity is not None:
+                await self._ports.remove_participant(identity, self._ports.now_ms())
+        elif head == "lk.remove_participants" and arg == "non_agent":
+            # The flush removes the guest and any staff participant; the room stays (E01, E06).
+            for role in (cc.ROLE_GUEST, cc.ROLE_STAFF):
+                identity = self._identity_for(role)
+                if identity is not None:
+                    await self._ports.remove_participant(identity, self._ports.now_ms())
+        elif head == "lk.delete_room":
+            await self._ports.delete_room()
+        elif effect == cc.EFFECT_ABANDON_FINALIZATION:
+            if self._finalizer is not None:
+                self._finalizer.cancel()
+        elif head == "worker.refuse_admissions":
+            self._admissions_closed_at = self._machine.ctx.escalations
+        elif head == "job.shutdown":
+            if self._keepalive is not None:
+                self._keepalive.cancel()
+            self._done.set()
+        else:
+            await self._ports.effect(effect)
+
+    async def _verify_floor(self, role: str, check: int) -> None:
+        ok = await self._floor.verify_silent(role, self._machine.settings.floor_verify_ms)
+        if ok:
+            self._spawn(self.submit(self._event(cc.EVENT_FLOOR_VERIFIED, party=role, check=check)))
+        # On timeout nothing is sent: the floor_verify timer ends the call (fail closed).
+
+    def _start_finalization(self, rest: tuple[str, ...]) -> None:
+        deadline = self._ports.now_ms() + self._machine.settings.finalize_window_ms
+        self._finalizer = self._spawn(self._finalize(rest, deadline))
+
+    async def _finalize(self, rest: tuple[str, ...], deadline: int) -> None:
+        """Run the final writes and the end session in order, each retried until it is confirmed
+        or the finalize window closes, then report finalization.done. A write that is not
+        confirmed is logged and audited by name only."""
+        for effect in rest:
+            if not await self._write_until_confirmed(effect, deadline):
+                logger.warning("final call write not confirmed (%s)", effect.partition(":")[0])
+                self._ports.audit("finalization.write_lost")
+        await self.submit(self._event(cc.EVENT_FINALIZATION_DONE))
+
+    async def _write_until_confirmed(self, effect: str, deadline: int) -> bool:
+        """Try the effect; while the window is open, try again after a growing pause. Every
+        attempt is the same effect, so it carries the same idempotency key. At least one attempt
+        is always made."""
+        delay = FINALIZE_RETRY_FIRST_MS
+        while True:
+            try:
+                await self._ports.effect(effect)
+                return True
+            except Exception as exc:
+                logger.warning("final call write failed (%s)", type(exc).__name__)
+                self._ports.audit("finalization.retry")
+            if self._ports.now_ms() + delay >= deadline:
+                return False
+            await self._ports.sleep_ms(delay)
+            delay = min(delay * 2, FINALIZE_RETRY_MAX_MS)
+
+    def start_keepalive(self) -> None:
+        """Start the session-bound keep-alive. The worker calls it once the AI Session starts."""
+        if self._keepalive is None:
+            self._keepalive = self._spawn(self._keepalive_loop())
+
+    async def _keepalive_loop(self) -> None:
+        while not self._done.is_set():
+            await asyncio.sleep(cc.SESSION_KEEPALIVE_MS / 1000)
+            if self._done.is_set():
+                return
+            try:
+                await self._ports.effect(cc.EFFECT_SESSION_KEEPALIVE)
+            except Exception as exc:
+                logger.warning("session keep-alive failed (%s)", type(exc).__name__)
+                self._ports.audit("keepalive.failed")
+
+    async def _close_ai_session(self) -> None:
+        session, self._ai = self._ai, None
+        if session is not None:
+            try:
+                await session.aclose()
+            except Exception as exc:
+                logger.warning("ai session close failed (%s)", type(exc).__name__)
+                self._ports.audit("ai.close_failed")
+        # RoomIO.aclose does not unpublish the agent's audio track: do it here, then the floor
+        # check reads the room (no local audio publication may remain).
+        await self._ports.unpublish_ai_audio()
+
+    def attach_ai_session(self, session: AISession) -> None:
+        """Adopt the first session (started by the entrypoint) so it is closed on transfer."""
+        self._ai = session
+
+    async def _start_recovery_session(self) -> None:
+        # Pending grants die before any session can speak again (invariant 5).
+        try:
+            await self._ports.revoke_pending_grants()
+            self._ai = await self._ports.start_ai_session()
+        except Exception as exc:
+            logger.warning("recovery session did not start (%s)", type(exc).__name__)
+            self._ports.audit("recovery.start_failed")
+            await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))
+            return
+        await self.submit(self._event(cc.EVENT_RECOVERY_READY))
+
+    # -- participants --------------------------------------------------------------------------
+
+    async def guest_joined(self, identity: str, sid: str) -> None:
+        if identity != self._guest_identity:
+            await self.unknown_participant(identity)
+            return
+        name = (
+            cc.EVENT_CALL_CONNECTED
+            if self._machine.state == cc.STATE_CONNECTING
+            else cc.EVENT_GUEST_RECONNECTED
+        )
+        await self.submit(self._event(name, sid=sid))
+
+    async def guest_left(self, sid: str, livekit_reason: str) -> None:
+        await self.submit(
+            self._event(
+                cc.EVENT_GUEST_DISCONNECTED, sid=sid, reason=disconnect_reason(livekit_reason)
+            )
+        )
+
+    async def staff_token_request(self, identity: str) -> Transition | Refused | None:
+        """A staff member asked for a room token and handoff.validate returned ``identity`` (A01).
+        Only a request the state machine takes as A01 records the identity, for the current
+        escalation; a later join is admitted against that record (see :meth:`staff_joined`)."""
+        result = await self.submit(self._event(cc.EVENT_STAFF_TOKEN_REQUEST, identity=identity))
+        if isinstance(result, Transition) and result.row_id == "A01":
+            self._admitted = (self._machine.ctx.escalations, identity)
+        return result
+
+    async def staff_joined(self, identity: str, sid: str) -> None:
+        admitted = self._admitted_identity()
+        if not self.admitting() or admitted is None or identity != admitted:
+            # A late or unadmitted join: the supervisor refuses it (fail closed).
+            self._ports.audit("participant.refused")
+            await self.unknown_participant(identity)
+            return
+        # The first join of the admitted identity claims the escalation (T22, T32); after a claim
+        # the same identity is a reconnect of a transferred or held call (T56, T77).
+        claiming = self._machine.state in (cc.STATE_ESCALATION_REQUESTED, cc.STATE_INITIAL_HOLD)
+        name = cc.EVENT_STAFF_CLAIMED if claiming else cc.EVENT_STAFF_RECONNECTED
+        await self.submit(self._event(name, sid=sid, identity=identity))
+
+    async def staff_left(self, identity: str, sid: str, livekit_reason: str) -> None:
+        if identity != self._machine.ctx.staff.identity:
+            return
+        await self.submit(
+            self._event(
+                cc.EVENT_STAFF_DISCONNECTED, sid=sid, reason=disconnect_reason(livekit_reason)
+            )
+        )
+
+    async def unknown_participant(self, identity: str) -> None:
+        self._ports.audit("participant.removed")
+        await self._ports.remove_participant(identity, self._ports.now_ms())
+
+    async def capability(
+        self, name: str, epoch: int, claims: str = "current"
+    ) -> Transition | Refused | None:
+        """A staff capability (cap.*). Only the verifier calls this; RPC and data packets never
+        reach it. The claims are the verifier's result: current, stale or expired."""
+        return await self.submit(self._event(name, epoch=epoch, claims=claims))
+
+    # -- metadata ------------------------------------------------------------------------------
+
+    def _clock(self) -> dict[str, int | None]:
+        """Durations at this write, from the call's own clock (room-metadata.md). Clients add
+        their own elapsed time since the write arrived."""
+        ctx = self._machine.ctx
+        now = ctx.now
+        timers = ctx.timers
+
+        def ahead(name: str) -> int | None:
+            return None if name not in timers else timers[name] - now
+
+        def bounded(value: int | None) -> int | None:
+            return None if value is None else min(max(value, 0), CLOCK_MAX_MS)
+
+        limit = cc.TIMER_STAFF_HOLD_HARD
+        if limit not in timers:
+            limit = cc.TIMER_INITIAL_HOLD_MAX
+        return {
+            "call_elapsed_ms": bounded(
+                None if ctx.state == cc.STATE_CONNECTING else now - ctx.connected_at
+            ),
+            "hold_elapsed_ms": bounded(
+                None if self._hold_since is None else now - self._hold_since
+            ),
+            "hold_warn_in_ms": bounded(ahead(cc.TIMER_STAFF_HOLD_SOFT)),
+            "hold_limit_in_ms": bounded(ahead(limit)),
+            "max_call_in_ms": bounded(ahead(cc.TIMER_MAX_CALL)),
+        }
+
+    def _publish(self, result: Transition) -> None:
+        meta: dict[str, Any] = dict(result.metadata)
+        meta[cc.META_ESCALATIONS] = {
+            "count": meta[cc.META_ESCALATIONS],
+            "max": self._machine.settings.max_escalations,
+        }
+        doc: dict[str, Any] = {
+            cc.META_V: cc.METADATA_VERSION,
+            cc.META_EPOCH: result.epoch,
+            cc.META_CALL_KEY: self._call_key,
+            **meta,
+            cc.META_CLOCK: self._clock(),
+        }
+        payload = json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        latest = self._meta_latest
+        if latest is None or result.epoch > latest[0]:
+            self._meta_latest = (result.epoch, payload)
+        if self._meta_task is None or self._meta_task.done():
+            self._meta_task = self._spawn(self._write_metadata())
+
+    async def _write_metadata(self) -> None:
+        while self._meta_latest is not None and self._meta_latest[0] > self._meta_written:
+            epoch, payload = self._meta_latest
+            try:
+                await self._ports.write_metadata(payload)
+            except Exception as exc:
+                logger.warning("room metadata not written (%s)", type(exc).__name__)
+                self._ports.audit("metadata.write_failed")
+                return
+            self._meta_written = epoch

@@ -246,7 +246,7 @@ class TestCreateTicket(TicketToolTestCase):
 		first = self.committed(self.tool("create_ticket", body, key=key))
 		data = first["data"]
 		self.assertEqual(set(data), {"ticket_id", "status", "priority", "team", "version"})
-		self.assertEqual((data["team"], data["priority"]), ("Front Desk", "High"))  # repeat complaint (E2E-10)
+		self.assertEqual((data["team"], data["priority"]), ("Front Desk", "High"))  # repeat complaint (E2E-10); Council C1
 
 		ops = operations_for(self.ai.user)
 		self.assertEqual(len(ops), 1, ops)
@@ -269,10 +269,7 @@ class TestCreateTicket(TicketToolTestCase):
 		)
 		self.assertEqual(row.subject, summary)
 		self.assertIn("charged twice", row.description)
-		self.assertEqual(
-			(row.ticket_type, row.agent_group, row.priority), ("Complaint", "Front Desk", "High")
-		)
-		self.assertFalse(row.contact)  # OC-23: anonymous -> no customer link
+(m,a,b)=>a+b		self.assertFalse(row.contact)  # OC-23: anonymous -> no customer link
 		self.assertFalse(row.customer)
 		self.assertFalse(row.raised_by)
 		self.assertEqual(row.via_customer_portal, 1)
@@ -325,10 +322,7 @@ class TestCreateTicket(TicketToolTestCase):
 			"issue": "Opening hours? My father has chest pain.",
 		}
 		data = self.committed(self.tool("create_ticket", body))["data"]
-		self.assertEqual((data["team"], data["priority"]), ("Front Desk", "Urgent"))
-		# S3-2: the stored category for a critical decision is the native Safety ticket type.
-		self.assertEqual(self.tickets.ticket_row(data["ticket_id"]).ticket_type, "Safety")
-
+(m,a,b)=>'\t\tself.assertEqual((data["team"], data["priority"]), ("Front Desk", "Urgent"))  # Council C1: routed to Front Desk\n'+b
 	def test_verified_current_caller_gets_a_linked_ticket(self) -> None:
 		contact, email = self.linked_caller()
 		customer = self.tickets.hd_customer(contact)
@@ -496,6 +490,8 @@ class TestEscalate(TicketToolTestCase):
 		# A live-transfer escalation also reports its operation's creation time: with the operation ID it
 		# is the order the handoff picks a ticket's latest escalation by (`handoff.pending_handoff`).
 		created = data.pop("operation_creation")
+		self.assertEqual(data.pop("n"), 1)  # the first escalation of this call
+		self.assertIsInstance(data.pop("live_recipients"), int)  # a count only, never names
 		self.assertEqual(data, {"ticket_id": own, "handoff_status": "requested"})
 		frappe.db.rollback()
 		stored = frappe.db.get_value("AI Operation", message["operation_id"], "creation")

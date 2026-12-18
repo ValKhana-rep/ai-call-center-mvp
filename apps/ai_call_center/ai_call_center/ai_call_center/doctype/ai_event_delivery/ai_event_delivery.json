@@ -42,7 +42,7 @@
    "fieldname": "event_type",
    "fieldtype": "Select",
    "label": "Event Type",
-   "options": "ticket.created\nticket.updated\nticket.assigned\nticket.escalated\nticket.resolved\nappointment.booked\nappointment.changed\nappointment.cancelled\ncustomer.updated\ninteraction.completed\ncallback.requested\nfollowup.requested",
+   "options": "ticket.created\nticket.updated\nticket.assigned\nticket.escalated\nticket.resolved\nappointment.booked\nappointment.changed\nappointment.cancelled\ncustomer.updated\ncallback.requested\nfollowup.requested",
    "reqd": 1,
    "in_list_view": 1,
    "in_standard_filter": 1,
