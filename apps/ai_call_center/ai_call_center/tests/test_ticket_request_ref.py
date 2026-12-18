@@ -10,10 +10,14 @@ tests create. Every test therefore uses its own reference, tracks the tickets it
 creates in ``self.tickets``, and deletes exactly those rows as Administrator in ``tearDown``.
 The two portal users are fixed and created once per class: per-test users trip Frappe's
 per-hour user-creation throttle when CI runs the module twice, and the per-test reference
-already keeps the stored values apart.
+already keeps the stored values apart. ``tearDownClass`` deletes the audit rows that
+the users' role changes write (``staff_session_revocation``, since a DB-clock mark in
+``setUpClass``), so CI's end-of-shard residue check passes.
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
@@ -65,15 +69,30 @@ def _portal_user(stem: str) -> str:
 class TestTicketRequestRef(FrappeTestCase):
 	alice: str
 	bob: str
+	_log_mark: Any
 
 	@classmethod
 	def setUpClass(cls) -> None:
 		super().setUpClass()
 		frappe.set_user("Administrator")
+		# DB-clock mark taken before the users exist (their role changes write audit rows after it)
+		cls._log_mark = frappe.db.sql("SELECT NOW(6)")[0][0]
 		# Portal customers, not bare Website Users: Helpdesk's after_insert opens a Communication as the session user
 		cls.alice = _portal_user("ref-alice-s3-9b")
 		cls.bob = _portal_user("ref-bob-s3-9b")
 		frappe.db.commit()
+
+	@classmethod
+	def tearDownClass(cls) -> None:
+		frappe.set_user("Administrator")
+		# Flush a scheduled staff-session revocation first (its after_commit writes the row)
+		frappe.db.commit()
+		frappe.db.sql(
+			"DELETE FROM `tabAI Action Log` WHERE action = %s AND creation >= %s",
+			("staff_session_revocation", cls._log_mark),
+		)
+		frappe.db.commit()
+		super().tearDownClass()
 
 	def setUp(self) -> None:
 		super().setUp()
