@@ -24,6 +24,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: test(ci): harness Node suite in the agent job and a scheduler-hook registry (S3-13)
+
+- **Agent job runs the harness suite.** `agent/tests/test_harness_node_suite.py` runs `npm ci --ignore-scripts` and `npm test` in `agent/tests/voice/harness` from the agent pytest run (existing `scripts/ci_agent_checks.py` entry point; no workflow change). It fails, never skips, when node or npm is missing. Root-checks keeps its own run.
+- **Test-list guard.** `test/suite-list.test.mjs` fails when a `test/*.test.mjs` file is missing from the explicit `npm test` list, so a new harness test file cannot be left out of CI.
+- **Scheduler registry.** `scripts/acceptance/acc_scheduler_registry.py` lists every `scheduler_events` hook with its frequency and interval. `tests/test_scheduler_registry.py` fails when `hooks.py` and the registry differ in either direction, when a frequency or interval is wrong, or when a handler path does not resolve to a module-level function.
+- **Not in this change.** The offline fake-LiveKit AH-01..08 run arrives with S2-8 as a browser-free `test/*.test.mjs` file. The guard above forces it into `npm test`, so it then runs in the agent and root-checks jobs. The Chromium-based `npm run offline` is not wired into CI (no browser in the agent job).
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.
