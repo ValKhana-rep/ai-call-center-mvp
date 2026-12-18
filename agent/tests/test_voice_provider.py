@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from livekit.plugins.google.utils import create_tools_config
 
 from receptionist.agent import INSTRUCTIONS, Receptionist
 from receptionist.config import (
+    CONTEXT_TRIGGER_TOKENS,
     GEMINI_LIVE_EXTENDED_THINKING_MODEL,
     ApiCredential,
     VoiceInfo,
@@ -463,3 +465,56 @@ async def test_nothing_secret_reaches_the_gemini_model_its_tool_surface_the_logs
             assert secret not in text
     assert "Voice: gemini-live gemini-3.8-live." in log.summary
     assert count(site, LOG) == 1 and count(site, END) == 1
+
+
+# --- S1-4b: model per session, sliding-window compression, the 3.8 thinking guard ---------------
+
+
+def test_the_model_is_passed_explicitly_and_a_fresh_one_is_made_for_each_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    RecordingRealtimeModel.calls = []
+    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    stack = gemini_stack()
+    second = stack.new_model()
+    third = stack.new_model()
+    assert second is not third and second is not stack.model
+    assert [call["model"] for call in RecordingRealtimeModel.calls] == ["gemini-3.8-live"] * 3
+
+
+def test_context_compression_is_a_sliding_window_with_the_bounded_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    RecordingRealtimeModel.calls = []
+    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    gemini_stack()
+    (kwargs,) = RecordingRealtimeModel.calls
+    compression = kwargs["context_window_compression"]
+    assert isinstance(compression, genai_types.ContextWindowCompressionConfig)
+    assert isinstance(compression.sliding_window, genai_types.SlidingWindow)
+    assert compression.trigger_tokens == CONTEXT_TRIGGER_TOKENS == 10_000
+    assert 1_000 <= CONTEXT_TRIGGER_TOKENS <= 100_000
+
+
+def test_no_thinking_level_is_sent_for_gemini_3_8_even_if_one_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    RecordingRealtimeModel.calls = []
+    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    settings = load_settings(GEMINI_ENV)
+    assert settings.voice.model == "gemini-3.8-live"
+    build_voice(replace(settings, voice=replace(settings.voice, thinking_level="high")))
+    (kwargs,) = RecordingRealtimeModel.calls
+    assert kwargs["thinking_config"] is NOT_GIVEN  # the plugin would raise ValueError otherwise
+
+
+def test_a_thinking_level_still_reaches_the_extended_thinking_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    RecordingRealtimeModel.calls = []
+    monkeypatch.setattr(google.realtime, "RealtimeModel", RecordingRealtimeModel)
+    settings = load_settings({**GEMINI_ENV, "AGENT_VOICE_TOOL_BEHAVIOR": "non-blocking"})
+    voice = replace(settings.voice, model=GEMINI_LIVE_EXTENDED_THINKING_MODEL, thinking_level="low")
+    build_voice(replace(settings, voice=voice))
+    (kwargs,) = RecordingRealtimeModel.calls
+    assert kwargs["thinking_config"].thinking_level == genai_types.ThinkingLevel.LOW

@@ -353,3 +353,64 @@ Both scripts compare first and write only what differs, so a re-run changes noth
 - An existing `webserver_host` or `webserver_port` with another value is replaced by `backend` and `8000`.
 
 Tests: `tests/test_deploy_realtime.py` (the helper, the postcheck realtime checks with a stub `frappe`, and static checks of `create-site.sh`, the README and the env template) and the realtime cases in `tests/test_deploy_refresh.py` (behavioural, stubbed docker and compose). No Docker, site or Frappe test is involved.
+
+## 12. Voice worker container (receptionist, S1-2)
+
+The AI receptionist's LiveKit worker (`agent/`) runs as a rootless container on the Hub instead of a workstation. Code and configuration only: nothing here is deployed by this change.
+
+- **Build:** `bash deploy/build-receptionist.sh` builds the image from [`compose/Containerfile.receptionist`](compose/Containerfile.receptionist) (context allowlist: `compose/Containerfile.receptionist.dockerignore`). Its pins (`receptionist.*`, and the shared `image.python_base`) are read through `lib/pins.py`. uv is the version `agent/pyproject.toml` requires, fetched by its pinned SHA-256. The script prints the value for `RECEPTIONIST_IMAGE`.
+- **Engine versions (required):** Docker Engine **28+** and Docker Compose **2.33.1+**. The `gw_priority` ingress pinning below needs both. Podman is **unsupported** for this file until the same ingress and isolation checks (below) pass there.
+- **Run:** [`compose/compose.receptionist.yaml`](compose/compose.receptionist.yaml) (one service, `receptionist`). It runs as UID 10001 with a read-only root filesystem, all capabilities dropped and `no-new-privileges`; it uses no host network; `restart: unless-stopped`; a healthcheck.
+- **Ports and network (topology):** the handoff listener is published only on the host loopback (`127.0.0.1:RECEPTIONIST_HANDOFF_PORT`). The container has two networks: `receptionist` (private bridge, the worker's fixed address `RECEPTIONIST_LISTEN_ADDRESS`, `gw_priority: 100`) and the external `frappe_default` (`gw_priority: 0`, Frappe must be up first, reached by service name). The listener binds `HANDOFF_ENDPOINT_HOST` = `RECEPTIONIST_LISTEN_ADDRESS` only.
+  - *Why not loopback inside the container:* a `127.0.0.1` bind inside a container cannot receive a published port, because published traffic arrives on the container's network address. So the listener binds its dedicated bridge address. The W2 loopback rule is kept at the host boundary (the published port is `127.0.0.1` only). The `receptionist` network holds the worker alone, so no sibling container shares the listener's network.
+  - *Why the gateway priority:* Docker forwards a published port to the container's address on the network with the highest gateway priority. Without an explicit priority the choice between the two networks is not guaranteed, and if it picks `frappe_default`, the published port reaches an address with no listener. `gw_priority` pins it to `receptionist`. Check 1 below proves the forwarding works after `up`.
+  - *Why a sibling cannot connect:* a container on `frappe_default` has no route to the `receptionist` subnet (Docker isolates bridge networks from each other), and the listener is bound only to the `receptionist` address.
+  - The Hub's HTTPS front (W1) proxies to the loopback port.
+- **Deploy verification (after `up -d`, with `HANDOFF_ENDPOINT_ENABLED=true` for the check only; the default stays `false`):**
+  1. Host loopback reaches the listener, and the preflight is accepted for the staff origin. With a configured staff origin `<staff origin>` and the route `/handoff/room-token`, this must print `204 <staff origin>` (the status, then the echoed `Access-Control-Allow-Origin` header). The code returns `204` only for a configured staff origin, and echoes exactly that origin:
+     `curl -s -o /dev/null -X OPTIONS -H 'Origin: <staff origin>' -w '%{http_code} %header{access-control-allow-origin}\n' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/room-token`
+     (`%header{}` needs curl 7.84 or newer.) A `403` here is a failure: the origin is not a configured staff origin. `000` means the published port is not reaching the listener.
+     Then the POST check, with zero calls registered (the probe token is never issued, so it consumes no grant). This must print the body `{"result":"refused"}` followed by `403`. Every POST without a valid grant gets this exact refusal (wrong origin, bad content type, malformed body, unknown token, or no call), and the handler returns status `403`, never `200`:
+     `curl -s -X POST -H 'Origin: <staff origin>' -H 'Content-Type: application/json' --data '{"handoff_token":"deploy-check-probe"}' -w '\n%{http_code}\n' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/room-token`
+  2. A sibling container on `frappe_default` cannot connect to the listener. This must fail (timeout or refused):
+     `docker run --rm --network frappe_default --entrypoint python <RECEPTIONIST_IMAGE> -c "import socket; socket.create_connection(('<RECEPTIONIST_LISTEN_ADDRESS>', <RECEPTIONIST_HANDOFF_PORT>), 3)"`
+  3. The container's `receptionist` address is the one set in the env file: `docker inspect -f '{{json .NetworkSettings.Networks}}' <container>` lists it under the `receptionist` network. Check 1 is the proof that the published port reaches it; inspect output alone does not show which network Docker forwards to.
+  If check 1 returns `000` or check 2 succeeds, stop and do not enable the endpoint.
+- **Startup refusals:** with `HANDOFF_ENDPOINT_ENABLED=true`, an invalid handoff configuration (a missing or bad `HANDOFF_STAFF_ORIGIN(S)`, port, or host) or a port already held stops the worker with a non-zero exit before it registers with LiveKit. The message names the variable only. Nothing is registered in that case, and `restart: unless-stopped` will keep retrying the same start: fix the env file first, then `up -d` again.
+- **Listener lifecycle:** with `HANDOFF_ENDPOINT_ENABLED=true` the worker holds the port and starts the listener when it starts, before any call; with zero calls every request is refused (403). The default is off (`HANDOFF_ENDPOINT_ENABLED=false` in compose, and off in code).
+- **Origins:** `HANDOFF_STAFF_ORIGINS` is a comma-separated list of exact origins (the Desk origin and the website's connected origin), at most 8, no wildcards, lower-cased and de-duplicated. `HANDOFF_STAFF_ORIGIN` (one origin) is still accepted; setting both is refused.
+- **Secrets:** never in the compose file or the env file. Put one read-only file per variable into `RECEPTIONIST_SECRETS_DIR` (names: `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `FRAPPE_RECEPTIONIST_API_KEY`, `FRAPPE_RECEPTIONIST_API_SECRET`, `FRAPPE_TRUSTED_RUNTIME_API_KEY`, `FRAPPE_TRUSTED_RUNTIME_API_SECRET`). The entrypoint loads them at start and prints nothing. Values come through request_secret only.
+
+Environment names and placeholders (values are never committed):
+
+| Name | Where | Placeholder |
+| --- | --- | --- |
+| `RECEPTIONIST_IMAGE` | compose | printed by `build-receptionist.sh` |
+| `RECEPTIONIST_ENV_FILE` | compose | `<uncommitted non-secret env file>` |
+| `RECEPTIONIST_SECRETS_DIR` | compose | `<host directory, one file per secret>` |
+| `RECEPTIONIST_SUBNET` | compose | `<private /29 or larger>` |
+| `RECEPTIONIST_LISTEN_ADDRESS` | compose | `<fixed address inside RECEPTIONIST_SUBNET>` |
+| `RECEPTIONIST_HANDOFF_PORT` | compose | `<port, same as HANDOFF_ENDPOINT_PORT>` |
+| `HANDOFF_ENDPOINT_ENABLED` | compose / env file | `false` by default |
+| `HANDOFF_ENDPOINT_HOST` | env file | `<same as RECEPTIONIST_LISTEN_ADDRESS>` |
+| `HANDOFF_ENDPOINT_PORT` | env file | `<same as RECEPTIONIST_HANDOFF_PORT>` |
+| `HANDOFF_STAFF_ORIGINS` | env file | `<https://desk-origin>,<https://website-origin>` |
+| `FRAPPE_BASE_URL` and the other agent variables | env file | see `agent/.env.example` |
+
+- **Run order:** Frappe stack up → `build-receptionist.sh` → version check → `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`.
+- **Version check (before `up`):** print the versions and stop unless both meet the minimums above (Engine 28.0.0 or newer, Compose 2.33.1 or newer):
+  ```
+  docker version --format 'engine {{.Server.Version}}'
+  docker compose version --short
+  ```
+- **Rollback:** `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> down`. Nothing else depends on the service; the call path falls back to no handoff.
+## 13. Demo Wren sidecar (S1-13)
+
+The Demo Wren sidecar ([`wren-sidecar/`](wren-sidecar/README.md), started by [`compose/compose.wren-demo.yaml`](compose/compose.wren-demo.yaml)) answers the connected website's Wren chat from the published facts file only. It serves `POST /azure-haven/api/wren`, `GET /healthz` and `GET /usage`, and nothing else. It has no Frappe access, holds no chat history and writes only `wren-spend.json`. Limits are global: US$1.00 per UTC day, 30 requests per minute and 1000 per day. Any refusal is a non-200 JSON reply, so the website falls back to its local answer.
+
+- **Key.** A separate Demo key named `WREN_DEMO_ANTHROPIC_API_KEY`. The owner supplies it through `request_secret` into a host file owned by uid 1000 with mode 400 (`chown 1000` and `chmod 400`), and `WREN_DEMO_ANTHROPIC_API_KEY_FILE` in `compose/.env` points at that file. The Preview key is never reused or rotated.
+- **Knowledge.** The connected build's `assets/data/wren-knowledge.json`, at most 128 KiB, mounted read-only at `WREN_DEMO_KNOWLEDGE_FILE`.
+- **Start.** `docker compose -f compose.wren-demo.yaml --env-file .env up -d --build`, from `deploy/compose/`, after the Frappe stack is up. The Demo stack's network name is `WREN_DEMO_FRAPPE_NETWORK` (default `frappe_default`); confirm it on the host.
+- **Ingress.** Add [`compose/nginx-wren-demo.location.conf`](compose/nginx-wren-demo.location.conf) to the Demo ingress server block by hand. It proxies only the exact POST path. If the ingress already defines a `resolver`, keep that one and drop the snippet's `resolver` line. Nothing in the repository applies it automatically.
+- **Usage (P-16).** `curl -s http://127.0.0.1:8787/usage` returns the day, spend, reserved amount, request count and locked flag. It returns names and counts only.
+- **Unlock.** If the ledger locks (`"locked": true`, `/healthz` returns 503), the file is unreadable or a write failed. Stop the service, inspect the state volume, remove `wren-spend.json` only after the owner agrees the day's spend, then start the service again. A locked ledger refuses every chat request until this is done.

@@ -356,7 +356,7 @@ class InsightsDocEventTests(FrappeTestCase):
 			self.assertEqual(pluck, "name")
 			self.assertEqual(filters["stored"], 0)
 			spellings = set(filters["table"][1])
-			self.assertEqual(spellings, {"AI Action Log", "tabAI Action Log"})
+			self.assertEqual(spellings, set(sec.EXCLUDED_TABLE_NAMES))
 			return [row.name for row in site.tables if row.table in spellings and not row.stored]
 
 		with site.patched(), patch.object(frappe, "get_all", get_all):
@@ -431,6 +431,7 @@ class InsightsDataStoreImportGuardTests(FrappeTestCase):
 
 	HOOK = "ai_call_center.insights_security.refuse_protected_import_job"
 	OTHER_AI_TABLES = (
+		"tabAI Call Transcript",
 		"tabAI Confirmation",
 		"tabAI Event Delivery",
 		"tabAI Handoff Grant",

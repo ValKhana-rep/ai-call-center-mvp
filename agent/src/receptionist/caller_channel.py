@@ -126,7 +126,7 @@ def pin_first_identity(
     never served (the code and the proposal belong to the first caller).
 
     ``on_pinned`` runs once, with that identity, at the moment it is pinned: the worker uses it
-    (``agent.pin_caller``) to bind the SDK's audio input to the same participant
+    (the worker's room options) to bind the SDK's audio input to the same participant
     (``bind_input_to_caller``). Without a callback this only remembers the identity and binds
     nothing. With the binding, a cleared link leaves the model with no audio source, never the
     next participant, until the caller reconnects with the same identity."""

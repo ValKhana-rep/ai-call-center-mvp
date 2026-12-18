@@ -1,0 +1,94 @@
+# Voice worker for the AI receptionist on the Hub (S1-2). A rootless Compose service: run it with a
+# rootless Docker Engine 28+ and Docker Compose 2.33.1+ (required for gw_priority). Podman is
+# unsupported for this file until the same ingress and isolation checks (deploy/README.md section
+# 12) pass there. It uses no host network.
+#
+#   bash deploy/build-receptionist.sh                       # builds RECEPTIONIST_IMAGE (see the script)
+#   docker compose -f deploy/compose/compose.receptionist.yaml --env-file <uncommitted .env> up -d
+#   docker compose -f deploy/compose/compose.receptionist.yaml --env-file <uncommitted .env> down   # rollback
+#
+# Every value comes from the environment or from the uncommitted env file; none is committed.
+# Names and placeholders are documented in deploy/README.md ("Voice worker container").
+#
+# Network: the handoff listener is reached only through the host's loopback address. The published
+# port is bound to 127.0.0.1 on the host and has exactly one container path: the `receptionist`
+# network. Inside the container the listener binds RECEPTIONIST_LISTEN_ADDRESS, a fixed address on
+# that network. A wildcard is refused by the worker's configuration, and loopback inside a container
+# cannot receive a published port. Docker chooses the container address that a published port is
+# forwarded to from the network with the highest gateway priority, so `receptionist` is given an
+# explicit priority above `frappe` (which has the default of 0). Without it, the published port
+# could be forwarded to the `frappe` address, where nothing listens. deploy/README.md section 12
+# explains the topology and the verification steps.
+#
+# Secrets: never in this file or in the env file. They are read-only files in RECEPTIONIST_SECRETS_DIR,
+# mounted at /run/secrets and loaded by the entrypoint (deploy/compose/acc-receptionist-entrypoint.sh).
+
+name: acc-receptionist
+
+services:
+  receptionist:
+    image: ${RECEPTIONIST_IMAGE:?set by deploy/build-receptionist.sh}
+    pull_policy: never
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - ${RECEPTIONIST_ENV_FILE:?path to the uncommitted non-secret env file}
+    environment:
+      # Off by default in the worker (receptionist.config): the listener, and the port hold, start only on true.
+      HANDOFF_ENDPOINT_ENABLED: ${HANDOFF_ENDPOINT_ENABLED:-false}
+      # S1-3: the guest endpoint is enabled by GUEST_TOKEN_ENABLED in the env file (off by default; not
+      # set here, so the file wins). Its ledger sits on a named volume and survives a restart.
+      GUEST_LEDGER_PATH: /var/lib/acc-receptionist/guest-ledger.sqlite3
+    ports:
+      - "127.0.0.1:${RECEPTIONIST_HANDOFF_PORT:?the same port as HANDOFF_ENDPOINT_PORT}:${RECEPTIONIST_HANDOFF_PORT}"
+    volumes:
+      - type: bind
+        source: ${RECEPTIONIST_SECRETS_DIR:?path to the host directory holding one file per secret}
+        target: /run/secrets
+        read_only: true
+      - type: volume
+        source: receptionist-ledger
+        target: /var/lib/acc-receptionist
+    networks:
+      receptionist:
+        ipv4_address: ${RECEPTIONIST_LISTEN_ADDRESS:?a fixed address inside RECEPTIONIST_SUBNET}
+        # Explicit ingress: the published handoff port is forwarded to this network's address.
+        # gw_priority needs Docker Engine 28+ and Docker Compose 2.33.1+; check both before `up`
+        # (deploy/README.md section 12).
+        gw_priority: 100
+      frappe:
+        gw_priority: 0
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/acc-receptionist-healthcheck.sh"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  # The guest reservation ledger (S1-3). Owned by the worker user (UID 10001) inside the volume.
+  receptionist-ledger:
+
+networks:
+  receptionist:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${RECEPTIONIST_SUBNET:?a private subnet of /29 or larger, from the uncommitted env}
+  # The Frappe stack (deploy/compose, project `frappe`) must be up first: the worker reaches Frappe by
+  # its service name on this network.
+  frappe:
+    name: frappe_default
+    external: true

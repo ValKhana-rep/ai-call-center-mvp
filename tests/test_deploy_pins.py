@@ -64,6 +64,20 @@ def test_repository_pins_are_valid_and_match_containerfile_frontend() -> None:
     assert "--hash=sha256:" in requirements
 
 
+def test_receptionist_image_pins_are_read_through_pins_py() -> None:
+    data = pins.load()
+    assert pins.get_value(data, "receptionist.tag") == "ai-call-center-receptionist:0.1.0"
+    assert pins.get_value(data, "receptionist.uv_version") == "0.13.10"
+    assert len(pins.get_value(data, "receptionist.uv_sha256_linux_x64")) == 64
+    assert len(pins.get_value(data, "receptionist.uv_sha256_linux_arm64")) == 64
+    # The worker's base image is the Frappe image's pinned Python base, not a second copy.
+    assert pins.get_value(data, "image.python_base").startswith("python:3.14-slim-trixie@sha256:")
+    pins.check_containerfile(data, REPO_ROOT / "deploy/compose/Containerfile.receptionist")
+    # The agent requires exactly this uv version (agent/pyproject.toml [tool.uv] required-version).
+    agent = (REPO_ROOT / "agent/pyproject.toml").read_text(encoding="utf-8")
+    assert f'required-version = "=={data["receptionist"]["uv_version"]}"' in agent
+
+
 def test_redis_cache_image_is_redis_8_with_a_digest() -> None:
     # Helpdesk's KB index (FT.CREATE) runs on redis_cache; Redis 7.4 has no RediSearch.
     text = (REPO_ROOT / "deploy" / "compose" / "compose.pins.yaml").read_text(encoding="utf-8")
@@ -88,6 +102,10 @@ UPPER_SHA = "8E10A348DAAA93853DE8C36DC55EC789A440C219"
         (lambda d: d["bench"].update(version="5.31"), "bench.version"),
         (lambda d: d["image"].update(python_base="python:3.14-slim-trixie"), "python_base"),
         (lambda d: d["sources"][0].update(url="http://github.com/frappe/frappe"), "url"),
+        (lambda d: d.pop("receptionist"), "receptionist required"),
+        (lambda d: d["receptionist"].update(uv_version="0.13"), "uv_version"),
+        (lambda d: d["receptionist"].update(uv_sha256_linux_x64="ABC"), "uv_sha256_linux_x64"),
+        (lambda d: d["receptionist"].update(tag=""), "receptionist.tag"),
     ],
 )
 def test_validate_rejects_malformed_pins(mutate: Any, message: str) -> None:

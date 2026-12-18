@@ -62,7 +62,11 @@ async def test_page_requests_drive_the_real_endpoint_and_every_reply_field_is_re
         endpoint = HandoffEndpoint(
             h.handoff,
             HandoffSettings(
-                "127.0.0.1", 8787, ORIGIN, Secret("MARKER-livekit-key"), Secret("MARKER-x" * 6)
+                host="127.0.0.1",
+                port=8787,
+                staff_origins=(ORIGIN,),
+                livekit_api_key=Secret("MARKER-livekit-key"),
+                livekit_api_secret=Secret("MARKER-x" * 6),
             ),
         )
         body = json.dumps(dict.fromkeys(page_request_fields(), token)).encode()

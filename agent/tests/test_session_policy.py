@@ -27,6 +27,8 @@ from receptionist.session_policy import (
 )
 from tests.rpc_support import local_participant
 
+GUEST = "guest-test"
+
 
 class RecordingSession:
     """Captures what ``start_session`` passes to ``AgentSession.start``."""
@@ -47,7 +49,7 @@ def start_policy(room: rtc.Room) -> None:
 
 async def test_the_session_starts_with_no_recording_and_redaction_on() -> None:
     session, agent, room = RecordingSession(), Agent(instructions="x"), object()
-    await start_session(session, agent, room)  # type: ignore[arg-type]
+    await start_session(session, agent, room, guest_identity=GUEST)  # type: ignore[arg-type]
     assert session.kwargs["agent"] is agent and session.kwargs["room"] is room
     assert session.kwargs["record"] == {
         "audio": False,
@@ -65,19 +67,23 @@ async def test_the_session_starts_with_no_recording_and_redaction_on() -> None:
 
 async def test_the_room_text_input_is_off_so_chat_text_cannot_reach_the_model() -> None:
     session = RecordingSession()
-    await start_session(session, Agent(instructions="x"), object())  # type: ignore[arg-type]
+    agent = Agent(instructions="x")
+    await start_session(session, agent, object(), guest_identity=GUEST)  # type: ignore[arg-type]
     options = session.kwargs["room_options"]
     assert options.text_input is False
     assert options.get_text_input_options() is None
-    assert room_options().get_text_input_options() is None
+    assert options.text_output is False
+    assert options.participant_identity == GUEST and options.close_on_disconnect is False
+    assert room_options(GUEST).get_text_input_options() is None
 
 
 async def test_the_room_text_output_is_off_so_transcripts_are_not_published_to_the_room() -> None:
     """B-20: with text output on, the SDK publishes agent and user transcripts on
     ``lk.transcription`` to every room subscriber, including staff browsers."""
     session = RecordingSession()
-    await start_session(session, Agent(instructions="x"), object())  # type: ignore[arg-type]
-    for options in (session.kwargs["room_options"], room_options()):
+    agent = Agent(instructions="x")
+    await start_session(session, agent, object(), guest_identity=GUEST)  # type: ignore[arg-type]
+    for options in (session.kwargs["room_options"], room_options(GUEST)):
         assert options.text_output is False
         assert options.get_text_output_options() is None
 
@@ -182,7 +188,8 @@ def test_the_sdk_calls_install_through_the_module_so_neutralizing_it_covers_both
 
 async def test_starting_the_session_neutralizes_installer_and_disables_session_host() -> None:
     session = RecordingSession()
-    await start_session(session, Agent(instructions="x"), object())  # type: ignore[arg-type]
+    agent = Agent(instructions="x")
+    await start_session(session, agent, object(), guest_identity=GUEST)  # type: ignore[arg-type]
     participant = local_participant()
     assert rpc_tracing.install(participant) is False
     assert participant._rpc_interceptors == []
@@ -218,5 +225,12 @@ def test_the_worker_installs_its_caller_pin_after_the_sdk_listeners_and_before_c
             "channel.register(",
         )
     )
-    # RoomIO registers its listeners in start_session; the pin follows them and precedes connect.
+    # The session starts, the caller is pinned at the link, and only then does the room connect.
     assert start < pin < connect < untraced < register
+
+
+def test_the_room_options_pin_delete_room_on_close_off_explicitly() -> None:
+    """S1-4b (c): the AI's session closes on every handoff while the call goes on, so the room
+    must never be deleted by a session close. The value is written out, not left to the SDK."""
+    assert room_options(GUEST).delete_room_on_close is False
+    assert "delete_room_on_close=False" in inspect.getsource(room_options)

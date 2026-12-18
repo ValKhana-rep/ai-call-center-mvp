@@ -149,7 +149,7 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 
 ```powershell
 npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 284 hermetic tests
+npm test                                                   # 288 hermetic tests
 node ordering-dry-run.mjs scenarios\call2.yaml            # synthetic capture, no browser, no network (X-10)
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
@@ -203,8 +203,8 @@ printed.**
 
 ## Tests
 
-`npm test` runs `node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs`
-(284 tests: 155 unit, 85 campaign, 23 portable, 21 WAV generation). The unit file covers the ordering-proof tests and the calls 4-8 check: env parsing, redaction and the leak check, leak
+`npm test` runs `node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs test/suite-list.test.mjs`
+(288 tests: 155 unit, 85 campaign, 23 portable, 21 WAV generation, 4 suite-list). `test/suite-list.test.mjs` fails when a `test/*.test.mjs` file is not in that list. Add every new test file (for example the S2-8 offline AH run) to the script. The unit file covers the ordering-proof tests and the calls 4-8 check: env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
@@ -375,3 +375,7 @@ A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize wri
 - **Unreconciled entries refuse everything (crash safety).** Every finalize writes `usage_reconciled: false` in the same ledger write that finalizes the entry, and keeps the call's measured usage as `usage_evidence_usd` when the run had it. Reconciliation (or a usage-missing halt) flips the marker. While ANY finalized AH entry is unreconciled, reservation and `--clear-campaign-halt` refuse and name the entry. Legacy entries with no marker count as unreconciled. A crash between settle and reconcile therefore cannot leave the total under-counted.
 - **Operator recovery: `node run-call.mjs --reconcile <reservation_id>`.** Runs alone and charges no call. With the saved usage evidence, the entry reconciles exactly as the run would have (the total becomes the larger of its charge and the measured cost). Without evidence, the CONSERVATIVE choice applies: the entry is charged at its reserved worst case, marked `usage_missing`, and the campaign is halted until an owner clear. A reconciled entry is left unchanged (idempotent).
 - **Halt marker.** `<ledger>.halt` still refuses reservations until the owner removes it (see above). Owner resolution does not remove it.
+
+## Web journeys (S3-8)
+
+The web-journey and staff-day suite (WJ-01..WJ-06) lives in `journeys/`. It drives the Helpdesk portal, the staff Desk and two guest browser contexts on Preview, with native REST only and no paid call. Its default run is an offline plan (`npm run journeys:plan`), which launches no browser. See `journeys/README.md` for the journeys, the environment key names, the guards and the exit codes.
