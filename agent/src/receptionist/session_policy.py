@@ -9,7 +9,10 @@ session host). In addition (b) the SDK's installer ``rpc_tracing.install`` is re
 before the session starts, and the interceptor is removed from the local participant after
 connect and on every ``connection_state_changed`` (immediately and on the next loop turn), so the
 result does not depend on listener order; (c) the room's default text input is off, so
-``lk.chat`` text cannot reach ``generate_reply``. Nothing here contacts LiveKit.
+``lk.chat`` text cannot reach ``generate_reply``; (d) the room's default text output is off, so
+live agent and user transcripts are not published on ``lk.transcription`` to room subscribers
+(staff browsers included). Transcripts belong only in the restricted store (B-20). Nothing here
+contacts LiveKit.
 """
 
 from __future__ import annotations
@@ -34,8 +37,10 @@ RECORD_POLICY: Final[RecordingOptions] = {
 
 
 def room_options() -> room_io.RoomOptions:
-    """Audio only: the default ``lk.chat`` text input is off."""
-    return room_io.RoomOptions(text_input=False)
+    """Audio only: the default ``lk.chat`` text input is off, and so is the transcript text
+    output (``lk.transcription``), which would otherwise publish live transcripts to every room
+    subscriber (B-20)."""
+    return room_io.RoomOptions(text_input=False, text_output=False)
 
 
 def disable_sdk_rpc_tracing() -> None:
