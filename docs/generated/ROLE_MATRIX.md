@@ -38,7 +38,7 @@ Generated from role_matrix.json; do not edit. Regenerate with `node scripts/rend
 | D-05 Front Desk Agent (Agent, team FD) | Appointment | appointment | read | allow | enforced |
 | D-05 Front Desk Agent (Agent, team FD) | Appointment | appointment | write | deny | enforced |
 | D-05 Front Desk Agent (Agent, team FD) | TP Call Log | tp_call_log | read | deny | enforced |
-| D-05 Front Desk Agent (Agent, team FD) | CRM Call Log | crm_call_log | read | deny (pending Council: agent_reaches_crm) | council |
+| D-05 Front Desk Agent (Agent, team FD) | CRM Call Log | crm_call_log | read | deny | enforced |
 | D-05 Front Desk Agent (Agent, team FD) | Flow Pilot | flow_pilot | flow_role_eligible | deny | enforced |
 | Agent outside the team (Agent, team OTHER) | HD Ticket | ticket_a | read | deny | enforced |
 | Agent outside the team (Agent, team OTHER) | HD Ticket | ticket_a | list | deny | enforced |
@@ -48,7 +48,7 @@ Generated from role_matrix.json; do not edit. Regenerate with `node scripts/rend
 | Agent outside the team (Agent, team OTHER) | Comment | comment_a | read | deny | enforced |
 | Agent outside the team (Agent, team OTHER) | ToDo | todo | read | deny | enforced |
 | Agent outside the team (Agent, team OTHER) | Appointment | appointment | read | deny | enforced |
-| Agent Manager (team FD) | HD Ticket | ticket_a | join_call | deny (pending Council: agent_manager_joins_calls) | council |
+| Agent Manager (team FD) | HD Ticket | ticket_a | join_call | deny | enforced |
 | Agent Manager (team FD) | Flow Pilot | flow_pilot | flow_role_eligible | deny (pending Council: mixed_manager_flow_refused) | council |
 | Agent Manager (team FD) | AI Management Proposal | any | read | allow | enforced |
 | AI Team Supervisor (Nod-only, team FD) | HD Ticket | ticket_a | read | deny (gap: S1-7) | gap |
@@ -182,7 +182,7 @@ Generated from role_matrix.json; do not edit. Regenerate with `node scripts/rend
 
 | Item | Deferred to |
 | --- | --- |
-| Guest portal user places a call (call panel and call token) | S2-4 |
+| Guest portal user can place a call (call panel and call token) | S2-4 |
 | Guest portal user cannot set priority, team or agent on a ticket | S3-5 |
 | Guest portal session is not verification (PACKET check 8) | S3-5 |
 | No bell, indicator or join for an agent outside Front Desk | S1-9 and S2-3 |

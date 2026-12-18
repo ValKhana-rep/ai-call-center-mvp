@@ -55,7 +55,7 @@
     {"principal":"d05","surface":"Appointment","target":"appointment","action":"read","expect":"allow","status":"enforced","council_key":null,"gap_task":null,"note":""},
     {"principal":"d05","surface":"Appointment","target":"appointment","action":"write","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":""},
     {"principal":"d05","surface":"TP Call Log","target":"tp_call_log","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":""},
-    {"principal":"d05","surface":"CRM Call Log","target":"crm_call_log","action":"read","expect":"council","status":"council","council_key":"agent_reaches_crm","gap_task":null,"note":""},
+    {"principal":"d05","surface":"CRM Call Log","target":"crm_call_log","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":"C3 (2026-12-18): Agent has no CRM access"},
     {"principal":"d05","surface":"Flow Pilot","target":"flow_pilot","action":"flow_role_eligible","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":""},
     {"principal":"agent_other","surface":"HD Ticket","target":"ticket_a","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":""},
     {"principal":"agent_other","surface":"HD Ticket","target":"ticket_a","action":"list","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":""},
@@ -65,7 +65,7 @@
     {"principal":"agent_other","surface":"Comment","target":"comment_a","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":"comment follows ticket_a (Front Desk); not the agent's team"},
     {"principal":"agent_other","surface":"ToDo","target":"todo","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":"booking ToDo is Front Desk work (plan: no bell or indicator outside Front Desk)"},
     {"principal":"agent_other","surface":"Appointment","target":"appointment","action":"read","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":"plan: Front Desk reads appointments; other teams do not"},
-    {"principal":"agent_manager","surface":"HD Ticket","target":"ticket_a","action":"join_call","expect":"council","status":"council","council_key":"agent_manager_joins_calls","gap_task":null,"note":""},
+    {"principal":"agent_manager","surface":"HD Ticket","target":"ticket_a","action":"join_call","expect":"deny","status":"enforced","council_key":null,"gap_task":null,"note":"C3 (2026-12-18): Agent Manager does not join calls (handoff.STAFF_ROLES)"},
     {"principal":"agent_manager","surface":"Flow Pilot","target":"flow_pilot","action":"flow_role_eligible","expect":"council","status":"council","council_key":"mixed_manager_flow_refused","gap_task":null,"note":""},
     {"principal":"agent_manager","surface":"AI Management Proposal","target":"any","action":"read","expect":"allow","status":"enforced","council_key":null,"gap_task":null,"note":""},
     {"principal":"supervisor","surface":"HD Ticket","target":"ticket_a","action":"read","expect":"deny","status":"gap","council_key":null,"gap_task":"S1-7","note":"plan target allow via Flow sanctioned read; native Desk read is refused (nod_access.ticket_has_permission)"},
@@ -196,7 +196,7 @@
     {"principal":"sysmgr","surface":"AI Handoff Grant","target":"any","action":"read","expect":"allow","status":"enforced","council_key":null,"gap_task":null,"note":""}
   ],
   "deferred": [
-    {"item":"Guest portal user places a call (call panel and call token)","deferred_to":"S2-4"},
+    {"item":"Guest portal user can place a call (call panel and call token)","deferred_to":"S2-4"},
     {"item":"Guest portal user cannot set priority, team or agent on a ticket","deferred_to":"S3-5"},
     {"item":"Guest portal session is not verification (PACKET check 8)","deferred_to":"S3-5"},
     {"item":"No bell, indicator or join for an agent outside Front Desk","deferred_to":"S1-9 and S2-3"},
