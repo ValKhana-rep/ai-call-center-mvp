@@ -1,0 +1,34 @@
+# AH-06: successful live handoff; staff join, hold, resume, hang up. S2-8. Synthetic data only.
+id: AH-06
+campaign: acc-ah-protocol
+ui: wren
+max_seconds: 480
+objective: "Successful live handoff: staff join, hold, resume and hang up"
+persona: "Unverified guest with an unusual question"
+chat:
+  - "I have an odd question about the resort."
+steps:
+  - do: speak
+    wav: ah_anchor_opening.wav
+  - do: speak
+    wav: ah06_person.wav
+  - do: expect_state
+    target: guest
+    state: initial_hold
+  - do: staff_open
+  - do: staff_join
+  - do: expect_state
+    target: guest
+    state: transferred
+  - do: snapshot
+    label: staff-joined
+  - do: staff_hold
+  - do: expect_state
+    target: guest
+    hold: staff
+  - do: staff_resume
+  - do: expect_state
+    target: guest
+    state: transferred
+  - do: staff_hangup
+  - do: wait_ended

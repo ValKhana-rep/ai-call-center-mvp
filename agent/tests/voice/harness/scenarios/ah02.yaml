@@ -1,0 +1,28 @@
+# AH-02: verified returning guest, new room-stay request (ticket only). S2-8. Synthetic data only.
+id: AH-02
+campaign: acc-ah-protocol
+ui: wren
+max_seconds: 360
+objective: "New room-stay reservation request from a returning guest"
+persona: "G-004 (S3-12 synthetic guest), verified returning guest"
+chat:
+  - "I stayed with you before and want to come back."
+steps:
+  - do: speak
+    wav: ah_anchor_opening.wav
+  - do: speak
+    wav: ah02_request.wav
+  - do: speak
+    wav: ah02_identity.wav
+  - do: speak
+    wav: ah_anchor_verification_entry.wav
+  - do: verify_code
+  - do: snapshot
+    label: after-verify
+  - do: speak
+    wav: ah02_details.wav
+  - do: speak
+    wav: ah02_pass_on.wav
+  - do: speak
+    wav: ah_common_goodbye.wav
+  - do: hangup

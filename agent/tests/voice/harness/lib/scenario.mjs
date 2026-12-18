@@ -3,6 +3,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import YAML from "yaml";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID, LEGACY_MAX_CALL_SECONDS } from "./campaigns.mjs";
+import { validateWrenScenario } from "./ah-scenario.mjs";
 
 export const ALLOWED_ACTIONS = new Set(["wait_agent", "speak", "verify_code", "click", "expect_visible", "expect_rpc", "snapshot", "hangup"]);
 export const ALLOWED_CLICKS = new Set(["#confirm", "#decline", "#disconnect", "#start-audio"]);
@@ -19,6 +20,8 @@ export function maxCallSecondsRange(doc) {
 // Loads and validates one scenario. Every speak step must name a WAV listed in wavs/manifest.json.
 export function loadScenario(path, wavDir) {
   const doc = YAML.parse(readFileSync(path, "utf8"));
+  // ui: wren (S2-8) scenarios have their own format and rules; the legacy path below is unchanged.
+  if (doc?.ui === "wren") return validateWrenScenario(doc, wavDir);
   const errors = [];
   if (!doc || typeof doc.id !== "string") errors.push("id missing");
   const campaigns = new Set([LEGACY_CAMPAIGN_ID, AH_CAMPAIGN.id]);
