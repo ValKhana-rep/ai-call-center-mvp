@@ -14,7 +14,7 @@ collation. The hook runs only for validated renames (``validate=True``, the defa
 The protected set is spelled out, so this module imports no Frappe at module level and a root test can load it without
 a bench. ``test_role_guard.py`` asserts it covers the AI service roles, the Nod roles and the desk roles. ``Agent`` and
 ``Agent Manager`` are included because they are the desk roles an AI principal must never hold (merging INTO one is the
-bypass). ``ACC Flow Pilot`` is deliberately not guarded.
+bypass).
 """
 
 from __future__ import annotations

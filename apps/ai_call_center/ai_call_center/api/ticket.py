@@ -191,7 +191,15 @@ def _insert_ticket(
 	caller: Caller,
 	handoff: str = "",
 	handoff_type: str = "",
+	callback: bool = False,
 ) -> str:
+	# S1-9 / Council C1: every AI ticket routes to Front Desk (decision.team); the claimed category and the
+	# safety flag are stored on the ticket for routing reports. ``callback`` flags the owed callback (C4).
+	ai_fields = {
+		"ai_category": decision.category,
+		"ai_critical": 1 if decision.critical else 0,
+		"ai_callback": 1 if callback else 0,
+	}
 	doc = frappe.get_doc(
 		{
 			"doctype": TICKET,
@@ -203,6 +211,7 @@ def _insert_ticket(
 			"ai_last_operation": op.name,
 			"ai_handoff_status": handoff,
 			"ai_handoff_type": handoff_type,
+			**ai_fields,
 		}
 	)
 	# Insert unlinked (raised_by="" clears CustomerEditController's session-user default so
@@ -221,6 +230,7 @@ def _insert_ticket(
 		"ai_last_operation": op.name,
 		"ai_handoff_status": handoff,
 		"ai_handoff_type": handoff_type,
+		**ai_fields,
 	}
 	with ticket_guard.ai_ticket_write():
 		doc.insert(ignore_permissions=True)
@@ -232,7 +242,28 @@ def _insert_ticket(
 			},
 			update_modified=False,
 		)
+	if callback:
+		_assign_callback(str(doc.name))
 	return str(doc.name)
+
+
+def _assign_callback(name: str) -> None:
+	"""Council C4: the native Front Desk callback rule (``ticket_setup.CALLBACK_RULE``) assigns the callback
+	(round robin, with a ToDo). An assignment rule runs on a save, and the AI write path sets the team after
+	the insert, so the rule is applied here once the ticket is complete. It runs as Administrator (a system
+	action of the callback flag): the runtime has no native write on the ticket, and the rule is the only
+	assigner. The ToDo write is allowed only inside ``ai_assignment_write``. The assignee's ``Assignment`` notice
+	stays in-app: its e-mail is refused in this scope (``ticket_guard.ai_callback_assignment_write``), so the
+	callback neither queues mail nor aborts when outgoing e-mail is configured."""
+	from frappe.automation.doctype.assignment_rule.assignment_rule import apply as apply_assignment_rules
+
+	previous = frappe.session.user
+	frappe.set_user("Administrator")
+	try:
+		with ticket_guard.ai_callback_assignment_write():
+			apply_assignment_rules(doc=frappe.get_doc(TICKET, name))
+	finally:
+		frappe.set_user(previous)
 
 
 def _created(
@@ -299,14 +330,22 @@ def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 	return rows[0]
 
 
-def _notify_warm_transfer(ticket: str, request_type: str) -> None:
-	"""P2 staff join: a warm_transfer escalation notifies the eligible staff (after commit, handoff enabled
-	in site config). Imported here because ``ai_call_center.handoff`` imports this module."""
+def _own_warm_transfer(op: Any, ticket: str, request_type: str, *, session_id: str) -> int | None:
+	"""S1-9, warm_transfer only: take the ticket for escalation ``n`` of this call (desk-methods.md §1) and write the
+	Front Desk Alert rows in this escalation's transaction (a rolled-back escalation notifies nobody). ``n`` is the
+	call's count of committed live transfers plus this one, on any ticket of the call; it is returned (``None`` for
+	other request types). No realtime ping is sent here: ``calls.set_call_live`` sends the ``waiting`` pings after the
+	worker's own commit (notifications.md §2). Imported here because ``ai_call_center.handoff`` imports this module."""
+	op.request_type = request_type  # read back by handoff.escalation_number (the call's count)
 	if request_type != "warm_transfer":
-		return
+		return None
 	from ai_call_center import handoff as staff_handoff
 
-	staff_handoff.notify_escalation(ticket=ticket)
+	n = staff_handoff.escalation_number(session_id) + 1  # this operation is not committed yet
+	call_key = staff_handoff.call_key_of(session_id)
+	staff_handoff.take_ownership(ticket, call_key, n)
+	staff_handoff.notify_escalation(ticket=ticket, session_id=session_id, call_key=call_key, n=n)
+	return n
 
 
 @ai_method(
@@ -328,15 +367,21 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 	handoff = HANDOFF_STATUS[request_type]
 	payload = {"request_type": request_type, "summary": summary, "existing_ticket_id": existing_ticket_id}
 
-	def result(op: Any, name: str) -> dict[str, Any]:
+	def result(op: Any, name: str, n: int | None) -> dict[str, Any]:
 		data: dict[str, Any] = {"ticket_id": name, "handoff_status": handoff}
 		if request_type == "warm_transfer":
 			# The operation's creation time with its name (returned as ``operation_id``) is the order the
 			# handoff picks a ticket's latest escalation by, so a worker holding several calls can rank them
 			# by the server's order, not by when it processed each response.
 			data["operation_creation"] = get_datetime(op.creation).strftime("%Y-%m-%d %H:%M:%S.%f")
+			data["n"] = n  # the call's escalation number: the worker builds every key of this escalation from it
 		if request_type == "callback":
 			data["callback_ref"] = f"CB-{op.name}"
+		if request_type == "warm_transfer":
+			# Integer count only, never names (desk-methods.md §1): the worker recovers at once when it is 0 (S1-9).
+			from ai_call_center import handoff as staff_handoff
+
+			data["live_recipients"] = len(staff_handoff.escalation_recipients(name))
 		return data
 
 	def execute_new(op: Any) -> journal.DomainResult:
@@ -349,9 +394,10 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 			caller=caller,
 			handoff=handoff,
 			handoff_type=request_type,
+			callback=request_type == "callback",
 		)
-		_notify_warm_transfer(name, request_type)
-		return _created(name, decision, caller, result(op, name))
+		n = _own_warm_transfer(op, name, request_type, session_id=caller.session_id)
+		return _created(name, decision, caller, result(op, name, n))
 
 	def execute_existing(op: Any) -> journal.DomainResult:
 		row = _scoped_ticket(caller, str(existing_ticket_id), lock=True)
@@ -359,24 +405,29 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 			raise PolicyRefused("ticket_not_open")
 		decision = ticket_rules.route(ticket_rules.ESCALATION, summary)
 		priority = ticket_rules.max_priority(row.priority or "Low", decision.priority)
+		# Council C1: an escalated ticket is owned by Front Desk; a callback is flagged for its native rule (C4).
+		team_before = frappe.db.get_value(TICKET, row.name, "agent_group")
+		fields = {
+			"priority": priority,
+			"agent_group": ticket_rules.FRONT_DESK,
+			"ai_last_operation": op.name,
+			"ai_handoff_status": handoff,
+			"ai_handoff_type": request_type,
+		}
+		if request_type == "callback":
+			fields["ai_callback"] = 1
 		with ticket_guard.ai_ticket_write():
-			frappe.db.set_value(
-				TICKET,
-				row.name,
-				{
-					"priority": priority,
-					"ai_last_operation": op.name,
-					"ai_handoff_status": handoff,
-					"ai_handoff_type": request_type,
-				},
-			)
-		_notify_warm_transfer(str(row.name), request_type)
+			frappe.db.set_value(TICKET, row.name, fields)
+		if request_type == "callback":
+			_assign_callback(str(row.name))
+		n = _own_warm_transfer(op, str(row.name), request_type, session_id=caller.session_id)
 		return journal.DomainResult(
-			data=result(op, str(row.name)),
+			data=result(op, str(row.name), n),
 			target_doctype=TICKET,
 			target_name=str(row.name),
 			allowed_diff={
 				"priority": [row.priority, priority],
+				"agent_group": [team_before, ticket_rules.FRONT_DESK],
 				"ai_handoff_status": [row.ai_handoff_status, handoff],
 			},
 		)

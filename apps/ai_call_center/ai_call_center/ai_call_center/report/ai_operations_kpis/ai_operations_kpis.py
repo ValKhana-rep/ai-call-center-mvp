@@ -69,7 +69,15 @@ def message(context: dict[str, Any]) -> str:
 
 
 def summary(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-	keys = ("bookings_committed", "booking_success_rate", "tickets_created_by_ai", "open_ticket_backlog")
+	keys = (
+		"bookings_committed",
+		"booking_success_rate",
+		"tickets_created_by_ai",
+		"open_ticket_backlog",
+		"escalated_joined",  # S1-10 lifecycle metrics (events.md §5), aggregates only
+		"escalated_unanswered",
+		"callbacks_pending",
+	)
 	total = {r["metric_key"]: r for r in rows if r["period"] == _("Total")}
 	out = []
 	for key in keys:

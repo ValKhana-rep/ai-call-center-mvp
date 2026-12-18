@@ -27,7 +27,6 @@ from receptionist.session_policy import (
 )
 from tests.rpc_support import local_participant
 
-
 GUEST = "guest-test"
 
 

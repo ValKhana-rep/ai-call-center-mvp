@@ -210,6 +210,10 @@ def test_entrypoint_binds_the_room_through_the_call_binder_not_a_pinned_caller()
 
     entry = inspect.getsource(agent.receptionist_session)
     assert "call_binder.bind(" in entry
+    # The job metadata is read only by the binder (guest_job_from_metadata inside it, S1-3), which
+    # yields a reservation reference, never an identity.
+    assert entry.count("metadata") == 1
+    assert "call_binder.bind(ctx.room.name, ctx.job.metadata)" in entry
     assert "pin_caller(" not in entry and "guest_identity_for_room(" not in entry
     assert "room_options(guest_identity)" in inspect.getsource(session_policy.start_session)
 

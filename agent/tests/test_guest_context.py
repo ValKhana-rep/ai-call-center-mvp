@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from receptionist.guest_context import ContextStore, build_context_block, redact, sanitise
 from receptionist.guest_contract import (
     CHAT_FOOTER,

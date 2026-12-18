@@ -290,6 +290,26 @@ def session_is_active(session_name: str) -> bool:
 	return bool(row) and _expiry_reason(row, _settings(), utcnow()) is None
 
 
+def touch_active_session(session_name: str) -> bool:
+	"""Advance ``last_activity_at`` of a live session under its row lock, for a staff capability issued on its
+	live call (W8c). A staff segment makes no AI request, so the idle window would otherwise expire the session
+	mid-call; the staff action itself is the activity. Returns ``False``, touching nothing, when the session is
+	missing, ended, or past its absolute limit. An idle session is accepted here (that is the case the touch
+	exists for). ``expires_at`` is never changed, and ``modified`` is not bumped."""
+	rows = frappe.db.sql(
+		"""SELECT name, state, expires_at, last_activity_at FROM `tabAI Session` WHERE name = %s FOR UPDATE""",
+		(session_name,),
+		as_dict=True,
+	)
+	if not rows:
+		return False
+	now = utcnow()
+	if _expiry_reason(rows[0], _settings(), now) not in (None, "ai_session_idle"):
+		return False
+	frappe.db.set_value(SESSION_DOCTYPE, session_name, "last_activity_at", now, update_modified=False)
+	return True
+
+
 def validate_session(session: Document, *, require_verified: bool = False) -> None:
 	"""Refuse an ended, expired (idle/absolute) or (if required) unverified session; touch activity."""
 	now = utcnow()

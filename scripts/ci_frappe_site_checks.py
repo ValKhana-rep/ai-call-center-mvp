@@ -453,6 +453,9 @@ def residue_offender_queries() -> dict[str, list[Query]]:
     queries.update(
         {
             "AI-CALL TP Call Log (id AI-CALL-%)": [("TP Call Log", {"id": [like, "AI-CALL-%"]}, n)],
+            "AI-CRM-CALL CRM Call Log (id AI-CRM-CALL-%)": [
+                ("CRM Call Log", {"id": [like, "AI-CRM-CALL-%"]}, n)
+            ],
             "AI call summary Comments": [
                 (
                     "Comment",
@@ -577,6 +580,10 @@ def check_residue() -> None:
         # CALL-01 tests (test_call01_log_call.py): AI call logs and their Info summaries.
         "AI-CALL TP Call Log (id AI-CALL-%)": frappe.db.count(
             "TP Call Log", {"id": ["like", "AI-CALL-%"]}
+        ),
+        # S1-7 (test_s17_call_logs.py): the CRM Call Log written at connect for each AI call.
+        "AI-CRM-CALL CRM Call Log (id AI-CRM-CALL-%)": frappe.db.count(
+            "CRM Call Log", {"id": ["like", "AI-CRM-CALL-%"]}
         ),
         "AI call summary Comments": frappe.db.count(
             "Comment",

@@ -10,6 +10,8 @@
   "ticket",
   "staff_user",
   "escalation_operation",
+  "call_key",
+  "escalation",
   "token_hash",
   "state_section",
   "status",
@@ -51,6 +53,19 @@
    "fieldname": "escalation_operation",
    "fieldtype": "Data",
    "label": "Escalation Operation"
+  },
+  {
+   "description": "Call key (the AI Session external_session_ref) of the escalation this grant was issued for (notifications.md §6).",
+   "fieldname": "call_key",
+   "fieldtype": "Data",
+   "label": "Call Key",
+   "search_index": 1
+  },
+  {
+   "description": "Escalation number n of call_key this grant belongs to (desk-methods.md §4; Sol round 5).",
+   "fieldname": "escalation",
+   "fieldtype": "Int",
+   "label": "Escalation"
   },
   {
    "description": "sha256 of the handoff token; the token itself is never stored.",

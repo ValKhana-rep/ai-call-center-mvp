@@ -370,11 +370,13 @@ async def test_the_usage_line_has_numbers_and_labels_only(caplog: pytest.LogCapt
     (record,) = [r for r in caplog.records if r.name == "receptionist.usage"]
     line = record.getMessage()
     assert line == (
-        "call usage: provider=gemini-live model=gemini-3.8-live duration_s=61.20 replies=2 "
-        "e2e_latency_mean_s=1.50 e2e_latency_max_s=2.00 llm_in=1200 llm_in_audio=900 "
+        "call usage: room=unbound provider=gemini-live model=gemini-3.8-live duration_s=61.20 "
+        "replies=2 e2e_latency_mean_s=1.50 e2e_latency_max_s=2.00 llm_in=1200 llm_in_audio=900 "
         "llm_in_text=300 llm_out=450 llm_out_audio=400 llm_out_text=50 llm_out_reasoning=7 "
-        "errors=rate_limit(fatal):1 cost_usd=unavailable allowance_remaining=unavailable "
-        "first_audio_s=unavailable"
+        "errors=rate_limit(fatal):1 cost_usd=unavailable guard_cum_usd=unavailable "
+        "guard_events=unavailable generations=unavailable max_prompt=unavailable "
+        "unmetered_generations=unavailable unarmed_usage=unavailable "
+        "allowance_remaining=unavailable first_audio_s=unavailable"
     )
     for forbidden in (*MARKERS, secret_text, "WORDS-THE-MODEL-SAID", GOOGLE_KEY):
         assert forbidden not in line

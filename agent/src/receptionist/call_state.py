@@ -174,20 +174,24 @@ GUARDS: Final[dict[str, Guard]] = {
     # older check than the one pending.
     "verify_stale": lambda c, e, s, now: c.verify == "none" or e.check != c.verify_seq,
     "cap_epoch_stale": lambda c, e, s, now: e.epoch != c.epoch,
-    "sid_stale": lambda c, e, s, now: e.sid is not None
-    and _party_for_event(c, e).sid is not None
-    and e.sid != _party_for_event(c, e).sid,
+    "sid_stale": lambda c, e, s, now: (
+        e.sid is not None
+        and _party_for_event(c, e).sid is not None
+        and e.sid != _party_for_event(c, e).sid
+    ),
     "duplicate_identity": lambda c, e, s, now: e.reason == cc.REASON_DUPLICATE_IDENTITY,
     "client_initiated": lambda c, e, s, now: e.reason == cc.REASON_CLIENT_INITIATED,
     "transient": lambda c, e, s, now: e.reason in cc.TRANSIENT_REASONS,
     # A recipient count of None means the count is unknown: the invite path is used (still
     # bounded by the initial hold), so only an explicit zero is "no recipients".
-    "live_with_recipients": lambda c, e, s, now: e.live is True
-    and (e.recipients is None or e.recipients > 0)
-    and c.escalations < s.max_escalations,
-    "live_no_recipients": lambda c, e, s, now: e.live is True
-    and e.recipients == 0
-    and c.escalations < s.max_escalations,
+    "live_with_recipients": lambda c, e, s, now: (
+        e.live is True
+        and (e.recipients is None or e.recipients > 0)
+        and c.escalations < s.max_escalations
+    ),
+    "live_no_recipients": lambda c, e, s, now: (
+        e.live is True and e.recipients == 0 and c.escalations < s.max_escalations
+    ),
     "at_cap": lambda c, e, s, now: e.live is True and c.escalations >= s.max_escalations,
     "not_live": lambda c, e, s, now: e.live is False,
     "verify_ai": lambda c, e, s, now: c.verify == "ai",
@@ -202,11 +206,13 @@ GUARDS: Final[dict[str, Guard]] = {
     "hold_window_exhausted": lambda c, e, s, now: _remaining_window(c, s, now) <= 0,
     "retry_left": lambda c, e, s, now: c.recovery_attempt < s.recovery_start_attempts,
     "no_retry_left": lambda c, e, s, now: c.recovery_attempt >= s.recovery_start_attempts,
-    "rejoin_allowed": lambda c, e, s, now: not c.staff.present
-    and cc.TIMER_STAFF_GRACE in c.timers
-    and e.identity is not None
-    and e.identity == c.staff.identity
-    and c.rejoins < 2,
+    "rejoin_allowed": lambda c, e, s, now: (
+        not c.staff.present
+        and cc.TIMER_STAFF_GRACE in c.timers
+        and e.identity is not None
+        and e.identity == c.staff.identity
+        and c.rejoins < 2
+    ),
 }
 
 

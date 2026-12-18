@@ -20,7 +20,7 @@ def _machine() -> CallStateMachine:
     return CallStateMachine(table=load_table())
 
 
-def _ok(result: object) -> object:
+def _ok[T](result: T | Refused) -> T:
     assert not isinstance(result, Refused), result
     return result
 
