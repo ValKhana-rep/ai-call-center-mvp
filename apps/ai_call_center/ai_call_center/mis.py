@@ -414,14 +414,15 @@ METRICS: tuple[Metric, ...] = (
 		"Escalated and joined by staff",
 		"count",
 		"AI Action Log",
-		"Calls with an escalation.requested and a staff.joined lifecycle row, by the call's first row (S1-10)",
+		"escalation.requested rows with a staff.joined of the same call and n, by the call's first row (S1-10)",
 	),
 	Metric(
 		"escalated_and_unanswered",
 		"Escalated and unanswered",
 		"count",
 		"AI Action Log",
-		"Calls with an escalation.requested, no staff.joined and an escalation.unanswered row (S1-10)",
+		"escalation.requested rows with no staff.joined of the same n (no recipients, unanswered, or the guest "
+		"hung up while waiting); escalated_and_joined + this = escalation.requested rows (S1-10)",
 	),
 	Metric(
 		"time_to_staff_join",
@@ -713,6 +714,24 @@ def _mean_seconds(values_ms: list[int], empty_note: str) -> Value:
 	return Value(round(total_ms / len(values_ms) / 1000.0, 2), round(total_ms / 1000.0, 2), len(values_ms))
 
 
+def escalation_outcomes(calls: dict[str, list[tuple[str, dict[str, Any]]]]) -> tuple[int, int]:
+	"""``(joined, unanswered)`` over every ``escalation.requested`` row (events.md §5, Council C4).
+
+	An escalation is joined when a ``staff.joined`` of the same call carries the same ``n``; every other
+	escalation is unanswered, including one the guest ended while it waited. So the two sum to the number
+	of ``escalation.requested`` rows."""
+	joined = unanswered = 0
+	for events in calls.values():
+		answered = {data.get("n") for event, data in events if event == "staff.joined"}
+		for event, data in events:
+			if event == "escalation.requested":
+				if data.get("n") in answered:
+					joined += 1
+				else:
+					unanswered += 1
+	return joined, unanswered
+
+
 def lifecycle_values(calls: dict[str, list[tuple[str, dict[str, Any]]]]) -> dict[str, Value]:
 	"""Call-lifecycle KPI values over the calls of one period (pure; events.md §5)."""
 	facts = [lifecycle.call_facts(events) for events in calls.values()]
@@ -722,9 +741,10 @@ def lifecycle_values(calls: dict[str, list[tuple[str, dict[str, Any]]]]) -> dict
 	waits = [f.wait_ms for f in facts if f.wait_ms is not None]
 	initial = [ms for f in facts for kind, ms in f.holds if kind == "initial"]
 	staff = [ms for f in facts for kind, ms in f.holds if kind == "staff"]
+	joined_escalations, unanswered_escalations = escalation_outcomes(calls)
 	return {
-		"escalated_and_joined": Value(sum(1 for f in escalated if f.joined)),
-		"escalated_and_unanswered": Value(sum(1 for f in escalated if f.unanswered and not f.joined)),
+		"escalated_and_joined": Value(joined_escalations),
+		"escalated_and_unanswered": Value(unanswered_escalations),
 		"time_to_staff_join": _mean_seconds(waits, no_join),
 		"hold_time_initial": _mean_seconds(initial, _("no initial hold in the period")),
 		"hold_time_staff": _mean_seconds(staff, _("no staff hold in the period")),

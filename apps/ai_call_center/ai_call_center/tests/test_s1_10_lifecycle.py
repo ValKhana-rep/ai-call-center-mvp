@@ -55,14 +55,14 @@ FULL_CALL: tuple[tuple[str, dict], ...] = (
 	("staff.invited", {"attempt": 1}),
 	("hold.started", {"kind": "initial"}),
 	("hold.ended", {"kind": "initial", "how": "joined", "duration_ms": 9000}),
-	("staff.joined", {"wait_ms": 12000, "attempt": 1}),
+	("staff.joined", {"n": 1, "wait_ms": 12000, "attempt": 1}),
 	("hold.started", {"kind": "staff"}),
 	("hold.warned", {}),
 	("hold.ended", {"kind": "staff", "how": "resume", "duration_ms": 4000}),
 	("staff.left", {"how": "left"}),
 	("ai.recovered", {"reason": "staff_left", "gap_ms": 900}),
 	("escalation.requested", {"n": 2, "live_recipients": 0}),
-	("escalation.unanswered", {"reason": "no_recipients", "waited_ms": 0}),
+	("escalation.unanswered", {"n": 2, "reason": "no_recipients", "waited_ms": 0}),
 	("escalation.capped", {}),
 	("returned_to_ai", {}),
 	("recovery.failed", {"attempts": 2}),
@@ -77,6 +77,7 @@ FULL_CALL: tuple[tuple[str, dict], ...] = (
 			"hold_ms": 8000,
 			"escalations": 2,
 			"recovered": 1,
+			"model_sessions": 1,
 		},
 	),
 )
@@ -120,7 +121,9 @@ class LifecycleRulesTests(FrappeTestCase):
 		with self.assertRaises(boundary.InvalidRequest):
 			lifecycle.check_data("interaction.completed", {})  # C5: removed, so unknown
 		with self.assertRaises(boundary.InvalidRequest):
-			lifecycle.check_data("staff.joined", {"wait_ms": 1})  # attempt missing
+			lifecycle.check_data("staff.joined", {"n": 1, "wait_ms": 1})  # attempt missing
+		with self.assertRaises(boundary.InvalidRequest):
+			lifecycle.check_data("staff.joined", {"wait_ms": 1, "attempt": 1})  # n missing (events.md §2)
 		with self.assertRaises(boundary.InvalidRequest):
 			lifecycle.check_data("call.connected", {"ticket": "HD-0001"})  # not a listed field
 
@@ -129,10 +132,10 @@ class LifecycleRulesTests(FrappeTestCase):
 			("hold.ended", {"kind": "initial", "how": "hangup", "duration_ms": 1}),  # enum outside the list
 			("staff.invited", {"attempt": 3}),  # n of 1 or 2
 			("staff.invited", {"attempt": True}),  # a bool is not an enum value here
-			("staff.joined", {"wait_ms": -1, "attempt": 1}),  # below zero
-			("staff.joined", {"wait_ms": 1.5, "attempt": 1}),  # not an integer
-			("staff.joined", {"wait_ms": True, "attempt": 1}),  # a bool is not an integer
-			("staff.joined", {"wait_ms": lifecycle.MAX_MS + 1, "attempt": 1}),  # above the cap
+			("staff.joined", {"n": 1, "wait_ms": -1, "attempt": 1}),  # below zero
+			("staff.joined", {"n": 1, "wait_ms": 1.5, "attempt": 1}),  # not an integer
+			("staff.joined", {"n": 1, "wait_ms": True, "attempt": 1}),  # a bool is not an integer
+			("staff.joined", {"n": 1, "wait_ms": lifecycle.MAX_MS + 1, "attempt": 1}),  # above the cap
 		)
 		for event, data in bad:
 			with self.subTest(event=event, data=data), self.assertRaises(boundary.InvalidRequest):
@@ -359,7 +362,7 @@ class LifecycleWriteTests(FrappeTestCase):
 		for seq, (event, data) in enumerate(
 			(
 				("escalation.requested", {"n": 1, "live_recipients": 0}),
-				("escalation.unanswered", {"reason": "no_recipients", "waited_ms": 0}),
+				("escalation.unanswered", {"n": 1, "reason": "no_recipients", "waited_ms": 0}),
 				(
 					"call.ended",
 					{
@@ -371,6 +374,7 @@ class LifecycleWriteTests(FrappeTestCase):
 						"hold_ms": 0,
 						"escalations": 1,
 						"recovered": 0,
+						"model_sessions": 1,
 					},
 				),
 			),
@@ -384,7 +388,7 @@ class LifecycleWriteTests(FrappeTestCase):
 		finally:
 			frappe.set_user("Administrator")
 		self.assertEqual(_total(rows, "escalated_and_joined")["value"], 1)
-		self.assertEqual(_total(rows, "escalated_and_unanswered")["value"], 1)
+		self.assertEqual(_total(rows, "escalated_and_unanswered")["value"], 2)
 		self.assertEqual(_total(rows, "abandon_rate")["value"], 50.0)
 		self.assertEqual(_total(rows, "unanswered_rate")["value"], 50.0)
 		self.assertEqual(_total(rows, "recovery_rate")["value"], 50.0)

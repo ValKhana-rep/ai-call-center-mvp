@@ -246,8 +246,6 @@ def log_call(
 # --- S1-10: call lifecycle events (docs/receptionist/contracts/events.md) ----------------------------
 
 
-
-
 def _seq(value: Any) -> int:
 	"""Integer >= 1 (events.md §3): a bool, a string or a float is refused."""
 	if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 2**31 - 1:

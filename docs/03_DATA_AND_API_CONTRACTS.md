@@ -123,7 +123,7 @@ The Appointment, its Event, the `AI Operation`, the `AI Action Log` row and the 
 
 ## Events / n8n payload contract
 
-Event types: `ticket.created`, `ticket.updated`, `ticket.assigned`, `ticket.escalated`, `ticket.resolved`, `appointment.booked`, `appointment.changed`, `appointment.cancelled`, `customer.updated`, `interaction.completed`, `callback.requested`, `followup.requested`.
+Event types: `ticket.created`, `ticket.updated`, `ticket.assigned`, `ticket.escalated`, `ticket.resolved`, `appointment.booked`, `appointment.changed`, `appointment.cancelled`, `customer.updated`, `callback.requested`, `followup.requested`.
 
 ```json
 {
