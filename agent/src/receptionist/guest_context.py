@@ -127,9 +127,7 @@ def _block(body: str) -> str:
     return f"{CHAT_HEADER}\n{body}\n{CHAT_FOOTER}"
 
 
-def build_context_block(
-    history: Sequence[Mapping[str, str]], dropped_turns: int = 0
-) -> str:
+def build_context_block(history: Sequence[Mapping[str, str]], dropped_turns: int = 0) -> str:
     """The fenced chat block for one guest call, or ``""`` when the block would be empty.
 
     ``history`` items are ``{"role": "guest" | "wren", "text": str}`` and must already be validated

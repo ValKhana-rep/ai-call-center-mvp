@@ -33,7 +33,7 @@ EMPTY_TIMEOUT_S: Final = 30  # a room nobody joined closes soon after the 120 s 
 DEPARTURE_TIMEOUT_S: Final = 660
 
 # --- size limits --------------------------------------------------------------------------------
-CONTEXT_CAP_BYTES: Final = 16384  # the whole fenced block, fence lines included
+CONTEXT_CAP_BYTES: Final = 16384  # the fenced block body, fence lines excluded
 GUEST_BODY_MAX: Final = 65536  # request body; the shared handoff route keeps its own 1 KB check
 ADMISSION_MIN: Final = 16
 ADMISSION_MAX: Final = 2048

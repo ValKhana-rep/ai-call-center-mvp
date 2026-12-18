@@ -410,10 +410,13 @@ async def test_late_recovery_session_closed_after_retry() -> None:
     await settle()
     assert sup.machine.state == cc.STATE_AI_ACTIVE
     assert sup.ai_session is ports.starts[1]
+    unpublished_before = ports.unpublished
     ports.gate.set()  # the first start finishes after its timeout
     await settle()
     assert ports.log.count("session.close") == 1  # the late session, and only it, is closed
     assert "recovery.late_session_closed" in ports.audits
+    # The live AI's audio stays published: the late session must not unpublish it.
+    assert ports.unpublished == unpublished_before
     assert sup.ai_session is ports.starts[1]
     assert sup.machine.state == cc.STATE_AI_ACTIVE
 
