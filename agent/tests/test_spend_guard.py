@@ -262,7 +262,7 @@ def test_a_tool_only_generation_with_no_usage_ends_the_call_after_the_watchdog()
     # No assistant message is ever committed: the start of the generation arms the watchdog.
     _, session, stops, timers = make_guard()
     start_generation(session)
-    assert timers.delays() == [630.0, 10.0]
+    assert timers.delays() == [630.0, 70.0]
     timers.run_last()  # the watchdog
     assert stops == ["usage-missing"]
 
@@ -276,7 +276,7 @@ def test_matched_usage_clears_the_generation_and_the_watchdog_is_then_inert() ->
     assert stops == []
     start_generation(session)  # the next generation starts cleanly
     assert stops == []
-    assert timers.delays() == [630.0, 10.0]
+    assert timers.delays() == [630.0, 70.0]
 
 
 @pytest.mark.parametrize("kind", ["stt_metrics", "tts_metrics", "eou_metrics", "vad_metrics"])
@@ -295,7 +295,7 @@ def test_a_barge_in_second_generation_while_the_first_is_unmetered_continues() -
     start_generation(session)
     start_generation(session)
     assert stops == []
-    assert timers.delays() == [630.0, 10.0, 10.0]
+    assert timers.delays() == [630.0, 70.0, 70.0]
 
 
 def test_a_third_outstanding_generation_ends_the_call() -> None:
@@ -362,7 +362,7 @@ def test_a_speech_handle_that_never_reaches_the_model_does_not_arm() -> None:
 def test_a_generation_created_arms_one_watchdog_per_generation() -> None:
     _, session, stops, timers = make_guard()
     session.rt.emit("generation_created", SimpleNamespace(user_initiated=True))
-    assert timers.delays() == [630.0, 10.0]
+    assert timers.delays() == [630.0, 70.0]
     timers.run_last()
     assert stops == ["usage-missing"]
 
@@ -380,11 +380,11 @@ def test_a_realtime_session_created_after_attach_is_bound_on_first_speech() -> N
     late = FakeRealtime()
     session.current_agent = SimpleNamespace(realtime_llm_session=late)
     session.emit("speech_created", SimpleNamespace(source="generate_reply", user_initiated=False))
-    assert timers.delays() == [630.0, 10.0]  # its first generation is armed once
+    assert timers.delays() == [630.0, 70.0]  # its first generation is armed once
     session.emit("speech_created", SimpleNamespace(source="generate_reply", user_initiated=False))
-    assert timers.delays() == [630.0, 10.0]
+    assert timers.delays() == [630.0, 70.0]
     late.emit("generation_created", SimpleNamespace(user_initiated=False))
-    assert timers.delays() == [630.0, 10.0, 10.0]
+    assert timers.delays() == [630.0, 70.0, 70.0]
     assert guard.bind_current() is False
     assert stops == []
 
@@ -647,7 +647,7 @@ def test_the_greeting_in_production_order_is_armed_once_and_metered() -> None:
     assert timers.delays() == [630.0]  # bound, not armed
     assert guard.bound
     late.emit("generation_created", SimpleNamespace(user_initiated=True))
-    assert timers.delays() == [630.0, 10.0]  # armed exactly once
+    assert timers.delays() == [630.0, 70.0]  # armed exactly once
     session.emit("metrics_collected", usage_event(100, 10, request_id="greeting"))
     for delay, fn in timers.calls:
         if delay == 630.0:  # the max-duration timer would end any call
@@ -695,3 +695,133 @@ def test_stop_is_a_no_op_after_close() -> None:
     guard.close()
     guard.stop("max-duration")
     assert stops == []
+
+
+class VirtualLoop:
+    """A scheduler with a clock: ``advance`` runs the due timers in order, like the event loop."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.pending: list[tuple[float, int, Callable[[], None], TimerHandle]] = []
+        self._n = 0
+
+    def clock(self) -> float:
+        return self.now
+
+    def __call__(self, delay: float, fn: Callable[[], None]) -> TimerHandle:
+        self._n += 1
+        handle = TimerHandle()
+        self.pending.append((self.now + delay, self._n, fn, handle))
+        return handle
+
+    def advance(self, seconds: float, *, skip_max_duration: bool = True) -> None:
+        end = self.now + seconds
+        while True:
+            due = sorted(
+                (p for p in self.pending if p[0] <= end and not p[3].cancelled),
+                key=lambda p: (p[0], p[1]),
+            )
+            if skip_max_duration:
+                due = [p for p in due if p[0] != 630.0]  # the 630 s max-duration timer
+            if not due:
+                break
+            item = due[0]
+            self.pending.remove(item)
+            self.now = item[0]
+            item[2]()
+        self.now = end
+
+
+def make_timed_guard() -> tuple[CallSpendGuard, FakeSession, list[str], VirtualLoop]:
+    stops: list[str] = []
+    loop = VirtualLoop()
+    guard = CallSpendGuard(
+        spend_settings(), "room-1", end_call=stops.append, clock=loop.clock, schedule=loop
+    )
+    session = FakeSession()
+    guard.attach(session)
+    guard.bind_current()
+    return guard, session, stops, loop
+
+
+def agent_state(old: str, new: str) -> SimpleNamespace:
+    return SimpleNamespace(old_state=old, new_state=new)
+
+
+def test_a_long_reply_with_usage_at_turn_complete_does_not_stop_in_production_order() -> None:
+    guard, session, stops, loop = make_timed_guard()
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))  # guest speaking
+    session.emit("agent_state_changed", agent_state("listening", "thinking"))
+    session.emit("agent_state_changed", agent_state("thinking", "speaking"))
+    loop.advance(15.0)  # 15 s from arming to the end of the reply: past the 10 s watchdog
+    assert stops == []
+    session.emit("agent_state_changed", agent_state("speaking", "listening"))
+    loop.advance(9.0)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    loop.advance(30.0)
+    assert stops == []
+    assert guard.summary()["unmetered_generations"] == 0
+
+
+def test_usage_that_never_arrives_after_the_reply_stops_after_the_watchdog() -> None:
+    _, session, stops, loop = make_timed_guard()
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    session.emit("agent_state_changed", agent_state("listening", "speaking"))
+    loop.advance(15.0)
+    session.emit("agent_state_changed", agent_state("speaking", "listening"))
+    loop.advance(9.9)
+    assert stops == []
+    loop.advance(0.2)
+    assert stops == ["usage-missing"]
+
+
+def test_a_generation_that_never_speaks_hits_the_backstop() -> None:
+    _, session, stops, loop = make_timed_guard()
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    loop.advance(69.9)
+    assert stops == []
+    loop.advance(0.2)  # usage_watchdog_s 10 + the 60 s reply allowance
+    assert stops == ["usage-missing"]
+
+
+def test_a_state_change_that_is_not_a_finished_reply_does_not_restart_deadlines() -> None:
+    _, session, stops, loop = make_timed_guard()
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    session.emit("agent_state_changed", agent_state("initializing", "listening"))
+    session.emit("agent_state_changed", agent_state("listening", "thinking"))
+    loop.advance(69.9)
+    session.emit("agent_state_changed", agent_state("listening", "listening"))
+    loop.advance(0.2)
+    assert stops == ["usage-missing"]  # still the backstop deadline from arming
+
+
+def test_the_third_generation_still_stops_at_arm_time_with_the_deadlines_in_play() -> None:
+    _, session, stops, loop = make_timed_guard()
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    loop.advance(5.0)
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    assert stops == ["usage-missing"]
+
+
+def test_the_max_duration_timer_still_ends_the_call() -> None:
+    _, session, stops, loop = make_timed_guard()
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    loop.advance(631.0, skip_max_duration=False)
+    assert stops == ["max-duration"]
+
+
+def test_each_generation_logs_its_arm_and_its_retire_age_numerically(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, session, _, loop = make_timed_guard()
+    with caplog.at_level(logging.INFO, logger=SPEND_LOGGER):
+        loop.advance(3.0)
+        session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+        loop.advance(12.5)
+        session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    messages = [r.getMessage() for r in caplog.records]
+    assert "call generation: room=room-1 serial=1 t=3.0" in messages
+    turn = next(m for m in messages if m.startswith("call usage turn:"))
+    assert " serial=1 age_s=12.5 " in turn

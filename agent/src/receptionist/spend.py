@@ -35,6 +35,19 @@ REALTIME_METRICS_TYPE = "realtime_model_metrics"
 # Generations that may be awaiting their usage event at once (a barge-in overlaps two).
 MAX_UNMETERED = 2
 
+# Extra seconds a generation that is armed but never speaks may stay unmetered before the backstop
+# deadline ends the call: usage_watchdog_s plus this. Gemini sends usage at turn_complete, after
+# the whole spoken reply (livekit-plugins-google realtime_api.py:1657-1658: "gemini delays
+# turn_complete until it thinks client-side playback finished"), and a reply is at most
+# max_output_tokens (~2048 tokens, about 80 s of audio at the observed ~25 tokens/s, in practice
+# 10-15 s). 60 s covers a long reply that is still playing; it only bounds a generation that never
+# reaches the speaking -> listening transition (a tool-only generation, L-32).
+USAGE_REPLY_ALLOWANCE_S = 60.0
+
+# `AgentStateChangedEvent.old_state` / `new_state` values (livekit-agents 1.8.12
+# voice/events.py:328 and :338-342): "initializing", "idle", "listening", "thinking", "speaking".
+_REPLYING_STATES = ("speaking", "thinking")
+
 # The call's single scheduling primitive. It may return a handle with ``cancel()`` (asyncio's
 # ``TimerHandle`` does); a scheduler that returns nothing is tolerated, the closed flag then
 # makes the callbacks inert.
@@ -133,6 +146,10 @@ class CallSpendGuard:
         self._closed = False
         self._charged_unmetered = 0
         self._timers: list[Any] = []
+        # serial -> (clock time armed, deadline token, deadline handle). The token makes a
+        # replaced deadline inert even if its handle cannot be cancelled.
+        self._armed: dict[int, tuple[float, int, Any]] = {}
+        self._deadline_token = 0
         self._rt_session: Any = None
         self._max_prompt = 0
         self._stopped = False
@@ -220,8 +237,18 @@ class CallSpendGuard:
         self.observe(getattr(event, "metrics", event))
 
     def _on_state(self, event: Any) -> None:
-        # Subscribed so the guard sees agent state; no decision reads it yet.
-        del event
+        """The reply finished (speaking or thinking -> listening): start every deadline afresh.
+
+        Gemini reports usage at turn_complete, after the whole spoken reply, so the usage
+        deadline of an unmetered generation can only start counting once that reply is over.
+        """
+        if self._stopped or self._closed:
+            return
+        old = getattr(event, "old_state", None)
+        if getattr(event, "new_state", None) != "listening" or old not in _REPLYING_STATES:
+            return
+        for item in list(self._unmetered):
+            self._arm_deadline(item[0], float(self._settings.usage_watchdog_s))
 
     def _on_speech(self, event: Any) -> None:
         # A speech handle is NOT a generation (it can be interrupted before the model is called),
@@ -258,14 +285,42 @@ class CallSpendGuard:
         if self._cum + self._cut_reserve() >= self._settings.ceiling_usd:
             self.stop("spend-ceiling")
             return
-        self._set_timer(
-            float(self._settings.usage_watchdog_s),
-            lambda: self._check_watchdog(serial),
+        now = self._clock()
+        logger.info(
+            "call generation: room=%s serial=%d t=%.1f", self._room, serial, now - self._started
+        )
+        # Backstop: a generation that never speaks (and so never goes speaking -> listening)
+        # still cannot stay unmetered for ever. A reply that finishes restarts it at the watchdog.
+        self._arm_deadline(
+            serial, float(self._settings.usage_watchdog_s) + USAGE_REPLY_ALLOWANCE_S, armed_at=now
         )
 
-    def _check_watchdog(self, serial: int) -> None:
-        # The generation is still unmetered after the watchdog: its cost is unobserved.
+    def _arm_deadline(self, serial: int, delay: float, armed_at: float | None = None) -> None:
+        previous = self._armed.get(serial)
+        if armed_at is None:
+            armed_at = previous[0] if previous else self._clock()
+        if previous is not None:
+            cancel = getattr(previous[2], "cancel", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception as exc:  # the token below makes the old deadline inert anyway
+                    logger.warning("call spend timer not cancelled (%s)", type(exc).__name__)
+        self._deadline_token += 1
+        token = self._deadline_token
+        handle = (self._schedule_fn or _call_later)(
+            delay, lambda: self._check_watchdog(serial, token)
+        )
+        if handle is not None:
+            self._timers.append(handle)
+        self._armed[serial] = (armed_at, token, handle)
+
+    def _check_watchdog(self, serial: int, token: int) -> None:
+        # The generation is still unmetered after its deadline: its cost is unobserved.
         if self._stopped or self._closed:
+            return
+        armed = self._armed.get(serial)
+        if armed is None or armed[1] != token:  # retired, or replaced by a later deadline
             return
         if any(item[0] == serial for item in self._unmetered):
             self.stop("usage-missing")
@@ -284,31 +339,34 @@ class CallSpendGuard:
         self._cum += usd
         self._events += 1
         self._seq += 1
+        retired: tuple[int, float] | None = None
         request = getattr(metrics, "request_id", None)
         if isinstance(request, str) and request:
             previous = self._seen_requests.get(request)
             self._seen_requests[request] = self._seq
             if previous is None:
                 self._generations += 1
-                self._match_generation()
+                retired = self._match_generation()
             elif self._unmetered and self._unmetered[0][1] < previous:
                 # The plugin stamps every usage message with the *current* generation's id
                 # (realtime_api.py:1806-1840), so a late message for an older turn repeats the
                 # newer turn's id. A repeat that finds a serial armed before the last event with
                 # that id is then the usage of that serial, not a duplicate.
-                self._match_generation()
+                retired = self._match_generation()
         else:
             self._generations += 1
-            self._match_generation()
+            retired = self._match_generation()
         self._max_prompt = max(self._max_prompt, split["prompt"])
         s = self._settings
         logger.info(
-            "call usage turn: room=%s n=%d gen=%d prompt=%d in_audio=%d in_text=%d in_cached=%d "
+            "call usage turn: room=%s n=%d gen=%d serial=%s age_s=%s prompt=%d in_audio=%d in_text=%d in_cached=%d "
             "in_other=%d out_audio=%d out_text=%d out_reasoning=%d out_other=%d "
             "event_usd=%.6f cum_usd=%.6f ceiling_usd=%g",
             self._room,
             self._events,
             self._generations,
+            retired[0] if retired else "none",
+            f"{retired[1]:.1f}" if retired else "none",
             split["prompt"],
             split["in_audio"],
             split["in_text"],
@@ -334,14 +392,27 @@ class CallSpendGuard:
         turns = max(2, len(self._unmetered) + 1)
         return turns * self.reserve_usd / 2
 
-    def _match_generation(self) -> None:
-        """A new response id (or an id-less event) is the usage of the oldest open generation."""
+    def _match_generation(self) -> tuple[int, float] | None:
+        """A new response id (or an id-less event) is the usage of the oldest open generation.
+
+        Returns the retired serial and its age in seconds, or None when none was open.
+        """
         if self._unmetered:
-            self._unmetered.popleft()
-        else:
-            # Usage with no generation open: a turn the activity never announced (drain or
-            # handoff, agent_activity.py:2461). Counted so the canary shows it.
-            self._unarmed_usage += 1
+            serial = self._unmetered.popleft()[0]
+            armed = self._armed.pop(serial, None)
+            if armed is not None:
+                cancel = getattr(armed[2], "cancel", None)
+                if callable(cancel):
+                    try:
+                        cancel()
+                    except Exception as exc:  # a retired serial's deadline is inert anyway
+                        logger.warning("call spend timer not cancelled (%s)", type(exc).__name__)
+                return serial, max(self._clock() - armed[0], 0.0)
+            return serial, 0.0
+        # Usage with no generation open: a turn the activity never announced (drain or
+        # handoff, agent_activity.py:2461). Counted so the canary shows it.
+        self._unarmed_usage += 1
+        return None
 
     def stop(self, reason: str) -> None:
         """End the call once. The session stops generating audio first (best effort)."""
