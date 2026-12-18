@@ -12,9 +12,12 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any
+from unittest import mock
 
 import pytest
 from livekit.agents import JobExecutorType, room_io
@@ -52,11 +55,11 @@ JSON = "application/json"
 VALIDATE = "handoff.validate"
 
 
-def settings(port: int = 8787) -> HandoffSettings:
+def settings(port: int = 8787, staff_origins: tuple[str, ...] = (ORIGIN,)) -> HandoffSettings:
     return HandoffSettings(
         host="127.0.0.1",
         port=port,
-        staff_origin=ORIGIN,
+        staff_origins=staff_origins,
         livekit_api_key=Secret("MARKER-livekit-key"),
         livekit_api_secret=Secret("MARKER-livekit-secret-synthetic-0123456789"),
     )
@@ -543,6 +546,7 @@ def test_a_worker_refuses_to_start_when_another_process_holds_the_handoff_port()
         with pytest.raises(handoff_endpoint.HandoffPortInUse, match="another worker process"):
             agent_module.check_handoff_port(_env(port))
     agent_module.check_handoff_port(_env(port))  # the port is free again: this worker holds it
+    stop_worker_listeners()
     agent_module.check_handoff_port({})  # endpoint disabled: nothing is checked
     agent_module.check_handoff_port(
         {"HANDOFF_ENDPOINT_ENABLED": "true"}
@@ -1367,3 +1371,95 @@ async def test_the_held_port_serves_calls_and_stays_held_between_them(
         host = handoff_endpoint._hosts[handoff_endpoint._key(config)]
         assert len(host.router) == 0 and host._loop is not None  # the listener stayed up, empty
         await host.stop()  # test cleanup: the worker itself never stops it
+
+
+# --- S1-2: the listener is always on from worker start, with zero calls ------------------------
+
+ORIGIN_WEBSITE = "https://website.example"
+
+
+def stop_worker_listeners() -> None:
+    """Stops every listener a test started with :func:`handoff_endpoint.start_worker_listener`."""
+    hosts = list(handoff_endpoint._hosts.values())
+    handoff_endpoint._hosts.clear()
+    for host in hosts:
+        asyncio.run(host.stop())
+
+
+def send(port: int, method: str, origin: str | None, body: bytes | None = None) -> tuple[int, str]:
+    """One real HTTP request to the listener (the listener runs on its own thread, so a blocking
+    client call is fine). Returns the status and the ``Access-Control-Allow-Origin`` echo."""
+    headers = {"Content-Type": JSON}
+    if origin is not None:
+        headers["Origin"] = origin
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{handoff_endpoint.ROUTE}",
+        data=body,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as reply:  # noqa: S310 - loopback test URL
+            return reply.status, reply.headers.get("Access-Control-Allow-Origin") or ""
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers.get("Access-Control-Allow-Origin") or ""
+
+
+def test_the_listener_starts_with_the_worker_and_serves_refusals_before_any_call() -> None:
+    port = free_port()
+    s = settings(port, (ORIGIN, ORIGIN_WEBSITE))
+    try:
+        handoff_endpoint.start_worker_listener(s)
+        assert not can_bind(port)  # held and listening before any call exists
+        assert len(handoff_endpoint._hosts[handoff_endpoint._key(s)].router) == 0
+        assert send(port, "POST", ORIGIN, post("never-issued")) == (403, ORIGIN)
+        assert send(port, "OPTIONS", ORIGIN) == (204, ORIGIN)
+    finally:
+        stop_worker_listeners()
+
+
+def test_the_listener_stays_up_after_a_call_registers_and_leaves() -> None:
+    port = free_port()
+    s = settings(port)
+    try:
+        handoff_endpoint.start_worker_listener(s)
+        host = handoff_endpoint._hosts[handoff_endpoint._key(s)]
+        asyncio.run(_register_then_leave(host))  # the call left; nothing is registered
+        assert not can_bind(port)  # the worker still holds the port
+        assert send(port, "POST", ORIGIN, post("never-issued")) == (403, ORIGIN)
+    finally:
+        stop_worker_listeners()
+
+
+async def _register_then_leave(host: Any) -> None:
+    """A call registers on the always-on listener, then withdraws; the listener stays up."""
+    entry = host.router.register(mock.Mock())
+    await host.release(entry)
+    assert len(host.router) == 0 and not host.closing
+
+
+def test_multi_origin_exact_match_and_unknown_origins_are_refused() -> None:
+    port = free_port()
+    s = settings(port, (ORIGIN, ORIGIN_WEBSITE))
+    try:
+        handoff_endpoint.start_worker_listener(s)
+        body = post("never-issued")
+        assert send(port, "POST", ORIGIN, body) == (403, ORIGIN)
+        assert send(port, "POST", ORIGIN_WEBSITE, body) == (403, ORIGIN_WEBSITE)
+        assert send(port, "OPTIONS", ORIGIN_WEBSITE) == (204, ORIGIN_WEBSITE)
+        for origin in (None, "https://evil.example", "https://website.example.evil", "*", "null"):
+            status, echoed = send(port, "POST", origin, body)
+            assert (status, echoed) == (403, "")
+            assert send(port, "OPTIONS", origin) == (403, "")
+    finally:
+        stop_worker_listeners()
+
+
+def test_the_listener_is_not_started_unless_the_endpoint_is_enabled() -> None:
+    try:
+        agent_module.check_handoff_port({"HANDOFF_STAFF_ORIGINS": ORIGIN})  # flag absent
+        agent_module.check_handoff_port({"HANDOFF_ENDPOINT_ENABLED": "false"})
+        assert not handoff_endpoint._hosts
+        assert not handoff_endpoint._held
+    finally:
+        stop_worker_listeners()

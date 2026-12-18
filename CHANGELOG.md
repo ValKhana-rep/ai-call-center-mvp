@@ -24,6 +24,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(receptionist): voice worker container and always-on handoff listener
+
+- **Worker container (S1-2).** `deploy/compose/Containerfile.receptionist` runs `agent/` as a non-root, read-only, rootless compose service with pinned uv (`deploy/pins.json` `receptionist`, read through `deploy/lib/pins.py`), no secrets in the image (read-only files under `/run/secrets`), a healthcheck and `compose down` as rollback. `deploy/build-receptionist.sh` builds it. Nothing is deployed.
+- **Always-on listener.** With `HANDOFF_ENDPOINT_ENABLED=true` the worker binds and starts the handoff listener at worker start, with zero calls registered (every request refused until a call registers). It stays up when calls end. It is still off by default.
+- **Exact origin list.** `HANDOFF_STAFF_ORIGINS` (comma-separated, at most 8, exact, no wildcards) replaces the single origin for the Desk and the website's connected origin; `HANDOFF_STAFF_ORIGIN` still works alone; both together are refused.
+
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
 - **Finding (S-2, PR #81 review triage).** When the T17 egress shape check replaced a completed Flow tool result with `flow_result_shape`, the request had no error set, so `boundary.after_request` wrote the X-08 success row for a result the model never received.

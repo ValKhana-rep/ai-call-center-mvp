@@ -353,3 +353,33 @@ Both scripts compare first and write only what differs, so a re-run changes noth
 - An existing `webserver_host` or `webserver_port` with another value is replaced by `backend` and `8000`.
 
 Tests: `tests/test_deploy_realtime.py` (the helper, the postcheck realtime checks with a stub `frappe`, and static checks of `create-site.sh`, the README and the env template) and the realtime cases in `tests/test_deploy_refresh.py` (behavioural, stubbed docker and compose). No Docker, site or Frappe test is involved.
+
+## 12. Voice worker container (receptionist, S1-2)
+
+The AI receptionist's LiveKit worker (`agent/`) runs as a rootless container on the Hub instead of a workstation. Code and configuration only: nothing here is deployed by this change.
+
+- **Build:** `bash deploy/build-receptionist.sh` builds the image from [`compose/Containerfile.receptionist`](compose/Containerfile.receptionist) (context allowlist: `compose/Containerfile.receptionist.dockerignore`). Its pins (`receptionist.*`, and the shared `image.python_base`) are read through `lib/pins.py`. uv is the version `agent/pyproject.toml` requires, fetched by its pinned SHA-256. The script prints the value for `RECEPTIONIST_IMAGE`.
+- **Run:** [`compose/compose.receptionist.yaml`](compose/compose.receptionist.yaml) (one service, `receptionist`). It runs as UID 10001 with a read-only root filesystem, all capabilities dropped and `no-new-privileges`; it uses no host network; `restart: unless-stopped`; a healthcheck.
+- **Ports and network:** the handoff listener is published only on the host loopback (`127.0.0.1:RECEPTIONIST_HANDOFF_PORT`). Inside the container it binds `HANDOFF_ENDPOINT_HOST` = `RECEPTIONIST_LISTEN_ADDRESS`, a fixed address on the private `receptionist` network. The worker refuses wildcard addresses by design. The worker also joins the external `frappe_default` network (Frappe must be up first) to reach Frappe by service name. The Hub's HTTPS front (W1) proxies to the loopback port.
+- **Listener lifecycle:** with `HANDOFF_ENDPOINT_ENABLED=true` the worker holds the port and starts the listener when it starts, before any call; with zero calls every request is refused (403). The default is off (`HANDOFF_ENDPOINT_ENABLED=false` in compose, and off in code).
+- **Origins:** `HANDOFF_STAFF_ORIGINS` is a comma-separated list of exact origins (the Desk origin and the website's connected origin), at most 8, no wildcards, lower-cased and de-duplicated. `HANDOFF_STAFF_ORIGIN` (one origin) is still accepted; setting both is refused.
+- **Secrets:** never in the compose file or the env file. Put one read-only file per variable into `RECEPTIONIST_SECRETS_DIR` (names: `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `FRAPPE_RECEPTIONIST_API_KEY`, `FRAPPE_RECEPTIONIST_API_SECRET`, `FRAPPE_TRUSTED_RUNTIME_API_KEY`, `FRAPPE_TRUSTED_RUNTIME_API_SECRET`). The entrypoint loads them at start and prints nothing. Values come through request_secret only.
+
+Environment names and placeholders (values are never committed):
+
+| Name | Where | Placeholder |
+| --- | --- | --- |
+| `RECEPTIONIST_IMAGE` | compose | printed by `build-receptionist.sh` |
+| `RECEPTIONIST_ENV_FILE` | compose | `<uncommitted non-secret env file>` |
+| `RECEPTIONIST_SECRETS_DIR` | compose | `<host directory, one file per secret>` |
+| `RECEPTIONIST_SUBNET` | compose | `<private /29 or larger>` |
+| `RECEPTIONIST_LISTEN_ADDRESS` | compose | `<fixed address inside RECEPTIONIST_SUBNET>` |
+| `RECEPTIONIST_HANDOFF_PORT` | compose | `<port, same as HANDOFF_ENDPOINT_PORT>` |
+| `HANDOFF_ENDPOINT_ENABLED` | compose / env file | `false` by default |
+| `HANDOFF_ENDPOINT_HOST` | env file | `<same as RECEPTIONIST_LISTEN_ADDRESS>` |
+| `HANDOFF_ENDPOINT_PORT` | env file | `<same as RECEPTIONIST_HANDOFF_PORT>` |
+| `HANDOFF_STAFF_ORIGINS` | env file | `<https://desk-origin>,<https://website-origin>` |
+| `FRAPPE_BASE_URL` and the other agent variables | env file | see `agent/.env.example` |
+
+- **Run order:** Frappe stack up → `build-receptionist.sh` → `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`.
+- **Rollback:** `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> down`. Nothing else depends on the service; the call path falls back to no handoff.

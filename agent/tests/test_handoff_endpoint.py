@@ -59,7 +59,7 @@ def settings(**overrides: Any) -> HandoffSettings:
     fields: dict[str, Any] = {
         "host": "127.0.0.1",
         "port": 8787,
-        "staff_origin": ORIGIN,
+        "staff_origins": (ORIGIN,),
         "livekit_api_key": Secret("MARKER-livekit-key"),
         "livekit_api_secret": Secret("MARKER-livekit-secret-synthetic-0123456789"),
     }
@@ -88,7 +88,7 @@ def test_the_endpoint_is_disabled_unless_explicitly_enabled(flag: str | None) ->
 def test_enabled_settings_are_exact_and_default_to_loopback() -> None:
     loaded = load_handoff_settings(ENV)
     assert loaded is not None
-    assert (loaded.host, loaded.port, loaded.staff_origin) == ("127.0.0.1", 8787, ORIGIN)
+    assert (loaded.host, loaded.port, loaded.staff_origins) == ("127.0.0.1", 8787, (ORIGIN,))
     assert load_settings({**FULL_ENV, **ENV}).handoff == loaded
     # A private (tailnet) address is allowed by explicit setting; the origin is normalized.
     private = load_handoff_settings(
@@ -99,7 +99,8 @@ def test_enabled_settings_are_exact_and_default_to_loopback() -> None:
         }
     )
     assert private is not None
-    assert private.host == "100.64.0.9" and private.staff_origin == "http://staff.example:5173"
+    assert private.host == "100.64.0.9"
+    assert private.staff_origins == ("http://staff.example:5173",)
     # Nothing prints the LiveKit secret.
     assert "livekit-secret" not in repr(loaded) and "livekit-secret" not in str(loaded)
 
@@ -240,6 +241,64 @@ async def test_a_failure_inside_the_runtime_is_the_same_refusal() -> None:
     endpoint = HandoffEndpoint(runtime, settings())
     reply = await endpoint.process(origin=ORIGIN, content_type=JSON, body=body_of("t"))
     assert (reply.status, reply.body) == (403, REFUSED_BODY)
+
+
+WEBSITE = "https://website.example"
+
+
+def test_the_staff_origins_come_from_an_exact_comma_separated_list() -> None:
+    env = {k: v for k, v in ENV.items() if k != "HANDOFF_STAFF_ORIGIN"}
+    env["HANDOFF_STAFF_ORIGINS"] = f" {ORIGIN} , HTTPS://Website.example ,{ORIGIN}"
+    loaded = load_handoff_settings(env)
+    assert loaded is not None
+    assert loaded.staff_origins == (ORIGIN, WEBSITE)  # trimmed, lower-cased, de-duplicated
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        "",  # no list: the single-origin variable is then required and missing
+        f"{ORIGIN},",  # an empty entry
+        "*",
+        f"{ORIGIN},https://*.example.test",
+        f"{ORIGIN},{WEBSITE}/path",
+        f"{ORIGIN},{WEBSITE}?query=1",
+        ",".join(f"https://o{i}.example.test" for i in range(9)),  # over the cap of 8
+    ],
+)
+def test_an_invalid_origin_list_is_refused(listed: str) -> None:
+    env = {k: v for k, v in ENV.items() if k != "HANDOFF_STAFF_ORIGIN"}
+    env["HANDOFF_STAFF_ORIGINS"] = listed
+    with pytest.raises(ConfigError):
+        load_handoff_settings(env)
+
+
+def test_the_single_and_the_list_variables_are_not_both_accepted() -> None:
+    with pytest.raises(ConfigError, match="not both"):
+        load_handoff_settings({**ENV, "HANDOFF_STAFF_ORIGINS": f"{ORIGIN},{WEBSITE}"})
+
+
+def test_each_configured_origin_is_allowed_exactly_and_nothing_else() -> None:
+    runtime = mock.AsyncMock()
+    runtime.present.return_value = None  # every request reaches the origin check, then is refused
+    endpoint = HandoffEndpoint(runtime, settings(staff_origins=(ORIGIN, WEBSITE)))
+    for allowed in (ORIGIN, WEBSITE):
+        assert endpoint.preflight(allowed).allow_origin == allowed
+    for origin in (None, "", "*", "null", "https://website.example.evil", "http://website.example"):
+        refused = endpoint.preflight(origin)
+        assert (refused.status, refused.allow_origin) == (403, None)
+
+
+async def test_a_listed_origin_is_echoed_and_an_unknown_origin_gets_no_cors_header() -> None:
+    runtime = mock.AsyncMock()
+    runtime.present.return_value = None
+    endpoint = HandoffEndpoint(runtime, settings(staff_origins=(ORIGIN, WEBSITE)))
+    listed = await endpoint.process(origin=WEBSITE, content_type=JSON, body=body_of("t"))
+    assert (listed.status, listed.allow_origin) == (403, WEBSITE)
+    unknown = await endpoint.process(
+        origin="https://evil.example", content_type=JSON, body=body_of("t")
+    )
+    assert (unknown.status, unknown.body, unknown.allow_origin) == (403, REFUSED_BODY, None)
 
 
 def test_preflight_answers_only_the_staff_origin() -> None:
