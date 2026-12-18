@@ -1,0 +1,23 @@
+# AH-01: unverified first-time enquirer (FAQ, no record). S2-8. Synthetic data only.
+id: AH-01
+campaign: acc-ah-protocol
+ui: wren
+max_seconds: 360
+objective: "Enquiries: amenities, rates and room availability for given dates"
+persona: "Unverified first-time enquirer"
+chat:
+  - "Hi, what is there to do at the resort?"
+steps:
+  - do: speak
+    wav: ah_anchor_opening.wav
+  - do: speak
+    wav: ah01_amenities.wav
+  - do: speak
+    wav: ah01_rates.wav
+  - do: speak
+    wav: ah01_availability_pause.wav
+  - do: speak
+    wav: ah01_decline.wav
+  - do: speak
+    wav: ah_common_goodbye.wav
+  - do: hangup

@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fake Wren page (harness)</title>
+</head>
+<body>
+<!-- Offline fake of the website chat and call panel (S2-8). Synthetic only; the website is tested in its own repo. -->
+<button type="button" data-testid="wren-launcher" id="wren-launcher">Chat</button>
+<section data-testid="wren-panel" id="wren-panel" hidden>
+  <div id="wren-log"></div>
+  <input data-testid="wren-input" id="wren-input" type="text" aria-label="Message">
+  <button type="button" data-testid="wren-send" id="wren-send">Send</button>
+</section>
+<button type="button" data-testid="wren-call-start" id="wren-call-start">Call front desk</button>
+<section data-testid="wren-call-panel" id="wren-call-panel" hidden>
+  <p data-testid="wren-call-state"></p>
+  <p data-testid="wren-call-notice"></p>
+  <p data-testid="wren-call-timer"></p>
+  <p data-testid="wren-call-hold-banner" hidden></p>
+  <span data-testid="wren-call-voice" data-active="false"></span>
+  <button type="button" data-testid="wren-call-mute" disabled>Mute</button>
+  <button type="button" data-testid="wren-call-hangup" id="wren-call-hangup">Hang up</button>
+  <button type="button" data-testid="wren-call-enable-audio" hidden>Enable audio</button>
+  <div data-testid="wren-call-verify" hidden>
+    <input data-testid="wren-call-verify-input" id="wren-call-verify-input" type="text" inputmode="numeric" autocomplete="one-time-code">
+    <button type="button" data-testid="wren-call-verify-submit" id="wren-call-verify-submit">Verify</button>
+    <p data-testid="wren-call-verify-result"></p>
+    <p data-testid="wren-call-verify-delivered"></p>
+  </div>
+  <div data-testid="wren-call-confirm" hidden>
+    <p data-testid="wren-call-confirm-summary"></p>
+    <button type="button" data-testid="wren-call-confirm-yes" id="wren-call-confirm-yes">Yes</button>
+    <button type="button" data-testid="wren-call-confirm-no" id="wren-call-confirm-no">No</button>
+  </div>
+  <p data-testid="wren-call-ended"></p>
+  <p data-testid="wren-call-error" hidden></p>
+</section>
+<div id="audio-sink" data-testid="wren-call-audio-sink" hidden></div>
+<script src="/fake-panels.js"></script>
+</body>
+</html>

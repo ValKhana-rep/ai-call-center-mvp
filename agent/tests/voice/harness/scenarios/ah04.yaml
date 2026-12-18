@@ -1,0 +1,32 @@
+# AH-04: verified booking with one change of mind before Confirm, plus a dining request. S2-8. Synthetic data only.
+id: AH-04
+campaign: acc-ah-protocol
+ui: wren
+max_seconds: 360
+objective: "Book a spa treatment (changing the time once before Confirm) and request a restaurant table in the same call"
+persona: "G-011 (S3-12 synthetic guest), verified returning guest"
+chat:
+  - "Do you have spa treatments and dinner?"
+steps:
+  - do: speak
+    wav: ah_anchor_opening.wav
+  - do: speak
+    wav: ah04_identity.wav
+  - do: speak
+    wav: ah_anchor_verification_entry.wav
+  - do: verify_code
+  - do: snapshot
+    label: after-verify
+  - do: speak
+    wav: ah04_spa.wav
+  - do: speak
+    wav: ah04_change_time.wav
+  - do: confirm
+    answer: "yes"
+  - do: speak
+    wav: ah04_dining.wav
+  - do: speak
+    wav: ah04_dining_pass_on.wav
+  - do: speak
+    wav: ah_common_goodbye.wav
+  - do: hangup

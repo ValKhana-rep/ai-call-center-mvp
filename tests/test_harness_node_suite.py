@@ -15,7 +15,7 @@ import pytest
 
 HARNESS = Path(__file__).resolve().parents[1] / "agent" / "tests" / "voice" / "harness"
 INSTALL_TIMEOUT_S = 600
-TEST_TIMEOUT_S = 600
+TEST_TIMEOUT_S = 900
 TAIL_LINES = 80
 
 

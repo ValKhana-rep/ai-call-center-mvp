@@ -26,7 +26,7 @@ test("ACC_CHROME_PATH set to an absolute path is used as given; a relative value
 test("no workstation path is hard-coded in run-call.mjs or the portable helpers", async () => {
   const { readFileSync: read } = await import("node:fs");
   const harness = new URL("..", import.meta.url);
-  for (const f of ["run-call.mjs", "lib/portable.mjs", "lib/container-log.mjs"]) {
+  for (const f of ["run-call.mjs", "lib/portable.mjs", "lib/container-log.mjs", "lib/panels.mjs", "lib/admission.mjs", "lib/call-token-route.mjs", "lib/round-manifest.mjs", "round-manifest.mjs", "lib/staff.mjs", "lib/ah-steps.mjs", "lib/ah-guards.mjs", "lib/fake-site.mjs", "fake-site/fake-panels.js", "fake-site/wren.html", "fake-site/desk.html"]) {
     const src = read(new URL(f, harness), "utf8");
     assert.doesNotMatch(src, /LOCALAPPDATA|ms-playwright|chrome-win64|icacls|C:\\\\Users/, `${f} carries a host path`);
   }

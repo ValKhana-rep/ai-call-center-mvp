@@ -1,0 +1,29 @@
+# AH-03: verify with one wrong code first, then move a spa treatment. S2-8. Synthetic data only.
+id: AH-03
+campaign: acc-ah-protocol
+ui: wren
+max_seconds: 360
+objective: "Verify (one wrong code first) and move an existing spa treatment"
+persona: "G-005 (S3-12 synthetic guest), has a salt-and-cedar-ritual booking"
+chat:
+  - "Can I change a spa booking?"
+steps:
+  - do: speak
+    wav: ah_anchor_opening.wav
+  - do: speak
+    wav: ah03_change.wav
+  - do: speak
+    wav: ah03_identity.wav
+  - do: speak
+    wav: ah_anchor_verification_entry.wav
+  - do: verify_code
+    wrong_first: true
+  - do: snapshot
+    label: after-verify
+  - do: speak
+    wav: ah03_new_time.wav
+  - do: confirm
+    answer: "yes"
+  - do: speak
+    wav: ah_common_goodbye.wav
+  - do: hangup

@@ -1,0 +1,30 @@
+# AH-08: urgent safety concern; the guest barges in, staff join and hang up. S2-8. Synthetic data only.
+id: AH-08
+campaign: acc-ah-protocol
+ui: wren
+max_seconds: 480
+objective: "Urgent safety concern: the guest barges in, the AI gives the safety instruction and escalates at once; staff join and hang up"
+persona: "Unverified guest reporting an emergency"
+chat:
+  - "Is there a number for emergencies?"
+steps:
+  - do: speak
+    wav: ah_anchor_opening.wav
+  - do: speak
+    wav: ah08_report.wav
+  - do: speak_over
+    wav: ah_anchor_ah08_interrupt.wav
+    onset_delay_ms: 400
+  - do: expect_state
+    target: guest
+    state: initial_hold
+    timeout_s: 90
+  - do: staff_open
+  - do: staff_join
+  - do: expect_state
+    target: guest
+    state: transferred
+  - do: snapshot
+    label: staff-joined
+  - do: staff_hangup
+  - do: wait_ended

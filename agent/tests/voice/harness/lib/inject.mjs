@@ -41,6 +41,11 @@ function micShim() {
   };
 }
 
+// The remote sink: the Wren sink by contract (#audio-sink), or the Desk sink (testid only). S2-8 section 3.2.
+function remoteSink() {
+  return document.getElementById("audio-sink") || document.querySelector('[data-testid="acc-call-audio-sink"]');
+}
+
 function remoteRecorder() {
   const tracks = [];
   window.__accRec = { tracks };
@@ -80,7 +85,7 @@ function remoteRecorder() {
     for (const m of muts) {
       for (const n of m.addedNodes) {
         if (n.nodeType === 1 && n.tagName === "AUDIO") {
-          const sink = document.getElementById("audio-sink");
+          const sink = remoteSink();
           if (sink && sink.contains(n)) {
             n.dataset.accRecIndex = String(tracks.length);
             start(n);
@@ -93,14 +98,58 @@ function remoteRecorder() {
     }
   });
   const attach = () => {
-    const sink = document.getElementById("audio-sink");
+    const sink = remoteSink();
     if (sink) obs.observe(sink, { childList: true });
     else setTimeout(attach, 50);
   };
   attach();
 }
 
+// Panel state recorder (S2-8 section 3.2). Every 50 ms it records the call panels (Wren guest, Desk staff) when their
+// state tuple changes, and the agent voice flag when it changes. Changes are caught between the harness's own 250 ms
+// polls, so no transition is lost. Capped at 5000 entries; past the cap the overflow flag is set and the run fails.
+function stateRecorder() {
+  const MAX = 5000;
+  const states = [];
+  window.__accStates = states;
+  window.__accStatesOverflow = false;
+  const last = new Map();
+  const push = (entry) => {
+    if (states.length >= MAX) { window.__accStatesOverflow = true; return; }
+    states.push(entry);
+  };
+  const NOTICE = { "wren-call-panel": "wren-call-notice", "acc-call-panel": "acc-call-notice" };
+  const PANELS = '[data-testid="wren-call-panel"],[data-testid="acc-call-panel"]';
+  const VOICES = '[data-testid="wren-call-voice"],[data-testid="acc-call-voice"]';
+  setInterval(() => {
+    for (const el of document.querySelectorAll(PANELS)) {
+      const testid = el.getAttribute("data-testid");
+      const noticeEl = document.querySelector('[data-testid="' + NOTICE[testid] + '"]');
+      const notice = noticeEl ? noticeEl.textContent.trim() : "";
+      const state = el.dataset.callState ?? "";
+      const hold = el.dataset.hold ? el.dataset.hold : "none";
+      const floor = el.dataset.floor ?? "";
+      const epoch = el.dataset.epoch ?? "";
+      const key = [state, hold, floor, epoch, notice].join("|");
+      if (last.get(testid) !== key) {
+        last.set(testid, key);
+        push({ testid, state, hold, floor, epoch, notice, t: performance.now() });
+      }
+    }
+    for (const el of document.querySelectorAll(VOICES)) {
+      const testid = el.getAttribute("data-testid");
+      const active = el.dataset.active === "true";
+      const key = "voice|" + active;
+      if (last.get(testid) !== key) {
+        last.set(testid, key);
+        push({ testid, active, t: performance.now() });
+      }
+    }
+  }, 50);
+}
+
 export const INIT_SCRIPTS = [
   `(${micShim.toString()})();`,
   `(${remoteRecorder.toString()})();`,
+  `(${stateRecorder.toString()})();`,
 ];

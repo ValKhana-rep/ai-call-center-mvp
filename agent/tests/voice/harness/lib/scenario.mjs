@@ -3,6 +3,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import YAML from "yaml";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID, LEGACY_MAX_CALL_SECONDS } from "./campaigns.mjs";
+import { validateWrenScenario } from "./ah-scenario.mjs";
 import { validateContextStep } from "./context.mjs";
 
 export const ALLOWED_ACTIONS = new Set(["wait_agent", "speak", "verify_code", "click", "expect_visible", "expect_rpc", "snapshot", "hangup", "expect_context_used"]);
@@ -20,6 +21,8 @@ export function maxCallSecondsRange(doc) {
 // Loads and validates one scenario. Every speak step must name a WAV listed in wavs/manifest.json.
 export function loadScenario(path, wavDir) {
   const doc = YAML.parse(readFileSync(path, "utf8"));
+  // ui: wren (S2-8) scenarios have their own format and rules; the legacy path below is unchanged.
+  if (doc?.ui === "wren") return validateWrenScenario(doc, wavDir);
   const errors = [];
   if (!doc || typeof doc.id !== "string") errors.push("id missing");
   const campaigns = new Set([LEGACY_CAMPAIGN_ID, AH_CAMPAIGN.id]);
@@ -67,7 +70,8 @@ const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
 export function assertLiveWavs(doc, wavDir, now = new Date()) {
   const manifest = JSON.parse(readFileSync(join(wavDir, "manifest.json"), "utf8").replace(/^﻿/, ""));
   for (const s of doc.steps) {
-    if (s.do !== "speak") continue;
+    // speak_over (ui: wren) plays a WAV too: the same live gate applies (S2-8 section 4.2).
+    if (s.do !== "speak" && s.do !== "speak_over") continue;
     const entry = manifest.wavs.find((w) => w.file === s.wav);
     if (!entry) throw new Error(`live run refused: ${s.wav} is not in the manifest`);
     if (entry.placeholder === true) throw new Error(`live run refused: ${s.wav} is a placeholder; regenerate from the run params`);

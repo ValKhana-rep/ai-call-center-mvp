@@ -13,7 +13,7 @@ import {
   TTS_MODEL, STT_MODEL, BRAIN_MODEL, BRAIN_ALLOW, GEMINI_TTS_FALLBACK_FLAG,
 } from "../lib/caller-models.mjs";
 import {
-  ANCHORS, REPO_ROOT, renderAnchors, assertAnchorText, normalizeToWav16k, readManifest, assertOutDir, pcmToWav, resolvePcmRate,
+  ALL_AH_CLIPS, ANCHORS, REPO_ROOT, renderAnchors, assertAnchorText, normalizeToWav16k, readManifest, assertOutDir, pcmToWav, resolvePcmRate,
   voiceLabel, parseArgs, main,
 } from "../../wavs/gen_wavs.mjs";
 import { describeWav, describeWavBytes } from "../lib/wavs.mjs";
@@ -669,4 +669,16 @@ test("readKeyUsage reads data.usage with a Bearer key, and refuses a missing fig
   assert.equal(fetchFn.calls[0].init.headers.Authorization, `Bearer ${KEY}`);
   const none = async () => ({ ok: true, status: 200, json: async () => ({ data: {} }) });
   await assert.rejects(() => readKeyUsage({ apiKey: KEY, fetchFn: none }), /no usage figure/);
+});
+
+test("T-A7 renderAnchors renders the parts clip in two requests with pause fields (mock fetch)", async () => {
+  const d = dir();
+  const clip = ALL_AH_CLIPS.filter((c) => c.parts);
+  const fetchFn = routerFetch({ speech: makePcm({ seconds: 0.5 }) });
+  await renderAnchors({ apiKey: KEY, outDir: d, anchors: clip, voice: "v1", fetchFn, ffmpegAvailable: false, now: fixedNow, ...clock() });
+  assert.equal(fetchFn.speechCalls().length, 2, "two parts, two requests");
+  const entry = readManifest(join(d, "manifest.json")).wavs.find((w) => w.file === clip[0].file);
+  assert.equal(entry.pause_ms, 500);
+  assert.equal(typeof entry.pause_at_s, "number");
+  assert.ok(existsSync(join(d, clip[0].file)));
 });

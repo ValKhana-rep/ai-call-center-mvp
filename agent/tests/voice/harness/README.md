@@ -376,6 +376,16 @@ A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize wri
 - **Operator recovery: `node run-call.mjs --reconcile <reservation_id>`.** Runs alone and charges no call. With the saved usage evidence, the entry reconciles exactly as the run would have (the total becomes the larger of its charge and the measured cost). Without evidence, the CONSERVATIVE choice applies: the entry is charged at its reserved worst case, marked `usage_missing`, and the campaign is halted until an owner clear. A reconciled entry is left unchanged (idempotent).
 - **Halt marker.** `<ledger>.halt` still refuses reservations until the owner removes it (see above). Owner resolution does not remove it.
 
+## AH protocol (S2-8)
+
+The AH protocol runs AH-01 to AH-08 through the Wren guest page and the Front Desk staff page on the Hub. It is driven by `run-call.mjs` with `ui: wren` scenarios.
+
+- **Offline rehearsal (no site, no network, no paid API).** `node run-call.mjs --fake-room --scenario ah01` (repeat for ah02..ah08) runs against the fake site with Edge (`ACC_CHROME_PATH` set to the local Chromium-based browser). Add `--fake-never-connect` for the never-connect path. Each run must end `FAKE_ROOM_PASS` (or `FAKE_ROOM_NEVER_CONNECTED` with exit 1 for the never-connect path).
+- **Live guards.** A live Wren run needs an https Wren origin listed in `ACC_ALLOWED_ORIGINS`, `ACC_AH_RUN` matching the run id, `ACC_AH_ROUND` equal to the round digit, an absolute `ACC_ADMISSION_KEY_FILE`, and `ACC_AH_WREN_CHAT=allow` (owner confirmation Q-E). Staff steps also need the Desk origin in `ACC_DESK_URL` and the staff login in the named environment variables. Values are never printed.
+- **Round manifest.** `node round-manifest.mjs` writes the eight real call keys of a round into the shared run root.
+- **Record checks.** See [RECORD-CHECKS-AND-CLEANUP.md](RECORD-CHECKS-AND-CLEANUP.md) section 2.5 for `acc_voice_records.py ah-snapshot` (before the call and after the finalize window) and `ah-check` (per call). Exit 5 means the session expired before finalization (INCOMPLETE); exit 6 means the call never connected.
+- **Tests.** `npm test` runs the unit, portable, AH and fake-room suites. T-A12 needs S2-2 merged.
+
 ## Web journeys (S3-8)
 
 The web-journey and staff-day suite (WJ-01..WJ-06) lives in `journeys/`. It drives the Helpdesk portal, the staff Desk and two guest browser contexts on Preview, with native REST only and no paid call. Its default run is an offline plan (`npm run journeys:plan`), which launches no browser. See `journeys/README.md` for the journeys, the environment key names, the guards and the exit codes.

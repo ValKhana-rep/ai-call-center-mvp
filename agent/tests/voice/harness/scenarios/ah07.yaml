@@ -1,0 +1,36 @@
+# AH-07: verified guest; nobody joins, the AI recovers and the front desk owns a callback. S2-8. Synthetic data only.
+id: AH-07
+campaign: acc-ah-protocol
+ui: wren
+max_seconds: 540
+objective: "Failed handoff: nobody joins, the AI recovers and the front desk owns a callback"
+persona: "G-015 (S3-12 synthetic guest), verified; nobody answers"
+chat:
+  - "Can someone help with a group booking?"
+steps:
+  - do: speak
+    wav: ah_anchor_opening.wav
+  - do: speak
+    wav: ah07_identity.wav
+  - do: speak
+    wav: ah_anchor_verification_entry.wav
+  - do: verify_code
+  - do: snapshot
+    label: after-verify
+  - do: speak
+    wav: ah07_transfer.wav
+  - do: expect_state
+    target: guest
+    state: initial_hold
+  - do: expect_state
+    target: guest
+    state: ai_recovery
+    timeout_s: 200
+  - do: expect_state
+    target: guest
+    state: ai_active
+  - do: speak
+    wav: ah07_callback_ok.wav
+  - do: speak
+    wav: ah_common_goodbye.wav
+  - do: hangup
