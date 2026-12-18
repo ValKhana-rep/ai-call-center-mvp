@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 from receptionist import guest_token
 from receptionist.call_binding import CallBinding
 from receptionist.guest_contract import GLOBAL_MAX_CALL_S
-from receptionist.guest_ledger import DISPATCHED
+from receptionist.guest_ledger import DISPATCHED, MeasuredUsage
 
 if TYPE_CHECKING:
     from receptionist.usage import UsageAggregate
@@ -60,12 +60,18 @@ class GuestLedgerBinder:
             logger.warning("call binding failed (%s)", type(exc).__name__)
             return None
 
-    async def settle(self, reservation_id: str, aggregate: UsageAggregate) -> None:
-        """Settle the reservation once. S1-3's finalize is idempotent and charges the reserved
-        amount (limitation L-1): the aggregate was logged once by the usage ledger and is not
-        priced here."""
-        del aggregate
+    async def connected(self, reservation_id: str) -> None:
+        """The guest's call connected: DISPATCHED -> ACTIVE. Never raises into the call."""
         try:
-            await guest_token.finish_guest(reservation_id)
+            await guest_token.guest_connected(reservation_id)
+        except Exception as exc:
+            logger.error("guest reservation not marked active (%s)", type(exc).__name__)
+
+    async def settle(self, reservation_id: str, aggregate: UsageAggregate) -> None:
+        """Settle the reservation once. S1-3's finalize is idempotent and prices the measured
+        aggregate (A-2); an aggregate that cannot be measured settles on the full reservation."""
+        try:
+            usage = MeasuredUsage.from_fields(aggregate.fields, aggregate.model_sessions)
+            await guest_token.finish_guest(reservation_id, usage)
         except Exception as exc:
             logger.error("guest reservation not settled (%s)", type(exc).__name__)

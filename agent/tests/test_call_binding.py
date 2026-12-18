@@ -91,6 +91,9 @@ class FakeBinder:
     async def settle(self, reservation_id: str, aggregate: UsageAggregate) -> None:
         return None
 
+    async def connected(self, reservation_id: str) -> None:
+        return None
+
 
 async def test_a_fake_binder_admits_the_room_it_is_bound_to() -> None:
     binding = _binding(VALID_KEY)

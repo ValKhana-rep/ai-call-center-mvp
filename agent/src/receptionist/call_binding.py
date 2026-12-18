@@ -48,6 +48,8 @@ class CallBinder(Protocol):
 
     async def settle(self, reservation_id: str, aggregate: UsageAggregate) -> None: ...
 
+    async def connected(self, reservation_id: str) -> None: ...
+
 
 class UnboundBinder:
     """The default until S1-3 is wired: no room is admitted, and settle has nothing to settle."""
@@ -57,6 +59,9 @@ class UnboundBinder:
 
     async def settle(self, reservation_id: str, aggregate: UsageAggregate) -> None:
         logger.info("ledger.settle_unbound")
+
+    async def connected(self, reservation_id: str) -> None:
+        return None
 
 
 def admit_call(room_name: str, binding: CallBinding | None) -> CallBinding | None:

@@ -3,6 +3,7 @@ shutdown order. Real supervisor where the state machine matters; fakes elsewhere
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,6 +17,7 @@ from receptionist.call_wiring import (
     FIRST_SEED_PREAMBLE,
     RECORDED_EVENTS,
     CallShutdown,
+    ConnectedOnce,
     CurrentSession,
     SupervisorEscalationGate,
     build_effects,
@@ -409,6 +411,36 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
         "frappe",
     ]
     assert shutdown.closing is True
+
+
+async def test_the_wiring_tells_the_binder_once_that_the_call_connected() -> None:
+    connected: list[str] = []
+
+    class Binder:
+        async def connected(self, reservation_id: str) -> None:
+            connected.append(reservation_id)
+
+    tasks: set[asyncio.Task[Any]] = set()
+    once = ConnectedOnce(binder=Binder(), reservation_id="res", tasks=tasks)
+    other = SimpleNamespace(audit=("ai.hold",))
+    first = SimpleNamespace(audit=("call.connected",))
+    once.observe(other)  # type: ignore[arg-type]
+    assert not tasks
+    once.observe(first)  # type: ignore[arg-type]
+    once.observe(first)  # type: ignore[arg-type]
+    await asyncio.gather(*list(tasks))
+    assert connected == ["res"]
+
+
+async def test_a_failing_binder_never_raises_into_the_call() -> None:
+    class Binder:
+        async def connected(self, reservation_id: str) -> None:
+            raise RuntimeError("boom")
+
+    tasks: set[asyncio.Task[Any]] = set()
+    once = ConnectedOnce(binder=Binder(), reservation_id="res", tasks=tasks)
+    once.observe(SimpleNamespace(audit=("call.connected",)))  # type: ignore[arg-type]
+    await asyncio.gather(*list(tasks))
 
 
 def test_the_supervisor_event_helper_is_a_real_event() -> None:

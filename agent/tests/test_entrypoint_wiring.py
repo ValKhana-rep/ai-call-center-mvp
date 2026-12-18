@@ -44,6 +44,9 @@ class _Binder:
     async def settle(self, reservation_id: str, aggregate: UsageAggregate) -> None:
         self.settled.append((reservation_id, aggregate))
 
+    async def connected(self, reservation_id: str) -> None:
+        return None
+
 
 class _Room:
     def __init__(self, name: str, events: list[str]) -> None:
