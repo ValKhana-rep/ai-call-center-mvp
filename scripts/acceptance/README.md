@@ -51,6 +51,7 @@ as a full pass while elements are missing. What each row can reach:
 | `acc_e2e15.py` | E2E-15 supporting server-boundary probes (real records) plus the optional FakeLLM test | yes (live) |
 | `acc_outage.py` | `model-outage` (E2E-14) and `container-restart` (E2E-24) | yes, plus `docker` |
 | `acc_collect.py` | Environment manifest, revisions, pins, read-only config, health | yes, plus `docker` |
+| `acc_backoffice_checks.py` | S3-7 back-office round check functions (pure, offline): KPI ground truth vs snapshot diff, n8n delivery rows, scheduled-job runs, transcript deny for Flow/Insights/n8n, no Email Queue rows, P-18 and P-19 facts. Names and counts only; no collector or CLI | no |
 | `acc_booking_config.py` | Booking settings for the Gate A drivers: REST read-back, `bench execute` fallback on 403 | yes, plus `docker` |
 | `acc_gate_a.py` | Shared helpers for Gate A drivers (`slot_id_for_local`, setup booking, aggregate status, overlap check, evidence writer) | via the client |
 | `acc_c01.py` | C-01 occupied-slot rejection probe (readback on-grid + occupied precondition, omitted from `find_slots`, 409 `slot_no_longer_available` on `propose_booking`, counts unchanged) | yes (live) |

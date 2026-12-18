@@ -872,3 +872,7 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Review fixes: the `bench` fallback runs the demo-site assertion and must list the same newest AI Sessions (name and creation, read-only, nothing written) as the HTTP read-back before its values count (round 2); unreadable holiday rows are INDETERMINATE; evidence never carries exception messages, unexpected Event names or unmasked Appointment names.
 - `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
 - Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.
+
+## Unreleased: feat(acc): back-office round check functions (S3-7)
+
+- `scripts/acceptance/acc_backoffice_checks.py`: pure check functions for KPI ground truth, n8n delivery rows, scheduled-job runs, transcript deny (Flow, Insights, n8n), Email Queue rows, and preflight P-18 and P-19. Offline tests in `tests/test_acceptance_backoffice_checks.py`. The collector and preflight wiring are separate tasks.
