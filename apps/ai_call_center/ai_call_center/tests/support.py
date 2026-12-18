@@ -98,6 +98,11 @@ PUBLISHED_METHODS = {
 		"kind": "ticket.create_ticket",
 		"events": ("ticket.created",),
 	},
+	"ai_call_center.api.dining.request_table": {
+		"keyed": True,
+		"kind": "ticket.request_table",
+		"events": ("ticket.created",),
+	},
 	"ai_call_center.api.ticket.escalate": {
 		"keyed": True,
 		"kind": "ticket.escalate",

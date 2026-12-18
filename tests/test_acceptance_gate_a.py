@@ -55,7 +55,7 @@ def _gate_settings(*, include_staff: bool = True) -> Settings:
 
 
 def _slot_from_dt(dt: str) -> str:
-    return f"slot-{dt[:10].replace('-', '')}-{dt[11:16].replace(':', '')}"
+    return f"slot-{dt[:10].replace('-', '')}-{dt[11:16].replace(':', '')}-sunrise-sound-bath"
 
 
 def _request_json_body(request: urllib.request.Request) -> dict[str, Any]:
@@ -214,7 +214,7 @@ class _GateFakeTransport(FakeSite):
                 day = str(qs.get("local_date", ["2026-12-14"])[0]).replace("-", "")
                 payload = json.loads(raw)
                 all_slots = [
-                    {"slot_id": f"slot-{day}-{hhmm}"}
+                    {"slot_id": f"slot-{day}-{hhmm}-sunrise-sound-bath"}
                     for hhmm in ("0900", "1000", "1100", "1500", "1600", "1630")
                 ]
                 payload["message"]["data"]["slots"] = [

@@ -52,7 +52,8 @@ from ai_call_center.tests.test_sec02e_verification import SEED_CUSTOMER, Verific
 # docs/12 literals (§2, §2.1, §3 "BOOK-03 booking tools").
 BASE = "/api/method/ai_call_center.api.booking."
 KEYED = {"propose_booking", "book", "reschedule", "cancel"}
-SERVICE = "consultation"
+SERVICE = "sunrise-sound-bath"
+SERVICE_MINUTES = 45  # S3-1 catalogue length (the slot grid is 30 minutes; a treatment is 45)
 RESOURCE = "agent-pool"
 KINDS = {
 	"propose_booking": "booking.propose",
@@ -90,7 +91,7 @@ OTHER_CUSTOMER = "Demo Clinic - Patient B"  # seed/04_customer.json
 
 
 def slot_id(start: datetime.datetime) -> str:
-	return f"slot-{start:%Y%m%d-%H%M}"  # docs/12 §3: slot-YYYYMMDD-HHMM, site-local
+	return f"slot-{start:%Y%m%d-%H%M}-{SERVICE}"  # S3-1: slot-YYYYMMDD-HHMM-<service_code>, site-local
 
 
 def hashed(token: str) -> str:
@@ -188,7 +189,7 @@ class BookingToolsTestCase(VerificationTestCase):
 		self.leads_before = lead_count()
 		self.addCleanup(self._restore_booking)
 		set_pool(POOL[:1])
-		self.slots: Iterator[datetime.datetime] = future_slots()
+		self.slots: Iterator[datetime.datetime] = future_slots(step_minutes=60, minutes=SERVICE_MINUTES)
 
 	def _restore_booking(self) -> None:
 		purge_appointments(ai_appointments(self.residue.users), self.started_at)
@@ -356,7 +357,7 @@ class TestHappyPaths(BookingToolsTestCase):
 		self.assertEqual((offer["service_code"], offer["resource_id"]), (SERVICE, RESOURCE))
 		self.assertEqual(get_datetime(offer["starts_at"]).replace(tzinfo=None), start)
 		self.assertEqual(
-			get_datetime(offer["ends_at"]) - get_datetime(offer["starts_at"]), datetime.timedelta(minutes=30)
+			get_datetime(offer["ends_at"]) - get_datetime(offer["starts_at"]), datetime.timedelta(minutes=SERVICE_MINUTES)
 		)
 
 		# propose -> confirm (trusted runtime) -> book.

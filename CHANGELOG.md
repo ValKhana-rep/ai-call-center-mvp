@@ -872,3 +872,14 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Review fixes: the `bench` fallback runs the demo-site assertion and must list the same newest AI Sessions (name and creation, read-only, nothing written) as the HTTP read-back before its values count (round 2); unreadable holiday rows are INDETERMINATE; evidence never carries exception messages, unexpected Event names or unmasked Appointment names.
 - `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
 - Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.
+
+## S3-1 service catalogue (Azure Haven, server)
+
+- `service_catalogue.py`: the six spa treatments (codes, names and lengths copied from the website content, 45 to 90 minutes), three dining outlets with published hours, `MAX_PARTY_SIZE` and `DINING_CATEGORY`. Prices are not stored (currency pending). Hours and holidays stay native.
+- Slot IDs are `slot-YYYYMMDD-HHMM-<service_code>`. The old grammar is refused with `slot_id_invalid`, an unknown code with `service_code_unknown`. The native `appointment_duration` is the grid step (30 minutes), not the treatment length.
+- Exact capacity: an open appointment blocks `[start, start + minutes)`, and a slot is full when the peak concurrency reaches the pool size, under the native capacity lock. The native overlap check stays as a backstop.
+- Native Event: `ends_on` is set on book and reschedule inside the same transaction.
+- Reschedule to another treatment is refused (`service_change_not_supported`).
+- `dining.request_table`: a table request is a booking-category Helpdesk ticket (Front Desk by default, Medium, Question); it creates no Appointment. MIS counts it in `tickets_created_by_ai`.
+- Seed: the availability is 08:00 to 20:00 on all seven days. The pool stays at one agent and `appointment_duration` at 30.
+- Agent tool (the `request_table` tool and the treatment codes in the agent prompt) is a follow-up PR.

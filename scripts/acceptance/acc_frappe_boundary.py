@@ -291,7 +291,7 @@ def run_boundary_probes(
     # FB-AUTH-01: unauthenticated, wrong-role, testonly GET, and MCP disabled (enable_mcp=0 + 404)
     for path in (
         "/api/method/ai_call_center.api.ping",
-        f"/api/method/{FIND_SLOTS}?service_code=consultation&local_date=2026-12-14",
+        f"/api/method/{FIND_SLOTS}?service_code=sunrise-sound-bath&local_date=2026-12-14",
         resource_path("Appointment"),
     ):
         status, _ = client.get_native(path, None)

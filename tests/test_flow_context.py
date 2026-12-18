@@ -18,7 +18,7 @@ REPO = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO / "apps" / "ai_call_center" / "ai_call_center" / "flow_context.py"
 AS_OF = "2026-12-10T12:00:00+00:00"
 PREFERENCES = ("Phone", "Email")
-APPROVED = "consultation"
+APPROVED = "sunrise-sound-bath"  # S3-1 catalogue code
 
 
 def _load() -> ModuleType:
@@ -44,7 +44,7 @@ def _served(**overrides: Any) -> dict[str, Any]:
         "preferences": PREFERENCES,
         "next_starts_at": "2026-12-14T10:30:45+00:00",
         "next_service_code": APPROVED,
-        "approved_service_code": APPROVED,
+        "approved_service_codes": frozenset({APPROVED}),
     }
     kwargs.update(overrides)
     result: dict[str, Any] = ctx.assemble(**kwargs)
@@ -72,7 +72,7 @@ def test_served_result_carries_the_anchor_context() -> None:
         "customer_on_file": True,
         "contact_preference": "Phone",
         "last_ticket_activity_on": "2026-12-01",
-        "next_appointment": {"starts_at": "2026-12-14T10:30+00:00", "service_code": "consultation"},
+        "next_appointment": {"starts_at": "2026-12-14T10:30+00:00", "service_code": "sunrise-sound-bath"},
         "as_of": AS_OF,
     }
 
@@ -115,7 +115,7 @@ def test_next_appointment_is_null_when_no_booking_is_open() -> None:
 
 @pytest.mark.parametrize("code", ["followup", "", None])
 def test_service_code_other_than_the_approved_one_is_null(code: str | None) -> None:
-    # CTX-10: only booking.SERVICE_CODE is returned; any other value gives null.
+    # CTX-10: only an approved catalogue code is returned; any other value gives null.
     result = _served(next_service_code=code)
     assert result["next_appointment"] == {
         "starts_at": "2026-12-14T10:30+00:00",
