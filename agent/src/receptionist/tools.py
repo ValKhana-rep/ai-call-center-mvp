@@ -325,20 +325,30 @@ async def escalate(
     warm_tickets: set[str] | None = None,
     *,
     handoff_enabled: bool = True,
+    category: str = "ambiguous",
     on_warm_committed: Callable[[int | None], None] | None = None,
 ) -> str:
     """Ask for human help (callback, message, simulated or warm handoff). The result reports the
     server's ``handoff_status`` verbatim; nothing here claims a handoff the server did not report
     (OC-8). With ``existing_ticket_id`` the runtime must hold a current verification, otherwise
-    nothing is sent (OC-23; the server enforces the same rule).
+    nothing is sent (OC-23; the server enforces the same rule). ``category`` (one of
+    :data:`TICKET_CATEGORIES`) sets the stored type of a new ticket on the server.
 
     ``on_warm_committed`` receives the server's ``live_recipients`` (or ``None`` when unknown) of
     each warm transfer this call committed. It is the runtime's observer only: the model-facing
     result never carries that value."""
     summary_text = _bounded(summary, TICKET_SUMMARY_MAX)
-    if request_type not in ESCALATION_REQUEST_TYPES or summary_text is None:
+    if (
+        request_type not in ESCALATION_REQUEST_TYPES
+        or summary_text is None
+        or category not in TICKET_CATEGORIES
+    ):
         return _invalid_arguments()
-    params: dict[str, Any] = {"request_type": request_type, "summary": summary_text}
+    params: dict[str, Any] = {
+        "request_type": request_type,
+        "summary": summary_text,
+        "category": category,
+    }
     if existing_ticket_id is not None and existing_ticket_id.strip():
         ticket_ref = _bounded(existing_ticket_id, TICKET_ID_MAX)
         if ticket_ref is None:
