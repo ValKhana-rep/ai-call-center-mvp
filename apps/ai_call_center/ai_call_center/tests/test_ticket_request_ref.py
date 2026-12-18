@@ -21,6 +21,7 @@ from typing import Any
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
+from frappe.utils import now_datetime
 
 from ai_call_center.ticket_request_ref import REF_FIELD, guest_scoped_value
 from helpdesk.helpdesk.doctype.hd_ticket.api import new as helpdesk_new
@@ -75,8 +76,8 @@ class TestTicketRequestRef(FrappeTestCase):
 	def setUpClass(cls) -> None:
 		super().setUpClass()
 		frappe.set_user("Administrator")
-		# DB-clock mark taken before the users exist (their role changes write audit rows after it)
-		cls._log_mark = frappe.db.sql("SELECT NOW(6)")[0][0]
+		# Mark taken before the users exist (their role changes write audit rows after it)
+		cls._log_mark = now_datetime()  # the app clock, the one that stamps creation
 		# Portal customers, not bare Website Users: Helpdesk's after_insert opens a Communication as the session user
 		cls.alice = _portal_user("ref-alice-s3-9b")
 		cls.bob = _portal_user("ref-bob-s3-9b")
