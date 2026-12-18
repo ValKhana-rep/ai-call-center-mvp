@@ -74,5 +74,12 @@
     "wkhtmltopdf_sha256_amd64": "98ba0d157b50d36f23bd0dedf4c0aa28c7b0c50fcdcdc54aa5b6bbba81a3941d",
     "wkhtmltopdf_sha256_arm64": "b6606157b27c13e044d0abbe670301f88de4e1782afca4f9c06a5817f3e03a9c",
     "tag": "ai-call-center-frappe:v16.65.0"
+  },
+  "receptionist": {
+    "_comment": "Voice worker image (Containerfile.receptionist). Its base is image.python_base. uv is the pinned uv that agent/pyproject.toml requires (required-version ==0.13.10); the SHA-256 values are the release checksums published next to each uv tarball on GitHub.",
+    "uv_version": "0.13.10",
+    "uv_sha256_linux_x64": "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c",
+    "uv_sha256_linux_arm64": "14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2",
+    "tag": "ai-call-center-receptionist:0.1.0"
   }
 }

@@ -67,6 +67,7 @@ _API_VERSION_RE = re.compile(r"v[0-9]{1,2}(?:alpha|beta)?[0-9]{0,2}")
 _SAFE_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}")
 FRAPPE_TIMEOUT_SECONDS = 5.0  # docs/12 §5: agent → ai_call_center call timeout
 HANDOFF_DEFAULT_HOST = "127.0.0.1"  # the demo's staff page and worker share one machine
+HANDOFF_MAX_ORIGINS: Final = 8  # exact browser origins one worker accepts (Desk, connected website)
 
 
 class ConfigError(ValueError):
@@ -138,18 +139,19 @@ class VoiceSettings:
 class HandoffSettings:
     """The opt-in human-handoff endpoint (HANDOFF-01). Present only when explicitly enabled.
 
-    ``staff_origin`` is the one browser origin allowed to call it; the LiveKit key and secret are
-    the worker's own (the room token the endpoint mints is signed with them)."""
+    ``staff_origins`` are the exact browser origins allowed to call it (never a wildcard); the
+    LiveKit key and secret are the worker's own (the room token the endpoint mints is signed with
+    them)."""
 
     host: str
     port: int
-    staff_origin: str
+    staff_origins: tuple[str, ...]
     livekit_api_key: Secret
     livekit_api_secret: Secret
 
     def __repr__(self) -> str:
         return (
-            f"HandoffSettings(host={self.host!r}, port={self.port}, origin={self.staff_origin!r})"
+            f"HandoffSettings(host={self.host!r}, port={self.port}, origins={self.staff_origins!r})"
         )
 
 
@@ -317,19 +319,44 @@ def _staff_origin(value: str) -> str:
         or "*" in value
     ):
         raise ConfigError(
-            "HANDOFF_STAFF_ORIGIN must be one exact origin such as http://127.0.0.1:5173"
+            "HANDOFF_STAFF_ORIGINS entries must each be one exact origin such as "
+            "http://127.0.0.1:5173"
         )
     try:
         parts.port  # noqa: B018 - validates the port
     except ValueError:
-        raise ConfigError("HANDOFF_STAFF_ORIGIN has an invalid port") from None
+        raise ConfigError("HANDOFF_STAFF_ORIGINS has an invalid port") from None
     return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def _staff_origins(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The exact origins allowed to call the handoff endpoint, in configured order without
+    duplicates. ``HANDOFF_STAFF_ORIGINS`` is a comma-separated list (the Desk origin and the
+    website's connected origin); the single-origin ``HANDOFF_STAFF_ORIGIN`` is still read when the
+    list is not set. Setting both is refused so a deployment never has two sources of truth."""
+    listed = env.get("HANDOFF_STAFF_ORIGINS", "").strip()
+    single = env.get("HANDOFF_STAFF_ORIGIN", "").strip()
+    if listed and single:
+        raise ConfigError("set HANDOFF_STAFF_ORIGINS or HANDOFF_STAFF_ORIGIN, not both")
+    if not listed:
+        return (_staff_origin(_required(env, "HANDOFF_STAFF_ORIGIN")),)
+    entries = [item.strip() for item in listed.split(",")]
+    if not all(entries):
+        raise ConfigError("HANDOFF_STAFF_ORIGINS must not contain empty entries")
+    origins: list[str] = []
+    for entry in entries:
+        origin = _staff_origin(entry)
+        if origin not in origins:
+            origins.append(origin)
+    if len(origins) > HANDOFF_MAX_ORIGINS:
+        raise ConfigError(f"HANDOFF_STAFF_ORIGINS allows at most {HANDOFF_MAX_ORIGINS} origins")
+    return tuple(origins)
 
 
 def load_handoff_settings(env: Mapping[str, str]) -> HandoffSettings | None:
     """``None`` unless ``HANDOFF_ENDPOINT_ENABLED=true``. When enabled everything else is required
-    or validated: a fixed port, one exact staff origin, a concrete bind address (loopback by
-    default; a wildcard address is refused) and the worker's LiveKit key and secret."""
+    or validated: a fixed port, exact staff origins, a concrete bind address (loopback by default;
+    a wildcard address is refused) and the worker's LiveKit key and secret."""
     flag = env.get("HANDOFF_ENDPOINT_ENABLED", "").strip().lower()
     if flag in ("", "false", "0", "no"):
         return None
@@ -348,7 +375,7 @@ def load_handoff_settings(env: Mapping[str, str]) -> HandoffSettings | None:
     return HandoffSettings(
         host=host,
         port=int(raw_port),
-        staff_origin=_staff_origin(_required(env, "HANDOFF_STAFF_ORIGIN")),
+        staff_origins=_staff_origins(env),
         livekit_api_key=Secret(_required(env, "LIVEKIT_API_KEY")),
         livekit_api_secret=Secret(_required(env, "LIVEKIT_API_SECRET")),
     )

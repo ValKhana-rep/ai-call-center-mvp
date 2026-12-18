@@ -32,6 +32,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Load journal and rollback.** `load_kb.py` writes its report journal before the first change and after each committed phase; a live load requires `report_dir`. `rollback_kb.py` undoes only the journaled phases, in reverse order, is a dry run by default, and never rewrites an article whose content changed since the load. The live load and rollback are Hub steps and were not run from this repository.
 - **Tests.** `tests/test_azure_haven_kb.py` and `tests/test_azure_haven_kb_rollback.py` run offline in the repository suite; they read only the committed dataset and price snapshot.
 
+## Unreleased: feat(receptionist): voice worker container and always-on handoff listener
+
+- **Worker container (S1-2).** `deploy/compose/Containerfile.receptionist` runs `agent/` as a non-root, read-only, rootless compose service with pinned uv (`deploy/pins.json` `receptionist`, read through `deploy/lib/pins.py`), no secrets in the image (read-only files under `/run/secrets`), a healthcheck and `compose down` as rollback. `deploy/build-receptionist.sh` builds it. Nothing is deployed.
+- **Always-on listener.** With `HANDOFF_ENDPOINT_ENABLED=true` the worker binds and starts the handoff listener at worker start, with zero calls registered (every request refused until a call registers). It stays up when calls end. It is still off by default.
+- **Exact origin list.** `HANDOFF_STAFF_ORIGINS` (comma-separated, at most 8, exact, no wildcards) replaces the single origin for the Desk and the website's connected origin; `HANDOFF_STAFF_ORIGIN` still works alone; both together are refused.
 ## Unreleased: docs(receptionist): T0-2 contracts for the AI receptionist integration (`acc-receptionist/1`)
 
 - **New `docs/receptionist/contracts/`** (task T0-2, W0c): the shared contracts both build swarms implement against, with an index, a versioning rule (version string `acc-receptionist/1`, changed only by PR; breaking changes bump to `/2`) and the task that consumes each contract.

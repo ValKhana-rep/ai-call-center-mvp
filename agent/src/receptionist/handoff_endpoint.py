@@ -39,7 +39,8 @@ run silently without a browser handoff.
 
 It is off unless ``HANDOFF_ENDPOINT_ENABLED=true`` (see
 :func:`receptionist.config.load_handoff_settings`), binds one concrete address (loopback by
-default, a wildcard address is refused), allows exactly one browser origin (never ``*``), reads at
+default, a wildcard address is refused), allows only its configured exact browser origins (never
+``*``; see :func:`receptionist.config.load_handoff_settings`), reads at
 most :data:`BODY_MAX` bytes, and attempts are capped per call by
 :class:`~receptionist.handoff.HandoffRuntime`. The ``Origin`` check stops other web pages from
 using the endpoint through a visitor's browser; the single-use handoff token (not the origin) is
@@ -113,7 +114,8 @@ class HandoffEndpoint:
     # --- logic ---------------------------------------------------------------------------------
 
     def _origin_ok(self, origin: str | None) -> bool:
-        return origin is not None and origin == self._settings.staff_origin
+        # Exact string membership: the configured origins are exact, lower-case and never wildcards.
+        return origin is not None and origin in self._settings.staff_origins
 
     def _refuse(self, origin: str | None) -> Reply:
         allowed = origin if self._origin_ok(origin) else None
@@ -221,8 +223,10 @@ class HandoffEndpoint:
             held = _held.get((self._settings.host, self._settings.port))
             if held is not None:
                 # The worker bound this port at startup (:func:`hold_handoff_port`): serve from
-                # that very socket, so the port is never released between calls.
-                site: web.BaseSite = web.SockSite(runner, held)
+                # that very socket, so the port is never released between calls. The site gets
+                # a duplicate handle: stopping the listener closes only its own handle, never the
+                # held socket object the worker owns (closing that one left the server with fd -1).
+                site: web.BaseSite = web.SockSite(runner, held.dup())
             else:
                 site = web.TCPSite(runner, self._settings.host, self._settings.port)
             await site.start()
@@ -602,7 +606,7 @@ _hosts_lock = threading.Lock()
 
 
 def _key(settings: HandoffSettings) -> tuple[str, int, str]:
-    return (settings.host, settings.port, settings.staff_origin)
+    return (settings.host, settings.port, ",".join(settings.staff_origins))
 
 
 async def _start_host(host: _Host, key: tuple[str, int, str]) -> bool:
@@ -711,3 +715,32 @@ def hold_handoff_port(settings: HandoffSettings) -> None:
             "worker process per handoff port, or disable the endpoint."
         ) from None
     _held[key] = sock
+
+
+def start_worker_listener(settings: HandoffSettings) -> None:
+    """Start the handoff listener when the worker starts, before any call exists (S1-2).
+
+    The port is held and the listener is bound here, so it is always on and every request is
+    refused until a call registers (the router has no entries). This reuses the same host, request
+    handling and registration as the first-call path (:func:`acquire_handoff_endpoint`); the only
+    change is when the listener starts. Because the port is held, the listener stays up when the
+    last call leaves.
+
+    Raises :class:`HandoffPortInUse` when the port is held by another process or the listener cannot
+    start, so a worker never runs without its always-on listener. Not for use inside a running event
+    loop: it runs its own short-lived loop, and the listener runs on its own thread."""
+    hold_handoff_port(settings)  # raises HandoffPortInUse
+    key = _key(settings)
+    host = _Host(settings)
+    with _hosts_lock:
+        _hosts[key] = host
+    started = asyncio.run(_start_host(host, key))
+    if not started:
+        with _hosts_lock:
+            sock = _held.pop((settings.host, settings.port), None)
+        if sock is not None:
+            sock.close()
+        raise HandoffPortInUse(
+            f"the handoff listener could not start on {settings.host}:{settings.port}"
+        )
+    logger.info("handoff listener started with the worker (no calls registered)")

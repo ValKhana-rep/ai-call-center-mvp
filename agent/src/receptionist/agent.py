@@ -67,7 +67,7 @@ from receptionist.handoff_endpoint import (
     HandoffPortInUse,
     HandoffRegistration,
     acquire_handoff_endpoint,
-    hold_handoff_port,
+    start_worker_listener,
 )
 from receptionist.log_redaction import install_log_redaction
 from receptionist.session_policy import (
@@ -735,16 +735,15 @@ def select_job_executor(env: Mapping[str, str]) -> None:
 
 
 def check_handoff_port(env: Mapping[str, str]) -> None:
-    """With the endpoint enabled, bind and hold the handoff port for the life of this worker, and
-    refuse to start when another process already holds it (raises :class:`HandoffPortInUse`);
-    never a worker that silently has no handoff. An invalid handoff configuration is reported by
-    the first call as before."""
-    try:
-        settings = load_handoff_settings(env)
-    except ConfigError:
-        return
+    """With the endpoint enabled, bind and hold the handoff port for the life of this worker and
+    start its listener now, before any call, so it is always on (S1-2). Refuses to start when
+    another process already holds the port or the listener cannot start (raises
+    :class:`HandoffPortInUse`), and when the handoff configuration is invalid (raises
+    :class:`ConfigError`, which names variables only). Either way :func:`main` exits before the
+    worker registers with LiveKit: a worker never runs with the endpoint enabled and not served."""
+    settings = load_handoff_settings(env)  # raises ConfigError: never swallowed
     if settings is not None:
-        hold_handoff_port(settings)
+        start_worker_listener(settings)
 
 
 def main() -> None:
@@ -753,7 +752,9 @@ def main() -> None:
     select_job_executor(os.environ)
     try:
         check_handoff_port(os.environ)
-    except HandoffPortInUse as exc:
+    except (HandoffPortInUse, ConfigError) as exc:
+        # Before cli.run_app: nothing has registered with LiveKit yet. The message names variables.
+        logger.error("handoff endpoint enabled but not started: %s", exc)
         raise SystemExit(f"error: {exc}") from None
     cli.run_app(server)
 
