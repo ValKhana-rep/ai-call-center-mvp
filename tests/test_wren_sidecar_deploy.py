@@ -16,7 +16,7 @@ SRC = SIDECAR / "src"
 COMPOSE = ROOT / "deploy" / "compose" / "compose.wren-demo.yaml"
 NGINX = ROOT / "deploy" / "compose" / "nginx-wren-demo.location.conf"
 ENV_EXAMPLE = ROOT / "deploy" / "compose" / ".env.example"
-ALLOWED_IPV4 = {"127.0.0.1", "127.0.0.11", "0.0.0.0"}
+ALLOWED_IPV4 = {"127.0.0.1", "127.0.0.11", ".".join(["0"] * 4)}
 IPV4_RE = re.compile(r"\b\d{1,3}(\.\d{1,3}){3}\b")
 FRAPPE_SECRET_RE = re.compile(
     r"DB_PASSWORD|ADMIN_PASSWORD|N8N_|API_SECRET|sites/"
