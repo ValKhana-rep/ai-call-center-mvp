@@ -1,3 +1,8 @@
+## Unreleased: harness live guard allows ui: wren (S2-8)
+
+- `liveTokenRefusal(args, { wren })`: a live run is allowed only on the `ui: wren` path, where the site asks the worker call-token endpoint and the harness mints no LiveKit token. Every legacy live path stays refused with the same message; offline runs are unchanged. `run-call.mjs` passes `{ wren }`.
+- The `ui: wren` path no longer calls `lk room delete` on a spend stop, deadline or hard close: it loads no LiveKit API key (S2-8 section 4.1), so the delete would fail silently or fall back to an operator lk profile. Wren calls end through the browser shutdown and the worker room-empty timeout (limitation logged as P-70).
+
 ## Unreleased: harness spend cap (S2-7 Sol r12, PR #120)
 
 - Spend cap for the acc-ah-protocol call campaign: fixed per-call ceiling C, reservation R = C + shared, admission on the 6.50 stop line and the 7.50 hard cap with breach allowance A. A stays null until the model's input window is cited, so nothing is admitted yet.

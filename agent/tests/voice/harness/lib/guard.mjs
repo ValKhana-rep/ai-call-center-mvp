@@ -9,8 +9,11 @@ export function debugRefusal(env = process.env) {
 }
 
 // S1-3: a live call token comes only from the worker call-token endpoint. Returns the reason for a live
-// run, or null for an offline run (which may mint with the lk CLI for local checks only).
+// run, or null when the run may go on. Offline runs may mint with the lk CLI for local checks only. A live
+// ui: wren run (S2-8) never mints: the site asks the call-token endpoint and the harness injects only the
+// campaign admission, so it passes { wren: true }. Every other live path would mint itself and stays refused.
 export const LIVE_TOKEN_REFUSAL = "live tokens come from the worker call-token endpoint";
-export function liveTokenRefusal(args) {
-  return args && args.offline ? null : LIVE_TOKEN_REFUSAL;
+export function liveTokenRefusal(args, { wren = false } = {}) {
+  if (args && args.offline) return null;
+  return wren === true ? null : LIVE_TOKEN_REFUSAL;
 }

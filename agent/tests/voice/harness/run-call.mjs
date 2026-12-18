@@ -239,8 +239,9 @@ async function main(args) {
   }
 
   // S1-3: after every input check above and before any folder, clock sample, reservation or token. A live
-  // call token comes only from the worker call-token endpoint (guest_token.py); the lk-CLI mint is offline.
-  const tokenRefusal = liveTokenRefusal(args);
+  // call token comes only from the worker call-token endpoint (guest_token.py); the lk-CLI mint is offline. A live ui: wren
+  // run is allowed here: the site asks that endpoint and the harness mints no LiveKit token.
+  const tokenRefusal = liveTokenRefusal(args, { wren });
   if (tokenRefusal) throw new Error(tokenRefusal);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const mode = args.offline ? "offline" : "live";
@@ -385,8 +386,10 @@ async function main(args) {
   // Deletes the dispatched room so the agent disconnects even if the worker ignores its room-empty timeout. Used by the spend
   // stop, the deadline and the hard close alike (Opus r1 polish). Idempotent; AH live runs only (spendRoom is bound then).
   let roomDeleted = false;
+  // ui: wren loads no LiveKit API key (S2-8 section 4.1), so it never deletes the room: an lk call without keys would
+  // fail or fall back to an operator lk profile. Wren relies on the browser shutdown and the worker room-empty timeout.
   function deleteSpendRoom() {
-    if (!spendRoom || roomDeleted || campaignId !== AH_CAMPAIGN.id) return;
+    if (wren || !spendRoom || roomDeleted || campaignId !== AH_CAMPAIGN.id) return;
     roomDeleted = true;
     deleteRoom({ room: spendRoom, env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET }, timeoutMs: 10000 }).catch(() => {});
   }
