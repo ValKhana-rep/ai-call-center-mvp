@@ -193,13 +193,15 @@ echo "Realtime settings: common ${rt_common_state}, site socketio_port ${rt_site
 # and a callback migration). The backend must mount the flow-runtime volume (it comes from the flow-server layer).
 echo "=== Flow daemon settings (flow-server service) ==="
 flow_status_out="$(backend bench flow-server status 2>/dev/null || true)"
+# key=value lines with sentinels, so an unset key is still a line (a bare command substitution would lose it)
 flow_conf="$(backend cat sites/common_site_config.json | python3 -c '
 import json, sys
 conf = json.load(sys.stdin)
-print(conf.get("flow_server_manager", ""))
-print(conf.get("flow_server_url", ""))
+print("manager=" + str(conf.get("flow_server_manager") or "unset"))
+print("url=" + str(conf.get("flow_server_url") or "unset"))
 ')"
-{ read -r flow_manager; read -r flow_url; } <<<"${flow_conf}"
+flow_manager="$(sed -n 's/^manager=//p' <<<"${flow_conf}")"
+flow_url="$(sed -n 's/^url=//p' <<<"${flow_conf}")"
 if [[ "${flow_status_out}" == "flow server running on "* ]] && [ "${flow_manager}" != supervisor ]; then
   echo "Error: a local Flow daemon is running; run deploy/flow-cutover.sh (deploy/README.md section 12) instead" >&2
   exit 1

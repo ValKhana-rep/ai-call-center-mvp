@@ -5,8 +5,13 @@ create-site.sh has no test hook, so these read the script. The realtime ordering
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CREATE_SITE = REPO_ROOT / "deploy" / "create-site.sh"
@@ -61,3 +66,64 @@ def test_no_unconditional_flow_write_remains() -> None:
     lines = [line for line in TEXT.splitlines() if "set-config -g flow_server" in line]
     assert lines, "the settings are still written when they differ"
     assert all(line.strip().startswith("if ") for line in lines), lines
+
+
+# ---- behavioural: the Flow block of create-site.sh, run on its own against stubs (POSIX only; CI runs it on Linux)
+
+FLOW_BLOCK_STUB = r"""set -euo pipefail
+LOG="$1"; COMMON="$2"
+COMPOSE_PROJECT=acc-demo
+docker() { echo "docker $*" >> "$LOG"; echo acc-demo_flow-runtime; }
+fake_compose() {
+  case "$*" in
+    *"ps -q backend"*) echo cid-backend ;;
+    *) echo "compose $*" >> "$LOG" ;;
+  esac
+}
+FRAPPE_COMPOSE=(fake_compose)
+backend() {
+  echo "backend $*" >> "$LOG"
+  case "$*" in
+    *"flow-server status"*) echo "flow server not running" ;;
+    *"common_site_config.json"*) cat "$COMMON" ;;
+  esac
+}
+"""
+
+
+def _flow_block() -> str:
+    start = TEXT.index('flow_status_out="$(backend bench flow-server status')
+    end = TEXT.index('backend bench --site "${SITE_NAME}" migrate')
+    return TEXT[start:end]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs bash (CI runs it on Linux)")
+@pytest.mark.parametrize(
+    ("common", "expect_writes"),
+    [
+        ({"redis_queue": "redis://redis-queue:6379"}, True),  # both Flow keys unset: must not exit under set -e
+        ({"redis_queue": "x", "flow_server_manager": "supervisor", "flow_server_url": "http://backend:8000"}, False),
+    ],
+    ids=["keys-unset", "keys-already-set"],
+)
+def test_the_flow_block_survives_unset_keys_and_writes_only_what_differs(
+    tmp_path: Path, common: dict[str, str], expect_writes: bool
+) -> None:
+    log = tmp_path / "calls.log"
+    log.write_text("", encoding="utf-8")
+    conf = tmp_path / "common.json"
+    conf.write_text(json.dumps(common), encoding="utf-8")
+    script = tmp_path / "flow-block.sh"
+    script.write_text(FLOW_BLOCK_STUB + _flow_block(), encoding="utf-8", newline="\n")
+    result = subprocess.run(  # noqa: S603
+        ["bash", script.as_posix(), log.as_posix(), conf.as_posix()],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    wrote = [c for c in calls if "set-config -g flow_server_" in c]
+    assert bool(wrote) is expect_writes, calls
+    assert any(c == "compose up -d --wait flow-server" for c in calls)
+    if expect_writes:
+        assert "backend bench set-config -g flow_server_manager supervisor" in calls
+        assert "backend bench set-config -g flow_server_url http://backend:8000" in calls

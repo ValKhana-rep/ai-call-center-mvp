@@ -31,6 +31,8 @@ FAKE_WRAPPER = r"""#!/usr/bin/env bash
 # Test double for the compose wrapper. Logs every call; answers from $STATE.
 S="$STATE"
 echo "dc $*" >> "$STUB_LOG"
+daemon_up() { grep -qs "flow server running" "$S"/status-*; }
+url_loopback() { case "$(cat "$S/url")" in *127.0.0.1*|*localhost*) return 0 ;; esac; return 1; }
 cmd="$1"; shift
 case "$cmd" in
   config)
@@ -79,7 +81,16 @@ case "$cmd" in
       "test -d"*) [ ! -e "$S/no-site" ]; exit $? ;;
       *"execute"*"activity"*) cat "$S/activity.json"; exit 0 ;;
       *"execute"*"migrate"*)
-        if [[ "$*" == *True* ]]; then cat "$S/migrate-apply.json"; else cat "$S/migrate-dry.json"; fi
+        # Modelled on flow_cutover.migrate: the inventory (apply False) refuses nothing; apply checks the URL and the
+        # daemon in the same order as the real code, then rewrites the loopback callback once.
+        if [[ "$*" == *True* ]]; then
+          if url_loopback; then echo '{"status": "not_configured"}'
+          elif daemon_up; then echo '{"status": "refused", "reason": "daemon_running"}'
+          elif [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-apply.json"; echo migrated > "$S/callback"
+          else echo '{"status": "nothing_to_do"}'; fi
+        else
+          if [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-dry.json"; else cat "$S/inv-migrated.json"; fi
+        fi
         exit 0 ;;
       *"execute"*"verify_sessions"*) cat "$S/verify.json"; exit 0 ;;
       *"flow-server status"*) cat "$S/status-$svc" 2>/dev/null || echo "flow server not running"; exit 0 ;;
@@ -170,6 +181,11 @@ class Stack:
             "backup": "private/backups/flow-callback-migration-20261218T000000Z",
             "manifest": MANIFEST_REL,
         }) + "\n")
+        self.put("callback", "loopback\n")  # the session meta still holds the loopback callback until the apply
+        self.put("inv-migrated.json", json.dumps({
+            "status": "dry_run", "target_host": "backend:8000", "to_rewrite": [],
+            "current": ["S0"], "other_host": [], "no_callback": [], "unreadable": [],
+        }) + "\n")
         self.put("verify.json", json.dumps({
             "status": "checked",
             "sessions": {"S0": {"load": "loaded", "callback_host": "backend:8000", "sync": "synced"}},
@@ -187,6 +203,7 @@ class Stack:
         """The state after a successful cutover: supervisor, flow-server healthy, every mount in place."""
         self.put("mgr", "supervisor\n")
         self.put("url", "http://backend:8000\n")
+        self.put("callback", "migrated\n")
         self.put("state-flow-server", "running\n")
         self.put("hstatus-flow-server", "running healthy\n")
         for svc in ("backend", "queue-short", "queue-long", "scheduler", "flow-server"):
@@ -251,6 +268,9 @@ def test_dry_run_is_the_default_and_changes_nothing(stack: Stack) -> None:
     assert not any("flow-server stop" in call for call in calls)
     assert not any(" up " in call for call in calls)
     assert not any("True" in call for call in calls), "the migration apply is printed, never executed"
+    assert "would rewrite: S0" in result.stdout, "the dry run lists the sessions it would rewrite"
+    saved = (stack.root / "state-out" / "migrate-dry-run.json").read_text(encoding="utf-8")
+    assert "S0" in saved, "the inventory is saved in dry-run mode"
     assert (stack.state / "mgr").read_text(encoding="utf-8").strip() == "local"
     assert (stack.state / "pilot").read_text(encoding="utf-8").strip() == "1"
 
@@ -281,7 +301,7 @@ def test_an_already_cut_over_stack_runs_only_the_checks(stack: Stack) -> None:
     calls = stack.calls()
     assert not any("set-config" in call for call in calls)
     assert not any(" up " in call or "flow-server stop" in call for call in calls)
-    assert any("verify_sessions" in call for call in calls), "the session check runs"
+    assert any("verify_sessions" in call and "S0" in call for call in calls), "the session check runs on S0"
 
 
 def test_the_redis_check_prints_only_same_or_differ(stack: Stack) -> None:

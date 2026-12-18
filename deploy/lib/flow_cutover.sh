@@ -45,7 +45,7 @@ conf = json.load(sys.stdin)
 manager = conf.get("flow_server_manager")
 shown = manager if manager in ("local", "supervisor") else ("unset" if manager is None else "other")
 print("manager=" + shown)
-print("url=" + str(conf.get("flow_server_url", "unset")))
+print("url=" + str(conf.get("flow_server_url") or "unset"))
 '
 }
 
@@ -78,11 +78,13 @@ name, arg = sys.argv[1], sys.argv[2]
 doc = json.load(sys.stdin)
 if name == "migrate_sids":
     result = [item["sid"] for item in doc.get("to_rewrite", [])] + list(doc.get("current", []))
+elif name == "rewrite_sids":
+    result = [item["sid"] for item in doc.get("to_rewrite", [])]
 elif name == "count":
     result = len(doc.get(arg, []))
 elif name == "verify_ok":
     sessions = doc.get("sessions", {})
-    result = doc.get("status") == "checked" and all(
+    result = doc.get("status") == "checked" and bool(sessions) and all(
         v.get("load") == "loaded" and v.get("callback_host") == arg for v in sessions.values()
     )
 else:
@@ -177,10 +179,12 @@ flow_sids_literal() {  # a Python list literal of FLOW_SIDS (ids are restricted 
 
 # ---- writes (every change goes through act) -------------------------------------------------------------------------
 
-flow_save() {  # flow_save <name> <text>: keeps a small output in FLOW_STATE_DIR; a dry run only prints the name
-  if [ "$DRY" = 1 ]; then
+flow_save() {  # flow_save <name> <text>: a read-only output in FLOW_STATE_DIR. A dry run writes it only when FLOW_SAVE_IN_DRY=1
+  # (flow-cutover.sh sets that: its state directory is the operator's own output; refresh.sh dry runs write no files).
+  if [ "$DRY" = 1 ] && [ "${FLOW_SAVE_IN_DRY:-0}" != 1 ]; then
     say "   [dry-run] would save $FLOW_STATE_DIR/$1"
   else
+    mkdir -p "$FLOW_STATE_DIR"
     printf '%s\n' "$2" > "$FLOW_STATE_DIR/$1"
   fi
 }
@@ -304,7 +308,7 @@ flow_recreate_app_services() {  # step 5 (flow-cutover.sh): the app services mou
 
 flow_migrate() {  # step 6: the callback migration, a dry run first, then the apply; sets FLOW_MANIFEST and FLOW_SIDS
   local json status
-  json=$(flow_exec_json migrate '{"apply": False}')
+  json=$(flow_exec_json migrate "{\"apply\": False, \"target_url\": \"$FLOW_URL\"}")  # inventory: read-only, refuses nothing
   if [ -z "$json" ]; then
     if [ "$DRY" = 1 ]; then warn "the callback migration dry run gave no result"; return 0; fi
     fail_changed "the callback migration dry run gave no result"
@@ -316,6 +320,7 @@ flow_migrate() {  # step 6: the callback migration, a dry run first, then the ap
     fail_changed "callback migration dry run: status $status"
   fi
   FLOW_SIDS=$(flow_query "$json" migrate_sids)
+  say "   would rewrite: $(flow_query "$json" rewrite_sids)"
   say "   callback migration dry run: to rewrite $(flow_query "$json" count to_rewrite), already current $(flow_query "$json" count current), other host $(flow_query "$json" count other_host), unreadable $(flow_query "$json" count unreadable)"
   if [ "$DRY" = 1 ]; then
     printf '  [dry-run] %s exec -T backend bench --site %s execute ai_call_center.flow_cutover.migrate --kwargs %s\n' "$DC" "$SITE" "'{\"apply\": True}'"

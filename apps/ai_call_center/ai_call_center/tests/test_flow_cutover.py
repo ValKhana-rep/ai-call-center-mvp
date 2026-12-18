@@ -20,7 +20,7 @@ import frappe
 from frappe.flow.daemon import lifecycle
 from frappe.tests.utils import FrappeTestCase
 
-from ai_call_center import flow_cutover
+from ai_call_center import flow_cutover, flow_pilot
 
 TOKEN = "tok-placeholder"
 PORT_8080_URL = f"http://localhost:8080{flow_cutover.CALLBACK_PATH}"
@@ -268,3 +268,38 @@ class TestActivity(_SiteCase):
 		self.assertEqual(result["daemon"], "down")
 		self.assertIsInstance(result["running"], int)
 		self.assertNotIn(TOKEN, json.dumps(result))
+
+
+class TestPilotSwitchAndInventory(_SiteCase):
+	def test_the_pilot_switch_is_read_with_the_strict_parser(self) -> None:
+		# "0" is what `bench set-config ... 0` writes; bool("0") is True, so the old read switched a disabled pilot on.
+		cases = [("0", False), ("false", False), (0, False), (False, False), ("1", True), ("true", True), (1, True), (True, True)]
+		for value, expected in cases:
+			with self.subTest(value=value), patch.dict(frappe.conf, {flow_pilot.ENABLED_KEY: value}), patch.object(
+				frappe, "get_all", return_value=[]
+			):
+				self.assertIs(flow_cutover.activity()["pilot"], expected)
+
+	def test_the_inventory_lists_the_metas_to_rewrite_while_the_daemon_runs_and_the_url_is_loopback(self) -> None:
+		self.healthy.return_value = True
+		self.target = LOOPBACK_URL
+		path = self.write_meta("S-old", {"callback_url": LOOPBACK_URL})
+		raw = path.read_bytes()
+
+		result = flow_cutover.migrate()  # inventory: default target http://backend:8000
+
+		self.assertEqual(result["status"], "dry_run")
+		self.assertEqual([row["sid"] for row in result["to_rewrite"]], ["S-old"])
+		self.assertEqual(result["target_host"], "backend:8000")
+		self.assertEqual(path.read_bytes(), raw)
+		self.assertEqual(self.backup_dirs(), [])
+
+	def test_the_inventory_lists_metas_already_on_the_target_for_the_cut_over_check(self) -> None:
+		self.healthy.return_value = True
+		self.write_meta("S-cur", {"callback_url": TARGET_URL})
+
+		result = flow_cutover.migrate(target_url="http://backend:8000")
+
+		self.assertEqual(result["status"], "dry_run")
+		self.assertEqual(result["current"], ["S-cur"])
+		self.assertEqual(result["to_rewrite"], [])

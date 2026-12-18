@@ -44,7 +44,8 @@ source "${SCRIPT_DIR}/lib/flow_cutover.sh"
 
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 FLOW_STATE_DIR="${STATE_DIR:-./flow-cutover-$TS}"
-if [ "$DRY" = 0 ]; then mkdir -p -m 0700 "$FLOW_STATE_DIR"; fi
+mkdir -p -m 0700 "$FLOW_STATE_DIR"
+FLOW_SAVE_IN_DRY=1  # a dry run writes its read-only outputs into the state directory the operator named (lib flow_save)
 say "mode: $([ "$DRY" = 1 ] && echo DRY-RUN || echo APPLY) project=$PROJECT site=$SITE state=$FLOW_STATE_DIR"
 
 mounts_ok() {  # every app service and flow-server mount the flow-runtime volume of this project
@@ -76,7 +77,7 @@ say "   manager=$PRE_FLOW_MANAGER url=$PRE_FLOW_URL pilot=$PRE_PILOT"
 
 if [ "$PRE_FLOW_MANAGER" = supervisor ] && flow_running_healthy "$FLOW_SERVICE" && mounts_ok; then
   say "already cut over: flow-server is healthy and every mount is in place; running the checks only"
-  FLOW_SIDS=$(flow_query "$(flow_exec_json migrate '{"apply": False}')" migrate_sids)
+  FLOW_SIDS=$(flow_query "$(flow_exec_json migrate "{\"apply\": False, \"target_url\": \"$FLOW_URL\"}")" migrate_sids)
   flow_checks || die "the cut-over checks failed; nothing was changed by this run"
   say "cut-over checks passed"
   exit 0

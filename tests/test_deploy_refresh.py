@@ -1158,6 +1158,8 @@ FLOW_FAKE_WRAPPER = r"""#!/usr/bin/env bash
 # Test double for the compose wrapper (dc.sh) of acc-demo. Logs every call; answers from $STATE.
 S="$STATE"
 echo "dc $*" >> "$STUB_LOG"
+daemon_up() { grep -qs "flow server running" "$S"/status-*; }
+url_loopback() { case "$(cat "$S/url")" in *127.0.0.1*|*localhost*) return 0 ;; esac; return 1; }
 cmd="$1"; shift
 case "$cmd" in
   config)
@@ -1226,7 +1228,16 @@ case "$cmd" in
       *env/bin/python*) echo '@@JSON@@{"ok": true, "mode": "verify", "checks": [], "state": {}}'; exit 0 ;;
       *"execute"*"activity"*) cat "$S/activity.json"; exit 0 ;;
       *"execute"*"migrate"*)
-        if [[ "$args" == *True* ]]; then cat "$S/migrate-apply.json"; else cat "$S/migrate-dry.json"; fi
+        # Modelled on flow_cutover.migrate (see the cutover test): inventory refuses nothing; apply checks the URL and
+        # the daemon in the real order, then rewrites the loopback callback once.
+        if [[ "$args" == *True* ]]; then
+          if url_loopback; then echo '{"status": "not_configured"}'
+          elif daemon_up; then echo '{"status": "refused", "reason": "daemon_running"}'
+          elif [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-apply.json"; echo migrated > "$S/callback"
+          else echo '{"status": "nothing_to_do"}'; fi
+        else
+          if [ "$(cat "$S/callback")" = loopback ]; then cat "$S/migrate-dry.json"; else cat "$S/inv-migrated.json"; fi
+        fi
         exit 0 ;;
       *"execute"*"verify_sessions"*) cat "$S/verify.json"; exit 0 ;;
       *"flow-server status"*) cat "$S/status-$svc" 2>/dev/null || echo "flow server not running"; exit 0 ;;
@@ -1359,6 +1370,9 @@ class FlowRefreshStack:
             "manifest": "private/backups/flow-callback-migration-20261218T000000Z/manifest.json"}) + "\n")
         put("verify.json", json.dumps({"status": "checked", "sessions": {
             "S0": {"load": "loaded", "callback_host": "backend:8000", "sync": "synced"}}}) + "\n")
+        put("callback", "loopback\n")
+        put("inv-migrated.json", json.dumps({"status": "dry_run", "target_host": "backend:8000", "to_rewrite": [],
+                                             "current": ["S0"], "other_host": [], "no_callback": [], "unreadable": []}) + "\n")
         put("status-backend", f"flow server running on /x/flow.sock · sites: {FLOW_SITE}\n")
         for svc in services:
             put(f"state-{svc}", "running\n")
@@ -1417,6 +1431,9 @@ def test_no_layer_refresh_runs_without_any_flow_step(tmp_path: Path) -> None:
     flow_calls = [c for c in stack.calls() if "flow-server" in c or "flow_server" in c or "flow_cutover" in c]
     assert flow_calls == [], flow_calls
     assert stack.mgr() == "local"
+    evidence = sorted((stack.acc / "evidence").glob("refresh-*.txt"))
+    assert evidence, "the evidence file is written"
+    assert "flow: layer absent, unchanged (manager=local)" in evidence[-1].read_text(encoding="utf-8")
 
 
 @needs_bash
@@ -1447,6 +1464,8 @@ def test_flow_steps_run_in_the_documented_order_with_the_layer(flow_stack: FlowR
     ]
     positions = [flow_stack.index(fragment) for fragment in order]
     assert positions == sorted(positions), positions
+    evidence = sorted((flow_stack.acc / "evidence").glob("refresh-*.txt"))
+    assert "flow: layer present" in evidence[-1].read_text(encoding="utf-8")
     assert flow_stack.mgr() == "supervisor"
     assert (flow_stack.state / "pilot").read_text(encoding="utf-8").strip() == "1"
 

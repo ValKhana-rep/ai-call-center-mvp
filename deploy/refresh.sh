@@ -703,6 +703,7 @@ add("  the Group E acceptance itself, and any change to delivery enabled")
 pathlib.Path(ev).write_text("\n".join(out) + "\n", encoding="utf-8")
 print("evidence written: " + ev)
 PY
+  printf "Flow\n  %s\n" "${FLOW_EVIDENCE:-flow: not evaluated}" >> "$ev"
   chmod 600 "$ev"
 }
 
@@ -754,6 +755,7 @@ else
     gate "common_site_config says supervisor but dc.sh has no flow-server layer; no daemon would run; nothing was changed"
   fi
   say "   Flow layer absent: Flow ownership unchanged (manager=$PRE_FLOW_MANAGER)"
+  FLOW_EVIDENCE="flow: layer absent, unchanged (manager=$PRE_FLOW_MANAGER)"
 fi
 
 # ---- a) the target must be on origin/main --------------------------------------------------------------------------
@@ -963,6 +965,7 @@ else
     # Flow checks (deploy/README.md section 12, verification), then the pilot switch back on. The pilot stays off on any failure.
     flow_checks || fail_changed "Flow checks failed (see the warnings above)"
     flow_resume
+    FLOW_EVIDENCE="flow: layer present; manager $PRE_FLOW_MANAGER -> supervisor; url $FLOW_URL; callback migration and checks passed; pilot restored"
   fi
   "$DC" ps --format '{{.Service}} {{.State}} {{.Status}}' > "$SNAP/ps-final.txt" 2>/dev/null || true
 fi

@@ -32,10 +32,11 @@ from frappe.flow.daemon import lifecycle
 from frappe.flow.daemon.client import DaemonClient, DaemonDown, DaemonError
 from frappe.utils.synchronization import filelock
 
-from ai_call_center import flow_pilot
+from ai_call_center import flow_pilot, nod_mcp
 
 # The exact upstream route the daemon calls back. Asserted against lifecycle.callback_url() before any change.
 CALLBACK_PATH = "/api/method/frappe.flow.daemon.callback.callback"
+DEFAULT_TARGET_BASE = "http://backend:8000"  # the documented flow_server_url (deploy/README.md section 12)
 BACKUP_PREFIX = "flow-callback-migration-"
 LOOPBACK = {"127.0.0.1", "localhost"}
 LOCK_TIMEOUT_SECONDS = 30
@@ -253,7 +254,17 @@ def _apply(items: list[dict], target: str, report: dict) -> dict:
 		item["entry"]["sha256_after"] = _sha(new_bytes)
 		done.append(item["entry"])
 
-	manifest_path = _write_manifest(backup, manifest)
+	try:
+		manifest_path = _write_manifest(backup, manifest)
+	except OSError as exc:
+		# Every file is rewritten and backed up, but the final manifest is not. The earlier manifest (sha256_after unset) still names the backups.
+		return {
+			"status": "partial",
+			"reason": type(exc).__name__,
+			"rewritten": len(done),
+			"sids": [Path(entry["rel"]).name[: -len(_META_SUFFIX)] for entry in done],
+			"manifest": _rel(backup / "manifest.json"),
+		}
 	return {
 		"status": "applied",
 		"counts": {
@@ -269,12 +280,30 @@ def _apply(items: list[dict], target: str, report: dict) -> dict:
 	}
 
 
-def migrate(apply: bool = False) -> dict:
+def _inventory(base: str) -> dict:
+	"""Read-only scan against ``base`` (``http://host:port``): which metas would be rewritten, which already point there.
+
+	It takes no lock, checks neither the daemon nor the configured URL, and writes nothing. The pre-cutover dry run and
+	the already-cut-over check need it while the daemon answers and before ``flow_server_url`` is set.
+	"""
+	target = f"{base.rstrip('/')}{CALLBACK_PATH}"
+	if not _upstream_path_ok(target) or not urlsplit(target).hostname:
+		return {"status": "refused", "reason": "bad_target"}
+	old = _old_urls()
+	items = [_classify(path, sid, target, old) for path, sid in _meta_files()]
+	return {"status": "dry_run", **_report(items, target)}
+
+
+def migrate(apply: bool = False, target_url: str | None = None) -> dict:
 	"""Rewrite the callback of pre-cutover session metas to ``lifecycle.callback_url()``.
 
-	The default is a dry run that writes nothing. ``apply=True`` takes a byte-for-byte backup and a manifest first,
-	then rewrites only exact loopback callbacks. Running it again returns ``nothing_to_do``.
+	``apply=False`` is the inventory (``_inventory``): it lists the metas to rewrite and the ones already current, for
+	``target_url`` (default ``http://backend:8000``), and refuses nothing, because it writes nothing.
+	``apply=True`` takes a byte-for-byte backup and a manifest first, then rewrites only exact loopback callbacks. It
+	refuses a loopback ``flow_server_url`` and a running daemon. Running it again returns ``nothing_to_do``.
 	"""
+	if not apply:
+		return _inventory(target_url or DEFAULT_TARGET_BASE)
 	target = lifecycle.callback_url()
 	if not _upstream_path_ok(target):
 		return {"status": "upstream_changed"}
@@ -292,8 +321,6 @@ def migrate(apply: bool = False) -> dict:
 			return {"status": "refused", "reason": "daemon_running"}
 		items = [_classify(path, sid, target, old) for path, sid in _meta_files()]
 		report = _report(items, target)
-		if not apply:
-			return {"status": "dry_run", **report}
 		if not report["to_rewrite"]:
 			return {"status": "nothing_to_do", **report}
 		return {**_apply(items, target, report), "target_host": report["target_host"]}
@@ -358,7 +385,7 @@ def revert(manifest: str, apply: bool = False) -> dict:
 				continue
 			current = _read_or_none(path)
 			current_sha = _sha(current) if current is not None else None
-			if current_sha == entry.get("sha256_after"):
+			if current_sha is not None and current_sha == entry.get("sha256_after"):
 				original = _read_or_none(backup / "sessions" / path.parent.name / path.name)
 				if original is None or _sha(original) != entry.get("sha256_before"):
 					results.append({"rel": rel, "result": "backup_mismatch"})
@@ -390,7 +417,7 @@ def activity() -> dict:
 		"running": frappe.db.count("Flow Run", {"status": "Running"}),
 		"paused": frappe.db.count("Flow Run", {"status": "Paused"}),
 		"daemon": "answering" if lifecycle.healthy() else "down",
-		"pilot": bool(frappe.conf.get(flow_pilot.ENABLED_KEY)),
+		"pilot": nod_mcp.flag_enabled(flow_pilot.ENABLED_KEY),  # the strict parser: "0", "false", 0 and False are off
 		"paused_runs": list(paused_rows),
 		"running_runs": list(running_rows),  # names only, at most LIST_LIMIT; the drain prints them on a timeout
 	}
