@@ -150,3 +150,13 @@ path = [
 precedence = "closest"
 SPDX-FileCopyrightText = "Copyright 2023 LiveKit, Inc."
 SPDX-License-Identifier = "Apache-2.0"
+
+# 8. Apache-2.0: vendored livekit-client 2.26.2 UMD bundle (hash-checked by apps/ai_call_center/js-tests) and its licence text.
+[[annotations]]
+path = [
+  "apps/ai_call_center/ai_call_center/public/js/call/vendor/livekit-client.umd.js",
+  "apps/ai_call_center/ai_call_center/public/js/call/vendor/LICENSE-livekit-client",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (c) LiveKit, Inc."
+SPDX-License-Identifier = "Apache-2.0"

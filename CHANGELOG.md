@@ -24,6 +24,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(call): shared ACC call core (S2-1, W4)
+
+- **Added.** `apps/ai_call_center/ai_call_center/public/js/call/acc-call-core.js` (IIFE, `window.AccCall`) and `acc-call-core.mjs` (ESM entry). The core renders no DOM. It holds the Frappe CSRF call, the worker room-token request, one LiveKit room per join with `startAudio` called before the token is awaited, mute, hang up, a drift-free mm:ss timer, 30 fps level meters (`createAudioAnalyser`), a state mapping (connecting, connected, AI speaking or listening, on-hold, reconnecting, ended), agent RPC with the single-agent guard, and teardown.
+- **Hold.** Read only from room metadata (a generic JSON object with an integer `epoch`; stale epochs are ignored). Participant attributes never change hold. The metadata schema is provisional until T0-2.
+- **Vendored.** `livekit-client` 2.26.2 UMD bundle under `public/js/call/vendor/` with the Apache-2.0 licence text, a REUSE entry and a THIRD_PARTY_NOTICES row. The file SHA-256 is pinned.
+- **Tests.** `apps/ai_call_center/js-tests` (`npm test`, Node 22 or later): fake Room and manual clock, no network, no DOM. The existing page scripts (`staff_join.js`, `agent/demo/caller.js`) are unchanged for now; they move onto the core with the page work.
+
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
 - **Finding (S-2, PR #81 review triage).** When the T17 egress shape check replaced a completed Flow tool result with `flow_result_shape`, the request had no error set, so `boundary.after_request` wrote the X-08 success row for a result the model never received.
