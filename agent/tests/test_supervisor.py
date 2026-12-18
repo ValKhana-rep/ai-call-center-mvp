@@ -493,6 +493,29 @@ async def test_a_transferred_staff_member_who_reconnects_is_readmitted() -> None
     assert ports.removed == []
 
 
+async def test_a_second_escalation_after_a_return_to_ai_admits_its_staff_member() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    await _transferred(sup, ports)
+    ports.now = 40 * SECOND
+    await sup.capability(cc.EVENT_CAP_RETURN_TO_AI, epoch=sup.machine.ctx.epoch)
+    await settle()
+    assert sup.machine.state == cc.STATE_AI_ACTIVE
+    assert not sup.admitting()  # the recovery closed admissions for the current escalation
+    ports.now = 60 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_ESCALATE, 60 * SECOND, live=True, recipients=1))
+    assert sup.machine.ctx.escalations == 2 and sup.admitting()
+    ports.now = 63 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_LINE_DONE, 63 * SECOND))
+    ports.now = 70 * SECOND
+    removed_before = len(ports.removed)
+    await _staff_joins(sup)
+    await settle()
+    assert sup.machine.state == cc.STATE_STAFF_ADMITTING
+    assert sup.machine.ctx.staff.identity == STAFF and sup.machine.ctx.staff.present
+    assert ports.removed[removed_before:] == []
+
+
 async def test_every_metadata_write_matches_the_published_shape() -> None:
     ports = FakePorts()
     sup = _supervisor(ports)
