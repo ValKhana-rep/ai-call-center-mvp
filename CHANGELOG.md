@@ -98,6 +98,19 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Call-relative clock.** Events carry `T+mm:ss.mmm` and `t_rel_ms` from one `performance.now()` anchor at run start; the site clock stays as `epoch_ms`.
 - **Hub portability.** `ACC_CHROME_PATH` (unset uses Playwright's managed Chromium); a POSIX 700/600 permission step replaces the Windows `icacls` call (a logged no-op on Windows); optional container-log reader (`ACC_WORKER_CONTAINER`) that appends `docker logs` output to a per-run file; `ACC_ALLOWED_ORIGINS` for the network allow-list.
 - **Caller voice.** `wavs/gen_wavs.mjs` renders the three fixed anchor lines with `fish-audio/s3-pro:free` only, writes the existing manifest schema with SHA-256 pins, and refuses any other model, any paid fallback, and the Gemini TTS fallback (a refusal stub). `fish-audio/transcribe-2-pro:free` is the only caller STT model. Tests use a mocked fetch only.
+## Unreleased: fix(desk): call panel republishes the microphone after Resume and stays quiet on expected 404 and 403 replies (S2-2 review round 1)
+
+- **Microphone after Resume.** Hold revokes publish and the server unpublishes the staff track; the next publish grant (Resume) now publishes the microphone again. The publish-once guard clears when the grant is revoked, and a test covers grant, revoke, grant.
+- **No red error dialog.** The Desk ticket bootstrap calls `frappe.call` with `silent: true`, so an expected 404 (no live call) or 403 (non-staff user) no longer shows Frappe's red msgprint. The panel still handles every reply through its callbacks.
+
+## Unreleased: feat(desk): Desk call panel follows the T0-2 contracts (S2-2)
+
+- **Publish grant.** The Desk panel connects without publishing. The shared call core takes a `publishOnGrant` option: the microphone is turned on once per join, after `ParticipantPermissionsChanged` reports `canPublish` (the core emits a `permissions` event). Mute is disabled until the grant and on hold.
+- **Join.** Join asks for the escalation the last `join_view` answered as waiting: `handoff.request_grant(ticket_id, call_key, n)`. Join is disabled while the phase is `preparing`, shows "Preparing the call..." and re-reads `join_view` on the form ping (`acc_call_state`, subscribed in the Desk bootstrap) and every 2 s for at most 30 s.
+- **Refusals.** A 409 `call_not_live` from `request_grant` shows no error copy, creates no room and re-reads `join_view`. A refused room token still releases the grant and now also re-reads `join_view`.
+- **Cleanup.** The unused `confirmAction` helper is removed from the Desk bootstrap.
+- **Tests.** `apps/ai_call_center/js-tests/test/desk-call-panel.test.mjs`: publish grant gating, preparing disabled and the 2 s / 30 s re-read window, the ping, the 409 and refused-token re-reads, the `call_key` and `n` on the grant, and Resume right after Hold.
+
 ## Unreleased: feat(call): shared ACC call core (S2-1, W4)
 
 - **Added.** `apps/ai_call_center/ai_call_center/public/js/call/acc-call-core.js` (IIFE, `window.AccCall`) and `acc-call-core.mjs` (ESM entry). The core renders no DOM. It holds the Frappe CSRF call, the worker room-token request, one LiveKit room per join with `startAudio` called before the token is awaited, mute, hang up, a drift-free mm:ss timer, 30 fps level meters (`createAudioAnalyser`), a state mapping (connecting, connected, AI speaking or listening, on-hold, reconnecting, ended), agent RPC with the single-agent guard, and teardown.
