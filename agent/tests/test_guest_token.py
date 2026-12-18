@@ -85,6 +85,19 @@ CONTRACT_KEYS = {
 }
 
 
+def raw(response: Any) -> bytes:
+    """The response body as bytes (aiohttp types it as bytes | Payload | None)."""
+    body = response.body
+    assert isinstance(body, bytes | bytearray), body
+    return bytes(body)
+
+
+def room_config(token: str) -> Any:
+    config = verifier().verify(token).room_config
+    assert config is not None
+    return config
+
+
 def verifier() -> api.TokenVerifier:
     return api.TokenVerifier(LIVEKIT_KEY, LIVEKIT_SECRET)
 
@@ -112,13 +125,18 @@ async def mint_one(tmp_path: Path, clock: Clock, run: str = "acc-ah-protocol-r1-
     endpoint = endpoint_for(ledger, clock)
     response = await endpoint.handle(post(body_of(admission_token(clock, run=run))))
     assert response.status == 201, response.body
-    return response, json.loads(response.body)
+    return response, json.loads(raw(response))
+
+
+_CAP_SETTERS = {
+    "max_calls": "UPDATE campaign SET max_calls = ? WHERE name = ?",
+}
 
 
 def cap(ledger: Any, column: str, value: int) -> None:
     conn = sqlite3.connect(ledger._path)
     try:
-        conn.execute(f"UPDATE campaign SET {column} = ? WHERE name = ?", (value, CAMPAIGN))
+        conn.execute(_CAP_SETTERS[column], (value, CAMPAIGN))
         conn.commit()
     finally:
         conn.close()
@@ -188,8 +206,8 @@ async def test_each_call_gets_its_own_room_and_identity(tmp_path: Path) -> None:
     clock = Clock()
     ledger = ledger_at(tmp_path, clock)
     endpoint = endpoint_for(ledger, clock, settings=make_settings(max_concurrent=2))
-    first = (await endpoint.handle(post(body_of(admission_token(clock))))).body
-    second = (await endpoint.handle(post(body_of(admission_token(clock, run=RUN_TWO))))).body
+    first = raw(await endpoint.handle(post(body_of(admission_token(clock)))))
+    second = raw(await endpoint.handle(post(body_of(admission_token(clock, run=RUN_TWO)))))
     first_body, second_body = json.loads(first), json.loads(second)
     assert first_body["room_name"] != second_body["room_name"]
     assert first_body["participant_identity"] != second_body["participant_identity"]
@@ -355,7 +373,7 @@ async def test_the_201_max_call_s_is_the_claims_value(tmp_path: Path) -> None:
     endpoint = endpoint_for(ledger, clock)
     response = await endpoint.handle(post(body_of(admission_token(clock, max_call_s=420))))
     assert response.status == 201
-    assert json.loads(response.body)["max_call_s"] == 420
+    assert json.loads(raw(response))["max_call_s"] == 420
     reservation_id = reservation_rows(ledger)[0]["id"]
     activate(endpoint)
     try:
@@ -466,7 +484,7 @@ async def test_every_refusal_is_its_contract_status_and_code(
     assert response.status == status, label
     assert error_of(response) == {"error": code}, label
     assert response.headers["Cache-Control"] == "no-store", label
-    assert HISTORY_TEXT not in response.body.decode()
+    assert HISTORY_TEXT not in raw(response).decode()
     assert reservation_rows(ledger) == [], label
 
 
@@ -491,11 +509,11 @@ async def test_a_success_returns_the_contract_and_holds_the_chat_under_a_referen
     )
     assert response.status == 201
     assert response.headers["Cache-Control"] == "no-store"
-    assert set(json.loads(response.body)) == CONTRACT_KEYS
-    assert HISTORY_TEXT not in response.body.decode()
+    assert set(json.loads(raw(response))) == CONTRACT_KEYS
+    assert HISTORY_TEXT not in raw(response).decode()
     # The chat block is bound to the token's ctx reference, the reservation and the room.
-    payload = json.loads(response.body)
-    dispatch = verifier().verify(payload["participant_token"]).room_config.agents[0]
+    payload = json.loads(raw(response))
+    dispatch = room_config(payload["participant_token"]).agents[0]
     job = guest_job_from_metadata(dispatch.metadata)
     assert job is not None and job.context_ref is not None
     assert endpoint.store.bound(job.context_ref, job.reservation_id, payload["room_name"])
@@ -512,8 +530,8 @@ async def test_a_request_without_chat_carries_no_context_reference(tmp_path: Pat
     endpoint = endpoint_for(ledger, clock)
     response = await endpoint.handle(post(body_of(admission_token(clock))))
     assert response.status == 201
-    payload = json.loads(response.body)
-    dispatch = verifier().verify(payload["participant_token"]).room_config.agents[0]
+    payload = json.loads(raw(response))
+    dispatch = room_config(payload["participant_token"]).agents[0]
     job = guest_job_from_metadata(dispatch.metadata)
     assert job is not None and job.context_ref is None
 
@@ -660,12 +678,12 @@ async def test_no_secret_or_history_reaches_the_logs(
     replay = await endpoint.handle(post(body_of(admission)))
     refused = await endpoint.handle(post(body_of(JWT_SHAPED)))
     assert (ok.status, replay.status, refused.status) == (201, 403, 403)
-    token = json.loads(ok.body)["participant_token"]
+    token = json.loads(raw(ok))["participant_token"]
     logs = caplog.text
     for secret in (admission, signature, jti, ADMISSION_KEY_TEXT, LIVEKIT_SECRET, HISTORY_TEXT):
         assert secret not in logs
     assert token not in logs
     for response in (replay, refused):
         for secret in (admission, signature, jti, ADMISSION_KEY_TEXT, HISTORY_TEXT):
-            assert secret not in response.body.decode()
-    assert admission not in ok.body.decode() and jti not in ok.body.decode()
+            assert secret not in raw(response).decode()
+    assert admission not in raw(ok).decode() and jti not in raw(ok).decode()

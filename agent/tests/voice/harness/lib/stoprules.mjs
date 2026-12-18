@@ -218,14 +218,37 @@ export function isCallLogCommittedLine(line) {
 //   matches(line) pure test of ONE whole record (no state).
 //   record(line)  accepts ONE whole record (the docker reader calls it only for a poll that exited 0).
 //   feed / flush  the file tail's continuous single stream.
+// The room a committed record names (its JSON "room" field), or null.
+const RECORD_ROOM_RE = /"room"\s*:\s*"([^"\\]*)"/;
+export function callLogRoomOf(line) {
+  const m = RECORD_ROOM_RE.exec(String(line));
+  return m ? m[1] : null;
+}
+
+// Watcher for the worker's shutdown call-log write (`calls.log_call` committed). Same two entry points as the stop matcher:
+//   matches(line) pure test of ONE whole record (no state).
+//   record(line)  accepts ONE whole record (the docker reader calls it only for a poll that exited 0).
+//   feed / flush  the file tail's continuous single stream.
+// S2-7 Sol r12 finding 3: a record is accepted only after bindRoom(room) and only when its room equals the bound room. A record
+// for another room (or with no room) is counted in foreignCount and never accepted.
 export function createCallLogWatcher(onCommitted) {
   let pending = "";
   let committed = false;
+  let boundRoom = null;
+  let foreignCount = 0;
   const accept = (line) => {
-    if (!committed && isCallLogCommittedLine(line)) { committed = true; onCommitted?.(); }
+    if (committed || !isCallLogCommittedLine(line)) return committed;
+    if (boundRoom === null || callLogRoomOf(line) !== boundRoom) { foreignCount += 1; return false; }
+    committed = true;
+    onCommitted?.();
     return committed;
   };
   return {
+    bindRoom(room) {
+      if (typeof room !== "string" || room.length === 0) throw new Error("room is required to bind the call-log watcher");
+      if (boundRoom !== null) throw new Error("call-log watcher is already bound to a room");
+      boundRoom = room;
+    },
     matches: (line) => isCallLogCommittedLine(line),
     record(line) { return accept(line); },
     feed(chunk) {
@@ -243,6 +266,7 @@ export function createCallLogWatcher(onCommitted) {
       return accept(line);
     },
     get committed() { return committed; },
+    get foreignCount() { return foreignCount; },
   };
 }
 

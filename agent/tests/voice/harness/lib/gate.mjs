@@ -15,9 +15,14 @@ export function monitorFailure(monitor) {
   return monitor && typeof monitor.failure === "function" ? monitor.failure() : null;
 }
 
-export async function assertMonitorHealthy(monitor, stage, stopped = null) {
+// `durableHalt` (F4) is a function returning a reason string when the DURABLE halt state (the halt marker file, or an unresolved
+// campaign_halt in the ledger) is set, else null. It sees a stop another runner persisted after this runner's reservation, which
+// the process-local `stopped` predicate cannot.
+export async function assertMonitorHealthy(monitor, stage, stopped = null, durableHalt = null) {
   if (monitor && typeof monitor.check === "function") await monitor.check();
   if (stopped && stopped()) throw new Error(`stop rule observed (${stage}); no call proceeds`);
+  const durable = durableHalt ? durableHalt() : null;
+  if (durable) throw new Error(`campaign halted (${durable}) (${stage}); no call proceeds`);
   if (monitorFailure(monitor)) throw new Error(`worker container log monitor lost (${stage}); no call proceeds`);
 }
 
@@ -35,13 +40,13 @@ export async function gateBeforeMint({ snapshot, reserve, monitor = null, stoppe
 
 // The dispatch sequence after a reservation: mint, fill the URL, fill the token, click Connect. Every step is preceded by the
 // gate (lib/gate.mjs assertMonitorHealthy), so a stop or a loss at any point stops the call before the next step.
-export async function dispatchGuarded({ monitor = null, stopped = null, mint, fillUrl, fillToken, click }) {
-  await assertMonitorHealthy(monitor, "before token mint", stopped);
+export async function dispatchGuarded({ monitor = null, stopped = null, durableHalt = null, mint, fillUrl, fillToken, click }) {
+  await assertMonitorHealthy(monitor, "before token mint", stopped, durableHalt);
   const token = await mint();
-  await assertMonitorHealthy(monitor, "after token mint", stopped);
+  await assertMonitorHealthy(monitor, "after token mint", stopped, durableHalt);
   await fillUrl();
-  await assertMonitorHealthy(monitor, "before token fill", stopped);
+  await assertMonitorHealthy(monitor, "before token fill", stopped, durableHalt);
   await fillToken(token);
-  await assertMonitorHealthy(monitor, "before Connect click", stopped);
+  await assertMonitorHealthy(monitor, "before Connect click", stopped, durableHalt);
   await click();
 }

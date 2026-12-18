@@ -54,6 +54,7 @@ from receptionist.config import (
     load_guest_token_settings,
     load_handoff_settings,
     load_settings,
+    load_spend_settings,
 )
 from receptionist.contract import (
     BookingAction,
@@ -94,6 +95,7 @@ from receptionist.session_policy import (
     start_session,
 )
 from receptionist.session_runtime import EXTERNAL_REF_MAX, SessionRuntime
+from receptionist.spend import CallSpendGuard
 from receptionist.usage import CallUsage
 from receptionist.verification import VerificationEntry, VerificationRuntime
 from receptionist.voice import VoiceStack, build_voice
@@ -101,12 +103,14 @@ from receptionist.voice import VoiceStack, build_voice
 logger = logging.getLogger("agent")
 
 GREETING_INSTRUCTIONS: Final = (
-    "Greet the caller warmly, say you are the virtual receptionist, and offer to help."
+    "Greet the caller warmly, say you are the Azure Haven AI receptionist and that you are an AI "
+    "assistant, not a person, and offer to help."
 )
 
 INSTRUCTIONS: Final = textwrap.dedent(
     """\
-    You are the virtual receptionist of a small business. All data is synthetic.
+    You are the AI receptionist for Azure Haven, a boutique coastal retreat in Negril, Jamaica.
+    You are an AI assistant, not a person. All data is synthetic.
 
     # Language
 
@@ -124,7 +128,7 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - Introduce yourself only in your opening greeting. After it, do not introduce yourself again
       unprompted; if the caller says hello, reply briefly and ask how you can help.
     - If the caller asks who or what you are, or whether you are a person or an AI, always answer
-      honestly that you are an AI virtual receptionist.
+      honestly that you are the Azure Haven AI receptionist, an AI assistant and not a person.
 
     # Tools
 
@@ -600,7 +604,15 @@ async def receptionist_session(ctx: JobContext) -> None:
     guest_rid = guest_job.reservation_id
     watch_task: asyncio.Task[None] | None = None
     settings = load_settings()
-    voice = build_voice(settings)  # no network call; the provider connects at session start
+    # S2-7 spend guard (spec 2.5): a required guard with invalid settings refuses the job.
+    try:
+        spend = load_spend_settings(settings.voice.provider)
+    except ConfigError as exc:
+        logger.error("spend guard not configured (%s)", exc)
+        await finish_guest(guest_rid)  # S1-3: a refused job still settles its reservation
+        ctx.shutdown(reason="spend guard not configured")
+        return
+    voice = build_voice(settings, spend)  # no network call; the provider connects at session start
     frappe = FrappeClient(
         settings.frappe_base_url,
         settings.receptionist,
@@ -628,8 +640,19 @@ async def receptionist_session(ctx: JobContext) -> None:
     # the agent's tools, instructions, runtime and RPC channel are identical on both. Building
     # the session makes no network call.
     session: AgentSession[None] = AgentSession(**voice.session_options)
-    usage = CallUsage(voice.info)
+    # The worker's own cost guard (S2-7): attached before the session starts, so it sees every
+    # usage event. It ends the call through ctx.shutdown; the harness checks the budget line.
+    guard: CallSpendGuard | None = None
+    if spend is not None:
+        guard = CallSpendGuard(
+            spend,
+            ctx.room.name,
+            end_call=lambda reason: ctx.shutdown(reason=f"spend guard: {reason}"),
+        )
+    usage = CallUsage(voice.info, room=ctx.room.name, guard=guard)
     usage.attach(session)
+    if guard is not None:
+        guard.attach(session)
 
     def on_voice_closed(event: CloseEvent) -> None:
         if log_voice_error(voice, event):
@@ -648,6 +671,14 @@ async def receptionist_session(ctx: JobContext) -> None:
         if watch_task is not None:
             watch_task.cancel()
         await finish_guest(guest_rid)  # S1-3: settles the reservation once (idempotent)
+        if guard is not None:
+            # Close the model session first: a generation that starts while it is still open
+            # would be neither metered nor charged once the guard is closed.
+            try:
+                await session.aclose()
+            except Exception as exc:  # the guard closes and the line is written regardless
+                logger.warning("session not closed before the usage line (%s)", type(exc).__name__)
+            guard.close()  # timers off, outstanding unmetered turns charged, before the final line
         try:
             usage.emit(session.usage)  # one secret-free usage line per call (INF-01)
         except Exception as exc:  # measurement never blocks the call log or end_session
@@ -678,6 +709,8 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
     # No recording, traces, logs or transcript; audio-only room input (see session_policy).
     await start_session(session, receptionist, ctx.room)
+    if guard is not None and not guard.bind_current() and not guard.bound:
+        logger.warning("spend guard not bound to a realtime session yet; binds on first speech")
 
     linked_identity = linked_identity_of(session)
     # The first participant the SDK links is the caller for the whole call; the audio input is
