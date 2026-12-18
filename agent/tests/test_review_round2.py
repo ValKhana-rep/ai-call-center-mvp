@@ -391,7 +391,8 @@ def test_f4_the_entrypoint_uses_that_wiring() -> None:
     from receptionist import agent, session_policy
 
     source = inspect.getsource(agent.receptionist_session)
-    assert "guest_identity_for_room(" in source
+    # S1-4b: the room is bound through the call binder (C-2), never by pinning the first caller.
+    assert "call_binder.bind(" in source
     assert "pin_caller(" not in source and "pin_first_identity(" not in source
     assert "room_options(guest_identity)" in inspect.getsource(session_policy.start_session)
 

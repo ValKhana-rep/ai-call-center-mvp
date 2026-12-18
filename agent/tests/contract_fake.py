@@ -1334,6 +1334,31 @@ def _log_call_checks(call: Call) -> None:
         raise Refusal("policy_refused")
 
 
+def object_field() -> FakeField:
+    """A JSON object (the event data is a closed table, checked by the server rules)."""
+
+    def parse(value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise Refusal("invalid_request")
+        return value
+
+    return FakeField(parse, required=True)
+
+
+def _record_call_event(call: Call) -> Result:
+    """`calls.record_call_event` (events.md section 3): runtime only, session-bound, unkeyed. The
+    first write of a seq is recorded; any replay of it answers `recorded: false`."""
+    site, fields = call.site, call.fields
+    state = _session(call)
+    assert call.session_name is not None
+    del state
+    key = (call.session_name, fields["seq"])
+    if key in site.call_events:
+        return Result("ok", {"recorded": False})
+    site.call_events[key] = fields["event"]
+    return Result("ok", {"recorded": True})
+
+
 def _log_call(call: Call) -> Result:
     """`AI Trusted Runtime` only (role check in METHODS; owner decision C-09)."""
     site, fields = call.site, call.fields
@@ -1834,6 +1859,18 @@ METHODS: dict[str, FakeMethod] = {
         kind="calls.log_call",
         recheck=_log_call_checks,
     ),
+    # S1-10 row (`calls.record_call_event`): trusted runtime only, unkeyed, session-bound.
+    "ai_call_center.api.calls.record_call_event": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {
+            "event": text(1, 40),
+            "seq": integer(1, 10_000, 1),
+            "at": timestamp_field(),
+            "data": object_field(),
+        },
+        _record_call_event,
+    ),
     # HANDOFF-01 rows (`api/handoff.py`): the staff method has no AI session; the three runtime
     # methods are `AI Trusted Runtime` only (never the receptionist) and session-bound.
     "ai_call_center.api.handoff.request_grant": FakeMethod(
@@ -1909,6 +1946,8 @@ class FakeSite:
     sessions: dict[str, FakeSessionState] = field(default_factory=dict)
     tickets: list[FakeTicket] = field(default_factory=list)
     denials: list[tuple[str, str]] = field(default_factory=list)  # durable denial rows
+    # calls.record_call_event (S1-10): one row per (session, seq); a replay is recorded: false.
+    call_events: dict[tuple[str, int], str] = field(default_factory=dict)
     ticket_versions: int = 0
     operations_created: int = 0
     # Booking state (BOOK-03) and the site clock (confirmation and slot expiry).

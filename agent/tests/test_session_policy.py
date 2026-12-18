@@ -212,22 +212,24 @@ def test_disconnected_comes_from_the_real_close_reason() -> None:
         assert watch.disconnected is disconnected
 
 
-def test_the_worker_installs_its_caller_pin_after_the_sdk_listeners_and_before_connecting() -> None:
+def test_the_worker_binds_then_connects_then_starts_the_first_session() -> None:
     from receptionist import agent
 
     source = inspect.getsource(agent.receptionist_session)
-    start, pin, connect, untraced, register = (
+    bind, start, connect, untraced, first, register = (
         source.index(marker)
         for marker in (
-            "await start_session(",
-            "pin_caller(",
+            "call_binder.bind(",
+            "await runtime.start()",
             "await ctx.connect()",
             "keep_rpc_untraced(",
+            "await factory.start(",
             "channel.register(",
         )
     )
-    # The session starts, the caller is pinned at the link, and only then does the room connect.
-    assert start < pin < connect < untraced < register
+    # The room is bound (I6: nothing before it), the runtime starts, the room connects, and only
+    # then does the first model session start and the caller channel register.
+    assert bind < start < connect < untraced < first < register
 
 
 def test_the_room_options_pin_delete_room_on_close_off_explicitly() -> None:

@@ -203,15 +203,14 @@ def test_the_escalate_tool_description_prefers_warm_transfer_and_forbids_the_sim
 # --- the real worker wiring (mint-identity pinning through room options) ---------------------
 
 
-def test_entrypoint_pins_the_caller_and_never_reads_job_metadata() -> None:
-    """Until the S1-3 mint-time reservation ledger is wired, the entrypoint pins the caller as on
-    main (the first participant the SDK links, bound to the audio input). No identity is taken
-    from the job metadata."""
+def test_entrypoint_binds_the_room_through_the_call_binder_not_a_pinned_caller() -> None:
+    """S1-4b: the entrypoint binds the room to its claimed reservation (the call binder, C-2) and
+    never pins the first participant the SDK links as the caller."""
     from receptionist import session_policy
 
     entry = inspect.getsource(agent.receptionist_session)
-    assert "pin_caller(" in entry
-    assert "guest_identity_for_room(" not in entry and "metadata" not in entry
+    assert "call_binder.bind(" in entry
+    assert "pin_caller(" not in entry and "guest_identity_for_room(" not in entry
     assert "room_options(guest_identity)" in inspect.getsource(session_policy.start_session)
 
 

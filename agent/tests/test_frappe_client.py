@@ -51,6 +51,7 @@ def test_contract_tables_match_docs12_section_2_1() -> None:
         "customer.get_my_profile": ("GET", False),
         "customer.update_profile_field": ("POST", True),
         "calls.log_call": ("POST", True),
+        "calls.record_call_event": ("POST", False),
         "session.verification_state": ("GET", False),
         "handoff.list_pending": ("GET", False),
         "handoff.validate": ("POST", False),
