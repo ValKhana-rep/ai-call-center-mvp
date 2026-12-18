@@ -2180,6 +2180,34 @@ test("run-call wiring: docker mode passes commit evidence as a separate buffered
   assert.match(src, /dockerCommitWatcher = args\.offline \? null : \{[\s\S]*?callLogWatcher\.matches\(line\) \|\| callUsageWatcher\.matches\(line\)/);
 });
 
+// S2-7 Sol r12 spec 4.3 and 4.2: the harness-side spend stop, the budget-line deadline and the exit-4 path are wired as the spec states.
+test("run-call wiring (spend): endCallSpend records spend:<reason>, runs the shared shutdown and deletes the room (bounded 10 s)", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  const body = src.match(/const endCallSpend = \(reason\) => \{[\s\S]*?\n  \};/);
+  assert.ok(body, "endCallSpend is defined");
+  assert.match(body[0], /aborted = `spend:\$\{reason\}`/);
+  assert.match(body[0], /shutdown\.run\(\)/);
+  assert.match(body[0], /deleteRoom\(\{ room: spendRoom,[\s\S]*?timeoutMs: 10000 \}\)/);
+  assert.match(body[0], /if \(spendEnded\) return;/, "a second spend end is a no-op");
+});
+
+test("run-call wiring (spend): the budget line must arrive within AH_SPEND.budgetLineSeconds, else the call ends budget-unverified", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /Date\.now\(\) \+ AH_SPEND\.budgetLineSeconds \* 1000/);
+  assert.match(src, /if \(!callUsageWatcher\.evidence\.budget && !aborted\) endCallSpend\("budget-unverified"\);/);
+});
+
+test("run-call wiring (spend): a provider stop writes the halt marker before any other side effect, and a failed write exits 4", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  const onStop = src.match(/const onStop = \(rule\) => \{[\s\S]*?aborted = `stop-rule:\$\{rule\}`;/);
+  assert.ok(onStop, "onStop is defined");
+  const marker = onStop[0].indexOf("writeHaltMarker(ledgerPath");
+  const abort = onStop[0].indexOf("aborted = ");
+  assert.ok(marker > 0 && abort > marker, "the marker is written before aborted is set");
+  assert.match(src, /if \(!persisted\) haltMarkerFailed = true;/);
+  assert.match(src, /if \(haltMarkerFailed\) ledgerFailure = \{ ledgerMessage: "provider stop NOT persisted to the halt marker; do not run again until the ledger is checked"/);
+});
+
 // Round 9, item 3: a single-quoted file URL is masked to the end of the line (over-masking). Its apostrophes do not matter.
 test("single-quoted file URLs whose names carry ',' or '.' after an apostrophe leak no name segment", async () => {
   const { pathToFileURL } = await import("node:url");

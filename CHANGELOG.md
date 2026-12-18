@@ -5,7 +5,13 @@
 - Canary gate until round-1 AH-01 passes; `--accept-canary` for an owner-accepted failed canary.
 - Room binding for usage, budget, spend-stop and call-log records; provider-stop halt marker written at observation; `--resolve-halt-marker`.
 - Redaction: the first unquoted path masks to the end of the line, URLs included.
-- The worker spend guard (`spend.py`) and the provider parameters are not in this change, so live calls stay refused.
+- Worker spend guard (`agent/src/receptionist/spend.py`, `CallSpendGuard`): meters each Gemini usage event, costs it at the conservative rates, and ends the call on `context-breach`, `spend-ceiling`, `max-turns`, `usage-unobserved` or `max-duration`. It logs a room-bound `call budget:` line at attach and `call usage turn:` lines per event, and `call spend stop:` once on stop. Its end calls `ctx.shutdown`, not the harness.
+- Settings: `CALL_SPEND_GUARD` (`required` by default; `off` only for a non-gemini-live provider) and the `CALL_*` bounds in `config.py` (`CALL_SPEND_CEILING_USD`, `CALL_CONTEXT_TRIGGER_TOKENS`, `CALL_CONTEXT_CAP_TOKENS`, `CALL_MAX_OUTPUT_TOKENS`, `CALL_MODEL_CONTEXT_TOKENS` (no default), `CALL_MAX_MODEL_TURNS`, `CALL_MAX_SECONDS`, `CALL_USAGE_WATCHDOG_S`). Out-of-bounds values refuse the job before any session starts.
+- Gemini Live now receives context-window compression (trigger `CALL_CONTEXT_TRIGGER_TOKENS`, sliding window at half of it) and `max_output_tokens` (`CALL_MAX_OUTPUT_TOKENS`, default 2,048). Very long calls may forget early details, and replies are capped near 80 s of speech.
+- `AH_SPEND.modelContextTokens` = 131072, cited from the AI Studio gemini-3.8-live page ("Input token limit"). Re-check the live page before any live call.
+- Usage line: `call usage:` now starts with `room=` and adds the guard totals (`guard_cum_usd`, `guard_events`, `generations`, `max_prompt`).
+- Accepted by the orchestrator: a pre-work failure with no usage evidence still charges R (the reserved worst case). It may be re-run once under the authorised re-run allowance, and the entry records `usage_missing: true`.
+- Not run locally: the Python tests (`agent/tests/test_spend_guard.py`) and ruff/mypy run in CI only. The harness suite (`npm test`) passes: 286 tests.
 
 # Changelog — v1.3 (2026-11-29)
 

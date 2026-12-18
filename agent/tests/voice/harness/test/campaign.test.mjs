@@ -880,11 +880,15 @@ test("budget line (spec 3.1): the worker's settings are checked; a mismatch and 
     const f = { guard: "on", ceiling_usd: "1.54", reserve_usd: "0.147456", context_trigger_tokens: "10000", context_cap_tokens: "16384", max_output_tokens: "2048", model_context_tokens: "131072", max_turns: "40", max_call_s: "630", ...over };
     return `2026-12-18 05:00:00,000 - INFO receptionist.spend - call budget: room=acc-ah-r1 ${Object.entries(f).map(([k, v]) => `${k}=${v}`).join(" ")}`;
   };
-  // The contextTokens seam is not used by the watcher: the budget compares with AH_SPEND (null until cited), so every budget line
-  // is a mismatch until the window is confirmed. That is the fail-closed behaviour being tested here.
+  // The window is cited (AH_SPEND.modelContextTokens = 131072), so a line that matches every checked field is accepted.
+  const ok = createCallUsageWatcher({ onBudgetProblem: (r) => problems.push(r) });
+  ok.bindRoom("acc-ah-r1");
+  ok.record(budget());
+  assert.deepEqual(problems, []);
+  assert.notEqual(ok.evidence.budget, null, "a matching budget line is evidence");
   const w = createCallUsageWatcher({ onBudgetProblem: (r) => problems.push(r) });
   w.bindRoom("acc-ah-r1");
-  w.record(budget());
+  w.record(budget({ model_context_tokens: "99999" }));
   assert.deepEqual(problems, ["budget-mismatch"]);
   assert.equal(w.evidence.budget, null, "a mismatched budget is not evidence");
   const w2 = createCallUsageWatcher({ onBudgetProblem: (r) => problems.push(r) });
@@ -929,9 +933,9 @@ test("admission: the hard cap binds when the breach allowance is large; a null w
   assert.throws(() => admitAhProjection({ estUsd: 0, reservedUsd: 1.56, breachUsd: null }), ContextWindowUnconfirmed);
 });
 
-test("missing context window: the default (null) refuses every reservation and records nothing (spec 4.1 item 4)", () => {
+test("missing context window: a null window refuses every reservation and records nothing (spec 4.1 item 4)", () => {
   const path = ahLedger();
-  assert.throws(() => reserveAhCallRaw(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 }), ContextWindowUnconfirmed);
+  assert.throws(() => reserveAhCallRaw(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, contextTokens: null }), ContextWindowUnconfirmed);
   assert.equal(readCounter(path).calls, 0);
 });
 

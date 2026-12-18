@@ -67,7 +67,10 @@ export const AH_SPEND = Object.freeze({
   contextTriggerTokens: 10000,  // Gemini sliding-window compression trigger (contract section 6)
   contextCapTokens: 16384,      // a per-turn prompt above this is a breach: the call ends at once
   maxOutputTokens: 2048,        // generation_config max_output_tokens (thinking included, premise P2)
-  modelContextTokens: null,     // REQUIRED: gemini-3.8-live input token limit, from the AI Studio models page, cited; null refuses every reservation
+  // gemini-3.8-live "Input token limit" 131,072 and "Output token limit" 65,536, from
+  // https://aistudio.google.com/docs/models/gemini-3.8-live (read 2026-12-18 via WebFetch; the page gives no
+  // separate context-window figure). Re-check the live page before any live call; null refuses every reservation.
+  modelContextTokens: 131072,
   maxModelTurns: 40,
   maxCallSeconds: 630,          // the worker's own timer = scenario max (600) + shutdown margin (30)
   usageWatchdogSeconds: 10,     // a model turn with no usage event in this time ends the call

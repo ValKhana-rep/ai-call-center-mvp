@@ -16,7 +16,7 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from livekit.agents import AgentSession
 from livekit.agents.metrics import (
@@ -28,6 +28,9 @@ from livekit.agents.metrics import (
 from livekit.agents.voice.events import ConversationItemAddedEvent, ErrorEvent
 
 from receptionist.config import VoiceInfo
+
+if TYPE_CHECKING:
+    from receptionist.spend import CallSpendGuard
 
 logger = logging.getLogger("receptionist.usage")
 
@@ -75,8 +78,17 @@ def _num(value: float) -> str:
 class CallUsage:
     """Collects the per-call numbers the SDK exposes and renders the one usage line."""
 
-    def __init__(self, info: VoiceInfo, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        info: VoiceInfo,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        room: str | None = None,
+        guard: CallSpendGuard | None = None,
+    ) -> None:
         self._info = info
+        self._room = room
+        self._guard = guard
         self._clock = clock
         self._started = clock()
         self._errors: Counter[str] = Counter()
@@ -102,6 +114,7 @@ class CallUsage:
 
     def fields(self, usage: AgentSessionUsage | None) -> dict[str, str]:
         out: dict[str, str] = {
+            "room": self._room or "unbound",
             "provider": self._info.provider,
             "model": self._info.model,
             "duration_s": _num(max(self._clock() - self._started, 0.0)),
@@ -141,6 +154,11 @@ class CallUsage:
         # The SDK reports no money and no remaining allowance, and the Gemini plugin reports no
         # time-to-first-audio (RealtimeModelMetrics.ttft is -1 there): say so, do not guess.
         out["cost_usd"] = "unavailable"
+        guard = self._guard.summary() if self._guard is not None else None
+        out["guard_cum_usd"] = f"{guard['cum_usd']:.6f}" if guard else "unavailable"
+        out["guard_events"] = str(guard["events"]) if guard else "unavailable"
+        out["generations"] = str(guard["generations"]) if guard else "unavailable"
+        out["max_prompt"] = str(guard["max_prompt"]) if guard else "unavailable"
         out["allowance_remaining"] = "unavailable"
         out["first_audio_s"] = "unavailable"
         return out
