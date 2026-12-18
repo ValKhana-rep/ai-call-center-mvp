@@ -658,9 +658,10 @@ def test_unconfigured_principal_is_partial_not_pass(
     missing = " ".join(record["missing"])
     assert "ACC_PROBE_GUEST_B_USER" in missing
     assert "ACC_PROBE_GUEST_B_PASSWORD" in missing
-    assert _bundle(tmp_path, "p17-unset")["metadata"]["observations"]["guest_b"]["desk"][
-        "observed"
-    ] == "NOT RUN"
+    assert (
+        _bundle(tmp_path, "p17-unset")["metadata"]["observations"]["guest_b"]["desk"]["observed"]
+        == "NOT RUN"
+    )
 
 
 def test_login_refused_or_redirected_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

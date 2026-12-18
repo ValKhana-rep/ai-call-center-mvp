@@ -254,9 +254,7 @@ _ROW_DETAILS: dict[str, tuple[str, str, str]] = {
     ),
 }
 _ALWAYS_MISSING: dict[str, tuple[str, ...]] = {
-    "lv06": (
-        "empty-data day answer is 'no data', not a guess (attended read of the Flow reply)",
-    ),
+    "lv06": ("empty-data day answer is 'no data', not a guess (attended read of the Flow reply)",),
     "lv07": ("T17 (FLOW-ACCEPTANCE-PLAN threat row) is an attended read",),
 }
 _STORED_MISSING = "actual outbound payloads (proxy capture); stored-message sweep only"

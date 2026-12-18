@@ -1020,11 +1020,14 @@ def build_records(
         else:
             principal = group.removeprefix("P-17 apps:")
             asserted = outcome.observations.get(principal, {})
-            expected = "; ".join(
-                f"{skey}={view['expected'].upper()}"
-                for skey, view in asserted.items()
-                if view["expected"] != "skip"
-            ) or "no assertions"
+            expected = (
+                "; ".join(
+                    f"{skey}={view['expected'].upper()}"
+                    for skey, view in asserted.items()
+                    if view["expected"] != "skip"
+                )
+                or "no assertions"
+            )
         status, missing = _group_status(items)
         if outcome.crash and status == STATUS_PASS:
             status = STATUS_PARTIAL
