@@ -391,9 +391,7 @@ async def test_an_expired_reservation_is_rejected_and_never_billed(active_endpoi
 def test_job_metadata_is_strict_and_carries_references_only() -> None:
     good = "a" * 26
     ctx = "ctx-" + "B" * 22
-    parsed = guest_job_from_metadata(
-        json.dumps({"v": 1, "reservation": "res-" + good, "ctx": ctx})
-    )
+    parsed = guest_job_from_metadata(json.dumps({"v": 1, "reservation": "res-" + good, "ctx": ctx}))
     assert parsed == guest_job_from_metadata(metadata_for(good, ctx))
     assert parsed is not None and parsed.reservation_id == good and parsed.context_ref == ctx
     no_context = guest_job_from_metadata(metadata_for(good))
