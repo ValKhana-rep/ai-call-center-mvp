@@ -649,8 +649,14 @@ async def test_an_ended_call_queues_its_metadata_before_its_first_effect() -> No
 
     async def recording(name: str) -> None:
         if not queued_at_first_effect:
-            # The final metadata is queued (its write task spawned) before any effect runs.
-            queued_at_first_effect.append(sup._meta_task is not None)
+            # The final metadata (this call's epoch, state ended) is already latest before any
+            # effect of the ended row runs.
+            latest = sup._meta_latest
+            queued_at_first_effect.append(
+                latest is not None
+                and latest[0] == sup.machine.ctx.epoch
+                and json.loads(latest[1])[cc.META_STATE] == "ended"
+            )
         await original(name)
 
     ports.effect = recording  # type: ignore[method-assign]

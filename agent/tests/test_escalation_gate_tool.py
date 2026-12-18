@@ -10,8 +10,8 @@ from typing import Any, cast
 import pytest
 
 from receptionist import tools
-from receptionist.contract import CallOutcome
 from receptionist.agent import Receptionist
+from receptionist.contract import CallOutcome
 from receptionist.frappe_client import FrappeClient
 
 

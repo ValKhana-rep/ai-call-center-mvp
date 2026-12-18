@@ -725,9 +725,7 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
     speaker = LineSpeaker(
         current_ai=current_agent_session,
-        submit_line_done=lambda: supervisor_ref.submit(
-            supervisor_ref.event(cc.EVENT_AI_LINE_DONE)
-        ),
+        submit_line_done=lambda: supervisor_ref.submit(supervisor_ref.event(cc.EVENT_AI_LINE_DONE)),
         reason_of=lambda: supervisor_ref.machine.ctx.recovery_reason,
         floor_is_ai=lambda: supervisor_ref.machine.ctx.floor == cc.FLOOR_AI,
         audit=_audit_line,

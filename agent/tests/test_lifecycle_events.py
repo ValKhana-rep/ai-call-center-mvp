@@ -5,7 +5,9 @@ alive replays it byte-equal, and nothing is sent for a session that never starte
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,7 +16,7 @@ import pytest
 from receptionist.call_binding import CallBinding
 from receptionist.call_events import CallEventRecorder
 from receptionist.call_state import Event, Transition
-from receptionist.call_wiring import LifecycleEvents
+from receptionist.call_wiring import RECORDED_EVENTS, LifecycleEvents
 
 # An independent copy of the server's EVENT_FIELDS (apps/ai_call_center lifecycle.py, S1-10):
 # ("enum", options) or ("whole", high). Changing one side without the other fails this test.
@@ -130,7 +132,9 @@ def _lifecycle(sent: _Sent, *, machine: Any = None) -> LifecycleEvents:
         floor="ai",
         hold=None,
     )
-    fallback: Any = lambda: SimpleNamespace(ctx=ctx)
+    def fallback() -> Any:
+        return SimpleNamespace(ctx=ctx)
+
     return LifecycleEvents(
         recorder=recorder,
         send=sent,
@@ -141,34 +145,21 @@ def _lifecycle(sent: _Sent, *, machine: Any = None) -> LifecycleEvents:
     )
 
 
-@pytest.mark.parametrize(
-    ("name", "row"),
-    [
-        ("call.connected", "T01"),
-        ("escalation.requested", "T10"),
-        ("escalation.unanswered", "T31"),
-        ("staff.invited", "T10"),
-        ("staff.joined", "T41"),
-        ("hold.started", "T22"),
-        ("hold.ended", "T41"),
-        ("ai.recovered", "T62"),
-        ("returned_to_ai", "T71"),
-        ("call.ended", "T72"),
-        ("staff.left", "T75"),
-        ("escalation.capped", "T12"),
-        ("hold.warned", "T50"),
-        ("recovery.failed", "T66"),
-    ],
-)
-def test_each_recorded_event_maps_to_the_server_shape(name: str, row: str) -> None:
+TABLE_PATH = Path(__file__).resolve().parents[1] / "src" / "receptionist" / "call_state.json"
+# Every transition row whose audit holds a recorded name (the 15 names of events.md section 2).
+TABLE_ROWS: list[tuple[str, str]] = [
+    (transition["id"], name)
+    for transition in json.loads(TABLE_PATH.read_text(encoding="utf-8"))["transitions"]
+    for name in transition.get("audit", [])
+    if name in RECORDED_EVENTS
+]
+
+
+@pytest.mark.parametrize(("row", "name"), TABLE_ROWS)
+def test_every_table_row_maps_to_the_server_shape(row: str, name: str) -> None:
     sent = _Sent()
     lifecycle = _lifecycle(sent)
     lifecycle.requested()
-    ctx = lifecycle._machine().ctx
-    event = Event(name=name, at_ms=1_000, recipients=2, reason="client_initiated")
-    transition = Transition(
-        row_id=row, effects=(), audit=(name,), epoch=1, epoch_changed=False, metadata={}
-    )
     if name == "hold.ended":  # a hold must have started for its end to be mapped
         started = Transition(
             row_id="T22",
@@ -178,10 +169,17 @@ def test_each_recorded_event_maps_to_the_server_shape(name: str, row: str) -> No
             epoch_changed=False,
             metadata={},
         )
-        assert lifecycle._data_for("hold.started", event, started, ctx, 500) == {"kind": "initial"}
-    data = lifecycle._data_for(name, event, transition, ctx, 1_000)
-    assert data is not None, name
-    _check(name, data)
+        lifecycle.observe(Event(name="call.hold", at_ms=500, recipients=2), started)
+    transition = Transition(
+        row_id=row, effects=(), audit=(name,), epoch=1, epoch_changed=False, metadata={}
+    )
+    event = Event(name=name, at_ms=1_000, recipients=2, reason="client_initiated")
+    lifecycle.observe(event, transition)
+    assert asyncio.run(lifecycle.flush()) == []
+    sent_for_name = [params for params in sent.params if params["event"] == name]
+    assert sent_for_name, (row, name)  # an unmapped row is audited and sends nothing
+    for params in sent_for_name:
+        _check(name, params["data"])
 
 
 def test_the_call_requested_is_seq_one_and_the_keepalive_replays_it_byte_equal() -> None:
@@ -229,3 +227,44 @@ def test_a_call_with_no_connected_time_reports_zero_duration() -> None:
     assert data is not None
     _check("call.ended", data)
     assert data["duration_ms"] == 0
+
+
+def test_the_call_ended_sums_split_the_duration_between_ai_staff_and_hold() -> None:
+    sent = _Sent()
+    ctx = SimpleNamespace(
+        escalations=0,
+        invite_attempt=0,
+        recovery_reason="unanswered",
+        recovery_attempt=0,
+        end_reason="guest_hangup",
+        end_by="guest",
+        connected_at=0,
+        state="ai_active",
+        floor="ai",
+        hold=None,
+    )
+    lifecycle = _lifecycle(sent, machine=SimpleNamespace(ctx=ctx))
+
+    def step(at: int, row: str, audit: tuple[str, ...] = ()) -> None:
+        transition = Transition(
+            row_id=row, effects=(), audit=audit, epoch=1, epoch_changed=False, metadata={}
+        )
+        lifecycle.observe(Event(name=row, at_ms=at, recipients=2), transition)
+
+    lifecycle.requested()
+    step(0, "T01", ("call.connected",))  # ai floor, no hold
+    ctx.hold = "initial"
+    step(10_000, "T22", ("hold.started",))  # 0-10 s on the ai floor
+    ctx.hold, ctx.floor = None, "staff"
+    step(20_000, "T41", ("hold.ended",))  # 10-20 s on the ai floor, under the initial hold
+    step(30_000, "T45")  # 20-30 s on the staff floor
+    step(40_000, "T72", ("call.ended",))  # 30-40 s on the staff floor, then the hang-up
+    assert asyncio.run(lifecycle.flush()) == []
+
+    (ended,) = [params["data"] for params in sent.params if params["event"] == "call.ended"]
+    assert ended["duration_ms"] == 40_000
+    assert ended["ai_ms"] == 20_000
+    assert ended["staff_ms"] == 20_000
+    assert ended["hold_ms"] == 10_000
+    assert ended["ai_ms"] + ended["staff_ms"] == ended["duration_ms"]
+    _check("call.ended", ended)
