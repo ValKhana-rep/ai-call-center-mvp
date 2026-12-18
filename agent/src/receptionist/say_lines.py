@@ -38,9 +38,9 @@ LINE_INSTRUCTIONS: Final[dict[str, str]] = {
         "front desk team now, and ask them to stay on the line. Say nothing else."
     ),
     LINE_NO_RECIPIENTS: (
-        "Tell the guest in one or two short sentences that nobody from the front desk team can join "
-        "right now and that the team will call them back, then ask if there is anything else you "
-        "can help with."
+        "Tell the guest in one or two short sentences that nobody from the front desk team can "
+        "join right now and that the team will call them back, then ask if there is anything else "
+        "you can help with."
     ),
     LINE_MAX_DURATION: (
         "Tell the guest briefly that the call has reached its time limit and that the front desk "

@@ -144,7 +144,9 @@ def build_call_block(
     reason_text = clean(reason, ESCALATION_MAX_CHARS)[0] if reason else ""
     escalation_line = f"Escalation: {request_type or 'none'} ({reason_text or 'unknown'})"
 
-    action = clean(note.booking_action, ESCALATION_MAX_CHARS)[0] if note is not None else ""
+    action = ""
+    if note is not None and note.booking_action:
+        action = clean(note.booking_action, ESCALATION_MAX_CHARS)[0]
     if action:
         booking_line = (
             f"Booking under discussion: {action} (not confirmed; propose it again if the guest "

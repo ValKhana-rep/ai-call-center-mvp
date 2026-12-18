@@ -70,6 +70,8 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         # (sec-02b `bd6b47a`, owner decision 2026-12-01) and needs the bound session.
         MethodSpec("session.start_session", "POST", keyed=True, session_header=False),
         MethodSpec("session.end_session", "POST", keyed=False),
+        # S1-5: the bound session's verification as the server holds it (read only).
+        MethodSpec("session.verification_state", "GET", keyed=False),
         # SEC-02e verification rows (docs/12 §1.5, §2.1). `verify_customer` is the only model
         # tool; the other two are trusted-runtime only, headerless and never model tools.
         MethodSpec("verification.verify_customer", "POST", keyed=False),
@@ -88,8 +90,6 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         # (kind `handoff.complete`) and the only path that sets a ticket's handoff status to
         # `transferred`. `handoff.request_grant` is a STAFF method under the staff member's own
         # Frappe credential: the agent never calls it, so it is deliberately not published here.
-        # S1-5 (`session.verification_state`): the bound session's verification as the server holds it.
-        MethodSpec("session.verification_state", "GET", keyed=False),
         MethodSpec("handoff.list_pending", "GET", keyed=False),
         MethodSpec("handoff.validate", "POST", keyed=False),
         MethodSpec("handoff.complete", "POST", keyed=True),
