@@ -155,6 +155,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - `scripts/acceptance/acc_n8n_live.py`: Group E signed-path probes against the n8n events webhook (bad signature and stale timestamp must be 401) and the delivery-row check (`ticket.resolved` delivered, follow-up without consent dead-lettered with `consent_missing`, no lifecycle rows); signing pinned to fixed vectors.
 - Offline tests only (`tests/test_acceptance_flow_live.py`, `tests/test_acceptance_n8n_live.py`). Not run on Preview: Flow there is not configured yet (POLISH-BACKLOG L-5).
 
+## Unreleased: feat(acceptance): DSS history seed for Preview (S3-15)
+
+- **Added.** `scripts/acceptance/acc_dss_history_seed.py`: `seed`, `verify` and `remove` for 790 synthetic `AI Session` rows over the four complete weeks before `--anchor-date` (owner ruling O8). Preview only (site config `ai_call_center_environment = preview`, `--confirm-site`, fresh backup marker); dry run by default; tag `acc-dss-history-seed` plus ref prefix `acc-dss-seed-`; writes only `AI Session` and `Tag Link` (no call logs). `verify` checks the native `AI Staffing Suggestion` rows equal the fixture arithmetic and that a KPI range does not overlap the seed window.
+- **Tests.** `tests/test_acceptance_dss_history_seed.py` (offline, InMemoryBackend); `test_mis.TestStaffing.test_d9_s3_15_seed_fixture_arithmetic` pins the same table through `mis.staffing_rows`. `ci/frappe_shards.json` test_mis 44 to 45 and `ci/frappe_min_tests.txt` = the shard sum.
+- **Open.** Removal by the S3-6 round reset needs the Part B change on #99; until then use `remove --apply`.
 
 ## Unreleased: docs(receptionist): T0-2 contracts for the AI receptionist integration (`acc-receptionist/1`)
 

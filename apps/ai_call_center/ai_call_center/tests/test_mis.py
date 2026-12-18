@@ -86,6 +86,17 @@ MONDAY = datetime.date(2001, 1, 8)  # fixture window [2001-01-08, 2001-01-15)
 NEXT_MONDAY = datetime.date(2001, 1, 15)
 SESSION_RANGE = {"from_date": "2001-01-08", "to_date": "2001-01-15", "grouping": "total"}
 
+# S3-15 (scripts/acceptance/acc_dss_history_seed.py EXPECTED_DEFAULT): the DSS history seed fixture.
+S3_15_EXPECTED = (
+	("Monday", 4, 4, 144, 36.0, 20.0, 0.5, 360.0, 1),
+	("Tuesday", 4, 4, 160, 40.0, 15.0, 0.75, 450.0, 2),
+	("Wednesday", 4, 2, 48, 12.0, 30.0, 0.5, 180.0, 1),
+	("Thursday", 4, 1, 30, None, None, None, None, None),
+	("Friday", 4, 4, 360, 90.0, 12.0, 0.5, 540.0, 2),
+	("Saturday", 4, 4, 40, None, None, None, None, None),
+	("Sunday", 4, 0, 0, None, None, None, None, None),
+)
+
 
 def _unique(prefix: str) -> str:
 	return f"{prefix}-{frappe.generate_hash(length=10)}"
@@ -1032,6 +1043,53 @@ class TestStaffing(MISTestCase):
 			self.assertEqual(mis.to_report_date(at, mis.UTC_CLOCK), winter)
 		with self.assertRaises(ValueError):
 			mis.to_source_naive(winter, "local")
+
+	def test_d9_s3_15_seed_fixture_arithmetic(self) -> None:
+		"""D9 (S3-15): the DSS history seed fixture gives the pinned staffing table through mis.staffing_rows."""
+		# (weekday, window weeks, completed per day, minutes cycle, outcome cycle, unended per day)
+		patterns = (
+			(0, (0, 1, 2, 3), 36, (20,), ("escalated", "resolved_by_ai"), 2),
+			(1, (0, 1, 2, 3), 40, (10, 20), ("resolved_by_ai", "escalated", "escalated", "escalated"), 0),
+			(2, (0, 2), 24, (30,), ("escalated", "escalated", "resolved_by_ai", "unresolved"), 0),
+			(3, (1,), 30, (10,), ("escalated",), 0),
+			(4, (0, 1, 2, 3), 90, (12,), ("escalated", "escalated", "escalated", "escalated", "resolved_by_ai", "resolved_by_ai", "resolved_by_ai", "abandoned", None), 0),
+			(5, (0, 1, 2, 3), 10, (5,), (None,), 0),
+			(6, (), 0, (1,), (None,), 0),
+		)
+		sessions: list[dict] = []
+		for weekday, weeks, count, minutes, outcomes, unended in patterns:
+			for week in weeks:
+				day = self.WINDOW[0] + datetime.timedelta(weeks=week, days=weekday)
+				for i in range(count):
+					started = _utc(day, 8, 5 * i)
+					ended = started + datetime.timedelta(minutes=minutes[i % len(minutes)])
+					sessions.append(
+						{"started_at": started, "ended_at": ended, "outcome": outcomes[i % len(outcomes)]}
+					)
+				for j in range(unended):
+					sessions.append({"started_at": _utc(day, 18, j), "ended_at": None, "outcome": None})
+		rows = mis.staffing_rows(sessions, self.WINDOW, 480, 0.75)
+		fields = [
+			(
+				r["weekday"],
+				r["comparable_days"],
+				r["days_with_data"],
+				r["sample_sessions"],
+				r["expected_interactions"],
+				r["mean_handling_minutes"],
+				r["human_fraction"],
+				r["workload_minutes"],
+				r["suggested_staff"],
+			)
+			for r in rows
+		]
+		self.assertEqual(tuple(fields), S3_15_EXPECTED)
+		notes = {r["weekday"]: r["note"] for r in rows}
+		self.assertIn("fewer than 2 comparable days", notes["Thursday"])
+		self.assertIn("fewer than 2 comparable days", notes["Sunday"])
+		self.assertIn("known final outcome", notes["Saturday"])
+		for name in ("Monday", "Tuesday", "Wednesday", "Friday"):
+			self.assertEqual(notes[name], "")
 
 
 class TestSessionAggregate(MISTestCase):

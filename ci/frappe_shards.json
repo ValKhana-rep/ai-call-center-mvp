@@ -192,7 +192,7 @@
       "seconds": 39.6
     },
     "ai_call_center.tests.test_mis": {
-      "tests": 44,
+      "tests": 45,
       "seconds": 4.9
     },
     "ai_call_center.tests.test_nod02b_read_tools": {
