@@ -273,6 +273,38 @@ def remove_call_logs() -> None:
 	frappe.db.commit()
 
 
+def remove_transcripts() -> None:
+	"""The matrix transcript (call key prefix), deleted past the guarded controller."""
+	frappe.db.rollback()
+	frappe.set_user("Administrator")
+	names = frappe.get_all(
+		rm.TRANSCRIPT_DOCTYPE, filters={"call_key": ["like", f"{PREFIX}-%"]}, pluck="name"
+	)
+	for name in names:
+		frappe.db.delete("DocShare", {"share_doctype": rm.TRANSCRIPT_DOCTYPE, "share_name": name})
+		frappe.db.delete(rm.TRANSCRIPT_DOCTYPE, {"name": name})
+	frappe.db.commit()
+
+
+def transcript_for(ticket: str) -> str:
+	"""One AI Call Transcript of the ticket, written in ``boundary.trusted_write`` as S1-8 does."""
+	frappe.set_user("Administrator")
+	doc = frappe.get_doc(
+		{
+			"doctype": rm.TRANSCRIPT_DOCTYPE,
+			"ai_session": unique("session"),
+			"call_key": unique("call"),
+			"ticket": ticket,
+			"segment_count": 0,
+			"segments": "[]",
+		}
+	)
+	with boundary.trusted_write():
+		doc.insert(ignore_permissions=True)
+	frappe.db.commit()
+	return str(doc.name)
+
+
 def build_fixture(test: BoundaryTestCase) -> Fixture:
 	residue = test.residue
 	tickets = TicketResidue(residue)
@@ -311,6 +343,9 @@ def build_fixture(test: BoundaryTestCase) -> Fixture:
 	names["tp_call_log"] = call_log(TP_LOG, "tp")
 	names["crm_call_log"] = call_log(CRM_LOG, "crm")
 	names["acc_flow_pilot_role"] = "ACC Flow Pilot"
+	if frappe.db.exists("DocType", rm.TRANSCRIPT_DOCTYPE):
+		test.addCleanup(remove_transcripts)  # LIFO: runs before the ticket cleanup it links
+		names[rm.TRANSCRIPT_RECORD] = transcript_for(names["ticket_a"])
 	return fixture
 
 

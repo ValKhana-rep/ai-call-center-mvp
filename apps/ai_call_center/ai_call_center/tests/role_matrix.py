@@ -80,6 +80,9 @@ TRANSCRIPT_EXPECT: dict[str, tuple[str, str]] = {
 }
 TRANSCRIPT_EXPECT["d05"] = (TRANSCRIPT_RECORD, ALLOW)  # Front Desk agent with write on ticket_a
 TRANSCRIPT_EXPECT["agent_other"] = (TRANSCRIPT_RECORD, DENY)  # no write on ticket_a
+# Rule 3 (mixed AI role) is a document-level hook; a role-level check (target any) sees only
+# the System Manager DocPerm and would allow, so this cell is evaluated against the record.
+TRANSCRIPT_EXPECT["sysmgr_ai"] = (TRANSCRIPT_RECORD, DENY)
 TRANSCRIPT_ROWS: list[dict] = [
 	{
 		"principal": principal,
