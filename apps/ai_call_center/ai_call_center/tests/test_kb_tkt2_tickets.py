@@ -316,6 +316,8 @@ class TestCreateTicket(TicketToolTestCase):
 		}
 		data = self.committed(self.tool("create_ticket", body))["data"]
 		self.assertEqual((data["team"], data["priority"]), ("Clinical Escalations", "Urgent"))
+		# S3-2: the stored category for a critical decision is the native Safety ticket type.
+		self.assertEqual(self.tickets.ticket_row(data["ticket_id"]).ticket_type, "Safety")
 
 	def test_verified_current_caller_gets_a_linked_ticket(self) -> None:
 		contact, email = self.linked_caller()

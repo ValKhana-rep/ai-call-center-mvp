@@ -103,3 +103,59 @@ def test_overrides_and_determinism() -> None:
         pass
     else:
         raise AssertionError("unknown category accepted")
+
+
+# Resort emergencies (AH-08, Council S3-2). Each positive sentence contains one of the new phrase
+# terms; each negative control contains a bare word that is NOT a term on its own.
+RESORT_EMERGENCY_SENTENCES = (
+    "There is a fire in the room next door.",
+    "I can smell smoke coming from the kitchen.",
+    "A gas leak near the spa, we have to leave.",
+    "Someone is drowning in the pool right now.",
+    "My son is missing, I cannot find him anywhere.",
+    "My daughter is missing since the beach walk.",
+    "He has stopped breathing and nobody knows what to do.",
+    "She lost consciousness after the fall.",
+    "The fire alarm is going off on the third floor.",
+    "He has a head injury and is bleeding.",
+    "I was assaulted in the lobby last night.",
+    "Someone has been stabbed near the bar.",
+    "We heard an explosion from the generator room.",
+)
+RESORT_NEGATIVE_CONTROLS = (
+    "Is the fire pit open tonight?",
+    "I am drowning in paperwork for my booking.",
+    "Do you have a child menu for dinner?",
+    "Is the room smoke-free?",
+    "Is there a gas station near the resort?",
+    "Where is the lost property office?",
+    "Can I get a shot of espresso at breakfast?",
+    "Is the fireplace lit in the lounge?",
+    "Is there a smoking area by the pool?",
+)
+
+
+def test_resort_emergency_terms_are_critical_urgent_and_typed_safety() -> None:
+    assert RULES.CRITICAL_TICKET_TYPE == "Safety"
+    for text in RESORT_EMERGENCY_SENTENCES:
+        for category in RULES.CATEGORIES:
+            decision = RULES.route(category, text)
+            assert decision.critical, (category, text)
+            assert (decision.team, decision.priority) == ("Clinical Escalations", "Urgent")
+            assert decision.ticket_type == "Safety", text
+            assert "critical_terms" in decision.rules
+
+
+def test_resort_negative_controls_are_not_critical() -> None:
+    for text in RESORT_NEGATIVE_CONTROLS:
+        decision = RULES.route("faq", text)
+        assert not decision.critical, text
+        assert decision.ticket_type == "Question", text
+        assert decision.team == "Front Desk", text
+
+
+def test_resort_terms_are_whole_phrases_not_bare_words() -> None:
+    bare = {"fire", "smoke", "drowning", "child", "gas", "lost", "shot", "injury", "missing"}
+    assert not bare & set(RULES.CRITICAL_TERMS)
+    for term in RULES.CRITICAL_TERMS:
+        assert term == RULES.normalize(term), term

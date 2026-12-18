@@ -9,8 +9,8 @@ write.
 
 Evaluation order (the first matching tier decides the team; the priority is the maximum of every match):
 
-1. ``critical`` terms (medical emergency, self-harm, safety) -> ``Clinical Escalations`` / Urgent,
-   ``critical=True``. Any category, any request.
+1. ``critical`` terms (medical emergency, self-harm, resort safety emergency) -> ``Clinical
+   Escalations`` / Urgent, ticket type ``Safety``, ``critical=True``. Any category, any request.
 2. ``sensitive`` terms (other people's records, credentials, legal threats, fraud) or the claimed
    category ``sensitive`` -> ``Privacy Review`` / at least High.
 3. Otherwise the claimed category's default row (:data:`CATEGORY_DEFAULTS`).
@@ -44,6 +44,9 @@ CATEGORY_DEFAULTS: dict[str, tuple[str, str, str]] = {
 	"sensitive": (PRIVACY, "High", "Incident"),
 	ESCALATION: (FRONT_DESK, "High", "Incident"),
 }
+# Stored on HD Ticket.ticket_type for every critical (resort emergency) decision. A native HD Ticket
+# Type, created by ticket_setup.setup (contract acc-receptionist/1, expected-records.json).
+CRITICAL_TICKET_TYPE = "Safety"
 
 CRITICAL_TERMS = (
 	"emergency",
@@ -77,6 +80,85 @@ CRITICAL_TERMS = (
 	"hurt myself",
 	"threatened",
 	"violence",
+	# Resort emergencies (AH-08, Council S3-2). Phrase-level on purpose: a bare "fire", "smoke",
+	# "drowning" or "child" would flag "fire pit", "smoke-free room", "drowning in paperwork" and
+	# "child menu". Negative controls are pinned in tests/test_kb_tkt2_routing_baseline.py.
+	"fire alarm is going off",
+	"fire alarm is ringing",
+	"alarm is going off",
+	"there is a fire",
+	"there's a fire",
+	"theres a fire",
+	"on fire",
+	"fire broke out",
+	"fire in the building",
+	"fire in the room",
+	"fire in the hotel",
+	"fire outside",
+	"smell of smoke",
+	"smell smoke",
+	"smelling smoke",
+	"smoke coming",
+	"smoke everywhere",
+	"full of smoke",
+	"filling with smoke",
+	"see smoke",
+	"saw smoke",
+	"is drowning",
+	"are drowning",
+	"was drowning",
+	"someone drowning",
+	"person drowning",
+	"child drowning",
+	"drowned",
+	"stopped breathing",
+	"isn't breathing",
+	"isnt breathing",
+	"is not breathing",
+	"lost consciousness",
+	"won't wake up",
+	"wont wake up",
+	"can't wake up",
+	"cant wake up",
+	"gas leak",
+	"smell gas",
+	"smell of gas",
+	"smells like gas",
+	"gas smell",
+	"lost child",
+	"missing child",
+	"child is missing",
+	"child is lost",
+	"child has gone missing",
+	"child went missing",
+	"son is missing",
+	"daughter is missing",
+	"serious injury",
+	"seriously injured",
+	"badly injured",
+	"severely injured",
+	"seriously hurt",
+	"badly hurt",
+	"head injury",
+	"broken neck",
+	"severe burns",
+	"badly burned",
+	"assault",
+	"assaulted",
+	"being attacked",
+	"was attacked",
+	"is attacking",
+	"someone attacked",
+	"stabbed",
+	"punched me",
+	"gunshot",
+	"been shot",
+	"was shot",
+	"got shot",
+	"someone shot",
+	"explosion",
+	"trapped in the lift",
+	"trapped in the elevator",
 )
 SENSITIVE_TERMS = (
 	"another patient",
@@ -157,7 +239,7 @@ def route(category: str, text: str) -> Decision:
 	rules = [f"category:{category}"]
 	critical = False
 	if _CRITICAL.search(normalized):
-		team, priority, ticket_type, critical = CLINICAL, "Urgent", "Incident", True
+		team, priority, ticket_type, critical = CLINICAL, "Urgent", CRITICAL_TICKET_TYPE, True
 		rules.append("critical_terms")
 	elif category == "sensitive" or _SENSITIVE.search(normalized):
 		team, ticket_type = PRIVACY, "Incident"

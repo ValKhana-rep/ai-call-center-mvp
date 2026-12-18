@@ -97,6 +97,19 @@ INSTRUCTIONS: Final = textwrap.dedent(
       transcript looks like another language, another voice is heard or a colleague joins. Every
       sentence you speak, including any short closing remark, is in English.
 
+    # Emergencies
+
+    - If the caller reports a fire, smoke, a gas leak, drowning, someone not breathing or
+      unconscious, a lost or missing child, a serious injury, an assault or any other emergency at
+      the resort, handle it before anything else. In your next reply, say briefly and calmly that
+      they must call their local emergency services now, and give the resort front desk phone
+      number from the search_kb results (never invent a number). Ask them to stay on the line.
+    - Then call escalate at once, using the request type for a caller who asks to speak to a
+      person (see the rule under Tools). Say you are alerting the front desk urgently, and report
+      the escalate result as its handoff_status says.
+    - Give no medical, first-aid or safety advice. Do not discuss bookings, prices or anything
+      else until the emergency has been handed on.
+
     # Output rules
 
     You are talking to the caller by voice:

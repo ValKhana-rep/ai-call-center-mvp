@@ -13,7 +13,7 @@ from __future__ import annotations
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
-from ai_call_center.ticket_rules import TEAMS
+from ai_call_center.ticket_rules import CRITICAL_TICKET_TYPE, TEAMS
 
 # Set only by the ai_call_center ticket tools (ticket_guard refuses every other change, every user).
 AI_TICKET_FIELDS = ("ai_operation", "ai_session", "ai_last_operation", "ai_handoff_status", "ai_handoff_type")
@@ -64,8 +64,19 @@ def ensure_teams() -> None:
 		doc.insert(ignore_permissions=True, ignore_mandatory=True)
 
 
+def ensure_ticket_types() -> None:
+	# HD Ticket.ticket_type is a Link to HD Ticket Type; the Safety type is ours, not a Helpdesk
+	# default. Created as a plain, enabled type, like the Helpdesk defaults (is_system stays 0).
+	if frappe.db.exists("HD Ticket Type", CRITICAL_TICKET_TYPE):
+		return
+	doc = frappe.new_doc("HD Ticket Type")
+	doc.name = CRITICAL_TICKET_TYPE
+	doc.insert(ignore_permissions=True, ignore_mandatory=True)
+
+
 def setup() -> None:
 	"""after_install / after_migrate."""
 	create_custom_fields(custom_fields(), ignore_validate=True)
 	ensure_teams()
+	ensure_ticket_types()
 	frappe.db.commit()
