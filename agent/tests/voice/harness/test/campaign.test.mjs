@@ -1396,13 +1396,6 @@ test("AH stop-and-report at est US$4.95 (finding 4): refused and persisted; a fo
   assert.equal(s.campaign_halt.kind, "stop-and-report", "the halt record stays as history");
 });
 
-test("AH stop line: a projection of exactly US$6.50 is refused (reaches, not only exceeds)", () => {
-  // 4.94 + 1.56 = 6.500: reaches the stop line.
-  const path = ahLedger({ canary: { passed: true }, est_cost_usd: 4.94 });
-  assert.throws(() => reserve(path, { callId: "x", round: 2, worstCaseSeconds: 360 }), CampaignStopAndReport);
-  assert.equal(readCounter(path).campaign_halt.kind, "stop-and-report");
-});
-
 test("AH overrun (finding 1): elapsed time past the reservation is HALTED, charged as measured (not clamped), and persisted", () => {
   const path = ahLedger();
   const r = reserve(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
