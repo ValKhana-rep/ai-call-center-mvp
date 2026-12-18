@@ -26,7 +26,7 @@ from frappe.utils import now_datetime
 from ai_call_center import handoff, journal, sessions, ticket_guard
 from ai_call_center.api.calls import _ticket_in_session
 from ai_call_center.api.kb import rfc3339
-from ai_call_center.api.ticket import choice
+from ai_call_center.api.ticket import _assign_callback, choice
 from ai_call_center.boundary import (
 	Forbidden,
 	InternalError,
@@ -264,6 +264,7 @@ def complete(handoff_token: str, participant_identity: str) -> Outcome:
 # ===== S1-9: recovery back to the AI receptionist (desk-methods.md §4) ==========================
 RESET_KIND = "handoff.reset"
 RECOVERY_REASONS = ("no_recipients", "unanswered", "staff_left", "hold_limit", "returned_to_ai")
+CALLBACK_RECOVERY_REASONS = ("no_recipients", "unanswered")  # a failed live handoff: the guest is still owed a callback
 
 
 @ai_method(
@@ -283,11 +284,22 @@ def reset_after_recovery(ticket_id: str, reason: str) -> Outcome:
 	if not _ticket_in_session(session_id, ticket_id):
 		raise PolicyRefused("ticket_out_of_scope")
 
+	callback = reason in CALLBACK_RECOVERY_REASONS
+
 	def execute(op: Any) -> journal.DomainResult:
-		previous = str(frappe.db.get_value(TICKET, ticket_id, "ai_handoff_status") or "")
-		if not previous:
+		row = frappe.db.get_value(
+			TICKET, ticket_id, ["ai_handoff_status", "ai_handoff_type", "ai_callback"], as_dict=True
+		)
+		previous = str(row.ai_handoff_status or "")
+		previous_type = str(row.ai_handoff_type or "")
+		previous_callback = int(row.ai_callback or 0)
+		if callback:
+			target_status, target_type, target_callback = "requested", "callback", 1
+		else:
+			target_status, target_type, target_callback = "", previous_type, previous_callback
+		if (previous, previous_type, previous_callback) == (target_status, target_type, target_callback):
 			return journal.DomainResult(
-				data={"ticket_id": ticket_id, "changed": False, "handoff_status": ""},
+				data={"ticket_id": ticket_id, "changed": False, "handoff_status": previous},
 				target_doctype=TICKET,
 				target_name=ticket_id,
 				allowed_diff={"reason": [None, reason]},
@@ -298,21 +310,28 @@ def reset_after_recovery(ticket_id: str, reason: str) -> Outcome:
 				TICKET,
 				ticket_id,
 				{
-					"ai_handoff_status": "",
+					"ai_handoff_status": target_status,
+					"ai_handoff_type": target_type,
+					"ai_callback": target_callback,
 					"ai_last_operation": op.name,
-					"ai_callback": 1,
 					"acc_call_live": 0,
 					"acc_call_live_since": None,
 				},
 				update_modified=False,
 			)
+		open_todo = frappe.db.exists(
+			"ToDo", {"reference_type": TICKET, "reference_name": ticket_id, "status": "Open"}
+		)
+		if callback and not open_todo:
+			_assign_callback(ticket_id)  # Council C4: the native Front Desk rule, applied once (one ToDo)
 		return journal.DomainResult(
-			data={"ticket_id": ticket_id, "changed": True, "handoff_status": ""},
+			data={"ticket_id": ticket_id, "changed": True, "handoff_status": target_status},
 			target_doctype=TICKET,
 			target_name=ticket_id,
 			allowed_diff={
-				"ai_handoff_status": [previous, ""],
-				"ai_callback": [0, 1],
+				"ai_handoff_status": [previous, target_status],
+				"ai_handoff_type": [previous_type, target_type],
+				"ai_callback": [previous_callback, target_callback],
 				"grants_revoked": [None, revoked],
 				"reason": [None, reason],
 			},

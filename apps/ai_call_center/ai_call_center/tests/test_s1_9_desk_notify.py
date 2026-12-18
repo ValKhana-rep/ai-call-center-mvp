@@ -349,7 +349,7 @@ class TestCallbacks(DeskNotifyTestCase):
 
 
 class TestRecoveryAndPanel(DeskNotifyTestCase):
-	def test_reset_after_recovery_clears_the_status_and_flags_the_callback_once(self) -> None:
+	def test_reset_after_recovery_flags_the_callback_and_assigns_it_once(self) -> None:
 		session = self.new_session()
 		ticket, _data = self.warm_transfer(session)
 		first = self.call(
@@ -360,9 +360,24 @@ class TestRecoveryAndPanel(DeskNotifyTestCase):
 		)
 		self.assertEqual(first.status, 200, first.body)
 		self.assertTrue(first.message["data"]["changed"])
-		row = frappe.db.get_value(TICKET, ticket, ["ai_handoff_status", "ai_callback", "acc_call_live"], as_dict=True)
+		row = frappe.db.get_value(
+			TICKET,
+			ticket,
+			["ai_handoff_status", "ai_handoff_type", "ai_callback", "acc_call_live"],
+			as_dict=True,
+		)
+		owners = frappe.get_all(
+			"ToDo",
+			filters={"reference_type": TICKET, "reference_name": ticket, "status": "Open"},
+			pluck="allocated_to",
+		)
 		frappe.db.rollback()
-		self.assertEqual((row.ai_handoff_status, row.ai_callback, row.acc_call_live), ("", 1, 0))
+		self.assertEqual(
+			(row.ai_handoff_status, row.ai_handoff_type, row.ai_callback, row.acc_call_live),
+			("requested", "callback", 1, 0),
+		)
+		self.assertEqual(len(owners), 1)  # C4: the native Front Desk rule made exactly one ToDo
+		self.assertIn(owners[0], self.front_desk_members())
 		second = self.call(
 			"handoff.reset_after_recovery",
 			{"ticket_id": ticket, "reason": "unanswered"},
