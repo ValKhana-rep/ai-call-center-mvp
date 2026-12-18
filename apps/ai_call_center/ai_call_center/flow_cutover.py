@@ -385,12 +385,14 @@ def revert(manifest: str, apply: bool = False) -> dict:
 def activity() -> dict:
 	"""Flow Run counts, daemon state and the pilot switch, for the cutover drain."""
 	paused_rows = frappe.get_all("Flow Run", filters={"status": "Paused"}, pluck="name", limit=LIST_LIMIT)
+	running_rows = frappe.get_all("Flow Run", filters={"status": "Running"}, pluck="name", limit=LIST_LIMIT)
 	return {
 		"running": frappe.db.count("Flow Run", {"status": "Running"}),
 		"paused": frappe.db.count("Flow Run", {"status": "Paused"}),
 		"daemon": "answering" if lifecycle.healthy() else "down",
 		"pilot": bool(frappe.conf.get(flow_pilot.ENABLED_KEY)),
 		"paused_runs": list(paused_rows),
+		"running_runs": list(running_rows),  # names only, at most LIST_LIMIT; the drain prints them on a timeout
 	}
 
 

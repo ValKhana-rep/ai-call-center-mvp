@@ -226,6 +226,7 @@ flow_drain() {  # step 2: wait until no Flow Run is Running, or the daemon is do
       return 0
     fi
     if [ $(( $(date +%s) - start )) -ge "$FLOW_DRAIN_MAX_SECONDS" ]; then
+      warn "Running Flow runs still open: $(flow_json_field "$json" running_runs)"
       fail_changed "Flow drain timed out with $running Running run(s) while the daemon answers. The pilot stays off. Finish or stop those runs in Desk (Stop), then re-run. Nothing was aborted"
     fi
     sleep "$FLOW_DRAIN_INTERVAL"

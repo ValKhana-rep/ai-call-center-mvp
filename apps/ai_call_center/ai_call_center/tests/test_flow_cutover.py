@@ -252,3 +252,19 @@ class TestUpstreamFence(_SiteCase):
 		session = after.get(sid)
 
 		self.assertEqual(session.config.callback_url, TARGET_URL)
+
+
+class TestActivity(_SiteCase):
+	def test_activity_names_the_running_and_paused_runs_and_returns_no_content(self) -> None:
+		def fake_get_all(doctype, filters=None, pluck=None, limit=None):
+			self.assertEqual(doctype, "Flow Run")
+			self.assertEqual(pluck, "name")
+			return {"Running": ["RUN-1", "RUN-2"], "Paused": ["RUN-3"]}[filters["status"]]
+
+		with patch.object(frappe, "get_all", side_effect=fake_get_all):
+			result = flow_cutover.activity()
+		self.assertEqual(result["running_runs"], ["RUN-1", "RUN-2"])
+		self.assertEqual(result["paused_runs"], ["RUN-3"])
+		self.assertEqual(result["daemon"], "down")
+		self.assertIsInstance(result["running"], int)
+		self.assertNotIn(TOKEN, json.dumps(result))
