@@ -852,7 +852,10 @@ class TestLateAndDelayedActivation(DeskNotifyTestCase):
 		self.assertEqual(retry.status, 200, retry.body)
 		self.assertEqual((retry.message["data"]["changed"], retry.message["data"]["reason"]), (False, "escalation_closed"))
 		retry_publisher.assert_not_called()
-		retry_realtime.assert_not_called()
+		# The committed no-op writes its own audit rows (Frappe's doc/list refresh for AI Operation and AI Action
+		# Log); no escalation ping is published.
+		events = [recorded.args[0] for recorded in retry_realtime.call_args_list if recorded.args]
+		self.assertNotIn(handoff.CALL_ESCALATION_EVENT, events)
 		self.assertEqual(frappe.db.get_value(TICKET, ticket, "acc_call_live"), 0)
 		frappe.db.rollback()
 		self.assertEqual(frappe.db.count("AI Operation", {"idempotency_key": key}), 1)  # one audit row for the key
