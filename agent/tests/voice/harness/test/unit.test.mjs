@@ -2191,6 +2191,7 @@ test("single-quoted file URLs whose names carry ',' or '.' after an apostrophe l
 // Round 9, item 1 (wiring): both gates refuse on an observed stop, not only on a monitor failure.
 test("run-call wiring: the reservation and dispatch gates both receive the stop predicate", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
-  assert.equal((src.match(/stopped: stopObserved,/g) || []).length, 2);
+  // Legacy dispatch and gateBeforeMint, plus the ui: wren connect (S2-8): three gates, each with the stop predicate.
+  assert.equal((src.match(/stopped: stopObserved,/g) || []).length, 3);
   assert.match(src, /const stopObserved = \(\) => Boolean\(stopRule \|\| aborted\);/);
 });

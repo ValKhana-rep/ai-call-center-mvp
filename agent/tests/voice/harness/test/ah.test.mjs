@@ -275,7 +275,7 @@ describe("pure panel helpers", () => {
     for (const id of Object.values(DESK)) assert.ok(js.includes(id), `desk_call_panel.js lacks ${id}`);
   });
 
-  test("T-A14 CALL_KEY_RE accepts the contract example and rejects a bad alphabet", () => {
+  test("CALL_KEY_RE accepts the contract example and rejects a bad alphabet", () => {
     assert.ok(CALL_KEY_RE.test(KEY_SAMPLE));
     assert.ok(!CALL_KEY_RE.test("acc-call-" + "u".repeat(26)));
   });

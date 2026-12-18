@@ -41,6 +41,13 @@ import { INIT_SCRIPTS } from "./lib/inject.mjs";
 import { describeWav, peakOf16 } from "./lib/wavs.mjs";
 import { loadScenario, assertLiveWavs } from "./lib/scenario.mjs";
 import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture, startSampleProblem, MARKER_EVENT_KINDS, waitNextMs } from "./lib/timing.mjs";
+import { startFakeSite } from "./lib/fake-site.mjs";
+import { openStaffContext, staffOpenTicket } from "./lib/staff.mjs";
+import { createAhStepRunner, WREN_MASKS } from "./lib/ah-steps.mjs";
+import { installTokenRoute } from "./lib/call-token-route.mjs";
+import { mintAdmission, readAdmissionKey } from "./lib/admission.mjs";
+import { createPanelMonitor, probe as elState, WREN, WREN_CHAT, WREN_PROVISIONAL, tid } from "./lib/panels.mjs";
+import { hasStaffSteps, liveWrenRefusal, modeRefusal } from "./lib/ah-guards.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEMO_DIR = resolve(HERE, "../../../demo");
@@ -57,19 +64,36 @@ const MASKED = ["#token", "#code", "#delivered-code"];
 
 function parseArgs(argv) {
   // No --counter: the ledger is ACC_VOICE_CALL_COUNTER only (lib/counter.mjs resolveLedgerPath).
-  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null };
+  const out = {
+    offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null,
+    fakeRoom: false, fakeNeverConnect: false, wavDir: null, explicitOffline: false, explicitKeys: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--offline") out.offline = true;
+    if (a === "--offline") { out.offline = true; out.explicitOffline = true; }
+    else if (a === "--fake-room") out.fakeRoom = true;
+    else if (a === "--fake-never-connect") out.fakeNeverConnect = true;
+    else if (a === "--wav-dir") out.wavDir = argv[++i] ?? "";
     else if (a === "--check-only") out.checkOnly = true;
     else if (a === "--scenario") out.scenario = argv[++i];
     else if (a === "--run-root") out.runRoot = argv[++i];
-    else if (a === "--keys-file") out.envFile = argv[++i]; // not --env-file: Node 24 consumes that flag itself
+    else if (a === "--keys-file") { out.envFile = argv[++i]; out.explicitKeys = true; } // not --env-file: Node 24 consumes that flag itself
     else if (a === "--chrome") out.chrome = argv[++i];
     else if (a === "--rerun-of") out.rerunOf = argv[++i] ?? ""; // explicit owner-chosen re-run; never automatic
     else throw new Error(`unknown argument ${a}`);
   }
   if (out.chrome && !isAbsolute(out.chrome)) throw new Error("--chrome must be an absolute path");
+  if (out.wavDir !== null && !isAbsolute(out.wavDir)) throw new Error("--wav-dir must be an absolute path");
+  if (out.wavDir !== null && !out.fakeRoom && !out.checkOnly) throw new Error("--wav-dir is allowed only with --fake-room or --check-only");
+  if (out.fakeNeverConnect && !out.fakeRoom) throw new Error("--fake-never-connect needs --fake-room");
+  if (out.fakeRoom) {
+    // Fake mode reserves nothing, reads no keys and makes no external request (S2-8 section 4.1).
+    if (out.explicitOffline) throw new Error("--fake-room is offline by itself; do not combine it with --offline");
+    if (out.explicitKeys) throw new Error("--fake-room reads no keys; do not pass --keys-file");
+    if (out.runRoot !== null && !isAbsolute(out.runRoot)) throw new Error("--run-root must be an absolute path with --fake-room");
+    out.offline = true;
+    out.envFile = null;
+  }
   if (!out.scenario) throw new Error("--scenario is required");
   if (out.rerunOf !== null) {
     if (!RESERVATION_ID_RE.test(out.rerunOf)) throw new Error("--rerun-of must name one reservation id (a UUID)");
@@ -81,8 +105,14 @@ function parseArgs(argv) {
 async function main(args) {
   const refusal = debugRefusal(process.env);
   if (refusal) throw new Error(refusal);
-  const scenario = loadScenario(resolve(HERE, args.scenario), WAV_DIR);
+  const wavDirUse = args.wavDir ?? WAV_DIR;
+  const scenario = loadScenario(resolve(HERE, args.scenario), wavDirUse);
+  const modeProblem = modeRefusal({ scenario, args });
+  if (modeProblem) throw new Error(modeProblem);
   if (args.checkOnly) { console.log(`scenario ${scenario.id}: ${scenario.steps.length} steps, valid`); return 0; }
+  // ui: wren (S2-8): the Wren/Desk runtime. Fake mode runs the offline fake room; live mode needs every input below.
+  const wren = scenario.ui === "wren";
+  const fake = args.fakeRoom;
   // Campaign of this scenario: the archived Phase 1 ledger, or the acc-ah-protocol ledger (lib/campaigns.mjs).
   const campaignId = scenario.campaign ?? LEGACY_CAMPAIGN_ID;
   if (args.rerunOf !== null && campaignId !== AH_CAMPAIGN.id) throw new Error(`--rerun-of applies to ${AH_CAMPAIGN.id} only; refusing`);
@@ -95,6 +125,13 @@ async function main(args) {
   if (!isAbsolute(runRootInput) && !args.offline) throw new Error("the live run root must be an absolute path");
   // Live pre-run counts must match the Q14 baseline (ACC_VOICE_BASELINE). Resolved before any browser,
   // snapshot, reservation or token.
+  let admissionKey = null;
+  if (wren && !fake) {
+    // Live ui: wren refusals, before any browser, snapshot, reservation or token (S2-8 section 4.1).
+    const refusalWren = liveWrenRefusal({ env: process.env, scenario, extraOrigins: parseAllowedOrigins(process.env.ACC_ALLOWED_ORIGINS) });
+    if (refusalWren) throw new Error(refusalWren);
+    admissionKey = readAdmissionKey(process.env);
+  }
   const baselineCounts = args.offline ? null : resolveBaselineCounts(process.env);
   if (!args.offline) assertLiveWavs(scenario, WAV_DIR); // refuses placeholder or altered WAVs
   // The stop rule needs the worker's log. Without it a quota or rate-limit error would go unseen, so live runs refuse.
@@ -135,25 +172,42 @@ async function main(args) {
   const secrets = {};
   if (!args.offline) {
     if (!isAbsolute(args.envFile)) throw new Error("the env file path must be absolute");
-    const { loaded, empty } = loadNamedKeys(args.envFile, secrets, ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"]);
-    if (empty.length || loaded.length !== 3) throw new Error(`env file lacks ${empty.join(", ") || "a LiveKit name"}`);
+    // ui: wren loads no LiveKit key: the site mints the guest token (S2-8 section 4.1). Staff steps load the D-05 login.
+    const keyNames = wren
+      ? ["LIVEKIT_URL", ...(hasStaffSteps(scenario) ? ["ACC_D05_USER", "ACC_D05_PASSWORD"] : [])]
+      : ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"];
+    const { loaded, empty } = loadNamedKeys(args.envFile, secrets, keyNames);
+    if (empty.length || loaded.length !== keyNames.length) throw new Error(`env file lacks ${empty.join(", ") || "a LiveKit name"}`);
     if (!/^wss:\/\//.test(secrets.LIVEKIT_URL)) throw new Error("LIVEKIT_URL must be wss://");
   }
   // Operator paths never enter evidence: the ledger, run root and run folder, env file, worker log, baseline and snapshot
   // files, and the install folders are hidden by value in every file the harness writes (lib/redact.mjs).
-  const hiddenPaths = [ledgerPath, runRoot, runDir, args.envFile, workerLogFile, process.env.ACC_VOICE_BASELINE, process.env.ACC_VOICE_PRERUN_SNAPSHOT, process.env.ACC_OPENROUTER_KEY_FILE, args.chrome, HERE, DEMO_DIR, WAV_DIR];
-  const { redact, redactObject, redactJsonText, assertClean, stats } = makeRedactor(Object.values(secrets), { hidePaths: hiddenPaths });
+  // The fake site (offline, 127.0.0.1 only) is started before the redactor, so its origin and host are redacted too.
+  const fakeSite = fake ? await startFakeSite({ scenarioId: scenario.id, wavDir: wavDirUse, neverConnect: args.fakeNeverConnect }) : null;
+  // Wren and Desk origins: their origins and hosts are secret values for the redactor (S2-8 section 4.1).
+  const wrenOrigin = fake ? fakeSite.origin : (wren ? new URL(process.env.ACC_WREN_URL).origin : null);
+  const deskOrigin = fake ? fakeSite.origin : (wren && hasStaffSteps(scenario) ? new URL(process.env.ACC_DESK_URL).origin : null);
+  const originValues = [];
+  for (const o of [wrenOrigin, deskOrigin]) {
+    if (o) originValues.push(o, new URL(o).hostname);
+  }
   const liveKitHost = args.offline ? null : new URL(secrets.LIVEKIT_URL).hostname;
+  if (liveKitHost) originValues.push(liveKitHost);
+  const expectedHost = fake ? fakeSite.livekitHost : liveKitHost;
+  const hiddenPaths = [ledgerPath, runRoot, runDir, args.envFile, workerLogFile, process.env.ACC_VOICE_BASELINE, process.env.ACC_VOICE_PRERUN_SNAPSHOT, process.env.ACC_OPENROUTER_KEY_FILE, args.chrome, HERE, DEMO_DIR, WAV_DIR, args.wavDir];
+  const { redact, redactObject, redactJsonText, assertClean, stats } = makeRedactor([...Object.values(secrets), ...originValues], { hidePaths: hiddenPaths });
   // Extra origins from ACC_ALLOWED_ORIGINS (https only, bare origins); refused before any browser starts.
   const extraOrigins = args.offline ? new Set() : parseAllowedOrigins(process.env.ACC_ALLOWED_ORIGINS);
 
   const log = new RunLog(runDir, redact, stamp, scenario.id, mode, scenario.max_seconds);
   log.event("run_start", {});
   const wavs = new Map();
+  // The manifest entries of the active WAV folder: the mid-clause pause fields are read from here (ui: wren).
+  const manifestWavs = wren ? JSON.parse(readFileSync(join(wavDirUse, "manifest.json"), "utf8").replace(/^\uFEFF/, "")).wavs : [];
   const wavFor = (name) => {
     if (!wavs.has(name)) {
-      const d = describeWav(join(WAV_DIR, name));
-      wavs.set(name, { file: name, sha256: d.sha256, durationS: d.durationS, peak: peakOf16(join(WAV_DIR, name)), base64: d.base64 });
+      const d = describeWav(join(wavDirUse, name));
+      wavs.set(name, { file: name, sha256: d.sha256, durationS: d.durationS, peak: peakOf16(join(wavDirUse, name)), base64: d.base64 });
     }
     return wavs.get(name);
   };
@@ -166,6 +220,13 @@ async function main(args) {
   // memoised: server.close() is called once, and a forced kill anywhere makes the shutdown unproven.
   const shutdown = createBrowserShutdown(() => browserServer, SHUTDOWN_GRACE);
   let page = null;
+  // ui: wren state (S2-8). The call-token route, the guest panel monitor, the staff context and the step cursors.
+  let tokenRoute = null;
+  let guestMonitor = null;
+  let staffCtx = null;
+  const cursors = { guest: 0, staff: 0 };
+  let wrenConnected = false;
+  let neverConnected = false;
   let callsUsed = null;
   let reservation = null; // { calls, reservationId }: the one IN_PROGRESS entry this run owns
   let reservedAtMs = null; // wall time of the reservation, for the AH minutes charge at settle
@@ -253,8 +314,10 @@ async function main(args) {
   let preWorkFailure = null;
 
   try {
-    server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
-    log.event("server_up", { origin: `http://127.0.0.1:${PORT}` });
+    if (!wren) {
+      server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
+      log.event("server_up", { origin: `http://127.0.0.1:${PORT}` });
+    }
 
     // A BrowserServer is the kill handle: launchServer() owns the browser process (process(), kill(), close()). The
     // Browser for pages is then connected to that server's endpoint. The plain browser launch returns no process handle.
@@ -265,31 +328,37 @@ async function main(args) {
     });
     browser = await chromium.connect(browserServer.wsEndpoint());
     const context = await browser.newContext({ permissions: ["microphone"], timezoneId: "America/Jamaica", locale: "en-US", serviceWorkers: "block", viewport: { width: 1000, height: 800 } });
-    await context.grantPermissions(["microphone"], { origin: `http://127.0.0.1:${PORT}` });
+    await context.grantPermissions(["microphone"], { origin: wren ? wrenOrigin : `http://127.0.0.1:${PORT}` });
     for (const script of INIT_SCRIPTS) await context.addInitScript({ content: script });
 
-    // Network policy: 127.0.0.1 (this server), the pinned SDK URL, and the LiveKit host in live mode.
+    // Network policy: 127.0.0.1 (this server), the pinned SDK URL, the LiveKit host in live mode, and (ui: wren) the Wren
+    // and Desk origins only (S2-8 section 4.1).
     const blocked = new Map();
     const allowed = (u) => {
       if (u.protocol === "http:" && u.hostname === "127.0.0.1" && u.port === String(PORT)) return true;
       if (u.href === SDK_URL) return true;
       if (liveKitHost && u.hostname === liveKitHost && (u.protocol === "https:" || u.protocol === "wss:")) return true;
       if (extraOrigins.has(u.origin)) return true;
+      if (wrenOrigin && u.origin === wrenOrigin) return true;
+      if (deskOrigin && u.origin === deskOrigin) return true;
       return false;
     };
     const note = (key) => blocked.set(key, (blocked.get(key) || 0) + 1);
-    await context.route("**/*", (route) => {
-      const u = new URL(route.request().url());
-      if (u.protocol === "data:" || u.protocol === "blob:" || allowed(u)) return route.continue();
-      note(`${u.protocol}//${u.hostname}`); // host only: no path or query
-      return route.abort("blockedbyclient");
-    });
-    await context.routeWebSocket(/.*/, (ws) => {
-      const u = new URL(ws.url());
-      if (allowed(u)) { ws.connectToServer(); return; }
-      note(`ws ${u.hostname}`);
-      ws.close({ code: 1008, reason: "blocked by harness" });
-    });
+    const applyPolicy = async (target) => {
+      await target.route("**/*", (route) => {
+        const u = new URL(route.request().url());
+        if (u.protocol === "data:" || u.protocol === "blob:" || allowed(u)) return route.continue();
+        note(`${u.protocol}//${u.hostname}`); // host only: no path or query
+        return route.abort("blockedbyclient");
+      });
+      await target.routeWebSocket(/.*/, (ws) => {
+        const u = new URL(ws.url());
+        if (allowed(u)) { ws.connectToServer(); return; }
+        note(`ws ${u.hostname}`);
+        ws.close({ code: 1008, reason: "blocked by harness" });
+      });
+    };
+    await applyPolicy(context);
 
     page = await context.newPage();
     page.setDefaultTimeout(10000);
@@ -298,13 +367,27 @@ async function main(args) {
 
     // The call deadline is armed at the reservation (armDeadline), or at the start for an offline check.
 
-    await page.goto(`http://127.0.0.1:${PORT}/caller.html`, { waitUntil: "domcontentloaded", timeout: 30000 });
-    log.event("page_loaded", { path: "/caller.html" });
+    if (wren) {
+      // ui: wren: the call-token route is installed before the page loads, so the one token request is the one we arm.
+      tokenRoute = installTokenRoute(page, { expectedHost, log });
+      const wrenPage = fake ? `${fakeSite.origin}/wren.html` : process.env.ACC_WREN_URL;
+      await page.goto(wrenPage, { waitUntil: "domcontentloaded", timeout: 30000 });
+      await page.locator(tid(WREN.start)).waitFor({ state: "visible", timeout: 30000 });
+      guestMonitor = createPanelMonitor({ page, kind: "wren", role: "guest", log });
+      log.event("page_loaded", { path: "wren" });
+      if (fake) {
+        const fakeOk = await page.evaluate(() => Boolean(window.__accMic && window.__accRec));
+        verdict.checks.push({ name: "fake_site_loaded", ok: fakeOk, detail: "wren.html loaded with the mic shim, remote recorder and start control" });
+      }
+    } else {
+      await page.goto(`http://127.0.0.1:${PORT}/caller.html`, { waitUntil: "domcontentloaded", timeout: 30000 });
+      log.event("page_loaded", { path: "/caller.html" });
+    }
 
     // Monitor: polls the page every 250 ms; logs transitions only.
     let snap = { agentState: null, agentPresent: false, conn: null, mic: null, err: null, verification: false, confirmation: false, rpcTop: null, tracks: 0 };
     let prev = {};
-    const monitor = setInterval(async () => {
+    const monitor = wren ? null : setInterval(async () => {
       try {
         const s = await page.evaluate(readPageState);
         snap = { agentState: parseAgentState(s.agent), agentPresent: !!s.agent && s.agent.includes("("), conn: s.conn, mic: s.mic, err: s.err, verification: s.verification, confirmation: s.confirmation, rpcTop: s.rpcTop, tracks: s.tracks };
@@ -320,7 +403,7 @@ async function main(args) {
     }, 250);
 
     const waitFor = async (pred, timeoutS, label) => {
-      const until = Math.min(Date.now() + timeoutS * 1000, deadline);
+      const until = Math.min(Date.now() + timeoutS * 1000, deadline ?? Number.POSITIVE_INFINITY);
       while (Date.now() < until) {
         if (aborted) throw new Error(`aborted: ${aborted}`);
         if (await pred()) return true;
@@ -430,6 +513,30 @@ async function main(args) {
       entry.status = "ok";
     };
 
+    if (wren) {
+      // ui: wren chat (S2-8 section 4.1): before the reservation. Only the count of characters is logged, never the text.
+      for (const message of scenario.chat) {
+        if (!(await elState(page, tid(WREN_CHAT.panel))).visible) await page.click(tid(WREN_CHAT.launcher));
+        const before = await page.locator("[data-answer]").count();
+        await page.fill(tid(WREN_CHAT.input), message);
+        await page.press(tid(WREN_CHAT.input), "Enter");
+        await waitFor(async () => (await page.locator("[data-answer]").count()) > before
+          && (await page.locator(tid(WREN_CHAT.thinking)).count()) === 0, 60, "chat answer");
+        log.event("chat_sent", { chars: message.length });
+      }
+      // Staff context (D-05): logged in before the reservation. A failed login spends no call.
+      if (hasStaffSteps(scenario)) {
+        staffCtx = await openStaffContext({
+          browser,
+          deskOrigin,
+          user: fake ? fakeSite.staffUser : secrets.ACC_D05_USER,
+          password: fake ? fakeSite.staffPassword : secrets.ACC_D05_PASSWORD,
+          initScripts: INIT_SCRIPTS,
+          applyPolicy,
+          log,
+        });
+      }
+    }
     if (args.offline) armDeadline(Date.now());
     if (!args.offline) {
       // Start clock sample, before any reservation: no offset means no ordering proof, so no call is spent.
@@ -468,6 +575,8 @@ async function main(args) {
           return reservation.calls;
         },
       });
+      if (wren) preWorkReason = "infra"; // ui: wren connects below (connectWren)
+      if (!wren) {
       // Live connect. The token is minted in this process and handed straight to the page.
       preWorkReason = "infra"; // connect stage: token, room, join and dispatch
       const room = `${scenario.room_prefix}-${stamp.toLowerCase()}`;
@@ -499,10 +608,72 @@ async function main(args) {
       await waitFor(() => (snap.mic || "").startsWith("on"), 15, "microphone publishing");
       log.event("connected", { agent_present: true });
       preWorkReason = "harness";
+      }
     }
 
+    // ui: wren connect (S2-8 section 4.1), live and fake. Defined here, run right after the reservation (live) or at once (fake).
+    const guestReached = async (timeoutS) => {
+      let hit = "timeout";
+      try {
+        await waitFor(async () => {
+          for (const e of await guestMonitor.history(0)) {
+            if (e.testid !== WREN.panel) continue;
+            if (e.state === "ai_active") { hit = "ai_active"; return true; }
+            if (e.state === "ended") { hit = "ended"; return true; }
+          }
+          return false;
+        }, timeoutS, "guest connected");
+      } catch (err) {
+        if (String(err.message).startsWith("aborted")) throw err;
+      }
+      return hit;
+    };
+    const connectWren = async () => {
+      preWorkReason = "infra";
+      verdict.connected = false;
+      const run = fake
+        ? (process.env.ACC_AH_RUN || `acc-ah-protocol-r1-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}`)
+        : process.env.ACC_AH_RUN;
+      const round = fake ? 1 : Number(process.env.ACC_AH_ROUND);
+      await dispatchGuarded({
+        monitor: stopWatch,
+        stopped: stopObserved,
+        mint: async () => mintAdmission({
+          key: fake ? fakeSite.admissionKey : admissionKey,
+          run,
+          round,
+          scenario: scenario.id,
+          kind: "protocol",
+          maxCallS: scenario.max_seconds,
+        }),
+        fillUrl: async () => {},
+        fillToken: (adm) => tokenRoute.arm(adm),
+        click: () => page.click(tid(WREN.start)),
+      });
+      const tr = await tokenRoute.result(20000);
+      if (!tr.ok) {
+        // The reason names the refusal code only; no admission, token or URL is in it.
+        verdict.failures.push({ step: "connect", reason: tr.error });
+        return;
+      }
+      verdict.call_key = tr.callKey;
+      verdict.ah_run = run;
+      if ((await guestReached(60)) !== "ai_active") {
+        neverConnected = true;
+        verdict.failures.push({ step: "connect", reason: "never connected" });
+        return;
+      }
+      wrenConnected = true;
+      verdict.connected = true;
+      if ((await elState(page, tid(WREN.enableAudio))).visible) await page.click(tid(WREN.enableAudio));
+      await waitFor(async () => (await elState(page, tid(WREN.mute))).enabled, 15, "guest microphone control");
+      preWorkReason = "harness";
+      log.event("connected", { agent_present: true });
+    };
+    if (wren) await connectWren();
+
     // Offline checks (no connect): page, SDK, mic shim, injection and remote-capture code paths.
-    if (args.offline) {
+    if (args.offline && !wren) {
       const probe = await page.evaluate(() => ({ sdk: typeof window.LivekitClient !== "undefined", shims: !!(window.__accMic && window.__accRec) }));
       verdict.checks.push({ name: "page_and_shims_loaded", ok: probe.shims, detail: "caller.html loaded with the mic shim and remote recorder" });
       verdict.checks.push({ name: "livekit_sdk_loaded_with_sri", ok: probe.sdk, detail: probe.sdk ? "pinned livekit-client@2.24.1 loaded" : "SDK not loaded (network or SRI failure)" });
@@ -555,10 +726,41 @@ async function main(args) {
       }
     }
 
+    // ui: wren steps run through lib/ah-steps.mjs.
+    const runner = wren ? createAhStepRunner({
+      guest: { page, monitor: guestMonitor },
+      staff: staffCtx,
+      cursors,
+      log,
+      waitFor,
+      withDeadline: (promise, label) => withDeadline(promise, deadline, label),
+      wavFor: (file) => wavFor(file),
+      manifestEntry: (file) => manifestWavs.find((w) => w.file === file),
+      live: !fake,
+      codeSource: async () => {
+        // The delivered code is read here, never logged (S2-8 section 4.5).
+        const sel = tid(WREN_PROVISIONAL.verifyDelivered);
+        await waitFor(async () => /^\d{4,8}$/.test(((await page.textContent(sel)) ?? "").trim()), 15, "delivered code");
+        return ((await page.textContent(sel)) ?? "").trim();
+      },
+      staffOpen: async (timeoutS) => {
+        if (!staffCtx) throw new Error("staff step without a staff context");
+        return staffOpenTicket(staffCtx, { deskOrigin, timeoutMs: timeoutS * 1000, log });
+      },
+      shotDir: join(runDir, "shots"),
+    }) : null;
     scenarioWorkStarted = true;
     for (const step of scenario.steps) {
+      // A ui: wren connect that did not complete runs no scenario step (S2-8 section 4.7).
+      if (wren && !wrenConnected) break;
       try {
-        await runStep(step);
+        if (wren) {
+          verdict.steps.push({ id: step.do, do: step.do, status: "run" });
+          await runner.run(step);
+          verdict.steps[verdict.steps.length - 1].status = "ok";
+        } else {
+          await runStep(step);
+        }
       } catch (err) {
         const e = verdict.steps[verdict.steps.length - 1];
         if (e) e.status = "failed";
@@ -574,10 +776,21 @@ async function main(args) {
     }
     clearInterval(monitor);
     if (deadlineTimer) clearTimeout(deadlineTimer);
+    if (wren) {
+      if (guestMonitor) { await guestMonitor.flush(); guestMonitor.stop(); }
+      if (staffCtx && staffCtx.monitor) { await staffCtx.monitor.flush(); staffCtx.monitor.stop(); }
+      // The state recorder is capped (5000 entries): a run that overflowed cannot prove its expectations.
+      const overflowed = await page.evaluate(() => window.__accStatesOverflow === true).catch(() => true);
+      const staffOverflow = staffCtx ? await staffCtx.page.evaluate(() => window.__accStatesOverflow === true).catch(() => true) : false;
+      verdict.checks.push({ name: "panel_state_history_complete", ok: !overflowed && !staffOverflow, detail: "panel state history within its cap" });
+    }
     if (!args.offline) {
       // Hang up, then tail ACC_WORKER_LOG until the worker writes its shutdown TP Call Log
       // (`calls.log_call` with `status: "committed"`, typically ~20 s after room empty timeout; wait up to 90 s).
-      if (snap.conn && snap.conn !== "disconnected") await page.click("#disconnect").catch(() => {});
+      if (wren && wrenConnected && guestMonitor && guestMonitor.current()?.state !== "ended") {
+        await page.click(tid(WREN.hangup)).catch(() => {});
+      }
+      if (!wren && snap.conn && snap.conn !== "disconnected") await page.click("#disconnect").catch(() => {});
       let callLogWritten = false;
       let callLogMsg;
       if (stopRule) {
@@ -602,8 +815,9 @@ async function main(args) {
     // Remote audio: stop each recorder, then collect one webm per track (the caller's own mic is not recorded).
     const tracks = await saveRemoteAudio();
     verdict.checks.push({ name: "remote_track_recorder_ran", ok: args.offline ? true : tracks.length > 0, detail: `${tracks.length} track recorder(s)` });
-    await shot(page, runDir, "end", log).catch(() => {});
+    await shot(page, runDir, "end", log, wren ? WREN_MASKS : MASKED).catch(() => {});
     verdict.checks.push({ name: "egress_policy", ok: true, detail: `requests blocked by host: ${JSON.stringify(Object.fromEntries(blocked))}; page errors: ${pageErrorCount}` });
+    if (staffCtx) await staffCtx.context.close().catch(() => {});
     await context.close().catch(() => {});
   } catch (err) {
     // Scan the whole error text first; only the report copy is shortened.
@@ -624,6 +838,7 @@ async function main(args) {
     // Shutdown: the deadline hard close's outcome when it has run, otherwise a graceful close, and a forced termination
     // when that fails. A forced termination is never a confirmed shutdown, so the run is not covered.
     // The same shared shutdown: a run that already started it (stop, monitor loss, deadline) awaits that one result.
+    if (staffCtx) await staffCtx.context.close().catch(() => {});
     const browserShutdown = await shutdown.run();
     const browserClosed = browserShutdown.closed;
     // The hard timer is disarmed only after a confirmed shutdown; otherwise it stays armed and forces termination at the cap.
@@ -631,6 +846,7 @@ async function main(args) {
     if (deadlineTimer) clearTimeout(deadlineTimer);
     if (!browserClosed) verdict.failures.push({ step: "browser", reason: "browser did not close cleanly at shutdown; worker log coverage is not established" });
     if (server) server.close();
+    if (fakeSite) await fakeSite.close().catch(() => {});
     // Read the worker log AFTER browser teardown, so every byte written up to EOF is read before the verdict is sealed.
     // Container mode: a bounded final read (lib/container-log.mjs). File mode: a drain to EOF. Coverage that cannot be
     // established (file removed, replaced, truncated or rewritten, unreadable at EOF, a failed docker read, or a browser
@@ -682,12 +898,25 @@ async function main(args) {
     clockNote: args.offline ? "offline run: no clock sampled, no call placed" : null,
   });
   if (!args.offline) verdict.checks.push({ name: "site_clock_offset", ok: capture.clock.status === "OK", detail: `clock ${capture.clock.status}` });
+  if (fake) {
+    const flog = fakeSite.log();
+    verdict.checks.push({ name: "fake_no_unexpected_actions", ok: flog.unexpected.length === 0, detail: `unexpected operations: ${flog.unexpected.length}` });
+    verdict.checks.push({ name: "fake_admission_verified", ok: flog.admissions_verified === 1 && flog.token_requests === 1, detail: `admissions verified ${flog.admissions_verified}, token requests ${flog.token_requests}` });
+  }
   const stepsOk = verdict.steps.every((s) => s.status === "ok" || s.status === "skipped_offline");
   const checksOk = verdict.checks.every((c) => c.ok);
   verdict.status = verdict.failures.length === 0 && stepsOk && checksOk
     ? (args.offline ? "PREP_CHECKS_PASS" : "CALL_COMPLETE_PENDING_RECORD_CHECKS")
     : "FAIL";
   if (stopRule) verdict.status = "FAILED-STOP";
+  if (wren) {
+    verdict.connected = wrenConnected;
+    verdict.pending_hub_steps = wrenPendingHubSteps(scenario.id, neverConnected);
+  }
+  if (fake) {
+    if (neverConnected) verdict.status = "FAKE_ROOM_NEVER_CONNECTED";
+    else verdict.status = verdict.failures.length === 0 && stepsOk && checksOk ? "FAKE_ROOM_PASS" : "FAIL";
+  }
   verdict.failures = verdict.failures.map((f) => ({ ...f, reason: redact(f.reason) }));
   // Structured files are redacted by value before serialisation (lib/redact.mjs), never as serialised text.
   writeFileSync(join(runDir, "verdict.json"), JSON.stringify(redactObject(verdict), null, 2) + "\n");
@@ -724,6 +953,14 @@ async function main(args) {
 }
 
 // ---- helpers -----------------------------------------------------------------------------------
+
+// The Hub steps a ui: wren run leaves to acc_voice_records.py (S2-8 section 4.7). Placeholders only.
+function wrenPendingHubSteps(scenarioId, neverConnectedRun) {
+  const snapshot = "Hub: acc_voice_records.py ah-snapshot --label post-hangup --run-id <ACC_VOICE_RUN_ID> (after the 10-minute finalize window)";
+  const check = `Hub: acc_voice_records.py ah-check --scenario ${scenarioId} --call-key <call_key> --run-id <ACC_VOICE_RUN_ID> --staff-user <staff> --runtime-user <runtime>`;
+  if (neverConnectedRun) return [snapshot, `${check} (never-connected records, expected-records.md section 4.5)`];
+  return [snapshot, check];
+}
 
 // The reason written to the transcript, events and verdict. A matched stop rule is reported as its rule id
 // ONLY: the matching text (which may hold a URL, key fragment or model name) is never written.
@@ -786,7 +1023,7 @@ function describe(kind, d) {
     case "run_start": return null;
     case "server_up": return `SERVER up on ${d.origin} (127.0.0.1 only)`;
     case "call_reserved": return `CALL reserved ${d.calls_used} of ${d.cap}`;
-    case "page_loaded": return "PAGE caller.html loaded";
+    case "page_loaded": return `PAGE ${d.path} loaded`;
     case "connected": return "CONNECTED, agent present, microphone publishing";
     case "token_claims": return `TOKEN claims: room ${d.room}, ttl ${d.ttl_seconds}s, dispatch ${d.has_agent_dispatch}`;
     case "agent_state": return `AGENT STATE ${d.state ?? "absent"}`;
@@ -807,14 +1044,24 @@ function describe(kind, d) {
     case "remote_track_captured": return `REMOTE track ${d.index}: ${d.bytes} bytes`;
     case "stop_rule": return `STOP RULE ${d.rule}: run stopped, no retry, no fallback model`;
     case "record_snapshot": return `RECORD SNAPSHOT ${d.label} (${d.source ?? "local"}): ${d.valid ? "valid" : "not valid"}`;
+    case "call_state": return `CALL STATE ${d.role} ${d.state} hold ${d.hold} floor ${d.floor}`;
+    case "call_key_captured": return "CALL KEY captured from the call-token reply";
+    case "chat_sent": return `CHAT message sent (${d.chars} characters)`;
+    case "staff_login": return `STAFF login ${d.ok ? "ok" : "failed"}`;
+    case "staff_ticket_opened": return "STAFF ticket opened";
+    case "staff_action": return `STAFF action ${d.op}${d.claim_ms !== undefined ? ` (claim ${d.claim_ms} ms)` : ""}`;
+    case "staff_publishing": return "STAFF microphone publishing";
+    case "barge_in": return `BARGE-IN played (mid utterance ${d.mid_utterance})`;
+    case "mid_clause_pause": return `MID-CLAUSE pause ${d.pause_ms} ms (AI spoke during pause: ${d.ai_spoke_during_pause})`;
+    case "confirmation_answer": return `CONFIRMATION answered ${d.answer}`;
     case "run_end": return "RUN end";
     default: return null;
   }
 }
 
-async function shot(page, runDir, label, log) {
+async function shot(page, runDir, label, log, masks = MASKED) {
   const safe = label.replace(/[^A-Za-z0-9_-]/g, "_");
-  await page.screenshot({ path: join(runDir, "shots", `${safe}.png`), mask: MASKED.map((s) => page.locator(s)) });
+  await page.screenshot({ path: join(runDir, "shots", `${safe}.png`), mask: masks.map((s) => page.locator(s)) });
   await log.waitNextMarker();
   log.event("snapshot_taken", { label: safe });
 }
