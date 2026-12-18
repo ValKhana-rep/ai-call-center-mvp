@@ -1,0 +1,16 @@
+{
+  "name": "acc-hub-https-checks",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read-only Hub HTTPS checks (D-01). secure-context.mjs needs playwright-core; the argument tests do not.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/hub-https.test.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.0-alpha-2026-11-18"
+  }
+}
