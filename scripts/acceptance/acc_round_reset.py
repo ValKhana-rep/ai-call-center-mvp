@@ -1010,12 +1010,8 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
 
     def rows(self, doctype: str, field: str | None) -> list[tuple[str, str | None, str]]:
         cols = ["name", "creation", *([field] if field else [])]
-        items = self._f.get_all(
-            doctype, fields=cols, limit_page_length=0, ignore_permissions=True
-        )
-        return [
-            (r["name"], r.get(field) if field else None, str(r["creation"])) for r in items
-        ]
+        items = self._f.get_all(doctype, fields=cols, limit_page_length=0, ignore_permissions=True)
+        return [(r["name"], r.get(field) if field else None, str(r["creation"])) for r in items]
 
     def tag_map(self, doctype: str) -> dict[str, set[str]]:
         out: dict[str, set[str]] = {}
@@ -1209,9 +1205,7 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
 
     def deleted_document_count(self, doctype: str, name: str) -> int:
         return int(
-            self._f.db.count(
-                "Deleted Document", {"deleted_doctype": doctype, "deleted_name": name}
-            )
+            self._f.db.count("Deleted Document", {"deleted_doctype": doctype, "deleted_name": name})
         )
 
     def savepoint(self, name: str) -> None:
@@ -1425,9 +1419,7 @@ def cmd_tag(args: argparse.Namespace) -> int:  # pragma: no cover - host transpo
     pairs = baseline_pairs(baseline)
     out = _out_dir(args.out)
     if not args.confirm_plan:
-        res = _inner_call(
-            args.site, "tag-plan", run=args.run, pairs=pairs, call_keys=call_keys
-        )
+        res = _inner_call(args.site, "tag-plan", run=args.run, pairs=pairs, call_keys=call_keys)
         _write_json(out / "tag-plan.json", res["plan"])
         print(
             json.dumps(
