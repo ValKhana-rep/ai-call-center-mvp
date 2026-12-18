@@ -406,3 +406,106 @@ def load_settings(env: Mapping[str, str] | None = None) -> AgentSettings:
         handoff=load_handoff_settings(env),
         business_timezone=load_business_timezone(env),
     )
+
+
+# --- S1-3: the guest call-token endpoint (PACKET W3). Off unless GUEST_TOKEN_ENABLED=true. ------
+
+GUEST_CAMPAIGN_DEFAULT = "acc-ah-protocol"
+GUEST_TRUSTED_PROXIES_DEFAULT = ("127.0.0.1/32", "::1/128")
+_GUEST_CAMPAIGN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+@dataclass(frozen=True, repr=False)
+class GuestTokenSettings:
+    """The guest call-token endpoint. It shares the worker's handoff listener and LiveKit key pair,
+    so it is present only together with ``HANDOFF_ENDPOINT_ENABLED=true``.
+
+    ``trusted_proxies`` are the peers whose forwarding header is believed (the rightmost value of
+    ``real_ip_header``); any other peer is refused. With no header every request shares one
+    "unattributed" rate bucket (fail closed)."""
+
+    origin: str
+    trusted_proxies: tuple[str, ...]
+    real_ip_header: str | None
+    max_concurrent: int
+    campaign: str
+    ledger_path: str
+    livekit_url: str
+
+    def __repr__(self) -> str:
+        return (
+            f"GuestTokenSettings(origin={self.origin!r}, campaign={self.campaign!r}, "
+            f"max_concurrent={self.max_concurrent}, proxies={len(self.trusted_proxies)})"
+        )
+
+
+def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | None:
+    """``None`` unless ``GUEST_TOKEN_ENABLED=true``. When enabled, everything is required or
+    validated, and the handoff listener must be enabled too. Messages name variables only."""
+    flag = env.get("GUEST_TOKEN_ENABLED", "").strip().lower()
+    if flag in ("", "false", "0", "no"):
+        return None
+    if flag != "true":
+        raise ConfigError("GUEST_TOKEN_ENABLED must be true or false")
+    if env.get("HANDOFF_ENDPOINT_ENABLED", "").strip().lower() != "true":
+        raise ConfigError(
+            "GUEST_TOKEN_ENABLED=true requires HANDOFF_ENDPOINT_ENABLED=true "
+            "(the guest endpoint shares that listener)"
+        )
+    raw_origin = _required(env, "GUEST_TOKEN_ORIGIN").strip()
+    if "," in raw_origin or any(ch.isspace() for ch in raw_origin):
+        raise ConfigError("GUEST_TOKEN_ORIGIN must be exactly one origin")
+    try:
+        origin = _staff_origin(raw_origin)
+    except ConfigError:
+        raise ConfigError(
+            "GUEST_TOKEN_ORIGIN must be one exact origin (scheme, host and port, no path)"
+        ) from None
+
+    raw_proxies = env.get("GUEST_TRUSTED_PROXIES", "").strip()
+    proxies: list[str] = []
+    if raw_proxies:
+        entries = [entry.strip() for entry in raw_proxies.split(",")]
+    else:
+        entries = list(GUEST_TRUSTED_PROXIES_DEFAULT)
+    for entry in entries:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            raise ConfigError(
+                "GUEST_TRUSTED_PROXIES must be a comma-separated list of CIDR networks"
+            ) from None
+        if network.prefixlen == 0:
+            raise ConfigError("GUEST_TRUSTED_PROXIES must not trust every address")
+        proxies.append(str(network))
+
+    header = env.get("GUEST_REAL_IP_HEADER", "").strip() or None
+    if header is not None and not _HEADER_NAME.fullmatch(header):
+        raise ConfigError("GUEST_REAL_IP_HEADER must be a plain header name")
+
+    raw_concurrent = env.get("GUEST_MAX_CONCURRENT", "").strip() or "1"
+    if not raw_concurrent.isdecimal() or not 1 <= int(raw_concurrent) <= 10:
+        raise ConfigError("GUEST_MAX_CONCURRENT must be from 1 to 10")
+
+    campaign = env.get("GUEST_CAMPAIGN", "").strip() or GUEST_CAMPAIGN_DEFAULT
+    if not _GUEST_CAMPAIGN.fullmatch(campaign):
+        raise ConfigError("GUEST_CAMPAIGN must be a lower-case campaign slug")
+
+    ledger_path = _required(env, "GUEST_LEDGER_PATH").strip()
+    if not os.path.isabs(ledger_path):
+        raise ConfigError("GUEST_LEDGER_PATH must be an absolute path")
+
+    livekit_url = _required(env, "LIVEKIT_URL").strip()
+    if not livekit_url.startswith(("wss://", "ws://", "https://", "http://")):
+        raise ConfigError("LIVEKIT_URL must be a ws or wss URL")
+
+    return GuestTokenSettings(
+        origin=origin,
+        trusted_proxies=tuple(proxies),
+        real_ip_header=header,
+        max_concurrent=int(raw_concurrent),
+        campaign=campaign,
+        ledger_path=ledger_path,
+        livekit_url=livekit_url,
+    )

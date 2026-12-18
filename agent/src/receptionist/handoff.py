@@ -32,6 +32,7 @@ import asyncio
 import contextlib
 import hashlib
 import itertools
+import json
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
@@ -39,11 +40,21 @@ from datetime import datetime, timedelta
 from typing import Any, Final, Protocol
 
 from livekit import api, rtc
+from livekit.protocol.agent_dispatch import JRP_NEVER, RoomAgentDispatch
+from livekit.protocol.room import RoomConfiguration
 
 from receptionist.booking import Clock, _timestamp, utc_now
 from receptionist.config import HandoffSettings
 from receptionist.contract import UNCERTAIN_STATUSES
 from receptionist.frappe_client import FrappeClient
+from receptionist.guest_contract import (
+    AGENT_NAME,
+    DEPARTURE_TIMEOUT_S,
+    DISPATCH_META_VERSION,
+    EMPTY_TIMEOUT_S,
+    MAX_PARTICIPANTS,
+    ROLE_ATTR,
+)
 from receptionist.secrets import Secret
 from receptionist.session_runtime import SessionRuntime
 
@@ -210,6 +221,7 @@ class LiveKitTokenMinter:
             can_subscribe=True,
             can_publish_data=False,
             can_publish_sources=["microphone"],
+            can_update_own_metadata=False,  # explicit (S1-3, W0 spike section 3)
         )
         token = (
             api.AccessToken(self._key.reveal(), self._secret.reveal())
@@ -218,6 +230,60 @@ class LiveKitTokenMinter:
             .with_kind("standard")
             .with_ttl(ttl)
             .with_grants(grants)
+        )
+        return Secret(token.to_jwt())
+
+    def mint_guest(
+        self,
+        *,
+        identity: str,
+        room: str,
+        reservation_id: str,
+        ttl: timedelta,
+        agent_name: str = AGENT_NAME,
+        empty_timeout_s: int = EMPTY_TIMEOUT_S,
+        departure_timeout_s: int = DEPARTURE_TIMEOUT_S,
+        max_participants: int = MAX_PARTICIPANTS,
+    ) -> Secret:
+        """The guest's token (S1-3). It joins ONE room, publishes only the microphone, may send
+        data,
+        cannot update its own metadata, is not hidden and holds no admin, recorder or create grant.
+        The token carries the room configuration: exactly one agent dispatch, JRP_NEVER, so a
+        dispatch is never repeated, and a participant cap. The reservation id is the only metadata;
+        the chat context never goes in the token."""
+        grants = api.VideoGrants(
+            room_join=True,
+            room=room,
+            can_publish=True,
+            can_subscribe=True,
+            can_publish_data=True,
+            can_publish_sources=["microphone"],
+            can_update_own_metadata=False,
+            hidden=False,
+        )
+        dispatch = RoomAgentDispatch(
+            agent_name=agent_name,
+            metadata=json.dumps(
+                {"v": DISPATCH_META_VERSION, "reservation_id": reservation_id},
+                separators=(",", ":"),
+            ),
+            restart_policy=JRP_NEVER,
+        )
+        room_config = RoomConfiguration(
+            empty_timeout=empty_timeout_s,
+            departure_timeout=departure_timeout_s,
+            max_participants=max_participants,
+            agents=[dispatch],
+        )
+        token = (
+            api.AccessToken(self._key.reveal(), self._secret.reveal())
+            .with_identity(identity)
+            .with_name("Guest")
+            .with_kind("standard")
+            .with_ttl(ttl)
+            .with_attributes(dict(ROLE_ATTR))
+            .with_grants(grants)
+            .with_room_config(room_config)
         )
         return Secret(token.to_jwt())
 

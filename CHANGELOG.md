@@ -878,3 +878,13 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Review fixes: the `bench` fallback runs the demo-site assertion and must list the same newest AI Sessions (name and creation, read-only, nothing written) as the HTTP read-back before its values count (round 2); unreadable holiday rows are INDETERMINATE; evidence never carries exception messages, unexpected Event names or unmasked Appointment names.
 - `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
 - Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.
+
+## Unreleased: feat(receptionist): guest call-token endpoint (S1-3)
+
+- Guest call tokens: `POST /azure-haven/api/call-token` on the worker's always-on handoff listener mints one token for one reserved call. Off unless `GUEST_TOKEN_ENABLED=true` (which needs `HANDOFF_ENDPOINT_ENABLED=true`). Every refusal is the same `403 {"result":"refused"}`; nothing is logged but fixed reason codes.
+- Durable reservation ledger (`receptionist/guest_ledger.py`, SQLite WAL, `BEGIN IMMEDIATE`, integer micro-dollars): a call is reserved before a token exists; a job runs only when its reservation is claimed (`admit_job`, the `on_request` hook); reconciliation releases unclaimed reservations and orphans claimed ones at worker start; the operator CLI `python -m receptionist.guest_ledger admit|status|reconcile` never prints a secret.
+- Campaign caps for `acc-ah-protocol` (calls, per-run calls, minutes, cost against the US$6.50 stop line and the US$7.50 hard cap) refuse at the exact boundary; the concurrency cap holds under racing threads.
+- Guest token: its own grants (microphone only, data allowed, no metadata update, no admin, record or create), one agent dispatch with `JRP_NEVER`, and `max_participants=2`. The staff token is unchanged except for the explicit `can_update_own_metadata=False`.
+- Chat context (`receptionist/guest_context.py`) is sanitised, redacted, capped at 16 KB (fence lines included) and fenced; it is held server-side under the reservation and never put in a token. Injection into the model's instructions is not wired yet.
+- Maximum call duration: the room is deleted at the scenario cap or the global maximum, whichever is shorter.
+- Live harness runs refuse before any reservation: "live tokens come from the worker call-token endpoint".
