@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeGuard
 
 STATUS_PASS = "PASS"
 STATUS_FAIL = "FAIL"
@@ -96,7 +96,7 @@ def _result(check_id: str, failures: Sequence[str], counts: Mapping[str, int]) -
     }
 
 
-def _is_int(value: object) -> bool:
+def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -119,14 +119,16 @@ def check_kpi_ground_truth(
     failures: list[str] = []
     compared = 0
     for key in GROUND_TRUTH_KPIS:
-        if key not in expected or not _is_int(expected[key]):
+        diff = expected.get(key)
+        if not _is_int(diff):
             failures.append(f"no_snapshot_diff:{key}")
             continue
-        if key not in kpis or not _is_int(kpis[key]) or kpis[key] < 0:
+        report = kpis.get(key)
+        if not _is_int(report) or report < 0:
             failures.append(f"kpi_not_a_count:{key}")
             continue
         compared += 1
-        if kpis[key] != expected[key]:
+        if report != diff:
             failures.append(f"kpi_mismatch:{key}")
     return _result("BO-a-kpi-ground-truth", failures, {"compared": compared})
 

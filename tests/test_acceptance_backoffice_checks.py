@@ -42,11 +42,13 @@ def _failures(result: dict[str, Any]) -> list[str]:
 
 def _delivery(
     name: str = "ev-1", status: str = "delivered", event: str = "ticket.resolved"
-) -> dict:
+) -> dict[str, Any]:
     return {"name": name, "delivery_status": status, "event_type": event}
 
 
-def _job(name: str = "ai_call_center.management.sweep_proposals", **overrides: Any) -> dict:
+def _job(
+    name: str = "ai_call_center.management.sweep_proposals", **overrides: Any
+) -> dict[str, Any]:
     job: dict[str, Any] = {"name": name, "last_execution": RECENT, "interval_seconds": 3600}
     job.update(overrides)
     return job
@@ -168,7 +170,8 @@ def test_zero_rows_pass_only_when_the_caller_allows_zero() -> None:
 
 
 def test_malformed_delivery_row_fails_without_raising() -> None:
-    result = check_n8n_deliveries([{"name": "a"}, "not-a-row"])
+    rows: list[Any] = [{"name": "a"}, "not-a-row"]
+    result = check_n8n_deliveries(rows)
     assert _failures(result) == ["malformed_row:0", "malformed_row:1"]
 
 
