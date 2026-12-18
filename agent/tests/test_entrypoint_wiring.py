@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from receptionist import agent
+from receptionist import agent, call_wiring
 from receptionist.call_binding import CallBinding
 from receptionist.config import ConfigError
 from receptionist.spend import CallSpendGuard
@@ -225,13 +225,13 @@ async def test_the_transcript_is_fed_by_the_history_and_wired_into_effects_and_s
         def observe(self, event: Any, result: Any) -> None:
             del event, result
 
-    real_effects = agent.build_effects
+    real_effects = call_wiring.build_effects
 
     def record_effects(**kwargs: Any) -> Any:
         seen["effects"] = kwargs["transcript"]
         return real_effects(**kwargs)
 
-    class RecordingShutdown(agent.CallShutdown):
+    class RecordingShutdown(call_wiring.CallShutdown):
         def __init__(self, **kwargs: Any) -> None:
             seen["shutdown"] = kwargs["transcript"]
             super().__init__(**kwargs)
