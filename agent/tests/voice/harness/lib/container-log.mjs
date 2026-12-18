@@ -67,6 +67,7 @@ export function createContainerLogReader({
   dockerBin = "docker",
   onError = () => {},
   commitWatcher = null, // call-log commit evidence: held per poll, accepted only when that poll's child exits 0
+  contextWatcher = null, // S1-5 seeded-context records: record(line) for every whole record, parsed in memory only
 }) {
   // Validate the name and the start value before any process exists (fail closed at creation).
   containerLogArgs({ container, since: startIso });
@@ -107,6 +108,7 @@ export function createContainerLogReader({
     const matchRecord = (rec) => {
       if (stopped || !rec) return;
       watcher.record(rec);
+      if (contextWatcher) contextWatcher.record(rec);
       if (commitWatcher && commitWatcher.matches(rec)) commitRecords.push(rec);
     };
     inFlight = new Promise((resolve) => {

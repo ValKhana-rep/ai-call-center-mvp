@@ -70,6 +70,8 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         # (sec-02b `bd6b47a`, owner decision 2026-12-01) and needs the bound session.
         MethodSpec("session.start_session", "POST", keyed=True, session_header=False),
         MethodSpec("session.end_session", "POST", keyed=False),
+        # S1-5: the bound session's verification as the server holds it (read only).
+        MethodSpec("session.verification_state", "GET", keyed=False),
         # SEC-02e verification rows (docs/12 §1.5, §2.1). `verify_customer` is the only model
         # tool; the other two are trusted-runtime only, headerless and never model tools.
         MethodSpec("verification.verify_customer", "POST", keyed=False),
@@ -100,6 +102,7 @@ RUNTIME_ONLY_METHODS: Final = frozenset(
     {
         "session.start_session",
         "session.end_session",
+        "session.verification_state",
         "verification.read_verification_token",
         "verification.complete_verification",
         "booking.confirm_booking_choice",

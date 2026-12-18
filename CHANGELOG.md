@@ -39,6 +39,9 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(receptionist): recovery session (S1-5, W8b)
+
+- **Recovery session (S1-5).** The AI takes the call back in a fresh model session seeded with a redacted summary and the last turns: one fenced `user` item (Wren chat block when set, `CALL_SO_FAR` block, 8 KB cap), the caller's verification read from the server (`session.verification_state`, read-only, trusted runtime, bound session; anything but verified clears the local verification), the transition line before the hold and the recovery line on return (`ai.say*` handler, `generate_reply` fallback, never blocks on playout), late recovery sessions closed and never reported ready, and the `expect_context_used` harness step (content-free `recovery.seeded` line). Raw turn text, goal, summary and seed are never logged. Not in this change: the entrypoint wiring of the supervisor (S1-4 knock-on absent on `air/s1-4-supervisor`), and the Wren block source (S1-3).
 ## Unreleased: fix(flow): Flow daemon runs in its own flow-server service; scheduler watchdog is a health alarm only (S1-14)
 
 - **Finding.** `frappe.flow.daemon.lifecycle` is started by hand or after migrate, so a recreated backend left Flow pilot sessions silently stopped on Demo and Preview. A first fix started the daemon from the scheduler; the scheduler runs in a different container, so that daemon's socket was invisible to the backend.

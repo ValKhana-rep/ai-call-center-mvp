@@ -378,6 +378,86 @@ def test_disconnect_reasons_map_to_the_contract_vocabulary() -> None:
     assert disconnect_reason("ROOM_DELETED") == cc.REASON_REMOVED
 
 
+class GatedPorts(FakePorts):
+    """The first recovery start waits on ``gate`` (a start that finishes after its timeout). It
+    fails when ``fail_first`` is set. Later starts succeed at once."""
+
+    def __init__(self, *, fail_first: bool = False) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+        self.fail_first = fail_first
+        self.starts: list[FakeSession] = []
+
+    async def start_ai_session(self) -> FakeSession:
+        self.log.append("start")
+        session = FakeSession(self.log)
+        self.starts.append(session)
+        if len(self.starts) == 1:
+            await self.gate.wait()
+            if self.fail_first:
+                raise RuntimeError("MARKER-late-start")
+        return session
+
+
+async def _recovering(sup: CallSupervisor, ports: GatedPorts) -> None:
+    await _transferred(sup, ports)
+    ports.now = 30 * SECOND
+    await sup.staff_left(STAFF, "s1", "CLIENT_INITIATED")
+    await settle()  # the first start is now waiting on the gate
+
+
+async def test_late_recovery_session_closed_after_retry() -> None:
+    ports = GatedPorts()
+    sup = _supervisor(ports)
+    await _recovering(sup, ports)
+    ports.now = 30 * SECOND + 10 * SECOND + 1  # T66: recovery_start expires, the retry starts
+    await sup.submit(None)
+    await settle()
+    assert sup.machine.state == cc.STATE_AI_ACTIVE
+    assert sup.ai_session is ports.starts[1]
+    unpublished_before = ports.unpublished
+    ports.gate.set()  # the first start finishes after its timeout
+    await settle()
+    assert ports.log.count("session.close") == 1  # the late session, and only it, is closed
+    assert "recovery.late_session_closed" in ports.audits
+    # The live AI's audio stays published: the late session must not unpublish it.
+    assert ports.unpublished == unpublished_before
+    assert sup.ai_session is ports.starts[1]
+    assert sup.machine.state == cc.STATE_AI_ACTIVE
+
+
+async def test_recovery_session_after_end_closed() -> None:
+    ports = GatedPorts()
+    sup = _supervisor(ports)
+    await _recovering(sup, ports)
+    ports.now = 901 * SECOND  # the call's maximum ends it while the start is still pending
+    await sup.submit(None)
+    await settle()
+    assert sup.machine.ended
+    ports.gate.set()
+    await settle()
+    assert "recovery.late_session_closed" in ports.audits
+    assert sup.ai_session is None  # never adopted, never spoken
+    # At 901 s the recovery retry is due as well, so a second start runs and is closed with the
+    # call; the late first start is closed when it arrives. Every started session closes once.
+    assert ports.log.count("session.close") == len(ports.starts) == 2
+
+
+async def test_stale_failure_not_submitted() -> None:
+    ports = GatedPorts(fail_first=True)
+    sup = _supervisor(ports)
+    await _recovering(sup, ports)
+    ports.now = 30 * SECOND + 10 * SECOND + 1
+    await sup.submit(None)  # the retry starts and succeeds
+    await settle()
+    ports.gate.set()  # the first start now fails, after the retry has replaced it
+    await settle()
+    assert "recovery.start_failed" in ports.audits
+    assert not sup.machine.ended
+    assert sup.machine.state == cc.STATE_AI_ACTIVE
+    assert sup.ai_session is ports.starts[1]
+
+
 async def test_the_first_staff_join_with_a_validated_token_claims_the_escalation() -> None:
     ports = FakePorts()
     sup = _supervisor(ports)

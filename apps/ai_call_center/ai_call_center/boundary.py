@@ -401,6 +401,7 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.handoff.request_grant",  # HANDOFF-01 (staff user, own credential)
 		"ai_call_center.api.handoff.release",  # P2 staff join (staff user, own credential)
 		"ai_call_center.api.handoff.list_pending",  # HANDOFF-01 (trusted runtime)
+		"ai_call_center.api.session.verification_state",  # S1-5 (trusted runtime)
 		"ai_call_center.api.handoff.validate",  # HANDOFF-01 (trusted runtime)
 		"ai_call_center.api.handoff.complete",  # HANDOFF-01 (trusted runtime, keyed)
 		"ai_call_center.api.call_panel.issue_capability",  # W8c
