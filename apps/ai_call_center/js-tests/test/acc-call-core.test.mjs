@@ -32,6 +32,7 @@ const EVENTS = {
   ParticipantDisconnected: "participantDisconnected",
   ParticipantAttributesChanged: "participantAttributesChanged",
   RoomMetadataChanged: "roomMetadataChanged",
+  ParticipantPermissionsChanged: "participantPermissionsChanged",
   TrackMuted: "trackMuted",
   TrackUnmuted: "trackUnmuted",
   LocalTrackPublished: "localTrackPublished",
@@ -46,10 +47,13 @@ class FakeLocal {
     this.name = "Staff";
     this.kind = "standard";
     this.isMicrophoneEnabled = false;
+    this.micCalls = [];
+    this.permissions = { canPublish: false };
     this.rpcCalls = [];
     this.rpcReply = '{"result":"ok"}';
   }
   async setMicrophoneEnabled(on) {
+    this.micCalls.push(on);
     this.isMicrophoneEnabled = on;
     return undefined;
   }
@@ -976,6 +980,83 @@ test("requestRoomToken posts to the route on the base origin with no credentials
   assert.equal(seen.url, "https://audio.example.invalid/handoff/room-token");
   assert.equal(seen.init.credentials, "omit");
   assert.deepEqual(JSON.parse(seen.init.body), { handoff_token: "h", ticket_id: "T-2" });
+});
+
+// ---- publishOnGrant (Desk panel: connect without publishing) -----------------------------------
+
+function grant(ctx, canPublish) {
+  const local = ctx.room().localParticipant;
+  local.permissions = { canPublish };
+  ctx.room().emit(EVENTS.ParticipantPermissionsChanged, {}, local);
+}
+
+test("publishOnGrant: no microphone before the server grant, and the panel reports canPublish false", async () => {
+  const ctx = setup({ publishOnGrant: true });
+  const permissions = [];
+  ctx.call.on("permissions", (p) => permissions.push(p));
+  await joinCall(ctx, "listening");
+  assert.deepEqual(ctx.room().localParticipant.micCalls, []);
+  assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, false);
+  assert.deepEqual(permissions, [{ canPublish: false }]);
+});
+
+test("publishOnGrant: exactly one publish when the grant arrives", async () => {
+  const ctx = setup({ publishOnGrant: true });
+  await joinCall(ctx, "listening");
+  grant(ctx, true);
+  assert.deepEqual(ctx.room().localParticipant.micCalls, [true]);
+  assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, true);
+});
+
+test("publishOnGrant: a second grant with no revoke in between does not publish again", async () => {
+  const ctx = setup({ publishOnGrant: true });
+  await joinCall(ctx, "listening");
+  grant(ctx, true);
+  grant(ctx, true);
+  assert.deepEqual(ctx.room().localParticipant.micCalls, [true]);
+});
+
+test("publishOnGrant: a grant already in place at connect publishes once, and a later grant does not republish", async () => {
+  const ctx = setup({ publishOnGrant: true });
+  const original = FakeRoom.prototype.connect;
+  FakeRoom.prototype.connect = async function (url, token) {
+    this.localParticipant.permissions = { canPublish: true };
+    return original.call(this, url, token);
+  };
+  try {
+    await joinCall(ctx, "listening");
+  } finally {
+    FakeRoom.prototype.connect = original;
+  }
+  assert.deepEqual(ctx.room().localParticipant.micCalls, [true]);
+  grant(ctx, true);
+  assert.deepEqual(ctx.room().localParticipant.micCalls, [true]);
+});
+
+test("publishOnGrant: a revoke (Hold) followed by a new grant (Resume) publishes the microphone again", async () => {
+  const ctx = setup({ publishOnGrant: true });
+  await joinCall(ctx, "listening");
+  grant(ctx, true);
+  grant(ctx, false);
+  grant(ctx, true);
+  assert.deepEqual(ctx.room().localParticipant.micCalls, [true, true]);
+});
+
+test("publishOnGrant: a grant for another participant does nothing", async () => {
+  const ctx = setup({ publishOnGrant: true });
+  await joinCall(ctx, "listening");
+  ctx.room().localParticipant.permissions = { canPublish: true };
+  ctx.room().emit(EVENTS.ParticipantPermissionsChanged, {}, fakeAgent("agent-1", "listening"));
+  assert.deepEqual(ctx.room().localParticipant.micCalls, []);
+});
+
+test("guest default unchanged: without publishOnGrant the microphone is enabled during join, with no grant", async () => {
+  const ctx = setup();
+  await joinCall(ctx, "listening");
+  assert.deepEqual(ctx.room().localParticipant.micCalls, [true]);
+  assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, true);
+  grant(ctx, true);
+  assert.deepEqual(ctx.room().localParticipant.micCalls, [true]);
 });
 
 // ---- vendored bundle and licence --------------------------------------------------------------

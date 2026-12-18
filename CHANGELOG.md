@@ -35,7 +35,8 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 - **Metadata event.** `acceptMetadata()` emits a `metadata` event with the parsed document on every accepted (higher-epoch) room metadata update. Stale, duplicate and unusable documents emit nothing.
 - **Last metadata kept.** `finish()` captures the last metadata (for example `end.reason`) while the room still exists, before it is cleared.
-- **Same bytes as the website.** `acc-call-core.js` is byte-identical to the website's vendored copy (SHA-256 `568f0ef8c1a3e463fb813c02406edbdbfaab7f21c21e40a35dfccfa5b6dc4006`), so both pins match.
+- **Publish on grant (Desk panel).** New opt-in `options.publishOnGrant`. With it set, `join()` connects without publishing, emits `permissions` `{canPublish}` and publishes the microphone only when `localParticipant.permissions.canPublish` is true. A `ParticipantPermissionsChanged` handler emits `permissions` and publishes once per join (`micRequested`, reset on join and on a revoke). The guest path (option not set) still enables the microphone during join, unchanged. Seven Node tests cover no mic before the grant, one publish on the grant, no republish on a second grant, a grant at connect, a revoke then a grant, a grant for another participant, and the guest default.
+- **Same bytes as the website, once re-vendored.** `acc-call-core.js` now hashes to SHA-256 `a43b51f1fc23eda5c945fd69f29c71dc05e73c715721b8033dcf0bbe9d75b846` (was `568f0ef8c1a3e463fb813c02406edbdbfaab7f21c21e40a35dfccfa5b6dc4006`). The website's vendored copy must be re-vendored to the new hash before the two copies match again; the website copy is not in this repository.
 - **Tests.** Two new Node tests cover the `metadata` event (each accepted document once) and the last-metadata capture on hang up.
 
 ## Unreleased: feat(call): shared ACC call core (S2-1, W4)
