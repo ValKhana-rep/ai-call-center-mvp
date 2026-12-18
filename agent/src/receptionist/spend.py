@@ -359,7 +359,8 @@ class CallSpendGuard:
         self._max_prompt = max(self._max_prompt, split["prompt"])
         s = self._settings
         logger.info(
-            "call usage turn: room=%s n=%d gen=%d serial=%s age_s=%s prompt=%d in_audio=%d in_text=%d in_cached=%d "
+            "call usage turn: room=%s n=%d gen=%d serial=%s age_s=%s prompt=%d in_audio=%d "
+            "in_text=%d in_cached=%d "
             "in_other=%d out_audio=%d out_text=%d out_reasoning=%d out_other=%d "
             "event_usd=%.6f cum_usd=%.6f ceiling_usd=%g",
             self._room,
