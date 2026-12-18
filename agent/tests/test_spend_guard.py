@@ -68,12 +68,28 @@ def usage_event(
     )
 
 
+class FakeRealtime:
+    """The realtime model session: the plugin emits ``generation_created`` on it."""
+
+    def __init__(self) -> None:
+        self.handlers: dict[str, list[Callable[[Any], None]]] = {}
+
+    def on(self, name: str, callback: Callable[[Any], None]) -> None:
+        self.handlers.setdefault(name, []).append(callback)
+
+    def emit(self, name: str, payload: Any) -> None:
+        for callback in self.handlers.get(name, []):
+            callback(payload)
+
+
 class FakeSession:
     """Records handlers, and counts interrupts; emits events on demand."""
 
     def __init__(self) -> None:
         self.handlers: dict[str, list[Callable[[Any], None]]] = {}
         self.interrupts = 0
+        self.rt = FakeRealtime()
+        self.current_agent = SimpleNamespace(realtime_llm_session=self.rt)
 
     def on(self, name: str, callback: Callable[[Any], None]) -> None:
         self.handlers.setdefault(name, []).append(callback)
@@ -86,14 +102,26 @@ class FakeSession:
         self.interrupts += 1
 
 
+class TimerHandle:
+    def __init__(self) -> None:
+        self.cancelled = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
 class Timers:
     """A fake scheduler: records (delay, callback) and runs callbacks when the test says so."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[float, Callable[[], None]]] = []
+        self.handles: list[TimerHandle] = []
 
-    def __call__(self, delay: float, fn: Callable[[], None]) -> None:
+    def __call__(self, delay: float, fn: Callable[[], None]) -> Any:
         self.calls.append((delay, fn))
+        handle = TimerHandle()
+        self.handles.append(handle)
+        return handle
 
     def delays(self) -> list[float]:
         return [delay for delay, _ in self.calls]
@@ -116,6 +144,7 @@ def make_guard(
     )
     session = FakeSession()
     guard.attach(session)
+    guard.bind_current()
     return guard, session, stops, timers
 
 
@@ -203,7 +232,12 @@ def test_max_duration_timer_is_armed_at_attach_and_ends_the_call() -> None:
 
 
 def start_generation(session: FakeSession, source: str = "generate_reply") -> None:
-    """A generation start as the session reports it: a speech handle was created."""
+    """A Gemini generation start: the realtime model emits generation_created.
+
+    A speech handle (``speech_created``) is announced by the activity for it as well; it never
+    arms on its own (see the speech-handle tests).
+    """
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
     session.emit("speech_created", SimpleNamespace(source=source, user_initiated=False))
 
 
@@ -293,19 +327,145 @@ def test_the_ceiling_cut_counts_outstanding_generations() -> None:
 
 def test_a_say_speech_is_not_a_gemini_generation() -> None:
     _, session, stops, timers = make_guard()
-    start_generation(session, source="say")
+    session.emit("speech_created", SimpleNamespace(source="say", user_initiated=False))
     assert timers.delays() == [630.0]
     assert stops == []
 
 
+def test_a_speech_handle_that_never_reaches_the_model_does_not_arm() -> None:
+    # generate_reply interrupted before authorization (agent_activity.py:4366-4368): the handle
+    # is announced, the model is never called, generation_created never fires.
+    _, session, stops, timers = make_guard()
+    session.emit("speech_created", SimpleNamespace(source="generate_reply", user_initiated=True))
+    assert timers.delays() == [630.0]
+    timers.run_last()
+    assert stops == ["max-duration"]
+
+
+def test_a_generation_created_arms_one_watchdog_per_generation() -> None:
+    _, session, stops, timers = make_guard()
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=True))
+    assert timers.delays() == [630.0, 10.0]
+    timers.run_last()
+    assert stops == ["usage-missing"]
+
+
+def test_a_long_turn_with_usage_before_the_watchdog_does_not_stop() -> None:
+    _, session, stops, timers = make_guard()
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    timers.run_last()
+    assert stops == []
+
+
+def test_a_realtime_session_created_after_attach_is_bound_on_first_speech() -> None:
+    guard, session, stops, timers = make_guard()
+    late = FakeRealtime()
+    session.current_agent = SimpleNamespace(realtime_llm_session=late)
+    session.emit("speech_created", SimpleNamespace(source="generate_reply", user_initiated=False))
+    assert timers.delays() == [630.0, 10.0]  # its first generation is armed once
+    session.emit("speech_created", SimpleNamespace(source="generate_reply", user_initiated=False))
+    assert timers.delays() == [630.0, 10.0]
+    late.emit("generation_created", SimpleNamespace(user_initiated=False))
+    assert timers.delays() == [630.0, 10.0, 10.0]
+    assert guard.bind_current() is False
+    assert stops == []
+
+
+def test_a_late_usage_that_repeats_the_newer_response_id_still_clears_both() -> None:
+    # The plugin stamps every usage with the current generation's id: G1's late usage carries
+    # G2's id, then G2's own usage repeats it.
+    guard, session, stops, timers = make_guard()
+    start_generation(session)
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="G2"))
+    session.emit("metrics_collected", usage_event(100, 10, request_id="G2"))
+    timers.calls[1][1]()
+    timers.calls[2][1]()
+    assert stops == []
+    assert guard.summary()["unmetered_generations"] == 0
+
+
+def test_a_duplicate_usage_for_an_already_cleared_generation_does_not_clear_the_next() -> None:
+    _, session, stops, timers = make_guard()
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))  # duplicate
+    timers.run_last()
+    assert stops == ["usage-missing"]
+
+
+def test_usage_with_no_open_generation_is_counted_as_unarmed() -> None:
+    guard, session, stops, _ = make_guard()
+    session.emit("metrics_collected", usage_event(100, 10, request_id="x"))
+    assert stops == []
+    assert guard.summary()["unarmed_usage"] == 1
+
+
+def test_close_cancels_the_timers_and_no_stop_follows_the_final_line() -> None:
+    guard, session, stops, timers = make_guard()
+    start_generation(session)
+    guard.close()
+    assert all(handle.cancelled for handle in timers.handles)
+    for _, fn in timers.calls:  # a timer that fires anyway is inert
+        fn()
+    session.emit("metrics_collected", usage_event(16385, 1, request_id="late"))
+    start_generation(session)
+    assert stops == []
+    assert guard.closed
+
+
+def test_close_charges_each_outstanding_generation_at_the_full_window_worst_case() -> None:
+    guard, session, stops, _ = make_guard()
+    session.emit("metrics_collected", usage_event(100, 10, request_id="a"))
+    before = guard.summary()["cum_usd"]
+    start_generation(session)
+    start_generation(session)
+    guard.close()
+    worst = turn_usd(131072, 2048)
+    summary = guard.summary()
+    assert summary["unmetered_generations"] == 2
+    assert summary["cum_usd"] == pytest.approx(before + 2 * worst, abs=1e-5)
+    guard.close()  # idempotent: not charged twice
+    assert guard.summary()["cum_usd"] == summary["cum_usd"]
+    assert stops == []
+
+
+def test_close_with_nothing_outstanding_charges_nothing() -> None:
+    guard, session, _, _ = make_guard()
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="a"))
+    before = guard.summary()["cum_usd"]
+    guard.close()
+    assert guard.summary()["cum_usd"] == before
+    assert guard.summary()["unmetered_generations"] == 0
+
+
+def test_the_final_usage_line_carries_the_unmetered_generations() -> None:
+    guard, session, _, _ = make_guard()
+    start_generation(session)
+    guard.close()
+    usage = CallUsage(
+        VoiceInfo("gemini-live", "gemini-3.8-live"), clock=lambda: 0.0, room="room-1", guard=guard
+    )
+    fields = usage.fields(None)
+    assert fields["unmetered_generations"] == "1"
+    assert fields["unarmed_usage"] == "0"
+    assert float(fields["guard_cum_usd"]) >= turn_usd(131072, 2048)
+
+
 def test_usage_is_matched_to_the_outstanding_generation_by_a_new_request_id() -> None:
-    _, session, stops, _ = make_guard()
+    guard, session, stops, _ = make_guard()
     start_generation(session)
     session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
     # A repeated usage event for the same response does not clear the next generation.
     start_generation(session)
     session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    assert guard.summary()["unmetered_generations"] == 1
     start_generation(session)
+    assert stops == []
+    start_generation(session)  # a third outstanding generation
     assert stops == ["usage-missing"]
 
 
@@ -378,7 +538,7 @@ def test_usage_final_line_starts_with_the_room_and_adds_the_guard_totals(
     assert fields["max_prompt"] == "100"
     assert fields["cost_usd"] == "unavailable"
     usage.emit(None)
-    line = [r.getMessage() for r in caplog.records if "call usage:" in r.getMessage()][0]
+    line = next(r.getMessage() for r in caplog.records if "call usage:" in r.getMessage())
     assert line.startswith("call usage: room=room-1 ")
 
 
