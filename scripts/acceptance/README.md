@@ -570,3 +570,36 @@ confirmation, every accepted code), the readiness budget, the routing audit read
 mismatched, unreadable, a response without a ticket id), a commit that never consumed the confirmation, a
 replay that touches the confirmation, a forced 502 on one E2E-15 probe, a redirect on every call shape, the encoded and escaped leak scan (including a JSON-escaped verification-token field
 with a 6-digit value), symlink and permission refusals, and the NFR-09 failure and `PARTIAL` reporting.
+
+## S3-15 DSS history seed (Preview only)
+
+`scripts/acceptance/acc_dss_history_seed.py` adds synthetic history so the native AI Staffing
+Suggestion report has data on Preview (owner ruling O8, gap row 18). Without it the report says
+"insufficient data", because 32 calls cannot satisfy `MIN_COMPARABLE_DAYS`.
+
+- **What it writes.** 790 `AI Session` rows (782 completed, 8 unended) over the four complete
+  Monday-start weeks before `<anchor>`, tagged `acc-dss-history-seed` with the reference prefix
+  `acc-dss-seed-`. Only `AI Session` and `Tag Link` rows are written. No call log, operation or
+  action-log rows are created.
+- **Prerequisites.**
+  1. The Preview site config sets `ai_call_center_environment` to `preview`. The owner or an
+     operator sets this once on Preview only. This change does not set it.
+  2. A fresh backup, and a marker file `{"site": "<site>", "taken_at": "<UTC time>Z"}` no older
+     than 6 hours.
+- **Order.**
+  1. `seed` (dry run).
+  2. `seed --apply --confirm-site <site> --backup-marker <marker-file>`.
+  3. `verify --anchor-date <anchor>`.
+  4. The demo, with the AI Staffing Suggestion `to_date` set to `<anchor>`.
+  5. Before the next round, `remove --apply --confirm-site <site> --backup-marker <marker-file>`
+     (or the S3-6 reset once Part B has landed on the round-reset change).
+- **Rules.**
+  - Choose an anchor whose four-week window holds no real sessions, and whose window ends on or
+    before today.
+  - The KPI-GT collector must pass an explicit round-day range, because the default 7-day KPI range
+    could include seed days. `verify --kpi-from <date> --kpi-to <date>` proves that the range does
+    not overlap the seed window.
+- **Notes.** Output holds counts, codes and check names only. The FrappeBackend has not yet been
+  verified against a live site; the first Preview run verifies it. The fixture is pinned by
+  `tests/test_acceptance_dss_history_seed.py` and by `test_mis.TestStaffing`.
+- **Command shape** (placeholders only): `python -I - seed --site <site> --anchor-date <anchor>`.
