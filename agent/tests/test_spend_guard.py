@@ -649,7 +649,9 @@ def test_the_greeting_in_production_order_is_armed_once_and_metered() -> None:
     late.emit("generation_created", SimpleNamespace(user_initiated=True))
     assert timers.delays() == [630.0, 10.0]  # armed exactly once
     session.emit("metrics_collected", usage_event(100, 10, request_id="greeting"))
-    for _, fn in timers.calls:
+    for delay, fn in timers.calls:
+        if delay == 630.0:  # the max-duration timer would end any call
+            continue
         fn()
     assert stops == []
     guard.close()
@@ -664,7 +666,9 @@ def test_a_tool_round_trip_opens_two_generations_each_matched_by_its_own_usage()
     start_generation(session)  # the post-tool reply
     session.emit("metrics_collected", usage_event(100, 10, request_id="tool"))
     session.emit("metrics_collected", usage_event(100, 10, request_id="reply"))
-    for _, fn in timers.calls:
+    for delay, fn in timers.calls:
+        if delay == 630.0:  # the max-duration timer would end any call
+            continue
         fn()
     assert stops == []
     assert guard.summary()["unmetered_generations"] == 0
@@ -678,7 +682,9 @@ def test_a_tool_generation_without_usage_is_cleared_by_the_reply_id_repeat() -> 
     start_generation(session)
     session.emit("metrics_collected", usage_event(100, 10, request_id="reply"))
     session.emit("metrics_collected", usage_event(100, 10, request_id="reply"))
-    for _, fn in timers.calls:
+    for delay, fn in timers.calls:
+        if delay == 630.0:  # the max-duration timer would end any call
+            continue
         fn()
     assert stops == []
     assert guard.summary()["unmetered_generations"] == 0
