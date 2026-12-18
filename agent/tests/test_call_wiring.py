@@ -6,6 +6,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from livekit.agents import llm
 from livekit.protocol import models as proto_models
 
@@ -23,6 +24,7 @@ from receptionist.call_wiring import (
     route_left,
 )
 from receptionist.keepalive import SilenceKeepalive
+from receptionist.transcript import TranscriptNotConfirmed
 from tests.test_supervisor import (
     GUEST,
     STAFF,
@@ -194,6 +196,7 @@ def _effects(**overrides: Any) -> dict[str, Any]:
         "end_flush_ms": 500,
         "audit": lambda name: None,
         "silence": SilenceKeepalive(),
+        "transcript": None,
     }
     base.update(overrides)
     return build_effects(**base)
@@ -306,10 +309,21 @@ def test_the_effect_table_registers_the_handled_heads_only() -> None:
         "frappe.session_keepalive",
         "frappe.end_session",
         "frappe.end_session_if_started",
+        "frappe.store_transcript",
         "frappe.handoff_validate",
         "lk.mint_staff_token",
         "lk.mint_staff_rejoin_token",
     }
+
+
+async def test_the_store_transcript_effect_raises_to_ask_for_a_retry() -> None:
+    class Writer:
+        async def store(self) -> None:
+            raise TranscriptNotConfirmed()
+
+    effects = _effects(transcript=Writer())
+    with pytest.raises(TranscriptNotConfirmed):
+        await effects["frappe.store_transcript"]("frappe.store_transcript")
 
 
 def test_the_recorded_events_are_the_fifteen_of_the_contract() -> None:
@@ -348,6 +362,10 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
         async def close(self, *, disconnected: bool = False) -> None:
             steps.append("end_session")
 
+    class Transcript:
+        async def store_at_shutdown(self) -> None:
+            steps.append("transcript")
+
     shutdown = CallShutdown(
         supervisor=Supervisor(),
         usage_ledger=Usage(),
@@ -361,10 +379,20 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
         handoff=lambda: None,
         endpoint=lambda: None,
         silence=SilenceKeepalive(),
+        transcript=Transcript(),
     )
     await shutdown()
     await shutdown()
-    assert steps == ["supervisor", "emit", "settle", "flush", "end_session", "trusted", "frappe"]
+    assert steps == [
+        "supervisor",
+        "transcript",
+        "emit",
+        "settle",
+        "flush",
+        "end_session",
+        "trusted",
+        "frappe",
+    ]
     assert shutdown.closing is True
 
 

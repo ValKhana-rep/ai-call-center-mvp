@@ -236,6 +236,7 @@ Evidence is the installed `livekit-agents` 1.8.12 / `livekit-plugins-google` 1.8
   (`realtime_api.py:334-336`), so user and agent text exist in the session's
   in-memory chat history only; the worker logs no transcript, tool argument or result, and the
   call log is built from structured evidence (`session_runtime.py`), never from transcripts. The
+  Call transcript (S1-8w): the guest and receptionist text of the in-memory history is stored only through `transcripts.store_transcript` (the contract name is `calls.store_transcript`), once, before `end_session`. The text is redacted first (the exact issued code in digit, separated and spoken forms, then e-mail, secret, token, booking, card and digit runs; `receptionist/transcript.py`), and it is never logged. A never-connected call sends nothing, and a session-expiry refusal is terminal. Limitations: (L-a) marker and staff-segment times use the processing-time clock, at most the serial-queue delay; (L-b) the server's `truncated` flag reflects only its own 256 KiB cap, not the worker's trimming; (L-c) speech the provider adds after its session's close snapshot is not in the transcript.
   model never sees a verification code, token or credential: codes and confirmations travel only
   on the caller RPC channel and the trusted-runtime client. As on the pipeline, if a caller
   *speaks* digits aloud the provider hears them; the instructions forbid asking for or repeating
@@ -667,7 +668,7 @@ The entrypoint (`receptionist_session`) binds the room to a claimed reservation 
 | `frappe.end_session`, `frappe.end_session_if_started` | flush the lifecycle events, then close the runtime |
 | `frappe.handoff_validate`, `lk.mint_staff_token`, `lk.mint_staff_rejoin_token` | no-op: `HandoffRuntime.present` validates and mints around `admit_staff` |
 
-Not registered, so the adapter audits `effect.unhandled` (follow-up S1-4c, needs each server method on main first): `frappe.call_log_start`/`end` (S1-7), `frappe.store_transcript` (S1-8), `frappe.call_live_set`/`clear`, `frappe.mark_unanswered*`, `frappe.renotify`, `frappe.reset_after_recovery:*` (S1-9), and the `cap.*` route (S1-6).
+Not registered, so the adapter audits `effect.unhandled` (follow-up S1-4c, needs each server method on main first): `frappe.call_log_start`/`end` (S1-7), `frappe.call_live_set`/`clear`, `frappe.mark_unanswered*`, `frappe.renotify`, `frappe.reset_after_recovery:*` (S1-9), and the `cap.*` route (S1-6).
 
 Stated limitations of this wiring (L-n):
 

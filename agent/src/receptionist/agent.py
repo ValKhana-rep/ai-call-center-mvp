@@ -100,6 +100,7 @@ from receptionist.model_session import ModelSessionFactory
 from receptionist.recovery import RecoveryContext, RecoveryStarter
 from receptionist.room_adapter import LiveKitSupervisorPorts
 from receptionist.say_lines import LineSpeaker
+from receptionist.secrets import Secret
 from receptionist.session_policy import (
     CloseWatch,
     bind_input_to_caller,
@@ -107,6 +108,7 @@ from receptionist.session_policy import (
 )
 from receptionist.session_runtime import EXTERNAL_REF_MAX, SessionRuntime
 from receptionist.supervisor import CallSupervisor
+from receptionist.transcript import STORE_METHOD, CallTranscript, IssuedCodes, TranscriptWriter
 from receptionist.usage import CallUsage, CallUsageLedger
 from receptionist.verification import VerificationEntry, VerificationRuntime
 from receptionist.voice import VoiceStack, build_voice
@@ -282,6 +284,7 @@ class Receptionist(Agent):
         on_escalation: Callable[[str, str, str | None], None] | None = None,
         gate: tools.EscalationGate | None = None,
         warm_tickets: WarmTickets | None = None,
+        on_code: Callable[[Secret], None] | None = None,
     ) -> None:
         # The date section is built here, once per call session, from the clock: never at import
         # or worker startup (a worker that stays up overnight must state each call's own date).
@@ -319,7 +322,7 @@ class Receptionist(Agent):
             frappe, self._keys, trusted, clock=clock, business_timezone=business_timezone
         )
         # The code entry (keypad/form) uses `trusted` too; it is never a function tool.
-        self._verification = VerificationRuntime(frappe, trusted, clock=clock)
+        self._verification = VerificationRuntime(frappe, trusted, clock=clock, on_code=on_code)
         if not handoff_enabled:
             # The tool guidance must agree with the disabled prompt: swap the registered
             # `escalate` for one whose schema never offers warm_transfer. The runtime guard in
@@ -697,6 +700,19 @@ async def receptionist_session(ctx: JobContext) -> None:
 
     # Late references: the effect handlers are built before the supervisor they serve.
     supervisor_ref = LateRef()
+    # S1-8w: the call transcript. The codes come from the code entry; the history comes from the
+    # same snapshots as the recovery; the writer stores it once, before end_session.
+    codes = IssuedCodes()
+    transcript = CallTranscript(machine=lambda: supervisor_ref.machine)
+    transcript_writer = TranscriptWriter(
+        transcript,
+        call_key=binding.call_key,
+        codes=codes,
+        chat_context=lambda: recovery.wren_block,
+        send=lambda params, key: trusted.call(STORE_METHOD, dict(params), idempotency_key=key),
+        session_started=lambda: runtime.state != "new",
+        audit=_audit_line,
+    )
     handoff: HandoffRuntime | None = None
     endpoint: HandoffRegistration | None = None
     closing = CloseWatch()
@@ -761,12 +777,17 @@ async def receptionist_session(ctx: JobContext) -> None:
             on_escalation=recovery.note_escalation,
             gate=gate if settings.handoff is not None else None,
             warm_tickets=warm,
+            on_code=codes.add,
         )
         if first:
             first_agents.append(agent)
         return agent
 
     first_agents: list[Receptionist] = []
+    def capture_history(history: llm.ChatContext) -> None:
+        recovery.capture(history)
+        transcript.capture(history)
+
     factory = ModelSessionFactory(
         room=ctx.room,
         guest_identity=binding.guest_identity,
@@ -776,7 +797,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         attach_usage=usage.attach,
         on_close=close_handler,
         usage_sink=usage_ledger.add,
-        history_sink=recovery.capture,
+        history_sink=capture_history,
     )
     starter = RecoveryStarter(
         factory=factory,
@@ -810,12 +831,14 @@ async def receptionist_session(ctx: JobContext) -> None:
             end_flush_ms=call_settings.end_flush_ms,
             audit=_audit_line,
             silence=silence,
+            transcript=transcript_writer,
         ),
         revoke_grants=revoke_grants,
         audit=_audit_line,
     )
 
     def observe_transition(event: Event, result: Transition) -> None:
+        transcript.observe(event, result)
         lifecycle.observe(event, result)
         if handoff is not None and (
             "ai.recovered" in result.audit or "returned_to_ai" in result.audit
@@ -844,6 +867,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         handoff=lambda: handoff,
         endpoint=lambda: endpoint,
         silence=silence,
+        transcript=transcript_writer,
     )
     ctx.add_shutdown_callback(shutdown)
     if not await runtime.start():

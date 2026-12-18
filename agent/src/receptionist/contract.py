@@ -87,6 +87,9 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         MethodSpec("calls.log_call", "POST", keyed=True),
         # S1-10 (events.md §3): lifecycle events; runtime only, bound session, unkeyed.
         MethodSpec("calls.record_call_event", "POST", keyed=False),
+        # S1-8 (transcripts.md section 4; contract name calls.store_transcript): runtime only,
+        # bound session, keyed transcript-<call_key>; one per call.
+        MethodSpec("transcripts.store_transcript", "POST", keyed=True),
         # HANDOFF-01 (`handoff-01-server` api/handoff.py; docs/12 §1.10): trusted runtime only,
         # bound to the session. `validate` and `list_pending` write nothing; `complete` is keyed
         # (kind `handoff.complete`) and the only path that sets a ticket's handoff status to
@@ -110,6 +113,7 @@ RUNTIME_ONLY_METHODS: Final = frozenset(
         "booking.confirm_booking_choice",
         "calls.log_call",
         "calls.record_call_event",
+        "transcripts.store_transcript",
         "handoff.list_pending",
         "handoff.validate",
         "handoff.complete",

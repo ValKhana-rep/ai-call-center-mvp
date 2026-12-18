@@ -13,6 +13,7 @@ import pytest
 
 from receptionist import agent
 from receptionist.call_binding import CallBinding
+from receptionist.transcript import TranscriptWriter
 
 CALL_KEY = "acc-call-" + "0" * 26
 
@@ -192,3 +193,51 @@ async def test_a_bound_call_starts_the_runtime_then_connects_listens_then_the_mo
     assert factory.starts == 1
     assert ctx.shutdown_reasons == ["call ended"]
     assert len(ctx.callbacks) == 1
+
+
+async def test_the_transcript_is_fed_by_the_history_and_wired_into_effects_and_shutdown(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    seen: dict[str, Any] = {}
+    made: list[Any] = []
+
+    class FakeTranscript:
+        def __init__(self, *, machine: Any) -> None:
+            self.history: list[Any] = []
+            made.append(self)
+
+        def capture(self, history: Any) -> None:
+            self.history.append(history)
+
+        def observe(self, event: Any, result: Any) -> None:
+            del event, result
+
+    real_effects = agent.build_effects
+
+    def record_effects(**kwargs: Any) -> Any:
+        seen["effects"] = kwargs["transcript"]
+        return real_effects(**kwargs)
+
+    class RecordingShutdown(agent.CallShutdown):
+        def __init__(self, **kwargs: Any) -> None:
+            seen["shutdown"] = kwargs["transcript"]
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(agent, "CallTranscript", FakeTranscript)
+    monkeypatch.setattr(agent, "build_effects", record_effects)
+    monkeypatch.setattr(agent, "CallShutdown", RecordingShutdown)
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    (transcript,) = made
+    (factory,) = probe.factories
+    sink = factory.kwargs["history_sink"]
+    assert sink is not None and sink.__name__ == "capture_history"
+    history = SimpleNamespace(items=[])
+    sink(history)
+    assert transcript.history == [history]
+    assert isinstance(seen["effects"], TranscriptWriter)
+    assert seen["effects"] is seen["shutdown"]
+    source = inspect.getsource(agent.receptionist_session)
+    assert "on_code=codes.add" in source
+    assert "transcript.observe(event, result)" in source

@@ -469,9 +469,12 @@ def build_effects(
     end_flush_ms: int,
     audit: Callable[[str], None],
     silence: SilenceKeepalive,
+    transcript: Any,
 ) -> dict[str, EffectHandler]:
     """The handlers of the call's effects, keyed by effect head (call_wiring section 5.3). Effects
-    with no worker client are not registered: the adapter audits them as ``effect.unhandled``."""
+    with no worker client are not registered: the adapter audits them as ``effect.unhandled``.
+    The transcript write (S1-8w) raises to ask for a retry; the finalizer retries it before the
+    end session, so it is not wrapped."""
     keepalive_warned = False
 
     async def ai_hold(name: str) -> None:
@@ -509,6 +512,10 @@ def build_effects(
         del name
         await lifecycle.keepalive()
 
+    async def store_transcript(name: str) -> None:
+        del name
+        await transcript.store()
+
     async def end_session(name: str) -> None:
         del name
         await lifecycle.flush()
@@ -532,6 +539,7 @@ def build_effects(
         "ai.interrupt_if_live": ai_interrupt_if_live,
         "ledger.settle": ledger_settle,
         "frappe.session_keepalive": session_keepalive,
+        "frappe.store_transcript": store_transcript,
         "frappe.end_session": end_session,
         "frappe.end_session_if_started": end_session_if_started,
         # HandoffRuntime.present validates the token and mints the staff token around
@@ -570,8 +578,10 @@ class CallShutdown:
         handoff: Callable[[], Any],
         endpoint: Callable[[], Any],
         silence: SilenceKeepalive,
+        transcript: Any,
     ) -> None:
         self._supervisor = supervisor
+        self._transcript = transcript
         self._silence = silence
         self._usage_ledger = usage_ledger
         self._binder = binder
@@ -599,6 +609,8 @@ class CallShutdown:
         self.closing = True
         await self._step("silence", self._silence.aclose())
         await self._step("supervisor", self._supervisor.aclose())
+        # S1-8w: one attempt at the transcript, only while pending and inside the retry window.
+        await self._step("transcript", self._transcript.store_at_shutdown())
         try:
             self._usage_ledger.emit()
         except Exception as exc:
