@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -777,11 +778,55 @@ def test_a_crash_before_the_version_stamp_leaves_nothing_and_the_restart_succeed
 
 def test_two_concurrent_initializers_both_succeed(tmp_path: Path) -> None:
     path = tmp_path / "guest-ledger.sqlite3"
+    # both threads reach init() on the fresh file together; the barrier times out rather than hangs
+    barrier = threading.Barrier(2, timeout=10)
+
+    def initialise() -> None:
+        ledger = Ledger(path)
+        barrier.wait()
+        ledger.init()
+
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(Ledger(path).init) for _ in range(2)]
+        futures = [pool.submit(initialise) for _ in range(2)]
         for future in futures:
             future.result()  # raises if either initializer failed
-    assert _schema_state(path) == (2, 3)  # campaign, admission_jti, reservation
+    # user_version 2, plus campaign, admission_jti and reservation
+    assert _schema_state(path) == (2, 3)
+
+
+def test_the_wal_switch_retries_a_busy_lock_then_succeeds() -> None:
+    calls: list[str] = []
+
+    def flaky(sql: str) -> object:
+        calls.append(sql)
+        if len(calls) < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return None
+
+    guest_ledger._switch_to_wal(flaky)
+    assert calls == ["PRAGMA journal_mode=WAL"] * 3
+
+
+def test_the_wal_switch_refuses_other_errors_at_once() -> None:
+    calls: list[str] = []
+
+    def broken(sql: str) -> object:
+        calls.append(sql)
+        raise sqlite3.OperationalError("unable to open database file")
+
+    with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+        guest_ledger._switch_to_wal(broken)
+    assert len(calls) == 1
+
+
+def test_the_wal_switch_gives_up_after_its_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(guest_ledger, "_WAL_RETRY_SECONDS", 0.05)
+
+    def always_locked(sql: str) -> object:
+        raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        guest_ledger._switch_to_wal(always_locked)
 
 
 def test_an_initialised_ledger_is_left_alone_by_a_second_init(tmp_path: Path) -> None:

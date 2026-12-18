@@ -134,16 +134,16 @@ def _int(value: object) -> bool:
     return type(value) is int
 
 
-def admission_key_bytes(value: str) -> bytes:
-    """The decoded HMAC key from its base64url text (no padding), at least 32 bytes. The Node
-    harness does the same with ``Buffer.from(text, "base64url")``."""
+def admission_key_bytes(value: str, *, minimum: int = ADMISSION_KEY_MIN_BYTES) -> bytes:
+    """The decoded HMAC key from its base64url text (no padding), at least 32 bytes by default.
+    The Node harness does the same with ``Buffer.from(text, "base64url")``."""
     if not isinstance(value, str) or _SEGMENT.fullmatch(value) is None:
         raise ValueError("admission key")
     try:
         raw = _b64url_decode(value)
     except AdmissionInvalid:
         raise ValueError("admission key") from None
-    if len(raw) < ADMISSION_KEY_MIN_BYTES:
+    if len(raw) < minimum:
         raise ValueError("admission key")
     return raw
 

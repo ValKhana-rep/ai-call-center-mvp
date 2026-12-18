@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 
 import pytest
 
@@ -11,6 +12,14 @@ from tests.guest_support import ADMISSION_KEY_RAW, ADMISSION_KEY_TEXT
 
 ORIGIN = "https://site.example.test"
 SECRET_VALUE = "MARKER-livekit-secret-synthetic-0123456789"
+# Synthetic HMAC-normalisation vectors (not key-shaped): one, two, and one longer than the block.
+KEY_ONE_RAW = b"admission-test-key-one-" * 2
+KEY_TWO_RAW = b"admission-test-key-two-" * 2
+KEY_LONG_RAW = b"admission-test-key-long-" * 4  # 96 bytes: hashed by HMAC before use
+
+
+def _text(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def base_env(tmp_path: object, **extra: str) -> dict[str, str]:
@@ -158,3 +167,44 @@ def test_the_admission_key_must_differ_from_the_livekit_secret(
     assert livekit_secret not in str(info.value)
     assert ADMISSION_KEY_TEXT not in str(info.value)
     assert ADMISSION_KEY_RAW.decode("ascii") not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("admission_raw", "livekit_secret"),
+    [
+        # HMAC zero-pads a key to the block: K and K + NUL are the same HMAC key
+        pytest.param(KEY_ONE_RAW, (KEY_ONE_RAW + b"\x00").decode("ascii"), id="trailing-zero-byte"),
+        # a key longer than the block is replaced by its SHA-256 digest before use
+        pytest.param(
+            KEY_LONG_RAW,
+            _text(hashlib.sha256(KEY_LONG_RAW).digest()),
+            id="long-key-vs-its-sha256",
+        ),
+    ],
+)
+def test_hmac_equivalent_keys_are_refused_with_a_value_free_message(
+    tmp_path: object, admission_raw: bytes, livekit_secret: str
+) -> None:
+    admission_text = _text(admission_raw)
+    with pytest.raises(ConfigError, match="must be its own key") as info:
+        load_guest_token_settings(
+            base_env(
+                tmp_path,
+                ACC_CALL_ADMISSION_KEY=admission_text,
+                LIVEKIT_API_SECRET=livekit_secret,
+            )
+        )
+    assert admission_text not in str(info.value)
+    assert livekit_secret not in str(info.value)
+    assert admission_raw.decode("ascii") not in str(info.value)
+
+
+def test_genuinely_different_keys_are_accepted(tmp_path: object) -> None:
+    settings = load_guest_token_settings(
+        base_env(
+            tmp_path,
+            ACC_CALL_ADMISSION_KEY=_text(KEY_ONE_RAW),
+            LIVEKIT_API_SECRET=KEY_TWO_RAW.decode("ascii"),
+        )
+    )
+    assert settings is not None

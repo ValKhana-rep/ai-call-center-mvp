@@ -281,6 +281,28 @@ def _ceil_minutes(max_call_s: int) -> int:
     return -(-max_call_s // 60)
 
 
+_WAL_RETRY_SECONDS: Final = 5.0
+
+
+def _switch_to_wal(execute: Callable[[str], object]) -> None:
+    """``PRAGMA journal_mode=WAL`` with a bounded retry. Two fresh initialisers can race the
+    switch, and SQLite may return SQLITE_BUSY without invoking the busy handler during the
+    transition. Only lock and busy errors are retried, for up to ``_WAL_RETRY_SECONDS``."""
+    deadline = time.monotonic() + _WAL_RETRY_SECONDS
+    delay = 0.01
+    while True:
+        try:
+            execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            transient = "locked" in message or "busy" in message
+            if not transient or time.monotonic() >= deadline:
+                raise
+        time.sleep(delay)
+        delay = min(delay * 2, 0.2)
+
+
 def _has_user_tables(conn: sqlite3.Connection) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%' LIMIT 1"
@@ -319,9 +341,9 @@ class Ledger:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._path, timeout=10, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=10000")  # before the journal-mode switch
+        _switch_to_wal(conn.execute)
         conn.execute("PRAGMA synchronous=FULL")
-        conn.execute("PRAGMA busy_timeout=10000")
         return conn
 
     @contextmanager
