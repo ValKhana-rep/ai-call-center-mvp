@@ -141,6 +141,9 @@ class CallSpendGuard:
         # Outstanding generations, oldest first: (serial, sequence number when armed).
         self._unmetered: deque[tuple[int, int]] = deque()
         self._serial = 0
+        # The highest serial armed when the current reply began speaking (or thinking): only those
+        # generations belong to the reply, so only their deadlines restart when it finishes.
+        self._reply_serial = 0
         self._seq = 0
         self._unarmed_usage = 0
         self._closed = False
@@ -245,10 +248,17 @@ class CallSpendGuard:
         if self._stopped or self._closed:
             return
         old = getattr(event, "old_state", None)
-        if getattr(event, "new_state", None) != "listening" or old not in _REPLYING_STATES:
+        new = getattr(event, "new_state", None)
+        if new == "speaking" or (new == "thinking" and old not in _REPLYING_STATES):
+            # A generation armed after this point (a guest who talks over the playback tail)
+            # belongs to the next reply and keeps its backstop until that reply ends.
+            self._reply_serial = self._serial
+            return
+        if new != "listening" or old not in _REPLYING_STATES:
             return
         for item in list(self._unmetered):
-            self._arm_deadline(item[0], float(self._settings.usage_watchdog_s))
+            if item[0] <= self._reply_serial:
+                self._arm_deadline(item[0], float(self._settings.usage_watchdog_s))
 
     def _on_speech(self, event: Any) -> None:
         # A speech handle is NOT a generation (it can be interrupted before the model is called),

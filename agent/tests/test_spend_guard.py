@@ -825,3 +825,25 @@ def test_each_generation_logs_its_arm_and_its_retire_age_numerically(
     assert "call generation: room=room-1 serial=1 t=3.0" in messages
     turn = next(m for m in messages if m.startswith("call usage turn:"))
     assert " serial=1 age_s=12.5 " in turn
+
+
+def test_a_guest_who_talks_over_the_playback_tail_keeps_the_next_generation_backstop() -> None:
+    # Opus r4: the next generation opens while the reply is still playing (input transcription),
+    # so the finished reply must not cut that generation's deadline to the 10 s watchdog.
+    guard, session, stops, loop = make_timed_guard()
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))  # G1
+    session.emit("agent_state_changed", agent_state("listening", "speaking"))
+    loop.advance(12.0)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))  # G1 turn_complete
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))  # G2, tail
+    session.emit("agent_state_changed", agent_state("speaking", "listening"))
+    loop.advance(15.0)  # G2's guest speech and Gemini latency: past a 10 s deadline
+    assert stops == []
+    session.emit("agent_state_changed", agent_state("listening", "speaking"))
+    loop.advance(10.0)
+    session.emit("agent_state_changed", agent_state("speaking", "listening"))
+    loop.advance(5.0)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r2"))
+    loop.advance(30.0)
+    assert stops == []
+    assert guard.summary()["unmetered_generations"] == 0
