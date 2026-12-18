@@ -75,7 +75,9 @@ scheduler_events = {
 	# AUTO-02 (docs/12 §4.1): lease expiry, 2-minute reconcile and due retries of outbound events.
 	# SEC-02d: repeat a staff-session revocation that did not complete (staff_sessions.PENDING_KEY).
 	"cron": {
-		"* * * * *": ["ai_call_center.delivery.run_scheduled", "ai_call_center.staff_sessions.retry_pending"]
+		"* * * * *": ["ai_call_center.delivery.run_scheduled", "ai_call_center.staff_sessions.retry_pending"],
+		# S1-14: restart the Flow daemon within 5 minutes of a backend recreate (flow_watchdog.py). Never raises.
+		"*/5 * * * *": ["ai_call_center.flow_watchdog.ensure_flow_daemon"],
 	},
 }
 

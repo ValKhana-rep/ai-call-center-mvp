@@ -24,6 +24,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(flow): restart the Flow daemon from a scheduler watchdog (S1-14)
+
+- **Finding.** `frappe.flow.daemon.lifecycle` is started by hand or after migrate, so a recreated backend left Flow pilot sessions silently stopped on Demo and Preview.
+- **Fix.** `ai_call_center.flow_watchdog.ensure_flow_daemon` runs every 5 minutes (`scheduler_events` cron). When the Flow pilot switch is on and the daemon is not running (and not supervised), it starts it under a 120 s Redis lock and writes one AI Action Log row (`flow_daemon_restart`). It never raises; a failure goes to Error Log.
+- **Tests.** `test_flow_watchdog` 7 tests (running, stopped, not enabled, lock held, two calls, supervised, exception).
+- **Floor.** `ci/frappe_min_tests.txt` 1726 to 1733, equal to the `ci/frappe_shards.json` module sum.
+
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
 - **Finding (S-2, PR #81 review triage).** When the T17 egress shape check replaced a completed Flow tool result with `flow_result_shape`, the request had no error set, so `boundary.after_request` wrote the X-08 success row for a result the model never received.

@@ -198,6 +198,8 @@ What the recreate step does, in order (all with `--no-deps`):
 5. `/login` and `/api/method/ping` must both return 200 through the frontend, within at most six attempts (about 60 s). Otherwise the script exits non-zero and prints the rollback procedure.
 6. After migrate, every app-image service (the seven above) must run the image ID its configured image reference resolves to. A stale image fails the run.
 
+The Flow daemon is not restarted by these steps. When the Flow pilot is enabled, the `ai_call_center` scheduler watchdog (`ai_call_center.flow_watchdog`, every 5 minutes) starts it again within 5 minutes of a backend recreate.
+
 The rollback copy `snapshots/pre-refresh-<ts>/compose.acc-demo.yaml.before` is saved before the overlay changes and names the previously live app source, even when the overlay was repointed by hand earlier.
 
 Environment (all optional):
