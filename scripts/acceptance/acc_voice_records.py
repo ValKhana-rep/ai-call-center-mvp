@@ -35,6 +35,17 @@ Subcommands:
       (external_session_ref == room) and that session's AI Operations (session_id), with each
       operation's target doctype and name. Exactly one AI Session must match. Writes PATH on PASS.
 
+  ah-snapshot --label {pre-run,post-hangup} --run-id ID --site SITE --out PATH
+               [--container NAME | --bench-dir DIR]
+      Run ON THE HUB, for the AH protocol (S2-8). The same single read-only `bench mariadb`
+      session as hub-snapshot, but for the AH metadata only (acc_ah_records.py): no transcript
+      segments, chat context, ticket descriptions, comment bodies or raw user ids are selected.
+  ah-check --run-dir DIR --scenario AH-01..AH-08 --call-key KEY --run-id ID --staff-user U
+           --runtime-user U [--recipients N] [--idle-minutes M] [--expected PATH]
+      Checks one AH call against DIR/record-snapshots/ah-pre-run.json and ah-post-hangup.json.
+      Writes DIR/records-ah-check.json and DIR/claim-review.json. Exit codes: 0 PASS, 1 FAIL,
+      2 usage, 5 INCOMPLETE (session expired before finalization), 6 NEVER_CONNECTED.
+
 Exit codes (check, check-call and postcheck): 0 = PASS (every rule holds and, where an expected
 identifier was supplied, every created name matches it exactly); 4 = PASS-UNATTRIBUTED (every rule
 holds but no expected identifier was supplied, so the pass does not identify which record the call
@@ -69,6 +80,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 SITE_TIMEZONE = "America/Jamaica"
 EXIT_PASS = 0
 EXIT_FAIL = 1
+EXIT_USAGE = 2
 EXIT_UNATTRIBUTED = 4
 
 # Doctypes the Phase 1 calls can create or change. Names follow docs/08 and the agent contract.
@@ -1047,6 +1059,39 @@ def parse_hub_output(text: str) -> dict[str, Any]:
     }
 
 
+def run_bench_mariadb(
+    *, site: str, container: str | None, bench: str, bench_dir: str | None, sql: str
+) -> str:
+    """Runs `bench --site <site> mariadb` (inside the backend container with `container`) with
+    `sql` on stdin and returns its stdout. Argv list, no shell. Raises RuntimeError on a nonzero
+    exit, so no stderr text is ever carried into a message."""
+    prefix = ["docker", "exec", "-i", "--", container] if container else []
+    cmd = [
+        *prefix,
+        bench,
+        "--site",
+        site,
+        "mariadb",
+        "--batch",
+        "--raw",
+        "--skip-column-names",
+        "--default-character-set=utf8mb4",
+    ]
+    proc = subprocess.run(  # noqa: S603 - fixed argv list, no shell, read-only transaction
+        cmd,
+        input=sql,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=bench_dir or None,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("bench mariadb failed")
+    return proc.stdout
+
+
 def cmd_hub_snapshot(args: argparse.Namespace) -> int:
     """Hub-side, read-only: every record the checks use, in one consistent database read.
 
@@ -1060,32 +1105,15 @@ def cmd_hub_snapshot(args: argparse.Namespace) -> int:
     if not all(_TARGET_RE.match(t) for t in targets):
         print("hub-snapshot: FAIL (site or container name)")
         return EXIT_FAIL
-    prefix = ["docker", "exec", "-i", "--", args.container] if args.container else []
-    cmd = [
-        *prefix,
-        args.bench,
-        "--site",
-        args.site,
-        "mariadb",
-        "--batch",
-        "--raw",
-        "--skip-column-names",
-        "--default-character-set=utf8mb4",
-    ]
     try:
-        proc = subprocess.run(  # noqa: S603 - fixed argv list, no shell, read-only transaction
-            cmd,
-            input=HUB_SQL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            cwd=args.bench_dir or None,
-            timeout=120,
-            check=False,
+        stdout = run_bench_mariadb(
+            site=args.site,
+            container=args.container,
+            bench=args.bench,
+            bench_dir=args.bench_dir,
+            sql=HUB_SQL,
         )
-        if proc.returncode != 0:
-            raise RuntimeError("bench mariadb failed")
-        content = parse_hub_output(proc.stdout)
+        content = parse_hub_output(stdout)
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
         print(f"hub-snapshot {args.label}: FAIL ({type(exc).__name__})")
         return EXIT_FAIL
@@ -1971,6 +1999,22 @@ def cmd_dry_run_ordering(args: argparse.Namespace) -> int:
     return EXIT_PASS if not bad else EXIT_FAIL
 
 
+def _cmd_ah_snapshot(args: argparse.Namespace) -> int:
+    """Lazy wrapper: the AH checks live in acc_ah_records.py (imported only when used)."""
+    import acc_ah_records
+
+    code: int = acc_ah_records.cmd_ah_snapshot(args)
+    return code
+
+
+def _cmd_ah_check(args: argparse.Namespace) -> int:
+    """Lazy wrapper: the AH checks live in acc_ah_records.py (imported only when used)."""
+    import acc_ah_records
+
+    code: int = acc_ah_records.cmd_ah_check(args)
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only record checks for the voice harness.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1987,6 +2031,30 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--bench", default="bench", help="the bench command")
     s.add_argument("--bench-dir", default=None, help="working directory for bench (no --container)")
     s.set_defaults(func=cmd_hub_snapshot)
+    a = sub.add_parser(
+        "ah-snapshot", help="Hub-side, read-only: AH record metadata in one consistent read"
+    )
+    a.add_argument("--label", required=True, help="pre-run or post-hangup")
+    a.add_argument("--run-id", required=True, help="the run this snapshot is bound to")
+    a.add_argument("--site", required=True, help="the Frappe site name")
+    a.add_argument("--out", required=True, help="the snapshot JSON to write")
+    a.add_argument("--container", default=None, help="run bench inside this backend container")
+    a.add_argument("--bench", default="bench", help="the bench command")
+    a.add_argument("--bench-dir", default=None, help="working directory for bench (no --container)")
+    a.set_defaults(func=_cmd_ah_snapshot)
+    ah = sub.add_parser("ah-check", help="AH call: check one call against its two snapshots")
+    ah.add_argument("--run-dir", required=True, help="the run folder (record-snapshots/ inside)")
+    ah.add_argument("--scenario", required=True, help="AH-01 .. AH-08")
+    ah.add_argument("--call-key", required=True, help="the call key the room was minted with")
+    ah.add_argument("--run-id", required=True, help="the run both snapshots must carry")
+    ah.add_argument(
+        "--staff-user", required=True, help="the Front Desk login (hashed, not printed)"
+    )
+    ah.add_argument("--runtime-user", required=True, help="the runtime login (hashed, not printed)")
+    ah.add_argument("--recipients", type=int, default=1, help="Front Desk recipients expected")
+    ah.add_argument("--idle-minutes", type=int, default=15, help="the session idle timeout")
+    ah.add_argument("--expected", default=None, help="expected-records.json (default: docs)")
+    ah.set_defaults(func=_cmd_ah_check)
     c = sub.add_parser("check")
     c.add_argument("--run-dir", required=True)
     # Call 1 only: calls 2 and 3 use check-call (no mid-call snapshot exists for them).
