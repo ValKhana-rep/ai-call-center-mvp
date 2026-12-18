@@ -43,6 +43,10 @@ DEFAULT_GEMINI_VOICE = "Puck"  # the plugin's and LiveKit docs' default voice
 # gemini-3.8-live (observed 2026-12-02, ``AQ.`` key) and ``v1beta`` connects. See README
 # "Gemini API version".
 DEFAULT_GEMINI_API_VERSION = "v1beta"
+# Sliding-window context compression (call-token-api.md §6): once the context reaches this many
+# tokens the Live session is compressed, so a call is not cut at the ~10-15 minute session limit.
+# A fixed constant, not an environment setting; the bounds are checked by the tests.
+CONTEXT_TRIGGER_TOKENS: Final[int] = 10_000
 ThinkingLevel = Literal["minimal", "low", "medium", "high"]
 THINKING_LEVELS: tuple[ThinkingLevel, ...] = ("minimal", "low", "medium", "high")
 # Which ``thinking_level`` values each model accepts (LiveKit Gemini docs "Thinking" table and
