@@ -76,8 +76,8 @@ scheduler_events = {
 	# SEC-02d: repeat a staff-session revocation that did not complete (staff_sessions.PENDING_KEY).
 	"cron": {
 		"* * * * *": ["ai_call_center.delivery.run_scheduled", "ai_call_center.staff_sessions.retry_pending"],
-		# S1-14: restart the Flow daemon within 5 minutes of a backend recreate (flow_watchdog.py). Never raises.
-		"*/5 * * * *": ["ai_call_center.flow_watchdog.ensure_flow_daemon"],
+		# S1-14: Flow daemon health alarm (flow_watchdog.py). Starts nothing; never raises.
+		"*/5 * * * *": ["ai_call_center.flow_watchdog.check_flow_daemon"],
 	},
 }
 

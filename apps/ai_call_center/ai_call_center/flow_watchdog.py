@@ -1,102 +1,64 @@
-"""Scheduler watchdog for the Frappe Flow daemon (S1-14).
+"""Health alarm for the Frappe Flow daemon (S1-14). It never starts anything.
 
-``frappe.flow.daemon.lifecycle.start()`` launches the Flow daemon detached. Nothing restarts it after a
-backend container is recreated, so Flow pilot sessions stop answering until someone starts it again.
-:func:`ensure_flow_daemon` runs every five minutes (``scheduler_events`` in hooks.py) and restarts it:
+The daemon runs in the ``flow-server`` Compose service (``FLOW_SERVER_MANAGER=supervisor``, see
+deploy/compose/compose.flow-server.yaml and deploy/README.md section 12). Only that container may start it.
+A scheduler container cannot do it: a daemon started there would live in the wrong container, and its socket
+would be invisible to the backend. So this scheduler job only looks at the socket and records a problem.
+
+:func:`check_flow_daemon` runs every five minutes (``scheduler_events`` in hooks.py):
 
 * Flow is in use only when the pilot switch ``ai_call_center_flow_pilot_enabled`` is strictly true
   (:data:`ai_call_center.flow_pilot.ENABLED_KEY`). Otherwise the call does nothing.
-* A supervised daemon (``flow_server_manager`` = ``supervisor``) is restarted by its process manager,
-  so the call leaves it.
-* The health check and the restart are :func:`frappe.flow.daemon.lifecycle.ensure_running`, which holds its
-  own file lock and restarts a daemon that does not answer. The call returns True only when it started one.
-* The whole call runs under a short Redis lock (``SET NX EX``, :data:`LOCK_TTL_SECONDS`) that holds a
-  unique owner value. A call that finds the lock held does nothing, so two workers that run at once
-  check the daemon once. The lock is released only by the call that took it (compare-and-delete).
-* A restart writes one ``AI Action Log`` row (:data:`RESTART_ACTION`, names only). A failure is written to
-  ``Error Log`` with a sanitized traceback and is never raised, so the scheduler keeps running.
-* A start that finds a daemon already answering (a race with another starter) is not a failure.
+* The daemon answers on its socket (``lifecycle.healthy``) -> ``running``; a stale alarm marker is cleared.
+* It does not answer -> ``down``. One ``Error Log`` row is written per :data:`ALARM_WINDOW_SECONDS`, de-duplicated
+  with a Redis marker (``SET NX EX``), so a long outage does not flood the log. The row names no paths or secrets.
+* Any unexpected error in the check is treated as ``down`` and never raised, so the scheduler keeps running.
 """
 
 from __future__ import annotations
 
-import uuid
-
 import frappe
 from frappe.flow.daemon import lifecycle
 
-from ai_call_center import boundary, flow_pilot, nod_mcp
+from ai_call_center import flow_pilot, nod_mcp
 
 LOGGER = "ai_call_center.flow_watchdog"
-RESTART_ACTION = "flow_daemon_restart"
-LOCK_KEY = "ai_call_center:flow_watchdog:lock"
-# Shorter than the 5-minute schedule. The lock is also released at the end of each call.
-LOCK_TTL_SECONDS = 120
-ALREADY_ANSWERS = "already answers"
-# Delete the lock only while it still holds this call's owner value (compare-and-delete, one atomic step).
-_RELEASE_SCRIPT = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-	return redis.call('del', KEYS[1])
-end
-return 0
-"""
+ALARM_KEY = "ai_call_center:flow_watchdog:down_alarm"
+ALARM_WINDOW_SECONDS = 3600
+ALARM_TITLE = "ai_call_center: flow daemon not answering"
+ALARM_MESSAGE = (
+	"The Flow daemon does not answer on its socket. Check the flow-server service "
+	"(docker compose ps flow-server; docker compose logs flow-server). This job does not start it."
+)
 
 
-def ensure_flow_daemon() -> str:
-	"""``scheduler_events`` cron ``*/5 * * * *``. Returns the outcome: ``idle`` (Flow not in use),
-	``locked`` (another worker is checking), ``running``, ``supervised``, ``started`` or ``failed``.
-	Never raises."""
+def check_flow_daemon() -> str:
+	"""``scheduler_events`` cron ``*/5 * * * *``. Returns ``idle`` (Flow not in use), ``running``, ``down`` or
+	``failed``. It starts nothing. Never raises."""
 	try:
 		if not nod_mcp.flag_enabled(flow_pilot.ENABLED_KEY):
 			return "idle"
-		owner = _acquire()
-		if owner is None:
-			return "locked"
-		try:
-			return _ensure_locked()
-		finally:
-			_release(owner)
-	except Exception as exc:
-		_log_failure(exc)
+		if _answering():
+			frappe.cache.delete(ALARM_KEY)
+			return "running"
+		_alarm()
+		return "down"
+	except Exception:
+		frappe.logger(LOGGER, allow_site=True).error("flow daemon health check failed")
 		return "failed"
 
 
-def _acquire() -> str | None:
-	"""A fresh owner value when this call takes the lock, else None."""
-	owner = uuid.uuid4().hex
-	if frappe.cache.set(LOCK_KEY, owner, nx=True, ex=LOCK_TTL_SECONDS):
-		return owner
-	return None
-
-
-def _release(owner: str) -> None:
-	frappe.cache.eval(_RELEASE_SCRIPT, 1, LOCK_KEY, owner)
-
-
-def _ensure_locked() -> str:
-	if lifecycle.supervised():
-		return "supervised"
+def _answering() -> bool:
+	"""True only when the socket exists and the daemon answers its health probe. A failed probe is not a crash."""
 	try:
-		restarted = lifecycle.ensure_running()
-	except RuntimeError as exc:
-		if ALREADY_ANSWERS in str(exc):
-			return "running"
-		raise
-	if not restarted:
-		return "running"
-	boundary.log_action(action=RESTART_ACTION, result_code="restarted", outcome="success")
-	frappe.db.commit()
-	return "started"
-
-
-def _log_failure(exc: BaseException) -> None:
-	"""Exception type and frames only (:func:`boundary.sanitized_traceback`): no message, locals or paths."""
-	try:
-		frappe.db.rollback()
-		frappe.log_error(
-			title="ai_call_center: flow daemon watchdog failed",
-			message=boundary.sanitized_traceback(exc),
-		)
-		frappe.db.commit()
+		return bool(lifecycle.socket_path().exists()) and bool(lifecycle.healthy())
 	except Exception:
-		frappe.logger(LOGGER, allow_site=True).error("flow daemon watchdog could not record its failure")
+		return False
+
+
+def _alarm() -> None:
+	"""Write one Error Log row unless one was written within the alarm window."""
+	if not frappe.cache.set(ALARM_KEY, "1", nx=True, ex=ALARM_WINDOW_SECONDS):
+		return
+	frappe.log_error(title=ALARM_TITLE, message=ALARM_MESSAGE)
+	frappe.db.commit()

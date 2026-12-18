@@ -24,12 +24,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
-## Unreleased: fix(flow): restart the Flow daemon from a scheduler watchdog (S1-14)
+## Unreleased: fix(flow): Flow daemon runs in its own flow-server service; scheduler watchdog is a health alarm only (S1-14)
 
-- **Finding.** `frappe.flow.daemon.lifecycle` is started by hand or after migrate, so a recreated backend left Flow pilot sessions silently stopped on Demo and Preview.
-- **Fix.** `ai_call_center.flow_watchdog.ensure_flow_daemon` runs every 5 minutes (`scheduler_events` cron). When the Flow pilot switch is on and the daemon is not running (and not supervised), `lifecycle.ensure_running()` restarts it under a 120 s Redis lock with a unique owner value, released by compare-and-delete; one AI Action Log row (`flow_daemon_restart`) is written only when a restart happened. A start that finds a daemon already answering is not a failure. It never raises; a failure goes to Error Log.
-- **Tests.** `test_flow_watchdog` 11 tests (running, stopped, not enabled, lock taken with SET NX EX, lock held, owner-checked release, new owner per call, two calls, supervised, already answering, exception).
-- **Floor.** `ci/frappe_min_tests.txt` 1726 to 1737, equal to the `ci/frappe_shards.json` module sum.
+- **Finding.** `frappe.flow.daemon.lifecycle` is started by hand or after migrate, so a recreated backend left Flow pilot sessions silently stopped on Demo and Preview. A first fix started the daemon from the scheduler; the scheduler runs in a different container, so that daemon's socket was invisible to the backend.
+- **Fix.** The daemon runs in a dedicated `flow-server` service (`deploy/compose/compose.flow-server.yaml`, `bench flow-server serve`, `FLOW_SERVER_MANAGER=supervisor`, `restart: unless-stopped`). Its socket lives in the `flow-runtime` named volume, mounted only in `backend`, `queue-short`, `queue-long` and `scheduler`. The image creates `flow-server` owned by `frappe`. `create-site.sh` and `refresh.sh` set common `flow_server_manager` = `supervisor` and `flow_server_url` = `http://backend:8000`. See deploy/README.md section 12.
+- **Watchdog.** `ai_call_center.flow_watchdog.check_flow_daemon` (`scheduler_events` cron, every 5 minutes) only reads the daemon's health. It starts and restarts nothing. When Flow is in use and the daemon does not answer, it writes one Error Log row per hour (Redis marker, `SET NX EX`); a recovered daemon clears the marker. It never raises.
+- **Tests.** `test_flow_watchdog` 10 tests: not enabled, answering, missing socket, de-duplicated alarm, probe failure, unexpected failure, and assertions that nothing is spawned (`subprocess.Popen` patched, lifecycle calls limited to `healthy` and `socket_path`, source check).
+- **Floor.** `ci/frappe_min_tests.txt` 1737 to 1736, equal to the `ci/frappe_shards.json` module sum.
 
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
