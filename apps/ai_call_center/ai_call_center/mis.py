@@ -37,7 +37,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt, get_datetime, get_system_timezone, getdate, now_datetime
 
-from ai_call_center import lifecycle
+from ai_call_center import lifecycle, ticket_rules
 
 METRIC_VERSION = "mis-02/v1"
 REPORT_TIMEZONE = "America/Jamaica"
@@ -410,19 +410,27 @@ METRICS: tuple[Metric, ...] = (
 		"S1-7) is NOT counted again",
 	),
 	Metric(
-		"escalated_and_joined",
+		"escalated_joined",
 		"Escalated and joined by staff",
 		"count",
 		"AI Action Log",
 		"escalation.requested rows with a staff.joined of the same call and n, by the call's first row (S1-10)",
 	),
 	Metric(
-		"escalated_and_unanswered",
+		"escalated_unanswered",
 		"Escalated and unanswered",
 		"count",
 		"AI Action Log",
 		"escalation.requested rows with no staff.joined of the same n (no recipients, unanswered, or the guest "
-		"hung up while waiting); escalated_and_joined + this = escalation.requested rows (S1-10)",
+		"hung up while waiting); escalated_joined + this = escalation.requested rows (S1-10)",
+	),
+	Metric(
+		"callbacks_pending",
+		"Callbacks pending",
+		"count",
+		"HD Ticket",
+		"HD Ticket rows in Front Desk with status Open, ai_handoff_type callback and ai_handoff_status "
+		"requested, at report time; Total row only (events.md §5)",
 	),
 	Metric(
 		"time_to_staff_join",
@@ -464,7 +472,7 @@ METRICS: tuple[Metric, ...] = (
 		"Unanswered rate",
 		"percent",
 		"AI Action Log",
-		"Escalated calls with an escalation.unanswered row over escalated calls (S1-10)",
+		"escalation.unanswered rows over escalation.requested rows (events.md §5, S1-10)",
 	),
 	Metric(
 		"appointments_closed",
@@ -744,17 +752,19 @@ def lifecycle_values(calls: dict[str, list[tuple[str, dict[str, Any]]]]) -> dict
 	initial = [ms for f in facts for kind, ms in f.holds if kind == "initial"]
 	staff = [ms for f in facts for kind, ms in f.holds if kind == "staff"]
 	joined_escalations, unanswered_escalations = escalation_outcomes(calls)
+	# events.md §5: unanswered rate = escalation.unanswered rows over escalation.requested rows
+	names = [event for events in calls.values() for event, _data in events]
+	requested_rows = names.count("escalation.requested")
+	unanswered_rows = names.count("escalation.unanswered")
 	return {
-		"escalated_and_joined": Value(joined_escalations),
-		"escalated_and_unanswered": Value(unanswered_escalations),
+		"escalated_joined": Value(joined_escalations),
+		"escalated_unanswered": Value(unanswered_escalations),
 		"time_to_staff_join": _mean_seconds(waits, no_join),
 		"hold_time_initial": _mean_seconds(initial, _("no initial hold in the period")),
 		"hold_time_staff": _mean_seconds(staff, _("no staff hold in the period")),
 		"recovery_rate": ratio(sum(1 for f in escalated if f.recovered), len(escalated), no_escalation),
 		"abandon_rate": ratio(sum(1 for f in escalated if f.abandoned), len(escalated), no_escalation),
-		"unanswered_rate": ratio(
-			sum(1 for f in escalated if f.unanswered and not f.joined), len(escalated), no_escalation
-		),
+		"unanswered_rate": ratio(unanswered_rows, requested_rows, no_escalation),
 	}
 
 
@@ -772,6 +782,17 @@ def kpi_rows(filters: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, A
 		)
 
 	has_cancel_field = has_appointment_cancel_field()
+	# events.md §5: callbacks pending is point-in-time, from HD Ticket (expected-records §3)
+	callbacks = count_source(
+		"HD Ticket",
+		[
+			["agent_group", "=", ticket_rules.FRONT_DESK],
+			["status", "=", "Open"],
+			["ai_handoff_type", "=", "callback"],
+			["ai_handoff_status", "=", "requested"],
+		],
+		required_fields=["agent_group", "status", "ai_handoff_type", "ai_handoff_status"],
+	)
 	sources = {
 		"AI Session": session_rows(from_date, to_date),
 		"AI Operation": ranged("AI Operation", ["kind", "status"]),
@@ -823,6 +844,7 @@ def kpi_rows(filters: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, A
 		vals = values_for(subset, calls_all if start is None else call_buckets.get(start, {}))
 		if start is None:
 			vals["open_ticket_backlog"] = Value(sources["HD Ticket"].count)
+			vals["callbacks_pending"] = Value(callbacks.count, note=callbacks.unavailable or "")
 		for metric in METRICS:
 			if metric.key not in vals:
 				continue  # the backlog is a point-in-time value: Total row only

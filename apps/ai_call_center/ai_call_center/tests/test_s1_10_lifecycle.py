@@ -22,7 +22,7 @@ from frappe.tests.utils import FrappeTestCase
 from ai_call_center import boundary, delivery, lifecycle, mis, sessions
 from ai_call_center.api import calls
 from ai_call_center.patches.v0_1 import refuse_interaction_completed_rows
-from ai_call_center.tests.support import reset_ai_request_state
+from ai_call_center.tests.support import Principal, Residue, Response, http, reset_ai_request_state
 
 LIFECYCLE = "call.lifecycle"
 CANARIES = ("Canary Caller", "+18765550199", "canary-caller@example.test", "CANARY-TOKEN-S110")
@@ -155,7 +155,7 @@ class LifecycleRulesTests(FrappeTestCase):
 		joined = lifecycle.call_facts(
 			[
 				("escalation.requested", {"n": 1, "live_recipients": 1}),
-				("staff.joined", {"wait_ms": 8000, "attempt": 1}),
+				("staff.joined", {"n": 1, "wait_ms": 8000, "attempt": 1}),
 				("call.ended", {"reason": "staff_hangup", "by": "staff"}),
 			]
 		)
@@ -165,7 +165,7 @@ class LifecycleRulesTests(FrappeTestCase):
 		unanswered = lifecycle.call_facts(
 			[
 				("escalation.requested", {"n": 1, "live_recipients": 0}),
-				("escalation.unanswered", {"reason": "no_recipients", "waited_ms": 0}),
+				("escalation.unanswered", {"n": 1, "reason": "no_recipients", "waited_ms": 0}),
 				("call.ended", {"reason": "guest_hangup", "by": "guest"}),
 			]
 		)
@@ -260,7 +260,11 @@ class LifecycleWriteTests(FrappeTestCase):
 			doc.save()
 		with self.assertRaises(boundary.ProtectedRecordError):
 			frappe.delete_doc("AI Action Log", row["name"], ignore_permissions=True, force=True)
+		# The controller's before_rename throws (frappe.ValidationError): the name never changes.
+		with self.assertRaises(frappe.ValidationError):
+			frappe.rename_doc("AI Action Log", row["name"], _unique("s110-renamed"), force=True)
 		self.assertEqual(frappe.db.get_value("AI Action Log", row["name"], "reason"), "call.connected")
+		self.assertTrue(frappe.db.exists("AI Action Log", row["name"]))
 
 	# P3 -----------------------------------------------------------------------------------------
 
@@ -390,14 +394,52 @@ class LifecycleWriteTests(FrappeTestCase):
 			rows, _context = mis.kpi_rows(window)
 		finally:
 			frappe.set_user("Administrator")
-		self.assertEqual(_total(rows, "escalated_and_joined")["value"], 1)
-		self.assertEqual(_total(rows, "escalated_and_unanswered")["value"], 2)
+		self.assertEqual(_total(rows, "escalated_joined")["value"], 1)
+		self.assertEqual(_total(rows, "escalated_unanswered")["value"], 2)
 		self.assertEqual(_total(rows, "abandon_rate")["value"], 50.0)
-		self.assertEqual(_total(rows, "unanswered_rate")["value"], 50.0)
+		# events.md §5: escalation.unanswered rows (2) over escalation.requested rows (3)
+		self.assertEqual(_total(rows, "unanswered_rate")["value"], 66.67)
 		self.assertEqual(_total(rows, "recovery_rate")["value"], 50.0)
 		self.assertEqual(_total(rows, "time_to_staff_join")["value"], 12.0)
 		self.assertEqual(_total(rows, "hold_time_initial")["value"], 9.0)
 		self.assertEqual(_total(rows, "hold_time_staff")["value"], 4.0)
+
+	def test_p8_callbacks_pending_counts_only_open_front_desk_callback_tickets(self) -> None:
+		window = {
+			"from_date": str(mis.jamaica_today() - datetime.timedelta(days=1)),
+			"to_date": str(mis.jamaica_today() + datetime.timedelta(days=2)),
+			"grouping": "total",
+		}
+		before = _total(mis.kpi_rows(window)[0], "callbacks_pending")["value"]
+		self._front_desk_ticket("callback", "requested")  # counted
+		self._front_desk_ticket("warm_transfer", "transferred")  # not a callback waiting for a person
+		rows, _context = mis.kpi_rows(window)
+		self.assertEqual(_total(rows, "callbacks_pending")["value"], before + 1)
+		self.assertEqual(
+			[r["period"] for r in rows if r["metric_key"] == "callbacks_pending"], ["Total"]
+		)
+
+	@staticmethod
+	def _front_desk_ticket(handoff_type: str, handoff_status: str) -> str:
+		# Fixture written with db.set_value so no Helpdesk assignment or notification hook runs.
+		doc = frappe.get_doc(
+			{
+				"doctype": "HD Ticket",
+				"subject": _unique("s110-callback"),
+				"description": "Synthetic S1-10 P8 fixture.",
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.set_value(
+			"HD Ticket",
+			doc.name,
+			{
+				"agent_group": "Front Desk",
+				"status": "Open",
+				"ai_handoff_type": handoff_type,
+				"ai_handoff_status": handoff_status,
+			},
+		)
+		return str(doc.name)
 
 	def test_call_logs_metric_counts_tp_rows_and_names_the_crm_rule(self) -> None:
 		definition = next(m.definition for m in mis.METRICS if m.key == "call_logs")
@@ -407,8 +449,9 @@ class LifecycleWriteTests(FrappeTestCase):
 	def test_mis_lifecycle_metric_keys_are_published_for_flow_rows(self) -> None:
 		keys = {m.key for m in mis.METRICS}
 		for key in (
-			"escalated_and_joined",
-			"escalated_and_unanswered",
+			"escalated_joined",
+			"escalated_unanswered",
+			"callbacks_pending",
 			"time_to_staff_join",
 			"hold_time_initial",
 			"hold_time_staff",
@@ -475,6 +518,82 @@ class InteractionCompletedRemovalTests(FrappeTestCase):
 		self.assertIn("AI Operation Event: 1", str(caught.exception))
 		for doctype in ("AI Event Delivery", "AI Operation Event"):
 			self.assertEqual(frappe.db.count(doctype, {"event_type": "interaction.completed"}), 1, doctype)
+
+
+class LifecycleHttpTests(FrappeTestCase):
+	"""events.md §3 over HTTP: ``calls.record_call_event`` through the ``@ai_method`` boundary."""
+
+	PATH = "/api/method/ai_call_center.api.calls.record_call_event"
+
+	def setUp(self) -> None:
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		reset_ai_request_state()
+		self.addCleanup(reset_ai_request_state)
+		self.residue = Residue()
+		self.addCleanup(self.residue.cleanup)
+		self.receptionist = self.residue.user("s110-ai", [RECEPTIONIST])
+		self.runtime = self.residue.user("s110-rt", [sessions.AI_TRUSTED_RUNTIME])
+		self.session, self.session_name = self._runtime_session()
+
+	def _runtime_session(self) -> tuple[dict[str, str], str]:
+		"""A committed anonymous session started by the trusted runtime (the owner), as handoff tests do."""
+		frappe.set_user(self.runtime.user)
+		try:
+			doc, credential = sessions.start_session(
+				channel="simulated",
+				external_session_ref=_unique("acc-call"),
+				service_user=self.receptionist.user,
+			)
+			frappe.db.commit()
+		finally:
+			frappe.set_user("Administrator")
+		return {sessions.SESSION_HEADER: credential}, str(doc.name)
+
+	@staticmethod
+	def _body(seq: int = 1) -> dict:
+		return {"event": "call.connected", "seq": seq, "at": _now().isoformat(), "data": {}}
+
+	def _post(self, principal: Principal, headers: dict[str, str], body: dict, label: str) -> Response:
+		return http(
+			"POST",
+			self.PATH,
+			headers={**principal.auth, **headers, **self.residue.correlation(label)},
+			json_body=body,
+		)
+
+	def _lifecycle_rows(self) -> list[dict]:
+		frappe.db.rollback()  # fresh snapshot: the request committed its own transaction
+		return frappe.get_all(
+			"AI Action Log",
+			filters={"action": LIFECYCLE, "target_name": self.session_name},
+			fields=["name", "reason", "actor"],
+		)
+
+	def test_authorized_runtime_call_with_bound_session_records_the_row(self) -> None:
+		response = self._post(self.runtime, self.session, self._body(), "lc-ok")
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(response.message["status"], "ok", response.message)
+		self.assertEqual(response.message["data"]["recorded"], True)
+		rows = self._lifecycle_rows()
+		self.assertEqual([(r["reason"], r["actor"]) for r in rows], [("call.connected", self.runtime.user)])
+
+	def test_non_trusted_runtime_caller_is_refused_and_writes_no_row(self) -> None:
+		response = self._post(self.receptionist, self.session, self._body(), "lc-role")
+		self.assertEqual(response.status, 403, response.body)
+		message = response.message
+		self.assertEqual(message["code"], "forbidden", message)
+		frappe.db.rollback()
+		audit = self.residue.audit_by_correlation(message["correlation_id"])
+		self.assertEqual(len(audit), 1, audit)
+		self.assertEqual((audit[0].reason, audit[0].actor), ("role_missing", self.receptionist.user))
+		self.assertEqual(self._lifecycle_rows(), [])
+
+	def test_unbound_session_is_refused_and_writes_no_row(self) -> None:
+		response = self._post(self.runtime, {}, self._body(), "lc-unbound")
+		self.assertEqual(response.status, 401, response.body)
+		self.assertEqual(response.message["code"], "unauthenticated", response.message)
+		self.assertEqual(self._lifecycle_rows(), [])
 
 
 def _total(rows: list[dict], key: str) -> dict:
