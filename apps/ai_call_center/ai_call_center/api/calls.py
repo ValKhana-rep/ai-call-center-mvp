@@ -55,7 +55,7 @@ MEDIUM = "AI Receptionist"
 OUTCOMES = sessions.OUTCOMES
 
 
-def _timestamp() -> Field:
+def _timestamp(*, required: bool = True) -> Field:
 	"""RFC3339 with an offset, normalized to UTC (naive timestamps are refused)."""
 
 	def parse(value: Any) -> datetime:
@@ -72,7 +72,7 @@ def _timestamp() -> Field:
 		except OverflowError, ValueError:
 			raise InvalidRequest("invalid_timestamp") from None  # e.g. 0001-01-01T00:00:00+14:00
 
-	return Field(parse, required=True)
+	return Field(parse, required=required)
 
 
 def _check_interval(started_at: datetime, ended_at: datetime) -> None:
@@ -239,4 +239,109 @@ def log_call(
 			outcome=outcome,
 		),
 		events=EVENTS,
+	)
+
+
+# S1-7 (call-logs.md §3, §4): the call-log methods are published under the calls.* contract names, so their
+# registry names are ai_call_center.api.calls.start_call_log and ...end_call_log. Their write paths stay in
+# call_logs, which imports this module: the import sits below every definition call_logs reads at import time.
+# never Outgoing: CRM credits a reply on Outgoing + Completed
+CALL_LOG_DIRECTIONS: dict[str, str] = {"inbound": "Incoming"}
+CALL_LOG_END_STATUSES: dict[str, str] = {"Completed": "Completed", "Failed": "Failed"}
+
+from ai_call_center.api import call_logs  # noqa: E402
+
+
+@ai_method(
+	roles=(sessions.AI_TRUSTED_RUNTIME,),
+	methods=("POST",),
+	fields={"direction": choice(CALL_LOG_DIRECTIONS), "started_at": _timestamp()},
+	keyed=True,
+	session=sessions.REQUIRED,
+	runtime_only=True,
+)
+def start_call_log(direction: str, started_at: datetime) -> Outcome:
+	"""Create this call's TP Call Log and CRM Call Log at connect (``In Progress``).
+
+	Keyed ``start-<call_key>``.
+	"""
+	req = current_request()
+	if req is None or not req.session_id:
+		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
+	session_id = req.session_id
+	call_logs._require_idempotency("start", call_logs._call_key(session_id))
+	runtime_user = frappe.session.user
+	outcome = journal.run_keyed(
+		kind=call_logs.START_KIND,
+		payload={"direction": direction, "started_at": started_at.isoformat()},
+		target=(call_logs.CALL_LOG, call_logs.tp_name(session_id)),
+		execute=lambda _op: call_logs.write_start(
+			session_id, started_at, runtime_user=runtime_user
+		),
+		events=call_logs.EVENTS,
+	)
+	# Twilio pattern (call-logs.md §3): committed at connect, before the method returns and before any later
+	# callback. The commit follows the journal claim and finalize, so the claim, both rows and the stored result
+	# land together; a failure rolls all of them back, leaving no claim pending without rows.
+	frappe.db.commit()  # nosemgrep
+	return outcome
+
+
+@ai_method(
+	roles=(sessions.AI_TRUSTED_RUNTIME,),
+	methods=("POST",),
+	fields={
+		"ended_at": _timestamp(),
+		"status": choice(CALL_LOG_END_STATUSES),
+		"outcome": choice(OUTCOMES),
+		"summary": text(1, SUMMARY_MAX_CHARS),
+		"ticket_id": text(1, 140, required=False),
+		"staff_user": text(1, 140, required=False),
+		"started_at": _timestamp(),  # required: the connect time (repairs a lost start)
+	},
+	keyed=True,
+	session=sessions.REQUIRED,
+	runtime_only=True,
+)
+def end_call_log(
+	ended_at: datetime,
+	status: str,
+	outcome: str,
+	summary: str,
+	started_at: datetime,
+	ticket_id: str | None = None,
+	staff_user: str | None = None,
+) -> Outcome:
+	"""Finalise this call's two logs at the true end (once; keyed ``end-<call_key>``)."""
+	req = current_request()
+	if req is None or not req.session_id:
+		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
+	session_id = req.session_id
+	call_logs._require_idempotency("end", call_logs._call_key(session_id))
+	# Redacted before it is fingerprinted, as calls.log_call does: the journal never holds the raw text.
+	redacted, redactions = call_redaction.redact(summary)
+	return journal.run_keyed(
+		kind=call_logs.END_KIND,
+		payload={
+			"ended_at": ended_at.isoformat(),
+			"status": status,
+			"outcome": outcome,
+			"summary": redacted,
+			"ticket_id": ticket_id,
+			"staff_user": staff_user,
+			"started_at": started_at.isoformat(),
+		},
+		target=(call_logs.CALL_LOG, call_logs.tp_name(session_id)),
+		execute=lambda _op: call_logs.write_end(
+			session_id,
+			ended_at=ended_at,
+			status=status,
+			outcome=outcome,
+			redacted=redacted,
+			redactions=redactions,
+			ticket_id=ticket_id,
+			staff_user=staff_user,
+			started_at=started_at,
+		),
+		events=call_logs.EVENTS,
 	)

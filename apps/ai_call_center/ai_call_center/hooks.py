@@ -388,6 +388,12 @@ doc_events = {
 		"on_trash": "ai_call_center.call_guard.guard_call_log_write",
 		"before_rename": "ai_call_center.call_guard.guard_call_log_write",
 	},
+	# S1-7 (call-logs.md §5): native CRM Call Log of an AI call; AI principals write it only through call_logs.
+	"CRM Call Log": {
+		"before_validate": "ai_call_center.call_guard.guard_crm_call_log_write",
+		"on_trash": "ai_call_center.call_guard.guard_crm_call_log_write",
+		"before_rename": "ai_call_center.call_guard.guard_crm_call_log_write",
+	},
 	# X-11b F-5 (docs/12 §1.11): an Agent Manager may not mint an Agent Manager or System Manager by invitation (Helpdesk
 	# allowed_roles), on insert or on a subsequent edit. Refused unless System Manager.
 	"User Invitation": {

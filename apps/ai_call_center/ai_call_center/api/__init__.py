@@ -12,6 +12,7 @@ test-only mutation, disabled in production), ``session.start_session`` (keyed) a
 (unkeyed, trusted runtime only) and ``handoff.complete`` (keyed, trusted runtime only) (HANDOFF-01).
 ``call_panel.issue_capability`` (staff user, own credential, POST) issues the one-use hold / resume /
 return-to-AI capability for a transferred call (W8c, S1-6).
+``calls.start_call_log`` (keyed) and ``calls.end_call_log`` (keyed), trusted runtime only (S1-7, call-logs.md).
 """
 
 import frappe
