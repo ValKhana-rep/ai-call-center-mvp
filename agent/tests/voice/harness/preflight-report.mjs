@@ -37,7 +37,11 @@ for (const [flag, p] of [["--evidence", evidencePath], ["--budget", budgetPath],
 }
 
 const evidence = existsSync(evidencePath) ? readJsonFile(evidencePath, "evidence file") : {};
-const budget = budgetPath && existsSync(budgetPath) ? readJsonFile(budgetPath, "budget file") : null;
+if (budgetPath !== null && !existsSync(budgetPath)) {
+  console.error("--budget names a file that does not exist; refusing");
+  process.exit(2);
+}
+const budget = budgetPath !== null ? readJsonFile(budgetPath, "budget file") : null;
 
 const report = runPreflight({ evidenceDir, evidence, budget, ledgerPath });
 writeFileSync(join(evidenceDir, "preflight-report.json"), JSON.stringify(report, null, 2) + "\n");

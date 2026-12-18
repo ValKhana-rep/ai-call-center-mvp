@@ -102,10 +102,11 @@ export function evaluateP10Scores(scores) {
   return { ok: true, reason: `media ${media.correct}/${P10_QUESTIONS}, control ${control.correct}/${P10_QUESTIONS}` };
 }
 
-export function checkP10(entry, evidenceDir, probe) {
+export function checkP10(entry, evidenceDir, probe, probeError = null) {
   const row = P_ROWS.find((r) => r.id === "P-10");
   if (!probe || probe.pass !== true) {
-    return result(row.id, row.title, false, "offline media probe failed (detector cannot tell audible from silent)");
+    const why = probeError !== null ? `probe error: ${probeError}` : "offline media probe failed (detector cannot tell audible from silent)";
+    return result(row.id, row.title, false, why);
   }
   if (entry === undefined) return result(row.id, row.title, false, "no reviewer scores recorded (blocks dispatch)");
   if (!plain(entry)) return result(row.id, row.title, false, "reviewer entry malformed");
@@ -249,7 +250,7 @@ export function runPreflight({ evidenceDir, evidence = {}, budget = null, ledger
       const e = checkEvidenceRow(row, entry, evidenceDir);
       rows.push(result(row.id, row.title, b.status === "PASS" && e.status === "PASS", `${b.detail}; captures: ${e.detail}`, e.evidence));
     } else if (row.id === "P-10") {
-      rows.push(checkP10(entry, evidenceDir, probe ? { pass: probe.pass } : null));
+      rows.push(checkP10(entry, evidenceDir, probe ? { pass: probe.pass } : null, probeError));
     } else if (row.id === "P-11") {
       rows.push(checkLedger(ledgerPath));
     } else {
@@ -262,7 +263,6 @@ export function runPreflight({ evidenceDir, evidence = {}, budget = null, ledger
   rows.push(checkNoPaidFallback(cm));
   rows.push(checkKeyNames(env));
   rows.push(checkBudgetFile(budget, { campaign, allowList }));
-  if (probeError) rows.push(result("P-10", "offline media probe", false, `probe error: ${probeError}`));
   return buildReport(rows, probe);
 }
 
