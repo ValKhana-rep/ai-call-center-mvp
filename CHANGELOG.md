@@ -143,6 +143,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - Journey tickets carry the `synthetic` tag and the round run tag (never the baseline tag), so S3-6 can reset them.
 - WJ-05 checks the insecure-context fallback; the mic-denied path is reported not reachable without a call. WJ-06 waits for the Flow panel selectors (open question).
 - Harness unit tests: `test/journeys.test.mjs` (run in CI once S3-13 adds the harness tests to the agent job).
+## Unreleased: test(ci): harness Node suite in the agent job and a scheduler-hook registry (S3-13)
+
+- **Agent job runs the harness suite.** `agent/tests/test_harness_node_suite.py` runs `npm ci --ignore-scripts` and `npm test` in `agent/tests/voice/harness` from the agent pytest run (existing `scripts/ci_agent_checks.py` entry point; no workflow change). It fails, never skips, when node or npm is missing. Root-checks keeps its own run.
+- **Test-list guard.** `test/suite-list.test.mjs` fails when a `test/*.test.mjs` file is missing from the explicit `npm test` list, so a new harness test file cannot be left out of CI.
+- **Scheduler registry.** `scripts/acceptance/acc_scheduler_registry.py` lists every `scheduler_events` hook with its frequency and interval. `tests/test_scheduler_registry.py` fails when `hooks.py` and the registry differ in either direction, when a frequency or interval is wrong, or when a handler path does not resolve to a module-level function.
+- **Not in this change.** The offline fake-LiveKit AH-01..08 run arrives with S2-8 as a browser-free `test/*.test.mjs` file. The guard above forces it into `npm test`, so it then runs in the agent and root-checks jobs. The Chromium-based `npm run offline` is not wired into CI (no browser in the agent job).
 
 ## Unreleased: docs(receptionist): T0-2 contracts for the AI receptionist integration (`acc-receptionist/1`)
 
