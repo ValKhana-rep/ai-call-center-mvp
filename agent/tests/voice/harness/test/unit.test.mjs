@@ -2174,7 +2174,8 @@ test("file URL with an apostrophe and a space is masked whole in double quotes, 
 // Round 8, item 2 (wiring): docker mode keeps stop lines immediate and commit evidence buffered per poll.
 test("run-call wiring: docker mode passes commit evidence as a separate buffered watcher", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
-  assert.match(src, /watcher: stopLineWatcher,\s*commitWatcher: callLogWatcher,/);
+  assert.match(src, /watcher: stopLineWatcher,\s*commitWatcher: dockerCommitWatcher,/);
+  assert.match(src, /dockerCommitWatcher = args\.offline \? null : \{[\s\S]*?callLogWatcher\.matches\(line\) \|\| callUsageWatcher\.matches\(line\)/);
 });
 
 // Round 9, item 3: a single-quoted file URL is masked to the end of the line (over-masking). Its apostrophes do not matter.

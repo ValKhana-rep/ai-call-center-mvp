@@ -24,6 +24,14 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(voice): call-campaign harness follow-ups from Sol review r11 (S2-7)
+
+- **Provider stop before reservation is kept.** A quota, rate-limit, permission, model-access or auth stop seen before the reservation is now written to the `acc-ah-protocol` ledger as `campaign_halt` (`kind: provider-stop`) with no call slot charged. Later invocations refuse at reservation, before any Connect, until the owner runs `node run-call.mjs --clear-campaign-halt "<note>"` (documented in the harness README; runs nothing else).
+- **Measured per-call bound for the spend gate.** After the counted canary (`AH-01`) is DONE, its worker `call usage` line (minutes and whole-call token totals) is costed and stored once as `measured_bound`. Every later reservation is costed at the larger of the planning rate and that bound, so a reservation that would reach US$6.50 or pass US$7.50 is refused. With no bound recorded, a call after the canary is refused. The token rates are the pricing doc's text rates; the doc quotes no audio-token rate, so the owner must confirm the bound's basis.
+- **Redaction: a path token with an embedded URL is masked from the path start to the end of the line** (`error opening /tmp/foo-http://...` becomes `error opening [PATH]`). Standalone URLs keep their handling.
+- **Docker close handler comment** qualifies "a stop is never lost": late tails after a timed-out final read are intentionally dropped once `stopped` is set.
+- Tests: 300 harness tests pass under `npm test` (node only); new cases cover the stop persistence and clear, the bound gate and its 6.50 / 7.50 refusals, usage parsing, and the redaction fix.
+
 ## Unreleased: docs(receptionist): T0-2 contracts for the AI receptionist integration (`acc-receptionist/1`)
 
 - **New `docs/receptionist/contracts/`** (task T0-2, W0c): the shared contracts both build swarms implement against, with an index, a versioning rule (version string `acc-receptionist/1`, changed only by PR; breaking changes bump to `/2`) and the task that consumes each contract.

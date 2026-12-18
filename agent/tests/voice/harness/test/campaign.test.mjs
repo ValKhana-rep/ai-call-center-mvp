@@ -9,7 +9,9 @@ import {
   reserveAhCall, finalizeAhReservation, settleAhRun, summarizeAhLedger, ahWorstCase, assertAhLedgerShape,
   CampaignStopAndReport, CampaignHardStop, RoundSubCapReached, CallCapReached,
   reserveCallRecord, readCounter, haltPathFor, FAILED_STOP, DONE, IN_PROGRESS, HALTED, CampaignHalted,
+  recordAhProviderStop, clearAhCampaignHalt, recordAhMeasuredBound, NoMeasuredBound,
 } from "../lib/counter.mjs";
+import { parseCallUsageLine, measuredCallUsd, createCallUsageWatcher } from "../lib/usage.mjs";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "../lib/campaigns.mjs";
 import { armHardClose, hardCloseBrowser, createBrowserShutdown, startTeardownNow, SHUTDOWN_GRACE } from "../lib/teardown.mjs";
 import { gateBeforeMint, dispatchGuarded } from "../lib/gate.mjs";
@@ -37,6 +39,9 @@ const legacyLedger = () => {
 const runOne = (path, { callId = "AH-01", round = 1, seconds = 360, minutes = 0 } = {}) => {
   const r = reserveAhCall(path, { callId, round, worstCaseSeconds: seconds });
   finalizeAhReservation(path, r.reservationId, { status: DONE, minutes });
+  // The canary is followed by a zero measured bound (Sol r11 finding 2), so later reservations are not refused for lack of one.
+  // A zero bound adds no charge: the planning rate and every earlier expectation stay unchanged.
+  if (callId === "AH-01") recordAhMeasuredBound(path, r.reservationId, { callId, usd: 0, reservedMinutes: seconds / 60 + 0.5 });
   return r;
 };
 // Finalize a reservation as FAILED-STOP with a failure reason (the re-run eligibility record).
@@ -927,6 +932,21 @@ test("URL spans are never masked: a registered prefix inside a URL stays", () =>
   assert.equal(makeRedactor([]).redact("https://tmp/run"), "https://tmp/run");
 });
 
+// Sol r11 finding 3: an absolute path that started in a token takes precedence over a URL later in the same token.
+test("path token with an embedded URL: the whole token is masked, the URL suffix is not exposed (Sol r11 finding 3)", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact("error opening /tmp/foo-http://private-name.example/contact.wav"), "error opening [PATH]");
+  assert.equal(r.redact("error opening /tmp/foo-https://private-name.example/contact.wav next"), "error opening [PATH]");
+});
+
+test("standalone network URLs keep their handling after a path token fix (Sol r11 finding 3)", () => {
+  const r = makeRedactor([]);
+  // Unchanged handling: an unquoted path runs to the URL placeholder, so the standalone URL survives.
+  assert.equal(r.redact("error opening /tmp/foo and https://ok.example.invalid/x"), "error opening [PATH]https://ok.example.invalid/x");
+  assert.equal(r.redact("see https://api.example.invalid/v1 ok"), "see https://api.example.invalid/v1 ok");
+  assert.equal(r.redact("fetch http://a.example.invalid/b?c=/tmp/x"), "fetch http://a.example.invalid/b?c=/tmp/x");
+});
+
 // Round 8: a fake docker child. Its stdout/stderr and exit are driven by the test's own spawn behaviour, as a real child would.
 const fakeDockerChild = () => {
   const c = new EventEmitter();
@@ -1233,4 +1253,139 @@ test("redaction: UNC paths and URL-shaped path segments are masked; network URLs
   assert.equal(r.redact("copy \\\\fileserver\\share\\Private.txt now"), "copy [PATH]");
   assert.equal(r.redact("see /home/synthetic/http://Private/x more"), "see [PATH]", "a scheme glued to a path is part of the path");
   assert.equal(r.redact("fetch https://example.test/a/b?x=1 now"), "fetch https://example.test/a/b?x=1 now");
+});
+
+// Sol r11 finding 1: a provider stop observed before any reservation is persisted in the ledger, with no call slot charged.
+// Two successive invocations share the ledger: the second refuses at reservation, before any Connect.
+test("provider stop before reservation: persisted as campaign_halt, no call charged; the next invocation refuses (Sol r11 finding 1)", () => {
+  const path = ahLedger();
+  assert.deepEqual(recordAhProviderStop(path, { rule: "quota" }), { rule: "quota", recorded: true });
+  assert.equal(readCounter(path).calls, 0, "no call slot is charged for a stop before reservation");
+  assert.equal(readCounter(path).campaign_halt.kind, "provider-stop");
+  // Invocation 1 (after the stop, a new process) and invocation 2 both refuse before any reservation or Connect.
+  assert.throws(() => reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  assert.throws(() => reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  assert.equal(readCounter(path).calls, 0);
+});
+
+test("provider stop: an unknown rule is refused and records nothing", () => {
+  const path = ahLedger();
+  assert.throws(() => recordAhProviderStop(path, { rule: "not-a-rule" }), /unknown stop rule/);
+  assert.equal(readCounter(path).campaign_halt, undefined);
+});
+
+test("operator clear: needs a real resolution, is documented as the only way to continue, then the next reservation may proceed", () => {
+  const path = ahLedger();
+  recordAhProviderStop(path, { rule: "rate_limit" });
+  assert.throws(() => clearAhCampaignHalt(path, "ok"), /at least 8 characters/);
+  assert.throws(() => reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  assert.deepEqual(clearAhCampaignHalt(path, "owner confirmed the quota reset on the provider console"), { cleared: true, halt: readCounter(path).campaign_halt });
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  assert.equal(r.calls, 1);
+});
+
+test("operator clear: with no campaign halt it clears nothing; a halt marker file blocks the clear", () => {
+  const path = ahLedger();
+  assert.deepEqual(clearAhCampaignHalt(path, "nothing to clear here"), { cleared: false, halt: null });
+  recordAhProviderStop(path, { rule: "quota" });
+  writeFileSync(haltPathFor(path), "{}\n");
+  assert.throws(() => clearAhCampaignHalt(path, "owner confirmed the reset"), /halt marker file present/);
+});
+
+// The canary reserved and finalized DONE, with NO measured bound recorded yet.
+const canaryWithoutBound = (path) => {
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 });
+  return r;
+};
+
+// Sol r11 finding 2: after the counted canary, no call is refused for lack of a bound only when the bound is in the ledger.
+test("after the canary: a later call is refused with no measured per-call bound, and nothing is charged (Sol r11 finding 2)", () => {
+  const path = ahLedger();
+  canaryWithoutBound(path);
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), NoMeasuredBound);
+  assert.equal(readCounter(path).calls, 1);
+  assert.equal(readCounter(path).history.some((h) => h.call === "AH-02"), false);
+});
+
+test("the canary itself reserves at the planning rate before any bound exists", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  assert.equal(r.worst.usd, 0.138);
+});
+
+test("measured bound is used by every later reservation, not the planning rate (Sol r11 finding 2)", () => {
+  const path = ahLedger();
+  const canary = canaryWithoutBound(path);
+  assert.deepEqual(recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 0.5, reservedMinutes: 6.5 }), { recorded: true, usd: 0.5 });
+  // A 6.5 minute reserved interval: the measured US$0.50 replaces the planning rate (US$0.1495).
+  const r = reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 390 });
+  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 });
+  assert.equal(r.worst.usd, 0.5);
+  assert.equal(readCounter(path).history.at(-1).worst_case_usd, 0.5);
+  assert.equal(readCounter(path).history.at(-1).extra_usd, 0.3505);
+  // A longer reserved interval (10.5 minutes) scales the bound up linearly, never down.
+  const longer = reserveAhCall(path, { callId: "AH-03", round: 1, worstCaseSeconds: 630 });
+  assert.equal(readCounter(path).history.length, 3);
+  assert.equal(longer.worst.usd, 0.807692);
+});
+
+test("measured bound: a second recording does not overwrite the first; only the DONE canary can record it", () => {
+  const path = ahLedger();
+  const canary = canaryWithoutBound(path);
+  assert.equal(recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 0.4, reservedMinutes: 6.5 }).usd, 0.4);
+  assert.deepEqual(recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 9, reservedMinutes: 6.5 }), { recorded: false, usd: 0.4, reason: "measured bound already recorded" });
+  assert.throws(() => recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-02", usd: 0.4, reservedMinutes: 6.5 }), /canary only/);
+  // A canary that is not DONE (still in progress here) cannot record the bound.
+  const inProgress = ahLedger();
+  const pending = reserveAhCall(inProgress, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  assert.throws(() => recordAhMeasuredBound(inProgress, pending.reservationId, { callId: "AH-01", usd: 0.4, reservedMinutes: 6.5 }), /DONE canary/);
+});
+
+test("measured bound that would cross US$6.50 is refused as stop-and-report; the stop is persisted", () => {
+  const path = ahLedger();
+  const canary = canaryWithoutBound(path);
+  recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 6.6, reservedMinutes: 6.5 });
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignStopAndReport);
+  assert.equal(readCounter(path).calls, 1, "refused, not dispatched and not counted");
+  assert.ok(readCounter(path).campaign_halt, "campaign_halt persisted");
+});
+
+test("measured bound that would cross US$7.50 is refused as a hard stop", () => {
+  const path = ahLedger();
+  const canary = canaryWithoutBound(path);
+  recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 7.6, reservedMinutes: 6.5 });
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHardStop);
+});
+
+test("measured bound under US$6.50 is accepted (no false stop)", () => {
+  const path = ahLedger();
+  const canary = canaryWithoutBound(path);
+  recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 6.4, reservedMinutes: 6.5 });
+  assert.equal(reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }).worst.usd, 6.4);
+});
+
+// Usage telemetry for the measured bound (lib/usage.mjs).
+const USAGE = "2026-12-18 05:00:00,000 - INFO receptionist.usage - call usage: provider=gemini-live model=gemini-3.8-live duration_s=60.00 replies=2 llm_in=1000000 llm_in_audio=900000 llm_in_text=100000 llm_out=0 errors=none cost_usd=unavailable";
+
+test("usage line: parses the whole-call token totals and duration; other lines are not usage", () => {
+  assert.deepEqual(parseCallUsageLine(USAGE), { llmIn: 1000000, llmOut: 0, durationS: 60 });
+  assert.equal(parseCallUsageLine("2026-12-18 INFO receptionist.worker - call usage is not this line"), null);
+  assert.equal(parseCallUsageLine(USAGE.replace("llm_out=0", "llm_out=abc")), null, "a malformed field is not a usage line");
+});
+
+test("measured call cost: audio minutes at the audio rate plus every token at the text rates", () => {
+  // 1 minute at US$0.023, 1,000,000 input tokens at US$0.75 per 1M, no output tokens.
+  assert.equal(measuredCallUsd({ llmIn: 1000000, llmOut: 0, durationS: 60 }), 0.773);
+  // The harness's own elapsed time is used when it is longer than the worker's duration.
+  assert.equal(measuredCallUsd({ llmIn: 0, llmOut: 0, durationS: 60 }, 2), 0.046);
+});
+
+test("usage watcher: keeps the last usage line across chunks and never stops a run", () => {
+  const w = createCallUsageWatcher();
+  assert.equal(w.feed(USAGE.slice(0, 40)), null);
+  assert.equal(w.usage, null, "an unfinished line is not yet a usage record");
+  assert.equal(w.feed(USAGE.slice(40) + "\n"), null);
+  assert.equal(w.usage.llmIn, 1000000);
+  assert.equal(w.stopped, null);
 });

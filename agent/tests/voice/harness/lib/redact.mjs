@@ -8,6 +8,7 @@ const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 // never a URL. Secrets are masked before this step, so a secret inside a URL is still masked. Placeholders are restored at
 // the end.
 const URL_SPAN = /(?<![\/\\])\b(?:https?|wss?):\/\/[^\s"']*/gi;
+const URL_HINT = /(?:https?|wss?):\/\//i;
 // A file:// URL carries a local path, so it is a path, not a URL: everything after file:// is masked (to the closing quote or
 // the end of the line). The scheme stays visible: file://[PATH].
 // The span end follows the SURROUNDING quote. Only a double-quoted span ends at the next double quote (a URL never contains a
@@ -76,7 +77,21 @@ export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
     // 3. Double-quoted: closed by the last double quote on the line, otherwise to the end of the line.
     out = out.replace(DQ_CLOSED, mask);
     out = out.replace(DQ_TO_EOL, mask);
-    // 4. Unquoted, with network URLs set aside.
+    // 4. Unquoted, with network URLs set aside. A whitespace-delimited token that starts an absolute path and contains a
+    // network URL after that start is a path token: the path start takes precedence, so the whole rest of the token is
+    // masked (error opening /tmp/foo-http://private-name.example/contact.wav -> error opening [PATH]). A standalone URL
+    // token has no path start, so it keeps the URL handling below.
+    // The masked span runs to the end of the line, as the unquoted path rule does (over-masking accepted).
+    out = out.replace(LINE, (line) => {
+      for (const m of line.matchAll(/\S+/g)) {
+        const start = PATH_START.exec(m[0]);
+        const url = URL_HINT.exec(m[0]);
+        if (!start || !url || url.index <= start.index) continue;
+        replacements += 1;
+        return line.slice(0, m.index + start.index) + "[PATH]";
+      }
+      return line;
+    });
     const urls = [];
     out = out.replace(URL_SPAN, (m) => { urls.push(m); return `\u0000${urls.length - 1}\u0000`; });
     out = out.replace(FREE, mask);

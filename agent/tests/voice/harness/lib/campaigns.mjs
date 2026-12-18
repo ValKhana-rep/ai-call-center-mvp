@@ -24,6 +24,14 @@ export const AH_CAMPAIGN = Object.freeze({
   stopAndReportUsd: 6.5,    // reservations that would reach this line are refused: stop and report
   hardStopUsd: 7.5,         // absolute ceiling; never reached through a reservation
   usdPerActiveMinute: 0.023,
+  // Text token rates from PRICING-2026-12-18.md (paid tier, per 1M tokens). Used only for the MEASURED per-call bound
+  // (lib/usage.mjs): every input and output token of the canary is charged at these rates, audio tokens included. The doc
+  // quotes no separate audio-token rate, so this is an assumption the owner must confirm (see the pricing doc, item 1).
+  usdPerMillionInputTokens: 0.75,
+  usdPerMillionOutputTokens: 4.5,
+  // The counted canary (round 1). Its recorded usage is the only source of the measured per-call bound; every later call
+  // is refused until that bound is in the ledger.
+  canaryCallId: "AH-01",
   minCallSeconds: 360,      // 6 minutes, the smallest scenario cap in PACKET 3.2
   maxCallSeconds: 600,      // 10 minutes, the largest scenario cap and the worker maximum
   // Shutdown margin (finding 1, 2026-12-18). A reservation covers the scenario cap PLUS this margin. The harness

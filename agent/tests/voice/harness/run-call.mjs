@@ -20,8 +20,9 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, recordAhMeasuredBound } from "./lib/counter.mjs";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
+import { createCallUsageWatcher, measuredCallUsd } from "./lib/usage.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
 import { createCallClock } from "./lib/callclock.mjs";
 import { createContainerLogReader } from "./lib/container-log.mjs";
@@ -57,10 +58,11 @@ const MASKED = ["#token", "#code", "#delivered-code"];
 
 function parseArgs(argv) {
   // No --counter: the ledger is ACC_VOICE_CALL_COUNTER only (lib/counter.mjs resolveLedgerPath).
-  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null };
+  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null, clearHalt: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--offline") out.offline = true;
+    else if (a === "--clear-campaign-halt") out.clearHalt = argv[++i] ?? ""; // operator clear only; runs nothing (see README)
     else if (a === "--check-only") out.checkOnly = true;
     else if (a === "--scenario") out.scenario = argv[++i];
     else if (a === "--run-root") out.runRoot = argv[++i];
@@ -70,6 +72,10 @@ function parseArgs(argv) {
     else throw new Error(`unknown argument ${a}`);
   }
   if (out.chrome && !isAbsolute(out.chrome)) throw new Error("--chrome must be an absolute path");
+  if (out.clearHalt !== null) {
+    if (out.scenario || out.offline || out.rerunOf !== null || out.checkOnly) throw new Error("--clear-campaign-halt runs alone: no scenario, offline, check or re-run");
+    return out;
+  }
   if (!out.scenario) throw new Error("--scenario is required");
   if (out.rerunOf !== null) {
     if (!RESERVATION_ID_RE.test(out.rerunOf)) throw new Error("--rerun-of must name one reservation id (a UUID)");
@@ -81,6 +87,12 @@ function parseArgs(argv) {
 async function main(args) {
   const refusal = debugRefusal(process.env);
   if (refusal) throw new Error(refusal);
+  if (args.clearHalt !== null) {
+    // Operator clear of a campaign_halt (Sol r11 finding 1). Sets owner_resolution in the ledger; charges no call; runs nothing.
+    const cleared = clearAhCampaignHalt(resolveLedgerPath(process.env), args.clearHalt);
+    console.log(cleared.cleared ? `campaign halt cleared (${cleared.halt.kind}); the next reservation may proceed` : "no campaign halt in the ledger; nothing to clear");
+    return 0;
+  }
   const scenario = loadScenario(resolve(HERE, args.scenario), WAV_DIR);
   if (args.checkOnly) { console.log(`scenario ${scenario.id}: ${scenario.steps.length} steps, valid`); return 0; }
   // Campaign of this scenario: the archived Phase 1 ledger, or the acc-ah-protocol ledger (lib/campaigns.mjs).
@@ -220,7 +232,14 @@ async function main(args) {
   };
   const callLogWatcher = args.offline ? null : createCallLogWatcher();
   const stopLineWatcher = args.offline ? null : createStopWatcher(onStop);
-  const lineWatcher = args.offline ? null : createMultiWatcher(stopLineWatcher, callLogWatcher);
+  // The call's usage telemetry (Sol r11 finding 2): the measured per-call bound is taken from the canary's line.
+  const callUsageWatcher = args.offline ? null : createCallUsageWatcher();
+  const lineWatcher = args.offline ? null : createMultiWatcher(stopLineWatcher, callLogWatcher, callUsageWatcher);
+  // Docker commit records: the call-log line and the usage line are both accepted only after a clean poll (lib/container-log.mjs).
+  const dockerCommitWatcher = args.offline ? null : {
+    matches: (line) => callLogWatcher.matches(line) || callUsageWatcher.matches(line),
+    record(line) { callLogWatcher.record(line); callUsageWatcher.record(line); return null; },
+  };
   // Container mode: docker output is parsed in memory and never copied into the bundle (finding 5). File mode: the
   // operator's ACC_WORKER_LOG is tailed in place and never copied.
   let stopWatch = null;
@@ -230,7 +249,7 @@ async function main(args) {
       // Record model (lib/container-log.mjs): each docker poll yields whole records, one line of one stream (a stream's
       // unterminated tail is its own final record). A stop record acts at once; a commit record counts only after its poll exits 0.
       watcher: stopLineWatcher,
-      commitWatcher: callLogWatcher,
+      commitWatcher: dockerCommitWatcher,
       startIso: new Date().toISOString(),
       pollTimeoutMs: 10000, // every docker poll is bounded from spawn; a timeout fails coverage at once
       onError: () => { containerReadFailed = true; endCallMonitorLost(); },
@@ -661,8 +680,39 @@ async function main(args) {
       ledgerFailure = fin;
       verdict.failures.push({ step: "ledger", reason: "reservation not finalized; campaign halted for operator review" });
     }
+    // Sol r11 finding 2: the DONE canary's recorded usage becomes the measured per-call bound. Without it, every later
+    // reservation is refused (lib/counter.mjs measuredExtraUsd). Written once; a missing usage line leaves it unset.
+    if (campaignId === AH_CAMPAIGN.id && scenario.id === AH_CAMPAIGN.canaryCallId && fin.recorded && !fin.halted && !fin.halt) {
+      const canaryUsage = callUsageWatcher ? callUsageWatcher.usage : null;
+      if (canaryUsage === null) {
+        verdict.failures.push({ step: "ledger", reason: "canary usage line not captured; no measured per-call bound, later calls refused" });
+      } else {
+        try {
+          const bound = recordAhMeasuredBound(ledgerPath, reservation.reservationId, {
+            callId: AH_CAMPAIGN.canaryCallId,
+            usd: measuredCallUsd(canaryUsage, (Date.now() - reservedAtMs) / 60000),
+            reservedMinutes: (scenario.max_seconds + AH_CAMPAIGN.shutdownMarginSeconds) / 60,
+          });
+          log.event("measured_bound", { recorded: bound.recorded, usd: bound.usd });
+        } catch (err) {
+          verdict.failures.push({ step: "ledger", reason: `measured per-call bound not recorded (${redact(String(err && err.message ? err.message : "unknown")).slice(0, 120)}); later calls refused` });
+        }
+      }
+    }
   } else if (stopRule) {
-    verdict.ledger = "no call reserved before the stop; ledger unchanged";
+    // Sol r11 finding 1: a stop before any reservation is persisted as campaign_halt with no call slot charged, so a later
+    // invocation refuses before Connect. Offline runs have no ledger and never observe a stop.
+    if (ledgerPath && campaignId === AH_CAMPAIGN.id) {
+      try {
+        recordAhProviderStop(ledgerPath, { rule: stopRule });
+        verdict.ledger = "no call reserved before the stop; provider stop recorded as campaign_halt (no call slot charged); clear with --clear-campaign-halt";
+      } catch (err) {
+        verdict.failures.push({ step: "ledger", reason: "provider stop before reservation not recorded in the ledger; no call is refused on the next run" });
+        verdict.ledger = `no call reserved before the stop; provider stop NOT recorded (${redact(String(err && err.message ? err.message : "unknown")).slice(0, 120)})`;
+      }
+    } else {
+      verdict.ledger = "no call reserved before the stop; ledger unchanged";
+    }
   }
   if (stopRule) verdict.stop_rule = stopRule;
 

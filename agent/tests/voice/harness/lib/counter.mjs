@@ -381,6 +381,75 @@ export function summarizeAhLedger(path) {
   };
 }
 
+// Refused because a call after the canary has no measured per-call bound in the ledger (Sol r11 finding 2).
+export class NoMeasuredBound extends Error {}
+
+// Sol r11 finding 2. The extra charge (above the planning rate) that a reservation must carry, from the measured bound of the
+// counted canary. The bound is scaled up linearly for a longer reserved interval (never down). Inside the lock.
+function measuredExtraUsd(state, callId, worstCaseSeconds, extraUsd) {
+  const afterCanary = callId !== AH_CAMPAIGN.canaryCallId && state.history.some((h) => h && h.call === AH_CAMPAIGN.canaryCallId);
+  if (!state.measured_bound) {
+    if (afterCanary) throw new NoMeasuredBound("no measured per-call cost bound in the ledger after the canary; the call is refused, not dispatched");
+    return extraUsd;
+  }
+  const b = state.measured_bound;
+  const scale = Math.max(1, (worstCaseSeconds / 60) / b.reserved_minutes);
+  const boundUsd = roundUsd(b.usd * scale);
+  const planning = ahWorstCase({ worstCaseSeconds, extraUsd: 0 }).usd;
+  return Math.max(extraUsd, roundUsd(Math.max(0, boundUsd - planning)));
+}
+
+// Sol r11 finding 1. Persists a provider stop observed BEFORE any reservation as campaign_halt, with NO call slot charged.
+// Every later invocation then refuses at reservation (CampaignHalted) until clearAhCampaignHalt names an owner resolution.
+export function recordAhProviderStop(path, { rule, when = new Date().toISOString() }) {
+  if (!STOP_RULES.has(rule)) throw new Error("unknown stop rule; refusing to record the provider stop");
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    const next = {
+      ...state,
+      campaign_halt: { kind: "provider-stop", reason: `provider stop ${rule} observed before any reservation; no call was dispatched`, rule, at: when },
+    };
+    delete next.owner_resolution; // a new halt always needs a fresh owner resolution
+    writeLedger(path, next);
+    return { rule, recorded: true };
+  });
+}
+
+// The explicit operator clear (Sol r11 finding 1): sets owner_resolution on an existing campaign_halt. Refused when the
+// halt marker file exists (that marker needs its own review) and when a reservation is in progress. Never charges a call.
+export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOString() } = {}) {
+  if (typeof resolution !== "string" || resolution.trim().length < 8) {
+    throw new Error("owner resolution must be a sentence of at least 8 characters; refusing to clear the halt");
+  }
+  if (existsSync(haltPathFor(path))) throw new Error("halt marker file present; review and remove it first; refusing to clear");
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    if (state.history.some((h) => h && h.status === IN_PROGRESS)) throw new Error("a reservation is in progress; refusing to clear");
+    if (!state.campaign_halt) return { cleared: false, halt: null };
+    writeLedger(path, { ...state, owner_resolution: resolution.trim(), owner_resolution_at: when });
+    return { cleared: true, halt: state.campaign_halt };
+  });
+}
+
+// Sol r11 finding 2. Records the MEASURED per-call bound from the DONE canary (AH-01) and its recorded usage. Written once:
+// a second call returns the existing bound. The bound is never below the canary's own charge.
+export function recordAhMeasuredBound(path, reservationId, { callId, usd, reservedMinutes, when = new Date().toISOString() }) {
+  if (callId !== AH_CAMPAIGN.canaryCallId) throw new Error(`measured bound is recorded from the ${AH_CAMPAIGN.canaryCallId} canary only; refusing`);
+  if (!Number.isFinite(usd) || usd < 0) throw new Error("measured bound must be a non-negative number; refusing");
+  if (!Number.isFinite(reservedMinutes) || reservedMinutes <= 0) throw new Error("reserved minutes must be positive; refusing");
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    if (state.measured_bound) return { recorded: false, usd: state.measured_bound.usd, reason: "measured bound already recorded" };
+    const held = state.history.find((h) => h && h.reservation_id === reservationId);
+    if (!held || held.call !== AH_CAMPAIGN.canaryCallId || held.status !== DONE) {
+      throw new Error("measured bound needs the DONE canary reservation; refusing");
+    }
+    const bound = roundUsd(Math.max(usd, held.usd ?? 0));
+    writeLedger(path, {
+      ...state,
+      measured_bound: { usd: bound, reserved_minutes: roundMinutes(reservedMinutes), source_call: AH_CAMPAIGN.canaryCallId, source_reservation: reservationId, at: when },
+    });
+    return { recorded: true, usd: bound };
+  });
+}
+
 // Reserves one acc-ah-protocol call. Refuses (throws, records nothing) when: the halt marker exists, campaign_halt is
 // present without owner_resolution (CampaignHalted), an entry is IN_PROGRESS, an unresolved FAILED-STOP entry exists (a
 // re-run of exactly that entry is the only exception), the 34-dispatch cap is reached, the 32 protocol calls are used up
@@ -394,7 +463,7 @@ export function summarizeAhLedger(path) {
 export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd = 0, rerunOf = null, when = new Date().toISOString() }) {
   if (typeof callId !== "string" || callId.length === 0) throw new Error("call id is required; refusing");
   if (!Number.isInteger(round) || round < 1 || round > AH_CAMPAIGN.rounds) throw new Error(`round must be 1..${AH_CAMPAIGN.rounds}; refusing`);
-  const worst = ahWorstCase({ worstCaseSeconds, extraUsd });
+  ahWorstCase({ worstCaseSeconds, extraUsd }); // argument check only: the costed value is set under the lock (measured bound)
   const isRerun = rerunOf !== null && rerunOf !== undefined;
   if (isRerun && (typeof rerunOf !== "string" || rerunOf.length === 0)) throw new Error("re-run names no reservation id; refusing");
   return withAhLedger(path, { refuseHalt: true }, (state) => {
@@ -436,6 +505,9 @@ export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd 
       }
     }
     if (state.calls >= AH_CAMPAIGN.hardCalls) throw new CallCapReached(`call cap ${AH_CAMPAIGN.hardCalls} reached; no further live calls`);
+    // Sol r11 finding 2: after the canary, every reservation is costed with the MEASURED per-call bound (never the planning
+    // rate alone). Refused with no bound in the ledger; nothing is recorded on that refusal.
+    const worst = ahWorstCase({ worstCaseSeconds, extraUsd: measuredExtraUsd(state, callId, worstCaseSeconds, extraUsd) });
     // Stop-and-report triggers persist campaign_halt under this lock before the refusal is thrown.
     const persistHalt = (reason) => {
       const next = { ...state, campaign_halt: { kind: "stop-and-report", reason, call: callId, at: new Date().toISOString() } };
