@@ -250,20 +250,32 @@ export function settleRun(path, reservationId, { stopRule = null, logComplete })
 }
 
 // ---- acc-ah-protocol campaign -------------------------------------------------------------------------
-// A separate ledger shape: `campaign: "acc-ah-protocol"`, cap 32, no call1 binding (the Azure Haven campaign
-// starts fresh), per-round counts, Gemini-active `minutes_used`, and `est_cost_usd`. Every reservation is
-// costed at its worst case before a token is minted: the scenario's cap in minutes at the planning rate, plus
-// any bounded extra charge. A reservation that would pass the US$5 stop line, the US$6 hard cap, the
-// 260-minute cap, or the round sub-cap is REFUSED (never skipped). FAILED-STOP entries count as calls.
+// A separate ledger shape: `campaign: "acc-ah-protocol"`, cap 34 (32 protocol calls + a re-run reserve of 2), no
+// call1 binding (the Azure Haven campaign starts fresh), per-round counts, Gemini-active `minutes_used`, and
+// `est_cost_usd`. Every reservation is costed at its worst case before a token is minted: the scenario's cap in
+// minutes at the planning rate, plus any bounded extra charge. A reservation that would pass the US$6.50 stop line,
+// the US$7.50 hard cap, the 300-minute cap, or the round sub-cap is REFUSED (never skipped). FAILED-STOP entries
+// count as calls, toward the 34.
+//
+// Re-runs (owner ruling 2026-12-18). A re-run is a dispatch that names the failed reservation it repeats
+// (`rerunOf`, same call id). It is allowed ONLY when that entry is FAILED-STOP with `failure_reason` of `infra` or
+// `harness` AND `scenario_work_started === false`, and it has not already been re-run. At most 2 re-runs. A re-run
+// is recorded (`rerun_of`, `rerun_index`) and reported in the summary. A non-re-run reservation may not exceed the
+// 32 protocol calls, and no reservation may exceed 34 dispatches.
 // Nothing here calls a provider.
 
-// Refused because the reservation would reach the US$5 stop line or the 260-minute cap. The campaign pauses for an
+// Refused because the reservation would reach the US$6.50 stop line or the 300-minute cap. The campaign pauses for an
 // owner report. The call is not dispatched and is not counted.
 export class CampaignStopAndReport extends Error {}
-// Refused because the reservation would pass the US$6 hard cap. Never reached through a reservation.
+// Refused because the reservation would pass the US$7.50 hard cap. Never reached through a reservation.
 export class CampaignHardStop extends Error {}
 // Refused because rounds 1-3 already hold the per-round sub-cap of calls.
 export class RoundSubCapReached extends Error {}
+
+// Failure reasons that may be re-run, and only when no scenario work started.
+export const RERUN_REASONS = Object.freeze(new Set(["infra", "harness"]));
+const isRerunEligible = (h) =>
+  Boolean(h) && h.status === FAILED_STOP && RERUN_REASONS.has(h.failure_reason) && h.scenario_work_started === false && !h.rerun_by;
 
 const AH_RATE = AH_CAMPAIGN.usdPerActiveMinute;
 
@@ -310,34 +322,66 @@ export function summarizeAhLedger(path) {
   assertAhLedgerShape(state);
   const perRound = {};
   for (let r = 1; r <= AH_CAMPAIGN.rounds; r++) perRound[r] = state.history.filter((h) => h && h.round === r).length;
+  const reruns = state.history.filter((h) => h && h.rerun_of !== undefined && h.rerun_of !== null).length;
   return {
     campaign: AH_CAMPAIGN.id,
     calls: state.calls,
     calls_remaining: AH_CAMPAIGN.hardCalls - state.calls,
+    protocol_calls_remaining: AH_CAMPAIGN.protocolCalls - (state.calls - reruns),
+    reruns_used: reruns,
+    reruns_remaining: AH_CAMPAIGN.rerunReserve - reruns,
     per_round: perRound,
     minutes_used: state.minutes_used,
     minutes_remaining: roundMinutes(AH_CAMPAIGN.geminiMinutesCap - state.minutes_used),
     est_cost_usd: state.est_cost_usd,
     stop_and_report_usd_remaining: roundUsd(AH_CAMPAIGN.stopAndReportUsd - state.est_cost_usd),
-    halted: state.history.some((h) => h && (h.status === FAILED_STOP || h.status === IN_PROGRESS)),
+    // A FAILED-STOP that a re-run has superseded (rerun_by set) no longer halts the campaign.
+    halted: state.history.some((h) => h && (h.status === IN_PROGRESS || (h.status === FAILED_STOP && !h.rerun_by))),
   };
 }
 
 // Reserves one acc-ah-protocol call. Refuses (throws, records nothing) when: the halt marker exists, an entry is
-// IN_PROGRESS, a FAILED-STOP entry exists, the 32-call cap is reached, the round sub-cap is reached (rounds 1-3),
-// the projected cost passes the US$5 stop line (CampaignStopAndReport) or the US$6 hard cap (CampaignHardStop), or
-// the projected Gemini minutes pass 260 (CampaignStopAndReport).
-// Returns { calls, reservationId, worst: { minutes, usd }, minutesUsed, estCostUsd }.
-export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd = 0, when = new Date().toISOString() }) {
+// IN_PROGRESS, an unresolved FAILED-STOP entry exists (a re-run of exactly that entry is the only exception), the
+// 34-dispatch cap is reached, the 32 protocol calls are used up (a non-re-run only), the re-run reserve of 2 is used
+// up or the re-run names an entry that is not eligible, the round sub-cap is reached (rounds 1-3), the projected cost
+// passes the US$6.50 stop line (CampaignStopAndReport) or the US$7.50 hard cap (CampaignHardStop), or the projected
+// Gemini minutes pass 300 (CampaignStopAndReport).
+// `rerunOf` is the reservation_id of the failed entry being repeated. Returns
+// { calls, reservationId, worst: { minutes, usd }, minutesUsed, estCostUsd, rerun }.
+export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd = 0, rerunOf = null, when = new Date().toISOString() }) {
   if (typeof callId !== "string" || callId.length === 0) throw new Error("call id is required; refusing");
   if (!Number.isInteger(round) || round < 1 || round > AH_CAMPAIGN.rounds) throw new Error(`round must be 1..${AH_CAMPAIGN.rounds}; refusing`);
   const worst = ahWorstCase({ worstCaseSeconds, extraUsd });
+  const isRerun = rerunOf !== null && rerunOf !== undefined;
+  if (isRerun && (typeof rerunOf !== "string" || rerunOf.length === 0)) throw new Error("re-run names no reservation id; refusing");
   return withAhLedger(path, { refuseHalt: true }, (state) => {
     if (state.history.some((h) => h && h.status === IN_PROGRESS)) {
       throw new Error("a reservation is in progress (another runner, or a run that did not finalize); refusing to reserve a call");
     }
-    if (state.history.some((h) => h && h.status === FAILED_STOP)) {
-      throw new Error("call counter holds a FAILED-STOP entry; campaign halted for owner review; refusing to reserve a call");
+    // Unresolved FAILED-STOP entries halt the campaign. Only a re-run of the single eligible entry gets past this.
+    const unresolved = state.history.filter((h) => h && h.status === FAILED_STOP && !h.rerun_by);
+    const reruns = state.history.filter((h) => h && h.rerun_of !== undefined && h.rerun_of !== null).length;
+    let target = null;
+    if (isRerun) {
+      target = state.history.find((h) => h && h.reservation_id === rerunOf) ?? null;
+      if (!target) throw new Error("re-run names no recorded reservation; refusing to reserve a call");
+      if (!isRerunEligible(target)) {
+        throw new Error("re-run refused: the failed call is not an infra/harness failure with no scenario work (owner ruling 2026-12-18); refusing to reserve a call");
+      }
+      if (target.call !== callId) throw new Error("re-run must repeat the same call id; refusing to reserve a call");
+      if (reruns >= AH_CAMPAIGN.rerunReserve) {
+        throw new CallCapReached(`re-run reserve of ${AH_CAMPAIGN.rerunReserve} used; no further re-runs`);
+      }
+      if (unresolved.some((h) => h !== target)) {
+        throw new Error("call counter holds a FAILED-STOP entry; campaign halted for owner review; refusing to reserve a call");
+      }
+    } else {
+      if (unresolved.length > 0) {
+        throw new Error("call counter holds a FAILED-STOP entry; campaign halted for owner review; refusing to reserve a call");
+      }
+      if (state.calls - reruns >= AH_CAMPAIGN.protocolCalls) {
+        throw new CallCapReached(`protocol calls ${AH_CAMPAIGN.protocolCalls} reached; only a re-run may dispatch; no further live calls`);
+      }
     }
     if (state.calls >= AH_CAMPAIGN.hardCalls) throw new CallCapReached(`call cap ${AH_CAMPAIGN.hardCalls} reached; no further live calls`);
     if (round < AH_CAMPAIGN.rounds) {
@@ -368,20 +412,37 @@ export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd 
       worst_case_minutes: worst.minutes,
       worst_case_usd: worst.usd,
       extra_usd: worst.extraUsd,
+      ...(isRerun ? { rerun_of: rerunOf, rerun_index: reruns + 1 } : {}),
     };
-    const next = { ...state, calls: state.calls + 1, history: [...state.history, entry] };
+    // A re-run marks the failed entry as repeated, so it no longer halts the campaign.
+    const history = state.history.map((h) => (target && h === target ? { ...h, rerun_by: reservationId } : h));
+    const next = { ...state, calls: state.calls + 1, history: [...history, entry] };
     writeLedger(path, next);
-    return { calls: next.calls, reservationId, worst: { minutes: worst.minutes, usd: worst.usd }, minutesUsed: next.minutes_used, estCostUsd: next.est_cost_usd };
+    return {
+      calls: next.calls,
+      reservationId,
+      worst: { minutes: worst.minutes, usd: worst.usd },
+      minutesUsed: next.minutes_used,
+      estCostUsd: next.est_cost_usd,
+      rerun: isRerun ? { of: rerunOf, index: reruns + 1 } : null,
+    };
   });
 }
 
 // Finalizes one AH reservation by id. `minutes` is the measured Gemini-active time and is capped at the reserved
 // worst case. The charge is minutes x planning rate plus the reserved bounded extra. A FAILED-STOP keeps the call
 // counted and halts the campaign. A held entry (charged worst case) cannot be finalized here; the owner resolves it.
-export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, when = new Date().toISOString() }) {
+// A FAILED-STOP may also record `failure: { reason, scenarioWorkStarted }`. Only reason `infra` or `harness` with
+// scenarioWorkStarted === false makes the failed call re-runnable (see reserveAhCall).
+export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, failure = null, when = new Date().toISOString() }) {
   if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
   if (status !== DONE && status !== FAILED_STOP) throw new Error("unknown reservation status; refusing to finalize");
   if (status === FAILED_STOP && !STOP_RULES.has(rule)) throw new Error("unknown stop rule; refusing to mark the call");
+  if (failure !== null && status !== FAILED_STOP) throw new Error("a failure reason is only recorded on a FAILED-STOP; refusing to finalize");
+  if (failure !== null && (typeof failure !== "object" || typeof failure.reason !== "string" || failure.reason.length === 0
+    || (failure.scenarioWorkStarted !== undefined && typeof failure.scenarioWorkStarted !== "boolean"))) {
+    throw new Error("failure must name a reason and a boolean scenarioWorkStarted; refusing to finalize");
+  }
   if (minutes !== null && minutes !== undefined && (!Number.isFinite(minutes) || minutes < 0)) {
     throw new Error("measured minutes must be a non-negative number; refusing to finalize");
   }
@@ -396,7 +457,13 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
     if (measured > held.worst_case_minutes + AH_COST_EPSILON) throw new Error("measured minutes exceed the reserved worst case; refusing to finalize");
     const m = roundMinutes(measured);
     const usd = roundUsd(m * AH_RATE + held.extra_usd);
-    const stamp = status === FAILED_STOP ? { stopped_at: when, stop_rule: rule } : { finished_at: when };
+    const stamp = status === FAILED_STOP
+      ? {
+        stopped_at: when,
+        stop_rule: rule,
+        ...(failure ? { failure_reason: failure.reason, scenario_work_started: failure.scenarioWorkStarted ?? null } : {}),
+      }
+      : { finished_at: when };
     const entry = { ...held, status, minutes: m, usd, ...stamp };
     const next = {
       ...state,

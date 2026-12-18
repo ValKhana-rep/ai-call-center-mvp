@@ -1,4 +1,4 @@
-// Hermetic tests: acc-ah-protocol ledger (cap 32, sub-cap 8, minutes, US$ stop lines, worst-case refusal, FAILED-STOP),
+// Hermetic tests: acc-ah-protocol ledger (34 dispatches = 32 protocol + 2 re-runs, sub-cap 8, 300 minutes, US$6.50 / US$7.50, worst-case refusal, FAILED-STOP, re-run rules),
 // the archived acc-voice-phase1 ledger, per-scenario call caps, and the call-relative T+ clock. No network, no browser.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -34,6 +34,8 @@ const runOne = (path, { callId = "AH-01", round = 1, seconds = 360, minutes = 0 
   finalizeAhReservation(path, r.reservationId, { status: DONE, minutes });
   return r;
 };
+// Finalize a reservation as FAILED-STOP with a failure reason (the re-run eligibility record).
+const failAh = (path, r, failure) => finalizeAhReservation(path, r.reservationId, { status: FAILED_STOP, rule: STOP_RULE_NAMES[0], minutes: 0, failure });
 
 test("AH worst case: a 6 minute cap costs 0.138 at the spike planning rate (US$0.023 per Gemini-active minute)", () => {
   const w = ahWorstCase({ worstCaseSeconds: 360 });
@@ -41,8 +43,19 @@ test("AH worst case: a 6 minute cap costs 0.138 at the spike planning rate (US$0
   assert.equal(w.usd, 0.138);
   assert.equal(ahWorstCase({ worstCaseSeconds: 600, extraUsd: 0.05 }).usd, 0.28);
   assert.equal(AH_CAMPAIGN.usdPerActiveMinute, 0.023);
-  // The spike: 260 minutes at 0.023 is 5.98, under the 6.00 hard cap, and the stop line is reached at 217 minutes.
-  assert.ok(260 * AH_CAMPAIGN.usdPerActiveMinute < AH_CAMPAIGN.hardStopUsd);
+  // 300 minutes at 0.023 is 6.90, under the 7.50 hard stop (owner ruling 2026-12-18).
+  assert.ok(300 * AH_CAMPAIGN.usdPerActiveMinute < AH_CAMPAIGN.hardStopUsd);
+});
+
+test("AH budget rulings 2026-12-18: US$6.50 stop-and-report, US$7.50 hard stop, 300 minutes, 32 protocol + 2 re-runs = 34", () => {
+  assert.equal(AH_CAMPAIGN.stopAndReportUsd, 6.5);
+  assert.equal(AH_CAMPAIGN.hardStopUsd, 7.5);
+  assert.equal(AH_CAMPAIGN.geminiMinutesCap, 300);
+  assert.equal(AH_CAMPAIGN.protocolCalls, 32);
+  assert.equal(AH_CAMPAIGN.rerunReserve, 2);
+  assert.equal(AH_CAMPAIGN.hardCalls, 34, "34 is the absolute maximum dispatches, failed stops included");
+  assert.equal(AH_CAMPAIGN.roundSubCap, 8);
+  assert.equal(AH_CAMPAIGN.usdPerActiveMinute, 0.023, "worst-case reservation rate is unchanged");
 });
 
 test("AH worst case refuses a scenario cap outside 6-10 minutes and a negative bounded extra", () => {
@@ -52,15 +65,118 @@ test("AH worst case refuses a scenario cap outside 6-10 minutes and a negative b
   assert.throws(() => ahWorstCase({ worstCaseSeconds: 360, extraUsd: -1 }), /non-negative/);
 });
 
-test("AH cap 32: 24 calls in rounds 1-3 and 8 in round 4 are allowed; the 33rd is refused by the hard cap", () => {
+test("AH protocol cap 32: 24 calls in rounds 1-3 and 8 in round 4 are allowed; the 33rd protocol call is refused", () => {
   const path = ahLedger();
   for (let round = 1; round <= 3; round++) for (let i = 0; i < 8; i++) runOne(path, { callId: `R${round}-${i}`, round });
   for (let i = 0; i < 8; i++) runOne(path, { callId: `R4-${i}`, round: 4 });
   const s = summarizeAhLedger(path);
   assert.equal(s.calls, 32);
-  assert.equal(s.calls_remaining, 0);
+  assert.equal(s.protocol_calls_remaining, 0);
+  assert.equal(s.reruns_remaining, 2);
   assert.throws(() => reserveAhCall(path, { callId: "extra", round: 4, worstCaseSeconds: 360 }), CallCapReached);
   assert.equal(readCounter(path).calls, 32, "a refused reservation records nothing");
+});
+
+test("AH re-run: allowed only for an infra or harness failure with no scenario work, and recorded", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  failAh(path, r, { reason: "infra", scenarioWorkStarted: false });
+  // The failed call halts the campaign until it is re-run.
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), /FAILED-STOP/);
+  const re = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId });
+  assert.deepEqual(re.rerun, { of: r.reservationId, index: 1 });
+  const h = readCounter(path).history;
+  assert.equal(h[0].rerun_by, re.reservationId, "the failed entry is marked as re-run");
+  assert.equal(h[1].rerun_of, r.reservationId);
+  assert.equal(h[1].rerun_index, 1);
+  finalizeAhReservation(path, re.reservationId, { status: DONE, minutes: 0 });
+  const s = summarizeAhLedger(path);
+  assert.equal(s.calls, 2, "the failed call and its re-run both count");
+  assert.equal(s.reruns_used, 1);
+  assert.equal(s.reruns_remaining, 1);
+  assert.equal(s.protocol_calls_remaining, 31);
+  assert.equal(s.halted, false);
+});
+
+test("AH re-run: harness failure is also re-runnable", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  failAh(path, r, { reason: "harness", scenarioWorkStarted: false });
+  assert.equal(reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId }).calls, 2);
+});
+
+test("AH re-run refused unless the failed call is infra/harness with scenario_work_started=false", () => {
+  const cases = [
+    { failure: { reason: "infra", scenarioWorkStarted: true }, why: "scenario work started" },
+    { failure: { reason: "receptionist", scenarioWorkStarted: false }, why: "receptionist reason" },
+    { failure: { reason: "infra" }, why: "scenario_work_started not recorded" },
+    { failure: null, why: "no failure reason at all" },
+  ];
+  for (const { failure, why } of cases) {
+    const path = ahLedger();
+    const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+    finalizeAhReservation(path, r.reservationId, { status: FAILED_STOP, rule: STOP_RULE_NAMES[0], minutes: 0, failure });
+    assert.throws(
+      () => reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId }),
+      /not an infra\/harness failure/,
+      why,
+    );
+    assert.equal(readCounter(path).calls, 1, `${why}: a refused re-run records nothing`);
+  }
+});
+
+test("AH re-run must repeat the same call id and name a recorded reservation", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  failAh(path, r, { reason: "infra", scenarioWorkStarted: false });
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId }), /same call id/);
+  assert.throws(() => reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: "nope" }), /no recorded reservation/);
+  assert.equal(readCounter(path).calls, 1);
+});
+
+test("AH re-run: a failed call is re-run at most once", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  failAh(path, r, { reason: "infra", scenarioWorkStarted: false });
+  const re = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId });
+  failAh(path, re, { reason: "infra", scenarioWorkStarted: false });
+  assert.throws(() => reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId }), /not an infra\/harness failure/);
+});
+
+test("AH re-run reserve: 2 re-runs are allowed; the 3rd is refused", () => {
+  const path = ahLedger();
+  let r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  for (let i = 1; i <= 2; i++) {
+    failAh(path, r, { reason: "infra", scenarioWorkStarted: false });
+    r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId });
+    assert.equal(r.rerun.index, i);
+  }
+  failAh(path, r, { reason: "infra", scenarioWorkStarted: false });
+  assert.throws(() => reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId }), CallCapReached);
+  const s = summarizeAhLedger(path);
+  assert.equal(s.calls, 3, "the refused 3rd re-run is not counted");
+  assert.equal(s.reruns_used, 2);
+  assert.equal(s.reruns_remaining, 0);
+});
+
+test("AH absolute cap 34: 32 protocol calls plus 2 re-runs (failed stops counted); a 35th dispatch is refused", () => {
+  const path = ahLedger();
+  for (let round = 1; round <= 3; round++) for (let i = 0; i < 8; i++) runOne(path, { callId: `R${round}-${i}`, round });
+  for (let i = 0; i < 7; i++) runOne(path, { callId: `R4-${i}`, round: 4 });
+  // The 32nd protocol call fails for infra before any scenario work, then is re-run twice.
+  let r = reserveAhCall(path, { callId: "R4-7", round: 4, worstCaseSeconds: 360 });
+  failAh(path, r, { reason: "infra", scenarioWorkStarted: false });
+  r = reserveAhCall(path, { callId: "R4-7", round: 4, worstCaseSeconds: 360, rerunOf: r.reservationId });
+  failAh(path, r, { reason: "harness", scenarioWorkStarted: false });
+  r = reserveAhCall(path, { callId: "R4-7", round: 4, worstCaseSeconds: 360, rerunOf: r.reservationId });
+  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 });
+  const s = summarizeAhLedger(path);
+  assert.equal(s.calls, 34);
+  assert.equal(s.calls_remaining, 0);
+  assert.equal(s.protocol_calls_remaining, 0);
+  assert.equal(s.reruns_remaining, 0);
+  assert.throws(() => reserveAhCall(path, { callId: "extra", round: 4, worstCaseSeconds: 360 }), CallCapReached);
+  assert.equal(readCounter(path).calls, 34, "a refused 35th dispatch records nothing");
 });
 
 test("AH per-round sub-cap: round 1 refuses a 9th call, round 4 may take it", () => {
@@ -79,22 +195,29 @@ test("AH round must be 1-4; a missing or fractional round is refused", () => {
   assert.throws(() => reserveAhCall(path, { callId: "x", round: undefined, worstCaseSeconds: 360 }), /round must be 1\.\.4/);
 });
 
-test("AH worst-case refusal: a call that cannot fit under the US$5 stop line is refused, not skipped", () => {
-  // 4.86 + 0.138 (6 min) = 4.998 fits; 4.86 + 0.161 (7 min) = 5.021 does not.
-  const path = ahLedger({ calls: 1, est_cost_usd: 4.86, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 4.86 }] });
+test("AH worst-case refusal: a call that cannot fit under the US$6.50 stop line is refused, not skipped", () => {
+  // 6.362 + 0.138 (6 min) = 6.500 fits; 6.362 + 0.161 (7 min) = 6.523 does not.
+  const path = ahLedger({ calls: 1, est_cost_usd: 6.362, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 6.362 }] });
   reserveAhCall(path, { callId: "fits", round: 2, worstCaseSeconds: 360 });
   finalizeAhReservation(path, readCounter(path).history[1].reservation_id, { status: DONE, minutes: 0 });
   assert.throws(() => reserveAhCall(path, { callId: "too-long", round: 2, worstCaseSeconds: 420 }), CampaignStopAndReport);
   assert.equal(readCounter(path).calls, 2, "the refused call is not counted");
 });
 
-test("AH hard stop: a reservation that would pass US$6 is refused as a hard stop", () => {
-  const path = ahLedger({ calls: 1, est_cost_usd: 5.95, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 5.95 }] });
-  assert.throws(() => reserveAhCall(path, { callId: "x", round: 2, worstCaseSeconds: 360 }), CampaignHardStop);
+test("AH hard stop: a reservation that would pass US$7.50 is refused as a hard stop; exactly 7.50 is only stop-and-report", () => {
+  // 7.40 + 0.138 = 7.538 passes the hard stop.
+  const over = ahLedger({ calls: 1, est_cost_usd: 7.4, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 7.4 }] });
+  assert.throws(() => reserveAhCall(over, { callId: "x", round: 2, worstCaseSeconds: 360 }), CampaignHardStop);
+  // 7.362 + 0.138 = 7.500 does not pass the hard stop, but it is past the US$6.50 stop line.
+  const exact = ahLedger({ calls: 1, est_cost_usd: 7.362, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 7.362 }] });
+  assert.throws(() => reserveAhCall(exact, { callId: "x", round: 2, worstCaseSeconds: 360 }), CampaignStopAndReport);
+  assert.throws(() => reserveAhCall(exact, { callId: "x", round: 2, worstCaseSeconds: 360 }), (e) => !(e instanceof CampaignHardStop));
 });
 
-test("AH minutes cap: a reservation that would pass 260 Gemini-active minutes is refused", () => {
-  const path = ahLedger({ minutes_used: 255 });
+test("AH minutes cap: 300 Gemini-active minutes fit; a reservation that would pass 300 is refused", () => {
+  const fits = ahLedger({ minutes_used: 294 });
+  assert.equal(reserveAhCall(fits, { callId: "x", round: 1, worstCaseSeconds: 360 }).calls, 1, "294 + 6 = 300 fits");
+  const path = ahLedger({ minutes_used: 295 });
   assert.throws(() => reserveAhCall(path, { callId: "x", round: 1, worstCaseSeconds: 360 }), CampaignStopAndReport);
   assert.equal(readCounter(path).calls, 0);
 });
@@ -169,8 +292,9 @@ test("AH settle with no measurement charges the reserved worst case (never an un
 test("AH ledger refuses a malformed shape, a wrong cap, and a missing campaign name", () => {
   assert.throws(() => assertAhLedgerShape({ campaign: AH_CAMPAIGN.id, cap: 8, calls: 0, history: [], minutes_used: 0, est_cost_usd: 0 }), /cap is 8/);
   assert.throws(() => assertAhLedgerShape({ cap: 32, calls: 0, history: [], minutes_used: 0, est_cost_usd: 0 }), /not a acc-ah-protocol ledger/);
-  assert.throws(() => assertAhLedgerShape({ campaign: AH_CAMPAIGN.id, cap: 32, calls: 1, history: [], minutes_used: 0, est_cost_usd: 0 }), /inconsistent/);
-  assert.throws(() => assertAhLedgerShape({ campaign: AH_CAMPAIGN.id, cap: 32, calls: 0, history: [], minutes_used: -1, est_cost_usd: 0 }), /minutes_used/);
+  assert.throws(() => assertAhLedgerShape({ campaign: AH_CAMPAIGN.id, cap: AH_CAMPAIGN.hardCalls, calls: 1, history: [], minutes_used: 0, est_cost_usd: 0 }), /inconsistent/);
+  assert.throws(() => assertAhLedgerShape({ campaign: AH_CAMPAIGN.id, cap: AH_CAMPAIGN.hardCalls, calls: 0, history: [], minutes_used: -1, est_cost_usd: 0 }), /minutes_used/);
+  assert.throws(() => assertAhLedgerShape({ campaign: AH_CAMPAIGN.id, cap: 32, calls: 0, history: [], minutes_used: 0, est_cost_usd: 0 }), /expected 34/, "the old 32 cap is refused");
 });
 
 test("AH ledger does not need call1: a fresh AH ledger reserves its first call", () => {
