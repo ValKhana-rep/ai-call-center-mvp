@@ -2,7 +2,7 @@
 // the archived acc-voice-phase1 ledger, per-scenario call caps, and the call-relative T+ clock. No network, no browser.
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, unlinkSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, unlinkSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,7 +14,8 @@ import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "../lib/campaigns.mjs";
 import { armHardClose, hardCloseBrowser, createBrowserShutdown, startTeardownNow, SHUTDOWN_GRACE } from "../lib/teardown.mjs";
 import { gateBeforeMint, dispatchGuarded } from "../lib/gate.mjs";
 import { EventEmitter } from "node:events";
-import { STOP_RULE_NAMES, createLogTail } from "../lib/stoprules.mjs";
+import { STOP_RULE_NAMES, createLogTail, createCallLogWatcher, waitForCallLog } from "../lib/stoprules.mjs";
+import { makeRedactor } from "../lib/redact.mjs";
 import { loadScenario, maxCallSecondsRange } from "../lib/scenario.mjs";
 import { formatT, createCallClock, T_FORMAT } from "../lib/callclock.mjs";
 
@@ -852,4 +853,75 @@ test("file monitor: replacing the watched file during the URL-fill await stops t
   }), /monitor lost/);
   assert.deepEqual(calls, ["mint", "fillUrl"], "no token fill and no Connect click after the replacement");
   assert.equal(teardowns, 1, "the teardown starts at once");
+});
+
+// Round 7, item 1: no manual poll. The file is replaced during the URL fill; the gate itself must catch it before Connect.
+test("file monitor: a replacement during fillUrl stops Connect with NO manual poll (the gate checks the file itself)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acc-tail-r7-"));
+  const logPath = join(dir, "worker.log");
+  writeFileSync(logPath, "line one already in the log\n");
+  let teardowns = 0;
+  const shutdown = { run: () => { teardowns++; return Promise.resolve({ closed: true, killed: false }); } };
+  const tail = createLogTail(logPath, { feed: () => null, flush: () => null, stopped: null }, {
+    intervalMs: 1e9, // production timer disabled: nothing polls during the test
+    onError: () => startTeardownNow(shutdown, () => new Promise(() => {})),
+  });
+  const calls = [];
+  await assert.rejects(dispatchGuarded({
+    monitor: tail,
+    mint: async () => { calls.push("mint"); return "test-token"; },
+    fillUrl: async () => {
+      calls.push("fillUrl");
+      unlinkSync(logPath);
+      writeFileSync(logPath, "y".repeat(100) + "\n"); // replaced; nothing reads it
+    },
+    fillToken: async () => { calls.push("fillToken"); },
+    click: async () => { calls.push("click"); },
+  }), /monitor lost/);
+  assert.deepEqual(calls, ["mint", "fillUrl"], "Connect never runs after a replacement during the URL fill");
+  assert.equal(teardowns, 1, "the teardown starts at once");
+});
+
+// Round 7, item 2: a latched failure is never cleared. The file is renamed away, the tail's own timer latches, the file comes
+// back, and the drain must still report incomplete coverage: the settlement is never DONE.
+test("drain after a latched failure is never complete, even when the file is readable again; the settlement is not DONE", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acc-tail-r7b-"));
+  const logPath = join(dir, "worker.log");
+  writeFileSync(logPath, "first line\n");
+  const tail = createLogTail(logPath, { feed: () => null, flush: () => null, stopped: null }, { intervalMs: 20, onError: () => {} });
+  renameSync(logPath, logPath + ".away");
+  await new Promise((r) => setTimeout(r, 150)); // the tail's own timer reads the missing file and latches
+  assert.ok(tail.failure(), "the read failure is latched");
+  renameSync(logPath + ".away", logPath); // readable again, same identity and content
+  const drained = tail.drain();
+  assert.equal(drained.complete, false, "a latched failure keeps coverage not established");
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(path, r.reservationId, { logComplete: drained.complete, minutes: 1 });
+  assert.notEqual(readCounter(path).history[0].status, "DONE", "the settlement is never DONE");
+});
+
+// Round 7, item 3: the call-log wait checks the latch BEFORE it accepts a commit. The replacement file carries a committed line.
+test("call-log wait: a committed line from a replacement file is not accepted", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acc-tail-r7c-"));
+  const logPath = join(dir, "worker.log");
+  writeFileSync(logPath, "old startup line, nothing to see here\n");
+  const callLog = createCallLogWatcher();
+  const tail = createLogTail(logPath, callLog, { intervalMs: 1e9, onError: () => {} });
+  unlinkSync(logPath);
+  writeFileSync(logPath, JSON.stringify({ ai_method: "calls.log_call", status: "committed" }) + " " + "z".repeat(60) + "\n");
+  const accepted = await waitForCallLog(tail, callLog, { timeoutMs: 200, pollMs: 5 });
+  assert.equal(accepted, false, "a commit seen in the same poll that latched the loss is rejected");
+  assert.ok(tail.failure(), "the loss is latched");
+});
+
+// Round 7, item 4: any absolute POSIX path span, and URL spans excluded from path and registered-prefix matching.
+test("POSIX span: an unregistered absolute path under any root is masked to the closing quote", () => {
+  assert.equal(makeRedactor([]).redact('open "/workspace/run/Private Report.json" failed'), 'open "[PATH]" failed');
+});
+
+test("URL spans are never masked: a registered prefix inside a URL stays", () => {
+  const r = makeRedactor([], { hidePaths: ["/tmp/run"] });
+  assert.equal(r.redact("https://example.test/tmp/run"), "https://example.test/tmp/run");
+  assert.equal(makeRedactor([]).redact("https://tmp/run"), "https://tmp/run");
 });

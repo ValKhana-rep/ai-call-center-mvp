@@ -2145,3 +2145,13 @@ test("URLs are not masked as POSIX paths", () => {
   assert.equal(r.redact("fetch https://example.test/x now"), "fetch https://example.test/x now");
   assert.equal(r.redact('open "https://example.test/x/y" ok'), 'open "https://example.test/x/y" ok');
 });
+
+// file:// carries a local path: everything after file:// is masked. Only network schemes (http, https, ws, wss) stay.
+test("file:// URLs are masked as local paths, Windows and POSIX alike", () => {
+  const r = makeRedactor([]);
+  const out = r.redact('file:///C:/Users/op/x.json and file:///home/op/x.json');
+  assert.equal(out, "file://[PATH] and file://[PATH]");
+  assert.equal(/Users|home|op\//.test(out), false, "no local path segment survives");
+  assert.equal(r.redact('open "file:///C:/Users/op/x.json" failed'), 'open "file://[PATH]" failed');
+  assert.equal(r.redact("fetch https://example.test/x and wss://example.test/y"), "fetch https://example.test/x and wss://example.test/y", "network URLs stay");
+});

@@ -274,15 +274,18 @@ export async function waitForCallLog(
   } = {},
 ) {
   if (!logTail || !callLogWatcher) return false;
+  // The monitor is checked after EVERY poll, before a commit is accepted: a commit read from a replacement file (the same
+  // poll that latched the loss) is never accepted.
+  const lost = () => Boolean(logTail.failure && logTail.failure()) || shouldStop();
   logTail.poll();
+  if (lost()) return false;
   if (callLogWatcher.committed) return true;
-  if (shouldStop()) return false;
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
     await sleepFn(pollMs);
     logTail.poll();
+    if (lost()) return false;
     if (callLogWatcher.committed) return true;
-    if (shouldStop()) return false;
   }
   return false;
 }
@@ -375,6 +378,17 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
     skipPartial = false;
   };
 
+  // Continuity against what was consumed: identity (dev, ino, birthtime), size not below the offset, and the SHA-256 of the
+  // consumed range (plus the anchor) unchanged. Returns the reason for a loss, or null. mtime is not used: appends change it.
+  const continuityProblem = (fd, st) => {
+    if (identityOf(st) !== identity) return "worker log file was replaced";
+    if (st.size < offset) return "worker log file was truncated";
+    if (offset > anchor && hashRange(fd, anchor, offset, createHash("sha256")).digest("hex") !== digest.copy().digest("hex")) {
+      return "worker log file was rewritten";
+    }
+    return null;
+  };
+
   // Reads from the saved offset up to the size of the file the handle names. Throws when the file cannot be
   // opened or read; the caller decides what that means (poll retries, drain reports coverage as not established).
   const readTo = () => {
@@ -382,13 +396,10 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
     try {
       const st = fstatSync(fd);
       const id = identityOf(st);
-      if (id !== identity || st.size < offset) {
-        continuous = false; // replaced, or truncated below what was read: the old unread bytes are gone
-        latch("worker log file was replaced or truncated");
-        restart(id);
-      } else if (offset > anchor && hashRange(fd, anchor, offset, createHash("sha256")).digest("hex") !== digest.copy().digest("hex")) {
-        continuous = false; // same file, but bytes already consumed were rewritten (truncated and regrown)
-        latch("worker log file was rewritten");
+      const problem = continuityProblem(fd, st);
+      if (problem) {
+        continuous = false; // lost: the old unread bytes are gone, or the consumed bytes were rewritten
+        latch(problem);
         restart(id);
       }
       while (offset < st.size) {
@@ -423,6 +434,22 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
     },
     // The sticky monitor failure, or null while the monitor is healthy.
     failure: () => latched,
+    // On demand (the dispatch gates call this before every step): re-stat the file now and latch any loss. Reads nothing and
+    // feeds nothing. A file that cannot be opened is a lost monitor too.
+    async check() {
+      let fd = null;
+      try {
+        fd = openSync(path, "r");
+        const problem = continuityProblem(fd, fstatSync(fd));
+        if (problem) { continuous = false; latch(problem); }
+      } catch {
+        readFailures++;
+        latch("worker log cannot be read");
+      } finally {
+        if (fd !== null) closeSync(fd);
+      }
+      return latched;
+    },
     // Shutdown: stop polling, read every byte up to EOF, then decide the unfinished last line.
     // Returns { complete, stopped, readFailures }. complete is false when the file could not be read to its
     // end (removed, unreadable, or never reached) or its continuity was lost (replaced, truncated, rewritten):
@@ -433,7 +460,8 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
       try { readTo(); } catch { complete = false; }
       try { watcher.feed(decoder.end()); } catch { complete = false; }
       watcher.flush();
-      return { complete: complete && continuous, stopped: watcher.stopped, readFailures };
+      // Any latched failure during the run keeps coverage not established, whatever the file looks like at the drain.
+      return { complete: complete && continuous && latched === null, stopped: watcher.stopped, readFailures };
     },
   };
 }

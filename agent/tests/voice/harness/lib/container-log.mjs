@@ -151,6 +151,8 @@ export function createContainerLogReader({
     tick: (timeoutMs) => poll(timeoutMs),
     // The latched monitor failure (an Error), or null while the monitor has not failed.
     failure: () => latched,
+    // The same check() as the file tail: the docker reader's state is already current (its polls are the checks).
+    check: async () => latched,
     stats: () => ({ ...stats, failed }),
   };
 }
