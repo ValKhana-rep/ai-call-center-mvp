@@ -61,7 +61,7 @@ def test_goal_truncated_to_300_with_ellipsis() -> None:
 
 def test_turn_truncated_to_400_with_ellipsis() -> None:
     block, _kept = build_call_block(None, None, [Turn("guest", "t" * 500)], None)
-    turn_line = [line for line in block_lines(block) if line.startswith("Guest: ")][0]
+    turn_line = next(line for line in block_lines(block) if line.startswith("Guest: "))
     text = turn_line[len("Guest: ") :]
     assert len(text) == 400
     assert text.endswith("\u2026")
