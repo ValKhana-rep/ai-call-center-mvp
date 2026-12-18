@@ -214,6 +214,12 @@ def test_expiry_and_ttl_cap() -> None:
     assert refused_reason(too_long) == "ttl_too_long"
 
 
+def test_header_typ_is_pinned() -> None:
+    """A token signed with the same key but without the hold typ header is refused as malformed."""
+    plain = jwt.encode(payload(), KEY_TEXT, algorithm="HS256", headers={"typ": "JWT"})
+    assert refused_reason(plain) == "malformed"
+
+
 def test_wrong_key_and_wrong_audience() -> None:
     assert refused_reason(mint(payload(), key="z" * 32)) == "bad_signature"
     assert refused_reason(mint(payload(aud="someone-else"))) == "wrong_audience"

@@ -20,7 +20,7 @@ import frappe
 import jwt
 from frappe.utils import cint
 
-from ai_call_center import boundary, hold_capability, hold_capability_contract as contract
+from ai_call_center import boundary, handoff, hold_capability, hold_capability_contract as contract
 from ai_call_center.boundary import AI_AUTOMATION
 from ai_call_center.tests.support import bind_csrf_token, http, unique
 from ai_call_center.tests.test_handoff01_server import HandoffTestCase, without_correlation
@@ -192,9 +192,19 @@ class TestHoldCapability(HandoffTestCase):
 		read = http("GET", PATH, headers={**cookie, **self.residue.correlation("csrf-get")})
 		self.assertEqual(read.status, 405, read.body)
 
+	def test_ticket_without_write_permission_is_not_found(self) -> None:
+		"""I3 (write permission): a staff user without native write permission on the ticket gets the same 404
+		as a missing ticket. The native hook is replaced here; the refusal path is what is under test."""
+		self.enable_hold()
+		self.key_conf()
+		_session, ticket, _grant = self.transferred()
+		with patch.object(handoff, "ticket_permitted", return_value=False):
+			response = self.issue(ticket, label="no-write")
+		self.assertError(response, 404, "not_found")
+		self.assertNotIn("capability", response.message.get("data", {}))
+
 	def test_indistinguishable_not_found(self) -> None:
-		"""I3, I4, I5: no write permission, no transferred handoff, another user's grant and an ended session
-		all give one identical 404 body."""
+		"""I3 (not transferred), I4 (another user's grant) and I5 (ended session) give one identical 404 body."""
 		self.enable_hold()
 		self.key_conf()
 		messages = []

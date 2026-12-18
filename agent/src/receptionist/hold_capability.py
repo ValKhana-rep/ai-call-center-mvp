@@ -196,6 +196,9 @@ def _decode(token: str, key: bytes) -> dict[str, Any]:
         raise _refuse("malformed") from None
     if not isinstance(payload, dict):
         raise _refuse("malformed")
+    # The signature is verified above, so the header is trusted here; only the pinned typ is checked.
+    if jwt.get_unverified_header(token).get("typ") != TYP:
+        raise _refuse("malformed")
     return payload
 
 
