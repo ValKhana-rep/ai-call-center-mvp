@@ -2,10 +2,12 @@
 const JWT = /[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
 const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 
-// Network URL spans (http, https, ws, wss, up to whitespace or a quote) are found FIRST and replaced by placeholders. They
-// are excluded from path matching and from registered-prefix replacement, so a path-looking part of a network URL is never
-// masked. Secrets are masked before this step, so a secret inside a URL is still masked. Placeholders are restored at the end.
-const URL_SPAN = /\b(?:https?|wss?):\/\/[^\s"']*/gi;
+// Network URL spans (http, https, ws, wss, up to whitespace or a quote) are replaced by placeholders before the UNQUOTED path
+// rule runs. They are excluded from that rule and from registered-prefix replacement, so a path-looking part of a network
+// URL in free text is never masked. A scheme glued to a preceding "/" or "\" is part of a path (/home/synthetic/http://x),
+// never a URL. Secrets are masked before this step, so a secret inside a URL is still masked. Placeholders are restored at
+// the end.
+const URL_SPAN = /(?<![\/\\])\b(?:https?|wss?):\/\/[^\s"']*/gi;
 // A file:// URL carries a local path, so it is a path, not a URL: everything after file:// is masked (to the closing quote or
 // the end of the line). The scheme stays visible: file://[PATH].
 // The span end follows the SURROUNDING quote. Only a double-quoted span ends at the next double quote (a URL never contains a
@@ -18,19 +20,29 @@ const PLACEHOLDER = /\u0000(\d+)\u0000/g;
 
 // Absolute paths never reach evidence: the operator's ledger, run root, env file, worker log, install folders and the
 // Chromium executable are hidden by exact value (hidePaths), and path shapes left in text are masked as well.
-//   - a string VALUE that is wholly a drive path is masked whole;
-//   - a quoted path (Windows or POSIX) is masked from its start to the closing quote (the quotes stay);
-//   - an unquoted path is masked to the end of the line, commas and other path punctuation included (over-masking is accepted);
-//   - a POSIX path is an absolute "/" followed by a non-space character, after a quote, whitespace, '=', '(' or the start of
-//     the line, under any root. The free-text spans stop at a URL placeholder, so a URL after a path is kept.
+// An absolute path START is one of (file:// is handled by the FILE_URL rules above):
+//   - POSIX: "/" followed by a non-space character, after whitespace, a quote, '=', '(' or the start of the text, under any
+//     root (so the "//" of "https://" and the "/" of "a/b" are not path starts);
+//   - Windows drive: a letter, ":" and "\" or "/", not preceded by a letter;
+//   - UNC: "\\" followed by a server-name character, after whitespace, a quote, '=', '(' or the start of the text.
+// Masking, in this order:
+//   1. a string VALUE that is wholly a drive or UNC path is masked whole;
+//   2. SINGLE QUOTES: a path start anywhere after a single quote on the same line is masked to the END OF THE LINE. A file
+//      name may itself hold an apostrophe (O'Connor), so no single quote can be trusted to close the span. This runs before
+//      URL extraction, so nothing after the path start survives (over-masking is accepted);
+//   3. DOUBLE QUOTES: a path start right after a double quote ends at the next double quote ONLY when that double quote is
+//      the last one on the line (so the span itself holds no double quote). Any other double-quoted path start is masked to
+//      the end of the line. Also before URL extraction;
+//   4. an unquoted path is masked to the end of the line, commas and other path punctuation included (over-masking is
+//      accepted). This free-text span stops at a URL placeholder, so a network URL after an unquoted path is kept.
 // Complete spans are matched first; the registered prefixes are applied afterwards, so they cannot split a longer path.
-const WHOLE_WIN = /^[A-Za-z]:[\\/][^\r\n]*$/;
-const ABS_WIN_DQ = /(?<=")[A-Za-z]:[\\/][^"\r\n\u0000]*(?=")/g;
-const ABS_WIN_SQ = /(?<=')[A-Za-z]:[\\/][^'\r\n\u0000]*(?=')/g;
-const ABS_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/][^\r\n\u0000]*/g;
-const ABS_POSIX_DQ = /(?<=")\/(?=\S)[^"\r\n\u0000]*(?=")/g;
-const ABS_POSIX_SQ = /(?<=')\/(?=\S)[^'\r\n\u0000]*(?=')/g;
-const ABS_POSIX_FREE = /(?<![^\s"'=(])\/(?=\S)[^\r\n\u0000]*/g;
+const PATH_START_SRC = String.raw`(?:(?<![^\s"'=(])\/(?=\S)|(?<![A-Za-z])[A-Za-z]:[\\\/]|(?<![^\s"'=(])\\\\(?=[^\\\s]))`;
+const PATH_START = new RegExp(PATH_START_SRC);
+const WHOLE_WIN = /^(?:[A-Za-z]:[\\/]|\\\\(?=[^\\\s]))[^\r\n]*$/;
+const LINE = /[^\r\n]+/g;
+const DQ_CLOSED = new RegExp(String.raw`(?<=")${PATH_START_SRC}[^"\r\n]*(?="[^"\r\n]*(?:[\r\n]|$))`, "g");
+const DQ_TO_EOL = new RegExp(String.raw`(?<=")${PATH_START_SRC}[^\r\n]*`, "g");
+const FREE = new RegExp(String.raw`${PATH_START_SRC}[^\r\n\u0000]*`, "g");
 
 export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
   const secrets = [...new Set(secretValues.filter((s) => typeof s === "string" && s.length >= 6))]
@@ -52,14 +64,22 @@ export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
     if (WHOLE_WIN.test(out)) { replacements += 1; return "[PATH]"; }
     out = out.replace(FILE_URL_DQ, () => { replacements += 1; return "file://[PATH]"; });
     out = out.replace(FILE_URL_FREE, () => { replacements += 1; return "file://[PATH]"; });
+    const mask = () => { replacements += 1; return "[PATH]"; };
+    // 2. Per line: the first path start after the line's first single quote masks the rest of the line. Searching from
+    // the quote (not a lookbehind over the whole line) keeps this linear in the line length.
+    out = out.replace(LINE, (line) => {
+      const q = line.indexOf("'");
+      if (q < 0) return line;
+      const m = PATH_START.exec(line.slice(q));
+      return m ? line.slice(0, q + m.index) + mask() : line;
+    });
+    // 3. Double-quoted: closed by the last double quote on the line, otherwise to the end of the line.
+    out = out.replace(DQ_CLOSED, mask);
+    out = out.replace(DQ_TO_EOL, mask);
+    // 4. Unquoted, with network URLs set aside.
     const urls = [];
     out = out.replace(URL_SPAN, (m) => { urls.push(m); return `\u0000${urls.length - 1}\u0000`; });
-    out = out.replace(ABS_WIN_DQ, () => { replacements += 1; return "[PATH]"; });
-    out = out.replace(ABS_WIN_SQ, () => { replacements += 1; return "[PATH]"; });
-    out = out.replace(ABS_WIN, () => { replacements += 1; return "[PATH]"; });
-    out = out.replace(ABS_POSIX_DQ, () => { replacements += 1; return "[PATH]"; });
-    out = out.replace(ABS_POSIX_SQ, () => { replacements += 1; return "[PATH]"; });
-    out = out.replace(ABS_POSIX_FREE, () => { replacements += 1; return "[PATH]"; });
+    out = out.replace(FREE, mask);
     for (const p of paths) out = replaceAll(out, p, "[PATH]");
     out = out.replace(PLACEHOLDER, (_, i) => urls[Number(i)]);
     out = out.replace(JWT, () => { replacements += 1; return "[JWT-REDACTED]"; });

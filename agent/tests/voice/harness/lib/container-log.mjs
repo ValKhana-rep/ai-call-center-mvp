@@ -1,7 +1,14 @@
 // Optional worker container-log reader. When ACC_WORKER_CONTAINER names a container, the harness runs
 // `docker logs --since <ts> <container>` on a timer and on demand (check(), the dispatch gates). Its output is parsed IN
-// MEMORY: stdout and stderr each have their own line buffer, and complete lines reach the stop-rule matcher as they arrive.
-// Call-log commit evidence is kept in a per-poll buffer and reaches the call-log watcher only when that poll's child exits 0.
+// MEMORY as discrete RECORDS (the record model):
+//   - a record is one line of one stream (stdout or stderr). When the child closes, each stream's unterminated tail is that
+//     stream's own final record. Records never merge across streams or across polls: every poll starts with fresh,
+//     per-stream splitters, and nothing is carried into the next poll.
+//   - the stop-rule matcher and the commit-evidence matcher each look at ONE whole record at a time and keep no state from
+//     one record to the next (lib/stoprules.mjs record()/matches()).
+//   - a stop record acts at once. Commit evidence is held for the poll and accepted only when that poll's child exits 0.
+//   - a poll resolves only after every record of that poll, tails included, has been matched (the close handler matches
+//     the tails before it resolves), so a dispatch gate that awaits check() sees every stop the read returned.
 // Raw worker output is never written to disk: the evidence bundle holds only the sanitized events the run writes (finding 5).
 // No shell is used; the container name and the since value are validated before any process is started.
 import { spawn } from "node:child_process";
@@ -16,34 +23,35 @@ export function containerLogArgs({ container, since }) {
   return ["logs", "--since", since, container];
 }
 
-// One stream's chunks become complete lines: its own UTF-8 decoder and its own partial-line buffer. stdout and stderr never
-// share a partial line, so output from one stream cannot split a record in the other.
-function lineSplitter() {
+// One stream of one poll becomes records: its own UTF-8 decoder (a multi-byte character split across chunks survives) and its
+// own partial-line buffer. A record is a line without its line ending ("\n" or "\r\n").
+export function recordSplitter() {
   const decoder = new StringDecoder("utf8");
   let pending = "";
+  const strip = (line) => (line.endsWith("\r") ? line.slice(0, -1) : line);
   return {
-    // The complete lines now available (each ends in a newline). The unfinished tail waits for its newline.
+    // The complete records now available. The unfinished tail waits for its newline or for end().
     write(chunk) {
-      const text = pending + decoder.write(chunk);
-      const cut = text.lastIndexOf("\n");
-      if (cut < 0) { pending = text; return ""; }
-      pending = text.slice(cut + 1);
-      return text.slice(0, cut + 1);
+      const lines = (pending + decoder.write(chunk)).split("\n");
+      pending = lines.pop();
+      return lines.map(strip);
     },
-    // The unfinished last line of the stream, when the stream ends.
+    // The stream ended: its unterminated tail (with any incomplete UTF-8 sequence decoded as U+FFFD) is its final record.
+    // Returns [] when the stream ended on a newline.
     end() {
       const rest = pending + decoder.end();
       pending = "";
-      return rest;
+      return rest ? [strip(rest)] : [];
     },
   };
 }
 
-// Starts the reader. `watcher` is any object with feed(text) and flush() (lib/stoprules.mjs). `spawnFn` is injectable.
+// Starts the reader. `watcher` is the stop matcher: record(line) matches ONE whole record (lib/stoprules.mjs createStopWatcher).
+// `commitWatcher` (optional) is the call-log matcher: matches(line) tests one whole record, record(line) accepts it
+// (createCallLogWatcher). `spawnFn` is injectable.
 // Each poll runs one docker logs call with --since set to the last SUCCESSFUL poll's start (the first poll uses the run
-// start), so output written between polls is not skipped. Stop-rule lines reach the watcher as complete lines as they arrive.
-// Commit evidence (commitWatcher) is buffered per poll and released only when that poll's child exits 0. check() is an on-demand
-// bounded read for the dispatch gates. Output is never stored.
+// start), so output written between polls is not skipped. check() is an on-demand bounded read for the dispatch gates.
+// Output is never stored beyond the poll that read it.
 // Every poll is bounded from spawn by pollTimeoutMs. A poll that times out, exits non-zero or fails to spawn is a failed
 // read: it is counted, coverage is lost for the run, and onError is signalled AT ONCE (the caller ends the call). A timed
 // out child is killed, and no further poll starts until that child has exited.
@@ -58,12 +66,15 @@ export function createContainerLogReader({
   spawnFn = spawn,
   dockerBin = "docker",
   onError = () => {},
-  commitWatcher = null, // call-log commit evidence: buffered per poll, released only when that poll's child exits 0
+  commitWatcher = null, // call-log commit evidence: held per poll, accepted only when that poll's child exits 0
 }) {
   // Validate the name and the start value before any process exists (fail closed at creation).
   containerLogArgs({ container, since: startIso });
-  if (!watcher || typeof watcher.feed !== "function" || typeof watcher.flush !== "function") {
-    throw new Error("container log reader needs a line watcher with feed() and flush()");
+  if (!watcher || typeof watcher.record !== "function") {
+    throw new Error("container log reader needs a line watcher with record()");
+  }
+  if (commitWatcher && (typeof commitWatcher.matches !== "function" || typeof commitWatcher.record !== "function")) {
+    throw new Error("container log reader needs a commit watcher with matches() and record()");
   }
   let since = startIso;
   let timer = null;
@@ -88,26 +99,31 @@ export function createContainerLogReader({
     try { args = containerLogArgs({ container, since }); } catch (err) { running = false; fail(err); return Promise.resolve(false); }
     const slot = { child: null, abandoned: false };
     current = slot;
-    // Commit evidence of THIS poll. It reaches commitWatcher only if the child exits 0 (see close below).
-    let commitBuf = "";
+    // Commit records of THIS poll (whole records that matched on their own). They reach commitWatcher only if the child
+    // exits 0 (see close below); otherwise they are dropped with the poll.
+    const commitRecords = [];
+    // One whole record: the stop matcher first (a stop latches at once, before anything else runs), then the commit matcher.
+    // Neither keeps state between records. After the final read (stopped) late records are dropped.
+    const matchRecord = (rec) => {
+      if (stopped || !rec) return;
+      watcher.record(rec);
+      if (commitWatcher && commitWatcher.matches(rec)) commitRecords.push(rec);
+    };
     inFlight = new Promise((resolve) => {
       let settled = false;
       const child = spawnFn(dockerBin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
       slot.child = child;
-      // One splitter per stream. A late chunk after stop is dropped.
-      const outLines = lineSplitter();
-      const errLines = lineSplitter();
-      // Stop-rule lines act at once. The same complete lines are buffered as commit evidence for this poll only.
-      const onChunk = (lines) => (chunk) => {
+      // One splitter per stream, created for this poll only: stdout and stderr never share a partial record, and no partial
+      // record survives into the next poll.
+      const outRecords = recordSplitter();
+      const errRecords = recordSplitter();
+      const onChunk = (splitter) => (chunk) => {
         if (stopped) return;
         stats.bytes += chunk.length;
-        const complete = lines.write(chunk);
-        if (!complete) return;
-        watcher.feed(complete);
-        if (commitWatcher) commitBuf += complete;
+        for (const rec of splitter.write(chunk)) matchRecord(rec);
       };
-      child.stdout.on("data", onChunk(outLines));
-      child.stderr.on("data", onChunk(errLines));
+      child.stdout?.on("data", onChunk(outRecords));
+      child.stderr?.on("data", onChunk(errRecords));
       const pollTimer = setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -129,22 +145,18 @@ export function createContainerLogReader({
       child.on("close", (code, signal) => {
         clearTimeout(pollTimer);
         running = false;
-        // The unfinished last line of each stream is matched now: stop lines act at once. Its commit part follows the exit code.
-        if (!stopped) {
-          for (const tail of [outLines.end(), errLines.end()]) {
-            if (!tail) continue;
-            watcher.feed(tail);
-            if (commitWatcher) commitBuf += tail;
-          }
-        }
+        // Each stream's unterminated tail is its own final record, matched NOW, before the poll resolves: a stop in a tail
+        // latches before any gate awaiting this read continues. Tails are matched even when the poll already settled (a
+        // timed-out or abandoned child), so a stop is never lost; their commit part is dropped with that poll.
+        for (const rec of [...outRecords.end(), ...errRecords.end()]) matchRecord(rec);
         if (settled) return;
         // A child the harness abandoned at a read's own deadline (see settledRead) exits by our kill: not a failure.
         if (slot.abandoned && code === null) { settled = true; resolve(false); return; }
         settled = true;
         if (code === 0) {
           since = pollStart;
-          // The poll completed: its buffered commit evidence is now eligible.
-          if (commitWatcher && commitBuf) commitWatcher.feed(commitBuf);
+          // The poll completed: its commit records, each a whole record that matched on its own, are now accepted.
+          if (commitWatcher) for (const rec of commitRecords) commitWatcher.record(rec);
           resolve(true);
           return;
         }
@@ -181,14 +193,13 @@ export function createContainerLogReader({
       return initialOk;
     },
     // Shutdown: stop the timer, settle any in-flight poll, then one bounded final read so output written since the last
-    // poll is read, then flush the watcher's unfinished last line. complete is true only when the run had at least one
-    // poll, the initial read succeeded, no poll failed, and the final read succeeded.
+    // poll is read (its tails are matched as records when its child closes; nothing is pending afterwards). complete is
+    // true only when the run had at least one poll, the initial read succeeded, no poll failed, and the final read succeeded.
     async finalRead({ timeoutMs = 10000 } = {}) {
       if (timer) clearInterval(timer);
       timer = null;
       const finalOk = await settledRead(timeoutMs);
       stopped = true;
-      watcher.flush();
       // A stop observed during the run (a stop rule read from the worker output) is never complete coverage.
       const complete = stats.polls > 0 && initialOk && !failed && finalOk && !watcher.stopped;
       return { complete, stopped: watcher.stopped ?? null, readFailures: stats.failed_polls };

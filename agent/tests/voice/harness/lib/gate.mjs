@@ -4,8 +4,9 @@
 //
 // One monitor interface for both modes (the docker reader, lib/container-log.mjs, and the file tail, lib/stoprules.mjs):
 //   check()   async. Reads the source NOW and latches any loss. The file tail re-verifies the file's identity, size and
-//             consumed bytes. The docker reader runs a bounded read (the in-flight poll if there is one), so a source that
-//             became unavailable between two timer polls is caught here.
+//             consumed bytes, then reads the new lines. The docker reader runs a bounded read (after any in-flight poll), and
+//             resolves only after every record of that read, stream tails included, has been matched. So a stop written, or a
+//             source lost, between two timer polls is caught here.
 //   failure() sync.  The sticky latched failure (an Error), or null while the monitor is healthy.
 // A stop observed by the run (a stop rule read from the worker output, or the run being aborted) is passed as `stopped`,
 // a function. Every gate checks, in order: check(), then the stop, then the latched failure. The gates run after the mint,

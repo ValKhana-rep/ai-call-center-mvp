@@ -2087,7 +2087,7 @@ test("redactor masks quoted paths from the drive letter to the closing quote, in
   const r = makeRedactor([]);
   assert.equal(r.redact('open "C:\\Users\\op\\Private Project Notes.txt" failed'), 'open "[PATH]" failed');
   assert.equal(r.redact('run "C:\\Program Files (x86)\\App\\x.exe" now'), 'run "[PATH]" now');
-  assert.equal(r.redact("run 'C:\\Program Files (x86)\\App\\x.exe' now"), "run '[PATH]' now");
+  assert.equal(r.redact("run 'C:\\Program Files (x86)\\App\\x.exe' now"), "run '[PATH]", "single-quoted: masked to the end of the line (round 10)");
 });
 
 test("redactor keeps JSON valid for spaced, quoted and parenthesised paths in values", () => {

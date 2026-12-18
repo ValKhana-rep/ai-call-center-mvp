@@ -149,7 +149,7 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 
 ```powershell
 npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 127 hermetic unit tests
+npm test                                                   # 284 hermetic tests
 node ordering-dry-run.mjs scenarios\call2.yaml            # synthetic capture, no browser, no network (X-10)
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
@@ -203,7 +203,8 @@ printed.**
 
 ## Tests
 
-`npm test` runs `test/unit.test.mjs` (127 tests, including the ordering-proof tests and the calls 4-8 check): env parsing, redaction and the leak check, leak
+`npm test` runs `node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs`
+(284 tests: 155 unit, 85 campaign, 23 portable, 21 WAV generation). The unit file covers the ordering-proof tests and the calls 4-8 check: env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
@@ -217,7 +218,9 @@ operator exit codes (the ledger failure takes precedence over the leak refusal),
 ignored, a late 429 caught by the drain, multi-byte split reads, an unreadable path refused, a file replaced by a
 larger one or removed), the provider scoping of HTTP status lines, the rejected-handshake records, the reason-only
 report, the booking window of the step 9 WAV (1 to 14 days ahead, in the harness zone), and the strict pre-run
-freshness. No network, browser or site is used.
+freshness. The campaign and portable files cover the acc-ah-protocol ledger, the dispatch gates and the docker log
+reader's record model (one record per line per stream, stream tails as final records, no merging across streams or
+polls, commit evidence only from a poll that exits 0). No network, browser or site is used.
 
 ## Ordering proof (council X-10)
 

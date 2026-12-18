@@ -2,7 +2,7 @@
 // the archived acc-voice-phase1 ledger, per-scenario call caps, and the call-relative T+ clock. No network, no browser.
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, unlinkSync, renameSync } from "node:fs";
+import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -989,7 +989,7 @@ test("docker monitor: a committed call-log line on stdout is not accepted before
 test("docker monitor: stop lines act at once, and a commit is buffered until the child exits 0 (production wiring)", async () => {
   const callLog = createCallLogWatcher();
   const immediate = [];
-  const stopSink = { feed: (t) => { immediate.push(String(t)); return null; }, flush: () => null, stopped: null };
+  const stopSink = { record: (t) => { immediate.push(String(t)); return null; }, stopped: null };
   let exitCode = 0;
   const spawnFn = () => {
     const child = fakeDockerChild();
@@ -1068,4 +1068,169 @@ test("docker monitor: a quota record split across two stderr chunks, with stdout
   assert.ok(stopWatch.stopped, "the split quota record is detected");
   const fin = await reader.finalRead({ timeoutMs: 1000 });
   assert.equal(fin.complete, false, "a run in which a stop occurred is never complete");
+});
+
+// ---- Round 10: the record model. A record is one line of one stream; a stream's unterminated tail is its own final record.
+// Records never merge across streams or polls, each matcher sees one whole record at a time, and a read resolves only after
+// every record it returned (tails included) has been matched.
+
+// A scripted docker: spawn n runs script[n - 1](child) on the next tick, then closes with the code it returns (default 0).
+const scriptedDocker = (script) => {
+  let spawns = 0;
+  const children = [];
+  const spawnFn = () => {
+    const child = fakeDockerChild();
+    children.push(child);
+    const step = script[spawns++] || (() => 0);
+    setImmediate(() => {
+      const code = step(child);
+      if (code !== "hang") child.emit("close", code ?? 0, null);
+    });
+    return child;
+  };
+  return { spawnFn, children, count: () => spawns };
+};
+const QUOTA = "google.genai ClientError: RESOURCE_EXHAUSTED";
+
+for (const stream of ["stdout", "stderr"]) {
+  test(`dispatch gate: an UNTERMINATED stop record on ${stream} in the final check stops Connect`, async () => {
+    let stopSeen = false;
+    const docker = scriptedDocker([null, null, null, (c) => { c[stream].emit("data", Buffer.from("ok line\n" + QUOTA)); return 0; }]);
+    const reader = createContainerLogReader({
+      container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z", watcher: createStopWatcher(() => { stopSeen = true; }),
+      intervalMs: 1e9, spawnFn: docker.spawnFn, onError: () => {},
+    });
+    const calls = [];
+    await assert.rejects(dispatchGuarded({
+      monitor: reader,
+      stopped: () => stopSeen,
+      mint: async () => { calls.push("mint"); return "test-token"; },
+      fillUrl: async () => { calls.push("fillUrl"); },
+      fillToken: async () => { calls.push("fillToken"); },
+      click: async () => { calls.push("click"); },
+    }), /stop rule/);
+    assert.deepEqual(calls, ["mint", "fillUrl", "fillToken"], "Connect is never invoked");
+    assert.equal(docker.count(), 4, "the stop was the final check's unterminated tail");
+  });
+}
+
+test("record model: commit fields split across stdout and stderr tails, then an unrelated line next poll, never commit", async () => {
+  const callLog = createCallLogWatcher();
+  const docker = scriptedDocker([
+    (c) => { c.stdout.emit("data", Buffer.from('{"ai_method": "calls.log_call", ')); c.stderr.emit("data", Buffer.from('"status": "committed"}')); return 0; },
+    (c) => { c.stdout.emit("data", Buffer.from("an unrelated line\n")); return 0; },
+  ]);
+  const reader = createContainerLogReader({
+    container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z", watcher: createStopWatcher(() => {}),
+    commitWatcher: callLog, intervalMs: 1e9, spawnFn: docker.spawnFn, onError: () => {},
+  });
+  assert.equal(await reader.tick(), true);
+  assert.equal(await reader.tick(), true);
+  assert.equal(callLog.committed, false, "fields from two streams are two records, and nothing carries into the next poll");
+});
+
+test("record model: commit fields split across two polls of one stream never commit", async () => {
+  const callLog = createCallLogWatcher();
+  const docker = scriptedDocker([
+    (c) => { c.stdout.emit("data", Buffer.from('{"ai_method": "calls.log_call",')); return 0; },
+    (c) => { c.stdout.emit("data", Buffer.from(' "status": "committed"}\n')); return 0; },
+  ]);
+  const reader = createContainerLogReader({
+    container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z", watcher: createStopWatcher(() => {}),
+    commitWatcher: callLog, intervalMs: 1e9, spawnFn: docker.spawnFn, onError: () => {},
+  });
+  assert.equal(await reader.tick(), true);
+  assert.equal(await reader.tick(), true);
+  assert.equal(callLog.committed, false, "a poll's tail is its own record; the next poll starts empty");
+});
+
+test("record model: a commit record as the unterminated tail of a poll that exits 0 is accepted; exit 1 is not", async () => {
+  for (const [code, expected] of [[0, true], [1, false]]) {
+    const callLog = createCallLogWatcher();
+    const docker = scriptedDocker([(c) => { c.stderr.emit("data", Buffer.from("noise\r\n" + COMMIT_LINE)); return code; }]);
+    const reader = createContainerLogReader({
+      container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z", watcher: createStopWatcher(() => {}),
+      commitWatcher: callLog, intervalMs: 1e9, spawnFn: docker.spawnFn, onError: () => {},
+    });
+    await reader.tick();
+    assert.equal(callLog.committed, expected, `exit ${code}`);
+  }
+});
+
+test("record model: a child killed mid-record (poll timed out) still has its tail matched for a stop (fail closed)", async () => {
+  let stopSeen = null;
+  const errors = [];
+  const docker = scriptedDocker([(c) => { c.stderr.emit("data", Buffer.from(QUOTA)); return "hang"; }]);
+  const reader = createContainerLogReader({
+    container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z", watcher: createStopWatcher((r) => { stopSeen = r; }),
+    intervalMs: 1e9, pollTimeoutMs: 15, spawnFn: docker.spawnFn, onError: (e) => errors.push(e),
+  });
+  assert.equal(await reader.tick(), false, "the poll times out");
+  assert.equal(errors.length, 1, "the timeout latches the monitor");
+  assert.equal(stopSeen, null, "an unterminated record is not matched while its stream is open");
+  docker.children[0].emit("close", null, "SIGTERM"); // the killed child exits: its tail is its final record
+  assert.equal(stopSeen, "resource_exhausted", "the tail of a killed child is still matched for a stop");
+});
+
+test("record model: a multi-byte character split across chunks, an incomplete tail sequence, CRLF and empty polls", async () => {
+  const seen = [];
+  const sink = { record: (l) => { seen.push(l); return null; }, stopped: null };
+  const bytes = Buffer.from("caf\u00e9 \u20ac\r\n", "utf8");
+  const docker = scriptedDocker([
+    (c) => { for (const b of bytes) c.stdout.emit("data", Buffer.from([b])); c.stdout.emit("data", Buffer.from([0xe2, 0x82])); return 0; },
+    () => 0, // an empty poll: no records
+    (c) => { c.stderr.emit("data", Buffer.from("only stderr")); return 0; },
+  ]);
+  const reader = createContainerLogReader({
+    container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z", watcher: sink, intervalMs: 1e9, spawnFn: docker.spawnFn, onError: () => {},
+  });
+  assert.equal(await reader.tick(), true);
+  assert.equal(await reader.tick(), true);
+  assert.equal(await reader.tick(), true);
+  assert.deepEqual(seen, ["caf\u00e9 \u20ac", "\ufffd", "only stderr"]);
+});
+
+test("file tail: the gate's check() reads the file now, so a stop line written since the last timer poll stops Connect", async () => {
+  const d = mkdtempSync(join(tmpdir(), "acc-tail-r10-"));
+  const logPath = join(d, "worker.log");
+  writeFileSync(logPath, "startup\n");
+  let stopSeen = false;
+  const tail = createLogTail(logPath, createStopWatcher(() => { stopSeen = true; }), { intervalMs: 1e9, onError: () => {} });
+  const calls = [];
+  await assert.rejects(dispatchGuarded({
+    monitor: tail,
+    stopped: () => stopSeen,
+    mint: async () => { calls.push("mint"); return "test-token"; },
+    fillUrl: async () => { calls.push("fillUrl"); },
+    fillToken: async () => { calls.push("fillToken"); appendFileSync(logPath, QUOTA + "\n"); },
+    click: async () => { calls.push("click"); },
+  }), /stop rule/);
+  assert.equal(calls.includes("click"), false, "Connect is never invoked");
+  tail.drain();
+});
+
+// Round 10, item 3: single-quoted absolute paths are masked to the end of the line; an apostrophe inside cannot end them.
+test("redaction: single-quoted POSIX, Windows and UNC paths holding an apostrophe leak no name segment", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact("open '/home/synthetic/O'Connor Private.txt' failed"), "open '[PATH]");
+  assert.equal(r.redact("open 'C:\\Users\\synthetic\\O'Connor Private.txt' failed"), "open '[PATH]");
+  assert.equal(r.redact("open '\\\\fileserver\\share\\O'Connor Private.txt' failed"), "open '[PATH]");
+  assert.equal(r.redact("open 'D:/synthetic/Bob',Notes.txt' failed"), "open '[PATH]");
+  assert.equal(r.redact("it's at /home/synthetic/O'Connor then https://example.test/x"), "it's at [PATH]", "after a single quote nothing survives, URLs included");
+});
+
+test("redaction: a double-quoted path ends at the closing quote only when it is the line's last double quote", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact('open "/home/synthetic/Private Report.json" failed'), 'open "[PATH]" failed');
+  assert.equal(r.redact('open "/home/synthetic/a"b Private.txt" failed'), 'open "[PATH]', "a double quote inside the span: to the end of the line");
+  assert.equal(r.redact('copy "C:\\synthetic\\x" to "D:\\synthetic\\y" now'), 'copy "[PATH]');
+  assert.equal(r.redact('say "hi" at "C:\\synthetic\\a b.txt" done'), 'say "hi" at "[PATH]" done');
+});
+
+test("redaction: UNC paths and URL-shaped path segments are masked; network URLs in free text stay", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact("\\\\fileserver\\share\\Private.txt"), "[PATH]");
+  assert.equal(r.redact("copy \\\\fileserver\\share\\Private.txt now"), "copy [PATH]");
+  assert.equal(r.redact("see /home/synthetic/http://Private/x more"), "see [PATH]", "a scheme glued to a path is part of the path");
+  assert.equal(r.redact("fetch https://example.test/a/b?x=1 now"), "fetch https://example.test/a/b?x=1 now");
 });

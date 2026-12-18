@@ -116,11 +116,10 @@ function fakeSpawn(calls) {
     return child;
   };
 }
-// A watcher that records every chunk it is fed and every flush. It stands in for the stop-rule and call-log matchers.
+// A watcher that records every whole record it is given. It stands in for the stop-rule matcher (record model).
 function recordingWatcher() {
   const fed = [];
-  let flushes = 0;
-  return { fed, get flushes() { return flushes; }, feed(text) { fed.push(String(text)); return null; }, flush() { flushes++; return null; }, stopped: null };
+  return { fed, record(line) { fed.push(String(line)); return null; }, stopped: null };
 }
 
 test("container log reader feeds docker output to the watcher in memory and writes NO file (finding 5)", async () => {
@@ -146,8 +145,7 @@ test("container log reader feeds docker output to the watcher in memory and writ
   calls[2].child.stdout.emit("data", Buffer.from("line four\n"));
   calls[2].child.emit("close", 0);
   const verdict = await finalP;
-  assert.deepEqual(watcher.fed, ["line one\n", "line two\n", "line three\n", "line four\n"]);
-  assert.equal(watcher.flushes, 1, "finalRead flushes the watcher's unfinished last line once");
+  assert.deepEqual(watcher.fed, ["line one", "line two", "line three", "line four"], "one whole record per line, line endings removed");
   assert.equal(verdict.complete, true, "initial read, no failed poll and a successful final read: covered");
   assert.deepEqual(readdirSync(root), [], "nothing is written under the run folder");
 });
@@ -182,7 +180,6 @@ test("container log reader: the final read must succeed, and a hung final read i
   const verdict = await reader.finalRead({ timeoutMs: 20 });
   assert.equal(calls.length, 2);
   assert.equal(verdict.complete, false);
-  assert.equal(watcher.flushes, 1);
 });
 
 test("container log reader decodes a multi-byte character split across chunks", async () => {
@@ -196,7 +193,7 @@ test("container log reader decodes a multi-byte character split across chunks", 
   calls[0].child.emit("close", 0);
   assert.equal(await initial, true);
   await reader.finalRead({ timeoutMs: 20 });
-  assert.equal(watcher.fed.join(""), "caf\u00e9\n");
+  assert.deepEqual(watcher.fed, ["caf\u00e9"]);
 });
 
 test("container log reader moves --since forward after each completed poll, and never overlaps polls", async () => {

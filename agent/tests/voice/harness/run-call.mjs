@@ -227,7 +227,8 @@ async function main(args) {
   if (!args.offline && workerContainer) {
     containerReader = createContainerLogReader({
       container: workerContainer,
-      // Stop-rule lines act at once. Call-log commit lines are buffered per docker poll and count only after that poll exits 0.
+      // Record model (lib/container-log.mjs): each docker poll yields whole records, one line of one stream (a stream's
+      // unterminated tail is its own final record). A stop record acts at once; a commit record counts only after its poll exits 0.
       watcher: stopLineWatcher,
       commitWatcher: callLogWatcher,
       startIso: new Date().toISOString(),
