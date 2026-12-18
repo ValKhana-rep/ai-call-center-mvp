@@ -259,9 +259,7 @@ def _surface_problems(key: str, surface: object) -> list[str]:
     ):
         problems.append(f"surface {key}: apps_screen_route must be null or start with /")
     gate = surface.get("gate_method")
-    if gate is not None and (
-        not isinstance(gate, str) or not gate.startswith("/api/method/")
-    ):
+    if gate is not None and (not isinstance(gate, str) or not gate.startswith("/api/method/")):
         problems.append(f"surface {key}: gate_method must be null or an /api/method/ path")
     if not isinstance(surface.get("route_200_means_allow"), bool):
         problems.append(f"surface {key}: route_200_means_allow must be true or false")
@@ -656,9 +654,7 @@ def _active_counts(
     enabled_rows = _list_rows(
         session, "User", ["name"], [["enabled", "=", 1], ["name", "in", members]]
     )
-    agent_rows = _list_rows(
-        session, "HD Agent", ["name", "is_active"], [["name", "in", members]]
-    )
+    agent_rows = _list_rows(session, "HD Agent", ["name", "is_active"], [["name", "in", members]])
     if enabled_rows is None or agent_rows is None:
         return None
     enabled = {str(row["name"]).casefold() for row in enabled_rows if "name" in row}
@@ -901,10 +897,7 @@ def evaluate_sm_holders(outcome: RoleProbeOutcome, owner_list_set: bool) -> None
         _add_item(outcome, group, "owner-list", INDETERMINATE, "holder list not readable")
         return
     missing, extra = site.sm_missing, site.sm_extra
-    detail = (
-        f"{count} holder(s); {missing} listed but not holding; "
-        f"{extra} holding but not listed"
-    )
+    detail = f"{count} holder(s); {missing} listed but not holding; {extra} holding but not listed"
     status = STATUS_PASS if missing == 0 and extra == 0 else STATUS_FAIL
     _add_item(outcome, group, "owner-list", status, detail)
 

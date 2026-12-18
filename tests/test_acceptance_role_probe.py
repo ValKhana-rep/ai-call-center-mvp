@@ -501,12 +501,13 @@ def test_cookie_session_opener_is_isolated_and_never_redirects() -> None:
     assert first is not second
     jars = []
     for opener in (first, second):
-        cookies = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPCookieProcessor)]
+        handlers: list[urllib.request.BaseHandler] = vars(opener)["handlers"]
+        cookies = [h for h in handlers if isinstance(h, urllib.request.HTTPCookieProcessor)]
         assert len(cookies) == 1
         jars.append(cookies[0].cookiejar)
-        proxies = [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
-        assert any(h.proxies == {} for h in proxies)
-        assert any(isinstance(h, acc_client._NoRedirect) for h in opener.handlers)
+        proxies = [h for h in handlers if isinstance(h, urllib.request.ProxyHandler)]
+        assert any(vars(h)["proxies"] == {} for h in proxies)
+        assert any(isinstance(h, acc_client._NoRedirect) for h in handlers)
     assert jars[0] is not jars[1]
 
 
@@ -569,9 +570,7 @@ def test_d05_identity_violations_fail_by_name_not_user(
     assert D05 not in shown
 
 
-def test_guest_with_a_desk_role_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_guest_with_a_desk_role_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     site = _site()
     site.users[GUEST_B]["roles"] = ["Agent"]
     site.users[GUEST_B]["user_type"] = "System User"
@@ -621,9 +620,7 @@ def test_sm_holders_mismatch_fails_with_counts_only(
     assert SYSMGR not in shown
 
 
-def test_sm_owner_list_unset_is_partial(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sm_owner_list_unset_is_partial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = {name: value for name, value in PROBE_ENV.items() if name != SM_HOLDERS_VAR}
     site = _site()
     assert _probe(monkeypatch, tmp_path, site, "p17-no-owner", env=env) == 1
@@ -666,9 +663,7 @@ def test_unconfigured_principal_is_partial_not_pass(
     ] == "NOT RUN"
 
 
-def test_login_refused_or_redirected_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_login_refused_or_redirected_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = {**PROBE_ENV, "ACC_PROBE_SALES_PASSWORD": "not-the-fixture-password"}
     site = _site()
     site.login_status_override[SUPERVISOR] = 302
@@ -715,9 +710,7 @@ def test_dry_run_needs_no_env_and_no_network(
 
 
 @pytest.mark.parametrize("case", ["bad-run-id", "bad-expected", "bad-council", "partial-env"])
-def test_bad_inputs_exit_2(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
+def test_bad_inputs_exit_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     site = _site()
     env: dict[str, str] = dict(PROBE_ENV)
     run_id = "p17-bad"
