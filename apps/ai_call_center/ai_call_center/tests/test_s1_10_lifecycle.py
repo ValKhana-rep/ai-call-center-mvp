@@ -21,6 +21,7 @@ from frappe.tests.utils import FrappeTestCase
 
 from ai_call_center import boundary, delivery, lifecycle, mis, sessions
 from ai_call_center.api import calls
+from ai_call_center.patches.v0_1 import refuse_interaction_completed_rows
 from ai_call_center.tests.support import reset_ai_request_state
 
 LIFECYCLE = "call.lifecycle"
@@ -253,9 +254,11 @@ class LifecycleWriteTests(FrappeTestCase):
 		row = self._rows()[0]
 		doc = frappe.get_doc("AI Action Log", row["name"])
 		doc.reason = "tampered"
-		with self.assertRaises(Exception):  # refused by ProtectedDocument outside trusted_write (any user)
+		# Refused by the protected controller outside trusted_write (any user): guard_protected_write
+		# raises ProtectedRecordError (a frappe.PermissionError) from before_validate and on_trash.
+		with self.assertRaises(boundary.ProtectedRecordError):
 			doc.save()
-		with self.assertRaises(Exception):
+		with self.assertRaises(boundary.ProtectedRecordError):
 			frappe.delete_doc("AI Action Log", row["name"], ignore_permissions=True, force=True)
 		self.assertEqual(frappe.db.get_value("AI Action Log", row["name"], "reason"), "call.connected")
 
@@ -421,6 +424,9 @@ class InteractionCompletedRemovalTests(FrappeTestCase):
 
 	DOCTYPES = ("ai_event_delivery", "ai_operation_event")
 
+	def tearDown(self) -> None:
+		frappe.db.rollback()  # the migrate-patch tests insert rows; none may outlive their test
+
 	def test_select_options_of_the_delivery_and_operation_event_no_longer_list_it(self) -> None:
 		base = Path(__file__).resolve().parents[1] / "ai_call_center" / "doctype"
 		for name in self.DOCTYPES:
@@ -441,10 +447,34 @@ class InteractionCompletedRemovalTests(FrappeTestCase):
 		offenders = [
 			str(path.relative_to(package))
 			for path in package.rglob("*.py")
-			if path.name != Path(__file__).name
+			if path.name not in (Path(__file__).name, "refuse_interaction_completed_rows.py")  # the migrate guard
 			and "interaction.completed" in path.read_text(encoding="utf-8")
 		]
 		self.assertEqual(offenders, [])
+
+	def test_migrate_patch_passes_when_no_interaction_completed_row_exists(self) -> None:
+		refuse_interaction_completed_rows.execute()  # no row: returns without raising
+
+	def test_migrate_patch_stops_migrate_and_deletes_nothing_when_rows_exist(self) -> None:
+		for doctype in ("AI Event Delivery", "AI Operation Event"):
+			# db_insert skips the Select validation, which is how a pre-removal row is stored.
+			frappe.get_doc(
+				{
+					"doctype": doctype,
+					"name": _unique("s110-ic"),
+					"event_type": "interaction.completed",
+					"creation": frappe.utils.now(),
+					"modified": frappe.utils.now(),
+					"owner": "Administrator",
+					"modified_by": "Administrator",
+				}
+			).db_insert()
+		with self.assertRaises(frappe.ValidationError) as caught:
+			refuse_interaction_completed_rows.execute()
+		self.assertIn("AI Event Delivery: 1", str(caught.exception))
+		self.assertIn("AI Operation Event: 1", str(caught.exception))
+		for doctype in ("AI Event Delivery", "AI Operation Event"):
+			self.assertEqual(frappe.db.count(doctype, {"event_type": "interaction.completed"}), 1, doctype)
 
 
 def _total(rows: list[dict], key: str) -> dict:

@@ -641,6 +641,8 @@ def lifecycle_source(from_date: datetime.date, to_date: datetime.date) -> Source
 	reason = source_unavailable_reason("AI Action Log", ["action", "reason", "details"])
 	if reason:
 		return Source("AI Action Log", unavailable=reason)
+	# Raw SQL on purpose: `details` is a permlevel-1 field of AI Action Log (System Manager only), so
+	# frappe.get_list under the AI Operations Manager's permissions cannot return it. Gated above.
 	rows = frappe.db.sql(
 		"""SELECT `reason`, `details`, `creation`
 		FROM `tabAI Action Log`
@@ -828,6 +830,8 @@ def kpi_rows(filters: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, A
 			src = sources.get(metric.source)
 			if src is not None and src.unavailable:
 				value = Value(None, note=src.unavailable)
+			# Long format on purpose: one row per (period, metric_key), the shape of the AI Operations KPIs
+			# report (flow_transport OPERATIONS_KPIS). A wide row would need a column per metric.
 			result.append(
 				{
 					"period": label,
@@ -1029,6 +1033,7 @@ def staff_on_record() -> dict[str, Any]:
 	"""Counts of staff evidence on this site: enabled users holding ``STAFF_ROLE`` and, where the
 	``HD Agent`` DocType is installed, its rows (activity flag not read). Counts only, no names."""
 	require_management_role()
+	# Raw SQL on purpose: only COUNT aggregates over the Has Role and User tables; no record is read.
 	users = frappe.db.sql(
 		"""SELECT COUNT(DISTINCT `tabHas Role`.`parent`)
 		FROM `tabHas Role`
