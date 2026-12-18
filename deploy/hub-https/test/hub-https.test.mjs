@@ -522,7 +522,7 @@ test("finding 2: the nginx dump is verified (header gate) before the first appli
   const dump = runbook.indexOf('nginx -T > "$SNAP_DIR/nginx-effective.conf"');
   const recreate = runbook.indexOf('up -d --no-deps frontend');
   const gate = runbook.indexOf("**(d) Header gate");
-  const firstAppMount = runbook.match(/^acc_add_mount \/ "\$PREVIEW_DESK_TARGET"/m);
+  const firstAppMount = runbook.match(/^\s*acc_add_mount \/ "\$PREVIEW_DESK_TARGET"/m);
   assert.ok(snapshot > 0 && dump > 0 && recreate > 0 && gate > 0, "every step must exist");
   assert.ok(firstAppMount, "the Preview Desk mount must exist");
   assert.ok(snapshot < recreate && recreate < dump && dump < gate, "snapshot, recreate, dump and gate run in that order");
@@ -1203,7 +1203,7 @@ test("round 3 item 2: the preflight refuses when the journal is not writable, be
     + '\necho "PREFLIGHT_OK=$PREFLIGHT_OK"\n';
   const r = spawnSync(BASH, ["-c", script], { encoding: "utf8", cwd: REPO_ROOT, timeout: 60000, env: shimEnv(makeShim()) });
   assert.match(r.stdout, /PREFLIGHT_OK=0/, r.stderr);
-  assert.match(r.stdout, /journal is not writable/);
+  assert.match(r.stdout, /journal did not take a probe write/);
 });
 
 test("round 3 item 2: a failed journal append after a Serve add undoes that exact mount and records nothing", () => {
@@ -1344,4 +1344,179 @@ test("round 3 item 4: replaying the printed refresh rollback with the overlay en
 
 test("round 3 item 1 (both scripts): create-site.sh and refresh.sh carry one identical overlay block", () => {
   assert.equal(overlayBlock(REFRESH_SH), overlayBlock(CREATE_SITE_SH));
+});
+
+// ---- round 4 (Sol): marker must be verified before Compose, mount batch stops at the first failure, journal probe
+// writes real bytes, and the rollback compare uses baseline inputs with a fresh nginx dump.
+
+// The one runbook bash block that matches the predicate.
+function runbookBlock(predicate, label) {
+  const md = readFileSync(RUNBOOK, "utf8");
+  const found = [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]).filter(predicate);
+  assert.equal(found.length, 1, `${label}: expected one runbook block, found ${found.length}`);
+  return found[0];
+}
+
+// The section 4 mount batch, run as pasted (lines in order) against the helper block and a fake tailscale.
+// The first add is "/" (Preview Desk). tsFail: the path whose `off` fails. journalBad: every append fails.
+function batchRun(batch, { home, journalBad = false, tsFail = "" }) {
+  const dir = envDir();
+  const helpers = join(dir, "helpers.sh");
+  writeFileSync(helpers, runbookHelperBlock());
+  const journalFile = journalBad ? join(dir, "no-such-dir", "journal.txt") : join(dir, "journal.txt");
+  if (!journalBad) writeFileSync(journalFile, "");
+  const logFile = join(dir, "ts.log");
+  const shimDir = mkdtempSync(join(tmpdir(), "hub-https-ts-"));
+  writeFileSync(join(shimDir, "tailscale"), [
+    "#!/usr/bin/env bash",
+    `echo "$*" >> ${shq(logFile)}`,
+    `if [ "$1 $2" = "serve status" ]; then echo '{}'; exit 0; fi`,
+    'if [ -n "$TS_FAIL" ] && [[ "$*" == *" $TS_FAIL off"* ]]; then exit 1; fi',
+    "exit 0",
+    "",
+  ].join("\n"), { mode: 0o755 });
+  const values = ACC_ENTRIES.map(([k, v]) => `export ${k}=${shq(v)}`).join("\n");
+  const script = `export PREFLIGHT_OK=1 ACC_JOURNAL=${shq(journalFile)} SNAP_DIR=${shq(toBashPath(dir))}\n${values}\n. ${shq(toBashPath(helpers))}\n${batch}\n`;
+  const r = spawnSync(BASH, ["-c", script], {
+    encoding: "utf8",
+    timeout: 60000,
+    env: shimEnv(shimDir, { TS_FAIL: tsFail, HOME: toBashPath(home) }),
+  });
+  return {
+    r,
+    log: () => (existsSync(logFile) ? readFileSync(logFile, "utf8") : ""),
+  };
+}
+
+function homeWithMarker(content = "required\n") {
+  const home = spacedHome();
+  mkdirSync(join(home, "acc-hub-https"), { recursive: true });
+  writeFileSync(join(home, "acc-hub-https", "header-overlay.required"), content);
+  return home;
+}
+
+test("round 4 item 1: when the marker cannot be written, the apply block does not reach Compose", () => {
+  const apply = runbookBlock(
+    (b) => b.includes("header-overlay.required") && b.includes("up -d --no-deps frontend"),
+    "apply",
+  );
+  const home = spacedHome();
+  // The marker directory is a file, so writing the marker fails.
+  writeFileSync(join(home, "acc-hub-https"), "not a directory");
+  const dir = envDir();
+  const compose = join(dir, "compose.sh");
+  const log = join(dir, "compose.log");
+  writeFileSync(compose, `#!/usr/bin/env bash\necho "COMPOSE $*" >> ${shq(toBashPath(log))}\n`, { mode: 0o755 });
+  const script = `FRAPPE_COMPOSE=(${shq(toBashPath(compose))})\n${apply}\n`;
+  spawnSync(BASH, ["-c", script], { encoding: "utf8", timeout: 30000, env: { ...process.env, HOME: toBashPath(home) } });
+  assert.equal(existsSync(log) ? readFileSync(log, "utf8") : "", "", "no frontend recreate after a failed marker write");
+});
+
+test("round 4 item 1: with a verified marker the apply block recreates the frontend once, with the overlay", () => {
+  const apply = runbookBlock(
+    (b) => b.includes("header-overlay.required") && b.includes("up -d --no-deps frontend"),
+    "apply",
+  );
+  const home = spacedHome();
+  mkdirSync(join(home, "acc-hub-https")); // created by runbook section 3a(b) step 1
+  const dir = envDir();
+  const compose = join(dir, "compose.sh");
+  const log = join(dir, "compose.log");
+  writeFileSync(compose, `#!/usr/bin/env bash\necho "COMPOSE $*" >> ${shq(toBashPath(log))}\n`, { mode: 0o755 });
+  const script = `FRAPPE_COMPOSE=(${shq(toBashPath(compose))})\n${apply}\n`;
+  const r = spawnSync(BASH, ["-c", script], { encoding: "utf8", timeout: 30000, env: { ...process.env, HOME: toBashPath(home) } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(readFileSync(log, "utf8"), /^COMPOSE -f .*compose\.nginx-header\.yaml up -d --no-deps frontend$/m);
+  assert.equal(readFileSync(join(home, "acc-hub-https", "header-overlay.required"), "utf8").trim(), "required");
+});
+
+test("round 4 item 1: the Serve batch makes no change when the marker is missing", () => {
+  const batch = runbookBlock((b) => b.includes('acc_add_mount / "$PREVIEW_DESK_TARGET"'), "mount batch");
+  const run = batchRun(batch, { home: spacedHome() });
+  assert.equal(run.log(), "", "no tailscale call without a verified header marker");
+});
+
+test("round 4 item 2: a journal that takes zero bytes but not a real write fails the preflight (/dev/full reproduction)", () => {
+  const preflight = runbookBlock((b) => b.includes("envget()"), "preflight");
+  const dir = envDir();
+  const envFile = join(dir, "hub-https.env");
+  writeFileSync(envFile, [...ACC_ENTRIES, ["SITE_NAME", "demo-clinic.localhost"]].map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+  const snap = join(dir, "snap");
+  mkdirSync(snap);
+  // /dev/full accepts an empty append and rejects any byte with "no space left". The journal path is pointed at it
+  // touch cannot set times on a device, so a stub stands in for it. Windows reports 755 for the 700 directory, so
+  // stat answers %a with 700 and passes every other query to the real stat. The test checks the append behaviour only.
+  const shim = makeShim();
+  writeFileSync(join(shim, "touch"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(shim, "stat"), '#!/usr/bin/env bash\nif [[ "$*" == *"%a"* ]]; then echo 700; else exec /usr/bin/stat "$@"; fi\n', { mode: 0o755 });
+  // The stubs are called by absolute path: the PATH entry of a shim is not reliably found by Git Bash.
+  const stub = toBashPath(shim);
+  const script = preflight
+    .replace(/^export ENV_FILE=.*$/m, `export ENV_FILE=${shq(toBashPath(envFile))}`)
+    .replace(/^export SNAP_DIR=.*$/m, `export SNAP_DIR=${shq(toBashPath(snap))}`)
+    .replace(/^ACC_JOURNAL=.*$/m, "ACC_JOURNAL=/dev/full")
+    .replace('touch "$ACC_JOURNAL"', `"${stub}/touch" "$ACC_JOURNAL"`)
+    .replace("stat -c %a", `"${stub}/stat" -c %a`)
+    + '\necho "PREFLIGHT_OK=$PREFLIGHT_OK"\n';
+  const r = spawnSync(BASH, ["-c", script], { encoding: "utf8", cwd: REPO_ROOT, timeout: 60000, env: shimEnv(shim) });
+  assert.match(r.stdout, /PREFLIGHT_OK=0/, r.stdout + r.stderr);
+});
+
+test("round 4 item 2: after a failed append and a failed undo, the pasted mount batch runs no second add", () => {
+  const batch = runbookBlock((b) => b.includes('acc_add_mount / "$PREVIEW_DESK_TARGET"'), "mount batch");
+  const run = batchRun(batch, { home: homeWithMarker(), journalBad: true, tsFail: "/" });
+  assert.doesNotMatch(run.log(), /--set-path \/azure /, "the batch stops at the first failure");
+  assert.doesNotMatch(run.log(), /--set-path \/(handoff|hold|token) /, "no later add runs");
+});
+
+test("round 4 item 2: the recovery line prints the validated port and path, not the literal ACC_HTTPS_PORT", () => {
+  const h = helperRun("acc_add_mount /new http://127.0.0.1:8102", { badJournal: true, tsFail: "/new" });
+  assert.match(h.r.stderr, /STOP: the undo also failed/);
+  assert.match(h.r.stderr, /--https=59871 --set-path \/new off/);
+  assert.doesNotMatch(h.r.stderr, /ACC_HTTPS_PORT/);
+});
+
+test("round 4 item 3: the rollback compare uses baseline inputs and a fresh dump, so a restored state compares same", () => {
+  const dir = envDir();
+  const snap = join(dir, "snap");
+  mkdirSync(snap);
+  const beforeDump = join(dir, "nginx-before.conf");
+  const patchedDump = join(dir, "nginx-patched.conf");
+  const freshDump = join(snap, "nginx-effective.rollback.conf");
+  // Before the change: no X-Forwarded-For overwrite, so the nginx check fails. After the patch it passes.
+  writeFileSync(beforeDump, "server {\n  location /a {\n    proxy_pass http://127.0.0.1:1;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n  }\n}\n");
+  writeFileSync(patchedDump, "server {\n" + GOOD_LOCATION("/a", 1) + "}\n");
+  writeFileSync(freshDump, readFileSync(beforeDump)); // the restored frontend renders the baseline config again
+  const common = [["OFF_TAILNET_RESULT", "not-run"], ["UNAUTH_TAILNET_RESULT", "not-run"], ["SPOOF_FORWARD_RESULT", "not-run"]];
+  const baseEnv = join(snap, "hub-https.baseline.env");
+  writeFileSync(baseEnv, [...common.filter(([k]) => k), ["NGINX_LIVE_CONF_FILE", toBashPath(beforeDump)]].map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
+  // The owner's env file after the change: the patched dump and a probe result recorded afterwards.
+  const postEnv = writeEnv(dir, [
+    ["NGINX_LIVE_CONF_FILE", toBashPath(patchedDump)],
+    ["OFF_TAILNET_RESULT", "pass"],
+    ["UNAUTH_TAILNET_RESULT", "not-run"],
+    ["SPOOF_FORWARD_RESULT", "not-run"],
+  ], "post.env");
+  const beforeReport = join(snap, "check-before.json");
+  writeFileSync(beforeReport, runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", toBashPath(baseEnv)]).stdout);
+  // Precondition: the post-change env really does give a different report, which is what the old rollback compared.
+  const postReport = join(snap, "check-post.json");
+  writeFileSync(postReport, runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", postEnv]).stdout);
+  assert.equal(runBash([toBashPath(CHECK_SH), "--compare", toBashPath(beforeReport), toBashPath(postReport)]).stdout.trim(), "different");
+  // The runbook's rollback derivation: rollback env = baseline inputs + the fresh dump.
+  const derive = runbookBlock((b) => b.includes("hub-https.rollback.env"), "rollback derivation")
+    .split("\n")
+    .filter((l) => !/FRAPPE_COMPOSE|check\.sh|nginx -T|exec -T/.test(l))
+    .join("\n");
+  const d = spawnSync(BASH, ["-c", `SNAP_DIR=${shq(toBashPath(snap))}\n${derive}\n`], { encoding: "utf8", timeout: 30000 });
+  assert.equal(d.status, 0, d.stderr);
+  const rollbackReport = join(snap, "check-rollback.json");
+  writeFileSync(rollbackReport, runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", toBashPath(join(snap, "hub-https.rollback.env"))]).stdout);
+  assert.equal(runBash([toBashPath(CHECK_SH), "--compare", toBashPath(beforeReport), toBashPath(rollbackReport)]).stdout.trim(), "same");
+});
+
+test("round 4: the runbook states the baseline snapshot, the marker read-back and the same-HOME requirement", () => {
+  const md = readFileSync(RUNBOOK, "utf8");
+  assert.match(md, /hub-https\.baseline\.env/);
+  assert.match(md, /same operator `HOME`/);
 });

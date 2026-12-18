@@ -28,10 +28,20 @@ for k in HUB_TAILNET_NAME ACC_HTTPS_PORT ACC_HTTPS_ORIGIN SITE_NAME \
   if v="$(envget "$k")"; then printf -v "$k" '%s' "$v"; else echo "STOP: $k is missing or invalid (value not shown)"; PREFLIGHT_OK=0; fi
 done
 ACC_JOURNAL="$SNAP_DIR/acc-mounts-added.txt"
-# The journal must be writable BEFORE any Serve change: create it, set mode 600, and test-write it (an empty append
-# changes no content). It is appended to, never truncated.
-if ! { touch "$ACC_JOURNAL" && chmod 600 "$ACC_JOURNAL" && printf '' >> "$ACC_JOURNAL"; } 2>/dev/null; then
-  echo "STOP: the journal is not writable (path not shown)"; PREFLIGHT_OK=0
+# The journal must take real bytes BEFORE any Serve change. The probe is one newline: the rollback skips blank lines,
+# so the journal stays valid. Create the journal (mode 600), append the probe, flush, and check that the file grew by
+# exactly one byte. The journal is appended to, never truncated.
+probe_journal() {
+  local before after
+  touch "$ACC_JOURNAL" && chmod 600 "$ACC_JOURNAL" || return 1
+  before="$(stat -c %s "$ACC_JOURNAL")" || return 1
+  printf '\n' >> "$ACC_JOURNAL" || return 1
+  sync "$ACC_JOURNAL" 2>/dev/null || sync
+  after="$(stat -c %s "$ACC_JOURNAL")" || return 1
+  [ $((after - before)) -eq 1 ]
+}
+if ! probe_journal 2>/dev/null; then
+  echo "STOP: the journal did not take a probe write (path not shown)"; PREFLIGHT_OK=0
 fi
 [ "$PREFLIGHT_OK" = 1 ] || echo "STOP: PREFLIGHT_OK is 0. Run no tailscale serve command until it is 1."
 ```
@@ -83,7 +93,7 @@ acc_add_mount() { # acc_add_mount <path> <target>: validates first; records the 
       echo "undone: the mount was removed again and nothing is recorded; no further helper may run until the journal is fixed" >&2
       return 1
     fi
-    echo "STOP: the undo also failed. Mount $1 may still exist on ACC_HTTPS_PORT and is NOT in the journal. Run no further helper. Remove it by hand with tailscale serve --https=ACC_HTTPS_PORT --set-path $1 off, then compare with serve-before.json before continuing." >&2
+    echo "STOP: the undo also failed. Mount $(printf '%q' "$1") may still exist on port $(printf '%q' "$ACC_HTTPS_PORT") and is NOT in the journal. Run no further helper. Remove it by hand with: tailscale serve --https=$(printf '%q' "$ACC_HTTPS_PORT") --set-path $(printf '%q' "$1") off ; then compare with serve-before.json before continuing." >&2
     return 1
   fi
 }
@@ -108,9 +118,13 @@ acc_remove_mounts() { # rolls back only the journal's paths that Serve still has
 
 ## 1. Before-snapshot (no change yet)
 
-1. Run the read-only check and keep the report:
+1. Freeze the baseline inputs, then run the read-only check on them and keep the report. Every later comparison uses these copies, never the owner's env file, because the change edits that file. The baseline env is the env file with `NGINX_LIVE_CONF_FILE` pointing at the pre-change nginx dump:
    ```bash
-   bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$SNAP_DIR/check-before.json"
+   "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.before.conf" 2>/dev/null
+   chmod 600 "$SNAP_DIR/nginx-effective.before.conf"
+   { grep -v '^NGINX_LIVE_CONF_FILE=' "$ENV_FILE"; printf 'NGINX_LIVE_CONF_FILE=%s\n' "$SNAP_DIR/nginx-effective.before.conf"; } > "$SNAP_DIR/hub-https.baseline.env"
+   chmod 600 "$SNAP_DIR/hub-https.baseline.env"
+   bash deploy/hub-https/check.sh --phase before --env "$SNAP_DIR/hub-https.baseline.env" --out "$SNAP_DIR/check-before.json"
    ```
    **Gate.** Continue only if the report shows: `acc_plan` ok; `listeners` ok (`socket_table_readable` true); `acc_https_listening` false; `acc_serve_handlers` ok with `acc_port_handlers` 0 and `foreground_on_acc_port` 0; `t3_443_unchanged` ok (the 443 handler exists). Stop on any other failure you did not expect. Sections 3a and later may not start until this gate passes.
 2. Save the Serve config. This is the baseline for the 443 handler and for rollback:
@@ -190,9 +204,14 @@ Frappe's auth code trusts the **first** `X-Forwarded-For` value, and Serve forwa
    ```bash
    HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
    HDR_REQUIRED="$HOME/acc-hub-https/header-overlay.required"
-   umask 077; : > "$HDR_REQUIRED"          # marker: the overlay is required (names only; no content)
-   FRAPPE_COMPOSE+=(-f "$HDR_OVERLAY")
-   "${FRAPPE_COMPOSE[@]}" up -d --no-deps frontend
+   umask 077
+   # The marker is a hard prerequisite: write it, read it back, and only then recreate the frontend.
+   if printf 'required\n' > "$HDR_REQUIRED" && [ "$(cat "$HDR_REQUIRED")" = required ]; then
+     FRAPPE_COMPOSE+=(-f "$HDR_OVERLAY")
+     "${FRAPPE_COMPOSE[@]}" up -d --no-deps frontend
+   else
+     echo "STOP: the header marker was not written and read back. No frontend recreate and no Serve change may follow." >&2
+   fi
    ```
    The recreate is needed once, because a plain restart does not add a mount. The frontend entrypoint then renders the mounted template.
 4. Dump the effective config (read-only) and point `NGINX_LIVE_CONF_FILE` at it in the env file:
@@ -202,7 +221,7 @@ Frappe's auth code trusts the **first** `X-Forwarded-For` value, and Serve forwa
    ```
    If `check.sh` reports `identity_headers_logged` true, the offending line is in the logging include that the image builds in (`/etc/nginx/snippets/acc_logging.conf`). That is an image change, not a runbook change: stop and report it.
 
-**Note (the deploy scripts honour the overlay).** `deploy/refresh.sh` and `deploy/create-site.sh` add `$HDR_OVERLAY` to every compose call whenever `$HOME/acc-hub-https/compose.nginx-header.yaml` exists, so a frontend recreate through either script keeps the header mount. Each prints one line naming the file (the name only, never a value).
+**Note (the deploy scripts honour the overlay).** `deploy/refresh.sh` and `deploy/create-site.sh` add `$HDR_OVERLAY` to every compose call whenever `$HOME/acc-hub-https/compose.nginx-header.yaml` exists, so a frontend recreate through either script keeps the header mount. Each prints one line naming the file (the name only, never a value). The apply step, `refresh.sh` and `create-site.sh` must run under the same operator `HOME`, because the marker and the overlay both live under `$HOME/acc-hub-https`. The Hub has one operator account, and this runbook relies on it.
 
 **(c) Identity headers stay out of logs.** This is the same file as (b). No `log_format` or `access_log` may reference `$http_tailscale_*`, and `check.sh` checks it through the dump in (b)4.
 
@@ -222,13 +241,16 @@ Continue only if the output shows `proxy_locations` at least 1, `proxy_locations
 Each helper call adds one handler on `ACC_HTTPS_PORT`, validates it first, and records the path only after Serve accepts it. **Never use `reset`, and never run a port-wide `off`.**
 
 ```bash
-acc_add_mount / "$PREVIEW_DESK_TARGET"                                    # Preview Desk at the root of the ACC port
-acc_add_mount "$AZURE_HAVEN_PATH" "$AZURE_HAVEN_TARGET"                  # connected Azure Haven path
-acc_add_mount "$WORKER_HANDOFF_PATH" "$WORKER_HANDOFF_TARGET"            # same-origin proxy to the worker (no direct exposure)
-acc_add_mount "$WORKER_HOLD_PATH" "$WORKER_HOLD_TARGET"
-acc_add_mount "$WORKER_TOKEN_PATH" "$WORKER_TOKEN_TARGET"
-
-tailscale serve status --json > "$SNAP_DIR/serve-after.json"
+# One && chain: the batch stops at the first failed step, so a pasted batch cannot run the next add. The header marker
+# must read back as "required" (section 3a(b)) before any Serve change.
+[ "$(cat "$HOME/acc-hub-https/header-overlay.required" 2>/dev/null)" = required ] &&
+  acc_add_mount / "$PREVIEW_DESK_TARGET" &&                                 # Preview Desk at the root of the ACC port
+  acc_add_mount "$AZURE_HAVEN_PATH" "$AZURE_HAVEN_TARGET" &&               # connected Azure Haven path
+  acc_add_mount "$WORKER_HANDOFF_PATH" "$WORKER_HANDOFF_TARGET" &&         # same-origin proxy to the worker (no direct exposure)
+  acc_add_mount "$WORKER_HOLD_PATH" "$WORKER_HOLD_TARGET" &&
+  acc_add_mount "$WORKER_TOKEN_PATH" "$WORKER_TOKEN_TARGET" &&
+  tailscale serve status --json > "$SNAP_DIR/serve-after.json" ||
+  echo "STOP: the batch stopped at its first failed step (marker or mount). Nothing after that step ran." >&2
 ```
 
 - If any `acc_add_mount` fails, stop and run `acc_remove_mounts` (section 7) for the mounts recorded so far.
@@ -300,9 +322,13 @@ If the helper stops, or the journal is missing, stop. Do not guess. Compare `tai
    if [ -e "$HOME/acc-hub-https/compose.nginx-header.yaml" ]; then mv "$HOME/acc-hub-https/compose.nginx-header.yaml" "$HOME/acc-hub-https/compose.nginx-header.yaml.removed"; fi
    "${FRAPPE_COMPOSE[@]}" up -d --no-deps --force-recreate frontend
    ```
-3. Re-run the read-only check and compare with the before report. The two reports differ in `generated_at` on every run, so compare with `--compare`, which ignores only that field and prints `same` or `different`:
+3. Check the restored state with the baseline inputs and a FRESH nginx dump, then compare with the before report. The rollback env is the baseline env with only the nginx dump replaced, so the owner's post-change env file never reaches the rollback check. The two reports differ in `generated_at` on every run, so compare with `--compare`, which ignores only that field and prints `same` or `different`:
    ```bash
-   bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$SNAP_DIR/check-rollback.json"
+   "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.rollback.conf" 2>/dev/null
+   chmod 600 "$SNAP_DIR/nginx-effective.rollback.conf"
+   { grep -v '^NGINX_LIVE_CONF_FILE=' "$SNAP_DIR/hub-https.baseline.env"; printf 'NGINX_LIVE_CONF_FILE=%s\n' "$SNAP_DIR/nginx-effective.rollback.conf"; } > "$SNAP_DIR/hub-https.rollback.env"
+   chmod 600 "$SNAP_DIR/hub-https.rollback.env"
+   bash deploy/hub-https/check.sh --phase before --env "$SNAP_DIR/hub-https.rollback.env" --out "$SNAP_DIR/check-rollback.json"
    bash deploy/hub-https/check.sh --compare "$SNAP_DIR/check-before.json" "$SNAP_DIR/check-rollback.json"
    ```
    The compare must print `same`. A `different` result means the rollback did not restore the before state; stop and investigate.
