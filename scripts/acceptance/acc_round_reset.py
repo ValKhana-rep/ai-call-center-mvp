@@ -22,7 +22,8 @@ Subcommands (host side; each runs one fixed inner step inside the backend contai
 
 HARD DELETE NEEDS OWNER OK. ``--hard-delete`` deletes run-tagged rows of HARD_DELETABLE, needs a
 fresh backup marker and is refused for rows that carry the baseline tag, that are in the
-baseline, or that are Contacts or Leads created before the run date. This tool does not grant that approval.
+baseline, or that are Contacts or Leads created before the run date. This tool does not grant
+that approval.
 
 Exit codes: 0 PASS (or a dry run), 1 FAIL or refused, 2 usage.
 
@@ -249,8 +250,13 @@ def snapshot_problem(snap: object) -> str | None:
 
 
 def baseline_pairs(snap: Mapping[str, Any]) -> set[tuple[str, str]]:
-    """Every (doctype, name) in a snapshot. Used so that baseline rows are never touched."""
-    return {(dt, row["name"]) for dt, items in snap["rows"].items() for row in items}
+    """Baseline (doctype, name) pairs for the doctypes a reset can touch, so baseline rows are
+    never touched. RETAINED-only doctypes are left out: build_plan never reads them, and an
+    unbounded evidence list would overflow the inner step's argument limit."""
+    touchable = set(reset_doctypes(hard=True))
+    return {
+        (dt, row["name"]) for dt, items in snap["rows"].items() if dt in touchable for row in items
+    }
 
 
 def pairs_to_json(pairs: Iterable[tuple[str, str]]) -> str:

@@ -519,3 +519,10 @@ def test_output_has_no_values() -> None:
         "skipped",
         "absent",
     }
+
+
+def test_baseline_pairs_skip_retained_only_doctypes() -> None:
+    pairs = rr.baseline_pairs(baseline_snapshot())
+    assert ("Appointment", "APMT-BASE") in pairs
+    assert ("Contact", "CON-BASE") in pairs
+    assert ("AI Operation Event", "AOE-BASE") not in pairs
