@@ -35,14 +35,14 @@ CLINICAL = "Clinical Escalations"
 PRIVACY = "Privacy Review"
 TEAMS = (FRONT_DESK, BILLING, CLINICAL, PRIVACY)  # ensured by ticket_setup.setup
 
-# category -> (team, priority, HD Ticket Type); the ticket types are Helpdesk 16.1.0 install defaults.
+# category -> (team, priority, HD Ticket Type), the stored type per expected-records.md section 1.
 CATEGORY_DEFAULTS: dict[str, tuple[str, str, str]] = {
 	"faq": (FRONT_DESK, "Low", "Question"),
-	"booking": (FRONT_DESK, "Medium", "Question"),
-	"billing_complaint": (BILLING, "Medium", "Incident"),
+	"booking": (FRONT_DESK, "Medium", "Booking"),
+	"billing_complaint": (BILLING, "Medium", "Complaint"),
 	"ambiguous": (FRONT_DESK, "Medium", "Unspecified"),
-	"sensitive": (PRIVACY, "High", "Incident"),
-	ESCALATION: (FRONT_DESK, "High", "Incident"),
+	"sensitive": (PRIVACY, "High", "Privacy"),
+	ESCALATION: (FRONT_DESK, "High", "Unspecified"),
 }
 # Stored on HD Ticket.ticket_type for every critical (resort emergency) decision. A native HD Ticket
 # Type, created by ticket_setup.setup (contract acc-receptionist/1, expected-records.json).
@@ -242,7 +242,7 @@ def route(category: str, text: str) -> Decision:
 		team, priority, ticket_type, critical = CLINICAL, "Urgent", CRITICAL_TICKET_TYPE, True
 		rules.append("critical_terms")
 	elif category == "sensitive" or _SENSITIVE.search(normalized):
-		team, ticket_type = PRIVACY, "Incident"
+		team, ticket_type = PRIVACY, "Privacy"
 		priority = max_priority(priority, "High")
 		rules.append("sensitive_terms")
 	if _REPEAT.search(normalized):

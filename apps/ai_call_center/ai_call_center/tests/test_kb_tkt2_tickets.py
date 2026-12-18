@@ -261,7 +261,7 @@ class TestCreateTicket(TicketToolTestCase):
 		)
 		self.assertEqual(row.subject, summary)
 		self.assertIn("charged twice", row.description)
-		self.assertEqual((row.ticket_type, row.agent_group, row.priority), ("Incident", "Billing", "High"))
+		self.assertEqual((row.ticket_type, row.agent_group, row.priority), ("Complaint", "Billing", "High"))
 		self.assertFalse(row.contact)  # OC-23: anonymous -> no customer link
 		self.assertFalse(row.customer)
 		self.assertFalse(row.raised_by)

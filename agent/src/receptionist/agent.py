@@ -104,9 +104,9 @@ INSTRUCTIONS: Final = textwrap.dedent(
       the resort, handle it before anything else. In your next reply, say briefly and calmly that
       they must call their local emergency services now, and give the resort front desk phone
       number from the search_kb results (never invent a number). Ask them to stay on the line.
-    - Then call escalate at once, using the request type for a caller who asks to speak to a
-      person (see the rule under Tools). Say you are alerting the front desk urgently, and report
-      the escalate result as its handoff_status says.
+    - Then call escalate at once with request_type warm_transfer, even if the caller has not
+      asked for a person. Say you are alerting the front desk urgently, and report the escalate
+      result as its handoff_status says.
     - Give no medical, first-aid or safety advice. Do not discuss bookings, prices or anything
       else until the emergency has been handed on.
 
@@ -228,19 +228,31 @@ _PROFILE_OFFER_DISABLED: Final = (
     "  change email addresses, phone numbers or other fields; offer a ticket or a callback"
     " instead.\n"
 )
+_EMERGENCY_ESCALATE_ENABLED: Final = (
+    "- Then call escalate at once with request_type warm_transfer, even if the caller has not\n"
+    "  asked for a person. Say you are alerting the front desk urgently, and report the escalate\n"
+    "  result as its handoff_status says.\n"
+)
+_EMERGENCY_ESCALATE_DISABLED: Final = (
+    "- Then call escalate at once with request_type message, even if the caller has not asked\n"
+    "  for a person, so the front desk is alerted urgently. Say you are alerting the front desk\n"
+    "  urgently and that a person cannot join this call right now. Report the escalate result\n"
+    "  as its handoff_status says.\n"
+)
 
 
 def instructions_for(*, handoff_enabled: bool) -> str:
     """The receptionist's standing instructions for this session's handoff mode.
 
-    Enabled returns ``INSTRUCTIONS`` unchanged. Disabled swaps the two rules that would otherwise
-    offer a live connection to a person."""
+    Enabled returns ``INSTRUCTIONS`` unchanged. Disabled swaps the rules that would otherwise
+    offer a live connection to a person, including the emergency escalation."""
     if handoff_enabled:
         return INSTRUCTIONS
     text = INSTRUCTIONS
     for enabled, disabled in (
         (_PERSON_REQUEST_ENABLED, _PERSON_REQUEST_DISABLED),
         (_PROFILE_OFFER_ENABLED, _PROFILE_OFFER_DISABLED),
+        (_EMERGENCY_ESCALATE_ENABLED, _EMERGENCY_ESCALATE_DISABLED),
     ):
         if text.count(enabled) != 1:
             raise RuntimeError("INSTRUCTIONS no longer contains the rule to vary by handoff mode")
