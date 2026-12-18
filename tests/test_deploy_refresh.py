@@ -1054,9 +1054,10 @@ def test_realtime_site_port_invalid_published_port_fails_with_rollback(sandbox: 
 
 # ---- Hub header overlay (deploy/hub-https/RUNBOOK.md, section 3a(b))
 #
-# refresh.sh and create-site.sh carry the same block (BEGIN/END markers). It sets HDR_OVERLAY_ARGS to
-# either nothing or "-f <overlay>". refresh.sh sends every compose call through dc_run; create-site.sh
-# appends the args to FRAPPE_COMPOSE. The tests run the real text of both blocks.
+# refresh.sh and create-site.sh carry the same block (BEGIN/END markers). It sets
+# HDR_OVERLAY_ARGS to either nothing or "-f <overlay>". refresh.sh sends every compose call
+# through dc_run; create-site.sh appends the args to FRAPPE_COMPOSE. The tests run the real
+# text of both blocks.
 
 HDR_BEGIN = "# BEGIN hub-https header overlay"
 HDR_END = "# END hub-https header overlay"
@@ -1111,7 +1112,7 @@ def test_header_overlay_is_in_every_compose_call_when_present(sandbox: Sandbox) 
     assert any("--force-recreate" in line and "frontend" in line for line in calls), calls
     # Git Bash reports $HOME as /tmp/..., so the path is matched by its relative suffix.
     suffix = HDR_OVERLAY_REL.as_posix()
-    assert [line for line in calls if f"-f " not in line or suffix not in line] == [], calls
+    assert [line for line in calls if "-f " not in line or suffix not in line] == [], calls
 
 
 @needs_bash
@@ -1136,7 +1137,7 @@ def test_header_notice_names_the_file_and_prints_no_path(sandbox: Sandbox) -> No
 
 
 def _run_create_site_overlay(home: Path) -> subprocess.CompletedProcess[str]:
-    """create-site.sh overlay block and its append line, run with a stand-in FRAPPE_COMPOSE array."""
+    """create-site.sh overlay block and its append line, run with a stand-in FRAPPE_COMPOSE."""
     assert BASH is not None
     append = 'FRAPPE_COMPOSE+=("${HDR_OVERLAY_ARGS[@]}")'
     assert append in CREATE_SITE_TEXT
