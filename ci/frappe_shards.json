@@ -180,7 +180,7 @@
       "seconds": 2
     },
     "ai_call_center.tests.test_kb_tkt2_tickets": {
-      "tests": 27,
+      "tests": 29,
       "seconds": 59
     },
     "ai_call_center.tests.test_kb_token_search": {

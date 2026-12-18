@@ -369,6 +369,7 @@ class Receptionist(Agent):
         request_type: EscalationRequestType,
         summary: str,
         existing_ticket_id: str | None = None,
+        category: TicketCategory = "ambiguous",
     ) -> str:
         """Ask for a person to help the caller.
 
@@ -380,6 +381,8 @@ class Receptionist(Agent):
             summary: A brief neutral summary of what the caller needs.
             existing_ticket_id: Only when the caller refers to one of their own existing
                 tickets; leave empty otherwise.
+            category: What the request is about: faq, booking, billing_complaint, ambiguous
+                or sensitive. Use ambiguous when none fits.
         """
         return await tools.escalate(
             self._frappe,
@@ -389,6 +392,7 @@ class Receptionist(Agent):
             existing_ticket_id,
             warm_tickets=self._warm_tickets,
             handoff_enabled=self._handoff_enabled,
+            category=category,
         )
 
     async def _escalate_without_handoff(
@@ -396,6 +400,7 @@ class Receptionist(Agent):
         request_type: EscalationRequestTypeNoHandoff,
         summary: str,
         existing_ticket_id: str | None = None,
+        category: TicketCategory = "ambiguous",
     ) -> str:
         """Ask for a person to follow up for the caller. Nobody can join this call right now.
 
@@ -412,6 +417,8 @@ class Receptionist(Agent):
             summary: A brief neutral summary of what the caller needs.
             existing_ticket_id: Only when the caller refers to one of their own existing
                 tickets; leave empty otherwise.
+            category: What the request is about: faq, booking, billing_complaint, ambiguous
+                or sensitive. Use ambiguous when none fits.
         """
         return await tools.escalate(
             self._frappe,
@@ -421,6 +428,7 @@ class Receptionist(Agent):
             existing_ticket_id,
             warm_tickets=self._warm_tickets,
             handoff_enabled=False,
+            category=category,
         )
 
     @function_tool

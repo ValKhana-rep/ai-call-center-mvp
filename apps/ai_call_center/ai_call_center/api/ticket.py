@@ -331,12 +331,12 @@ def escalate(
 	type of a new ticket; on an existing ticket the type changes only to ``Safety`` (critical terms)."""
 	caller = current_caller()
 	handoff = HANDOFF_STATUS[request_type]
-	category = category or ticket_rules.DEFAULT_ESCALATION_CATEGORY
+	claimed = category or ticket_rules.DEFAULT_ESCALATION_CATEGORY
 	payload = {
 		"request_type": request_type,
 		"summary": summary,
 		"existing_ticket_id": existing_ticket_id,
-		"category": category,
+		"category": claimed,
 	}
 
 	def result(op: Any, name: str) -> dict[str, Any]:
@@ -351,7 +351,7 @@ def escalate(
 		return data
 
 	def execute_new(op: Any) -> journal.DomainResult:
-		decision = ticket_rules.route_escalation(category, summary)
+		decision = ticket_rules.route_escalation(claimed, summary)
 		name = _insert_ticket(
 			op,
 			subject=summary,
@@ -368,7 +368,7 @@ def escalate(
 		row = _scoped_ticket(caller, str(existing_ticket_id), lock=True)
 		if row.status_category == CLOSED_CATEGORY:
 			raise PolicyRefused("ticket_not_open")
-		decision = ticket_rules.route_escalation(category, summary)
+		decision = ticket_rules.route_escalation(claimed, summary)
 		priority = ticket_rules.max_priority(row.priority or "Low", decision.priority)
 		updates: dict[str, Any] = {
 			"priority": priority,
@@ -381,7 +381,8 @@ def escalate(
 			"ai_handoff_status": [row.ai_handoff_status, handoff],
 			"rules": [ticket_rules.RULES_VERSION, *decision.rules],
 		}
-		if decision.critical:  # the safety flag is the pair Safety + Urgent (expected-records.md section 1)
+		# The safety flag is the pair Safety + Urgent (expected-records.md section 1).
+		if decision.critical:
 			updates["ticket_type"] = ticket_rules.CRITICAL_TICKET_TYPE
 			diff["ticket_type"] = [row.ticket_type, ticket_rules.CRITICAL_TICKET_TYPE]
 		with ticket_guard.ai_ticket_write():

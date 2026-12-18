@@ -93,7 +93,7 @@ async def test_same_key_different_payload_is_an_idempotency_conflict(
 TOOL_ARGUMENTS = {
     "search_kb": ["query"],
     "create_ticket": ["category", "issue", "summary"],
-    "escalate": ["existing_ticket_id", "request_type", "summary"],
+    "escalate": ["category", "existing_ticket_id", "request_type", "summary"],
     # Booking (docs/12 §2): the confirmation token, the session and the customer are runtime- or
     # server-owned; `confirm_booking_choice` is not a model tool at all.
     "find_slots": ["local_date", "resource_id", "service_code"],

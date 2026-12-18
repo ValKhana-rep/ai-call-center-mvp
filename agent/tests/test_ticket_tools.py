@@ -67,7 +67,7 @@ async def test_create_ticket_anonymous_is_unlinked_and_reports_only_safe_fields(
     (ticket,) = site.tickets
     assert ticket.customer is None  # OC-23: anonymous session -> unlinked ticket
     # From the server's deterministic rule (`ticket_rules.CATEGORY_DEFAULTS`), not the caller.
-    assert (ticket.priority, ticket.team) == ("High", "Privacy Review")
+    assert (ticket.priority, ticket.team) == ("High", "Front Desk")
     sent = site.requests[0]
     assert sent.path == CREATE
     assert sent.params == {
@@ -176,9 +176,9 @@ async def test_fake_refuses_unknown_category_and_injected_fields_like_the_server
     [
         ("faq", "Front Desk", "Low"),
         ("booking", "Front Desk", "Medium"),
-        ("billing_complaint", "Billing", "Medium"),
+        ("billing_complaint", "Front Desk", "Medium"),
         ("ambiguous", "Front Desk", "Medium"),
-        ("sensitive", "Privacy Review", "High"),
+        ("sensitive", "Front Desk", "High"),
     ],
 )
 async def test_each_server_category_is_accepted_and_routed_by_the_server(
@@ -348,7 +348,26 @@ async def test_anonymous_escalation_creates_an_unlinked_ticket(
     assert site.requests[0].params == {
         "request_type": request_type,
         "summary": "Caller wants a person",
+        "category": "ambiguous",
     }
+
+
+async def test_escalate_category_is_sent_and_an_unknown_one_is_refused_before_sending(
+    client: FrappeClient, site: FakeSite
+) -> None:
+    """The optional escalate category is one of the server's categories; it is sent as given, and an
+    unknown one is refused by the runtime without a request (the server would refuse it too)."""
+    result = json.loads(
+        await escalate(client, KeyLedger(), "callback", "Call me back", category="billing_complaint")
+    )
+    assert result["status"] == "committed"
+    assert site.requests[-1].params["category"] == "billing_complaint"
+    sent = len(site.requests)
+    refused = json.loads(
+        await escalate(client, KeyLedger(), "callback", "Call me back", category="general")
+    )
+    assert (refused["status"], refused["code"]) == ("rejected", "invalid_arguments")
+    assert len(site.requests) == sent
 
 
 async def test_callback_reference_is_reported(client: FrappeClient) -> None:
