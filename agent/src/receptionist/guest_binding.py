@@ -51,11 +51,10 @@ class GuestLedgerBinder:
                 reservation_id=job.reservation_id,
                 call_key=view.room,
                 guest_identity=view.identity,
-                limit_s=float(min(view.reserved_minutes * 60, GLOBAL_MAX_CALL_S)),
+                limit_s=float(min(view.max_call_s, view.reserved_minutes * 60, GLOBAL_MAX_CALL_S)),
                 context_ref=job.context_ref,
                 minted_at=datetime.fromtimestamp(view.created_at, UTC),
-                # Stays "none" until S1-3a records the campaign JWT kind (limitation L-2).
-                admission_kind="none",
+                admission_kind=view.kind,
             )
         except Exception as exc:  # the class only: the text could carry a reference
             logger.warning("call binding failed (%s)", type(exc).__name__)
