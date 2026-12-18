@@ -472,7 +472,12 @@ def transcript_has_permission(doc: Any, ptype: str = "read", user: str | None = 
 		ticket = _ticket_of(doc)
 		if not ticket:
 			return False
-		return bool(frappe.has_permission(TICKET_DOCTYPE, "write", doc=ticket, user=user, print_logs=False))
+		# The pinned ``frappe.has_permission`` has no ``print_logs``; the permissions module takes it.
+		return bool(
+			frappe.permissions.has_permission(
+				TICKET_DOCTYPE, "write", doc=ticket, user=user, print_logs=False
+			)
+		)
 	return False
 
 
