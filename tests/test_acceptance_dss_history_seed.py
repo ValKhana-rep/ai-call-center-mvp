@@ -76,7 +76,7 @@ def _backend(fail_insert_at: int | None = None) -> InMemoryBackend:
 
 def _marker(tmp_path: Path, taken: dt.datetime | None = None, site: str = SITE) -> str:
     when = NOW - dt.timedelta(hours=1) if taken is None else taken
-    path = tmp_path / "marker.json"
+    path = tmp_path / f"marker-{site}-{when:%Y%m%d%H%M%S}.json"
     path.write_text(
         json.dumps({"site": site, "taken_at": when.strftime("%Y-%m-%dT%H:%M:%SZ")}),
         encoding="utf-8",

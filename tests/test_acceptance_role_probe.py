@@ -495,7 +495,11 @@ def test_load_probe_logins_names_only() -> None:
     assert load_probe_logins({}, None, ["d05"]) == {}
 
 
-def test_cookie_session_opener_is_isolated_and_never_redirects() -> None:
+def test_cookie_session_opener_is_isolated_and_never_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With an environment proxy set, the default env-proxy handler (http_open) would appear.
+    monkeypatch.setenv("http_proxy", "http://proxy.invalid:3128")
     first = acc_client.cookie_session_opener()
     second = acc_client.cookie_session_opener()
     assert first is not second
@@ -506,7 +510,9 @@ def test_cookie_session_opener_is_isolated_and_never_redirects() -> None:
         assert len(cookies) == 1
         jars.append(cookies[0].cookiejar)
         proxies = [h for h in handlers if isinstance(h, urllib.request.ProxyHandler)]
-        assert any(vars(h)["proxies"] == {} for h in proxies)
+        # build_opener skips its env-proxy default when given ProxyHandler({}), and add_handler
+        # drops that empty handler because it has no *_open hooks, so no proxy handler is installed.
+        assert not proxies
         assert any(isinstance(h, acc_client._NoRedirect) for h in handlers)
     assert jars[0] is not jars[1]
 
@@ -598,6 +604,7 @@ def test_d05_reaching_insights_fails_and_crm_follows_the_council(
 
     site = _site()
     site.users[D05]["apps"].add("/crm")
+    site.users[AGENT_OTHER]["apps"].add("/crm")  # the council answer covers every plain Agent
     run_id = "p17-crm-council"
     council = ("--council", "agent_reaches_crm=true")
     assert _probe(monkeypatch, tmp_path, site, run_id, *council) == 0
