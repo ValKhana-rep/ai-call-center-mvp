@@ -22,6 +22,20 @@ import { makeRedactor } from "../lib/redact.mjs";
 import { loadScenario, maxCallSecondsRange } from "../lib/scenario.mjs";
 import { formatT, createCallClock, T_FORMAT } from "../lib/callclock.mjs";
 
+// Ledger tests model settled calls with no usage deviation: each finalized entry is reconciled to its own charge, so the
+// Sol r11 / Hydrogen r2 refusal (an unreconciled finalized entry) only fires in the tests that build that state on purpose.
+const reconcileOwn = (path) => {
+  for (const h of readCounter(path).history) {
+    if (h && h.status !== IN_PROGRESS && h.usage_reconciled !== true) reconcileAhUsage(path, h.reservation_id, { measuredUsd: h.usd ?? 0 });
+  }
+};
+const canaryUnreconciled = (path) => {
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 });
+  return r;
+};
+const finalizeAh = (path, id, opts) => { const r = finalizeAhReservation(path, id, opts); reconcileOwn(path); return r; };
+const settleAh = (path, id, opts) => { const r = settleAhRun(path, id, opts); reconcileOwn(path); return r; };
 const dir = () => mkdtempSync(join(tmpdir(), "ah-ledger-"));
 const ahLedger = (extra = {}) => {
   const path = join(dir(), "call-counter.json");
@@ -38,14 +52,14 @@ const legacyLedger = () => {
 // Reserve, then finalize DONE with the given measured minutes (default 0). Returns the reservation.
 const runOne = (path, { callId = "AH-01", round = 1, seconds = 360, minutes = 0 } = {}) => {
   const r = reserveAhCall(path, { callId, round, worstCaseSeconds: seconds });
-  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes });
+  finalizeAh(path, r.reservationId, { status: DONE, minutes });
   // The canary is followed by a zero measured bound (Sol r11 finding 2), so later reservations are not refused for lack of one.
   // A zero bound adds no charge: the planning rate and every earlier expectation stay unchanged.
   if (callId === "AH-01") recordAhMeasuredBound(path, r.reservationId, { callId, usd: 0, reservedMinutes: seconds / 60 + 0.5 });
   return r;
 };
 // Finalize a reservation as FAILED-STOP with a failure reason (the re-run eligibility record).
-const failAh = (path, r, failure) => finalizeAhReservation(path, r.reservationId, { status: FAILED_STOP, rule: STOP_RULE_NAMES[0], minutes: 0, failure });
+const failAh = (path, r, failure) => finalizeAh(path, r.reservationId, { status: FAILED_STOP, rule: STOP_RULE_NAMES[0], minutes: 0, failure });
 
 test("AH worst case: a 6 minute cap costs 0.138 at the spike planning rate (US$0.023 per Gemini-active minute)", () => {
   const w = ahWorstCase({ worstCaseSeconds: 360 });
@@ -106,7 +120,7 @@ test("AH re-run: allowed only for an infra or harness failure with no scenario w
   assert.equal(h[0].rerun_by, re.reservationId, "the failed entry is marked as re-run");
   assert.equal(h[1].rerun_of, r.reservationId);
   assert.equal(h[1].rerun_index, 1);
-  finalizeAhReservation(path, re.reservationId, { status: DONE, minutes: 0 });
+  finalizeAh(path, re.reservationId, { status: DONE, minutes: 0 });
   const s = summarizeAhLedger(path);
   assert.equal(s.calls, 2, "the failed call and its re-run both count");
   assert.equal(s.reruns_used, 1);
@@ -132,7 +146,7 @@ test("AH re-run refused unless the failed call is infra/harness with scenario_wo
   for (const { failure, why } of cases) {
     const path = ahLedger();
     const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-    finalizeAhReservation(path, r.reservationId, { status: FAILED_STOP, rule: STOP_RULE_NAMES[0], minutes: 0, failure });
+    finalizeAh(path, r.reservationId, { status: FAILED_STOP, rule: STOP_RULE_NAMES[0], minutes: 0, failure });
     assert.throws(
       () => reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId }),
       /not an infra\/harness failure/,
@@ -186,7 +200,7 @@ test("AH absolute cap 34: 32 protocol calls plus 2 re-runs (failed stops counted
   r = reserveAhCall(path, { callId: "R4-7", round: 4, worstCaseSeconds: 360, rerunOf: r.reservationId });
   failAh(path, r, { reason: "harness", scenarioWorkStarted: false });
   r = reserveAhCall(path, { callId: "R4-7", round: 4, worstCaseSeconds: 360, rerunOf: r.reservationId });
-  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 });
+  finalizeAh(path, r.reservationId, { status: DONE, minutes: 0 });
   const s = summarizeAhLedger(path);
   assert.equal(s.calls, 34);
   assert.equal(s.calls_remaining, 0);
@@ -222,7 +236,7 @@ test("AH re-run is not a protocol slot: it is outside the round's 8 and counts o
   const r = reserveAhCall(path, { callId: "R1-0", round: 1, worstCaseSeconds: 360 });
   failAh(path, r, { reason: "infra", scenarioWorkStarted: false });
   const re = reserveAhCall(path, { callId: "R1-0", round: 1, worstCaseSeconds: 360, rerunOf: r.reservationId });
-  finalizeAhReservation(path, re.reservationId, { status: DONE, minutes: 0 });
+  finalizeAh(path, re.reservationId, { status: DONE, minutes: 0 });
   for (let i = 1; i < 8; i++) runOne(path, { callId: `R1-${i}`, round: 1 });
   const s = summarizeAhLedger(path);
   assert.equal(s.per_round[1], 8, "the failed call and seven more are the round's eight protocol slots");
@@ -240,15 +254,15 @@ test("AH round must be 1-4; a missing or fractional round is refused", () => {
 
 test("AH worst-case refusal: a call that cannot fit under the US$6.50 stop line is refused, not skipped", () => {
   // 6.361 + 0.138 (6 min) = 6.499 fits; 6.361 + 0.161 (7 min) = 6.522 does not.
-  const path = ahLedger({ calls: 1, est_cost_usd: 6.361, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 6.361 }] });
+  const path = ahLedger({ calls: 1, est_cost_usd: 6.361, history: [{ call: "prev", reservation_id: "p", usage_reconciled: true, status: DONE, round: 1, minutes: 0, usd: 6.361 }] });
   reserveAhCall(path, { callId: "fits", round: 2, worstCaseSeconds: 360 });
-  finalizeAhReservation(path, readCounter(path).history[1].reservation_id, { status: DONE, minutes: 0 });
+  finalizeAh(path, readCounter(path).history[1].reservation_id, { status: DONE, minutes: 0 });
   assert.throws(() => reserveAhCall(path, { callId: "too-long", round: 2, worstCaseSeconds: 420 }), CampaignStopAndReport);
   assert.equal(readCounter(path).calls, 2, "the refused call is not counted");
 });
 
 test("AH stop-and-report at US$6.361 (finding 4): a 7-minute attempt is refused and persists campaign_halt; a following 6-minute attempt is ALSO refused", () => {
-  const path = ahLedger({ calls: 1, est_cost_usd: 6.361, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 6.361 }] });
+  const path = ahLedger({ calls: 1, est_cost_usd: 6.361, history: [{ call: "prev", reservation_id: "p", usage_reconciled: true, status: DONE, round: 1, minutes: 0, usd: 6.361 }] });
   assert.throws(() => reserveAhCall(path, { callId: "seven", round: 2, worstCaseSeconds: 420 }), CampaignStopAndReport);
   let s = readCounter(path);
   assert.equal(s.calls, 1, "the refused attempt is not counted");
@@ -267,7 +281,7 @@ test("AH stop-and-report at US$6.361 (finding 4): a 7-minute attempt is refused 
 
 test("AH stop line: a projection of exactly US$6.50 is refused (reaches, not only exceeds)", () => {
   // 6.362 + 0.138 = 6.500: reaches the stop line.
-  const path = ahLedger({ calls: 1, est_cost_usd: 6.362, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 6.362 }] });
+  const path = ahLedger({ calls: 1, est_cost_usd: 6.362, history: [{ call: "prev", reservation_id: "p", usage_reconciled: true, status: DONE, round: 1, minutes: 0, usd: 6.362 }] });
   assert.throws(() => reserveAhCall(path, { callId: "x", round: 2, worstCaseSeconds: 360 }), CampaignStopAndReport);
   assert.equal(readCounter(path).campaign_halt.kind, "stop-and-report");
 });
@@ -275,7 +289,7 @@ test("AH stop line: a projection of exactly US$6.50 is refused (reaches, not onl
 test("AH overrun (finding 1): elapsed time past the reservation is HALTED, charged as measured (not clamped), and persisted", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  const out = settleAhRun(path, r.reservationId, { logComplete: true, minutes: 7.5 });
+  const out = settleAh(path, r.reservationId, { logComplete: true, minutes: 7.5 });
   assert.equal(out.recorded, true);
   assert.equal(out.halt, HALTED);
   const s = readCounter(path);
@@ -290,7 +304,7 @@ test("AH overrun (finding 1): elapsed time past the reservation is HALTED, charg
 test("AH settle with elapsed time inside the reservation records DONE with the real minutes (no false halt)", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  const out = settleAhRun(path, r.reservationId, { logComplete: true, minutes: 5.9 });
+  const out = settleAh(path, r.reservationId, { logComplete: true, minutes: 5.9 });
   assert.equal(out.halt, null);
   assert.equal(readCounter(path).history[0].status, DONE);
   assert.equal(readCounter(path).campaign_halt, undefined);
@@ -299,7 +313,7 @@ test("AH settle with elapsed time inside the reservation records DONE with the r
 test("AH uncertain shutdown (finding 1): the held run charges the worst case and persists campaign_halt", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  const out = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 2 });
+  const out = settleAh(path, r.reservationId, { logComplete: false, minutes: 2 });
   assert.equal(out.halt, HALTED);
   const s = readCounter(path);
   assert.equal(s.history[0].charged_worst_case, true);
@@ -310,7 +324,7 @@ test("AH uncertain shutdown (finding 1): the held run charges the worst case and
 test("AH pre-work failure with positive coverage is re-run eligible; without it the failure is held_for_review and never re-run (finding 3)", () => {
   const held = ahLedger();
   const h = reserveAhCall(held, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  const out = settleAhRun(held, h.reservationId, { logComplete: false, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
+  const out = settleAh(held, h.reservationId, { logComplete: false, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
   assert.equal(out.recorded, true);
   const e = readCounter(held).history[0];
   assert.equal(e.status, FAILED_STOP);
@@ -321,16 +335,16 @@ test("AH pre-work failure with positive coverage is re-run eligible; without it 
 
   const clean = ahLedger();
   const c = reserveAhCall(clean, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  settleAhRun(clean, c.reservationId, { logComplete: true, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
+  settleAh(clean, c.reservationId, { logComplete: true, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
   assert.equal(reserveAhCall(clean, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: c.reservationId }).calls, 2);
 });
 
 test("AH hard stop: a reservation that would pass US$7.50 is refused as a hard stop; exactly 7.50 is only stop-and-report", () => {
   // 7.40 + 0.138 = 7.538 passes the hard stop.
-  const over = ahLedger({ calls: 1, est_cost_usd: 7.4, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 7.4 }] });
+  const over = ahLedger({ calls: 1, est_cost_usd: 7.4, history: [{ call: "prev", reservation_id: "p", usage_reconciled: true, status: DONE, round: 1, minutes: 0, usd: 7.4 }] });
   assert.throws(() => reserveAhCall(over, { callId: "x", round: 2, worstCaseSeconds: 360 }), CampaignHardStop);
   // 7.362 + 0.138 = 7.500 does not pass the hard stop, but it is past the US$6.50 stop line.
-  const exact = ahLedger({ calls: 1, est_cost_usd: 7.362, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 7.362 }] });
+  const exact = ahLedger({ calls: 1, est_cost_usd: 7.362, history: [{ call: "prev", reservation_id: "p", usage_reconciled: true, status: DONE, round: 1, minutes: 0, usd: 7.362 }] });
   assert.throws(() => reserveAhCall(exact, { callId: "x", round: 2, worstCaseSeconds: 360 }), CampaignStopAndReport);
   assert.throws(() => reserveAhCall(exact, { callId: "x", round: 2, worstCaseSeconds: 360 }), (e) => !(e instanceof CampaignHardStop));
 });
@@ -350,14 +364,14 @@ test("AH minutes and cost are tracked from measured minutes, never above the res
   assert.equal(s.minutes_used, 2.5);
   assert.equal(s.est_cost_usd, 0.0575);
   const r = reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 420 });
-  assert.throws(() => finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 7.5 }), /exceed the reserved worst case/);
+  assert.throws(() => finalizeAh(path, r.reservationId, { status: DONE, minutes: 7.5 }), /exceed the reserved worst case/);
   assert.equal(readCounter(path).history[1].status, IN_PROGRESS, "a refused finalize leaves the entry in progress");
 });
 
 test("AH FAILED-STOP still counts as a call, is charged, and halts the next reservation", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  finalizeAhReservation(path, r.reservationId, { status: FAILED_STOP, rule: STOP_RULE_NAMES[0], minutes: 1 });
+  finalizeAh(path, r.reservationId, { status: FAILED_STOP, rule: STOP_RULE_NAMES[0], minutes: 1 });
   const s = summarizeAhLedger(path);
   assert.equal(s.calls, 1, "the failed stop counts");
   assert.equal(s.minutes_used, 1, "the failed stop is charged");
@@ -368,16 +382,16 @@ test("AH FAILED-STOP still counts as a call, is charged, and halts the next rese
 test("AH finalize is by reservation id, refuses an unknown rule, and cannot finalize twice", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  assert.throws(() => finalizeAhReservation(path, "nope", { status: DONE }), /not found/);
-  assert.throws(() => finalizeAhReservation(path, r.reservationId, { status: FAILED_STOP, rule: "made_up_rule" }), /unknown stop rule/);
-  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 });
-  assert.throws(() => finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 }), /not in progress/);
+  assert.throws(() => finalizeAh(path, "nope", { status: DONE }), /not found/);
+  assert.throws(() => finalizeAh(path, r.reservationId, { status: FAILED_STOP, rule: "made_up_rule" }), /unknown stop rule/);
+  finalizeAh(path, r.reservationId, { status: DONE, minutes: 0 });
+  assert.throws(() => finalizeAh(path, r.reservationId, { status: DONE, minutes: 0 }), /not in progress/);
 });
 
 test("AH settle: a run whose log coverage is not established holds the call, charges the worst case and halts", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  const out = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 1 });
+  const out = settleAh(path, r.reservationId, { logComplete: false, minutes: 1 });
   assert.equal(out.recorded, false);
   assert.equal(out.halted, true);
   assert.ok(existsSync(haltPathFor(path)), "halt marker written");
@@ -391,14 +405,14 @@ test("AH settle: a run whose log coverage is not established holds the call, cha
 test("AH settle: a held-at-worst entry cannot be finalized again, so the charge is never doubled", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  settleAhRun(path, r.reservationId, { logComplete: false });
-  assert.throws(() => finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 }), /owner resolution/);
+  settleAh(path, r.reservationId, { logComplete: false });
+  assert.throws(() => finalizeAh(path, r.reservationId, { status: DONE, minutes: 0 }), /owner resolution/);
 });
 
 test("AH settle: a clean DONE run is recorded with the measured minutes", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  const out = settleAhRun(path, r.reservationId, { logComplete: true, minutes: 3 });
+  const out = settleAh(path, r.reservationId, { logComplete: true, minutes: 3 });
   assert.equal(out.recorded, true);
   assert.equal(summarizeAhLedger(path).minutes_used, 3);
 });
@@ -406,7 +420,7 @@ test("AH settle: a clean DONE run is recorded with the measured minutes", () => 
 test("AH settle with no measurement charges the reserved worst case (never an under-count)", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  settleAhRun(path, r.reservationId, { logComplete: true });
+  settleAh(path, r.reservationId, { logComplete: true });
   assert.equal(summarizeAhLedger(path).minutes_used, 6);
 });
 
@@ -490,7 +504,7 @@ test("reads a ledger back for the cost report without writing it", () => {
 test("AH pre-work failure: settled as FAILED-STOP with no rule, failure_reason and scenario_work_started recorded", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  const out = settleAhRun(path, r.reservationId, { logComplete: true, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
+  const out = settleAh(path, r.reservationId, { logComplete: true, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
   assert.equal(out.recorded, true, "a pre-work failure is recorded, not held");
   assert.equal(out.halted, true);
   const e = readCounter(path).history[0];
@@ -507,7 +521,7 @@ test("AH pre-work failure: settled as FAILED-STOP with no rule, failure_reason a
 test("AH pre-work failure: a stop rule wins, so no failure reason is recorded and the call is not re-runnable", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  settleAhRun(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: false, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
+  settleAh(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: false, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
   const e = readCounter(path).history[0];
   assert.equal(e.stop_rule, STOP_RULE_NAMES[0]);
   assert.equal(e.failure_reason, undefined, "a provider stop is never recorded as an infra failure");
@@ -524,7 +538,7 @@ test("AH pre-work failure: only infra or harness with scenario work not started 
   ]) {
     const path = ahLedger();
     const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-    assert.throws(() => finalizeAhReservation(path, r.reservationId, { status: FAILED_STOP, rule: null, minutes: 0, failure }), /unknown stop rule/, JSON.stringify(failure));
+    assert.throws(() => finalizeAh(path, r.reservationId, { status: FAILED_STOP, rule: null, minutes: 0, failure }), /unknown stop rule/, JSON.stringify(failure));
     assert.equal(readCounter(path).history[0].status, IN_PROGRESS, "a refused finalize leaves the entry in progress");
   }
 });
@@ -532,7 +546,7 @@ test("AH pre-work failure: only infra or harness with scenario work not started 
 test("AH settle without a stop or a failure still holds an uncovered run (no pre-work record)", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  const out = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 0, failure: null });
+  const out = settleAh(path, r.reservationId, { logComplete: false, minutes: 0, failure: null });
   assert.equal(out.recorded, false);
   assert.equal(readCounter(path).history[0].status, IN_PROGRESS);
 });
@@ -542,7 +556,7 @@ test("settleAhRun: 8 min measured against a 6.5 min reservation with missing cov
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 390 });
   assert.equal(readCounter(path).history.find((h) => h.reservation_id === r.reservationId).worst_case_minutes, 6.5);
-  const fin = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 8 });
+  const fin = settleAh(path, r.reservationId, { logComplete: false, minutes: 8 });
   assert.equal(fin.recorded, true);
   assert.equal(fin.halt, HALTED);
   const state = readCounter(path);
@@ -555,7 +569,7 @@ test("settleAhRun: 8 min measured against a 6.5 min reservation with missing cov
 test("settleAhRun: an overrun on the pre-work failure path (no coverage) is also charged in full and halts", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 390 });
-  const fin = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 8, failure: { reason: "infra", scenarioWorkStarted: false } });
+  const fin = settleAh(path, r.reservationId, { logComplete: false, minutes: 8, failure: { reason: "infra", scenarioWorkStarted: false } });
   assert.equal(fin.halt, HALTED);
   const state = readCounter(path);
   assert.equal(state.minutes_used, 8);
@@ -565,7 +579,7 @@ test("settleAhRun: an overrun on the pre-work failure path (no coverage) is also
 test("settleAhRun: missing coverage without an overrun still holds the reservation at worst case and halts", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 390 });
-  const fin = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 3 });
+  const fin = settleAh(path, r.reservationId, { logComplete: false, minutes: 3 });
   assert.equal(fin.halt, HALTED);
   const state = readCounter(path);
   assert.equal(state.minutes_used, 6.5, "held at the worst case, which is at least the measured 3 minutes");
@@ -608,7 +622,7 @@ test("hard close: a graceful close that hangs is force-terminated by the deadlin
   assert.equal(outcome.closed, false, "a forced termination is never a confirmed shutdown");
   assert.equal(outcome.killed, true);
   // run-call.mjs: an unconfirmed shutdown makes the log coverage false, so the reservation is settled as not covered.
-  const fin = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 3 });
+  const fin = settleAh(path, r.reservationId, { logComplete: false, minutes: 3 });
   assert.equal(fin.halt, HALTED, "the ledger halts");
   assert.ok(readCounter(path).campaign_halt);
 });
@@ -631,7 +645,7 @@ test("hard close: a graceful close that rejects is force-terminated, and a clean
 test("AH stop rule with unproven shutdown or coverage: worst case charged, campaign_halt recorded, stop reason kept", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  const out = settleAhRun(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: false, minutes: 1 });
+  const out = settleAh(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: false, minutes: 1 });
   const s = readCounter(path);
   const e = s.history[0];
   assert.equal(e.status, "FAILED-STOP");
@@ -646,7 +660,7 @@ test("AH stop rule with unproven shutdown or coverage: worst case charged, campa
 test("AH stop rule with proven shutdown and coverage keeps the measured minutes and records no halt", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  settleAhRun(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: true, minutes: 1 });
+  settleAh(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: true, minutes: 1 });
   const s = readCounter(path);
   assert.equal(s.history[0].stop_rule, STOP_RULE_NAMES[0]);
   assert.ok(s.history[0].minutes < s.history[0].worst_case_minutes, "the measured minutes are charged");
@@ -673,7 +687,7 @@ test("shared shutdown: a stop that started close() and a deadline that calls aga
   assert.equal(fromDeadline.killed, true);
   assert.deepEqual(child.killed, ["SIGKILL"]);
   // run-call.mjs: the unproven shutdown takes the worst-case charge and campaign_halt, and keeps the stop reason.
-  const fin = settleAhRun(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: fromDeadline.closed, minutes: 1 });
+  const fin = settleAh(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete: fromDeadline.closed, minutes: 1 });
   assert.equal(fin.halt, HALTED);
   const s = readCounter(path);
   assert.equal(s.history[0].stop_rule, STOP_RULE_NAMES[0]);
@@ -735,7 +749,7 @@ test("monitor failure between reserve and dispatch never clicks Connect, and the
   assert.equal(minted, 0, "no token is minted");
   assert.equal(clicked, 0, "Connect is never clicked");
   // run-call.mjs: the pre-work failure is settled with the reservation held at worst case.
-  settleAhRun(path, r.reservationId, { logComplete: false, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
+  settleAh(path, r.reservationId, { logComplete: false, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
   const e = readCounter(path).history[0];
   assert.equal(e.status, "FAILED-STOP");
   assert.equal(e.held_for_review, true);
@@ -747,7 +761,7 @@ for (const logComplete of [true, false]) {
   test("AH overrun with a provider stop keeps the stop rule and the overrun in one ledger write (logComplete " + logComplete + ")", () => {
     const path = ahLedger();
     const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-    settleAhRun(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete, minutes: 9 });
+    settleAh(path, r.reservationId, { stopRule: STOP_RULE_NAMES[0], logComplete, minutes: 9 });
     const s = readCounter(path);
     const e = s.history[0];
     assert.equal(e.status, "HALTED", "the overrun halts the entry");
@@ -822,7 +836,7 @@ test("monitor loss starts the shared shutdown at once, even while audio capture 
 test("unproven shutdown before scenario work (held for review, no stop rule) records campaign_halt with the worst case", () => {
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  settleAhRun(path, r.reservationId, { logComplete: false, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
+  settleAh(path, r.reservationId, { logComplete: false, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
   const s = readCounter(path);
   const e = s.history[0];
   assert.equal(e.held_for_review, true);
@@ -903,7 +917,7 @@ test("drain after a latched failure is never complete, even when the file is rea
   assert.equal(drained.complete, false, "a latched failure keeps coverage not established");
   const path = ahLedger();
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  settleAhRun(path, r.reservationId, { logComplete: drained.complete, minutes: 1 });
+  settleAh(path, r.reservationId, { logComplete: drained.complete, minutes: 1 });
   assert.notEqual(readCounter(path).history[0].status, "DONE", "the settlement is never DONE");
 });
 
@@ -1295,7 +1309,7 @@ test("operator clear: with no campaign halt it clears nothing; a halt marker fil
 // The canary reserved and finalized DONE, with NO measured bound recorded yet.
 const canaryWithoutBound = (path) => {
   const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
-  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 });
+  finalizeAh(path, r.reservationId, { status: DONE, minutes: 0 });
   return r;
 };
 
@@ -1320,7 +1334,7 @@ test("measured bound is used by every later reservation, not the planning rate (
   assert.deepEqual(recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 0.5, reservedMinutes: 6.5 }), { recorded: true, usd: 0.5 });
   // A 6.5 minute reserved interval: the measured US$0.50 replaces the planning rate (US$0.1495).
   const r = reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 390 });
-  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 });
+  finalizeAh(path, r.reservationId, { status: DONE, minutes: 0 });
   assert.equal(r.worst.usd, 0.5);
   assert.equal(readCounter(path).history.at(-1).worst_case_usd, 0.5);
   assert.equal(readCounter(path).history.at(-1).extra_usd, 0.3505);
@@ -1431,7 +1445,7 @@ test("canary id matches the AH scenario id format (S2-8: AH-01..AH-08)", () => {
 const readEst = (path) => readCounter(path).est_cost_usd;
 test("Hydrogen r1: canary measured at US$3.00 is reconciled into the total; AH-02 admitted (3.00 + 3.00 < 6.50), AH-03 refused", () => {
   const path = ahLedger();
-  const canary = canaryWithoutBound(path); // planned at US$0.138, charged 0 minutes
+  const canary = canaryUnreconciled(path); // planned at US$0.138, charged 0 minutes
   assert.equal(reconcileAhUsage(path, canary.reservationId, { measuredUsd: 3.0 }).usd, 3);
   assert.equal(readEst(path), 3, "the total is raised to the measured canary cost");
   recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 3.0, reservedMinutes: 6.5 });
@@ -1474,7 +1488,7 @@ test("reconciliation refuses an entry that is not finalized", () => {
 
 test("a reconciled total that reaches the stop line persists campaign_halt, so the next call is refused", () => {
   const path = ahLedger();
-  const canary = canaryWithoutBound(path);
+  const canary = canaryUnreconciled(path);
   reconcileAhUsage(path, canary.reservationId, { measuredUsd: 6.6 });
   assert.equal(readCounter(path).campaign_halt.kind, "stop-and-report");
   assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
@@ -1482,7 +1496,7 @@ test("a reconciled total that reaches the stop line persists campaign_halt, so t
 
 test("a settled call with a missing usage line halts the campaign: the reservation is kept and charged, and only an operator clear resumes", () => {
   const path = ahLedger();
-  const canary = canaryWithoutBound(path);
+  const canary = canaryUnreconciled(path);
   assert.deepEqual(haltAhUsageMissing(path, canary.reservationId), { halted: true });
   const state = readCounter(path);
   assert.equal(state.calls, 1, "the reservation is kept and counted");
@@ -1492,4 +1506,72 @@ test("a settled call with a missing usage line halts the campaign: the reservati
   clearAhCampaignHalt(path, "owner reviewed the missing usage line and accepts the reserved cost");
   recordAhMeasuredBound(path, canary.reservationId, { callId: "AH-01", usd: 0.138, reservedMinutes: 6.5 });
   assert.equal(reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }).calls, 2);
+});
+
+// Hydrogen r2: a crash between settle and reconcile leaves a finalized entry unreconciled. The ledger itself refuses.
+import { UnreconciledEntry, recoverAhEntry } from "../lib/counter.mjs";
+test("crash after settle before reconcile: the relaunch refuses, naming the entry and the remedy; the clear refuses too", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(path, r.reservationId, { stopRule: null, logComplete: true, minutes: 6, usageUsd: 2 }); // finalized, NOT reconciled (the "crash")
+  assert.equal(readCounter(path).history[0].usage_reconciled, false, "settle writes the unreconciled marker in the same write");
+  assert.equal(readCounter(path).history[0].usage_evidence_usd, 2, "the usage evidence is saved with the settle");
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), (e) => {
+    assert.ok(e instanceof UnreconciledEntry);
+    assert.match(e.message, new RegExp(r.reservationId));
+    assert.match(e.message, /--reconcile /);
+    return true;
+  });
+  assert.throws(() => clearAhCampaignHalt(path, "owner note that is long enough"), UnreconciledEntry);
+  assert.equal(readCounter(path).calls, 1, "nothing was charged or counted by the refusal");
+});
+
+test("recovery with saved usage evidence: reconciles from the evidence, then the campaign admits calls again", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(path, r.reservationId, { stopRule: null, logComplete: true, minutes: 6, usageUsd: 2 });
+  const out = recoverAhEntry(path, r.reservationId);
+  assert.deepEqual(out, { recovered: true, mode: "evidence", usd: 2, estCostUsd: 2 });
+  assert.equal(readCounter(path).history[0].usage_reconciled, true);
+  assert.equal(readCounter(path).campaign_halt, undefined, "evidence recovery adds no halt");
+  recordAhMeasuredBound(path, r.reservationId, { callId: "AH-01", usd: 2, reservedMinutes: 6.5 });
+  assert.equal(reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }).calls, 2);
+});
+
+test("recovery without usage evidence is conservative: charged at the reserved worst case, halted until an operator clear", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 }); // no usage evidence
+  const out = recoverAhEntry(path, r.reservationId);
+  assert.equal(out.mode, "conservative");
+  assert.equal(out.usd, 0.138, "charged at its reserved worst case");
+  const s = readCounter(path);
+  assert.equal(s.campaign_halt.kind, "usage-missing");
+  assert.equal(s.history[0].usage_source, "conservative-worst-case");
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  clearAhCampaignHalt(path, "owner reviewed the conservative recovery and accepts it");
+  recordAhMeasuredBound(path, r.reservationId, { callId: "AH-01", usd: 0.138, reservedMinutes: 6.5 });
+  assert.equal(reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }).calls, 2);
+});
+
+test("duplicate reconcile is idempotent: the second reconciliation and a recovery of a reconciled entry change nothing", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 });
+  assert.equal(reconcileAhUsage(path, r.reservationId, { measuredUsd: 1.5 }).delta, 1.5);
+  const after = readCounter(path);
+  assert.deepEqual(reconcileAhUsage(path, r.reservationId, { measuredUsd: 9 }), { reconciled: false, usd: 1.5, estCostUsd: 1.5 });
+  assert.deepEqual(recoverAhEntry(path, r.reservationId), { recovered: false, mode: null, usd: 1.5, estCostUsd: 1.5 });
+  assert.deepEqual(readCounter(path), after, "the ledger file is unchanged by the duplicate calls");
+});
+
+test("legacy entry with no reconciliation marker is unreconciled and refuses; a ledger that shows it reconciled admits", () => {
+  const legacy = ahLedger({ calls: 1, est_cost_usd: 0.138, history: [{ call: "AH-01", reservation_id: "legacy-1", round: 1, status: DONE, minutes: 6, usd: 0.138, worst_case_usd: 0.138 }] });
+  assert.throws(() => reserveAhCall(legacy, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), UnreconciledEntry);
+  // Operator recovery of the legacy entry: no saved evidence, so it is charged conservatively and the campaign is halted.
+  assert.equal(recoverAhEntry(legacy, "legacy-1").mode, "conservative");
+  assert.equal(readCounter(legacy).campaign_halt.kind, "usage-missing");
+  const shown = ahLedger({ calls: 1, est_cost_usd: 0.138, history: [{ call: "AH-01", reservation_id: "legacy-2", round: 1, status: DONE, minutes: 6, usd: 0.138, worst_case_usd: 0.138, usage_reconciled: true }] });
+  recordAhMeasuredBound(shown, "legacy-2", { callId: "AH-01", usd: 0.138, reservedMinutes: 6.5 });
+  assert.equal(reserveAhCall(shown, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }).calls, 2);
 });

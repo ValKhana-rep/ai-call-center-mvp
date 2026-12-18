@@ -382,11 +382,44 @@ export function summarizeAhLedger(path) {
   };
 }
 
-// Reconciles one finalized AH call to its MEASURED cost (Hydrogen r1 blocker). The call's cost becomes
-// max(reserved/charged amount, measuredUsd): the ledger total is raised by any excess and never lowered. Applies to every
-// settled call, the canary included. Writes the entry's measured_usd and usd in the same locked write, and marks it
-// usage_reconciled so a second reconciliation of the same call changes nothing. When the reconciled total reaches the
-// stop line or passes the hard cap, campaign_halt is recorded, so no later call is admitted on the old total.
+// Sol r11 / Hydrogen r1-r2. A finalized AH entry is RECONCILED only when it carries usage_reconciled === true. Every finalize
+// writes usage_reconciled: false in the same write (legacy entries have no marker and are therefore unreconciled). A
+// reconciled entry's cost is the larger of the charged amount and its measured usage cost, never lower.
+export class UnreconciledEntry extends Error {}
+const isUnreconciled = (h) => Boolean(h) && h.status !== IN_PROGRESS && h.usage_reconciled !== true;
+const unreconciledRemedy = (h) => `reservation ${h.reservation_id} (call ${h.call}) is finalized but not reconciled to its measured usage; run: node run-call.mjs --reconcile ${h.reservation_id}`;
+// Refuses while ANY finalized AH entry is unreconciled (a crash between settle and reconcile leaves one), naming the entry.
+export function assertAhReconciled(state) {
+  const h = state.history.find(isUnreconciled);
+  if (h) throw new UnreconciledEntry(`${unreconciledRemedy(h)}; refusing`);
+}
+// The usage stamp a finalize writes: unreconciled, with the measured usage kept as evidence when the run had it.
+export const usageStamp = (usageUsd) => ({
+  usage_reconciled: false,
+  ...(typeof usageUsd === "number" && Number.isFinite(usageUsd) && usageUsd >= 0 ? { usage_evidence_usd: roundUsd(usageUsd) } : {}),
+});
+
+// One entry's reconciled state. The stop line is checked on the reconciled total (campaign_halt persisted).
+function reconciledState(state, idx, { usd, when, extra = {} }) {
+  const held = state.history[idx];
+  const charged = held.usd ?? 0;
+  const target = roundUsd(Math.max(charged, usd));
+  const delta = roundUsd(target - charged);
+  const entry = { ...held, usd: target, usage_reconciled: true, ...extra };
+  const next = { ...state, history: state.history.map((h, i) => (i === idx ? entry : h)), est_cost_usd: roundUsd(state.est_cost_usd + delta) };
+  if (next.est_cost_usd >= AH_CAMPAIGN.stopAndReportUsd - AH_COST_EPSILON && !next.campaign_halt) {
+    next.campaign_halt = {
+      kind: "stop-and-report",
+      reason: `reconciled cost US$${next.est_cost_usd} reaches the US$${AH_CAMPAIGN.stopAndReportUsd} stop line after measured usage of ${held.call}`,
+      call: held.call,
+      at: when,
+    };
+    delete next.owner_resolution;
+  }
+  return { next, target, delta };
+}
+
+// Reconciles one finalized AH call to its MEASURED cost: the total becomes max(charged, measuredUsd). Idempotent per entry.
 export function reconcileAhUsage(path, reservationId, { measuredUsd, when = new Date().toISOString() }) {
   if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
   if (!Number.isFinite(measuredUsd) || measuredUsd < 0) throw new Error("measured cost must be a non-negative number; refusing");
@@ -396,27 +429,14 @@ export function reconcileAhUsage(path, reservationId, { measuredUsd, when = new 
     const held = state.history[idx];
     if (held.status === IN_PROGRESS) throw new Error("reservation is not finalized; refusing to reconcile");
     if (held.usage_reconciled === true) return { reconciled: false, usd: held.usd, estCostUsd: state.est_cost_usd };
-    const charged = held.usd ?? 0;
-    const target = roundUsd(Math.max(charged, measuredUsd));
-    const delta = roundUsd(target - charged);
-    const entry = { ...held, usd: target, measured_usd: roundUsd(measuredUsd), usage_reconciled: true };
-    const next = { ...state, history: state.history.map((h, i) => (i === idx ? entry : h)), est_cost_usd: roundUsd(state.est_cost_usd + delta) };
-    if (next.est_cost_usd >= AH_CAMPAIGN.stopAndReportUsd - AH_COST_EPSILON && !next.campaign_halt) {
-      next.campaign_halt = {
-        kind: "stop-and-report",
-        reason: `reconciled cost US$${next.est_cost_usd} reaches the US$${AH_CAMPAIGN.stopAndReportUsd} stop line after measured usage of ${held.call}`,
-        call: held.call,
-        at: when,
-      };
-      delete next.owner_resolution;
-    }
+    const { next, target, delta } = reconciledState(state, idx, { usd: measuredUsd, when, extra: { measured_usd: roundUsd(measuredUsd) } });
     writeLedger(path, next);
     return { reconciled: true, usd: target, delta, estCostUsd: next.est_cost_usd };
   });
 }
 
-// Fail closed (Hydrogen r1 / owner): a settled AH call whose usage line is missing keeps its reservation as finalized, charges
-// what was reserved, and records campaign_halt (kind usage-missing). Every later reservation is refused until an operator clear.
+// Fail closed (owner): a settled AH call whose usage line is missing keeps its reservation as finalized and counted, charges
+// what was reserved, marks the entry reconciled as usage_missing and records campaign_halt (kind usage-missing).
 export function haltAhUsageMissing(path, reservationId, { when = new Date().toISOString() } = {}) {
   if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
@@ -424,7 +444,7 @@ export function haltAhUsageMissing(path, reservationId, { when = new Date().toIS
     if (idx < 0) throw new Error("reservation id not found; refusing to halt");
     const held = state.history[idx];
     if (held.usage_reconciled === true) return { halted: false };
-    const entry = { ...held, usage_missing: true };
+    const entry = { ...held, usage_reconciled: true, usage_missing: true };
     const next = {
       ...state,
       history: state.history.map((h, i) => (i === idx ? entry : h)),
@@ -433,6 +453,32 @@ export function haltAhUsageMissing(path, reservationId, { when = new Date().toIS
     delete next.owner_resolution;
     writeLedger(path, next);
     return { halted: true };
+  });
+}
+
+// Operator recovery for an unreconciled entry (a crash between settle and reconcile, or a legacy entry). With the usage evidence
+// the run saved at settle, the entry reconciles exactly as reconcileAhUsage would. Without it, the CONSERVATIVE choice: the
+// entry is charged at the larger of its charge and its reserved worst case, marked usage_missing, and the campaign is halted
+// until an operator clear. Idempotent: a reconciled entry changes nothing.
+export function recoverAhEntry(path, reservationId, { when = new Date().toISOString() } = {}) {
+  if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
+    if (idx < 0) throw new Error("reservation id not found; refusing to recover");
+    const held = state.history[idx];
+    if (held.status === IN_PROGRESS) throw new Error("reservation is not finalized; refusing to recover");
+    if (held.usage_reconciled === true) return { recovered: false, mode: null, usd: held.usd, estCostUsd: state.est_cost_usd };
+    if (typeof held.usage_evidence_usd === "number") {
+      const { next, target } = reconciledState(state, idx, { usd: held.usage_evidence_usd, when, extra: { measured_usd: held.usage_evidence_usd, usage_source: "saved-evidence" } });
+      writeLedger(path, next);
+      return { recovered: true, mode: "evidence", usd: target, estCostUsd: next.est_cost_usd };
+    }
+    const worst = held.worst_case_usd ?? held.usd ?? 0;
+    const { next, target } = reconciledState(state, idx, { usd: worst, when, extra: { usage_missing: true, usage_source: "conservative-worst-case" } });
+    next.campaign_halt = { kind: "usage-missing", reason: `no saved usage evidence for ${held.call}; charged at its reserved worst case and halted until an operator clear`, call: held.call, reservation_id: reservationId, at: when };
+    delete next.owner_resolution;
+    writeLedger(path, next);
+    return { recovered: true, mode: "conservative", usd: target, estCostUsd: next.est_cost_usd };
   });
 }
 
@@ -478,6 +524,7 @@ export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOS
   if (existsSync(haltPathFor(path))) throw new Error("halt marker file present; review and remove it first; refusing to clear");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
     if (state.history.some((h) => h && h.status === IN_PROGRESS)) throw new Error("a reservation is in progress; refusing to clear");
+    assertAhReconciled(state);
     if (!state.campaign_halt) return { cleared: false, halt: null };
     writeLedger(path, { ...state, owner_resolution: resolution.trim(), owner_resolution_at: when });
     return { cleared: true, halt: state.campaign_halt };
@@ -528,6 +575,7 @@ export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd 
     if (state.history.some((h) => h && h.status === IN_PROGRESS)) {
       throw new Error("a reservation is in progress (another runner, or a run that did not finalize); refusing to reserve a call");
     }
+    assertAhReconciled(state);
     // Unresolved FAILED-STOP entries halt the campaign. Only a re-run of the single eligible entry gets past this.
     const unresolved = state.history.filter((h) => h && h.status === FAILED_STOP && !h.rerun_by);
     const reruns = state.history.filter(isRerunEntry).length;
@@ -622,7 +670,7 @@ export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd 
 // counted and halts the campaign. `failure: { reason, scenarioWorkStarted, heldForReview }` may accompany a FAILED-STOP:
 // only reason `infra` or `harness`, scenarioWorkStarted === false and not heldForReview makes the call re-runnable.
 // A pre-work failure with no stop rule is the one FAILED-STOP that has no rule. Any other FAILED-STOP needs a rule.
-export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, failure = null, overrunHalt = false, haltReason = null, when = new Date().toISOString() }) {
+export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, failure = null, overrunHalt = false, haltReason = null, usageUsd = null, when = new Date().toISOString() }) {
   if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
   if (status !== DONE && status !== FAILED_STOP) throw new Error("unknown reservation status; refusing to finalize");
   if (failure !== null && (typeof failure !== "object" || typeof failure.reason !== "string" || failure.reason.length === 0
@@ -652,7 +700,7 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
       // Finding 1: elapsed time past the reserved interval is charged as measured (not clamped) and halts the campaign.
       const reason = `measured ${m} min exceeds the reserved ${held.worst_case_minutes} min; the call ran past its reservation`;
       // The provider stop (rule) stays on the entry: the ledger then shows both the stop and the overrun.
-      const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason, ...(rule ? { stop_rule: rule } : {}) };
+      const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason, ...(rule ? { stop_rule: rule } : {}), ...usageStamp(usageUsd) };
       const halt = { kind: "HALTED", reason, call: held.call, reservation_id: reservationId, at: when };
       writeLedger(path, nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd, halt }));
       return { call: held.call, minutes: m, usd, status: HALTED, minutesUsed: roundMinutes(state.minutes_used + m), estCostUsd: roundUsd(state.est_cost_usd + usd) };
@@ -668,7 +716,7 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
         } : {}),
       }
       : { finished_at: when };
-    const entry = { ...held, status, minutes: m, usd, ...stamp };
+    const entry = { ...held, status, minutes: m, usd, ...stamp, ...usageStamp(usageUsd) };
     // A halt reason records campaign_halt in the same locked write; the stop rule stays on the entry.
     const halt = haltReason ? { kind: HALTED, reason: haltReason, call: held.call, reservation_id: reservationId, at: when } : null;
     const next = nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd, halt });
@@ -699,7 +747,7 @@ function chargeWorstCaseBestEffort(path, reservationId, reason) {
 // Records a measured overrun on the held reservation, whatever the coverage outcome: the real minutes are charged (never
 // clamped to the reservation) and campaign_halt is written. Returns the HALTED result, or null when the reservation is not
 // held in progress or the measured minutes do not pass its worst case (nothing is written then).
-export function recordAhOverrun(path, reservationId, { minutes, stopRule = null, when = new Date().toISOString() }) {
+export function recordAhOverrun(path, reservationId, { minutes, stopRule = null, usageUsd = null, when = new Date().toISOString() }) {
   if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
   if (!Number.isFinite(minutes) || minutes < 0) throw new Error("measured minutes must be a non-negative number; refusing");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
@@ -711,7 +759,7 @@ export function recordAhOverrun(path, reservationId, { minutes, stopRule = null,
     if (!(m > held.worst_case_minutes + AH_COST_EPSILON)) return null;
     const usd = roundUsd(m * AH_RATE + held.extra_usd);
     const reason = `measured ${m} min exceeds the reserved ${held.worst_case_minutes} min; the call ran past its reservation`;
-    const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason, ...(stopRule ? { stop_rule: stopRule } : {}) };
+    const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason, ...(stopRule ? { stop_rule: stopRule } : {}), ...usageStamp(usageUsd) };
     const halt = { kind: "HALTED", reason, call: held.call, reservation_id: reservationId, at: when };
     writeLedger(path, nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd, halt }));
     return { call: held.call, minutes: m, usd, status: HALTED, minutesUsed: roundMinutes(state.minutes_used + m), estCostUsd: roundUsd(state.est_cost_usd + usd) };
@@ -724,13 +772,13 @@ export function recordAhOverrun(path, reservationId, { minutes, stopRule = null,
 // re-runnable. DONE requires log coverage and no stop. `minutes` is the real elapsed time (never clamped): above the
 // reservation it is HALTED. Any other outcome, or a ledger that cannot be written, holds the reservation at worst case,
 // writes a halt marker and records campaign_halt, so the ledger refuses every later reservation. Never throws.
-export function settleAhRun(path, reservationId, { stopRule = null, logComplete, minutes, failure = null, when = new Date().toISOString() }) {
+export function settleAhRun(path, reservationId, { stopRule = null, logComplete, minutes, failure = null, usageUsd = null, when = new Date().toISOString() }) {
   // Overrun first: a measured time past the reservation is recorded as HALTED with the real minutes before any
   // missing-coverage outcome is chosen, so no coverage outcome can erase it. A ledger error here falls through to the
   // normal path below, which fails the same way and takes the worst-case hold.
   if (Number.isFinite(minutes)) {
     let overrun = null;
-    try { overrun = recordAhOverrun(path, reservationId, { minutes, stopRule, when }); } catch { overrun = null; }
+    try { overrun = recordAhOverrun(path, reservationId, { minutes, stopRule, usageUsd, when }); } catch { overrun = null; }
     if (overrun) {
       return { recorded: true, halted: true, halt: HALTED, haltMarker: null, ledgerMessage: `HALTED: ${overrun.minutes} min measured against the reservation; campaign_halt recorded (US$${overrun.usd})` };
     }
@@ -749,6 +797,7 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
   try {
     if (status === null) throw new Error("worker log coverage not established");
     const fin = finalizeAhReservation(path, reservationId, {
+      usageUsd,
       status,
       rule: stopRule,
       // Held for review and an unproven stop: the worst case is charged, not the measured minutes of an unproven run.

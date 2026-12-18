@@ -20,7 +20,7 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, recordAhMeasuredBound, reconcileAhUsage, haltAhUsageMissing } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, recordAhMeasuredBound, reconcileAhUsage, haltAhUsageMissing, recoverAhEntry } from "./lib/counter.mjs";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
 import { createCallUsageWatcher, measuredCallUsd } from "./lib/usage.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
@@ -58,11 +58,12 @@ const MASKED = ["#token", "#code", "#delivered-code"];
 
 function parseArgs(argv) {
   // No --counter: the ledger is ACC_VOICE_CALL_COUNTER only (lib/counter.mjs resolveLedgerPath).
-  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null, clearHalt: null };
+  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null, clearHalt: null, reconcileId: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--offline") out.offline = true;
     else if (a === "--clear-campaign-halt") out.clearHalt = argv[++i] ?? ""; // operator clear only; runs nothing (see README)
+    else if (a === "--reconcile") out.reconcileId = argv[++i] ?? ""; // operator recovery of one unreconciled entry; runs nothing
     else if (a === "--check-only") out.checkOnly = true;
     else if (a === "--scenario") out.scenario = argv[++i];
     else if (a === "--run-root") out.runRoot = argv[++i];
@@ -72,6 +73,11 @@ function parseArgs(argv) {
     else throw new Error(`unknown argument ${a}`);
   }
   if (out.chrome && !isAbsolute(out.chrome)) throw new Error("--chrome must be an absolute path");
+  if (out.reconcileId !== null) {
+    if (!RESERVATION_ID_RE.test(out.reconcileId)) throw new Error("--reconcile must name one reservation id (a UUID)");
+    if (out.scenario || out.offline || out.rerunOf !== null || out.checkOnly || out.clearHalt !== null) throw new Error("--reconcile runs alone: no scenario, offline, check, re-run or clear");
+    return out;
+  }
   if (out.clearHalt !== null) {
     if (out.scenario || out.offline || out.rerunOf !== null || out.checkOnly) throw new Error("--clear-campaign-halt runs alone: no scenario, offline, check or re-run");
     return out;
@@ -87,6 +93,15 @@ function parseArgs(argv) {
 async function main(args) {
   const refusal = debugRefusal(process.env);
   if (refusal) throw new Error(refusal);
+  if (args.reconcileId !== null) {
+    // Operator recovery (Hydrogen r2): reconciles one unreconciled finalized entry from its saved usage evidence, or, without
+    // evidence, conservatively to its reserved worst case with the campaign halted. Charges no call; runs nothing else.
+    const rec = recoverAhEntry(resolveLedgerPath(process.env), args.reconcileId);
+    console.log(rec.recovered
+      ? `reconciled (${rec.mode}); total US$${rec.estCostUsd}; ${rec.mode === "conservative" ? "campaign halted: clear with --clear-campaign-halt after review" : "no halt added"}`
+      : "entry already reconciled; nothing changed");
+    return 0;
+  }
   if (args.clearHalt !== null) {
     // Operator clear of a campaign_halt (Sol r11 finding 1). Sets owner_resolution in the ledger; charges no call; runs nothing.
     const cleared = clearAhCampaignHalt(resolveLedgerPath(process.env), args.clearHalt);
@@ -671,8 +686,12 @@ async function main(args) {
   if (reservation) {
     // AH: minutes = time since the reservation, capped at the reserved worst case (never an under-count).
     // The minutes are the real elapsed time, never clamped to the reservation: an overrun is HALTED by the ledger (finding 1).
+    // The measured usage of this call, costed once, saved as evidence in the SAME write that finalizes the entry (so a crash
+    // before reconciliation can still be recovered from it: lib/counter.mjs recoverAhEntry).
+    const usageNow = callUsageWatcher ? callUsageWatcher.usage : null;
+    const measuredUsdNow = usageNow ? measuredCallUsd(usageNow, (Date.now() - reservedAtMs) / 60000) : null;
     const fin = campaignId === AH_CAMPAIGN.id
-      ? settleAhRun(ledgerPath, reservation.reservationId, { stopRule, logComplete, failure: preWorkFailure, minutes: (Date.now() - reservedAtMs) / 60000 })
+      ? settleAhRun(ledgerPath, reservation.reservationId, { stopRule, logComplete, failure: preWorkFailure, minutes: (Date.now() - reservedAtMs) / 60000, usageUsd: measuredUsdNow })
       : settleRun(ledgerPath, reservation.reservationId, { stopRule, logComplete });
     verdict.ledger = redact(fin.ledgerMessage); // ledger error text can name the file: path-scrubbed like every other write
     if (fin.halt === HALTED) verdict.failures.push({ step: "ledger", reason: "campaign HALTED in the ledger; owner review required before any further reservation" });
@@ -684,13 +703,13 @@ async function main(args) {
     // reserved amount and the usage-line cost, so it never stays below what the call really cost. A missing usage line halts
     // the campaign until an operator clear (fail closed). The DONE canary (AH-01) also records the measured per-call bound.
     if (campaignId === AH_CAMPAIGN.id && ledgerPath && fin.recorded) {
-      const usage = callUsageWatcher ? callUsageWatcher.usage : null;
+      const usage = usageNow;
       try {
         if (usage === null) {
           haltAhUsageMissing(ledgerPath, reservation.reservationId);
           verdict.failures.push({ step: "ledger", reason: "no measured usage line for this call; reserved cost kept, campaign halted until an operator clear" });
         } else {
-          const measuredUsd = measuredCallUsd(usage, (Date.now() - reservedAtMs) / 60000);
+          const measuredUsd = measuredUsdNow;
           const rec = reconcileAhUsage(ledgerPath, reservation.reservationId, { measuredUsd });
           log.event("usage_reconciled", { reconciled: rec.reconciled, usd: rec.usd });
           if (scenario.id === AH_CAMPAIGN.canaryCallId && !fin.halted && !fin.halt) {

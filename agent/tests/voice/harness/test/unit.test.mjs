@@ -1924,7 +1924,7 @@ test("run-call wiring (finding 1): the reserved interval is the scenario cap plu
   assert.match(src, /if \(browserClosed && hardTimer\) clearTimeout\(hardTimer\);/);
   // The settlement uses the real elapsed time: no clamp to the reservation.
   assert.doesNotMatch(src, /Math\.min\(\(Date\.now\(\) - reservedAtMs\)/);
-  assert.match(src, /minutes: \(Date\.now\(\) - reservedAtMs\) \/ 60000 \}/);
+  assert.match(src, /minutes: \(Date\.now\(\) - reservedAtMs\) \/ 60000, usageUsd: measuredUsdNow \}/);
   // Shutdown is not cut short: the hard timer is cleared only after the browser closes, on every path.
   const finallyAt = src.indexOf("} finally {");
   const closeAt = src.indexOf("shutdown.run()", finallyAt);
