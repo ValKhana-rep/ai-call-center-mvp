@@ -42,6 +42,17 @@ FRAPPE_COMPOSE=(
   -f "${REPO_ROOT}/deploy/compose/compose.pins.yaml"
   -f "${REPO_ROOT}/deploy/compose/compose.noproxy-local.yaml"
 )
+# BEGIN hub-https header overlay (identical block in deploy/refresh.sh and deploy/create-site.sh; the tests compare them)
+# The nginx header overlay (deploy/hub-https/RUNBOOK.md, section 3a(b)). When the file exists, every compose call
+# includes it, so a frontend recreate keeps the header mount. Only the file name is printed.
+HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
+HDR_OVERLAY_ARGS=()
+if [ -f "$HDR_OVERLAY" ]; then
+  HDR_OVERLAY_ARGS=(-f "$HDR_OVERLAY")
+  printf 'hub-https header overlay present (compose.nginx-header.yaml): included in every compose call\n'
+fi
+# END hub-https header overlay
+FRAPPE_COMPOSE+=("${HDR_OVERLAY_ARGS[@]}")
 backend() { "${FRAPPE_COMPOSE[@]}" exec -T backend "$@"; }
 
 echo "=== Preflight: common_site_config.json must not pre-answer new-site prompts ==="

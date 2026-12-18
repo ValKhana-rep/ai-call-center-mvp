@@ -186,7 +186,7 @@ Frappe's auth code trusts the **first** `X-Forwarded-For` value, and Serve forwa
    ```
    If `check.sh` reports `identity_headers_logged` true, the offending line is in the logging include that the image builds in (`/etc/nginx/snippets/acc_logging.conf`). That is an image change, not a runbook change: stop and report it.
 
-**Open item for the owner (decide before any `refresh.sh` run).** `refresh.sh` and `create-site.sh` recreate or restart the frontend with their own compose file lists. A recreate without `$HDR_OVERLAY` drops the mount, and the image's unpatched template comes back. Until those scripts include the overlay, do not run a frontend recreate through them while this overlay is in use. Record the decision in the change record.
+**Note (the deploy scripts honour the overlay).** `deploy/refresh.sh` and `deploy/create-site.sh` add `$HDR_OVERLAY` to every compose call whenever `$HOME/acc-hub-https/compose.nginx-header.yaml` exists, so a frontend recreate through either script keeps the header mount. Each prints one line naming the file (the name only, never a value).
 
 **(c) Identity headers stay out of logs.** This is the same file as (b). No `log_format` or `access_log` may reference `$http_tailscale_*`, and `check.sh` checks it through the dump in (b)4.
 
