@@ -238,8 +238,9 @@ def test_the_room_options_pin_delete_room_on_close_off_explicitly() -> None:
 
 
 def test_room_options_for_recovery_contract() -> None:
-    """S1-5: a recovery session joins the same room as the first one, with the same policy: no close on
-    disconnect, no text input or output, the pinned guest identity, and the room is never deleted."""
+    """S1-5: a recovery session joins the same room as the first one, with the same policy: no
+    close on disconnect, no text input or output, the pinned guest identity, and the room is never
+    deleted."""
     options = room_options(GUEST)
     assert options.close_on_disconnect is False
     assert options.text_input is False

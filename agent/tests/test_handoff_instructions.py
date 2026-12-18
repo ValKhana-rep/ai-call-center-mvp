@@ -260,9 +260,7 @@ async def test_chat_ctx_seed_kept_when_handoff_disabled(client: FrappeClient) ->
 
     seed = llm.ChatContext.empty()
     seed.add_message(role="user", content="SEED-ITEM-TEXT")
-    agent = Receptionist(
-        client, clock=lambda: FIXED_CLOCK, handoff_enabled=False, chat_ctx=seed
-    )
+    agent = Receptionist(client, clock=lambda: FIXED_CLOCK, handoff_enabled=False, chat_ctx=seed)
     assert "SEED-ITEM-TEXT" in [
         item.text_content for item in agent.chat_ctx.items if isinstance(item, llm.ChatMessage)
     ]

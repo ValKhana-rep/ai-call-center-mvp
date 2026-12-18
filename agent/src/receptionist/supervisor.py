@@ -379,7 +379,10 @@ class CallSupervisor:
                 await session.aclose()
             except Exception as exc:
                 logger.warning("late recovery session close failed (%s)", type(exc).__name__)
-            await self._ports.unpublish_ai_audio()
+            # With a live AI session, its track is the one on the room: unpublishing here would
+            # silence the AI that holds the call. Only a call with no live session needs this.
+            if self._ai is None:
+                await self._ports.unpublish_ai_audio()
             return
         self._ai = session
         await self.submit(self._event(cc.EVENT_RECOVERY_READY))
