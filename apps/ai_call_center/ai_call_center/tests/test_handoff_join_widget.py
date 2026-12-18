@@ -148,10 +148,13 @@ class EscalationNoticeTests(HandoffTestCase):
 			recipients = handoff.notify_escalation(
 				ticket=ticket, session_id=self.session_name(session), call_key=call_key, n=1
 			)
+			frappe.db.commit()  # the activation's session touch must not wait on this thread's row lock
 			self.activate(session, ticket, 1)  # the waiting pings are sent by the activation (after its commit)
 		self.assertEqual(recipients, [agent.user])
-		self.assertEqual(publish.call_count, 1)
-		args, kwargs = publish.call_args
+		# The Notification Log insert also publishes 'notification' through the same patch: count only EVENT.
+		notices = escalation_notices(publish)
+		self.assertEqual(len(notices), 1)
+		args, kwargs = notices[0].args, notices[0].kwargs
 		self.assertEqual(args[0], EVENT)
 		self.assertEqual(kwargs, {"user": agent.user, "after_commit": True})
 		payload = args[1]

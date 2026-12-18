@@ -63,18 +63,15 @@ class DeskNotifyTestCase(HandoffTestCase):
 		"""Put ``user`` in Front Desk for this test only: the team's members are restored, and the callback rule is
 		re-synced to them, in cleanup. Front Desk is the only routing target (Council C1)."""
 		team = frappe.get_doc("HD Team", ticket_rules.FRONT_DESK)
-		before = [row.user for row in team.users]
 		team.append("users", {"user": user})
 		team.save(ignore_permissions=True)
 		ticket_setup.ensure_callback_rule()
 
 		def restore() -> None:
 			frappe.db.rollback()
-			team = frappe.get_doc("HD Team", ticket_rules.FRONT_DESK)
-			team.users = []
-			for member in before:
-				team.append("users", {"user": member})
-			team.save(ignore_permissions=True)
+			# Delete only the row this test added: an HD Team cannot be saved with no members (MandatoryError),
+			# and a team that started empty (as on CI) must stay as it was.
+			frappe.db.delete("HD Team Member", {"parent": ticket_rules.FRONT_DESK, "user": user})
 			ticket_setup.ensure_callback_rule()
 			frappe.db.commit()
 
@@ -803,11 +800,7 @@ class TestLateAndDelayedActivation(DeskNotifyTestCase):
 
 	def test_a_fault_after_the_lock_rolls_back_and_the_same_key_retry_is_a_committed_no_op(self) -> None:
 		session = self.new_session()
-		ticket, _data = self.warm_transfer(session)
-		reset = self.call(
-			"handoff.reset_after_recovery", {"ticket_id": ticket, "n": 1, "reason": "unanswered"}, session=session, keyed=True
-		)
-		self.assertTrue(reset.message["data"]["changed"])  # escalation 1 is closed by its reset
+		ticket = self.tool_escalation(session)  # escalation 1, committed but not yet activated
 		key = unique("late")
 
 		def fault(name: str) -> None:
@@ -822,6 +815,14 @@ class TestLateAndDelayedActivation(DeskNotifyTestCase):
 			failed = self.call("calls.set_call_live", self.activation_body(ticket, 1), session=session, key=key)
 		self.assertNotEqual(failed.status, 200)
 		frappe.db.rollback()
+		# The activation that would have succeeded was rolled back with its fault: no flag and no ping.
+		self.assertEqual(frappe.db.get_value(TICKET, ticket, "acc_call_live"), 0)
+		publisher.assert_not_called()
+		realtime.assert_not_called()
+		reset = self.call(
+			"handoff.reset_after_recovery", {"ticket_id": ticket, "n": 1, "reason": "unanswered"}, session=session, keyed=True
+		)
+		self.assertTrue(reset.message["data"]["changed"])  # escalation 1 is closed by its reset
 		with (
 			patch.object(frappe.realtime, "publish_to_doc") as retry_publisher,
 			patch("frappe.publish_realtime") as retry_realtime,
@@ -829,26 +830,59 @@ class TestLateAndDelayedActivation(DeskNotifyTestCase):
 			retry = self.call("calls.set_call_live", self.activation_body(ticket, 1), session=session, key=key)
 		self.assertEqual(retry.status, 200, retry.body)
 		self.assertEqual((retry.message["data"]["changed"], retry.message["data"]["reason"]), (False, "escalation_closed"))
-		publisher.assert_not_called()
-		realtime.assert_not_called()
 		retry_publisher.assert_not_called()
 		retry_realtime.assert_not_called()
 		self.assertEqual(frappe.db.get_value(TICKET, ticket, "acc_call_live"), 0)
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.count("AI Operation", {"idempotency_key": key}), 1)  # one audit row for the key
+
+	def test_a_fault_in_a_clear_rolls_back_and_the_same_key_retry_clears_once(self) -> None:
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)  # escalation 1 is live
+		key = unique("clear")
+		clear_body = {"ticket_id": ticket, "live": False, "n": 1}
+
+		def fault(name: str) -> None:
+			if name == "domain_written":  # after the ticket row lock, before the commit
+				raise RuntimeError("injected fault")
+
+		with (
+			patch.object(journal, "_checkpoint", side_effect=fault),
+			patch("frappe.publish_realtime") as realtime,
+		):
+			failed = self.call("calls.set_call_live", clear_body, session=session, key=key)
+		self.assertNotEqual(failed.status, 200)
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.get_value(TICKET, ticket, "acc_call_live"), 1)  # the clear rolled back
+		realtime.assert_not_called()
+		retry = self.call("calls.set_call_live", clear_body, session=session, key=key)
+		self.assertEqual(retry.status, 200, retry.body)
+		self.assertEqual((retry.message["data"]["changed"], retry.message["data"]["live"]), (True, False))
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.get_value(TICKET, ticket, "acc_call_live"), 0)
+		self.assertEqual(frappe.db.count("AI Operation", {"idempotency_key": key}), 1)
 
 	def test_a_committed_activation_whose_response_was_lost_replays_without_a_second_ping(self) -> None:
 		session = self.new_session()
 		ticket = self.tool_escalation(session)
 		key = unique("live")
+		fields = ["acc_call_live", "acc_call_live_key", "acc_handoff_key", "ai_handoff_status"]
 		with patch("frappe.publish_realtime") as first_pings:
 			first = self.call("calls.set_call_live", self.activation_body(ticket, 1), session=session, key=key)
 		self.assertEqual(first.status, 200, first.body)
 		self.assertTrue(first.message["data"]["changed"])
 		self.assertGreater(first_pings.call_count, 0)
+		cleared = self.activate(session, ticket, 1, live=False)  # escalation 1 is cleared after its commit
+		self.assertTrue(cleared["changed"])
+		frappe.db.rollback()
+		state = frappe.db.get_value(TICKET, ticket, fields, as_dict=True)
 		with patch("frappe.publish_realtime") as replay_pings:
 			replay = self.call("calls.set_call_live", self.activation_body(ticket, 1), session=session, key=key)
 		self.assertEqual(replay.status, 200, replay.body)
 		self.assertEqual(replay.message["data"], first.message["data"])
 		replay_pings.assert_not_called()
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.get_value(TICKET, ticket, fields, as_dict=True), state)
 
 	def test_an_activation_delayed_past_the_renotify_is_not_live_and_a_later_activation_pings(self) -> None:
 		session = self.new_session()
@@ -878,6 +912,7 @@ class TestLateAndDelayedActivation(DeskNotifyTestCase):
 	def test_the_gap_between_escalate_and_activation_refuses_both_escalations_as_not_live(self) -> None:
 		session = self.new_session()
 		first_ticket, _data = self.warm_transfer(session)  # escalation 1, activated
+		alice = self.request_grant(first_ticket)  # escalation 1's grant, held when escalation 2 arrives
 		second_ticket = self.tool_escalation(session)  # escalation 2, not yet activated
 		call_key = handoff.call_key_of(self.session_name(session))
 		for ticket, n in ((first_ticket, 1), (second_ticket, 2)):
@@ -885,6 +920,25 @@ class TestLateAndDelayedActivation(DeskNotifyTestCase):
 				"handoff.request_grant", {"ticket_id": ticket, "call_key": call_key, "n": n}, principal=self.agent
 			)
 			self.refused(refused, 409, "conflict", handoff.CALL_NOT_LIVE, self.agent.user)
+		for n in (1, 2):
+			renotify = self.call(
+				"call_notify.renotify", {"ticket_id": first_ticket, "n": n, "epoch": 1}, session=session, keyed=True
+			)
+			self.assertEqual(renotify.status, 200, renotify.body)
+			self.assertEqual((renotify.message["data"]["changed"], renotify.message["data"]["reason"]), (False, "not_live"))
+		self.refused(self.validate(alice["handoff_token"], session), 403, "policy_refused", handoff.GRANT_SUPERSEDED)
+		fields = ["acc_handoff_key", "acc_call_live", "acc_call_live_key", "ai_handoff_status"]
+		frappe.db.rollback()
+		before = frappe.db.get_value("HD Ticket", second_ticket, fields, as_dict=True)
+		# Escalation 1's delayed writes, after escalation 2 was escalated, change nothing of escalation 2.
+		self.call("handoff.reset_after_recovery", {"ticket_id": first_ticket, "n": 1, "reason": "unanswered"}, session=session, keyed=True)
+		self.activate(session, first_ticket, 1, live=False)
+		marked = self.call(
+			"call_notify.mark_unanswered", {"ticket_id": first_ticket, "reason": "unanswered", "n": 1}, session=session, keyed=True
+		)
+		self.assertEqual(marked.status, 200, marked.body)
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.get_value("HD Ticket", second_ticket, fields, as_dict=True), before)
 
 
 class TestDelayedResetAndClaims(DeskNotifyTestCase):
@@ -978,6 +1032,66 @@ class TestTicketKeyedWritesAreScoped(DeskNotifyTestCase):
 			self.assertEqual(response.status, 403, (method, response.body))
 		frappe.db.rollback()
 		self.assertEqual(frappe.db.get_value(TICKET, ticket, fields, as_dict=True), before)
+
+
+class TestEscalationOneWritesLeaveEscalationTwoAlone(DeskNotifyTestCase):
+	"""Knock-on rounds 8-9: with escalation 2 live and Bob's grant held, every write that names escalation 1 on its own
+	ticket (the keyed escalate replay, activation and clear, renotify, unanswered, reset, grant calls, validate, complete,
+	release and the stale job) leaves escalation 2's keys, grant, rows and pings unchanged."""
+
+	def test_escalation_1_writes_change_nothing_of_escalation_2(self) -> None:
+		bob = self.tickets.agent("agent2")
+		self.add_front_desk_member(bob.user)
+		session = self.new_session()
+		body = {"request_type": "warm_transfer", "summary": unique("first")}
+		key = unique("esc1")
+		with patch_flag(True):
+			first_response = raw_tool(self.ai, "escalate", body, key=key, session=session)
+		self.assertEqual(first_response.status, 200, first_response.body)
+		first = str(first_response.message["data"]["ticket_id"])
+		self.tickets.tickets.add(first)
+		frappe.db.commit()
+		self.activate(session, first, 1)
+		alice = self.request_grant(first)  # escalation 1's grant, superseded once escalation 2 is live
+		second = self.tool_escalation(session)
+		self.activate(session, second, 2)
+		bobs = self.request_grant(second, bob)
+		call_key = handoff.call_key_of(self.session_name(session))
+		fields = ["acc_handoff_key", "acc_call_live", "acc_call_live_key", "ai_handoff_status", "ai_handoff_type"]
+
+		def snapshot() -> tuple[Any, ...]:
+			frappe.db.rollback()
+			row = frappe.db.get_value(TICKET, second, fields, as_dict=True)
+			logs = [log["name"] for log in self.escalation_rows(second)]
+			return (dict(row), self.grant_row(bobs["grant_id"]).status, logs)
+
+		before = snapshot()
+		with (
+			patch("frappe.publish_realtime") as pings,
+			patch.object(frappe.realtime, "publish_to_doc") as doc_pings,
+		):
+			with patch_flag(True):
+				replay = raw_tool(self.ai, "escalate", body, key=key, session=session)
+			self.assertEqual(replay.message["data"], first_response.message["data"])  # the stored result
+			self.activate(session, first, 1)  # escalation 1 is superseded: a committed no-op
+			self.activate(session, first, 1, live=False)  # its own clear
+			renotify = self.call("call_notify.renotify", {"ticket_id": first, "n": 1, "epoch": 1}, session=session, keyed=True)
+			self.assertEqual(renotify.status, 200, renotify.body)
+			unanswered = self.call(
+				"call_notify.mark_unanswered", {"ticket_id": first, "reason": "unanswered", "n": 1}, session=session, keyed=True
+			)
+			self.assertEqual(unanswered.status, 200, unanswered.body)
+			reset = self.call("handoff.reset_after_recovery", {"ticket_id": first, "n": 1, "reason": "unanswered"}, session=session, keyed=True)
+			self.assertEqual(reset.status, 200, reset.body)
+			self.call("handoff.request_grant", {"ticket_id": first, "call_key": call_key, "n": 1}, principal=bob)
+			self.call("handoff.release", {"ticket_id": first, "grant_id": alice["grant_id"]}, principal=self.agent)
+			self.validate(alice["handoff_token"], session)
+			self.complete(alice["handoff_token"], self.agent.user, session)
+			calls.clear_stale_live()
+		self.assertEqual(snapshot(), before)
+		self.assertFalse(any(second in repr(call) for call in pings.call_args_list))
+		self.assertFalse(any(second in repr(call) for call in doc_pings.call_args_list))
+		self.assertEqual(self.validate(bobs["handoff_token"], session).status, 200)
 
 
 class TestNotifyDedupeOrder(DeskNotifyTestCase):

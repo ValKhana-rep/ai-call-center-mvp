@@ -485,6 +485,8 @@ class TestEscalate(TicketToolTestCase):
 		# A live-transfer escalation also reports its operation's creation time: with the operation ID it
 		# is the order the handoff picks a ticket's latest escalation by (`handoff.pending_handoff`).
 		created = data.pop("operation_creation")
+		self.assertEqual(data.pop("n"), 1)  # the first escalation of this call
+		self.assertIsInstance(data.pop("live_recipients"), int)  # a count only, never names
 		self.assertEqual(data, {"ticket_id": own, "handoff_status": "requested"})
 		frappe.db.rollback()
 		stored = frappe.db.get_value("AI Operation", message["operation_id"], "creation")
