@@ -48,7 +48,7 @@ from receptionist.secrets import Secret
 ISSUER: Final = "acc-frappe"
 AUDIENCE: Final = "acc-receptionist-call-action"
 ALG: Final = "HS256"
-TYP: Final = "acc-hold+jwt"
+TYP: Final = "JWT"
 KID: Final = "hold-1"
 ACTIONS: Final = ("hold", "resume", "return_to_ai", "hang_up")
 CLAIM_KEYS: Final = (

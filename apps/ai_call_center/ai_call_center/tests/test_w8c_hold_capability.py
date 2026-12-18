@@ -133,7 +133,10 @@ class TestHoldCapability(HandoffTestCase):
 		self.assertEqual((data["action"], data["ticket_id"]), ("hold", ticket))
 
 		token = data["capability"]
-		self.assertEqual(jwt.get_unverified_header(token)["typ"], contract.TYP)
+		header = jwt.get_unverified_header(token)
+		self.assertEqual(header["typ"], "JWT")  # hold-capability.md section 3
+		self.assertEqual(header["kid"], contract.KID)
+		self.assertEqual(header["alg"], "HS256")
 		claims = self.decoded(token)
 		self.assertEqual(set(claims), set(contract.CLAIM_KEYS))  # exactly the contract, no extra claim
 		self.assertEqual(claims["iss"], contract.ISSUER)

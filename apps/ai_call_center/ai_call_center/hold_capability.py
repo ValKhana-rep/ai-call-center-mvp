@@ -122,7 +122,7 @@ def build_claims(
 
 def sign(claims: dict[str, Any], key: bytes) -> str:
     """Encode with the pinned algorithm (PyJWT, as ``livekit-api`` and ``frappe.oauth`` do)."""
-    return jwt.encode(claims, key, algorithm=ALG, headers={"typ": TYP})
+    return jwt.encode(claims, key, algorithm=ALG, headers={"typ": TYP, "kid": KID})
 
 
 def expires_at_iso(exp: int) -> str:

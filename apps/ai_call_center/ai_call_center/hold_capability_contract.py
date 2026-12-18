@@ -23,7 +23,7 @@ import re
 ISSUER = "acc-frappe"
 AUDIENCE = "acc-receptionist-call-action"
 ALG = "HS256"
-TYP = "acc-hold+jwt"
+TYP = "JWT"  # hold-capability.md section 3: header {"alg": "HS256", "typ": "JWT", "kid": ...}
 KID = "hold-1"
 
 # Endpoint actions and the contract events the worker applies for them (call-state.md section 3).

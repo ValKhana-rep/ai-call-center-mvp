@@ -21,6 +21,7 @@ from receptionist.hold_capability import (
     CLAIM_KEYS,
     ISSUER,
     KID,
+    TYP,
     CapabilityRefused as Refused,
     JtiStore,
     LiveBinding,
@@ -79,7 +80,7 @@ def payload(**overrides: Any) -> dict[str, Any]:
 
 
 def mint(claims: dict[str, Any], key: str = KEY_TEXT) -> str:
-    return jwt.encode(claims, key, algorithm="HS256", headers={"typ": "acc-hold+jwt"})
+    return jwt.encode(claims, key, algorithm="HS256", headers={"typ": TYP, "kid": KID})
 
 
 def check(
@@ -277,9 +278,12 @@ def test_expiry_and_ttl_cap() -> None:
 
 
 def test_header_typ_is_pinned() -> None:
-    """A token signed with the same key but without the hold typ header is refused as malformed."""
-    plain = jwt.encode(payload(), KEY_TEXT, algorithm="HS256", headers={"typ": "JWT"})
+    """A token signed with the same key but with any other typ header is refused as malformed."""
+    plain = jwt.encode(
+        payload(), KEY_TEXT, algorithm="HS256", headers={"typ": "acc-hold+jwt", "kid": KID}
+    )
     assert refused_reason(plain) == "malformed"
+    assert check(mint(payload())) is not None  # the contract typ is accepted
 
 
 def test_wrong_key_and_wrong_audience() -> None:
