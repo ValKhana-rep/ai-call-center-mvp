@@ -13,6 +13,7 @@ from __future__ import annotations
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
+from ai_call_center.ticket_request_ref import REF_FIELD
 from ai_call_center.ticket_rules import TEAMS
 
 # Set only by the ai_call_center ticket tools (ticket_guard refuses every other change, every user).
@@ -50,6 +51,14 @@ def custom_fields() -> dict[str, list[dict]]:
 				"label": "AI Handoff Type",
 				"insert_after": "ai_handoff_status",
 				"description": "request_type of the latest ticket.escalate (live-transfer scope of handoff grants)",
+			},
+			{
+				**common,
+				"fieldname": REF_FIELD,
+				"label": "ACC Request Ref",
+				"insert_after": "ai_handoff_type",
+				"unique": 1,
+				"description": "Reserve-form idempotency key, scoped to the creating guest (set at insert)",
 			},
 		]
 	}

@@ -333,6 +333,9 @@ doc_events = {
 	# second "HD Ticket" key in this literal would silently replace this one. No event is on both sides.
 	"HD Ticket": {
 		"on_update": "ai_call_center.events.on_ticket_update",
+		# S3-9b: the per-guest idempotency key of the reserve form (acc_request_ref) is scoped at insert and fixed after it.
+		"before_insert": "ai_call_center.ticket_request_ref.scope_request_ref",
+		"before_save": "ai_call_center.ticket_request_ref.keep_request_ref",
 		"before_validate": "ai_call_center.ticket_guard.ticket_before_validate",
 		"validate": "ai_call_center.ticket_guard.ticket_validate",
 		"on_trash": "ai_call_center.ticket_guard.ticket_on_trash",
