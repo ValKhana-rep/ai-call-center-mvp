@@ -3,8 +3,9 @@ import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import YAML from "yaml";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID, LEGACY_MAX_CALL_SECONDS } from "./campaigns.mjs";
+import { validateContextStep } from "./context.mjs";
 
-export const ALLOWED_ACTIONS = new Set(["wait_agent", "speak", "verify_code", "click", "expect_visible", "expect_rpc", "snapshot", "hangup"]);
+export const ALLOWED_ACTIONS = new Set(["wait_agent", "speak", "verify_code", "click", "expect_visible", "expect_rpc", "snapshot", "hangup", "expect_context_used"]);
 export const ALLOWED_CLICKS = new Set(["#confirm", "#decline", "#disconnect", "#start-audio"]);
 // Legacy (acc-voice-phase1) ceiling. Kept for the archived campaign and its tests.
 export const MAX_CALL_SECONDS = LEGACY_MAX_CALL_SECONDS;
@@ -37,6 +38,7 @@ export function loadScenario(path, wavDir) {
       if (!known.has(s.wav)) errors.push(`${where}: wav not in manifest: ${s.wav}`);
       else if (!existsSync(join(wavDir, s.wav))) errors.push(`${where}: wav file missing`);
     }
+    if (s?.do === "expect_context_used") for (const e of validateContextStep(s)) errors.push(`${where}: ${e}`);
     if (s?.do === "click" && !ALLOWED_CLICKS.has(s.selector)) errors.push(`${where}: selector not allowed`);
     if (s?.min_gap_from !== undefined) {
       // The click must wait for a spoken utterance that ran earlier in the same scenario (ordering proof, X-10).
