@@ -343,7 +343,9 @@ async function main(args) {
   const contextWatcher = args.offline ? null : createContextWatcher();
   // The call's usage telemetry (Sol r11 finding 2): the measured per-call bound is taken from the canary's line.
   const callUsageWatcher = args.offline ? null : createCallUsageWatcher({ onCeiling: (reason) => spendHalt(reason), onBudgetProblem: (reason) => spendHalt(reason) });
-  const lineWatcher = args.offline ? null : createMultiWatcher(stopLineWatcher, callLogWatcher, callUsageWatcher, createContextLineFeed(contextWatcher));
+  const lineWatcher = args.offline
+    ? null
+    : createMultiWatcher(stopLineWatcher, callLogWatcher, callUsageWatcher, createContextLineFeed(contextWatcher));
   // Docker commit records: the call-log line and the usage line are both accepted only after a clean poll (lib/container-log.mjs).
   const dockerCommitWatcher = args.offline ? null : {
     matches: (line) => callLogWatcher.matches(line) || callUsageWatcher.matches(line),
