@@ -256,10 +256,14 @@ class TestUpstreamFence(_SiteCase):
 
 class TestActivity(_SiteCase):
 	def test_activity_names_the_running_and_paused_runs_and_returns_no_content(self) -> None:
-		def fake_get_all(doctype, filters=None, pluck=None, limit=None):
-			self.assertEqual(doctype, "Flow Run")
-			self.assertEqual(pluck, "name")
-			return {"Running": ["RUN-1", "RUN-2"], "Paused": ["RUN-3"]}[filters["status"]]
+		real_get_all = frappe.get_all
+
+		def fake_get_all(doctype, *args, **kwargs):
+			# Frappe itself calls get_all while loading meta (Custom DocPerm), so only Flow Run is faked.
+			if doctype != "Flow Run":
+				return real_get_all(doctype, *args, **kwargs)
+			self.assertEqual(kwargs.get("pluck"), "name")
+			return {"Running": ["RUN-1", "RUN-2"], "Paused": ["RUN-3"]}[kwargs["filters"]["status"]]
 
 		with patch.object(frappe, "get_all", side_effect=fake_get_all):
 			result = flow_cutover.activity()
