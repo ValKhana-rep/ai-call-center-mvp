@@ -98,12 +98,15 @@ def text(min_len: int, max_len: int, *, required: bool = True) -> FakeField:
 
 def slot_id_field(*, required: bool = True) -> FakeField:
     def parse(value: Any) -> str:
-        if not isinstance(value, str) or not re.fullmatch(r"slot-\d{8}-\d{4}", value):
+        # S3-1 grammar: slot-YYYYMMDD-HHMM-<service_code>; the old grammar (no code) is refused.
+        if not isinstance(value, str) or not re.fullmatch(r"slot-\d{8}-\d{4}-[a-z0-9-]+", value):
             raise Refusal("invalid_request")
         try:
-            datetime.strptime(value, "slot-%Y%m%d-%H%M")
+            datetime.strptime(value[:18], "slot-%Y%m%d-%H%M")  # "slot-" + 8 + "-" + 4 characters
         except ValueError:
             raise Refusal("invalid_request") from None
+        if value[19:] not in SERVICE_CODES:
+            raise Refusal("invalid_request")  # service_code_unknown
         return value
 
     return FakeField(parse, required=required)
@@ -427,11 +430,73 @@ def _new_ticket(
     return ticket
 
 
+# --- request block (S3-1, `api/ticket.py` `request`; expected-records.md §2):
+# `ticket.create_ticket` with a `request` object, category `booking` only. The server's outlet hours
+# and today-or-later checks are not modelled here; the shape, catalogue codes and ranges are.
+OUTLET_CODES = ("sorrel-and-sea-moss", "the-cascade", "firefly-beach-kitchen")
+ROOM_CAPACITY = {
+    "driftwood-studio": 1,
+    "sea-grape-suite": 2,
+    "mango-walk-villa": 5,
+    "blue-mahoe-house": 8,
+}
+ROOM_CODES = tuple(ROOM_CAPACITY)
+DINING_MAX_PARTY_SIZE = 12
+ROOM_MAX_NIGHTS = 30
+OFFSET_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})")
+DINING_KEYS = frozenset({"kind", "outlet", "time", "party_size"})
+ROOM_STAY_KEYS = frozenset({"kind", "room_type", "check_in", "nights", "guests"})
+
+
+def _whole(value: Any, low: int, high: int) -> int:
+    if type(value) is not int or not low <= value <= high:  # bool is refused too
+        raise Refusal("invalid_request")
+    return value
+
+
+def _request_block(value: Any) -> tuple[str, tuple[str, ...]]:
+    """The fixed subject and the ``Label: value`` lines the server writes for a request."""
+    if not isinstance(value, dict):
+        raise Refusal("invalid_request")
+    if value.get("kind") == "dining" and set(value) == DINING_KEYS:
+        stamp = value["time"]
+        if value["outlet"] not in OUTLET_CODES or not isinstance(stamp, str):
+            raise Refusal("invalid_request")
+        if not OFFSET_TIME_RE.fullmatch(stamp):
+            raise Refusal("invalid_request")  # RFC3339 with an offset is required
+        party = _whole(value["party_size"], 1, DINING_MAX_PARTY_SIZE)
+        lines = (f"Outlet: {value['outlet']}", f"Time: {stamp}", f"Party size: {party}")
+        return "Dining request", lines
+    if value.get("kind") == "room_stay" and set(value) == ROOM_STAY_KEYS:
+        room = value["room_type"]
+        if room not in ROOM_CODES:
+            raise Refusal("invalid_request")
+        check_in = local_date().parse(value["check_in"])
+        nights = _whole(value["nights"], 1, ROOM_MAX_NIGHTS)
+        guests = _whole(value["guests"], 1, ROOM_CAPACITY[room])
+        return "Room stay request", (
+            f"Room type: {room}",
+            f"Check-in: {check_in:%Y-%m-%d}",
+            f"Nights: {nights}",
+            f"Guests: {guests}",
+        )
+    raise Refusal("invalid_request")
+
+
+def _request_field() -> FakeField:
+    return FakeField(_request_block, required=False)
+
+
 def _create_ticket(call: Call) -> Result:
     state = _session(call)
-    ticket = _new_ticket(
-        call, state, call.fields["category"], call.fields["issue"], call.fields["summary"]
-    )
+    request = call.fields.get("request")
+    category, issue, summary = call.fields["category"], call.fields["issue"], call.fields["summary"]
+    if request is not None:
+        if category != "booking":
+            raise Refusal("invalid_request")  # a request block is booking-category only
+        summary, block = request
+        issue = "\n".join((*block, issue))  # the block leads the description
+    ticket = _new_ticket(call, state, category, issue, summary)
     data: dict[str, Any] = {
         "ticket_id": ticket.ticket_id,
         "status": ticket.status,
@@ -508,7 +573,18 @@ def _escalate(call: Call) -> Result:
 TIMEZONE = "America/Jamaica"
 LOCAL_TZ = timezone(timedelta(hours=-5), TIMEZONE)  # Jamaica keeps UTC-05:00 all year
 CONFIRMATION_TTL = timedelta(minutes=5)  # docs/12 §2: confirmation tokens expire after 5 minutes
-SERVICE_CODE = "consultation"  # `booking.SERVICE_CODE`: the one bookable service
+# S3-1 treatment codes (the server's `service_catalogue.SPA_SERVICES`, mirrored in receptionist)
+SERVICE_CODES = frozenset(
+    {
+        "sunrise-sound-bath",
+        "blue-mountain-coffee-scrub",
+        "sea-moss-body-wrap",
+        "bamboo-deep-tissue",
+        "salt-and-cedar-ritual",
+        "twilight-couples-massage",
+    }
+)
+SERVICE_CODE = "sunrise-sound-bath"  # the treatment the synthetic fixtures book by default
 RESOURCE_ID = "agent-pool"  # `booking.RESOURCE_ID`: the pooled resource (B1)
 # Synthetic confirmation tokens carry a marker so leak tests can search for them.
 CONFIRMATION_PREFIX = "MARKER-confirmation-"
@@ -541,6 +617,7 @@ class FakeAppointment:
     cancel_reason: str | None = None
     calendar_event_id: str | None = None
     assigned_to: str | None = None  # agent/staff assignment: never set from request input
+    desk_made: bool = False  # made in Desk without a treatment code: service_code is null
 
 
 @dataclass
@@ -705,14 +782,14 @@ def _summary(action: str, slot: FakeSlot) -> str:
         "cancel": "Cancel the appointment on",
     }
     start, end = slot.starts_at.astimezone(LOCAL_TZ), slot.ends_at.astimezone(LOCAL_TZ)
-    return f"{verb[action]} {SERVICE_CODE} {start:%Y-%m-%d %H:%M}-{end:%H:%M} ({TIMEZONE})"
+    return f"{verb[action]} {slot.service_code} {start:%Y-%m-%d %H:%M}-{end:%H:%M} ({TIMEZONE})"
 
 
 def _find_slots(call: Call) -> Result:
     site = call.site
     _session(call)  # any active session, anonymous included (OC-21)
     fields = call.fields
-    if fields["service_code"] != SERVICE_CODE:
+    if fields["service_code"] not in SERVICE_CODES:
         raise Refusal("invalid_request")  # service_code_unknown
     if fields["resource_id"] not in (None, RESOURCE_ID):
         raise Refusal("invalid_request")  # resource_id_unknown
@@ -720,6 +797,7 @@ def _find_slots(call: Call) -> Result:
         slot
         for slot in site.slots.values()
         if slot.starts_at.astimezone(LOCAL_TZ).date() == fields["local_date"]
+        and slot.service_code == fields["service_code"]
         and site.booking_capacity >= 1
         and slot.starts_at > site.now
         and _free(site, slot) >= 1
@@ -730,7 +808,7 @@ def _find_slots(call: Call) -> Result:
     items = [
         {
             "slot_id": slot.slot_id,
-            "service_code": SERVICE_CODE,
+            "service_code": slot.service_code,
             "resource_id": RESOURCE_ID,
             "starts_at": rfc3339(slot.starts_at),
             "ends_at": rfc3339(slot.ends_at),
@@ -762,7 +840,7 @@ def _get_my_appointments(call: Call) -> Result:
         {
             "appointment_id": appointment.appointment_id,
             "starts_at": rfc3339(slot.starts_at),
-            "service_code": slot.service_code,
+            "service_code": None if appointment.desk_made else slot.service_code,
             "version": appointment.version,
         }
         for _starts, appointment, slot in rows[:20]
@@ -1815,6 +1893,7 @@ METHODS: dict[str, FakeMethod] = {
             "category": choice(*TICKET_CATEGORIES, strip=True),
             "issue": text(1, 2000),
             "summary": text(1, 140),
+            "request": _request_field(),
         },
         _create_ticket,
         keyed=True,

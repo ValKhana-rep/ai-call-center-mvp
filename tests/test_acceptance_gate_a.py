@@ -55,7 +55,7 @@ def _gate_settings(*, include_staff: bool = True) -> Settings:
 
 
 def _slot_from_dt(dt: str) -> str:
-    return f"slot-{dt[:10].replace('-', '')}-{dt[11:16].replace(':', '')}"
+    return f"slot-{dt[:10].replace('-', '')}-{dt[11:16].replace(':', '')}-sunrise-sound-bath"
 
 
 def _request_json_body(request: urllib.request.Request) -> dict[str, Any]:
@@ -214,7 +214,7 @@ class _GateFakeTransport(FakeSite):
                 day = str(qs.get("local_date", ["2026-12-14"])[0]).replace("-", "")
                 payload = json.loads(raw)
                 all_slots = [
-                    {"slot_id": f"slot-{day}-{hhmm}"}
+                    {"slot_id": f"slot-{day}-{hhmm}-sunrise-sound-bath"}
                     for hhmm in ("0900", "1000", "1100", "1500", "1600", "1630")
                 ]
                 payload["message"]["data"]["slots"] = [
@@ -513,8 +513,14 @@ class _GateFakeTransport(FakeSite):
 
 
 def test_slot_helpers() -> None:
-    assert slot_id_for_local("2026-12-14", "10:00") == "slot-20261214-1000"
-    assert scheduled_time_for_slot("slot-20261214-1630") == "2026-12-14 16:30:00"
+    assert slot_id_for_local("2026-12-14", "10:00") == "slot-20261214-1000-sunrise-sound-bath"
+    assert (
+        slot_id_for_local("2026-12-14", "10:00", "bamboo-deep-tissue")
+        == "slot-20261214-1000-bamboo-deep-tissue"
+    )
+    assert scheduled_time_for_slot("slot-20261214-1630-sunrise-sound-bath") == "2026-12-14 16:30:00"
+    with pytest.raises(ValueError):
+        scheduled_time_for_slot("slot-20261214-1630")
     with pytest.raises(ValueError):
         slot_id_for_local("2026-12-14", "25:00")
     with pytest.raises(ValueError):
@@ -523,13 +529,13 @@ def test_slot_helpers() -> None:
 
 def test_dry_run_modes_exit_zero_with_no_network(capsys: pytest.CaptureFixture[str]) -> None:
     assert acc_c01.main(["--run-id", "c01-dry", "--dry-run"]) == 0
-    assert "slot-20261214-1000" in capsys.readouterr().out
+    assert "slot-20261214-1000-sunrise-sound-bath" in capsys.readouterr().out
 
     assert acc_c02_c07.main(["--run-id", "c02-dry", "--dry-run"]) == 0
-    assert "slot-20261214-1500" in capsys.readouterr().out
+    assert "slot-20261214-1500-sunrise-sound-bath" in capsys.readouterr().out
 
     assert acc_c05.main(["--run-id", "c05-dry", "--dry-run"]) == 0
-    assert "slot-20261214-1600" in capsys.readouterr().out
+    assert "slot-20261214-1600-sunrise-sound-bath" in capsys.readouterr().out
 
     assert acc_c12.main(["--run-id", "c12-dry", "--dry-run"]) == 0
     assert "C-12" in capsys.readouterr().out
@@ -555,7 +561,7 @@ def test_c01_happy_and_negative_paths(tmp_path: Path, monkeypatch: pytest.Monkey
             now_fn=lambda: datetime.datetime(2026, 12, 10, 12, 0, 0),
         ),
     )
-    site = _GateFakeTransport(occupied_slots={"slot-20261214-1000"})
+    site = _GateFakeTransport(occupied_slots={"slot-20261214-1000-sunrise-sound-bath"})
     rc = acc_c01.main(
         ["--run-id", "c01-pass", "--date", "2026-12-14", "--time", "10:00"],
         transport=site,
@@ -583,7 +589,7 @@ def test_c01_happy_and_negative_paths(tmp_path: Path, monkeypatch: pytest.Monkey
     )
 
     # Negative: off-grid slot (10:10) must NOT pass even if occupied
-    offgrid_site = _GateFakeTransport(occupied_slots={"slot-20261214-1010"})
+    offgrid_site = _GateFakeTransport(occupied_slots={"slot-20261214-1010-sunrise-sound-bath"})
     assert (
         acc_c01.main(
             ["--run-id", "c01-offgrid", "--date", "2026-12-14", "--time", "10:10"],
@@ -599,7 +605,7 @@ def test_c01_happy_and_negative_paths(tmp_path: Path, monkeypatch: pytest.Monkey
 
     # Negative: occupied slot unexpectedly allowed to propose
     bad_site = _GateFakeTransport(
-        occupied_slots={"slot-20261214-1000"}, allow_occupied_propose=True
+        occupied_slots={"slot-20261214-1000-sunrise-sound-bath"}, allow_occupied_propose=True
     )
     assert (
         acc_c01.main(
@@ -714,7 +720,9 @@ def test_c12_staff_race_happy_and_negative_paths(
         == 2
     )
 
-    site = _GateFakeTransport(race_barrier=threading.Barrier(2), race_slot="slot-20261214-1130")
+    site = _GateFakeTransport(
+        race_barrier=threading.Barrier(2), race_slot="slot-20261214-1130-sunrise-sound-bath"
+    )
     rc = acc_c12.main(
         [
             "--run-id",
@@ -749,7 +757,7 @@ def test_c12_staff_race_happy_and_negative_paths(
 
     bad_417 = _StaffLosesUnrelated417(
         race_barrier=threading.Barrier(2),
-        race_slot="slot-20261214-1130",
+        race_slot="slot-20261214-1130-sunrise-sound-bath",
         staff_unrelated_417=True,
     )
     assert (
@@ -760,7 +768,7 @@ def test_c12_staff_race_happy_and_negative_paths(
     # Negative: Event mismatch (Event not synced / events_in_slot delta != 1)
     mismatch_site = _GateFakeTransport(
         race_barrier=threading.Barrier(2),
-        race_slot="slot-20261214-1130",
+        race_slot="slot-20261214-1130-sunrise-sound-bath",
         skip_event_sync=True,
     )
     assert (
@@ -773,7 +781,9 @@ def test_c12_staff_race_happy_and_negative_paths(
     )
 
     # Negative: non-overlapping timestamps => INDETERMINATE (STATUS_PARTIAL)
-    seq_site = _GateFakeTransport(race_barrier=None, race_slot="slot-20261214-1130")
+    seq_site = _GateFakeTransport(
+        race_barrier=None, race_slot="slot-20261214-1130-sunrise-sound-bath"
+    )
     monkeypatch.setattr(acc_c12, "windows_overlap", lambda _w: False)
     rc_ind = acc_c12.main(
         ["--run-id", "c12-no-overlap"],
@@ -1071,7 +1081,7 @@ def test_sol_blocker_negative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert not ev_closed_outcome.passed
 
     # B3: past / holiday / out-of-window slot => INDETERMINATE (STATUS_PARTIAL), never PASS
-    c01_site = _GateFakeTransport(occupied_slots={"slot-20261214-1000"})
+    c01_site = _GateFakeTransport(occupied_slots={"slot-20261214-1000-sunrise-sound-bath"})
     past_out = acc_c01.run_occupied_slot_check(
         AcceptanceClient(settings.base_url, transport=c01_site),
         settings,
@@ -1085,7 +1095,7 @@ def test_sol_blocker_negative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert acc_c01.build_records(past_out, "loc", "rev")[0].status == STATUS_PARTIAL
 
     hol_site = _GateFakeTransport(
-        occupied_slots={"slot-20261214-1000"},
+        occupied_slots={"slot-20261214-1000-sunrise-sound-bath"},
         holidays=[{"holiday_date": "2026-12-14", "is_half_day": 0}],
     )
     hol_out = acc_c01.run_occupied_slot_check(
@@ -1103,7 +1113,7 @@ def test_sol_blocker_negative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert "is_holiday=True" in hol_out.precondition_detail
 
     win_site = _GateFakeTransport(
-        occupied_slots={"slot-20261214-1000"},
+        occupied_slots={"slot-20261214-1000-sunrise-sound-bath"},
         advance_booking_days=1,
     )
     win_out = acc_c01.run_occupied_slot_check(
@@ -1123,7 +1133,7 @@ def test_sol_blocker_negative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     # B4: pre-occupied slot => FAIL; pool capacity != 1 => C-07 INDETERMINATE (STATUS_PARTIAL)
     rc_busy = acc_c02_c07.main(
         ["--run-id", "c02-busy", "--date", "2026-12-14", "--time", "15:00"],
-        transport=_GateFakeTransport(occupied_slots={"slot-20261214-1500"}),
+        transport=_GateFakeTransport(occupied_slots={"slot-20261214-1500-sunrise-sound-bath"}),
         runner=make_docker().runner,
     )
     assert rc_busy == 1
@@ -1217,7 +1227,7 @@ def test_c01_negative_advance_days_half_day_holiday_and_missing_holidays(
 
     # Negative advance_booking_days must NOT be treated as unlimited (server rejects date_diff > -1)
     neg_adv_site = _GateFakeTransport(
-        occupied_slots={"slot-20261214-1000"}, advance_booking_days=-1
+        occupied_slots={"slot-20261214-1000-sunrise-sound-bath"}, advance_booking_days=-1
     )
     neg_adv_out = acc_c01.run_occupied_slot_check(
         AcceptanceClient(settings.base_url, transport=neg_adv_site),
@@ -1233,7 +1243,7 @@ def test_c01_negative_advance_days_half_day_holiday_and_missing_holidays(
 
     # Half-day holiday is NOT a holiday in ERPNext is_holiday()
     half_hol_site = _GateFakeTransport(
-        occupied_slots={"slot-20261214-1000"},
+        occupied_slots={"slot-20261214-1000-sunrise-sound-bath"},
         holidays=[{"holiday_date": "2026-12-14", "is_half_day": 1}],
     )
     half_hol_out = acc_c01.run_occupied_slot_check(
@@ -1249,7 +1259,7 @@ def test_c01_negative_advance_days_half_day_holiday_and_missing_holidays(
     assert acc_c01.build_records(half_hol_out, "loc", "rev")[0].status == STATUS_PASS
 
     # Holiday List missing holidays list => INDETERMINATE (STATUS_PARTIAL)
-    missing_hol_site = _GateFakeTransport(occupied_slots={"slot-20261214-1000"})
+    missing_hol_site = _GateFakeTransport(occupied_slots={"slot-20261214-1000-sunrise-sound-bath"})
     missing_hol_site.holiday_lists["Demo Holidays"] = {"name": "Demo Holidays"}
     missing_hol_out = acc_c01.run_occupied_slot_check(
         AcceptanceClient(settings.base_url, transport=missing_hol_site),

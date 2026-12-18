@@ -255,12 +255,17 @@ def global_snapshot_isolation() -> str | None:
 	return row[0][1] if row else None
 
 
-def future_slots() -> Iterator[datetime.datetime]:
-	"""Distinct bookable slot starts (working hours, grid, advance window, not a holiday)."""
+def future_slots(step_minutes: int | None = None, minutes: int | None = None) -> Iterator[datetime.datetime]:
+	"""Distinct bookable slot starts (working hours, grid, advance window, not a holiday).
+
+	S3-1: ``step_minutes`` is the start spacing and ``minutes`` the treatment length the whole slot must fit
+	(both default to the native ``appointment_duration``, the pre-S3-1 behaviour).
+	"""
 	from erpnext.setup.doctype.holiday_list.holiday_list import is_holiday
 
 	settings = frappe.get_cached_doc(SETTINGS)
-	duration = datetime.timedelta(minutes=cint(settings.appointment_duration))
+	step = datetime.timedelta(minutes=step_minutes or cint(settings.appointment_duration))
+	duration = datetime.timedelta(minutes=minutes or cint(settings.appointment_duration))
 	weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 	today = getdate()
 	for offset in range(1, cint(settings.advance_booking_days)):
@@ -274,7 +279,7 @@ def future_slots() -> Iterator[datetime.datetime]:
 			end = datetime.datetime.combine(day, datetime.time()) + to_timedelta(row.to_time)
 			while start + duration <= end:
 				yield start
-				start += duration
+				start += step
 
 
 def appointment(slot: datetime.datetime, label: str, **extra: Any) -> dict[str, Any]:

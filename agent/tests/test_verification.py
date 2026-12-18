@@ -62,6 +62,9 @@ UNAVAILABLE = dump_tool_result(
 )
 
 
+SLOT_1400 = "slot-20261202-1400-sunrise-sound-bath"
+
+
 def view(state: str) -> str:
     status = "pending" if state == "pending_check" else "ok"
     return dump_tool_result(
@@ -127,7 +130,7 @@ async def test_caller_verifies_and_the_rotated_credential_replaces_the_old_one(
         # Every later request uses the rotated credential; the old one is never sent again.
         seed_booking(site)
         booking = BookingRuntime(call.client, KeyLedger(), call.trusted, clock=lambda: site.now)
-        await booking.tools.propose_booking("book", slot_id="slot-20261202-1400")
+        await booking.tools.propose_booking("book", slot_id=SLOT_1400)
         await call.runtime.close()
     verify_request, read_request, complete_request = site.requests[1:4]
     assert verify_request.path == VERIFY and verify_request.headers["x-ai-session"] == original
@@ -425,14 +428,14 @@ async def test_verification_is_lost_when_the_session_ends(
             await call.runtime.close()
         else:
             site.now += timedelta(minutes=61)  # absolute session expiry (60 minutes)
-            first = json.loads(await booking.tools.find_slots("consultation", "2026-12-02"))
+            first = json.loads(await booking.tools.find_slots("sunrise-sound-bath", "2026-12-02"))
             assert first["code"] == "session_expired"
         assert call.client.session.ended and not call.client.session.is_verified(site.now)
         sent = len(site.requests)
         ended = CLIENT_CODES["session_ended"]
         for result in (
-            await booking.tools.propose_booking("book", slot_id="slot-20261202-1400"),
-            await booking.tools.book("slot-20261202-1400"),
+            await booking.tools.propose_booking("book", slot_id=SLOT_1400),
+            await booking.tools.book(SLOT_1400),
             await escalate(call.client, KeyLedger(), "callback", "Synthetic", "HD-00001"),
             await runtime.tools.verify_customer(CALLER_EMAIL),
             runtime.tools.check_verification(),
@@ -446,7 +449,7 @@ async def test_verification_is_lost_when_the_session_ends(
             BASE_URL, credential, session=SessionContext(Secret(token)), transport=site.transport()
         ) as stale:
             outcome = await stale.call(
-                "booking.propose_booking", {"action": "book", "slot_id": "slot-20261202-1400"}
+                "booking.propose_booking", {"action": "book", "slot_id": SLOT_1400}
             )
         assert (outcome.http_status, outcome.code) == (401, "session_expired")
     assert [r.path for r in site.requests].count(
@@ -464,13 +467,11 @@ async def test_verification_expiry_is_enforced_client_side_and_by_the_fake(
         site.now += timedelta(minutes=31)  # verification lasts 30 minutes; the session 60
         booking = BookingRuntime(call.client, KeyLedger(), call.trusted, clock=lambda: site.now)
         sent = len(site.requests)
-        result = json.loads(
-            await booking.tools.propose_booking("book", slot_id="slot-20261202-1400")
-        )
+        result = json.loads(await booking.tools.propose_booking("book", slot_id=SLOT_1400))
         assert result["code"] == "booking_verification_required"
         assert len(site.requests) == sent
         outcome = await call.client.call(
-            "booking.propose_booking", {"action": "book", "slot_id": "slot-20261202-1400"}
+            "booking.propose_booking", {"action": "book", "slot_id": SLOT_1400}
         )
         assert (outcome.http_status, outcome.code) == (403, "policy_refused")
 

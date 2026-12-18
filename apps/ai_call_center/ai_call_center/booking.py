@@ -19,9 +19,13 @@ cannot do:
   create a Lead, ``appointment.py:165-171``, ``:288-341``); a session without a verified Customer is
   refused.
 
-Slot IDs are ``slot-YYYYMMDD-HHMM`` in the site (calendar) timezone. They are offers, not reservations:
-every proposal and write re-resolves the slot from its ID on the server (never from client-supplied
-times) and re-checks it.
+Slot IDs are ``slot-YYYYMMDD-HHMM-<service_code>`` in the site (calendar) timezone (S3-1: the treatment is
+part of the slot, so no request field carries it). They are offers, not reservations: every proposal and
+write re-resolves the slot from its ID on the server (never from client-supplied times) and re-checks it.
+
+S3-1: a treatment occupies ``[start, start + minutes)`` (end-exclusive). Capacity is exact: the pool is full
+at a point when the open intervals covering it reach ``number_of_agents`` (:func:`peak`). The native count
+(same-start only on the 30-minute grid) stays as a backstop and can never refuse what the exact check allows.
 """
 
 from __future__ import annotations
@@ -38,19 +42,18 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import cint, date_diff, get_datetime, get_system_timezone, now_datetime, to_timedelta
 
-from ai_call_center import confirmations
+from ai_call_center import confirmations, service_catalogue
 from ai_call_center.booking_guard import ai_booking_write
 from ai_call_center.booking_setup import APPOINTMENT
 from ai_call_center.boundary import BoundaryError, Conflict, InvalidRequest, NotFound, PolicyRefused
 from ai_call_center.confirmations import ProposedAction, Slot
+from ai_call_center.service_catalogue import MAX_MINUTES, Service
 
 SETTINGS = "Appointment Booking Settings"
 CUSTOMER = "Customer"
-# The pilot's one bookable service on the native pool (docs/12 §3 "BOOK-03 booking tools"; defaults).
-SERVICE_CODE = "consultation"
 RESOURCE_ID = "agent-pool"
 APPOINTMENT_LIST_LIMIT = 20
-SLOT_ID_RE = re.compile(r"slot-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})")
+SLOT_ID_RE = re.compile(r"slot-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})-([a-z0-9]+(?:-[a-z0-9]+)*)")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 CAPACITY_ERROR = "Time slot is not available"  # erpnext/crm/doctype/appointment/appointment.py:163
@@ -97,19 +100,22 @@ def settings() -> Any:
 	return frappe.get_cached_doc(SETTINGS)
 
 
-def duration() -> datetime.timedelta:
+def step() -> datetime.timedelta:
+	"""The slot GRID: the native ``appointment_duration`` (a grid step, not a treatment length)."""
 	return datetime.timedelta(minutes=cint(settings().appointment_duration))
 
 
-def parse_slot_id(value: Any) -> datetime.datetime:
-	"""``slot-YYYYMMDD-HHMM`` -> naive site-local start; anything else is 400 ``slot_id_invalid``."""
+def parse_slot_id(value: Any) -> tuple[datetime.datetime, Service]:
+	"""``slot-YYYYMMDD-HHMM-<code>`` -> (naive site-local start, catalogue service). Anything else is 400
+	``slot_id_invalid``; a well-formed ID with an unknown code is 400 ``service_code_unknown``."""
 	match = SLOT_ID_RE.fullmatch(value) if isinstance(value, str) else None
 	if not match:
 		raise InvalidRequest("slot_id_invalid")
 	try:
-		return datetime.datetime(*(int(part) for part in match.groups()))
+		start = datetime.datetime(*(int(part) for part in match.groups()[:5]))
 	except ValueError:
 		raise InvalidRequest("slot_id_invalid") from None
+	return start, service_catalogue.service(match.group(6))
 
 
 def parse_local_date(value: Any) -> datetime.date:
@@ -121,8 +127,19 @@ def parse_local_date(value: Any) -> datetime.date:
 		raise InvalidRequest("local_date_invalid") from None
 
 
-def slot_id_for(start: datetime.datetime) -> str:
-	return f"slot-{start:%Y%m%d-%H%M}"
+def slot_id_for(start: datetime.datetime, service: Service) -> str:
+	return f"slot-{start:%Y%m%d-%H%M}-{service.code}"
+
+
+def canonical_slot_id(value: Any) -> str:
+	"""A client's slot ID, validated and re-rendered in canonical form (the field parser)."""
+	start, service = parse_slot_id(value)
+	return slot_id_for(start, service)
+
+
+def service_of(code: str | None) -> Service:
+	"""The service of a stored appointment: its catalogue entry, else the legacy native row."""
+	return service_catalogue.BY_CODE.get(code or "") or service_catalogue.legacy(code)
 
 
 @dataclass(frozen=True)
@@ -131,7 +148,8 @@ class ResolvedSlot:
 
 	slot_id: str
 	start: datetime.datetime  # naive, site-local
-	end: datetime.datetime
+	end: datetime.datetime  # start + the treatment's length (end-exclusive)
+	service: Service
 
 	def for_confirmation(self) -> Slot:
 		return Slot(self.slot_id, aware(self.start), aware(self.end), RESOURCE_ID)
@@ -139,7 +157,7 @@ class ResolvedSlot:
 	def as_offer(self, expires_at: datetime.datetime) -> dict[str, Any]:
 		return {
 			"slot_id": self.slot_id,
-			"service_code": SERVICE_CODE,
+			"service_code": self.service.code,
 			"resource_id": RESOURCE_ID,
 			"starts_at": rfc3339(self.start),
 			"ends_at": rfc3339(self.end),
@@ -147,31 +165,36 @@ class ResolvedSlot:
 		}
 
 
-# --- the configured slot grid -----------------------------------------------------------------------
+def make_slot(start: datetime.datetime, service: Service) -> ResolvedSlot:
+	return ResolvedSlot(slot_id_for(start, service), start, start + datetime.timedelta(minutes=service.minutes), service)
 
 
-def grid_starts(day: datetime.date) -> list[datetime.datetime]:
-	"""Slot starts of ``day`` on the configured grid: each availability row of the weekday, from its
-	``from_time`` in steps of the appointment duration, ending within the row."""
-	step = duration()
-	if step <= datetime.timedelta(0):
+# --- the configured slot grid -----------------------------------------------------------------------------
+
+
+def grid_starts(day: datetime.date, service: Service) -> list[datetime.datetime]:
+	"""Slot starts of ``day`` for ``service`` on the configured grid: each availability row of the weekday,
+	from its ``from_time`` in steps of the grid step, where the whole treatment ends within the row."""
+	step_length = step()
+	if step_length <= datetime.timedelta(0):
 		return []
+	length = datetime.timedelta(minutes=service.minutes)
 	midnight = datetime.datetime.combine(day, datetime.time())
 	starts: set[datetime.datetime] = set()
 	for row in settings().availability_of_slots:
 		if row.day_of_week != WEEKDAYS[day.weekday()]:
 			continue
 		start, end = midnight + to_timedelta(row.from_time), midnight + to_timedelta(row.to_time)
-		while start + step <= end:
+		while start + length <= end:
 			starts.add(start)
-			start += step
+			start += step_length
 	return sorted(starts)
 
 
-def offered(start: datetime.datetime, now: datetime.datetime | None = None) -> bool:
-	"""Whether ``start`` is a slot the tools may offer now: scheduling enabled, in the future, within
-	the advance window, not a holiday and on the configured grid (the native ``validate_schedule``
-	rules, ``appointment.py:67-141``, plus the grid)."""
+def offered(start: datetime.datetime, service: Service, now: datetime.datetime | None = None) -> bool:
+	"""Whether ``start`` is a slot the tools may offer now for ``service``: scheduling enabled, in the future,
+	within the advance window, not a holiday and on the configured grid (the native ``validate_schedule``
+	rules, ``appointment.py:67-141``, plus the grid and the treatment length)."""
 	from erpnext.setup.doctype.holiday_list.holiday_list import is_holiday
 
 	config = settings()
@@ -183,17 +206,17 @@ def offered(start: datetime.datetime, now: datetime.datetime | None = None) -> b
 		return False
 	if not config.holiday_list or is_holiday(config.holiday_list, start.date()):
 		return False
-	return start in grid_starts(start.date())
+	return start in grid_starts(start.date(), service)
 
 
 def resolve_slot(slot_id: str) -> ResolvedSlot:
-	start = parse_slot_id(slot_id)
-	if not offered(start):
+	start, service = parse_slot_id(slot_id)
+	if not offered(start, service):
 		raise SlotUnavailable("slot_not_offered")
-	return ResolvedSlot(slot_id_for(start), start, start + duration())
+	return make_slot(start, service)
 
 
-# --- capacity (native) ---------------------------------------------------------------------------------
+# --- capacity (native pool, exact intervals) ------------------------------------------------------------
 
 
 def capacity() -> int:
@@ -213,32 +236,64 @@ def lock_capacity(*, refuse_empty: bool = True) -> int:
 	return agents
 
 
-def booked(start: datetime.datetime, *, exclude: str | None = None, for_update: bool = False) -> int:
-	"""Open appointments overlapping ``start`` (the native count, ``appointment.py:440-462``)."""
-	from erpnext.crm.doctype.appointment.appointment import count_overlapping_appointments
+def _open_intervals(
+	lo: datetime.datetime, hi: datetime.datetime, *, exclude: str | None = None, for_update: bool = False
+) -> list[tuple[datetime.datetime, datetime.datetime]]:
+	"""(start, end) of every open appointment that overlaps the window ``[lo, hi)`` (end-exclusive). Copies the
+	native range read (``appointment.py:442-463``) with the treatment's own length instead of one global D."""
+	appointment = frappe.qb.DocType(APPOINTMENT)
+	query = (
+		frappe.qb.from_(appointment)
+		.select(appointment.name, appointment.scheduled_time, appointment.ai_service_code)
+		.where(appointment.scheduled_time > lo - datetime.timedelta(minutes=MAX_MINUTES))
+		.where(appointment.scheduled_time < hi)
+		.where(appointment.status.notin(["Closed", "Unverified"]))
+	)
+	if exclude:
+		query = query.where(appointment.name != exclude)
+	if for_update:
+		query = query.for_update()
+	intervals: list[tuple[datetime.datetime, datetime.datetime]] = []
+	for row in query.run(as_dict=True):
+		start = get_datetime(row.scheduled_time)
+		end = start + datetime.timedelta(minutes=service_of(row.ai_service_code).minutes)
+		if end > lo:
+			intervals.append((start, end))
+	return intervals
 
-	minutes = cint(settings().appointment_duration)
-	return count_overlapping_appointments(start, minutes, exclude_appointment=exclude, for_update=for_update)
+
+def peak(
+	intervals: list[tuple[datetime.datetime, datetime.datetime]], start: datetime.datetime, end: datetime.datetime
+) -> int:
+	"""Maximum number of intervals covering one instant of ``[start, end)``. The maximum of this step function
+	is attained at ``start`` or at an interval start inside the window."""
+	points = {start} | {s for s, _ in intervals if start < s < end}
+	return max((sum(1 for s, e in intervals if s <= point < e) for point in points), default=0)
 
 
-def available_slots(day: datetime.date) -> list[ResolvedSlot]:
-	"""Free offered slots of ``day`` (availability only: no customer, booking or agent data). An empty
-	pool offers nothing (B3)."""
+def available_slots(day: datetime.date, service: Service) -> list[ResolvedSlot]:
+	"""Free offered slots of ``day`` for ``service`` (availability only: no customer, booking or agent data).
+	One read of the day's open intervals. An empty pool offers nothing (B3)."""
 	agents = capacity()
 	if agents <= 0:
 		return []
 	now = now_datetime()
-	step = duration()
+	starts = [start for start in grid_starts(day, service) if offered(start, service, now)]
+	if not starts:
+		return []
+	intervals = _open_intervals(starts[0], starts[-1] + datetime.timedelta(minutes=service.minutes))
 	return [
-		ResolvedSlot(slot_id_for(start), start, start + step)
-		for start in grid_starts(day)
-		if offered(start, now) and booked(start) < agents
+		make_slot(start, service)
+		for start in starts
+		if peak(intervals, start, start + datetime.timedelta(minutes=service.minutes)) < agents
 	]
 
 
 def require_free(slot: ResolvedSlot, agents: int, *, exclude: str | None = None) -> None:
-	"""Structured pre-check under the capacity lock; the native check still runs and stays authoritative."""
-	if booked(slot.start, exclude=exclude, for_update=True) >= agents:
+	"""Structured pre-check under the capacity lock (lock order: capacity row first, then these rows); the
+	native check still runs and stays authoritative."""
+	intervals = _open_intervals(slot.start, slot.end, exclude=exclude, for_update=True)
+	if peak(intervals, slot.start, slot.end) >= agents:
 		raise SlotUnavailable("slot_capacity_full")
 
 
@@ -247,7 +302,8 @@ def require_available(slot: ResolvedSlot, *, exclude: str | None = None) -> None
 	agents = capacity()
 	if agents <= 0:
 		raise PolicyRefused("booking_capacity_empty")
-	if booked(slot.start, exclude=exclude) >= agents:
+	intervals = _open_intervals(slot.start, slot.end, exclude=exclude)
+	if peak(intervals, slot.start, slot.end) >= agents:
 		raise SlotUnavailable("slot_capacity_full")
 
 
@@ -336,8 +392,7 @@ def check_version(doc: Document, expected_version: str) -> str:
 
 
 def current_slot(doc: Document) -> ResolvedSlot:
-	start = get_datetime(doc.scheduled_time)
-	return ResolvedSlot(slot_id_for(start), start, start + duration())
+	return make_slot(get_datetime(doc.scheduled_time), service_of(doc.get("ai_service_code")))
 
 
 def upcoming_appointments(
@@ -374,7 +429,7 @@ def upcoming_appointments(
 		{
 			"appointment_id": str(row.name),
 			"starts_at": rfc3339(get_datetime(row.scheduled_time)),
-			"service_code": str(row.ai_service_code or SERVICE_CODE),
+			"service_code": row.ai_service_code or None,
 			"version": confirmations.normalise_version(get_datetime(row.modified)),
 		}
 		for row in rows[:page_limit]
@@ -386,13 +441,13 @@ def upcoming_appointments(
 
 
 def proposed_book(slot: ResolvedSlot) -> ProposedAction:
-	return ProposedAction("book", service_code=SERVICE_CODE, slot=slot.for_confirmation())
+	return ProposedAction("book", service_code=slot.service.code, slot=slot.for_confirmation())
 
 
 def proposed_reschedule(doc: Document, slot: ResolvedSlot) -> ProposedAction:
 	return ProposedAction(
 		"reschedule",
-		service_code=SERVICE_CODE,
+		service_code=slot.service.code,
 		slot=slot.for_confirmation(),
 		target_appointment=doc.name,
 		expected_version=version_of(doc),
@@ -406,7 +461,7 @@ def proposed_cancel(doc: Document) -> ProposedAction:
 def summary(action: str, slot: ResolvedSlot) -> str:
 	"""Display text of a proposal: action, service and local time only (no customer data)."""
 	verb = {"book": "Book", "reschedule": "Move the appointment to", "cancel": "Cancel the appointment on"}
-	return f"{verb[action]} {SERVICE_CODE} {slot.start:%Y-%m-%d %H:%M}-{slot.end:%H:%M} ({timezone()})"
+	return f"{verb[action]} {slot.service.name} {slot.start:%Y-%m-%d %H:%M}-{slot.end:%H:%M} ({timezone()})"
 
 
 # --- native writes (through the Appointment controller) ------------------------------------------------
@@ -422,7 +477,7 @@ def insert_appointment(slot: ResolvedSlot, *, contact: str, customer: str, opera
 			"customer_email": _customer_email(contact, customer),
 			"appointment_with": CUSTOMER,
 			"party": customer,
-			"ai_service_code": SERVICE_CODE,
+			"ai_service_code": slot.service.code,
 			"ai_resource": RESOURCE_ID,
 			"ai_operation": operation,
 			"ai_last_operation": operation,
@@ -430,6 +485,9 @@ def insert_appointment(slot: ResolvedSlot, *, contact: str, customer: str, opera
 	)
 	with ai_booking_write():
 		doc.insert(ignore_permissions=True)  # native controller: capacity lock, overlap check, Event
+		# The native Event has no end (appointment.py:384-401); the treatment's end is set in this transaction.
+		# db.set_value bypasses hooks on purpose: the write is inside ai_booking_write() and rolls back with it.
+		frappe.db.set_value("Event", doc.calendar_event, "ends_on", slot.end, update_modified=False)
 	return doc
 
 
@@ -437,6 +495,10 @@ def move_appointment(doc: Document, slot: ResolvedSlot, *, operation: str) -> Do
 	doc.scheduled_time = slot.start
 	doc.ai_last_operation = operation
 	with ai_booking_write():
+		if doc.calendar_event:
+			# Set the new end BEFORE the save: the native sync_calendar_event (appointment.py:261-267) then sets
+			# starts_on, and the Event validation requires start < end.
+			frappe.db.set_value("Event", doc.calendar_event, "ends_on", slot.end, update_modified=False)
 		doc.save(ignore_permissions=True)  # native: capacity re-check, Event moved (appointment.py:261-267)
 	return doc
 

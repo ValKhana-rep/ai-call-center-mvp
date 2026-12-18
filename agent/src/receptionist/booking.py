@@ -39,6 +39,7 @@ from receptionist.contract import (
 )
 from receptionist.frappe_client import FrappeClient
 from receptionist.secrets import Secret
+from receptionist.service_catalogue import TREATMENT_CODES
 from receptionist.tools import KeyLedger
 
 TRUSTED_RUNTIME_PRINCIPAL: Final = "ai-trusted-runtime"
@@ -254,15 +255,22 @@ def _appointments_data(data: dict[str, Any]) -> dict[str, Any] | None:
     truncated = data.get("truncated")
     if not isinstance(items, list) or not isinstance(truncated, bool):
         return None
-    appointments: list[dict[str, str]] = []
+    appointments: list[dict[str, str | None]] = []
     for item in items[:APPOINTMENT_LIST_LIMIT]:
         if not isinstance(item, dict):
             return None
         appointment_id = _text(item.get("appointment_id"), ID_MAX)
         starts = _timestamp(item.get("starts_at"))
-        service_code = _text(item.get("service_code"), ID_MAX)
+        # A Desk-made appointment has no treatment code: null is valid, a malformed code is not.
+        raw_code = item.get("service_code")
+        service_code = None if raw_code is None else _text(raw_code, ID_MAX)
         version = _text(item.get("version"), VERSION_MAX)
-        if appointment_id is None or starts is None or service_code is None or version is None:
+        if (
+            appointment_id is None
+            or starts is None
+            or version is None
+            or (raw_code is not None and service_code is None)
+        ):
             return None
         appointments.append(
             {
@@ -310,7 +318,8 @@ class BookingTools:
         """Free slots (availability only). Anonymous sessions included (OC-21)."""
         code = _text(service_code, ID_MAX)
         day = local_date.strip() if isinstance(local_date, str) else ""
-        if code is None or not LOCAL_DATE_RE.fullmatch(day):
+        # S3-1: only a catalogue treatment code is looked up; others never reach the server.
+        if code not in TREATMENT_CODES or not LOCAL_DATE_RE.fullmatch(day):
             return _refusal("invalid_arguments")
         try:
             date.fromisoformat(day)

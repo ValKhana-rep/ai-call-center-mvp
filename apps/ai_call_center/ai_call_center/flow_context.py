@@ -59,7 +59,7 @@ def assemble(
 	preferences: Iterable[str],
 	next_starts_at: str | None,
 	next_service_code: str | None,
-	approved_service_code: str,
+	approved_service_codes: frozenset[str],
 ) -> dict[str, Any]:
 	"""The served or withheld result for one authorized anchor.
 
@@ -67,7 +67,7 @@ def assemble(
 	``flow_verified.verified_contact``. A closed anchor, or an unverified customer, gives the withheld shape for
 	every field (CTX-10, FA-22). ``contact_preference`` is kept only when the contact is verified and the value is in
 	``preferences`` (``profile.PREFERENCES``). ``next_service_code`` is returned only when it equals
-	``approved_service_code`` (CTX-10).
+	``approved_service_codes`` (CTX-10).
 	"""
 	if status_category in CLOSED_STATUS_CATEGORIES or not customer_verified:
 		return withheld(ticket_id, as_of)
@@ -75,7 +75,7 @@ def assemble(
 	preference = contact_preference if contact_verified and contact_preference in allowed else None
 	next_appointment: dict[str, Any] | None = None
 	if next_starts_at is not None:
-		service = next_service_code if next_service_code == approved_service_code else None
+		service = next_service_code if next_service_code in approved_service_codes else None
 		next_appointment = {"starts_at": minute_precision(next_starts_at), "service_code": service}
 	return {
 		"ticket_id": ticket_id,

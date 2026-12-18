@@ -444,11 +444,11 @@ the microphone. The agent appears as *Agent: … (listening)* once dispatched an
 - KB search: "What are your opening hours?" (answered from a published article; unpublished
   drafts are never used).
 - Ticket: "My last invoice looks wrong, please open a ticket." (`create_ticket`).
-- Verification: "I'd like to book a consultation; my email is <the synthetic contact's email on
+- Verification: "I'd like to book a Sunrise Sound Bath; my email is <the synthetic contact's email on
   the demo site>." The *Verification code* panel appears: press *Receive code on this device*
   (simulated delivery, `receptionist.verification.deliver`), type the code into the field and press
   *Submit code* (`receptionist.verification.submit` → `verified`). Never say the code aloud.
-- Booking: "Which consultation times are free on <a weekday>?" then "Please book the 10 o'clock."
+- Booking: "Which Sunrise Sound Bath times are free on <a weekday>?" then "Please book the 10 o'clock."
   The agent proposes it; the *Confirm the proposed booking* panel shows action, summary and expiry:
   press *Confirm* (`receptionist.confirmation.answer` → `confirmed`, then the agent books it) or
   *Decline* (nothing is booked). Saying "yes, book it" is never a confirmation.

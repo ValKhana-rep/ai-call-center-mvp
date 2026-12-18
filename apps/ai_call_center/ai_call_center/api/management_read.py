@@ -37,6 +37,7 @@ from ai_call_center import (
 	nod_access,
 	nod_read_audit,
 	profile,
+	service_catalogue,
 )
 from ai_call_center.api.kb import rfc3339
 from ai_call_center.boundary import (
@@ -205,7 +206,7 @@ def ticket_context_read(ticket_id: str) -> dict[str, Any]:
 			preferences=profile.PREFERENCES,
 			next_starts_at=next_starts_at,
 			next_service_code=next_service,
-			approved_service_code=booking.SERVICE_CODE,
+			approved_service_codes=frozenset(service_catalogue.BY_CODE),
 		)
 	# X-08: the anchor only, and the exact row count (1 when context was served, 0 when withheld).
 	nod_read_audit.note_read(row_count=1 if data["customer_on_file"] else 0, ticket_ids=[ticket_id])

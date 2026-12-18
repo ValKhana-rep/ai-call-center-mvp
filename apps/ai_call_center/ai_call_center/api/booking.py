@@ -34,7 +34,7 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import add_to_date, now_datetime
 
-from ai_call_center import booking, confirmations, journal, profile, sessions, verification
+from ai_call_center import booking, confirmations, journal, profile, service_catalogue, sessions, verification
 from ai_call_center.api.kb import rfc3339
 from ai_call_center.booking_setup import APPOINTMENT
 from ai_call_center.boundary import (
@@ -83,7 +83,7 @@ def choice_field(options: Iterable[str]) -> Field:
 
 def slot_field(*, required: bool = True) -> Field:
 	def parse(value: Any) -> str:
-		return booking.slot_id_for(booking.parse_slot_id(value))
+		return booking.canonical_slot_id(value)
 
 	return Field(parse, required=required)
 
@@ -187,13 +187,12 @@ def _recheck_in_lock(session_name: str, contact: str) -> None:
 )
 def find_slots(service_code: str, local_date: str, resource_id: str | None = None) -> dict[str, Any]:
 	"""Free slots of one local date (any active session, anonymous included: availability only)."""
-	if service_code != booking.SERVICE_CODE:
-		raise InvalidRequest("service_code_unknown")
+	svc = service_catalogue.service(service_code)  # 400 service_code_unknown
 	if resource_id not in (None, booking.RESOURCE_ID):
 		raise InvalidRequest("resource_id_unknown")
 	expires_at = add_to_date(now_datetime(), minutes=confirmations.ttl_minutes())
 	day = booking.parse_local_date(local_date)
-	slots = [slot.as_offer(expires_at) for slot in booking.available_slots(day)]
+	slots = [slot.as_offer(expires_at) for slot in booking.available_slots(day, svc)]
 	return {"slots": slots, "timezone": booking.timezone()}
 
 
@@ -263,8 +262,11 @@ def _prepare(
 	if action == "cancel":
 		return booking.proposed_cancel(doc), booking.summary(action, booking.current_slot(doc))
 	slot = booking.resolve_slot(str(slot_id))
-	if slot.start == booking.current_slot(doc).start:
+	before = booking.current_slot(doc)
+	if slot.start == before.start and slot.service.code == before.service.code:
 		raise PolicyRefused("slot_unchanged")
+	if slot.service.code != before.service.code:
+		raise PolicyRefused("service_change_not_supported")
 	booking.require_available(slot, exclude=doc.name)
 	return booking.proposed_reschedule(doc, slot), booking.summary(action, slot)
 
@@ -548,8 +550,10 @@ def reschedule(
 			booking.check_version(doc, expected_version)
 			slot = booking.resolve_slot(new_slot_id)
 			before = booking.current_slot(doc)
-			if slot.start == before.start:
+			if slot.start == before.start and slot.service.code == before.service.code:
 				raise PolicyRefused("slot_unchanged")
+			if slot.service.code != before.service.code:
+				raise PolicyRefused("service_change_not_supported")
 			_consume(confirmation_token, booking.proposed_reschedule(doc, slot), op, session, contact)
 			booking.require_free(slot, agents, exclude=doc.name)
 			booking.move_appointment(doc, slot, operation=op.name)

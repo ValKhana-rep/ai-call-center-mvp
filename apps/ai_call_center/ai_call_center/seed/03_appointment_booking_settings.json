@@ -10,28 +10,38 @@
   "availability_of_slots": [
    {
     "day_of_week": "Monday",
-    "from_time": "09:00:00",
-    "to_time": "17:00:00"
+    "from_time": "08:00:00",
+    "to_time": "20:00:00"
    },
    {
     "day_of_week": "Tuesday",
-    "from_time": "09:00:00",
-    "to_time": "17:00:00"
+    "from_time": "08:00:00",
+    "to_time": "20:00:00"
    },
    {
     "day_of_week": "Wednesday",
-    "from_time": "09:00:00",
-    "to_time": "17:00:00"
+    "from_time": "08:00:00",
+    "to_time": "20:00:00"
    },
    {
     "day_of_week": "Thursday",
-    "from_time": "09:00:00",
-    "to_time": "17:00:00"
+    "from_time": "08:00:00",
+    "to_time": "20:00:00"
    },
    {
     "day_of_week": "Friday",
-    "from_time": "09:00:00",
-    "to_time": "17:00:00"
+    "from_time": "08:00:00",
+    "to_time": "20:00:00"
+   },
+   {
+    "day_of_week": "Saturday",
+    "from_time": "08:00:00",
+    "to_time": "20:00:00"
+   },
+   {
+    "day_of_week": "Sunday",
+    "from_time": "08:00:00",
+    "to_time": "20:00:00"
    }
   ],
   "doctype": "Appointment Booking Settings",

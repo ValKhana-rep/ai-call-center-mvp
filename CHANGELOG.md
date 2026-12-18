@@ -39,6 +39,26 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: fix(s3-1): review fixes for the service catalogue (PR #108)
+
+- **Tests.** The 45-minute treatment's last start is 19:00 on the 30-minute grid (was 19:15) in `test_s3_1_service_catalogue`. Agent tests sort their imports and compare frozensets with the constant on the right; the booking test module has one blank line after its imports.
+- **Lint.** Root `scripts/acceptance` and `tests/test_flow_context.py` lines are within the 100-column limit and the long dict literal is wrapped as `ruff format` lays it out.
+- **Agent format.** Changed agent test calls that fit in 100 columns without a trailing comma are on one line, as `ruff format` lays them out (no trailing commas added, no code changed).
+- **Branch.** Merged `origin/main` (CHANGELOG entries from both sides kept).
+
+## Unreleased: room-stay requests as ticket.create_ticket (S3-1d)
+
+- **Agent tool.** `request_room_stay` sends `ticket.create_ticket` (category `booking`) with a `room_stay` request block: the room code, the check-in day (`YYYY-MM-DD`), the number of nights (1 to 30) and the guest count. It is registered beside `request_table` and covered by the same tool-list tests. Nothing is reserved; the front desk confirms the ticket.
+- **Room capacity.** Guests are limited per room, as the website lists them: Driftwood Studio 1, Sea Grape Suite 2, Mango Walk Villa 5, Blue Mahoe House 8. The server (`ROOM_CAPACITY`), the agent mirror and the contract fake use the same table; a larger party is refused with 400 instead of being clamped to 8.
+
+## Unreleased: feat(agent): table requests as ticket.create_ticket with a dining request block (S3-1c)
+
+- **Aligned with the contract (expected-records.md §2, desk-methods.md §2).** A restaurant table request is no longer a separate method. The agent's `request_table` tool sends `ticket.create_ticket` with `category` `booking` and a `request` object of kind `dining` (outlet code, RFC3339 time with the business zone's offset, party size 1 to 12). The server subject is the fixed text `Dining request`; the block is written first in the ticket description. `SessionEvidence` tracks the created ticket through `ticket.create_ticket`, as for any ticket.
+- **Removed.** `dining.request_table` from the agent's `PUBLISHED_METHODS`, the contract fake and the server's `PUBLISHED_METHODS`; the server module `api/dining.py` and the `ticket.request_table` MIS kind. Nothing calls them.
+- **Server (`ai_call_center`).** `ticket.create_ticket` gains an optional `request` object, allowed only with category `booking`, validated against the catalogue (`room_stay` and `dining` kinds; unknown or missing keys, out-of-range values, a naive or past time and a time outside the outlet's published hours are 400). Room types are the four website suites. Dining party size is now 1 to 12 (was 1 to 20). Room-stay requests are server-side only; the agent does not offer them yet.
+- **Agent mirror.** `DINING_MAX_PARTY_SIZE` is 12 in `receptionist/service_catalogue.py`, `contract_fake.py` and the prompt's dining rule. The business time zone comes from the agent's `business_timezone` setting.
+- **Ticket type.** Booking requests are stored with HD Ticket Type `Booking` (S3-2, #105). **Not changed here.** Agent audio under `agent/tests/voice/wavs` is untouched.
+- **Verification status:** agent and Frappe suites were not run in this change; they run in CI on the pinned bench and with `uv`.
 ## Unreleased: feat(receptionist): call transcript stored before end_session (S1-8w)
 
 - **Call transcript (S1-8w).** The worker builds the call transcript from the state transitions and the history snapshots, redacts it (the exact issued code first, then the transcripts.md section 5 rules, counted per kind), and stores it once through `transcripts.store_transcript` before `end_session`, keyed `transcript-<call_key>`. A never-connected call sends nothing; a session-expiry refusal is terminal; one extra attempt is made at shutdown inside the retry window. The contract name is `calls.store_transcript`; the contract docs are unchanged.
@@ -1171,6 +1191,16 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
 - Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.
 
+## S3-1 service catalogue (Azure Haven, server)
+
+- `service_catalogue.py`: the six spa treatments (codes, names and lengths copied from the website content, 45 to 90 minutes), three dining outlets with published hours, `MAX_PARTY_SIZE` and `DINING_CATEGORY`. Prices are not stored (currency pending). Hours and holidays stay native.
+- Slot IDs are `slot-YYYYMMDD-HHMM-<service_code>`. The old grammar is refused with `slot_id_invalid`, an unknown code with `service_code_unknown`. The native `appointment_duration` is the grid step (30 minutes), not the treatment length.
+- Exact capacity: an open appointment blocks `[start, start + minutes)`, and a slot is full when the peak concurrency reaches the pool size, under the native capacity lock. The native overlap check stays as a backstop.
+- Native Event: `ends_on` is set on book and reschedule inside the same transaction.
+- Reschedule to another treatment is refused (`service_change_not_supported`).
+- `dining.request_table`: a table request is a booking-category Helpdesk ticket (Front Desk by default, Medium, Question); it creates no Appointment. MIS counts it in `tickets_created_by_ai`.
+- Seed: the availability is 08:00 to 20:00 on all seven days. The pool stays at one agent and `appointment_duration` at 30.
+- Agent tool (the `request_table` tool and the treatment codes in the agent prompt) is a follow-up PR.
 - S1-4 (receptionist supervisor, worker only): contract state machine (`agent/src/receptionist/call_state.py`, rows from `call_state.json`), floor control, B-prime supervisor and mint-identity room options; `pin_caller` removed. Shared contract files and Frappe-side changes not included.
 ## Unreleased: feat(receptionist): guest call-token endpoint (S1-3)
 

@@ -7,9 +7,11 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
 from typing import Any, Final, Protocol
 
+from receptionist import service_catalogue
+from receptionist.business_time import DEFAULT_BUSINESS_TIMEZONE, load_zone
 from receptionist.contract import (
     CONTACT_PREFERENCES,
     ERROR_STATUSES,
@@ -313,6 +315,106 @@ async def create_ticket(
     }
     if None in params.values():
         return _invalid_arguments()
+    return await _keyed_call(client, ledger, "ticket.create_ticket", params, _ticket_data)
+
+
+async def request_table(
+    client: FrappeClient,
+    ledger: KeyLedger,
+    outlet_code: str,
+    local_date: str,
+    local_time: str,
+    party_size: int,
+    notes: str | None = None,
+    *,
+    business_timezone: str = DEFAULT_BUSINESS_TIMEZONE,
+) -> str:
+    """Send a restaurant table request (S3-1) as ``ticket.create_ticket`` with a dining block.
+    The server records a booking-category ticket, never an Appointment: nothing is reserved by this
+    call. Only the outlet code, the local day and time (sent as RFC3339 with the business zone's
+    offset), the party size (1..DINING_MAX_PARTY_SIZE) and optional notes are sent."""
+    day = local_date.strip() if isinstance(local_date, str) else ""
+    clock = local_time.strip() if isinstance(local_time, str) else ""
+    party = party_size if isinstance(party_size, int) and not isinstance(party_size, bool) else 0
+    if (
+        outlet_code not in service_catalogue.OUTLET_CODES
+        or not service_catalogue.LOCAL_DATE_RE.fullmatch(day)
+        or not service_catalogue.LOCAL_TIME_RE.fullmatch(clock)
+        or not 1 <= party <= service_catalogue.DINING_MAX_PARTY_SIZE
+    ):
+        return _invalid_arguments()
+    try:
+        local_day = date.fromisoformat(day)
+    except ValueError:
+        return _invalid_arguments()
+    hour, minute = (int(part) for part in clock.split(":"))
+    moment = datetime.combine(local_day, time(hour, minute), tzinfo=load_zone(business_timezone))
+    issue = "Restaurant table request."
+    if notes is not None and notes.strip():
+        bounded = _bounded(notes, service_catalogue.TABLE_NOTES_MAX)
+        if bounded is None:
+            return _invalid_arguments()
+        issue = bounded
+    params: dict[str, Any] = {
+        "category": "booking",
+        "issue": issue,
+        "summary": "Restaurant table request",
+        "request": {
+            "kind": "dining",
+            "outlet": outlet_code,
+            "time": moment.isoformat(timespec="seconds"),
+            "party_size": party,
+        },
+    }
+    return await _keyed_call(client, ledger, "ticket.create_ticket", params, _ticket_data)
+
+
+async def request_room_stay(
+    client: FrappeClient,
+    ledger: KeyLedger,
+    room_code: str,
+    check_in: str,
+    nights: int,
+    guests: int,
+    notes: str | None = None,
+) -> str:
+    """Send a room-stay reservation request (S3-1) as ``ticket.create_ticket`` with a room_stay
+    block. The server records a booking-category ticket for the front desk, never an Appointment or
+    Event: nothing is reserved by this call. Only the room code, the check-in day (YYYY-MM-DD,
+    business local), the number of nights, the guest count (1..the room's capacity) and optional
+    notes are sent. A room stay is a date, not an instant, so no timezone is involved."""
+    day = check_in.strip() if isinstance(check_in, str) else ""
+    room_guests = guests if type(guests) is int else 0
+    room_nights = nights if type(nights) is int else 0
+    if (
+        room_code not in service_catalogue.ROOM_CODES
+        or not service_catalogue.LOCAL_DATE_RE.fullmatch(day)
+        or not 1 <= room_nights <= service_catalogue.ROOM_MAX_NIGHTS
+        or not 1 <= room_guests <= service_catalogue.ROOM_CAPACITY[room_code]
+    ):
+        return _invalid_arguments()
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        return _invalid_arguments()
+    issue = "Room stay request."
+    if notes is not None and notes.strip():
+        bounded = _bounded(notes, service_catalogue.TABLE_NOTES_MAX)
+        if bounded is None:
+            return _invalid_arguments()
+        issue = bounded
+    params: dict[str, Any] = {
+        "category": "booking",
+        "issue": issue,
+        "summary": "Room stay request",
+        "request": {
+            "kind": "room_stay",
+            "room_type": room_code,
+            "check_in": day,
+            "nights": room_nights,
+            "guests": room_guests,
+        },
+    }
     return await _keyed_call(client, ledger, "ticket.create_ticket", params, _ticket_data)
 
 

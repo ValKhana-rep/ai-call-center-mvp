@@ -36,7 +36,7 @@ from acc_gate_a import run_then_write
 from tests.acceptance_fake_site import apply_env, container_id, make_docker
 from tests.test_acceptance_gate_a import _gate_settings, _GateFakeTransport
 
-OCCUPIED = "slot-20261214-1000"
+OCCUPIED = "slot-20261214-1000-sunrise-sound-bath"
 BOOKING = "Appointment Booking Settings"
 
 
@@ -313,7 +313,10 @@ def test_c12_crash_or_interrupt_records_both_legs_bookings(
     assert bundle["exception_type"] == type(error).__name__
     assert bundle["status"] == "FAIL"
     booked = [item.rsplit("=", 1)[-1] for item in bundle["records_created"]]
-    assert booked == ["slot-20261215-1400", "slot-20261215-1430"]
+    assert booked == [
+        "slot-20261215-1400-sunrise-sound-bath",
+        "slot-20261215-1430-sunrise-sound-bath",
+    ]
 
 
 def test_boundary_crash_writes_evidence_and_never_passes(

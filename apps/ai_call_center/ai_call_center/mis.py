@@ -583,7 +583,9 @@ def operation_values(operations: list[dict[str, Any]]) -> dict[str, Value]:
 		excluded = _("{0} pending/unknown booking attempt(s) excluded").format(uncertain_book)
 		success.note = f"{success.note}; {excluded}" if success.note else excluded
 	tickets = sum(
-		1 for o in operations if o.get("kind") == CREATE_TICKET_KIND and o.get("status") == "committed"
+		1
+		for o in operations
+		if o.get("kind") == CREATE_TICKET_KIND and o.get("status") == "committed"
 	)
 	return {
 		"booking_success_rate": success,
