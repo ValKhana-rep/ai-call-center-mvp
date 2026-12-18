@@ -36,10 +36,28 @@ def test_nginx_websocket_and_configurator_never_see_the_socket_volume() -> None:
 
 def test_flow_server_runs_the_daemon_in_supervisor_mode() -> None:
 	body = _services()["flow-server"]
-	assert 'command: ["bench", "flow-server", "serve"]' in body
 	assert "FLOW_SERVER_MANAGER: supervisor" in body
 	assert "restart: unless-stopped" in body
-	assert "test -S /home/frappe/frappe-bench/flow-server/flow.sock" in body
+
+
+def test_flow_server_waits_for_the_configurator_and_redis() -> None:
+	body = _services()["flow-server"]
+	assert re.search(r"^    depends_on:\n      configurator:\n        condition: service_completed_successfully\n", body, re.M)
+	assert re.search(r"^      redis-queue:\n        condition: service_started\s*$", body, re.M)
+
+
+def test_flow_server_command_refuses_to_start_before_redis_queue_is_configured() -> None:
+	body = _services()["flow-server"]
+	assert "command:\n      - bash\n      - -c\n" in body
+	assert "grep -q '\"redis_queue\"' /home/frappe/frappe-bench/sites/common_site_config.json" in body
+	assert "exec bench flow-server serve" in body
+	assert "- redis-queue" not in body
+
+
+def test_flow_server_healthcheck_sends_a_real_request_over_the_socket() -> None:
+	body = _services()["flow-server"]
+	assert "bench flow-server status | grep -q '^flow server running on '" in body
+	assert "test -S" not in body
 
 
 def test_flow_server_mounts_the_base_sites_volume_by_its_upstream_name() -> None:

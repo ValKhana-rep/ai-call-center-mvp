@@ -60,5 +60,10 @@ def _alarm() -> None:
 	"""Write one Error Log row unless one was written within the alarm window."""
 	if not frappe.cache.set(ALARM_KEY, "1", nx=True, ex=ALARM_WINDOW_SECONDS):
 		return
-	frappe.log_error(title=ALARM_TITLE, message=ALARM_MESSAGE)
-	frappe.db.commit()
+	try:
+		frappe.log_error(title=ALARM_TITLE, message=ALARM_MESSAGE)
+		frappe.db.commit()
+	except Exception:
+		frappe.db.rollback()
+		frappe.cache.delete(ALARM_KEY)  # the next run may try again; never a silent hour
+		raise  # check_flow_daemon logs it and returns "failed"

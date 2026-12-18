@@ -119,6 +119,40 @@ class TestCheckFlowDaemon(FrappeTestCase):
 		self.assertEqual(outcome, "failed")
 
 
+class TestAlarmRelease(FrappeTestCase):
+	"""A failed alarm write releases the window marker, so the next run tries again instead of staying silent."""
+
+	def test_a_failed_log_error_releases_the_marker_and_the_next_run_writes_the_row(self) -> None:
+		harness = _Harness(self, answering=False)
+		harness.log_error.side_effect = [RuntimeError("error log unavailable"), None]
+		harness.cache.set.side_effect = [True, True]
+
+		first = flow_watchdog.check_flow_daemon()
+		second = flow_watchdog.check_flow_daemon()
+
+		self.assertEqual(first, "failed")
+		harness.cache.delete.assert_called_once_with(flow_watchdog.ALARM_KEY)
+		harness.db.rollback.assert_called_once_with()
+		self.assertEqual(second, "down")
+		self.assertEqual(harness.log_error.call_count, 2)
+		harness.db.commit.assert_called_once_with()
+
+	def test_a_failed_commit_releases_the_marker_and_the_next_run_writes_the_row(self) -> None:
+		harness = _Harness(self, answering=False)
+		harness.db.commit.side_effect = [RuntimeError("commit refused"), None]
+		harness.cache.set.side_effect = [True, True]
+
+		first = flow_watchdog.check_flow_daemon()
+		second = flow_watchdog.check_flow_daemon()
+
+		self.assertEqual(first, "failed")
+		harness.db.rollback.assert_called_once_with()
+		harness.cache.delete.assert_called_once_with(flow_watchdog.ALARM_KEY)
+		self.assertEqual(second, "down")
+		self.assertEqual(harness.log_error.call_count, 2)
+		self.assertEqual(harness.db.commit.call_count, 2)
+
+
 class TestNothingIsSpawned(FrappeTestCase):
 	def test_a_down_daemon_is_not_started(self) -> None:
 		harness = _Harness(self, answering=False)
