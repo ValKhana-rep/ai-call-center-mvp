@@ -108,6 +108,24 @@ done
 act() { if [ "$DRY" = 1 ]; then printf '  [dry-run] %s\n' "$*"; else "$@"; fi; }
 # A refusal before any change: dies for real; in a dry run it only warns, so the whole sequence can be reviewed.
 gate() { if [ "$DRY" = 1 ]; then warn "dry-run: the real run would refuse: $*"; else die "$*"; fi; }
+# BEGIN hub-https header overlay (identical block in deploy/refresh.sh and deploy/create-site.sh; the tests compare them)
+# The nginx header overlay (deploy/hub-https/RUNBOOK.md, section 3a(b)). When the file exists, every compose call
+# includes it, so a frontend recreate keeps the header mount. The marker file is written by the HTTPS apply step and
+# says the deployment requires the overlay: with the marker present and the file missing, the script refuses at
+# startup, before any change. Only file names are printed.
+HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
+HDR_REQUIRED="$HOME/acc-hub-https/header-overlay.required"
+HDR_OVERLAY_ARGS=()
+if [ -f "$HDR_OVERLAY" ]; then
+  HDR_OVERLAY_ARGS=(-f "$HDR_OVERLAY")
+  printf 'hub-https header overlay present (compose.nginx-header.yaml): included in every compose call\n'
+elif [ -e "$HDR_REQUIRED" ]; then
+  printf 'REFUSED: the Hub HTTPS deployment requires the header overlay (compose.nginx-header.yaml), which is missing. Nothing was changed.\n' >&2
+  exit 1
+fi
+# END hub-https header overlay
+# Every compose call goes through this wrapper, so the overlay (when present) is always in the file list.
+dc_run() { "$DC" "${HDR_OVERLAY_ARGS[@]}" "$@"; }
 
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 SNAP="$ACC/snapshots/pre-refresh-$TS"
@@ -122,7 +140,7 @@ mem_mib() { awk -v k="$1" '$1 == k":" {print int($2/1024)}' /proc/meminfo; }
 
 svc_state() {  # prints "<service> <state> <health>"
   local svc="$1" cid st hl
-  cid=$("$DC" ps -q "$svc" 2>/dev/null) || true
+  cid=$(dc_run ps -q "$svc" 2>/dev/null) || true
   if [ -z "$cid" ]; then echo "$svc absent absent"; return 0; fi
   read -r st hl < <(docker inspect "$cid" --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}') || true
   echo "$svc $st $hl"
@@ -142,13 +160,13 @@ health_gate() {  # health_gate <service>...: returns 1 when any service is not r
 }
 
 run_py() {  # run_py <MODE>: postcheck.py inside the backend container (read-only); prints its output
-  "$DC" exec -T -i -e SITE="$SITE" -e MODE="$1" -e EXPECT_SHA="$FULL" -e PUBLIC_HTTP_PORT="$PUBLIC_HTTP_PORT" backend \
+  dc_run exec -T -i -e SITE="$SITE" -e MODE="$1" -e EXPECT_SHA="$FULL" -e PUBLIC_HTTP_PORT="$PUBLIC_HTTP_PORT" backend \
     bash -c 'cd /home/frappe/frappe-bench/sites && exec /home/frappe/frappe-bench/env/bin/python -I -' \
     < "$REFRESH_DIR/postcheck.py"
 }
 
 run_fixtures() {  # run_fixtures: fixtures.py inside the backend container; output to $SNAP/fixtures.out
-  "$DC" exec -T -i -e SITE="$SITE" backend \
+  dc_run exec -T -i -e SITE="$SITE" backend \
     bash -c 'cd /home/frappe/frappe-bench/sites && exec /home/frappe/frappe-bench/env/bin/python -I -' \
     < "$REFRESH_DIR/fixtures.py" > "$SNAP/fixtures.out" 2>&1
 }
@@ -181,7 +199,7 @@ extract_fixture_manifest() {  # extract_fixture_manifest <dest>: writes <dest> f
 }
 
 cid_of() {  # cid_of <service>: the service's container id (stopped one-shots included); prints nothing when absent
-  "$DC" ps -a -q "$1" 2>/dev/null | head -n 1 || true
+  dc_run ps -a -q "$1" 2>/dev/null | head -n 1 || true
 }
 
 live_app_source() {  # prints the ACC bind-mount source the running backend uses now; fails (prints nothing) when it cannot be read
@@ -213,7 +231,7 @@ mount_ok() {  # mount_ok <service>: 0 when the service's container bind-mounts t
 }
 
 intended_image_ref() {  # intended_image_ref <service>: the image reference compose configures (not the running container)
-  "$DC" config --format json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$1"
+  dc_run config --format json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$1"
 }
 
 service_image_ok() {  # service_image_ok <service>: 0 when its container runs the image ID the configured reference resolves to
@@ -249,7 +267,7 @@ assert_images() {  # post-refresh gate: every app-image service must run its int
 frontend_base_url() {  # ACC_FRONTEND_URL, else the host address compose publishes for the frontend's port 8080
   local hp
   if [ -n "${ACC_FRONTEND_URL:-}" ]; then printf '%s\n' "$ACC_FRONTEND_URL"; return 0; fi
-  hp=$(timeout "$FRONT_DISCOVERY_MAX_TIME" "$DC" port "$FRONT_SERVICE" 8080 2>/dev/null | head -n 1 | tr -d '\r') || true
+  hp=$(timeout "$FRONT_DISCOVERY_MAX_TIME" "$DC" "${HDR_OVERLAY_ARGS[@]}" port "$FRONT_SERVICE" 8080 2>/dev/null | head -n 1 | tr -d '\r') || true
   [ -n "$hp" ] || return 1
   printf 'http://%s\n' "${hp/0.0.0.0/127.0.0.1}"
 }
@@ -360,7 +378,7 @@ svc_running() {  # svc_running <service>: its container is running now
 }
 
 recreate_app_services() {  # configurator (one-shot), app services, then frontend, then the frontend health gate
-  act "$DC" up -d --no-deps --force-recreate "$CONFIG_SERVICE" || fail_changed "configurator recreate failed (docker compose up)"
+  act dc_run up -d --no-deps --force-recreate "$CONFIG_SERVICE" || fail_changed "configurator recreate failed (docker compose up)"
   if [ "$DRY" = 0 ]; then
     local cid rc=0 code=""
     cid=$(cid_of "$CONFIG_SERVICE")
@@ -371,8 +389,8 @@ recreate_app_services() {  # configurator (one-shot), app services, then fronten
     if [ "$rc" != 0 ] || [ "$code" != 0 ]; then fail_changed "configurator exited with status ${code:-unknown} (see docker logs $cid)"; fi
     say "   configurator ran and exited 0"
   fi
-  act "$DC" up -d --no-deps --force-recreate --wait "${APP_SERVICES[@]}" || fail_changed "app services (${APP_SERVICES[*]}) recreate failed"
-  act "$DC" up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed"
+  act dc_run up -d --no-deps --force-recreate --wait "${APP_SERVICES[@]}" || fail_changed "app services (${APP_SERVICES[*]}) recreate failed"
+  act dc_run up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed"
   frontend_health_gate || fail_changed "frontend health check failed: /login or /api/method/ping is not 200 through the frontend"
 }
 
@@ -389,15 +407,15 @@ converge_app_services() {  # step d: recreate the app stack unless every check s
   say "   all services already run the release on their intended images; skipping the app-service recreate"
   # nginx resolves the backend and websocket upstreams once, at its start: restart the frontend on every current-stack run too,
   # so a partial earlier run cannot leave it on stale upstream addresses
-  act "$DC" up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed"
+  act dc_run up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed"
   frontend_health_gate || fail_changed "frontend health check failed after the $FRONT_SERVICE recreate: /login or /api/method/ping is not 200 through the frontend"
 }
 
 realtime_plan() {  # realtime_plan common|site: settings that differ (deploy/README.md section 11), one "<scope> <key> <value>" line each; read-only
   if [ "$1" = common ]; then
-    "$DC" exec -T backend cat /home/frappe/frappe-bench/sites/common_site_config.json | python3 -I "$REALTIME_CONF" plan-common
+    dc_run exec -T backend cat /home/frappe/frappe-bench/sites/common_site_config.json | python3 -I "$REALTIME_CONF" plan-common
   else
-    "$DC" exec -T backend cat "/home/frappe/frappe-bench/sites/$SITE/site_config.json" | python3 -I "$REALTIME_CONF" plan-site "$PUBLIC_HTTP_PORT"
+    dc_run exec -T backend cat "/home/frappe/frappe-bench/sites/$SITE/site_config.json" | python3 -I "$REALTIME_CONF" plan-site "$PUBLIC_HTTP_PORT"
   fi
 }
 
@@ -414,20 +432,20 @@ apply_realtime_common() {  # step d, after the recreate: common webserver_host/w
   fi
   while read -r scope key value; do
     case "$scope $key" in
-      "common webserver_host") act "$DC" exec -T backend bench set-config -g "$key" "$value" || fail_changed "bench set-config -g $key failed" ;;
-      "common webserver_port") act "$DC" exec -T backend bench set-config -gp "$key" "$value" || fail_changed "bench set-config -gp $key failed" ;;
+      "common webserver_host") act dc_run exec -T backend bench set-config -g "$key" "$value" || fail_changed "bench set-config -g $key failed" ;;
+      "common webserver_port") act dc_run exec -T backend bench set-config -gp "$key" "$value" || fail_changed "bench set-config -gp $key failed" ;;
       *) fail_changed "unexpected realtime setting: $scope $key" ;;
     esac
   done <<< "$plan"
   say "   realtime: common webserver_host and webserver_port written; recreating websocket (it reads them only at its start), then $FRONT_SERVICE"
-  act "$DC" up -d --no-deps --force-recreate --wait websocket || fail_changed "websocket recreate failed after the realtime settings"
-  act "$DC" up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed after the realtime settings"
+  act dc_run up -d --no-deps --force-recreate --wait websocket || fail_changed "websocket recreate failed after the realtime settings"
+  act dc_run up -d --no-deps --force-recreate --wait "$FRONT_SERVICE" || fail_changed "$FRONT_SERVICE recreate failed after the realtime settings"
   frontend_health_gate || fail_changed "frontend health check failed after the realtime settings"
 }
 
 public_http_port() {  # the host port compose publishes for the frontend's port 8080; fails (prints nothing) when unknown
   local hp
-  hp=$(timeout "$FRONT_DISCOVERY_MAX_TIME" "$DC" port "$FRONT_SERVICE" 8080 2>/dev/null | head -n 1 | tr -d '\r') || true
+  hp=$(timeout "$FRONT_DISCOVERY_MAX_TIME" "$DC" "${HDR_OVERLAY_ARGS[@]}" port "$FRONT_SERVICE" 8080 2>/dev/null | head -n 1 | tr -d '\r') || true
   [ -n "$hp" ] || return 1
   printf '%s\n' "${hp##*:}"
 }
@@ -450,7 +468,7 @@ apply_realtime_site() {  # step d, after apply_realtime_common, before migrate (
   fi
   read -r scope key value <<< "$plan"
   [ "$scope $key" = "site socketio_port" ] || fail_changed "unexpected realtime setting: $scope $key"
-  act "$DC" exec -T backend bench --site "$SITE" set-config -p socketio_port "$value" || fail_changed "bench set-config socketio_port failed"
+  act dc_run exec -T backend bench --site "$SITE" set-config -p socketio_port "$value" || fail_changed "bench set-config socketio_port failed"
   say "   realtime: site socketio_port set to $value (the published HTTP port); the migrate below clears the cached boot info"
 }
 
@@ -475,7 +493,7 @@ scheduler_check() {  # bench scheduler status must say running; disabled, paused
     printf '  [dry-run] %s exec -T backend bench --site %s scheduler status (must report running)\n' "$DC" "$SITE"
     return 0
   fi
-  "$DC" exec -T backend bench --site "$SITE" scheduler status > "$out" 2>&1 || true
+  dc_run exec -T backend bench --site "$SITE" scheduler status > "$out" 2>&1 || true
   if grep -Eiq 'disabled|paused|inactive' "$out"; then return 1; fi
   grep -Eiq '(^|[^a-z])(running|active|enabled)([^a-z]|$)' "$out" || return 1  # Frappe 16 wording: "Scheduler is enabled for site ..."
   say "   scheduler: $(tail -n 1 "$out" | tr -d '\r')"
@@ -520,7 +538,7 @@ sys.exit(0 if len(key) >= 32 else 1)
 
 n8n_checks() {  # after start: key equals compose.env (compared inside python, never printed), timezone, health
   local cid
-  cid=$("$DC" ps -q n8n) || true
+  cid=$(dc_run ps -q n8n) || true
   if [ -z "$cid" ]; then warn "n8n container not found"; return 1; fi
   docker inspect "$cid" --format '{{range .Config.Env}}{{println .}}{{end}}' | python3 -I -c '
 import sys
@@ -553,10 +571,10 @@ take_backup() {  # take_backup <dest-dir>: a NEW bench backup with files, copied
   umask 077
   mkdir -p "$dest"
   chmod 700 "$dest"
-  "$DC" exec -T backend bench --site "$SITE" backup --with-files
-  NEWDB=$("$DC" exec -T backend bash -c "ls -1 $BENCH_BACKUPS/*-database.sql.gz | sort | tail -n 1" | tr -d '\r')
+  dc_run exec -T backend bench --site "$SITE" backup --with-files
+  NEWDB=$(dc_run exec -T backend bash -c "ls -1 $BENCH_BACKUPS/*-database.sql.gz | sort | tail -n 1" | tr -d '\r')
   LAST_BASE=$(basename "$NEWDB" -database.sql.gz)
-  CID=$("$DC" ps -q backend)
+  CID=$(dc_run ps -q backend)
   [ -n "$CID" ] || die "backend container not found"
   for suffix in database.sql.gz files.tar private-files.tar site_config_backup.json; do
     docker cp "$CID:$BENCH_BACKUPS/$LAST_BASE-$suffix" "$dest/$LAST_BASE-$suffix"
@@ -566,6 +584,11 @@ take_backup() {  # take_backup <dest-dir>: a NEW bench backup with files, copied
 }
 
 rollback_help() {
+  # Every argument is shell-quoted with printf %q, so the printed commands survive spaces in paths.
+  local dcq hq="" nq a
+  dcq=$(printf "%q" "$DC")
+  nq=$(printf "%q" "$N8N_OVERRIDE")
+  if [ "${#HDR_OVERLAY_ARGS[@]}" -gt 0 ]; then for a in "${HDR_OVERLAY_ARGS[@]}"; do hq+="$(printf "%q " "$a")"; done; fi
   cat <<EOF
 
 ================ ROLLBACK (not run; step 2 needs owner approval) ================
@@ -574,15 +597,15 @@ Pre-refresh snapshot: $SNAP   (baseline: ${BASELINE_DIR:-not taken yet})
      (
        set -euo pipefail
        cp -p "$SNAP/compose.acc-demo.yaml.before" "$COMPOSE_FILE"
-       "$DC" config -q
-       "$DC" up -d --no-deps --force-recreate $CONFIG_SERVICE
-       CFG=\$("$DC" ps -a -q $CONFIG_SERVICE | head -n 1)
+       $dcq $hq config -q
+       $dcq $hq up -d --no-deps --force-recreate $CONFIG_SERVICE
+       CFG=\$($dcq $hq ps -a -q $CONFIG_SERVICE | head -n 1)
        [ -n "\$CFG" ]
        CODE=\$(timeout 300 docker wait "\$CFG")   # the one-shot configurator must exit 0 within 300 s
        [ "\$CODE" = 0 ]
-       "$DC" up -d --no-deps --force-recreate --wait ${APP_SERVICES[*]}
-       "$DC" up -d --no-deps --force-recreate --wait $FRONT_SERVICE
-       BASE=\$(timeout 30 "$DC" port $FRONT_SERVICE 8080 | head -n 1 | tr -d '\r' | sed 's#^0\.0\.0\.0#127.0.0.1#; s#^#http://#')
+       $dcq $hq up -d --no-deps --force-recreate --wait ${APP_SERVICES[*]}
+       $dcq $hq up -d --no-deps --force-recreate --wait $FRONT_SERVICE
+       BASE=\$(timeout 30 $dcq $hq port $FRONT_SERVICE 8080 | head -n 1 | tr -d '\r' | sed 's#^0\.0\.0\.0#127.0.0.1#; s#^#http://#')
        [ -n "\$BASE" ]
        CODE=\$(curl -s -o /dev/null -w '%{http_code}' --max-time $FRONT_HEALTH_MAX_TIME "\$BASE/login")   # expect 200
        [ "\$CODE" = 200 ]
@@ -591,14 +614,14 @@ Pre-refresh snapshot: $SNAP   (baseline: ${BASELINE_DIR:-not taken yet})
      )
    The previous app source ${PREV_SRC:-(not recorded)} is never modified by this script.
 2. Only if migrate ran and the data must go back (DESTRUCTIVE: overwrites the site database and removes the fixtures):
-     CID=\$("$DC" ps -q backend)
+     CID=\$($dcq $hq ps -q backend)
      docker cp "$SNAP/$PRE_BASE-database.sql.gz" "\$CID:$BENCH_BACKUPS/"
      docker cp "$SNAP/$PRE_BASE-files.tar" "\$CID:$BENCH_BACKUPS/"
      docker cp "$SNAP/$PRE_BASE-private-files.tar" "\$CID:$BENCH_BACKUPS/"
-     "$DC" exec -T backend bench --site $SITE restore $BENCH_BACKUPS/$PRE_BASE-database.sql.gz \\
+     $dcq $hq exec -T backend bench --site $SITE restore $BENCH_BACKUPS/$PRE_BASE-database.sql.gz \\
        --with-public-files $BENCH_BACKUPS/$PRE_BASE-files.tar --with-private-files $BENCH_BACKUPS/$PRE_BASE-private-files.tar --force
      then repeat step 1.
-3. n8n only (its data volume is kept): "$DC" -f "$N8N_OVERRIDE" stop n8n
+3. n8n only (its data volume is kept): $dcq $hq -f $nq stop n8n
 Never run: "$DC" down -v, or any command that removes volumes.
 ==============================================================================
 EOF
@@ -785,10 +808,10 @@ PRE_BASE="$LAST_BASE"
 snapshot_overlay_before
 if [ "$DRY" = 1 ]; then
   printf '  [dry-run] %s config --images > %s/images.txt (read-only)\n' "$DC" "$SNAP"
-  "$DC" config --images | sort -u | sed 's/^/     /' || true
+  dc_run config --images | sort -u | sed 's/^/     /' || true
   printf '  [dry-run] postcheck MODE=capture -> %s/pre_state.json\n' "$SNAP"
 else
-  "$DC" config --images | sort -u > "$SNAP/images.txt"
+  dc_run config --images | sort -u > "$SNAP/images.txt"
   run_py capture | sed -n 's/^@@JSON@@//p' > "$SNAP/pre_state.json"
   say "   pre-state captured: $SNAP/pre_state.json"
 fi
@@ -796,7 +819,7 @@ fi
 # ---- d) repoint the overlay and recreate the app services ---------------------------------------------------------
 say "d) repoint overlay ${PREV_SRC:-(current app source of the overlay)} -> $NEW_SRC; recreate $CONFIG_SERVICE (one-shot), ${APP_SERVICES[*]}, then $FRONT_SERVICE"
 repoint_overlay
-act "$DC" config -q || fail_changed "compose config validation failed after repointing $COMPOSE_FILE"
+act dc_run config -q || fail_changed "compose config validation failed after repointing $COMPOSE_FILE"
 converge_app_services
 apply_realtime_common
 apply_realtime_site
@@ -806,7 +829,7 @@ say "e) bench migrate (log: $SNAP/migrate.log)"
 if [ "$DRY" = 1 ]; then
   printf '  [dry-run] %s exec -T backend bench --site %s migrate\n' "$DC" "$SITE"
 else
-  if ! "$DC" exec -T backend bench --site "$SITE" migrate > "$SNAP/migrate.log" 2>&1; then
+  if ! dc_run exec -T backend bench --site "$SITE" migrate > "$SNAP/migrate.log" 2>&1; then
     tail -n 20 "$SNAP/migrate.log" >&2 || true
     fail_changed "bench migrate failed; full log: $SNAP/migrate.log"
   fi
@@ -816,8 +839,8 @@ fi
 # ---- f) reset-safety keys -----------------------------------------------------------------------------------------
 if [ "$RESET_KEYS" = 1 ]; then
   say "f) reset-safety keys: ai_call_center_site_marker=demo; allowlist [$SITE]"
-  act "$DC" exec -T backend bench --site "$SITE" set-config ai_call_center_site_marker demo
-  act "$DC" exec -T backend bench --site "$SITE" set-config -p ai_call_center_reset_allowed_sites "[\"$SITE\"]"
+  act dc_run exec -T backend bench --site "$SITE" set-config ai_call_center_site_marker demo
+  act dc_run exec -T backend bench --site "$SITE" set-config -p ai_call_center_reset_allowed_sites "[\"$SITE\"]"
 else
   say "f) reset-safety keys not requested (--set-reset-keys)"
 fi
@@ -840,7 +863,7 @@ else
   say "   all app-mounting services mount $NEW_SRC"
   if ! assert_images; then fail_changed "image check failed: a service is not on its configured image (see the warnings above)"; fi
   say "   every app-image service runs its intended image"
-  if ! "$DC" exec -T -i backend bash -c "cd $MOUNT_TARGET && sha256sum --check --quiet -" < "$REL/MANIFEST.sha256"; then
+  if ! dc_run exec -T -i backend bash -c "cd $MOUNT_TARGET && sha256sum --check --quiet -" < "$REL/MANIFEST.sha256"; then
     fail_changed "mounted tree does not match the manifest"
   fi
   say "   mounted tree matches the manifest"
@@ -874,7 +897,7 @@ fi
 # ---- i) n8n -------------------------------------------------------------------------------------------------------
 if [ "$WITH_N8N" = 1 ]; then
   say "i) n8n: start with the override (pull_policy never; 127.0.0.1:5678 only; key reused from compose.env)"
-  if ! act "$DC" -f "$N8N_OVERRIDE" up -d --no-deps --wait n8n; then
+  if ! act dc_run -f "$N8N_OVERRIDE" up -d --no-deps --wait n8n; then
     fail_changed "n8n did not start healthy (see docker compose logs n8n)"
   fi
   if [ "$DRY" = 0 ]; then
@@ -899,7 +922,7 @@ else
   if [ "$WITH_N8N" = 1 ]; then GATE+=(n8n); fi
   if ! health_gate "${GATE[@]}"; then fail_changed "service health gate failed"; fi
   say "   all services running and healthy"
-  "$DC" ps --format '{{.Service}} {{.State}} {{.Status}}' > "$SNAP/ps-final.txt" 2>/dev/null || true
+  dc_run ps --format '{{.Service}} {{.State}} {{.Status}}' > "$SNAP/ps-final.txt" 2>/dev/null || true
 fi
 
 # ---- k) baseline backup, after verification -----------------------------------------------------------------------
