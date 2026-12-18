@@ -220,7 +220,7 @@
       "seconds": 4.8
     },
     "ai_call_center.tests.test_s17_call_logs": {
-      "tests": 36,
+      "tests": 39,
       "seconds": 12
     },
     "ai_call_center.tests.test_sec02a_contracts": {

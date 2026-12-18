@@ -17,7 +17,7 @@ from crm.fcrm.doctype.crm_call_log import crm_call_log as crm_call_log_doctype
 from frappe.model.document import Document
 from frappe.utils import now_datetime, validate_phone_number
 
-from ai_call_center import call_guard, events, hooks, insights_security, upstream_guard
+from ai_call_center import call_guard, events, hooks, insights_security, sessions, upstream_guard
 from ai_call_center.api import call_logs, calls
 from ai_call_center.boundary import (
 	PUBLISHED_METHODS,
@@ -188,9 +188,8 @@ class TestCallLogStart(CallLogTestCase):
 		with self.assertRaises(PolicyRefused):
 			self.connect(session_id, minutes_ago(1))
 
-	def test_start_timestamp_is_optional_only_for_the_end_repair(self) -> None:
-		self.assertTrue(calls._timestamp().required)
-		self.assertFalse(calls._timestamp(required=False).required)
+	def test_started_at_is_required_for_the_start_and_the_end_field(self) -> None:
+		self.assertTrue(calls._timestamp().required)  # end_call_log declares started_at with this field
 
 
 class TestCallLogEnd(CallLogTestCase):
@@ -293,6 +292,31 @@ class TestCallLogEnd(CallLogTestCase):
 			self.end(session_id, ended_at=minutes_ago(1))
 		self.assertIsNone(self.tp(session_id))
 		self.assertIsNone(self.crm(session_id))
+
+	def test_a_transient_end_failure_is_retried_while_the_session_is_open(self) -> None:
+		session_id = self.new_session()
+		self.connect(session_id, minutes_ago(10))
+		frappe.db.commit()  # the connect is committed, as the keyed start endpoint commits it
+		real_finalize = call_logs._finalize
+		failures: list[int] = []
+
+		def flaky(doctype: str, name: str, values: dict[str, Any], links: list[dict[str, str]]) -> None:
+			if not failures:
+				failures.append(1)
+				raise frappe.QueryDeadlockError("transient")
+			real_finalize(doctype, name, values, links)
+
+		with patch.object(call_logs, "_finalize", side_effect=flaky):
+			with self.assertRaises(frappe.QueryDeadlockError):
+				self.end(session_id, ended_at=minutes_ago(5), started_at=minutes_ago(10))
+		frappe.db.rollback()  # the failed request's transaction is rolled back, so nothing of it is kept
+		self.assertEqual(self.tp(session_id).status, "In Progress")
+		state = frappe.db.get_value(sessions.SESSION_DOCTYPE, session_id, "state")
+		self.assertNotEqual(state, "ended")  # end_session has not run: the worker may retry the same end
+		self.end(session_id, ended_at=minutes_ago(5), started_at=minutes_ago(10))
+		tp, crm = self.tp(session_id), self.crm(session_id)
+		self.assertEqual((tp.status, crm.status), ("Completed", "Completed"))
+		self.assertEqual(int(tp.duration), 300)
 
 
 class TestCallLogGuards(CallLogTestCase):
@@ -523,7 +547,7 @@ class TestCallLogKeyedHttp(CallLogTestCase):
 		changed = self.keyed("start_call_log", session, key=start_key, body=self.start_body(minutes_ago(1)))
 		self.assertError(changed, 409, "idempotency_conflict")
 		end_key = f"end-{call_key}"
-		end_body = self.end_body(minutes_ago(1))
+		end_body = self.end_body(minutes_ago(1), started=minutes_ago(2))
 		ended = self.committed(self.keyed("end_call_log", session, key=end_key, body=end_body))
 		replayed = self.committed(self.keyed("end_call_log", session, key=end_key, body=end_body))
 		self.assertEqual(ended["operation_id"], replayed["operation_id"])
@@ -551,6 +575,38 @@ class TestCallLogKeyedHttp(CallLogTestCase):
 		self.assertEqual((int(tp.duration), int(crm.duration)), (180, 180))
 		self.assertEqual(tp.receiver, self.runtime.user)  # no staff joined: the runtime user stays
 
+
+	def test_an_end_without_started_at_is_refused_and_writes_nothing(self) -> None:
+		"""started_at is required (400 without it): a never-connected call has no connect time and no rows."""
+		session_id, session = self.session()
+		call_key = call_logs._call_key(session_id)
+		refused = self.keyed(
+			"end_call_log", session, key=f"end-{call_key}", body=self.end_body(minutes_ago(1))
+		)
+		self.assertError(refused, 400, "invalid_request")
+		self.assertEqual(self.rows_as_committed(session_id), (None, None))
+
+	def test_a_session_expiry_refusal_is_terminal_and_not_retryable(self) -> None:
+		session_id, session = self.session()
+		call_key = call_logs._call_key(session_id)
+		self.committed(
+			self.keyed(
+				"start_call_log", session, key=f"start-{call_key}", body=self.start_body(minutes_ago(10))
+			)
+		)
+		expired_at = sessions.utcnow() - timedelta(hours=1)
+		frappe.db.set_value(sessions.SESSION_DOCTYPE, session_id, "expires_at", expired_at)
+		frappe.db.commit()
+		refused = self.keyed(
+			"end_call_log",
+			session,
+			key=f"end-{call_key}",
+			body=self.end_body(minutes_ago(5), started=minutes_ago(10)),
+		)
+		message = self.assertError(refused, 401, "session_expired")
+		self.assertFalse(message["retryable"])  # terminal: the worker must not retry this end
+		tp, crm = self.rows_as_committed(session_id)
+		self.assertEqual((tp.status, crm.status), ("In Progress", "In Progress"))
 
 	def test_a_receptionist_or_staff_caller_is_refused_before_any_write(self) -> None:
 		session_id, session = self.session()

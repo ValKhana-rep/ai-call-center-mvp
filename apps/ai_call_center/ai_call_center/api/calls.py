@@ -297,7 +297,7 @@ def start_call_log(direction: str, started_at: datetime) -> Outcome:
 		"summary": text(1, calls.SUMMARY_MAX_CHARS),
 		"ticket_id": text(1, 140, required=False),
 		"staff_user": text(1, 140, required=False),
-		"started_at": calls._timestamp(required=False),  # required only to repair a lost start
+		"started_at": calls._timestamp(),  # required: the connect time (repairs a lost start)
 	},
 	keyed=True,
 	session=sessions.REQUIRED,
@@ -308,9 +308,9 @@ def end_call_log(
 	status: str,
 	outcome: str,
 	summary: str,
+	started_at: datetime,
 	ticket_id: str | None = None,
 	staff_user: str | None = None,
-	started_at: datetime | None = None,
 ) -> Outcome:
 	"""Finalise this call's two logs at the true end (once; keyed ``end-<call_key>``)."""
 	req = current_request()
@@ -329,7 +329,7 @@ def end_call_log(
 			"summary": redacted,
 			"ticket_id": ticket_id,
 			"staff_user": staff_user,
-			"started_at": started_at.isoformat() if started_at else None,
+			"started_at": started_at.isoformat(),
 		},
 		target=(call_logs.CALL_LOG, call_logs.tp_name(session_id)),
 		execute=lambda _op: call_logs.write_end(
