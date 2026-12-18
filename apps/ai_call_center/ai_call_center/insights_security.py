@@ -49,7 +49,7 @@ Settings (section 5.1):
    on each migrate, so only users that Insights treats as admins (``is_admin``) can download.
 7. No AI-assistant or Flow access through Insights (owner decision 4, 2026-12-10): no Insights role is an
    AI or Flow access role, and no Insights role holds any permission on an AI, protected or native protected
-   DocType. AI access comes only from the separately authorized Flow role (ACC Flow Pilot, PR #48 and #52).
+   DocType. AI access comes only from the separately authorized Flow role (Flow User, gated by flow_guard.FLOW_PILOT_ROLES; PR #48 and #52).
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ NATIVE_PROTECTED_TABLES = frozenset({"TP Call Log", "HD Ticket", "Appointment", 
 
 # Roles that open AI-assistant or Flow access. Owner decision 4 (2026-12-10): an Insights role never
 # grants them. AI access comes only from the separately authorized Flow role.
-AI_ACCESS_ROLES = frozenset({"ACC Flow Pilot", "Flow User"})
+AI_ACCESS_ROLES = frozenset({"Flow User"})  # C3(d): the ACC Flow Pilot string is retired
 AI_ROLE_PREFIXES = ("AI ", "Flow ")
 
 

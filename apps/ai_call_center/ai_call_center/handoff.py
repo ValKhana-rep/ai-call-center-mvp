@@ -38,7 +38,8 @@ from ai_call_center.boundary import Conflict, InProgress, NotFound, PolicyRefuse
 
 DOCTYPE = "AI Handoff Grant"
 TICKET = "HD Ticket"
-STAFF_ROLES = ("Agent", "Agent Manager")  # the Helpdesk staff roles that natively handle tickets
+STAFF_ROLES = ("Agent",)  # the Helpdesk staff role that handles tickets
+NON_JOIN_ROLES = ("Agent Manager",)  # C3 (2026-12-18): never joins a call, even as HD Agent
 LIVE_TRANSFER_TYPES = ("warm_transfer",)  # the only ticket.escalate request type that may be joined (owner, 2026-12-02)
 PENDING_HANDOFF = ("requested", "queued")  # ticket.escalate's statuses (docs/12 §3 "KB-TKT tickets")
 TRANSFERRED = "transferred"  # set only by handoff.complete
@@ -89,14 +90,15 @@ def staff_refusal(user: str, *, fresh: bool) -> str | None:
 	"""Why ``user`` may not take calls at all (a reason code), or ``None``.
 
 	Derived from the existing HD Ticket permission model, never from a request field: an enabled,
-	authenticated Helpdesk agent (``helpdesk.utils.is_agent``: active ``HD Agent``, else the ``Agent`` /
-	``Agent Manager`` role) that holds one of those roles; never an AI principal (``AI Receptionist``),
+	authenticated Helpdesk agent (``helpdesk.utils.is_agent``: active ``HD Agent``, else the ``Agent`` role)
+	that holds the ``Agent`` role and no ``NON_JOIN_ROLES`` role (C3); never an AI principal
+	(``AI Receptionist``),
 	the trusted runtime or ``Administrator``. ``fresh`` reads the user's state with locking reads
 	(current, not cached: completion).
 
 	Restricted Nod principals (``nod_access.is_restricted_nod_principal``: ``AI Team Supervisor`` and no
 	role that reads permission level 9) need no dedicated check here: such a principal holds no
-	``STAFF_ROLES`` role (``Agent`` / ``Agent Manager``), so the role gate below refuses it before
+	``STAFF_ROLES`` role (``Agent``), so the role gate below refuses it before
 	``is_agent`` is consulted, even when an active ``HD Agent`` record would make ``is_agent`` true. Native
 	ticket write is denied to it as a second barrier (``ticket_has_permission``, NOD-02b)."""
 	if not user or user in ("Guest", "Administrator"):
@@ -105,6 +107,8 @@ def staff_refusal(user: str, *, fresh: bool) -> str | None:
 	if not enabled:
 		return STAFF_NOT_AUTHORIZED
 	if roles & boundary.AI_ROLES:  # all three AI roles (not contact_guard.AI_ROLES, which omits AI Automation)
+		return STAFF_NOT_AUTHORIZED
+	if roles & set(NON_JOIN_ROLES):  # C3: Helpdesk also grants Agent to an HD Agent manager; the role refuses
 		return STAFF_NOT_AUTHORIZED
 	if not roles & set(STAFF_ROLES):
 		return STAFF_NOT_AUTHORIZED
