@@ -26,7 +26,7 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 ## Unreleased: feat(receptionist): receptionist call wiring (S1-4b)
 
-- **Call wiring (S1-4b).** The entrypoint now runs on the call supervisor and its floor and room ports: a fresh model session per start (`ModelSessionFactory`), the call binder over the S1-3 reservation ledger (`GuestLedgerBinder`; the call key is the room name, C-1), one usage settle through the binder (C-2), the S1-5 recovery sessions and seed, the S1-10 lifecycle events recorded before `end_session`, and the escalation and admission gates (a warm transfer past the live cap makes no Frappe call; a staff member is admitted only through the supervisor's A01). An unbound call touches nothing. Effects with no worker client yet (S1-6 to S1-9 clients) are audited as unhandled. The silence keep-alive is not wired (L-5). Limitations are listed in `agent/README.md`.
+- **Call wiring (S1-4b).** The entrypoint now runs on the call supervisor and its floor and room ports: a fresh model session per start (`ModelSessionFactory`), the call binder over the S1-3 reservation ledger (`GuestLedgerBinder`; the call key is the room name, C-1), one usage settle through the binder (C-2), the S1-5 recovery sessions and seed, the S1-10 lifecycle events recorded before `end_session`, and the escalation and admission gates (a warm transfer past the live cap makes no Frappe call; a staff member is admitted only through the supervisor's A01). An unbound call touches nothing. Effects with no worker client yet (S1-6 to S1-9 clients) are audited as unhandled. The silence keep-alive runs while the caller is held. Limitations are listed in `agent/README.md`.
 
 ## Unreleased: feat(receptionist): recovery session (S1-5, W8b)
 

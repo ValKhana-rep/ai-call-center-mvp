@@ -11,7 +11,6 @@ from typing import Any
 
 import pytest
 
-from receptionist import call_contract as cc
 from receptionist.call_binding import CallBinding
 from receptionist.call_events import CallEventRecorder
 from receptionist.call_state import Event, Transition
@@ -131,11 +130,12 @@ def _lifecycle(sent: _Sent, *, machine: Any = None) -> LifecycleEvents:
         floor="ai",
         hold=None,
     )
+    fallback: Any = lambda: SimpleNamespace(ctx=ctx)
     return LifecycleEvents(
         recorder=recorder,
         send=sent,
         binding=_binding(),
-        machine=machine or (lambda: SimpleNamespace(ctx=ctx)),
+        machine=machine or fallback,
         model_sessions=lambda: 1,
         audit=lambda name: None,
     )

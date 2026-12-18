@@ -659,7 +659,7 @@ The entrypoint (`receptionist_session`) binds the room to a claimed reservation 
 
 | Effect head | Handler |
 |---|---|
-| `ai.hold`, `ai.release_hold` | the conversation hold (no keep-alive: L-5) |
+| `ai.hold`, `ai.release_hold` | the conversation hold; the silence keep-alive runs on the realtime session while held (`Agent.realtime_llm_session.push_audio`), stopped on release, on session close and at shutdown |
 | `ai.say*` | the recovery line speaker (S1-5) |
 | `ai.interrupt_if_live` | interrupt the current model session |
 | `ledger.settle` | flush the metadata, emit one usage line, settle the reservation once |
@@ -675,4 +675,3 @@ Stated limitations of this wiring (L-n):
 - **L-2** `admission_kind` is always `none` until S1-3a records the campaign token's kind.
 - **L-3** `ticket.escalate` does not return `live_recipients` on this base; an unknown count is recorded as 1, matching the machine's guard.
 - **L-4** No transition row covers a model-session failure after `call.connected`: the job shuts down, as on main. Council question.
-- **L-5** The silence keep-alive is not wired: the SDK's live realtime session has no verified public accessor on the pinned version.

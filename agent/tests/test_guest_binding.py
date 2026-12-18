@@ -14,7 +14,6 @@ from receptionist import guest_token
 from receptionist.call_binding import CallBinding, admit_call
 from receptionist.guest_binding import GuestLedgerBinder
 from receptionist.guest_contract import AGENT_NAME, GLOBAL_MAX_CALL_S, RESERVATION_REF_PREFIX
-from receptionist.guest_ledger import CLAIMED
 from receptionist.usage import UsageAggregate
 from tests.guest_support import CAMPAIGN, Clock, endpoint_for, ledger_at
 

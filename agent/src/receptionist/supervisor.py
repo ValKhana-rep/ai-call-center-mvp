@@ -473,9 +473,7 @@ class CallSupervisor:
         reach it. The claims are the verifier's result: current, stale or expired."""
         return await self.submit(self._event(name, epoch=epoch, claims=claims))
 
-    async def escalate(
-        self, *, live: bool, recipients: int | None
-    ) -> Transition | Refused | None:
+    async def escalate(self, *, live: bool, recipients: int | None) -> Transition | Refused | None:
         """The AI asked for a person (ai.escalate); ``live`` and ``recipients`` come from the
         trusted tool result, never from model text."""
         return await self.submit(

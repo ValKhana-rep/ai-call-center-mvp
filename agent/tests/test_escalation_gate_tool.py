@@ -3,12 +3,14 @@ makes no Frappe call and answers the fixed refusal; the recipient count never re
 
 from __future__ import annotations
 
+import contextlib
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from receptionist import tools
+from receptionist.contract import CallOutcome
 from receptionist.agent import Receptionist
 from receptionist.frappe_client import FrappeClient
 
@@ -73,8 +75,40 @@ async def test_the_gate_is_not_asked_about_a_callback_or_a_message_at_the_cap() 
     agent = _agent(gate)
     # With no Frappe reachable the callback fails as a transport fault; the gate must not be
     # consulted in either case.
-    try:
+    with contextlib.suppress(Exception):
         await agent.escalate("callback", "call me back")
-    except Exception:
-        pass
     assert gate.capped_calls == 0
+
+
+class _Committed:
+    """A Frappe client whose every call commits with the given data (the escalate reply)."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+        self.calls: list[str] = []
+
+    async def call(self, method: str, params: Any, idempotency_key: str | None = None) -> Any:
+        self.calls.append(method)
+        return CallOutcome(
+            method=method,
+            status="committed",
+            data=self._data,
+            operation_id="op-1",
+            idempotency_key=idempotency_key,
+        )
+
+
+@pytest.mark.parametrize(
+    ("live", "expected"),
+    [({"live_recipients": 3}, [3]), ({"live_recipients": "2"}, [None]), ({}, [None])],
+)
+async def test_a_committed_warm_transfer_reports_the_parsed_recipients_to_the_gate(
+    live: dict[str, Any], expected: list[int | None]
+) -> None:
+    gate = _Gate(at_cap=False)
+    client = _Committed({"ticket_id": "ticket-1", "handoff_status": "queued", **live})
+    agent = Receptionist(cast(Any, client), gate=gate)
+    result = await agent.escalate("warm_transfer", "needs a person")
+    assert client.calls == ["ticket.escalate"]
+    assert gate.escalated_with == expected
+    assert "live_recipients" not in json.loads(result)

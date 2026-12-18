@@ -94,6 +94,7 @@ from receptionist.handoff_endpoint import (
     acquire_handoff_endpoint,
     start_worker_listener,
 )
+from receptionist.keepalive import SilenceKeepalive
 from receptionist.log_redaction import install_log_redaction
 from receptionist.model_session import ModelSessionFactory
 from receptionist.recovery import RecoveryContext, RecoveryStarter
@@ -311,9 +312,7 @@ class Receptionist(Agent):
         # Tickets this session escalated as `warm_transfer` (from the trusted tool result): the
         # only tickets a staff grant may admit a human for (HandoffRuntime, defence in depth).
         # Shared across the call's model sessions: a session's escalation is what admits a human.
-        self._warm_tickets: set[str] = (
-            warm_tickets if warm_tickets is not None else WarmTickets()
-        )
+        self._warm_tickets: set[str] = warm_tickets if warm_tickets is not None else WarmTickets()
         # `trusted` is the trusted-runtime principal's client (same session); it is used only by
         # the confirmation component below, never by a function tool.
         self._booking = BookingRuntime(
@@ -687,9 +686,7 @@ async def receptionist_session(ctx: JobContext) -> None:
     runtime = SessionRuntime(
         frappe, trusted, external_session_ref=external_ref(binding.call_key), voice=voice.info
     )
-    call_settings = CallStateSettings.from_mapping(
-        {"max_call_ms": int(binding.limit_s * 1000)}
-    )
+    call_settings = CallStateSettings.from_mapping({"max_call_ms": int(binding.limit_s * 1000)})
     usage = CallUsage(voice.info)
     usage_ledger = CallUsageLedger(usage)
     recovery = RecoveryContext(now_ms=lambda: int(time.monotonic() * 1000))
@@ -710,6 +707,7 @@ async def receptionist_session(ctx: JobContext) -> None:
 
     current = CurrentSession(current_agent_session)
     hold = ConversationHold(current)
+    silence = SilenceKeepalive()  # the silence frames that keep a held realtime session open
 
     def say_status(instructions: str) -> None:
         current.generate_reply(instructions=instructions)
@@ -737,6 +735,7 @@ async def receptionist_session(ctx: JobContext) -> None:
 
     def close_handler(event: CloseEvent) -> None:
         closing(event)
+        silence.stop()  # the session that was holding is closing
         if not log_voice_error(voice, event):
             return
         if supervisor_ref.machine.state == cc.STATE_CONNECTING:
@@ -749,6 +748,7 @@ async def receptionist_session(ctx: JobContext) -> None:
 
     def make_agent(model: Any, seed: Any) -> Receptionist:
         first = factory.starts == 0
+        silence.stop()
         if hold.held:
             hold.release()  # a new session starts un-held
         agent = Receptionist(
@@ -811,6 +811,7 @@ async def receptionist_session(ctx: JobContext) -> None:
             closing=closing,
             end_flush_ms=call_settings.end_flush_ms,
             audit=_audit_line,
+            silence=silence,
         ),
         revoke_grants=revoke_grants,
         audit=_audit_line,
@@ -844,6 +845,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         frappe=frappe,
         handoff=lambda: handoff,
         endpoint=lambda: endpoint,
+        silence=silence,
     )
     ctx.add_shutdown_callback(shutdown)
     if not await runtime.start():
@@ -882,9 +884,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         supervisor.attach_ai_session(first)
 
     if first_agents:
-        channel = first_agents[0].caller_channel(
-            lambda: binding.guest_identity, notify=notify
-        )
+        channel = first_agents[0].caller_channel(lambda: binding.guest_identity, notify=notify)
         if channel is not None:
             channel.register(ctx.room.local_participant)
 

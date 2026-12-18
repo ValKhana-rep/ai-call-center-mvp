@@ -414,7 +414,7 @@ class HandoffRuntime:
         self._admitting = admitting
         # The call supervisor's admission (A01) for a validated staff identity; None keeps the
         # runtime's own checks only (the existing callers and tests).
-        self._admit = admit
+        self._admit_staff = admit
         # The floor must be the staff member's before the handoff is completed (the supervisor).
         self._may_complete = may_complete
         self._room_name = room_name
@@ -564,8 +564,8 @@ class HandoffRuntime:
                 # yet used) or in use. The only reconnect: the admitted person joined and has left
                 # again (departure seen) before completion; the grant is then presented once more.
                 return None
-            if self._admit is not None:
-                if not await self._admit(staff_user):
+            if self._admit_staff is not None:
+                if not await self._admit_staff(staff_user):
                     return None  # the call supervisor refused the token request (A01 not taken)
                 if self._closed or self.transferred or self._generation != generation:
                     return None  # the situation changed while the supervisor answered

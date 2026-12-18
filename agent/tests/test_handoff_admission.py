@@ -62,7 +62,7 @@ def _runtime(
     warm = WarmTickets()
     warm.add("ticket-1")
     handoff = HandoffRuntime(
-        trusted,
+        trusted,  # type: ignore[arg-type]
         _Runtime(),  # type: ignore[arg-type]
         room_name=ROOM,
         minter=minter,
@@ -139,3 +139,27 @@ async def test_withdraw_pending_removes_the_admitted_person() -> None:
     await handoff.withdraw_pending()
     assert removed == ["staff-1"]
     assert handoff._admission is None
+
+
+async def test_a_generation_change_during_admit_returns_none_and_mints_nothing() -> None:
+    holder: list[HandoffRuntime] = []
+
+    async def admit(identity: str) -> bool:
+        # The call returns to the AI while the supervisor answers: the admission is stale.
+        holder[0].transferred = True
+        holder[0].reopen()
+        return True
+
+    handoff, _trusted, minter = _runtime(admit=admit)
+    holder.append(handoff)
+    assert await handoff.present("token-1") is None
+    assert minter.minted == []
+
+
+async def test_after_a_reopen_the_warm_ticket_is_admitted_again() -> None:
+    handoff, _trusted, minter = _runtime(admit=_admit_yes)
+    assert isinstance(await handoff.present("token-1"), RoomGrant)
+    handoff.transferred = True
+    handoff.reopen()
+    assert isinstance(await handoff.present("token-1"), RoomGrant)
+    assert minter.minted == ["staff-1", "staff-1"]

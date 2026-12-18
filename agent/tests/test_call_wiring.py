@@ -22,6 +22,7 @@ from receptionist.call_wiring import (
     route_joined,
     route_left,
 )
+from receptionist.keepalive import SilenceKeepalive
 from tests.test_supervisor import (
     GUEST,
     STAFF,
@@ -192,9 +193,47 @@ def _effects(**overrides: Any) -> dict[str, Any]:
         "closing": SimpleNamespace(disconnected=False),
         "end_flush_ms": 500,
         "audit": lambda name: None,
+        "silence": SilenceKeepalive(),
     }
     base.update(overrides)
     return build_effects(**base)
+
+
+async def test_a_hold_starts_silence_on_the_realtime_session_and_a_release_stops_it() -> None:
+    pushed: list[object] = []
+
+    class Realtime:
+        def push_audio(self, frame: object) -> None:
+            pushed.append(frame)
+
+    class Agent:
+        realtime_llm_session = Realtime()
+
+    class Session:
+        current_agent = Agent()
+
+    silence = SilenceKeepalive()
+    effects = _effects(current=CurrentSession(lambda: Session()), silence=silence)
+    await effects["ai.hold"]("ai.hold")
+    assert silence.running
+    await effects["ai.release_hold"]("ai.release_hold")
+    assert not silence.running
+    assert pushed == []
+
+
+async def test_a_hold_on_a_session_with_no_realtime_model_starts_no_silence() -> None:
+    class Agent:
+        @property
+        def realtime_llm_session(self) -> object:
+            raise RuntimeError("no realtime session")
+
+    class Session:
+        current_agent = Agent()
+
+    silence = SilenceKeepalive()
+    effects = _effects(current=CurrentSession(lambda: Session()), silence=silence)
+    await effects["ai.hold"]("ai.hold")
+    assert not silence.running
 
 
 async def test_ledger_settle_flushes_then_settles_and_end_session_follows_the_flush() -> None:
@@ -313,14 +352,15 @@ async def test_the_shutdown_callback_runs_each_step_once_in_order() -> None:
         supervisor=Supervisor(),
         usage_ledger=Usage(),
         binder=None,
-        binding=SimpleNamespace(reservation_id="res"),
-        lifecycle=Lifecycle(),
+        binding=SimpleNamespace(reservation_id="res"),  # type: ignore[arg-type]
+        lifecycle=Lifecycle(),  # type: ignore[arg-type]
         runtime=Runtime(),
         closing_watch=SimpleNamespace(disconnected=False),
         trusted=Named("trusted"),
         frappe=Named("frappe"),
         handoff=lambda: None,
         endpoint=lambda: None,
+        silence=SilenceKeepalive(),
     )
     await shutdown()
     await shutdown()

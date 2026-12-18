@@ -11,7 +11,6 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, Final
 
 from livekit.agents import llm
@@ -22,6 +21,7 @@ from receptionist.booking import utc_now
 from receptionist.call_binding import CallBinding
 from receptionist.call_events import CALL_ENDED_EVENT, CallEventRecorder
 from receptionist.call_state import CallStateMachine, Event, Refused, Transition
+from receptionist.keepalive import SilenceKeepalive
 from receptionist.room_adapter import EffectHandler
 
 logger = logging.getLogger("receptionist.call_wiring")
@@ -147,6 +147,18 @@ class CurrentSession:
         if session is not None:
             session.generate_reply(instructions=instructions)
 
+    def realtime_push(self) -> Callable[[Any], None] | None:
+        """The live realtime session's ``push_audio``, the silence keep-alive's target, or None
+        when the current session has no realtime model (the SDK raises for one)."""
+        session = self._current()
+        if session is None:
+            return None
+        try:
+            push: Callable[[Any], None] = session.current_agent.realtime_llm_session.push_audio
+        except (AttributeError, RuntimeError):
+            return None
+        return push
+
 
 class SupervisorEscalationGate:
     """The live-escalation gate over the call supervisor and the room ports (S1-4b)."""
@@ -158,7 +170,7 @@ class SupervisorEscalationGate:
     def at_cap(self) -> bool:
         ctx = self._supervisor.machine.ctx
         limit = self._supervisor.machine.settings.max_escalations
-        return ctx.escalations >= limit or self._ports.tool_refused("escalation_cap")
+        return bool(ctx.escalations >= limit or self._ports.tool_refused("escalation_cap"))
 
     async def capped(self) -> None:
         await self._supervisor.escalate(live=True, recipients=None)
@@ -404,12 +416,12 @@ class LifecycleEvents:
             self._recovered += 1
             return {"reason": reason, "gap_ms": _clamp(gap, 0, MAX_MS)}
         if name == "escalation.unanswered":
-            reason = UNANSWERED_ROW_REASON.get(row)
+            unanswered_reason = UNANSWERED_ROW_REASON.get(row)
             n = ctx.escalations
-            if reason is None or n not in ESCALATION_NUMBERS:
+            if unanswered_reason is None or n not in ESCALATION_NUMBERS:
                 return None
             waited = 0 if row == "T11" else at - self._esc_started.get(n, at)
-            return {"n": n, "reason": reason, "waited_ms": _clamp(waited, 0, MAX_MS)}
+            return {"n": n, "reason": unanswered_reason, "waited_ms": _clamp(waited, 0, MAX_MS)}
         if name == "staff.left":
             how = "left" if event.reason == cc.REASON_CLIENT_INITIATED else "lost"
             return {"how": how}
@@ -424,9 +436,7 @@ class LifecycleEvents:
         by = ctx.end_by
         if reason not in END_REASONS or by not in END_BY:
             return None
-        duration = (
-            0 if self._connected_at is None else _clamp(at - self._connected_at, 0, MAX_MS)
-        )
+        duration = 0 if self._connected_at is None else _clamp(at - self._connected_at, 0, MAX_MS)
         return {
             "reason": reason,
             "by": by,
@@ -458,6 +468,7 @@ def build_effects(
     closing: Any,
     end_flush_ms: int,
     audit: Callable[[str], None],
+    silence: SilenceKeepalive,
 ) -> dict[str, EffectHandler]:
     """The handlers of the call's effects, keyed by effect head (call_wiring section 5.3). Effects
     with no worker client are not registered: the adapter audits them as ``effect.unhandled``."""
@@ -467,14 +478,17 @@ def build_effects(
         nonlocal keepalive_warned
         del name
         hold.hold()
-        if not keepalive_warned:
-            # L-5: no public accessor to the live realtime session is verified on this SDK pin,
-            # so the silence keep-alive is not started. Logged once, by name only.
+        push = current.realtime_push()
+        if push is not None:
+            silence.start(push)
+        elif not keepalive_warned:
+            # A session with no realtime model takes no silence frames. Logged once, by name only.
             keepalive_warned = True
             logger.info("keepalive.unavailable")
 
     async def ai_release_hold(name: str) -> None:
         del name
+        silence.stop()
         hold.release()
 
     async def ai_interrupt_if_live(name: str) -> None:
@@ -555,8 +569,10 @@ class CallShutdown:
         frappe: Any,
         handoff: Callable[[], Any],
         endpoint: Callable[[], Any],
+        silence: SilenceKeepalive,
     ) -> None:
         self._supervisor = supervisor
+        self._silence = silence
         self._usage_ledger = usage_ledger
         self._binder = binder
         self._binding = binding
@@ -581,6 +597,7 @@ class CallShutdown:
             return
         self._ran = True
         self.closing = True
+        await self._step("silence", self._silence.aclose())
         await self._step("supervisor", self._supervisor.aclose())
         try:
             self._usage_ledger.emit()

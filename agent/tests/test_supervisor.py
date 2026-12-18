@@ -625,3 +625,49 @@ async def test_admit_staff_is_true_only_for_the_admission_of_an_escalation() -> 
     ports2.now = 10 * SECOND
     await sup2.escalate(live=True, recipients=2)
     assert await sup2.admit_staff(STAFF) is True
+
+
+class _StuckMetadataPorts(FakePorts):
+    async def write_metadata(self, payload: bytes) -> None:
+        await asyncio.Event().wait()  # the room never confirms the write
+
+
+async def test_flush_metadata_returns_false_on_timeout_and_audits_it() -> None:
+    ports = _StuckMetadataPorts()
+    sup = _supervisor(ports)
+    await _connected(sup, ports)
+    assert await sup.flush_metadata(10) is False
+    assert "metadata.flush_timeout" in ports.audits
+    await sup.aclose()
+
+
+async def test_an_ended_call_queues_its_metadata_before_its_first_effect() -> None:
+    ports = FakePorts()
+    queued_at_first_effect: list[bool] = []
+    sup = _supervisor(ports)
+    original = ports.effect
+
+    async def recording(name: str) -> None:
+        if not queued_at_first_effect:
+            # The final metadata is queued (its write task spawned) before any effect runs.
+            queued_at_first_effect.append(sup._meta_task is not None)
+        await original(name)
+
+    ports.effect = recording  # type: ignore[method-assign]
+    await _connected(sup, ports)
+    await settle()
+    queued_at_first_effect.clear()
+    ports.now = 901 * SECOND
+    await sup.submit(None)
+    await settle()
+    assert sup.machine.ctx.end_reason == "max_duration"
+    assert queued_at_first_effect == [True]
+
+
+async def test_aclose_closes_the_live_session_once() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    sup.attach_ai_session(FakeSession(ports.log))
+    await sup.aclose()
+    await sup.aclose()
+    assert ports.log.count("session.close") == 1
