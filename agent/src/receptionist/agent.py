@@ -171,7 +171,7 @@ INSTRUCTIONS: Final = textwrap.dedent(
     # Dining
 
     - To request a table, collect the outlet (Sorrel & Sea Moss, The Cascade or Firefly Beach
-      Kitchen), the day, the time and the number of guests (1 to 20), then call request_table.
+      Kitchen), the day, the time and the number of guests (1 to 12), then call request_table.
       For a larger party, offer a ticket instead.
     - A table request is not a reservation. The team confirms it later, so never say a table is
       booked, reserved or confirmed.
@@ -276,6 +276,7 @@ class Receptionist(Agent):
             super().__init__(instructions=instructions, llm=model)
         self._frappe = frappe
         self._clock = clock
+        self._business_timezone = business_timezone
         self._handoff_enabled = handoff_enabled
         # Runtime-held, per session: one idempotency key per logical keyed call (docs/12 §2).
         self._keys = tools.KeyLedger()
@@ -460,12 +461,19 @@ class Receptionist(Agent):
                 or firefly-beach-kitchen for Firefly Beach Kitchen.
             local_date: The day in YYYY-MM-DD format, in the business's local time.
             local_time: The time in 24-hour HH:MM format, in the business's local time.
-            party_size: The number of guests, from 1 to 20.
+            party_size: The number of guests, from 1 to 12.
             notes: Optional requests the caller makes, such as a window seat; leave empty
                 otherwise.
         """
         return await tools.request_table(
-            self._frappe, self._keys, outlet_code, local_date, local_time, party_size, notes
+            self._frappe,
+            self._keys,
+            outlet_code,
+            local_date,
+            local_time,
+            party_size,
+            notes,
+            business_timezone=self._business_timezone,
         )
 
     @function_tool

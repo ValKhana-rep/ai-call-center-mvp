@@ -30,12 +30,13 @@ TREATMENTS: Final[tuple[Treatment, ...]] = (
 )
 TREATMENT_CODES: Final[frozenset[str]] = frozenset(treatment.code for treatment in TREATMENTS)
 
-# Dining (server ``service_catalogue.OUTLETS``): codes only here; the names are in the prompt.
+# Dining (server ``service_catalogue.OUTLETS``): codes only; the names are in the prompt. A table
+# request is ``ticket.create_ticket`` with a dining ``request`` block (expected-records.md §2).
 OUTLET_CODES: Final[frozenset[str]] = frozenset(
     {"sorrel-and-sea-moss", "the-cascade", "firefly-beach-kitchen"}
 )
-MAX_PARTY_SIZE: Final = 20  # server ``service_catalogue.MAX_PARTY_SIZE`` (Pending Council)
-TABLE_NOTES_MAX: Final = 500  # server ``text(1, 500)`` for the table request notes
+DINING_MAX_PARTY_SIZE: Final = 12  # server ``service_catalogue.DINING_MAX_PARTY_SIZE``
+TABLE_NOTES_MAX: Final = 500  # agent-side bound on the table request notes (sent as the issue text)
 
 LOCAL_DATE_RE: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
 LOCAL_TIME_RE: Final = re.compile(r"([01]\d|2[0-3]):[0-5]\d")

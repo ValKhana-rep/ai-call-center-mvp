@@ -7,10 +7,11 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from typing import Any, Final
 
 from receptionist import service_catalogue
+from receptionist.business_time import DEFAULT_BUSINESS_TIMEZONE, load_zone
 from receptionist.contract import (
     CONTACT_PREFERENCES,
     ERROR_STATUSES,
@@ -288,10 +289,13 @@ async def request_table(
     local_time: str,
     party_size: int,
     notes: str | None = None,
+    *,
+    business_timezone: str = DEFAULT_BUSINESS_TIMEZONE,
 ) -> str:
-    """Send a restaurant table request (S3-1). The server records it as a booking-category ticket,
-    never an Appointment: nothing is reserved by this call. Only the outlet code, the day, the
-    24-hour time, the party size (1..MAX_PARTY_SIZE) and optional notes are sent."""
+    """Send a restaurant table request (S3-1) as ``ticket.create_ticket`` with a dining block.
+    The server records a booking-category ticket, never an Appointment: nothing is reserved by this
+    call. Only the outlet code, the local day and time (sent as RFC3339 with the business zone's
+    offset), the party size (1..DINING_MAX_PARTY_SIZE) and optional notes are sent."""
     day = local_date.strip() if isinstance(local_date, str) else ""
     clock = local_time.strip() if isinstance(local_time, str) else ""
     party = party_size if isinstance(party_size, int) and not isinstance(party_size, bool) else 0
@@ -299,25 +303,33 @@ async def request_table(
         outlet_code not in service_catalogue.OUTLET_CODES
         or not service_catalogue.LOCAL_DATE_RE.fullmatch(day)
         or not service_catalogue.LOCAL_TIME_RE.fullmatch(clock)
-        or not 1 <= party <= service_catalogue.MAX_PARTY_SIZE
+        or not 1 <= party <= service_catalogue.DINING_MAX_PARTY_SIZE
     ):
         return _invalid_arguments()
     try:
-        date.fromisoformat(day)
+        local_day = date.fromisoformat(day)
     except ValueError:
         return _invalid_arguments()
-    params: dict[str, Any] = {
-        "outlet_code": outlet_code,
-        "local_date": day,
-        "local_time": clock,
-        "party_size": party,
-    }
+    hour, minute = (int(part) for part in clock.split(":"))
+    moment = datetime.combine(local_day, time(hour, minute), tzinfo=load_zone(business_timezone))
+    issue = "Restaurant table request."
     if notes is not None and notes.strip():
         bounded = _bounded(notes, service_catalogue.TABLE_NOTES_MAX)
         if bounded is None:
             return _invalid_arguments()
-        params["notes"] = bounded
-    return await _keyed_call(client, ledger, "dining.request_table", params, _ticket_data)
+        issue = bounded
+    params: dict[str, Any] = {
+        "category": "booking",
+        "issue": issue,
+        "summary": "Restaurant table request",
+        "request": {
+            "kind": "dining",
+            "outlet": outlet_code,
+            "time": moment.isoformat(timespec="seconds"),
+            "party_size": party,
+        },
+    }
+    return await _keyed_call(client, ledger, "ticket.create_ticket", params, _ticket_data)
 
 
 async def escalate(

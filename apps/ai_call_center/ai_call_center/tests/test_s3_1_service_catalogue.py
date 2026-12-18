@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import frappe
 from frappe.utils import add_days, get_datetime, getdate
@@ -23,7 +24,6 @@ from ai_call_center.tests.support import Response, events_for, http, unique
 from ai_call_center.tests.test_book03_3_tools import REASON, BookingToolsTestCase
 from ai_call_center.tests.test_book03_capacity import POOL, appointment, set_pool
 
-DINING = "/api/method/ai_call_center.api.dining.request_table"
 TICKET = "/api/method/ai_call_center.api.ticket.create_ticket"
 HOLIDAY_LIST = "Demo Clinic Holidays"  # seed/03_appointment_booking_settings.json
 SUNRISE = "sunrise-sound-bath"
@@ -270,15 +270,17 @@ class TestCatalogue(CatalogueTestCase):
 		self.assertRefused(response, 403, "policy_refused", "service_change_not_supported")
 
 
-class TestRequestTable(BookingToolsTestCase):
-	def request_table(self, session: dict[str, str], body: dict[str, Any], key: str | None = None) -> Response:
+class TestRequestBlock(BookingToolsTestCase):
+	"""The ``request`` block of ``ticket.create_ticket`` (expected-records.md §2): dining and room-stay requests."""
+
+	def create(self, session: dict[str, str], body: dict[str, Any], key: str | None = None) -> Response:
 		headers = {
 			**self.ai.auth,
 			**session,
 			"Idempotency-Key": key or unique("key"),
-			**self.residue.correlation("request_table"),
+			**self.residue.correlation("ticket"),
 		}
-		return http("POST", DINING, headers=headers, json_body=body)
+		return http("POST", TICKET, headers=headers, json_body=body)
 
 	def remove_ticket(self, name: str) -> None:
 		frappe.db.rollback()
@@ -290,22 +292,40 @@ class TestRequestTable(BookingToolsTestCase):
 	def ticket_row(self, name: str) -> Any:
 		frappe.db.rollback()
 		return frappe.db.get_value(
-			"HD Ticket", name, ["subject", "agent_group", "priority", "ticket_type"], as_dict=True
+			"HD Ticket",
+			name,
+			["subject", "agent_group", "priority", "ticket_type", "description"],
+			as_dict=True,
 		)
 
-	def table_body(self, day: datetime.date, **extra: Any) -> dict[str, Any]:
-		return {"outlet_code": "the-cascade", "local_date": day.isoformat(), "local_time": "19:00", "party_size": 4, **extra}
+	def dining(self, day: datetime.date, hour: int = 19, minute: int = 0, **extra: Any) -> dict[str, Any]:
+		# The offset is the site's own (RFC3339 with offset, expected-records.md §2).
+		stamp = at(day, hour, minute).replace(tzinfo=ZoneInfo(booking.timezone()))
+		request = {"kind": "dining", "outlet": "the-cascade", "time": stamp.isoformat(timespec="seconds"), "party_size": 4}
+		request.update(extra)
+		return request
 
-	def test_table_request_is_a_front_desk_question_ticket_with_no_appointment(self) -> None:
+	def body(self, request: dict[str, Any], category: str = "booking") -> dict[str, Any]:
+		return {
+			"category": category,
+			"issue": "Window seat, please.",
+			"summary": "Restaurant table for four",
+			"request": request,
+		}
+
+	def test_dining_request_is_a_front_desk_ticket_with_the_block_first_and_no_appointment(self) -> None:
 		day = next(self.slots).date()
 		session = self.verified_session()
 		appointments = frappe.db.count("Appointment")
-		response = self.request_table(session, self.table_body(day))
+		response = self.create(session, self.body(self.dining(day)))
 		self.assertEqual(response.status, 200, response.body)
 		self.addCleanup(self.remove_ticket, response.message["data"]["ticket_id"])
 		ticket = self.ticket_row(response.message["data"]["ticket_id"])
-		self.assertEqual(ticket.subject, f"Table request: The Cascade, {day.isoformat()} 19:00, party of 4")
+		self.assertEqual(ticket.subject, "Dining request")
 		self.assertEqual((ticket.agent_group, ticket.priority, ticket.ticket_type), ("Front Desk", "Medium", "Question"))
+		self.assertIn("Outlet: the-cascade", ticket.description)
+		self.assertIn("Party size: 4", ticket.description)
+		self.assertLess(ticket.description.index("Outlet:"), ticket.description.index("Window seat"))
 		self.assertEqual(frappe.db.count("Appointment"), appointments)
 		events = [e.event_type for e in events_for(response.message["operation_id"])]
 		self.assertEqual(events, ["ticket.created"])
@@ -313,59 +333,89 @@ class TestRequestTable(BookingToolsTestCase):
 	def test_outlet_hours_are_enforced_only_where_published(self) -> None:
 		day = next(self.slots).date()
 		session = self.verified_session()
-		early = self.request_table(session, self.table_body(day, local_time="17:00"))
-		self.assertRefused(early, 403, "policy_refused", "outside_outlet_hours")
-		sorrel = self.request_table(
-			session, {"outlet_code": "sorrel-and-sea-moss", "local_date": day.isoformat(), "local_time": "07:00", "party_size": 2}
-		)
+		early = self.create(session, self.body(self.dining(day, hour=17)))
+		self.assertEqual(early.status, 400, early.body)
+		sorrel = self.create(session, self.body(self.dining(day, hour=7, outlet="sorrel-and-sea-moss")))
 		self.assertEqual(sorrel.status, 200, sorrel.body)
 		self.addCleanup(self.remove_ticket, sorrel.message["data"]["ticket_id"])
 
-	def test_invalid_fields_are_400(self) -> None:
+	def test_invalid_dining_blocks_are_400(self) -> None:
 		day = next(self.slots).date()
 		session = self.verified_session()
-		for body in (
-			self.table_body(day, party_size=0),
-			self.table_body(day, party_size=21),
-			self.table_body(day, outlet_code="unknown-outlet"),
-			self.table_body(day, local_time="7:00"),
+		naive = at(day, 19).isoformat(timespec="seconds")
+		for request in (
+			self.dining(day, party_size=0),
+			self.dining(day, party_size=13),
+			self.dining(day, party_size=True),
+			self.dining(day, outlet="unknown-outlet"),
+			self.dining(day, time=naive),
+			self.dining(day, time="19:00"),
+			self.dining(day, table="window"),
 		):
-			with self.subTest(body=body):
-				self.assertEqual(self.request_table(session, body).status, 400)
+			with self.subTest(request=request):
+				self.assertEqual(self.create(session, self.body(request)).status, 400)
 
 	def test_past_time_is_refused(self) -> None:
 		session = self.verified_session()
 		yesterday = add_days(getdate(), -1)
-		response = self.request_table(session, self.table_body(yesterday, local_time="12:00"))
-		self.assertRefused(response, 403, "policy_refused", "requested_time_in_past")
+		response = self.create(session, self.body(self.dining(yesterday, hour=12)))
+		self.assertEqual(response.status, 400, response.body)
+
+	def test_request_block_needs_the_booking_category(self) -> None:
+		day = next(self.slots).date()
+		session = self.verified_session()
+		response = self.create(session, self.body(self.dining(day), category="faq"))
+		self.assertEqual(response.status, 400, response.body)
 
 	def test_same_key_replay_returns_the_same_ticket(self) -> None:
 		day = next(self.slots).date()
 		session = self.verified_session()
 		key = unique("key")
-		first = self.request_table(session, self.table_body(day), key=key)
+		first = self.create(session, self.body(self.dining(day)), key=key)
 		self.assertEqual(first.status, 200, first.body)
 		self.addCleanup(self.remove_ticket, first.message["data"]["ticket_id"])
-		again = self.request_table(session, self.table_body(day), key=key)
+		again = self.create(session, self.body(self.dining(day)), key=key)
 		self.assertEqual(again.status, 200, again.body)
 		self.assertEqual(again.message["data"]["ticket_id"], first.message["data"]["ticket_id"])
 
-	def test_room_stay_is_a_booking_category_ticket_with_no_appointment(self) -> None:
+	def test_room_stay_is_a_booking_ticket_with_the_block_and_no_appointment(self) -> None:
 		session = self.verified_session()
 		appointments = frappe.db.count("Appointment")
-		headers = {**self.ai.auth, **session, "Idempotency-Key": unique("key"), **self.residue.correlation("room")}
-		body = {"category": "booking", "issue": "Two nights from Friday, one room.", "summary": "Room stay request"}
-		response = http("POST", TICKET, headers=headers, json_body=body)
+		check_in = add_days(getdate(), 1)
+		request = {"kind": "room_stay", "room_type": "sea-grape-suite", "check_in": check_in.isoformat(), "nights": 2, "guests": 2}
+		response = self.create(session, self.body(request))
 		self.assertEqual(response.status, 200, response.body)
 		self.addCleanup(self.remove_ticket, response.message["data"]["ticket_id"])
 		ticket = self.ticket_row(response.message["data"]["ticket_id"])
+		self.assertEqual(ticket.subject, "Room stay request")
 		self.assertEqual((ticket.agent_group, ticket.ticket_type), ("Front Desk", "Question"))
+		for line in ("Room type: sea-grape-suite", f"Check-in: {check_in.isoformat()}", "Nights: 2", "Guests: 2"):
+			self.assertIn(line, ticket.description)
 		self.assertEqual(frappe.db.count("Appointment"), appointments)
 
-	def test_mis_counts_table_requests_as_tickets_created_by_ai(self) -> None:
+	def test_invalid_room_stays_are_400(self) -> None:
+		session = self.verified_session()
+		tomorrow = add_days(getdate(), 1).isoformat()
+		valid = {"kind": "room_stay", "room_type": "sea-grape-suite", "check_in": tomorrow, "nights": 2, "guests": 2}
+		for request in (
+			{**valid, "room_type": "unknown-suite"},
+			{**valid, "nights": 0},
+			{**valid, "nights": 31},
+			{**valid, "guests": 0},
+			{**valid, "guests": 9},
+			{**valid, "check_in": add_days(getdate(), -1).isoformat()},
+			{**valid, "check_in": "2026-13-01"},
+			{**valid, "table": "window"},
+			{k: v for k, v in valid.items() if k != "nights"},
+			{"kind": "spa", "room_type": "sea-grape-suite"},
+		):
+			with self.subTest(request=request):
+				self.assertEqual(self.create(session, self.body(request)).status, 400)
+
+	def test_mis_counts_request_tickets_once_as_tickets_created_by_ai(self) -> None:
 		values = mis.operation_values(
 			[
-				{"kind": "ticket.request_table", "status": "committed"},
+				{"kind": "ticket.create_ticket", "status": "committed"},
 				{"kind": "ticket.create_ticket", "status": "committed"},
 				{"kind": "ticket.create_ticket", "status": "failed"},
 			]

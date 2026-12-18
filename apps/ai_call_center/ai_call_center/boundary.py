@@ -392,7 +392,6 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.ticket.create_ticket",
 		"ai_call_center.api.ticket.escalate",
 		"ai_call_center.api.ticket.assign_ticket",
-		"ai_call_center.api.dining.request_table",  # S3-1 restaurant table request (booking-category ticket)
 		"ai_call_center.api.calls.log_call",  # CALL-01
 		"ai_call_center.api.handoff.request_grant",  # HANDOFF-01 (staff user, own credential)
 		"ai_call_center.api.handoff.release",  # P2 staff join (staff user, own credential)

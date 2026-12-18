@@ -30,19 +30,23 @@ Helpdesk 16.1.0 facts the writes are built around (pinned source, ``helpdesk@e32
 
 from __future__ import annotations
 
+import datetime
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import frappe
 from frappe.utils import escape_html, get_datetime, nowdate
 
 from ai_call_center import (
+	booking,
 	boundary,
 	journal,
 	management,
 	nod_access,
 	profile,
+	service_catalogue,
 	sessions,
 	ticket_guard,
 	ticket_rules,
@@ -191,6 +195,7 @@ def _insert_ticket(
 	caller: Caller,
 	handoff: str = "",
 	handoff_type: str = "",
+	block: tuple[str, ...] = (),
 ) -> str:
 	doc = frappe.get_doc(
 		{
@@ -222,11 +227,17 @@ def _insert_ticket(
 		"ai_handoff_status": handoff,
 		"ai_handoff_type": handoff_type,
 	}
+	# A request block (room stay or dining) is written first, one escaped ``Label: value`` line per field, above
+	# the issue text (expected-records.md §2): it is the record the claim-vs-record check reads.
+	description = f"<p>{escape_html(issue)}</p>"
+	if block:
+		rows = "<br>".join(escape_html(line) for line in block)
+		description = f"<p>{rows}</p>{description}"
 	with ticket_guard.ai_ticket_write():
 		doc.insert(ignore_permissions=True)
 		doc.db_set(
 			{
-				"description": f"<p>{escape_html(issue)}</p>",
+				"description": description,
 				"agent_group": decision.team,
 				**_requester_links(caller),
 			},
@@ -251,6 +262,108 @@ def _created(
 	)
 
 
+# ===== request block (S3-1, expected-records.md §2) ===============================================
+# ``ticket.create_ticket`` takes an optional ``request`` object, allowed only with category ``booking``. The server
+# validates it against the catalogue (unknown or missing keys, out-of-range values and a dining time outside the
+# outlet's hours are 400) and writes the subject and the description block itself. Validation runs
+# before the journal claim, so a refused request leaves no operation row.
+
+ROOM_STAY_KEYS = frozenset({"kind", "room_type", "check_in", "nights", "guests"})
+DINING_KEYS = frozenset({"kind", "outlet", "time", "party_size"})
+REQUEST_SUBJECT = {"room_stay": "Room stay request", "dining": "Dining request"}
+
+
+def _site_now() -> datetime.datetime:
+	"""Now in the calendar timezone (the site's system timezone, ``booking.timezone``)."""
+	return datetime.datetime.now(ZoneInfo(booking.timezone()))
+
+
+def _whole(value: Any, low: int, high: int) -> int:
+	if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+		raise InvalidRequest("request_value_invalid")
+	return value
+
+
+def _exact_keys(value: dict[str, Any], keys: frozenset[str]) -> None:
+	if set(value) != keys:
+		raise InvalidRequest("request_fields_invalid")
+
+
+def _room_stay(value: dict[str, Any]) -> dict[str, Any]:
+	_exact_keys(value, ROOM_STAY_KEYS)
+	room = value["room_type"]
+	if not isinstance(room, str) or room not in service_catalogue.ROOM_CODES:
+		raise InvalidRequest("room_type_invalid")
+	check_in = booking.parse_local_date(value["check_in"])
+	if check_in < _site_now().date():
+		raise InvalidRequest("check_in_in_past")
+	return {
+		"kind": "room_stay",
+		"room_type": room,
+		"check_in": check_in.isoformat(),
+		"nights": _whole(value["nights"], 1, service_catalogue.ROOM_MAX_NIGHTS),
+		"guests": _whole(value["guests"], 1, service_catalogue.ROOM_MAX_GUESTS),
+	}
+
+
+def _dining(value: dict[str, Any]) -> dict[str, Any]:
+	_exact_keys(value, DINING_KEYS)
+	outlet_code = value["outlet"]
+	if not isinstance(outlet_code, str) or outlet_code not in service_catalogue.OUTLET_BY_CODE:
+		raise InvalidRequest("outlet_invalid")
+	outlet = service_catalogue.OUTLET_BY_CODE[outlet_code]
+	raw = value["time"]
+	if not isinstance(raw, str) or len(raw) > 64:
+		raise InvalidRequest("time_invalid")
+	try:
+		moment = datetime.datetime.fromisoformat(raw)
+	except ValueError:
+		raise InvalidRequest("time_invalid") from None
+	if moment.tzinfo is None or moment.utcoffset() is None:  # RFC3339 with an offset is required
+		raise InvalidRequest("time_invalid")
+	local = moment.astimezone(ZoneInfo(booking.timezone()))
+	if local < _site_now():
+		raise InvalidRequest("requested_time_in_past")
+	if outlet.hours is not None and not outlet.hours[0] <= local.time() < outlet.hours[1]:
+		raise InvalidRequest("outside_outlet_hours")
+	return {
+		"kind": "dining",
+		"outlet": outlet_code,
+		"time": local.isoformat(timespec="seconds"),
+		"party_size": _whole(value["party_size"], 1, service_catalogue.DINING_MAX_PARTY_SIZE),
+	}
+
+
+def _request_field() -> Field:
+	def parse(value: Any) -> dict[str, Any]:
+		if not isinstance(value, dict):
+			raise InvalidRequest("field_type")
+		kind = value.get("kind")
+		if kind == "room_stay":
+			return _room_stay(value)
+		if kind == "dining":
+			return _dining(value)
+		raise InvalidRequest("request_kind_invalid")
+
+	return Field(parse, required=False)
+
+
+def _request_block(request: dict[str, Any]) -> tuple[str, ...]:
+	"""The fixed ``Label: value`` lines of a validated request, in the order staff read them."""
+	if request["kind"] == "room_stay":
+		return (
+			f"Room type: {request['room_type']}",
+			f"Check-in: {request['check_in']}",
+			f"Nights: {request['nights']}",
+			f"Guests: {request['guests']}",
+		)
+	return (
+		f"Outlet: {request['outlet']}",
+		f"Time: {request['time']}",
+		f"Party size: {request['party_size']}",
+	)
+
+
 @ai_method(
 	roles=(AI_RECEPTIONIST,),
 	methods=("POST",),
@@ -258,23 +371,36 @@ def _created(
 		"category": choice(ticket_rules.CATEGORIES),
 		"issue": text(1, 2000),
 		"summary": text(1, 140),
+		"request": _request_field(),
 	},
 	keyed=True,
 	session=sessions.REQUIRED,  # INTEGRATION: bound X-AI-Session (anonymous allowed), as booking.*
 )
-def create_ticket(category: str, issue: str, summary: str) -> Outcome:
+def create_ticket(
+	category: str, issue: str, summary: str, request: dict[str, Any] | None = None
+) -> Outcome:
 	"""Create one HD Ticket routed by the deterministic rules; linked to the caller's contact only when the
-	caller is verified and current, otherwise unlinked (docs/12 §2, OC-23)."""
+	caller is verified and current, otherwise unlinked (docs/12 §2, OC-23). With a ``request`` block (booking
+	category only) the subject is the fixed request subject and the block leads the description (S3-1)."""
+	if request is not None and category != service_catalogue.REQUEST_CATEGORY:
+		raise InvalidRequest("request_requires_booking")
 	caller = current_caller()
+	block = _request_block(request) if request is not None else ()
 
 	def execute(op: Any) -> journal.DomainResult:
 		decision = ticket_rules.route(category, f"{summary}\n{issue}")
-		name = _insert_ticket(op, subject=summary, issue=issue, decision=decision, caller=caller)
+		subject = REQUEST_SUBJECT[request["kind"]] if request is not None else summary
+		name = _insert_ticket(
+			op, subject=subject, issue=issue, decision=decision, caller=caller, block=block
+		)
 		return _created(name, decision, caller, _ticket_data(name))
 
+	payload: dict[str, Any] = {"category": category, "issue": issue, "summary": summary}
+	if request is not None:
+		payload["request"] = request
 	return journal.run_keyed(
 		kind=KIND_CREATE,
-		payload={"category": category, "issue": issue, "summary": summary},
+		payload=payload,
 		execute=execute,
 		events=EVENTS_CREATE,
 	)

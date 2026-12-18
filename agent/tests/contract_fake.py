@@ -429,53 +429,68 @@ def _new_ticket(
     return ticket
 
 
+# --- request block (S3-1, `api/ticket.py` `request`; expected-records.md §2):
+# `ticket.create_ticket` with a `request` object, category `booking` only. The server's outlet hours
+# and today-or-later checks are not modelled here; the shape, catalogue codes and ranges are.
+OUTLET_CODES = ("sorrel-and-sea-moss", "the-cascade", "firefly-beach-kitchen")
+ROOM_CODES = ("driftwood-studio", "sea-grape-suite", "mango-walk-villa", "blue-mahoe-house")
+DINING_MAX_PARTY_SIZE = 12
+ROOM_MAX_GUESTS = 8
+ROOM_MAX_NIGHTS = 30
+OFFSET_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})")
+DINING_KEYS = frozenset({"kind", "outlet", "time", "party_size"})
+ROOM_STAY_KEYS = frozenset({"kind", "room_type", "check_in", "nights", "guests"})
+
+
+def _whole(value: Any, low: int, high: int) -> int:
+    if type(value) is not int or not low <= value <= high:  # bool is refused too
+        raise Refusal("invalid_request")
+    return value
+
+
+def _request_block(value: Any) -> tuple[str, tuple[str, ...]]:
+    """The fixed subject and the ``Label: value`` lines the server writes for a request."""
+    if not isinstance(value, dict):
+        raise Refusal("invalid_request")
+    if value.get("kind") == "dining" and set(value) == DINING_KEYS:
+        stamp = value["time"]
+        if value["outlet"] not in OUTLET_CODES or not isinstance(stamp, str):
+            raise Refusal("invalid_request")
+        if not OFFSET_TIME_RE.fullmatch(stamp):
+            raise Refusal("invalid_request")  # RFC3339 with an offset is required
+        party = _whole(value["party_size"], 1, DINING_MAX_PARTY_SIZE)
+        lines = (f"Outlet: {value['outlet']}", f"Time: {stamp}", f"Party size: {party}")
+        return "Dining request", lines
+    if value.get("kind") == "room_stay" and set(value) == ROOM_STAY_KEYS:
+        room = value["room_type"]
+        if room not in ROOM_CODES:
+            raise Refusal("invalid_request")
+        check_in = local_date().parse(value["check_in"])
+        nights = _whole(value["nights"], 1, ROOM_MAX_NIGHTS)
+        guests = _whole(value["guests"], 1, ROOM_MAX_GUESTS)
+        return "Room stay request", (
+            f"Room type: {room}",
+            f"Check-in: {check_in:%Y-%m-%d}",
+            f"Nights: {nights}",
+            f"Guests: {guests}",
+        )
+    raise Refusal("invalid_request")
+
+
+def _request_field() -> FakeField:
+    return FakeField(_request_block, required=False)
+
+
 def _create_ticket(call: Call) -> Result:
     state = _session(call)
-    ticket = _new_ticket(
-        call, state, call.fields["category"], call.fields["issue"], call.fields["summary"]
-    )
-    data: dict[str, Any] = {
-        "ticket_id": ticket.ticket_id,
-        "status": ticket.status,
-        "priority": ticket.priority,
-        "team": ticket.team,
-        "version": ticket.version,
-    }
-    return Result(call.site.write_status, data)
-
-
-# --- dining (S3-1, `api/dining.py`): a table request is a booking-category ticket, never an
-# Appointment; the outlet hours and the party limit are checked by the server (not modelled here).
-OUTLET_CODES = ("sorrel-and-sea-moss", "the-cascade", "firefly-beach-kitchen")
-MAX_PARTY_SIZE = 20
-
-
-def _party_size() -> FakeField:
-    def parse(value: Any) -> int:
-        if type(value) is not int or not 1 <= value <= MAX_PARTY_SIZE:  # bool is refused too
-            raise Refusal("invalid_request")  # party_size_invalid
-        return value
-
-    return FakeField(parse, required=True)
-
-
-def _local_time() -> FakeField:
-    def parse(value: Any) -> str:
-        if not isinstance(value, str) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
-            raise Refusal("invalid_request")  # local_time_invalid
-        return value
-
-    return FakeField(parse, required=True)
-
-
-def _request_table(call: Call) -> Result:
-    state = _session(call)
-    fields = call.fields
-    issue = (
-        f"Table request: {fields['outlet_code']}, {fields['local_date']:%Y-%m-%d} "
-        f"{fields['local_time']}, party of {fields['party_size']}"
-    )
-    ticket = _new_ticket(call, state, "booking", issue, issue)
+    request = call.fields.get("request")
+    category, issue, summary = call.fields["category"], call.fields["issue"], call.fields["summary"]
+    if request is not None:
+        if category != "booking":
+            raise Refusal("invalid_request")  # a request block is booking-category only
+        summary, block = request
+        issue = "\n".join((*block, issue))  # the block leads the description
+    ticket = _new_ticket(call, state, category, issue, summary)
     data: dict[str, Any] = {
         "ticket_id": ticket.ticket_id,
         "status": ticket.status,
@@ -1705,20 +1720,6 @@ METHODS: dict[str, FakeMethod] = {
         kind="test.journal_probe",
         session=OPTIONAL,
     ),
-    "ai_call_center.api.dining.request_table": FakeMethod(
-        "POST",
-        (AI_RECEPTIONIST,),
-        {
-            "outlet_code": choice(*OUTLET_CODES),
-            "local_date": local_date(),
-            "local_time": _local_time(),
-            "party_size": _party_size(),
-            "notes": text(1, 500, required=False),
-        },
-        _request_table,
-        keyed=True,
-        kind="ticket.request_table",
-    ),
     "ai_call_center.api.ticket.create_ticket": FakeMethod(
         "POST",
         (AI_RECEPTIONIST,),
@@ -1726,6 +1727,7 @@ METHODS: dict[str, FakeMethod] = {
             "category": choice(*TICKET_CATEGORIES, strip=True),
             "issue": text(1, 2000),
             "summary": text(1, 140),
+            "request": _request_field(),
         },
         _create_ticket,
         keyed=True,

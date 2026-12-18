@@ -43,7 +43,6 @@ def test_contract_tables_match_docs12_section_2_1() -> None:
         "booking.book": ("POST", True),
         "booking.reschedule": ("POST", True),
         "booking.cancel": ("POST", True),
-        "dining.request_table": ("POST", True),
         "session.start_session": ("POST", True),
         "session.end_session": ("POST", False),
         "verification.verify_customer": ("POST", False),

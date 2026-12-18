@@ -32,7 +32,6 @@ from ai_call_center.api import (  # operations: registers get_operation
 from ai_call_center.api import booking as booking_api  # registers the BOOK-03 methods
 from ai_call_center.api import calls as calls_api  # registers the CALL-01 method
 from ai_call_center.api import customer as customer_api  # registers the SEC-02f methods
-from ai_call_center.api import dining as dining_api  # registers the S3-1 request_table method
 from ai_call_center.api import handoff as handoff_api  # registers the HANDOFF-01 methods
 from ai_call_center.api import management as management_api  # registers the NOD-02c methods
 from ai_call_center.api import session as session_api  # imported: registers the SEC-02b methods
@@ -691,11 +690,6 @@ class TestRouteAliases(BoundaryTestCase):
 					"kind": "ticket.create_ticket",
 					"events": ("ticket.created",),
 				},
-				"ai_call_center.api.dining.request_table": {
-					"keyed": True,
-					"kind": "ticket.request_table",
-					"events": ("ticket.created",),
-				},
 				"ai_call_center.api.ticket.escalate": {
 					"keyed": True,
 					"kind": "ticket.escalate",
@@ -722,7 +716,6 @@ class TestRouteAliases(BoundaryTestCase):
 		self.assertIn(verification_api.complete_verification, boundary.REGISTRY)  # SEC-02e
 		self.assertIn(customer_api.update_profile_field, boundary.REGISTRY)  # SEC-02f
 		self.assertIn(booking_api.book, boundary.REGISTRY)  # BOOK-03
-		self.assertIn(dining_api.request_table, boundary.REGISTRY)  # S3-1
 		self.assertIn(calls_api.log_call, boundary.REGISTRY)  # CALL-01
 		self.assertIn(handoff_api.complete, boundary.REGISTRY)  # HANDOFF-01
 		covered = {spec.name: spec for spec in boundary.REGISTRY.values()}

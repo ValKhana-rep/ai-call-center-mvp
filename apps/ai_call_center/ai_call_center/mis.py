@@ -47,7 +47,6 @@ MANAGEMENT_ROLES = ("System Manager", MANAGER_ROLE)
 # AI Operation.kind values of the methods whose outcomes the KPIs count (document 12 §2 names).
 BOOK_KIND = "booking.book"
 CREATE_TICKET_KIND = "ticket.create_ticket"
-REQUEST_TABLE_KIND = "ticket.request_table"  # S3-1: the dining table request ticket (api/dining.py)
 # FND-02 AI Operation.status options are pending/committed/failed/unknown (no "rejected").
 FINAL_BOOKING_STATUSES = ("committed", "failed")
 UNCERTAIN_STATUSES = ("pending", "unknown")
@@ -511,7 +510,7 @@ def operation_values(operations: list[dict[str, Any]]) -> dict[str, Value]:
 	tickets = sum(
 		1
 		for o in operations
-		if o.get("kind") in (CREATE_TICKET_KIND, REQUEST_TABLE_KIND) and o.get("status") == "committed"
+		if o.get("kind") == CREATE_TICKET_KIND and o.get("status") == "committed"
 	)
 	return {
 		"booking_success_rate": success,

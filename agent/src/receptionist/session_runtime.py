@@ -58,9 +58,8 @@ TICKET_ID_MAX: Final = 140  # call-01 api/calls.py: `ticket_id: text(1, 140)`
 EXTERNAL_REF_MAX: Final = 140  # docs/12 §1.4: external_session_ref 1-140 characters
 MAX_START_ATTEMPTS: Final = 3  # logical attempts, each with the client's own transport retry
 
-HANDOFF_METHODS: Final = frozenset(
-    {"ticket.create_ticket", "ticket.escalate", "dining.request_table"}
-)  # a table request is a booking-category ticket, evidenced like create_ticket (S3-1)
+# A table request is a ``ticket.create_ticket`` with a dining request block (S3-1): evidenced here.
+HANDOFF_METHODS: Final = frozenset({"ticket.create_ticket", "ticket.escalate"})
 BOOKING_WRITES: Final = frozenset({"booking.book", "booking.reschedule", "booking.cancel"})
 PROFILE_METHODS: Final = frozenset({"customer.get_my_profile", "customer.update_profile_field"})
 BUSINESS_METHODS: Final = (

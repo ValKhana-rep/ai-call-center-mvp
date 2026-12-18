@@ -65,9 +65,6 @@ PUBLISHED_METHODS: Final[dict[str, MethodSpec]] = {
         MethodSpec("booking.book", "POST", keyed=True),
         MethodSpec("booking.reschedule", "POST", keyed=True),
         MethodSpec("booking.cancel", "POST", keyed=True),
-        # S3-1 dining (`api/dining.py`): a table request is a booking-category ticket, never an
-        # Appointment; keyed like the other tool writes.
-        MethodSpec("dining.request_table", "POST", keyed=True),
         # SEC-02b session rows (docs/12 §1.4, §2.1): `start_session` is trusted-runtime only and
         # credential-issuing (kind `session.start`); `end_session` is trusted-runtime only too
         # (sec-02b `bd6b47a`, owner decision 2026-12-01) and needs the bound session.

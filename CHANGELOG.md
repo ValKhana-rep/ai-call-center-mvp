@@ -24,6 +24,15 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(agent): table requests as ticket.create_ticket with a dining request block (S3-1c)
+
+- **Aligned with the contract (expected-records.md §2, desk-methods.md §2).** A restaurant table request is no longer a separate method. The agent's `request_table` tool sends `ticket.create_ticket` with `category` `booking` and a `request` object of kind `dining` (outlet code, RFC3339 time with the business zone's offset, party size 1 to 12). The server subject is the fixed text `Dining request`; the block is written first in the ticket description. `SessionEvidence` tracks the created ticket through `ticket.create_ticket`, as for any ticket.
+- **Removed.** `dining.request_table` from the agent's `PUBLISHED_METHODS`, the contract fake and the server's `PUBLISHED_METHODS`; the server module `api/dining.py` and the `ticket.request_table` MIS kind. Nothing calls them.
+- **Server (`ai_call_center`).** `ticket.create_ticket` gains an optional `request` object, allowed only with category `booking`, validated against the catalogue (`room_stay` and `dining` kinds; unknown or missing keys, out-of-range values, a naive or past time and a time outside the outlet's published hours are 400). Room types are the four website suites. Dining party size is now 1 to 12 (was 1 to 20). Room-stay requests are server-side only; the agent does not offer them yet.
+- **Agent mirror.** `DINING_MAX_PARTY_SIZE` is 12 in `receptionist/service_catalogue.py`, `contract_fake.py` and the prompt's dining rule. The business time zone comes from the agent's `business_timezone` setting.
+- **Not changed here.** The stored `HD Ticket Type` for booking tickets (still `Question`; the contract's `Booking` type belongs to S3-2). Agent audio under `agent/tests/voice/wavs` is untouched.
+- **Verification status:** agent and Frappe suites were not run in this change; they run in CI on the pinned bench and with `uv`.
+
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
 - **Finding (S-2, PR #81 review triage).** When the T17 egress shape check replaced a completed Flow tool result with `flow_result_shape`, the request had no error set, so `boundary.after_request` wrote the X-08 success row for a result the model never received.
