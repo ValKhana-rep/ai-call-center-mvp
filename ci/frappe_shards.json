@@ -220,7 +220,7 @@
       "seconds": 4.8
     },
     "ai_call_center.tests.test_s1_9_desk_notify": {
-      "tests": 40,
+      "tests": 51,
       "seconds": 60
     },
     "ai_call_center.tests.test_sec02a_contracts": {

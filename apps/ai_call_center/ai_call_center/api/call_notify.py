@@ -123,11 +123,11 @@ def renotify(ticket_id: str, n: int, epoch: int) -> Outcome:
 def mark_unanswered(ticket_id: str, reason: str, n: int | None = None) -> Outcome:
 	"""Mark escalation ``n`` unanswered: its rows get the missed-call subject and are unread; each recipient's
 	open toast is dismissed by an ``unanswered`` event carrying ``call_key`` and ``n`` (keyed; once per escalation).
-	``n`` defaults to the call's latest committed escalation of the ticket. Changes no ticket field."""
+	``n`` defaults to the call's latest committed escalation (its live-transfer count). Changes no ticket field."""
 	session_id = _bound_session()
 	_in_scope(session_id, ticket_id)
 	call_key = handoff.call_key_of(session_id)
-	latest = handoff.escalation_number(session_id, ticket_id)
+	latest = handoff.escalation_number(session_id)  # the call's latest committed live transfer (any ticket of the call)
 	number = latest if n is None else n
 	if not 1 <= number <= latest:
 		raise PolicyRefused("ticket_out_of_scope")  # an escalation this call never made on this ticket

@@ -99,7 +99,7 @@ class HandoffTestCase(BoundaryTestCase):
 		if request_type == "warm_transfer":
 			# S1-9: a warm transfer is joinable only once the worker activates it (desk-methods.md §4); the
 			# fixture plays the worker's T10 step for escalation 1 so the grant tests start from a live call.
-			self.activate(session, str(data["ticket_id"]), 1)
+			self.activate(session, str(data["ticket_id"]), int(data["n"]))
 		return str(data["ticket_id"])
 
 	def activate(self, session: dict[str, str], ticket: str, n: int) -> None:
@@ -611,21 +611,26 @@ class TestFailurePaths(HandoffTestCase):
 
 	def test_a_grant_binds_one_ticket_and_completion_ends_the_sessions_other_grants(self) -> None:
 		session = self.new_session()
-		first, second = self.escalate(session), self.escalate(session, "warm_transfer")
+		# S1-9: the call's escalation count is per call, so a second warm transfer is escalation 2 and supersedes the
+		# grant of escalation 1; completing escalation 2 ends the session's other grants.
+		first = self.escalate(session)
+		grant_1 = self.request_grant(first)
+		second = self.escalate(session, "warm_transfer")
 		self.assertEqual(self.ticket_status(second), "requested")
-		grant_1, grant_2 = self.request_grant(first), self.request_grant(second)
-		self.committed(self.complete(grant_1["handoff_token"], self.agent.user, session))
-		self.assertEqual(self.ticket_status(first), "transferred")
-		self.assertEqual(self.ticket_status(second), "requested")  # untouched: the grant named the first
-		row = self.grant_row(grant_2["grant_id"])
+		self.refused(self.validate(grant_1["handoff_token"], session), 403, "policy_refused", handoff.GRANT_SUPERSEDED)
+		grant_2 = self.request_grant(second)
+		self.committed(self.complete(grant_2["handoff_token"], self.agent.user, session))
+		self.assertEqual(self.ticket_status(second), "transferred")
+		self.assertEqual(self.ticket_status(first), "requested")  # untouched: the grant named the second
+		row = self.grant_row(grant_1["grant_id"])
 		self.assertEqual((row.status, row.revoke_reason), ("revoked", "handoff_completed"))
 		self.refused(
-			self.complete(grant_2["handoff_token"], self.agent.user, session),
+			self.complete(grant_1["handoff_token"], self.agent.user, session),
 			403,
 			"policy_refused",
 			"grant_revoked",
 		)
-		self.assertEqual(self.ticket_status(second), "requested")
+		self.assertEqual(self.ticket_status(first), "requested")
 
 
 class TestRequestGrantRefusals(HandoffTestCase):

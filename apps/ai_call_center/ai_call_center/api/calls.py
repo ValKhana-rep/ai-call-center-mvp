@@ -279,14 +279,16 @@ def _integer(low: int, high: int, *, required: bool = True) -> Field:
 def _activation_refusal(session_id: str, ticket_id: str, call_key: str, n: int, handoff_key: Any) -> str | None:
 	"""notifications.md §6 "Activation guard": why escalation ``n`` may not be activated now, or ``None``.
 
-	(a) the bound session (its call key) is active, (b) escalation ``n`` is committed on this ticket, and (c) no
-	committed operation closed it (``live-<ck>-<n>-off``, ``reset-<ck>-<n>``, ``unanswered-<ck>-<n>``): refused as
-	``escalation_closed``. (d) the ticket's ``acc_handoff_key`` is ``<ck>:<n>``: refused as ``superseded``."""
+	(a) the bound session (its call key) is active, (b) escalation ``n`` is committed on this call (the call's count is
+	at least ``n``), and (c) no committed operation closed it (``live-<ck>-<n>-off``, ``reset-<ck>-<n>``,
+	``unanswered-<ck>-<n>``): refused as ``escalation_closed``. (d) the ticket's ``acc_handoff_key`` is ``<ck>:<n>`` and
+	``n`` is still the call's latest escalation (a later warm transfer of the call supersedes it): else ``superseded``."""
 	from ai_call_center import handoff  # local: handoff imports api.ticket (module cycle)
 
-	if handoff.escalation_number(session_id, ticket_id) < n or handoff.escalation_closed(call_key, n):
+	count = handoff.escalation_number(session_id)
+	if count < n or handoff.escalation_closed(call_key, n):
 		return ACTIVATION_CLOSED
-	if str(handoff_key or "") != handoff.escalation_key_of(call_key, n):
+	if str(handoff_key or "") != handoff.escalation_key_of(call_key, n) or count != n:
 		return ACTIVATION_SUPERSEDED
 	return None
 
@@ -367,9 +369,7 @@ def set_call_live(ticket_id: str, live: bool, n: int, epoch: int | None = None) 
 						{"acc_call_live": 0, "acc_call_live_since": None, "acc_call_live_key": ""},
 						update_modified=False,
 					)
-				handoff.publish_call_state(
-					ticket_id, handoff.escalation_number(session_id, ticket_id), call_key, n
-				)
+				handoff.publish_call_state(ticket_id, handoff.escalation_number(session_id), call_key, n)
 		return journal.DomainResult(
 			data={"ticket_id": ticket_id, "live": bool(live), "changed": changed, "n": n},
 			target_doctype=TICKET,

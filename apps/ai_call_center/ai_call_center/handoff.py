@@ -48,7 +48,8 @@ from ai_call_center.boundary import (
 DOCTYPE = "AI Handoff Grant"
 TICKET = "HD Ticket"
 STAFF_ROLES = ("Agent", "Agent Manager")  # the Helpdesk staff roles that natively handle tickets
-LIVE_TRANSFER_TYPES = ("warm_transfer",)  # the only ticket.escalate request type that may be joined (owner, 2026-12-02)
+LIVE_TRANSFER = "warm_transfer"  # the only ticket.escalate request type that may be joined (owner, 2026-12-02)
+LIVE_TRANSFER_TYPES = (LIVE_TRANSFER,)
 PENDING_HANDOFF = ("requested", "queued")  # ticket.escalate's statuses (docs/12 §3 "KB-TKT tickets")
 TRANSFERRED = "transferred"  # set only by handoff.complete
 ESCALATE_KIND = "ticket.escalate"
@@ -240,7 +241,7 @@ def join_eligible(ticket: str, call_key: str, n: int) -> bool:
 	pending = pending_handoff(ticket)
 	if pending is None or pending[0] != session_id or pending[2] not in LIVE_TRANSFER_TYPES:
 		return False
-	return escalation_number(session_id, ticket) == n
+	return escalation_number(session_id) == n
 
 
 def escalation_closed(call_key: str, n: int) -> bool:
@@ -609,16 +610,19 @@ def take_ownership(ticket: str, call_key: str, n: int) -> None:
 		frappe.db.set_value(TICKET, ticket, {"acc_handoff_key": key}, update_modified=False)
 
 
-def escalation_number(session_id: str, ticket: str) -> int:
-	"""How many COMMITTED ``ticket.escalate`` operations this call has made against ``ticket`` (the realtime ``epoch``).
-	A pending or failed operation is not an escalation yet."""
+def escalation_number(session_id: str) -> int:
+	"""The escalation count ``n`` of a call (desk-methods.md §4): how many COMMITTED live-transfer (``warm_transfer``)
+	``ticket.escalate`` operations this call has made, on ANY of its tickets. Callbacks, messages and simulated
+	transfers do not count, and a pending or failed operation is not an escalation yet. The worker counts the same
+	way (call-state.md invariant 5), so every key of the call is built from this one number; it is also the realtime
+	``epoch``."""
 	return int(
 		frappe.db.count(
 			"AI Operation",
 			{
-				"kind": "ticket.escalate",
+				"kind": ESCALATE_KIND,
 				"session_id": session_id,
-				"target_name": ticket,
+				"request_type": LIVE_TRANSFER,
 				"status": "committed",
 			},
 		)

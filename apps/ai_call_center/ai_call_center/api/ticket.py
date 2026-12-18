@@ -330,19 +330,22 @@ def _scoped_ticket(caller: Caller, ticket_id: str, *, lock: bool = False) -> Any
 	return rows[0]
 
 
-def _own_warm_transfer(ticket: str, request_type: str, *, session_id: str) -> None:
+def _own_warm_transfer(op: Any, ticket: str, request_type: str, *, session_id: str) -> int | None:
 	"""S1-9, warm_transfer only: take the ticket for escalation ``n`` of this call (desk-methods.md §1) and write the
-	Front Desk Alert rows in this escalation's transaction (a rolled-back escalation notifies nobody). No realtime
-	ping is sent here: ``calls.set_call_live`` sends the ``waiting`` pings after the worker's own commit
-	(notifications.md §2). Imported here because ``ai_call_center.handoff`` imports this module."""
+	Front Desk Alert rows in this escalation's transaction (a rolled-back escalation notifies nobody). ``n`` is the
+	call's count of committed live transfers plus this one, on any ticket of the call; it is returned (``None`` for
+	other request types). No realtime ping is sent here: ``calls.set_call_live`` sends the ``waiting`` pings after the
+	worker's own commit (notifications.md §2). Imported here because ``ai_call_center.handoff`` imports this module."""
+	op.request_type = request_type  # read back by handoff.escalation_number (the call's count)
 	if request_type != "warm_transfer":
-		return
+		return None
 	from ai_call_center import handoff as staff_handoff
 
-	n = staff_handoff.escalation_number(session_id, ticket) + 1  # this operation is not committed yet
+	n = staff_handoff.escalation_number(session_id) + 1  # this operation is not committed yet
 	call_key = staff_handoff.call_key_of(session_id)
 	staff_handoff.take_ownership(ticket, call_key, n)
 	staff_handoff.notify_escalation(ticket=ticket, session_id=session_id, call_key=call_key, n=n)
+	return n
 
 
 @ai_method(
@@ -364,13 +367,14 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 	handoff = HANDOFF_STATUS[request_type]
 	payload = {"request_type": request_type, "summary": summary, "existing_ticket_id": existing_ticket_id}
 
-	def result(op: Any, name: str) -> dict[str, Any]:
+	def result(op: Any, name: str, n: int | None) -> dict[str, Any]:
 		data: dict[str, Any] = {"ticket_id": name, "handoff_status": handoff}
 		if request_type == "warm_transfer":
 			# The operation's creation time with its name (returned as ``operation_id``) is the order the
 			# handoff picks a ticket's latest escalation by, so a worker holding several calls can rank them
 			# by the server's order, not by when it processed each response.
 			data["operation_creation"] = get_datetime(op.creation).strftime("%Y-%m-%d %H:%M:%S.%f")
+			data["n"] = n  # the call's escalation number: the worker builds every key of this escalation from it
 		if request_type == "callback":
 			data["callback_ref"] = f"CB-{op.name}"
 		if request_type == "warm_transfer":
@@ -392,8 +396,8 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 			handoff_type=request_type,
 			callback=request_type == "callback",
 		)
-		_own_warm_transfer(name, request_type, session_id=caller.session_id)
-		return _created(name, decision, caller, result(op, name))
+		n = _own_warm_transfer(op, name, request_type, session_id=caller.session_id)
+		return _created(name, decision, caller, result(op, name, n))
 
 	def execute_existing(op: Any) -> journal.DomainResult:
 		row = _scoped_ticket(caller, str(existing_ticket_id), lock=True)
@@ -416,9 +420,9 @@ def escalate(request_type: str, summary: str, existing_ticket_id: str | None) ->
 			frappe.db.set_value(TICKET, row.name, fields)
 		if request_type == "callback":
 			_assign_callback(str(row.name))
-		_own_warm_transfer(str(row.name), request_type, session_id=caller.session_id)
+		n = _own_warm_transfer(op, str(row.name), request_type, session_id=caller.session_id)
 		return journal.DomainResult(
-			data=result(op, str(row.name)),
+			data=result(op, str(row.name), n),
 			target_doctype=TICKET,
 			target_name=str(row.name),
 			allowed_diff={

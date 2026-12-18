@@ -93,7 +93,8 @@ class EscalationNoticeTests(HandoffTestCase):
 		):
 			ticket = self.escalate_with_summary(session, summary, request_type)
 			if request_type == "warm_transfer":
-				self.activate(session, ticket, 1)  # S1-9: the waiting pings are sent by the worker's activation
+				# S1-9: the waiting pings are sent by the worker's activation of this escalation's own number
+				self.activate(session, ticket, self.escalation_of(ticket)["n"])
 		return escalation_notices(publish), seen
 
 	def test_the_notice_reaches_only_eligible_team_members(self) -> None:
@@ -248,27 +249,29 @@ class AtomicClaimTests(HandoffTestCase):
 			[first["grant_id"]],
 		)
 
-	def test_a_second_ticket_of_the_same_call_cannot_give_a_second_staff_user_a_grant(self) -> None:
-		"""The claim is per CALL (session), not per ticket: two warm transfers escalated by one call must not put
-		two staff users into the one room (docs/12 section 1.10, "one live grant per call")."""
+	def test_a_second_warm_transfer_of_the_call_supersedes_the_first_grant(self) -> None:
+		"""The call's escalation count is per CALL (desk-methods.md section 4): a second warm transfer on another ticket is
+		escalation 2, so staff A's grant of escalation 1 is superseded and can neither be validated nor completed, while
+		staff B claims escalation 2. Never two usable grants for the one call."""
 		session = self.new_session()
-		first_ticket = self.escalate(session)
-		second_ticket = self.escalate(session)
+		first_ticket = self.escalate(session)  # escalation 1, activated
+		held = self.request_grant(first_ticket)  # staff A holds escalation 1
+		second_ticket = self.escalate(session)  # escalation 2, activated
 		self.assertNotEqual(first_ticket, second_ticket)
 		self.assertEqual(self.ticket_status(second_ticket), "requested")
-		held = self.request_grant(first_ticket)  # staff A holds the call through the first ticket
-		refusal = self.staff(self.second, {"ticket_id": second_ticket})  # staff B asks via the second ticket
-		self.refused(refusal, 409, "handoff_claimed", handoff.CLAIMED_BY_OTHER, self.second.user)
-		self.assertEqual(self.validate(held["handoff_token"], session).status, 200)
-		frappe.db.rollback()
-		self.assertEqual(frappe.get_all(GRANT, filters={"ticket": second_ticket}, pluck="name"), [])
-		self.assertEqual(
-			frappe.get_all(GRANT, filters={"session": self.session_name(session), "status": "pending"}, pluck="name"),
-			[held["grant_id"]],
+		self.refused(self.validate(held["handoff_token"], session), 403, "policy_refused", handoff.GRANT_SUPERSEDED)
+		self.refused(
+			self.complete(held["handoff_token"], self.agent.user, session),
+			403,
+			"policy_refused",
+			handoff.GRANT_SUPERSEDED,
 		)
-		# Once the holder lets go, the other staff user can claim the call through either ticket.
-		self.assertEqual(self.release(self.agent, first_ticket, held["grant_id"], "rel-first").status, 200)
-		self.assertTrue(self.request_grant(second_ticket, self.second)["handoff_token"])
+		self.assertEqual(self.ticket_status(first_ticket), "requested")
+		second_grant = self.request_grant(second_ticket, self.second)  # staff B claims escalation 2
+		self.assertTrue(second_grant["handoff_token"])
+		self.committed(self.complete(second_grant["handoff_token"], self.second.user, session))
+		self.assertEqual(self.ticket_status(second_ticket), "transferred")
+		self.assertEqual(self.ticket_status(first_ticket), "requested")
 
 	def test_a_released_grant_lets_the_next_eligible_staff_user_claim(self) -> None:
 		session = self.new_session()
