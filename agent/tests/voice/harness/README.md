@@ -355,3 +355,13 @@ A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize wri
 - **Overruns and unproven shutdowns persist too.** A call whose real elapsed time passes its reservation is recorded `HALTED` with its real minutes charged. A call whose shutdown or log coverage cannot be proven charges the worst case, stays `IN_PROGRESS`, and gets `campaign_halt` (`kind: HALTED`). A pre-work failure without positive log coverage is recorded `FAILED-STOP` with `held_for_review: true` and can never be re-run.
 - **Owner resolution is by hand.** The harness has no command for it. To resume after a reviewed halt, the owner edits the ledger file and sets `owner_resolution` to a non-empty note, for example `"owner reviewed the stop report 2026-12-19; proceed"`. The `campaign_halt` record stays in the file as history. A new halt clears `owner_resolution`, so each halt needs its own resolution.
 - **Halt marker.** `<ledger>.halt` still refuses reservations until the owner removes it (see above). Owner resolution does not remove it.
+
+## AH protocol (S2-8)
+
+The AH protocol runs AH-01 to AH-08 through the Wren guest page and the Front Desk staff page on the Hub. It is driven by `run-call.mjs` with `ui: wren` scenarios.
+
+- **Offline rehearsal (no site, no network, no paid API).** `node run-call.mjs --fake-room --scenario ah01` (repeat for ah02..ah08) runs against the fake site with Edge (`ACC_CHROME_PATH` set to the local Chromium-based browser). Add `--fake-never-connect` for the never-connect path. Each run must end `FAKE_ROOM_PASS` (or `FAKE_ROOM_NEVER_CONNECTED` with exit 1 for the never-connect path).
+- **Live guards.** A live Wren run needs an https Wren origin listed in `ACC_ALLOWED_ORIGINS`, `ACC_AH_RUN` matching the run id, `ACC_AH_ROUND` equal to the round digit, an absolute `ACC_ADMISSION_KEY_FILE`, and `ACC_AH_WREN_CHAT=allow` (owner confirmation Q-E). Staff steps also need the Desk origin in `ACC_DESK_URL` and the staff login in the named environment variables. Values are never printed.
+- **Round manifest.** `node round-manifest.mjs` writes the eight real call keys of a round into the shared run root.
+- **Record checks.** See [RECORD-CHECKS-AND-CLEANUP.md](RECORD-CHECKS-AND-CLEANUP.md) section 2.5 for `acc_voice_records.py ah-snapshot` (before the call and after the finalize window) and `ah-check` (per call). Exit 5 means the session expired before finalization (INCOMPLETE); exit 6 means the call never connected.
+- **Tests.** `npm test` runs the unit, portable, AH and fake-room suites. T-A12 needs S2-2 merged.

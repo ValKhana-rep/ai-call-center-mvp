@@ -386,6 +386,27 @@ edges to the microsecond, and the residual below (a PASS, pinned on purpose).
   (`format:AUTO-{#####}`). The check fails closed. Before diagnosing an Appointment or HD Ticket gap, check the `tabSeries`
   rows and the creations of those doctypes in the window.
 
+## 2.5 AH protocol records (S2-8)
+
+Run on the Hub, read only. Both commands take a site name and a run id, never a credential on the command line; the bench login is the site's own.
+
+```
+python scripts/acceptance/acc_voice_records.py ah-snapshot --label pre-run \
+    --run-id <RUN_ID> --site <SITE> --out <RUN_DIR>/record-snapshots/ah-pre-run.json \
+    --container <BACKEND_CONTAINER>
+python scripts/acceptance/acc_voice_records.py ah-snapshot --label post-hangup \
+    --run-id <RUN_ID> --site <SITE> --out <RUN_DIR>/record-snapshots/ah-post-hangup.json \
+    --container <BACKEND_CONTAINER>
+python scripts/acceptance/acc_voice_records.py ah-check --run-dir <RUN_DIR> \
+    --scenario <AH-0N> --call-key <CALL_KEY> --run-id <RUN_ID> \
+    --staff-user <FRONT_DESK_USER> --runtime-user <RUNTIME_USER>
+```
+
+- The post-hangup snapshot is taken only after the 10-minute finalize window has passed.
+- Exit codes: 0 PASS, 1 FAIL, 2 usage, 5 INCOMPLETE (the session expired before finalization; never a pass), 6 NEVER_CONNECTED (a call that never connected, with the session and lifecycle rows the contract names).
+- Output: `records-ah-check.json` (rules, status) and `claim-review.json` (the claim ids to review with the transcript, pending review). Users appear only as hashes; the transcript text is never read.
+- The check is a read-only pass over the two snapshots. Nothing on the site changes.
+
 ## 3. Expected checks the harness cannot make (listed so they are not assumed)
 
 - **Step 19 "no unauthorized profile read":** the worker keeps no method trace, and the harness

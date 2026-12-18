@@ -34,15 +34,23 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
   - **Lifecycle event store decision (Council round 2, item 12):** `AI Action Log` rows with `action = call.lifecycle`, written by one runtime method; no change to `events.py`, no `AI Event Delivery` or `AI Operation Event` rows; proof obligations listed in `events.md`.
 - **Docs aligned with owner approvals of 2026-12-18:** docs/02 and docs/03 sources of truth (CRM Call Log is now written per AI receptionist call), docs/14 (dated amendment note; the approved body stays unchanged per that document's header), docs/12 §1.10 (audited `ai_handoff_status` reset after a return to the AI, no new lifecycle status; one TP and one CRM call log per logical call) and §2.3 (CRM Call Log, connect/end lifecycle, CALL-01 transcript reversal).
 - Documentation only: no code, test or CI change. Items still to prove are marked UNVERIFIED with the task that owns the proof.
-## Unreleased: test(voice): AH-01..AH-08 scenario format, caller clips and admission (S2-8, partial)
+## Unreleased: test(voice): AH-01..AH-08 scenarios, staff context and record checks (S2-8)
 
-- **Scenarios.** `agent/tests/voice/harness/scenarios/ah01.yaml`..`ah08.yaml` (`ui: wren`, `campaign: acc-ah-protocol`). `lib/ah-scenario.mjs` validates the `ui: wren` format (legacy actions refused) and checks each scenario's staff steps, verify, barge-in, end reason and warm-transfer waits against `expected-records.json` (`checkAhBinding`). `loadScenario` routes `ui: wren` to it; the legacy path is unchanged.
-- **Caller clips.** `AH_LINES` and `ALL_AH_CLIPS` in `wavs/gen_wavs.mjs`. One clip carries a 500 ms mid-clause pause (`composeWithPause`), rendered at preflight. Nothing is rendered or committed here; `--placeholders --out <abs dir>` writes synthetic tone WAVs for tests only.
-- **Panels.** `lib/panels.mjs`: Wren, Desk and provisional testid tables, `readPanelState`, `agentStateOf`, `matchHistory`, `voiceActiveInWindow`, `wrongCode`, `createPanelMonitor`.
-- **Admission and call key.** `lib/admission.mjs` mints the HS256 admission per the claims schema and reads the key from an absolute file. `lib/call-token-route.mjs` injects the admission into one call-token request and keeps only the validated call key.
-- **Round manifest.** `lib/round-manifest.mjs` and `round-manifest.mjs` write `{run, site, call_keys}` atomically at round end.
-- **Tests.** `test/ah.test.mjs` (T-A1..A11, A13, A14). T-A12 (Desk testids in `desk_call_panel.js`) fails until S2-2 is merged; it is not skipped.
-- **Limitations.** Not in this change: the Wren/Desk browser driver in `run-call.mjs`, `lib/staff.mjs`, `lib/ah-steps.mjs`, the fake room, the `--fake-room` run, the `stateRecorder` init script, Python record checks (`ah-snapshot`, `ah-check`) and their tests. See the commit message.
+- **Scenarios.** `agent/tests/voice/harness/scenarios/ah01.yaml`..`ah08.yaml` (`ui: wren`, `campaign: acc-ah-protocol`), validated by `lib/ah-scenario.mjs`. Legacy actions are refused for these.
+- **Browser runtime.** `run-call.mjs --fake-room` drives the Wren and Desk pages with Edge (`ACC_CHROME_PATH`). `lib/inject.mjs` adds a panel state recorder (50 ms poll, capped, overflow flagged); `lib/panels.mjs` logs one `call_state` event per recorded transition.
+- **Staff context.** `lib/staff.mjs`: native Desk login, open the one live ticket, join (claim within 20 s of the bell), hold, resume, return to AI and hang up. Staff steps refuse live runs unless the Desk origin and the run guard are set.
+- **Steps and snapshots.** `lib/ah-steps.mjs`: speak (mid-clause pause observed), speak over (barge-in), verify (one wrong code, then the right one; codes are never logged), expect state, masked guest and staff screenshots.
+- **Live guards.** `lib/ah-guards.mjs` refuses a live Wren run unless the origin is https and allow-listed, the run id and round match, the admission key file is absolute, and the chat gate `ACC_AH_WREN_CHAT=allow` is set. Modes that mix offline and live inputs are refused.
+- **Offline fake site.** `lib/fake-site.mjs` with `fake-site/` pages mints a fake room behind a verified admission, replays `call-state.vectors.json` (AH-A for AH-01..08, V16a for the never-connect case), and refuses unexpected actions (`fake_no_unexpected_actions`). `--fake-never-connect` exits 1 with `FAKE_ROOM_NEVER_CONNECTED`. No network, no paid API, no site.
+- **Round manifest.** Eight distinct real call keys are written for a round (`round-manifest.mjs`).
+- **Record checks.** `scripts/acceptance/acc_ah_records.py`, reached as `acc_voice_records.py ah-snapshot` and `ah-check`. One read-only consistent Hub read per snapshot (REPEATABLE READ, WITH CONSISTENT SNAPSHOT, no transcript text, no chat context, no raw user id). The check classifies PASS, FAIL, INCOMPLETE (session expired, exit 5) and NEVER_CONNECTED (exit 6) and writes `records-ah-check.json` and `claim-review.json`. Exit codes 0, 1, 2 as before.
+- **Tests.** `test/fake-room.test.mjs` (T-F1..T-F13, Edge) and `tests/test_acceptance_ah_records.py` (T-P1..T-P10, CI only). `tests/test_harness_node_suite.py` timeout raised to 900 s for the larger suite. Unit wiring test: the reservation and dispatch gates now include the Wren connect gate (3 gates).
+- **Limitations.**
+  - **L-a.** The Python record checks were written and reviewed by reading only; no Python runs on the authoring laptop. Their proof is the CI run of `tests/test_acceptance_ah_records.py`.
+  - **L-b.** T-A12 (Desk testids in `desk_call_panel.js`) fails until S2-2 is merged. It is not skipped.
+  - **L-c.** Two selectors are provisional: the Wren verify-delivered testid (S2-5) and the Desk ticket list row selector on Frappe 16.65. Both are unproven against the Hub.
+  - **L-d.** The fake room proves the browser runtime, the state machine and the record rules against synthetic data only. It does not prove LiveKit media, real audio or a real staff claim.
+  - **L-e.** The chat gate `ACC_AH_WREN_CHAT=allow` and any live Wren or Desk run need owner confirmation (Q-E). No live call was placed.
 
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
