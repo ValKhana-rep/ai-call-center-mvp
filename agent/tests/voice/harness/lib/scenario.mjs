@@ -68,7 +68,8 @@ const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
 export function assertLiveWavs(doc, wavDir, now = new Date()) {
   const manifest = JSON.parse(readFileSync(join(wavDir, "manifest.json"), "utf8").replace(/^﻿/, ""));
   for (const s of doc.steps) {
-    if (s.do !== "speak") continue;
+    // speak_over (ui: wren) plays a WAV too: the same live gate applies (S2-8 section 4.2).
+    if (s.do !== "speak" && s.do !== "speak_over") continue;
     const entry = manifest.wavs.find((w) => w.file === s.wav);
     if (!entry) throw new Error(`live run refused: ${s.wav} is not in the manifest`);
     if (entry.placeholder === true) throw new Error(`live run refused: ${s.wav} is a placeholder; regenerate from the run params`);

@@ -21,5 +21,7 @@ export function operatorExit({ status, leakMessage = null, ledgerFailure = null,
     return LEDGER_NOT_FINALIZED_EXIT;
   }
   if (leakMessage) return LEAK_REFUSAL_EXIT;
+  // A fake-room run that never connected is a failed check of the harness, never a pass (S2-8 section 4.7).
+  if (status === "FAKE_ROOM_NEVER_CONNECTED") return 1;
   return exitCodeForStatus(status);
 }

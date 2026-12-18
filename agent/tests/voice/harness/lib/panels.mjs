@@ -21,6 +21,16 @@ export const DESK = Object.freeze({
   voice: "acc-call-voice", audioSink: "acc-call-audio-sink", ended: "acc-call-ended",
 });
 export const tid = (id) => `[data-testid="${id}"]`;
+
+// One DOM read, no waiting: visible and enabled flags of a selector. Never throws on a missing element.
+export function probe(page, selector) {
+  return page.evaluate((sel) => {
+    const el = document.querySelector(sel);
+    if (!el) return { present: false, visible: false, enabled: false };
+    const visible = !el.hidden && el.getClientRects().length > 0;
+    return { present: true, visible, enabled: !el.disabled };
+  }, selector);
+}
 // Guest label copy (website wren-call.js STATE_COPY). Used only for turn-taking.
 export const WREN_LISTENING_COPY = Object.freeze(["Connected. The AI receptionist is listening.", "The AI receptionist is listening."]);
 export const WREN_SPEAKING_COPY = Object.freeze(["The AI receptionist is speaking."]);
@@ -90,20 +100,23 @@ export function wrongCode(code) {
   return code.slice(0, -1) + String((last + 1) % 10);
 }
 
-// Polls readPanelState every 250 ms and logs one call_state event per change of state, hold, floor, epoch or notice.
+// Polls readPanelState every 250 ms (the current view), and logs one call_state event per recorded change. The changes come
+// from the page's own state recorder (inject.mjs), so a transition that lasts less than one poll is still logged.
 export function createPanelMonitor({ page, kind, role, log }) {
-  let last = null;
+  const testid = kind === "wren" ? "wren-call-panel" : "acc-call-panel";
   let current = null;
+  let consumed = 0;
   let timer = null;
   const tick = async () => {
-    const s = await page.evaluate(readPanelState, kind);
-    current = s;
-    if (!s.present) return;
-    const key = [s.state, s.hold, s.floor, s.epoch, s.notice].join("|");
-    if (key !== last) {
-      last = key;
-      log.event("call_state", { role, state: s.state, hold: s.hold, floor: s.floor, epoch: s.epoch, notice: s.notice });
+    current = await page.evaluate(readPanelState, kind);
+    const all = await page.evaluate(() => window.__accStates || []);
+    if (all.length < consumed) consumed = 0; // a navigation reset the page's history
+    for (let i = consumed; i < all.length; i++) {
+      const e = all[i];
+      if (e.testid !== testid) continue;
+      log.event("call_state", { role, state: e.state, hold: e.hold, floor: e.floor, epoch: e.epoch, notice: e.notice });
     }
+    consumed = all.length;
   };
   timer = setInterval(() => { tick().catch(() => {}); }, 250);
   return {
@@ -112,6 +125,8 @@ export function createPanelMonitor({ page, kind, role, log }) {
       const all = await page.evaluate(() => window.__accStates || []);
       return all.slice(fromIdx);
     },
+    // Logs whatever the page recorded since the last poll (call before stop, so the last transition is kept).
+    flush: () => tick().catch(() => {}),
     stop: () => { if (timer) clearInterval(timer); timer = null; },
   };
 }
