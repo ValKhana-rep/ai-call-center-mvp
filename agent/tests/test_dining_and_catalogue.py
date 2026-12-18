@@ -13,6 +13,7 @@ import pytest
 
 from receptionist.agent import INSTRUCTIONS
 from receptionist.booking import BookingRuntime
+from receptionist.contract import CallOutcome
 from receptionist.frappe_client import FrappeClient
 from receptionist.service_catalogue import (
     MAX_PARTY_SIZE,
@@ -20,6 +21,7 @@ from receptionist.service_catalogue import (
     TREATMENT_CODES,
     TREATMENTS,
 )
+from receptionist.session_runtime import SessionEvidence
 from receptionist.tools import KeyLedger, request_table
 from tests.contract_fake import MAX_PARTY_SIZE as FAKE_MAX_PARTY_SIZE
 from tests.contract_fake import OUTLET_CODES as FAKE_OUTLET_CODES
@@ -59,6 +61,20 @@ async def test_table_request_is_recorded_as_a_booking_ticket(
     ticket = site.tickets[-1]
     assert result["data"]["ticket_id"] == ticket.ticket_id
     assert ticket.category == "booking"
+
+
+def test_a_table_request_is_evidenced_like_a_booking_ticket() -> None:
+    evidence = SessionEvidence()
+    evidence.begin("dining.request_table", "k-table-1")
+    evidence.observe(
+        CallOutcome(
+            method="dining.request_table",
+            status="committed",
+            data={"ticket_id": "HD-00002"},
+            idempotency_key="k-table-1",
+        )
+    )
+    assert evidence.tickets == ["HD-00002"]
 
 
 @pytest.mark.parametrize(
