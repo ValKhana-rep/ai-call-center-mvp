@@ -211,7 +211,7 @@ async function main(args) {
   // Losing the worker log monitor ends the active call (finding 2): the run is aborted and the browser closes now, so no
   // call runs unobserved. Coverage is then not established, so the reservation is never finalized as DONE.
   const endCallMonitorLost = () => {
-    log.event("log_monitor_lost", { reason: "worker container log read failed" });
+    log.event("log_monitor_lost", { reason: "worker log monitor lost" });
     if (!aborted) aborted = "worker-log-monitor-lost";
     // The shared shutdown starts directly; audio capture is started but not awaited (lib/teardown.mjs startTeardownNow).
     startTeardownNow(shutdown, saveRemoteAudio).catch(() => {});
@@ -231,7 +231,8 @@ async function main(args) {
     });
     stopWatch = containerReader;
   } else if (!args.offline) {
-    stopWatch = createLogTail(workerLogFile, lineWatcher);
+    // The file tail is a monitor like the docker reader: a lost continuity latches, and ends the call (endCallMonitorLost).
+    stopWatch = createLogTail(workerLogFile, lineWatcher, { onError: () => endCallMonitorLost() });
   }
   // Log coverage: true unless the worker log could not be read to its end at shutdown (set in finally).
   let logComplete = true;
@@ -440,7 +441,7 @@ async function main(args) {
       }
       callsUsed = await gateBeforeMint({
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId, redactJsonText),
-        monitor: containerReader, // a latched monitor failure stops the call before the reservation
+        monitor: stopWatch, // the active monitor (docker reader or file tail): a latched failure stops the call before the reservation
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
           if (campaignId === AH_CAMPAIGN.id) {
@@ -465,7 +466,7 @@ async function main(args) {
       const room = `${scenario.room_prefix}-${stamp.toLowerCase()}`;
       // The monitor is rechecked before the mint, before the token fill and immediately before the Connect click (lib/gate.mjs).
       await dispatchGuarded({
-        monitor: containerReader,
+        monitor: stopWatch,
         mint: async () => {
           const token = await mintParticipantToken({
             room,
@@ -575,7 +576,7 @@ async function main(args) {
         callLogMsg = `call log wait skipped (stop rule fired: ${stopRule})`;
       } else {
         // The post-hangup wait is part of the reserved interval: it is bounded by the call deadline, never beyond it.
-        callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: Math.max(0, Math.min(CALL_LOG_WAIT_MS, deadline - Date.now())), shouldStop: () => Boolean(stopRule) || Boolean(containerReader && containerReader.failure()) });
+        callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: Math.max(0, Math.min(CALL_LOG_WAIT_MS, deadline - Date.now())), shouldStop: () => Boolean(stopRule) || Boolean(stopWatch && stopWatch.failure()) });
         callLogMsg = callLogWritten ? "call log written; safe to stop the worker" : "call log NOT seen; do not stop the worker yet";
       }
       verdict.checks.push({ name: "worker_call_log_written", ok: callLogWritten, detail: callLogMsg });

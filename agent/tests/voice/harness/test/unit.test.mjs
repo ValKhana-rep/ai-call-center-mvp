@@ -1908,7 +1908,7 @@ test("run-call wiring: onStop and finally save remote audio before browser close
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.match(src, /const saveRemoteAudio = createRemoteAudioSaver\(/);
   assert.match(src, /saveRemoteAudio\(\)\.finally\(\(\) => \{\s*shutdown\.run\(\)\.catch\(\(\) => \{\}\);\s*\}\);/);
-  assert.match(src, /waitForCallLog\(stopWatch, callLogWatcher, \{ timeoutMs: Math\.max\(0, Math\.min\(CALL_LOG_WAIT_MS, deadline - Date\.now\(\)\)\), shouldStop: \(\) => Boolean\(stopRule\) \|\| Boolean\(containerReader && containerReader\.failure\(\)\) \}\)/);
+  assert.match(src, /waitForCallLog\(stopWatch, callLogWatcher, \{ timeoutMs: Math\.max\(0, Math\.min\(CALL_LOG_WAIT_MS, deadline - Date\.now\(\)\)\), shouldStop: \(\) => Boolean\(stopRule\) \|\| Boolean\(stopWatch && stopWatch\.failure\(\)\) \}\)/);
   const finallyIdx = src.indexOf("} finally {");
   const saveInFinally = src.indexOf("await saveRemoteAudio();", finallyIdx);
   const closeInFinally = src.indexOf("shutdown.run()", finallyIdx);
@@ -2105,10 +2105,10 @@ test("redactor keeps JSON valid for spaced, quoted and parenthesised paths in va
 
 test("run-call wiring: a monitor failure is checked before the reservation and in the dispatch sequence, and stops the call-log wait", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
-  assert.match(src, /gateBeforeMint\(\{\s*snapshot: \(\) => checkPrerunSnapshot\([^)]*\),\s*monitor: containerReader,/);
-  assert.match(src, /await dispatchGuarded\(\{\s*monitor: containerReader,/);
+  assert.match(src, /gateBeforeMint\(\{\s*snapshot: \(\) => checkPrerunSnapshot\([^)]*\),\s*monitor: stopWatch,/);
+  assert.match(src, /await dispatchGuarded\(\{\s*monitor: stopWatch,/);
   assert.match(src, /click: \(\) => page\.click\("#connect"\)/);
-  assert.match(src, /shouldStop: \(\) => Boolean\(stopRule\) \|\| Boolean\(containerReader && containerReader\.failure\(\)\)/);
+  assert.match(src, /shouldStop: \(\) => Boolean\(stopRule\) \|\| Boolean\(stopWatch && stopWatch\.failure\(\)\)/);
   assert.match(src, /const shutdown = createBrowserShutdown\(\(\) => browserServer/);
 });
 
@@ -2122,4 +2122,26 @@ test("an unquoted path with a comma is masked to the end of the line, comma incl
   const r = makeRedactor([], { hidePaths: ["C:\\run\\dir"] });
   assert.equal(r.redact("file C:\\run\\dir\\a, b.txt ok"), "file [PATH]");
   assert.equal(makeRedactor([]).redact("file C:\\run\\dir\\a, b.txt ok"), "file [PATH]", "same without registration");
+});
+
+// Round 6, item 2: complete POSIX spans are matched first, like Windows spans, and the registered prefixes come after.
+test("registered POSIX prefix does not leak the suffix: the quoted span is masked to the closing quote", () => {
+  const r = makeRedactor([], { hidePaths: ["/tmp/run"] });
+  assert.equal(r.redact('open "/tmp/run/Private Report.json" failed'), 'open "[PATH]" failed');
+});
+
+test("a registered POSIX path with spaces and punctuation is masked whole, unquoted", () => {
+  const r = makeRedactor([], { hidePaths: ["/tmp/run dir"] });
+  assert.equal(r.redact("see /tmp/run dir/a (b), c.txt now"), "see [PATH]");
+});
+
+test("an unquoted POSIX path with a comma is masked to the end of the line, comma included", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact("file /tmp/run/a, b.txt ok"), "file [PATH]");
+});
+
+test("URLs are not masked as POSIX paths", () => {
+  const r = makeRedactor([]);
+  assert.equal(r.redact("fetch https://example.test/x now"), "fetch https://example.test/x now");
+  assert.equal(r.redact('open "https://example.test/x/y" ok'), 'open "https://example.test/x/y" ok');
 });

@@ -2,7 +2,7 @@
 // the archived acc-voice-phase1 ledger, per-scenario call caps, and the call-relative T+ clock. No network, no browser.
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,10 +11,10 @@ import {
   reserveCallRecord, readCounter, haltPathFor, FAILED_STOP, DONE, IN_PROGRESS, HALTED, CampaignHalted,
 } from "../lib/counter.mjs";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "../lib/campaigns.mjs";
-import { armHardClose, hardCloseBrowser, createBrowserShutdown, SHUTDOWN_GRACE } from "../lib/teardown.mjs";
+import { armHardClose, hardCloseBrowser, createBrowserShutdown, startTeardownNow, SHUTDOWN_GRACE } from "../lib/teardown.mjs";
 import { gateBeforeMint, dispatchGuarded } from "../lib/gate.mjs";
 import { EventEmitter } from "node:events";
-import { STOP_RULE_NAMES } from "../lib/stoprules.mjs";
+import { STOP_RULE_NAMES, createLogTail } from "../lib/stoprules.mjs";
 import { loadScenario, maxCallSecondsRange } from "../lib/scenario.mjs";
 import { formatT, createCallClock, T_FORMAT } from "../lib/callclock.mjs";
 
@@ -822,4 +822,34 @@ test("unproven shutdown before scenario work (held for review, no stop rule) rec
   assert.equal(e.minutes, e.worst_case_minutes, "the worst case is charged");
   assert.equal(s.campaign_halt.kind, "HALTED", "campaign_halt is written in the same update");
   assert.equal(s.campaign_halt.reservation_id, r.reservationId);
+});
+
+// Round 6, item 1: file-backed monitor mode. Sol's scenario: the watched file is replaced during the URL-fill await. The tail
+// detects the replacement, so the token fill and the Connect click must not run, and the teardown starts at once.
+test("file monitor: replacing the watched file during the URL-fill await stops the token fill and Connect, and tears down at once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acc-tail-"));
+  const logPath = join(dir, "worker.log");
+  writeFileSync(logPath, "line one already in the log\n");
+  const watcher = { feed: () => null, flush: () => null, stopped: null };
+  let teardowns = 0;
+  const shutdown = { run: () => { teardowns++; return Promise.resolve({ closed: true, killed: false }); } };
+  const tail = createLogTail(logPath, watcher, {
+    intervalMs: 1e9,
+    onError: () => startTeardownNow(shutdown, () => new Promise(() => {})), // as run-call.mjs endCallMonitorLost does
+  });
+  const calls = [];
+  await assert.rejects(dispatchGuarded({
+    monitor: tail,
+    mint: async () => { calls.push("mint"); return "test-token"; },
+    fillUrl: async () => {
+      calls.push("fillUrl");
+      unlinkSync(logPath); // Sol's scenario: the watched file is replaced
+      writeFileSync(logPath, "y".repeat(100) + "\n");
+      tail.poll(); // the tail's next read detects the replacement
+    },
+    fillToken: async () => { calls.push("fillToken"); },
+    click: async () => { calls.push("click"); },
+  }), /monitor lost/);
+  assert.deepEqual(calls, ["mint", "fillUrl"], "no token fill and no Connect click after the replacement");
+  assert.equal(teardowns, 1, "the teardown starts at once");
 });

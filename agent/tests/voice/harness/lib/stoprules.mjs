@@ -332,7 +332,9 @@ function hashRange(fd, start, end, hash) {
   return hash;
 }
 
-export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 65536 } = {}) {
+// The tail is a monitor with the same interface as the docker reader (lib/container-log.mjs): failure() returns the sticky
+// latched Error once continuity is lost or a read fails, and onError is called once at that moment.
+export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 65536, onError = () => {} } = {}) {
   assertReadableLogFile(path); // fail closed first: a missing or non-regular log refuses the run
 
   let identity = null;
@@ -340,6 +342,8 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
   let anchor = 0; // first byte covered by `digest`
   let digest = createHash("sha256"); // covers [anchor, offset): the continuity proof
   let continuous = true; // sticky: once lost, coverage is not established for the rest of the run
+  let latched = null; // the sticky monitor failure (an Error). The first failure is kept and reported once.
+  const latch = (reason) => { if (!latched) { latched = new Error(reason); onError(latched); } };
   let skipPartial = false;
   let decoder = new StringDecoder("utf8");
 
@@ -380,9 +384,11 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
       const id = identityOf(st);
       if (id !== identity || st.size < offset) {
         continuous = false; // replaced, or truncated below what was read: the old unread bytes are gone
+        latch("worker log file was replaced or truncated");
         restart(id);
       } else if (offset > anchor && hashRange(fd, anchor, offset, createHash("sha256")).digest("hex") !== digest.copy().digest("hex")) {
         continuous = false; // same file, but bytes already consumed were rewritten (truncated and regrown)
+        latch("worker log file was rewritten");
         restart(id);
       }
       while (offset < st.size) {
@@ -404,16 +410,19 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
   };
 
   let readFailures = 0;
+  // A failed read is a lost monitor, like a failed docker poll: it is latched at once, and the gates refuse to go on.
   const poll = () => {
-    try { readTo(); } catch { readFailures++; } // transient (briefly locked, rotating): the next tick retries
+    try { readTo(); } catch { readFailures++; latch("worker log read failed"); }
   };
   const timer = setInterval(poll, intervalMs);
   timer.unref?.();
 
   return {
     poll() {
-      try { readTo(); return true; } catch { readFailures++; return false; }
+      try { readTo(); return true; } catch { readFailures++; latch("worker log read failed"); return false; }
     },
+    // The sticky monitor failure, or null while the monitor is healthy.
+    failure: () => latched,
     // Shutdown: stop polling, read every byte up to EOF, then decide the unfinished last line.
     // Returns { complete, stopped, readFailures }. complete is false when the file could not be read to its
     // end (removed, unreadable, or never reached) or its continuity was lost (replaced, truncated, rewritten):

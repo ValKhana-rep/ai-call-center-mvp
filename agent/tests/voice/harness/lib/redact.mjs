@@ -13,7 +13,12 @@ const WHOLE_WIN = /^[A-Za-z]:[\\/][^\r\n]*$/;
 const ABS_WIN_DQ = /(?<=")[A-Za-z]:[\\/][^"\r\n]*(?=")/g;
 const ABS_WIN_SQ = /(?<=')[A-Za-z]:[\\/][^'\r\n]*(?=')/g;
 const ABS_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/][^\r\n]*/g;
-const ABS_POSIX = /(?<![\w.])\/(?:home|Users|root|tmp|var|mnt|opt|srv|etc)\/[^\s"'`,;()<>]+/g;
+// POSIX spans mirror the Windows rules. Only absolute paths under the common roots that follow a quote, whitespace or the
+// start of the line are paths (so URLs such as https://... never match). Quoted: to the closing quote. Unquoted: to end of line.
+const POSIX_ROOTS = "(?:home|Users|root|tmp|var|mnt|opt|srv|etc)";
+const ABS_POSIX_DQ = new RegExp(`(?<=")\\/${POSIX_ROOTS}\\/[^"\\r\\n]*(?=")`, "g");
+const ABS_POSIX_SQ = new RegExp(`(?<=')\\/${POSIX_ROOTS}\\/[^'\\r\\n]*(?=')`, "g");
+const ABS_POSIX_FREE = new RegExp(`(?<![^\\s"'])\\/${POSIX_ROOTS}\\/[^\\r\\n]*`, "g");
 
 export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
   const secrets = [...new Set(secretValues.filter((s) => typeof s === "string" && s.length >= 6))]
@@ -37,8 +42,10 @@ export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
     out = out.replace(ABS_WIN_DQ, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(ABS_WIN_SQ, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(ABS_WIN, () => { replacements += 1; return "[PATH]"; });
+    out = out.replace(ABS_POSIX_DQ, () => { replacements += 1; return "[PATH]"; });
+    out = out.replace(ABS_POSIX_SQ, () => { replacements += 1; return "[PATH]"; });
+    out = out.replace(ABS_POSIX_FREE, () => { replacements += 1; return "[PATH]"; });
     for (const p of paths) out = replaceAll(out, p, "[PATH]");
-    out = out.replace(ABS_POSIX, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(JWT, () => { replacements += 1; return "[JWT-REDACTED]"; });
     out = out.replace(EMAIL, () => { replacements += 1; return "[EMAIL]"; });
     return out;
