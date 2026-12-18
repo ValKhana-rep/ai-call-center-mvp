@@ -316,8 +316,14 @@ def run_load(
                 result = be.approve(name, approver, REASON_LOAD)
                 report["approved"].append({"name": name, "approver": approver, **result})
                 # the hash the loader approved: rollback identifies the loader's approval by it
+                # the loader's own approval event: rollback matches the latest event against it
                 approved_now.append(
-                    {"name": name, "approver": approver, "approved_hash": result["approved_hash"]}
+                    {
+                        "name": name,
+                        "approver": approver,
+                        "approved_hash": result["approved_hash"],
+                        "approval_event_id": result["audit_row"],
+                    }
                 )
         commit("approvals", approved=approved_now)
 
@@ -641,7 +647,7 @@ class FrappeBackend:
             "approved_hash": new_hash,
         }
 
-    def approval_events(self, name: str) -> list[dict[str, str]]:
+    def approval_events(self, name: str) -> list[dict[str, Any]]:
         """The KB approval audit rows of one article, oldest first, as rollback reads them."""
         ka = self.ka
         rows = self.frappe.get_all(
@@ -660,7 +666,9 @@ class FrappeBackend:
             ka.ACTION_REVOKED: "revoked",
             ka.ACTION_INVALIDATED: "invalidated",
         }
-        return [{"kind": kinds[r.action], "reason": r.reason or ""} for r in rows]
+        return [
+            {"id": r.name, "kind": kinds[r.action], "reason": r.reason or ""} for r in rows
+        ]
 
     def _audit_name(self, name: str, action: str) -> Any:
         return self.frappe.db.get_value(
@@ -794,7 +802,7 @@ class MemoryBackend:
             r["approved_hash"] = r["approved_by"] = r["approved_on"] = None
             # the same reasons kb_approval.apply gives: an edit first, then a status change
             reason = "content_changed" if content_changed else "status_not_published"
-            self.audit.append({"name": name, "action": "invalidated", "reason": reason})
+            self._append_audit({"name": name, "action": "invalidated", "reason": reason})
 
     def set_status(self, name: str, status: str) -> None:
         self.update_article(name, {"status": status})
@@ -805,17 +813,25 @@ class MemoryBackend:
         if r["status"] != PUBLISHED:
             raise LoaderError(f"{name}: only a Published article can be approved")
         self._set_hash(name, approver)
-        self.audit.append({"name": name, "action": "approved", "reason": reason, "by": approver})
+        event = self._append_audit(
+            {"name": name, "action": "approved", "reason": reason, "by": approver}
+        )
         return {
             "mode": "administrator",
-            "audit_row": f"LOG-{len(self.audit)}",
+            "audit_row": event,
             "approved_hash": r["approved_hash"],
         }
 
-    def approval_events(self, name: str) -> list[dict[str, str]]:
+    def _append_audit(self, entry: dict[str, Any]) -> str:
+        """Append one audit row with its event id; rollback matches the loader's approval by it."""
+        entry["id"] = f"LOG-{len(self.audit) + 1}"
+        self.audit.append(entry)
+        return str(entry["id"])
+
+    def approval_events(self, name: str) -> list[dict[str, Any]]:
         """The approval audit rows of one article, oldest first (same kinds as FrappeBackend)."""
         return [
-            {"kind": a["action"], "reason": a.get("reason", "")}
+            {"id": a.get("id"), "kind": a["action"], "reason": a.get("reason", "")}
             for a in self.audit
             if a["name"] == name
         ]

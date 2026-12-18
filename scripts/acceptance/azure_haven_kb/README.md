@@ -95,7 +95,9 @@ partial or failed: only the phases in its `journal` are undone, in reverse order
 - `categories`: the categories stay (listed under `categories_left_in_place`).
 - `approvals`: the load's approvals have no revoke path here. For each Published article the CURRENT
   approval record decides, not the status. It is `approval_left_in_place` only when it is still the loader's
-  own approval (same approver and hash, still valid). Otherwise the latest approval audit row says why:
+  own approval (same approver and hash, still valid, and the latest approval event is the one the load
+  journaled). A journal entry without the hash or event id goes to `approval_other`. Otherwise the latest
+  approval audit row says why:
   `approval_invalidated_by_edit` (a content edit cleared it), `approval_revoked_by_staff`, or
   `approval_replaced_by_staff` (a staff approval stands now). Anything else is `approval_other`.
 

@@ -15,8 +15,10 @@ undone, in reverse order. As Administrator (the principal, named in the rollback
   5. ``categories``: the categories stay (listed under ``categories_left_in_place``),
   6. ``approvals``: the approvals the load gave have no revoke path here. For each article still
      Published afterwards, the CURRENT approval record decides (not the status): it is the loader's
-     approval only when it is still valid and carries the approver and hash the load recorded, and
-     then the article is listed under ``approval_left_in_place``. Otherwise the latest approval
+     approval only when it is still valid, carries the approver and hash the load recorded, and the
+     latest approval event is the one the load journaled; then the article is listed under
+     ``approval_left_in_place``. A journal entry without the hash or event id goes to
+     ``approval_other``. Otherwise the latest approval
      audit row says why: ``approval_invalidated_by_edit`` (a content edit cleared it),
      ``approval_revoked_by_staff``, or ``approval_replaced_by_staff`` (a staff approval now stands
      in its place). Anything else is listed under ``approval_other``.
@@ -26,9 +28,9 @@ Rules:
 - Nothing is deleted. Articles and categories stay; the backend interface has no delete call.
 - An article whose status is no longer the one the load set (changed since) is left alone and
   listed under ``skipped_changed``.
-- The no-write rule for title or content changes applies to the prior-approval check in the
-  unpublish phase (step 2) only: an article whose current title or content no longer matches the
-  approved hash recorded before the load is not written at all.
+- The no-write rule applies when rollback evaluates a prior Administrator approval (step 2) only:
+  an article whose current title or content no longer matches the approved hash recorded before
+  the load is not written at all.
 - Title, content and category changes made by the load are NOT reverted; they are a warning.
 - An approval that staff revoked after the load is not re-approved.
 - Dry run is the default. ``--apply`` writes. A second apply changes nothing.
@@ -126,20 +128,25 @@ def _approval_outcome(
     valid). ``replaced``: a different approval stands now. Without a current approval, the latest
     audit row decides: ``revoked`` (staff revoked it), ``invalidated_by_edit`` (a content edit
     cleared it), or ``other``. A dry run plans the status; approvals are read as they are."""
+    if approved.get("approved_hash") is None or approved.get("approval_event_id") is None:
+        # a journal entry without the hash or the event id cannot attribute the approval
+        return "other"
     row = {**rows[name], "status": status_after[name]} if dry_run else be.get_article(name)
+    events = be.approval_events(name)
+    last = events[-1] if events else {}
     if row.get("approved_hash"):
+        # the loader's approval only if it is the latest approval event (a revoke and a
+        # reapproval make a newer event, even with the same approver and hash) and still valid
         is_loader = (
-            approved.get("approved_hash") is not None
-            and row.get("approved_hash") == approved["approved_hash"]
-            and row.get("approved_by") == approved.get("approver")
+            row.get("approved_hash") == approved["approved_hash"]
+            and row.get("approved_by") == approved["approver"]
+            and last.get("id") == approved["approval_event_id"]
         )
         if is_loader and be.approval_current(row):
             return "left"
         if not is_loader:
             return "replaced"
         return "other"
-    events = be.approval_events(name)
-    last = events[-1] if events else {}
     if last.get("kind") == "revoked":
         return "revoked"
     if last.get("kind") == "invalidated" and last.get("reason") == "content_changed":

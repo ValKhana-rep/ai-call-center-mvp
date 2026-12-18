@@ -451,6 +451,40 @@ def test_an_unwritable_journal_at_the_start_gives_no_writes(
         load_kb.run(apply=True, offline=True, report_dir=str(blocker))
 
 
+def test_the_same_approver_revoking_and_reapproving_is_not_left_in_place(
+    data: dict[str, Any],
+) -> None:
+    backend, report = _pre_published_article_loaded(data)
+    row = backend.articles["AH-KB-001"]
+    # the same approver (Administrator) revokes, then approves again; the text is not edited
+    row["approved_hash"] = row["approved_by"] = row["approved_on"] = None
+    backend.audit.append({"id": "LOG-revoke", "name": "AH-KB-001", "action": "revoked"})
+    backend.approve("AH-KB-001", "Administrator", "reapproved_by_administrator")
+    row = backend.articles["AH-KB-001"]
+    assert row["approved_by"] == "Administrator"
+    assert backend.approval_current(row)
+    result = rollback_kb.run_rollback(backend, report, dry_run=False)
+    assert not result.get("failed"), result["errors"]
+    assert result["approval_left_in_place"] == []
+    assert result["approval_replaced_by_staff"] == ["AH-KB-001"]
+
+
+def test_an_old_format_approval_entry_is_reported_as_approval_other(
+    data: dict[str, Any],
+) -> None:
+    backend, report = _pre_published_article_loaded(data)
+    # a journal entry written before approved_hash and the approval event id were journaled
+    for entry in report["journal"]:
+        if entry["phase"] == "approvals":
+            for approved in entry["approved"]:
+                approved.pop("approved_hash", None)
+                approved.pop("approval_event_id", None)
+    result = rollback_kb.run_rollback(backend, report, dry_run=False)
+    assert not result.get("failed"), result["errors"]
+    assert result["approval_other"] == ["AH-KB-001"]
+    assert result["approval_left_in_place"] == []
+
+
 def test_a_persistent_journal_failure_keeps_the_load_error_through_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
