@@ -243,7 +243,8 @@ def _no_fallback(wf: dict[str, Any]) -> None:
 
 
 def _fallback_delivers(wf: dict[str, Any]) -> None:
-    relink(wf, "Route event type", 12, "Outcome delivered")
+    fallback = len(named(wf, "Route event type")["parameters"]["rules"]["values"])
+    relink(wf, "Route event type", fallback, "Outcome delivered")
 
 
 def _bypass_consent(wf: dict[str, Any]) -> None:

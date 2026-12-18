@@ -93,6 +93,34 @@ EVENT_FIELDS: dict[str, dict[str, Enum | Whole]] = {
 }
 RECORDED_EVENTS: tuple[str, ...] = tuple(EVENT_FIELDS)
 
+# events.md §2 "Worker log only": structured worker log lines (harness events.jsonl), never Frappe rows.
+# ``calls.record_call_event`` refuses every one of them as an unknown event (400 ``unknown_event``).
+WORKER_LOG_ONLY_EVENTS: tuple[str, ...] = (
+	"admission.started",
+	"admission.released",
+	"admission.refused",
+	"admission.token_issued",
+	"admission.rejoin_token_issued",
+	"floor.granted",
+	"floor.revoked_verified",
+	"staff.reconnecting",
+	"staff.reconnected",
+	"guest.reconnecting",
+	"guest.reconnected",
+	"renotify.skipped",
+	"recovery.retry",
+	"recovery.refused_unverified",
+	"capability.refused",
+	"dispatch.duplicate_rejected",
+	"dispatch.binding_mismatch",
+	"context.binding_mismatch",
+	"late_event.ignored",
+	"event.ignored",
+	"finalization.completed",
+	"finalization.abandoned",
+	"usage.aggregate",
+)
+
 
 def _check_value(event: str, name: str, rule: Enum | Whole, value: Any) -> None:
 	if isinstance(rule, Enum):

@@ -19,7 +19,7 @@ from unittest.mock import patch
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
-from ai_call_center import boundary, delivery, lifecycle, mis, sessions
+from ai_call_center import boundary, delivery, flow_transport, lifecycle, mis, sessions
 from ai_call_center.api import calls
 from ai_call_center.patches.v0_1 import refuse_interaction_completed_rows
 from ai_call_center.tests.support import Principal, Residue, Response, http, reset_ai_request_state
@@ -246,6 +246,38 @@ class LifecycleWriteTests(FrappeTestCase):
 		with self.assertRaises(boundary.InvalidRequest):
 			self._record(1, "staff.invited", {"attempt": 1}, _now() + datetime.timedelta(hours=1))
 		self.assertEqual(self._rows(), [])
+
+	def test_worker_log_only_names_are_refused_and_never_recorded(self) -> None:
+		"""events.md §2: the 23 worker-log-only names are disjoint from the Frappe-recorded names and each is refused."""
+		self.assertEqual(len(lifecycle.WORKER_LOG_ONLY_EVENTS), 23)
+		self.assertIn("finalization.completed", lifecycle.WORKER_LOG_ONLY_EVENTS)
+		self.assertEqual(set(lifecycle.WORKER_LOG_ONLY_EVENTS) & set(lifecycle.RECORDED_EVENTS), set())
+		for event in lifecycle.WORKER_LOG_ONLY_EVENTS:
+			with self.assertRaises(boundary.InvalidRequest):
+				self._record(1, event, {})
+		self.assertEqual(self._rows(), [])
+
+	def test_kpi_report_with_lifecycle_rows_passes_flow_egress(self) -> None:
+		"""S1-10 (events.md §5): the AI Operations KPIs run with lifecycle rows passes the Flow report egress check."""
+		from ai_call_center.ai_call_center.report.ai_operations_kpis import ai_operations_kpis
+
+		self._play()
+		window = {
+			"from_date": str(mis.jamaica_today() - datetime.timedelta(days=1)),
+			"to_date": str(mis.jamaica_today() + datetime.timedelta(days=2)),
+			"grouping": "total",
+		}
+		columns, rows, _message, _chart, summary = ai_operations_kpis.execute(window)
+		content = {"columns": columns, "rows": rows, "row_count": len(rows)}
+		self.assertFalse(
+			flow_transport.report_content_refusal(
+				content, flow_transport.OPERATIONS_KPIS, via_call_api=False
+			)
+		)
+		total = {row["metric_key"]: row["metric"] for row in rows if row["period"] == "Total"}
+		labels = {item["label"] for item in summary}
+		for key in ("escalated_joined", "escalated_unanswered", "callbacks_pending"):
+			self.assertIn(total[key], labels)
 
 	# P2 -----------------------------------------------------------------------------------------
 
@@ -602,6 +634,28 @@ class LifecycleHttpTests(FrappeTestCase):
 		again = self._post(self.runtime, self.session, self._body(seq=1), "lc-replay-2")
 		self.assertEqual(again.status, 200, again.body)
 		self.assertEqual(again.message["data"]["recorded"], False, again.message)
+		self.assertEqual([r["reason"] for r in self._lifecycle_rows()], ["call.connected"])
+
+	def test_worker_only_event_over_http_is_refused_and_writes_no_row(self) -> None:
+		body = {**self._body(), "event": "finalization.completed"}
+		response = self._post(self.runtime, self.session, body, "lc-worker-only")
+		self.assertEqual(response.status, 400, response.body)
+		self.assertEqual(self._lifecycle_rows(), [])
+
+	def test_record_after_end_session_is_refused_and_writes_no_row(self) -> None:
+		"""The worker flushes every queued event before end_session; a later write is refused (terminal)."""
+		first = self._post(self.runtime, self.session, self._body(seq=1), "lc-end-1")
+		self.assertEqual(first.status, 200, first.body)
+		frappe.set_user(self.runtime.user)
+		try:
+			doc = frappe.get_doc(sessions.SESSION_DOCTYPE, self.session_name)
+			sessions.end_session(doc, outcome="abandoned")
+			frappe.db.commit()
+		finally:
+			frappe.set_user("Administrator")
+		late = self._post(self.runtime, self.session, self._body(seq=2), "lc-end-2")
+		self.assertEqual(late.status, 401, late.body)
+		self.assertEqual(late.message["code"], "session_expired", late.message)
 		self.assertEqual([r["reason"] for r in self._lifecycle_rows()], ["call.connected"])
 
 	def test_session_expiry_refusal_is_terminal_and_writes_no_row(self) -> None:

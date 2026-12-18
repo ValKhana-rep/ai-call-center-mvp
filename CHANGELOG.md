@@ -28,7 +28,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 - Proof that the worker's keep-alive replay of `call.requested` (same `seq`, `calls.record_call_event` over HTTP) writes no row and returns `recorded: false` (events.md §3).
 - Proof that a lifecycle write refused because the AI Session expired is `401 session_expired` and writes no row (terminal, not retried; events.md §3).
-- Frappe test count of `ai_call_center.tests.test_s1_10_lifecycle` 28 → 30 (`ci/frappe_shards.json`, `ci/frappe_min_tests.txt` 1754 → 1756).
+- Frappe test count of `ai_call_center.tests.test_s1_10_lifecycle` 30 → 34 (`ci/frappe_shards.json`, `ci/frappe_min_tests.txt` 1756 → 1760).
+- `lifecycle.WORKER_LOG_ONLY_EVENTS`: the 23 worker-log-only names of events.md §2 (including `finalization.completed`), proven disjoint from the recorded names and refused over HTTP with 400 (no row).
+- Proof that `calls.record_call_event` after `end_session` is refused with `401 session_expired` and writes no row.
+- AI Operations KPIs report: `escalated_joined`, `escalated_unanswered` and `callbacks_pending` are summary keys; `FLOW_REPORT_COLUMNS` is unchanged (long format), and a test shows a run with lifecycle rows passes the Flow egress check (events.md §5).
+- Worker client `receptionist/call_events.py` (`CallEventRecorder`): one `seq` per event per call, ordered flush, same-`seq` retries for up to 10 minutes on uncertain outcomes, no retry after a session-expiry refusal, losses logged by event name only. Not yet wired into `SessionRuntime` or published in `contract.py` (`calls.record_call_event` is not a published method yet).
+- `tests/test_n8n_contract.py`: the fallback-delivers mutation derives the fallback output index from the rules instead of hard-coding 12 (the `interaction.completed` rule was removed).
 
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
