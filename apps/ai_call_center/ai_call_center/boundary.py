@@ -398,6 +398,7 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.handoff.list_pending",  # HANDOFF-01 (trusted runtime)
 		"ai_call_center.api.handoff.validate",  # HANDOFF-01 (trusted runtime)
 		"ai_call_center.api.handoff.complete",  # HANDOFF-01 (trusted runtime, keyed)
+		"ai_call_center.api.hold.issue_capability",  # W8c
 	}
 )
 

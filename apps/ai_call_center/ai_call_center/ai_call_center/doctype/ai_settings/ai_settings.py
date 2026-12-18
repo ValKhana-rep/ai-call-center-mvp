@@ -3,6 +3,7 @@ from frappe import _
 from frappe.utils import cint
 
 from ai_call_center.boundary import ProtectedDocument, guard_protected_write
+from ai_call_center.hold_capability_contract import D04_FIELDS
 
 PEPPER_FIELD = "pepper_secret"
 # Configured values: empty in the installer's defaults-only row (Int fields are checked against
@@ -46,6 +47,40 @@ class AISettings(ProtectedDocument):
 				"__Auth", {"doctype": self.doctype, "name": self.doctype, "fieldname": PEPPER_FIELD}
 			)
 		)
+
+	def validate(self) -> None:
+		"""D-04 call hold and recovery bounds (W8c). Runs after ``before_validate``, so the write guard
+		has already refused any unauthorised write. A stored 0 means unset: that field is not range-checked
+		and resolves to its default for the cross-field rules."""
+		values: dict[str, int] = {}
+		for fieldname, default, low, high in D04_FIELDS:
+			stored = cint(self.get(fieldname))
+			if stored and not low <= stored <= high:
+				frappe.throw(
+					_("{0} must be between {1} and {2}.").format(_(fieldname), low, high),
+					frappe.ValidationError,
+				)
+			values[fieldname] = stored or default
+		invite = values["call_invite_timeout_seconds"]
+		initial = values["call_initial_hold_max_seconds"]
+		soft = values["call_staff_hold_soft_seconds"]
+		hard = values["call_staff_hold_hard_seconds"]
+		max_call = values["call_max_minutes"] * 60
+		if initial <= invite:
+			frappe.throw(
+				_("Call initial hold max must be longer than the call invite timeout."),
+				frappe.ValidationError,
+			)
+		if soft >= hard:
+			frappe.throw(
+				_("Call staff hold soft limit must be shorter than the hard limit."),
+				frappe.ValidationError,
+			)
+		if hard >= max_call:
+			frappe.throw(
+				_("Call staff hold hard limit must be shorter than the maximum call length."),
+				frappe.ValidationError,
+			)
 
 	def on_trash(self) -> None:
 		guard_protected_write(self, "delete")

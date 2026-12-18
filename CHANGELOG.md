@@ -24,6 +24,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(receptionist): hold capability and D-04 call timers (W8c, S1-6)
+
+- **Added.** `AI Settings` gains the D-04 "Call hold and recovery" fields (bounded, 0 means unset, default off through `call_hold_recovery_enabled`), validated on save. `api.hold.issue_capability` (staff user, POST, through the AI boundary) issues a one-use signed HS256 hold, resume or return-to-AI capability bound to the ticket, the consumed grant, the room, the admitted identity and the epoch. The worker-side verifier (`receptionist.hold_capability`) is pure and is wired by S1-4.
+- **Fail closed.** A missing or short (under 32 bytes) signing key refuses issuance without echoing the key or its path.
+
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
 - **Finding (S-2, PR #81 review triage).** When the T17 egress shape check replaced a completed Flow tool result with `flow_result_shape`, the request had no error set, so `boundary.after_request` wrote the X-08 success row for a result the model never received.
