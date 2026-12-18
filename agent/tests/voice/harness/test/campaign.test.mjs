@@ -11,6 +11,7 @@ import {
   reserveCallRecord, readCounter, haltPathFor, FAILED_STOP, DONE, IN_PROGRESS, HALTED, CampaignHalted,
   recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost,
   writeHaltMarker, admitAhProjection, UnreconciledEntry, durableHaltReason, sharedCostBound, recordAhProviderStopRetrying,
+  haltClearSteps, assignLegacyHaltIds, ahLedgerHooks,
 } from "../lib/counter.mjs";
 import { parseCallUsageLine, measuredCallUsd, createCallUsageWatcher, partialCallUsd, summarizeUsageEvidence } from "../lib/usage.mjs";
 import { AH_CAMPAIGN, AH_SPEND, LEGACY_CAMPAIGN_ID, roundUsd, reservedCallUsd, turnUsd, cutReserveUsd, breachAllowanceUsd } from "../lib/campaigns.mjs";
@@ -2204,4 +2205,55 @@ test("Opus r2 halts 5: promotion keeps the queued halt's id, so --halt-id from t
   assert.throws(() => clearAhCampaignHalt(path, "owner reviewed stop number two", { haltId: first }), /not/);
   assert.equal(clearAhCampaignHalt(path, "owner reviewed stop number two", { haltId: pending.id }).cleared, true);
   assert.equal(durableHaltReason(path), null);
+});
+
+test("Opus r3 halts 1: the provider-stop steps name --resolve-halt-marker before the clear; the clear is refused until the marker is resolved", () => {
+  const path = ahLedger({ canary: { passed: true } });
+  writeHaltMarker(path, { reason: "provider-stop", rule: "quota" });
+  const { haltId } = recordAhProviderStop(path, { rule: "quota" });
+  const steps = haltClearSteps(haltId);
+  assert.ok(steps.indexOf("--resolve-halt-marker") < steps.indexOf("--clear-campaign-halt"), steps);
+  assert.match(steps, new RegExp(`--clear-campaign-halt "<note>" --halt-id ${haltId}$`));
+  assert.throws(() => clearAhCampaignHalt(path, "owner reviewed this stop", { haltId }), /resolve it with --resolve-halt-marker first/);
+  resolveHaltMarker(path, "owner reviewed the marker stop");
+  assert.equal(clearAhCampaignHalt(path, "owner reviewed this stop", { haltId }).cleared, true, "the printed order works");
+});
+
+test("Opus r3 halts 3: a legacy campaign_halt without an id gets a stable id persisted on first read; --halt-id with that id clears it", () => {
+  const legacyHalt = { kind: "provider-stop", reason: "legacy stop", rule: "quota", at: "2026-12-01T00:00:00.000Z" };
+  const path = ahLedger({ canary: { passed: true }, campaign_halt: legacyHalt });
+  assert.equal(assignLegacyHaltIds(path), true);
+  const id = readCounter(path).campaign_halt.id;
+  assert.equal(typeof id, "string");
+  assert.equal(summarizeAhLedger(path).campaign_halt_brief.id, id, "the summary (show-halts) prints the persisted id");
+  assert.equal(assignLegacyHaltIds(path), false, "a second read changes nothing");
+  assert.throws(() => clearAhCampaignHalt(path, "owner reviewed the legacy stop", { haltId: "guessed-id" }), new RegExp(`the current halt is ${id}, not guessed-id`));
+  assert.equal(clearAhCampaignHalt(path, "owner reviewed the legacy stop", { haltId: id }).cleared, true);
+  // A refused --halt-id on a legacy halt also persists the id, so the next attempt names the same one.
+  const p2 = ahLedger({ canary: { passed: true }, campaign_halt: legacyHalt });
+  assert.throws(() => clearAhCampaignHalt(p2, "owner reviewed the legacy stop", { haltId: "first-try" }), /refusing to clear/);
+  const persisted = readCounter(p2).campaign_halt.id;
+  assert.equal(typeof persisted, "string");
+  assert.equal(clearAhCampaignHalt(p2, "owner reviewed the legacy stop", { haltId: persisted }).cleared, true);
+});
+
+test("Opus r3 halts 4: clear and accept-canary re-check the halt marker inside the lock, not only before it", () => {
+  const path = ahLedger({ canary: { passed: false, rounds: 1 } });
+  recordAhProviderStop(path, { rule: "quota" });
+  const before = readFileSync(path, "utf8");
+  let fired = false;
+  ahLedgerHooks.afterLock = (p) => { fired = true; writeHaltMarker(p, { reason: "ceiling-breach" }); };
+  try {
+    assert.throws(() => clearAhCampaignHalt(path, "owner reviewed this stop"), /halt marker file present/);
+  } finally { ahLedgerHooks.afterLock = null; }
+  assert.equal(fired, true, "the marker was written while the lock was held");
+  assert.equal(readFileSync(path, "utf8"), before, "the refused clear leaves the ledger unchanged");
+  unlinkSync(haltPathFor(path));
+  fired = false;
+  ahLedgerHooks.afterLock = (p) => { fired = true; writeHaltMarker(p, { reason: "ceiling-breach" }); };
+  try {
+    assert.throws(() => acceptCanary(path, "owner accepts the canary note"), /halt marker file present/);
+  } finally { ahLedgerHooks.afterLock = null; }
+  assert.equal(fired, true, "accept-canary also re-checks inside the lock");
+  assert.equal(readFileSync(path, "utf8"), before, "the refused accept leaves the ledger unchanged");
 });

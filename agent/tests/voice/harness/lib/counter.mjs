@@ -114,6 +114,26 @@ function haltFilesPresent(path) {
   return existsSync(haltPathFor(path)) || haltSidecars(path).length > 0;
 }
 
+// Every halt file beside the ledger (the marker, then each sidecar) with its parsed reason and rule, for --show-halts.
+// A file that does not parse, or has no reason, is listed as unreadable. Read-only.
+export function haltFileReport(path) {
+  const halt = haltPathFor(path);
+  const files = [...(existsSync(halt) ? [halt] : []), ...haltSidecars(path)];
+  return files.map((file) => {
+    try {
+      const m = JSON.parse(readFileSync(file, "utf8"));
+      if (m && typeof m.reason === "string" && m.reason.length > 0) return { file, reason: m.reason, rule: m.rule ?? null, unreadable: false };
+    } catch { /* reported as unreadable below */ }
+    return { file, reason: null, rule: null, unreadable: true };
+  });
+}
+
+// The operator order while a halt marker exists: the marker is resolved first, because a clear is refused until it is.
+export const haltClearSteps = (haltId) => `resolve the marker first with --resolve-halt-marker "<note>", then clear with --clear-campaign-halt "<note>" --halt-id ${haltId}`;
+
+// Test seam: runs inside the ledger lock, before the in-lock halt checks (a test writes a marker here to simulate a racing writer).
+export const ahLedgerHooks = { afterLock: null };
+
 // The durable halt state, read without the lock (F4). Returns a reason string when the halt marker file exists or the ledger holds a
 // campaign_halt without a current owner resolution, or when the state cannot be read (fail closed); null when neither holds.
 export function durableHaltReason(path) {
@@ -415,6 +435,7 @@ function withAhLedger(path, { refuseHalt }, fn) {
   if (refuseHalt && haltFilesPresent(path)) throw new CampaignHalted("campaign halted (halt marker present); refusing");
   const release = acquireLock(path);
   try {
+    if (ahLedgerHooks.afterLock) ahLedgerHooks.afterLock(path);
     // The same check again inside the lock: a marker or sidecar written while this runner waited for the lock still refuses.
     if (refuseHalt && haltFilesPresent(path)) throw new CampaignHalted("campaign halted (halt marker present); refusing");
     const state = readCounter(path);
@@ -501,10 +522,15 @@ export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOS
   }
   if (haltFilesPresent(path)) throw new Error("halt marker file present; resolve it with --resolve-halt-marker first; refusing to clear");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
+    // Re-checked inside the lock: a marker written while this command waited for the lock still refuses.
+    if (haltFilesPresent(path)) throw new Error("halt marker file present; resolve it with --resolve-halt-marker first; refusing to clear");
     if (state.history.some((h) => h && h.status === IN_PROGRESS)) throw new Error("a reservation is in progress; refusing to clear");
     assertAhReconciled(state);
     if (!state.campaign_halt) return { cleared: false, halt: null };
-    if (state.campaign_halt.id === undefined) state = { ...state, campaign_halt: { ...state.campaign_halt, id: randomUUID() } }; // legacy halt: bind it now
+    if (state.campaign_halt.id === undefined) { // legacy halt: bind its id now and persist it, so a refused --halt-id still leaves a stable id to read
+      state = { ...state, campaign_halt: { ...state.campaign_halt, id: randomUUID() } };
+      writeLedger(path, state);
+    }
     // A clear resolves only the halt it names (haltId), or the current halt; it never releases another unresolved halt.
     if (haltId !== null && haltId !== state.campaign_halt.id) throw new Error(`the current halt is ${state.campaign_halt.id}, not ${haltId}; refusing to clear`);
     const resolved = state.campaign_halt;
@@ -577,12 +603,29 @@ export function resolveHaltMarker(path, note, { when = new Date().toISOString() 
   });
 }
 
+// Gives every id-less halt (the current campaign_halt and any pending halt, written before ids existed) a stable id, persisted under
+// the lock, so --show-halts prints an id that --clear-campaign-halt --halt-id accepts. Returns true when the ledger changed.
+export function assignLegacyHaltIds(path) {
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    const legacyCurrent = Boolean(state.campaign_halt) && state.campaign_halt.id === undefined;
+    const legacyPending = pendingHalts(state).some((h) => h.id === undefined);
+    if (!legacyCurrent && !legacyPending) return false;
+    const next = { ...state };
+    if (legacyCurrent) next.campaign_halt = { ...state.campaign_halt, id: randomUUID() };
+    if (legacyPending) next.pending_halts = pendingHalts(state).map((h) => (h.id === undefined ? { ...h, id: randomUUID() } : h));
+    writeLedger(path, next);
+    return true;
+  });
+}
+
 // Explicit owner acceptance of a failed canary (spec section 3.4, --accept-canary). Sets canary.passed and clears only the
 // canary-failed halt. Refused while a reservation is in progress or the halt marker exists.
 export function acceptCanary(path, note, { when = new Date().toISOString() } = {}) {
   if (typeof note !== "string" || note.trim().length < 8) throw new Error("accept-canary note must be a sentence of at least 8 characters; refusing");
   if (haltFilesPresent(path)) throw new Error("halt marker file present; resolve it first; refusing to accept the canary");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
+    // Re-checked inside the lock: a marker written while this command waited for the lock still refuses.
+    if (haltFilesPresent(path)) throw new Error("halt marker file present; resolve it first; refusing to accept the canary");
     if (!state.canary) throw new Error("no canary is recorded in the ledger; refusing to accept");
     if (state.history.some((h) => h && h.status === IN_PROGRESS)) throw new Error("a reservation is in progress; refusing to accept the canary");
     const next = { ...state, canary: { ...state.canary, passed: true, owner_acceptance: { note: note.trim(), at: when } } };

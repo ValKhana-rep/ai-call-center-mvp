@@ -20,7 +20,7 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying, summarizeAhLedger, haltBrief } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying, summarizeAhLedger, haltBrief, haltFileReport, haltClearSteps, assignLegacyHaltIds } from "./lib/counter.mjs";
 import { AH_CAMPAIGN, AH_SPEND, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
 import { createCallUsageWatcher, measuredCallUsd, partialCallUsd, summarizeUsageEvidence } from "./lib/usage.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
@@ -130,6 +130,12 @@ async function main(args) {
       return 0;
     }
     if (op.kind === "show-halts") {
+      // Legacy halts get their ids persisted first (Opus r3 halts 3). A locked ledger (a run in progress) does not stop the read.
+      try { assignLegacyHaltIds(path); } catch (err) { console.log(`legacy halt ids not assigned (${redact(String(err && err.message ? err.message : "unknown"))}); run --show-halts again when the ledger is free`); }
+      // Halt files beside the ledger: the marker and every sidecar (Opus r3 halts 2). Any of them blocks reservation.
+      const files = haltFileReport(path);
+      for (const f of files) console.log(`halt file: ${f.file} ${f.unreadable ? "unreadable" : `reason ${f.reason}${f.rule ? ` rule ${f.rule}` : ""}`}`);
+      if (files.length > 0) console.log(`halt files present: ${files.length}; resolve them first with --resolve-halt-marker "<note>"`);
       const sum = summarizeAhLedger(path);
       printHalts(sum.campaign_halt_brief, sum.pending_halt_list);
       return 0;
@@ -806,7 +812,7 @@ async function main(args) {
     if (ledgerPath && campaignId === AH_CAMPAIGN.id) {
       try {
         const rec = await recordAhProviderStopRetrying(ledgerPath, { rule: stopRule });
-        verdict.ledger = `no call reserved before the stop; provider stop recorded as campaign_halt id ${rec.haltId} (no call slot charged); clear with --clear-campaign-halt --halt-id ${rec.haltId}`;
+        verdict.ledger = `no call reserved before the stop; provider stop recorded as campaign_halt id ${rec.haltId} (no call slot charged); ${haltClearSteps(rec.haltId)}`;
       } catch (err) {
         verdict.failures.push({ step: "ledger", reason: "provider stop before reservation not recorded in the ledger; no call is refused on the next run" });
         verdict.ledger = `no call reserved before the stop; provider stop NOT recorded (${redact(String(err && err.message ? err.message : "unknown")).slice(0, 120)})`;

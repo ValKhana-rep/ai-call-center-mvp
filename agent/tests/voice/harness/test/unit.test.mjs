@@ -9,6 +9,7 @@ import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { parseDotenv, loadNamedKeys } from "../lib/env.mjs";
 import { makeRedactor } from "../lib/redact.mjs";
+import { AH_CAMPAIGN } from "../lib/campaigns.mjs";
 import { parseAgentState, parseRpcResult } from "../lib/state.mjs";
 import { reserveCall, CallCapReached, readCounter, resolveLedgerPath, LEDGER_ENV, CAMPAIGN_ID, DEFAULT_CALL_CAP, upgradeCap } from "../lib/counter.mjs";
 import { debugRefusal } from "../lib/guard.mjs";
@@ -2228,4 +2229,20 @@ test("run-call wiring: the reservation and dispatch gates both receive the stop 
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.equal((src.match(/stopped: stopObserved,/g) || []).length, 2);
   assert.match(src, /const stopObserved = \(\) => Boolean\(stopRule \|\| aborted\);/);
+});
+
+test("Opus r3 halts 2: --show-halts lists the marker and every sidecar with its reason, and an unparseable sidecar as unreadable", () => {
+  const dir = tmp();
+  const ledger = join(dir, "call-counter.json");
+  writeFileSync(ledger, JSON.stringify({ campaign: AH_CAMPAIGN.id, cap: AH_CAMPAIGN.hardCalls, calls: 0, history: [], minutes_used: 0, est_cost_usd: 0 }, null, 2) + "\n");
+  writeFileSync(`${ledger}.halt`, JSON.stringify({ reason: "provider-stop", rule: "quota" }) + "\n");
+  writeFileSync(`${ledger}.halt.extra-1111`, JSON.stringify({ reason: "ceiling-breach" }) + "\n");
+  writeFileSync(`${ledger}.halt.extra-2222`, "{not json");
+  const out = runNode(["run-call.mjs", "--show-halts"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, new RegExp(`halt file: ${ledger.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.halt reason provider-stop rule quota`));
+  assert.match(out.stdout, /halt file: .*\.halt\.extra-1111 reason ceiling-breach/);
+  assert.match(out.stdout, /halt file: .*\.halt\.extra-2222 unreadable/);
+  assert.match(out.stdout, /halt files present: 3/);
+  assert.match(out.stdout, /current halt: none/);
 });
