@@ -290,7 +290,11 @@ async def test_the_factory_attaches_the_spend_guard_to_every_session(
     ctx = _Ctx(CALL_KEY, probe.events)
     await agent.receptionist_session(ctx)  # type: ignore[arg-type]
     (factory,) = probe.factories
-    first, second = SimpleNamespace(on=lambda *a: None), SimpleNamespace(on=lambda *a: None)
+    subscribed: list[str] = []
+    first = SimpleNamespace(on=lambda name, *a: subscribed.append(name))
+    second = SimpleNamespace(on=lambda *a: None)
     factory.kwargs["attach_usage"](first)
     factory.kwargs["attach_usage"](second)
     assert attached == [first, second]
+    # A closed session's open generations are charged (guard.session_closed).
+    assert "close" in subscribed

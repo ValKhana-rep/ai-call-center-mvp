@@ -721,6 +721,8 @@ async def receptionist_session(ctx: JobContext) -> None:
         usage.attach(session)
         if guard is not None:
             guard.attach(session)
+            # Open generations of a closed session are charged, not left to stop the call.
+            session.on("close", lambda _e, s=session, g=guard: g.session_closed(s))
 
     def bind_guard(started: Any) -> None:
         del started
