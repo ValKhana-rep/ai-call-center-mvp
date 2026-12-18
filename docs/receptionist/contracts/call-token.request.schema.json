@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "acc-receptionist/1/call-token.request.schema.json",
+  "title": "POST call-token request body",
+  "description": "JSON body, at most 65536 bytes. Any field not listed is refused (400 unknown_field): a client cannot send room, identity, agent or dispatch settings.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "admission": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 2048,
+      "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$",
+      "description": "Campaign admission JWT; required when the worker's admission mode is 'required'."
+    },
+    "chat": {
+      "$ref": "chat-history.schema.json"
+    },
+    "page": {
+      "type": "string",
+      "maxLength": 200,
+      "pattern": "^/[A-Za-z0-9/_.-]*$",
+      "description": "Website path the call started from (no query, no fragment); logged as a path only."
+    }
+  }
+}

@@ -51,7 +51,7 @@ Constraints recorded with this configuration:
 
 ### Sources of truth
 
-Per document 14 §1: person → `Contact`; customer organisation → ERPNext `Customer` (Helpdesk `HD Customer` synced natively); pre-sale lead/deal → `CRM Lead`/`CRM Deal`; support ticket → `HD Ticket`; knowledge → `HD Article`; booking → ERPNext `Appointment` (+ `Event`); call record → `TP Call Log`; AI operation journal and audit → `AI Operation` / `AI Action Log` + Frappe Version log; WhatsApp → deferred (D3). ERPNext `Lead`/`Opportunity`/`Issue`/`Call Log`, `CRM Organization` (except pre-sale) and `CRM Call Log` are not used, to avoid duplicates.
+Per document 14 §1: person → `Contact`; customer organisation → ERPNext `Customer` (Helpdesk `HD Customer` synced natively); pre-sale lead/deal → `CRM Lead`/`CRM Deal`; support ticket → `HD Ticket`; knowledge → `HD Article`; booking → ERPNext `Appointment` (+ `Event`); call record → `TP Call Log` (plus a `CRM Call Log` for each AI receptionist call, below); AI operation journal and audit → `AI Operation` / `AI Action Log` + Frappe Version log; WhatsApp → deferred (D3). ERPNext `Lead`/`Opportunity`/`Issue`/`Call Log` and `CRM Organization` (except pre-sale) are not used, to avoid duplicates. `CRM Call Log` is written together with the `TP Call Log` for every AI receptionist call, with the same protections, one row per logical call and a CRM Deal reference only through the verified Contact (owner approval 2026-12-18; contract [receptionist/contracts/call-logs.md](receptionist/contracts/call-logs.md)).
 
 ## Context architecture
 
