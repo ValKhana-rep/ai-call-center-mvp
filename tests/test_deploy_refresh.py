@@ -1165,7 +1165,8 @@ def test_create_site_adds_the_overlay_to_its_compose_list_when_present(tmp_path:
     lines = result.stdout.splitlines()
     assert lines[-2] == "-f" and lines[-1].endswith(HDR_OVERLAY_REL.as_posix()), lines
     assert "compose.nginx-header.yaml" in result.stdout
-    assert home.as_posix() not in result.stdout
+    # The compose args carry the full path by design; the log lines before them must not.
+    assert home.as_posix() not in "\n".join(lines[:-2])
 
 
 @needs_bash
