@@ -45,7 +45,8 @@ class SupervisorPorts(Protocol):
     """Everything the supervisor does to the outside world. The worker's adapter implements it;
     tests implement it with fakes. Names here are the only room calls the supervisor makes."""
 
-    floor: FloorPorts
+    @property
+    def floor(self) -> FloorPorts: ...
 
     def now_ms(self) -> int: ...
 
@@ -94,7 +95,8 @@ class CallSupervisor:
         self._ai: AISession | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._timer: asyncio.TimerHandle | None = None
-        self._admissions_closed = False
+        # The escalation count at which the worker refused admissions (recovery or return to AI).
+        self._admissions_closed_at: int | None = None
         self._meta_latest: tuple[int, bytes] | None = None
         self._meta_written = 0
         self._meta_task: asyncio.Task[None] | None = None
@@ -120,7 +122,11 @@ class CallSupervisor:
     def admitting(self) -> bool:
         """Whether a human may still be admitted. False once recovery or an end has begun; the
         handoff runtime ANDs this into its own admission check."""
-        return not self._admissions_closed and not self._machine.ended
+        if self._machine.ended:
+            return False
+        # Closed for one escalation only: a recovery closes admissions at the current count, and
+        # the next escalation (which raises the count) reopens them (V09).
+        return self._admissions_closed_at != self._machine.ctx.escalations
 
     def escalation_allowed(self) -> bool:
         ctx = self._machine.ctx
@@ -266,7 +272,7 @@ class CallSupervisor:
             if self._finalizer is not None:
                 self._finalizer.cancel()
         elif head == "worker.refuse_admissions":
-            self._admissions_closed = True
+            self._admissions_closed_at = self._machine.ctx.escalations
         elif head == "job.shutdown":
             if self._keepalive is not None:
                 self._keepalive.cancel()
@@ -277,9 +283,7 @@ class CallSupervisor:
     async def _verify_floor(self, role: str, check: int) -> None:
         ok = await self._floor.verify_silent(role, self._machine.settings.floor_verify_ms)
         if ok:
-            self._spawn(
-                self.submit(self._event(cc.EVENT_FLOOR_VERIFIED, party=role, check=check))
-            )
+            self._spawn(self.submit(self._event(cc.EVENT_FLOOR_VERIFIED, party=role, check=check)))
         # On timeout nothing is sent: the floor_verify timer ends the call (fail closed).
 
     def _start_finalization(self, rest: tuple[str, ...]) -> None:
@@ -388,7 +392,7 @@ class CallSupervisor:
 
     async def staff_joined(self, identity: str, sid: str) -> None:
         admitted = self._admitted_identity()
-        if self._admissions_closed or admitted is None or identity != admitted:
+        if not self.admitting() or admitted is None or identity != admitted:
             # A late or unadmitted join: the supervisor refuses it (fail closed).
             self._ports.audit("participant.refused")
             await self.unknown_participant(identity)
