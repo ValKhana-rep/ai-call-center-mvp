@@ -30,6 +30,7 @@ from ai_call_center.api import (  # operations: registers get_operation
 	ticket,
 )
 from ai_call_center.api import booking as booking_api  # registers the BOOK-03 methods
+from ai_call_center.api import call_panel as call_panel_api  # registers the W8c method
 from ai_call_center.api import calls as calls_api  # registers the CALL-01 method
 from ai_call_center.api import customer as customer_api  # registers the SEC-02f methods
 from ai_call_center.api import handoff as handoff_api  # registers the HANDOFF-01 methods
@@ -575,6 +576,7 @@ class TestRouteAliases(BoundaryTestCase):
 		self.assertTrue(automation.delivery_callback)
 		# NOD-02b: management_read is imported at module level (ticket_detail is a covered method).
 		self.assertEqual(management_read.ticket_detail.__module__, "ai_call_center.api.management_read")
+		self.assertIn(call_panel_api.issue_capability, boundary.REGISTRY)  # W8c (S1-6)
 		self.assertEqual({spec.name for spec in boundary.REGISTRY.values()}, boundary.PUBLISHED_METHODS)
 		self.assertEqual(boundary.PUBLISHED_METHODS, set(PUBLISHED_METHODS))
 
@@ -710,6 +712,7 @@ class TestRouteAliases(BoundaryTestCase):
 					"kind": "handoff.complete",
 					"events": (),
 				},
+				"ai_call_center.api.call_panel.issue_capability": {"keyed": False, "kind": None, "events": ()},  # W8c
 			},
 		)
 		self.assertIn(session_api.start_session, boundary.REGISTRY)  # SEC-02b module registered

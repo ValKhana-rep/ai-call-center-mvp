@@ -353,6 +353,7 @@ Responses of covered methods on the served routes that the boundary handles in i
 | `ai_call_center.api.handoff.list_pending` | no | — | HANDOFF-01: `AI Trusted Runtime` only, bound `X-AI-Session` (§1.10) |
 | `ai_call_center.api.handoff.validate` | no | — | HANDOFF-01: `AI Trusted Runtime` only, bound `X-AI-Session`; non-consuming (§1.10) |
 | `ai_call_center.api.handoff.complete` | yes (kind `handoff.complete`) | — | HANDOFF-01: `AI Trusted Runtime` only, bound `X-AI-Session`; the only writer of `ai_handoff_status` `transferred` (§1.10) |
+| `ai_call_center.api.call_panel.issue_capability` | no | — | W8c (S1-6): staff Agent/Agent Manager own credential, POST; one-use call-action capability (hold-capability.md §2) |
 
 Later slices add their methods to this table (SEC-02, BOOK-03, NOD-02 confirm keyed-ness and event types for theirs, per OC-13); the registry test fails if the code and the published list diverge. The Frappe tests assert against a literal copy of this table (`PUBLISHED_METHODS` in `ai_call_center/tests/support.py`), never against production constants, and the repository test `tests/test_docs12_oc13.py` fails if that copy and this table differ.
 

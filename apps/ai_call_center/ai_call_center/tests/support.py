@@ -114,6 +114,7 @@ PUBLISHED_METHODS = {
 	"ai_call_center.api.handoff.list_pending": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.handoff.validate": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.handoff.complete": {"keyed": True, "kind": "handoff.complete", "events": ()},
+	"ai_call_center.api.call_panel.issue_capability": {"keyed": False, "kind": None, "events": ()},  # W8c
 }
 
 
