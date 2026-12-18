@@ -129,7 +129,7 @@ not guess alternatives.
   after the check cannot redirect a disruption.
 - **Worker service:** the `model-outage` worker may not be any other service the deployment defines
   (`acc_config.NON_WORKER_SERVICES`, taken from frappe_docker v4.2.0 `compose.yaml`, its MariaDB and
-  Redis overrides and `deploy/compose/compose.n8n.yaml`, compared with those files by a test) nor the
+  Redis overrides, `deploy/compose/compose.n8n.yaml` and `deploy/compose/compose.flow-server.yaml`, compared with those files by a test) nor the
   configured backend or frontend service. It is refused before anything runs.
 - **Run id and evidence:** the run directory is verified (or created `0700`) and the output file names
   are checked **before the first call to the site**. A rerun with the same run id is refused with exit 2
