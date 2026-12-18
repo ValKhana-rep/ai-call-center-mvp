@@ -40,7 +40,6 @@ from frappe.utils import cint
 from ai_call_center import boundary
 from ai_call_center.ai_principal_guard import is_user_role_row
 from ai_call_center.booking_setup import AGENT_ROLE, AI_APPOINTMENT_FIELDS, APPOINTMENT
-from ai_call_center.contact_guard import AI_ROLES
 
 FLAG = "ai_booking_write"
 
@@ -316,9 +315,9 @@ AI_BLIND_DOCTYPES = ("Event", "Event Participants", "ToDo", "Communication", "Co
 
 
 def is_ai_role_holder(user: str | None = None) -> bool:
-	"""Holder of either AI role (``contact_guard.AI_ROLES``); ``Administrator`` never is one."""
+	"""Holder of any AI role (``boundary.AI_ROLES``, AI Automation too); never ``Administrator``."""
 	user = user or frappe.session.user
-	return user != "Administrator" and bool(AI_ROLES & set(frappe.get_roles(user)))
+	return user != "Administrator" and bool(boundary.AI_ROLES & set(frappe.get_roles(user)))
 
 
 def is_booking_blind(user: str | None = None) -> bool:

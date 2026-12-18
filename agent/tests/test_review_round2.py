@@ -22,6 +22,7 @@ from livekit.agents import AgentSession
 from receptionist import tools
 from receptionist.agent import (
     log_voice_error,
+    pin_caller,
 )
 from receptionist.booking import BookingTools, ProposalStore
 from receptionist.config import ApiCredential
@@ -366,17 +367,14 @@ async def test_f3_a_tool_result_in_flight_when_the_hold_starts_makes_no_audible_
 # --- F4: audio paths ---------------------------------------------------------------------------
 
 
-async def test_f4_the_pinned_guest_identity_keeps_staff_out_of_the_model_input() -> None:
-    """The guest identity is pinned by the room options (mint-identity pinning, replacing the old
-    ``pin_caller``): the SDK links only that identity, so a staff member who joins while the
-    caller is away never becomes the model's audio source, and the caller is linked on return."""
-    from receptionist.session_policy import room_options
-
+async def test_f4_the_production_pin_binds_the_input_so_staff_never_takes_it_over() -> None:
     room = rtc.Room()
-    room_io = sdk_room_io(room, room_options(CALLER))
+    room_io = sdk_room_io(room)
+    session = SimpleNamespace(room_io=room_io)
+    pinned = pin_caller(session, room, linked_identity_of(room_io))  # as the entrypoint does
     caller, staff = remote_participant(CALLER), remote_participant(STAFF_USER)
     room.emit("participant_connected", caller)
-    assert linked_identity_of(room_io)() == CALLER
+    assert linked_identity_of(room_io)() == CALLER and pinned() == CALLER
     room.emit("participant_disconnected", caller)  # the caller link clears
     room.emit("participant_connected", staff)  # staff admitted, present
     assert linked_identity_of(room_io)() is None  # model input does not move to staff
@@ -388,12 +386,12 @@ async def test_f4_the_pinned_guest_identity_keeps_staff_out_of_the_model_input()
 def test_f4_the_entrypoint_uses_that_wiring() -> None:
     import inspect
 
-    from receptionist import agent, session_policy
+    from receptionist import agent
 
     source = inspect.getsource(agent.receptionist_session)
-    assert "guest_identity_for_room(" in source
-    assert "pin_caller(" not in source and "pin_first_identity(" not in source
-    assert "room_options(guest_identity)" in inspect.getsource(session_policy.start_session)
+    assert "pin_caller(session, ctx.room, linked_identity)" in source
+    assert "pin_first_identity(" not in source
+    assert "on_pinned=lambda identity: bind_input_to_caller" in inspect.getsource(agent.pin_caller)
 
 
 def test_f4_the_staff_page_plays_the_caller() -> None:
@@ -482,12 +480,12 @@ def test_the_n2_docs_say_no_spoken_line_after_takeover() -> None:
 
 
 def test_audio_grants_let_caller_and_staff_hear_each_other() -> None:
-    """Nothing restricts subscriptions to the agent: the staff token publishes the microphone and
-    subscribes (``handoff.LiveKitTokenMinter``, ``can_publish_sources=["microphone"]``,
-    ``can_subscribe=True``); the caller's demo token is the documented ``lk token create --join``
-    one with no restricting flag, and the SDK grant defaults (``livekit/api/access_token.py:47-48``)
-    are publish and subscribe true, so the caller subscribes to the staff microphone and the staff
-    token subscribes to the caller microphone."""
+    """Nothing restricts subscriptions to the agent: the staff token subscribes
+    (``handoff.LiveKitTokenMinter``: ``can_publish=False``, ``can_subscribe=True``; the worker
+    grants the microphone later). The caller's demo token is the documented
+    ``lk token create --join`` one with no restricting flag, and the SDK grant defaults
+    (``livekit/api/access_token.py:47-48``) are publish and subscribe true, so the caller
+    subscribes to the staff microphone and the staff token subscribes to the caller microphone."""
     from livekit import api
 
     from receptionist.handoff import LiveKitTokenMinter
@@ -496,8 +494,8 @@ def test_audio_grants_let_caller_and_staff_hear_each_other() -> None:
     staff = minter.mint(identity=STAFF_USER, name="Sam", room="room-x", ttl=timedelta(minutes=1))
     claims = api.TokenVerifier(LIVEKIT_KEY, LIVEKIT_SECRET).verify(staff.reveal())
     assert claims.video is not None
-    assert claims.video.can_subscribe is True and claims.video.can_publish is True
-    assert claims.video.can_publish_sources == ["microphone"]
+    assert claims.video.can_subscribe is True and claims.video.can_publish is False
+    assert claims.video.can_publish_sources == []
     # The caller side: a join-only grant carries the SDK defaults, and the documented command adds
     # no restriction (no source list, no subscribe flag, no hidden participant).
     default = api.VideoGrants(room_join=True, room="room-x")

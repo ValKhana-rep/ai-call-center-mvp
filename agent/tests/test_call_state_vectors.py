@@ -31,7 +31,8 @@ DOCS_VECTORS = DOCS_PATH / "call-state.vectors.json"
 
 
 def _table() -> dict[str, Any]:
-    return json.loads(TABLE_PATH.read_text(encoding="utf-8"))
+    table: dict[str, Any] = json.loads(TABLE_PATH.read_text(encoding="utf-8"))
+    return table
 
 
 def _is_subsequence(expected: list[str], actual: tuple[str, ...]) -> bool:
@@ -230,7 +231,7 @@ def test_each_required_race_has_a_vector() -> None:
 
 def test_settings_defaults_equal_the_contract_production_values() -> None:
     table = _table()
-    assert cc.PRODUCTION_SETTINGS == table["settings"]["production"]
+    assert table["settings"]["production"] == cc.PRODUCTION_SETTINGS
     assert CallStateSettings() == CallStateSettings.from_mapping(table["settings"]["production"])
 
 

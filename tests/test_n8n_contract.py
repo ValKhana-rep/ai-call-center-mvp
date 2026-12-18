@@ -60,8 +60,8 @@ def rule_index(wf: dict[str, Any], event_type: str) -> int:
 # --- the committed files conform ---
 
 
-def test_doctype_lists_the_twelve_docs12_event_types(event_types: list[str]) -> None:
-    assert len(event_types) == 12
+def test_doctype_lists_the_eleven_docs12_event_types(event_types: list[str]) -> None:
+    assert len(event_types) == 11  # S1-10 C5: interaction.completed removed
     assert set(event_types) >= c.NOTIFY_TYPES
 
 
@@ -243,7 +243,8 @@ def _no_fallback(wf: dict[str, Any]) -> None:
 
 
 def _fallback_delivers(wf: dict[str, Any]) -> None:
-    relink(wf, "Route event type", 12, "Outcome delivered")
+    fallback = len(named(wf, "Route event type")["parameters"]["rules"]["values"])
+    relink(wf, "Route event type", fallback, "Outcome delivered")
 
 
 def _bypass_consent(wf: dict[str, Any]) -> None:

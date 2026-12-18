@@ -32,7 +32,7 @@ MANAGER_ROLE = "Agent Manager"
 # The boundary's AI service roles (``boundary.AI_ROLES``), spelled out so this module imports no Frappe. A Frappe test
 # asserts it equals ``ai_principal_roles()``.
 AI_PRINCIPAL_ROLES = frozenset({"AI Receptionist", "AI Automation", "AI Trusted Runtime"})
-# The desk roles the guard refuses to give an AI principal. ``ACC Flow Pilot`` is deliberately not guarded.
+# The desk roles the guard refuses to give an AI principal.
 DESK_ROLES = frozenset({STAFF_ROLE, MANAGER_ROLE})
 
 

@@ -409,3 +409,223 @@ def load_settings(env: Mapping[str, str] | None = None) -> AgentSettings:
         handoff=load_handoff_settings(env),
         business_timezone=load_business_timezone(env),
     )
+
+
+# --- S1-3: the guest call-token endpoint (PACKET W3). Off unless GUEST_TOKEN_ENABLED=true. ------
+
+GUEST_CAMPAIGN_DEFAULT = "acc-ah-protocol"
+GUEST_TRUSTED_PROXIES_DEFAULT = ("127.0.0.1/32", "::1/128")
+_GUEST_CAMPAIGN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+@dataclass(frozen=True, repr=False)
+class GuestTokenSettings:
+    """The guest call-token endpoint. It shares the worker's handoff listener and LiveKit key pair,
+    so it is present only together with ``HANDOFF_ENDPOINT_ENABLED=true``.
+
+    ``trusted_proxies`` are the peers whose forwarding header is believed (the rightmost value of
+    ``real_ip_header``); any other peer is refused. With no header every request shares one
+    "unattributed" rate bucket (fail closed)."""
+
+    origins: tuple[str, ...]
+    trusted_proxies: tuple[str, ...]
+    real_ip_header: str | None
+    max_concurrent: int
+    campaign: str
+    ledger_path: str
+    livekit_url: str
+
+    def __repr__(self) -> str:
+        return (
+            f"GuestTokenSettings(origins={len(self.origins)}, campaign={self.campaign!r}, "
+            f"max_concurrent={self.max_concurrent}, proxies={len(self.trusted_proxies)})"
+        )
+
+
+def _call_origins(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The exact origins allowed to call the guest endpoint (call-token-api.md section 1): the
+    connected Wren origin on the HTTPS port, from ``ACC_CALL_ALLOWED_ORIGINS``. A comma-separated
+    list, at most ``HANDOFF_MAX_ORIGINS`` entries, each one exact origin, no wildcard, no path.
+    Messages name the variable, never a value."""
+    raw = env.get("ACC_CALL_ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        raise ConfigError("ACC_CALL_ALLOWED_ORIGINS is required when the guest endpoint is on")
+    entries = [item.strip() for item in raw.split(",")]
+    if not all(entries):
+        raise ConfigError("ACC_CALL_ALLOWED_ORIGINS must not contain empty entries")
+    origins: list[str] = []
+    for entry in entries:
+        try:
+            origin = _staff_origin(entry)
+        except ConfigError:
+            raise ConfigError(
+                "ACC_CALL_ALLOWED_ORIGINS entries must each be one exact origin "
+                "(scheme, host and port, no path)"
+            ) from None
+        if origin not in origins:
+            origins.append(origin)
+    if len(origins) > HANDOFF_MAX_ORIGINS:
+        raise ConfigError(f"ACC_CALL_ALLOWED_ORIGINS allows at most {HANDOFF_MAX_ORIGINS} origins")
+    return tuple(origins)
+
+
+def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | None:
+    """``None`` unless ``GUEST_TOKEN_ENABLED=true``. When enabled, everything is required or
+    validated, and the handoff listener must be enabled too. Messages name variables only."""
+    flag = env.get("GUEST_TOKEN_ENABLED", "").strip().lower()
+    if flag in ("", "false", "0", "no"):
+        return None
+    if flag != "true":
+        raise ConfigError("GUEST_TOKEN_ENABLED must be true or false")
+    if env.get("HANDOFF_ENDPOINT_ENABLED", "").strip().lower() != "true":
+        raise ConfigError(
+            "GUEST_TOKEN_ENABLED=true requires HANDOFF_ENDPOINT_ENABLED=true "
+            "(the guest endpoint shares that listener)"
+        )
+    origins = _call_origins(env)
+
+    raw_proxies = env.get("GUEST_TRUSTED_PROXIES", "").strip()
+    proxies: list[str] = []
+    if raw_proxies:
+        entries = [entry.strip() for entry in raw_proxies.split(",")]
+    else:
+        entries = list(GUEST_TRUSTED_PROXIES_DEFAULT)
+    for entry in entries:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            raise ConfigError(
+                "GUEST_TRUSTED_PROXIES must be a comma-separated list of CIDR networks"
+            ) from None
+        if network.prefixlen == 0:
+            raise ConfigError("GUEST_TRUSTED_PROXIES must not trust every address")
+        proxies.append(str(network))
+
+    header = env.get("GUEST_REAL_IP_HEADER", "").strip() or None
+    if header is not None and not _HEADER_NAME.fullmatch(header):
+        raise ConfigError("GUEST_REAL_IP_HEADER must be a plain header name")
+
+    raw_concurrent = env.get("GUEST_MAX_CONCURRENT", "").strip() or "1"
+    if not raw_concurrent.isdecimal() or not 1 <= int(raw_concurrent) <= 10:
+        raise ConfigError("GUEST_MAX_CONCURRENT must be from 1 to 10")
+
+    campaign = env.get("GUEST_CAMPAIGN", "").strip() or GUEST_CAMPAIGN_DEFAULT
+    if not _GUEST_CAMPAIGN.fullmatch(campaign):
+        raise ConfigError("GUEST_CAMPAIGN must be a lower-case campaign slug")
+
+    ledger_path = _required(env, "GUEST_LEDGER_PATH").strip()
+    if not os.path.isabs(ledger_path):
+        raise ConfigError("GUEST_LEDGER_PATH must be an absolute path")
+
+    livekit_url = _required(env, "LIVEKIT_URL").strip()
+    if not livekit_url.startswith(("wss://", "ws://", "https://", "http://")):
+        raise ConfigError("LIVEKIT_URL must be a ws or wss URL")
+
+    return GuestTokenSettings(
+        origins=origins,
+        trusted_proxies=tuple(proxies),
+        real_ip_header=header,
+        max_concurrent=int(raw_concurrent),
+        campaign=campaign,
+        ledger_path=ledger_path,
+        livekit_url=livekit_url,
+    )
+
+
+# Per-call spend guard (S2-7 Sol r12; spec section 2.1).
+# The ceiling comes from this worker's environment, never from dispatch metadata, and is
+# announced in the budget line the harness verifies. ``CALL_MODEL_CONTEXT_TOKENS`` has no
+# default: it must be the model's documented input window (gemini-3.8-live: 131,072, AI Studio
+# models page; cited in the harness campaigns.mjs).
+DEFAULT_CALL_SPEND_CEILING_USD = 1.54
+DEFAULT_CONTEXT_TRIGGER_TOKENS = 10000
+DEFAULT_CONTEXT_CAP_TOKENS = 16384
+DEFAULT_MAX_OUTPUT_TOKENS = 2048
+DEFAULT_MAX_MODEL_TURNS = 40
+DEFAULT_MAX_CALL_SECONDS = 630
+DEFAULT_USAGE_WATCHDOG_S = 10.0
+SPEND_GUARD_MODES = ("required", "off")
+
+
+@dataclass(frozen=True)
+class SpendSettings:
+    """The worker's own per-call cost guard, bounds-checked at startup (fail closed)."""
+
+    mode: str
+    ceiling_usd: float
+    context_trigger_tokens: int
+    context_cap_tokens: int
+    max_output_tokens: int
+    model_context_tokens: int | None
+    max_model_turns: int
+    max_call_seconds: int
+    usage_watchdog_s: float
+
+
+def _spend_int(env: Mapping[str, str], name: str, default: int | None, low: int, high: int) -> int:
+    raw = env.get(name, "").strip()
+    if not raw:
+        if default is None:
+            raise ConfigError(f"missing required setting {name}")
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer") from None
+    if not low <= value <= high:
+        raise ConfigError(f"{name} must be between {low} and {high}")
+    return value
+
+
+def load_spend_settings(
+    provider: str, env: Mapping[str, str] | None = None
+) -> SpendSettings | None:
+    """``CALL_SPEND_*`` and ``CALL_*`` limits for the Gemini Live provider.
+
+    Returns None for a provider that has no guard (``CALL_SPEND_GUARD=off`` is allowed only
+    there). Raises ConfigError, naming variables and never values, when any bound fails.
+    """
+    env = os.environ if env is None else env
+    mode = env.get("CALL_SPEND_GUARD", "").strip() or "required"
+    if mode not in SPEND_GUARD_MODES:
+        raise ConfigError("CALL_SPEND_GUARD must be required or off")
+    if mode == "off":
+        if provider == "gemini-live":
+            raise ConfigError("CALL_SPEND_GUARD=off is not allowed with gemini-live")
+        return None
+    if provider != "gemini-live":
+        return None
+    raw_ceiling = env.get("CALL_SPEND_CEILING_USD", "").strip()
+    try:
+        ceiling = float(raw_ceiling) if raw_ceiling else DEFAULT_CALL_SPEND_CEILING_USD
+    except ValueError:
+        raise ConfigError("CALL_SPEND_CEILING_USD must be a number") from None
+    if not 0 < ceiling <= DEFAULT_CALL_SPEND_CEILING_USD:
+        raise ConfigError("CALL_SPEND_CEILING_USD must be above 0 and at most 1.54")
+    trigger = _spend_int(
+        env, "CALL_CONTEXT_TRIGGER_TOKENS", DEFAULT_CONTEXT_TRIGGER_TOKENS, 1000, 16384
+    )
+    cap = _spend_int(env, "CALL_CONTEXT_CAP_TOKENS", DEFAULT_CONTEXT_CAP_TOKENS, trigger, 32768)
+    max_output = _spend_int(env, "CALL_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS, 256, 8192)
+    model_context = _spend_int(env, "CALL_MODEL_CONTEXT_TOKENS", None, cap + 1, 10_000_000)
+    turns = _spend_int(env, "CALL_MAX_MODEL_TURNS", DEFAULT_MAX_MODEL_TURNS, 1, 40)
+    seconds = _spend_int(env, "CALL_MAX_SECONDS", DEFAULT_MAX_CALL_SECONDS, 60, 630)
+    raw_watchdog = env.get("CALL_USAGE_WATCHDOG_S", "").strip()
+    try:
+        watchdog = float(raw_watchdog) if raw_watchdog else DEFAULT_USAGE_WATCHDOG_S
+    except ValueError:
+        raise ConfigError("CALL_USAGE_WATCHDOG_S must be a number") from None
+    if not 2 <= watchdog <= 30:
+        raise ConfigError("CALL_USAGE_WATCHDOG_S must be between 2 and 30")
+    return SpendSettings(
+        mode=mode,
+        ceiling_usd=ceiling,
+        context_trigger_tokens=trigger,
+        context_cap_tokens=cap,
+        max_output_tokens=max_output,
+        model_context_tokens=model_context,
+        max_model_turns=turns,
+        max_call_seconds=seconds,
+        usage_watchdog_s=watchdog,
+    )

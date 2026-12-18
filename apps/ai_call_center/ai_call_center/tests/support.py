@@ -109,12 +109,29 @@ PUBLISHED_METHODS = {
 		"events": ("ticket.assigned",),
 	},
 	"ai_call_center.api.calls.log_call": {"keyed": True, "kind": "calls.log_call", "events": ()},
+	"ai_call_center.api.transcripts.store_transcript": {"keyed": True, "kind": "transcripts.store", "events": ()},
+	"ai_call_center.api.calls.start_call_log": {"keyed": True, "kind": "calls.start_call_log", "events": ()},
+	"ai_call_center.api.calls.end_call_log": {"keyed": True, "kind": "calls.end_call_log", "events": ()},
+	"ai_call_center.api.calls.record_call_event": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.handoff.request_grant": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.handoff.release": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.handoff.list_pending": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.session.verification_state": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.handoff.validate": {"keyed": False, "kind": None, "events": ()},
 	"ai_call_center.api.handoff.complete": {"keyed": True, "kind": "handoff.complete", "events": ()},
+	"ai_call_center.api.call_panel.issue_capability": {"keyed": False, "kind": None, "events": ()},  # W8c
+	# S1-9 (desk-methods.md, notifications.md)
+	"ai_call_center.api.call_panel.join_view": {"keyed": False, "kind": None, "events": ()},
+	"ai_call_center.api.call_panel.join_config": {"keyed": False, "kind": None, "events": ()},
+	"ai_call_center.api.call_notify.renotify": {"keyed": True, "kind": "call_notify.renotify", "events": ()},
+	"ai_call_center.api.call_notify.mark_unanswered": {
+		"keyed": True,
+		"kind": "call_notify.unanswered",
+		"events": (),
+	},
+	"ai_call_center.api.calls.set_call_live": {"keyed": True, "kind": "calls.set_call_live", "events": ()},
+	"ai_call_center.api.handoff.reset_after_recovery": {"keyed": True, "kind": "handoff.reset", "events": ()},
+	"ai_call_center.api.ticket_ref.find_my_ticket": {"keyed": False, "kind": None, "events": ()},
 }
 
 

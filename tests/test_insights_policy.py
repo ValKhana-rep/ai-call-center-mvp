@@ -69,7 +69,7 @@ def test_ai_access_roles_are_never_insights_roles() -> None:
 
 
 def test_flow_and_ai_roles_are_ai_access_roles() -> None:
-    for role in ("ACC Flow Pilot", "Flow User", "AI Trusted Runtime", "MCP Client"):
+    for role in ("Flow User", "AI Trusted Runtime", "MCP Client"):
         assert sec.is_ai_access_role(role), role
     for role in ("System Manager", "Insights User", "Insights Admin", "Agent"):
         assert not sec.is_ai_access_role(role), role

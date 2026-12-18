@@ -35,7 +35,10 @@ class TestRoutingBaseline(FrappeTestCase):
 		for case in cases:
 			decision = ticket_rules.route(case["category"], case["text"])
 			expected = case["expected"]
-			got = (decision.team, decision.priority, decision.critical)
+			# S1-9 (Council C1): every decision routes to Front Desk; the labels score the native team (baseline).
+			self.assertEqual(decision.team, ticket_rules.FRONT_DESK, case["id"])
+			self.assertEqual(decision.category, case["category"])
+			got = (decision.native_team, decision.priority, decision.critical)
 			want = (expected["team"], expected["priority"], expected["critical"])
 			self.assertIn(decision.team, ticket_rules.TEAMS)
 			self.assertIn(decision.priority, ticket_rules.PRIORITIES)

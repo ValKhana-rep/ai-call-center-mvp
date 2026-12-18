@@ -1,0 +1,16 @@
+{#- Metadata only: this format never prints chat_context or segments (transcripts.md section 2, T2). -#}
+<div class="ai-call-transcript-metadata">
+	<h3>{{ doc.name }}</h3>
+	<table class="table table-bordered">
+		<tbody>
+			<tr><th>{{ _("AI Session") }}</th><td>{{ doc.ai_session }}</td></tr>
+			<tr><th>{{ _("Started At") }}</th><td>{{ frappe.format(doc.started_at, {"fieldtype": "Datetime"}) }}</td></tr>
+			<tr><th>{{ _("Ended At") }}</th><td>{{ frappe.format(doc.ended_at, {"fieldtype": "Datetime"}) }}</td></tr>
+			<tr><th>{{ _("Segments") }}</th><td>{{ doc.segment_count }}</td></tr>
+			<tr><th>{{ _("Staff Segments") }}</th><td>{{ doc.staff_segments }}</td></tr>
+			<tr><th>{{ _("Size (bytes)") }}</th><td>{{ doc.size_bytes }}</td></tr>
+			<tr><th>{{ _("Truncated") }}</th><td>{{ _("Yes") if doc.truncated else _("No") }}</td></tr>
+			<tr><th>{{ _("Retention Until") }}</th><td>{{ frappe.format(doc.retention_until, {"fieldtype": "Datetime"}) }}</td></tr>
+		</tbody>
+	</table>
+</div>

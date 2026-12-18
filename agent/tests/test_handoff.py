@@ -764,7 +764,7 @@ async def test_finish_handover_silences_the_ai_then_ends_the_call_once_and_leave
 # --- the room token: library evidence ----------------------------------------------------------
 
 
-def test_the_minted_room_token_is_one_identity_one_room_microphone_only_and_short_lived() -> None:
+def test_the_minted_room_token_is_one_identity_one_room_no_publish_and_short_lived() -> None:
     minter = LiveKitTokenMinter(Secret(LIVEKIT_KEY), Secret(LIVEKIT_SECRET))
     token = minter.mint(
         identity=STAFF_USER, name="Sam Synthetic", room=ROOM_NAME, ttl=ROOM_TOKEN_TTL
@@ -773,9 +773,10 @@ def test_the_minted_room_token_is_one_identity_one_room_microphone_only_and_shor
     assert claims.identity == STAFF_USER and claims.name == "Sam Synthetic"
     video = claims.video
     assert video is not None and video.room_join is True and video.room == ROOM_NAME
-    assert video.can_publish is True and video.can_subscribe is True
-    assert video.can_publish_data is False  # no RPC to the caller's channel
-    assert video.can_publish_sources == ["microphone"]
+    # S1-3 (Sol finding 1): no publish until the worker grants the microphone (tokens.md 3)
+    assert video.can_publish is False and video.can_subscribe is True
+    assert video.can_publish_data is False  # no RPC to the caller channel
+    assert video.can_publish_sources == []
     assert not (video.room_admin or video.room_create or video.room_list or video.room_record)
     assert not video.hidden and not video.agent and not video.can_update_own_metadata
     assert not claims.sip and not claims.agent_endpoint and not claims.room_config
