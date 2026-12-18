@@ -29,6 +29,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Worker container (S1-2).** `deploy/compose/Containerfile.receptionist` runs `agent/` as a non-root, read-only, rootless compose service with pinned uv (`deploy/pins.json` `receptionist`, read through `deploy/lib/pins.py`), no secrets in the image (read-only files under `/run/secrets`), a healthcheck and `compose down` as rollback. `deploy/build-receptionist.sh` builds it. Nothing is deployed.
 - **Always-on listener.** With `HANDOFF_ENDPOINT_ENABLED=true` the worker binds and starts the handoff listener at worker start, with zero calls registered (every request refused until a call registers). It stays up when calls end. It is still off by default.
 - **Exact origin list.** `HANDOFF_STAFF_ORIGINS` (comma-separated, at most 8, exact, no wildcards) replaces the single origin for the Desk and the website's connected origin; `HANDOFF_STAFF_ORIGIN` still works alone; both together are refused.
+## Unreleased: feat(call): shared ACC call core (S2-1, W4)
+
+- **Added.** `apps/ai_call_center/ai_call_center/public/js/call/acc-call-core.js` (IIFE, `window.AccCall`) and `acc-call-core.mjs` (ESM entry). The core renders no DOM. It holds the Frappe CSRF call, the worker room-token request, one LiveKit room per join with `startAudio` called before the token is awaited, mute, hang up, a drift-free mm:ss timer, 30 fps level meters (`createAudioAnalyser`), a state mapping (connecting, connected, AI speaking or listening, on-hold, reconnecting, ended), agent RPC with the single-agent guard, and teardown.
+- **Hold.** Read only from room metadata (a generic JSON object with an integer `epoch`; stale epochs are ignored). Participant attributes never change hold. The metadata schema is provisional until T0-2.
+- **Vendored.** `livekit-client` 2.26.2 UMD bundle under `public/js/call/vendor/` with the Apache-2.0 licence text, a REUSE entry and a THIRD_PARTY_NOTICES row. The file SHA-256 is pinned.
+- **Tests.** `apps/ai_call_center/js-tests` (`npm test`, Node 22 or later): fake Room and manual clock, no network, no DOM. The existing page scripts (`staff_join.js`, `agent/demo/caller.js`) are unchanged for now; they move onto the core with the page work.
+- **CI.** The Node suite also runs in CI through root pytest (`tests/test_call_core_node_suite.py`), which runs `npm test` in `js-tests` and fails, not skips, if node or npm is missing.
 
 ## Unreleased: fix(voice): the receptionist's room no longer publishes live transcripts to browsers (B-20)
 
