@@ -463,9 +463,7 @@ async def test_verification_expiry_is_enforced_client_side_and_by_the_fake(
         site.now += timedelta(minutes=31)  # verification lasts 30 minutes; the session 60
         booking = BookingRuntime(call.client, KeyLedger(), call.trusted, clock=lambda: site.now)
         sent = len(site.requests)
-        result = json.loads(
-            await booking.tools.propose_booking("book", slot_id=SLOT_1400)
-        )
+        result = json.loads(await booking.tools.propose_booking("book", slot_id=SLOT_1400))
         assert result["code"] == "booking_verification_required"
         assert len(site.requests) == sent
         outcome = await call.client.call(

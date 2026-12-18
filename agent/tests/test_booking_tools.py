@@ -178,9 +178,7 @@ async def test_anonymous_propose_is_never_sent_and_refused_by_the_fake(
     assert result == refusal("booking_verification_required")
     assert site.requests == []
     assert runtime.confirmation is not None and runtime.confirmation.pending() is None
-    outcome = await client.call(
-        "booking.propose_booking", {"action": "book", "slot_id": SLOT_1400}
-    )
+    outcome = await client.call("booking.propose_booking", {"action": "book", "slot_id": SLOT_1400})
     assert (outcome.http_status, outcome.code) == (403, "policy_refused")
     assert site.confirmations == {}
     assert site.denials == [("booking.propose_booking", "unverified")]
@@ -510,9 +508,7 @@ async def test_stale_version_on_reschedule_is_a_conflict_never_success(
         expected_version=OWN_VERSION,
     )
     site.staff_edit(OWN_APPOINTMENT)  # changed by staff after the caller confirmed
-    result = loads(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, OWN_VERSION)
-    )
+    result = loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, OWN_VERSION))
     assert result == refusal("version_conflict")
     assert "offer to start again" in result["message"]
     appointment = site.appointments[OWN_APPOINTMENT]
@@ -531,9 +527,7 @@ async def test_stale_version_on_reschedule_is_a_conflict_never_success(
         expected_version=new_version,
     )
     assert (
-        loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, new_version))[
-            "status"
-        ]
+        loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, new_version))["status"]
         == "committed"
     )
 
@@ -576,12 +570,8 @@ async def test_reschedule_to_a_full_slot_keeps_the_original(
         appointment_id=OWN_APPOINTMENT,
         expected_version=OWN_VERSION,
     )
-    site.appointments["APP-TAKEN"] = FakeAppointment(
-        "APP-TAKEN", SLOT_1400, OTHER_CONTACT, "v"
-    )
-    result = loads(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, OWN_VERSION)
-    )
+    site.appointments["APP-TAKEN"] = FakeAppointment("APP-TAKEN", SLOT_1400, OTHER_CONTACT, "v")
+    result = loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, OWN_VERSION))
     assert result == refusal("slot_no_longer_available")
     assert "find_slots" in result["message"]
     alternatives = loads(await runtime.tools.find_slots(SERVICE, DAY))
@@ -627,9 +617,7 @@ async def test_reschedule_and_cancel_with_confirmation(
         appointment_id=OWN_APPOINTMENT,
         expected_version=OWN_VERSION,
     )
-    moved = loads(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, OWN_VERSION)
-    )
+    moved = loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_1400, OWN_VERSION))
     assert moved == {
         "status": "committed",
         "data": {
@@ -711,9 +699,7 @@ async def test_pooled_capacity_is_never_overbooked(
             )
             verify(conversational, site, token=f"synthetic-pool-{number}", contact=f"C-{number}")
             runtime = BookingRuntime(conversational, KeyLedger(), trusted, clock=lambda: site.now)
-            proposed = loads(
-                await runtime.tools.propose_booking("book", slot_id=SLOT_0900)
-            )
+            proposed = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_0900))
             if proposed["status"] != "committed":
                 outcomes.append(proposed["code"])
                 continue
@@ -1010,9 +996,7 @@ async def test_reschedule_refused_at_execution_once_the_appointment_has_started(
     )
     site.now = at("2026-12-03", 10, 0)  # the appointment starts now: it is past
     verify(client, site)  # the verification window is client-side: renew it at the new time
-    result = loads(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_DEC3_1100, OWN_VERSION)
-    )
+    result = loads(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_DEC3_1100, OWN_VERSION))
     assert result == refusal("appointment_in_past")
     assert site.appointments[OWN_APPOINTMENT].slot_id == SLOT_DEC3_1000
     assert paths(site)[-1] == RESCHEDULE
@@ -1255,9 +1239,7 @@ async def test_a_proposal_replaced_while_its_approval_was_in_flight_is_supersede
         assert await approve == "superseded"  # never reported as confirmed
         current = confirmation.pending()
         assert current is not None and current.ref != view.ref
-        assert loads(await runtime.tools.book(SLOT_1500)) == refusal(
-            "confirmation_required"
-        )
+        assert loads(await runtime.tools.book(SLOT_1500)) == refusal("confirmation_required")
 
 
 def envelope(http_status: int, status: str, code: str, retryable: bool) -> httpx2.Response:
@@ -1336,9 +1318,7 @@ async def test_a_stale_proposal_response_never_replaces_a_newer_proposal(
     ):
         runtime = BookingRuntime(client, KeyLedger(), trusted, clock=lambda: site.now)
         verify(client, site)
-        first = asyncio.create_task(
-            runtime.tools.propose_booking("book", slot_id=SLOT_1400)
-        )
+        first = asyncio.create_task(runtime.tools.propose_booking("book", slot_id=SLOT_1400))
         await hold.entered.wait()
         newer = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1500))
         assert newer["status"] == "committed"

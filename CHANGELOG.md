@@ -28,6 +28,7 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 - **Tests.** The 45-minute treatment's last start is 19:00 on the 30-minute grid (was 19:15) in `test_s3_1_service_catalogue`. Agent tests sort their imports and compare frozensets with the constant on the right; the booking test module has one blank line after its imports.
 - **Lint.** Root `scripts/acceptance` and `tests/test_flow_context.py` lines are within the 100-column limit and the long dict literal is wrapped as `ruff format` lays it out.
+- **Agent format.** Changed agent test calls that fit in 100 columns without a trailing comma are on one line, as `ruff format` lays them out (no trailing commas added, no code changed).
 - **Branch.** Merged `origin/main` (CHANGELOG entries from both sides kept).
 
 ## Unreleased: room-stay requests as ticket.create_ticket (S3-1d)

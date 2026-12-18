@@ -421,9 +421,7 @@ async def test_live_scenario_never_exposes_the_code_to_the_model_logs_or_call_lo
             {"action": "book", "slot_id": SLOT_1400},
             "c4",
         ),
-        tool_step(
-            STATUS_INSTRUCTIONS["confirmed"], "book", {"slot_id": SLOT_1400}, "c5"
-        ),
+        tool_step(STATUS_INSTRUCTIONS["confirmed"], "book", {"slot_id": SLOT_1400}, "c5"),
     ]
     async with open_call(site, credential, trusted_credential) as call:
         agent = Receptionist(call.client, trusted=call.trusted, clock=lambda: site.now)

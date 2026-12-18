@@ -411,9 +411,7 @@ async def test_markers_never_appear_in_logs_schemas_results_or_exceptions(
     assert view is not None
     seen.append(await runtime.confirmation.record(view.ref, approved=True))
     site.staff_edit(OWN_APPOINTMENT)
-    booking_results.append(
-        await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_0900, OWN_VERSION)
-    )
+    booking_results.append(await runtime.tools.reschedule(OWN_APPOINTMENT, SLOT_0900, OWN_VERSION))
     # A broken server echoing the confirmation token or server text in odd places.
     for http_status, body in (
         (
@@ -461,9 +459,7 @@ async def test_markers_never_appear_in_logs_schemas_results_or_exceptions(
     ):
         site.raw_response = httpx2.Response(http_status, json={"message": body})
         booking_results.append(await runtime.tools.find_slots("sunrise-sound-bath", "2026-12-02"))
-        booking_results.append(
-            await runtime.tools.propose_booking("book", slot_id=SLOT_0900)
-        )
+        booking_results.append(await runtime.tools.propose_booking("book", slot_id=SLOT_0900))
     site.raw_response = None
     view = runtime.confirmation.pending()
     if view is not None:

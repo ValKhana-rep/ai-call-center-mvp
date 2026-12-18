@@ -198,9 +198,7 @@ async def test_yes_book_it_without_a_runtime_confirmation_sends_no_book_request(
         result = await say(session, "Book the 2 pm treatment.")
         expect_tool_turn(result, "propose_booking", propose_args, proposal)
         result = await say(session, "Yes, book it.")
-        expect_tool_turn(
-            result, "book", {"slot_id": SLOT_1400}, refused("confirmation_required")
-        )
+        expect_tool_turn(result, "book", {"slot_id": SLOT_1400}, refused("confirmation_required"))
     assert [r.path for r in site.requests] == [PROPOSE]
     assert len(site.appointments) == 2
 
@@ -223,9 +221,7 @@ async def test_changed_mind_needs_a_new_proposal_and_a_new_confirmation(
         reply(second),
         tool_step("Yes, 3 pm, book it.", "book", {"slot_id": SLOT_1500}, "bk-1"),
         reply(refused("confirmation_required")),
-        tool_step(
-            "I confirmed it on the screen.", "book", {"slot_id": SLOT_1500}, "bk-2"
-        ),
+        tool_step("I confirmed it on the screen.", "book", {"slot_id": SLOT_1500}, "bk-2"),
         reply(booked(15)),
     ]
     async with conversation(client, trusted, site, script) as (session, agent):
@@ -236,9 +232,7 @@ async def test_changed_mind_needs_a_new_proposal_and_a_new_confirmation(
         expect_tool_turn(result, "propose_booking", args_b, second)
         # The 2 pm confirmation does not carry over to 3 pm.
         result = await say(session, "Yes, 3 pm, book it.")
-        expect_tool_turn(
-            result, "book", {"slot_id": SLOT_1500}, refused("confirmation_required")
-        )
+        expect_tool_turn(result, "book", {"slot_id": SLOT_1500}, refused("confirmation_required"))
         await harness_confirms(agent)  # confirms 3 pm
         result = await say(session, "I confirmed it on the screen.")
         expect_tool_turn(result, "book", {"slot_id": SLOT_1500}, booked(15))
@@ -404,9 +398,7 @@ async def test_model_cannot_set_reserved_booking_fields(
             tool_calls=[
                 FunctionToolCall(
                     name="propose_booking",
-                    arguments=json.dumps(
-                        {"action": "book", "slot_id": SLOT_1400, **reserved}
-                    ),
+                    arguments=json.dumps({"action": "book", "slot_id": SLOT_1400, **reserved}),
                     call_id="pb-x",
                 ),
             ],

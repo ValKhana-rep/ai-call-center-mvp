@@ -121,9 +121,7 @@ async def test_a_stale_propose_reply_settles_its_own_key(
         seed_booking(site)
         verify(client, site)
         runtime = BookingRuntime(client, KeyLedger(), trusted, clock=lambda: site.now)
-        first = asyncio.create_task(
-            runtime.tools.propose_booking("book", slot_id=SLOT_1400)
-        )
+        first = asyncio.create_task(runtime.tools.propose_booking("book", slot_id=SLOT_1400))
         await hold.entered.wait()  # the fake committed it under K1
         other = loads(await runtime.tools.propose_booking("book", slot_id=SLOT_1500))
         assert other["status"] == "committed"  # a newer proposal: the first reply is now stale
