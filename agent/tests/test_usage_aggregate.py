@@ -75,6 +75,8 @@ def test_the_collector_sums_a_list_and_still_takes_one_usage() -> None:
     # A session with no usage makes the whole call's counts unavailable, never a partial sum.
     assert collector.fields([None, first])["llm_in"] == "unavailable"
     assert collector.fields(None)["llm_in"] == "unavailable"
+    # A session that reported no LLM usage (an empty usage object) is missing usage too.
+    assert collector.fields([first, AgentSessionUsage(model_usage=[])])["llm_in"] == "unavailable"
 
 
 def test_no_provider_usage_is_unavailable_not_zero() -> None:
