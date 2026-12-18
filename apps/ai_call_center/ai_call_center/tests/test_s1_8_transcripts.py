@@ -21,6 +21,7 @@ import frappe
 from frappe.core.doctype.user.user import generate_keys
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_to_date, now_datetime, print_format
+from frappe.utils.password import get_decrypted_password, set_encrypted_password
 
 from ai_call_center import boundary, insights_security
 from ai_call_center.api import transcripts
@@ -47,6 +48,20 @@ IS_AGENT = "helpdesk.utils.is_agent"
 
 def new_call_key() -> str:
 	return f"acc-call-{unique('call')}"
+
+
+def unbuilt_assets() -> Any:
+	"""The CI bench is built with ``--skip-assets``, so ``printview`` fails on its bundled style.
+
+	An empty manifest keeps the unbundled path; the print permission, ``before_print`` and the print format
+	still run for real.
+	"""
+	return patch("frappe.utils.get_assets_json", return_value={})
+
+
+def html_as_pdf() -> Any:
+	"""The CI runner has no wkhtmltopdf, so the PDF bytes are the rendered HTML instead."""
+	return patch("frappe.utils.pdf.get_pdf", side_effect=lambda html, *args, **kwargs: html.encode())
 
 
 class TranscriptTestCase(CallTestCase):
@@ -132,25 +147,32 @@ class TranscriptTestCase(CallTestCase):
 		frappe.db.commit()
 
 	def admin_auth(self) -> dict[str, str]:
-		"""Token credentials for Administrator (REST reads), removed again in cleanup."""
+		"""Token credentials for Administrator (REST reads); cleanup puts back any keys the site already had."""
+		old_key = frappe.db.get_value("User", "Administrator", "api_key")
+		old_secret = get_decrypted_password(
+			"User", "Administrator", "api_secret", raise_exception=False
+		)
 		secret = generate_keys("Administrator")["api_secret"]
 		key = frappe.db.get_value("User", "Administrator", "api_key")
 		frappe.db.commit()
 
 		def revoke() -> None:
 			frappe.db.rollback()
-			frappe.db.set_value("User", "Administrator", "api_key", None)
 			frappe.db.delete(
 				"__Auth", {"doctype": "User", "name": "Administrator", "fieldname": "api_secret"}
 			)
+			frappe.db.set_value("User", "Administrator", "api_key", old_key)
+			if old_secret:
+				set_encrypted_password("User", "Administrator", old_secret, "api_secret")
 			frappe.db.commit()
 
 		self.addCleanup(revoke)
 		return {"Authorization": f"token {key}:{secret}"}
 
 	def pdf_bytes(self, name: str, print_format_name: str | None = None) -> bytes:
-		"""``download_pdf`` as the current user; returns the PDF bytes the response carries."""
-		print_format.download_pdf(DOCTYPE, name, print_format_name)
+		"""``download_pdf`` as the current user; the bytes returned are the HTML the PDF would render."""
+		with unbuilt_assets(), html_as_pdf():
+			print_format.download_pdf(DOCTYPE, name, print_format_name)
 		return bytes(frappe.local.response.filecontent)
 
 
@@ -510,13 +532,14 @@ class TestTranscriptPrint(TranscriptTestCase):
 			with self.subTest(user=user):
 				frappe.set_user(user)
 				try:
-					html = frappe.get_print(DOCTYPE, name)
+					with unbuilt_assets():
+						html = frappe.get_print(DOCTYPE, name)
 					# download_pdf without a format: the default metadata-only format
 					pdf = self.pdf_bytes(name)
 				finally:
 					frappe.set_user("Administrator")
 				self.assertNotIn(marker, html)
-				# Raw bytes: a compressed stream can hide text, so this check is one-sided.
+				self.assertTrue(pdf, "download_pdf rendered the metadata format")
 				self.assertNotIn(marker.encode(), pdf)
 
 	def test_custom_format_with_both_body_fields_renders_no_body(self) -> None:
@@ -528,11 +551,13 @@ class TestTranscriptPrint(TranscriptTestCase):
 			with self.subTest(user=user):
 				frappe.set_user(user)
 				try:
-					html = frappe.get_print(DOCTYPE, name, print_format=fmt)
+					with unbuilt_assets():
+						html = frappe.get_print(DOCTYPE, name, print_format=fmt)
 					pdf = self.pdf_bytes(name, fmt)
 				finally:
 					frappe.set_user("Administrator")
 				self.assertNotIn(marker, html)
+				self.assertTrue(pdf, "download_pdf rendered the custom format")
 				self.assertNotIn(marker.encode(), pdf)
 
 	def custom_format(self, template: str) -> str:
@@ -560,7 +585,8 @@ class TestTranscriptPrint(TranscriptTestCase):
 		frappe.db.rollback()
 		frappe.set_user(agent)
 		try:
-			html = frappe.get_print(DOCTYPE, other, print_format=FORMAT)
+			with unbuilt_assets():
+				html = frappe.get_print(DOCTYPE, other, print_format=FORMAT)
 		except frappe.PermissionError:
 			html = ""
 		finally:
@@ -568,7 +594,8 @@ class TestTranscriptPrint(TranscriptTestCase):
 		self.assertNotIn(CANARY_OTHER, html)
 		# Residual, recorded (transcripts.md section 2, T2c): a reader of `mine` gets the body of `other` through the
 		# format, because Frappe's print sandbox loads a second copy with no permission check. Closing it needs a fork.
-		self.assertIn(CANARY_OTHER, frappe.get_print(DOCTYPE, mine, print_format=FORMAT))
+		with unbuilt_assets():
+			self.assertIn(CANARY_OTHER, frappe.get_print(DOCTYPE, mine, print_format=FORMAT))
 
 	def remove_format(self, name: str) -> None:
 		frappe.db.rollback()
