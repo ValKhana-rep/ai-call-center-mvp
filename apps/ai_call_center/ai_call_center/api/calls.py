@@ -295,6 +295,10 @@ def set_call_live(ticket_id: str, live: bool) -> Outcome:
 				},
 				update_modified=False,
 			)
+		from ai_call_center import handoff  # local: handoff imports api.ticket (module cycle)
+
+		epoch = handoff.escalation_number(session_id, ticket_id)
+		handoff.publish_call_state(ticket_id, epoch)  # notifications.md §5: the Desk form ping
 		return journal.DomainResult(
 			data={"ticket_id": ticket_id, "live": bool(live)},
 			target_doctype=TICKET,

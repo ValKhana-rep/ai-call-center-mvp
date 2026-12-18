@@ -25,16 +25,21 @@ from typing import Any
 from unittest.mock import patch
 
 import frappe
+from frappe.email.doctype.email_account.email_account import EmailAccount
 from frappe.utils import add_to_date, now_datetime
 
 from ai_call_center import boundary, handoff, nod_mcp, ticket_rules, ticket_setup
 from ai_call_center.api import calls, call_panel
+from ai_call_center.tests.kb_tkt2_support import email_queue_count
 from ai_call_center.tests.kb_tkt2_support import tool as raw_tool
 from ai_call_center.tests.support import http, unique
-from ai_call_center.tests.test_handoff01_server import HandoffTestCase
+from ai_call_center.tests.test_handoff01_server import HandoffTestCase, without_correlation
 
 TICKET = "HD Ticket"
 NOTIFICATION_LOG = "Notification Log"
+NOTIFICATION_EMAIL_CHECK = (
+	"frappe.desk.doctype.notification_log.notification_log.is_email_notifications_enabled_for_type"
+)
 RUNTIME = "/api/method/ai_call_center.api."
 CATEGORIES = ticket_rules.CATEGORIES + (ticket_rules.ESCALATION,)
 JOIN_VIEW_KEYS = {
@@ -78,6 +83,31 @@ class DeskNotifyTestCase(HandoffTestCase):
 
 	def front_desk_members(self) -> list[str]:
 		return sorted(frappe.get_all("HD Team Member", filters={"parent": ticket_rules.FRONT_DESK}, pluck="user"))
+
+	def owners(self, ticket: str) -> list[str]:
+		"""The assignees of the open native ToDo rows of ``ticket``."""
+		return frappe.get_all(
+			"ToDo",
+			filters={"reference_type": TICKET, "reference_name": ticket, "status": "Open"},
+			pluck="allocated_to",
+		)
+
+	def restrict_tickets_by_team(self) -> None:
+		"""Helpdesk team restriction on, in cleanup restored: an agent sees only tickets of its own teams."""
+		frappe.db.rollback()
+		fields = ("restrict_tickets_by_agent_group", "do_not_restrict_tickets_without_an_agent_group")
+		original = {field: frappe.db.get_single_value("HD Settings", field) for field in fields}
+
+		def restore() -> None:
+			frappe.db.rollback()
+			for field, value in original.items():
+				frappe.db.set_single_value("HD Settings", field, value)
+			frappe.db.commit()
+
+		self.addCleanup(restore)
+		frappe.db.set_single_value("HD Settings", "restrict_tickets_by_agent_group", 1)
+		frappe.db.set_single_value("HD Settings", "do_not_restrict_tickets_without_an_agent_group", 0)
+		frappe.db.commit()
 
 	def tool_ticket(self, method: str, body: dict[str, Any], session: dict[str, str]) -> dict[str, Any]:
 		response = raw_tool(self.ai, method, body, session=session)
@@ -169,6 +199,14 @@ class TestRoutingToFrontDesk(DeskNotifyTestCase):
 
 
 class TestEscalationNotifications(DeskNotifyTestCase):
+	def tearDown(self) -> None:
+		self.assertEqual(email_queue_count(), self.emails_before, "a notification queued an e-mail")
+		super().tearDown()
+
+	def test_join_url_is_the_relative_desk_form_path(self) -> None:
+		self.assertEqual(handoff.join_url("HD-TKT-00001"), "/app/hd-ticket/HD-TKT-00001")
+		self.assertEqual(handoff.join_url("a b/c"), "/app/hd-ticket/a%20b%2Fc")
+
 	def test_the_notification_row_is_an_alert_with_a_relative_link_and_no_document_fields(self) -> None:
 		session = self.new_session()
 		ticket, _data = self.warm_transfer(session)
@@ -202,9 +240,10 @@ class TestEscalationNotifications(DeskNotifyTestCase):
 		frappe.db.set_value(settings, self.agent.user, "enabled", 0)
 		frappe.db.commit()
 		self.addCleanup(self.enable_notifications)
-		_ticket, data = self.warm_transfer(session)
+		ticket, data = self.warm_transfer(session)
 		self.assertEqual(data["live_recipients"], 0)
 		self.assertEqual(data["handoff_status"], "requested")
+		self.assertEqual(self.escalation_rows(ticket), [])  # no recipient, so no Notification Log row at all
 
 	def enable_notifications(self) -> None:
 		frappe.db.rollback()
@@ -310,6 +349,49 @@ class TestCustomerOnTheLine(DeskNotifyTestCase):
 
 
 class TestCallbacks(DeskNotifyTestCase):
+	def tearDown(self) -> None:
+		self.assertEqual(email_queue_count(), self.emails_before, "a callback queued an e-mail")
+		super().tearDown()
+
+	def callback_ticket(self, session: dict[str, str]) -> str:
+		data = self.tool_ticket("escalate", {"request_type": "callback", "summary": unique("cb")}, session)
+		return str(data["ticket_id"])
+
+	def test_round_robin_gives_consecutive_callbacks_to_different_front_desk_members(self) -> None:
+		second = self.tickets.agent("agent2")
+		self.add_front_desk_member(second.user)
+		session = self.new_session()
+		first = self.callback_ticket(session)
+		next_one = self.callback_ticket(session)
+		frappe.db.commit()
+		first_owners, next_owners = self.owners(first), self.owners(next_one)
+		self.assertEqual((len(first_owners), len(next_owners)), (1, 1))
+		self.assertNotEqual(first_owners, next_owners)
+		self.assertTrue({self.agent.user, second.user} <= set(self.front_desk_members()))
+		self.assertTrue(set(first_owners + next_owners) <= set(self.front_desk_members()))
+
+	def test_a_callback_with_outgoing_email_configured_is_assigned_and_queues_no_email(self) -> None:
+		outgoing = frappe._dict(
+			name="ACC-TEST-OUTGOING",
+			default_sender="noreply@example.test",
+			always_bcc=None,
+			is_exists_in_db=lambda: False,
+		)
+		session = self.new_session()
+		with (
+			patch.object(EmailAccount, "find_outgoing", return_value=outgoing),
+			patch(NOTIFICATION_EMAIL_CHECK, return_value=True),
+		):
+			data = self.tool_ticket(
+				"escalate", {"request_type": "callback", "summary": unique("mail")}, session
+			)
+		ticket = str(data["ticket_id"])
+		frappe.db.commit()
+		row = frappe.db.get_value(TICKET, ticket, ["ai_callback", "ai_handoff_status"], as_dict=True)
+		self.assertEqual((row.ai_callback, row.ai_handoff_status), (1, "requested"))
+		self.assertEqual(len(self.owners(ticket)), 1)  # the native assignment still ran
+		self.assertEqual(email_queue_count(), self.emails_before)
+
 	def test_callback_is_flagged_queued_on_front_desk_and_assigned_by_the_native_rule(self) -> None:
 		session = self.new_session()
 		data = self.tool_ticket("escalate", {"request_type": "callback", "summary": unique("cb")}, session)
@@ -349,6 +431,96 @@ class TestCallbacks(DeskNotifyTestCase):
 
 
 class TestRecoveryAndPanel(DeskNotifyTestCase):
+	def tearDown(self) -> None:
+		self.assertEqual(email_queue_count(), self.emails_before, "a recovery or panel path queued an e-mail")
+		super().tearDown()
+
+	def test_reset_after_recovery_with_no_recipients_flags_the_callback_once(self) -> None:
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)
+		response = self.call(
+			"handoff.reset_after_recovery",
+			{"ticket_id": ticket, "reason": "no_recipients"},
+			session=session,
+			keyed=True,
+		)
+		self.assertEqual(response.status, 200, response.body)
+		self.assertTrue(response.message["data"]["changed"])
+		frappe.db.rollback()
+		row = frappe.db.get_value(
+			TICKET, ticket, ["ai_handoff_status", "ai_handoff_type", "ai_callback"], as_dict=True
+		)
+		self.assertEqual((row.ai_handoff_status, row.ai_handoff_type, row.ai_callback), ("requested", "callback", 1))
+		self.assertEqual(len(self.owners(ticket)), 1)  # the native Front Desk rule, applied once
+
+	def test_join_view_shows_transferred_and_admits_only_the_staff_member_who_completed_it(self) -> None:
+		other = self.tickets.agent("agent2")
+		self.add_front_desk_member(other.user)
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)
+		token = self.request_grant(ticket)["handoff_token"]
+		self.assertEqual(self.validate(token, session).status, 200)
+		self.committed(self.complete(token, self.agent.user, session))
+		frappe.db.commit()
+		transferred = {"phase": call_panel.PHASE_TRANSFERRED}
+		mine = self.call("call_panel.join_view", {"ticket_id": ticket}, principal=self.agent, http_method="GET")
+		self.assertEqual(mine.status, 200, mine.body)
+		self.assertEqual(mine.message["data"]["call"], {**transferred, "admitted": True})
+		theirs = self.call("call_panel.join_view", {"ticket_id": ticket}, principal=other, http_method="GET")
+		self.assertEqual(theirs.status, 200, theirs.body)
+		self.assertEqual(theirs.message["data"]["call"], {**transferred, "admitted": False})
+
+	def test_join_view_refuses_the_ai_receptionist(self) -> None:
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)
+		response = self.call(
+			"call_panel.join_view",
+			{"ticket_id": ticket},
+			principal=self.ai,
+			session=session,
+			http_method="GET",
+		)
+		self.refused(response, 403, "forbidden", "role_missing", actor=self.ai.user)
+
+	def test_join_view_is_one_identical_404_when_the_staff_user_cannot_write_the_ticket(self) -> None:
+		outsider = self.tickets.agent("outsider")  # a Helpdesk agent outside the Front Desk team
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)
+		self.restrict_tickets_by_team()
+		hidden = self.call(
+			"call_panel.join_view", {"ticket_id": ticket}, principal=outsider, http_method="GET"
+		)
+		missing = self.call(
+			"call_panel.join_view", {"ticket_id": unique("nosuch")}, principal=outsider, http_method="GET"
+		)
+		first = self.refused(hidden, 404, "not_found", "ticket_not_visible", actor=outsider.user)
+		second = self.refused(missing, 404, "not_found", "ticket_not_visible", actor=outsider.user)
+		self.assertEqual(without_correlation(first), without_correlation(second))
+
+	def test_join_config_answers_the_paths_when_configured_and_not_configured_otherwise(self) -> None:
+		configured = frappe._dict(
+			{
+				**frappe.local.conf,
+				call_panel.WORKER_PATH_CONF: call_panel.DEFAULT_WORKER_PATH,
+				handoff.LIVEKIT_URL_CONF: "wss://livekit.example.test",
+			}
+		)
+		with patch.object(frappe, "conf", configured):
+			ok = self.call("call_panel.join_config", None, principal=self.agent, http_method="GET")
+		self.assertEqual(ok.status, 200, ok.body)
+		self.assertEqual(
+			ok.message["data"],
+			{
+				"room_token_path": call_panel.DEFAULT_WORKER_PATH + call_panel.ROOM_TOKEN_SUFFIX,
+				"call_action_path": call_panel.DEFAULT_WORKER_PATH + call_panel.CALL_ACTION_SUFFIX,
+				"livekit_url": "wss://livekit.example.test",
+			},
+		)
+		unset = frappe._dict({**frappe.local.conf, handoff.LIVEKIT_URL_CONF: ""})
+		with patch.object(frappe, "conf", unset):
+			missing = self.call("call_panel.join_config", None, principal=self.agent, http_method="GET")
+		self.refused(missing, 404, "not_found", "not_configured", actor=self.agent.user)
+
 	def test_reset_after_recovery_flags_the_callback_and_assigns_it_once(self) -> None:
 		session = self.new_session()
 		ticket, _data = self.warm_transfer(session)
@@ -437,3 +609,74 @@ class TestRecoveryAndPanel(DeskNotifyTestCase):
 		self.assertTrue(call_panel._same_origin_path("/acc-worker"))
 		for bad in ("https://worker.example.test", "//worker.example.test", "acc-worker", "/a\\b", "/x://y"):
 			self.assertFalse(call_panel._same_origin_path(bad), bad)
+
+
+class TestCallStateRealtime(DeskNotifyTestCase):
+	"""notifications.md §5: an open ticket form gets one content-free ``acc_call_state`` ping, after commit, on every
+	transition (waiting, answered, unanswered, the indicator on and off, a recovery), carrying the escalation number."""
+
+	def assert_pinged(self, publisher: Any, ticket: str, epoch: int) -> None:
+		publisher.assert_called_with(TICKET, ticket, "acc_call_state", {"epoch": epoch}, after_commit=True)
+
+	def test_waiting_pings_the_ticket_form_with_the_escalation_number(self) -> None:
+		session = self.new_session()
+		with patch.object(frappe.realtime, "publish_to_doc") as publisher:
+			ticket, _data = self.warm_transfer(session)
+		self.assert_pinged(publisher, ticket, 1)
+
+	def test_an_admission_pings_the_ticket_form(self) -> None:
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)
+		token = self.request_grant(ticket)["handoff_token"]
+		with patch.object(frappe.realtime, "publish_to_doc") as publisher:
+			self.committed(self.complete(token, self.agent.user, session))
+		self.assert_pinged(publisher, ticket, 1)
+
+	def test_an_unanswered_escalation_pings_the_ticket_form(self) -> None:
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)
+		with patch.object(frappe.realtime, "publish_to_doc") as publisher:
+			response = self.call(
+				"call_notify.mark_unanswered",
+				{"ticket_id": ticket, "reason": "unanswered"},
+				session=session,
+				keyed=True,
+			)
+		self.assertEqual(response.status, 200, response.body)
+		self.assert_pinged(publisher, ticket, 1)
+
+	def test_the_on_the_line_indicator_pings_when_set_and_when_cleared(self) -> None:
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)
+		with patch.object(frappe.realtime, "publish_to_doc") as publisher:
+			body = {"ticket_id": ticket, "live": True}
+			on = self.call("calls.set_call_live", body, session=session, keyed=True)
+			self.assertEqual(on.status, 200, on.body)
+			self.assert_pinged(publisher, ticket, 1)
+			body = {"ticket_id": ticket, "live": False}
+			off = self.call("calls.set_call_live", body, session=session, keyed=True)
+			self.assertEqual(off.status, 200, off.body)
+			self.assertEqual(publisher.call_count, 2)
+			self.assert_pinged(publisher, ticket, 1)
+
+	def test_a_recovery_pings_once_and_a_replay_that_changes_nothing_does_not_ping(self) -> None:
+		session = self.new_session()
+		ticket, _data = self.warm_transfer(session)
+		with patch.object(frappe.realtime, "publish_to_doc") as publisher:
+			first = self.call(
+				"handoff.reset_after_recovery",
+				{"ticket_id": ticket, "reason": "unanswered"},
+				session=session,
+				keyed=True,
+			)
+			self.assertTrue(first.message["data"]["changed"])
+			self.assert_pinged(publisher, ticket, 1)
+			publisher.reset_mock()
+			again = self.call(
+				"handoff.reset_after_recovery",
+				{"ticket_id": ticket, "reason": "unanswered"},
+				session=session,
+				keyed=True,
+			)
+			self.assertFalse(again.message["data"]["changed"])
+			publisher.assert_not_called()

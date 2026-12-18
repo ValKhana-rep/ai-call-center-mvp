@@ -75,6 +75,7 @@ def renotify(ticket_id: str) -> Outcome:
 	escalation = _scoped_escalation(session_id, ticket_id)
 
 	def execute(_op: Any) -> journal.DomainResult:
+		handoff.lock_session(session_id)  # notifications.md §2: row reads and writes run under the call's lock
 		admitting = any(grant.ticket == ticket_id for grant in handoff.pending_grants(session_id))
 		recipients = handoff.escalation_recipients(ticket_id)
 		key = handoff.escalation_key(session_id, escalation)

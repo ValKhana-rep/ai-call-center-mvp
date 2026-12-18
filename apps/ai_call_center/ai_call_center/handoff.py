@@ -63,10 +63,10 @@ CLAIMED_BY_OTHER = "handoff_already_claimed"  # another staff user holds a live 
 
 # Realtime escalation notice (P2, staff join widget). ACC-namespaced: never Telephony's ``exotel_call``.
 CALL_ESCALATION_EVENT = "acc_call_escalation"
+CALL_STATE_EVENT = "acc_call_state"  # notifications.md §5: a content-free doc-room ping to an open ticket form
 HANDOFF_ENABLED_CONF = "ai_call_center_handoff_enabled"  # site config: the browser handoff is on
 HANDOFF_ENDPOINT_CONF = "ai_call_center_handoff_endpoint"  # worker room-token endpoint (http(s), private)
 LIVEKIT_URL_CONF = "ai_call_center_livekit_url"  # the LiveKit server URL the join page connects to (wss)
-JOIN_PAGE = "/ai-call-center/join"
 NOTICE_TEXT = "A caller is waiting for a human. Open the ticket to join the call."  # fixed, caller-independent
 
 
@@ -408,7 +408,9 @@ def escalation_recipients(ticket: str) -> list[str]:
 
 
 def join_url(ticket: str) -> str:
-	return get_url(f"{JOIN_PAGE}?ticket={quote(ticket, safe='')}")
+	"""The Desk form of ``ticket``, as a relative path with no host (desk-methods.md §2): where a Notification Log
+	row links and where the staff member joins the call."""
+	return f"/app/hd-ticket/{quote(ticket, safe='')}"
 
 
 # --- escalation notifications (notifications.md §2-§4) --------------------------------------------
@@ -445,10 +447,25 @@ def latest_escalation(ticket: str) -> tuple[str, str] | None:
 
 
 def escalation_number(session_id: str, ticket: str) -> int:
-	"""How many ``ticket.escalate`` operations this call has made against ``ticket`` (the realtime ``epoch``)."""
+	"""How many COMMITTED ``ticket.escalate`` operations this call has made against ``ticket`` (the realtime ``epoch``).
+	A pending or failed operation is not an escalation yet."""
 	return int(
-		frappe.db.count("AI Operation", {"kind": "ticket.escalate", "session_id": session_id, "target_name": ticket})
+		frappe.db.count(
+			"AI Operation",
+			{
+				"kind": "ticket.escalate",
+				"session_id": session_id,
+				"target_name": ticket,
+				"status": "committed",
+			},
+		)
 	)
+
+
+def lock_session(session_id: str) -> None:
+	"""The AI Session row lock (notifications.md §2): every writer of one call's Notification Log rows takes it
+	before it reads or inserts them, so two escalation paths cannot both insert the row of one recipient."""
+	_lock_row("SELECT name FROM `tabAI Session` WHERE name = %s FOR UPDATE", session_id)
 
 
 def escalation_logs(ticket: str, key: str) -> list[dict[str, Any]]:
@@ -459,18 +476,26 @@ def escalation_logs(ticket: str, key: str) -> list[dict[str, Any]]:
 	)
 
 
+def publish_call_state(ticket: str, epoch: int) -> None:
+	"""notifications.md §5: one content-free ping to the ticket's Desk form room, after commit, so an open form
+	re-reads ``call_panel.join_view``. Only the ticket id and the epoch: no caller text."""
+	frappe.realtime.publish_to_doc(TICKET, ticket, CALL_STATE_EVENT, {"epoch": epoch}, after_commit=True)
+
+
 def publish_status(ticket: str, status: str, users: list[str], epoch: int) -> None:
-	"""One ``acc_call_escalation`` realtime event per user, after commit. Content-free apart from the ticket id,
-	the status word and the epoch (no caller text, no link: the Notification Log row carries the link)."""
+	"""One ``acc_call_escalation`` realtime event per user, after commit, and the Desk form ping (waiting, answered,
+	unanswered). Content-free apart from the ticket id, the status word and the epoch (no caller text, no link:
+	the Notification Log row carries the link)."""
 	payload = {"ticket_id": ticket, "status": status, "epoch": epoch}
 	for user in users:
 		frappe.publish_realtime(CALL_ESCALATION_EVENT, payload, user=user, after_commit=True)
+	publish_call_state(ticket, epoch)
 
 
 def insert_notice(user: str, ticket: str, key: str) -> None:
 	# Inserted in the caller's transaction (so a rolled-back escalation notifies nobody). ``document_type`` and
 	# ``document_name`` stay empty, so Helpdesk's notification_log before_insert hook never rewrites ``link``;
-	# ``link`` is the relative Desk form path.
+	# ``link`` is the relative Desk form path (:func:`join_url`).
 	frappe.get_doc(
 		{
 			"doctype": NOTIFICATION_LOG,
@@ -478,7 +503,7 @@ def insert_notice(user: str, ticket: str, key: str) -> None:
 			"for_user": user,
 			"from_user": frappe.session.user,
 			"subject": NOTIFY_SUBJECT.format(ticket=ticket),
-			"link": f"/app/hd-ticket/{quote(ticket, safe='')}",
+			"link": join_url(ticket),
 			"document_type": "",
 			"document_name": "",
 			"source_doctype": TICKET,
@@ -503,13 +528,17 @@ def notify_escalation(*, ticket: str, session_id: str | None = None, operation: 
 		if latest is None:
 			return []
 		session_id, operation = latest
+	lock_session(session_id)  # notifications.md §2: the dedupe read and the inserts run under the call's row lock
 	recipients = escalation_recipients(ticket)
 	key = escalation_key(session_id, operation)
 	notified = {row["for_user"] for row in escalation_logs(ticket, key)}  # dedupe: one row per recipient
 	for user in recipients:
 		if user not in notified:
 			insert_notice(user, ticket, key)
-	publish_status(ticket, STATUS_WAITING, recipients, escalation_number(session_id, ticket))
+	# Called from ``ticket.escalate`` before that operation commits: it is the next escalation, so it counts too.
+	pending = frappe.db.get_value("AI Operation", operation, "status") == "pending"
+	epoch = escalation_number(session_id, ticket) + (1 if pending else 0)
+	publish_status(ticket, STATUS_WAITING, recipients, epoch)
 	return recipients
 
 

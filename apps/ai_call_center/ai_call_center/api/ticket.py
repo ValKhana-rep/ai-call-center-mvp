@@ -252,13 +252,15 @@ def _assign_callback(name: str) -> None:
 	(round robin, with a ToDo). An assignment rule runs on a save, and the AI write path sets the team after
 	the insert, so the rule is applied here once the ticket is complete. It runs as Administrator (a system
 	action of the callback flag): the runtime has no native write on the ticket, and the rule is the only
-	assigner. The ToDo write is allowed only inside ``ai_assignment_write``."""
+	assigner. The ToDo write is allowed only inside ``ai_assignment_write``. The assignee's ``Assignment`` notice
+	stays in-app: its e-mail is refused in this scope (``ticket_guard.ai_callback_assignment_write``), so the
+	callback neither queues mail nor aborts when outgoing e-mail is configured."""
 	from frappe.automation.doctype.assignment_rule.assignment_rule import apply as apply_assignment_rules
 
 	previous = frappe.session.user
 	frappe.set_user("Administrator")
 	try:
-		with ticket_guard.ai_assignment_write():
+		with ticket_guard.ai_callback_assignment_write():
 			apply_assignment_rules(doc=frappe.get_doc(TICKET, name))
 	finally:
 		frappe.set_user(previous)

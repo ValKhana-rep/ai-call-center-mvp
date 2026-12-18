@@ -324,6 +324,8 @@ def reset_after_recovery(ticket_id: str, reason: str) -> Outcome:
 		)
 		if callback and not open_todo:
 			_assign_callback(ticket_id)  # Council C4: the native Front Desk rule, applied once (one ToDo)
+		epoch = handoff.escalation_number(session_id, ticket_id)
+		handoff.publish_call_state(ticket_id, epoch)  # notifications.md §5: the Desk form ping
 		return journal.DomainResult(
 			data={"ticket_id": ticket_id, "changed": True, "handoff_status": target_status},
 			target_doctype=TICKET,
