@@ -416,7 +416,10 @@ class TestTicketContextRead(_ContextCase):
 			}
 		)
 		starts = self._read()["next_appointment"]["starts_at"]
-		self.assertTrue(starts.startswith(add_to_date(self.now, days=2).strftime("%Y-%m-%d")))
+		# The seeded future booking (now + 2 days 1 h), not the past one; compared to the minute so a run
+		# late in the day does not roll the date over (the fixture adds an hour).
+		expected = add_to_date(self.now, days=2, hours=1, seconds=30).strftime("%Y-%m-%dT%H:%M")
+		self.assertEqual(starts, expected + starts[-6:])
 
 	def test_canaries_never_reach_the_result_the_audit_or_an_unrelated_read(self) -> None:
 		# CTX-07 / EGR-05 (context rows) / FA-16: planted names, contacts and addresses stay out of the output and the audit.
