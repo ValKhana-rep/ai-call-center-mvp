@@ -149,7 +149,12 @@ def run_load(
 
     Each commit appends one entry to ``report["journal"]`` (what that commit made durable), and
     ``checkpoint(report)`` is called right after it, so a report written then lists exactly the
-    committed phases. A dry run commits nothing and writes no journal."""
+    committed phases. A live run (not dry_run) needs a ``checkpoint``: it is called once before the
+    first change (the initial journal state, empty); if that write fails nothing is written. If a
+    later checkpoint write fails the load stops at once and the error names the last journaled
+    phase. A dry run commits nothing and writes no journal."""
+    if not dry_run and checkpoint is None:
+        raise LoaderError("apply needs a recovery journal (report_dir); nothing was written")
     check_names(data)
     wanted, skipped = select_articles(data, extra_holds or {})
     ours = {a["id"] for a in data["articles"]}
@@ -179,6 +184,15 @@ def run_load(
         "errors": [],
         "journal": [],
     }
+    if not dry_run and checkpoint is not None:
+        # the initial journal state is durable before the first change; a failure writes nothing
+        try:
+            checkpoint(report)
+        except Exception as exc:  # noqa: BLE001 - any write failure stops the load
+            raise LoaderError(
+                f"recovery journal could not be written before the load "
+                f"({type(exc).__name__}: {exc}); nothing was written"
+            ) from exc
     be.readonly = dry_run
     # created and updated articles of the articles phase, not yet committed
     pending: dict[str, list[Any]] = {"created": [], "updated": []}
@@ -188,11 +202,19 @@ def run_load(
         if dry_run:
             return
         be.commit()
+        last = report["journal"][-1]["phase"] if report["journal"] else "none"
         report["journal"].append(
             {"seq": len(report["journal"]) + 1, "phase": phase, "committed_at": now_iso(), **items}
         )
         if checkpoint is not None:
-            checkpoint(report)
+            try:
+                checkpoint(report)
+            except Exception as exc:  # noqa: BLE001 - stop: no later phase may run unjournaled
+                raise LoaderError(
+                    f"recovery journal write failed after the '{phase}' commit "
+                    f"({type(exc).__name__}: {exc}); last journaled phase: {last}; "
+                    "the load stopped and no later phase ran; check the site before rolling back"
+                ) from exc
 
     def commit_articles() -> None:
         commit("articles", created=list(pending["created"]), updated=list(pending["updated"]))
@@ -782,8 +804,10 @@ class ReportJournal:
 
     def __call__(self, report: dict[str, Any]) -> None:
         path = self.path_for(report)
-        if path is not None:
-            write_report_file(report, path)
+        if path is None:
+            # a checkpoint without a file would silently journal nothing
+            raise LoaderError("no report_dir: the recovery journal cannot be written")
+        write_report_file(report, path)
 
 
 def parse_extra_holds(text: str) -> dict[str, str]:
@@ -808,11 +832,16 @@ def run(
 ) -> dict[str, Any]:
     """Entry point for ``bench execute azure_haven_kb.load_kb.run`` and for main().
 
-    Without ``apply=True`` (or with ``dry_run=True``) nothing is written. Refuses to run when
-    the dataset does not match the committed approved digest."""
+    Without ``apply=True`` (or with ``dry_run=True``) nothing is written. A live run requires
+    ``report_dir`` (the recovery journal) and refuses before any write without it. Refuses to run
+    when the dataset does not match the committed approved digest."""
     if legacy_status not in LEGACY_STATUSES:
         raise LoaderError(f"legacy_status must be one of {LEGACY_STATUSES}")
     live = bool(apply) and not dry_run
+    if live and not report_dir:
+        raise LoaderError(
+            "apply needs report_dir: the recovery journal is written there; nothing was written"
+        )
     dataset = kb.load_dataset(Path(data))
     try:
         kb.verify_digest(dataset)
@@ -831,7 +860,8 @@ def run(
     )
     path = journal.path_for(report)
     report["report_file"] = str(path) if path is not None else None
-    journal(report)  # the final state; the phase checkpoints above already wrote the journal
+    if path is not None:
+        journal(report)  # the final state; the phase checkpoints above already wrote the journal
     print(json.dumps(report, indent=1, ensure_ascii=False))
     if report.get("failed"):
         raise SystemExit(f"LOAD FAILED: {report['errors']}")

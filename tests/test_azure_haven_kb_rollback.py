@@ -23,9 +23,15 @@ def data() -> dict[str, Any]:
     return kb.load_dataset()
 
 
+def _no_journal(report: dict[str, Any]) -> None:
+    """A checkpoint that writes nothing: stands in for a report file in the in-memory tests."""
+
+
 def _loaded(data: dict[str, Any]) -> tuple[load_kb.MemoryBackend, dict[str, Any]]:
     backend = load_kb.MemoryBackend()
-    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
+    report = load_kb.run_load(
+        backend, copy.deepcopy(data), dry_run=False, checkpoint=_no_journal
+    )
     assert not report.get("failed"), report["errors"]
     return backend, report
 
@@ -116,7 +122,7 @@ def test_a_title_or_content_change_is_reported_not_reverted(data: dict[str, Any]
         "approved_by": None,
         "approved_on": None,
     }
-    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False, checkpoint=_no_journal)
     updated = {u["name"]: u for u in report["articles"]["updated"]}
     assert updated["AH-KB-001"]["previous_status"] == "Draft"
     result = rollback_kb.run_rollback(backend, report, dry_run=False)
@@ -198,7 +204,7 @@ def test_an_approval_that_did_not_match_before_the_load_is_not_restored(
 ) -> None:
     backend = load_kb.MemoryBackend()
     backend.articles["Clinic: Hours and Location"]["approved_hash"] = "stale"
-    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False, checkpoint=_no_journal)
     assert not report.get("failed"), report["errors"]
     entry = next(u for u in report["unpublished"] if u["name"] == "Clinic: Hours and Location")
     assert entry["prior_approval_matched"] is False
@@ -231,7 +237,8 @@ def test_the_report_is_checkpointed_after_every_phase_commit(data: dict[str, Any
     assert not report.get("failed"), report["errors"]
     phases = [e["phase"] for e in report["journal"]]
     assert phases == ["categories", "articles", "articles", "approvals", "unpublish"]
-    assert [len(s) for s in snapshots] == [1, 2, 3, 4, 5]
+    # the first snapshot is the initial journal state, written before the first change
+    assert [len(s) for s in snapshots] == [0, 1, 2, 3, 4, 5]
     assert snapshots[-1] == json.loads(json.dumps(report["journal"]))
 
 
@@ -248,7 +255,7 @@ def test_run_writes_the_journal_file_after_the_load(tmp_path: Path) -> None:
 def test_an_approval_failure_after_the_publish_phase_is_rolled_back(data: dict[str, Any]) -> None:
     backend = ApprovalFails()
     before_status = {n: r["status"] for n, r in backend.articles.items()}
-    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False, checkpoint=_no_journal)
     assert report["failed"] is True
     assert [e["phase"] for e in report["journal"]] == ["categories", "articles", "articles"]
 
@@ -292,3 +299,135 @@ def test_cli_apply_and_dry_run_are_exclusive() -> None:
 def test_cli_needs_a_site_and_a_report() -> None:
     with pytest.raises(SystemExit):
         rollback_kb.main(["--site", "example"])
+
+
+# --- a staff republication after the load is never written by the rollback -------------------
+
+
+def test_a_staff_republication_after_the_load_stays_published_and_approved(
+    data: dict[str, Any],
+) -> None:
+    backend, report = _loaded(data)
+    row = backend.articles["Clinic: Hours and Location"]
+    row["content"] = "<p>rewritten by staff after the load</p>"
+    row["status"] = "Published"
+    row["approved_hash"] = backend.content_hash(row["title"], row["content"])
+    row["approved_by"] = "staff.user"
+    row["approved_on"] = "after the load"
+    before = copy.deepcopy(row)
+    audit_before = len(backend.audit)
+    result = rollback_kb.run_rollback(backend, report, dry_run=False)
+    assert not result.get("failed"), result["errors"]
+    assert [c["name"] for c in result["content_changed"]] == ["Clinic: Hours and Location"]
+    assert backend.articles["Clinic: Hours and Location"] == before
+    assert backend.approval_current(before)
+    assert "Clinic: Hours and Location" in backend.ai_visible()
+    # no save of that article: no audit row for it, and no status or approval write
+    new_audit = backend.audit[audit_before:]
+    assert [a for a in new_audit if a["name"] == "Clinic: Hours and Location"] == []
+
+
+# --- the approval the report lists as left in place is still current -------------------------
+
+
+def _pre_published_article_loaded(
+    data: dict[str, Any],
+) -> tuple[load_kb.MemoryBackend, dict[str, Any]]:
+    """AH-KB-001 was Published before the load: the load updates it and approves it, and it stays
+    Published after the rollback (an update, not a creation)."""
+    backend = load_kb.MemoryBackend(seed_legacy=False)
+    backend.articles["AH-KB-001"] = {
+        "name": "AH-KB-001",
+        "title": "Old title",
+        "content": "<p>old</p>",
+        "status": "Published",
+        "category": None,
+        "approved_hash": None,
+        "approved_by": None,
+        "approved_on": None,
+    }
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False, checkpoint=_no_journal)
+    assert not report.get("failed"), report["errors"]
+    assert "AH-KB-001" in [a["name"] for a in report["approved"]]
+    return backend, report
+
+
+def test_a_still_approved_article_is_listed_as_left_in_place(data: dict[str, Any]) -> None:
+    backend, report = _pre_published_article_loaded(data)
+    result = rollback_kb.run_rollback(backend, report, dry_run=False)
+    assert result["approval_left_in_place"] == ["AH-KB-001"]
+    assert result["approval_already_revoked"] == []
+
+
+def test_an_approval_staff_revoked_after_the_load_is_not_reported_as_left_in_place(
+    data: dict[str, Any],
+) -> None:
+    backend, report = _pre_published_article_loaded(data)
+    row = backend.articles["AH-KB-001"]
+    assert row["status"] == "Published"
+    row["approved_hash"] = row["approved_by"] = row["approved_on"] = None
+    backend.audit.append({"name": "AH-KB-001", "action": "revoked"})
+    result = rollback_kb.run_rollback(backend, report, dry_run=False)
+    assert not result.get("failed"), result["errors"]
+    assert result["approval_left_in_place"] == []
+    assert result["approval_already_revoked"] == ["AH-KB-001"]
+    assert backend.articles["AH-KB-001"]["status"] == "Published"
+    assert "AH-KB-001" not in backend.ai_visible()
+
+
+# --- the loader's recovery journal: refused without one, stops when a write fails ----------
+
+
+def test_apply_without_a_report_dir_refuses_before_any_write(data: dict[str, Any]) -> None:
+    backend = load_kb.MemoryBackend()
+    before = copy.deepcopy(backend.articles)
+    with pytest.raises(load_kb.LoaderError, match="report_dir"):
+        load_kb.run(apply=True, offline=True)
+    with pytest.raises(load_kb.LoaderError, match="recovery journal"):
+        load_kb.run_load(backend, copy.deepcopy(data), dry_run=False)
+    assert backend.writes == 0
+    assert backend.commits == 0
+    assert backend.articles == before
+
+
+def test_an_unwritable_journal_at_the_start_gives_no_writes(
+    data: dict[str, Any], tmp_path: Path
+) -> None:
+    blocker = tmp_path / "journal-is-a-file"
+    blocker.write_text("not a directory", encoding="utf-8")
+    backend = load_kb.MemoryBackend()
+    before = copy.deepcopy(backend.articles)
+    with pytest.raises(load_kb.LoaderError, match="before the load"):
+        load_kb.run_load(
+            backend,
+            copy.deepcopy(data),
+            dry_run=False,
+            checkpoint=load_kb.ReportJournal(str(blocker)),
+        )
+    assert backend.writes == 0
+    assert backend.commits == 0
+    assert backend.articles == before
+    with pytest.raises(load_kb.LoaderError, match="before the load"):
+        load_kb.run(apply=True, offline=True, report_dir=str(blocker))
+
+
+def test_a_journal_write_failure_stops_the_load_at_once(data: dict[str, Any]) -> None:
+    backend = load_kb.MemoryBackend()
+    calls: list[int] = []
+
+    def fails_on_the_third_write(report: dict[str, Any]) -> None:
+        # 1: the initial state, 2: the categories commit, 3: the first article insert
+        calls.append(len(report["journal"]))
+        if len(calls) == 3:
+            raise OSError("disk full (test)")
+
+    report = load_kb.run_load(
+        backend, copy.deepcopy(data), dry_run=False, checkpoint=fails_on_the_third_write
+    )
+    assert report["failed"] is True
+    assert any("last journaled phase: categories" in e for e in report["errors"])
+    assert [e["phase"] for e in report["journal"]] == ["categories", "articles"]
+    assert report["approved"] == []
+    assert backend.audit == []
+    assert backend.articles["Clinic: Hours and Location"]["status"] == "Published"
+    assert len([n for n in backend.articles if n.startswith("AH-KB-")]) == 1

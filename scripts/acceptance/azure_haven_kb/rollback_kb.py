@@ -7,19 +7,23 @@ undone, in reverse order. As Administrator (the principal, named in the rollback
   1. ``unpublish``: each article the load unpublished goes back to its previous status,
   2. ``unpublish``: an article that was Published and approved by Administrator before the load gets
      that approval back only when its CURRENT title and content still hash to the approved hash
-     recorded before the load, and that hash matched the pre-load content. Otherwise it is left
-     unpublished and unapproved and listed under ``content_changed``,
+     recorded before the load, and that hash matched the pre-load content. Otherwise the article is
+     not written at all (its status and approval stay as they are) and is listed under
+     ``content_changed``,
   3. ``articles``: each article the load created goes to Draft (it had no earlier state),
   4. ``articles``: each article the load updated goes back to its previous status,
   5. ``categories``: the categories stay (listed under ``categories_left_in_place``),
   6. ``approvals``: the approvals the load gave have no revoke path here; an article that is still
-     Published afterwards is listed under ``approval_left_in_place``.
+     Published and still approved afterwards is listed under ``approval_left_in_place``; a Published
+     article whose approval staff revoked after the load is listed under
+     ``approval_already_revoked``.
 
 Rules:
 
 - Nothing is deleted. Articles and categories stay; the backend interface has no delete call.
 - An article whose status is no longer the one the load set (changed since) is left alone and
   listed under ``skipped_changed``.
+- An article whose title or content changed since the load is never written (see step 2).
 - Title, content and category changes made by the load are NOT reverted; they are a warning.
 - An approval that staff revoked after the load is not re-approved.
 - Dry run is the default. ``--apply`` writes. A second apply changes nothing.
@@ -102,6 +106,22 @@ def _restore_status(
         report["skipped_changed"].append({"name": name, "status_now": now, "load_set": expected})
 
 
+def _approval_still_current(
+    be: Any,
+    name: str,
+    rows: dict[str, dict[str, Any]],
+    status_after: dict[str, str],
+    *,
+    dry_run: bool,
+) -> bool:
+    """Whether the article is still approved after this rollback (a dry run plans the status)."""
+    if dry_run:
+        row = {**rows[name], "status": status_after[name]}
+    else:
+        row = be.get_article(name)
+    return bool(be.approval_current(row))
+
+
 def _approval_gate(
     be: Any, u: dict[str, Any], rows: dict[str, dict[str, Any]], *, dry_run: bool
 ) -> str | None:
@@ -153,18 +173,8 @@ def _undo_unpublish(
         if approved_before and u.get("previous_approved_by") == ADMIN:
             reason = _approval_gate(be, u, rows, dry_run=dry_run)
             if reason is not None:
-                # the approval is not restored, so the article stays unpublished
+                # not restored and not written: a staff republication keeps its status and approval
                 report["content_changed"].append({"name": name, "reason": reason})
-                _restore_status(
-                    be,
-                    name,
-                    PUBLISHED,
-                    u["new_status"],
-                    rows,
-                    status_after,
-                    report,
-                    dry_run=dry_run,
-                )
                 continue
         _restore_status(
             be, name, u["new_status"], target, rows, status_after, report, dry_run=dry_run
@@ -262,6 +272,7 @@ def run_rollback(be: Any, source: dict[str, Any], *, dry_run: bool) -> dict[str,
         "approval_already_current": [],
         "approval_skipped": [],
         "approval_left_in_place": [],
+        "approval_already_revoked": [],
         "categories_left_in_place": [],
         "warnings": [],
         "errors": [],
@@ -285,8 +296,14 @@ def run_rollback(be: Any, source: dict[str, Any], *, dry_run: bool) -> dict[str,
             if entry["phase"] == "approvals"
             for a in entry.get("approved", [])
         ]
-        left = sorted({n for n in approved if status_after.get(n) == PUBLISHED})
+        published = sorted({n for n in approved if status_after.get(n) == PUBLISHED})
+        left = [
+            n
+            for n in published
+            if _approval_still_current(be, n, rows, status_after, dry_run=dry_run)
+        ]
         report["approval_left_in_place"] = left
+        report["approval_already_revoked"] = [n for n in published if n not in left]
         if left:
             report["warnings"].append(
                 "approval given by the load is still in place for Published articles "
