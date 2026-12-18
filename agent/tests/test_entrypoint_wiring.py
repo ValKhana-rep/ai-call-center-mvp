@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from receptionist import agent
+from receptionist.call_binding import CallBinding
 from receptionist.config import ConfigError
 from receptionist.spend import CallSpendGuard
 from receptionist.transcript import TranscriptWriter
