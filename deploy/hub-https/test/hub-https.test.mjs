@@ -1,19 +1,21 @@
-// Hermetic tests for deploy/hub-https: argument handling for secure-context.mjs, and the argument, env-file,
-// port, Serve, nginx, service and report behaviour of check.sh. No network, no browser, no real Tailscale.
-// check.sh runs against a fake `tailscale` placed first on PATH; the fake returns fixture JSON.
+// Hermetic tests for deploy/hub-https: argument handling for secure-context.mjs (including the route gate, with an
+// injected fake browser), the mount helpers copied from RUNBOOK.md (run against a fake tailscale), and the argument,
+// env-file, port, Serve, listener, nginx, service and report behaviour of check.sh. No network, no browser, no real
+// Tailscale. check.sh runs against a fake `tailscale` and a fake `ss` placed first on PATH; they return fixtures.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { parseArgs, UsageError } from "../secure-context.mjs";
+import { parseArgs, UsageError, routeMatches, runCheck } from "../secure-context.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CHECK_SH = join(HERE, "..", "check.sh");
 const SECURE_CONTEXT = join(HERE, "..", "secure-context.mjs");
+const RUNBOOK = join(HERE, "..", "RUNBOOK.md");
 const BASH = process.env.BASH_BIN || "bash";
 
 function toBashPath(p) {
@@ -22,13 +24,16 @@ function toBashPath(p) {
 
 const shq = (p) => `'${toBashPath(p)}'`;
 
-// Fake `tailscale`: `serve status` and `funnel status` only. Any other call fails, so nothing is mutated.
-function makeShim({ serve = "{}", serveFail = false, funnel = "", funnelFail = false } = {}) {
+// Fake `tailscale` (serve/funnel status only; any other call fails, so nothing is mutated) and fake `ss`
+// (prints the fixture listing, or fails). Both live in one directory placed first on PATH.
+function makeShim({ serve = "{}", serveFail = false, funnel = "", funnelFail = false, ss = "", ssFail = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "hub-https-shim-"));
   const serveFile = join(dir, "serve.json");
   const funnelFile = join(dir, "funnel.txt");
+  const ssFile = join(dir, "ss.txt");
   writeFileSync(serveFile, serve);
   writeFileSync(funnelFile, funnel);
+  writeFileSync(ssFile, ss);
   const body = [
     "#!/usr/bin/env bash",
     'if [ "$1 $2" = "serve status" ]; then',
@@ -41,11 +46,13 @@ function makeShim({ serve = "{}", serveFail = false, funnel = "", funnelFail = f
     "",
   ].join("\n");
   writeFileSync(join(dir, "tailscale"), body, { mode: 0o755 });
+  const ssBody = ssFail ? "#!/usr/bin/env bash\nexit 1\n" : `#!/usr/bin/env bash\ncat ${shq(ssFile)}\n`;
+  writeFileSync(join(dir, "ss"), ssBody, { mode: 0o755 });
   return dir;
 }
 
-function shimEnv(shimDir) {
-  const env = { ...process.env };
+function shimEnv(shimDir, extra = {}) {
+  const env = { ...process.env, ...extra };
   const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
   env[key] = shimDir + delimiter + (env[key] || "");
   return env;
@@ -95,18 +102,25 @@ function checkAfter(env, shimDir) {
   return parseReport(runBash([toBashPath(CHECK_SH), "--phase", "after", "--env", env], { shimDir }));
 }
 
-// Serve status JSON as tailscale reports it: Web keys are "host:port" and handlers map path -> { Proxy }.
-function serveJson({ hub = "localhost", acc = "59871", mounts = null, t3 = null } = {}) {
-  const web = {};
+// Serve status JSON as tailscale reports it. Web keys are "host:port" with Handlers path -> { Proxy }. TCP keys are
+// ports: { HTTPS: true } for a Serve HTTPS listener, or { TCPForward } for a TCP forward. Foreground sessions sit
+// under Foreground, each with its own Web and TCP.
+function serveJson({ hub = "localhost", acc = "59871", mounts = null, accTcp, t3 = null, t3Tcp = true, fg = null } = {}) {
+  const doc = { TCP: {}, Web: {}, AllowFunnel: {} };
   if (mounts) {
-    const handlers = {};
-    for (const [p, target] of mounts) handlers[p] = { Proxy: target };
-    web[`${hub}:${acc}`] = { Handlers: handlers };
+    doc.Web[`${hub}:${acc}`] = { Handlers: Object.fromEntries(mounts.map(([p, t]) => [p, { Proxy: t }])) };
+    doc.TCP[acc] = accTcp === undefined ? { HTTPS: true } : accTcp;
   }
-  if (t3) web[`${t3.host}:443`] = { Handlers: { "/": { Proxy: t3.target } } };
-  const tcp = t3 ? { 443: { HTTPS: true } } : {};
-  return JSON.stringify({ TCP: tcp, Web: web, AllowFunnel: {} });
+  if (accTcp !== undefined && !mounts) doc.TCP[acc] = accTcp;
+  if (t3) {
+    doc.Web[`${t3.host}:443`] = { Handlers: { "/": { Proxy: t3.target } } };
+    if (t3Tcp) doc.TCP["443"] = { HTTPS: true };
+  }
+  if (fg) doc.Foreground = { sess: fg };
+  return JSON.stringify(doc);
 }
+
+const T3 = { host: "old.example.test", target: "http://127.0.0.1:3000" };
 
 const ACC_MOUNTS = [
   ["/", "http://127.0.0.1:8101"],
@@ -130,6 +144,17 @@ const ACC_ENTRIES = [
   ["WORKER_TOKEN_PATH", "/token"],
   ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8105"],
 ];
+
+// Same mount plan without the origin: the Serve tests then skip the network checks, so they run fast.
+const SERVE_ENTRIES = ACC_ENTRIES.filter(([k]) => k !== "ACC_HTTPS_ORIGIN");
+
+const WORKER_ENTRIES = [
+  ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8095"],
+  ["WORKER_HOLD_TARGET", "http://127.0.0.1:8096"],
+  ["WORKER_TOKEN_TARGET", "http://127.0.0.1:8097"],
+];
+
+const LOOPBACK_LISTING = "LISTEN 0 128 127.0.0.1:8095 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:8096 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:8097 0.0.0.0:*\n";
 
 // ---- secure-context.mjs argument handling ------------------------------------------------------
 
@@ -173,6 +198,64 @@ test("secure-context.mjs exits 2 on a usage error and prints no argument value",
   assert.equal(r.status, 2);
   assert.equal(r.stdout, "");
   assert.ok(!r.stderr.includes("marker-value"), "usage message must not echo the URL");
+});
+
+// ---- finding 5: the route gate runs before the secure-context and microphone checks ------------------
+
+test("routeMatches passes only a 2xx response whose final URL is exactly the expected URL", () => {
+  const u = "https://h.test:59871/azure";
+  assert.equal(routeMatches({ expectedUrl: u, status: 200, finalUrl: u }), true);
+  assert.equal(routeMatches({ expectedUrl: u, status: 204, finalUrl: u }), true);
+  assert.equal(routeMatches({ expectedUrl: u, status: 404, finalUrl: u }), false, "a 404 page is never the route");
+  assert.equal(routeMatches({ expectedUrl: u, status: 302, finalUrl: u }), false, "a redirect is never the route");
+  assert.equal(routeMatches({ expectedUrl: u, status: 401, finalUrl: u }), false);
+  assert.equal(routeMatches({ expectedUrl: u, status: 200, finalUrl: "https://h.test:59871/login" }), false);
+  assert.equal(routeMatches({ expectedUrl: u, status: 200, finalUrl: u + "/" }), false, "a trailing slash is a different route");
+  assert.equal(routeMatches({ expectedUrl: u, status: 0, finalUrl: u }), false, "no response is not a route");
+});
+
+// Fake browser: records whether the page was evaluated (the secure-context and microphone checks).
+function fakeChromium({ status, finalUrl, evalResult = { isSecureContext: true, getUserMedia: true, errorName: "" } }) {
+  const log = { evaluated: 0, closed: 0 };
+  const page = {
+    goto: async () => ({ status: () => status }),
+    url: () => finalUrl,
+    evaluate: async () => {
+      log.evaluated += 1;
+      return evalResult;
+    },
+  };
+  const context = { grantPermissions: async () => {}, newPage: async () => page };
+  const browser = { newContext: async () => context, close: async () => { log.closed += 1; } };
+  return { chromium: { launch: async () => browser }, log };
+}
+
+test("runCheck refuses a 404 before the secure-context and microphone checks run", async () => {
+  const url = "https://h.test:59871/";
+  const { chromium, log } = fakeChromium({ status: 404, finalUrl: url });
+  const r = await runCheck(url, { chromium });
+  assert.equal(r.routeOk, false);
+  assert.equal(r.isSecureContext, false);
+  assert.equal(log.evaluated, 0, "the browser checks must not run on a failed route");
+  assert.equal(log.closed, 1, "the browser is still closed");
+});
+
+test("runCheck refuses a login redirect (final URL differs) before the browser checks run", async () => {
+  const url = "https://h.test:59871/azure";
+  const { chromium, log } = fakeChromium({ status: 200, finalUrl: "https://h.test:59871/login?redirect=/azure" });
+  const r = await runCheck(url, { chromium });
+  assert.equal(r.routeOk, false);
+  assert.equal(log.evaluated, 0);
+});
+
+test("runCheck runs the browser checks only on the exact 2xx route", async () => {
+  const url = "https://h.test:59871/azure";
+  const { chromium, log } = fakeChromium({ status: 200, finalUrl: url });
+  const r = await runCheck(url, { chromium });
+  assert.equal(log.evaluated, 1);
+  assert.equal(r.routeOk, true);
+  assert.equal(r.isSecureContext, true);
+  assert.equal(r.getUserMedia, true);
 });
 
 // ---- check.sh: syntax, argument and env-file handling -----------------------------------------
@@ -221,7 +304,7 @@ test("hub-https.env.example keys match the check.sh allowlist exactly and hold p
   const keys = exampleEntries.map((m) => m[1]).sort();
   assert.deepEqual(keys, allowed);
   for (const [, key, value] of exampleEntries) {
-    const ok = /CHANGE_ME/.test(value) || value === "" || /^(not-run|443|14)$/.test(value);
+    const ok = /CHANGE_ME/.test(value) || value === "" || /^(not-run|14)$/.test(value);
     assert.ok(ok, `${key} must be a placeholder or a documented default`);
   }
 });
@@ -254,6 +337,406 @@ test("every curl call uses -q (no config file) and passes the URL after --", () 
   }
 });
 
+// ---- finding 1: --print-key validates the ACC port, mount paths and loopback targets ------------------
+
+test("finding 1: --print-key refuses ACC_HTTPS_PORT 443, non-numeric, out-of-range and empty values", () => {
+  const dir = envDir();
+  for (const [value, label] of [["443", "443"], ["0443", "443 with a leading zero"], ["abc", "non-numeric"], ["70000", "out of range"], ["", "empty"]]) {
+    const env = writeEnv(dir, [["ACC_HTTPS_PORT", value]], `port-${label.replace(/\W/g, "")}.env`);
+    const r = runBash([toBashPath(CHECK_SH), "--env", env, "--print-key", "ACC_HTTPS_PORT"]);
+    assert.equal(r.status, 2, `${label} must exit 2`);
+    assert.equal(r.stdout, "", `${label} must print nothing`);
+    if (value !== "") assert.ok(!r.stderr.includes(value), "the refused value is not echoed");
+  }
+});
+
+test("finding 1: --print-key refuses an invalid mount path, the root for a non-desk key, and a public target", () => {
+  const dir = envDir();
+  for (const [key, value] of [
+    ["AZURE_HAVEN_PATH", "/a/../b"],
+    ["AZURE_HAVEN_PATH", "/"],
+    ["WORKER_HOLD_PATH", "/x/"],
+    ["WORKER_TOKEN_PATH", "/a//b"],
+    ["WORKER_HANDOFF_TARGET", "http://public.example.test:8103"],
+    ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:99999"],
+    ["PREVIEW_DESK_TARGET", "https://127.0.0.1:8101"],
+  ]) {
+    const env = writeEnv(dir, [[key, value]], `${key}-${value.replace(/\W/g, "")}.env`);
+    const r = runBash([toBashPath(CHECK_SH), "--env", env, "--print-key", key]);
+    assert.equal(r.status, 2, `${key}=${value} must be refused`);
+    assert.equal(r.stdout, "", `${key} must print nothing when refused`);
+  }
+  const good = writeEnv(dir, [["AZURE_HAVEN_PATH", "/azure"], ["WORKER_HANDOFF_TARGET", "http://127.0.0.1:8103/"]], "good.env");
+  const ok1 = runBash([toBashPath(CHECK_SH), "--env", good, "--print-key", "AZURE_HAVEN_PATH"]);
+  assert.equal(ok1.stdout, "/azure\n");
+  const ok2 = runBash([toBashPath(CHECK_SH), "--env", good, "--print-key", "WORKER_HANDOFF_TARGET"]);
+  assert.equal(ok2.stdout, "http://127.0.0.1:8103/\n");
+});
+
+test("finding 1: the runbook preflight gates every Serve command, and the journal is only ever appended to", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  const gate = runbook.indexOf("PREFLIGHT_OK=1");
+  assert.ok(gate > 0, "preflight must set PREFLIGHT_OK=1");
+  const firstCall = runbook.match(/^\s*acc_add_mount .*$/m);
+  assert.ok(firstCall, "the runbook must call acc_add_mount");
+  assert.ok(gate < firstCall.index, "the preflight must come before the first acc_add_mount call");
+  assert.doesNotMatch(runbook, /(^|[^>])>\s*"?\$(\{?SNAP_DIR\}?\/acc-mounts|ACC_JOURNAL)/m, "the journal is never truncated");
+  assert.doesNotMatch(runbook, /^\s*tailscale serve reset\b/m, "reset is named only in prose, never as a command");
+  assert.doesNotMatch(runbook, /--https="?\$ACC_HTTPS_PORT"? off\n/, "no port-wide off");
+  assert.doesNotMatch(runbook, /T3_HTTPS_PORT|WORKER_LOOPBACK_PORTS/, "port 443 and the worker list are not settings");
+});
+
+// The runbook's helper block, run for real against a fake tailscale.
+function runbookHelperBlock() {
+  const md = readFileSync(RUNBOOK, "utf8");
+  const blocks = [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const block = blocks.find((b) => b.includes("acc_add_mount()"));
+  assert.ok(block, "helper block not found in the runbook");
+  return block;
+}
+
+// Runs `script` after the helper block, with a fake tailscale that logs its arguments.
+//   status: what `tailscale serve status --json` prints. tsFail: a path whose `off` fails.
+function helperRun(script, { port = "59871", preflight = "1", journal = "", status = "{}", tsFail = "", noJournal = false } = {}) {
+  const dir = envDir();
+  const helpers = join(dir, "helpers.sh");
+  writeFileSync(helpers, runbookHelperBlock());
+  const journalFile = join(dir, "journal.txt");
+  if (!noJournal) writeFileSync(journalFile, journal);
+  const statusFile = join(dir, "status.json");
+  writeFileSync(statusFile, status);
+  const logFile = join(dir, "ts.log");
+  const shimDir = mkdtempSync(join(tmpdir(), "hub-https-ts-"));
+  writeFileSync(join(shimDir, "tailscale"), [
+    "#!/usr/bin/env bash",
+    `echo "$*" >> ${shq(logFile)}`,
+    `if [ "$1 $2" = "serve status" ]; then cat ${shq(statusFile)}; exit $?; fi`,
+    'if [ -n "$TS_FAIL" ] && [[ "$*" == *" $TS_FAIL off"* ]]; then exit 1; fi',
+    "exit 0",
+    "",
+  ].join("\n"), { mode: 0o755 });
+  const pre = `export PREFLIGHT_OK=${preflight} ACC_HTTPS_PORT=${port} ACC_JOURNAL=${shq(journalFile)}; . ${shq(helpers)}; `;
+  const r = spawnSync(BASH, ["-c", pre + script], {
+    encoding: "utf8",
+    timeout: 60000,
+    env: shimEnv(shimDir, { TS_FAIL: tsFail }),
+  });
+  return {
+    r,
+    log: () => (existsSync(logFile) ? readFileSync(logFile, "utf8") : ""),
+    journal: () => (existsSync(journalFile) ? readFileSync(journalFile, "utf8") : null),
+  };
+}
+
+test("finding 1: the add helper refuses port 443 and a non-numeric port before any tailscale call", () => {
+  for (const port of ["443", "0443", "abc"]) {
+    const h = helperRun("acc_add_mount / http://127.0.0.1:8101", { port });
+    assert.notEqual(h.r.status, 0, `port ${port} must be refused`);
+    assert.equal(h.log(), "", `port ${port} must never reach tailscale`);
+    assert.match(h.r.stderr, /refused/);
+  }
+});
+
+test("finding 1: the add helper refuses an invalid path or a non-loopback target before any tailscale call", () => {
+  for (const [path, target] of [
+    ["/a/../b", "http://127.0.0.1:8101"],
+    ["/x/", "http://127.0.0.1:8101"],
+    ["/ok", "http://public.example.test:8101"],
+    ["", "http://127.0.0.1:8101"],
+    ["/ok", ""],
+  ]) {
+    const h = helperRun(`acc_add_mount "${path}" "${target}"`);
+    assert.notEqual(h.r.status, 0, `${path} ${target} must be refused`);
+    assert.equal(h.log(), "", `${path} ${target} must never reach tailscale`);
+  }
+});
+
+test("finding 1: the helpers refuse everything when the preflight did not pass", () => {
+  const add = helperRun("acc_add_mount /ok http://127.0.0.1:8101", { preflight: "0" });
+  assert.notEqual(add.r.status, 0);
+  assert.equal(add.log(), "");
+  const rm = helperRun("acc_remove_mounts", { preflight: "0", journal: "/ok\n" });
+  assert.notEqual(rm.r.status, 0);
+  assert.equal(rm.log(), "");
+});
+
+test("finding 1: a successful add is journaled by appending; the earlier journal is kept", () => {
+  const h = helperRun("acc_add_mount /new http://127.0.0.1:8102", { journal: "/old\n" });
+  assert.equal(h.r.status, 0, h.r.stderr);
+  assert.equal(h.journal(), "/old\n/new\n", "the journal is appended to, never truncated");
+  assert.match(h.log(), /^serve --bg --https=59871 --set-path \/new http:\/\/127\.0\.0\.1:8102$/m);
+});
+
+test("finding 1: rollback skips blank and whitespace-only lines, offs only paths Serve still has, and never resets", () => {
+  const status = JSON.stringify({ Web: { "localhost:59871": { Handlers: { "/": { Proxy: "http://127.0.0.1:8101" }, "/hold": { Proxy: "http://127.0.0.1:8104" } } } } });
+  const journal = "/\n\n   \n/hold\n/gone\n";
+  const h = helperRun("acc_remove_mounts", { journal, status });
+  assert.equal(h.r.status, 0, h.r.stderr);
+  const lines = h.log().split("\n").filter(Boolean);
+  assert.ok(lines.filter((l) => l.startsWith("serve status")).every((l) => l === "serve status --json"), "only status reads are logged as status");
+  assert.deepEqual(
+    lines.filter((l) => !l.startsWith("serve status")).sort(),
+    ["serve --https=59871 --set-path / off", "serve --https=59871 --set-path /hold off"].sort(),
+    "blank lines are skipped, /gone is absent so it is skipped, and each present path gets its own off",
+  );
+  assert.doesNotMatch(h.log(), /reset/);
+  assert.equal(h.journal(), journal, "rollback leaves the journal as it was");
+});
+
+test("finding 1: rollback keeps going after one off fails, and then reports the failure", () => {
+  const status = JSON.stringify({ Web: { "localhost:59871": { Handlers: { "/": { Proxy: "http://127.0.0.1:8101" }, "/hold": { Proxy: "http://127.0.0.1:8104" } } } } });
+  const h = helperRun("acc_remove_mounts", { journal: "/\n/hold\n", status, tsFail: "/" });
+  assert.notEqual(h.r.status, 0, "a failed off must make the rollback fail");
+  assert.match(h.log(), /set-path \/hold off/, "the later path is still attempted");
+});
+
+test("finding 1: rollback stops with nothing removed when Serve status cannot be read", () => {
+  const h = helperRun("acc_remove_mounts", { journal: "/\n", status: "not json at all" });
+  assert.notEqual(h.r.status, 0);
+  assert.equal(h.log().includes(" off"), false, "no off command runs on an unreadable status");
+});
+
+test("finding 1: rollback refuses when the journal is missing", () => {
+  const h = helperRun("acc_remove_mounts", { noJournal: true });
+  assert.notEqual(h.r.status, 0);
+  assert.equal(h.log(), "");
+});
+
+// ---- finding 2: the nginx source is the template, snapshotted and mounted, and verified before app mounts --
+
+test("finding 2: the runbook snapshots and mounts the real nginx template, not the rendered file", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  assert.match(runbook, /cat \/templates\/nginx\/frappe\.conf\.template > "\$SNAP_DIR\/nginx-template\.before\.conf"/);
+  assert.match(runbook, /- \$\{HOME\}\/acc-hub-https\/nginx\/frappe\.conf\.template:\/templates\/nginx\/frappe\.conf\.template:ro/);
+  assert.match(runbook, /FRAPPE_COMPOSE\+=\(-f "\$HDR_OVERLAY"\)/);
+  assert.match(runbook, /plain restart does not add a mount/);
+  // The restore goes to the same source, never to the default.conf file the earlier draft used.
+  assert.doesNotMatch(runbook, /default\.conf/);
+  assert.match(runbook, /cp "\$SNAP_DIR\/nginx-template\.before\.conf" "\$HOME\/acc-hub-https\/nginx\/frappe\.conf\.template"/);
+});
+
+test("finding 2: the nginx dump is verified (header gate) before the first application mount", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  const snapshot = runbook.indexOf("nginx-template.before.conf");
+  const dump = runbook.indexOf('nginx -T > "$SNAP_DIR/nginx-effective.conf"');
+  const recreate = runbook.indexOf('up -d --no-deps frontend');
+  const gate = runbook.indexOf("**(d) Header gate");
+  const firstAppMount = runbook.match(/^acc_add_mount \/ "\$PREVIEW_DESK_TARGET"/m);
+  assert.ok(snapshot > 0 && dump > 0 && recreate > 0 && gate > 0, "every step must exist");
+  assert.ok(firstAppMount, "the Preview Desk mount must exist");
+  assert.ok(snapshot < recreate && recreate < dump && dump < gate, "snapshot, recreate, dump and gate run in that order");
+  assert.ok(gate < firstAppMount.index, "the header gate runs before any application mount");
+  assert.match(runbook.slice(gate, firstAppMount.index), /proxy_locations_failing/);
+});
+
+test("finding 2: a location that inherits X-Forwarded-For or an identity header fails the nginx check", () => {
+  const dir = envDir();
+  const conf = join(dir, "inherit.conf");
+  writeFileSync(conf, "server {\n  location /a {\n    proxy_pass http://127.0.0.1:1;\n    proxy_set_header Tailscale-User-Login \"\";\n  }\n}\n");
+  const report = parseReport(runBash([toBashPath(CHECK_SH), "--phase", "after", "--env", writeEnv(dir, [["NGINX_LIVE_CONF_FILE", toBashPath(conf)]])]));
+  assert.equal(report.checks.nginx_forwarded_for.ok, false);
+  assert.equal(report.checks.nginx_forwarded_for.details.proxy_locations_failing, 1);
+});
+
+// ---- finding 3: Serve verification: occupied ports, the 443 handler, HTTPS transport and foreground sessions ----
+
+test("finding 3: a TCP forward on the ACC port is a port conflict in the before phase", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, SERVE_ENTRIES);
+  const shim = makeShim({ serve: serveJson({ acc: "59871", accTcp: { TCPForward: "127.0.0.1:9" } }) });
+  const report = checkBefore(env, shim);
+  assert.equal(report.checks.acc_serve_handlers.ok, false);
+  assert.ok(report.checks.acc_serve_handlers.details.acc_port_handlers > 0);
+  assert.equal(report.overall_ok, false);
+});
+
+test("finding 3: a foreground web handler on the ACC port is a port conflict in the before phase", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, SERVE_ENTRIES);
+  const fg = { Web: { "localhost:59871": { Handlers: { "/x": { Proxy: "http://127.0.0.1:9" } } } } };
+  const report = checkBefore(env, makeShim({ serve: serveJson({ fg }) }));
+  assert.equal(report.checks.acc_serve_handlers.ok, false);
+  assert.equal(report.checks.acc_serve_handlers.details.foreground_on_acc_port, 1);
+});
+
+test("finding 3: a foreground handler on the ACC port fails the exact mount map in the after phase", () => {
+  const dir = envDir();
+  const before = join(dir, "before-fg.json");
+  writeFileSync(before, serveJson({ t3: T3 }));
+  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "fg-after.env");
+  const fg = { Web: { "localhost:59871": { Handlers: { "/x": { Proxy: "http://127.0.0.1:9" } } } } };
+  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS, fg }) }));
+  assert.equal(report.checks.acc_serve_handlers.ok, false);
+  assert.equal(report.checks.acc_serve_handlers.details.mounts_match_env, false);
+});
+
+test("finding 3: the ACC port must use HTTPS transport: a TCP forward with the exact mounts fails", () => {
+  const dir = envDir();
+  const before = join(dir, "before-tcp.json");
+  writeFileSync(before, serveJson({ t3: T3 }));
+  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "tcp-after.env");
+  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS, accTcp: { TCPForward: "127.0.0.1:9" } }) }));
+  assert.equal(report.checks.acc_serve_handlers.ok, false);
+  assert.equal(report.checks.acc_serve_handlers.details.https_transport, false);
+  assert.equal(report.checks.acc_serve_handlers.details.mounts_match_env, false);
+});
+
+test("finding 3: the ACC port must have an HTTPS listener entry at all", () => {
+  const dir = envDir();
+  const before = join(dir, "before-notls.json");
+  writeFileSync(before, serveJson({ t3: T3 }));
+  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "notls-after.env");
+  const doc = JSON.parse(serveJson({ t3: T3, mounts: ACC_MOUNTS }));
+  delete doc.TCP["59871"];
+  const report = checkAfter(env, makeShim({ serve: JSON.stringify(doc) }));
+  assert.equal(report.checks.acc_serve_handlers.ok, false);
+  assert.equal(report.checks.acc_serve_handlers.details.https_transport, false);
+});
+
+test("finding 3: the 443 handler must EXIST in the before snapshot", () => {
+  const dir = envDir();
+  const before = join(dir, "before-no443.json");
+  writeFileSync(before, serveJson({ mounts: ACC_MOUNTS }));
+  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "no443before.env");
+  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS }) }));
+  assert.equal(report.checks.t3_443_unchanged.ok, false);
+  assert.equal(report.checks.t3_443_unchanged.details.matches_before_snapshot, false);
+});
+
+test("finding 3: the 443 handler must EXIST now, in both phases", () => {
+  const dir = envDir();
+  const before = join(dir, "before-t3.json");
+  writeFileSync(before, serveJson({ t3: T3 }));
+  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "no443now.env");
+  const after = checkAfter(env, makeShim({ serve: serveJson({ mounts: ACC_MOUNTS }) }));
+  assert.equal(after.checks.t3_443_unchanged.ok, false);
+  assert.equal(after.checks.t3_443_unchanged.details.matches_before_snapshot, "handler-missing");
+  const pre = checkBefore(writeEnv(dir, SERVE_ENTRIES, "no443pre.env"), makeShim({ serve: serveJson({ mounts: null }) }));
+  assert.equal(pre.checks.t3_443_unchanged.ok, false);
+});
+
+test("finding 3: a foreground handler on 443 changes the 443 digest and fails the check", () => {
+  const dir = envDir();
+  const before = join(dir, "before-fg443.json");
+  writeFileSync(before, serveJson({ t3: T3 }));
+  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "fg443.env");
+  const fg = { Web: { "localhost:443": { Handlers: { "/y": { Proxy: "http://127.0.0.1:9" } } } } };
+  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS, fg }) }));
+  assert.equal(report.checks.t3_443_unchanged.ok, false);
+  assert.equal(report.checks.t3_443_unchanged.details.matches_before_snapshot, false);
+});
+
+test("finding 3: a complete correct after state passes both the 443 and the ACC checks", () => {
+  const dir = envDir();
+  const before = join(dir, "before-good.json");
+  writeFileSync(before, serveJson({ t3: T3 }));
+  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "good-after.env");
+  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS }) }));
+  assert.equal(report.checks.t3_443_unchanged.ok, true);
+  assert.equal(report.checks.t3_443_unchanged.details.matches_before_snapshot, true);
+  assert.equal(report.checks.acc_serve_handlers.ok, true);
+  assert.equal(report.checks.acc_serve_handlers.details.https_transport, true);
+});
+
+test("finding 3: the pinned 443 is not configurable: T3_HTTPS_PORT is an unknown key", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, [["T3_HTTPS_PORT", "8443"]], "t3key.env");
+  const r = runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", env]);
+  assert.equal(r.status, 2);
+  assert.equal(r.stdout, "");
+});
+
+// ---- finding 4: worker ports come from the three worker targets, and every listener read must succeed ----
+
+test("finding 4: an unreadable socket table fails every worker check", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, WORKER_ENTRIES, "ss-fail.env");
+  const report = checkBefore(env, makeShim({ ssFail: true }));
+  assert.equal(report.checks.listeners.ok, false);
+  assert.equal(report.checks.listeners.details.socket_table_readable, false);
+  for (const j of [1, 2, 3]) assert.equal(report.checks.listeners.details[`worker_${j}_listening`], false);
+});
+
+test("finding 4: each worker target port needs a loopback listener, and passes when all are loopback", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, WORKER_ENTRIES, "ss-ok.env");
+  const report = checkBefore(env, makeShim({ ss: LOOPBACK_LISTING }));
+  assert.equal(report.checks.listeners.ok, true);
+  for (const j of [1, 2, 3]) {
+    assert.equal(report.checks.listeners.details[`worker_${j}_listening`], true);
+    assert.equal(report.checks.listeners.details[`worker_${j}_loopback_only`], true);
+  }
+});
+
+test("finding 4: a non-loopback listener on a worker port fails that worker", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, WORKER_ENTRIES, "ss-public.env");
+  const ss = LOOPBACK_LISTING + "LISTEN 0 128 0.0.0.0:8096 0.0.0.0:*\n";
+  const report = checkBefore(env, makeShim({ ss }));
+  assert.equal(report.checks.listeners.ok, false);
+  assert.equal(report.checks.listeners.details.worker_2_loopback_only, false);
+  assert.equal(report.checks.listeners.details.worker_1_loopback_only, true);
+});
+
+test("finding 4: a worker port with no listener fails", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, WORKER_ENTRIES, "ss-missing.env");
+  const ss = LOOPBACK_LISTING.split("\n").filter((l) => !l.includes(":8097")).join("\n") + "\n";
+  const report = checkBefore(env, makeShim({ ss }));
+  assert.equal(report.checks.listeners.ok, false);
+  assert.equal(report.checks.listeners.details.worker_3_listening, false);
+});
+
+test("finding 4: WORKER_LOOPBACK_PORTS is removed, so an env file that still sets it is refused", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, [["WORKER_LOOPBACK_PORTS", "8095"]], "old-worker.env");
+  const r = runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", env]);
+  assert.equal(r.status, 2);
+  assert.equal(r.stdout, "");
+});
+
+test("finding 4: a worker target with an out-of-range port exits 2 before any check runs", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, [["WORKER_HANDOFF_TARGET", "http://127.0.0.1:99999"]], "worker-port.env");
+  const r = runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", env]);
+  assert.equal(r.status, 2);
+  assert.equal(r.stdout, "");
+});
+
+// ---- finding 5: the browser runs only on the planned route paths; the runbook names the Chromium prerequisite ---
+
+test("finding 5: a Desk URL that is not the exact root route never starts the browser", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, ACC_ENTRIES.concat([
+    ["SECURE_CONTEXT_DESK_URL", "https://localhost:59871"],
+    ["SECURE_CONTEXT_WEBSITE_URL", "https://localhost:59871/azure"],
+  ]), "desk-route.env");
+  const report = checkAfter(env, makeShim({ serve: serveJson({ mounts: ACC_MOUNTS }) }));
+  assert.equal(report.checks.secure_context_browser.ok, false);
+  assert.equal(report.checks.secure_context_browser.details.desk.ran, false, "the Desk URL has no trailing slash, so no browser run");
+  assert.equal(report.checks.secure_context_browser.details.desk.route_matches_config, false);
+  assert.equal(report.checks.secure_context_browser.details.website.ran, true, "the website URL matches its route");
+});
+
+test("finding 5: a website URL with a trailing slash does not match the planned route and never runs", () => {
+  const dir = envDir();
+  const env = writeEnv(dir, ACC_ENTRIES.concat([
+    ["SECURE_CONTEXT_DESK_URL", "https://localhost:59871/"],
+    ["SECURE_CONTEXT_WEBSITE_URL", "https://localhost:59871/azure/"],
+  ]), "web-route.env");
+  const report = checkAfter(env, makeShim({ serve: serveJson({ mounts: ACC_MOUNTS }) }));
+  assert.equal(report.checks.secure_context_browser.ok, false);
+  assert.equal(report.checks.secure_context_browser.details.website.ran, false);
+  assert.equal(report.checks.secure_context_browser.details.desk.ran, true);
+});
+
+test("finding 5: the runbook names Chromium or CHROMIUM_EXECUTABLE_PATH as a prerequisite of the browser check", () => {
+  const runbook = readFileSync(RUNBOOK, "utf8");
+  assert.match(runbook, /CHROMIUM_EXECUTABLE_PATH/);
+  assert.match(runbook, /playwright-core install chromium/);
+  assert.match(runbook, /\*\*Prerequisites:\*\*/);
+});
+
 // ---- check.sh report behaviour ----------------------------------------------------------------------
 
 test("check.sh emits valid JSON when ACC_HTTPS_PORT is empty and other port lists are set", () => {
@@ -261,9 +744,8 @@ test("check.sh emits valid JSON when ACC_HTTPS_PORT is empty and other port list
   const env = writeEnv(dir, [
     ["ACC_HTTPS_PORT", ""],
     ["PLAIN_HTTP_PORTS", "8090,8091"],
-    ["WORKER_LOOPBACK_PORTS", "8095"],
-  ]);
-  const report = checkBefore(env);
+  ].concat(WORKER_ENTRIES));
+  const report = checkBefore(env, makeShim({ ss: LOOPBACK_LISTING }));
   const listeners = report.checks.listeners.details;
   assert.equal(typeof listeners.plain_http_1_listening, "boolean");
   assert.equal(typeof listeners.plain_http_2_listening, "boolean");
@@ -276,9 +758,8 @@ test("check.sh valid JSON with an ACC port and plain ports listed after it", () 
   const env = writeEnv(dir, [
     ["ACC_HTTPS_PORT", "59871"],
     ["PLAIN_HTTP_PORTS", "8090"],
-    ["WORKER_LOOPBACK_PORTS", "8095"],
-  ]);
-  const report = checkBefore(env);
+  ].concat(WORKER_ENTRIES));
+  const report = checkBefore(env, makeShim({ ss: LOOPBACK_LISTING }));
   assert.equal(report.checks.listeners.details.acc_https_listening, false);
   assert.equal(typeof report.checks.listeners.details.plain_http_1_listening, "boolean");
 });
@@ -303,7 +784,7 @@ test("before phase skips origin-dependent checks when the ACC origin is not acti
 test("after phase fails t3_443_unchanged when SERVE_BEFORE_JSON is missing", () => {
   const dir = envDir();
   const env = writeEnv(dir, [["SERVE_BEFORE_JSON", toBashPath(join(dir, "no-such-serve-before.json"))]]);
-  const report = checkAfter(env);
+  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3 }) }));
   assert.equal(report.checks.t3_443_unchanged.ok, false);
   assert.equal(report.checks.t3_443_unchanged.details.matches_before_snapshot, "missing-before-snapshot");
 });
@@ -311,14 +792,14 @@ test("after phase fails t3_443_unchanged when SERVE_BEFORE_JSON is missing", () 
 test("after phase fails t3_443_unchanged when SERVE_BEFORE_JSON is not set", () => {
   const dir = envDir();
   const env = writeEnv(dir, [["SERVE_BEFORE_JSON", ""]]);
-  const report = checkAfter(env);
+  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3 }) }));
   assert.equal(report.checks.t3_443_unchanged.ok, false);
 });
 
-test("before phase reports t3_443_unchanged as n/a-before and passes", () => {
+test("before phase reports t3_443_unchanged as n/a-before and passes when the 443 handler exists", () => {
   const dir = envDir();
   const env = writeEnv(dir, [["SERVE_BEFORE_JSON", ""]]);
-  const report = checkBefore(env);
+  const report = checkBefore(env, makeShim({ serve: serveJson({ t3: T3 }) }));
   assert.equal(report.checks.t3_443_unchanged.ok, true);
   assert.equal(report.checks.t3_443_unchanged.details.matches_before_snapshot, "n/a-before");
 });
@@ -401,16 +882,15 @@ test("same-origin paths never accept a redirect or an auth error, even when conf
   }
 });
 
-// ---- findings 1 and 2: ACC port validation, used port, plan, and the 443 hostname ---------------
+// ---- ACC port validation, plan and the 443 hostname ---------------------------------------------------
 
-test("ACC port 443, non-numeric, out of range and equal-to-T3 ports are refused with exit 2", () => {
+test("ACC port 443, non-numeric and out-of-range ports are refused with exit 2", () => {
   const dir = envDir();
   for (const [entries, label] of [
     [[["ACC_HTTPS_PORT", "443"]], "443"],
     [[["ACC_HTTPS_PORT", "abc"]], "non-numeric"],
     [[["ACC_HTTPS_PORT", "70000"]], "out of range"],
-    [[["ACC_HTTPS_PORT", "8443"], ["T3_HTTPS_PORT", "8443"]], "same as T3"],
-    [[["T3_HTTPS_PORT", "x443"]], "invalid T3"],
+    [[["ACC_HTTPS_PORT", "0"]], "zero"],
   ]) {
     const r = runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", writeEnv(dir, entries, `${label.replace(/\W/g, "")}.env`)]);
     assert.equal(r.status, 2, `${label} must exit 2`);
@@ -420,11 +900,11 @@ test("ACC port 443, non-numeric, out of range and equal-to-T3 ports are refused 
 
 test("a used ACC port fails the before phase (existing Serve handler)", () => {
   const dir = envDir();
-  const env = writeEnv(dir, ACC_ENTRIES);
+  const env = writeEnv(dir, SERVE_ENTRIES);
   const shim = makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: [["/", "http://127.0.0.1:9"]] }) });
   const report = checkBefore(env, shim);
   assert.equal(report.checks.acc_serve_handlers.ok, false);
-  assert.equal(report.checks.acc_serve_handlers.details.acc_port_handlers, 1);
+  assert.ok(report.checks.acc_serve_handlers.details.acc_port_handlers > 0);
   assert.equal(report.overall_ok, false);
 });
 
@@ -447,19 +927,19 @@ test("acc_plan requires distinct, normalised mount paths and a loopback origin m
 test("a 443 handler under a different hostname fails t3_443_unchanged", () => {
   const dir = envDir();
   const before = join(dir, "before-443.json");
-  writeFileSync(before, serveJson({ t3: { host: "old.example.test", target: "http://127.0.0.1:3000" } }));
+  writeFileSync(before, serveJson({ t3: T3 }));
   const env = writeEnv(dir, [["SERVE_BEFORE_JSON", toBashPath(before)]]);
 
-  const renamed = checkAfter(env, makeShim({ serve: serveJson({ t3: { host: "new.example.test", target: "http://127.0.0.1:3000" } }) }));
+  const renamed = checkAfter(env, makeShim({ serve: serveJson({ t3: { host: "new.example.test", target: T3.target } }) }));
   assert.equal(renamed.checks.t3_443_unchanged.ok, false, "a handler identical under another hostname must fail");
   assert.equal(renamed.checks.t3_443_unchanged.details.matches_before_snapshot, false);
 
-  const same = checkAfter(env, makeShim({ serve: serveJson({ t3: { host: "old.example.test", target: "http://127.0.0.1:3000" } }) }));
+  const same = checkAfter(env, makeShim({ serve: serveJson({ t3: T3 }) }));
   assert.equal(same.checks.t3_443_unchanged.ok, true);
   assert.equal(same.checks.t3_443_unchanged.details.matches_before_snapshot, true);
 });
 
-// ---- finding 3: every nginx proxy location, identity headers, access log ---------------------
+// ---- nginx: every proxy location, identity headers, access log ---------------------
 
 const GOOD_LOCATION = (path, port) => `  location ${path} {
     proxy_pass http://127.0.0.1:${port};
@@ -509,14 +989,14 @@ test("nginx check passes when every proxy location is correct and no log names t
   assert.equal(leaky.checks.nginx_forwarded_for.details.identity_headers_logged, true);
 });
 
-// ---- findings 4 and 5: numeric validation, valid JSON on failure, fail-closed Serve and Funnel ----
+// ---- numeric validation, valid JSON on failure, fail-closed Serve and Funnel ----
 
 test("numeric configuration is validated before arithmetic and an invalid value exits 2", () => {
   const dir = envDir();
   for (const [entries, label] of [
     [[["CERT_MIN_DAYS", "x1"]], "cert-days"],
     [[["PLAIN_HTTP_PORTS", "80a"]], "plain-port"],
-    [[["WORKER_LOOPBACK_PORTS", "99999"]], "worker-port"],
+    [[["WORKER_HANDOFF_TARGET", "http://127.0.0.1:99999"]], "worker-port"],
   ]) {
     const r = runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", writeEnv(dir, entries, `${label}.env`)]);
     assert.equal(r.status, 2, `${label} must exit 2`);
@@ -542,7 +1022,7 @@ test("an unreachable service reports a string code and reachable false, and the 
 
 test("unreadable Serve status fails the Serve, 443, ACC and Funnel checks (never a default pass)", () => {
   const dir = envDir();
-  const env = writeEnv(dir, ACC_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(join(dir, "missing.json"))]]), "unreadable.env");
+  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(join(dir, "missing.json"))]]), "unreadable.env");
   const failing = makeShim({ serveFail: true });
   const after = checkAfter(env, failing);
   assert.equal(after.checks.serve_status.ok, false);
@@ -550,7 +1030,7 @@ test("unreadable Serve status fails the Serve, 443, ACC and Funnel checks (never
   assert.equal(after.checks.t3_443_unchanged.ok, false);
   assert.equal(after.checks.acc_serve_handlers.ok, false);
 
-  const before = checkBefore(writeEnv(dir, ACC_ENTRIES, "unreadable-before.env"), makeShim({ serve: "not json at all" }));
+  const before = checkBefore(writeEnv(dir, SERVE_ENTRIES, "unreadable-before.env"), makeShim({ serve: "not json at all" }));
   assert.equal(before.checks.serve_status.ok, false);
   assert.equal(before.checks.funnel_off.ok, false);
   assert.equal(before.checks.acc_serve_handlers.ok, false);
@@ -571,54 +1051,45 @@ test("a failed funnel status read fails funnel_off, and 'funnel on' text fails i
   assert.equal(funnelOff.checks.funnel_off.ok, true);
 });
 
-// ---- finding 5: mapping comparison ---------------------------------------------------------------
+// ---- the ACC mount map: exact paths and targets, no extras, exact hostname ----------------------------
 
 test("the ACC mount map must equal the env mapping: exact paths and targets, no extras, exact hostname", () => {
   const dir = envDir();
   const before = join(dir, "before-map.json");
-  writeFileSync(before, "{}");
-  const env = writeEnv(dir, ACC_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "map.env");
+  writeFileSync(before, serveJson({ t3: T3 }));
+  const env = writeEnv(dir, SERVE_ENTRIES.concat([["SERVE_BEFORE_JSON", toBashPath(before)]]), "map.env");
 
-  const match = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: ACC_MOUNTS }) }));
+  const match = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: ACC_MOUNTS, t3: T3 }) }));
   assert.equal(match.checks.acc_serve_handlers.ok, true);
   assert.equal(match.checks.acc_serve_handlers.details.mounts_match_env, true);
 
   const wrongTarget = ACC_MOUNTS.map(([p, t]) => (p === "/hold" ? [p, "http://127.0.0.1:9999"] : [p, t]));
-  const retarget = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: wrongTarget }) }));
+  const retarget = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: wrongTarget, t3: T3 }) }));
   assert.equal(retarget.checks.acc_serve_handlers.ok, false, "a changed target must fail");
 
-  const extra = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: ACC_MOUNTS.concat([["/extra", "http://127.0.0.1:8199"]]) }) }));
+  const extra = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: ACC_MOUNTS.concat([["/extra", "http://127.0.0.1:8199"]]), t3: T3 }) }));
   assert.equal(extra.checks.acc_serve_handlers.ok, false, "an extra mount must fail");
 
-  const hostname = checkAfter(env, makeShim({ serve: serveJson({ hub: "other.example.test", acc: "59871", mounts: ACC_MOUNTS }) }));
+  const hostname = checkAfter(env, makeShim({ serve: serveJson({ hub: "other.example.test", acc: "59871", mounts: ACC_MOUNTS, t3: T3 }) }));
   assert.equal(hostname.checks.acc_serve_handlers.ok, false, "the same mounts under another hostname must fail");
 });
 
-// ---- finding 6: both secure-context URLs, full paths ----------------------------------------------
+// ---- the secure-context URLs: both surfaces, on their planned routes ----------------------------------
 
-test("check.sh runs secure-context for BOTH the Desk URL and the connected website URL", () => {
+test("check.sh runs secure-context for BOTH the Desk URL and the connected website URL on their routes", () => {
   const dir = envDir();
   const before = join(dir, "sc-before.json");
-  writeFileSync(before, "{}");
+  writeFileSync(before, serveJson({ t3: T3 }));
   const env = writeEnv(dir, ACC_ENTRIES.concat([
     ["SERVE_BEFORE_JSON", toBashPath(before)],
-    ["SECURE_CONTEXT_DESK_URL", "https://desk.example.test/"],
-    ["SECURE_CONTEXT_WEBSITE_URL", "https://site.example.test/azure"],
+    ["SECURE_CONTEXT_DESK_URL", "https://localhost:59871/"],
+    ["SECURE_CONTEXT_WEBSITE_URL", "https://localhost:59871/azure"],
   ]), "sc.env");
-  const report = checkAfter(env, makeShim({ serve: serveJson({ hub: "localhost", acc: "59871", mounts: ACC_MOUNTS }) }));
+  const report = checkAfter(env, makeShim({ serve: serveJson({ t3: T3, mounts: ACC_MOUNTS }) }));
   const sc = report.checks.secure_context_browser;
   assert.equal(sc.ok, false, "the browser cannot run here, so the check must fail, not pass");
   assert.equal(sc.details.desk.ran, true, "the Desk URL must be run");
   assert.equal(sc.details.website.ran, true, "the website URL must be run");
   assert.equal(sc.details.desk.isSecureContext, false);
-});
-
-test("acceptance lines and the static checks cover both surfaces in the runbook", () => {
-  const runbook = readFileSync(join(HERE, "..", "RUNBOOK.md"), "utf8");
-  assert.match(runbook, /Both secure-context URLs pass/);
-  assert.match(runbook, /public build is inert/);
-  assert.match(runbook, /plain-HTTP ports expose no worker entry point/);
-  assert.match(runbook, /\*\*A rename is not part of this runbook\.\*\*/);
-  assert.doesNotMatch(runbook, /set -a; \. "\$ENV_FILE"/);
-  assert.doesNotMatch(runbook, /--https="\$ACC_HTTPS_PORT" off\n/);
+  assert.equal(sc.details.desk.route_ok, false);
 });

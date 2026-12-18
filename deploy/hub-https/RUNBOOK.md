@@ -6,26 +6,91 @@
 
 - **Adds:** tailnet-only HTTPS handlers on one separate port (`ACC_HTTPS_PORT`) for the Preview Desk, the connected Azure Haven path, and same-origin proxy paths to the voice worker's loopback endpoints (handoff, hold, call-token).
 - **Does not:** change the T3 Code HTTPS handler on 443; use Funnel; add port forwarding or public DNS; close the plain-HTTP tailnet ports (they stay until acceptance); rename the machine.
+- **Port 443 is pinned.** It belongs to T3 Code. `check.sh` hard-codes it, `ACC_HTTPS_PORT` may never be 443, and no command in this runbook adds, changes or removes anything on 443. Rollback removes only the ACC mounts this runbook recorded.
 - **Tailnet-wide settings:** MagicDNS and HTTPS certificates apply to every device on the tailnet, not just this change.
 
-Config values come from an env file **outside the repository** (see `hub-https.env.example`). The env file is **never sourced**. Each value is read one key at a time with the same data-only parser that `check.sh` uses. Run these commands from the repository root:
+Config values come from an env file **outside the repository** (see `hub-https.env.example`). The env file is **never sourced**. Each value is read one key at a time with the same data-only parser that `check.sh` uses, and `check.sh --print-key` validates it before printing. Run these commands from the repository root.
+
+## 0a. Preflight (run first, before any `tailscale serve` command)
 
 ```bash
 export ENV_FILE="$HOME/acc-hub-https/hub-https.env"      # chmod 600, outside the repo
 export SNAP_DIR="$HOME/acc-hub-https/snapshot"          # outside the repo
 umask 077
+PREFLIGHT_OK=1
 mkdir -p -m 700 "$SNAP_DIR"
-[ "$(stat -c %a "$SNAP_DIR")" = 700 ] || echo "STOP: snapshot directory is not mode 700"
+[ "$(stat -c %a "$SNAP_DIR")" = 700 ] || { echo "STOP: snapshot directory is not mode 700"; PREFLIGHT_OK=0; }
 envget() { bash deploy/hub-https/check.sh --env "$ENV_FILE" --print-key "$1"; }
 for k in HUB_TAILNET_NAME ACC_HTTPS_PORT ACC_HTTPS_ORIGIN SITE_NAME \
          PREVIEW_DESK_TARGET AZURE_HAVEN_PATH AZURE_HAVEN_TARGET \
          WORKER_HANDOFF_PATH WORKER_HANDOFF_TARGET WORKER_HOLD_PATH WORKER_HOLD_TARGET \
          WORKER_TOKEN_PATH WORKER_TOKEN_TARGET; do
-  printf -v "$k" '%s' "$(envget "$k")"
+  if v="$(envget "$k")"; then printf -v "$k" '%s' "$v"; else echo "STOP: $k is missing or invalid (value not shown)"; PREFLIGHT_OK=0; fi
 done
+ACC_JOURNAL="$SNAP_DIR/acc-mounts-added.txt"
+touch "$ACC_JOURNAL" && chmod 600 "$ACC_JOURNAL"       # creates the journal only; it is appended to, never truncated
+[ "$PREFLIGHT_OK" = 1 ] || echo "STOP: PREFLIGHT_OK is 0. Run no tailscale serve command until it is 1."
 ```
 
+Each `envget` call refuses a value that fails validation (the ACC port must be numeric, in range and not 443; mount paths must be valid; targets must be loopback). The output shows only the names of failing keys, never their values. **Nothing in sections 1 to 7 may run a Serve command until `PREFLIGHT_OK` is 1.**
+
 The snapshot files hold live configuration, and `site_config.json` holds secrets. Keep `$SNAP_DIR` out of git and out of any shared folder. Never paste env values, certificate contents or `site_config.json` into a chat, issue or commit.
+
+Mount helpers. Load this block into the shell after preflight. Its only external command is `tailscale serve`. Each helper validates the port and the path (and the target, for an add) before it runs anything, and each refuses 443:
+
+```bash
+acc_port_ok() { # the ACC port: numeric, in range, never 443 (the T3 Code listener)
+  [[ "$ACC_HTTPS_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$ACC_HTTPS_PORT >= 1 && 10#$ACC_HTTPS_PORT <= 65535 && 10#$ACC_HTTPS_PORT != 443 ))
+}
+acc_path_ok() { # "/" (Preview Desk root) or /segment[/segment]*, no trailing slash, no empty or dot segments
+  [[ "$1" == "/" ]] && return 0
+  [[ "$1" =~ ^/[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)*$ ]] || return 1
+  [[ "$1/" != *"/./"* && "$1/" != *"/../"* ]]
+}
+acc_target_ok() { # loopback only
+  [[ "$1" =~ ^http://(127\.0\.0\.1|localhost):([0-9]{1,5})/?$ ]] && (( 10#${BASH_REMATCH[2]} >= 1 && 10#${BASH_REMATCH[2]} <= 65535 ))
+}
+acc_mount_state() { # prints present, absent or unknown for <path> on ACC_HTTPS_PORT (any hostname); prints no status text
+  # The path is passed without its leading slash: Git Bash rewrites a slash-led environment value into a Windows path.
+  tailscale serve status --json 2>/dev/null | ACC_P="$ACC_HTTPS_PORT" ACC_PATH="${1#/}" node -e '
+    let s = "";
+    process.stdin.on("data", (d) => (s += d)).on("end", () => {
+      let out = "unknown";
+      try {
+        const web = JSON.parse(s).Web || {};
+        const want = "/" + process.env.ACC_PATH;
+        const hit = Object.keys(web).some((k) => k.endsWith(":" + process.env.ACC_P) && web[k].Handlers &&
+          Object.prototype.hasOwnProperty.call(web[k].Handlers, want));
+        out = hit ? "present" : "absent";
+      } catch (e) {}
+      process.stdout.write(out);
+    });'
+}
+acc_add_mount() { # acc_add_mount <path> <target>: validates first; records the path only after Serve accepted it
+  [[ "$PREFLIGHT_OK" = 1 ]] || { echo "refused: preflight did not pass" >&2; return 1; }
+  acc_port_ok || { echo "refused: ACC_HTTPS_PORT is not a valid port other than 443" >&2; return 1; }
+  acc_path_ok "$1" || { echo "refused: mount path is invalid (value not shown)" >&2; return 1; }
+  acc_target_ok "$2" || { echo "refused: target is not a loopback address (value not shown)" >&2; return 1; }
+  tailscale serve --bg --https="$ACC_HTTPS_PORT" --set-path "$1" "$2" && printf '%s\n' "$1" >> "$ACC_JOURNAL"
+}
+acc_remove_mounts() { # rolls back only the journal's paths that Serve still has on ACC_HTTPS_PORT; blank lines skipped
+  [[ "$PREFLIGHT_OK" = 1 ]] || { echo "refused: preflight did not pass" >&2; return 1; }
+  acc_port_ok || { echo "refused: ACC_HTTPS_PORT is not a valid port other than 443" >&2; return 1; }
+  [[ -r "$ACC_JOURNAL" ]] || { echo "stop: the journal is missing; compare with serve-before.json instead" >&2; return 1; }
+  local p state failed=0
+  while IFS= read -r p || [[ -n "$p" ]]; do
+    [[ -n "${p//[[:space:]]/}" ]] || continue
+    acc_path_ok "$p" || { echo "stop: a journal line is not a valid path (value not shown)" >&2; return 1; }
+    state="$(acc_mount_state "$p")"
+    case "$state" in
+      absent) echo "already absent: skipped" ;;
+      present) tailscale serve --https="$ACC_HTTPS_PORT" --set-path "$p" off || failed=$((failed + 1)) ;;
+      *) echo "stop: Serve status is unreadable; this pass removed nothing further" >&2; return 1 ;;
+    esac
+  done < "$ACC_JOURNAL"
+  [[ "$failed" -eq 0 ]]
+}
+```
 
 ## 1. Before-snapshot (no change yet)
 
@@ -33,19 +98,22 @@ The snapshot files hold live configuration, and `site_config.json` holds secrets
    ```bash
    bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$SNAP_DIR/check-before.json"
    ```
+   **Gate.** Continue only if the report shows: `acc_plan` ok; `listeners` ok (`socket_table_readable` true); `acc_https_listening` false; `acc_serve_handlers` ok with `acc_port_handlers` 0 and `foreground_on_acc_port` 0; `t3_443_unchanged` ok (the 443 handler exists). Stop on any other failure you did not expect. Sections 3a and later may not start until this gate passes.
 2. Save the Serve config. This is the baseline for the 443 handler and for rollback:
    ```bash
    tailscale serve status --json > "$SNAP_DIR/serve-before.json"
    tailscale funnel status > "$SNAP_DIR/funnel-before.txt" || true
    ```
-3. Snapshot the live-only Hub settings. These are the `site_config` keys (`host_name`, `webserver_host`, `socketio_port`, and the rest of the file) and the nginx config the frontend container loads:
+3. Snapshot the live-only Hub settings and the frontend's nginx **source**. The frontend's entrypoint renders its nginx config from a template at every start, so the template is the source to snapshot and to change. The rendered file is only a result. Confirm the paths first, then snapshot:
    ```bash
+   "${FRAPPE_COMPOSE[@]}" exec -T frontend ls /templates/nginx /etc/nginx/conf.d
    "${FRAPPE_COMPOSE[@]}" exec -T backend cat "sites/${SITE_NAME}/site_config.json" > "$SNAP_DIR/site_config.before.json"
    "${FRAPPE_COMPOSE[@]}" exec -T backend cat sites/common_site_config.json > "$SNAP_DIR/common_site_config.before.json"
-   "${FRAPPE_COMPOSE[@]}" exec -T frontend cat /etc/nginx/conf.d/default.conf > "$SNAP_DIR/nginx-default.before.conf"
+   "${FRAPPE_COMPOSE[@]}" exec -T frontend cat /templates/nginx/frappe.conf.template > "$SNAP_DIR/nginx-template.before.conf"
+   "${FRAPPE_COMPOSE[@]}" exec -T frontend cat /etc/nginx/conf.d/frappe.conf > "$SNAP_DIR/nginx-rendered.before.conf"
    chmod 600 "$SNAP_DIR"/*
    ```
-   `FRAPPE_COMPOSE` is the array defined in `deploy/README.md` §3. Confirm the nginx path first with `"${FRAPPE_COMPOSE[@]}" exec -T frontend ls /etc/nginx/conf.d`. Only the path may differ. Do not print these files.
+   `FRAPPE_COMPOSE` is the array defined in `deploy/README.md` §3. Only a path may differ from these examples. Do not print these files.
 
 Stop here if the before-report shows failures you did not expect.
 
@@ -66,67 +134,90 @@ Certificates for tailnet names come from a public certificate authority, and **C
 3. Check the tailnet access policy (ACL). The HTTPS listener must be reachable only by the intended Preview users and devices. Confirm there is **no Funnel grant** for this machine and no rule that exposes it outside the tailnet.
 4. Record the owner acknowledgements in the change record: CT-log disclosure accepted, and the ACL scope.
 
-## 3a. Header prerequisites (required before any ACC path is used)
+## 3a. Header prerequisites (required before any application mount)
 
-Frappe's auth code trusts the **first** `X-Forwarded-For` value, and Serve forwards tailnet identity headers, which are personal data. None of the four items below is optional. Record the outcome of each in the change record. Record header **names** and yes/no results only, never header values.
+Frappe's auth code trusts the **first** `X-Forwarded-For` value, and Serve forwards tailnet identity headers, which are personal data. Every item below is required, in this order. Record the outcome of each in the change record. Record header **names** and yes/no results only, never header values.
 
-**(a) Capture the installed Serve version's forwarded headers.** Use a synthetic request to a header-echo test:
-1. Start a header-echo listener bound to loopback on a free port. It returns, as plain text, the request header **names** and the request path it received, and never the values.
-2. Add a temporary Serve mount at a scratch path on `ACC_HTTPS_PORT` that points to that listener, and record the scratch path in `$SNAP_DIR/acc-mounts-added.txt` as section 4 does.
-3. From an allowed tailnet device, send one request to the scratch path with a synthetic header, for example `X-Acc-Probe: synthetic-<random>`.
+**(a) Capture the installed Serve version's forwarded headers.** This uses a scratch mount that is removed again before (b) starts:
+1. Start a header-echo listener bound to loopback on a free port. It returns, as plain text, the request header **names** and the request path it received, and never the values. Set `ECHO_TARGET=http://127.0.0.1:PORT` to its address.
+2. Add a scratch mount on the ACC port, then record it in the journal:
+   ```bash
+   SCRATCH="/acc-probe-$(openssl rand -hex 4)"
+   acc_add_mount "$SCRATCH" "$ECHO_TARGET"
+   ```
+3. From an allowed tailnet device, send one request with a synthetic header: `curl -sS -H "X-Acc-Probe: synthetic-$(openssl rand -hex 4)" "$ACC_HTTPS_ORIGIN$SCRATCH/probe"`.
 4. Read the echo. It shows which `Tailscale-User-*` names Serve forwarded, and whether the mount prefix was removed from the path it received. Mount-prefix stripping decides how `SAME_ORIGIN_PATHS` and the worker targets must be written.
-5. Remove the scratch mount with the section 7 off command, then stop the listener.
+5. Remove the scratch mount with the helper, then stop the listener: `acc_remove_mounts`. It removes only journal paths that Serve still has, so the scratch mount goes and nothing else is touched.
 
-**(b) Review the EFFECTIVE nginx config for every proxying location.** Dump it and lock it down:
+**(b) Patch the nginx template (the source), then recreate the frontend.** The frontend renders its nginx config from `/templates/nginx/frappe.conf.template` at each start. That template is built into the image. Editing the rendered file under `/etc/nginx/conf.d/` is lost on the next restart, so do not do it. Instead, mount an edited copy of the template over the source path, outside the repository:
+
+1. Create the working copy from the snapshot, with mode 644 so the container can read it:
+   ```bash
+   mkdir -p -m 700 "$HOME/acc-hub-https/nginx"
+   cp "$SNAP_DIR/nginx-template.before.conf" "$HOME/acc-hub-https/nginx/frappe.conf.template"
+   chmod 644 "$HOME/acc-hub-https/nginx/frappe.conf.template"
+   ```
+2. Edit that working copy. In **every** `location` block that contains `proxy_pass`, the block must contain exactly these lines (replace any `$proxy_add_x_forwarded_for` line with the first one; keep every other line and every other `$` variable as the template has them):
+   ```nginx
+   proxy_set_header X-Forwarded-For $remote_addr;
+   proxy_set_header Tailscale-User-Login "";
+   proxy_set_header Tailscale-User-Name "";
+   proxy_set_header Tailscale-User-Profile-Pic "";
+   ```
+   nginx replaces, and does not merge, an inherited `proxy_set_header` when a location sets its own, so a location that inherits the header is a failure.
+3. Create the overlay file (outside the repository) that mounts the working copy over the source path:
+   ```yaml
+   services:
+     frontend:
+       volumes:
+         - ${HOME}/acc-hub-https/nginx/frappe.conf.template:/templates/nginx/frappe.conf.template:ro
+   ```
+   Save it as `$HOME/acc-hub-https/compose.nginx-header.yaml`, then add it to the compose file list for this runbook:
+   ```bash
+   HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
+   FRAPPE_COMPOSE+=(-f "$HDR_OVERLAY")
+   "${FRAPPE_COMPOSE[@]}" up -d --no-deps frontend
+   ```
+   The recreate is needed once, because a plain restart does not add a mount. The frontend entrypoint then renders the mounted template.
+4. Dump the effective config (read-only) and point `NGINX_LIVE_CONF_FILE` at it in the env file:
+   ```bash
+   "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.conf" 2>/dev/null
+   chmod 600 "$SNAP_DIR/nginx-effective.conf"
+   ```
+   If `check.sh` reports `identity_headers_logged` true, the offending line is in the logging include that the image builds in (`/etc/nginx/snippets/acc_logging.conf`). That is an image change, not a runbook change: stop and report it.
+
+**Open item for the owner (decide before any `refresh.sh` run).** `refresh.sh` and `create-site.sh` recreate or restart the frontend with their own compose file lists. A recreate without `$HDR_OVERLAY` drops the mount, and the image's unpatched template comes back. Until those scripts include the overlay, do not run a frontend recreate through them while this overlay is in use. Record the decision in the change record.
+
+**(c) Identity headers stay out of logs.** This is the same file as (b). No `log_format` or `access_log` may reference `$http_tailscale_*`, and `check.sh` checks it through the dump in (b)4.
+
+**(d) Header gate (required before section 4).** Run the before-check again, now that the nginx source is patched and the scratch mount is gone:
 ```bash
-"${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.conf" 2>/dev/null
-chmod 600 "$SNAP_DIR/nginx-effective.conf"
+bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$SNAP_DIR/check-header-gate.json"
+grep -o '"proxy_locations":[0-9]*\|"proxy_locations_failing":[0-9]*\|"identity_headers_logged":[a-z]*' "$SNAP_DIR/check-header-gate.json"
 ```
-Every `location` that contains `proxy_pass` must set **its own** `proxy_set_header X-Forwarded-For $remote_addr;`. nginx replaces, and does not merge, inherited `proxy_set_header` values when a location sets its own, so a location that inherits the header is a failure.
+Continue only if the output shows `proxy_locations` at least 1, `proxy_locations_failing` 0 and `identity_headers_logged` false. Those three values are the only ones printed. Record them, with the outcome of (a) and the owner's rate-limit statement below, in the change record.
 
-**(c) Strip the identity headers before Frappe, and keep them out of logs.** Every proxying location must also contain:
-```nginx
-proxy_set_header Tailscale-User-Login "";
-proxy_set_header Tailscale-User-Name "";
-proxy_set_header Tailscale-User-Profile-Pic "";
-```
-No `log_format` or `access_log` may reference `$http_tailscale_*`. Set `NGINX_LIVE_CONF_FILE` to the dump so `check.sh` (section 6) checks every proxy location and the log format.
-
-**(d) Rate-limit statement.** The owner confirms, from the worker code, that the worker **applies its global rate cap whenever trusted per-client attribution is unavailable** (no trusted `X-Forwarded-For` from the Serve hop). Record the confirmation in the change record. Per-client limits use trusted `real_ip` from the Serve hop only.
+**(e) Rate-limit statement.** The owner confirms, from the worker code, that the worker **applies its global rate cap whenever trusted per-client attribution is unavailable** (no trusted `X-Forwarded-For` from the Serve hop). Record the confirmation in the change record. Per-client limits use trusted `real_ip` from the Serve hop only.
 
 ## 4. Add the Serve handlers on the ACC port only
 
-**Before any mutation**, check that the plan is valid and the ACC port is free:
+**Before any mutation**, re-run the before-check and require the section 1 gate again, plus the header gate in 3a(d). Stop unless `acc_plan` is ok, `acc_https_listening` is false, and `acc_serve_handlers` is ok with `acc_port_handlers` 0.
+
+Each helper call adds one handler on `ACC_HTTPS_PORT`, validates it first, and records the path only after Serve accepts it. **Never use `reset`, and never run a port-wide `off`.**
 
 ```bash
-bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$SNAP_DIR/check-before.json"
-```
-
-Stop unless the before-report shows `acc_plan` ok (port numeric, between 1 and 65535, not 443, origin equal to `https://HUB_TAILNET_NAME:ACC_HTTPS_PORT`; mount paths valid, distinct and normalized; targets loopback), `acc_https_listening` false, and `acc_serve_handlers` ok with `acc_port_handlers` 0.
-
-Each command adds one handler on `ACC_HTTPS_PORT`. **Never use `reset`, and never run a port-wide `off`.** Each path is recorded only after Serve accepts it, so rollback can remove exactly those mounts:
-
-```bash
-: > "$SNAP_DIR/acc-mounts-added.txt"
-add_mount() { # add_mount <path> <target>: records the path only after Serve accepted the handler
-  tailscale serve --bg --https="$ACC_HTTPS_PORT" --set-path "$1" "$2" && printf '%s\n' "$1" >> "$SNAP_DIR/acc-mounts-added.txt"
-}
-
-# Preview Desk at the root of the ACC port
-add_mount / "$PREVIEW_DESK_TARGET"
-# Connected Azure Haven path
-add_mount "$AZURE_HAVEN_PATH" "$AZURE_HAVEN_TARGET"
-# Same-origin proxy paths to the voice worker's loopback endpoints (no direct worker exposure)
-add_mount "$WORKER_HANDOFF_PATH" "$WORKER_HANDOFF_TARGET"
-add_mount "$WORKER_HOLD_PATH" "$WORKER_HOLD_TARGET"
-add_mount "$WORKER_TOKEN_PATH" "$WORKER_TOKEN_TARGET"
+acc_add_mount / "$PREVIEW_DESK_TARGET"                                    # Preview Desk at the root of the ACC port
+acc_add_mount "$AZURE_HAVEN_PATH" "$AZURE_HAVEN_TARGET"                  # connected Azure Haven path
+acc_add_mount "$WORKER_HANDOFF_PATH" "$WORKER_HANDOFF_TARGET"            # same-origin proxy to the worker (no direct exposure)
+acc_add_mount "$WORKER_HOLD_PATH" "$WORKER_HOLD_TARGET"
+acc_add_mount "$WORKER_TOKEN_PATH" "$WORKER_TOKEN_TARGET"
 
 tailscale serve status --json > "$SNAP_DIR/serve-after.json"
 ```
 
-- If any `add_mount` fails, stop and use section 7 for the mounts recorded so far.
+- If any `acc_add_mount` fails, stop and run `acc_remove_mounts` (section 7) for the mounts recorded so far.
 - Every `*_TARGET` must be a loopback address from the env file (`http://127.0.0.1:PORT`). None may be a public address. The worker targets must bind to loopback only (checked by `check.sh`).
-- Do not add a root `/` handler to the 443 port, and do not run any command that names port 443.
+- Do not add a root `/` handler on any port other than the ACC port, and do not run any command that names port 443.
 - Funnel must stay off. `tailscale funnel status` must not show an active funnel.
 
 ## 5. Live-only Hub settings
@@ -134,15 +225,10 @@ tailscale serve status --json > "$SNAP_DIR/serve-after.json"
 The following are live-only on the Hub and are not in the repository: `site_config` `host_name`, the nginx `/socket.io` Host header, `webserver_host`, and `socketio_port`. They are changed only if the change record says so. Each change:
 
 1. Record the old value from the snapshot in step 1.
-2. Make the change and restart only the services that read it (`backend`, `websocket`, `frontend`, as in `deploy/create-site.sh`).
+2. Make the change and restart only the services that read it (`backend`, `websocket`, `frontend`, as in `deploy/create-site.sh`). For an nginx change, edit the template working copy from 3a(b), then `"${FRAPPE_COMPOSE[@]}" restart frontend`. Never edit the rendered file.
 3. Re-run the after-check (step 6) and keep the diff against the snapshot.
 
 **Open:** the W1 change set does not decide these values. The owner decides them in the change record.
-
-**Client IP and identity headers (required, section 3a):** the live config must satisfy 3a(b) and 3a(c) before the after-check. Read-only:
-1. Dump the live frontend config and lock it down (`nginx-live.conf`, as in 3a(b)).
-2. Diff it against `nginx-default.before.conf` from step 1. If any proxying location still appends (`$proxy_add_x_forwarded_for`) or lacks the identity-header strips, change those lines to the required form, record the old lines from the snapshot, restart `frontend` only, and dump again.
-3. Set `NGINX_LIVE_CONF_FILE` in the env file to the dump. `check.sh` checks **every** `proxy_pass` location for the overwrite line, the three strips, and the absence of any append line, and checks the log format for identity headers. This is a static necessary condition; the probe in section 6.2 is the runtime proof.
 
 ## 6. After-check
 
@@ -150,8 +236,9 @@ The following are live-only on the Hub and are not in the repository: `site_conf
    ```bash
    bash deploy/hub-https/check.sh --phase after --env "$ENV_FILE" --out "$SNAP_DIR/check-after.json"
    ```
-   The report covers: listeners; the ACC plan; Serve status (a status that cannot be read or parsed fails the Serve, Funnel, 443 and ACC checks); Funnel off; the 443 handler matching the before snapshot by full key, hostname included (a missing `SERVE_BEFORE_JSON` fails); the ACC mount map equal to the env (exact path-to-target comparison, no extra mounts); the certificate (days remaining and name only); service HTTP status (code only, ordinal keys); the same-origin paths (each must return its configured status exactly; redirects, 401 and 403 never pass); the socket.io handshake over HTTPS; the nginx checks in 3a(b) and 3a(c); and the secure-context browser check.
-2. **Secure-context check, both URLs.** `check.sh` runs `secure-context.mjs` for `SECURE_CONTEXT_DESK_URL` (the Preview Desk) and for `SECURE_CONTEXT_WEBSITE_URL` (the connected website copy). Each run opens the full URL, path included. It requires `npm install` in `deploy/hub-https/` first.
+   The report covers: listeners (socket table readable, the ACC port, plain ports, and a loopback-only listener for each worker target); the ACC plan; Serve status (a status that cannot be read or parsed fails the Serve, Funnel, 443 and ACC checks); Funnel off; the 443 handler, which must exist in both the before and after snapshots and match by full key, hostname included (a missing `SERVE_BEFORE_JSON` fails); the ACC port, which must carry HTTPS transport and exactly the env mount map, with no TCP forward and no foreground handler; the certificate (days remaining and name only); service HTTP status (code only, ordinal keys); the same-origin paths (each must return its configured status exactly; redirects, 401 and 403 never pass); the socket.io handshake over HTTPS; the nginx checks in 3a(b) and 3a(c); and the secure-context browser check.
+2. **Secure-context check, both URLs.** `check.sh` runs `secure-context.mjs` for `SECURE_CONTEXT_DESK_URL` and for `SECURE_CONTEXT_WEBSITE_URL`. The two values must equal the planned routes exactly: the Desk URL is `ACC_HTTPS_ORIGIN` plus `/`, and the website URL is `ACC_HTTPS_ORIGIN` plus `AZURE_HAVEN_PATH`, with no trailing slash added. If either does not match, the browser does not start and the check fails. Each run requires a 2xx response and a final URL equal to the expected URL (a login redirect or a 404 fails), and only then checks `isSecureContext` and the microphone.
+   **Prerequisites:** run `npm install` in `deploy/hub-https/`, then either `npx playwright-core install chromium` in that directory, or set `CHROMIUM_EXECUTABLE_PATH` in the environment to an existing Chromium binary. Without one of these, the browser check fails.
 3. Run the three owner-only probes and record each result in the env file as `pass` or `fail`, then re-run step 6.1:
    - **Off-tailnet:** from a device outside the tailnet, the ACC HTTPS origin must fail to connect.
    - **Unauthorised tailnet device:** from a tailnet device not in the ACL, the origin must be refused.
@@ -168,32 +255,30 @@ The following are live-only on the Hub and are not in the repository: `site_conf
    Expected differences: `phase`, `generated_at`, the ACC handler count and mount match, and the browser check. Any change to the 443 handler, any new public listener, or any worker port on a non-loopback address is a failure. Roll back.
 
 **Acceptance lines.** The change is accepted only when all of these hold, recorded in the change record:
-- **Both secure-context URLs pass** (`secure_context_browser` ok, with `desk` and `website` each `isSecureContext` and `getUserMedia` true).
+- **Both secure-context URLs pass** (`secure_context_browser` ok, with `desk` and `website` each `route_ok`, `isSecureContext` and `getUserMedia` true).
 - **The public build is inert:** the public website build served at `SECURE_CONTEXT_WEBSITE_URL` contains no voice hooks. The owner greps the served assets for each hook identifier listed in the change record, and every count is 0.
 - **The retained plain-HTTP ports expose no worker entry point:** from a tailnet device, each plain-HTTP port answers none of the worker mount paths with a worker response. Each request returns a connection refusal, a 404, or the plain-HTTP frontend's own page. The owner records the result per port and per worker path, not the URLs.
 - Plain-HTTP ports are **not** closed by this runbook. They stay until acceptance.
 
 ## 7. ROLLBACK
 
-**Never run `tailscale serve reset`, and never run a port-wide `off`** (a `--https=PORT off` without `--set-path` removes every handler on that port). Remove only the mounts this runbook recorded in `$SNAP_DIR/acc-mounts-added.txt`, each with its own `--set-path` off command:
+**Never run `tailscale serve reset`, and never run a port-wide `off`** (a `--https=PORT off` without `--set-path` removes every handler on that port). The helper removes only the mounts this runbook recorded in `$SNAP_DIR/acc-mounts-added.txt`, and only where Serve still has them. Each path gets its own `--set-path` off command. The journal is never truncated.
 
 ```bash
-while IFS= read -r p; do
-  tailscale serve --https="$ACC_HTTPS_PORT" --set-path "$p" off
-done < "$SNAP_DIR/acc-mounts-added.txt"
+acc_remove_mounts
 ```
 
-If the recorded list is missing or incomplete, stop. Do not guess. Compare `tailscale serve status --json` with `serve-before.json` and remove only ACC-port paths that are absent from the before snapshot, one `--set-path` off at a time. Then:
+If the helper stops, or the journal is missing, stop. Do not guess. Compare `tailscale serve status --json` with `serve-before.json` and remove only ACC-port paths that are absent from the before snapshot, one `--set-path` off at a time. Then:
 
 1. `tailscale serve status --json` must equal `serve-before.json`. The ACC port was unused in the before snapshot, so the whole file must match.
-2. Restore the live-only Hub settings from the snapshot, then restart the services that read them:
+2. Restore the nginx **source** and the live-only Hub settings from the snapshot, then restart the services that read them:
    ```bash
+   cp "$SNAP_DIR/nginx-template.before.conf" "$HOME/acc-hub-https/nginx/frappe.conf.template"
    "${FRAPPE_COMPOSE[@]}" cp "$SNAP_DIR/site_config.before.json" "backend:/home/frappe/frappe-bench/sites/${SITE_NAME}/site_config.json"
    "${FRAPPE_COMPOSE[@]}" cp "$SNAP_DIR/common_site_config.before.json" backend:/home/frappe/frappe-bench/sites/common_site_config.json
-   "${FRAPPE_COMPOSE[@]}" cp "$SNAP_DIR/nginx-default.before.conf" frontend:/etc/nginx/conf.d/default.conf
    "${FRAPPE_COMPOSE[@]}" restart backend websocket frontend
    ```
-   Confirm the container paths with the `ls` in step 1 before copying. If the snapshot and the current file are identical, skip the copy.
+   The restored template is the image's own content, so the frontend renders the original config again. Keep the overlay mounted, so the restore goes through the same source. Remove it only with a recreate without `$HDR_OVERLAY`: `"${FRAPPE_COMPOSE[@]}"` with `-f "$HDR_OVERLAY"` left out, then `up -d --no-deps frontend`. Confirm the container paths with the `ls` in step 1 before copying. If the snapshot and the current file are identical, skip the copy.
 3. Re-run the read-only check and compare with the before report:
    ```bash
    bash deploy/hub-https/check.sh --phase before --env "$ENV_FILE" --out "$SNAP_DIR/check-rollback.json"
@@ -208,7 +293,7 @@ Rollback is complete when the rollback report matches the before report, and the
 | File | Purpose |
 | --- | --- |
 | `RUNBOOK.md` | This document (owner-run). |
-| `check.sh` | Read-only checks, `--phase before\|after`. Writes one JSON report. `--print-key NAME` prints one config value. |
-| `secure-context.mjs` | Headless Chromium check for one full URL: `isSecureContext` and microphone `getUserMedia`. Prints booleans only. |
+| `check.sh` | Read-only checks, `--phase before\|after`. Writes one JSON report. `--print-key NAME` validates and prints one config value. |
+| `secure-context.mjs` | Headless Chromium check for one full URL: route (2xx, exact final URL), then `isSecureContext` and microphone `getUserMedia`. Prints booleans only. |
 | `hub-https.env.example` | Placeholder-only env template. The real file lives outside the repository. |
-| `package.json`, `test/` | Node tests for argument handling and `check.sh`. Run `node --test deploy/hub-https/test/hub-https.test.mjs` (no network). |
+| `package.json`, `test/` | Node tests for argument handling, the helpers in this runbook and `check.sh`. Run `node --test deploy/hub-https/test/hub-https.test.mjs` (no network). |

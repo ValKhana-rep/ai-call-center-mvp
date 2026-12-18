@@ -3,13 +3,18 @@
 //
 //   node deploy/hub-https/secure-context.mjs <url> [--allow-http]
 //
-// Opens the FULL url (path included) in headless Chromium (playwright-core), asserts window.isSecureContext,
-// and calls getUserMedia({ audio: true }) with Chromium's fake-device flags. Exits 0 only if both succeed.
+// Opens the FULL url (path included) in headless Chromium (playwright-core). The route gate runs first: the
+// response must be 2xx (a 404 or a redirect fails), and the page must still be at the same URL afterwards (a
+// login redirect fails). Only then are window.isSecureContext and getUserMedia({ audio: true }) checked, with
+// Chromium's fake-device flags. Exits 0 only if the route and both browser checks succeed.
 // check.sh runs it once for the Preview Desk URL and once for the connected website URL.
 // Prints one JSON line of booleans and fixed codes. It never prints the URL, page content, or error
 // messages (only the error name, from a fixed set).
 //
-// Usage errors exit 2. A failed check exits 1. CHROMIUM_EXECUTABLE_PATH may name a Chromium binary.
+// Prerequisite: Chromium. Run `npm install` and `npx playwright-core install chromium` in deploy/hub-https/, or
+// set CHROMIUM_EXECUTABLE_PATH to an existing Chromium binary.
+//
+// Usage errors exit 2. A failed check exits 1.
 
 import { pathToFileURL } from "node:url";
 
@@ -53,8 +58,15 @@ const FAKE_MEDIA_ARGS = [
   "--use-fake-device-for-media-stream",
 ];
 
-export async function runCheck(url, { chromiumPath } = {}) {
-  const { chromium } = await import("playwright-core");
+// routeMatches: true only for a 2xx response (so never a 404, a 3xx or an auth error) whose final URL is exactly
+// the expected URL (so a redirect to a login page, or any other path, is refused).
+export function routeMatches({ expectedUrl, status, finalUrl }) {
+  return Number.isInteger(status) && status >= 200 && status <= 299 && finalUrl === expectedUrl;
+}
+
+// runCheck(url, { chromiumPath, chromium }): `chromium` may be injected (tests); by default playwright-core is loaded.
+export async function runCheck(url, { chromiumPath, chromium: injected } = {}) {
+  const chromium = injected || (await import("playwright-core")).chromium;
   const browser = await chromium.launch({
     headless: true,
     args: FAKE_MEDIA_ARGS,
@@ -64,7 +76,12 @@ export async function runCheck(url, { chromiumPath } = {}) {
     const context = await browser.newContext();
     await context.grantPermissions(["microphone"], { origin: new URL(url).origin });
     const page = await context.newPage();
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+    const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+    const status = response ? response.status() : 0;
+    // The route gate runs BEFORE the secure-context and microphone checks.
+    if (!routeMatches({ expectedUrl: url, status, finalUrl: page.url() })) {
+      return { routeOk: false, isSecureContext: false, getUserMedia: false, errorName: "" };
+    }
     const result = await page.evaluate(async () => {
       const isSecureContext = window.isSecureContext === true;
       let getUserMedia = false;
@@ -78,7 +95,7 @@ export async function runCheck(url, { chromiumPath } = {}) {
       }
       return { isSecureContext, getUserMedia, errorName };
     });
-    return result;
+    return { routeOk: true, ...result };
   } finally {
     await browser.close();
   }
@@ -100,12 +117,13 @@ async function main() {
   try {
     result = await runCheck(parsed.url, { chromiumPath: process.env.CHROMIUM_EXECUTABLE_PATH });
   } catch {
-    console.log(JSON.stringify({ ok: false, isSecureContext: false, getUserMedia: false, error: "browser-launch-or-navigation" }));
+    console.log(JSON.stringify({ ok: false, routeOk: false, isSecureContext: false, getUserMedia: false, error: "browser-launch-or-navigation" }));
     return 1;
   }
-  const ok = result.isSecureContext === true && result.getUserMedia === true;
+  const ok = result.routeOk === true && result.isSecureContext === true && result.getUserMedia === true;
   const line = {
     ok,
+    routeOk: result.routeOk === true,
     isSecureContext: result.isSecureContext,
     getUserMedia: result.getUserMedia,
   };
