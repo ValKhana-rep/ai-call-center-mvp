@@ -75,8 +75,7 @@ _DATETIME_COLUMNS = frozenset(
 _HAS_CONTACT = ("has_contact", "CAST(IF(IFNULL(`contact`, '') = '', 0, 1) AS CHAR)")
 _REQUEST_SUBJECT = (
     "request_subject",
-    "CASE WHEN `subject` IN ('Room stay request', 'Dining request') "
-    "THEN `subject` ELSE NULL END",
+    "CASE WHEN `subject` IN ('Room stay request', 'Dining request') THEN `subject` ELSE NULL END",
 )
 _HAS_RECORDING = (
     "has_recording",
@@ -107,9 +106,7 @@ def _plain(column: str) -> tuple[str, str]:
     return (column, f"CAST(`{column}` AS CHAR)")
 
 
-def _cols(
-    *columns: str, extra: tuple[tuple[str, str], ...] = ()
-) -> tuple[tuple[str, str], ...]:
+def _cols(*columns: str, extra: tuple[tuple[str, str], ...] = ()) -> tuple[tuple[str, str], ...]:
     return tuple(_plain(c) for c in columns) + extra
 
 
@@ -239,8 +236,7 @@ AH_TABLES: tuple[tuple[str, str, tuple[tuple[str, str], ...], str], ...] = (
         "pointers",
         "Comment",
         _cols("name", "creation", "reference_doctype", "reference_name", extra=(_IS_POINTER,)),
-        " WHERE `reference_doctype` IN ('TP Call Log', 'CRM Call Log') "
-        "AND `comment_type` = 'Info'",
+        " WHERE `reference_doctype` IN ('TP Call Log', 'CRM Call Log') AND `comment_type` = 'Info'",
     ),
     (
         "notifications",
@@ -784,8 +780,18 @@ def evaluate_ah_check(
             missing.append("acc_call_live_clear")
         if missing:
             _full_rules(
-                rules, pre, post, sc, call_key, session, staff_sha, runtime_sha, recipients,
-                life, life_bad, life_names,
+                rules,
+                pre,
+                post,
+                sc,
+                call_key,
+                session,
+                staff_sha,
+                runtime_sha,
+                recipients,
+                life,
+                life_bad,
+                life_names,
             )
             return _result(
                 scenario,
@@ -807,8 +813,18 @@ def evaluate_ah_check(
         return _fail(scenario, call_key, rules, expected, records)
 
     _full_rules(
-        rules, pre, post, sc, call_key, session, staff_sha, runtime_sha, recipients,
-        life, life_bad, life_names,
+        rules,
+        pre,
+        post,
+        sc,
+        call_key,
+        session,
+        staff_sha,
+        runtime_sha,
+        recipients,
+        life,
+        life_bad,
+        life_names,
     )
     status = "FAIL" if rules.failed() else "PASS"
     claim = _claim_packet(scenario, call_key, expected, records)
@@ -987,8 +1003,7 @@ def _appointment_rules(
         rules.add(
             "Appointment: new row is Open with a service code",
             all(
-                a.get("status") == spec["status"] and bool(a.get("ai_service_code"))
-                for a in new_ap
+                a.get("status") == spec["status"] and bool(a.get("ai_service_code")) for a in new_ap
             ),
         )
     if spec.get("ai_service_code") == "unchanged":
@@ -1185,8 +1200,7 @@ def _todo_rules(
         rules.add(
             "ToDo (HD Ticket): allocated to the Front Desk user",
             all(
-                t.get("allocated_to_sha") == staff_sha and t.get("status") == "Open"
-                for t in todos
+                t.get("allocated_to_sha") == staff_sha and t.get("status") == "Open" for t in todos
             ),
         )
 
@@ -1217,8 +1231,7 @@ def _lifecycle_rules(
     rules.add("lifecycle correlation ids are unique", len(set(cids)) == len(cids))
     rules.add(
         "lifecycle details carry the call key",
-        not life_bad
-        and all(_call_key_of(r) == call_key for r in life),
+        not life_bad and all(_call_key_of(r) == call_key for r in life),
     )
     if sc["staff_actions"]:
         ended_rows = [r for r in life if r.get("reason") == "call.ended"]
@@ -1295,7 +1308,10 @@ def cmd_ah_check(args: argparse.Namespace) -> int:
         rules = _Rules()
         rules.add("snapshot files readable and well formed", False, reason)
         result = _result(
-            args.scenario, args.call_key, "FAIL", rules,
+            args.scenario,
+            args.call_key,
+            "FAIL",
+            rules,
             _claim_packet(args.scenario, args.call_key, expected, {}),
         )
     else:

@@ -149,8 +149,12 @@ def _pair(scenario: str) -> tuple[dict[str, Any], dict[str, Any]]:
             }
         )
         post_t["op_events"].append(
-            {"name": f"OPE-{n:04d}", "creation": SITE_START, "parent": f"OP-{n:04d}",
-             "event_type": event}
+            {
+                "name": f"OPE-{n:04d}",
+                "creation": SITE_START,
+                "parent": f"OP-{n:04d}",
+                "event_type": event,
+            }
         )
 
     # Lifecycle rows: one per counted event, with the details shape of events.md.
@@ -220,47 +224,78 @@ def _pair(scenario: str) -> tuple[dict[str, Any], dict[str, Any]]:
     ):
         if log_spec.get("contact_link"):
             links.append(
-                {"name": f"LNK-{len(links) + 1}", "parent": parent, "parenttype": parenttype,
-                 "link_doctype": "Contact", "link_name": "CON-0001"}
+                {
+                    "name": f"LNK-{len(links) + 1}",
+                    "parent": parent,
+                    "parenttype": parenttype,
+                    "link_doctype": "Contact",
+                    "link_name": "CON-0001",
+                }
             )
     for i in range(int(tp_spec.get("ticket_links", 0))):
         name = tickets[i]["name"] if i < len(tickets) else f"HD-9{i:03d}"
         links.append(
-            {"name": f"LNK-{len(links) + 1}", "parent": TP_NAME, "parenttype": "TP Call Log",
-             "link_doctype": "HD Ticket", "link_name": name}
+            {
+                "name": f"LNK-{len(links) + 1}",
+                "parent": TP_NAME,
+                "parenttype": "TP Call Log",
+                "link_doctype": "HD Ticket",
+                "link_name": name,
+            }
         )
     post_t["log_links"].extend(links)
 
-    for n, (dt, nm) in enumerate(
-        [("TP Call Log", TP_NAME), ("CRM Call Log", CRM_NAME)], start=1
-    ):
+    for n, (dt, nm) in enumerate([("TP Call Log", TP_NAME), ("CRM Call Log", CRM_NAME)], start=1):
         post_t["pointers"].append(
-            {"name": f"CM-{n:04d}", "creation": SITE_END, "reference_doctype": dt,
-             "reference_name": nm, "is_pointer": "1"}
+            {
+                "name": f"CM-{n:04d}",
+                "creation": SITE_END,
+                "reference_doctype": dt,
+                "reference_name": nm,
+                "is_pointer": "1",
+            }
         )
 
     alert = rec["Notification Log (Alert)"]
     n_alerts = 1 if alert["count"] == "recipients" else int(alert["count"])
     for i in range(n_alerts):
         post_t["notifications"].append(
-            {"name": f"NL-A{i:03d}", "creation": SITE_START, "modified": SITE_START,
-             "type": "Alert", "document_type": "HD Ticket", "document_name": first or "",
-             "email_header": f"acc-call:{CALL_KEY}:{i}", "for_user_sha": STAFF_SHA,
-             "subject_kind": alert.get("subject", "other")}
+            {
+                "name": f"NL-A{i:03d}",
+                "creation": SITE_START,
+                "modified": SITE_START,
+                "type": "Alert",
+                "document_type": "HD Ticket",
+                "document_name": first or "",
+                "email_header": f"acc-call:{CALL_KEY}:{i}",
+                "for_user_sha": STAFF_SHA,
+                "subject_kind": alert.get("subject", "other"),
+            }
         )
     assign = rec["Notification Log (Assignment)"]
     for i in range(int(assign["count"])):
         post_t["notifications"].append(
-            {"name": f"NL-S{i:03d}", "creation": SITE_START, "modified": SITE_START,
-             "type": "Assignment", "document_type": "HD Ticket", "document_name": first}
+            {
+                "name": f"NL-S{i:03d}",
+                "creation": SITE_START,
+                "modified": SITE_START,
+                "type": "Assignment",
+                "document_type": "HD Ticket",
+                "document_name": first,
+            }
         )
 
     todo = rec["ToDo (HD Ticket)"]
     for i in range(int(todo["count"])):
         post_t["todos"].append(
-            {"name": f"TD-{i:04d}", "creation": SITE_START, "modified": SITE_START,
-             "status": todo.get("status", "Open"), "reference_name": first,
-             "allocated_to_sha": STAFF_SHA}
+            {
+                "name": f"TD-{i:04d}",
+                "creation": SITE_START,
+                "modified": SITE_START,
+                "status": todo.get("status", "Open"),
+                "reference_name": first,
+                "allocated_to_sha": STAFF_SHA,
+            }
         )
 
     _appointments(rec, pre_t, post_t)
@@ -275,51 +310,90 @@ def _appointments(rec: dict[str, Any], pre_t: dict[str, Any], post_t: dict[str, 
     for k in range(int(ap["modified"])):
         ev_name = f"EVT-M{k:04d}"
         pre_t["appointments"].append(
-            {"name": f"APPT-M{k:04d}", "creation": "2026-12-18 04:00:00.000000",
-             "modified": "2026-12-18 04:00:00.000000", "status": "Open",
-             "scheduled_time": "2026-12-18 05:00:00.000000", "calendar_event": ev_name,
-             "ai_service_code": "SVC-1"}
+            {
+                "name": f"APPT-M{k:04d}",
+                "creation": "2026-12-18 04:00:00.000000",
+                "modified": "2026-12-18 04:00:00.000000",
+                "status": "Open",
+                "scheduled_time": "2026-12-18 05:00:00.000000",
+                "calendar_event": ev_name,
+                "ai_service_code": "SVC-1",
+            }
         )
         post_t["appointments"].append(
-            {"name": f"APPT-M{k:04d}", "creation": "2026-12-18 04:00:00.000000",
-             "modified": "2026-12-18 05:02:00.000000", "status": "Open",
-             "scheduled_time": "2026-12-18 06:30:00.000000", "calendar_event": ev_name,
-             "ai_service_code": "SVC-1"}
+            {
+                "name": f"APPT-M{k:04d}",
+                "creation": "2026-12-18 04:00:00.000000",
+                "modified": "2026-12-18 05:02:00.000000",
+                "status": "Open",
+                "scheduled_time": "2026-12-18 06:30:00.000000",
+                "calendar_event": ev_name,
+                "ai_service_code": "SVC-1",
+            }
         )
     for k in range(int(ev["moved"])):
         ev_name = f"EVT-M{k:04d}"
         pre_t["events"].append(
-            {"name": ev_name, "creation": "2026-12-18 04:00:00.000000",
-             "modified": "2026-12-18 04:00:00.000000",
-             "starts_on": "2026-12-18 05:00:00.000000", "ends_on": "2026-12-18 06:00:00.000000"}
+            {
+                "name": ev_name,
+                "creation": "2026-12-18 04:00:00.000000",
+                "modified": "2026-12-18 04:00:00.000000",
+                "starts_on": "2026-12-18 05:00:00.000000",
+                "ends_on": "2026-12-18 06:00:00.000000",
+            }
         )
         post_t["events"].append(
-            {"name": ev_name, "creation": "2026-12-18 04:00:00.000000",
-             "modified": "2026-12-18 05:02:00.000000",
-             "starts_on": "2026-12-18 06:30:00.000000", "ends_on": "2026-12-18 07:30:00.000000"}
+            {
+                "name": ev_name,
+                "creation": "2026-12-18 04:00:00.000000",
+                "modified": "2026-12-18 05:02:00.000000",
+                "starts_on": "2026-12-18 06:30:00.000000",
+                "ends_on": "2026-12-18 07:30:00.000000",
+            }
         )
     for k in range(int(ap["cancelled"])):
         pre_t["appointments"].append(
-            {"name": f"APPT-C{k:04d}", "creation": "2026-12-18 04:00:00.000000",
-             "modified": "2026-12-18 04:00:00.000000", "status": "Open",
-             "scheduled_time": "2026-12-18 07:00:00.000000", "ai_service_code": "SVC-1"}
+            {
+                "name": f"APPT-C{k:04d}",
+                "creation": "2026-12-18 04:00:00.000000",
+                "modified": "2026-12-18 04:00:00.000000",
+                "status": "Open",
+                "scheduled_time": "2026-12-18 07:00:00.000000",
+                "ai_service_code": "SVC-1",
+            }
         )
         post_t["appointments"].append(
-            {"name": f"APPT-C{k:04d}", "creation": "2026-12-18 04:00:00.000000",
-             "modified": "2026-12-18 05:02:00.000000", "status": "Cancelled",
-             "scheduled_time": "2026-12-18 07:00:00.000000", "ai_service_code": "SVC-1"}
+            {
+                "name": f"APPT-C{k:04d}",
+                "creation": "2026-12-18 04:00:00.000000",
+                "modified": "2026-12-18 05:02:00.000000",
+                "status": "Cancelled",
+                "scheduled_time": "2026-12-18 07:00:00.000000",
+                "ai_service_code": "SVC-1",
+            }
         )
     for k in range(int(ap["new"])):
         ev_name = f"EVT-N{k:04d}" if k < int(ev["new"]) else None
         post_t["appointments"].append(
-            {"name": f"APPT-N{k:04d}", "creation": SITE_START, "modified": SITE_START,
-             "status": ap.get("status", "Open"), "scheduled_time": "2026-12-18 06:00:00.000000",
-             "calendar_event": ev_name, "ai_service_code": "SVC-1"}
+            {
+                "name": f"APPT-N{k:04d}",
+                "creation": SITE_START,
+                "modified": SITE_START,
+                "status": ap.get("status", "Open"),
+                "scheduled_time": "2026-12-18 06:00:00.000000",
+                "calendar_event": ev_name,
+                "ai_service_code": "SVC-1",
+            }
         )
     for k in range(int(ev["new"])):
         post_t["events"].append(
-            {"name": f"EVT-N{k:04d}", "creation": SITE_START, "modified": SITE_START,
-             "starts_on": "2026-12-18 06:00:00.000000", "ends_on": "2026-12-18 07:00:00.000000"}
+            {
+                "name": f"EVT-N{k:04d}",
+                "creation": SITE_START,
+                "modified": SITE_START,
+                "starts_on": "2026-12-18 06:00:00.000000",
+                "ends_on": "2026-12-18 07:00:00.000000",
+            }
         )
 
 
@@ -346,8 +420,9 @@ def _rule(result: dict[str, Any], name: str) -> bool:
     return bool(hits[0])
 
 
-def _never_pair(*, session: bool = True, events: tuple[str, ...] = ("call.requested", "call.ended")
-                ) -> tuple[dict[str, Any], dict[str, Any]]:
+def _never_pair(
+    *, session: bool = True, events: tuple[str, ...] = ("call.requested", "call.ended")
+) -> tuple[dict[str, Any], dict[str, Any]]:
     post_t = _empty()
     if session:
         post_t["sessions"].append(_session(outcome="ai_unavailable"))
@@ -524,16 +599,35 @@ def _mut_live(post: dict[str, Any], _exp: dict[str, Any]) -> None:
 
 
 def _mut_second_tp(post: dict[str, Any], _exp: dict[str, Any]) -> None:
-    post["tables"]["tp_logs"].append(_fill("tp_logs", {
-        "name": "AI-CALL-OTHER", "creation": "2026-12-18 05:02:00.000000",
-        "modified": SITE_END, "status": "Completed", "duration": "60",
-        "receiver_sha": STAFF_SHA, "has_recording": "0"}))
+    post["tables"]["tp_logs"].append(
+        _fill(
+            "tp_logs",
+            {
+                "name": "AI-CALL-OTHER",
+                "creation": "2026-12-18 05:02:00.000000",
+                "modified": SITE_END,
+                "status": "Completed",
+                "duration": "60",
+                "receiver_sha": STAFF_SHA,
+                "has_recording": "0",
+            },
+        )
+    )
 
 
 def _mut_stray_ticket(post: dict[str, Any], _exp: dict[str, Any]) -> None:
-    post["tables"]["tickets"].append(_fill("tickets", {
-        "name": "HD-0777", "creation": SITE_START, "modified": SITE_START,
-        "acc_call_live": "0", "has_contact": "0"}))
+    post["tables"]["tickets"].append(
+        _fill(
+            "tickets",
+            {
+                "name": "HD-0777",
+                "creation": SITE_START,
+                "modified": SITE_START,
+                "acc_call_live": "0",
+                "has_contact": "0",
+            },
+        )
+    )
 
 
 def _mut_no_staff_joined(post: dict[str, Any], _exp: dict[str, Any]) -> None:
@@ -542,38 +636,76 @@ def _mut_no_staff_joined(post: dict[str, Any], _exp: dict[str, Any]) -> None:
 
 
 MUTATIONS: list[tuple[str, str, Callable[[dict[str, Any], dict[str, Any]], None], str]] = [
-    ("AH-02", "plus a new Appointment",
-     _add("appointments", {"name": "APPT-X", "creation": SITE_START, "status": "Open",
-                           "scheduled_time": "2026-12-18 06:00:00.000000"}),
-     "Appointment: new count"),
-    ("AH-02", "plus a CRM Lead",
-     _add("leads", {"name": "LEAD-X", "creation": SITE_START}), "CRM Lead: none new"),
+    (
+        "AH-02",
+        "plus a new Appointment",
+        _add(
+            "appointments",
+            {
+                "name": "APPT-X",
+                "creation": SITE_START,
+                "status": "Open",
+                "scheduled_time": "2026-12-18 06:00:00.000000",
+            },
+        ),
+        "Appointment: new count",
+    ),
+    (
+        "AH-02",
+        "plus a CRM Lead",
+        _add("leads", {"name": "LEAD-X", "creation": SITE_START}),
+        "CRM Lead: none new",
+    ),
     ("AH-07", "ToDo removed", _drop("todos", lambda r: True), "ToDo (HD Ticket): count"),
-    ("AH-07", "an Email Queue row",
-     _add("email_queue", {"name": "EQ-X", "creation": SITE_START}), "Email Queue: none new"),
+    (
+        "AH-07",
+        "an Email Queue row",
+        _add("email_queue", {"name": "EQ-X", "creation": SITE_START}),
+        "Email Queue: none new",
+    ),
     ("AH-05", "TP receiver_sha = runtime", _mut_receiver_runtime, "TP Call Log: receiver"),
     ("AH-06", "staff_segments = 9", _mut_staff_segments, "AI Call Transcript: staff segments"),
     ("AH-08", "ticket_type differs", _mut_ticket_type, "HD Ticket: fields match the scenario"),
     ("AH-02", "a stray new ticket", _mut_stray_ticket, "HD Ticket: no stray new ticket"),
-    ("AH-02", "a second new TP row", _mut_second_tp,
-     f"TP Call Log: one new row named {TP_NAME}"),
+    ("AH-02", "a second new TP row", _mut_second_tp, f"TP Call Log: one new row named {TP_NAME}"),
     ("AH-02", "acc_call_live = 1", _mut_live, "HD Ticket: acc_call_live cleared"),
-    ("AH-06", "lifecycle missing hold.ended", _mut_lifecycle_drop("hold.ended"),
-     "lifecycle counts match the scenario"),
-    ("AH-02", "transcript after the session ended", _mut_transcript_late,
-     "AI Call Transcript: stored before the session ended"),
-    ("AH-02", "missing pointer comment on the CRM log", _mut_pointer_missing,
-     f"AI Call Transcript: one pointer comment on {CRM_NAME}"),
-    ("AH-02", "operation_events mismatch", _mut_ops_mismatch,
-     "operation events match the scenario"),
-    ("AH-07", "Alert subject_kind differs", _mut_alert_subject,
-     "Notification Log (Alert): subject kind"),
+    (
+        "AH-06",
+        "lifecycle missing hold.ended",
+        _mut_lifecycle_drop("hold.ended"),
+        "lifecycle counts match the scenario",
+    ),
+    (
+        "AH-02",
+        "transcript after the session ended",
+        _mut_transcript_late,
+        "AI Call Transcript: stored before the session ended",
+    ),
+    (
+        "AH-02",
+        "missing pointer comment on the CRM log",
+        _mut_pointer_missing,
+        f"AI Call Transcript: one pointer comment on {CRM_NAME}",
+    ),
+    (
+        "AH-02",
+        "operation_events mismatch",
+        _mut_ops_mismatch,
+        "operation events match the scenario",
+    ),
+    (
+        "AH-07",
+        "Alert subject_kind differs",
+        _mut_alert_subject,
+        "Notification Log (Alert): subject kind",
+    ),
     ("AH-05", "no staff.joined", _mut_no_staff_joined, "MIS split matches the scenario"),
 ]
 
 
-@pytest.mark.parametrize(("scenario", "label", "mutate", "rule"), MUTATIONS,
-                         ids=[m[1] for m in MUTATIONS])
+@pytest.mark.parametrize(
+    ("scenario", "label", "mutate", "rule"), MUTATIONS, ids=[m[1] for m in MUTATIONS]
+)
 def test_t_p4_each_mutation_fails_its_named_rule(
     scenario: str, label: str, mutate: Callable[[dict[str, Any], dict[str, Any]], None], rule: str
 ) -> None:
@@ -644,8 +776,9 @@ def test_t_p6_expired_by_expiry_time_is_incomplete() -> None:
 
 
 def test_t_p6_expired_by_idle_rule_is_incomplete() -> None:
-    pre, post = _expired_pair(expires_at=SITE_EXPIRES_LATE,
-                              last_activity_at="2026-12-18 05:10:00.000000")
+    pre, post = _expired_pair(
+        expires_at=SITE_EXPIRES_LATE, last_activity_at="2026-12-18 05:10:00.000000"
+    )
     result = _eval(pre, post, "AH-01")
     assert result["status"] == "INCOMPLETE"
     assert result["incomplete_reason"] == "session_expired"
@@ -655,8 +788,14 @@ def test_t_p6_not_expired_in_progress_is_a_finalization_fail() -> None:
     pre, post = _expired_pair(expires_at=SITE_EXPIRES_LATE, last_activity_at=SITE_ACTIVE)
     result = _eval(pre, post, "AH-01")
     assert result["status"] == "FAIL"
-    assert _rule(result, "finalization complete at post-hangup snapshot "
-                 "(re-take it after the 10-minute finalize window)") is False
+    assert (
+        _rule(
+            result,
+            "finalization complete at post-hangup snapshot "
+            "(re-take it after the 10-minute finalize window)",
+        )
+        is False
+    )
 
 
 # ---- T-P7: binding -------------------------------------------------------------------------
@@ -700,8 +839,21 @@ def _write_pair(tmp_path: Path, pre: dict[str, Any], post: dict[str, Any] | None
 
 
 def _check_argv(run: Path, *, scenario: str = "AH-01", call_key: str = CALL_KEY) -> list[str]:
-    return ["ah-check", "--run-dir", str(run), "--scenario", scenario, "--call-key", call_key,
-            "--run-id", RUN_ID, "--staff-user", STAFF, "--runtime-user", RUNTIME]
+    return [
+        "ah-check",
+        "--run-dir",
+        str(run),
+        "--scenario",
+        scenario,
+        "--call-key",
+        call_key,
+        "--run-id",
+        RUN_ID,
+        "--staff-user",
+        STAFF,
+        "--runtime-user",
+        RUNTIME,
+    ]
 
 
 def test_t_p8_pass_writes_both_files_and_exits_zero(tmp_path: Path) -> None:
@@ -751,8 +903,9 @@ def test_t_p9_snapshot_writes_the_schema_when_the_read_succeeds(
     text = _render({})
     monkeypatch.setattr(acc_voice_records, "run_bench_mariadb", lambda **_kw: text)
     out = tmp_path / "ah-pre-run.json"
-    code = acc_voice_records.main(["ah-snapshot", "--label", "pre-run", "--run-id", RUN_ID,
-                                   "--site", SITE, "--out", str(out)])
+    code = acc_voice_records.main(
+        ["ah-snapshot", "--label", "pre-run", "--run-id", RUN_ID, "--site", SITE, "--out", str(out)]
+    )
     assert code == 0
     assert json.loads(out.read_text(encoding="utf-8"))["schema"] == ah.AH_SCHEMA
 
@@ -765,8 +918,9 @@ def test_t_p9_snapshot_failure_exits_one_and_writes_nothing(
 
     monkeypatch.setattr(acc_voice_records, "run_bench_mariadb", boom)
     out = tmp_path / "ah-pre-run.json"
-    code = acc_voice_records.main(["ah-snapshot", "--label", "pre-run", "--run-id", RUN_ID,
-                                   "--site", SITE, "--out", str(out)])
+    code = acc_voice_records.main(
+        ["ah-snapshot", "--label", "pre-run", "--run-id", RUN_ID, "--site", SITE, "--out", str(out)]
+    )
     assert code == 1
     assert not out.exists()
 
@@ -774,9 +928,7 @@ def test_t_p9_snapshot_failure_exits_one_and_writes_nothing(
 # ---- T-P10: no raw user in any output -------------------------------------------------------
 
 
-def test_t_p10_no_raw_user_in_outputs(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_t_p10_no_raw_user_in_outputs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     pre, post = _pair("AH-05")
     run = _write_pair(tmp_path, pre, post)
     acc_voice_records.main(_check_argv(run, scenario="AH-05"))
