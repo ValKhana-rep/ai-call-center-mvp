@@ -125,6 +125,15 @@ def test_report_value_disagreeing_with_a_negative_diff_fails() -> None:
     assert _failures(result) == ["kpi_mismatch:appointments_cancelled"]
 
 
+def test_appointments_cancelled_none_names_oc6_when_not_installed() -> None:
+    # Without OC-6 (`Appointment.ai_cancelled_at`) the KPI has no value: fail closed, and say why.
+    result = check_kpi_ground_truth(_kpis(appointments_cancelled=None), _kpis())
+    assert result["status"] == STATUS_FAIL
+    assert _failures(result) == [
+        "kpi_not_a_count:appointments_cancelled (OC-6 ai_cancelled_at not installed)"
+    ]
+
+
 # (b) n8n deliveries
 
 

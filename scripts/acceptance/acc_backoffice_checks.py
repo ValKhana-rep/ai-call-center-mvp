@@ -27,6 +27,10 @@ Checks:
   P-19 check_p19_spend_lines      Flow OpenRouter spend line kept separate from the Wren Anthropic
                                   cap and the voice budget.
 
+Preconditions:
+  OC-6 (`Appointment.ai_cancelled_at`) must be installed on the site under test. Without it
+  `appointments_cancelled` has no value, so check (a) fails closed and names the missing field.
+
 `run_backoffice_checks(bundle)` runs all of them over one bundle and fails closed when a section is
 missing.
 """
@@ -41,7 +45,8 @@ STATUS_PASS = "PASS"
 STATUS_FAIL = "FAIL"
 
 # (a) KPI-GT: the count KPIs that must equal the snapshot diff. Every name here must be supplied
-# in the expected diff; a missing name is a FAIL, so the check cannot pass vacuously.
+# in the expected diff; a missing name is a FAIL, so the check cannot pass vacuously. The collector
+# (S2-8/S2-9) must supply a snapshot diff for all five keys; omit an undiffable key, never zero it.
 GROUND_TRUTH_KPIS: tuple[str, ...] = (
     "sessions_total",
     "call_logs",
@@ -125,7 +130,10 @@ def check_kpi_ground_truth(
             continue
         report = kpis.get(key)
         if not _is_int(report) or report < 0:
-            failures.append(f"kpi_not_a_count:{key}")
+            if key == "appointments_cancelled" and report is None:
+                failures.append(f"kpi_not_a_count:{key} (OC-6 ai_cancelled_at not installed)")
+            else:
+                failures.append(f"kpi_not_a_count:{key}")
             continue
         compared += 1
         if report != diff:
