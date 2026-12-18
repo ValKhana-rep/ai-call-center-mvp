@@ -107,8 +107,10 @@ def _plain(column: str) -> tuple[str, str]:
     return (column, f"CAST(`{column}` AS CHAR)")
 
 
-def _cols(*columns: str) -> tuple[tuple[str, str], ...]:
-    return tuple(_plain(c) for c in columns)
+def _cols(
+    *columns: str, extra: tuple[tuple[str, str], ...] = ()
+) -> tuple[tuple[str, str], ...]:
+    return tuple(_plain(c) for c in columns) + extra
 
 
 # (key, doctype, ((alias, sql_expression), ...), where_clause). Every expression is a constant.
@@ -157,8 +159,8 @@ AH_TABLES: tuple[tuple[str, str, tuple[tuple[str, str], ...], str], ...] = (
             "ai_handoff_type",
             "ai_handoff_status",
             "acc_call_live",
-        )
-        + (_HAS_CONTACT, _REQUEST_SUBJECT),
+            extra=(_HAS_CONTACT, _REQUEST_SUBJECT),
+        ),
         "",
     ),
     (
@@ -190,8 +192,8 @@ AH_TABLES: tuple[tuple[str, str, tuple[tuple[str, str], ...], str], ...] = (
             "duration",
             "start_time",
             "end_time",
-        )
-        + (_RECEIVER_SHA, _HAS_RECORDING),
+            extra=(_RECEIVER_SHA, _HAS_RECORDING),
+        ),
         "",
     ),
     (
@@ -206,14 +208,14 @@ AH_TABLES: tuple[tuple[str, str, tuple[tuple[str, str], ...], str], ...] = (
             "duration",
             "reference_doctype",
             "reference_docname",
-        )
-        + (_RECEIVER_SHA, _HAS_RECORDING),
+            extra=(_RECEIVER_SHA, _HAS_RECORDING),
+        ),
         "",
     ),
     (
         "log_links",
         "Dynamic Link",
-        _cols("name", "parent", "parenttype", "link_doctype") + (_LINK_NAME,),
+        _cols("name", "parent", "parenttype", "link_doctype", extra=(_LINK_NAME,)),
         " WHERE `parenttype` IN ('TP Call Log', 'CRM Call Log')",
     ),
     (
@@ -236,7 +238,7 @@ AH_TABLES: tuple[tuple[str, str, tuple[tuple[str, str], ...], str], ...] = (
     (
         "pointers",
         "Comment",
-        _cols("name", "creation", "reference_doctype", "reference_name") + (_IS_POINTER,),
+        _cols("name", "creation", "reference_doctype", "reference_name", extra=(_IS_POINTER,)),
         " WHERE `reference_doctype` IN ('TP Call Log', 'CRM Call Log') "
         "AND `comment_type` = 'Info'",
     ),
@@ -251,14 +253,21 @@ AH_TABLES: tuple[tuple[str, str, tuple[tuple[str, str], ...], str], ...] = (
             "document_type",
             "document_name",
             "email_header",
-        )
-        + (_FOR_USER_SHA, _SUBJECT_KIND),
+            extra=(_FOR_USER_SHA, _SUBJECT_KIND),
+        ),
         " WHERE `type` IN ('Alert', 'Assignment')",
     ),
     (
         "todos",
         "ToDo",
-        _cols("name", "creation", "modified", "status", "reference_name") + (_ALLOCATED_SHA,),
+        _cols(
+            "name",
+            "creation",
+            "modified",
+            "status",
+            "reference_name",
+            extra=(_ALLOCATED_SHA,),
+        ),
         " WHERE `reference_type` = 'HD Ticket'",
     ),
     ("email_queue", "Email Queue", _cols("name", "creation"), ""),
@@ -293,8 +302,8 @@ def _ah_sql() -> str:
         "START TRANSACTION WITH CONSISTENT SNAPSHOT;",
         avr._sql_clock("taken_at"),
         # A table that is not InnoDB is outside the consistent snapshot.
-        "SELECT JSON_OBJECT('t', 'engine', 'table', TABLE_NAME, "
-        "'engine_name', ENGINE) FROM information_schema.TABLES "  # noqa: S608
+        "SELECT JSON_OBJECT('t', 'engine', 'table', TABLE_NAME, "  # noqa: S608
+        "'engine_name', ENGINE) FROM information_schema.TABLES "
         "WHERE TABLE_SCHEMA = DATABASE() "
         f"AND TABLE_NAME IN ({_sql_list(ENGINE_TABLES)}) LIMIT 100;",
     ]
@@ -370,7 +379,7 @@ def parse_ah_output(text: str) -> dict[str, Any]:
     taken_at = f"{taken[0]}+00:00"
     if avr.utc_text_to_ms(started_at) > avr.utc_text_to_ms(taken_at):
         raise ValueError("server times out of order")
-    if engines != {table: "InnoDB" for table in ENGINE_TABLES}:
+    if engines != dict.fromkeys(ENGINE_TABLES, "InnoDB"):
         raise ValueError("a table is missing or is not InnoDB")
     for key in AH_KEYS:
         if counts.get(key) != len(rows[key]):
@@ -543,9 +552,11 @@ def _minutes(ev: Mapping[str, Any]) -> float:
 def _call_ticket_names(post: Mapping[str, Any], session_name: str, call_key: str) -> set[str]:
     names: set[str] = set()
     for op in _rows(post, "operations"):
-        if str(op.get("session_id")) == session_name:
-            if str(op.get("target_doctype")) == "HD Ticket":
-                names.add(str(op.get("target_name")))
+        if (
+            str(op.get("session_id")) == session_name
+            and str(op.get("target_doctype")) == "HD Ticket"
+        ):
+            names.add(str(op.get("target_name")))
     for tr in _rows(post, "transcripts"):
         if str(tr.get("call_key")) == call_key and tr.get("ticket"):
             names.add(str(tr["ticket"]))

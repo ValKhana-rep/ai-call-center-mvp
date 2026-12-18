@@ -387,9 +387,9 @@ def _render(tables: dict[str, list[dict[str, Any]]]) -> str:
         json.dumps({"t": "started_at", "utc": "2026-12-18T09:00:04.000000"}),
         json.dumps({"t": "taken_at", "utc": "2026-12-18T09:00:05.000000"}),
     ]
-    for key, doctype, _cols, _where in ah.AH_TABLES:
+    for _key, doctype, _cols, _where in ah.AH_TABLES:
         lines.append(json.dumps({"t": "engine", "table": f"tab{doctype}", "engine_name": "InnoDB"}))
-    for key, doctype, _cols, _where in ah.AH_TABLES:
+    for key, _doctype, _cols, _where in ah.AH_TABLES:
         rows = tables.get(key, [])
         lines.append(json.dumps({"t": "count", "key": key, "n": len(rows)}))
         for row in rows:
