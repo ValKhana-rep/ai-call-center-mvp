@@ -11,6 +11,8 @@ import {
   reserveCallRecord, readCounter, haltPathFor, FAILED_STOP, DONE, IN_PROGRESS, HALTED, CampaignHalted,
 } from "../lib/counter.mjs";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "../lib/campaigns.mjs";
+import { armHardClose, hardCloseBrowser } from "../lib/teardown.mjs";
+import { EventEmitter } from "node:events";
 import { STOP_RULE_NAMES } from "../lib/stoprules.mjs";
 import { loadScenario, maxCallSecondsRange } from "../lib/scenario.mjs";
 import { formatT, createCallClock, T_FORMAT } from "../lib/callclock.mjs";
@@ -522,4 +524,87 @@ test("AH settle without a stop or a failure still holds an uncovered run (no pre
   const out = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 0, failure: null });
   assert.equal(out.recorded, false);
   assert.equal(readCounter(path).history[0].status, IN_PROGRESS);
+});
+
+// Coverage finding: a measured overrun is charged in full and halts whatever the coverage outcome.
+test("settleAhRun: 8 min measured against a 6.5 min reservation with missing coverage charges 8 min and halts", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 390 });
+  assert.equal(readCounter(path).history.find((h) => h.reservation_id === r.reservationId).worst_case_minutes, 6.5);
+  const fin = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 8 });
+  assert.equal(fin.recorded, true);
+  assert.equal(fin.halt, HALTED);
+  const state = readCounter(path);
+  assert.equal(state.minutes_used, 8, "the measured 8 minutes are charged, not the 6.5 minute worst case and not clamped");
+  assert.equal(state.history.find((h) => h.reservation_id === r.reservationId).minutes, 8);
+  assert.equal(state.campaign_halt.kind, "HALTED");
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), /halted/i);
+});
+
+test("settleAhRun: an overrun on the pre-work failure path (no coverage) is also charged in full and halts", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 390 });
+  const fin = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 8, failure: { reason: "infra", scenarioWorkStarted: false } });
+  assert.equal(fin.halt, HALTED);
+  const state = readCounter(path);
+  assert.equal(state.minutes_used, 8);
+  assert.equal(state.campaign_halt.kind, "HALTED");
+});
+
+test("settleAhRun: missing coverage without an overrun still holds the reservation at worst case and halts", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 390 });
+  const fin = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 3 });
+  assert.equal(fin.halt, HALTED);
+  const state = readCounter(path);
+  assert.equal(state.minutes_used, 6.5, "held at the worst case, which is at least the measured 3 minutes");
+  assert.equal(state.history.find((h) => h.reservation_id === r.reservationId).charged_worst_case, true);
+  assert.ok(state.campaign_halt);
+});
+
+// Coverage finding: the deadline hard close does not depend on the graceful close, and the shutdown is confirmed only by a
+// graceful close that resolves.
+const fakeBrowserProcess = () => {
+  const child = new EventEmitter();
+  child.exitCode = null;
+  child.signalCode = null;
+  child.killed = [];
+  child.kill = (signal) => {
+    child.killed.push(signal);
+    setImmediate(() => { child.signalCode = signal; child.emit("exit", null, signal); });
+  };
+  return child;
+};
+const waitFor = async (pred) => { while (!pred()) await new Promise((r) => setTimeout(r, 2)); };
+
+test("hard close: a graceful close that hangs is force-terminated by the deadline timer, and the ledger halts", async () => {
+  const child = fakeBrowserProcess();
+  const browser = { close: () => new Promise(() => {}), process: () => child };
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 390 });
+  let fired = false;
+  const hard = armHardClose({ browser, delayMs: 5, closeGraceMs: 20, killGraceMs: 500, onFire: () => { fired = true; } });
+  await waitFor(() => hard.state.result !== null);
+  const outcome = await hard.state.result;
+  assert.equal(fired, true, "the deadline timer fired");
+  assert.deepEqual(child.killed, ["SIGKILL"], "the browser process was force-terminated");
+  assert.equal(outcome.closed, false, "a forced termination is never a confirmed shutdown");
+  assert.equal(outcome.killed, true);
+  // run-call.mjs: an unconfirmed shutdown makes the log coverage false, so the reservation is settled as not covered.
+  const fin = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 3 });
+  assert.equal(fin.halt, HALTED, "the ledger halts");
+  assert.ok(readCounter(path).campaign_halt);
+});
+
+test("hard close: a graceful close that rejects is force-terminated, and a clean graceful close is the only confirmed shutdown", async () => {
+  const child = fakeBrowserProcess();
+  const rejecting = { close: () => Promise.reject(new Error("close refused")), process: () => child };
+  const outcome = await hardCloseBrowser(rejecting, { closeGraceMs: 50, killGraceMs: 500 });
+  assert.deepEqual(outcome, { closed: false, killed: true });
+  assert.deepEqual(child.killed, ["SIGKILL"]);
+
+  const cleanChild = fakeBrowserProcess();
+  const clean = { close: () => Promise.resolve(), process: () => cleanChild };
+  assert.deepEqual(await hardCloseBrowser(clean, { closeGraceMs: 50, killGraceMs: 500 }), { closed: true, killed: false });
+  assert.deepEqual(cleanChild.killed, [], "a confirmed graceful close is not killed");
 });

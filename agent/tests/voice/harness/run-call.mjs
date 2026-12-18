@@ -33,7 +33,7 @@ import {
   createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail,
   waitForCallLog, CALL_LOG_WAIT_MS, assertReadableLogFile, scanText,
 } from "./lib/stoprules.mjs";
-import { closeBrowserForCoverage, createRemoteAudioSaver } from "./lib/teardown.mjs";
+import { closeBrowserForCoverage, createRemoteAudioSaver, armHardClose, forceTerminateBrowser } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
@@ -139,7 +139,10 @@ async function main(args) {
     if (empty.length || loaded.length !== 3) throw new Error(`env file lacks ${empty.join(", ") || "a LiveKit name"}`);
     if (!/^wss:\/\//.test(secrets.LIVEKIT_URL)) throw new Error("LIVEKIT_URL must be wss://");
   }
-  const { redact, assertClean, stats } = makeRedactor(Object.values(secrets));
+  // Operator paths never enter evidence: the ledger, run root and run folder, env file, worker log, baseline and snapshot
+  // files, and the install folders are hidden by value in every file the harness writes (lib/redact.mjs).
+  const hiddenPaths = [ledgerPath, runRoot, runDir, args.envFile, workerLogFile, process.env.ACC_VOICE_BASELINE, process.env.ACC_VOICE_PRERUN_SNAPSHOT, process.env.ACC_OPENROUTER_KEY_FILE, HERE, DEMO_DIR, WAV_DIR];
+  const { redact, assertClean, stats } = makeRedactor(Object.values(secrets), { hidePaths: hiddenPaths });
   const liveKitHost = args.offline ? null : new URL(secrets.LIVEKIT_URL).hostname;
   // Extra origins from ACC_ALLOWED_ORIGINS (https only, bare origins); refused before any browser starts.
   const extraOrigins = args.offline ? new Set() : parseAllowedOrigins(process.env.ACC_ALLOWED_ORIGINS);
@@ -155,7 +158,7 @@ async function main(args) {
     return wavs.get(name);
   };
 
-  const verdict = { scenario: scenario.id, mode, run_id: runId, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger: ledgerPath };
+  const verdict = { scenario: scenario.id, mode, run_id: runId, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger_used: ledgerPath !== null };
   let server = null;
   let browser = null;
   let page = null;
@@ -164,6 +167,7 @@ async function main(args) {
   let reservedAtMs = null; // wall time of the reservation, for the AH minutes charge at settle
   let aborted = null;
   let hardTimer = null;
+  let hard = null; // { timer, state }: the deadline hard close (lib/teardown.mjs armHardClose)
   // Deadline and hard close (finding 1). Armed at the reservation (live) or at the start (offline), so the scenario cap
   // is measured from there. At the end of the scenario cap the run is aborted and the room and browser are hard-closed.
   // The shutdown margin of the reserved interval is the time that remains after that close.
@@ -173,11 +177,19 @@ async function main(args) {
     deadline = startMs + scenario.max_seconds * 1000;
     const wait = Math.max(0, deadline - Date.now());
     deadlineTimer = setTimeout(() => { aborted = "deadline"; }, wait);
-    hardTimer = setTimeout(() => {
-      aborted = "deadline";
-      log.event("hard_close", { after_s: scenario.max_seconds });
-      if (browser) browser.close().catch(() => {});
-    }, wait);
+    // The hard close does not depend on the graceful close: it is bounded, and it force-terminates the browser process
+    // when the graceful close rejects or hangs. Its timer is cleared only after a confirmed shutdown (see finally).
+    hard = armHardClose({
+      browser,
+      delayMs: wait,
+      closeGraceMs: 5000,
+      killGraceMs: 5000,
+      onFire: () => {
+        aborted = "deadline";
+        log.event("hard_close", { after_s: scenario.max_seconds });
+      },
+    });
+    hardTimer = hard.timer;
   };
   // Remote audio: idempotent saver so both an early/post-hangup stop and normal teardown persist audio/ before browser.close().
   const saveRemoteAudio = createRemoteAudioSaver({ getPage: () => page, runDir, log });
@@ -407,6 +419,11 @@ async function main(args) {
       if (startProblem) throw new Error(`clock offset not established: ${startProblem}`);
       // Order is fixed: baseline snapshot must PASS, then the cap slot is reserved, then the token is
       // minted. Any failure before the reservation leaves the ledger untouched and mints nothing.
+      // Container log: one successful read from the run start before anything is reserved or minted. A failed or
+      // unfinished read means the worker log cannot be watched for stop rules, so no call is dispatched.
+      if (containerReader && !(await containerReader.initialRead({ timeoutMs: 10000 }))) {
+        throw new Error("worker container log: initial read failed before dispatch; no call reserved");
+      }
       callsUsed = await gateBeforeMint({
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId),
         reserve: () => {
@@ -424,7 +441,7 @@ async function main(args) {
           reservation = reserveCallRecord(ledgerPath, scenario.id, DEFAULT_CALL_CAP);
           reservedAtMs = Date.now();
           armDeadline(reservedAtMs);
-          log.event("call_reserved", { calls_used: reservation.calls, cap: DEFAULT_CALL_CAP, ledger: ledgerPath });
+          log.event("call_reserved", { calls_used: reservation.calls, cap: DEFAULT_CALL_CAP });
           return reservation.calls;
         },
       });
@@ -574,16 +591,26 @@ async function main(args) {
     // Persist any recorded remote audio before browser teardown closes the page.
     await saveRemoteAudio();
     // A browser close that rejects or times out is not a clean finish: coverage is then not established (below).
-    const browserClosed = await closeBrowserForCoverage(browser, 10000);
-    if (hardTimer) clearTimeout(hardTimer);
+    // Shutdown: the deadline hard close's outcome when it has run, otherwise a graceful close, and a forced termination
+    // when that fails. A forced termination is never a confirmed shutdown, so the run is not covered.
+    let browserClosed;
+    if (hard && hard.state.result) {
+      browserClosed = (await hard.state.result).closed;
+    } else {
+      browserClosed = await closeBrowserForCoverage(browser, 10000);
+      if (!browserClosed) await forceTerminateBrowser(browser, 5000);
+    }
+    // The hard timer is disarmed only after a confirmed shutdown; otherwise it stays armed and forces termination at the cap.
+    if (browserClosed && hardTimer) clearTimeout(hardTimer);
     if (deadlineTimer) clearTimeout(deadlineTimer);
     if (!browserClosed) verdict.failures.push({ step: "browser", reason: "browser did not close cleanly at shutdown; worker log coverage is not established" });
     if (server) server.close();
-    // Drain the worker log AFTER browser teardown, so every byte written up to EOF is read before the verdict is
-    // sealed. Coverage that cannot be established (file removed, replaced, truncated or rewritten, unreadable at
-    // EOF, or a browser that did not close) is a failure of the run, and the reservation is never finalized as
-    // DONE (settleRun below).
-    if (stopWatch) logComplete = stopWatch.drain().complete;
+    // Read the worker log AFTER browser teardown, so every byte written up to EOF is read before the verdict is sealed.
+    // Container mode: a bounded final read (lib/container-log.mjs). File mode: a drain to EOF. Coverage that cannot be
+    // established (file removed, replaced, truncated or rewritten, unreadable at EOF, a failed docker read, or a browser
+    // that did not close) is a failure of the run, and the reservation is never finalized as DONE (settleRun below).
+    if (containerReader) logComplete = (await containerReader.finalRead({ timeoutMs: 10000 })).complete;
+    else if (stopWatch) logComplete = stopWatch.drain().complete;
     if (containerReadFailed) logComplete = false;
     if (!browserClosed) logComplete = false;
     if (!logComplete) verdict.failures.push({ step: "worker-log", reason: "worker log coverage not established: it could not be read to its end at shutdown" });
@@ -602,7 +629,7 @@ async function main(args) {
     const fin = campaignId === AH_CAMPAIGN.id
       ? settleAhRun(ledgerPath, reservation.reservationId, { stopRule, logComplete, failure: preWorkFailure, minutes: (Date.now() - reservedAtMs) / 60000 })
       : settleRun(ledgerPath, reservation.reservationId, { stopRule, logComplete });
-    verdict.ledger = fin.ledgerMessage;
+    verdict.ledger = redact(fin.ledgerMessage); // ledger error text can name the file: path-scrubbed like every other write
     if (fin.halt === HALTED) verdict.failures.push({ step: "ledger", reason: "campaign HALTED in the ledger; owner review required before any further reservation" });
     if (!fin.recorded) {
       ledgerFailure = fin;
@@ -636,10 +663,10 @@ async function main(args) {
     : "FAIL";
   if (stopRule) verdict.status = "FAILED-STOP";
   verdict.failures = verdict.failures.map((f) => ({ ...f, reason: redact(f.reason) }));
-  writeFileSync(join(runDir, "verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
+  writeFileSync(join(runDir, "verdict.json"), redact(JSON.stringify(verdict, null, 2) + "\n"));
   writeFileSync(join(runDir, "events.jsonl"), redact(log.eventsText()));
   writeFileSync(join(runDir, "transcript.txt"), redact(readFileSync(log.path, "utf8")));
-  writeFileSync(join(runDir, "ordering-capture.json"), JSON.stringify(capture, null, 2) + "\n");
+  writeFileSync(join(runDir, "ordering-capture.json"), redact(JSON.stringify(capture, null, 2) + "\n"));
   writeFileSync(join(runDir, "redaction.json"), JSON.stringify({
     secret_values_loaded: stats().secretValues,
     replacements_applied: stats().replacements,

@@ -566,6 +566,28 @@ function chargeWorstCaseBestEffort(path, reservationId, reason) {
   }
 }
 
+// Records a measured overrun on the held reservation, whatever the coverage outcome: the real minutes are charged (never
+// clamped to the reservation) and campaign_halt is written. Returns the HALTED result, or null when the reservation is not
+// held in progress or the measured minutes do not pass its worst case (nothing is written then).
+export function recordAhOverrun(path, reservationId, { minutes, when = new Date().toISOString() }) {
+  if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
+  if (!Number.isFinite(minutes) || minutes < 0) throw new Error("measured minutes must be a non-negative number; refusing");
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
+    if (idx < 0) throw new Error("reservation id not found; refusing to record");
+    const held = state.history[idx];
+    if (held.status !== IN_PROGRESS || held.charged_worst_case === true) return null;
+    const m = roundMinutes(minutes);
+    if (!(m > held.worst_case_minutes + AH_COST_EPSILON)) return null;
+    const usd = roundUsd(m * AH_RATE + held.extra_usd);
+    const reason = `measured ${m} min exceeds the reserved ${held.worst_case_minutes} min; the call ran past its reservation`;
+    const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason };
+    const halt = { kind: "HALTED", reason, call: held.call, reservation_id: reservationId, at: when };
+    writeLedger(path, nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd, halt }));
+    return { call: held.call, minutes: m, usd, status: HALTED, minutesUsed: roundMinutes(state.minutes_used + m), estCostUsd: roundUsd(state.est_cost_usd + usd) };
+  });
+}
+
 // Settles the run's one AH reservation. A stop rule marks it FAILED-STOP. A pre-work failure (`failure` with reason infra
 // or harness and scenarioWorkStarted false, and no stop rule) is FAILED-STOP with no rule. It is re-runnable ONLY with
 // positive coverage (logComplete true). Without it, it is held_for_review: FAILED-STOP, charged at worst case, never
@@ -573,6 +595,16 @@ function chargeWorstCaseBestEffort(path, reservationId, reason) {
 // reservation it is HALTED. Any other outcome, or a ledger that cannot be written, holds the reservation at worst case,
 // writes a halt marker and records campaign_halt, so the ledger refuses every later reservation. Never throws.
 export function settleAhRun(path, reservationId, { stopRule = null, logComplete, minutes, failure = null, when = new Date().toISOString() }) {
+  // Overrun first: a measured time past the reservation is recorded as HALTED with the real minutes before any
+  // missing-coverage outcome is chosen, so no coverage outcome can erase it. A ledger error here falls through to the
+  // normal path below, which fails the same way and takes the worst-case hold.
+  if (Number.isFinite(minutes)) {
+    let overrun = null;
+    try { overrun = recordAhOverrun(path, reservationId, { minutes, when }); } catch { overrun = null; }
+    if (overrun) {
+      return { recorded: true, halted: true, halt: HALTED, haltMarker: null, ledgerMessage: `HALTED: ${overrun.minutes} min measured against the reservation; campaign_halt recorded (US$${overrun.usd})` };
+    }
+  }
   const preWorkFailure = !stopRule && failure !== null;
   const status = stopRule || preWorkFailure ? FAILED_STOP : (logComplete ? DONE : null);
   const heldForReview = preWorkFailure && logComplete !== true;

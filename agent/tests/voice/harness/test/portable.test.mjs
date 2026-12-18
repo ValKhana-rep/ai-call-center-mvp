@@ -123,12 +123,12 @@ function recordingWatcher() {
   return { fed, get flushes() { return flushes; }, feed(text) { fed.push(String(text)); return null; }, flush() { flushes++; return null; }, stopped: null };
 }
 
-test("container log reader feeds docker output to the watcher in memory and writes NO file (finding 5)", () => {
+test("container log reader feeds docker output to the watcher in memory and writes NO file (finding 5)", async () => {
   const root = dir();
   const calls = [];
   const watcher = recordingWatcher();
   const reader = createContainerLogReader({ container: "acc-worker", watcher, startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(calls) });
-  reader.tick();
+  const initial = reader.initialRead();
   assert.equal(calls.length, 1);
   assert.equal(calls[0].bin, "docker");
   assert.deepEqual(calls[0].args, ["logs", "--since", "2026-12-17T10:00:00.000Z", "acc-worker"]);
@@ -136,62 +136,98 @@ test("container log reader feeds docker output to the watcher in memory and writ
   calls[0].child.stdout.emit("data", Buffer.from("line one\n"));
   calls[0].child.stderr.emit("data", Buffer.from("line two\n"));
   calls[0].child.emit("close", 0);
-  reader.tick();
+  assert.equal(await initial, true);
+  const second = reader.tick();
   calls[1].child.stdout.emit("data", Buffer.from("line three\n"));
   calls[1].child.emit("close", 0);
-  const verdict = reader.drain();
-  assert.deepEqual(watcher.fed, ["line one\n", "line two\n", "line three\n"]);
-  assert.equal(watcher.flushes, 1, "drain flushes the watcher's unfinished last line once");
-  assert.equal(verdict.complete, true);
-  assert.deepEqual(reader.stats(), { polls: 2, failed_polls: 0, bytes: 29, failed: false });
+  assert.equal(await second, true);
+  const finalP = reader.finalRead();
+  assert.equal(calls.length, 3, "the bounded final read is a third docker call, started at teardown");
+  calls[2].child.stdout.emit("data", Buffer.from("line four\n"));
+  calls[2].child.emit("close", 0);
+  const verdict = await finalP;
+  assert.deepEqual(watcher.fed, ["line one\n", "line two\n", "line three\n", "line four\n"]);
+  assert.equal(watcher.flushes, 1, "finalRead flushes the watcher's unfinished last line once");
+  assert.equal(verdict.complete, true, "initial read, no failed poll and a successful final read: covered");
   assert.deepEqual(readdirSync(root), [], "nothing is written under the run folder");
 });
 
-test("container log reader decodes a multi-byte character split across chunks", () => {
+test("container log reader: no successful initial read means not covered, and the caller must not dispatch", async () => {
+  const calls = [];
+  const reader = createContainerLogReader({ container: "acc-worker", watcher: recordingWatcher(), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(calls) });
+  const initial = reader.initialRead({ timeoutMs: 1000 });
+  calls[0].child.emit("close", 2);
+  assert.equal(await initial, false, "a failed initial read: the caller must not reserve or mint");
+  const finalP = reader.finalRead();
+  calls[1].child.emit("close", 0);
+  assert.equal((await finalP).complete, false, "a successful final read does not cover a run whose initial read failed");
+});
+
+test("container log reader: a run that never read is not covered", async () => {
+  const calls = [];
+  const reader = createContainerLogReader({ container: "acc-worker", watcher: recordingWatcher(), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(calls) });
+  const finalP = reader.finalRead();
+  calls[0].child.emit("close", 0);
+  assert.equal((await finalP).complete, false, "polls without an initial read are never complete");
+});
+
+test("container log reader: the final read must succeed, and a hung final read is bounded and not covered", async () => {
   const calls = [];
   const watcher = recordingWatcher();
   const reader = createContainerLogReader({ container: "acc-worker", watcher, startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(calls) });
-  reader.tick();
+  const initial = reader.initialRead({ timeoutMs: 1000 });
+  calls[0].child.emit("close", 0);
+  assert.equal(await initial, true);
+  // The final read never exits: the bounded read kills the child and reports failure.
+  const verdict = await reader.finalRead({ timeoutMs: 20 });
+  assert.equal(calls.length, 2);
+  assert.equal(verdict.complete, false);
+  assert.equal(watcher.flushes, 1);
+});
+
+test("container log reader decodes a multi-byte character split across chunks", async () => {
+  const calls = [];
+  const watcher = recordingWatcher();
+  const reader = createContainerLogReader({ container: "acc-worker", watcher, startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(calls) });
+  const initial = reader.initialRead({ timeoutMs: 1000 });
   const bytes = Buffer.from("caf\u00e9\n", "utf8");
   calls[0].child.stdout.emit("data", bytes.subarray(0, 4));
   calls[0].child.stdout.emit("data", bytes.subarray(4));
   calls[0].child.emit("close", 0);
-  reader.stop();
+  assert.equal(await initial, true);
+  await reader.finalRead({ timeoutMs: 20 });
   assert.equal(watcher.fed.join(""), "caf\u00e9\n");
 });
 
-test("container log reader moves --since forward after each completed poll, and never overlaps polls", () => {
+test("container log reader moves --since forward after each completed poll, and never overlaps polls", async () => {
   const calls = [];
   const reader = createContainerLogReader({ container: "acc-worker", watcher: recordingWatcher(), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(calls) });
-  reader.tick();
-  reader.tick();
+  const first = reader.tick();
+  const overlapped = reader.tick();
   assert.equal(calls.length, 1, "a poll while one is running is skipped");
+  assert.equal(await overlapped, false);
   calls[0].child.emit("close", 0);
-  reader.tick();
+  assert.equal(await first, true);
+  const second = reader.tick();
   assert.equal(calls.length, 2);
   assert.notEqual(calls[1].args[2], "2026-12-17T10:00:00.000Z", "since moves past the run start");
-  reader.stop();
+  calls[1].child.emit("close", 0);
+  await second;
+  await reader.finalRead({ timeoutMs: 20 });
 });
 
-test("container log reader: poll() never spawns docker (the timer polls), so a wait loop does not multiply processes", () => {
-  const calls = [];
-  const reader = createContainerLogReader({ container: "acc-worker", watcher: recordingWatcher(), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(calls) });
-  for (let i = 0; i < 5; i++) assert.equal(reader.poll(), true);
-  assert.equal(calls.length, 0);
-  reader.stop();
-});
-
-test("container log reader reports a spawn error through onError and refuses a bad container name before spawning", () => {
+test("container log reader reports a spawn error through onError and refuses a bad container name before spawning", async () => {
   const calls = [];
   const errors = [];
   const reader = createContainerLogReader({
     container: "acc-worker", watcher: recordingWatcher(), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9,
     spawnFn: fakeSpawn(calls), onError: (e) => errors.push(e),
   });
-  reader.tick();
+  const initial = reader.initialRead({ timeoutMs: 1000 });
   calls[0].child.emit("error", new Error("docker not found"));
+  assert.equal(await initial, false);
   assert.equal(errors.length, 1);
-  assert.equal(reader.stop().complete, false, "a run with a failed poll is never covered");
+  assert.equal((await reader.finalRead({ timeoutMs: 20 })).complete, false, "a run with a failed poll is never covered");
   const refusedCalls = [];
   assert.throws(() => createContainerLogReader({ container: "bad name", watcher: recordingWatcher(), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(refusedCalls) }), /valid container name/);
   assert.equal(refusedCalls.length, 0, "no process starts for a refused name");
@@ -201,20 +237,20 @@ test("container log reader refuses to start without a line watcher", () => {
   assert.throws(() => createContainerLogReader({ container: "acc-worker", startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn([]) }), /line watcher/);
 });
 
-test("container log reader: a late chunk after stop is dropped, and stop reports an in-flight poll as incomplete", () => {
+test("container log reader: a late chunk after the final read is dropped, and an in-flight poll that never finishes is incomplete", async () => {
   const calls = [];
   const watcher = recordingWatcher();
   const reader = createContainerLogReader({ container: "acc-worker", watcher, startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(calls) });
   reader.tick();
-  const first = reader.stop();
-  assert.equal(first.complete, false, "a docker call still running at stop is incomplete");
+  const first = await reader.finalRead({ timeoutMs: 20 });
+  assert.equal(first.complete, false, "a docker call still running at teardown, never finished, is incomplete");
   assert.doesNotThrow(() => calls[0].child.stdout.emit("data", Buffer.from("late\n")), "a late chunk must not throw");
   assert.deepEqual(watcher.fed, [], "the dropped late chunk never reaches the watcher");
   const idle = createContainerLogReader({ container: "acc-worker", watcher: recordingWatcher(), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn([]) });
-  assert.equal(idle.stop().complete, true, "no poll in flight at stop is complete");
+  assert.equal((await idle.finalRead({ timeoutMs: 20 })).complete, false, "no initial read: never complete, even with a clean final read");
 });
 
-test("container log reader: a non-zero docker exit is reported, and since does not move past the failed poll", () => {
+test("container log reader: a non-zero docker exit is reported, and since does not move past the failed poll", async () => {
   const calls = [];
   const errors = [];
   const reader = createContainerLogReader({
@@ -229,10 +265,10 @@ test("container log reader: a non-zero docker exit is reported, and since does n
   assert.equal(calls[1].args[2], "2026-12-17T10:00:00.000Z", "the failed poll did not advance since");
   calls[1].child.emit("close", 0, null);
   assert.equal(errors.length, 1, "a clean poll after the failure adds no error");
-  assert.equal(reader.drain().complete, false, "a failed poll during the run keeps coverage not established, even if a later poll is clean");
+  assert.equal((await reader.finalRead({ timeoutMs: 20 })).complete, false, "a failed poll during the run keeps coverage not established, even if a later poll is clean");
 });
 
-test("container log reader: a signal the harness did not send is a read failure; the kill at stop is not", () => {
+test("container log reader: a signal the harness did not send is a read failure; the kill at stop is not", async () => {
   const calls = [];
   const errors = [];
   const reader = createContainerLogReader({
@@ -243,7 +279,7 @@ test("container log reader: a signal the harness did not send is a read failure;
   calls[0].child.emit("close", null, "SIGTERM");
   assert.equal(errors.length, 1, "an unrequested signal is reported");
   assert.match(errors[0].message, /SIGTERM/);
-  assert.equal(reader.stop().complete, false, "the poll ended, but the failure keeps coverage not established");
+  assert.equal((await reader.finalRead({ timeoutMs: 20 })).complete, false, "the poll ended, but the failure keeps coverage not established");
 
   const errors2 = [];
   const calls2 = [];
@@ -252,7 +288,8 @@ test("container log reader: a signal the harness did not send is a read failure;
     spawnFn: fakeSpawn(calls2), onError: (e) => errors2.push(e),
   });
   killed.tick();
-  assert.equal(killed.stop().complete, false, "stop while a poll runs is incomplete");
+  const finalP = killed.finalRead({ timeoutMs: 20 });
+  assert.equal((await finalP).complete, false, "teardown while a poll runs is incomplete");
   calls2[0].child.emit("close", null, "SIGTERM"); // the harness's own kill at stop
   assert.equal(errors2.length, 0, "the kill at stop is not reported as a read failure");
 });

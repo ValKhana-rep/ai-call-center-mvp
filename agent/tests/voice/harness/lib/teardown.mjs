@@ -69,6 +69,44 @@ export function createRemoteAudioSaver({
 // the worker log can be drained as the run's last word. A close that rejects, or does not settle in time, means
 // the run cannot prove it has finished, so the caller must treat log coverage as NOT established (never DONE).
 // Returns true only for a close that resolved in time (or for no browser at all).
+// Bounded forced termination of the browser process. It does not use the graceful browser.close(), so it works when that
+// close rejects or hangs. Resolves true only when the process has exited within the grace period. A browser without a
+// process handle cannot be terminated here, so it resolves false.
+export async function forceTerminateBrowser(browser, graceMs) {
+  const child = browser && typeof browser.process === "function" ? browser.process() : null;
+  if (!child || typeof child.kill !== "function") return false;
+  if (child.exitCode !== null || child.signalCode !== null) return true;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), graceMs);
+    child.once("exit", () => { clearTimeout(timer); resolve(true); });
+    try { child.kill("SIGKILL"); } catch { /* already exited */ }
+  });
+}
+
+// Shutdown of one browser, bounded: a graceful close within closeGraceMs, then a forced termination within killGraceMs.
+// `closed` is true ONLY for a graceful close that resolved (a confirmed shutdown). A forced kill is never a confirmed
+// shutdown, so `closed` stays false and the caller must treat coverage as not established.
+export async function hardCloseBrowser(browser, { closeGraceMs = 5000, killGraceMs = 5000 } = {}) {
+  if (!browser) return { closed: true, killed: false };
+  const closed = await closeBrowserForCoverage(browser, closeGraceMs);
+  if (closed) return { closed: true, killed: false };
+  const killed = await forceTerminateBrowser(browser, killGraceMs);
+  return { closed: false, killed };
+}
+
+// Arms the deadline hard close. When `delayMs` elapses the hard close runs (onFire first), whatever the state of the
+// graceful close. The timer is the caller's to clear, and it must be cleared only after a confirmed shutdown: state.result
+// holds the hard close's outcome once it has run.
+export function armHardClose({ browser, delayMs, closeGraceMs, killGraceMs, onFire = () => {} }) {
+  const state = { fired: false, result: null };
+  const timer = setTimeout(() => {
+    state.fired = true;
+    onFire();
+    state.result = hardCloseBrowser(browser, { closeGraceMs, killGraceMs });
+  }, delayMs);
+  return { timer, state };
+}
+
 export async function closeBrowserForCoverage(browser, timeoutMs) {
   if (!browser) return true;
   let timer;

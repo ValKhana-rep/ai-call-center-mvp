@@ -1335,7 +1335,7 @@ test("teardown: a browser close that rejects or never settles is not a clean fin
 
 test("run-call wiring: a browser close failure marks coverage not established; a stop is logged before run_end", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
-  assert.match(src, /const browserClosed = await closeBrowserForCoverage\(browser, 10000\);/);
+  assert.match(src, /browserClosed = await closeBrowserForCoverage\(browser, 10000\);/);
   assert.match(src, /if \(!browserClosed\) logComplete = false;/);
   const runEnd = src.indexOf('log.event("run_end"');
   assert.ok(runEnd > src.indexOf("stopWatch.drain()"), "run_end is written after the drain");
@@ -1920,16 +1920,19 @@ test("run-call wiring (finding 1): the reserved interval is the scenario cap plu
   // The hard close is at the end of the scenario cap, not 10 s after it.
   assert.doesNotMatch(src, /deadlineMs \+ 10000/);
   assert.doesNotMatch(src, /setTimeout\(\(\) => \{ aborted = "deadline"; browser\.close/);
-  assert.match(src, /hardTimer = setTimeout\(\(\) => \{\s*aborted = "deadline";\s*log\.event\("hard_close"/);
+  assert.match(src, /hard = armHardClose\(\{[\s\S]*?aborted = "deadline";\s*log\.event\("hard_close"/);
+  assert.match(src, /if \(browserClosed && hardTimer\) clearTimeout\(hardTimer\);/);
   // The settlement uses the real elapsed time: no clamp to the reservation.
   assert.doesNotMatch(src, /Math\.min\(\(Date\.now\(\) - reservedAtMs\)/);
   assert.match(src, /minutes: \(Date\.now\(\) - reservedAtMs\) \/ 60000 \}/);
   // Shutdown is not cut short: the hard timer is cleared only after the browser closes, on every path.
   const finallyAt = src.indexOf("} finally {");
   const closeAt = src.indexOf("closeBrowserForCoverage(browser", finallyAt);
-  const clearAt = src.indexOf("if (hardTimer) clearTimeout(hardTimer);", finallyAt);
-  assert.ok(closeAt > finallyAt && clearAt > closeAt, "the hard timer is cleared after the browser close, not before it");
+  const clearAt = src.indexOf("if (browserClosed && hardTimer) clearTimeout(hardTimer);", finallyAt);
+  assert.ok(closeAt > finallyAt && clearAt > closeAt, "the hard timer is cleared only after the browser close, not before it");
   assert.doesNotMatch(src.slice(finallyAt, closeAt), /clearTimeout\(hardTimer\)/, "no clear before the shutdown runs");
+  // Disarm only after a confirmed shutdown: a failed close leaves the hard timer armed.
+  assert.match(src, /if \(browserClosed && hardTimer\) clearTimeout\(hardTimer\);/);
   // The reservation carries the margin, and a HALTED settlement is a ledger failure for the verdict.
   assert.match(src, /halt === HALTED/);
 });
@@ -1970,4 +1973,28 @@ test("run-call wiring: --rerun-of reaches the AH reservation, a pre-work failure
   assert.match(src, /settleAhRun\(ledgerPath, reservation\.reservationId, \{ stopRule, logComplete, failure: preWorkFailure,/);
   assert.match(src, /scenarioWorkStarted = true;\n\s+for \(const step of scenario\.steps\)/);
   assert.match(src, /if \(reservation && !scenarioWorkStarted\) preWorkFailure = \{ reason: preWorkReason, scenarioWorkStarted: false \};/);
+});
+
+test("evidence carries no operator path: the ledger path and the install folders are hidden in verdict, events and transcript", () => {
+  const marker = "LEDGERMARK-7f3a9c2e";
+  const ledgerPath = join(tmp(), marker, "call-counter.json");
+  const runDir = join(tmp(), marker, "run-folder");
+  const { redact } = makeRedactor([], { hidePaths: [ledgerPath, runDir, HARNESS] });
+  // The shapes run-call.mjs writes: verdict.json (JSON, paths doubled inside strings), events.jsonl and transcript.txt.
+  const verdict = {
+    scenario: "call1",
+    counter_ledger_used: true,
+    ledger: `ledger NOT updated: EPERM: rename '${ledgerPath}.tmp'`,
+    failures: [{ step: "ledger", reason: `could not open ${ledgerPath}` }],
+  };
+  const events = [{ kind: "call_reserved", calls_used: 2, cap: 8 }, { kind: "run_start", note: `run folder ${runDir}` }];
+  const verdictText = redact(JSON.stringify(verdict, null, 2) + "\n");
+  const eventsText = redact(events.map((e) => JSON.stringify(e)).join("\n"));
+  const transcriptText = redact(`[+0.00s] ledger at ${ledgerPath}\n`);
+  for (const text of [verdictText, eventsText, transcriptText]) assert.equal(text.includes(marker), false, "the ledger marker never reaches evidence");
+  assert.equal(JSON.parse(verdictText).counter_ledger_used, true, "the verdict records only that the ledger was used");
+  // Paths the hidden list does not name are still masked by shape (drive-letter and POSIX absolute paths).
+  const shaped = redact(`see C:\\Users\\op\\${marker}\\ledger.json and /home/op/${marker}/ledger.json, but https://example.test/x stays`);
+  assert.equal(shaped.includes(marker), false);
+  assert.ok(shaped.includes("https://example.test/x"), "URLs are not mistaken for drive paths");
 });
