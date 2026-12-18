@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 from receptionist import guest_token
 from receptionist.call_binding import CallBinding
 from receptionist.guest_contract import GLOBAL_MAX_CALL_S
-from receptionist.guest_ledger import CLAIMED
+from receptionist.guest_ledger import DISPATCHED
 
 if TYPE_CHECKING:
     from receptionist.usage import UsageAggregate
@@ -44,7 +44,7 @@ class GuestLedgerBinder:
                 logger.info("call.binding_refused reason=no_reservation")
                 return None
             view = await asyncio.to_thread(endpoint.ledger.call_view, job.reservation_id)
-            if view is None or view.state != CLAIMED or view.room != room_name:
+            if view is None or view.state != DISPATCHED or view.room != room_name:
                 logger.info("call.binding_refused reason=not_claimed")
                 return None
             return CallBinding(

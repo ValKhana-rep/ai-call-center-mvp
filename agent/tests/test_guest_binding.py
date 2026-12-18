@@ -80,7 +80,7 @@ async def test_an_unclaimed_reservation_is_refused(tmp_path: Path) -> None:
     guest_token.activate(endpoint_for(ledger, clock))
     try:
         binder = GuestLedgerBinder(clock=clock)
-        # RESERVED, not CLAIMED: nothing is bound, whatever the room says.
+        # RESERVED, not DISPATCHED (claimed): nothing is bound, whatever the room says.
         assert await binder.bind(reservation.room, _metadata(reservation.id)) is None
     finally:
         guest_token.activate(None)
