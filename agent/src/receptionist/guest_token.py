@@ -187,9 +187,9 @@ class RateLimiter:
         )
 
 
-def _chat_turns(chat: Any) -> list[dict[str, str]]:
-    """The turns of a ``chat`` snapshot (chat-history.schema.json): exact keys, the role and size
-    limits. Anything else is ``invalid_request``."""
+def _chat_turns(chat: Any) -> tuple[list[dict[str, str]], int]:
+    """The turns and the ``dropped_turns`` count of a ``chat`` snapshot (chat-history.schema.json):
+    exact keys, the role and size limits. Anything else is ``invalid_request``."""
     if not isinstance(chat, dict) or set(chat) != _CHAT_KEYS:
         raise Reject(400, "invalid_request")
     dropped = chat["dropped_turns"]
@@ -213,14 +213,15 @@ def _chat_turns(chat: Any) -> list[dict[str, str]]:
         ):
             raise Reject(400, "invalid_request")
         out.append({"role": role, "text": text})
-    return out
+    return out, dropped
 
 
-def parse_request(data: object) -> tuple[str, list[dict[str, str]]]:
+def parse_request(data: object) -> tuple[str, list[dict[str, str]], int]:
     """The request body (call-token.request.schema.json): ``v`` 1, ``admission`` (required, since
     the admission mode is ``required``), an optional ``chat`` snapshot and an optional ``page``.
-    Any other field is ``unknown_field``. Returns the admission and the chat turns (empty when
-    there is no chat). Raises :class:`Reject`."""
+    Any other field is ``unknown_field``. Returns the admission, the chat turns (empty when there
+    is no chat) and the chat's ``dropped_turns`` (0 when there is no chat).
+    Raises :class:`Reject`."""
     if not isinstance(data, dict):
         raise Reject(400, "invalid_request")
     if set(data) - _REQUEST_KEYS:
@@ -236,8 +237,11 @@ def parse_request(data: object) -> tuple[str, list[dict[str, str]]]:
         page = data["page"]
         if not isinstance(page, str) or len(page) > PAGE_MAX or _PAGE.fullmatch(page) is None:
             raise Reject(400, "invalid_request")
-    turns = _chat_turns(data["chat"]) if "chat" in data else []
-    return admission, turns
+    turns: list[dict[str, str]] = []
+    dropped = 0
+    if "chat" in data:
+        turns, dropped = _chat_turns(data["chat"])
+    return admission, turns, dropped
 
 
 class GuestJob(NamedTuple):
@@ -409,8 +413,8 @@ class GuestTokenEndpoint:
             if not self._limiter.allow(key):
                 raise Reject(429, "rate_limited", retry_after=RETRY_AFTER_S)
             data = await self._read_json(request)
-            admission, history = parse_request(data)
-            block = self._context_block(history)
+            admission, history, dropped = parse_request(data)
+            block = self._context_block(history, dropped)
             reservation = await self._reserve_or_refuse(admission)
             return await self._mint_response(origin, reservation, block)
         except Reject as exc:
@@ -452,13 +456,13 @@ class GuestTokenEndpoint:
         except ValueError, RecursionError:
             raise Reject(400, "invalid_request") from None
 
-    def _context_block(self, history: list[dict[str, str]]) -> str:
+    def _context_block(self, history: list[dict[str, str]], dropped: int) -> str:
         """The fenced chat block. A failure drops the context and the call proceeds without it
         (call-token-api.md section 4, step 4)."""
-        if not history:
+        if not history and dropped == 0:
             return ""
         try:
-            return build_context_block(history)
+            return build_context_block(history, dropped)
         except Exception as exc:
             logger.error("guest chat context dropped (%s)", type(exc).__name__)
             return ""
