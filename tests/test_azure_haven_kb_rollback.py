@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -483,6 +484,129 @@ def test_an_old_format_approval_entry_is_reported_as_approval_other(
     assert not result.get("failed"), result["errors"]
     assert result["approval_other"] == ["AH-KB-001"]
     assert result["approval_left_in_place"] == []
+
+
+# --- FrappeBackend queries: frappe is faked, and a query returns only the fields it selected ---
+
+APPROVED = "kb.article_approved"
+REVOKED = "kb.article_approval_revoked"
+INVALIDATED = "kb.article_approval_invalidated"
+_FAKE_KA = SimpleNamespace(
+    ACTIONS=(APPROVED, REVOKED, INVALIDATED),
+    ACTION_APPROVED=APPROVED,
+    ACTION_REVOKED=REVOKED,
+    ACTION_INVALIDATED=INVALIDATED,
+    APPROVED_HASH="ai_kb_approved_hash",
+    APPROVED_BY="ai_kb_approved_by",
+    APPROVED_ON="ai_kb_approved_on",
+    content_hash=kb.content_hash,
+)
+
+
+class _Row(dict):  # a Frappe row: an unselected field reads as None
+    def __getattr__(self, key: str) -> Any:
+        return self.get(key)
+
+
+def _matches(row: dict[str, Any], filters: dict[str, Any]) -> bool:
+    for field, cond in filters.items():
+        if isinstance(cond, list) and cond[0] == "in":
+            if row.get(field) not in cond[1]:
+                return False
+        elif row.get(field) != cond:
+            return False
+    return True
+
+
+class _FakeFrappe:
+    """The read side FrappeBackend uses. Like Frappe, each result has only the selected fields."""
+
+    def __init__(self, tables: dict[str, list[dict[str, Any]]]) -> None:
+        self.tables = tables
+        self.get_all_calls: list[dict[str, Any]] = []
+        self.db = self
+
+    def get_all(
+        self,
+        doctype: str,
+        filters: dict[str, Any] | None = None,
+        fields: list[str] | None = None,
+        order_by: str | None = None,
+        limit_page_length: int | None = None,
+    ) -> list[_Row]:
+        self.get_all_calls.append({"fields": list(fields or []), "order_by": order_by})
+        rows = [r for r in self.tables.get(doctype, []) if _matches(r, filters or {})]
+        for part in reversed((order_by or "").split(",")):  # stable sorts, least key first
+            field, _, direction = part.strip().partition(" ")
+            rows.sort(key=lambda r: r.get(field) or "", reverse=direction == "desc")
+        return [_Row({f: r.get(f) for f in fields or []}) for r in rows]
+
+    def get_value(self, doctype: str, name: str, fields: list[str], as_dict: bool = False) -> _Row:
+        row = next(r for r in self.tables[doctype] if r["name"] == name)
+        return _Row({f: row.get(f) for f in fields})
+
+
+def _frappe_backend(tables: dict[str, list[dict[str, Any]]]) -> load_kb.FrappeBackend:
+    be = load_kb.FrappeBackend.__new__(load_kb.FrappeBackend)  # no bench: frappe is faked
+    be.frappe = _FakeFrappe(tables)
+    be.site = "test"
+    be.readonly = True
+    be.ka = _FAKE_KA
+    return be
+
+
+def test_frappe_approval_events_select_the_event_id_and_come_oldest_first() -> None:
+    tables = {
+        "AI Action Log": [
+            {"name": "LOG-0002", "action": REVOKED, "reason": "revoked_by_authorized_staff",
+             "creation": "2026-12-18 10:02:00", "target_doctype": load_kb.ARTICLE,
+             "target_name": "AH-KB-001"},
+            {"name": "LOG-0001", "action": APPROVED, "reason": "approved_by_administrator_kb_load",
+             "creation": "2026-12-18 10:01:00", "target_doctype": load_kb.ARTICLE,
+             "target_name": "AH-KB-001"},
+            {"name": "LOG-0003", "action": APPROVED, "reason": "approved_by_authorized_staff",
+             "creation": "2026-12-18 10:03:00", "target_doctype": load_kb.ARTICLE,
+             "target_name": "AH-KB-001"},
+            {"name": "LOG-0009", "action": APPROVED, "reason": "approved_by_authorized_staff",
+             "creation": "2026-12-18 10:04:00", "target_doctype": load_kb.ARTICLE,
+             "target_name": "AH-KB-002"},
+        ]
+    }
+    be = _frappe_backend(tables)
+    events = be.approval_events("AH-KB-001")
+    assert [e["id"] for e in events] == ["LOG-0001", "LOG-0002", "LOG-0003"]
+    assert [e["kind"] for e in events] == ["approved", "revoked", "approved"]
+    call = be.frappe.get_all_calls[-1]
+    assert "name" in call["fields"]
+    assert call["order_by"] == "creation desc, name desc"
+
+
+def test_frappe_loader_approval_is_left_in_place_by_its_event_id() -> None:
+    title, content = "Azure Haven: check-in", "<p>Check-in is at 3 pm.</p>"
+    approved_hash = kb.content_hash(title, content)
+    tables = {
+        load_kb.ARTICLE: [
+            {"name": "AH-KB-001", "title": title, "content": content, "status": "Published",
+             "ai_kb_approved_hash": approved_hash, "ai_kb_approved_by": "Administrator",
+             "ai_kb_approved_on": "2026-12-18 10:01:00"},
+        ],
+        "AI Action Log": [
+            {"name": "LOG-0001", "action": APPROVED, "reason": "approved_by_administrator_kb_load",
+             "creation": "2026-12-18 10:01:00", "target_doctype": load_kb.ARTICLE,
+             "target_name": "AH-KB-001"},
+        ],
+    }
+    be = _frappe_backend(tables)
+    approved = {
+        "name": "AH-KB-001",
+        "approver": "Administrator",
+        "approved_hash": approved_hash,
+        "approval_event_id": "LOG-0001",
+    }
+    outcome = rollback_kb._approval_outcome(
+        be, "AH-KB-001", approved, {}, {"AH-KB-001": "Published"}, dry_run=False
+    )
+    assert outcome == "left"
 
 
 def test_a_persistent_journal_failure_keeps_the_load_error_through_run(

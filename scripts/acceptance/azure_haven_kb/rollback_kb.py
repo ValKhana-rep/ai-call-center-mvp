@@ -125,7 +125,8 @@ def _approval_outcome(
     """Classify the approval of a Published article after this rollback.
 
     ``left``: the current record is the loader's own approval (same approver and hash, still
-    valid). ``replaced``: a different approval stands now. Without a current approval, the latest
+    valid, and the latest approval event ID must match the journaled one). ``replaced``: a
+    different approval stands now. Without a current approval, the latest
     audit row decides: ``revoked`` (staff revoked it), ``invalidated_by_edit`` (a content edit
     cleared it), or ``other``. A dry run plans the status; approvals are read as they are."""
     if approved.get("approved_hash") is None or approved.get("approval_event_id") is None:

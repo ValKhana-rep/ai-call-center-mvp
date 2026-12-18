@@ -657,8 +657,10 @@ class FrappeBackend:
                 "target_name": name,
                 "action": ["in", list(ka.ACTIONS)],
             },
-            fields=["action", "reason"],
-            order_by="creation asc, name asc",
+            # Frappe returns only the selected fields: "name" (the event id) must be selected too
+            fields=["name", "action", "reason"],
+            # newest first with name as the tiebreak, so the latest event is deterministic
+            order_by="creation desc, name desc",
             limit_page_length=0,
         )
         kinds = {
@@ -666,9 +668,10 @@ class FrappeBackend:
             ka.ACTION_REVOKED: "revoked",
             ka.ACTION_INVALIDATED: "invalidated",
         }
-        return [
+        events = [
             {"id": r.name, "kind": kinds[r.action], "reason": r.reason or ""} for r in rows
         ]
+        return list(reversed(events))  # oldest first, as MemoryBackend returns them
 
     def _audit_name(self, name: str, action: str) -> Any:
         return self.frappe.db.get_value(
