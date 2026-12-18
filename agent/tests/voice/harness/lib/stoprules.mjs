@@ -161,73 +161,86 @@ export function scanText(text) {
   return null;
 }
 
-// Incremental matcher. feed(chunk) takes new text, holds an unfinished last line until its newline
-// arrives, and calls onStop(rule) once, on the first matching line. After a stop it ignores input.
+// Stop matcher. Two entry points over the same per-record rule (stopRuleForLine):
+//   record(line)  ONE whole record (the docker reader's record model, lib/container-log.mjs). Nothing is buffered: the
+//                 record is matched on its own, and no state is carried to the next record.
+//   feed(chunk)   a continuous single-stream byte flow (the file tail): an unfinished last line is held until its newline
+//                 arrives or flush() is called, then matched as one record.
+// onStop(rule) is called once, on the first match. The stop is sticky: after it every input is ignored and `stopped` stays set.
 export function createStopWatcher(onStop) {
   let pending = "";
   let stopped = null;
+  const match = (line) => {
+    if (stopped) return stopped;
+    const rule = stopRuleForLine(line);
+    if (rule) { stopped = rule; onStop(rule); }
+    return stopped;
+  };
   return {
+    // The stop rule this watcher matched, or null. The run reads it to know a stop occurred.
+    get stopped() { return stopped; },
+    record(line) { return match(String(line)); },
     feed(chunk) {
       if (stopped) return stopped;
       pending += String(chunk);
       const lines = pending.split(/\r?\n/);
       pending = lines.pop();
-      for (const line of lines) {
-        const rule = stopRuleForLine(line);
-        if (rule) { stopped = rule; onStop(rule); return rule; }
-      }
+      for (const line of lines) if (match(line)) return stopped;
       // Only complete lines are matched here; an unfinished line waits for its newline (or flush()).
       return null;
     },
     flush() {
       if (stopped || !pending) return stopped;
-      const rule = stopRuleForLine(pending);
+      const line = pending;
       pending = "";
-      if (rule) { stopped = rule; onStop(rule); }
-      return stopped;
+      return match(line);
     },
-    get stopped() { return stopped; },
   };
 }
 
 export const CALL_LOG_WAIT_MS = 90000;
 
+// The worker logs each Frappe call as ONE log record: agent/src/receptionist/frappe_client.py emits
+// logger.info("ai_call_center call", extra={"ai_method": method, "status": outcome.status, ...}) after every call (the
+// calls.log_call write included). LiveKit's JsonFormatter writes a record as one JSON object on one line with the extras as
+// top-level keys (agent/tests/test_log_redaction.py, test_ordinary_record_with_harmless_extras_is_unchanged), and neither the
+// fixed message nor these scalar extras hold a newline, so the record is one line in any formatter. Both fields of the commit
+// evidence are therefore always in the same record, and a match never needs a second record.
 const CALL_LOG_METHOD_RE = /"ai_method"\s*:\s*"calls\.log_call"/;
 const CALL_LOG_STATUS_RE = /"status"\s*:\s*"committed"/;
 
-// True when a worker log line records a committed TP Call Log write at job shutdown.
+// True when ONE worker log record records a committed TP Call Log write at job shutdown.
 export function isCallLogCommittedLine(line) {
-  return typeof line === "string" && CALL_LOG_METHOD_RE.test(line) && CALL_LOG_STATUS_RE.test(line);
+  return typeof line === "string" && !/[\r\n]/.test(line) && CALL_LOG_METHOD_RE.test(line) && CALL_LOG_STATUS_RE.test(line);
 }
 
-// Incremental watcher for the worker's shutdown call-log write (`calls.log_call` committed).
+// Watcher for the worker's shutdown call-log write (`calls.log_call` committed). Same two entry points as the stop matcher:
+//   matches(line) pure test of ONE whole record (no state).
+//   record(line)  accepts ONE whole record (the docker reader calls it only for a poll that exited 0).
+//   feed / flush  the file tail's continuous single stream.
 export function createCallLogWatcher(onCommitted) {
   let pending = "";
   let committed = false;
+  const accept = (line) => {
+    if (!committed && isCallLogCommittedLine(line)) { committed = true; onCommitted?.(); }
+    return committed;
+  };
   return {
+    matches: (line) => isCallLogCommittedLine(line),
+    record(line) { return accept(line); },
     feed(chunk) {
       if (committed) return true;
       pending += String(chunk);
       const lines = pending.split(/\r?\n/);
       pending = lines.pop();
-      for (const line of lines) {
-        if (isCallLogCommittedLine(line)) {
-          committed = true;
-          onCommitted?.();
-          return true;
-        }
-      }
+      for (const line of lines) if (accept(line)) return true;
       return false;
     },
     flush() {
       if (committed || !pending) return committed;
       const line = pending;
       pending = "";
-      if (isCallLogCommittedLine(line)) {
-        committed = true;
-        onCommitted?.();
-      }
-      return committed;
+      return accept(line);
     },
     get committed() { return committed; },
   };
@@ -274,15 +287,18 @@ export async function waitForCallLog(
   } = {},
 ) {
   if (!logTail || !callLogWatcher) return false;
+  // The monitor is checked after EVERY poll, before a commit is accepted: a commit read from a replacement file (the same
+  // poll that latched the loss) is never accepted.
+  const lost = () => Boolean(logTail.failure && logTail.failure()) || shouldStop();
   logTail.poll();
+  if (lost()) return false;
   if (callLogWatcher.committed) return true;
-  if (shouldStop()) return false;
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
     await sleepFn(pollMs);
     logTail.poll();
+    if (lost()) return false;
     if (callLogWatcher.committed) return true;
-    if (shouldStop()) return false;
   }
   return false;
 }
@@ -332,7 +348,9 @@ function hashRange(fd, start, end, hash) {
   return hash;
 }
 
-export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 65536 } = {}) {
+// The tail is a monitor with the same interface as the docker reader (lib/container-log.mjs): failure() returns the sticky
+// latched Error once continuity is lost or a read fails, and onError is called once at that moment.
+export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 65536, onError = () => {} } = {}) {
   assertReadableLogFile(path); // fail closed first: a missing or non-regular log refuses the run
 
   let identity = null;
@@ -340,6 +358,8 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
   let anchor = 0; // first byte covered by `digest`
   let digest = createHash("sha256"); // covers [anchor, offset): the continuity proof
   let continuous = true; // sticky: once lost, coverage is not established for the rest of the run
+  let latched = null; // the sticky monitor failure (an Error). The first failure is kept and reported once.
+  const latch = (reason) => { if (!latched) { latched = new Error(reason); onError(latched); } };
   let skipPartial = false;
   let decoder = new StringDecoder("utf8");
 
@@ -371,6 +391,17 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
     skipPartial = false;
   };
 
+  // Continuity against what was consumed: identity (dev, ino, birthtime), size not below the offset, and the SHA-256 of the
+  // consumed range (plus the anchor) unchanged. Returns the reason for a loss, or null. mtime is not used: appends change it.
+  const continuityProblem = (fd, st) => {
+    if (identityOf(st) !== identity) return "worker log file was replaced";
+    if (st.size < offset) return "worker log file was truncated";
+    if (offset > anchor && hashRange(fd, anchor, offset, createHash("sha256")).digest("hex") !== digest.copy().digest("hex")) {
+      return "worker log file was rewritten";
+    }
+    return null;
+  };
+
   // Reads from the saved offset up to the size of the file the handle names. Throws when the file cannot be
   // opened or read; the caller decides what that means (poll retries, drain reports coverage as not established).
   const readTo = () => {
@@ -378,11 +409,10 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
     try {
       const st = fstatSync(fd);
       const id = identityOf(st);
-      if (id !== identity || st.size < offset) {
-        continuous = false; // replaced, or truncated below what was read: the old unread bytes are gone
-        restart(id);
-      } else if (offset > anchor && hashRange(fd, anchor, offset, createHash("sha256")).digest("hex") !== digest.copy().digest("hex")) {
-        continuous = false; // same file, but bytes already consumed were rewritten (truncated and regrown)
+      const problem = continuityProblem(fd, st);
+      if (problem) {
+        continuous = false; // lost: the old unread bytes are gone, or the consumed bytes were rewritten
+        latch(problem);
         restart(id);
       }
       while (offset < st.size) {
@@ -404,15 +434,25 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
   };
 
   let readFailures = 0;
+  // A failed read is a lost monitor, like a failed docker poll: it is latched at once, and the gates refuse to go on.
   const poll = () => {
-    try { readTo(); } catch { readFailures++; } // transient (briefly locked, rotating): the next tick retries
+    try { readTo(); } catch { readFailures++; latch("worker log read failed"); }
   };
   const timer = setInterval(poll, intervalMs);
   timer.unref?.();
 
   return {
     poll() {
-      try { readTo(); return true; } catch { readFailures++; return false; }
+      try { readTo(); return true; } catch { readFailures++; latch("worker log read failed"); return false; }
+    },
+    // The sticky monitor failure, or null while the monitor is healthy.
+    failure: () => latched,
+    // On demand (the dispatch gates call this before every step): read the file NOW, like the docker reader's check(). The
+    // continuity check runs first (a loss latches), then every new complete line reaches the stop matcher before this
+    // returns, so a stop written since the last timer poll is seen by the gate. A file that cannot be read is a lost monitor.
+    async check() {
+      try { readTo(); } catch { readFailures++; latch("worker log cannot be read"); }
+      return latched;
     },
     // Shutdown: stop polling, read every byte up to EOF, then decide the unfinished last line.
     // Returns { complete, stopped, readFailures }. complete is false when the file could not be read to its
@@ -424,7 +464,8 @@ export function createLogTail(path, watcher, { intervalMs = 1000, chunkBytes = 6
       try { readTo(); } catch { complete = false; }
       try { watcher.feed(decoder.end()); } catch { complete = false; }
       watcher.flush();
-      return { complete: complete && continuous, stopped: watcher.stopped, readFailures };
+      // Any latched failure during the run keeps coverage not established, whatever the file looks like at the drain.
+      return { complete: complete && continuous && latched === null, stopped: watcher.stopped, readFailures };
     },
   };
 }
