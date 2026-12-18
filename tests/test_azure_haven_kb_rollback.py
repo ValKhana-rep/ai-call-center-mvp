@@ -30,9 +30,7 @@ def _no_journal(report: dict[str, Any]) -> None:
 
 def _loaded(data: dict[str, Any]) -> tuple[load_kb.MemoryBackend, dict[str, Any]]:
     backend = load_kb.MemoryBackend()
-    report = load_kb.run_load(
-        backend, copy.deepcopy(data), dry_run=False, checkpoint=_no_journal
-    )
+    report = load_kb.run_load(backend, copy.deepcopy(data), dry_run=False, checkpoint=_no_journal)
     assert not report.get("failed"), report["errors"]
     return backend, report
 
@@ -503,7 +501,7 @@ _FAKE_KA = SimpleNamespace(
 )
 
 
-class _Row(dict):  # a Frappe row: an unselected field reads as None
+class _Row(dict[str, Any]):  # a Frappe row: an unselected field reads as None
     def __getattr__(self, key: str) -> Any:
         return self.get(key)
 
@@ -538,7 +536,8 @@ class _FakeFrappe:
         rows = [r for r in self.tables.get(doctype, []) if _matches(r, filters or {})]
         for part in reversed((order_by or "").split(",")):  # stable sorts, least key first
             field, _, direction = part.strip().partition(" ")
-            rows.sort(key=lambda r: r.get(field) or "", reverse=direction == "desc")
+            # the field is bound as a default argument, so the lambda does not capture the loop name
+            rows.sort(key=lambda r, f=field: r.get(f) or "", reverse=direction == "desc")
         return [_Row({f: r.get(f) for f in fields or []}) for r in rows]
 
     def get_value(self, doctype: str, name: str, fields: list[str], as_dict: bool = False) -> _Row:
@@ -556,20 +555,42 @@ def _frappe_backend(tables: dict[str, list[dict[str, Any]]]) -> load_kb.FrappeBa
 
 
 def test_frappe_approval_events_select_the_event_id_and_come_oldest_first() -> None:
+    # LOG-0002 and LOG-0001 share a creation time, so only the name tiebreak orders them; the
+    # table lists LOG-0002 first, so an insertion-order result would fail this test
     tables = {
         "AI Action Log": [
-            {"name": "LOG-0002", "action": REVOKED, "reason": "revoked_by_authorized_staff",
-             "creation": "2026-12-18 10:02:00", "target_doctype": load_kb.ARTICLE,
-             "target_name": "AH-KB-001"},
-            {"name": "LOG-0001", "action": APPROVED, "reason": "approved_by_administrator_kb_load",
-             "creation": "2026-12-18 10:01:00", "target_doctype": load_kb.ARTICLE,
-             "target_name": "AH-KB-001"},
-            {"name": "LOG-0003", "action": APPROVED, "reason": "approved_by_authorized_staff",
-             "creation": "2026-12-18 10:03:00", "target_doctype": load_kb.ARTICLE,
-             "target_name": "AH-KB-001"},
-            {"name": "LOG-0009", "action": APPROVED, "reason": "approved_by_authorized_staff",
-             "creation": "2026-12-18 10:04:00", "target_doctype": load_kb.ARTICLE,
-             "target_name": "AH-KB-002"},
+            {
+                "name": "LOG-0002",
+                "action": REVOKED,
+                "reason": "revoked_by_authorized_staff",
+                "creation": "2026-12-18 10:01:00",
+                "target_doctype": load_kb.ARTICLE,
+                "target_name": "AH-KB-001",
+            },
+            {
+                "name": "LOG-0001",
+                "action": APPROVED,
+                "reason": "approved_by_administrator_kb_load",
+                "creation": "2026-12-18 10:01:00",
+                "target_doctype": load_kb.ARTICLE,
+                "target_name": "AH-KB-001",
+            },
+            {
+                "name": "LOG-0003",
+                "action": APPROVED,
+                "reason": "approved_by_authorized_staff",
+                "creation": "2026-12-18 10:03:00",
+                "target_doctype": load_kb.ARTICLE,
+                "target_name": "AH-KB-001",
+            },
+            {
+                "name": "LOG-0009",
+                "action": APPROVED,
+                "reason": "approved_by_authorized_staff",
+                "creation": "2026-12-18 10:04:00",
+                "target_doctype": load_kb.ARTICLE,
+                "target_name": "AH-KB-002",
+            },
         ]
     }
     be = _frappe_backend(tables)
@@ -586,14 +607,25 @@ def test_frappe_loader_approval_is_left_in_place_by_its_event_id() -> None:
     approved_hash = kb.content_hash(title, content)
     tables = {
         load_kb.ARTICLE: [
-            {"name": "AH-KB-001", "title": title, "content": content, "status": "Published",
-             "ai_kb_approved_hash": approved_hash, "ai_kb_approved_by": "Administrator",
-             "ai_kb_approved_on": "2026-12-18 10:01:00"},
+            {
+                "name": "AH-KB-001",
+                "title": title,
+                "content": content,
+                "status": "Published",
+                "ai_kb_approved_hash": approved_hash,
+                "ai_kb_approved_by": "Administrator",
+                "ai_kb_approved_on": "2026-12-18 10:01:00",
+            },
         ],
         "AI Action Log": [
-            {"name": "LOG-0001", "action": APPROVED, "reason": "approved_by_administrator_kb_load",
-             "creation": "2026-12-18 10:01:00", "target_doctype": load_kb.ARTICLE,
-             "target_name": "AH-KB-001"},
+            {
+                "name": "LOG-0001",
+                "action": APPROVED,
+                "reason": "approved_by_administrator_kb_load",
+                "creation": "2026-12-18 10:01:00",
+                "target_doctype": load_kb.ARTICLE,
+                "target_name": "AH-KB-001",
+            },
         ],
     }
     be = _frappe_backend(tables)

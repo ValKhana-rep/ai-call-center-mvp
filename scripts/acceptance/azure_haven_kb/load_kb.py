@@ -50,6 +50,7 @@ Offline plan, no Frappe, against a simulated site with legacy clinic articles::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -188,9 +189,9 @@ def run_load(
         # the initial journal state is durable before the first change; a failure writes nothing
         try:
             checkpoint(report)
-        except Exception as exc:  # noqa: BLE001 - any write failure stops the load
+        except Exception as exc:  # any write failure stops the load
             raise LoaderError(
-                f"recovery journal could not be written before the load "
+                "recovery journal could not be written before the load "
                 f"({type(exc).__name__}: {exc}); nothing was written"
             ) from exc
     be.readonly = dry_run
@@ -209,7 +210,7 @@ def run_load(
         if checkpoint is not None:
             try:
                 checkpoint(report)
-            except Exception as exc:  # noqa: BLE001 - stop: no later phase may run unjournaled
+            except Exception as exc:  # stop: no later phase may run unjournaled
                 # run() reads this flag and does not write the journal again
                 report["journal_error"] = {"phase": phase, "last_journaled_phase": last}
                 raise LoaderError(
@@ -353,12 +354,10 @@ def run_load(
 
         # 5. verification: what the receptionist's search can now see
         report["verification"] = verify(be, sorted(wanted_ids), dry_run)
-    except Exception as exc:  # noqa: BLE001 - report, roll back the open phase, return failed
+    except Exception as exc:  # report, roll back the open phase, return failed
         report["errors"].append(f"{type(exc).__name__}: {exc}")
-        try:
+        with contextlib.suppress(Exception):
             be.rollback()
-        except Exception:  # noqa: BLE001
-            pass
         report["finished"] = now_iso()
         report["failed"] = True
         return report
@@ -410,7 +409,7 @@ class FrappeBackend:
         else:
             raise LoaderError("no site: pass site= or run under bench --site")
         frappe.set_user(ADMIN)
-        from ai_call_center import kb_approval  # noqa: PLC0415
+        from ai_call_center import kb_approval
 
         self.ka = kb_approval
 
@@ -501,10 +500,10 @@ class FrappeBackend:
         # Text Editor content is sanitized on save; compare the sanitized form
         if field in ("title", "content"):
             try:
-                from frappe.utils.html_utils import sanitize_html  # noqa: PLC0415
+                from frappe.utils.html_utils import sanitize_html
 
                 return (stored or "") == sanitize_html(wanted)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return False
         return False
 
@@ -526,7 +525,8 @@ class FrappeBackend:
 
     def ai_visible(self) -> list[str]:
         rows = self.frappe.db.sql(
-            f"SELECT `name` FROM `tab{ARTICLE}` "
+            # only constant doctype and field names are interpolated here
+            f"SELECT `name` FROM `tab{ARTICLE}` "  # noqa: S608
             f"WHERE `status` = %s AND `{self.ka.APPROVED_HASH}` = {self.ka.SQL_CONTENT_HASH}",
             (PUBLISHED,),
         )
@@ -534,13 +534,13 @@ class FrappeBackend:
 
     def search_probe(self) -> dict[str, Any]:
         try:
-            from ai_call_center.api.kb import search_articles  # noqa: PLC0415
+            from ai_call_center.api.kb import search_articles
 
             return {
                 q: len(search_articles(q, 100, 0))
                 for q in ("Azure Haven", "check-in", "spa", "boardroom")
             }
-        except Exception as exc:  # noqa: BLE001 - a probe failure must not hide the load result
+        except Exception as exc:  # a probe failure must not hide the load result
             return {"error": f"{type(exc).__name__}: {exc}"}
 
     def commit(self) -> None:
@@ -629,7 +629,7 @@ class FrappeBackend:
             },
             update_modified=False,
         )
-        from ai_call_center import boundary  # noqa: PLC0415
+        from ai_call_center import boundary
 
         log = boundary.log_action(
             action=ka.ACTION_APPROVED,
@@ -668,9 +668,7 @@ class FrappeBackend:
             ka.ACTION_REVOKED: "revoked",
             ka.ACTION_INVALIDATED: "invalidated",
         }
-        events = [
-            {"id": r.name, "kind": kinds[r.action], "reason": r.reason or ""} for r in rows
-        ]
+        events = [{"id": r.name, "kind": kinds[r.action], "reason": r.reason or ""} for r in rows]
         return list(reversed(events))  # oldest first, as MemoryBackend returns them
 
     def _audit_name(self, name: str, action: str) -> Any:
@@ -933,7 +931,7 @@ def run(
     if path is not None and "journal_error" not in report:
         try:
             journal(report)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if not report.get("failed"):
                 raise LoaderError(
                     f"final journal write failed ({type(exc).__name__}: {exc})"
