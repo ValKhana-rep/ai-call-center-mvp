@@ -322,7 +322,7 @@ class TestRequestBlock(BookingToolsTestCase):
 		self.addCleanup(self.remove_ticket, response.message["data"]["ticket_id"])
 		ticket = self.ticket_row(response.message["data"]["ticket_id"])
 		self.assertEqual(ticket.subject, "Dining request")
-		self.assertEqual((ticket.agent_group, ticket.priority, ticket.ticket_type), ("Front Desk", "Medium", "Question"))
+		self.assertEqual((ticket.agent_group, ticket.priority, ticket.ticket_type), ("Front Desk", "Medium", "Booking"))
 		self.assertIn("Outlet: the-cascade", ticket.description)
 		self.assertIn("Party size: 4", ticket.description)
 		self.assertLess(ticket.description.index("Outlet:"), ticket.description.index("Window seat"))
@@ -388,7 +388,7 @@ class TestRequestBlock(BookingToolsTestCase):
 		self.addCleanup(self.remove_ticket, response.message["data"]["ticket_id"])
 		ticket = self.ticket_row(response.message["data"]["ticket_id"])
 		self.assertEqual(ticket.subject, "Room stay request")
-		self.assertEqual((ticket.agent_group, ticket.ticket_type), ("Front Desk", "Question"))
+		self.assertEqual((ticket.agent_group, ticket.ticket_type), ("Front Desk", "Booking"))
 		for line in ("Room type: sea-grape-suite", f"Check-in: {check_in.isoformat()}", "Nights: 2", "Guests: 2"):
 			self.assertIn(line, ticket.description)
 		self.assertEqual(frappe.db.count("Appointment"), appointments)

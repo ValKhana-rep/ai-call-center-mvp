@@ -57,7 +57,7 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Removed.** `dining.request_table` from the agent's `PUBLISHED_METHODS`, the contract fake and the server's `PUBLISHED_METHODS`; the server module `api/dining.py` and the `ticket.request_table` MIS kind. Nothing calls them.
 - **Server (`ai_call_center`).** `ticket.create_ticket` gains an optional `request` object, allowed only with category `booking`, validated against the catalogue (`room_stay` and `dining` kinds; unknown or missing keys, out-of-range values, a naive or past time and a time outside the outlet's published hours are 400). Room types are the four website suites. Dining party size is now 1 to 12 (was 1 to 20). Room-stay requests are server-side only; the agent does not offer them yet.
 - **Agent mirror.** `DINING_MAX_PARTY_SIZE` is 12 in `receptionist/service_catalogue.py`, `contract_fake.py` and the prompt's dining rule. The business time zone comes from the agent's `business_timezone` setting.
-- **Not changed here.** The stored `HD Ticket Type` for booking tickets (still `Question`; the contract's `Booking` type belongs to S3-2). Agent audio under `agent/tests/voice/wavs` is untouched.
+- **Ticket type.** Booking requests are stored with HD Ticket Type `Booking` (S3-2, #105). **Not changed here.** Agent audio under `agent/tests/voice/wavs` is untouched.
 - **Verification status:** agent and Frappe suites were not run in this change; they run in CI on the pinned bench and with `uv`.
 ## Unreleased: feat(routing): resort safety terms, emergency script and stored ticket types (S3-2)
 
