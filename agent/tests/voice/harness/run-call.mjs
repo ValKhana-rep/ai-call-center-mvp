@@ -14,23 +14,26 @@
 // ACC_VOICE_CALL_COUNTER, ACC_VOICE_BASELINE, ACC_VOICE_PRERUN_SNAPSHOT, ACC_WORKER_LOG.
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync, appendFileSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED } from "./lib/counter.mjs";
+import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
+import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
+import { createCallClock } from "./lib/callclock.mjs";
+import { createContainerLogReader } from "./lib/container-log.mjs";
 import { debugRefusal, liveTokenRefusal } from "./lib/guard.mjs";
-import { gateBeforeMint } from "./lib/gate.mjs";
+import { gateBeforeMint, dispatchGuarded } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
 import {
   createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail,
   waitForCallLog, CALL_LOG_WAIT_MS, assertReadableLogFile, scanText,
 } from "./lib/stoprules.mjs";
-import { closeBrowserForCoverage, createRemoteAudioSaver } from "./lib/teardown.mjs";
+import { createBrowserShutdown, createRemoteAudioSaver, armHardClose, startTeardownNow, SHUTDOWN_GRACE } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
@@ -45,15 +48,16 @@ const WAV_DIR = resolve(HERE, "../wavs");
 const SDK_URL = "https://cdn.jsdelivr.net/npm/livekit-client@2.24.1/dist/livekit-client.umd.js";
 const PORT = 5173; // the staff origin check compares against this origin (check-origin.mjs)
 const RUN_ID_RE = /^[A-Za-z0-9._-]{1,140}$/; // same rule as the checker's run id (acc_voice_records.py)
+// A reservation id is a UUID (lib/counter.mjs reserveAhCall). --rerun-of names one; it never picks a re-run by itself.
+const RESERVATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // No workstation paths here: every live input is explicit (flag or environment variable). Offline
 // checks write to a repo-relative, git-ignored folder.
 const OFFLINE_ROOT = join(HERE, "out-offline");
-const DEFAULT_CHROME = join(process.env.LOCALAPPDATA || "", "ms-playwright", "chromium-1255", "chrome-win64", "chrome.exe");
 const MASKED = ["#token", "#code", "#delivered-code"];
 
 function parseArgs(argv) {
   // No --counter: the ledger is ACC_VOICE_CALL_COUNTER only (lib/counter.mjs resolveLedgerPath).
-  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: process.env.ACC_CHROME_PATH || DEFAULT_CHROME, checkOnly: false };
+  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false, rerunOf: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--offline") out.offline = true;
@@ -62,9 +66,15 @@ function parseArgs(argv) {
     else if (a === "--run-root") out.runRoot = argv[++i];
     else if (a === "--keys-file") out.envFile = argv[++i]; // not --env-file: Node 24 consumes that flag itself
     else if (a === "--chrome") out.chrome = argv[++i];
+    else if (a === "--rerun-of") out.rerunOf = argv[++i] ?? ""; // explicit owner-chosen re-run; never automatic
     else throw new Error(`unknown argument ${a}`);
   }
+  if (out.chrome && !isAbsolute(out.chrome)) throw new Error("--chrome must be an absolute path");
   if (!out.scenario) throw new Error("--scenario is required");
+  if (out.rerunOf !== null) {
+    if (!RESERVATION_ID_RE.test(out.rerunOf)) throw new Error("--rerun-of must name one reservation id (a UUID)");
+    if (out.offline) throw new Error("--rerun-of is live only: an offline check reserves nothing");
+  }
   return out;
 }
 
@@ -73,6 +83,9 @@ async function main(args) {
   if (refusal) throw new Error(refusal);
   const scenario = loadScenario(resolve(HERE, args.scenario), WAV_DIR);
   if (args.checkOnly) { console.log(`scenario ${scenario.id}: ${scenario.steps.length} steps, valid`); return 0; }
+  // Campaign of this scenario: the archived Phase 1 ledger, or the acc-ah-protocol ledger (lib/campaigns.mjs).
+  const campaignId = scenario.campaign ?? LEGACY_CAMPAIGN_ID;
+  if (args.rerunOf !== null && campaignId !== AH_CAMPAIGN.id) throw new Error(`--rerun-of applies to ${AH_CAMPAIGN.id} only; refusing`);
   // Live inputs are validated before anything else runs: no browser, no snapshot, no token.
   // The ledger is ACC_VOICE_CALL_COUNTER only; nothing is derived from the run folder.
   const ledgerPath = args.offline ? null : resolveLedgerPath(process.env);
@@ -85,12 +98,16 @@ async function main(args) {
   const baselineCounts = args.offline ? null : resolveBaselineCounts(process.env);
   if (!args.offline) assertLiveWavs(scenario, WAV_DIR); // refuses placeholder or altered WAVs
   // The stop rule needs the worker's log. Without it a quota or rate-limit error would go unseen, so live runs refuse.
-  const workerLogPath = args.offline ? null : process.env.ACC_WORKER_LOG;
-  if (!args.offline && (!workerLogPath || !isAbsolute(workerLogPath))) {
-    throw new Error("live mode needs ACC_WORKER_LOG (absolute path to the worker log the stop rule watches)");
+  // Worker log: ACC_WORKER_LOG (an existing absolute file) OR ACC_WORKER_CONTAINER (a container whose `docker logs`
+  // the harness appends to a per-run file). Exactly one is required in live mode.
+  const workerContainer = args.offline ? null : (process.env.ACC_WORKER_CONTAINER || null);
+  const workerLogFile = args.offline ? null : process.env.ACC_WORKER_LOG;
+  if (!args.offline && workerContainer && workerLogFile) throw new Error("set ACC_WORKER_LOG or ACC_WORKER_CONTAINER, not both");
+  if (!args.offline && !workerContainer && (!workerLogFile || !isAbsolute(workerLogFile))) {
+    throw new Error("live mode needs ACC_WORKER_LOG (absolute path to the worker log the stop rule watches) or ACC_WORKER_CONTAINER");
   }
   // Fail closed before the keys, the snapshot, the reservation or any token: the log must be a readable file.
-  if (!args.offline) assertReadableLogFile(workerLogPath);
+  if (!args.offline && workerLogFile) assertReadableLogFile(workerLogFile);
   // Ordering proof (X-10): the site's HTTP Date header gives the OMEN-to-site clock offset at run start and end.
   // Without a site URL there is no offset, so a live run refuses before any reservation.
   const siteClockUrl = process.env.ACC_SITE_CLOCK_URL;
@@ -114,6 +131,9 @@ async function main(args) {
   const runDir = join(runRoot, `${scenario.id}-${mode}-${stamp}`);
   mkdirSync(join(runDir, "audio"), { recursive: true });
   mkdirSync(join(runDir, "shots"), { recursive: true });
+  // Container log: created with the stop watchers below. Its output is parsed in memory and never written to the bundle.
+  let containerReader = null;
+  let containerReadFailed = false;
 
   // Secrets live in this object only, never in process.env, so the browser does not inherit them.
   const secrets = {};
@@ -123,8 +143,13 @@ async function main(args) {
     if (empty.length || loaded.length !== 3) throw new Error(`env file lacks ${empty.join(", ") || "a LiveKit name"}`);
     if (!/^wss:\/\//.test(secrets.LIVEKIT_URL)) throw new Error("LIVEKIT_URL must be wss://");
   }
-  const { redact, assertClean, stats } = makeRedactor(Object.values(secrets));
+  // Operator paths never enter evidence: the ledger, run root and run folder, env file, worker log, baseline and snapshot
+  // files, and the install folders are hidden by value in every file the harness writes (lib/redact.mjs).
+  const hiddenPaths = [ledgerPath, runRoot, runDir, args.envFile, workerLogFile, process.env.ACC_VOICE_BASELINE, process.env.ACC_VOICE_PRERUN_SNAPSHOT, process.env.ACC_OPENROUTER_KEY_FILE, args.chrome, HERE, DEMO_DIR, WAV_DIR];
+  const { redact, redactObject, redactJsonText, assertClean, stats } = makeRedactor(Object.values(secrets), { hidePaths: hiddenPaths });
   const liveKitHost = args.offline ? null : new URL(secrets.LIVEKIT_URL).hostname;
+  // Extra origins from ACC_ALLOWED_ORIGINS (https only, bare origins); refused before any browser starts.
+  const extraOrigins = args.offline ? new Set() : parseAllowedOrigins(process.env.ACC_ALLOWED_ORIGINS);
 
   const log = new RunLog(runDir, redact, stamp, scenario.id, mode, scenario.max_seconds);
   log.event("run_start", {});
@@ -137,46 +162,112 @@ async function main(args) {
     return wavs.get(name);
   };
 
-  const verdict = { scenario: scenario.id, mode, run_id: runId, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger: ledgerPath };
+  const verdict = { scenario: scenario.id, mode, run_id: runId, started_at: new Date().toISOString(), checks: [], failures: [], steps: [], counter_ledger_used: ledgerPath !== null };
   let server = null;
-  let browser = null;
+  let browser = null; // connected Browser (contexts and pages)
+  let browserServer = null; // BrowserServer from chromium.launchServer(): the kill handle (close, kill, process)
+  // The ONE shutdown of the browser. Stop handler, monitor loss, deadline and normal teardown all call run(), which is
+  // memoised: server.close() is called once, and a forced kill anywhere makes the shutdown unproven.
+  const shutdown = createBrowserShutdown(() => browserServer, SHUTDOWN_GRACE);
   let page = null;
   let callsUsed = null;
   let reservation = null; // { calls, reservationId }: the one IN_PROGRESS entry this run owns
+  let reservedAtMs = null; // wall time of the reservation, for the AH minutes charge at settle
   let aborted = null;
   let hardTimer = null;
+  let hard = null; // { timer, state }: the deadline hard close (lib/teardown.mjs armHardClose)
+  // Deadline and hard close (finding 1). Armed at the reservation (live) or at the start (offline), so the scenario cap
+  // is measured from there. At the end of the scenario cap the run is aborted and the room and browser are hard-closed.
+  // The shutdown margin of the reserved interval is the time that remains after that close.
+  let deadline = null;
+  let deadlineTimer = null;
+  const armDeadline = (startMs) => {
+    deadline = startMs + scenario.max_seconds * 1000;
+    const wait = Math.max(0, deadline - Date.now());
+    deadlineTimer = setTimeout(() => { aborted = "deadline"; }, wait);
+    // The hard close does not depend on the graceful close: it is bounded, and it force-terminates the browser process
+    // when the graceful close rejects or hangs. Its timer is cleared only after a confirmed shutdown (see finally).
+    hard = armHardClose({
+      shutdown,
+      delayMs: wait,
+      onFire: () => {
+        aborted = "deadline";
+        log.event("hard_close", { after_s: scenario.max_seconds });
+      },
+    });
+    hardTimer = hard.timer;
+  };
   // Remote audio: idempotent saver so both an early/post-hangup stop and normal teardown persist audio/ before browser.close().
   const saveRemoteAudio = createRemoteAudioSaver({ getPage: () => page, runDir, log });
   // Stop rule: the first quota / rate-limit / model-access line ends the run. No retry, no fallback model.
   let stopRule = null;
+  // Any stop observed by the run (a stop rule, or the run aborted): the dispatch gates refuse to go on (lib/gate.mjs).
+  const stopObserved = () => Boolean(stopRule || aborted);
   const onStop = (rule) => {
     if (stopRule) return;
     stopRule = rule;
     aborted = `stop-rule:${rule}`;
     log.event("stop_rule", { rule });
     saveRemoteAudio().finally(() => {
-      if (browser) browser.close().catch(() => {});
+      shutdown.run().catch(() => {});
     });
   };
   // Refuses (throws) before any reservation unless ACC_WORKER_LOG is a readable file. Tails from EOF.
   // Reuses the same log tail for both stop rules and the post-hangup calls.log_call shutdown write.
+  // Losing the worker log monitor ends the active call (finding 2): the run is aborted and the browser closes now, so no
+  // call runs unobserved. Coverage is then not established, so the reservation is never finalized as DONE.
+  const endCallMonitorLost = () => {
+    log.event("log_monitor_lost", { reason: "worker log monitor lost" });
+    if (!aborted) aborted = "worker-log-monitor-lost";
+    // The shared shutdown starts directly; audio capture is started but not awaited (lib/teardown.mjs startTeardownNow).
+    startTeardownNow(shutdown, saveRemoteAudio).catch(() => {});
+  };
   const callLogWatcher = args.offline ? null : createCallLogWatcher();
-  const stopWatch = args.offline ? null : createLogTail(workerLogPath, createMultiWatcher(createStopWatcher(onStop), callLogWatcher));
+  const stopLineWatcher = args.offline ? null : createStopWatcher(onStop);
+  const lineWatcher = args.offline ? null : createMultiWatcher(stopLineWatcher, callLogWatcher);
+  // Container mode: docker output is parsed in memory and never copied into the bundle (finding 5). File mode: the
+  // operator's ACC_WORKER_LOG is tailed in place and never copied.
+  let stopWatch = null;
+  if (!args.offline && workerContainer) {
+    containerReader = createContainerLogReader({
+      container: workerContainer,
+      // Record model (lib/container-log.mjs): each docker poll yields whole records, one line of one stream (a stream's
+      // unterminated tail is its own final record). A stop record acts at once; a commit record counts only after its poll exits 0.
+      watcher: stopLineWatcher,
+      commitWatcher: callLogWatcher,
+      startIso: new Date().toISOString(),
+      pollTimeoutMs: 10000, // every docker poll is bounded from spawn; a timeout fails coverage at once
+      onError: () => { containerReadFailed = true; endCallMonitorLost(); },
+    });
+    stopWatch = containerReader;
+  } else if (!args.offline) {
+    // The file tail is a monitor like the docker reader: a lost continuity latches, and ends the call (endCallMonitorLost).
+    stopWatch = createLogTail(workerLogFile, lineWatcher, { onError: () => endCallMonitorLost() });
+  }
   // Log coverage: true unless the worker log could not be read to its end at shutdown (set in finally).
   let logComplete = true;
   // Site clock samples for the ordering proof (lib/timing.mjs): taken before the reservation and after hangup.
   let clockStart = null;
   let clockEnd = null;
+  // Pre-work failure (acc-ah-protocol): a failure after the reservation and before the first scenario step. Its reason
+  // is 'infra' while the call connects (token, room, dispatch) and 'harness' otherwise. Recorded on the FAILED-STOP
+  // entry as failure_reason and scenario_work_started, so only an explicit --rerun-of can repeat the call.
+  let scenarioWorkStarted = false;
+  let preWorkReason = "harness";
+  let preWorkFailure = null;
 
   try {
     server = await startStaticServer({ demoDir: DEMO_DIR, wavDir: WAV_DIR, port: PORT });
     log.event("server_up", { origin: `http://127.0.0.1:${PORT}` });
 
-    browser = await chromium.launch({
-      executablePath: args.chrome,
+    // A BrowserServer is the kill handle: launchServer() owns the browser process (process(), kill(), close()). The
+    // Browser for pages is then connected to that server's endpoint. The plain browser launch returns no process handle.
+    browserServer = await chromium.launchServer({
+      executablePath: args.chrome ?? undefined, // unset: Playwright's managed Chromium
       headless: true,
       args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--autoplay-policy=no-user-gesture-required", "--disable-background-networking", "--no-first-run"],
     });
+    browser = await chromium.connect(browserServer.wsEndpoint());
     const context = await browser.newContext({ permissions: ["microphone"], timezoneId: "America/Jamaica", locale: "en-US", serviceWorkers: "block", viewport: { width: 1000, height: 800 } });
     await context.grantPermissions(["microphone"], { origin: `http://127.0.0.1:${PORT}` });
     for (const script of INIT_SCRIPTS) await context.addInitScript({ content: script });
@@ -187,6 +278,7 @@ async function main(args) {
       if (u.protocol === "http:" && u.hostname === "127.0.0.1" && u.port === String(PORT)) return true;
       if (u.href === SDK_URL) return true;
       if (liveKitHost && u.hostname === liveKitHost && (u.protocol === "https:" || u.protocol === "wss:")) return true;
+      if (extraOrigins.has(u.origin)) return true;
       return false;
     };
     const note = (key) => blocked.set(key, (blocked.get(key) || 0) + 1);
@@ -208,11 +300,7 @@ async function main(args) {
     let pageErrorCount = 0;
     page.on("pageerror", () => { pageErrorCount++; }); // message withheld: it may echo a URL
 
-    // Hard deadline for the whole call. The scenario cannot exceed 180 s.
-    const deadlineMs = scenario.max_seconds * 1000;
-    const deadline = Date.now() + deadlineMs;
-    const deadlineTimer = setTimeout(() => { aborted = "deadline"; }, deadlineMs);
-    hardTimer = setTimeout(() => { aborted = "deadline"; browser.close().catch(() => {}); }, deadlineMs + 10000);
+    // The call deadline is armed at the reservation (armDeadline), or at the start for an offline check.
 
     await page.goto(`http://127.0.0.1:${PORT}/caller.html`, { waitUntil: "domcontentloaded", timeout: 30000 });
     log.event("page_loaded", { path: "/caller.html" });
@@ -346,6 +434,7 @@ async function main(args) {
       entry.status = "ok";
     };
 
+    if (args.offline) armDeadline(Date.now());
     if (!args.offline) {
       // Start clock sample, before any reservation: no offset means no ordering proof, so no call is spent.
       clockStart = await fetchClockSample(siteClockUrl, "start");
@@ -355,37 +444,65 @@ async function main(args) {
       if (startProblem) throw new Error(`clock offset not established: ${startProblem}`);
       // Order is fixed: baseline snapshot must PASS, then the cap slot is reserved, then the token is
       // minted. Any failure before the reservation leaves the ledger untouched and mints nothing.
+      // Container log: one successful read from the run start before anything is reserved or minted. A failed or
+      // unfinished read means the worker log cannot be watched for stop rules, so no call is dispatched.
+      if (containerReader && !(await containerReader.initialRead({ timeoutMs: 10000 }))) {
+        throw new Error("worker container log: initial read failed before dispatch; no call reserved");
+      }
       callsUsed = await gateBeforeMint({
-        snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId),
+        snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId, redactJsonText),
+        monitor: stopWatch, // the active monitor (docker reader or file tail): a latched failure stops the call before the reservation
+        stopped: stopObserved,
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
+          if (campaignId === AH_CAMPAIGN.id) {
+            // acc-ah-protocol: the reserved interval is the scenario cap PLUS the shutdown margin, costed at worst case
+            // before any token. Refusals record nothing.
+            const reservedSeconds = scenario.max_seconds + AH_CAMPAIGN.shutdownMarginSeconds;
+            reservation = reserveAhCall(ledgerPath, { callId: scenario.id, round: Number(process.env.ACC_AH_ROUND), worstCaseSeconds: reservedSeconds, rerunOf: args.rerunOf });
+            reservedAtMs = Date.now();
+            armDeadline(reservedAtMs);
+            log.event("call_reserved", { calls_used: reservation.calls, cap: AH_CAMPAIGN.hardCalls, campaign: campaignId, worst_case_usd: reservation.worst.usd, minutes_used: reservation.minutesUsed, est_cost_usd: reservation.estCostUsd });
+            return reservation.calls;
+          }
           reservation = reserveCallRecord(ledgerPath, scenario.id, DEFAULT_CALL_CAP);
-          log.event("call_reserved", { calls_used: reservation.calls, cap: DEFAULT_CALL_CAP, ledger: ledgerPath });
+          reservedAtMs = Date.now();
+          armDeadline(reservedAtMs);
+          log.event("call_reserved", { calls_used: reservation.calls, cap: DEFAULT_CALL_CAP });
           return reservation.calls;
         },
       });
       // Live connect. The token is minted in this process and handed straight to the page.
+      preWorkReason = "infra"; // connect stage: token, room, join and dispatch
       const room = `${scenario.room_prefix}-${stamp.toLowerCase()}`;
-      let token = await mintParticipantToken({
-        room,
-        identity: scenario.identity,
-        validFor: "15m",
-        agent: "ai-receptionist",
-        env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET },
+      // The monitor is rechecked before the mint, before the token fill and immediately before the Connect click (lib/gate.mjs).
+      await dispatchGuarded({
+        monitor: stopWatch,
+        stopped: stopObserved,
+        mint: async () => {
+          const token = await mintParticipantToken({
+            room,
+            identity: scenario.identity,
+            validFor: "15m",
+            agent: "ai-receptionist",
+            env: { ...process.env, LIVEKIT_URL: secrets.LIVEKIT_URL, LIVEKIT_API_KEY: secrets.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: secrets.LIVEKIT_API_SECRET },
+          });
+          const claims = decodeClaims(token);
+          log.event("token_claims", { room: claims.room, room_join: claims.roomJoin, ttl_seconds: claims.ttl_seconds, has_agent_dispatch: claims.has_agent_dispatch });
+          if (claims.room !== room || !claims.roomJoin || claims.ttl_seconds > 900 || !claims.has_agent_dispatch) {
+            throw new Error("token claims unexpected");
+          }
+          return token;
+        },
+        fillUrl: () => page.fill("#url", secrets.LIVEKIT_URL),
+        fillToken: (token) => page.fill("#token", token),
+        click: () => page.click("#connect"), // caller.js clears its own token field on Connect
       });
-      const claims = decodeClaims(token);
-      log.event("token_claims", { room: claims.room, room_join: claims.roomJoin, ttl_seconds: claims.ttl_seconds, has_agent_dispatch: claims.has_agent_dispatch });
-      if (claims.room !== room || !claims.roomJoin || claims.ttl_seconds > 900 || !claims.has_agent_dispatch) {
-        throw new Error("token claims unexpected");
-      }
-      await page.fill("#url", secrets.LIVEKIT_URL);
-      await page.fill("#token", token);
-      token = null; // caller.js clears its own field on Connect
-      await page.click("#connect");
       await waitFor(() => snap.conn === "connected", 30, "connected");
       await waitFor(() => snap.agentPresent, 60, "agent dispatched");
       await waitFor(() => (snap.mic || "").startsWith("on"), 15, "microphone publishing");
       log.event("connected", { agent_present: true });
+      preWorkReason = "harness";
     }
 
     // Offline checks (no connect): page, SDK, mic shim, injection and remote-capture code paths.
@@ -442,6 +559,7 @@ async function main(args) {
       }
     }
 
+    scenarioWorkStarted = true;
     for (const step of scenario.steps) {
       try {
         await runStep(step);
@@ -459,7 +577,7 @@ async function main(args) {
       }
     }
     clearInterval(monitor);
-    clearTimeout(deadlineTimer);
+    if (deadlineTimer) clearTimeout(deadlineTimer);
     if (!args.offline) {
       // Hang up, then tail ACC_WORKER_LOG until the worker writes its shutdown TP Call Log
       // (`calls.log_call` with `status: "committed"`, typically ~20 s after room empty timeout; wait up to 90 s).
@@ -469,7 +587,8 @@ async function main(args) {
       if (stopRule) {
         callLogMsg = `call log wait skipped (stop rule fired: ${stopRule})`;
       } else {
-        callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: CALL_LOG_WAIT_MS, shouldStop: () => Boolean(stopRule) });
+        // The post-hangup wait is part of the reserved interval: it is bounded by the call deadline, never beyond it.
+        callLogWritten = await waitForCallLog(stopWatch, callLogWatcher, { timeoutMs: Math.max(0, Math.min(CALL_LOG_WAIT_MS, deadline - Date.now())), shouldStop: () => Boolean(stopRule) || Boolean(stopWatch && stopWatch.failure()) });
         callLogMsg = callLogWritten ? "call log written; safe to stop the worker" : "call log NOT seen; do not stop the worker yet";
       }
       verdict.checks.push({ name: "worker_call_log_written", ok: callLogWritten, detail: callLogMsg });
@@ -499,21 +618,34 @@ async function main(args) {
     verdict.failures.push({ step: "harness", reason });
     log.event("harness_error", { reason });
     if (err instanceof CallCapReached) verdict.failures.push({ step: "cap", reason: "call cap reached" });
+    if (reservation && !scenarioWorkStarted) preWorkFailure = { reason: preWorkReason, scenarioWorkStarted: false };
   } finally {
-    if (hardTimer) clearTimeout(hardTimer);
+    // Shutdown runs on every path, error paths included. The hard timer stays armed until the browser has closed: it is
+    // the last bound on the reserved interval, so it is cleared only after the close (finding 1).
     // Persist any recorded remote audio before browser teardown closes the page.
     await saveRemoteAudio();
     // A browser close that rejects or times out is not a clean finish: coverage is then not established (below).
-    const browserClosed = await closeBrowserForCoverage(browser, 10000);
+    // Shutdown: the deadline hard close's outcome when it has run, otherwise a graceful close, and a forced termination
+    // when that fails. A forced termination is never a confirmed shutdown, so the run is not covered.
+    // The same shared shutdown: a run that already started it (stop, monitor loss, deadline) awaits that one result.
+    const browserShutdown = await shutdown.run();
+    const browserClosed = browserShutdown.closed;
+    // The hard timer is disarmed only after a confirmed shutdown; otherwise it stays armed and forces termination at the cap.
+    if (browserClosed && hardTimer) clearTimeout(hardTimer);
+    if (deadlineTimer) clearTimeout(deadlineTimer);
     if (!browserClosed) verdict.failures.push({ step: "browser", reason: "browser did not close cleanly at shutdown; worker log coverage is not established" });
     if (server) server.close();
-    // Drain the worker log AFTER browser teardown, so every byte written up to EOF is read before the verdict is
-    // sealed. Coverage that cannot be established (file removed, replaced, truncated or rewritten, unreadable at
-    // EOF, or a browser that did not close) is a failure of the run, and the reservation is never finalized as
-    // DONE (settleRun below).
-    if (stopWatch) logComplete = stopWatch.drain().complete;
+    // Read the worker log AFTER browser teardown, so every byte written up to EOF is read before the verdict is sealed.
+    // Container mode: a bounded final read (lib/container-log.mjs). File mode: a drain to EOF. Coverage that cannot be
+    // established (file removed, replaced, truncated or rewritten, unreadable at EOF, a failed docker read, or a browser
+    // that did not close) is a failure of the run, and the reservation is never finalized as DONE (settleRun below).
+    if (containerReader) logComplete = (await containerReader.finalRead({ timeoutMs: 10000 })).complete;
+    else if (stopWatch) logComplete = stopWatch.drain().complete;
+    if (containerReadFailed) logComplete = false;
     if (!browserClosed) logComplete = false;
     if (!logComplete) verdict.failures.push({ step: "worker-log", reason: "worker log coverage not established: it could not be read to its end at shutdown" });
+    // Counts only: the raw docker output is never stored (finding 5).
+    if (containerReader) log.event("worker_log_coverage", { source: "docker", ...containerReader.stats(), complete: logComplete });
     await log.waitNextMarker();
     log.event("run_end", {});
   }
@@ -522,8 +654,13 @@ async function main(args) {
   // it is held IN_PROGRESS behind a halt marker. A ledger that cannot be written exits 4 (see operatorExit).
   let ledgerFailure = null;
   if (reservation) {
-    const fin = settleRun(ledgerPath, reservation.reservationId, { stopRule, logComplete });
-    verdict.ledger = fin.ledgerMessage;
+    // AH: minutes = time since the reservation, capped at the reserved worst case (never an under-count).
+    // The minutes are the real elapsed time, never clamped to the reservation: an overrun is HALTED by the ledger (finding 1).
+    const fin = campaignId === AH_CAMPAIGN.id
+      ? settleAhRun(ledgerPath, reservation.reservationId, { stopRule, logComplete, failure: preWorkFailure, minutes: (Date.now() - reservedAtMs) / 60000 })
+      : settleRun(ledgerPath, reservation.reservationId, { stopRule, logComplete });
+    verdict.ledger = redact(fin.ledgerMessage); // ledger error text can name the file: path-scrubbed like every other write
+    if (fin.halt === HALTED) verdict.failures.push({ step: "ledger", reason: "campaign HALTED in the ledger; owner review required before any further reservation" });
     if (!fin.recorded) {
       ledgerFailure = fin;
       verdict.failures.push({ step: "ledger", reason: "reservation not finalized; campaign halted for operator review" });
@@ -556,10 +693,11 @@ async function main(args) {
     : "FAIL";
   if (stopRule) verdict.status = "FAILED-STOP";
   verdict.failures = verdict.failures.map((f) => ({ ...f, reason: redact(f.reason) }));
-  writeFileSync(join(runDir, "verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
-  writeFileSync(join(runDir, "events.jsonl"), redact(log.eventsText()));
+  // Structured files are redacted by value before serialisation (lib/redact.mjs), never as serialised text.
+  writeFileSync(join(runDir, "verdict.json"), JSON.stringify(redactObject(verdict), null, 2) + "\n");
+  writeFileSync(join(runDir, "events.jsonl"), log.events.map((e) => JSON.stringify(redactObject(e))).join("\n") + "\n");
   writeFileSync(join(runDir, "transcript.txt"), redact(readFileSync(log.path, "utf8")));
-  writeFileSync(join(runDir, "ordering-capture.json"), JSON.stringify(capture, null, 2) + "\n");
+  writeFileSync(join(runDir, "ordering-capture.json"), JSON.stringify(redactObject(capture), null, 2) + "\n");
   writeFileSync(join(runDir, "redaction.json"), JSON.stringify({
     secret_values_loaded: stats().secretValues,
     replacements_applied: stats().replacements,
@@ -582,9 +720,9 @@ async function main(args) {
   }
   const sums = walk(runDir).map((f) => `${createHash("sha256").update(readFileSync(f)).digest("hex")}  ${f.slice(runDir.length + 1).replaceAll("\\", "/")}`);
   writeFileSync(join(runDir, "SHA256SUMS.txt"), sums.join("\n") + "\n");
-  const who = process.env.USERNAME || "";
-  const acl = who ? spawnSync("icacls", [runDir, "/inheritance:r", "/grant:r", `${who}:(OI)(CI)F`], { windowsHide: true }).status : "no USERNAME";
-  console.log(`${scenario.id} ${mode}: ${verdict.status}; bundle ${runDir}; acl exit ${acl}`);
+  // Portable permission step: POSIX 700/600 on the Hub; a logged no-op on Windows (lib/portable.mjs).
+  const perms = restrictRunFolder(runDir);
+  console.log(`${scenario.id} ${mode}: ${verdict.status}; bundle ${runDir}; permissions ${perms.status}`);
   // Exit codes: FAILED-STOP 2, FAIL 1, pass 0, ledger not finalized 4 (see lib/exit.mjs).
   return operatorExit({ status: verdict.status, ledgerFailure });
 }
@@ -612,7 +750,9 @@ function readPageState() {
 class RunLog {
   constructor(dir, redact, stamp, id, mode, maxSeconds) {
     this.redact = redact;
-    this.t0 = Date.now();
+    // Call-relative clock: one performance.now() anchor here (run start). See lib/callclock.mjs.
+    this.clock = createCallClock();
+    this.clock.anchor();
     this.events = [];
     this.lastMarkerMs = null;
     this.step = null; // the scenario step running now; every event carries it as step_id
@@ -620,10 +760,12 @@ class RunLog {
     writeFileSync(this.path, `# Harness transcript. ${id} ${mode}, run ${stamp}, limit ${maxSeconds}s. Agent speech is not transcribed; review the audio.\n`);
   }
   event(kind, data = {}) {
-    const epochMs = Date.now();
-    const t = Number(((epochMs - this.t0) / 1000).toFixed(2));
-    // epoch_ms: harness wall clock (UTC ms). step_id: the scenario step, for the ordering proof (lib/timing.mjs).
-    this.events.push({ t_s: t, epoch_ms: epochMs, step_id: this.step, kind, ...data });
+    const stamp = this.clock.stamp();
+    const epochMs = stamp.epoch_ms;
+    const t = Number((stamp.t_rel_ms / 1000).toFixed(2));
+    // T and t_rel_ms: call-relative offsets. epoch_ms: site clock, kept as the secondary field for the ordering proof.
+    // step_id: the scenario step (lib/timing.mjs).
+    this.events.push({ t_s: t, T: stamp.T, t_rel_ms: stamp.t_rel_ms, epoch_ms: epochMs, step_id: this.step, kind, ...data });
     if (MARKER_EVENT_KINDS.has(kind)) {
       this.lastMarkerMs = this.lastMarkerMs === null ? epochMs : Math.max(this.lastMarkerMs, epochMs);
     }
@@ -686,7 +828,7 @@ async function shot(page, runDir, label, log) {
 // The harness only reads the finished file named by ACC_VOICE_PRERUN_SNAPSHOT: it must be complete, match
 // the Q14 baseline and be fresh (taken_at within the freshness window). Returns true only if all hold.
 // Fixed reasons only; the file path is never echoed.
-function checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId) {
+function checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId, redactCopy) {
   const raw = process.env.ACC_VOICE_PRERUN_SNAPSHOT;
   let problem = null;
   let text = null;
@@ -708,7 +850,7 @@ function checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId) {
   if (valid) {
     const outDir = join(runDir, "record-snapshots");
     mkdirSync(outDir, { recursive: true });
-    writeFileSync(join(outDir, "pre-run.json"), text);
+    writeFileSync(join(outDir, "pre-run.json"), redactCopy(text));
   }
   log.event("record_snapshot", { label: "pre-run", source: "hub", valid });
   verdict.checks.push({ name: "record_snapshot_pre-run", ok: valid, detail: valid ? "Hub pre-run snapshot complete, matches baseline, fresh" : problem });
