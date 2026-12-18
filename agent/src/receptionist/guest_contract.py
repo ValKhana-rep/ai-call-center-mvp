@@ -12,7 +12,7 @@ from typing import Final
 GUEST_ROUTE: Final = "/azure-haven/api/call-token"
 AGENT_NAME: Final = "ai-receptionist"
 IDENTITY_PREFIX: Final = "guest-"
-ROOM_PREFIX: Final = "acc-guest-"
+ROOM_PREFIX: Final = "acc-call-"  # the room name is the call key, acc-call-<ulid> (tokens.md)
 ROLE_ATTR: Final[dict[str, str]] = {"acc.role": "guest"}
 ROLE_GUEST: Final = "guest"
 ROLE_WREN: Final = "wren"
