@@ -13,8 +13,10 @@ from typing import Any
 import pytest
 
 from receptionist import agent
-from receptionist.call_binding import CallBinding
+from receptionist.config import ConfigError
+from receptionist.spend import CallSpendGuard
 from receptionist.transcript import TranscriptWriter
+from receptionist.usage import UsageAggregate
 
 CALL_KEY = "acc-call-" + "0" * 26
 
@@ -33,9 +35,13 @@ def _binding(call_key: str = CALL_KEY) -> CallBinding:
 class _Binder:
     def __init__(self, binding: CallBinding | None) -> None:
         self._binding = binding
+        self.settled: list[tuple[str, UsageAggregate]] = []
 
     async def bind(self, room_name: str, metadata: Any) -> CallBinding | None:
         return self._binding
+
+    async def settle(self, reservation_id: str, aggregate: UsageAggregate) -> None:
+        self.settled.append((reservation_id, aggregate))
 
 
 class _Room:
@@ -134,12 +140,16 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             frappe_timeout_seconds=5,
             business_timezone="UTC",
             handoff=None,
+            voice=SimpleNamespace(provider="gemini-live"),
         ),
     )
+    monkeypatch.setattr(agent, "load_spend_settings", lambda provider: None)
     monkeypatch.setattr(
         agent,
         "build_voice",
-        lambda settings: SimpleNamespace(info=object(), new_model=None, session_options=None),
+        lambda settings, spend=None: SimpleNamespace(
+            info=object(), new_model=None, session_options=None
+        ),
     )
     monkeypatch.setattr(agent, "FrappeClient", FakeFrappe)
     monkeypatch.setattr(agent, "SessionRuntime", FakeRuntime)
@@ -242,3 +252,44 @@ async def test_the_transcript_is_fed_by_the_history_and_wired_into_effects_and_s
     source = inspect.getsource(agent.receptionist_session)
     assert "on_code=codes.add" in source
     assert "transcript.observe(event, result)" in source
+
+
+async def test_a_bound_call_with_no_valid_spend_guard_settles_and_touches_nothing(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # S2-7 x S1-4b: a required guard with invalid settings refuses the job before any client,
+    # runtime or session, and the binder still settles the reservation once.
+    def refuse(provider: str) -> None:
+        raise ConfigError("CALL_SPEND_CEILING_USD")
+
+    binder = _Binder(_binding())
+    monkeypatch.setattr(agent, "call_binder", binder)
+    monkeypatch.setattr(agent, "load_spend_settings", refuse)
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    assert probe.events == []
+    assert probe.clients == [] and probe.runtimes == [] and probe.factories == []
+    assert [rid for rid, _ in binder.settled] == ["res-1"]
+    assert ctx.shutdown_reasons == ["spend guard not configured"]
+    assert ctx.callbacks == []
+
+
+async def test_the_factory_attaches_the_spend_guard_to_every_session(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One guard per call: every AgentSession the factory starts is attached to it.
+    attached: list[Any] = []
+
+    def attach(self: Any, session: Any) -> None:
+        attached.append(session)
+
+    monkeypatch.setattr(agent, "load_spend_settings", lambda provider: object())
+    monkeypatch.setattr(CallSpendGuard, "attach", attach)
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    (factory,) = probe.factories
+    first, second = SimpleNamespace(on=lambda *a: None), SimpleNamespace(on=lambda *a: None)
+    factory.kwargs["attach_usage"](first)
+    factory.kwargs["attach_usage"](second)
+    assert attached == [first, second]

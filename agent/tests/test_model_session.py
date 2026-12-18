@@ -43,7 +43,7 @@ class FakeSession:
 class Recorder:
     def __init__(self) -> None:
         self.started: list[dict[str, Any]] = []
-        self.usage: list[str] = []
+        self.usage: list[Any] = []  # the fake usage snapshots are strings
         self.models: list[object] = []  # what new_model returned, in order
         self.agent_models: list[object] = []  # the model each agent was built with
         self.seeds: list[object] = []
@@ -87,6 +87,9 @@ def factory(
     def on_close(event: Any) -> None:
         return None
 
+    def usage_sink(usage: Any) -> None:
+        rec.usage.append(usage)
+
     return ModelSessionFactory(
         room=cast(rtc.Room, object()),
         guest_identity=GUEST,
@@ -95,7 +98,7 @@ def factory(
         session_options=session_options or {},
         attach_usage=attach,
         on_close=on_close,
-        usage_sink=rec.usage.append,
+        usage_sink=usage_sink,
         history_sink=history_sink,
     )
 

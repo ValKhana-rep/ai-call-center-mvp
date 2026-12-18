@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from livekit import rtc
@@ -121,7 +121,7 @@ def _adapter(
     ports = LiveKitSupervisorPorts(
         api_client,
         "room-1",
-        room,
+        cast(rtc.Room, room),
         start_session=_no_session,
         **kwargs,
     )

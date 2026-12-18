@@ -139,5 +139,3 @@ def test_emit_writes_one_aggregate_line(caplog: pytest.LogCaptureFixture) -> Non
     assert len(lines) == 1
     assert "llm_in=350" in lines[0]
     assert lines[0].endswith("model_sessions=2")
-
-

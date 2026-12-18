@@ -76,7 +76,7 @@ test("container mode hands seeded records to the context watcher without touchin
   const reader = readFileSync(join(harness, "lib", "container-log.mjs"), "utf8");
   const runCall = readFileSync(join(harness, "run-call.mjs"), "utf8");
   assert.match(reader, /if \(contextWatcher\) contextWatcher\.record\(rec\);/);
-  assert.match(runCall, /watcher: stopLineWatcher,\s*commitWatcher: callLogWatcher,\s*contextWatcher,/);
+  assert.match(runCall, /watcher: stopLineWatcher,\s*commitWatcher: dockerCommitWatcher,\s*contextWatcher,/);
 });
 
 test("expectation: origin, reason, goal, verification, min_turns and staff_marker, matching and mismatch", () => {

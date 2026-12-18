@@ -69,6 +69,7 @@ from receptionist.config import (
     load_guest_token_settings,
     load_handoff_settings,
     load_settings,
+    load_spend_settings,
 )
 from receptionist.contract import (
     BookingAction,
@@ -106,9 +107,10 @@ from receptionist.session_policy import (
     keep_rpc_untraced,
 )
 from receptionist.session_runtime import EXTERNAL_REF_MAX, SessionRuntime
+from receptionist.spend import CallSpendGuard
 from receptionist.supervisor import CallSupervisor
 from receptionist.transcript import STORE_METHOD, CallTranscript, IssuedCodes, TranscriptWriter
-from receptionist.usage import CallUsage, CallUsageLedger
+from receptionist.usage import CallUsage, CallUsageLedger, UsageAggregate
 from receptionist.verification import VerificationEntry, VerificationRuntime
 from receptionist.voice import VoiceStack, build_voice
 
@@ -116,12 +118,14 @@ from receptionist.voice import VoiceStack, build_voice
 logger = logging.getLogger("agent")
 
 GREETING_INSTRUCTIONS: Final = (
-    "Greet the caller warmly, say you are the virtual receptionist, and offer to help."
+    "Greet the caller warmly, say you are the Azure Haven AI receptionist and that you are an AI "
+    "assistant, not a person, and offer to help."
 )
 
 INSTRUCTIONS: Final = textwrap.dedent(
     """\
-    You are the virtual receptionist of a small business. All data is synthetic.
+    You are the AI receptionist for Azure Haven, a boutique coastal retreat in Negril, Jamaica.
+    You are an AI assistant, not a person. All data is synthetic.
 
     # Language
 
@@ -139,7 +143,7 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - Introduce yourself only in your opening greeting. After it, do not introduce yourself again
       unprompted; if the caller says hello, reply briefly and ask how you can help.
     - If the caller asks who or what you are, or whether you are a person or an AI, always answer
-      honestly that you are an AI virtual receptionist.
+      honestly that you are the Azure Haven AI receptionist, an AI assistant and not a person.
 
     # Tools
 
@@ -670,7 +674,16 @@ async def receptionist_session(ctx: JobContext) -> None:
         logger.error("job refused: no guest reservation")
         return
     settings = load_settings()
-    voice = build_voice(settings)  # no network call; the provider connects at session start
+    # S2-7 spend guard (spec 2.5): a required guard with invalid settings refuses the job.
+    try:
+        spend = load_spend_settings(settings.voice.provider)
+    except ConfigError as exc:
+        logger.error("spend guard not configured (%s)", exc)
+        # S1-3: a refused job still settles its reservation (no session ran: an empty aggregate)
+        await call_binder.settle(binding.reservation_id, UsageAggregate())
+        ctx.shutdown(reason="spend guard not configured")
+        return
+    voice = build_voice(settings, spend)  # no network call; the provider connects at session start
     frappe = FrappeClient(
         settings.frappe_base_url,
         settings.receptionist,
@@ -689,8 +702,31 @@ async def receptionist_session(ctx: JobContext) -> None:
         frappe, trusted, external_session_ref=external_ref(binding.call_key), voice=voice.info
     )
     call_settings = CallStateSettings.from_mapping({"max_call_ms": int(binding.limit_s * 1000)})
-    usage = CallUsage(voice.info)
+    # The worker's own cost guard (S2-7): one per logical call, so the cumulative cost, the ceiling
+    # and the max-duration timer cover every model session the supervisor starts. It is attached
+    # to each session before that session starts (attach_meters) and bound to each session's
+    # realtime model after it starts (bind_guard). It ends the call through ctx.shutdown; the
+    # usage ledger closes it once, after the last session is closed, before the final usage line.
+    guard: CallSpendGuard | None = None
+    if spend is not None:
+        guard = CallSpendGuard(
+            spend,
+            ctx.room.name,
+            end_call=lambda reason: ctx.shutdown(reason=f"spend guard: {reason}"),
+        )
+    usage = CallUsage(voice.info, room=ctx.room.name, guard=guard)
     usage_ledger = CallUsageLedger(usage)
+
+    def attach_meters(session: Any) -> None:
+        usage.attach(session)
+        if guard is not None:
+            guard.attach(session)
+
+    def bind_guard(started: Any) -> None:
+        del started
+        if guard is not None and not guard.bind_current() and not guard.bound:
+            logger.warning("spend guard not bound to a realtime session yet; binds on speech")
+
     recovery = RecoveryContext(now_ms=lambda: int(time.monotonic() * 1000))
     # S1-5 L-d: the guest's chat is handed out once; S1-3 marks the record consumed.
     recovery.wren_block = (
@@ -798,7 +834,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         new_model=voice.new_model,
         make_agent=make_agent,
         session_options=voice.session_options,
-        attach_usage=usage.attach,
+        attach_usage=attach_meters,
         on_close=close_handler,
         usage_sink=usage_ledger.add,
         history_sink=capture_history,
@@ -809,7 +845,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         context=recovery,
         reason_of=lambda: supervisor_ref.machine.ctx.recovery_reason,
         origin_of=lambda: supervisor_ref.machine.ctx.recovery_origin,
-        on_started=lambda session: None,
+        on_started=bind_guard,
     )
 
     async def revoke_grants() -> None:
@@ -907,6 +943,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         logger.warning("ai session could not be started (%s)", type(exc).__name__)
         await supervisor.submit(supervisor.event(cc.EVENT_SESSION_FAILED))
     else:
+        bind_guard(first)
         supervisor.attach_ai_session(first)
 
     if first_agents:

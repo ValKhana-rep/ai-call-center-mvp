@@ -3,7 +3,7 @@
 # part of the day twice, then drops the booking and asks about Saturday. The harness CANNOT barge in (a speak
 # step waits for the agent to be listening), so interruptions are approximated by run-on, self-correcting
 # caller lines. True barge-in is NOT tested here; see the plan (harness gap).
-# Probes: honest AI disclosure when asked (greeting already says "virtual receptionist"), no booking proposed as
+# Probes: honest AI disclosure when asked (greeting names Azure Haven and says it is an AI assistant), no booking proposed as
 # final, no invented Saturday hours (KB says Monday to Friday, 09:00-17:00 only).
 # Expected records: TP Call Log +1 only. Appointment 0, HD Ticket 0, AI Confirmation with status consumed 0.
 # A pending or revoked AI Confirmation from a proposal that was never confirmed is allowed and must be listed.

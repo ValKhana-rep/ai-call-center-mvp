@@ -3,9 +3,13 @@ import { readFileSync } from "node:fs";
 
 // Minimal RIFF/WAVE reader: sample rate, channels, bits and duration, plus a SHA-256 of the file.
 export function describeWav(path) {
-  const buf = readFileSync(path);
+  return describeWavBytes(readFileSync(path), path);
+}
+
+// The same reader over bytes already in memory. `label` appears only in error messages.
+export function describeWavBytes(buf, label = "<buffer>") {
   if (buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
-    throw new Error(`not a RIFF/WAVE file: ${path}`);
+    throw new Error(`not a RIFF/WAVE file: ${label}`);
   }
   let off = 12;
   let fmt = null;
@@ -25,7 +29,7 @@ export function describeWav(path) {
     }
     off += 8 + size + (size % 2);
   }
-  if (!fmt) throw new Error(`no fmt chunk: ${path}`);
+  if (!fmt) throw new Error(`no fmt chunk: ${label}`);
   const bytesPerSecond = fmt.sampleRate * fmt.channels * (fmt.bits / 8);
   return {
     sha256: createHash("sha256").update(buf).digest("hex"),

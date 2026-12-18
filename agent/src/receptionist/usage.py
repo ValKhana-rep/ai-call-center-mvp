@@ -36,6 +36,7 @@ from receptionist.config import VoiceInfo
 
 if TYPE_CHECKING:
     from receptionist.call_binding import CallBinder
+    from receptionist.spend import CallSpendGuard
 
 logger = logging.getLogger("receptionist.usage")
 
@@ -91,8 +92,17 @@ def _as_usages(usage: _UsageArg) -> list[AgentSessionUsage | None]:
 class CallUsage:
     """Collects the per-call numbers the SDK exposes and renders the one usage line."""
 
-    def __init__(self, info: VoiceInfo, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        info: VoiceInfo,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        room: str | None = None,
+        guard: CallSpendGuard | None = None,
+    ) -> None:
         self._info = info
+        self._room = room
+        self._guard = guard
         self._clock = clock
         self._started = clock()
         self._errors: Counter[str] = Counter()
@@ -120,6 +130,7 @@ class CallUsage:
         """The usage line's fields. A single usage, or a list summed over every session."""
         usages = _as_usages(usage)
         out: dict[str, str] = {
+            "room": self._room or "unbound",
             "provider": self._info.provider,
             "model": self._info.model,
             "duration_s": _num(max(self._clock() - self._started, 0.0)),
@@ -170,12 +181,29 @@ class CallUsage:
         # The SDK reports no money and no remaining allowance, and the Gemini plugin reports no
         # time-to-first-audio (RealtimeModelMetrics.ttft is -1 there): say so, do not guess.
         out["cost_usd"] = "unavailable"
+        guard = self._guard.summary() if self._guard is not None else None
+        out["guard_cum_usd"] = f"{guard['cum_usd']:.6f}" if guard else "unavailable"
+        out["guard_events"] = str(guard["events"]) if guard else "unavailable"
+        out["generations"] = str(guard["generations"]) if guard else "unavailable"
+        out["max_prompt"] = str(guard["max_prompt"]) if guard else "unavailable"
+        # Generations with no usage event when the call ended; each is already charged at the
+        # full-window worst case inside guard_cum_usd (spend.py close()).
+        out["unmetered_generations"] = (
+            str(guard["unmetered_generations"]) if guard else "unavailable"
+        )
+        out["unarmed_usage"] = str(guard["unarmed_usage"]) if guard else "unavailable"
         out["allowance_remaining"] = "unavailable"
         out["first_audio_s"] = "unavailable"
         return out
 
-    def emit(self, usage: AgentSessionUsage | None) -> None:
-        """Log the usage line once per call; later calls do nothing."""
+    def close_guard(self) -> None:
+        """Close the call's spend guard (idempotent); call only after every session is closed."""
+        if self._guard is not None:
+            self._guard.close()
+
+    def emit(self, usage: _UsageArg) -> None:
+        """Log the usage line once per call; later calls do nothing. A single usage, or a list
+        summed over every session of the call."""
         if self._emitted:
             return
         self._emitted = True
@@ -215,13 +243,19 @@ class CallUsageLedger:
         )
 
     def emit(self) -> None:
-        """Log one usage.aggregate line for the whole call; later calls do nothing."""
+        """Log one usage.aggregate line and one ``call usage`` line for the whole call; later calls
+        do nothing."""
         if self._emitted:
             return
         self._emitted = True
+        # S2-7: the guard closes after the last session is closed (timers off, unmetered turns
+        # charged) and before any final line, so no stop line can follow them.
+        self._collector.close_guard()
         aggregate = self.aggregate()
         line = " ".join(f"{k}={v}" for k, v in aggregate.fields.items())
         logger.info("usage.aggregate: %s model_sessions=%d", line, aggregate.model_sessions)
+        # The harness's whole-call line (call usage:, with the guard fields) over every session.
+        self._collector.emit(list(self._usages))
 
     async def settle(self, binder: CallBinder, reservation_id: str) -> bool:
         """Settle the call once with the aggregate. A second call audits and does nothing."""

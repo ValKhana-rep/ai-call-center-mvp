@@ -187,7 +187,8 @@ async def test_the_transition_effects_run_in_their_listed_order() -> None:
     await _connected(sup, ports)
     ports.now = 10 * SECOND
     await sup.submit(Event(cc.EVENT_AI_ESCALATE, 10 * SECOND, live=True, recipients=2))
-    assert ports.effects == ["frappe.call_live_set", "ai.say:transition"]
+    # The connect row (call.connected) opens the call log; the escalation row (T10) follows.
+    assert ports.effects == ["frappe.call_log_start", "frappe.call_live_set", "ai.say:transition"]
 
 
 async def test_a_full_permission_object_is_sent_on_revoke_and_restore() -> None:
@@ -227,7 +228,9 @@ async def test_a_floor_verification_that_times_out_removes_the_staff_and_ends_th
     await settle()
     assert sup.machine.ended and sup.machine.ctx.end_reason == "floor_unverifiable"
     assert ports.removed and ports.removed[0][0] == STAFF
-    assert ports.floor.permissions == []  # never granted
+    # The claim (T22) revokes the staff publish right; no grant was ever sent.
+    assert ports.floor.permissions
+    assert not any(perm.can_publish for _, perm in ports.floor.permissions)  # never granted
     assert ports.rooms_deleted == 0 and sup.done.is_set() is False  # the end flush runs later
     ports.now += 3 * SECOND
     await sup.submit(None)
@@ -243,8 +246,10 @@ async def test_a_late_or_unknown_join_is_refused_and_removed() -> None:
     assert ports.removed and ports.removed[-1][0] == "intruder"
     ports.now = 10 * SECOND
     await sup.submit(Event(cc.EVENT_AI_ESCALATE, 10 * SECOND, live=True, recipients=2))
+    ports.now = 11 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_LINE_DONE, 11 * SECOND))  # the initial hold begins
     ports.now = 15 * SECOND
-    await sup.submit(None)  # the initial hold runs out: admissions close
+    await sup.submit(None)  # the initial hold runs out (T31): admissions close
     assert not sup.admitting()
     await sup.staff_joined(STAFF, "s1")
     assert ports.removed[-1][0] == STAFF

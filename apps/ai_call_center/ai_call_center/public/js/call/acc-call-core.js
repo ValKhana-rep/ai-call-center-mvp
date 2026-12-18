@@ -234,6 +234,8 @@
     let agentState;
     let holdKind = null; // null | "initial" | "staff", the contract's hold field
     let lastEpoch = null;
+    // publishOnGrant only: the microphone is turned on once per join, after the server's publish grant.
+    let micRequested = false;
     let state = STATES.IDLE;
     let startedAt = null;
     let frozenMs = null;
@@ -319,12 +321,21 @@
       if (startedAt !== null && frozenMs === null) frozenMs = now() - startedAt;
     }
 
-    function applyMetadata(raw) {
+    // Accepts a metadata document by the epoch rule and emits 'metadata' with the parsed document. Returns null when
+    // the document is not applied (no usable document, or an epoch that is not greater).
+    function acceptMetadata(raw) {
       const parsed = parseRoomMetadata(raw);
-      if (parsed === null) return; // no usable document: keep the last known hold state
+      if (parsed === null) return null; // no usable document: keep the last known state
       // The contract applies only a greater epoch; an equal one is a duplicate (connect plus event).
-      if (lastEpoch !== null && parsed.epoch <= lastEpoch) return;
+      if (lastEpoch !== null && parsed.epoch <= lastEpoch) return null;
       lastEpoch = parsed.epoch;
+      emitter.emit("metadata", JSON.parse(raw));
+      return parsed;
+    }
+
+    function applyMetadata(raw) {
+      const parsed = acceptMetadata(raw);
+      if (parsed === null) return;
       if (parsed.hold !== holdKind) {
         holdKind = parsed.hold;
         emitter.emit("hold", { hold: holdKind !== null, holdKind, epoch: lastEpoch });
@@ -454,6 +465,25 @@
       r.on(E.RoomMetadataChanged, () => {
         if (room === r) applyMetadata(r.metadata);
       });
+      r.on(E.ParticipantPermissionsChanged, (_previous, participant) => {
+        if (room !== r || !participant) return;
+        if (participant !== r.localParticipant && participant.isLocal !== true) return;
+        emitter.emit("permissions", { canPublish: canPublishNow(r) });
+        if (options.publishOnGrant !== true) return;
+        // A revoke (Hold) makes the server unpublish the track, so the next grant (Resume) must publish again.
+        if (!canPublishNow(r)) {
+          micRequested = false;
+          return;
+        }
+        if (micRequested) return;
+        const refresh = () => {
+          if (room === r) {
+            emitter.emit("participants", participants());
+            recompute();
+          }
+        };
+        publishMicrophone(r).then(refresh, refresh);
+      });
       r.on(E.TrackMuted, () => room === r && emitter.emit("participants", participants()));
       r.on(E.TrackUnmuted, () => room === r && emitter.emit("participants", participants()));
       r.on(E.LocalTrackPublished, (publication) => {
@@ -506,6 +536,8 @@
     // Disconnected (remote drop, hang up, or failed join): one place that frees everything.
     function finish(r, reason) {
       if (room !== r) return;
+      // Capture the last metadata (end.reason included) while the room still exists: the ended render reads it.
+      acceptMetadata(r.metadata);
       attemptSeq += 1;
       removeAllRemoteElements();
       room = null;
@@ -542,6 +574,7 @@
       startedAt = null;
       holdKind = null;
       lastEpoch = null;
+      micRequested = false;
       reconnecting = false;
       agentState = undefined;
     }
@@ -601,7 +634,13 @@
         applyMetadata(r.metadata);
         // applyMetadata emits 'hold' synchronously; a listener may hang up in that event.
         if (!isCurrent()) return discardStale();
-        await r.localParticipant.setMicrophoneEnabled(true);
+        if (options.publishOnGrant === true) {
+          // Connected without publishing: the microphone waits for the server's publish grant.
+          emitter.emit("permissions", { canPublish: canPublishNow(r) });
+          if (canPublishNow(r)) await publishMicrophone(r);
+        } else {
+          await r.localParticipant.setMicrophoneEnabled(true);
+        }
         if (!isCurrent()) return discardStale();
         joining = false;
         refreshAgent(); // emits 'participants' and 'state'; a listener may hang up in either
@@ -631,6 +670,19 @@
     function unlockAudio() {
       if (!room) return Promise.resolve();
       return room.startAudio();
+    }
+
+    // The server's publish permission for this participant (LiveKit ParticipantPermission.canPublish).
+    function canPublishNow(r) {
+      const permissions = r && r.localParticipant ? r.localParticipant.permissions : null;
+      return Boolean(permissions && permissions.canPublish === true);
+    }
+
+    // Turns the microphone on once per join. A failed enable leaves it off; the mute button can try again.
+    async function publishMicrophone(r) {
+      if (micRequested || room !== r) return;
+      micRequested = true;
+      await r.localParticipant.setMicrophoneEnabled(true);
     }
 
     async function setMicrophone(on) {

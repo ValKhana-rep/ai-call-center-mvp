@@ -1,0 +1,168 @@
+{
+ "description": "Price table of Azure Haven, copied from the website content file content/site-data.mjs (read-only source). Amounts are exact; never converted.",
+ "source": "azure-haven-website content/site-data.mjs at commit f41c4b8",
+ "currency": "USD",
+ "currencySymbol": "US$",
+ "items": [
+  {
+   "group": "stays",
+   "id": "driftwood-studio",
+   "name": "Driftwood Studio",
+   "price": 420,
+   "priceLabel": null,
+   "priceUnit": "per night"
+  },
+  {
+   "group": "stays",
+   "id": "sea-grape-suite",
+   "name": "Sea Grape Suite",
+   "price": 680,
+   "priceLabel": null,
+   "priceUnit": "per night"
+  },
+  {
+   "group": "stays",
+   "id": "mango-walk-villa",
+   "name": "Mango Walk Villa",
+   "price": 1240,
+   "priceLabel": null,
+   "priceUnit": "per night"
+  },
+  {
+   "group": "stays",
+   "id": "blue-mahoe-house",
+   "name": "Blue Mahoe House",
+   "price": 1960,
+   "priceLabel": null,
+   "priceUnit": "per night"
+  },
+  {
+   "group": "packages",
+   "id": "new-year-on-the-terrace",
+   "name": "New Year on the Terrace",
+   "price": 1680,
+   "priceLabel": "From",
+   "priceUnit": "for two"
+  },
+  {
+   "group": "packages",
+   "id": "twelve-days-of-haven",
+   "name": "Twelve Days of Haven",
+   "price": 2140,
+   "priceLabel": "From",
+   "priceUnit": "for two"
+  },
+  {
+   "group": "packages",
+   "id": "the-solstice-wellness-package",
+   "name": "The Solstice Wellness Package",
+   "price": 2950,
+   "priceLabel": "From",
+   "priceUnit": "for two"
+  },
+  {
+   "group": "packages",
+   "id": "festive-family-escape",
+   "name": "Festive Family Escape",
+   "price": 4180,
+   "priceLabel": "From",
+   "priceUnit": null
+  },
+  {
+   "group": "treatments",
+   "id": "sunrise-sound-bath",
+   "name": "Sunrise Sound Bath",
+   "price": 90,
+   "priceLabel": null,
+   "priceUnit": "per guest"
+  },
+  {
+   "group": "treatments",
+   "id": "blue-mountain-coffee-scrub",
+   "name": "Blue Mountain Coffee Scrub",
+   "price": 120,
+   "priceLabel": null,
+   "priceUnit": null
+  },
+  {
+   "group": "treatments",
+   "id": "sea-moss-body-wrap",
+   "name": "Sea Moss Body Wrap",
+   "price": 140,
+   "priceLabel": null,
+   "priceUnit": null
+  },
+  {
+   "group": "treatments",
+   "id": "bamboo-deep-tissue",
+   "name": "Bamboo Deep Tissue",
+   "price": 160,
+   "priceLabel": null,
+   "priceUnit": null
+  },
+  {
+   "group": "treatments",
+   "id": "salt-and-cedar-ritual",
+   "name": "Salt & Cedar Ritual",
+   "price": 185,
+   "priceLabel": null,
+   "priceUnit": null
+  },
+  {
+   "group": "treatments",
+   "id": "twilight-couples-massage",
+   "name": "Twilight Couples’ Massage",
+   "price": 340,
+   "priceLabel": null,
+   "priceUnit": null
+  },
+  {
+   "group": "outlets",
+   "id": "sorrel-and-sea-moss",
+   "name": "Sorrel & Sea Moss",
+   "price": 45,
+   "priceLabel": "From",
+   "priceUnit": "per guest"
+  },
+  {
+   "group": "outlets",
+   "id": "the-cascade",
+   "name": "The Cascade",
+   "price": 145,
+   "priceLabel": "From",
+   "priceUnit": null
+  },
+  {
+   "group": "outlets",
+   "id": "firefly-beach-kitchen",
+   "name": "Firefly Beach Kitchen",
+   "price": 85,
+   "priceLabel": "From",
+   "priceUnit": null
+  },
+  {
+   "group": "experiences",
+   "id": "blue-hole-and-falls",
+   "name": "Blue Hole & Falls",
+   "price": 165,
+   "priceLabel": null,
+   "priceUnit": null
+  },
+  {
+   "group": "experiences",
+   "id": "sunrise-catamaran",
+   "name": "Sunrise Catamaran",
+   "price": 145,
+   "priceLabel": null,
+   "priceUnit": null
+  },
+  {
+   "group": "experiences",
+   "id": "yard-cooking-class",
+   "name": "Yard Cooking Class",
+   "price": 110,
+   "priceLabel": null,
+   "priceUnit": null
+  }
+ ]
+}

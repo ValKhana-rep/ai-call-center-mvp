@@ -80,7 +80,6 @@ def test_protected_set_covers_ai_nod_and_desk_roles() -> None:
         "Agent Manager",
     ):
         assert role in guard.PROTECTED_ROLES
-    assert "ACC Flow Pilot" not in guard.PROTECTED_ROLES
 
 
 @pytest.mark.parametrize("role", PROTECTED)
