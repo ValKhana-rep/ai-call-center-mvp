@@ -1,9 +1,8 @@
 """W8c parity (S1-6): the worker's verifier constants equal the app's contract block.
 
 The app's ``hold_capability_contract.py`` is pure (no ``frappe`` import), so it is loaded here by
-path. A
-missing file fails the test; it never skips, because a skip would hide the drift this test exists
-to catch.
+path. A missing file fails the test; it never skips, because a skip would hide the drift this test
+exists to catch.
 """
 
 from __future__ import annotations
@@ -125,10 +124,9 @@ def test_action_events_cover_every_action() -> None:
 
 def test_key_file_names_match() -> None:
     """The Frappe issuer reads the key file named by site config key ``KEY_FILE_CONF`` and the
-worker reads
-    it from the environment variable ``KEY_FILE_ENV`` (hold-capability.md section 3): both must
-name the same
-    file, so a deploy that follows the contract finds the key on both sides."""
+    worker reads it from the environment variable ``KEY_FILE_ENV`` (hold-capability.md section 3):
+    both must name the same file, so a deploy that follows the contract finds the key on both
+    sides."""
     app = load_app_contract()
     assert app.KEY_FILE_CONF == "ai_call_center_call_action_key_file"
     assert hold_capability.KEY_FILE_ENV == app.KEY_FILE_ENV == "ACC_CALL_ACTION_KEY_FILE"
