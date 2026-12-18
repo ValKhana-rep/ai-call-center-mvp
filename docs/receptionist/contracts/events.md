@@ -39,7 +39,7 @@ Sources: PACKET W10, SYNTHESIS §5 Q17 (internal only, no `AI Event Delivery` ro
 | `hold.warned` | T73 | - |
 | `recovery.failed` | T65, T67 | `attempts` |
 
-**Worker log only** (structured, same no-PII rule; harness `events.jsonl`): `admission.started`, `admission.released`, `admission.refused`, `admission.token_issued`, `admission.rejoin_token_issued`, `floor.granted`, `floor.revoked_verified`, `staff.reconnecting`, `staff.reconnected`, `guest.reconnecting`, `guest.reconnected`, `renotify.skipped`, `recovery.retry`, `recovery.refused_unverified`, `capability.refused`, `dispatch.duplicate_rejected`, `dispatch.binding_mismatch`, `context.binding_mismatch`, `late_event.ignored`, `event.ignored`, `finalization.completed`, `usage.aggregate` (the one usage aggregate of the call, [call-token-api.md](call-token-api.md) §6).
+**Worker log only** (structured, same no-PII rule; harness `events.jsonl`): `admission.started`, `admission.released`, `admission.refused`, `admission.token_issued`, `admission.rejoin_token_issued`, `floor.granted`, `floor.revoked_verified`, `staff.reconnecting`, `staff.reconnected`, `guest.reconnecting`, `guest.reconnected`, `renotify.skipped`, `recovery.retry`, `recovery.refused_unverified`, `capability.refused`, `dispatch.duplicate_rejected`, `dispatch.binding_mismatch`, `context.binding_mismatch`, `late_event.ignored`, `event.ignored`, `finalization.completed`, `finalization.abandoned`, `usage.aggregate` (the one usage aggregate of the call, [call-token-api.md](call-token-api.md) §6).
 
 ## 3. Write path
 

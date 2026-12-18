@@ -58,7 +58,7 @@ All tokens are minted by the worker (livekit-api 1.2.3 `AccessToken`; W0 §3). F
 | `agents` | `[RoomAgentDispatch(agent_name="ai-receptionist", metadata=<dispatch metadata>, restart_policy=JRP_NEVER)]` | `JRP_ON_FAILURE` is the proto default and would re-dispatch a failed paid job (R2 risk 2) |
 | `max_participants` | 3 | guest, staff and one rejoin overlap; whether agents count is UNVERIFIED (docs say they do not); the supervisor removes any second guest or second staff identity regardless |
 | `empty_timeout` | 30 s | a room nobody joined is closed soon after the 120 s token window |
-| `departure_timeout` | 20 s | equal to the guest grace |
+| `departure_timeout` | 20 s | equal to the guest grace. UNVERIFIED whether an agent-only room after the end flush is closed by it; if so, S1-4 raises it to `finalize_window_ms` + 60 s ([call-state.md](call-state.md) §4 "Room lifetime") |
 | `metadata` | none at creation; the supervisor writes the first document | |
 
 **Dispatch metadata** (opaque, at most 256 bytes, compact JSON): `{"v":1,"reservation":"res-<ulid>","ctx":"ctx-<22 base64url chars>"|null}`. It transits LiveKit Cloud, so it carries **no chat text and no personal data**, only references. The worker treats it as untrusted input: `on_request` parses it strictly (unknown keys, wrong formats or over-length reject the job), then validates the reservation and context reference against its own ledger and the job's room ([call-token-api.md](call-token-api.md) §6, [chat-context.md](chat-context.md) §5). It is never read from `JobAcceptArguments.metadata`.
@@ -70,10 +70,10 @@ All tokens are minted by the worker (livekit-api 1.2.3 `AccessToken`; W0 §3). F
 | When | Who |
 |---|---|
 | AI recovery, Return to AI, staff hold hard limit, staff left after the grace | the staff participant (even if already disconnected) |
-| Call end (any reason) | the staff participant, then `delete_room` |
+| Call end (any reason) | the staff participant at once; the guest and any other non-agent participant at `end_flush_ms`; `delete_room` only after the finalization reports done or `finalize_window_ms` passes ([call-state.md](call-state.md) §4 "Room lifetime") |
 | A second guest or staff identity appears | that participant |
 
-`handoff.release` and recovery also revoke the Frappe grants (`revoke_for_session`, `handoff.py:296`), so a staff member who held a grant but never connected cannot be admitted later: the worker refuses at once (`worker.refuse_admissions`) and `handoff.validate` refuses with `grant_revoked`.
+`handoff.release` and recovery also revoke the Frappe grants (a recovery reset revokes the pending grants of its own escalation only, [desk-methods.md](desk-methods.md) §4; the call end revokes all of them through `revoke_for_session`, `handoff.py:296`), so a staff member who held a grant but never connected cannot be admitted later: the worker refuses at once (`worker.refuse_admissions`) and `handoff.validate` refuses with `grant_revoked`.
 
 **UNVERIFIED** (owner of the proof: **S1-4**, then the first live staff-join call): the Cloud project honours `revoke_token_ts` on rejoin, and an old grant is denied after a reconnect (R2 item 14).
 

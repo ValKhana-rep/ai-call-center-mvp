@@ -30,13 +30,15 @@
       "recovery_start_ms": 10000,
       "recovery_start_attempts": 2,
       "max_escalations": 2,
-      "end_flush_ms": 2000
+      "end_flush_ms": 2000,
+      "finalize_window_ms": 600000
     },
     "notes": {
       "max_call_ms": "900000 in production. Campaign calls use the per-scenario test cap from the reservation (360000-600000).",
       "staff_hold_hard_ms": "min(staff_hold_hard_max_ms, connected_at + max_call_ms - recovery_reserve_ms - hold_started_at)",
       "staff_hold_soft": "armed only when it falls before the hard limit",
-      "transition_line_max_ms": "must be < invite_renotify_ms (settings validation)"
+      "transition_line_max_ms": "must be < invite_renotify_ms (settings validation)",
+      "finalize_window_ms": "backstop: the room and job stay alive at most this long after the end, waiting for finalization.done (Frappe-outage case)"
     }
   },
   "cap_epoch_values": {
@@ -232,7 +234,8 @@
       "end_by": "system",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -371,7 +374,8 @@
       "never_connected": true,
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -408,7 +412,8 @@
       "never_connected": true,
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -445,7 +450,8 @@
       "never_connected": true,
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -482,7 +488,8 @@
       "never_connected": true,
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1107,7 +1114,8 @@
       "end_by": "staff",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1341,7 +1349,8 @@
       "end_by": "staff",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1732,7 +1741,8 @@
       "end_by": "system",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1804,7 +1814,8 @@
       "end_by": "system",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1882,7 +1893,8 @@
       "end_by": "guest",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1969,7 +1981,8 @@
       "end_by": "system",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -2008,7 +2021,8 @@
       "end_by": "system",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -2048,10 +2062,10 @@
       "notice": "=",
       "timers": {},
       "ctx": [
-        "room_deleted"
+        "flushed"
       ],
       "effects": [
-        "lk.delete_room"
+        "lk.remove_participants:non_agent"
       ],
       "audit": []
     },
@@ -2069,9 +2083,11 @@
       "notice": "=",
       "timers": {},
       "ctx": [
+        "flushed",
         "room_deleted"
       ],
       "effects": [
+        "lk.remove_participants:non_agent",
         "lk.delete_room",
         "job.shutdown"
       ],
@@ -2083,17 +2099,23 @@
         "ended"
       ],
       "event": "finalization.done",
-      "guard": "room_deleted",
+      "guard": "flushed",
       "to": "=",
       "floor": "=",
       "hold": "=",
       "agent_phase": "=",
       "notice": "=",
-      "timers": {},
+      "timers": {
+        "cancel": [
+          "finalize_window"
+        ]
+      },
       "ctx": [
-        "finalized"
+        "finalized",
+        "room_deleted"
       ],
       "effects": [
+        "lk.delete_room",
         "job.shutdown"
       ],
       "audit": [
@@ -2106,7 +2128,32 @@
         "ended"
       ],
       "event": "finalization.done",
-      "guard": "room_not_deleted",
+      "guard": "not_flushed",
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {
+        "cancel": [
+          "finalize_window"
+        ]
+      },
+      "ctx": [
+        "finalized"
+      ],
+      "effects": [],
+      "audit": [
+        "finalization.completed"
+      ]
+    },
+    {
+      "id": "E09",
+      "from": [
+        "ended"
+      ],
+      "event": "timer.finalize_window",
+      "guard": null,
       "to": "=",
       "floor": "=",
       "hold": "=",
@@ -2114,11 +2161,15 @@
       "notice": "=",
       "timers": {},
       "ctx": [
-        "finalized"
+        "room_deleted"
       ],
-      "effects": [],
+      "effects": [
+        "worker.abandon_finalization",
+        "lk.delete_room",
+        "job.shutdown"
+      ],
       "audit": [
-        "finalization.completed"
+        "finalization.abandoned"
       ]
     },
     {
@@ -2182,6 +2233,48 @@
       ],
       "audit": [
         "dispatch.duplicate_rejected"
+      ]
+    },
+    {
+      "id": "E10",
+      "from": [
+        "ended"
+      ],
+      "event": "staff.claimed",
+      "guard": null,
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [],
+      "effects": [
+        "lk.remove_participant:staff"
+      ],
+      "audit": [
+        "admission.refused"
+      ]
+    },
+    {
+      "id": "E11",
+      "from": [
+        "ended"
+      ],
+      "event": "guest.reconnected",
+      "guard": null,
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [],
+      "effects": [
+        "lk.remove_participant:guest"
+      ],
+      "audit": [
+        "late_event.ignored"
       ]
     },
     {
@@ -2393,7 +2486,7 @@
           "expect": {
             "rule": "E01",
             "effects": [
-              "lk.delete_room"
+              "lk.remove_participants:non_agent"
             ]
           }
         },
@@ -2403,10 +2496,8 @@
           "expect": {
             "rule": "E07",
             "effects": [
+              "lk.delete_room",
               "job.shutdown"
-            ],
-            "audit": [
-              "finalization.completed"
             ]
           }
         }
@@ -3800,9 +3891,9 @@
           "event": "guest.reconnected",
           "sid": "g1",
           "expect": {
-            "rule": "E05",
-            "audit": [
-              "late_event.ignored"
+            "rule": "E11",
+            "effects": [
+              "lk.remove_participant:guest"
             ]
           }
         }
@@ -6017,7 +6108,7 @@
           "expect": {
             "rule": "E01",
             "effects": [
-              "lk.delete_room"
+              "lk.remove_participants:non_agent"
             ]
           }
         },
@@ -6027,10 +6118,8 @@
           "expect": {
             "rule": "E07",
             "effects": [
+              "lk.delete_room",
               "job.shutdown"
-            ],
-            "audit": [
-              "finalization.completed"
             ]
           }
         }
@@ -6438,6 +6527,7 @@
           "expect": {
             "rule": "E06",
             "effects": [
+              "lk.remove_participants:non_agent",
               "lk.delete_room",
               "job.shutdown"
             ]
@@ -6679,7 +6769,7 @@
     },
     {
       "id": "V27",
-      "title": "Frappe recovers after the flush deadline: the room is deleted on time, finalization continues, the job shuts down only after end_session",
+      "title": "Frappe is down at the end and recovers after 3 minutes: participants are removed at the flush, the room and job stay up without model sessions, the writes complete, then the room is deleted and the job exits",
       "races": [
         "late_finalization"
       ],
@@ -6701,7 +6791,8 @@
             "rule": "C10",
             "state": "ended",
             "timers_armed": {
-              "end_flush": 62000
+              "end_flush": 62000,
+              "finalize_window": 660000
             }
           }
         },
@@ -6711,29 +6802,111 @@
           "expect": {
             "rule": "E01",
             "effects": [
-              "lk.delete_room"
+              "lk.remove_participants:non_agent"
             ]
           }
         },
         {
-          "at": 300000,
+          "at": 100000,
+          "event": "staff.claimed",
+          "sid": "s9",
+          "identity": "staff-9",
+          "expect": {
+            "rule": "E10",
+            "effects": [
+              "lk.remove_participant:staff"
+            ]
+          }
+        },
+        {
+          "at": 150000,
           "event": "guest.reconnected",
           "sid": "g2",
           "expect": {
-            "rule": "E05",
-            "audit": [
-              "late_event.ignored"
+            "rule": "E11",
+            "effects": [
+              "lk.remove_participant:guest"
             ]
           }
         },
         {
-          "at": 360000,
+          "at": 240000,
           "event": "finalization.done",
           "expect": {
             "rule": "E07",
             "effects": [
+              "lk.delete_room",
               "job.shutdown"
+            ],
+            "timers_absent": [
+              "finalize_window"
             ]
+          }
+        },
+        {
+          "at": 250000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E05"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V28",
+      "title": "Finalization never reports within the 10-minute window: the backstop abandons it, deletes the room and shuts the job down; a late report is ignored",
+      "races": [
+        "late_finalization"
+      ],
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01"
+          }
+        },
+        {
+          "at": 60000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended"
+          }
+        },
+        {
+          "at": 62000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01",
+            "effects": [
+              "lk.remove_participants:non_agent"
+            ]
+          }
+        },
+        {
+          "at": 660000,
+          "event": "timer.finalize_window",
+          "expect": {
+            "rule": "E09",
+            "effects": [
+              "worker.abandon_finalization",
+              "lk.delete_room",
+              "job.shutdown"
+            ],
+            "audit": [
+              "finalization.abandoned"
+            ]
+          }
+        },
+        {
+          "at": 661000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E05"
           }
         }
       ]

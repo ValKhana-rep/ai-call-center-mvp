@@ -8,7 +8,8 @@
 // or when a hang-up of either role is missing for some state. Static rules: staff publishing is granted
 // only into a staff floor and never into staff_hold; a never-connected end writes no call log and no
 // transcript; every other end confirms its final writes (worker.await_finalization) before end_session;
-// job.shutdown runs only once the room is deleted and the finalization is done. A vector step may mark a
+// the room is deleted (and the job shut down) only after finalization.done or the finalize_window
+// backstop, never at the flush, which only removes the participants. A vector step may mark a
 // timer input `queued: true` (it fired before the previous input was consumed and carries a stale stamp).
 //
 // Usage: node docs/receptionist/contracts/tools/check-call-state.mjs [path/to/vectors.json]
@@ -50,8 +51,8 @@ const GUARDS = {
   cap_claims_stale: (c, e) => e.claims === "stale",
   finalized: (c) => c.finalized,
   not_finalized: (c) => !c.finalized,
-  room_deleted: (c) => c.room_deleted,
-  room_not_deleted: (c) => !c.room_deleted,
+  flushed: (c) => c.flushed && !c.room_deleted,
+  not_flushed: (c) => !c.flushed,
   verify_stale: (c, e) => c.verify === "none" || e.check !== c.verify_seq,
   cap_epoch_stale: (c, e) => e.epoch !== c.epoch,
   sid_stale: (c, e, name) => {
@@ -98,6 +99,7 @@ function timerDeadline(name, ctx, s, now) {
     case "floor_verify": return now + s.floor_verify_ms;
     case "recovery_start": return now + s.recovery_start_ms;
     case "end_flush": return now + s.end_flush_ms;
+    case "finalize_window": return now + s.finalize_window_ms;
     default: throw new Error(`unknown timer ${name}`);
   }
 }
@@ -135,6 +137,7 @@ function applyCtx(op, ctx, e) {
   else if (op === "connected_at=now") ctx.connected_at = ctx.now;
   else if (op === "rejoins+1") ctx.rejoins += 1;
   else if (op === "room_deleted") ctx.room_deleted = true;
+  else if (op === "flushed") ctx.flushed = true;
   else if (op === "finalized") ctx.finalized = true;
   else if (op === "guest_present") { ctx.guest.present = true; if (e.sid) ctx.guest.sid = e.sid; }
   else if (op === "guest_absent") ctx.guest.present = false;
@@ -187,7 +190,7 @@ function runVector(v) {
     now: 0, state: "connecting", floor: "none", hold: null, agent_phase: "starting", notice: null,
     epoch: 1, escalations: 0, invite_attempt: 0, answered: false, recovery_reason: null,
     recovery_origin: null, recovery_attempt: 0, verify: "none", verify_seq: 0, end_reason: null, end_by: null,
-    connected_at: 0, rejoins: 0, finalized: false, room_deleted: false, cancelled: {},
+    connected_at: 0, rejoins: 0, finalized: false, flushed: false, room_deleted: false, cancelled: {},
     guest: { present: false, sid: null }, staff: { present: false, sid: null, identity: null },
     timers: { connect_timeout: s.connect_timeout_ms },
   };
@@ -271,9 +274,16 @@ for (const row of doc.transitions) {
   }
 }
 for (const row of doc.transitions) {
-  if (row.effects.includes("job.shutdown") && !["finalized", "room_deleted"].includes(row.guard)) {
-    fail(`row ${row.id}`, "job.shutdown only after both the room deletion and the finalization");
-  }
+  // The room is deleted (which makes the SDK end the job) only when the finalization reported done or
+  // its window ran out, and never before the participants were removed; job.shutdown follows it.
+  const del = row.effects.indexOf("lk.delete_room");
+  if (del >= 0) {
+    const ok = (row.guard === "finalized" && row.event === "timer.end_flush") ||
+      (row.guard === "flushed" && row.event === "finalization.done") || row.event === "timer.finalize_window";
+    if (!ok) fail(`row ${row.id}`, "lk.delete_room only after finalization.done or the finalize_window backstop, and after the flush");
+    if (row.effects[del + 1] !== "job.shutdown") fail(`row ${row.id}`, "job.shutdown must follow lk.delete_room");
+  } else if (row.effects.includes("job.shutdown")) fail(`row ${row.id}`, "job.shutdown without lk.delete_room");
+  if (row.to === "ended" && !(row.timers.start || []).includes("finalize_window")) fail(`row ${row.id}`, "an end must arm the finalize_window backstop");
 }
 for (const row of doc.transitions) {
   if (row.from === "*" || !row.from.includes("connecting") || row.to !== "ended") continue;

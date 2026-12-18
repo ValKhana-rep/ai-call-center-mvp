@@ -58,7 +58,7 @@ The `jti` is recorded at step 5 **before** the action runs, so a capability is u
 4. **Epoch:** the queued `epoch` equals the current epoch (row G01, `409 stale_epoch`).
 5. **Replay:** the `jti` record of check 5 is still bound to this queued input and not yet consumed; consuming it marks it consumed in the same step. (Check 5 already records the `jti` before the input is queued, so this can only fail through a worker defect; the input is then dropped with `409 capability_replayed`.)
 
-A failure of 0 is row G12, evaluated first; a failure of 1-3 is row G09 (`403 capability_mismatch`, audit `capability.refused`), evaluated before G01. Vector V23 (revoke while queued) covers a queued Hold consumed while the staff connection is lost and a queued Return to AI consumed after the staff member left.
+After the end, E02 (`409 call_ended`) answers every capability first: G12, G09 and G01 apply only before the end. Before the end, a failure of 0 is row G12, evaluated first; a failure of 1-3 is row G09 (`403 capability_mismatch`, audit `capability.refused`), evaluated before G01. Vector V23 (revoke while queued) covers a queued Hold consumed while the staff connection is lost and a queued Return to AI consumed after the staff member left.
 
 **Epoch serialisation.** The supervisor processes one input at a time. A capability carries the epoch the staff member saw; if room metadata changed since (for example the hold limit fired), the action is refused as stale and the panel re-renders from the new metadata. Two clicks in a row cannot both apply.
 
