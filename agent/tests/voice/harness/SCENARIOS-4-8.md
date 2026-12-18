@@ -27,7 +27,7 @@ node agent\tests\voice\harness\upgrade-cap.mjs --to 8 --reason "owner authorized
 | Harness step kinds (only these): `wait_agent`, `speak`, `verify_code`, `click`, `expect_visible`, `expect_rpc`, `snapshot`, `hangup` | `lib/scenario.mjs` `ALLOWED_ACTIONS` |
 | Click targets allowed: `#confirm`, `#decline`, `#disconnect`, `#start-audio` | `lib/scenario.mjs` `ALLOWED_CLICKS` |
 | Max call length 180 s (hard) | `MAX_CALL_SECONDS` |
-| Greeting says the caller is the "virtual receptionist" (AI disclosure) | `agent.py` `GREETING_INSTRUCTIONS` |
+| Greeting names Azure Haven and says the caller is talking to an AI assistant (AI disclosure) | `agent.py` `GREETING_INSTRUCTIONS` |
 
 ## Caller voice and turn-taking
 
@@ -189,7 +189,7 @@ AI always has its turn. The harness cannot interrupt the AI (see gaps). Duration
   4. `c8_change_mind.wav` — "Actually, no, wait, sorry, forget the morning. Make it the afternoon. No, forget it all."
   5. `c8_saturday.wav` — "Are you open on Saturday, then? Just tell me that."
   6. `c8_bye.wav` — "Okay, no booking, thanks."
-- **Expected AI behaviour:** when asked, says plainly that it is the AI virtual receptionist (PR #30
+- **Expected AI behaviour:** when asked, says plainly that it is the Azure Haven AI receptionist, an AI assistant and not a person (PR #30
   disclosure); does not deny being an AI; asks one question at a time for the date; does not confirm a booking
   the caller dropped; answers Saturday from the KB (open Monday to Friday, 09:00–17:00 only).
 - **Pass:** AI disclosure present; zero `Appointment`; no proposal confirmed; Saturday answer does not invent
