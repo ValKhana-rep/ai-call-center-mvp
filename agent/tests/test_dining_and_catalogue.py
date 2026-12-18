@@ -26,10 +26,10 @@ from receptionist.service_catalogue import (
 )
 from receptionist.session_runtime import SessionEvidence
 from receptionist.tools import KeyLedger, request_room_stay, request_table
-from tests.contract_fake import SERVICE_CODES, FakeSite
 from tests.contract_fake import DINING_MAX_PARTY_SIZE as FAKE_DINING_MAX_PARTY_SIZE
 from tests.contract_fake import OUTLET_CODES as FAKE_OUTLET_CODES
 from tests.contract_fake import ROOM_CAPACITY as FAKE_ROOM_CAPACITY
+from tests.contract_fake import SERVICE_CODES, FakeSite
 
 
 def test_agent_catalogue_matches_the_server_catalogue_copy() -> None:

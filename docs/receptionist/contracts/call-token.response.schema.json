@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "acc-receptionist/1/call-token.response.schema.json",
+  "title": "POST call-token 201 response",
+  "description": "server_url and participant_token use the livekit-client TokenSource response field names (snake_case).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "server_url",
+    "participant_token",
+    "room_name",
+    "participant_identity",
+    "call_key",
+    "expires_in_s",
+    "max_call_s",
+    "contract"
+  ],
+  "properties": {
+    "server_url": {
+      "type": "string",
+      "pattern": "^wss://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$"
+    },
+    "participant_token": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 8192
+    },
+    "room_name": {
+      "type": "string",
+      "pattern": "^acc-call-[0-9a-hjkmnp-tv-z]{26}$"
+    },
+    "participant_identity": {
+      "type": "string",
+      "pattern": "^guest-[0-9a-hjkmnp-tv-z]{26}$"
+    },
+    "call_key": {
+      "type": "string",
+      "pattern": "^acc-call-[0-9a-hjkmnp-tv-z]{26}$"
+    },
+    "expires_in_s": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120
+    },
+    "max_call_s": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 900
+    },
+    "contract": {
+      "const": "acc-receptionist/1"
+    }
+  }
+}
