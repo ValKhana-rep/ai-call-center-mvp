@@ -24,6 +24,14 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: test(web): web-journey and staff-day suite (S3-8)
+
+- New `agent/tests/voice/harness/journeys/` suite (WJ-01..WJ-06) for Preview, two or more Playwright contexts (guest A, guest B, D-05 staff), native Helpdesk portal and REST only, no paid calls: call-token, grant and worker paths are aborted and any attempt fails the journey; at most one live Wren request per run.
+- `--offline` (default) prints the plan only; `--live` needs `ACC_JOURNEY_TARGET=preview`, a round run tag, and credentials from named environment variables. Session cookies stay in memory; evidence is names, counts and masked screenshots, sealed by the existing leak guard.
+- Journey tickets carry the `synthetic` tag and the round run tag (never the baseline tag), so S3-6 can reset them.
+- WJ-05 checks the insecure-context fallback; the mic-denied path is reported not reachable without a call. WJ-06 waits for the Flow panel selectors (open question).
+- Harness unit tests: `test/journeys.test.mjs` (run in CI once S3-13 adds the harness tests to the agent job).
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.
