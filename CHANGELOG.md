@@ -149,6 +149,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Test-list guard.** `test/suite-list.test.mjs` fails when a `test/*.test.mjs` file is missing from the explicit `npm test` list, so a new harness test file cannot be left out of CI.
 - **Scheduler registry.** `scripts/acceptance/acc_scheduler_registry.py` lists every `scheduler_events` hook with its frequency and interval. `tests/test_scheduler_registry.py` fails when `hooks.py` and the registry differ in either direction, when a frequency or interval is wrong, or when a handler path does not resolve to a module-level function.
 - **Not in this change.** The offline fake-LiveKit AH-01..08 run arrives with S2-8 as a browser-free `test/*.test.mjs` file. The guard above forces it into `npm test`, so it then runs in the agent and root-checks jobs. The Chromium-based `npm run offline` is not wired into CI (no browser in the agent job).
+## Unreleased: feat(acceptance): Flow and n8n live acceptance checks (S3-14)
+
+- `scripts/acceptance/acc_flow_live.py`: pure checks for LV-04..LV-09, LV-17 and the EGR-AH canary sweep (LV-10) over a Hub-collected bundle; missing sections fail closed; LV-06 and LV-07 are PARTIAL at best (attended reads), LV-10 is PARTIAL with the stored-message fallback; evidence carries names and counts only and refuses any canary.
+- `scripts/acceptance/acc_n8n_live.py`: Group E signed-path probes against the n8n events webhook (bad signature and stale timestamp must be 401) and the delivery-row check (`ticket.resolved` delivered, follow-up without consent dead-lettered with `consent_missing`, no lifecycle rows); signing pinned to fixed vectors.
+- Offline tests only (`tests/test_acceptance_flow_live.py`, `tests/test_acceptance_n8n_live.py`). Not run on Preview: Flow there is not configured yet (POLISH-BACKLOG L-5).
+
 
 ## Unreleased: docs(receptionist): T0-2 contracts for the AI receptionist integration (`acc-receptionist/1`)
 

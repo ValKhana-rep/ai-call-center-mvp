@@ -36,6 +36,11 @@ as a full pass while elements are missing. What each row can reach:
 | `E2E-14 (D)` model-outage | `PARTIAL` | Booking and verification are shallow (availability read, challenge issue); routing and its audit row run only with `--include-routing`, a usable ticket id and a readable audit doctype. |
 | `E2E-24 (R)` | `PASS` | Committed (one Appointment linked to the Event, confirmation consumed by the booking operation) or failed visibly (contract code, no Appointment, confirmation unchanged). |
 | `NFR-09` | `PARTIAL` (or `FAIL`) | `developer_mode`, `allow_tests`, `mute_emails` and the scheduler come from the same-run product host refresh postcheck, not from this script. |
+| `LV-04`, `LV-05`, `LV-08`, `LV-09`, `LV-17` | `PASS` | Every element is in the Hub-collected bundle (S3-14, `acc_flow_live.py`). |
+| `LV-06` | `PARTIAL` | The empty-data-day wording is an attended read of the Flow reply. |
+| `LV-07` | `PARTIAL` | T17 (the threat row) is an attended read. |
+| `EGR-AH (LV-10)` | `PASS` with proxy capture; `PARTIAL` with stored-message fallback | The canary sweep over outbound bodies; the stored-message fallback proves only the stored messages. |
+| `Group E` | `PASS` | Signed `ticket.resolved` delivered, bad signature and stale timestamp refused with 401, consent-less follow-up dead-lettered, no lifecycle rows (`acc_n8n_live.py`). |
 
 ## Files
 
@@ -63,6 +68,8 @@ as a full pass while elements are missing. What each row can reach:
 | `acc_frappe_boundary.py` | Frappe-boundary probes (`FB-NET-01..05`, `FB-ISO-01`, `FB-AUTH-01`; requires explicit `--probe-host`, `--ingress-port`, and `--mcp-mode {disabled,nod-allowlist}`; binds probe target to `base_url` + live-target control; all HTTP probes use direct no-proxy HTTP; HTTP probes leave `AI Action Log` audit rows so not strictly zero-write). **Note:** real `G-48` (`NET-01..05`, `ISO-03`, `AUTH-06`) is the Nod isolation probe set run on the Hub via the Hub/operator script `isolation-probes.sh` (not in this repo: `OWNER_SUDO_WINDOW=1 isolation-probes.sh <group|all> <out_dir>`). | yes (non-destructive; leaves audit rows) |
 | `acc_role_probe.py` | Hub role and permission probe for preflight P-17 (S3-5): one password session per role account on Preview; ALLOW/REFUSE/INDETERMINATE per `/app`, `/helpdesk`, `/crm`, `/insights`, `/flow`, `/help` and three ACC Script Reports against `role_probe_expected.json`; D-05 exact roles, one team, no API key; guests portal-only; System Manager holders against the owner list (counts only); routed teams have an active member. Names and counts only | yes (read-only; login/logout and refusal audit rows) |
 | `role_probe_expected.json` | Expectation table for `acc_role_probe.py` (derived from the S3-4 matrix; calibrated on Preview; the script reads it, the app never does) | no |
+| `acc_flow_live.py` | S3-14 pure LV-04..LV-10, LV-17 and EGR-AH checks over the Hub-collected bundle (`acc-flow-live-bundle/1`); canary sweep (exact, encoded, case-folded, digit-normalised) | no |
+| `acc_n8n_live.py` | S3-14 Group E: signed n8n webhook probes (bad signature, stale timestamp, both must be 401) and the delivery-row check (`ticket.resolved` delivered, follow-up without consent `dead_letter`, no lifecycle rows) | `probe` only (the n8n webhook) |
 
 Tests: `tests/test_acceptance_*.py` (root pytest). Run `uv run pytest`.
 
@@ -603,6 +610,19 @@ These are not automated and are marked in the plans and in the evidence limitati
    (see *Records these scripts leave behind*); the scripts never delete records.
 7. **`ACC_SITE`.** Required and recorded; the endpoint host must match it (or `ACC_EXPECTED_HOST`) and the
    demo-site marker is checked for that site name.
+
+## S3-14 bundle
+
+- The bundle collector is a Hub Phase B step. It is not in this repo, and `acc_flow_live.py` only checks a
+  bundle that the collector has written.
+- Nothing has run yet, because Flow on Preview is not configured (POLISH-BACKLOG L-5). The checks are
+  offline tests only for now.
+- Bundle sections, by name only (schema `acc-flow-live-bundle/1`): `schema`, `run_id`, `tested_revision`,
+  `canaries`, then `lv04`, `lv05`, `lv06`, `lv07`, `lv08`, `lv09`, `lv10` (the EGR-AH canary sweep) and `lv17`.
+  A missing section is a FAIL for its row. Evidence holds names and counts only, and a canary in any evidence
+  file refuses the write.
+- Group E rows and probe statuses come from `acc_n8n_live.py check`, which reads `acc-group-e-rows/1` rows
+  collected Hub-side and the `n8n-probes.json` file from `probe`.
 
 ## Tests
 
