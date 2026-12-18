@@ -196,8 +196,16 @@ class CallSpendGuard:
         rt_session.on("generation_created", self._on_generation_created)
         return True
 
+    @property
+    def bound(self) -> bool:
+        """True once the guard listens to a realtime session's ``generation_created``."""
+        return self._rt_session is not None
+
     def bind_current(self) -> bool:
-        """Bind to the session's current realtime model, if the agent is running one."""
+        """Bind to the session's current realtime model, if the agent is running one.
+
+        Returns True only when this call bound a session not bound before.
+        """
         try:
             rt_session = self._session.current_agent.realtime_llm_session
         except Exception:  # not running yet, or no realtime session: nothing to bind
@@ -217,12 +225,16 @@ class CallSpendGuard:
 
     def _on_speech(self, event: Any) -> None:
         # A speech handle is NOT a generation (it can be interrupted before the model is called),
-        # so this event never arms. It only re-binds to a realtime session the activity created
-        # after attach (agent handoff); that session's first generation already happened, so it
-        # is armed here, once.
+        # so this event never arms on its own. It binds a realtime session the guard missed
+        # (created after attach: the greeting, or a handoff) and arms only a server-initiated
+        # speech: its generation_created already fired on the unbound session (livekit-agents
+        # 1.8.12 agent_activity.py:2456-2473 emits speech_created from inside that handler). A
+        # generate_reply speech (user_initiated=True, agent_activity.py:1897-1900) is emitted
+        # BEFORE the model is asked, so the generation_created that follows on the now-bound
+        # session arms it exactly once; arming here as well would count it twice.
         if getattr(event, "source", "generate_reply") == "say":
             return
-        if self.bind_current():
+        if self.bind_current() and getattr(event, "user_initiated", True) is False:
             self._generation_started()
 
     def _generation_started(self) -> None:
@@ -333,7 +345,7 @@ class CallSpendGuard:
 
     def stop(self, reason: str) -> None:
         """End the call once. The session stops generating audio first (best effort)."""
-        if self._stopped:
+        if self._stopped or self._closed:  # after close() no stop line may follow the final line
             return
         self._stopped = True
         logger.warning(
