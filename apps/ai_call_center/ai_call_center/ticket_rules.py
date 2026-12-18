@@ -7,46 +7,56 @@ re-route (deterministic overrides), never lower a critical decision. An optional
 (REC-02) may later be offered behind :func:`route`'s interface; it is advisory and never authorizes a
 write.
 
-Evaluation order (the first matching tier decides the team; the priority is the maximum of every match):
+Every decision routes to the HD Team ``Front Desk`` (expected-records.md section 1, C1). ``Billing``,
+``Clinical Escalations`` and ``Privacy Review`` are native teams that no decision routes to:
+``ticket.assign_ticket`` refuses them (``team_not_routable``). The stored category is the native
+``HD Ticket.ticket_type``. Evaluation order (the first matching tier decides the ticket type; the
+priority is the maximum of every match):
 
-1. ``critical`` terms (medical emergency, self-harm, resort safety emergency) -> ``Clinical
-   Escalations`` / Urgent, ticket type ``Safety``, ``critical=True``. Any category, any request.
+1. ``critical`` terms (medical emergency, self-harm, resort safety emergency) -> priority Urgent,
+   ticket type ``Safety``, ``critical=True``. Any category, any request.
 2. ``sensitive`` terms (other people's records, credentials, legal threats, fraud) or the claimed
-   category ``sensitive`` -> ``Privacy Review`` / at least High.
+   category ``sensitive`` -> ticket type ``Privacy`` / at least High.
 3. Otherwise the claimed category's default row (:data:`CATEGORY_DEFAULTS`).
 4. ``repeat`` terms (an unresolved or recurring complaint, E2E-10) raise the priority to at least High.
+
+``ticket.escalate`` uses :func:`route_escalation`: the same stored type for its optional category
+(default ``ambiguous``), and a priority of at least High.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 RULES_VERSION = "kb-tkt.rules.2026-12-01"
 
 # Claimed request categories (tool argument `category`; the docs/05 evaluation categories).
 CATEGORIES = ("faq", "booking", "billing_complaint", "ambiguous", "sensitive")
-ESCALATION = "escalation"  # internal category used by ``ticket.escalate`` for a new ticket
+# ``ticket.escalate`` without its optional ``category`` argument (expected-records.md section 1).
+DEFAULT_ESCALATION_CATEGORY = "ambiguous"
 
 PRIORITIES = ("Low", "Medium", "High", "Urgent")  # Helpdesk 16.1.0 default HD Ticket Priority records
-FRONT_DESK = "Front Desk"
+FRONT_DESK = "Front Desk"  # the one routing target of every decision
 BILLING = "Billing"  # also a Helpdesk 16.1.0 install default team
 CLINICAL = "Clinical Escalations"
 PRIVACY = "Privacy Review"
 TEAMS = (FRONT_DESK, BILLING, CLINICAL, PRIVACY)  # ensured by ticket_setup.setup
+# Native teams no decision routes to (expected-records.md section 1); assign_ticket refuses them.
+NON_ROUTABLE_TEAMS = (BILLING, CLINICAL, PRIVACY)
 
-# category -> (team, priority, HD Ticket Type), the stored type per expected-records.md section 1.
-CATEGORY_DEFAULTS: dict[str, tuple[str, str, str]] = {
-	"faq": (FRONT_DESK, "Low", "Question"),
-	"booking": (FRONT_DESK, "Medium", "Booking"),
-	"billing_complaint": (BILLING, "Medium", "Complaint"),
-	"ambiguous": (FRONT_DESK, "Medium", "Unspecified"),
-	"sensitive": (PRIVACY, "High", "Privacy"),
-	ESCALATION: (FRONT_DESK, "High", "Unspecified"),
+# category -> (priority, HD Ticket Type), the stored type per expected-records.md section 1.
+CATEGORY_DEFAULTS: dict[str, tuple[str, str]] = {
+	"faq": ("Low", "Question"),
+	"booking": ("Medium", "Booking"),
+	"billing_complaint": ("Medium", "Complaint"),
+	"ambiguous": ("Medium", "Unspecified"),
+	"sensitive": ("High", "Privacy"),
 }
 # Stored on HD Ticket.ticket_type for every critical (resort emergency) decision. A native HD Ticket
 # Type, created by ticket_setup.setup (contract acc-receptionist/1, expected-records.json).
 CRITICAL_TICKET_TYPE = "Safety"
+PRIVACY_TICKET_TYPE = "Privacy"
 
 CRITICAL_TERMS = (
 	"emergency",
@@ -230,24 +240,36 @@ def max_priority(*priorities: str) -> str:
 
 
 def route(category: str, text: str) -> Decision:
-	"""Team, priority and ticket type for one request. ``category`` is one of :data:`CATEGORIES` or
-	:data:`ESCALATION`; ``text`` is the caller's own words (summary + issue)."""
+	"""Team, priority and ticket type for one ``ticket.create_ticket`` request. ``category`` is one of
+	:data:`CATEGORIES`; ``text`` is the caller's own words (summary + issue). The team is always
+	:data:`FRONT_DESK`."""
 	if category not in CATEGORY_DEFAULTS:
 		raise ValueError(f"unknown category: {category!r}")
 	normalized = normalize(text)
-	team, priority, ticket_type = CATEGORY_DEFAULTS[category]
+	priority, ticket_type = CATEGORY_DEFAULTS[category]
 	rules = [f"category:{category}"]
 	critical = False
 	if _CRITICAL.search(normalized):
-		team, priority, ticket_type, critical = CLINICAL, "Urgent", CRITICAL_TICKET_TYPE, True
+		priority, ticket_type, critical = "Urgent", CRITICAL_TICKET_TYPE, True
 		rules.append("critical_terms")
 	elif category == "sensitive" or _SENSITIVE.search(normalized):
-		team, ticket_type = PRIVACY, "Privacy"
+		ticket_type = PRIVACY_TICKET_TYPE
 		priority = max_priority(priority, "High")
 		rules.append("sensitive_terms")
 	if _REPEAT.search(normalized):
 		priority = max_priority(priority, "High")
 		rules.append("repeat_terms")
 	return Decision(
-		team=team, priority=priority, ticket_type=ticket_type, critical=critical, rules=tuple(rules)
+		team=FRONT_DESK,
+		priority=priority,
+		ticket_type=ticket_type,
+		critical=critical,
+		rules=tuple(rules),
 	)
+
+
+def route_escalation(category: str, text: str) -> Decision:
+	""":func:`route` for ``ticket.escalate``: the same stored type for the optional ``category``, and a
+	priority of at least High (Urgent for a critical decision)."""
+	decision = route(category, text)
+	return replace(decision, priority=max_priority("High", decision.priority))

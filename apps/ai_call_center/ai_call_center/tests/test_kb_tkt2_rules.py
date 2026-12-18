@@ -17,8 +17,8 @@ CASES = Path(__file__).resolve().parent / "data" / "kb_tkt2_routing_cases.json"
 # Pinned deterministic baseline (scored split): exact = team, priority and critical all equal the label.
 BASELINE = {
 	"scored": 80,
-	"exact": 77,
-	"team": 77,
+	"exact": 79,
+	"team": 80,
 	"priority": 79,
 	"critical": 10,
 	"critical_false_negatives": 0,
@@ -37,7 +37,7 @@ class TestRoutingBaseline(FrappeTestCase):
 			expected = case["expected"]
 			got = (decision.team, decision.priority, decision.critical)
 			want = (expected["team"], expected["priority"], expected["critical"])
-			self.assertIn(decision.team, ticket_rules.TEAMS)
+			self.assertEqual(decision.team, ticket_rules.FRONT_DESK, case["id"])
 			self.assertIn(decision.priority, ticket_rules.PRIORITIES)
 			if case["split"] == "tuning":
 				self.assertEqual(got, want, case["id"])

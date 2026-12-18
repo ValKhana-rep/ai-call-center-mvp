@@ -13,7 +13,15 @@ from unittest.mock import patch
 
 import frappe
 
-from ai_call_center import boundary, journal, nod_access, profile, sessions, ticket_guard
+from ai_call_center import (
+	boundary,
+	journal,
+	nod_access,
+	profile,
+	sessions,
+	ticket_guard,
+	ticket_rules,
+)
 from ai_call_center.api import ticket  # registers the ticket tools
 from ai_call_center.boundary import AI_RECEPTIONIST, PolicyRefused
 from ai_call_center.tests.kb_tkt2_support import TicketResidue, email_queue_count
@@ -238,7 +246,7 @@ class TestCreateTicket(TicketToolTestCase):
 		first = self.committed(self.tool("create_ticket", body, key=key))
 		data = first["data"]
 		self.assertEqual(set(data), {"ticket_id", "status", "priority", "team", "version"})
-		self.assertEqual((data["team"], data["priority"]), ("Billing", "High"))  # repeat complaint (E2E-10)
+		self.assertEqual((data["team"], data["priority"]), ("Front Desk", "High"))  # repeat complaint (E2E-10)
 
 		ops = operations_for(self.ai.user)
 		self.assertEqual(len(ops), 1, ops)
@@ -261,7 +269,9 @@ class TestCreateTicket(TicketToolTestCase):
 		)
 		self.assertEqual(row.subject, summary)
 		self.assertIn("charged twice", row.description)
-		self.assertEqual((row.ticket_type, row.agent_group, row.priority), ("Complaint", "Billing", "High"))
+		self.assertEqual(
+			(row.ticket_type, row.agent_group, row.priority), ("Complaint", "Front Desk", "High")
+		)
 		self.assertFalse(row.contact)  # OC-23: anonymous -> no customer link
 		self.assertFalse(row.customer)
 		self.assertFalse(row.raised_by)
@@ -315,7 +325,7 @@ class TestCreateTicket(TicketToolTestCase):
 			"issue": "Opening hours? My father has chest pain.",
 		}
 		data = self.committed(self.tool("create_ticket", body))["data"]
-		self.assertEqual((data["team"], data["priority"]), ("Clinical Escalations", "Urgent"))
+		self.assertEqual((data["team"], data["priority"]), ("Front Desk", "Urgent"))
 		# S3-2: the stored category for a critical decision is the native Safety ticket type.
 		self.assertEqual(self.tickets.ticket_row(data["ticket_id"]).ticket_type, "Safety")
 
@@ -521,6 +531,45 @@ class TestEscalate(TicketToolTestCase):
 			self.assertError(self.tool("escalate", body, corr=corr), 403, "policy_refused")
 			self.assertOneDenialRow(corr["X-Correlation-ID"], reason="ticket_not_open", outcome="denied")
 			self.assertEqual(self.tickets.ticket_row(existing), before, status)
+
+	def test_escalation_category_sets_the_stored_type_and_the_safety_flag(self) -> None:
+		"""expected-records.md section 1: a new escalation stores the type of its optional category (the
+		audit records ``category:<cat>``); an existing ticket's type changes only to Safety, and only with
+		critical terms (the Safety + Urgent pair), never for a non-critical escalation."""
+		contact, email = self.linked_caller()
+		corr = self.residue.correlation("escalate-category")
+		body = {"request_type": "callback", "summary": unique("t"), "category": "billing_complaint"}
+		message = self.committed(self.tool("escalate", body, corr=corr))
+		created = message["data"]["ticket_id"]
+		row = self.tickets.ticket_row(created)
+		self.assertEqual(
+			(row.ticket_type, row.agent_group, row.priority), ("Complaint", "Front Desk", "High")
+		)
+		audit = self.assertOneDenialRow(
+			corr["X-Correlation-ID"],
+			action=ESCALATE,
+			outcome="success",
+			result_code="committed",
+			target_doctype="HD Ticket",
+			target_name=created,
+			operation=message["operation_id"],
+		)
+		self.assertIn('"category:billing_complaint"', audit.allowed_diff)
+
+		existing = self.tickets.ticket(contact=contact, raised_by=email)
+		before = self.tickets.ticket_row(existing).ticket_type
+		plain = {"request_type": "callback", "summary": unique("t"), "existing_ticket_id": existing}
+		self.committed(self.tool("escalate", {**plain, "category": "booking"}))
+		self.assertEqual(self.tickets.ticket_row(existing).ticket_type, before)  # not critical: unchanged
+
+		urgent = {
+			"request_type": "warm_transfer",
+			"summary": "My son is missing at the pool.",
+			"existing_ticket_id": existing,
+		}
+		self.committed(self.tool("escalate", urgent))
+		row = self.tickets.ticket_row(existing)
+		self.assertEqual((row.ticket_type, row.priority), ("Safety", "Urgent"))
 
 	def test_escalation_records_the_request_type_as_the_handoff_type(self) -> None:
 		"""``request_type`` lands in ``HD Ticket.ai_handoff_type`` on both a new and an existing ticket."""
@@ -862,6 +911,26 @@ class TestAssignTicket(TicketToolTestCase):
 		self.assertEqual(seen.status, 200, seen.body)
 		self.assertIn(assign["reason"], str(seen.body["data"]["content"]))
 
+	def test_native_teams_no_decision_routes_to_are_not_routable(self) -> None:
+		"""expected-records.md section 1 (C1): Billing, Clinical Escalations and Privacy Review are never a
+		routing target, so assign_ticket refuses each one with team_not_routable, and nothing is assigned."""
+		data, agent, _team = self.routed_ticket()
+		body = {
+			"ticket_id": data["ticket_id"],
+			"assignee": agent,
+			"team": "Front Desk",
+			"reason": "Policy routing",
+			"expected_version": data["version"],
+		}
+		for native in ticket_rules.NON_ROUTABLE_TEAMS:
+			corr = self.residue.correlation("assign-native")
+			response = self.tool("assign_ticket", {**body, "team": native}, corr=corr)
+			self.assertError(response, 403, "policy_refused")
+			self.assertOneDenialRow(
+				corr["X-Correlation-ID"], result_code="policy_refused", reason="team_not_routable"
+			)
+		self.assertEqual(self.tickets.open_todos(data["ticket_id"]), [])
+
 	def test_refusals_leave_the_ticket_unassigned(self) -> None:
 		data, agent, team = self.routed_ticket()
 		outsider = self.tickets.agent("outsider")
@@ -875,7 +944,8 @@ class TestAssignTicket(TicketToolTestCase):
 		}
 		cases = (
 			({"expected_version": "2000-01-01 00:00:00"}, 409, "version_conflict", "version_mismatch"),
-			({"team": "Billing"}, 403, "policy_refused", "team_not_routed"),
+			({"team": "Sales"}, 403, "policy_refused", "team_not_routed"),  # not a team of this app
+			({"team": "Billing"}, 403, "policy_refused", "team_not_routable"),
 			({"assignee": outsider.user}, 403, "policy_refused", "assignee_not_eligible"),
 			({"approval_id": "x"}, 403, "policy_refused", "approval_path_not_available"),
 			({"ticket_id": native}, 404, "not_found", "not_found"),  # not created by this principal
