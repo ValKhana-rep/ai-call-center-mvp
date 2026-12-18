@@ -34,6 +34,16 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
   - **Lifecycle event store decision (Council round 2, item 12):** `AI Action Log` rows with `action = call.lifecycle`, written by one runtime method; no change to `events.py`, no `AI Event Delivery` or `AI Operation Event` rows; proof obligations listed in `events.md`.
 - **Docs aligned with owner approvals of 2026-12-18:** docs/02 and docs/03 sources of truth (CRM Call Log is now written per AI receptionist call), docs/14 (dated amendment note; the approved body stays unchanged per that document's header), docs/12 §1.10 (audited `ai_handoff_status` reset after a return to the AI, no new lifecycle status; one TP and one CRM call log per logical call) and §2.3 (CRM Call Log, connect/end lifecycle, CALL-01 transcript reversal).
 - Documentation only: no code, test or CI change. Items still to prove are marked UNVERIFIED with the task that owns the proof.
+## Unreleased: test(voice): AH-01..AH-08 scenario format, caller clips and admission (S2-8, partial)
+
+- **Scenarios.** `agent/tests/voice/harness/scenarios/ah01.yaml`..`ah08.yaml` (`ui: wren`, `campaign: acc-ah-protocol`). `lib/ah-scenario.mjs` validates the `ui: wren` format (legacy actions refused) and checks each scenario's staff steps, verify, barge-in, end reason and warm-transfer waits against `expected-records.json` (`checkAhBinding`). `loadScenario` routes `ui: wren` to it; the legacy path is unchanged.
+- **Caller clips.** `AH_LINES` and `ALL_AH_CLIPS` in `wavs/gen_wavs.mjs`. One clip carries a 500 ms mid-clause pause (`composeWithPause`), rendered at preflight. Nothing is rendered or committed here; `--placeholders --out <abs dir>` writes synthetic tone WAVs for tests only.
+- **Panels.** `lib/panels.mjs`: Wren, Desk and provisional testid tables, `readPanelState`, `agentStateOf`, `matchHistory`, `voiceActiveInWindow`, `wrongCode`, `createPanelMonitor`.
+- **Admission and call key.** `lib/admission.mjs` mints the HS256 admission per the claims schema and reads the key from an absolute file. `lib/call-token-route.mjs` injects the admission into one call-token request and keeps only the validated call key.
+- **Round manifest.** `lib/round-manifest.mjs` and `round-manifest.mjs` write `{run, site, call_keys}` atomically at round end.
+- **Tests.** `test/ah.test.mjs` (T-A1..A11, A13, A14). T-A12 (Desk testids in `desk_call_panel.js`) fails until S2-2 is merged; it is not skipped.
+- **Limitations.** Not in this change: the Wren/Desk browser driver in `run-call.mjs`, `lib/staff.mjs`, `lib/ah-steps.mjs`, the fake room, the `--fake-room` run, the `stateRecorder` init script, Python record checks (`ah-snapshot`, `ah-check`) and their tests. See the commit message.
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.

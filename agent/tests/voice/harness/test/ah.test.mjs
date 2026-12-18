@@ -1,0 +1,283 @@
+// AH protocol (S2-8) hermetic tests. No browser, no network, no live key. Placeholder WAVs only.
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHmac, randomBytes } from "node:crypto";
+import { loadScenario } from "../lib/scenario.mjs";
+import { checkAhBinding, hasMidClausePauseClip } from "../lib/ah-scenario.mjs";
+import { CALL_TOKEN_PATH, CALL_KEY_RE, injectAdmission, parseTokenReply } from "../lib/call-token-route.mjs";
+import { mintAdmission, readAdmissionKey, RUN_RE } from "../lib/admission.mjs";
+import { WREN, DESK, WREN_PROVISIONAL, WREN_LISTENING_COPY, agentStateOf, matchHistory, voiceActiveInWindow, wrongCode } from "../lib/panels.mjs";
+import { buildRoundManifest, writeManifestAtomic } from "../lib/round-manifest.mjs";
+import {
+  ALL_AH_CLIPS, AH_LINES, ANCHORS, assertAnchorText, assertClipShape, composeWithPause, makePlaceholderWav, pcmOf,
+  renderAnchors, writePlaceholders,
+} from "../../wavs/gen_wavs.mjs";
+
+const SCENARIOS_DIR = fileURLToPath(new URL("../scenarios/", import.meta.url));
+const WAV_DIR = fileURLToPath(new URL("../../wavs/", import.meta.url));
+const ROOT = new URL("../../../../../", import.meta.url);
+const EXPECTED = fileURLToPath(new URL("docs/receptionist/contracts/expected-records.json", ROOT));
+const CONTRACT_MD = fileURLToPath(new URL("docs/receptionist/contracts/dom-contract.md", ROOT));
+const DESK_JS = fileURLToPath(new URL("apps/ai_call_center/ai_call_center/public/js/desk_call_panel.js", ROOT));
+const expected = JSON.parse(readFileSync(EXPECTED, "utf8"));
+
+const tmp = () => mkdtempSync(join(tmpdir(), "acc-ah-test-"));
+const sharedWavs = tmp();
+writePlaceholders(sharedWavs);
+const ID_CHARS = "0123456789abcdefghjkmnpqrstvwxyz";
+const ulid = () => Array.from(randomBytes(26), (b) => ID_CHARS[b % 32]).join("");
+const KEY_SAMPLE = "acc-call-01jf3x8q2v7m4k9n6p5r3t2w1y";
+
+describe("scenario format (ui: wren)", () => {
+  test("T-A1 loadScenario accepts every ah0N.yaml with the right id", () => {
+    for (let n = 1; n <= 8; n++) {
+      const doc = loadScenario(join(SCENARIOS_DIR, `ah0${n}.yaml`), sharedWavs);
+      assert.equal(doc.ui, "wren");
+      assert.equal(doc.campaign, "acc-ah-protocol");
+      assert.equal(doc.id, `AH-0${n}`);
+    }
+  });
+
+  test("T-A2 ui: wren refusals name the offending step or field", () => {
+    const base = { id: "AH-01", campaign: "acc-ah-protocol", ui: "wren", max_seconds: 360, objective: "o", persona: "p", chat: [], steps: [{ do: "hangup" }] };
+    const cases = [
+      [{ steps: [{ do: "click", selector: "#confirm" }] }, /click/],
+      [{ steps: [{ do: "wait_agent", state: "listening" }] }, /wait_agent/],
+      [{ steps: [{ do: "teleport" }] }, /unknown action teleport/],
+      [{ objective: undefined }, /objective/],
+      [{ chat: ["my code is 123"] }, /chat 1/],
+      [{ room_prefix: "acc-x" }, /room_prefix/],
+      [{ campaign: undefined }, /campaign/],
+      [{ steps: [{ do: "expect_state", target: "guest" }] }, /needs one of state/],
+      [{ steps: [{ do: "speak_over", wav: "ah_anchor_ah08_interrupt.wav", onset_delay_ms: 2000 }] }, /onset_delay_ms/],
+      [{ steps: [{ do: "staff_join", max_claim_s: 30 }] }, /max_claim_s/],
+    ];
+    for (const [patch, re] of cases) {
+      const doc = { ...base, ...patch };
+      for (const k of Object.keys(doc)) if (doc[k] === undefined) delete doc[k];
+      const file = join(tmp(), "bad.yaml");
+      writeFileSync(file, JSON.stringify(doc));
+      // YAML is a superset of JSON, so the loader reads this file directly.
+      assert.throws(() => loadScenario(file, sharedWavs), re, JSON.stringify(patch));
+    }
+  });
+
+  test("T-A3 legacy scenarios still load with the real WAV folder", () => {
+    const wavDir = WAV_DIR;
+    for (let n = 1; n <= 8; n++) {
+      const file = join(SCENARIOS_DIR, `call${n}.yaml`);
+      assert.equal(loadScenario(file, wavDir).ui, undefined, `call${n} stays on the legacy path`);
+    }
+  });
+
+  test("T-A4 every scenario is bound to expected-records.json (section 2.3)", () => {
+    const docs = [];
+    for (let n = 1; n <= 8; n++) {
+      const file = join(SCENARIOS_DIR, `ah0${n}.yaml`);
+      const doc = loadScenario(file, sharedWavs);
+      docs.push(doc);
+      assert.deepEqual(checkAhBinding(doc, expected), [], doc.id);
+    }
+    assert.ok(hasMidClausePauseClip(docs, (wav) => ALL_AH_CLIPS.find((c) => c.file === wav)?.pause_ms), "a 400..600 ms mid-clause pause is spoken");
+  });
+
+  test("T-A5 clip table: scenario wavs are listed; every line passes the digit rule; one parts clip with 500 ms", () => {
+    const listed = new Set(ALL_AH_CLIPS.map((c) => c.file));
+    for (let n = 1; n <= 8; n++) {
+      const doc = loadScenario(join(SCENARIOS_DIR, `ah0${n}.yaml`), sharedWavs);
+      for (const s of doc.steps) if (s.wav) assert.ok(listed.has(s.wav), s.wav);
+    }
+    for (const l of AH_LINES) assert.doesNotThrow(() => assertAnchorText(l.text), l.id);
+    const parts = ALL_AH_CLIPS.filter((c) => c.parts);
+    assert.equal(parts.length, 1);
+    assert.equal(parts[0].pause_ms, 500);
+    for (const c of ALL_AH_CLIPS) assert.doesNotThrow(() => assertClipShape(c), c.id);
+  });
+
+  test("T-A6 placeholder and composed clips: 500 ms gap, a + gap + b duration", () => {
+    const a = makePlaceholderWav({ seconds: 0.6 });
+    const b = makePlaceholderWav({ seconds: 0.6 });
+    const composed = composeWithPause(a, b, 500);
+    const sec = (buf) => pcmOf(buf).length / 2 / 16000;
+    assert.ok(Math.abs(sec(composed) - (0.6 + 0.5 + 0.6)) <= 1 / 16000 + 1e-9);
+    const pad = makePlaceholderWav({ seconds: 1.2, pauseMs: 500, pauseAtS: 0.6 });
+    const samples = pcmOf(pad);
+    let run = 0; let best = 0; let start = -1; let bestStart = -1;
+    for (let i = 0; i < samples.length / 2; i++) {
+      if (samples.readInt16LE(i * 2) === 0) { if (run === 0) start = i; run++; if (run > best) { best = run; bestStart = start; } } else run = 0;
+    }
+    assert.ok(Math.abs(best - 8000) <= 1, `gap of ${best} samples`);
+    assert.ok(Math.abs(bestStart / 16000 - 0.6) <= 1 / 16000 + 1e-9);
+    assert.throws(() => composeWithPause(Buffer.alloc(44), b, 500), /canonical|16 kHz|bad data size|44-byte/);
+    const wav8k = Buffer.from(b);
+    wav8k.writeUInt32LE(8000, 24);
+    assert.throws(() => composeWithPause(wav8k, b, 500), /16 kHz/);
+  });
+
+  test("T-A7 renderAnchors renders the parts clip in two requests with pause fields (mock fetch)", async () => {
+    const dir = tmp();
+    const manifestPath = join(dir, "manifest.json");
+    writeFileSync(manifestPath, JSON.stringify({ generator: "test", synthetic: true, wavs: [] }));
+    const clip = ALL_AH_CLIPS.filter((c) => c.parts);
+    const seconds = 0.5;
+    const calls = [];
+    const wav = makePlaceholderWav({ seconds });
+    const fetchFn = async (url, init) => {
+      calls.push({ url, init });
+      return { ok: true, status: 200, arrayBuffer: async () => wav.buffer.slice(wav.byteOffset, wav.byteOffset + wav.byteLength) };
+    };
+    await renderAnchors({ apiKey: "test-placeholder-key", wavDir: dir, manifestPath, anchors: clip, fetchFn, voice: undefined, ffmpegAvailable: false, now: () => new Date("2026-12-18T12:00:00Z") });
+    assert.equal(calls.length, 2, "two parts, two requests");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const entry = manifest.wavs.find((w) => w.file === clip[0].file);
+    assert.equal(entry.pause_ms, 500);
+    assert.equal(typeof entry.pause_at_s, "number");
+    assert.ok(existsSync(join(dir, clip[0].file)));
+  });
+
+  test("T-A13 round manifest: order, duplicate refusal, skip counts and atomic write", () => {
+    const run = "acc-ah-protocol-r1-20261218";
+    const root = tmp();
+    const keys = [ulid(), ulid(), ulid()];
+    const verdicts = [
+      { key: keys[1], started: "2026-12-18T10:02:00Z", run },
+      { key: keys[0], started: "2026-12-18T10:01:00Z", run },
+      { key: keys[2], started: "2026-12-18T10:03:00Z", run },
+    ];
+    verdicts.forEach((v, i) => {
+      const d = join(root, `call-${i}`);
+      mkdirSync(d, { recursive: true });
+      writeFileSync(join(d, "verdict.json"), JSON.stringify({ ah_run: v.run, call_key: `acc-call-${v.key}`, started_at: v.started }));
+    });
+    const other = join(root, "other");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, "verdict.json"), JSON.stringify({ ah_run: "acc-ah-protocol-r2-20261218", call_key: `acc-call-${ulid()}`, started_at: "2026-12-18T09:00:00Z" }));
+    const bad = join(root, "bad");
+    mkdirSync(bad, { recursive: true });
+    writeFileSync(join(bad, "verdict.json"), "{not json");
+    const nokey = join(root, "nokey");
+    mkdirSync(nokey, { recursive: true });
+    writeFileSync(join(nokey, "verdict.json"), JSON.stringify({ ah_run: run, started_at: "2026-12-18T10:04:00Z" }));
+    const { manifest, skipped } = buildRoundManifest({ run, site: "preview.example.test", runRoot: root });
+    assert.deepEqual(manifest.call_keys, keys.map((k) => `acc-call-${k}`));
+    assert.equal(skipped, 3, "other run, unreadable and keyless verdicts are skipped");
+    assert.throws(() => buildRoundManifest({ run, site: "bad site!", runRoot: root }), /site/);
+    const dupRoot = tmp();
+    for (const name of ["a", "b"]) {
+      mkdirSync(join(dupRoot, name));
+      writeFileSync(join(dupRoot, name, "verdict.json"), JSON.stringify({ ah_run: run, call_key: `acc-call-${keys[0]}`, started_at: "2026-12-18T10:00:00Z" }));
+    }
+    assert.throws(() => buildRoundManifest({ run, site: "s.example", runRoot: dupRoot }), /duplicate call_key/);
+    const out = join(tmp(), "manifest.json");
+    writeManifestAtomic(out, manifest);
+    assert.deepEqual(JSON.parse(readFileSync(out, "utf8")), manifest);
+    assert.equal(readdirSync(join(out, "..")).filter((f) => f.endsWith(".tmp")).length, 0);
+    assert.match(readFileSync(out, "utf8"), /\n  "run"/, "two-space indent");
+  });
+});
+
+describe("admission and call token", () => {
+  test("T-A8 mintAdmission: header, claims, HMAC and refusals", () => {
+    const key = randomBytes(32);
+    const fixed = () => 1798761600000;
+    const jti = "abcdefghijklmnopqrstuv";
+    const tok = mintAdmission({ key, run: "acc-ah-protocol-r1-20261218", round: 1, scenario: "AH-02", kind: "protocol", maxCallS: 360, now: fixed, jti });
+    const [h, b, s] = tok.split(".");
+    assert.deepEqual(JSON.parse(Buffer.from(h, "base64url").toString()), { alg: "HS256", typ: "JWT" });
+    const claims = JSON.parse(Buffer.from(b, "base64url").toString());
+    assert.equal(claims.iss, "acc-harness");
+    assert.equal(claims.aud, "acc-call-admission");
+    assert.equal(claims.exp - claims.iat, 120);
+    assert.equal(claims.max_call_s, 360);
+    assert.equal(claims.scenario, "AH-02");
+    assert.ok(RUN_RE.test(claims.run));
+    assert.equal(s, createHmac("sha256", key).update(`${h}.${b}`).digest("base64url"));
+    assert.match(claims.jti, /^[A-Za-z0-9_-]{22,64}$/);
+    const base = { key, run: "acc-ah-protocol-r1-20261218", round: 1, scenario: "AH-02", kind: "protocol", maxCallS: 360, now: fixed, jti };
+    assert.throws(() => mintAdmission({ ...base, run: "acc-ah-protocol-r5-20261218", round: 5 }), /run id/);
+    assert.throws(() => mintAdmission({ ...base, round: 2 }), /round/);
+    assert.throws(() => mintAdmission({ ...base, scenario: "AH-09" }), /scenario/);
+    assert.throws(() => mintAdmission({ ...base, kind: "x" }), /kind/);
+    assert.throws(() => mintAdmission({ ...base, maxCallS: 30 }), /max_call_s/);
+    assert.throws(() => mintAdmission({ ...base, maxCallS: 700 }), /max_call_s/);
+    assert.throws(() => mintAdmission({ ...base, key: randomBytes(16) }), /32 bytes/);
+  });
+
+  test("T-A8b readAdmissionKey refuses a relative path and a short file", () => {
+    assert.throws(() => readAdmissionKey({ ACC_ADMISSION_KEY_FILE: "key.txt" }), /absolute/);
+    const short = join(tmp(), "short.key");
+    writeFileSync(short, "abc\n");
+    assert.throws(() => readAdmissionKey({ ACC_ADMISSION_KEY_FILE: short }), /32 bytes/);
+    const ok = join(tmp(), "ok.key");
+    writeFileSync(ok, "x".repeat(40) + "\n");
+    assert.equal(readAdmissionKey({ ACC_ADMISSION_KEY_FILE: ok }).length, 40);
+  });
+
+  test("T-A9 injectAdmission and parseTokenReply", () => {
+    const out = JSON.parse(injectAdmission(JSON.stringify({ v: 1, page: "/stay" }), "tok"));
+    assert.deepEqual(out, { v: 1, page: "/stay", admission: "tok" });
+    assert.throws(() => injectAdmission(JSON.stringify({ v: 1, admission: "x" }), "tok"), /already carries/);
+    assert.throws(() => injectAdmission(JSON.stringify({ v: 2 }), "tok"), /version 1/);
+    const room = KEY_SAMPLE;
+    const good = { room_name: room, call_key: room, participant_identity: `guest-${"01jf3x8q2v7m4k9n6p5r3t2w1y".slice(0, 26)}`, contract: "acc-receptionist/1", server_url: "wss://livekit.example.test", participant_token: "tok", max_call_s: 360 };
+    assert.deepEqual(parseTokenReply(201, JSON.stringify(good), "livekit.example.test"), { ok: true, callKey: room });
+    const reject = (patch) => parseTokenReply(201, JSON.stringify({ ...good, ...patch }), "livekit.example.test");
+    assert.deepEqual(reject({ call_key: "acc-call-" + "0".repeat(26) }), { ok: false, error: "reply_invalid" });
+    assert.deepEqual(reject({ room_name: "acc-call-" + "a".repeat(26) }), { ok: false, error: "reply_invalid" });
+    assert.deepEqual(reject({ room_name: "acc-call-" + "u".repeat(26), call_key: "acc-call-" + "u".repeat(26) }), { ok: false, error: "reply_invalid" });
+    assert.deepEqual(reject({ server_url: "wss://other.example.test" }), { ok: false, error: "reply_invalid" });
+    assert.deepEqual(reject({ server_url: "ws://livekit.example.test" }), { ok: false, error: "reply_invalid" });
+    assert.deepEqual(parseTokenReply(403, JSON.stringify({ error: "admission_used" }), "h"), { ok: false, error: "admission_used" });
+    assert.deepEqual(parseTokenReply(500, "<html>boom</html>", "h"), { ok: false, error: "unreadable" });
+    assert.equal(CALL_TOKEN_PATH, "/azure-haven/api/call-token");
+    const result = JSON.stringify(parseTokenReply(201, JSON.stringify(good), "livekit.example.test"));
+    assert.doesNotMatch(result, /participant_token|server_url|fake-not-a-token/);
+  });
+});
+
+describe("pure panel helpers", () => {
+  test("T-A10 matchHistory, voiceActiveInWindow, agentStateOf and wrongCode", () => {
+    const h = [
+      { state: "initial_hold", hold: "none", floor: "ai", notice: "" },
+      { state: "transferred", hold: "none", floor: "staff", notice: "" },
+      { state: "transferred", hold: "staff", floor: "staff", notice: "" },
+    ];
+    assert.equal(matchHistory(h, 0, { state: "initial_hold" }), 0);
+    assert.equal(matchHistory(h, 1, { state: "initial_hold" }), -1);
+    assert.equal(matchHistory(h, 1, { state: "transferred" }), 1);
+    assert.equal(matchHistory(h, 1, { hold: "staff" }), 2);
+    assert.equal(matchHistory(h, 2, { state: "transferred" }), 2, "same entry may satisfy the next expectation");
+    const v = [{ testid: "wren-call-voice", active: true, t: 100 }, { testid: "wren-call-voice", active: false, t: 900 }];
+    assert.equal(voiceActiveInWindow(v, 150, 200), true);
+    assert.equal(voiceActiveInWindow(v, 950, 1000), false);
+    assert.equal(voiceActiveInWindow(v, 500, 600), true, "last entry before the window is active");
+    assert.equal(agentStateOf({ voiceActive: true, label: "" }), "speaking");
+    assert.equal(agentStateOf({ voiceActive: false, label: WREN_LISTENING_COPY[0] }), "listening");
+    assert.equal(agentStateOf({ voiceActive: false, label: "other" }), null);
+    assert.equal(wrongCode("123459"), "123450");
+    assert.equal(wrongCode("000001"), "000002");
+  });
+
+  test("T-A11 every WREN and DESK testid is in dom-contract.md; provisional ids are not", () => {
+    const md = readFileSync(CONTRACT_MD, "utf8");
+    for (const id of [...Object.values(WREN), ...Object.values(DESK)]) {
+      assert.ok(md.includes(id), `missing from dom-contract.md: ${id}`);
+    }
+    for (const id of Object.values(WREN_PROVISIONAL)) assert.ok(!md.includes(id), `provisional id must not be in the contract: ${id}`);
+  });
+
+  test("T-A12 every DESK testid appears in the Desk panel script (needs S2-2)", () => {
+    const js = readFileSync(DESK_JS, "utf8");
+    for (const id of Object.values(DESK)) assert.ok(js.includes(id), `desk_call_panel.js lacks ${id}`);
+  });
+
+  test("T-A14 CALL_KEY_RE accepts the contract example and rejects a bad alphabet", () => {
+    assert.ok(CALL_KEY_RE.test(KEY_SAMPLE));
+    assert.ok(!CALL_KEY_RE.test("acc-call-" + "u".repeat(26)));
+  });
+});
+
