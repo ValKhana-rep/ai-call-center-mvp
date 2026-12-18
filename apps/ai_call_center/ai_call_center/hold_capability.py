@@ -30,6 +30,7 @@ from ai_call_center.hold_capability_contract import (
     MIN_KEY_BYTES,
     SETTINGS_DOCTYPE,
     TYP,
+    normalise_key,
 )
 
 
@@ -68,12 +69,14 @@ def d04_settings() -> dict[str, int]:
 
 
 def signing_key() -> bytes:
-    """The HS256 key from the file named in site config. Missing or shorter than 32 bytes fails closed.
+    """The HS256 key from the file named in site config, normalised exactly as the worker normalises it
+    (``normalise_key``: surrounding ASCII whitespace stripped). Missing or shorter than 32 bytes after that
+    fails closed.
 
     Neither the path nor the key is ever put in an exception or a log."""
     path = frappe.conf.get(KEY_FILE_CONF)
     try:
-        key = Path(path).read_bytes().strip() if path else b""
+        key = normalise_key(Path(path).read_bytes()) if path else b""
     except (OSError, TypeError, ValueError):
         key = b""
     if len(key) < MIN_KEY_BYTES:
@@ -86,6 +89,7 @@ def build_claims(
     user: str,
     ticket: str,
     session: str,
+    call_key: str,
     room: str,
     identity: str,
     claim_gen: str,
@@ -94,7 +98,8 @@ def build_claims(
     now: int,
     ttl: int,
 ) -> dict[str, Any]:
-    """The claim set of one capability (exactly ``CLAIM_KEYS``). ``call_key`` is the AI Session name."""
+    """The claim set of one capability (exactly ``CLAIM_KEYS``). ``session`` is the AI Session name;
+    ``call_key`` and ``room`` are both the call's LiveKit room name (the caller checks the pattern)."""
     return {
         "iss": ISSUER,
         "aud": AUDIENCE,
@@ -106,7 +111,7 @@ def build_claims(
         "sub": user,
         "ticket": ticket,
         "session": session,
-        "call_key": session,
+        "call_key": call_key,
         "room": room,
         "identity": identity,
         "claim_gen": claim_gen,

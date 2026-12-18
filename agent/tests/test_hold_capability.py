@@ -1,12 +1,14 @@
 """W8c hold capability verifier (S1-6): pure checks under a fake clock, no Frappe and no LiveKit.
 
-Each test mints its own token with PyJWT (the Frappe issuer's shape) and verifies it against a live binding
-built here. The key is a ``Secret``, so its value never shows in a repr or an assertion message.
+Each test mints its own token with PyJWT (the Frappe issuer's shape) and verifies it against a
+live binding built here. The key is a ``Secret``, so its value never shows in a repr or an
+assertion message.
 """
 
 from __future__ import annotations
 
 import base64
+import importlib
 import json
 from typing import Any
 
@@ -14,13 +16,17 @@ import jwt
 import pytest
 
 from receptionist.hold_capability import (
+    ACTIONS,
     AUDIENCE,
     CLAIM_KEYS,
     ISSUER,
     KID,
     CapabilityRefused as Refused,
+    JtiStore,
     LiveBinding,
     MemoryJtiStore,
+    is_room_name,
+    normalise_key,
     verify,
 )
 from receptionist.secrets import Secret
@@ -30,10 +36,12 @@ KEY_TEXT = "k" * 32
 KEY = Secret(KEY_TEXT)
 TOKEN_JTI = "j" * 22
 MISSING = object()
+ROOM = "acc-call-0123456789abcdefghjkmnpqrs"  # the call's LiveKit room name (contract pattern)
+OTHER_ROOM = "acc-call-" + "tvwxyz" + "0" * 20
 
 LIVE = LiveBinding(
     session_id="SESS-1",
-    room="room-1",
+    room=ROOM,
     ticket="TKT-1",
     staff_user="staff-user-1",
     staff_identity="staff-user-1",
@@ -55,8 +63,8 @@ def payload(**overrides: Any) -> dict[str, Any]:
         "sub": "staff-user-1",
         "ticket": "TKT-1",
         "session": "SESS-1",
-        "call_key": "SESS-1",
-        "room": "room-1",
+        "call_key": ROOM,
+        "room": ROOM,
         "identity": "staff-user-1",
         "claim_gen": "GRANT-1",
         "action": "hold",
@@ -81,10 +89,11 @@ def check(
     live: LiveBinding = LIVE,
     store: MemoryJtiStore | None = None,
     revoked: frozenset[str] = frozenset(),
+    key: Secret = KEY,
 ) -> Any:
     return verify(
         token,
-        key=KEY,
+        key=key,
         now=now,
         live=live,
         jti_store=store if store is not None else MemoryJtiStore(clock=lambda: now),
@@ -102,6 +111,19 @@ def b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+def with_allowed(allowed: frozenset[str]) -> LiveBinding:
+    return LiveBinding(
+        session_id=LIVE.session_id,
+        room=LIVE.room,
+        ticket=LIVE.ticket,
+        staff_user=LIVE.staff_user,
+        staff_identity=LIVE.staff_identity,
+        generation=LIVE.generation,
+        epoch=LIVE.epoch,
+        allowed_actions=allowed,
+    )
+
+
 def test_valid_token_verifies_once() -> None:
     store = MemoryJtiStore(clock=lambda: NOW)
     claims = check(mint(payload()), store=store)
@@ -112,6 +134,7 @@ def test_valid_token_verifies_once() -> None:
         "staff-user-1",
     )
     assert (claims.issued_at, claims.expires_at) == (int(NOW), int(NOW) + 60)
+    assert claims.room == ROOM
 
 
 def test_replay() -> None:
@@ -147,8 +170,8 @@ def test_each_missing_claim(claim: str) -> None:
     ("claim", "value"),
     [
         ("session", "SESS-2"),
-        ("call_key", "SESS-2"),
-        ("room", "room-2"),
+        ("call_key", OTHER_ROOM),
+        ("room", OTHER_ROOM),
         ("ticket", "TKT-2"),
         ("sub", "staff-user-2"),
         ("identity", "staff-user-2"),
@@ -156,8 +179,33 @@ def test_each_missing_claim(claim: str) -> None:
     ],
 )
 def test_bindings(claim: str, value: str) -> None:
-    """I13: a different session, room, ticket, user, identity or grant is refused."""
+    """I13: a different session, room, call key, ticket, user, identity or grant is refused."""
     assert refused_reason(mint(payload(**{claim: value}))) == "binding_mismatch"
+
+
+def test_room_and_call_key_must_be_the_room_name_pattern() -> None:
+    """The room claim is the LiveKit room name in the contract form. A session name, an external
+    reference or a room with a trailing newline is malformed, even when it equals the live
+    binding's value."""
+    named_like_session = LiveBinding(
+        session_id=LIVE.session_id,
+        room="SESS-1",
+        ticket=LIVE.ticket,
+        staff_user=LIVE.staff_user,
+        staff_identity=LIVE.staff_identity,
+        generation=LIVE.generation,
+        epoch=LIVE.epoch,
+        allowed_actions=LIVE.allowed_actions,
+    )
+    token = mint(payload(room="SESS-1", call_key="SESS-1"))
+    assert refused_reason(token, live=named_like_session) == "malformed"
+    assert refused_reason(mint(payload(room="room-1", call_key="room-1"))) == "malformed"
+    assert refused_reason(mint(payload(room=ROOM + "\n", call_key=ROOM + "\n"))) == "malformed"
+    assert refused_reason(mint(payload(call_key="SESS-1"))) == "malformed"
+    assert is_room_name(ROOM)
+    assert not is_room_name(ROOM + "\n")
+    # i, l, o and u are outside the Crockford alphabet
+    assert not is_room_name("acc-call-" + "i" * 26)
 
 
 def test_binding_refused_when_no_identity_is_present() -> None:
@@ -189,17 +237,32 @@ def test_action_state() -> None:
     """I12: an action the current state does not allow, or an unknown action, is refused."""
     assert refused_reason(mint(payload(action="resume"))) == "action_not_allowed"
     assert refused_reason(mint(payload(action="hang_up"))) == "action_not_allowed"
-    both = LiveBinding(
-        session_id=LIVE.session_id,
-        room=LIVE.room,
-        ticket=LIVE.ticket,
-        staff_user=LIVE.staff_user,
-        staff_identity=LIVE.staff_identity,
-        generation=LIVE.generation,
-        epoch=LIVE.epoch,
-        allowed_actions=frozenset({"hold", "resume", "return_to_ai"}),
-    )
+    assert refused_reason(mint(payload(action="bogus"))) == "action_not_allowed"
+    both = with_allowed(frozenset({"hold", "resume", "return_to_ai"}))
     assert check(mint(payload(action="return_to_ai")), live=both).action == "return_to_ai"
+
+
+def test_hang_up_is_an_action_and_verifies_when_allowed() -> None:
+    """Hang up is a separate, verified capability (call-state.md, cap.hang_up): in the contract
+    enum, and accepted only in the states that allow it."""
+    assert "hang_up" in ACTIONS
+    assert ACTIONS == ("hold", "resume", "return_to_ai", "hang_up")
+    hang_up_state = with_allowed(frozenset({"hang_up"}))
+    assert check(mint(payload(action="hang_up")), live=hang_up_state).action == "hang_up"
+
+
+def test_key_is_normalised_on_both_sides() -> None:
+    """The key file may carry surrounding whitespace; the verifier strips it, as the issuer does."""
+    padded = Secret(" \r\n" + KEY_TEXT + "\n")
+    assert check(mint(payload()), key=padded).action == "hold"
+    assert normalise_key(b" \r\nabc\n") == b"abc"
+
+
+def test_short_key_after_normalising_is_refused() -> None:
+    """A key shorter than 32 bytes once its whitespace is stripped is refused as key_unavailable.
+    The refusal carries no key text."""
+    short = Secret("k" * 31 + "\n")
+    assert refused_reason(mint(payload(), key="k" * 31), key=short) == "key_unavailable"
 
 
 def test_expiry_and_ttl_cap() -> None:
@@ -207,9 +270,8 @@ def test_expiry_and_ttl_cap() -> None:
     token = mint(payload())
     assert refused_reason(token, now=NOW + 66) == "expired"
     assert check(token, now=NOW + 65) is not None  # inside the leeway
-    assert refused_reason(mint(payload(nbf=int(NOW) + 30, iat=int(NOW) + 30, exp=int(NOW) + 90))) == (
-        "not_yet_valid"
-    )
+    early = mint(payload(nbf=int(NOW) + 30, iat=int(NOW) + 30, exp=int(NOW) + 90))
+    assert refused_reason(early) == "not_yet_valid"
     too_long = mint(payload(exp=int(NOW) + 121))
     assert refused_reason(too_long) == "ttl_too_long"
 
@@ -223,6 +285,28 @@ def test_header_typ_is_pinned() -> None:
 def test_wrong_key_and_wrong_audience() -> None:
     assert refused_reason(mint(payload(), key="z" * 32)) == "bad_signature"
     assert refused_reason(mint(payload(aud="someone-else"))) == "wrong_audience"
+
+
+def test_jti_store_is_shared_per_call() -> None:
+    """A store satisfies the JtiStore protocol. A replay is caught only by the store that recorded
+    the first use: a second, unshared store accepts the same jti, which is why each call must use
+    one shared (or call-pinned) store (S1-4 wiring)."""
+    assert isinstance(MemoryJtiStore(clock=lambda: NOW), JtiStore)
+    token = mint(payload())
+    shared = MemoryJtiStore(clock=lambda: NOW)
+    check(token, store=shared)
+    assert refused_reason(token, store=shared) == "replayed"
+    check(token, store=MemoryJtiStore(clock=lambda: NOW))  # a different store: not caught here
+
+
+def test_pyjwt_import_resolves() -> None:
+    """PyJWT is a transitive dependency (livekit-api), not declared in pyproject.toml. The import
+    must resolve and expose the names the verifier uses."""
+    module = importlib.import_module("jwt")
+    assert module is jwt
+    assert callable(module.decode)
+    assert callable(module.encode)
+    assert issubclass(module.InvalidSignatureError, module.PyJWTError)
 
 
 def test_repr_hides_token() -> None:

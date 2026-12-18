@@ -1,36 +1,56 @@
 """Hold capability verifier (W8c, S1-6): pure, no Frappe import, stdlib and PyJWT only.
 
-Frappe issues a one-use HS256 token (``ai_call_center.hold_capability``) for a hold, resume or return-to-AI
-action. The worker calls :func:`verify` inside the per-call lock, then applies the transition and writes
-the metadata epoch in the same critical section (call-state.md, S1-4). Nothing here reads the clock,
-the environment or a store: ``now``, the live call state, the revoked generations and the ``jti`` store
-are injected, so the checks are deterministic under a fake clock.
+Frappe issues a one-use HS256 token (``ai_call_center.hold_capability``) for a hold, resume,
+return-to-AI or hang-up action. The worker calls :func:`verify` inside the per-call lock, then
+applies
+the transition and writes the metadata epoch in the same critical section (call-state.md, S1-4).
+Nothing here reads the clock, the environment or a store: ``now``, the live call state, the revoked
+generations and the ``jti`` store are injected, so the checks are deterministic under a fake clock.
 
-Refusals raise :class:`CapabilityRefused` with a fixed reason code. The token, the key and the claim values
-never appear in an exception, ``repr`` or log line.
+Contract facts this module enforces (``docs/receptionist/contracts/hold-capability.md``,
+``tokens.md``):
+
+* ``room`` and ``call_key`` are both the LiveKit room name of the call, ``acc-call-<ulid>``, and
+  must match :data:`ROOM_PATTERN` exactly (``fullmatch``, so a trailing newline is not
+  accepted). The verifier binds them to ``LiveBinding.room``, the room the worker is serving:
+  never to the AI Session's ``external_session_ref`` or to the session name.
+* The key is normalised by :func:`normalise_key` (ASCII whitespace stripped from both ends, as the
+  Frappe issuer does when it reads the key file) before use, so a key file with a trailing newline
+  verifies on both sides. A key shorter than 32 bytes after normalising is refused.
+* The ``jti`` store is part of the call's state. Every verification of one call must use the same
+  store, or a store pinned to that call; otherwise a capability could be replayed through a second
+  store. The worker side (S1-4) owns that wiring and backs :class:`JtiStore` with the S1-3 SQLite
+  ledger. :class:`MemoryJtiStore` is for tests and single-process use.
+
+Refusals raise :class:`CapabilityRefused` with a fixed reason code. The token, the key and the claim
+values never appear in an exception, ``repr`` or log line.
 """
 
 from __future__ import annotations
 
 import hmac
+import re
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, runtime_checkable
 
+# PyJWT is not a direct dependency of the worker. It arrives transitively through livekit-api
+# (agent/uv.lock), which the worker already requires; it is not declared in agent/pyproject.toml.
+# Do not add it there without a lock refresh. tests/test_hold_capability.py asserts this import.
 import jwt
 
 from receptionist.secrets import Secret
 
-# --- contract constants: must equal ai_call_center/hold_capability_contract.py (parity test) -----------
+# --- contract constants: must equal ai_call_center/hold_capability_contract.py (parity test) ------
 
 ISSUER: Final = "acc-frappe"
 AUDIENCE: Final = "acc-receptionist-call-action"
 ALG: Final = "HS256"
 TYP: Final = "acc-hold+jwt"
 KID: Final = "hold-1"
-ACTIONS: Final = ("hold", "resume", "return_to_ai")
+ACTIONS: Final = ("hold", "resume", "return_to_ai", "hang_up")
 CLAIM_KEYS: Final = (
     "iss",
     "aud",
@@ -52,12 +72,17 @@ CLAIM_KEYS: Final = (
 TTL_DEFAULT_S: Final = 60
 TTL_MAX_S: Final = 120
 LEEWAY_S: Final = 5
+MIN_KEY_BYTES: Final = 32
+# The room name without anchors; use fullmatch. Schema form: "^" + ROOM_PATTERN + "$".
+ROOM_PATTERN: Final = "acc-call-[0-9a-hjkmnp-tv-z]{26}"
+_ROOM_RE: Final = re.compile(ROOM_PATTERN)
 
-# --- verifier-only -------------------------------------------------------------------------------------
+# --- verifier-only --------------------------------------------------------------------------------
 
 REASONS: Final = (
     "malformed",
     "bad_signature",
+    "key_unavailable",
     "wrong_audience",
     "expired",
     "not_yet_valid",
@@ -84,6 +109,18 @@ _STRING_CLAIMS: Final = (
 _INT_CLAIMS: Final = ("iat", "nbf", "exp", "epoch")
 
 
+def normalise_key(raw: bytes) -> bytes:
+    """The key bytes both sides use: ASCII whitespace stripped from both ends.
+
+    Must equal the app's ``hold_capability_contract.normalise_key`` (parity test)."""
+    return raw.strip()
+
+
+def is_room_name(value: object) -> bool:
+    """Whether ``value`` is a call LiveKit room name in the contract form (``acc-call-<ulid>``)."""
+    return isinstance(value, str) and _ROOM_RE.fullmatch(value) is not None
+
+
 class CapabilityRefused(Exception):
     """A capability was refused. ``reason`` is one of :data:`REASONS`; nothing else is carried."""
 
@@ -99,7 +136,10 @@ class CapabilityRefused(Exception):
 
 @dataclass(frozen=True)
 class LiveBinding:
-    """The live call state the token must match. Built by the worker from its current state."""
+    """The live call state the token must match. Built by the worker from its current state.
+
+    ``room`` is the LiveKit room the worker serves (``acc-call-<ulid>``); the token's ``room`` and
+    ``call_key`` must both equal it."""
 
     session_id: str
     room: str
@@ -108,7 +148,8 @@ class LiveBinding:
     staff_identity: str | None  # currently present admitted staff identity, None if absent
     generation: str  # admitted grant id
     epoch: int
-    allowed_actions: frozenset[str]  # hold: transferred; resume: staff_hold; return_to_ai: both
+    # hold: transferred; resume: staff_hold; return_to_ai and hang_up: both
+    allowed_actions: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -134,15 +175,30 @@ class Claims:
         )
 
 
+@runtime_checkable
 class JtiStore(Protocol):
+    """One-use ledger for capability ``jti`` values.
+
+    ``consume`` must be atomic and must return ``False`` for a ``jti`` already recorded.
+
+    Sharing rule: every verification of one call records into the same store (or a store pinned to
+    that call and used by no other call), so a capability cannot be replayed through a second
+    instance. Entries may be dropped once ``exp`` plus the leeway has passed, because :func:`verify`
+    refuses older tokens as expired before it reaches the store.
+
+    The worker backs this with the S1-3 SQLite ledger (S1-4 wires it). A store that is not shared
+    between the verifications of a call lets :func:`verify` accept a replay."""
+
     def consume(self, jti: str, exp: float) -> bool:
         """Atomically mark ``jti`` as used. ``False`` if it was seen before."""
         ...
 
 
 class MemoryJtiStore:
-    """Per-process one-use store. Entries are dropped once the token is past its leeway window: after
-    that :func:`verify` refuses it as expired before it reaches the store."""
+    """Per-process one-use store for tests and single-process use.
+
+    Entries are dropped once the token is past its leeway window: after that :func:`verify` refuses
+    it as expired before it reaches the store."""
 
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
@@ -171,6 +227,13 @@ def _refuse(reason: str) -> CapabilityRefused:
     return CapabilityRefused(reason)
 
 
+def _key_bytes(key: Secret) -> bytes:
+    material = normalise_key(key.reveal().encode("utf-8"))
+    if len(material) < MIN_KEY_BYTES:
+        raise _refuse("key_unavailable")
+    return material
+
+
 def _decode(token: str, key: bytes) -> dict[str, Any]:
     try:
         payload = jwt.decode(
@@ -196,7 +259,7 @@ def _decode(token: str, key: bytes) -> dict[str, Any]:
         raise _refuse("malformed") from None
     if not isinstance(payload, dict):
         raise _refuse("malformed")
-    # The signature is verified above, so the header is trusted here; only the pinned typ is checked.
+    # The signature is verified above, so the header is trusted; only the pinned typ is checked.
     if jwt.get_unverified_header(token).get("typ") != TYP:
         raise _refuse("malformed")
     return payload
@@ -211,6 +274,8 @@ def _check_types(payload: dict[str, Any]) -> None:
         value = payload.get(key)
         if not isinstance(value, str) or not value:
             raise _refuse("malformed")
+    if not is_room_name(payload["room"]) or not is_room_name(payload["call_key"]):
+        raise _refuse("malformed")
 
 
 def _same(a: str, b: str | None) -> bool:
@@ -228,12 +293,13 @@ def verify(
     jti_store: JtiStore,
     revoked_generations: frozenset[str],
 ) -> Claims:
-    """Verify one capability and consume its ``jti``. Raises :class:`CapabilityRefused` on any failure.
+    """Verify one capability and consume its ``jti``. Raises :class:`CapabilityRefused` on failure.
 
-    Call inside the same per-call lock that applies the transition and writes the metadata epoch."""
+    Call inside the same per-call lock that applies the transition and writes the metadata epoch.
+    ``jti_store`` must be the call's shared (or call-pinned) store; see :class:`JtiStore`."""
     if not isinstance(token, str) or not token:
         raise _refuse("malformed")
-    payload = _decode(token, key.reveal().encode("utf-8"))
+    payload = _decode(token, _key_bytes(key))
     _check_types(payload)
 
     if payload["kid"] != KID:
@@ -256,7 +322,7 @@ def verify(
         raise _refuse("wrong_audience")
     bindings = (
         (str(payload["session"]), live.session_id),
-        (str(payload["call_key"]), live.session_id),
+        (str(payload["call_key"]), live.room),
         (str(payload["room"]), live.room),
         (str(payload["ticket"]), live.ticket),
         (str(payload["sub"]), live.staff_user),

@@ -56,3 +56,48 @@ def test_ttl_bounds_match() -> None:
     app = load_app_contract()
     assert hold_capability.TTL_MAX_S == app.TTL_MAX_S
     assert hold_capability.TTL_DEFAULT_S == app.TTL_DEFAULT_S
+
+
+def test_room_pattern_matches() -> None:
+    app = load_app_contract()
+    assert hold_capability.ROOM_PATTERN == app.ROOM_PATTERN
+    assert hold_capability.MIN_KEY_BYTES == app.MIN_KEY_BYTES
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "acc-call-0123456789abcdefghjkmnpqrs",
+        "acc-call-0123456789abcdefghjkmnpqrs\n",
+        "acc-call-0123456789abcdefghjkmnpqrss",
+        "acc-call-0123456789abcdefghjkmnpqri",
+        "room-1",
+        "SESS-1",
+        "",
+    ],
+)
+def test_room_name_check_agrees(value: str) -> None:
+    app = load_app_contract()
+    assert hold_capability.is_room_name(value) == app.is_room_name(value)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"", b"k" * 32, b" \r\n" + b"k" * 32 + b"\n", b"\tk\x0b\x0c", b"a b  c", b"\n"],
+)
+def test_key_normalisation_agrees(raw: bytes) -> None:
+    """The Frappe issuer and the worker verifier strip the same bytes from a key file."""
+    app = load_app_contract()
+    assert hold_capability.normalise_key(raw) == app.normalise_key(raw)
+
+
+def test_key_normalisation_strips_surrounding_ascii_whitespace_only() -> None:
+    app = load_app_contract()
+    assert app.normalise_key(b" \r\nab c\n") == b"ab c"
+    assert hold_capability.normalise_key(b" \r\nab c\n") == b"ab c"
+
+
+def test_action_events_cover_every_action() -> None:
+    app = load_app_contract()
+    assert set(app.ACTION_EVENTS) == set(app.ACTIONS)
+    assert app.ACTION_EVENTS["hang_up"] == "cap.hang_up"

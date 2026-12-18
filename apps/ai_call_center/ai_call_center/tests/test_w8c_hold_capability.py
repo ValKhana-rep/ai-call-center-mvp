@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
 import shutil
 import tempfile
+from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 
@@ -20,7 +23,7 @@ import frappe
 import jwt
 from frappe.utils import cint
 
-from ai_call_center import boundary, handoff, hold_capability, hold_capability_contract as contract
+from ai_call_center import boundary, handoff, hold_capability, hold_capability_contract as contract, sessions
 from ai_call_center.boundary import AI_AUTOMATION
 from ai_call_center.tests.support import bind_csrf_token, http, unique
 from ai_call_center.tests.test_handoff01_server import HandoffTestCase, without_correlation
@@ -65,9 +68,18 @@ class TestHoldCapability(HandoffTestCase):
 		self.addCleanup(patcher.stop)
 		return path
 
+	def room_name(self) -> str:
+		"""A fresh LiveKit room name in the contract form (``acc-call-<26 lower-case hex>``)."""
+		return "acc-call-" + secrets.token_hex(13)
+
+	def set_room(self, session: dict[str, str], room: str) -> None:
+		frappe.db.set_value("AI Session", self.session_name(session), "external_session_ref", room)
+		frappe.db.commit()
+
 	def transferred(self) -> tuple[dict[str, str], str, dict[str, Any]]:
 		"""A call completed by ``self.agent``: (session header, ticket, grant data)."""
 		session = self.new_session()
+		self.set_room(session, self.room_name())
 		ticket = self.escalate(session)
 		grant = self.request_grant(ticket)
 		self.committed(self.complete(grant["handoff_token"], self.agent.user, session, key=unique("key")))
@@ -133,8 +145,11 @@ class TestHoldCapability(HandoffTestCase):
 		self.assertEqual(claims["sub"], self.agent.user)
 		self.assertEqual(claims["ticket"], ticket)
 		self.assertEqual(claims["session"], self.session_name(session))
-		self.assertEqual(claims["call_key"], self.session_name(session))
+		# call_key and room are both the LiveKit room name, never the AI Session name.
+		self.assertRegex(room, re.compile(contract.ROOM_PATTERN + r"\Z"))
+		self.assertEqual(claims["call_key"], room)
 		self.assertEqual(claims["room"], room)
+		self.assertEqual(claims["session"], self.session_name(session))
 		self.assertEqual(claims["identity"], self.agent.user)
 		self.assertEqual(claims["claim_gen"], grant["grant_id"])
 		self.assertEqual(claims["action"], "hold")
@@ -234,11 +249,62 @@ class TestHoldCapability(HandoffTestCase):
 		self.enable_hold()
 		self.key_conf()
 		_session, ticket, _grant = self.transferred()
-		self.assertError(self.issue(ticket, "hang_up", 3, label="bad-action"), 400, "invalid_request")
+		self.assertError(self.issue(ticket, "bogus", 3, label="bad-action"), 400, "invalid_request")
+		self.assertError(self.issue(ticket, "end_call", 3, label="unlisted-action"), 400, "invalid_request")
 		self.assertError(self.issue(ticket, "", 3, label="empty-action"), 400, "invalid_request")
 		self.assertError(self.issue(ticket, "hold", 0, label="epoch-zero"), 400, "invalid_request")
 		self.assertError(self.issue(ticket, "hold", True, label="epoch-bool"), 400, "invalid_request")
 		self.assertError(self.issue(ticket, "hold", "three", label="epoch-text"), 400, "invalid_request")
+
+	def test_hang_up_issues(self) -> None:
+		"""Hang up is a separate capability in the contract enum: issued in transferred, verifiable by the worker."""
+		self.enable_hold()
+		self.key_conf()
+		_session, ticket, _grant = self.transferred()
+		response = self.issue(ticket, "hang_up", 2, label="hang-up")
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(self.decoded(response.message["data"]["capability"])["action"], "hang_up")
+
+	def test_room_must_be_a_room_name(self) -> None:
+		"""The room claim is the LiveKit room name in the contract form. A session whose external reference is
+		not one (for example a session name or a free-text reference) gets the same 404 and no token."""
+		self.enable_hold()
+		self.key_conf()
+		session = self.new_session()
+		self.set_room(session, "not-a-room-name")
+		ticket = self.escalate(session)
+		grant = self.request_grant(ticket)
+		self.committed(self.complete(grant["handoff_token"], self.agent.user, session, key=unique("key")))
+		response = self.issue(ticket, label="bad-room")
+		self.assertError(response, 404, "not_found")
+		self.assertNotIn("capability", response.message.get("data", {}))
+
+	def test_key_file_whitespace_is_normalised(self) -> None:
+		"""The key file may end in a newline. The issuer strips it, so the token verifies with the bare key."""
+		self.enable_hold()
+		self.key_conf(KEY_BYTES + b"\r\n")
+		_session, ticket, _grant = self.transferred()
+		response = self.issue(ticket, "hold", 3, label="padded-key")
+		self.assertEqual(response.status, 200, response.body)
+		self.assertEqual(self.decoded(response.message["data"]["capability"])["action"], "hold")
+
+	def test_issue_refreshes_idle_session(self) -> None:
+		"""A staff segment with no AI request idles the session. Issuing a capability is staff activity on the
+		call: it refreshes ``last_activity_at`` and the session is live again afterwards."""
+		self.enable_hold()
+		self.key_conf()
+		session, ticket, _grant = self.transferred()
+		name = self.session_name(session)
+		old = sessions.utcnow() - timedelta(hours=2)
+		frappe.db.set_value("AI Session", name, "last_activity_at", old, update_modified=False)
+		frappe.db.commit()
+		self.assertFalse(sessions.session_is_active(name))  # idle beyond the window
+
+		response = self.issue(ticket, "hold", 3, label="touch")
+		self.assertEqual(response.status, 200, response.body)
+		refreshed = frappe.db.get_value("AI Session", name, "last_activity_at")
+		self.assertGreater(refreshed, old)
+		self.assertTrue(sessions.session_is_active(name))
 
 	# --- secrecy ----------------------------------------------------------------------------------
 

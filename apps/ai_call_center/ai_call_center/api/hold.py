@@ -1,4 +1,5 @@
-"""``hold.issue_capability`` (W8c, S1-6): a staff user's one-use hold / resume / return-to-AI capability.
+"""``hold.issue_capability`` (W8c, S1-6): a staff user's one-use hold, resume, return-to-AI or hang-up
+capability.
 
 The staff member who completed the handoff of a ticket (its latest consumed ``AI Handoff Grant``) asks for
 a short-lived signed token for one action on that live call. The gates copy ``handoff.request_grant``: the
@@ -52,9 +53,9 @@ def _not_found(reason: str) -> NotFound:
     },
 )
 def issue_capability(ticket_id: str, action: str, expected_epoch: int) -> dict[str, Any]:
-    """Issue a one-use capability for ``action`` (``hold``, ``resume`` or ``return_to_ai``) on the live
-    call behind ``ticket_id``, bound to the staff member, the room, the admitted identity, the consumed
-    grant and the epoch the staff panel acted on."""
+    """Issue a one-use capability for ``action`` (``hold``, ``resume``, ``return_to_ai`` or ``hang_up``)
+    on the live call behind ``ticket_id``, bound to the staff member, the room (also the call key), the
+    admitted identity, the consumed grant and the epoch the staff panel acted on."""
     req = current_request()
     user = frappe.session.user
     if action not in contract.ACTIONS:
@@ -79,11 +80,15 @@ def issue_capability(ticket_id: str, action: str, expected_epoch: int) -> dict[s
     if not grants or grants[0].staff_user != user or not grants[0].participant:
         raise _not_found("grant_not_owned")
     grant = grants[0]
-    if not sessions.session_is_active(grant.session):
-        raise _not_found("session_not_active")
+    # The room name is the call's LiveKit room (contract tokens.md section 1), carried by the session's
+    # external_session_ref. Only a value in the contract form is ever signed; anything else is refused.
     room = frappe.db.get_value(AI_SESSION, grant.session, "external_session_ref")
-    if not room:
+    if not contract.is_room_name(room):
         raise _not_found("room_missing")
+    # Active check and activity touch in one locked read: a long staff segment must not idle-expire the AI
+    # Session the capability is bound to.
+    if not sessions.touch_active_session(grant.session):
+        raise _not_found("session_not_active")
     key = hold_capability.signing_key()  # fails closed: InternalError("hold_key_unavailable")
     now = hold_capability.clock()
     ttl = hold_capability.ttl_seconds()
@@ -91,6 +96,7 @@ def issue_capability(ticket_id: str, action: str, expected_epoch: int) -> dict[s
         user=user,
         ticket=ticket_id,
         session=grant.session,
+        call_key=str(room),
         room=str(room),
         identity=grant.participant,
         claim_gen=grant.name,

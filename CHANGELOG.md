@@ -28,6 +28,7 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 - **Added.** `AI Settings` gains the D-04 "Call hold and recovery" fields (bounded, 0 means unset, default off through `call_hold_recovery_enabled`), validated on save. `api.hold.issue_capability` (staff user, POST, through the AI boundary) issues a one-use signed HS256 hold, resume or return-to-AI capability bound to the ticket, the consumed grant, the room, the admitted identity and the epoch. The worker-side verifier (`receptionist.hold_capability`) is pure and is wired by S1-4.
 - **Fail closed.** A missing or short (under 32 bytes) signing key refuses issuance without echoing the key or its path.
+- **Verifier gaps closed (S1-6 review).** The room and call-key claims are the LiveKit room name in the contract form (`acc-call-<ulid>`), not the session's free-text reference; the issuer refuses any other value. The key is normalised identically on both sides (ASCII whitespace stripped). `hang_up` is an action (`cap.hang_up`). Issuing a capability refreshes the AI Session's activity so a staff segment does not idle-expire it. The `jti` store contract (shared or call-pinned per call) is documented on the worker protocol `JtiStore`.
 
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
