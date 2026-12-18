@@ -281,6 +281,29 @@ def _ceil_minutes(max_call_s: int) -> int:
     return -(-max_call_s // 60)
 
 
+def _has_user_tables(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%' LIMIT 1"
+    ).fetchone()
+    return row is not None
+
+
+def _split_statements(script: str) -> list[str]:
+    """The single statements of a DDL script. ``executescript`` cannot run inside an explicit
+    transaction (it commits first), so each statement is executed on the open connection."""
+    statements: list[str] = []
+    pending = ""
+    for line in script.splitlines(keepends=True):
+        pending += line
+        if sqlite3.complete_statement(pending):
+            if pending.strip():
+                statements.append(pending.strip())
+            pending = ""
+    if pending.strip():
+        raise RuntimeError("the schema script ends in the middle of a statement")
+    return statements
+
+
 class Ledger:
     """One SQLite file. Each operation opens its own connection; writes are serialised."""
 
@@ -316,21 +339,28 @@ class Ledger:
             conn.close()
 
     def init(self) -> None:
-        """Create the S1-3a schema (version 2). A file of another schema is refused, never reused:
-        before S1-3a there is no live ledger, so there is no migration."""
+        """Create the S1-3a schema (version 2) in ONE ``BEGIN IMMEDIATE`` transaction: the schema
+        detection, the DDL and the ``user_version`` stamp commit together or not at all. A crash
+        leaves the file as it was (an empty file is simply initialised again), never a half-built
+        v2 ledger. Concurrent initialisers serialise on the write lock; the second one finds
+        version 2 and does nothing. A file of another schema is refused, never reused: before
+        S1-3a there is no live ledger, so there is no migration."""
         conn = self._connect()
         try:
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            has_reservations = (
-                conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reservation'"
-                ).fetchone()
-                is not None
-            )
-            if version not in (0, SCHEMA_VERSION) or (version == 0 and has_reservations):
-                raise LedgerSchemaError("the guest ledger is not the S1-3a schema")
-            conn.executescript(SCHEMA)
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version != SCHEMA_VERSION:
+                    # only a file with no user tables at version 0 is new; anything else is not ours
+                    if version != 0 or _has_user_tables(conn):
+                        raise LedgerSchemaError("the guest ledger is not the S1-3a schema")
+                    for statement in _split_statements(SCHEMA):
+                        conn.execute(statement)
+                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
         finally:
             conn.close()
 

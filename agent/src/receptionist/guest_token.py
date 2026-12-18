@@ -613,9 +613,7 @@ async def finish_guest(reservation_id: str, usage: MeasuredUsage | None = None) 
     if endpoint is None:
         return
     try:
-        await asyncio.to_thread(
-            endpoint.ledger.settle, reservation_id, usage, now=endpoint.clock()
-        )
+        await asyncio.to_thread(endpoint.ledger.settle, reservation_id, usage, now=endpoint.clock())
     except Exception as exc:
         logger.error("guest reservation not settled (%s)", type(exc).__name__)
 

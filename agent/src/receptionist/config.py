@@ -12,6 +12,7 @@ Two independent choices, both configuration-only; nothing here contacts a provid
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import ipaddress
 import os
@@ -468,6 +469,16 @@ def _call_origins(env: Mapping[str, str]) -> tuple[str, ...]:
     return tuple(origins)
 
 
+def _livekit_signing_keys(secret: str) -> list[bytes]:
+    """The byte strings LiveKit may sign with for this API secret: its UTF-8 bytes, and its
+    base64url-decoded form when the text decodes cleanly. A decoded form shorter than the
+    admission floor cannot equal an admission key, so skipping it loses nothing."""
+    keys = [secret.encode("utf-8")]
+    with contextlib.suppress(ValueError):
+        keys.append(admission_key_bytes(secret))
+    return keys
+
+
 def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | None:
     """``None`` unless ``GUEST_TOKEN_ENABLED=true``. When enabled, everything is required or
     validated, and the handoff listener must be enabled too. Messages name variables only."""
@@ -524,13 +535,19 @@ def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | No
     # entrypoint. Messages name the variable, never a value.
     admission_key = _required(env, "ACC_CALL_ADMISSION_KEY")
     try:
-        admission_key_bytes(admission_key)
+        admission_raw = admission_key_bytes(admission_key)
     except ValueError:
         raise ConfigError(
             "ACC_CALL_ADMISSION_KEY must be base64url of at least 32 random bytes"
         ) from None
     livekit_secret = env.get("LIVEKIT_API_SECRET", "").strip()
-    if hmac.compare_digest(admission_key.encode("utf-8"), livekit_secret.encode("utf-8")):
+    # Separation is checked on the text AND on the bytes: the same key in another encoding is
+    # the same key. Neither value ever reaches a message.
+    same_text = hmac.compare_digest(admission_key.encode("utf-8"), livekit_secret.encode("utf-8"))
+    same_bytes = any(
+        hmac.compare_digest(admission_raw, key) for key in _livekit_signing_keys(livekit_secret)
+    )
+    if same_text or same_bytes:
         raise ConfigError("ACC_CALL_ADMISSION_KEY must be its own key")
 
     return GuestTokenSettings(

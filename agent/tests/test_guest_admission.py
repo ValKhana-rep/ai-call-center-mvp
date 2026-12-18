@@ -11,7 +11,6 @@ import base64
 import hashlib
 import hmac
 import json
-import random
 import string
 from typing import Any
 
@@ -337,9 +336,17 @@ def test_admission_key_bytes_refuses_bad_keys(text: str) -> None:
         admission_key_bytes(text)
 
 
-def test_a_random_payload_still_verifies_as_claims_or_refuses_cleanly() -> None:
-    rng = random.Random(1218)
-    for _ in range(20):
-        blob = bytes(rng.randrange(256) for _ in range(rng.randrange(1, 64)))
-        token = _forge(b'{"alg":"HS256","typ":"JWT"}', blob)
-        assert _refusal(token) in REASONS
+@pytest.mark.parametrize(
+    "blob",
+    [
+        pytest.param(b"\x00", id="one-zero-byte"),
+        pytest.param(bytes(range(16)), id="ramp-16"),
+        pytest.param(b"\xff" * 63, id="ones-63"),
+        pytest.param(b"\x80\x81\x82\x83" * 8, id="high-bytes-32"),
+        pytest.param(b"{}", id="json-object-text"),
+        pytest.param(b"A" * 43 + b"=", id="padded-segment"),
+    ],
+)
+def test_malformed_payloads_still_verify_as_claims_or_refuse_cleanly(blob: bytes) -> None:
+    token = _forge(b'{"alg":"HS256","typ":"JWT"}', blob)
+    assert _refusal(token) in REASONS

@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from receptionist import guest_token
+from receptionist import guest_ledger, guest_token
 from receptionist.guest_admission import AdmissionClaims, verify_admission
 from receptionist.guest_contract import (
     AGENT_NAME,
@@ -169,22 +169,27 @@ def test_a_refused_reservation_leaves_the_jti_unconsumed(tmp_path: Path) -> None
     assert states(ledger) == {SETTLED: 1, RESERVED: 1}
 
 
-def test_a_failed_insert_rolls_back_the_jti(tmp_path: Path) -> None:
+def test_a_failed_reservation_insert_rolls_back_the_jti(tmp_path: Path) -> None:
     clock = Clock()
     ledger = ledger_at(tmp_path, clock)
-    claims = admit_claims(clock)
+    first = reserve(ledger, clock)
+    claims = admit_claims(clock, run=RUN_TWO)
 
-    def broken_id() -> str:
-        raise RuntimeError("injected crash")
-
-    with pytest.raises(RuntimeError, match="injected crash"):
-        ledger.reserve(claims, campaign=CAMPAIGN, max_concurrent=10, now=clock(), new_id=broken_id)
-    conn = sqlite3.connect(ledger._path)
+    # the new id collides with the first reservation's primary key: the jti INSERT runs first in
+    # the same transaction, then the reservation INSERT fails
+    with pytest.raises(sqlite3.IntegrityError):
+        ledger.reserve(
+            claims, campaign=CAMPAIGN, max_concurrent=10, now=clock(), new_id=lambda: first.id
+        )
+    conn = sqlite3.connect(ledger._path)  # a fresh connection sees only committed rows
     try:
-        assert conn.execute("SELECT COUNT(*) FROM admission_jti").fetchone()[0] == 0
+        row = conn.execute(
+            "SELECT COUNT(*) FROM admission_jti WHERE jti = ?", (claims.jti,)
+        ).fetchone()
     finally:
         conn.close()
-    assert reservation_rows(ledger) == []
+    assert row[0] == 0
+    assert [row["id"] for row in reservation_rows(ledger)] == [first.id]
     ledger.reserve(claims, campaign=CAMPAIGN, max_concurrent=10, now=clock())  # still usable
 
 
@@ -736,6 +741,54 @@ def test_an_old_schema_file_is_refused(tmp_path: Path) -> None:
     conn.close()
     with pytest.raises(LedgerSchemaError):
         Ledger(path).init()
+    conn = sqlite3.connect(path)  # refused, and left exactly as it was
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM reservation").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def _schema_state(path: Path) -> tuple[int, int]:
+    conn = sqlite3.connect(path)
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        tables = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    return version, tables
+
+
+def test_a_crash_before_the_version_stamp_leaves_nothing_and_the_restart_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "guest-ledger.sqlite3"
+    # a statement that fails after the DDL and before the user_version stamp: the crash point
+    monkeypatch.setattr(guest_ledger, "SCHEMA", guest_ledger.SCHEMA + "CREATE TABLE crash (;\n")
+    with pytest.raises(sqlite3.OperationalError):
+        Ledger(path).init()
+    monkeypatch.undo()
+    assert _schema_state(path) == (0, 0)  # the DDL rolled back with the stamp
+    Ledger(path).init()  # the restart is an ordinary first start
+    assert _schema_state(path) == (2, 3)  # campaign, admission_jti, reservation
+
+
+def test_two_concurrent_initializers_both_succeed(tmp_path: Path) -> None:
+    path = tmp_path / "guest-ledger.sqlite3"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(Ledger(path).init) for _ in range(2)]
+        for future in futures:
+            future.result()  # raises if either initializer failed
+    assert _schema_state(path) == (2, 3)  # campaign, admission_jti, reservation
+
+
+def test_an_initialised_ledger_is_left_alone_by_a_second_init(tmp_path: Path) -> None:
+    path = tmp_path / "guest-ledger.sqlite3"
+    Ledger(path).init()
+    Ledger(path).init()
+    assert _schema_state(path) == (2, 3)  # campaign, admission_jti, reservation
 
 
 def test_call_view_reports_kind_and_max_call_s(tmp_path: Path) -> None:

@@ -7,7 +7,7 @@ import base64
 import pytest
 
 from receptionist.config import ConfigError, GuestTokenSettings, load_guest_token_settings
-from tests.guest_support import ADMISSION_KEY_TEXT
+from tests.guest_support import ADMISSION_KEY_RAW, ADMISSION_KEY_TEXT
 
 ORIGIN = "https://site.example.test"
 SECRET_VALUE = "MARKER-livekit-secret-synthetic-0123456789"
@@ -142,7 +142,19 @@ def test_a_bad_admission_key_names_the_variable_not_the_value(tmp_path: object, 
     assert value not in str(info.value)
 
 
-def test_the_admission_key_must_differ_from_the_livekit_secret(tmp_path: object) -> None:
+@pytest.mark.parametrize(
+    "livekit_secret",
+    [
+        pytest.param(ADMISSION_KEY_TEXT, id="same-text"),
+        # the same bytes LiveKit signs with (the UTF-8 of the secret), in a different encoding
+        pytest.param(ADMISSION_KEY_RAW.decode("ascii"), id="same-bytes-other-encoding"),
+    ],
+)
+def test_the_admission_key_must_differ_from_the_livekit_secret(
+    tmp_path: object, livekit_secret: str
+) -> None:
     with pytest.raises(ConfigError, match="must be its own key") as info:
-        load_guest_token_settings(base_env(tmp_path, LIVEKIT_API_SECRET=ADMISSION_KEY_TEXT))
+        load_guest_token_settings(base_env(tmp_path, LIVEKIT_API_SECRET=livekit_secret))
+    assert livekit_secret not in str(info.value)
     assert ADMISSION_KEY_TEXT not in str(info.value)
+    assert ADMISSION_KEY_RAW.decode("ascii") not in str(info.value)
