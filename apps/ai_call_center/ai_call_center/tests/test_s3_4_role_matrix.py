@@ -44,6 +44,7 @@ CONTACT_CALL = frozenset({"Contact", TP_LOG, CRM_LOG})
 FLOW_ROLE = frozenset({"Flow Pilot", "Role"})
 HANDOFF_ACTIONS = frozenset({"join_call", "escalation_recipient"})
 AI_SURFACES = frozenset(boundary.PROTECTED_DOCTYPES)
+CHILD_PARENTS = {"AI Operation Event": "AI Operation"}
 GROUP_SURFACES: dict[str, frozenset[str]] = {
 	"ticket_comment": TICKET_COMMENT,
 	"handoff": frozenset({TICKET}),
@@ -140,7 +141,12 @@ def actual_allowed(cell: dict, fixture: Fixture) -> bool:
 	name = None if cell["target"] == rm.ANY else fixture.names.get(cell["target"])
 	with as_user(user):
 		if action in NATIVE_PTYPES:
-			return bool(frappe.has_permission(cell["surface"], action, doc=name, user=user))
+			surface = cell["surface"]
+			# A child table has no role rows of its own; its parent decides (Frappe needs the parent DocType).
+			parent = CHILD_PARENTS.get(surface)
+			return bool(
+				frappe.has_permission(surface, action, doc=name, user=user, parent_doctype=parent)
+			)
 		if action == "list":
 			return listed(cell["surface"], str(name), user)
 		if action == "escalation_recipient":

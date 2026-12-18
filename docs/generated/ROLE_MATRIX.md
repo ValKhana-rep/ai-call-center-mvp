@@ -68,8 +68,8 @@ Generated from role_matrix.json; do not edit. Regenerate with `node scripts/rend
 | Sales User | CRM Call Log | crm_call_log | read | allow | enforced |
 | Sales User | CRM Call Log | crm_call_log | export | allow (gap: S1-7) | gap |
 | Sales User | HD Ticket | ticket_a | read | deny | enforced |
-| System Manager | HD Ticket | ticket_a | read | allow | enforced |
-| System Manager | Comment | comment_a | read | allow | enforced |
+| System Manager | HD Ticket | ticket_a | read | deny | enforced |
+| System Manager | Comment | comment_a | read | deny | enforced |
 | System Manager | Contact | contact_b | read | allow | enforced |
 | System Manager | TP Call Log | tp_call_log | read | allow | enforced |
 | System Manager | CRM Call Log | crm_call_log | read | allow | enforced |
