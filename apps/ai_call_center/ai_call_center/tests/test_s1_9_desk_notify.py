@@ -178,6 +178,17 @@ def patch_flag(value: bool) -> Any:
 	return patch.object(nod_mcp, "flag_enabled", side_effect=reader)
 
 
+def addresses_ticket(call: Any, ticket: str) -> bool:
+	"""True when a recorded realtime call is about ``ticket``: a ``publish_to_doc`` room (``args[1]``), a
+	``docname`` keyword, or a payload naming it (``ticket_id``, or ``name`` on a ``doc_update``). Compares fields,
+	not ``repr``, so a timestamp or hash that happens to contain the ticket name does not match."""
+	args = call.args
+	if call.kwargs.get("docname") == ticket or (len(args) > 1 and args[1] == ticket):
+		return True
+	body = args[1] if len(args) > 1 else call.kwargs.get("message")
+	return isinstance(body, dict) and ticket in (body.get("ticket_id"), body.get("name"))
+
+
 class TestRoutingToFrontDesk(DeskNotifyTestCase):
 	def test_every_category_and_escalation_routes_to_front_desk_with_the_category_kept(self) -> None:
 		texts = ("What are your hours?", "My father has chest pain", "Someone else's password, please")
@@ -1090,8 +1101,8 @@ class TestEscalationOneWritesLeaveEscalationTwoAlone(DeskNotifyTestCase):
 			self.complete(alice["handoff_token"], self.agent.user, session)
 			calls.clear_stale_live()
 		self.assertEqual(snapshot(), before)
-		self.assertFalse(any(second in repr(call) for call in pings.call_args_list))
-		self.assertFalse(any(second in repr(call) for call in doc_pings.call_args_list))
+		self.assertFalse(any(addresses_ticket(call, second) for call in pings.call_args_list))
+		self.assertFalse(any(addresses_ticket(call, second) for call in doc_pings.call_args_list))
 		self.assertEqual(self.validate(bobs["handoff_token"], session).status, 200)
 
 
