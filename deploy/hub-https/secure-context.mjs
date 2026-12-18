@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Secure-context and microphone check for the Hub HTTPS origin (D-01, W1).
 //
-//   node deploy/hub-https/secure-context.mjs <origin> [--allow-http]
+//   node deploy/hub-https/secure-context.mjs <url> [--allow-http]
 //
-// Opens the origin in headless Chromium (playwright-core), asserts window.isSecureContext, and calls
-// getUserMedia({ audio: true }) with Chromium's fake-device flags. Exits 0 only if both succeed.
-// Prints one JSON line of booleans and fixed codes. It never prints the origin, URLs, page content,
-// or error messages (only the error name, from a fixed set).
+// Opens the FULL url (path included) in headless Chromium (playwright-core), asserts window.isSecureContext,
+// and calls getUserMedia({ audio: true }) with Chromium's fake-device flags. Exits 0 only if both succeed.
+// check.sh runs it once for the Preview Desk URL and once for the connected website URL.
+// Prints one JSON line of booleans and fixed codes. It never prints the URL, page content, or error
+// messages (only the error name, from a fixed set).
 //
 // Usage errors exit 2. A failed check exits 1. CHROMIUM_EXECUTABLE_PATH may name a Chromium binary.
 
@@ -14,7 +15,8 @@ import { pathToFileURL } from "node:url";
 
 export class UsageError extends Error {}
 
-// Parses argv (without node and script path). Returns { origin, allowHttp } or throws UsageError.
+// Parses argv (without node and script path). Returns { url, origin, allowHttp } or throws UsageError.
+// url keeps the path (fragment dropped); origin is used only for the microphone permission grant.
 export function parseArgs(argv) {
   const positional = [];
   let allowHttp = false;
@@ -40,9 +42,10 @@ export function parseArgs(argv) {
     throw new UsageError("origin must use https");
   }
   if (url.username || url.password) {
-    throw new UsageError("origin must not carry credentials");
+    throw new UsageError("url must not carry credentials");
   }
-  return { origin: url.origin, allowHttp };
+  url.hash = "";
+  return { url: url.href, origin: url.origin, allowHttp };
 }
 
 const FAKE_MEDIA_ARGS = [
@@ -50,7 +53,7 @@ const FAKE_MEDIA_ARGS = [
   "--use-fake-device-for-media-stream",
 ];
 
-export async function runCheck(origin, { chromiumPath } = {}) {
+export async function runCheck(url, { chromiumPath } = {}) {
   const { chromium } = await import("playwright-core");
   const browser = await chromium.launch({
     headless: true,
@@ -59,9 +62,9 @@ export async function runCheck(origin, { chromiumPath } = {}) {
   });
   try {
     const context = await browser.newContext();
-    await context.grantPermissions(["microphone"], { origin });
+    await context.grantPermissions(["microphone"], { origin: new URL(url).origin });
     const page = await context.newPage();
-    await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
     const result = await page.evaluate(async () => {
       const isSecureContext = window.isSecureContext === true;
       let getUserMedia = false;
@@ -88,14 +91,14 @@ async function main() {
   } catch (err) {
     if (err instanceof UsageError) {
       process.stderr.write(`secure-context: ${err.message}\n`);
-      process.stderr.write("usage: node secure-context.mjs <origin> [--allow-http]\n");
+      process.stderr.write("usage: node secure-context.mjs <url> [--allow-http]\n");
       return 2;
     }
     throw err;
   }
   let result;
   try {
-    result = await runCheck(parsed.origin, { chromiumPath: process.env.CHROMIUM_EXECUTABLE_PATH });
+    result = await runCheck(parsed.url, { chromiumPath: process.env.CHROMIUM_EXECUTABLE_PATH });
   } catch {
     console.log(JSON.stringify({ ok: false, isSecureContext: false, getUserMedia: false, error: "browser-launch-or-navigation" }));
     return 1;
