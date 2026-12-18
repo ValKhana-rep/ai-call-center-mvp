@@ -149,7 +149,7 @@ Run from `agent/tests/voice/harness` (repository-relative; substitute your absol
 
 ```powershell
 npm ci                                                     # pinned playwright-core and yaml only
-npm test                                                   # 284 hermetic tests
+npm test                                                   # 288 hermetic tests
 node ordering-dry-run.mjs scenarios\call2.yaml            # synthetic capture, no browser, no network (X-10)
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
@@ -203,8 +203,8 @@ printed.**
 
 ## Tests
 
-`npm test` runs `node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs`
-(284 tests: 155 unit, 85 campaign, 23 portable, 21 WAV generation). The unit file covers the ordering-proof tests and the calls 4-8 check: env parsing, redaction and the leak check, leak
+`npm test` runs `node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs test/suite-list.test.mjs`
+(288 tests: 155 unit, 85 campaign, 23 portable, 21 WAV generation, 4 suite-list). `test/suite-list.test.mjs` fails when a `test/*.test.mjs` file is not in that list. Add every new test file (for example the S2-8 offline AH run) to the script. The unit file covers the ordering-proof tests and the calls 4-8 check: env parsing, redaction and the leak check, leak
 purge and the minimal refusal report, the agent-state and RPC parsers, the call ledger (missing,
 alternate path, inconsistent, lock held, cap, zeroed, no call1, another campaign, the existing
 format), the snapshot validation (null, empty, array, missing or short name lists, baseline mismatch),
