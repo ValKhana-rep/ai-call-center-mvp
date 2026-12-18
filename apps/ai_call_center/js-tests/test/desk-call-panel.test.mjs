@@ -405,6 +405,24 @@ test("Hold asks the server for a capability and posts it to the worker, and the 
   assert.equal(resume.args.action, "resume");
 });
 
+test("on hold the mute toggle is disabled, because the server has revoked the staff microphone", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx);
+  assert.equal(byTestId(root, "desk-call-mute").disabled, false);
+  lastRoom().metadata = JSON.stringify({ epoch: 1, hold: true });
+  lastRoom().emit(EVENTS.RoomMetadataChanged);
+  assert.equal(byTestId(root, "desk-call-mute").disabled, true);
+  assert.equal(byTestId(root, "desk-call-hold").disabled, false);
+});
+
+test("the stylesheet is loaded on demand and turns off motion for reduced-motion users", () => {
+  const css = readFileSync(join(PUBLIC_JS, "..", "css", "desk_call_panel.css"), "utf8");
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(css, /\.acc-desk-call-panel\.is-speaking/);
+  const source = readFileSync(HD_TICKET_JS, "utf8");
+  assert.match(source, /\/assets\/ai_call_center\/css\/desk_call_panel\.css/);
+});
+
 test("a refused hold capability leaves the call and the label untouched", async () => {
   const ctx = setup({ routes: { hold_capability: () => ({ status: "refused", data: null }) } });
   const root = await joinCall(ctx);

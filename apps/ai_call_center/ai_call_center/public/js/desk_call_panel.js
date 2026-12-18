@@ -250,7 +250,8 @@
       refs.mute.textContent = current.micOn ? TEXT.mute : TEXT.unmute;
       refs.hold.textContent = current.hold ? TEXT.resume : TEXT.hold;
       refs.join.disabled = live || busy || Boolean(secureError) || !config || !view;
-      refs.mute.disabled = !live || busy;
+      // On hold the server has already revoked the staff microphone (floor-control.md), so mute is disabled.
+      refs.mute.disabled = !live || busy || current.hold === true;
       refs.hold.disabled = !live || busy;
       refs.returnToAi.disabled = !live || busy;
       refs.hangUp.disabled = !live || busy;

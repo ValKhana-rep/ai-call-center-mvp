@@ -12,6 +12,7 @@
 		`${ASSET}call/vendor/livekit-client.umd.js`,
 		`${ASSET}call/acc-call-core.js`,
 		`${ASSET}desk_call_panel.js`,
+		"/assets/ai_call_center/css/desk_call_panel.css",
 	];
 	const SECTION_LABEL = __("AI receptionist call");
 	let assets = null;
