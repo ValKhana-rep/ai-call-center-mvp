@@ -1,3 +1,12 @@
+## Unreleased: harness spend cap (S2-7 Sol r12, PR #120)
+
+- Spend cap for the acc-ah-protocol call campaign: fixed per-call ceiling C, reservation R = C + shared, admission on the 6.50 stop line and the 7.50 hard cap with breach allowance A. A stays null until the model's input window is cited, so nothing is admitted yet.
+- Settlement in one locked write: charge = max(room-bound measured usage, minutes x rate) + shared reserve; missing evidence charges R.
+- Canary gate until round-1 AH-01 passes; `--accept-canary` for an owner-accepted failed canary.
+- Room binding for usage, budget, spend-stop and call-log records; provider-stop halt marker written at observation; `--resolve-halt-marker`.
+- Redaction: the first unquoted path masks to the end of the line, URLs included.
+- The worker spend guard (`spend.py`) and the provider parameters are not in this change, so live calls stay refused.
+
 # Changelog — v1.3 (2026-11-29)
 
 Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026-11-29 (document 14). MVP functional scope and business requirements are unchanged; requirement and scenario IDs preserved; scenario text re-expressed for v1.3 components or the Slim ARCH-01 decision where noted (e.g. E2E-09, E2E-26, E2E-33, E2E-35); component choices are replaced. Security requirements are unchanged **except one recorded deviation**: the v1.2 rule that machine credentials expire within 60 minutes cannot be met natively because Frappe API keys do not expire; this is accepted as residual risk with a rotation cadence and a revisit trigger before real data (ADR-032, docs 04 and 12).

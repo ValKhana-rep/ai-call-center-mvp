@@ -34,8 +34,8 @@ const PLACEHOLDER = /\u0000(\d+)\u0000/g;
 //   3. DOUBLE QUOTES: a path start right after a double quote ends at the next double quote ONLY when that double quote is
 //      the last one on the line (so the span itself holds no double quote). Any other double-quoted path start is masked to
 //      the end of the line. Also before URL extraction;
-//   4. an unquoted path is masked to the end of the line, commas and other path punctuation included (over-masking is
-//      accepted). This free-text span stops at a URL placeholder, so a network URL after an unquoted path is kept.
+//   4. an unquoted path is masked to the end of the line, commas, other path punctuation and network URLs included
+//      (over-masking is accepted). A network URL is kept only when it lies wholly before the first path start.
 // Complete spans are matched first; the registered prefixes are applied afterwards, so they cannot split a longer path.
 const PATH_START_SRC = String.raw`(?:(?<![^\s"'=(])\/(?=\S)|(?<![A-Za-z])[A-Za-z]:[\\\/]|(?<![^\s"'=(])\\\\(?=[^\\\s]))`;
 const PATH_START = new RegExp(PATH_START_SRC);
@@ -43,7 +43,7 @@ const WHOLE_WIN = /^(?:[A-Za-z]:[\\/]|\\\\(?=[^\\\s]))[^\r\n]*$/;
 const LINE = /[^\r\n]+/g;
 const DQ_CLOSED = new RegExp(String.raw`(?<=")${PATH_START_SRC}[^"\r\n]*(?="[^"\r\n]*(?:[\r\n]|$))`, "g");
 const DQ_TO_EOL = new RegExp(String.raw`(?<=")${PATH_START_SRC}[^\r\n]*`, "g");
-const FREE = new RegExp(String.raw`${PATH_START_SRC}[^\r\n\u0000]*`, "g");
+const FREE = new RegExp(String.raw`${PATH_START_SRC}[^\r\n]*`, "g");
 
 export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
   const secrets = [...new Set(secretValues.filter((s) => typeof s === "string" && s.length >= 6))]
@@ -77,21 +77,8 @@ export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
     // 3. Double-quoted: closed by the last double quote on the line, otherwise to the end of the line.
     out = out.replace(DQ_CLOSED, mask);
     out = out.replace(DQ_TO_EOL, mask);
-    // 4. Unquoted, with network URLs set aside. A whitespace-delimited token that starts an absolute path and contains a
-    // network URL after that start is a path token: the path start takes precedence, so the whole rest of the token is
-    // masked (error opening /tmp/foo-http://private-name.example/contact.wav -> error opening [PATH]). A standalone URL
-    // token has no path start, so it keeps the URL handling below.
-    // The masked span runs to the end of the line, as the unquoted path rule does (over-masking accepted).
-    out = out.replace(LINE, (line) => {
-      for (const m of line.matchAll(/\S+/g)) {
-        const start = PATH_START.exec(m[0]);
-        const url = URL_HINT.exec(m[0]);
-        if (!start || !url || url.index <= start.index) continue;
-        replacements += 1;
-        return line.slice(0, m.index + start.index) + "[PATH]";
-      }
-      return line;
-    });
+    // 4. Unquoted: the first path start masks to the end of the line, network URLs included (finding 5). URLs are set
+    // aside first, so a URL before the path survives; a URL after a path start is swallowed by the path span and never restored.
     const urls = [];
     out = out.replace(URL_SPAN, (m) => { urls.push(m); return `\u0000${urls.length - 1}\u0000`; });
     out = out.replace(FREE, mask);

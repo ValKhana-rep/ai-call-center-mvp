@@ -16,7 +16,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync, openSync, closeSyn
 import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import { STOP_RULE_NAMES } from "./stoprules.mjs";
-import { AH_CAMPAIGN, AH_COST_EPSILON, LEGACY_CAMPAIGN_ID, roundUsd, roundMinutes } from "./campaigns.mjs";
+import { AH_CAMPAIGN, AH_COST_EPSILON, AH_SPEND, LEGACY_CAMPAIGN_ID, roundUsd, roundMinutes, reservedCallUsd, sharedReserveUsd, breachAllowanceUsd } from "./campaigns.mjs";
 
 export class CallCapReached extends Error {}
 
@@ -253,35 +253,32 @@ export function settleRun(path, reservationId, { stopRule = null, logComplete })
 }
 
 // ---- acc-ah-protocol campaign -------------------------------------------------------------------------
-// A separate ledger shape: `campaign: "acc-ah-protocol"`, cap 34 (32 protocol calls + a re-run reserve of 2), no
-// call1 binding (the Azure Haven campaign starts fresh), per-round counts, Gemini-active `minutes_used`, and
-// `est_cost_usd`. Every reservation is costed at its worst case before a token is minted. The reserved interval is the
-// scenario cap PLUS the shutdown margin (AH_CAMPAIGN.shutdownMarginSeconds): the harness hard-closes the room and
-// browser at the end of the scenario cap, and the margin is the time left for shutdown. Nothing here calls a provider.
+// A separate ledger shape: `campaign: "acc-ah-protocol"`, cap 34 (32 protocol calls + a re-run reserve of 2), no call1 binding,
+// per-round counts, Gemini-active `minutes_used`, and `est_cost_usd`. Nothing here calls a provider.
 //
-// Round sub-cap (finding 2). Each round 1-4 holds at most AH_CAMPAIGN.roundSubCap (8) PROTOCOL reservations. A re-run is
-// not a protocol slot: it counts only against the re-run reserve of 2, and it must repeat the failed entry's round AND
-// call id, so changing the round in the environment cannot move it.
+// Spend cap (S2-7 Sol r12, spec section 1). Every reservation is R = C + shared (lib/campaigns.mjs reservedCallUsd, US$1.56).
+// Admission requires, on the reserved worst case:
+//   est + R < stopAndReportUsd (6.50)          the stop-and-report line, persisted as campaign_halt; and
+//   est + R + A <= hardStopUsd (7.50)          the hard cap, with the breach allowance A (two full-window turns).
+// est includes every open shared-cost reservation. A is null while the model's context window is unconfirmed, and then every
+// reservation is refused (ContextWindowUnconfirmed). The charge of a settled call is max(measured call usage, minutes x rate)
+// plus the shared reserve, in the same locked write that records the outcome and any halt. Missing evidence charges R.
 //
-// Stop lines (finding 4). A reservation whose projected spend reaches US$6.50 (or passes US$7.50), or whose projected
-// Gemini-active minutes pass 300, is refused, and the refusal is PERSISTED as `campaign_halt` under the ledger lock.
-// Every later reservation is refused while campaign_halt is present and `owner_resolution` is not a non-empty string.
-// The owner sets `owner_resolution` with `node run-call.mjs --clear-campaign-halt "<note>"` (clearAhCampaignHalt), or by
-// editing the ledger file by hand.
+// Canary gate (finding 2). Until the round-1 AH-01 canary has passed (state.canary.passed === true), the only admitted
+// reservations are the canary itself (round 1, not a re-run) and a re-run of that canary after an infra/harness pre-work failure.
+// Every other reservation throws CanaryRequired and records nothing. A failed canary with work started halts as canary-failed and
+// needs acceptCanary (the owner's --accept-canary, after Council review).
 //
-// Settlement (findings 1 and 3). The measured minutes are the real elapsed time from the reservation to settlement and
-// are never clamped to the reservation. Elapsed time beyond the reserved interval is HALTED: the real minutes are charged
-// and campaign_halt is recorded. A run whose shutdown or log coverage cannot be proven charges the worst case, holds the
-// reservation IN_PROGRESS, writes a halt marker, and records campaign_halt. A pre-work failure keeps re-run eligibility
-// ONLY with positive stop-rule coverage (logComplete true and no stop seen). Otherwise it is FAILED-STOP with
-// held_for_review true, and that entry can never be re-run.
+// Provider stops (finding 4). The run writes the halt marker BEFORE any other side effect (writeHaltMarker, no lock). The
+// reservation re-checks the marker inside the lock immediately before its write. resolveHaltMarker moves the marker into the
+// ledger as campaign_halt and removes the file.
 //
-// Re-runs (owner ruling 2026-12-18). A re-run is a dispatch that names the failed reservation it repeats (`rerunOf`).
-// It is allowed ONLY when that entry is FAILED-STOP with `failure_reason` of `infra` or `harness`, `scenario_work_started
-// === false`, not held_for_review, and it has not already been re-run. At most 2 re-runs.
+// Room binding (finding 3) is enforced by the caller: the usage and call-log watchers accept only records for the dispatched room.
+//
+// Stop lines and re-runs are as before: a re-run names the FAILED-STOP entry it repeats (rerunOf), it is allowed only for an
+// infra/harness failure with no scenario work and positive coverage, and at most 2 re-runs are used.
 
-// Refused because the reservation would reach the US$6.50 stop line or the 300-minute cap. The campaign pauses for an
-// owner report. The call is not dispatched and is not counted. The refusal persists campaign_halt.
+// Refused because the reservation would reach the US$6.50 stop line. The campaign pauses for an owner report.
 export class CampaignStopAndReport extends Error {}
 // Refused because the reservation would pass the US$7.50 hard cap. Never reached through a reservation.
 export class CampaignHardStop extends Error {}
@@ -289,6 +286,12 @@ export class CampaignHardStop extends Error {}
 export class RoundSubCapReached extends Error {}
 // Refused because the ledger holds campaign_halt and no owner_resolution has been set.
 export class CampaignHalted extends Error {}
+// Refused because the canary gate is closed: only the round-1 AH-01 canary (and its re-run) may reserve.
+export class CanaryRequired extends Error {}
+// Refused because the model's input context window (AH_SPEND.modelContextTokens) is not confirmed, so A is unknown.
+export class ContextWindowUnconfirmed extends Error {}
+// Refused because a finalized AH entry is not marked usage_reconciled (legacy entries only; every settle writes the marker).
+export class UnreconciledEntry extends Error {}
 
 // Failure reasons that may be re-run, and only when no scenario work started and coverage was positive.
 export const RERUN_REASONS = Object.freeze(new Set(["infra", "harness"]));
@@ -302,14 +305,26 @@ const AH_RATE = AH_CAMPAIGN.usdPerActiveMinute;
 const AH_RESERVED_MIN_SECONDS = AH_CAMPAIGN.minCallSeconds;
 const AH_RESERVED_MAX_SECONDS = AH_CAMPAIGN.maxCallSeconds + AH_CAMPAIGN.shutdownMarginSeconds;
 
-// Returns the worst-case minutes and US$ for one reserved interval (scenario cap plus shutdown margin).
-export function ahWorstCase({ worstCaseSeconds, extraUsd = 0 }) {
+// The worst case of one reserved interval (scenario cap plus shutdown margin): minutes, and R = C + shared in US$.
+export function ahWorstCase({ worstCaseSeconds }) {
   if (!Number.isInteger(worstCaseSeconds) || worstCaseSeconds < AH_RESERVED_MIN_SECONDS || worstCaseSeconds > AH_RESERVED_MAX_SECONDS) {
     throw new Error(`reserved interval must be ${AH_RESERVED_MIN_SECONDS}..${AH_RESERVED_MAX_SECONDS} seconds for ${AH_CAMPAIGN.id} (scenario cap plus the ${AH_CAMPAIGN.shutdownMarginSeconds} s shutdown margin); refusing`);
   }
-  if (!Number.isFinite(extraUsd) || extraUsd < 0) throw new Error("bounded extra charge must be a non-negative number; refusing");
   const minutes = roundMinutes(worstCaseSeconds / 60);
-  return { minutes, usd: roundUsd(minutes * AH_RATE + extraUsd), extraUsd: roundUsd(extraUsd) };
+  return { minutes, usd: reservedCallUsd(), callUsd: AH_SPEND.perCallCeilingUsd, sharedUsd: sharedReserveUsd() };
+}
+
+// The admission rule, pure. `estUsd` is the settled total plus every open shared reservation. Returns the verdict and the
+// projections. Throws ContextWindowUnconfirmed when the breach allowance is unknown (no reservation can be admitted then).
+export function admitAhProjection({ estUsd, reservedUsd = reservedCallUsd(), breachUsd = breachAllowanceUsd() }) {
+  if (!Number.isFinite(breachUsd)) {
+    throw new ContextWindowUnconfirmed("the model's input context window is not confirmed (AH_SPEND.modelContextTokens); every reservation is refused until it is cited");
+  }
+  const projected = roundUsd(estUsd + reservedUsd);
+  const hard = roundUsd(projected + breachUsd);
+  if (hard > AH_CAMPAIGN.hardStopUsd + AH_COST_EPSILON) return { verdict: "hard-stop", projected, hard };
+  if (projected >= AH_CAMPAIGN.stopAndReportUsd - AH_COST_EPSILON) return { verdict: "stop-and-report", projected, hard };
+  return { verdict: "admit", projected, hard };
 }
 
 // Fail closed: the AH ledger must name the campaign, hold integer counts, and carry the AH cap.
@@ -339,21 +354,9 @@ function withAhLedger(path, { refuseHalt }, fn) {
   }
 }
 
-// The next ledger state for one finalized entry. A halt replaces campaign_halt and clears any earlier owner_resolution,
-// so a new halt always needs a fresh owner resolution.
-function nextAhState(state, idx, entry, { minutesDelta, usdDelta, halt = null }) {
-  const next = {
-    ...state,
-    history: state.history.map((h, i) => (i === idx ? entry : h)),
-    minutes_used: roundMinutes(state.minutes_used + minutesDelta),
-    est_cost_usd: roundUsd(state.est_cost_usd + usdDelta),
-  };
-  if (halt) {
-    next.campaign_halt = halt;
-    delete next.owner_resolution;
-  }
-  return next;
-}
+// Open shared-cost reservations (IN_PROGRESS) and their total. They count in every projection and block call reservations.
+const openShared = (state) => (Array.isArray(state.shared_costs) ? state.shared_costs : []).filter((s) => s && s.status === IN_PROGRESS);
+const openSharedUsd = (state) => roundUsd(openShared(state).reduce((sum, s) => sum + s.usd, 0));
 
 // Read-only summary for the campaign runner and the cost report. Never writes.
 export function summarizeAhLedger(path) {
@@ -374,7 +377,9 @@ export function summarizeAhLedger(path) {
     minutes_used: state.minutes_used,
     minutes_remaining: roundMinutes(AH_CAMPAIGN.geminiMinutesCap - state.minutes_used),
     est_cost_usd: state.est_cost_usd,
+    open_shared_usd: openSharedUsd(state),
     stop_and_report_usd_remaining: roundUsd(AH_CAMPAIGN.stopAndReportUsd - state.est_cost_usd),
+    canary_passed: state.canary?.passed === true,
     campaign_halt: state.campaign_halt ?? null,
     owner_resolution: ownerResolved(state) ? state.owner_resolution : null,
     // A FAILED-STOP that a re-run has superseded (rerun_by set) no longer halts the campaign.
@@ -382,126 +387,15 @@ export function summarizeAhLedger(path) {
   };
 }
 
-// Sol r11 / Hydrogen r1-r2. A finalized AH entry is RECONCILED only when it carries usage_reconciled === true. Every finalize
-// writes usage_reconciled: false in the same write (legacy entries have no marker and are therefore unreconciled). A
-// reconciled entry's cost is the larger of the charged amount and its measured usage cost, never lower.
-export class UnreconciledEntry extends Error {}
+// Refuses while ANY finalized AH entry lacks the usage_reconciled marker (legacy entries only).
 const isUnreconciled = (h) => Boolean(h) && h.status !== IN_PROGRESS && h.usage_reconciled !== true;
-const unreconciledRemedy = (h) => `reservation ${h.reservation_id} (call ${h.call}) is finalized but not reconciled to its measured usage; run: node run-call.mjs --reconcile ${h.reservation_id}`;
-// Refuses while ANY finalized AH entry is unreconciled (a crash between settle and reconcile leaves one), naming the entry.
 export function assertAhReconciled(state) {
   const h = state.history.find(isUnreconciled);
-  if (h) throw new UnreconciledEntry(`${unreconciledRemedy(h)}; refusing`);
-}
-// The usage stamp a finalize writes: unreconciled, with the measured usage kept as evidence when the run had it.
-export const usageStamp = (usageUsd) => ({
-  usage_reconciled: false,
-  ...(typeof usageUsd === "number" && Number.isFinite(usageUsd) && usageUsd >= 0 ? { usage_evidence_usd: roundUsd(usageUsd) } : {}),
-});
-
-// One entry's reconciled state. The stop line is checked on the reconciled total (campaign_halt persisted).
-function reconciledState(state, idx, { usd, when, extra = {} }) {
-  const held = state.history[idx];
-  const charged = held.usd ?? 0;
-  const target = roundUsd(Math.max(charged, usd));
-  const delta = roundUsd(target - charged);
-  const entry = { ...held, usd: target, usage_reconciled: true, ...extra };
-  const next = { ...state, history: state.history.map((h, i) => (i === idx ? entry : h)), est_cost_usd: roundUsd(state.est_cost_usd + delta) };
-  if (next.est_cost_usd >= AH_CAMPAIGN.stopAndReportUsd - AH_COST_EPSILON && !next.campaign_halt) {
-    next.campaign_halt = {
-      kind: "stop-and-report",
-      reason: `reconciled cost US$${next.est_cost_usd} reaches the US$${AH_CAMPAIGN.stopAndReportUsd} stop line after measured usage of ${held.call}`,
-      call: held.call,
-      at: when,
-    };
-    delete next.owner_resolution;
-  }
-  return { next, target, delta };
+  if (h) throw new UnreconciledEntry(`reservation ${h.reservation_id} (call ${h.call}) is finalized without its usage record; refusing`);
 }
 
-// Reconciles one finalized AH call to its MEASURED cost: the total becomes max(charged, measuredUsd). Idempotent per entry.
-export function reconcileAhUsage(path, reservationId, { measuredUsd, when = new Date().toISOString() }) {
-  if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
-  if (!Number.isFinite(measuredUsd) || measuredUsd < 0) throw new Error("measured cost must be a non-negative number; refusing");
-  return withAhLedger(path, { refuseHalt: false }, (state) => {
-    const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
-    if (idx < 0) throw new Error("reservation id not found; refusing to reconcile");
-    const held = state.history[idx];
-    if (held.status === IN_PROGRESS) throw new Error("reservation is not finalized; refusing to reconcile");
-    if (held.usage_reconciled === true) return { reconciled: false, usd: held.usd, estCostUsd: state.est_cost_usd };
-    const { next, target, delta } = reconciledState(state, idx, { usd: measuredUsd, when, extra: { measured_usd: roundUsd(measuredUsd) } });
-    writeLedger(path, next);
-    return { reconciled: true, usd: target, delta, estCostUsd: next.est_cost_usd };
-  });
-}
-
-// Fail closed (owner): a settled AH call whose usage line is missing keeps its reservation as finalized and counted, charges
-// what was reserved, marks the entry reconciled as usage_missing and records campaign_halt (kind usage-missing).
-export function haltAhUsageMissing(path, reservationId, { when = new Date().toISOString() } = {}) {
-  if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
-  return withAhLedger(path, { refuseHalt: false }, (state) => {
-    const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
-    if (idx < 0) throw new Error("reservation id not found; refusing to halt");
-    const held = state.history[idx];
-    if (held.usage_reconciled === true) return { halted: false };
-    const entry = { ...held, usage_reconciled: true, usage_missing: true };
-    const next = {
-      ...state,
-      history: state.history.map((h, i) => (i === idx ? entry : h)),
-      campaign_halt: { kind: "usage-missing", reason: `no measured usage line for ${held.call}; cost is the reserved amount, the campaign is halted until an operator clear`, call: held.call, reservation_id: reservationId, at: when },
-    };
-    delete next.owner_resolution;
-    writeLedger(path, next);
-    return { halted: true };
-  });
-}
-
-// Operator recovery for an unreconciled entry (a crash between settle and reconcile, or a legacy entry). With the usage evidence
-// the run saved at settle, the entry reconciles exactly as reconcileAhUsage would. Without it, the CONSERVATIVE choice: the
-// entry is charged at the larger of its charge and its reserved worst case, marked usage_missing, and the campaign is halted
-// until an operator clear. Idempotent: a reconciled entry changes nothing.
-export function recoverAhEntry(path, reservationId, { when = new Date().toISOString() } = {}) {
-  if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
-  return withAhLedger(path, { refuseHalt: false }, (state) => {
-    const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
-    if (idx < 0) throw new Error("reservation id not found; refusing to recover");
-    const held = state.history[idx];
-    if (held.status === IN_PROGRESS) throw new Error("reservation is not finalized; refusing to recover");
-    if (held.usage_reconciled === true) return { recovered: false, mode: null, usd: held.usd, estCostUsd: state.est_cost_usd };
-    if (typeof held.usage_evidence_usd === "number") {
-      const { next, target } = reconciledState(state, idx, { usd: held.usage_evidence_usd, when, extra: { measured_usd: held.usage_evidence_usd, usage_source: "saved-evidence" } });
-      writeLedger(path, next);
-      return { recovered: true, mode: "evidence", usd: target, estCostUsd: next.est_cost_usd };
-    }
-    const worst = held.worst_case_usd ?? held.usd ?? 0;
-    const { next, target } = reconciledState(state, idx, { usd: worst, when, extra: { usage_missing: true, usage_source: "conservative-worst-case" } });
-    next.campaign_halt = { kind: "usage-missing", reason: `no saved usage evidence for ${held.call}; charged at its reserved worst case and halted until an operator clear`, call: held.call, reservation_id: reservationId, at: when };
-    delete next.owner_resolution;
-    writeLedger(path, next);
-    return { recovered: true, mode: "conservative", usd: target, estCostUsd: next.est_cost_usd };
-  });
-}
-
-// Refused because a call after the canary has no measured per-call bound in the ledger (Sol r11 finding 2).
-export class NoMeasuredBound extends Error {}
-
-// Sol r11 finding 2. The extra charge (above the planning rate) that a reservation must carry, from the measured bound of the
-// counted canary. The bound is scaled up linearly for a longer reserved interval (never down). Inside the lock.
-function measuredExtraUsd(state, callId, worstCaseSeconds, extraUsd) {
-  const afterCanary = callId !== AH_CAMPAIGN.canaryCallId && state.history.some((h) => h && h.call === AH_CAMPAIGN.canaryCallId);
-  if (!state.measured_bound) {
-    if (afterCanary) throw new NoMeasuredBound("no measured per-call cost bound in the ledger after the canary; the call is refused, not dispatched");
-    return extraUsd;
-  }
-  const b = state.measured_bound;
-  const scale = Math.max(1, (worstCaseSeconds / 60) / b.reserved_minutes);
-  const boundUsd = roundUsd(b.usd * scale);
-  const planning = ahWorstCase({ worstCaseSeconds, extraUsd: 0 }).usd;
-  return Math.max(extraUsd, roundUsd(Math.max(0, boundUsd - planning)));
-}
-
-// Sol r11 finding 1. Persists a provider stop observed BEFORE any reservation as campaign_halt, with NO call slot charged.
-// Every later invocation then refuses at reservation (CampaignHalted) until clearAhCampaignHalt names an owner resolution.
+// Persists a provider stop observed BEFORE any reservation as campaign_halt, with NO call slot charged. Every later invocation
+// then refuses at reservation (CampaignHalted) until clearAhCampaignHalt names an owner resolution.
 export function recordAhProviderStop(path, { rule, when = new Date().toISOString() }) {
   if (!STOP_RULES.has(rule)) throw new Error("unknown stop rule; refusing to record the provider stop");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
@@ -515,13 +409,13 @@ export function recordAhProviderStop(path, { rule, when = new Date().toISOString
   });
 }
 
-// The explicit operator clear (Sol r11 finding 1): sets owner_resolution on an existing campaign_halt. Refused when the
-// halt marker file exists (that marker needs its own review) and when a reservation is in progress. Never charges a call.
+// The explicit operator clear: sets owner_resolution on an existing campaign_halt. Refused when the halt marker file exists
+// (that marker needs resolveHaltMarker first) and when a reservation is in progress. Never charges a call.
 export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOString() } = {}) {
   if (typeof resolution !== "string" || resolution.trim().length < 8) {
     throw new Error("owner resolution must be a sentence of at least 8 characters; refusing to clear the halt");
   }
-  if (existsSync(haltPathFor(path))) throw new Error("halt marker file present; review and remove it first; refusing to clear");
+  if (existsSync(haltPathFor(path))) throw new Error("halt marker file present; resolve it with --resolve-halt-marker first; refusing to clear");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
     if (state.history.some((h) => h && h.status === IN_PROGRESS)) throw new Error("a reservation is in progress; refusing to clear");
     assertAhReconciled(state);
@@ -531,41 +425,109 @@ export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOS
   });
 }
 
-// Sol r11 finding 2. Records the MEASURED per-call bound from the DONE canary (AH-01) and its recorded usage. Written once:
-// a second call returns the existing bound. The bound is never below the canary's own charge.
-export function recordAhMeasuredBound(path, reservationId, { callId, usd, reservedMinutes, when = new Date().toISOString() }) {
-  if (callId !== AH_CAMPAIGN.canaryCallId) throw new Error(`measured bound is recorded from the ${AH_CAMPAIGN.canaryCallId} canary only; refusing`);
-  if (!Number.isFinite(usd) || usd < 0) throw new Error("measured bound must be a non-negative number; refusing");
-  if (!Number.isFinite(reservedMinutes) || reservedMinutes <= 0) throw new Error("reserved minutes must be positive; refusing");
+// Moves a provider stop from the halt marker file into the ledger (finding 4). The marker is recorded in
+// state.halt_marker_history; campaign_halt is set from it when no unresolved campaign_halt exists; then the file is renamed.
+// Refused without a note of at least 8 characters.
+export function resolveHaltMarker(path, note, { when = new Date().toISOString() } = {}) {
+  if (typeof note !== "string" || note.trim().length < 8) throw new Error("resolution note must be a sentence of at least 8 characters; refusing");
+  const halt = haltPathFor(path);
+  if (!existsSync(halt)) return { resolved: false, marker: null };
   return withAhLedger(path, { refuseHalt: false }, (state) => {
-    if (state.measured_bound) return { recorded: false, usd: state.measured_bound.usd, reason: "measured bound already recorded" };
-    const held = state.history.find((h) => h && h.reservation_id === reservationId);
-    if (!held || held.call !== AH_CAMPAIGN.canaryCallId || held.status !== DONE) {
-      throw new Error("measured bound needs the DONE canary reservation; refusing");
+    const marker = JSON.parse(readFileSync(halt, "utf8"));
+    const history = [...(Array.isArray(state.halt_marker_history) ? state.halt_marker_history : []), { ...marker, resolution: note.trim(), resolved_at: when }];
+    const next = { ...state, halt_marker_history: history };
+    if (!next.campaign_halt) {
+      next.campaign_halt = { kind: String(marker.reason ?? "halt-marker"), reason: `halt marker resolved into the ledger (${String(marker.reason ?? "unknown")})`, rule: marker.rule ?? null, at: when };
+      delete next.owner_resolution;
     }
-    const bound = roundUsd(Math.max(usd, held.usd ?? 0));
-    writeLedger(path, {
-      ...state,
-      measured_bound: { usd: bound, reserved_minutes: roundMinutes(reservedMinutes), source_call: AH_CAMPAIGN.canaryCallId, source_reservation: reservationId, at: when },
-    });
-    return { recorded: true, usd: bound };
+    writeLedger(path, next);
+    renameSync(halt, `${halt}.resolved-${when.replace(/[^0-9A-Za-z]/g, "")}`);
+    return { resolved: true, marker };
   });
 }
 
-// Reserves one acc-ah-protocol call. Refuses (throws, records nothing) when: the halt marker exists, campaign_halt is
-// present without owner_resolution (CampaignHalted), an entry is IN_PROGRESS, an unresolved FAILED-STOP entry exists (a
-// re-run of exactly that entry is the only exception), the 34-dispatch cap is reached, the 32 protocol calls are used up
-// (a non-re-run only), the re-run reserve of 2 is used up or the re-run names an entry that is not eligible or is not the
-// same call id AND round, the round already holds 8 protocol calls (non-re-runs, every round 1-4), the projected cost
-// reaches US$6.50 (CampaignStopAndReport) or passes US$7.50 (CampaignHardStop), or the projected Gemini minutes pass 300
-// (CampaignStopAndReport). The stop-and-report and hard-stop refusals also persist campaign_halt under the lock.
-// `worstCaseSeconds` is the RESERVED interval: the scenario cap plus the shutdown margin.
-// `rerunOf` is the reservation_id of the failed entry being repeated. Returns
-// { calls, reservationId, worst: { minutes, usd }, minutesUsed, estCostUsd, rerun }.
-export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd = 0, rerunOf = null, when = new Date().toISOString() }) {
+// Explicit owner acceptance of a failed canary (spec section 3.4, --accept-canary). Sets canary.passed and clears only the
+// canary-failed halt. Refused while a reservation is in progress or the halt marker exists.
+export function acceptCanary(path, note, { when = new Date().toISOString() } = {}) {
+  if (typeof note !== "string" || note.trim().length < 8) throw new Error("accept-canary note must be a sentence of at least 8 characters; refusing");
+  if (existsSync(haltPathFor(path))) throw new Error("halt marker file present; resolve it first; refusing to accept the canary");
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    if (!state.canary) throw new Error("no canary is recorded in the ledger; refusing to accept");
+    if (state.history.some((h) => h && h.status === IN_PROGRESS)) throw new Error("a reservation is in progress; refusing to accept the canary");
+    const next = { ...state, canary: { ...state.canary, passed: true, owner_acceptance: { note: note.trim(), at: when } } };
+    if (state.campaign_halt?.kind === "canary-failed") {
+      delete next.campaign_halt;
+      delete next.owner_resolution;
+    }
+    writeLedger(path, next);
+    return { accepted: true, canary: next.canary };
+  });
+}
+
+// Shared one-time costs (spec section 3.5). A shared reservation is IN_PROGRESS until settled, counts in every projection and
+// blocks call reservations. Settling charges the measured cost, or the full reserve when none is measured.
+export const SHARED_COST_KINDS = Object.freeze(new Set(["tts-lines", "wren-extra"]));
+export function reserveAhSharedCost(path, { kind, usd, contextTokens = AH_SPEND.modelContextTokens, when = new Date().toISOString() }) {
+  if (!SHARED_COST_KINDS.has(kind)) throw new Error("unknown shared cost kind; refusing");
+  if (!Number.isFinite(usd) || usd <= 0) throw new Error("shared cost must be a positive number; refusing");
+  return withAhLedger(path, { refuseHalt: true }, (state) => {
+    if (state.campaign_halt && !ownerResolved(state)) throw new CampaignHalted(`campaign halted (${state.campaign_halt.kind}); owner resolution required; refusing`);
+    if (state.history.some((h) => h && h.status === IN_PROGRESS)) throw new Error("a call reservation is in progress; refusing a shared cost");
+    if (openShared(state).length > 0) throw new Error("a shared cost is already in progress; refusing");
+    assertAhReconciled(state);
+    const reserved = roundUsd(usd);
+    const { verdict, projected } = admitAhProjection({ estUsd: roundUsd(state.est_cost_usd), reservedUsd: reserved, breachUsd: breachAllowanceUsd(contextTokens) });
+    if (verdict !== "admit") {
+      const next = { ...state, campaign_halt: { kind: "stop-and-report", reason: `shared cost ${kind} projected US$${projected}: ${verdict}`, at: when } };
+      delete next.owner_resolution;
+      writeLedger(path, next);
+      throw verdict === "hard-stop" ? new CampaignHardStop("shared cost passes the hard stop; refused") : new CampaignStopAndReport("shared cost reaches the stop line; refused");
+    }
+    const id = randomUUID();
+    writeLedger(path, { ...state, shared_costs: [...(state.shared_costs ?? []), { id, kind, usd: reserved, status: IN_PROGRESS, reserved_at: when }] });
+    return { id, usd: reserved };
+  });
+}
+
+export function settleAhSharedCost(path, id, { measuredUsd = null, when = new Date().toISOString() } = {}) {
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    const list = Array.isArray(state.shared_costs) ? state.shared_costs : [];
+    const idx = list.findIndex((s) => s && s.id === id);
+    if (idx < 0) throw new Error("shared cost id not found; refusing to settle");
+    const held = list[idx];
+    if (held.status !== IN_PROGRESS) throw new Error("shared cost is not in progress; refusing to settle again");
+    const charge = measuredUsd !== null && Number.isFinite(measuredUsd) && measuredUsd >= 0 ? roundUsd(measuredUsd) : held.usd;
+    const est = roundUsd(state.est_cost_usd + charge);
+    const next = {
+      ...state,
+      est_cost_usd: est,
+      shared_costs: list.map((s, i) => (i === idx ? { ...held, status: DONE, measured_usd: measuredUsd, charged_usd: charge, settled_at: when } : s)),
+    };
+    if (est >= AH_CAMPAIGN.stopAndReportUsd - AH_COST_EPSILON && !next.campaign_halt) {
+      next.campaign_halt = { kind: "stop-and-report", reason: `shared cost ${held.kind} settled; total US$${est} reaches the stop line`, at: when };
+      delete next.owner_resolution;
+    }
+    writeLedger(path, next);
+    return { charged: charge, estCostUsd: est };
+  });
+}
+
+// Reserves one acc-ah-protocol call. Refuses (throws, records nothing) when: the model's context window is unconfirmed
+// (ContextWindowUnconfirmed); the halt marker exists; campaign_halt is present without owner_resolution (CampaignHalted); a
+// reservation or a shared cost is IN_PROGRESS; the canary gate is closed and this is not the canary or its re-run (CanaryRequired);
+// an unresolved FAILED-STOP exists (a re-run of exactly that entry is the only exception); the 34-dispatch cap, the 32 protocol
+// calls, the re-run reserve or the round sub-cap is used up; a re-run names an entry that is not eligible; the projection
+// reaches US$6.50 (CampaignStopAndReport) or passes US$7.50 with the breach allowance (CampaignHardStop); or the projected
+// Gemini minutes pass 300 (CampaignStopAndReport). The stop refusals persist campaign_halt under the lock.
+// `worstCaseSeconds` is the RESERVED interval: the scenario cap plus the shutdown margin. `rerunOf` names the failed entry.
+export function reserveAhCall(path, { callId, round, worstCaseSeconds, rerunOf = null, contextTokens = AH_SPEND.modelContextTokens, when = new Date().toISOString() }) {
   if (typeof callId !== "string" || callId.length === 0) throw new Error("call id is required; refusing");
   if (!Number.isInteger(round) || round < 1 || round > AH_CAMPAIGN.rounds) throw new Error(`round must be 1..${AH_CAMPAIGN.rounds}; refusing`);
-  ahWorstCase({ worstCaseSeconds, extraUsd }); // argument check only: the costed value is set under the lock (measured bound)
+  ahWorstCase({ worstCaseSeconds }); // argument check; the costed value is the fixed R
+  const breachUsd = breachAllowanceUsd(contextTokens);
+  if (breachUsd === null) {
+    throw new ContextWindowUnconfirmed("the model's input context window is not confirmed (AH_SPEND.modelContextTokens); every reservation is refused");
+  }
   const isRerun = rerunOf !== null && rerunOf !== undefined;
   if (isRerun && (typeof rerunOf !== "string" || rerunOf.length === 0)) throw new Error("re-run names no reservation id; refusing");
   return withAhLedger(path, { refuseHalt: true }, (state) => {
@@ -575,8 +537,8 @@ export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd 
     if (state.history.some((h) => h && h.status === IN_PROGRESS)) {
       throw new Error("a reservation is in progress (another runner, or a run that did not finalize); refusing to reserve a call");
     }
+    if (openShared(state).length > 0) throw new Error("a shared cost is in progress; refusing to reserve a call");
     assertAhReconciled(state);
-    // Unresolved FAILED-STOP entries halt the campaign. Only a re-run of the single eligible entry gets past this.
     const unresolved = state.history.filter((h) => h && h.status === FAILED_STOP && !h.rerun_by);
     const reruns = state.history.filter(isRerunEntry).length;
     let target = null;
@@ -588,9 +550,7 @@ export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd 
       }
       if (target.call !== callId) throw new Error("re-run must repeat the same call id; refusing to reserve a call");
       if (target.round !== round) throw new Error("re-run must repeat the same round as the failed call; refusing to reserve a call");
-      if (reruns >= AH_CAMPAIGN.rerunReserve) {
-        throw new CallCapReached(`re-run reserve of ${AH_CAMPAIGN.rerunReserve} used; no further re-runs`);
-      }
+      if (reruns >= AH_CAMPAIGN.rerunReserve) throw new CallCapReached(`re-run reserve of ${AH_CAMPAIGN.rerunReserve} used; no further re-runs`);
       if (unresolved.some((h) => h !== target)) {
         throw new Error("call counter holds a FAILED-STOP entry; campaign halted for owner review; refusing to reserve a call");
       }
@@ -601,31 +561,36 @@ export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd 
       if (state.calls - reruns >= AH_CAMPAIGN.protocolCalls) {
         throw new CallCapReached(`protocol calls ${AH_CAMPAIGN.protocolCalls} reached; only a re-run may dispatch; no further live calls`);
       }
-      // Every round 1-4 holds at most roundSubCap protocol calls. A re-run is not a protocol slot (checked above).
       const protocolInRound = state.history.filter((h) => h && h.round === round && !isRerunEntry(h)).length;
       if (protocolInRound >= AH_CAMPAIGN.roundSubCap) {
         throw new RoundSubCapReached(`round ${round} sub-cap ${AH_CAMPAIGN.roundSubCap} protocol calls reached; refusing`);
       }
     }
     if (state.calls >= AH_CAMPAIGN.hardCalls) throw new CallCapReached(`call cap ${AH_CAMPAIGN.hardCalls} reached; no further live calls`);
-    // Sol r11 finding 2: after the canary, every reservation is costed with the MEASURED per-call bound (never the planning
-    // rate alone). Refused with no bound in the ledger; nothing is recorded on that refusal.
-    const worst = ahWorstCase({ worstCaseSeconds, extraUsd: measuredExtraUsd(state, callId, worstCaseSeconds, extraUsd) });
-    // Stop-and-report triggers persist campaign_halt under this lock before the refusal is thrown.
+    // Canary gate (finding 2). While the canary has not passed, only the canary (round 1, first non-re-run AH-01) or its authorized
+    // re-run may reserve. Nothing is recorded on a refusal.
+    if (state.canary?.passed !== true) {
+      const canaryFirst = callId === AH_CAMPAIGN.canaryCallId && round === 1 && !isRerun
+        && !state.history.some((h) => h && h.call === AH_CAMPAIGN.canaryCallId && h.round === 1 && !isRerunEntry(h));
+      const canaryRerun = isRerun && target !== null && target.call === AH_CAMPAIGN.canaryCallId && target.round === 1;
+      if (!canaryFirst && !canaryRerun) {
+        throw new CanaryRequired("the canary has not passed: only the round-1 AH-01 canary (or its authorized re-run) may reserve; refusing");
+      }
+    }
+    const worst = ahWorstCase({ worstCaseSeconds });
     const persistHalt = (reason) => {
       const next = { ...state, campaign_halt: { kind: "stop-and-report", reason, call: callId, at: new Date().toISOString() } };
-      delete next.owner_resolution; // a new halt always needs a fresh owner resolution
+      delete next.owner_resolution;
       writeLedger(path, next);
     };
-    const projectedUsd = roundUsd(state.est_cost_usd + worst.usd);
-    if (projectedUsd > AH_CAMPAIGN.hardStopUsd + AH_COST_EPSILON) {
-      const reason = `projected cost US$${projectedUsd} passes the US$${AH_CAMPAIGN.hardStopUsd} hard stop`;
+    const { verdict, projected, hard } = admitAhProjection({ estUsd: roundUsd(state.est_cost_usd + openSharedUsd(state)), reservedUsd: worst.usd, breachUsd });
+    if (verdict === "hard-stop") {
+      const reason = `projected cost US$${projected} with breach allowance US$${hard} passes the US$${AH_CAMPAIGN.hardStopUsd} hard stop`;
       persistHalt(reason);
       throw new CampaignHardStop(`${reason}; call refused, not dispatched`);
     }
-    // Reaches OR exceeds the stop line: a projection of exactly US$6.50 is refused.
-    if (projectedUsd >= AH_CAMPAIGN.stopAndReportUsd - AH_COST_EPSILON) {
-      const reason = `projected cost US$${projectedUsd} reaches the US$${AH_CAMPAIGN.stopAndReportUsd} stop line`;
+    if (verdict === "stop-and-report") {
+      const reason = `projected cost US$${projected} reaches the US$${AH_CAMPAIGN.stopAndReportUsd} stop line`;
       persistHalt(reason);
       throw new CampaignStopAndReport(`${reason}; stop and report, call not dispatched`);
     }
@@ -645,12 +610,15 @@ export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd 
       worst_case_seconds: worstCaseSeconds,
       worst_case_minutes: worst.minutes,
       worst_case_usd: worst.usd,
-      extra_usd: worst.extraUsd,
+      ceiling_usd: worst.callUsd,
+      shared_reserve_usd: worst.sharedUsd,
+      breach_allowance_usd: breachUsd,
       ...(isRerun ? { rerun_of: rerunOf, rerun_index: reruns + 1 } : {}),
     };
-    // A re-run marks the failed entry as repeated, so it no longer halts the campaign.
     const history = state.history.map((h) => (target && h === target ? { ...h, rerun_by: reservationId } : h));
     const next = { ...state, calls: state.calls + 1, history: [...history, entry] };
+    // Finding 4: the reservation re-checks the halt marker inside the lock, immediately before its write.
+    if (existsSync(haltPathFor(path))) throw new CampaignHalted("halt marker appeared while reserving; refusing to reserve a call");
     writeLedger(path, next);
     return {
       calls: next.calls,
@@ -663,14 +631,27 @@ export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd 
   });
 }
 
-// Finalizes one AH reservation by id. `minutes` is the measured Gemini-active time. It is NOT clamped to the reservation:
-// a measurement above the reserved worst case is refused, unless `overrunHalt` is set. With `overrunHalt`, the real
-// minutes are charged, the entry becomes HALTED and campaign_halt is recorded. No measurement (null) charges the full
-// reserved worst case. The charge is minutes x planning rate plus the reserved bounded extra. A FAILED-STOP keeps the call
-// counted and halts the campaign. `failure: { reason, scenarioWorkStarted, heldForReview }` may accompany a FAILED-STOP:
-// only reason `infra` or `harness`, scenarioWorkStarted === false and not heldForReview makes the call re-runnable.
-// A pre-work failure with no stop rule is the one FAILED-STOP that has no rule. Any other FAILED-STOP needs a rule.
-export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, failure = null, overrunHalt = false, haltReason = null, usageUsd = null, when = new Date().toISOString() }) {
+// The canary record and its pass rule (finding 2). Passed only for a DONE canary with a measured call usage, no stop, no spend
+// stop, no overrun, no missing usage, a prompt within the cap and generations within the turn limit. A pre-work infra or harness
+// failure keeps the canary re-runnable (no halt); any other failed canary halts as canary-failed.
+function canaryOutcome({ call, round, status, rule, hasUsage, spendStop, overrun, unproven, evidence, failure, heldForReview }) {
+  if (call !== AH_CAMPAIGN.canaryCallId || round !== 1) return null;
+  const passed = status === DONE && !rule && hasUsage && !spendStop && !overrun && !unproven
+    && (evidence?.maxPrompt ?? Infinity) <= AH_SPEND.contextCapTokens
+    && (evidence?.generations ?? Infinity) <= AH_SPEND.maxModelTurns;
+  const rerunnable = status === FAILED_STOP && !rule && failure !== null && RERUN_REASONS.has(failure.reason)
+    && failure.scenarioWorkStarted === false && !heldForReview;
+  return { passed, rerunnable };
+}
+
+// Finalizes one AH reservation by id, in ONE locked write (spec section 3.4). `minutes` is the measured Gemini-active time, not
+// clamped to the reservation: above it the entry is HALTED when `overrunHalt` is set (otherwise refused). `measuredUsd` is the
+// room-bound measured call usage (null when none): the call is charged max(measuredUsd, minutes x rate) plus the shared reserve;
+// without it the reserved worst case R is charged and the entry is usage_missing. `spendStop` is the worker's guard reason.
+// Halts recorded in the same write, first that applies: HALTED (overrun or unproven), ceiling-breach (call charge above C),
+// usage-missing (no usage evidence, for a run that started scenario work), spend-stop, canary-failed, stop-and-report (total at or
+// above 6.50). A FAILED-STOP keeps the call counted. `failure: { reason, scenarioWorkStarted, heldForReview }` accompanies a FAILED-STOP.
+export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, failure = null, overrunHalt = false, haltReason = null, measuredUsd = null, spendStop = null, evidence = null, when = new Date().toISOString() }) {
   if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
   if (status !== DONE && status !== FAILED_STOP) throw new Error("unknown reservation status; refusing to finalize");
   if (failure !== null && (typeof failure !== "object" || typeof failure.reason !== "string" || failure.reason.length === 0
@@ -684,59 +665,127 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
   if (minutes !== null && minutes !== undefined && (!Number.isFinite(minutes) || minutes < 0)) {
     throw new Error("measured minutes must be a non-negative number; refusing to finalize");
   }
+  if (measuredUsd !== null && (!Number.isFinite(measuredUsd) || measuredUsd < 0)) throw new Error("measured usage must be a non-negative number; refusing to finalize");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
     const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
     if (idx < 0) throw new Error("reservation id not found; refusing to finalize");
     const held = state.history[idx];
     if (held.status !== IN_PROGRESS) throw new Error("reservation is not in progress; refusing to finalize again");
     if (held.charged_worst_case === true) throw new Error("reservation was held at worst case; owner resolution required, refusing to finalize");
-    // No measurement (null) charges the full reserved worst case: never an under-count.
     const measured = minutes ?? held.worst_case_minutes;
     const overrun = measured > held.worst_case_minutes + AH_COST_EPSILON;
     if (overrun && !overrunHalt) throw new Error("measured minutes exceed the reserved worst case; refusing to finalize");
-    const m = roundMinutes(measured);
-    const usd = roundUsd(m * AH_RATE + held.extra_usd);
+    const unproven = Boolean(haltReason);
+    // An unproven run (haltReason) is charged its reserved minutes unless it overran, which records the real minutes (finding 1).
+    const m = roundMinutes(unproven && !overrun ? held.worst_case_minutes : measured);
+    const sharedUsd = held.shared_reserve_usd ?? sharedReserveUsd();
+    const hasUsage = measuredUsd !== null;
+    const callUsd = hasUsage ? roundUsd(Math.max(measuredUsd, m * AH_RATE)) : null;
+    const usd = hasUsage ? roundUsd(callUsd + sharedUsd) : held.worst_case_usd;
+    const usageMissing = !hasUsage;
+    const heldForReview = failure?.heldForReview === true;
+    const usageStamp = { usage_reconciled: true, ...(hasUsage ? { measured_usd: callUsd } : {}), ...(usageMissing ? { usage_missing: true } : {}) };
+    const evidenceStamp = evidence ? {
+      evidence: {
+        max_prompt: evidence.maxPrompt ?? null,
+        generations: evidence.generations ?? null,
+        events: evidence.events ?? null,
+        foreign_records: evidence.foreignRecords ?? 0,
+        worker_stop: spendStop ?? null,
+      },
+    } : {};
+    let halt = null;
+    let entry;
     if (overrun) {
-      // Finding 1: elapsed time past the reserved interval is charged as measured (not clamped) and halts the campaign.
       const reason = `measured ${m} min exceeds the reserved ${held.worst_case_minutes} min; the call ran past its reservation`;
-      // The provider stop (rule) stays on the entry: the ledger then shows both the stop and the overrun.
-      const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason, ...(rule ? { stop_rule: rule } : {}), ...usageStamp(usageUsd) };
-      const halt = { kind: "HALTED", reason, call: held.call, reservation_id: reservationId, at: when };
-      writeLedger(path, nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd, halt }));
-      return { call: held.call, minutes: m, usd, status: HALTED, minutesUsed: roundMinutes(state.minutes_used + m), estCostUsd: roundUsd(state.est_cost_usd + usd) };
+      entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason, ...(rule ? { stop_rule: rule } : {}), ...usageStamp, ...evidenceStamp };
+      halt = { kind: HALTED, reason, call: held.call, reservation_id: reservationId, at: when };
+    } else {
+      entry = {
+        ...held,
+        status,
+        minutes: m,
+        usd,
+        ...(status === FAILED_STOP
+          ? {
+            stopped_at: when,
+            stop_rule: rule,
+            ...(failure ? {
+              failure_reason: failure.reason,
+              scenario_work_started: failure.scenarioWorkStarted ?? null,
+              ...(heldForReview ? { held_for_review: true } : {}),
+            } : {}),
+          }
+          : { finished_at: when }),
+        ...usageStamp,
+        ...evidenceStamp,
+      };
+      if (unproven) halt = { kind: HALTED, reason: haltReason, call: held.call, reservation_id: reservationId, at: when };
     }
-    const stamp = status === FAILED_STOP
-      ? {
-        stopped_at: when,
-        stop_rule: rule,
-        ...(failure ? {
-          failure_reason: failure.reason,
-          scenario_work_started: failure.scenarioWorkStarted ?? null,
-          ...(failure.heldForReview === true ? { held_for_review: true } : {}),
-        } : {}),
+    if (!halt && hasUsage && callUsd > AH_SPEND.perCallCeilingUsd + AH_COST_EPSILON) {
+      halt = { kind: "ceiling-breach", reason: `measured call cost US$${callUsd} is above the per-call ceiling US$${AH_SPEND.perCallCeilingUsd}; the campaign is halted for review`, call: held.call, reservation_id: reservationId, at: when };
+    }
+    // Missing usage halts a run that started scenario work. A pre-work failure that never reached the model is charged R but is
+    // not halted, so its authorized re-run stays possible (README: a deliberate deviation for Council review).
+    const scenarioStarted = failure === null || failure.scenarioWorkStarted !== false;
+    if (!halt && usageMissing && scenarioStarted) {
+      halt = { kind: "usage-missing", reason: `no measured usage for ${held.call}; the reserved worst case is charged and the campaign is halted for review`, call: held.call, reservation_id: reservationId, at: when };
+    }
+    if (!halt && spendStop) {
+      halt = { kind: "spend-stop", reason: `the worker's spend guard stopped ${held.call} (${spendStop}); stop and report`, call: held.call, reservation_id: reservationId, at: when };
+    }
+    const newEst = roundUsd(state.est_cost_usd + usd);
+    const next = {
+      ...state,
+      history: state.history.map((h, i) => (i === idx ? entry : h)),
+      minutes_used: roundMinutes(state.minutes_used + m),
+      est_cost_usd: newEst,
+    };
+    const outcome = canaryOutcome({ call: held.call, round: held.round, status, rule, hasUsage, spendStop, overrun, unproven, evidence, failure, heldForReview });
+    if (outcome) {
+      next.canary = {
+        reservation_id: reservationId,
+        status,
+        measured_usd: hasUsage ? callUsd : null,
+        max_prompt: evidence?.maxPrompt ?? null,
+        generations: evidence?.generations ?? null,
+        passed: outcome.passed,
+        rerun_pending: !outcome.passed && outcome.rerunnable,
+        at: when,
+      };
+      if (!outcome.passed && !outcome.rerunnable && !halt) {
+        halt = { kind: "canary-failed", reason: `the round-1 ${AH_CAMPAIGN.canaryCallId} canary did not pass; owner acceptance (--accept-canary) is required`, call: held.call, reservation_id: reservationId, at: when };
       }
-      : { finished_at: when };
-    const entry = { ...held, status, minutes: m, usd, ...stamp, ...usageStamp(usageUsd) };
-    // A halt reason records campaign_halt in the same locked write; the stop rule stays on the entry.
-    const halt = haltReason ? { kind: HALTED, reason: haltReason, call: held.call, reservation_id: reservationId, at: when } : null;
-    const next = nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd, halt });
+    }
+    if (!halt && newEst >= AH_CAMPAIGN.stopAndReportUsd - AH_COST_EPSILON) {
+      halt = { kind: "stop-and-report", reason: `total US$${newEst} reaches the US$${AH_CAMPAIGN.stopAndReportUsd} stop line after ${held.call}`, call: held.call, reservation_id: reservationId, at: when };
+    }
+    if (halt) {
+      next.campaign_halt = halt;
+      delete next.owner_resolution;
+    }
     writeLedger(path, next);
-    return { call: entry.call, minutes: m, usd, status, minutesUsed: next.minutes_used, estCostUsd: next.est_cost_usd };
+    return { call: entry.call, minutes: m, usd, status: entry.status, minutesUsed: next.minutes_used, estCostUsd: newEst, halt: halt?.kind ?? null };
   });
 }
 
 // Charges the held reservation at its worst case, marks it, and persists campaign_halt, so an unresolved call is never
-// under-counted and the campaign cannot continue. Best effort: returns false when the ledger cannot be written (the
-// halt marker is then the only protection).
+// under-counted and the campaign cannot continue. Best effort: returns false when the ledger cannot be written.
 function chargeWorstCaseBestEffort(path, reservationId, reason) {
   try {
     return withAhLedger(path, { refuseHalt: false }, (state) => {
       const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
       if (idx < 0 || state.history[idx].status !== IN_PROGRESS || state.history[idx].charged_worst_case === true) return false;
       const held = state.history[idx];
-      const entry = { ...held, charged_worst_case: true };
-      const halt = { kind: "HALTED", reason, call: held.call, reservation_id: reservationId, at: new Date().toISOString() };
-      writeLedger(path, nextAhState(state, idx, entry, { minutesDelta: held.worst_case_minutes, usdDelta: held.worst_case_usd, halt }));
+      const entry = { ...held, charged_worst_case: true, usage_reconciled: true, usage_missing: true };
+      const halt = { kind: HALTED, reason, call: held.call, reservation_id: reservationId, at: new Date().toISOString() };
+      writeLedger(path, {
+        ...state,
+        history: state.history.map((h, i) => (i === idx ? entry : h)),
+        minutes_used: roundMinutes(state.minutes_used + held.worst_case_minutes),
+        est_cost_usd: roundUsd(state.est_cost_usd + held.worst_case_usd),
+        campaign_halt: halt,
+      });
       return true;
     });
   } catch {
@@ -744,52 +793,15 @@ function chargeWorstCaseBestEffort(path, reservationId, reason) {
   }
 }
 
-// Records a measured overrun on the held reservation, whatever the coverage outcome: the real minutes are charged (never
-// clamped to the reservation) and campaign_halt is written. Returns the HALTED result, or null when the reservation is not
-// held in progress or the measured minutes do not pass its worst case (nothing is written then).
-export function recordAhOverrun(path, reservationId, { minutes, stopRule = null, usageUsd = null, when = new Date().toISOString() }) {
-  if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
-  if (!Number.isFinite(minutes) || minutes < 0) throw new Error("measured minutes must be a non-negative number; refusing");
-  return withAhLedger(path, { refuseHalt: false }, (state) => {
-    const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
-    if (idx < 0) throw new Error("reservation id not found; refusing to record");
-    const held = state.history[idx];
-    if (held.status !== IN_PROGRESS || held.charged_worst_case === true) return null;
-    const m = roundMinutes(minutes);
-    if (!(m > held.worst_case_minutes + AH_COST_EPSILON)) return null;
-    const usd = roundUsd(m * AH_RATE + held.extra_usd);
-    const reason = `measured ${m} min exceeds the reserved ${held.worst_case_minutes} min; the call ran past its reservation`;
-    const entry = { ...held, status: HALTED, minutes: m, usd, halted_at: when, halt_reason: reason, ...(stopRule ? { stop_rule: stopRule } : {}), ...usageStamp(usageUsd) };
-    const halt = { kind: "HALTED", reason, call: held.call, reservation_id: reservationId, at: when };
-    writeLedger(path, nextAhState(state, idx, entry, { minutesDelta: m, usdDelta: usd, halt }));
-    return { call: held.call, minutes: m, usd, status: HALTED, minutesUsed: roundMinutes(state.minutes_used + m), estCostUsd: roundUsd(state.est_cost_usd + usd) };
-  });
-}
-
-// Settles the run's one AH reservation. A stop rule marks it FAILED-STOP. A pre-work failure (`failure` with reason infra
-// or harness and scenarioWorkStarted false, and no stop rule) is FAILED-STOP with no rule. It is re-runnable ONLY with
-// positive coverage (logComplete true). Without it, it is held_for_review: FAILED-STOP, charged at worst case, never
-// re-runnable. DONE requires log coverage and no stop. `minutes` is the real elapsed time (never clamped): above the
-// reservation it is HALTED. Any other outcome, or a ledger that cannot be written, holds the reservation at worst case,
-// writes a halt marker and records campaign_halt, so the ledger refuses every later reservation. Never throws.
-export function settleAhRun(path, reservationId, { stopRule = null, logComplete, minutes, failure = null, usageUsd = null, when = new Date().toISOString() }) {
-  // Overrun first: a measured time past the reservation is recorded as HALTED with the real minutes before any
-  // missing-coverage outcome is chosen, so no coverage outcome can erase it. A ledger error here falls through to the
-  // normal path below, which fails the same way and takes the worst-case hold.
-  if (Number.isFinite(minutes)) {
-    let overrun = null;
-    try { overrun = recordAhOverrun(path, reservationId, { minutes, stopRule, usageUsd, when }); } catch { overrun = null; }
-    if (overrun) {
-      return { recorded: true, halted: true, halt: HALTED, haltMarker: null, ledgerMessage: `HALTED: ${overrun.minutes} min measured against the reservation; campaign_halt recorded (US$${overrun.usd})` };
-    }
-  }
+// Settles the run's one AH reservation (spec section 3.4), in one locked write. Precedence: an overrun first (HALTED with the real
+// minutes), then a stop rule or a pre-work failure (FAILED-STOP), then DONE. A run whose shutdown or log coverage is not proven
+// charges the worst case and records campaign_halt. A ledger that cannot be written holds the reservation at worst case and
+// writes the halt marker. Never throws. `measuredUsd` is the room-bound measured usage (null when none) and `spendStop` the
+// worker guard's stop reason, both from lib/usage.mjs.
+export function settleAhRun(path, reservationId, { stopRule = null, logComplete, minutes, failure = null, measuredUsd = null, spendStop = null, evidence = null, when = new Date().toISOString() }) {
   const preWorkFailure = !stopRule && failure !== null;
   const status = stopRule || preWorkFailure ? FAILED_STOP : (logComplete ? DONE : null);
   const heldForReview = preWorkFailure && logComplete !== true;
-  // A stop rule with unproven shutdown or log coverage (logComplete is not true) charges the worst case and records
-  // campaign_halt; the stop rule stays on the entry. A proven stop keeps the measured minutes and records no halt.
-  // Every unproven outcome (a stop rule or a pre-work failure, shutdown or coverage not proven) records campaign_halt in
-  // the same locked update as the worst-case charge. The stop rule, when there is one, stays on the entry.
   const unprovenOutcome = logComplete !== true;
   const haltText = stopRule
     ? `stop rule ${stopRule} fired and shutdown or log coverage was not proven; worst case charged`
@@ -797,25 +809,24 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
   try {
     if (status === null) throw new Error("worker log coverage not established");
     const fin = finalizeAhReservation(path, reservationId, {
-      usageUsd,
       status,
       rule: stopRule,
-      // Held for review and an unproven stop: the worst case is charged, not the measured minutes of an unproven run.
-      minutes: heldForReview || unprovenOutcome ? null : (minutes ?? null),
+      // Held for review and an unproven stop: the worst case is charged, not the minutes of an unproven run.
+      minutes: heldForReview ? null : (minutes ?? null),
       failure: preWorkFailure ? { ...failure, heldForReview } : null,
       overrunHalt: true,
       haltReason: unprovenOutcome ? haltText : null,
+      measuredUsd: heldForReview || unprovenOutcome ? null : measuredUsd,
+      spendStop,
+      evidence,
       when,
     });
-    if (fin.status === HALTED) {
-      return { recorded: true, halted: true, halt: HALTED, haltMarker: null, ledgerMessage: `HALTED: ${fin.minutes} min measured against the reservation; campaign_halt recorded (US$${fin.usd})` };
-    }
     return {
       recorded: true,
-      halted: status === FAILED_STOP,
-      halt: unprovenOutcome ? HALTED : null,
+      halted: fin.halt !== null,
+      halt: fin.halt,
       haltMarker: null,
-      ledgerMessage: `${status} recorded (${fin.minutes} min, US$${fin.usd})${heldForReview ? "; held_for_review, not re-runnable" : ""}${unprovenOutcome ? "; worst case charged, campaign_halt recorded" : ""}`,
+      ledgerMessage: `${fin.status} recorded (${fin.minutes} min, US$${fin.usd})${heldForReview ? "; held_for_review, not re-runnable" : ""}${fin.halt ? `; campaign_halt ${fin.halt}` : ""}`,
     };
   } catch (err) {
     const msg = String(err && err.message ? err.message : err).slice(0, 160);

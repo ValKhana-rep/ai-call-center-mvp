@@ -1670,6 +1670,7 @@ test("worker call log watcher: tails synthetic log for committed calls.log_call 
   let stopped = null;
   const stopWatcher = createStopWatcher((r) => { stopped = r; });
   const callLogWatcher = createCallLogWatcher();
+  callLogWatcher.bindRoom("r1"); // S2-7 Sol r12 finding 3: the commit must name the bound room
   const tail = createLogTail(log, createMultiWatcher(stopWatcher, callLogWatcher), { intervalMs: 60000 });
   try {
     // No committed line appended yet -> times out false.
@@ -1679,7 +1680,7 @@ test("worker call log watcher: tails synthetic log for committed calls.log_call 
 
     // Append a committed line asynchronously, as the worker does ~20 s after disconnect.
     setTimeout(() => {
-      appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.log_call", "status": "committed", "session": "s1"}\n');
+      appendFileSync(log, '2026-12-08T15:00:20Z INFO {"ai_method": "calls.log_call", "status": "committed", "session": "s1", "room": "r1"}\n');
     }, 15);
     const seen = await waitForCallLog(tail, callLogWatcher, { timeoutMs: 1000, pollMs: 5 });
     assert.equal(seen, true);
@@ -1886,6 +1887,7 @@ test("waitForCallLog exits early when shouldStop becomes true", async () => {
   let stopped = null;
   const stopWatcher = createStopWatcher((r) => { stopped = r; });
   const callLogWatcher = createCallLogWatcher();
+  callLogWatcher.bindRoom("r1"); // S2-7 Sol r12 finding 3: the commit must name the bound room
   const tail = createLogTail(log, createMultiWatcher(stopWatcher, callLogWatcher), { intervalMs: 60000 });
   try {
     appendFileSync(log, "RESOURCE_EXHAUSTED\n");
@@ -1924,7 +1926,7 @@ test("run-call wiring (finding 1): the reserved interval is the scenario cap plu
   assert.match(src, /if \(browserClosed && hardTimer\) clearTimeout\(hardTimer\);/);
   // The settlement uses the real elapsed time: no clamp to the reservation.
   assert.doesNotMatch(src, /Math\.min\(\(Date\.now\(\) - reservedAtMs\)/);
-  assert.match(src, /minutes: \(Date\.now\(\) - reservedAtMs\) \/ 60000, usageUsd: measuredUsdNow \}/);
+  assert.match(src, /minutes: elapsedMin, measuredUsd: measuredUsdNow, spendStop, evidence: evidenceSummary \}/);
   // Shutdown is not cut short: the hard timer is cleared only after the browser closes, on every path.
   const finallyAt = src.indexOf("} finally {");
   const closeAt = src.indexOf("shutdown.run()", finallyAt);
@@ -1934,7 +1936,7 @@ test("run-call wiring (finding 1): the reserved interval is the scenario cap plu
   // Disarm only after a confirmed shutdown: a failed close leaves the hard timer armed.
   assert.match(src, /if \(browserClosed && hardTimer\) clearTimeout\(hardTimer\);/);
   // The reservation carries the margin, and a HALTED settlement is a ledger failure for the verdict.
-  assert.match(src, /halt === HALTED/);
+  assert.match(src, /if \(fin\.halt\) verdict\.failures\.push/);
 });
 
 test("run-call wiring (finding 5): no raw worker output file, no ledger path in the AH reservation event", () => {

@@ -53,3 +53,37 @@ export const AH_COST_EPSILON = 1e-9;
 // Rounds money and minutes to a stable precision so the ledger does not accumulate float noise.
 export const roundUsd = (v) => Math.round(v * 1e6) / 1e6;
 export const roundMinutes = (v) => Math.round(v * 1e6) / 1e6;
+
+// ---- Spend cap (S2-7 Sol r12; spec S2-7-SOL-R12-SPEC.md section 1) ----------------------------------------------------------
+// Every acc-ah-protocol reservation is R = C + shared, where C is the per-call Gemini ceiling enforced inside the worker and
+// again by the harness, and `shared` is the Wren chat reserve plus the TTS reserve. Admission requires
+//   est + R < stopAndReportUsd            (the stop-and-report line, on the reserved worst case), and
+//   est + R + A <= hardStopUsd            (the hard cap, with the breach allowance A).
+// A is two turns at the model's full input window (the only way a call passes C while the premises in the harness README hold).
+// modelContextTokens is REQUIRED and unconfirmed: null refuses every reservation until the model's documented input token
+// limit is cited here. Nothing in this file is a provider price; the rates are LIVE_TOKEN_RATES above.
+export const AH_SPEND = Object.freeze({
+  perCallCeilingUsd: 1.54,      // C: contract section 6 formula at the 630 s reserved interval (0.2415 + 40 x 10k x $3/M + 40 x 500 x $4.50/M = 1.5315, rounded up)
+  contextTriggerTokens: 10000,  // Gemini sliding-window compression trigger (contract section 6)
+  contextCapTokens: 16384,      // a per-turn prompt above this is a breach: the call ends at once
+  maxOutputTokens: 2048,        // generation_config max_output_tokens (thinking included, premise P2)
+  modelContextTokens: null,     // REQUIRED: gemini-3.8-live input token limit, from the AI Studio models page, cited; null refuses every reservation
+  maxModelTurns: 40,
+  maxCallSeconds: 630,          // the worker's own timer = scenario max (600) + shutdown margin (30)
+  usageWatchdogSeconds: 10,     // a model turn with no usage event in this time ends the call
+  budgetLineSeconds: 20,        // the harness must see the room's budget line within this time of agent_present
+  wrenReservePerRunUsd: 0.02,   // contract section 6 default; kept unless the Wren sidecar exposes a per-request token cap (README)
+  ttsReservePerRunUsd: 0,       // caller TTS is fish-audio/s3-pro:free; worker fallback TTS is refused before reservation
+});
+
+// The cost of one model turn with a prompt of `promptTokens` input tokens and a full output cap, at the audio rates.
+export const turnUsd = (promptTokens) => roundUsd((promptTokens * LIVE_TOKEN_RATES.inputAudioPerMillion + AH_SPEND.maxOutputTokens * LIVE_TOKEN_RATES.outputAudioPerMillion) / 1e6);
+// The worker and harness cut a call when cum + two worst-case turns at the compression cap reach C.
+export const cutReserveUsd = () => roundUsd(2 * turnUsd(AH_SPEND.contextCapTokens));
+export const sharedReserveUsd = () => roundUsd(AH_SPEND.wrenReservePerRunUsd + AH_SPEND.ttsReservePerRunUsd);
+// The breach allowance A: two turns at the full model input window. Null while the window is unconfirmed.
+export const breachAllowanceUsd = (contextTokens = AH_SPEND.modelContextTokens) => (
+  Number.isInteger(contextTokens) && contextTokens > 0 ? roundUsd(2 * turnUsd(contextTokens)) : null
+);
+// The reservation R = C + shared (US$1.56 with the defaults).
+export const reservedCallUsd = () => roundUsd(AH_SPEND.perCallCeilingUsd + sharedReserveUsd());
