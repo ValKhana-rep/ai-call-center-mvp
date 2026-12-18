@@ -109,11 +109,16 @@ function haltSidecars(path) {
   }
 }
 
+// True while the halt marker or any sidecar exists: either one blocks (a sidecar alone is a gate too).
+function haltFilesPresent(path) {
+  return existsSync(haltPathFor(path)) || haltSidecars(path).length > 0;
+}
+
 // The durable halt state, read without the lock (F4). Returns a reason string when the halt marker file exists or the ledger holds a
 // campaign_halt without a current owner resolution, or when the state cannot be read (fail closed); null when neither holds.
 export function durableHaltReason(path) {
   if (!path) return null;
-  if (existsSync(haltPathFor(path))) return "halt marker present";
+  if (haltFilesPresent(path)) return "halt marker present";
   try {
     const state = readCounter(path);
     if (state && state.campaign_halt && !ownerResolved(state)) return `campaign_halt ${String(state.campaign_halt.kind)} present`;
@@ -336,6 +341,8 @@ const currentResolved = (state) => typeof state.owner_resolution === "string" &&
 // resolved AND no halt is pending: a clear resolves one halt and promotes the next pending one as a fresh halt.
 const pendingHalts = (state) => (Array.isArray(state.pending_halts) ? state.pending_halts : []);
 const ownerResolved = (state) => currentResolved(state) && pendingHalts(state).length === 0;
+// What the CLI shows for a halt: its id (for --halt-id), kind and rule.
+export const haltBrief = (h) => (h ? { id: h.id ?? null, kind: h.kind ?? null, rule: h.rule ?? null } : null);
 // Installs a FRESH halt on `next`: it replaces any older halt (resolved or not) and drops every trace of an older owner resolution,
 // so the new stop needs its own --clear-campaign-halt. The old halt is kept in superseded_halts as history.
 // An older halt that is still UNRESOLVED is never dropped: it moves to pending_halts and needs its own clear.
@@ -405,9 +412,11 @@ export function assertAhLedgerShape(state) {
 
 function withAhLedger(path, { refuseHalt }, fn) {
   if (!existsSync(path)) throw new Error("call counter file does not exist; refusing");
-  if (refuseHalt && existsSync(haltPathFor(path))) throw new CampaignHalted("campaign halted (halt marker present); refusing");
+  if (refuseHalt && haltFilesPresent(path)) throw new CampaignHalted("campaign halted (halt marker present); refusing");
   const release = acquireLock(path);
   try {
+    // The same check again inside the lock: a marker or sidecar written while this runner waited for the lock still refuses.
+    if (refuseHalt && haltFilesPresent(path)) throw new CampaignHalted("campaign halted (halt marker present); refusing");
     const state = readCounter(path);
     assertAhLedgerShape(state);
     return fn(state);
@@ -444,6 +453,8 @@ export function summarizeAhLedger(path) {
     canary_passed: state.canary?.passed === true,
     campaign_halt: state.campaign_halt ?? null,
     pending_halts: pendingHalts(state).length,
+    pending_halt_list: pendingHalts(state).map(haltBrief),
+    campaign_halt_brief: haltBrief(state.campaign_halt),
     owner_resolution: ownerResolved(state) ? state.owner_resolution : null,
     // A FAILED-STOP that a re-run has superseded (rerun_by set) no longer halts the campaign.
     halted: haltActive || state.history.some((h) => h && (h.status === IN_PROGRESS || (h.status === FAILED_STOP && !h.rerun_by))),
@@ -464,7 +475,7 @@ export function recordAhProviderStop(path, { rule, when = new Date().toISOString
   return withAhLedger(path, { refuseHalt: false }, (state) => {
     const next = setFreshHalt({ ...state }, { kind: "provider-stop", reason: `provider stop ${rule} observed before any reservation; no call was dispatched`, rule, at: when });
     writeLedger(path, next);
-    return { rule, recorded: true };
+    return { rule, recorded: true, haltId: next.campaign_halt.id };
   });
 }
 
@@ -488,7 +499,7 @@ export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOS
   if (typeof resolution !== "string" || resolution.trim().length < 8) {
     throw new Error("owner resolution must be a sentence of at least 8 characters; refusing to clear the halt");
   }
-  if (existsSync(haltPathFor(path))) throw new Error("halt marker file present; resolve it with --resolve-halt-marker first; refusing to clear");
+  if (haltFilesPresent(path)) throw new Error("halt marker file present; resolve it with --resolve-halt-marker first; refusing to clear");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
     if (state.history.some((h) => h && h.status === IN_PROGRESS)) throw new Error("a reservation is in progress; refusing to clear");
     assertAhReconciled(state);
@@ -501,7 +512,7 @@ export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOS
     if (queue.length > 0) {
       // Resolve this halt, then promote the next pending one as a FRESH halt: the campaign stays halted until it is cleared too.
       const [promoted, ...rest] = queue;
-      const next = { ...state, superseded_halts: [...(Array.isArray(state.superseded_halts) ? state.superseded_halts : []), { ...resolved, resolution: resolution.trim(), resolved_at: when }], pending_halts: rest, campaign_halt: { ...promoted, id: randomUUID() } };
+      const next = { ...state, superseded_halts: [...(Array.isArray(state.superseded_halts) ? state.superseded_halts : []), { ...resolved, resolution: resolution.trim(), resolved_at: when }], pending_halts: rest, campaign_halt: { ...promoted, id: promoted.id ?? randomUUID() } };
       delete next.owner_resolution;
       delete next.owner_resolution_at;
       delete next.owner_resolution_for;
@@ -519,28 +530,50 @@ export function clearAhCampaignHalt(path, resolution, { when = new Date().toISOS
 export function resolveHaltMarker(path, note, { when = new Date().toISOString() } = {}) {
   if (typeof note !== "string" || note.trim().length < 8) throw new Error("resolution note must be a sentence of at least 8 characters; refusing");
   const halt = haltPathFor(path);
-  if (!existsSync(halt)) return { resolved: false, marker: null };
+  if (!haltFilesPresent(path)) return { resolved: false, marker: null };
   return withAhLedger(path, { refuseHalt: false }, (state) => {
-    const sidecars = haltSidecars(path);
-    const markers = [JSON.parse(readFileSync(halt, "utf8")), ...sidecars.map((p) => JSON.parse(readFileSync(p, "utf8")))];
-    const marker = markers[0];
-    const history = [...(Array.isArray(state.halt_marker_history) ? state.halt_marker_history : []), ...markers.map((m) => ({ ...m, resolution: note.trim(), resolved_at: when }))];
+    // An empty or corrupt file is a halt too (reason "unreadable marker"), its raw bytes kept in the ledger record: it never deadlocks.
+    const readMarker = (p) => {
+      let raw = "";
+      try { raw = readFileSync(p, "utf8"); } catch { /* unreadable: treated as empty */ }
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      } catch { /* falls through */ }
+      return { reason: "unreadable marker", raw };
+    };
+    const history = [...(Array.isArray(state.halt_marker_history) ? state.halt_marker_history : [])];
     const next = { ...state, halt_marker_history: history };
-    // F3: the marker is a NEWER stop than any halt already in the ledger. It replaces a resolved halt (dropping its resolution) or
-    // an unresolved halt of another kind, so the new stop needs its own --clear-campaign-halt. Only an unresolved halt of the same
-    // kind and rule is kept (the same stop, recorded twice).
+    const stamp = when.replace(/[^0-9A-Za-z]/g, "");
     // The marker is NOT assumed newer than the ledger's halt (Opus r1 halts): an UNRESOLVED halt already in the ledger stays primary
     // and the marker's halt is queued in pending_halts (or skipped when the same kind and rule is already there), so resolving
     // an older marker never releases a newer unreviewed stop. A resolved or absent halt is replaced by the marker's fresh halt.
-    for (const m of markers) {
-      const markerHalt = { kind: String(m.reason ?? "halt-marker"), reason: `halt marker resolved into the ledger (${String(m.reason ?? "unknown")})`, rule: m.rule ?? null, at: when };
-      queueOrInstallHalt(next, markerHalt);
+    const fold = (m) => {
+      history.push({ ...m, resolution: note.trim(), resolved_at: when });
+      queueOrInstallHalt(next, { kind: String(m.reason ?? "halt-marker"), reason: `halt marker resolved into the ledger (${String(m.reason ?? "unknown")})`, rule: m.rule ?? null, at: when });
+    };
+    let first = null;
+    let counter = 0;
+    // Pass 1 takes the main marker and the sidecars present now; the sidecars are RE-SCANNED after the rename (a writer that hit
+    // EEXIST just before it) and folded in too, until none is left. A sidecar with no main marker is resolved the same way.
+    const seen = new Set();
+    for (let pass = 0; pass < 5; pass++) {
+      const files = [];
+      if (pass === 0 && existsSync(halt)) files.push(halt);
+      for (const p of haltSidecars(path)) if (!seen.has(p)) files.push(p);
+      if (files.length === 0) break;
+      for (const p of files) {
+        seen.add(p);
+        const m = readMarker(p);
+        if (first === null) first = m;
+        fold(m);
+      }
+      writeLedger(path, next);
+      for (const p of files) {
+        try { renameSync(p, p === halt ? `${halt}.resolved-${stamp}` : `${halt}.resolved-${stamp}-extra${counter++}`); } catch { /* idempotent on a re-run */ }
+      }
     }
-    writeLedger(path, next);
-    const stamp = when.replace(/[^0-9A-Za-z]/g, "");
-    renameSync(halt, `${halt}.resolved-${stamp}`);
-    sidecars.forEach((p, i) => { try { renameSync(p, `${halt}.resolved-${stamp}-extra${i}`); } catch { /* idempotent on a re-run */ } });
-    return { resolved: true, marker };
+    return first === null ? { resolved: false, marker: null } : { resolved: true, marker: first, halt: next.campaign_halt ?? null, pending: pendingHalts(next).map(haltBrief) };
   });
 }
 
@@ -548,7 +581,7 @@ export function resolveHaltMarker(path, note, { when = new Date().toISOString() 
 // canary-failed halt. Refused while a reservation is in progress or the halt marker exists.
 export function acceptCanary(path, note, { when = new Date().toISOString() } = {}) {
   if (typeof note !== "string" || note.trim().length < 8) throw new Error("accept-canary note must be a sentence of at least 8 characters; refusing");
-  if (existsSync(haltPathFor(path))) throw new Error("halt marker file present; resolve it first; refusing to accept the canary");
+  if (haltFilesPresent(path)) throw new Error("halt marker file present; resolve it first; refusing to accept the canary");
   return withAhLedger(path, { refuseHalt: false }, (state) => {
     if (!state.canary) throw new Error("no canary is recorded in the ledger; refusing to accept");
     if (state.history.some((h) => h && h.status === IN_PROGRESS)) throw new Error("a reservation is in progress; refusing to accept the canary");
@@ -560,7 +593,7 @@ export function acceptCanary(path, note, { when = new Date().toISOString() } = {
       delete next.owner_resolution;
       delete next.owner_resolution_at;
       delete next.owner_resolution_for;
-      if (promoted) { next.campaign_halt = { ...promoted, id: randomUUID() }; next.pending_halts = rest; }
+      if (promoted) { next.campaign_halt = { ...promoted, id: promoted.id ?? randomUUID() }; next.pending_halts = rest; }
     }
     writeLedger(path, next);
     return { accepted: true, canary: next.canary };
@@ -931,7 +964,7 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
     // ledger write, even when another halt is the primary one, so the owner must review it.
     const markerReasons = [breach ? "ceiling-breach" : null, crossing && crossing.kind === "hard-cap-exceeded" ? "hard-cap-exceeded" : null].filter(Boolean);
     if (markerReasons.length > 0) writeHaltMarker(path, { reason: markerReasons[0], reasons: markerReasons, reservation_id: reservationId, call: held.call });
-    return { call: entry.call, minutes: m, usd, status: entry.status, minutesUsed: next.minutes_used, estCostUsd: newEst, halt: halt?.kind ?? null };
+    return { call: entry.call, minutes: m, usd, status: entry.status, minutesUsed: next.minutes_used, estCostUsd: newEst, halt: halt?.kind ?? null, haltId: halt ? next.campaign_halt.id : null };
   });
 }
 
@@ -945,13 +978,25 @@ function chargeWorstCaseBestEffort(path, reservationId, reason, measuredMinutes 
       if (idx < 0 || state.history[idx].status !== IN_PROGRESS || state.history[idx].charged_worst_case === true) return false;
       const held = state.history[idx];
       const m = roundMinutes(Math.max(held.worst_case_minutes, Number.isFinite(measuredMinutes) ? measuredMinutes : 0));
-      const entry = { ...held, minutes: m, charged_worst_case: true, usage_reconciled: true, usage_missing: true };
-      const halt = { kind: HALTED, reason, call: held.call, reservation_id: reservationId, at: new Date().toISOString() };
+      const at = new Date().toISOString();
+      const partial = Number.isFinite(partialUsd) && partialUsd > 0 ? roundUsd(partialUsd) : 0;
+      const usd = roundUsd(Math.max(held.worst_case_usd, partial > 0 ? partial + (held.shared_reserve_usd ?? sharedReserveUsd()) : 0));
+      const entry = { ...held, minutes: m, charged_worst_case: true, usage_reconciled: true, usage_missing: true, ...(partial > 0 ? { partial_usd: partial } : {}) };
+      // The same cause list as finalize: the unproven halt is primary, a partial above C is a ceiling breach, a crossing of 6.50 or
+      // 7.50 is a stop-and-report or hard-cap-exceeded halt; the others are listed in `also`.
+      const causes = [{ kind: HALTED, reason, call: held.call, reservation_id: reservationId, at }];
+      if (partial > AH_SPEND.perCallCeilingUsd + AH_COST_EPSILON) {
+        causes.push({ kind: "ceiling-breach", reason: `partial call cost US$${partial} is above the per-call ceiling US$${AH_SPEND.perCallCeilingUsd}; the campaign is halted for review`, call: held.call, reservation_id: reservationId, at });
+      }
+      const newEst = roundUsd(state.est_cost_usd + usd);
+      const crossing = crossingHalt(newEst, { call: held.call, reservation_id: reservationId, at });
+      if (crossing) causes.push(crossing);
+      const halt = { ...causes[0], ...(causes.length > 1 ? { also: causes.slice(1).map((c) => c.kind) } : {}) };
       writeLedger(path, setFreshHalt({
         ...state,
         history: state.history.map((h, i) => (i === idx ? entry : h)),
         minutes_used: roundMinutes(state.minutes_used + m),
-        est_cost_usd: roundUsd(state.est_cost_usd + Math.max(held.worst_case_usd, Number.isFinite(partialUsd) && partialUsd > 0 ? partialUsd + (held.shared_reserve_usd ?? sharedReserveUsd()) : 0)),
+        est_cost_usd: newEst,
       }, halt));
       return true;
     });
@@ -994,7 +1039,7 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
       halted: fin.halt !== null,
       halt: fin.halt,
       haltMarker: null,
-      ledgerMessage: `${fin.status} recorded (${fin.minutes} min, US$${fin.usd})${heldForReview ? "; held_for_review, not re-runnable" : ""}${fin.halt ? `; campaign_halt ${fin.halt}` : ""}`,
+      ledgerMessage: `${fin.status} recorded (${fin.minutes} min, US$${fin.usd})${heldForReview ? "; held_for_review, not re-runnable" : ""}${fin.halt ? `; campaign_halt ${fin.halt} (id ${fin.haltId}; see --show-halts)` : ""}`,
     };
   } catch (err) {
     const msg = String(err && err.message ? err.message : err).slice(0, 160);

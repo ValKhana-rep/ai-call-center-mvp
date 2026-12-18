@@ -753,14 +753,14 @@ const USAGE = "2026-12-18 05:00:00,000 - INFO receptionist.usage - call usage: r
 test("usage line: parses the whole-call totals, the room and the modality split; other lines are not usage", () => {
   assert.deepEqual(parseCallUsageLine(USAGE), {
     room: "acc-ah-r1", jsonRoom: null, llmIn: 1000000, llmOut: 0, durationS: 60, llmInAudio: 900000, llmInText: 100000,
-    llmOutAudio: null, llmOutText: null, llmOutReasoning: null, guardCumUsd: null, guardEvents: null, generations: null, unmeteredGenerations: null, maxPrompt: null,
+    llmOutAudio: null, llmOutText: null, llmOutReasoning: null, guardCumUsd: null, guardEvents: null, generations: null, unmeteredGenerations: null, unarmedUsage: null, maxPrompt: null,
   });
   assert.equal(parseCallUsageLine("2026-12-18 INFO receptionist.worker - call usage is not this line"), null);
   assert.equal(parseCallUsageLine(USAGE.replace("llm_out=0", "llm_out=abc")), null, "a malformed field is not a usage line");
 });
 
 // Rates (PRICING-2026-12-18.md lines 11-12): input US$0.75 text / US$3.00 audio, output US$4.50 text / US$12.00 audio per 1M.
-const tokenLine = (fields) => ({ llmIn: 0, llmOut: 0, durationS: 0, llmInAudio: null, llmInText: null, llmOutAudio: null, llmOutText: null, llmOutReasoning: null, ...fields });
+const tokenLine = (fields) => ({ llmIn: 0, llmOut: 0, durationS: 0, unmeteredGenerations: 0, unarmedUsage: 0, llmInAudio: null, llmInText: null, llmOutAudio: null, llmOutText: null, llmOutReasoning: null, ...fields });
 // Evidence as the watcher reports it, for measuredCallUsd: a budget line is present and no turn was malformed.
 const ev = (fields, extra = {}) => ({ budget: { guard: "on" }, final: tokenLine(fields), harnessCum: 0, workerCum: 0, malformedCount: 0, ambiguous: false, ...extra });
 
@@ -1689,7 +1689,7 @@ test("unproven shutdown before scenario work (held for review, no stop rule) rec
 
 test("provider stop before reservation: persisted as campaign_halt, no call charged; the next invocation refuses (Sol r11 finding 1)", () => {
   const path = ahLedger();
-  assert.deepEqual(recordAhProviderStop(path, { rule: "quota" }), { rule: "quota", recorded: true });
+  assert.deepEqual(recordAhProviderStop(path, { rule: "quota" }), { rule: "quota", recorded: true, haltId: readCounter(path).campaign_halt.id });
   assert.equal(readCounter(path).calls, 0, "no call slot is charged for a stop before reservation");
   assert.equal(readCounter(path).campaign_halt.kind, "provider-stop");
   assert.throws(() => reserve(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
@@ -1900,7 +1900,7 @@ test("F5: a breach that coincides with an overrun still writes the breach marker
 const R1 = "acc-ah-r1";
 const BUDGET_LINE = `2026-12-18 05:00:00,000 - INFO receptionist.spend - call budget: room=${R1} guard=on ceiling_usd=1.54 reserve_usd=0.147456 context_trigger_tokens=10000 context_cap_tokens=16384 max_output_tokens=2048 model_context_tokens=131072 max_turns=40 max_call_s=630`;
 const turnLine = (n, { prompt = 1000, cum = 0.01, eventUsd = 0.01, audio = 1000, out = 100 } = {}) => `2026-12-18 05:00:0${n % 10},000 - INFO receptionist.spend - call usage turn: room=${R1} n=${n} gen=${n} prompt=${prompt} in_audio=${audio} in_text=0 in_cached=0 in_other=0 out_audio=${out} out_text=0 out_other=0 out_reasoning=0 event_usd=${eventUsd} cum_usd=${cum}`;
-const finalLine = ({ llmIn = 1000, llmOut = 100, guard = 0.01, gens = 1 } = {}) => `2026-12-18 05:01:00,000 - INFO receptionist.usage - call usage: room=${R1} provider=gemini-live model=m duration_s=60.00 replies=1 llm_in=${llmIn} llm_in_audio=${llmIn} llm_in_text=0 llm_out=${llmOut} errors=none guard_cum_usd=${guard} guard_events=1 generations=${gens} max_prompt=1000`;
+const finalLine = ({ llmIn = 1000, llmOut = 100, guard = 0.01, gens = 1 } = {}) => `2026-12-18 05:01:00,000 - INFO receptionist.usage - call usage: room=${R1} provider=gemini-live model=m duration_s=60.00 replies=1 llm_in=${llmIn} llm_in_audio=${llmIn} llm_in_text=0 llm_out=${llmOut} errors=none guard_cum_usd=${guard} guard_events=1 generations=${gens} unmetered_generations=0 unarmed_usage=0 max_prompt=1000`;
 const watcherFrom = (lines) => { const w = createCallUsageWatcher(); w.bindRoom(R1); for (const l of lines) w.record(l); return w; };
 const canaryFromWatcher = (path, w, minutes = 5) => {
   const r = reserve(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
@@ -2087,4 +2087,121 @@ test("a call that ended with unmetered generations halts for review (usage-missi
   const s = readCounter(path);
   assert.notEqual(s.canary?.passed, true, "unmetered generations never pass the canary");
   assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+});
+
+// ---- Opus r2 harness polish (caps and halts lenses).
+test("Opus r2 caps 1: a final line without numeric unmetered_generations or unarmed_usage is missing evidence (stale worker image)", () => {
+  const stale = finalLine().replace(" unmetered_generations=0", "").replace(" unarmed_usage=0", "");
+  assert.ok(!stale.includes("unmetered_generations"));
+  const w = watcherFrom([BUDGET_LINE, turnLine(1), stale]);
+  assert.equal(parseCallUsageLine(stale).unmeteredGenerations, null);
+  assert.equal(measuredCallUsd(w.evidence, 5), null, "no measured usage from a stale image");
+  // Either field missing alone is enough.
+  assert.equal(measuredCallUsd(watcherFrom([BUDGET_LINE, turnLine(1), finalLine().replace(" unarmed_usage=0", "")]).evidence, 5), null);
+  assert.equal(measuredCallUsd(watcherFrom([BUDGET_LINE, turnLine(1), finalLine().replace(" unmetered_generations=0", "")]).evidence, 5), null);
+  assert.notEqual(measuredCallUsd(watcherFrom([BUDGET_LINE, turnLine(1), finalLine()]).evidence, 5), null, "a current line is measured");
+  // Through the ledger: charged max(R, partial) with a usage-missing halt, and the canary cannot pass.
+  const path = ahLedger();
+  const { out } = canaryFromWatcher(path, w);
+  const s = readCounter(path);
+  assert.equal(out.halt, "usage-missing");
+  assert.equal(s.history[0].usage_missing, true);
+  assert.equal(s.canary.passed, false);
+  assert.equal(s.est_cost_usd, reservedCallUsd());
+});
+
+test("Opus r2 caps 2: the coverage-unproven path records a ceiling breach and the 6.50 crossing, with an also list", () => {
+  // A partial above C, coverage unproven (logComplete false, no stop rule).
+  const p1 = ahLedger();
+  const r1 = reserve(p1, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  const out1 = settleAhRun(p1, r1.reservationId, { logComplete: false, minutes: 5, partialUsd: 1.8 });
+  const s1 = readCounter(p1);
+  assert.equal(s1.campaign_halt.kind, HALTED, "the unproven halt stays primary");
+  assert.deepEqual(s1.campaign_halt.also, ["ceiling-breach"]);
+  assert.equal(s1.history[0].partial_usd, 1.8);
+  assert.equal(s1.est_cost_usd, roundUsd(1.8 + (reservedCallUsd() - AH_SPEND.perCallCeilingUsd)));
+  assert.equal(out1.recorded, false);
+  assert.equal(existsSync(haltPathFor(p1)), true, "the finalize-failed marker is written");
+  // A partial under C adds no ceiling-breach.
+  const p2 = ahLedger();
+  const r2 = reserve(p2, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(p2, r2.reservationId, { logComplete: false, minutes: 5, partialUsd: 0.5 });
+  assert.equal(readCounter(p2).campaign_halt.also, undefined);
+  // A new total at 6.50 or above adds the stop-and-report crossing; above 7.50 the hard-cap one.
+  const p3 = ahLedger({ canary: { passed: true }, est_cost_usd: 4.9 });
+  const r3 = reserve(p3, { callId: "AH-02", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(p3, r3.reservationId, { logComplete: false, minutes: 5, partialUsd: 1.6 });
+  const h3 = readCounter(p3).campaign_halt;
+  assert.equal(h3.kind, HALTED);
+  assert.deepEqual(h3.also, ["ceiling-breach", "stop-and-report"]);
+  const p4 = ahLedger({ canary: { passed: true }, est_cost_usd: 4.9 });
+  const r4 = reserve(p4, { callId: "AH-02", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(p4, r4.reservationId, { logComplete: false, minutes: 5, partialUsd: 3.2 });
+  assert.deepEqual(readCounter(p4).campaign_halt.also, ["ceiling-breach", "hard-cap-exceeded"]);
+});
+
+test("Opus r2 halts 3: a sidecar alone is a halt gate; resolve folds it in, even with no main marker, and re-scans after the rename", () => {
+  const path = ahLedger({ canary: { passed: true } });
+  const side = `${haltPathFor(path)}.extra-aaaa`;
+  writeFileSync(side, JSON.stringify({ reason: "provider-stop", rule: "quota" }) + "\n");
+  assert.equal(existsSync(haltPathFor(path)), false);
+  assert.equal(durableHaltReason(path), "halt marker present", "a sidecar alone refuses");
+  assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
+  assert.throws(() => clearAhCampaignHalt(path, "owner reviewed it all"), /halt marker file present/);
+  const res = resolveHaltMarker(path, "owner reviewed the orphaned sidecar");
+  assert.equal(res.resolved, true);
+  assert.equal(existsSync(side), false, "the sidecar is renamed away");
+  const s = readCounter(path);
+  assert.equal(s.campaign_halt.kind, "provider-stop");
+  assert.equal(s.halt_marker_history.length, 1);
+  // Marker plus sidecar from two stops: both are folded in (the re-scan after the rename covers a late sidecar).
+  const p2 = ahLedger({ canary: { passed: true } });
+  writeHaltMarker(p2, { reason: "provider-stop", rule: "quota" });
+  const orig = haltPathFor(p2);
+  // A second stop that hit EEXIST on the marker leaves a sidecar; both are resolved in one run.
+  const late = `${orig}.extra-late`;
+  writeFileSync(late, JSON.stringify({ reason: "provider-stop", rule: "rate-limit" }) + "\n");
+  resolveHaltMarker(p2, "owner reviewed both stops here");
+  assert.equal(existsSync(late), false);
+  assert.equal(existsSync(orig), false);
+  const s2 = readCounter(p2);
+  assert.equal(s2.halt_marker_history.length, 2);
+  assert.equal(s2.pending_halts.length, 1);
+});
+
+test("Opus r2 halts 4: an empty or corrupt marker or sidecar is resolvable as an 'unreadable marker' halt, raw bytes kept", () => {
+  const path = ahLedger({ canary: { passed: true } });
+  writeFileSync(haltPathFor(path), "");
+  writeFileSync(`${haltPathFor(path)}.extra-bad`, "{not json");
+  const res = resolveHaltMarker(path, "owner reviewed the broken markers");
+  assert.equal(res.resolved, true);
+  const s = readCounter(path);
+  assert.equal(s.campaign_halt.kind, "unreadable marker");
+  assert.equal((s.pending_halts ?? []).length, 0, "the same unreadable kind is not queued twice");
+  assert.equal(s.halt_marker_history.length, 2);
+  assert.equal(s.halt_marker_history[0].raw, "");
+  assert.equal(s.halt_marker_history[1].raw, "{not json");
+  assert.equal(existsSync(haltPathFor(path)), false);
+  assert.equal(durableHaltReason(path), "campaign_halt unreadable marker present", "the ledger halt still needs its own clear");
+  clearAhCampaignHalt(path, "owner reviewed the unreadable markers");
+  assert.equal(durableHaltReason(path), null);
+});
+
+test("Opus r2 halts 5: promotion keeps the queued halt's id, so --halt-id from the ledger stays valid; the summary lists the ids", () => {
+  const path = ahLedger({ canary: { passed: true } });
+  recordAhProviderStop(path, { rule: "quota" });
+  writeHaltMarker(path, { reason: "provider-stop", rule: "rate-limit" });
+  resolveHaltMarker(path, "owner reviewed the marker stop");
+  const before = readCounter(path);
+  const [pending] = before.pending_halts;
+  const first = before.campaign_halt.id;
+  const sum = summarizeAhLedger(path);
+  assert.deepEqual(sum.campaign_halt_brief, { id: first, kind: "provider-stop", rule: "quota" });
+  assert.deepEqual(sum.pending_halt_list, [{ id: pending.id, kind: "provider-stop", rule: "rate-limit" }]);
+  const cleared = clearAhCampaignHalt(path, "owner reviewed stop number one", { haltId: first });
+  assert.equal(cleared.promoted.id, pending.id, "the promoted halt keeps its id");
+  assert.equal(readCounter(path).campaign_halt.id, pending.id);
+  assert.throws(() => clearAhCampaignHalt(path, "owner reviewed stop number two", { haltId: first }), /not/);
+  assert.equal(clearAhCampaignHalt(path, "owner reviewed stop number two", { haltId: pending.id }).cleared, true);
+  assert.equal(durableHaltReason(path), null);
 });

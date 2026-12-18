@@ -20,7 +20,7 @@ import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun, HALTED, recordAhProviderStop, clearAhCampaignHalt, resolveHaltMarker, acceptCanary, reserveAhSharedCost, settleAhSharedCost, writeHaltMarker, durableHaltReason, recordAhProviderStopRetrying, summarizeAhLedger, haltBrief } from "./lib/counter.mjs";
 import { AH_CAMPAIGN, AH_SPEND, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
 import { createCallUsageWatcher, measuredCallUsd, partialCallUsd, summarizeUsageEvidence } from "./lib/usage.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
@@ -65,6 +65,7 @@ function parseArgs(argv) {
     else if (a === "--clear-campaign-halt") out.clearHalt = argv[++i] ?? ""; // operator clear only; runs nothing (see README)
     // Operator commands (S2-7 Sol r12): each runs alone and charges no call.
     else if (a === "--resolve-halt-marker") out.operator = { kind: "resolve-marker", note: argv[++i] ?? "" };
+    else if (a === "--show-halts") out.operator = { kind: "show-halts" };
     else if (a === "--accept-canary") out.operator = { kind: "accept-canary", note: argv[++i] ?? "" };
     else if (a === "--reserve-shared-cost") {
       // --reserve-shared-cost <kind> <maxUsd> [<maxTokens> <ratePerMillionUsd>]: the bound is REQUIRED (F2); wren-extra adds tokens x rate.
@@ -108,6 +109,13 @@ function parseArgs(argv) {
   return out;
 }
 
+// Prints the current halt and the queued ones with their ids, so --clear-campaign-halt --halt-id <id> can name the one reviewed.
+function printHalts(current, pending) {
+  const line = (h) => `id ${h.id ?? "none"} kind ${h.kind ?? "?"}${h.rule ? ` rule ${h.rule}` : ""}`;
+  console.log(current ? `current halt: ${line(haltBrief(current))}` : "current halt: none");
+  for (const h of pending ?? []) console.log(`pending halt: ${line(haltBrief(h))}`);
+}
+
 async function main(args) {
   const refusal = debugRefusal(process.env);
   if (refusal) throw new Error(refusal);
@@ -118,6 +126,12 @@ async function main(args) {
     if (op.kind === "resolve-marker") {
       const r = resolveHaltMarker(path, op.note);
       console.log(r.resolved ? "halt marker moved into the ledger as campaign_halt; clear it with --clear-campaign-halt after review" : "no halt marker present; nothing to resolve");
+      if (r.resolved) printHalts(r.halt, r.pending);
+      return 0;
+    }
+    if (op.kind === "show-halts") {
+      const sum = summarizeAhLedger(path);
+      printHalts(sum.campaign_halt_brief, sum.pending_halt_list);
       return 0;
     }
     if (op.kind === "accept-canary") {
@@ -137,7 +151,7 @@ async function main(args) {
   if (args.clearHalt !== null) {
     // Operator clear of a campaign_halt (Sol r11 finding 1). Sets owner_resolution in the ledger; charges no call; runs nothing.
     const cleared = clearAhCampaignHalt(resolveLedgerPath(process.env), args.clearHalt, { haltId: args.haltId });
-    console.log(cleared.cleared ? `campaign halt cleared (${cleared.halt.kind}); the next reservation may proceed${cleared.promoted ? `; ANOTHER unresolved halt (${cleared.promoted.kind}) is now current and needs its own clear` : ""}` : "no campaign halt in the ledger; nothing to clear");
+    console.log(cleared.cleared ? `campaign halt cleared (${cleared.halt.kind}, id ${cleared.halt.id ?? "none"}); the next reservation may proceed${cleared.promoted ? `; ANOTHER unresolved halt (${cleared.promoted.kind}, id ${cleared.promoted.id}) is now current and needs its own clear (--halt-id ${cleared.promoted.id})` : ""}` : "no campaign halt in the ledger; nothing to clear");
     return 0;
   }
   const scenario = loadScenario(resolve(HERE, args.scenario), WAV_DIR);
@@ -791,8 +805,8 @@ async function main(args) {
     // invocation refuses before Connect. Offline runs have no ledger and never observe a stop.
     if (ledgerPath && campaignId === AH_CAMPAIGN.id) {
       try {
-        await recordAhProviderStopRetrying(ledgerPath, { rule: stopRule });
-        verdict.ledger = "no call reserved before the stop; provider stop recorded as campaign_halt (no call slot charged); clear with --clear-campaign-halt";
+        const rec = await recordAhProviderStopRetrying(ledgerPath, { rule: stopRule });
+        verdict.ledger = `no call reserved before the stop; provider stop recorded as campaign_halt id ${rec.haltId} (no call slot charged); clear with --clear-campaign-halt --halt-id ${rec.haltId}`;
       } catch (err) {
         verdict.failures.push({ step: "ledger", reason: "provider stop before reservation not recorded in the ledger; no call is refused on the next run" });
         verdict.ledger = `no call reserved before the stop; provider stop NOT recorded (${redact(String(err && err.message ? err.message : "unknown")).slice(0, 120)})`;

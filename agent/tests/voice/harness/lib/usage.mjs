@@ -77,6 +77,7 @@ export function parseCallUsageLine(line) {
     guardEvents: numField(f, "guard_events"),
     generations: numField(f, "generations"),
     unmeteredGenerations: numField(f, "unmetered_generations"),
+    unarmedUsage: numField(f, "unarmed_usage"),
     maxPrompt: numField(f, "max_prompt"),
   };
 }
@@ -276,13 +277,17 @@ export function createCallUsageWatcher({ onCeiling = () => {}, onBudgetProblem =
 }
 
 // The measured cost of one call, in US$, from the room-bound evidence. Null when the whole-call line or the budget line is
-// missing, when two whole-call lines arrived, or when any turn line of the room is malformed (missing evidence: the caller
+// missing, when two whole-call lines arrived, when the final line lacks unmetered_generations or unarmed_usage (a stale worker image),
+// or when any turn line of the room is malformed (missing evidence: the caller
 // charges the reserved worst case). Otherwise the LARGEST of: the final line's token cost, the worker's guard total, the
 // harness's own turn sum, the worker's maximum running total, and the audio-minute cost (AH_CAMPAIGN.usdPerActiveMinute, at the
 // longer of the worker's duration and the harness's elapsed time). The larger, never the sum, is taken.
 export function measuredCallUsd(evidence, harnessMinutes = 0) {
   if (!evidence || !evidence.final || !evidence.budget || evidence.ambiguous || evidence.malformedCount > 0) return null;
   const f = evidence.final;
+  // A final line without numeric unmetered_generations and unarmed_usage comes from a worker image that predates the close()
+  // accounting: its unmetered turns are neither charged nor flagged, so the line is missing evidence (the caller charges R).
+  if (!Number.isFinite(f.unmeteredGenerations) || !Number.isFinite(f.unarmedUsage)) return null;
   const minutes = Math.max(f.durationS / 60, Number.isFinite(harnessMinutes) ? harnessMinutes : 0);
   const candidates = [
     finalTokenUsd(f),
@@ -321,5 +326,6 @@ export function summarizeUsageEvidence(evidence) {
     llmIn: f ? f.llmIn : 0,
     // The worker's close() count of generations that never reported usage (charged at the full window in guard_cum_usd).
     unmeteredGenerations: f ? (f.unmeteredGenerations ?? 0) : 0,
+    unarmedUsage: f ? (f.unarmedUsage ?? 0) : 0,
   };
 }
