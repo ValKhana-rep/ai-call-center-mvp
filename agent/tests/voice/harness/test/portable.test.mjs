@@ -174,3 +174,17 @@ test("container log reader reports a spawn error through onError and refuses a b
   assert.throws(() => createContainerLogReader({ container: "bad name", outFile: join(root, "x.log"), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(refusedCalls) }), /valid container name/);
   assert.equal(refusedCalls.length, 0, "no process starts for a refused name");
 });
+
+test("container log reader: a late chunk after stop is dropped, and stop reports an in-flight poll as incomplete", () => {
+  const root = dir();
+  const outFile = join(root, "w.log");
+  const calls = [];
+  const reader = createContainerLogReader({ container: "acc-worker", outFile, startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn(calls) });
+  reader.poll();
+  const first = reader.stop();
+  assert.equal(first.complete, false, "a docker call still running at stop is incomplete");
+  assert.doesNotThrow(() => calls[0].child.stdout.emit("data", Buffer.from("late\n")), "a late chunk must not throw on a closed descriptor");
+  assert.equal(readFileSync(outFile, "utf8"), "", "the dropped late chunk is not written");
+  const idle = createContainerLogReader({ container: "acc-worker", outFile: join(root, "i.log"), startIso: "2026-12-17T10:00:00.000Z", intervalMs: 1e9, spawnFn: fakeSpawn([]) });
+  assert.equal(idle.stop().complete, true, "no poll in flight at stop is complete");
+});

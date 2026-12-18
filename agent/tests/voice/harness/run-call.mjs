@@ -543,7 +543,7 @@ async function main(args) {
     // sealed. Coverage that cannot be established (file removed, replaced, truncated or rewritten, unreadable at
     // EOF, or a browser that did not close) is a failure of the run, and the reservation is never finalized as
     // DONE (settleRun below).
-    if (containerReader) containerReader.stop();
+    if (containerReader && !containerReader.stop().complete) containerReadFailed = true; // a docker call was still running
     if (stopWatch) logComplete = stopWatch.drain().complete;
     if (containerReadFailed) logComplete = false;
     if (!browserClosed) logComplete = false;

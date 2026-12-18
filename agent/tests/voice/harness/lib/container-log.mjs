@@ -37,15 +37,18 @@ export function createContainerLogReader({
   let since = startIso;
   let timer = null;
   let running = false;
+  let stopped = false;
+  let child = null;
   const fd = openSync(outFile, "a");
   const poll = () => {
-    if (running) return; // never overlap polls
+    if (stopped || running) return; // never overlap polls, never poll after stop
     running = true;
     const pollStart = new Date().toISOString();
     let args;
     try { args = containerLogArgs({ container, since }); } catch (err) { running = false; onError(err); return; }
-    const child = spawnFn(dockerBin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-    const write = (chunk) => { writeSync(fd, chunk); };
+    child = spawnFn(dockerBin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    // A late chunk after stop() is dropped, never written to a closed descriptor (that would throw in the event loop).
+    const write = (chunk) => { if (!stopped) writeSync(fd, chunk); };
     child.stdout.on("data", write);
     child.stderr.on("data", write);
     child.on("error", (err) => { running = false; onError(err); });
@@ -55,10 +58,15 @@ export function createContainerLogReader({
   timer.unref?.();
   return {
     poll,
+    // Returns { complete }: false when a docker call was still running at stop, so its tail never reached the file.
     stop() {
+      const complete = !running;
+      stopped = true;
       if (timer) clearInterval(timer);
       timer = null;
+      if (!complete && child && typeof child.kill === "function") { try { child.kill(); } catch { /* already exited */ } }
       try { closeSync(fd); } catch { /* already closed */ }
+      return { complete };
     },
   };
 }
