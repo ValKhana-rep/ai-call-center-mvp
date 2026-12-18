@@ -33,7 +33,7 @@ import {
   createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail,
   waitForCallLog, CALL_LOG_WAIT_MS, assertReadableLogFile, scanText,
 } from "./lib/stoprules.mjs";
-import { createBrowserShutdown, createRemoteAudioSaver, armHardClose, SHUTDOWN_GRACE } from "./lib/teardown.mjs";
+import { createBrowserShutdown, createRemoteAudioSaver, armHardClose, startTeardownNow, SHUTDOWN_GRACE } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
@@ -213,9 +213,8 @@ async function main(args) {
   const endCallMonitorLost = () => {
     log.event("log_monitor_lost", { reason: "worker container log read failed" });
     if (!aborted) aborted = "worker-log-monitor-lost";
-    saveRemoteAudio().finally(() => {
-      shutdown.run().catch(() => {});
-    });
+    // The shared shutdown starts directly; audio capture is started but not awaited (lib/teardown.mjs startTeardownNow).
+    startTeardownNow(shutdown, saveRemoteAudio).catch(() => {});
   };
   const callLogWatcher = args.offline ? null : createCallLogWatcher();
   const lineWatcher = args.offline ? null : createMultiWatcher(createStopWatcher(onStop), callLogWatcher);
@@ -482,10 +481,8 @@ async function main(args) {
           }
           return token;
         },
-        fillToken: async (token) => {
-          await page.fill("#url", secrets.LIVEKIT_URL);
-          await page.fill("#token", token);
-        },
+        fillUrl: () => page.fill("#url", secrets.LIVEKIT_URL),
+        fillToken: (token) => page.fill("#token", token),
         click: () => page.click("#connect"), // caller.js clears its own token field on Connect
       });
       await waitFor(() => snap.conn === "connected", 30, "connected");

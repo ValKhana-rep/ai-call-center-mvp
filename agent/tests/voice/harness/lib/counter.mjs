@@ -613,17 +613,22 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
   const heldForReview = preWorkFailure && logComplete !== true;
   // A stop rule with unproven shutdown or log coverage (logComplete is not true) charges the worst case and records
   // campaign_halt; the stop rule stays on the entry. A proven stop keeps the measured minutes and records no halt.
-  const stopUnproven = Boolean(stopRule) && logComplete !== true;
+  // Every unproven outcome (a stop rule or a pre-work failure, shutdown or coverage not proven) records campaign_halt in
+  // the same locked update as the worst-case charge. The stop rule, when there is one, stays on the entry.
+  const unprovenOutcome = logComplete !== true;
+  const haltText = stopRule
+    ? `stop rule ${stopRule} fired and shutdown or log coverage was not proven; worst case charged`
+    : "pre-work failure with shutdown or log coverage not proven; worst case charged";
   try {
     if (status === null) throw new Error("worker log coverage not established");
     const fin = finalizeAhReservation(path, reservationId, {
       status,
       rule: stopRule,
       // Held for review and an unproven stop: the worst case is charged, not the measured minutes of an unproven run.
-      minutes: heldForReview || stopUnproven ? null : (minutes ?? null),
+      minutes: heldForReview || unprovenOutcome ? null : (minutes ?? null),
       failure: preWorkFailure ? { ...failure, heldForReview } : null,
       overrunHalt: true,
-      haltReason: stopUnproven ? `stop rule ${stopRule} fired and shutdown or log coverage was not proven; worst case charged` : null,
+      haltReason: unprovenOutcome ? haltText : null,
       when,
     });
     if (fin.status === HALTED) {
@@ -632,9 +637,9 @@ export function settleAhRun(path, reservationId, { stopRule = null, logComplete,
     return {
       recorded: true,
       halted: status === FAILED_STOP,
-      halt: stopUnproven ? HALTED : null,
+      halt: unprovenOutcome ? HALTED : null,
       haltMarker: null,
-      ledgerMessage: `${status} recorded (${fin.minutes} min, US$${fin.usd})${heldForReview ? "; held_for_review, not re-runnable" : ""}${stopUnproven ? "; worst case charged, campaign_halt recorded" : ""}`,
+      ledgerMessage: `${status} recorded (${fin.minutes} min, US$${fin.usd})${heldForReview ? "; held_for_review, not re-runnable" : ""}${unprovenOutcome ? "; worst case charged, campaign_halt recorded" : ""}`,
     };
   } catch (err) {
     const msg = String(err && err.message ? err.message : err).slice(0, 160);

@@ -7,11 +7,12 @@ const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 // text is masked as well. Windows paths may hold spaces and parentheses ("Program Files (x86)", "Private Project Notes.txt"):
 //   - a string VALUE that is wholly a drive path is masked whole;
 //   - a quoted drive path is masked from the drive letter to its closing quote (the quotes stay);
-//   - otherwise the path is masked to the end of the line or the next ';' or ',' (over-masking is accepted).
+//   - otherwise the path is masked to the end of the line, commas and ';' included (over-masking is accepted).
+//   Complete spans are matched before the registered prefixes, so a registered prefix never splits a longer path.
 const WHOLE_WIN = /^[A-Za-z]:[\\/][^\r\n]*$/;
 const ABS_WIN_DQ = /(?<=")[A-Za-z]:[\\/][^"\r\n]*(?=")/g;
 const ABS_WIN_SQ = /(?<=')[A-Za-z]:[\\/][^'\r\n]*(?=')/g;
-const ABS_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/][^\r\n;,]*/g;
+const ABS_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/][^\r\n]*/g;
 const ABS_POSIX = /(?<![\w.])\/(?:home|Users|root|tmp|var|mnt|opt|srv|etc)\/[^\s"'`,;()<>]+/g;
 
 export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
@@ -32,10 +33,11 @@ export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
     let out = String(text);
     for (const s of secrets) out = replaceAll(out, s, "[REDACTED]");
     if (WHOLE_WIN.test(out)) { replacements += 1; return "[PATH]"; }
-    for (const p of paths) out = replaceAll(out, p, "[PATH]");
+    // Complete spans first, so a registered prefix can never split a longer path; the registered paths are applied after.
     out = out.replace(ABS_WIN_DQ, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(ABS_WIN_SQ, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(ABS_WIN, () => { replacements += 1; return "[PATH]"; });
+    for (const p of paths) out = replaceAll(out, p, "[PATH]");
     out = out.replace(ABS_POSIX, () => { replacements += 1; return "[PATH]"; });
     out = out.replace(JWT, () => { replacements += 1; return "[JWT-REDACTED]"; });
     out = out.replace(EMAIL, () => { replacements += 1; return "[EMAIL]"; });

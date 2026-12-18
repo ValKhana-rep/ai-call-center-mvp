@@ -309,7 +309,8 @@ test("AH pre-work failure with positive coverage is re-run eligible; without it 
   assert.equal(e.status, FAILED_STOP);
   assert.equal(e.held_for_review, true);
   assert.equal(e.minutes, 6, "held for review: charged at the worst case");
-  assert.throws(() => reserveAhCall(held, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: h.reservationId }), /not an infra\/harness failure/);
+  assert.equal(readCounter(held).campaign_halt.kind, "HALTED", "the unproven held entry halts the ledger");
+  assert.throws(() => reserveAhCall(held, { callId: "AH-01", round: 1, worstCaseSeconds: 360, rerunOf: h.reservationId }), /not an infra\/harness failure|halt/);
 
   const clean = ahLedger();
   const c = reserveAhCall(clean, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
@@ -772,4 +773,53 @@ test("shutdown grace: a graceful close resolving at about 7 s with a self-exit i
   } finally {
     mock.timers.reset();
   }
+});
+
+// Round 5, item 1: clean requires affirmative exit evidence (code 0, no signal). Playwright's close() can SIGKILL Chromium
+// internally and still resolve, so a resolved close alone is never proof.
+test("shutdown evidence: a close that resolves while the process exits by SIGKILL is unproven", async () => {
+  const child = fakeBrowserProcess();
+  const server = fakeBrowserServer(child, {
+    close: () => { setImmediate(() => { child.signalCode = "SIGKILL"; child.emit("exit", null, "SIGKILL"); }); return Promise.resolve(); },
+  });
+  const outcome = await createBrowserShutdown(server, { closeGraceMs: 200, killGraceMs: 200 }).run();
+  assert.equal(outcome.closed, false, "a SIGKILL exit is never a clean shutdown");
+  assert.equal(outcome.killed, true, "the signal is recorded as a kill");
+});
+
+// Round 5, item 2: a monitor failure during the awaited URL fill stops the call before the token fill and the Connect click.
+test("monitor fails during the URL-fill await: the token is never filled and Connect is never clicked", async () => {
+  const monitor = { err: null, failure() { return this.err; } };
+  const calls = [];
+  await assert.rejects(dispatchGuarded({
+    monitor,
+    mint: async () => { calls.push("mint"); return "test-token"; },
+    fillUrl: async () => { calls.push("fillUrl"); monitor.err = new Error("docker logs exited with 1"); },
+    fillToken: async () => { calls.push("fillToken"); },
+    click: async () => { calls.push("click"); },
+  }), /monitor lost/);
+  assert.deepEqual(calls, ["mint", "fillUrl"], "no token fill and no Connect click after the loss");
+});
+
+// Round 5, item 2: a monitor loss starts the shared shutdown directly, without waiting for audio capture.
+test("monitor loss starts the shared shutdown at once, even while audio capture never finishes", async () => {
+  const { startTeardownNow } = await import("../lib/teardown.mjs");
+  let shutdownStarts = 0;
+  const shutdown = { run: () => { shutdownStarts++; return Promise.resolve({ closed: false, killed: false }); } };
+  const audioNeverEnds = () => new Promise(() => {});
+  startTeardownNow(shutdown, audioNeverEnds);
+  assert.equal(shutdownStarts, 1, "the shutdown starts without awaiting the audio capture");
+});
+
+// Round 5, item 3: every unproven outcome writes campaign_halt in the same locked update, with or without a stop rule.
+test("unproven shutdown before scenario work (held for review, no stop rule) records campaign_halt with the worst case", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(path, r.reservationId, { logComplete: false, minutes: 0, failure: { reason: "infra", scenarioWorkStarted: false } });
+  const s = readCounter(path);
+  const e = s.history[0];
+  assert.equal(e.held_for_review, true);
+  assert.equal(e.minutes, e.worst_case_minutes, "the worst case is charged");
+  assert.equal(s.campaign_halt.kind, "HALTED", "campaign_halt is written in the same update");
+  assert.equal(s.campaign_halt.reservation_id, r.reservationId);
 });

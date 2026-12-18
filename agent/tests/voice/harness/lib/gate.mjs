@@ -26,11 +26,13 @@ export async function gateBeforeMint({ snapshot, reserve, monitor = null }) {
   return reserve();
 }
 
-// The dispatch sequence after a reservation: mint, fill the token, click Connect. The monitor is rechecked before each
-// step that hands the call to the page, so a monitor lost after the reservation stops the call before any click.
-export async function dispatchGuarded({ monitor = null, mint, fillToken, click }) {
+// The dispatch sequence after a reservation: mint, fill the URL, fill the token, click Connect. The monitor is rechecked
+// after EVERY await and before each step that hands the call to the page, so a monitor lost at any point stops the call.
+export async function dispatchGuarded({ monitor = null, mint, fillUrl, fillToken, click }) {
   assertMonitorHealthy(monitor, "before token mint");
   const token = await mint();
+  assertMonitorHealthy(monitor, "after token mint");
+  await fillUrl();
   assertMonitorHealthy(monitor, "before token fill");
   await fillToken(token);
   assertMonitorHealthy(monitor, "before Connect click");

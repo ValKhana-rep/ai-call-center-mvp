@@ -110,29 +110,65 @@ export async function closeBrowserForCoverage(server, timeoutMs) {
   }
 }
 
-// True only when the process is gone without any kill from the harness: it exited on its own within graceMs.
-async function exitedWithoutKill(server, graceMs) {
-  const child = server && typeof server.process === "function" ? server.process() : null;
-  if (!child) return false; // no handle: the exit cannot be proven
-  if (child.exitCode !== null || child.signalCode !== null) return true;
-  let timer;
-  const bound = new Promise((resolve) => { timer = setTimeout(() => resolve(false), graceMs); });
-  const exited = new Promise((resolve) => { child.once("exit", () => resolve(true)); });
-  try {
-    return await Promise.race([exited, bound]);
-  } finally {
-    clearTimeout(timer);
+// Exit evidence for one browser process. The 'exit' listener is attached BEFORE the graceful close, so the exit that the
+// close causes is always seen. A process that had already exited before the listener was attached reports its state then.
+// exitWithin(ms) resolves { code, signal } from the exit event (or the pre-attach state), or null when there is no
+// exit event within ms (or no process handle at all).
+function watchExit(child) {
+  if (!child) return { exitWithin: async () => null };
+  const preexisting = child.exitCode !== null || child.signalCode !== null
+    ? { code: child.exitCode, signal: child.signalCode }
+    : null;
+  let seen = null;
+  const waiters = [];
+  if (!preexisting) {
+    child.once("exit", (code, signal) => {
+      seen = { code, signal };
+      for (const wake of waiters.splice(0)) wake(seen);
+    });
   }
+  return {
+    exitWithin(ms) {
+      if (preexisting) return Promise.resolve(preexisting);
+      if (seen) return Promise.resolve(seen);
+      let timer;
+      const bound = new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); });
+      const exited = new Promise((resolve) => { waiters.push(resolve); });
+      return Promise.race([exited, bound]).finally(() => clearTimeout(timer));
+    },
+  };
 }
 
-// The one shutdown of a browser. `getServer` returns the BrowserServer (or null before launch). Clean ONLY for a graceful
-// close that resolved followed by an exit by itself; anything else is forced or unproven and returns closed: false.
+// Affirmative clean exit: code 0 and no signal. Anything else (a signal, a non-zero code, no exit event) is unproven.
+export function isCleanExit(exit) {
+  return Boolean(exit) && exit.code === 0 && exit.signal === null;
+}
+
+// The one shutdown of a browser. Clean ONLY with affirmative exit evidence after a resolved close. A close that resolves
+// while the process is SIGKILLed is unproven (Playwright's close() can kill Chromium itself and still resolve).
 async function performShutdown(server, { closeGraceMs, killGraceMs }) {
+  const child = typeof server.process === "function" ? server.process() : null;
+  const exit = watchExit(child); // attached before close()
   const closed = await closeBrowserForCoverage(server, closeGraceMs);
-  if (closed && await exitedWithoutKill(server, killGraceMs)) return { closed: true, killed: false };
-  // The close rejected or hung, or the process stayed alive after it: force the process down, which is never a clean shutdown.
+  if (closed) {
+    const evidence = await exit.exitWithin(killGraceMs);
+    if (isCleanExit(evidence)) return { closed: true, killed: false };
+    // A signal ended the process: a kill that was not a clean exit. Unproven, and recorded as a kill.
+    if (evidence && evidence.signal !== null) return { closed: false, killed: true };
+    // A non-zero exit with no signal: unproven, and no kill was sent by the harness.
+    if (evidence) return { closed: false, killed: false };
+    // No exit event: the process is still alive after the close. Fall through to the forced termination.
+  }
+  // The close rejected or hung, or the process did not exit: force it down, which is never a clean shutdown.
   const killed = await forceTerminateBrowser(server, killGraceMs);
   return { closed: false, killed };
+}
+
+// Monitor loss: the shared shutdown starts at once. Audio capture is started first (it must reach the page before the page
+// closes), but it is never awaited, so a slow or stuck capture cannot delay the teardown.
+export function startTeardownNow(shutdown, saveAudio) {
+  try { Promise.resolve(saveAudio()).catch(() => {}); } catch { /* the saver records its own failures */ }
+  return shutdown.run();
 }
 
 // Grace periods. A graceful close gets 10 s: a slow but clean close on a loaded Windows machine must not be misread as a

@@ -1994,15 +1994,15 @@ test("evidence carries no operator path: the ledger path and the install folders
   for (const text of [verdictText, eventsText, transcriptText]) assert.equal(text.includes(marker), false, "the ledger marker never reaches evidence");
   assert.equal(JSON.parse(verdictText).counter_ledger_used, true, "the verdict records only that the ledger was used");
   // Paths the hidden list does not name are still masked by shape (drive-letter and POSIX absolute paths).
-  const shaped = redact(`see C:\\Users\\op\\${marker}\\ledger.json and /home/op/${marker}/ledger.json, but https://example.test/x stays`);
+  const shaped = redact(`see C:\\Users\\op\\${marker}\\ledger.json\nalso /home/op/${marker}/ledger.json\nhttps://example.test/x stays`);
   assert.equal(shaped.includes(marker), false);
-  assert.equal(shaped, "see [PATH], but https://example.test/x stays", "URLs are not mistaken for drive paths");
+  assert.equal(shaped, "see [PATH]\nalso [PATH]\nhttps://example.test/x stays", "URLs are not mistaken for drive paths");
 });
 
 // Finding 4: redaction works on string values (walking the object), so JSON stays valid and paths with spaces are masked.
 test("redactor masks a Windows path with spaces in full, registered or by shape", () => {
   const chrome = "C:\\Program Files\\Chromium\\chrome.exe";
-  assert.equal(makeRedactor([], { hidePaths: [chrome] }).redact(`launch ${chrome} now`), "launch [PATH] now", "registered path is an exact replacement");
+  assert.equal(makeRedactor([], { hidePaths: [chrome] }).redact(`launch ${chrome} now`), "launch [PATH]", "registered path: the unquoted span runs to end of line");
   assert.equal(makeRedactor([]).redact(`launch ${chrome} now`), "launch [PATH]", "masked by shape when not registered");
 });
 
@@ -2028,7 +2028,7 @@ test("redactor walks the object: secrets in values and keys are masked, and obje
 test("redactJsonText applies the same policy to a copied JSON snapshot, and redacts non-JSON text as plain text", () => {
   const r = makeRedactor(["sup3rSecretValue"], { hidePaths: ["C:\\Program Files\\Chromium\\chrome.exe"] });
   const text = JSON.stringify({ note: 'run C:\\Program Files\\Chromium\\chrome.exe "quoted" sup3rSecretValue' });
-  assert.equal(JSON.parse(r.redactJsonText(text)).note, 'run [PATH] "quoted" [REDACTED]');
+  assert.equal(JSON.parse(r.redactJsonText(text)).note, "run [PATH]");
   assert.equal(r.redactJsonText("not json C:\\Users\\op\\a.json"), "not json [PATH]");
 });
 
@@ -2072,15 +2072,15 @@ test("run-call wiring: a lost container log monitor ends the active call", () =>
   assert.match(src, /pollTimeoutMs: 10000/);
   assert.match(src, /onError: \(\) => \{ containerReadFailed = true; endCallMonitorLost\(\); \}/);
   assert.match(src, /if \(!aborted\) aborted = "worker-log-monitor-lost";/);
-  assert.match(src, /shutdown\.run\(\)\.catch/);
+  assert.match(src, /startTeardownNow\(shutdown, saveRemoteAudio\)\.catch/);
 });
 
 // Round 4, item 4: wholly-path values, quoted paths, spaced filenames, Program Files (x86) and JSON validity.
 test("redactor masks a value that is wholly a Windows path, including spaced filenames", () => {
   const r = makeRedactor([]);
   assert.equal(r.redact("C:\\Users\\op\\Private Project Notes.txt"), "[PATH]");
-  assert.equal(r.redact("file C:\\Users\\op\\Private Project Notes.txt; next"), "file [PATH]; next", "free text stops at ';'");
-  assert.equal(r.redact("launch C:\\Program Files (x86)\\App\\x.exe, ok"), "launch [PATH], ok", "free text stops at ','");
+  assert.equal(r.redact("file C:\\Users\\op\\Private Project Notes.txt; next"), "file [PATH]", "unquoted span runs to end of line");
+  assert.equal(r.redact("launch C:\\Program Files (x86)\\App\\x.exe, ok"), "launch [PATH]", "commas are path punctuation");
 });
 
 test("redactor masks quoted paths from the drive letter to the closing quote, including Program Files (x86)", () => {
@@ -2110,4 +2110,16 @@ test("run-call wiring: a monitor failure is checked before the reservation and i
   assert.match(src, /click: \(\) => page\.click\("#connect"\)/);
   assert.match(src, /shouldStop: \(\) => Boolean\(stopRule\) \|\| Boolean\(containerReader && containerReader\.failure\(\)\)/);
   assert.match(src, /const shutdown = createBrowserShutdown\(\(\) => browserServer/);
+});
+
+// Round 5, item 4: complete path spans are matched first, then the registered prefixes are applied to what is left.
+test("registered prefix does not split a quoted path: the whole span is masked to the closing quote", () => {
+  const r = makeRedactor([], { hidePaths: ["C:\\run\\dir"] });
+  assert.equal(r.redact('open "C:\\run\\dir\\Private Folder\\Private Report.json" failed'), 'open "[PATH]" failed');
+});
+
+test("an unquoted path with a comma is masked to the end of the line, comma included", () => {
+  const r = makeRedactor([], { hidePaths: ["C:\\run\\dir"] });
+  assert.equal(r.redact("file C:\\run\\dir\\a, b.txt ok"), "file [PATH]");
+  assert.equal(makeRedactor([]).redact("file C:\\run\\dir\\a, b.txt ok"), "file [PATH]", "same without registration");
 });
