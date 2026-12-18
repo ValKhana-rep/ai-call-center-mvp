@@ -81,11 +81,11 @@ SECRET_VALUES = [
 
 def _match(name: str, info: dict[str, Any], condition: list[Any]) -> bool:
     if condition[0] == "Has Role":
-        return condition[3] in info["roles"]
+        return bool(condition[3] in info["roles"])
     if condition[0] == "enabled":
-        return info["enabled"] == condition[2]
+        return bool(info["enabled"] == condition[2])
     if condition[0] == "name" and condition[1] == "in":
-        return name in condition[2]
+        return bool(name in condition[2])
     return True
 
 

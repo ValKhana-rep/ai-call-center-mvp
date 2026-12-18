@@ -928,8 +928,8 @@ def run_role_probe(
     timeout: float,
     outcome: RoleProbeOutcome,
 ) -> None:
-    for login in logins.values():
-        _hold(outcome.held, login.secret_values())
+    for probe_login in logins.values():
+        _hold(outcome.held, probe_login.secret_values())
     if owner_holders is not None:
         _hold(outcome.held, sorted(owner_holders))
     ordered = [principal for principal in PRINCIPALS if principal in principals]
