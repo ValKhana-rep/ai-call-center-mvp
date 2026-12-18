@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -35,6 +36,9 @@ class CallBinding:
     call_key: str
     guest_identity: str
     limit_s: float
+    context_ref: str | None = None  # S1-3 chat-context reference (dispatch metadata)
+    minted_at: datetime | None = None  # the reservation's mint time: `at` of call.requested
+    admission_kind: str = "none"  # events.md: protocol | rerun | canary | none
 
 
 class CallBinder(Protocol):
