@@ -358,7 +358,9 @@ async def test_escalate_category_is_sent_and_an_unknown_one_is_refused_before_se
     """The optional escalate category is one of the server's categories; it is sent as given, and an
     unknown one is refused by the runtime without a request (the server would refuse it too)."""
     result = json.loads(
-        await escalate(client, KeyLedger(), "callback", "Call me back", category="billing_complaint")
+        await escalate(
+            client, KeyLedger(), "callback", "Call me back", category="billing_complaint"
+        )
     )
     assert result["status"] == "committed"
     assert site.requests[-1].params["category"] == "billing_complaint"

@@ -375,8 +375,9 @@ def _journal_probe(call: Call) -> Result:
 # --- tickets (docs/12 §2 `ticket.create_ticket` / `ticket.escalate`, OC-23) ----------------------
 
 # kb-tkt-2 `ticket_rules.py` CATEGORIES and CATEGORY_DEFAULTS (tier 3: category -> team, priority).
-# Every decision routes to Front Desk (expected-records.md section 1, C1). The keyword tiers (critical /
-# sensitive / repeat terms) are not modelled. The caller never chooses priority or team.
+# Every decision routes to Front Desk (expected-records.md section 1, C1).
+# The keyword tiers (critical / sensitive / repeat terms) are not modelled.
+# The caller never chooses priority or team.
 TICKET_CATEGORIES = ("faq", "booking", "billing_complaint", "ambiguous", "sensitive")
 ESCALATION = "escalation"  # internal category of a new `ticket.escalate` ticket
 CATEGORY_DEFAULTS = {
