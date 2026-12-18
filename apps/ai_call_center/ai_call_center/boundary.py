@@ -397,6 +397,7 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.transcripts.store_transcript",  # S1-8 (W9, runtime only, keyed)
 		"ai_call_center.api.calls.start_call_log",  # S1-7 (call-logs.md §3, keyed)
 		"ai_call_center.api.calls.end_call_log",  # S1-7 (call-logs.md §4, keyed)
+		"ai_call_center.api.calls.record_call_event",  # S1-10 (events.md §3; unkeyed, runtime only)
 		"ai_call_center.api.handoff.request_grant",  # HANDOFF-01 (staff user, own credential)
 		"ai_call_center.api.handoff.release",  # P2 staff join (staff user, own credential)
 		"ai_call_center.api.handoff.list_pending",  # HANDOFF-01 (trusted runtime)

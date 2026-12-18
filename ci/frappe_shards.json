@@ -223,6 +223,10 @@
       "tests": 39,
       "seconds": 12
     },
+    "ai_call_center.tests.test_s1_10_lifecycle": {
+      "tests": 34,
+      "seconds": 40
+    },
     "ai_call_center.tests.test_s1_8_redaction": {
       "tests": 10,
       "seconds": 4

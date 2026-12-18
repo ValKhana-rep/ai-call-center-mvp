@@ -729,6 +729,7 @@ class TestRouteAliases(BoundaryTestCase):
 					"kind": "calls.end_call_log",
 					"events": (),
 				},
+				"ai_call_center.api.calls.record_call_event": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.handoff.request_grant": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.handoff.release": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.handoff.list_pending": {"keyed": False, "kind": None, "events": ()},
