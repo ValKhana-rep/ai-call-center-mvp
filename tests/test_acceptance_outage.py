@@ -1617,7 +1617,12 @@ def test_the_denylist_covers_every_service_the_deployment_compose_files_define()
 
     compose = Path(__file__).resolve().parents[1] / "deploy" / "compose"
     defined: set[str] = set()
-    for name in ("compose.pins.yaml", "compose.noproxy-local.yaml", "compose.n8n.yaml"):
+    for name in (
+        "compose.pins.yaml",
+        "compose.noproxy-local.yaml",
+        "compose.n8n.yaml",
+        "compose.flow-server.yaml",
+    ):
         text = (compose / name).read_text(encoding="utf-8")
         block = (
             text.split("\nservices:\n", 1)[1]
@@ -1626,7 +1631,7 @@ def test_the_denylist_covers_every_service_the_deployment_compose_files_define()
         )
         block = re.split(r"^\S", block, maxsplit=1, flags=re.MULTILINE)[0]
         defined |= set(re.findall(r"^  ([a-z0-9][a-z0-9_-]*):\s*$", block, flags=re.MULTILINE))
-    assert defined >= {"db", "redis-cache", "redis-queue", "frontend", "n8n"}
+    assert defined >= {"db", "redis-cache", "redis-queue", "frontend", "n8n", "flow-server"}
     assert defined <= NON_WORKER_SERVICES
     assert "agent-worker" not in NON_WORKER_SERVICES
 

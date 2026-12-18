@@ -1,0 +1,64 @@
+# Flow daemon as its own Compose service (deploy/README.md section 14).
+#
+# Layer it after compose.pins.yaml, in every Compose call that runs the stack:
+#   docker compose -p <project> --env-file .env -f compose.yaml ... -f compose/compose.pins.yaml \
+#     -f compose/compose.flow-server.yaml ...
+#
+# The daemon runs only here (FLOW_SERVER_MANAGER=supervisor: frappe.flow.daemon.lifecycle never spawns one).
+# Its Unix socket lives in the named volume flow-runtime, which only the Frappe app services mount:
+# backend, queue-short, queue-long and scheduler. nginx (frontend), websocket and configurator do not.
+# The socket is the only channel; no port is published.
+#
+# Start order: depends_on waits for the configurator (it writes redis_queue into common_site_config.json) and for
+# redis-queue. depends_on does not apply to `--no-deps` starts or to restart-policy restarts after a host reboot,
+# so the command also refuses to exec the daemon until redis_queue is in the config; `restart: unless-stopped`
+# retries until it is. flow_redis_url is not set: redis_queue stays the single source.
+services:
+  flow-server:
+    image: ${CUSTOM_IMAGE:?set CUSTOM_IMAGE in the env file}:${CUSTOM_TAG:?set CUSTOM_TAG in the env file}
+    pull_policy: ${PULL_POLICY:-missing}
+    command:
+      - bash
+      - -c
+      - >-
+        grep -q '"redis_queue"' /home/frappe/frappe-bench/sites/common_site_config.json
+        || { echo 'flow-server: redis_queue is not in common_site_config.json yet (configurator has not run)' >&2; exit 1; };
+        cd /home/frappe/frappe-bench && exec bench flow-server serve
+    environment:
+      FLOW_SERVER_MANAGER: supervisor
+    restart: unless-stopped
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+      redis-queue:
+        condition: service_started
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - flow-runtime:/home/frappe/frappe-bench/flow-server
+    # `bench flow-server status` sends a real request over the socket (lifecycle.healthy -> /healthz, auth-exempt),
+    # so a stale socket file with no answering process reports unhealthy.
+    healthcheck:
+      test: ["CMD-SHELL", "cd /home/frappe/frappe-bench && bench flow-server status | grep -q '^flow server running on '"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+      start_period: 60s
+
+  backend:
+    volumes:
+      - flow-runtime:/home/frappe/frappe-bench/flow-server
+
+  queue-short:
+    volumes:
+      - flow-runtime:/home/frappe/frappe-bench/flow-server
+
+  queue-long:
+    volumes:
+      - flow-runtime:/home/frappe/frappe-bench/flow-server
+
+  scheduler:
+    volumes:
+      - flow-runtime:/home/frappe/frappe-bench/flow-server
+
+volumes:
+  flow-runtime:
