@@ -24,6 +24,16 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(notify): caller-waiting toast per escalation, join_view confirmed (S2-3)
+
+- **Contract.** Implements the per-key toast state machine of `docs/receptionist/contracts/notifications.md` section 5 (acc-receptionist/1, PR #91 round 13): `none | pending | open | tombstoned` with a per-key request sequence, one join_view request in flight per key, and a client timeout of 20 s.
+- **Waiting.** A `waiting` ping (with its epoch) only starts a check: a toast keyed `acc-call-<ticket>-<call_key>-<n>` opens only when `call_panel.join_view` answers phase `waiting` for the same call_key and n. A no-op activation sends no ping and shows nothing.
+- **Open toasts** re-check join_view every 15 s and close at the first negative answer (another phase or escalation, 403, 404). Errors (network, timeout, 401, 5xx) change nothing except a pending request falling back to none.
+- **Terminal events** (`answered`, `unanswered`) and user closes tombstone the key for the page session; a tombstoned key never reopens and is never evicted. A terminal event before a `waiting` leaves no toast in either order.
+- **Stale answers** are dropped unless they belong to the request in flight; a negative answer always applies.
+- **Tests.** `apps/ai_call_center/ai_call_center/tests/js/acc_notify.test.mjs` (node:test, fake clock and fake frappe.call) covers the state table rows, coalescing, the 15 s poll, the timeout window, the slow-response bound, the no-eviction case, and the terminal-before-waiting case. Run: `node --test apps/ai_call_center/ai_call_center/tests/js/acc_notify.test.mjs`.
+- **Not verified on a Desk.** The server method name `ai_call_center.call_panel.join_view` and the error shape of `frappe.call` (HTTP status on failure) are UNVERIFIED until S1-9 and S2-2 land on the Hub; the toast close callback (`onClose`) is UNVERIFIED against the pinned Frappe toast.
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.

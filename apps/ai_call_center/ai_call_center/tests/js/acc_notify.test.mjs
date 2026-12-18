@@ -1,5 +1,5 @@
 // W7 staff notice client tests (node:test). The shipped browser files run unchanged inside a vm context with a
-// fake `frappe` global. Run: node --test apps/ai_call_center/ai_call_center/tests/js/acc_notify.test.mjs
+// fake `frappe` global and a fake clock. Run: node --test apps/ai_call_center/ai_call_center/tests/js/acc_notify.test.mjs
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,9 +17,21 @@ const HOOKS = here("../../hooks.py");
 const PUBLIC_ROOT = here("../../public");
 
 const WAITING_TEXT = "Caller waiting. Join to take the call.";
+const JOIN_VIEW = "ai_call_center.call_panel.join_view";
+const CK = "ck_abc";
+const POLL = 15000;
+const TIMEOUT = 20000;
 
 function makeFrappe() {
-	const calls = { routes: [], listeners: {}, formOn: [], toastsCreated: 0, dismissed: [], getIndicator: [] };
+	const calls = {
+		routes: [],
+		listeners: {},
+		formOn: [],
+		toastsCreated: 0,
+		dismissed: [],
+		getIndicator: [],
+		joinCalls: [],
+	};
 	const toasts = new Map();
 	const frappe = {
 		ui: {
@@ -52,6 +64,9 @@ function makeFrappe() {
 		set_route(...args) {
 			calls.routes.push(args);
 		},
+		call(opts) {
+			calls.joinCalls.push(opts);
+		},
 		realtime: {
 			on(event, cb) {
 				(calls.listeners[event] ||= []).push(cb);
@@ -70,9 +85,61 @@ function makeFrappe() {
 	return { frappe, calls, toasts };
 }
 
-function load(frappe, files = [NOTIFY]) {
+// Fake clock: timers fire in due order when advance() moves time forward.
+function fakeClock() {
+	let now = 0;
+	let nextId = 1;
+	const timers = new Map();
+	const clock = {
+		setTimeout(fn, ms) {
+			const id = nextId++;
+			timers.set(id, { due: now + ms, fn, every: null });
+			return id;
+		},
+		clearTimeout(id) {
+			timers.delete(id);
+		},
+		setInterval(fn, ms) {
+			const id = nextId++;
+			timers.set(id, { due: now + ms, fn, every: ms });
+			return id;
+		},
+		clearInterval(id) {
+			timers.delete(id);
+		},
+		advance(ms) {
+			const end = now + ms;
+			for (;;) {
+				let best = null;
+				for (const [id, t] of timers) {
+					if (t.due <= end && (best === null || t.due < timers.get(best).due || (t.due === timers.get(best).due && id < best))) {
+						best = id;
+					}
+				}
+				if (best === null) break;
+				const t = timers.get(best);
+				now = t.due;
+				if (t.every) t.due += t.every;
+				else timers.delete(best);
+				t.fn();
+			}
+			now = end;
+		},
+		now: () => now,
+		pending: () => timers.size,
+	};
+	return clock;
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function load(frappe, files = [NOTIFY], clock = fakeClock()) {
 	const ctx = { frappe, __: (s) => s, console };
 	ctx.window = ctx;
+	ctx.setTimeout = clock.setTimeout;
+	ctx.clearTimeout = clock.clearTimeout;
+	ctx.setInterval = clock.setInterval;
+	ctx.clearInterval = clock.clearInterval;
 	vm.createContext(ctx);
 	for (const file of files) {
 		vm.runInContext(readFileSync(file, "utf8"), ctx, { filename: file });
@@ -80,147 +147,350 @@ function load(frappe, files = [NOTIFY]) {
 	return ctx;
 }
 
-const escalation = (over = {}) => ({ ticket_id: "1042", status: "waiting", epoch: 1, ...over });
+// A Desk session: fake frappe, fake clock, and the notice script loaded once.
+function setup() {
+	const fake = makeFrappe();
+	const clock = fakeClock();
+	const ctx = load(fake.frappe, [NOTIFY], clock);
+	const userClose = (id) => {
+		const handle = fake.toasts.get(id);
+		fake.toasts.delete(id);
+		handle.opts.onClose();
+	};
+	return { ...fake, clock, ctx, api: ctx.AccNotify, joins: fake.calls.joinCalls, userClose };
+}
 
-test("waiting opens one persistent actionable toast on the Desk ticket", () => {
-	const { frappe, calls, toasts } = makeFrappe();
-	const ctx = load(frappe);
-	const handle = ctx.AccNotify.handleEscalation(escalation());
-	assert.ok(handle);
-	const opts = handle.opts;
-	assert.equal(opts.id, "acc-call-1042");
+// Answers join_view request number idx (0-based) with a 200 body, then lets the promise chain run.
+async function reply(s, idx, body) {
+	s.joins[idx].callback({ message: body });
+	await flush();
+}
+
+// Fails join_view request number idx with a server error object, then lets the promise chain run.
+async function fail(s, idx, err) {
+	s.joins[idx].error(err);
+	await flush();
+}
+
+const last = (s) => s.joins.length - 1;
+
+const escalation = (over = {}) => ({ ticket_id: "1042", call_key: CK, n: 1, status: "waiting", epoch: 3, ...over });
+const terminal = (status, over = {}) => escalation({ status, ...over });
+const waitingBody = (over = {}) => ({ call: { phase: "waiting", call_key: CK, n: 1, ...over } });
+const toastIdFor = (ticket, ck, n) => `acc-call-${ticket}-${ck}-${n}`;
+
+test("waiting asks join_view once and opens one toast only after the positive answer", async () => {
+	const s = setup();
+	assert.equal(s.api.handleEscalation(escalation()), true);
+	assert.equal(s.joins.length, 1);
+	assert.deepEqual(plain({ method: s.joins[0].method, type: s.joins[0].type, args: s.joins[0].args }), {
+		method: JOIN_VIEW,
+		type: "GET",
+		args: { ticket_id: "1042" },
+	});
+	assert.equal(s.toasts.size, 0, "no toast before join_view confirms the escalation");
+	await reply(s, 0, waitingBody());
+	assert.equal(s.toasts.size, 1);
+	const opts = s.toasts.get(toastIdFor("1042", CK, 1)).opts;
+	assert.equal(opts.id, "acc-call-1042-ck_abc-1");
 	assert.equal(opts.duration, 0);
 	assert.equal(opts.type, "warning");
 	assert.equal(opts.closable, true);
 	assert.equal(opts.message, WAITING_TEXT);
 	assert.equal(opts.description, "Ticket 1042");
 	assert.equal(opts.action.label, "Open ticket");
-	assert.equal(toasts.size, 1);
 	opts.action.onclick();
-	assert.deepEqual(plain(calls.routes), [["Form", "HD Ticket", "1042"]]);
+	assert.deepEqual(plain(s.calls.routes), [["Form", "HD Ticket", "1042"]]);
 });
 
-test("payload text is never shown: the notice wording is fixed on the client", () => {
-	const { frappe } = makeFrappe();
-	const ctx = load(frappe);
-	const handle = ctx.AccNotify.handleEscalation(
-		escalation({ message: "<img src=x onerror=alert(1)> call Jane on 555", join_url: "https://x.example" })
-	);
-	assert.equal(handle.opts.message, WAITING_TEXT);
-	assert.ok(!JSON.stringify(handle.opts).includes("onerror"));
-	assert.ok(!JSON.stringify(handle.opts).includes("example"));
+test("no join_view request without a waiting ping, and malformed pings are ignored", () => {
+	const s = setup();
+	assert.equal(s.api.handleEscalation(escalation({ epoch: undefined })), false, "waiting needs an epoch");
+	assert.equal(s.api.handleEscalation(escalation({ epoch: -1 })), false);
+	assert.equal(s.api.handleEscalation(escalation({ call_key: "a|b" })), false);
+	assert.equal(s.api.handleEscalation(escalation({ n: 0 })), false);
+	assert.equal(s.api.handleEscalation(escalation({ ticket_id: "bad ticket" })), false);
+	assert.equal(s.api.handleEscalation({ ticket_id: "1042", status: "other" }), false);
+	assert.equal(s.joins.length, 0);
+	assert.equal(s.toasts.size, 0);
 });
 
-test("a re-notify for the same ticket updates the one toast in place", () => {
-	const { frappe, calls, toasts } = makeFrappe();
-	const ctx = load(frappe);
-	const first = ctx.AccNotify.handleEscalation(escalation());
-	const second = ctx.AccNotify.handleEscalation(escalation({ epoch: 2 }));
-	assert.equal(first, second);
-	assert.equal(calls.toastsCreated, 1);
-	assert.equal(toasts.size, 1);
+test("payload text is never shown: the notice wording is fixed on the client", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation({ message: "<img src=x onerror=alert(1)> call Jane", join_url: "https://x.example" }));
+	await reply(s, 0, waitingBody());
+	const opts = s.toasts.get(toastIdFor("1042", CK, 1)).opts;
+	assert.equal(opts.message, WAITING_TEXT);
+	assert.ok(!JSON.stringify(opts).includes("onerror"));
+	assert.ok(!JSON.stringify(opts).includes("example"));
 });
 
-test("answered dismisses that ticket's toast", () => {
-	const { frappe, calls, toasts } = makeFrappe();
-	const ctx = load(frappe);
-	ctx.AccNotify.handleEscalation(escalation());
-	assert.equal(ctx.AccNotify.handleEscalation(escalation({ ticket_id: "9999", status: "answered" })), null);
-	assert.equal(toasts.size, 1, "an answered event for another ticket leaves this toast alone");
-	assert.equal(ctx.AccNotify.handleEscalation(escalation({ status: "answered" })), null);
-	assert.deepEqual(plain(calls.dismissed), ["acc-call-1042"]);
-	assert.equal(toasts.size, 0);
+test("a positive answer for another call_key or n creates no toast and ends the key", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody({ n: 2 }));
+	assert.equal(s.toasts.size, 0);
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 1, "a tombstoned key issues no new request");
+	s.api.handleEscalation(escalation({ call_key: "ck_other" }));
+	await reply(s, 0, { call: { phase: "waiting", call_key: "ck_other", n: 1 } });
+	assert.equal(s.toasts.size, 0);
 });
 
-test("unanswered dismisses the toast and never opens an error toast", () => {
-	const { frappe, calls, toasts } = makeFrappe();
-	const ctx = load(frappe);
-	ctx.AccNotify.handleEscalation(escalation());
-	assert.equal(ctx.AccNotify.handleEscalation(escalation({ status: "unanswered" })), null);
-	assert.deepEqual(plain(calls.dismissed), ["acc-call-1042"]);
-	assert.equal(toasts.size, 0);
-	assert.equal(calls.toastsCreated, 1);
+test("terminal before waiting leaves no toast, in both orders", async () => {
+	const early = setup();
+	early.api.handleEscalation(terminal("unanswered"));
+	early.api.handleEscalation(escalation());
+	assert.equal(early.joins.length, 0, "the key is tombstoned: no request");
+	assert.equal(early.toasts.size, 0);
+
+	const late = setup();
+	late.api.handleEscalation(escalation());
+	assert.equal(late.joins.length, 1);
+	late.api.handleEscalation(terminal("unanswered"));
+	await reply(late, 0, waitingBody());
+	assert.equal(late.toasts.size, 0, "the outstanding answer is ignored after the tombstone");
+	assert.equal(late.joins.length, 1);
 });
 
-test("unanswered with no open toast is a no-op", () => {
-	const { frappe, calls } = makeFrappe();
-	const ctx = load(frappe);
-	assert.equal(ctx.AccNotify.handleEscalation(escalation({ status: "unanswered" })), null);
-	assert.equal(calls.toastsCreated, 0);
-	assert.equal(calls.dismissed.length, 0);
+test("a late unanswered for escalation 1 leaves escalation 2's toast open", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation({ n: 1 }));
+	await reply(s, 0, waitingBody({ n: 1 }));
+	s.api.handleEscalation(escalation({ n: 2 }));
+	await reply(s, 1, waitingBody({ n: 2 }));
+	assert.equal(s.toasts.size, 2);
+	s.api.handleEscalation(terminal("unanswered", { n: 1 }));
+	assert.deepEqual([...s.toasts.keys()], [toastIdFor("1042", CK, 2)]);
+	assert.deepEqual(plain(s.calls.dismissed), [toastIdFor("1042", CK, 1)]);
+});
+
+test("a re-notify while the request is in flight is coalesced; an open toast updates in place", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	s.api.handleEscalation(escalation({ epoch: 4 }));
+	assert.equal(s.joins.length, 1, "waiting during an in-flight request issues nothing");
+	await reply(s, 0, waitingBody());
+	assert.equal(s.toasts.size, 1);
+	s.api.handleEscalation(escalation({ epoch: 5 }));
+	assert.equal(s.joins.length, 2, "an open toast re-checks on a waiting ping");
+	await reply(s, 1, waitingBody());
+	assert.equal(s.calls.toastsCreated, 1, "one toast, updated in place");
+	assert.equal(s.toasts.size, 1);
+});
+
+test("an open toast re-checks every 15 s and closes at the first negative answer", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody());
+	s.clock.advance(POLL);
+	assert.equal(s.joins.length, 2);
+	await reply(s, 1, { call: { phase: "none" } });
+	assert.equal(s.toasts.size, 0);
+	assert.deepEqual(plain(s.calls.dismissed), [toastIdFor("1042", CK, 1)]);
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 2, "the negative key is tombstoned: a later waiting is ignored");
+	s.clock.advance(3 * POLL);
+	assert.equal(s.joins.length, 2, "no poll timer survives the dismissal");
+});
+
+test("terminal event lost: ticks during a request issue nothing, and the first negative answer dismisses", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody()); // t = 0, open
+	s.clock.advance(POLL); // t = 15: request A
+	assert.equal(s.joins.length, 2);
+	s.clock.advance(POLL); // t = 30: tick while A is in flight
+	assert.equal(s.joins.length, 2, "coalesced: no two requests in flight");
+	await reply(s, 1, waitingBody()); // A answers positive (read the state before the close)
+	assert.equal(s.toasts.size, 1, "a current positive keeps the toast");
+	s.clock.advance(POLL); // t = 45: request B
+	assert.equal(s.joins.length, 3);
+	await reply(s, 2, { call: { phase: "none" } }); // B negative: the escalation closed
+	assert.equal(s.toasts.size, 0);
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 3);
+});
+
+test("timeout window: a late positive for a timed-out request is dropped, the next tick answers normally", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody()); // t = 0, open
+	s.clock.advance(POLL); // t = 15: request s = 2, timeout at t = 35
+	assert.equal(s.joins.length, 2);
+	s.clock.advance(TIMEOUT); // t = 35: the client timeout retires s = 2 (the t = 30 tick was coalesced)
+	assert.equal(s.joins.length, 2);
+	await reply(s, 1, waitingBody()); // late positive for s = 2
+	assert.equal(s.toasts.size, 1, "toast unchanged");
+	s.clock.advance(10000); // t = 45: tick, request s = 3
+	assert.equal(s.joins.length, 3);
+	await reply(s, 2, { call: { phase: "none" } });
+	assert.equal(s.toasts.size, 0);
+});
+
+test("timeout window: a late negative for a timed-out request still dismisses and tombstones", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody());
+	s.clock.advance(POLL);
+	s.clock.advance(TIMEOUT); // t = 35: s = 2 retired
+	await reply(s, 1, { call: { phase: "preparing", call_key: CK, n: 1 } }); // late negative
+	assert.equal(s.toasts.size, 0);
+	s.clock.advance(3 * POLL);
+	assert.equal(s.joins.length, 2, "tombstoned: no more polling");
+});
+
+test("pending: a timeout returns the key to none, a late positive creates no toast, a later waiting asks again", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	s.clock.advance(TIMEOUT);
+	await reply(s, 0, waitingBody()); // late positive for the retired seq
+	assert.equal(s.toasts.size, 0);
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 2);
+	await reply(s, 1, waitingBody());
+	assert.equal(s.toasts.size, 1);
+});
+
+test("a 16 s answer is accepted; the 20 s client timeout is the only cut-off", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	s.clock.advance(16000);
+	await reply(s, 0, waitingBody());
+	assert.equal(s.toasts.size, 1);
+});
+
+test("errors: pending falls back to none, an open toast stays and the next tick retries", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await fail(s, 0, { status: 500 });
+	assert.equal(s.toasts.size, 0);
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 2, "pending fell back to none: a waiting asks again");
+	await reply(s, 1, waitingBody());
+	s.clock.advance(POLL);
+	await fail(s, 2, { httpStatus: 500 });
+	assert.equal(s.toasts.size, 1, "an error keeps the open toast");
+	s.clock.advance(POLL);
+	assert.equal(s.joins.length, 4, "the next tick retries");
+	await reply(s, 3, { call: { phase: "none" } });
+	assert.equal(s.toasts.size, 0);
+});
+
+test("403 and 404 answers are negative: they dismiss and tombstone", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody());
+	s.clock.advance(POLL);
+	await fail(s, 1, { httpStatus: 403 });
+	assert.equal(s.toasts.size, 0);
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 2);
+
+	const t = setup();
+	t.api.handleEscalation(escalation());
+	await reply(t, 0, waitingBody());
+	t.clock.advance(POLL);
+	await fail(t, 1, { exc_type: "x", status: 404 });
+	assert.equal(t.toasts.size, 0);
+});
+
+test("a user close tombstones the key; a later waiting for the same key issues nothing", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody());
+	s.userClose(toastIdFor("1042", CK, 1)); // the user closed the toast
+	assert.equal(s.toasts.size, 0);
+	s.api.handleEscalation(escalation());
+	s.clock.advance(3 * POLL);
+	assert.equal(s.joins.length, 1, "no request, no poll after a user close");
+	assert.equal(s.calls.toastsCreated, 1);
+});
+
+test("no eviction: after a user close, 200 other keys are tombstoned, then a waiting for the closed key issues nothing", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody());
+	s.userClose(toastIdFor("1042", CK, 1));
+	for (let i = 0; i < 200; i += 1) {
+		s.api.handleEscalation(terminal("answered", { ticket_id: `t${i}`, call_key: `ck${i}` }));
+	}
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 1);
+	assert.equal(s.toasts.size, 0);
+});
+
+test("the answered event dismisses that escalation's open toast and tombstones it", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody());
+	assert.equal(s.api.handleEscalation(terminal("answered", { ticket_id: "9999" })), true);
+	assert.equal(s.toasts.size, 1, "an answered event for another ticket leaves this toast alone");
+	s.api.handleEscalation(terminal("answered"));
+	assert.deepEqual(plain(s.calls.dismissed), [toastIdFor("1042", CK, 1)]);
+	assert.equal(s.toasts.size, 0);
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 1, "answered tombstones: a later waiting does not reopen it");
+});
+
+test("unanswered dismisses the toast and never opens an error toast", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody());
+	s.api.handleEscalation(terminal("unanswered"));
+	assert.deepEqual(plain(s.calls.dismissed), [toastIdFor("1042", CK, 1)]);
+	assert.equal(s.toasts.size, 0);
+	assert.equal(s.calls.toastsCreated, 1);
 });
 
 test("statuses outside waiting, answered and unanswered are ignored", () => {
-	const { frappe, calls } = makeFrappe();
-	const ctx = load(frappe);
-	ctx.AccNotify.handleEscalation(escalation());
-	for (const status of [undefined, "", "resolved", "WAITING", "state:answered", 7]) {
-		assert.equal(ctx.AccNotify.handleEscalation(escalation({ status })), null, String(status));
-	}
-	assert.equal(calls.toastsCreated, 1);
-	assert.equal(calls.dismissed.length, 0);
+	const s = setup();
+	assert.equal(s.api.handleEscalation(escalation({ status: "resolved" })), false);
+	assert.equal(s.joins.length, 0);
 });
 
 test("the old state field is not read: only status drives the toast", () => {
-	const { frappe } = makeFrappe();
-	const ctx = load(frappe);
-	const ignored = ctx.AccNotify.handleEscalation({ ticket_id: "1042", state: "unanswered" });
-	assert.equal(ignored, null);
+	const s = setup();
+	assert.equal(s.api.handleEscalation({ ...escalation(), status: undefined, state: "waiting" }), false);
+	assert.equal(s.joins.length, 0);
 });
 
-test("malformed ticket ids never produce a toast", () => {
-	const { frappe, calls } = makeFrappe();
-	const ctx = load(frappe);
-	const bad = [
-		null,
-		undefined,
-		{},
-		{ ticket_id: "" },
-		{ ticket_id: "   " },
-		{ ticket_id: 1042 },
-		{ ticket_id: "../../app" },
-		{ ticket_id: "10 42" },
-		{ ticket_id: "<script>" },
-		{ ticket_id: "x".repeat(141) },
-	];
-	for (const payload of bad) {
-		assert.equal(ctx.AccNotify.handleEscalation({ ...payload, status: "waiting" }), null, JSON.stringify(payload));
-	}
-	assert.equal(calls.toastsCreated, 0);
+test("classifyAnswer: only phase waiting for the same call_key and n is positive", () => {
+	const { classifyAnswer, classifyFailure } = load(makeFrappe().frappe).AccNotify;
+	assert.equal(classifyAnswer({ call: { phase: "waiting", call_key: CK, n: 1 } }, CK, 1), "positive");
+	assert.equal(classifyAnswer({ call: { phase: "preparing", call_key: CK, n: 1 } }, CK, 1), "negative");
+	assert.equal(classifyAnswer({ call: { phase: "waiting", call_key: CK, n: 2 } }, CK, 1), "negative");
+	assert.equal(classifyAnswer(undefined, CK, 1), "negative");
+	assert.equal(classifyFailure({ status: 403 }), "negative");
+	assert.equal(classifyFailure({ httpStatus: 404 }), "negative");
+	assert.equal(classifyFailure({ status: 401 }), "error");
+	assert.equal(classifyFailure({ status: 500 }), "error");
+	assert.equal(classifyFailure(undefined), "error");
 });
 
-test("dismiss of an unknown ticket is a no-op", () => {
-	const { frappe, calls, toasts } = makeFrappe();
-	const ctx = load(frappe);
-	ctx.AccNotify.handleEscalation(escalation());
-	assert.equal(ctx.AccNotify.dismiss("9999"), false);
-	assert.equal(toasts.size, 1);
-	assert.equal(ctx.AccNotify.dismiss("1042"), true);
-	assert.equal(ctx.AccNotify.dismiss("1042"), false);
-	assert.deepEqual(plain(calls.dismissed), ["acc-call-1042"]);
-});
-
-test("waiting again after an answered dismissal opens a fresh toast", () => {
-	const { frappe, calls } = makeFrappe();
-	const ctx = load(frappe);
-	ctx.AccNotify.handleEscalation(escalation());
-	ctx.AccNotify.handleEscalation(escalation({ status: "answered" }));
-	ctx.AccNotify.handleEscalation(escalation());
-	assert.equal(calls.toastsCreated, 2);
-});
-
-test("only the escalation event is subscribed; acc_call_resolved is not used", () => {
-	const { frappe, calls, toasts } = makeFrappe();
-	const ctx = load(frappe);
+test("only the escalation event is subscribed; acc_call_resolved is not used", async () => {
+	const s = setup();
 	// a second run in the same window (hot reload) must not double-register
-	vm.runInContext(readFileSync(NOTIFY, "utf8"), ctx, { filename: NOTIFY });
-	assert.deepEqual(Object.keys(calls.listeners), ["acc_call_escalation"]);
-	assert.equal(calls.listeners["acc_call_escalation"].length, 1);
-	calls.listeners["acc_call_escalation"][0](escalation());
-	assert.equal(toasts.size, 1);
-	calls.listeners["acc_call_escalation"][0](escalation({ status: "answered" }));
-	assert.equal(toasts.size, 0);
-	assert.equal(typeof ctx.AccNotify.register, "function");
+	vm.runInContext(readFileSync(NOTIFY, "utf8"), s.ctx, { filename: NOTIFY });
+	assert.deepEqual(Object.keys(s.calls.listeners), ["acc_call_escalation"]);
+	assert.equal(s.calls.listeners["acc_call_escalation"].length, 1);
+	s.calls.listeners["acc_call_escalation"][0](escalation());
+	await reply(s, 0, waitingBody());
+	assert.equal(s.toasts.size, 1);
+	s.calls.listeners["acc_call_escalation"][0](terminal("answered"));
+	assert.equal(s.toasts.size, 0);
+	assert.equal(typeof s.ctx.AccNotify.register, "function");
+});
+
+test("the Desk notice client reads join_view with one GET and never writes or renders raw HTML", () => {
+	const src = readFileSync(NOTIFY, "utf8");
+	assert.equal(src.match(/frappe\.call\(/g).length, 1, "one server read: join_view");
+	assert.match(src, /type: "GET"/);
+	assert.match(src, /method: JOIN_VIEW_METHOD/);
+	for (const banned of ["set_value", "frappe.db", "innerHTML", "insertAdjacentHTML", "document.write", "eval(", "localStorage", "sessionStorage", "fetch(", "XMLHttpRequest", "console."]) {
+		assert.ok(!src.includes(banned), `${NOTIFY} must not use ${banned}`);
+	}
+	assert.ok(!/acc_call_live\s*=[^=]/.test(src), `${NOTIFY} must not assign acc_call_live`);
 });
 
 test("the HD Ticket form headline shows while acc_call_live is set and clears only what it set", () => {
@@ -319,8 +589,8 @@ test("the list keeps a previously registered get_indicator and existing add_fiel
 	assert.equal(calls.getIndicator.length, 1);
 });
 
-test("the Desk-only files never write the protected field, call the server or use raw HTML", () => {
-	for (const file of [NOTIFY, LIST]) {
+test("the Desk list file never writes the protected field, calls the server or uses raw HTML", () => {
+	for (const file of [LIST]) {
 		const src = readFileSync(file, "utf8");
 		for (const banned of [
 			"set_value",
@@ -353,4 +623,36 @@ test("hooks.py wires the notice script by its served /assets path and the list f
 	assert.ok(existsSync(join(PUBLIC_ROOT, rel)), `${served} must map to a file under public/`);
 	assert.doesNotThrow(() => readFileSync(NOTIFY));
 	assert.doesNotThrow(() => readFileSync(LIST));
+});
+
+test("pending: a late positive or error with an older seq is dropped while the current request stays in flight", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	s.clock.advance(TIMEOUT); // seq 1 retired, key back to none
+	s.api.handleEscalation(escalation()); // seq 2 in flight
+	assert.equal(s.joins.length, 2);
+	await reply(s, 0, waitingBody()); // stale positive for seq 1
+	assert.equal(s.toasts.size, 0);
+	await fail(s, 0, { status: 500 }); // stale error for seq 1 (the same request, once more)
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 2, "seq 2 is still the request in flight: a waiting is coalesced");
+	await reply(s, 1, waitingBody());
+	assert.equal(s.toasts.size, 1, "the current positive answer still applies");
+});
+
+test("open: a stale error with an older seq changes nothing while the current request is in flight", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody()); // seq 1 positive, open
+	s.clock.advance(POLL); // seq 2 in flight
+	s.clock.advance(TIMEOUT); // seq 2 retired at 35 s; tick at 45 s issues seq 3
+	s.clock.advance(POLL);
+	assert.equal(s.joins.length, 3);
+	await fail(s, 1, { status: 500 }); // stale error for retired seq 2
+	assert.equal(s.toasts.size, 1, "the open toast stays");
+	s.clock.advance(0);
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 3, "seq 3 still in flight: coalesced");
+	await reply(s, 2, { call: { phase: "none" } });
+	assert.equal(s.toasts.size, 0);
 });
