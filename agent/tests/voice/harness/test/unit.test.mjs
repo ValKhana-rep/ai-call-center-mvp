@@ -2063,7 +2063,7 @@ test("browser kill handle: launchServer returns a BrowserServer with close, kill
   assert.match(src, /browserServer = await chromium\.launchServer\(\{/);
   assert.match(src, /browser = await chromium\.connect\(browserServer\.wsEndpoint\(\)\)/);
   assert.doesNotMatch(src, /chromium\.launch\(/, "no launch() without a kill handle");
-  assert.match(src, /createBrowserShutdown\(\(\) => browserServer, \{ closeGraceMs: 5000, killGraceMs: 5000 \}\)/);
+  assert.match(src, /createBrowserShutdown\(\(\) => browserServer, SHUTDOWN_GRACE\)/);
 });
 
 // Finding 2 (wiring): every docker read reports a lost monitor to the call, which ends it.

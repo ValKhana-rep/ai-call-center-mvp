@@ -33,7 +33,7 @@ import {
   createStopWatcher, createCallLogWatcher, createMultiWatcher, createLogTail,
   waitForCallLog, CALL_LOG_WAIT_MS, assertReadableLogFile, scanText,
 } from "./lib/stoprules.mjs";
-import { createBrowserShutdown, createRemoteAudioSaver, armHardClose } from "./lib/teardown.mjs";
+import { createBrowserShutdown, createRemoteAudioSaver, armHardClose, SHUTDOWN_GRACE } from "./lib/teardown.mjs";
 import { operatorExit } from "./lib/exit.mjs";
 import { mintParticipantToken, decodeClaims } from "./lib/mint.mjs";
 import { startStaticServer } from "./lib/server.mjs";
@@ -164,7 +164,7 @@ async function main(args) {
   let browserServer = null; // BrowserServer from chromium.launchServer(): the kill handle (close, kill, process)
   // The ONE shutdown of the browser. Stop handler, monitor loss, deadline and normal teardown all call run(), which is
   // memoised: server.close() is called once, and a forced kill anywhere makes the shutdown unproven.
-  const shutdown = createBrowserShutdown(() => browserServer, { closeGraceMs: 5000, killGraceMs: 5000 });
+  const shutdown = createBrowserShutdown(() => browserServer, SHUTDOWN_GRACE);
   let page = null;
   let callsUsed = null;
   let reservation = null; // { calls, reservationId }: the one IN_PROGRESS entry this run owns

@@ -135,7 +135,11 @@ async function performShutdown(server, { closeGraceMs, killGraceMs }) {
   return { closed: false, killed };
 }
 
-export function createBrowserShutdown(getServer, { closeGraceMs = 5000, killGraceMs = 5000 } = {}) {
+// Grace periods. A graceful close gets 10 s: a slow but clean close on a loaded Windows machine must not be misread as a
+// forced kill (that would halt the campaign). The forced kill gets 5 s. Worst case 15 s, inside the 30 s shutdown margin.
+export const SHUTDOWN_GRACE = Object.freeze({ closeGraceMs: 10000, killGraceMs: 5000 });
+
+export function createBrowserShutdown(getServer, { closeGraceMs = SHUTDOWN_GRACE.closeGraceMs, killGraceMs = SHUTDOWN_GRACE.killGraceMs } = {}) {
   const read = typeof getServer === "function" ? getServer : () => getServer;
   let pending = null;
   return {

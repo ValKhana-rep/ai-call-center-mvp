@@ -1,6 +1,6 @@
 // Hermetic tests: acc-ah-protocol ledger (34 dispatches = 32 protocol + 2 re-runs, sub-cap 8, 300 minutes, US$6.50 / US$7.50, worst-case refusal, FAILED-STOP, re-run rules),
 // the archived acc-voice-phase1 ledger, per-scenario call caps, and the call-relative T+ clock. No network, no browser.
-import { test } from "node:test";
+import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +11,7 @@ import {
   reserveCallRecord, readCounter, haltPathFor, FAILED_STOP, DONE, IN_PROGRESS, HALTED, CampaignHalted,
 } from "../lib/counter.mjs";
 import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "../lib/campaigns.mjs";
-import { armHardClose, hardCloseBrowser, createBrowserShutdown } from "../lib/teardown.mjs";
+import { armHardClose, hardCloseBrowser, createBrowserShutdown, SHUTDOWN_GRACE } from "../lib/teardown.mjs";
 import { gateBeforeMint, dispatchGuarded } from "../lib/gate.mjs";
 import { EventEmitter } from "node:events";
 import { STOP_RULE_NAMES } from "../lib/stoprules.mjs";
@@ -749,3 +749,27 @@ for (const logComplete of [true, false]) {
     assert.equal(s.campaign_halt.call, e.call);
   });
 }
+
+// Round 5: the graceful close gets 10 s. A slow but clean close (about 7 s, then the process exits by itself) is clean.
+test("shutdown grace: the graceful close is 10 s and the forced kill is 5 s", () => {
+  assert.equal(SHUTDOWN_GRACE.closeGraceMs, 10000);
+  assert.equal(SHUTDOWN_GRACE.killGraceMs, 5000);
+});
+
+test("shutdown grace: a graceful close resolving at about 7 s with a self-exit is clean, not forced", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const child = fakeBrowserProcess();
+    let closes = 0;
+    const server = fakeBrowserServer(child, {
+      close: () => { closes++; return new Promise((resolve) => setTimeout(() => { child.exitCode = 0; child.emit("exit", 0, null); resolve(); }, 7000)); },
+    });
+    const pending = createBrowserShutdown(server, SHUTDOWN_GRACE).run();
+    mock.timers.tick(7000);
+    assert.deepEqual(await pending, { closed: true, killed: false }, "a slow clean close is not misread as a forced kill");
+    assert.equal(closes, 1);
+    assert.deepEqual(child.killed, [], "no kill was sent");
+  } finally {
+    mock.timers.reset();
+  }
+});
