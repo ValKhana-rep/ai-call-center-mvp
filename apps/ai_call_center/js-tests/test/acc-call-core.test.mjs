@@ -243,16 +243,24 @@ test("mapState follows the priority ended > reconnecting > on-hold > AI state", 
   assert.equal(mapState({ connected: true, onHold: true, reconnecting: true, ended: true }), STATES.ENDED);
 });
 
-test("parseRoomMetadata reads only a non-negative integer epoch and an exact hold flag", () => {
-  assert.deepEqual(parseRoomMetadata('{"epoch":3,"hold":true}'), { epoch: 3, hold: true });
-  assert.deepEqual(parseRoomMetadata('{"epoch":0}'), { epoch: 0, hold: false });
-  assert.deepEqual(parseRoomMetadata('{"epoch":1,"hold":"true"}'), { epoch: 1, hold: false });
+test("parseRoomMetadata follows contract acc-receptionist/1: v 1, epoch 1..1000000, hold null|initial|staff", () => {
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":3,"hold":"staff"}'), { epoch: 3, hold: "staff" });
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":3,"hold":"initial"}'), { epoch: 3, hold: "initial" });
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":1,"hold":null}'), { epoch: 1, hold: null });
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":1000000}'), { epoch: 1000000, hold: null });
+  // A boolean true and any value outside the enum are not a hold; the document still parses.
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":2,"hold":true}'), { epoch: 2, hold: null });
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":2,"hold":"true"}'), { epoch: 2, hold: null });
   assert.equal(parseRoomMetadata(""), null);
   assert.equal(parseRoomMetadata("not json"), null);
   assert.equal(parseRoomMetadata("[1,2]"), null);
-  assert.equal(parseRoomMetadata('{"hold":true}'), null);
-  assert.equal(parseRoomMetadata('{"epoch":-1,"hold":true}'), null);
-  assert.equal(parseRoomMetadata('{"epoch":1.5,"hold":true}'), null);
+  assert.equal(parseRoomMetadata('{"v":1,"hold":"staff"}'), null); // no epoch
+  assert.equal(parseRoomMetadata('{"v":2,"epoch":1,"hold":"staff"}'), null); // unknown version
+  assert.equal(parseRoomMetadata('{"epoch":1,"hold":"staff"}'), null); // no version
+  assert.equal(parseRoomMetadata('{"v":1,"epoch":0,"hold":"staff"}'), null);
+  assert.equal(parseRoomMetadata('{"v":1,"epoch":-1,"hold":"staff"}'), null);
+  assert.equal(parseRoomMetadata('{"v":1,"epoch":1.5,"hold":"staff"}'), null);
+  assert.equal(parseRoomMetadata('{"v":1,"epoch":1000001,"hold":"staff"}'), null);
   assert.equal(parseRoomMetadata(undefined), null);
 });
 
@@ -501,7 +509,7 @@ test("a hold listener that hangs up during join keeps the mic off", async () => 
   const micCalls = [];
   FakeRoom.prototype.connect = async function connectWithHold(url, token) {
     this.calls.push(["connect", url, token]);
-    this.metadata = '{"epoch":4,"hold":true}';
+    this.metadata = '{"v":1,"epoch":4,"hold":"staff"}';
     this.emit(EVENTS.ConnectionStateChanged, "connected");
   };
   FakeLocal.prototype.setMicrophoneEnabled = async function spyMic(on) {
@@ -525,22 +533,130 @@ test("a hold listener that hangs up during join keeps the mic off", async () => 
   }
 });
 
+// ---- join teardown ordering ------------------------------------------------------------------
+
+// Mirrors the vendored SDK for a room that never connected: disconnect() resolves and emits nothing.
+async function silentDisconnect() {
+  this.calls.push(["disconnect"]);
+}
+
+test("a state listener that hangs up on the first connecting emit ends cleanly and never requests a token", async () => {
+  const ctx = setup();
+  const LKRoomDisconnect = FakeRoom.prototype.disconnect;
+  FakeRoom.prototype.disconnect = silentDisconnect;
+  let tokenRequests = 0;
+  let hangUps = [];
+  let fired = false;
+  ctx.call.on("state", (s) => {
+    if (s.state === STATES.CONNECTING && !fired) {
+      fired = true;
+      hangUps.push(ctx.call.hangUp());
+    }
+  });
+  try {
+    const snap = await ctx.call.join(async () => {
+      tokenRequests += 1;
+      return { url: "wss://lk.example.invalid", token: "t-cancelled" };
+    });
+    await Promise.all(hangUps);
+    assert.equal(tokenRequests, 0);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, false);
+    assert.equal(ctx.room().calls.some((c) => c[0] === "connect"), false);
+    assert.equal(snap.state, STATES.ENDED);
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.call.room, null);
+    assert.equal(ctx.seen.ended.length, 1);
+    // joining is false: a later join is not refused as "already in a call" and it connects.
+    const second = await ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-2" }));
+    assert.equal(second.state, STATES.CONNECTED);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, true);
+  } finally {
+    FakeRoom.prototype.disconnect = LKRoomDisconnect;
+  }
+});
+
+test("page hide during a pending token fetch ends the call locally and a new join succeeds", async () => {
+  const ctx = setup();
+  const LKRoomDisconnect = FakeRoom.prototype.disconnect;
+  FakeRoom.prototype.disconnect = silentDisconnect;
+  try {
+    let resolveToken;
+    const first = ctx.call.join(() => new Promise((resolve) => (resolveToken = resolve)));
+    const firstRoom = ctx.room();
+    ctx.target.listeners.get("pagehide")();
+    // Ended now, without waiting for a Disconnected event the unconnected SDK room never emits.
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.call.room, null);
+    resolveToken({ url: "wss://lk.example.invalid", token: "late" });
+    const snap = await first;
+    assert.equal(snap.state, STATES.ENDED);
+    assert.equal(firstRoom.calls.some((c) => c[0] === "connect"), false);
+    assert.equal(firstRoom.localParticipant.isMicrophoneEnabled, false);
+    const second = await ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-2" }));
+    assert.equal(second.state, STATES.CONNECTED);
+  } finally {
+    FakeRoom.prototype.disconnect = LKRoomDisconnect;
+  }
+});
+
+test("an ended listener that hangs up during an SDK connect failure still rejects join", async () => {
+  const ctx = setup();
+  const LKRoomConnect = FakeRoom.prototype.connect;
+  let hangUp = null;
+  // Mirrors the vendored SDK: Disconnected first (the listeners run), then connect() rejects.
+  FakeRoom.prototype.connect = async function sdkFailsThenListenerCancels(url, token) {
+    this.calls.push(["connect", url, token]);
+    this.emit(EVENTS.Disconnected, "transport");
+    throw new Error("signal refused");
+  };
+  ctx.call.on("ended", () => {
+    hangUp = ctx.call.hangUp();
+  });
+  try {
+    await assert.rejects(() => ctx.call.join(async () => ({ url: "x", token: "y" })), /signal refused/);
+    await hangUp;
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.call.room, null);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, false);
+  } finally {
+    FakeRoom.prototype.connect = LKRoomConnect;
+  }
+});
+
 // ---- hold from room metadata ------------------------------------------------------------------
 
-test("hold comes from room metadata and drives on-hold", async () => {
+test("hold comes from room metadata: staff and initial are holds, null is not, and the kind is exposed", async () => {
   const ctx = setup();
   await joinCall(ctx, "speaking");
-  ctx.room().metadata = '{"epoch":1,"hold":true}';
-  ctx.room().emit(EVENTS.RoomMetadataChanged, ctx.room().metadata);
+  setMetadata(ctx, '{"v":1,"epoch":1,"hold":"initial"}');
   assert.equal(ctx.call.hold, true);
+  assert.equal(ctx.call.holdKind, "initial");
   assert.equal(ctx.call.epoch, 1);
   assert.equal(ctx.call.state, STATES.ON_HOLD);
-  assert.deepEqual(ctx.seen.hold, [{ hold: true, epoch: 1 }]);
+  assert.deepEqual(ctx.seen.hold, [{ hold: true, holdKind: "initial", epoch: 1 }]);
+  assert.equal(ctx.call.snapshot().holdKind, "initial");
 
-  ctx.room().metadata = '{"epoch":2,"hold":false}';
-  ctx.room().emit(EVENTS.RoomMetadataChanged, ctx.room().metadata);
+  // A change of kind is a change of hold: the UI can tell the AI's hold from a staff hold.
+  setMetadata(ctx, '{"v":1,"epoch":2,"hold":"staff"}');
+  assert.equal(ctx.call.holdKind, "staff");
+  assert.equal(ctx.call.state, STATES.ON_HOLD);
+  assert.deepEqual(ctx.seen.hold[1], { hold: true, holdKind: "staff", epoch: 2 });
+
+  setMetadata(ctx, '{"v":1,"epoch":3,"hold":null}');
   assert.equal(ctx.call.hold, false);
+  assert.equal(ctx.call.holdKind, null);
   assert.equal(ctx.call.state, STATES.AI_SPEAKING);
+  assert.deepEqual(ctx.seen.hold[2], { hold: false, holdKind: null, epoch: 3 });
+});
+
+test("a boolean hold true is not a hold under the contract", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  setMetadata(ctx, '{"v":1,"epoch":1,"hold":true}');
+  assert.equal(ctx.call.hold, false);
+  assert.equal(ctx.call.holdKind, null);
+  assert.equal(ctx.call.state, STATES.CONNECTED);
+  assert.deepEqual(ctx.seen.hold, []);
 });
 
 test("metadata already on hold at connect time applies immediately after join", async () => {
@@ -548,7 +664,7 @@ test("metadata already on hold at connect time applies immediately after join", 
   const LKRoomConnect = FakeRoom.prototype.connect;
   FakeRoom.prototype.connect = async function connectWithHold(url, token) {
     this.calls.push(["connect", url, token]);
-    this.metadata = '{"epoch":3,"hold":true}';
+    this.metadata = '{"v":1,"epoch":3,"hold":"staff"}';
     this.emit(EVENTS.ConnectionStateChanged, "connected");
   };
   try {
@@ -557,20 +673,23 @@ test("metadata already on hold at connect time applies immediately after join", 
     FakeRoom.prototype.connect = LKRoomConnect;
   }
   assert.equal(ctx.call.hold, true);
+  assert.equal(ctx.call.holdKind, "staff");
   assert.equal(ctx.call.epoch, 3);
   assert.equal(ctx.call.state, STATES.ON_HOLD);
-  assert.deepEqual(ctx.seen.hold, [{ hold: true, epoch: 3 }]);
+  assert.deepEqual(ctx.seen.hold, [{ hold: true, holdKind: "staff", epoch: 3 }]);
 });
 
-test("stale epochs and unusable metadata are ignored", async () => {
+test("stale and duplicate epochs and unusable metadata are ignored", async () => {
   const ctx = setup();
   await joinCall(ctx);
-  setMetadata(ctx, '{"epoch":5,"hold":true}');
-  setMetadata(ctx, '{"epoch":4,"hold":false}'); // stale
-  assert.equal(ctx.call.hold, true);
+  setMetadata(ctx, '{"v":1,"epoch":5,"hold":"staff"}');
+  setMetadata(ctx, '{"v":1,"epoch":4,"hold":null}'); // stale
+  setMetadata(ctx, '{"v":1,"epoch":5,"hold":null}'); // duplicate epoch: the contract applies only greater epochs
+  assert.equal(ctx.call.holdKind, "staff");
   setMetadata(ctx, "garbage");
-  setMetadata(ctx, '{"hold":false}'); // no epoch
-  assert.equal(ctx.call.hold, true);
+  setMetadata(ctx, '{"v":1,"hold":null}'); // no epoch
+  setMetadata(ctx, '{"v":2,"epoch":9,"hold":null}'); // unknown version
+  assert.equal(ctx.call.holdKind, "staff");
   assert.equal(ctx.call.epoch, 5);
 });
 

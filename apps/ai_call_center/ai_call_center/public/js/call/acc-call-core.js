@@ -14,7 +14,7 @@
 // - A state mapping (idle, connecting, connected, ai-speaking, ai-listening, on-hold, reconnecting,
 //   ended). The AI state comes from the agent participant attribute lk.agent.state. The hold state
 //   comes ONLY from room metadata (parsed JSON with an epoch; stale epochs are ignored). Participant
-//   attributes never change hold. The metadata schema is provisional until contract T0-2.
+//   attributes never change hold. The metadata follows contract acc-receptionist/1 (room-metadata.schema.json).
 // - Agent RPC with the single-agent guard (callAgent).
 //
 // Test seams: LK (the livekit namespace), fetch, now, setInterval and clearInterval can be injected.
@@ -68,8 +68,11 @@
     return STATES.IDLE;
   }
 
-  // Room metadata is the only source of hold. Generic shape: an object with a non-negative integer
-  // epoch. hold is true only when the field `hold` is exactly true (provisional, see header).
+  // Room metadata is the only source of hold. Contract acc-receptionist/1 (room-metadata.schema.json):
+  // v is 1, epoch is an integer 1..1000000, hold is null | "initial" | "staff". Any other hold value
+  // (a missing field, true, or a string not in the enum) means no hold. A document with a bad v or
+  // epoch is ignored whole.
+  const METADATA_EPOCH_MAX = 1000000;
   function parseRoomMetadata(raw) {
     if (typeof raw !== "string" || raw === "") return null;
     let parsed;
@@ -79,8 +82,10 @@
       return null;
     }
     if (!isObject(parsed) || Array.isArray(parsed)) return null;
-    if (!Number.isSafeInteger(parsed.epoch) || parsed.epoch < 0) return null;
-    return { epoch: parsed.epoch, hold: parsed.hold === true };
+    if (parsed.v !== 1) return null;
+    if (!Number.isSafeInteger(parsed.epoch) || parsed.epoch < 1 || parsed.epoch > METADATA_EPOCH_MAX) return null;
+    const hold = parsed.hold === "initial" || parsed.hold === "staff" ? parsed.hold : null;
+    return { epoch: parsed.epoch, hold };
   }
 
   // Frappe wraps whitelisted replies in "message"; the boundary envelope is status ok with data.
@@ -207,7 +212,7 @@
     let reconnecting = false;
     let connectedOnce = false;
     let agentState;
-    let hold = false;
+    let holdKind = null; // null | "initial" | "staff", the contract's hold field
     let lastEpoch = null;
     let state = STATES.IDLE;
     let startedAt = null;
@@ -218,10 +223,16 @@
     const levels = new Map(); // key -> { timer, cleanup }
     const elements = new Map(); // remote track sid -> audio elements
     const pageHideHandler = () => {
-      // The page is going away: free the room (disconnectOnPageLeave does the same) and the caller's grant.
+      // The page is going away: cancel, free the room locally (disconnectOnPageLeave does the same at the
+      // SDK) and release the caller's grant. The grant check runs before finish clears 'joining'.
       cancelAttempt();
-      if (room) Promise.resolve(room.disconnect()).catch(() => {});
-      if (connectedOnce || joining) notifyLeave();
+      const shouldLeave = connectedOnce || joining;
+      const r = room;
+      if (r) {
+        startDisconnect(r);
+        finish(r, "pagehide");
+      }
+      if (shouldLeave) notifyLeave();
     };
     const target = options.target !== undefined ? options.target : root;
     const secure = options.isSecureContext !== undefined ? options.isSecureContext : root && root.isSecureContext;
@@ -245,7 +256,7 @@
       const next = mapState({
         ended,
         reconnecting: reconnecting || connection === "reconnecting" || connection === "signalReconnecting",
-        onHold: hold,
+        onHold: holdKind !== null,
         connected: connection === "connected",
         connecting: joining || connection === "connecting",
         agentState,
@@ -261,7 +272,8 @@
       return {
         state,
         previous: previous === undefined ? state : previous,
-        hold,
+        hold: holdKind !== null,
+        holdKind,
         epoch: lastEpoch,
         elapsed: formatElapsed(elapsedMs()),
         micOn: room ? room.localParticipant.isMicrophoneEnabled === true : false,
@@ -289,12 +301,13 @@
 
     function applyMetadata(raw) {
       const parsed = parseRoomMetadata(raw);
-      if (parsed === null) return; // no usable epoch: keep the last known hold state
-      if (lastEpoch !== null && parsed.epoch < lastEpoch) return; // stale metadata
+      if (parsed === null) return; // no usable document: keep the last known hold state
+      // The contract applies only a greater epoch; an equal one is a duplicate (connect plus event).
+      if (lastEpoch !== null && parsed.epoch <= lastEpoch) return;
       lastEpoch = parsed.epoch;
-      if (parsed.hold !== hold) {
-        hold = parsed.hold;
-        emitter.emit("hold", { hold, epoch: lastEpoch });
+      if (parsed.hold !== holdKind) {
+        holdKind = parsed.hold;
+        emitter.emit("hold", { hold: holdKind !== null, holdKind, epoch: lastEpoch });
       }
       recompute();
     }
@@ -402,6 +415,7 @@
       });
       r.on(E.Disconnected, (reason) => {
         if (room !== r) return;
+        markTeardown("sdk");
         finish(r, reason);
       });
       r.on(E.ParticipantConnected, () => {
@@ -444,11 +458,26 @@
       });
     }
 
-    // Only explicit cancels (hangUp, destroy, page hide) mark an attempt cancelled. SDK teardown
-    // (Disconnected) bumps attemptSeq but does not cancel, so a failed connect still rejects join().
+    // Records the FIRST teardown cause of the attempt in flight, before any listener runs. 'cancel' is an
+    // explicit hangUp, page hide or destroy; 'sdk' is the SDK's Disconnected. A later cause never overrides
+    // an earlier one, so an 'ended' listener that cancels during an SDK failure cannot mask the rejection.
+    function markTeardown(cause) {
+      if (currentAttempt && currentAttempt.teardown === null) currentAttempt.teardown = cause;
+    }
+
     function cancelAttempt() {
-      if (currentAttempt) currentAttempt.cancelled = true;
+      markTeardown("cancel");
       attemptSeq += 1;
+    }
+
+    // Starts the SDK disconnect and does not wait for it. The SDK may never emit Disconnected for a room
+    // that never connected, so every caller frees its own state locally and does not depend on the event.
+    function startDisconnect(r) {
+      try {
+        return Promise.resolve(r.disconnect()).catch(() => {});
+      } catch {
+        return Promise.resolve();
+      }
     }
 
     // Disconnected (remote drop, hang up, or failed join): one place that frees everything.
@@ -488,7 +517,7 @@
       connectedOnce = false;
       frozenMs = null;
       startedAt = null;
-      hold = false;
+      holdKind = null;
       lastEpoch = null;
       reconnecting = false;
       agentState = undefined;
@@ -513,11 +542,23 @@
       // Each await below re-checks this attempt. Teardown bumps attemptSeq before it runs, so a stale
       // attempt can never enable the mic or change the state of a newer call.
       const attempt = (attemptSeq += 1);
-      const mine = { cancelled: false };
+      const mine = { teardown: null }; // first teardown cause, see markTeardown
       currentAttempt = mine;
       const isCurrent = () => attempt === attemptSeq && !destroyed;
-      recompute();
+      // The room exists before the first state emit: a listener that hangs up on 'connecting' finds this
+      // room and tears it down, so no token is requested and no microphone is touched.
       const r = ensureRoom();
+      // A stale attempt frees its own room locally and returns the current snapshot. The SDK may never
+      // emit Disconnected for a room that never connected, so nothing here waits for that event.
+      const discardStale = async () => {
+        const disconnecting = startDisconnect(r);
+        if (room === r) finish(r, "hangUp");
+        await disconnecting;
+        return snapshot();
+      };
+      recompute();
+      // A listener may have cancelled during the first 'connecting' emit: stop before the token is requested.
+      if (!isCurrent()) return discardStale();
       // Synchronous on purpose: browsers only allow audio playback inside the user's gesture.
       // Not awaited: startAudio only unlocks playback and never touches the microphone.
       let unlocked;
@@ -527,15 +568,6 @@
         unlocked = Promise.reject(err);
       }
       Promise.resolve(unlocked).catch(() => {});
-      // A stale attempt frees its own room and returns the current snapshot; it touches nothing else.
-      const discardStale = async () => {
-        try {
-          await r.disconnect();
-        } catch {
-          // the room is abandoned
-        }
-        return snapshot();
-      };
       let credentials;
       try {
         credentials = await getToken();
@@ -555,9 +587,10 @@
         recompute();
         return snapshot();
       } catch (err) {
-        // Only an explicit cancel makes a failure a cancellation. A connect the SDK rejected after
-        // emitting Disconnected is a genuine failure: it tears down and rethrows below.
-        if (mine.cancelled || destroyed) return discardStale();
+        // The FIRST teardown cause decides, recorded before listeners ran. A cancel that came first resolves
+        // as cancelled. An SDK teardown that came first is a genuine failure: it rethrows below, even when a
+        // listener cancelled during the 'ended' event that the SDK teardown caused.
+        if (mine.teardown === "cancel") return discardStale();
         if (room === r) {
           try {
             await r.disconnect();
@@ -593,12 +626,11 @@
     async function hangUp() {
       cancelAttempt();
       const r = room;
-      try {
-        if (r) await r.disconnect();
-      } finally {
-        if (r && room === r) finish(r, "hangUp");
-        notifyLeave();
-      }
+      const disconnecting = r ? startDisconnect(r) : Promise.resolve();
+      // Local teardown does not wait for the SDK, so the state ends even if it never emits Disconnected.
+      if (r && room === r) finish(r, "hangUp");
+      notifyLeave();
+      await disconnecting;
     }
 
     // RPC to the single agent participant (the agent is the one participant whose kind is AGENT).
@@ -650,7 +682,10 @@
         return state;
       },
       get hold() {
-        return hold;
+        return holdKind !== null;
+      },
+      get holdKind() {
+        return holdKind;
       },
       get epoch() {
         return lastEpoch;
