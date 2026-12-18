@@ -127,6 +127,13 @@ NEVER_DELETE = (
 )  # C-09 evidence. Version rows of a transcript are removed by the transcript step only.
 TRANSCRIPT_DOCTYPE = "AI Call Transcript"  # S1-8; may not exist yet: reported as absent
 BACKUP_MAX_AGE_H = 6
+# The fields the AI writes that name a session (directly for ai_session, else through an AI
+# Operation). Read by FrappeBackend.linked_sessions. A doctype's fields are only these.
+AI_LINK_FIELDS: dict[str, tuple[str, ...]] = {
+    "HD Ticket": ("ai_session", "ai_operation", "ai_last_operation"),
+    "Appointment": ("ai_operation", "ai_last_operation"),
+    "Contact": ("ai_operation",),
+}
 TAG_DOCTYPES = (
     "Appointment",
     "Event",
@@ -202,6 +209,9 @@ class Backend(Protocol):
     def session_contact(self, session: str) -> str | None: ...
     def call_logs_for_session(self, session: str) -> list[tuple[str, str]]: ...
     def lifecycle_rows(self, call_key: str) -> list[str]: ...
+    def lifecycle_call_key(self, name: str) -> str | None: ...
+    def linked_sessions(self, doctype: str, name: str) -> set[str]: ...
+    def tickets_for_session(self, session: str) -> list[str]: ...
     def add_tag(self, doctype: str, name: str, tag: str) -> None: ...
     def set_field(self, doctype: str, name: str, field: str, value: str) -> None: ...
     def close_assignments(self, doctype: str, name: str) -> None: ...
@@ -309,6 +319,34 @@ def other_round_tagged(tags: Iterable[str], run: str) -> bool:
     return any(RUN_RE.fullmatch(tag) and tag != run for tag in tags)
 
 
+def round_sessions(backend: Backend, links: Iterable[tuple[str, str]]) -> set[str]:
+    """The AI Sessions that are this round's own: an AI Session row tagged with the run, or the
+    session of a call.lifecycle row tagged with the run (matched by its call key). Read only."""
+    found: set[str] = set()
+    for dt, name in links:
+        if dt == "AI Session":
+            found.add(name)
+        elif dt == "AI Action Log":
+            call_key = backend.lifecycle_call_key(name)
+            if call_key:
+                found.update(backend.sessions_by_ref(call_key))
+    return found
+
+
+def record_provenance(
+    backend: Backend, doctype: str, name: str, tags: Iterable[str], sessions: set[str]
+) -> str | None:
+    """None when a row has provenance: the synthetic tag, or trusted linkage to this round (a field
+    or AI Operation the AI wrote names one of ``sessions``). Otherwise the refusal reason. A run tag
+    alone is never provenance."""
+    if has_synthetic_provenance(tags):
+        return None
+    linked = backend.linked_sessions(doctype, name)
+    if linked & sessions:
+        return None
+    return "not_round_linked" if linked else "not_synthetic"
+
+
 def snapshot_problem(snap: object) -> str | None:
     if not isinstance(snap, dict) or snap.get("schema") != SNAPSHOT_SCHEMA:
         return "snapshot_schema"
@@ -407,10 +445,12 @@ def _linked_event_problem(
     state: Mapping[tuple[str, str], Mapping[str, Any]],
     run: str,
     baseline_set: set[tuple[str, str]],
+    own_sessions: set[str],
 ) -> str | None:
     """None when the Appointment's linked Event is in this run's scope; otherwise the refusal.
-    The Event must be run-tagged, carry synthetic provenance, and be neither baseline nor
-    baseline-named. Its own row then goes into the plan (and is revalidated on apply)."""
+    The Event must be run-tagged, carry provenance (synthetic, or linked to this round), and be
+    neither baseline nor baseline-named. Its own row then goes into the plan (and is revalidated
+    on apply)."""
     event = backend.appointment_event(appointment)
     if not event:
         return None
@@ -420,7 +460,7 @@ def _linked_event_problem(
         or run not in row["tags"]
         or BASELINE_TAG in row["tags"]
         or ("Event", event) in baseline_set
-        or not has_synthetic_provenance(row["tags"])
+        or record_provenance(backend, "Event", event, row["tags"], own_sessions) is not None
     ):
         return "linked_event_out_of_scope"
     return None
@@ -443,8 +483,10 @@ def build_plan(
         problem = check_marker(marker, site, now)
         if problem is not None:
             raise RoundResetRefused(problem)
-    if any(dt == LEAD_DOCTYPE for dt, _name in backend.tag_links_for_run(run)):
+    round_links = backend.tag_links_for_run(run)
+    if any(dt == LEAD_DOCTYPE for dt, _name in round_links):
         raise RoundResetRefused("round_lead_present")  # O2: no Leads; a FAIL, nothing is planned
+    own_sessions = round_sessions(backend, round_links)
     taken = utc_text(now)
     pre = take_snapshot(backend, label="pre-reset", run=run, taken_at=taken)
     doctypes = reset_doctypes(hard)
@@ -464,7 +506,7 @@ def build_plan(
             }
     actions: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
-    for dt, name in sorted(set(backend.tag_links_for_run(run))):
+    for dt, name in sorted(set(round_links)):
         if dt not in doctypes:
             reason = "retained" if dt in RETAINED else "not_a_reset_doctype"
             skipped.append({"doctype": dt, "name": name, "reason": reason})
@@ -479,14 +521,17 @@ def build_plan(
         if BASELINE_TAG in row["tags"] or (dt, name) in baseline_set:
             skipped.append({"doctype": dt, "name": name, "reason": "baseline_row"})
             continue
-        if not has_synthetic_provenance(row["tags"]):
-            skipped.append({"doctype": dt, "name": name, "reason": "not_synthetic"})
+        # The run tag is not enough on its own: a row needs synthetic provenance, or trusted
+        # linkage to a session of this round (a row the AI created during the round).
+        provenance = record_provenance(backend, dt, name, row["tags"], own_sessions)
+        if provenance is not None:
+            skipped.append({"doctype": dt, "name": name, "reason": provenance})
             continue
         ops, reason = _row_ops(backend, dt, name, row, hard=hard, day=run_day(run))
         if reason is None and dt == "Appointment" and any(op != "tag_superseded" for op in ops):
             # Closing or deleting an Appointment fires ERPNext hooks on its linked Event. The Event
             # is planned through its own run-tagged row, so it is in this plan too.
-            reason = _linked_event_problem(backend, name, state, run, baseline_set)
+            reason = _linked_event_problem(backend, name, state, run, baseline_set, own_sessions)
         if reason is not None:
             skipped.append({"doctype": dt, "name": name, "reason": reason})
             continue
@@ -615,6 +660,7 @@ def tag_plan(
     run = validate_run(run)
     day = run_day(run)
     round_tagged = set(backend.tag_links_for_run(run))
+    own_sessions = round_sessions(backend, round_tagged)  # not the per-call `sessions` below
     found: list[tuple[str, str]] = []
     evidence: set[tuple[str, str]] = set()
     skipped: list[dict[str, Any]] = []
@@ -650,6 +696,8 @@ def tag_plan(
             elif target_dt == "HD Ticket":
                 found.append(("HD Ticket", target_name))
         found.extend(("HD Ticket", ticket) for ticket in backend.handoff_tickets(session))
+        # A ticket the AI created names its session in ai_session: found by that field as well.
+        found.extend(("HD Ticket", ticket) for ticket in backend.tickets_for_session(session))
         for dt, name in backend.call_logs_for_session(session):
             if dt in CALL_LOG_DOCTYPES:
                 evidence.add((dt, name))
@@ -673,13 +721,15 @@ def tag_plan(
         tags = tag_cache[dt].get(name, set())
         if run in tags:
             continue
-        # Record-level checks before any tag: never a baseline row, always synthetic provenance,
-        # and never a row that already belongs to another round.
+        # Record-level checks before any tag: never a baseline row, provenance (the synthetic tag,
+        # or trusted linkage to a session of this round: an untagged row the AI created in the
+        # round), and never a row that already belongs to another round.
         if BASELINE_TAG in tags:
             skipped.append({"doctype": dt, "name": name, "reason": "baseline_row"})
             continue
-        if not has_synthetic_provenance(tags):
-            skipped.append({"doctype": dt, "name": name, "reason": "not_synthetic"})
+        provenance = record_provenance(backend, dt, name, tags, own_sessions)
+        if provenance is not None:
+            skipped.append({"doctype": dt, "name": name, "reason": provenance})
             continue
         if other_round_tagged(tags, run):
             skipped.append({"doctype": dt, "name": name, "reason": "other_round_tag"})
@@ -951,6 +1001,80 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
             if isinstance(details, dict) and details.get("call_key") == call_key:
                 out.append(str(row["name"]))
         return out
+
+    def lifecycle_call_key(self, name: str) -> str | None:
+        # The call key a call.lifecycle AI Action Log row carries in details. Read-only.
+        raw = self._f.db.get_value("AI Action Log", name, ["action", "details"], as_dict=True)
+        if not raw or raw.action != LIFECYCLE_ACTION:
+            return None
+        details = raw.details
+        if not isinstance(details, dict):
+            try:
+                details = json.loads(details or "{}")
+            except ValueError:
+                return None
+        key = details.get("call_key") if isinstance(details, dict) else None
+        return str(key) if key else None
+
+    def linked_sessions(self, doctype: str, name: str) -> set[str]:
+        """The AI Sessions a row names: the AI Operations that target it, the session fields the AI
+        writes on it (HD Ticket ai_session; ai_operation and ai_last_operation on HD Ticket,
+        Appointment and Contact), the handoff grants of a ticket, and the sessions that verified it
+        as a Contact. An Event is linked through its Appointment. Read-only."""
+        if doctype == "Event":
+            appointment = self._f.db.get_value("Appointment", {"calendar_event": name}, "name")
+            return self.linked_sessions("Appointment", str(appointment)) if appointment else set()
+        out: set[str] = set()
+        operations = self._f.get_all(
+            "AI Operation",
+            filters={"target_doctype": doctype, "target_name": name},
+            fields=["session_id"],
+            limit_page_length=0,
+            ignore_permissions=True,
+        )
+        out.update(str(r["session_id"]) for r in operations if r["session_id"])
+        if doctype in AI_LINK_FIELDS:
+            fields = list(AI_LINK_FIELDS[doctype])
+            values = self._f.db.get_value(doctype, name, fields, as_dict=True)
+            for field, value in (values or {}).items():
+                if not value:
+                    continue
+                if field == "ai_session":
+                    out.add(str(value))
+                else:
+                    session = self._f.db.get_value("AI Operation", str(value), "session_id")
+                    if session:
+                        out.add(str(session))
+        if doctype == "HD Ticket":
+            grants = self._f.get_all(
+                "AI Handoff Grant",
+                filters={"ticket": name},
+                fields=["session"],
+                limit_page_length=0,
+                ignore_permissions=True,
+            )
+            out.update(str(r["session"]) for r in grants if r["session"])
+        if doctype == "Contact":
+            sessions = self._f.get_all(
+                "AI Session",
+                filters={"verified_contact": name},
+                pluck="name",
+                limit_page_length=0,
+                ignore_permissions=True,
+            )
+            out.update(str(s) for s in sessions)
+        return out
+
+    def tickets_for_session(self, session: str) -> list[str]:
+        # HD Tickets the AI created in this session (ai_session is written at insert). Read-only.
+        rows = self._f.get_all(
+            "HD Ticket",
+            filters={"ai_session": session},
+            fields=["name"],
+            limit_page_length=0,
+            ignore_permissions=True,
+        )
+        return [str(r["name"]) for r in rows]
 
     def add_tag(self, doctype: str, name: str, tag: str) -> None:
         self._write()

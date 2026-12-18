@@ -591,7 +591,8 @@ python scripts/acceptance/acc_round_reset.py compare --baseline P07.json --post 
 - `apply` recomputes the plan, refuses a hash mismatch, runs as `Administrator` only, commits, and
   writes `post-reset.json` and `reset-result.json` (with the compare result).
 - `tag` attributes the run to the records its calls touched (AI Session, its AI Operations, the
-  Appointment and Event, the HD Tickets from handoff grants, and the verified Contact of the session
+  Appointment and Event, the HD Tickets from handoff grants and the HD Tickets whose `ai_session` is
+  the session, and the verified Contact of the session
   when it was created on or after the run date). It is the only attribution path. The call logs
   (`TP Call Log`, `CRM Call Log`) are evidence: they are listed under `evidence` in the tag plan and
   result and are never tagged. Calls come from a JSON file `{run, calls:[{scenario, call_key}]}`.
@@ -608,15 +609,34 @@ no more than 6 hours old. The engine also refuses unless the backend is the site
 command line and that site is the allowlisted demo site (`ai_call_center_site_marker = "demo"` and
 the site name in `ai_call_center_reset_allowed_sites`); the confirmation hash binds that site. An
 Appointment action is refused when its linked Event is not in this run's scope (run-tagged, carries
-synthetic provenance, not baseline). It refuses a row that carries the baseline tag or is in the
+provenance under the rule below, not baseline). It refuses a row that carries the baseline tag or is in the
 baseline, and a Contact created before the run date.
 
 Attribution (`tag`) needs trusted call-to-round evidence: the call's AI Session, or one of its
-`call.lifecycle` rows, must be tagged with this run. A row must carry synthetic provenance (the
-`synthetic` tag, or the `azure-haven-synthetic` marker) before it is tagged or reset, and a row
-already tagged with another round's run id is never tagged. A transcript is deleted with `delete_permanently` and its Version rows; no Deleted
-Document copy is left. Every other row keeps Frappe's Deleted Document restore trail. This tool does not
-grant that approval.
+`call.lifecycle` rows, must be tagged with this run.
+
+**Provenance rule.** A round row is tagged or reset only when it has provenance, one of:
+1. the `synthetic` tag or the `azure-haven-synthetic` marker (the data loader's rows); or
+2. trusted linkage to this round: the row names one of the round's AI Sessions through a field or
+   record that the AI writes. The links are `ai_session` on an HD Ticket; `ai_operation` and
+   `ai_last_operation` on an HD Ticket, Appointment or Contact (resolved to the AI Operation's
+   `session_id`); an AI Operation whose `target_doctype`/`target_name` is the row; the `ticket` of an
+   AI Handoff Grant; and the `verified_contact` of an AI Session for a Contact. An Event is linked
+   through its Appointment. A session is this round's when it is tagged with the run, or when a
+   `call.lifecycle` AI Action Log row tagged with the run carries its call key.
+
+The run tag alone is not provenance. `tag` tags the untagged rows a round's calls created and are
+linked to (for example an HD Ticket whose `ai_session` is the call's session). Reset then accepts
+them, because they carry the run tag and the trusted link. An untagged row with no link to this round
+is never tagged. A run-tagged row with no synthetic tag and no link to this round is refused
+(`not_synthetic`). A row whose only link is to another round's session is refused
+(`not_round_linked`). A row already tagged with another round's run id is never tagged. A row with the
+baseline tag, or named in the baseline snapshot (reset only; the tag step checks the baseline tag),
+is never touched.
+
+A transcript is deleted with `delete_permanently` and its Version rows; no Deleted Document copy is
+left. Every other row keeps Frappe's Deleted Document restore trail. This tool does not grant that
+approval.
 
 Deletes are normal Frappe deletes (`force` is never set). When Frappe refuses a row because it is
 still linked (`LinkExistsError`), that row is reported under `blocked` in the result, left in place,
