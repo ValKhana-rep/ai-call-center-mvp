@@ -153,6 +153,10 @@ class CallSpendGuard:
         # serial -> (clock time armed, deadline token, deadline handle). The token makes a
         # replaced deadline inert even if its handle cannot be cancelled.
         self._armed: dict[int, tuple[float, int, Any]] = {}
+        # The AgentSession whose realtime model started each open generation (S1-4b: a call can
+        # run several), so a session that closes retires only its own generations.
+        self._owner: dict[int, Any] = {}
+        self._rt_owner: Any = None
         self._deadline_token = 0
         self._rt_session: Any = None
         self._max_prompt = 0
@@ -224,6 +228,7 @@ class CallSpendGuard:
         if rt_session is None or rt_session is self._rt_session:
             return False
         self._rt_session = rt_session
+        self._rt_owner = self._session
         rt_session.on("generation_created", self._on_generation_created)
         return True
 
@@ -303,6 +308,7 @@ class CallSpendGuard:
         self._seq += 1
         serial = self._serial
         self._unmetered.append((serial, self._seq))
+        self._owner[serial] = self._rt_owner
         if self._cum + self._cut_reserve() >= self._settings.ceiling_usd:
             self.stop("spend-ceiling")
             return
@@ -421,6 +427,7 @@ class CallSpendGuard:
         """
         if self._unmetered:
             serial = self._unmetered.popleft()[0]
+            self._owner.pop(serial, None)
             armed = self._armed.pop(serial, None)
             if armed is not None:
                 cancel = getattr(armed[2], "cancel", None)
@@ -461,16 +468,22 @@ class CallSpendGuard:
         admitted, and a recovery session may follow). A generation still open at that moment
         would otherwise reach its deadline and stop the call (usage-missing) during the staff
         part of it. Charge each one at the full-window worst case, as close() does, retire its
-        deadline and let the call go on; the max-duration timer keeps running. Only the session
-        the guard was last attached to counts as current (a session attached earlier changes
-        nothing); a late recovery attached and then discarded is the known gap (POLISH P-55).
+        deadline and let the call go on; the max-duration timer keeps running. Only generations
+        that session started are retired: a discarded late recovery closing leaves the live
+        session's generations on their deadlines (P-55).
         """
-        if self._closed or session is not self._session or not self._unmetered:
+        if self._closed:
+            return
+        mine = [item for item in self._unmetered if self._owner.get(item[0]) is session]
+        if not mine:
             return
         window = self._settings.model_context_tokens or self._settings.context_cap_tokens
         worst = turn_usd(window, self._settings.max_output_tokens)
-        outstanding = len(self._unmetered)
-        for serial, _ in self._unmetered:
+        outstanding = len(mine)
+        for item in mine:
+            self._unmetered.remove(item)
+            serial = item[0]
+            self._owner.pop(serial, None)
             armed = self._armed.pop(serial, None)
             cancel = getattr(armed[2], "cancel", None) if armed is not None else None
             if callable(cancel):
@@ -478,7 +491,6 @@ class CallSpendGuard:
                     cancel()
                 except Exception as exc:  # a retired serial's deadline is inert anyway
                     logger.warning("call spend timer not cancelled (%s)", type(exc).__name__)
-        self._unmetered.clear()
         self._cum += outstanding * worst
         self._charged_unmetered += outstanding
         logger.warning(
