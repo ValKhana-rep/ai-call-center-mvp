@@ -624,6 +624,15 @@ class TestTranscriptPrint(TranscriptTestCase):
 
 
 class TestTranscriptRetention(TranscriptTestCase):
+	def delete_retention_audit(self, since: object) -> None:
+		"""The retention run commits one transcripts.retention audit row; remove this test's rows."""
+		frappe.db.rollback()
+		frappe.db.sql(
+			"DELETE FROM `tabAI Action Log` WHERE action = %s AND creation >= %s",
+			("transcripts.retention", since),
+		)
+		frappe.db.commit()
+
 	def age(self, name: str, days: int) -> None:
 		frappe.db.set_value(DOCTYPE, name, "creation", add_to_date(now_datetime(), days=-days), update_modified=False)
 
@@ -636,6 +645,7 @@ class TestTranscriptRetention(TranscriptTestCase):
 		new_name = f"AICT-{new_session}"
 		self.age(old_name, 31)
 		frappe.db.commit()
+		self.addCleanup(self.delete_retention_audit, now_datetime())
 		type(frappe.get_doc(DOCTYPE, new_name)).clear_old_logs(30)  # the LogType protocol, as log_settings calls it
 		frappe.db.rollback()
 		self.assertFalse(frappe.db.exists(DOCTYPE, old_name))
