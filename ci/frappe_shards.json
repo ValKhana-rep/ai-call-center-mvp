@@ -263,8 +263,12 @@
       "tests": 7,
       "seconds": 9.4
     },
-    "ai_call_center.tests.test_ticket_request_ref": {
+    "ai_call_center.tests.test_ticket_ref_lookup": {
       "tests": 7,
+      "seconds": 4
+    },
+    "ai_call_center.tests.test_ticket_request_ref": {
+      "tests": 11,
       "seconds": 6
     },
     "ai_call_center.tests.test_upload_guard": {

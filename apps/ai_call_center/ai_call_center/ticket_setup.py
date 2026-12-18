@@ -53,10 +53,14 @@ def custom_fields() -> dict[str, list[dict]]:
 				"description": "request_type of the latest ticket.escalate (live-transfer scope of handoff grants)",
 			},
 			{
-				**common,
+				# Writable at permlevel 0 so Helpdesk's customer insert keeps it: Helpdesk's reset_read_only_fields
+				# (customer_edit_controller.py) empties every read_only field before ACC's before_insert hook runs.
+				# Hidden in Desk; immutable after insert through ticket_request_ref.keep_request_ref (before_save).
+				**{**common, "read_only": 0},
 				"fieldname": REF_FIELD,
 				"label": "ACC Request Ref",
 				"insert_after": "ai_handoff_type",
+				"hidden": 1,
 				"unique": 1,
 				"description": "Reserve-form idempotency key, scoped to the creating guest (set at insert)",
 			},

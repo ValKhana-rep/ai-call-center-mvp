@@ -14,6 +14,7 @@ import frappe
 from frappe.tests.utils import FrappeTestCase
 
 from ai_call_center.ticket_request_ref import REF_FIELD, guest_scoped_value
+from helpdesk.helpdesk.doctype.hd_ticket.api import new as helpdesk_new
 
 REF = "AH-7K3M9Q"
 OTHER_REF = "AH-2P9X4D"
@@ -31,6 +32,15 @@ def _website_user(stem: str) -> str:
 				"send_welcome_email": 0,
 			}
 		).insert(ignore_permissions=True)
+	return email
+
+
+def _portal_user(stem: str) -> str:
+	"""A signed-in customer of the help portal: a Website User with Helpdesk's customer role."""
+	email = _website_user(stem)
+	user = frappe.get_doc("User", email)
+	if "HD Customer" not in [row.role for row in user.roles]:
+		user.add_roles("HD Customer")
 	return email
 
 
@@ -94,3 +104,40 @@ class TestTicketRequestRef(FrappeTestCase):
 		doc.set(REF_FIELD, guest_scoped_value(self.bob, OTHER_REF))
 		with self.assertRaises(frappe.ValidationError):
 			doc.save(ignore_permissions=True)
+
+	def _portal_ticket(self, user: str, ref: str | None) -> dict:
+		"""Insert through the same path the help portal uses: Helpdesk's ``api.new``, not a bare insert."""
+		frappe.set_user(user)
+		return helpdesk_new({"subject": "Booking request test", "description": "<p>test</p>", REF_FIELD: ref})
+
+	def test_a_portal_customer_insert_through_helpdesk_new_keeps_the_reference(self) -> None:
+		# Helpdesk's customer reset empties read-only fields before the ACC hook; the field must survive it
+		alice = _portal_user("ref-portal-alice")
+		result = self._portal_ticket(alice, REF)
+		stored = frappe.db.get_value("HD Ticket", result["name"], REF_FIELD)
+		self.assertEqual(stored, guest_scoped_value(alice, REF))
+
+	def test_a_second_portal_insert_with_the_same_reference_fails(self) -> None:
+		alice = _portal_user("ref-portal-dup")
+		self._portal_ticket(alice, REF)
+		with self.assertRaises(frappe.UniqueValidationError):
+			self._portal_ticket(alice, REF)
+
+	def test_a_client_supplied_digest_is_rehashed_for_the_session_user(self) -> None:
+		# a customer cannot plant another user's digest: the value is re-hashed with the session user
+		alice = _portal_user("ref-plant-alice")
+		bob = _portal_user("ref-plant-bob")
+		bobs_digest = guest_scoped_value(bob, REF)
+		result = self._portal_ticket(alice, bobs_digest)
+		stored = frappe.db.get_value("HD Ticket", result["name"], REF_FIELD)
+		self.assertNotEqual(stored, bobs_digest)
+		self.assertEqual(stored, guest_scoped_value(alice, bobs_digest.upper()))
+		# the planted value did not take Bob's key: his own insert of the reference still succeeds
+		self.assertNotEqual(self._portal_ticket(bob, REF)["name"], result["name"])
+
+	def test_blank_and_whitespace_references_are_stored_as_null(self) -> None:
+		alice = _portal_user("ref-blank-alice")
+		for blank in ("", "   "):
+			with self.subTest(ref=blank):
+				result = self._portal_ticket(alice, blank)
+				self.assertIsNone(frappe.db.get_value("HD Ticket", result["name"], REF_FIELD))

@@ -35,14 +35,15 @@ def guest_scoped_value(user: str, ref: str) -> str:
 	return hashlib.sha256(f"{user}\x1f{ref}".encode("utf-8")).hexdigest()
 
 
-def _normalise(value: object) -> str | None:
+def normalise_ref(value: object) -> str | None:
+	"""The stored form of a reference: stripped and upper-cased; blank or missing means no reference (None)."""
 	text = str(value or "").strip().upper()
 	return text or None
 
 
 def scope_request_ref(doc, method: str | None = None) -> None:
 	"""HD Ticket ``before_insert``: replace the reference with the per-guest key the unique index sees."""
-	ref = _normalise(doc.get(REF_FIELD))
+	ref = normalise_ref(doc.get(REF_FIELD))
 	if ref is None:
 		doc.set(REF_FIELD, None)
 		return
