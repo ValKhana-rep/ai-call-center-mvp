@@ -14,17 +14,21 @@ The redaction rules are ported from ``apps/ai_call_center/ai_call_center/call_re
 from __future__ import annotations
 
 import re
+import secrets
 import threading
 import time
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, NamedTuple
 
 from receptionist.guest_contract import (
     CHAT_FOOTER,
     CHAT_HEADER,
+    CLAIM_GRACE_S,
     CONTEXT_CAP_BYTES,
+    CONTEXT_REF_BYTES,
+    CONTEXT_REF_PREFIX,
     ROLE_GUEST,
     ROLE_WREN,
     SHORTEN_CHARS,
@@ -188,36 +192,61 @@ def build_context_block(history: Sequence[Mapping[str, str]]) -> str:
     return _block(body())
 
 
+class _Item(NamedTuple):
+    expires: float
+    reservation_id: str
+    room: str
+    block: str
+
+
 class ContextStore:
-    """Server-held chat blocks, one per reservation, each handed out once and dropped after a TTL.
+    """Server-held chat blocks, each under an opaque ``ctx-`` reference bound to one reservation and
+    one room (tokens.md section 4). A block is handed out once and dropped after a TTL.
 
     A single in-process dict behind a lock: the worker and its listener share one process (the
     thread job executor, ``agent.select_job_executor``), so no other store is needed."""
 
     def __init__(
-        self, *, ttl_s: float = TOKEN_TTL_S + 10, clock: Callable[[], float] = time.monotonic
+        self,
+        *,
+        ttl_s: float = TOKEN_TTL_S + CLAIM_GRACE_S,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._ttl = ttl_s
         self._clock = clock
-        self._items: dict[str, tuple[float, str]] = {}
+        self._items: dict[str, _Item] = {}
         self._lock = threading.Lock()
 
     def __repr__(self) -> str:
         return "ContextStore()"  # never the contents
 
     def _prune(self, now: float) -> None:
-        for key in [k for k, (expires, _) in self._items.items() if expires <= now]:
+        for key in [k for k, item in self._items.items() if item.expires <= now]:
             del self._items[key]
 
-    def put(self, reservation_id: str, block: str) -> None:
+    def put(self, reservation_id: str, room: str, block: str) -> str:
+        """Store one block and return its new opaque reference."""
+        reference = CONTEXT_REF_PREFIX + secrets.token_urlsafe(CONTEXT_REF_BYTES)
         with self._lock:
             now = self._clock()
             self._prune(now)
-            self._items[reservation_id] = (now + self._ttl, block)
+            self._items[reference] = _Item(now + self._ttl, reservation_id, room, block)
+        return reference
 
-    def take(self, reservation_id: str) -> str | None:
-        """The block for this reservation, removed: a second take returns ``None``."""
+    def bound(self, reference: str, reservation_id: str, room: str) -> bool:
+        """True when the reference is live and bound to this reservation and this room."""
         with self._lock:
             self._prune(self._clock())
-            item = self._items.pop(reservation_id, None)
-        return None if item is None else item[1]
+            item = self._items.get(reference)
+        return item is not None and item.reservation_id == reservation_id and item.room == room
+
+    def take(self, reference: str, reservation_id: str, room: str) -> str | None:
+        """The block for a bound reference, removed: a second take returns ``None``. A reference
+        bound to another reservation or room is left in place and yields ``None``."""
+        with self._lock:
+            self._prune(self._clock())
+            item = self._items.get(reference)
+            if item is None or item.reservation_id != reservation_id or item.room != room:
+                return None
+            del self._items[reference]
+        return item.block

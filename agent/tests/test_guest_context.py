@@ -126,10 +126,23 @@ def test_the_block_is_deterministic() -> None:
 def test_the_store_hands_each_block_out_once_and_expires_it() -> None:
     clock = Clock()
     store = ContextStore(ttl_s=10, clock=clock)
-    store.put("r1", "block-one")
-    store.put("r2", "block-two")
-    assert store.take("r1") == "block-one"
-    assert store.take("r1") is None
+    first = store.put("r1", "room-1", "block-one")
+    second = store.put("r2", "room-2", "block-two")
+    assert first.startswith("ctx-") and len(first) == len("ctx-") + 22 and first != second
+    assert store.take(first, "r1", "room-1") == "block-one"
+    assert store.take(first, "r1", "room-1") is None
     clock.advance(11)
-    assert store.take("r2") is None
+    assert store.take(second, "r2", "room-2") is None
     assert "block" not in repr(store)
+
+
+def test_a_block_is_bound_to_its_reservation_and_room() -> None:
+    clock = Clock()
+    store = ContextStore(ttl_s=10, clock=clock)
+    reference = store.put("r1", "room-1", "block-one")
+    assert store.bound(reference, "r1", "room-1") is True
+    assert store.bound(reference, "r1", "room-2") is False
+    assert store.bound(reference, "r2", "room-1") is False
+    # A mismatched take neither returns the block nor removes it.
+    assert store.take(reference, "r1", "room-2") is None
+    assert store.take(reference, "r1", "room-1") == "block-one"

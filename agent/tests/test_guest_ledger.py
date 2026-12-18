@@ -30,6 +30,7 @@ from receptionist.guest_ledger import (
     RESERVED,
     Ledger,
     Refused,
+    max_model_turns,
     scenario_cost_micros,
     settled_charge,
 )
@@ -38,7 +39,7 @@ from receptionist.guest_token import (
     activate,
     admit_job,
     guest_call_limit_s,
-    reservation_id_from_metadata,
+    guest_job_from_metadata,
 )
 from receptionist.ids import is_ulid
 from tests.guest_support import (
@@ -84,11 +85,22 @@ def states(ledger: Ledger) -> dict[str, int]:
 
 
 def test_costs_are_integer_micros_and_the_settlement_is_capped() -> None:
-    assert scenario_cost_micros(6) == 6 * 25_000 + 20_000
     assert isinstance(scenario_cost_micros(6), int)
-    assert settled_charge(61, 170_000) == (2, 2 * 25_000 + 20_000)
+    assert settled_charge(61, 170_000) == (2, 2 * 23_000 + 20_000)
     assert settled_charge(3600, 170_000) == (60, 170_000)  # capped at the reservation
     assert settled_charge(0, 170_000) == (0, 20_000)
+
+
+def test_the_reservation_formula_is_the_contract_worst_case() -> None:
+    # call-token-api.md section 6: a 10-minute cap is US$1.54 (audio 0.23, context 1.20, text
+    # 0.09, Wren 0.02): max_model_turns = min(40, 4 x 10) = 40.
+    assert max_model_turns(10) == 40 and max_model_turns(6) == 24
+    assert scenario_cost_micros(10) == 1_540_000
+    # Six minutes: 24 turns; audio 138,000 + context 720,000 + text 54,000 + Wren 20,000.
+    assert scenario_cost_micros(6) == 932_000
+    # One minute: 4 turns; audio 23,000 + context 120,000 + text 9,000 + Wren 20,000.
+    assert scenario_cost_micros(1) == 172_000
+    assert scenario_cost_micros(SCENARIO_CAP_MINUTES["AH-06"]) == 1_540_000
 
 
 # --- admission: single use, expiry, campaign ---------------------------------------------------
@@ -101,7 +113,7 @@ def test_an_admission_is_single_use_and_the_refused_second_use_reserves_nothing(
     ledger = ledger_at(tmp_path, clock)
     secret = admit(ledger, tmp_path)
     reserve(ledger, secret, clock)
-    with pytest.raises(Refused, match=r"^admission$"):
+    with pytest.raises(Refused, match=r"^admission_used$"):
         reserve(ledger, secret, clock)
     assert states(ledger) == {RESERVED: 1}
 
@@ -155,6 +167,9 @@ def test_the_calls_cap_refuses_the_next_call_at_the_exact_limit(tmp_path: Path) 
 def test_the_per_run_cap_refuses_the_ninth_call_of_one_run(tmp_path: Path) -> None:
     clock = Clock()
     ledger = ledger_at(tmp_path, clock)
+    # Nine 6-minute reservations (932,000 each) would pass the default stop line: widen it so the
+    # per-run cap, not the dollar line, is what refuses the ninth.
+    set_campaign(ledger, stop_report_micros=10_000_000, hard_cap_micros=10_000_000)
     for index in range(8):
         reserve(ledger, admit(ledger, tmp_path, run="one", name=f"r{index}.txt"), clock)
     with pytest.raises(Refused, match=r"^cap_calls_per_run$"):
@@ -180,8 +195,22 @@ def test_the_cost_cap_refuses_at_the_exact_stop_line(tmp_path: Path) -> None:
     set_campaign(ledger, stop_report_micros=2 * one_call, hard_cap_micros=10_000_000)
     reserve(ledger, admit(ledger, tmp_path, run="a", name="c1.txt"), clock)
     reserve(ledger, admit(ledger, tmp_path, run="b", name="c2.txt"), clock)  # exactly at the line
-    with pytest.raises(Refused, match=r"^cap_cost$"):
+    # Settled-or-reserved spend has reached the stop line: admissions stop (budget_stop).
+    with pytest.raises(Refused, match=r"^cap_stop$"):
         reserve(ledger, admit(ledger, tmp_path, run="c", name="c3.txt"), clock)
+
+
+def test_r11_a_reservation_beyond_the_remaining_dollars_is_refused(tmp_path: Path) -> None:
+    # R11: the audio term alone fits the remainder, the full five-term reservation does not.
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    set_campaign(ledger, stop_report_micros=1_000_000, hard_cap_micros=10_000_000)
+    ten_minutes = SCENARIO_CAP_MINUTES["AH-06"]
+    audio_only = ten_minutes * 23_000
+    assert audio_only <= 1_000_000 < scenario_cost_micros(ten_minutes)
+    with pytest.raises(Refused, match=r"^cap_cost$"):
+        reserve(ledger, admit(ledger, tmp_path, scenario="AH-06", name="r11.txt"), clock)
+    assert states(ledger) == {}  # nothing reserved, the admission is not consumed
 
 
 def test_the_default_stop_line_is_the_lower_of_stop_and_hard_cap(tmp_path: Path) -> None:
@@ -216,7 +245,7 @@ def test_reservation_ids_and_rooms_are_random_and_bound(tmp_path: Path) -> None:
     identity_id = first.identity[len("guest-") :]
     assert first.identity.startswith("guest-") and is_ulid(identity_id)
     assert identity_id != first.id and is_ulid(second.identity[len("guest-") :])
-    assert first.claim_deadline == clock.now + 120 + 10
+    assert first.claim_deadline == clock.now + 120 + 60  # TTL + 60 s (call-token-api.md 6)
 
 
 # --- concurrency: the cap holds under two racing threads ---------------------------------------
@@ -287,8 +316,8 @@ def active_endpoint(tmp_path: Path) -> Any:
     activate(None)
 
 
-def metadata_for(reservation_id: str) -> str:
-    return json.dumps({"v": 1, "reservation_id": reservation_id})
+def metadata_for(reservation_id: str, context_ref: str | None = None) -> str:
+    return json.dumps({"v": 1, "reservation": "res-" + reservation_id, "ctx": context_ref})
 
 
 async def test_a_matching_reserved_job_is_claimed_and_accepted(active_endpoint: Any) -> None:
@@ -336,7 +365,7 @@ async def test_every_other_job_shape_is_rejected_with_terminate(
     elif case == "garbage_metadata":
         metadata = "{not json"
     elif case == "wrong_version":
-        metadata = json.dumps({"v": 2, "reservation_id": reservation.id})
+        metadata = json.dumps({"v": 2, "reservation": "res-" + reservation.id, "ctx": None})
     elif case == "agent_name":
         agent = "someone-else"
     else:
@@ -350,22 +379,39 @@ async def test_every_other_job_shape_is_rejected_with_terminate(
 async def test_an_expired_reservation_is_rejected_and_never_billed(active_endpoint: Any) -> None:
     clock, ledger, tmp_path = active_endpoint
     reservation = reserve(ledger, admit(ledger, tmp_path, name="late.txt"), clock)
-    clock.advance(131)  # past TTL + claim grace
+    clock.advance(181)  # past TTL + 60 s claim grace
     request = FakeRequest(FakeJob(metadata_for(reservation.id)), FakeRoom(reservation.room))
     await admit_job(request)  # type: ignore[arg-type]
     assert request.rejected == [True]
     assert states(ledger) == {RESERVED: 1}
 
 
-def test_reservation_id_metadata_is_strict() -> None:
+def test_job_metadata_is_strict_and_carries_references_only() -> None:
     good = "a" * 26
-    assert reservation_id_from_metadata(json.dumps({"v": 1, "reservation_id": good})) == good
-    assert reservation_id_from_metadata(json.dumps({"v": True, "reservation_id": good})) is None
-    assert reservation_id_from_metadata(json.dumps({"v": 1, "reservation_id": "A" * 26})) is None
-    assert reservation_id_from_metadata(json.dumps({"v": 1, "reservation_id": "i" * 26})) is None
-    assert reservation_id_from_metadata(json.dumps({"v": 1, "reservation_id": "a" * 25})) is None
-    assert reservation_id_from_metadata(json.dumps({"v": 1, "x": good})) is None
-    assert reservation_id_from_metadata(None) is None
+    ctx = "ctx-" + "B" * 22
+    parsed = guest_job_from_metadata(
+        json.dumps({"v": 1, "reservation": "res-" + good, "ctx": ctx})
+    )
+    assert parsed == guest_job_from_metadata(metadata_for(good, ctx))
+    assert parsed is not None and parsed.reservation_id == good and parsed.context_ref == ctx
+    no_context = guest_job_from_metadata(metadata_for(good))
+    assert no_context is not None and no_context.context_ref is None
+    bad = [
+        {"v": True, "reservation": "res-" + good, "ctx": None},
+        {"v": 1, "reservation": good, "ctx": None},  # the res- prefix is required
+        {"v": 1, "reservation": "res-" + "A" * 26, "ctx": None},
+        {"v": 1, "reservation": "res-" + "i" * 26, "ctx": None},
+        {"v": 1, "reservation": "res-" + "a" * 25, "ctx": None},
+        {"v": 1, "reservation": "res-" + good, "ctx": "ctx-short"},
+        {"v": 1, "reservation": "res-" + good, "ctx": 5},
+        {"v": 1, "reservation": "res-" + good},  # ctx is required (null when none)
+        {"v": 1, "reservation": "res-" + good, "ctx": None, "x": 1},
+        {"v": 1, "reservation_id": good, "ctx": None},
+    ]
+    for data in bad:
+        assert guest_job_from_metadata(json.dumps(data)) is None, data
+    assert guest_job_from_metadata(None) is None
+    assert guest_job_from_metadata("{not json") is None
 
 
 # --- reconciliation -----------------------------------------------------------------------------
@@ -409,8 +455,20 @@ async def test_mints_are_refused_while_an_orphan_is_outstanding(tmp_path: Path) 
     ledger.reconcile(now=clock(), startup=True)
     endpoint = endpoint_for(ledger, clock)
     response = await endpoint.handle(post(body_of(secret)))
-    assert response.status == 403
+    assert response.status == 503  # reconciliation_pending: fail closed
     assert states(ledger)[ORPHANED] == 1
+
+
+def test_a_reservation_inside_its_window_is_ambiguous_after_a_restart(tmp_path: Path) -> None:
+    # call-token-api.md section 6: a reserved row found at worker start, still inside its window,
+    # may have reached a room the worker cannot see: it is orphaned and mints fail closed.
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    reserve(ledger, admit(ledger, tmp_path, run="w", name="amb.txt"), clock)
+    counts = ledger.reconcile(now=clock(), startup=True)
+    assert counts == {"released": 0, "orphaned": 1}
+    assert states(ledger) == {ORPHANED: 1}
+    assert ledger.status(CAMPAIGN)["halted"] is True
 
 
 # --- settlement ---------------------------------------------------------------------------------
@@ -429,7 +487,7 @@ def test_finalize_is_idempotent_and_never_bills_more_than_the_reservation(tmp_pa
     status = ledger.status(CAMPAIGN)
     assert status["states"] == {ENDED: 1}
     assert status["minutes_committed_or_reserved"] == 2
-    assert status["cost_micros_committed_or_reserved"] == 2 * 25_000 + 20_000
+    assert status["cost_micros_committed_or_reserved"] == 2 * 23_000 + 20_000
 
 
 def test_finalize_caps_the_cost_at_the_reserved_amount(tmp_path: Path) -> None:

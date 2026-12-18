@@ -69,7 +69,7 @@ from receptionist.guest_token import (
     build_guest_endpoint,
     finish_guest,
     guest_call_limit_s,
-    reservation_id_from_metadata,
+    guest_job_from_metadata,
 )
 from receptionist.guest_token import active as active_guest_endpoint
 from receptionist.handoff import (
@@ -593,10 +593,11 @@ async def receptionist_session(ctx: JobContext) -> None:
     install_log_redaction()  # job processes start here (dev/start); idempotent
     ctx.log_context_fields = {"room": ctx.room.name}
     # S1-3: only a guest job with a RESERVED-then-CLAIMED reservation runs (admit_job accepted it).
-    guest_rid = reservation_id_from_metadata(ctx.job.metadata)
-    if guest_rid is None or active_guest_endpoint() is None:
+    guest_job = guest_job_from_metadata(ctx.job.metadata)
+    if guest_job is None or active_guest_endpoint() is None:
         logger.error("job refused: no guest reservation")
         return
+    guest_rid = guest_job.reservation_id
     watch_task: asyncio.Task[None] | None = None
     settings = load_settings()
     voice = build_voice(settings)  # no network call; the provider connects at session start
