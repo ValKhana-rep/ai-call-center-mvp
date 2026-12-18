@@ -27,7 +27,7 @@ from unittest.mock import patch
 import frappe
 from frappe.utils import get_datetime
 
-from ai_call_center import handoff, nod_mcp
+from ai_call_center import handoff, nod_mcp, ticket_guard
 from ai_call_center.api import handoff as handoff_api
 from ai_call_center.tests.kb_tkt2_support import tool as raw_tool
 from ai_call_center.tests.support import http, start_http, unique
@@ -310,9 +310,28 @@ class AtomicClaimTests(HandoffTestCase):
 		pending = handoff.pending_handoff(ticket)
 		# The ticket's pending handoff now belongs to the new call (an escalate with ``existing_ticket_id``
 		# from a new session makes exactly this the latest escalate operation).
-		moved = (self.session_name(second_session), pending[1], pending[2])
-		with patch.object(handoff, "pending_handoff", return_value=moved):
-			fresh = self.request_grant(ticket, self.second)
+		second_name = self.session_name(second_session)
+		moved = (second_name, pending[1], pending[2])
+		# S1-9: a grant is issued only for an escalation the client names that is join-eligible (desk-methods.md
+		# section 4), so the ticket must be owned and activated by the new call's escalation 1, which the client
+		# names with that call's key (the ticket's own handoff key still names the earlier call here).
+		second_key = handoff.call_key_of(second_name)
+		escalation_key = handoff.escalation_key_of(second_key, 1)
+		with ticket_guard.ai_ticket_write():
+			frappe.db.set_value(
+				"HD Ticket",
+				ticket,
+				{"acc_handoff_key": escalation_key, "acc_call_live": 1, "acc_call_live_key": escalation_key},
+				update_modified=False,
+			)
+		frappe.db.commit()
+		with (
+			patch.object(handoff, "pending_handoff", return_value=moved),
+			patch.object(handoff, "escalation_number", return_value=1),
+		):
+			response = self.staff(self.second, {"ticket_id": ticket, "call_key": second_key, "n": 1})
+		self.assertEqual(response.status, 200, response.body)
+		fresh = response.message["data"]
 		self.assertTrue(fresh["handoff_token"])
 		self.assertEqual(self.grant_row(fresh["grant_id"]).session, self.session_name(second_session))
 		self.assertEqual(self.grant_row(old["grant_id"]).status, "pending")  # untouched, unusable, expires

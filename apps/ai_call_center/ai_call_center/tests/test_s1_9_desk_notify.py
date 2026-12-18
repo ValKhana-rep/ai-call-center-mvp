@@ -40,6 +40,7 @@ NOTIFICATION_LOG = "Notification Log"
 NOTIFICATION_EMAIL_CHECK = (
 	"frappe.desk.doctype.notification_log.notification_log.is_email_notifications_enabled_for_type"
 )
+EMAIL_HTML = "frappe.email.doctype.email_queue.email_queue.get_formatted_html"
 RUNTIME = "/api/method/ai_call_center.api."
 CATEGORIES = ticket_rules.CATEGORIES + (ticket_rules.ESCALATION,)
 JOIN_VIEW_KEYS = {
@@ -210,6 +211,7 @@ class TestRoutingToFrontDesk(DeskNotifyTestCase):
 				session,
 			)
 			ticket = str(data["ticket_id"])
+			frappe.db.rollback()  # end the read snapshot: the ticket was committed by the request after it began
 			recipients = handoff.escalation_recipients(ticket)
 			self.assertIn(self.agent.user, recipients, category)  # A-5: a non-empty recipient set
 			row = frappe.db.get_value(TICKET, ticket, ["agent_group", "ai_category", "ai_critical"], as_dict=True)
@@ -418,6 +420,8 @@ class TestCallbacks(DeskNotifyTestCase):
 		with (
 			patch.object(EmailAccount, "find_outgoing", return_value=outgoing),
 			patch(NOTIFICATION_EMAIL_CHECK, return_value=True),
+			# The CI site has no built assets: Frappe's e-mail HTML wrapper (email.bundle.css) cannot render there.
+			patch(EMAIL_HTML, return_value="<p>notice</p>"),
 		):
 			data = self.tool_ticket(
 				"escalate", {"request_type": "callback", "summary": unique("mail")}, session
@@ -770,6 +774,7 @@ class TestEscalationScope(DeskNotifyTestCase):
 		self.assertFalse(late.message["data"]["changed"])
 		publisher.assert_not_called()
 		realtime.assert_not_called()
+		frappe.db.rollback()  # end the read snapshot taken before the request: read what it committed
 		self.assertEqual(frappe.db.get_value(TICKET, ticket, "acc_call_live"), 0)
 
 	def test_a_clear_for_another_escalation_changes_nothing(self) -> None:
@@ -831,8 +836,12 @@ class TestLateAndDelayedActivation(DeskNotifyTestCase):
 		self.assertEqual(frappe.db.get_value(TICKET, ticket, "acc_call_live"), 0)
 		for recorded in (*publisher.call_args_list, *realtime.call_args_list):
 			self.assertIs(recorded.kwargs.get("after_commit"), True)
+		call_key = handoff.call_key_of(self.session_name(session))
 		reset = self.call(
-			"handoff.reset_after_recovery", {"ticket_id": ticket, "n": 1, "reason": "unanswered"}, session=session, keyed=True
+			"handoff.reset_after_recovery",
+			{"ticket_id": ticket, "n": 1, "reason": "unanswered"},
+			session=session,
+			key=f"reset-{call_key}-1",  # the closure record of escalation 1 (handoff.escalation_closed)
 		)
 		self.assertTrue(reset.message["data"]["changed"])  # escalation 1 is closed by its reset
 		with (
@@ -866,7 +875,10 @@ class TestLateAndDelayedActivation(DeskNotifyTestCase):
 		self.assertNotEqual(failed.status, 200)
 		frappe.db.rollback()
 		self.assertEqual(frappe.db.get_value(TICKET, ticket, "acc_call_live"), 1)  # the clear rolled back
-		realtime.assert_not_called()
+		# Realtime queued with after_commit=True (the doc_update/list_update of the audit and Error Log inserts, and
+		# the clear's own ping) is dropped by the rollback; nothing may be sent at once.
+		for recorded in realtime.call_args_list:
+			self.assertIs(recorded.kwargs.get("after_commit"), True)
 		retry = self.call("calls.set_call_live", clear_body, session=session, key=key)
 		self.assertEqual(retry.status, 200, retry.body)
 		self.assertEqual((retry.message["data"]["changed"], retry.message["data"]["live"]), (True, False))
