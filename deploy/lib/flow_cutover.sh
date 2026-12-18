@@ -1,9 +1,10 @@
 # shellcheck shell=bash
-# Flow daemon cutover helpers (S1-14; deploy/README.md section 12). Sourced by deploy/flow-cutover.sh and, as a copy,
+# Flow daemon cutover helpers (S1-14; deploy/README.md section 14). Sourced by deploy/flow-cutover.sh and, as a copy,
 # by deploy/refresh.sh (ACC_REFRESH_DIR/flow_cutover.sh). Defines variables and functions only; nothing runs when sourced.
 #
 # The caller defines:
-#   DC           the compose wrapper (a command: "$DC" exec -T backend ...)
+#   DC           the compose wrapper; every helper calls it through dc_run (refresh.sh: adds the Hub header overlay)
+#   dc_run, HDR_OVERLAY_ARGS  defined by the caller (a plain "$DC" "$@" wrapper when there is no overlay)
 #   SITE         the site name;  PROJECT  the compose project name
 #   DRY          1 for a dry run (read-only checks run, every change is printed)
 #   act, say, warn, fail_changed (prints the rollback and exits non-zero)
@@ -30,16 +31,16 @@ FLOW_ACTIVITY=""  # the last activity() JSON line
 
 flow_layer_present() {  # 0 when the rendered compose config contains the flow-server service
   local services
-  services=$("$DC" config --services 2>/dev/null) || return 1
+  services=$(dc_run config --services 2>/dev/null) || return 1
   grep -qx "$FLOW_SERVICE" <<<"$services"
 }
 
 flow_project_name() {  # the compose project name the wrapper runs under (the config itself is never printed: it has interpolated env)
-  "$DC" config --format json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["name"])'
+  dc_run config --format json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["name"])'
 }
 
 flow_conf_read() {  # prints manager=<local|supervisor|unset|other> and url=<value|unset> from the backend's site config
-  "$DC" exec -T backend cat "$FLOW_CONF" | python3 -I -c '
+  dc_run exec -T backend cat "$FLOW_CONF" | python3 -I -c '
 import json, sys
 conf = json.load(sys.stdin)
 manager = conf.get("flow_server_manager")
@@ -95,13 +96,13 @@ print(" ".join(str(item) for item in result) if isinstance(result, list) else re
 
 flow_exec_json() {  # flow_exec_json <function> <kwargs literal>: the function's JSON line from bench execute (empty on failure)
   local out
-  out=$("$DC" exec -T backend bench --site "$SITE" execute "ai_call_center.flow_cutover.$1" --kwargs "$2") || return 0
+  out=$(dc_run exec -T backend bench --site "$SITE" execute "ai_call_center.flow_cutover.$1" --kwargs "$2") || return 0
   sed -n '/^{.*}$/p' <<<"$out" | tail -n 1
 }
 
 flow_container() {  # the container id of a service, stopped ones included; empty when absent
   local out
-  out=$("$DC" ps -a -q "$1" 2>/dev/null) || true
+  out=$(dc_run ps -a -q "$1" 2>/dev/null) || true
   head -n 1 <<<"$out" | tr -d '\r'
 }
 
@@ -144,7 +145,7 @@ flow_image_id() {  # the image ID a service's container runs; empty when absent
 }
 
 flow_status_out() {  # the raw output of bench flow-server status in a service (empty when it cannot run)
-  "$DC" exec -T "$1" bench flow-server status 2>/dev/null || true
+  dc_run exec -T "$1" bench flow-server status 2>/dev/null || true
 }
 
 flow_status() {  # running | stopped: whether a daemon answers in this container (the socket is per container)
@@ -168,7 +169,7 @@ flow_read_pilot() {  # sets PRE_PILOT (1 when the pilot switch is on); read-only
 }
 
 flow_latest_manifest() {  # the newest callback-migration manifest of the site, as a container path; empty when none
-  "$DC" exec -T backend sh -c "ls -1d /home/frappe/frappe-bench/sites/$SITE/private/backups/flow-callback-migration-*/manifest.json 2>/dev/null | tail -n 1" 2>/dev/null || true
+  dc_run exec -T backend sh -c "ls -1d /home/frappe/frappe-bench/sites/$SITE/private/backups/flow-callback-migration-*/manifest.json 2>/dev/null | tail -n 1" 2>/dev/null || true
 }
 
 flow_sids_literal() {  # a Python list literal of FLOW_SIDS (ids are restricted to [A-Za-z0-9_-] by the server)
@@ -196,7 +197,7 @@ flow_pre_text() {  # the Flow state before any change; no secrets
 
 flow_pause() {  # step 1: the pilot switch off, only when it was on (PRE_PILOT, read before)
   if [ "$PRE_PILOT" = 1 ]; then
-    act "$DC" exec -T backend bench --site "$SITE" set-config ai_call_center_flow_pilot_enabled 0 || fail_changed "could not switch the Flow pilot off"
+    act dc_run exec -T backend bench --site "$SITE" set-config ai_call_center_flow_pilot_enabled 0 || fail_changed "could not switch the Flow pilot off"
     say "   Flow pilot switched off for the cutover (restored at the end)"
   else
     say "   Flow pilot already off"
@@ -205,7 +206,7 @@ flow_pause() {  # step 1: the pilot switch off, only when it was on (PRE_PILOT, 
 
 flow_resume() {  # last step: the pilot switch back on, only when it was on before
   if [ "$PRE_PILOT" = 1 ]; then
-    act "$DC" exec -T backend bench --site "$SITE" set-config ai_call_center_flow_pilot_enabled 1 || fail_changed "could not restore the Flow pilot switch (set it to 1 by hand)"
+    act dc_run exec -T backend bench --site "$SITE" set-config ai_call_center_flow_pilot_enabled 1 || fail_changed "could not restore the Flow pilot switch (set it to 1 by hand)"
     say "   Flow pilot restored"
   fi
 }
@@ -242,7 +243,7 @@ flow_stop_old_daemons() {  # step 3: every local daemon stops BEFORE the manager
   if [ "$PRE_FLOW_MANAGER" = supervisor ]; then
     # A re-run: the supervised daemon lives in flow-server. Stop that service; step 7 starts it again.
     if [ -n "$(flow_container "$FLOW_SERVICE")" ]; then
-      act "$DC" stop "$FLOW_SERVICE" || fail_changed "could not stop $FLOW_SERVICE"
+      act dc_run stop "$FLOW_SERVICE" || fail_changed "could not stop $FLOW_SERVICE"
     fi
     if [ "$DRY" = 0 ] && [ "$(flow_status backend)" != stopped ]; then
       fail_changed "a daemon still answers in backend after the $FLOW_SERVICE stop"
@@ -251,7 +252,7 @@ flow_stop_old_daemons() {  # step 3: every local daemon stops BEFORE the manager
   fi
   for svc in "${FLOW_APP_SERVICES[@]}"; do
     if [ "$(flow_status "$svc")" = running ]; then
-      act "$DC" exec -T "$svc" bench flow-server stop || fail_changed "bench flow-server stop failed in $svc"
+      act dc_run exec -T "$svc" bench flow-server stop || fail_changed "bench flow-server stop failed in $svc"
       if [ "$DRY" = 0 ] && [ "$(flow_status "$svc")" != stopped ]; then
         fail_changed "old daemon in $svc did not stop"
       fi
@@ -262,10 +263,10 @@ flow_stop_old_daemons() {  # step 3: every local daemon stops BEFORE the manager
 flow_apply_settings() {  # step 4: the two Flow settings, only the keys that differ; read back on a real run
   flow_read_conf || fail_changed "cannot read the Flow settings before writing them"
   if [ "$FLOW_CONF_MANAGER" != supervisor ]; then
-    act "$DC" exec -T backend bench set-config -g flow_server_manager supervisor || fail_changed "bench set-config -g flow_server_manager failed"
+    act dc_run exec -T backend bench set-config -g flow_server_manager supervisor || fail_changed "bench set-config -g flow_server_manager failed"
   fi
   if [ "$FLOW_CONF_URL" != "$FLOW_URL" ]; then
-    act "$DC" exec -T backend bench set-config -g flow_server_url "$FLOW_URL" || fail_changed "bench set-config -g flow_server_url failed"
+    act dc_run exec -T backend bench set-config -g flow_server_url "$FLOW_URL" || fail_changed "bench set-config -g flow_server_url failed"
   fi
   if [ "$DRY" = 0 ]; then
     flow_read_conf || fail_changed "cannot read the Flow settings back"
@@ -279,7 +280,7 @@ flow_apply_settings() {  # step 4: the two Flow settings, only the keys that dif
 flow_frontend_gate() {  # bounded: /api/method/ping through the published frontend port, 6 tries, 2 s apart
   local hp base code try
   for try in 1 2 3 4 5 6; do
-    hp=$(timeout 30 "$DC" port frontend 8080 2>/dev/null | head -n 1 | tr -d '\r') || hp=""
+    hp=$(timeout 30 "$DC" "${HDR_OVERLAY_ARGS[@]}" port frontend 8080 2>/dev/null | head -n 1 | tr -d '\r') || hp=""
     if [ -n "$hp" ]; then
       base="http://${hp/0.0.0.0/127.0.0.1}"
       code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 4 "$base/api/method/ping") || code=""
@@ -299,8 +300,8 @@ flow_recreate_app_services() {  # step 5 (flow-cutover.sh): the app services mou
     say "   app services already mount ${PROJECT}_flow-runtime"
     return 0
   fi
-  act "$DC" up -d --no-deps --force-recreate --wait backend queue-short queue-long scheduler || fail_changed "app services recreate failed"
-  act "$DC" up -d --no-deps --force-recreate --wait frontend || fail_changed "frontend recreate failed"
+  act dc_run up -d --no-deps --force-recreate --wait backend queue-short queue-long scheduler || fail_changed "app services recreate failed"
+  act dc_run up -d --no-deps --force-recreate --wait frontend || fail_changed "frontend recreate failed"
   if [ "$DRY" = 0 ] && ! flow_frontend_gate; then
     fail_changed "the frontend does not answer /api/method/ping after its recreate"
   fi
@@ -344,7 +345,7 @@ flow_start() {  # step 7: flow-server, after the configurator and the migration;
   if [ "$DRY" = 0 ] && ! flow_configurator_ok; then
     fail_changed "the configurator has not exited 0; flow-server needs redis_queue in the site config"
   fi
-  act "$DC" up -d --no-deps --force-recreate --wait "$FLOW_SERVICE" || fail_changed "$FLOW_SERVICE did not become healthy (docker logs show why)"
+  act dc_run up -d --no-deps --force-recreate --wait "$FLOW_SERVICE" || fail_changed "$FLOW_SERVICE did not become healthy (docker logs show why)"
 }
 
 # ---- checks (read-only) ---------------------------------------------------------------------------------------------
@@ -378,15 +379,15 @@ flow_checks() {  # steps 1 to 7 of the post-cutover checks. Returns 1 on any mis
   else
     miss+=("the site config is not flow_server_manager=supervisor and flow_server_url=$FLOW_URL")
   fi
-  pid=$("$DC" exec -T "$FLOW_SERVICE" cat "$FLOW_MOUNT/daemon.pid" 2>/dev/null | tr -d '[:space:]') || pid=""     # 6
+  pid=$(dc_run exec -T "$FLOW_SERVICE" cat "$FLOW_MOUNT/daemon.pid" 2>/dev/null | tr -d '[:space:]') || pid=""     # 6
   case "$pid" in
     ''|*[!0-9]*) miss+=("no daemon pid in $FLOW_SERVICE") ;;
     *)
       # Both sides hash the same text: "FLOW_REDIS_URL=" + redis_queue, with no newline. Only the verdict is printed.
-      want=$("$DC" exec -T backend cat "$FLOW_CONF" | python3 -I -c 'import hashlib, json, sys
+      want=$(dc_run exec -T backend cat "$FLOW_CONF" | python3 -I -c 'import hashlib, json, sys
 conf = json.load(sys.stdin)
 print(hashlib.sha256(("FLOW_REDIS_URL=" + str(conf.get("redis_queue", ""))).encode()).hexdigest())' 2>/dev/null) || want=""
-      got=$("$DC" exec -T "$FLOW_SERVICE" sh -c "tr '\\0' '\\n' < /proc/$pid/environ | grep '^FLOW_REDIS_URL=' | head -n 1 | tr -d '\\n' | sha256sum | cut -d ' ' -f 1" 2>/dev/null) || got=""
+      got=$(dc_run exec -T "$FLOW_SERVICE" sh -c "tr '\\0' '\\n' < /proc/$pid/environ | grep '^FLOW_REDIS_URL=' | head -n 1 | tr -d '\\n' | sha256sum | cut -d ' ' -f 1" 2>/dev/null) || got=""
       if [ -n "$want" ] && [ "$want" = "$got" ]; then
         say "   daemon Redis URL: same as redis_queue"
       else
@@ -415,7 +416,7 @@ print(hashlib.sha256(("FLOW_REDIS_URL=" + str(conf.get("redis_queue", ""))).enco
 
 # ---- rollback text (printed by fail_changed and refresh.sh's rollback_help when the layer is in use) -----------------
 
-flow_rollback_text() {  # the Flow part of the rollback (deploy/README.md section 12); run these before the overlay steps
+flow_rollback_text() {  # the Flow part of the rollback (deploy/README.md section 14); run these before the overlay steps
   cat <<EOF
 FLOW (the flow-server layer is in use). Run these steps first:
 0. Flow stays paused (pilot switch off) until the last step. Pilot value before the change: ${PRE_PILOT:-unknown}.

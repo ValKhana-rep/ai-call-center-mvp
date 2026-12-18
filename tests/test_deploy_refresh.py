@@ -138,7 +138,8 @@ def test_db_redis_and_n8n_are_never_recreated_or_asserted(name: str) -> None:
 
 def test_frontend_address_lookup_has_its_own_bound_and_is_checked_at_preflight() -> None:
     assert re.search(r'^FRONT_DISCOVERY_MAX_TIME="\$\{FRONT_DISCOVERY_MAX_TIME:-30\}"', TEXT, re.M)
-    assert '"$FRONT_DISCOVERY_MAX_TIME" "$DC" port' in _function("frontend_base_url")
+    lookup = '"$FRONT_DISCOVERY_MAX_TIME" "$DC" "${HDR_OVERLAY_ARGS[@]}" port'
+    assert lookup in _function("frontend_base_url")
     assert "FRONT_DISCOVERY_MAX_TIME" in _function("check_health_settings")
     gate = _function("frontend_health_gate")
     assert "frontend_base_url" in gate, "the address is looked up inside the attempt loop"
@@ -152,7 +153,8 @@ def test_frontend_health_is_bounded_and_exits_non_zero_on_failure() -> None:
     assert "return 1" in gate
     assert '"$code_login" = 200' in gate and '"$code_ping" = 200' in gate
     assert '"$rc_login" = 0' in gate and '"$rc_ping" = 0' in gate, "curl exit status is required"
-    assert 'timeout "$FRONT_DISCOVERY_MAX_TIME" "$DC" port' in TEXT, "port discovery is bounded"
+    bounded = 'timeout "$FRONT_DISCOVERY_MAX_TIME" "$DC" "${HDR_OVERLAY_ARGS[@]}" port'
+    assert bounded in TEXT, "port discovery is bounded"
     recreate = _function("recreate_app_services")
     assert "frontend_health_gate ||" in recreate and "fail_changed" in recreate
     assert re.search(r"^FRONT_HEALTH_ATTEMPTS=\"\$\{FRONT_HEALTH_ATTEMPTS:-6\}\"", TEXT, re.M)
@@ -212,7 +214,7 @@ def test_helper_files_are_shipped_under_deploy_refresh() -> None:
     ).read_text(encoding="utf-8")
 
 
-# ---- static: the Flow steps (S1-14, deploy/README.md sections 8 and 12)
+# ---- static: the Flow steps (S1-14, deploy/README.md sections 8 and 14)
 
 
 def test_flow_library_is_sourced_in_preflight_and_its_project_must_be_acc_demo() -> None:
@@ -234,13 +236,13 @@ def test_no_unconditional_flow_ownership_write_remains() -> None:
 
 def test_layer_absent_with_manager_supervisor_is_refused_before_any_change() -> None:
     assert "common_site_config says supervisor but dc.sh has no flow-server layer" in TEXT
-    preflight = TEXT.split("# Flow (deploy/README.md section 12): everything is gated", 1)[1]
+    preflight = TEXT.split("# Flow (deploy/README.md section 14): everything is gated", 1)[1]
     preflight = preflight.split("# ---- a) the target", 1)[0]
     assert "gate" in preflight and "Flow layer absent" in preflight
 
 
 def test_flow_preflight_refuses_paused_runs_before_any_change() -> None:
-    preflight = TEXT.split("# Flow (deploy/README.md section 12): everything is gated", 1)[1]
+    preflight = TEXT.split("# Flow (deploy/README.md section 14): everything is gated", 1)[1]
     assert 'paused)" = 0 ] || gate "Flow run(s) are Paused' in preflight
 
 
@@ -307,7 +309,7 @@ def test_refresh_script_has_no_compose_down_or_volume_removal() -> None:
     for line in TEXT.splitlines():
         if line.lstrip().startswith("#") or "Never run" in line:
             continue
-        assert not re.search(r"\$DC\"?\s.*(\sdown\b|\s-v\b|--volumes)", line), line
+        assert not re.search(r"(\$DC\"?|dc_run)\s.*(\sdown\b|\s-v\b|--volumes)", line), line
         assert not re.search(r"docker\s+compose\s.*(\sdown\b|\s-v\b)", line), line
 
 
@@ -322,6 +324,8 @@ mkdir -p "$SNAP"
 DRY=0
 dc_stub() {
   echo "dc $*" >> "$STUB_LOG"
+  # the header overlay (-f <file>) comes before the subcommand
+  while [ "${1:-}" = -f ]; do shift 2; done
   case "$*" in
     *--force-recreate*frontend*) touch "$STATE/front-recreated" ;;
   esac
@@ -418,8 +422,11 @@ class Sandbox:
         self.root = root
         self.acc = root / "acc-demo"
         self.state = root / "state"
+        # the header overlay lives under $HOME; a test writes one only when it needs it
+        self.home = root / "home"
         self.acc.mkdir(parents=True)
         self.state.mkdir()
+        self.home.mkdir()
         self.log = root / "calls.log"
         self.log.write_text("", encoding="utf-8")
         self.compose = self.acc / "compose.acc-demo.yaml"
@@ -482,6 +489,7 @@ class Sandbox:
                 "SHA": SHA,
                 "ACC": self.acc.as_posix(),
                 "ACC_DEMO_DIR": self.acc.as_posix(),
+                "HOME": self.home.as_posix(),
                 "STATE": self.state.as_posix(),
                 "STUB_LOG": self.log.as_posix(),
                 "PY": sys.executable.replace("\\", "/"),
@@ -669,7 +677,7 @@ def test_recreate_order_is_configurator_then_app_services_then_frontend(sandbox:
 def test_every_app_service_recreate_failure_is_guarded() -> None:
     # Each recreate call must carry its own fail_changed, so a failed `up` prints the rollback.
     recreate = _function("recreate_app_services")
-    ups = [line for line in recreate.splitlines() if 'act "$DC" up' in line]
+    ups = [line for line in recreate.splitlines() if "act dc_run up" in line]
     assert len(ups) == 3
     assert all("|| fail_changed" in line for line in ups), ups
 
@@ -973,7 +981,7 @@ def test_step_d_compose_config_failure_after_the_repoint_goes_through_fail_chang
 ) -> None:
     # Sol other 2: a failing config -q after the repoint must print the rollback, not exit silently.
     sandbox.write_overlay(sandbox.release_dir(OLD_SHA))
-    step_d = re.search(r'^act "\$DC" config -q \|\| fail_changed .*$', TEXT, re.M)
+    step_d = re.search(r"^act dc_run config -q \|\| fail_changed .*$", TEXT, re.M)
     assert step_d, "step d validates the overlay through fail_changed"
     result = sandbox.run("repoint_overlay\n" + step_d.group(0) + "\n", FAKE_CONFIG_FAIL="1")
     assert result.returncode != 0
@@ -1155,7 +1163,7 @@ def test_realtime_site_port_invalid_published_port_fails_with_rollback(sandbox: 
 
 
 # ---- behavioural: full runs of refresh.sh with the Flow layer
-# (S1-14, deploy/README.md section 8 and 12)
+# (S1-14, deploy/README.md section 8 and 14)
 #
 # Real refresh.sh, real git (a temporary repository is the source), real python3 (the test
 # interpreter), and fake compose wrapper, docker, curl and flock on PATH.
@@ -1656,3 +1664,130 @@ def test_a_failure_after_the_change_prints_the_flow_rollback_first(
     # The backup step names the .before file earlier; compare inside the printed rollback only.
     assert flow_at < out.index("rm -s -f flow-server", flow_at) < overlay_at
     assert out.index("compose.acc-demo.yaml.before", overlay_at) > overlay_at
+
+# ---- Hub header overlay (deploy/hub-https/RUNBOOK.md, section 3a(b))
+#
+# refresh.sh and create-site.sh carry the same block (BEGIN/END markers). It sets
+# HDR_OVERLAY_ARGS to either nothing or "-f <overlay>". refresh.sh sends every compose call
+# through dc_run; create-site.sh appends the args to FRAPPE_COMPOSE. The tests run the real
+# text of both blocks.
+
+HDR_BEGIN = "# BEGIN hub-https header overlay"
+HDR_END = "# END hub-https header overlay"
+HDR_OVERLAY_REL = Path("acc-hub-https") / "compose.nginx-header.yaml"
+CREATE_SITE_TEXT = (REPO_ROOT / "deploy" / "create-site.sh").read_text(encoding="utf-8")
+
+
+def _hdr_block(text: str) -> str:
+    """The shared overlay block, markers included, exactly as one script carries it."""
+    assert text.count(HDR_BEGIN) == 1 and text.count(HDR_END) == 1
+    body = text.split(HDR_BEGIN, 1)[1].split(HDR_END, 1)[0]
+    return HDR_BEGIN + body + HDR_END + "\n"
+
+
+def _write_hdr_overlay(home: Path) -> Path:
+    path = home / HDR_OVERLAY_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("services: {}\n", encoding="utf-8")
+    return path
+
+
+def _compose_calls(sandbox: Sandbox) -> list[str]:
+    return [line for line in sandbox.calls() if line.startswith("dc ")]
+
+
+def test_header_overlay_block_is_identical_in_refresh_and_create_site() -> None:
+    assert _hdr_block(TEXT) == _hdr_block(CREATE_SITE_TEXT)
+
+
+def test_compose_calls_all_go_through_the_overlay_wrapper() -> None:
+    # A bare "$DC" call would bypass the overlay. Exempt: the wrapper itself, printf dry-run lines,
+    # and the "Never run" line of the printed rollback.
+    bare = [
+        line
+        for line in TEXT.splitlines()
+        if '"$DC"' in line
+        and "dc_run() {" not in line
+        and "printf" not in line
+        and "HDR_OVERLAY_ARGS" not in line
+        and "Never run" not in line
+    ]
+    assert bare == [], bare
+
+
+@needs_bash
+def test_header_overlay_is_in_every_compose_call_when_present(sandbox: Sandbox) -> None:
+    _write_hdr_overlay(sandbox.home)
+    sandbox.write_overlay(sandbox.release_dir(OLD_SHA))
+    result = sandbox.run("recreate_app_services\n")
+    assert result.returncode == 0, result.stderr + result.stdout
+    calls = _compose_calls(sandbox)
+    assert any("--force-recreate" in line and "frontend" in line for line in calls), calls
+    # Git Bash reports $HOME as /tmp/..., so the path is matched by its relative suffix.
+    suffix = HDR_OVERLAY_REL.as_posix()
+    assert [line for line in calls if "-f " not in line or suffix not in line] == [], calls
+
+
+@needs_bash
+def test_header_overlay_is_absent_from_compose_calls_when_missing(sandbox: Sandbox) -> None:
+    sandbox.write_overlay(sandbox.release_dir(OLD_SHA))
+    result = sandbox.run("recreate_app_services\n")
+    assert result.returncode == 0, result.stderr + result.stdout
+    calls = _compose_calls(sandbox)
+    assert calls, "the recreate made compose calls"
+    assert not any("compose.nginx-header" in line or "acc-hub-https" in line for line in calls)
+    assert "hub-https header overlay present" not in result.stdout + result.stderr
+
+
+@needs_bash
+def test_header_notice_names_the_file_and_prints_no_path(sandbox: Sandbox) -> None:
+    _write_hdr_overlay(sandbox.home)
+    result = sandbox.run("true\n")
+    assert result.returncode == 0, result.stderr
+    out = result.stdout + result.stderr
+    assert "compose.nginx-header.yaml" in out
+    assert sandbox.home.as_posix() not in out and str(sandbox.home) not in out
+
+
+def _run_create_site_overlay(home: Path) -> subprocess.CompletedProcess[str]:
+    """create-site.sh overlay block and its append line, run with a stand-in FRAPPE_COMPOSE."""
+    assert BASH is not None
+    append = 'FRAPPE_COMPOSE+=("${HDR_OVERLAY_ARGS[@]}")'
+    assert append in CREATE_SITE_TEXT
+    body = (
+        "set -euo pipefail\n"
+        'FRAPPE_COMPOSE=(docker compose -p frappe -f "/base/compose.yaml")\n'
+        + _hdr_block(CREATE_SITE_TEXT)
+        + append
+        + "\n"
+        + 'printf "%s\\n" "${FRAPPE_COMPOSE[@]}"\n'
+    )
+    env = dict(os.environ)
+    env["HOME"] = home.as_posix()
+    return subprocess.run(  # noqa: S603
+        [BASH, "-c", body], env=env, capture_output=True, text=True, timeout=60, check=False
+    )
+
+
+@needs_bash
+def test_create_site_adds_the_overlay_to_its_compose_list_when_present(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _write_hdr_overlay(home)
+    result = _run_create_site_overlay(home)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[-2] == "-f" and lines[-1].endswith(HDR_OVERLAY_REL.as_posix()), lines
+    assert "compose.nginx-header.yaml" in result.stdout
+    # The compose args carry the full path by design; the log lines before them must not.
+    assert home.as_posix() not in "\n".join(lines[:-2])
+
+
+@needs_bash
+def test_create_site_leaves_the_compose_list_alone_when_missing(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    result = _run_create_site_overlay(home)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[-1] == "/base/compose.yaml", lines
+    assert "compose.nginx-header" not in result.stdout

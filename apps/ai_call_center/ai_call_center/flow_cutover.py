@@ -36,7 +36,7 @@ from ai_call_center import flow_pilot, nod_mcp
 
 # The exact upstream route the daemon calls back. Asserted against lifecycle.callback_url() before any change.
 CALLBACK_PATH = "/api/method/frappe.flow.daemon.callback.callback"
-DEFAULT_TARGET_BASE = "http://backend:8000"  # the documented flow_server_url (deploy/README.md section 12)
+DEFAULT_TARGET_BASE = "http://backend:8000"  # the documented flow_server_url (deploy/README.md section 14)
 BACKUP_PREFIX = "flow-callback-migration-"
 LOOPBACK = {"127.0.0.1", "localhost"}
 LOCK_TIMEOUT_SECONDS = 30

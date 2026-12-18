@@ -1,0 +1,64 @@
+"""Runs the voice harness Node suite from the agent pytest run (S3-13).
+
+The suite is `npm test` in tests/voice/harness. The CI `agent` job runs `pytest` in agent/ through
+scripts/ci_agent_checks.py on a GitHub-hosted Ubuntu runner, which has node and npm. If node or
+npm is missing this test FAILS with a clear message; it never skips silently.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+HARNESS = Path(__file__).resolve().parent / "voice" / "harness"
+INSTALL_TIMEOUT_S = 300
+TEST_TIMEOUT_S = 300
+TAIL_LINES = 80
+
+
+def _tail(text: str) -> str:
+    return "\n".join(text.splitlines()[-TAIL_LINES:])
+
+
+def _run(argv: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 - fixed argv with a resolved executable, no shell
+        argv,
+        cwd=HARNESS,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def test_harness_node_suite_passes() -> None:
+    assert (HARNESS / "package.json").is_file(), f"harness package.json missing under {HARNESS}"
+    npm = shutil.which("npm")
+    node = shutil.which("node")
+    if npm is None or node is None:
+        pytest.fail(
+            "node and npm must be on PATH to run the voice harness Node suite from the agent tests "
+            f"({HARNESS}); install Node.js (22 or later) and npm, then re-run pytest"
+        )
+
+    if not (HARNESS / "node_modules").is_dir():
+        try:
+            install = _run([npm, "ci", "--ignore-scripts"], INSTALL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"npm ci in {HARNESS} timed out after {INSTALL_TIMEOUT_S}s")
+        assert install.returncode == 0, (
+            f"npm ci in {HARNESS} failed (exit {install.returncode}); output tail:\n"
+            + _tail(install.stdout + install.stderr)
+        )
+
+    try:
+        result = _run([npm, "test"], TEST_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"npm test in {HARNESS} timed out after {TEST_TIMEOUT_S}s")
+    assert result.returncode == 0, (
+        f"npm test in {HARNESS} failed (exit {result.returncode}); output tail:\n"
+        + _tail(result.stdout + result.stderr)
+    )

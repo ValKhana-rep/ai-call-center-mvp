@@ -1,6 +1,6 @@
 """Static tests for deploy/create-site.sh.
 
-Covers the compose project parameter and the Flow preflight (S1-14, section 12).
+Covers the compose project parameter and the Flow preflight (S1-14, section 14).
 
 create-site.sh has no test hook, so these read the script. The realtime ordering tests stay in
 test_deploy_realtime.py.
@@ -43,7 +43,7 @@ def test_preflight_requires_a_running_backend_in_the_named_project() -> None:
 def test_a_local_running_daemon_is_refused_with_a_pointer_to_the_cutover() -> None:
     assert (
         "a local Flow daemon is running; run deploy/flow-cutover.sh "
-        "(deploy/README.md section 12) instead"
+        "(deploy/README.md section 14) instead"
     ) in TEXT
     assert "bench flow-server status" in TEXT
     assert '[[ "${flow_status_out}" == "flow server running on "* ]]' in TEXT

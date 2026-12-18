@@ -658,30 +658,6 @@
                 },
                 "conditions": [
                   {
-                    "id": "e4b5a3fd-2886-537c-a319-519190faa1d6",
-                    "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
-                    "rightValue": "interaction.completed",
-                    "operator": {
-                      "type": "string",
-                      "operation": "equals"
-                    }
-                  }
-                ],
-                "combinator": "and"
-              },
-              "renameOutput": true,
-              "outputKey": "interaction.completed"
-            },
-            {
-              "conditions": {
-                "options": {
-                  "caseSensitive": true,
-                  "leftValue": "",
-                  "typeValidation": "strict",
-                  "version": 2
-                },
-                "conditions": [
-                  {
                     "id": "934a6d6b-734e-5c83-9091-39c06d3d21df",
                     "leftValue": "={{ $('Parse event').item.json.event.event_type }}",
                     "rightValue": "callback.requested",
@@ -1245,13 +1221,6 @@
         [
           {
             "node": "Simulated notification",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Outcome delivered",
             "type": "main",
             "index": 0
           }

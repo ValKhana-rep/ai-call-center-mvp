@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Flow daemon cutover (S1-14; deploy/README.md section 12): moves a compose stack from a local Flow daemon to the
+# Flow daemon cutover (S1-14; deploy/README.md section 14): moves a compose stack from a local Flow daemon to the
 # flow-server service. Dry run by default; --apply makes the changes. Helpers: deploy/lib/flow_cutover.sh.
 #
 # Usage: deploy/flow-cutover.sh --dc <compose wrapper> --project <name> --site <site> [--apply] [--state-dir <dir>]
@@ -19,7 +19,7 @@ warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'REFUSED: %s\n' "$*" >&2; exit 1; }
 # Every change goes through act(): printed in a dry run, executed with --apply.
 act()  { if [ "$DRY" = 1 ]; then printf '  [dry-run] %s\n' "$*"; else "$@"; fi; }
-# A failure after the first change: print the Flow rollback (deploy/README.md section 12), then stop.
+# A failure after the first change: print the Flow rollback (deploy/README.md section 14), then stop.
 fail_changed() { flow_rollback_text; die "$@"; }
 
 DC=""; PROJECT=""; SITE=""; DRY=1; STATE_DIR=""
@@ -36,6 +36,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "$DC" ] && [ -x "$DC" ] || die "--dc must name an executable compose wrapper"
+# The standalone script carries no Hub header overlay (refresh.sh does); the shared helpers call compose through dc_run.
+HDR_OVERLAY_ARGS=()
+dc_run() { "$DC" "${HDR_OVERLAY_ARGS[@]}" "$@"; }
 [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "--project must match ^[a-z0-9][a-z0-9_-]*$"
 [[ "$SITE" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "--site must be a site name (letters, digits, dots and dashes)"
 
@@ -62,7 +65,7 @@ PROJECT_NOW=$(flow_project_name 2>/dev/null) || PROJECT_NOW=""
 flow_layer_present || die "the wrapper does not render the flow-server service (add compose/compose.flow-server.yaml to it first)"
 FLOW_LAYER=1
 flow_running backend || die "the backend container is not running"
-"$DC" exec -T backend test -d "/home/frappe/frappe-bench/sites/$SITE" || die "sites/$SITE does not exist in the backend"
+dc_run exec -T backend test -d "/home/frappe/frappe-bench/sites/$SITE" || die "sites/$SITE does not exist in the backend"
 flow_configurator_ok || die "the configurator has not exited 0"
 flow_running redis-queue || die "redis-queue is not running"
 flow_read_conf || die "cannot read the Flow settings from the site config"

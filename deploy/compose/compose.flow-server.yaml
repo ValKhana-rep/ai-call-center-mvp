@@ -1,4 +1,4 @@
-# Flow daemon as its own Compose service (deploy/README.md section 12).
+# Flow daemon as its own Compose service (deploy/README.md section 14).
 #
 # Layer it after compose.pins.yaml, in every Compose call that runs the stack:
 #   docker compose -p <project> --env-file .env -f compose.yaml ... -f compose/compose.pins.yaml \

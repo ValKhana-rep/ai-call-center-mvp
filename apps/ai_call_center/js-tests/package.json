@@ -2,12 +2,12 @@
   "name": "acc-call-core-tests",
   "version": "0.1.0",
   "private": true,
-  "description": "Node unit tests for the ACC shared call core (S2-1). Fake Room, no network. Synthetic data only.",
+  "description": "Node unit tests for the ACC shared call core (S2-1) and the Desk call panel (S2-2). Fake Room, no network. Synthetic data only.",
   "type": "module",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test test/acc-call-core.test.mjs"
+    "test": "node --test test/acc-call-core.test.mjs test/desk-call-panel.test.mjs"
   }
 }

@@ -49,6 +49,23 @@ FRAPPE_COMPOSE=(
   -f "${REPO_ROOT}/deploy/compose/compose.flow-server.yaml"
   -f "${REPO_ROOT}/deploy/compose/compose.noproxy-local.yaml"
 )
+# BEGIN hub-https header overlay (identical block in deploy/refresh.sh and deploy/create-site.sh; the tests compare them)
+# The nginx header overlay (deploy/hub-https/RUNBOOK.md, section 3a(b)). When the file exists, every compose call
+# includes it, so a frontend recreate keeps the header mount. The marker file is written by the HTTPS apply step and
+# says the deployment requires the overlay: with the marker present and the file missing, the script refuses at
+# startup, before any change. Only file names are printed.
+HDR_OVERLAY="$HOME/acc-hub-https/compose.nginx-header.yaml"
+HDR_REQUIRED="$HOME/acc-hub-https/header-overlay.required"
+HDR_OVERLAY_ARGS=()
+if [ -f "$HDR_OVERLAY" ]; then
+  HDR_OVERLAY_ARGS=(-f "$HDR_OVERLAY")
+  printf 'hub-https header overlay present (compose.nginx-header.yaml): included in every compose call\n'
+elif [ -e "$HDR_REQUIRED" ]; then
+  printf 'REFUSED: the Hub HTTPS deployment requires the header overlay (compose.nginx-header.yaml), which is missing. Nothing was changed.\n' >&2
+  exit 1
+fi
+# END hub-https header overlay
+FRAPPE_COMPOSE+=("${HDR_OVERLAY_ARGS[@]}")
 backend() { "${FRAPPE_COMPOSE[@]}" exec -T backend "$@"; }
 
 echo "=== Preflight: compose project ${COMPOSE_PROJECT} (COMPOSE_PROJECT) ==="
@@ -100,10 +117,10 @@ case "${state}" in
 Error: sites/${SITE_NAME} exists but the site is not bootstrapped (missing site_config.json or
 \`bench --site ${SITE_NAME} list-apps\` cannot connect). This script never deletes a site.
 Safe recovery (deploy/README.md §4):
-  1. Inspect: ${FRAPPE_COMPOSE[*]} exec backend ls -la sites/${SITE_NAME}
+  1. Inspect: $(printf "%q " "${FRAPPE_COMPOSE[@]}") exec backend ls -la sites/${SITE_NAME}
      and the db_name in sites/${SITE_NAME}/site_config.json (if present).
   2. If it is a failed first creation with no data to keep, drop it explicitly:
-     ${FRAPPE_COMPOSE[*]} exec backend bench drop-site ${SITE_NAME} --no-backup --force
+     $(printf "%q " "${FRAPPE_COMPOSE[@]}") exec backend bench drop-site ${SITE_NAME} --no-backup --force
      (prompts for the MariaDB root password), or move sites/${SITE_NAME} aside and drop its
      database manually.
   3. Re-run this script.
@@ -187,7 +204,7 @@ if [ -n "${common_plan}" ]; then rt_common_state=updated; else rt_common_state=u
 if [ -n "${site_plan}" ]; then rt_site_state=updated; else rt_site_state=unchanged; fi
 echo "Realtime settings: common ${rt_common_state}, site socketio_port ${rt_site_state}"
 
-# Flow daemon settings (deploy/README.md section 12). The daemon runs in the flow-server service only, so every
+# Flow daemon settings (deploy/README.md section 14). The daemon runs in the flow-server service only, so every
 # other container must treat it as supervised (no local start). Its callback goes to the backend service.
 # Preflight first: a local daemon that answers is never handed over here (flow-cutover.sh does that, with a drain
 # and a callback migration). The backend must mount the flow-runtime volume (it comes from the flow-server layer).
@@ -203,7 +220,7 @@ print("url=" + str(conf.get("flow_server_url") or "unset"))
 flow_manager="$(sed -n 's/^manager=//p' <<<"${flow_conf}")"
 flow_url="$(sed -n 's/^url=//p' <<<"${flow_conf}")"
 if [[ "${flow_status_out}" == "flow server running on "* ]] && [ "${flow_manager}" != supervisor ]; then
-  echo "Error: a local Flow daemon is running; run deploy/flow-cutover.sh (deploy/README.md section 12) instead" >&2
+  echo "Error: a local Flow daemon is running; run deploy/flow-cutover.sh (deploy/README.md section 14) instead" >&2
   exit 1
 fi
 backend_cid="$("${FRAPPE_COMPOSE[@]}" ps -q backend)"

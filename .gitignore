@@ -10,3 +10,4 @@ htmlcov/
 .env.*
 !.env.example
 *.resolved.yaml
+agent/tests/voice/wavs/ah_anchor_*.wav

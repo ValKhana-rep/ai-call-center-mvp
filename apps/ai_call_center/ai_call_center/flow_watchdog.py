@@ -1,7 +1,7 @@
 """Health alarm for the Frappe Flow daemon (S1-14). It never starts anything.
 
 The daemon runs in the ``flow-server`` Compose service (``FLOW_SERVER_MANAGER=supervisor``, see
-deploy/compose/compose.flow-server.yaml and deploy/README.md section 12). Only that container may start it.
+deploy/compose/compose.flow-server.yaml and deploy/README.md section 14). Only that container may start it.
 A scheduler container cannot do it: a daemon started there would live in the wrong container, and its socket
 would be invisible to the backend. So this scheduler job only looks at the socket and records a problem.
 

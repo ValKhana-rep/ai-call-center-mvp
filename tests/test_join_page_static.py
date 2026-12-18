@@ -69,7 +69,7 @@ def test_escalate_is_the_function_the_ai_method_decorator_registers() -> None:
         )
 
     assert decorated(functions["escalate"])
-    assert not decorated(functions["_notify_warm_transfer"])
+    assert not decorated(functions["_own_warm_transfer"])
 
 
 def test_a_failed_join_gives_the_grant_and_controls_back_even_if_disconnect_throws() -> None:

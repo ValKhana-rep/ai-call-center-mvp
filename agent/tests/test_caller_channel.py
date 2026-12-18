@@ -586,11 +586,13 @@ async def test_pinning_does_not_depend_on_the_order_of_the_room_listeners() -> N
     assert pinned() == CALLER
 
 
-def sdk_room_io(room: rtc.Room) -> RoomIO:
+def sdk_room_io(room: rtc.Room, options: RoomOptions | None = None) -> RoomIO:
     """The pinned SDK's real RoomIO link logic on a real Room (no connection): its own
     participant_connected / participant_disconnected callbacks, registered as ``start()`` does."""
     room._local_participant = local_participant()
-    room_io = RoomIO(room=room, agent_session=AgentSession(), options=RoomOptions(text_input=False))
+    room_io = RoomIO(
+        room=room, agent_session=AgentSession(), options=options or RoomOptions(text_input=False)
+    )
     room.on("participant_connected", room_io._on_participant_connected)
     room.on("participant_disconnected", room_io._on_participant_disconnected)
     return room_io

@@ -1,6 +1,6 @@
 """Tests for deploy/flow-cutover.sh and its library deploy/lib/flow_cutover.sh.
 
-S1-14, deploy/README.md section 12.
+S1-14, deploy/README.md section 14.
 
 Behavioural tests run the real script against a fake compose wrapper (a bash file that logs
 every call and answers from a state directory), a fake `docker`, and small shims for `python3`
@@ -456,7 +456,7 @@ def test_a_local_daemon_that_does_not_stop_blocks_the_settings(stack: Stack) -> 
 # ---- static: the scripts ----
 
 DESTRUCTIVE_COMPOSE = re.compile(
-    r"(\$DC\"?|docker compose|compose)\b.*(\s(down|rm)\b.*\s-v\b|\bdown\b|--volumes\b)"
+    r"(\$DC\"?|dc_run|docker compose|compose)\b.*(\s(down|rm)\b.*\s-v\b|\bdown\b|--volumes\b)"
 )
 HOST_TEXT = re.compile(
     r"\b\d{1,3}(?:\.\d{1,3}){3}\b|t3code|/home/(?!frappe/)|C:[/\\]|E:[/\\]|\\Users\\"

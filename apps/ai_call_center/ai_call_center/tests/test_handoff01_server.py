@@ -42,6 +42,7 @@ TRUSTED_ROLE = "AI Trusted Runtime"
 TICKET = "HD Ticket"
 GRANT = "AI Handoff Grant"
 PATH = "/api/method/ai_call_center.api.handoff."
+RUNTIME_PATH = "/api/method/ai_call_center.api."
 LOG_CALL = "/api/method/ai_call_center.api.calls.log_call"
 END = "/api/method/ai_call_center.api.session.end_session"
 HEADER = sessions.SESSION_HEADER
@@ -96,7 +97,31 @@ class HandoffTestCase(BoundaryTestCase):
 		data = response.message["data"]
 		self.assertIn(data["handoff_status"], ("requested", "queued"))
 		self.tickets.tickets.add(str(data["ticket_id"]))
+		if request_type == "warm_transfer":
+			# S1-9: a warm transfer is joinable only once the worker activates it (desk-methods.md §4); the
+			# fixture plays the worker's T10 step for escalation 1 so the grant tests start from a live call.
+			self.activate(session, str(data["ticket_id"]), int(data["n"]))
 		return str(data["ticket_id"])
+
+	def activate(self, session: dict[str, str], ticket: str, n: int) -> None:
+		"""The trusted runtime's T10 activation of escalation ``n`` (calls.set_call_live, keyed)."""
+		response = self.runtime_call(
+			"calls.set_call_live",
+			{"ticket_id": ticket, "live": True, "n": n, "epoch": 1},
+			session=session,
+			keyed=True,
+		)
+		self.assertEqual(response.status, 200, response.body)
+
+	def escalation_of(self, ticket: str) -> dict[str, Any]:
+		"""Test helper: the ``call_key`` and ``n`` the ticket's handoff names (the client sends these; the server never
+		derives them)."""
+		frappe.db.rollback()
+		key = frappe.db.get_value(TICKET, ticket, "acc_handoff_key") or ""
+		call_key, _, number = str(key).rpartition(":")
+		# A ticket with no recorded escalation (e.g. a callback) still sends a well-formed escalation, so the
+		# server reaches its own refusal instead of rejecting the request body.
+		return {"call_key": call_key or "no-escalation", "n": int(number or 1)}
 
 	def ticket_status(self, ticket: str) -> str | None:
 		frappe.db.rollback()
@@ -108,6 +133,8 @@ class HandoffTestCase(BoundaryTestCase):
 
 	def staff(self, principal: Principal, body: dict[str, Any], *, label: str = "staff") -> Any:
 		headers = {**principal.auth, **self.residue.correlation(label)}
+		if "ticket_id" in body and "call_key" not in body:
+			body = {**body, **self.escalation_of(str(body["ticket_id"]))}
 		return http("POST", f"{PATH}request_grant", headers=headers, json_body=body)
 
 	def request_grant(self, ticket: str, principal: Principal | None = None) -> dict[str, Any]:
@@ -130,11 +157,12 @@ class HandoffTestCase(BoundaryTestCase):
 		label: str = "rt",
 	) -> Any:
 		headers = {**(principal or self.runtime).auth, **session, **self.residue.correlation(label)}
+		path = RUNTIME_PATH if "." in method else PATH  # a dotted name is a method of another api module
 		if keyed:
 			headers["Idempotency-Key"] = key or unique("key")
 		if http_method == "GET":
-			return http("GET", f"{PATH}{method}", headers=headers, query=body)
-		return http("POST", f"{PATH}{method}", headers=headers, json_body=body or {})
+			return http("GET", f"{path}{method}", headers=headers, query=body)
+		return http("POST", f"{path}{method}", headers=headers, json_body=body or {})
 
 	def validate(self, token: str, session: dict[str, str], **kwargs: Any) -> Any:
 		return self.runtime_call("validate", {"handoff_token": token}, session=session, **kwargs)
@@ -317,12 +345,18 @@ class TestHappyPath(HandoffTestCase):
 		headers = {**self.agent.auth, **self.residue.correlation("race-1")}
 		with patch.object(handoff_api, "rfc3339", park_first_issuer):
 			first_thread, first_box = start_http(
-				"POST", f"{PATH}request_grant", headers=headers, json_body={"ticket_id": ticket}
+				"POST",
+				f"{PATH}request_grant",
+				headers=headers,
+				json_body={"ticket_id": ticket, **self.escalation_of(ticket)},
 			)
 			self.assertTrue(reached.wait(60), "the first issuer never reached its parking point")
 			second_headers = {**self.agent.auth, **self.residue.correlation("race-2")}
 			second_thread, second_box = start_http(
-				"POST", f"{PATH}request_grant", headers=second_headers, json_body={"ticket_id": ticket}
+				"POST",
+				f"{PATH}request_grant",
+				headers=second_headers,
+				json_body={"ticket_id": ticket, **self.escalation_of(ticket)},
 			)
 			wait_for_lock_waiter("%tabAI Session%FOR UPDATE%")  # the second one waits for the first
 			release.set()
@@ -587,21 +621,26 @@ class TestFailurePaths(HandoffTestCase):
 
 	def test_a_grant_binds_one_ticket_and_completion_ends_the_sessions_other_grants(self) -> None:
 		session = self.new_session()
-		first, second = self.escalate(session), self.escalate(session, "warm_transfer")
+		# S1-9: the call's escalation count is per call, so a second warm transfer is escalation 2 and supersedes the
+		# grant of escalation 1; completing escalation 2 ends the session's other grants.
+		first = self.escalate(session)
+		grant_1 = self.request_grant(first)
+		second = self.escalate(session, "warm_transfer")
 		self.assertEqual(self.ticket_status(second), "requested")
-		grant_1, grant_2 = self.request_grant(first), self.request_grant(second)
-		self.committed(self.complete(grant_1["handoff_token"], self.agent.user, session))
-		self.assertEqual(self.ticket_status(first), "transferred")
-		self.assertEqual(self.ticket_status(second), "requested")  # untouched: the grant named the first
-		row = self.grant_row(grant_2["grant_id"])
+		self.refused(self.validate(grant_1["handoff_token"], session), 403, "policy_refused", handoff.GRANT_SUPERSEDED)
+		grant_2 = self.request_grant(second)
+		self.committed(self.complete(grant_2["handoff_token"], self.agent.user, session))
+		self.assertEqual(self.ticket_status(second), "transferred")
+		self.assertEqual(self.ticket_status(first), "requested")  # untouched: the grant named the second
+		row = self.grant_row(grant_1["grant_id"])
 		self.assertEqual((row.status, row.revoke_reason), ("revoked", "handoff_completed"))
 		self.refused(
-			self.complete(grant_2["handoff_token"], self.agent.user, session),
+			self.complete(grant_1["handoff_token"], self.agent.user, session),
 			403,
 			"policy_refused",
 			"grant_revoked",
 		)
-		self.assertEqual(self.ticket_status(second), "requested")
+		self.assertEqual(self.ticket_status(first), "requested")
 
 
 class TestRequestGrantRefusals(HandoffTestCase):

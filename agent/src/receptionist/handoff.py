@@ -32,6 +32,7 @@ import asyncio
 import contextlib
 import hashlib
 import itertools
+import json
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
@@ -39,11 +40,21 @@ from datetime import datetime, timedelta
 from typing import Any, Final, Protocol
 
 from livekit import api, rtc
+from livekit.protocol.agent_dispatch import JRP_NEVER, RoomAgentDispatch
+from livekit.protocol.room import RoomConfiguration
 
 from receptionist.booking import Clock, _timestamp, utc_now
 from receptionist.config import HandoffSettings
 from receptionist.contract import UNCERTAIN_STATUSES
 from receptionist.frappe_client import FrappeClient
+from receptionist.guest_contract import (
+    AGENT_NAME,
+    DEPARTURE_TIMEOUT_S,
+    DISPATCH_META_VERSION,
+    EMPTY_TIMEOUT_S,
+    MAX_PARTICIPANTS,
+    ROLE_ATTR,
+)
 from receptionist.secrets import Secret
 from receptionist.session_runtime import SessionRuntime
 
@@ -165,6 +176,20 @@ def audio_is_live(participant: ParticipantView, staff_user: str) -> bool:
     )
 
 
+def is_silent(participant: ParticipantView) -> bool:
+    """The inverse of the live-audio test for a floor handover: no microphone track of the
+    participant is subscribed, unmuted and available. Used to verify that a holder who lost the
+    floor can no longer be heard before the floor is granted to someone else."""
+    return not any(
+        pub.kind == rtc.TrackKind.KIND_AUDIO
+        and pub.source == rtc.TrackSource.SOURCE_MICROPHONE
+        and pub.subscribed
+        and pub.track is not None
+        and not pub.muted
+        for pub in participant.track_publications.values()
+    )
+
+
 @dataclass(frozen=True)
 class Admission:
     """A validated grant: who may be admitted and the secret needed to complete it. The token
@@ -195,8 +220,8 @@ class LiveKitTokenMinter:
     """Signs a LiveKit access token with the worker's own key and secret
     (``livekit.api.AccessToken``, livekit-api 1.2.3 ``access_token.py``).
 
-    The token joins ONE room as ONE identity and may only publish a microphone track; it is not
-    hidden, not an admin, and cannot publish data (so it cannot call the caller channel's RPCs)."""
+    Staff tokens (this method) join ONE room as ONE identity and cannot publish: the worker grants
+    the microphone server-side after the floor check. Not hidden, not an admin, no data publish."""
 
     def __init__(self, api_key: Secret, api_secret: Secret) -> None:
         self._key = api_key
@@ -206,10 +231,11 @@ class LiveKitTokenMinter:
         grants = api.VideoGrants(
             room_join=True,
             room=room,
-            can_publish=True,
+            can_publish=False,  # the worker grants the microphone later (tokens.md section 3)
             can_subscribe=True,
             can_publish_data=False,
-            can_publish_sources=["microphone"],
+            can_publish_sources=[],
+            can_update_own_metadata=False,  # explicit (S1-3, W0 spike section 3)
         )
         token = (
             api.AccessToken(self._key.reveal(), self._secret.reveal())
@@ -218,6 +244,62 @@ class LiveKitTokenMinter:
             .with_kind("standard")
             .with_ttl(ttl)
             .with_grants(grants)
+        )
+        return Secret(token.to_jwt())
+
+    def mint_guest(
+        self,
+        *,
+        identity: str,
+        room: str,
+        reservation_ref: str,
+        context_ref: str | None,
+        ttl: timedelta,
+        agent_name: str = AGENT_NAME,
+        empty_timeout_s: int = EMPTY_TIMEOUT_S,
+        departure_timeout_s: int = DEPARTURE_TIMEOUT_S,
+        max_participants: int = MAX_PARTICIPANTS,
+    ) -> Secret:
+        """The guest's token (S1-3). It joins ONE room, publishes only the microphone, may send
+        data, cannot update its own metadata, is not hidden and holds no admin, recorder or create
+        grant. The token carries the room configuration (tokens.md section 4): the room name, one
+        agent dispatch with JRP_NEVER so a dispatch is never repeated, a participant cap and the
+        empty and departure timeouts. The dispatch metadata holds references only, the reservation
+        and the context reference (or null), never chat text."""
+        grants = api.VideoGrants(
+            room_join=True,
+            room=room,
+            can_publish=True,
+            can_subscribe=True,
+            can_publish_data=True,
+            can_publish_sources=["microphone"],
+            can_update_own_metadata=False,
+            hidden=False,
+        )
+        dispatch = RoomAgentDispatch(
+            agent_name=agent_name,
+            metadata=json.dumps(
+                {"v": DISPATCH_META_VERSION, "reservation": reservation_ref, "ctx": context_ref},
+                separators=(",", ":"),
+            ),
+            restart_policy=JRP_NEVER,
+        )
+        room_config = RoomConfiguration(
+            name=room,
+            empty_timeout=empty_timeout_s,
+            departure_timeout=departure_timeout_s,
+            max_participants=max_participants,
+            agents=[dispatch],
+        )
+        token = (
+            api.AccessToken(self._key.reveal(), self._secret.reveal())
+            .with_identity(identity)
+            .with_name("Guest")
+            .with_kind("standard")
+            .with_ttl(ttl)
+            .with_attributes(dict(ROLE_ATTR))
+            .with_grants(grants)
+            .with_room_config(room_config)
         )
         return Secret(token.to_jwt())
 
@@ -318,6 +400,7 @@ class HandoffRuntime:
         on_hold: HoldChanged | None = None,
         caller_present: Callable[[], bool] = lambda: True,
         warm_transfer_tickets: Callable[[], Collection[str]] = lambda: (),
+        admitting: Callable[[], bool] = lambda: True,
         expiry_poll_seconds: float = EXPIRY_POLL_SECONDS,
         hold_seconds: float = HOLD_SECONDS,
         retry_seconds: float = COMPLETE_RETRY_SECONDS,
@@ -326,6 +409,7 @@ class HandoffRuntime:
     ) -> None:
         self._trusted = trusted
         self._runtime = runtime
+        self._admitting = admitting
         self._room_name = room_name
         self._minter = minter
         self._on_transferred = on_transferred
@@ -387,6 +471,7 @@ class HandoffRuntime:
             not self._closed
             and not self.transferred
             and not self._completing
+            and self._admitting()
             and self._runtime.state == "active"
             and self._presentations < self._max
             and bool(tickets)
@@ -965,6 +1050,27 @@ def guard_notify(hold: ConversationHold, notify: Notify) -> Notify:
     return guarded
 
 
+async def step_away(session: SessionView, *, fixed_line: bool = True) -> None:
+    """The silence-and-close half of a handover: the AI stops listening, says the fixed line
+    when the voice model can speak one, and its session is closed. It neither closes the call's
+    runtime nor leaves the room, because the call is still running and the supervisor owns the
+    room. Each step is best effort."""
+    try:
+        session.input.set_audio_enabled(False)
+        await asyncio.wait_for(session.interrupt(force=True), FINISH_SAY_TIMEOUT)
+        if fixed_line:
+            speech = session.say(HANDOVER_LINE, allow_interruptions=False, add_to_chat_ctx=False)
+            await asyncio.wait_for(speech.wait_for_playout(), FINISH_SAY_TIMEOUT)
+        else:
+            logger.info("handover line omitted: the voice model cannot speak fixed text")
+    except Exception as exc:
+        logger.warning("handover line not delivered (%s)", type(exc).__name__)
+    try:
+        await session.aclose()
+    except Exception as exc:
+        logger.warning("ai session close failed (%s)", type(exc).__name__)
+
+
 async def finish_handover(
     session: SessionView,
     runtime: SessionRuntime,
@@ -984,20 +1090,7 @@ async def finish_handover(
     a TTS and the Google plugin cannot speak scripted text, and a model-spoken line would be the
     model's own words, which this handover must never rely on. The line is then **omitted**: the
     AI goes silent and the human's live audio is what tells the caller."""
-    try:
-        session.input.set_audio_enabled(False)
-        await asyncio.wait_for(session.interrupt(force=True), FINISH_SAY_TIMEOUT)
-        if fixed_line:
-            speech = session.say(HANDOVER_LINE, allow_interruptions=False, add_to_chat_ctx=False)
-            await asyncio.wait_for(speech.wait_for_playout(), FINISH_SAY_TIMEOUT)
-        else:
-            logger.info("handover line omitted: the voice model cannot speak fixed text")
-    except Exception as exc:
-        logger.warning("handover line not delivered (%s)", type(exc).__name__)
-    try:
-        await session.aclose()
-    except Exception as exc:
-        logger.warning("ai session close failed (%s)", type(exc).__name__)
+    await step_away(session, fixed_line=fixed_line)
     try:
         await runtime.close()
     finally:
