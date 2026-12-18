@@ -395,7 +395,7 @@ def verify(be: Any, wanted_ids: list[str], dry_run: bool) -> dict[str, Any]:
 
 class FrappeBackend:
     def __init__(self, site: str) -> None:
-        import frappe
+        import frappe  # type: ignore[import-not-found]
 
         self.frappe = frappe
         self.site = site
@@ -409,7 +409,7 @@ class FrappeBackend:
         else:
             raise LoaderError("no site: pass site= or run under bench --site")
         frappe.set_user(ADMIN)
-        from ai_call_center import kb_approval
+        from ai_call_center import kb_approval  # type: ignore[import-not-found]
 
         self.ka = kb_approval
 
@@ -500,9 +500,9 @@ class FrappeBackend:
         # Text Editor content is sanitized on save; compare the sanitized form
         if field in ("title", "content"):
             try:
-                from frappe.utils.html_utils import sanitize_html
+                from frappe.utils.html_utils import sanitize_html  # type: ignore[import-not-found]
 
-                return (stored or "") == sanitize_html(wanted)
+                return bool((stored or "") == sanitize_html(wanted))
             except Exception:
                 return False
         return False
@@ -534,7 +534,7 @@ class FrappeBackend:
 
     def search_probe(self) -> dict[str, Any]:
         try:
-            from ai_call_center.api.kb import search_articles
+            from ai_call_center.api.kb import search_articles  # type: ignore[import-not-found]
 
             return {
                 q: len(search_articles(q, 100, 0))
@@ -749,7 +749,7 @@ class MemoryBackend:
         return self.categories.get(label)
 
     def same_value(self, field: str, stored: Any, wanted: Any) -> bool:
-        return (stored or "") == wanted
+        return bool((stored or "") == wanted)
 
     def approval_current(self, row: dict[str, Any]) -> bool:
         return bool(

@@ -77,7 +77,7 @@ def content_hash(title: str | None, content: str | None) -> str:
 
 def load_dataset(path: Path = DATASET) -> dict[str, Any]:
     """Read the dataset and enforce the structural rules. Raises :class:`DatasetError`."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data: dict[str, Any] = json.loads(Path(path).read_text(encoding="utf-8"))
     if data.get("currency") != CURRENCY:
         raise DatasetError(f"dataset currency must be {CURRENCY}, found {data.get('currency')!r}")
     articles = data["articles"]
@@ -139,7 +139,7 @@ def price_amounts(text: str) -> list[int]:
 
 
 def load_snapshot(path: Path = PRICE_SNAPSHOT) -> dict[str, Any]:
-    snapshot = json.loads(Path(path).read_text(encoding="utf-8"))
+    snapshot: dict[str, Any] = json.loads(Path(path).read_text(encoding="utf-8"))
     if snapshot.get("currency") != CURRENCY:
         raise DatasetError("price snapshot currency must be USD")
     return snapshot

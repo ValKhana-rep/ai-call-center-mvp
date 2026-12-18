@@ -536,8 +536,12 @@ class _FakeFrappe:
         rows = [r for r in self.tables.get(doctype, []) if _matches(r, filters or {})]
         for part in reversed((order_by or "").split(",")):  # stable sorts, least key first
             field, _, direction = part.strip().partition(" ")
-            # the field is bound as a default argument, so the lambda does not capture the loop name
-            rows.sort(key=lambda r, f=field: r.get(f) or "", reverse=direction == "desc")
+
+            # the field is bound as a default argument, so the key does not capture the loop name
+            def sort_key(r: dict[str, Any], f: str = field) -> Any:
+                return r.get(f) or ""
+
+            rows.sort(key=sort_key, reverse=direction == "desc")
         return [_Row({f: r.get(f) for f in fields or []}) for r in rows]
 
     def get_value(self, doctype: str, name: str, fields: list[str], as_dict: bool = False) -> _Row:
