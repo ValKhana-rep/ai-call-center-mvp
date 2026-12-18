@@ -158,9 +158,7 @@ def test_scheduler_hook_paths_resolve_to_module_level_functions() -> None:
 
 
 def test_hook_entries_reads_both_shapes_and_fails_closed() -> None:
-    parsed = hook_entries(
-        _dict_of('x = {"daily": ["a.b.c"], "cron": {"*/5 * * * *": ["a.d.e"]}}')
-    )
+    parsed = hook_entries(_dict_of('x = {"daily": ["a.b.c"], "cron": {"*/5 * * * *": ["a.d.e"]}}'))
     assert parsed == [("daily", "a.b.c"), ("*/5 * * * *", "a.d.e")]
     with pytest.raises(AssertionError):
         hook_entries(_dict_of('x = {"daily": "a.b.c"}'))

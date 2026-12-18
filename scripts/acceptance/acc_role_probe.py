@@ -647,7 +647,7 @@ def _active_counts(
 ) -> dict[str, int] | None:
     """Active members (enabled user AND HD Agent ``is_active``) per routed team that exists."""
     present = [team for team in dict.fromkeys(teams) if team in membership]
-    counts = {team: 0 for team in present}
+    counts = dict.fromkeys(present, 0)
     members = sorted({member for team in present for member in membership[team]})
     if not members:
         return counts
@@ -759,10 +759,7 @@ def evaluate_principal(outcome: RoleProbeOutcome, principal: str, table: Mapping
     observed_map = outcome.observations.setdefault(principal, {})
     for skey, surface in surfaces.items():
         is_app = surface["kind"] == "app"
-        if is_app:
-            observed = classify_app(skey, surface, facts)
-        else:
-            observed = classify_report(facts, skey)
+        observed = classify_app(skey, surface, facts) if is_app else classify_report(facts, skey)
         expected = resolve_expectation(str(spec["expect"][skey]), outcome.council)
         observed_map[skey] = {
             "observed": observed,
