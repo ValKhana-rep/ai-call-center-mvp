@@ -894,3 +894,10 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Review fixes: the `bench` fallback runs the demo-site assertion and must list the same newest AI Sessions (name and creation, read-only, nothing written) as the HTTP read-back before its values count (round 2); unreadable holiday rows are INDETERMINATE; evidence never carries exception messages, unexpected Event names or unmasked Appointment names.
 - `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
 - Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.
+
+## Unreleased: test(acceptance): Hub role probe for preflight P-17 (S3-5)
+
+- `scripts/acceptance/acc_role_probe.py`: read-only password-session probe per role account on Preview; ALLOW/REFUSE/INDETERMINATE per `/app`, `/helpdesk`, `/crm`, `/insights`, `/flow`, `/help` and the AI Operations KPIs, AI Staffing Suggestion and AI Team Queue reports, compared with `scripts/acceptance/role_probe_expected.json` (derived from the S3-4 matrix; council keys as parameters). P-17 identity checks through the System Manager session: D-05 exact roles, one team, no API key; guests portal-only; System Manager holders vs the owner list (counts only); routed teams have an active member. `p17_summary()` is the S2-9 preflight hook. Names and counts only.
+- `acc_client.py`: `cookie_session_opener()` / `cookie_session_transport()` (in-memory cookie jar, no proxy, no redirects).
+- `acc_frappe_boundary.py`: usage docstring uses a `<probe-host>` placeholder.
+- Tests: `tests/test_acceptance_role_probe.py` (offline fake site). No Frappe test methods added; `ci/frappe_shards.json` and `ci/frappe_min_tests.txt` unchanged. Not run against any site.
