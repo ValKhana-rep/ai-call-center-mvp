@@ -1,16 +1,21 @@
-"""S1-8 (W9, owner ruling T2) proofs on the pinned site: ``transcripts.record_transcript`` and the protected
-``AI Call Transcript`` DocType (PACKET section 2).
+"""S1-8 (W9, owner ruling T2) proofs on the pinned site: ``transcripts.store_transcript`` (contract
+``calls.store_transcript``) and the protected ``AI Call Transcript`` DocType (contract ``transcripts.md``).
 
 Committing tests over Frappe's WSGI application (``tests/support.py``) plus in-process checks of the read
 predicate, the query condition, the refused share, print, automation and Insights paths, and the 30-day
 retention. Everything a test commits is removed in cleanup. Expected values are literals (never the production
 constants). Contacts and users are synthetic (``@example.test``); nothing is sent.
+
+Active HD Agent status is Helpdesk's check (``helpdesk.utils.is_agent``); the tests that need an active or a
+deactivated agent patch that one function, so they do not depend on Helpdesk's HD Agent schema.
 """
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from typing import Any
+from unittest.mock import patch
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
@@ -18,17 +23,17 @@ from frappe.utils import add_to_date, now_datetime
 
 from ai_call_center import boundary, insights_security
 from ai_call_center.api import transcripts
-from ai_call_center.boundary import AI_RECEPTIONIST, trusted_write
+from ai_call_center.boundary import AI_RECEPTIONIST
 from ai_call_center.tests.support import Response, http, unique
 from ai_call_center.tests.test_call01_log_call import CallTestCase
-from ai_call_center.tests.test_sec02b_session import TRUSTED_ROLE, header
+from ai_call_center.tests.test_sec02b_session import TRUSTED_ROLE
 
-METHOD = "ai_call_center.api.transcripts.record_transcript"  # docs/12 §2 row (S1-8)
+METHOD = "ai_call_center.api.transcripts.store_transcript"  # contract calls.store_transcript (S1-8)
 METHOD_PATH = f"/api/method/{METHOD}"
 DOCTYPE = "AI Call Transcript"
 POINTER = "Call transcript stored with restricted access: AI Call Transcript "
 TP_CALL_LOG = "TP Call Log"
-STAFF_MARKER = "[staff speech not transcribed]"
+STAFF_MARKER = "[staff segment not transcribed]"
 CANARY_OTHER = "canaryotherbodyt2c"  # the body of a second transcript, read by a format that loads it (T2c)
 FORMAT = "AI Call Transcript T2c Canary"
 CARD = "4111 1111 1111 1111"
@@ -36,6 +41,11 @@ NOT_LUHN = "4111 1111 1111 1112"
 PHONE = "+1 876 555 0142"
 EMAIL = "guest@mail-leak.test"
 BOOKING = "APT-20391"
+IS_AGENT = "helpdesk.utils.is_agent"
+
+
+def new_call_key() -> str:
+	return f"acc-call-{unique('call')}"
 
 
 class TranscriptTestCase(CallTestCase):
@@ -48,14 +58,22 @@ class TranscriptTestCase(CallTestCase):
 		frappe.db.rollback()
 		frappe.set_user("Administrator")
 		frappe.db.sql("DELETE FROM `tabComment` WHERE comment_type = 'Info' AND content LIKE %s", (f"{POINTER}%",))
+		frappe.db.sql("DELETE FROM `tabDocShare` WHERE share_doctype = %s", (DOCTYPE,))
 		frappe.db.delete(DOCTYPE, {"creation": [">=", self.since]})
 		frappe.db.commit()
 
 	def segments(self, *lines: tuple[str, str]) -> list[dict[str, Any]]:
-		return [
-			{"speaker": speaker, "offset_s": float(index * 3), "text": text, "interrupted": False}
-			for index, (speaker, text) in enumerate(lines)
-		]
+		"""Contract section 3 shapes: ``guest``, ``ai`` (with ``interrupted``), ``staff_segment``, ``marker``."""
+		out: list[dict[str, Any]] = []
+		for index, (kind, text) in enumerate(lines):
+			start = index * 3000
+			if kind == "staff_segment":
+				out.append({"kind": kind, "t_start_ms": start, "t_end_ms": start + 2000, "text": text})
+			elif kind == "ai":
+				out.append({"kind": kind, "t_ms": start, "text": text, "interrupted": False})
+			else:
+				out.append({"kind": kind, "t_ms": start, "text": text})
+		return out
 
 	def record(
 		self,
@@ -67,8 +85,12 @@ class TranscriptTestCase(CallTestCase):
 		**changes: Any,
 	) -> Response:
 		body = {
+			"call_key": new_call_key(),
 			"started_at": self.window[0],
-			"segments": self.segments(("caller", "hello there")),
+			"ended_at": self.window[1],
+			"chat_context": "",
+			"segments": self.segments(("guest", "hello there")),
+			"redaction_counts": {},
 			**changes,
 		}
 		principal = who or self.runtime
@@ -88,71 +110,110 @@ class TranscriptTestCase(CallTestCase):
 	@staticmethod
 	def transcript_of(session_id: str) -> Any:
 		frappe.db.rollback()
-		name = frappe.db.get_value(DOCTYPE, {"session": session_id}, "name")
-		return frappe.db.get_value(DOCTYPE, name, "*", as_dict=True) if name else None
+		name = f"AICT-{session_id}"
+		return frappe.db.get_value(DOCTYPE, name, "*", as_dict=True) if frappe.db.exists(DOCTYPE, name) else None
 
 	def stored_with(self, text: str) -> str:
-		"""Records one transcript whose only caller line is ``text``; returns its name."""
+		"""Records one transcript whose only guest line is ``text``; returns its name."""
 		session_id, session = self.session()
-		self.recorded(session, segments=self.segments(("caller", text)))
+		self.recorded(session, segments=self.segments(("guest", text)))
 		frappe.db.commit()
-		return frappe.db.get_value(DOCTYPE, {"session": session_id}, "name")
+		return f"AICT-{session_id}"
+
+	def insert_share_by_sql(self, name: str, user: str) -> None:
+		"""A DocShare row written by SQL, which bypasses both write guards (transcripts.md section 2)."""
+		frappe.db.sql(
+			"INSERT INTO `tabDocShare` (name, owner, creation, modified, modified_by, docstatus, share_doctype, "
+			"share_name, user, `read`, `write`, `share`, `everyone`) VALUES (%s, 'Administrator', NOW(), NOW(), "
+			"'Administrator', 0, %s, %s, %s, 1, 0, 0, 0)",
+			(unique("ds"), DOCTYPE, name, user),
+		)
+		frappe.db.commit()
 
 
 class TestTranscriptRecord(TranscriptTestCase):
-	def test_record_once_per_session(self) -> None:
+	def test_store_once_per_session(self) -> None:
 		session_id, session = self.session()
 		key = unique("key")
 		first = self.recorded(session, key=key)
 		self.assertEqual(self.recorded(session, key=key), first)  # same key replays the stored result
-		self.assertError(self.record(session), 403, "policy_refused")  # a second key: transcript_already_recorded
+		self.assertError(self.record(session), 403, "policy_refused")  # a second call: transcript_already_stored
 		frappe.db.rollback()
-		self.assertEqual(frappe.db.count(DOCTYPE, {"session": session_id}), 1)
+		self.assertEqual(frappe.db.count(DOCTYPE, {"ai_session": session_id}), 1)
 
-	def test_refuses_receptionist_and_dual_role_and_foreign_session(self) -> None:
+	def test_same_call_key_under_a_new_key_is_refused(self) -> None:
+		_, session = self.session()
+		call_key = new_call_key()
+		self.recorded(session, call_key=call_key)
+		self.assertError(self.record(session, call_key=call_key), 403, "policy_refused")
+
+	def test_refuses_receptionist_and_dual_role(self) -> None:
 		session_id, session = self.session()
 		self.assertError(self.record({}), 401, "unauthenticated")
 		self.assertError(self.record(session, who=self.ai), 403, "forbidden")
 		dual = self.residue.user("dual", [AI_RECEPTIONIST, TRUSTED_ROLE])
 		self.assertError(self.record(session, who=dual), 403, "forbidden")
-		self.assertError(self.record(session, ticket_id=unique("HD-TKT")), 403, "policy_refused")
-		other_session, _ = self.session()
-		foreign = self.session_ticket(other_session)
-		self.assertError(self.record(session, ticket_id=foreign), 403, "policy_refused")
+		frappe.db.rollback()
 		self.assertIsNone(self.transcript_of(session_id))
 
-	def test_size_caps_and_unknown_keys_and_staff_text(self) -> None:
+	def test_request_shape_is_refused(self) -> None:
 		_, session = self.session()
-		too_many = [{"speaker": "caller", "offset_s": 1.0, "text": "a", "interrupted": False}] * 2001
-		long_text = [{"speaker": "caller", "offset_s": 1.0, "text": "a" * 2001, "interrupted": False}]
-		total = [
-			{"speaker": "caller", "offset_s": 1.0, "text": "a" * 2000, "interrupted": False} for _ in range(51)
-		]
-		unknown = [{"speaker": "caller", "offset_s": 1.0, "text": "a", "interrupted": False, "extra": 1}]
-		staff_text = [{"speaker": "staff", "offset_s": 1.0, "text": "secret words", "interrupted": False}]
-		bad_speaker = [{"speaker": "guest", "offset_s": 1.0, "text": "a", "interrupted": False}]
-		bad_offset = [{"speaker": "caller", "offset_s": 86401.0, "text": "a", "interrupted": False}]
-		for label, segments in (
-			("too_many", too_many),
-			("long_text", long_text),
-			("total", total),
-			("unknown", unknown),
-			("staff_text", staff_text),
-			("bad_speaker", bad_speaker),
-			("bad_offset", bad_offset),
-		):
+		guest = {"kind": "guest", "t_ms": 1, "text": "a"}
+		long_chat = "a" * 20481
+		many = [dict(guest) for _ in range(2001)]
+		bodies: dict[str, dict[str, Any]] = {
+			"too_many": {"segments": many},
+			"unknown_segment_field": {"segments": [{**guest, "extra": 1}]},
+			"caller_kind_is_not_contract": {"segments": [{"kind": "caller", "t_ms": 1, "text": "a"}]},
+			"staff_with_text": {"segments": [{"kind": "staff_segment", "t_start_ms": 0, "t_end_ms": 1, "text": "x"}]},
+			"staff_reversed_interval": {"segments": [{"kind": "staff_segment", "t_start_ms": 5, "t_end_ms": 1, "text": ""}]},
+			"free_text_marker": {"segments": [{"kind": "marker", "t_ms": 1, "text": "[hello]"}]},
+			"negative_offset": {"segments": [{"kind": "guest", "t_ms": -1, "text": "a"}]},
+			"ai_without_interrupted": {"segments": [{"kind": "ai", "t_ms": 1, "text": "a"}]},
+			"chat_context_too_large": {"chat_context": long_chat},
+			"bad_call_key": {"call_key": "not-a-call"},
+			"unknown_redaction_kind": {"redaction_counts": {"phone": 1}},
+			"ended_before_started": {"started_at": self.window[1], "ended_at": self.window[0]},
+			"body_too_large": {"segments": [{"kind": "guest", "t_ms": 1, "text": "a" * 2000} for _ in range(170)]},
+		}
+		for label, changes in bodies.items():
 			with self.subTest(label):
-				self.assertEqual(self.record(session, segments=segments).status, 400)
+				self.assertEqual(self.record(session, **changes).status, 400)
 
-	def test_staff_marker_written(self) -> None:
+	def test_staff_marker_and_segment_shape_stored(self) -> None:
 		session_id, session = self.session()
-		self.recorded(session, segments=self.segments(("caller", "hi"), ("staff", "")))
+		self.recorded(
+			session,
+			segments=[
+				{"kind": "guest", "t_ms": 0, "text": "hi"},
+				{"kind": "ai", "t_ms": 1000, "text": "hello", "interrupted": True},
+				{"kind": "staff_segment", "t_start_ms": 2000, "t_end_ms": 4000, "text": ""},
+				{"kind": "marker", "t_ms": 4000, "text": "[call on hold]"},
+			],
+			redaction_counts={"card": 1},
+		)
 		row = self.transcript_of(session_id)
-		self.assertIn(STAFF_MARKER, row.body)
+		stored = json.loads(row.segments)
+		self.assertEqual([seg["kind"] for seg in stored], ["guest", "ai", "staff_segment", "marker"])
+		self.assertEqual(stored[2]["text"], STAFF_MARKER)
+		self.assertEqual(stored[3]["text"], "[call on hold]")
+		self.assertEqual(row.segment_count, 4)
 		self.assertEqual(row.staff_segments, 1)
-		self.assertEqual(row.segment_count, 2)
+		self.assertEqual(row.truncated, 0)
+		self.assertEqual(json.loads(row.redaction_counts), {"card": 1})
+		self.assertTrue(row.call_key.startswith("acc-call-"))
 
-	def test_body_escaped_and_redacted(self) -> None:
+	def test_truncation_drops_oldest_guest_and_ai_segments(self) -> None:
+		session_id, session = self.session()
+		lines = [("guest", f"{index:04d}" + "x" * 1796) for index in range(150)]  # about 270 KB: over 256 KiB
+		self.recorded(session, segments=self.segments(*lines, ("marker", "[call ended: guest_hangup]")))
+		row = self.transcript_of(session_id)
+		self.assertEqual(row.truncated, 1)
+		self.assertLessEqual(len(row.segments.encode("utf-8")) + len(row.chat_context.encode("utf-8")), 256 * 1024)
+		self.assertEqual(json.loads(row.segments)[-1]["text"], "[call ended: guest_hangup]")  # markers are kept
+		self.assertEqual(row.size_bytes, len(row.segments.encode("utf-8")) + len(row.chat_context.encode("utf-8")))
+
+	def test_text_stored_plain_and_redacted_by_the_server(self) -> None:
 		session_id, session = self.session()
 		challenge = self.challenge(session, self.email)
 		code = self.code_for(challenge)
@@ -161,48 +222,51 @@ class TestTranscriptRecord(TranscriptTestCase):
 			["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"][int(d)] for d in code
 		)
 		lines = [
-			("caller", f"card {CARD} and {NOT_LUHN}"),
-			("caller", f"phone {PHONE} or eight seven six five five five zero one four two"),
-			("caller", f"mail {EMAIL}; password is hunter2"),
-			("caller", f"booking {BOOKING}"),
-			("caller", f"code {code} or {spoken} or {words}"),
-			("agent", "<script>alert(1)</script>"),
+			("guest", f"card {CARD} and {NOT_LUHN}"),
+			("guest", f"phone {PHONE} or eight seven six five five five zero one four two"),
+			("guest", f"mail {EMAIL}; password is hunter2"),
+			("guest", f"booking {BOOKING}"),
+			("guest", f"code {code} or {spoken} or {words}"),
+			("ai", "<script>alert(1)</script>"),
 		]
-		self.recorded(session, segments=self.segments(*lines))
+		self.recorded(session, segments=self.segments(*lines), chat_context=f"Wren said {EMAIL}")
 		row = self.transcript_of(session_id)
-		for raw in (CARD, NOT_LUHN, PHONE, EMAIL, "hunter2", BOOKING, code, "<script>"):
+		for raw in (CARD, NOT_LUHN, PHONE, EMAIL, "hunter2", BOOKING, code):
 			with self.subTest(raw=raw):
-				self.assertNotIn(raw, row.body)
-		self.assertIn("[redacted:card]", row.body)
-		self.assertIn("[redacted:code]", row.body)
-		self.assertIn("&lt;script&gt;", row.body)
-		self.assertGreaterEqual(row.redactions, 5)
+				self.assertNotIn(raw, row.segments)
+				self.assertNotIn(raw, row.chat_context)
+		self.assertIn("[redacted:card]", row.segments)
+		self.assertIn("[redacted:code]", row.segments)
+		self.assertIn("<script>alert(1)</script>", row.segments)  # plain text: no HTML escaping
+		self.assertNotIn("&lt;", row.segments)
 
 	def test_no_text_in_operation_or_action_log(self) -> None:
 		session_id, session = self.session()
 		marker = "quokkaplan"  # letters only: redaction leaves it alone
-		self.recorded(session, segments=self.segments(("caller", f"about the {marker} renewal")))
-		self.assertIn(marker, frappe.db.get_value(DOCTYPE, {"session": session_id}, "body"))
+		self.recorded(session, segments=self.segments(("guest", f"about the {marker} renewal")))
+		self.assertIn(marker, self.transcript_of(session_id).segments)
 		frappe.db.rollback()
 		operations = frappe.get_all("AI Operation", filters={"session_id": session_id}, fields=["*"])
-		self.assertEqual([op.kind for op in operations], ["transcripts.record"])
-		audit = frappe.get_all("AI Action Log", filters={"operation": ["in", [op.name for op in operations]]}, fields=["*"])
+		self.assertEqual([op.kind for op in operations], ["transcripts.store"])
+		audit = frappe.get_all(
+			"AI Action Log", filters={"operation": ["in", [op.name for op in operations]]}, fields=["*"]
+		)
 		self.assertTrue(audit, "the audit row exists, so the checks below are not vacuous")
 		self.assertNotIn(marker, frappe.as_json(operations))
 		self.assertNotIn(marker, frappe.as_json(audit))
 		self.assertNowhere(marker)
 
-	def test_pointer_on_tp_call_log_only_and_content_free(self) -> None:
+	def test_ticket_is_the_sessions_own_ticket_and_pointer_is_content_free(self) -> None:
 		session_id, session = self.session()
 		ticket = self.session_ticket(session_id)
 		call_id = f"{transcripts.CALL_LOG_PREFIX}{session_id}"
 		self.logged(session)  # the TP Call Log of this session (S1-7 row; log_call writes it)
-		segments = self.segments(("caller", "quokkaplan"))
-		self.recorded(session, segments=segments, ticket_id=ticket, call_log_id=call_id)
-		name = frappe.db.get_value(DOCTYPE, {"session": session_id}, "name")
-		frappe.db.rollback()
+		self.recorded(session, segments=self.segments(("guest", "quokkaplan")))
+		row = self.transcript_of(session_id)
+		self.assertEqual(row.ticket, ticket)
+		self.assertEqual(row.tp_call_log, call_id)
 		tp_pointers = [c for c in self.info_comments(TP_CALL_LOG, call_id) if POINTER in c]
-		self.assertEqual(tp_pointers, [f"{POINTER}{name}."])
+		self.assertEqual(tp_pointers, [f"{POINTER}{row.name}."])
 		self.assertNotIn("quokkaplan", frappe.as_json(tp_pointers))
 		ticket_pointers = [c for c in self.info_comments("HD Ticket", ticket) if POINTER in c]
 		self.assertEqual(ticket_pointers, [])
@@ -211,7 +275,7 @@ class TestTranscriptRecord(TranscriptTestCase):
 
 	def test_no_crm_pointer_while_the_crm_call_log_does_not_exist(self) -> None:
 		session_id, session = self.session()
-		self.recorded(session, segments=self.segments(("caller", "hi")))
+		self.recorded(session, segments=self.segments(("guest", "hi")))
 		frappe.db.rollback()
 		self.assertFalse(frappe.db.exists("CRM Call Log", f"{transcripts.CRM_CALL_PREFIX}{session_id}"))
 		info_filters = {"comment_type": "Info", "content": ["like", f"%{POINTER}%"]}
@@ -222,20 +286,46 @@ class TestTranscriptReaders(TranscriptTestCase):
 	def stored(self) -> str:
 		return self.stored_with("hi")
 
+	def test_t1_doctype_shape(self) -> None:
+		meta = frappe.get_meta(DOCTYPE)
+		for name in ("chat_context", "segments"):
+			with self.subTest(name):
+				field = meta.get_field(name)
+				self.assertEqual(field.permlevel, 1)
+				self.assertEqual(field.print_hide, 1)
+		self.assertEqual(meta.get_field("call_key").unique, 1)
+		doctype = frappe.db.get_value("DocType", DOCTYPE, ["default_print_format", "track_changes"], as_dict=True)
+		self.assertEqual(doctype.default_print_format, "AI Call Transcript Metadata")
+		self.assertEqual(doctype.track_changes, 0)
+
 	def test_readers(self) -> None:
 		name = self.stored()
 		manager = self.residue.user("am", ["Agent Manager"]).user
 		agent_only = self.residue.user("ag", ["Agent"]).user
 		system = self.residue.user("sm", ["System Manager"]).user
 		frappe.db.rollback()
-		self.assertTrue(transcripts.transcript_has_permission(name, "read", manager))
-		self.assertFalse(transcripts.transcript_has_permission(name, "read", agent_only))  # no ticket: denied
+		with patch(IS_AGENT, return_value=True):
+			self.assertTrue(transcripts.transcript_has_permission(name, "read", manager))
+			self.assertFalse(transcripts.transcript_has_permission(name, "read", agent_only))  # no ticket: denied
 		self.assertTrue(transcripts.transcript_has_permission(name, "read", system))  # explicit reader (O7)
 		self.assertFalse(transcripts.transcript_has_permission(name, "write", manager))
 		self.assertFalse(transcripts.transcript_has_permission(name, "print", manager))
 		self.assertFalse(transcripts.transcript_has_permission(name, "print", system))
 		self.assertFalse(transcripts.transcript_has_permission(name, "share", system))
 		self.assertFalse(transcripts.transcript_has_permission(name, "share", manager))
+
+	def test_deactivated_agent_with_agent_manager_is_denied(self) -> None:
+		name = self.stored()
+		deactivated = self.residue.user("dam", ["Agent Manager", "Agent"]).user
+		frappe.db.rollback()
+		with patch(IS_AGENT, return_value=False):
+			self.assertFalse(transcripts.transcript_has_permission(name, "read", deactivated))
+			self.assertEqual(transcripts.transcript_query_conditions(deactivated), "1=0")
+			frappe.set_user(deactivated)
+			try:
+				self.assertNotIn(name, frappe.get_list(DOCTYPE, pluck="name"))
+			finally:
+				frappe.set_user("Administrator")
 
 	def test_mixed_roles_denied(self) -> None:
 		name = self.stored()
@@ -245,8 +335,9 @@ class TestTranscriptReaders(TranscriptTestCase):
 				with self.subTest(reader=reader, role=role):
 					mixed = self.residue.user("mx", [reader, role], ai_with_desk_role=True).user
 					frappe.db.rollback()
-					self.assertFalse(transcripts.transcript_has_permission(name, "read", mixed))
-					self.assertEqual(transcripts.transcript_query_conditions(mixed), "1=0")
+					with patch(IS_AGENT, return_value=True):
+						self.assertFalse(transcripts.transcript_has_permission(name, "read", mixed))
+						self.assertEqual(transcripts.transcript_query_conditions(mixed), "1=0")
 
 	def test_lists_show_every_row_only_to_explicit_readers(self) -> None:
 		name = self.stored()
@@ -254,17 +345,50 @@ class TestTranscriptReaders(TranscriptTestCase):
 		system = self.residue.user("sm2", ["System Manager"]).user
 		agent_only = self.residue.user("ag2", ["Agent"]).user
 		frappe.db.rollback()
-		self.assertIsNone(transcripts.transcript_query_conditions(manager))
+		with patch(IS_AGENT, return_value=True):
+			self.assertIsNone(transcripts.transcript_query_conditions(manager))
 		self.assertIsNone(transcripts.transcript_query_conditions(system))
 		self.assertEqual(transcripts.transcript_query_conditions(agent_only), "1=0")
-		for user, expected in ((manager, True), (system, True), (agent_only, False)):
-			with self.subTest(user=user):
-				frappe.set_user(user)
-				try:
-					names = frappe.get_list(DOCTYPE, pluck="name")
-				finally:
-					frappe.set_user("Administrator")
-				self.assertEqual(name in names, expected)
+		with patch(IS_AGENT, return_value=True):
+			for user, expected in ((manager, True), (system, True), (agent_only, False)):
+				with self.subTest(user=user):
+					frappe.set_user(user)
+					try:
+						names = frappe.get_list(DOCTYPE, pluck="name")
+					finally:
+						frappe.set_user("Administrator")
+					self.assertEqual(name in names, expected)
+
+	def test_explicit_readers_read_the_body_through_form_load_and_client_get(self) -> None:
+		name = self.stored()
+		system = self.residue.user("sm3", ["System Manager"]).user
+		agent_only = self.residue.user("ag3", ["Agent"]).user
+		frappe.db.rollback()
+		frappe.set_user(system)
+		try:
+			frappe.response.docs = []
+			frappe.desk.form.load.getdoc(DOCTYPE, name)  # the form load route
+			docs = [doc for doc in frappe.response.get("docs", []) if doc.get("name") == name]
+			self.assertTrue(docs)
+			self.assertIn("hi", docs[0].get("segments") or "")
+			self.assertIn("hi", frappe.client.get(DOCTYPE, name).get("segments") or "")  # frappe.client.get
+		finally:
+			frappe.set_user("Administrator")
+		frappe.set_user(agent_only)
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				frappe.client.get(DOCTYPE, name)
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_explicit_reader_cannot_email_or_share(self) -> None:
+		name = self.stored()
+		system = self.residue.user("sm4", ["System Manager"]).user
+		frappe.db.rollback()
+		self.assertFalse(transcripts.transcript_has_permission(name, "email", system))
+		self.assertFalse(frappe.has_permission(DOCTYPE, "email", doc=name, user=system))
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc(DOCTYPE, name).validate_share(None)
 
 	def test_share_refused_and_print_body_emptied(self) -> None:
 		name = self.stored()
@@ -272,9 +396,10 @@ class TestTranscriptReaders(TranscriptTestCase):
 		with self.assertRaises(frappe.PermissionError):
 			doc.validate_share(None)
 		doc.before_print()
-		self.assertEqual(doc.body, "")  # the in-memory copy only
+		self.assertEqual(doc.segments, "")  # the in-memory copy only
+		self.assertEqual(doc.chat_context, "")
 		frappe.db.rollback()
-		self.assertIn("Caller: hi", frappe.db.get_value(DOCTYPE, name, "body"))
+		self.assertIn('"hi"', frappe.db.get_value(DOCTYPE, name, "segments"))
 		self.assertFalse(frappe.db.exists("DocShare", {"share_doctype": DOCTYPE, "share_name": name}))
 
 	def test_docshare_refused_before_insert_even_with_ignore_permissions(self) -> None:
@@ -286,15 +411,25 @@ class TestTranscriptReaders(TranscriptTestCase):
 		frappe.db.rollback()
 		self.assertFalse(frappe.db.exists("DocShare", {"share_doctype": DOCTYPE, "share_name": name}))
 
+	def test_sql_share_regrants_a_denied_reader_natively(self) -> None:
+		"""T3: why zero transcript shares is a prerequisite. A share row written by SQL re-grants a reader the
+		predicate denies, on the document path and on the query path (transcripts.md section 2)."""
+		name = self.stored()
+		agent_only = self.residue.user("ag4", ["Agent"]).user
+		self.insert_share_by_sql(name, agent_only)
+		self.addCleanup(self.remove_shares)
+		frappe.db.rollback()
+		self.assertFalse(transcripts.transcript_has_permission(name, "read", agent_only))  # the predicate denies
+		frappe.set_user(agent_only)
+		try:
+			self.assertTrue(frappe.has_permission(DOCTYPE, "read", doc=name, user=agent_only))  # native re-grant
+			self.assertIn(name, frappe.get_list(DOCTYPE, pluck="name"))  # the query path too
+		finally:
+			frappe.set_user("Administrator")
+
 	def test_migrate_audit_fails_on_a_transcript_share_and_deletes_nothing(self) -> None:
 		name = self.stored()
-		frappe.db.sql(
-			"INSERT INTO `tabDocShare` (name, owner, creation, modified, modified_by, docstatus, share_doctype, "
-			"share_name, user, `read`, `write`, `share`, `everyone`) VALUES (%s, 'Administrator', NOW(), NOW(), "
-			"'Administrator', 0, %s, %s, 'Administrator', 1, 0, 0, 0)",
-			(unique("ds"), DOCTYPE, name),
-		)
-		frappe.db.commit()
+		self.insert_share_by_sql(name, "Administrator")
 		self.addCleanup(self.remove_shares)
 		self.assertEqual(transcripts.transcript_share_count(), 1)
 		with self.assertRaises(frappe.ValidationError):
@@ -318,15 +453,32 @@ class TestTranscriptPrint(TranscriptTestCase):
 	def test_default_format_renders_no_body(self) -> None:
 		marker = "quokkadefaultbody"
 		name = self.stored_with(marker)
-		frappe.set_user("Administrator")
-		html = frappe.get_print(DOCTYPE, name)
-		self.assertNotIn(marker, html)
+		for user in ("Administrator", self.residue.user("sm5", ["System Manager"]).user):
+			with self.subTest(user=user):
+				frappe.set_user(user)
+				try:
+					html = frappe.get_print(DOCTYPE, name)
+				finally:
+					frappe.set_user("Administrator")
+				self.assertNotIn(marker, html)
 
-	def test_second_copy_canary_t2c(self) -> None:
-		other = self.stored_with(CANARY_OTHER)
-		mine = self.stored_with("ordinary words")
+	def test_custom_format_with_both_body_fields_renders_no_body(self) -> None:
+		marker = "quokkacustombody"
+		name = self.stored_with(marker)
+		fmt = self.custom_format("{{ doc.chat_context }}{{ doc.segments }}")
+		self.addCleanup(self.remove_format, fmt)
+		for user in ("Administrator", self.residue.user("sm6", ["System Manager"]).user):
+			with self.subTest(user=user):
+				frappe.set_user(user)
+				try:
+					html = frappe.get_print(DOCTYPE, name, print_format=fmt)
+				finally:
+					frappe.set_user("Administrator")
+				self.assertNotIn(marker, html)
+
+	def custom_format(self, template: str) -> str:
 		frappe.set_user("Administrator")
-		fmt = frappe.get_doc(
+		doc = frappe.get_doc(
 			{
 				"doctype": "Print Format",
 				"name": FORMAT,
@@ -334,12 +486,18 @@ class TestTranscriptPrint(TranscriptTestCase):
 				"module": "AI Call Center",
 				"custom_format": 1,
 				"print_format_type": "Jinja",
-				"html": '{%% set other = frappe.get_doc("%s", "%s") %%}{{ other.body }}' % (DOCTYPE, other),
+				"html": template,
 			}
 		).insert(ignore_permissions=True)
 		frappe.db.commit()
-		self.addCleanup(self.remove_format, fmt.name)
-		agent = self.residue.user("ag3", ["Agent"]).user  # no ticket write: a non-reader of `other`
+		return doc.name
+
+	def test_second_copy_canary_t2c(self) -> None:
+		other = self.stored_with(CANARY_OTHER)
+		mine = self.stored_with("ordinary words")
+		fmt = self.custom_format('{%% set other = frappe.get_doc("%s", "%s") %%}{{ other.segments }}' % (DOCTYPE, other))
+		self.addCleanup(self.remove_format, fmt)
+		agent = self.residue.user("ag5", ["Agent"]).user  # no ticket write: a non-reader of `other`
 		frappe.db.rollback()
 		frappe.set_user(agent)
 		try:
@@ -370,7 +528,7 @@ class TestTranscriptPrint(TranscriptTestCase):
 	def test_protected_write_refused(self) -> None:
 		name = self.stored()
 		doc = frappe.get_doc(DOCTYPE, name)
-		doc.body = "changed"
+		doc.segments = "changed"
 		with self.assertRaises(boundary.ProtectedRecordError):
 			doc.save()
 		with self.assertRaises(boundary.ProtectedRecordError):
@@ -383,11 +541,11 @@ class TestTranscriptRetention(TranscriptTestCase):
 
 	def test_retention_deletes_old_rows_and_keeps_new(self) -> None:
 		old_session, old = self.session()
-		self.recorded(old, segments=self.segments(("caller", "old")))
-		old_name = frappe.db.get_value(DOCTYPE, {"session": old_session}, "name")
+		self.recorded(old, segments=self.segments(("guest", "old")))
+		old_name = f"AICT-{old_session}"
 		new_session, new = self.session()
-		self.recorded(new, segments=self.segments(("caller", "new")))
-		new_name = frappe.db.get_value(DOCTYPE, {"session": new_session}, "name")
+		self.recorded(new, segments=self.segments(("guest", "new")))
+		new_name = f"AICT-{new_session}"
 		self.age(old_name, 31)
 		frappe.db.commit()
 		type(frappe.get_doc(DOCTYPE, new_name)).clear_old_logs(30)  # the LogType protocol, as log_settings calls it
@@ -398,6 +556,7 @@ class TestTranscriptRetention(TranscriptTestCase):
 
 	def test_days_are_clamped_to_thirty(self) -> None:
 		self.assertEqual(min(max(365, 1), transcripts.RETENTION_DAYS), 30)
+		self.assertEqual(timedelta(days=transcripts.RETENTION_DAYS).days, 30)
 
 	def test_hook_registered_and_log_settings_lists_the_doctype(self) -> None:
 		value = frappe.get_hooks("default_log_clearing_doctypes", {}).get(DOCTYPE)

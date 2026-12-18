@@ -1,6 +1,6 @@
 """Protected AI Call Transcript (S1-8, owner ruling T2; PACKET section 2).
 
-Written only by ``ai_call_center.api.transcripts.record_transcript`` inside ``boundary.trusted_write()``. Reads
+Written only by ``ai_call_center.api.transcripts.store_transcript`` inside ``boundary.trusted_write()``. Reads
 happen only through the form (``transcript_has_permission`` in ``api/transcripts``); the list, report, export,
 print, share, assignment and automation paths are refused here or by the hooks in ``hooks.py``.
 """

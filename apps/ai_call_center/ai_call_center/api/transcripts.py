@@ -1,19 +1,19 @@
-"""``transcripts.record_transcript`` (S1-8, W9, owner ruling T2): the protected AI Call Transcript of one session.
+"""``transcripts.store_transcript`` (contract ``calls.store_transcript``; S1-8, W9, owner ruling T2): the protected
+AI Call Transcript of one call (``transcripts.md`` sections 1-4).
 
 * Caller: trusted runtime only (``AI Trusted Runtime``); ``runtime_only`` and ``session=REQUIRED``. A receptionist
-  or Automation principal, and any user that holds both roles, is refused by ``boundary.ai_method``. Keyed.
-* ``segments`` (body only; the query string is refused): at most 2000 items of exactly
-  ``{speaker, offset_s, text, interrupted}``; text at most 2000 characters each and 100,000 in all. A ``staff``
-  segment carries no text: the server stores :data:`transcripts.STAFF_MARKER`.
-* Every caller text is redacted (:func:`call_redaction.redact_transcript`: the issued verification codes, this
-  session's booking references, card numbers, phones, e-mails, credential words), then HTML-escaped. The body is
-  one line per segment, ``[mm:ss] Caller|Receptionist|Staff: <text>``.
-* One transcript per session (a second key is 403 ``transcript_already_recorded``). The journal stores only a
-  digest of the body; no text reaches the operation, the action log, an exception message or a log line.
+  or Automation principal, and any user that holds both roles, is refused by ``boundary.ai_method``. Keyed by the
+  worker's ``transcript-<call_key>`` key; one transcript per session (a second is ``transcript_already_stored``).
+* Request: ``call_key``, ``started_at``, ``ended_at``, ``chat_context`` (at most 20480 bytes, or empty),
+  ``segments`` (at most 2000 items of kind ``guest``, ``ai``, ``staff_segment`` or ``marker``) and
+  ``redaction_counts`` (the worker's counts). Unknown fields are 400. The request body is capped at 320 KiB.
+* The server re-redacts every guest, receptionist and chat text with the full rule set and is authoritative. Text
+  is stored as plain text (no HTML escaping; the form renders it escaped). The stored body is capped at 256 KiB by
+  dropping the oldest guest and receptionist segments, with ``truncated`` set.
 * Reads: only through the form. :func:`transcript_has_permission` denies first and allows second; the query
   condition hides every row from list, report, export and search, except for the explicit readers (owner ruling
-  O7: ``System Manager`` and ``Agent Manager``; ``Administrator`` is native). The pointers are two content-free
-  Info comments, one on the TP Call Log and one on the CRM Call Log, never on the ticket or the Contact.
+  O7: ``System Manager``, and ``Agent Manager`` with an active HD Agent). The pointers are two content-free Info
+  comments, one on the TP Call Log and one on the CRM Call Log, never on the ticket or the Contact.
 
 Access predicates and the automation refusal are here too, so every rule about the DocType sits in one module.
 """
@@ -27,7 +27,7 @@ from typing import Any
 
 import frappe
 from frappe import _
-from frappe.utils import escape_html
+from frappe.utils import add_days, escape_html, now_datetime
 
 from ai_call_center import call_redaction, insights_security, journal, sessions, verification
 from ai_call_center.api import calls
@@ -40,82 +40,138 @@ from ai_call_center.boundary import (
 	PolicyRefused,
 	ai_method,
 	current_request,
-	text,
 	trusted_write,
 )
 from ai_call_center.transcripts import (
+	AGENT,
 	AGENT_MANAGER,
+	AI,
+	CALL_KEY_PREFIX,
 	CALL_LOG_PREFIX,
 	CRM_CALL_LOG,
 	CRM_CALL_PREFIX,
 	DOCTYPE,
 	EXACT_REFERENCE_DOCTYPES,
+	GUEST,
 	KIND,
-	MAX_OFFSET_SECONDS,
-	MAX_SEGMENT_CHARS,
+	MARKER,
+	MAX_CHAT_CONTEXT_BYTES,
+	MAX_REDACTIONS,
+	MAX_REQUEST_BYTES,
 	MAX_SEGMENTS,
-	MAX_TOTAL_CHARS,
+	MAX_STORED_BYTES,
+	MAX_T_MS,
+	NAME_PREFIX,
 	POINTER_PREFIX,
-	SEGMENT_KEYS,
-	SPEAKER_LABELS,
-	SPEAKERS,
+	REDACTION_KINDS,
+	RETENTION_DAYS,
+	SEGMENT_KINDS,
 	STAFF_MARKER,
+	STAFF_SEGMENT,
 	SYSTEM_MANAGER,
 )
 
 EVENTS: tuple[str, ...] = ()  # transcripts emit no §4 event row (as calls.log_call)
-_LINE_BREAKS = re.compile(r"[\r\n\v\f\x85\u2028\u2029]+")
+TICKET_DOCTYPE = "HD Ticket"
+# Fixed markers only (section 3): the worker sends one of these texts, never free text.
+_MARKER_TEXT = re.compile(
+	r"\[(?:call on hold|returned to AI|AI recovery: [a-z_]{1,40}|call ended: [a-z_]{1,40})\]\Z"
+)
+_SEGMENT_FIELDS: dict[str, frozenset[str]] = {
+	GUEST: frozenset({"kind", "t_ms", "text"}),
+	AI: frozenset({"kind", "t_ms", "text", "interrupted"}),
+	STAFF_SEGMENT: frozenset({"kind", "t_start_ms", "t_end_ms", "text"}),
+	MARKER: frozenset({"kind", "t_ms", "text"}),
+}
+
+
+def _int_ms(value: Any, *, ceiling: int = MAX_T_MS) -> int:
+	if isinstance(value, bool) or not isinstance(value, int):
+		raise InvalidRequest("field_type")
+	if not 0 <= value <= ceiling:
+		raise InvalidRequest("invalid_offset")
+	return value
+
+
+def _segment(item: Any) -> dict[str, Any]:
+	"""One validated segment in its stored shape (``staff_segment`` text is always the contract marker)."""
+	if not isinstance(item, dict):
+		raise InvalidRequest("unknown_segment_field")
+	kind = item.get("kind")
+	if kind not in SEGMENT_KINDS:
+		raise InvalidRequest("invalid_segment_kind")
+	if set(item) != _SEGMENT_FIELDS[kind]:
+		raise InvalidRequest("unknown_segment_field")
+	if kind == STAFF_SEGMENT:
+		start = _int_ms(item["t_start_ms"])
+		end = _int_ms(item["t_end_ms"])
+		if end < start:
+			raise InvalidRequest("invalid_offset")
+		if item["text"] not in ("", STAFF_MARKER):
+			raise InvalidRequest("staff_text_refused")
+		return {"kind": kind, "t_start_ms": start, "t_end_ms": end, "text": STAFF_MARKER}
+	t_ms = _int_ms(item["t_ms"])
+	segment_text = item["text"]
+	if not isinstance(segment_text, str):
+		raise InvalidRequest("field_type")
+	if kind == MARKER:
+		if not _MARKER_TEXT.match(segment_text):
+			raise InvalidRequest("invalid_marker")
+		return {"kind": kind, "t_ms": t_ms, "text": segment_text}
+	if kind == AI:
+		if not isinstance(item["interrupted"], bool):
+			raise InvalidRequest("field_type")
+		return {"kind": kind, "t_ms": t_ms, "text": segment_text, "interrupted": item["interrupted"]}
+	return {"kind": kind, "t_ms": t_ms, "text": segment_text}
 
 
 def _segments() -> Field:
-	"""The list of segments, each validated and normalised (unknown keys, bad speakers and sizes are 400)."""
-
 	def parse(value: Any) -> list[dict[str, Any]]:
 		if not isinstance(value, list):
 			raise InvalidRequest("field_type")
 		if len(value) > MAX_SEGMENTS:
 			raise InvalidRequest("too_many_segments")
-		total = 0
-		segments: list[dict[str, Any]] = []
-		for item in value:
-			if not isinstance(item, dict) or set(item) != SEGMENT_KEYS:
-				raise InvalidRequest("unknown_segment_field")
-			speaker = item["speaker"]
-			if speaker not in SPEAKERS:
-				raise InvalidRequest("invalid_speaker")
-			offset = item["offset_s"]
-			if isinstance(offset, bool) or not isinstance(offset, (int, float)):
-				raise InvalidRequest("field_type")
-			offset = float(offset)
-			if not 0.0 <= offset <= MAX_OFFSET_SECONDS:  # also refuses NaN
-				raise InvalidRequest("invalid_offset")
-			segment_text = item["text"]
-			if not isinstance(segment_text, str):
-				raise InvalidRequest("field_type")
-			if not isinstance(item["interrupted"], bool):
-				raise InvalidRequest("field_type")
-			if speaker == "staff" and segment_text:
-				raise InvalidRequest("staff_text_refused")
-			if len(segment_text) > MAX_SEGMENT_CHARS:
-				raise InvalidRequest("segment_too_long")
-			total += len(segment_text)
-			if total > MAX_TOTAL_CHARS:
-				raise InvalidRequest("transcript_too_large")
-			segments.append(
-				{"speaker": speaker, "offset_s": offset, "text": segment_text, "interrupted": item["interrupted"]}
-			)
-		return segments
+		return [_segment(item) for item in value]
 
 	return Field(parse, required=True)
 
 
-def _flag() -> Field:
-	def parse(value: Any) -> bool:
-		if not isinstance(value, bool):
+def _chat_context() -> Field:
+	def parse(value: Any) -> str:
+		if not isinstance(value, str):
 			raise InvalidRequest("field_type")
+		if len(value.encode("utf-8")) > MAX_CHAT_CONTEXT_BYTES:
+			raise InvalidRequest("chat_context_too_large")
 		return value
 
-	return Field(parse, default=False)
+	return Field(parse, required=True)
+
+
+def _redaction_counts() -> Field:
+	def parse(value: Any) -> dict[str, int]:
+		if not isinstance(value, dict):
+			raise InvalidRequest("field_type")
+		counts: dict[str, int] = {}
+		for key, count in value.items():
+			if key not in REDACTION_KINDS:
+				raise InvalidRequest("unknown_redaction_kind")
+			if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= MAX_REDACTIONS:
+				raise InvalidRequest("field_type")
+			counts[key] = count
+		return counts
+
+	return Field(parse, default=None)
+
+
+def _call_key() -> Field:
+	def parse(value: Any) -> str:
+		if not isinstance(value, str) or not value.startswith(CALL_KEY_PREFIX):
+			raise InvalidRequest("invalid_call_key")
+		if not 1 <= len(value) <= 140:
+			raise InvalidRequest("invalid_call_key")
+		return value
+
+	return Field(parse, required=True)
 
 
 def _issued_codes(session_id: str) -> tuple[tuple[str, str], ...]:
@@ -140,35 +196,77 @@ def _exact_references(session_id: str) -> tuple[str, ...]:
 	return tuple(str(row) for row in rows if row)
 
 
-def _timestamp_label(offset_s: float) -> str:
-	whole = int(offset_s)
-	return f"{whole // 60:02d}:{whole % 60:02d}"
+def _session_ticket(session_id: str) -> str | None:
+	"""The ticket this session escalated or created (CALL-01 ticket scope): its latest committed HD Ticket write."""
+	rows = frappe.get_all(
+		"AI Operation",
+		filters={"session_id": session_id, "status": "committed", "target_doctype": TICKET_DOCTYPE},
+		pluck="target_name",
+		order_by="creation desc",
+		limit=1,
+	)
+	return str(rows[0]) if rows else None
 
 
-def _render(
+def _redact(
+	raw: str,
+	codes: tuple[tuple[str, str], ...],
+	refs: tuple[str, ...],
+	pepper: bytes,
+) -> tuple[str, int]:
+	return call_redaction.redact_transcript(raw, code_secrets=codes, exact_refs=refs, pepper=pepper)
+
+
+def _stored(
 	segments: list[dict[str, Any]],
 	codes: tuple[tuple[str, str], ...],
 	refs: tuple[str, ...],
 	pepper: bytes,
-) -> tuple[str, int, int]:
-	"""``(body, redactions, staff segments)``: one escaped, redacted line per segment."""
-	lines: list[str] = []
+) -> tuple[list[dict[str, Any]], int]:
+	"""The segments as they are stored (guest and receptionist text re-redacted) and the redaction count."""
+	stored: list[dict[str, Any]] = []
 	redactions = 0
-	staff = 0
 	for segment in segments:
-		label = SPEAKER_LABELS[segment["speaker"]]
-		if segment["speaker"] == "staff":
-			staff += 1
-			content = STAFF_MARKER
-		else:
-			flat = _LINE_BREAKS.sub(" ", segment["text"])
-			redacted, count = call_redaction.redact_transcript(
-				flat, code_secrets=codes, exact_refs=refs, pepper=pepper
-			)
+		if segment["kind"] in (GUEST, AI):
+			redacted, count = _redact(segment["text"], codes, refs, pepper)
 			redactions += count
-			content = escape_html(redacted)
-		lines.append(f"[{_timestamp_label(segment['offset_s'])}] {label}: {content}")
-	return "\n".join(lines), redactions, staff
+			stored.append({**segment, "text": redacted})
+		else:
+			stored.append(segment)
+	return stored, redactions
+
+
+def _json_bytes(segments: list[dict[str, Any]]) -> int:
+	return len(json.dumps(segments, ensure_ascii=False).encode("utf-8"))
+
+
+def _cap(segments: list[dict[str, Any]], chat_bytes: int) -> tuple[list[dict[str, Any]], bool]:
+	"""Drops the oldest guest and receptionist segments until the stored body fits (section 4).
+
+	The fewest oldest droppable segments are dropped (a binary search over the count, each size measured exactly).
+	Markers and staff segments are never dropped; when they alone exceed the cap they are kept anyway (small).
+	"""
+	droppable = [i for i, seg in enumerate(segments) if seg["kind"] in (GUEST, AI)]
+
+	def kept_without(count: int) -> list[dict[str, Any]]:
+		skip = set(droppable[:count])
+		return [seg for i, seg in enumerate(segments) if i not in skip]
+
+	def fits(count: int) -> bool:
+		return chat_bytes + _json_bytes(kept_without(count)) <= MAX_STORED_BYTES
+
+	if fits(0):
+		return list(segments), False
+	if not droppable or not fits(len(droppable)):
+		return kept_without(len(droppable)), bool(droppable)
+	low, high = 1, len(droppable)
+	while low < high:
+		mid = (low + high) // 2
+		if fits(mid):
+			high = mid
+		else:
+			low = mid + 1
+	return kept_without(low), True
 
 
 def pointer_comment(doctype: str, name: str, transcript: str) -> None:
@@ -187,46 +285,53 @@ def pointer_comment(doctype: str, name: str, transcript: str) -> None:
 def _write(
 	*,
 	session_id: str,
-	call_key: str | None,
-	ticket_id: str | None,
-	call_log_id: str | None,
+	call_key: str,
 	started_at: Any,
-	body: str,
-	segment_count: int,
-	staff: int,
-	redactions: int,
+	ended_at: Any,
+	chat_context: str,
+	segments: list[dict[str, Any]],
 	truncated: bool,
+	redaction_counts: dict[str, int],
+	size_bytes: int,
 ) -> journal.DomainResult:
-	if frappe.db.exists(DOCTYPE, {"session": session_id}):
-		raise PolicyRefused("transcript_already_recorded")
+	name = f"{NAME_PREFIX}{session_id}"
+	if frappe.db.exists(DOCTYPE, name) or frappe.db.exists(DOCTYPE, {"call_key": call_key}):
+		raise PolicyRefused("transcript_already_stored")
+	ticket = _session_ticket(session_id)
+	tp_log = f"{CALL_LOG_PREFIX}{session_id}"
+	crm_log = f"{CRM_CALL_PREFIX}{session_id}"
 	doc = frappe.get_doc(
 		{
 			"doctype": DOCTYPE,
-			"session": session_id,
+			"ai_session": session_id,
 			"call_key": call_key,
-			"ticket": ticket_id,
-			"call_log": call_log_id,
+			"ticket": ticket,
+			"tp_call_log": tp_log,
+			"crm_call_log": crm_log,
 			"started_at": calls._site_time(started_at),
-			"segment_count": segment_count,
-			"staff_segments": staff,
-			"redactions": redactions,
+			"ended_at": calls._site_time(ended_at),
+			"segment_count": len(segments),
+			"staff_segments": sum(1 for seg in segments if seg["kind"] == STAFF_SEGMENT),
+			"size_bytes": size_bytes,
 			"truncated": 1 if truncated else 0,
-			"body": body,
+			"redaction_counts": redaction_counts,
+			"retention_until": add_days(now_datetime(), RETENTION_DAYS),
+			"chat_context": chat_context,
+			"segments": json.dumps(segments, ensure_ascii=False),
 		}
 	)
 	try:
 		with trusted_write():
 			doc.insert(ignore_permissions=True)
-	except frappe.DuplicateEntryError, frappe.UniqueValidationError:
+	except (frappe.DuplicateEntryError, frappe.UniqueValidationError):
 		frappe.clear_messages()
-		raise PolicyRefused("transcript_already_recorded") from None
+		raise PolicyRefused("transcript_already_stored") from None
 	# Pointers only on the TP Call Log and the CRM Call Log of this session (call-logs.md section 4). None on the
 	# ticket or the Contact; a log that does not exist yet gets no pointer.
 	linked: list[str] = []
-	if call_log_id and frappe.db.exists(calls.CALL_LOG, call_log_id):
-		pointer_comment(calls.CALL_LOG, call_log_id, doc.name)
+	if frappe.db.exists(calls.CALL_LOG, tp_log):
+		pointer_comment(calls.CALL_LOG, tp_log, doc.name)
 		linked.append(calls.CALL_LOG)
-	crm_log = f"{CRM_CALL_PREFIX}{session_id}"
 	if frappe.db.exists(CRM_CALL_LOG, crm_log):
 		pointer_comment(CRM_CALL_LOG, crm_log, doc.name)
 		linked.append(CRM_CALL_LOG)
@@ -235,7 +340,7 @@ def _write(
 		target_doctype=DOCTYPE,
 		target_name=doc.name,
 		# Names of what changed only: never the body, a caller name or a number.
-		allowed_diff={"transcript": [None, doc.name], "linked_doctypes": linked, "redactions": redactions},
+		allowed_diff={"transcript": [None, doc.name], "linked_doctypes": linked, "truncated": bool(truncated)},
 	)
 
 
@@ -243,65 +348,71 @@ def _write(
 	roles=(sessions.AI_TRUSTED_RUNTIME,),
 	methods=("POST",),
 	fields={
+		"call_key": _call_key(),
 		"started_at": calls._timestamp(),
+		"ended_at": calls._timestamp(),
+		"chat_context": _chat_context(),
 		"segments": _segments(),
-		"ticket_id": text(1, 140, required=False),
-		"call_log_id": text(1, 140, required=False),
-		"call_key": text(1, 140, required=False),
-		"truncated": _flag(),
+		"redaction_counts": _redaction_counts(),
 	},
 	keyed=True,
 	session=sessions.REQUIRED,
 	runtime_only=True,
 	body_only=("segments",),
 )
-def record_transcript(
+def store_transcript(
+	call_key: str,
 	started_at: Any,
+	ended_at: Any,
+	chat_context: str,
 	segments: list[dict[str, Any]],
-	truncated: bool = False,
-	ticket_id: str | None = None,
-	call_log_id: str | None = None,
-	call_key: str | None = None,
+	redaction_counts: dict[str, int] | None = None,
 ) -> Outcome:
-	"""Record this session's redacted transcript (once per session; keyed)."""
+	"""Store this call's redacted transcript (once per session; keyed ``transcript-<call_key>``)."""
 	req = current_request()
 	if req is None or not req.session_id:
 		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
 	session_id = req.session_id
-	if ticket_id is not None and not calls._ticket_in_session(session_id, ticket_id):
-		raise PolicyRefused("ticket_out_of_scope")  # a missing ticket and another session's ticket alike
-	if call_log_id is not None and call_log_id != f"{CALL_LOG_PREFIX}{session_id}":
-		raise PolicyRefused("call_log_out_of_scope")
+	if ended_at < started_at:
+		raise InvalidRequest("invalid_range")
+	request_bytes = len(chat_context.encode("utf-8")) + sum(
+		len(seg["text"].encode("utf-8")) for seg in segments if seg["kind"] in (GUEST, AI)
+	)
+	if request_bytes > MAX_REQUEST_BYTES:
+		raise InvalidRequest("body_too_large")
 	codes = _issued_codes(session_id)
 	pepper = sessions._pepper() if codes else b""
-	body, redactions, staff = _render(segments, codes, _exact_references(session_id), pepper)
+	refs = _exact_references(session_id)
+	stored, _ = _stored(segments, codes, refs, pepper)
+	redacted_context, _ = _redact(chat_context, codes, refs, pepper)
+	kept, truncated = _cap(stored, len(redacted_context.encode("utf-8")))
+	counts = dict(redaction_counts or {})
+	size = len(redacted_context.encode("utf-8")) + _json_bytes(kept)
 	return journal.run_keyed(
 		kind=KIND,
 		payload={
-			"body_sha256": hashlib.sha256(body.encode()).hexdigest(),
-			"segment_count": len(segments),
-			"ticket_id": ticket_id,
+			"body_sha256": hashlib.sha256(
+				(redacted_context + json.dumps(kept, ensure_ascii=False)).encode("utf-8")
+			).hexdigest(),
+			"segment_count": len(kept),
 			"call_key": call_key,
 		},
 		execute=lambda _op: _write(
 			session_id=session_id,
 			call_key=call_key,
-			ticket_id=ticket_id,
-			call_log_id=call_log_id,
 			started_at=started_at,
-			body=body,
-			segment_count=len(segments),
-			staff=staff,
-			redactions=redactions,
+			ended_at=ended_at,
+			chat_context=redacted_context,
+			segments=kept,
 			truncated=truncated,
+			redaction_counts=counts,
+			size_bytes=size,
 		),
 		events=EVENTS,
 	)
 
 
 # --- read predicates, query conditions, automation refusal (hooks.py) -----------------------------------------------
-
-_AGENT = "Agent"
 
 
 def _ticket_of(doc: Any) -> str | None:
@@ -314,19 +425,29 @@ def _is_system_user(user: str) -> bool:
 	return frappe.get_cached_value("User", user, "user_type") == "System User"
 
 
+def _is_active_agent(user: str) -> bool:
+	"""Rule 5 and 6: an active HD Agent. Helpdesk owns the check; imported lazily as the app does elsewhere."""
+	from helpdesk.utils import is_agent  # type: ignore[import-not-found]
+
+	return bool(is_agent(user))
+
+
 def _mixed_ai_role(roles: set[str]) -> bool:
 	"""Rule 3: any AI, Flow or management principal role denies, even beside an explicit reader role."""
 	return bool(roles & AI_ROLES) or any(insights_security.is_ai_access_role(role) for role in roles)
 
 
 def _reads_every_row(user: str) -> bool:
-	"""Explicit readers of every row (owner ruling O7): System Manager and Agent Manager, unless rule 3 applies."""
+	"""Explicit readers of every row (owner ruling O7): System Manager, and Agent Manager with an active HD Agent,
+	unless rule 3 applies."""
 	if not _is_system_user(user):
 		return False
 	roles = set(frappe.get_roles(user))
 	if _mixed_ai_role(roles):
 		return False
-	return bool(roles & {SYSTEM_MANAGER, AGENT_MANAGER})
+	if SYSTEM_MANAGER in roles:
+		return True
+	return AGENT_MANAGER in roles and _is_active_agent(user)
 
 
 def transcript_has_permission(doc: Any, ptype: str = "read", user: str | None = None, debug: bool = False) -> bool:
@@ -341,13 +462,15 @@ def transcript_has_permission(doc: Any, ptype: str = "read", user: str | None = 
 	roles = set(frappe.get_roles(user))
 	if _mixed_ai_role(roles):
 		return False
-	if roles & {SYSTEM_MANAGER, AGENT_MANAGER}:
+	if SYSTEM_MANAGER in roles:
 		return True
-	if _AGENT in roles:
+	if AGENT_MANAGER in roles and _is_active_agent(user):
+		return True
+	if AGENT in roles and _is_active_agent(user):
 		ticket = _ticket_of(doc)
 		if not ticket:
 			return False
-		return bool(frappe.has_permission("HD Ticket", "write", doc=ticket, user=user, print_logs=False))
+		return bool(frappe.has_permission(TICKET_DOCTYPE, "write", doc=ticket, user=user, print_logs=False))
 	return False
 
 
