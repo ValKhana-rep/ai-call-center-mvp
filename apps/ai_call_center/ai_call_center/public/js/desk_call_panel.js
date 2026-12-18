@@ -94,7 +94,7 @@
     resume: "Resume",
     returnToAi: "Return to AI",
     hangUp: "Hang up",
-    hangUpConfirm: "End the call for everyone? The caller's call ends and the AI receptionist does not take it back.",
+    hangUpConfirm: "End the call for the guest? The AI receptionist does not take the call back.",
     hangUpYes: "End the call",
     hangUpNo: "Keep the call",
     startAudio: "Enable audio",

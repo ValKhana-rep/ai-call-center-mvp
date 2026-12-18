@@ -783,3 +783,9 @@ test("the Desk bootstrap guards SPA navigation away from a live call with frappe
   assert.match(source, /if \(!panel\.inCall\)/);
   assert.match(source, /frappe\.set_route\("Form", "HD Ticket", current\.name\)/);
 });
+
+test("the hang-up confirmation uses the copy named in dom-contract.md section 3", () => {
+  const source = readFileSync(new URL("../../ai_call_center/public/js/desk_call_panel.js", import.meta.url), "utf8");
+  assert.match(source, /hangUpConfirm: "End the call for the guest\? The AI receptionist does not take the call back\."/);
+  assert.equal(/for everyone/.test(source), false);
+});
