@@ -244,7 +244,7 @@ def test_the_call_ended_sums_split_the_duration_between_ai_staff_and_hold() -> N
         floor="ai",
         hold=None,
     )
-    lifecycle = _lifecycle(sent, machine=SimpleNamespace(ctx=ctx))
+    lifecycle = _lifecycle(sent, machine=lambda: SimpleNamespace(ctx=ctx))
 
     def step(at: int, row: str, audit: tuple[str, ...] = ()) -> None:
         transition = Transition(
