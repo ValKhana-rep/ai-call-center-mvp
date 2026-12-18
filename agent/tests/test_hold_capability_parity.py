@@ -91,6 +91,22 @@ def test_key_normalisation_agrees(raw: bytes) -> None:
     assert hold_capability.normalise_key(raw) == app.normalise_key(raw)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b" \r\n" + b"k" * 32 + b"\n",
+        b"\xa0" + b"k" * 32 + b"\n",  # NBSP is not ASCII whitespace: kept on both sides
+        b"\x1c\x85" + b"k" * 32 + b"\x1f\n",  # str.strip would drop these; bytes.strip does not
+        b"\x0b\x0c" + b"k" * 32 + b"\t\r\n",
+    ],
+)
+def test_worker_key_loader_matches_issuer_bytes(raw: bytes) -> None:
+    """The worker loader and the Frappe issuer strip the same raw bytes of a key file."""
+    app = load_app_contract()
+    loaded = hold_capability.key_from_bytes(raw).reveal().encode("latin-1")
+    assert loaded == app.normalise_key(raw)
+
+
 def test_key_normalisation_strips_surrounding_ascii_whitespace_only() -> None:
     app = load_app_contract()
     assert app.normalise_key(b" \r\nab c\n") == b"ab c"

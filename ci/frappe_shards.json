@@ -271,6 +271,10 @@
       "tests": 28,
       "seconds": 45
     },
+    "ai_call_center.tests.test_w8c_hold_capability": {
+      "tests": 18,
+      "seconds": 40
+    },
     "ai_call_center.tests.test_x03_version_mask": {
       "tests": 9,
       "seconds": 2

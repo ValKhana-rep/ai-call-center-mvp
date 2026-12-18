@@ -259,6 +259,17 @@ class TestHoldCapability(HandoffTestCase):
 		self.assertError(self.issue(ticket, "hold", True, label="epoch-bool"), 400, "invalid_request")
 		self.assertError(self.issue(ticket, "hold", "three", label="epoch-text"), 400, "invalid_request")
 
+	def test_gates_run_before_action_epoch_and_flag(self) -> None:
+		"""Issuer order: the staff gate, then the action and epoch checks, then the flag. A caller the staff
+		gate refuses gets that one refusal for any action or epoch, and the flag is not revealed to it."""
+		self.key_conf()
+		_session, ticket, _grant = self.transferred()
+		with patch.object(handoff, "staff_refusal", return_value="staff_not_authorized"):
+			self.assertError(self.issue(ticket, "bogus", 3, label="gate-bad-action"), 403, "forbidden")
+			self.assertError(self.issue(ticket, "hold", 0, label="gate-bad-epoch"), 403, "forbidden")
+			self.assertError(self.issue(ticket, "hold", 3, label="gate-flag-off"), 403, "forbidden")
+		self.assertError(self.issue(ticket, "bogus", 3, label="after-gate"), 400, "invalid_request")
+
 	def test_hang_up_issues(self) -> None:
 		"""Hang up is a separate capability in the contract enum: issued in transferred, verifiable by the worker."""
 		self.enable_hold()

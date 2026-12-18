@@ -58,16 +58,18 @@ def issue_capability(ticket_id: str, action: str, expected_epoch: int) -> dict[s
     admitted identity, the consumed grant and the epoch the staff panel acted on."""
     req = current_request()
     user = frappe.session.user
+    # Order (hold-capability.md section 2, then the rollback flag): the staff gate and the permission
+    # gate come first, so an unauthorised caller learns nothing from the action or epoch checks.
+    if handoff.staff_refusal(user, fresh=True):
+        raise Forbidden(handoff.STAFF_NOT_AUTHORIZED)
+    if not handoff.ticket_permitted(user, ticket_id):
+        raise _not_found("ticket_not_visible")
     if action not in contract.ACTIONS:
         raise InvalidRequest("action_invalid")
     if expected_epoch < 1:
         raise InvalidRequest("epoch_invalid")
     if not hold_capability.hold_recovery_enabled():
         raise PolicyRefused("hold_disabled")
-    if handoff.staff_refusal(user, fresh=True):
-        raise Forbidden(handoff.STAFF_NOT_AUTHORIZED)
-    if not handoff.ticket_permitted(user, ticket_id):
-        raise _not_found("ticket_not_visible")
     if frappe.db.get_value(TICKET, ticket_id, "ai_handoff_status") != TRANSFERRED:
         raise _not_found("not_transferred")
     grants = frappe.get_all(

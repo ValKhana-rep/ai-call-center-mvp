@@ -20,6 +20,7 @@ from receptionist.hold_capability import (
     AUDIENCE,
     CLAIM_KEYS,
     ISSUER,
+    JTI_RETENTION_S,
     KID,
     TYP,
     CapabilityRefused as Refused,
@@ -27,6 +28,7 @@ from receptionist.hold_capability import (
     LiveBinding,
     MemoryJtiStore,
     is_room_name,
+    key_from_bytes,
     normalise_key,
     verify,
 )
@@ -90,6 +92,7 @@ def check(
     live: LiveBinding = LIVE,
     store: MemoryJtiStore | None = None,
     revoked: frozenset[str] = frozenset(),
+    revocation: float | None = None,
     key: Secret = KEY,
 ) -> Any:
     return verify(
@@ -99,6 +102,7 @@ def check(
         live=live,
         jti_store=store if store is not None else MemoryJtiStore(clock=lambda: now),
         revoked_generations=revoked,
+        revocation_instant=revocation,
     )
 
 
@@ -234,6 +238,27 @@ def test_revoked() -> None:
     assert refused_reason(mint(payload()), revoked=frozenset({"GRANT-1"})) == "revoked"
 
 
+def test_issued_at_or_before_revocation_instant_is_refused() -> None:
+    """H8: a token whose iat is at or before the call's revocation instant is refused, even when
+    its generation is still admitted. A token issued after the instant verifies."""
+    token = mint(payload())  # iat == NOW
+    assert refused_reason(token, revocation=NOW) == "revoked"
+    later_instant = NOW + 1.0
+    earlier_instant = NOW - 1.0
+    assert refused_reason(token, revocation=later_instant) == "revoked"
+    assert check(token, revocation=earlier_instant).action == "hold"
+    assert check(token, revocation=None).action == "hold"
+
+
+def test_revocation_instant_compares_iat_not_now() -> None:
+    """The instant is compared with iat: a token minted at the instant or later passes, one minted
+    before it is refused, whatever the current time."""
+    later = mint(payload(iat=int(NOW) + 2, nbf=int(NOW) + 2, exp=int(NOW) + 62))
+    later_instant = NOW + 1.0
+    assert check(later, revocation=later_instant).action == "hold"
+    assert refused_reason(mint(payload()), revocation=later_instant) == "revoked"
+
+
 def test_action_state() -> None:
     """I12: an action the current state does not allow, or an unknown action, is refused."""
     assert refused_reason(mint(payload(action="resume"))) == "action_not_allowed"
@@ -331,3 +356,29 @@ def test_memory_store_purges() -> None:
     clock["now"] = 200.0
     assert store.consume("b", 210.0) is True
     assert len(store) == 1  # "a" is past its leeway and was dropped
+
+
+def test_jti_retention_is_exp_plus_ten_seconds() -> None:
+    """hold-capability.md section 4, check 5: a jti is stored until exp + 10 s."""
+    assert JTI_RETENTION_S == 10
+    clock = {"now": 100.0}
+    store = MemoryJtiStore(clock=lambda: clock["now"])
+    assert store.consume("a", 110.0) is True
+    clock["now"] = 120.0  # exp + 10: still recorded
+    assert store.consume("a", 110.0) is False
+    clock["now"] = 120.5  # past exp + 10: dropped
+    assert store.consume("a", 110.0) is True
+
+
+def test_key_loader_refuses_short_key_and_keeps_the_bytes() -> None:
+    """The worker loader normalises the raw file bytes; a short key is key_unavailable. The loaded
+    Secret verifies a token signed with the stripped key, and its repr carries no key text."""
+    loaded = key_from_bytes(b" \r\n" + KEY_TEXT.encode("ascii") + b"\n")
+    assert check(mint(payload()), key=loaded).action == "hold"
+    assert repr(loaded) == "Secret(***)"
+    with pytest.raises(Refused) as info:
+        key_from_bytes(b"k" * 31 + b"\n")
+    assert info.value.reason == "key_unavailable"
+    # A non-ASCII byte is kept as is (only ASCII whitespace is stripped): the key does not verify.
+    odd = key_from_bytes(b"\xa0" + KEY_TEXT.encode("ascii") + b"\n")
+    assert refused_reason(mint(payload()), key=odd) == "bad_signature"

@@ -5,7 +5,8 @@ return-to-AI or hang-up action. The worker calls :func:`verify` inside the per-c
 applies
 the transition and writes the metadata epoch in the same critical section (call-state.md, S1-4).
 Nothing here reads the clock, the environment or a store: ``now``, the live call state, the revoked
-generations and the ``jti`` store are injected, so the checks are deterministic under a fake clock.
+generations, the call's revocation instant and the ``jti`` store are injected, so the checks are
+deterministic under a fake clock.
 
 Contract facts this module enforces (``docs/receptionist/contracts/hold-capability.md``,
 ``tokens.md``):
@@ -14,9 +15,12 @@ Contract facts this module enforces (``docs/receptionist/contracts/hold-capabili
   must match :data:`ROOM_PATTERN` exactly (``fullmatch``, so a trailing newline is not
   accepted). The verifier binds them to ``LiveBinding.room``, the room the worker is serving:
   never to the AI Session's ``external_session_ref`` or to the session name.
-* The key is normalised by :func:`normalise_key` (ASCII whitespace stripped from both ends, as the
-  Frappe issuer does when it reads the key file) before use, so a key file with a trailing newline
-  verifies on both sides. A key shorter than 32 bytes after normalising is refused.
+* The key is loaded by :func:`key_from_bytes` from the raw key file bytes, normalised by
+  :func:`normalise_key` (ASCII whitespace stripped from both ends, exactly as the Frappe issuer does
+  when it reads the key file), so a key file with a trailing newline verifies on both sides. A key
+  shorter than 32 bytes after normalising is refused.
+* A token whose ``iat`` is at or before the call's revocation instant is refused as ``revoked``
+  (hold-capability.md section 5, check 4).
 * The ``jti`` store is part of the call's state. Every verification of one call must use the same
   store, or a store pinned to that call; otherwise a capability could be replayed through a second
   store. The worker side (S1-4) owns that wiring and backs :class:`JtiStore` with the S1-3 SQLite
@@ -73,6 +77,8 @@ TTL_DEFAULT_S: Final = 60
 TTL_MAX_S: Final = 120
 LEEWAY_S: Final = 5
 MIN_KEY_BYTES: Final = 32
+# A jti stays recorded until exp + 10 s (hold-capability.md section 4, check 5).
+JTI_RETENTION_S: Final = 10
 # The room name without anchors; use fullmatch. Schema form: "^" + ROOM_PATTERN + "$".
 ROOM_PATTERN: Final = "acc-call-[0-9a-hjkmnp-tv-z]{26}"
 _ROOM_RE: Final = re.compile(ROOM_PATTERN)
@@ -112,8 +118,22 @@ _INT_CLAIMS: Final = ("iat", "nbf", "exp", "epoch")
 def normalise_key(raw: bytes) -> bytes:
     """The key bytes both sides use: ASCII whitespace stripped from both ends.
 
-    Must equal the app's ``hold_capability_contract.normalise_key`` (parity test)."""
+    ``bytes.strip`` removes only ASCII whitespace (space, tab, LF, CR, VT, FF) and never decodes the
+    input. Must equal the app's ``hold_capability_contract.normalise_key`` (parity test)."""
     return raw.strip()
+
+
+def key_from_bytes(raw: bytes) -> Secret:
+    """The worker key loader: the key file's raw bytes, normalised as the issuer normalises them.
+
+    The S1-4 loader reads the file as bytes and passes them here. The normalised bytes are carried
+    in a ``Secret`` through latin-1, a lossless byte-to-character map, so no text decoding touches
+    the key.
+    A key shorter than :data:`MIN_KEY_BYTES` after normalising is refused as ``key_unavailable``."""
+    material = normalise_key(raw)
+    if len(material) < MIN_KEY_BYTES:
+        raise _refuse("key_unavailable")
+    return Secret(material.decode("latin-1"))
 
 
 def is_room_name(value: object) -> bool:
@@ -183,8 +203,9 @@ class JtiStore(Protocol):
 
     Sharing rule: every verification of one call records into the same store (or a store pinned to
     that call and used by no other call), so a capability cannot be replayed through a second
-    instance. Entries may be dropped once ``exp`` plus the leeway has passed, because :func:`verify`
-    refuses older tokens as expired before it reaches the store.
+    instance. Entries are kept until ``exp`` plus :data:`JTI_RETENTION_S` and may be dropped after
+    that; :func:`verify` refuses a token past ``exp`` plus the leeway as expired before it reaches
+    the store, so no replay window opens.
 
     The worker backs this with the S1-3 SQLite ledger (S1-4 wires it). A store that is not shared
     between the verifications of a call lets :func:`verify` accept a replay."""
@@ -197,8 +218,7 @@ class JtiStore(Protocol):
 class MemoryJtiStore:
     """Per-process one-use store for tests and single-process use.
 
-    Entries are dropped once the token is past its leeway window: after that :func:`verify` refuses
-    it as expired before it reaches the store."""
+    Entries are dropped once they are older than ``exp`` plus :data:`JTI_RETENTION_S`."""
 
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
@@ -215,7 +235,7 @@ class MemoryJtiStore:
 
     def _purge(self) -> None:
         now = self._clock()
-        for jti in [j for j, exp in self._seen.items() if exp + LEEWAY_S < now]:
+        for jti in [j for j, exp in self._seen.items() if exp + JTI_RETENTION_S < now]:
             del self._seen[jti]
 
     def __len__(self) -> int:
@@ -228,7 +248,11 @@ def _refuse(reason: str) -> CapabilityRefused:
 
 
 def _key_bytes(key: Secret) -> bytes:
-    material = normalise_key(key.reveal().encode("utf-8"))
+    try:
+        raw = key.reveal().encode("latin-1")  # the inverse of key_from_bytes
+    except UnicodeEncodeError:
+        raise _refuse("key_unavailable") from None
+    material = normalise_key(raw)
     if len(material) < MIN_KEY_BYTES:
         raise _refuse("key_unavailable")
     return material
@@ -292,8 +316,13 @@ def verify(
     live: LiveBinding,
     jti_store: JtiStore,
     revoked_generations: frozenset[str],
+    revocation_instant: float | None,
 ) -> Claims:
     """Verify one capability and consume its ``jti``. Raises :class:`CapabilityRefused` on failure.
+
+    ``revocation_instant`` is the call's current revocation instant (hold-capability.md section 5),
+    or ``None`` when the call has never been revoked. A token with ``iat`` at or before it is refused
+    as ``revoked``. The worker supplies it from its call state; S1-4 wires it.
 
     Call inside the same per-call lock that applies the transition and writes the metadata epoch.
     ``jti_store`` must be the call's shared (or call-pinned) store; see :class:`JtiStore`."""
@@ -335,6 +364,8 @@ def verify(
 
     generation = str(payload["claim_gen"])
     if generation in revoked_generations:
+        raise _refuse("revoked")
+    if revocation_instant is not None and iat <= revocation_instant:
         raise _refuse("revoked")
 
     epoch = int(payload["epoch"])
