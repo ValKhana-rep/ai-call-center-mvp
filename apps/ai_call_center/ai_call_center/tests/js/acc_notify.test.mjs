@@ -85,7 +85,13 @@ function makeFrappe() {
 			calls.routes.push(args);
 		},
 		realtime: {
+			// Models the pinned RealTimeClient: no socket until init(), and on() ignores a listener while none exists.
+			socket: null,
+			init() {
+				this.socket = {};
+			},
 			on(event, cb) {
+				if (!this.socket) return;
 				(calls.listeners[event] ||= []).push(cb);
 			},
 		},
@@ -165,8 +171,23 @@ function makeFetch() {
 	return { fetchFake, requests };
 }
 
-function load(frappe, files = [NOTIFY], clock = fakeClock(), fetchFake = undefined) {
-	const ctx = { frappe, __: (s) => s, console };
+// Fake jQuery for the one call the notice makes: $(document).on("app_ready", fn). The app_ready handlers are
+// recorded; startDesk() fires them the way Desk startup does after realtime.init().
+function makeJquery() {
+	const docEvents = {};
+	const $ = () => ({
+		on(event, fn) {
+			(docEvents[event] ||= []).push(fn);
+		},
+	});
+	const trigger = (event) => {
+		for (const fn of [...(docEvents[event] || [])]) fn();
+	};
+	return { $, trigger, docEvents };
+}
+
+function load(frappe, files = [NOTIFY], clock = fakeClock(), fetchFake = undefined, jq = makeJquery()) {
+	const ctx = { frappe, __: (s) => s, console, document: {}, $: jq.$ };
 	ctx.window = ctx;
 	ctx.setTimeout = clock.setTimeout;
 	ctx.clearTimeout = clock.clearTimeout;
@@ -180,18 +201,28 @@ function load(frappe, files = [NOTIFY], clock = fakeClock(), fetchFake = undefin
 	return ctx;
 }
 
-// A Desk session: fake frappe, fake fetch, fake clock, and the notice script loaded once.
-function setup() {
+// Desk startup: frappe.realtime.init() creates the socket, then app_ready fires.
+function startDesk(s) {
+	s.frappe.realtime.init();
+	s.jq.trigger("app_ready");
+}
+
+// A Desk session: fake frappe, fake fetch, fake clock, and the notice script loaded once. By default the desk has
+// started (realtime initialised, app_ready fired); started: false loads the script before startup, as a page does.
+function setup({ started = true } = {}) {
 	const fake = makeFrappe();
 	const clock = fakeClock();
 	const net = makeFetch();
-	const ctx = load(fake.frappe, [NOTIFY], clock, net.fetchFake);
+	const jq = makeJquery();
+	const ctx = load(fake.frappe, [NOTIFY], clock, net.fetchFake, jq);
+	const s = { ...fake, clock, ctx, api: ctx.AccNotify, joins: net.requests, jq, frappe: fake.frappe };
 	// The user clicks the close button of the toast with this id (frappe's own dismiss, then the notice's handler).
-	const userClose = (id) => {
+	s.userClose = (id) => {
 		const handle = fake.toasts.get(id);
 		handle.clickClose();
 	};
-	return { ...fake, clock, ctx, api: ctx.AccNotify, joins: net.requests, userClose };
+	if (started) startDesk(s);
+	return s;
 }
 
 // Answers join_view request number idx with a 200 envelope around body, then lets the promise chain run.
@@ -522,6 +553,28 @@ test("only the escalation event is subscribed; acc_call_resolved is not used", a
 	s.calls.listeners["acc_call_escalation"][0](terminal("answered"));
 	assert.equal(s.toasts.size, 0);
 	assert.equal(typeof s.ctx.AccNotify.register, "function");
+});
+
+test("loaded before realtime init: nothing subscribes until the socket exists, then waiting asks join_view", async () => {
+	// Desk order: the notice script runs as a synchronous tag, before frappe.realtime.init() and app_ready.
+	const s = setup({ started: false });
+	assert.equal(s.calls.listeners.acc_call_escalation, undefined);
+	assert.equal(s.ctx.__accCallNotifyListening, undefined);
+	// app_ready before init(): still no socket, so no subscription and no flag.
+	s.jq.trigger("app_ready");
+	assert.equal(s.calls.listeners.acc_call_escalation, undefined);
+	assert.equal(s.ctx.__accCallNotifyListening, undefined);
+	// Startup: init() creates the socket, app_ready fires; the subscription is made once.
+	startDesk(s);
+	assert.equal(s.ctx.__accCallNotifyListening, true);
+	assert.equal(s.calls.listeners.acc_call_escalation.length, 1);
+	s.jq.trigger("app_ready");
+	assert.equal(s.calls.listeners.acc_call_escalation.length, 1, "a second app_ready does not double-subscribe");
+	s.calls.listeners.acc_call_escalation[0](escalation());
+	assert.equal(s.joins.length, 1, "waiting issues one join_view request");
+	await reply(s, 0, waitingBody());
+	assert.equal(s.toasts.size, 1);
+	assert.equal(s.toasts.get(toastIdFor("1042", CK, 1)).opts.message, WAITING_TEXT);
 });
 
 test("the Desk notice client reads join_view with one same-origin GET and never writes or renders raw HTML", () => {

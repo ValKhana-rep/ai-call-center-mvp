@@ -41,6 +41,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Close button.** The pinned `frappe.ui.toast` has no `onClose` option. The notice binds a click handler to `.es-toast__close` after every toast render (create and same-id update), so a user close tombstones the key and a user-closed toast does not reopen.
 - **Tests.** The fake `fetch` returns the envelope; the fake toast re-renders its close button on each update and runs the handlers bound to it. New cases: network error, non-ok envelope, 401, and a close after a re-check update.
 
+## Unreleased: fix(notify): review round 2 for the caller-waiting toast (S2-3)
+
+- **Realtime subscription.** The notice script loads before `frappe.realtime.init()`, and `RealTimeClient.on()` ignores a listener while no socket exists, so the old load-time subscription never took effect and no toast could open in Desk. The listener now subscribes only when `frappe.realtime.socket` exists, and otherwise waits for `app_ready`, which Desk startup fires after `init()`. The subscribed flag is set only after a real subscription.
+- **Tests.** The fake realtime ignores `on()` until `init()` creates a socket. New case: the script loads before init, `app_ready` before init subscribes nothing, then init plus `app_ready` subscribes once and a waiting ping issues one join_view request and opens the toast.
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.

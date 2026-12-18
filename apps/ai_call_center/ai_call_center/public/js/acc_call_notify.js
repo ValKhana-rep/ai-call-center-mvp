@@ -337,11 +337,23 @@
 		}
 	}
 
+	// This script loads before frappe.realtime.init() (which startup runs), and RealTimeClient.on() ignores a listener
+	// while no socket exists. Subscribe only once the socket is there; the flag is set only after a real subscription.
+	function listenRealtime() {
+		if (root.__accCallNotifyListening) return true;
+		const realtime = typeof frappe !== "undefined" ? frappe.realtime : null;
+		if (!realtime || !realtime.socket) return false;
+		realtime.on(ESCALATION_EVENT, handleEscalation);
+		root.__accCallNotifyListening = true;
+		return true;
+	}
+
 	function register() {
 		if (typeof frappe === "undefined") return false;
-		if (frappe.realtime && !root.__accCallNotifyListening) {
-			root.__accCallNotifyListening = true;
-			frappe.realtime.on(ESCALATION_EVENT, handleEscalation);
+		if (!listenRealtime() && !root.__accCallNotifyAppReady && typeof $ === "function") {
+			// app_ready fires after frappe.realtime.init() in Desk startup.
+			root.__accCallNotifyAppReady = true;
+			$(document).on("app_ready", listenRealtime);
 		}
 		if (frappe.ui && frappe.ui.form && !root.__accCallNotifyForm) {
 			root.__accCallNotifyForm = true;
