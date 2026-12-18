@@ -394,7 +394,9 @@ print(hashlib.sha256(("FLOW_REDIS_URL=" + str(conf.get("redis_queue", ""))).enco
       fi
       ;;
   esac
-  if [ -n "$FLOW_SIDS" ]; then                                                                                    # 7
+  if [ -n "$FLOW_SIDS" ] && [ "$DRY" = 1 ]; then                                                                 # 7
+    say "   [dry-run] would verify sessions: $FLOW_SIDS (verify_sessions saves Flow Session rows, so a dry run skips it)"
+  elif [ -n "$FLOW_SIDS" ]; then
     json=$(flow_exec_json verify_sessions "{\"sids\": $(flow_sids_literal)}")
     ok=$(flow_query "$json" verify_ok "${FLOW_URL#http://}")
     if [ "$ok" = True ]; then

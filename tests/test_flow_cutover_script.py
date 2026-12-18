@@ -271,6 +271,8 @@ def test_dry_run_is_the_default_and_changes_nothing(stack: Stack) -> None:
     assert "would rewrite: S0" in result.stdout, "the dry run lists the sessions it would rewrite"
     saved = (stack.root / "state-out" / "migrate-dry-run.json").read_text(encoding="utf-8")
     assert "S0" in saved, "the inventory is saved in dry-run mode"
+    assert not any("verify_sessions" in call for call in calls), "a dry run never calls verify_sessions (it saves rows)"
+    assert "would verify sessions: S0" in result.stdout
     assert (stack.state / "mgr").read_text(encoding="utf-8").strip() == "local"
     assert (stack.state / "pilot").read_text(encoding="utf-8").strip() == "1"
 
