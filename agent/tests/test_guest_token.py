@@ -93,10 +93,15 @@ async def mint_one(
     return response, json.loads(response.body)
 
 
+_CAP_SETTERS = {
+    "max_calls": "UPDATE campaign SET max_calls = ? WHERE name = ?",
+}
+
+
 def cap(ledger: Any, column: str, value: int) -> None:
     conn = sqlite3.connect(ledger._path)
     try:
-        conn.execute(f"UPDATE campaign SET {column} = ? WHERE name = ?", (value, CAMPAIGN))
+        conn.execute(_CAP_SETTERS[column], (value, CAMPAIGN))
         conn.commit()
     finally:
         conn.close()
