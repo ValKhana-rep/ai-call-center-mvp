@@ -255,7 +255,7 @@ from ai_call_center.api import call_logs  # noqa: E402
 @ai_method(
 	roles=(sessions.AI_TRUSTED_RUNTIME,),
 	methods=("POST",),
-	fields={"direction": choice(CALL_LOG_DIRECTIONS), "started_at": calls._timestamp()},
+	fields={"direction": choice(CALL_LOG_DIRECTIONS), "started_at": _timestamp()},
 	keyed=True,
 	session=sessions.REQUIRED,
 	runtime_only=True,
@@ -291,13 +291,13 @@ def start_call_log(direction: str, started_at: datetime) -> Outcome:
 	roles=(sessions.AI_TRUSTED_RUNTIME,),
 	methods=("POST",),
 	fields={
-		"ended_at": calls._timestamp(),
+		"ended_at": _timestamp(),
 		"status": choice(CALL_LOG_END_STATUSES),
-		"outcome": choice(calls.OUTCOMES),
-		"summary": text(1, calls.SUMMARY_MAX_CHARS),
+		"outcome": choice(OUTCOMES),
+		"summary": text(1, SUMMARY_MAX_CHARS),
 		"ticket_id": text(1, 140, required=False),
 		"staff_user": text(1, 140, required=False),
-		"started_at": calls._timestamp(),  # required: the connect time (repairs a lost start)
+		"started_at": _timestamp(),  # required: the connect time (repairs a lost start)
 	},
 	keyed=True,
 	session=sessions.REQUIRED,
