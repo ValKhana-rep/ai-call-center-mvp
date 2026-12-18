@@ -159,6 +159,12 @@ class CallUsage:
         out["guard_events"] = str(guard["events"]) if guard else "unavailable"
         out["generations"] = str(guard["generations"]) if guard else "unavailable"
         out["max_prompt"] = str(guard["max_prompt"]) if guard else "unavailable"
+        # Generations with no usage event when the call ended; each is already charged at the
+        # full-window worst case inside guard_cum_usd (spend.py close()).
+        out["unmetered_generations"] = (
+            str(guard["unmetered_generations"]) if guard else "unavailable"
+        )
+        out["unarmed_usage"] = str(guard["unarmed_usage"]) if guard else "unavailable"
         out["allowance_remaining"] = "unavailable"
         out["first_audio_s"] = "unavailable"
         return out

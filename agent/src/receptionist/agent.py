@@ -645,6 +645,8 @@ async def receptionist_session(ctx: JobContext) -> None:
         # a completed handoff the runtime is already closed and this changes nothing.
         nonlocal shutting_down
         shutting_down = True
+        if guard is not None:
+            guard.close()  # timers off, outstanding unmetered turns charged, before the final line
         try:
             usage.emit(session.usage)  # one secret-free usage line per call (INF-01)
         except Exception as exc:  # measurement never blocks the call log or end_session
@@ -675,6 +677,8 @@ async def receptionist_session(ctx: JobContext) -> None:
     )
     # No recording, traces, logs or transcript; audio-only room input (see session_policy).
     await start_session(session, receptionist, ctx.room)
+    if guard is not None and not guard.bind_current():
+        logger.warning("spend guard not bound to a realtime session yet; binds on first speech")
 
     linked_identity = linked_identity_of(session)
     # The first participant the SDK links is the caller for the whole call; the audio input is
