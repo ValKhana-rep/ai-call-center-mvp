@@ -9,6 +9,7 @@ call's usage sink before the next start can reset it.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -17,6 +18,8 @@ from livekit.agents import Agent, AgentSession, llm
 from livekit.agents.voice.events import CloseEvent
 
 from receptionist.session_policy import start_session
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from livekit.agents.metrics.usage import AgentSessionUsage
@@ -28,12 +31,21 @@ class UsageSink(Protocol):
     def __call__(self, usage: AgentSessionUsage) -> None: ...
 
 
+HistorySink = Callable[[llm.ChatContext], None]
+
+
 class ModelSession:
     """One started AI session. ``aclose`` closes it and records its usage exactly once."""
 
-    def __init__(self, session: AgentSession[None], usage_sink: UsageSink) -> None:
+    def __init__(
+        self,
+        session: AgentSession[None],
+        usage_sink: UsageSink,
+        history_sink: HistorySink | None = None,
+    ) -> None:
         self._session = session
         self._usage_sink = usage_sink
+        self._history_sink = history_sink
         self._closed = False
 
     @property
@@ -48,6 +60,12 @@ class ModelSession:
         if self._closed:
             return
         self._closed = True
+        if self._history_sink is not None:
+            # Before the close, so the sink sees the session's own turns (S1-5 recovery seed).
+            try:
+                self._history_sink(self._session.history.copy())
+            except Exception as exc:
+                logger.warning("history sink failed (%s)", type(exc).__name__)
         try:
             await self._session.aclose()
         finally:
@@ -75,6 +93,7 @@ class ModelSessionFactory:
         attach_usage: Callable[[AgentSession[Any]], None],
         on_close: Callable[[CloseEvent], None],
         usage_sink: UsageSink,
+        history_sink: HistorySink | None = None,
     ) -> None:
         self._room = room
         self._guest_identity = guest_identity
@@ -84,6 +103,7 @@ class ModelSessionFactory:
         self._attach_usage = attach_usage
         self._on_close = on_close
         self._usage_sink = usage_sink
+        self._history_sink = history_sink
         self.starts = 0
 
     async def start(self, seed: llm.ChatContext | None = None) -> ModelSession:
@@ -96,4 +116,4 @@ class ModelSessionFactory:
         # the same policy function as the first session.
         await start_session(session, agent, self._room, guest_identity=self._guest_identity)
         self.starts += 1
-        return ModelSession(session, self._usage_sink)
+        return ModelSession(session, self._usage_sink, self._history_sink)

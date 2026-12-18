@@ -1089,6 +1089,24 @@ def _end_session(call: Call) -> Result:
     return Result("ok", {"session_id": call.session_name, "ended_at": rfc3339(state.ended_at)})
 
 
+def _verification_state(call: Call) -> Result:
+    """`session.verification_state` (S1-5): the bound session's verification as the server holds it
+    now. Read only; no contact, no customer, no secret."""
+    state = _session(call)
+    verified = verification_is_current(call.site, state)
+    expires = state.verification_expires_at if verified else None
+    return Result(
+        "ok",
+        {
+            "session_id": call.session_name,
+            "verified": verified,
+            "was_verified": state.verified_at is not None,
+            "verification_expires_at": rfc3339(expires) if expires is not None else None,
+            "as_of": rfc3339(call.site.now),
+        },
+    )
+
+
 # --- browser human handoff (HANDOFF-01; `handoff-01-server` api/handoff.py, docs/12 §1.10) -------
 
 HANDOFF_TOKEN_PREFIX = "MARKER-handoff-"  # every grant secret the fake issues
@@ -1822,6 +1840,9 @@ METHODS: dict[str, FakeMethod] = {
     # methods are `AI Trusted Runtime` only (never the receptionist) and session-bound.
     "ai_call_center.api.handoff.request_grant": FakeMethod(
         "POST", STAFF_ROLES, {"ticket_id": text(1, 140)}, _request_grant, session=UNBOUND
+    ),
+    "ai_call_center.api.session.verification_state": FakeMethod(
+        "GET", (AI_TRUSTED_RUNTIME,), {}, _verification_state
     ),
     "ai_call_center.api.handoff.list_pending": FakeMethod(
         "GET", (AI_TRUSTED_RUNTIME,), {}, _list_pending

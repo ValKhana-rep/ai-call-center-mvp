@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, cast
 
 import pytest
@@ -24,6 +25,7 @@ class FakeSession:
         self.options = options
         self.listeners: dict[str, list[Any]] = {}
         self.closed = False
+        self.history = llm.ChatContext.empty()
         self.index = len(FakeSession.created)
         FakeSession.created.append(self)
 
@@ -63,7 +65,12 @@ def recorder(monkeypatch: pytest.MonkeyPatch) -> Recorder:
     return rec
 
 
-def factory(rec: Recorder, *, session_options: dict[str, Any] | None = None) -> ModelSessionFactory:
+def factory(
+    rec: Recorder,
+    *,
+    session_options: dict[str, Any] | None = None,
+    history_sink: Callable[[llm.ChatContext], None] | None = None,
+) -> ModelSessionFactory:
     def new_model() -> object:
         model = object()
         rec.models.append(model)
@@ -92,6 +99,7 @@ def factory(rec: Recorder, *, session_options: dict[str, Any] | None = None) -> 
         attach_usage=attach,
         on_close=on_close,
         usage_sink=usage_sink,
+        history_sink=history_sink,
     )
 
 
@@ -167,3 +175,38 @@ async def test_the_seed_context_reaches_the_new_agent(recorder: Recorder) -> Non
     await fac.start()
     assert recorder.seeds[0] is seed
     assert recorder.seeds[1] is None  # a start without a seed carries no history
+
+
+async def test_history_sink_called_once_before_close(recorder: Recorder) -> None:
+    seen: list[dict[str, bool]] = []
+
+    def sink(history: llm.ChatContext) -> None:
+        # The session is still open when the sink runs; it sees the session's own history.
+        seen.append({"closed": FakeSession.created[0].closed, "items": len(history.items) == 0})
+
+    fac = factory(recorder, history_sink=sink)
+    session = await fac.start()
+    await session.aclose()
+    await session.aclose()  # the sink is guarded by the same once-only close
+    assert seen == [{"closed": False, "items": True}]
+    assert recorder.usage == ["usage-0-closed"]
+
+
+async def test_history_sink_failure_does_not_block_close_or_usage(recorder: Recorder) -> None:
+    def sink(history: llm.ChatContext) -> None:
+        raise RuntimeError("MARKER-sink")
+
+    fac = factory(recorder, history_sink=sink)
+    session = await fac.start()
+    await session.aclose()
+    assert session.closed is True
+    assert FakeSession.created[0].closed is True
+    assert recorder.usage == ["usage-0-closed"]
+
+
+async def test_no_sink_default_unchanged(recorder: Recorder) -> None:
+    fac = factory(recorder)
+    session = await fac.start()
+    await session.aclose()
+    assert FakeSession.created[0].closed is True
+    assert recorder.usage == ["usage-0-closed"]
