@@ -12,7 +12,7 @@ from tests.contract_fake import LOCAL_TZ, FakeAppointment, FakeSessionState, Fak
 CONTACT = "CONT-SYN-0001"
 OTHER_CONTACT = "CONT-SYN-0099"
 DAY = "2026-12-02"
-SERVICE = "consultation"
+SERVICE = "sunrise-sound-bath"
 ROOM_1 = "agent-pool"
 OWN_APPOINTMENT = "APP-SEED-0001"
 OWN_VERSION = "2026-11-30 09:00:00.000000"
@@ -41,18 +41,22 @@ def seed_booking(site: FakeSite) -> None:
     """Slots on 2026-12-02 (local), the caller's own appointment on 2026-12-03 and another
     customer's appointment at 11:00."""
     for item in (
-        slot("slot-20261202-0900", DAY, 9),
-        slot("slot-20261202-1400", DAY, 14),
-        slot("slot-20261202-1500", DAY, 15),
-        slot("slot-20261203-1000", "2026-12-03", 10),
-        slot("slot-20261202-1100", DAY, 11),  # full: another customer holds the one place
+        slot("slot-20261202-0900-sunrise-sound-bath", DAY, 9),
+        slot("slot-20261202-1400-sunrise-sound-bath", DAY, 14),
+        slot("slot-20261202-1500-sunrise-sound-bath", DAY, 15),
+        slot("slot-20261203-1000-sunrise-sound-bath", "2026-12-03", 10),
+        # full: another customer holds the one place
+        slot("slot-20261202-1100-sunrise-sound-bath", DAY, 11),
     ):
         site.slots[item.slot_id] = item
     site.appointments[OWN_APPOINTMENT] = FakeAppointment(
-        OWN_APPOINTMENT, "slot-20261203-1000", CONTACT, OWN_VERSION
+        OWN_APPOINTMENT, "slot-20261203-1000-sunrise-sound-bath", CONTACT, OWN_VERSION
     )
     site.appointments[OTHER_APPOINTMENT] = FakeAppointment(
-        OTHER_APPOINTMENT, "slot-20261202-1100", OTHER_CONTACT, "2026-11-30 09:30:00.000000"
+        OTHER_APPOINTMENT,
+        "slot-20261202-1100-sunrise-sound-bath",
+        OTHER_CONTACT,
+        "2026-11-30 09:30:00.000000",
     )
 
 

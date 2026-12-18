@@ -26,7 +26,7 @@ from tests.conftest import BASE_URL, SESSION_TOKEN
 from tests.contract_fake import FakeSite
 from tests.wire_support import Hold, held_clients
 
-SLOT = "slot-20261202-1400"
+SLOT = "slot-20261202-1400-sunrise-sound-bath"
 TICKET = "/api/method/ai_call_center.api.ticket.create_ticket"
 PROBE = "testonly.journal_probe"
 

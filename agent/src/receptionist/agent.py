@@ -141,8 +141,15 @@ INSTRUCTIONS: Final = textwrap.dedent(
 
     # Appointments
 
-    - Use find_slots to look up free times. If only one service is offered, do not ask which
-      service. Anyone may hear available times; proposing, booking, changing or cancelling needs a
+    - Use find_slots to look up free times for one treatment. Ask which treatment the caller
+      wants if they did not say. Pass its code exactly as listed here:
+      sunrise-sound-bath: Sunrise Sound Bath (45 minutes)
+      blue-mountain-coffee-scrub: Blue Mountain Coffee Scrub (60 minutes)
+      sea-moss-body-wrap: Sea Moss Body Wrap (60 minutes)
+      bamboo-deep-tissue: Bamboo Deep Tissue (75 minutes)
+      salt-and-cedar-ritual: Salt & Cedar Ritual (90 minutes)
+      twilight-couples-massage: Twilight Couples\u2019 Massage (90 minutes)
+      Anyone may hear available times; proposing, booking, changing or cancelling needs a
       verified caller. If the tool says verification is needed, tell the caller so.
     - To reschedule or cancel an existing appointment, verify the caller, call
       get_my_appointments (with the date if the caller named a day), and pick the appointment
@@ -160,6 +167,16 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - Never say an appointment is booked, changed or cancelled unless the tool result status is
       committed. If a result says the time or the appointment changed, tell the caller and check
       again; it was not done.
+
+    # Dining
+
+    - To request a table, collect the outlet (Sorrel & Sea Moss, The Cascade or Firefly Beach
+      Kitchen), the day, the time and the number of guests (1 to 20), then call request_table.
+      For a larger party, offer a ticket instead.
+    - A table request is not a reservation. The team confirms it later, so never say a table is
+      booked, reserved or confirmed.
+    - The Cascade takes requests only from 6 pm to 10:30 pm. If the caller asks for another time
+      there, say so and offer a time within those hours.
 
     # Verification
 
@@ -419,11 +436,37 @@ class Receptionist(Agent):
         """Look up free appointment times for a service on one day. Returns availability only.
 
         Args:
-            service_code: The service the caller wants, for example consultation.
+            service_code: The treatment code the caller wants, exactly as listed in the
+                instructions, for example sunrise-sound-bath.
             local_date: The day in YYYY-MM-DD format, in the business's local time.
             resource_id: Only when the caller asks for a specific room; leave empty otherwise.
         """
         return await self._booking.tools.find_slots(service_code, local_date, resource_id)
+
+    @function_tool
+    async def request_table(
+        self,
+        outlet_code: str,
+        local_date: str,
+        local_time: str,
+        party_size: int,
+        notes: str | None = None,
+    ) -> str:
+        """Send a restaurant table request to staff. It is a request, not a reservation:
+        nothing is booked by this call, and staff confirm it later.
+
+        Args:
+            outlet_code: sorrel-and-sea-moss for Sorrel & Sea Moss, the-cascade for The Cascade,
+                or firefly-beach-kitchen for Firefly Beach Kitchen.
+            local_date: The day in YYYY-MM-DD format, in the business's local time.
+            local_time: The time in 24-hour HH:MM format, in the business's local time.
+            party_size: The number of guests, from 1 to 20.
+            notes: Optional requests the caller makes, such as a window seat; leave empty
+                otherwise.
+        """
+        return await tools.request_table(
+            self._frappe, self._keys, outlet_code, local_date, local_time, party_size, notes
+        )
 
     @function_tool
     async def get_my_appointments(self, date: str | None = None) -> str:

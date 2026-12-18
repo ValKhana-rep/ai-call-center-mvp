@@ -54,6 +54,9 @@ STARTED = dump_tool_result(
 )
 
 
+SLOT_1400 = "slot-20261202-1400-sunrise-sound-bath"
+
+
 def view(state: str) -> str:
     return dump_tool_result(
         {"status": "ok", "verification": state, "message": VIEW_MESSAGES[state]}
@@ -164,8 +167,8 @@ async def test_unanswered_call_ends_unresolved_whatever_the_model_says(
 async def test_caller_verifies_on_the_keypad_then_books_with_the_rotated_credential(
     site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
 ) -> None:
-    proposal = proposed("book", "Book consultation 2026-12-02 14:00-14:30 (America/Jamaica)")
-    propose_args = {"action": "book", "slot_id": "slot-20261202-1400"}
+    proposal = proposed("book", "Book sunrise-sound-bath 2026-12-02 14:00-14:30 (America/Jamaica)")
+    propose_args = {"action": "book", "slot_id": SLOT_1400}
     script = [
         tool_step(
             "I want to book. It's " + CALLER_EMAIL,
@@ -176,9 +179,9 @@ async def test_caller_verifies_on_the_keypad_then_books_with_the_rotated_credent
         reply(STARTED),
         tool_step("I entered the code.", "check_verification", {}, "cv-1"),
         reply(view("verified")),
-        tool_step("The 2 pm consultation on 2 December.", "propose_booking", propose_args, "pb-1"),
+        tool_step("The 2 pm treatment on 2 December.", "propose_booking", propose_args, "pb-1"),
         reply(proposal),
-        tool_step("Yes, book it.", "book", {"slot_id": "slot-20261202-1400"}, "bk-1"),
+        tool_step("Yes, book it.", "book", {"slot_id": SLOT_1400}, "bk-1"),
         reply(booked(14)),
     ]
     async with call_with(site, credential, trusted_credential, script) as (session, agent, call):
@@ -190,11 +193,11 @@ async def test_caller_verifies_on_the_keypad_then_books_with_the_rotated_credent
         assert rotated != anonymous
         result = await say(session, "I entered the code.")
         expect_tool_turn(result, "check_verification", {}, view("verified"))
-        result = await say(session, "The 2 pm consultation on 2 December.")
+        result = await say(session, "The 2 pm treatment on 2 December.")
         expect_tool_turn(result, "propose_booking", propose_args, proposal)
         await harness_confirms(agent)
         result = await say(session, "Yes, book it.")
-        expect_tool_turn(result, "book", {"slot_id": "slot-20261202-1400"}, booked(14))
+        expect_tool_turn(result, "book", {"slot_id": SLOT_1400}, booked(14))
     assert [r.path for r in site.requests] == [
         START,
         VERIFY,
@@ -294,7 +297,7 @@ async def test_session_expiry_mid_call_reports_session_ended_and_starts_nothing_
         tool_step(
             "Book 2 pm then.",
             "propose_booking",
-            {"action": "book", "slot_id": "slot-20261202-1400"},
+            {"action": "book", "slot_id": SLOT_1400},
             "pb-1",
         ),
         reply(refused("session_ended")),
@@ -313,7 +316,7 @@ async def test_session_expiry_mid_call_reports_session_ended_and_starts_nothing_
         expect_tool_turn(
             result,
             "propose_booking",
-            {"action": "book", "slot_id": "slot-20261202-1400"},
+            {"action": "book", "slot_id": SLOT_1400},
             refused("session_ended"),
         )
         assert await call.runtime.start() is False

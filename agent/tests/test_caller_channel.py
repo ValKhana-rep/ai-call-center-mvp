@@ -69,6 +69,10 @@ OTHER = "staff-synthetic-0002"
 TRUSTED_AUTH = "token MARKER-trusted-runtime-key:"
 
 
+SLOT_1400 = "slot-20261202-1400-sunrise-sound-bath"
+SLOT_1500 = "slot-20261202-1500-sunrise-sound-bath"
+
+
 class FakeParticipant:
     """Records registrations the way ``rtc.LocalParticipant.register_rpc_method`` does and
     invokes a handler with the SDK's ``rtc.RpcInvocationData``."""
@@ -109,7 +113,7 @@ async def start_challenge(agent: Receptionist) -> None:
     await agent._verification.tools.verify_customer(CALLER_EMAIL)
 
 
-async def propose(agent: Receptionist, slot: str = "slot-20261202-1400") -> None:
+async def propose(agent: Receptionist, slot: str = SLOT_1400) -> None:
     await agent._booking.tools.propose_booking("book", slot_id=slot)
 
 
@@ -345,7 +349,7 @@ async def test_confirmation_binds_the_pending_proposal_and_the_runtime_token(
         assert count(site, CONFIRM) == 1
         assert notes == [STATUS_INSTRUCTIONS["confirmed"]]
         # A new proposal supersedes the confirmed one: the old ref no longer confirms anything.
-        await propose(agent, "slot-20261202-1500")
+        await propose(agent, SLOT_1500)
         assert await room.invoke(RPC_CHOICE, {"ref": choice["ref"], "approved": True}) == {
             "result": "superseded"
         }
@@ -368,7 +372,7 @@ async def test_decline_and_expiry_drop_the_proposal_without_a_confirmation(
         assert await room.invoke(RPC_CHOICE, {"ref": ref, "approved": True}) == {
             "result": "superseded"
         }
-        await propose(agent, "slot-20261202-1500")
+        await propose(agent, SLOT_1500)
         ref = (await room.invoke(RPC_STATE))["confirmation"]["ref"]
         site.now += timedelta(minutes=6)
         assert (await room.invoke(RPC_STATE))["confirmation"] is None
@@ -414,11 +418,11 @@ async def test_live_scenario_never_exposes_the_code_to_the_model_logs_or_call_lo
         tool_step(
             "Book two pm please.",
             "propose_booking",
-            {"action": "book", "slot_id": "slot-20261202-1400"},
+            {"action": "book", "slot_id": SLOT_1400},
             "c4",
         ),
         tool_step(
-            STATUS_INSTRUCTIONS["confirmed"], "book", {"slot_id": "slot-20261202-1400"}, "c5"
+            STATUS_INSTRUCTIONS["confirmed"], "book", {"slot_id": SLOT_1400}, "c5"
         ),
     ]
     async with open_call(site, credential, trusted_credential) as call:

@@ -60,6 +60,7 @@ RECEPTIONIST_TOOLS = {
     "book",
     "reschedule",
     "cancel",
+    "request_table",
     "get_my_profile",
     "update_profile_field",
 }

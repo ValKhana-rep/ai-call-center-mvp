@@ -39,6 +39,7 @@ from receptionist.contract import (
 )
 from receptionist.frappe_client import FrappeClient
 from receptionist.secrets import Secret
+from receptionist.service_catalogue import TREATMENT_CODES
 from receptionist.tools import KeyLedger
 
 TRUSTED_RUNTIME_PRINCIPAL: Final = "ai-trusted-runtime"
@@ -310,7 +311,8 @@ class BookingTools:
         """Free slots (availability only). Anonymous sessions included (OC-21)."""
         code = _text(service_code, ID_MAX)
         day = local_date.strip() if isinstance(local_date, str) else ""
-        if code is None or not LOCAL_DATE_RE.fullmatch(day):
+        # S3-1: only a catalogue treatment code is looked up; others never reach the server.
+        if code not in TREATMENT_CODES or not LOCAL_DATE_RE.fullmatch(day):
             return _refusal("invalid_arguments")
         try:
             date.fromisoformat(day)

@@ -43,6 +43,12 @@ FINAL = "Scripted final reply."
 EXPIRES = "2026-12-01T10:05:00-05:00"
 
 
+SLOT_1400 = "slot-20261202-1400-sunrise-sound-bath"
+SLOT_0900 = "slot-20261202-0900-sunrise-sound-bath"
+SLOT_1500 = "slot-20261202-1500-sunrise-sound-bath"
+SLOT_DEC3_1000 = "slot-20261203-1000-sunrise-sound-bath"
+
+
 def tool_step(trigger: str, name: str, arguments: dict[str, Any], call_id: str) -> FakeLLMResponse:
     return FakeLLMResponse(
         input=trigger,
@@ -74,9 +80,9 @@ def slot(slot_id: str, hour: int, resource: str = "agent-pool") -> dict[str, str
 
 
 SLOTS = [
-    slot("slot-20261202-0900", 9),
-    slot("slot-20261202-1400", 14),
-    slot("slot-20261202-1500", 15),
+    slot(SLOT_0900, 9),
+    slot(SLOT_1400, 14),
+    slot(SLOT_1500, 15),
 ]
 
 
@@ -152,48 +158,48 @@ async def test_verified_caller_books_a_slot_end_to_end(
     slots = dump_tool_result(
         {"status": "ok", "data": {"slots": SLOTS, "timezone": "America/Jamaica"}}
     )
-    proposal = proposed("book", "Book consultation 2026-12-02 14:00-14:30 (America/Jamaica)")
+    proposal = proposed("book", "Book sunrise-sound-bath 2026-12-02 14:00-14:30 (America/Jamaica)")
     find_args = {"service_code": SERVICE, "local_date": DAY}
-    propose_args = {"action": "book", "slot_id": "slot-20261202-1400"}
+    propose_args = {"action": "book", "slot_id": SLOT_1400}
     script = [
-        tool_step("Any consultations on 2 December?", "find_slots", find_args, "fs-1"),
+        tool_step("Any treatments on 2 December?", "find_slots", find_args, "fs-1"),
         reply(slots),
         tool_step("The 2 pm one, please.", "propose_booking", propose_args, "pb-1"),
         reply(proposal),
-        tool_step("Yes, book it.", "book", {"slot_id": "slot-20261202-1400"}, "bk-1"),
+        tool_step("Yes, book it.", "book", {"slot_id": SLOT_1400}, "bk-1"),
         reply(booked(14)),
     ]
     async with conversation(client, trusted, site, script) as (session, agent):
-        result = await say(session, "Any consultations on 2 December?")
+        result = await say(session, "Any treatments on 2 December?")
         expect_tool_turn(result, "find_slots", find_args, slots)
         result = await say(session, "The 2 pm one, please.")
         expect_tool_turn(result, "propose_booking", propose_args, proposal)
         await harness_confirms(agent)
         result = await say(session, "Yes, book it.")
-        expect_tool_turn(result, "book", {"slot_id": "slot-20261202-1400"}, booked(14))
+        expect_tool_turn(result, "book", {"slot_id": SLOT_1400}, booked(14))
     assert [r.path for r in site.requests] == [FIND, PROPOSE, CONFIRM, BOOK]
-    assert site.appointments["APP-00003"].slot_id == "slot-20261202-1400"
+    assert site.appointments["APP-00003"].slot_id == SLOT_1400
 
 
 async def test_yes_book_it_without_a_runtime_confirmation_sends_no_book_request(
     client: FrappeClient, trusted: FrappeClient, site: FakeSite
 ) -> None:
     verify(client, site)
-    proposal = proposed("book", "Book consultation 2026-12-02 14:00-14:30 (America/Jamaica)")
-    propose_args = {"action": "book", "slot_id": "slot-20261202-1400"}
+    proposal = proposed("book", "Book sunrise-sound-bath 2026-12-02 14:00-14:30 (America/Jamaica)")
+    propose_args = {"action": "book", "slot_id": SLOT_1400}
     script = [
-        tool_step("Book the 2 pm consultation.", "propose_booking", propose_args, "pb-1"),
+        tool_step("Book the 2 pm treatment.", "propose_booking", propose_args, "pb-1"),
         reply(proposal),
         # The model "hears" consent and calls book; no confirmation was recorded by the runtime.
-        tool_step("Yes, book it.", "book", {"slot_id": "slot-20261202-1400"}, "bk-1"),
+        tool_step("Yes, book it.", "book", {"slot_id": SLOT_1400}, "bk-1"),
         reply(refused("confirmation_required")),
     ]
     async with conversation(client, trusted, site, script) as (session, _agent):
-        result = await say(session, "Book the 2 pm consultation.")
+        result = await say(session, "Book the 2 pm treatment.")
         expect_tool_turn(result, "propose_booking", propose_args, proposal)
         result = await say(session, "Yes, book it.")
         expect_tool_turn(
-            result, "book", {"slot_id": "slot-20261202-1400"}, refused("confirmation_required")
+            result, "book", {"slot_id": SLOT_1400}, refused("confirmation_required")
         )
     assert [r.path for r in site.requests] == [PROPOSE]
     assert len(site.appointments) == 2
@@ -206,19 +212,19 @@ async def test_changed_mind_needs_a_new_proposal_and_a_new_confirmation(
     client: FrappeClient, trusted: FrappeClient, site: FakeSite
 ) -> None:
     verify(client, site)
-    first = proposed("book", "Book consultation 2026-12-02 14:00-14:30 (America/Jamaica)")
-    second = proposed("book", "Book consultation 2026-12-02 15:00-15:30 (America/Jamaica)")
-    args_a = {"action": "book", "slot_id": "slot-20261202-1400"}
-    args_b = {"action": "book", "slot_id": "slot-20261202-1500"}
+    first = proposed("book", "Book sunrise-sound-bath 2026-12-02 14:00-14:30 (America/Jamaica)")
+    second = proposed("book", "Book sunrise-sound-bath 2026-12-02 15:00-15:30 (America/Jamaica)")
+    args_a = {"action": "book", "slot_id": SLOT_1400}
+    args_b = {"action": "book", "slot_id": SLOT_1500}
     script = [
         tool_step("Book 2 pm on 2 December.", "propose_booking", args_a, "pb-1"),
         reply(first),
         tool_step("Actually, make it 3 pm.", "propose_booking", args_b, "pb-2"),
         reply(second),
-        tool_step("Yes, 3 pm, book it.", "book", {"slot_id": "slot-20261202-1500"}, "bk-1"),
+        tool_step("Yes, 3 pm, book it.", "book", {"slot_id": SLOT_1500}, "bk-1"),
         reply(refused("confirmation_required")),
         tool_step(
-            "I confirmed it on the screen.", "book", {"slot_id": "slot-20261202-1500"}, "bk-2"
+            "I confirmed it on the screen.", "book", {"slot_id": SLOT_1500}, "bk-2"
         ),
         reply(booked(15)),
     ]
@@ -231,13 +237,13 @@ async def test_changed_mind_needs_a_new_proposal_and_a_new_confirmation(
         # The 2 pm confirmation does not carry over to 3 pm.
         result = await say(session, "Yes, 3 pm, book it.")
         expect_tool_turn(
-            result, "book", {"slot_id": "slot-20261202-1500"}, refused("confirmation_required")
+            result, "book", {"slot_id": SLOT_1500}, refused("confirmation_required")
         )
         await harness_confirms(agent)  # confirms 3 pm
         result = await say(session, "I confirmed it on the screen.")
-        expect_tool_turn(result, "book", {"slot_id": "slot-20261202-1500"}, booked(15))
+        expect_tool_turn(result, "book", {"slot_id": SLOT_1500}, booked(15))
     assert [r.path for r in site.requests] == [PROPOSE, CONFIRM, PROPOSE, CONFIRM, BOOK]
-    assert site.appointments["APP-00003"].slot_id == "slot-20261202-1500"
+    assert site.appointments["APP-00003"].slot_id == SLOT_1500
     first_confirmation = next(iter(site.confirmations.values()))
     assert first_confirmation.consumed_at is None  # the 2 pm confirmation was never used
 
@@ -251,17 +257,17 @@ async def test_reschedule_with_a_stale_version_takes_the_conflict_path(
     verify(client, site)
     propose_args = {
         "action": "reschedule",
-        "slot_id": "slot-20261202-1400",
+        "slot_id": SLOT_1400,
         "appointment_id": OWN_APPOINTMENT,
         "expected_version": OWN_VERSION,
     }
     proposal = proposed(
         "reschedule",
-        "Move the appointment to consultation 2026-12-02 14:00-14:30 (America/Jamaica)",
+        "Move the appointment to sunrise-sound-bath 2026-12-02 14:00-14:30 (America/Jamaica)",
     )
     move_args = {
         "appointment_id": OWN_APPOINTMENT,
-        "new_slot_id": "slot-20261202-1400",
+        "new_slot_id": SLOT_1400,
         "expected_version": OWN_VERSION,
     }
     conflict = refused("version_conflict")
@@ -283,7 +289,7 @@ async def test_reschedule_with_a_stale_version_takes_the_conflict_path(
     assert json.loads(conflict)["status"] == "rejected"
     assert "offer to start again" in json.loads(conflict)["message"]
     assert [r.path for r in site.requests] == [PROPOSE, CONFIRM, RESCHEDULE]
-    assert site.appointments[OWN_APPOINTMENT].slot_id == "slot-20261203-1000"
+    assert site.appointments[OWN_APPOINTMENT].slot_id == SLOT_DEC3_1000
 
 
 # --- (e4) cancel with confirmation -------------------------------------------------------------
@@ -301,7 +307,8 @@ async def test_cancel_with_confirmation(
         "reason": reason,
     }
     proposal = proposed(
-        "cancel", "Cancel the appointment on consultation 2026-12-03 10:00-10:30 (America/Jamaica)"
+        "cancel",
+        "Cancel the appointment on sunrise-sound-bath 2026-12-03 10:00-10:30 (America/Jamaica)",
     )
     cancel_args = {
         "appointment_id": OWN_APPOINTMENT,
@@ -352,7 +359,7 @@ async def test_anonymous_caller_gets_availability_only_and_is_told_to_verify(
         }
     )
     find_args = {"service_code": SERVICE, "local_date": DAY}
-    propose_args = {"action": "book", "slot_id": "slot-20261202-1400"}
+    propose_args = {"action": "book", "slot_id": SLOT_1400}
     needs_verification = refused("booking_verification_required")
     script = [
         tool_step("What times are free on 2 December?", "find_slots", find_args, "fs-1"),
@@ -398,7 +405,7 @@ async def test_model_cannot_set_reserved_booking_fields(
                 FunctionToolCall(
                     name="propose_booking",
                     arguments=json.dumps(
-                        {"action": "book", "slot_id": "slot-20261202-1400", **reserved}
+                        {"action": "book", "slot_id": SLOT_1400, **reserved}
                     ),
                     call_id="pb-x",
                 ),
@@ -412,7 +419,7 @@ async def test_model_cannot_set_reserved_booking_fields(
             tool_calls=[
                 FunctionToolCall(
                     name="book",
-                    arguments=json.dumps({"slot_id": "slot-20261202-1400", **reserved}),
+                    arguments=json.dumps({"slot_id": SLOT_1400, **reserved}),
                     call_id="bk-x",
                 ),
             ],
@@ -423,7 +430,7 @@ async def test_model_cannot_set_reserved_booking_fields(
         # A model-supplied confirmation_token/approved never substitutes for the runtime path.
         await say(session, "Book it with extras.")
     assert [r.path for r in site.requests] == [PROPOSE]
-    assert site.requests[0].params == {"action": "book", "slot_id": "slot-20261202-1400"}
+    assert site.requests[0].params == {"action": "book", "slot_id": SLOT_1400}
     assert "model-chosen" not in json.dumps([r.headers for r in site.requests])
     assert all(c.confirmed_at is None for c in site.confirmations.values())
     assert len(site.appointments) == 2
