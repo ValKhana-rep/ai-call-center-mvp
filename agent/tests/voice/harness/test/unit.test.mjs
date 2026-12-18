@@ -442,6 +442,26 @@ test("leaking bundle file is deleted and only its name and rule are reported", (
   assert.equal(JSON.stringify(leaks).includes(token), false);
 });
 
+test("leak scanner covers every bundle file, including .log (finding 5)", () => {
+  const dir = tmp();
+  const leakingLog = join(dir, "worker-container.log");
+  writeFileSync(leakingLog, `{"secret":"sup3rSecretValue"}\n`);
+  const tokenLog = join(dir, "other.log");
+  writeFileSync(tokenLog, "token aaaaaaaaaaaa.bbbbbbbbbbbb.cccccccccccc\n");
+  const cleanBin = join(dir, "capture.bin");
+  writeFileSync(cleanBin, "plain bytes");
+  const { assertClean } = makeRedactor(["sup3rSecretValue"]);
+  const leaks = purgeLeaks([leakingLog, tokenLog, cleanBin], dir, assertClean);
+  assert.deepEqual(leaks, [
+    { file: "worker-container.log", rule: "secret value" },
+    { file: "other.log", rule: "token-shaped string" },
+  ]);
+  assert.equal(existsSync(leakingLog), false, "a leaking .log is deleted");
+  assert.equal(existsSync(tokenLog), false, "a token-shaped .log is deleted");
+  assert.equal(existsSync(cleanBin), true, "a clean file is kept");
+  assert.equal(JSON.stringify(leaks).includes("sup3rSecretValue"), false);
+});
+
 test("counter fails closed on a malformed calls field", () => {
   const cases = {
     missing: {},
@@ -762,7 +782,7 @@ test("log tail: an unreadable worker log is refused before any reservation (miss
 
 test("log tail: the run's stop watcher starts at the end of the file recorded before the gate", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
-  const tailAt = src.indexOf("createLogTail(workerLogPath");
+  const tailAt = src.indexOf("createLogTail(workerLogFile");
   const reserveAt = src.indexOf("reserveCallRecord(ledgerPath");
   assert.ok(tailAt > 0 && reserveAt > tailAt, "the tail is created before the first reservation");
   assert.match(src, /if \(stopWatch\) logComplete = stopWatch\.drain\(\)\.complete;/, "the drain sets log coverage");
@@ -1888,9 +1908,66 @@ test("run-call wiring: onStop and finally save remote audio before browser close
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.match(src, /const saveRemoteAudio = createRemoteAudioSaver\(/);
   assert.match(src, /saveRemoteAudio\(\)\.finally\(\(\) => \{\s*if \(browser\) browser\.close\(\)\.catch\(\(\) => \{\}\);\s*\}\);/);
-  assert.match(src, /waitForCallLog\(stopWatch, callLogWatcher, \{ timeoutMs: CALL_LOG_WAIT_MS, shouldStop: \(\) => Boolean\(stopRule\) \}\)/);
+  assert.match(src, /waitForCallLog\(stopWatch, callLogWatcher, \{ timeoutMs: Math\.max\(0, Math\.min\(CALL_LOG_WAIT_MS, deadline - Date\.now\(\)\)\), shouldStop: \(\) => Boolean\(stopRule\) \}\)/);
   const finallyIdx = src.indexOf("} finally {");
   const saveInFinally = src.indexOf("await saveRemoteAudio();", finallyIdx);
   const closeInFinally = src.indexOf("closeBrowserForCoverage(browser", finallyIdx);
   assert.ok(saveInFinally > finallyIdx && closeInFinally > saveInFinally, "finally saves remote audio before closing browser");
+});
+
+test("run-call wiring (finding 1): the reserved interval is the scenario cap plus the shutdown margin, and the hard close is at the cap", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  // The hard close is at the end of the scenario cap, not 10 s after it.
+  assert.doesNotMatch(src, /deadlineMs \+ 10000/);
+  assert.doesNotMatch(src, /setTimeout\(\(\) => \{ aborted = "deadline"; browser\.close/);
+  assert.match(src, /hardTimer = setTimeout\(\(\) => \{\s*aborted = "deadline";\s*log\.event\("hard_close"/);
+  // The settlement uses the real elapsed time: no clamp to the reservation.
+  assert.doesNotMatch(src, /Math\.min\(\(Date\.now\(\) - reservedAtMs\)/);
+  assert.match(src, /minutes: \(Date\.now\(\) - reservedAtMs\) \/ 60000 \}/);
+  // Shutdown is not cut short: the hard timer is cleared only after the browser closes, on every path.
+  const finallyAt = src.indexOf("} finally {");
+  const closeAt = src.indexOf("closeBrowserForCoverage(browser", finallyAt);
+  const clearAt = src.indexOf("if (hardTimer) clearTimeout(hardTimer);", finallyAt);
+  assert.ok(closeAt > finallyAt && clearAt > closeAt, "the hard timer is cleared after the browser close, not before it");
+  assert.doesNotMatch(src.slice(finallyAt, closeAt), /clearTimeout\(hardTimer\)/, "no clear before the shutdown runs");
+  // The reservation carries the margin, and a HALTED settlement is a ledger failure for the verdict.
+  assert.match(src, /halt === HALTED/);
+});
+
+test("run-call wiring (finding 5): no raw worker output file, no ledger path in the AH reservation event", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.doesNotMatch(src, /worker-container\.log/, "docker output is never written to the bundle");
+  assert.doesNotMatch(src, /createContainerLogReader\(\{[\s\S]*?outFile/, "the container reader takes no output file");
+  const ahEvent = src.match(/log\.event\("call_reserved", \{ calls_used: reservation\.calls, cap: AH_CAMPAIGN\.hardCalls[^\n]*\}\);/);
+  assert.ok(ahEvent, "the AH reservation event exists");
+  assert.doesNotMatch(ahEvent[0], /ledger/, "the AH reservation event carries no ledger path");
+});
+
+test("run-call --rerun-of: refuses a malformed id, an offline run, and a non-AH scenario before any reservation", () => {
+  const ledger = join(tmp(), "call-counter.json");
+  writeLedger(ledger);
+  const UUID = "3f2a9c10-7b1e-4d2a-9c8e-0a1b2c3d4e5f";
+  const bad = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--rerun-of", "not-an-id"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /--rerun-of must name one reservation id/);
+  const missing = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--rerun-of"], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /--rerun-of must name one reservation id/);
+  const offline = runNode(["run-call.mjs", "--offline", "--scenario", "scenarios/call1.yaml", "--rerun-of", UUID]);
+  assert.equal(offline.status, 2);
+  assert.match(offline.stderr, /live only/);
+  // call1 is the archived legacy campaign: a re-run of it is refused, and the ledger is untouched.
+  const legacy = runNode(["run-call.mjs", "--scenario", "scenarios/call1.yaml", "--rerun-of", UUID], { ACC_VOICE_CALL_COUNTER: ledger });
+  assert.equal(legacy.status, 2);
+  assert.match(legacy.stderr, /--rerun-of applies to acc-ah-protocol only/);
+  assert.equal(readCounter(ledger).calls, 1, "no reservation for a refused re-run");
+});
+
+test("run-call wiring: --rerun-of reaches the AH reservation, a pre-work failure is passed to the settle, and scenario work is marked", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.match(src, /const reservedSeconds = scenario\.max_seconds \+ AH_CAMPAIGN\.shutdownMarginSeconds;/);
+  assert.match(src, /worstCaseSeconds: reservedSeconds, rerunOf: args\.rerunOf \}/);
+  assert.match(src, /settleAhRun\(ledgerPath, reservation\.reservationId, \{ stopRule, logComplete, failure: preWorkFailure,/);
+  assert.match(src, /scenarioWorkStarted = true;\n\s+for \(const step of scenario\.steps\)/);
+  assert.match(src, /if \(reservation && !scenarioWorkStarted\) preWorkFailure = \{ reason: preWorkReason, scenarioWorkStarted: false \};/);
 });

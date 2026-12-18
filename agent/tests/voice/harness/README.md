@@ -345,3 +345,10 @@ A crashed run can leave its reservation `IN_PROGRESS`, and a failed finalize wri
    Keep the entry in the history, and record the reason and your name in its `note`.
 4. Delete `<ledger>.halt` only after step 3, and only if the ledger now shows no `IN_PROGRESS` entry.
 5. Record the action in the run's evidence folder.
+
+## acc-ah-protocol ledger: stop-and-report and owner resolution (2026-12-18)
+
+- **Stop lines persist.** A reservation whose projected spend reaches US$6.50 (or passes US$7.50), or whose projected Gemini minutes pass 300, is refused, and the ledger gets a `campaign_halt` object (`kind: stop-and-report`, `reason`, `call`, `at`) under the ledger lock. Every later reservation is refused while `campaign_halt` is present.
+- **Overruns and unproven shutdowns persist too.** A call whose real elapsed time passes its reservation is recorded `HALTED` with its real minutes charged. A call whose shutdown or log coverage cannot be proven charges the worst case, stays `IN_PROGRESS`, and gets `campaign_halt` (`kind: HALTED`). A pre-work failure without positive log coverage is recorded `FAILED-STOP` with `held_for_review: true` and can never be re-run.
+- **Owner resolution is by hand.** The harness has no command for it. To resume after a reviewed halt, the owner edits the ledger file and sets `owner_resolution` to a non-empty note, for example `"owner reviewed the stop report 2026-12-19; proceed"`. The `campaign_halt` record stays in the file as history. A new halt clears `owner_resolution`, so each halt needs its own resolution.
+- **Halt marker.** `<ledger>.halt` still refuses reservations until the owner removes it (see above). Owner resolution does not remove it.
