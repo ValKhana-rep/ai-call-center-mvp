@@ -875,6 +875,42 @@ def test_one_guard_meters_every_model_session_of_the_call(
     assert (first.interrupts, second.interrupts) == (0, 1)
 
 
+def test_a_generation_open_when_its_session_closes_is_charged_and_does_not_end_the_call() -> None:
+    # S1-4b: the AI session closes when staff are admitted, mid-reply; the call goes on.
+    guard, session, stops, loop = make_timed_guard()
+    before = guard.summary()["cum_usd"]
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    session.emit("agent_state_changed", agent_state("listening", "speaking"))
+    guard.session_closed(session)
+    loop.advance(200.0)  # past the 10 s watchdog and the 70 s backstop
+    assert stops == []
+    summary = guard.summary()
+    assert summary["unmetered_generations"] == 1
+    assert float(summary["cum_usd"]) > float(before)
+    guard.close()  # nothing left to charge twice
+    assert guard.summary()["unmetered_generations"] == 1
+    assert guard.summary()["cum_usd"] == summary["cum_usd"]
+
+
+def test_closing_a_session_that_is_not_the_current_one_changes_nothing() -> None:
+    guard, first, stops, loop = make_timed_guard()
+    second = FakeSession()
+    guard.attach(second)
+    guard.bind_current()
+    second.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    guard.session_closed(first)  # a discarded earlier session
+    assert guard.summary()["unmetered_generations"] == 1  # still open, still on its deadline
+    loop.advance(70.1)
+    assert stops == ["usage-missing"]
+
+
+def test_max_duration_still_runs_after_a_session_closes() -> None:
+    guard, session, stops, loop = make_timed_guard()
+    guard.session_closed(session)  # nothing open: a no-op
+    loop.advance(630.1, skip_max_duration=False)
+    assert stops == ["max-duration"]
+
+
 def test_the_ledger_closes_the_guard_and_writes_one_call_usage_line_over_all_sessions(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -454,6 +454,41 @@ class CallSpendGuard:
         except Exception as exc:
             logger.error("call spend end not signalled (%s)", type(exc).__name__)
 
+    def session_closed(self, session: Any) -> None:
+        """The current model session closed: its open generations can no longer report usage.
+
+        A logical call outlives its model sessions (S1-4b: the AI session closes when staff are
+        admitted, and a recovery session may follow). A generation still open at that moment
+        would otherwise reach its deadline and stop the call (usage-missing) during the staff
+        part of it. Charge each one at the full-window worst case, as close() does, retire its
+        deadline and let the call go on; the max-duration timer keeps running. A session that is
+        no longer the current one (a discarded late recovery) changes nothing.
+        """
+        if self._closed or session is not self._session or not self._unmetered:
+            return
+        window = self._settings.model_context_tokens or self._settings.context_cap_tokens
+        worst = turn_usd(window, self._settings.max_output_tokens)
+        outstanding = len(self._unmetered)
+        for serial, _ in self._unmetered:
+            armed = self._armed.pop(serial, None)
+            cancel = getattr(armed[2], "cancel", None) if armed is not None else None
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception as exc:  # a retired serial's deadline is inert anyway
+                    logger.warning("call spend timer not cancelled (%s)", type(exc).__name__)
+        self._unmetered.clear()
+        self._cum += outstanding * worst
+        self._charged_unmetered += outstanding
+        logger.warning(
+            "call spend unmetered at session close: room=%s unmetered_generations=%d "
+            "charged_usd=%.6f cum_usd=%.6f",
+            self._room,
+            outstanding,
+            outstanding * worst,
+            self._cum,
+        )
+
     def close(self) -> None:
         """Freeze the guard at the end of the call; idempotent, never raises.
 
@@ -477,7 +512,7 @@ class CallSpendGuard:
             window = self._settings.model_context_tokens or self._settings.context_cap_tokens
             worst = turn_usd(window, self._settings.max_output_tokens)
             self._cum += outstanding * worst
-            self._charged_unmetered = outstanding
+            self._charged_unmetered += outstanding
             self._unmetered.clear()
             logger.warning(
                 "call spend unmetered at close: room=%s unmetered_generations=%d "
