@@ -31,7 +31,7 @@ EXPECTED_JOBS = ("ai_call_center.management.sweep_proposals",)
 
 
 def _kpis(**overrides: Any) -> dict[str, Any]:
-    values: dict[str, Any] = {key: 3 for key in bo.GROUND_TRUTH_KPIS}
+    values: dict[str, Any] = dict.fromkeys(bo.GROUND_TRUTH_KPIS, 3)
     values.update(overrides)
     return values
 

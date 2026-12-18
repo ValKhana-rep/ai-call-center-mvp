@@ -41,7 +41,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, TypeGuard
 
-STATUS_PASS = "PASS"
+STATUS_PASS = "PASS"  # noqa: S105 - a row status, not a password
 STATUS_FAIL = "FAIL"
 
 # (a) KPI-GT: the count KPIs that must equal the snapshot diff. Every name here must be supplied

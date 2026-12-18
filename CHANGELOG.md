@@ -898,3 +898,4 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 ## Unreleased: feat(acc): back-office round check functions (S3-7)
 
 - `scripts/acceptance/acc_backoffice_checks.py`: pure check functions for KPI ground truth, n8n delivery rows, scheduled-job runs, transcript deny (Flow, Insights, n8n), Email Queue rows, and preflight P-18 and P-19. Offline tests in `tests/test_acceptance_backoffice_checks.py`. The collector and preflight wiring are separate tasks.
+- Lint (CI root-checks): `STATUS_PASS` carries `# noqa: S105` as a row status, not a password (same as `acc_evidence.py`); the test fixture builds its KPI dict with `dict.fromkeys` (ruff C420). No behaviour change.
