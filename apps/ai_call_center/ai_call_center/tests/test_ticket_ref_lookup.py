@@ -22,6 +22,8 @@ FIND = "ai_call_center.api.ticket_ref.find_my_ticket"  # docs/12 literal
 FIND_PATH = f"/api/method/{FIND}"
 PORTAL = "HD Customer"  # the help-portal customer role (Helpdesk); the connected site's portal accounts hold it
 REF = "AH-7K3M9Q"
+SUCCESS_KEYS = {"status", "correlation_id", "data"}
+ERROR_KEYS = {"status", "code", "correlation_id", "retryable"}
 
 
 class TestFindMyTicket(BoundaryTestCase):
@@ -29,6 +31,22 @@ class TestFindMyTicket(BoundaryTestCase):
 		super().setUp()
 		self.alice = self.residue.user("ref-alice", [PORTAL])
 		self.bob = self.residue.user("ref-bob", [PORTAL])
+
+	def assert_ok_envelope(self, response, ticket: str | None) -> None:
+		"""A 200 success envelope: exactly status, correlation_id and data, with the ticket name or None."""
+		self.assertEqual(response.status, 200, response.body)
+		message = response.message
+		self.assertEqual(set(message), SUCCESS_KEYS, message)
+		self.assertEqual(message["status"], "ok", message)
+		self.assertEqual(message["data"], {"ticket": ticket}, message)
+
+	def assert_error_envelope(self, response, status: int, code: str) -> None:
+		"""A boundary error envelope: exact key set, the expected code and a boolean retryable."""
+		self.assertEqual(response.status, status, response.body)
+		message = response.message
+		self.assertEqual(set(message), ERROR_KEYS, message)
+		self.assertEqual(message["code"], code, message)
+		self.assertIs(message["retryable"], False, message)
 
 	def _ticket(self, owner: str, ref: str, subject: str | None = None) -> str:
 		"""A committed HD Ticket raised by ``owner`` with the scoped reference, removed in cleanup."""
@@ -64,40 +82,34 @@ class TestFindMyTicket(BoundaryTestCase):
 	def test_the_owner_gets_their_own_ticket(self) -> None:
 		name = self._ticket(self.alice.user, REF)
 		response, _corr = self.find(self.alice)
-		self.assertEqual(response.status, 200, response.body)
-		message = response.message
-		self.assertEqual(message["status"], "ok", message)  # not 404 unknown_method any more
-		self.assertEqual(message["data"], {"ticket": name})
+		self.assert_ok_envelope(response, name)  # not 404 unknown_method any more
 
 	def test_another_users_ticket_for_the_same_reference_is_not_returned(self) -> None:
 		self._ticket(self.alice.user, REF)
 		response, _corr = self.find(self.bob)
-		self.assertEqual(response.status, 200, response.body)
-		self.assertEqual(response.message["data"], {"ticket": None})
+		self.assert_ok_envelope(response, None)
 
 	def test_the_reference_is_normalised_before_the_lookup(self) -> None:
 		name = self._ticket(self.alice.user, REF)
 		response, _corr = self.find(self.alice, ref="  ah-7k3m9q ")
-		self.assertEqual(response.status, 200, response.body)
-		self.assertEqual(response.message["data"], {"ticket": name})
+		self.assert_ok_envelope(response, name)
 
 	def test_a_reference_with_no_ticket_returns_null(self) -> None:
 		response, _corr = self.find(self.alice, ref="AH-ZZZZZZ")
-		self.assertEqual(response.status, 200, response.body)
-		self.assertEqual(response.message["data"], {"ticket": None})
+		self.assert_ok_envelope(response, None)
 
 	def test_the_lookup_works_after_the_subject_is_edited(self) -> None:
 		name = self._ticket(self.alice.user, REF, subject="before edit")
 		frappe.db.set_value("HD Ticket", name, "subject", "after edit", update_modified=False)
 		frappe.db.commit()
 		response, _corr = self.find(self.alice)
-		self.assertEqual(response.status, 200, response.body)
-		self.assertEqual(response.message["data"], {"ticket": name})
+		self.assert_ok_envelope(response, name)
 
 	def test_a_guest_is_refused_by_the_boundary(self) -> None:
 		self._ticket(self.alice.user, REF)
 		response, corr = self.find(None, label="guest")
 		self.assertError(response, 401, "unauthenticated")
+		self.assert_error_envelope(response, 401, "unauthenticated")
 		self.assertOneDenialRow(corr, actor="Guest", action=FIND, reason="no_credentials", outcome="denied")
 
 	def test_a_user_without_the_portal_role_is_refused_by_the_boundary(self) -> None:
@@ -107,6 +119,7 @@ class TestFindMyTicket(BoundaryTestCase):
 				who = self.residue.user(f"ref-{label}", roles)
 				response, corr = self.find(who, label=label)
 				self.assertError(response, 403, "forbidden")
+				self.assert_error_envelope(response, 403, "forbidden")
 				self.assertOneDenialRow(
 					corr, actor=who.user, action=FIND, reason="role_missing", outcome="denied"
 				)
@@ -123,3 +136,4 @@ class TestFindMyTicket(BoundaryTestCase):
 			with self.subTest(ref=label):
 				response, _corr = self.find(self.alice, ref=bad, label=label)
 				self.assertError(response, 400, "invalid_request")
+				self.assert_error_envelope(response, 400, "invalid_request")
