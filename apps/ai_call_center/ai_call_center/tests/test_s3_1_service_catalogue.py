@@ -412,6 +412,22 @@ class TestRequestBlock(BookingToolsTestCase):
 			with self.subTest(request=request):
 				self.assertEqual(self.create(session, self.body(request)).status, 400)
 
+	def test_room_stay_guests_are_limited_by_the_room_capacity(self) -> None:
+		session = self.verified_session()
+		check_in = add_days(getdate(), 1).isoformat()
+		fits = (("driftwood-studio", 1), ("sea-grape-suite", 2), ("mango-walk-villa", 5), ("blue-mahoe-house", 8))
+		for room, guests in fits:
+			request = {"kind": "room_stay", "room_type": room, "check_in": check_in, "nights": 1, "guests": guests}
+			with self.subTest(request=request):
+				response = self.create(session, self.body(request))
+				self.assertEqual(response.status, 200, response.body)
+				self.addCleanup(self.remove_ticket, response.message["data"]["ticket_id"])
+		over = (("driftwood-studio", 2), ("sea-grape-suite", 3), ("mango-walk-villa", 6), ("blue-mahoe-house", 9))
+		for room, guests in over:
+			request = {"kind": "room_stay", "room_type": room, "check_in": check_in, "nights": 1, "guests": guests}
+			with self.subTest(request=request):
+				self.assertEqual(self.create(session, self.body(request)).status, 400)
+
 	def test_mis_counts_request_tickets_once_as_tickets_created_by_ai(self) -> None:
 		values = mis.operation_values(
 			[

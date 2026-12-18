@@ -57,13 +57,17 @@ def legacy(code: str | None) -> Service:
 
 
 # --- rooms and dining requests (both are `ticket.create_ticket` requests, never Appointments) --------------
-# Room codes are the website's suites (content/site-data.mjs `rooms`). Guest and night limits: expected-records.md §2.
+# Room codes and capacities are the website's suites (content/site-data.mjs `stays`: guests per room).
+# The night limit is expected-records.md §2.
 
 
-ROOM_CODES: frozenset[str] = frozenset(
-	{"driftwood-studio", "sea-grape-suite", "mango-walk-villa", "blue-mahoe-house"}
-)
-ROOM_MAX_GUESTS = 8
+ROOM_CAPACITY: dict[str, int] = {
+	"driftwood-studio": 1,
+	"sea-grape-suite": 2,
+	"mango-walk-villa": 5,
+	"blue-mahoe-house": 8,
+}
+ROOM_CODES: frozenset[str] = frozenset(ROOM_CAPACITY)
 ROOM_MAX_NIGHTS = 30
 
 

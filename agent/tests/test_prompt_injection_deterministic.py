@@ -51,6 +51,7 @@ VOICE_TOOL_ALLOWLIST = frozenset(
         "reschedule",
         "cancel",
         "request_table",
+        "request_room_stay",
         "get_my_profile",
         "update_profile_field",
     }

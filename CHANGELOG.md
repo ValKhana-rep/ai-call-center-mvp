@@ -24,6 +24,11 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: room-stay requests as ticket.create_ticket (S3-1d)
+
+- **Agent tool.** `request_room_stay` sends `ticket.create_ticket` (category `booking`) with a `room_stay` request block: the room code, the check-in day (`YYYY-MM-DD`), the number of nights (1 to 30) and the guest count. It is registered beside `request_table` and covered by the same tool-list tests. Nothing is reserved; the front desk confirms the ticket.
+- **Room capacity.** Guests are limited per room, as the website lists them: Driftwood Studio 1, Sea Grape Suite 2, Mango Walk Villa 5, Blue Mahoe House 8. The server (`ROOM_CAPACITY`), the agent mirror and the contract fake use the same table; a larger party is refused with 400 instead of being clamped to 8.
+
 ## Unreleased: feat(agent): table requests as ticket.create_ticket with a dining request block (S3-1c)
 
 - **Aligned with the contract (expected-records.md §2, desk-methods.md §2).** A restaurant table request is no longer a separate method. The agent's `request_table` tool sends `ticket.create_ticket` with `category` `booking` and a `request` object of kind `dining` (outlet code, RFC3339 time with the business zone's offset, party size 1 to 12). The server subject is the fixed text `Dining request`; the block is written first in the ticket description. `SessionEvidence` tracks the created ticket through `ticket.create_ticket`, as for any ticket.

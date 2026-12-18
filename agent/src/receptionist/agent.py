@@ -178,6 +178,15 @@ INSTRUCTIONS: Final = textwrap.dedent(
     - The Cascade takes requests only from 6 pm to 10:30 pm. If the caller asks for another time
       there, say so and offer a time within those hours.
 
+    # Room stays
+
+    - To request a room, collect the room, the check-in day, the number of nights (1 to 30) and
+      the number of guests, then call request_room_stay. The rooms are Driftwood Studio (1 guest),
+      Sea Grape Suite (2 guests), Mango Walk Villa (up to 5 guests) and Blue Mahoe House (up to 8
+      guests). If no room fits the group, offer a ticket instead.
+    - A room request is not a reservation and not an availability check. The front desk confirms
+      it later, so never say a room is available, booked, reserved or confirmed.
+
     # Verification
 
     - To verify a caller, ask for the email address or phone number on their record and call
@@ -474,6 +483,32 @@ class Receptionist(Agent):
             party_size,
             notes,
             business_timezone=self._business_timezone,
+        )
+
+    @function_tool
+    async def request_room_stay(
+        self,
+        room_code: str,
+        check_in: str,
+        nights: int,
+        guests: int,
+        notes: str | None = None,
+    ) -> str:
+        """Send a room-stay reservation request to the front desk. It is a request, not a
+        reservation: nothing is booked by this call, and the front desk confirms it later.
+
+        Args:
+            room_code: driftwood-studio for Driftwood Studio, sea-grape-suite for Sea Grape
+                Suite, mango-walk-villa for Mango Walk Villa, or blue-mahoe-house for Blue Mahoe
+                House.
+            check_in: The check-in day in YYYY-MM-DD format, in the business's local time.
+            nights: The number of nights, from 1 to 30.
+            guests: The number of guests, from 1 up to the room's capacity (Driftwood Studio 1,
+                Sea Grape Suite 2, Mango Walk Villa 5, Blue Mahoe House 8).
+            notes: Optional requests the caller makes; leave empty otherwise.
+        """
+        return await tools.request_room_stay(
+            self._frappe, self._keys, room_code, check_in, nights, guests, notes
         )
 
     @function_tool

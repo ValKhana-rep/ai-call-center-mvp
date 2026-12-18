@@ -332,6 +332,55 @@ async def request_table(
     return await _keyed_call(client, ledger, "ticket.create_ticket", params, _ticket_data)
 
 
+async def request_room_stay(
+    client: FrappeClient,
+    ledger: KeyLedger,
+    room_code: str,
+    check_in: str,
+    nights: int,
+    guests: int,
+    notes: str | None = None,
+) -> str:
+    """Send a room-stay reservation request (S3-1) as ``ticket.create_ticket`` with a room_stay
+    block. The server records a booking-category ticket for the front desk, never an Appointment or
+    Event: nothing is reserved by this call. Only the room code, the check-in day (YYYY-MM-DD,
+    business local), the number of nights, the guest count (1..the room's capacity) and optional
+    notes are sent. A room stay is a date, not an instant, so no timezone is involved."""
+    day = check_in.strip() if isinstance(check_in, str) else ""
+    room_guests = guests if type(guests) is int else 0
+    room_nights = nights if type(nights) is int else 0
+    if (
+        room_code not in service_catalogue.ROOM_CODES
+        or not service_catalogue.LOCAL_DATE_RE.fullmatch(day)
+        or not 1 <= room_nights <= service_catalogue.ROOM_MAX_NIGHTS
+        or not 1 <= room_guests <= service_catalogue.ROOM_CAPACITY[room_code]
+    ):
+        return _invalid_arguments()
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        return _invalid_arguments()
+    issue = "Room stay request."
+    if notes is not None and notes.strip():
+        bounded = _bounded(notes, service_catalogue.TABLE_NOTES_MAX)
+        if bounded is None:
+            return _invalid_arguments()
+        issue = bounded
+    params: dict[str, Any] = {
+        "category": "booking",
+        "issue": issue,
+        "summary": "Room stay request",
+        "request": {
+            "kind": "room_stay",
+            "room_type": room_code,
+            "check_in": day,
+            "nights": room_nights,
+            "guests": room_guests,
+        },
+    }
+    return await _keyed_call(client, ledger, "ticket.create_ticket", params, _ticket_data)
+
+
 async def escalate(
     client: FrappeClient,
     ledger: KeyLedger,

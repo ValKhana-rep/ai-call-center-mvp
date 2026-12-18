@@ -433,9 +433,14 @@ def _new_ticket(
 # `ticket.create_ticket` with a `request` object, category `booking` only. The server's outlet hours
 # and today-or-later checks are not modelled here; the shape, catalogue codes and ranges are.
 OUTLET_CODES = ("sorrel-and-sea-moss", "the-cascade", "firefly-beach-kitchen")
-ROOM_CODES = ("driftwood-studio", "sea-grape-suite", "mango-walk-villa", "blue-mahoe-house")
+ROOM_CAPACITY = {
+    "driftwood-studio": 1,
+    "sea-grape-suite": 2,
+    "mango-walk-villa": 5,
+    "blue-mahoe-house": 8,
+}
+ROOM_CODES = tuple(ROOM_CAPACITY)
 DINING_MAX_PARTY_SIZE = 12
-ROOM_MAX_GUESTS = 8
 ROOM_MAX_NIGHTS = 30
 OFFSET_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})")
 DINING_KEYS = frozenset({"kind", "outlet", "time", "party_size"})
@@ -467,7 +472,7 @@ def _request_block(value: Any) -> tuple[str, tuple[str, ...]]:
             raise Refusal("invalid_request")
         check_in = local_date().parse(value["check_in"])
         nights = _whole(value["nights"], 1, ROOM_MAX_NIGHTS)
-        guests = _whole(value["guests"], 1, ROOM_MAX_GUESTS)
+        guests = _whole(value["guests"], 1, ROOM_CAPACITY[room])
         return "Room stay request", (
             f"Room type: {room}",
             f"Check-in: {check_in:%Y-%m-%d}",

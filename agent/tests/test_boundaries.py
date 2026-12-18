@@ -108,6 +108,8 @@ TOOL_ARGUMENTS = {
     "cancel": ["appointment_id", "expected_version", "reason"],
     # Dining (S3-1): a table request, never an Appointment; no customer or ticket reference.
     "request_table": ["local_date", "local_time", "notes", "outlet_code", "party_size"],
+    # Rooms (S3-1): a room-stay request, never an Appointment; no customer or ticket reference.
+    "request_room_stay": ["check_in", "guests", "nights", "notes", "room_code"],
     # Verification (docs/12 §1.5): only the caller's contact reference. The challenge ID, the code,
     # `read_verification_token`, `complete_verification` and the session methods are runtime-only.
     "verify_customer": ["contact_ref"],

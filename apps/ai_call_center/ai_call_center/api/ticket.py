@@ -302,7 +302,8 @@ def _room_stay(value: dict[str, Any]) -> dict[str, Any]:
 		"room_type": room,
 		"check_in": check_in.isoformat(),
 		"nights": _whole(value["nights"], 1, service_catalogue.ROOM_MAX_NIGHTS),
-		"guests": _whole(value["guests"], 1, service_catalogue.ROOM_MAX_GUESTS),
+		# the guest count is limited by the room's own capacity
+		"guests": _whole(value["guests"], 1, service_catalogue.ROOM_CAPACITY[room]),
 	}
 
 
