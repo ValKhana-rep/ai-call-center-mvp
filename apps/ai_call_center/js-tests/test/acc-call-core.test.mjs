@@ -108,7 +108,18 @@ function fakeAgent(identity, state) {
 
 function makeLK() {
   const lk = {
-    Room: FakeRoom,
+    order: [],
+    logLevels: [],
+    setLogLevel(level, loggerName) {
+      lk.order.push("setLogLevel");
+      lk.logLevels.push({ level, loggerName });
+    },
+    Room: class extends FakeRoom {
+      constructor(options) {
+        lk.order.push("new Room");
+        super(options);
+      }
+    },
     RoomEvent: EVENTS,
     ParticipantKind: { STANDARD: "standard", AGENT: "agent" },
     Track: { Kind: { Audio: "audio" }, Source: { Microphone: "microphone" } },
@@ -232,16 +243,24 @@ test("mapState follows the priority ended > reconnecting > on-hold > AI state", 
   assert.equal(mapState({ connected: true, onHold: true, reconnecting: true, ended: true }), STATES.ENDED);
 });
 
-test("parseRoomMetadata reads only a non-negative integer epoch and an exact hold flag", () => {
-  assert.deepEqual(parseRoomMetadata('{"epoch":3,"hold":true}'), { epoch: 3, hold: true });
-  assert.deepEqual(parseRoomMetadata('{"epoch":0}'), { epoch: 0, hold: false });
-  assert.deepEqual(parseRoomMetadata('{"epoch":1,"hold":"true"}'), { epoch: 1, hold: false });
+test("parseRoomMetadata follows contract acc-receptionist/1: v 1, epoch 1..1000000, hold null|initial|staff", () => {
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":3,"hold":"staff"}'), { epoch: 3, hold: "staff" });
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":3,"hold":"initial"}'), { epoch: 3, hold: "initial" });
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":1,"hold":null}'), { epoch: 1, hold: null });
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":1000000}'), { epoch: 1000000, hold: null });
+  // A boolean true and any value outside the enum are not a hold; the document still parses.
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":2,"hold":true}'), { epoch: 2, hold: null });
+  assert.deepEqual(parseRoomMetadata('{"v":1,"epoch":2,"hold":"true"}'), { epoch: 2, hold: null });
   assert.equal(parseRoomMetadata(""), null);
   assert.equal(parseRoomMetadata("not json"), null);
   assert.equal(parseRoomMetadata("[1,2]"), null);
-  assert.equal(parseRoomMetadata('{"hold":true}'), null);
-  assert.equal(parseRoomMetadata('{"epoch":-1,"hold":true}'), null);
-  assert.equal(parseRoomMetadata('{"epoch":1.5,"hold":true}'), null);
+  assert.equal(parseRoomMetadata('{"v":1,"hold":"staff"}'), null); // no epoch
+  assert.equal(parseRoomMetadata('{"v":2,"epoch":1,"hold":"staff"}'), null); // unknown version
+  assert.equal(parseRoomMetadata('{"epoch":1,"hold":"staff"}'), null); // no version
+  assert.equal(parseRoomMetadata('{"v":1,"epoch":0,"hold":"staff"}'), null);
+  assert.equal(parseRoomMetadata('{"v":1,"epoch":-1,"hold":"staff"}'), null);
+  assert.equal(parseRoomMetadata('{"v":1,"epoch":1.5,"hold":"staff"}'), null);
+  assert.equal(parseRoomMetadata('{"v":1,"epoch":1000001,"hold":"staff"}'), null);
   assert.equal(parseRoomMetadata(undefined), null);
 });
 
@@ -314,10 +333,86 @@ test("startAudio is invoked synchronously in join, before the token is awaited",
   assert.deepEqual(ctx.room().calls[1], ["connect", "wss://lk.example.invalid", "t-2"]);
 });
 
+test("the SDK log level is silenced before the first Room is constructed", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  assert.deepEqual(ctx.LK.order.slice(0, 2), ["setLogLevel", "new Room"]);
+  assert.deepEqual(ctx.LK.logLevels, [{ level: "silent", loggerName: undefined }]);
+});
+
+test("createCall refuses a library that cannot silence its logs", () => {
+  const LK = makeLK();
+  delete LK.setLogLevel;
+  assert.throws(() => createCall({ LK, isSecureContext: true, target: null }), /cannot silence its logs/);
+});
+
 test("join refuses an insecure context before any room is created", async () => {
   const ctx = setup({ isSecureContext: false });
   await assert.rejects(() => ctx.call.join(async () => ({ url: "x", token: "y" })), /https:\/\/ or localhost/);
   assert.equal(FakeRoom.instances.length, 0);
+});
+
+test("a token that arrives after hang up never enables the mic and the call stays ended", async () => {
+  const ctx = setup();
+  let resolveToken;
+  const joined = ctx.call.join(() => new Promise((resolve) => (resolveToken = resolve)));
+  const room = ctx.room();
+  await ctx.call.hangUp();
+  resolveToken({ url: "wss://lk.example.invalid", token: "late" });
+  const snap = await joined;
+  assert.equal(room.localParticipant.isMicrophoneEnabled, false);
+  assert.equal(room.calls.some((c) => c[0] === "connect"), false);
+  assert.equal(room.calls.some((c) => c[0] === "disconnect"), true);
+  assert.equal(snap.state, STATES.ENDED);
+  assert.equal(ctx.call.state, STATES.ENDED);
+  assert.equal(ctx.call.room, null);
+  assert.equal(ctx.seen.ended.length, 1);
+});
+
+test("a connect that resolves after hang up never enables the mic", async () => {
+  const ctx = setup();
+  let resolveConnect;
+  const LKRoomConnect = FakeRoom.prototype.connect;
+  FakeRoom.prototype.connect = function slowConnect(url, token) {
+    this.calls.push(["connect", url, token]);
+    return new Promise((resolve) => (resolveConnect = resolve));
+  };
+  try {
+    const joined = ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-3" }));
+    const room = ctx.room();
+    await new Promise((resolve) => setImmediate(resolve)); // the connect call is now pending
+    await ctx.call.hangUp();
+    resolveConnect();
+    await joined;
+    assert.equal(room.localParticipant.isMicrophoneEnabled, false);
+    assert.equal(room.calls.some((c) => c[0] === "disconnect"), true);
+    assert.equal(ctx.call.state, STATES.ENDED);
+  } finally {
+    FakeRoom.prototype.connect = LKRoomConnect;
+  }
+});
+
+test("an old attempt that resolves after a new join began leaves the new call alone", async () => {
+  const ctx = setup();
+  let resolveOld;
+  const oldJoin = ctx.call.join(() => new Promise((resolve) => (resolveOld = resolve)));
+  const oldRoom = ctx.room();
+  await ctx.call.hangUp();
+  await ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-new" }));
+  const newRoom = ctx.room();
+  assert.notEqual(newRoom, oldRoom);
+  assert.equal(ctx.call.state, STATES.CONNECTED);
+  resolveOld({ url: "wss://lk.example.invalid", token: "t-old" });
+  const snap = await oldJoin;
+  assert.equal(snap.state, STATES.CONNECTED);
+  assert.equal(ctx.call.room, newRoom);
+  assert.equal(ctx.call.state, STATES.CONNECTED);
+  assert.equal(ctx.call.snapshot().micOn, true);
+  assert.equal(newRoom.localParticipant.isMicrophoneEnabled, true);
+  assert.equal(newRoom.calls.some((c) => c[0] === "disconnect"), false);
+  assert.equal(oldRoom.calls.some((c) => c[0] === "connect"), false);
+  assert.equal(oldRoom.calls.some((c) => c[0] === "disconnect"), true);
+  assert.equal(ctx.seen.ended.length, 1);
 });
 
 test("prepare warms the connection with the URL only", async () => {
@@ -381,22 +476,187 @@ test("a failed connect tears the room down and rethrows", async () => {
   }
 });
 
+test("a connect the SDK reports as Disconnected before rejecting still rejects join", async () => {
+  const ctx = setup();
+  const LKRoomConnect = FakeRoom.prototype.connect;
+  let failNext = true;
+  // Mirrors the vendored SDK: it emits Disconnected first, then rejects connect().
+  FakeRoom.prototype.connect = async function sdkOrderConnect(url, token) {
+    this.calls.push(["connect", url, token]);
+    if (!failNext) return this.emit(EVENTS.ConnectionStateChanged, "connected");
+    this.emit(EVENTS.Disconnected, "transport");
+    throw new Error("signal refused");
+  };
+  try {
+    await assert.rejects(() => ctx.call.join(async () => ({ url: "x", token: "y" })), /signal refused/);
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.call.room, null);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, false);
+    assert.deepEqual(ctx.seen.ended, [{ reason: "transport" }]);
+    // The failure did not leave 'joining' stuck: a retry can join.
+    failNext = false;
+    await ctx.call.join(async () => ({ url: "x", token: "y" }));
+    assert.equal(ctx.call.state, STATES.CONNECTED);
+  } finally {
+    FakeRoom.prototype.connect = LKRoomConnect;
+  }
+});
+
+test("a hold listener that hangs up during join keeps the mic off", async () => {
+  const ctx = setup();
+  const LKRoomConnect = FakeRoom.prototype.connect;
+  const LKSetMic = FakeLocal.prototype.setMicrophoneEnabled;
+  const micCalls = [];
+  FakeRoom.prototype.connect = async function connectWithHold(url, token) {
+    this.calls.push(["connect", url, token]);
+    this.metadata = '{"v":1,"epoch":4,"hold":"staff"}';
+    this.emit(EVENTS.ConnectionStateChanged, "connected");
+  };
+  FakeLocal.prototype.setMicrophoneEnabled = async function spyMic(on) {
+    micCalls.push(on);
+    return LKSetMic.call(this, on);
+  };
+  try {
+    ctx.call.on("hold", () => {
+      void ctx.call.hangUp();
+    });
+    const snap = await ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-hold" }));
+    assert.deepEqual(micCalls, []);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, false);
+    assert.equal(snap.state, STATES.ENDED);
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.call.room, null);
+    assert.equal(ctx.seen.ended.length, 1);
+  } finally {
+    FakeRoom.prototype.connect = LKRoomConnect;
+    FakeLocal.prototype.setMicrophoneEnabled = LKSetMic;
+  }
+});
+
+// ---- join teardown ordering ------------------------------------------------------------------
+
+// Mirrors the vendored SDK for a room that never connected: disconnect() resolves and emits nothing.
+async function silentDisconnect() {
+  this.calls.push(["disconnect"]);
+}
+
+test("a state listener that hangs up on the first connecting emit ends cleanly and never requests a token", async () => {
+  const ctx = setup();
+  const LKRoomDisconnect = FakeRoom.prototype.disconnect;
+  FakeRoom.prototype.disconnect = silentDisconnect;
+  let tokenRequests = 0;
+  let hangUps = [];
+  let fired = false;
+  ctx.call.on("state", (s) => {
+    if (s.state === STATES.CONNECTING && !fired) {
+      fired = true;
+      hangUps.push(ctx.call.hangUp());
+    }
+  });
+  try {
+    const snap = await ctx.call.join(async () => {
+      tokenRequests += 1;
+      return { url: "wss://lk.example.invalid", token: "t-cancelled" };
+    });
+    await Promise.all(hangUps);
+    assert.equal(tokenRequests, 0);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, false);
+    assert.equal(ctx.room().calls.some((c) => c[0] === "connect"), false);
+    assert.equal(snap.state, STATES.ENDED);
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.call.room, null);
+    assert.equal(ctx.seen.ended.length, 1);
+    // joining is false: a later join is not refused as "already in a call" and it connects.
+    const second = await ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-2" }));
+    assert.equal(second.state, STATES.CONNECTED);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, true);
+  } finally {
+    FakeRoom.prototype.disconnect = LKRoomDisconnect;
+  }
+});
+
+test("page hide during a pending token fetch ends the call locally and a new join succeeds", async () => {
+  const ctx = setup();
+  const LKRoomDisconnect = FakeRoom.prototype.disconnect;
+  FakeRoom.prototype.disconnect = silentDisconnect;
+  try {
+    let resolveToken;
+    const first = ctx.call.join(() => new Promise((resolve) => (resolveToken = resolve)));
+    const firstRoom = ctx.room();
+    ctx.target.listeners.get("pagehide")();
+    // Ended now, without waiting for a Disconnected event the unconnected SDK room never emits.
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.call.room, null);
+    resolveToken({ url: "wss://lk.example.invalid", token: "late" });
+    const snap = await first;
+    assert.equal(snap.state, STATES.ENDED);
+    assert.equal(firstRoom.calls.some((c) => c[0] === "connect"), false);
+    assert.equal(firstRoom.localParticipant.isMicrophoneEnabled, false);
+    const second = await ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-2" }));
+    assert.equal(second.state, STATES.CONNECTED);
+  } finally {
+    FakeRoom.prototype.disconnect = LKRoomDisconnect;
+  }
+});
+
+test("an ended listener that hangs up during an SDK connect failure still rejects join", async () => {
+  const ctx = setup();
+  const LKRoomConnect = FakeRoom.prototype.connect;
+  let hangUp = null;
+  // Mirrors the vendored SDK: Disconnected first (the listeners run), then connect() rejects.
+  FakeRoom.prototype.connect = async function sdkFailsThenListenerCancels(url, token) {
+    this.calls.push(["connect", url, token]);
+    this.emit(EVENTS.Disconnected, "transport");
+    throw new Error("signal refused");
+  };
+  ctx.call.on("ended", () => {
+    hangUp = ctx.call.hangUp();
+  });
+  try {
+    await assert.rejects(() => ctx.call.join(async () => ({ url: "x", token: "y" })), /signal refused/);
+    await hangUp;
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.call.room, null);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, false);
+  } finally {
+    FakeRoom.prototype.connect = LKRoomConnect;
+  }
+});
+
 // ---- hold from room metadata ------------------------------------------------------------------
 
-test("hold comes from room metadata and drives on-hold", async () => {
+test("hold comes from room metadata: staff and initial are holds, null is not, and the kind is exposed", async () => {
   const ctx = setup();
   await joinCall(ctx, "speaking");
-  ctx.room().metadata = '{"epoch":1,"hold":true}';
-  ctx.room().emit(EVENTS.RoomMetadataChanged, ctx.room().metadata);
+  setMetadata(ctx, '{"v":1,"epoch":1,"hold":"initial"}');
   assert.equal(ctx.call.hold, true);
+  assert.equal(ctx.call.holdKind, "initial");
   assert.equal(ctx.call.epoch, 1);
   assert.equal(ctx.call.state, STATES.ON_HOLD);
-  assert.deepEqual(ctx.seen.hold, [{ hold: true, epoch: 1 }]);
+  assert.deepEqual(ctx.seen.hold, [{ hold: true, holdKind: "initial", epoch: 1 }]);
+  assert.equal(ctx.call.snapshot().holdKind, "initial");
 
-  ctx.room().metadata = '{"epoch":2,"hold":false}';
-  ctx.room().emit(EVENTS.RoomMetadataChanged, ctx.room().metadata);
+  // A change of kind is a change of hold: the UI can tell the AI's hold from a staff hold.
+  setMetadata(ctx, '{"v":1,"epoch":2,"hold":"staff"}');
+  assert.equal(ctx.call.holdKind, "staff");
+  assert.equal(ctx.call.state, STATES.ON_HOLD);
+  assert.deepEqual(ctx.seen.hold[1], { hold: true, holdKind: "staff", epoch: 2 });
+
+  setMetadata(ctx, '{"v":1,"epoch":3,"hold":null}');
   assert.equal(ctx.call.hold, false);
+  assert.equal(ctx.call.holdKind, null);
   assert.equal(ctx.call.state, STATES.AI_SPEAKING);
+  assert.deepEqual(ctx.seen.hold[2], { hold: false, holdKind: null, epoch: 3 });
+});
+
+test("a boolean hold true is not a hold under the contract", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  setMetadata(ctx, '{"v":1,"epoch":1,"hold":true}');
+  assert.equal(ctx.call.hold, false);
+  assert.equal(ctx.call.holdKind, null);
+  assert.equal(ctx.call.state, STATES.CONNECTED);
+  assert.deepEqual(ctx.seen.hold, []);
 });
 
 test("metadata already on hold at connect time applies immediately after join", async () => {
@@ -404,7 +664,7 @@ test("metadata already on hold at connect time applies immediately after join", 
   const LKRoomConnect = FakeRoom.prototype.connect;
   FakeRoom.prototype.connect = async function connectWithHold(url, token) {
     this.calls.push(["connect", url, token]);
-    this.metadata = '{"epoch":3,"hold":true}';
+    this.metadata = '{"v":1,"epoch":3,"hold":"staff"}';
     this.emit(EVENTS.ConnectionStateChanged, "connected");
   };
   try {
@@ -413,20 +673,23 @@ test("metadata already on hold at connect time applies immediately after join", 
     FakeRoom.prototype.connect = LKRoomConnect;
   }
   assert.equal(ctx.call.hold, true);
+  assert.equal(ctx.call.holdKind, "staff");
   assert.equal(ctx.call.epoch, 3);
   assert.equal(ctx.call.state, STATES.ON_HOLD);
-  assert.deepEqual(ctx.seen.hold, [{ hold: true, epoch: 3 }]);
+  assert.deepEqual(ctx.seen.hold, [{ hold: true, holdKind: "staff", epoch: 3 }]);
 });
 
-test("stale epochs and unusable metadata are ignored", async () => {
+test("stale and duplicate epochs and unusable metadata are ignored", async () => {
   const ctx = setup();
   await joinCall(ctx);
-  setMetadata(ctx, '{"epoch":5,"hold":true}');
-  setMetadata(ctx, '{"epoch":4,"hold":false}'); // stale
-  assert.equal(ctx.call.hold, true);
+  setMetadata(ctx, '{"v":1,"epoch":5,"hold":"staff"}');
+  setMetadata(ctx, '{"v":1,"epoch":4,"hold":null}'); // stale
+  setMetadata(ctx, '{"v":1,"epoch":5,"hold":null}'); // duplicate epoch: the contract applies only greater epochs
+  assert.equal(ctx.call.holdKind, "staff");
   setMetadata(ctx, "garbage");
-  setMetadata(ctx, '{"hold":false}'); // no epoch
-  assert.equal(ctx.call.hold, true);
+  setMetadata(ctx, '{"v":1,"hold":null}'); // no epoch
+  setMetadata(ctx, '{"v":2,"epoch":9,"hold":null}'); // unknown version
+  assert.equal(ctx.call.holdKind, "staff");
   assert.equal(ctx.call.epoch, 5);
 });
 
@@ -454,6 +717,66 @@ test("remote audio is attached through the caller's sink and removed on unsubscr
   ctx.room().emit(EVENTS.TrackUnsubscribed, track);
   assert.deepEqual(ctx.seen.removed, [element]);
   assert.equal(element.removed, 1);
+});
+
+test("an unsubscribe removes the element once; a second unsubscribe and hang up do not remove it again", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  const element = { removed: 0, remove() { this.removed += 1; } };
+  const track = { kind: "audio", sid: "TR_6", attach: () => element, detach: () => [] };
+  ctx.room().emit(EVENTS.TrackSubscribed, track, {}, { kind: "standard" });
+  ctx.room().emit(EVENTS.TrackUnsubscribed, track);
+  ctx.room().emit(EVENTS.TrackUnsubscribed, track);
+  await ctx.call.hangUp();
+  assert.equal(element.removed, 1);
+  assert.deepEqual(ctx.seen.removed, [element]);
+});
+
+test("hang up removes remote audio the SDK no longer reports as attached", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  const element = { removed: 0, remove() { this.removed += 1; } };
+  // detach() returns [] here, as it does in the SDK after it has detached the track.
+  const track = { kind: "audio", sid: "TR_7", attach: () => element, detach: () => [] };
+  ctx.room().emit(EVENTS.TrackSubscribed, track, {}, { kind: "standard" });
+  await ctx.call.hangUp();
+  assert.equal(element.removed, 1);
+  assert.deepEqual(ctx.seen.removed, [element]);
+});
+
+test("destroy removes remote audio through the sink while the room is still set", async () => {
+  const removedWithRoom = [];
+  const ctx = setup({
+    onAudioElementRemoved: (el) => removedWithRoom.push({ el, roomAlive: ctx.call.room !== null }),
+  });
+  await joinCall(ctx);
+  const element = { removed: 0, remove() { this.removed += 1; } };
+  const track = { kind: "audio", sid: "TR_8", attach: () => element, detach: () => [] };
+  ctx.room().emit(EVENTS.TrackSubscribed, track, {}, { kind: "standard" });
+  ctx.call.destroy();
+  assert.equal(element.removed, 1);
+  assert.equal(removedWithRoom.length, 1);
+  assert.equal(removedWithRoom[0].el, element);
+  assert.equal(removedWithRoom[0].roomAlive, true);
+  assert.equal(ctx.call.room, null);
+});
+
+test("an unrelated track unsubscribing leaves the agent meter running", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  const agentTrack = { kind: "audio", sid: "TR_AGENT", mediaStreamTrack: {}, attach: () => ({ remove() {} }), detach: () => [] };
+  const guestTrack = { kind: "audio", sid: "TR_GUEST", mediaStreamTrack: {}, attach: () => ({ remove() {} }), detach: () => [] };
+  ctx.room().emit(EVENTS.TrackSubscribed, agentTrack, {}, { kind: "agent" });
+  ctx.room().emit(EVENTS.TrackSubscribed, guestTrack, {}, { kind: "standard" });
+  ctx.room().emit(EVENTS.TrackUnsubscribed, guestTrack);
+  ctx.clock.advance(101);
+  assert.equal(ctx.seen.levels.length, 3);
+  assert.equal(ctx.LK.cleanups, 0);
+  ctx.room().emit(EVENTS.TrackUnsubscribed, agentTrack);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctx.LK.cleanups, 1);
+  ctx.clock.advance(200);
+  assert.equal(ctx.seen.levels.length, 3);
 });
 
 test("the agent audio track starts a 30 fps level meter with the RMS settings", async () => {
