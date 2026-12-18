@@ -40,6 +40,12 @@ function render(matrix) {
 		"| Principal | Surface | Target | Action | Expected | Status |",
 		"| --- | --- | --- | --- | --- | --- |",
 		...rows,
+		"",
+		"## Deferred to later tasks",
+		"",
+		"| Item | Deferred to |",
+		"| --- | --- |",
+		...(matrix.deferred ?? []).map((entry) => `| ${entry.item} | ${entry.deferred_to} |`),
 	];
 	return lines.join("\n") + "\n";
 }

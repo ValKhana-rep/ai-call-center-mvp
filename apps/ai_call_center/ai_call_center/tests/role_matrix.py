@@ -50,8 +50,38 @@ CELL_KEYS = frozenset(
 INVERTED_COUNCIL_KEYS = frozenset({"mixed_manager_flow_refused"})
 
 TRANSCRIPT_DOCTYPE = "AI Call Transcript"
-# S1-8 HOOK: S1-8 appends the transcript cells here (A-7)
-TRANSCRIPT_ROWS: list[dict] = []
+# O7 (owner ruling 2026-12-18): System Manager and Administrator MAY read transcript content; every other principal
+# is denied. The rows are the S1-8 hook (A-7): they are evaluated only once the DocType exists.
+TRANSCRIPT_READERS = frozenset({"sysmgr", "administrator"})
+TRANSCRIPT_PRINCIPALS = (
+	"guest_a",
+	"guest_b",
+	"d05",
+	"agent_other",
+	"agent_manager",
+	"supervisor",
+	"mis_mgr",
+	"sales",
+	"sysmgr",
+	"administrator",
+	"ai_receptionist",
+	"ai_runtime",
+	"ai_automation",
+)
+TRANSCRIPT_ROWS: list[dict] = [
+	{
+		"principal": principal,
+		"surface": TRANSCRIPT_DOCTYPE,
+		"target": ANY,
+		"action": "read",
+		"expect": ALLOW if principal in TRANSCRIPT_READERS else DENY,
+		"status": GAP,
+		"council_key": None,
+		"gap_task": "S1-8",
+		"note": "O7: transcript read for System Manager and Administrator only; S1-8 creates the DocType",
+	}
+	for principal in TRANSCRIPT_PRINCIPALS
+]
 
 
 def load_matrix(path: Path = DATA_PATH) -> dict[str, Any]:
@@ -140,5 +170,11 @@ def render_markdown(matrix: dict[str, Any], cells: list[dict[str, Any]]) -> str:
 		"| Principal | Surface | Target | Action | Expected | Status |",
 		"| --- | --- | --- | --- | --- | --- |",
 		*rows,
+		"",
+		"## Deferred to later tasks",
+		"",
+		"| Item | Deferred to |",
+		"| --- | --- |",
+		*[f"| {entry['item']} | {entry['deferred_to']} |" for entry in matrix.get("deferred", [])],
 	]
 	return "\n".join(lines) + "\n"

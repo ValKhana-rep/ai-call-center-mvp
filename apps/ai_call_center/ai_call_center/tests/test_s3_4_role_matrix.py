@@ -56,6 +56,16 @@ MATRIX = rm.load_matrix()
 DEFAULTS = MATRIX["council_defaults"]
 PRINCIPALS = MATRIX["principals"]
 DOC_PATH = Path(__file__).resolve().parents[4] / "docs" / "generated" / "ROLE_MATRIX.md"
+# Plan rows that cannot be cells yet (BUSINESS-ACCEPTANCE-PLAN.md section 3); each must appear in the deferral list.
+REQUIRED_DEFERRALS = (
+	"place a call",
+	"priority, team or agent",
+	"portal session",
+	"bell",
+	"list cells",
+	"hd ticket ticket_a",
+	"crm call log",
+)
 
 
 def group_of(cell: dict) -> str:
@@ -258,6 +268,7 @@ def build_fixture(test: BoundaryTestCase) -> Fixture:
 	users["mis_mgr"] = residue.user("mis-mgr", ["AI Operations Manager"]).user
 	users["sales"] = residue.user("sales", ["Sales User"]).user
 	users["sysmgr"] = residue.user("sysmgr", ["System Manager"]).user
+	users["administrator"] = "Administrator"  # O7: Administrator is a transcript reader; it is never a fixture user
 	users["ai_receptionist"] = residue.user("ai-receptionist", [boundary.AI_RECEPTIONIST]).user
 	users["ai_runtime"] = residue.user("ai-runtime", [boundary.AI_TRUSTED_RUNTIME]).user
 	users["ai_automation"] = residue.user("ai-automation", [boundary.AI_AUTOMATION]).user
@@ -296,6 +307,20 @@ class TestMatrixDocuments(FrappeTestCase):
 	def test_ai_doctypes_cover_protected_set(self) -> None:
 		covered = {cell["surface"] for cell in rm.all_cells() if cell["surface"] in AI_SURFACES}
 		self.assertEqual(covered, set(boundary.PROTECTED_DOCTYPES))
+
+	def test_deferral_list_is_present(self) -> None:
+		"""Plan rows that cannot be cells are listed as deferred, with the task that owns them, in the rendered doc."""
+		deferred = MATRIX.get("deferred", [])
+		self.assertTrue(deferred, "the deferral list is empty")
+		for entry in deferred:
+			self.assertTrue(entry.get("item") and entry.get("deferred_to"), "every deferral names an item and a task")
+		items = " ".join(entry["item"].lower() for entry in deferred)
+		for phrase in REQUIRED_DEFERRALS:
+			self.assertIn(phrase, items, f"deferral list lacks '{phrase}'")
+		text = DOC_PATH.read_text(encoding="utf-8")
+		self.assertIn("## Deferred to later tasks", text)
+		for entry in deferred:
+			self.assertIn(f"| {entry['item']} | {entry['deferred_to']} |", text)
 
 	def test_every_cell_is_evaluated(self) -> None:
 		cells = rm.all_cells()
