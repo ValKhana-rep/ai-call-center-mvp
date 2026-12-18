@@ -1520,3 +1520,103 @@ test("round 4: the runbook states the baseline snapshot, the marker read-back an
   assert.match(md, /hub-https\.baseline\.env/);
   assert.match(md, /same operator `HOME`/);
 });
+
+// ---- finding 6: rollback compares the nginx dumps byte for byte, and an empty or failed capture fails closed ----
+
+// A proxy location with the /socket.io Host header as a parameter. Only the Host value differs between two dumps;
+// the header counts and the identity-header lines are identical.
+const SOCKETIO_DUMP = (hostValue) => `server {
+  location /socket.io {
+    proxy_pass http://127.0.0.1:9;
+    proxy_set_header Host ${hostValue};
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header Tailscale-User-Login "";
+    proxy_set_header Tailscale-User-Name "";
+    proxy_set_header Tailscale-User-Profile-Pic "";
+  }
+}
+`;
+
+test("finding 6: --compare-dumps prints only the verdict and two sha256 hashes, and exits 0 for identical dumps", () => {
+  const dir = envDir();
+  const a = join(dir, "a.conf");
+  const b = join(dir, "b.conf");
+  writeFileSync(a, SOCKETIO_DUMP("$host"));
+  writeFileSync(b, SOCKETIO_DUMP("$host"));
+  const r = runBash([toBashPath(CHECK_SH), "--compare-dumps", toBashPath(a), toBashPath(b)]);
+  assert.equal(r.status, 0, r.stderr);
+  const lines = r.stdout.trim().split("\n");
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], /^sha256 baseline: [0-9a-f]{64}$/);
+  assert.match(lines[1], /^sha256 rollback: [0-9a-f]{64}$/);
+  assert.equal(lines[2], "same");
+  assert.doesNotMatch(r.stdout, /proxy_|location|server/);
+});
+
+test("finding 6: a /socket.io Host change with identical header counts passes both before checks, compares same as reports, and dumps differ", () => {
+  const dir = envDir();
+  const base = join(dir, "baseline.conf");
+  const rolled = join(dir, "rollback.conf");
+  writeFileSync(base, SOCKETIO_DUMP("$host"));
+  writeFileSync(rolled, SOCKETIO_DUMP("$http_host"));
+  const reportA = parseReport(runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", writeEnv(dir, [["NGINX_LIVE_CONF_FILE", toBashPath(base)]], "a.env")]));
+  const reportB = parseReport(runBash([toBashPath(CHECK_SH), "--phase", "before", "--env", writeEnv(dir, [["NGINX_LIVE_CONF_FILE", toBashPath(rolled)]], "b.env")]));
+  assert.equal(reportA.checks.nginx_forwarded_for.ok, true);
+  assert.equal(reportB.checks.nginx_forwarded_for.ok, true);
+  assert.deepEqual(reportA.checks.nginx_forwarded_for.details, reportB.checks.nginx_forwarded_for.details);
+  // The report-level compare cannot see this change (the reported counts match), which is the gap this finding named.
+  const ra = join(dir, "ra.json");
+  const rb = join(dir, "rb.json");
+  writeFileSync(ra, JSON.stringify(reportA));
+  writeFileSync(rb, JSON.stringify(reportB));
+  assert.equal(runBash([toBashPath(CHECK_SH), "--compare", toBashPath(ra), toBashPath(rb)]).stdout.trim(), "same");
+  // The dump compare sees it, prints differ, and exits nonzero.
+  const d = runBash([toBashPath(CHECK_SH), "--compare-dumps", toBashPath(base), toBashPath(rolled)]);
+  assert.equal(d.status, 1);
+  assert.equal(d.stdout.trim().split("\n").pop(), "differ");
+  assert.doesNotMatch(d.stdout, /proxy_set_header|http_host/);
+});
+
+test("finding 6: an empty, missing or unreadable dump makes --compare-dumps fail closed with exit 2 and no verdict", () => {
+  const dir = envDir();
+  const full = join(dir, "full.conf");
+  const empty = join(dir, "empty.conf");
+  writeFileSync(full, SOCKETIO_DUMP("$host"));
+  writeFileSync(empty, "");
+  const cases = [
+    [empty, full],
+    [full, empty],
+    [empty, empty],
+    [full, join(dir, "missing.conf")],
+  ];
+  for (const [x, y] of cases) {
+    const r = runBash([toBashPath(CHECK_SH), "--compare-dumps", toBashPath(x), toBashPath(y)]);
+    assert.equal(r.status, 2, `status for ${x} vs ${y}`);
+    assert.doesNotMatch(r.stdout, /same|differ/);
+  }
+});
+
+test("finding 6: an empty nginx dump fails the nginx check in both the before and the after phase", () => {
+  const dir = envDir();
+  const empty = join(dir, "empty.conf");
+  writeFileSync(empty, "");
+  for (const phase of ["before", "after"]) {
+    const r = runBash([toBashPath(CHECK_SH), "--phase", phase, "--env", writeEnv(dir, [["NGINX_LIVE_CONF_FILE", toBashPath(empty)]], `${phase}.env`)]);
+    const report = parseReport(r);
+    assert.equal(report.checks.nginx_forwarded_for.ok, false, `${phase} phase must fail on an empty dump`);
+    assert.equal(r.status, 1);
+  }
+});
+
+test("finding 6: the runbook guards both nginx -T captures and rollback compares the dumps before declaring complete", () => {
+  const md = readFileSync(RUNBOOK, "utf8");
+  // The §1 baseline capture and the §7 rollback capture are the two the finding names; both must fail closed.
+  const captures = md.split("\n").filter((l) => /exec -T frontend nginx -T > "\$SNAP_DIR\/nginx-effective\.(before|rollback)\.conf"/.test(l));
+  assert.equal(captures.length, 2, "baseline capture and rollback capture");
+  for (const line of captures) {
+    assert.match(line, /\|\| \{ echo "STOP: [^"]*" >&2; false; \}/, `capture has no fail-closed guard: ${line.trim().slice(0, 60)}`);
+  }
+  assert.match(md, /\[\[ -s "\$SNAP_DIR\/nginx-effective\.before\.conf" \]\]/);
+  assert.match(md, /check\.sh --compare-dumps "\$SNAP_DIR\/nginx-effective\.before\.conf" "\$SNAP_DIR\/nginx-effective\.rollback\.conf"/);
+  assert.match(md, /Rollback is complete when[^\n]*nginx dump compare prints `same`/);
+});

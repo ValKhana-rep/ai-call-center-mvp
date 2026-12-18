@@ -26,6 +26,7 @@ usage() {
 Usage: check.sh --phase before|after --env <file> [--out <report.json>]
        check.sh --env <file> --print-key NAME
        check.sh --compare <report-a.json> <report-b.json>
+       check.sh --compare-dumps <nginx-dump-a> <nginx-dump-b>
 USAGE
 }
 
@@ -36,6 +37,7 @@ ENV_FILE=""
 OUT=""
 PRINT_KEY=""
 COMPARE=0; COMPARE_A=""; COMPARE_B=""
+DUMPS=0; DUMP_A=""; DUMP_B=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --phase) PHASE="${2:-}"; shift 2 ;;
@@ -43,6 +45,7 @@ while [[ $# -gt 0 ]]; do
     --out) OUT="${2:-}"; shift 2 ;;
     --print-key) PRINT_KEY="${2:-}"; shift 2 ;;
     --compare) [[ $# -ge 3 ]] || die "--compare needs two report files"; COMPARE=1; COMPARE_A="$2"; COMPARE_B="$3"; shift 3 ;;
+    --compare-dumps) [[ $# -ge 3 ]] || die "--compare-dumps needs two nginx dump files"; DUMPS=1; DUMP_A="$2"; DUMP_B="$3"; shift 3 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "check.sh: unknown argument" >&2; usage >&2; exit 2 ;;
   esac
@@ -55,6 +58,22 @@ if (( COMPARE == 1 )); then
   cmp_b="$(sed 's/"generated_at":"[^"]*",//' "$COMPARE_B")"
   if [[ "$cmp_a" == "$cmp_b" ]]; then echo "same"; exit 0; fi
   echo "different"; exit 1
+fi
+
+if (( DUMPS == 1 )); then
+  # Byte-for-byte comparison of two effective nginx configs (baseline vs rollback). Only the verdict and the two
+  # sha256 hashes reach stdout; the dump contents and paths never do. A missing, unreadable or empty dump fails
+  # closed with exit 2, so an empty `nginx -T` capture can never compare as "same".
+  for f in "$DUMP_A" "$DUMP_B"; do
+    if [[ ! -r "$f" || ! -s "$f" ]]; then echo "check.sh: nginx dump missing, unreadable or empty" >&2; exit 2; fi
+  done
+  hash_a="$(sha256sum "$DUMP_A" | cut -d' ' -f1)"
+  hash_b="$(sha256sum "$DUMP_B" | cut -d' ' -f1)"
+  [[ "$hash_a" =~ ^[0-9a-f]{64}$ && "$hash_b" =~ ^[0-9a-f]{64}$ ]] || { echo "check.sh: sha256 failed" >&2; exit 2; }
+  echo "sha256 baseline: $hash_a"
+  echo "sha256 rollback: $hash_b"
+  if cmp -s "$DUMP_A" "$DUMP_B"; then echo "same"; exit 0; fi
+  echo "differ"; exit 1
 fi
 
 if [[ -z "$PRINT_KEY" ]]; then
@@ -676,7 +695,9 @@ check_nginx_forwarded_for() {
     if (( locs >= 1 && failing == 0 && logged == 0 )); then ok=true; fi
   fi
   # Before the change the live config is expected to still append, so the before phase only records the state.
-  if [[ "$PHASE" == "before" ]]; then ok=true; fi
+  # Either phase fails closed on an unreadable or empty dump: an empty capture proves nothing about the config.
+  if [[ "$PHASE" == "before" && "$readable" == true && -s "$NGINX_CONF" ]]; then ok=true; fi
+  if [[ "$readable" != true || ! -s "$NGINX_CONF" ]]; then ok=false; fi
   local logged_bool=false
   if [[ "$logged" != "0" ]]; then logged_bool=true; fi
   add_check nginx_forwarded_for "$ok" "{\"readable\":$(b "$readable"),\"proxy_locations\":${locs},\"proxy_locations_failing\":${failing},\"identity_headers_logged\":${logged_bool}}"

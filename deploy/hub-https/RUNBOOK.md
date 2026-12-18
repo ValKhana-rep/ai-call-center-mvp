@@ -120,8 +120,9 @@ acc_remove_mounts() { # rolls back only the journal's paths that Serve still has
 
 1. Freeze the baseline inputs, then run the read-only check on them and keep the report. Every later comparison uses these copies, never the owner's env file, because the change edits that file. The baseline env is the env file with `NGINX_LIVE_CONF_FILE` pointing at the pre-change nginx dump:
    ```bash
-   "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.before.conf" 2>/dev/null
+   "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.before.conf" 2>/dev/null || { echo "STOP: baseline nginx -T failed" >&2; false; }
    chmod 600 "$SNAP_DIR/nginx-effective.before.conf"
+   [[ -s "$SNAP_DIR/nginx-effective.before.conf" ]] || { echo "STOP: baseline nginx dump is empty" >&2; false; }
    { grep -v '^NGINX_LIVE_CONF_FILE=' "$ENV_FILE"; printf 'NGINX_LIVE_CONF_FILE=%s\n' "$SNAP_DIR/nginx-effective.before.conf"; } > "$SNAP_DIR/hub-https.baseline.env"
    chmod 600 "$SNAP_DIR/hub-https.baseline.env"
    bash deploy/hub-https/check.sh --phase before --env "$SNAP_DIR/hub-https.baseline.env" --out "$SNAP_DIR/check-before.json"
@@ -324,17 +325,18 @@ If the helper stops, or the journal is missing, stop. Do not guess. Compare `tai
    ```
 3. Check the restored state with the baseline inputs and a FRESH nginx dump, then compare with the before report. The rollback env is the baseline env with only the nginx dump replaced, so the owner's post-change env file never reaches the rollback check. The two reports differ in `generated_at` on every run, so compare with `--compare`, which ignores only that field and prints `same` or `different`:
    ```bash
-   "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.rollback.conf" 2>/dev/null
+   "${FRAPPE_COMPOSE[@]}" exec -T frontend nginx -T > "$SNAP_DIR/nginx-effective.rollback.conf" 2>/dev/null || { echo "STOP: rollback nginx -T failed" >&2; false; }
    chmod 600 "$SNAP_DIR/nginx-effective.rollback.conf"
    { grep -v '^NGINX_LIVE_CONF_FILE=' "$SNAP_DIR/hub-https.baseline.env"; printf 'NGINX_LIVE_CONF_FILE=%s\n' "$SNAP_DIR/nginx-effective.rollback.conf"; } > "$SNAP_DIR/hub-https.rollback.env"
    chmod 600 "$SNAP_DIR/hub-https.rollback.env"
    bash deploy/hub-https/check.sh --phase before --env "$SNAP_DIR/hub-https.rollback.env" --out "$SNAP_DIR/check-rollback.json"
    bash deploy/hub-https/check.sh --compare "$SNAP_DIR/check-before.json" "$SNAP_DIR/check-rollback.json"
+   bash deploy/hub-https/check.sh --compare-dumps "$SNAP_DIR/nginx-effective.before.conf" "$SNAP_DIR/nginx-effective.rollback.conf"
    ```
-   The compare must print `same`. A `different` result means the rollback did not restore the before state; stop and investigate.
+   The report compare must print `same`. The dump compare compares the baseline dump from §1 with the fresh dump byte for byte. It prints only `same` or `differ` and the two sha256 hashes, never the dump contents. It must print `same`. Both dumps must be non-empty: `check.sh` exits 2 on an empty or missing dump, and that is a stop, not a pass. A `differ` from either compare means the rollback did not restore the before state; stop and investigate.
    The ACC listener must be gone, the ACC port must have no Serve handler, and the 443 handler and plain-HTTP ports must match the before report.
 
-Rollback is complete when the rollback report matches the before report, and the T3 Code 443 handler is unchanged.
+Rollback is complete when the rollback report matches the before report, the nginx dump compare prints `same`, and the T3 Code 443 handler is unchanged.
 
 ## 8. Files in this directory
 
