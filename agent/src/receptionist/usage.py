@@ -152,9 +152,12 @@ class CallUsage:
                 elif isinstance(item, TTSModelUsage):
                     seconds["tts_audio_s"] += item.audio_duration
                     counts["tts_chars"] += item.characters_count
-        # No provider usage (none reported, or any session's usage missing) is "unavailable",
-        # never a zero: a zero would settle as a measured zero and under-count the spend cap.
-        measured = llm_seen and all(u is not None for u in usages)
+        # No provider usage (none reported, or any session's usage or LLM usage missing) is
+        # "unavailable", never a zero or a partial sum: either would under-count the spend cap.
+        measured = llm_seen and all(
+            u is not None and any(isinstance(item, LLMModelUsage) for item in u.model_usage)
+            for u in usages
+        )
         for key in _LLM_KEYS:
             out[key] = str(counts[key]) if measured else "unavailable"
         if self._info.provider == "livekit-inference":
