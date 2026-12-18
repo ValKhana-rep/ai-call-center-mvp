@@ -13,6 +13,7 @@ whole object on update, and an unset proto3 boolean is ``False``, so each field 
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -228,6 +229,10 @@ class LiveKitSupervisorPorts:
                 metadata=payload.decode("utf-8"),
             )
         )
+
+    async def sleep_ms(self, ms: int) -> None:
+        """Pause between finalization write retries (the call clock is monotonic)."""
+        await asyncio.sleep(ms / 1000)
 
     # -- effects ---------------------------------------------------------------------------
 
