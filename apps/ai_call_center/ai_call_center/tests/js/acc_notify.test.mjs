@@ -17,7 +17,7 @@ const HOOKS = here("../../hooks.py");
 const PUBLIC_ROOT = here("../../public");
 
 const WAITING_TEXT = "Caller waiting. Join to take the call.";
-const JOIN_VIEW = "ai_call_center.call_panel.join_view";
+const JOIN_VIEW = "ai_call_center.api.call_panel.join_view";
 const CK = "ck_abc";
 const POLL = 15000;
 const TIMEOUT = 20000;
@@ -30,15 +30,17 @@ function makeFrappe() {
 		toastsCreated: 0,
 		dismissed: [],
 		getIndicator: [],
-		joinCalls: [],
 	};
 	const toasts = new Map();
 	const frappe = {
 		ui: {
+			// Models the pinned frappe.ui.toast: no onClose option; every render (create or same-id update) replaces the
+			// close button with a fresh one bound only to the internal dismiss; the callers bind their own handlers after.
 			toast(opts) {
 				const existing = toasts.get(opts.id);
 				if (existing) {
 					existing.opts = { ...existing.opts, ...opts };
+					existing.render();
 					return existing;
 				}
 				calls.toastsCreated += 1;
@@ -46,12 +48,30 @@ function makeFrappe() {
 					id: opts.id,
 					opts: { ...opts },
 					dismissed: false,
+					closeHandlers: [],
 					dismiss() {
 						this.dismissed = true;
 						calls.dismissed.push(this.id);
 						toasts.delete(this.id);
 					},
+					render() {
+						this.closeHandlers = [() => this.dismiss()];
+					},
+					// The user clicks the close button: every handler bound to the current button runs, in order.
+					clickClose() {
+						for (const fn of [...this.closeHandlers]) fn();
+					},
+					$el: {
+						find(selector) {
+							return {
+								on: (event, fn) => {
+									if (selector === ".es-toast__close" && event === "click") handle.closeHandlers.push(fn);
+								},
+							};
+						},
+					},
 				};
+				handle.render();
 				toasts.set(opts.id, handle);
 				return handle;
 			},
@@ -63,9 +83,6 @@ function makeFrappe() {
 		},
 		set_route(...args) {
 			calls.routes.push(args);
-		},
-		call(opts) {
-			calls.joinCalls.push(opts);
 		},
 		realtime: {
 			on(event, cb) {
@@ -133,13 +150,29 @@ function fakeClock() {
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-function load(frappe, files = [NOTIFY], clock = fakeClock()) {
+// Fake fetch: each call is recorded; the test answers it with respond(status, body) or networkError(err).
+function makeFetch() {
+	const requests = [];
+	const fetchFake = (url, init) =>
+		new Promise((resolve, reject) => {
+			requests.push({
+				url,
+				init,
+				respond: (status, body) => resolve({ status, ok: status >= 200 && status < 300, json: async () => body }),
+				networkError: (err) => reject(err),
+			});
+		});
+	return { fetchFake, requests };
+}
+
+function load(frappe, files = [NOTIFY], clock = fakeClock(), fetchFake = undefined) {
 	const ctx = { frappe, __: (s) => s, console };
 	ctx.window = ctx;
 	ctx.setTimeout = clock.setTimeout;
 	ctx.clearTimeout = clock.clearTimeout;
 	ctx.setInterval = clock.setInterval;
 	ctx.clearInterval = clock.clearInterval;
+	if (fetchFake) ctx.fetch = fetchFake;
 	vm.createContext(ctx);
 	for (const file of files) {
 		vm.runInContext(readFileSync(file, "utf8"), ctx, { filename: file });
@@ -147,28 +180,35 @@ function load(frappe, files = [NOTIFY], clock = fakeClock()) {
 	return ctx;
 }
 
-// A Desk session: fake frappe, fake clock, and the notice script loaded once.
+// A Desk session: fake frappe, fake fetch, fake clock, and the notice script loaded once.
 function setup() {
 	const fake = makeFrappe();
 	const clock = fakeClock();
-	const ctx = load(fake.frappe, [NOTIFY], clock);
+	const net = makeFetch();
+	const ctx = load(fake.frappe, [NOTIFY], clock, net.fetchFake);
+	// The user clicks the close button of the toast with this id (frappe's own dismiss, then the notice's handler).
 	const userClose = (id) => {
 		const handle = fake.toasts.get(id);
-		fake.toasts.delete(id);
-		handle.opts.onClose();
+		handle.clickClose();
 	};
-	return { ...fake, clock, ctx, api: ctx.AccNotify, joins: fake.calls.joinCalls, userClose };
+	return { ...fake, clock, ctx, api: ctx.AccNotify, joins: net.requests, userClose };
 }
 
-// Answers join_view request number idx (0-based) with a 200 body, then lets the promise chain run.
+// Answers join_view request number idx with a 200 envelope around body, then lets the promise chain run.
 async function reply(s, idx, body) {
-	s.joins[idx].callback({ message: body });
+	s.joins[idx].respond(200, { message: { status: "ok", correlation_id: "c-test", data: body } });
 	await flush();
 }
 
-// Fails join_view request number idx with a server error object, then lets the promise chain run.
+// Fails join_view request number idx with an HTTP status (err.status or err.httpStatus), then lets the chain run.
 async function fail(s, idx, err) {
-	s.joins[idx].error(err);
+	s.joins[idx].respond(err.status ?? err.httpStatus, {});
+	await flush();
+}
+
+// Fails join_view request number idx at the network level (no HTTP status).
+async function networkFail(s, idx) {
+	s.joins[idx].networkError(new TypeError("Failed to fetch"));
 	await flush();
 }
 
@@ -183,10 +223,11 @@ test("waiting asks join_view once and opens one toast only after the positive an
 	const s = setup();
 	assert.equal(s.api.handleEscalation(escalation()), true);
 	assert.equal(s.joins.length, 1);
-	assert.deepEqual(plain({ method: s.joins[0].method, type: s.joins[0].type, args: s.joins[0].args }), {
-		method: JOIN_VIEW,
-		type: "GET",
-		args: { ticket_id: "1042" },
+	assert.equal(s.joins[0].url, `/api/method/${JOIN_VIEW}?ticket_id=1042`);
+	assert.deepEqual(plain(s.joins[0].init), {
+		method: "GET",
+		credentials: "same-origin",
+		headers: { Accept: "application/json" },
 	});
 	assert.equal(s.toasts.size, 0, "no toast before join_view confirms the escalation");
 	await reply(s, 0, waitingBody());
@@ -199,6 +240,7 @@ test("waiting asks join_view once and opens one toast only after the positive an
 	assert.equal(opts.message, WAITING_TEXT);
 	assert.equal(opts.description, "Ticket 1042");
 	assert.equal(opts.action.label, "Open ticket");
+	assert.equal(opts.onClose, undefined, "the pinned frappe.ui.toast has no onClose option");
 	opts.action.onclick();
 	assert.deepEqual(plain(s.calls.routes), [["Form", "HD Ticket", "1042"]]);
 });
@@ -482,12 +524,13 @@ test("only the escalation event is subscribed; acc_call_resolved is not used", a
 	assert.equal(typeof s.ctx.AccNotify.register, "function");
 });
 
-test("the Desk notice client reads join_view with one GET and never writes or renders raw HTML", () => {
+test("the Desk notice client reads join_view with one same-origin GET and never writes or renders raw HTML", () => {
 	const src = readFileSync(NOTIFY, "utf8");
-	assert.equal(src.match(/frappe\.call\(/g).length, 1, "one server read: join_view");
-	assert.match(src, /type: "GET"/);
-	assert.match(src, /method: JOIN_VIEW_METHOD/);
-	for (const banned of ["set_value", "frappe.db", "innerHTML", "insertAdjacentHTML", "document.write", "eval(", "localStorage", "sessionStorage", "fetch(", "XMLHttpRequest", "console."]) {
+	assert.equal(src.match(/fetch\(/g).length, 1, "one server read: join_view");
+	assert.ok(!src.includes("frappe.call("), "frappe.call error handlers hide the HTTP status: not used");
+	assert.match(src, /method: "GET"/);
+	assert.match(src, /\/api\/method\/\$\{JOIN_VIEW_METHOD\}/);
+	for (const banned of ["set_value", "frappe.db", "innerHTML", "insertAdjacentHTML", "document.write", "eval(", "localStorage", "sessionStorage", "XMLHttpRequest", "console."]) {
 		assert.ok(!src.includes(banned), `${NOTIFY} must not use ${banned}`);
 	}
 	assert.ok(!/acc_call_live\s*=[^=]/.test(src), `${NOTIFY} must not assign acc_call_live`);
@@ -655,4 +698,44 @@ test("open: a stale error with an older seq changes nothing while the current re
 	assert.equal(s.joins.length, 3, "seq 3 still in flight: coalesced");
 	await reply(s, 2, { call: { phase: "none" } });
 	assert.equal(s.toasts.size, 0);
+});
+
+test("a network error or a non-ok envelope is an error: pending falls back to none, no toast", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await networkFail(s, 0);
+	assert.equal(s.toasts.size, 0);
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 2, "pending fell back to none after the network error");
+	s.joins[1].respond(200, { message: { status: "error", data: { call: { phase: "waiting", call_key: CK, n: 1 } } } });
+	await flush();
+	assert.equal(s.toasts.size, 0, "an envelope that is not status ok never confirms a toast");
+	s.clock.advance(TIMEOUT);
+	assert.equal(s.joins.length, 2);
+});
+
+test("401 is an error: an open toast stays and polling continues", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody());
+	s.clock.advance(POLL);
+	await fail(s, 1, { status: 401 });
+	assert.equal(s.toasts.size, 1, "an unauthorised read is not a terminal answer for the escalation");
+	s.clock.advance(POLL);
+	assert.equal(s.joins.length, 3, "the next tick retries");
+});
+
+test("a toast re-rendered by a re-check keeps the user close: closing it tombstones the key", async () => {
+	const s = setup();
+	s.api.handleEscalation(escalation());
+	await reply(s, 0, waitingBody());
+	s.api.handleEscalation(escalation({ epoch: 5 }));
+	await reply(s, 1, waitingBody()); // same id: the toast is re-rendered with a fresh close button
+	assert.equal(s.calls.toastsCreated, 1);
+	s.userClose(toastIdFor("1042", CK, 1));
+	assert.equal(s.toasts.size, 0, "the user close removes the toast");
+	s.clock.advance(3 * POLL);
+	assert.equal(s.joins.length, 2, "the user close tombstoned the key: no poll after it");
+	s.api.handleEscalation(escalation());
+	assert.equal(s.joins.length, 2, "a later waiting for the closed key issues nothing");
 });

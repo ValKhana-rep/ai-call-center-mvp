@@ -34,6 +34,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Tests.** `apps/ai_call_center/ai_call_center/tests/js/acc_notify.test.mjs` (node:test, fake clock and fake frappe.call) covers the state table rows, coalescing, the 15 s poll, the timeout window, the slow-response bound, the no-eviction case, and the terminal-before-waiting case. Run: `node --test apps/ai_call_center/ai_call_center/tests/js/acc_notify.test.mjs`.
 - **Not verified on a Desk.** The server method name `ai_call_center.call_panel.join_view` and the error shape of `frappe.call` (HTTP status on failure) are UNVERIFIED until S1-9 and S2-2 land on the Hub; the toast close callback (`onClose`) is UNVERIFIED against the pinned Frappe toast.
 
+## Unreleased: fix(notify): review round 1 for the caller-waiting toast (S2-3)
+
+- **join_view path.** The client calls `ai_call_center.api.call_panel.join_view` (the contract name, `desk-methods.md` section 2). The old `ai_call_center.call_panel.join_view` did not resolve, so no toast could open.
+- **Envelope and status.** join_view is an `@ai_method`, so the body is the boundary envelope. The client unwraps `message.data` when `status` is `ok` and treats any other body as an error. The read is a same-origin `fetch` GET to `/api/method/...`, so 403 and 404 reach the client with their HTTP status; the pinned `frappe.call` error handlers drop the status and show dialogs for 404 and 403. Network failures, 401, 5xx and non-ok envelopes are errors.
+- **Close button.** The pinned `frappe.ui.toast` has no `onClose` option. The notice binds a click handler to `.es-toast__close` after every toast render (create and same-id update), so a user close tombstones the key and a user-closed toast does not reopen.
+- **Tests.** The fake `fetch` returns the envelope; the fake toast re-renders its close button on each update and runs the handlers bound to it. New cases: network error, non-ok envelope, 401, and a close after a re-check update.
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.

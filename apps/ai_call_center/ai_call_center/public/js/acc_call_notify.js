@@ -25,7 +25,7 @@
 	const LIVE_FIELD = "acc_call_live";
 	const DOCTYPE = "HD Ticket";
 	const TOAST_PREFIX = "acc-call-";
-	const JOIN_VIEW_METHOD = "ai_call_center.call_panel.join_view";
+	const JOIN_VIEW_METHOD = "ai_call_center.api.call_panel.join_view";
 	const POLL_MS = 15000; // open toasts re-check join_view this often (notifications.md section 5)
 	const JOIN_VIEW_TIMEOUT_MS = 20000; // client timeout of one join_view request
 	const TICKET_ID_PATTERN = /^[A-Za-z0-9._-]{1,140}$/;
@@ -72,7 +72,7 @@
 	}
 
 	// Desk copy for the waiting state (dom-contract.md section 4, Desk panel).
-	function toastOptions(ticketId, callKey, n, onClose) {
+	function toastOptions(ticketId, callKey, n) {
 		return {
 			id: toastIdOf(ticketId, callKey, n),
 			duration: 0,
@@ -84,8 +84,14 @@
 				label: translate("Open ticket"),
 				onclick: () => openTicket(ticketId),
 			},
-			onClose,
 		};
+	}
+
+	// The pinned frappe.ui.toast has no onClose option: its close button only runs the internal dismiss. Frappe
+	// re-renders the toast on every update, so the close button is bound again after each call.
+	function bindUserClose(handle, onUserClose) {
+		if (!handle || !handle.$el) return;
+		handle.$el.find(".es-toast__close").on("click", onUserClose);
 	}
 
 	// Maps a join_view answer for escalation (callKey, n) to positive or negative. Only a 200 answer is classified
@@ -162,7 +168,8 @@
 		}
 
 		function showToast(e) {
-			e.handle = deps.showToast(toastOptions(e.ticket, e.callKey, e.n, () => userClosed(e)));
+			e.handle = deps.showToast(toastOptions(e.ticket, e.callKey, e.n));
+			bindUserClose(e.handle, () => userClosed(e));
 		}
 
 		function settle(e, seq, answer) {
@@ -265,17 +272,21 @@
 		};
 	}
 
-	// One GET to join_view through the caller's own permissions. Resolves with the body; rejects with {status}.
+	// One GET to join_view through the caller's own permissions (same-origin session). Resolves with the data of the
+	// boundary envelope; rejects with {status}: the HTTP status, or null when the body is not an ok envelope. fetch is
+	// used because the pinned frappe.call error handlers for 401, 403, 404 and 5xx pass no status to the caller.
 	function requestJoinView(ticket) {
-		return new Promise((resolve, reject) => {
-			frappe.call({
-				method: JOIN_VIEW_METHOD,
-				type: "GET",
-				args: { ticket_id: ticket },
-				callback: (r) => resolve(r && r.message),
-				error: (r) => reject({ status: r && (r.httpStatus ?? r.status) }),
+		const url = `/api/method/${JOIN_VIEW_METHOD}?ticket_id=${encodeURIComponent(ticket)}`;
+		return fetch(url, { method: "GET", credentials: "same-origin", headers: { Accept: "application/json" } })
+			.then((response) => {
+				if (response.status !== 200) return Promise.reject({ status: response.status });
+				return response.json();
+			})
+			.then((body) => {
+				const envelope = body && body.message;
+				if (!envelope || envelope.status !== "ok" || !envelope.data) return Promise.reject({ status: null });
+				return envelope.data;
 			});
-		});
 	}
 
 	let machine = null;
