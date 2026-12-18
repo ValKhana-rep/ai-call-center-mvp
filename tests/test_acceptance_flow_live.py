@@ -169,7 +169,7 @@ def good_bundle() -> dict[str, Any]:
         "lv10": {
             "capture_method": "proxy",
             "producers": list(FLOW_PRODUCERS),
-            "planted": {kind: True for kind in CANARIES},
+            "planted": dict.fromkeys(CANARIES, True),
             "bodies": ["ok body one", "ok body two"],
         },
         "lv17": {
