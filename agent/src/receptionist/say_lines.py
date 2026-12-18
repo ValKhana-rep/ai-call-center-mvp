@@ -129,7 +129,7 @@ class LineSpeaker:
             text = RECOVERY_INSTRUCTIONS.get(self._reason_of() or "", RECOVERY_DEFAULT)
             text += RECOVERY_TAIL
         else:
-            text = LINE_INSTRUCTIONS[line] if line in LINE_INSTRUCTIONS else ""
+            text = LINE_INSTRUCTIONS.get(line, "")
             if not text:
                 self._audit("say.unknown_line")
                 return

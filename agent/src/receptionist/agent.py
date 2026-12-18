@@ -112,7 +112,6 @@ from receptionist.usage import CallUsage, CallUsageLedger, UsageAggregate
 from receptionist.verification import VerificationEntry, VerificationRuntime
 from receptionist.voice import VoiceStack, build_voice
 
-
 logger = logging.getLogger("agent")
 
 GREETING_INSTRUCTIONS: Final = (
