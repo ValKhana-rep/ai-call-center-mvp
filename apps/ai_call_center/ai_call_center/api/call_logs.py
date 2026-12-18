@@ -33,19 +33,9 @@ from zoneinfo import ZoneInfo
 import frappe
 from frappe.utils import get_datetime, get_system_timezone
 
-from ai_call_center import call_redaction, journal, sessions
+from ai_call_center import journal, sessions
 from ai_call_center.api import calls
-from ai_call_center.api.session import choice
-from ai_call_center.boundary import (
-	InternalError,
-	InvalidRequest,
-	Outcome,
-	PolicyRefused,
-	ai_method,
-	current_request,
-	text,
-	trusted_write,
-)
+from ai_call_center.boundary import InternalError, InvalidRequest, PolicyRefused, trusted_write
 
 START_KIND = "calls.start_call_log"
 END_KIND = "calls.end_call_log"
@@ -55,8 +45,6 @@ CRM_CALL_LOG = "CRM Call Log"  # native CRM Call Log (crm_call_log.json, autonam
 TP_PREFIX = calls.CALL_ID_PREFIX  # AI-CALL-
 CRM_PREFIX = "AI-CRM-CALL-"
 PLACEHOLDER_NUMBER = "0"  # both CRM number fields are Phone-validated: a label fails, a web call has no number
-DIRECTIONS: dict[str, str] = {"inbound": "Incoming"}  # never Outgoing: CRM credits a reply on Outgoing + Completed
-END_STATUSES: dict[str, str] = {"Completed": "Completed", "Failed": "Failed"}
 IN_PROGRESS = "In Progress"
 MEDIUM = calls.MEDIUM
 CONTACT = "Contact"
@@ -332,91 +320,3 @@ def write_end(
 	)
 
 
-@ai_method(
-	roles=(sessions.AI_TRUSTED_RUNTIME,),
-	methods=("POST",),
-	fields={"direction": choice(DIRECTIONS), "started_at": calls._timestamp()},
-	keyed=True,
-	session=sessions.REQUIRED,
-	runtime_only=True,
-)
-def start_call_log(direction: str, started_at: datetime) -> Outcome:
-	"""Create this call's TP Call Log and CRM Call Log at connect (``In Progress``; keyed ``start-<call_key>``)."""
-	req = current_request()
-	if req is None or not req.session_id:
-		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
-	session_id = req.session_id
-	_require_idempotency("start", _call_key(session_id))
-	runtime_user = frappe.session.user
-	outcome = journal.run_keyed(
-		kind=START_KIND,
-		payload={"direction": direction, "started_at": started_at.isoformat()},
-		target=(CALL_LOG, tp_name(session_id)),
-		execute=lambda _op: write_start(session_id, started_at, runtime_user=runtime_user),
-		events=EVENTS,
-	)
-	# Twilio pattern (call-logs.md §3): committed at connect, before the method returns and before any later
-	# callback. The commit follows the journal claim and finalize, so the claim, both rows and the stored result
-	# land together; a failure rolls all of them back, leaving no claim pending without rows.
-	frappe.db.commit()  # nosemgrep
-	return outcome
-
-
-@ai_method(
-	roles=(sessions.AI_TRUSTED_RUNTIME,),
-	methods=("POST",),
-	fields={
-		"ended_at": calls._timestamp(),
-		"status": choice(END_STATUSES),
-		"outcome": choice(calls.OUTCOMES),
-		"summary": text(1, calls.SUMMARY_MAX_CHARS),
-		"ticket_id": text(1, 140, required=False),
-		"staff_user": text(1, 140, required=False),
-		"started_at": calls._timestamp(required=False),  # required only to repair a lost start
-	},
-	keyed=True,
-	session=sessions.REQUIRED,
-	runtime_only=True,
-)
-def end_call_log(
-	ended_at: datetime,
-	status: str,
-	outcome: str,
-	summary: str,
-	ticket_id: str | None = None,
-	staff_user: str | None = None,
-	started_at: datetime | None = None,
-) -> Outcome:
-	"""Finalise this call's two logs at the true end (once; keyed ``end-<call_key>``)."""
-	req = current_request()
-	if req is None or not req.session_id:
-		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
-	session_id = req.session_id
-	_require_idempotency("end", _call_key(session_id))
-	# Redacted before it is fingerprinted, as calls.log_call does: the journal never holds the raw text.
-	redacted, redactions = call_redaction.redact(summary)
-	return journal.run_keyed(
-		kind=END_KIND,
-		payload={
-			"ended_at": ended_at.isoformat(),
-			"status": status,
-			"outcome": outcome,
-			"summary": redacted,
-			"ticket_id": ticket_id,
-			"staff_user": staff_user,
-			"started_at": started_at.isoformat() if started_at else None,
-		},
-		target=(CALL_LOG, tp_name(session_id)),
-		execute=lambda _op: write_end(
-			session_id,
-			ended_at=ended_at,
-			status=status,
-			outcome=outcome,
-			redacted=redacted,
-			redactions=redactions,
-			ticket_id=ticket_id,
-			staff_user=staff_user,
-			started_at=started_at,
-		),
-		events=EVENTS,
-	)

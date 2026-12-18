@@ -439,6 +439,16 @@ class TestRouteAliases(BoundaryTestCase):
 			self.assertError(http("GET", path, headers=corr), 401, "unauthenticated")
 			self.assertOneDenialRow(corr["X-Correlation-ID"], actor="Guest")
 
+	def test_call_log_methods_resolve_under_their_calls_contract_names_only(self) -> None:
+		"""S1-7 (call-logs.md §3-§4): the two call-log methods are the registered covered methods of
+		``ai_call_center.api.calls``; the module they were first written in serves no dispatch name."""
+		for name in ("start_call_log", "end_call_log"):
+			method = frappe.get_attr(f"ai_call_center.api.calls.{name}")
+			self.assertIn(method, boundary.REGISTRY)
+			self.assertEqual(boundary.REGISTRY[method].name, f"ai_call_center.api.calls.{name}")
+			with self.assertRaises(AttributeError):
+				frappe.get_attr(f"ai_call_center.api.call_logs.{name}")
+
 	def test_unauthorized_route_never_runs_a_covered_body(self) -> None:
 		"""Fail closed for routes the boundary did not authorize (MCP tool calls, server scripts, ...)."""
 		frappe.set_user("Administrator")
@@ -701,6 +711,16 @@ class TestRouteAliases(BoundaryTestCase):
 					"events": ("ticket.assigned",),
 				},
 				"ai_call_center.api.calls.log_call": {"keyed": True, "kind": "calls.log_call", "events": ()},
+				"ai_call_center.api.calls.start_call_log": {
+					"keyed": True,
+					"kind": "calls.start_call_log",
+					"events": (),
+				},
+				"ai_call_center.api.calls.end_call_log": {
+					"keyed": True,
+					"kind": "calls.end_call_log",
+					"events": (),
+				},
 				"ai_call_center.api.handoff.request_grant": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.handoff.release": {"keyed": False, "kind": None, "events": ()},
 				"ai_call_center.api.handoff.list_pending": {"keyed": False, "kind": None, "events": ()},

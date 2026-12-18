@@ -52,7 +52,7 @@
       "seconds": 62.3
     },
     "ai_call_center.tests.test_boundary": {
-      "tests": 29,
+      "tests": 30,
       "seconds": 42.5
     },
     "ai_call_center.tests.test_call01_log_call": {
@@ -220,7 +220,7 @@
       "seconds": 4.8
     },
     "ai_call_center.tests.test_s17_call_logs": {
-      "tests": 20,
+      "tests": 36,
       "seconds": 12
     },
     "ai_call_center.tests.test_sec02a_contracts": {

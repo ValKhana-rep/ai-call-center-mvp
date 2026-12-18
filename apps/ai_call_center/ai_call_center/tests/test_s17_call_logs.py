@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import frappe
 from crm.fcrm.doctype.crm_call_log import crm_call_log as crm_call_log_doctype
+from frappe.model.document import Document
 from frappe.utils import now_datetime, validate_phone_number
 
 from ai_call_center import call_guard, events, hooks, insights_security, upstream_guard
@@ -54,7 +55,7 @@ CRM_CALL_LOG_ONLY_FIELDS = frozenset(
 		"note",
 	}
 )
-KEYED_PATH = "/api/method/ai_call_center.api.call_logs."
+KEYED_PATH = "/api/method/ai_call_center.api.calls."
 RUNTIME_USER = "Administrator"  # the in-process caller; a real caller is the AI Trusted Runtime user
 OUTCOME = "resolved_by_ai"
 REDACTED = "Caller asked about opening hours."
@@ -120,6 +121,35 @@ class CallLogTestCase(CallTestCase):
 	@staticmethod
 	def crm(session_id: str) -> Any:
 		return frappe.db.get_value(CRM_CALL_LOG, call_logs.crm_name(session_id), "*", as_dict=True)
+
+	def deal_listing(self, contact: str) -> str:
+		"""A CRM Deal whose ``contacts`` table lists ``contact``; left uncommitted, so the cleanup rolls it back."""
+		statuses = frappe.get_all("CRM Deal Status", pluck="name", limit=1)
+		deal = frappe.get_doc(
+			{
+				"doctype": CRM_DEAL,
+				"status": statuses[0] if statuses else "Qualification",
+				"contacts": [{"contact": contact, "is_primary": 1}],
+			}
+		).insert(ignore_permissions=True)
+		return str(deal.name)
+
+	def grant(self, session_id: str, ticket: str, staff_user: str, status: str = "consumed") -> None:
+		"""An AI Handoff Grant of this session (``consumed``: what ``handoff.complete`` leaves)."""
+		values = {
+			"doctype": GRANT,
+			"session": session_id,
+			"ticket": ticket,
+			"staff_user": staff_user,
+			"token_hash": unique("grant"),
+			"expires_at": now_datetime() + timedelta(hours=1),
+			"status": status,
+			"consumed_at": now_datetime() if status == "consumed" else None,
+		}
+		with trusted_write():
+			frappe.get_doc(values).insert(ignore_permissions=True)
+
+
 
 
 class TestCallLogStart(CallLogTestCase):
@@ -289,8 +319,8 @@ class TestCallLogGuards(CallLogTestCase):
 		self.assertEqual(wiring["before_rename"], "ai_call_center.call_guard.guard_crm_call_log_write")
 
 	def test_both_methods_are_published_through_the_boundary(self) -> None:
-		self.assertIn("ai_call_center.api.call_logs.start_call_log", PUBLISHED_METHODS)
-		self.assertIn("ai_call_center.api.call_logs.end_call_log", PUBLISHED_METHODS)
+		self.assertIn("ai_call_center.api.calls.start_call_log", PUBLISHED_METHODS)
+		self.assertIn("ai_call_center.api.calls.end_call_log", PUBLISHED_METHODS)
 
 	def test_placeholder_number_resolves_no_contact_in_crm(self) -> None:
 		from crm.integrations import api as crm_integrations_api
@@ -420,9 +450,11 @@ class TestCallLogIdentityFilters(CallLogTestCase):
 class TestCallLogKeyedHttp(CallLogTestCase):
 	"""The keyed ``@ai_method`` HTTP path (call-logs.md §3-§4): own Idempotency-Key, replay, lost start."""
 
-	def keyed(self, method: str, session: dict[str, str], *, key: str, body: dict[str, Any]) -> Any:
+	def keyed(
+		self, method: str, session: dict[str, str], *, key: str, body: dict[str, Any], who: Any = None
+	) -> Any:
 		headers = {
-			**self.runtime.auth,
+			**(who or self.runtime).auth,
 			**session,
 			**self.residue.correlation(method),
 			"Idempotency-Key": key,
@@ -520,35 +552,32 @@ class TestCallLogKeyedHttp(CallLogTestCase):
 		self.assertEqual(tp.receiver, self.runtime.user)  # no staff joined: the runtime user stays
 
 
+	def test_a_receptionist_or_staff_caller_is_refused_before_any_write(self) -> None:
+		session_id, session = self.session()
+		call_key = call_logs._call_key(session_id)
+		sales = self.residue.user("s17http", ["Sales User"])
+		for who in (self.ai, sales):  # the receptionist and a staff user, not the AI Trusted Runtime
+			start = self.keyed(
+				"start_call_log",
+				session,
+				key=f"start-{call_key}",
+				body=self.start_body(minutes_ago(2)),
+				who=who,
+			)
+			self.assertError(start, 403, "forbidden")
+			end = self.keyed(
+				"end_call_log",
+				session,
+				key=f"end-{call_key}",
+				body=self.end_body(minutes_ago(1), started=minutes_ago(2)),
+				who=who,
+			)
+			self.assertError(end, 403, "forbidden")
+		self.assertEqual(self.rows_as_committed(session_id), (None, None))
+
+
 class TestCallLogPositivePaths(CallLogTestCase):
 	"""call-logs.md §4: the CRM Deal reference and the staff receiver, on their positive paths."""
-
-	def deal_listing(self, contact: str) -> str:
-		"""A CRM Deal whose ``contacts`` table lists ``contact``; left uncommitted, so the cleanup rolls it back."""
-		statuses = frappe.get_all("CRM Deal Status", pluck="name", limit=1)
-		deal = frappe.get_doc(
-			{
-				"doctype": CRM_DEAL,
-				"status": statuses[0] if statuses else "Qualification",
-				"contacts": [{"contact": contact, "is_primary": 1}],
-			}
-		).insert(ignore_permissions=True)
-		return str(deal.name)
-
-	def grant(self, session_id: str, ticket: str, staff_user: str) -> None:
-		"""A consumed AI Handoff Grant of this session, as ``handoff.complete`` leaves it for a joined staff user."""
-		values = {
-			"doctype": GRANT,
-			"session": session_id,
-			"ticket": ticket,
-			"staff_user": staff_user,
-			"token_hash": unique("grant"),
-			"expires_at": now_datetime() + timedelta(hours=1),
-			"status": "consumed",
-			"consumed_at": now_datetime(),
-		}
-		with trusted_write():
-			frappe.get_doc(values).insert(ignore_permissions=True)
 
 	def test_exactly_one_crm_deal_listing_the_verified_contact_is_referenced(self) -> None:
 		session_id, _session = self.verified_session()
@@ -570,3 +599,84 @@ class TestCallLogPositivePaths(CallLogTestCase):
 		tp, crm = self.tp(session_id), self.crm(session_id)
 		self.assertEqual((tp.receiver, crm.receiver), (staff.user, staff.user))
 		self.assertEqual((tp.status, crm.status), ("Completed", "Completed"))
+
+
+class TestCallLogReferenceAndReceiverRefusals(CallLogTestCase):
+	"""call-logs.md §4: no CRM Deal reference when two Deals list the Contact, and no receiver unless a
+	consumed grant of this session admitted the staff user."""
+
+	def test_two_crm_deals_listing_the_contact_leave_the_reference_empty(self) -> None:
+		session_id, _session = self.verified_session()
+		self.deal_listing(self.contact)
+		self.deal_listing(self.contact)
+		self.connect(session_id, minutes_ago(10))
+		self.end(session_id, ended_at=minutes_ago(5))
+		crm = self.crm(session_id)
+		self.assertFalse(crm.reference_doctype)  # two Deals: none is singled out
+		self.assertFalse(crm.reference_docname)
+		self.assertEqual((self.tp(session_id).status, crm.status), ("Completed", "Completed"))
+
+	def assert_not_admitted(self, status: str, *, for_other_session: bool = False) -> None:
+		"""A staff user holds a grant with ``status``; the end of this call names that user and is refused."""
+		session_id, _session = self.session()
+		grant_session = self.session()[0] if for_other_session else session_id
+		staff = self.residue.user(f"s17{status}", ["Sales User"])
+		self.grant(grant_session, self.session_ticket(grant_session), staff.user, status=status)
+		self.connect(session_id, minutes_ago(10))
+		with self.assertRaises(PolicyRefused):
+			self.end(session_id, ended_at=minutes_ago(5), staff_user=staff.user)
+		# Refused before the first write: both rows stay In Progress.
+		self.assertEqual(self.tp(session_id).status, "In Progress")
+		self.assertEqual(self.crm(session_id).status, "In Progress")
+
+	def test_a_pending_grant_does_not_admit_the_staff_user(self) -> None:
+		self.assert_not_admitted("pending")
+
+	def test_a_revoked_grant_does_not_admit_the_staff_user(self) -> None:
+		self.assert_not_admitted("revoked")
+
+	def test_a_consumed_grant_of_another_session_does_not_admit_the_staff_user(self) -> None:
+		self.assert_not_admitted("consumed", for_other_session=True)
+
+
+class TestCallLogFinalize(CallLogTestCase):
+	"""call-logs.md §4: ``_finalize`` retries once on a timestamp race, then ``db_set``s the fields."""
+
+	def racing_saves(self, failures: int) -> list[str]:
+		"""The first ``failures`` document saves raise a timestamp race; every other save is the real one."""
+		real_save = Document.save
+		attempts: list[str] = []
+
+		def racing_save(doc: Any, *args: Any, **kwargs: Any) -> Any:
+			attempts.append(doc.doctype)
+			if len(attempts) <= failures:
+				raise frappe.TimestampMismatchError
+			return real_save(doc, *args, **kwargs)
+
+		patcher = patch.object(Document, "save", racing_save)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+		return attempts
+
+	def test_a_timestamp_race_is_retried_once_and_then_saved(self) -> None:
+		session_id = self.new_session()
+		self.connect(session_id, minutes_ago(10))
+		attempts = self.racing_saves(1)
+		self.end(session_id, ended_at=minutes_ago(5))
+		self.assertEqual(attempts[:2], [CALL_LOG, CALL_LOG])  # the raced save, then its retry
+		tp = self.tp(session_id)
+		self.assertEqual((tp.status, int(tp.duration)), ("Completed", 300))
+
+	def test_two_races_fall_back_to_db_set_of_the_final_fields(self) -> None:
+		session_id = self.new_session()
+		self.connect(session_id, minutes_ago(10))
+		attempts = self.racing_saves(99)
+		self.end(session_id, ended_at=minutes_ago(5))
+		# One try and one retry per row, then the scalar fields are written with db_set.
+		self.assertEqual(attempts.count(CALL_LOG), 2)
+		self.assertEqual(attempts.count(CRM_CALL_LOG), 2)
+		tp, crm = self.tp(session_id), self.crm(session_id)
+		self.assertEqual((tp.status, crm.status), ("Completed", "Completed"))
+		self.assertEqual((int(tp.duration), int(crm.duration)), (300, 300))
+		self.assertIsNotNone(tp.end_time)
+		self.assertIsNotNone(crm.end_time)

@@ -10,7 +10,7 @@ test-only mutation, disabled in production), ``session.start_session`` (keyed) a
 ``calls.log_call`` (keyed, trusted runtime only, session-bound) (CALL-01), and
 ``handoff.request_grant`` (staff user, own credential), ``handoff.list_pending`` and ``handoff.validate``
 (unkeyed, trusted runtime only) and ``handoff.complete`` (keyed, trusted runtime only) (HANDOFF-01).
-``call_logs.start_call_log`` (keyed) and ``call_logs.end_call_log`` (keyed), trusted runtime only (S1-7, call-logs.md).
+``calls.start_call_log`` (keyed) and ``calls.end_call_log`` (keyed), trusted runtime only (S1-7, call-logs.md).
 """
 
 import frappe

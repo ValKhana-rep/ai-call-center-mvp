@@ -393,8 +393,8 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.ticket.escalate",
 		"ai_call_center.api.ticket.assign_ticket",
 		"ai_call_center.api.calls.log_call",  # CALL-01
-		"ai_call_center.api.call_logs.start_call_log",  # S1-7 (call-logs.md §3, keyed)
-		"ai_call_center.api.call_logs.end_call_log",  # S1-7 (call-logs.md §4, keyed)
+		"ai_call_center.api.calls.start_call_log",  # S1-7 (call-logs.md §3, keyed)
+		"ai_call_center.api.calls.end_call_log",  # S1-7 (call-logs.md §4, keyed)
 		"ai_call_center.api.handoff.request_grant",  # HANDOFF-01 (staff user, own credential)
 		"ai_call_center.api.handoff.release",  # P2 staff join (staff user, own credential)
 		"ai_call_center.api.handoff.list_pending",  # HANDOFF-01 (trusted runtime)
