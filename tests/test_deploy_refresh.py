@@ -21,6 +21,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "deploy" / "refresh.sh"
 REALTIME_CONF = REPO_ROOT / "deploy" / "lib" / "realtime_conf.py"
+LIB = REPO_ROOT / "deploy" / "lib" / "flow_cutover.sh"
 TEXT = SCRIPT.read_text(encoding="utf-8")
 
 SHA = "9315479e370b4eb8c769ef97040fe3520fc1417d"
@@ -199,6 +200,102 @@ def test_script_has_no_host_specific_or_secret_material() -> None:
 def test_helper_files_are_shipped_under_deploy_refresh() -> None:
     for name in ("postcheck.py", "fixtures.py"):
         assert (REPO_ROOT / "deploy" / "refresh" / name).is_file(), name
+    # The Flow library is copied next to postcheck.py like realtime_conf.py (deploy/README.md section 8).
+    assert (REPO_ROOT / "deploy" / "lib" / "flow_cutover.sh").is_file()
+    assert 'FLOW_LIB="$REFRESH_DIR/flow_cutover.sh"' in TEXT
+    assert "cp /path/to/checkout/deploy/lib/flow_cutover.sh ." in (
+        REPO_ROOT / "deploy" / "README.md"
+    ).read_text(encoding="utf-8")
+
+
+# ---- static: the Flow steps (S1-14, deploy/README.md sections 8 and 12)
+
+
+def test_flow_library_is_sourced_in_preflight_and_its_project_must_be_acc_demo() -> None:
+    assert TEXT.index('source "$FLOW_LIB"') < TEXT.index("# ---- a) the target must be on origin/main")
+    assert 'PROJECT" = acc-demo ]' in TEXT
+    assert "flow_layer_present" in TEXT
+
+
+def test_no_unconditional_flow_ownership_write_remains() -> None:
+    assert "apply_flow_common" not in TEXT
+    assert "set-config -g flow_server_manager supervisor" not in TEXT, (
+        "the supervisor write is only in the library, behind the layer gate and the pre-cutover stop"
+    )
+    assert 'if [ "$FLOW_LAYER" = 1 ]; then flow_apply_settings; fi' in TEXT
+
+
+def test_layer_absent_with_manager_supervisor_is_refused_before_any_change() -> None:
+    assert "common_site_config says supervisor but dc.sh has no flow-server layer" in TEXT
+    preflight = TEXT.split("# Flow (deploy/README.md section 12): everything is gated", 1)[1]
+    preflight = preflight.split("# ---- a) the target", 1)[0]
+    assert "gate" in preflight and "Flow layer absent" in preflight
+
+
+def test_flow_preflight_refuses_paused_runs_before_any_change() -> None:
+    preflight = TEXT.split("# Flow (deploy/README.md section 12): everything is gated", 1)[1]
+    assert 'paused)" = 0 ] || gate "Flow run(s) are Paused' in preflight
+
+
+def test_flow_steps_run_in_the_documented_order() -> None:
+    order = [
+        "\n  flow_pause\n",  # c2: pilot switch off (inside the FLOW_LAYER block)
+        "\n  flow_drain\n",
+        "\n  flow_stop_old_daemons\n",
+        "\nconverge_app_services\n",
+        "\nif [ \"$FLOW_LAYER\" = 1 ]; then flow_apply_settings; fi\n",
+        "\napply_realtime_common\n",
+        "\n  flow_migrate\n",
+        "\n  flow_start\n",
+        'bench --site "$SITE" migrate > "$SNAP/migrate.log"',
+        "\n    flow_checks || fail_changed",
+        "\n    flow_resume\n",
+    ]
+    positions = [TEXT.index(fragment) for fragment in order]
+    assert positions == sorted(positions), "the Flow steps keep the documented order"
+
+
+def test_the_flow_snapshot_is_written_after_the_backup_and_before_the_pause() -> None:
+    assert TEXT.index('take_backup "$SNAP"') < TEXT.index('flow_save flow-pre.txt') < TEXT.index("  flow_pause\n")
+
+
+def test_converge_forces_the_recreate_when_a_flow_mount_is_missing() -> None:
+    converge = _function("converge_app_services")
+    assert 'FLOW_LAYER:-0}" = 1' in converge or 'FLOW_LAYER" = 1' in converge
+    assert 'flow_mount_volume "$svc" "$FLOW_MOUNT"' in converge
+    assert '"${PROJECT}_flow-runtime"' in converge
+    assert "all_current=0" in converge.split("flow_mount_volume", 1)[1][:200]
+
+
+def test_flow_server_image_is_asserted_only_when_the_layer_is_in_use() -> None:
+    step_g = _body("# ---- g) mounts")
+    assert 'service_image_ok "$FLOW_SERVICE"' in step_g
+    assert step_g.index('if [ "$FLOW_LAYER" = 1 ]') < step_g.index('service_image_ok "$FLOW_SERVICE"')
+    assert "flow-server" not in _array("IMAGE_SERVICES"), "the seven-service set is unchanged"
+
+
+def test_flow_gate_and_checks_run_after_the_health_gate_and_resume_last() -> None:
+    step_j = _body("# ---- j) final gate")
+    gate = step_j.index('health_gate "${GATE[@]}"')
+    assert step_j.index('GATE+=("$FLOW_SERVICE")') < gate
+    assert gate < step_j.index("flow_checks ||") < step_j.index("flow_resume")
+
+
+def test_rollback_prints_the_flow_steps_first_with_container_removal_before_the_overlay() -> None:
+    rollback = _function("rollback_help")
+    assert rollback.index("flow_rollback_text") < rollback.index("1. Repoint the overlay")
+    assert rollback.index("flow_rollback_text") < rollback.index("printf 'OVERLAY steps")
+    lib = LIB.read_text(encoding="utf-8")
+    assert "rm -s -f $FLOW_SERVICE" in lib
+    assert lib.index("rm -s -f $FLOW_SERVICE") < lib.index("ai_call_center.flow_cutover.revert")
+
+
+def test_refresh_script_has_no_compose_down_or_volume_removal() -> None:
+    for line in TEXT.splitlines():
+        if line.lstrip().startswith("#") or "Never run" in line:
+            continue
+        assert not re.search(r"\$DC\"?\s.*(\sdown\b|\s-v\b|--volumes)", line), line
+        assert not re.search(r"docker\s+compose\s.*(\sdown\b|\s-v\b)", line), line
 
 
 # ---- behavioural: the functions, with stubs
