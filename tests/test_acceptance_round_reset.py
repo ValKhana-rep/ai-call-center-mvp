@@ -701,10 +701,18 @@ def test_zero_protected_writes_in_every_mode() -> None:
     confirm = plan_default(b)[0]["plan_hash"]
     apply_default(b, confirm)
     assert not [w for w in b.writes() if w[1] in rr.PROTECTED_NO_WRITE]
-    # hard apply, with a fresh marker
+    # hard apply, with a fresh marker: the confirm hash must come from the hard plan
     b = _protected_backend()
-    confirm = plan_default(b)[0]["plan_hash"]
-    apply_hard(b, confirm)
+    hard_plan, _ = rr.build_plan(
+        b,
+        run=RUN,
+        hard=True,
+        baseline_set=rr.baseline_pairs(baseline_snapshot()),
+        marker=FRESH_MARKER,
+        site=SITE,
+        now=NOW,
+    )
+    apply_hard(b, hard_plan["plan_hash"])
     assert not [w for w in b.writes() if w[1] in rr.PROTECTED_NO_WRITE]
     # tag: dry run, then confirm
     b = _protected_backend()
@@ -729,3 +737,31 @@ def test_tag_apply_refuses_a_protected_action_before_any_write(
         rr.tag_apply(b, run=RUN, calls=calls, confirm_hash=plan["plan_hash"], operator="ops")
     assert err.value.code == "protected_no_write"
     assert b.writes() == []
+
+
+def _frappe_without_bench() -> rr.FrappeBackend:
+    # No frappe import: _f stays unset, so any write that reached the bench would raise here.
+    backend = object.__new__(rr.FrappeBackend)
+    backend._read_only = False
+    return backend
+
+
+@pytest.mark.parametrize("doctype", ["AI Session", "AI Action Log", "AI Confirmation"])
+def test_frappe_set_field_refuses_a_protected_doctype(doctype: str) -> None:
+    with pytest.raises(RoundResetRefused) as err:
+        _frappe_without_bench().set_field(doctype, "X-1", "status", "Closed")
+    assert err.value.code == "protected_no_write"
+
+
+@pytest.mark.parametrize("doctype", ["AI Session", "AI Action Log", "AI Confirmation"])
+def test_frappe_close_assignments_refuses_a_protected_doctype(doctype: str) -> None:
+    with pytest.raises(RoundResetRefused) as err:
+        _frappe_without_bench().close_assignments(doctype, "X-1")
+    assert err.value.code == "protected_no_write"
+
+
+@pytest.mark.parametrize("doctype", ["AI Session", "AI Action Log", "AI Confirmation"])
+def test_frappe_delete_refuses_a_protected_doctype(doctype: str) -> None:
+    with pytest.raises(RoundResetRefused) as err:
+        _frappe_without_bench().delete(doctype, "X-1", permanently=False)
+    assert err.value.code == "protected_no_write"

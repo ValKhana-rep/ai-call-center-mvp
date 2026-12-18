@@ -852,18 +852,24 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
 
     def set_field(self, doctype: str, name: str, field: str, value: str) -> None:
         self._write()
+        if doctype in PROTECTED_NO_WRITE:
+            raise RoundResetRefused("protected_no_write")
         doc = self._f.get_doc(doctype, name)
         setattr(doc, field, value)
         doc.save(ignore_permissions=True)
 
     def close_assignments(self, doctype: str, name: str) -> None:
         self._write()
+        if doctype in PROTECTED_NO_WRITE:
+            raise RoundResetRefused("protected_no_write")
         from frappe.desk.form.assign_to import close_all_assignments
 
         close_all_assignments(doctype, name, ignore_permissions=True)
 
     def delete(self, doctype: str, name: str, *, permanently: bool) -> None:
         self._write()
+        if doctype in PROTECTED_NO_WRITE:
+            raise RoundResetRefused("protected_no_write")
         try:
             # Normal delete: Frappe checks links and refuses a linked row (never force).
             self._f.delete_doc(
