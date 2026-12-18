@@ -50,10 +50,31 @@ class StaffLoopTestCase(BoundaryTestCase):
 		super().setUp()
 		self.tickets = TicketResidue(self.residue)
 		self.addCleanup(self.tickets.cleanup)  # LIFO: runs after the team and settings restores
+		self.addCleanup(self.delete_ticket_events)  # LIFO: runs before the ticket cleanup
 		self.ai = self.residue.user("ai", [AI_RECEPTIONIST])
 		self.session = self.residue.ai_session(self.ai)
 
 	# --- helpers --------------------------------------------------------------------------------
+
+	def delete_ticket_events(self) -> None:
+		"""Native ``ticket.resolved`` deliveries are not swept by ``TicketResidue``; remove them
+		(and their audit rows) for this test's tickets, then commit. Same shape as AUTO-02."""
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		tickets = tuple(str(name) for name in self.tickets.tickets) or ("",)
+		events = tuple(
+			frappe.get_all(
+				DELIVERY,
+				filters={"entity_type": TICKET, "entity_id": ["in", tickets]},
+				pluck="name",
+			)
+		) or ("",)
+		frappe.db.sql(
+			"DELETE FROM `tabAI Action Log` WHERE target_doctype = %s AND target_name IN %s",
+			(DELIVERY, events),
+		)
+		frappe.db.sql("DELETE FROM `tabAI Event Delivery` WHERE name IN %s", (events,))
+		frappe.db.commit()
 
 	def ai_ticket(self, category: str, issue: str) -> dict:
 		"""The receptionist's ``create_ticket`` call through the real tool (committed, audited)."""
@@ -109,6 +130,8 @@ class StaffLoopTestCase(BoundaryTestCase):
 			("sensitive", "I have a question about my records.", "High"),
 			("faq", "Opening hours? My father has chest pain.", "Urgent"),
 		)
+		response_by: dict[str, object] = {}
+		resolution_by: dict[str, object] = {}
 		for category, issue, priority in cases:
 			with self.subTest(priority=priority):
 				name = self.ai_ticket(category, issue)["ticket_id"]
@@ -119,6 +142,17 @@ class StaffLoopTestCase(BoundaryTestCase):
 				self.assertEqual(row.sla, sla)
 				self.assertIsNotNone(row.response_by)
 				self.assertIsNotNone(row.resolution_by)
+				response_by[priority] = row.response_by
+				resolution_by[priority] = row.resolution_by
+
+		# Helpdesk default SLA targets (helpdesk/setup/install.py): response Urgent 30m, High 1h,
+		# Medium 8h, Low 24h; resolution Urgent 2h, High 4h, Medium 24h, Low 72h. Every priority has
+		# its own target, so the ordering is strict (no equal pair to relax to <=).
+		self.assertEqual(set(response_by), set(ROUTING_PRIORITIES))
+		self.assertEqual(set(resolution_by), set(ROUTING_PRIORITIES))
+		for label, dates in (("response_by", response_by), ("resolution_by", resolution_by)):
+			for earlier, later in zip(ROUTING_PRIORITIES, ROUTING_PRIORITIES[1:]):
+				self.assertLess(dates[earlier], dates[later], f"{label}: {earlier} must precede {later}")
 
 	def test_front_desk_agent_lists_claims_replies_and_resolves(self) -> None:
 		agent = self.tickets.agent("desk")
