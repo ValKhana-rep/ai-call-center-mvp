@@ -595,6 +595,28 @@ class LifecycleHttpTests(FrappeTestCase):
 		self.assertEqual(response.message["code"], "unauthenticated", response.message)
 		self.assertEqual(self._lifecycle_rows(), [])
 
+	def test_keep_alive_replay_over_http_writes_nothing(self) -> None:
+		"""The worker's 4-minute keep-alive replays an event with the same seq: committed no-op, no row."""
+		first = self._post(self.runtime, self.session, self._body(seq=1), "lc-replay-1")
+		self.assertEqual(first.status, 200, first.body)
+		again = self._post(self.runtime, self.session, self._body(seq=1), "lc-replay-2")
+		self.assertEqual(again.status, 200, again.body)
+		self.assertEqual(again.message["data"]["recorded"], False, again.message)
+		self.assertEqual([r["reason"] for r in self._lifecycle_rows()], ["call.connected"])
+
+	def test_session_expiry_refusal_is_terminal_and_writes_no_row(self) -> None:
+		"""A write refused because the session expired is refused with 401 session_expired and nothing is written."""
+		frappe.db.rollback()
+		frappe.db.sql(
+			"UPDATE `tabAI Session` SET `expires_at` = %s WHERE name = %s",
+			(sessions.utcnow() - datetime.timedelta(minutes=1), self.session_name),
+		)
+		frappe.db.commit()
+		response = self._post(self.runtime, self.session, self._body(seq=3), "lc-expired")
+		self.assertEqual(response.status, 401, response.body)
+		self.assertEqual(response.message["code"], "session_expired", response.message)
+		self.assertEqual(self._lifecycle_rows(), [])
+
 
 def _total(rows: list[dict], key: str) -> dict:
 	matches = [r for r in rows if r["period"] == "Total" and r["metric_key"] == key]
