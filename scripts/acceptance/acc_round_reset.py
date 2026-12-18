@@ -71,7 +71,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 SNAPSHOT_SCHEMA = "acc-round-reset-snapshot/1"
 PLAN_SCHEMA = "acc-round-reset-plan/1"
@@ -503,7 +503,7 @@ def take_snapshot(backend: Backend, *, label: str, run: str, taken_at: str) -> d
             {"name": name, "state": state, "tags": sorted(tags.get(name, set()))}
             for name, state, _creation in backend.rows(dt, field)
         ]
-        items.sort(key=lambda row: row["name"])
+        items.sort(key=lambda row: str(row["name"]))
         rows[dt] = items
         counts[dt] = len(items)
     return {
@@ -611,7 +611,7 @@ def build_plan(
     skipped: list[dict[str, str]] = []
     for dt, name in sorted(set(round_links)):
         if dt not in doctypes:
-            reason = "retained" if dt in RETAINED else "not_a_reset_doctype"
+            reason: str | None = "retained" if dt in RETAINED else "not_a_reset_doctype"
             skipped.append({"doctype": dt, "name": name, "reason": reason})
             continue
         row = state.get((dt, name))
@@ -978,7 +978,7 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
     """Reads and writes through Frappe as Administrator. Writes refuse in read-only mode."""
 
     def __init__(self, site: str, *, read_only: bool) -> None:
-        import frappe
+        import frappe  # type: ignore[import-not-found]
 
         frappe.init(site=site)
         frappe.connect()
@@ -1163,7 +1163,7 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
         self._write()
         if doctype in PROTECTED_NO_WRITE:
             raise RoundResetRefused("protected_no_write")
-        from frappe.desk.doctype.tag.tag import add_tag
+        from frappe.desk.doctype.tag.tag import add_tag  # type: ignore[import-not-found]
 
         add_tag(tag, doctype, name)
 
@@ -1179,7 +1179,9 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
         self._write()
         if doctype in PROTECTED_NO_WRITE:
             raise RoundResetRefused("protected_no_write")
-        from frappe.desk.form.assign_to import close_all_assignments
+        from frappe.desk.form.assign_to import (  # type: ignore[import-not-found]
+            close_all_assignments,
+        )
 
         close_all_assignments(doctype, name, ignore_permissions=True)
 
@@ -1230,7 +1232,7 @@ def load_snapshot(path: str) -> dict[str, Any]:
         raise RoundResetRefused("snapshot_unreadable") from None
     if snapshot_problem(data) is not None:
         raise RoundResetRefused("snapshot_unusable")
-    return data
+    return cast(dict[str, Any], data)
 
 
 def _settings(site: str) -> Any:  # pragma: no cover - reads the host environment
@@ -1261,7 +1263,7 @@ def _read_marker(path: str | None, site: str, now: datetime) -> dict[str, Any] |
     problem = check_marker(marker, site, now)
     if problem is not None:
         raise RoundResetRefused(problem)
-    return marker
+    return cast(dict[str, Any], marker)
 
 
 def _inner_call(  # pragma: no cover - needs docker and the Hub
