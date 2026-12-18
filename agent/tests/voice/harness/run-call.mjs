@@ -40,6 +40,7 @@ import { startStaticServer } from "./lib/server.mjs";
 import { INIT_SCRIPTS } from "./lib/inject.mjs";
 import { describeWav, peakOf16 } from "./lib/wavs.mjs";
 import { loadScenario, assertLiveWavs } from "./lib/scenario.mjs";
+import { createContextWatcher, createContextLineFeed, contextExpectationMet } from "./lib/context.mjs";
 import { MIN_GAP_MS, gapRemainingMs, fetchClockSample, buildOrderingCapture, startSampleProblem, MARKER_EVENT_KINDS, waitNextMs } from "./lib/timing.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -220,7 +221,11 @@ async function main(args) {
   };
   const callLogWatcher = args.offline ? null : createCallLogWatcher();
   const stopLineWatcher = args.offline ? null : createStopWatcher(onStop);
-  const lineWatcher = args.offline ? null : createMultiWatcher(stopLineWatcher, callLogWatcher);
+  // S1-5: the seeded-context records (parsed fields only, in memory); null offline. createMultiWatcher forwards feed/flush only.
+  const contextWatcher = args.offline ? null : createContextWatcher();
+  const lineWatcher = args.offline
+    ? null
+    : createMultiWatcher(stopLineWatcher, callLogWatcher, createContextLineFeed(contextWatcher));
   // Container mode: docker output is parsed in memory and never copied into the bundle (finding 5). File mode: the
   // operator's ACC_WORKER_LOG is tailed in place and never copied.
   let stopWatch = null;
@@ -231,6 +236,7 @@ async function main(args) {
       // unterminated tail is its own final record). A stop record acts at once; a commit record counts only after its poll exits 0.
       watcher: stopLineWatcher,
       commitWatcher: callLogWatcher,
+      contextWatcher, // S1-5: parsed seeded-context records only (lib/context.mjs); null offline
       startIso: new Date().toISOString(),
       pollTimeoutMs: 10000, // every docker poll is bounded from spawn; a timeout fails coverage at once
       onError: () => { containerReadFailed = true; endCallMonitorLost(); },
@@ -404,6 +410,17 @@ async function main(args) {
           const key = step.selector === "#confirm" || step.selector === "#decline" ? "confirmation" : "verification";
           await waitFor(() => snap[key] === want, step.timeout_s ?? 30, step.label);
           log.event("expect", { label: step.label, ok: true });
+          break;
+        }
+        case "expect_context_used": {
+          // Content-free: only the parsed seeded fields are checked (lib/context.mjs). Whether the AI re-asks a fact is an audio
+          // review item, not a harness judgement.
+          await waitFor(async () => {
+            if (containerReader && typeof containerReader.check === "function") await containerReader.check();
+            return contextExpectationMet(step, contextWatcher.seen());
+          }, step.timeout_s ?? 30, step.label);
+          log.event("expect", { label: step.label, ok: true, result: "seeded" });
+          entry.review = "audio: the AI does not re-ask a fact already given (AH-06/AH-07)";
           break;
         }
         case "expect_rpc": {
