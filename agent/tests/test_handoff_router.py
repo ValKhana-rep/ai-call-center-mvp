@@ -18,7 +18,7 @@ from typing import Any
 from unittest import mock
 
 import pytest
-from livekit.agents import JobExecutorType, room_io
+from livekit.agents import JobExecutorType, cli, room_io
 
 from receptionist import agent as agent_module
 from receptionist import handoff_endpoint
@@ -582,7 +582,7 @@ def test_an_enabled_endpoint_with_invalid_config_stops_the_worker_before_it_regi
     `main()` before LiveKit registration (`cli.run_app` never runs), the message names the
     variable only, and no port is held and no listener exists."""
     registered: list[str] = []
-    monkeypatch.setattr(agent_module.cli, "run_app", lambda *a, **k: registered.append("run_app"))
+    monkeypatch.setattr(cli, "run_app", lambda *a, **k: registered.append("run_app"))
     monkeypatch.setattr(agent_module, "install_log_redaction", lambda: None)
     monkeypatch.setattr(agent_module, "load_dotenv", lambda *a, **k: None)
     monkeypatch.setattr(agent_module.server, "update_options", lambda **kw: None)
