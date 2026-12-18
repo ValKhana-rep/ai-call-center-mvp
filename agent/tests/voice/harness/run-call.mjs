@@ -25,7 +25,7 @@ import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
 import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
 import { createCallClock } from "./lib/callclock.mjs";
 import { createContainerLogReader } from "./lib/container-log.mjs";
-import { debugRefusal } from "./lib/guard.mjs";
+import { debugRefusal, liveTokenRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint, dispatchGuarded } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
 import { resolveBaselineCounts, snapshotFileProblem, snapshotFreshProblem } from "./lib/baseline.mjs";
@@ -121,6 +121,10 @@ async function main(args) {
     throw new Error("live mode needs ACC_VOICE_RUN_ID (1-140 characters: letters, digits, dot, underscore, hyphen)");
   }
 
+  // S1-3: after every input check above and before any folder, clock sample, reservation or token. A live
+  // call token comes only from the worker call-token endpoint (guest_token.py); the lk-CLI mint is offline.
+  const tokenRefusal = liveTokenRefusal(args);
+  if (tokenRefusal) throw new Error(tokenRefusal);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const mode = args.offline ? "offline" : "live";
   const runRoot = runRootInput;

@@ -1,0 +1,522 @@
+"""S1-3: the guest call-token endpoint (call-token-api.md sections 1 to 4, tokens.md section 4).
+
+Hermetic: mocked aiohttp requests (no socket), a SQLite ledger in ``tmp_path``, an injected clock,
+and every token decoded with ``livekit.api.TokenVerifier``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import jwt
+import pytest
+from livekit import api
+from livekit.protocol.agent_dispatch import JRP_NEVER
+
+from receptionist.guest_contract import (
+    AGENT_NAME,
+    CHAT_FOOTER,
+    CHAT_HEADER,
+    CONTRACT_NAME,
+    GUEST_BODY_MAX,
+    ROLE_ATTR,
+    ROOM_PREFIX,
+)
+from receptionist.guest_ledger import RESERVED
+from receptionist.guest_token import (
+    RateLimiter,
+    RealIpResolver,
+    Untrusted,
+    guest_job_from_metadata,
+)
+from receptionist.handoff import LiveKitTokenMinter
+from receptionist.ids import is_ulid
+from receptionist.secrets import Secret
+from tests.guest_support import (
+    CAMPAIGN,
+    HISTORY_TEXT,
+    LIVEKIT_KEY,
+    LIVEKIT_SECRET,
+    LIVEKIT_URL,
+    ORIGIN,
+    OTHER_ORIGIN,
+    OUTSIDE_PEER,
+    TRUSTED_PEER,
+    Clock,
+    admit,
+    body_of,
+    endpoint_for,
+    ledger_at,
+    make_settings,
+    post,
+    real_minter,
+    reservation_rows,
+)
+
+STAFF_ROOM = "room-synthetic-0001"
+CONTRACT_KEYS = {
+    "server_url",
+    "participant_token",
+    "room_name",
+    "participant_identity",
+    "call_key",
+    "expires_in_s",
+    "max_call_s",
+    "contract",
+}
+
+
+def verifier() -> api.TokenVerifier:
+    return api.TokenVerifier(LIVEKIT_KEY, LIVEKIT_SECRET)
+
+
+def error_of(response: Any) -> dict[str, str]:
+    """The contract error body: ``{"error": code}`` and nothing else."""
+    body = json.loads(response.body)
+    assert set(body) == {"error"}
+    return dict(body)
+
+
+async def mint_one(
+    tmp_path: Path, clock: Clock, name: str = "one.txt"
+) -> tuple[Any, dict[str, Any]]:
+    ledger = ledger_at(tmp_path, clock)
+    secret = admit(ledger, tmp_path, name=name)
+    endpoint = endpoint_for(ledger, clock)
+    response = await endpoint.handle(post(body_of(secret)))
+    assert response.status == 201, response.body
+    return response, json.loads(response.body)
+
+
+_CAP_SETTERS = {
+    "max_calls": "UPDATE campaign SET max_calls = ? WHERE name = ?",
+}
+
+
+def cap(ledger: Any, column: str, value: int) -> None:
+    conn = sqlite3.connect(ledger._path)
+    try:
+        conn.execute(_CAP_SETTERS[column], (value, CAMPAIGN))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# --- the response: the contract's 201 body -----------------------------------------------------
+
+
+async def test_the_201_body_is_the_contract_and_nothing_else(tmp_path: Path) -> None:
+    clock = Clock()
+    response, payload = await mint_one(tmp_path, clock)
+    assert response.headers["Cache-Control"] == "no-store"
+    assert set(payload) == CONTRACT_KEYS
+    assert payload["server_url"] == LIVEKIT_URL
+    assert payload["room_name"] == payload["call_key"]
+    assert payload["room_name"].startswith(ROOM_PREFIX) and is_ulid(
+        payload["room_name"][len(ROOM_PREFIX) :]
+    )
+    assert payload["participant_identity"].startswith("guest-")
+    assert is_ulid(payload["participant_identity"][len("guest-") :])
+    assert payload["expires_in_s"] == 120
+    assert payload["max_call_s"] == 360  # AH-01 is a 6-minute cap
+    assert payload["contract"] == CONTRACT_NAME
+
+
+# --- the token: claims shape and the staff token -----------------------------------------------
+
+
+async def test_token_claims_shape(tmp_path: Path) -> None:
+    clock = Clock()
+    _, payload = await mint_one(tmp_path, clock)
+    claims = verifier().verify(payload["participant_token"])
+    video = claims.video
+    assert video is not None
+    assert video.room_join is True and video.room == payload["room_name"]
+    assert video.can_publish is True and video.can_publish_sources == ["microphone"]
+    assert video.can_subscribe is True and video.can_publish_data is True
+    assert video.can_update_own_metadata is False
+    assert not video.hidden
+    assert not (video.room_admin or video.room_create or video.room_list or video.room_record)
+    assert claims.identity == payload["participant_identity"]
+    assert claims.name == "Guest"
+    assert claims.attributes == ROLE_ATTR
+    raw = jwt.decode(payload["participant_token"], options={"verify_signature": False})
+    assert raw["exp"] - raw["nbf"] <= 120
+
+    room_config = claims.room_config
+    assert room_config is not None
+    assert room_config.name == payload["room_name"]
+    assert room_config.max_participants == 3
+    assert room_config.empty_timeout == 30
+    assert room_config.departure_timeout == 660  # finalize_window_ms + 60 s (tokens.md section 4)
+    assert len(room_config.agents) == 1
+    dispatch = room_config.agents[0]
+    assert dispatch.agent_name == AGENT_NAME
+    assert dispatch.restart_policy == JRP_NEVER
+    reservation = json.loads(dispatch.metadata)
+    assert reservation == {
+        "v": 1,
+        "reservation": "res-" + payload["room_name"][len(ROOM_PREFIX) :],
+        "ctx": None,
+    }
+    assert guest_job_from_metadata(dispatch.metadata) is not None
+
+
+async def test_each_call_gets_its_own_room_and_identity(tmp_path: Path) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    endpoint = endpoint_for(ledger, clock, settings=make_settings(max_concurrent=2))
+    first = (await endpoint.handle(post(body_of(admit(ledger, tmp_path, name="a.txt"))))).body
+    second = (
+        await endpoint.handle(post(body_of(admit(ledger, tmp_path, run="r2", name="b.txt"))))
+    ).body
+    first_body, second_body = json.loads(first), json.loads(second)
+    assert first_body["room_name"] != second_body["room_name"]
+    assert first_body["participant_identity"] != second_body["participant_identity"]
+
+
+def test_staff_token_cannot_publish_before_the_grant(tmp_path: Path) -> None:
+    minter = LiveKitTokenMinter(Secret(LIVEKIT_KEY), Secret(LIVEKIT_SECRET))
+    token = minter.mint(
+        identity="staff-synthetic",
+        name="Sam Synthetic",
+        room=STAFF_ROOM,
+        ttl=timedelta(seconds=300),
+    )
+    claims = verifier().verify(token.reveal())
+    assert claims.video is not None
+    assert claims.video.can_publish is False and claims.video.can_publish_sources == []
+    assert claims.video.can_publish_data is False  # the caller channel RPCs stay closed to staff
+    assert claims.video.can_update_own_metadata is False
+    assert claims.room_config is None and not claims.attributes
+
+
+async def test_reservation_is_committed_before_the_token_is_minted(tmp_path: Path) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    secret = admit(ledger, tmp_path, name="order.txt")
+    seen: dict[str, Any] = {}
+    real = real_minter()
+
+    class CheckingMinter:
+        def mint_guest(self, **kwargs: Any) -> Secret:
+            rows = reservation_rows(ledger)  # a second connection: only committed rows are visible
+            seen["states"] = [row["state"] for row in rows]
+            seen["reservation"] = kwargs["reservation_ref"]
+            return real.mint_guest(**kwargs)
+
+    endpoint = endpoint_for(ledger, clock, minter=CheckingMinter())
+    response = await endpoint.handle(post(body_of(secret)))
+    assert response.status == 201
+    assert seen["states"] == [RESERVED]
+    assert seen["reservation"] == "res-" + reservation_rows(ledger)[0]["id"]
+
+
+async def test_a_failed_mint_releases_the_reservation_and_is_unavailable(tmp_path: Path) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    secret = admit(ledger, tmp_path, name="fail.txt")
+
+    class BrokenMinter:
+        def mint_guest(self, **_: Any) -> Secret:
+            raise RuntimeError("synthetic mint failure")
+
+    endpoint = endpoint_for(ledger, clock, minter=BrokenMinter())
+    response = await endpoint.handle(post(body_of(secret)))
+    assert response.status == 503 and error_of(response) == {"error": "unavailable"}
+    assert [row["state"] for row in reservation_rows(ledger)] == ["RELEASED"]
+
+
+# --- admission in the endpoint ------------------------------------------------------------------
+
+
+async def test_a_second_use_of_one_admission_is_admission_used(tmp_path: Path) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    secret = admit(ledger, tmp_path, name="twice.txt")
+    endpoint = endpoint_for(ledger, clock)
+    assert (await endpoint.handle(post(body_of(secret)))).status == 201
+    second = await endpoint.handle(post(body_of(secret)))
+    assert second.status == 403 and error_of(second) == {"error": "admission_used"}
+    assert len(reservation_rows(ledger)) == 1
+
+
+async def test_an_expired_admission_is_admission_invalid(tmp_path: Path) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    secret = admit(ledger, tmp_path, name="stale.txt")
+    clock.advance(3601)
+    endpoint = endpoint_for(ledger, clock)
+    response = await endpoint.handle(post(body_of(secret)))
+    assert response.status == 403 and error_of(response) == {"error": "admission_invalid"}
+
+
+async def test_the_concurrency_cap_is_capacity_and_the_budget_is_budget_exhausted(
+    tmp_path: Path,
+) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    endpoint = endpoint_for(ledger, clock)
+    assert (await endpoint.handle(post(body_of(admit(ledger, tmp_path, name="c1.txt"))))).status
+    busy = await endpoint.handle(post(body_of(admit(ledger, tmp_path, run="b", name="c2.txt"))))
+    assert busy.status == 503 and error_of(busy) == {"error": "capacity"}
+
+    # A roomier endpoint isolates the budget refusal from the concurrency cap (checked first).
+    cap(ledger, "max_calls", 1)
+    roomy = endpoint_for(ledger, clock, settings=make_settings(max_concurrent=5))
+    spent = await roomy.handle(post(body_of(admit(ledger, tmp_path, run="d", name="c3.txt"))))
+    assert spent.status == 503 and error_of(spent) == {"error": "budget_exhausted"}
+
+
+# --- the wire contract: request shape (sections 1 and 2) ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "request_kwargs", "status", "code"),
+    [
+        ("origin", {"headers": {"Origin": OTHER_ORIGIN}}, 403, "origin_refused"),
+        ("no_origin", {"headers": {"Origin": ""}}, 403, "origin_refused"),
+        (
+            "content_type",
+            {"headers": {"Content-Type": "text/plain"}},
+            415,
+            "unsupported_media_type",
+        ),
+        (
+            "charset",
+            {"headers": {"Content-Type": "application/json; charset=latin-1"}},
+            415,
+            "unsupported_media_type",
+        ),
+        ("query", {"path": "/azure-haven/api/call-token?x=1"}, 400, "query_not_allowed"),
+        ("method_get", {"method": "GET"}, 405, "method_not_allowed"),
+        (
+            "oversize",
+            {"body": b"{" + b" " * GUEST_BODY_MAX + b"}"},
+            413,
+            "body_too_large",
+        ),
+        ("bad_json", {"body": b"{not json"}, 400, "invalid_request"),
+        (
+            "unknown_field",
+            {"body": json.dumps({"v": 1, "admission": "MARKER-admission-0001", "x": 1}).encode()},
+            400,
+            "unknown_field",
+        ),
+        (
+            "room_field",
+            {
+                "body": json.dumps(
+                    {"v": 1, "admission": "MARKER-admission-0001", "room_name": "x"}
+                ).encode()
+            },
+            400,
+            "unknown_field",
+        ),
+        (
+            "bad_role",
+            {
+                "body": json.dumps(
+                    {
+                        "v": 1,
+                        "admission": "MARKER-admission-0001",
+                        "chat": {
+                            "v": 1,
+                            "turns": [{"role": "system", "text": "a"}],
+                            "dropped_turns": 0,
+                        },
+                    }
+                ).encode()
+            },
+            400,
+            "invalid_request",
+        ),
+        (
+            "too_many_dropped",
+            {
+                "body": json.dumps(
+                    {
+                        "v": 1,
+                        "admission": "MARKER-admission-0001",
+                        "chat": {"v": 1, "turns": [], "dropped_turns": 100_001},
+                    }
+                ).encode()
+            },
+            400,
+            "invalid_request",
+        ),
+        ("no_admission", {"body": json.dumps({"v": 1}).encode()}, 403, "admission_required"),
+        (
+            "wrong_version",
+            {"body": json.dumps({"v": 2, "admission": "MARKER-admission-0001"}).encode()},
+            400,
+            "invalid_request",
+        ),
+        (
+            "bad_page",
+            {
+                "body": json.dumps(
+                    {"v": 1, "admission": "MARKER-admission-0001", "page": "/x?y=1"}
+                ).encode()
+            },
+            400,
+            "invalid_request",
+        ),
+    ],
+)
+async def test_every_refusal_is_its_contract_status_and_code(
+    tmp_path: Path, label: str, request_kwargs: dict[str, Any], status: int, code: str
+) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    endpoint = endpoint_for(ledger, clock)
+    kwargs = dict(request_kwargs)
+    if "body" not in kwargs:
+        kwargs["body"] = body_of("MARKER-admission-0001", [{"role": "guest", "text": HISTORY_TEXT}])
+    response = await endpoint.handle(post(**kwargs))
+    assert response.status == status, label
+    assert error_of(response) == {"error": code}, label
+    assert response.headers["Cache-Control"] == "no-store", label
+    assert HISTORY_TEXT not in response.body.decode()
+    assert reservation_rows(ledger) == [], label
+
+
+async def test_the_endpoint_is_off_unless_enabled(tmp_path: Path) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    endpoint = endpoint_for(ledger, clock, enabled=False)
+    response = await endpoint.handle(post(body_of("MARKER-admission-0001")))
+    assert response.status == 404
+    assert reservation_rows(ledger) == []
+
+
+async def test_a_success_returns_the_contract_and_holds_the_chat_under_a_reference(
+    tmp_path: Path,
+) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    secret = admit(ledger, tmp_path, name="ok.txt")
+    endpoint = endpoint_for(ledger, clock)
+    response = await endpoint.handle(
+        post(body_of(secret, [{"role": "guest", "text": HISTORY_TEXT}]))
+    )
+    assert response.status == 201
+    assert response.headers["Cache-Control"] == "no-store"
+    assert set(json.loads(response.body)) == CONTRACT_KEYS
+    assert HISTORY_TEXT not in response.body.decode()
+    # The chat block is bound to the token's ctx reference, the reservation and the room.
+    payload = json.loads(response.body)
+    dispatch = verifier().verify(payload["participant_token"]).room_config.agents[0]
+    job = guest_job_from_metadata(dispatch.metadata)
+    assert job is not None and job.context_ref is not None
+    assert endpoint.store.bound(job.context_ref, job.reservation_id, payload["room_name"])
+    assert endpoint.store.bound(job.context_ref, job.reservation_id, "room-other") is False
+    block = endpoint.store.take(job.context_ref, job.reservation_id, payload["room_name"])
+    assert block is not None and HISTORY_TEXT in block
+    assert block.startswith(CHAT_HEADER) and block.endswith(CHAT_FOOTER)
+    assert endpoint.store.take(job.context_ref, job.reservation_id, payload["room_name"]) is None
+
+
+async def test_a_request_without_chat_carries_no_context_reference(tmp_path: Path) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    secret = admit(ledger, tmp_path, name="nochat.txt")
+    endpoint = endpoint_for(ledger, clock)
+    response = await endpoint.handle(post(body_of(secret)))
+    assert response.status == 201
+    payload = json.loads(response.body)
+    dispatch = verifier().verify(payload["participant_token"]).room_config.agents[0]
+    job = guest_job_from_metadata(dispatch.metadata)
+    assert job is not None and job.context_ref is None
+
+
+async def test_preflight_answers_only_the_configured_origin(tmp_path: Path) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    endpoint = endpoint_for(ledger, clock)
+    good = await endpoint.handle(post(None, method="OPTIONS"))
+    assert good.status == 204 and good.headers["Access-Control-Allow-Origin"] == ORIGIN
+    assert "Access-Control-Allow-Credentials" not in good.headers
+    bad = await endpoint.handle(post(None, method="OPTIONS", headers={"Origin": OTHER_ORIGIN}))
+    assert bad.status == 403 and error_of(bad) == {"error": "origin_refused"}
+    assert "Access-Control-Allow-Origin" not in bad.headers
+
+
+async def test_every_configured_origin_is_allowed_and_no_other(tmp_path: Path) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    settings = make_settings(origins=(ORIGIN, OTHER_ORIGIN))
+    endpoint = endpoint_for(ledger, clock, settings=settings)
+    secret = admit(ledger, tmp_path, name="two.txt")
+    response = await endpoint.handle(post(body_of(secret), headers={"Origin": OTHER_ORIGIN}))
+    assert response.status == 201
+    assert response.headers["Access-Control-Allow-Origin"] == OTHER_ORIGIN
+
+
+# --- real client address and rate limits -------------------------------------------------------
+
+
+def test_a_peer_outside_the_trusted_list_is_refused_and_a_forged_header_is_ignored() -> None:
+    resolver = RealIpResolver(("127.0.0.1/32",), "X-Real-IP")
+    with pytest.raises(Untrusted):
+        resolver.resolve(OUTSIDE_PEER, ["198.51.100.1"])
+    assert resolver.resolve(TRUSTED_PEER, []) == "unattributed"  # no header: global bucket only
+
+
+def test_the_rightmost_header_value_is_the_client_for_a_trusted_peer() -> None:
+    resolver = RealIpResolver(("127.0.0.1/32",), "X-Real-IP")
+    assert resolver.resolve(TRUSTED_PEER, ["198.51.100.7, 198.51.100.8"]) == "198.51.100.8"
+    with pytest.raises(Untrusted):
+        resolver.resolve(TRUSTED_PEER, ["not-an-address"])
+
+
+def test_each_client_has_its_own_bucket_and_the_global_limit_holds() -> None:
+    clock = Clock()
+    limiter = RateLimiter(clock=clock)
+    assert [limiter.allow("198.51.100.1") for _ in range(3)] == [True, True, True]
+    assert limiter.allow("198.51.100.1") is False  # 3 a minute per client
+    assert limiter.allow("198.51.100.2") is True  # its own bucket
+    clock.advance(61)
+    assert limiter.allow("198.51.100.1") is True  # the minute window has slid
+    for index in range(4, 9):  # the global minute allowance is 6 in all: one used, five more
+        assert limiter.allow(f"198.51.100.{index}") is True
+    assert limiter.allow("198.51.100.99") is False
+
+
+async def test_a_client_over_its_limit_is_rate_limited_without_reserving(tmp_path: Path) -> None:
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    endpoint = endpoint_for(ledger, clock)
+    for _ in range(3):
+        refused = await endpoint.handle(post(body_of("MARKER-bogus-admission-0001")))
+        assert refused.status == 403 and error_of(refused) == {"error": "admission_invalid"}
+    limited = await endpoint.handle(post(body_of(admit(ledger, tmp_path, name="rl.txt"))))
+    assert limited.status == 429 and error_of(limited) == {"error": "rate_limited"}
+    assert limited.headers["Retry-After"] == "60"
+    assert reservation_rows(ledger) == []  # the admission was never consumed
+
+
+# --- no secret, token, admission or history text in the logs ------------------------------------
+
+
+async def test_no_secret_or_history_reaches_the_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    clock = Clock()
+    ledger = ledger_at(tmp_path, clock)
+    secret = admit(ledger, tmp_path, name="log.txt")
+    endpoint = endpoint_for(ledger, clock)
+    ok = await endpoint.handle(post(body_of(secret, [{"role": "guest", "text": HISTORY_TEXT}])))
+    refused = await endpoint.handle(post(body_of("MARKER-wrong-admission-0001")))
+    token = json.loads(ok.body)["participant_token"]
+    captured = caplog.text
+    assert secret not in captured and token not in captured
+    assert LIVEKIT_SECRET not in captured and HISTORY_TEXT not in captured
+    assert "MARKER-wrong-admission-0001" not in captured
+    assert refused.status == 403
