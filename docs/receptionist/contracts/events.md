@@ -1,0 +1,89 @@
+# Call lifecycle events (contract `acc-receptionist/1`)
+
+Sources: PACKET W10, SYNTHESIS §5 Q17 (internal only, no `AI Event Delivery` row or enqueue), R2-SYNTHESIS §1 item 12 (T0-2 decides the store), RESEARCH-native-reuse §3 conflict 12.
+
+## 1. Decision (R2 item 12): store lifecycle events as `AI Action Log` rows
+
+**Decision.** Lifecycle events are written as `AI Action Log` rows with `action = "call.lifecycle"`, through `boundary.log_action`, by one new trusted-runtime method `calls.record_call_event` (§3). `events.py` is **not** changed: it stays the outbound-delivery module, and no lifecycle event passes through it.
+
+**Why not an internal branch in `events.py`.** `events.py` has exactly one store, `AI Event Delivery`, and every row it writes is a candidate for outward delivery to n8n (`record_event`, `events.py:140-192`; `on_operation_update` mirrors every committed `AI Operation Event`). An "internal" branch would either write `AI Event Delivery` rows with a non-deliverable status, which breaks the proof obligation "zero `AI Event Delivery` rows" and leaves call telemetry one status change away from n8n, or it needs a new protected DocType with its own permissions, Insights block, MIS access and retention job (about 1-1.5 days and new surface to prove).
+
+**Why `AI Action Log`.** It already is a protected, append-only store (`ProtectedDocument`, in `boundary.PROTECTED_DOCTYPES`, writes refused outside the app's audit path, no delete or rename), it is excluded from Insights (`insights_security.py`), MIS-02 already reads it under the reader's own permissions (`mis.py:398, 549, 579`) with the `AI Operations Manager` and `System Manager` read permissions that MIS needs, and `log_action` never touches delivery. It stays within the letter of Q17.
+
+**Costs accepted.**
+- Audit rows and call telemetry share one table. They are separated by `action = "call.lifecycle"`; MIS-02's `ai_actions_audited` metric must exclude that action (S1-10), or it would count telemetry as audit.
+- Retention is permanent, the same as the audit log, because `AI Action Log` cannot be deleted. This is acceptable only because the rows carry no personal data (§4). Pruning them later would need a separate owner decision to allow deletion from a protected audit DocType.
+- Volume: at most about 40 rows per call.
+
+**Superseded.** PACKET W8's "every transition is written to `AI Operation Event`" is withdrawn: an `AI Operation Event` on a committed operation is mirrored into `AI Event Delivery` (`events.on_operation_update`). The worker's own transition log (every row ID of [call-state.md](call-state.md)) stays in the worker's structured log and the harness `events.jsonl`, never in Frappe.
+
+## 2. Event names
+
+**Recorded in Frappe** (MIS rollups and acceptance U7):
+
+| Event | When (table rows) | `data` fields |
+|---|---|---|
+| `call.requested` | first model session's `start_session` (the reservation's mint time is `at`) | `admission_kind` (`protocol`, `rerun`, `canary`, `none`), `max_call_s` |
+| `call.connected` | T01 | - |
+| `escalation.requested` | T10, T11 | `n` (1 or 2), `live_recipients` |
+| `staff.invited` | T10 (attempt 1), T30 (attempt 2) | `attempt` |
+| `staff.joined` | T41 | `wait_ms` (from `escalation.requested`), `attempt` |
+| `hold.started` | T20, T21, T22 (kind `initial`), T50 (kind `staff`) | `kind` |
+| `hold.ended` | T41 (`initial`, how `joined`), T70 (`resume`), T71 (`return_to_ai`), T72 (`hang_up`), T74 (`limit`), T75 and T78 (`staff_left`) | `kind`, `how`, `duration_ms` |
+| `ai.recovered` | T11 (reason `no_recipients`), T62 | `reason` (`no_recipients`, `unanswered`, `staff_left`, `hold_limit`, `staff_return`), `gap_ms` (AI silent time) |
+| `returned_to_ai` | T52, T71 | - |
+| `escalation.unanswered` | T11 (`no_recipients`), T31 and T47 (`unanswered`) | `reason`, `waited_ms` |
+| `call.ended` | every row into `ended` | `reason`, `by`, `duration_ms` (connect to end, staff segment included), `ai_ms`, `staff_ms`, `hold_ms`, `escalations`, `recovered` (count) |
+| `staff.left` | T54, T57, T75, T78 | `how` (`left`, `lost`) |
+| `escalation.capped` | T12 | - |
+| `hold.warned` | T73 | - |
+| `recovery.failed` | T65, T67 | `attempts` |
+
+**Worker log only** (structured, same no-PII rule; harness `events.jsonl`): `admission.started`, `admission.released`, `admission.refused`, `admission.token_issued`, `admission.rejoin_token_issued`, `floor.granted`, `floor.revoked_verified`, `staff.reconnecting`, `staff.reconnected`, `guest.reconnecting`, `guest.reconnected`, `renotify.skipped`, `recovery.retry`, `recovery.refused_unverified`, `capability.refused`, `dispatch.duplicate_rejected`, `dispatch.binding_mismatch`, `context.binding_mismatch`, `late_event.ignored`, `event.ignored`.
+
+## 3. Write path
+
+`calls.record_call_event` ([desk-methods.md](desk-methods.md) §4): role `AI Trusted Runtime`, `runtime_only`, bound session, unkeyed.
+
+| Field | Rule |
+|---|---|
+| `event` | one of the 15 Frappe-recorded names |
+| `seq` | integer ≥ 1, per call, assigned by the supervisor in emission order |
+| `at` | RFC3339 with offset, not more than 300 s in the future |
+| `data` | object with only the fields listed for that event; integers ≥ 0 and the listed enums; at most 1024 bytes serialized |
+
+Row written (one per event):
+
+| `AI Action Log` field | Value |
+|---|---|
+| `action` | `call.lifecycle` |
+| `reason` | the event name |
+| `actor`, `actor_type`, `role` | the trusted runtime principal (as `log_action` sets them) |
+| `target_doctype`, `target_name` | `AI Session`, the bound session |
+| `correlation_id` | `<call_key>:<seq>`: the event's unique key |
+| `result_code`, `outcome` | `ok`, `success` |
+| `details` | `{"v":1,"event":<name>,"call_key":<call_key>,"seq":<seq>,"at":<at>,"ticket":<HD Ticket name or null>,"data":{...}}` |
+
+**Idempotency.** Under the `AI Session` row lock, a row with `action = "call.lifecycle"` and the same `correlation_id` means the event is already recorded: the method returns `ok` with `recorded: false` and writes nothing. The worker retries failed writes with the same `seq`, at most for 10 minutes after `call.ended`, then logs the loss (names only).
+
+**What the method never does:** call `events.record_event`, `delivery.enqueue_delivery` or anything in `delivery.py`; write `AI Operation`, `AI Operation Event` or `AI Event Delivery`; write any other DocType.
+
+## 4. No personal data
+
+Payloads hold names of states, reasons, counts and durations only. Never: guest or staff identities or names, e-mail addresses, phone numbers, chat or transcript text, verification codes, tokens, room tokens, IP addresses, WebRTC candidate addresses. The ticket name is allowed (it carries no personal data; `events.ENTITY_ID_PASS_THROUGH`). The call key is a random identifier.
+
+## 5. MIS rollups (S1-10)
+
+From `call.lifecycle` rows grouped by `details.call_key`: time to staff join (`staff.joined.wait_ms`), hold time (`hold.ended.duration_ms` by kind), recovery rate (`ai.recovered` over `escalation.requested`), abandon rate (`call.ended` with `by = guest` before `staff.joined` after an `escalation.requested`), unanswered rate (`escalation.unanswered` over `escalation.requested`). Read with `frappe.get_list` under the reader's permissions, as `mis.read_source` does.
+
+## 6. Proof obligations (S1-10 unless stated)
+
+| # | Obligation |
+|---|---|
+| P1 | **Schema:** a simulated full call (every Frappe-recorded event) writes exactly the rows of §3, each `details` ≤ 2 KB, validating against the field rules; unknown events and fields are 400. |
+| P2 | **Retention:** test that the rows are append-only (update, delete, rename refused for every user, Administrator included) and document permanent retention in docs/12 when the method lands. |
+| P3 | **MIS access:** `AI Operations Manager` reads the rows through `get_list`; `Agent`, `Agent Manager`, `ACC Flow Pilot`, `Flow User`, the AI roles and website users get none; `ai_actions_audited` excludes `call.lifecycle`. |
+| P4 | **Zero outward delivery:** after the simulated call, the count of `AI Event Delivery` rows and of `AI Operation Event` rows is unchanged, and no delivery job was enqueued (patch `delivery.enqueue_delivery` to fail the test if called). |
+| P5 | **No PII:** a canary-name and canary-number scan over every `details` value finds nothing. |
+| P6 | **Insights, Flow, MCP:** `AI Action Log` stays blocked in Insights (existing `insights_security` checks) and is not readable through Flow or the Nod MCP gate (S1-8 runs the same entry-point matrix as for transcripts). |
+| P7 | **Idempotency:** a replay with the same `seq` writes nothing; a different `seq` for the same event name is a new row. |

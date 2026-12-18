@@ -1,0 +1,66 @@
+# AI receptionist integration: contracts (T0-2, W0c)
+
+Contract version: **`acc-receptionist/1`**.
+
+These documents fix the shapes both build swarms share (Swarm 1: worker, Frappe app, Hub; Swarm 2: call UI, Desk panel, harness), so they can build in parallel. They are binding for every task listed below. Sources: the Council's round-1 and round-2 rulings and the owner rulings of 2026-12-18, the T0-1 spike (`docs/receptionist/W0-SPIKE.md`, PR #85, as corrected in its review), and the pinned upstream sources.
+
+## Index
+
+| Contract | Files | Consumed by |
+|---|---|---|
+| Call state machine | [call-state.md](call-state.md), [call-state.vectors.json](call-state.vectors.json), [tools/check-call-state.mjs](tools/check-call-state.mjs) | S1-4, S1-5, S1-6, S1-9, S1-10, S2-1, S2-2, S2-4, S2-7, S2-8 |
+| Floor control | [floor-control.md](floor-control.md) | S1-0, S1-4, S1-5, S2-2 |
+| Room metadata | [room-metadata.md](room-metadata.md), [room-metadata.schema.json](room-metadata.schema.json) | S1-4, S2-1, S2-2, S2-4, S2-8 |
+| LiveKit tokens and room configuration | [tokens.md](tokens.md) | S1-3, S1-4 |
+| Guest call-token endpoint and reservation ledger | [call-token-api.md](call-token-api.md), [call-token.request.schema.json](call-token.request.schema.json), [call-token.response.schema.json](call-token.response.schema.json), [call-token.error.schema.json](call-token.error.schema.json), [campaign-admission.claims.schema.json](campaign-admission.claims.schema.json) | S1-2, S1-3, S1-11, S2-4, S2-7, S2-9 |
+| Wren chat context | [chat-context.md](chat-context.md), [chat-history.schema.json](chat-history.schema.json), [chat-context.vectors.json](chat-context.vectors.json), [tools/check-chat-context.mjs](tools/check-chat-context.mjs) | S1-3, S1-5, S1-8, S2-4 |
+| Staff call-action capability | [hold-capability.md](hold-capability.md), [hold-capability.claims.schema.json](hold-capability.claims.schema.json) | S1-6, S2-2 |
+| Frappe methods | [desk-methods.md](desk-methods.md) | S1-4, S1-6, S1-7, S1-8, S1-9, S1-10, S2-2, S2-3 |
+| Lifecycle events (and the R2 item 12 decision) | [events.md](events.md) | S1-4, S1-10 |
+| TP and CRM call logs | [call-logs.md](call-logs.md) | S1-7, S2-8 |
+| Notifications and `acc_call_live` | [notifications.md](notifications.md) | S1-9, S2-3, S2-8 |
+| DOM hooks for the harness | [dom-contract.md](dom-contract.md) | S2-2, S2-4, S2-5, S2-8, S2-10 |
+| Transcripts | [transcripts.md](transcripts.md) | S1-4, S1-5, S1-8 |
+
+## Checks
+
+```sh
+node docs/receptionist/contracts/tools/check-call-state.mjs     # 28 vectors, every table row, every hang-up, Sol's races
+node docs/receptionist/contracts/tools/check-chat-context.mjs   # 15 chat-context vectors
+```
+
+Both are dependency-free reference models (Node 20+) of the contract, not product code. The Python implementations (S1-3, S1-4) load the same JSON vectors in their own CI tests and must pass them unchanged.
+
+## Versioning
+
+- The version string `acc-receptionist/1` appears in every JSON document here (`contract` or `$id`), in the call-token response (`contract`) and in room metadata (`v: 1`).
+- A contract changes **only through a PR** that edits the files here. The PR that implements a task cites the contract version it implements.
+- **Compatible change** (a new optional field, a new error code, a new vector, a clarified rule that no implementation contradicts): the version stays `/1`; the PR adds a line to the change log below.
+- **Breaking change** (a renamed or removed field, a changed state, transition, timer default or claim, a stricter validation): the version becomes `/2`, and the same PR updates every consumer listed above or keeps both versions readable until they are updated.
+- A disagreement between a Markdown table and a JSON file is resolved in favour of the JSON file, and the Markdown is fixed in the next PR.
+
+## Status of claims
+
+Every item that still needs evidence is marked **UNVERIFIED** in its document, with the task that must prove it. The main ones:
+
+| Item | Proof owner |
+|---|---|
+| Second `AgentSession` after `aclose()` in one job (B′; else Option B) | S1-4 (first CI probe) |
+| `update_participant` publish revoke and restore without a forced reconnect; silence thresholds | S1-4, then the first live staff-join call |
+| `revoke_token_ts` honoured on rejoin by the Cloud project | S1-4, first live staff-join call |
+| Room timeouts, `max_participants` and the room-metadata size limit on the Cloud project | S1-3 |
+| Gemini Live accepts the seeded context; sessions past 10 minutes on `gemini-3.8-live` | S1-5 |
+| Pre-rendered `say(audio=...)` on the real Gemini output path | S1-5, first counted hold call |
+| CRM `Phone` placeholders and contact lookup on the pinned CRM | S1-7 |
+| TP Call Log row visible and content-free on the ticket in Desk and the SPA | S1-7 |
+| SPA bell rendering of an `Alert` row; `email_header` not rendered | S1-9, S2-3 |
+| Trusted per-client address from Serve | S1-11 |
+
+## Not in this version
+
+- The caller-loop event and usage-log schema for the harness (S2-7b) and the receptionist line asset manifest (S1-5) are specified in those tasks.
+- Demo: everything here is Preview-only; Demo stays separately gated (O-7).
+
+## Change log
+
+- `acc-receptionist/1` (T0-2): first version.

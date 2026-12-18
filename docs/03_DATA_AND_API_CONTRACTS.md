@@ -15,7 +15,7 @@ Per document 14 §1 (one owner per entity):
 | Knowledge article | Helpdesk `HD Article` (for the AI: only the current approved revision of a published article) | — | — |
 | Staff users, roles, teams | Frappe `User`, `Role`, User Permissions; Helpdesk `HD Team` | — | — |
 | Booking / availability | ERPNext `Appointment` (+ linked `Event`), Appointment Booking Settings, `AI Booking Resource` | `ai_operation` field | Any separate booking store |
-| Call record | Telephony `TP Call Log` (written by `ai_call_center` per AI call) | Links to Contact / HD Ticket | ERPNext `Call Log`, `CRM Call Log` |
+| Call record | Telephony `TP Call Log` (written by `ai_call_center` per AI call); a `CRM Call Log` is written with it for every AI receptionist call (owner approval 2026-12-18; [receptionist/contracts/call-logs.md](receptionist/contracts/call-logs.md)) | Links to Contact / HD Ticket; the `CRM Call Log` references a CRM Deal only through the verified Contact | ERPNext `Call Log` |
 | Customer interaction/session | `AI Session` | Session ref on HD Ticket | — |
 | Operation, audit, approval, confirmation | `AI Operation`, `AI Action Log`, `AI Management Proposal`, `AI Confirmation`, `AI Handoff Grant` + Frappe Version log | — | — |
 | Model recommendation | Recorded in `AI Action Log` (sanitized) | Optional sanitized ticket note | — |

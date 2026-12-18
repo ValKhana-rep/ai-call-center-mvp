@@ -1,0 +1,72 @@
+# Frappe methods for the call (contract `acc-receptionist/1`)
+
+Every method here goes through `@ai_method(roles, methods, fields, ...)` and the boundary (`boundary.py`), never a bare `frappe.whitelist`. Errors use the boundary envelope (`{"message": {"status", "code"}}`; the reason is only in `AI Action Log`), as everywhere in docs/12. Each implementing PR adds its methods to `boundary.PUBLISHED_METHODS`, to the docs/12 §2.1 method table and to `ai_call_center/tests/support.py` together: `tests/test_docs12_oc13.py` binds the three, so this contract does **not** add them to docs/12 §2.1 ahead of the code.
+
+## 1. Existing methods, unchanged
+
+| Method | Use in the call |
+|---|---|
+| `handoff.request_grant(ticket_id)` | staff Join from the Desk panel |
+| `handoff.release(ticket_id, grant_id)` | staff leaves before admission (panel Leave, failed join, `pagehide`) |
+| `handoff.list_pending`, `handoff.validate`, `handoff.complete` | worker admission (docs/12 §1.10) |
+| `ticket.escalate` | model tool; its committed result **gains** `live_recipients` (integer count, no names) for `warm_transfer` requests so the worker can recover at once when it is 0 (S1-9) |
+| `calls.log_call` | kept; refuses with `call_already_logged` once `calls.start_call_log` created the session's row |
+| `session.end_session` | unchanged; revokes pending grants (`session_ended`) |
+
+## 2. Staff methods (Desk call panel)
+
+Module `ai_call_center.api.call_panel` (new). Roles `Agent`, `Agent Manager` (`handoff.STAFF_ROLES`). Each starts with `handoff.staff_refusal(user, fresh=False)` and `handoff.ticket_permitted(user, ticket_id)`; a ticket the user may not see, a missing ticket and a ticket with no call are one identical `404 not_found`.
+
+| Method | HTTP | Request | Success data | Refusals (code, audited reason) |
+|---|---|---|---|---|
+| `call_panel.join_view` | GET | `ticket_id` (1-140) | `ticket_id`, `subject`, `status`, `priority`, `team`, `customer` (through the caller's own read permissions, as `handoff.join_view`), `display_name`, `call` = `{phase: "waiting" \| "transferred" \| "none", admitted: bool}` (`admitted` = the caller is the staff member of the current admission) | 403 `forbidden` (`staff_not_authorized`); 404 `not_found` (`ticket_not_visible`, `no_call`) |
+| `call_panel.join_config` | GET | none | `room_token_path`, `call_action_path` (same-origin paths from site config `ai_call_center_worker_path`, default `/acc-worker`, plus `/handoff/room-token` and `/handoff/call-action`), `livekit_url` (site config `ai_call_center_livekit_url`, `wss://` only) | 403 `forbidden`; 404 `not_found` (`not_configured`) |
+| `call_panel.issue_capability` | POST | `ticket_id` (1-140), `action` (`hold` \| `resume` \| `return_to_ai` \| `hang_up`), `epoch` (integer 1-1000000) | `capability` (returned once), `expires_at` (RFC3339), `action` | 403 `forbidden` (`staff_not_authorized`, `not_admitted_staff`); 404 `not_found`; 409 `conflict` (`call_not_transferred`); 429 `rate_limited`; 400 field errors. Gates in [hold-capability.md](hold-capability.md) §2. |
+
+- `join_view` and `join_config` replace the `www/ai-call-center/join` page's server data (S1-9); the page itself is removed in S2-10.
+- `issue_capability` is unkeyed (a capability is single-use and short-lived; a lost response is answered by asking again). It writes one `AI Action Log` row per issue with names only.
+- `handoff.join_url(ticket)` changes to the Desk form, relative `/app/hd-ticket/<name>` (S1-9).
+
+## 3. Worker endpoints the Desk panel calls (not Frappe methods)
+
+| Endpoint | Body | Contract |
+|---|---|---|
+| `POST <worker_path>/handoff/room-token` | `{"handoff_token", "ticket_id"}` (existing, `handoff_endpoint.py`) | refused unless the call state allows admission (rows A01, A02, G07) |
+| `POST <worker_path>/handoff/call-action` | `{"capability"}` | [hold-capability.md](hold-capability.md) §4 |
+
+## 4. Trusted-runtime methods (worker supervisor)
+
+Role `AI Trusted Runtime` only, `runtime_only=True`, bound `X-AI-Session` this runtime started (the same rules as `calls.log_call`, docs/12 §2.3). The receptionist credential is refused. Keyed methods take an `Idempotency-Key`; the key forms below make retries safe.
+
+| Method | Keyed (kind) | Request | Effect | Called by (call-state effect) |
+|---|---|---|---|---|
+| `handoff.reset_after_recovery` | yes (`handoff.reset`), key `reset-<call_key>-<escalation n>` | `ticket_id`, `reason` (`no_recipients` \| `unanswered` \| `staff_left` \| `hold_limit` \| `returned_to_ai`) | in one transaction: revoke the session's pending grants (`revoke_for_session`, reason `recovery`), set `HD Ticket.ai_handoff_status` to empty (no pending live handoff) and `ai_last_operation` inside `ticket_guard.ai_ticket_write()`; audit `allowed_diff = {ai_handoff_status: [previous, ""], reason}`. A ticket whose status is already empty is a committed no-op (`changed: false`). A ticket not of this session is 403 `policy_refused` (`ticket_out_of_scope`). No §4 event. | `frappe.reset_after_recovery:<reason>` |
+| `call_notify.renotify` | yes (`call_notify.renotify`), key `renotify-<call_key>-<escalation n>` | `ticket_id` | [notifications.md](notifications.md) §3 | `frappe.renotify` |
+| `call_notify.mark_unanswered` | yes (`call_notify.unanswered`), key `unanswered-<call_key>-<escalation n>` | `ticket_id`, `reason` (`unanswered` \| `guest_left`) | [notifications.md](notifications.md) §4 | `frappe.mark_unanswered`, `frappe.mark_unanswered_if_pending` |
+| `calls.set_call_live` | yes (`calls.set_call_live`), key `live-<call_key>-<escalation n>-<on\|off>` | `ticket_id`, `live` (bool) | [notifications.md](notifications.md) §6 | `frappe.call_live_set`, `frappe.call_live_clear` |
+| `calls.start_call_log` | yes (`calls.start_call_log`), key `start-<call_key>` | `direction`, `started_at` | [call-logs.md](call-logs.md) §3 | `frappe.call_log_start` |
+| `calls.end_call_log` | yes (`calls.end_call_log`), key `end-<call_key>` | `ended_at`, `status`, `outcome`, `summary`, `ticket_id?`, `staff_user?` | [call-logs.md](call-logs.md) §4 | `frappe.call_log_end` |
+| `calls.record_call_event` | no (dedupe on `call_key` + `seq`) | `event`, `seq`, `at`, `data` | [events.md](events.md) §3 | every audit name in the table that is a lifecycle event |
+| `calls.store_transcript` | yes (`calls.store_transcript`), key `transcript-<call_key>` | [transcripts.md](transcripts.md) §4 | [transcripts.md](transcripts.md) | `frappe.store_transcript` |
+
+"Escalation n" is the call's escalation count (1 or 2), so the second escalation of a call gets its own keys.
+
+**Ticket scope.** Every runtime method that takes `ticket_id` accepts only a ticket that a committed `AI Operation` of the bound session targets (the `calls._ticket_in_session` rule); any other ticket is 403 `policy_refused` (`ticket_out_of_scope`), identically for a missing one.
+
+## 5. Roles summary
+
+| Principal | May call |
+|---|---|
+| Staff (`Agent`, `Agent Manager`, active HD Agent, ticket write, no AI role, not `Administrator`) | §2, `handoff.request_grant`, `handoff.release` |
+| `AI Trusted Runtime` (worker) | §4, the existing runtime methods |
+| `AI Receptionist` (the model's credential) | `ticket.escalate` and the other existing model tools only; never §2 or §4 |
+| `ACC Flow Pilot`, `Flow User`, `AI Automation`, MCP and Nod principals, website users, guests | none of these methods |
+
+## 6. Proof obligations
+
+| Item | Owner |
+|---|---|
+| §2 methods: role, `staff_refusal`, `ticket_permitted`, identical 404, AI-role request gate, CSRF on a login session | S1-9 (`join_view`, `join_config`), S1-6 (`issue_capability`) |
+| `reset_after_recovery`: grants revoked in the same transaction, status reset audited, idempotent replay, ticket scope | S1-4 server part with S1-9 |
+| Method table, `PUBLISHED_METHODS` and `support.py` updated together | each implementing PR |
+| `live_recipients` in the `ticket.escalate` result | S1-9 |

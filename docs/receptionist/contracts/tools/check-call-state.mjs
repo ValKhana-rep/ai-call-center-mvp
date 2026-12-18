@@ -1,0 +1,239 @@
+#!/usr/bin/env node
+// Reference model and checker for docs/receptionist/contracts/call-state.vectors.json (T0-2).
+//
+// It replays every fake-clock vector against the transition table in the same file and fails
+// when a step reaches a different row, state, floor, metadata epoch, side effect or audit event
+// than the vector expects, when a timer fires that the vector did not list, or when a listed
+// timer is not armed for that instant. It also fails when a table row is covered by no vector,
+// or when a hang-up of either role is missing for some state.
+//
+// Usage: node docs/receptionist/contracts/tools/check-call-state.mjs [path/to/vectors.json]
+// Node 20+ only, no dependencies. This is a reference model for the contract, not product code:
+// the worker (S1-4) implements the same table in Python and runs the same vectors.
+
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const path = process.argv[2] || join(here, "..", "call-state.vectors.json");
+const doc = JSON.parse(readFileSync(path, "utf8"));
+const S0 = doc.settings.production;
+const RECOVERY = new Set(["ai_recovery", "returned_to_ai"]);
+const PRE_ADMISSION = new Set(["escalation_requested", "initial_hold", "staff_admitting"]);
+
+const failures = [];
+const covered = new Set();
+const fail = (where, msg) => failures.push(`${where}: ${msg}`);
+
+function matchesFrom(row, state) {
+  if (row.from === "*") return state !== "ended";
+  return row.from.includes(state);
+}
+
+function matchesEvent(row, event) {
+  if (row.event === "*") return true;
+  if (row.event === event) return true;
+  return row.event === "cap" && event.startsWith("cap.");
+}
+
+function remainingWindow(ctx, s, now) {
+  return ctx.connected_at + s.max_call_ms - s.recovery_reserve_ms - now;
+}
+
+const GUARDS = {
+  cap_epoch_stale: (c, e) => e.epoch !== c.epoch,
+  sid_stale: (c, e, name) => {
+    const party = name.startsWith("guest") ? c.guest : c.staff;
+    return e.sid !== undefined && party.sid !== null && e.sid !== party.sid;
+  },
+  duplicate_identity: (c, e) => e.reason === "duplicate_identity",
+  client_initiated: (c, e) => e.reason === "client_initiated",
+  transient: (c, e) => ["connection_timeout", "signal_close", "unknown"].includes(e.reason),
+  live_with_recipients: (c, e, n, s) => e.live === true && e.recipients > 0 && c.escalations < s.max_escalations,
+  live_no_recipients: (c, e, n, s) => e.live === true && e.recipients === 0 && c.escalations < s.max_escalations,
+  at_cap: (c, e, n, s) => e.live === true && c.escalations >= s.max_escalations,
+  not_live: (c, e) => e.live === false,
+  verify_ai: (c) => c.verify === "ai",
+  verify_staff_post: (c) => c.verify === "staff" && c.recovery_origin === "post",
+  verify_staff_pre: (c) => c.verify === "staff" && c.recovery_origin === "pre",
+  verify_staff_hold: (c) => c.verify === "staff_hold",
+  verify_done: (c) => c.verify === "none",
+  verify_pending: (c) => c.verify !== "none",
+  floor_staff: (c) => c.floor === "staff",
+  floor_not_staff: (c) => c.floor !== "staff",
+  hold_window_ok: (c, e, n, s, now) => remainingWindow(c, s, now) > 0,
+  hold_window_exhausted: (c, e, n, s, now) => remainingWindow(c, s, now) <= 0,
+  retry_left: (c, e, n, s) => c.recovery_attempt < s.recovery_start_attempts,
+  no_retry_left: (c, e, n, s) => c.recovery_attempt >= s.recovery_start_attempts,
+  rejoin_allowed: (c, e) => !c.staff.present && c.timers.staff_grace !== undefined && e.identity === c.staff.identity && c.rejoins < 2,
+};
+
+function timerDeadline(name, ctx, s, now) {
+  switch (name) {
+    case "connect_timeout": return now + s.connect_timeout_ms;
+    case "max_call": return now + s.max_call_ms;
+    case "transition_line": return now + s.transition_line_max_ms;
+    case "invite_renotify": return now + s.invite_renotify_ms;
+    case "initial_hold_max": return now + s.initial_hold_max_ms;
+    case "staff_hold_hard": return now + Math.min(s.staff_hold_hard_max_ms, remainingWindow(ctx, s, now));
+    case "staff_hold_soft": {
+      const hard = now + Math.min(s.staff_hold_hard_max_ms, remainingWindow(ctx, s, now));
+      const soft = now + s.staff_hold_soft_ms;
+      return soft < hard ? soft : null; // not armed when the hard limit comes first
+    }
+    case "staff_grace": return now + s.staff_grace_ms;
+    case "guest_grace": return now + s.guest_grace_ms;
+    case "floor_verify": return now + s.floor_verify_ms;
+    case "recovery_start": return now + s.recovery_start_ms;
+    case "end_flush": return now + s.end_flush_ms;
+    default: throw new Error(`unknown timer ${name}`);
+  }
+}
+
+function metadata(ctx) {
+  const grace = [];
+  if (ctx.timers.guest_grace !== undefined) grace.push("guest");
+  if (ctx.timers.staff_grace !== undefined) grace.push("staff");
+  return JSON.stringify({
+    state: ctx.state,
+    floor: ctx.floor,
+    hold: ctx.hold,
+    agent_phase: ctx.agent_phase,
+    notice: ctx.notice,
+    escalations: ctx.escalations,
+    invite_attempt: PRE_ADMISSION.has(ctx.state) ? ctx.invite_attempt : null,
+    recovery_reason: RECOVERY.has(ctx.state) ? ctx.recovery_reason : null,
+    end: ctx.state === "ended" ? { reason: ctx.end_reason, by: ctx.end_by } : null,
+    grace,
+    staff_present: ctx.staff.present,
+  });
+}
+
+function applyCtx(op, ctx, e) {
+  if (op === "escalations+1") ctx.escalations += 1;
+  else if (op.startsWith("invite_attempt=")) ctx.invite_attempt = Number(op.split("=")[1]);
+  else if (op === "answered=false") ctx.answered = false;
+  else if (op === "answered=true") ctx.answered = true;
+  else if (op === "recovery_attempt=0") ctx.recovery_attempt = 0;
+  else if (op === "recovery_attempt+1") ctx.recovery_attempt += 1;
+  else if (op.startsWith("verify=")) ctx.verify = op.split("=")[1];
+  else if (op === "connected_at=now") ctx.connected_at = ctx.now;
+  else if (op === "rejoins+1") ctx.rejoins += 1;
+  else if (op === "guest_present") { ctx.guest.present = true; if (e.sid) ctx.guest.sid = e.sid; }
+  else if (op === "guest_absent") ctx.guest.present = false;
+  else if (op === "staff_present") {
+    ctx.staff.present = true;
+    if (e.sid) ctx.staff.sid = e.sid;
+    if (e.identity) ctx.staff.identity = e.identity;
+  } else if (op === "staff_absent") ctx.staff.present = false;
+  else throw new Error(`unknown ctx op ${op}`);
+}
+
+function step(ctx, s, ev, where) {
+  const name = ev.event;
+  const row = doc.transitions.find(
+    (r) => matchesFrom(r, ctx.state) && matchesEvent(r, name) &&
+      (r.guard === null || GUARDS[r.guard](ctx, ev, name, s, ctx.now)),
+  );
+  if (!row) { fail(where, `no row for ${name} in ${ctx.state}`); return null; }
+  covered.add(row.id);
+  const before = metadata(ctx);
+  if (row.to !== "=") ctx.state = row.to;
+  if (row.floor !== "=") ctx.floor = row.floor;
+  if (row.hold !== "=") ctx.hold = row.hold;
+  if (row.agent_phase !== "=") ctx.agent_phase = row.agent_phase;
+  if (row.notice !== "=") ctx.notice = row.notice;
+  if (row.recovery_reason) { ctx.recovery_reason = row.recovery_reason; ctx.recovery_origin = row.recovery_origin; }
+  if (row.end_reason) { ctx.end_reason = row.end_reason; ctx.end_by = row.end_by; }
+  for (const op of row.ctx || []) applyCtx(op, ctx, ev);
+  for (const t of row.timers?.cancel || []) {
+    if (t === "*") ctx.timers = {};
+    else delete ctx.timers[t];
+  }
+  for (const t of row.timers?.start || []) {
+    const at = timerDeadline(t, ctx, s, ctx.now);
+    if (at !== null) ctx.timers[t] = at;
+  }
+  if (metadata(ctx) !== before) ctx.epoch += 1;
+  return row;
+}
+
+function subsequence(expected, actual) {
+  let i = 0;
+  for (const a of actual) if (i < expected.length && a === expected[i]) i += 1;
+  return i === expected.length;
+}
+
+function runVector(v) {
+  const s = { ...S0, ...(v.settings || {}) };
+  const ctx = {
+    now: 0, state: "connecting", floor: "none", hold: null, agent_phase: "starting", notice: null,
+    epoch: 1, escalations: 0, invite_attempt: 0, answered: false, recovery_reason: null,
+    recovery_origin: null, recovery_attempt: 0, verify: "none", end_reason: null, end_by: null,
+    connected_at: 0, rejoins: 0,
+    guest: { present: false, sid: null }, staff: { present: false, sid: null, identity: null },
+    timers: { connect_timeout: s.connect_timeout_ms },
+  };
+  for (const [k, val] of Object.entries(v.initial || {})) {
+    if (k === "timers") Object.assign(ctx.timers, val);
+    else if (k === "guest" || k === "staff") Object.assign(ctx[k], val);
+    else ctx[k] = val;
+  }
+  v.steps.forEach((st, i) => {
+    const where = `${v.id} step ${i + 1} (${st.event} @${st.at})`;
+    if (st.at < ctx.now) fail(where, "time goes backwards");
+    const due = Object.entries(ctx.timers).filter(([, at]) => at < st.at).map(([n]) => n);
+    if (due.length) fail(where, `unlisted timer(s) would fire first: ${due.join(", ")}`);
+    if (st.event.startsWith("timer.")) {
+      const t = st.event.slice("timer.".length);
+      if (ctx.timers[t] !== st.at) fail(where, `timer ${t} armed for ${ctx.timers[t]}, vector says ${st.at}`);
+      delete ctx.timers[t];
+    }
+    ctx.now = st.at;
+    const input = { ...st };
+    if (input.event.startsWith("cap.")) {
+      if (input.epoch === "current") input.epoch = ctx.epoch;
+      else if (input.epoch === "stale") input.epoch = ctx.epoch - 1;
+    }
+    const row = step(ctx, s, input, where);
+    if (!row) return;
+    const x = st.expect || {};
+    if (x.rule && x.rule !== row.id) fail(where, `rule ${row.id}, expected ${x.rule}`);
+    if (x.state && x.state !== ctx.state) fail(where, `state ${ctx.state}, expected ${x.state}`);
+    if (x.floor && x.floor !== ctx.floor) fail(where, `floor ${ctx.floor}, expected ${x.floor}`);
+    if (x.epoch !== undefined && x.epoch !== ctx.epoch) fail(where, `epoch ${ctx.epoch}, expected ${x.epoch}`);
+    if (x.notice !== undefined && x.notice !== ctx.notice) fail(where, `notice ${ctx.notice}, expected ${x.notice}`);
+    if (x.hold !== undefined && x.hold !== ctx.hold) fail(where, `hold ${ctx.hold}, expected ${x.hold}`);
+    if (x.escalations !== undefined && x.escalations !== ctx.escalations) fail(where, `escalations ${ctx.escalations}, expected ${x.escalations}`);
+    if (x.end_reason !== undefined && x.end_reason !== ctx.end_reason) fail(where, `end_reason ${ctx.end_reason}, expected ${x.end_reason}`);
+    if (x.effects && !subsequence(x.effects, row.effects)) fail(where, `effects ${JSON.stringify(row.effects)} do not contain ${JSON.stringify(x.effects)} in order`);
+    if (x.audit && !subsequence(x.audit, row.audit)) fail(where, `audit ${JSON.stringify(row.audit)} does not contain ${JSON.stringify(x.audit)}`);
+    if (x.timers_armed) for (const [t, at] of Object.entries(x.timers_armed)) {
+      if (ctx.timers[t] !== at) fail(where, `timer ${t} at ${ctx.timers[t]}, expected ${at}`);
+    }
+    if (x.timers_absent) for (const t of x.timers_absent) {
+      if (ctx.timers[t] !== undefined) fail(where, `timer ${t} still armed at ${ctx.timers[t]}`);
+    }
+  });
+}
+
+doc.vectors.forEach(runVector);
+
+for (const row of doc.transitions) if (!covered.has(row.id)) fail("coverage", `row ${row.id} is not exercised by any vector`);
+const states = doc.states.filter((st) => st !== "ended");
+for (const st of states) {
+  const tag = (role) => doc.vectors.some((v) => (v.covers_hangup || []).some((h) => h.state === st && h.role === role));
+  if (!tag("guest")) fail("coverage", `no guest hang-up vector for state ${st}`);
+  if (!tag("staff")) fail("coverage", `no staff hang-up vector for state ${st}`);
+}
+for (const race of doc.required_races) {
+  if (!doc.vectors.some((v) => (v.races || []).includes(race))) fail("coverage", `race ${race} has no vector`);
+}
+
+if (failures.length) {
+  console.error(failures.join("\n"));
+  console.error(`\n${failures.length} failure(s)`);
+  process.exit(1);
+}
+console.log(`ok: ${doc.vectors.length} vectors, ${doc.transitions.length} rows covered, hang-ups covered for ${states.length} states, ${doc.required_races.length} races`);
