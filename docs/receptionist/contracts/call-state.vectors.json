@@ -2278,6 +2278,27 @@
       ]
     },
     {
+      "id": "E12",
+      "from": [
+        "ended"
+      ],
+      "event": "staff.reconnected",
+      "guard": null,
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [],
+      "effects": [
+        "lk.remove_participant:staff"
+      ],
+      "audit": [
+        "admission.refused"
+      ]
+    },
+    {
       "id": "E05",
       "from": [
         "ended"
@@ -6826,6 +6847,18 @@
             "rule": "E11",
             "effects": [
               "lk.remove_participant:guest"
+            ]
+          }
+        },
+        {
+          "at": 180000,
+          "event": "staff.reconnected",
+          "sid": "s3",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "E12",
+            "effects": [
+              "lk.remove_participant:staff"
             ]
           }
         },
