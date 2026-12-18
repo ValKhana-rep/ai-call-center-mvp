@@ -1,0 +1,243 @@
+// Hermetic tests: acc-ah-protocol ledger (cap 32, sub-cap 8, minutes, US$ stop lines, worst-case refusal, FAILED-STOP),
+// the archived acc-voice-phase1 ledger, per-scenario call caps, and the call-relative T+ clock. No network, no browser.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  reserveAhCall, finalizeAhReservation, settleAhRun, summarizeAhLedger, ahWorstCase, assertAhLedgerShape,
+  CampaignStopAndReport, CampaignHardStop, RoundSubCapReached, CallCapReached,
+  reserveCallRecord, readCounter, haltPathFor, FAILED_STOP, DONE, IN_PROGRESS,
+} from "../lib/counter.mjs";
+import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "../lib/campaigns.mjs";
+import { STOP_RULE_NAMES } from "../lib/stoprules.mjs";
+import { loadScenario, maxCallSecondsRange } from "../lib/scenario.mjs";
+import { formatT, createCallClock, T_FORMAT } from "../lib/callclock.mjs";
+
+const dir = () => mkdtempSync(join(tmpdir(), "ah-ledger-"));
+const ahLedger = (extra = {}) => {
+  const path = join(dir(), "call-counter.json");
+  const state = { campaign: AH_CAMPAIGN.id, cap: AH_CAMPAIGN.hardCalls, calls: 0, history: [], minutes_used: 0, est_cost_usd: 0, ...extra };
+  writeFileSync(path, JSON.stringify(state, null, 2) + "\n");
+  return path;
+};
+const legacyLedger = () => {
+  const path = join(dir(), "call-counter.json");
+  const history = [{ call: "call1", reservation_id: "r0", reserved_at: "2026-11-18T00:00:00Z", status: DONE, finished_at: "2026-11-18T00:05:00Z" }];
+  writeFileSync(path, JSON.stringify({ cap: 8, calls: 1, history }, null, 2) + "\n");
+  return path;
+};
+// Reserve, then finalize DONE with the given measured minutes (default 0). Returns the reservation.
+const runOne = (path, { callId = "AH-01", round = 1, seconds = 360, minutes = 0 } = {}) => {
+  const r = reserveAhCall(path, { callId, round, worstCaseSeconds: seconds });
+  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes });
+  return r;
+};
+
+test("AH worst case: a 6 minute cap costs 0.138 at the spike planning rate (US$0.023 per Gemini-active minute)", () => {
+  const w = ahWorstCase({ worstCaseSeconds: 360 });
+  assert.equal(w.minutes, 6);
+  assert.equal(w.usd, 0.138);
+  assert.equal(ahWorstCase({ worstCaseSeconds: 600, extraUsd: 0.05 }).usd, 0.28);
+  assert.equal(AH_CAMPAIGN.usdPerActiveMinute, 0.023);
+  // The spike: 260 minutes at 0.023 is 5.98, under the 6.00 hard cap, and the stop line is reached at 217 minutes.
+  assert.ok(260 * AH_CAMPAIGN.usdPerActiveMinute < AH_CAMPAIGN.hardStopUsd);
+});
+
+test("AH worst case refuses a scenario cap outside 6-10 minutes and a negative bounded extra", () => {
+  assert.throws(() => ahWorstCase({ worstCaseSeconds: 359 }), /360\.\.600/);
+  assert.throws(() => ahWorstCase({ worstCaseSeconds: 601 }), /360\.\.600/);
+  assert.throws(() => ahWorstCase({ worstCaseSeconds: 360.5 }), /360\.\.600/);
+  assert.throws(() => ahWorstCase({ worstCaseSeconds: 360, extraUsd: -1 }), /non-negative/);
+});
+
+test("AH cap 32: 24 calls in rounds 1-3 and 8 in round 4 are allowed; the 33rd is refused by the hard cap", () => {
+  const path = ahLedger();
+  for (let round = 1; round <= 3; round++) for (let i = 0; i < 8; i++) runOne(path, { callId: `R${round}-${i}`, round });
+  for (let i = 0; i < 8; i++) runOne(path, { callId: `R4-${i}`, round: 4 });
+  const s = summarizeAhLedger(path);
+  assert.equal(s.calls, 32);
+  assert.equal(s.calls_remaining, 0);
+  assert.throws(() => reserveAhCall(path, { callId: "extra", round: 4, worstCaseSeconds: 360 }), CallCapReached);
+  assert.equal(readCounter(path).calls, 32, "a refused reservation records nothing");
+});
+
+test("AH per-round sub-cap: round 1 refuses a 9th call, round 4 may take it", () => {
+  const path = ahLedger();
+  for (let i = 0; i < 8; i++) runOne(path, { callId: `A${i}`, round: 1 });
+  assert.throws(() => reserveAhCall(path, { callId: "A8", round: 1, worstCaseSeconds: 360 }), RoundSubCapReached);
+  assert.equal(readCounter(path).calls, 8);
+  runOne(path, { callId: "B0", round: 4 });
+  assert.equal(summarizeAhLedger(path).per_round[4], 1);
+});
+
+test("AH round must be 1-4; a missing or fractional round is refused", () => {
+  const path = ahLedger();
+  assert.throws(() => reserveAhCall(path, { callId: "x", round: 0, worstCaseSeconds: 360 }), /round must be 1\.\.4/);
+  assert.throws(() => reserveAhCall(path, { callId: "x", round: 1.5, worstCaseSeconds: 360 }), /round must be 1\.\.4/);
+  assert.throws(() => reserveAhCall(path, { callId: "x", round: undefined, worstCaseSeconds: 360 }), /round must be 1\.\.4/);
+});
+
+test("AH worst-case refusal: a call that cannot fit under the US$5 stop line is refused, not skipped", () => {
+  // 4.86 + 0.138 (6 min) = 4.998 fits; 4.86 + 0.161 (7 min) = 5.021 does not.
+  const path = ahLedger({ calls: 1, est_cost_usd: 4.86, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 4.86 }] });
+  reserveAhCall(path, { callId: "fits", round: 2, worstCaseSeconds: 360 });
+  finalizeAhReservation(path, readCounter(path).history[1].reservation_id, { status: DONE, minutes: 0 });
+  assert.throws(() => reserveAhCall(path, { callId: "too-long", round: 2, worstCaseSeconds: 420 }), CampaignStopAndReport);
+  assert.equal(readCounter(path).calls, 2, "the refused call is not counted");
+});
+
+test("AH hard stop: a reservation that would pass US$6 is refused as a hard stop", () => {
+  const path = ahLedger({ calls: 1, est_cost_usd: 5.95, history: [{ call: "prev", reservation_id: "p", status: DONE, round: 1, minutes: 0, usd: 5.95 }] });
+  assert.throws(() => reserveAhCall(path, { callId: "x", round: 2, worstCaseSeconds: 360 }), CampaignHardStop);
+});
+
+test("AH minutes cap: a reservation that would pass 260 Gemini-active minutes is refused", () => {
+  const path = ahLedger({ minutes_used: 255 });
+  assert.throws(() => reserveAhCall(path, { callId: "x", round: 1, worstCaseSeconds: 360 }), CampaignStopAndReport);
+  assert.equal(readCounter(path).calls, 0);
+});
+
+test("AH minutes and cost are tracked from measured minutes, never above the reserved worst case", () => {
+  const path = ahLedger();
+  runOne(path, { callId: "AH-01", round: 1, seconds: 360, minutes: 2.5 });
+  let s = summarizeAhLedger(path);
+  assert.equal(s.minutes_used, 2.5);
+  assert.equal(s.est_cost_usd, 0.0575);
+  const r = reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 420 });
+  assert.throws(() => finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 7.5 }), /exceed the reserved worst case/);
+  assert.equal(readCounter(path).history[1].status, IN_PROGRESS, "a refused finalize leaves the entry in progress");
+});
+
+test("AH FAILED-STOP still counts as a call, is charged, and halts the next reservation", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  finalizeAhReservation(path, r.reservationId, { status: FAILED_STOP, rule: STOP_RULE_NAMES[0], minutes: 1 });
+  const s = summarizeAhLedger(path);
+  assert.equal(s.calls, 1, "the failed stop counts");
+  assert.equal(s.minutes_used, 1, "the failed stop is charged");
+  assert.equal(s.halted, true);
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), /FAILED-STOP/);
+});
+
+test("AH finalize is by reservation id, refuses an unknown rule, and cannot finalize twice", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  assert.throws(() => finalizeAhReservation(path, "nope", { status: DONE }), /not found/);
+  assert.throws(() => finalizeAhReservation(path, r.reservationId, { status: FAILED_STOP, rule: "made_up_rule" }), /unknown stop rule/);
+  finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 });
+  assert.throws(() => finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 }), /not in progress/);
+});
+
+test("AH settle: a run whose log coverage is not established holds the call, charges the worst case and halts", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  const out = settleAhRun(path, r.reservationId, { logComplete: false, minutes: 1 });
+  assert.equal(out.recorded, false);
+  assert.equal(out.halted, true);
+  assert.ok(existsSync(haltPathFor(path)), "halt marker written");
+  const s = readCounter(path);
+  assert.equal(s.history[0].status, IN_PROGRESS);
+  assert.equal(s.history[0].charged_worst_case, true);
+  assert.equal(s.minutes_used, 6, "the held call is charged at its worst case, not the measured minute");
+  assert.throws(() => reserveAhCall(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), /halt marker/);
+});
+
+test("AH settle: a held-at-worst entry cannot be finalized again, so the charge is never doubled", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(path, r.reservationId, { logComplete: false });
+  assert.throws(() => finalizeAhReservation(path, r.reservationId, { status: DONE, minutes: 0 }), /owner resolution/);
+});
+
+test("AH settle: a clean DONE run is recorded with the measured minutes", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  const out = settleAhRun(path, r.reservationId, { logComplete: true, minutes: 3 });
+  assert.equal(out.recorded, true);
+  assert.equal(summarizeAhLedger(path).minutes_used, 3);
+});
+
+test("AH settle with no measurement charges the reserved worst case (never an under-count)", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  settleAhRun(path, r.reservationId, { logComplete: true });
+  assert.equal(summarizeAhLedger(path).minutes_used, 6);
+});
+
+test("AH ledger refuses a malformed shape, a wrong cap, and a missing campaign name", () => {
+  assert.throws(() => assertAhLedgerShape({ campaign: AH_CAMPAIGN.id, cap: 8, calls: 0, history: [], minutes_used: 0, est_cost_usd: 0 }), /cap is 8/);
+  assert.throws(() => assertAhLedgerShape({ cap: 32, calls: 0, history: [], minutes_used: 0, est_cost_usd: 0 }), /not a acc-ah-protocol ledger/);
+  assert.throws(() => assertAhLedgerShape({ campaign: AH_CAMPAIGN.id, cap: 32, calls: 1, history: [], minutes_used: 0, est_cost_usd: 0 }), /inconsistent/);
+  assert.throws(() => assertAhLedgerShape({ campaign: AH_CAMPAIGN.id, cap: 32, calls: 0, history: [], minutes_used: -1, est_cost_usd: 0 }), /minutes_used/);
+});
+
+test("AH ledger does not need call1: a fresh AH ledger reserves its first call", () => {
+  const path = ahLedger();
+  const r = reserveAhCall(path, { callId: "AH-01", round: 1, worstCaseSeconds: 360 });
+  assert.equal(r.calls, 1);
+  assert.equal(r.worst.usd, 0.138);
+});
+
+test("archived acc-voice-phase1 ledger is intact: the legacy reserve still works, and the AH reserve refuses it", () => {
+  const legacy = legacyLedger();
+  const r = reserveCallRecord(legacy, "call2", 8);
+  assert.equal(r.calls, 2);
+  assert.throws(() => reserveAhCall(legacy, { callId: "AH-01", round: 1, worstCaseSeconds: 360 }), /not a acc-ah-protocol ledger/);
+  const ah = ahLedger();
+  assert.throws(() => reserveCallRecord(ah, "call1", 8), /refusing to reserve a call/);
+  assert.equal(LEGACY_CAMPAIGN_ID, "acc-voice-phase1");
+});
+
+test("per-scenario caps: AH scenarios take 6-10 minutes, legacy scenarios keep 1-180 seconds", () => {
+  assert.deepEqual(maxCallSecondsRange({ campaign: AH_CAMPAIGN.id }), [360, 600]);
+  assert.deepEqual(maxCallSecondsRange({}), [1, 180]);
+  const wavDir = dir();
+  writeFileSync(join(wavDir, "manifest.json"), JSON.stringify({ wavs: [] }));
+  const write = (name, doc) => { const p = join(wavDir, name); writeFileSync(p, doc); return p; };
+  const steps = "steps:\n  - id: s1\n    do: wait_agent\n    state: listening\n";
+  const ok = loadScenario(write("ok.yaml", `id: AH-01\ncampaign: acc-ah-protocol\nmax_seconds: 360\n${steps}`), wavDir);
+  assert.equal(ok.max_seconds, 360);
+  assert.throws(() => loadScenario(write("short.yaml", `id: AH-02\ncampaign: acc-ah-protocol\nmax_seconds: 300\n${steps}`), wavDir), /360\.\.600/);
+  assert.throws(() => loadScenario(write("long.yaml", `id: AH-03\ncampaign: acc-ah-protocol\nmax_seconds: 900\n${steps}`), wavDir), /360\.\.600/);
+  assert.throws(() => loadScenario(write("legacy.yaml", `id: L1\nmax_seconds: 300\n${steps}`), wavDir), /1\.\.180/);
+  assert.throws(() => loadScenario(write("unknown.yaml", `id: U1\ncampaign: other-campaign\nmax_seconds: 120\n${steps}`), wavDir), /not a known campaign/);
+});
+
+test("call-relative clock: T+mm:ss.mmm from one performance.now() anchor; site clock stays secondary", () => {
+  assert.equal(formatT(0), "T+00:00.000");
+  assert.equal(formatT(61234.5), "T+01:01.235");
+  assert.equal(formatT(600000), "T+10:00.000");
+  assert.match(formatT(3725001), T_FORMAT);
+  assert.throws(() => formatT(-1), /non-negative/);
+  let perf = 1000;
+  let wall = 1_700_000_000_000;
+  const clock = createCallClock({ perf: () => perf, wall: () => wall });
+  assert.throws(() => clock.stamp(), /not anchored/);
+  clock.anchor();
+  assert.throws(() => clock.anchor(), /already anchored/);
+  perf = 1000 + 2345.678;
+  wall = 1_700_000_005_000;
+  const s = clock.stamp();
+  assert.equal(s.t_rel_ms, 2345.678);
+  assert.equal(s.T, "T+00:02.346");
+  assert.equal(s.epoch_ms, 1_700_000_005_000, "the site clock is kept as a secondary field");
+});
+
+test("call-relative clock: stamps are monotonic in the anchor offset and never negative", () => {
+  let perf = 50;
+  const clock = createCallClock({ perf: () => perf, wall: () => 0 });
+  clock.anchor();
+  const seen = [];
+  for (const step of [10, 0, 500, 1200]) { perf += step; seen.push(clock.stamp().t_rel_ms); }
+  assert.deepEqual(seen, [10, 10, 510, 1710]);
+  assert.ok(seen.every((v, i) => i === 0 || v >= seen[i - 1]));
+});
+
+test("reads a ledger back for the cost report without writing it", () => {
+  const path = ahLedger();
+  const before = readFileSync(path, "utf8");
+  summarizeAhLedger(path);
+  assert.equal(readFileSync(path, "utf8"), before);
+});

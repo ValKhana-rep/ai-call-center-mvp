@@ -14,14 +14,17 @@
 // ACC_VOICE_CALL_COUNTER, ACC_VOICE_BASELINE, ACC_VOICE_PRERUN_SNAPSHOT, ACC_WORKER_LOG.
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync, appendFileSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { loadNamedKeys } from "./lib/env.mjs";
 import { makeRedactor } from "./lib/redact.mjs";
 import { parseAgentState, parseRpcResult } from "./lib/state.mjs";
-import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP } from "./lib/counter.mjs";
+import { reserveCallRecord, resolveLedgerPath, settleRun, CallCapReached, DEFAULT_CALL_CAP, reserveAhCall, settleAhRun } from "./lib/counter.mjs";
+import { AH_CAMPAIGN, LEGACY_CAMPAIGN_ID } from "./lib/campaigns.mjs";
+import { resolveChromePath, parseAllowedOrigins, restrictRunFolder } from "./lib/portable.mjs";
+import { createCallClock } from "./lib/callclock.mjs";
+import { createContainerLogReader } from "./lib/container-log.mjs";
 import { debugRefusal } from "./lib/guard.mjs";
 import { gateBeforeMint } from "./lib/gate.mjs";
 import { purgeLeaks, buildRefusalReport } from "./lib/leaks.mjs";
@@ -48,12 +51,11 @@ const RUN_ID_RE = /^[A-Za-z0-9._-]{1,140}$/; // same rule as the checker's run i
 // No workstation paths here: every live input is explicit (flag or environment variable). Offline
 // checks write to a repo-relative, git-ignored folder.
 const OFFLINE_ROOT = join(HERE, "out-offline");
-const DEFAULT_CHROME = join(process.env.LOCALAPPDATA || "", "ms-playwright", "chromium-1255", "chrome-win64", "chrome.exe");
 const MASKED = ["#token", "#code", "#delivered-code"];
 
 function parseArgs(argv) {
   // No --counter: the ledger is ACC_VOICE_CALL_COUNTER only (lib/counter.mjs resolveLedgerPath).
-  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: process.env.ACC_CHROME_PATH || DEFAULT_CHROME, checkOnly: false };
+  const out = { offline: false, scenario: null, runRoot: null, envFile: process.env.ACC_VOICE_ENV_FILE || null, chrome: resolveChromePath(process.env), checkOnly: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--offline") out.offline = true;
@@ -64,6 +66,7 @@ function parseArgs(argv) {
     else if (a === "--chrome") out.chrome = argv[++i];
     else throw new Error(`unknown argument ${a}`);
   }
+  if (out.chrome && !isAbsolute(out.chrome)) throw new Error("--chrome must be an absolute path");
   if (!out.scenario) throw new Error("--scenario is required");
   return out;
 }
@@ -73,6 +76,8 @@ async function main(args) {
   if (refusal) throw new Error(refusal);
   const scenario = loadScenario(resolve(HERE, args.scenario), WAV_DIR);
   if (args.checkOnly) { console.log(`scenario ${scenario.id}: ${scenario.steps.length} steps, valid`); return 0; }
+  // Campaign of this scenario: the archived Phase 1 ledger, or the acc-ah-protocol ledger (lib/campaigns.mjs).
+  const campaignId = scenario.campaign ?? LEGACY_CAMPAIGN_ID;
   // Live inputs are validated before anything else runs: no browser, no snapshot, no token.
   // The ledger is ACC_VOICE_CALL_COUNTER only; nothing is derived from the run folder.
   const ledgerPath = args.offline ? null : resolveLedgerPath(process.env);
@@ -85,12 +90,17 @@ async function main(args) {
   const baselineCounts = args.offline ? null : resolveBaselineCounts(process.env);
   if (!args.offline) assertLiveWavs(scenario, WAV_DIR); // refuses placeholder or altered WAVs
   // The stop rule needs the worker's log. Without it a quota or rate-limit error would go unseen, so live runs refuse.
-  const workerLogPath = args.offline ? null : process.env.ACC_WORKER_LOG;
-  if (!args.offline && (!workerLogPath || !isAbsolute(workerLogPath))) {
-    throw new Error("live mode needs ACC_WORKER_LOG (absolute path to the worker log the stop rule watches)");
+  // Worker log: ACC_WORKER_LOG (an existing absolute file) OR ACC_WORKER_CONTAINER (a container whose `docker logs`
+  // the harness appends to a per-run file). Exactly one is required in live mode.
+  const workerContainer = args.offline ? null : (process.env.ACC_WORKER_CONTAINER || null);
+  const workerLogFile = args.offline ? null : process.env.ACC_WORKER_LOG;
+  if (!args.offline && workerContainer && workerLogFile) throw new Error("set ACC_WORKER_LOG or ACC_WORKER_CONTAINER, not both");
+  if (!args.offline && !workerContainer && (!workerLogFile || !isAbsolute(workerLogFile))) {
+    throw new Error("live mode needs ACC_WORKER_LOG (absolute path to the worker log the stop rule watches) or ACC_WORKER_CONTAINER");
   }
   // Fail closed before the keys, the snapshot, the reservation or any token: the log must be a readable file.
-  if (!args.offline) assertReadableLogFile(workerLogPath);
+  if (!args.offline && workerLogFile) assertReadableLogFile(workerLogFile);
+  let workerLogPath = workerLogFile;
   // Ordering proof (X-10): the site's HTTP Date header gives the OMEN-to-site clock offset at run start and end.
   // Without a site URL there is no offset, so a live run refuses before any reservation.
   const siteClockUrl = process.env.ACC_SITE_CLOCK_URL;
@@ -110,6 +120,21 @@ async function main(args) {
   const runDir = join(runRoot, `${scenario.id}-${mode}-${stamp}`);
   mkdirSync(join(runDir, "audio"), { recursive: true });
   mkdirSync(join(runDir, "shots"), { recursive: true });
+  // Container log: the reader APPENDS `docker logs --since` output to <runDir>/worker-container.log; the stop-rule tail
+  // below reads that file. Created before the gate, so an unreadable file still refuses before any reservation.
+  let containerReader = null;
+  let containerReadFailed = false;
+  if (!args.offline && workerContainer) {
+    const outFile = join(runDir, "worker-container.log");
+    containerReader = createContainerLogReader({
+      container: workerContainer,
+      outFile,
+      startIso: new Date().toISOString(),
+      onError: () => { containerReadFailed = true; },
+    });
+    workerLogPath = outFile;
+    assertReadableLogFile(workerLogPath);
+  }
 
   // Secrets live in this object only, never in process.env, so the browser does not inherit them.
   const secrets = {};
@@ -121,6 +146,8 @@ async function main(args) {
   }
   const { redact, assertClean, stats } = makeRedactor(Object.values(secrets));
   const liveKitHost = args.offline ? null : new URL(secrets.LIVEKIT_URL).hostname;
+  // Extra origins from ACC_ALLOWED_ORIGINS (https only, bare origins); refused before any browser starts.
+  const extraOrigins = args.offline ? new Set() : parseAllowedOrigins(process.env.ACC_ALLOWED_ORIGINS);
 
   const log = new RunLog(runDir, redact, stamp, scenario.id, mode, scenario.max_seconds);
   log.event("run_start", {});
@@ -139,6 +166,7 @@ async function main(args) {
   let page = null;
   let callsUsed = null;
   let reservation = null; // { calls, reservationId }: the one IN_PROGRESS entry this run owns
+  let reservedAtMs = null; // wall time of the reservation, for the AH minutes charge at settle
   let aborted = null;
   let hardTimer = null;
   // Remote audio: idempotent saver so both an early/post-hangup stop and normal teardown persist audio/ before browser.close().
@@ -169,7 +197,7 @@ async function main(args) {
     log.event("server_up", { origin: `http://127.0.0.1:${PORT}` });
 
     browser = await chromium.launch({
-      executablePath: args.chrome,
+      executablePath: args.chrome ?? undefined, // unset: Playwright's managed Chromium
       headless: true,
       args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--autoplay-policy=no-user-gesture-required", "--disable-background-networking", "--no-first-run"],
     });
@@ -183,6 +211,7 @@ async function main(args) {
       if (u.protocol === "http:" && u.hostname === "127.0.0.1" && u.port === String(PORT)) return true;
       if (u.href === SDK_URL) return true;
       if (liveKitHost && u.hostname === liveKitHost && (u.protocol === "https:" || u.protocol === "wss:")) return true;
+      if (extraOrigins.has(u.origin)) return true;
       return false;
     };
     const note = (key) => blocked.set(key, (blocked.get(key) || 0) + 1);
@@ -355,6 +384,13 @@ async function main(args) {
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId),
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
+          if (campaignId === AH_CAMPAIGN.id) {
+            // acc-ah-protocol: worst-case reservation (minutes, US$) before any token; refusals record nothing.
+            reservation = reserveAhCall(ledgerPath, { callId: scenario.id, round: Number(process.env.ACC_AH_ROUND), worstCaseSeconds: scenario.max_seconds });
+            reservedAtMs = Date.now();
+            log.event("call_reserved", { calls_used: reservation.calls, cap: AH_CAMPAIGN.hardCalls, campaign: campaignId, worst_case_usd: reservation.worst.usd, minutes_used: reservation.minutesUsed, est_cost_usd: reservation.estCostUsd, ledger: ledgerPath });
+            return reservation.calls;
+          }
           reservation = reserveCallRecord(ledgerPath, scenario.id, DEFAULT_CALL_CAP);
           log.event("call_reserved", { calls_used: reservation.calls, cap: DEFAULT_CALL_CAP, ledger: ledgerPath });
           return reservation.calls;
@@ -507,7 +543,9 @@ async function main(args) {
     // sealed. Coverage that cannot be established (file removed, replaced, truncated or rewritten, unreadable at
     // EOF, or a browser that did not close) is a failure of the run, and the reservation is never finalized as
     // DONE (settleRun below).
+    if (containerReader) containerReader.stop();
     if (stopWatch) logComplete = stopWatch.drain().complete;
+    if (containerReadFailed) logComplete = false;
     if (!browserClosed) logComplete = false;
     if (!logComplete) verdict.failures.push({ step: "worker-log", reason: "worker log coverage not established: it could not be read to its end at shutdown" });
     await log.waitNextMarker();
@@ -518,7 +556,10 @@ async function main(args) {
   // it is held IN_PROGRESS behind a halt marker. A ledger that cannot be written exits 4 (see operatorExit).
   let ledgerFailure = null;
   if (reservation) {
-    const fin = settleRun(ledgerPath, reservation.reservationId, { stopRule, logComplete });
+    // AH: minutes = time since the reservation, capped at the reserved worst case (never an under-count).
+    const fin = campaignId === AH_CAMPAIGN.id
+      ? settleAhRun(ledgerPath, reservation.reservationId, { stopRule, logComplete, minutes: Math.min((Date.now() - reservedAtMs) / 60000, reservation.worst.minutes) })
+      : settleRun(ledgerPath, reservation.reservationId, { stopRule, logComplete });
     verdict.ledger = fin.ledgerMessage;
     if (!fin.recorded) {
       ledgerFailure = fin;
@@ -578,9 +619,9 @@ async function main(args) {
   }
   const sums = walk(runDir).map((f) => `${createHash("sha256").update(readFileSync(f)).digest("hex")}  ${f.slice(runDir.length + 1).replaceAll("\\", "/")}`);
   writeFileSync(join(runDir, "SHA256SUMS.txt"), sums.join("\n") + "\n");
-  const who = process.env.USERNAME || "";
-  const acl = who ? spawnSync("icacls", [runDir, "/inheritance:r", "/grant:r", `${who}:(OI)(CI)F`], { windowsHide: true }).status : "no USERNAME";
-  console.log(`${scenario.id} ${mode}: ${verdict.status}; bundle ${runDir}; acl exit ${acl}`);
+  // Portable permission step: POSIX 700/600 on the Hub; a logged no-op on Windows (lib/portable.mjs).
+  const perms = restrictRunFolder(runDir);
+  console.log(`${scenario.id} ${mode}: ${verdict.status}; bundle ${runDir}; permissions ${perms.status}`);
   // Exit codes: FAILED-STOP 2, FAIL 1, pass 0, ledger not finalized 4 (see lib/exit.mjs).
   return operatorExit({ status: verdict.status, ledgerFailure });
 }
@@ -608,7 +649,9 @@ function readPageState() {
 class RunLog {
   constructor(dir, redact, stamp, id, mode, maxSeconds) {
     this.redact = redact;
-    this.t0 = Date.now();
+    // Call-relative clock: one performance.now() anchor here (run start). See lib/callclock.mjs.
+    this.clock = createCallClock();
+    this.clock.anchor();
     this.events = [];
     this.lastMarkerMs = null;
     this.step = null; // the scenario step running now; every event carries it as step_id
@@ -616,10 +659,12 @@ class RunLog {
     writeFileSync(this.path, `# Harness transcript. ${id} ${mode}, run ${stamp}, limit ${maxSeconds}s. Agent speech is not transcribed; review the audio.\n`);
   }
   event(kind, data = {}) {
-    const epochMs = Date.now();
-    const t = Number(((epochMs - this.t0) / 1000).toFixed(2));
-    // epoch_ms: harness wall clock (UTC ms). step_id: the scenario step, for the ordering proof (lib/timing.mjs).
-    this.events.push({ t_s: t, epoch_ms: epochMs, step_id: this.step, kind, ...data });
+    const stamp = this.clock.stamp();
+    const epochMs = stamp.epoch_ms;
+    const t = Number((stamp.t_rel_ms / 1000).toFixed(2));
+    // T and t_rel_ms: call-relative offsets. epoch_ms: site clock, kept as the secondary field for the ordering proof.
+    // step_id: the scenario step (lib/timing.mjs).
+    this.events.push({ t_s: t, T: stamp.T, t_rel_ms: stamp.t_rel_ms, epoch_ms: epochMs, step_id: this.step, kind, ...data });
     if (MARKER_EVENT_KINDS.has(kind)) {
       this.lastMarkerMs = this.lastMarkerMs === null ? epochMs : Math.max(this.lastMarkerMs, epochMs);
     }

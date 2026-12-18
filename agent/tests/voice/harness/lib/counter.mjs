@@ -16,12 +16,14 @@ import { existsSync, readFileSync, renameSync, writeFileSync, openSync, closeSyn
 import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import { STOP_RULE_NAMES } from "./stoprules.mjs";
+import { AH_CAMPAIGN, AH_COST_EPSILON, LEGACY_CAMPAIGN_ID, roundUsd, roundMinutes } from "./campaigns.mjs";
 
 export class CallCapReached extends Error {}
 
 export const LEDGER_ENV = "ACC_VOICE_CALL_COUNTER";
+// Legacy campaign (acc-voice-phase1) only. The acc-ah-protocol campaign uses AH_CAMPAIGN (lib/campaigns.mjs).
 export const DEFAULT_CALL_CAP = 8;
-export const CAMPAIGN_ID = "acc-voice-phase1";
+export const CAMPAIGN_ID = LEGACY_CAMPAIGN_ID;
 export const FIRST_CALL_ID = "call1";
 export const FAILED_STOP = "FAILED-STOP";
 export const IN_PROGRESS = "IN_PROGRESS";
@@ -245,4 +247,208 @@ export function settleRun(path, reservationId, { stopRule = null, logComplete })
   if (stopRule) return finishReservation(path, reservationId, { status: FAILED_STOP, rule: stopRule });
   if (!logComplete) return holdReservation(path, reservationId, "worker log coverage not established");
   return finishReservation(path, reservationId, { status: DONE });
+}
+
+// ---- acc-ah-protocol campaign -------------------------------------------------------------------------
+// A separate ledger shape: `campaign: "acc-ah-protocol"`, cap 32, no call1 binding (the Azure Haven campaign
+// starts fresh), per-round counts, Gemini-active `minutes_used`, and `est_cost_usd`. Every reservation is
+// costed at its worst case before a token is minted: the scenario's cap in minutes at the planning rate, plus
+// any bounded extra charge. A reservation that would pass the US$5 stop line, the US$6 hard cap, the
+// 260-minute cap, or the round sub-cap is REFUSED (never skipped). FAILED-STOP entries count as calls.
+// Nothing here calls a provider.
+
+// Refused because the reservation would reach the US$5 stop line or the 260-minute cap. The campaign pauses for an
+// owner report. The call is not dispatched and is not counted.
+export class CampaignStopAndReport extends Error {}
+// Refused because the reservation would pass the US$6 hard cap. Never reached through a reservation.
+export class CampaignHardStop extends Error {}
+// Refused because rounds 1-3 already hold the per-round sub-cap of calls.
+export class RoundSubCapReached extends Error {}
+
+const AH_RATE = AH_CAMPAIGN.usdPerActiveMinute;
+
+// Returns the worst-case minutes and US$ for one call. The scenario cap must sit inside the AH range (6-10 min).
+export function ahWorstCase({ worstCaseSeconds, extraUsd = 0 }) {
+  if (!Number.isInteger(worstCaseSeconds) || worstCaseSeconds < AH_CAMPAIGN.minCallSeconds || worstCaseSeconds > AH_CAMPAIGN.maxCallSeconds) {
+    throw new Error(`scenario cap must be ${AH_CAMPAIGN.minCallSeconds}..${AH_CAMPAIGN.maxCallSeconds} seconds for ${AH_CAMPAIGN.id}; refusing`);
+  }
+  if (!Number.isFinite(extraUsd) || extraUsd < 0) throw new Error("bounded extra charge must be a non-negative number; refusing");
+  const minutes = roundMinutes(worstCaseSeconds / 60);
+  return { minutes, usd: roundUsd(minutes * AH_RATE + extraUsd), extraUsd: roundUsd(extraUsd) };
+}
+
+// Fail closed: the AH ledger must name the campaign, hold integer counts, and carry the AH cap.
+export function assertAhLedgerShape(state) {
+  if (state === null || typeof state !== "object" || Array.isArray(state)) {
+    throw new Error("call counter is malformed; refusing");
+  }
+  if (state.campaign !== AH_CAMPAIGN.id) throw new Error(`call counter is not a ${AH_CAMPAIGN.id} ledger; refusing`);
+  if (!Number.isInteger(state.calls) || state.calls < 0) throw new Error("call counter 'calls' must be a non-negative integer; refusing");
+  if (!Array.isArray(state.history)) throw new Error("call counter 'history' must be an array; refusing");
+  if (state.calls !== state.history.length) throw new Error("call counter is inconsistent (calls differs from history length); refusing");
+  if (state.cap !== AH_CAMPAIGN.hardCalls) throw new Error(`counter cap is ${state.cap}, expected ${AH_CAMPAIGN.hardCalls}; refusing`);
+  if (!Number.isFinite(state.minutes_used) || state.minutes_used < 0) throw new Error("call counter 'minutes_used' must be a non-negative number; refusing");
+  if (!Number.isFinite(state.est_cost_usd) || state.est_cost_usd < 0) throw new Error("call counter 'est_cost_usd' must be a non-negative number; refusing");
+}
+
+function withAhLedger(path, { refuseHalt }, fn) {
+  if (!existsSync(path)) throw new Error("call counter file does not exist; refusing");
+  if (refuseHalt && existsSync(haltPathFor(path))) throw new Error("campaign halted (halt marker present); refusing");
+  const release = acquireLock(path);
+  try {
+    const state = readCounter(path);
+    assertAhLedgerShape(state);
+    return fn(state);
+  } finally {
+    release();
+  }
+}
+
+// Read-only summary for the campaign runner and the cost report. Never writes.
+export function summarizeAhLedger(path) {
+  const state = readCounter(path);
+  assertAhLedgerShape(state);
+  const perRound = {};
+  for (let r = 1; r <= AH_CAMPAIGN.rounds; r++) perRound[r] = state.history.filter((h) => h && h.round === r).length;
+  return {
+    campaign: AH_CAMPAIGN.id,
+    calls: state.calls,
+    calls_remaining: AH_CAMPAIGN.hardCalls - state.calls,
+    per_round: perRound,
+    minutes_used: state.minutes_used,
+    minutes_remaining: roundMinutes(AH_CAMPAIGN.geminiMinutesCap - state.minutes_used),
+    est_cost_usd: state.est_cost_usd,
+    stop_and_report_usd_remaining: roundUsd(AH_CAMPAIGN.stopAndReportUsd - state.est_cost_usd),
+    halted: state.history.some((h) => h && (h.status === FAILED_STOP || h.status === IN_PROGRESS)),
+  };
+}
+
+// Reserves one acc-ah-protocol call. Refuses (throws, records nothing) when: the halt marker exists, an entry is
+// IN_PROGRESS, a FAILED-STOP entry exists, the 32-call cap is reached, the round sub-cap is reached (rounds 1-3),
+// the projected cost passes the US$5 stop line (CampaignStopAndReport) or the US$6 hard cap (CampaignHardStop), or
+// the projected Gemini minutes pass 260 (CampaignStopAndReport).
+// Returns { calls, reservationId, worst: { minutes, usd }, minutesUsed, estCostUsd }.
+export function reserveAhCall(path, { callId, round, worstCaseSeconds, extraUsd = 0, when = new Date().toISOString() }) {
+  if (typeof callId !== "string" || callId.length === 0) throw new Error("call id is required; refusing");
+  if (!Number.isInteger(round) || round < 1 || round > AH_CAMPAIGN.rounds) throw new Error(`round must be 1..${AH_CAMPAIGN.rounds}; refusing`);
+  const worst = ahWorstCase({ worstCaseSeconds, extraUsd });
+  return withAhLedger(path, { refuseHalt: true }, (state) => {
+    if (state.history.some((h) => h && h.status === IN_PROGRESS)) {
+      throw new Error("a reservation is in progress (another runner, or a run that did not finalize); refusing to reserve a call");
+    }
+    if (state.history.some((h) => h && h.status === FAILED_STOP)) {
+      throw new Error("call counter holds a FAILED-STOP entry; campaign halted for owner review; refusing to reserve a call");
+    }
+    if (state.calls >= AH_CAMPAIGN.hardCalls) throw new CallCapReached(`call cap ${AH_CAMPAIGN.hardCalls} reached; no further live calls`);
+    if (round < AH_CAMPAIGN.rounds) {
+      const used = state.history.filter((h) => h && h.round === round).length;
+      if (used >= AH_CAMPAIGN.roundSubCap) {
+        throw new RoundSubCapReached(`round ${round} sub-cap ${AH_CAMPAIGN.roundSubCap} reached; refusing (round ${AH_CAMPAIGN.rounds} may use the remainder)`);
+      }
+    }
+    const projectedUsd = roundUsd(state.est_cost_usd + worst.usd);
+    if (projectedUsd > AH_CAMPAIGN.hardStopUsd + AH_COST_EPSILON) {
+      throw new CampaignHardStop(`projected cost passes the US$${AH_CAMPAIGN.hardStopUsd} hard cap; call refused, not dispatched`);
+    }
+    if (projectedUsd > AH_CAMPAIGN.stopAndReportUsd + AH_COST_EPSILON) {
+      throw new CampaignStopAndReport(`projected cost reaches the US$${AH_CAMPAIGN.stopAndReportUsd} stop line; stop and report, call not dispatched`);
+    }
+    const projectedMinutes = roundMinutes(state.minutes_used + worst.minutes);
+    if (projectedMinutes > AH_CAMPAIGN.geminiMinutesCap + AH_COST_EPSILON) {
+      throw new CampaignStopAndReport(`projected Gemini-active minutes pass ${AH_CAMPAIGN.geminiMinutesCap}; stop and report, call not dispatched`);
+    }
+    const reservationId = randomUUID();
+    const entry = {
+      call: callId,
+      reservation_id: reservationId,
+      reserved_at: when,
+      status: IN_PROGRESS,
+      round,
+      worst_case_seconds: worstCaseSeconds,
+      worst_case_minutes: worst.minutes,
+      worst_case_usd: worst.usd,
+      extra_usd: worst.extraUsd,
+    };
+    const next = { ...state, calls: state.calls + 1, history: [...state.history, entry] };
+    writeLedger(path, next);
+    return { calls: next.calls, reservationId, worst: { minutes: worst.minutes, usd: worst.usd }, minutesUsed: next.minutes_used, estCostUsd: next.est_cost_usd };
+  });
+}
+
+// Finalizes one AH reservation by id. `minutes` is the measured Gemini-active time and is capped at the reserved
+// worst case. The charge is minutes x planning rate plus the reserved bounded extra. A FAILED-STOP keeps the call
+// counted and halts the campaign. A held entry (charged worst case) cannot be finalized here; the owner resolves it.
+export function finalizeAhReservation(path, reservationId, { status, rule = null, minutes = null, when = new Date().toISOString() }) {
+  if (typeof reservationId !== "string" || reservationId.length === 0) throw new Error("reservation id is required");
+  if (status !== DONE && status !== FAILED_STOP) throw new Error("unknown reservation status; refusing to finalize");
+  if (status === FAILED_STOP && !STOP_RULES.has(rule)) throw new Error("unknown stop rule; refusing to mark the call");
+  if (minutes !== null && minutes !== undefined && (!Number.isFinite(minutes) || minutes < 0)) {
+    throw new Error("measured minutes must be a non-negative number; refusing to finalize");
+  }
+  return withAhLedger(path, { refuseHalt: false }, (state) => {
+    const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
+    if (idx < 0) throw new Error("reservation id not found; refusing to finalize");
+    const held = state.history[idx];
+    if (held.status !== IN_PROGRESS) throw new Error("reservation is not in progress; refusing to finalize again");
+    if (held.charged_worst_case === true) throw new Error("reservation was held at worst case; owner resolution required, refusing to finalize");
+    // No measurement (null) charges the full reserved worst case: never an under-count.
+    const measured = minutes ?? held.worst_case_minutes;
+    if (measured > held.worst_case_minutes + AH_COST_EPSILON) throw new Error("measured minutes exceed the reserved worst case; refusing to finalize");
+    const m = roundMinutes(measured);
+    const usd = roundUsd(m * AH_RATE + held.extra_usd);
+    const stamp = status === FAILED_STOP ? { stopped_at: when, stop_rule: rule } : { finished_at: when };
+    const entry = { ...held, status, minutes: m, usd, ...stamp };
+    const next = {
+      ...state,
+      history: state.history.map((h, i) => (i === idx ? entry : h)),
+      minutes_used: roundMinutes(state.minutes_used + m),
+      est_cost_usd: roundUsd(state.est_cost_usd + usd),
+    };
+    writeLedger(path, next);
+    return { call: entry.call, minutes: m, usd, minutesUsed: next.minutes_used, estCostUsd: next.est_cost_usd };
+  });
+}
+
+// Charges the held reservation at its worst case and marks it, so an unresolved call is never under-counted.
+// Best effort: returns false when the ledger cannot be written (the halt marker is then the only protection).
+function chargeWorstCaseBestEffort(path, reservationId) {
+  try {
+    return withAhLedger(path, { refuseHalt: false }, (state) => {
+      const idx = state.history.findIndex((h) => h && h.reservation_id === reservationId);
+      if (idx < 0 || state.history[idx].status !== IN_PROGRESS || state.history[idx].charged_worst_case === true) return false;
+      const held = state.history[idx];
+      const entry = { ...held, charged_worst_case: true };
+      writeLedger(path, {
+        ...state,
+        history: state.history.map((h, i) => (i === idx ? entry : h)),
+        minutes_used: roundMinutes(state.minutes_used + held.worst_case_minutes),
+        est_cost_usd: roundUsd(state.est_cost_usd + held.worst_case_usd),
+      });
+      return true;
+    });
+  } catch {
+    return false;
+  }
+}
+
+// Settles the run's one AH reservation. A stop rule marks it FAILED-STOP. DONE requires log coverage and no stop.
+// Any other outcome, or a ledger that cannot be written, holds the reservation: the worst case is charged, a halt
+// marker is written, and the ledger refuses every later reservation. Never throws.
+export function settleAhRun(path, reservationId, { stopRule = null, logComplete, minutes, when = new Date().toISOString() }) {
+  const status = stopRule ? FAILED_STOP : (logComplete ? DONE : null);
+  try {
+    if (status === null) throw new Error("worker log coverage not established");
+    const fin = finalizeAhReservation(path, reservationId, { status, rule: stopRule, minutes: minutes ?? null, when });
+    return { recorded: true, halted: status === FAILED_STOP, haltMarker: null, ledgerMessage: `${status} recorded (${fin.minutes} min, US$${fin.usd})` };
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err).slice(0, 160);
+    const charged = chargeWorstCaseBestEffort(path, reservationId);
+    const halted = writeHaltMarker(path, { reason: "finalize failed", reservation_id: reservationId, outcome: status ?? "HELD", stop_rule: stopRule });
+    return {
+      recorded: false,
+      halted,
+      haltMarker: halted ? haltPathFor(path) : null,
+      ledgerMessage: `ledger NOT finalized: ${msg}; reservation stays IN_PROGRESS; worst case ${charged ? "charged" : "NOT charged (ledger unwritable)"}`,
+    };
+  }
 }
