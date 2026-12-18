@@ -109,7 +109,7 @@ def slot_id_field(*, required: bool = True) -> FakeField:
     return FakeField(parse, required=required)
 
 
-def choice(*values: str, strip: bool = False) -> FakeField:
+def choice(*values: str, strip: bool = False, required: bool = True) -> FakeField:
     def parse(value: Any) -> str:
         # kb-tkt-2 `api/ticket.py` `choice` strips before matching (`strip=True`).
         if strip and isinstance(value, str):
@@ -118,7 +118,7 @@ def choice(*values: str, strip: bool = False) -> FakeField:
             raise Refusal("invalid_request")
         return str(value)
 
-    return FakeField(parse, required=True)
+    return FakeField(parse, required=required)
 
 
 def integer(low: int, high: int, default: int) -> FakeField:
@@ -375,16 +375,17 @@ def _journal_probe(call: Call) -> Result:
 # --- tickets (docs/12 §2 `ticket.create_ticket` / `ticket.escalate`, OC-23) ----------------------
 
 # kb-tkt-2 `ticket_rules.py` CATEGORIES and CATEGORY_DEFAULTS (tier 3: category -> team, priority).
-# The keyword tiers (critical / sensitive / repeat terms) are not modelled. The caller never chooses
-# priority or team.
+# Every decision routes to Front Desk (expected-records.md section 1, C1).
+# The keyword tiers (critical / sensitive / repeat terms) are not modelled.
+# The caller never chooses priority or team.
 TICKET_CATEGORIES = ("faq", "booking", "billing_complaint", "ambiguous", "sensitive")
 ESCALATION = "escalation"  # internal category of a new `ticket.escalate` ticket
 CATEGORY_DEFAULTS = {
     "faq": ("Front Desk", "Low"),
     "booking": ("Front Desk", "Medium"),
-    "billing_complaint": ("Billing", "Medium"),
+    "billing_complaint": ("Front Desk", "Medium"),
     "ambiguous": ("Front Desk", "Medium"),
-    "sensitive": ("Privacy Review", "High"),
+    "sensitive": ("Front Desk", "High"),
     ESCALATION: ("Front Desk", "High"),
 }
 PRIORITIES = ("Low", "Medium", "High", "Urgent")
@@ -1685,6 +1686,7 @@ METHODS: dict[str, FakeMethod] = {
             "request_type": choice(*HANDOFF_BY_REQUEST_TYPE, strip=True),
             "summary": text(1, 140),
             "existing_ticket_id": text(1, 140, required=False),
+            "category": choice(*TICKET_CATEGORIES, strip=True, required=False),
         },
         _escalate,
         keyed=True,
