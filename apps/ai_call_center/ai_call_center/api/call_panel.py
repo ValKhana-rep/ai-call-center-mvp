@@ -32,6 +32,7 @@ from ai_call_center.boundary import (
 	log_action,
 	text,
 )
+from ai_call_center.boundary import _commit_audit
 
 TICKET = "HD Ticket"
 GRANT = "AI Handoff Grant"
@@ -89,6 +90,21 @@ def issue_capability(ticket_id: str, action: str, epoch: int) -> dict[str, Any]:
 	try:
 		_count_issuance()
 	except frappe.RateLimitExceededError:
+		# The boundary logs a throttle without an audit row (docs/12 P7, AI principals); hold-capability.md H13
+		# requires one for staff issuance, and the 429 rolls the request back, so it is written in its own
+		# committed transaction (nothing else has been written yet).
+		_commit_audit(
+			lambda: log_action(
+				action=req.method if req else "",
+				role=req.role if req else "",
+				result_code=RateLimited.code,
+				outcome=RateLimited.outcome,
+				reason="capability_rate_limited",
+				target_doctype=TICKET,
+				target_name=ticket_id[:140],
+				correlation_id=req.correlation_id if req else None,
+			)
+		)
 		raise RateLimited("capability_rate_limited") from None
 	if handoff.staff_refusal(user, fresh=True):
 		raise Forbidden(handoff.STAFF_NOT_AUTHORIZED)

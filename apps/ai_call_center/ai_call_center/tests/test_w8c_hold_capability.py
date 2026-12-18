@@ -384,6 +384,7 @@ class TestHoldCapability(HandoffTestCase):
 
 		response = self.issue(ticket, "hold", 3, label="touch")
 		self.assertEqual(response.status, 200, response.body)
+		frappe.db.rollback()  # end this connection's read snapshot: the request committed in another connection
 		refreshed = frappe.db.get_value("AI Session", name, "last_activity_at")
 		self.assertGreater(refreshed, old)
 		self.assertTrue(sessions.session_is_active(name))
@@ -462,7 +463,10 @@ class TestHoldCapability(HandoffTestCase):
 			call_staff_hold_soft_seconds=200,
 			call_staff_hold_hard_seconds=400,
 			call_max_minutes=20,
+			session_absolute_minutes=38,  # the floor for 20-minute calls: ceil((130000 + 1200000) / 60000) + 15
 		)  # a consistent set saves
+		with self.assertRaises(frappe.ValidationError):
+			self.save_settings(call_max_minutes=20, session_absolute_minutes=37)  # one below that floor
 
 	def test_unset_fields_fall_back_to_defaults(self) -> None:
 		for field, _default, _low, _high in contract.D04_FIELDS:
