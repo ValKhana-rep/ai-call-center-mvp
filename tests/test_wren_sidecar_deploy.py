@@ -60,9 +60,7 @@ def _block_lines(text: str, key: str) -> list[str]:
 
 def _sidecar_files() -> list[Path]:
     return [
-        path
-        for path in SIDECAR.rglob("*")
-        if path.is_file() and "node_modules" not in path.parts
+        path for path in SIDECAR.rglob("*") if path.is_file() and "node_modules" not in path.parts
     ]
 
 
