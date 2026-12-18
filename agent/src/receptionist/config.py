@@ -12,6 +12,8 @@ Two independent choices, both configuration-only; nothing here contacts a provid
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import hmac
 import ipaddress
 import os
@@ -22,6 +24,7 @@ from typing import Final, Literal
 from urllib.parse import urlsplit
 
 from receptionist.business_time import DEFAULT_BUSINESS_TIMEZONE, load_zone
+from receptionist.guest_admission import admission_key_bytes
 from receptionist.secrets import Secret
 
 LlmProvider = Literal["livekit-inference", "openrouter"]
@@ -435,6 +438,7 @@ class GuestTokenSettings:
     campaign: str
     ledger_path: str
     livekit_url: str
+    admission_key: Secret
 
     def __repr__(self) -> str:
         return (
@@ -468,6 +472,28 @@ def _call_origins(env: Mapping[str, str]) -> tuple[str, ...]:
     if len(origins) > HANDOFF_MAX_ORIGINS:
         raise ConfigError(f"ACC_CALL_ALLOWED_ORIGINS allows at most {HANDOFF_MAX_ORIGINS} origins")
     return tuple(origins)
+
+
+_HMAC_BLOCK_BYTES: Final = 64  # SHA-256 block size (RFC 2104)
+
+
+def _hmac_effective_key(key: bytes) -> bytes:
+    """The key HMAC-SHA256 actually uses (RFC 2104): a key longer than the block is replaced by
+    its SHA-256 digest, then every key is zero-padded to the block size. Two keys with the same
+    effective form are the same HMAC key, whatever their bytes."""
+    if len(key) > _HMAC_BLOCK_BYTES:
+        key = hashlib.sha256(key).digest()
+    return key.ljust(_HMAC_BLOCK_BYTES, b"\x00")
+
+
+def _livekit_signing_keys(secret: str) -> list[bytes]:
+    """The byte strings LiveKit may sign with for this API secret: its UTF-8 bytes, and its
+    base64url-decoded form when the text decodes cleanly. Every decoded form is kept, whatever
+    its length: zero-padding makes a short key equal to a longer key that ends in zero bytes."""
+    keys = [secret.encode("utf-8")]
+    with contextlib.suppress(ValueError):
+        keys.append(admission_key_bytes(secret, minimum=1))
+    return keys
 
 
 def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | None:
@@ -522,6 +548,29 @@ def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | No
     if not livekit_url.startswith(("wss://", "ws://", "https://", "http://")):
         raise ConfigError("LIVEKIT_URL must be a ws or wss URL")
 
+    # The campaign admission key (S1-3a): a secret file in RECEPTIONIST_SECRETS_DIR, loaded by the
+    # entrypoint. Messages name the variable, never a value.
+    admission_key = _required(env, "ACC_CALL_ADMISSION_KEY")
+    try:
+        admission_raw = admission_key_bytes(admission_key)
+    except ValueError:
+        raise ConfigError(
+            "ACC_CALL_ADMISSION_KEY must be base64url of at least 32 random bytes"
+        ) from None
+    livekit_secret = env.get("LIVEKIT_API_SECRET", "").strip()
+    # Separation is checked on the text AND on the effective HMAC key: the same key in another
+    # encoding, or a key that HMAC normalises to the same key (a trailing zero byte, or a key
+    # longer than the block and its SHA-256 digest), is the same key. Neither value ever reaches
+    # a message.
+    same_text = hmac.compare_digest(admission_key.encode("utf-8"), livekit_secret.encode("utf-8"))
+    admission_effective = _hmac_effective_key(admission_raw)
+    same_hmac_key = any(
+        hmac.compare_digest(admission_effective, _hmac_effective_key(key))
+        for key in _livekit_signing_keys(livekit_secret)
+    )
+    if same_text or same_hmac_key:
+        raise ConfigError("ACC_CALL_ADMISSION_KEY must be its own key")
+
     return GuestTokenSettings(
         origins=origins,
         trusted_proxies=tuple(proxies),
@@ -530,6 +579,7 @@ def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | No
         campaign=campaign,
         ledger_path=ledger_path,
         livekit_url=livekit_url,
+        admission_key=Secret(admission_key),
     )
 
 

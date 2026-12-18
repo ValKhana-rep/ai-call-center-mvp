@@ -12,10 +12,18 @@ import pytest
 
 from receptionist import guest_token
 from receptionist.call_binding import CallBinding, admit_call
+from receptionist.guest_admission import verify_admission
 from receptionist.guest_binding import GuestLedgerBinder
 from receptionist.guest_contract import AGENT_NAME, GLOBAL_MAX_CALL_S, RESERVATION_REF_PREFIX
 from receptionist.usage import UsageAggregate
-from tests.guest_support import CAMPAIGN, Clock, endpoint_for, ledger_at
+from tests.guest_support import (
+    ADMISSION_KEY_RAW,
+    CAMPAIGN,
+    Clock,
+    admission_token,
+    endpoint_for,
+    ledger_at,
+)
 
 OTHER_ROOM = "acc-call-" + "1" * 26
 
@@ -27,18 +35,18 @@ def _metadata(reservation_id: str, context_ref: str | None = None) -> str:
     )
 
 
-def _reserve(ledger: Any, clock: Clock, secret: str) -> Any:
-    return ledger.reserve(secret, campaign=CAMPAIGN, max_concurrent=1, now=clock())
+def _reserve(ledger: Any, clock: Clock, **fields: Any) -> Any:
+    claims = verify_admission(
+        admission_token(clock, **fields), ADMISSION_KEY_RAW, now=clock(), campaign=CAMPAIGN
+    )
+    return ledger.reserve(claims, campaign=CAMPAIGN, max_concurrent=1, now=clock())
 
 
 @pytest.fixture
 def claimed_call(tmp_path: Path) -> Any:
-    from tests.guest_support import admit
-
     clock = Clock()
     ledger = ledger_at(tmp_path, clock)
-    secret = admit(ledger, tmp_path, name="bind.txt")
-    reservation = _reserve(ledger, clock, secret)
+    reservation = _reserve(ledger, clock, kind="rerun", max_call_s=90)
     assert ledger.claim(
         reservation.id, room=reservation.room, agent_name=AGENT_NAME, job_id="job-1", now=clock()
     )
@@ -57,18 +65,18 @@ async def test_a_claimed_reservation_binds_to_its_room_and_identity(claimed_call
     assert binding.call_key == reservation.room
     assert binding.guest_identity == reservation.identity
     assert binding.reservation_id == reservation.id
-    assert binding.limit_s == float(min(reservation.reserved_minutes * 60, GLOBAL_MAX_CALL_S))
-    assert binding.admission_kind == "none"
+    # The admission's own cap (90 s) is tighter than its whole reserved minutes (120 s).
+    assert binding.limit_s == float(min(90, reservation.reserved_minutes * 60, GLOBAL_MAX_CALL_S))
+    assert binding.limit_s == 90.0
+    assert binding.admission_kind == "rerun"
     assert binding.minted_at is not None
     assert admit_call(reservation.room, binding) is binding
 
 
 async def test_an_unclaimed_reservation_is_refused(tmp_path: Path) -> None:
-    from tests.guest_support import admit
-
     clock = Clock()
     ledger = ledger_at(tmp_path, clock)
-    reservation = _reserve(ledger, clock, admit(ledger, tmp_path, name="unclaimed.txt"))
+    reservation = _reserve(ledger, clock)
     guest_token.activate(endpoint_for(ledger, clock))
     try:
         binder = GuestLedgerBinder(clock=clock)

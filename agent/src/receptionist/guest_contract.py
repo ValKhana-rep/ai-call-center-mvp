@@ -37,6 +37,8 @@ CONTEXT_CAP_BYTES: Final = 16384  # the fenced block body, fence lines excluded
 GUEST_BODY_MAX: Final = 65536  # request body; the shared handoff route keeps its own 1 KB check
 ADMISSION_MIN: Final = 16
 ADMISSION_MAX: Final = 2048
+# The request schema pattern of the admission (a compact JWS); used with fullmatch.
+ADMISSION_PATTERN: Final = r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
 PAGE_MAX: Final = 200
 HISTORY_MAX_TURNS: Final = 200
 TURN_MAX_CHARS: Final = 4000
@@ -48,18 +50,27 @@ CHAT_HEADER: Final = (
 )
 CHAT_FOOTER: Final = "<<<END_WREN_CHAT_HISTORY>>>"
 
-# --- durations, money and scenario caps ---------------------------------------------------------
-SCENARIO_CAP_MINUTES: Final[dict[str, int]] = {
-    "AH-01": 6,
-    "AH-02": 7,
-    "AH-03": 7,
-    "AH-04": 8,
-    "AH-05": 9,
-    "AH-06": 10,
-    "AH-07": 10,
-    "AH-08": 6,
-    "CANARY": 1,
-}
+# --- campaign admission (S1-3a: the HS256 JWT of campaign-admission.claims.schema.json) ---------
+ADMISSION_HEADER: Final[dict[str, str]] = {"alg": "HS256", "typ": "JWT"}
+ADMISSION_ISSUER: Final = "acc-harness"
+ADMISSION_AUDIENCE: Final = "acc-call-admission"
+ADMISSION_LEEWAY_S: Final = 5
+ADMISSION_MAX_LIFETIME_S: Final = 300  # exp <= iat + 300
+KIND_PROTOCOL: Final = "protocol"
+KIND_RERUN: Final = "rerun"
+KIND_CANARY: Final = "canary"  # round 0: the preflight dispatch
+ADMISSION_KINDS: Final = frozenset({KIND_PROTOCOL, KIND_RERUN, KIND_CANARY})
+SCENARIO_CANARY: Final = "canary"
+ADMISSION_SCENARIOS: Final = frozenset(
+    {"AH-01", "AH-02", "AH-03", "AH-04", "AH-05", "AH-06", "AH-07", "AH-08", SCENARIO_CANARY}
+)
+ADMISSION_MAX_CALL_S_MIN: Final = 60
+ADMISSION_MAX_CALL_S_MAX: Final = 600
+ADMISSION_ROUND_MAX: Final = 4
+ADMISSION_KEY_MIN_BYTES: Final = 32
+CAMPAIGN_MAX_RERUNS: Final = 2  # owner ruling O-C; protocol + canary cap = CAMPAIGN_MAX_CALLS - 2
+
+# --- durations, money and call caps -------------------------------------------------------------
 GLOBAL_MAX_CALL_S: Final = 900  # production maximum; tests lower it explicitly
 # Reservation terms of call-token-api.md section 6 (integer micro-dollars; US$1 = 1,000,000).
 AUDIO_MICROS_PER_MIN: Final = 23_000  # US$0.005 in + US$0.018 out, as if the model spoke all along
@@ -70,6 +81,10 @@ MAX_TURNS_CAP: Final = 40  # max_model_turns = min(40, ceil(4 x minutes))
 MAX_TURNS_PER_MINUTE: Final = 4
 CONTEXT_TRIGGER_TOKENS: Final = 10_000  # Gemini context-window compression trigger
 WREN_RESERVE_MICROS: Final = 20_000  # wren_reserve_per_run, campaign admissions (default US$0.02)
+# Measured settlement prices (call-token-api.md section 6, PRICING-2026-12-18; integer micros).
+AUDIO_IN_MICROS_PER_TOKEN: Final = 3  # US$3.00 per 1M, every input token (section 6)
+AUDIO_OUT_MICROS_PER_TOKEN: Final = 12  # US$12.00 per 1M
+TEXT_OUT_HALF_MICROS_PER_TOKEN: Final = 9  # US$4.50 per 1M = 9 half-micros; ceiling at the end
 
 # --- campaign defaults (acc-ah-protocol) --------------------------------------------------------
 CAMPAIGN_HARD_CAP_MICROS: Final = 7_500_000  # US$7.50
