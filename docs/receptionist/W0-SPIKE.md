@@ -10,13 +10,13 @@ Pinned versions used (from `agent/pyproject.toml` and `agent/uv.lock`): `livekit
 
 | Question | Result |
 | --- | --- |
-| B-prime (resident supervisor) feasible on livekit-agents 1.8.12? | **Yes, by source (items 1.a to 1.d CONFIRMED).** Choose B-prime, keep Option B as fallback. The second session was not run live here, so the first CI probe of W8a must prove it with the SDK's own test harness. |
-| Seeded context accepted by Gemini Live? | The plugin sends prior chat as client content on connect (CONFIRMED in source). Provider acceptance on `gemini-3.8-live` is STILL UNVERIFIED until a live call. |
-| Plan-changing findings | (1) A second `AgentSession` is non-primary, so job shutdown will not close it unless the supervisor registers its own shutdown callback. (2) `gemini-3.8-live` is labelled "previous-generation" by Google and its connection limit is not stated; Google documents about 10 minutes for earlier models, and `voice.py` sets no compression, so a 15-minute production call crosses both limits. (3) The Helpdesk bell rewrite is avoided by leaving `document_type`/`document_name` empty and using the built-in `Alert` notification type, which Frappe already excludes from e-mail. (4) The planning rate of US$0.020/min is below the published worst case of US$0.023/min; the US$6 cap still holds, barely. |
+| B-prime (resident supervisor) feasible on livekit-agents 1.8.12? | **Feasible by source; not proven.** Choose B-prime, keep Option B as fallback. The Council B′ items are reported individually: (1) a second `AgentSession` after `aclose()` in the same job, (2) the job staying connected with no session, and (3) `RoomIO` rebinding to the pinned identity are each **confirmed by source; offline same-job restart/rebind probe pending in W8a** (no probe was run). (4) Gemini accepting seeded history: **plugin sends history: confirmed by source; provider acceptance: OPEN pending the first live call.** Dispatch metadata is a separate item (1.d), not one of the four. The W8a probe must prove items 1 to 3 with the SDK's own test harness. |
+| Seeded context accepted by Gemini Live? | Plugin sends history: confirmed by source. Provider acceptance: OPEN pending the first live call (`gemini-3.8-live`). |
+| Plan-changing findings | (1) A second `AgentSession` is non-primary, so job shutdown will not close it unless the supervisor registers its own shutdown callback. (2) `gemini-3.8-live` is labelled "previous-generation" by Google and its connection limit is not stated; Google documents about 10 minutes for earlier models, and `voice.py` sets no compression, so a 15-minute production call crosses both limits. (3) The Helpdesk bell rewrite is avoided by leaving `document_type`/`document_name` empty and using the built-in `Alert` notification type, which Frappe already excludes from e-mail; the Helpdesk SPA bell is a separate surface (see 6.c). (4) Cost: the US$0.023/min figure is an audio-only estimate, not a bound, because Live models reprocess and bill prior context on each turn. The owner's 2026-12-18 ruling sets a US$7.50 hard cap, stop-and-report at US$6.50, and 300 Gemini-active minutes. The hard-cap verdict is OPEN until a defensible per-call upper bound is measured on the first counted call (see section 7). |
 
 ## 1. livekit-agents 1.8.12 (B-prime items)
 
-### 1.a Second `AgentSession` after `aclose()` of the first, same job: CONFIRMED (source)
+### 1.a Second `AgentSession` after `aclose()` of the first, same job: confirmed by source; offline same-job restart/rebind probe pending in W8a
 
 Evidence:
 - `voice/agent_session.py:950-951`: `start()` returns immediately only `if self._started`. `_aclose_impl` sets `self._started = False` (`:1365`, and again in `finally` at `:1382`) and nulls `_room_io` (`:1379`). A fresh `AgentSession` instance is not blocked by the closed one.
@@ -24,12 +24,17 @@ Evidence:
 - Non-primary means no `SessionHost` (`:992`, `hosting = is_primary and ...`); the repo already passes `session_host=False`.
 
 Consequences:
-- **Shutdown gap (important).** `ipc/job_proc_lazy_main.py:489-490` closes only `_job_ctx._primary_agent_session` at job shutdown. That is the first, already-closed session, and `_aclose_impl` returns at once when not started (`agent_session.py:1346-1347`). A second session is never closed by the SDK at job end. The supervisor must register `ctx.add_shutdown_callback(...)` (`job.py:644`) that closes whichever session is live, and the usage line in the existing shutdown callback (`agent.py:619-640`) must read the live session, not only the first.
+- **Shutdown gap (important).** `ipc/job_proc_lazy_main.py:489-490` closes only `_job_ctx._primary_agent_session`, which is the first session and is already closed; `_aclose_impl` returns at once when not started (`agent_session.py:1346-1347`). The SDK therefore never closes a second session at job end. The supervisor registers one shutdown callback (`ctx.add_shutdown_callback`, `job.py:644`) that runs this ordered cleanup path:
+  1. close the active session, which may be non-primary;
+  2. aggregate `CallUsage` across all sessions, not only the first (the existing usage line in the shutdown callback at `agent.py:619-640` must read the live session);
+  3. close the shared clients.
+
+  The pinned SDK disconnects the room before it runs shutdown callbacks, and separate callbacks run concurrently. Separate callbacks could therefore race ACC's usage and cleanup callback, so all three steps stay in this single callback. The offline probe W8a must run asserts this order.
 - `ctx.make_session_report` and `_on_session_end` (`job.py:354,461`) look at the primary session only. The repo does not use them (recording is off); keep it that way.
 - Every per-session object the repo builds around the session (`CallUsage`, the `closing` watch, `ConversationHold`, caller-channel `guard_notify`) must be rebuilt per session. RPC handlers registered on `ctx.room.local_participant` persist across sessions and must be re-pointed rather than registered twice in W8a.
 - `agent.py:610-612` calls `ctx.shutdown` on a voice-provider error. Under B-prime a provider error in the second session must route into the supervisor's recovery-failed path instead.
 
-### 1.b Job stays connected to the room with no `AgentSession` and without `ctx.shutdown`: CONFIRMED (source)
+### 1.b Job stays connected to the room with no `AgentSession` and without `ctx.shutdown`: confirmed by source; offline same-job restart/rebind probe pending in W8a
 
 Evidence:
 - The job ends only through `_shutdown_fut` (awaited at `ipc/job_proc_lazy_main.py:450`), which is set by: room `disconnected` (`:315-319`), `ctx.shutdown` (`:335-339`), a parent shutdown message (`:272-274`), or an entrypoint crash (`:411-440`). An entrypoint that returns only logs a warning if neither `connect` nor `shutdown` was called (`:438-446`). Here `ctx.connect()` is called (`agent.py:661`), so there is no warning and no shutdown.
@@ -38,7 +43,7 @@ Evidence:
 - Today's handoff path ends the job: `agent.py:700` passes `leave=lambda: ctx.shutdown(...)`. B-prime removes that call; the supervisor ends the job (`delete_room` or `ctx.shutdown`) at the real end of the call.
 - Caution: an entrypoint that returns is permitted, but background tasks must be anchored. Safest is for the entrypoint to `await` the supervisor's done future, so an unhandled exception fails the job closed (`:411-440`).
 
-### 1.c `RoomIO` / room input bound to a specific participant identity for the new session: CONFIRMED (source)
+### 1.c `RoomIO` / room input bound to a specific participant identity for the new session: confirmed by source; offline same-job restart/rebind probe pending in W8a
 
 Evidence:
 - Pre-binding at start: `RoomOptions.participant_identity` (`voice/room_io/types.py:125`; deprecated input options at `:260`), consumed in `RoomIO.__init__` (`room_io.py:63-69`). Candidates are filtered by it in `_on_participant_connected` (`:435-454`, identity check at `:439-441`).
@@ -55,7 +60,7 @@ Evidence:
 - Doc (https://docs.livekit.io/agents/server/agent-dispatch/, retrieved 2026-12-18): metadata "limited to 512 KiB"; explicit dispatch metadata is "available in the `JobContext`". Token-borne dispatch (`roomConfig.agents`) applies only when the room is first created: "If the room already exists, the token's dispatch configuration is ignored."
 - Distinct from `JobAcceptArguments.metadata` (`job.py:148`), which is the agent participant's own metadata. The repo reads neither today.
 
-Consequence: pass only an opaque context reference in dispatch metadata (Q18), read it with `json.loads(ctx.job.metadata)` and treat it as server-signed input; do not rely on token-embedded dispatch for a second dispatch into an existing room (Option B or any re-dispatch must call `create_dispatch`). B-prime needs no second dispatch.
+Consequence: pass only an opaque context reference in dispatch metadata (Q18). `ctx.job.metadata` is an opaque string: `json.loads` gives no integrity or authorization, so the server must resolve the context reference and validate it against the admitted room and call before use (LiveKit agent dispatch API: https://docs.livekit.io/reference/agents/agent-dispatch-service-api/). Do not rely on token-embedded dispatch for a second dispatch into an existing room (Option B or any re-dispatch must call `create_dispatch`). B-prime needs no second dispatch.
 
 ### 1.e `lk.agent.state` attribute: CONFIRMED (source)
 
@@ -66,10 +71,10 @@ Consequence: pass only an opaque context reference in dispatch metadata (Q18), r
 ### Decision: B-prime or B
 
 **B-prime (resident supervisor) is feasible; adopt it, with Option B as the fallback.** Reasons:
-1. All four SYNTHESIS section 3 items pass by source: second `AgentSession` (1.a), job stays with no session (1.b), `RoomIO` re-bind to a pinned identity (1.c), seeded context (2.c).
+1. The four SYNTHESIS section 3 items are confirmed by source, with live or offline proof still pending: second `AgentSession` (1.a), job stays with no session (1.b), `RoomIO` re-bind to a pinned identity (1.c; offline probe pending in W8a), and seeded context (2.c; provider acceptance OPEN until the first live call).
 2. It is the only design where something server-side outlives the AI session to enforce grace, hold limits, maximum duration and the final call log.
-3. Fallback trigger: a W8a CI probe fails (second session start under `livekit/agents/testing.py`), or Gemini rejects seeded history on a live canary. Under B the long-lived worker HTTP process owns the timers.
-4. Residual risks to carry into W8a: shutdown callback for the second session (1.a), stale `lk.agent.state` (1.b), per-session objects rebuilt (1.a), `close_on_disconnect` interplay (1.c), and the `ctx.shutdown` calls at `agent.py:612,700` rerouted.
+3. Fallback trigger: a W8a CI probe fails (second session start under `livekit/agents/testing.py`), or Gemini rejects seeded history on the first counted live call (round-1 AH-01). Under B the long-lived worker HTTP process owns the timers.
+4. Residual risks to carry into W8a: shutdown callback for the second session and its ordered cleanup path (1.a), stale `lk.agent.state` (1.b), per-session objects rebuilt (1.a), `close_on_disconnect` interplay (1.c), and the `ctx.shutdown` calls at `agent.py:612,700` rerouted.
 
 ## 2. Gemini Live via livekit-plugins-google 1.8.12, model `gemini-3.8-live`
 
@@ -81,7 +86,7 @@ Model status (official, retrieved 2026-12-18, https://aistudio.google.com/docs/m
 - Plugin behaviour: on `go_away` it only sets `_session_should_close` and logs a warning with the comment "this isn't a seamless reconnection just yet" (`realtime_api.py:1444-1445,1872-1877`); `_main_task` then reconnects (`:1056-1110`).
 - This repo (`agent/src/receptionist/voice.py:63-82`) passes **no** `context_window_compression`, though the plugin supports it (`realtime_api.py:200,1522`).
 
-Consequence: test-ledger caps of 6 to 10 minutes and the 15-minute production maximum sit on or past the documented 10-minute connection and 15-minute audio-only limits. Before round 1: enable sliding-window compression, rely on resumption (2.b), and run a canary that exceeds 10 minutes of Gemini-active time (or the longest scenario), with the ledger counting each reconnect as part of the same call. B-prime splits Gemini time at the staff segment but does not remove the need.
+Consequence: the 6 to 10 minute scenario caps and the 15-minute production maximum sit on or past the documented 10-minute connection and 15-minute audio-only limits. Before round 1: enable sliding-window compression and rely on resumption (2.b). There is no separate canary. Connection-longevity evidence comes only from the planned scenarios within their existing 6 to 10 minute caps, and the ledger counts each reconnect as part of the same call. If no scenario reaches 10 minutes of Gemini-active time, behaviour beyond 10 minutes stays UNVERIFIED, and any longer test needs separate owner approval. B-prime splits Gemini time at the staff segment but does not remove the need.
 
 ### 2.b Session resumption: CONFIRMED (source); window per provider doc
 
@@ -89,12 +94,12 @@ Consequence: test-ledger caps of 6 to 10 minutes and the 15-minute production ma
 - Validity: Google says handles are "valid for 2 hours after the last session's termination" (`gemini-4-live` and earlier); Firebase gives 2 hours for the Gemini Developer API.
 - Consequence for B-prime: do not reuse a handle across the AI/staff boundary. A resumed session would restore pre-transfer model state, including verification context, rather than the server-read state plus redacted summary the Council requires. Seed a fresh session (2.c).
 
-### 2.c Seeding a new session with prior context or instructions: CONFIRMED in source; provider acceptance STILL UNVERIFIED (live)
+### 2.c Seeding a new session with prior context or instructions: plugin sends history confirmed by source; provider acceptance OPEN pending the first live call
 
 - Instructions: `Agent(instructions=...)` becomes `system_instruction` in the connect config (`realtime_api.py:1496-1498`). The plugin drops `system`/`developer` roles from chat history and says to use instructions instead (`update_chat_ctx` `:726-740`, initial context `:1111-1127`). Put the fenced redacted summary in the instructions or as a `user`-role first turn, not as a `system` chat message.
 - Prior turns: on a fresh connect the plugin sends the chat context as client content (`send_client_content`, `realtime_api.py:1176-1182`) after `to_provider_format` with `inject_dummy_user_message=False` (`:1150-1160`). For Gemini API models other than 2.5 it enables `history_config.initial_history_in_client_content` and replays tool history (`:582-585`, `:1473-1477`). Google's session page notes `send_client_content` with `turn_complete=False` "appends background context without changing the preamble or starting a turn".
 - Mid-session `send_context_update` is Vertex-only for `3.8` in this plugin (`_supports_context_update`, `:110-111`); this repo uses `vertexai=False` (`voice.py:68`). A change needs a new session, which B-prime does anyway.
-- Consequence: build the seed as a `ChatContext` (last N turns, user/model roles only) plus the fenced summary in the instructions. Verify with one short live canary before round 1 (counted inside the 34 dispatches).
+- Consequence: build the seed as a LiveKit `ChatContext` with only the roles `user` and `assistant` (last N turns), because the Google formatter maps `assistant` to `model`, plus the fenced summary in the instructions. Verify on the first counted call (round-1 AH-01). There are no separate canaries; that call is one of the 34 dispatches.
 
 ## 3. LiveKit access tokens (livekit-api 1.2.3, Python)
 
@@ -176,32 +181,34 @@ Acceptance test on the pinned version: insert through the ACC helper, read back 
 `NotificationLog.after_insert` (`frappe/desk/doctype/notification_log/notification_log.py:60-69`) publishes the realtime event, marks the user unseen, and calls `send_notification_email` only if `is_email_notifications_enabled_for_type(for_user, type)` and an outgoing account exists. That function returns `False` early when the type is in `get_skip_email_types()` (`notification_settings.py:83-85`), which reads the hook `notification_skip_email_types` (`notification_log.py:95-97`). **Frappe's own `hooks.py:104` sets `notification_skip_email_types = ["Alert"]`** (and `notification_self_notify_types = ["Alert"]` at `:109`). So `type="Alert"` never e-mails, whatever the per-user preference, which meets the Council's "must not depend on a per-user preference". `Alert` is a built-in Notification Type that cannot be deleted (`notification_type.py:14-21,40`).
 - Use a synchronous `frappe.get_doc({...}).insert(ignore_permissions=True)` from the ACC method (one per eligible recipient) rather than `enqueue_create_notification` (`notification_log.py:133-163`), which defers to a background job and silently skips users with notifications disabled (`_get_user_ids`, `:194-198`). Decide in W7 whether skipping disabled users is wanted and check `is_notifications_enabled` explicitly.
 - Keep the planned Email Queue backstop test: it guards against a later Frappe change that removes the skip.
-- STILL UNVERIFIED: how Helpdesk SPA (`/helpdesk`) lists render an `Alert`-typed log. Not required (O-5: SPA staff reach the call through the Desk bell); check in the W7 Playwright pass.
+- Helpdesk SPA bell (`/helpdesk`): it has its own click handler. It ignores `link` and needs both ticket reference fields (`document_type` and `document_name`), which this design leaves empty. So clicking the alert in the SPA bell cannot open the Desk form. The O-5 acceptance gate uses the Desk bell. The SPA bell's behaviour is to be verified in the W7 Playwright pass and recorded there; this spike did not verify it.
 
 ## 7. Pricing and cost model
 
-Full quotations are in `PRICING-2026-12-18.md`. Recompute of SYNTHESIS section 4:
+Full quotations and arithmetic are in `PRICING-2026-12-18.md`. Owner ruling of 2026-12-18, newer than the pricing capture: the live-call budget is a US$7.50 hard cap, stop-and-report at US$6.50, and 300 Gemini-active minutes. This replaces US$6 and 260. Protocol: 32 protocol calls, plus up to 2 pre-authorised re-runs only for infrastructure or harness failures, so 34 is the absolute maximum. There are no separate canary calls; round-1 AH-01 is the counted canary.
 
 | Quantity | Value |
 | --- | --- |
 | Paid rate, audio in | US$0.005 per min (Google, retrieved 2026-12-18) |
 | Paid rate, audio out | US$0.018 per min |
-| Worst case (model speaks the whole time) | US$0.023 per min |
-| 260 Gemini-active min at the US$0.020 planning rate | US$5.20 |
-| 260 min at US$0.023 | **US$5.98** |
-| Minutes at which US$5.00 (stop line) is reached at US$0.023 | 217 |
-| Minutes at which US$6.00 (hard cap) is reached at US$0.023 | 260.9 |
-| 252 min (63 per round, 4 rounds) at US$0.023 | US$5.80 |
-| Two 60 s canaries | US$0.046 (SYNTHESIS: about US$0.04) |
+| Audio-only estimate, model speaks the whole time | US$0.023 per min (estimate, not a bound) |
+| 300 min at the audio-only estimate | US$6.90 |
+| Minutes at which the US$6.50 stop-and-report line is reached at US$0.023 | 282.6 |
+| Minutes at which the US$7.50 hard cap is reached at US$0.023 | 326.1 |
+| Expected, AI speaking 40 to 60 percent (audio-only) | US$3.66 to US$4.74 for 300 min |
+| Ceiling of 34 calls at 10 min each | 340 min, above 300, so the 300-minute cap binds |
+| Prior-context re-billing per Live turn | not in the audio-only figure; unmeasured |
 
-Does the model hold? **For the hard cap, yes, with almost no headroom; the US$0.020 planning rate is below the published worst case.** The US$6.00 cap is respected only if every Gemini-active minute costs no more than US$0.0231; at the published maximum it is US$5.98. Expected spend with the AI speaking 40 to 60 percent of active time is US$0.0122 to US$0.0158 per min, or US$3.2 to US$4.1 for 260 minutes (SYNTHESIS expects US$2.5 to US$3.1, which corresponds to roughly 200 active minutes). The ledger should reserve at US$0.023 per minute and prefer measured token usage; the owner should know that a worst-case reservation reaches the US$5.00 stop line at 217 minutes. `gemini-3.8-live` is "previous-generation"; the recommended successor `gemini-live-1` has the same paid per-minute figures, so a model change would not move the cost. How the Live API bills context re-processed per turn is not stated on the pricing page: STILL UNVERIFIED, covered by measuring `usage` on the first canary.
+Does the cap hold? **OPEN.** The US$0.023 figure is an audio-only estimate. Live models reprocess and bill prior context on each turn (https://aistudio.google.com/docs/live-api/best-practices#pricing-billing; pricing: https://aistudio.google.com/docs/pricing#gemini-3.8-live). The ledger reservation must therefore account for cumulative token usage plus the other shared-ledger costs: Wren chat, pre-rendered-line TTS, and any fallback TTS. Reserve before each turn, reconcile to measured usage, and keep stop-and-report at US$6.50. The hard-cap verdict stays OPEN until a defensible per-call upper bound is measured on the first counted call (round-1 AH-01).
 
-LiveKit Cloud Build: 5 concurrent agent sessions, 100 participants, hard caps with no overage ("After you exceed it, new requests fail rather than incurring overage charges"). Agent-session minutes are defined as time for "an agent deployed to LiveKit Cloud"; whether a self-hosted worker's time is metered is STILL UNVERIFIED, but even if it is counted, 252 call minutes plus 34 sessions (10 s minimum each) stay well under 1,000. Participant minutes: about 3 participants x 252 min = 756, under 5,000.
+`gemini-3.8-live` is "previous-generation"; the recommended successor `gemini-live-1` has the same paid per-minute figures, so a model change would not move the audio-only cost. Whether a model change would alter prior-context billing is not stated on the pricing page: STILL UNVERIFIED.
+
+LiveKit Cloud Build: 5 concurrent agent sessions, 100 participants, hard caps with no overage ("After you exceed it, new requests fail rather than incurring overage charges"). Agent-session minutes are defined as time for "an agent deployed to LiveKit Cloud"; whether a self-hosted worker's time is metered is STILL UNVERIFIED, but even if it is counted, 300 call minutes plus up to 34 short sessions (10 s minimum each) stay well under 1,000. Participant minutes: about 3 participants x 300 min = 900, under 5,000.
 
 ## Open items
 
-1. W8a first test: a second-session probe under the SDK testing harness; failure means Option B.
-2. Gemini: enable context-window compression; run a canary beyond 10 minutes on `gemini-3.8-live`, or decide with the owner to move to `gemini-live-1` (needs a plugin allow-list check, since it is not in `KNOWN_GEMINI_API_MODELS`).
+1. W8a first test: a second-session probe under the SDK testing harness, which also asserts the ordered cleanup path in 1.a (close the active session, aggregate usage across all sessions, then close the shared clients); failure means Option B.
+2. Gemini: enable context-window compression; no separate canary: longevity beyond 10 minutes is tested only if a planned scenario reaches it, and any longer test needs owner approval. Or decide with the owner to move to `gemini-live-1` (needs a plugin allow-list check, since it is not in `KNOWN_GEMINI_API_MODELS`).
 3. Guest RPC versus `can_publish_data=False`: verify in W3.
 4. Set `can_update_own_metadata=False` explicitly in all minted tokens.
 5. Tailscale: confirm the installed version supports the non-443 HTTPS listener and capture forwarded headers.
