@@ -26,9 +26,9 @@ class AICallTranscript(ProtectedDocument):
 		guard_protected_write(self, "rename")
 		frappe.throw(_("AI Call Transcript cannot be renamed."))
 
-	def validate_share(self, docshare) -> None:  # noqa: ARG002 - always refused, no exception (docshare.py:39)
-		# The base class already refuses every share; this override keeps the refusal explicit for this DocType.
-		frappe.throw(_("AI Call Transcript records cannot be shared."), frappe.PermissionError)
+	def validate_share(self, docshare) -> None:
+		# Delegates to the base refusal so every refused share is recorded for the durable audit (P9).
+		super().validate_share(docshare)
 
 	def before_print(self, *args, **kwargs) -> None:  # noqa: ARG002 - printview.py calls this for every print
 		frappe.throw(frappe._("AI Call Transcript records cannot be printed."), frappe.PermissionError)
