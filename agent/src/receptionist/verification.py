@@ -24,7 +24,9 @@ the model, a tool schema, a tool result, a repr or a log line.
 
 from __future__ import annotations
 
+import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final, Literal
@@ -40,6 +42,8 @@ from receptionist.contract import (
 )
 from receptionist.frappe_client import FrappeClient, new_idempotency_key
 from receptionist.secrets import Secret
+
+logger = logging.getLogger("receptionist.verification")
 
 VERIFY_METHOD: Final = "verification.verify_customer"
 READ_METHOD: Final = "verification.read_verification_token"
@@ -212,13 +216,19 @@ class VerificationEntry:
     """
 
     def __init__(
-        self, trusted: FrappeClient, state: VerificationState, *, clock: Clock = utc_now
+        self,
+        trusted: FrappeClient,
+        state: VerificationState,
+        *,
+        clock: Clock = utc_now,
+        on_code: Callable[[Secret], None] | None = None,
     ) -> None:
         if trusted.principal != TRUSTED_RUNTIME_PRINCIPAL:
             raise ValueError("verification entry needs the trusted-runtime principal")
         self._trusted = trusted
         self._state = state
         self._clock = clock
+        self._on_code = on_code
         self._ref = uuid.uuid4().hex
 
     def pending(self) -> EntryView | None:
@@ -239,7 +249,10 @@ class VerificationEntry:
             READ_METHOD, {"challenge_id": challenge.challenge_id.reveal()}
         )
         code = outcome.data.get("verification_token") if outcome.succeeded else None
-        return code if isinstance(code, Secret) else None
+        if isinstance(code, Secret):
+            self._note(code)
+            return code
+        return None
 
     async def submit(self, code: str) -> EntryResult:
         """Check the code the caller entered. The server compares it and counts failures."""
@@ -259,6 +272,7 @@ class VerificationEntry:
                 challenge.last = "expired"
                 return "expired"
             entered = Secret(text)
+            self._note(entered)
         # else: an earlier completion's outcome is open; replay it (same key, same request) so the
         # server returns the rotated credential instead of verifying twice.
         if challenge.executing:
@@ -302,6 +316,15 @@ class VerificationEntry:
         challenge.last = "not_accepted"
         return "rejected"
 
+    def _note(self, code: Secret) -> None:
+        """Hand a code to the call hook (the transcript redaction). Never affects the result."""
+        if self._on_code is None:
+            return
+        try:
+            self._on_code(code)
+        except Exception as exc:
+            logger.warning("code hook failed (%s)", type(exc).__name__)
+
     def _adopt(self, data: dict[str, Any]) -> bool:
         """Bind the rotated credential and the verification expiry in one step."""
         token = data.get("session_token")
@@ -336,11 +359,14 @@ class VerificationRuntime:
         trusted: FrappeClient | None = None,
         *,
         clock: Clock = utc_now,
+        on_code: Callable[[Secret], None] | None = None,
     ) -> None:
         if trusted is not None and trusted.session is not client.session:
             raise ValueError("the trusted-runtime client must share the conversation's session")
         self.state = VerificationState()
         self.tools = VerificationTools(client, self.state, clock=clock)
         self.entry = (
-            VerificationEntry(trusted, self.state, clock=clock) if trusted is not None else None
+            VerificationEntry(trusted, self.state, clock=clock, on_code=on_code)
+            if trusted is not None
+            else None
         )

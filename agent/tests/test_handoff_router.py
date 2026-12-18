@@ -798,9 +798,12 @@ async def test_a_call_that_ends_while_it_waits_for_a_closing_listener_never_regi
 def test_the_entrypoint_stops_registering_once_the_call_is_shutting_down() -> None:
     import inspect
 
+    from receptionist import call_wiring
+
     source = inspect.getsource(agent_module.receptionist_session)
-    assert "closed=lambda: shutting_down" in source
-    assert "shutting_down = True" in source
+    assert "closed=lambda: shutdown.closing" in source
+    # The flag lives on the shutdown object, which sets it before anything else runs.
+    assert "self.closing = True" in inspect.getsource(call_wiring.CallShutdown.__call__)
 
 
 # --- a cancelled candidate never aborts another call's valid join ---------------------------------

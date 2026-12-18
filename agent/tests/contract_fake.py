@@ -1413,6 +1413,31 @@ def _log_call_checks(call: Call) -> None:
         raise Refusal("policy_refused")
 
 
+def object_field() -> FakeField:
+    """A JSON object (the event data is a closed table, checked by the server rules)."""
+
+    def parse(value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise Refusal("invalid_request")
+        return value
+
+    return FakeField(parse, required=True)
+
+
+def _record_call_event(call: Call) -> Result:
+    """`calls.record_call_event` (events.md section 3): runtime only, session-bound, unkeyed. The
+    first write of a seq is recorded; any replay of it answers `recorded: false`."""
+    site, fields = call.site, call.fields
+    state = _session(call)
+    assert call.session_name is not None
+    del state
+    key = (call.session_name, fields["seq"])
+    if key in site.call_events:
+        return Result("ok", {"recorded": False})
+    site.call_events[key] = fields["event"]
+    return Result("ok", {"recorded": True})
+
+
 def _log_call(call: Call) -> Result:
     """`AI Trusted Runtime` only (role check in METHODS; owner decision C-09)."""
     site, fields = call.site, call.fields
@@ -1437,6 +1462,122 @@ def _log_call(call: Call) -> Result:
     site.call_logs[call.session_name] = log
     site.writes += 1
     return Result("committed", {"call_log_id": log.call_log_id})
+
+
+# --- call transcript (S1-8; transcripts.md sections 3-4; PR #95 `api/transcripts.py`) ------------
+
+TRANSCRIPT_CALL_PREFIX = "acc-call-"
+TRANSCRIPT_MAX_SEGMENTS = 2000
+TRANSCRIPT_CHAT_BYTES = 20480
+TRANSCRIPT_MAX_T_MS = 86_400_000
+TRANSCRIPT_MAX_COUNT = 1_000_000
+TRANSCRIPT_MARKER = re.compile(
+    r"\[(?:call on hold|returned to AI|AI recovery: [a-z_]{1,40}|call ended: [a-z_]{1,40})\]"
+)
+TRANSCRIPT_STAFF_TEXTS = ("", "[staff segment not transcribed]")
+TRANSCRIPT_REDACTION_KINDS = frozenset(
+    {"code", "email", "secret", "token", "booking", "card", "number"}
+)
+TRANSCRIPT_SEGMENT_KEYS: dict[str, frozenset[str]] = {
+    "guest": frozenset({"kind", "t_ms", "text"}),
+    "ai": frozenset({"kind", "t_ms", "text", "interrupted"}),
+    "staff_segment": frozenset({"kind", "t_start_ms", "t_end_ms", "text"}),
+    "marker": frozenset({"kind", "t_ms", "text"}),
+}
+
+
+def _offset_ok(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return 0 <= value <= TRANSCRIPT_MAX_T_MS
+
+
+def _check_segment(value: Any) -> dict[str, Any]:
+    """One segment with the exact key set of its kind (transcripts.md section 3)."""
+    if not isinstance(value, dict):
+        raise Refusal("invalid_request")
+    kind = value.get("kind")
+    if not isinstance(kind, str) or set(value) != TRANSCRIPT_SEGMENT_KEYS.get(kind, frozenset()):
+        raise Refusal("invalid_request")
+    text = value["text"]
+    if not isinstance(text, str):
+        raise Refusal("invalid_request")
+    if kind == "marker":
+        if TRANSCRIPT_MARKER.fullmatch(text) is None or not _offset_ok(value["t_ms"]):
+            raise Refusal("invalid_request")
+    elif kind == "staff_segment":
+        if text not in TRANSCRIPT_STAFF_TEXTS or not (
+            _offset_ok(value["t_start_ms"]) and _offset_ok(value["t_end_ms"])
+        ):
+            raise Refusal("invalid_request")
+    elif not _offset_ok(value["t_ms"]) or (
+        kind == "ai" and not isinstance(value["interrupted"], bool)
+    ):
+        raise Refusal("invalid_request")
+    return value
+
+
+def _call_key_field() -> FakeField:
+    def parse(value: Any) -> str:
+        if not isinstance(value, str) or not 1 <= len(value) <= 140:
+            raise Refusal("invalid_request")
+        if not value.startswith(TRANSCRIPT_CALL_PREFIX):
+            raise Refusal("invalid_request")  # invalid_call_key
+        return value
+
+    return FakeField(parse, required=True)
+
+
+def _chat_context_field() -> FakeField:
+    def parse(value: Any) -> str:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > TRANSCRIPT_CHAT_BYTES:
+            raise Refusal("invalid_request")
+        return value
+
+    return FakeField(parse, required=False, default="")
+
+
+def _segments_field() -> FakeField:
+    def parse(value: Any) -> list[dict[str, Any]]:
+        if not isinstance(value, list) or len(value) > TRANSCRIPT_MAX_SEGMENTS:
+            raise Refusal("invalid_request")
+        return [_check_segment(item) for item in value]
+
+    return FakeField(parse, required=True)
+
+
+def _counts_field() -> FakeField:
+    def parse(value: Any) -> dict[str, int]:
+        if not isinstance(value, dict):
+            raise Refusal("invalid_request")
+        for kind, count in value.items():
+            if kind not in TRANSCRIPT_REDACTION_KINDS or not isinstance(count, int):
+                raise Refusal("invalid_request")
+            if isinstance(count, bool) or not 0 <= count <= TRANSCRIPT_MAX_COUNT:
+                raise Refusal("invalid_request")
+        return value
+
+    return FakeField(parse, required=False, default={})
+
+
+def _store_transcript(call: Call) -> Result:
+    """`transcripts.store_transcript` (contract name `calls.store_transcript`): trusted runtime
+    only, bound to the session, keyed `transcript-<call_key>`. One transcript per session: a
+    second store (another key) is refused."""
+    site, fields = call.site, call.fields
+    _session(call)
+    assert call.session_name is not None
+    if call.session_name in site.transcripts:
+        site.denials.append(("transcripts.store_transcript", "transcript_already_stored"))
+        raise Refusal("policy_refused")
+    site.transcripts[call.session_name] = {
+        "call_key": fields["call_key"],
+        "segments": fields["segments"],
+        "chat_context": fields["chat_context"],
+        "redaction_counts": fields["redaction_counts"],
+    }
+    site.writes += 1
+    return Result("committed", {"transcript_id": f"AICT-{call.session_name}"})
 
 
 # --- verification (SEC-02e; docs/12 §1.5) -------------------------------------------------------
@@ -1915,6 +2056,35 @@ METHODS: dict[str, FakeMethod] = {
         kind="calls.log_call",
         recheck=_log_call_checks,
     ),
+    # S1-10 row (`calls.record_call_event`): trusted runtime only, unkeyed, session-bound.
+    "ai_call_center.api.calls.record_call_event": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {
+            "event": text(1, 40),
+            "seq": integer(1, 10_000, 1),
+            "at": timestamp_field(),
+            "data": object_field(),
+        },
+        _record_call_event,
+    ),
+    # S1-8 row (`transcripts.store_transcript`; contract name calls.store_transcript): trusted
+    # runtime only, keyed (`transcript-<call_key>`), session-bound.
+    "ai_call_center.api.transcripts.store_transcript": FakeMethod(
+        "POST",
+        (AI_TRUSTED_RUNTIME,),
+        {
+            "call_key": _call_key_field(),
+            "started_at": timestamp_field(),
+            "ended_at": timestamp_field(),
+            "chat_context": _chat_context_field(),
+            "segments": _segments_field(),
+            "redaction_counts": _counts_field(),
+        },
+        _store_transcript,
+        keyed=True,
+        kind="transcripts.store",
+    ),
     # HANDOFF-01 rows (`api/handoff.py`): the staff method has no AI session; the three runtime
     # methods are `AI Trusted Runtime` only (never the receptionist) and session-bound.
     "ai_call_center.api.handoff.request_grant": FakeMethod(
@@ -1990,6 +2160,10 @@ class FakeSite:
     sessions: dict[str, FakeSessionState] = field(default_factory=dict)
     tickets: list[FakeTicket] = field(default_factory=list)
     denials: list[tuple[str, str]] = field(default_factory=list)  # durable denial rows
+    # calls.record_call_event (S1-10): one row per (session, seq); a replay is recorded: false.
+    call_events: dict[tuple[str, int], str] = field(default_factory=dict)
+    # S1-8 (transcripts.store_transcript): one stored transcript per session.
+    transcripts: dict[str, dict[str, Any]] = field(default_factory=dict)
     ticket_versions: int = 0
     operations_created: int = 0
     # Booking state (BOOK-03) and the site clock (confirmation and slot expiry).

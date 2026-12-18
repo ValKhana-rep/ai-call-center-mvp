@@ -126,6 +126,11 @@ class FakePorts:
     async def sleep_ms(self, ms: int) -> None:
         self.now += ms  # the fake clock moves on while a retry waits
 
+    def tool_refused(self, tool: str) -> bool:
+        """The adapter turns `ai.tool_refuse:<tool>` into a refusal flag; the fake reads it back
+        from the recorded effects."""
+        return f"ai.tool_refuse:{tool}" in self.effects
+
 
 def _assert_published_shape(raw: bytes) -> None:
     """The room-metadata.schema.json rules this suite can check without a JSON-schema library:
@@ -569,3 +574,118 @@ async def test_final_writes_that_outlast_the_finalize_window_are_logged_by_name_
     assert "frappe.end_session" not in ports.effects
     assert ports.now <= 2 * SECOND + 600_000 + SECOND
     assert "frappe unavailable" not in caplog.text
+
+
+# --- S1-4b: the worker's hooks (transition observer, metadata flush, close, admission) ----------
+
+
+async def test_the_transition_observer_runs_before_the_effects_of_each_transition() -> None:
+    ports = FakePorts()
+    order: list[str] = []
+    sup = CallSupervisor(
+        ports,
+        call_key=CALL_KEY,
+        guest_identity=GUEST,
+        on_transition=lambda event, result: order.append("observer"),
+    )
+    original = ports.effect
+
+    async def recording(name: str) -> None:
+        order.append(f"effect:{name}")
+        await original(name)
+
+    ports.effect = recording  # type: ignore[method-assign]
+    await _connected(sup, ports)
+    ports.now = 10 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_ESCALATE, 10 * SECOND, live=True, recipients=2))
+    assert order[0] == "observer"
+    assert order.index("observer") < order.index("effect:frappe.call_live_set")
+
+
+async def test_an_observer_that_raises_is_audited_and_the_call_carries_on() -> None:
+    ports = FakePorts()
+
+    def broken(event: Event, result: Any) -> None:
+        raise ValueError("observer bug")
+
+    sup = CallSupervisor(ports, call_key=CALL_KEY, guest_identity=GUEST, on_transition=broken)
+    await _connected(sup, ports)
+    assert sup.machine.state == cc.STATE_AI_ACTIVE
+    assert "lifecycle.failed" in ports.audits
+
+
+async def test_flush_metadata_is_true_when_nothing_is_pending() -> None:
+    sup = _supervisor(FakePorts())
+    assert await sup.flush_metadata(100) is True
+
+
+async def test_aclose_is_idempotent_and_releases_done() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    await sup.aclose()
+    await sup.aclose()
+    assert sup.done.is_set()
+
+
+async def test_admit_staff_is_true_only_for_the_admission_of_an_escalation() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    assert await sup.admit_staff(STAFF) is False  # nothing escalated: no A01
+    ports2 = FakePorts()
+    sup2 = _supervisor(ports2)
+    await _connected(sup2, ports2)
+    ports2.now = 10 * SECOND
+    await sup2.escalate(live=True, recipients=2)
+    assert await sup2.admit_staff(STAFF) is True
+
+
+class _StuckMetadataPorts(FakePorts):
+    async def write_metadata(self, payload: bytes) -> None:
+        await asyncio.Event().wait()  # the room never confirms the write
+
+
+async def test_flush_metadata_returns_false_on_timeout_and_audits_it() -> None:
+    ports = _StuckMetadataPorts()
+    sup = _supervisor(ports)
+    await _connected(sup, ports)
+    assert await sup.flush_metadata(10) is False
+    assert "metadata.flush_timeout" in ports.audits
+    await sup.aclose()
+
+
+async def test_an_ended_call_queues_its_metadata_before_its_first_effect() -> None:
+    ports = FakePorts()
+    queued_at_first_effect: list[bool] = []
+    sup = _supervisor(ports)
+    original = ports.effect
+
+    async def recording(name: str) -> None:
+        if not queued_at_first_effect:
+            # The final metadata (this call's epoch, state ended) is already latest before any
+            # effect of the ended row runs.
+            latest = sup._meta_latest
+            queued_at_first_effect.append(
+                latest is not None
+                and latest[0] == sup.machine.ctx.epoch
+                and json.loads(latest[1])[cc.META_STATE] == "ended"
+            )
+        await original(name)
+
+    ports.effect = recording  # type: ignore[method-assign]
+    await _connected(sup, ports)
+    await settle()
+    queued_at_first_effect.clear()
+    ports.now = 901 * SECOND
+    await sup.submit(None)
+    await settle()
+    assert sup.machine.ctx.end_reason == "max_duration"
+    assert queued_at_first_effect == [True]
+
+
+async def test_aclose_closes_the_live_session_once() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    sup.attach_ai_session(FakeSession(ports.log))
+    await sup.aclose()
+    await sup.aclose()
+    assert ports.log.count("session.close") == 1

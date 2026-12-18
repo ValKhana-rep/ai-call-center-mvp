@@ -144,11 +144,13 @@ class CallUsage:
         }
         counts: Counter[str] = Counter()
         seconds: dict[str, float] = {"stt_audio_s": 0.0, "tts_audio_s": 0.0}
+        llm_seen = False
         for session_usage in usages:
             if session_usage is None:
                 continue
             for item in session_usage.model_usage:
                 if isinstance(item, LLMModelUsage):
+                    llm_seen = True
                     counts["llm_in"] += item.input_tokens
                     counts["llm_in_audio"] += item.input_audio_tokens
                     counts["llm_in_text"] += item.input_text_tokens
@@ -161,12 +163,18 @@ class CallUsage:
                 elif isinstance(item, TTSModelUsage):
                     seconds["tts_audio_s"] += item.audio_duration
                     counts["tts_chars"] += item.characters_count
+        # No provider usage (none reported, or any session's usage or LLM usage missing) is
+        # "unavailable", never a zero or a partial sum: either would under-count the spend cap.
+        measured = llm_seen and all(
+            u is not None and any(isinstance(item, LLMModelUsage) for item in u.model_usage)
+            for u in usages
+        )
         for key in _LLM_KEYS:
-            out[key] = str(counts[key])
+            out[key] = str(counts[key]) if measured else "unavailable"
         if self._info.provider == "livekit-inference":
-            out["stt_audio_s"] = _num(seconds["stt_audio_s"])
-            out["tts_audio_s"] = _num(seconds["tts_audio_s"])
-            out["tts_chars"] = str(counts["tts_chars"])
+            out["stt_audio_s"] = _num(seconds["stt_audio_s"]) if measured else "unavailable"
+            out["tts_audio_s"] = _num(seconds["tts_audio_s"]) if measured else "unavailable"
+            out["tts_chars"] = str(counts["tts_chars"]) if measured else "unavailable"
         out["errors"] = (
             ",".join(f"{name}:{count}" for name, count in sorted(self._errors.items())) or "none"
         )
@@ -188,8 +196,14 @@ class CallUsage:
         out["first_audio_s"] = "unavailable"
         return out
 
-    def emit(self, usage: AgentSessionUsage | None) -> None:
-        """Log the usage line once per call; later calls do nothing."""
+    def close_guard(self) -> None:
+        """Close the call's spend guard (idempotent); call only after every session is closed."""
+        if self._guard is not None:
+            self._guard.close()
+
+    def emit(self, usage: _UsageArg) -> None:
+        """Log the usage line once per call; later calls do nothing. A single usage, or a list
+        summed over every session of the call."""
         if self._emitted:
             return
         self._emitted = True
@@ -229,13 +243,19 @@ class CallUsageLedger:
         )
 
     def emit(self) -> None:
-        """Log one usage.aggregate line for the whole call; later calls do nothing."""
+        """Log one usage.aggregate line and one ``call usage`` line for the whole call; later calls
+        do nothing."""
         if self._emitted:
             return
         self._emitted = True
+        # S2-7: the guard closes after the last session is closed (timers off, unmetered turns
+        # charged) and before any final line, so no stop line can follow them.
+        self._collector.close_guard()
         aggregate = self.aggregate()
         line = " ".join(f"{k}={v}" for k, v in aggregate.fields.items())
         logger.info("usage.aggregate: %s model_sessions=%d", line, aggregate.model_sessions)
+        # The harness's whole-call line (call usage:, with the guard fields) over every session.
+        self._collector.emit(list(self._usages))
 
     async def settle(self, binder: CallBinder, reservation_id: str) -> bool:
         """Settle the call once with the aggregate. A second call audits and does nothing."""

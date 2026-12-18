@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any, Protocol
 
 from receptionist import call_contract as cc
@@ -82,10 +82,13 @@ class CallSupervisor:
         call_key: str,
         guest_identity: str,
         settings: CallStateSettings | None = None,
+        on_transition: Callable[[Event, Transition], None] | None = None,
     ) -> None:
         self._ports = ports
         self._call_key = call_key
         self._guest_identity = guest_identity
+        self._on_transition = on_transition
+        self._closed = False
         # The staff identity handoff.validate returned, with the escalation number it is for.
         self._admitted: tuple[int, str] | None = None
         self._hold_since: int | None = None
@@ -159,6 +162,10 @@ class CallSupervisor:
     def _event(self, name: str, **fields: Any) -> Event:
         return Event(name=name, at_ms=self._ports.now_ms(), **fields)
 
+    def event(self, name: str, **fields: Any) -> Event:
+        """A public event stamped with the call clock (the worker's lifecycle and line callers)."""
+        return self._event(name, **fields)
+
     async def submit(self, event: Event | None = None) -> Transition | Refused | None:
         """Process one input (``None`` only advances the clock to now). Safe to call from any
         task; the lock keeps one transition at a time."""
@@ -215,7 +222,13 @@ class CallSupervisor:
         for name in result.audit:
             self._ports.audit(name)
         self._track_hold()
+        self._notify_transition(event, result)
         effects = result.effects
+        # call-state.md section 4: the final metadata is written before the effects settle the
+        # ledger and end the session, so an ended call's record is never behind its end.
+        final = result.epoch_changed and self._machine.ended
+        if final:
+            self._publish(result)
         if cc.EFFECT_AWAIT_FINALIZATION in effects:
             # The finalization task runs the Frappe writes listed before the barrier and the
             # effects after it (the end session last), outside this serial queue, retrying each
@@ -230,9 +243,20 @@ class CallSupervisor:
         else:
             for effect in effects:
                 await self._run_guarded(effect)
-        if result.epoch_changed:
+        if result.epoch_changed and not final:
             self._publish(result)
         return result
+
+    def _notify_transition(self, event: Event, result: Transition) -> None:
+        """The worker's observer of each accepted transition, before its effects. Its failure is
+        audited by name and never stops the call."""
+        if self._on_transition is None:
+            return
+        try:
+            self._on_transition(event, result)
+        except Exception as exc:
+            logger.warning("transition observer failed (%s)", type(exc).__name__)
+            self._ports.audit("lifecycle.failed")
 
     async def _run_guarded(self, effect: str) -> None:
         try:
@@ -448,6 +472,57 @@ class CallSupervisor:
         """A staff capability (cap.*). Only the verifier calls this; RPC and data packets never
         reach it. The claims are the verifier's result: current, stale or expired."""
         return await self.submit(self._event(name, epoch=epoch, claims=claims))
+
+    async def escalate(self, *, live: bool, recipients: int | None) -> Transition | Refused | None:
+        """The AI asked for a person (ai.escalate); ``live`` and ``recipients`` come from the
+        trusted tool result, never from model text."""
+        return await self.submit(
+            self._event(cc.EVENT_AI_ESCALATE, live=live, recipients=recipients)
+        )
+
+    async def admit_staff(self, identity: str) -> bool:
+        """Record the staff identity handoff.validate returned. True only when the machine took it
+        as A01 (the admission of this escalation); the handoff runtime mints nothing otherwise."""
+        result = await self.staff_token_request(identity)
+        return isinstance(result, Transition) and result.row_id == "A01"
+
+    async def aclose(self) -> None:
+        """Stop the timer and the tasks, close the live AI session and release :attr:`done`.
+        Idempotent: the second call does nothing."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        current = asyncio.current_task()
+        tasks = [task for task in self._tasks if task is not current]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await self._close_ai_session()
+        except Exception as exc:
+            logger.warning("ai session close failed at shutdown (%s)", type(exc).__name__)
+        self._done.set()
+
+    async def flush_metadata(self, timeout_ms: int) -> bool:
+        """Wait for the pending room-metadata write, at most ``timeout_ms``. True when nothing is
+        pending or the write finished; False on timeout (audited by name). Never raises."""
+        task = self._meta_task
+        if task is None or task.done():
+            return True
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout_ms / 1000)
+        except TimeoutError:
+            self._ports.audit("metadata.flush_timeout")
+            return False
+        except asyncio.CancelledError:
+            if task.cancelled():
+                return False  # the write was cancelled at shutdown: not confirmed
+            raise
+        return True
 
     # -- metadata ------------------------------------------------------------------------------
 
