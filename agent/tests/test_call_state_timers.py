@@ -8,8 +8,10 @@ min(5 min, remaining window), staff grace 15 s, guest grace 20 s, at most two es
 
 from __future__ import annotations
 
+import pytest
+
 from receptionist import call_contract as cc
-from receptionist.call_state import CallStateMachine, Event, Refused, load_table
+from receptionist.call_state import CallStateMachine, CallStateSettings, Event, Refused, load_table
 
 SECOND = 1_000
 
@@ -36,7 +38,8 @@ def _to_transferred(machine: CallStateMachine) -> None:
     _escalate(machine, 10 * SECOND)
     _ok(machine.step(Event(cc.EVENT_AI_LINE_DONE, 13 * SECOND)))
     _ok(machine.step(Event(cc.EVENT_STAFF_CLAIMED, 20 * SECOND, sid="s1", identity="staff-1")))
-    _ok(machine.step(Event(cc.EVENT_FLOOR_VERIFIED, 20 * SECOND + 500, party="ai")))
+    check = machine.ctx.verify_seq  # the silence check T22 started
+    _ok(machine.step(Event(cc.EVENT_FLOOR_VERIFIED, 20 * SECOND + 500, party="ai", check=check)))
     _ok(machine.step(Event(cc.EVENT_ADMISSION_COMPLETED, 22 * SECOND)))
     assert machine.state == cc.STATES[5]
 
@@ -175,11 +178,65 @@ def test_a_third_escalation_is_refused_and_leaves_the_call_with_the_ai() -> None
     assert "ai.tool_refuse:escalation_cap" in transition.effects
 
 
-def test_the_fifteen_minute_maximum_ends_the_call_and_the_end_flush_deletes_the_room() -> None:
+def test_the_end_flush_removes_the_participants_and_the_room_waits_for_finalization() -> None:
     machine = _machine()
     _connected(machine, 1 * SECOND)
     assert machine.ctx.timers[cc.TIMER_MAX_CALL] == 901 * SECOND
     transition = _ok(machine.step(Event("timer.max_call", 901 * SECOND)))
     assert transition.row_id == "C14" and machine.ctx.end_reason == "max_duration"
+    assert machine.ctx.timers[cc.TIMER_FINALIZE_WINDOW] == 1_501 * SECOND
     flush = _ok(machine.step(Event("timer.end_flush", 903 * SECOND)))
-    assert flush.row_id == "E01" and "lk.delete_room" in flush.effects
+    assert flush.row_id == "E01" and "lk.delete_room" not in flush.effects
+    assert "lk.remove_participants:non_agent" in flush.effects
+    done = _ok(machine.step(Event(cc.EVENT_FINALIZATION_DONE, 904 * SECOND)))
+    assert done.row_id == "E07" and "lk.delete_room" in done.effects
+    assert done.effects[-1] == "job.shutdown"
+    assert cc.TIMER_FINALIZE_WINDOW not in machine.ctx.timers
+
+
+def test_a_finalization_that_reports_before_the_flush_deletes_the_room_at_the_flush() -> None:
+    machine = _machine()
+    _connected(machine, 1 * SECOND)
+    _ok(machine.step(Event("timer.max_call", 901 * SECOND)))
+    done = _ok(machine.step(Event(cc.EVENT_FINALIZATION_DONE, 902 * SECOND)))
+    assert done.row_id == "E08" and machine.ctx.finalized
+    assert cc.TIMER_FINALIZE_WINDOW not in machine.ctx.timers
+    flush = _ok(machine.step(Event("timer.end_flush", 903 * SECOND)))
+    assert flush.row_id == "E06" and "lk.delete_room" in flush.effects
+    assert flush.effects[-1] == "job.shutdown"
+
+
+def test_the_finalize_window_backstop_abandons_finalization_and_deletes_the_room() -> None:
+    machine = _machine()
+    _connected(machine, 1 * SECOND)
+    _ok(machine.step(Event("timer.max_call", 901 * SECOND)))
+    _ok(machine.step(Event("timer.end_flush", 903 * SECOND)))
+    assert machine.ctx.timers[cc.TIMER_FINALIZE_WINDOW] == 1_501 * SECOND
+    backstop = _ok(machine.step(Event("timer.finalize_window", 1_501 * SECOND)))
+    assert backstop.row_id == "E09"
+    assert "worker.abandon_finalization" in backstop.effects
+    assert "lk.delete_room" in backstop.effects and backstop.effects[-1] == "job.shutdown"
+    assert machine.ctx.room_deleted
+
+
+def test_an_expired_capability_is_refused_401_and_a_mismatched_one_403() -> None:
+    machine = _machine()
+    _to_transferred(machine)
+    epoch = machine.ctx.epoch
+    expired = _ok(machine.step(Event(cc.EVENT_CAP_HOLD, 30 * SECOND, epoch=epoch, claims="expired")))
+    assert expired.row_id == "G12" and "worker.reply:401 invalid_capability" in expired.effects
+    stale = _ok(machine.step(Event(cc.EVENT_CAP_HOLD, 31 * SECOND, epoch=epoch, claims="stale")))
+    assert stale.row_id == "G09" and "worker.reply:403 capability_mismatch" in stale.effects
+    assert machine.state == "transferred"
+
+
+def test_the_metadata_names_staff_presence_as_a_boolean() -> None:
+    machine = _machine()
+    _to_transferred(machine)
+    assert machine.metadata()[cc.META_STAFF_PRESENT] is True
+
+
+def test_the_finalize_window_is_a_bounded_setting_with_the_contract_default() -> None:
+    assert CallStateSettings().finalize_window_ms == 600_000
+    with pytest.raises(ValueError):
+        CallStateSettings.from_mapping({"finalize_window_ms": 0})

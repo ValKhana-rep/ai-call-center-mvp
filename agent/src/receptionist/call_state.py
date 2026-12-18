@@ -52,6 +52,7 @@ class CallStateSettings:
     recovery_start_attempts: int = cc.PRODUCTION_SETTINGS["recovery_start_attempts"]
     max_escalations: int = cc.PRODUCTION_SETTINGS["max_escalations"]
     end_flush_ms: int = cc.PRODUCTION_SETTINGS["end_flush_ms"]
+    finalize_window_ms: int = cc.PRODUCTION_SETTINGS["finalize_window_ms"]
 
     def __post_init__(self) -> None:
         for name, (low, high) in cc.SETTING_BOUNDS.items():
@@ -89,6 +90,13 @@ class Event:
     recipients: int | None = None
     epoch: int | None = None
     party: str | None = None
+    # Capability claims as verified: "current", "stale" or "expired" (cap.* events only).
+    claims: str = "current"
+    # The silence-check stamp this result or timer answers (floor checks only; None otherwise).
+    check: int | None = None
+    # A timer input that was queued before the previous input was consumed. It is accepted only
+    # by a row that ignores late events (audit late_event.ignored), so it cannot end a live call.
+    queued: bool = False
 
 
 @dataclass
@@ -116,6 +124,10 @@ class CallContext:
     recovery_origin: str | None = None
     recovery_attempt: int = 0
     verify: str = "none"
+    verify_seq: int = 0
+    finalized: bool = False
+    flushed: bool = False
+    room_deleted: bool = False
     end_reason: str | None = None
     end_by: str | None = None
     connected_at: int = 0
@@ -152,6 +164,15 @@ def _party(ctx: CallContext, name: str) -> PartyState:
 
 
 GUARDS: Final[dict[str, Guard]] = {
+    "cap_expired": lambda c, e, s, now: e.claims == "expired",
+    "cap_claims_stale": lambda c, e, s, now: e.claims == "stale",
+    "finalized": lambda c, e, s, now: c.finalized,
+    "not_finalized": lambda c, e, s, now: not c.finalized,
+    "flushed": lambda c, e, s, now: c.flushed and not c.room_deleted,
+    "not_flushed": lambda c, e, s, now: not c.flushed,
+    # A silence-check result or timer is stale when no check is pending, or when it answers an
+    # older check than the one pending.
+    "verify_stale": lambda c, e, s, now: c.verify == "none" or e.check != c.verify_seq,
     "cap_epoch_stale": lambda c, e, s, now: e.epoch != c.epoch,
     "sid_stale": lambda c, e, s, now: e.sid is not None
     and _party_for_event(c, e).sid is not None
@@ -234,6 +255,8 @@ def timer_deadline(name: str, ctx: CallContext, s: CallStateSettings, now: int) 
         return now + s.recovery_start_ms
     if name == cc.TIMER_END_FLUSH:
         return now + s.end_flush_ms
+    if name == cc.TIMER_FINALIZE_WINDOW:
+        return now + s.finalize_window_ms
     raise ValueError("unknown timer name in the contract table")
 
 
@@ -257,6 +280,7 @@ def metadata_of(ctx: CallContext) -> dict[str, Any]:
         cc.META_RECOVERY_REASON: ctx.recovery_reason if ctx.state in cc.RECOVERY_STATES else None,
         cc.META_END: {"reason": ctx.end_reason, "by": ctx.end_by} if ended else None,
         cc.META_GRACE: grace,
+        cc.META_STAFF_PRESENT: ctx.staff.present,
     }
 
 
@@ -275,10 +299,18 @@ def _apply_ctx_op(ctx: CallContext, op: str, ev: Event) -> None:
         ctx.recovery_attempt += 1
     elif op.startswith("verify="):
         ctx.verify = op.split("=", 1)[1]
+        if ctx.verify != "none":
+            ctx.verify_seq += 1  # each silence check gets a new stamp
     elif op == "connected_at=now":
         ctx.connected_at = ctx.now
     elif op == "rejoins+1":
         ctx.rejoins += 1
+    elif op == "flushed":
+        ctx.flushed = True
+    elif op == "finalized":
+        ctx.finalized = True
+    elif op == "room_deleted":
+        ctx.room_deleted = True
     elif op == "guest_present":
         ctx.guest.present = True
         if ev.sid is not None:
@@ -351,7 +383,7 @@ class CallStateMachine:
         timer_name: str | None = None
         if ev.name.startswith(cc.TIMER_EVENT_PREFIX):
             timer_name = ev.name[len(cc.TIMER_EVENT_PREFIX) :]
-            if ctx.timers.get(timer_name) != ev.at_ms:
+            if not ev.queued and ctx.timers.get(timer_name) != ev.at_ms:
                 return Refused("timer_not_armed")
         # Find the row first, against the event time, so a refusal changes nothing.
         row = next(
@@ -366,8 +398,10 @@ class CallStateMachine:
         )
         if row is None:
             return Refused("no_row")
+        if ev.queued and "late_event.ignored" not in (row.get("audit") or ()):
+            return Refused("timer_not_armed")
         ctx.now = ev.at_ms
-        if timer_name is not None:
+        if timer_name is not None and not ev.queued:
             del ctx.timers[timer_name]
         before = metadata_of(ctx)
         self._apply(row, ev)

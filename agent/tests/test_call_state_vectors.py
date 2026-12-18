@@ -43,6 +43,8 @@ def _replay(vector: dict[str, Any], table: dict[str, Any], failures: list[str]) 
     overrides = vector.get("settings", {})
     settings = CallStateSettings.from_mapping({**table["settings"]["production"], **overrides})
     machine = CallStateMachine(settings, table)
+    rows_by_id = {row["id"]: row for row in table["transitions"]}
+    cancelled: dict[str, int] = {}  # the deadline a timer had when a row cancelled it
     rows_hit: set[str] = set()
     for index, step in enumerate(vector["steps"], start=1):
         where = f"{vector['id']} step {index} ({step['event']} @{step['at']})"
@@ -52,16 +54,31 @@ def _replay(vector: dict[str, Any], table: dict[str, Any], failures: list[str]) 
         unlisted = sorted(name for name, at in ctx.timers.items() if at < step["at"])
         if unlisted:
             failures.append(f"{where}: unlisted timer(s) would fire first: {', '.join(unlisted)}")
+        queued = bool(step.get("queued"))
+        timer_name: str | None = None
         if step["event"].startswith(cc.TIMER_EVENT_PREFIX):
-            name = step["event"][len(cc.TIMER_EVENT_PREFIX) :]
-            if ctx.timers.get(name) != step["at"]:
-                failures.append(f"{where}: timer {name} armed for {ctx.timers.get(name)}")
+            timer_name = step["event"][len(cc.TIMER_EVENT_PREFIX) :]
+        if timer_name is not None and queued:
+            # A queued timer input was cancelled at or before its deadline and must be stale.
+            cut = cancelled.get(timer_name)
+            if cut is None or cut > step["at"]:
+                failures.append(f"{where}: queued timer {timer_name} was not cancelled in time")
+            if step.get("check") != "stale":
+                failures.append(f"{where}: a queued timer input must be stale")
+            cancelled.pop(timer_name, None)
+        elif timer_name is not None and ctx.timers.get(timer_name) != step["at"]:
+            failures.append(f"{where}: timer {timer_name} armed for {ctx.timers.get(timer_name)}")
         epoch = step.get("epoch")
         if step["event"].startswith(cc.EVENT_CAP_PREFIX):
             if epoch == "current":
                 epoch = ctx.epoch
             elif epoch == "stale":
                 epoch = ctx.epoch - 1
+        check: int | None = None
+        floor_inputs = (cc.EVENT_FLOOR_VERIFIED, f"{cc.TIMER_EVENT_PREFIX}{cc.TIMER_FLOOR_VERIFY}")
+        if step["event"] in floor_inputs:
+            # A silence-check result or timer carries the stamp of the check it answers.
+            check = ctx.verify_seq - 1 if step.get("check") == "stale" else ctx.verify_seq
         event = Event(
             name=step["event"],
             at_ms=step["at"],
@@ -71,12 +88,23 @@ def _replay(vector: dict[str, Any], table: dict[str, Any], failures: list[str]) 
             live=step.get("live"),
             recipients=step.get("recipients"),
             epoch=epoch,
+            claims=step.get("claims", "current"),
+            check=check,
+            queued=queued,
         )
+        before = dict(ctx.timers)
+        if timer_name is not None and not queued:
+            before.pop(timer_name, None)  # the fired timer is consumed, not cancelled
         result = machine.step(event)
         if isinstance(result, Refused):
             failures.append(f"{where}: refused ({result.reason})")
             continue
         rows_hit.add(result.row_id)
+        for cancel in rows_by_id[result.row_id].get("timers", {}).get("cancel", []):
+            if cancel == "*":
+                cancelled.update(before)
+            elif cancel in before:
+                cancelled[cancel] = before[cancel]
         ctx = machine.ctx
         expect = step.get("expect", {})
         if "rule" in expect and expect["rule"] != result.row_id:
@@ -106,6 +134,61 @@ def _replay(vector: dict[str, Any], table: dict[str, Any], failures: list[str]) 
             if name in ctx.timers:
                 failures.append(f"{where}: timer {name} still armed at {ctx.timers[name]}")
     return rows_hit
+
+
+def _static_failures(table: dict[str, Any]) -> list[str]:
+    """The contract's static rules on the table (a port of the reference checker's rules)."""
+    failures: list[str] = []
+    grant = "lk.grant_publish:staff:microphone"
+    final_writes = ("frappe.call_log_end", "frappe.store_transcript")
+    for row in table["transitions"]:
+        where = f"row {row['id']}"
+        effects: list[str] = row["effects"]
+        from_list = row["from"] if isinstance(row["from"], list) else []
+        if grant in effects:
+            if row["floor"] != "staff":
+                failures.append(f"{where}: grants staff publishing outside the staff floor")
+            if row["to"] == "staff_hold" or (row["to"] == "=" and "staff_hold" in from_list):
+                failures.append(f"{where}: grants staff publishing during staff_hold")
+        if row["to"] == cc.TERMINAL_STATE:
+            if row.get("never_connected"):
+                if from_list != ["connecting"]:
+                    failures.append(f"{where}: never_connected applies only from connecting")
+                for effect in (*final_writes, "frappe.call_log_start", "frappe.end_session"):
+                    if effect in effects:
+                        failures.append(f"{where}: never-connected end must not run {effect}")
+                if "frappe.end_session_if_started" not in effects:
+                    failures.append(f"{where}: never-connected end must close a started AI Session")
+            else:
+                awaits = "worker.await_finalization"
+                await_index = effects.index(awaits) if awaits in effects else -1
+                for effect in final_writes:
+                    if effect not in effects or effects.index(effect) > await_index >= 0:
+                        failures.append(f"{where}: {effect} must run before the await")
+                last = len(effects) - 1
+                if await_index != last - 1 or effects[last] != "frappe.end_session":
+                    failures.append(f"{where}: end_session must follow await_finalization last")
+        ends_connecting = "connecting" in from_list and row["to"] == cc.TERMINAL_STATE
+        if ends_connecting and not row.get("never_connected"):
+            failures.append(f"{where}: an end from connecting is a never-connected end")
+        starts = (row.get("timers") or {}).get("start", [])
+        if row["to"] == cc.TERMINAL_STATE and "finalize_window" not in starts:
+            failures.append(f"{where}: an end must arm the finalize_window backstop")
+        if "lk.delete_room" in effects:
+            # The room is deleted only after finalization.done or the backstop, never at the flush.
+            ok = (
+                (row.get("guard") == "finalized" and row["event"] == "timer.end_flush")
+                or (row.get("guard") == "flushed" and row["event"] == "finalization.done")
+                or row["event"] == "timer.finalize_window"
+            )
+            if not ok:
+                failures.append(f"{where}: lk.delete_room only after finalization or the backstop")
+            position = effects.index("lk.delete_room")
+            if position + 1 >= len(effects) or effects[position + 1] != "job.shutdown":
+                failures.append(f"{where}: job.shutdown must follow lk.delete_room")
+        elif "job.shutdown" in effects:
+            failures.append(f"{where}: job.shutdown without lk.delete_room")
+    return failures
 
 
 def _all_results() -> tuple[dict[str, Any], list[str], set[str]]:
@@ -195,3 +278,14 @@ def test_metadata_names_no_identity_or_secret() -> None:
     machine.step(Event(cc.EVENT_CALL_CONNECTED, 1_000, sid="g1", identity="guest-SECRET"))
     text = json.dumps(machine.metadata(), sort_keys=True)
     assert "SECRET" not in text and "identity" not in text
+
+
+def test_the_static_rules_hold_on_the_table() -> None:
+    assert _static_failures(_table()) == []
+
+
+def test_the_table_is_the_83_row_41_vector_contract() -> None:
+    table = _table()
+    assert len(table["transitions"]) == 83
+    assert len(table["vectors"]) == 41
+    assert table["settings"]["production"]["finalize_window_ms"] == 600_000

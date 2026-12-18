@@ -24,6 +24,16 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(receptionist): call supervisor follows contract amendments 3-9 (S1-4)
+
+- **Contract.** `agent/src/receptionist/call_state.json` is a byte copy of `call-state.vectors.json` (contract `acc-receptionist/1`, 83 rows, 41 vectors). The replay test follows the reference checker: silence-check stamps (`floor.verified` and `timer.floor_verify` carry `check`; rows G10, G11), capability claims (`cap.*` carry `claims`; rows G12 `401 invalid_capability`, G09 `403 capability_mismatch`), queued stale timers (accepted only by a late-event row), and the static rules (grants only into the staff floor, never-connected ends, end_session last, room deleted only after finalization or the backstop).
+- **Finalization.** `worker.await_finalization` starts a task that runs the end session and then reports `finalization.done`; `worker.abandon_finalization` cancels it. The flush (`lk.remove_participants:non_agent`) removes the guest and any staff participant and keeps the room; the room and job end on `finalization.done` (E07, E06) or at `finalize_window_ms` (600000, E09).
+- **Metadata and settings.** `staff_present` is published; `finalize_window_ms` is a bounded production setting.
+- **Grants.** `lk.restore_publish` is renamed `lk.grant_publish` (contract rename).
+- **Keep-alive.** `CallSupervisor.start_keepalive()` runs `frappe.session_keepalive` every `SESSION_KEEPALIVE_MS` (240000) until the job shuts down. It is a fixed period, not reset by successful calls.
+- **Not in this change.** The entrypoint (`agent.py`) does not yet construct the supervisor, keep-alive or call-binding settle; Cloud acceptance (departure timeout, agent-only room, outages) runs separately.
+- **Tests.** `test_call_state_vectors.py` (replay and static rules), `test_call_state_timers.py` (finalization, backstop, claims, staff_present, settings), `test_supervisor.py` (stale checks, keep-alive, 15-minute end).
+
 ## Unreleased: feat(receptionist): voice worker container and always-on handoff listener
 
 - **Worker container (S1-2).** `deploy/compose/Containerfile.receptionist` runs `agent/` as a non-root, read-only, rootless compose service with pinned uv (`deploy/pins.json` `receptionist`, read through `deploy/lib/pins.py`), no secrets in the image (read-only files under `/run/secrets`), a healthcheck and `compose down` as rollback. `deploy/build-receptionist.sh` builds it. Nothing is deployed.

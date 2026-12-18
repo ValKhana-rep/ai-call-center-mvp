@@ -63,6 +63,7 @@ EVENT_FLOOR_VERIFIED: Final = "floor.verified"
 EVENT_RECOVERY_READY: Final = "recovery.ready"
 EVENT_RECOVERY_FAILED: Final = "recovery.failed"
 EVENT_JOB_REQUEST: Final = "job.request"
+EVENT_FINALIZATION_DONE: Final = "finalization.done"
 EVENT_CAP_PREFIX: Final = "cap."
 EVENT_CAP_HOLD: Final = "cap.hold"
 EVENT_CAP_RESUME: Final = "cap.resume"
@@ -103,6 +104,7 @@ TIMER_GUEST_GRACE: Final = "guest_grace"
 TIMER_FLOOR_VERIFY: Final = "floor_verify"
 TIMER_RECOVERY_START: Final = "recovery_start"
 TIMER_END_FLUSH: Final = "end_flush"
+TIMER_FINALIZE_WINDOW: Final = "finalize_window"
 
 # Metadata keys written to the room (see ``room-metadata.schema.json``). ``v`` and ``epoch`` are
 # added by the supervisor; the rest come from :meth:`CallStateMachine.metadata`.
@@ -118,6 +120,16 @@ META_INVITE_ATTEMPT: Final = "invite_attempt"
 META_RECOVERY_REASON: Final = "recovery_reason"
 META_END: Final = "end"
 META_GRACE: Final = "grace"
+META_STAFF_PRESENT: Final = "staff_present"
+
+# Effects the supervisor runs itself (every other effect goes to the adapter by name).
+EFFECT_AWAIT_FINALIZATION: Final = "worker.await_finalization"
+EFFECT_ABANDON_FINALIZATION: Final = "worker.abandon_finalization"
+EFFECT_SESSION_KEEPALIVE: Final = "frappe.session_keepalive"
+
+# The session-bound keep-alive period (call-state.md, "Session liveness"): a Frappe request that
+# advances the AI Session's last activity at least every 4 minutes until the session ends.
+SESSION_KEEPALIVE_MS: Final = 240_000
 
 # Production values (milliseconds unless named otherwise). Must equal ``settings.production`` in
 # ``call_state.json``; the vector test asserts it.
@@ -137,6 +149,7 @@ PRODUCTION_SETTINGS: Final[dict[str, int]] = {
     "recovery_start_attempts": 2,
     "max_escalations": 2,
     "end_flush_ms": 2_000,
+    "finalize_window_ms": 600_000,
 }
 
 # Bounds for :meth:`CallStateSettings.from_mapping` (inclusive).

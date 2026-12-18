@@ -24,7 +24,7 @@ STAFF = "staff-1"
 SECOND = 1_000
 PUBLISHED_KEYS = {
     "state", "floor", "hold", "agent_phase", "notice", "escalations",
-    "invite_attempt", "recovery_reason", "end", "grace",
+    "invite_attempt", "recovery_reason", "end", "grace", "staff_present",
 }
 
 
@@ -255,17 +255,56 @@ async def test_room_metadata_is_monotonic_and_names_no_identity() -> None:
         assert GUEST not in json.dumps(doc)
 
 
-async def test_the_fifteen_minute_maximum_deletes_the_room_then_ends() -> None:
+async def test_the_fifteen_minute_maximum_ends_and_the_room_goes_after_finalization() -> None:
     ports = FakePorts()
     sup = _supervisor(ports)
     await _connected(sup, ports)
     ports.now = 901 * SECOND
     await sup.submit(None)
+    await settle()
     assert sup.machine.ctx.end_reason == "max_duration"
+    # The finalization task ran the end session and reported done (the normal case).
+    assert "frappe.end_session" in ports.effects and sup.machine.ctx.finalized
+    assert ports.rooms_deleted == 0  # the room waits for the end flush
     ports.now = 903 * SECOND
     await sup.submit(None)
     await settle()
     assert ports.rooms_deleted == 1 and sup.done.is_set()
+
+
+async def test_a_floor_result_for_an_older_silence_check_changes_nothing() -> None:
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    await _connected(sup, ports)
+    ports.now = 10 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_ESCALATE, 10 * SECOND, live=True, recipients=2))
+    ports.now = 13 * SECOND
+    await sup.submit(Event(cc.EVENT_AI_LINE_DONE, 13 * SECOND))
+    ports.now = 20 * SECOND
+    await sup.submit(Event(cc.EVENT_STAFF_CLAIMED, 20 * SECOND, sid="s1", identity=STAFF))
+    before = (sup.machine.state, sup.machine.ctx.floor, sup.machine.ctx.epoch)
+    old_check = sup.machine.ctx.verify_seq - 1
+    stale = await sup.submit(
+        Event(cc.EVENT_FLOOR_VERIFIED, 20 * SECOND, party="ai", check=old_check)
+    )
+    assert not isinstance(stale, Refused) and stale is not None and stale.row_id == "G10"
+    assert (sup.machine.state, sup.machine.ctx.floor, sup.machine.ctx.epoch) == before
+
+
+async def test_the_session_keepalive_runs_until_the_job_shuts_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cc, "SESSION_KEEPALIVE_MS", 1)
+    ports = FakePorts()
+    sup = _supervisor(ports)
+    sup.start_keepalive()
+    for _ in range(200):
+        await asyncio.sleep(0.001)
+        if "frappe.session_keepalive" in ports.effects:
+            break
+    assert "frappe.session_keepalive" in ports.effects
+    await sup._run_effect("job.shutdown")  # the job's shutdown stops the keep-alive
+    assert sup.done.is_set()
 
 
 async def test_a_capability_refused_with_a_stale_epoch_changes_nothing() -> None:

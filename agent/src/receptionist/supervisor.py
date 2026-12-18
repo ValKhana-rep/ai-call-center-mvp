@@ -86,6 +86,8 @@ class CallSupervisor:
         self._meta_latest: tuple[int, bytes] | None = None
         self._meta_written = 0
         self._meta_task: asyncio.Task[None] | None = None
+        self._finalizer: asyncio.Task[None] | None = None
+        self._keepalive: asyncio.Task[None] | None = None
         self._done = asyncio.Event()
 
     # -- read-only views -----------------------------------------------------------------------
@@ -170,7 +172,9 @@ class CallSupervisor:
             if nxt is None or nxt[0] > now:
                 return
             at, name = nxt
-            await self._dispatch(Event(f"{cc.TIMER_EVENT_PREFIX}{name}", at_ms=at))
+            # A silence-check timer carries the stamp of the check it belongs to (row G11).
+            check = self._machine.ctx.verify_seq if name == cc.TIMER_FLOOR_VERIFY else None
+            await self._dispatch(Event(f"{cc.TIMER_EVENT_PREFIX}{name}", at_ms=at, check=check))
 
     # -- transitions ---------------------------------------------------------------------------
 
@@ -181,7 +185,13 @@ class CallSupervisor:
             return result
         for name in result.audit:
             self._ports.audit(name)
-        for effect in result.effects:
+        for index, effect in enumerate(result.effects):
+            if effect == cc.EFFECT_AWAIT_FINALIZATION:
+                # The finalization task runs the effects that follow (the end session last)
+                # outside this serial queue, then reports finalization.done. Nothing after it
+                # runs here.
+                self._start_finalization(result.effects[index + 1 :])
+                break
             try:
                 await self._run_effect(effect)
             except Exception as exc:  # one failed effect never stops the rest of the call
@@ -198,29 +208,73 @@ class CallSupervisor:
         elif head == "ai.session_start":
             self._spawn(self._start_recovery_session())
         elif head == "floor.verify_silent":
-            self._spawn(self._verify_floor(arg))
+            self._spawn(self._verify_floor(arg, self._machine.ctx.verify_seq))
         elif head == "lk.revoke_publish":
             await self._floor.revoke(arg)
-        elif head == "lk.restore_publish":
+        elif head == "lk.grant_publish":
+            # Only the microphone, only server-side, only into the staff floor (T40, T56, T70).
             await self._floor.restore(arg.partition(":")[0])
         elif head == "lk.remove_participant":
             identity = self._identity_for(arg)
             if identity is not None:
                 await self._ports.remove_participant(identity, self._ports.now_ms())
+        elif head == "lk.remove_participants" and arg == "non_agent":
+            # The flush removes the guest and any staff participant; the room stays (E01, E06).
+            for role in (cc.ROLE_GUEST, cc.ROLE_STAFF):
+                identity = self._identity_for(role)
+                if identity is not None:
+                    await self._ports.remove_participant(identity, self._ports.now_ms())
         elif head == "lk.delete_room":
             await self._ports.delete_room()
+        elif effect == cc.EFFECT_ABANDON_FINALIZATION:
+            if self._finalizer is not None:
+                self._finalizer.cancel()
         elif head == "worker.refuse_admissions":
             self._admissions_closed = True
         elif head == "job.shutdown":
+            if self._keepalive is not None:
+                self._keepalive.cancel()
             self._done.set()
         else:
             await self._ports.effect(effect)
 
-    async def _verify_floor(self, role: str) -> None:
+    async def _verify_floor(self, role: str, check: int) -> None:
         ok = await self._floor.verify_silent(role, self._machine.settings.floor_verify_ms)
         if ok:
-            self._spawn(self.submit(self._event(cc.EVENT_FLOOR_VERIFIED, party=role)))
+            self._spawn(
+                self.submit(self._event(cc.EVENT_FLOOR_VERIFIED, party=role, check=check))
+            )
         # On timeout nothing is sent: the floor_verify timer ends the call (fail closed).
+
+    def _start_finalization(self, rest: tuple[str, ...]) -> None:
+        self._finalizer = self._spawn(self._finalize(rest))
+
+    async def _finalize(self, rest: tuple[str, ...]) -> None:
+        """Run the effects after worker.await_finalization (the end session last), then report
+        finalization.done. A write that exhausts its retries is logged by name only."""
+        try:
+            for effect in rest:
+                await self._ports.effect(effect)
+        except Exception as exc:
+            logger.warning("finalization failed (%s)", type(exc).__name__)
+            self._ports.audit("finalization.failed")
+        await self.submit(self._event(cc.EVENT_FINALIZATION_DONE))
+
+    def start_keepalive(self) -> None:
+        """Start the session-bound keep-alive. The worker calls it once the AI Session starts."""
+        if self._keepalive is None:
+            self._keepalive = self._spawn(self._keepalive_loop())
+
+    async def _keepalive_loop(self) -> None:
+        while not self._done.is_set():
+            await asyncio.sleep(cc.SESSION_KEEPALIVE_MS / 1000)
+            if self._done.is_set():
+                return
+            try:
+                await self._ports.effect(cc.EFFECT_SESSION_KEEPALIVE)
+            except Exception as exc:
+                logger.warning("session keep-alive failed (%s)", type(exc).__name__)
+                self._ports.audit("keepalive.failed")
 
     async def _close_ai_session(self) -> None:
         session, self._ai = self._ai, None
@@ -294,10 +348,12 @@ class CallSupervisor:
         self._ports.audit("participant.removed")
         await self._ports.remove_participant(identity, self._ports.now_ms())
 
-    async def capability(self, name: str, epoch: int) -> Transition | Refused | None:
-        """A staff capability (``cap.*``). Only the verifier calls this; RPC and data packets
-        never reach it."""
-        return await self.submit(self._event(name, epoch=epoch))
+    async def capability(
+        self, name: str, epoch: int, claims: str = "current"
+    ) -> Transition | Refused | None:
+        """A staff capability (cap.*). Only the verifier calls this; RPC and data packets never
+        reach it. The claims are the verifier's result: current, stale or expired."""
+        return await self.submit(self._event(name, epoch=epoch, claims=claims))
 
     # -- metadata ------------------------------------------------------------------------------
 

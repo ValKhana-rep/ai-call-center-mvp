@@ -30,13 +30,15 @@
       "recovery_start_ms": 10000,
       "recovery_start_attempts": 2,
       "max_escalations": 2,
-      "end_flush_ms": 2000
+      "end_flush_ms": 2000,
+      "finalize_window_ms": 600000
     },
     "notes": {
       "max_call_ms": "900000 in production. Campaign calls use the per-scenario test cap from the reservation (360000-600000).",
       "staff_hold_hard_ms": "min(staff_hold_hard_max_ms, connected_at + max_call_ms - recovery_reserve_ms - hold_started_at)",
       "staff_hold_soft": "armed only when it falls before the hard limit",
-      "transition_line_max_ms": "must be < invite_renotify_ms (settings validation)"
+      "transition_line_max_ms": "must be < invite_renotify_ms (settings validation)",
+      "finalize_window_ms": "backstop: the room and job stay alive at most this long after the end, waiting for finalization.done (Frappe-outage case)"
     }
   },
   "cap_epoch_values": {
@@ -49,9 +51,52 @@
     "pending_invite",
     "reconnect_race",
     "staff_drop_on_hold",
-    "failed_recovery"
+    "failed_recovery",
+    "immediate_resume",
+    "revoke_while_queued",
+    "queued_stale_timeout",
+    "expired_while_queued",
+    "late_finalization"
   ],
   "transitions": [
+    {
+      "id": "G12",
+      "from": "*",
+      "event": "cap",
+      "guard": "cap_expired",
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [],
+      "effects": [
+        "worker.reply:401 invalid_capability"
+      ],
+      "audit": [
+        "capability.refused"
+      ]
+    },
+    {
+      "id": "G09",
+      "from": "*",
+      "event": "cap",
+      "guard": "cap_claims_stale",
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [],
+      "effects": [
+        "worker.reply:403 capability_mismatch"
+      ],
+      "audit": [
+        "capability.refused"
+      ]
+    },
     {
       "id": "G01",
       "from": "*",
@@ -123,6 +168,23 @@
       ]
     },
     {
+      "id": "G10",
+      "from": "*",
+      "event": "floor.verified",
+      "guard": "verify_stale",
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [],
+      "effects": [],
+      "audit": [
+        "late_event.ignored"
+      ]
+    },
+    {
       "id": "G05",
       "from": "*",
       "event": "job.request",
@@ -142,6 +204,23 @@
       ]
     },
     {
+      "id": "G11",
+      "from": "*",
+      "event": "timer.floor_verify",
+      "guard": "verify_stale",
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [],
+      "effects": [],
+      "audit": [
+        "late_event.ignored"
+      ]
+    },
+    {
       "id": "G06",
       "from": "*",
       "event": "timer.floor_verify",
@@ -155,7 +234,8 @@
       "end_by": "system",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -172,8 +252,9 @@
         "frappe.call_live_clear",
         "frappe.call_log_end",
         "frappe.store_transcript",
-        "frappe.end_session",
-        "ledger.settle"
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
       ],
       "audit": [
         "call.ended"
@@ -196,7 +277,7 @@
       "ctx": [],
       "effects": [
         "frappe.handoff_validate",
-        "lk.mint_staff_token"
+        "lk.mint_staff_token:no_publish"
       ],
       "audit": [
         "admission.token_issued"
@@ -220,7 +301,7 @@
         "rejoins+1"
       ],
       "effects": [
-        "lk.mint_staff_rejoin_token"
+        "lk.mint_staff_rejoin_token:no_publish"
       ],
       "audit": [
         "admission.rejoin_token_issued"
@@ -290,9 +371,11 @@
       "notice": "no_show",
       "end_reason": "no_show",
       "end_by": "system",
+      "never_connected": true,
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -304,13 +387,9 @@
       "effects": [
         "worker.refuse_admissions",
         "ai.session_close",
-        "lk.remove_participant:staff",
-        "frappe.mark_unanswered_if_pending",
-        "frappe.call_live_clear",
-        "frappe.call_log_end",
-        "frappe.store_transcript",
-        "frappe.end_session",
-        "ledger.settle"
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session_if_started"
       ],
       "audit": [
         "call.ended"
@@ -330,9 +409,11 @@
       "notice": "ai_unavailable",
       "end_reason": "ai_unavailable",
       "end_by": "system",
+      "never_connected": true,
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -344,13 +425,85 @@
       "effects": [
         "worker.refuse_admissions",
         "ai.session_close",
-        "lk.remove_participant:staff",
-        "frappe.mark_unanswered_if_pending",
-        "frappe.call_live_clear",
-        "frappe.call_log_end",
-        "frappe.store_transcript",
-        "frappe.end_session",
-        "ledger.settle"
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session_if_started"
+      ],
+      "audit": [
+        "call.ended"
+      ]
+    },
+    {
+      "id": "T04",
+      "from": [
+        "connecting"
+      ],
+      "event": "guest.disconnected",
+      "guard": "client_initiated",
+      "to": "ended",
+      "floor": "none",
+      "hold": null,
+      "agent_phase": "off",
+      "notice": "guest_hangup",
+      "end_reason": "guest_hangup",
+      "end_by": "guest",
+      "never_connected": true,
+      "timers": {
+        "start": [
+          "end_flush",
+          "finalize_window"
+        ],
+        "cancel": [
+          "*"
+        ]
+      },
+      "ctx": [
+        "staff_absent"
+      ],
+      "effects": [
+        "worker.refuse_admissions",
+        "ai.session_close",
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session_if_started"
+      ],
+      "audit": [
+        "call.ended"
+      ]
+    },
+    {
+      "id": "T05",
+      "from": [
+        "connecting"
+      ],
+      "event": "timer.guest_grace",
+      "guard": null,
+      "to": "ended",
+      "floor": "none",
+      "hold": null,
+      "agent_phase": "off",
+      "notice": "guest_lost",
+      "end_reason": "guest_lost",
+      "end_by": "system",
+      "never_connected": true,
+      "timers": {
+        "start": [
+          "end_flush",
+          "finalize_window"
+        ],
+        "cancel": [
+          "*"
+        ]
+      },
+      "ctx": [
+        "staff_absent"
+      ],
+      "effects": [
+        "worker.refuse_admissions",
+        "ai.session_close",
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session_if_started"
       ],
       "audit": [
         "call.ended"
@@ -524,6 +677,7 @@
         "verify=ai"
       ],
       "effects": [
+        "lk.revoke_publish:staff",
         "ai.say_cut",
         "ai.hold",
         "floor.verify_silent:ai"
@@ -610,6 +764,7 @@
         "verify=ai"
       ],
       "effects": [
+        "lk.revoke_publish:staff",
         "floor.verify_silent:ai"
       ],
       "audit": [
@@ -655,7 +810,9 @@
       "ctx": [
         "verify=none"
       ],
-      "effects": [],
+      "effects": [
+        "lk.grant_publish:staff:microphone"
+      ],
       "audit": [
         "floor.granted"
       ]
@@ -957,7 +1114,8 @@
       "end_by": "staff",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -975,8 +1133,9 @@
         "frappe.call_live_clear",
         "frappe.call_log_end",
         "frappe.store_transcript",
-        "frappe.end_session",
-        "ledger.settle"
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
       ],
       "audit": [
         "call.ended"
@@ -1064,7 +1223,9 @@
       "ctx": [
         "staff_present"
       ],
-      "effects": [],
+      "effects": [
+        "lk.grant_publish:staff:microphone"
+      ],
       "audit": [
         "staff.reconnected"
       ]
@@ -1117,12 +1278,15 @@
       "timers": {
         "cancel": [
           "staff_hold_soft",
-          "staff_hold_hard"
+          "staff_hold_hard",
+          "floor_verify"
         ]
       },
-      "ctx": [],
+      "ctx": [
+        "verify=none"
+      ],
       "effects": [
-        "lk.restore_publish:staff:microphone",
+        "lk.grant_publish:staff:microphone",
         "worker.reply:200"
       ],
       "audit": [
@@ -1185,7 +1349,8 @@
       "end_by": "staff",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1203,8 +1368,9 @@
         "frappe.call_live_clear",
         "frappe.call_log_end",
         "frappe.store_transcript",
-        "frappe.end_session",
-        "ledger.settle"
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
       ],
       "audit": [
         "hold.ended",
@@ -1575,7 +1741,8 @@
       "end_by": "system",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1592,8 +1759,9 @@
         "frappe.call_live_clear",
         "frappe.call_log_end",
         "frappe.store_transcript",
-        "frappe.end_session",
-        "ledger.settle"
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
       ],
       "audit": [
         "recovery.failed",
@@ -1646,7 +1814,8 @@
       "end_by": "system",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1663,8 +1832,9 @@
         "frappe.call_live_clear",
         "frappe.call_log_end",
         "frappe.store_transcript",
-        "frappe.end_session",
-        "ledger.settle"
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
       ],
       "audit": [
         "recovery.failed",
@@ -1723,7 +1893,8 @@
       "end_by": "guest",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1740,8 +1911,9 @@
         "frappe.call_live_clear",
         "frappe.call_log_end",
         "frappe.store_transcript",
-        "frappe.end_session",
-        "ledger.settle"
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
       ],
       "audit": [
         "call.ended"
@@ -1809,7 +1981,8 @@
       "end_by": "system",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1826,8 +1999,9 @@
         "frappe.call_live_clear",
         "frappe.call_log_end",
         "frappe.store_transcript",
-        "frappe.end_session",
-        "ledger.settle"
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
       ],
       "audit": [
         "call.ended"
@@ -1847,7 +2021,8 @@
       "end_by": "system",
       "timers": {
         "start": [
-          "end_flush"
+          "end_flush",
+          "finalize_window"
         ],
         "cancel": [
           "*"
@@ -1865,8 +2040,9 @@
         "frappe.call_live_clear",
         "frappe.call_log_end",
         "frappe.store_transcript",
-        "frappe.end_session",
-        "ledger.settle"
+        "ledger.settle",
+        "worker.await_finalization",
+        "frappe.end_session"
       ],
       "audit": [
         "call.ended"
@@ -1878,6 +2054,105 @@
         "ended"
       ],
       "event": "timer.end_flush",
+      "guard": "not_finalized",
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [
+        "flushed"
+      ],
+      "effects": [
+        "lk.remove_participants:non_agent"
+      ],
+      "audit": []
+    },
+    {
+      "id": "E06",
+      "from": [
+        "ended"
+      ],
+      "event": "timer.end_flush",
+      "guard": "finalized",
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [
+        "flushed",
+        "room_deleted"
+      ],
+      "effects": [
+        "lk.remove_participants:non_agent",
+        "lk.delete_room",
+        "job.shutdown"
+      ],
+      "audit": []
+    },
+    {
+      "id": "E07",
+      "from": [
+        "ended"
+      ],
+      "event": "finalization.done",
+      "guard": "flushed",
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {
+        "cancel": [
+          "finalize_window"
+        ]
+      },
+      "ctx": [
+        "finalized",
+        "room_deleted"
+      ],
+      "effects": [
+        "lk.delete_room",
+        "job.shutdown"
+      ],
+      "audit": [
+        "finalization.completed"
+      ]
+    },
+    {
+      "id": "E08",
+      "from": [
+        "ended"
+      ],
+      "event": "finalization.done",
+      "guard": "not_flushed",
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {
+        "cancel": [
+          "finalize_window"
+        ]
+      },
+      "ctx": [
+        "finalized"
+      ],
+      "effects": [],
+      "audit": [
+        "finalization.completed"
+      ]
+    },
+    {
+      "id": "E09",
+      "from": [
+        "ended"
+      ],
+      "event": "timer.finalize_window",
       "guard": null,
       "to": "=",
       "floor": "=",
@@ -1885,12 +2160,17 @@
       "agent_phase": "=",
       "notice": "=",
       "timers": {},
-      "ctx": [],
+      "ctx": [
+        "room_deleted"
+      ],
       "effects": [
+        "worker.abandon_finalization",
         "lk.delete_room",
         "job.shutdown"
       ],
-      "audit": []
+      "audit": [
+        "finalization.abandoned"
+      ]
     },
     {
       "id": "E02",
@@ -1953,6 +2233,69 @@
       ],
       "audit": [
         "dispatch.duplicate_rejected"
+      ]
+    },
+    {
+      "id": "E10",
+      "from": [
+        "ended"
+      ],
+      "event": "staff.claimed",
+      "guard": null,
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [],
+      "effects": [
+        "lk.remove_participant:staff"
+      ],
+      "audit": [
+        "admission.refused"
+      ]
+    },
+    {
+      "id": "E11",
+      "from": [
+        "ended"
+      ],
+      "event": "guest.reconnected",
+      "guard": null,
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [],
+      "effects": [
+        "lk.remove_participant:guest"
+      ],
+      "audit": [
+        "late_event.ignored"
+      ]
+    },
+    {
+      "id": "E12",
+      "from": [
+        "ended"
+      ],
+      "event": "staff.reconnected",
+      "guard": null,
+      "to": "=",
+      "floor": "=",
+      "hold": "=",
+      "agent_phase": "=",
+      "notice": "=",
+      "timers": {},
+      "ctx": [],
+      "effects": [
+        "lk.remove_participant:staff"
+      ],
+      "audit": [
+        "admission.refused"
       ]
     },
     {
@@ -2041,7 +2384,11 @@
           "expect": {
             "rule": "T32",
             "state": "staff_admitting",
-            "floor": "none"
+            "floor": "none",
+            "effects": [
+              "lk.revoke_publish:staff",
+              "floor.verify_silent:ai"
+            ]
           }
         },
         {
@@ -2050,7 +2397,10 @@
           "party": "ai",
           "expect": {
             "rule": "T40",
-            "floor": "staff"
+            "floor": "staff",
+            "effects": [
+              "lk.grant_publish:staff:microphone"
+            ]
           }
         },
         {
@@ -2112,7 +2462,7 @@
             "state": "transferred",
             "floor": "staff",
             "effects": [
-              "lk.restore_publish:staff:microphone"
+              "lk.grant_publish:staff:microphone"
             ],
             "timers_absent": [
               "staff_hold_soft",
@@ -2136,8 +2486,9 @@
               "frappe.call_live_clear",
               "frappe.call_log_end",
               "frappe.store_transcript",
-              "frappe.end_session",
-              "ledger.settle"
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
             ],
             "audit": [
               "call.ended"
@@ -2155,6 +2506,16 @@
           "event": "timer.end_flush",
           "expect": {
             "rule": "E01",
+            "effects": [
+              "lk.remove_participants:non_agent"
+            ]
+          }
+        },
+        {
+          "at": 125000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07",
             "effects": [
               "lk.delete_room",
               "job.shutdown"
@@ -2239,7 +2600,7 @@
             "rule": "A01",
             "effects": [
               "frappe.handoff_validate",
-              "lk.mint_staff_token"
+              "lk.mint_staff_token:no_publish"
             ]
           }
         },
@@ -2694,7 +3055,9 @@
             "effects": [
               "ai.say_if_floor:max_duration",
               "frappe.call_log_end",
-              "ledger.settle"
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
             ]
           }
         }
@@ -3549,9 +3912,9 @@
           "event": "guest.reconnected",
           "sid": "g1",
           "expect": {
-            "rule": "E05",
-            "audit": [
-              "late_event.ignored"
+            "rule": "E11",
+            "effects": [
+              "lk.remove_participant:guest"
             ]
           }
         }
@@ -3676,7 +4039,7 @@
     },
     {
       "id": "V12a",
-      "title": "Guest hangs up while connecting; staff capability refused",
+      "title": "Guest hangs up while connecting (never connected: no call log, no transcript); staff capability refused",
       "covers_hangup": [
         {
           "state": "connecting",
@@ -3702,9 +4065,16 @@
           "event": "guest.disconnected",
           "reason": "client_initiated",
           "expect": {
-            "rule": "C10",
+            "rule": "T04",
             "state": "ended",
-            "end_reason": "guest_hangup"
+            "end_reason": "guest_hangup",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session_if_started"
+            ]
           }
         }
       ]
@@ -4608,7 +4978,7 @@
     },
     {
       "id": "V16a",
-      "title": "Guest never joins within the token window",
+      "title": "Guest never joins within the token window (never connected: no call log, no transcript)",
       "steps": [
         {
           "at": 130000,
@@ -4618,7 +4988,11 @@
             "state": "ended",
             "end_reason": "no_show",
             "effects": [
-              "ledger.settle"
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session_if_started"
             ]
           }
         }
@@ -4626,7 +5000,7 @@
     },
     {
       "id": "V16b",
-      "title": "The AI session cannot start",
+      "title": "The AI session cannot start (never connected: no call log, no transcript)",
       "steps": [
         {
           "at": 3000,
@@ -4634,7 +5008,14 @@
           "expect": {
             "rule": "T03",
             "state": "ended",
-            "end_reason": "ai_unavailable"
+            "end_reason": "ai_unavailable",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session_if_started"
+            ]
           }
         }
       ]
@@ -4802,7 +5183,7 @@
           "expect": {
             "rule": "A02",
             "effects": [
-              "lk.mint_staff_rejoin_token"
+              "lk.mint_staff_rejoin_token:no_publish"
             ]
           }
         },
@@ -5072,6 +5453,1493 @@
             "rule": "T62",
             "state": "ai_active",
             "floor": "ai"
+          }
+        }
+      ]
+    },
+    {
+      "id": "AH-A",
+      "title": "Expected records AH-01..AH-04: the AI handles the call, no escalation, the guest hangs up",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 300000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended",
+            "end_reason": "guest_hangup",
+            "audit": [
+              "call.ended"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "AH-05",
+      "title": "Expected records AH-05: complaint escalated, staff joins, Return to AI, the guest hangs up",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 60000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested",
+            "escalations": 1,
+            "audit": [
+              "escalation.requested",
+              "staff.invited"
+            ]
+          }
+        },
+        {
+          "at": 64000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none",
+            "hold": "initial",
+            "audit": [
+              "hold.started"
+            ]
+          }
+        },
+        {
+          "at": 75000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 75500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 76500,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff",
+            "effects": [
+              "ai.session_close"
+            ],
+            "audit": [
+              "hold.ended",
+              "staff.joined"
+            ]
+          }
+        },
+        {
+          "at": 180000,
+          "event": "cap.return_to_ai",
+          "epoch": "current",
+          "expect": {
+            "rule": "T52",
+            "state": "returned_to_ai",
+            "effects": [
+              "frappe.reset_after_recovery:returned_to_ai"
+            ],
+            "audit": [
+              "returned_to_ai"
+            ]
+          }
+        },
+        {
+          "at": 180400,
+          "event": "floor.verified",
+          "party": "staff",
+          "expect": {
+            "rule": "T60"
+          }
+        },
+        {
+          "at": 182000,
+          "event": "recovery.ready",
+          "expect": {
+            "rule": "T62",
+            "state": "ai_active",
+            "floor": "ai",
+            "audit": [
+              "ai.recovered"
+            ]
+          }
+        },
+        {
+          "at": 300000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended",
+            "end_reason": "guest_hangup",
+            "audit": [
+              "call.ended"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "AH-06",
+      "title": "Expected records AH-06: staff joins, holds, resumes and hangs up",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 60000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested",
+            "escalations": 1,
+            "audit": [
+              "escalation.requested",
+              "staff.invited"
+            ]
+          }
+        },
+        {
+          "at": 64000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none",
+            "hold": "initial",
+            "audit": [
+              "hold.started"
+            ]
+          }
+        },
+        {
+          "at": 75000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 75500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 76500,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff",
+            "effects": [
+              "ai.session_close"
+            ],
+            "audit": [
+              "hold.ended",
+              "staff.joined"
+            ]
+          }
+        },
+        {
+          "at": 150000,
+          "event": "cap.hold",
+          "epoch": "current",
+          "expect": {
+            "rule": "T50",
+            "state": "staff_hold",
+            "floor": "none",
+            "hold": "staff",
+            "audit": [
+              "hold.started"
+            ]
+          }
+        },
+        {
+          "at": 150300,
+          "event": "floor.verified",
+          "party": "staff",
+          "expect": {
+            "rule": "T79"
+          }
+        },
+        {
+          "at": 200000,
+          "event": "cap.resume",
+          "epoch": "current",
+          "expect": {
+            "rule": "T70",
+            "state": "transferred",
+            "floor": "staff",
+            "audit": [
+              "hold.ended"
+            ]
+          }
+        },
+        {
+          "at": 280000,
+          "event": "cap.hang_up",
+          "epoch": "current",
+          "expect": {
+            "rule": "T53",
+            "state": "ended",
+            "end_reason": "staff_hangup",
+            "audit": [
+              "call.ended"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "AH-07",
+      "title": "Expected records AH-07: nobody joins, one re-notify, AI recovery with a callback, the guest hangs up",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 60000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested",
+            "escalations": 1,
+            "audit": [
+              "escalation.requested",
+              "staff.invited"
+            ]
+          }
+        },
+        {
+          "at": 64000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none",
+            "hold": "initial",
+            "audit": [
+              "hold.started"
+            ]
+          }
+        },
+        {
+          "at": 90000,
+          "event": "timer.invite_renotify",
+          "expect": {
+            "rule": "T30",
+            "state": "initial_hold",
+            "effects": [
+              "frappe.renotify"
+            ],
+            "audit": [
+              "staff.invited"
+            ]
+          }
+        },
+        {
+          "at": 180000,
+          "event": "timer.initial_hold_max",
+          "expect": {
+            "rule": "T31",
+            "state": "ai_recovery",
+            "notice": "unanswered",
+            "effects": [
+              "frappe.reset_after_recovery:unanswered",
+              "frappe.mark_unanswered"
+            ],
+            "audit": [
+              "escalation.unanswered"
+            ]
+          }
+        },
+        {
+          "at": 180500,
+          "event": "recovery.ready",
+          "expect": {
+            "rule": "T62",
+            "state": "ai_active",
+            "floor": "ai",
+            "audit": [
+              "ai.recovered"
+            ]
+          }
+        },
+        {
+          "at": 300000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended",
+            "end_reason": "guest_hangup",
+            "audit": [
+              "call.ended"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "AH-08",
+      "title": "Expected records AH-08: urgent safety, immediate escalation, staff joins and hangs up",
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested",
+            "escalations": 1,
+            "audit": [
+              "escalation.requested",
+              "staff.invited"
+            ]
+          }
+        },
+        {
+          "at": 24000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none",
+            "hold": "initial",
+            "audit": [
+              "hold.started"
+            ]
+          }
+        },
+        {
+          "at": 30000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 30500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 31500,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff",
+            "effects": [
+              "ai.session_close"
+            ],
+            "audit": [
+              "hold.ended",
+              "staff.joined"
+            ]
+          }
+        },
+        {
+          "at": 200000,
+          "event": "cap.hang_up",
+          "epoch": "current",
+          "expect": {
+            "rule": "T53",
+            "state": "ended",
+            "end_reason": "staff_hangup",
+            "audit": [
+              "call.ended"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "V21",
+      "title": "Immediate Resume after Hold: the pending hold verification is cancelled and its late result ignored; an old result cannot satisfy the next hold's check",
+      "races": [
+        "immediate_resume"
+      ],
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none",
+            "effects": [
+              "lk.revoke_publish:staff",
+              "floor.verify_silent:ai"
+            ]
+          }
+        },
+        {
+          "at": 20500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff",
+            "effects": [
+              "lk.grant_publish:staff:microphone"
+            ]
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 40000,
+          "event": "cap.hold",
+          "epoch": "current",
+          "expect": {
+            "rule": "T50",
+            "state": "staff_hold",
+            "floor": "none",
+            "effects": [
+              "lk.revoke_publish:staff",
+              "floor.verify_silent:staff"
+            ],
+            "timers_armed": {
+              "floor_verify": 42000
+            }
+          }
+        },
+        {
+          "at": 40400,
+          "event": "cap.resume",
+          "epoch": "current",
+          "expect": {
+            "rule": "T70",
+            "state": "transferred",
+            "floor": "staff",
+            "effects": [
+              "lk.grant_publish:staff:microphone",
+              "worker.reply:200"
+            ],
+            "timers_absent": [
+              "floor_verify",
+              "staff_hold_soft",
+              "staff_hold_hard"
+            ]
+          }
+        },
+        {
+          "at": 41000,
+          "event": "floor.verified",
+          "party": "staff",
+          "check": "stale",
+          "expect": {
+            "rule": "G10",
+            "state": "transferred",
+            "floor": "staff",
+            "audit": [
+              "late_event.ignored"
+            ]
+          }
+        },
+        {
+          "at": 50000,
+          "event": "cap.hold",
+          "epoch": "current",
+          "expect": {
+            "rule": "T50",
+            "state": "staff_hold",
+            "timers_armed": {
+              "floor_verify": 52000
+            }
+          }
+        },
+        {
+          "at": 50200,
+          "event": "floor.verified",
+          "party": "staff",
+          "check": "stale",
+          "expect": {
+            "rule": "G10",
+            "state": "staff_hold",
+            "timers_armed": {
+              "floor_verify": 52000
+            }
+          }
+        },
+        {
+          "at": 50300,
+          "event": "floor.verified",
+          "party": "staff",
+          "expect": {
+            "rule": "T79",
+            "timers_absent": [
+              "floor_verify"
+            ]
+          }
+        },
+        {
+          "at": 60000,
+          "event": "cap.resume",
+          "epoch": "current",
+          "expect": {
+            "rule": "T70",
+            "state": "transferred",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 70000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended",
+            "end_reason": "guest_hangup",
+            "effects": [
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ]
+          }
+        },
+        {
+          "at": 72000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01",
+            "effects": [
+              "lk.remove_participants:non_agent"
+            ]
+          }
+        },
+        {
+          "at": 72500,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07",
+            "effects": [
+              "lk.delete_room",
+              "job.shutdown"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "V22",
+      "title": "Immediate Resume after a rejoin on hold: the rejoin token cannot publish, the re-verification is cancelled by Resume, and its late result is ignored",
+      "races": [
+        "immediate_resume",
+        "reconnect_race"
+      ],
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none",
+            "effects": [
+              "lk.revoke_publish:staff",
+              "floor.verify_silent:ai"
+            ]
+          }
+        },
+        {
+          "at": 20500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff",
+            "effects": [
+              "lk.grant_publish:staff:microphone"
+            ]
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 40000,
+          "event": "cap.hold",
+          "epoch": "current",
+          "expect": {
+            "rule": "T50",
+            "state": "staff_hold"
+          }
+        },
+        {
+          "at": 40300,
+          "event": "floor.verified",
+          "party": "staff",
+          "expect": {
+            "rule": "T79"
+          }
+        },
+        {
+          "at": 50000,
+          "event": "staff.disconnected",
+          "reason": "connection_timeout",
+          "sid": "s1",
+          "expect": {
+            "rule": "T76",
+            "timers_armed": {
+              "staff_grace": 65000
+            }
+          }
+        },
+        {
+          "at": 52000,
+          "event": "staff.token_request",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "A02",
+            "effects": [
+              "lk.mint_staff_rejoin_token:no_publish"
+            ]
+          }
+        },
+        {
+          "at": 53000,
+          "event": "staff.reconnected",
+          "sid": "s2",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T77",
+            "state": "staff_hold",
+            "floor": "none",
+            "effects": [
+              "lk.revoke_publish:staff",
+              "floor.verify_silent:staff"
+            ],
+            "timers_armed": {
+              "floor_verify": 55000
+            },
+            "timers_absent": [
+              "staff_grace"
+            ]
+          }
+        },
+        {
+          "at": 53200,
+          "event": "cap.resume",
+          "epoch": "current",
+          "expect": {
+            "rule": "T70",
+            "state": "transferred",
+            "floor": "staff",
+            "effects": [
+              "lk.grant_publish:staff:microphone"
+            ],
+            "timers_absent": [
+              "floor_verify"
+            ]
+          }
+        },
+        {
+          "at": 54000,
+          "event": "floor.verified",
+          "party": "staff",
+          "check": "stale",
+          "expect": {
+            "rule": "G10",
+            "state": "transferred",
+            "audit": [
+              "late_event.ignored"
+            ]
+          }
+        },
+        {
+          "at": 60000,
+          "event": "cap.hang_up",
+          "epoch": "current",
+          "expect": {
+            "rule": "T53",
+            "state": "ended",
+            "end_reason": "staff_hangup",
+            "effects": [
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "V23",
+      "title": "Revoke while queued: a capability verified before the staff connection dropped, and one verified before the admission ended, are refused at consume time before the epoch check",
+      "races": [
+        "revoke_while_queued"
+      ],
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none",
+            "effects": [
+              "lk.revoke_publish:staff",
+              "floor.verify_silent:ai"
+            ]
+          }
+        },
+        {
+          "at": 20500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff",
+            "effects": [
+              "lk.grant_publish:staff:microphone"
+            ]
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 30000,
+          "event": "staff.disconnected",
+          "reason": "connection_timeout",
+          "sid": "s1",
+          "expect": {
+            "rule": "T55",
+            "state": "transferred"
+          }
+        },
+        {
+          "at": 30100,
+          "event": "cap.hold",
+          "epoch": "stale",
+          "claims": "stale",
+          "expect": {
+            "rule": "G09",
+            "state": "transferred",
+            "effects": [
+              "worker.reply:403 capability_mismatch"
+            ],
+            "audit": [
+              "capability.refused"
+            ]
+          }
+        },
+        {
+          "at": 32000,
+          "event": "staff.reconnected",
+          "sid": "s2",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T56",
+            "state": "transferred",
+            "floor": "staff",
+            "effects": [
+              "lk.grant_publish:staff:microphone"
+            ]
+          }
+        },
+        {
+          "at": 40000,
+          "event": "staff.disconnected",
+          "reason": "client_initiated",
+          "sid": "s2",
+          "expect": {
+            "rule": "T54",
+            "state": "ai_recovery"
+          }
+        },
+        {
+          "at": 40100,
+          "event": "cap.return_to_ai",
+          "epoch": "stale",
+          "claims": "stale",
+          "expect": {
+            "rule": "G09",
+            "state": "ai_recovery",
+            "effects": [
+              "worker.reply:403 capability_mismatch"
+            ]
+          }
+        },
+        {
+          "at": 40400,
+          "event": "floor.verified",
+          "party": "staff",
+          "expect": {
+            "rule": "T60"
+          }
+        },
+        {
+          "at": 42000,
+          "event": "recovery.ready",
+          "expect": {
+            "rule": "T62",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 50000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended",
+            "effects": [
+              "frappe.call_log_end",
+              "frappe.store_transcript",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "V24",
+      "title": "Guest joins, drops and never returns before the call connected (never connected: no call log, no transcript)",
+      "steps": [
+        {
+          "at": 500,
+          "event": "guest.disconnected",
+          "reason": "connection_timeout",
+          "expect": {
+            "rule": "C11",
+            "state": "connecting",
+            "timers_armed": {
+              "guest_grace": 20500
+            }
+          }
+        },
+        {
+          "at": 20500,
+          "event": "timer.guest_grace",
+          "expect": {
+            "rule": "T05",
+            "state": "ended",
+            "end_reason": "guest_lost",
+            "effects": [
+              "worker.refuse_admissions",
+              "ai.session_close",
+              "ledger.settle",
+              "worker.await_finalization",
+              "frappe.end_session_if_started"
+            ]
+          }
+        },
+        {
+          "at": 21000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E08",
+            "effects": [],
+            "audit": [
+              "finalization.completed"
+            ]
+          }
+        },
+        {
+          "at": 22500,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E06",
+            "effects": [
+              "lk.remove_participants:non_agent",
+              "lk.delete_room",
+              "job.shutdown"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "V25",
+      "title": "A floor_verify timeout already queued behind Resume is stale and does not end the resumed call",
+      "races": [
+        "immediate_resume",
+        "queued_stale_timeout"
+      ],
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none",
+            "effects": [
+              "lk.revoke_publish:staff",
+              "floor.verify_silent:ai"
+            ]
+          }
+        },
+        {
+          "at": 20500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff",
+            "effects": [
+              "lk.grant_publish:staff:microphone"
+            ]
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 40000,
+          "event": "cap.hold",
+          "epoch": "current",
+          "expect": {
+            "rule": "T50",
+            "timers_armed": {
+              "floor_verify": 42000
+            }
+          }
+        },
+        {
+          "at": 42000,
+          "event": "cap.resume",
+          "epoch": "current",
+          "expect": {
+            "rule": "T70",
+            "state": "transferred",
+            "timers_absent": [
+              "floor_verify"
+            ]
+          }
+        },
+        {
+          "at": 42000,
+          "event": "timer.floor_verify",
+          "queued": true,
+          "check": "stale",
+          "expect": {
+            "rule": "G11",
+            "state": "transferred",
+            "floor": "staff",
+            "audit": [
+              "late_event.ignored"
+            ]
+          }
+        },
+        {
+          "at": 50000,
+          "event": "cap.hold",
+          "epoch": "current",
+          "expect": {
+            "rule": "T50",
+            "timers_armed": {
+              "floor_verify": 52000
+            }
+          }
+        },
+        {
+          "at": 52000,
+          "event": "timer.floor_verify",
+          "expect": {
+            "rule": "G06",
+            "state": "ended",
+            "end_reason": "floor_unverifiable"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V26",
+      "title": "A capability that expires while queued is refused at consume time (401 invalid_capability) and changes nothing",
+      "races": [
+        "expired_while_queued"
+      ],
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01",
+            "state": "ai_active",
+            "floor": "ai"
+          }
+        },
+        {
+          "at": 10000,
+          "event": "ai.escalate",
+          "live": true,
+          "recipients": 1,
+          "expect": {
+            "rule": "T10",
+            "state": "escalation_requested"
+          }
+        },
+        {
+          "at": 13000,
+          "event": "ai.line_done",
+          "expect": {
+            "rule": "T21",
+            "state": "initial_hold",
+            "floor": "none"
+          }
+        },
+        {
+          "at": 20000,
+          "event": "staff.claimed",
+          "sid": "s1",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "T32",
+            "state": "staff_admitting",
+            "floor": "none",
+            "effects": [
+              "lk.revoke_publish:staff",
+              "floor.verify_silent:ai"
+            ]
+          }
+        },
+        {
+          "at": 20500,
+          "event": "floor.verified",
+          "party": "ai",
+          "expect": {
+            "rule": "T40",
+            "floor": "staff",
+            "effects": [
+              "lk.grant_publish:staff:microphone"
+            ]
+          }
+        },
+        {
+          "at": 22000,
+          "event": "admission.completed",
+          "expect": {
+            "rule": "T41",
+            "state": "transferred",
+            "floor": "staff"
+          }
+        },
+        {
+          "at": 40000,
+          "event": "cap.hold",
+          "epoch": "current",
+          "claims": "expired",
+          "expect": {
+            "rule": "G12",
+            "state": "transferred",
+            "floor": "staff",
+            "effects": [
+              "worker.reply:401 invalid_capability"
+            ],
+            "audit": [
+              "capability.refused"
+            ]
+          }
+        },
+        {
+          "at": 41000,
+          "event": "cap.hold",
+          "epoch": "current",
+          "expect": {
+            "rule": "T50",
+            "state": "staff_hold"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V27",
+      "title": "Frappe is down at the end and recovers after 3 minutes: participants are removed at the flush, the room and job stay up without model sessions, the writes complete, then the room is deleted and the job exits",
+      "races": [
+        "late_finalization"
+      ],
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01"
+          }
+        },
+        {
+          "at": 60000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended",
+            "timers_armed": {
+              "end_flush": 62000,
+              "finalize_window": 660000
+            }
+          }
+        },
+        {
+          "at": 62000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01",
+            "effects": [
+              "lk.remove_participants:non_agent"
+            ]
+          }
+        },
+        {
+          "at": 100000,
+          "event": "staff.claimed",
+          "sid": "s9",
+          "identity": "staff-9",
+          "expect": {
+            "rule": "E10",
+            "effects": [
+              "lk.remove_participant:staff"
+            ]
+          }
+        },
+        {
+          "at": 150000,
+          "event": "guest.reconnected",
+          "sid": "g2",
+          "expect": {
+            "rule": "E11",
+            "effects": [
+              "lk.remove_participant:guest"
+            ]
+          }
+        },
+        {
+          "at": 180000,
+          "event": "staff.reconnected",
+          "sid": "s3",
+          "identity": "staff-1",
+          "expect": {
+            "rule": "E12",
+            "effects": [
+              "lk.remove_participant:staff"
+            ]
+          }
+        },
+        {
+          "at": 240000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E07",
+            "effects": [
+              "lk.delete_room",
+              "job.shutdown"
+            ],
+            "timers_absent": [
+              "finalize_window"
+            ]
+          }
+        },
+        {
+          "at": 250000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E05"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V28",
+      "title": "Finalization never reports within the 10-minute window: the backstop abandons it, deletes the room and shuts the job down; a late report is ignored",
+      "races": [
+        "late_finalization"
+      ],
+      "steps": [
+        {
+          "at": 1000,
+          "event": "call.connected",
+          "sid": "g1",
+          "expect": {
+            "rule": "T01"
+          }
+        },
+        {
+          "at": 60000,
+          "event": "guest.disconnected",
+          "reason": "client_initiated",
+          "sid": "g1",
+          "expect": {
+            "rule": "C10",
+            "state": "ended"
+          }
+        },
+        {
+          "at": 62000,
+          "event": "timer.end_flush",
+          "expect": {
+            "rule": "E01",
+            "effects": [
+              "lk.remove_participants:non_agent"
+            ]
+          }
+        },
+        {
+          "at": 660000,
+          "event": "timer.finalize_window",
+          "expect": {
+            "rule": "E09",
+            "effects": [
+              "worker.abandon_finalization",
+              "lk.delete_room",
+              "job.shutdown"
+            ],
+            "audit": [
+              "finalization.abandoned"
+            ]
+          }
+        },
+        {
+          "at": 661000,
+          "event": "finalization.done",
+          "expect": {
+            "rule": "E05"
           }
         }
       ]
