@@ -8,9 +8,10 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs test/ah.test.mjs test/fake-room.test.mjs test/journeys.test.mjs test/guest-live-refusal.test.mjs test/suite-list.test.mjs test/context.test.mjs",
+    "test": "node --test test/unit.test.mjs test/campaign.test.mjs test/portable.test.mjs test/gen-wavs.test.mjs test/ah.test.mjs test/fake-room.test.mjs test/journeys.test.mjs test/guest-live-refusal.test.mjs test/suite-list.test.mjs test/context.test.mjs test/preflight.test.mjs",
     "journeys:plan": "node journeys/run-journeys.mjs --offline",
-    "offline": "node run-call.mjs --offline --scenario scenarios/call1.yaml"
+    "offline": "node run-call.mjs --offline --scenario scenarios/call1.yaml",
+    "preflight": "node preflight-report.mjs"
   },
   "dependencies": {
     "playwright-core": "1.66.0-alpha-2026-11-18",
