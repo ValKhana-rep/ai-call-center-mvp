@@ -130,7 +130,7 @@ class EscalationNoticeTests(HandoffTestCase):
 			self.assertTrue(call.kwargs.get("after_commit"))
 			self.assertEqual(call.kwargs.get("user"), self.agent.user)
 
-	def test_the_notice_payload_is_ticket_id_fixed_text_and_join_url_only(self) -> None:
+	def test_the_notice_payload_is_ticket_id_status_and_epoch_only(self) -> None:
 		agent = self.agent
 		team = self.tickets.team([agent.user])
 		session = self.new_session()
@@ -147,10 +147,10 @@ class EscalationNoticeTests(HandoffTestCase):
 		self.assertEqual(args[0], EVENT)
 		self.assertEqual(kwargs, {"user": agent.user, "after_commit": True})
 		payload = args[1]
-		self.assertEqual(set(payload), {"ticket_id", "message", "join_url"})
+		# S1-9 (notifications.md §2): ticket id, status word and epoch only; the link lives in the Notification Log row.
+		self.assertEqual(set(payload), {"ticket_id", "status", "epoch"})
 		self.assertEqual(payload["ticket_id"], ticket)
-		self.assertEqual(payload["message"], handoff.NOTICE_TEXT)
-		self.assertIn(f"/ai-call-center/join?ticket={ticket}", payload["join_url"])
+		self.assertEqual(payload["status"], "waiting")
 		# No caller free text of any kind: not the name, the number, the e-mail or the secret.
 		rendered = repr(payload)
 		for leaked in ("Zebediah", "Quillfeather", "7946", "@", "jane.doe", "hunter2x9"):

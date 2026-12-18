@@ -24,7 +24,9 @@ import frappe
 from frappe.utils import now_datetime
 
 from ai_call_center import handoff, journal, sessions, ticket_guard
+from ai_call_center.api.calls import _ticket_in_session
 from ai_call_center.api.kb import rfc3339
+from ai_call_center.api.ticket import choice
 from ai_call_center.boundary import (
 	Forbidden,
 	InternalError,
@@ -224,6 +226,13 @@ def complete(handoff_token: str, participant_identity: str) -> Outcome:
 				{"ai_handoff_status": handoff.TRANSFERRED, "ai_last_operation": op.name},
 			)
 		handoff.revoke_for_session(session_id, reason="handoff_completed")
+		# notifications.md §4: an admission dismisses the open toasts of this escalation (rows are left as they are).
+		handoff.publish_status(
+			grant.ticket,
+			handoff.STATUS_ANSWERED,
+			handoff.escalation_recipients(grant.ticket),
+			handoff.escalation_number(session_id, grant.ticket),
+		)
 		completed_at = rfc3339(grant.consumed_at)
 		return journal.DomainResult(
 			data={
@@ -249,4 +258,70 @@ def complete(handoff_token: str, participant_identity: str) -> Outcome:
 		events=EVENTS_COMPLETE,
 		# No explicit session_id: the journal takes the bound session from the request and chains its
 		# replay re-check (ended/expired/rotated -> refused, activity touched), as calls.log_call does.
+	)
+
+
+# ===== S1-9: recovery back to the AI receptionist (desk-methods.md §4) ==========================
+RESET_KIND = "handoff.reset"
+RECOVERY_REASONS = ("no_recipients", "unanswered", "staff_left", "hold_limit", "returned_to_ai")
+
+
+@ai_method(
+	roles=(AI_TRUSTED_RUNTIME,),
+	methods=("POST",),
+	fields={"ticket_id": text(1, 140), "reason": choice(RECOVERY_REASONS)},
+	keyed=True,
+	session=sessions.REQUIRED,
+	runtime_only=True,
+)
+def reset_after_recovery(ticket_id: str, reason: str) -> Outcome:
+	"""The call went back to the AI receptionist. In one transaction: revoke the session's pending grants, clear
+	``ai_handoff_status`` and the ``acc_call_live`` indicator, and flag the ticket for callback (Council C4, A-5:
+	the native Front Desk callback rule then assigns it). A ticket with no pending status is a committed no-op
+	(``changed`` false). Keyed; a ticket outside the session is ``ticket_out_of_scope``."""
+	session_id = _bound_session()
+	if not _ticket_in_session(session_id, ticket_id):
+		raise PolicyRefused("ticket_out_of_scope")
+
+	def execute(op: Any) -> journal.DomainResult:
+		previous = str(frappe.db.get_value(TICKET, ticket_id, "ai_handoff_status") or "")
+		if not previous:
+			return journal.DomainResult(
+				data={"ticket_id": ticket_id, "changed": False, "handoff_status": ""},
+				target_doctype=TICKET,
+				target_name=ticket_id,
+				allowed_diff={"reason": [None, reason]},
+			)
+		revoked = handoff.revoke_for_session(session_id, reason="recovery")
+		with ticket_guard.ai_ticket_write():
+			frappe.db.set_value(
+				TICKET,
+				ticket_id,
+				{
+					"ai_handoff_status": "",
+					"ai_last_operation": op.name,
+					"ai_callback": 1,
+					"acc_call_live": 0,
+					"acc_call_live_since": None,
+				},
+				update_modified=False,
+			)
+		return journal.DomainResult(
+			data={"ticket_id": ticket_id, "changed": True, "handoff_status": ""},
+			target_doctype=TICKET,
+			target_name=ticket_id,
+			allowed_diff={
+				"ai_handoff_status": [previous, ""],
+				"ai_callback": [0, 1],
+				"grants_revoked": [None, revoked],
+				"reason": [None, reason],
+			},
+		)
+
+	return journal.run_keyed(
+		kind=RESET_KIND,
+		payload={"ticket_id": ticket_id, "reason": reason},
+		execute=execute,
+		target=(TICKET, ticket_id),
+		events=(),
 	)

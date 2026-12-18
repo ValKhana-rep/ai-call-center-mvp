@@ -382,8 +382,12 @@ def release(ticket: str, grant_id: str) -> int:
 
 def escalation_recipients(ticket: str) -> list[str]:
 	"""The staff users who may see a pending call on ``ticket``: members of the ticket's team (``HD Team
-	Member``) who pass the SAME gates as ``handoff.request_grant`` (staff role, active Helpdesk agent,
-	native write on the ticket). Sorted; never the AI principals."""
+	Member``, Front Desk for every AI ticket, Council C1) who pass the SAME gates as ``handoff.request_grant``
+	(staff role, active Helpdesk agent, native write on the ticket) and who have Desk notifications enabled
+	(notifications.md §1: a user with notifications switched off is told nothing, so is not counted).
+	Sorted; never the AI principals."""
+	from frappe.desk.doctype.notification_settings.notification_settings import is_notifications_enabled
+
 	team = frappe.db.get_value(TICKET, ticket, "agent_group")
 	if not team:
 		return []
@@ -394,26 +398,118 @@ def escalation_recipients(ticket: str) -> list[str]:
 			if user
 		}
 	)
-	return [user for user in members if staff_refusal(user, fresh=False) is None and ticket_permitted(user, ticket)]
+	return [
+		user
+		for user in members
+		if staff_refusal(user, fresh=False) is None
+		and ticket_permitted(user, ticket)
+		and is_notifications_enabled(user)
+	]
 
 
 def join_url(ticket: str) -> str:
 	return get_url(f"{JOIN_PAGE}?ticket={quote(ticket, safe='')}")
 
 
-def notify_escalation(*, ticket: str) -> list[str]:
-	"""Publish one ``acc_call_escalation`` notice per eligible staff user, when the browser handoff is
-	enabled in site config. Delivered only after the escalation commits (``after_commit``), so a rolled-back
-	escalation notifies nobody. Payload: ticket id, fixed text, join URL. NO caller free text (summary, name,
-	number or e-mail) is sent: masking cannot recognise a personal name, and the telephony design keeps
-	caller details out of notification text. Staff open the ticket, which they may already see natively.
-	Returns the recipients."""
+# --- escalation notifications (notifications.md §2-§4) --------------------------------------------
+
+NOTIFICATION_LOG = "Notification Log"
+ALERT_TYPE = "Alert"  # built-in type; Frappe's notification_skip_email_types lists it, so it is never e-mailed
+NOTIFY_SUBJECT = "Caller waiting on ticket {ticket}: join the call"  # fixed text: no caller data
+UNANSWERED_SUBJECT = {
+	"unanswered": "Missed call on ticket {ticket}: the caller was returned to the AI receptionist",
+	"guest_left": "Missed call on ticket {ticket}: the caller hung up",
+}
+STATUS_WAITING, STATUS_UNANSWERED, STATUS_ANSWERED = "waiting", "unanswered", "answered"
+
+
+def escalation_key(session_id: str, operation: str) -> str:
+	"""The dedupe key of one escalation (one row per call, escalation and recipient): stored in
+	``email_header``, because Frappe ignores a preset name for Notification Log."""
+	return f"acc-call:{session_id}:{operation}"
+
+
+def latest_escalation(ticket: str) -> tuple[str, str] | None:
+	"""``(session_id, operation)`` of the latest committed ``ticket.escalate`` that targets ``ticket``: the
+	escalation a call notice, a re-notice or an unanswered state is bound to (notifications.md §4)."""
+	rows = frappe.get_all(
+		"AI Operation",
+		filters={"kind": "ticket.escalate", "target_doctype": TICKET, "target_name": ticket, "status": "committed"},
+		fields=["name", "session_id"],
+		order_by="creation desc, name desc",
+		limit=1,
+	)
+	if not rows:
+		return None
+	return str(rows[0].session_id), str(rows[0].name)
+
+
+def escalation_number(session_id: str, ticket: str) -> int:
+	"""How many ``ticket.escalate`` operations this call has made against ``ticket`` (the realtime ``epoch``)."""
+	return int(
+		frappe.db.count("AI Operation", {"kind": "ticket.escalate", "session_id": session_id, "target_name": ticket})
+	)
+
+
+def escalation_logs(ticket: str, key: str) -> list[dict[str, Any]]:
+	return frappe.get_all(
+		NOTIFICATION_LOG,
+		filters={"type": ALERT_TYPE, "source_name": ticket, "email_header": key},
+		fields=["name", "for_user", "subject"],
+	)
+
+
+def publish_status(ticket: str, status: str, users: list[str], epoch: int) -> None:
+	"""One ``acc_call_escalation`` realtime event per user, after commit. Content-free apart from the ticket id,
+	the status word and the epoch (no caller text, no link: the Notification Log row carries the link)."""
+	payload = {"ticket_id": ticket, "status": status, "epoch": epoch}
+	for user in users:
+		frappe.publish_realtime(CALL_ESCALATION_EVENT, payload, user=user, after_commit=True)
+
+
+def insert_notice(user: str, ticket: str, key: str) -> None:
+	# Inserted in the caller's transaction (so a rolled-back escalation notifies nobody). ``document_type`` and
+	# ``document_name`` stay empty, so Helpdesk's notification_log before_insert hook never rewrites ``link``;
+	# ``link`` is the relative Desk form path.
+	frappe.get_doc(
+		{
+			"doctype": NOTIFICATION_LOG,
+			"type": ALERT_TYPE,
+			"for_user": user,
+			"from_user": frappe.session.user,
+			"subject": NOTIFY_SUBJECT.format(ticket=ticket),
+			"link": f"/app/hd-ticket/{quote(ticket, safe='')}",
+			"document_type": "",
+			"document_name": "",
+			"source_doctype": TICKET,
+			"source_name": ticket,
+			"email_header": key,
+			"read": 0,
+		}
+	).insert(ignore_permissions=True)
+
+
+def notify_escalation(*, ticket: str, session_id: str | None = None, operation: str | None = None) -> list[str]:
+	"""Notify the eligible Front Desk staff of a waiting call on ``ticket``: one Alert Notification Log row per
+	recipient (deduplicated per escalation, notifications.md §2), then one realtime ``waiting`` event per
+	recipient after commit. Only when the browser handoff is enabled in site config (as before S1-9). The
+	rows are written in the escalation's transaction; the events only after it commits. NO caller free text
+	(summary, name, number or e-mail) is sent or stored: masking cannot recognise a personal name.
+	``session_id``/``operation`` default to the latest committed escalation of the ticket. Returns the recipients."""
 	if not nod_mcp.flag_enabled(HANDOFF_ENABLED_CONF):
 		return []
+	if session_id is None or operation is None:
+		latest = latest_escalation(ticket)
+		if latest is None:
+			return []
+		session_id, operation = latest
 	recipients = escalation_recipients(ticket)
-	payload = {"ticket_id": ticket, "message": NOTICE_TEXT, "join_url": join_url(ticket)}
+	key = escalation_key(session_id, operation)
+	notified = {row["for_user"] for row in escalation_logs(ticket, key)}  # dedupe: one row per recipient
 	for user in recipients:
-		frappe.publish_realtime(CALL_ESCALATION_EVENT, payload, user=user, after_commit=True)
+		if user not in notified:
+			insert_notice(user, ticket, key)
+	publish_status(ticket, STATUS_WAITING, recipients, escalation_number(session_id, ticket))
 	return recipients
 
 

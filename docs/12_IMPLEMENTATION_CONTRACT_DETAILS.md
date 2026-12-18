@@ -349,6 +349,12 @@ Responses of covered methods on the served routes that the boundary handles in i
 | `ai_call_center.api.handoff.list_pending` | no | — | HANDOFF-01: `AI Trusted Runtime` only, bound `X-AI-Session` (§1.10) |
 | `ai_call_center.api.handoff.validate` | no | — | HANDOFF-01: `AI Trusted Runtime` only, bound `X-AI-Session`; non-consuming (§1.10) |
 | `ai_call_center.api.handoff.complete` | yes (kind `handoff.complete`) | — | HANDOFF-01: `AI Trusted Runtime` only, bound `X-AI-Session`; the only writer of `ai_handoff_status` `transferred` (§1.10) |
+| `ai_call_center.api.handoff.reset_after_recovery` | yes (kind `handoff.reset`) | — | S1-9 (desk-methods.md §4): `AI Trusted Runtime` only, bound `X-AI-Session`; revokes the session's pending grants, clears the handoff status and the live indicator, flags the callback (Council C4) |
+| `ai_call_center.api.calls.set_call_live` | yes (kind `calls.set_call_live`) | — | S1-9 (notifications.md §6): `AI Trusted Runtime` only, bound `X-AI-Session`; sets or clears the protected `acc_call_live` indicator of a ticket of the session |
+| `ai_call_center.api.call_notify.renotify` | yes (kind `call_notify.renotify`) | — | S1-9 (notifications.md §3): `AI Trusted Runtime` only, bound `X-AI-Session`; re-announces the waiting escalation (rows set unread, one row per new recipient) |
+| `ai_call_center.api.call_notify.mark_unanswered` | yes (kind `call_notify.unanswered`) | — | S1-9 (notifications.md §4): `AI Trusted Runtime` only, bound `X-AI-Session`; marks the escalation unanswered (`unanswered` or `guest_left`) and dismisses the toasts |
+| `ai_call_center.api.call_panel.join_view` | no | — | S1-9 (desk-methods.md §2): staff roles `Agent`/`Agent Manager` under their own session; the call panel state of a ticket the caller may write |
+| `ai_call_center.api.call_panel.join_config` | no | — | S1-9 (desk-methods.md §2): staff roles `Agent`/`Agent Manager`; same-origin worker paths and the `wss://` LiveKit URL |
 
 Later slices add their methods to this table (SEC-02, BOOK-03, NOD-02 confirm keyed-ness and event types for theirs, per OC-13); the registry test fails if the code and the published list diverge. The Frappe tests assert against a literal copy of this table (`PUBLISHED_METHODS` in `ai_call_center/tests/support.py`), never against production constants, and the repository test `tests/test_docs12_oc13.py` fails if that copy and this table differ.
 

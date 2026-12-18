@@ -75,7 +75,9 @@ scheduler_events = {
 	# AUTO-02 (docs/12 §4.1): lease expiry, 2-minute reconcile and due retries of outbound events.
 	# SEC-02d: repeat a staff-session revocation that did not complete (staff_sessions.PENDING_KEY).
 	"cron": {
-		"* * * * *": ["ai_call_center.delivery.run_scheduled", "ai_call_center.staff_sessions.retry_pending"]
+		"* * * * *": ["ai_call_center.delivery.run_scheduled", "ai_call_center.staff_sessions.retry_pending"],
+		# S1-9 (notifications.md §6): clear stale "customer on the line" flags (acc_call_live) every 5 minutes.
+		"*/5 * * * *": ["ai_call_center.api.calls.clear_stale_live"],
 	},
 }
 

@@ -398,6 +398,13 @@ PUBLISHED_METHODS: frozenset[str] = frozenset(
 		"ai_call_center.api.handoff.list_pending",  # HANDOFF-01 (trusted runtime)
 		"ai_call_center.api.handoff.validate",  # HANDOFF-01 (trusted runtime)
 		"ai_call_center.api.handoff.complete",  # HANDOFF-01 (trusted runtime, keyed)
+		# S1-9 (notifications.md, desk-methods.md)
+		"ai_call_center.api.call_panel.join_view",  # S1-9 Desk call panel (staff user, own session; GET)
+		"ai_call_center.api.call_panel.join_config",  # S1-9 Desk call panel (staff user, own session; GET)
+		"ai_call_center.api.call_notify.renotify",  # S1-9 (trusted runtime, bound session, keyed)
+		"ai_call_center.api.call_notify.mark_unanswered",  # S1-9 (trusted runtime, bound session, keyed)
+		"ai_call_center.api.calls.set_call_live",  # S1-9 (trusted runtime, bound session, keyed)
+		"ai_call_center.api.handoff.reset_after_recovery",  # S1-9 (trusted runtime, bound session, keyed)
 	}
 )
 

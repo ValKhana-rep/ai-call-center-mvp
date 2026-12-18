@@ -238,7 +238,7 @@ class TestCreateTicket(TicketToolTestCase):
 		first = self.committed(self.tool("create_ticket", body, key=key))
 		data = first["data"]
 		self.assertEqual(set(data), {"ticket_id", "status", "priority", "team", "version"})
-		self.assertEqual((data["team"], data["priority"]), ("Billing", "High"))  # repeat complaint (E2E-10)
+		self.assertEqual((data["team"], data["priority"]), ("Front Desk", "High"))  # repeat complaint (E2E-10); Council C1
 
 		ops = operations_for(self.ai.user)
 		self.assertEqual(len(ops), 1, ops)
@@ -261,7 +261,8 @@ class TestCreateTicket(TicketToolTestCase):
 		)
 		self.assertEqual(row.subject, summary)
 		self.assertIn("charged twice", row.description)
-		self.assertEqual((row.ticket_type, row.agent_group, row.priority), ("Incident", "Billing", "High"))
+		self.assertEqual((row.ticket_type, row.agent_group, row.priority), ("Incident", "Front Desk", "High"))
+		self.assertEqual(row.ai_category, "billing_complaint")  # S1-9: the claimed category is stored
 		self.assertFalse(row.contact)  # OC-23: anonymous -> no customer link
 		self.assertFalse(row.customer)
 		self.assertFalse(row.raised_by)
@@ -315,7 +316,7 @@ class TestCreateTicket(TicketToolTestCase):
 			"issue": "Opening hours? My father has chest pain.",
 		}
 		data = self.committed(self.tool("create_ticket", body))["data"]
-		self.assertEqual((data["team"], data["priority"]), ("Clinical Escalations", "Urgent"))
+		self.assertEqual((data["team"], data["priority"]), ("Front Desk", "Urgent"))  # Council C1: routed to Front Desk
 
 	def test_verified_current_caller_gets_a_linked_ticket(self) -> None:
 		contact, email = self.linked_caller()

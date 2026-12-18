@@ -25,9 +25,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import frappe
-from frappe.utils import escape_html, get_system_timezone
+from frappe.utils import escape_html, get_system_timezone, now_datetime
 
-from ai_call_center import call_redaction, journal, sessions
+from ai_call_center import call_redaction, journal, sessions, ticket_guard
 from ai_call_center.api.session import choice
 from ai_call_center.boundary import (
 	Field,
@@ -37,11 +37,13 @@ from ai_call_center.boundary import (
 	PolicyRefused,
 	ai_method,
 	current_request,
+	log_action,
 	text,
 	trusted_write,
 )
 
 KIND = "calls.log_call"
+TICKET = "HD Ticket"
 EVENTS: tuple[str, ...] = ()  # OC-13: log_call emits no §4 event type
 CALL_LOG = "TP Call Log"  # native Telephony DocType (telephony tp_call_log.json, autoname field:id)
 CALL_ID_PREFIX = "AI-CALL-"
@@ -240,3 +242,103 @@ def log_call(
 		),
 		events=EVENTS,
 	)
+
+
+# ===== S1-9: the "customer on the line" indicator (notifications.md §6) ==========================
+# ``calls.set_call_live``: the trusted runtime marks a ticket while a live escalation of this call targets it
+# (``live`` true at T10) and clears it (``live`` false) when the escalation ends. ``clear_stale_live`` is the
+# scheduled backstop. Both write the protected ``acc_call_live`` fields only inside ``ticket_guard.ai_ticket_write``.
+
+LIVE_KIND = "calls.set_call_live"
+LIVE_EVENTS: tuple[str, ...] = ()  # no §4 event: the indicator is a Desk field, not a lifecycle row
+STALE_AFTER = timedelta(minutes=20)  # max_call_ms (15 min, call-state.md) + 5 min
+LIVE_STALE_REASON = "call_live_stale_cleared"
+
+
+def _boolean() -> Field:
+	def parse(value: Any) -> bool:
+		if not isinstance(value, bool):
+			raise InvalidRequest("field_type")
+		return value
+
+	return Field(parse, required=True)
+
+
+@ai_method(
+	roles=(sessions.AI_TRUSTED_RUNTIME,),
+	methods=("POST",),
+	fields={"ticket_id": text(1, 140), "live": _boolean()},
+	keyed=True,
+	session=sessions.REQUIRED,
+	runtime_only=True,
+)
+def set_call_live(ticket_id: str, live: bool) -> Outcome:
+	"""Set or clear ``acc_call_live`` on a ticket of this session (keyed; a ticket outside the session is
+	refused as ``ticket_out_of_scope``, identically for a missing one)."""
+	req = current_request()
+	if req is None or not req.session_id:
+		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
+	session_id = req.session_id
+	if not _ticket_in_session(session_id, ticket_id):
+		raise PolicyRefused("ticket_out_of_scope")
+
+	def execute(op: Any) -> journal.DomainResult:
+		previous = frappe.db.get_value(TICKET, ticket_id, "acc_call_live") or 0
+		with ticket_guard.ai_ticket_write():
+			frappe.db.set_value(
+				TICKET,
+				ticket_id,
+				{
+					"acc_call_live": 1 if live else 0,
+					"acc_call_live_since": now_datetime() if live else None,
+					"ai_last_operation": op.name,  # names the call session that owns the flag (clear_stale_live)
+				},
+				update_modified=False,
+			)
+		return journal.DomainResult(
+			data={"ticket_id": ticket_id, "live": bool(live)},
+			target_doctype=TICKET,
+			target_name=ticket_id,
+			allowed_diff={"acc_call_live": [int(previous), 1 if live else 0]},
+		)
+
+	return journal.run_keyed(
+		kind=LIVE_KIND,
+		payload={"ticket_id": ticket_id, "live": live},
+		execute=execute,
+		target=(TICKET, ticket_id),
+		events=LIVE_EVENTS,
+	)
+
+
+def clear_stale_live() -> int:
+	"""Scheduled every 5 minutes: clear ``acc_call_live`` where the flag is older than :data:`STALE_AFTER` or the
+	call session that set it has ended. One ``AI Action Log`` row per clear (names and counts only).
+	Returns the number of tickets cleared."""
+	cutoff = now_datetime() - STALE_AFTER
+	cleared = 0
+	for row in frappe.get_all(
+		TICKET,
+		filters={"acc_call_live": 1},
+		fields=["name", "acc_call_live_since", "ai_last_operation"],
+	):
+		owner = frappe.db.get_value("AI Operation", row.ai_last_operation, "session_id") if row.ai_last_operation else None
+		stale = not row.acc_call_live_since or row.acc_call_live_since < cutoff
+		ended = not owner or not sessions.session_is_active(str(owner))
+		if not (stale or ended):
+			continue
+		with ticket_guard.ai_ticket_write():
+			frappe.db.set_value(
+				TICKET, row.name, {"acc_call_live": 0, "acc_call_live_since": None}, update_modified=False
+			)
+		log_action(
+			action=LIVE_KIND,
+			result_code="ok",
+			outcome="success",
+			reason=LIVE_STALE_REASON,
+			target_doctype=TICKET,
+			target_name=row.name,
+			allowed_diff={"acc_call_live": [1, 0]},
+		)
+		cleared += 1
+	return cleared

@@ -7,7 +7,10 @@ re-route (deterministic overrides), never lower a critical decision. An optional
 (REC-02) may later be offered behind :func:`route`'s interface; it is advisory and never authorizes a
 write.
 
-Evaluation order (the first matching tier decides the team; the priority is the maximum of every match):
+Routing (Council C1, 2026-12-18): every decision's ``team`` is Front Desk. The tiers below still decide the
+native team (``Decision.native_team``, the baseline metric) and the priority, type and critical flag.
+
+Evaluation order (the first matching tier decides the native team; the priority is the maximum of every match):
 
 1. ``critical`` terms (medical emergency, self-harm, safety) -> ``Clinical Escalations`` / Urgent,
    ``critical=True``. Any category, any request.
@@ -132,11 +135,13 @@ _REPEAT = _pattern(REPEAT_TERMS)
 
 @dataclass(frozen=True)
 class Decision:
-	team: str
+	team: str  # always FRONT_DESK: every AI ticket routes there (Council C1, S1-9)
 	priority: str
 	ticket_type: str
 	critical: bool
 	rules: tuple[str, ...]  # ids of the rules that matched, in evaluation order
+	category: str = ""  # the claimed category (or ESCALATION), stored on the ticket as ai_category
+	native_team: str = ""  # the team the category rules would pick (baseline metric only, never routed)
 
 
 def normalize(text: str) -> str:
@@ -166,6 +171,14 @@ def route(category: str, text: str) -> Decision:
 	if _REPEAT.search(normalized):
 		priority = max_priority(priority, "High")
 		rules.append("repeat_terms")
+	# Council C1 (2026-12-18): Billing, Clinical and Privacy stay native teams but are never routing targets.
+	# Every AI ticket and escalation goes to Front Desk; the original category and the critical flag are stored.
 	return Decision(
-		team=team, priority=priority, ticket_type=ticket_type, critical=critical, rules=tuple(rules)
+		team=FRONT_DESK,
+		priority=priority,
+		ticket_type=ticket_type,
+		critical=critical,
+		rules=tuple(rules),
+		category=category,
+		native_team=team,
 	)
