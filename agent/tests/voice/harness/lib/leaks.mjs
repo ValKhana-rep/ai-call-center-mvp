@@ -1,11 +1,12 @@
-// Leak scan for a sealed bundle. A text file that still holds a secret value or a token-shaped string
+// Leak scan for a sealed bundle. A file that still holds a secret value or a token-shaped string
 // is DELETED, and only its name and the rule it broke are returned. The content is never returned.
 import { readFileSync, unlinkSync } from "node:fs";
 
+// Every file in the bundle is scanned, whatever its extension (finding 5): a .log or any other file cannot carry a
+// secret value or a token-shaped string past the scan. Non-text files are decoded as UTF-8 for the scan only.
 export function purgeLeaks(files, runDir, assertClean) {
   const leaks = [];
   for (const f of files) {
-    if (!/\.(json|jsonl|txt)$/.test(f)) continue;
     const text = readFileSync(f, "utf8");
     const name = f.slice(runDir.length + 1).replaceAll("\\", "/");
     try {
