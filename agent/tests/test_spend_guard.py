@@ -239,11 +239,56 @@ def test_a_non_gemini_metric_does_not_satisfy_the_watchdog(kind: str) -> None:
     assert stops == ["usage-missing"]
 
 
-def test_a_second_generation_while_the_first_is_unmetered_ends_the_call() -> None:
+def test_a_barge_in_second_generation_while_the_first_is_unmetered_continues() -> None:
+    _, session, stops, timers = make_guard()
+    start_generation(session)
+    start_generation(session)
+    assert stops == []
+    assert timers.delays() == [630.0, 10.0, 10.0]
+
+
+def test_a_third_outstanding_generation_ends_the_call() -> None:
     _, session, stops, _ = make_guard()
     start_generation(session)
     start_generation(session)
+    start_generation(session)
     assert stops == ["usage-missing"]
+
+
+def test_usage_clears_the_oldest_generation_first_and_frees_a_slot() -> None:
+    _, session, stops, _ = make_guard()
+    start_generation(session)
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    start_generation(session)  # two outstanding again, not three
+    assert stops == []
+    start_generation(session)
+    assert stops == ["usage-missing"]
+
+
+def test_each_outstanding_generation_has_its_own_watchdog() -> None:
+    _, session, stops, timers = make_guard()
+    start_generation(session)
+    start_generation(session)
+    session.emit("metrics_collected", usage_event(100, 10, request_id="r1"))  # clears the first
+    first_timer = timers.calls[1][1]
+    second_timer = timers.calls[2][1]
+    first_timer()  # the first was metered: inert
+    assert stops == []
+    second_timer()  # the second is still unmetered
+    assert stops == ["usage-missing"]
+
+
+def test_the_ceiling_cut_counts_outstanding_generations() -> None:
+    # turn = 0.073728. cum 1.40: two turns = 1.547 would cut; use cum 1.37 -> 1.517 (< 1.54).
+    guard, session, stops, _ = make_guard()
+    session.emit("metrics_collected", usage_event(0, 114_167, request_id="a"))  # ~1.37 USD
+    assert stops == []
+    start_generation(session)  # one outstanding: max(2, 2) turns, still below the ceiling
+    assert stops == []
+    start_generation(session)  # two outstanding: three turns, 1.37 + 0.2212 >= 1.54
+    assert stops == ["spend-ceiling"]
+    assert guard.summary()["cum_usd"] == pytest.approx(1.370004)
 
 
 def test_a_say_speech_is_not_a_gemini_generation() -> None:

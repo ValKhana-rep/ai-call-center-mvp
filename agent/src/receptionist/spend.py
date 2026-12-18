@@ -32,6 +32,9 @@ RATE_REASONING = 12.00
 # `RealtimeModelMetrics.type` (livekit-agents 1.8.12, metrics/base.py:187).
 REALTIME_METRICS_TYPE = "realtime_model_metrics"
 
+# Generations that may be awaiting their usage event at once (a barge-in overlaps two).
+MAX_UNMETERED = 2
+
 Scheduler = Callable[[float, Callable[[], None]], None]
 
 
@@ -171,16 +174,23 @@ class CallSpendGuard:
             self._generation_started()
 
     def _generation_started(self) -> None:
-        """A Gemini generation began: it must be metered before the next one starts."""
+        """A Gemini generation began; it keeps its own watchdog until its usage arrives.
+
+        A guest barge-in can start a generation before the previous one reports usage, so up to
+        two may be outstanding (the breach allowance covers two full-window turns). A third ends
+        the call.
+        """
         if self._stopped:
             return
-        if self._unmetered:
-            # Two unmetered generations would pass the two-turn allowance.
+        if len(self._unmetered) >= MAX_UNMETERED:
             self.stop("usage-missing")
             return
         self._serial += 1
         serial = self._serial
         self._unmetered.append(serial)
+        if self._cum + self._cut_reserve() >= self._settings.ceiling_usd:
+            self.stop("spend-ceiling")
+            return
         schedule = self._schedule_fn or _call_later
         schedule(
             float(self._settings.usage_watchdog_s),
@@ -236,10 +246,15 @@ class CallSpendGuard:
         )
         if split["prompt"] > s.context_cap_tokens:
             self.stop("context-breach")
-        elif self._cum + self.reserve_usd >= s.ceiling_usd:
+        elif self._cum + self._cut_reserve() >= s.ceiling_usd:
             self.stop("spend-ceiling")
         elif self._generations >= s.max_model_turns:
             self.stop("max-turns")
+
+    def _cut_reserve(self) -> float:
+        """max(2, outstanding + 1) worst-case turns: the unmetered work plus the next turn."""
+        turns = max(2, len(self._unmetered) + 1)
+        return turns * self.reserve_usd / 2
 
     def _match_generation(self) -> None:
         """A new response id (or an id-less event) is the usage of the oldest open generation."""
