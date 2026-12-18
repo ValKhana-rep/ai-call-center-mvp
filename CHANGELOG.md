@@ -24,6 +24,12 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 
 **Verification status:** documentation only; nothing built, deployed or tested. All v1.3 pins are pending verification by actual install.
 
+## Unreleased: feat(acceptance): Flow and n8n live acceptance checks (S3-14)
+
+- `scripts/acceptance/acc_flow_live.py`: pure checks for LV-04..LV-09, LV-17 and the EGR-AH canary sweep (LV-10) over a Hub-collected bundle; missing sections fail closed; LV-06 and LV-07 are PARTIAL at best (attended reads), LV-10 is PARTIAL with the stored-message fallback; evidence carries names and counts only and refuses any canary.
+- `scripts/acceptance/acc_n8n_live.py`: Group E signed-path probes against the n8n events webhook (bad signature and stale timestamp must be 401) and the delivery-row check (`ticket.resolved` delivered, follow-up without consent dead-lettered with `consent_missing`, no lifecycle rows); signing pinned to fixed vectors.
+- Offline tests only (`tests/test_acceptance_flow_live.py`, `tests/test_acceptance_n8n_live.py`). Not run on Preview: Flow there is not configured yet (POLISH-BACKLOG L-5).
+
 ## Unreleased: feat(voice): harness core for the acc-ah-protocol campaign (S2-7)
 
 - **Campaign ledger.** New `acc-ah-protocol` ledger beside the archived `acc-voice-phase1` ledger (which is unchanged): hard cap 34 dispatches (32 protocol calls plus a re-run reserve of 2, failed stops count), per-round sub-cap 8 for rounds 1-3, Gemini-active minutes capped at 300, US$6.50 stop-and-report and US$7.50 hard stop, costed at the spike planning rate (US$0.023 per active minute). Every reservation is costed at its scenario worst case before any token is minted, and a call that cannot fit is refused, never skipped.
