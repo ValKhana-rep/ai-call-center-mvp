@@ -552,9 +552,9 @@ class FrappeBackend:
 
     def create_category(self, label: str) -> str:
         self._w()
-        doc = self.frappe.get_doc(
-            {"doctype": CATEGORY, "category_name": label}
-        ).insert(ignore_permissions=True)
+        doc = self.frappe.get_doc({"doctype": CATEGORY, "category_name": label}).insert(
+            ignore_permissions=True
+        )
         return str(doc.name)
 
     def create_article(self, name: str, fields: dict[str, Any]) -> None:
@@ -571,8 +571,7 @@ class FrappeBackend:
             f.flags.in_import, f.flags.mute_emails = saved
         if doc.name != name:
             raise LoaderError(
-                f"HD Article naming ignored the explicit name {name!r} "
-                f"(got {doc.name!r}); aborting"
+                f"HD Article naming ignored the explicit name {name!r} (got {doc.name!r}); aborting"
             )
 
     def update_article(self, name: str, fields: dict[str, Any]) -> None:
