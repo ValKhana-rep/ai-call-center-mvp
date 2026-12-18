@@ -45,16 +45,6 @@
 		});
 	}
 
-	function confirmAction(text) {
-		return new Promise((resolve) => {
-			frappe.confirm(
-				text,
-				() => resolve(true),
-				() => resolve(false)
-			);
-		});
-	}
-
 	// Puts the panel element into a Desk dashboard section, again if the dashboard re-rendered and removed it.
 	// hidden=false: the section is shown or hidden by the visibility toggle below (Frappe's hidden=true
 	// adds the hide-control class, which the toggle would never remove).
@@ -106,6 +96,13 @@
 		);
 	}
 	if (frappe.router && typeof frappe.router.on === "function") frappe.router.on("change", onRouteChange);
+
+	// The open form's realtime ping (acc_call_state, contentless): re-read join_view on the mounted panel.
+	if (frappe.realtime && typeof frappe.realtime.on === "function") {
+		frappe.realtime.on("acc_call_state", () => {
+			if (active && active.panelState.panel) active.panelState.panel.ping();
+		});
+	}
 
 	async function mount(frm, panelState) {
 		await loadAssets();

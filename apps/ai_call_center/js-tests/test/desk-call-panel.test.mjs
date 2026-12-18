@@ -151,6 +151,7 @@ const EVENTS = {
   ParticipantDisconnected: "participantDisconnected",
   ParticipantAttributesChanged: "participantAttributesChanged",
   RoomMetadataChanged: "roomMetadataChanged",
+  ParticipantPermissionsChanged: "participantPermissionsChanged",
   TrackMuted: "trackMuted",
   TrackUnmuted: "trackUnmuted",
   LocalTrackPublished: "localTrackPublished",
@@ -239,7 +240,7 @@ function viewData(phase) {
     team: "Synthetic team",
     customer: "",
     display_name: "Synthetic",
-    call: { phase, admitted: false },
+    call: { phase, admitted: false, call_key: "acc-call-01SYNTHETIC", n: 1 },
   };
 }
 
@@ -322,6 +323,8 @@ function setup(overrides = {}) {
     csrfToken: () => CSRF,
     fetch,
     now: clock.now,
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
     LK,
     onVisibility: (v) => visibility.push(v),
   });
@@ -367,8 +370,16 @@ async function mountWithView(ctx) {
 async function joinCall(ctx, meta = {}) {
   const root = await mountWithView(ctx);
   await byTestId(root, "acc-call-join").click();
+  grantPublish(ctx);
   setMeta(ctx, meta);
   return root;
+}
+
+// The server grants publish (T40): LiveKit reports ParticipantPermissionsChanged for the local participant.
+function grantPublish(ctx, canPublish = true) {
+  const room = lastRoom();
+  room.localParticipant.permissions = { canPublish };
+  room.emit(EVENTS.ParticipantPermissionsChanged, undefined, room.localParticipant);
 }
 
 // ---- tests: visibility and the view -------------------------------------------------------------------
@@ -430,17 +441,17 @@ test("the secure-context guard blocks the join with the core message and never a
 
 // ---- tests: join and the call -------------------------------------------------------------------------
 
-test("join asks for a grant, exchanges it once for a room token and connects", async () => {
+test("join asks for a grant with the call_key and n of the last join_view, exchanges it once for a room token and connects", async () => {
   const ctx = setup();
   const root = await mountWithView(ctx);
   await byTestId(root, "acc-call-join").click();
-  assert.deepEqual(callsTo(ctx, M.GRANT)[0].args, { ticket_id: TICKET });
+  assert.deepEqual(callsTo(ctx, M.GRANT)[0].args, { ticket_id: TICKET, call_key: "acc-call-01SYNTHETIC", n: 1 });
   const tokenCall = postsTo(ctx, ROOM_TOKEN_PATH)[0];
   assert.equal(tokenCall.url, ROOM_TOKEN_PATH, "the room token goes to the same-origin path from join_config");
   assert.deepEqual(JSON.parse(tokenCall.init.body), { handoff_token: "HANDOFF-SYN-1", ticket_id: TICKET });
   assert.equal(tokenCall.init.credentials, "omit");
   assert.deepEqual(lastRoom().calls.find((c) => c[0] === "connect"), ["connect", LIVEKIT, "ROOM-TOKEN-SYN"]);
-  assert.equal(lastRoom().localParticipant.isMicrophoneEnabled, true);
+  assert.equal(lastRoom().localParticipant.isMicrophoneEnabled, false, "connected without publishing");
   assert.equal(byTestId(root, "acc-call-state").text(), "Connected");
   assert.equal(byTestId(root, "acc-call-join").hidden, true);
   assert.equal(byTestId(root, "acc-call-mute").hidden, false);
@@ -757,6 +768,106 @@ test("the stylesheet uses the acc-call state id and turns off motion for reduced
   assert.match(source, /\/assets\/ai_call_center\/css\/desk_call_panel\.css/);
 });
 
+// ---- tests: S2-2 contract follow-ups (dom-contract.md §3, notifications.md §2, desk-methods.md §2) -------------
+
+test("publish: connected without publishing, a grant that lacks canPublish keeps the microphone off, the grant turns it on once", async () => {
+  const ctx = setup();
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  assert.equal(lastRoom().localParticipant.isMicrophoneEnabled, false);
+  assert.equal(byTestId(root, "acc-call-mute").disabled, true, "Mute waits for the publish grant");
+  grantPublish(ctx, false);
+  await flush();
+  assert.equal(lastRoom().localParticipant.isMicrophoneEnabled, false);
+  assert.equal(byTestId(root, "acc-call-mute").disabled, true);
+  grantPublish(ctx, true);
+  await flush();
+  assert.equal(lastRoom().localParticipant.isMicrophoneEnabled, true);
+  assert.equal(byTestId(root, "acc-call-mute").disabled, false);
+  await byTestId(root, "acc-call-mute").click();
+  assert.equal(lastRoom().localParticipant.isMicrophoneEnabled, false, "the user can mute after the grant");
+  grantPublish(ctx, true);
+  await flush();
+  assert.equal(lastRoom().localParticipant.isMicrophoneEnabled, false, "a repeated grant does not publish again");
+});
+
+test("preparing: Join is shown disabled with the preparing copy, join_view is re-read every 2 s for at most 30 s, then the poll stops", async () => {
+  const ctx = setup({ routes: { JOIN_VIEW: () => ({ status: "ok", data: viewData("preparing") }) } });
+  const root = await mountWithView(ctx);
+  assert.equal(byTestId(root, "acc-call-join").hidden, false);
+  assert.equal(byTestId(root, "acc-call-join").disabled, true);
+  assert.equal(byTestId(root, "acc-call-notice").text(), "Preparing the call...");
+  assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 1);
+  for (let t = 2000; t <= 30000; t += 2000) {
+    ctx.clock.t = t;
+    for (const timer of [...ctx.clock.timers.values()]) timer.fn();
+  }
+  assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 15, "one read at mount and one every 2 s from 2 s to 28 s");
+  assert.equal(ctx.clock.timers.size, 0, "no poll timer is left after the 30 s window");
+});
+
+test("preparing then waiting: the next re-read enables Join and stops the poll", async () => {
+  let phase = "preparing";
+  const ctx = setup({ routes: { JOIN_VIEW: () => ({ status: "ok", data: viewData(phase) }) } });
+  const root = await mountWithView(ctx);
+  phase = "waiting";
+  ctx.clock.t = 2000;
+  for (const timer of [...ctx.clock.timers.values()]) timer.fn();
+  await flush();
+  assert.equal(byTestId(root, "acc-call-join").disabled, false);
+  assert.equal(ctx.clock.timers.size, 0, "the poll stops once the escalation is waiting");
+});
+
+test("the realtime ping re-reads join_view at once, so a waiting escalation enables Join without waiting for the poll", async () => {
+  let phase = "preparing";
+  const ctx = setup({ routes: { JOIN_VIEW: () => ({ status: "ok", data: viewData(phase) }) } });
+  const root = await mountWithView(ctx);
+  phase = "waiting";
+  ctx.panel.ping();
+  await flush();
+  assert.equal(byTestId(root, "acc-call-join").disabled, false);
+  assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 2);
+});
+
+test("a 409 call_not_live from request_grant shows no error, creates no room, keeps Join disabled while preparing and re-reads join_view", async () => {
+  let phase = "waiting";
+  const conflict = () => {
+    throw Object.assign(new Error("conflict"), { responseJSON: { message: { status: "conflict", code: "call_not_live" } } });
+  };
+  const ctx = setup({ routes: { JOIN_VIEW: () => ({ status: "ok", data: viewData(phase) }), GRANT: conflict } });
+  const root = await mountWithView(ctx);
+  phase = "preparing";
+  await byTestId(root, "acc-call-join").click();
+  assert.equal(callsTo(ctx, M.GRANT).length, 1);
+  assert.equal(FakeRoom.instances.length, 0, "no room is created");
+  assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 2, "join_view is re-read once");
+  assert.equal(byTestId(root, "acc-call-join").disabled, true);
+  assert.equal(byTestId(root, "acc-call-error").hidden, true);
+  assert.equal(ctx.clock.timers.size, 1, "the preparing re-read starts");
+});
+
+test("a refused room token releases the grant and re-reads join_view", async () => {
+  const ctx = setup({ workerReplies: { room: { result: "refused" } } });
+  const root = await mountWithView(ctx);
+  await byTestId(root, "acc-call-join").click();
+  assert.equal(callsTo(ctx, M.RELEASE).length, 1);
+  assert.equal(callsTo(ctx, M.JOIN_VIEW).length, 2, "join_view is re-read after the refused token");
+  assert.equal(byTestId(root, "acc-call-join").disabled, false, "the server still says waiting, so Join is enabled again");
+});
+
+test("Resume right after Hold is valid: Resume is enabled on the hold metadata and posts resume with the new epoch", async () => {
+  const ctx = setup();
+  const root = await joinCall(ctx, { epoch: 1, state: "transferred" });
+  await byTestId(root, "acc-call-hold").click();
+  setMeta(ctx, { epoch: 2, state: "staff_hold", hold: "staff" });
+  const resume = byTestId(root, "acc-call-resume");
+  assert.equal(resume.hidden, false);
+  assert.equal(resume.disabled, false);
+  await resume.click();
+  assert.deepEqual(callsTo(ctx, M.ISSUE)[1].args, { ticket_id: TICKET, action: "resume", epoch: 2 });
+  assert.equal(postsTo(ctx, CALL_ACTION_PATH).length, 2);
+});
+
 // ---- tests: the Desk bootstrap (hd_ticket_join.js) -----------------------------------------------------
 
 test("the Desk bootstrap uses frappe.call with the GET or POST type, the Desk CSRF token and no HTML sinks", () => {
@@ -766,6 +877,13 @@ test("the Desk bootstrap uses frappe.call with the GET or POST type, the Desk CS
   assert.match(source, /type: type \|\| "POST"/);
   assert.match(source, /frappe\.csrf_token/);
   assert.match(source, /warm_transfer/);
+  assert.equal(/confirmAction/.test(source), false, "the unused confirmAction helper is removed");
+});
+
+test("the Desk bootstrap pings the mounted panel on the form realtime event acc_call_state", () => {
+  const source = readFileSync(HD_TICKET_JS, "utf8");
+  assert.match(source, /frappe\.realtime\.on\("acc_call_state"/);
+  assert.match(source, /active\.panelState\.panel\.ping\(\)/);
 });
 
 test("the Desk bootstrap keeps the section visibility in the hide-control toggle, never a hidden flag", () => {

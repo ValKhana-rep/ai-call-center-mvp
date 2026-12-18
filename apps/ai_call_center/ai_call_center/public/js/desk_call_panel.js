@@ -9,7 +9,9 @@
 // - Hold, phase and state come ONLY from room metadata (through the call core and the metadata document
 //   for the epoch). The panel never sets hold locally; Hold, Resume, Return to AI and Hang up ask the
 //   server for a one-use capability, then post it to the worker, and the metadata decides what shows.
-// - Visibility of Join follows join_view (phase "waiting"); the rest of the panel follows the live call.
+// - Join follows join_view: enabled only while the escalation is "waiting" (sent with its call_key and n),
+//   disabled while "preparing", re-read on the form's ping and every 2 s for at most 30 s. The microphone is
+//   published only after the server's publish grant. The rest of the panel follows the live call.
 // - Hang up has its own confirmation dialog inside the panel. Return to AI keeps the call alive until the
 //   server accepts it, then leaves the room.
 // - Every server reply is read as data and rendered with textContent only. The grant id is held in memory
@@ -104,6 +106,7 @@
     noConfig: "The call's audio service is not configured. Ask an administrator.",
     unreachable: "The server could not be reached.",
     notAvailable: "Not available: the call may have been taken or may not be assigned to you.",
+    preparing: "Preparing the call...",
     relay: "The audio server refused or could not be reached. Request the call again.",
     stale: "The call changed just now. Try again.",
     notAllowed: "That action is not available now.",
@@ -111,10 +114,29 @@
     ended: "Call ended.",
   });
   const LIVE_STATES = Object.freeze(["connecting", "connected", "ai-speaking", "ai-listening", "on-hold", "reconnecting"]);
+  // "Preparing" re-read (notifications.md §2): every 2 s for at most 30 s from the first preparing answer.
+  const POLL_MS = 2000;
+  const POLL_WINDOW_MS = 30000;
 
   const isObject = (value) => value !== null && typeof value === "object";
   const errText = (err) => String((err && err.message) || "failed").slice(0, 200);
   const isPath = (value) => typeof value === "string" && value.startsWith("/") && !value.startsWith("//");
+
+  // An error that keeps the server's code (desk-methods.md error envelope), so the caller can act on it.
+  function coded(text, code) {
+    const err = new Error(text);
+    err.code = code || "";
+    return err;
+  }
+  // The code comes from the boundary envelope ({status, code}), or from a rejected Frappe request.
+  function refusalCode(source) {
+    if (!isObject(source)) return "";
+    if (typeof source.code === "string") return source.code;
+    if (isObject(source.message) && typeof source.message.code === "string") return source.message.code;
+    const body = source.responseJSON;
+    if (isObject(body) && isObject(body.message) && typeof body.message.code === "string") return body.message.code;
+    return "";
+  }
 
   function formatMs(ms) {
     const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
@@ -140,6 +162,7 @@
   //   csrfToken      () -> string, read at call time (the Desk's frappe.csrf_token)
   //   fetch          fetch for the worker calls (defaults to window.fetch)
   //   now            () -> ms, the clock for the hold timer (defaults to window.performance.now)
+  //   setInterval, clearInterval  the "preparing" re-read timer (default: the window's)
   //   LK             optional livekit namespace for the call core (defaults to window.LivekitClient)
   //   onVisibility   (visible: boolean) -> void, so the host section can show or hide
   function createDeskCallPanel(options) {
@@ -149,6 +172,8 @@
     const ticketId = String(options.ticketId || "");
     const doFetch = options.fetch || (win && win.fetch && win.fetch.bind(win));
     const now = options.now || (() => win.performance.now());
+    const setIntervalFn = options.setInterval || ((fn, ms) => win.setInterval(fn, ms));
+    const clearIntervalFn = options.clearInterval || ((id) => win.clearInterval(id));
     if (!AC || !doc || !ticketId) throw new Error("the desk call panel needs the call core, a document and a ticket");
 
     let config = null; // validConfig(join_config), or null
@@ -159,6 +184,9 @@
     let destroyed = false;
     let endText = null; // "You left the call." / "Call ended.", the assertive end message
     let metaCache = null; // { epoch, parsed, receivedAt } for the metadata document of the applied epoch
+    let canPublish = false; // the server's publish grant for this staff member (the core's "permissions" event)
+    let pollTimer = null; // the "preparing" re-read timer, or null
+    let preparingSince = null; // now() of the first preparing answer in the current preparing spell
     let call = null;
     const secureError = AC.secureContextError({ isSecureContext: win.isSecureContext });
 
@@ -270,10 +298,10 @@
       let message;
       try {
         message = await options.frappeCall(method, args || {}, httpMethod || "POST");
-      } catch {
-        throw new Error(TEXT.unreachable);
+      } catch (err) {
+        throw coded(TEXT.unreachable, refusalCode(err));
       }
-      if (!isObject(message) || message.status !== "ok") throw new Error(TEXT.notAvailable);
+      if (!isObject(message) || message.status !== "ok") throw coded(TEXT.notAvailable, refusalCode(message));
       return message.data;
     }
 
@@ -305,7 +333,9 @@
     async function postRoomToken(handoffToken) {
       // Plain request, no cookies: the handoff grant is the credential for the room token.
       const r = await postWorker(config.roomTokenPath, { handoff_token: handoffToken, ticket_id: ticketId }, "omit", TEXT.relay);
-      if (!r.ok || !isObject(r.body) || r.body.result !== "ok" || typeof r.body.room_token !== "string") throw new Error(TEXT.relay);
+      if (!r.ok || !isObject(r.body) || r.body.result !== "ok" || typeof r.body.room_token !== "string") {
+        throw coded(TEXT.relay, "room_token_refused");
+      }
       return r.body;
     }
 
@@ -382,7 +412,8 @@
       const holdKind = call ? call.holdKind : null;
       const meta = currentMeta();
       const metaState = meta ? meta.state : null;
-      const waiting = callVisible() && view.call.phase === "waiting";
+      const waiting = waitingCall() !== null;
+      const preparing = callVisible() && view.call.phase === "preparing";
       const admitted = isLive && metaState === "transferred";
       const onStaffHold = isLive && metaState === "staff_hold";
       const inAdmission = admitted || onStaffHold;
@@ -396,20 +427,22 @@
 
       refs.state.textContent = STATE_TEXT[coreState] || STATE_TEXT.idle;
       refs.state.setAttribute("data-state", coreState);
-      refs.notice.textContent = noticeText(meta, holdKind);
+      refs.notice.textContent = noticeText(meta, holdKind) || (preparing && !isLive ? TEXT.preparing : "");
       refs.ended.textContent = endText || "";
       refs.timer.textContent = snap ? snap.elapsed : "00:00";
       refs.holdTimer.textContent = holdText(meta, holdKind);
       refs.holdTimer.hidden = !(isLive && refs.holdTimer.textContent);
 
-      refs.join.hidden = isLive || !waiting;
-      refs.join.disabled = busy || Boolean(secureError) || !config;
+      // Join is shown while the escalation is preparing (disabled) or waiting (enabled).
+      refs.join.hidden = isLive || !(waiting || preparing);
+      refs.join.disabled = busy || !waiting || Boolean(secureError) || !config;
       refs.leave.hidden = !(grantId !== null && (!isLive || coreState === "connecting"));
       refs.leave.disabled = false;
       refs.mute.hidden = !isLive;
       refs.mute.textContent = snap && snap.micOn ? TEXT.mute : TEXT.unmute;
-      // On hold the server has already revoked the staff microphone (floor-control.md).
-      refs.mute.disabled = busy || holdKind !== null;
+      // The microphone is available only after the server's publish grant; on hold the server has already
+      // revoked the staff microphone (floor-control.md).
+      refs.mute.disabled = busy || holdKind !== null || !canPublish;
       refs.hold.hidden = !admitted;
       refs.hold.disabled = busy;
       refs.resume.hidden = !onStaffHold;
@@ -425,13 +458,18 @@
     }
 
     // ---- view and config ------------------------------------------------------------------------
-    async function refresh() {
+    // The escalation Join may request: the call_key and n of the last join_view answer, only while it is
+    // waiting. Null otherwise (Join stays disabled).
+    function waitingCall() {
+      if (!callVisible() || view.call.phase !== "waiting") return null;
+      const c = view.call;
+      if (typeof c.call_key !== "string" || c.call_key === "" || !Number.isInteger(c.n)) return null;
+      return { callKey: c.call_key, n: c.n };
+    }
+
+    // Re-reads join_view only. Called by refresh(), by the realtime ping and by the preparing poll.
+    async function refreshView() {
       if (destroyed) return;
-      try {
-        config = validConfig(await serverCall(METHODS.JOIN_CONFIG, {}, "GET"));
-      } catch {
-        config = null;
-      }
       try {
         view = await serverCall(METHODS.JOIN_VIEW, { ticket_id: ticketId }, "GET");
       } catch {
@@ -441,8 +479,47 @@
       if (view) {
         refs.ticket.textContent = `${String(view.ticket_id || ticketId)} · ${String(view.subject || "")} · ${String(view.status || "")}`;
       }
+      trackPreparing();
       if (typeof options.onVisibility === "function") options.onVisibility(callVisible() || live());
       render();
+    }
+
+    async function refresh() {
+      if (destroyed) return;
+      try {
+        config = validConfig(await serverCall(METHODS.JOIN_CONFIG, {}, "GET"));
+      } catch {
+        config = null;
+      }
+      await refreshView();
+    }
+
+    // "Preparing" (the escalation is committed, the worker has not reached T10): re-read join_view every 2 s
+    // for at most 30 s from the first preparing answer. The window is not restarted by a later answer.
+    function stopPoll() {
+      if (pollTimer !== null) clearIntervalFn(pollTimer);
+      pollTimer = null;
+    }
+    function trackPreparing() {
+      const preparing = callVisible() && view.call.phase === "preparing";
+      if (!preparing) {
+        preparingSince = null;
+        stopPoll();
+        return;
+      }
+      if (preparingSince === null) preparingSince = now();
+      if (pollTimer === null && now() - preparingSince < POLL_WINDOW_MS) pollTimer = setIntervalFn(pollTick, POLL_MS);
+    }
+    function pollTick() {
+      if (destroyed || preparingSince === null || now() - preparingSince >= POLL_WINDOW_MS) {
+        stopPoll();
+        return;
+      }
+      refreshView();
+    }
+    // The form's realtime ping (acc_call_state): always safe, it only re-reads join_view.
+    function ping() {
+      return refreshView();
     }
 
     // ---- release --------------------------------------------------------------------------------
@@ -485,6 +562,8 @@
         target: win,
         isSecureContext: win.isSecureContext,
         disconnectOnPageLeave: true,
+        // Connect without publishing: the microphone waits for ParticipantPermissionsChanged (T40 grant).
+        publishOnGrant: true,
         onLeave: () => {
           releaseGrant();
         },
@@ -504,6 +583,10 @@
       call.on("hold", () => render());
       call.on("metadata", () => render());
       call.on("tick", () => render());
+      call.on("permissions", (event) => {
+        canPublish = Boolean(event && event.canPublish);
+        render();
+      });
       call.on("participants", (list) => renderParticipants(list));
       call.on("level", (event) => {
         if (event && event.key === "remote") refs.level.style.setProperty("--level", String(Math.min(1, Math.max(0, event.volume))));
@@ -513,6 +596,7 @@
       });
       call.on("ended", () => {
         releaseGrant();
+        canPublish = false;
         endText = TEXT.ended;
         setError(null);
         render();
@@ -530,12 +614,15 @@
         setError(TEXT.noConfig);
         return;
       }
+      // Join asks for the escalation the last join_view answered as waiting, with its call_key and n.
+      const target = waitingCall();
+      if (!target) return;
       endText = null;
       busy = true;
       render();
       let handoffToken = null;
       try {
-        const grant = await serverCall(METHODS.REQUEST_GRANT, { ticket_id: ticketId }, "POST");
+        const grant = await serverCall(METHODS.REQUEST_GRANT, { ticket_id: ticketId, call_key: target.callKey, n: target.n }, "POST");
         if (!isObject(grant) || typeof grant.grant_id !== "string" || typeof grant.handoff_token !== "string") {
           throw new Error(TEXT.notAvailable);
         }
@@ -547,8 +634,17 @@
           return { url: config.livekitUrl, token: reply.room_token };
         });
       } catch (err) {
-        setError(`join failed: ${errText(err)}`);
-        await releaseGrant();
+        const code = err && err.code;
+        if (code === "call_not_live") {
+          // Not live (preparing, or the escalation moved on): no error copy; Join stays disabled until join_view
+          // says waiting again.
+          await refreshView();
+        } else {
+          setError(`join failed: ${errText(err)}`);
+          await releaseGrant();
+          // A refused room token: the grant is released; re-read join_view so the panel shows the server's state.
+          if (code === "room_token_refused") await refreshView();
+        }
       } finally {
         handoffToken = null;
         busy = false;
@@ -581,7 +677,7 @@
     }
 
     async function toggleMute() {
-      if (!call || !live()) return;
+      if (!call || !live() || !canPublish) return;
       try {
         await call.toggleMute();
       } catch (err) {
@@ -652,6 +748,7 @@
     function destroy() {
       if (destroyed) return;
       destroyed = true;
+      stopPoll();
       if (typeof win.removeEventListener === "function") win.removeEventListener("pagehide", onPageHide);
       if (call) call.destroy();
       releaseGrant();
@@ -661,6 +758,7 @@
     return {
       element: refs.element,
       refresh,
+      ping,
       destroy,
       get inCall() {
         return live();

@@ -234,6 +234,8 @@
     let agentState;
     let holdKind = null; // null | "initial" | "staff", the contract's hold field
     let lastEpoch = null;
+    // publishOnGrant only: the microphone is turned on once per join, after the server's publish grant.
+    let micRequested = false;
     let state = STATES.IDLE;
     let startedAt = null;
     let frozenMs = null;
@@ -457,6 +459,19 @@
       r.on(E.RoomMetadataChanged, () => {
         if (room === r) applyMetadata(r.metadata);
       });
+      r.on(E.ParticipantPermissionsChanged, (_previous, participant) => {
+        if (room !== r || !participant) return;
+        if (participant !== r.localParticipant && participant.isLocal !== true) return;
+        emitter.emit("permissions", { canPublish: canPublishNow(r) });
+        if (options.publishOnGrant !== true || micRequested || !canPublishNow(r)) return;
+        const refresh = () => {
+          if (room === r) {
+            emitter.emit("participants", participants());
+            recompute();
+          }
+        };
+        publishMicrophone(r).then(refresh, refresh);
+      });
       r.on(E.TrackMuted, () => room === r && emitter.emit("participants", participants()));
       r.on(E.TrackUnmuted, () => room === r && emitter.emit("participants", participants()));
       r.on(E.LocalTrackPublished, (publication) => {
@@ -545,6 +560,7 @@
       startedAt = null;
       holdKind = null;
       lastEpoch = null;
+      micRequested = false;
       reconnecting = false;
       agentState = undefined;
     }
@@ -604,7 +620,13 @@
         applyMetadata(r.metadata);
         // applyMetadata emits 'hold' synchronously; a listener may hang up in that event.
         if (!isCurrent()) return discardStale();
-        await r.localParticipant.setMicrophoneEnabled(true);
+        if (options.publishOnGrant === true) {
+          // Connected without publishing: the microphone waits for the server's publish grant.
+          emitter.emit("permissions", { canPublish: canPublishNow(r) });
+          if (canPublishNow(r)) await publishMicrophone(r);
+        } else {
+          await r.localParticipant.setMicrophoneEnabled(true);
+        }
         if (!isCurrent()) return discardStale();
         joining = false;
         refreshAgent(); // emits 'participants' and 'state'; a listener may hang up in either
@@ -634,6 +656,19 @@
     function unlockAudio() {
       if (!room) return Promise.resolve();
       return room.startAudio();
+    }
+
+    // The server's publish permission for this participant (LiveKit ParticipantPermission.canPublish).
+    function canPublishNow(r) {
+      const permissions = r && r.localParticipant ? r.localParticipant.permissions : null;
+      return Boolean(permissions && permissions.canPublish === true);
+    }
+
+    // Turns the microphone on once per join. A failed enable leaves it off; the mute button can try again.
+    async function publishMicrophone(r) {
+      if (micRequested || room !== r) return;
+      micRequested = true;
+      await r.localParticipant.setMicrophoneEnabled(true);
     }
 
     async function setMicrophone(on) {
