@@ -575,6 +575,49 @@ test("a state listener that hangs up on the first connecting emit ends cleanly a
   }
 });
 
+test("a re-entrant emit is queued: every subscriber gets connecting then ended, in order", async () => {
+  const ctx = setup();
+  const LKRoomDisconnect = FakeRoom.prototype.disconnect;
+  FakeRoom.prototype.disconnect = silentDisconnect;
+  // First subscriber hangs up on the connecting emit; the teardown emits ended while that dispatch runs.
+  let hungUp = false;
+  ctx.call.on("state", (s) => {
+    if (s.state === STATES.CONNECTING && !hungUp) {
+      hungUp = true;
+      void ctx.call.hangUp();
+    }
+  });
+  // Second subscriber must receive connecting before ended, even though the hang up happened first.
+  const delivered = [];
+  ctx.call.on("state", (s) => delivered.push(s.state));
+  try {
+    await ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-queue" }));
+    assert.deepEqual(delivered, [STATES.CONNECTING, STATES.ENDED]);
+    assert.deepEqual(ctx.seen.states, [STATES.CONNECTING, STATES.ENDED]);
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, false);
+  } finally {
+    FakeRoom.prototype.disconnect = LKRoomDisconnect;
+  }
+});
+
+test("a reconnect re-reads room metadata: a newer epoch without a hold clears the staff hold", async () => {
+  const ctx = setup();
+  await joinCall(ctx);
+  setMetadata(ctx, '{"v":1,"epoch":1,"hold":"staff"}');
+  assert.equal(ctx.call.state, STATES.ON_HOLD);
+  assert.equal(ctx.call.epoch, 1);
+  // The metadata changes while the signal is down: only Reconnected is emitted, no metadata event.
+  ctx.room().metadata = '{"v":1,"epoch":2,"hold":null}';
+  ctx.room().emit(EVENTS.Reconnecting);
+  ctx.room().emit(EVENTS.Reconnected);
+  assert.equal(ctx.call.epoch, 2);
+  assert.equal(ctx.call.hold, false);
+  assert.equal(ctx.call.holdKind, null);
+  assert.equal(ctx.call.state, STATES.CONNECTED);
+  assert.deepEqual(ctx.seen.hold.at(-1), { hold: false, holdKind: null, epoch: 2 });
+});
+
 test("page hide during a pending token fetch ends the call locally and a new join succeeds", async () => {
   const ctx = setup();
   const LKRoomDisconnect = FakeRoom.prototype.disconnect;
