@@ -238,7 +238,7 @@ def test_non_preview_site_refused_before_any_write(
     argv: list[str], capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     backend = InMemoryBackend(SITE, {PREVIEW_MARKER_KEY: "demo"})
-    full = argv + ["--backup-marker", _marker(tmp_path)] if "--apply" in argv else argv
+    full = [*argv, "--backup-marker", _marker(tmp_path)] if "--apply" in argv else argv
     assert _run(full, backend) == 2
     assert _last_json(capsys) == {"ok": False, "refused": "not_preview"}
     assert backend.writes == []
@@ -260,17 +260,17 @@ def test_apply_requires_fresh_marker(tmp_path: Path, capsys: pytest.CaptureFixtu
     bad_json.write_text("not json", encoding="utf-8")
     cases: list[tuple[list[str], str]] = [
         (base, "marker_missing"),
-        (base + ["--backup-marker", str(tmp_path / "absent.json")], "marker_missing"),
-        (base + ["--backup-marker", _marker(tmp_path, site="other.example.test")], "marker_site"),
+        ([*base, "--backup-marker", str(tmp_path / "absent.json")], "marker_missing"),
+        ([*base, "--backup-marker", _marker(tmp_path, site="other.example.test")], "marker_site"),
         (
-            base + ["--backup-marker", _marker(tmp_path, taken=NOW - dt.timedelta(hours=7))],
+            [*base, "--backup-marker", _marker(tmp_path, taken=NOW - dt.timedelta(hours=7))],
             "marker_stale",
         ),
         (
-            base + ["--backup-marker", _marker(tmp_path, taken=NOW + dt.timedelta(hours=1))],
+            [*base, "--backup-marker", _marker(tmp_path, taken=NOW + dt.timedelta(hours=1))],
             "marker_future",
         ),
-        (base + ["--backup-marker", str(bad_json)], "marker_format"),
+        ([*base, "--backup-marker", str(bad_json)], "marker_format"),
     ]
     for argv, code in cases:
         backend = _backend()
