@@ -172,7 +172,7 @@ def test_signature_must_match_in_constant_time(monkeypatch: pytest.MonkeyPatch) 
         compares.append(1)
         return real_compare(left, right)
 
-    monkeypatch.setattr(guest_admission.hmac, "compare_digest", spy_compare)
+    monkeypatch.setattr(hmac, "compare_digest", spy_compare)  # the module guest_admission uses
     verify_admission(token, ADMISSION_KEY_RAW, now=NOW, campaign=CAMPAIGN)
     assert len(compares) == 1
 
@@ -193,7 +193,8 @@ def test_signature_must_match_in_constant_time(monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.parametrize("name", sorted(V1_CLAIMS))
 def test_every_required_claim_is_required(name: str) -> None:
-    token = admission_token(CLOCK, **{name: DROP})
+    overrides: dict[str, Any] = {name: DROP}
+    token = admission_token(CLOCK, **overrides)
     assert _refusal(token) == "claims"
 
 
