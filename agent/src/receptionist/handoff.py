@@ -406,10 +406,17 @@ class HandoffRuntime:
         retry_seconds: float = COMPLETE_RETRY_SECONDS,
         max_presentations: int = MAX_PRESENTATIONS,
         clock: Clock = utc_now,
+        admit: Callable[[str], Awaitable[bool]] | None = None,
+        may_complete: Callable[[], bool] = lambda: True,
     ) -> None:
         self._trusted = trusted
         self._runtime = runtime
         self._admitting = admitting
+        # The call supervisor's admission (A01) for a validated staff identity; None keeps the
+        # runtime's own checks only (the existing callers and tests).
+        self._admit_staff = admit
+        # The floor must be the staff member's before the handoff is completed (the supervisor).
+        self._may_complete = may_complete
         self._room_name = room_name
         self._minter = minter
         self._on_transferred = on_transferred
@@ -557,6 +564,11 @@ class HandoffRuntime:
                 # yet used) or in use. The only reconnect: the admitted person joined and has left
                 # again (departure seen) before completion; the grant is then presented once more.
                 return None
+            if self._admit_staff is not None:
+                if not await self._admit_staff(staff_user):
+                    return None  # the call supervisor refused the token request (A01 not taken)
+                if self._closed or self.transferred or self._generation != generation:
+                    return None  # the situation changed while the supervisor answered
             name = _printable(display) if isinstance(display, str) else ""
             name = name or staff_user
             try:
@@ -800,6 +812,9 @@ class HandoffRuntime:
     async def _complete(self, admission: Admission) -> None:
         if self._completing or self.transferred:
             return
+        if not self._may_complete():
+            logger.info("handoff completion deferred: the floor is not the staff member's")
+            return
         self._completing = True
         self._interrupted.clear()
         self._cycles[admission.grant_id] = self._cycles.get(admission.grant_id, 0) + 1
@@ -925,6 +940,27 @@ class HandoffRuntime:
         text = STATUS_INSTRUCTIONS.get(verdict)
         if text is not None and self._notify is not None:
             self._notify(text)
+
+    def reopen(self) -> None:
+        """After a committed transfer the call may return to the AI and escalate again: accept the
+        next escalation. A no-op when the call was not transferred."""
+        if not self.transferred:
+            return
+        self.transferred = False
+        self._admission = None
+        self._generation += 1
+
+    async def withdraw_pending(self) -> None:
+        """The supervisor's grant revocation, run before any recovery session can speak: the
+        admitted-but-unfinished person is withdrawn and removed from the room."""
+        staff_user: str | None = None
+        async with self._lock:
+            admission = self._admission
+            if admission is not None and not self.transferred:
+                self._withdraw(admission)
+                staff_user = admission.staff_user
+        if staff_user is not None:
+            await self._remove_human(staff_user)
 
     def finalize_evidence(self) -> None:
         """Synchronous and non-blocking; called before the call log is written. A completion whose

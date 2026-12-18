@@ -236,6 +236,7 @@ Evidence is the installed `livekit-agents` 1.8.12 / `livekit-plugins-google` 1.8
   (`realtime_api.py:334-336`), so user and agent text exist in the session's
   in-memory chat history only; the worker logs no transcript, tool argument or result, and the
   call log is built from structured evidence (`session_runtime.py`), never from transcripts. The
+  Call transcript (S1-8w): the guest and receptionist text of the in-memory history is stored only through `transcripts.store_transcript` (the contract name is `calls.store_transcript`), once, before `end_session`. The text is redacted first (the exact issued code in digit, separated and spoken forms, then e-mail, secret, token, booking, card and digit runs; `receptionist/transcript.py`), and it is never logged. A never-connected call sends nothing, and a session-expiry refusal is terminal. Limitations: (L-a) marker and staff-segment times use the processing-time clock, at most the serial-queue delay; (L-b) the server's `truncated` flag reflects only its own 256 KiB cap, not the worker's trimming; (L-c) speech the provider adds after its session's close snapshot is not in the transcript.
   model never sees a verification code, token or credential: codes and confirmations travel only
   on the caller RPC channel and the trusted-runtime client. As on the pipeline, if a caller
   *speaks* digits aloud the provider hears them; the instructions forbid asking for or repeating
@@ -652,3 +653,26 @@ fallback because no pre-rendered line audio exists yet. The only log line for th
 `recovery.seeded`, with the origin, the reason, the turn count, presence flags for the goal,
 booking and staff marker, the verification status and the seed length in bytes. No turn, goal,
 summary or seed text is logged.
+
+## Call wiring (S1-4b)
+
+The entrypoint (`receptionist_session`) binds the room to a claimed reservation first (`call_binder.bind`), then connects, then starts the first model session. The supervisor's effects are handled in `call_wiring.build_effects`:
+
+| Effect head | Handler |
+|---|---|
+| `ai.hold`, `ai.release_hold` | the conversation hold; the silence keep-alive runs on the realtime session while held (`Agent.realtime_llm_session.push_audio`), stopped on release, on session close and at shutdown |
+| `ai.say*` | the recovery line speaker (S1-5) |
+| `ai.interrupt_if_live` | interrupt the current model session |
+| `ledger.settle` | flush the metadata, emit one usage line, settle the reservation once |
+| `frappe.session_keepalive` | replay `call.requested` (same seq and data) |
+| `frappe.end_session`, `frappe.end_session_if_started` | flush the lifecycle events, then close the runtime |
+| `frappe.handoff_validate`, `lk.mint_staff_token`, `lk.mint_staff_rejoin_token` | no-op: `HandoffRuntime.present` validates and mints around `admit_staff` |
+
+Not registered, so the adapter audits `effect.unhandled` (follow-up S1-4c, needs each server method on main first): `frappe.call_log_start`/`end` (S1-7), `frappe.call_live_set`/`clear`, `frappe.mark_unanswered*`, `frappe.renotify`, `frappe.reset_after_recovery:*` (S1-9), and the `cap.*` route (S1-6).
+
+Stated limitations of this wiring (L-n):
+
+- **L-1** Settlement charges the full reserved amount: nothing prices the measured aggregate yet. The aggregate is logged once (`usage.aggregate`).
+- **L-2** (closed by S1-3a) `admission_kind` is the admission JWT's recorded `kind`, and the call limit is the lowest of its `max_call_s`, its reserved minutes and the global cap.
+- **L-3** `ticket.escalate` does not return `live_recipients` on this base; an unknown count is recorded as 1, matching the machine's guard.
+- **L-4** No transition row covers a model-session failure after `call.connected`: the job shuts down, as on main. Council question.

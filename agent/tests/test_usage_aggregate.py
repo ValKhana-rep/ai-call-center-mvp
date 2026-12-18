@@ -62,7 +62,7 @@ def test_the_aggregate_sums_every_session() -> None:
 def test_an_empty_ledger_aggregates_to_zero_sessions() -> None:
     aggregate = _ledger().aggregate()
     assert aggregate.model_sessions == 0
-    assert aggregate.fields["llm_in"] == "0"
+    assert aggregate.fields["llm_in"] == "unavailable"
     assert aggregate.fields["replies"] == "0"
     assert aggregate.fields["errors"] == "none"
 
@@ -72,8 +72,37 @@ def test_the_collector_sums_a_list_and_still_takes_one_usage() -> None:
     first, second = _llm(100, 40), _llm(250, 60)
     assert collector.fields([first, second])["llm_in"] == "350"
     assert collector.fields(first)["llm_in"] == "100"
-    assert collector.fields([None, first])["llm_in"] == "100"
-    assert collector.fields(None)["llm_in"] == "0"
+    # A session with no usage makes the whole call's counts unavailable, never a partial sum.
+    assert collector.fields([None, first])["llm_in"] == "unavailable"
+    assert collector.fields(None)["llm_in"] == "unavailable"
+    # A session that reported no LLM usage (an empty usage object) is missing usage too.
+    assert collector.fields([first, AgentSessionUsage(model_usage=[])])["llm_in"] == "unavailable"
+
+
+def test_no_provider_usage_is_unavailable_not_zero() -> None:
+    usage = CallUsage(VOICE, clock=lambda: 0.0)
+    fields = usage.fields(None)
+    for key in ("llm_in", "llm_in_audio", "llm_in_text", "llm_out", "llm_out_audio"):
+        assert fields[key] == "unavailable"
+    assert fields["llm_out_reasoning"] == "unavailable"
+    stt_usage = CallUsage(VoiceInfo("livekit-inference", "pipeline:x"), clock=lambda: 0.0)
+    stt_fields = stt_usage.fields(None)
+    assert (stt_fields["stt_audio_s"], stt_fields["tts_audio_s"]) == ("unavailable", "unavailable")
+    assert stt_fields["tts_chars"] == "unavailable"
+
+
+async def test_a_call_with_no_provider_usage_settles_as_unavailable() -> None:
+    ledger = _ledger()
+    binder = RecordingBinder()
+    assert await ledger.settle(binder, "res-2") is True
+    (reservation_id, aggregate) = binder.settled[0]
+    assert reservation_id == "res-2"
+    assert aggregate.model_sessions == 0
+    assert aggregate.fields["llm_in"] == "unavailable"
+    assert aggregate.fields["llm_out_reasoning"] == "unavailable"
+    assert "0" not in [
+        aggregate.fields[key] for key in ("llm_in", "llm_in_audio", "llm_out", "llm_out_text")
+    ]
 
 
 async def test_settle_runs_once_with_the_aggregate_of_all_sessions(

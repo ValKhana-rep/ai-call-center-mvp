@@ -386,12 +386,13 @@ async def test_f4_the_production_pin_binds_the_input_so_staff_never_takes_it_ove
 def test_f4_the_entrypoint_uses_that_wiring() -> None:
     import inspect
 
-    from receptionist import agent
+    from receptionist import agent, session_policy
 
     source = inspect.getsource(agent.receptionist_session)
-    assert "pin_caller(session, ctx.room, linked_identity)" in source
-    assert "pin_first_identity(" not in source
-    assert "on_pinned=lambda identity: bind_input_to_caller" in inspect.getsource(agent.pin_caller)
+    # S1-4b: the room is bound through the call binder (C-2), never by pinning the first caller.
+    assert "call_binder.bind(" in source
+    assert "pin_caller(" not in source and "pin_first_identity(" not in source
+    assert "room_options(guest_identity)" in inspect.getsource(session_policy.start_session)
 
 
 def test_f4_the_staff_page_plays_the_caller() -> None:

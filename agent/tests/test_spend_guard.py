@@ -21,7 +21,7 @@ from receptionist.config import (
     load_spend_settings,
 )
 from receptionist.spend import CallSpendGuard, event_usd, turn_usd
-from receptionist.usage import CallUsage
+from receptionist.usage import CallUsage, CallUsageLedger
 from tests.test_voice_provider import GEMINI_ENV
 
 SPEND_LOGGER = "receptionist.spend"
@@ -847,3 +847,144 @@ def test_a_guest_who_talks_over_the_playback_tail_keeps_the_next_generation_back
     loop.advance(30.0)
     assert stops == []
     assert guard.summary()["unmetered_generations"] == 0
+
+
+def test_one_guard_meters_every_model_session_of_the_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # S1-4b: a recovery starts a new AgentSession; the call's one guard is attached to it too.
+    caplog.set_level(logging.INFO, logger=SPEND_LOGGER)
+    guard, first, stops, timers = make_guard()
+    first.emit("metrics_collected", usage_event(100, 10, request_id="r1"))
+    second = FakeSession()
+    guard.attach(second)
+    assert timers.delays() == [630.0]  # no second max-duration timer
+    assert guard.bind_current() is True  # the new session's realtime model is bound
+    start_generation(second)
+    second.emit("metrics_collected", usage_event(200, 20, request_id="r2"))
+    summary = guard.summary()
+    assert summary["events"] == 2
+    assert summary["generations"] == 2
+    assert summary["unmetered_generations"] == 0
+    # The budget line is per call: once, at the first attach.
+    budget = [r.getMessage() for r in caplog.records if "call budget:" in r.getMessage()]
+    assert len(budget) == 1
+    # A stop interrupts the session the call is on now.
+    guard.stop("spend-ceiling")
+    assert stops == ["spend-ceiling"]
+    assert (first.interrupts, second.interrupts) == (0, 1)
+
+
+def test_a_generation_open_when_its_session_closes_is_charged_and_does_not_end_the_call() -> None:
+    # S1-4b: the AI session closes when staff are admitted, mid-reply; the call goes on.
+    guard, session, stops, loop = make_timed_guard()
+    before = guard.summary()["cum_usd"]
+    session.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    session.emit("agent_state_changed", agent_state("listening", "speaking"))
+    guard.session_closed(session)
+    loop.advance(200.0)  # past the 10 s watchdog and the 70 s backstop
+    assert stops == []
+    summary = guard.summary()
+    assert summary["unmetered_generations"] == 1
+    assert float(summary["cum_usd"]) > float(before)
+    guard.close()  # nothing left to charge twice
+    assert guard.summary()["unmetered_generations"] == 1
+    assert guard.summary()["cum_usd"] == summary["cum_usd"]
+
+
+def test_closing_a_session_that_is_not_the_current_one_changes_nothing() -> None:
+    guard, first, stops, loop = make_timed_guard()
+    second = FakeSession()
+    guard.attach(second)
+    guard.bind_current()
+    second.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    guard.session_closed(first)  # a discarded earlier session
+    assert guard.summary()["unmetered_generations"] == 1  # still open, still on its deadline
+    loop.advance(70.1)
+    assert stops == ["usage-missing"]
+
+
+def test_a_discarded_late_session_closing_leaves_the_live_sessions_generation_alone() -> None:
+    # P-55: factory.start attaches a late recovery before the supervisor discards it.
+    guard, live, stops, loop = make_timed_guard()
+    live.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    late = FakeSession()
+    guard.attach(late)  # the newest attach is the session the guard binds and interrupts
+    guard.bind_current()
+    guard.session_closed(late)  # discarded: it started nothing
+    assert guard.summary()["unmetered_generations"] == 1
+    guard.session_closed(live)  # staff admitted: the live AI session closes mid-reply
+    loop.advance(200.0)
+    assert stops == []
+    assert guard.summary()["unmetered_generations"] == 1
+
+
+def test_max_duration_still_runs_after_a_session_closes() -> None:
+    guard, session, stops, loop = make_timed_guard()
+    guard.session_closed(session)  # nothing open: a no-op
+    loop.advance(630.1, skip_max_duration=False)
+    assert stops == ["max-duration"]
+
+
+def test_the_ledger_closes_the_guard_and_writes_one_call_usage_line_over_all_sessions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="receptionist.usage")
+    guard, session, _, _ = make_guard()
+    start_generation(session)  # never metered: charged at close, before the final line
+    usage = CallUsage(
+        VoiceInfo("gemini-live", "gemini-3.8-live"),
+        clock=lambda: 0.0,
+        room="room-1",
+        guard=guard,
+    )
+    ledger = CallUsageLedger(usage)
+    ledger.emit()
+    ledger.emit()
+    assert guard.closed
+    finals = [r.getMessage() for r in caplog.records if r.getMessage().startswith("call usage:")]
+    assert len(finals) == 1
+    assert finals[0].startswith("call usage: room=room-1 ")
+    assert "unmetered_generations=1" in finals[0]
+    assert "unarmed_usage=0" in finals[0]
+
+
+def make_live_then_late_closed() -> tuple[
+    CallSpendGuard, FakeSession, FakeSession, list[str], VirtualLoop
+]:
+    guard, live, stops, loop = make_timed_guard()
+    live.rt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    late = FakeSession()
+    guard.attach(late)  # the slow recovery attaches after the live session went live
+    guard.bind_current()  # and binds its own realtime model
+    guard.session_closed(late)  # the supervisor discards it
+    return guard, live, late, stops, loop
+
+
+def test_generations_after_a_discarded_late_session_belong_to_the_live_session() -> None:
+    guard, live, _late, stops, loop = make_live_then_late_closed()
+    live.rt.emit("generation_created", SimpleNamespace(user_initiated=False))  # a new live turn
+    guard.session_closed(live)  # staff admitted: both live generations are retired
+    assert guard.summary()["unmetered_generations"] == 2
+    loop.advance(200.0)  # past the 70 s backstop
+    assert stops == []
+
+
+def test_a_stop_after_a_discarded_late_session_interrupts_only_the_live_session() -> None:
+    guard, live, late, stops, _loop = make_live_then_late_closed()
+    guard.stop("spend-ceiling")
+    assert stops == ["spend-ceiling"]
+    assert (live.interrupts, late.interrupts) == (1, 0)
+
+
+def test_a_realtime_model_bound_after_the_late_close_is_owned_by_the_live_session() -> None:
+    guard, live, late, stops, loop = make_live_then_late_closed()
+    rebuilt = FakeRealtime()  # the live agent swaps its realtime model (handoff)
+    live.current_agent = SimpleNamespace(realtime_llm_session=rebuilt)
+    live.emit("speech_created", SimpleNamespace(source="generate_reply", user_initiated=True))
+    rebuilt.emit("generation_created", SimpleNamespace(user_initiated=False))
+    guard.session_closed(live)
+    assert guard.summary()["unmetered_generations"] == 2
+    loop.advance(200.0)
+    assert stops == []
+    assert late.interrupts == 0

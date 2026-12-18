@@ -1,0 +1,300 @@
+"""The entrypoint wiring (S1-4b, spec section 8.1): fakes only, no LiveKit server. An unbound call
+touches nothing (I6, W1). A bound call starts the runtime, then connects, listens and only then
+starts the model session, and the session uses the binding's identity and the call key."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from receptionist import agent, call_wiring
+from receptionist.call_binding import CallBinding
+from receptionist.config import ConfigError
+from receptionist.spend import CallSpendGuard
+from receptionist.transcript import TranscriptWriter
+from receptionist.usage import UsageAggregate
+
+CALL_KEY = "acc-call-" + "0" * 26
+
+
+def _binding(call_key: str = CALL_KEY) -> CallBinding:
+    return CallBinding(
+        reservation_id="res-1",
+        call_key=call_key,
+        guest_identity="guest-1",
+        limit_s=600.0,
+        minted_at=datetime(2026, 12, 18, 10, 0, tzinfo=UTC),
+        admission_kind="none",
+    )
+
+
+class _Binder:
+    def __init__(self, binding: CallBinding | None) -> None:
+        self._binding = binding
+        self.settled: list[tuple[str, UsageAggregate]] = []
+
+    async def bind(self, room_name: str, metadata: Any) -> CallBinding | None:
+        return self._binding
+
+    async def settle(self, reservation_id: str, aggregate: UsageAggregate) -> None:
+        self.settled.append((reservation_id, aggregate))
+
+
+class _Room:
+    def __init__(self, name: str, events: list[str]) -> None:
+        self.name = name
+        self.local_participant = object()
+        self.remote_participants: dict[str, Any] = {}
+        self._events = events
+
+    def on(self, event: str, handler: Any) -> None:
+        self._events.append(f"listen:{event}")
+
+
+class _Ctx:
+    def __init__(self, room_name: str, events: list[str]) -> None:
+        self.room = _Room(room_name, events)
+        self.job = SimpleNamespace(metadata="{}")
+        self.api = object()
+        self.log_context_fields: dict[str, str] = {}
+        self.callbacks: list[Any] = []
+        self.shutdown_reasons: list[str] = []
+        self._events = events
+
+    async def connect(self) -> None:
+        self._events.append("connect")
+
+    def add_shutdown_callback(self, callback: Any) -> None:
+        self.callbacks.append(callback)
+
+    def shutdown(self, reason: str = "") -> None:
+        self.shutdown_reasons.append(reason)
+
+
+@pytest.fixture
+def probe(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Replaces every outside dependency of the entrypoint with a recording fake."""
+    events: list[str] = []
+    built = SimpleNamespace(events=events, clients=[], runtimes=[], factories=[])
+
+    class FakeFrappe:
+        def __init__(
+            self,
+            base_url: str,
+            principal: Any,
+            *,
+            session: Any = None,
+            timeout_seconds: Any = None,
+        ) -> None:
+            self.session = session if session is not None else object()
+            built.clients.append(self)
+
+    class FakeRuntime:
+        def __init__(
+            self, conversational: Any, trusted: Any, *, external_session_ref: str, voice: Any
+        ) -> None:
+            self.external_session_ref = external_session_ref
+            self.state = "active"
+            built.runtimes.append(self)
+
+        async def start(self) -> bool:
+            events.append("runtime.start")
+            return True
+
+    class FakeFactory:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.starts = 0
+            built.factories.append(self)
+
+        async def start(self, seed: Any) -> Any:
+            self.starts += 1
+            events.append("factory.start")
+            return SimpleNamespace(closed=False)
+
+    class FakeSupervisor:
+        def __init__(self, ports: Any, **kwargs: Any) -> None:
+            self.done = asyncio.Event()
+            self.done.set()  # the call is over as soon as the wiring has run
+
+        def start_keepalive(self) -> None:
+            events.append("keepalive")
+
+        def attach_ai_session(self, session: Any) -> None:
+            events.append("attach")
+
+    monkeypatch.setattr(agent, "install_log_redaction", lambda: None)
+    monkeypatch.setattr(agent, "keep_rpc_untraced", lambda room: None)
+    monkeypatch.setattr(agent, "take_guest_context", lambda *args: None)
+    monkeypatch.setattr(
+        agent,
+        "load_settings",
+        lambda env=None: SimpleNamespace(
+            frappe_base_url="https://frappe.example",
+            receptionist=object(),
+            trusted_runtime=object(),
+            frappe_timeout_seconds=5,
+            business_timezone="UTC",
+            handoff=None,
+            voice=SimpleNamespace(provider="gemini-live"),
+        ),
+    )
+    monkeypatch.setattr(agent, "load_spend_settings", lambda provider: None)
+    monkeypatch.setattr(
+        agent,
+        "build_voice",
+        lambda settings, spend=None: SimpleNamespace(
+            info=object(), new_model=None, session_options=None
+        ),
+    )
+    monkeypatch.setattr(agent, "FrappeClient", FakeFrappe)
+    monkeypatch.setattr(agent, "SessionRuntime", FakeRuntime)
+    monkeypatch.setattr(agent, "ModelSessionFactory", FakeFactory)
+    monkeypatch.setattr(agent, "CallSupervisor", FakeSupervisor)
+    return built
+
+
+@pytest.mark.parametrize(
+    ("binding", "room_name"),
+    [
+        (None, CALL_KEY),  # unbound: no guest reservation
+        (_binding("not-a-call-key"), "not-a-call-key"),  # a key that is not a call key
+        (_binding(CALL_KEY), "acc-call-" + "1" * 26),  # a key that is not this room
+    ],
+)
+async def test_a_refused_call_touches_nothing(
+    probe: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    binding: CallBinding | None,
+    room_name: str,
+) -> None:
+    monkeypatch.setattr(agent, "call_binder", _Binder(binding))
+    ctx = _Ctx(room_name, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    assert probe.events == []  # no connect, no runtime start, no session
+    assert probe.clients == []  # no Frappe client
+    assert probe.runtimes == []
+    assert probe.factories == []  # no model session factory
+    assert ctx.callbacks == []
+
+
+async def test_a_bound_call_starts_the_runtime_then_connects_listens_then_the_model(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    assert probe.events == [
+        "runtime.start",
+        "keepalive",
+        "connect",
+        "listen:participant_connected",
+        "listen:participant_disconnected",
+        "factory.start",
+        "attach",
+    ]
+    (runtime,) = probe.runtimes
+    assert runtime.external_session_ref == CALL_KEY
+    (factory,) = probe.factories
+    assert factory.kwargs["guest_identity"] == "guest-1"
+    assert factory.starts == 1
+    assert ctx.shutdown_reasons == ["call ended"]
+    assert len(ctx.callbacks) == 1
+
+
+async def test_the_transcript_is_fed_by_the_history_and_wired_into_effects_and_shutdown(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    seen: dict[str, Any] = {}
+    made: list[Any] = []
+
+    class FakeTranscript:
+        def __init__(self, *, machine: Any) -> None:
+            self.history: list[Any] = []
+            made.append(self)
+
+        def capture(self, history: Any) -> None:
+            self.history.append(history)
+
+        def observe(self, event: Any, result: Any) -> None:
+            del event, result
+
+    real_effects = call_wiring.build_effects
+
+    def record_effects(**kwargs: Any) -> Any:
+        seen["effects"] = kwargs["transcript"]
+        return real_effects(**kwargs)
+
+    class RecordingShutdown(call_wiring.CallShutdown):
+        def __init__(self, **kwargs: Any) -> None:
+            seen["shutdown"] = kwargs["transcript"]
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(agent, "CallTranscript", FakeTranscript)
+    monkeypatch.setattr(agent, "build_effects", record_effects)
+    monkeypatch.setattr(agent, "CallShutdown", RecordingShutdown)
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    (transcript,) = made
+    (factory,) = probe.factories
+    sink = factory.kwargs["history_sink"]
+    assert sink is not None and sink.__name__ == "capture_history"
+    history = SimpleNamespace(items=[])
+    sink(history)
+    assert transcript.history == [history]
+    assert isinstance(seen["effects"], TranscriptWriter)
+    assert seen["effects"] is seen["shutdown"]
+    source = inspect.getsource(agent.receptionist_session)
+    assert "on_code=codes.add" in source
+    assert "transcript.observe(event, result)" in source
+
+
+async def test_a_bound_call_with_no_valid_spend_guard_settles_and_touches_nothing(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # S2-7 x S1-4b: a required guard with invalid settings refuses the job before any client,
+    # runtime or session, and the binder still settles the reservation once.
+    def refuse(provider: str) -> None:
+        raise ConfigError("CALL_SPEND_CEILING_USD")
+
+    binder = _Binder(_binding())
+    monkeypatch.setattr(agent, "call_binder", binder)
+    monkeypatch.setattr(agent, "load_spend_settings", refuse)
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    assert probe.events == []
+    assert probe.clients == [] and probe.runtimes == [] and probe.factories == []
+    assert [rid for rid, _ in binder.settled] == ["res-1"]
+    assert ctx.shutdown_reasons == ["spend guard not configured"]
+    assert ctx.callbacks == []
+
+
+async def test_the_factory_attaches_the_spend_guard_to_every_session(
+    probe: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One guard per call: every AgentSession the factory starts is attached to it.
+    attached: list[Any] = []
+
+    def attach(self: Any, session: Any) -> None:
+        attached.append(session)
+
+    monkeypatch.setattr(agent, "load_spend_settings", lambda provider: object())
+    monkeypatch.setattr(CallSpendGuard, "attach", attach)
+    monkeypatch.setattr(agent, "call_binder", _Binder(_binding()))
+    ctx = _Ctx(CALL_KEY, probe.events)
+    await agent.receptionist_session(ctx)  # type: ignore[arg-type]
+    (factory,) = probe.factories
+    subscribed: list[str] = []
+    first = SimpleNamespace(on=lambda name, *a: subscribed.append(name))
+    second = SimpleNamespace(on=lambda *a: None)
+    factory.kwargs["attach_usage"](first)
+    factory.kwargs["attach_usage"](second)
+    assert attached == [first, second]
+    # A closed session's open generations are charged (guard.session_closed).
+    assert "close" in subscribed

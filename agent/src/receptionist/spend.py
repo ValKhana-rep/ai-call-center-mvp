@@ -133,6 +133,7 @@ class CallSpendGuard:
         self._clock = clock
         self._schedule_fn: Scheduler | None = schedule
         self._session: Any = None
+        self._attached = False
         self._cum = 0.0
         self._events = 0
         self._generations = 0
@@ -152,8 +153,15 @@ class CallSpendGuard:
         # serial -> (clock time armed, deadline token, deadline handle). The token makes a
         # replaced deadline inert even if its handle cannot be cancelled.
         self._armed: dict[int, tuple[float, int, Any]] = {}
+        # The AgentSession whose realtime model started each open generation (S1-4b: a call can
+        # run several), so a session that closes retires only its own generations.
+        self._owner: dict[int, Any] = {}
+        # id(realtime session) -> (realtime session, owning AgentSession). The session is kept so
+        # its id cannot be reused; the owner is the AgentSession current when it was bound.
+        self._bound_rt: dict[int, tuple[Any, Any]] = {}
+        # AgentSessions attached and not yet closed, oldest first.
+        self._open: list[Any] = []
         self._deadline_token = 0
-        self._rt_session: Any = None
         self._max_prompt = 0
         self._stopped = False
         self._started = clock()
@@ -172,8 +180,24 @@ class CallSpendGuard:
         return 2 * turn_usd(self._settings.context_cap_tokens, self._settings.max_output_tokens)
 
     def attach(self, session: Any) -> None:
-        """Subscribe to the session, log the budget line once and start the max-duration timer."""
+        """Subscribe to a model session of the call.
+
+        A logical call can run several AgentSessions (S1-4b: the first, and one per recovery);
+        the guard is one per call and is attached to each of them before it starts. The first
+        attach logs the budget line and starts the max-duration timer; a later one only
+        subscribes to the new session and makes it the one the guard interrupts and binds (until
+        it closes: see session_closed). The cumulative cost, the outstanding generations and the
+        ceiling carry over.
+        """
         self._session = session
+        if not any(item is session for item in self._open):
+            self._open.append(session)
+        session.on("metrics_collected", self._on_metrics)
+        session.on("speech_created", self._on_speech)
+        session.on("agent_state_changed", self._on_state)
+        if self._attached:
+            return
+        self._attached = True
         s = self._settings
         logger.info(
             "call budget: room=%s guard=on ceiling_usd=%g reserve_usd=%.6f "
@@ -189,9 +213,6 @@ class CallSpendGuard:
             s.max_model_turns,
             s.max_call_seconds,
         )
-        session.on("metrics_collected", self._on_metrics)
-        session.on("speech_created", self._on_speech)
-        session.on("agent_state_changed", self._on_state)
         self._set_timer(float(s.max_call_seconds), lambda: self.stop("max-duration"))
 
     def _set_timer(self, delay: float, fn: Callable[[], None]) -> None:
@@ -208,33 +229,34 @@ class CallSpendGuard:
         ``generate_reply`` waits on alike. A speech handle that is interrupted before it is
         authorized returns from ``_realtime_reply_task`` without calling the model
         (agent_activity.py:4366-4368), so it never emits the event and never arms.
+        Each realtime session is bound once and remembers the AgentSession that was current when
+        it was bound: every generation it reports is owned by that session.
         Returns True when this call bound a session not bound before.
         """
-        if rt_session is None or rt_session is self._rt_session:
+        if rt_session is None or id(rt_session) in self._bound_rt:
             return False
-        self._rt_session = rt_session
-        rt_session.on("generation_created", self._on_generation_created)
+        owner = self._session
+        self._bound_rt[id(rt_session)] = (rt_session, owner)
+        rt_session.on("generation_created", lambda _event, o=owner: self._generation_started(o))
         return True
 
     @property
     def bound(self) -> bool:
         """True once the guard listens to a realtime session's ``generation_created``."""
-        return self._rt_session is not None
+        return bool(self._bound_rt)
 
     def bind_current(self) -> bool:
         """Bind to the session's current realtime model, if the agent is running one.
 
         Returns True only when this call bound a session not bound before.
         """
+        if self._session is None:
+            return False
         try:
             rt_session = self._session.current_agent.realtime_llm_session
         except Exception:  # not running yet, or no realtime session: nothing to bind
             return False
         return self.bind_realtime(rt_session)
-
-    def _on_generation_created(self, event: Any) -> None:
-        del event
-        self._generation_started()
 
     def _on_metrics(self, event: Any) -> None:
         self.observe(getattr(event, "metrics", event))
@@ -272,9 +294,9 @@ class CallSpendGuard:
         if getattr(event, "source", "generate_reply") == "say":
             return
         if self.bind_current() and getattr(event, "user_initiated", True) is False:
-            self._generation_started()
+            self._generation_started(self._session)
 
-    def _generation_started(self) -> None:
+    def _generation_started(self, owner: Any) -> None:
         """A Gemini generation began; it keeps its own watchdog until its usage arrives.
 
         A guest barge-in can start a generation before the previous one reports usage, so up to
@@ -292,6 +314,7 @@ class CallSpendGuard:
         self._seq += 1
         serial = self._serial
         self._unmetered.append((serial, self._seq))
+        self._owner[serial] = owner
         if self._cum + self._cut_reserve() >= self._settings.ceiling_usd:
             self.stop("spend-ceiling")
             return
@@ -410,6 +433,7 @@ class CallSpendGuard:
         """
         if self._unmetered:
             serial = self._unmetered.popleft()[0]
+            self._owner.pop(serial, None)
             armed = self._armed.pop(serial, None)
             if armed is not None:
                 cancel = getattr(armed[2], "cancel", None)
@@ -443,6 +467,51 @@ class CallSpendGuard:
         except Exception as exc:
             logger.error("call spend end not signalled (%s)", type(exc).__name__)
 
+    def session_closed(self, session: Any) -> None:
+        """A model session closed: its open generations can no longer report usage.
+
+        A logical call outlives its model sessions (S1-4b: the AI session closes when staff are
+        admitted, and a recovery session may follow). A generation still open at that moment
+        would otherwise reach its deadline and stop the call (usage-missing) during the staff
+        part of it. Charge each one at the full-window worst case, as close() does, retire its
+        deadline and let the call go on; the max-duration timer keeps running. Only generations
+        that session started are retired: a discarded late recovery closing leaves the live
+        session's generations on their deadlines (P-55). The closed session also stops being the
+        one the guard interrupts and binds: that falls back to the newest session still open.
+        """
+        if self._closed:
+            return
+        self._open = [item for item in self._open if item is not session]
+        if session is self._session:
+            self._session = self._open[-1] if self._open else None
+        mine = [item for item in self._unmetered if self._owner.get(item[0]) is session]
+        if not mine:
+            return
+        window = self._settings.model_context_tokens or self._settings.context_cap_tokens
+        worst = turn_usd(window, self._settings.max_output_tokens)
+        outstanding = len(mine)
+        for item in mine:
+            self._unmetered.remove(item)
+            serial = item[0]
+            self._owner.pop(serial, None)
+            armed = self._armed.pop(serial, None)
+            cancel = getattr(armed[2], "cancel", None) if armed is not None else None
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception as exc:  # a retired serial's deadline is inert anyway
+                    logger.warning("call spend timer not cancelled (%s)", type(exc).__name__)
+        self._cum += outstanding * worst
+        self._charged_unmetered += outstanding
+        logger.warning(
+            "call spend unmetered at session close: room=%s unmetered_generations=%d "
+            "charged_usd=%.6f cum_usd=%.6f",
+            self._room,
+            outstanding,
+            outstanding * worst,
+            self._cum,
+        )
+
     def close(self) -> None:
         """Freeze the guard at the end of the call; idempotent, never raises.
 
@@ -466,7 +535,7 @@ class CallSpendGuard:
             window = self._settings.model_context_tokens or self._settings.context_cap_tokens
             worst = turn_usd(window, self._settings.max_output_tokens)
             self._cum += outstanding * worst
-            self._charged_unmetered = outstanding
+            self._charged_unmetered += outstanding
             self._unmetered.clear()
             logger.warning(
                 "call spend unmetered at close: room=%s unmetered_generations=%d "

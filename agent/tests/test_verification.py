@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
@@ -77,12 +77,16 @@ async def verifying_call(
     *,
     ref: str = "room-synthetic-0001",
     client_transport: httpx2.AsyncBaseTransport | None = None,
+    on_code: Callable[[Secret], None] | None = None,
 ) -> AsyncIterator[tuple[Call, VerificationRuntime]]:
     seed_contacts(site)
     async with open_call(
         site, credential, trusted_credential, ref=ref, client_transport=client_transport
     ) as call:
-        yield call, VerificationRuntime(call.client, call.trusted, clock=lambda: site.now)
+        runtime = VerificationRuntime(
+            call.client, call.trusted, clock=lambda: site.now, on_code=on_code
+        )
+        yield call, runtime
 
 
 def entry_of(runtime: VerificationRuntime) -> VerificationEntry:
@@ -710,3 +714,34 @@ async def test_a_session_expired_completion_ends_the_local_session_context(
         assert await entry_of(runtime).submit(code) == "session_ended"
         assert call.trusted.session.ended  # the headerless call could not end it by itself
         assert entry_of(runtime).pending() is None
+
+
+async def test_the_delivered_and_entered_codes_reach_on_code(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    seen: list[Secret] = []
+    async with verifying_call(site, credential, trusted_credential, on_code=seen.append) as (
+        _,
+        runtime,
+    ):
+        await runtime.tools.verify_customer(CALLER_EMAIL)
+        code = await deliver(runtime)
+        assert await entry_of(runtime).submit(code) == "verified"
+    assert [entry.reveal() for entry in seen] == [code, code]
+
+
+async def test_a_failing_on_code_hook_never_changes_the_result(
+    site: FakeSite, credential: ApiCredential, trusted_credential: ApiCredential
+) -> None:
+    def broken(code: Secret) -> None:
+        del code
+        raise RuntimeError("hook failed")
+
+    async with verifying_call(site, credential, trusted_credential, on_code=broken) as (
+        _,
+        runtime,
+    ):
+        await runtime.tools.verify_customer(CALLER_EMAIL)
+        code = await deliver(runtime)
+        assert await entry_of(runtime).submit(wrong(code)) == "rejected"
+        assert await entry_of(runtime).submit(code) == "verified"
