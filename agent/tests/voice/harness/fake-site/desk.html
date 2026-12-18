@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fake Desk ticket (harness)</title>
+</head>
+<body>
+<!-- Offline fake of the Desk call panel on an HD Ticket (S2-8). Testids follow dom-contract.md section 3. -->
+<section data-testid="acc-call-panel" id="acc-call-panel" hidden>
+  <p data-testid="acc-call-state"></p>
+  <p data-testid="acc-call-notice"></p>
+  <p data-testid="acc-call-timer"></p>
+  <p data-testid="acc-call-hold-timer"></p>
+  <span data-testid="acc-call-voice" data-active="false"></span>
+  <button type="button" data-testid="acc-call-join" id="acc-call-join" hidden>Join</button>
+  <button type="button" data-testid="acc-call-leave" id="acc-call-leave" hidden>Leave</button>
+  <button type="button" data-testid="acc-call-mute" id="acc-call-mute" disabled>Mute</button>
+  <button type="button" data-testid="acc-call-hold" id="acc-call-hold" hidden>Hold</button>
+  <button type="button" data-testid="acc-call-resume" id="acc-call-resume" hidden>Resume</button>
+  <button type="button" data-testid="acc-call-return-to-ai" id="acc-call-return-to-ai" hidden>Return to AI</button>
+  <button type="button" data-testid="acc-call-hangup" id="acc-call-hangup" hidden>Hang up</button>
+  <div data-testid="acc-call-hangup-confirm" id="acc-call-hangup-confirm" hidden>
+    <button type="button" data-testid="acc-call-hangup-confirm-yes" id="acc-call-hangup-confirm-yes">Yes, hang up</button>
+    <button type="button" data-testid="acc-call-hangup-confirm-no" id="acc-call-hangup-confirm-no">No</button>
+  </div>
+  <p data-testid="acc-call-ended"></p>
+  <div data-testid="acc-call-audio-sink" id="acc-call-audio-sink" hidden></div>
+</section>
+<script src="/fake-panels.js"></script>
+</body>
+</html>
