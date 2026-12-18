@@ -579,23 +579,26 @@ next round starts with capacity free, tags every touched row `ah-protocol-supers
 snapshot and compares it with the baseline (P-07).
 
 ```
-python scripts/acceptance/acc_round_reset.py plan    --run R --site S --baseline P07.json --out DIR
-python scripts/acceptance/acc_round_reset.py apply   --run R --site S --baseline P07.json --out DIR \
+python scripts/acceptance/acc_round_reset.py plan    --run R --site S --baseline P07.json --calls-manifest M.json --out DIR
+python scripts/acceptance/acc_round_reset.py apply   --run R --site S --baseline P07.json --calls-manifest M.json --out DIR \
        --confirm-plan HASH --operator ROLE
-python scripts/acceptance/acc_round_reset.py tag     --run R --site S --calls FILE --out DIR [--confirm-plan HASH --operator ROLE]
+python scripts/acceptance/acc_round_reset.py tag     --run R --site S --baseline P07.json --calls-manifest M.json --out DIR [--confirm-plan HASH --operator ROLE]
 python scripts/acceptance/acc_round_reset.py compare --baseline P07.json --post DIR/post-reset.json --run R
 ```
+
+`--calls-manifest` is the round call manifest (below). `plan`, `apply` and `tag` all read it.
 
 - `plan` is the dry run. It writes `pre-reset.json` and `reset-plan.json` and writes nothing to the site.
   It prints the plan hash and counts; `apply` refuses any other hash.
 - `apply` recomputes the plan, refuses a hash mismatch, runs as `Administrator` only, commits, and
   writes `post-reset.json` and `reset-result.json` (with the compare result).
-- `tag` attributes the run to the records its calls touched (AI Session, its AI Operations, the
-  Appointment and Event, the HD Tickets from handoff grants and the HD Tickets whose `ai_session` is
-  the session, and the verified Contact of the session
-  when it was created on or after the run date). It is the only attribution path. The call logs
-  (`TP Call Log`, `CRM Call Log`) are evidence: they are listed under `evidence` in the tag plan and
-  result and are never tagged. Calls come from a JSON file `{run, calls:[{scenario, call_key}]}`.
+- `tag` attributes the run to the records its manifest's calls touched: the session's AI Operations
+  and their Appointment and Event, the HD Tickets from handoff grants and those whose `ai_session` is
+  the session, and the verified Contact of the session when it was created on or after the run date.
+  It is the only attribution path, and it uses the same ownership resolver as reset (below). The call
+  logs (`TP Call Log`, `CRM Call Log`) are evidence: listed under `evidence`, never tagged. A requested
+  call with no round session fails the apply (`call_evidence_missing`); the dry run reports the count
+  as `calls_without_session`.
 - Exit codes: 0 PASS (or a dry run), 1 FAIL or refused, 2 usage.
 - Default mode writes only Tag Link, `status` on Appointment, Event and HD Ticket, open ToDos
   (cancelled, not deleted) and the superseded tag. It never writes AI Operation Event, call logs,
@@ -612,27 +615,43 @@ Appointment action is refused when its linked Event is not in this run's scope (
 provenance under the rule below, not baseline). It refuses a row that carries the baseline tag or is in the
 baseline, and a Contact created before the run date.
 
-Attribution (`tag`) needs trusted call-to-round evidence: the call's AI Session, or one of its
-`call.lifecycle` rows, must be tagged with this run.
+**Round call manifest (trusted round evidence).** The acceptance harness writes one JSON file per
+round, listing the calls of that run and nothing else:
 
-**Provenance rule.** A round row is tagged or reset only when it has provenance, one of:
-1. the `synthetic` tag or the `azure-haven-synthetic` marker (the data loader's rows); or
-2. trusted linkage to this round: the row names one of the round's AI Sessions through a field or
-   record that the AI writes. The links are `ai_session` on an HD Ticket; `ai_operation` and
-   `ai_last_operation` on an HD Ticket, Appointment or Contact (resolved to the AI Operation's
-   `session_id`); an AI Operation whose `target_doctype`/`target_name` is the row; the `ticket` of an
-   AI Handoff Grant; and the `verified_contact` of an AI Session for a Contact. An Event is linked
-   through its Appointment. A session is this round's when it is tagged with the run, or when a
-   `call.lifecycle` AI Action Log row tagged with the run carries its call key.
+```
+{"run": "acc-ah-protocol-r1-20261218", "site": "demo-site", "call_keys": ["acc-call-<ULID>"]}
+```
 
-The run tag alone is not provenance. `tag` tags the untagged rows a round's calls created and are
-linked to (for example an HD Ticket whose `ai_session` is the call's session). Reset then accepts
-them, because they carry the run tag and the trusted link. An untagged row with no link to this round
-is never tagged. A run-tagged row with no synthetic tag and no link to this round is refused
-(`not_synthetic`). A row whose only link is to another round's session is refused
-(`not_round_linked`). A row already tagged with another round's run id is never tagged. A row with the
-baseline tag, or named in the baseline snapshot (reset only; the tag step checks the baseline tag),
-is never touched.
+Exactly these three keys; `call_keys` are distinct and each matches `acc-call-<26-character ULID>`.
+Each key is the `external_session_ref` of the call's AI Session. A manifest for another run or site
+is refused (`manifest_mismatch`); any other shape problem is `manifest_malformed`. The harness must
+write the file before the first `plan`, and the file is the only evidence of a call's membership: a
+run tag on an AI Session or on a `call.lifecycle` row is not evidence.
+
+**Ownership rule (one resolver, `RoundOwnership`, for `tag` and reset).**
+1. A call key belongs to the round when exactly one AI Session carries it as `external_session_ref`
+   and that session was created on the run date (UTC). Two sessions with one ref fail closed
+   (`ambiguous_session`). A call with no such session, or whose session is outside the run date, is
+   a missing call (`call_evidence_missing`).
+2. A record is the round's when it carries the `synthetic` tag or the `azure-haven-synthetic` marker
+   (the data loader's rows), or when a round session CREATED it. The creator of an HD Ticket is its
+   `ai_session`. The creator of any other record is the session of its first AI Operation of kind
+   `booking.book` or `ticket.create_ticket` (oldest first). A later operation, such as a reschedule
+   by this round, never grants ownership: an earlier round's Appointment stays refused
+   (`creator_not_round`). An unknown creator is `creator_unknown`. An HD Ticket whose `ai_session`
+   and first create operation name different sessions is `creator_conflict`.
+3. An Event is the round's only through its one Appointment (`event_appointment_unidentified`
+   otherwise). An Appointment whose linked Event is out of scope is refused
+   (`linked_event_out_of_scope`, or `other_round_tag` when the Event carries another round's tag).
+4. A record carrying another round's run tag is refused (`other_round_tag`), whether or not it also
+   carries this run's tag, in both tag and reset. A run tag alone is never ownership.
+5. A baseline row (the baseline tag, or named in the P-07 snapshot) is never tagged or reset. The
+   snapshot membership is passed to `plan` and `tag`; `tag` refuses any baseline write before its
+   first write (`baseline_row`).
+
+Consequence: `tag` writes the run tag only to records that pass rule 2, so the run tag on a row
+always means the round created or verified it. Reset then accepts a row that carries the run tag and
+passes the same rule 2 check.
 
 A transcript is deleted with `delete_permanently` and its Version rows; no Deleted Document copy is
 left. Every other row keeps Frappe's Deleted Document restore trail. This tool does not grant that
@@ -649,8 +668,14 @@ deleted for a Lead.
 Residuals:
 - Frappe's `delete_doc` rewinds the series counter of the newest HD Ticket or Event (RECORD-CHECKS-AND-CLEANUP.md section 2.4).
 - Default mode keeps created Contacts. The next round's CRM de-duplication will match them.
-- A Contact is attributed only through the session's verified caller (`AI Session.verified_contact`).
-  A Contact created in the round for any other reason is not attributed (UNVERIFIED: needs a live check on the Hub).
+- A Contact is attributed only through the session's verified caller (`AI Session.verified_contact`),
+  and only when it was created on the run date by a round create operation or carries the synthetic
+  tag. The AI's profile update (`customer.update_profile`) is not a create kind, so a Contact created
+  that way without the synthetic tag is refused (`creator_unknown`). UNVERIFIED: needs a live check on
+  the Hub.
+- Call key format: the tool accepts only `acc-call-<ULID>` keys (`CALL_KEY_RE`). The LiveKit room
+  names the voice harness uses (`acc-p1-c1-<stamp>`) are not in that form. The manifest must carry the
+  AI Session's real `external_session_ref`, so the harness and this regex must agree. UNRESOLVED.
 - A callback owner that must survive the reset is one constant (`close_assignments`). The
   `interaction.completed` ruling does not change the RETAINED list: AI Event Delivery stays retained.
 

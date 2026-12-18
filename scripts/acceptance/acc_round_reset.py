@@ -8,13 +8,15 @@ rows that carry the baseline tag or are named in the baseline, and every RETAINE
 Operation Event and other C-09 evidence, call logs, transcripts in default mode) are never written.
 
 Subcommands (host side; each runs one fixed inner step inside the backend container):
-  plan     --run R --site S --baseline P07.json --out DIR [--hard-delete --backup-marker F]
-           Dry run. Writes pre-reset.json and reset-plan.json. Writes nothing to the site.
-  apply    --run R --site S --baseline P07.json --confirm-plan HASH --operator ROLE --out DIR
+  plan     --run R --site S --baseline P07.json --calls-manifest M.json --out DIR
            [--hard-delete --backup-marker F]
+           Dry run. Writes pre-reset.json and reset-plan.json. Writes nothing to the site.
+  apply    --run R --site S --baseline P07.json --calls-manifest M.json --confirm-plan HASH
+           --operator ROLE --out DIR [--hard-delete --backup-marker F]
            Recomputes the plan, refuses a hash mismatch, then applies, writes post-reset.json and
            reset-result.json, and compares with the baseline.
-  tag      --run R --site S --calls FILE --out DIR [--confirm-plan HASH --operator ROLE]
+  tag      --run R --site S --baseline P07.json --calls-manifest M.json --out DIR
+           [--confirm-plan HASH --operator ROLE]
            The only attribution path: tags the business records a call touched (Appointment, Event,
            HD Ticket, and the verified Contact of the session) with the run tag. The protected and
            append-only rows (AI Session, AI Operation, AI Action Log call.lifecycle rows, TP Call
@@ -22,6 +24,20 @@ Subcommands (host side; each runs one fixed inner step inside the backend contai
            snapshots, never written. Dry run first, then confirm.
   compare  --baseline P07.json --post post-reset.json --run R
            Host-only, reads files. Writes nothing.
+
+ROUND CALL MANIFEST: the trusted round evidence. The acceptance harness writes it (one JSON file
+per round, the run's calls only):
+  {"run": "acc-ah-protocol-r<N>-<YYYYMMDD>", "site": "<site>", "call_keys": ["acc-call-<ULID>"]}
+Exactly these three keys; call_keys are distinct. A manifest for another run or site is refused
+(manifest_mismatch). plan, apply and tag all use one ownership resolver (RoundOwnership):
+- A call key belongs to the round when exactly one AI Session has it as external_session_ref and
+  that session was created on the run date (UTC). Two sessions with one ref fail closed
+  (ambiguous_session). A tag on a call's records is never evidence of the call.
+- A record is the round's when it carries the synthetic marker, or when a round session CREATED
+  it: the ai_session of an HD Ticket, else the session of the first create or book AI Operation on
+  it (booking.book, ticket.create_ticket). A later operation (a reschedule) grants nothing.
+- Any run tag of another round refuses the row (other_round_tag).
+- A requested call with no round session fails the tag apply (call_evidence_missing).
 
 HARD DELETE NEEDS OWNER OK. ``--hard-delete`` deletes run-tagged rows of HARD_DELETABLE (never a
 Contact: its on_trash hook writes protected rows), needs a fresh backup marker, and is refused for
@@ -69,7 +85,6 @@ EXIT_USAGE = 2
 # RUN_RE: the protocol run id; T0-2 campaign-admission.claims.schema.json "run".
 RUN_RE = re.compile(r"^acc-ah-protocol-r[1-4]-[0-9]{8}$")
 CALL_KEY_RE = re.compile(r"^acc-call-[0-9a-hjkmnp-tv-z]{26}$")
-SCENARIO_RE = re.compile(r"^AH-0[1-8]$")
 _UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,140}$")
 # A site or container name passed to bench or docker: never starts with '-'.
@@ -127,13 +142,6 @@ NEVER_DELETE = (
 )  # C-09 evidence. Version rows of a transcript are removed by the transcript step only.
 TRANSCRIPT_DOCTYPE = "AI Call Transcript"  # S1-8; may not exist yet: reported as absent
 BACKUP_MAX_AGE_H = 6
-# The fields the AI writes that name a session (directly for ai_session, else through an AI
-# Operation). Read by FrappeBackend.linked_sessions. A doctype's fields are only these.
-AI_LINK_FIELDS: dict[str, tuple[str, ...]] = {
-    "HD Ticket": ("ai_session", "ai_operation", "ai_last_operation"),
-    "Appointment": ("ai_operation", "ai_last_operation"),
-    "Contact": ("ai_operation",),
-}
 TAG_DOCTYPES = (
     "Appointment",
     "Event",
@@ -165,6 +173,10 @@ PROTECTED_NO_WRITE = frozenset(
     }
 )
 LIFECYCLE_ACTION = "call.lifecycle"
+# Operation kinds that CREATE a business record (apps/ai_call_center BOOK_KIND, CREATE_TICKET_KIND).
+# The creator of an unmarked record is the session of the first of these on it.
+CREATE_KINDS = frozenset({"booking.book", "ticket.create_ticket"})
+MANIFEST_KEYS = frozenset({"run", "site", "call_keys"})
 # Evidence doctypes that the tag step names (never tags): protected rows identified by key.
 EVIDENCE_DOCTYPES = ("AI Session", "AI Operation", "AI Action Log", *CALL_LOG_DOCTYPES)
 # A refused delete (Frappe LinkExistsError) is reported as a blocked row, never forced.
@@ -174,7 +186,7 @@ SNAPSHOT_DOCTYPES = tuple(
 )
 ORDER = tuple(dict.fromkeys((*HARD_DELETABLE, *NEUTRAL, *TAG_ONLY)))
 OPS = ("neutralise", "close_assignments", "tag_superseded", "delete")
-USAGE_CODES = frozenset({"run_malformed", "operator", "call_key", "scenario", "calls_malformed"})
+USAGE_CODES = frozenset({"run_malformed", "operator", "manifest_malformed"})
 BENCH_SITES_DIR = "/home/frappe/frappe-bench/sites"
 BENCH_PYTHON = "../env/bin/python"
 MAX_ARG_CHARS = 20000
@@ -203,14 +215,16 @@ class Backend(Protocol):
     def creation_of(self, doctype: str, name: str) -> str: ...
     def open_assignments(self, doctype: str, name: str) -> int: ...
     def sessions_by_ref(self, call_key: str) -> list[str]: ...
+    def session_creation(self, session: str) -> str: ...
     def operations_for_session(self, session: str) -> list[tuple[str, str, str]]: ...
+    def operations_on(self, doctype: str, name: str) -> list[tuple[str, str, str, str]]: ...
+    def ticket_ai_session(self, name: str) -> str | None: ...
     def appointment_event(self, appointment: str) -> str | None: ...
+    def appointments_for_event(self, event: str) -> list[str]: ...
     def handoff_tickets(self, session: str) -> list[str]: ...
     def session_contact(self, session: str) -> str | None: ...
     def call_logs_for_session(self, session: str) -> list[tuple[str, str]]: ...
     def lifecycle_rows(self, call_key: str) -> list[str]: ...
-    def lifecycle_call_key(self, name: str) -> str | None: ...
-    def linked_sessions(self, doctype: str, name: str) -> set[str]: ...
     def tickets_for_session(self, session: str) -> list[str]: ...
     def add_tag(self, doctype: str, name: str, tag: str) -> None: ...
     def set_field(self, doctype: str, name: str, field: str, value: str) -> None: ...
@@ -268,21 +282,29 @@ def check_marker(marker: object, site: str, now: datetime) -> str | None:
     return None
 
 
-def validate_calls(calls: object) -> list[dict[str, str]]:
-    if not isinstance(calls, list):
-        raise RoundResetRefused("calls_malformed")
-    out: list[dict[str, str]] = []
-    for call in calls:
-        if not isinstance(call, dict):
-            raise RoundResetRefused("calls_malformed")
-        scenario = call.get("scenario")
-        key = call.get("call_key")
-        if not isinstance(scenario, str) or not SCENARIO_RE.fullmatch(scenario):
-            raise RoundResetRefused("scenario")
-        if not isinstance(key, str) or not CALL_KEY_RE.fullmatch(key):
-            raise RoundResetRefused("call_key")
-        out.append({"scenario": scenario, "call_key": key})
-    return out
+def validate_call_keys(keys: object) -> list[str]:
+    """The call keys of a manifest: a list of distinct ``acc-call-<ULID>`` strings."""
+    if not isinstance(keys, list):
+        raise RoundResetRefused("manifest_malformed")
+    seen: set[str] = set()
+    for key in keys:
+        if not isinstance(key, str) or not CALL_KEY_RE.fullmatch(key) or key in seen:
+            raise RoundResetRefused("manifest_malformed")
+        seen.add(key)
+    return list(keys)
+
+
+def validate_manifest(data: object, *, run: str, site: str) -> list[str]:
+    """The call keys of a round call manifest {run, site, call_keys}. A manifest for another run
+    or site is refused (manifest_mismatch); any other shape problem is manifest_malformed."""
+    if not isinstance(data, dict) or set(data) != MANIFEST_KEYS:
+        raise RoundResetRefused("manifest_malformed")
+    if not isinstance(data["run"], str) or not isinstance(data["site"], str):
+        raise RoundResetRefused("manifest_malformed")
+    keys = validate_call_keys(data["call_keys"])
+    if data["run"] != run or data["site"] != site:
+        raise RoundResetRefused("manifest_mismatch")
+    return keys
 
 
 def require_demo_site(backend: Backend, site: str) -> None:
@@ -319,32 +341,79 @@ def other_round_tagged(tags: Iterable[str], run: str) -> bool:
     return any(RUN_RE.fullmatch(tag) and tag != run for tag in tags)
 
 
-def round_sessions(backend: Backend, links: Iterable[tuple[str, str]]) -> set[str]:
-    """The AI Sessions that are this round's own: an AI Session row tagged with the run, or the
-    session of a call.lifecycle row tagged with the run (matched by its call key). Read only."""
-    found: set[str] = set()
-    for dt, name in links:
-        if dt == "AI Session":
-            found.add(name)
-        elif dt == "AI Action Log":
-            call_key = backend.lifecycle_call_key(name)
-            if call_key:
-                found.update(backend.sessions_by_ref(call_key))
-    return found
+def in_round_window(creation: str, run: str) -> bool:
+    """A session is the round's only if it was created on the run date (UTC day of the run id)."""
+    return creation[:10] == run_day(run)
 
 
-def record_provenance(
-    backend: Backend, doctype: str, name: str, tags: Iterable[str], sessions: set[str]
-) -> str | None:
-    """None when a row has provenance: the synthetic tag, or trusted linkage to this round (a field
-    or AI Operation the AI wrote names one of ``sessions``). Otherwise the refusal reason. A run tag
-    alone is never provenance."""
-    if has_synthetic_provenance(tags):
+def resolve_call_sessions(
+    backend: Backend, call_keys: Sequence[str], run: str
+) -> dict[str, str | None]:
+    """Trusted call-to-round evidence: each manifest call key maps to its round session, or to None
+    when no AI Session created in the round window carries it. Reads only. Two sessions with one
+    ref are ambiguous: that fails closed (ambiguous_session)."""
+    out: dict[str, str | None] = {}
+    for key in call_keys:
+        sessions = backend.sessions_by_ref(key)
+        if len(sessions) > 1:
+            raise RoundResetRefused("ambiguous_session")
+        session = sessions[0] if sessions else None
+        if session is not None and not in_round_window(backend.session_creation(session), run):
+            session = None
+        out[key] = session
+    return out
+
+
+class RoundOwnership:
+    """The one trusted ownership resolver. Tagging and reset both ask it whether a record is this
+    round's. A record is the round's when it carries the synthetic marker, or when a round session
+    CREATED it: the ``ai_session`` of an HD Ticket, else the session of the first create or book AI
+    Operation on the record (oldest first). A later operation, such as a reschedule, never grants
+    ownership. An Event is owned only through its one Appointment. Reads only."""
+
+    def __init__(self, backend: Backend, own_sessions: set[str]) -> None:
+        self._backend = backend
+        self._own = own_sessions
+        self._tags: dict[str, dict[str, set[str]]] = {}
+
+    def tags(self, doctype: str, name: str) -> set[str]:
+        if doctype not in self._tags:
+            self._tags[doctype] = self._backend.tag_map(doctype)
+        return self._tags[doctype].get(name, set())
+
+    def creator(self, doctype: str, name: str) -> tuple[str | None, bool]:
+        """The creating session, and whether the creation records conflict (an HD Ticket whose
+        ai_session and first create operation name different sessions)."""
+        first: str | None = None
+        for _op, session, kind, _created in self._backend.operations_on(doctype, name):
+            if kind in CREATE_KINDS:
+                first = session
+                break
+        if doctype == "HD Ticket":
+            field = self._backend.ticket_ai_session(name)
+            if field and first and field != first:
+                return None, True
+            if field:
+                return field, False
+        return first, False
+
+    def provenance(self, doctype: str, name: str) -> str | None:
+        """None when the record is this round's; otherwise a refusal reason (a fixed code)."""
+        if has_synthetic_provenance(self.tags(doctype, name)):
+            return None
+        if doctype == "Event":
+            appointments = self._backend.appointments_for_event(name)
+            if len(appointments) != 1:
+                return "event_appointment_unidentified"
+            return self.provenance("Appointment", appointments[0])
+        session, conflict = self.creator(doctype, name)
+        if conflict:
+            return "creator_conflict"
+        if session is None:
+            return "creator_unknown"
+        if session not in self._own:
+            return "creator_not_round"
         return None
-    linked = backend.linked_sessions(doctype, name)
-    if linked & sessions:
-        return None
-    return "not_round_linked" if linked else "not_synthetic"
 
 
 def snapshot_problem(snap: object) -> str | None:
@@ -441,26 +510,29 @@ def _row_ops(
 
 def _linked_event_problem(
     backend: Backend,
+    owner: RoundOwnership,
     appointment: str,
     state: Mapping[tuple[str, str], Mapping[str, Any]],
     run: str,
     baseline_set: set[tuple[str, str]],
-    own_sessions: set[str],
 ) -> str | None:
     """None when the Appointment's linked Event is in this run's scope; otherwise the refusal.
-    The Event must be run-tagged, carry provenance (synthetic, or linked to this round), and be
-    neither baseline nor baseline-named. Its own row then goes into the plan (and is revalidated
-    on apply)."""
+    The Event must carry no other round's tag, must be run-tagged and neither baseline nor
+    baseline-named, and must be owned by this round through its one Appointment. Its own row then
+    goes into the plan (and is revalidated on apply)."""
     event = backend.appointment_event(appointment)
     if not event:
         return None
     row = state.get(("Event", event))
+    if row is None:
+        return "linked_event_out_of_scope"
+    if other_round_tagged(row["tags"], run):
+        return "other_round_tag"
     if (
-        row is None
-        or run not in row["tags"]
+        run not in row["tags"]
         or BASELINE_TAG in row["tags"]
         or ("Event", event) in baseline_set
-        or record_provenance(backend, "Event", event, row["tags"], own_sessions) is not None
+        or owner.provenance("Event", event) is not None
     ):
         return "linked_event_out_of_scope"
     return None
@@ -475,6 +547,7 @@ def build_plan(
     marker: object,
     site: str,
     now: datetime,
+    call_keys: Sequence[str],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Dry run: returns (plan, pre-snapshot). Reads only; the write methods are never called."""
     require_demo_site(backend, site)
@@ -486,23 +559,22 @@ def build_plan(
     round_links = backend.tag_links_for_run(run)
     if any(dt == LEAD_DOCTYPE for dt, _name in round_links):
         raise RoundResetRefused("round_lead_present")  # O2: no Leads; a FAIL, nothing is planned
-    own_sessions = round_sessions(backend, round_links)
+    resolved = resolve_call_sessions(backend, call_keys, run)
+    owner = RoundOwnership(backend, {s for s in resolved.values() if s is not None})
     taken = utc_text(now)
     pre = take_snapshot(backend, label="pre-reset", run=run, taken_at=taken)
     doctypes = reset_doctypes(hard)
     absent = sorted({dt for dt in doctypes if not backend.has_table(dt)})
     state: dict[tuple[str, str], dict[str, Any]] = {}
-    tag_cache: dict[str, dict[str, set[str]]] = {}
     for dt in doctypes:
         if dt in absent:
             continue
         field = NEUTRAL[dt][0] if dt in NEUTRAL else None
-        tag_cache[dt] = backend.tag_map(dt)
         for name, value, creation in backend.rows(dt, field):
             state[(dt, name)] = {
                 "state": value,
                 "creation": creation,
-                "tags": tag_cache[dt].get(name, set()),
+                "tags": owner.tags(dt, name),
             }
     actions: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
@@ -518,12 +590,15 @@ def build_plan(
         if run not in row["tags"]:
             skipped.append({"doctype": dt, "name": name, "reason": "run_tag_missing"})
             continue
+        if other_round_tagged(row["tags"], run):
+            skipped.append({"doctype": dt, "name": name, "reason": "other_round_tag"})
+            continue
         if BASELINE_TAG in row["tags"] or (dt, name) in baseline_set:
             skipped.append({"doctype": dt, "name": name, "reason": "baseline_row"})
             continue
-        # The run tag is not enough on its own: a row needs synthetic provenance, or trusted
-        # linkage to a session of this round (a row the AI created during the round).
-        provenance = record_provenance(backend, dt, name, row["tags"], own_sessions)
+        # The run tag is not enough on its own: the row needs synthetic provenance, or a round
+        # session that created it (the ownership resolver decides).
+        provenance = owner.provenance(dt, name)
         if provenance is not None:
             skipped.append({"doctype": dt, "name": name, "reason": provenance})
             continue
@@ -531,7 +606,7 @@ def build_plan(
         if reason is None and dt == "Appointment" and any(op != "tag_superseded" for op in ops):
             # Closing or deleting an Appointment fires ERPNext hooks on its linked Event. The Event
             # is planned through its own run-tagged row, so it is in this plan too.
-            reason = _linked_event_problem(backend, name, state, run, baseline_set, own_sessions)
+            reason = _linked_event_problem(backend, owner, name, state, run, baseline_set)
         if reason is not None:
             skipped.append({"doctype": dt, "name": name, "reason": reason})
             continue
@@ -548,6 +623,7 @@ def build_plan(
         "actions": actions,
         "skipped": skipped,
         "absent": absent,
+        "calls_without_session": sum(1 for s in resolved.values() if s is None),
         "plan_hash": plan_hash(run, site, mode, actions),
     }
     return plan, pre
@@ -612,6 +688,7 @@ def apply_reset(
     now: datetime,
     confirm_hash: str,
     operator: str,
+    call_keys: Sequence[str],
 ) -> dict[str, Any]:
     """Confirmed run: recompute the plan, refuse a mismatch, apply, commit, post-snapshot.
     Both modes need a fresh backup marker for this site, checked here before any write."""
@@ -632,6 +709,7 @@ def apply_reset(
         marker=marker,
         site=site,
         now=now,
+        call_keys=call_keys,
     )
     if plan["plan_hash"] != confirm_hash:
         raise RoundResetRefused("hash_mismatch")
@@ -653,33 +731,28 @@ def apply_reset(
 
 
 def tag_plan(
-    backend: Backend, *, run: str, calls: Sequence[Mapping[str, str]], site: str
+    backend: Backend,
+    *,
+    run: str,
+    calls: Sequence[str],
+    site: str,
+    baseline_set: set[tuple[str, str]],
 ) -> dict[str, Any]:
-    """Attribution: which records a call's session touched. Reads only."""
+    """Attribution: which records each manifest call's session touched. Reads only. ``calls`` are
+    the call keys of the round manifest; ``baseline_set`` is the P-07 snapshot membership."""
     require_demo_site(backend, site)
     run = validate_run(run)
     day = run_day(run)
-    round_tagged = set(backend.tag_links_for_run(run))
-    own_sessions = round_sessions(backend, round_tagged)  # not the per-call `sessions` below
+    resolved = resolve_call_sessions(backend, calls, run)
+    owner = RoundOwnership(backend, {s for s in resolved.values() if s is not None})
     found: list[tuple[str, str]] = []
     evidence: set[tuple[str, str]] = set()
     skipped: list[dict[str, Any]] = []
-    for index, call in enumerate(calls):
-        sessions = backend.sessions_by_ref(call["call_key"])
-        if len(sessions) != 1:
-            matches = len(sessions)
-            skipped.append({"index": index, "reason": "session_not_unique", "matches": matches})
-            continue
-        session = sessions[0]
-        lifecycle = backend.lifecycle_rows(call["call_key"])
-        # Trusted call-to-round evidence: this round's own records name the call, i.e. the AI
-        # Session or one of the call's lifecycle rows is tagged with this run. A call key from
-        # another round, or one with no round record, is never attributed.
-        in_round = ("AI Session", session) in round_tagged or any(
-            ("AI Action Log", name) in round_tagged for name in lifecycle
-        )
-        if not in_round:
-            skipped.append({"index": index, "reason": "call_not_in_round"})
+    for index, key in enumerate(calls):
+        session = resolved[key]
+        if session is None:
+            # No round session carries this call key: the tag apply refuses (call_evidence_missing).
+            skipped.append({"index": index, "reason": "call_evidence_missing"})
             continue
         # Protected rows of the call are identified by their key and named as evidence only.
         evidence.add(("AI Session", session))
@@ -701,13 +774,16 @@ def tag_plan(
         for dt, name in backend.call_logs_for_session(session):
             if dt in CALL_LOG_DOCTYPES:
                 evidence.add((dt, name))
-        for name in lifecycle:
+        for name in backend.lifecycle_rows(key):
             evidence.add(("AI Action Log", name))
     actions: list[dict[str, str]] = []
-    tag_cache: dict[str, dict[str, set[str]]] = {}
     for dt, name in sorted(set(found)):
         if dt in PROTECTED_NO_WRITE or dt not in TAG_DOCTYPES:
             skipped.append({"doctype": dt, "name": name, "reason": "not_a_tag_doctype"})
+            continue
+        # Never a baseline row, by snapshot membership or by its marker.
+        if (dt, name) in baseline_set:
+            skipped.append({"doctype": dt, "name": name, "reason": "baseline_row"})
             continue
         if not backend.exists(dt, name):
             skipped.append({"doctype": dt, "name": name, "reason": "row_missing"})
@@ -716,23 +792,19 @@ def tag_plan(
             # A verified caller created before the run is not the round's row: never tagged.
             skipped.append({"doctype": dt, "name": name, "reason": "created_before_run"})
             continue
-        if dt not in tag_cache:
-            tag_cache[dt] = backend.tag_map(dt)
-        tags = tag_cache[dt].get(name, set())
-        if run in tags:
-            continue
-        # Record-level checks before any tag: never a baseline row, provenance (the synthetic tag,
-        # or trusted linkage to a session of this round: an untagged row the AI created in the
-        # round), and never a row that already belongs to another round.
+        tags = owner.tags(dt, name)
         if BASELINE_TAG in tags:
             skipped.append({"doctype": dt, "name": name, "reason": "baseline_row"})
             continue
-        provenance = record_provenance(backend, dt, name, tags, own_sessions)
-        if provenance is not None:
-            skipped.append({"doctype": dt, "name": name, "reason": provenance})
-            continue
+        # A row that carries another round's run tag is never tagged, even with this run's tag.
         if other_round_tagged(tags, run):
             skipped.append({"doctype": dt, "name": name, "reason": "other_round_tag"})
+            continue
+        if run in tags:
+            continue
+        provenance = owner.provenance(dt, name)
+        if provenance is not None:
+            skipped.append({"doctype": dt, "name": name, "reason": provenance})
             continue
         actions.append({"doctype": dt, "name": name, "op": "tag"})
     return {
@@ -742,6 +814,7 @@ def tag_plan(
         "actions": actions,
         "skipped": skipped,
         "evidence": [{"doctype": dt, "name": name} for dt, name in sorted(evidence)],
+        "calls_without_session": sum(1 for s in resolved.values() if s is None),
         "plan_hash": plan_hash(run, site, "tag", actions),
     }
 
@@ -750,10 +823,11 @@ def tag_apply(
     backend: Backend,
     *,
     run: str,
-    calls: Sequence[Mapping[str, str]],
+    calls: Sequence[str],
     confirm_hash: str,
     operator: str,
     site: str,
+    baseline_set: set[tuple[str, str]],
 ) -> dict[str, Any]:
     require_demo_site(backend, site)
     run = validate_run(run)
@@ -761,11 +835,16 @@ def tag_apply(
         raise RoundResetRefused("operator")
     if backend.user() != PRINCIPAL:
         raise RoundResetRefused("principal")
-    plan = tag_plan(backend, run=run, calls=calls, site=site)
+    plan = tag_plan(backend, run=run, calls=calls, site=site, baseline_set=baseline_set)
+    if plan["calls_without_session"]:
+        # A requested call with no round session is a FAIL, never a PASS with zero writes.
+        raise RoundResetRefused("call_evidence_missing")
     if plan["plan_hash"] != confirm_hash:
         raise RoundResetRefused("hash_mismatch")
     if any(action["doctype"] in PROTECTED_NO_WRITE for action in plan["actions"]):
         raise RoundResetRefused("protected_no_write")  # before the first write, not per row
+    if any((action["doctype"], action["name"]) in baseline_set for action in plan["actions"]):
+        raise RoundResetRefused("baseline_row")  # never a write to a baseline row, by snapshot
     applied = 0
     errors: list[dict[str, str]] = []
     for index, action in enumerate(plan["actions"]):
@@ -852,6 +931,7 @@ def summary(plan: Mapping[str, Any]) -> dict[str, Any]:
         "actions": dict(sorted(by_op.items())),
         "skipped": dict(sorted(by_reason.items())),
         "absent": list(plan["absent"]),
+        "calls_without_session": plan["calls_without_session"],
     }
 
 
@@ -1002,68 +1082,39 @@ class FrappeBackend:  # pragma: no cover - needs a Frappe bench; exercised on th
                 out.append(str(row["name"]))
         return out
 
-    def lifecycle_call_key(self, name: str) -> str | None:
-        # The call key a call.lifecycle AI Action Log row carries in details. Read-only.
-        raw = self._f.db.get_value("AI Action Log", name, ["action", "details"], as_dict=True)
-        if not raw or raw.action != LIFECYCLE_ACTION:
-            return None
-        details = raw.details
-        if not isinstance(details, dict):
-            try:
-                details = json.loads(details or "{}")
-            except ValueError:
-                return None
-        key = details.get("call_key") if isinstance(details, dict) else None
-        return str(key) if key else None
+    def session_creation(self, session: str) -> str:
+        value = self._f.db.get_value("AI Session", session, "creation")
+        return str(value) if value else ""
 
-    def linked_sessions(self, doctype: str, name: str) -> set[str]:
-        """The AI Sessions a row names: the AI Operations that target it, the session fields the AI
-        writes on it (HD Ticket ai_session; ai_operation and ai_last_operation on HD Ticket,
-        Appointment and Contact), the handoff grants of a ticket, and the sessions that verified it
-        as a Contact. An Event is linked through its Appointment. Read-only."""
-        if doctype == "Event":
-            appointment = self._f.db.get_value("Appointment", {"calendar_event": name}, "name")
-            return self.linked_sessions("Appointment", str(appointment)) if appointment else set()
-        out: set[str] = set()
-        operations = self._f.get_all(
+    def operations_on(self, doctype: str, name: str) -> list[tuple[str, str, str, str]]:
+        # The AI Operations that targeted the row, oldest first. Read-only.
+        rows = self._f.get_all(
             "AI Operation",
             filters={"target_doctype": doctype, "target_name": name},
-            fields=["session_id"],
+            fields=["name", "session_id", "kind", "creation"],
+            order_by="creation asc, name asc",
             limit_page_length=0,
             ignore_permissions=True,
         )
-        out.update(str(r["session_id"]) for r in operations if r["session_id"])
-        if doctype in AI_LINK_FIELDS:
-            fields = list(AI_LINK_FIELDS[doctype])
-            values = self._f.db.get_value(doctype, name, fields, as_dict=True)
-            for field, value in (values or {}).items():
-                if not value:
-                    continue
-                if field == "ai_session":
-                    out.add(str(value))
-                else:
-                    session = self._f.db.get_value("AI Operation", str(value), "session_id")
-                    if session:
-                        out.add(str(session))
-        if doctype == "HD Ticket":
-            grants = self._f.get_all(
-                "AI Handoff Grant",
-                filters={"ticket": name},
-                fields=["session"],
-                limit_page_length=0,
-                ignore_permissions=True,
-            )
-            out.update(str(r["session"]) for r in grants if r["session"])
-        if doctype == "Contact":
-            sessions = self._f.get_all(
-                "AI Session",
-                filters={"verified_contact": name},
-                pluck="name",
-                limit_page_length=0,
-                ignore_permissions=True,
-            )
-            out.update(str(s) for s in sessions)
-        return out
+        return [
+            (str(r["name"]), str(r["session_id"] or ""), str(r["kind"] or ""), str(r["creation"]))
+            for r in rows
+        ]
+
+    def ticket_ai_session(self, name: str) -> str | None:
+        # The session that created an HD Ticket (written by the AI at insert). Read-only.
+        value = self._f.db.get_value("HD Ticket", name, "ai_session")
+        return str(value) if value else None
+
+    def appointments_for_event(self, event: str) -> list[str]:
+        rows = self._f.get_all(
+            "Appointment",
+            filters={"calendar_event": event},
+            pluck="name",
+            limit_page_length=0,
+            ignore_permissions=True,
+        )
+        return [str(r) for r in rows]
 
     def tickets_for_session(self, session: str) -> list[str]:
         # HD Tickets the AI created in this session (ai_session is written at insert). Read-only.
@@ -1191,7 +1242,7 @@ def _inner_call(  # pragma: no cover - needs docker and the Hub
     hard: bool = False,
     marker: Mapping[str, Any] | None = None,
     pairs: set[tuple[str, str]] | None = None,
-    calls: Sequence[Mapping[str, str]] | None = None,
+    call_keys: Sequence[str] | None = None,
     confirm: str = "",
     operator: str = "",
 ) -> dict[str, Any]:
@@ -1218,8 +1269,8 @@ def _inner_call(  # pragma: no cover - needs docker and the Hub
         run,
         "--baseline-pairs-json",
         pairs_to_json(pairs or set()),
-        "--calls-json",
-        json.dumps(list(calls or [])),
+        "--call-keys-json",
+        json.dumps(list(call_keys or [])),
     ]
     if hard:
         argv += ["--hard-delete"]
@@ -1258,12 +1309,18 @@ def _load_json_file(path: str) -> Any:
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        raise RoundResetRefused("calls_unreadable") from None
+        raise RoundResetRefused("manifest_unreadable") from None
+
+
+def load_manifest(path: str, *, run: str, site: str) -> list[str]:
+    """The call keys of a round call manifest, checked against this run and this site."""
+    return validate_manifest(_load_json_file(path), run=run, site=site)
 
 
 def cmd_plan(args: argparse.Namespace) -> int:  # pragma: no cover - host transport
     now = datetime.now(UTC)
     baseline = load_snapshot(args.baseline)
+    call_keys = load_manifest(args.calls_manifest, run=args.run, site=args.site)
     marker = _read_marker(args.backup_marker, args.site, now) if args.hard_delete else None
     res = _inner_call(
         args.site,
@@ -1272,6 +1329,7 @@ def cmd_plan(args: argparse.Namespace) -> int:  # pragma: no cover - host transp
         hard=args.hard_delete,
         marker=marker,
         pairs=baseline_pairs(baseline),
+        call_keys=call_keys,
     )
     out = _out_dir(args.out)
     _write_json(out / "pre-reset.json", res["pre"])
@@ -1283,6 +1341,7 @@ def cmd_plan(args: argparse.Namespace) -> int:  # pragma: no cover - host transp
 def cmd_apply(args: argparse.Namespace) -> int:  # pragma: no cover - host transport
     now = datetime.now(UTC)
     baseline = load_snapshot(args.baseline)
+    call_keys = load_manifest(args.calls_manifest, run=args.run, site=args.site)
     # Default and hard apply both need a fresh marker (the inner engine refuses without one).
     marker = _read_marker(args.backup_marker, args.site, now)
     res = _inner_call(
@@ -1292,6 +1351,7 @@ def cmd_apply(args: argparse.Namespace) -> int:  # pragma: no cover - host trans
         hard=args.hard_delete,
         marker=marker,
         pairs=baseline_pairs(baseline),
+        call_keys=call_keys,
         confirm=args.confirm_plan,
         operator=args.operator,
     )
@@ -1322,21 +1382,32 @@ def cmd_apply(args: argparse.Namespace) -> int:  # pragma: no cover - host trans
 
 
 def cmd_tag(args: argparse.Namespace) -> int:  # pragma: no cover - host transport
-    data = _load_json_file(args.calls)
-    if not isinstance(data, dict) or data.get("run") != args.run:
-        raise RoundResetRefused("run_mismatch")
-    calls = validate_calls(data.get("calls"))
+    baseline = load_snapshot(args.baseline)
+    call_keys = load_manifest(args.calls_manifest, run=args.run, site=args.site)
+    pairs = baseline_pairs(baseline)
     out = _out_dir(args.out)
     if not args.confirm_plan:
-        res = _inner_call(args.site, "tag-plan", run=args.run, calls=calls)
+        res = _inner_call(
+            args.site, "tag-plan", run=args.run, pairs=pairs, call_keys=call_keys
+        )
         _write_json(out / "tag-plan.json", res["plan"])
-        print(json.dumps({"status": "TAG-PLAN", "actions": len(res["plan"]["actions"])}))
+        print(
+            json.dumps(
+                {
+                    "status": "TAG-PLAN",
+                    "actions": len(res["plan"]["actions"]),
+                    "calls_without_session": res["plan"]["calls_without_session"],
+                },
+                sort_keys=True,
+            )
+        )
         return EXIT_PASS
     res = _inner_call(
         args.site,
         "tag-apply",
         run=args.run,
-        calls=calls,
+        pairs=pairs,
+        call_keys=call_keys,
         confirm=args.confirm_plan,
         operator=args.operator,
     )
@@ -1369,10 +1440,12 @@ def _parser() -> argparse.ArgumentParser:
             help="JSON {site, taken_at} from a backup, <= 6 h old; apply needs it in both modes",
         )
 
+    manifest_help = "round call manifest JSON {run, site, call_keys} written by the harness"
     plan = sub.add_parser("plan", help="dry run: snapshot and plan, writes nothing to the site")
     plan.add_argument("--run", required=True)
     plan.add_argument("--site", required=True)
     plan.add_argument("--baseline", required=True, help="baseline snapshot (P-07)")
+    plan.add_argument("--calls-manifest", required=True, help=manifest_help)
     plan.add_argument("--out", required=True)
     hard_args(plan)
     plan.set_defaults(func=cmd_plan)
@@ -1381,6 +1454,7 @@ def _parser() -> argparse.ArgumentParser:
     apply.add_argument("--run", required=True)
     apply.add_argument("--site", required=True)
     apply.add_argument("--baseline", required=True)
+    apply.add_argument("--calls-manifest", required=True, help=manifest_help)
     apply.add_argument("--confirm-plan", required=True, help="plan_hash from the dry run")
     apply.add_argument("--operator", required=True, help="role label, never a personal name")
     apply.add_argument("--out", required=True)
@@ -1390,7 +1464,8 @@ def _parser() -> argparse.ArgumentParser:
     tag = sub.add_parser("tag", help="attribute a run to the records its calls touched")
     tag.add_argument("--run", required=True)
     tag.add_argument("--site", required=True)
-    tag.add_argument("--calls", required=True, help="JSON {run, calls:[{scenario, call_key}]}")
+    tag.add_argument("--baseline", required=True, help="baseline snapshot (P-07)")
+    tag.add_argument("--calls-manifest", required=True, help=manifest_help)
     tag.add_argument("--out", required=True)
     tag.add_argument("--confirm-plan")
     tag.add_argument("--operator", default="")
@@ -1412,7 +1487,7 @@ def _inner_main(argv: Sequence[str]) -> int:  # pragma: no cover - runs inside t
     ap.add_argument("--hard-delete", action="store_true")
     ap.add_argument("--marker-json", default="")
     ap.add_argument("--baseline-pairs-json", default="[]")
-    ap.add_argument("--calls-json", default="[]")
+    ap.add_argument("--call-keys-json", default="[]")
     ap.add_argument("--confirm-plan", default="")
     ap.add_argument("--operator", default="")
     args = ap.parse_args(list(argv))
@@ -1423,6 +1498,7 @@ def _inner_main(argv: Sequence[str]) -> int:  # pragma: no cover - runs inside t
         now = datetime.now(UTC)
         marker = json.loads(args.marker_json) if args.marker_json else None
         pairs = pairs_from_json(args.baseline_pairs_json)
+        call_keys = validate_call_keys(json.loads(args.call_keys_json))
         # Opens only the site named here; the demo marker and allowlist are checked in the engine
         # (require_demo_site) before any planning or write, and the confirmation binds this site.
         backend = FrappeBackend(args.site, read_only=args.op in ("plan", "tag-plan"))
@@ -1435,6 +1511,7 @@ def _inner_main(argv: Sequence[str]) -> int:  # pragma: no cover - runs inside t
                 marker=marker,
                 site=args.site,
                 now=now,
+                call_keys=call_keys,
             )
             payload: dict[str, Any] = {"plan": plan, "pre": pre}
         elif args.op == "apply":
@@ -1448,20 +1525,23 @@ def _inner_main(argv: Sequence[str]) -> int:  # pragma: no cover - runs inside t
                 now=now,
                 confirm_hash=args.confirm_plan,
                 operator=args.operator,
+                call_keys=call_keys,
             )
         elif args.op == "tag-plan":
-            calls = validate_calls(json.loads(args.calls_json))
-            payload = {"plan": tag_plan(backend, run=args.run, calls=calls, site=args.site)}
+            plan = tag_plan(
+                backend, run=args.run, calls=call_keys, site=args.site, baseline_set=pairs
+            )
+            payload = {"plan": plan}
         else:
-            calls = validate_calls(json.loads(args.calls_json))
             payload = {
                 "result": tag_apply(
                     backend,
                     run=args.run,
-                    calls=calls,
+                    calls=call_keys,
                     confirm_hash=args.confirm_plan,
                     operator=args.operator,
                     site=args.site,
+                    baseline_set=pairs,
                 )
             }
         print(json.dumps({"ok": True, "result": payload}, sort_keys=True))
