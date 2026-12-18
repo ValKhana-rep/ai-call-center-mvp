@@ -443,8 +443,8 @@ async def test_recovery_session_after_end_closed() -> None:
     await settle()
     assert "recovery.late_session_closed" in ports.audits
     assert sup.ai_session is None  # never adopted, never spoken
-    # At 901 s the recovery retry (due at 40 s) is also due, so a second start runs and is closed
-    # with the call, and the late first start closes on arrival: both sessions are closed.
+    # At 901 s the recovery retry is due as well, so a second start runs and is closed with the
+    # call; the late first start is closed when it arrives. Every started session closes once.
     assert ports.log.count("session.close") == len(ports.starts) == 2
 
 
