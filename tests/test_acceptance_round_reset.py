@@ -801,7 +801,12 @@ def _boundary_protected() -> set[str]:
 
 
 def test_protected_mirror_covers_boundary() -> None:
-    assert _boundary_protected() <= set(rr.PROTECTED_NO_WRITE)
+    # AI Call Transcript is protected by the boundary but is the one protected doctype the reset
+    # deletes on purpose (HARD_DELETABLE, permanent delete, its own step): mirroring it into
+    # PROTECTED_NO_WRITE would make backend.delete refuse it with protected_no_write.
+    assert rr.TRANSCRIPT_DOCTYPE in rr.HARD_DELETABLE
+    assert rr.TRANSCRIPT_DOCTYPE not in rr.PROTECTED_NO_WRITE
+    assert _boundary_protected() - {rr.TRANSCRIPT_DOCTYPE} <= set(rr.PROTECTED_NO_WRITE)
     for dt in ("AI Action Log", "AI Operation Event", "AI Event Delivery", "TP Call Log"):
         assert dt in rr.PROTECTED_NO_WRITE
     assert "Contact" not in rr.PROTECTED_NO_WRITE  # a business row, not an audit row
