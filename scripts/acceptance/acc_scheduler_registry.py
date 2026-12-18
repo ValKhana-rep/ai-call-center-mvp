@@ -46,6 +46,12 @@ SCHEDULED_JOBS: Final[tuple[ScheduledJob, ...]] = (
         interval_seconds=60,
         purpose="SEC-02d: repeat a staff-session revocation that did not complete.",
     ),
+    ScheduledJob(
+        path="ai_call_center.api.calls.clear_stale_live",
+        frequency="*/5 * * * *",
+        interval_seconds=300,
+        purpose="S1-9: clear stale customer-on-the-line flags (acc_call_live).",
+    ),
 )
 
 
