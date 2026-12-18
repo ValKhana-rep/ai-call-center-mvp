@@ -113,7 +113,7 @@ async def test_control_the_sdk_alone_links_the_next_participant_when_nothing_bin
     the SDK's own post-link ``_init_task`` pin not yet run, which this harness never starts) the
     next participant is linked once the caller's link clears. It proves what the explicit bind
     guards against in the window before the SDK's own pin; it does not describe the shipped
-    worker, which binds (see the pin_caller tests)."""
+    worker, which binds (see the room-options pin tests)."""
     room = rtc.Room()
     room_io = sdk_room_io(room)
     caller, staff = remote_participant(CALLER), remote_participant(STAFF)
@@ -200,35 +200,36 @@ def test_the_escalate_tool_description_prefers_warm_transfer_and_forbids_the_sim
     # With handoff disabled the registered tool is different: see test_handoff_instructions.py.
 
 
-# --- the real worker wiring (agent.pin_caller, called by the entrypoint) ------------------------
+# --- the real worker wiring (mint-identity pinning through room options) ---------------------
 
 
-def test_the_entrypoint_binds_the_audio_input_through_pin_caller_not_a_bare_pin() -> None:
-    """Production code supplies the binding callback: the entrypoint goes through ``pin_caller``
-    and ``pin_caller`` passes ``on_pinned`` (afe93ed called ``pin_first_identity`` bare)."""
+def test_the_entrypoint_pins_the_guest_identity_through_the_room_options() -> None:
+    """Production code reads the mint-time guest identity before the session starts and passes it
+    to the room options (the SDK's own identity pin). There is no first-joiner pin and no
+    identity taken from the job metadata."""
+    from receptionist import session_policy
+
     entry = inspect.getsource(agent.receptionist_session)
-    assert "pin_caller(session, ctx.room, linked_identity)" in entry
-    assert "pin_first_identity(" not in entry
-    wiring = inspect.getsource(agent.pin_caller)
-    assert "on_pinned=" in wiring and "bind_input_to_caller(session, identity)" in wiring
+    assert "guest_identity_for_room(" in entry
+    assert "pin_first_identity(" not in entry and "pin_caller(" not in entry
+    assert "room_options(guest_identity)" in inspect.getsource(session_policy.start_session)
 
 
 async def test_the_worker_wiring_keeps_staff_out_of_the_models_input_across_a_link_clear() -> None:
-    """The SDK's real RoomIO link logic driven through the worker's own ``pin_caller``. It does
+    """The SDK's real RoomIO link logic with the guest identity pinned by room options. It does
     not start the SDK's audio streams (no network): it proves the SDK's accepted identity, which
     is what decides whose track the audio input subscribes to."""
+    from receptionist.session_policy import room_options
+
     room = rtc.Room()
-    room_io = sdk_room_io(room)
+    room_io = sdk_room_io(room, room_options(CALLER))
     linked = linked_identity_of(room_io)
-    caller_identity = agent.pin_caller(SimpleNamespace(room_io=room_io), room, linked)
     caller, staff = remote_participant(CALLER), remote_participant(STAFF)
     room.emit("participant_connected", caller)
-    assert linked() == CALLER and caller_identity() == CALLER
-    assert room_io._participant_identity == CALLER  # bound by the worker's callback
+    assert linked() == CALLER
+    assert room_io._participant_identity == CALLER  # pinned by the room options
     room.emit("participant_disconnected", caller)  # (b) the caller's link clears
     room.emit("participant_connected", staff)  # ... while a staff participant is present
     assert linked() is None  # the model's input did not move to staff
-    assert caller_identity() == CALLER
     room.emit("participant_connected", caller)  # (c) the caller reconnects, same identity
     assert linked() == CALLER
-    assert caller_identity() == CALLER

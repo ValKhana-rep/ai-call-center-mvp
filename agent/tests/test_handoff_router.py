@@ -350,7 +350,7 @@ def test_the_thread_job_executor_is_selected_only_when_the_endpoint_is_enabled(
 def test_closing_the_ai_session_never_deletes_the_room_the_caller_stays_in() -> None:
     """The AI leaves after a committed handoff by closing its session; if the SDK also deleted the
     room on close (``delete_room_on_close``), the caller and the staff member would be dropped."""
-    assert room_options().delete_room_on_close is False
+    assert room_options("guest-test").delete_room_on_close is False
     assert room_io.RoomOptions().delete_room_on_close is False
 
 

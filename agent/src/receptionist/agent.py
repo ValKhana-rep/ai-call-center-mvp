@@ -44,8 +44,6 @@ from receptionist.business_time import DEFAULT_BUSINESS_TIMEZONE, date_instructi
 from receptionist.caller_channel import (
     CallerChannel,
     Notify,
-    pin_first_identity,
-    pin_when_linked,
 )
 from receptionist.config import ConfigError, load_handoff_settings, load_settings
 from receptionist.contract import (
@@ -72,7 +70,6 @@ from receptionist.handoff_endpoint import (
 from receptionist.log_redaction import install_log_redaction
 from receptionist.session_policy import (
     CloseWatch,
-    bind_input_to_caller,
     keep_rpc_untraced,
     start_session,
 )
@@ -554,19 +551,17 @@ def external_ref(room_name: str) -> str:
     return "room-" + hashlib.sha256(room_name.encode()).hexdigest()
 
 
-def pin_caller(
-    session: Any, room: Any, linked_identity: Callable[[], str | None]
-) -> Callable[[], str | None]:
-    """Pin the first participant the SDK links as the caller and bind the session's audio input
-    to that identity at the same moment (``bind_input_to_caller``): from then on a staff member
-    or any other participant is never the model's audio source, even while the caller's link is
-    cleared; the caller who reconnects is linked again."""
-    caller_identity = pin_first_identity(
-        linked_identity, on_pinned=lambda identity: bind_input_to_caller(session, identity)
-    )
-    pin_when_linked(room, caller_identity)
-    return caller_identity
+GuestIdentitySource = Callable[[str], str | None]
 
+
+def unbound_guest_identity(room_name: str) -> str | None:
+    """The guest identity reserved at mint time for ``room_name`` (the S1-3 reservation ledger).
+    Until that ledger is wired in, no identity is known and every call is refused: the job
+    metadata is unauthenticated and is never used as the caller's identity (fail closed)."""
+    return None
+
+
+guest_identity_for_room: GuestIdentitySource = unbound_guest_identity
 
 server = AgentServer()
 
@@ -575,6 +570,12 @@ server = AgentServer()
 async def receptionist_session(ctx: JobContext) -> None:
     install_log_redaction()  # job processes start here (dev/start); idempotent
     ctx.log_context_fields = {"room": ctx.room.name}
+    # The caller's identity is the one reserved at mint time for this room, never a value from
+    # the job metadata. Without it the session is never started and the job ends (fail closed).
+    guest_identity = guest_identity_for_room(ctx.room.name)
+    if not guest_identity:
+        logger.error("no reserved guest identity for this room; the call is refused")
+        return
     settings = load_settings()
     voice = build_voice(settings)  # no network call; the provider connects at session start
     frappe = FrappeClient(
@@ -650,13 +651,9 @@ async def receptionist_session(ctx: JobContext) -> None:
         handoff_enabled=settings.handoff is not None,
     )
     # No recording, traces, logs or transcript; audio-only room input (see session_policy).
-    await start_session(session, receptionist, ctx.room)
+    await start_session(session, receptionist, ctx.room, guest_identity=guest_identity)
 
     linked_identity = linked_identity_of(session)
-    # The first participant the SDK links is the caller for the whole call; the audio input is
-    # bound to that identity at the moment it is pinned (registered after the SDK's room
-    # listeners, before the room connects).
-    caller_identity = pin_caller(session, ctx.room, linked_identity)
     await ctx.connect()
     # The code travels in room RPCs: keep the SDK's RPC tracing off before any handler exists.
     keep_rpc_untraced(ctx.room)
@@ -672,7 +669,7 @@ async def receptionist_session(ctx: JobContext) -> None:
     # No audible model turn from a caller-side event while a handoff holds the conversation.
     notify = guard_notify(hold, say_status)
 
-    channel = receptionist.caller_channel(caller_identity, notify=notify)
+    channel = receptionist.caller_channel(guest_identity, notify=notify)
     if channel is not None:
         channel.register(ctx.room.local_participant)
 
@@ -689,7 +686,7 @@ async def receptionist_session(ctx: JobContext) -> None:
         def caller_present() -> bool:
             try:  # the pinned caller is still the linked one; false once the caller left
                 live = linked_identity()
-                return live is not None and live == caller_identity()
+                return live is not None and live == guest_identity
             except RuntimeError:  # the AI session closed
                 return False
 

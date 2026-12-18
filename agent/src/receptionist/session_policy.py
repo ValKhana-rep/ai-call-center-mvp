@@ -33,9 +33,18 @@ RECORD_POLICY: Final[RecordingOptions] = {
 }
 
 
-def room_options() -> room_io.RoomOptions:
-    """Audio only: the default ``lk.chat`` text input is off."""
-    return room_io.RoomOptions(text_input=False)
+def room_options(participant_identity: str) -> room_io.RoomOptions:
+    """Audio only, for the guest identity given by the mint-identity ledger (never the first
+    participant the SDK links). The default ``lk.chat`` text input and the text output
+    (transcription) are off (B-20, A-3). ``close_on_disconnect=False``: the supervisor owns the
+    guest's grace period, so a disconnect never closes the session by itself. The same identity
+    rejoining is linked again automatically."""
+    return room_io.RoomOptions(
+        text_input=False,
+        text_output=False,
+        participant_identity=participant_identity,
+        close_on_disconnect=False,
+    )
 
 
 def disable_sdk_rpc_tracing() -> None:
@@ -76,16 +85,19 @@ def keep_rpc_untraced(room: rtc.Room) -> None:
     room.on("connection_state_changed", remove_now_and_later)
 
 
-async def start_session(session: AgentSession[None], agent: Agent, room: rtc.Room) -> None:
-    """Start ``session`` with the recording policy, the audio-only room options, no SDK RPC
-    tracing and no remote session host (``session_host=False``: a room participant could
-    otherwise drive and observe the session over the ``lk.agent.session`` byte stream)."""
+async def start_session(
+    session: AgentSession[None], agent: Agent, room: rtc.Room, *, guest_identity: str
+) -> None:
+    """Start ``session`` with the recording policy, the audio-only room options pinned to
+    ``guest_identity``, no SDK RPC tracing and no remote session host (``session_host=False``: a
+    room participant could otherwise drive and observe the session over the
+    ``lk.agent.session`` byte stream)."""
     disable_sdk_rpc_tracing()
     await session.start(
         agent=agent,
         room=room,
         record=RECORD_POLICY,
-        room_options=room_options(),
+        room_options=room_options(guest_identity),
         session_host=False,
     )
 

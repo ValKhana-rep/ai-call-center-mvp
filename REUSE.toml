@@ -145,6 +145,13 @@ SPDX-License-Identifier = "MIT AND PolyForm-Noncommercial-1.0.0"
 [[annotations]]
 path = [
   "agent/tests/fake_llm.py",
+  "agent/tests/fake_io.py",
+  "agent/tests/fake_realtime.py",
+  "agent/tests/fake_session.py",
+  "agent/tests/fake_stt.py",
+  "agent/tests/fake_tts.py",
+  "agent/tests/fake_vad.py",
+  "agent/tests/virtual_time.py",
   "agent/tests/LICENSE-livekit-agents-tests",
 ]
 precedence = "closest"

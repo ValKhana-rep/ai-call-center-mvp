@@ -165,6 +165,20 @@ def audio_is_live(participant: ParticipantView, staff_user: str) -> bool:
     )
 
 
+def is_silent(participant: ParticipantView) -> bool:
+    """The inverse of the live-audio test for a floor handover: no microphone track of the
+    participant is subscribed, unmuted and available. Used to verify that a holder who lost the
+    floor can no longer be heard before the floor is granted to someone else."""
+    return not any(
+        pub.kind == rtc.TrackKind.KIND_AUDIO
+        and pub.source == rtc.TrackSource.SOURCE_MICROPHONE
+        and pub.subscribed
+        and pub.track is not None
+        and not pub.muted
+        for pub in participant.track_publications.values()
+    )
+
+
 @dataclass(frozen=True)
 class Admission:
     """A validated grant: who may be admitted and the secret needed to complete it. The token
@@ -318,6 +332,7 @@ class HandoffRuntime:
         on_hold: HoldChanged | None = None,
         caller_present: Callable[[], bool] = lambda: True,
         warm_transfer_tickets: Callable[[], Collection[str]] = lambda: (),
+        admitting: Callable[[], bool] = lambda: True,
         expiry_poll_seconds: float = EXPIRY_POLL_SECONDS,
         hold_seconds: float = HOLD_SECONDS,
         retry_seconds: float = COMPLETE_RETRY_SECONDS,
@@ -326,6 +341,7 @@ class HandoffRuntime:
     ) -> None:
         self._trusted = trusted
         self._runtime = runtime
+        self._admitting = admitting
         self._room_name = room_name
         self._minter = minter
         self._on_transferred = on_transferred
@@ -387,6 +403,7 @@ class HandoffRuntime:
             not self._closed
             and not self.transferred
             and not self._completing
+            and self._admitting()
             and self._runtime.state == "active"
             and self._presentations < self._max
             and bool(tickets)
@@ -965,6 +982,27 @@ def guard_notify(hold: ConversationHold, notify: Notify) -> Notify:
     return guarded
 
 
+async def step_away(session: SessionView, *, fixed_line: bool = True) -> None:
+    """The silence-and-close half of a handover: the AI stops listening, says the fixed line
+    when the voice model can speak one, and its session is closed. It neither closes the call's
+    runtime nor leaves the room, because the call is still running and the supervisor owns the
+    room. Each step is best effort."""
+    try:
+        session.input.set_audio_enabled(False)
+        await asyncio.wait_for(session.interrupt(force=True), FINISH_SAY_TIMEOUT)
+        if fixed_line:
+            speech = session.say(HANDOVER_LINE, allow_interruptions=False, add_to_chat_ctx=False)
+            await asyncio.wait_for(speech.wait_for_playout(), FINISH_SAY_TIMEOUT)
+        else:
+            logger.info("handover line omitted: the voice model cannot speak fixed text")
+    except Exception as exc:
+        logger.warning("handover line not delivered (%s)", type(exc).__name__)
+    try:
+        await session.aclose()
+    except Exception as exc:
+        logger.warning("ai session close failed (%s)", type(exc).__name__)
+
+
 async def finish_handover(
     session: SessionView,
     runtime: SessionRuntime,
@@ -984,20 +1022,7 @@ async def finish_handover(
     a TTS and the Google plugin cannot speak scripted text, and a model-spoken line would be the
     model's own words, which this handover must never rely on. The line is then **omitted**: the
     AI goes silent and the human's live audio is what tells the caller."""
-    try:
-        session.input.set_audio_enabled(False)
-        await asyncio.wait_for(session.interrupt(force=True), FINISH_SAY_TIMEOUT)
-        if fixed_line:
-            speech = session.say(HANDOVER_LINE, allow_interruptions=False, add_to_chat_ctx=False)
-            await asyncio.wait_for(speech.wait_for_playout(), FINISH_SAY_TIMEOUT)
-        else:
-            logger.info("handover line omitted: the voice model cannot speak fixed text")
-    except Exception as exc:
-        logger.warning("handover line not delivered (%s)", type(exc).__name__)
-    try:
-        await session.aclose()
-    except Exception as exc:
-        logger.warning("ai session close failed (%s)", type(exc).__name__)
+    await step_away(session, fixed_line=fixed_line)
     try:
         await runtime.close()
     finally:
