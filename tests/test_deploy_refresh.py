@@ -1653,4 +1653,6 @@ def test_a_failure_after_the_change_prints_the_flow_rollback_first(
     overlay_at = out.index("OVERLAY steps (after the Flow steps):")
     repoint_at = out.index("1. Repoint the overlay")
     assert flow_at < overlay_at < repoint_at
-    assert out.index("rm -s -f flow-server") < out.index("compose.acc-demo.yaml.before")
+    # The backup step names the .before file earlier; compare inside the printed rollback only.
+    assert flow_at < out.index("rm -s -f flow-server", flow_at) < overlay_at
+    assert out.index("compose.acc-demo.yaml.before", overlay_at) > overlay_at
