@@ -224,6 +224,7 @@ class MISTestCase(FrappeTestCase):
 					"principal_id": "ai-trusted-runtime@example.test",
 					"session_id": _unique("sess"),
 					"kind": mis.BOOK_KIND,
+					"request_type": "callback",
 					"idempotency_key": _unique("idem"),
 					"identity_key": _unique("ident"),
 					"request_fingerprint": _unique("hash"),
