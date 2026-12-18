@@ -24,9 +24,11 @@ from receptionist.hold_capability import (
     KID,
     TYP,
     CapabilityRefused as Refused,
+    Claims,
     JtiStore,
     LiveBinding,
     MemoryJtiStore,
+    consume,
     is_room_name,
     key_from_bytes,
     normalise_key,
@@ -85,6 +87,49 @@ def mint(claims: dict[str, Any], key: str = KEY_TEXT) -> str:
     return jwt.encode(claims, key, algorithm="HS256", headers={"typ": TYP, "kid": KID})
 
 
+def arrive(
+    token: str,
+    *,
+    now: float = NOW,
+    live: LiveBinding = LIVE,
+    revoked: frozenset[str] = frozenset(),
+    revocation: float | None = None,
+    call_ended: bool = False,
+    key: Secret = KEY,
+) -> Claims:
+    """The arrival check only: the claims the supervisor would queue. The jti is not consumed."""
+    return verify(
+        token,
+        key=key,
+        now=now,
+        live=live,
+        revoked_generations=revoked,
+        revocation_instant=revocation,
+        call_ended=call_ended,
+    )
+
+
+def consume_at(
+    claims: Claims,
+    *,
+    now: float = NOW,
+    live: LiveBinding = LIVE,
+    store: MemoryJtiStore | None = None,
+    revoked: frozenset[str] = frozenset(),
+    revocation: float | None = None,
+    call_ended: bool = False,
+) -> Claims:
+    return consume(
+        claims,
+        now=now,
+        live=live,
+        revoked_generations=revoked,
+        revocation_instant=revocation,
+        call_ended=call_ended,
+        jti_store=store if store is not None else MemoryJtiStore(clock=lambda: now),
+    )
+
+
 def check(
     token: str,
     *,
@@ -95,20 +140,22 @@ def check(
     revocation: float | None = None,
     key: Secret = KEY,
 ) -> Any:
-    return verify(
-        token,
-        key=key,
-        now=now,
-        live=live,
-        jti_store=store if store is not None else MemoryJtiStore(clock=lambda: now),
-        revoked_generations=revoked,
-        revocation_instant=revocation,
+    """Arrival check, then the consume-time recheck and jti consumption, at the same clock."""
+    claims = arrive(token, now=now, live=live, revoked=revoked, revocation=revocation, key=key)
+    return consume_at(
+        claims, now=now, live=live, store=store, revoked=revoked, revocation=revocation
     )
 
 
 def refused_reason(token: str, **kwargs: Any) -> str:
     with pytest.raises(Refused) as info:
         check(token, **kwargs)
+    return info.value.reason
+
+
+def consume_refused_reason(claims: Claims, **kwargs: Any) -> str:
+    with pytest.raises(Refused) as info:
+        consume_at(claims, **kwargs)
     return info.value.reason
 
 
@@ -382,3 +429,107 @@ def test_key_loader_refuses_short_key_and_keeps_the_bytes() -> None:
     # A non-ASCII byte is kept as is (only ASCII whitespace is stripped): the key does not verify.
     odd = key_from_bytes(b"\xa0" + KEY_TEXT.encode("ascii") + b"\n")
     assert refused_reason(mint(payload()), key=odd) == "bad_signature"
+
+
+def live_with(**changes: Any) -> LiveBinding:
+    """The live binding as it stands after a change while the capability was queued."""
+    fields: dict[str, Any] = {
+        "session_id": LIVE.session_id,
+        "room": LIVE.room,
+        "ticket": LIVE.ticket,
+        "staff_user": LIVE.staff_user,
+        "staff_identity": LIVE.staff_identity,
+        "generation": LIVE.generation,
+        "epoch": LIVE.epoch,
+        "allowed_actions": LIVE.allowed_actions,
+    }
+    fields.update(changes)
+    return LiveBinding(**fields)
+
+
+def test_arrival_does_not_consume_the_jti() -> None:
+    """The arrival check only verifies and returns the claims to queue; the jti is consumed at
+    consume time, so a second arrival of the same token is still queued and only its consume is
+    refused as replayed (S1-6 row: mark the jti consumed at consume time)."""
+    store = MemoryJtiStore(clock=lambda: NOW)
+    token = mint(payload())
+    first = arrive(token)
+    again = arrive(token)
+    assert (first.jti, again.action) == (TOKEN_JTI, "hold")
+    assert len(store) == 0
+    consume_at(first, store=store)
+    assert len(store) == 1
+    assert consume_refused_reason(again, store=store) == "replayed"
+
+
+def test_queued_claims_carry_exp() -> None:
+    """The queued claims include exp, which the consume-time expiry check reads."""
+    assert arrive(mint(payload())).expires_at == int(NOW) + 60
+
+
+def test_capability_expired_while_queued_is_refused_at_consume_time() -> None:
+    """H18 (V26): a capability whose exp + 5 s has passed before the supervisor consumes it is
+    refused as expired (G12). Exactly exp + 5 s still passes."""
+    exp = int(NOW) + 60
+    assert consume_at(arrive(mint(payload())), now=exp + 5).action == "hold"
+    late = arrive(mint(payload(jti="m" * 22)))
+    assert consume_refused_reason(late, now=exp + 6) == "expired"
+
+
+def test_consume_refuses_expired_before_admission_or_epoch() -> None:
+    """Consume-time order: expiry is checked first, so a capability that is both expired and no
+    longer admitted, at a stale epoch, is answered as expired (G12)."""
+    queued = arrive(mint(payload()))
+    gone = live_with(staff_identity=None, epoch=4)
+    assert consume_refused_reason(queued, now=NOW + 66, live=gone) == "expired"
+
+
+def test_revoke_while_queued_staff_left_is_refused_at_consume_time() -> None:
+    """H16 (V23): the staff connection drops after the arrival check. The queued capability is
+    refused as binding_mismatch (G09), before the epoch check, though its epoch is also stale."""
+    queued = arrive(mint(payload()))
+    gone = live_with(staff_identity=None, epoch=4)
+    assert consume_refused_reason(queued, live=gone) == "binding_mismatch"
+
+
+def test_revoke_while_queued_admission_changed_is_refused() -> None:
+    """H15 (V23): a new admission while queued, or the queued grant revoked, is refused at consume
+    time (G09)."""
+    queued = arrive(mint(payload()))
+    gen2 = live_with(generation="GRANT-2")
+    assert consume_refused_reason(queued, live=gen2) == "binding_mismatch"
+    assert consume_refused_reason(queued, revoked=frozenset({"GRANT-1"})) == "revoked"
+
+
+def test_epoch_moved_while_queued_is_stale_at_consume_time() -> None:
+    """G01: the metadata epoch changed while the capability was queued (for example the hold limit
+    fired): stale_epoch at consume time, after the admission and revocation checks."""
+    queued = arrive(mint(payload()))
+    assert consume_refused_reason(queued, live=live_with(epoch=4)) == "epoch_stale"
+
+
+def test_iat_equal_to_revocation_instant_is_refused_at_both_checks() -> None:
+    """H19: iat equal to the revocation instant (same second) is refused at check 4 on arrival and
+    again at consume time; iat strictly later than the instant passes."""
+    token = mint(payload())  # iat == NOW
+    with pytest.raises(Refused) as info:
+        arrive(token, revocation=NOW)
+    assert info.value.reason == "revoked"
+    queued = arrive(token)
+    assert consume_refused_reason(queued, revocation=NOW) == "revoked"
+    assert consume_at(queued, revocation=NOW - 1.0).action == "hold"
+
+
+def test_call_ended_is_answered_before_expiry_claims_and_epoch() -> None:
+    """ROUND 4: once the call has ended, call_ended (E02) answers before any expiry, claim or epoch
+    check, at arrival and at consume time."""
+    expired_and_stale = mint(payload(epoch=2, sub="someone-else"))
+    with pytest.raises(Refused) as info:
+        arrive(expired_and_stale, now=NOW + 100, call_ended=True)
+    assert info.value.reason == "call_ended"
+    queued = arrive(mint(payload()))
+    gone = live_with(staff_identity=None, epoch=4)
+    assert (
+        consume_refused_reason(queued, now=NOW + 100, live=gone, revocation=NOW, call_ended=True)
+        == "call_ended"
+    )

@@ -21,9 +21,16 @@ Contract facts this module enforces (``docs/receptionist/contracts/hold-capabili
   shorter than 32 bytes after normalising is refused.
 * A token whose ``iat`` is at or before the call's revocation instant is refused as ``revoked``
   (hold-capability.md section 5, check 4).
-* The ``jti`` store is part of the call's state. Every verification of one call must use the same
-  store, or a store pinned to that call; otherwise a capability could be replayed through a second
-  store. The worker side (S1-4) owns that wiring and backs :class:`JtiStore` with the S1-3 SQLite
+* Two steps, as the supervisor's queue needs them. :func:`verify` checks the token on arrival and
+  returns its :class:`Claims` without consuming the ``jti``. The supervisor queues those claims
+  (``exp`` included) and calls :func:`consume` in its serial step, which rechecks the call's state
+  in the contract order (expiry, admission, connection, revocation, epoch, replay) and marks the
+  ``jti`` consumed only then.
+* A call that has already ended is answered ``call_ended`` (E02) before any expiry, claim or epoch
+  check, at arrival and at consume time.
+* The ``jti`` store is part of the call's state. Every consume of one call must use the same store,
+  or a store pinned to that call; otherwise a capability could be replayed through a second store.
+  The worker side (S1-4) owns that wiring and backs :class:`JtiStore` with the S1-3 SQLite
   ledger. :class:`MemoryJtiStore` is for tests and single-process use.
 
 Refusals raise :class:`CapabilityRefused` with a fixed reason code. The token, the key and the claim
@@ -98,6 +105,7 @@ REASONS: Final = (
     "revoked",
     "epoch_stale",
     "replayed",
+    "call_ended",
 )
 
 _STRING_CLAIMS: Final = (
@@ -201,14 +209,14 @@ class JtiStore(Protocol):
 
     ``consume`` must be atomic and must return ``False`` for a ``jti`` already recorded.
 
-    Sharing rule: every verification of one call records into the same store (or a store pinned to
-    that call and used by no other call), so a capability cannot be replayed through a second
-    instance. Entries are kept until ``exp`` plus :data:`JTI_RETENTION_S` and may be dropped after
-    that; :func:`verify` refuses a token past ``exp`` plus the leeway as expired before it reaches
-    the store, so no replay window opens.
+    Sharing rule: every consume of one call records into the same store (or a store pinned to that
+    call and used by no other call), so a capability cannot be replayed through a second instance.
+    Entries are kept until ``exp`` plus :data:`JTI_RETENTION_S` and may be dropped after that;
+    :func:`consume` refuses a token past ``exp`` plus the leeway as expired before it reaches the
+    store, so no replay window opens.
 
     The worker backs this with the S1-3 SQLite ledger (S1-4 wires it). A store that is not shared
-    between the verifications of a call lets :func:`verify` accept a replay."""
+    between the consumes of a call lets :func:`consume` accept a replay."""
 
     def consume(self, jti: str, exp: float) -> bool:
         """Atomically mark ``jti`` as used. ``False`` if it was seen before."""
@@ -314,18 +322,21 @@ def verify(
     key: Secret,
     now: float,
     live: LiveBinding,
-    jti_store: JtiStore,
     revoked_generations: frozenset[str],
     revocation_instant: float | None,
+    call_ended: bool,
 ) -> Claims:
-    """Verify one capability and consume its ``jti``. Raises :class:`CapabilityRefused` on failure.
+    """Arrival check of one capability. Raises :class:`CapabilityRefused` on failure.
+
+    Does not consume the ``jti``: the supervisor queues the returned claims and calls
+    :func:`consume` in its serial step (hold-capability.md section 4). Checks in order, first
+    failure wins: the call has ended (``call_ended``, E02) before any time, claim or epoch check.
 
     ``revocation_instant`` is the call's current revocation instant (hold-capability.md section 5),
-    or ``None`` when the call has never been revoked. A token with ``iat`` at or before it is refused
-    as ``revoked``. The worker supplies it from its call state; S1-4 wires it.
+    or ``None`` when the call has never been revoked. A token with ``iat`` at or before it is
+    refused as ``revoked``. The worker supplies it from its call state; S1-4 wires it.
 
-    Call inside the same per-call lock that applies the transition and writes the metadata epoch.
-    ``jti_store`` must be the call's shared (or call-pinned) store; see :class:`JtiStore`."""
+    Call inside the same per-call lock that applies the transition and writes the metadata epoch."""
     if not isinstance(token, str) or not token:
         raise _refuse("malformed")
     payload = _decode(token, _key_bytes(key))
@@ -333,6 +344,8 @@ def verify(
 
     if payload["kid"] != KID:
         raise _refuse("malformed")
+    if call_ended:
+        raise _refuse("call_ended")
     iat = int(payload["iat"])
     nbf = int(payload["nbf"])
     exp = int(payload["exp"])
@@ -372,12 +385,8 @@ def verify(
     if epoch != live.epoch:
         raise _refuse("epoch_stale")
 
-    jti = str(payload["jti"])
-    if not jti_store.consume(jti, float(exp)):
-        raise _refuse("replayed")
-
     return Claims(
-        jti=jti,
+        jti=str(payload["jti"]),
         action=action,
         session_id=live.session_id,
         room=live.room,
@@ -389,3 +398,53 @@ def verify(
         issued_at=iat,
         expires_at=exp,
     )
+
+
+def consume(
+    claims: Claims,
+    *,
+    now: float,
+    live: LiveBinding,
+    revoked_generations: frozenset[str],
+    revocation_instant: float | None,
+    call_ended: bool,
+    jti_store: JtiStore,
+) -> Claims:
+    """Consume-time recheck of a queued capability, then mark its ``jti`` consumed.
+
+    Runs in the supervisor's serial step, against the call's current state, in this order (the
+    first failure wins; hold-capability.md section 4, consume-time recheck):
+
+    - the call has ended: ``call_ended`` (E02), before everything else;
+    - expiry: ``now`` is past ``exp`` plus the leeway: ``expired`` (G12);
+    - admission and connection: the queued generation and identity are the current admission and
+      the admitted staff participant is connected (``binding_mismatch``, G09);
+    - revocation: the generation was revoked, or ``iat`` is at or before the call's revocation
+      instant (``revoked``, G09);
+    - epoch: the queued epoch is the live epoch (``epoch_stale``, G01);
+    - replay: the ``jti`` is consumed here, in the same step (``replayed``).
+
+    The action table (``action_not_allowed``, ``hold_window_exhausted``) is decided by the
+    supervisor after this returns."""
+    if call_ended:
+        raise _refuse("call_ended")
+    if now > claims.expires_at + LEEWAY_S:
+        raise _refuse("expired")
+    if not (
+        _same(claims.session_id, live.session_id)
+        and _same(claims.room, live.room)
+        and _same(claims.ticket, live.ticket)
+        and _same(claims.staff_user, live.staff_user)
+        and _same(claims.generation, live.generation)
+        and _same(claims.identity, live.staff_identity)
+    ):
+        raise _refuse("binding_mismatch")
+    if claims.generation in revoked_generations:
+        raise _refuse("revoked")
+    if revocation_instant is not None and claims.issued_at <= revocation_instant:
+        raise _refuse("revoked")
+    if claims.epoch != live.epoch:
+        raise _refuse("epoch_stale")
+    if not jti_store.consume(claims.jti, float(claims.expires_at)):
+        raise _refuse("replayed")
+    return claims

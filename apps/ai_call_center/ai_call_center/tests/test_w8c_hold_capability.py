@@ -365,6 +365,11 @@ class TestHoldCapability(HandoffTestCase):
 	def test_settings_bounds_and_cross_field(self) -> None:
 		"""Bounds per field, then the three cross-field rules (initial > invite, soft < hard, hard < max call)."""
 		with self.assertRaises(frappe.ValidationError):
+			self.save_settings(session_idle_minutes=14)  # below the 15-minute idle floor
+		with self.assertRaises(frappe.ValidationError):
+			self.save_settings(session_absolute_minutes=32)  # below the 33-minute absolute floor
+		self.save_settings(session_idle_minutes=15, session_absolute_minutes=33)  # the floors save
+		with self.assertRaises(frappe.ValidationError):
 			self.save_settings(call_invite_timeout_seconds=5)  # below 10
 		with self.assertRaises(frappe.ValidationError):
 			self.save_settings(call_max_escalations=4)  # above 3

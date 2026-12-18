@@ -9,6 +9,9 @@ PEPPER_FIELD = "pepper_secret"
 # Configured values: empty in the installer's defaults-only row (Int fields are checked against
 # their schema defaults separately).
 CONFIG_FIELDS = ("business", "policy_version", PEPPER_FIELD)
+# Session limit floors (minutes): the receptionist's session may not idle out sooner than 15 minutes
+# or expire sooner than 33 minutes. A stored 0 means unset and resolves to the schema default.
+SESSION_FLOORS = (("session_idle_minutes", 15), ("session_absolute_minutes", 33))
 
 
 class AISettings(ProtectedDocument):
@@ -52,6 +55,13 @@ class AISettings(ProtectedDocument):
 		"""D-04 call hold and recovery bounds (W8c). Runs after ``before_validate``, so the write guard
 		has already refused any unauthorised write. A stored 0 means unset: that field is not range-checked
 		and resolves to its default for the cross-field rules."""
+		for fieldname, floor in SESSION_FLOORS:
+			stored = cint(self.get(fieldname))
+			if stored and stored < floor:
+				frappe.throw(
+					_("{0} must be at least {1}.").format(_(fieldname), floor),
+					frappe.ValidationError,
+				)
 		values: dict[str, int] = {}
 		for fieldname, default, low, high in D04_FIELDS:
 			stored = cint(self.get(fieldname))
