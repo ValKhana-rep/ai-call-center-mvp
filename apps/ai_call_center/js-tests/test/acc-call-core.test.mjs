@@ -468,6 +468,63 @@ test("a failed connect tears the room down and rethrows", async () => {
   }
 });
 
+test("a connect the SDK reports as Disconnected before rejecting still rejects join", async () => {
+  const ctx = setup();
+  const LKRoomConnect = FakeRoom.prototype.connect;
+  let failNext = true;
+  // Mirrors the vendored SDK: it emits Disconnected first, then rejects connect().
+  FakeRoom.prototype.connect = async function sdkOrderConnect(url, token) {
+    this.calls.push(["connect", url, token]);
+    if (!failNext) return this.emit(EVENTS.ConnectionStateChanged, "connected");
+    this.emit(EVENTS.Disconnected, "transport");
+    throw new Error("signal refused");
+  };
+  try {
+    await assert.rejects(() => ctx.call.join(async () => ({ url: "x", token: "y" })), /signal refused/);
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.call.room, null);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, false);
+    assert.deepEqual(ctx.seen.ended, [{ reason: "transport" }]);
+    // The failure did not leave 'joining' stuck: a retry can join.
+    failNext = false;
+    await ctx.call.join(async () => ({ url: "x", token: "y" }));
+    assert.equal(ctx.call.state, STATES.CONNECTED);
+  } finally {
+    FakeRoom.prototype.connect = LKRoomConnect;
+  }
+});
+
+test("a hold listener that hangs up during join keeps the mic off", async () => {
+  const ctx = setup();
+  const LKRoomConnect = FakeRoom.prototype.connect;
+  const LKSetMic = FakeLocal.prototype.setMicrophoneEnabled;
+  const micCalls = [];
+  FakeRoom.prototype.connect = async function connectWithHold(url, token) {
+    this.calls.push(["connect", url, token]);
+    this.metadata = '{"epoch":4,"hold":true}';
+    this.emit(EVENTS.ConnectionStateChanged, "connected");
+  };
+  FakeLocal.prototype.setMicrophoneEnabled = async function spyMic(on) {
+    micCalls.push(on);
+    return LKSetMic.call(this, on);
+  };
+  try {
+    ctx.call.on("hold", () => {
+      void ctx.call.hangUp();
+    });
+    const snap = await ctx.call.join(async () => ({ url: "wss://lk.example.invalid", token: "t-hold" }));
+    assert.deepEqual(micCalls, []);
+    assert.equal(ctx.room().localParticipant.isMicrophoneEnabled, false);
+    assert.equal(snap.state, STATES.ENDED);
+    assert.equal(ctx.call.state, STATES.ENDED);
+    assert.equal(ctx.call.room, null);
+    assert.equal(ctx.seen.ended.length, 1);
+  } finally {
+    FakeRoom.prototype.connect = LKRoomConnect;
+    FakeLocal.prototype.setMicrophoneEnabled = LKSetMic;
+  }
+});
+
 // ---- hold from room metadata ------------------------------------------------------------------
 
 test("hold comes from room metadata and drives on-hold", async () => {

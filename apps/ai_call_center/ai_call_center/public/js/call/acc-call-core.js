@@ -199,6 +199,8 @@
     // Bumped by every join attempt and by every teardown (hang up, finish, page hide, destroy). An attempt
     // that finds the value changed is stale: it frees its own room and leaves all shared state alone.
     let attemptSeq = 0;
+    // The attempt an explicit cancel (hangUp, destroy, page hide) would stop. Set only by join().
+    let currentAttempt = null;
     let remoteMeterSid = null; // the agent audio track SID the remote meter is bound to
     let ended = false;
     let connection = "disconnected";
@@ -217,7 +219,7 @@
     const elements = new Map(); // remote track sid -> audio elements
     const pageHideHandler = () => {
       // The page is going away: free the room (disconnectOnPageLeave does the same) and the caller's grant.
-      attemptSeq += 1;
+      cancelAttempt();
       if (room) Promise.resolve(room.disconnect()).catch(() => {});
       if (connectedOnce || joining) notifyLeave();
     };
@@ -442,6 +444,13 @@
       });
     }
 
+    // Only explicit cancels (hangUp, destroy, page hide) mark an attempt cancelled. SDK teardown
+    // (Disconnected) bumps attemptSeq but does not cancel, so a failed connect still rejects join().
+    function cancelAttempt() {
+      if (currentAttempt) currentAttempt.cancelled = true;
+      attemptSeq += 1;
+    }
+
     // Disconnected (remote drop, hang up, or failed join): one place that frees everything.
     function finish(r, reason) {
       if (room !== r) return;
@@ -504,6 +513,8 @@
       // Each await below re-checks this attempt. Teardown bumps attemptSeq before it runs, so a stale
       // attempt can never enable the mic or change the state of a newer call.
       const attempt = (attemptSeq += 1);
+      const mine = { cancelled: false };
+      currentAttempt = mine;
       const isCurrent = () => attempt === attemptSeq && !destroyed;
       recompute();
       const r = ensureRoom();
@@ -533,15 +544,20 @@
         if (!isCurrent()) return discardStale();
         // RoomMetadataChanged does not fire for metadata already set at connect time, so apply it now.
         applyMetadata(r.metadata);
+        // applyMetadata emits 'hold' synchronously; a listener may hang up in that event.
+        if (!isCurrent()) return discardStale();
         await r.localParticipant.setMicrophoneEnabled(true);
         if (!isCurrent()) return discardStale();
         joining = false;
-        refreshAgent();
+        refreshAgent(); // emits 'participants' and 'state'; a listener may hang up in either
+        if (!isCurrent()) return discardStale();
         emitter.emit("audio", { canPlayback: r.canPlaybackAudio === true });
         recompute();
         return snapshot();
       } catch (err) {
-        if (!isCurrent()) return discardStale();
+        // Only an explicit cancel makes a failure a cancellation. A connect the SDK rejected after
+        // emitting Disconnected is a genuine failure: it tears down and rethrows below.
+        if (mine.cancelled || destroyed) return discardStale();
         if (room === r) {
           try {
             await r.disconnect();
@@ -551,7 +567,7 @@
             if (room === r) finish(r, "failed");
           }
         }
-        joining = false;
+        if (isCurrent()) joining = false; // a newer attempt may own 'joining' by now
         throw err;
       }
     }
@@ -575,7 +591,7 @@
     }
 
     async function hangUp() {
-      attemptSeq += 1;
+      cancelAttempt();
       const r = room;
       try {
         if (r) await r.disconnect();
@@ -607,7 +623,7 @@
     function destroy() {
       if (destroyed) return;
       destroyed = true;
-      attemptSeq += 1;
+      cancelAttempt();
       if (target && typeof target.removeEventListener === "function") target.removeEventListener("pagehide", pageHideHandler);
       stopTimer();
       stopAllLevels();
