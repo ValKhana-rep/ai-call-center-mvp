@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+
 import pytest
 
 from receptionist.config import ConfigError, GuestTokenSettings, load_guest_token_settings
+from tests.guest_support import ADMISSION_KEY_TEXT
 
 ORIGIN = "https://site.example.test"
 SECRET_VALUE = "MARKER-livekit-secret-synthetic-0123456789"
@@ -18,6 +21,7 @@ def base_env(tmp_path: object, **extra: str) -> dict[str, str]:
         "GUEST_LEDGER_PATH": str(tmp_path / "ledger" / "guest.sqlite3"),  # type: ignore[operator]
         "LIVEKIT_URL": "wss://livekit.example.test",
         "LIVEKIT_API_SECRET": SECRET_VALUE,
+        "ACC_CALL_ADMISSION_KEY": ADMISSION_KEY_TEXT,
     }
     env.update(extra)
     return env
@@ -76,7 +80,7 @@ def test_a_valid_configuration_loads_with_safe_defaults(tmp_path: object) -> Non
     assert settings.trusted_proxies == ("127.0.0.1/32", "::1/128")
     assert settings.real_ip_header is None and settings.max_concurrent == 1
     assert settings.campaign == "acc-ah-protocol"
-    assert SECRET_VALUE not in repr(settings)
+    assert SECRET_VALUE not in repr(settings) and ADMISSION_KEY_TEXT not in repr(settings)
 
 
 def test_trusted_proxies_are_cidrs_and_never_everyone(tmp_path: object) -> None:
@@ -114,3 +118,33 @@ def test_the_ledger_path_must_be_absolute_and_present(tmp_path: object) -> None:
 def test_an_invalid_flag_is_refused(tmp_path: object) -> None:
     with pytest.raises(ConfigError, match="GUEST_TOKEN_ENABLED"):
         load_guest_token_settings(base_env(tmp_path, GUEST_TOKEN_ENABLED="maybe"))
+
+
+def test_the_admission_key_is_required_and_validated(tmp_path: object) -> None:
+    env = base_env(tmp_path)
+    env.pop("ACC_CALL_ADMISSION_KEY")
+    with pytest.raises(ConfigError, match="ACC_CALL_ADMISSION_KEY"):
+        load_guest_token_settings(env)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(base64.urlsafe_b64encode(b"x" * 31).rstrip(b"=").decode(), id="31-bytes"),
+        pytest.param(ADMISSION_KEY_TEXT + "=", id="padded"),
+        pytest.param("MARKER-not+base64url", id="not-base64url"),
+    ],
+)
+def test_a_bad_admission_key_names_the_variable_not_the_value(tmp_path: object, value: str) -> None:
+    with pytest.raises(ConfigError) as info:
+        load_guest_token_settings(base_env(tmp_path, ACC_CALL_ADMISSION_KEY=value))
+    assert "ACC_CALL_ADMISSION_KEY" in str(info.value)
+    assert value not in str(info.value)
+
+
+def test_the_admission_key_must_differ_from_the_livekit_secret(tmp_path: object) -> None:
+    with pytest.raises(ConfigError, match="must be its own key") as info:
+        load_guest_token_settings(
+            base_env(tmp_path, LIVEKIT_API_SECRET=ADMISSION_KEY_TEXT)
+        )
+    assert ADMISSION_KEY_TEXT not in str(info.value)

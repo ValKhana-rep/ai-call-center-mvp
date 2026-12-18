@@ -12,7 +12,7 @@ the claim is committed before ``accept()``.
 
 Every refusal is ``{"error": "<code>"}`` with ``Cache-Control: no-store``, and the code is one of
 the contract's fixed codes (call-token.error.schema.json). Nothing here logs a path, a query, a
-header value, a token, an admission secret, chat text or environment values.
+header value, a token, an admission JWT, chat text or environment values.
 """
 
 from __future__ import annotations
@@ -35,9 +35,15 @@ from aiohttp import web
 
 from receptionist.config import GuestTokenSettings, HandoffSettings
 from receptionist.guest_context import ContextStore, build_context_block
+from receptionist.guest_admission import (
+    AdmissionInvalid,
+    admission_key_bytes,
+    verify_admission,
+)
 from receptionist.guest_contract import (
     ADMISSION_MAX,
     ADMISSION_MIN,
+    ADMISSION_PATTERN,
     AGENT_NAME,
     CONTRACT_NAME,
     DISPATCH_META_VERSION,
@@ -55,7 +61,7 @@ from receptionist.guest_contract import (
     TURN_MAX_CHARS,
     UNATTRIBUTED_KEY,
 )
-from receptionist.guest_ledger import Ledger, Refused, Reservation
+from receptionist.guest_ledger import Ledger, MeasuredUsage, Refused, Reservation
 from receptionist.handoff import livekit_minter
 from receptionist.ids import is_ulid
 from receptionist.secrets import Secret
@@ -77,17 +83,18 @@ _TURN_KEYS: Final = frozenset({"role", "text"})
 _JOB_KEYS: Final = frozenset({"v", "reservation", "ctx"})
 _ROLES: Final = frozenset({ROLE_GUEST, ROLE_WREN})
 _PAGE: Final = re.compile(r"/[A-Za-z0-9/_.-]*")
+_ADMISSION: Final = re.compile(ADMISSION_PATTERN)
 _CONTEXT_REF: Final = re.compile(r"ctx-[A-Za-z0-9_-]{22}")
 _CHARSETS: Final = frozenset({"utf-8", "utf8"})
 
 # Ledger refusal reason -> (HTTP status, error code). An unknown reason is unavailable.
 _LEDGER_REFUSALS: Final[dict[str, tuple[int, str]]] = {
-    "admission": (403, "admission_invalid"),
     "admission_used": (403, "admission_used"),
     "campaign_halted": (503, "reconciliation_pending"),
-    "orphan_pending": (503, "reconciliation_pending"),
+    "ambiguous_pending": (503, "reconciliation_pending"),
     "concurrency": (503, "capacity"),
     "cap_calls": (503, "budget_exhausted"),
+    "cap_reruns": (503, "budget_exhausted"),
     "cap_calls_per_run": (503, "budget_exhausted"),
     "cap_minutes": (503, "budget_exhausted"),
     "cap_cost": (503, "budget_exhausted"),
@@ -231,7 +238,11 @@ def parse_request(data: object) -> tuple[str, list[dict[str, str]], int]:
     if "admission" not in data:
         raise Reject(403, "admission_required")
     admission = data["admission"]
-    if not isinstance(admission, str) or not ADMISSION_MIN <= len(admission) <= ADMISSION_MAX:
+    if (
+        not isinstance(admission, str)
+        or not ADMISSION_MIN <= len(admission) <= ADMISSION_MAX
+        or _ADMISSION.fullmatch(admission) is None
+    ):
         raise Reject(400, "invalid_request")
     if "page" in data:
         page = data["page"]
@@ -351,6 +362,7 @@ class GuestTokenEndpoint:
             settings.trusted_proxies, settings.real_ip_header
         )
         self._limiter = limiter or RateLimiter()
+        self._admission_key = admission_key_bytes(settings.admission_key.reveal())
 
     def __repr__(self) -> str:
         return "GuestTokenEndpoint()"  # never the origins, the path or any value
@@ -473,6 +485,9 @@ class GuestTokenEndpoint:
         except Refused as exc:
             status, code = _LEDGER_REFUSALS.get(str(exc), (503, "unavailable"))
             raise Reject(status, code) from None
+        except AdmissionInvalid as exc:  # a verification failure is never "unavailable"
+            logger.debug("guest admission refused (%s)", exc)
+            raise Reject(403, "admission_invalid") from None
         except Exception as exc:  # the ledger is unavailable: fail closed
             logger.error("guest reservation failed (%s)", type(exc).__name__)
             raise Reject(503, "unavailable") from None
@@ -494,7 +509,7 @@ class GuestTokenEndpoint:
             "participant_identity": reservation.identity,
             "call_key": reservation.room,
             "expires_in_s": TOKEN_TTL_S,
-            "max_call_s": min(reservation.reserved_minutes * 60, GLOBAL_MAX_CALL_S),
+            "max_call_s": min(reservation.max_call_s, GLOBAL_MAX_CALL_S),
             "contract": CONTRACT_NAME,
         }
         return web.Response(
@@ -506,9 +521,12 @@ class GuestTokenEndpoint:
 
     def _reserve(self, admission: str) -> Reservation:
         now = self.clock()
+        claims = verify_admission(
+            admission, self._admission_key, now=now, campaign=self._settings.campaign
+        )
         self.ledger.reconcile(now=now, startup=False)  # before each mint (PACKET 2.2)
         return self.ledger.reserve(
-            admission,
+            claims,
             campaign=self._settings.campaign,
             max_concurrent=self._settings.max_concurrent,
             now=now,
@@ -577,13 +595,27 @@ async def admit_job(req: JobRequest) -> None:
     await req.accept()
 
 
-async def finish_guest(reservation_id: str) -> None:
-    """Settle a call's reservation at shutdown. Idempotent; a no-op without an active endpoint."""
+async def guest_connected(reservation_id: str) -> None:
+    """DISPATCHED -> ACTIVE when the guest's call connects. A no-op without an active endpoint."""
     endpoint = _ACTIVE
     if endpoint is None:
         return
     try:
-        await asyncio.to_thread(endpoint.ledger.finalize, reservation_id, now=endpoint.clock())
+        await asyncio.to_thread(endpoint.ledger.mark_active, reservation_id, now=endpoint.clock())
+    except Exception as exc:
+        logger.error("guest call not marked active (%s)", type(exc).__name__)
+
+
+async def finish_guest(reservation_id: str, usage: MeasuredUsage | None = None) -> None:
+    """Settle a call's reservation once, with its measured usage aggregate (A-2), or on the full
+    reservation when ``usage`` is None (fail closed). Idempotent; a no-op without an endpoint."""
+    endpoint = _ACTIVE
+    if endpoint is None:
+        return
+    try:
+        await asyncio.to_thread(
+            endpoint.ledger.settle, reservation_id, usage, now=endpoint.clock()
+        )
     except Exception as exc:
         logger.error("guest reservation not settled (%s)", type(exc).__name__)
 
@@ -601,10 +633,10 @@ async def guest_call_limit_s(reservation_id: str) -> float | None:
     endpoint = _ACTIVE
     if endpoint is None:
         return None
-    minutes = await asyncio.to_thread(endpoint.ledger.reservation_minutes, reservation_id)
-    if minutes is None:
+    max_call_s = await asyncio.to_thread(endpoint.ledger.reservation_max_call_s, reservation_id)
+    if max_call_s is None:
         return None
-    return float(min(minutes * 60, GLOBAL_MAX_CALL_S))
+    return float(min(max_call_s, GLOBAL_MAX_CALL_S))
 
 
 def build_guest_endpoint(
@@ -613,8 +645,8 @@ def build_guest_endpoint(
     *,
     clock: Callable[[], float] = time.time,
 ) -> GuestTokenEndpoint:
-    """Open the ledger, reconcile it at worker start (CLAIMED and in-window RESERVED rows become
-    ORPHANED), and make this the active endpoint. Called before the listener starts, so no request
+    """Open the ledger, reconcile it at worker start (RESERVED, DISPATCHED and ACTIVE rows become
+    AMBIGUOUS), and make this the active endpoint. Called before the listener starts, so no request
     is served before it."""
     path = Path(settings.ledger_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -623,9 +655,9 @@ def build_guest_endpoint(
     ledger.ensure_campaign(settings.campaign)
     counts = ledger.reconcile(now=clock(), startup=True)
     logger.info(
-        "guest ledger reconciled at start (released %d, orphaned %d)",
-        counts["released"],
-        counts["orphaned"],
+        "guest ledger reconciled at start (expired %d, ambiguous %d)",
+        counts["expired"],
+        counts["ambiguous"],
     )
     endpoint = GuestTokenEndpoint(
         settings,

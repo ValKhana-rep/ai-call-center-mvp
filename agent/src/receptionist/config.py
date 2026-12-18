@@ -22,6 +22,7 @@ from typing import Final, Literal
 from urllib.parse import urlsplit
 
 from receptionist.business_time import DEFAULT_BUSINESS_TIMEZONE, load_zone
+from receptionist.guest_admission import admission_key_bytes
 from receptionist.secrets import Secret
 
 LlmProvider = Literal["livekit-inference", "openrouter"]
@@ -431,6 +432,7 @@ class GuestTokenSettings:
     campaign: str
     ledger_path: str
     livekit_url: str
+    admission_key: Secret
 
     def __repr__(self) -> str:
         return (
@@ -518,6 +520,19 @@ def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | No
     if not livekit_url.startswith(("wss://", "ws://", "https://", "http://")):
         raise ConfigError("LIVEKIT_URL must be a ws or wss URL")
 
+    # The campaign admission key (S1-3a): a secret file in RECEPTIONIST_SECRETS_DIR, loaded by the
+    # entrypoint. Messages name the variable, never a value.
+    admission_key = _required(env, "ACC_CALL_ADMISSION_KEY")
+    try:
+        admission_key_bytes(admission_key)
+    except ValueError:
+        raise ConfigError(
+            "ACC_CALL_ADMISSION_KEY must be base64url of at least 32 random bytes"
+        ) from None
+    livekit_secret = env.get("LIVEKIT_API_SECRET", "").strip()
+    if hmac.compare_digest(admission_key.encode("utf-8"), livekit_secret.encode("utf-8")):
+        raise ConfigError("ACC_CALL_ADMISSION_KEY must be its own key")
+
     return GuestTokenSettings(
         origins=origins,
         trusted_proxies=tuple(proxies),
@@ -526,4 +541,5 @@ def load_guest_token_settings(env: Mapping[str, str]) -> GuestTokenSettings | No
         campaign=campaign,
         ledger_path=ledger_path,
         livekit_url=livekit_url,
+        admission_key=Secret(admission_key),
     )
