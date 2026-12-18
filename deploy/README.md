@@ -359,6 +359,7 @@ Tests: `tests/test_deploy_realtime.py` (the helper, the postcheck realtime check
 The AI receptionist's LiveKit worker (`agent/`) runs as a rootless container on the Hub instead of a workstation. Code and configuration only: nothing here is deployed by this change.
 
 - **Build:** `bash deploy/build-receptionist.sh` builds the image from [`compose/Containerfile.receptionist`](compose/Containerfile.receptionist) (context allowlist: `compose/Containerfile.receptionist.dockerignore`). Its pins (`receptionist.*`, and the shared `image.python_base`) are read through `lib/pins.py`. uv is the version `agent/pyproject.toml` requires, fetched by its pinned SHA-256. The script prints the value for `RECEPTIONIST_IMAGE`.
+- **Engine versions (required):** Docker Engine **28+** and Docker Compose **2.33.1+**. The `gw_priority` ingress pinning below needs both. Podman is **unsupported** for this file until the same ingress and isolation checks (below) pass there.
 - **Run:** [`compose/compose.receptionist.yaml`](compose/compose.receptionist.yaml) (one service, `receptionist`). It runs as UID 10001 with a read-only root filesystem, all capabilities dropped and `no-new-privileges`; it uses no host network; `restart: unless-stopped`; a healthcheck.
 - **Ports and network (topology):** the handoff listener is published only on the host loopback (`127.0.0.1:RECEPTIONIST_HANDOFF_PORT`). The container has two networks: `receptionist` (private bridge, the worker's fixed address `RECEPTIONIST_LISTEN_ADDRESS`, `gw_priority: 100`) and the external `frappe_default` (`gw_priority: 0`, Frappe must be up first, reached by service name). The listener binds `HANDOFF_ENDPOINT_HOST` = `RECEPTIONIST_LISTEN_ADDRESS` only.
   - *Why not loopback inside the container:* a `127.0.0.1` bind inside a container cannot receive a published port, because published traffic arrives on the container's network address. So the listener binds its dedicated bridge address. The W2 loopback rule is kept at the host boundary (the published port is `127.0.0.1` only). The `receptionist` network holds the worker alone, so no sibling container shares the listener's network.
@@ -366,9 +367,11 @@ The AI receptionist's LiveKit worker (`agent/`) runs as a rootless container on 
   - *Why a sibling cannot connect:* a container on `frappe_default` has no route to the `receptionist` subnet (Docker isolates bridge networks from each other), and the listener is bound only to the `receptionist` address.
   - The Hub's HTTPS front (W1) proxies to the loopback port.
 - **Deploy verification (after `up -d`, with `HANDOFF_ENDPOINT_ENABLED=true` for the check only; the default stays `false`):**
-  1. Host loopback reaches the listener. With a configured staff origin `<staff origin>` and the route `/handoff/room-token`, this must print `204`:
-     `curl -s -o /dev/null -w '%{http_code}\n' -X OPTIONS -H 'Origin: <staff origin>' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/room-token`
-     (A `403` with no calls registered also proves the listener is up; `000` means the published port is not reaching the listener.)
+  1. Host loopback reaches the listener, and the preflight is accepted for the staff origin. With a configured staff origin `<staff origin>` and the route `/handoff/room-token`, this must print `204 <staff origin>` (the status, then the echoed `Access-Control-Allow-Origin` header). The code returns `204` only for a configured staff origin, and echoes exactly that origin:
+     `curl -s -o /dev/null -X OPTIONS -H 'Origin: <staff origin>' -w '%{http_code} %header{access-control-allow-origin}\n' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/room-token`
+     (`%header{}` needs curl 7.84 or newer.) A `403` here is a failure: the origin is not a configured staff origin. `000` means the published port is not reaching the listener.
+     Then the POST check, with zero calls registered (the probe token is never issued, so it consumes no grant). This must print the body `{"result":"refused"}` followed by `403`. Every POST without a valid grant gets this exact refusal (wrong origin, bad content type, malformed body, unknown token, or no call), and the handler returns status `403`, never `200`:
+     `curl -s -X POST -H 'Origin: <staff origin>' -H 'Content-Type: application/json' --data '{"handoff_token":"deploy-check-probe"}' -w '\n%{http_code}\n' http://127.0.0.1:<RECEPTIONIST_HANDOFF_PORT>/handoff/room-token`
   2. A sibling container on `frappe_default` cannot connect to the listener. This must fail (timeout or refused):
      `docker run --rm --network frappe_default --entrypoint python <RECEPTIONIST_IMAGE> -c "import socket; socket.create_connection(('<RECEPTIONIST_LISTEN_ADDRESS>', <RECEPTIONIST_HANDOFF_PORT>), 3)"`
   3. The container's `receptionist` address is the one set in the env file: `docker inspect -f '{{json .NetworkSettings.Networks}}' <container>` lists it under the `receptionist` network. Check 1 is the proof that the published port reaches it; inspect output alone does not show which network Docker forwards to.
@@ -394,5 +397,10 @@ Environment names and placeholders (values are never committed):
 | `HANDOFF_STAFF_ORIGINS` | env file | `<https://desk-origin>,<https://website-origin>` |
 | `FRAPPE_BASE_URL` and the other agent variables | env file | see `agent/.env.example` |
 
-- **Run order:** Frappe stack up → `build-receptionist.sh` → `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`.
+- **Run order:** Frappe stack up → `build-receptionist.sh` → version check → `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> up -d`.
+- **Version check (before `up`):** print the versions and stop unless both meet the minimums above (Engine 28.0.0 or newer, Compose 2.33.1 or newer):
+  ```
+  docker version --format 'engine {{.Server.Version}}'
+  docker compose version --short
+  ```
 - **Rollback:** `docker compose -f deploy/compose/compose.receptionist.yaml --env-file <env> down`. Nothing else depends on the service; the call path falls back to no handoff.
