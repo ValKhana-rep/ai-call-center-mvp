@@ -158,6 +158,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Refusals.** A 409 `call_not_live` from `request_grant` shows no error copy, creates no room and re-reads `join_view`. A refused room token still releases the grant and now also re-reads `join_view`.
 - **Cleanup.** The unused `confirmAction` helper is removed from the Desk bootstrap.
 - **Tests.** `apps/ai_call_center/js-tests/test/desk-call-panel.test.mjs`: publish grant gating, preparing disabled and the 2 s / 30 s re-read window, the ping, the 409 and refused-token re-reads, the `call_key` and `n` on the grant, and Resume right after Hold.
+## Unreleased: feat(call): port the website S2-4 metadata change into the shared call core (S2-1 knock-on)
+
+- **Metadata event.** `acceptMetadata()` emits a `metadata` event with the parsed document on every accepted (higher-epoch) room metadata update. Stale, duplicate and unusable documents emit nothing.
+- **Last metadata kept.** `finish()` captures the last metadata (for example `end.reason`) while the room still exists, before it is cleared.
+- **Publish on grant (Desk panel).** New opt-in `options.publishOnGrant`. With it set, `join()` connects without publishing, emits `permissions` `{canPublish}` and publishes the microphone only when `localParticipant.permissions.canPublish` is true. A `ParticipantPermissionsChanged` handler emits `permissions` and publishes once per join (`micRequested`, reset on join and on a revoke). The guest path (option not set) still enables the microphone during join, unchanged. Seven Node tests cover no mic before the grant, one publish on the grant, no republish on a second grant, a grant at connect, a revoke then a grant, a grant for another participant, and the guest default.
+- **Same bytes as the website, once re-vendored.** `acc-call-core.js` now hashes to SHA-256 `a43b51f1fc23eda5c945fd69f29c71dc05e73c715721b8033dcf0bbe9d75b846` (was `568f0ef8c1a3e463fb813c02406edbdbfaab7f21c21e40a35dfccfa5b6dc4006`). The website's vendored copy must be re-vendored to the new hash before the two copies match again; the website copy is not in this repository.
+- **Tests.** Two new Node tests cover the `metadata` event (each accepted document once) and the last-metadata capture on hang up.
 
 ## Unreleased: feat(call): shared ACC call core (S2-1, W4)
 
