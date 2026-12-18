@@ -21,11 +21,12 @@ Contract facts this module enforces (``docs/receptionist/contracts/hold-capabili
   shorter than 32 bytes after normalising is refused.
 * A token whose ``iat`` is at or before the call's revocation instant is refused as ``revoked``
   (hold-capability.md section 5, check 4).
-* Two steps, as the supervisor's queue needs them. :func:`verify` checks the token on arrival and
-  returns its :class:`Claims` without consuming the ``jti``. The supervisor queues those claims
-  (``exp`` included) and calls :func:`consume` in its serial step, which rechecks the call's state
-  in the contract order (expiry, admission, connection, revocation, epoch, replay) and marks the
-  ``jti`` consumed only then.
+* Two steps, as the supervisor's queue needs them. :func:`verify` checks the token on arrival (401, then
+  403, then 409 ``replayed``) and reserves its ``jti`` as the last check, so a refused capability cannot be
+  posted again. It returns the :class:`Claims`, which the supervisor queues (``exp`` included). The action
+  table and the epoch are decided after the queue, not on arrival. :func:`consume` runs in the supervisor's
+  serial step, rechecks the call's state in the contract order (expiry, admission, connection, revocation,
+  epoch, replay) and marks the reserved ``jti`` consumed only when every check has passed.
 * A call that has already ended is answered ``call_ended`` (E02) before any expiry, claim or epoch
   check, at arrival and at consume time.
 * The ``jti`` store is part of the call's state. Every consume of one call must use the same store,
@@ -61,6 +62,9 @@ AUDIENCE: Final = "acc-receptionist-call-action"
 ALG: Final = "HS256"
 TYP: Final = "JWT"
 KID: Final = "hold-1"
+# The worker's environment variable that names the key file (the Frappe side reads the same file from its site
+# config key, hold_capability_contract.KEY_FILE_CONF).
+KEY_FILE_ENV: Final = "ACC_CALL_ACTION_KEY_FILE"
 ACTIONS: Final = ("hold", "resume", "return_to_ai", "hang_up")
 CLAIM_KEYS: Final = (
     "iss",
@@ -205,21 +209,30 @@ class Claims:
 
 @runtime_checkable
 class JtiStore(Protocol):
-    """One-use ledger for capability ``jti`` values.
+    """One-use ledger for capability ``jti`` values, in two steps (hold-capability.md section 4).
 
-    ``consume`` must be atomic and must return ``False`` for a ``jti`` already recorded.
+    :meth:`reserve` runs on arrival, as the last check of :func:`verify`: it records a new ``jti`` and returns
+    ``False`` for one already recorded, in any state. A capability refused later (at consume time, or by the
+    action table) therefore cannot be posted again within its 60 s: the second arrival is ``replayed``.
 
-    Sharing rule: every consume of one call records into the same store (or a store pinned to that
-    call and used by no other call), so a capability cannot be replayed through a second instance.
-    Entries are kept until ``exp`` plus :data:`JTI_RETENTION_S` and may be dropped after that;
-    :func:`consume` refuses a token past ``exp`` plus the leeway as expired before it reaches the
-    store, so no replay window opens.
+    :meth:`mark_consumed` runs in :func:`consume`, after every consume-time check has passed. It returns ``True``
+    once, for a ``jti`` that was reserved and not yet consumed, and ``False`` otherwise.
 
-    The worker backs this with the S1-3 SQLite ledger (S1-4 wires it). A store that is not shared
-    between the consumes of a call lets :func:`consume` accept a replay."""
+    Both must be atomic. Sharing rule: every arrival and consume of one call records into the same store (or a
+    store pinned to that call and used by no other call), so a capability cannot be replayed through a second
+    instance. Entries are kept until ``exp`` plus :data:`JTI_RETENTION_S` and may be dropped after that;
+    :func:`verify` refuses a token past ``exp`` plus the leeway as expired before it reaches the store, so no
+    replay window opens.
 
-    def consume(self, jti: str, exp: float) -> bool:
-        """Atomically mark ``jti`` as used. ``False`` if it was seen before."""
+    The worker backs this with the S1-3 SQLite ledger (S1-4 wires it). A store that is not shared between the
+    arrivals and consumes of a call lets a replay through."""
+
+    def reserve(self, jti: str, exp: float) -> bool:
+        """Record ``jti`` as used by one capability. ``False`` if it was recorded before."""
+        ...
+
+    def mark_consumed(self, jti: str) -> bool:
+        """Mark a reserved ``jti`` as consumed. ``False`` if it is unknown or was already consumed."""
         ...
 
 
@@ -230,20 +243,30 @@ class MemoryJtiStore:
 
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
-        self._seen: dict[str, float] = {}
+        # jti -> (exp, consumed)
+        self._seen: dict[str, tuple[float, bool]] = {}
         self._lock = threading.Lock()
 
-    def consume(self, jti: str, exp: float) -> bool:
+    def reserve(self, jti: str, exp: float) -> bool:
         with self._lock:
             self._purge()
             if jti in self._seen:
                 return False
-            self._seen[jti] = exp
+            self._seen[jti] = (exp, False)
+            return True
+
+    def mark_consumed(self, jti: str) -> bool:
+        with self._lock:
+            self._purge()
+            entry = self._seen.get(jti)
+            if entry is None or entry[1]:
+                return False
+            self._seen[jti] = (entry[0], True)
             return True
 
     def _purge(self) -> None:
         now = self._clock()
-        for jti in [j for j, exp in self._seen.items() if exp + JTI_RETENTION_S < now]:
+        for jti in [j for j, (exp, _consumed) in self._seen.items() if exp + JTI_RETENTION_S < now]:
             del self._seen[jti]
 
     def __len__(self) -> int:
@@ -325,12 +348,16 @@ def verify(
     revoked_generations: frozenset[str],
     revocation_instant: float | None,
     call_ended: bool,
+    jti_store: JtiStore,
 ) -> Claims:
     """Arrival check of one capability. Raises :class:`CapabilityRefused` on failure.
 
-    Does not consume the ``jti``: the supervisor queues the returned claims and calls
-    :func:`consume` in its serial step (hold-capability.md section 4). Checks in order, first
-    failure wins: the call has ended (``call_ended``, E02) before any time, claim or epoch check.
+    Reserves the ``jti`` in ``jti_store`` as its last check, so a refused capability cannot be posted again;
+    the supervisor queues the returned claims and calls :func:`consume` in its serial step
+    (hold-capability.md section 4). Checks in order, first failure wins: the call has ended (``call_ended``,
+    E02) before any time, claim or binding check; then the 401 checks (token, types, time, TTL); then the 403
+    checks (binding, revocation); then the replay check (``replayed``, 409). The action table and the epoch are
+    not checked here: they are decided at consume time (``action_not_allowed`` C01, ``epoch_stale`` G01).
 
     ``revocation_instant`` is the call's current revocation instant (hold-capability.md section 5),
     or ``None`` when the call has never been revoked. A token with ``iat`` at or before it is
@@ -357,8 +384,8 @@ def verify(
         raise _refuse("ttl_too_long")
 
     action = str(payload["action"])
-    if action not in ACTIONS or action not in live.allowed_actions:
-        raise _refuse("action_not_allowed")
+    if action not in ACTIONS:  # a name outside the contract enum is a malformed token, not a table decision
+        raise _refuse("malformed")
 
     if payload["aud"] != AUDIENCE:  # already enforced by PyJWT; kept explicit for the reader
         raise _refuse("wrong_audience")
@@ -381,12 +408,14 @@ def verify(
     if revocation_instant is not None and iat <= revocation_instant:
         raise _refuse("revoked")
 
-    epoch = int(payload["epoch"])
-    if epoch != live.epoch:
-        raise _refuse("epoch_stale")
+    # The jti is reserved last, after every 401 and 403 check, so a capability refused here or later never
+    # takes a second use. A second arrival of the same token is refused as replayed (409).
+    jti = str(payload["jti"])
+    if not jti_store.reserve(jti, float(exp)):
+        raise _refuse("replayed")
 
     return Claims(
-        jti=str(payload["jti"]),
+        jti=jti,
         action=action,
         session_id=live.session_id,
         room=live.room,
@@ -394,7 +423,7 @@ def verify(
         staff_user=live.staff_user,
         identity=str(payload["identity"]),
         generation=generation,
-        epoch=epoch,
+        epoch=int(payload["epoch"]),
         issued_at=iat,
         expires_at=exp,
     )
@@ -445,6 +474,7 @@ def consume(
         raise _refuse("revoked")
     if claims.epoch != live.epoch:
         raise _refuse("epoch_stale")
-    if not jti_store.consume(claims.jti, float(claims.expires_at)):
+    # The jti was reserved by verify(); this marks that one use consumed. Unknown or already consumed: replayed.
+    if not jti_store.mark_consumed(claims.jti):
         raise _refuse("replayed")
     return claims

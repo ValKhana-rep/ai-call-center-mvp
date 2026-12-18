@@ -1,10 +1,11 @@
 """W8c hold capability and D-04 settings (S1-6): the Frappe issuer, over Frappe's real WSGI application.
 
-``hold.issue_capability`` is exercised through the same fixtures as HANDOFF-01 (tests/test_handoff01_server.py):
+``call_panel.issue_capability`` is exercised through the same fixtures as HANDOFF-01 (tests/test_handoff01_server.py):
 a real escalation, a real grant, a real completion (``transferred``). The token is decoded with the test key
-(a temporary file named by site config; nothing is committed) and every claim is checked. Refusals are
-compared as one identical 404 body, the token is searched for in the audit and error logs, and a missing or
-short key fails closed. The worker verifier is tested separately (agent/tests/test_hold_capability.py).
+(a temporary file named by site config; nothing is committed) and every claim is checked. The refusals follow
+hold-capability.md section 2 (409 call_not_transferred, 403 not_admitted_staff, 429 rate_limited, 404 for the
+unspecified cases); the token is searched for in the audit and error logs, and a missing or short key fails
+closed. The worker verifier is tested separately (agent/tests/test_hold_capability.py).
 """
 
 from __future__ import annotations
@@ -26,10 +27,10 @@ from frappe.utils import cint
 from ai_call_center import boundary, handoff, hold_capability, hold_capability_contract as contract, sessions
 from ai_call_center.boundary import AI_AUTOMATION
 from ai_call_center.tests.support import bind_csrf_token, http, unique
-from ai_call_center.tests.test_handoff01_server import HandoffTestCase, without_correlation
+from ai_call_center.tests.test_handoff01_server import HandoffTestCase
 
 SETTINGS = contract.SETTINGS_DOCTYPE
-PATH = "/api/method/ai_call_center.api.hold.issue_capability"
+PATH = "/api/method/ai_call_center.api.call_panel.issue_capability"
 KEY_BYTES = b"k" * 40  # the test key; 40 bytes is above the 32-byte floor
 
 
@@ -42,7 +43,11 @@ class TestHoldCapability(HandoffTestCase):
 
 	def restore_settings(self) -> None:
 		"""Remember every D-04 value and the flag, put them back at cleanup (the site is shared)."""
-		fields = [name for name, *_ in contract.D04_FIELDS] + [contract.ENABLED_FIELD]
+		fields = [name for name, *_ in contract.D04_FIELDS] + [
+			contract.ENABLED_FIELD,
+			"session_absolute_minutes",
+			"session_idle_minutes",
+		]
 		previous = {field: frappe.db.get_single_value(SETTINGS, field, cache=False) for field in fields}
 
 		def put_back() -> None:
@@ -95,7 +100,7 @@ class TestHoldCapability(HandoffTestCase):
 		label: str = "issue",
 	) -> Any:
 		headers = {**(principal or self.agent).auth, **self.residue.correlation(label)}
-		body = {"ticket_id": ticket, "action": action, "expected_epoch": epoch}
+		body = {"ticket_id": ticket, "action": action, "epoch": epoch}
 		return http("POST", PATH, headers=headers, json_body=body)
 
 	def save_settings(self, **values: Any) -> None:
@@ -176,7 +181,7 @@ class TestHoldCapability(HandoffTestCase):
 		_session, ticket, _grant = self.transferred()
 		headers = self.residue.correlation("anon")
 		anonymous = http(
-			"POST", PATH, headers=headers, json_body={"ticket_id": ticket, "action": "hold", "expected_epoch": 3}
+			"POST", PATH, headers=headers, json_body={"ticket_id": ticket, "action": "hold", "epoch": 3}
 		)
 		self.assertIn(anonymous.status, (401, 403), anonymous.body)
 		self.assertNotIn("capability", json.dumps(anonymous.body))
@@ -194,7 +199,7 @@ class TestHoldCapability(HandoffTestCase):
 		sid = cookie["Cookie"].removeprefix("sid=")
 		token = frappe.generate_hash()
 		bind_csrf_token(sid, token)
-		body = {"ticket_id": ticket, "action": "hold", "expected_epoch": 3}
+		body = {"ticket_id": ticket, "action": "hold", "epoch": 3}
 
 		missing = http("POST", PATH, headers={**cookie, **self.residue.correlation("csrf")}, json_body=body)
 		self.assertError(missing, 401, "unauthenticated")
@@ -221,32 +226,43 @@ class TestHoldCapability(HandoffTestCase):
 		self.assertError(response, 404, "not_found")
 		self.assertNotIn("capability", response.message.get("data", {}))
 
-	def test_indistinguishable_not_found(self) -> None:
-		"""I3 (not transferred), I4 (another user's grant) and I5 (ended session) give one identical 404 body."""
+	def test_pending_handoff_is_a_conflict(self) -> None:
+		"""I3: a pending handoff is not a transfer: 409 call_not_transferred, and no token."""
 		self.enable_hold()
 		self.key_conf()
-		messages = []
-
 		session = self.new_session()
-		pending_ticket = self.escalate(session)  # I3: a pending handoff is not a transfer
-		messages.append(self.assertError(self.issue(pending_ticket, label="pending"), 404, "not_found"))
+		pending_ticket = self.escalate(session)
+		response = self.issue(pending_ticket, label="pending")
+		self.assertError(response, 409, "conflict")
+		self.assertNotIn("capability", response.message.get("data", {}))
 
+	def test_other_staff_member_is_forbidden(self) -> None:
+		"""I4: a staff member who is not the admitted one (not the consumer of the grant) gets 403 forbidden
+		(not_admitted_staff), and no token."""
+		self.enable_hold()
+		self.key_conf()
 		_session, ticket, _grant = self.transferred()
-		other = self.tickets.agent("other")  # I4: not the staff member who consumed the grant
-		messages.append(self.assertError(self.issue(ticket, principal=other, label="other"), 404, "not_found"))
+		other = self.tickets.agent("other")
+		response = self.issue(ticket, principal=other, label="other")
+		self.assertError(response, 403, "forbidden")
+		self.assertNotIn("capability", response.message.get("data", {}))
 
-		ended_session, ended_ticket, _grant2 = self.transferred()  # I5: the session is ended
+	def test_ended_call_is_not_found(self) -> None:
+		"""I5: a session that has ended gives the unspecified 404 (not_found), and no token."""
+		self.enable_hold()
+		self.key_conf()
+		ended_session, ended_ticket, _grant = self.transferred()
 		self.end(ended_session)
-		messages.append(self.assertError(self.issue(ended_ticket, label="ended"), 404, "not_found"))
-
-		bodies = [without_correlation(message) for message in messages]
-		self.assertEqual(bodies[0], bodies[1])
-		self.assertEqual(bodies[1], bodies[2])
+		response = self.issue(ended_ticket, label="ended")
+		self.assertError(response, 404, "not_found")
+		self.assertNotIn("capability", response.message.get("data", {}))
 
 	def test_flag_off_refused(self) -> None:
 		self.key_conf()
 		_session, ticket, _grant = self.transferred()
 		self.assertError(self.issue(ticket), 403, "policy_refused")  # default: the flag is off
+		# The flag is checked before the action and the epoch, so a bad request still gets the flag refusal.
+		self.assertError(self.issue(ticket, "bogus", 0, label="flag-bad-args"), 403, "policy_refused")
 
 	def test_bad_action_and_epoch(self) -> None:
 		self.enable_hold()
@@ -256,19 +272,53 @@ class TestHoldCapability(HandoffTestCase):
 		self.assertError(self.issue(ticket, "end_call", 3, label="unlisted-action"), 400, "invalid_request")
 		self.assertError(self.issue(ticket, "", 3, label="empty-action"), 400, "invalid_request")
 		self.assertError(self.issue(ticket, "hold", 0, label="epoch-zero"), 400, "invalid_request")
+		self.assertError(self.issue(ticket, "hold", 1_000_001, label="epoch-above-max"), 400, "invalid_request")
 		self.assertError(self.issue(ticket, "hold", True, label="epoch-bool"), 400, "invalid_request")
 		self.assertError(self.issue(ticket, "hold", "three", label="epoch-text"), 400, "invalid_request")
+		self.assertEqual(self.issue(ticket, "hold", 1_000_000, label="epoch-max").status, 200)
 
-	def test_gates_run_before_action_epoch_and_flag(self) -> None:
-		"""Issuer order: the staff gate, then the action and epoch checks, then the flag. A caller the staff
-		gate refuses gets that one refusal for any action or epoch, and the flag is not revealed to it."""
+	def test_gates_run_before_action_and_epoch(self) -> None:
+		"""Issuer order (hold-capability.md section 2): the staff gate first. A caller the staff gate refuses
+		gets that one refusal for any action or epoch, so the action and epoch are not revealed to it."""
+		self.enable_hold()
 		self.key_conf()
 		_session, ticket, _grant = self.transferred()
 		with patch.object(handoff, "staff_refusal", return_value="staff_not_authorized"):
 			self.assertError(self.issue(ticket, "bogus", 3, label="gate-bad-action"), 403, "forbidden")
 			self.assertError(self.issue(ticket, "hold", 0, label="gate-bad-epoch"), 403, "forbidden")
-			self.assertError(self.issue(ticket, "hold", 3, label="gate-flag-off"), 403, "forbidden")
 		self.assertError(self.issue(ticket, "bogus", 3, label="after-gate"), 400, "invalid_request")
+
+	def test_not_transferred_is_checked_before_action_and_epoch(self) -> None:
+		"""Gate 4 (transferred) comes before gate 6 (action and epoch): a pending ticket with a bad action gets
+		409 call_not_transferred."""
+		self.enable_hold()
+		self.key_conf()
+		session = self.new_session()
+		pending_ticket = self.escalate(session)
+		self.assertError(self.issue(pending_ticket, "bogus", 0, label="pending-bad-args"), 409, "conflict")
+
+	def test_issuance_is_rate_limited(self) -> None:
+		"""H13: staff issuance is limited to 30 calls per 60 seconds per user. The refusal is 429 rate_limited,
+		returns no token, and writes one audit row with the reason capability_rate_limited."""
+		self.enable_hold()
+		self.key_conf()
+		_session, ticket, _grant = self.transferred()
+		response = None
+		# The budget may already be partly used by earlier requests of this user in the same minute.
+		for attempt in range(35):
+			response = self.issue(ticket, "hold", 3, label=f"burst-{attempt}")
+			if response.status == 429:
+				break
+		self.assertIsNotNone(response)
+		self.assertError(response, 429, "rate_limited")
+		self.assertNotIn("capability", response.message.get("data", {}))
+		frappe.db.rollback()
+		rows = frappe.get_all(
+			"AI Action Log",
+			filters={"reason": "capability_rate_limited", "target_name": ticket},
+			fields=["name"],
+		)
+		self.assertEqual(len(rows), 1, rows)
 
 	def test_hang_up_issues(self) -> None:
 		"""Hang up is a separate capability in the contract enum: issued in transferred, verifiable by the worker."""
@@ -335,7 +385,7 @@ class TestHoldCapability(HandoffTestCase):
 
 		frappe.db.rollback()
 		action_rows = frappe.get_all("AI Action Log", filters={"target_name": ticket}, fields=["*"])
-		self.assertTrue(any(row.reason == "hold_capability_issued" for row in action_rows), action_rows)
+		self.assertTrue(any(row.reason == "capability_issued:resume" for row in action_rows), action_rows)
 		self.assertNotIn(token, json.dumps(action_rows, default=str))
 		error_rows = frappe.get_all("Error Log", fields=["*"], order_by="creation desc", limit=50)
 		self.assertNotIn(token, json.dumps(error_rows, default=str))
@@ -369,6 +419,11 @@ class TestHoldCapability(HandoffTestCase):
 		with self.assertRaises(frappe.ValidationError):
 			self.save_settings(session_absolute_minutes=32)  # below the 33-minute absolute floor
 		self.save_settings(session_idle_minutes=15, session_absolute_minutes=33)  # the floors save
+		# The absolute floor follows the call length: 30-minute calls need ceil((130000 + 1800000) / 60000) + 15 = 48.
+		with self.assertRaises(frappe.ValidationError):
+			self.save_settings(call_max_minutes=30, session_absolute_minutes=33)
+		self.save_settings(call_max_minutes=30, session_absolute_minutes=48)
+		self.save_settings(call_max_minutes=15, session_absolute_minutes=33)
 		with self.assertRaises(frappe.ValidationError):
 			self.save_settings(call_invite_timeout_seconds=5)  # below 10
 		with self.assertRaises(frappe.ValidationError):

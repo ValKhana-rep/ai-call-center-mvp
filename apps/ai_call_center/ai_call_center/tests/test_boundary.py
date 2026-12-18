@@ -710,7 +710,7 @@ class TestRouteAliases(BoundaryTestCase):
 					"kind": "handoff.complete",
 					"events": (),
 				},
-				"ai_call_center.api.hold.issue_capability": {"keyed": False, "kind": None, "events": ()},  # W8c
+				"ai_call_center.api.call_panel.issue_capability": {"keyed": False, "kind": None, "events": ()},  # W8c
 			},
 		)
 		self.assertIn(session_api.start_session, boundary.REGISTRY)  # SEC-02b module registered

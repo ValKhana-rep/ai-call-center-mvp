@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import importlib
 import json
+from collections.abc import Iterator
 from typing import Any
 
 import jwt
@@ -87,6 +88,21 @@ def mint(claims: dict[str, Any], key: str = KEY_TEXT) -> str:
     return jwt.encode(claims, key, algorithm="HS256", headers={"typ": TYP, "kid": KID})
 
 
+_DEFAULT_STORE: dict[str, MemoryJtiStore] = {}
+
+
+@pytest.fixture(autouse=True)
+def fresh_jti_store() -> Iterator[None]:
+    """Each test gets one store shared by its arrivals and consumes, as the worker wires one store per call."""
+    _DEFAULT_STORE["store"] = MemoryJtiStore(clock=lambda: NOW)
+    yield
+    _DEFAULT_STORE.clear()
+
+
+def default_store() -> MemoryJtiStore:
+    return _DEFAULT_STORE["store"]
+
+
 def arrive(
     token: str,
     *,
@@ -96,8 +112,9 @@ def arrive(
     revocation: float | None = None,
     call_ended: bool = False,
     key: Secret = KEY,
+    store: MemoryJtiStore | None = None,
 ) -> Claims:
-    """The arrival check only: the claims the supervisor would queue. The jti is not consumed."""
+    """The arrival check only: the claims the supervisor would queue. The jti is reserved, not consumed."""
     return verify(
         token,
         key=key,
@@ -106,6 +123,7 @@ def arrive(
         revoked_generations=revoked,
         revocation_instant=revocation,
         call_ended=call_ended,
+        jti_store=store if store is not None else default_store(),
     )
 
 
@@ -126,7 +144,7 @@ def consume_at(
         revoked_generations=revoked,
         revocation_instant=revocation,
         call_ended=call_ended,
-        jti_store=store if store is not None else MemoryJtiStore(clock=lambda: now),
+        jti_store=store if store is not None else default_store(),
     )
 
 
@@ -140,8 +158,10 @@ def check(
     revocation: float | None = None,
     key: Secret = KEY,
 ) -> Any:
-    """Arrival check, then the consume-time recheck and jti consumption, at the same clock."""
-    claims = arrive(token, now=now, live=live, revoked=revoked, revocation=revocation, key=key)
+    """Arrival check, then the consume-time recheck and jti consumption, at the same clock and one store."""
+    claims = arrive(
+        token, now=now, live=live, revoked=revoked, revocation=revocation, key=key, store=store
+    )
     return consume_at(
         claims, now=now, live=live, store=store, revoked=revoked, revocation=revocation
     )
@@ -294,7 +314,8 @@ def test_issued_at_or_before_revocation_instant_is_refused() -> None:
     earlier_instant = NOW - 1.0
     assert refused_reason(token, revocation=later_instant) == "revoked"
     assert check(token, revocation=earlier_instant).action == "hold"
-    assert check(token, revocation=None).action == "hold"
+    # the same token again is one use: a fresh store stands for the next call's first arrival
+    assert check(token, revocation=None, store=MemoryJtiStore(clock=lambda: NOW)).action == "hold"
 
 
 def test_revocation_instant_compares_iat_not_now() -> None:
@@ -306,13 +327,19 @@ def test_revocation_instant_compares_iat_not_now() -> None:
     assert refused_reason(mint(payload()), revocation=later_instant) == "revoked"
 
 
-def test_action_state() -> None:
-    """I12: an action the current state does not allow, or an unknown action, is refused."""
-    assert refused_reason(mint(payload(action="resume"))) == "action_not_allowed"
-    assert refused_reason(mint(payload(action="hang_up"))) == "action_not_allowed"
-    assert refused_reason(mint(payload(action="bogus"))) == "action_not_allowed"
+def test_action_outside_the_contract_enum_is_malformed() -> None:
+    """An action name outside the contract enum is a malformed token (401)."""
+    assert refused_reason(mint(payload(action="bogus"))) == "malformed"
+
+
+def test_action_table_is_decided_after_the_queue_not_on_arrival() -> None:
+    """The action table (C01, action_not_allowed) is decided by the supervisor at consume time, so the verifier
+    reports every contract action and does not refuse one the live state does not allow (I12 moved to consume)."""
+    assert check(mint(payload(action="resume", jti="r" * 22)), live=LIVE).action == "resume"
+    assert check(mint(payload(action="hang_up", jti="h" * 22)), live=LIVE).action == "hang_up"
     both = with_allowed(frozenset({"hold", "resume", "return_to_ai"}))
-    assert check(mint(payload(action="return_to_ai")), live=both).action == "return_to_ai"
+    token = mint(payload(action="return_to_ai", jti="t" * 22))
+    assert check(token, live=both).action == "return_to_ai"
 
 
 def test_hang_up_is_an_action_and_verifies_when_allowed() -> None:
@@ -398,10 +425,10 @@ def test_repr_hides_token() -> None:
 def test_memory_store_purges() -> None:
     clock = {"now": 100.0}
     store = MemoryJtiStore(clock=lambda: clock["now"])
-    assert store.consume("a", 110.0) is True
-    assert store.consume("a", 110.0) is False
+    assert store.reserve("a", 110.0) is True
+    assert store.reserve("a", 110.0) is False
     clock["now"] = 200.0
-    assert store.consume("b", 210.0) is True
+    assert store.reserve("b", 210.0) is True
     assert len(store) == 1  # "a" is past its leeway and was dropped
 
 
@@ -410,11 +437,11 @@ def test_jti_retention_is_exp_plus_ten_seconds() -> None:
     assert JTI_RETENTION_S == 10
     clock = {"now": 100.0}
     store = MemoryJtiStore(clock=lambda: clock["now"])
-    assert store.consume("a", 110.0) is True
+    assert store.reserve("a", 110.0) is True
     clock["now"] = 120.0  # exp + 10: still recorded
-    assert store.consume("a", 110.0) is False
+    assert store.reserve("a", 110.0) is False
     clock["now"] = 120.5  # past exp + 10: dropped
-    assert store.consume("a", 110.0) is True
+    assert store.reserve("a", 110.0) is True
 
 
 def test_key_loader_refuses_short_key_and_keeps_the_bytes() -> None:
@@ -447,19 +474,39 @@ def live_with(**changes: Any) -> LiveBinding:
     return LiveBinding(**fields)
 
 
-def test_arrival_does_not_consume_the_jti() -> None:
-    """The arrival check only verifies and returns the claims to queue; the jti is consumed at
-    consume time, so a second arrival of the same token is still queued and only its consume is
-    refused as replayed (S1-6 row: mark the jti consumed at consume time)."""
+def test_arrival_reserves_the_jti_and_consume_marks_it_used() -> None:
+    """Arrival reserves the jti as its last check: a second arrival of the same token is refused as replayed
+    (409), and consume marks the reserved use consumed, so a second consume of the same claims is replayed too."""
     store = MemoryJtiStore(clock=lambda: NOW)
     token = mint(payload())
-    first = arrive(token)
-    again = arrive(token)
-    assert (first.jti, again.action) == (TOKEN_JTI, "hold")
-    assert len(store) == 0
-    consume_at(first, store=store)
+    first = arrive(token, store=store)
+    assert (first.jti, first.action) == (TOKEN_JTI, "hold")
     assert len(store) == 1
-    assert consume_refused_reason(again, store=store) == "replayed"
+    with pytest.raises(Refused) as info:
+        arrive(token, store=store)
+    assert info.value.reason == "replayed"
+    consume_at(first, store=store)
+    assert consume_refused_reason(first, store=store) == "replayed"
+
+
+def test_refused_at_consume_then_posted_again_is_replayed() -> None:
+    """A Hold refused at consume time (G09: the staff connection dropped) cannot be posted again within its
+    60 s: the second arrival is capability_replayed, because the first arrival already reserved the jti."""
+    store = MemoryJtiStore(clock=lambda: NOW)
+    token = mint(payload())
+    queued = arrive(token, store=store)
+    gone = live_with(staff_identity=None)
+    assert consume_refused_reason(queued, live=gone, store=store) == "binding_mismatch"
+    with pytest.raises(Refused) as info:
+        arrive(token, store=store)
+    assert info.value.reason == "replayed"
+
+
+def test_binding_is_refused_before_a_stale_epoch_or_action() -> None:
+    """Arrival order: another call's capability is 403 (binding_mismatch) even though its epoch and its action
+    would also be refused later, at consume time."""
+    token = mint(payload(room=OTHER_ROOM, call_key=OTHER_ROOM, epoch=2, action="resume"))
+    assert refused_reason(token) == "binding_mismatch"
 
 
 def test_queued_claims_carry_exp() -> None:

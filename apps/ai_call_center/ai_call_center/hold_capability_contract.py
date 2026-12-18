@@ -59,7 +59,8 @@ TTL_DEFAULT_S = 60
 TTL_MAX_S = 120
 LEEWAY_S = 5
 
-KEY_FILE_CONF = "ai_call_center_hold_signing_key_file"
+KEY_FILE_CONF = "ai_call_center_call_action_key_file"
+KEY_FILE_ENV = "ACC_CALL_ACTION_KEY_FILE"  # the worker reads the same key file from this environment variable
 MIN_KEY_BYTES = 32
 
 # The LiveKit room name without anchors; use fullmatch. Schema form: "^" + ROOM_PATTERN + "$".

@@ -117,3 +117,12 @@ def test_action_events_cover_every_action() -> None:
     app = load_app_contract()
     assert set(app.ACTION_EVENTS) == set(app.ACTIONS)
     assert app.ACTION_EVENTS["hang_up"] == "cap.hang_up"
+
+
+def test_key_file_names_match() -> None:
+    """The Frappe issuer reads the key file named by site config key ``KEY_FILE_CONF`` and the worker reads
+    it from the environment variable ``KEY_FILE_ENV`` (hold-capability.md section 3): both must name the same
+    file, so a deploy that follows the contract finds the key on both sides."""
+    app = load_app_contract()
+    assert app.KEY_FILE_CONF == "ai_call_center_call_action_key_file"
+    assert hold_capability.KEY_FILE_ENV == app.KEY_FILE_ENV == "ACC_CALL_ACTION_KEY_FILE"
