@@ -343,7 +343,7 @@ export function assertAhLedgerShape(state) {
 
 function withAhLedger(path, { refuseHalt }, fn) {
   if (!existsSync(path)) throw new Error("call counter file does not exist; refusing");
-  if (refuseHalt && existsSync(haltPathFor(path))) throw new Error("campaign halted (halt marker present); refusing");
+  if (refuseHalt && existsSync(haltPathFor(path))) throw new CampaignHalted("campaign halted (halt marker present); refusing");
   const release = acquireLock(path);
   try {
     const state = readCounter(path);
@@ -765,6 +765,8 @@ export function finalizeAhReservation(path, reservationId, { status, rule = null
       delete next.owner_resolution;
     }
     writeLedger(path, next);
+    // Spec 3.4: a ceiling breach also writes the halt marker, after the ledger write, so the owner must review it.
+    if (halt?.kind === "ceiling-breach") writeHaltMarker(path, { reason: "ceiling-breach", reservation_id: reservationId, call: held.call });
     return { call: entry.call, minutes: m, usd, status: entry.status, minutesUsed: next.minutes_used, estCostUsd: newEst, halt: halt?.kind ?? null };
   });
 }

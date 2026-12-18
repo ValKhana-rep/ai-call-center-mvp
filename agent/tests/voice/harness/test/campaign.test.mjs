@@ -1008,6 +1008,7 @@ test("Sol r12 finding 1: AH-01 measured at US$3.00 is above C, so the campaign h
   const s = readCounter(path);
   assert.equal(s.est_cost_usd, roundUsd(3.0 + 0.02), "charged the measured cost plus the shared reserve, in one write");
   assert.equal(s.history[0].usage_reconciled, true, "one write: the entry is never left unreconciled");
+  assert.ok(existsSync(haltPathFor(path)), "spec 3.4: the ceiling breach also writes the halt marker");
   assert.throws(() => reserve(path, { callId: "AH-02", round: 1, worstCaseSeconds: 360 }), CampaignHalted);
 });
 
