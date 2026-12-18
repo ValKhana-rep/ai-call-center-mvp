@@ -373,7 +373,7 @@ def _appointments(rec: dict[str, Any], pre_t: dict[str, Any], post_t: dict[str, 
             }
         )
     for k in range(int(ap["new"])):
-        ev_name = f"EVT-N{k:04d}" if k < int(ev["new"]) else None
+        new_event: str | None = f"EVT-N{k:04d}" if k < int(ev["new"]) else None
         post_t["appointments"].append(
             {
                 "name": f"APPT-N{k:04d}",
@@ -381,7 +381,7 @@ def _appointments(rec: dict[str, Any], pre_t: dict[str, Any], post_t: dict[str, 
                 "modified": SITE_START,
                 "status": ap.get("status", "Open"),
                 "scheduled_time": "2026-12-18 06:00:00.000000",
-                "calendar_event": ev_name,
+                "calendar_event": new_event,
                 "ai_service_code": "SVC-1",
             }
         )
