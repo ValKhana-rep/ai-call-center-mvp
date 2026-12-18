@@ -1665,6 +1665,7 @@ def test_a_failure_after_the_change_prints_the_flow_rollback_first(
     assert flow_at < out.index("rm -s -f flow-server", flow_at) < overlay_at
     assert out.index("compose.acc-demo.yaml.before", overlay_at) > overlay_at
 
+
 # ---- Hub header overlay (deploy/hub-https/RUNBOOK.md, section 3a(b))
 #
 # refresh.sh and create-site.sh carry the same block (BEGIN/END markers). It sets
