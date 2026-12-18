@@ -414,7 +414,7 @@ class Loader:
 
     @staticmethod
     def _contact_name(g: dict[str, Any]) -> str:
-        return g["contact_name"] if g["customer_type"] == "Company" else g["customer_name"]
+        return str(g["contact_name"] if g["customer_type"] == "Company" else g["customer_name"])
 
     # --- historic CRM Leads (staff-entered seed rows; ai_created is never set)
     def _lead(self, lead: dict[str, Any]) -> None:

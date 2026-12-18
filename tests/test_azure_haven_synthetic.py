@@ -119,9 +119,9 @@ def test_appointment_slots_are_unique_on_the_grid_and_inside_the_spa_day(
         assert 1 <= offset <= 13
         assert start in azs.GRID
     for index, a in enumerate(fx["appointments"]):
-        start = azs.appointment_start(index, WINDOW)
-        end = start + dt.timedelta(minutes=TREATMENTS[a["treatment_code"]]["minutes"])
-        assert start.time() >= azs.SPA_OPEN and end.time() <= azs.SPA_CLOSE
+        slot_start = azs.appointment_start(index, WINDOW)
+        slot_end = slot_start + dt.timedelta(minutes=TREATMENTS[a["treatment_code"]]["minutes"])
+        assert slot_start.time() >= azs.SPA_OPEN and slot_end.time() <= azs.SPA_CLOSE
 
 
 def test_validation_catches_a_wrong_count(fx: dict[str, Any]) -> None:
