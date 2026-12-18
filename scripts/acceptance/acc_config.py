@@ -42,7 +42,8 @@ DEFAULT_FRONTEND_SERVICE = "frontend"
 DEFAULT_BACKEND_SERVICE = "backend"
 # Compose services the deployment defines that are NOT the model-calling agent worker (frappe_docker
 # v4.2.0 ``compose.yaml`` plus the ``compose.mariadb.yaml`` / ``compose.redis.yaml`` overrides in
-# ``deploy/README.md`` section 3, and ``deploy/compose/compose.n8n.yaml``). ``model-outage`` refuses
+# ``deploy/README.md`` section 3, and ``deploy/compose/compose.n8n.yaml`` and
+# ``deploy/compose/compose.flow-server.yaml``). ``model-outage`` refuses
 # any of them as ``ACC_WORKER_SERVICE``, so a mistyped service can never make it stop the database
 # or the web tier. Beyond this list ``ACC_WORKER_SERVICE`` is operator-trusted configuration.
 NON_WORKER_SERVICES = frozenset(
@@ -59,6 +60,7 @@ NON_WORKER_SERVICES = frozenset(
         "redis-cache",
         "redis-queue",
         "n8n",
+        "flow-server",
     }
 )
 ALLOW_HTTP_VAR = "ACC_ALLOW_HTTP"

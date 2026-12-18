@@ -20,6 +20,12 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ENV_FILE="${ENV_FILE:-${REPO_ROOT}/deploy/compose/.env}"
 FRAPPE_DOCKER_DIR="${FRAPPE_DOCKER_DIR:-/opt/frappe_docker}"
 SITE_NAME="${SITE_NAME:-demo-clinic.localhost}"
+# Compose project the stack runs under (dc.sh uses acc-demo, Preview acc-preview). Default: the historical name.
+COMPOSE_PROJECT="${COMPOSE_PROJECT:-frappe}"
+if ! [[ "${COMPOSE_PROJECT}" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+  echo "Error: COMPOSE_PROJECT must match ^[a-z0-9][a-z0-9_-]*\$ (got a value that does not)" >&2
+  exit 1
+fi
 # MariaDB host scope for the site's DB user. Must cover the backend containers' addresses on the
 # Compose network; the default matches Docker's default bridge pools (172.17.0.0/16-172.31.0.0/16).
 DB_USER_HOST_SCOPE="${DB_USER_HOST_SCOPE:-172.%.%.%}"
@@ -34,12 +40,13 @@ echo "=== Preflight: frappe_docker checkout used by Compose ==="
 python3 "${REPO_ROOT}/deploy/lib/pins.py" verify-frappe-docker "${FRAPPE_DOCKER_DIR}"
 
 FRAPPE_COMPOSE=(
-  docker compose -p frappe
+  docker compose -p "${COMPOSE_PROJECT}"
   --env-file "${ENV_FILE}"
   -f "${FRAPPE_DOCKER_DIR}/compose.yaml"
   -f "${FRAPPE_DOCKER_DIR}/overrides/compose.mariadb.yaml"
   -f "${FRAPPE_DOCKER_DIR}/overrides/compose.redis.yaml"
   -f "${REPO_ROOT}/deploy/compose/compose.pins.yaml"
+  -f "${REPO_ROOT}/deploy/compose/compose.flow-server.yaml"
   -f "${REPO_ROOT}/deploy/compose/compose.noproxy-local.yaml"
 )
 # BEGIN hub-https header overlay (identical block in deploy/refresh.sh and deploy/create-site.sh; the tests compare them)
@@ -60,6 +67,12 @@ fi
 # END hub-https header overlay
 FRAPPE_COMPOSE+=("${HDR_OVERLAY_ARGS[@]}")
 backend() { "${FRAPPE_COMPOSE[@]}" exec -T backend "$@"; }
+
+echo "=== Preflight: compose project ${COMPOSE_PROJECT} (COMPOSE_PROJECT) ==="
+if [ -z "$("${FRAPPE_COMPOSE[@]}" ps -q backend)" ]; then
+  echo "Error: no running backend in compose project ${COMPOSE_PROJECT}; set COMPOSE_PROJECT" >&2
+  exit 1
+fi
 
 echo "=== Preflight: common_site_config.json must not pre-answer new-site prompts ==="
 backend cat sites/common_site_config.json | python3 -c '
@@ -190,6 +203,36 @@ fi
 if [ -n "${common_plan}" ]; then rt_common_state=updated; else rt_common_state=unchanged; fi
 if [ -n "${site_plan}" ]; then rt_site_state=updated; else rt_site_state=unchanged; fi
 echo "Realtime settings: common ${rt_common_state}, site socketio_port ${rt_site_state}"
+
+# Flow daemon settings (deploy/README.md section 14). The daemon runs in the flow-server service only, so every
+# other container must treat it as supervised (no local start). Its callback goes to the backend service.
+# Preflight first: a local daemon that answers is never handed over here (flow-cutover.sh does that, with a drain
+# and a callback migration). The backend must mount the flow-runtime volume (it comes from the flow-server layer).
+echo "=== Flow daemon settings (flow-server service) ==="
+flow_status_out="$(backend bench flow-server status 2>/dev/null || true)"
+# key=value lines with sentinels, so an unset key is still a line (a bare command substitution would lose it)
+flow_conf="$(backend cat sites/common_site_config.json | python3 -c '
+import json, sys
+conf = json.load(sys.stdin)
+print("manager=" + str(conf.get("flow_server_manager") or "unset"))
+print("url=" + str(conf.get("flow_server_url") or "unset"))
+')"
+flow_manager="$(sed -n 's/^manager=//p' <<<"${flow_conf}")"
+flow_url="$(sed -n 's/^url=//p' <<<"${flow_conf}")"
+if [[ "${flow_status_out}" == "flow server running on "* ]] && [ "${flow_manager}" != supervisor ]; then
+  echo "Error: a local Flow daemon is running; run deploy/flow-cutover.sh (deploy/README.md section 14) instead" >&2
+  exit 1
+fi
+backend_cid="$("${FRAPPE_COMPOSE[@]}" ps -q backend)"
+flow_mount="$(docker inspect "${backend_cid}" --format '{{range .Mounts}}{{if eq .Destination "/home/frappe/frappe-bench/flow-server"}}{{.Name}}{{end}}{{end}}')"
+if [ "${flow_mount}" != "${COMPOSE_PROJECT}_flow-runtime" ]; then
+  echo "Error: the backend does not mount ${COMPOSE_PROJECT}_flow-runtime; recreate the app services with compose.flow-server.yaml first" >&2
+  exit 1
+fi
+if [ "${flow_manager}" != supervisor ]; then backend bench set-config -g flow_server_manager supervisor; fi
+if [ "${flow_url}" != "http://backend:8000" ]; then backend bench set-config -g flow_server_url http://backend:8000; fi
+# flow-server depends on the configurator and redis-queue; with them in place it starts here, before the migrate.
+"${FRAPPE_COMPOSE[@]}" up -d --wait flow-server
 
 backend bench --site "${SITE_NAME}" migrate
 backend bench --site "${SITE_NAME}" version
