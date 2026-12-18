@@ -616,6 +616,7 @@ class FakeAppointment:
     cancel_reason: str | None = None
     calendar_event_id: str | None = None
     assigned_to: str | None = None  # agent/staff assignment: never set from request input
+    desk_made: bool = False  # made in Desk without a treatment code: service_code is null
 
 
 @dataclass
@@ -838,7 +839,7 @@ def _get_my_appointments(call: Call) -> Result:
         {
             "appointment_id": appointment.appointment_id,
             "starts_at": rfc3339(slot.starts_at),
-            "service_code": slot.service_code,
+            "service_code": None if appointment.desk_made else slot.service_code,
             "version": appointment.version,
         }
         for _starts, appointment, slot in rows[:20]

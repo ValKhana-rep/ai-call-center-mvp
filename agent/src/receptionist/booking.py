@@ -255,15 +255,22 @@ def _appointments_data(data: dict[str, Any]) -> dict[str, Any] | None:
     truncated = data.get("truncated")
     if not isinstance(items, list) or not isinstance(truncated, bool):
         return None
-    appointments: list[dict[str, str]] = []
+    appointments: list[dict[str, str | None]] = []
     for item in items[:APPOINTMENT_LIST_LIMIT]:
         if not isinstance(item, dict):
             return None
         appointment_id = _text(item.get("appointment_id"), ID_MAX)
         starts = _timestamp(item.get("starts_at"))
-        service_code = _text(item.get("service_code"), ID_MAX)
+        # A Desk-made appointment has no treatment code: null is valid, a malformed code is not.
+        raw_code = item.get("service_code")
+        service_code = None if raw_code is None else _text(raw_code, ID_MAX)
         version = _text(item.get("version"), VERSION_MAX)
-        if appointment_id is None or starts is None or service_code is None or version is None:
+        if (
+            appointment_id is None
+            or starts is None
+            or version is None
+            or (raw_code is not None and service_code is None)
+        ):
             return None
         appointments.append(
             {

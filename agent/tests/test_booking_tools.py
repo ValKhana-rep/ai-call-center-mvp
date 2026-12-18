@@ -1416,6 +1416,25 @@ async def test_get_my_appointments_invalid_date_not_sent(
     assert paths(site) == []
 
 
+async def test_get_my_appointments_lists_desk_made_appointment_with_null_service_code(
+    runtime: BookingRuntime, site: FakeSite, client: FrappeClient
+) -> None:
+    verify(client, site)
+    desk_slot = booking_slot(SLOT_DEC3_1100, "2026-12-03", 11)
+    site.slots[desk_slot.slot_id] = desk_slot
+    site.appointments["APP-DESK"] = FakeAppointment(
+        "APP-DESK", desk_slot.slot_id, CONTACT, OWN_VERSION, desk_made=True
+    )
+
+    result = loads(await runtime.tools.get_my_appointments())
+    assert result["status"] == "ok"
+    assert result.get("code") is None
+    by_id = {a["appointment_id"]: a for a in result["data"]["appointments"]}
+    assert by_id["APP-DESK"]["service_code"] is None
+    assert by_id["APP-DESK"]["version"] == OWN_VERSION
+    assert by_id[OWN_APPOINTMENT]["service_code"] == SERVICE
+
+
 async def test_get_my_appointments_own_open_future_date_filter_and_reschedule(
     runtime: BookingRuntime, site: FakeSite, client: FrappeClient
 ) -> None:
