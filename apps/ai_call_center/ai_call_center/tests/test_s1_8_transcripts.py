@@ -36,7 +36,7 @@ DOCTYPE = "AI Call Transcript"
 POINTER = "Call transcript stored with restricted access: AI Call Transcript "
 TP_CALL_LOG = "TP Call Log"
 STAFF_MARKER = "[staff segment not transcribed]"
-CANARY_OTHER = "canaryotherbodyt2c"  # the body of a second transcript, read by a format that loads it (T2c)
+CANARY_OTHER = "canary other body tee two see"  # the body of a second transcript, read by a format that loads it (T2c)
 FORMAT = "AI Call Transcript T2c Canary"
 CARD = "4111 1111 1111 1111"
 NOT_LUHN = "4111 1111 1111 1112"
@@ -69,6 +69,9 @@ class TranscriptTestCase(CallTestCase):
 		super().setUp()
 		self.since = add_to_date(now_datetime(), seconds=-5)
 		self.addCleanup(self.remove_transcripts)
+
+	def stored(self) -> str:
+		return self.stored_with("hi")
 
 	def remove_transcripts(self) -> None:
 		frappe.db.rollback()
@@ -180,8 +183,9 @@ class TestTranscriptRecord(TranscriptTestCase):
 	def test_store_once_per_session(self) -> None:
 		session_id, session = self.session()
 		key = unique("key")
-		first = self.recorded(session, key=key)
-		self.assertEqual(self.recorded(session, key=key), first)  # same key replays the stored result
+		call_key = new_call_key()  # a replay is the same request: the same key AND the same body
+		first = self.recorded(session, key=key, call_key=call_key)
+		self.assertEqual(self.recorded(session, key=key, call_key=call_key), first)  # same key replays the stored result
 		self.assertError(self.record(session), 403, "policy_refused")  # a second call: transcript_already_stored
 		frappe.db.rollback()
 		self.assertEqual(frappe.db.count(DOCTYPE, {"ai_session": session_id}), 1)
@@ -257,7 +261,8 @@ class TestTranscriptRecord(TranscriptTestCase):
 
 	def test_truncation_drops_oldest_guest_and_ai_segments(self) -> None:
 		session_id, session = self.session()
-		lines = [("guest", f"{index:04d}" + "x" * 1796) for index in range(150)]  # about 270 KB: over 256 KiB
+		# Words and spaces only: the server redacts long letter-digit runs and 4+ digit runs, which would shrink the body.
+		lines = [("guest", ("lorem ipsum dolor " * 100)[:1800]) for _ in range(150)]  # about 270 KB: over 256 KiB
 		self.recorded(session, segments=self.segments(*lines, ("marker", "[call ended: guest_hangup]")))
 		row = self.transcript_of(session_id)
 		self.assertEqual(row.truncated, 1)
@@ -335,9 +340,6 @@ class TestTranscriptRecord(TranscriptTestCase):
 
 
 class TestTranscriptReaders(TranscriptTestCase):
-	def stored(self) -> str:
-		return self.stored_with("hi")
-
 	def test_t1_doctype_shape(self) -> None:
 		meta = frappe.get_meta(DOCTYPE)
 		for name in ("chat_context", "segments"):
