@@ -80,6 +80,7 @@ class CallSupervisor:
         self._floor = FloorController(ports.floor, self._identity_for)
         self._lock = asyncio.Lock()
         self._ai: AISession | None = None
+        self._recovery_seq = 0
         self._tasks: set[asyncio.Task[Any]] = set()
         self._timer: asyncio.TimerHandle | None = None
         self._admissions_closed = False
@@ -95,6 +96,10 @@ class CallSupervisor:
     @property
     def machine(self) -> CallStateMachine:
         return self._machine
+
+    @property
+    def ai_session(self) -> AISession | None:
+        return self._ai
 
     @property
     def done(self) -> asyncio.Event:
@@ -293,15 +298,33 @@ class CallSupervisor:
         self._ai = session
 
     async def _start_recovery_session(self) -> None:
+        self._recovery_seq += 1
+        seq = self._recovery_seq
         # Pending grants die before any session can speak again (invariant 5).
         try:
             await self._ports.revoke_pending_grants()
-            self._ai = await self._ports.start_ai_session()
+            session = await self._ports.start_ai_session()
         except Exception as exc:
             logger.warning("recovery session did not start (%s)", type(exc).__name__)
             self._ports.audit("recovery.start_failed")
-            await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))
+            if seq == self._recovery_seq and not self._machine.ended:
+                await self.submit(self._event(cc.EVENT_RECOVERY_FAILED))
             return
+        if (
+            seq != self._recovery_seq
+            or self._machine.ended
+            or self._machine.state not in cc.RECOVERY_STATES
+        ):
+            # A start that finished after its timeout (T66), a refusal or the call's end: it never
+            # speaks.
+            self._ports.audit("recovery.late_session_closed")
+            try:
+                await session.aclose()
+            except Exception as exc:
+                logger.warning("late recovery session close failed (%s)", type(exc).__name__)
+            await self._ports.unpublish_ai_audio()
+            return
+        self._ai = session
         await self.submit(self._event(cc.EVENT_RECOVERY_READY))
 
     # -- participants --------------------------------------------------------------------------

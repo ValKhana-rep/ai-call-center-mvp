@@ -242,6 +242,10 @@ class Receptionist(Agent):
         clock: Clock = utc_now,
         business_timezone: str = DEFAULT_BUSINESS_TIMEZONE,
         handoff_enabled: bool = True,
+        chat_ctx: llm.ChatContext | None = None,
+        extra_instructions: str = "",
+        greet: bool = True,
+        on_escalation: Callable[[str, str, str | None], None] | None = None,
     ) -> None:
         # The date section is built here, once per call session, from the clock: never at import
         # or worker startup (a worker that stays up overnight must state each call's own date).
@@ -250,10 +254,19 @@ class Receptionist(Agent):
             + "\n"
             + date_instructions(clock(), business_timezone)
         )
+        if extra_instructions:
+            instructions += "\n" + extra_instructions
         if model is None:
-            super().__init__(instructions=instructions)
-        else:
+            if chat_ctx is None:
+                super().__init__(instructions=instructions)
+            else:
+                super().__init__(instructions=instructions, chat_ctx=chat_ctx)
+        elif chat_ctx is None:
             super().__init__(instructions=instructions, llm=model)
+        else:
+            super().__init__(instructions=instructions, llm=model, chat_ctx=chat_ctx)
+        self._greet = greet
+        self._on_escalation = on_escalation
         self._frappe = frappe
         self._clock = clock
         self._handoff_enabled = handoff_enabled
@@ -311,7 +324,9 @@ class Receptionist(Agent):
         return CallerChannel(entry, confirmation, caller_identity, notify=notify)
 
     async def on_enter(self) -> None:
-        self.session.generate_reply(instructions=GREETING_INSTRUCTIONS)
+        # A recovery session does not greet again: its ai.say:recovery line speaks instead.
+        if self._greet:
+            self.session.generate_reply(instructions=GREETING_INSTRUCTIONS)
 
     @function_tool
     async def search_kb(self, query: str) -> str:
@@ -353,7 +368,7 @@ class Receptionist(Agent):
             existing_ticket_id: Only when the caller refers to one of their own existing
                 tickets; leave empty otherwise.
         """
-        return await tools.escalate(
+        result = await tools.escalate(
             self._frappe,
             self._keys,
             request_type,
@@ -362,6 +377,8 @@ class Receptionist(Agent):
             warm_tickets=self._warm_tickets,
             handoff_enabled=self._handoff_enabled,
         )
+        self._note_escalation(str(request_type), summary)
+        return result
 
     async def _escalate_without_handoff(
         self,
@@ -384,7 +401,7 @@ class Receptionist(Agent):
             existing_ticket_id: Only when the caller refers to one of their own existing
                 tickets; leave empty otherwise.
         """
-        return await tools.escalate(
+        result = await tools.escalate(
             self._frappe,
             self._keys,
             request_type,
@@ -393,6 +410,23 @@ class Receptionist(Agent):
             warm_tickets=self._warm_tickets,
             handoff_enabled=False,
         )
+        self._note_escalation(str(request_type), summary)
+        return result
+
+    def _note_escalation(self, request_type: str, summary: str) -> None:
+        """Tell the recovery context about an escalation (S1-5). Never changes the tool result."""
+        if self._on_escalation is None:
+            return
+        try:
+            booking_action: str | None = None
+            confirmation = self.customer_confirmation
+            if confirmation is not None:
+                view = confirmation.pending()
+                if view is not None:
+                    booking_action = str(view.action)
+            self._on_escalation(request_type, summary, booking_action)
+        except Exception as exc:
+            logger.warning("escalation note failed (%s)", type(exc).__name__)
 
     @function_tool
     async def verify_customer(self, contact_ref: str) -> str:
