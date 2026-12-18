@@ -344,6 +344,7 @@ Responses of covered methods on the served routes that the boundary handles in i
 | `ai_call_center.api.ticket.escalate` | yes (kind `ticket.escalate`) | exactly one `ticket.escalated` | KB-TKT (new or existing ticket alike) |
 | `ai_call_center.api.ticket.assign_ticket` | yes (kind `ticket.assign_ticket`) | exactly one `ticket.assigned` | KB-TKT (policy-owned routing; approved management execution: NOD-02) |
 | `ai_call_center.api.calls.log_call` | yes (kind `calls.log_call`) | — | CALL-01: `AI Trusted Runtime` only, bound `X-AI-Session` this runtime started (`owner`); one `TP Call Log` per session (§2.3) |
+| `ai_call_center.api.calls.record_call_event` | no | — | S1-10 (events.md §3): `AI Trusted Runtime` only, bound `X-AI-Session`, `runtime_only`; unkeyed, deduped on call key and `seq`; writes one `AI Action Log` row (`action` `call.lifecycle`, permanent retention, no personal data); never `AI Event Delivery` or `AI Operation Event` |
 | `ai_call_center.api.handoff.request_grant` | no | — | HANDOFF-01: staff roles `Agent`/`Agent Manager` under their own credential, no AI session; issues a hash-stored single-use grant (§1.10) |
 | `ai_call_center.api.handoff.release` | no | — | P2 staff join: staff roles `Agent`/`Agent Manager` under their own credential, no AI session; revokes the ONE pending grant the caller names (`ticket_id`, `grant_id`) so another eligible staff user can claim the call (§1.10) |
 | `ai_call_center.api.handoff.list_pending` | no | — | HANDOFF-01: `AI Trusted Runtime` only, bound `X-AI-Session` (§1.10) |

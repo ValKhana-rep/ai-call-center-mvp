@@ -872,3 +872,9 @@ New pilot defaults (subject to owner review): synthetic verification/approval ex
 - Review fixes: the `bench` fallback runs the demo-site assertion and must list the same newest AI Sessions (name and creation, read-only, nothing written) as the HTTP read-back before its values count (round 2); unreadable holiday rows are INDETERMINATE; evidence never carries exception messages, unexpected Event names or unmasked Appointment names.
 - `README.md`: Hub runs with system `python3`; slot plan on free 2026-12-15 slots.
 - Tests (`tests/test_acceptance_hub_fixes.py`): encoding, 403 fallback, indeterminate paths and crash evidence; the fake site now rejects unencoded URLs as `http.client` does.
+
+## AI receptionist: call lifecycle events (S1-10, contract `acc-receptionist/1`)
+
+- `calls.record_call_event` (trusted runtime, unkeyed, deduped on call key and `seq`) writes one `AI Action Log` row per lifecycle event (`action` `call.lifecycle`). No `AI Event Delivery` or `AI Operation Event` rows, no personal data, append-only, permanent retention.
+- MIS-02: `ai_actions_audited` excludes `call.lifecycle`; new call-lifecycle KPIs (time to staff join, hold time, recovery, abandon, unanswered, escalated-and-joined and escalated-and-unanswered); `call_logs` counts TP Call Log only.
+- Council C5: `interaction.completed` removed from the `AI Event Delivery` and `AI Operation Event` Select options.

@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 import frappe
 from frappe.utils import escape_html, get_system_timezone
 
-from ai_call_center import call_redaction, journal, sessions
+from ai_call_center import call_redaction, journal, lifecycle, sessions
 from ai_call_center.api.session import choice
 from ai_call_center.boundary import (
 	Field,
@@ -37,6 +37,7 @@ from ai_call_center.boundary import (
 	PolicyRefused,
 	ai_method,
 	current_request,
+	log_action,
 	text,
 	trusted_write,
 )
@@ -240,3 +241,99 @@ def log_call(
 		),
 		events=EVENTS,
 	)
+
+
+# --- S1-10: call lifecycle events (docs/receptionist/contracts/events.md) ----------------------------
+
+
+
+
+def _seq(value: Any) -> int:
+	"""Integer >= 1 (events.md §3): a bool, a string or a float is refused."""
+	if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 2**31 - 1:
+		raise InvalidRequest("field_type")
+	return value
+
+
+def _data(value: Any) -> dict[str, Any]:
+	if not isinstance(value, dict):
+		raise InvalidRequest("field_type")
+	return value
+
+
+def _session_ticket(session_id: str) -> str | None:
+	"""The HD Ticket this session last committed an operation on, or None (server-derived, never input)."""
+	return frappe.db.get_value(
+		"AI Operation",
+		{"session_id": session_id, "status": "committed", "target_doctype": "HD Ticket"},
+		"target_name",
+		order_by="creation desc",
+	)
+
+
+def record_event(
+	session_id: str, event: str, seq: int, at: datetime, data: dict[str, Any]
+) -> dict[str, Any]:
+	"""Write one lifecycle row for the bound session (events.md §3), or nothing if this ``seq`` is recorded.
+
+	The ``AI Session`` row lock serializes concurrent writes of one call, so the duplicate check and the
+	insert are one step. Writes only ``AI Action Log`` (through ``boundary.log_action``); never
+	``events.py``, ``delivery.py``, ``AI Operation`` or ``AI Operation Event``.
+	"""
+	lifecycle.check_data(event, data)
+	if at > sessions.utcnow().replace(tzinfo=UTC) + timedelta(seconds=lifecycle.FUTURE_SKEW_SECONDS):
+		raise InvalidRequest("event_at_in_future")
+	locked = frappe.db.get_value(
+		sessions.SESSION_DOCTYPE, session_id, ["external_session_ref"], as_dict=True, for_update=True
+	)
+	if not locked or not locked.external_session_ref:
+		raise InternalError("session_not_bound")
+	call_key = str(locked.external_session_ref)
+	correlation = lifecycle.correlation_id(call_key, seq)
+	if frappe.db.exists(
+		"AI Action Log", {"action": lifecycle.LIFECYCLE_ACTION, "correlation_id": correlation}
+	):
+		return {"recorded": False, "event": event, "seq": seq}
+	req = current_request()
+	payload = lifecycle.details(
+		event=event,
+		call_key=call_key,
+		seq=seq,
+		at=at.isoformat(),
+		ticket=_session_ticket(session_id),
+		data=data,
+	)
+	if len(lifecycle.serialize(payload).encode("utf-8")) > lifecycle.MAX_DETAILS_BYTES:
+		raise InternalError("lifecycle_details_too_large")
+	log_action(
+		action=lifecycle.LIFECYCLE_ACTION,
+		role=req.role if req else "",
+		result_code="ok",
+		outcome="success",
+		reason=event,
+		target_doctype=sessions.SESSION_DOCTYPE,
+		target_name=session_id,
+		correlation_id=correlation,
+		details=payload,
+	)
+	return {"recorded": True, "event": event, "seq": seq}
+
+
+@ai_method(
+	roles=(sessions.AI_TRUSTED_RUNTIME,),
+	methods=("POST",),
+	fields={
+		"event": choice(lifecycle.RECORDED_EVENTS),
+		"seq": Field(_seq, required=True),
+		"at": _timestamp(),
+		"data": Field(_data, required=True),
+	},
+	session=sessions.REQUIRED,
+	runtime_only=True,
+)
+def record_call_event(event: str, seq: int, at: datetime, data: dict[str, Any]) -> dict[str, Any]:
+	"""Record one lifecycle event of this session's call (unkeyed; deduped on call key and seq)."""
+	req = current_request()
+	if req is None or not req.session_id:
+		raise InternalError("session_not_bound")  # unreachable: session=REQUIRED binds or refuses
+	return record_event(req.session_id, event, seq, at, data)
