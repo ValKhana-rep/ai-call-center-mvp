@@ -22,6 +22,7 @@ const WAV_DIR = fileURLToPath(new URL("../../wavs/", import.meta.url));
 const ROOT = new URL("../../../../../", import.meta.url);
 const EXPECTED = fileURLToPath(new URL("docs/receptionist/contracts/expected-records.json", ROOT));
 const CONTRACT_MD = fileURLToPath(new URL("docs/receptionist/contracts/dom-contract.md", ROOT));
+const RUN_CALL = fileURLToPath(new URL("../run-call.mjs", import.meta.url));
 const DESK_JS = fileURLToPath(new URL("apps/ai_call_center/ai_call_center/public/js/desk_call_panel.js", ROOT));
 const expected = JSON.parse(readFileSync(EXPECTED, "utf8"));
 
@@ -181,6 +182,16 @@ describe("scenario format (ui: wren)", () => {
 });
 
 describe("admission and call token", () => {
+  test("T-A8c connectWren mints kind rerun when --rerun-of is set, protocol otherwise", () => {
+    const src = readFileSync(RUN_CALL, "utf8");
+    assert.match(src, /kind: args\.rerunOf \? "rerun" : "protocol",/, "connectWren picks the kind from args.rerunOf");
+    assert.doesNotMatch(src, /kind: "protocol",\s*\n\s*maxCallS: scenario\.max_seconds/, "no hardcoded protocol kind");
+    const key = randomBytes(32);
+    const base = { key, run: "acc-ah-protocol-r1-20261218", round: 1, scenario: "AH-02", maxCallS: 360, now: () => 1798761600000, jti: "abcdefghijklmnopqrstuv" };
+    assert.doesNotThrow(() => mintAdmission({ ...base, kind: "rerun" }));
+    assert.doesNotThrow(() => mintAdmission({ ...base, kind: "protocol" }));
+  });
+
   test("T-A8 mintAdmission: header, claims, HMAC and refusals", () => {
     const key = randomBytes(32);
     const fixed = () => 1798761600000;

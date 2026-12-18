@@ -643,7 +643,7 @@ async function main(args) {
           run,
           round,
           scenario: scenario.id,
-          kind: "protocol",
+          kind: args.rerunOf ? "rerun" : "protocol",
           maxCallS: scenario.max_seconds,
         }),
         fillUrl: async () => {},

@@ -49,7 +49,9 @@ def _empty() -> dict[str, list[dict[str, Any]]]:
     return {key: [] for key in ah.AH_KEYS}
 
 
-def _snap(label: str, pair: tuple[str, str], tables: dict[str, list[dict[str, Any]]]) -> dict:
+def _snap(
+    label: str, pair: tuple[str, str], tables: dict[str, list[dict[str, Any]]]
+) -> dict[str, Any]:
     filled = {key: [_fill(key, r) for r in tables.get(key, [])] for key in ah.AH_KEYS}
     return {
         "schema": ah.AH_SCHEMA,
@@ -98,7 +100,7 @@ def _session(**over: Any) -> dict[str, Any]:
     return row
 
 
-def _pair(scenario: str) -> tuple[dict, dict]:
+def _pair(scenario: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """A pre and post snapshot in which `scenario` passes every rule."""
     sc = ah._scenario_record(EXPECTED, scenario)
     rec = sc["records"]
@@ -265,7 +267,7 @@ def _pair(scenario: str) -> tuple[dict, dict]:
     return _snap("pre-run", PRE_PAIR, pre_t), _snap("post-hangup", POST_PAIR, post_t)
 
 
-def _appointments(rec: dict[str, Any], pre_t: dict, post_t: dict) -> None:
+def _appointments(rec: dict[str, Any], pre_t: dict[str, Any], post_t: dict[str, Any]) -> None:
     """Appointments and events the scenario's counts ask for. Moved ones start in the pre
     snapshot with the same duration; cancelled ones keep their time."""
     ap = rec["Appointment"]
@@ -321,7 +323,9 @@ def _appointments(rec: dict[str, Any], pre_t: dict, post_t: dict) -> None:
         )
 
 
-def _eval(pre: dict, post: dict, scenario: str, recipients: int = 1) -> dict[str, Any]:
+def _eval(
+    pre: dict[str, Any], post: dict[str, Any], scenario: str, recipients: int = 1
+) -> dict[str, Any]:
     return ah.evaluate_ah_check(
         scenario,
         CALL_KEY,
@@ -343,7 +347,7 @@ def _rule(result: dict[str, Any], name: str) -> bool:
 
 
 def _never_pair(*, session: bool = True, events: tuple[str, ...] = ("call.requested", "call.ended")
-                ) -> tuple[dict, dict]:
+                ) -> tuple[dict[str, Any], dict[str, Any]]:
     post_t = _empty()
     if session:
         post_t["sessions"].append(_session(outcome="ai_unavailable"))
@@ -458,21 +462,21 @@ def test_t_p3_each_scenario_passes(scenario: str) -> None:
 
 
 def _drop(key: str, pred: Callable[[dict[str, Any]], bool]) -> Callable[..., None]:
-    def run(post: dict, _exp: dict) -> None:
+    def run(post: dict[str, Any], _exp: dict[str, Any]) -> None:
         post["tables"][key] = [r for r in post["tables"][key] if not pred(r)]
 
     return run
 
 
 def _add(key: str, row: dict[str, Any]) -> Callable[..., None]:
-    def run(post: dict, _exp: dict) -> None:
+    def run(post: dict[str, Any], _exp: dict[str, Any]) -> None:
         post["tables"][key].append(_fill(key, row))
 
     return run
 
 
 def _mut_lifecycle_drop(reason: str) -> Callable[..., None]:
-    def run(post: dict, _exp: dict) -> None:
+    def run(post: dict[str, Any], _exp: dict[str, Any]) -> None:
         rows = post["tables"]["lifecycle"]
         idx = next(i for i, r in enumerate(rows) if r["reason"] == reason)
         del rows[idx]
@@ -480,21 +484,21 @@ def _mut_lifecycle_drop(reason: str) -> Callable[..., None]:
     return run
 
 
-def _mut_transcript_late(post: dict, _exp: dict) -> None:
+def _mut_transcript_late(post: dict[str, Any], _exp: dict[str, Any]) -> None:
     post["tables"]["transcripts"][0]["creation"] = "2026-12-18 05:09:00.000000"
 
 
-def _mut_pointer_missing(post: dict, _exp: dict) -> None:
+def _mut_pointer_missing(post: dict[str, Any], _exp: dict[str, Any]) -> None:
     post["tables"]["pointers"] = [
         p for p in post["tables"]["pointers"] if p["reference_name"] != CRM_NAME
     ]
 
 
-def _mut_ops_mismatch(post: dict, _exp: dict) -> None:
+def _mut_ops_mismatch(post: dict[str, Any], _exp: dict[str, Any]) -> None:
     post["tables"]["op_events"] = []
 
 
-def _mut_alert_subject(post: dict, exp: dict) -> None:
+def _mut_alert_subject(post: dict[str, Any], exp: dict[str, Any]) -> None:
     subject = ah._scenario_record(exp, "AH-07")["records"]["Notification Log (Alert)"]
     wrong = "waiting" if subject.get("subject") != "waiting" else "unanswered"
     for row in post["tables"]["notifications"]:
@@ -502,42 +506,42 @@ def _mut_alert_subject(post: dict, exp: dict) -> None:
             row["subject_kind"] = wrong
 
 
-def _mut_ticket_type(post: dict, exp: dict) -> None:
+def _mut_ticket_type(post: dict[str, Any], exp: dict[str, Any]) -> None:
     spec = ah._scenario_record(exp, "AH-08")["records"]["HD Ticket"]["ticket_type"]
     post["tables"]["tickets"][0]["ticket_type"] = "Booking" if spec != "Booking" else "Enquiry"
 
 
-def _mut_staff_segments(post: dict, _exp: dict) -> None:
+def _mut_staff_segments(post: dict[str, Any], _exp: dict[str, Any]) -> None:
     post["tables"]["transcripts"][0]["staff_segments"] = "9"
 
 
-def _mut_receiver_runtime(post: dict, _exp: dict) -> None:
+def _mut_receiver_runtime(post: dict[str, Any], _exp: dict[str, Any]) -> None:
     post["tables"]["tp_logs"][0]["receiver_sha"] = RUNTIME_SHA
 
 
-def _mut_live(post: dict, _exp: dict) -> None:
+def _mut_live(post: dict[str, Any], _exp: dict[str, Any]) -> None:
     post["tables"]["tickets"][0]["acc_call_live"] = "1"
 
 
-def _mut_second_tp(post: dict, _exp: dict) -> None:
+def _mut_second_tp(post: dict[str, Any], _exp: dict[str, Any]) -> None:
     post["tables"]["tp_logs"].append(_fill("tp_logs", {
         "name": "AI-CALL-OTHER", "creation": "2026-12-18 05:02:00.000000",
         "modified": SITE_END, "status": "Completed", "duration": "60",
         "receiver_sha": STAFF_SHA, "has_recording": "0"}))
 
 
-def _mut_stray_ticket(post: dict, _exp: dict) -> None:
+def _mut_stray_ticket(post: dict[str, Any], _exp: dict[str, Any]) -> None:
     post["tables"]["tickets"].append(_fill("tickets", {
         "name": "HD-0777", "creation": SITE_START, "modified": SITE_START,
         "acc_call_live": "0", "has_contact": "0"}))
 
 
-def _mut_no_staff_joined(post: dict, _exp: dict) -> None:
+def _mut_no_staff_joined(post: dict[str, Any], _exp: dict[str, Any]) -> None:
     rows = post["tables"]["lifecycle"]
     rows[:] = [r for r in rows if r["reason"] != "staff.joined"]
 
 
-MUTATIONS: list[tuple[str, str, Callable[[dict, dict], None], str]] = [
+MUTATIONS: list[tuple[str, str, Callable[[dict[str, Any], dict[str, Any]], None], str]] = [
     ("AH-02", "plus a new Appointment",
      _add("appointments", {"name": "APPT-X", "creation": SITE_START, "status": "Open",
                            "scheduled_time": "2026-12-18 06:00:00.000000"}),
@@ -571,7 +575,7 @@ MUTATIONS: list[tuple[str, str, Callable[[dict, dict], None], str]] = [
 @pytest.mark.parametrize(("scenario", "label", "mutate", "rule"), MUTATIONS,
                          ids=[m[1] for m in MUTATIONS])
 def test_t_p4_each_mutation_fails_its_named_rule(
-    scenario: str, label: str, mutate: Callable[[dict, dict], None], rule: str
+    scenario: str, label: str, mutate: Callable[[dict[str, Any], dict[str, Any]], None], rule: str
 ) -> None:
     pre, post = _pair(scenario)
     mutate(post, EXPECTED)
@@ -617,7 +621,7 @@ def test_t_p5_never_connected_with_a_new_ticket_fails() -> None:
 # ---- T-P6: session expiry is INCOMPLETE, not PASS and not FAIL -----------------------------
 
 
-def _expired_pair(**session_over: Any) -> tuple[dict, dict]:
+def _expired_pair(**session_over: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     pre, post = _pair("AH-01")
     post["tables"]["tp_logs"][0]["status"] = "In Progress"
     post["tables"]["transcripts"] = []
@@ -685,7 +689,7 @@ def test_t_p7_session_already_in_pre_fails() -> None:
 # ---- T-P8: the CLI and its exit codes -------------------------------------------------------
 
 
-def _write_pair(tmp_path: Path, pre: dict, post: dict | None) -> Path:
+def _write_pair(tmp_path: Path, pre: dict[str, Any], post: dict[str, Any] | None) -> Path:
     run = tmp_path / "run"
     snaps = run / "record-snapshots"
     snaps.mkdir(parents=True)
