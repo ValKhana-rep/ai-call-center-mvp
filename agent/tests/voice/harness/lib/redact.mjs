@@ -8,11 +8,10 @@ const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const URL_SPAN = /\b(?:https?|wss?):\/\/[^\s"']*/gi;
 // A file:// URL carries a local path, so it is a path, not a URL: everything after file:// is masked (to the closing quote or
 // the end of the line). The scheme stays visible: file://[PATH].
-// The span end follows the SURROUNDING quote: a double-quoted span ends at the next double quote; a single-quoted span ends at
-// a single quote followed by a delimiter (an apostrophe inside a file name, as in O'Connor, does not end it); an unquoted
-// span runs to the end of the line. (A URL never contains a raw double quote.)
+// The span end follows the SURROUNDING quote. Only a double-quoted span ends at the next double quote (a URL never contains a
+// raw double quote). Single-quoted and unquoted spans run to the end of the line: an apostrophe in a file name (O'Connor,
+// Bob',Notes) makes a single quote unreliable as a closing quote, so over-masking is accepted.
 const FILE_URL_DQ = /(?<=")file:\/\/[^"\r\n]*(?=")/gi;
-const FILE_URL_SQ = /(?<=')file:\/\/[^\r\n]*?(?='(?:\s|[,;)]|$))/gi;
 // The unquoted rule must not match a span the quoted rules already masked (its own replacement starts with file://[PATH]).
 const FILE_URL_FREE = /file:\/\/(?!\[PATH\])[^\r\n]*/gi;
 const PLACEHOLDER = /\u0000(\d+)\u0000/g;
@@ -52,7 +51,6 @@ export function makeRedactor(secretValues, { hidePaths = [] } = {}) {
     for (const s of secrets) out = replaceAll(out, s, "[REDACTED]");
     if (WHOLE_WIN.test(out)) { replacements += 1; return "[PATH]"; }
     out = out.replace(FILE_URL_DQ, () => { replacements += 1; return "file://[PATH]"; });
-    out = out.replace(FILE_URL_SQ, () => { replacements += 1; return "file://[PATH]"; });
     out = out.replace(FILE_URL_FREE, () => { replacements += 1; return "file://[PATH]"; });
     const urls = [];
     out = out.replace(URL_SPAN, (m) => { urls.push(m); return `\u0000${urls.length - 1}\u0000`; });

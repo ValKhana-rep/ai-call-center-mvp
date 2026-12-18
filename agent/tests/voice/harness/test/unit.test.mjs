@@ -2166,7 +2166,7 @@ test("file URL with an apostrophe and a space is masked whole in double quotes, 
   const sq = r.redact(`open '${url}' failed`);
   const bare = r.redact(`open ${url} failed`);
   assert.equal(dq, 'open "file://[PATH]" failed', "double-quoted: the span ends at the next double quote");
-  assert.equal(sq, "open 'file://[PATH]' failed", "single-quoted: the apostrophe inside does not end the span");
+  assert.equal(sq, "open 'file://[PATH]", "single-quoted: masked to the end of the line (over-masking is accepted)");
   assert.equal(bare, "open file://[PATH]", "unquoted: the span runs to the end of the line");
   for (const out of [dq, sq, bare]) assert.equal(/Connor|Private|Report/.test(out), false, "no path segment survives: " + out);
 });
@@ -2175,4 +2175,22 @@ test("file URL with an apostrophe and a space is masked whole in double quotes, 
 test("run-call wiring: docker mode passes commit evidence as a separate buffered watcher", () => {
   const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
   assert.match(src, /watcher: stopLineWatcher,\s*commitWatcher: callLogWatcher,/);
+});
+
+// Round 9, item 3: a single-quoted file URL is masked to the end of the line (over-masking). Its apostrophes do not matter.
+test("single-quoted file URLs whose names carry ',' or '.' after an apostrophe leak no name segment", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const r = makeRedactor([]);
+  for (const name of ["Bob',Notes.txt", "Bob'.Notes.txt"]) {
+    const url = pathToFileURL(resolve(join("workspace", name))).href;
+    const out = r.redact(`open '${url}' failed`);
+    assert.equal(/Bob|Notes/.test(out), false, `no name segment survives for ${name}: ${out}`);
+  }
+});
+
+// Round 9, item 1 (wiring): both gates refuse on an observed stop, not only on a monitor failure.
+test("run-call wiring: the reservation and dispatch gates both receive the stop predicate", () => {
+  const src = readFileSync(join(HARNESS, "run-call.mjs"), "utf8");
+  assert.equal((src.match(/stopped: stopObserved,/g) || []).length, 2);
+  assert.match(src, /const stopObserved = \(\) => Boolean\(stopRule \|\| aborted\);/);
 });

@@ -167,6 +167,8 @@ export function createStopWatcher(onStop) {
   let pending = "";
   let stopped = null;
   return {
+    // The stop rule this watcher matched, or null. The run reads it to know a stop occurred.
+    get stopped() { return stopped; },
     feed(chunk) {
       if (stopped) return stopped;
       pending += String(chunk);

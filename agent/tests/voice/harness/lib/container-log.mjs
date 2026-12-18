@@ -1,8 +1,9 @@
 // Optional worker container-log reader. When ACC_WORKER_CONTAINER names a container, the harness runs
-// `docker logs --since <ts> <container>` on a timer and feeds the output IN MEMORY to a line watcher (the stop-rule
-// matcher and the call-log matcher). Raw worker output is never written to disk: the evidence bundle holds only the
-// sanitized events the run writes (finding 5). No shell is used; the container name and the since value are validated
-// before any process is started.
+// `docker logs --since <ts> <container>` on a timer and on demand (check(), the dispatch gates). Its output is parsed IN
+// MEMORY: stdout and stderr each have their own line buffer, and complete lines reach the stop-rule matcher as they arrive.
+// Call-log commit evidence is kept in a per-poll buffer and reaches the call-log watcher only when that poll's child exits 0.
+// Raw worker output is never written to disk: the evidence bundle holds only the sanitized events the run writes (finding 5).
+// No shell is used; the container name and the since value are validated before any process is started.
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
@@ -15,9 +16,34 @@ export function containerLogArgs({ container, since }) {
   return ["logs", "--since", since, container];
 }
 
+// One stream's chunks become complete lines: its own UTF-8 decoder and its own partial-line buffer. stdout and stderr never
+// share a partial line, so output from one stream cannot split a record in the other.
+function lineSplitter() {
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  return {
+    // The complete lines now available (each ends in a newline). The unfinished tail waits for its newline.
+    write(chunk) {
+      const text = pending + decoder.write(chunk);
+      const cut = text.lastIndexOf("\n");
+      if (cut < 0) { pending = text; return ""; }
+      pending = text.slice(cut + 1);
+      return text.slice(0, cut + 1);
+    },
+    // The unfinished last line of the stream, when the stream ends.
+    end() {
+      const rest = pending + decoder.end();
+      pending = "";
+      return rest;
+    },
+  };
+}
+
 // Starts the reader. `watcher` is any object with feed(text) and flush() (lib/stoprules.mjs). `spawnFn` is injectable.
 // Each poll runs one docker logs call with --since set to the last SUCCESSFUL poll's start (the first poll uses the run
-// start), so output written between polls is not skipped. Output is fed to the watcher as it arrives and is never stored.
+// start), so output written between polls is not skipped. Stop-rule lines reach the watcher as complete lines as they arrive.
+// Commit evidence (commitWatcher) is buffered per poll and released only when that poll's child exits 0. check() is an on-demand
+// bounded read for the dispatch gates. Output is never stored.
 // Every poll is bounded from spawn by pollTimeoutMs. A poll that times out, exits non-zero or fails to spawn is a failed
 // read: it is counted, coverage is lost for the run, and onError is signalled AT ONCE (the caller ends the call). A timed
 // out child is killed, and no further poll starts until that child has exited.
@@ -68,19 +94,20 @@ export function createContainerLogReader({
       let settled = false;
       const child = spawnFn(dockerBin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
       slot.child = child;
-      // One decoder per stream, so a multi-byte character split across chunks survives. A late chunk after stop is dropped.
-      const outDecoder = new StringDecoder("utf8");
-      const errDecoder = new StringDecoder("utf8");
-      // Stop-rule lines act at once. The same text is buffered as commit evidence for this poll only.
-      const onChunk = (decoder) => (chunk) => {
+      // One splitter per stream. A late chunk after stop is dropped.
+      const outLines = lineSplitter();
+      const errLines = lineSplitter();
+      // Stop-rule lines act at once. The same complete lines are buffered as commit evidence for this poll only.
+      const onChunk = (lines) => (chunk) => {
         if (stopped) return;
         stats.bytes += chunk.length;
-        const text = decoder.write(chunk);
-        watcher.feed(text);
-        if (commitWatcher) commitBuf += text;
+        const complete = lines.write(chunk);
+        if (!complete) return;
+        watcher.feed(complete);
+        if (commitWatcher) commitBuf += complete;
       };
-      child.stdout.on("data", onChunk(outDecoder));
-      child.stderr.on("data", onChunk(errDecoder));
+      child.stdout.on("data", onChunk(outLines));
+      child.stderr.on("data", onChunk(errLines));
       const pollTimer = setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -102,6 +129,14 @@ export function createContainerLogReader({
       child.on("close", (code, signal) => {
         clearTimeout(pollTimer);
         running = false;
+        // The unfinished last line of each stream is matched now: stop lines act at once. Its commit part follows the exit code.
+        if (!stopped) {
+          for (const tail of [outLines.end(), errLines.end()]) {
+            if (!tail) continue;
+            watcher.feed(tail);
+            if (commitWatcher) commitBuf += tail;
+          }
+        }
         if (settled) return;
         // A child the harness abandoned at a read's own deadline (see settledRead) exits by our kill: not a failure.
         if (slot.abandoned && code === null) { settled = true; resolve(false); return; }
@@ -154,7 +189,8 @@ export function createContainerLogReader({
       const finalOk = await settledRead(timeoutMs);
       stopped = true;
       watcher.flush();
-      const complete = stats.polls > 0 && initialOk && !failed && finalOk;
+      // A stop observed during the run (a stop rule read from the worker output) is never complete coverage.
+      const complete = stats.polls > 0 && initialOk && !failed && finalOk && !watcher.stopped;
       return { complete, stopped: watcher.stopped ?? null, readFailures: stats.failed_polls };
     },
     // The timer polls. poll() is a no-op here, so a caller that polls in a wait loop does not spawn docker each time.

@@ -197,6 +197,8 @@ async function main(args) {
   const saveRemoteAudio = createRemoteAudioSaver({ getPage: () => page, runDir, log });
   // Stop rule: the first quota / rate-limit / model-access line ends the run. No retry, no fallback model.
   let stopRule = null;
+  // Any stop observed by the run (a stop rule, or the run aborted): the dispatch gates refuse to go on (lib/gate.mjs).
+  const stopObserved = () => Boolean(stopRule || aborted);
   const onStop = (rule) => {
     if (stopRule) return;
     stopRule = rule;
@@ -445,6 +447,7 @@ async function main(args) {
       callsUsed = await gateBeforeMint({
         snapshot: () => checkPrerunSnapshot(runDir, log, verdict, baselineCounts, runId, redactJsonText),
         monitor: stopWatch, // the active monitor (docker reader or file tail): a latched failure stops the call before the reservation
+        stopped: stopObserved,
         reserve: () => {
           if (stopRule) throw new Error(`stop rule ${stopRule} fired before reservation; no call reserved`);
           if (campaignId === AH_CAMPAIGN.id) {
@@ -470,6 +473,7 @@ async function main(args) {
       // The monitor is rechecked before the mint, before the token fill and immediately before the Connect click (lib/gate.mjs).
       await dispatchGuarded({
         monitor: stopWatch,
+        stopped: stopObserved,
         mint: async () => {
           const token = await mintParticipantToken({
             room,

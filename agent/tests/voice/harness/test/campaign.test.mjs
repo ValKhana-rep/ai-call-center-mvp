@@ -1009,3 +1009,63 @@ test("docker monitor: stop lines act at once, and a commit is buffered until the
   assert.equal(callLog.committed, true, "after the exit 0 the buffered commit is delivered");
   exitCode = 0;
 });
+
+// Round 9, item 1: a stop rule found by the FINAL check (a clean exit 0) must refuse Connect. Only the 4th docker read (the
+// check immediately before Connect) carries the quota record.
+test("dispatch gate: a stop rule found by the final check stops Connect, and Connect is never invoked", async () => {
+  let stopSeen = false;
+  const stopWatch = createStopWatcher(() => { stopSeen = true; });
+  let spawns = 0;
+  const spawnFn = () => {
+    const child = fakeDockerChild();
+    const n = ++spawns;
+    setImmediate(() => {
+      if (n === 4) child.stdout.emit("data", Buffer.from("google.genai ClientError: RESOURCE_EXHAUSTED\n"));
+      child.emit("close", 0, null);
+    });
+    return child;
+  };
+  const reader = createContainerLogReader({
+    container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z", watcher: stopWatch,
+    intervalMs: 1e9, spawnFn, onError: () => {},
+  });
+  const calls = [];
+  await assert.rejects(dispatchGuarded({
+    monitor: reader,
+    stopped: () => stopSeen,
+    mint: async () => { calls.push("mint"); return "test-token"; },
+    fillUrl: async () => { calls.push("fillUrl"); },
+    fillToken: async () => { calls.push("fillToken"); },
+    click: async () => { calls.push("click"); },
+  }), /stop rule/);
+  assert.equal(calls.includes("click"), false, "Connect is never invoked after a stop rule");
+  assert.equal(spawns, 4, "the stop was found by the final check, before Connect");
+});
+
+// Round 9, item 2: stdout and stderr keep separate line buffers. A quota record split across two stderr chunks, with a stdout
+// line between them, is still matched; the completed poll is not complete coverage when a stop occurred.
+test("docker monitor: a quota record split across two stderr chunks, with stdout between, is detected; finalRead is not complete", async () => {
+  const stopWatch = createStopWatcher(() => {});
+  let spawns = 0;
+  const spawnFn = () => {
+    const child = fakeDockerChild();
+    const n = ++spawns;
+    setImmediate(() => {
+      if (n === 1) {
+        child.stderr.emit("data", Buffer.from("google.genai ClientError: RESOURCE_"));
+        child.stdout.emit("data", Buffer.from("an unrelated stdout line\n"));
+        child.stderr.emit("data", Buffer.from("EXHAUSTED\n"));
+      }
+      child.emit("close", 0, null);
+    });
+    return child;
+  };
+  const reader = createContainerLogReader({
+    container: "acc-worker", startIso: "2026-12-18T10:00:00.000Z", watcher: stopWatch,
+    intervalMs: 1e9, spawnFn, onError: () => {},
+  });
+  assert.equal(await reader.initialRead({ timeoutMs: 1000 }), true);
+  assert.ok(stopWatch.stopped, "the split quota record is detected");
+  const fin = await reader.finalRead({ timeoutMs: 1000 });
+  assert.equal(fin.complete, false, "a run in which a stop occurred is never complete");
+});
