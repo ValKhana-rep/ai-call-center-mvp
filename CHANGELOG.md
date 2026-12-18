@@ -30,6 +30,7 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Hold.** Read only from room metadata (a generic JSON object with an integer `epoch`; stale epochs are ignored). Participant attributes never change hold. The metadata schema is provisional until T0-2.
 - **Vendored.** `livekit-client` 2.26.2 UMD bundle under `public/js/call/vendor/` with the Apache-2.0 licence text, a REUSE entry and a THIRD_PARTY_NOTICES row. The file SHA-256 is pinned.
 - **Tests.** `apps/ai_call_center/js-tests` (`npm test`, Node 22 or later): fake Room and manual clock, no network, no DOM. The existing page scripts (`staff_join.js`, `agent/demo/caller.js`) are unchanged for now; they move onto the core with the page work.
+- **CI.** The Node suite also runs in CI through root pytest (`tests/test_call_core_node_suite.py`), which runs `npm test` in `js-tests` and fails, not skips, if node or npm is missing.
 
 ## Unreleased: fix(flow): audit withheld T17 results as refusals, not successful reads
 
