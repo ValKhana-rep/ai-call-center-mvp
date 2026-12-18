@@ -71,6 +71,19 @@ CONTRACT_KEYS = {
 }
 
 
+def raw(response: Any) -> bytes:
+    """The response body as bytes (aiohttp types it as bytes | Payload | None)."""
+    body = response.body
+    assert isinstance(body, bytes | bytearray), body
+    return bytes(body)
+
+
+def room_config(token: str) -> Any:
+    config = verifier().verify(token).room_config
+    assert config is not None
+    return config
+
+
 def verifier() -> api.TokenVerifier:
     return api.TokenVerifier(LIVEKIT_KEY, LIVEKIT_SECRET)
 
@@ -90,7 +103,7 @@ async def mint_one(
     endpoint = endpoint_for(ledger, clock)
     response = await endpoint.handle(post(body_of(secret)))
     assert response.status == 201, response.body
-    return response, json.loads(response.body)
+    return response, json.loads(raw(response))
 
 
 _CAP_SETTERS = {
@@ -171,10 +184,10 @@ async def test_each_call_gets_its_own_room_and_identity(tmp_path: Path) -> None:
     clock = Clock()
     ledger = ledger_at(tmp_path, clock)
     endpoint = endpoint_for(ledger, clock, settings=make_settings(max_concurrent=2))
-    first = (await endpoint.handle(post(body_of(admit(ledger, tmp_path, name="a.txt"))))).body
-    second = (
+    first = raw(await endpoint.handle(post(body_of(admit(ledger, tmp_path, name="a.txt")))))
+    second = raw(
         await endpoint.handle(post(body_of(admit(ledger, tmp_path, run="r2", name="b.txt"))))
-    ).body
+    )
     first_body, second_body = json.loads(first), json.loads(second)
     assert first_body["room_name"] != second_body["room_name"]
     assert first_body["participant_identity"] != second_body["participant_identity"]
@@ -382,7 +395,7 @@ async def test_every_refusal_is_its_contract_status_and_code(
     assert response.status == status, label
     assert error_of(response) == {"error": code}, label
     assert response.headers["Cache-Control"] == "no-store", label
-    assert HISTORY_TEXT not in response.body.decode()
+    assert HISTORY_TEXT not in raw(response).decode()
     assert reservation_rows(ledger) == [], label
 
 
@@ -407,11 +420,11 @@ async def test_a_success_returns_the_contract_and_holds_the_chat_under_a_referen
     )
     assert response.status == 201
     assert response.headers["Cache-Control"] == "no-store"
-    assert set(json.loads(response.body)) == CONTRACT_KEYS
-    assert HISTORY_TEXT not in response.body.decode()
+    assert set(json.loads(raw(response))) == CONTRACT_KEYS
+    assert HISTORY_TEXT not in raw(response).decode()
     # The chat block is bound to the token's ctx reference, the reservation and the room.
-    payload = json.loads(response.body)
-    dispatch = verifier().verify(payload["participant_token"]).room_config.agents[0]
+    payload = json.loads(raw(response))
+    dispatch = room_config(payload["participant_token"]).agents[0]
     job = guest_job_from_metadata(dispatch.metadata)
     assert job is not None and job.context_ref is not None
     assert endpoint.store.bound(job.context_ref, job.reservation_id, payload["room_name"])
@@ -429,8 +442,8 @@ async def test_a_request_without_chat_carries_no_context_reference(tmp_path: Pat
     endpoint = endpoint_for(ledger, clock)
     response = await endpoint.handle(post(body_of(secret)))
     assert response.status == 201
-    payload = json.loads(response.body)
-    dispatch = verifier().verify(payload["participant_token"]).room_config.agents[0]
+    payload = json.loads(raw(response))
+    dispatch = room_config(payload["participant_token"]).agents[0]
     job = guest_job_from_metadata(dispatch.metadata)
     assert job is not None and job.context_ref is None
 
@@ -514,7 +527,7 @@ async def test_no_secret_or_history_reaches_the_logs(
     endpoint = endpoint_for(ledger, clock)
     ok = await endpoint.handle(post(body_of(secret, [{"role": "guest", "text": HISTORY_TEXT}])))
     refused = await endpoint.handle(post(body_of("MARKER-wrong-admission-0001")))
-    token = json.loads(ok.body)["participant_token"]
+    token = json.loads(raw(ok))["participant_token"]
     captured = caplog.text
     assert secret not in captured and token not in captured
     assert LIVEKIT_SECRET not in captured and HISTORY_TEXT not in captured
