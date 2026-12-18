@@ -230,7 +230,7 @@ def test_each_required_race_has_a_vector() -> None:
 
 def test_settings_defaults_equal_the_contract_production_values() -> None:
     table = _table()
-    assert cc.PRODUCTION_SETTINGS == table["settings"]["production"]
+    assert table["settings"]["production"] == cc.PRODUCTION_SETTINGS
     assert CallStateSettings() == CallStateSettings.from_mapping(table["settings"]["production"])
 
 
