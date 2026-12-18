@@ -500,7 +500,6 @@ def test_cli_bad_bundle_exit_2(tmp_path: Path) -> None:
     assert code == 2
 
 
-
 def test_module_has_no_network_imports() -> None:
     source_path = Path(__file__).resolve().parents[1] / "scripts/acceptance/acc_flow_live.py"
     tree = ast.parse(source_path.read_text(encoding="utf-8"))
