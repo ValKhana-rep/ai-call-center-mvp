@@ -12,8 +12,6 @@ import socket
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any
@@ -24,7 +22,7 @@ from livekit.agents import JobExecutorType, room_io
 
 from receptionist import agent as agent_module
 from receptionist import handoff_endpoint
-from receptionist.config import ApiCredential, HandoffSettings
+from receptionist.config import ApiCredential, ConfigError, HandoffSettings
 from receptionist.handoff import RoomGrant, WarmTickets
 from receptionist.handoff_endpoint import (
     MAX_PROBES,
@@ -548,9 +546,59 @@ def test_a_worker_refuses_to_start_when_another_process_holds_the_handoff_port()
     agent_module.check_handoff_port(_env(port))  # the port is free again: this worker holds it
     stop_worker_listeners()
     agent_module.check_handoff_port({})  # endpoint disabled: nothing is checked
-    agent_module.check_handoff_port(
-        {"HANDOFF_ENDPOINT_ENABLED": "true"}
-    )  # invalid config: no probe
+    # Enabled with invalid config: refused loudly, never a silent skip (main() exits on it).
+    with pytest.raises(ConfigError, match="HANDOFF_ENDPOINT_PORT"):
+        agent_module.check_handoff_port({"HANDOFF_ENDPOINT_ENABLED": "true"})
+
+
+_HANDOFF_NAMES = (
+    "HANDOFF_ENDPOINT_ENABLED",
+    "HANDOFF_ENDPOINT_PORT",
+    "HANDOFF_ENDPOINT_HOST",
+    "HANDOFF_STAFF_ORIGIN",
+    "HANDOFF_STAFF_ORIGINS",
+    "LIVEKIT_API_KEY",
+    "LIVEKIT_API_SECRET",
+)
+
+
+@pytest.mark.parametrize(
+    ("changes", "named"),
+    [
+        ({"HANDOFF_STAFF_ORIGIN": None}, "HANDOFF_STAFF_ORIGIN"),
+        (
+            {"HANDOFF_STAFF_ORIGIN": None, "HANDOFF_STAFF_ORIGINS": "http://staff.example/desk"},
+            "HANDOFF_STAFF_ORIGINS",
+        ),
+        ({"HANDOFF_ENDPOINT_PORT": "80"}, "HANDOFF_ENDPOINT_PORT"),
+        ({"HANDOFF_ENDPOINT_HOST": "0.0.0.0"}, "HANDOFF_ENDPOINT_HOST"),  # noqa: S104 - refused
+        ({"LIVEKIT_API_SECRET": None}, "LIVEKIT_API_SECRET"),
+    ],
+)
+def test_an_enabled_endpoint_with_invalid_config_stops_the_worker_before_it_registers(
+    monkeypatch: pytest.MonkeyPatch, changes: dict[str, str | None], named: str
+) -> None:
+    """HANDOFF_ENDPOINT_ENABLED=true with invalid handoff settings: the worker exits non-zero in
+    `main()` before LiveKit registration (`cli.run_app` never runs), the message names the
+    variable only, and no port is held and no listener exists."""
+    registered: list[str] = []
+    monkeypatch.setattr(agent_module.cli, "run_app", lambda *a, **k: registered.append("run_app"))
+    monkeypatch.setattr(agent_module, "install_log_redaction", lambda: None)
+    monkeypatch.setattr(agent_module, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(agent_module.server, "update_options", lambda **kw: None)
+    env: dict[str, str | None] = {**_env(free_port()), **changes}
+    for name in _HANDOFF_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit) as exit_info:
+        agent_module.main()
+    assert exit_info.value.code  # a non-zero exit with a message
+    assert named in str(exit_info.value.code)
+    assert "synthetic" not in str(exit_info.value.code)  # no value is echoed
+    assert registered == []
+    assert not handoff_endpoint._held and not handoff_endpoint._hosts
 
 
 # --- PR #53 fix round 1 -------------------------------------------------------------------------
@@ -1387,26 +1435,46 @@ def stop_worker_listeners() -> None:
 
 
 def send(port: int, method: str, origin: str | None, body: bytes | None = None) -> tuple[int, str]:
-    """One real HTTP request to the listener (the listener runs on its own thread, so a blocking
-    client call is fine). Returns the status and the ``Access-Control-Allow-Origin`` echo."""
-    headers = {"Content-Type": JSON}
+    """One real HTTP request to the listener over a raw socket (the listener runs on its own
+    thread, so a blocking call is fine). Returns the status and the ``Access-Control-Allow-Origin``
+    echo.
+
+    A numeric address and a raw socket, not ``urllib``: urllib resolves the host through
+    ``socket.getaddrinfo``, which the hermetic suite blocks even for loopback. Each test that calls
+    this takes :func:`allow_loopback_port` for its own port first."""
+    payload = body or b""
+    head = [
+        f"{method} {handoff_endpoint.ROUTE} HTTP/1.1",
+        f"Host: 127.0.0.1:{port}",
+        "Connection: close",
+        f"Content-Type: {JSON}",
+        f"Content-Length: {len(payload)}",
+    ]
     if origin is not None:
-        headers["Origin"] = origin
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}{handoff_endpoint.ROUTE}",
-        data=body,
-        headers=headers,
-        method=method,
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=5) as reply:  # noqa: S310 - loopback test URL
-            return reply.status, reply.headers.get("Access-Control-Allow-Origin") or ""
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.headers.get("Access-Control-Allow-Origin") or ""
+        head.append(f"Origin: {origin}")
+    request = ("\r\n".join(head) + "\r\n\r\n").encode() + payload
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+        conn.settimeout(5)
+        conn.connect(("127.0.0.1", port))
+        conn.sendall(request)
+        reply = b""
+        while chunk := conn.recv(65536):
+            reply += chunk
+    lines = reply.partition(b"\r\n\r\n")[0].decode("latin-1").split("\r\n")
+    status = int(lines[0].split()[1])
+    allow = ""
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        if name.strip().lower() == "access-control-allow-origin":
+            allow = value.strip()
+    return status, allow
 
 
-def test_the_listener_starts_with_the_worker_and_serves_refusals_before_any_call() -> None:
+def test_the_listener_starts_with_the_worker_and_serves_refusals_before_any_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     port = free_port()
+    allow_loopback_port(monkeypatch, port)
     s = settings(port, (ORIGIN, ORIGIN_WEBSITE))
     try:
         handoff_endpoint.start_worker_listener(s)
@@ -1418,8 +1486,11 @@ def test_the_listener_starts_with_the_worker_and_serves_refusals_before_any_call
         stop_worker_listeners()
 
 
-def test_the_listener_stays_up_after_a_call_registers_and_leaves() -> None:
+def test_the_listener_stays_up_after_a_call_registers_and_leaves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     port = free_port()
+    allow_loopback_port(monkeypatch, port)
     s = settings(port)
     try:
         handoff_endpoint.start_worker_listener(s)
@@ -1438,8 +1509,11 @@ async def _register_then_leave(host: Any) -> None:
     assert len(host.router) == 0 and not host.closing
 
 
-def test_multi_origin_exact_match_and_unknown_origins_are_refused() -> None:
+def test_multi_origin_exact_match_and_unknown_origins_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     port = free_port()
+    allow_loopback_port(monkeypatch, port)
     s = settings(port, (ORIGIN, ORIGIN_WEBSITE))
     try:
         handoff_endpoint.start_worker_listener(s)

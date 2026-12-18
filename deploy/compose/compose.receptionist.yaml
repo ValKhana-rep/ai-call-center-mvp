@@ -9,9 +9,14 @@
 # Names and placeholders are documented in deploy/README.md ("Voice worker container").
 #
 # Network: the handoff listener is reached only through the host's loopback address. The published
-# port is bound to 127.0.0.1 on the host. Inside the container the listener binds RECEPTIONIST_LISTEN_ADDRESS,
-# a fixed address on the `receptionist` network: a wildcard is refused by the worker's configuration,
-# and loopback inside a container cannot receive the published port.
+# port is bound to 127.0.0.1 on the host and has exactly one container path: the `receptionist`
+# network. Inside the container the listener binds RECEPTIONIST_LISTEN_ADDRESS, a fixed address on
+# that network. A wildcard is refused by the worker's configuration, and loopback inside a container
+# cannot receive a published port. Docker chooses the container address that a published port is
+# forwarded to from the network with the highest gateway priority, so `receptionist` is given an
+# explicit priority above `frappe` (which has the default of 0). Without it, the published port
+# could be forwarded to the `frappe` address, where nothing listens. deploy/README.md section 12
+# explains the topology and the verification steps.
 #
 # Secrets: never in this file or in the env file. They are read-only files in RECEPTIONIST_SECRETS_DIR,
 # mounted at /run/secrets and loaded by the entrypoint (deploy/compose/acc-receptionist-entrypoint.sh).
@@ -39,7 +44,10 @@ services:
     networks:
       receptionist:
         ipv4_address: ${RECEPTIONIST_LISTEN_ADDRESS:?a fixed address inside RECEPTIONIST_SUBNET}
+        # Explicit ingress: the published handoff port is forwarded to this network's address.
+        gw_priority: 100
       frappe:
+        gw_priority: 0
     read_only: true
     tmpfs:
       - /tmp
