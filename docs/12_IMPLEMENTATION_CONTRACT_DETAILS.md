@@ -703,9 +703,9 @@ The ticket half of KB-TKT (the knowledge-base half — OC-14, `search_kb` approv
 
   | Tier | Condition (whole-word terms over the normalized summary + issue) | Team | Priority | Type | Critical |
   |---|---|---|---|---|---|
-  | 1 | critical term (emergency, chest pain/hurts, not breathing, unresponsive, collapsed, fainted, stroke, seizure, overdose, allergic reaction, suicidal/self-harm, threatened, violence, …), any category | Clinical Escalations | Urgent | Incident | yes |
-  | 2 | sensitive term (another patient, someone else's, password, card number, social security, lawyer, legal action, sue, data breach, fraud, identity theft, …) or claimed category `sensitive` | Privacy Review | ≥ High | Incident | no |
-  | 3 | claimed category `faq` / `booking` / `billing_complaint` / `ambiguous` / `escalation` | Front Desk / Front Desk / Billing / Front Desk / Front Desk | Low / Medium / Medium / Medium / High | Question / Question / Incident / Unspecified / Incident | no |
+  | 1 | critical term (emergency, chest pain/hurts, not breathing, unresponsive, collapsed, fainted, stroke, seizure, overdose, allergic reaction, suicidal/self-harm, threatened, violence, …), any category | Clinical Escalations | Urgent | Safety | yes |
+  | 2 | sensitive term (another patient, someone else's, password, card number, social security, lawyer, legal action, sue, data breach, fraud, identity theft, …) or claimed category `sensitive` | Privacy Review | ≥ High | Privacy | no |
+  | 3 | claimed category `faq` / `booking` / `billing_complaint` / `ambiguous` / `escalation` | Front Desk / Front Desk / Billing / Front Desk / Front Desk | Low / Medium / Medium / Medium / High | Question / Booking / Complaint / Unspecified / Unspecified | no |
   | 4 | repeat term (again, still not, third time, unresolved, keeps happening, nobody called back, …) | unchanged | ≥ High | unchanged | — |
 
   The four teams are created by `ticket_setup.setup` (`after_install`/`after_migrate`) with no members, as Helpdesk creates its default teams (`helpdesk/setup/install.py:168-174`, `ignore_mandatory`); `Billing` is also a Helpdesk default. **100-case deterministic baseline** (`tests/data/kb_tkt2_routing_cases.json`: 20 cases per category, labels fixed before evaluation, `*-01`–`*-04` tuning, 80 scored): scored exact 77/80 (team 77, priority 79), 10 critical cases, **0 critical false negatives**; all tuning cases match. The metrics are pinned in both baseline tests.

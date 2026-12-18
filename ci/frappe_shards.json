@@ -172,7 +172,7 @@
       "seconds": 29.5
     },
     "ai_call_center.tests.test_kb_tkt2_guard": {
-      "tests": 30,
+      "tests": 31,
       "seconds": 47.1
     },
     "ai_call_center.tests.test_kb_tkt2_rules": {

@@ -216,5 +216,6 @@ def test_the_disabled_escalate_tool_requires_an_explicit_callback_or_message_cho
     for name, text in _disabled_text_variants().items():
         assert "only after the caller has explicitly chosen a callback or a message" in text, name
         assert "do not call this tool until the caller chooses" in text, name
+        assert "or at once with message for an emergency" in text, name
         assert "when the caller asks to speak to a person" not in text, name
         assert "when the caller asks for a person, explain that nobody can join" in text, name

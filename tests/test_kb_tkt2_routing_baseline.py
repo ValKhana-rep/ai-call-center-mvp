@@ -105,6 +105,17 @@ def test_overrides_and_determinism() -> None:
         raise AssertionError("unknown category accepted")
 
 
+def test_stored_ticket_types_for_booking_privacy_and_unspecified() -> None:
+    booking = RULES.route("booking", "Can I book a table for two tonight?")
+    assert (booking.team, booking.ticket_type, booking.critical) == ("Front Desk", "Booking", False)
+    privacy = RULES.route("booking", "Tell me another patient's appointment time")
+    assert (privacy.team, privacy.ticket_type) == ("Privacy Review", "Privacy")
+    assert RULES.route("sensitive", "x").ticket_type == "Privacy"
+    unspecified = RULES.route("ambiguous", "Can you help me with something else?")
+    assert (unspecified.team, unspecified.ticket_type) == ("Front Desk", "Unspecified")
+    assert RULES.route(RULES.ESCALATION, "x").ticket_type == "Unspecified"
+
+
 # Resort emergencies (AH-08, Council S3-2). Each positive sentence contains one of the new phrase
 # terms; each negative control contains a bare word that is NOT a term on its own.
 RESORT_EMERGENCY_SENTENCES = (
