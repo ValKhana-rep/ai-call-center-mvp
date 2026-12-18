@@ -31,6 +31,13 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - **Call-relative clock.** Events carry `T+mm:ss.mmm` and `t_rel_ms` from one `performance.now()` anchor at run start; the site clock stays as `epoch_ms`.
 - **Hub portability.** `ACC_CHROME_PATH` (unset uses Playwright's managed Chromium); a POSIX 700/600 permission step replaces the Windows `icacls` call (a logged no-op on Windows); optional container-log reader (`ACC_WORKER_CONTAINER`) that appends `docker logs` output to a per-run file; `ACC_ALLOWED_ORIGINS` for the network allow-list.
 - **Caller voice.** `wavs/gen_wavs.mjs` renders the three fixed anchor lines with `fish-audio/s3-pro:free` only, writes the existing manifest schema with SHA-256 pins, and refuses any other model, any paid fallback, and the Gemini TTS fallback (a refusal stub). `fish-audio/transcribe-2-pro:free` is the only caller STT model. Tests use a mocked fetch only.
+## Unreleased: feat(call): shared ACC call core (S2-1, W4)
+
+- **Added.** `apps/ai_call_center/ai_call_center/public/js/call/acc-call-core.js` (IIFE, `window.AccCall`) and `acc-call-core.mjs` (ESM entry). The core renders no DOM. It holds the Frappe CSRF call, the worker room-token request, one LiveKit room per join with `startAudio` called before the token is awaited, mute, hang up, a drift-free mm:ss timer, 30 fps level meters (`createAudioAnalyser`), a state mapping (connecting, connected, AI speaking or listening, on-hold, reconnecting, ended), agent RPC with the single-agent guard, and teardown.
+- **Hold.** Read only from room metadata (a generic JSON object with an integer `epoch`; stale epochs are ignored). Participant attributes never change hold. The metadata schema is provisional until T0-2.
+- **Vendored.** `livekit-client` 2.26.2 UMD bundle under `public/js/call/vendor/` with the Apache-2.0 licence text, a REUSE entry and a THIRD_PARTY_NOTICES row. The file SHA-256 is pinned.
+- **Tests.** `apps/ai_call_center/js-tests` (`npm test`, Node 22 or later): fake Room and manual clock, no network, no DOM. The existing page scripts (`staff_join.js`, `agent/demo/caller.js`) are unchanged for now; they move onto the core with the page work.
+- **CI.** The Node suite also runs in CI through root pytest (`tests/test_call_core_node_suite.py`), which runs `npm test` in `js-tests` and fails, not skips, if node or npm is missing.
 
 ## Unreleased: fix(voice): the receptionist's room no longer publishes live transcripts to browsers (B-20)
 
@@ -174,7 +181,6 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - Flow's built-in Assistant is not activated (Sol 5): the pilot model is inserted disabled and enabled afterwards, so `FlowModel.after_insert` does not bootstrap the Assistant, and an enabled Assistant is switched off. No provider key, fixture or live model call anywhere; tests use mocks and a placeholder only.
 - docs/12 §2.7: residual (d) now names a Server Script of type API that calls the Flow API in-process (Opus #45 R5 N1); new §2.7.1 describes the pilot; residual (b) states what #52 pins.
 - Tests (superseded by rounds 3 and 4; see the counts in the PR body): `ci/frappe_shards.json` and `ci/frappe_min_tests.txt` hold the shard sum.
-
 
 ## Unreleased: fix(flow-guard): PR #45 round 5 (cmd on the MCP path)
 
@@ -605,7 +611,6 @@ Architecture correction before M1 (`ARCH-01`, docs only). Approved by owner 2026
 - Status update (2026-12-02): `main` at `6987314` (PR #31) is already merged into the branch (`git merge origin/main`: up to date, no conflicts). Floor `ci/frappe_min_tests.txt` = 291 = main's 257 + the 34 `def test_` functions this PR adds in `test_mis.py`. Frappe tests run only in CI (not run on Windows); the changed Python, JSON and JS files were parse-checked locally and `ruff` lint/format is clean. Open items: owner decision on `AI Session` read for `AI Operations Manager` (see doc 12 §3, "P8 integration"); escalation rate is not tied to transferred tickets yet. PR stays draft until the owner decides on review.
 - Status update (2026-12-02): `origin/main` at `105be1e` (PR #34, CALL-01 call log, squash-merged) is merged into the branch. `calls.log_call` is now on `main`. Floor `ci/frappe_min_tests.txt` = 392 = branch 376 + (main 320 - merge base 304), i.e. plus the 16 CALL-01 tests. Conflicts were unions: `boundary.py` PUBLISHED_METHODS, the `tests/support.py` and `test_boundary.py` literals, and the docs/12 §2.1 OC-13 table (ticket rows and the `calls.log_call` row both kept).
 - Status update (2026-12-03): `origin/main` at `3f6276a` (PR #29, E2E-38 `reset_demo` repair, squash-merged; main was `105be1e` at the previous merge) is merged into the branch. Floor `ci/frappe_min_tests.txt` = 404 = branch 392 + (main 332 - merge base 320), i.e. plus the 12 main-side Frappe tests added since `105be1e`. Conflicts were unions: `CHANGELOG.md` (both sections kept, P3 then E2E-38) and the floor file (single value set to the arithmetic above).
-
 
 ## SEC-02 remainder: integration of SEC-02c–g (2026-12-02)
 
