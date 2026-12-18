@@ -698,10 +698,13 @@ class InMemoryBackend:
     def insert(self, doctype: str, values: dict[str, Any], ref: str) -> str:
         if (doctype, ref) in self.fail_refs:
             raise RuntimeError("injected failure")
-        if doctype == "Appointment" and not self._booking_depth:
-            # booking_guard.appointment_validate: an AI field outside ai_booking_write is refused.
-            if any(values.get(f) for f in AI_APPOINTMENT_FIELDS):
-                raise ProtectedFieldError("protected_field_insert")
+        # booking_guard.appointment_validate: an AI field outside ai_booking_write is refused.
+        if (
+            doctype == "Appointment"
+            and not self._booking_depth
+            and any(values.get(f) for f in AI_APPOINTMENT_FIELDS)
+        ):
+            raise ProtectedFieldError("protected_field_insert")
         self._seq += 1
         prefix = doctype.replace(" ", "")[:6].upper()
         if doctype == "Customer":
