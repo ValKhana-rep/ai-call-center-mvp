@@ -377,6 +377,7 @@ class TestHoldCapability(HandoffTestCase):
 		self.key_conf()
 		session, ticket, _grant = self.transferred()
 		name = self.session_name(session)
+		frappe.db.rollback()  # end the read snapshot first (MariaDB 1020)
 		old = sessions.utcnow() - timedelta(hours=2)
 		frappe.db.set_value("AI Session", name, "last_activity_at", old, update_modified=False)
 		frappe.db.commit()
