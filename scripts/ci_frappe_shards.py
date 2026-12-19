@@ -10,8 +10,8 @@ job runs, so a PR that adds, removes or changes a test never edits a shared list
 
 * Modules: every ``test_*.py`` below the app, found with Frappe's own walk rules
   (``discover_modules``).
-* Floors: each module must run at least its static test-method count (``count_test_methods``:
-  Python ``ast``, unittest's collection rules). ``plan`` writes the shard's floor, the sum over
+* Floors: each module must run at least its static count of ``test*`` methods defined in class
+  bodies (``count_test_methods``, a text scan). ``plan`` writes the shard's floor, the sum over
   its modules; ``run`` checks each module against its own count.
 * Balance: ``ci/frappe_timing_hints.json`` holds OPTIONAL measured seconds per module. They only
   steer the partition. A module without a hint gets the median hinted time; a hint for a module
@@ -34,7 +34,6 @@ Usage (see ``.github/workflows/ci.yml``)::
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import os
 import re
@@ -58,9 +57,6 @@ INVOCATION_OVERHEAD_S = 1.0
 # Frappe skips these while walking the app for tests (frappe/testing/discovery.py).
 SKIPPED_DIRS = ("node_modules", "locals", "public", "__pycache__")
 SKIPPED_FILES = ("test_runner.py",)
-# unittest runs every callable whose name starts with this prefix (its default testMethodPrefix).
-TEST_PREFIX = "test"
-TESTCASE_SUFFIX = "TestCase"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RAN_RE = re.compile(r"^Ran (\d+) tests? in [0-9]+(?:\.[0-9]+)?s$")
@@ -68,6 +64,8 @@ MODULE_HEADER_RE = re.compile(rf"^({re.escape(APP)}\.tests\.\S+?)\.\w+$")
 STAMP_RE = re.compile(r"^(\d{4}-\d\d-\d\dT[\d:.]+)Z ?")
 RUNNING_RE = re.compile(r"^Running \d+ \S+ tests for ")
 PASS_MARK_RE = re.compile(r"^\s+✔")
+# An indented (so inside a class body) test method: ``def test...`` or ``async def test...``.
+TEST_METHOD_RE = re.compile(r"^[ \t]+(?:async[ \t]+)?def[ \t]+test\w*[ \t]*\(", re.MULTILINE)
 
 
 class ShardError(Exception):
@@ -99,44 +97,15 @@ def module_path(module: str, app_path: Path = APP_PATH) -> Path:
     return app_path.parent.joinpath(*module.split(".")).with_suffix(".py")
 
 
-def _base_name(node: ast.expr) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    return ""
-
-
 def count_test_methods(source: str) -> int:
-    """The number of test methods unittest collects from one module's source, read statically.
+    """The number of ``test*`` methods defined in class bodies of one module's source.
 
-    unittest runs every callable whose name starts with ``test`` in each TestCase subclass of a
-    module. A top-level class counts as a TestCase when one of its bases is named ``*TestCase`` or
-    is an earlier counting class of the same module. A name defined twice in one class counts once,
-    as Python keeps only the later definition. Anything this cannot see is left out, so the count
-    can be lower than what runs but never demands a test that does not run.
+    A plain text scan, not ``ast``: the plan step runs on the runner's system python3, which cannot
+    parse the app's Python 3.14 syntax. It counts every indented ``def test...`` or
+    ``async def test...`` line. It does not resolve base classes. Each module's ``run`` must report
+    at least this many ``Ran`` tests, so a module that runs fewer fails CI.
     """
-    case_classes: set[str] = set()
-    total = 0
-    for node in ast.parse(source).body:
-        if not isinstance(node, ast.ClassDef):
-            continue
-        is_case = any(
-            _base_name(base).endswith(TESTCASE_SUFFIX) or _base_name(base) in case_classes
-            for base in node.bases
-        )
-        if not is_case:
-            continue
-        case_classes.add(node.name)
-        total += len(
-            {
-                item.name
-                for item in node.body
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and item.name.startswith(TEST_PREFIX)
-            }
-        )
-    return total
+    return len(TEST_METHOD_RE.findall(source))
 
 
 def count_all(app_path: Path = APP_PATH) -> dict[str, int]:
@@ -449,8 +418,11 @@ def _cmd_plan(modules: Mapping[str, ModuleInfo], shard: int, out: Path) -> int:
         f"shard {shard}/{PLAN_SHARDS}: {len(chosen.modules)} modules, "
         f"floor {chosen.tests} tests, predicted {chosen.seconds} s per pass"
     )
+    # The per-module table goes to the job log, so a silent drop in a floor is visible in CI.
     for module in chosen.modules:
-        print(f"  {module}")
+        print(f"  {modules[module].tests:5d}  {module}")
+    print(f"  {chosen.tests:5d}  total for shard {shard}")
+    print(f"  {sum(m.tests for m in modules.values()):5d}  total for all {len(modules)} modules")
     return 0
 
 

@@ -27,10 +27,11 @@ concurrency:
 # hosted runner with its own MariaDB, Redis, bench and site, runs its share of the
 # `ai_call_center` test modules twice (fresh site, then the same site) and then the strict
 # zero-residual-rows check. The test modules and each module's floor (its static test-method
-# count, from the Python ast) are read from the files on disk when the job runs, so no PR edits
+# count, a text scan) are read from the files on disk when the job runs, so no PR edits
 # a shared list. The partition is deterministic and complete and disjoint by
 # scripts/ci_frappe_shards.py (tests/test_ci_frappe_shards.py); ci/frappe_timing_hints.json holds
-# optional timings that only balance the shards. The matrix job id is a single `needs:` entry whose result is `success` only when EVERY leg
+# optional timings that only balance the shards. The matrix job id is a single `needs:` entry
+# whose result is `success` only when EVERY leg
 # succeeded (a failed, cancelled or skipped leg makes it non-success), so the gate stays closed.
 #
 # Runner: GitHub-hosted `ubuntu-24.04` (standard runner, public repository). Every upstream job
