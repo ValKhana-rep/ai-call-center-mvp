@@ -26,9 +26,11 @@ concurrency:
 # SHARDING (phase G): `frappe-tests` is a matrix of 6 legs (shard 1..6). Each leg is its own
 # hosted runner with its own MariaDB, Redis, bench and site, runs its share of the
 # `ai_call_center` test modules twice (fresh site, then the same site) and then the strict
-# zero-residual-rows check. The partition is deterministic and proven complete and disjoint by
-# scripts/ci_frappe_shards.py + ci/frappe_shards.json (tests/test_ci_frappe_shards.py). The
-# matrix job id is a single `needs:` entry whose result is `success` only when EVERY leg
+# zero-residual-rows check. The test modules and each module's floor (its static test-method
+# count, from the Python ast) are read from the files on disk when the job runs, so no PR edits
+# a shared list. The partition is deterministic and complete and disjoint by
+# scripts/ci_frappe_shards.py (tests/test_ci_frappe_shards.py); ci/frappe_timing_hints.json holds
+# optional timings that only balance the shards. The matrix job id is a single `needs:` entry whose result is `success` only when EVERY leg
 # succeeded (a failed, cancelled or skipped leg makes it non-success), so the gate stays closed.
 #
 # Runner: GitHub-hosted `ubuntu-24.04` (standard runner, public repository). Every upstream job
@@ -234,9 +236,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # Fail in seconds, before any setup, if ci/frappe_shards.json does not name exactly the test
-      # modules on disk (a new or deleted test file) or this shard would run nothing.
-      - name: Plan this shard (manifest must cover every test module on disk)
+      # Fail in seconds, before any setup, if this shard would run nothing. The modules and the
+      # shard floor are computed from the test files on disk, so a new or deleted test file needs
+      # no edit to any committed file.
+      - name: Plan this shard (modules and floor from the test files on disk)
         run: python3 scripts/ci_frappe_shards.py plan --shard "${SHARD_INDEX}" --out /tmp/frappe-shard
 
       # Hosted disk: the standard runner's working volume is small (14 GB SSD per the hosted-runner
@@ -362,9 +365,9 @@ jobs:
           bench --site "${TEST_SITE}" set-config allow_tests true
 
       # One `bench run-tests --app ai_call_center --module M` per module of this shard; every module
-      # runs even after a failure, and each must run at least its manifest test count. The shard
-      # floor (/tmp/frappe-shard/min_tests.txt) is the sum of those counts; the shard floors sum
-      # to ci/frappe_min_tests.txt (checked by the shard unit tests).
+      # runs even after a failure, and each must run at least its static test-method count. The
+      # shard floor (/tmp/frappe-shard/min_tests.txt, written by the plan step) is the sum of those
+      # counts.
       - name: Run ai_call_center tests for this shard (first run, fresh site)
         run: |
           set -euo pipefail

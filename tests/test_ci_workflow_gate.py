@@ -17,7 +17,6 @@ tests/test_secret_scan_range.py, they skip when it is missing locally and fail u
 ``CI=true``, where the root-pytest skip floor also rejects any skip.
 """
 
-import json
 import os
 import re
 import shutil
@@ -579,15 +578,13 @@ def test_workflow_hardening_preserved() -> None:
     assert "paths:" not in text and "paths-ignore:" not in text
 
 
-def test_frappe_floor_is_in_an_ordinary_file() -> None:
+def test_frappe_floor_is_planned_not_committed() -> None:
     text = CI_YML.read_text(encoding="utf-8")
-    floor = REPO / "ci" / "frappe_min_tests.txt"
-    assert re.fullmatch(r"[0-9]+\n?", floor.read_text(encoding="utf-8"))
-    assert int(floor.read_text(encoding="utf-8")) > 0
+    # No hand-maintained floor file: each shard's floor is written by `plan` from the test
+    # modules' static counts (tests/test_ci_frappe_shards.py), so no PR edits a shared list.
+    assert not (REPO / "ci" / "frappe_min_tests.txt").exists()
     assert "FRAPPE_MIN_TESTS" not in text
-    # Each shard checks its own two logs against its shard floor (the sum of its modules'
-    # manifest test counts); tests/test_ci_frappe_shards.py proves the shard floors sum to the
-    # global floor in ci/frappe_min_tests.txt, which may be raised but never lowered.
+    # Each shard checks its own two logs against the floor that its plan step wrote.
     assert text.count("--min-tests-file /tmp/frappe-shard/min_tests.txt") == 2
     assert all("frappe_min_tests" not in block for block in _run_blocks(CI_YML))
     assert not re.search(r"--min-tests(?:-file)?\s+['\"]?\d", text)
@@ -613,9 +610,6 @@ def test_frappe_tests_is_exactly_six_isolated_shards() -> None:
         "matrix:",
         "shard: [1, 2, 3, 4, 5, 6]",
     ]
-    # The shard count the workflow runs is the shard count the partition was proven for.
-    manifest = json.loads((REPO / "ci" / "frappe_shards.json").read_text(encoding="utf-8"))
-    assert manifest["shards"] == 6
     # Each leg is its own job on its own runner: it declares its own MariaDB and Redis services,
     # and builds its own bench and site (no artifacts, caches or sites shared between legs).
     assert "mariadb:" in _block_lines(frappe, "services")

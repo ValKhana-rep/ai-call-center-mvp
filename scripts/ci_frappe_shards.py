@@ -1,33 +1,40 @@
 """Deterministic sharding of the ``ai_call_center`` Frappe test suite for CI (phase G).
 
-The CI ``frappe-tests`` job is a matrix of ``SHARDS`` legs. Each leg owns its own runner, MariaDB,
-Redis, bench and site, and runs ONLY its share of the test modules, twice (fresh site, then the
-same site again), followed by the strict zero-residual-rows check. This script decides which
-modules a leg runs and drives the runs.
+The CI ``frappe-tests`` job is a matrix of ``PLAN_SHARDS`` legs. Each leg owns its own runner,
+MariaDB, Redis, bench and site, and runs ONLY its share of the test modules, twice (fresh site,
+then the same site again), followed by the strict zero-residual-rows check. This script decides
+which modules a leg runs and drives the runs.
 
-* ``ci/frappe_shards.json`` lists every test module with its test count and measured seconds
-  (profiled from CI run 47597190855; regenerate with ``profile``).
+Nothing about the test modules is committed. Everything is read from the files on disk when the
+job runs, so a PR that adds, removes or changes a test never edits a shared list:
+
+* Modules: every ``test_*.py`` below the app, found with Frappe's own walk rules
+  (``discover_modules``).
+* Floors: each module must run at least its static test-method count (``count_test_methods``:
+  Python ``ast``, unittest's collection rules). ``plan`` writes the shard's floor, the sum over
+  its modules; ``run`` checks each module against its own count.
+* Balance: ``ci/frappe_timing_hints.json`` holds OPTIONAL measured seconds per module. They only
+  steer the partition. A module without a hint gets the median hinted time; a hint for a module
+  that no longer exists is ignored with a warning. Hints never change which tests run or a floor.
 * ``assign`` is longest-processing-time-first over those weights: sorted by (weight desc, module
-  name), each module goes to the currently lightest shard (lowest index on ties). No randomness,
-  no clock, no filesystem order: the same manifest always yields the same partition.
-* ``verify`` fails closed unless the manifest names exactly the test modules Frappe's own
-  discovery (``frappe.testing.discovery.discover_all_tests``: every ``test_*.py`` below the app
-  except ``test_runner.py``) finds on disk, so a new test file can never be silently unrun, and a
-  deleted one cannot linger.
-* ``run`` executes one ``bench run-tests --app APP --module MODULE`` per module and, for each,
-  requires at least the manifest's test count, so no test inside a module can be lost either.
+  name), each module goes to the currently lightest shard (lowest index on ties), then a
+  deterministic local improvement. No randomness, no clock, no filesystem order: the same files
+  always yield the same partition.
+* ``run`` executes one ``bench run-tests --app APP --module MODULE`` per module and requires each
+  to run at least its floor, so no test inside a module can be lost either.
 
 Usage (see ``.github/workflows/ci.yml``)::
 
     python3 scripts/ci_frappe_shards.py plan --shard N --out DIR
     python3 scripts/ci_frappe_shards.py run --shard N --site SITE --bench-dir DIR --log FILE
     python3 scripts/ci_frappe_shards.py table
-    python3 scripts/ci_frappe_shards.py profile LOG [LOG ...]   # prints a refreshed manifest
+    python3 scripts/ci_frappe_shards.py profile LOG [LOG ...]   # prints refreshed timing hints
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -41,9 +48,9 @@ from pathlib import Path
 from typing import TextIO
 
 REPO = Path(__file__).resolve().parents[1]
-MANIFEST = REPO / "ci" / "frappe_shards.json"
+HINTS = REPO / "ci" / "frappe_timing_hints.json"
 APP = "ai_call_center"
-PLAN_SHARDS = 6  # the ci.yml matrix runs exactly these shards; the manifest must agree
+PLAN_SHARDS = 6  # the ci.yml matrix runs exactly these shards
 APP_PATH = REPO / "apps" / APP / APP
 # Every `bench run-tests` invocation boots Frappe and the test environment (about 1 s in CI run
 # 47597190855); it is part of a module's cost when each module is its own invocation.
@@ -51,6 +58,9 @@ INVOCATION_OVERHEAD_S = 1.0
 # Frappe skips these while walking the app for tests (frappe/testing/discovery.py).
 SKIPPED_DIRS = ("node_modules", "locals", "public", "__pycache__")
 SKIPPED_FILES = ("test_runner.py",)
+# unittest runs every callable whose name starts with this prefix (its default testMethodPrefix).
+TEST_PREFIX = "test"
+TESTCASE_SUFFIX = "TestCase"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RAN_RE = re.compile(r"^Ran (\d+) tests? in [0-9]+(?:\.[0-9]+)?s$")
@@ -64,7 +74,11 @@ class ShardError(Exception):
     """A fail-closed condition: the message is printed and the process exits 1."""
 
 
-# --- discovery, manifest, partition ---------------------------------------------------------
+def _warn(message: str) -> None:
+    print(f"warning: {message}", file=sys.stderr)
+
+
+# --- discovery and static counting ----------------------------------------------------------
 
 
 def discover_modules(app_path: Path = APP_PATH) -> list[str]:
@@ -81,20 +95,95 @@ def discover_modules(app_path: Path = APP_PATH) -> list[str]:
     return sorted(modules)
 
 
+def module_path(module: str, app_path: Path = APP_PATH) -> Path:
+    return app_path.parent.joinpath(*module.split(".")).with_suffix(".py")
+
+
+def _base_name(node: ast.expr) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def count_test_methods(source: str) -> int:
+    """The number of test methods unittest collects from one module's source, read statically.
+
+    unittest runs every callable whose name starts with ``test`` in each TestCase subclass of a
+    module. A top-level class counts as a TestCase when one of its bases is named ``*TestCase`` or
+    is an earlier counting class of the same module. A name defined twice in one class counts once,
+    as Python keeps only the later definition. Anything this cannot see is left out, so the count
+    can be lower than what runs but never demands a test that does not run.
+    """
+    case_classes: set[str] = set()
+    total = 0
+    for node in ast.parse(source).body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        is_case = any(
+            _base_name(base).endswith(TESTCASE_SUFFIX) or _base_name(base) in case_classes
+            for base in node.bases
+        )
+        if not is_case:
+            continue
+        case_classes.add(node.name)
+        total += len(
+            {
+                item.name
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and item.name.startswith(TEST_PREFIX)
+            }
+        )
+    return total
+
+
+def count_all(app_path: Path = APP_PATH) -> dict[str, int]:
+    """Static test-method count for every discovered test module."""
+    return {
+        module: count_test_methods(module_path(module, app_path).read_text(encoding="utf-8"))
+        for module in discover_modules(app_path)
+    }
+
+
+# --- timing hints, weights and partition ----------------------------------------------------
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def load_hints(path: Path = HINTS) -> dict[str, float]:
+    """Measured seconds per module from the optional hints file. No file means no hints."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ShardError(f"cannot read timing hints {path}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ShardError(f"{path}: expected an object with version 1")
+    raw = data.get("modules")
+    if not isinstance(raw, dict):
+        raise ShardError(f"{path}: 'modules' must be an object")
+    hints: dict[str, float] = {}
+    for name, info in raw.items():
+        seconds = info.get("seconds") if isinstance(info, dict) else None
+        if not _is_number(seconds) or seconds < 0:
+            raise ShardError(f"{path}: module {name!r} needs a number 'seconds' >= 0")
+        hints[str(name)] = float(seconds)
+    return hints
+
+
 @dataclass(frozen=True)
 class ModuleInfo:
-    tests: int
-    seconds: float
+    tests: int  # the floor: the static test-method count
+    seconds: float  # the measured hint, or the default for a module without one
 
     @property
     def weight(self) -> float:
         return self.seconds + INVOCATION_OVERHEAD_S
-
-
-@dataclass(frozen=True)
-class Manifest:
-    shards: int
-    modules: dict[str, ModuleInfo]
 
 
 @dataclass(frozen=True)
@@ -105,55 +194,38 @@ class ShardPlan:
     seconds: float
 
 
-def _is_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+def median(values: Sequence[float]) -> float:
+    ordered = sorted(values)
+    if not ordered:
+        return 0.0
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
 
 
-def _is_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+def build_modules(counts: Mapping[str, int], hints: Mapping[str, float]) -> dict[str, ModuleInfo]:
+    """Every module on disk with its floor and its balancing time.
 
-
-def load_manifest(path: Path = MANIFEST) -> Manifest:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ShardError(f"cannot read shard manifest {path}: {exc}") from exc
-    if not isinstance(data, dict) or data.get("version") != 1:
-        raise ShardError(f"{path}: expected an object with version 1")
-    count = data.get("shards")
-    if not _is_int(count) or count < 1:
-        raise ShardError(f"{path}: 'shards' must be a positive integer")
-    raw = data.get("modules")
-    if not isinstance(raw, dict) or not raw:
-        raise ShardError(f"{path}: 'modules' must be a non-empty object")
-    modules: dict[str, ModuleInfo] = {}
-    for name, info in raw.items():
-        if not (
-            isinstance(info, dict)
-            and _is_int(info.get("tests"))
-            and info["tests"] >= 1
-            and _is_number(info.get("seconds"))
-            and info["seconds"] >= 0
-        ):
+    A hint for a module that is not on disk is ignored with a warning. A module without a hint
+    gets the median of the hints that do match a module on disk (0 when there are none).
+    """
+    for module in sorted(set(hints) - set(counts)):
+        _warn(f"ignoring timing hint for {module}: no such test module on disk")
+    for module in sorted(counts):
+        if counts[module] < 1:
             raise ShardError(
-                f"{path}: module {name!r} needs integer 'tests' >= 1 and number 'seconds'"
+                f"{module} has no test methods; a module without a floor cannot be checked"
             )
-        modules[str(name)] = ModuleInfo(int(info["tests"]), float(info["seconds"]))
-    return Manifest(count, modules)
+    default = median([hints[m] for m in counts if m in hints])
+    return {
+        module: ModuleInfo(counts[module], hints.get(module, default))
+        for module in sorted(counts)
+    }
 
 
-def verify(manifest: Manifest, discovered: Iterable[str]) -> None:
-    """Fail unless the manifest's module set equals the discovered set exactly."""
-    listed = set(manifest.modules)
-    found = set(discovered)
-    missing = sorted(found - listed)
-    stale = sorted(listed - found)
-    if missing or stale:
-        lines = ["ci/frappe_shards.json does not match the test modules on disk:"]
-        lines += [f"  on disk but not in the manifest (would NOT be sharded): {m}" for m in missing]
-        lines += [f"  in the manifest but not on disk: {m}" for m in stale]
-        lines.append("Regenerate with `python3 scripts/ci_frappe_shards.py profile LOG ...`.")
-        raise ShardError("\n".join(lines))
+def load_modules(app_path: Path = APP_PATH, hints_path: Path = HINTS) -> dict[str, ModuleInfo]:
+    return build_modules(count_all(app_path), load_hints(hints_path))
 
 
 def assign(modules: Mapping[str, ModuleInfo], shards: int) -> list[list[str]]:
@@ -215,20 +287,20 @@ def _improve(parts: list[list[str]], loads: list[float], modules: Mapping[str, M
         loads[other] += delta
 
 
-def shard_summary(manifest: Manifest) -> list[ShardPlan]:
+def shard_summary(modules: Mapping[str, ModuleInfo], shards: int = PLAN_SHARDS) -> list[ShardPlan]:
     return [
         ShardPlan(
             shard=index,
             modules=mods,
-            tests=sum(manifest.modules[m].tests for m in mods),
-            seconds=round(sum(manifest.modules[m].weight for m in mods), 1),
+            tests=sum(modules[m].tests for m in mods),
+            seconds=round(sum(modules[m].weight for m in mods), 1),
         )
-        for index, mods in enumerate(assign(manifest.modules, manifest.shards), start=1)
+        for index, mods in enumerate(assign(modules, shards), start=1)
     ]
 
 
-def select(manifest: Manifest, shard: int) -> ShardPlan:
-    rows = shard_summary(manifest)
+def select(modules: Mapping[str, ModuleInfo], shard: int, shards: int = PLAN_SHARDS) -> ShardPlan:
+    rows = shard_summary(modules, shards)
     if not 1 <= shard <= len(rows):
         raise ShardError(f"shard must be between 1 and {len(rows)}, got {shard}")
     return rows[shard - 1]
@@ -274,20 +346,21 @@ def run_module(command: Sequence[str], cwd: Path, log: TextIO) -> tuple[int, str
 
 
 def run_shard(
-    manifest: Manifest,
+    modules: Mapping[str, ModuleInfo],
     shard: int,
     make_command: Callable[[str], list[str]],
     bench_dir: Path,
     log_path: Path,
+    shards: int = PLAN_SHARDS,
 ) -> int:
     """Run every module of the shard; every module runs even after an earlier failure."""
-    modules = select(manifest, shard).modules
+    names = select(modules, shard, shards).modules
     failures: list[str] = []
     ran_total = 0
     started = time.monotonic()
     with log_path.open("a", encoding="utf-8") as log:
-        for module in modules:
-            expected = manifest.modules[module].tests
+        for module in names:
+            expected = modules[module].tests
             print(f"::group::shard {shard}: {module} (expect >= {expected} tests)", flush=True)
             t0 = time.monotonic()
             rc, output = run_module(make_command(module), bench_dir, log)
@@ -297,9 +370,9 @@ def run_shard(
             if rc != 0:
                 failures.append(f"{module}: bench run-tests exited {rc}")
             elif ran < expected:
-                failures.append(f"{module}: ran {ran} tests, manifest requires at least {expected}")
+                failures.append(f"{module}: ran {ran} tests, at least {expected} required")
     print(
-        f"shard {shard}: {len(modules)} modules, {ran_total} tests, "
+        f"shard {shard}: {len(names)} modules, {ran_total} tests, "
         f"{time.monotonic() - started:.0f}s, {len(failures)} failing"
     )
     for failure in failures:
@@ -307,7 +380,7 @@ def run_shard(
     return 1 if failures else 0
 
 
-# --- profiling ------------------------------------------------------------------------------
+# --- profiling (refreshes the timing hints only) --------------------------------------------
 
 
 def profile_log(text: str) -> dict[str, tuple[int, float]]:
@@ -338,32 +411,22 @@ def profile_log(text: str) -> dict[str, tuple[int, float]]:
     return result
 
 
-def build_manifest(
-    logs: Sequence[str], shards: int, source: str, extra_modules: Iterable[str] = ()
-) -> dict[str, object]:
+def build_hints(logs: Sequence[str], source: str, known: Iterable[str]) -> dict[str, object]:
+    """Timing hints (mean seconds over the logs) for the modules in ``known`` that were profiled."""
     profiles = [profile_log(text) for text in logs]
-    names = sorted({m for p in profiles for m in p} | set(extra_modules))
+    profiled = {module for p in profiles for module in p}
     modules: dict[str, dict[str, float]] = {}
-    for name in names:
-        counts = [p[name][0] for p in profiles if name in p]
+    for name in sorted(profiled & set(known)):
         secs = [p[name][1] for p in profiles if name in p]
-        if max(counts, default=0) < 1:
-            raise ShardError(
-                f"module {name} has no profiled tests (missing or zero profile data); "
-                "a module without a test floor cannot be sharded safely"
-            )
-        modules[name] = {
-            "tests": max(counts, default=0),
-            "seconds": round(sum(secs) / len(secs), 1) if secs else 0.0,
-        }
-    return {"version": 1, "shards": shards, "source": source, "modules": modules}
+        modules[name] = {"seconds": round(sum(secs) / len(secs), 1)}
+    return {"version": 1, "source": source, "modules": modules}
 
 
 # --- CLI ------------------------------------------------------------------------------------
 
 
-def _cmd_table(manifest: Manifest) -> int:
-    rows = shard_summary(manifest)
+def _cmd_table(modules: Mapping[str, ModuleInfo]) -> int:
+    rows = shard_summary(modules)
     for row in rows:
         print(
             f"shard {row.shard}: {len(row.modules)} modules, {row.tests} tests, "
@@ -375,21 +438,15 @@ def _cmd_table(manifest: Manifest) -> int:
     return 0
 
 
-def _cmd_plan(manifest: Manifest, shard: int, out: Path) -> int:
-    if manifest.shards != PLAN_SHARDS:
-        raise ShardError(
-            f"manifest shard count is {manifest.shards}, but the CI matrix runs exactly "
-            f"{PLAN_SHARDS} shards"
-        )
-    verify(manifest, discover_modules())
-    chosen = select(manifest, shard)
+def _cmd_plan(modules: Mapping[str, ModuleInfo], shard: int, out: Path) -> int:
+    chosen = select(modules, shard)
     if not chosen.modules or chosen.tests < 1:
         raise ShardError(f"shard {shard} would run no tests")
     out.mkdir(parents=True, exist_ok=True)
     (out / "modules.txt").write_text("\n".join(chosen.modules) + "\n", encoding="utf-8")
     (out / "min_tests.txt").write_text(f"{chosen.tests}\n", encoding="utf-8")
     print(
-        f"shard {shard}/{manifest.shards}: {len(chosen.modules)} modules, "
+        f"shard {shard}/{PLAN_SHARDS}: {len(chosen.modules)} modules, "
         f"floor {chosen.tests} tests, predicted {chosen.seconds} s per pass"
     )
     for module in chosen.modules:
@@ -399,7 +456,7 @@ def _cmd_plan(manifest: Manifest, shard: int, out: Path) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else "")
-    parser.add_argument("--manifest", type=Path, default=MANIFEST)
+    parser.add_argument("--hints", type=Path, default=HINTS, help="optional timing hints file")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("table")
     plan = sub.add_parser("plan")
@@ -412,23 +469,21 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--log", type=Path, required=True)
     prof = sub.add_parser("profile")
     prof.add_argument("logs", nargs="+", type=Path)
-    prof.add_argument("--shards", type=int, default=PLAN_SHARDS)
     prof.add_argument("--source", default="regenerated from CI logs")
     args = parser.parse_args(argv)
     try:
         if args.command == "profile":
             texts = [p.read_text(encoding="utf-8", errors="replace") for p in args.logs]
-            built = build_manifest(texts, args.shards, args.source, discover_modules())
-            print(json.dumps(built, indent=2, sort_keys=False))
+            hints = build_hints(texts, args.source, discover_modules())
+            print(json.dumps(hints, indent=2))
             return 0
-        manifest = load_manifest(args.manifest)
+        modules = load_modules(APP_PATH, args.hints)
         if args.command == "table":
-            return _cmd_table(manifest)
+            return _cmd_table(modules)
         if args.command == "plan":
-            return _cmd_plan(manifest, args.shard, args.out)
-        verify(manifest, discover_modules())
+            return _cmd_plan(modules, args.shard, args.out)
         return run_shard(
-            manifest,
+            modules,
             args.shard,
             lambda module: bench_command(args.site, module),
             args.bench_dir,
