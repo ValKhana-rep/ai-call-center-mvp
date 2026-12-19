@@ -6,8 +6,8 @@ edits a committed list. Nothing may be lost or run twice:
 * every test module on disk (Frappe's discovery walk) is in exactly one shard: the partition is
   complete and disjoint;
 * the partition is deterministic: the same files always give the same shards;
-* each module's floor is its static count of ``test*`` methods defined in class bodies (a text scan),
-  and the counts of real modules reproduce;
+* each module's floor is its static count of ``test*`` methods defined in class bodies
+  (a text scan), and the counts of real modules reproduce;
 * timing hints (ci/frappe_timing_hints.json) only balance the shards: a module without a hint gets
   the median, a stale hint is ignored with a warning, and no hint changes a floor.
 """
