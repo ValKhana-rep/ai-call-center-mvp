@@ -42,6 +42,41 @@ LiveKit Cloud Build free tier.
   credential/process and kept separate from feature PRs. Never elevate an agent
   token's workflow permission.
 
+### Pre-PR checks and merge queue
+
+- Pre-PR checks run on the ValKhana Main VM, never on the owner's laptop. Commit first:
+  step c scans the committed HEAD.
+
+  ```sh
+  ~/prepr/prepr-check.sh <repo-dir> [base-ref]   # base-ref defaults to origin/main
+  ```
+
+- The steps mirror the CI `root-checks` job:
+  - a) `ruff format --check`
+  - b) `ruff check` (ruff pinned to the version in `uv.lock`)
+  - c) gitleaks 8.30.1 over the PR range plus the HEAD tree, using the CI config
+  - d) the root pytest suite, single worker, `umask 022`
+- Result is PASS or FAIL. PARTIAL means everything passed except the Chrome-only node
+  fake-room suite (`tests/test_harness_node_suite.py`), which is not run on Main;
+  GitHub CI runs it.
+- Memory limit on Main: at most 2 working agents at once, and single-worker tests.
+- Frappe test shards and the image build run only on GitHub CI.
+- The PR body needs a `## Validation` heading. Put the pre-PR script summary there and,
+  for changes that deploy to the Hub, Hub Preview evidence (command output or
+  screenshots). Preview first, then Demo.
+- Merge queue: `main` uses a GitHub merge queue (squash). After the required review and
+  green CI, add the PR with:
+
+  ```sh
+  gh-valkhana pr merge <N> --squash --match-head-commit <SHA>
+  ```
+
+  CI re-runs on the `merge_group` ref, so no manual rebase is needed. Never use `--admin`.
+- No shared CI test-list edits: Frappe test modules and their test-count floors are
+  discovered automatically (`scripts/ci_frappe_shards.py`). Timing hints in
+  `ci/frappe_timing_hints.json` are optional; that file lands with PR #129.
+- Test literals must never look like keys: gitleaks scans every commit in the PR range.
+
 ## Merge policy
 
 Merge policy (owner decision 2026-12-02): **Full Send** for the approved MVP integration queue. A PR may
