@@ -14,7 +14,7 @@ Describe exactly one capability and its owned integration boundaries. Specify wh
 - [ ] Permission and failure-path behavior
 - [ ] Deterministic test and integration test
 - [ ] Documentation/contract updated
-- [ ] PR CI and independent dual-provider reviews on final SHA
+- [ ] PR CI and the independent Opus exact-head review on final SHA
 
 ## Dependencies and concerns
 

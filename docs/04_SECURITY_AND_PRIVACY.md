@@ -100,4 +100,4 @@ Any future real operation in Jamaica or elsewhere must assess data-protection ru
 
 ## Merge/security gate
 
-High-risk changes (authorization logic, service users and roles, protected-field hooks, agent/Flow tools, secrets, external webhooks, CI workflows, account linkage) require explicit threat-case tests and both independent reviews. The project does not modify T3 native merge/review skills to achieve this. Negative tests: E2E-25–40.
+High-risk changes (authorization logic, service users and roles, protected-field hooks, agent/Flow tools, secrets, external webhooks, CI workflows, account linkage) require explicit threat-case tests and the independent Opus exact-head review. The project does not modify T3 native merge/review skills to achieve this. Negative tests: E2E-25–40.

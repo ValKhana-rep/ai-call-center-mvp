@@ -15,7 +15,7 @@
 | ADR-007 | Accepted for MVP | One fictional business and synthetic data | Realistic functional test without multi-tenant provisioning |
 | ADR-008 | **Superseded by ADR-029 (v1.3)** | App-owned PostgreSQL was the authoritative booking store and held sessions, operations, audit and outbox | Booking → ERPNext `Appointment`; journal/audit → `ai_call_center` DocTypes; no separate database |
 | ADR-009 | Accepted for MVP | Single employee UI and explicit sources of truth | Now realised by the Frappe site (ADR-029) |
-| ADR-010 | Accepted for MVP | PR system is tested, not reimplemented | Keep independent reviewers, deterministic CI and native skills |
+| ADR-010 | Accepted for MVP | PR system is tested, not reimplemented | Keep the independent review, deterministic CI and native skills |
 | ADR-011 | **Superseded by ADR-029 (v1.3)** | EspoCRM Meetings were a read-only projection of PostgreSQL bookings | No projection: Appointment and its Event commit together |
 | ADR-012 | Accepted, carried; superseded by Flow (2026-12-10) | Read-only Nod manager tools first, then gated write actions | Reduce authorization risk during initial integration |
 
@@ -23,7 +23,7 @@
 - ADR-013 (accepted): synthetic identity/challenge and trusted confirmation/approval flows in doc 12; no production identity provider needed for pilot.
 - ADR-014 (**superseded by ADR-028 (v1.3)**; rules carried): the v1.2 PostgreSQL operation journal + transactional outbox is replaced by `AI Operation` / `AI Action Log` / `AI Operation Event` DocTypes with Frappe background jobs/Webhooks. Carried rules (document 12 §3–§4): durable journal; local writes commit domain + operation + audit + event row atomically; outside-transaction writes commit `pending` intent first, then finalize status + audit + event row in ONE transaction; crash → reconciliation by immutable external reference; delivery only after commit.
 - ADR-015 (**superseded by ADR-028 (v1.3)**): protected writes previously went through the gateway with EspoCRM UI/API restrictions; now enforced by Frappe permission levels + `ai_call_center` validation hooks.
-- ADR-016 (accepted): repository readiness before first docs PR; both native modes observed, mandatory reviewers reserved for independent review. No change to deployed ValKhana.
+- ADR-016 (accepted): repository readiness before first docs PR; both native modes observed, the independent review reserved for exact-head review. No change to deployed ValKhana.
 - ADR-017 (accepted): preserve original voice plan verbatim; its future multibusiness/telephony proposals do not override current scope.
 - ADR-018 (accepted): hosted decision selection based on measured baseline and safety gates; fallback remains when no free model qualifies.
 - ADR-019 (**superseded by ADR-028 (v1.3)**): EspoCRM extension service credential + signed per-request actor assertion to FastAPI. Not needed: staff authenticate directly to the Frappe site and roles are derived server-side.
