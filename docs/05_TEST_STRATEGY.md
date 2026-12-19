@@ -66,7 +66,7 @@ Use 100 labelled synthetic requests across FAQ, booking, billing/complaint, ambi
 | Secrets | No committed credential files; secret scan passes (history scan per WF-02) |
 | Workflow integrity | CI workflow modifications require trusted owner-controlled workflow-permission path |
 | Review | Independent Opus exact-head code/security verdict on final SHA |
-| Merge | Required CI/status and the Opus exact-head verdict green on same SHA; no bypass. **Staged evidence (M1′ only, P1):** Before FND-02 merges there must be a green `ci` run that installed the pinned stack and ran the app tests on a tree whose FND-01 inputs (`deploy/apps.json`, `apps/ai_call_center/**`, deploy build inputs) are verified identical to FND-01's merged content. Either evidence route must check that identity: WF-02's stacked PR run (invalidated if FND-01's head changes), or a run on `main` whose tree still has those inputs unchanged from the FND-01 merge. This evidence is additional to, and never replaces, each PR's own exact-head `ci` and dual-review gate. |
+| Merge | Required CI/status and the Opus exact-head verdict green on same SHA; no bypass. **Staged evidence (M1′ only, P1):** Before FND-02 merges there must be a green `ci` run that installed the pinned stack and ran the app tests on a tree whose FND-01 inputs (`deploy/apps.json`, `apps/ai_call_center/**`, deploy build inputs) are verified identical to FND-01's merged content. Either evidence route must check that identity: WF-02's stacked PR run (invalidated if FND-01's head changes), or a run on `main` whose tree still has those inputs unchanged from the FND-01 merge. This evidence is additional to, and never replaces, each PR's own exact-head `ci` and Opus exact-head review gate. |
 
 ## Test evidence format
 
