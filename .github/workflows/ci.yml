@@ -5,13 +5,16 @@ on:
     branches: [main]
   push:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.run_id) }}
-  # Superseded PR runs are cancelled; pushes to main get a unique group and never cancel.
+  # Superseded PR runs are cancelled; pushes to main and merge queue runs (merge_group, whose
+  # github.ref is unique per queue entry) get a unique group and never cancel.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Job graph (WF-03): root-checks, frappe-tests, image and agent run in parallel; the final job
@@ -69,6 +72,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           BEFORE: ${{ github.event.before }}
           GITHUB_SHA: ${{ github.sha }}
           GIT_ATTR_NOSYSTEM: "1"
@@ -115,6 +120,13 @@ jobs:
                 exit 1
               fi
               log_opts="${git_log_prefix} ${BASE_SHA}..${HEAD_SHA}"
+              ;;
+            merge_group)
+              if [[ ! "${MERGE_GROUP_BASE_SHA}" =~ ${sha_re} ]] || [[ ! "${MERGE_GROUP_HEAD_SHA}" =~ ${sha_re} ]]; then
+                echo "Error: merge_group requires valid 40-hex MERGE_GROUP_BASE_SHA and MERGE_GROUP_HEAD_SHA" >&2
+                exit 1
+              fi
+              log_opts="${git_log_prefix} ${MERGE_GROUP_BASE_SHA}..${MERGE_GROUP_HEAD_SHA}"
               ;;
             push)
               if [[ ! "${GITHUB_SHA}" =~ ${sha_re} ]]; then
