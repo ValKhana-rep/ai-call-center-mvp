@@ -188,8 +188,7 @@ def build_modules(counts: Mapping[str, int], hints: Mapping[str, float]) -> dict
             )
     default = median([hints[m] for m in counts if m in hints])
     return {
-        module: ModuleInfo(counts[module], hints.get(module, default))
-        for module in sorted(counts)
+        module: ModuleInfo(counts[module], hints.get(module, default)) for module in sorted(counts)
     }
 
 
