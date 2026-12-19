@@ -6,6 +6,7 @@ range-selection logic in ``.github/workflows/ci.yml``:
 1. ``pull_request``: ``-m --full-history <base>..<head>``
 2. ``push`` (valid non-zero ``BEFORE`` present in clone): ``-m --full-history <before>..<sha>``
 3. ``push`` (missing/zero/unknown ``BEFORE``): ``-m --full-history <sha>``
+4. ``merge_group``: ``-m --full-history <merge_group.base_sha>..<merge_group.head_sha>``
 """
 
 import json
@@ -598,6 +599,9 @@ _RANGE_PRELUDE = "set -euo pipefail\nowner_flags=(--stub-owner-flags)\n"
         ("push", "not-a-sha", "ERROR"),
         ("pull_request", "bad-base", "ERROR"),
         ("push", "bad-head", "ERROR"),
+        ("merge_group", None, "{base}..{head}"),
+        ("merge_group", "bad-base", "ERROR"),
+        ("merge_group", "bad-head", "ERROR"),
         ("workflow_dispatch", None, "ERROR"),
     ],
 )
@@ -626,6 +630,8 @@ def test_workflow_range_case_logic_with_stub_gitleaks(
             "EVENT_NAME": event,
             "BASE_SHA": "zzz" if before == "bad-base" else base,
             "HEAD_SHA": head,
+            "MERGE_GROUP_BASE_SHA": "zzz" if before == "bad-base" else base,
+            "MERGE_GROUP_HEAD_SHA": "bad" if before == "bad-head" else head,
             "GITHUB_SHA": "bad" if before == "bad-head" else head,
             "BEFORE": {None: "", "base": base, "bad-base": "", "bad-head": ""}.get(before, before)
             or "",

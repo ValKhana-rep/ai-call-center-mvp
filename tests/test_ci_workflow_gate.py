@@ -405,7 +405,15 @@ def test_no_continue_on_error_anywhere() -> None:
     assert "continue-on-error" not in CI_YML.read_text(encoding="utf-8")
 
 
-TRIGGER_BLOCK = "on:\n  pull_request:\n    branches: [main]\n  push:\n    branches: [main]\n"
+TRIGGER_BLOCK = (
+    "on:\n"
+    "  pull_request:\n"
+    "    branches: [main]\n"
+    "  push:\n"
+    "    branches: [main]\n"
+    "  merge_group:\n"
+    "    types: [checks_requested]\n"
+)
 
 
 def _check_triggers(text: str) -> None:
@@ -443,8 +451,9 @@ def test_concurrency_is_pinned() -> None:
         "concurrency:\n"
         "  group: ci-${{ github.event.pull_request.number"
         " || format('{0}-{1}', github.ref, github.run_id) }}\n"
-        "  # Superseded PR runs are cancelled; pushes to main get a unique group and never"
-        " cancel.\n"
+        "  # Superseded PR runs are cancelled; pushes to main and merge queue runs (merge_group,"
+        " whose\n"
+        "  # github.ref is unique per queue entry) get a unique group and never cancel.\n"
         "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
     )
 
