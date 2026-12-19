@@ -30,17 +30,33 @@ LiveKit Cloud Build free tier.
 
 ## Pull requests
 
-- Every PR needs an independent reviewer A review and an independent
-  reviewer B review of the exact current head SHA. The implementing model
-  never reviews its own change. New commits require fresh reviews.
-- No reviewer substitution, except the fallback reviewer fallback in the merge policy (only when reviewer B returns
-  a usage-limit error). If a mandatory reviewer or gate is otherwise unavailable, keep the PR not-ready
-  and report.
+- Merge needs ONE independent Opus exact-head review (PASS on the exact head SHA), green
+  required `ci`, and no open owner decision. The implementing model never reviews its own
+  change.
+- External models (e.g. Sol, Gemini Hydrogen) give feedback only, after the work is done.
+  They never block a merge.
+- No reviewer substitution: a missing review is never a PASS. Keep the PR not-ready and report.
+- Verdicts are PASS, FAIL, INCOMPLETE or STALE. A PASS never carries to a newer head;
+  that is STALE and needs a fresh review.
 - Blocking findings must be resolved and required CI must pass.
-- Never bypass branch protection or use admin merge.
+- Never bypass branch protection or use `--admin`.
 - Changes under `.github/workflows/**` are pushed only through the owner-controlled
   credential/process and kept separate from feature PRs. Never elevate an agent
   token's workflow permission.
+
+### PR scope and review flow
+
+- PR size: about 400 changed lines, excluding generated files and lockfiles, with one
+  acceptance criterion per PR. The implementation brief carries its acceptance criteria
+  and any accepted limitations (L-n).
+- Start the exact-head review once the fast `root-checks` job passes on that head.
+- Round 1 lists all findings at once. Round 2 and later are delta reviews (prior findings
+  plus the interdiff from the last reviewed SHA), still with an exact-head verdict.
+- A new blocker must name the requirement, scenario and impact. Deferred and polish items
+  (POLISH-BACKLOG P-n/L-n) are not re-raised.
+- Record each verdict as one PR comment: `PASS|FAIL <sha> round N — <one-line reason>`.
+  No secrets, IPs, hostnames or private paths.
+- Merge queue: BEHIND is never a reason to rebase. Rebase only on DIRTY/conflict.
 
 ### Pre-PR checks and merge queue
 
@@ -56,6 +72,8 @@ LiveKit Cloud Build free tier.
   - b) `ruff check` (ruff pinned to the version in `uv.lock`)
   - c) gitleaks 8.30.1 over the PR range plus the HEAD tree, using the CI config
   - d) the root pytest suite, single worker, `umask 022`
+  - e) `uv run mypy` (same as the CI `root-checks` Typecheck step)
+  - f) `uv run python scripts/check_md_links.py` (same as the CI `root-checks` docs step)
 - Result is PASS or FAIL. PARTIAL means everything passed except the Chrome-only node
   fake-room suite (`tests/test_harness_node_suite.py`), which is not run on Main;
   GitHub CI runs it.
@@ -72,6 +90,7 @@ LiveKit Cloud Build free tier.
   ```
 
   CI re-runs on the `merge_group` ref, so no manual rebase is needed. Never use `--admin`.
+  The queue check timeout is 110 minutes.
 - No shared CI test-list edits: Frappe test modules and their test-count floors are
   discovered automatically (`scripts/ci_frappe_shards.py`). Timing hints in
   `ci/frappe_timing_hints.json` are optional; that file lands with PR #129.
@@ -83,15 +102,14 @@ Merge policy (owner decision 2026-12-02): **Full Send** for the approved MVP int
 be merged autonomously (squash, `--match-head-commit <reviewed sha>`, through branch protection, never
 admin override) only when:
 
-- both required independent reviewers (reviewer A and reviewer B; fallback reviewer at medium only
-  when reviewer B returns a usage-limit error) pass the exact current head;
-- all mandatory deterministic CI checks pass;
-- reviewer findings are reconciled;
+- the Opus exact-head review is PASS on the current head;
+- required `ci` is green;
+- review findings are resolved or logged;
 - no unresolved owner decision remains;
 - no new security limitation requires explicit acceptance;
 - no unauthorized scope expansion;
 - no additional expenditure;
-- any new commit or re-sync has received the required exact-head reviews.
+- any new commit or re-sync has a fresh exact-head review.
 
 Failed mandatory reviews are never waived autonomously, and reviewers are never substituted to obtain a
 favourable verdict.
