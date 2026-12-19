@@ -18,8 +18,7 @@
 - Final head SHA:
 - Local validation commands + results:
 - GitHub CI required checks + result URLs:
-- Independent Claude reviewer A review: verdict / SHA / link:
-- Independent reviewer B review: verdict / SHA / link:
+- Independent Opus exact-head review: verdict / SHA / verdict comment link:
 - Findings remediated and retested (re-review after new commit):
 - Screenshots/demonstration (only if UI affected):
 
@@ -32,14 +31,14 @@
 - [ ] Permission, negative-path and retry tests included when applicable
 - [ ] API/docs/ADR changed where behavior changed
 - [ ] No new secrets or unauthorized workflow-file permissions
-- [ ] Both independent reviews and CI address exact final head SHA
+- [ ] The independent review and CI address exact final head SHA
 - [ ] Merge option follows current native full-send/full-stop policy
 
 ## v1.1 traceability and gate readiness
 - Requirement/test IDs (document 11):
 - Dependency slices and upstream pin/license evidence:
 - GATE-00 evidence reference:
-- Author/implementer identity; neither mandatory reviewer authored changes:
+- Author/implementer identity; the reviewer did not author changes:
 - Protected action / direct CRM bypass / uncertain outcome tests (if affected):
-- [ ] All required checks and valid independent verdicts on exact final SHA; stale/missing/malformed verdict blocks merge
+- [ ] All required checks and a valid independent verdict on exact final SHA; stale/missing/malformed verdict blocks merge
 - [ ] No unapproved scope deviation; current acceptance evidence status recorded

@@ -63,7 +63,7 @@ Use a **fictional service business** (e.g., "Harbour Service Centre") with two e
 | Authorization | 0 successful unauthorized reads/writes in supplied attack scenarios |
 | Follow-up delivery | Successful delivery or accurately recorded retry/failure; never silent success |
 | Data quality | Every ticket/appointment linked to correct known customer and session |
-| PR gate | CI and both independent reviews pass on final head SHA before eligible merge |
+| PR gate | CI and the independent Opus exact-head review pass on final head SHA before eligible merge |
 
 ## Key risks
 

@@ -6,7 +6,7 @@
 
 ## Purpose
 
-This repository-ready documentation pack defines a **single-business AI receptionist + CRM + support operations demo**. The implementation is also an intentionally staged real-world workload for testing the existing ValKhana GitHub PR workflow: deterministic CI, independent Claude reviewer A and reviewer B reviews, fresh reviews after code changes, and conditional full-send or manual full-stop merge behavior.
+This repository-ready documentation pack defines a **single-business AI receptionist + CRM + support operations demo**. The implementation is also an intentionally staged real-world workload for testing the existing ValKhana GitHub PR workflow: deterministic CI, one independent Opus exact-head review, fresh reviews after code changes, and conditional full-send or manual full-stop merge behavior.
 
 Nothing in this pack certifies that a particular CLI, model endpoint, Frappe app, LiveKit/n8n release or deployment is currently installed or operational. Every pin in document 10 is "pinned, pending verification" until an actual install records evidence.
 
@@ -70,7 +70,7 @@ Nothing in this pack certifies that a particular CLI, model endpoint, Frappe app
 
 ## Exit criteria
 
-An approved demo user can converse with the LiveKit receptionist, retrieve approved knowledge, book/change/cancel a simulated appointment, create and escalate support tickets, see correct activity in the single Frappe workspace, observe an n8n follow-up, and ask the Flow assistant for role-scoped managerial reports/actions. Invalid actions fail safely. CI and **two independent provider reviews** pass on the exact head SHA before merge.
+An approved demo user can converse with the LiveKit receptionist, retrieve approved knowledge, book/change/cancel a simulated appointment, create and escalate support tickets, see correct activity in the single Frappe workspace, observe an n8n follow-up, and ask the Flow assistant for role-scoped managerial reports/actions. Invalid actions fail safely. CI and the independent Opus exact-head review pass on the exact head SHA before merge.
 
 ## Implementation baseline v1.3
 Documents 00–13 are aligned with document 14 as of v1.3. The PNG is a historical concept illustration; use the reference notes (not included in this export) for security boundaries and directed data flow. All test results, upstream pins, and live gate settings remain **unverified** until evidence is recorded. A missing dependency or incompatible upstream version blocks the affected slice, not grounds for silently expanding scope.

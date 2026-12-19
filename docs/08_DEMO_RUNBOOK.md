@@ -130,7 +130,7 @@ Each acceptance run records the installed and running version.
 - Test report: all 40 scenarios from `05_TEST_STRATEGY.md`, each with `Evidence tier` (`CI-site` / `product-host scripted` / `product-host live-attended`), PASS/FAIL/NOT RUN/NOT APPLICABLE/UNSUPPORTED, and defect references.
 - **Performance (two separately labelled records):** (1) ≥ 30 scripted API calls per main server path on the product host for p50/p95 against [document 12](12_IMPLEMENTATION_CONTRACT_DETAILS.md) (`≤ 2 s` excluding voice), labelled `"server-path performance measurement, not live acceptance"`; (2) voice-to-tool latency and native provider usage (duration, input/output tokens, turn latency, error classes, cost `$0` free tier) from attended live calls, raw values with `n` stated and no p95 claim.
 - n8n execution ID and outcome; sample `AI Operation Event` delivery state.
-- Two independent reviewer verdict records, final GitHub CI status and merge outcome where applicable.
+- Independent Opus exact-head review verdict record, final GitHub CI status and merge outcome where applicable.
 
 ## Reset
 
