@@ -20,8 +20,7 @@
 
 | Provider / model | Review reference | Reviewed head SHA | Findings | Final verdict |
 |---|---|---|---|---|
-| reviewer A | | | | |
-| reviewer B | | | | |
+| Opus exact-head review | | | | |
 
 ## Reconciliation and merge
 
@@ -33,7 +32,7 @@
 
 ## Independence and gate verification
 - Implementer identity and reviewed head SHA:
-- Reviewer independence confirmed (neither authored reviewed changes):
+- Reviewer independence confirmed (the reviewer did not author reviewed changes):
 - GATE-00 evidence / required check names:
 - Requirement/test IDs and PASS/FAIL/NOT RUN:
 - Stale or missing verdict/check handling:

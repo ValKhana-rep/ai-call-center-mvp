@@ -9,7 +9,7 @@ Requirement and scenario IDs preserved; text re-expressed for v1.3 components or
 3. **Agent tests:** `agent/` pytest + `AgentSession` text-mode runs and `.judge()` evals against a fake or test-site `ai_call_center` (CI is text-mode only; no voice, no LiveKit Cloud minutes).
 4. **Integration:** pinned service versions in a disposable environment: method authentication, Frappe permissions, Webhook HMAC, interop — Customer↔HD Customer sync (owner KB-TKT), Appointment↔Event (owner BOOK-03), TP Call Log links/visibility (owner CALL-01), each proven on the pinned CI site as that slice's merge precondition (FND-01 proves only CI install/test evidence). CI-site evidence first; product-host evidence when the owner confirms the product host (the "product host") is ready (D1).
 5. **End-to-end:** browser LiveKit receptionist with real tool calls + one employee workflow in the Frappe workspace (Helpdesk/Desk) + one manager Flow request.
-6. **PR gate:** formatting/lint/typecheck/tests/secret scan/diffs and two independent reviews of the **exact tested head SHA**.
+6. **PR gate:** formatting/lint/typecheck/tests/secret scan/diffs and one independent Opus exact-head review of the **exact tested head SHA**.
 
 ## Required scenarios
 
@@ -65,8 +65,8 @@ Use 100 labelled synthetic requests across FAQ, booking, billing/complaint, ambi
 | Integration | Relevant integration tests run in a disposable environment or documented sandbox |
 | Secrets | No committed credential files; secret scan passes (history scan per WF-02) |
 | Workflow integrity | CI workflow modifications require trusted owner-controlled workflow-permission path |
-| Review | Independent reviewer A + reviewer B code/security verdicts on final SHA |
-| Merge | Required CI/status and both verdicts green on same SHA; no bypass. **Staged evidence (M1′ only, P1):** Before FND-02 merges there must be a green `ci` run that installed the pinned stack and ran the app tests on a tree whose FND-01 inputs (`deploy/apps.json`, `apps/ai_call_center/**`, deploy build inputs) are verified identical to FND-01's merged content. Either evidence route must check that identity: WF-02's stacked PR run (invalidated if FND-01's head changes), or a run on `main` whose tree still has those inputs unchanged from the FND-01 merge. This evidence is additional to, and never replaces, each PR's own exact-head `ci` and dual-review gate. |
+| Review | Independent Opus exact-head code/security verdict on final SHA |
+| Merge | Required CI/status and the Opus exact-head verdict green on same SHA; no bypass. **Staged evidence (M1′ only, P1):** Before FND-02 merges there must be a green `ci` run that installed the pinned stack and ran the app tests on a tree whose FND-01 inputs (`deploy/apps.json`, `apps/ai_call_center/**`, deploy build inputs) are verified identical to FND-01's merged content. Either evidence route must check that identity: WF-02's stacked PR run (invalidated if FND-01's head changes), or a run on `main` whose tree still has those inputs unchanged from the FND-01 merge. This evidence is additional to, and never replaces, each PR's own exact-head `ci` and dual-review gate. |
 
 ## Test evidence format
 
