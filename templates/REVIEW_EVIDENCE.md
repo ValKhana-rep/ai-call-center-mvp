@@ -16,7 +16,7 @@
 | Integration | | | |
 | Secrets/security | | | |
 
-## Independent verdicts
+## Independent verdict (one row per review round)
 
 | Provider / model | Review reference | Reviewed head SHA | Findings | Final verdict |
 |---|---|---|---|---|
