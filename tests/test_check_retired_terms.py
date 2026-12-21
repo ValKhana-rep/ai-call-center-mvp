@@ -1,6 +1,7 @@
 """Tests for scripts/check_retired_terms.py (loaded by path; it is a standalone script)."""
 
 import importlib.util
+import shutil
 import subprocess
 from pathlib import Path
 from types import ModuleType
@@ -26,7 +27,11 @@ crt = _load()
 
 def _repo(root: Path, files: dict[str, str | bytes]) -> Path:
     """Create ``files`` under ``root`` and track them in a fresh git repository."""
-    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    git_path = shutil.which("git")
+    assert git_path is not None, "git must be on PATH to run these tests"
+    subprocess.run(  # noqa: S603 - argv list, no shell
+        [git_path, "init", "-q"], cwd=root, check=True
+    )
     for rel, content in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -34,7 +39,9 @@ def _repo(root: Path, files: dict[str, str | bytes]) -> Path:
             path.write_bytes(content)
         else:
             path.write_text(content, encoding="utf-8")
-    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(  # noqa: S603 - argv list, no shell
+        [git_path, "add", "-A"], cwd=root, check=True
+    )
     return root
 
 

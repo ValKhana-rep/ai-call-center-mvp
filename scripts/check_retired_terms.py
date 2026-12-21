@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 from fnmatch import fnmatchcase
@@ -52,8 +53,11 @@ HISTORY_ALLOWLIST: dict[str, str] = {
 
 def tracked_files(root: Path) -> list[str]:
     """Return the repository's tracked paths (forward slashes), as ``git ls-files`` reports them."""
-    out = subprocess.run(
-        ["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True
+    git_path = shutil.which("git")
+    if git_path is None:
+        raise SystemExit("error: git is required to list tracked files but was not found on PATH")
+    out = subprocess.run(  # noqa: S603 - argv list, no shell
+        [git_path, "ls-files", "-z"], cwd=root, capture_output=True, check=True
     ).stdout
     return [path for path in out.decode("utf-8").split("\0") if path]
 
