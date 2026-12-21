@@ -39,12 +39,12 @@ TP_LOG = "TP Call Log"
 CRM_LOG = "CRM Call Log"
 NATIVE_PTYPES = frozenset({"read", "write", "create", "delete", "export", "print"})
 TICKET_COMMENT = frozenset({"HD Ticket", "Comment"})
-BOOKING = frozenset({"Appointment", "Event", "ToDo"})
+BOOKING = frozenset({"Appointment", "Event", "Event Participants", "ToDo"})
 CONTACT_CALL = frozenset({"Contact", TP_LOG, CRM_LOG})
 FLOW_ROLE = frozenset({"Flow Pilot", "Role"})
 HANDOFF_ACTIONS = frozenset({"join_call", "escalation_recipient"})
 AI_SURFACES = frozenset(boundary.PROTECTED_DOCTYPES)
-CHILD_PARENTS = {"AI Operation Event": "AI Operation"}
+CHILD_PARENTS = {"AI Operation Event": "AI Operation", "Event Participants": "Event"}
 GROUP_SURFACES: dict[str, frozenset[str]] = {
 	"ticket_comment": TICKET_COMMENT,
 	"handoff": frozenset({TICKET}),
@@ -447,12 +447,18 @@ class TestRoleMatrixBooking(BookingToolsTestCase):
 		todo = frappe.db.get_value(
 			"ToDo", {"reference_type": "Appointment", "reference_name": appointment}, "name"
 		)
+		participant = frappe.db.get_value(
+			"Event Participants", {"parent": event, "parenttype": "Event"}, "name"
+		)
 		self.assertTrue(event, "the booking must create its Event")
+		self.assertTrue(participant, "the booking Event must name its customer as a participant")
 		self.assertTrue(todo, "the booking must assign a ToDo to the Appointment")
-		self.fixture.names.update(appointment=appointment, event=str(event), todo=str(todo))
+		self.fixture.names.update(
+			appointment=appointment, event=str(event), event_participant=str(participant), todo=str(todo)
+		)
 
 	def test_booking_cells(self) -> None:
-		"""Appointment, Event (Public, a gap cell) and ToDo for a guest, D-05, a staff user outside the team and AI principals."""
+		"""Appointment, Event (Public; L-21 closed: a guest reads only their own) and its participant row, ToDo, for a guest, D-05, a staff user outside the team and AI principals."""
 		cells = [cell for cell in rm.all_cells() if group_of(cell) == "booking"]
 		self.assertTrue(cells)
 		evaluate(self, cells, self.fixture)
