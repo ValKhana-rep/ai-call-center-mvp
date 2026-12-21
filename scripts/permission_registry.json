@@ -1,0 +1,9 @@
+{
+  "_about": "Authorization registry for ACC DocType permissions. scripts/check_permission_registry.py reads allowed_roles. Changing this list changes authorization policy: owner approval required (Full Stop).",
+  "allowed_roles": [
+    "Agent",
+    "Agent Manager",
+    "AI Operations Manager",
+    "System Manager"
+  ]
+}

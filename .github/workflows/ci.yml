@@ -173,6 +173,11 @@ jobs:
           UV_FROZEN: "1"
         run: uv run python scripts/check_md_links.py
 
+      - name: ACC DocType permission registry check
+        env:
+          UV_FROZEN: "1"
+        run: uv run python scripts/check_permission_registry.py
+
       - name: Lint
         env:
           UV_FROZEN: "1"

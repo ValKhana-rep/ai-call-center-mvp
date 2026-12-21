@@ -25,6 +25,7 @@ LiveKit Cloud Build free tier.
 - Typecheck: `uv run mypy`
 - Test: `uv run pytest`
 - Docs: `uv run python scripts/check_md_links.py`
+- ACC DocType permissions: `uv run python scripts/check_permission_registry.py`
 - Required CI check: `ci` (`.github/workflows/ci.yml`). It runs on every PR to
   `main` with no path filter; Python steps run once `pyproject.toml` exists.
 
@@ -125,3 +126,11 @@ Gate-test PRs on disposable branches are never merged.
 
 - Never post outside this repository without explicit owner approval of
   the final text.
+
+## Enforced rules
+
+Rules a script or CI step enforces, not only documents. Each new check adds one row.
+
+| Rule | Enforced by | Since PR |
+|---|---|---|
+| Every ACC DocType has explicit permission rows (child tables exempt) and grants only registry roles (`scripts/permission_registry.json`) | `scripts/check_permission_registry.py` (`root-checks`) | this PR (`correct/permission-registry`; number set at filing) |
