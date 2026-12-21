@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import io
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -42,8 +43,11 @@ TRAILER_RE = re.compile(r"^Test-removal:[ \t]*([^:\s]+):[ \t]*(\S.*?)[ \t]*$", r
 
 def git(*args: str) -> bytes:
     # Fixed git argv, no shell: the arguments are a revision and fixed paths from this script.
-    result = subprocess.run(  # noqa: S603, S607
-        ["git", *args], check=True, capture_output=True
+    git_path = shutil.which("git")
+    if git_path is None:
+        raise SystemExit("error: git is required to check test floors but was not found on PATH")
+    result = subprocess.run(  # noqa: S603 - argv list, no shell
+        [git_path, *args], check=True, capture_output=True
     )
     return result.stdout
 
