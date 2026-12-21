@@ -1,3 +1,9 @@
+## Unreleased: CI re-runnability pass runs only off pull_request (merge queue keeps both passes)
+
+- `.github/workflows/ci.yml`: the `frappe-tests` step "second run, same site - re-runnability" (which includes the residue check) now has `if: github.event_name != 'pull_request'`. PR runs do pass 1 only; `merge_group` (merge queue) and push to `main` still run both passes on every shard, so nothing reaches `main` unchecked. Shard floors, the `ci` gate, its `needs` and `REQUIRED_JOB_COUNT` are unchanged.
+- **Why:** pass 2 caught 10 failures in 9 PRs (2026-12-07 to 2026-12-18) that pass 1 missed; the merge queue still catches them before `main`, and PR CI is about 8 minutes faster.
+- **Tests:** `tests/test_ci_workflow_gate.py` pins the exact condition on that step and rejects a condition that skips pass 2 on `merge_group`. Docs: `docs/10`, `docs/12` (FND-02 proofs) and `deploy/README.md` (WF-02) describe the new split.
+
 ## Unreleased: harness live guard allows ui: wren (S2-8)
 
 - `liveTokenRefusal(args, { wren })`: a live run is allowed only on the `ui: wren` path, where the site asks the worker call-token endpoint and the harness mints no LiveKit token. Every legacy live path stays refused with the same message; offline runs are unchanged. `run-call.mjs` passes `{ wren }`.

@@ -380,12 +380,17 @@ def test_no_other_job_is_conditional_or_needs_anything() -> None:
         assert job.key("needs") is None, job.job_id
 
 
+PASS2_NAME = "Run ai_call_center tests for this shard (second run, same site - re-runnability)"
+# The only step condition in the file: pass 2 + residue skip pull_request runs and nothing else.
+PASS2_IF = "github.event_name != 'pull_request'"
+
 IF_KEY_RE = re.compile(r"^\s*(?:- )?if:")
-# Every job-level or step-level `if:` line, per job. Today the only one is the gate's own
-# job-level `if: always()`; any new condition must be added here deliberately.
+# Every job-level or step-level `if:` line, per job. Today these are the gate's own job-level
+# `if: always()` and the pass-2 step condition in frappe-tests; any new condition must be added
+# here deliberately.
 ALLOWED_IF_LINES: dict[str, list[str]] = {
     "root-checks": [],
-    "frappe-tests": [],
+    "frappe-tests": [f"        if: {PASS2_IF}"],
     "image": [],
     "agent": [],
     GATE: ["    if: always()"],
@@ -639,11 +644,13 @@ def test_frappe_shard_steps_keep_both_passes_and_the_residue_check() -> None:
     names = [str(step["name"]) for step in _steps(_jobs(CI_YML)["frappe-tests"])]
     assert names[0] == "Hosted-runner tripwire"
     first = names.index("Run ai_call_center tests for this shard (first run, fresh site)")
-    second = names.index(
-        "Run ai_call_center tests for this shard (second run, same site - re-runnability)"
-    )
+    second = names.index(PASS2_NAME)
     assert first < second == len(names) - 1  # the residue check is the tail of the second pass
-    second_run = str(_steps(_jobs(CI_YML)["frappe-tests"])[second]["run"])
+    steps = _steps(_jobs(CI_YML)["frappe-tests"])
+    # Pass 1 is unconditional; pass 2 and the residue check skip only pull_request runs.
+    assert "if" not in steps[first]
+    assert steps[second]["if"] == PASS2_IF
+    second_run = str(steps[second]["run"])
     assert second_run.index("check_frappe_test_log.py") < second_run.index(" residue")
 
 
@@ -1076,7 +1083,10 @@ def _validate_structure(text: str) -> None:
         keys = _job_keys(job)
         assert len(keys) == len(set(keys)) and set(keys) == JOB_KEYS[job_id], (job_id, keys)
         for step in _steps(job):
-            assert "if" not in step, (job_id, step.get("name"))
+            if job_id == "frappe-tests" and step.get("name") == PASS2_NAME:
+                assert step.get("if") == PASS2_IF, (job_id, step.get("if"))
+            else:
+                assert "if" not in step, (job_id, step.get("name"))
             assert "continue-on-error" not in step, (job_id, step.get("name"))
     assert "continue-on-error" not in text
 
@@ -1156,6 +1166,11 @@ ALL_SUCCESS = '"success success success success"'
         (AGENT_UV_WITH, AGENT_UV_WITH.replace("true", "false")),
         (AGENT_UV_WITH, AGENT_UV_WITH.replace("agent/uv.lock", "uv.lock")),
         (ROOT_UV_WITH, ROOT_UV_WITH.replace('"\n\n', '"\n          enable-cache: false\n\n')),
+        # Pass 2 and the residue check must still run on merge_group; this condition skips them.
+        (
+            f"      - name: {PASS2_NAME}\n        if: {PASS2_IF}\n",
+            f"      - name: {PASS2_NAME}\n        if: github.event_name != 'merge_group'\n",
+        ),
     ],
     ids=[
         "agent-step-single-quoted-if",
@@ -1185,6 +1200,7 @@ ALL_SUCCESS = '"success success success success"'
         "agent-setup-uv-cache-false",
         "agent-setup-uv-cache-root-lock",
         "root-setup-uv-changed-from-main",
+        "pass2-skipped-on-merge-group",
     ],
 )
 def test_workflow_structure_rejects_mutation(old: str, new: str) -> None:
