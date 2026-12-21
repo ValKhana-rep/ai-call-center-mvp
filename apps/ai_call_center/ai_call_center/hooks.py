@@ -288,8 +288,15 @@ has_permission = {
 	"Comment": "ai_call_center.ticket_guard.comment_has_permission",
 	"Appointment": "ai_call_center.booking_guard.appointment_has_permission",
 	# R1: the Event and ToDo a booking creates are not readable by AI principals (F-EVT: nor by Nod-only ones).
-	"Event": "ai_call_center.booking_guard.ai_blind_has_permission",
-	"Event Participants": "ai_call_center.booking_guard.ai_blind_has_permission",
+	# L-21: a Website User reads an Event only when it is theirs (owner or participant); Frappe ANDs the entries.
+	"Event": [
+		"ai_call_center.booking_guard.ai_blind_has_permission",
+		"ai_call_center.event_guard.event_has_permission",
+	],
+	"Event Participants": [
+		"ai_call_center.booking_guard.ai_blind_has_permission",
+		"ai_call_center.event_guard.event_participant_has_permission",
+	],
 	# ToDo carries both guards (KB-TKT assignment protection, BOOK-03 AI-blind); Frappe ANDs them.
 	"ToDo": [
 		"ai_call_center.ticket_guard.todo_has_permission",
@@ -312,8 +319,14 @@ permission_query_conditions = {
 		"ai_call_center.nod_access.ticket_query_conditions",
 	],
 	"Comment": "ai_call_center.ticket_guard.comment_permission_query_conditions",
-	"Event": "ai_call_center.booking_guard.ai_blind_query_conditions",
-	"Event Participants": "ai_call_center.booking_guard.ai_blind_query_conditions",
+	"Event": [
+		"ai_call_center.booking_guard.ai_blind_query_conditions",
+		"ai_call_center.event_guard.event_query_conditions",
+	],
+	"Event Participants": [
+		"ai_call_center.booking_guard.ai_blind_query_conditions",
+		"ai_call_center.event_guard.event_participant_query_conditions",
+	],
 	"ToDo": [
 		"ai_call_center.ticket_guard.todo_permission_query_conditions",
 		"ai_call_center.booking_guard.ai_blind_query_conditions",

@@ -156,8 +156,14 @@ class TestSetup(GuardTestCase):
 				],
 				"Comment": ["ai_call_center.ticket_guard.comment_has_permission"],
 				"Appointment": ["ai_call_center.booking_guard.appointment_has_permission"],
-				"Event": ["ai_call_center.booking_guard.ai_blind_has_permission"],
-				"Event Participants": ["ai_call_center.booking_guard.ai_blind_has_permission"],
+				"Event": [
+					"ai_call_center.booking_guard.ai_blind_has_permission",
+					"ai_call_center.event_guard.event_has_permission",  # L-21 (deny-only)
+				],
+				"Event Participants": [
+					"ai_call_center.booking_guard.ai_blind_has_permission",
+					"ai_call_center.event_guard.event_participant_has_permission",  # L-21 (deny-only)
+				],
 				"ToDo": [
 					"ai_call_center.ticket_guard.todo_has_permission",
 					"ai_call_center.booking_guard.ai_blind_has_permission",
@@ -181,8 +187,14 @@ class TestSetup(GuardTestCase):
 				],
 				"Comment": ["ai_call_center.ticket_guard.comment_permission_query_conditions"],
 				"Appointment": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
-				"Event": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
-				"Event Participants": ["ai_call_center.booking_guard.ai_blind_query_conditions"],
+				"Event": [
+					"ai_call_center.booking_guard.ai_blind_query_conditions",
+					"ai_call_center.event_guard.event_query_conditions",  # L-21 (deny-only)
+				],
+				"Event Participants": [
+					"ai_call_center.booking_guard.ai_blind_query_conditions",
+					"ai_call_center.event_guard.event_participant_query_conditions",  # L-21 (deny-only)
+				],
 				"ToDo": [
 					"ai_call_center.ticket_guard.todo_permission_query_conditions",
 					"ai_call_center.booking_guard.ai_blind_query_conditions",

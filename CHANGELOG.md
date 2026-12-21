@@ -11,6 +11,12 @@
 - `agent/pyproject.toml`: the lane is in the mypy `files`. The hermetic `agent/tests` suite and its network guard are unchanged.
 - Scope: lane-owned checks only. The full `ah-check` and the dining ticket come later (PR 2 and after).
 
+## Unreleased: Event privacy for Website Users (L-21)
+
+- **Fix (`event_guard.py`, `hooks.py`).** A Website User (no Desk access) reads an `Event` only when they own it or one of its `Event Participants` rows names a Customer linked to a Contact of theirs (the Contact's `user` or `email_id` is the user). Before, the `All` role read every booking Event (a Public Event whose subject carries the customer's name), and its participant list, through the REST resource API. New `event_has_permission` and `event_participant_has_permission` (`has_permission`), and `event_query_conditions` and `event_participant_query_conditions` (`permission_query_conditions`) are ANDed with the existing booking-blind entries. A Website User may only read: other ptypes are refused. Desk users, Administrator and System Manager are unchanged.
+- **Tests.** `tests/test_l21_event_privacy.py` (owner reads, participant reads, another guest denied by `get_doc`, `has_permission` and `get_list`, participant rows follow their Event, Desk user keeps access). `tests/data/role_matrix.json`: `guest_a / Event / read` is `deny`, enforced (was a gap, S1-7); two `guest_a / Event Participants` cells (read, list) are added; `docs/generated/ROLE_MATRIX.md` is updated to match. `test_kb_tkt2_guard.py` pins the new hook lists.
+- **Limitation.** A participant of a Private (non-Public) Event who does not own it may still be refused by Frappe's own Event rules, because a hook can only deny. Every booking Event is Public, so the booking path is covered. Closes L-21 in POLISH-BACKLOG.
+
 ## Unreleased: CI re-runnability pass runs only off pull_request (merge queue keeps both passes)
 
 - `.github/workflows/ci.yml`: the `frappe-tests` step "second run, same site - re-runnability" (which includes the residue check) now has `if: github.event_name != 'pull_request'`. PR runs do pass 1 only; `merge_group` (merge queue) and push to `main` still run both passes on every shard, so nothing reaches `main` unchecked. Shard floors, the `ci` gate, its `needs` and `REQUIRED_JOB_COUNT` are unchanged.

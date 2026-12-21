@@ -16,7 +16,9 @@ Generated from role_matrix.json; do not edit. Regenerate with `node scripts/rend
 | Guest A (HD Customer) | TP Call Log | tp_call_log | read | deny | enforced |
 | Guest A (HD Customer) | CRM Call Log | crm_call_log | read | deny | enforced |
 | Guest A (HD Customer) | Appointment | appointment | read | deny | enforced |
-| Guest A (HD Customer) | Event | event | read | allow (gap: S1-7) | gap |
+| Guest A (HD Customer) | Event | event | read | deny | enforced |
+| Guest A (HD Customer) | Event Participants | event_participant | read | deny | enforced |
+| Guest A (HD Customer) | Event Participants | event_participant | list | deny | enforced |
 | Guest A (HD Customer) | ToDo | todo | read | deny | enforced |
 | Guest B (HD Customer) | HD Ticket | ticket_b | read | allow | enforced |
 | Guest B (HD Customer) | HD Ticket | ticket_b | list | allow | enforced |
