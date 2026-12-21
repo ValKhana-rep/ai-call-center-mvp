@@ -491,7 +491,8 @@ def _keyed(
 )
 def book(slot_id: str, confirmation_token: str) -> Outcome:
 	"""Book a confirmed slot for the verified customer (native pooled capacity, B1)."""
-	key = journal.idempotency_key_from_request()
+	# PROOF ONLY: deliberately broken (lane must FAIL), never merge
+	key = f"{journal.idempotency_key_from_request()}:{frappe.generate_hash(length=16)}"
 	session = _verified_session()
 	contact, customer = booking.session_party(session)
 	_register_verification_recheck(contact)
