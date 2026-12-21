@@ -35,7 +35,7 @@ Build a **functional single-business AI call-center MVP** with an AI receptionis
 7. Management: Flow connects with each manager's own Frappe credential to a narrow tool allowlist — read-only reports first, then gated write actions.
 8. MIS/DSS: useful operational KPI views (native Frappe reports/dashboards) and a simple, explicitly explained rule/forecast recommendation.
 9. Security: role-based access, synthetic data, audit trail, credentials isolation and testable failures.
-10. PR workflow: docs-only, code, tests, and dependency change PRs, each under independent reviews/CI.
+10. PR workflow: docs-only, code, tests, and dependency change PRs, each under the independent Opus exact-head review and CI.
 
 ## Out of scope for the MVP
 
