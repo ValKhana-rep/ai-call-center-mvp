@@ -1034,6 +1034,10 @@ FLOOR_STEP_NAME = "Test floors (no test removed or renamed without a Test-remova
 FLOOR_ENV = {"EVENT_NAME": "${{ github.event_name }}"}
 FLOOR_STEP_BLOCK = (
     f"      - name: {FLOOR_STEP_NAME}\n"
+    "        # Floors are counted from the files on disk, so a PR could lower its own floor by deleting a\n"
+    "        # test (L-35). On pull_request, compare each module's count at the merge-base with\n"
+    "        # origin/main against HEAD; a removal needs a Test-removal trailer. Other events skip (the\n"
+    "        # script prints why). fetch-depth 0 plus the explicit fetch put origin/main in the clone.\n"
     "        env:\n"
     "          EVENT_NAME: ${{ github.event_name }}\n"
     "        run: |\n"
