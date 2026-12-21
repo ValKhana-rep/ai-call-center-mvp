@@ -157,11 +157,11 @@ jobs:
           fi
           "${GITLEAKS_BIN}" git "--log-opts=${log_opts}" "${owner_flags[@]}" --redact --no-banner --exit-code 1
 
-      # Floors are counted from the files on disk, so a PR could lower its own floor by deleting a
-      # test (L-35). On pull_request, compare each module's count at the merge-base with
-      # origin/main against HEAD; a removal needs a Test-removal trailer. Other events skip (the
-      # script prints why). fetch-depth 0 plus the explicit fetch put origin/main in the clone.
       - name: Test floors (no test removed or renamed without a Test-removal trailer)
+        # Floors are counted from the files on disk, so a PR could lower its own floor by deleting a
+        # test (L-35). On pull_request, compare each module's count at the merge-base with
+        # origin/main against HEAD; a removal needs a Test-removal trailer. Other events skip (the
+        # script prints why). fetch-depth 0 plus the explicit fetch put origin/main in the clone.
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
