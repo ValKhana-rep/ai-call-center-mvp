@@ -25,6 +25,7 @@ LiveKit Cloud Build free tier.
 - Typecheck: `uv run mypy`
 - Test: `uv run pytest`
 - Docs: `uv run python scripts/check_md_links.py`
+- Retired terms and drive paths: `uv run python scripts/check_retired_terms.py`
 - Required CI check: `ci` (`.github/workflows/ci.yml`). It runs on every PR to
   `main` with no path filter; Python steps run once `pyproject.toml` exists.
 
@@ -125,3 +126,17 @@ Gate-test PRs on disposable branches are never merged.
 
 - Never post outside this repository without explicit owner approval of
   the final text.
+
+## Enforced rules
+
+Rules a script or CI step enforces, not only documents. Each new check adds one row.
+
+| Rule | Enforced by | Since PR |
+|---|---|---|
+| Docs name the review as one independent Opus exact-head review and use repo-relative paths; no retired review terms or local drive paths | `scripts/check_retired_terms.py` (`root-checks`) | this PR (`correct/retired-terms`; number set at filing) |
+
+- Make operations idempotent: a rerun of a check, script or publish reaches the same state.
+- Encode lessons in structure: a repeated mistake becomes a check, type or test whose message
+  names the fix, not only a note.
+
+Principles adapted from pstack principles (Lauren Tan), see valkhana-skills third-party notices.
