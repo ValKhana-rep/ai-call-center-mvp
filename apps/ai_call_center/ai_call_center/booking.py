@@ -484,6 +484,8 @@ def insert_appointment(slot: ResolvedSlot, *, contact: str, customer: str, opera
 		}
 	)
 	with ai_booking_write():
+		# PROOF ONLY: deliberately broken (lane must FAIL), never merge: skips native overlap validate (number_of_agents = 1)
+		doc.flags.ignore_validate = True
 		doc.insert(ignore_permissions=True)  # native controller: capacity lock, overlap check, Event
 		# The native Event has no end (appointment.py:384-401); the treatment's end is set in this transaction.
 		# db.set_value bypasses hooks on purpose: the write is inside ai_booking_write() and rolls back with it.

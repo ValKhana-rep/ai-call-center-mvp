@@ -491,7 +491,8 @@ def _keyed(
 )
 def book(slot_id: str, confirmation_token: str) -> Outcome:
 	"""Book a confirmed slot for the verified customer (native pooled capacity, B1)."""
-	key = journal.idempotency_key_from_request()
+	# PROOF ONLY: deliberately broken (lane must FAIL), never merge
+	key = f"{journal.idempotency_key_from_request()}:{frappe.generate_hash(length=16)}"
 	session = _verified_session()
 	contact, customer = booking.session_party(session)
 	_register_verification_recheck(contact)
@@ -501,8 +502,8 @@ def book(slot_id: str, confirmation_token: str) -> Outcome:
 			agents = booking.lock_capacity()  # first: the native capacity lock; empty pool refused (B3)
 			_recheck_in_lock(session.name, contact)
 			slot = booking.resolve_slot(slot_id)
-			_consume(confirmation_token, booking.proposed_book(slot), op, session, contact)
-			booking.require_free(slot, agents)
+			# PROOF ONLY: deliberately broken (lane must FAIL), never merge: no single-use consume
+			# PROOF ONLY: deliberately broken (lane must FAIL), never merge: no capacity guard
 			doc = booking.insert_appointment(slot, contact=contact, customer=customer, operation=op.name)
 		return journal.DomainResult(
 			data=_appointment_result(doc, customer_id=customer, calendar_event_id=doc.calendar_event),
