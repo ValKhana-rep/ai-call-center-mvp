@@ -7,6 +7,8 @@ Scans ``tests/``, ``agent/tests/`` and ``apps/**/tests/`` with ``ast`` and print
 - DET001: substring check on a generated name in ``json.dumps`` (PR #27 c6ec41c, PR #33 0291763).
 - DET002: regex over the text of a source file. Narrow on purpose: date and wall-clock rules
   (PR #74/#75) are deferred because main has legitimate hits.
+- DET000 (skip, not a failure): a file the running interpreter cannot parse is noted on stderr.
+  Syntax is enforced by ruff/compile on CI's Python 3.14; this scan runs on the uv-picked 3.12.
 """
 
 import ast
@@ -34,6 +36,7 @@ REGEX_METHODS = frozenset({"search", "match", "fullmatch", "findall", "finditer"
 SOURCE_LITERAL_RE = re.compile(r"""['"][^'"]*\.(?:py|pyi|js|mjs|cjs|ts|tsx|sh)['"]""")
 
 Violation = tuple[Path, int, str, str]
+Skip = tuple[Path, int]
 
 
 def iter_test_files(root: Path) -> Iterator[Path]:
@@ -143,20 +146,22 @@ def _source_regex_lines(tree: ast.Module, text: str) -> list[int]:
     return sorted(set(lines))
 
 
-def check_file(path: Path, root: Path) -> list[Violation]:
-    """Return the violations in one file. A file that does not parse is itself a violation."""
+def check_file(path: Path, root: Path) -> tuple[list[Violation], Skip | None]:
+    """Return the violations in one file, or a skip note if the interpreter cannot parse it."""
     rel = path.relative_to(root)
     text = path.read_text(encoding="utf-8")
     try:
         tree = ast.parse(text, filename=str(path))
     except SyntaxError as exc:
-        return [(rel, exc.lineno or 1, "DET000", f"cannot parse: {exc.msg}")]
+        # Not a failure: a newer-syntax file (for example Python 3.14 ``except A, B:``) is
+        # valid on CI but unparseable on the 3.12 that uv picks locally; ruff/compile covers it.
+        return [], (rel, exc.lineno or 1)
     found: list[Violation] = []
     substring = _SubstringVisitor()
     substring.visit(tree)
     found.extend((rel, line, "DET001", DET001_MESSAGE) for line in substring.lines)
     found.extend((rel, line, "DET002", DET002_MESSAGE) for line in _source_regex_lines(tree, text))
-    return sorted(found, key=lambda item: item[1])
+    return sorted(found, key=lambda item: item[1]), None
 
 
 def main(root: Path) -> int:
@@ -165,7 +170,15 @@ def main(root: Path) -> int:
     scanned = 0
     for path in iter_test_files(root):
         scanned += 1
-        violations.extend(check_file(path, root))
+        found, skip = check_file(path, root)
+        violations.extend(found)
+        if skip is not None:
+            rel, line = skip
+            version = f"{sys.version_info.major}.{sys.version_info.minor}"
+            print(
+                f"DET000 skipped: {rel.as_posix()}:{line} cannot parse with Python {version}",
+                file=sys.stderr,
+            )
     for rel, line, rule, message in violations:
         print(f"{rel.as_posix()}:{line}: {rule}: {message}")
     if violations:

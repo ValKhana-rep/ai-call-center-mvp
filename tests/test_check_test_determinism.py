@@ -53,16 +53,17 @@ def _run(root: Path, capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
 # DET001: substring checks on generated names inside json.dumps
 
 
+# Line numbers count the "import json" line and the snippet's own leading newline.
 @pytest.mark.parametrize(
-    "snippet",
+    ("snippet", "assert_line"),
     [
-        PR27_PRE_FIX,
-        PR33_PRE_FIX,
-        "assert ticket.name not in json.dumps(body)\n",
+        (PR27_PRE_FIX, 3),
+        (PR33_PRE_FIX, 4),
+        ("assert ticket.name not in json.dumps(body)\n", 2),
     ],
 )
 def test_det001_flags_name_substring_in_json_dumps(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], snippet: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], snippet: str, assert_line: int
 ) -> None:
     path = "apps/ai_call_center/ai_call_center/tests/test_a.py"
     _write(tmp_path, path, "import json\n" + snippet)
@@ -70,7 +71,7 @@ def test_det001_flags_name_substring_in_json_dumps(
     assert code == 1
     assert "DET001" in out
     assert "compare parsed fields, not a substring of json.dumps" in out
-    assert "test_a.py:2:" in out
+    assert f"test_a.py:{assert_line}:" in out
 
 
 @pytest.mark.parametrize(
@@ -180,11 +181,17 @@ def test_apps_tests_directory_is_scanned(
     assert "test_nod.py:2:" in out
 
 
-def test_unparseable_test_file_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+# A file the running interpreter cannot parse (for example 3.14-only ``except A, B:`` on 3.12)
+# is a skip note on stderr, not a failure: syntax is enforced by ruff/compile on CI.
+def test_unparseable_test_file_is_skipped_not_failed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     _write(tmp_path, "tests/test_broken.py", "def broken(:\n")
-    code, out = _run(tmp_path, capsys)
-    assert code == 1
-    assert "DET000" in out
+    code = ctd.main(tmp_path)
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "DET000 skipped: tests/test_broken.py:1 cannot parse with Python" in captured.err
+    assert "DET000" not in captured.out
 
 
 def test_repo_test_trees_pass_on_this_checkout(capsys: pytest.CaptureFixture[str]) -> None:
