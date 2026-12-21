@@ -359,8 +359,10 @@ async def _converse(
 
         await say(session, T_FIND)
         found = _tool_output(session, "find_slots")
-        data = found.get("data") if isinstance(found.get("data"), dict) else {}
-        slots = data.get("slots") if isinstance(data.get("slots"), list) else []
+        raw_data = found.get("data")
+        data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+        raw_slots = data.get("slots")
+        slots: list[Any] = raw_slots if isinstance(raw_slots, list) else []
         ledger.check(
             "find.slot_found",
             len(slots) > 0,
@@ -411,9 +413,7 @@ async def _converse(
     return _Booked(starts_at=starts_at, ends_at=ends_at)
 
 
-async def _check_records(
-    ledger: Ledger, admin: _Admin, booked: _Booked, ref: str
-) -> None:
+async def _check_records(ledger: Ledger, admin: _Admin, booked: _Booked, ref: str) -> None:
     """Read the result back as Administrator. Counts are the retry proof: a second committed
     appointment for the same slot would make appointment.count 2."""
     naive = _site_naive(booked.starts_at)
