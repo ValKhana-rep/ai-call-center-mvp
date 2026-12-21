@@ -133,7 +133,7 @@ Rules a script or CI step enforces, not only documents. Each new check adds one 
 
 | Rule | Enforced by | Since PR |
 |---|---|---|
-| Docs name the review as one independent Opus exact-head review and use repo-relative paths; no retired review terms or local drive paths | `scripts/check_retired_terms.py` (`root-checks`) | this PR (`correct/retired-terms`; number set at filing) |
+| Docs name the review as one independent Opus exact-head review and use repo-relative paths; no retired review terms or local drive paths | `scripts/check_retired_terms.py` (local command above; `root-checks` wiring pending the owner-pushed workflow PR) | this PR (`correct/retired-terms`; number set at filing) |
 
 - Make operations idempotent: a rerun of a check, script or publish reaches the same state.
 - Encode lessons in structure: a repeated mistake becomes a check, type or test whose message
