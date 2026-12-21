@@ -387,7 +387,10 @@ jobs:
           python3 "${GITHUB_WORKSPACE}/scripts/ci_frappe_shards.py" run --shard "${SHARD_INDEX}" --site "${TEST_SITE}" --bench-dir ~/frappe-bench --log /tmp/frappe-tests-1.log
           python3 "${GITHUB_WORKSPACE}/scripts/check_frappe_test_log.py" /tmp/frappe-tests-1.log --min-tests-file /tmp/frappe-shard/min_tests.txt
 
+      # Pass 2 and the residue check skip pull_request runs only; merge_group (merge queue) and push
+      # to main still run them, so every change is checked for re-runnability before it lands.
       - name: Run ai_call_center tests for this shard (second run, same site - re-runnability)
+        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           python3 "${GITHUB_WORKSPACE}/scripts/ci_frappe_shards.py" run --shard "${SHARD_INDEX}" --site "${TEST_SITE}" --bench-dir ~/frappe-bench --log /tmp/frappe-tests-2.log
