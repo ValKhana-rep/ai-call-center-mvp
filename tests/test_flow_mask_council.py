@@ -308,7 +308,9 @@ def test_the_error_markers_are_exactly_the_documented_set() -> None:
 
 LONG = 100_000
 BUDGET_SECONDS = (
-    1.0  # a quadratic scan takes about 1.6 s at 30,000 characters and about 18 s at 100,000
+    # a quadratic scan takes about 18 s at 100,000 characters, so 5 s still separates linear from
+    # quadratic work; 1.0 s was flaky under CI and two-agent CPU load (1.004 s on main 55278c6)
+    5.0
 )
 
 
