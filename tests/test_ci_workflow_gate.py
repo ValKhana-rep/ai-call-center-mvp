@@ -1108,7 +1108,10 @@ AGENT_JOB = "  agent:\n    runs-on: ubuntu-24.04\n"
 GATE_STEP = "      - name: Require success from every upstream job\n"
 GATE_ENV_LINE = "      NEEDS_RESULTS: ${{ join(needs.*.result, ' ') }}\n"
 GATE_SCRIPT_START = '        run: |\n          set -euo pipefail\n          echo "${NEEDS_JSON}"\n'
-AGENT_UV_WITH = '        with:\n          version: "0.13.10"\n          enable-cache: false\n'
+AGENT_UV_WITH = (
+    '        with:\n          version: "0.13.10"\n          enable-cache: true\n'
+    '          cache-dependency-glob: "agent/uv.lock"\n'
+)
 ROOT_UV_WITH = '        with:\n          version: "0.13.10"\n\n      - name: Install locked'
 ALL_SUCCESS = '"success success success success"'
 
@@ -1148,9 +1151,10 @@ ALL_SUCCESS = '"success success success success"'
         (GATE_SCRIPT_START, GATE_SCRIPT_START + "          REQUIRED_JOB_COUNT=0\n"),
         # An extra gate step before the evaluation step.
         (GATE_STEP, "      - name: Pre\n        run: echo hi\n" + GATE_STEP),
-        # setup-uv caching: the agent job disables it; root-checks keeps main's invocation.
+        # setup-uv caching: the agent job caches on agent/uv.lock; root-checks keeps main's step.
         (AGENT_UV_WITH, '        with:\n          version: "0.13.10"\n'),
-        (AGENT_UV_WITH, AGENT_UV_WITH.replace("false", "true")),
+        (AGENT_UV_WITH, AGENT_UV_WITH.replace("true", "false")),
+        (AGENT_UV_WITH, AGENT_UV_WITH.replace("agent/uv.lock", "uv.lock")),
         (ROOT_UV_WITH, ROOT_UV_WITH.replace('"\n\n', '"\n          enable-cache: false\n\n')),
     ],
     ids=[
@@ -1178,7 +1182,8 @@ ALL_SUCCESS = '"success success success success"'
         "gate-script-assigns-required-job-count",
         "gate-extra-step",
         "agent-setup-uv-cache-default",
-        "agent-setup-uv-cache-true",
+        "agent-setup-uv-cache-false",
+        "agent-setup-uv-cache-root-lock",
         "root-setup-uv-changed-from-main",
     ],
 )
