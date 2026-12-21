@@ -1,3 +1,9 @@
+## Unreleased: docs: live-call worker runs on the Hub; laptop is a browser participant only
+
+- Docs only (no code, CI or deploy change). The live-call worker host is the Hub (Linux, user `t3code`): the voice worker, the `lk` CLI and `run-call.mjs` run there. The owner's laptop joins calls as a browser participant only and runs no worker, tests or builds.
+- Updated live descriptions: `agent/README.md` (live demo runbook, worker, `lk` token and page serve steps in Linux shell form) and `agent/tests/voice/harness/` (`README.md`, `RECORD-CHECKS-AND-CLEANUP.md`, `SCENARIOS-4-8.md`). Windows-only steps with no Linux equivalent yet are TODO lines for Hub setup.
+- Dated records (evidence, past CHANGELOG entries, docs/14) are unchanged.
+
 ## Unreleased: CI re-runnability pass runs only off pull_request (merge queue keeps both passes)
 
 - `.github/workflows/ci.yml`: the `frappe-tests` step "second run, same site - re-runnability" (which includes the residue check) now has `if: github.event_name != 'pull_request'`. PR runs do pass 1 only; `merge_group` (merge queue) and push to `main` still run both passes on every shard, so nothing reaches `main` unchecked. Shard floors, the `ci` gate, its `needs` and `REQUIRED_JOB_COUNT` are unchanged.

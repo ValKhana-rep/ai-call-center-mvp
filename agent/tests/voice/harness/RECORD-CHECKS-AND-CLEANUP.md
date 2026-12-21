@@ -136,8 +136,8 @@ snapshots and runs the ordering proof and the counter check in the same call. `c
 ## 2.2 Hub run order
 
 `hub-snapshot` runs ON THE HUB (product host), by an operator with bench access (the Hub operator is an agent session
-on the Hub). The harness runs on the operator's workstation and writes `ordering-capture.json`, the run window and
-markers. Files move between the two; no key does.
+on the Hub). The harness runs on the Hub too (the worker host) and writes `ordering-capture.json`, the run window and
+markers. No key moves.
 
 **What `hub-snapshot` does.** One `bench --site <site> mariadb` session (with `--container`, `docker exec -i` into the
 backend container), fixed SQL on stdin, argv list, no shell:
@@ -160,8 +160,8 @@ container `acc-demo-backend-1`. Run from a checkout of this branch on the Hub:
 ```bash
 # 1. HUB: pre-run, immediately before the call (the harness refuses it if older than 30 minutes).
 python3 scripts/acceptance/acc_voice_records.py hub-snapshot --label pre-run --run-id "$RUN_ID" --site demo-clinic.localhost --container acc-demo-backend-1 --out "$RUN/record-snapshots/pre-run.json"
-# 2. Copy pre-run.json to the workstation, set ACC_VOICE_PRERUN_SNAPSHOT to it, run the harness (harness README).
-#    Then copy the harness bundle (ordering-capture.json, events.jsonl, record-snapshots/) to $RUN on the Hub.
+# 2. Set ACC_VOICE_PRERUN_SNAPSHOT to that pre-run.json on the Hub, run the harness there (harness README).
+#    Keep the harness bundle (ordering-capture.json, events.jsonl, record-snapshots/) with $RUN on the Hub.
 # 3. HUB: post-hangup (the timeline), only after the harness AND the worker process have exited and the site is quiet.
 python3 scripts/acceptance/acc_voice_records.py hub-snapshot --label post-hangup --run-id "$RUN_ID" --site demo-clinic.localhost --container acc-demo-backend-1 --out "$RUN/record-snapshots/post-hangup.json"
 # 4. Names for --expect (section 2.1).
@@ -171,7 +171,7 @@ python3 scripts/acceptance/acc_voice_records.py check-call --run-dir "$RUN" --ca
 ```
 
 Where bench is on the host instead of a container, replace `--container acc-demo-backend-1` with `--bench-dir "<bench dir>"`.
-Steps 4 and 5 read files only, so they can also run on the workstation after copying `post-hangup.json` back.
+Steps 4 and 5 read files only, so they run on the Hub beside the snapshot files.
 Call 1 takes `hub-snapshot --label after-step2` and `post-hangup`, then `check --call call1`.
 
 The snapshot files hold record names (an Appointment name carries the synthetic customer's name), times, link fields
