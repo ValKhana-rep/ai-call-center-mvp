@@ -109,6 +109,8 @@ class _TurnCase(FrappeTestCase):
 			patch.object(boundary, "_commit_audit", side_effect=lambda write: (write(), True)[1])
 		)
 		stack.enter_context(patch.object(flow_guard, "_session", side_effect=lookup))
+		# Frappe's native Flow counter lives in the site cache per user: a budget no test here reaches (as _Audited).
+		stack.enter_context(patch.dict(frappe.conf, {"ai_call_center_flow_rate_limit": 100_000}))
 		stack.enter_context(patch.object(frappe, "get_roles", side_effect=lambda u: self.roles.get(u, [])))
 		stack.enter_context(patch.object(flow_guard, "_agent_violations", return_value=[]))
 		# T11: admission runs Nod's principal rules, which read the enabled flag. The synthetic owners are not User rows, so the

@@ -199,6 +199,11 @@ jobs:
           UV_FROZEN: "1"
         run: uv run --no-project --python 3.14.10 python scripts/check_test_determinism.py
 
+      - name: Frappe test isolation check (cache and rate-limit residue)
+        env:
+          UV_FROZEN: "1"
+        run: uv run --no-project --python 3.14.10 python scripts/check_frappe_test_isolation.py
+
       - name: Lint
         env:
           UV_FROZEN: "1"
