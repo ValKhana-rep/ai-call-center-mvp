@@ -9,8 +9,9 @@ fails when a module's count decreases or the module disappears.
 
 Usage (see the ``root-checks`` job in ``.github/workflows/ci.yml``)::
 
-    python3 scripts/check_frappe_test_floors.py --base <40-hex base SHA> [--head REV]
+    python3 scripts/check_frappe_test_floors.py --event EVENT --base SHA [--head REV]
 
+Enforced on ``pull_request`` only: for any other event the script prints a skip line and exits 0.
 Intended removal or rename: a commit in the range ``base..HEAD`` carries a trailer line::
 
     Test-removal: <module>: <reason>
@@ -83,9 +84,16 @@ def floor_violations(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else "")
-    parser.add_argument("--base", required=True, help="40-hex commit the PR is compared against")
+    parser.add_argument("--event", required=True, help="GitHub event name (GITHUB_EVENT_NAME)")
+    parser.add_argument("--base", default="", help="40-hex commit the PR is compared against")
     parser.add_argument("--head", default="HEAD", help="revision to check (default HEAD)")
     args = parser.parse_args(argv)
+    if args.event != "pull_request":
+        # Deletions enter only through a PR's own commits, and the PR's ci must be green before
+        # queueing. merge_group heads are synthetic and squash commits on main may not carry the
+        # trailer, so the check is not re-run there (a red queue or main run would be spurious).
+        print(f"Test floors: enforced on pull_request only (event={args.event}), skipped")
+        return 0
     if not SHA_RE.match(args.base):
         print(f"Error: --base must be a 40-hex commit SHA, got {args.base!r}", file=sys.stderr)
         return 1

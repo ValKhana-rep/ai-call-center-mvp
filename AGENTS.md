@@ -32,7 +32,7 @@ LiveKit Cloud Build free tier.
 
 | Rule | Enforced by | Since PR |
 | --- | --- | --- |
-| No Frappe test may be removed or renamed, and no test module's count may drop, from the PR base to HEAD, unless a commit in the PR has a `Test-removal: <module>: <reason>` trailer | `root-checks` step "Test floors" running `scripts/check_frappe_test_floors.py` | correct/base-floors (this PR) |
+| On `pull_request` (enforced there only), no Frappe test may be removed or renamed, and no test module's count may drop, from the merge-base with `origin/main` to HEAD, unless a commit in the PR has a `Test-removal: <module>: <reason>` trailer | `root-checks` step "Test floors" running `scripts/check_frappe_test_floors.py --event` | correct/base-floors (this PR) |
 
 ## Pull requests
 

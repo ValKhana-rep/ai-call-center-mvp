@@ -114,3 +114,19 @@ def test_malformed_trailer_does_not_waive(message: str) -> None:
 def test_trailer_must_be_its_own_line_and_is_read_from_all_messages() -> None:
     messages = "first commit\n\nno trailer here\n\nsecond\n\nTest-removal: " + OTHER + ": why\n"
     assert check.removal_waivers(messages) == {OTHER: "why"}
+
+
+@pytest.mark.parametrize("event", ["merge_group", "push", "workflow_dispatch"])
+def test_other_events_skip_with_a_clear_line(
+    event: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # No git access is needed on a skipped event, so an empty base must not be read at all.
+    assert check.main(["--event", event, "--base", ""]) == 0
+    assert capsys.readouterr().out == (
+        f"Test floors: enforced on pull_request only (event={event}), skipped\n"
+    )
+
+
+def test_pull_request_requires_a_valid_base(capsys: pytest.CaptureFixture[str]) -> None:
+    assert check.main(["--event", "pull_request", "--base", ""]) == 1
+    assert "--base must be a 40-hex commit SHA" in capsys.readouterr().err
