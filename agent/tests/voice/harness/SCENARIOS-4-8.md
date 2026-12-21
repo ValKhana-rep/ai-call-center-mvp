@@ -7,9 +7,9 @@ scenario, that sound like real phone conversations with a clinic receptionist, t
 
 **Cap upgrade (owner authorized 8 live calls total):** the default campaign ledger cap is now **8** (`lib/counter.mjs`, `DEFAULT_CALL_CAP = 8`). Call 1 is spent, leaving calls 2–8. An existing on-disk cap-3 ledger must be upgraded once before running calls 2–8 using the explicit one-way upgrade path:
 
-```powershell
-$env:ACC_VOICE_CALL_COUNTER = "C:\path\to\call-counter.json"
-node agent\tests\voice\harness\upgrade-cap.mjs --to 8 --reason "owner authorized calls 4-8"
+```bash
+export ACC_VOICE_CALL_COUNTER="/abs/path/to/call-counter.json"
+node agent/tests/voice/harness/upgrade-cap.mjs --to 8 --reason "owner authorized calls 4-8"
 ```
 
 `upgradeCap(path, 8)` only raises `cap`, never lowers it, never resets `calls` or `history`, writes atomically under the ledger lock, refuses when a halt marker or lock is present, and records the upgrade in `cap_history`.
@@ -36,6 +36,8 @@ All caller lines are Windows SAPI "Microsoft David Desktop", 16 kHz mono PCM16, 
 manifest change). Each `speak` waits until the agent is back in `listening` before the next line, so the
 AI always has its turn. The harness cannot interrupt the AI (see gaps). Durations are the SAPI clip lengths
 (about 2–5 s each); the rest of each call is the AI's answer time.
+
+TODO (Hub setup): the SAPI voice exists only on Windows, and `gen_wavs.mjs` renders only the Azure Haven anchors, so the Hub has no Linux render path for `c4_*` … `c8_*` yet.
 
 ## Call 4 — new caller, several KB questions, one the KB cannot answer
 

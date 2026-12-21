@@ -199,7 +199,7 @@ requires non-blocking tools (see "Tool behaviour").
 ### What changes on a speech-to-speech model (and what does not)
 
 Evidence is the installed `livekit-agents` 1.8.12 / `livekit-plugins-google` 1.8.12 source
-(`agent/.venv/Lib/site-packages/livekit/...` after `uv sync`):
+(`agent/.venv/lib/python3.*/site-packages/livekit/...` after `uv sync` on the Hub, Linux):
 
 - **Tools.** `Receptionist`'s `@function_tool` methods are the only tool definitions. The plugin
   turns the agent's tool context into Gemini function declarations
@@ -364,7 +364,11 @@ above: [`demo/caller.html`](demo/caller.html), below.
 
 **Behaviour covered by tests.** Booking, retry, call-log and caller-pin behaviour (what `agent/tests` cover): a booking execution reserves its proposal, request and idempotency key before the first call is sent. Every keyed call tells the client's send observers its method and idempotency key before its first network send, so the key ledger (ticket creation and escalation, the four booking methods, profile update) and the call-log evidence (ticket creation and escalation, booking `book`/`reschedule`/`cancel`, profile update) mark the operation open before the send and, apart from the first-send rule below, close it only by a response for which `contract.settles` is true. `calls.log_call`, `session.start_session` and the verification completion use their own single key per runtime or challenge with the same replay rule and are not part of the ledger or the evidence (the one exception: a definite `policy_refused` for an out-of-scope `ticket_id` makes `log_call` retry once without the ticket under a fresh key). A reply closes only the state of the key that produced it: a late reply for an older key leaves the current key and its operation untouched, and a stale `propose_booking` reply settles its own key without being published. Once an attempt may have reached the server (unknown, a transport failure, a malformed answer, an exception or a cancellation) the reservation is released only by a response that settles that operation (`contract.settles`: success, `operation_failed`, `slot_no_longer_available`, `version_conflict`); refusals such as `operation_in_progress`, `rate_limited`, `internal_error`, `unavailable`, `session_expired`, `policy_refused` or a local `session_ended`, and further transport failures, leave it reserved, so no replacement proposal or second call goes out beside it and a retry replays the same request and key (a conflict such as `slot_no_longer_available` drops the proposal and is never retried automatically). A definite refusal of the FIRST send (no earlier attempt that may have landed) closes the operation: a retryable one releases the booking reservation, a final one drops the proposal; an ambiguous first attempt (timeout, transport error, malformed answer, cancellation) never closes it. Within one client call, an ambiguous first attempt followed by a non-settling refusal stays `unknown`. A stale proposal or challenge reply (a newer request started, or a reservation was made, while it was on the wire) is not published. A verification completion is reserved the same way: the saved code, request and key survive until a settling response and the view stays `pending_check` (`check_verification` reports it before an earlier, still valid verification). A challenge reply that arrives after a completion started is not published; the caller's current view is returned instead. The customer's answers to one proposal are serialized and announced once, and an answer whose proposal was replaced meanwhile is `superseded`. No second attempt of any keyed call is sent once the session has ended (`start_session`, which runs before a session exists, is unaffected). The call-log evidence opens a write before its first send and keeps it open, per (method, idempotency key), until `contract.settles`; a non-settling refusal of an open operation leaves it open and adds no failure to the outcome, and any later reply of any class for a key that is already settled leaves its settlement state and the outcome unchanged (the request counters in the summary still increment; only a new send of that key reopens it). The caller pin is described in (v) above.
 
-## Live demo runbook (worker on this machine) (R6)
+## Live demo runbook (worker on the Hub) (R6)
+
+**Where the live call runs.** The worker host is the Hub (Linux, user `t3code`). The voice worker, the `lk`
+CLI and `run-call.mjs` run there. Laptop: browser participant only (joins the call in a browser); it runs no
+worker, tests or builds.
 
 [`demo/caller.html`](demo/caller.html) + [`demo/caller.js`](demo/caller.js) are a **synthetic-data
 demo harness** that plays the caller's device: it joins the room, publishes the microphone, plays
@@ -380,10 +384,10 @@ URL. RPCs go only to the single participant whose kind is `AGENT`; text from the
 shown with `textContent` only. `tests/test_caller_page.py` keeps the page's method names and
 payloads in step with `caller_channel.py`. **Not yet run in a browser or against LiveKit.**
 
-**Prerequisites (Windows, PowerShell):**
+**Prerequisites (Hub, Linux shell):**
 
-- LiveKit CLI: `winget install LiveKit.LiveKitCLI` (commands below were written from the `lk`
-  v2.20.1 source and have not been run).
+- LiveKit CLI `lk` on the Hub (commands below were written from the `lk` v2.20.1 source and have not been
+  run). TODO (Hub setup): install method for `lk` on the Hub; the `winget` install used on Windows does not apply.
 - `agent/.env.local` with the names from [.env.example](.env.example): `LIVEKIT_URL`,
   `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `FRAPPE_BASE_URL`, `FRAPPE_RECEPTIONIST_API_KEY`,
   `FRAPPE_RECEPTIONIST_API_SECRET`, `FRAPPE_TRUSTED_RUNTIME_API_KEY`,
@@ -393,30 +397,28 @@ payloads in step with `caller_channel.py`. **Not yet run in a browser or against
   synthetic demo site with the `ai_call_center` app and seeded synthetic contacts, articles and
   slots; without it the worker starts no AI session and the session-bound tools are disabled.
 
-**1. Start the worker** (terminal 1, from `agent/`):
+**1. Start the worker** (terminal 1, on the Hub, from `agent/`):
 
-```powershell
+```bash
 uv sync --locked
-$env:PYTHONPATH = "src"
+export PYTHONPATH=src
 uv run python -m receptionist.agent dev
 ```
 
 It registers with LiveKit Cloud under the agent name `ai-receptionist`. Because the worker sets an
 agent name, LiveKit does **not** dispatch it automatically: every room needs an explicit dispatch.
 
-**2. Create a participant token with the dispatch** (terminal 2, from `agent/`). `lk` reads
-`LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` from the environment; load them from
-`.env.local` into this shell only (nothing is printed or written):
+**2. Create a participant token with the dispatch** (terminal 2, on the Hub, from `agent/`). `lk` reads
+`LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` from the environment; load only those three names from
+`.env.local` into this shell (nothing is printed or written):
 
-```powershell
-foreach ($line in Get-Content .env.local) {
-  if ($line -match '^(LIVEKIT_URL|LIVEKIT_API_KEY|LIVEKIT_API_SECRET)=(.+)$') {
-    Set-Item -Path "env:$($Matches[1])" -Value $Matches[2].Trim().Trim('"')
-  }
-}
-$room = "rec02-demo-$(Get-Random)"
-lk token create --join --room $room --identity caller-demo --valid-for 15m --agent ai-receptionist --token-only
-$env:LIVEKIT_URL   # the wss:// URL to paste into the page
+```bash
+set -a
+. <(grep -E '^(LIVEKIT_URL|LIVEKIT_API_KEY|LIVEKIT_API_SECRET)=' .env.local)
+set +a
+room="rec02-demo-$RANDOM"
+lk token create --join --room "$room" --identity caller-demo --valid-for 15m --agent ai-receptionist --token-only
+echo "$LIVEKIT_URL"   # the wss:// URL to paste into the page
 ```
 
 `--agent ai-receptionist` embeds a room configuration with an agent dispatch in the token; it takes
@@ -426,14 +428,16 @@ Use one of the two, not both: a second agent in the room disables the page's RPC
 grants `roomJoin` for that room only and expires after 15 minutes; it is shown once in the terminal
 — do not save it to a file.
 
-**3. Serve the page** (terminal 3, from the repository root):
+**3. Serve the page** (terminal 3, on the Hub, from the repository root):
 
-```powershell
+```bash
 uv run --directory agent python -m http.server 5173 --bind 127.0.0.1 --directory demo
 ```
 
-Open <http://127.0.0.1:5173/caller.html>. Microphone access needs a secure context; `http://127.0.0.1`
-and `http://localhost` count as secure, any other plain-`http` host does not.
+Open <http://127.0.0.1:5173/caller.html> in a browser that can reach `127.0.0.1` on the Hub. TODO (Hub setup):
+the route from the laptop browser to this page is not set up here; the laptop joins as a browser participant
+only. Microphone access needs a secure context; `http://127.0.0.1` and `http://localhost` count as secure, any
+other plain-`http` host does not.
 
 **4. Join.** Paste the `wss://` URL and the token, press *Connect and start microphone* and allow
 the microphone. The agent appears as *Agent: … (listening)* once dispatched and greets you (press

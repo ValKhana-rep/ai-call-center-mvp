@@ -7,6 +7,10 @@ change: no live call has been made with it.
 No workstation path is built into any script. Every live input is explicit (flag or environment
 variable), and offline output goes to `out-offline/` inside this folder (git-ignored).
 
+**Where a live call runs.** The worker host is the Hub (Linux, user `t3code`). The Python voice worker,
+the `lk` CLI and `run-call.mjs` all run there. Laptop: browser participant only (joins the call in a browser);
+it runs no worker, tests or builds.
+
 ## Pre-call checklist (read first; operator)
 
 1. **The worker log is APPEND-ONLY for the whole run.** Never rewrite, rotate, truncate or replace it
@@ -28,14 +32,14 @@ variable), and offline output goes to `out-offline/` inside this folder (git-ign
 | Microphone | `lib/inject.mjs` (`micShim`) | One WAV per step. Chromium's `--use-file-for-fake-audio-capture` takes one file per launch and loops it, so a per-step WAV needs this Web Audio shim. Fake-media flags still supply the permission and device layer. |
 | Remote audio | `lib/inject.mjs` (`remoteRecorder`) | One MediaRecorder per `<audio>` in `#audio-sink`, started on `playing` (Phase 0 found capture before playback returns no tracks). |
 | Turn-taking | `run-call.mjs` | Before each utterance, waits until `#agent-state` shows `(listening)` for 800 ms. Parses `lk.agent.state` from the page text; the page's own code is not changed. |
-| Baseline | `run-call.mjs` + `lib/gate.mjs` + `lib/baseline.mjs` | Live mode resolves `ACC_VOICE_BASELINE` (the Q14 baseline snapshot) before anything else, then reads the pre-run record snapshot that the Hub wrote (`ACC_VOICE_PRERUN_SNAPSHOT`; this machine runs no snapshot program). The snapshot is accepted only if the file is complete and fresh (`taken_at` strictly less than 30 minutes old; a stamp up to 60 s ahead of this clock is allowed for skew, more is refused): every required count is a non-negative integer, each name list has exactly `count` entries, and the counts equal the baseline. Anything else aborts before any reservation or token. |
+| Baseline | `run-call.mjs` + `lib/gate.mjs` + `lib/baseline.mjs` | Live mode resolves `ACC_VOICE_BASELINE` (the Q14 baseline snapshot) before anything else, then reads the pre-run record snapshot that the Hub wrote (`ACC_VOICE_PRERUN_SNAPSHOT`; the harness runs no snapshot program). The snapshot is accepted only if the file is complete and fresh (`taken_at` strictly less than 30 minutes old; a stamp up to 60 s ahead of this clock is allowed for skew, more is refused): every required count is a non-negative integer, each name list has exactly `count` entries, and the counts equal the baseline. Anything else aborts before any reservation or token. |
 | Call cap | `lib/counter.mjs` | **One ledger**: `ACC_VOICE_CALL_COUNTER`, an absolute path to an **existing** file. Default cap is **8** (`DEFAULT_CALL_CAP = 8`). The harness never creates it, never derives it from a run folder, and refuses a missing file, a malformed one, or one where `calls` differs from `history.length`. **Campaign binding:** call 1 is already spent, so the first `history` entry must be the recorded `call1` reservation (a zeroed ledger, or one without it, is refused). A `campaign` field is optional on the existing file; when present it must be `acc-voice-phase1`, and any other value is refused. A `.lock` file (created exclusively, removed in `finally`) serialises each reservation; an existing lock is refused. The reservation is written after the baseline and immediately before minting, with a unique `reservation_id` and status `IN_PROGRESS`. An `IN_PROGRESS` entry blocks every other reservation (a second runner included) until `finalizeReservation` names that id and sets `DONE` or `FAILED-STOP`. A finalize that cannot be written leaves the entry `IN_PROGRESS` and writes a halt marker beside the ledger (`<ledger>.halt`); reservation refuses while that marker exists, and only the owner removes it. An existing cap-3 ledger must be explicitly upgraded once with `node upgrade-cap.mjs` (or `upgradeCap(path, 8)`) before calls 2–8 can be reserved; `upgradeCap` only raises the cap, never lowers it or resets `calls`/`history`, and records the upgrade in `cap_history`. The evidence records only `counter_ledger_used: true|false`; the ledger path itself is never written into the bundle (`verdict.json`, `events.jsonl`, `transcript.txt`, `ordering-capture.json`), and every path the harness knows about is hidden there by value. A ninth call is refused. |
 | Token | `lib/mint.mjs` | `lk token create --join --room --identity --valid-for 15m --agent ai-receptionist --token-only`. Local JWT signing. The token goes straight into the page field and is never printed or written. |
 | Deadline | `run-call.mjs` | Hard limit per call, never above 180 s; the browser is closed 10 s after the limit. |
 | Network | `run-call.mjs` | Only `127.0.0.1:5173`, the pinned SDK URL (`livekit-client@2.24.1`, SRI in `caller.html`), and the LiveKit host in live mode. Everything else is aborted and counted by host. |
 | Evidence | `run-call.mjs` | `transcript.txt`, `events.jsonl`, `verdict.json`, `audio/remote-track-N.webm`, masked `shots/*.png`, `wavs` hashes, `redaction.json`, `SHA256SUMS.txt`. The folder ACL is set to the current user. |
 | Leak guard | `run-call.mjs` + `lib/leaks.mjs` | Every text artifact is scanned for each secret value and token-shaped string before sealing. A leaking file is **deleted**. On a refusal the verdict is replaced by a fresh minimal report (`status: REFUSED_LEAK`, scenario, mode, and each file name with its rule); that report is scanned too, and the in-memory verdict is never written on this path. The run exits 3. |
-| Record snapshots (HUB) | `scripts/acceptance/acc_voice_records.py` on the Hub | Taken ON THE HUB by `hub-snapshot`, a read-only database read; this machine holds no record credential and runs no record program. The harness only checks the finished pre-run file named by `ACC_VOICE_PRERUN_SNAPSHOT` (complete, matches baseline, `taken_at` within 30 min). Post-hangup snapshot and record checks are Hub steps (RECORD-CHECKS-AND-CLEANUP.md). |
+| Record snapshots (HUB) | `scripts/acceptance/acc_voice_records.py` on the Hub | Taken ON THE HUB by `hub-snapshot`, a read-only database read; the harness holds no record credential and runs no record program. The harness only checks the finished pre-run file named by `ACC_VOICE_PRERUN_SNAPSHOT` (complete, matches baseline, `taken_at` within 30 min). Post-hangup snapshot and record checks are Hub steps (RECORD-CHECKS-AND-CLEANUP.md). |
 | Stop rule | `lib/stoprules.mjs` + `lib/counter.mjs` | One rule registry (`STOP_RULE_NAMES`); the ledger's markable set is derived from it, so a rule the matcher can emit is always markable. The worker's redacted record carries `stop_reason=quota`, `rate_limit`, `permission`, `model_access` or `auth_invalid`, and that field is the primary signal. Text patterns cover the harness's own errors and SDK wordings only; local lines (`Errno`, a local model, the VAD, `process exited with code`) and benign ` - INFO receptionist.usage - call usage:` telemetry (`errors=none`, or `key=unavailable` fields in `model_access`) never match them (if `receptionist.usage` reports non-`none` `errors=`, worker `classify_error` labels `rate_limit`, `auth`, and `model_rejected`—with or without `(fatal)`—map to `rate_limit`, `auth_invalid`, and `model_access`, while `timeout`, `connection`, and `other` do not stop; text patterns also check non-excluded lines). A WebSocket 1008, `API key not valid` or `reported as leaked` is `auth_invalid`. When a stop rule fires (during the call or during the post-hangup call-log wait), `run-call.mjs` persists recorded remote audio (`audio/remote-track-N.webm`, with an 8 s collect timeout) before closing the browser. The worker log is tailed from its END when the harness starts, so earlier lines never count. The tail tracks the file's identity (device, inode, birth time): a replaced file is read again from its first byte, a truncated one likewise, and the log is drained to EOF after browser teardown. If the log cannot be read to its end (for example it was removed), log coverage is not established: the reservation is held `IN_PROGRESS` behind a halt marker and is never finalized as `DONE`. The HTTP status patterns (`http_403`, `http_429`) apply only to a line that names a Google / Gemini host or names no host; a backend (ACC/Frappe) 403 or 429 line is never a provider stop. A worker record for a rejected WebSocket handshake carries its HTTP status (403 permission, 404 model access, 429 rate limit). A stop rule marks the reservation `FAILED-STOP` by its reservation id; the call stays counted and the ledger refuses further reservations. Only the rule id is written to the transcript, events and verdict. The process exits `2` on `FAILED-STOP`, `4` when the ledger could not be finalized (the console prints `LEDGER NOT FINALIZED – operator action required`; this takes precedence over the leak refusal, which is still reported), `3` for the leak refusal alone, and `1` for `FAIL`. |
 | Session lookup | `scripts/acceptance/acc_voice_records.py resolve-session` | Reads the post-hangup `hub-snapshot` file. Maps the room name in `events.jsonl` (`token_claims.room`) to its `AI Session` (`external_session_ref`) and that session's `AI Operation` rows (`session_id`, with target doctype and name). Exactly one session must match. Not run by the harness; see the runbook, section 2.1. |
 
@@ -70,11 +74,11 @@ Each `speak` step is gated on the agent state and its WAV hash. Live runs refuse
 | `ACC_VOICE_BASELINE` | environment variable | Absolute path to the Q14 baseline: a snapshot JSON (`counts` and `names`, as `acc_voice_records.py hub-snapshot` writes) recorded for this run. The pre-run counts must equal its counts. |
 | `--run-root` or `ACC_VOICE_RUN_ROOT` | flag or variable | Absolute folder for evidence bundles. |
 | `--keys-file` or `ACC_VOICE_ENV_FILE` | flag or variable | Absolute path to the agent env file holding the LiveKit names. |
-| `ACC_VOICE_PRERUN_SNAPSHOT` | environment variable | Absolute path to the pre-run record snapshot JSON written ON THE HUB just before the call (copied to this machine; it holds counts and names, no key). Must match the baseline and carry `taken_at` within 30 minutes. |
-| `ACC_WORKER_LOG` | environment variable | Absolute path to the worker log the stop rule watches. It must be an existing, readable regular file; the harness refuses otherwise before the keys load and before any reservation. Use a fresh file for each run (see Worker log on OMEN). |
+| `ACC_VOICE_PRERUN_SNAPSHOT` | environment variable | Absolute path to the pre-run record snapshot JSON written ON THE HUB just before the call (read by the harness on the Hub; it holds counts and names, no key). Must match the baseline and carry `taken_at` within 30 minutes. |
+| `ACC_WORKER_LOG` | environment variable | Absolute path to the worker log the stop rule watches. It must be an existing, readable regular file; the harness refuses otherwise before the keys load and before any reservation. Use a fresh file for each run (see Worker log on the Hub). |
 | `ACC_VOICE_RUN_ID` | environment variable | One run name (1-140 characters: letters, digits, dot, underscore, hyphen), required in live mode. Both Hub snapshots take the same value as `--run-id`; a snapshot or capture bound to another run is refused. |
 | `ACC_SITE_CLOCK_URL` | environment variable | Absolute http or https URL of the site, used only for the clock offset: one HEAD request before the reservation (start sample) and one after hangup (end sample). Only the `Date` header is read. Missing or unreachable: the run refuses before any reservation (start) or is marked FAIL (end). The URL is never printed. |
-| `ACC_CHROME_PATH` | variable | Optional Chromium path (defaults to the Playwright build under `%LOCALAPPDATA%`). |
+| `ACC_CHROME_PATH` | variable | Optional Chromium path (defaults to the Playwright Chromium build for the Hub user; TODO: confirm the default path on the Hub during Hub setup). |
 
 `--keys-file` is used instead of `--env-file` because Node 24 consumes `--env-file` itself and would
 load that file into `process.env`, where the browser would inherit it.
@@ -97,24 +101,27 @@ load that file into `process.env`, where the browser would inherit it.
 
 ## Regenerate the step 9 WAV (from run params)
 
-**Regenerate at run time, for the actual call date (no fixed date is set; calls 2 and 3 run back to back when everything is ready).** The single offline command is below; it reads `wavs/run-params-call2.json` and needs no network or paid service:
+**Regenerate at run time, for the actual call date (no fixed date is set; calls 2 and 3 run back to back when everything is ready).** The single offline command is step 2 below; it reads `wavs/run-params-call2.json` and needs no network or paid service:
+
+1. Set `"weekday_date"` in `agent/tests/voice/wavs/run-params-call2.json` to the actual call date (Mon-Fri, within 14 days ahead of today).
+2. Regenerate step 9 and update its manifest entry (single command). `-UpdateManifest` records `run_params_sha256` (the hash of the run-params file) and clears the placeholder; the live gate refuses the WAV if that file changes afterwards.
+3. Check: `npm test` (the step 9 test reads the date from the run params).
+
+**TODO (Hub setup):** step 2 is still the Windows-only PowerShell command below (`gen_wavs.ps1` uses the Windows SAPI voice). No Linux equivalent is set up on the Hub yet. Keep this reference until the Hub has one:
 
 ```powershell
-# 1. Set "weekday_date" in agent\tests\voice\wavs\run-params-call2.json to the actual call date (Mon-Fri, within 14 days ahead of today).
-# 2. Regenerate step 9 and update its manifest entry (single command). -UpdateManifest records run_params_sha256 (the hash of the run-params file) and clears the placeholder; the live gate refuses the WAV if that file changes afterwards:
 powershell -NoProfile -ExecutionPolicy Bypass -File agent\tests\voice\wavs\gen_wavs.ps1 -RunParams agent\tests\voice\wavs\run-params-call2.json -Names step09_booking_request.wav -UpdateManifest
-# 3. Check: npm test (the step 9 test reads the date from the run params)
 ```
 
 
 The weekday is chosen on the session day (runbook Q14) and recorded in the run manifest. Write a
 run-params file from it, then regenerate, from the repository root:
 
-```powershell
-# run-params.json: {"weekday_date": "YYYY-MM-DD"}   (Mon-Fri, within 14 days ahead)
-powershell -NoProfile -ExecutionPolicy Bypass -File agent\tests\voice\wavs\gen_wavs.ps1 `
-  -RunParams <path to run-params.json> -Names step09_booking_request.wav -UpdateManifest
+```text
+run-params.json: {"weekday_date": "YYYY-MM-DD"}   (Mon-Fri, within 14 days ahead)
 ```
+
+The same TODO applies to this regeneration command: until the Hub has a Linux form, run the Windows-only `gen_wavs.ps1` from the reference above with `-RunParams <path to run-params.json>`.
 
 Without `-RunParams` the script refuses to regenerate step 9 (exit 2). The `-UpdateManifest` switch
 clears the placeholder flag and records the date source.
@@ -125,14 +132,14 @@ the regenerated entry.
 
 ## Worker start (Phase 1, not started in prep)
 
-The worker's log file for `ACC_WORKER_LOG` (fresh for each run, on OMEN) is set up as in "Worker log on OMEN" below.
+The worker's log file for `ACC_WORKER_LOG` (fresh for each run, on the Hub) is set up as in "Worker log on the Hub" below.
 
 
-From the `agent` folder on the worker host, with the repository venv:
+From the `agent` folder on the Hub (worker host), with the repository venv:
 
-```powershell
+```bash
 uv sync --locked
-$env:PYTHONPATH = "src"
+export PYTHONPATH=src
 uv run python -m receptionist.agent dev      # registers as agent name ai-receptionist
 ```
 
@@ -147,41 +154,41 @@ uv run python -m receptionist.agent dev      # registers as agent name ai-recept
 
 Run from `agent/tests/voice/harness` (repository-relative; substitute your absolute paths):
 
-```powershell
+```bash
 npm ci                                                     # pinned playwright-core and yaml only
 npm test                                                   # 288 hermetic tests
-node ordering-dry-run.mjs scenarios\call2.yaml            # synthetic capture, no browser, no network (X-10)
+node ordering-dry-run.mjs scenarios/call2.yaml            # synthetic capture, no browser, no network (X-10)
 node check-origin.mjs <absolute path to env file>          # MATCH / MISMATCH only
 node gemini-model-check.mjs <absolute path to env file>    # read-only model list; no generate call
 node mint-token.mjs --dry-run --keys-file <absolute path>  # claims only; token discarded
-node run-call.mjs --check-only --scenario scenarios\call1.yaml
-node run-call.mjs --offline --scenario scenarios\call1.yaml   # no connect, no reservation; out-offline\
+node run-call.mjs --check-only --scenario scenarios/call1.yaml
+node run-call.mjs --offline --scenario scenarios/call1.yaml   # no connect, no reservation; out-offline/
 # LIVE: one call. Every value is an absolute path; none has a default. The Hub writes the pre-run
 # snapshot just before the call; ACC_WORKER_LOG is the worker log the stop rule watches.
-$env:ACC_VOICE_CALL_COUNTER = "<abs path to the existing campaign ledger>"
-$env:ACC_VOICE_BASELINE = "<abs path to the Q14 baseline snapshot>"
-$env:ACC_VOICE_PRERUN_SNAPSHOT = "<abs path to the pre-run snapshot copied from the Hub>"
-$env:ACC_WORKER_LOG = "<abs path to the worker log>"
-node run-call.mjs --scenario scenarios\call1.yaml --keys-file <abs> --run-root <abs>
+export ACC_VOICE_CALL_COUNTER="<abs path to the existing campaign ledger>"
+export ACC_VOICE_BASELINE="<abs path to the Q14 baseline snapshot>"
+export ACC_VOICE_PRERUN_SNAPSHOT="<abs path to the pre-run snapshot written on the Hub>"
+export ACC_WORKER_LOG="<abs path to the worker log>"
+node run-call.mjs --scenario scenarios/call1.yaml --keys-file <abs> --run-root <abs>
 ```
 
-## Worker log on OMEN (a fresh file per run)
+## Worker log on the Hub (a fresh file per run)
 
-The worker runs on this Windows machine (OMEN, `C:\acc\agent-demo`). The stop rule reads the worker's
+The worker runs on the Hub (Linux, user `t3code`). The stop rule reads the worker's
 log file, so the worker's output must go to a file that is new for each run. Start the worker in its own
-window, before the harness:
+terminal session, before the harness (TODO: Hub setup decides the session tool, for example `tmux`):
 
-```powershell
-$env:PYTHONUTF8 = "1"                                     # the log is UTF-8, which the harness decodes
-$log = "C:\acc\logs\worker-call2-20261209-090000.log"    # a new name for every run; never reuse one
-New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
-New-Item -ItemType File -Path $log | Out-Null             # the file must exist before the harness starts
-Set-Location C:\acc\agent-demo\agent
-$env:PYTHONPATH = "src"
-cmd /c "uv run python -m receptionist.agent dev >> `"$log`" 2>&1"   # keep this window open for the run
+```bash
+export PYTHONUTF8=1                                       # the log is UTF-8, which the harness decodes
+LOG="<abs path to the Hub log folder>/worker-call2-20261209-090000.log"   # a new name for every run; never reuse one
+mkdir -p "$(dirname "$LOG")"
+touch "$LOG"                                              # the file must exist before the harness starts
+cd "<abs path to the agent folder on the Hub>"
+export PYTHONPATH=src
+uv run python -m receptionist.agent dev >> "$LOG" 2>&1    # keep this session open for the run
 ```
 
-In the harness shell set `$env:ACC_WORKER_LOG = "<the same $log>"`. The harness tails the file from its
+In the harness shell set `export ACC_WORKER_LOG="$LOG"` (the same file). The harness tails the file from its
 current end, so lines written before the run never count. Do not reuse a log from an earlier run.
 
 **Stopping the worker:** the worker writes the TP Call Log (`calls.log_call`) at job shutdown (~20 s after
@@ -224,9 +231,9 @@ polls, commit evidence only from a poll that exits 0). No network, browser or si
 
 ## Ordering proof (council X-10)
 
-The mid-call record snapshots for calls 2 and 3 cannot run on this machine (records are read only on the
-Hub). Council decision X-10 (option a) replaces them with a post-call proof on the Hub. This machine adds the
-evidence; the Hub checks it.
+The mid-call record snapshots for calls 2 and 3 cannot run from the harness (records are read only on the
+Hub, by `hub-snapshot`). Council decision X-10 (option a) replaces them with a post-call proof on the Hub. The
+harness adds the evidence; the Hub checks it.
 
 **Harness (this folder, `lib/timing.mjs`):**
 
