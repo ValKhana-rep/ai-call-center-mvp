@@ -10,11 +10,18 @@ name: acc-lane
 #
 # Secrets: the API keys are generated at runtime, masked with ::add-mask:: before any other use,
 # kept in a mode-600 file under RUNNER_TEMP, and never printed.
+#
+# Proof runs without a PR (workflow_dispatch): run the lane alone on any branch instead of the full
+# ci workflow, e.g.
+#   gh workflow run acc-lane.yml --ref proof/xyz
+# The run uses the head commit of --ref (github.sha). No inputs are needed. The concurrency group
+# falls back to ref + run_id for dispatch runs, so they never share a group and are never cancelled.
 on:
   pull_request:
     branches: [main]
   merge_group:
     types: [checks_requested]
+  workflow_dispatch:
 
 permissions:
   contents: read
