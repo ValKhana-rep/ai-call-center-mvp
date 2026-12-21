@@ -157,6 +157,22 @@ jobs:
           fi
           "${GITLEAKS_BIN}" git "--log-opts=${log_opts}" "${owner_flags[@]}" --redact --no-banner --exit-code 1
 
+      - name: Test floors (no test removed or renamed without a Test-removal trailer)
+        # Floors are counted from the files on disk, so a PR could lower its own floor by deleting a
+        # test (L-35). On pull_request, compare each module's count at the merge-base with
+        # origin/main against HEAD; a removal needs a Test-removal trailer. Other events skip (the
+        # script prints why). fetch-depth 0 plus the explicit fetch put origin/main in the clone.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          base=""
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+            base="$(git merge-base origin/main HEAD)"
+          fi
+          python3 scripts/check_frappe_test_floors.py --event "${EVENT_NAME}" --base "${base}"
+
       - name: Set up uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
