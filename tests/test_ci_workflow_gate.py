@@ -1029,6 +1029,29 @@ ROOT_SETUP_UV: dict[str, object] = {
     "uses": SETUP_UV,
     "with": {"version": '"0.13.10"'},
 }
+# root-checks runs the base-vs-HEAD Frappe test floor check (no test removed without a trailer).
+FLOOR_STEP_NAME = "Test floors (no test removed or renamed without a Test-removal trailer)"
+FLOOR_ENV = {
+    "EVENT_NAME": "${{ github.event_name }}",
+    "MERGE_GROUP_BASE_SHA": "${{ github.event.merge_group.base_sha }}",
+    "BEFORE": "${{ github.event.before }}",
+}
+FLOOR_STEP_BLOCK = (
+    f"      - name: {FLOOR_STEP_NAME}\n"
+    "        env:\n"
+    "          EVENT_NAME: ${{ github.event_name }}\n"
+    "          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}\n"
+    "          BEFORE: ${{ github.event.before }}\n"
+    "        run: |\n"
+    "          set -euo pipefail\n"
+    '          case "${EVENT_NAME}" in\n'
+    '            pull_request) base="$(git merge-base origin/main HEAD)" ;;\n'
+    '            merge_group) base="${MERGE_GROUP_BASE_SHA}" ;;\n'
+    '            push) base="${BEFORE}" ;;\n'
+    '            *) echo "Error: unsupported EVENT_NAME=${EVENT_NAME}" >&2; exit 1 ;;\n'
+    "          esac\n"
+    '          python3 scripts/check_frappe_test_floors.py --base "${base}"\n\n'
+)
 GATE_ENV = {
     "REQUIRED_JOB_COUNT": '"4"',
     "NEEDS_RESULTS": "${{ join(needs.*.result, ' ') }}",
@@ -1093,6 +1116,12 @@ def _validate_structure(text: str) -> None:
     assert _steps(jobs["agent"]) == AGENT_STEPS
     root_uv = [s for s in _steps(jobs["root-checks"]) if "setup-uv" in str(s.get("uses"))]
     assert root_uv == [ROOT_SETUP_UV]
+    floor = [s for s in _steps(jobs["root-checks"]) if s.get("name") == FLOOR_STEP_NAME]
+    assert len(floor) == 1, "root-checks must run the test floor check exactly once"
+    assert floor[0].get("env") == FLOOR_ENV, floor[0].get("env")
+    assert str(floor[0].get("run", "")).endswith(
+        'python3 scripts/check_frappe_test_floors.py --base "${base}"'
+    )
     assert text.count("astral-sh/setup-uv@") == 2
 
     gate = jobs[GATE]
@@ -1171,6 +1200,9 @@ ALL_SUCCESS = '"success success success success"'
             f"      - name: {PASS2_NAME}\n        if: {PASS2_IF}\n",
             f"      - name: {PASS2_NAME}\n        if: github.event_name != 'merge_group'\n",
         ),
+        # The test floor check must stay in root-checks: removing or renaming it fails the pin.
+        (FLOOR_STEP_BLOCK, ""),
+        (f"      - name: {FLOOR_STEP_NAME}\n", "      - name: Renamed\n"),
     ],
     ids=[
         "agent-step-single-quoted-if",
@@ -1201,6 +1233,8 @@ ALL_SUCCESS = '"success success success success"'
         "agent-setup-uv-cache-root-lock",
         "root-setup-uv-changed-from-main",
         "pass2-skipped-on-merge-group",
+        "floor-step-removed",
+        "floor-step-renamed",
     ],
 )
 def test_workflow_structure_rejects_mutation(old: str, new: str) -> None:

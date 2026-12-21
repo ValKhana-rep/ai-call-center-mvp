@@ -157,6 +157,24 @@ jobs:
           fi
           "${GITLEAKS_BIN}" git "--log-opts=${log_opts}" "${owner_flags[@]}" --redact --no-banner --exit-code 1
 
+      # Floors are counted from the files on disk, so a PR could lower its own floor by deleting a
+      # test (L-35). Compare each module's count at the PR base with HEAD; a removal needs a
+      # Test-removal trailer. Uses fetch-depth 0 above, so the base commit is in the clone.
+      - name: Test floors (no test removed or renamed without a Test-removal trailer)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME}" in
+            pull_request) base="$(git merge-base origin/main HEAD)" ;;
+            merge_group) base="${MERGE_GROUP_BASE_SHA}" ;;
+            push) base="${BEFORE}" ;;
+            *) echo "Error: unsupported EVENT_NAME=${EVENT_NAME}" >&2; exit 1 ;;
+          esac
+          python3 scripts/check_frappe_test_floors.py --base "${base}"
+
       - name: Set up uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:

@@ -28,6 +28,12 @@ LiveKit Cloud Build free tier.
 - Required CI check: `ci` (`.github/workflows/ci.yml`). It runs on every PR to
   `main` with no path filter; Python steps run once `pyproject.toml` exists.
 
+## Enforced rules
+
+| Rule | Enforced by | Since PR |
+| --- | --- | --- |
+| No Frappe test may be removed or renamed, and no test module's count may drop, from the PR base to HEAD, unless a commit in the PR has a `Test-removal: <module>: <reason>` trailer | `root-checks` step "Test floors" running `scripts/check_frappe_test_floors.py` | correct/base-floors (this PR) |
+
 ## Pull requests
 
 - Merge needs ONE independent Opus exact-head review (PASS on the exact head SHA), green
