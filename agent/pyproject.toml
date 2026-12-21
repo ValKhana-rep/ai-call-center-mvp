@@ -61,7 +61,7 @@ select = ["E", "W", "F", "I", "B", "UP", "S", "C4", "SIM", "RUF"]
 [tool.mypy]
 strict = true
 python_version = "3.14"
-files = ["src", "tests"]
+files = ["src", "tests", "lane"]
 exclude = ["^tests/(fake_llm|fake_io|fake_realtime|fake_session|fake_stt|fake_tts|fake_vad|virtual_time)\\.py$"]
 mypy_path = "src"
 
