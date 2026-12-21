@@ -4,6 +4,13 @@
 - Updated live descriptions: `agent/README.md` (live demo runbook, worker, `lk` token and page serve steps in Linux shell form) and `agent/tests/voice/harness/` (`README.md`, `RECORD-CHECKS-AND-CLEANUP.md`, `SCENARIOS-4-8.md`). Windows-only steps with no Linux equivalent yet are TODO lines for Hub setup.
 - Dated records (evidence, past CHANGELOG entries, docs/14) are unchanged.
 
+## Unreleased: ACC verification lane, AH-04 scenario (non-required CI job, Phase 2 PR 1a)
+
+- `.github/workflows/acc-lane.yml`: a separate, non-required `acc-lane` job. It builds the Frappe site with the same install steps as `frappe-tests`, sets the business time zone, issues the receptionist, trusted-runtime and Administrator API keys at runtime (masked, mode-600 file under `RUNNER_TEMP`), serves the site and runs `agent/lane`. It is not in the `ci` gate: `ci.yml`, `REQUIRED_JOB_COUNT` and the rulesets are unchanged. No artifact upload; the verdict goes to the step summary, and a missing or non-PASS verdict fails the job.
+- `agent/lane/test_ah04_lane.py`: the AH-04 booking path (caller verification, find, propose, on-screen confirmation recorded by the trusted runtime, book) over the real HTTP transport. The first `booking.book` response is dropped once so the client's single retry must reuse its Idempotency-Key. Read-back as Administrator checks one appointment, its operation, its event duration, one AI Session and its TP Call Log. It fails rather than skips when its environment is missing, and it writes `lane-verdict.json` (schema `acc-lane-verdict/1`) from a `finally` block.
+- `agent/pyproject.toml`: the lane is in the mypy `files`. The hermetic `agent/tests` suite and its network guard are unchanged.
+- Scope: lane-owned checks only. The full `ah-check` and the dining ticket come later (PR 2 and after).
+
 ## Unreleased: CI re-runnability pass runs only off pull_request (merge queue keeps both passes)
 
 - `.github/workflows/ci.yml`: the `frappe-tests` step "second run, same site - re-runnability" (which includes the residue check) now has `if: github.event_name != 'pull_request'`. PR runs do pass 1 only; `merge_group` (merge queue) and push to `main` still run both passes on every shard, so nothing reaches `main` unchecked. Shard floors, the `ci` gate, its `needs` and `REQUIRED_JOB_COUNT` are unchanged.
