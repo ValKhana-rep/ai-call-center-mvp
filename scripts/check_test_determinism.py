@@ -8,7 +8,8 @@ Scans ``tests/``, ``agent/tests/`` and ``apps/**/tests/`` with ``ast`` and print
 - DET002: regex over the text of a source file. Narrow on purpose: date and wall-clock rules
   (PR #74/#75) are deferred because main has legitimate hits.
 - DET000 (skip, not a failure): a file the running interpreter cannot parse is noted on stderr.
-  Syntax is enforced by ruff/compile on CI's Python 3.14; this scan runs on the uv-picked 3.12.
+  Syntax is enforced by ruff/compile on CI's Python 3.14; CI runs this scan under 3.14 too, and
+  root pytest runs its unit tests on 3.12, where a 3.14-only file is skipped.
 """
 
 import ast

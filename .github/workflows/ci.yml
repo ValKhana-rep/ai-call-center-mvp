@@ -197,7 +197,7 @@ jobs:
       - name: Test determinism check
         env:
           UV_FROZEN: "1"
-        run: uv run python scripts/check_test_determinism.py
+        run: uv run --no-project --python 3.14.10 python scripts/check_test_determinism.py
 
       - name: Lint
         env:
