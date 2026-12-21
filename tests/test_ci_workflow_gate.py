@@ -1003,8 +1003,12 @@ AGENT_STEPS: list[dict[str, object]] = [
     {
         "name": "Set up uv",
         "uses": SETUP_UV,
-        # The agent job adds no cache; setup-uv's default (enable-cache: auto) would restore one.
-        "with": {"version": '"0.13.10"', "enable-cache": "false"},
+        # The agent job caches uv keyed on its own lock file, agent/uv.lock (not the root one).
+        "with": {
+            "version": '"0.13.10"',
+            "enable-cache": "true",
+            "cache-dependency-glob": '"agent/uv.lock"',
+        },
     },
     {
         "name": "Run agent checks (or report no agent project on this ref)",
