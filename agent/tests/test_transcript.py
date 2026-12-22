@@ -805,6 +805,10 @@ TURN_LISTS = [
     ["4111 1111 1111 1111", "12"],
     ["four eight one", "5 1 6 7 8"],
     ["is it 12?", "- 34@example.com"],
+    # An issued code inside a secret value: SECRET runs over the placeholder the code rule left.
+    ["pin x-48 15 16-word"],
+    ["my pin is A-four eight one five one six-Z"],
+    ["pin x-48 15 16-word 12", "34"],
 ]
 
 
@@ -858,6 +862,8 @@ def test_what_is_masked_in_a_turn_alone_is_masked_in_the_transcript(
             "secret",
         ),
         (["four eight one", "5 1 6 7 8"], ["[redacted:code]", "[redacted:code]"], "code"),
+        (["pin x-48 15 16-word"], ["pin [redacted:code]"], "code"),
+        (["my pin is A-four eight one five one six-Z"], ["my pin is [redacted:code]"], "code"),
     ],
 )
 async def test_a_cross_turn_range_takes_the_whole_match_it_cuts_into(
