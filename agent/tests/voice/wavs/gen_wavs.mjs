@@ -2,16 +2,16 @@
 // Caller anchor renderer (S2-7, S2-7b). Pre-renders the FIXED anchor lines of the Azure Haven protocol with the one
 // allowed caller voice, fish-audio/s3-pro:free, through OpenRouter POST /api/v1/audio/speech.
 // Output: 16 kHz mono 16-bit WAVs written ONLY to an absolute --out-dir outside the repository (the Hub evidence
-// directory), with their own manifest.json (the existing schema plus model, voice (a hash, never the raw id),
-// rendered_on, source_format and source_sample_rate). The committed wavs/manifest.json and the committed WAVs are
-// never touched. Rendered clips are never committed (Fish Audio terms; R2 row 17).
+// directory), with their own manifest.json (model, voice (a hash, never the raw id), rendered_on, source_format and
+// source_sample_rate). No manifest or WAV is committed to this folder. Rendered clips are never committed (Fish Audio
+// terms; R2 row 17). The harness reads AH clips from the folder named by --wav-dir (see harness README).
 // The format is pcm (default) or mp3, never wav. The PCM sample rate comes from the response content type or from
 // --pcm-rate (they must agree); the clip is wrapped as WAV and resampled to 16 kHz mono 16-bit.
 // Every request sends provider.allow_fallbacks:false. A cost above zero on a :free slug, or a rise in the key's usage
 // figure across the render, fails the run before anything is written. The default rate is 15 requests a minute (at most
 // 19), 429 retries are bounded (two), and an anchor whose clip already matches the evidence manifest is skipped (render
 // once per campaign; --force re-renders). The Gemini TTS fallback is a refusal stub. No other model is ever used.
-// gen_wavs.ps1 stays for reference. This renderer never sends a verification code to a cloud model (anchor texts
+// The retired SAPI generator (gen_wavs.ps1) is gone. This renderer never sends a verification code to a cloud model (anchor texts
 // are checked for digit runs) and never falls back to another provider. Without --render it makes no request.
 //
 // Usage:  node gen_wavs.mjs            (plan only; prints the anchors and exits 0)
