@@ -103,6 +103,8 @@ class CallSupervisor:
         self._admissions_closed_at: int | None = None
         self._meta_latest: tuple[int, bytes] | None = None
         self._meta_written = 0
+        # Set, then replaced, each time a metadata write confirms an epoch (see metadata_written).
+        self._meta_moved = asyncio.Event()
         self._meta_task: asyncio.Task[None] | None = None
         self._finalizer: asyncio.Task[None] | None = None
         self._keepalive: asyncio.Task[None] | None = None
@@ -529,6 +531,23 @@ class CallSupervisor:
 
     # -- metadata ------------------------------------------------------------------------------
 
+    async def metadata_written(self, epoch: int, timeout_ms: int) -> bool:
+        """Whether the room metadata of ``epoch`` (or a later epoch) is written, waiting at most
+        ``timeout_ms``. False on timeout or when the write failed; never raises. The worker waits
+        on it before a Frappe ping, so Desk never shows a state the room has not yet recorded."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(timeout_ms, 0) / 1000
+        while self._meta_written < epoch:
+            moved = self._meta_moved
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            try:
+                await asyncio.wait_for(moved.wait(), remaining)
+            except TimeoutError:
+                return False
+        return True
+
     def _clock(self) -> dict[str, int | None]:
         """Durations at this write, from the call's own clock (room-metadata.md). Clients add
         their own elapsed time since the write arrived."""
@@ -587,3 +606,5 @@ class CallSupervisor:
                 self._ports.audit("metadata.write_failed")
                 return
             self._meta_written = epoch
+            moved, self._meta_moved = self._meta_moved, asyncio.Event()
+            moved.set()
